@@ -10,7 +10,7 @@
 //! - `enabled=false` 的插件工具**不在** ToolSurface；启用后注册，
 //!   高危权限的工具带审批标记；
 //! - `sse-upgrades` → 501；市场缺文件 → 200 空列表；
-//! - 页面插件启停、内容台 state 幂等 upsert、ops 未实现 → 400；
+//! - 页面插件启停、内容台 state 幂等、ops 写入 / 乐观 revision / 未知 op / 超限；
 //! - 计费未配置 → 503，配置后转发并原样返回上游响应。
 
 use std::path::PathBuf;
@@ -762,30 +762,30 @@ async fn page_plugins_reject_empty_or_malformed_patches() {
 
 // ------------------------------------------------------------ 8. 内容台
 
-#[tokio::test]
-async fn content_desk_state_is_an_idempotent_upsert() {
-    let h = Harness::new();
-    let first = body_json(
-        call(
-            &h.app,
-            Method::GET,
-            "/api/v1/content-desk/state",
-            None,
-            Some(ALICE),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(first["state"], json!({}));
-    assert!(first["created_at"].is_string());
-    assert_eq!(
-        first["created_at"], first["updated_at"],
-        "新建时两个时间一致"
-    );
+/// 默认文档（dsalpha `_default_state`）。
+fn assert_default_state(state: &Value) {
+    assert_eq!(state["version"], 1);
+    assert_eq!(state["items"], json!([]));
+    assert_eq!(state["metrics"], json!([]));
+    assert_eq!(state["styles"][0]["id"], "style-default");
+    assert_eq!(state["activeStyleId"], "style-default");
+}
 
-    let second = body_json(
+async fn post_ops(app: &Router, body: &Value) -> Response {
+    call(
+        app,
+        Method::POST,
+        "/api/v1/content-desk/ops",
+        Some(raw(body)),
+        Some(ALICE),
+    )
+    .await
+}
+
+async fn read_desk(app: &Router) -> Value {
+    body_json(
         call(
-            &h.app,
+            app,
             Method::GET,
             "/api/v1/content-desk/state",
             None,
@@ -793,47 +793,160 @@ async fn content_desk_state_is_an_idempotent_upsert() {
         )
         .await,
     )
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn content_desk_state_starts_from_the_default_document() {
+    let h = Harness::new();
+    let first = read_desk(&h.app).await;
+    assert_eq!(first["revision"], 0);
+    assert_default_state(&first["state"]);
+
+    let second = read_desk(&h.app).await;
     assert_eq!(first, second, "重复读取必须幂等（单行，不新建也不改时间）");
 }
 
 #[tokio::test]
-async fn content_desk_ops_are_explicitly_unsupported() {
+async fn content_desk_add_item_writes_through_the_op_vocabulary() {
     let h = Harness::new();
-    for (body, expected_op) in [
-        (
-            json!([{"op": "generate", "payload": {"topic": "行情"}}]),
-            "generate",
-        ),
-        (json!({"ops": [{"op": "rewrite"}]}), "rewrite"),
-        (json!([{"op": "translate"}]), "translate"),
-    ] {
-        let response = call(
-            &h.app,
-            Method::POST,
-            "/api/v1/content-desk/ops",
-            Some(raw(&body)),
-            Some(ALICE),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let detail = body_json(response).await;
-        assert_eq!(detail["detail"]["code"], "unsupported_op");
-        assert_eq!(detail["detail"]["op"], expected_op);
-        assert_eq!(detail["detail"]["implemented_ops"], json!([]));
-    }
-
-    // 空列表 / 缺 op → invalid_ops（形状错，不是能力缺）。
-    let empty = call(
+    let response = post_ops(
         &h.app,
-        Method::POST,
-        "/api/v1/content-desk/ops",
-        Some(raw(&json!([]))),
-        Some(ALICE),
+        &json!({
+            "revision": 0,
+            "ops": [{"op": "add_item", "title": "行情周报", "body": "正文", "kind": "topic"}],
+        }),
     )
     .await;
-    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(empty).await["detail"]["code"], "invalid_ops");
+    assert_eq!(response.status(), StatusCode::OK);
+    let written = body_json(response).await;
+    assert_eq!(written["revision"], 1);
+    let items = written["state"]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "行情周报");
+    assert_eq!(items[0]["kind"], "topic");
+    assert!(
+        items[0]["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("it_")),
+        "新条目要有 id"
+    );
+
+    // 写进去的东西能被下一次 GET 读到（revision 也持久化）。
+    let read = read_desk(&h.app).await;
+    assert_eq!(read["revision"], 1);
+    assert_eq!(read["state"]["items"], written["state"]["items"]);
+}
+
+#[tokio::test]
+async fn content_desk_accepts_a_single_op_object() {
+    let h = Harness::new();
+    let response = post_ops(
+        &h.app,
+        &json!({"revision": 0, "op": "add_item", "title": "单条"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let written = body_json(response).await;
+    assert_eq!(written["revision"], 1);
+    assert_eq!(
+        written["state"]["items"].as_array().expect("items").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn content_desk_stale_revision_is_a_409() {
+    let h = Harness::new();
+    let first = post_ops(
+        &h.app,
+        &json!({"revision": 0, "ops": [{"op": "add_item", "title": "先写的"}]}),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(body_json(first).await["revision"], 1);
+
+    let stale = post_ops(
+        &h.app,
+        &json!({"revision": 0, "ops": [{"op": "add_item", "title": "过时的"}]}),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let detail = body_json(stale).await;
+    assert_eq!(detail["detail"]["code"], "revision_conflict");
+    assert_eq!(detail["detail"]["current"], 1);
+
+    // 409 不落库：库里仍是第一次写入的 revision / 状态。
+    let read = read_desk(&h.app).await;
+    assert_eq!(read["revision"], 1);
+    assert_eq!(read["state"]["items"].as_array().expect("items").len(), 1);
+}
+
+#[tokio::test]
+async fn content_desk_unknown_ops_are_400_with_the_seven_known_ops() {
+    let h = Harness::new();
+    let response = post_ops(
+        &h.app,
+        &json!({
+            "revision": 0,
+            "ops": [
+                {"op": "add_item", "title": "先应用的"},
+                {"op": "generate", "payload": {"topic": "行情"}}
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "unsupported_op");
+    assert_eq!(detail["detail"]["op"], "generate");
+    let known = detail["detail"]["known_ops"].as_array().expect("known_ops");
+    assert_eq!(known.len(), 7);
+    for op in [
+        "add_item",
+        "update_item",
+        "delete_item",
+        "add_style",
+        "set_active_style",
+        "add_metric",
+        "delete_metric",
+    ] {
+        assert!(
+            known.iter().any(|known| known.as_str() == Some(op)),
+            "已知 op 里缺 {op}"
+        );
+    }
+
+    // 校验在应用之前：整批都不写。
+    let read = read_desk(&h.app).await;
+    assert_eq!(read["revision"], 0);
+    assert_default_state(&read["state"]);
+}
+
+#[tokio::test]
+async fn content_desk_state_over_512_kb_is_a_413() {
+    let h = Harness::new();
+    let response = post_ops(
+        &h.app,
+        &json!({
+            "revision": 0,
+            "ops": [{
+                "op": "add_item",
+                "title": "太大",
+                "draft": {"blob": "x".repeat(600_000)},
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "state_too_large");
+    assert_eq!(detail["detail"]["limit_bytes"], 512_000);
+
+    // 超限不落库。
+    let read = read_desk(&h.app).await;
+    assert_eq!(read["revision"], 0);
+    assert_default_state(&read["state"]);
 }
 
 // ------------------------------------------------------------ 9. 计费转发

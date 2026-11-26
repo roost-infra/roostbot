@@ -176,25 +176,41 @@ v1 **没有升级流水线**，所以先确认插件存在（否则 404），再
 
 ## 6. 内容台（2 条）
 
+内容台是**用户自己的 JSON 文档** + 7 个服务端 op（语义对齐 dsalpha
+`src/server/app/content_desk.py`）。**没有第二个 AI 入口**：AI 的生成 / 改写 /
+发布走主 Chat，内容台不排队、不伪造进度。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/v1/content-desk/state` | **读或建**（单行 upsert，幂等） |
-| `POST` | `/api/v1/content-desk/ops` | 命令列表，v1 一律 400 `unsupported_op` |
+| `GET` | `/api/v1/content-desk/state` | **读或建**（单行 upsert，幂等）→ `{state, revision}` |
+| `POST` | `/api/v1/content-desk/ops` | 乐观 `revision` + 7 个 op |
+
+状态：`status ∈ {idea, draft, ready, published}`、`kind ∈ {note, link, quote,
+topic, clip}`、默认风格 `style-default`；`revision` 从 0 起，成功写入 +1。
 
 ```jsonc
-// GET state —— 首次读会建一行 {}；重复读返回同一行，created_at/updated_at 都不动
-{"state": {}, "created_at": "…", "updated_at": "…"}
+// GET state —— 首次读返回默认文档（存储层建一行），之后重复读幂等
+{"state": {"version": 1, "items": [], "metrics": [], "styles": [ … ],
+           "activeStyleId": "style-default"},
+ "revision": 0}
 
-// POST ops —— 接受 [ {op, payload} ] 或 {"ops": [ … ]}
+// POST ops —— {"revision": 0, "ops": [{op, …}]}（也接受单个 op 对象）
+200 {"state": { … }, "revision": 1}
+
+// revision 不匹配
+409 {"detail": {"code": "revision_conflict", "current": 3}}
+// 未知 op
 400 {"detail": {"code": "unsupported_op", "op": "generate",
-                "known_ops": ["generate","rewrite","publish"], "implemented_ops": [],
-                "hint": "内容台的生成/改写/发布流水线在 v1 未实现；state 接口仍可用"}}
+                "known_ops": ["add_item","update_item","delete_item","add_style",
+                              "set_active_style","add_metric","delete_metric"]}}
+// state 超过 512_000 字节
+413 {"detail": {"code": "state_too_large", "limit_bytes": 512000}}
 ```
 
-- 畸形请求 → 400 `invalid_ops`（`field: "ops"`）；
-- 已知命令与未知命令都回 **400 `unsupported_op`**（`known_ops` 让前端区分），
-  因为 v1 **没有任何 op 的实现**：不排队、不伪造进度、不建"永远不完成"的任务；
-- 流水线落地时只换 `routes/content_desk.rs` 的 `dispatch`，响应形状不变。
+- 7 个 op：`add_item` / `update_item` / `delete_item` / `add_style` /
+  `set_active_style` / `add_metric` / `delete_metric`；
+- `update_item` / `delete_item` 按 id 找不到 → 404 `content_not_found`；
+- 畸形请求 → 400 `invalid_ops`（`field: "ops"`）；op 校验发生在任何写入之前。
 
 ---
 
