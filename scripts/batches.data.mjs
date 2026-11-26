@@ -248,7 +248,7 @@ export const BATCHES = [
     risks: ['房间并发回合的准入粒度（每房间还是每 bot）需要先定。'],
     deps: '依赖批次 3（线程）；引擎的子代理能力（ADR 0006）',
     outOfScope: ['群公告/置顶', 'bot 市场'],
-  },,
+  },
   {
     id: '06b',
     slug: 'bot-identity',

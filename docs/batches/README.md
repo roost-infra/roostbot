@@ -20,6 +20,7 @@
 | 04 | 制品 | 已完成 | [batch-04-artifacts.md](./batch-04-artifacts.md) |
 | 05 | MCP（工作区级配置） | 已完成（配置面） | [batch-05-mcp.md](./batch-05-mcp.md) |
 | 06 | 多智能体（bot / room / dm） | 未开始 | [batch-06-multi-agent.md](./batch-06-multi-agent.md) |
+| 06b | bot 身份层（对齐 dsalpha） | 未开始 | [batch-06b-bot-identity.md](./batch-06b-bot-identity.md) |
 | 07 | 自动化 | 未开始 | [batch-07-automations.md](./batch-07-automations.md) |
 | 08 | 行情、记忆与技能 | 未开始 | [batch-08-market-memory.md](./batch-08-market-memory.md) |
 | 09 | 支线集成（无需外部账号） | 已完成 | [batch-09-integrations.md](./batch-09-integrations.md) |
