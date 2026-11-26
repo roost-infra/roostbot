@@ -17,6 +17,7 @@
 | 10 | **Guardian**（危险动作二次复核） | `roostbot-policy` | `Guardian` trait、`Action`、`GuardianVerdict`、`PermissiveGuardian` | 由一个 agent 复核（需要 runtime）；与审批流串起来 | P3 |
 | 11 | **schema 导出**（类型不漂移） | — | 未开始 | `roostbot-server --dump-schema`（schemars → JSON Schema） | P0（半天） |
 | 12 | **背压**（显式拒绝而非排队） | — | 未开始 | SSE 连接数上限、并发回合上限、`429 + Retry-After` | P1 |
+| 13 | **AgentAdapter × RuntimeProvider** | `roostbot-runtime` | `AgentRuntimeKind`(dsh/claude-code/codex/grok-build/hermes)、`RuntimeProtocol`、probe/capabilities/session 契约、`RuntimeSpec` + `RuntimeProvider` trait | ACP 客户端（或选型官方 SDK）；Codex app-server 适配器；Docker/Daytona/K8s 三个 provider | **P0** |
 
 ## 为什么骨架阶段就写测试
 

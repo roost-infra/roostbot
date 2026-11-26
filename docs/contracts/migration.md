@@ -34,6 +34,7 @@
 | `msg_type` | **删除** | 旧的多租户/消息类型标记，新模型用 `source` 枚举区分（web/bot/automation） |
 | `external_id` / `platform` | **删除**（v1） | 外部渠道去重键，等接微信/AG-UI 时以 `source_ref` 加回 |
 | `latest_checkpoint_id` | **删除** | 不再有图状态快照，历史即 items |
+| — | `runtime`（新增） | dsalpha 只有一个运行时（LangGraph）；新模型每个线程可选 dsh / claude-code / codex / grok-build（见 `agent-runtime.md`） |
 | `metadata` | **删除** | jsonb 万能字段，禁止带入新模型（要什么加什么列） |
 | `created_at` / `updated_at` | 保留 | |
 
@@ -42,6 +43,7 @@
 | 旧 | 新 | 说明 |
 |---|---|---|
 | `conversation_response_id` | `turn.id` | 一个 run = 一个 turn（1:1） |
+| — | `turn.runtime_session_id`（新增） | harness 侧会话 id，用于 resume 与排障 |
 | `conversation_thread_id` | `turn.thread_id` | |
 | `turn_index` | `turn.index` | |
 | `status` | `turn.status` | 见 §3 状态映射 |

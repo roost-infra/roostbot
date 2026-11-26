@@ -46,6 +46,7 @@ just worker        # 另开一个终端跑后台任务
 | `roostbot-patch` | 补丁格式解析（骨架） | 无 |
 | `roostbot-code-mode` | 脚本调工具的运行时 trait（骨架） | agent |
 | `roostbot-compaction` | 预算与摘要分层（骨架） | agent |
+| `roostbot-runtime` | 运行时契约（骨架）：AgentAdapter × RuntimeProvider | agent, core |
 | `roostbot-api` | 路由、鉴权、错误映射、SSE 适配 | 以上全部 |
 | `roostbot-server` | 进程入口（装配 + 优雅关停） | api, db |
 | `roostbot-worker` | 后台任务进程 | db |
@@ -74,6 +75,7 @@ just worker        # 另开一个终端跑后台任务
 | 文档 | 内容 |
 |---|---|
 | `docs/contracts/api-v1.md` | **接口约定**：通用约定、对象（Thread/Turn/Item/Workspace）、SSE 事件流、7 条会话接口、资源化 REST 规则、前端必改项 |
+| `docs/contracts/agent-runtime.md` | **运行时契约**：四层模型、Provider × Adapter 正交、能力矩阵、事件归一化、4 个已知缺口 |
 | `docs/contracts/migration.md` | **迁移契约**：旧表/字段/状态/错误码/鉴权到新对象的逐项映射，明确丢弃了什么、为什么 |
 | `contract/v1-scope.md` | 342 条路由逐条决策（替换/简化/保留/暂缓）+ P0/P1/P2 |
 | `docs/design/skeletons.md` | 已搭骨架的 11 个设计，各自缺什么 |
