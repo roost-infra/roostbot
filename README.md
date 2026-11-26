@@ -69,6 +69,15 @@ just worker        # 另开一个终端跑后台任务
 - **`unsafe` 禁止**（workspace lint），`unused_must_use` 为 deny。
 - 构建**不需要数据库**：不用 `sqlx::query!` 宏，全部走显式 SQL + `FromRow`。
 
+## 契约文档（当前阶段：只做契约与骨架，不写实现）
+
+| 文档 | 内容 |
+|---|---|
+| `docs/contracts/api-v1.md` | **接口约定**：通用约定、对象（Thread/Turn/Item/Workspace）、SSE 事件流、7 条会话接口、资源化 REST 规则、前端必改项 |
+| `docs/contracts/migration.md` | **迁移契约**：旧表/字段/状态/错误码/鉴权到新对象的逐项映射，明确丢弃了什么、为什么 |
+| `contract/v1-scope.md` | 342 条路由逐条决策（替换/简化/保留/暂缓）+ P0/P1/P2 |
+| `docs/design/skeletons.md` | 已搭骨架的 11 个设计，各自缺什么 |
+
 ## 前端契约
 
 前端将同期重写（ADR 0008），dsalpha 的调用点降级为**行为参考清单**（不再强制逐条兼容）：
