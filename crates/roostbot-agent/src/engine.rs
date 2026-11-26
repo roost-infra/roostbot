@@ -23,6 +23,16 @@ use crate::middleware::{Flow, MiddlewareChain, TurnCtx};
 use crate::model::{Model, ModelError, ModelRequest, StreamPiece, Usage};
 use crate::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry};
 
+/// 工具闸门的许可：读（可并发）或写（互斥）。
+///
+/// 用 `owned` 守卫是因为许可要在 `spawn` 之后仍存活，与 `Arc<RwLock<()>>` 的生命周期解耦。
+/// 守卫本身只承担"持有即占锁"的作用，所以字段刻意不读。
+#[allow(dead_code)]
+enum GatePermit {
+    Read(tokio::sync::OwnedRwLockReadGuard<()>),
+    Write(tokio::sync::OwnedRwLockWriteGuard<()>),
+}
+
 /// 单个工具调用的默认超时。
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -142,6 +152,10 @@ impl Engine {
         self
     }
 
+    fn cancel_reason_str(&self) -> &'static str {
+        self.cancelled_reason().map_or("user", CancelReason::as_str)
+    }
+
     fn cancelled_reason(&self) -> Option<CancelReason> {
         self.cancellation
             .as_ref()
@@ -247,7 +261,10 @@ impl Engine {
             // 1. `before_tool`（审批）**仍然串行、按调用顺序**执行——不能并发弹多个审批框；
             // 2. `ToolCallStarted` / 工具捎带事件 / `ToolCallFinished` 按**原始调用顺序**发，
             //    不在 task 完成时就地发，否则重放（SSE 重连、事件落库）会不稳定；
-            // 3. 取消时 abort 所有未完成 task，并且整回合只发一次终态事件。
+            // 3. 取消时 abort 所有未完成 task，并且整回合只发一次终态事件；
+            // 4. **写锁在调度侧（本循环）按调用顺序获取**，不是在 task 内部——否则串行工具
+            //    之间的先后取决于 tokio 任务调度，`spawn_agent` 后紧跟 `wait_agent` 这类
+            //    有顺序语义的组合会偶发"未知子代理"。
             //
             // 不引入新依赖：用 `tokio::spawn` + `RwLock` + `VecDeque`，按原始顺序 await。
             let gate = Arc::new(RwLock::new(()));
@@ -285,15 +302,38 @@ impl Engine {
                 let name = call.name.clone();
                 let args = call.args.clone();
                 let timeout = self.tool_timeout;
-                let gate = Arc::clone(&gate);
-                let handle = tokio::spawn(async move {
+
+                // 关键：permit 在**调度侧**按调用顺序获取，再移进 task。
+                // 这样串行工具的先后由本循环决定，而不是由 tokio 的任务调度决定。
+                let gate_for_acquire = Arc::clone(&gate);
+                let acquire = async move {
                     if parallel {
-                        let _permit = gate.read().await;
-                        execute_tool(tool, name, &tool_ctx, args, timeout).await
+                        GatePermit::Read(gate_for_acquire.read_owned().await)
                     } else {
-                        let _permit = gate.write().await;
-                        execute_tool(tool, name, &tool_ctx, args, timeout).await
+                        GatePermit::Write(gate_for_acquire.write_owned().await)
                     }
+                };
+                let permit = if self.cancellation.is_some() {
+                    tokio::select! {
+                        permit = acquire => permit,
+                        () = self.wait_cancelled() => {
+                            abort_all(&dispatched);
+                            return self
+                                .finish_cancelled(
+                                    ctx,
+                                    format!("已取消（{}）", self.cancel_reason_str()),
+                                    usage,
+                                )
+                                .await;
+                        }
+                    }
+                } else {
+                    acquire.await
+                };
+
+                let handle = tokio::spawn(async move {
+                    let _permit = permit;
+                    execute_tool(tool, name, &tool_ctx, args, timeout).await
                 });
                 dispatched.push_back(DispatchedTool { call, handle });
             }
@@ -1300,5 +1340,157 @@ mod tests {
             EngineError::Model(ModelError::ContextOverflow(_))
         ));
         assert_eq!(model.calls(), 1, "ContextOverflow 重试没有意义");
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use roostbot_core::{RunId, ThreadId};
+
+    use super::*;
+    use crate::event::AgentScope;
+    use crate::message::Message;
+    use crate::middleware::MiddlewareChain;
+    use crate::model::{ModelResponse, ScriptedModel, Usage};
+    use crate::sink::MemorySink;
+    use crate::tool::{ToolOutput, ToolSpec};
+
+    /// 记录"开始执行"的顺序，可选 sleep 制造乱序。
+    #[derive(Debug)]
+    struct OrderTool {
+        name: &'static str,
+        parallel: bool,
+        sleep_ms: u64,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl Tool for OrderTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>(self.name, "顺序测试用")
+        }
+
+        fn supports_parallel(&self) -> bool {
+            self.parallel
+        }
+
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            self.log.lock().unwrap().push(self.name);
+            tokio::time::sleep(Duration::from_millis(self.sleep_ms)).await;
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    fn registry(tools: Vec<Arc<dyn Tool>>) -> Arc<ToolRegistry> {
+        let mut registry = ToolRegistry::new();
+        for tool in tools {
+            registry.register(tool);
+        }
+        Arc::new(registry)
+    }
+
+    fn call(name: &str, id: &str) -> crate::message::ToolCall {
+        crate::message::ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            args: serde_json::json!({}),
+        }
+    }
+
+    fn response(calls: Vec<crate::message::ToolCall>) -> ModelResponse {
+        ModelResponse {
+            tool_calls: calls,
+            usage: Usage::default(),
+            ..ModelResponse::default()
+        }
+    }
+
+    async fn run(engine: &Engine) -> EngineOutcome {
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![Message::user("go")],
+            &sink,
+        );
+        engine.run(&mut ctx).await.expect("回合应成功")
+    }
+
+    /// 核心断言：串行工具的执行先后必须等于**调用先后**。
+    ///
+    /// 之前的实现让每个 task 内部各自抢写锁，先后取决于 tokio 调度；
+    /// `spawn_agent` 紧跟 `wait_agent` 这种组合会偶发"未知子代理"。
+    #[tokio::test]
+    async fn serial_tools_run_in_call_order() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        // 第一个故意更慢：如果顺序靠调度，大概率会被后者超过。
+        let first = Arc::new(OrderTool {
+            name: "first",
+            parallel: false,
+            sleep_ms: 60,
+            log: Arc::clone(&log),
+        });
+        let second = Arc::new(OrderTool {
+            name: "second",
+            parallel: false,
+            sleep_ms: 1,
+            log: Arc::clone(&log),
+        });
+
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                response(vec![call("first", "c1"), call("second", "c2")]),
+                ModelResponse::default(),
+            ])),
+            registry(vec![first, second]),
+            MiddlewareChain::new(),
+            4,
+        );
+
+        run(&engine).await;
+        assert_eq!(*log.lock().unwrap(), vec!["first", "second"]);
+    }
+
+    /// 并行工具不受影响：仍然并发（总耗时明显小于累加）。
+    #[tokio::test]
+    async fn parallel_tools_still_overlap() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let a = Arc::new(OrderTool {
+            name: "a",
+            parallel: true,
+            sleep_ms: 120,
+            log: Arc::clone(&log),
+        });
+        let b = Arc::new(OrderTool {
+            name: "b",
+            parallel: true,
+            sleep_ms: 120,
+            log: Arc::clone(&log),
+        });
+
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                response(vec![call("a", "c1"), call("b", "c2")]),
+                ModelResponse::default(),
+            ])),
+            registry(vec![a, b]),
+            MiddlewareChain::new(),
+            4,
+        );
+
+        let started = std::time::Instant::now();
+        run(&engine).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "并行工具应重叠执行，实际耗时 {elapsed:?}"
+        );
     }
 }
