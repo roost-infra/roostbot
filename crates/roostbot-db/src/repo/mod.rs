@@ -16,4 +16,5 @@ pub mod share_links;
 pub mod skills;
 pub mod threads;
 pub mod users;
+pub mod workspace_files;
 pub mod workspaces;

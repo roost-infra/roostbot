@@ -57,6 +57,10 @@ pub const ROUTES: &[Route] = &[
     route(Method::DELETE, "/api/v1/workspaces/{workspace_id}", || {
         delete(delete_workspace)
     }),
+    // 重排是批量接口，路径里没有 id；静态段先于 `{workspace_id}` 注册。
+    route(Method::POST, "/api/v1/workspaces/reorder", || {
+        post(reorder_workspaces)
+    }),
 ];
 
 /// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
@@ -71,6 +75,8 @@ const MAX_LIMIT: usize = 200;
 /// 名字与描述的长度上限：只是防呆，不是业务规则。
 const MAX_NAME_CHARS: usize = 120;
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
+/// 单次重排的 id 数上限（只是防呆）。
+const MAX_REORDER_IDS: usize = 500;
 
 /// 工作区响应体。
 ///
@@ -112,7 +118,7 @@ impl WorkspaceView {
 ///
 /// 数据目录搬过家时库里的旧值会过期；文件接口本来也只认当前 `data_dir`
 /// （[`workspace_fs`]），所以响应里不应该出现另一个路径。
-fn view(state: &AppState, workspace: &Workspace) -> WorkspaceView {
+pub(crate) fn view(state: &AppState, workspace: &Workspace) -> WorkspaceView {
     let mut view = WorkspaceView::of(workspace);
     view.root_path = state
         .workspace_root(workspace.id)
@@ -150,6 +156,13 @@ pub struct UpdateBody {
     pub access: Option<WorkspaceAccess>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ReorderBody {
+    /// 期望的展示顺序（按数组下标写 `position`；没列出的保持原值）。
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
 // ---------------------------------------------------------------- 共用助手
 
 pub(crate) fn parse_workspace_id(raw: &str) -> Result<WorkspaceId, ApiError> {
@@ -171,6 +184,19 @@ pub(crate) async fn workspace_for(
         return Err(ApiError::NotFound("工作区不存在".to_owned()));
     }
     Ok(workspace)
+}
+
+/// 按 id 取工作区，**不做归属校验**。只给"令牌即授权"的端点用
+/// （`files/by-token`：签名里已经绑定了 workspace，Bearer 不存在）。
+/// 有 Bearer 的接口一律走 [`workspace_for`]。
+pub(crate) async fn workspace_by_id(state: &AppState, raw_id: &str) -> Result<Workspace, ApiError> {
+    let workspace_id = parse_workspace_id(raw_id)?;
+    state
+        .stores
+        .workspace
+        .get(workspace_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("工作区不存在".to_owned()))
 }
 
 /// 幂等建目录（`root_path` 可能因为数据目录被清空而不存在）。
@@ -301,7 +327,7 @@ pub(crate) fn canonical_root(state: &AppState, workspace: &Workspace) -> Result<
     Ok(std::fs::canonicalize(&expected).unwrap_or(expected))
 }
 
-fn normalize_name(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn normalize_name(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     if name.is_empty() {
         return Err(ApiError::BadRequest("name 不能为空".to_owned()));
@@ -333,7 +359,7 @@ fn normalize_description(raw: Option<String>) -> Result<Option<String>, ApiError
 }
 
 /// 构造一个待落库的工作区：`root_path` 由服务端决定，时间戳由存储填。
-fn new_workspace(
+pub(crate) fn new_workspace(
     state: &AppState,
     owner_id: &str,
     name: &str,
@@ -477,4 +503,38 @@ pub async fn home_workspace(
     // 失败那方的目录不会成为孤儿（逻辑在 `ensure_home_workspace` 里）。
     let stored = ensure_home_workspace(&state, &principal).await?;
     Ok(Json(view(&state, &stored)))
+}
+
+// ---------------------------------------------------------------- reorder
+
+/// `POST /api/v1/workspaces/reorder`
+///
+/// 按数组下标整批写 `workspaces.position`（0 基）；不属于当前用户的 id 被忽略。
+/// 列表接口的排序是 `position nulls last, updated_at desc`：没参与重排的
+/// 工作区仍按"最近修改"排在后面。
+///
+/// 幂等：同一份 ids 重放结果相同；重复 id 只认第一次出现的位置。
+pub async fn reorder_workspaces(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<ReorderBody>,
+) -> Result<StatusCode, ApiError> {
+    if body.ids.len() > MAX_REORDER_IDS {
+        return Err(ApiError::BadRequest(format!(
+            "一次最多重排 {MAX_REORDER_IDS} 个工作区"
+        )));
+    }
+    let mut ids = Vec::with_capacity(body.ids.len());
+    for raw in &body.ids {
+        let id = parse_workspace_id(raw)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    state
+        .stores
+        .workspace
+        .reorder(&principal.user_id, &ids)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

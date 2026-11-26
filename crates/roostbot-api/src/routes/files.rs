@@ -1,31 +1,48 @@
-//! 工作区文件接口：列目录、读、写、删、上传。
+//! 工作区文件接口：列目录、读、写、删、单次上传，以及批次 1b 的进阶能力：
+//! 分片上传、流式下载、签名下载链接、路径解析、只读文件授权。
 //!
-//! **全部复用 `roostbot_tools::FileSystem`**：路径越界防护（先拒绝、再拼接、
-//! 最后 canonicalize 校验前缀）与写策略只有一套实现，这里只负责：
+//! **全部复用 `roostbot_tools::FileSystem` / `LocalFs`**：路径越界防护（先拒绝、
+//! 再拼接、最后 canonicalize 校验前缀）与写策略只有一套实现，这里只负责：
 //! 1. 组装每请求的文件系统（`workspaces::workspace_composite_fs`：默认后端 =
 //!    工作区目录，`.agents/user` / `.agents/workspace` / `.agents/skills` 是挂载点）；
 //! 2. 把 `ToolError` 映射成契约里的状态码与 `code`（[`map_file_error`]）；
-//! 3. HTTP 形状（JSON）。
+//! 3. HTTP 形状（JSON / 字节流）。
 //!
-//! 挂载点是"记忆 = 文件系统"的全部秘密：模型写 `.agents/user/a.md` 与写普通文件
-//! 走同一个接口，容量 / 越权 / 只读策略都在组合层判（见 `CompositeFs`）。
+//! **大文件不整块进内存**：下载走 `tokio::fs::File` + `ReaderStream`；分片上传的
+//! 合并逐片流式读写并边算 sha256，全部校验通过后 rename 到目标路径。
 //!
-//! 上传只有**单次**一种形状（`content_base64`），v1 不做分片/断点续传。
+//! 分片上传的临时片在 `<data_dir>/uploads/<upload_id>/`（[`AppState::uploads_root`]），
+//! 与工作区目录分开：未完成的上传不是工作区文件，取消时整目录删掉即可。
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path as StdPath, PathBuf};
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use roostbot_agent::tool::ToolError;
+use roostbot_core::WorkspaceId;
+use roostbot_core::hash::sha256_hex;
+use roostbot_store::{FileUpload, UploadStatus};
 use roostbot_tools::RemoveOutcome;
 use roostbot_tools::fs::MAX_WRITE_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
 
-use crate::auth::Principal;
+use crate::auth::{OptionalPrincipal, Principal};
 use crate::error::ApiError;
-use crate::routes::workspaces::{workspace_composite_fs, workspace_for};
+use crate::routes::workspace_ops::record_event;
+use crate::routes::workspaces::{
+    workspace_backend, workspace_by_id, workspace_composite_fs, workspace_for,
+};
+use crate::signing;
 use crate::state::AppState;
 use axum::http::Method;
 use axum::routing::{delete, get, post, put};
@@ -44,6 +61,22 @@ pub const ROUTES: &[Route] = &[
         || get(read_file),
     ),
     route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files/download",
+        || get(download_file),
+    ),
+    // 签名链接的落地端：不带 Bearer，令牌本身就是授权（见 `download_url`）。
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files/by-token",
+        || get(download_by_token),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files/download-url",
+        || get(download_url),
+    ),
+    route(
         Method::PUT,
         "/api/v1/workspaces/{workspace_id}/files/write",
         || put(write_file),
@@ -58,6 +91,36 @@ pub const ROUTES: &[Route] = &[
         "/api/v1/workspaces/{workspace_id}/files/upload",
         || post(upload_file),
     ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/uploads",
+        || post(init_upload),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}",
+        || get(get_upload),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}",
+        || delete(cancel_upload),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts",
+        || post(upload_part),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete",
+        || post(complete_upload),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/resolve",
+        || post(resolve_path),
+    ),
 ];
 
 /// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
@@ -71,6 +134,19 @@ const MAX_DEPTH: u32 = 5;
 
 /// 列目录默认路径：根目录。
 const ROOT_PATH: &str = ".";
+
+/// 分片大小默认值（8 MiB）与上限（16 MiB）。
+pub const DEFAULT_PART_SIZE: u64 = 8 * 1024 * 1024;
+pub const MAX_PART_SIZE: u64 = 16 * 1024 * 1024;
+
+/// 单次分片上传的总量上限（1 GiB）：只是防呆，不是配额。
+const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 分片数上限：防止用极小 `part_size` 把 parts map 撑爆。
+const MAX_PARTS: u64 = 10_000;
+
+/// 流式合并的缓冲区大小（64 KiB）。
+const MERGE_BUFFER: usize = 64 * 1024;
 
 // ---------------------------------------------------------------- 请求 / 响应
 
@@ -94,6 +170,9 @@ pub struct ReadFileQuery {
     /// 最多读取多少行；默认（也是上限）2000。
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 只读文件授权令牌（给了就不需要 Bearer）。
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +198,47 @@ pub struct UploadBody {
     pub content_base64: String,
     #[serde(default = "default_create_dirs")]
     pub create_dirs: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadUrlQuery {
+    pub path: String,
+    /// 有效期（秒）。默认与上限都是 300；只允许缩短。
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ByTokenQuery {
+    pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveBody {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadInitBody {
+    /// 目标路径（相对工作区根目录）。
+    pub path: String,
+    pub size_bytes: u64,
+    /// 分片大小，默认 8 MiB，上限 16 MiB。
+    #[serde(default)]
+    pub part_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadPartBody {
+    /// part 号，从 1 开始。
+    pub part_number: i32,
+    /// 该分片的字节（base64，标准字母表）。
+    pub content_base64: String,
 }
 
 const fn default_create_dirs() -> bool {
@@ -169,6 +289,47 @@ pub(crate) fn normalize_rel(raw: Option<&str>) -> String {
         .to_owned()
 }
 
+/// 把用户输入的路径规范化成**相对工作区根**的形态（分隔符 `/`，无 `.`/`..`）。
+///
+/// 这是 `resolve` / `download` / `file-grant` 共用的第一步；真正的越界判定
+/// （含符号链接逃逸）仍由 `LocalFs::resolve_for_read` 的五步完成。
+/// 错误里只回显用户给的相对路径，绝不带宿主绝对路径。
+pub(crate) fn normalize_relative(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::PathInvalid {
+            reason: "路径不能为空".to_owned(),
+        });
+    }
+    let bytes = trimmed.as_bytes();
+    // Windows 盘符（`C:`）与 UNC 前缀（`\\`）也算绝对路径：契约只接受相对形态。
+    let looks_absolute = trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
+    if looks_absolute || trimmed.contains('\0') {
+        return Err(ApiError::PathInvalid {
+            reason: format!("路径必须是工作区内的相对路径: {trimmed}"),
+        });
+    }
+
+    let mut parts = Vec::new();
+    for component in StdPath::new(trimmed).components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ApiError::PathInvalid {
+                    reason: format!("路径越界: {trimmed}"),
+                });
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(ROOT_PATH.to_owned());
+    }
+    Ok(parts.join("/"))
+}
+
 /// 删除工作区根目录是禁止的：`path="."` 会解析到根，空目录下会真把根删掉。
 pub(crate) fn reject_root_delete(path: &str) -> Result<(), ApiError> {
     let trimmed = path.trim();
@@ -178,6 +339,23 @@ pub(crate) fn reject_root_delete(path: &str) -> Result<(), ApiError> {
         });
     }
     Ok(())
+}
+
+fn upload_exists_error() -> ApiError {
+    ApiError::not_found_with(json!({ "code": "upload_not_found" }))
+}
+
+fn upload_state_error(code: &str) -> ApiError {
+    ApiError::conflict_with(json!({ "code": code }))
+}
+
+fn io_error(action: &str) -> ApiError {
+    tracing::error!(action, "文件 I/O 失败");
+    ApiError::Internal(format!("{action}失败"))
+}
+
+fn expired(expires_at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(expires_at).map_or(true, |time| time <= chrono::Utc::now())
 }
 
 // ---------------------------------------------------------------- 处理函数
@@ -217,26 +395,82 @@ pub async fn list_files(
 }
 
 /// `GET /api/v1/workspaces/{workspace_id}/files/read?path=&offset=&limit=`
+///
+/// 两种凭据：Bearer（工作区主人）或 `?token=`（file-grant，只读单文件）。
 pub async fn read_file(
     State(state): State<AppState>,
-    principal: Principal,
+    auth: OptionalPrincipal,
     AxumPath(workspace_id): AxumPath<String>,
     Query(query): Query<ReadFileQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let (workspace, principal) = read_context(
+        &state,
+        &auth,
+        &workspace_id,
+        query.token.as_deref(),
+        &query.path,
+    )
+    .await?;
     let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let path = normalize_relative(&query.path)?;
 
     let result = fs
-        .read_file(&query.path, query.offset.unwrap_or(1), query.limit)
+        .read_file(&path, query.offset.unwrap_or(1), query.limit)
         .await
         .map_err(map_file_error)?;
 
     Ok(Json(json!({
-        "path": query.path,
+        "path": path,
         "content": result.content,
         "truncated": result.truncated,
         "total_lines": result.total_lines,
     })))
+}
+
+/// 解析"这次读是谁在读"：Bearer 或 file-grant token。
+///
+/// 令牌分支的判序固定：**先验归属（工作区与令牌一致），再验过期，最后比路径**。
+/// 不给令牌的持有者任何"路径对不对"的探测信号：越权一律 403。
+async fn read_context(
+    state: &AppState,
+    auth: &OptionalPrincipal,
+    raw_workspace_id: &str,
+    token: Option<&str>,
+    raw_path: &str,
+) -> Result<(roostbot_protocol::Workspace, Principal), ApiError> {
+    let path = normalize_relative(raw_path)?;
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        let grant = state
+            .stores
+            .files_meta
+            .get_grant(token)
+            .await?
+            .ok_or_else(|| ApiError::forbidden_with(json!({ "code": "grant_invalid" })))?;
+        if grant.path != path {
+            return Err(ApiError::forbidden_with(
+                json!({ "code": "grant_scope_mismatch" }),
+            ));
+        }
+        if expired(&grant.expires_at) {
+            return Err(ApiError::forbidden_with(json!({ "code": "grant_expired" })));
+        }
+        let workspace = workspace_by_id(state, raw_workspace_id).await?;
+        if grant.workspace_id != workspace.id {
+            return Err(ApiError::forbidden_with(json!({ "code": "grant_invalid" })));
+        }
+        // 授权由主人签发：读写文件系统时用主人身份组挂载点（只读接口，不会写）。
+        let principal = Principal {
+            user_id: workspace.owner_id.clone(),
+        };
+        return Ok((workspace, principal));
+    }
+
+    let principal = auth
+        .0
+        .clone()
+        .ok_or_else(|| ApiError::Unauthorized("缺少 Bearer 凭据".to_owned()))?;
+    let workspace = workspace_for(state, &principal, raw_workspace_id).await?;
+    Ok((workspace, principal))
 }
 
 /// `PUT /api/v1/workspaces/{workspace_id}/files/write`
@@ -248,13 +482,22 @@ pub async fn write_file(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
     let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let path = normalize_relative(&body.path)?;
 
-    fs.write_file(&body.path, &body.content, body.create_dirs)
+    fs.write_file(&path, &body.content, body.create_dirs)
         .await
         .map_err(map_file_error)?;
 
+    record_event(
+        &state,
+        workspace.id,
+        "write",
+        json!({ "path": path, "size_bytes": body.content.len() }),
+    )
+    .await;
+
     Ok(Json(json!({
-        "path": body.path,
+        "path": path,
         "size_bytes": body.content.len(),
     })))
 }
@@ -269,26 +512,29 @@ pub async fn delete_entry(
     Query(query): Query<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
     reject_root_delete(&query.path)?;
+    let path = normalize_relative(&query.path)?;
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
     let fs = workspace_composite_fs(&state, &principal, &workspace)?;
 
-    let outcome = fs.remove(&query.path).await.map_err(map_file_error)?;
-    tracing::debug!(
-        workspace = %workspace.id,
-        path = %query.path,
-        kind = match outcome {
-            RemoveOutcome::File => "file",
-            RemoveOutcome::Dir => "dir",
-        },
-        "已删除工作区文件"
-    );
+    let outcome = fs.remove(&path).await.map_err(map_file_error)?;
+    let kind = match outcome {
+        RemoveOutcome::File => "file",
+        RemoveOutcome::Dir => "dir",
+    };
+    tracing::debug!(workspace = %workspace.id, path = %path, kind, "已删除工作区文件");
+    record_event(
+        &state,
+        workspace.id,
+        "delete",
+        json!({ "path": path, "kind": kind }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/v1/workspaces/{workspace_id}/files/upload`
 ///
-/// v1 只有**单次**上传：JSON `{path, content_base64}`。分片（`files/uploads/*`）
-/// 与 `download-url` 留给批次 2（见 `docs/batches/README.md`）。
+/// **单次**上传：JSON `{path, content_base64}`，≤1 MiB。大文件走 `files/uploads/*`。
 pub async fn upload_file(
     State(state): State<AppState>,
     principal: Principal,
@@ -297,6 +543,7 @@ pub async fn upload_file(
 ) -> Result<impl IntoResponse, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
     let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let path = normalize_relative(&body.path)?;
 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(body.content_base64.trim())
@@ -310,21 +557,744 @@ pub async fn upload_file(
     let content = String::from_utf8(bytes)
         .map_err(|_| ApiError::BadRequest("content_base64 解码后不是合法 UTF-8".to_owned()))?;
 
-    fs.write_file(&body.path, &content, body.create_dirs)
+    fs.write_file(&path, &content, body.create_dirs)
         .await
         .map_err(map_file_error)?;
 
     tracing::info!(
         workspace = %workspace.id,
-        path = %body.path,
+        path = %path,
         size = content.len(),
         "单次上传完成"
     );
+    record_event(
+        &state,
+        workspace.id,
+        "upload",
+        json!({ "path": path, "size_bytes": content.len() }),
+    )
+    .await;
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "path": body.path,
+            "path": path,
             "size_bytes": content.len(),
         })),
     ))
+}
+
+// ---------------------------------------------------------------- 分片上传
+
+/// `POST /api/v1/workspaces/{workspace_id}/files/uploads`
+///
+/// init 就把目标路径与写权限判掉：分片收完才发现写不进去，用户已经白传了。
+pub async fn init_upload(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(workspace_id): AxumPath<String>,
+    Json(body): Json<UploadInitBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let backend = workspace_backend(&state, &workspace)?;
+    let path = normalize_relative(&body.path)?;
+    if path == ROOT_PATH {
+        return Err(ApiError::PathInvalid {
+            reason: "上传目标是文件，不是工作区根目录".to_owned(),
+        });
+    }
+    // 先判路径与写权限：目标已存在且是目录 → 400。
+    let target = backend.resolve_for_write(&path).map_err(map_file_error)?;
+    if target.is_dir() {
+        return Err(ApiError::PathInvalid {
+            reason: format!("上传目标是目录: {path}"),
+        });
+    }
+    if body.size_bytes > MAX_UPLOAD_BYTES {
+        return Err(ApiError::payload_too_large_with(json!({
+            "code": "upload_too_large",
+            "max_bytes": MAX_UPLOAD_BYTES,
+        })));
+    }
+
+    let part_size = body.part_size.unwrap_or(DEFAULT_PART_SIZE);
+    if part_size == 0 || part_size > MAX_PART_SIZE {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "part_size_invalid",
+            "max_bytes": MAX_PART_SIZE,
+        })));
+    }
+    let parts_expected = if body.size_bytes == 0 {
+        0
+    } else {
+        body.size_bytes.div_ceil(part_size)
+    };
+    if parts_expected > MAX_PARTS {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "too_many_parts",
+            "max_parts": MAX_PARTS,
+        })));
+    }
+
+    let upload_id = Uuid::now_v7();
+    let dir = upload_dir(&state, upload_id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| io_error("创建分片临时目录"))?;
+    let upload = FileUpload {
+        id: upload_id,
+        workspace_id: workspace.id,
+        path,
+        size_bytes: body.size_bytes,
+        part_size,
+        parts: BTreeMap::new(),
+        status: UploadStatus::Receiving,
+        sha256: None,
+        completed_bytes: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    if let Err(err) = state.stores.files_meta.create_upload(upload).await {
+        // 元数据没写成：把刚建的空临时目录清掉（不留孤儿目录）。
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err(err.into());
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "upload_id": upload_id,
+            "part_size": part_size,
+            "parts_expected": parts_expected,
+        })),
+    ))
+}
+
+/// `POST /api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts`
+///
+/// **按 part 号幂等**：重传同号覆盖，计数不翻倍（`parts` 是一次原子 map 写）。
+pub async fn upload_part(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((workspace_id, upload_id)): AxumPath<(String, String)>,
+    Json(body): Json<UploadPartBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let upload = load_upload(&state, workspace.id, &upload_id).await?;
+    if upload.status != UploadStatus::Receiving {
+        return Err(upload_state_error("upload_not_receiving"));
+    }
+
+    let expected = upload.parts_expected();
+    if body.part_number < 1 || body.part_number > expected {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "part_number_invalid",
+            "parts_expected": expected,
+        })));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body.content_base64.trim())
+        .map_err(|err| ApiError::BadRequest(format!("content_base64 不是合法 base64: {err}")))?;
+    let expected_len = expected_part_len(&upload, body.part_number);
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != expected_len {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "part_size_mismatch",
+            "part_number": body.part_number,
+            "expected_bytes": expected_len,
+            "actual_bytes": bytes.len(),
+        })));
+    }
+
+    let sha256 = sha256_hex(&bytes);
+    let dir = upload_dir(&state, upload.id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| io_error("创建分片临时目录"))?;
+    tokio::fs::write(dir.join(part_file_name(body.part_number)), &bytes)
+        .await
+        .map_err(|_| io_error("写入分片"))?;
+
+    let Some(stored) = state
+        .stores
+        .files_meta
+        .set_upload_part(workspace.id, upload.id, body.part_number, &sha256)
+        .await?
+    else {
+        // 状态在写完盘之后被改（取消 / 另一个 complete 抢到 CAS）：按 409 报。
+        return Err(upload_state_error("upload_not_receiving"));
+    };
+
+    Ok(Json(json!({
+        "part_number": body.part_number,
+        "sha256": sha256,
+        "received": stored.received_parts().len(),
+    })))
+}
+
+/// `GET /api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}`
+pub async fn get_upload(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((workspace_id, upload_id)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let upload = load_upload(&state, workspace.id, &upload_id).await?;
+    // 已完成的上传临时目录已经清掉；此时"缺片"没有意义，返回空列表。
+    let missing = if upload.status == UploadStatus::Completed {
+        Vec::new()
+    } else {
+        missing_parts_in(&upload, &upload_dir(&state, upload.id))
+    };
+    Ok(Json(json!({
+        "status": upload.status.as_str(),
+        "received_parts": upload.received_parts(),
+        "missing_parts": missing,
+        "part_size": upload.part_size,
+        "size_bytes": upload.size_bytes,
+        "parts_expected": upload.parts_expected(),
+    })))
+}
+
+/// `DELETE /api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}`
+pub async fn cancel_upload(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((workspace_id, upload_id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let upload = load_upload(&state, workspace.id, &upload_id).await?;
+
+    if state
+        .stores
+        .files_meta
+        .delete_upload(workspace.id, upload.id)
+        .await?
+        .is_none()
+    {
+        return Err(upload_exists_error());
+    }
+    // 临时片清理失败不该让"取消"变成 500：行已经删了，重试也拿不到 upload_id。
+    if let Err(err) = tokio::fs::remove_dir_all(upload_dir(&state, upload.id)).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(upload = %upload.id, error = %err, "清理分片临时目录失败");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete`
+///
+/// 校验顺序（固定）：
+/// 1. 状态：completed → 幂等返回记录的 sha256/bytes；canceled → 409；completing → 409；
+/// 2. CAS `receiving → completing`（并发 complete 只有一个赢家）；
+/// 3. 全部 part 到齐（元数据 + 磁盘）；
+/// 4. 逐片 sha256 与上传时记录一致；
+/// 5. 总字节数 == `size_bytes`；
+/// 6. 流式合并 + 整体 sha256，最后 rename 到目标路径。
+///
+/// 3–5 任一失败都把 CAS 放回 `receiving`：客户端补齐分片后可以重试 complete。
+pub async fn complete_upload(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((workspace_id, upload_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let upload = load_upload(&state, workspace.id, &upload_id).await?;
+
+    match upload.status {
+        UploadStatus::Completed => return Ok(completed_response(&upload)),
+        UploadStatus::Canceled => return Err(upload_state_error("upload_canceled")),
+        UploadStatus::Completing => return Err(upload_state_error("upload_in_progress")),
+        UploadStatus::Receiving => {}
+    }
+
+    // CAS：并发 complete 里只有一个能拿到行，其余一律 409 `upload_in_progress`。
+    let Some(upload) = state
+        .stores
+        .files_meta
+        .claim_upload_complete(workspace.id, upload.id)
+        .await?
+    else {
+        return Err(upload_state_error("upload_in_progress"));
+    };
+
+    let dir = upload_dir(&state, upload.id);
+    let missing = missing_parts_in(&upload, &dir);
+    if !missing.is_empty() {
+        state
+            .stores
+            .files_meta
+            .reopen_upload(workspace.id, upload.id)
+            .await?;
+        return Err(ApiError::conflict_with(json!({
+            "code": "upload_incomplete",
+            "missing_parts": missing,
+        })));
+    }
+
+    let backend = workspace_backend(&state, &workspace)?;
+    let target = backend
+        .resolve_for_write(&upload.path)
+        .map_err(map_file_error)?;
+    let merged = merge_parts(&upload, &target, &dir).await;
+    let sha256 = match merged {
+        Ok(sha256) => sha256,
+        Err(err) => {
+            // 校验失败一律把 CAS 放回去，否则这个 upload 永远卡在 completing。
+            state
+                .stores
+                .files_meta
+                .reopen_upload(workspace.id, upload.id)
+                .await?;
+            return Err(match err {
+                MergeError::MissingPart(part) => ApiError::conflict_with(json!({
+                    "code": "upload_incomplete",
+                    "missing_parts": [part],
+                })),
+                MergeError::PartMismatch(part) => ApiError::conflict_with(json!({
+                    "code": "part_checksum_mismatch",
+                    "part_number": part,
+                })),
+                MergeError::SizeMismatch { expected, actual } => ApiError::conflict_with(json!({
+                    "code": "upload_size_mismatch",
+                    "expected_bytes": expected,
+                    "actual_bytes": actual,
+                })),
+                MergeError::Io(message) => {
+                    tracing::error!(upload = %upload.id, error = %message, "合并分片失败");
+                    ApiError::Internal("合并分片失败".to_owned())
+                }
+            });
+        }
+    };
+
+    let bytes = upload.size_bytes;
+    let Some(finished) = state
+        .stores
+        .files_meta
+        .finish_upload(workspace.id, upload.id, &sha256, bytes)
+        .await?
+    else {
+        // 极罕见的竞态：CAS 放回后又被人完成。按"已完成"幂等返回。
+        let latest = load_upload(&state, workspace.id, &upload_id).await?;
+        return Ok(completed_response(&latest));
+    };
+    // 分片目录已无用；清理失败只记日志（文件已经落盘）。
+    if let Err(err) = tokio::fs::remove_dir_all(&dir).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(upload = %finished.id, error = %err, "清理分片临时目录失败");
+    }
+    record_event(
+        &state,
+        workspace.id,
+        "upload",
+        json!({
+            "path": finished.path,
+            "bytes": finished.completed_bytes.unwrap_or(bytes),
+            "sha256": finished.sha256,
+            "upload_id": finished.id,
+        }),
+    )
+    .await;
+
+    Ok(completed_response(&finished))
+}
+
+fn completed_response(upload: &FileUpload) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "path": upload.path,
+            "bytes": upload.completed_bytes.unwrap_or(upload.size_bytes),
+            "sha256": upload.sha256,
+        })),
+    )
+}
+
+async fn load_upload(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    raw_upload_id: &str,
+) -> Result<FileUpload, ApiError> {
+    let upload_id = raw_upload_id
+        .parse::<Uuid>()
+        .map_err(|_| upload_exists_error())?;
+    state
+        .stores
+        .files_meta
+        .get_upload(workspace_id, upload_id)
+        .await?
+        .ok_or_else(upload_exists_error)
+}
+
+fn upload_dir(state: &AppState, upload_id: Uuid) -> PathBuf {
+    state.uploads_root().join(upload_id.to_string())
+}
+
+fn part_file_name(part_number: i32) -> String {
+    format!("{part_number}.part")
+}
+
+fn expected_part_len(upload: &FileUpload, part_number: i32) -> u64 {
+    let expected = upload.parts_expected();
+    if part_number < expected {
+        return upload.part_size;
+    }
+    let consumed = upload
+        .part_size
+        .saturating_mul(u64::try_from(part_number - 1).unwrap_or(u64::MAX));
+    upload.size_bytes.saturating_sub(consumed)
+}
+
+/// 带临时目录的缺片判定（`complete` 用）：元数据有但磁盘没有也算缺。
+fn missing_parts_in(upload: &FileUpload, dir: &StdPath) -> Vec<i32> {
+    let expected = upload.parts_expected();
+    (1..=expected)
+        .filter(|part| {
+            !upload.parts.contains_key(part) || !dir.join(part_file_name(*part)).is_file()
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- 流式下载
+
+/// `GET /api/v1/workspaces/{workspace_id}/files/download?path=`
+///
+/// **流式**：不把整个文件读进内存；`Content-Length` 来自 metadata，
+/// `Content-Disposition` 给浏览器一个安全的文件名。
+pub async fn download_file(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<DownloadQuery>,
+) -> Result<Response, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let backend = workspace_backend(&state, &workspace)?;
+    let path = normalize_relative(&query.path)?;
+    let target = backend.resolve_for_read(&path).map_err(map_file_error)?;
+    stream_file(&target, &path).await
+}
+
+/// `GET /api/v1/workspaces/{workspace_id}/files/download-url?path=&ttl_seconds=`
+///
+/// 返回**带签名**的临时 URL（≤5 分钟）。URL 里只有令牌，没有宿主路径，
+/// 也没有工作区相对路径明文（路径在签名载荷里，base64 只是一层编码，
+/// 不是机密性——所以要缩短有效期，见 `signing` 模块注释）。
+pub async fn download_url(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<DownloadUrlQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let backend = workspace_backend(&state, &workspace)?;
+    let path = normalize_relative(&query.path)?;
+    let target = backend.resolve_for_read(&path).map_err(map_file_error)?;
+    let metadata = tokio::fs::metadata(&target)
+        .await
+        .map_err(|_| ApiError::NotFound("文件不存在".to_owned()))?;
+    if metadata.is_dir() {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "download_target_is_directory",
+        })));
+    }
+
+    // 只允许缩短：超过上限按上限截断（不放宽契约）。
+    let ttl = signing::clamp_ttl(query.ttl_seconds);
+    let expires_at = signing::now_unix() + i64::try_from(ttl).unwrap_or(i64::MAX);
+    let token = signing::encode_token(state.secrets.as_ref(), workspace.id, &path, expires_at);
+    Ok(Json(json!({
+        "url": format!(
+            "/api/v1/workspaces/{}/files/by-token?token={token}",
+            workspace.id
+        ),
+        "expires_at": signing::rfc3339_of(expires_at),
+    })))
+}
+
+/// `GET /api/v1/workspaces/{workspace_id}/files/by-token?token=`
+///
+/// **不需要 Bearer**：令牌本身就是授权。只认签名里的 workspace/path，
+/// 路由里的 workspace_id 只用于一致性校验。
+pub async fn download_by_token(
+    State(state): State<AppState>,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<ByTokenQuery>,
+) -> Result<Response, ApiError> {
+    let claims = signing::decode_token(state.secrets.as_ref(), &query.token).map_err(|err| {
+        let code = match err {
+            signing::DownloadUrlError::Expired => "url_expired",
+            signing::DownloadUrlError::Invalid => "url_invalid",
+        };
+        ApiError::forbidden_with(json!({ "code": code }))
+    })?;
+    let workspace = workspace_by_id(&state, &workspace_id).await?;
+    if claims.workspace_id != workspace.id {
+        return Err(ApiError::forbidden_with(json!({ "code": "url_invalid" })));
+    }
+    let backend = workspace_backend(&state, &workspace)?;
+    let target = backend
+        .resolve_for_read(&claims.path)
+        .map_err(map_file_error)?;
+    stream_file(&target, &claims.path).await
+}
+
+async fn stream_file(target: &StdPath, rel_path: &str) -> Result<Response, ApiError> {
+    let metadata = tokio::fs::metadata(target).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ApiError::NotFound("文件不存在".to_owned())
+        } else {
+            ApiError::Internal("读取文件失败".to_owned())
+        }
+    })?;
+    if metadata.is_dir() {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "download_target_is_directory",
+        })));
+    }
+    let file = tokio::fs::File::open(target)
+        .await
+        .map_err(|_| ApiError::Internal("打开文件失败".to_owned()))?;
+    let length = metadata.len();
+    let filename = rel_path.rsplit('/').next().unwrap_or("download");
+    let disposition = format!("attachment; filename=\"{}\"", sanitize_filename(filename));
+
+    // `ReaderStream` 按块读：8 MiB 的文件在内存里始终只有一个块。
+    let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&length.to_string())
+            .map_err(|_| ApiError::Internal("Content-Length 头非法".to_owned()))?,
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition)
+            .map_err(|_| ApiError::Internal("Content-Disposition 头非法".to_owned()))?,
+    );
+    Ok(response)
+}
+
+/// 头值里只允许安全的文件名字符；非 ASCII 与引号/控制字符替换成 `_`。
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ' | '~') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "download".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+// ---------------------------------------------------------------- 路径解析
+
+/// `POST /api/v1/workspaces/{workspace_id}/files/resolve`
+///
+/// 把用户输入的路径规范化成相对工作区根的形态；越界/非法 → 400 `path_invalid`。
+/// 不存在的合法路径返回 `{exists:false}`，不报 404（前端用它做"文件是否存在"探测）。
+/// 响应只给相对路径，**没有任何宿主绝对路径**。
+pub async fn resolve_path(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(workspace_id): AxumPath<String>,
+    Json(body): Json<ResolveBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let backend = workspace_backend(&state, &workspace)?;
+    let path = normalize_relative(&body.path)?;
+    let target = backend.resolve_for_read(&path).map_err(map_file_error)?;
+
+    let (exists, is_dir, size_bytes) = match tokio::fs::metadata(&target).await {
+        Ok(metadata) => (true, metadata.is_dir(), metadata.len()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, false, 0),
+        Err(_) => {
+            return Err(ApiError::Internal("读取路径元数据失败".to_owned()));
+        }
+    };
+    Ok(Json(json!({
+        "path": path,
+        "exists": exists,
+        "is_dir": is_dir,
+        "size_bytes": size_bytes,
+    })))
+}
+
+// ---------------------------------------------------------------- 分片合并
+
+#[derive(Debug)]
+enum MergeError {
+    MissingPart(i32),
+    PartMismatch(i32),
+    SizeMismatch { expected: u64, actual: u64 },
+    Io(String),
+}
+
+/// 逐片流式读、边算 sha256、边写临时文件；全部校验通过后 rename 到目标路径。
+///
+/// 失败时删临时文件；**不**动目标文件（合并完成前它不可见）。
+/// rename 在同一个父目录里做，所以是原子的：读者要么看到旧文件，要么看到新文件。
+async fn merge_parts(
+    upload: &FileUpload,
+    target: &StdPath,
+    dir: &StdPath,
+) -> Result<String, MergeError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| MergeError::Io("目标路径没有父目录".to_owned()))?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|err| MergeError::Io(err.to_string()))?;
+    let tmp = parent.join(format!(
+        ".roostbot-upload-{}-{}.tmp",
+        upload.id,
+        Uuid::now_v7().simple()
+    ));
+
+    let result = merge_into(upload, dir, &tmp).await;
+    match result {
+        Ok(sha256) => {
+            tokio::fs::rename(&tmp, target)
+                .await
+                .map_err(|err| MergeError::Io(err.to_string()))?;
+            Ok(sha256)
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            Err(err)
+        }
+    }
+}
+
+async fn merge_into(
+    upload: &FileUpload,
+    dir: &StdPath,
+    tmp: &StdPath,
+) -> Result<String, MergeError> {
+    let mut output = tokio::fs::File::create(tmp)
+        .await
+        .map_err(|err| MergeError::Io(err.to_string()))?;
+    let mut whole = Sha256::new();
+    let mut total = 0_u64;
+    let expected = upload.parts_expected();
+
+    for part_number in 1..=expected {
+        let recorded = upload
+            .parts
+            .get(&part_number)
+            .ok_or(MergeError::MissingPart(part_number))?;
+        let part_path = dir.join(part_file_name(part_number));
+        let mut file = tokio::fs::File::open(&part_path)
+            .await
+            .map_err(|_| MergeError::MissingPart(part_number))?;
+        let mut part_hasher = Sha256::new();
+        let mut buffer = vec![0_u8; MERGE_BUFFER];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .await
+                .map_err(|err| MergeError::Io(err.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            part_hasher.update(&buffer[..read]);
+            whole.update(&buffer[..read]);
+            output
+                .write_all(&buffer[..read])
+                .await
+                .map_err(|err| MergeError::Io(err.to_string()))?;
+            total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        }
+        if &hex_bytes(&part_hasher.finalize()) != recorded {
+            return Err(MergeError::PartMismatch(part_number));
+        }
+    }
+
+    output
+        .flush()
+        .await
+        .map_err(|err| MergeError::Io(err.to_string()))?;
+    drop(output);
+    if total != upload.size_bytes {
+        return Err(MergeError::SizeMismatch {
+            expected: upload.size_bytes,
+            actual: total,
+        });
+    }
+    Ok(hex_bytes(&whole.finalize()))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_relative_rejects_escapes_and_absolute_paths() {
+        for bad in [
+            "../etc/passwd",
+            "docs/../../etc/passwd",
+            "/etc/passwd",
+            "\\windows\\system32",
+            "C:/windows",
+            "a\0b",
+            "",
+            "   ",
+        ] {
+            assert!(
+                matches!(normalize_relative(bad), Err(ApiError::PathInvalid { .. })),
+                "应拒绝 {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_relative_collapses_dot_segments() {
+        assert_eq!(normalize_relative("./docs//a.txt").unwrap(), "docs/a.txt");
+        assert_eq!(normalize_relative(".").unwrap(), ROOT_PATH);
+        assert_eq!(normalize_relative("./").unwrap(), ROOT_PATH);
+        assert_eq!(normalize_relative(" a.txt ").unwrap(), "a.txt");
+    }
+
+    #[test]
+    fn sanitize_filename_strips_header_unsafe_chars() {
+        assert_eq!(sanitize_filename("a\"b\nc.txt"), "a_b_c.txt");
+        assert_eq!(sanitize_filename("报告.md"), "__.md");
+        assert_eq!(sanitize_filename(""), "download");
+    }
+
+    #[test]
+    fn part_file_name_is_stable() {
+        assert_eq!(part_file_name(1), "1.part");
+        assert_eq!(part_file_name(42), "42.part");
+    }
+
+    #[test]
+    fn reject_root_delete_only_rejects_root_forms() {
+        for root in [".", "./", "/", "", "  "] {
+            assert!(reject_root_delete(root).is_err(), "应拒绝删除 {root:?}");
+        }
+        assert!(reject_root_delete("a.txt").is_ok());
+        assert!(reject_root_delete("docs").is_ok());
+    }
 }

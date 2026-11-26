@@ -52,6 +52,9 @@ impl Harness {
         let memory = Arc::new(DiskMemoryStore::new(data_dir.path()).with_limits(limits));
         let state = AppState::builder(settings, None)
             .with_memory_store(memory)
+            // 制品快照走内存实现：契约测试不该往仓库里写 `data/artifacts`
+            // （批次 1b 的"从工作区路径发布"会真的 append 一个版本）。
+            .with_artifact_blobs(Arc::new(roostbot_api::artifacts::FakeBlobs::new()))
             .build();
         Self {
             app: router(state),

@@ -104,6 +104,13 @@ impl WorkspaceStore for PgWorkspaceStore {
             .map_err(|err| db_error(&err))
     }
 
+    async fn reorder(&self, user_id: &str, ids: &[WorkspaceId]) -> Result<(), StoreError> {
+        let raw: Vec<uuid::Uuid> = ids.iter().map(WorkspaceId::as_uuid).collect();
+        WorkspaceRepo::reorder(&self.pool, user_id, &raw)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
     async fn ensure_home(&self, workspace: Workspace) -> Result<Workspace, StoreError> {
         let new = NewWorkspace {
             id: workspace.id,

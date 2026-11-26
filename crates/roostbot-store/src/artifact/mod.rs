@@ -120,6 +120,11 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
     /// 新建制品（种子数据 / 批次 4b 的发布工具用）。id 冲突返回 [`StoreError::Conflict`]。
     async fn create(&self, artifact: NewArtifact) -> Result<Artifact, StoreError>;
     async fn get(&self, artifact_id: Uuid) -> Result<Artifact, StoreError>;
+    /// 该工作区下的全部制品（含未发布版本的），按 `updated_at desc` 排序。
+    ///
+    /// 工作区级制品列表（批次 1b）用它；归属过滤由 API 层做
+    /// （`workspace_for` 已经保证工作区属于调用方）。
+    async fn list_by_workspace(&self, workspace_id: Uuid) -> Result<Vec<Artifact>, StoreError>;
     async fn update(&self, artifact_id: Uuid, patch: ArtifactPatch)
     -> Result<Artifact, StoreError>;
     /// 绑定线程；`None` 解绑（覆盖式，一个制品只绑一个线程）。

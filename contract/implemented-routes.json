@@ -48,12 +48,28 @@
     "path": "/api/v1/workspaces/{workspace_id}"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/workspaces/reorder"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/files"
   },
   {
     "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/files/read"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/download"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/by-token"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/download-url"
   },
   {
     "method": "PUT",
@@ -66,6 +82,30 @@
   {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/files/upload"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/uploads"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/resolve"
   },
   {
     "method": "GET",
@@ -178,6 +218,14 @@
   {
     "method": "POST",
     "path": "/api/v1/artifacts/{artifact_id}/comments/read"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/artifacts"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/artifacts"
   },
   {
     "method": "GET",
@@ -918,5 +966,29 @@
   {
     "method": "POST",
     "path": "/api/v1/computers/{computer_id}/browser-quality"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/duplicate"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/refresh"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/events"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/file-grant"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/chart-annotations"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/chart-annotations"
   }
 ]

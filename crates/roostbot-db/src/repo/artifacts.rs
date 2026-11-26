@@ -134,6 +134,23 @@ impl ArtifactRepo {
         Ok(inserted > 0)
     }
 
+    /// 某工作区下的全部制品（含未发布版本的），按最近修改排序。
+    ///
+    /// 工作区级制品列表（批次 1b）用它；`workspace_id` 上有索引
+    /// （`0006_artifacts.sql` 的 `artifacts_by_workspace`）。
+    pub async fn list_by_workspace(
+        pool: &PgPool,
+        workspace_id: Uuid,
+    ) -> Result<Vec<ArtifactRow>, sqlx::Error> {
+        sqlx::query_as::<_, ArtifactRow>(&format!(
+            "select {ARTIFACT_COLUMNS} from artifacts where workspace_id = $1 \
+             order by updated_at desc, id desc"
+        ))
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await
+    }
+
     pub async fn get(pool: &PgPool, artifact_id: Uuid) -> Result<Option<ArtifactRow>, sqlx::Error> {
         sqlx::query_as::<_, ArtifactRow>(&format!(
             "select {ARTIFACT_COLUMNS} from artifacts where id = $1"

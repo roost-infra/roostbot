@@ -44,6 +44,7 @@ pub mod subagents;
 pub mod threads;
 pub mod users;
 pub mod wechat;
+pub mod workspace_ops;
 pub mod workspaces;
 
 use axum::http::Method;
@@ -138,6 +139,8 @@ pub fn modules() -> Vec<Module> {
         billing::module(),
         // 批次 11：电脑（机器）与 SSH 自带机；桌面入口在模块内统一 501。
         computers::module(),
+        // 批次 1b：工作区管理（复制 / 刷新 / 重排之外的变更流 / 文件授权 / 图表批注）。
+        workspace_ops::module(),
     ]
 }
 

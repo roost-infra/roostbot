@@ -50,7 +50,7 @@ roostbot-code-mode = { path = "crates/roostbot-code-mode" }
 roostbot-compaction = { path = "crates/roostbot-compaction" }
 roostbot-api = { path = "crates/roostbot-api" }
 
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "fs", "io-util"] }
 axum = { version = "0.8", features = ["macros"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors", "request-id", "timeout", "compression-gzip", "catch-panic"] }
@@ -58,6 +58,8 @@ http = "1"
 futures-util = "0.3"
 async-stream = "0.3"
 tokio-stream = "0.1"
+# 流式下载：`ReaderStream` 把 `tokio::fs::File` 变成 `Body`（不整文件进内存）。
+tokio-util = { version = "0.7", features = ["io"] }
 
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros",

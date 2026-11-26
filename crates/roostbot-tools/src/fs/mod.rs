@@ -176,6 +176,22 @@ impl LocalFs {
         ToolError::InvalidArgs(format!("路径越界: {rel}"))
     }
 
+    /// 解析成根内的绝对路径（**只读场景**，不判写权限）。
+    ///
+    /// HTTP 面要流式下载 / 解析路径时需要真实路径；路径安全仍然只有 [`Self::resolve`]
+    /// 这一套五步（先拒绝、再拼接、最后 canonicalize 校验前缀），不要在别处再写一遍。
+    /// 返回值只在服务端使用，绝不进响应体。
+    pub fn resolve_for_read(&self, rel: &str) -> Result<PathBuf, ToolError> {
+        self.resolve(rel)
+    }
+
+    /// 解析成根内的绝对路径，并判写权限（分片上传合并写目标文件用）。
+    pub fn resolve_for_write(&self, rel: &str) -> Result<PathBuf, ToolError> {
+        let target = self.resolve(rel)?;
+        self.ensure_writable(rel, &target)?;
+        Ok(target)
+    }
+
     /// 把相对路径解析成 `root` 内的绝对路径。
     ///
     /// 顺序固定：**先拒绝、再拼接、最后校验**。

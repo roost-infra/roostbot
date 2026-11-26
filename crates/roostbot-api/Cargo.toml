@@ -36,6 +36,8 @@ tokio = { workspace = true }
 futures-util = { workspace = true }
 async-stream = { workspace = true }
 tokio-stream = { workspace = true }
+# 流式下载（`ReaderStream`）：大文件不进内存，批次 1b。
+tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

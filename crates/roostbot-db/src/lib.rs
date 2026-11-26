@@ -41,4 +41,8 @@ pub use repo::users::{
     ApiKeyRepo, ApiKeyRow, PreferencesRepo, TradingPermissionRepo, TradingPermissionRow, UserRepo,
     UserRow,
 };
+pub use repo::workspace_files::{
+    ChartAnnotationRow, FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow,
+    WorkspaceFilesRepo,
+};
 pub use repo::workspaces::{NewWorkspace, WorkspaceRepo, WorkspaceRow};
