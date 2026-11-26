@@ -286,11 +286,9 @@ pub async fn post_message(
         Err(roostbot_store::StoreError::NotFound(_)) => None,
         Err(err) => return Err(err.into()),
     };
-    let current = state.thread_models.get(thread_id).or_else(|| {
-        stored_thread
-            .as_ref()
-            .and_then(|thread| thread.settings.model.clone())
-    });
+    let current = stored_thread
+        .as_ref()
+        .and_then(|thread| thread.settings.model.clone());
 
     // 模型一旦选定就不可改：换模型 = 新线程（上下文语义不同）。
     if let (Some(current), Some(requested)) = (&current, &requested)
@@ -305,7 +303,7 @@ pub async fn post_message(
 
     // 校验顺序与契约 §4 一致：存在 → visible → tier → provider key。
     let selected = requested
-        .or(current)
+        .or(current.clone())
         .unwrap_or_else(|| state.catalog.default_key().to_owned());
     let plan = plan_tier(&principal);
     let resolved = state
@@ -322,8 +320,7 @@ pub async fn post_message(
         }
     })?;
 
-    // 校验通过后才建线程。内存存储会把 `settings.model` 一起存下来；
-    // Postgres 目前没有写 settings 的接口，`thread_models` 补进程内的一份。
+    // 校验通过后才建线程，并把选中的模型写进线程设置（两种存储都落库）。
     state
         .store
         .create(
@@ -348,8 +345,18 @@ pub async fn post_message(
         }
         Err(err) => return Err(err.into()),
     }
-    // 赢下并发准入后才登记模型：输掉 409 的请求不该改线程的模型。
-    state.thread_models.set(thread_id, selected.clone());
+    // 赢下并发准入后才落模型：输掉 409 的请求不该改线程的设置。
+    if current.as_deref() != Some(selected.as_str()) {
+        state
+            .store
+            .set_settings(
+                thread_id,
+                roostbot_protocol::item::ThreadSettings {
+                    model: Some(selected.clone()),
+                },
+            )
+            .await?;
+    }
 
     state.admission.try_acquire_turn(run_id).map_err(|err| {
         // admission 失败：把刚抢到的 run 放掉，否则这个线程会被永久锁住。
@@ -423,13 +430,10 @@ pub async fn get_thread(
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     let stored = state.store.load(thread_id).await?;
-    let Some(mut thread) = stored.thread else {
+    let Some(thread) = stored.thread else {
         return Err(ApiError::NotFound("线程不存在".to_owned()));
     };
-    // 进程内登记优先（Postgres 还没写 settings）；没有登记时保留存储里的值。
-    if let Some(model) = state.thread_models.get(thread_id) {
-        thread.settings.model = Some(model);
-    }
+    // 设置直接从存储读（两种存储都落库，不再需要进程内登记）。
 
     // 游标分页：`after` 是线程内 seq，不是偏移量。
     let page = roostbot_core::PageRequest::normalized(query.limit, query.after);

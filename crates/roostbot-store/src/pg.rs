@@ -111,6 +111,26 @@ impl ThreadStore for PgThreadStore {
             Err(err) => Err(db_error(&err)),
         }
     }
+    async fn set_settings(
+        &self,
+        thread_id: ThreadId,
+        settings: roostbot_protocol::item::ThreadSettings,
+    ) -> Result<(), StoreError> {
+        let payload = serde_json::to_value(&settings)
+            .map_err(|err| StoreError::Unavailable(format!("设置序列化失败: {err}")))?;
+        let affected =
+            sqlx::query("update threads set settings = $2, updated_at = now() where id = $1")
+                .bind(thread_id.as_uuid())
+                .bind(payload)
+                .execute(&self.pool)
+                .await
+                .map_err(|err| db_error(&err))?
+                .rows_affected();
+        if affected == 0 {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        Ok(())
+    }
 }
 
 /// 数据库行 → 协议线程。遗留行的 `workspace_id` 为空时用 nil UUID 占位。

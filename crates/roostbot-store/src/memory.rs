@@ -130,6 +130,20 @@ impl ThreadStore for MemoryThreadStore {
         entry.running = Some(run_id);
         Ok(())
     }
+    async fn set_settings(
+        &self,
+        thread_id: ThreadId,
+        settings: roostbot_protocol::item::ThreadSettings,
+    ) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get_mut(&thread_id)
+            .ok_or(StoreError::NotFound(thread_id))?;
+        if let Some(thread) = entry.thread.as_mut() {
+            thread.settings = settings;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

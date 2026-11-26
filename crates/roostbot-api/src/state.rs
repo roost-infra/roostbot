@@ -1,11 +1,11 @@
 //! 应用状态。所有 handler 只拿这一个东西。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
-use roostbot_core::{Settings, ThreadId};
+use roostbot_core::Settings;
 use roostbot_store::{MemoryThreadStore, PgThreadStore, ThreadStore};
 use sqlx::PgPool;
 
@@ -35,44 +35,8 @@ pub struct AppState {
     ///
     /// v1 的限制：`ThreadStore` 还没有写 `settings` 的接口，所以这里在进程内记录一份
     /// （内存存储同时也会把 `settings.model` 写进线程；Postgres 目前只读不写）。
-    /// 接上存储侧的 `set_settings` 后删掉这个结构即可，读写点只在 `routes/threads.rs`。
-    pub thread_models: ThreadModels,
     /// 构造失败的模型：下一次 `GET /v1/models` 标 `available: false`。
     failed_models: Arc<Mutex<HashSet<String>>>,
-}
-
-/// 进程内的"线程 → 模型 key"登记表。按 `ThreadId` 去重，克隆共享同一份。
-#[derive(Debug, Clone, Default)]
-pub struct ThreadModels {
-    inner: Arc<Mutex<HashMap<ThreadId, String>>>,
-}
-
-impl ThreadModels {
-    #[must_use]
-    pub fn get(&self, thread_id: ThreadId) -> Option<String> {
-        self.inner
-            .lock()
-            .expect("线程模型表锁未被毒化")
-            .get(&thread_id)
-            .cloned()
-    }
-
-    pub fn set(&self, thread_id: ThreadId, model: String) {
-        self.inner
-            .lock()
-            .expect("线程模型表锁未被毒化")
-            .insert(thread_id, model);
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner.lock().expect("线程模型表锁未被毒化").len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 impl AppState {
@@ -122,7 +86,6 @@ impl AppState {
             store,
             catalog,
             model_factory,
-            thread_models: ThreadModels::default(),
             failed_models: Arc::new(Mutex::new(HashSet::new())),
         }
     }

@@ -15,21 +15,11 @@
       "key": "deepseek-v4.1-flash",
       "display_name": "DeepSeek V4.1 Flash",
       "provider": "deepseek",
-      "model_id": "deepseek-chat",
+      "model_id": "deepseek-v4.1-flash",
       "tier": 0,
       "visible": true,
-      "context_window": 128000,
+      "context_window": 1000000,
       "reasoning_efforts": []
-    },
-    {
-      "key": "claude-opus-5-5",
-      "display_name": "Claude Opus 5.5",
-      "provider": "anthropic",
-      "model_id": "claude-opus-5-5",
-      "tier": 3,
-      "visible": true,
-      "context_window": 200000,
-      "reasoning_efforts": ["low", "medium", "high"]
     }
   ],
   "providers": {
@@ -40,10 +30,6 @@
     "deepseek": {
       "base_url": "https://api.deepseek.com/v1",
       "api_key_env": "ROOSTBOT_DEEPSEEK_API_KEY"
-    },
-    "anthropic": {
-      "base_url": "https://api.anthropic.com/v1",
-      "api_key_env": "ROOSTBOT_ANTHROPIC_API_KEY"
     }
   }
 }

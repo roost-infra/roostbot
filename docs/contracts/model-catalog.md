@@ -70,6 +70,15 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 }
 ```
 
+### 部署前必须核对的三件事
+
+1. **只支持 OpenAI 兼容协议**：`roostbot-providers` 目前只有一个适配器。清单里放
+   Anthropic / Gemini 原生协议会**看起来能用、实际调不通**——加 provider 必须先加适配器。
+   （所以 v1 清单里只有 `echo` 与 `deepseek`。）
+2. **`base_url` 与 `model_id` 是部署事实**，不同部署的网关不同；默认值只是示例。
+   改动只动 `models.json`，不动代码。
+3. **`context_window` 影响压缩时机**：填小了会过早压缩（安全），填大了会等到撞墙才压（危险）。
+
 三条硬约束（dsalpha 的教训）：
 
 1. **密钥永不进清单**，清单里只放 `api_key_env` 变量名；

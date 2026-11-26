@@ -76,6 +76,16 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 已被占用时返回 [`StoreError::Conflict`]，API 据此回 409 `turn_in_progress`。
     /// 必须先于 admission 槽位调用——否则会"占了槽再失败"，白占一个名额。
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError>;
+
+    /// 覆写线程设置（目前只有 `model`）。
+    ///
+    /// 单独一个方法而不是走 `append`：设置不是事件，没有先后顺序语义，
+    /// 也不需要回放。线程不存在时返回 `NotFound`。
+    async fn set_settings(
+        &self,
+        thread_id: ThreadId,
+        settings: roostbot_protocol::item::ThreadSettings,
+    ) -> Result<(), StoreError>;
 }
 
 /// 一个 turn 的视图。
