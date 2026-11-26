@@ -54,6 +54,7 @@ just worker        # 另开一个终端跑后台任务
 依赖方向单向：`core ← protocol ← db/agent ← tools/wire ← api ← apps`。
 注意 `roostbot-agent` **不依赖** `roostbot-protocol`：引擎只发内部事件，映射在 `roostbot-wire`（ADR 0007）。**不允许反向，也不允许平级互赖。**
 
+运行时策略见 ADR 0010：默认 `native`（自带 loop），ACP harness 可选。
 多 agent 与"两套协议"的设计参考了本机 Codex 源码，取舍记录在
 `docs/design/codex-notes.md`、ADR 0006（多 agent）与 ADR 0007（事件分层）。
 

@@ -8,6 +8,14 @@
 
 ---
 
+## 0. 默认 runtime 是自带 loop
+
+决策见 ADR 0010：**`native`（`roostbot-agent` 的 loop）是默认**，ACP harness 是可选。
+理由：差异化能力（平台工具、交易审批、PTC 沙箱执行、上下文策略、用量归因）只能在 loop 里；
+ACP 的权限桥接当前是坏的，且 harness 自带工具会绕过我们的 ExecPolicy。
+
+前端不需要知道这件事——`GET /v1/runtimes` 第一天就返回 `native` 一项，选择器形状不变。
+
 ## 1. 四层，两层容易混
 
 ```text
@@ -63,6 +71,7 @@ trait AgentSession {
 
 | harness | 协议 | 入口 |
 |---|---|---|
+| **native**（平台自带 loop） | 进程内，无子进程 | `roostbot-agent` |
 | DSH | **ACP**（Agent Client Protocol） | `dsh --profile acp` |
 | Grok Build | ACP | `grok agent stdio` |
 | Claude Code | ACP | `claude-code-acp` 适配器 |
@@ -76,14 +85,14 @@ trait AgentSession {
 
 ## 3. 能力矩阵（决定 UI 能不能开某些功能）
 
-| 能力 | dsh | claude-code | codex | grok-build | hermes |
-|---|---|---|---|---|---|
-| streaming | ✅ | — | — | ✅ | ✅ |
-| tools | native | native | native | native | native |
-| permissions | bridge | bridge | bridge | **native** | bridge |
-| resume | ✅ | — | — | — | — |
-| subagents | — | — | — | ✅ | — |
-| mcp | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 能力 | **native** | dsh | claude-code | codex | grok-build | hermes |
+|---|---|---|---|---|---|---|
+| streaming | ✅ | ✅ | — | — | ✅ | ✅ |
+| resume | ✅ | ✅ | — | — | — | — |
+| subagents | ✅ | — | — | — | ✅ | — |
+| tools | native | native | native | native | native | native |
+| permissions | bridge | bridge | bridge | bridge | **native** | bridge |
+| mcp | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 UI 用法：
 

@@ -17,6 +17,8 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentRuntimeKind {
+    /// 平台自带 loop（在本进程内跑，不 spawn 子进程）。
+    Native,
     Dsh,
     ClaudeCode,
     Codex,
@@ -29,6 +31,7 @@ impl AgentRuntimeKind {
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
+            Self::Native => "native",
             Self::Dsh => "dsh",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
@@ -102,6 +105,21 @@ pub enum PermissionCapability {
 /// 各 harness 的默认能力（对齐 roost-cloud 的 `defaultCapabilities`）。
 #[must_use]
 pub fn default_capabilities(kind: &AgentRuntimeKind) -> AgentCapabilities {
+    // 自带 loop 全能力；外部 harness 按各自实测。
+    if kind == &AgentRuntimeKind::Native {
+        return AgentCapabilities {
+            streaming: true,
+            tools: ToolCapability::Native,
+            permissions: PermissionCapability::Bridge,
+            images_input: true,
+            images_output: false,
+            resume: true,
+            subagents: true,
+            mcp: true,
+            models: Vec::new(),
+        };
+    }
+
     let streaming = matches!(
         kind,
         AgentRuntimeKind::Dsh | AgentRuntimeKind::GrokBuild | AgentRuntimeKind::Hermes
@@ -331,12 +349,22 @@ mod tests {
     }
 
     #[test]
-    fn builtin_descriptors_cover_the_four_harnesses() {
+    fn builtin_descriptors_cover_the_four_external_harnesses() {
+        // native 是进程内的，不需要 spawn，所以不在描述符表里。
         let kinds: Vec<String> = builtin_descriptors()
             .into_iter()
             .map(|d| d.kind.as_str().to_owned())
             .collect();
         assert_eq!(kinds, ["dsh", "grok-build", "claude-code", "codex"]);
+    }
+
+    #[test]
+    fn native_runtime_has_full_capabilities() {
+        let caps = default_capabilities(&AgentRuntimeKind::Native);
+        assert!(caps.streaming);
+        assert!(caps.resume);
+        assert!(caps.subagents);
+        assert_eq!(caps.permissions, PermissionCapability::Bridge);
     }
 
     #[test]

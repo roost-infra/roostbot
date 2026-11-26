@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
+    /// 平台自带的 agent loop（`roostbot-agent`）。差异化能力都在这里。
+    Native,
     Dsh,
     ClaudeCode,
     Codex,
@@ -26,6 +28,7 @@ impl RuntimeKind {
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
+            Self::Native => "native",
             Self::Dsh => "dsh",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
