@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::artifacts::source::ArtifactSourceError;
 use crate::artifacts::{SnapshotError, collect_snapshot, generate_share_code};
 use crate::auth::Principal;
-use crate::error::ApiError;
+use crate::error::artifact::ArtifactError;
 use crate::state::AppState;
 use axum::http::Method;
 use axum::routing::{delete, get, patch, post, put};
@@ -206,12 +206,12 @@ impl CommentView {
     }
 }
 
-fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, ApiError> {
+fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, ArtifactError> {
     raw.parse::<Uuid>()
-        .map_err(|_| ApiError::BadRequest(format!("{field} 不是合法 UUID")))
+        .map_err(|_| ArtifactError::BadRequest(format!("{field} 不是合法 UUID")))
 }
 
-async fn load_artifact(state: &AppState, artifact_id: Uuid) -> Result<Artifact, ApiError> {
+async fn load_artifact(state: &AppState, artifact_id: Uuid) -> Result<Artifact, ArtifactError> {
     Ok(state.stores.artifact.get(artifact_id).await?)
 }
 
@@ -219,7 +219,7 @@ async fn view(
     state: &AppState,
     principal: &Principal,
     artifact: Artifact,
-) -> Result<ArtifactView, ApiError> {
+) -> Result<ArtifactView, ArtifactError> {
     let open_comments = state
         .stores
         .artifact
@@ -285,7 +285,7 @@ pub async fn get_artifact(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<ArtifactView>, ApiError> {
+) -> Result<Json<ArtifactView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let artifact = load_artifact(&state, artifact_id).await?;
     Ok(Json(view(&state, &principal, artifact).await?))
@@ -296,7 +296,7 @@ pub async fn patch_artifact(
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
     Json(body): Json<PatchBody>,
-) -> Result<Json<ArtifactView>, ApiError> {
+) -> Result<Json<ArtifactView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let patch = ArtifactPatch {
@@ -312,7 +312,7 @@ pub async fn list_versions(
     State(state): State<AppState>,
     _principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<Vec<VersionView>>, ApiError> {
+) -> Result<Json<Vec<VersionView>>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let versions = state.stores.artifact.versions(artifact_id).await?;
@@ -326,14 +326,14 @@ pub async fn put_binding(
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
     Json(body): Json<BindingBody>,
-) -> Result<Json<ArtifactView>, ApiError> {
+) -> Result<Json<ArtifactView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let raw_thread = body
         .thread_id
-        .ok_or_else(|| ApiError::BadRequest("缺少 thread_id".to_owned()))?;
+        .ok_or_else(|| ArtifactError::BadRequest("缺少 thread_id".to_owned()))?;
     let thread_id = raw_thread
         .parse::<ThreadId>()
-        .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))?;
+        .map_err(|_| ArtifactError::BadRequest("thread_id 不是合法 UUID".to_owned()))?;
     load_artifact(&state, artifact_id).await?;
     let artifact = state
         .stores
@@ -347,7 +347,7 @@ pub async fn delete_binding(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<ArtifactView>, ApiError> {
+) -> Result<Json<ArtifactView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let artifact = state.stores.artifact.set_binding(artifact_id, None).await?;
@@ -360,7 +360,7 @@ pub async fn publish(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<ArtifactView>, ApiError> {
+) -> Result<Json<ArtifactView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let artifact = load_artifact(&state, artifact_id).await?;
     let snapshot = collect_snapshot(
@@ -391,12 +391,12 @@ pub async fn publish(
     let seq = artifact
         .latest_seq
         .checked_add(1)
-        .ok_or_else(|| ApiError::Internal("版本号溢出".to_owned()))?;
+        .ok_or_else(|| ArtifactError::Internal("版本号溢出".to_owned()))?;
     state
         .artifact_blobs
         .write_version(artifact_id, seq, &snapshot.files)
         .await
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
+        .map_err(|err| ArtifactError::Internal(err.to_string()))?;
 
     let version = ArtifactVersion {
         artifact_id,
@@ -421,25 +421,25 @@ pub async fn unshare(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<ArtifactView>, ApiError> {
+) -> Result<Json<ArtifactView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let artifact = state.stores.artifact.set_share(artifact_id, None).await?;
     Ok(Json(view(&state, &principal, artifact).await?))
 }
 
-fn snapshot_error(err: SnapshotError, path: &str) -> ApiError {
+fn snapshot_error(err: SnapshotError, path: &str) -> ArtifactError {
     match err {
-        SnapshotError::TooManyFiles | SnapshotError::TooManyBytes => ApiError::ArtifactTooLarge {
+        SnapshotError::TooManyFiles | SnapshotError::TooManyBytes => ArtifactError::TooLarge {
             reason: err.reason(),
         },
-        SnapshotError::EmptyDirectory => ApiError::InvalidPath(path.to_owned()),
+        SnapshotError::EmptyDirectory => ArtifactError::InvalidPath(path.to_owned()),
         SnapshotError::Source(
             ArtifactSourceError::InvalidPath(path)
             | ArtifactSourceError::NotFound(path)
             | ArtifactSourceError::IsDirectory(path),
-        ) => ApiError::InvalidPath(path),
-        SnapshotError::Source(ArtifactSourceError::Io(message)) => ApiError::Internal(message),
+        ) => ArtifactError::InvalidPath(path),
+        SnapshotError::Source(ArtifactSourceError::Io(message)) => ArtifactError::Internal(message),
     }
 }
 
@@ -449,7 +449,7 @@ pub async fn list_comments(
     State(state): State<AppState>,
     _principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<Vec<CommentView>>, ApiError> {
+) -> Result<Json<Vec<CommentView>>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let comments = state.stores.artifact.comments(artifact_id).await?;
@@ -461,14 +461,14 @@ pub async fn create_comment(
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
     Json(body): Json<CommentBody>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let artifact = load_artifact(&state, artifact_id).await?;
     let text = comment_text(body.body.as_deref())?;
     if let Some(seq) = body.version_seq
         && (seq < 1 || seq > artifact.latest_seq)
     {
-        return Err(ApiError::BadRequest(format!(
+        return Err(ArtifactError::BadRequest(format!(
             "version_seq 超出范围（当前最新版本 {}）",
             artifact.latest_seq
         )));
@@ -487,7 +487,7 @@ pub async fn create_comment(
         .await?;
     let location = format!("/api/v1/artifacts/{artifact_id}/comments/{}", comment.id);
     let location = HeaderValue::from_str(&location)
-        .map_err(|_| ApiError::Internal("Content-Location 头非法".to_owned()))?;
+        .map_err(|_| ArtifactError::Internal("Content-Location 头非法".to_owned()))?;
     Ok((
         StatusCode::CREATED,
         [(header::CONTENT_LOCATION, location)],
@@ -501,7 +501,7 @@ pub async fn update_comment(
     principal: Principal,
     AxumPath((raw, raw_comment)): AxumPath<(String, String)>,
     Json(body): Json<UpdateCommentBody>,
-) -> Result<Json<CommentView>, ApiError> {
+) -> Result<Json<CommentView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let comment_id = parse_uuid(&raw_comment, "comment_id")?;
     let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
@@ -511,7 +511,7 @@ pub async fn update_comment(
         .artifact
         .update_comment(comment.artifact_id, comment_id, &text)
         .await?
-        .ok_or_else(|| ApiError::NotFound("评论不存在".to_owned()))?;
+        .ok_or(ArtifactError::CommentNotFound)?;
     Ok(Json(CommentView::of(&updated)))
 }
 
@@ -519,7 +519,7 @@ pub async fn delete_comment(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath((raw, raw_comment)): AxumPath<(String, String)>,
-) -> Result<Json<CommentView>, ApiError> {
+) -> Result<Json<CommentView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let comment_id = parse_uuid(&raw_comment, "comment_id")?;
     let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
@@ -528,7 +528,7 @@ pub async fn delete_comment(
         .artifact
         .delete_comment(comment.artifact_id, comment_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound("评论不存在".to_owned()))?;
+        .ok_or(ArtifactError::CommentNotFound)?;
     Ok(Json(CommentView::of(&deleted)))
 }
 
@@ -537,7 +537,7 @@ pub async fn mark_comments_read(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<serde_json::Value>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     state
@@ -553,7 +553,7 @@ async fn owned_open_comment(
     principal: &Principal,
     artifact_id: Uuid,
     comment_id: Uuid,
-) -> Result<ArtifactComment, ApiError> {
+) -> Result<ArtifactComment, ArtifactError> {
     load_artifact(state, artifact_id).await?;
     let comment = state
         .stores
@@ -561,20 +561,20 @@ async fn owned_open_comment(
         .comment(artifact_id, comment_id)
         .await?
         .filter(|comment| comment.deleted_at.is_none())
-        .ok_or_else(|| ApiError::NotFound("评论不存在".to_owned()))?;
+        .ok_or(ArtifactError::CommentNotFound)?;
     if comment.author != principal.user_id {
-        return Err(ApiError::ArtifactForbidden);
+        return Err(ArtifactError::Forbidden);
     }
     Ok(comment)
 }
 
-fn comment_text(raw: Option<&str>) -> Result<String, ApiError> {
+fn comment_text(raw: Option<&str>) -> Result<String, ArtifactError> {
     let text = raw.unwrap_or_default().trim();
     if text.is_empty() {
-        return Err(ApiError::BadRequest("评论正文不能为空".to_owned()));
+        return Err(ArtifactError::BadRequest("评论正文不能为空".to_owned()));
     }
     if text.chars().count() > MAX_COMMENT_CHARS {
-        return Err(ApiError::BadRequest(format!(
+        return Err(ArtifactError::BadRequest(format!(
             "评论正文超过 {MAX_COMMENT_CHARS} 字符"
         )));
     }

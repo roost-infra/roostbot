@@ -22,6 +22,7 @@ use serde_json::json;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::error::mcp::McpError;
 use crate::routes::mcp::parse_workspace;
 use crate::state::AppState;
 use axum::http::Method;
@@ -81,9 +82,9 @@ impl std::fmt::Debug for SecretBody {
     }
 }
 
-fn workspace_from(query: &VaultQuery) -> Result<WorkspaceId, ApiError> {
+fn workspace_from(query: &VaultQuery) -> Result<WorkspaceId, McpError> {
     let Some(raw) = query.workspace_id.as_deref() else {
-        return Err(ApiError::bad_request_with(json!({
+        return Err(McpError::bad_request(json!({
             "code": "workspace_id_required",
             "hint": "vault 按工作区隔离，请带 ?workspace_id=",
         })));
@@ -103,20 +104,20 @@ fn valid_secret_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
 }
 
-fn invalid_secret_name(name: &str) -> ApiError {
-    ApiError::bad_request_with(json!({
+fn invalid_secret_name(name: &str) -> McpError {
+    McpError::bad_request(json!({
         "code": "invalid_secret_name",
         "name": name,
         "pattern": SECRET_NAME_PATTERN,
     }))
 }
 
-fn required_value(body: &SecretBody) -> Result<&str, ApiError> {
+fn required_value(body: &SecretBody) -> Result<&str, McpError> {
     body.value
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            ApiError::bad_request_with(json!({
+            McpError::bad_request(json!({
                 "code": "value_required",
                 "message": "value 不能为空",
             }))
@@ -134,7 +135,7 @@ pub async fn list_secrets(
     State(state): State<AppState>,
     _principal: Principal,
     Query(query): Query<VaultQuery>,
-) -> Result<Json<Vec<McpVaultSecret>>, ApiError> {
+) -> Result<Json<Vec<McpVaultSecret>>, McpError> {
     let workspace_id = workspace_from(&query)?;
     let secrets = state.stores.mcp.list_secrets(workspace_id).await?;
     Ok(Json(secrets))
@@ -146,7 +147,7 @@ pub async fn create_secret(
     _principal: Principal,
     Query(query): Query<VaultQuery>,
     Json(body): Json<SecretBody>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, McpError> {
     let workspace_id = workspace_from(&query)?;
     let Some(name) = body.name.clone() else {
         return Err(invalid_secret_name(""));
@@ -160,7 +161,7 @@ pub async fn create_secret(
     let ciphertext = state
         .secrets
         .seal(value)
-        .map_err(|err| crate::error::ApiError::Internal(format!("secret 封装失败: {err}")))?;
+        .map_err(|err| McpError::from(ApiError::Internal(format!("secret 封装失败: {err}"))))?;
     let fingerprint = state.secrets.fingerprint(value);
     let secret = state
         .stores
@@ -183,7 +184,7 @@ pub async fn update_secret(
     AxumPath(name): AxumPath<String>,
     Query(query): Query<VaultQuery>,
     Json(body): Json<SecretBody>,
-) -> Result<Json<McpVaultSecret>, ApiError> {
+) -> Result<Json<McpVaultSecret>, McpError> {
     let workspace_id = workspace_from(&query)?;
     if !valid_secret_name(&name) {
         return Err(invalid_secret_name(&name));
@@ -193,7 +194,7 @@ pub async fn update_secret(
     let ciphertext = state
         .secrets
         .seal(value)
-        .map_err(|err| crate::error::ApiError::Internal(format!("secret 封装失败: {err}")))?;
+        .map_err(|err| McpError::from(ApiError::Internal(format!("secret 封装失败: {err}"))))?;
     let fingerprint = state.secrets.fingerprint(value);
     let secret = state
         .stores
@@ -209,7 +210,7 @@ pub async fn delete_secret(
     _principal: Principal,
     AxumPath(name): AxumPath<String>,
     Query(query): Query<VaultQuery>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, McpError> {
     let workspace_id = workspace_from(&query)?;
     state.stores.mcp.delete_secret(workspace_id, &name).await?;
     Ok(StatusCode::NO_CONTENT)

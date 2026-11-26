@@ -2,6 +2,14 @@
 //!
 //! **形状是契约**：FastAPI 默认返回 `{"detail": "…"}`，前端按这个解析。
 //! 所以这里固定输出同名结构，不做 RFC 7807 那套。
+//!
+//! [`ApiError`] 只保留**跨模块**的变体（参数非法 / 鉴权 / 冲突 / 内部错误等）；
+//! 模块自己的错误形状（`artifact_*`、MCP 的机器可读码）由 `error/artifact.rs`
+//! 与 `error/mcp.rs` 各自实现 [`axum::response::IntoResponse`]，handler 直接返回
+//! 模块错误，不再往这里加变体与三个 match。
+
+pub mod artifact;
+pub mod mcp;
 
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -51,21 +59,12 @@ pub enum ApiError {
         model: String,
         reason: String,
     },
-    /// 制品不存在（404 + 对象 form 的 detail）。
-    ArtifactNotFound(String),
-    /// 无权修改该制品/评论（403 + 对象 form 的 detail）。
-    ArtifactForbidden,
-    /// 目录制品超过上限（400 + 对象 form 的 detail）。
-    ArtifactTooLarge {
-        reason: &'static str,
-    },
-    /// 制品路径非法/不存在（400 + 对象 form 的 detail）。
-    InvalidPath(String),
     /// 语义明确的错误，`detail` 是对象。
     ///
     /// 状态码由下面的构造器固定，handler 只选择"哪一类错误"，不拼数字
-    /// （AGENTS.md 第 5 条）。用于 MCP 这类需要在 `detail` 里带 `code` /
-    /// `name` / `limit` / `index` 的契约。
+    /// （AGENTS.md 第 5 条）。用于审批 / 用户这类还没拆模块错误、又需要在
+    /// `detail` 里带 `code` 的契约；新模块优先自带错误类型（见
+    /// `error/artifact.rs` 与 `error/mcp.rs`）。
     Structured {
         status: StatusCode,
         message: String,
@@ -77,16 +76,12 @@ impl ApiError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_)
-            | Self::PathInvalid { .. }
-            | Self::ModelUnavailable { .. }
-            | Self::ArtifactTooLarge { .. }
-            | Self::InvalidPath(_) => StatusCode::BAD_REQUEST,
-            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) | Self::WriteDenied | Self::ArtifactForbidden => {
-                StatusCode::FORBIDDEN
+            Self::BadRequest(_) | Self::PathInvalid { .. } | Self::ModelUnavailable { .. } => {
+                StatusCode::BAD_REQUEST
             }
-            Self::NotFound(_) | Self::ArtifactNotFound(_) => StatusCode::NOT_FOUND,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) | Self::WriteDenied => StatusCode::FORBIDDEN,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_)
             | Self::TurnInProgress { .. }
             | Self::DirectoryNotEmpty
@@ -110,16 +105,12 @@ impl ApiError {
             | Self::TooManyRequests(d)
             | Self::ServiceUnavailable(d)
             | Self::NotImplemented(d)
-            | Self::Internal(d)
-            | Self::ArtifactNotFound(d)
-            | Self::InvalidPath(d) => d,
+            | Self::Internal(d) => d,
             Self::TurnInProgress { .. } => "该线程已有在跑的回合",
             Self::PathInvalid { .. } => "路径非法",
             Self::ModelUnavailable { message, .. } | Self::Structured { message, .. } => message,
             Self::ModelImmutable { .. } => "线程的模型不可更改",
             Self::ModelInitFailed { .. } => "模型初始化失败",
-            Self::ArtifactForbidden => "无权操作该制品",
-            Self::ArtifactTooLarge { reason } => reason,
             Self::WriteDenied => "写入被策略禁止",
             Self::DirectoryNotEmpty => "目录非空",
         }
@@ -157,19 +148,6 @@ impl ApiError {
             Self::ModelInitFailed { model, reason } => serde_json::json!({
                 "code": "model_init_failed",
                 "model": model,
-                "reason": reason,
-            }),
-            Self::ArtifactNotFound(artifact_id) => serde_json::json!({
-                "code": "artifact_not_found",
-                "artifact_id": artifact_id,
-            }),
-            Self::ArtifactForbidden => serde_json::json!({ "code": "artifact_forbidden" }),
-            Self::ArtifactTooLarge { reason } => serde_json::json!({
-                "code": "artifact_too_large",
-                "reason": reason,
-            }),
-            Self::InvalidPath(reason) => serde_json::json!({
-                "code": "invalid_path",
                 "reason": reason,
             }),
             Self::PathInvalid { reason } => serde_json::json!({
@@ -298,34 +276,6 @@ impl From<crate::admission::AtCapacity> for ApiError {
     }
 }
 
-impl From<roostbot_store::McpStoreError> for ApiError {
-    fn from(err: roostbot_store::McpStoreError) -> Self {
-        use roostbot_store::McpStoreError;
-        match err {
-            // 契约：不区分"不存在"与"无权查看"，统一 404。
-            McpStoreError::ServerNotFound(name) => {
-                Self::not_found_with(json!({ "code": "server_not_found", "name": name }))
-            }
-            McpStoreError::ServerExists(name) => {
-                Self::conflict_with(json!({ "code": "server_exists", "name": name }))
-            }
-            McpStoreError::SecretNotFound(name) => {
-                Self::not_found_with(json!({ "code": "secret_not_found", "name": name }))
-            }
-            McpStoreError::SecretExists(name) => {
-                Self::conflict_with(json!({ "code": "secret_exists", "name": name }))
-            }
-            McpStoreError::TooManyServers { limit } => {
-                Self::conflict_with(json!({ "code": "too_many_servers", "limit": limit }))
-            }
-            McpStoreError::Unavailable(message) => {
-                tracing::error!(error = %message, "MCP 存储不可用");
-                Self::service_unavailable_with(json!({ "code": "mcp_store_unavailable" }))
-            }
-        }
-    }
-}
-
 impl From<roostbot_store::StoreError> for ApiError {
     fn from(err: roostbot_store::StoreError) -> Self {
         use roostbot_store::StoreError;
@@ -334,9 +284,10 @@ impl From<roostbot_store::StoreError> for ApiError {
             StoreError::NotFound(_)
             | StoreError::WorkspaceNotFound(_)
             | StoreError::UserNotFound => Self::NotFound(err.to_string()),
-            StoreError::ArtifactNotFound(artifact_id) => {
-                Self::ArtifactNotFound(artifact_id.to_string())
-            }
+            StoreError::ArtifactNotFound(artifact_id) => Self::not_found_with(json!({
+                "code": "artifact_not_found",
+                "artifact_id": artifact_id,
+            })),
             StoreError::Conflict(_) => Self::Conflict(err.to_string()),
             StoreError::Unavailable(_) => {
                 tracing::error!(error = %err, "线程存储不可用");

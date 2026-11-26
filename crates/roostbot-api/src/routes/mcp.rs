@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::auth::Principal;
-use crate::error::ApiError;
+use crate::error::mcp::McpError;
 use crate::state::AppState;
 use axum::http::Method;
 use axum::routing::{delete, get, patch, post, put};
@@ -240,7 +240,7 @@ impl ConfigError {
         }
     }
 
-    fn into_api_error(self) -> ApiError {
+    fn into_mcp_error(self) -> McpError {
         let code = self.code();
         let detail = match self {
             Self::InvalidTransport(raw) => json!({ "code": code, "transport": raw }),
@@ -251,7 +251,7 @@ impl ConfigError {
                 json!({ "code": code, "transport": transport.as_str() })
             }
         };
-        ApiError::bad_request_with(detail)
+        McpError::bad_request(detail)
     }
 }
 
@@ -285,9 +285,9 @@ impl ServerBody {
 }
 
 /// `workspace_id` 解析失败 → 400 对象体（路径参数格式错）。
-pub(crate) fn parse_workspace(raw: &str) -> Result<WorkspaceId, ApiError> {
+pub(crate) fn parse_workspace(raw: &str) -> Result<WorkspaceId, McpError> {
     raw.parse::<WorkspaceId>().map_err(|_| {
-        ApiError::bad_request_with(json!({
+        McpError::bad_request(json!({
             "code": "invalid_workspace_id",
             "workspace_id": raw,
         }))
@@ -306,16 +306,16 @@ fn valid_server_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
 }
 
-fn invalid_server_name(name: &str) -> ApiError {
-    ApiError::bad_request_with(json!({
+fn invalid_server_name(name: &str) -> McpError {
+    McpError::bad_request(json!({
         "code": "invalid_name",
         "name": name,
         "pattern": SERVER_NAME_PATTERN,
     }))
 }
 
-fn import_invalid(index: usize, reason: impl Into<String>) -> ApiError {
-    ApiError::bad_request_with(json!({
+fn import_invalid(index: usize, reason: impl Into<String>) -> McpError {
+    McpError::bad_request(json!({
         "code": "import_invalid",
         "index": index,
         "reason": reason.into(),
@@ -323,8 +323,8 @@ fn import_invalid(index: usize, reason: impl Into<String>) -> ApiError {
 }
 
 /// 沙箱未就绪：discover / probe 的统一 503。
-fn sandbox_not_ready(workspace_id: Option<&str>) -> ApiError {
-    ApiError::service_unavailable_with(json!({
+fn sandbox_not_ready(workspace_id: Option<&str>) -> McpError {
+    McpError::service_unavailable(json!({
         "code": "sandbox_not_ready",
         "workspace_id": workspace_id,
         "hint": "先启动工作区",
@@ -337,7 +337,7 @@ async fn ensure_secret_refs(
     workspace_id: WorkspaceId,
     env_refs: &[String],
     header_refs: &[String],
-) -> Result<(), ApiError> {
+) -> Result<(), McpError> {
     if env_refs.is_empty() && header_refs.is_empty() {
         return Ok(());
     }
@@ -345,7 +345,7 @@ async fn ensure_secret_refs(
     let existing: HashSet<&str> = secrets.iter().map(|secret| secret.name.as_str()).collect();
     for name in env_refs.iter().chain(header_refs) {
         if !existing.contains(name.as_str()) {
-            return Err(ApiError::bad_request_with(json!({
+            return Err(McpError::bad_request(json!({
                 "code": "secret_missing",
                 "name": name,
             })));
@@ -369,7 +369,7 @@ pub async fn create_server(
     _principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
     Json(body): Json<ServerBody>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let Some(name) = body.name.clone() else {
         return Err(invalid_server_name(""));
@@ -379,7 +379,7 @@ pub async fn create_server(
     }
     let draft = body
         .into_draft(name.clone())
-        .map_err(ConfigError::into_api_error)?;
+        .map_err(ConfigError::into_mcp_error)?;
     ensure_secret_refs(&state, workspace_id, &draft.env_refs, &draft.header_refs).await?;
 
     let server = state.stores.mcp.create_server(workspace_id, draft).await?;
@@ -392,7 +392,7 @@ pub async fn list_workspace_servers(
     State(state): State<AppState>,
     _principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
-) -> Result<Json<Vec<ServerView>>, ApiError> {
+) -> Result<Json<Vec<ServerView>>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let servers = state.stores.mcp.list_servers(workspace_id).await?;
     Ok(Json(servers.iter().map(ServerView::of).collect()))
@@ -404,7 +404,7 @@ pub async fn update_server(
     _principal: Principal,
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
     Json(body): Json<ServerBody>,
-) -> Result<Json<ServerView>, ApiError> {
+) -> Result<Json<ServerView>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     if !valid_server_name(&name) {
         return Err(invalid_server_name(&name));
@@ -412,7 +412,7 @@ pub async fn update_server(
     if let Some(requested) = &body.name
         && requested != &name
     {
-        return Err(ApiError::bad_request_with(json!({
+        return Err(McpError::bad_request(json!({
             "code": "name_mismatch",
             "name": requested,
             "path_name": name,
@@ -422,7 +422,7 @@ pub async fn update_server(
     let before = state.stores.mcp.get_server(workspace_id, &name).await?;
     let draft = body
         .into_draft(name.clone())
-        .map_err(ConfigError::into_api_error)?;
+        .map_err(ConfigError::into_mcp_error)?;
     ensure_secret_refs(&state, workspace_id, &draft.env_refs, &draft.header_refs).await?;
 
     // 契约 §6：换了 command/url/参数/密钥就是换了能力，approval_rules 必须撤销。
@@ -448,7 +448,7 @@ pub async fn delete_server(
     State(state): State<AppState>,
     _principal: Principal,
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     state.stores.mcp.delete_server(workspace_id, &name).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -460,10 +460,10 @@ pub async fn set_server_enabled(
     _principal: Principal,
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
     Json(body): Json<EnabledBody>,
-) -> Result<Json<ServerView>, ApiError> {
+) -> Result<Json<ServerView>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let Some(enabled) = body.enabled else {
-        return Err(ApiError::bad_request_with(json!({
+        return Err(McpError::bad_request(json!({
             "code": "invalid_enabled",
             "message": "enabled 必须是布尔值",
         })));
@@ -485,7 +485,7 @@ pub async fn import_servers(
     _principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
     Json(body): Json<ImportBody>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let entries = body.into_entries();
     if entries.is_empty() {
@@ -551,7 +551,7 @@ pub async fn discover_server(
     State(_state): State<AppState>,
     _principal: Principal,
     AxumPath((workspace_id, _name)): AxumPath<(String, String)>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let raw = workspace_id.to_string();
     Err(sandbox_not_ready(Some(&raw)))
@@ -564,7 +564,7 @@ pub async fn server_tools(
     State(state): State<AppState>,
     _principal: Principal,
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
-) -> Result<Json<ToolsView>, ApiError> {
+) -> Result<Json<ToolsView>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let server = state.stores.mcp.get_server(workspace_id, &name).await?;
     Ok(Json(ToolsView {
@@ -577,7 +577,7 @@ pub async fn server_tools(
 pub async fn list_all_servers(
     State(state): State<AppState>,
     principal: Principal,
-) -> Result<Json<Vec<ServerSummaryView>>, ApiError> {
+) -> Result<Json<Vec<ServerSummaryView>>, McpError> {
     let servers = state
         .stores
         .mcp
@@ -594,7 +594,7 @@ pub async fn probe_server(
     State(_state): State<AppState>,
     _principal: Principal,
     Query(query): Query<ProbeQuery>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, McpError> {
     let workspace_id = match query.workspace_id {
         Some(raw) => Some(parse_workspace(&raw)?.to_string()),
         None => None,
