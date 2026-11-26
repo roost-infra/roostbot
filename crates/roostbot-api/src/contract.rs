@@ -8,9 +8,9 @@
 
 use axum::http::Method;
 use axum::routing::MethodRouter;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post, put};
 
-use crate::routes::{health, models, threads};
+use crate::routes::{health, mcp, mcp_vault, models, threads};
 use crate::state::AppState;
 
 /// 一条路由：方法 + 路径 + 构造 `MethodRouter` 的闭包。
@@ -51,6 +51,67 @@ pub const ROUTES: &[Route] = &[
     }),
     route(Method::GET, "/api/v1/runs/{run_id}", || {
         get(threads::get_run)
+    }),
+    // MCP：工作区级配置（批次 5a，docs/contracts/mcp.md §3 的前 14 条）
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers",
+        || get(mcp::list_workspace_servers),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers",
+        || post(mcp::create_server),
+    ),
+    route(
+        Method::PUT,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}",
+        || put(mcp::update_server),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}",
+        || delete(mcp::delete_server),
+    ),
+    route(
+        Method::PATCH,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/enabled",
+        || patch(mcp::set_server_enabled),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/import",
+        || post(mcp::import_servers),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/discover",
+        || post(mcp::discover_server),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/tools",
+        || get(mcp::server_tools),
+    ),
+    // MCP：跨工作区汇总与试连
+    route(Method::GET, "/api/v1/mcp/servers", || {
+        get(mcp::list_all_servers)
+    }),
+    route(Method::POST, "/api/v1/mcp/servers/probe", || {
+        post(mcp::probe_server)
+    }),
+    // MCP vault：只写不读明文
+    route(Method::GET, "/api/v1/mcp/vault/secrets", || {
+        get(mcp_vault::list_secrets)
+    }),
+    route(Method::POST, "/api/v1/mcp/vault/secrets", || {
+        post(mcp_vault::create_secret)
+    }),
+    route(Method::PUT, "/api/v1/mcp/vault/secrets/{name}", || {
+        put(mcp_vault::update_secret)
+    }),
+    route(Method::DELETE, "/api/v1/mcp/vault/secrets/{name}", || {
+        delete(mcp_vault::delete_secret)
     }),
 ];
 

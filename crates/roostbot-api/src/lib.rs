@@ -12,6 +12,7 @@ pub mod error;
 pub mod router;
 pub mod routes;
 pub mod runs;
+pub mod secret;
 pub mod state;
 
 pub use admission::Admission;
@@ -21,4 +22,5 @@ pub use catalog::{
 pub use demo_model::EchoModel;
 pub use error::ApiError;
 pub use router::router;
+pub use secret::{Base64SecretBox, SecretBox};
 pub use state::AppState;

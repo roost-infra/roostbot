@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
 use roostbot_core::Settings;
-use roostbot_store::{MemoryThreadStore, PgThreadStore, ThreadStore};
+use roostbot_store::{
+    McpStore, MemoryMcpStore, MemoryThreadStore, PgMcpStore, PgThreadStore, ThreadStore,
+};
 use sqlx::PgPool;
 
 use crate::admission::Admission;
@@ -15,6 +17,7 @@ use crate::catalog::{
     ProviderModelFactory,
 };
 use crate::runs::RunHub;
+use crate::secret::{Base64SecretBox, SecretBox};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +30,10 @@ pub struct AppState {
     pub runs: RunHub,
     /// 历史事实的存储。`DATABASE_URL` 有值 → Postgres，否则 → 内存。
     pub store: Arc<dyn ThreadStore>,
+    /// MCP 配置与 vault 密钥的存储。选择规则与 [`Self::store`] 一致。
+    pub mcp: Arc<dyn McpStore>,
+    /// 密钥封装。v1 是 base64 占位（**不是加密**），接 KMS 时只换这一处实现。
+    pub secret_box: Arc<dyn SecretBox>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
     /// 模型工厂。生产实现走 provider 适配器；测试注入假工厂，避免打网络。
@@ -78,12 +85,16 @@ impl AppState {
         catalog: Arc<ModelCatalog>,
         model_factory: Arc<dyn ModelFactory>,
     ) -> Self {
+        // MCP 存储与线程存储同规则：DATABASE_URL + 连接池都就绪才走 Postgres。
+        let mcp = default_mcp_store(&settings, db.as_ref());
         Self {
             settings: Arc::new(settings),
             db,
             admission,
             runs: RunHub::new(),
             store,
+            mcp,
+            secret_box: Arc::new(Base64SecretBox),
             catalog,
             model_factory,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
@@ -151,6 +162,14 @@ fn default_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ThreadStor
     match (settings.database_url.is_some(), db) {
         (true, Some(pool)) => Arc::new(PgThreadStore::new(pool.clone())),
         _ => Arc::new(MemoryThreadStore::new()),
+    }
+}
+
+/// MCP 存储选择：与 [`default_store`] 同一规则，保证测试永远落到内存实现。
+fn default_mcp_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn McpStore> {
+    match (settings.database_url.is_some(), db) {
+        (true, Some(pool)) => Arc::new(PgMcpStore::new(pool.clone())),
+        _ => Arc::new(MemoryMcpStore::new()),
     }
 }
 

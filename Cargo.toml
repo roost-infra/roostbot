@@ -67,6 +67,8 @@ schemars = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
+# v1 的 secret 封装占位（不是加密）与指纹；接 KMS 前见 roostbot-api/src/secret.rs。
+base64 = "0.22"
 
 thiserror = "2"
 anyhow = "1"

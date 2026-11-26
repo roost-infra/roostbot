@@ -42,6 +42,16 @@ pub enum ApiError {
         model: String,
         reason: String,
     },
+    /// 语义明确的错误，`detail` 是对象。
+    ///
+    /// 状态码由下面的构造器固定，handler 只选择"哪一类错误"，不拼数字
+    /// （AGENTS.md 第 5 条）。用于 MCP 这类需要在 `detail` 里带 `code` /
+    /// `name` / `limit` / `index` 的契约。
+    Structured {
+        status: StatusCode,
+        message: String,
+        detail: serde_json::Value,
+    },
 }
 
 impl ApiError {
@@ -59,6 +69,7 @@ impl ApiError {
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Internal(_) | Self::ModelInitFailed { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Structured { status, .. } => *status,
         }
     }
 
@@ -75,7 +86,7 @@ impl ApiError {
             | Self::NotImplemented(d)
             | Self::Internal(d) => d,
             Self::TurnInProgress { .. } => "该线程已有在跑的回合",
-            Self::ModelUnavailable { message, .. } => message,
+            Self::ModelUnavailable { message, .. } | Self::Structured { message, .. } => message,
             Self::ModelImmutable { .. } => "线程的模型不可更改",
             Self::ModelInitFailed { reason, .. } => reason,
         }
@@ -116,7 +127,48 @@ impl ApiError {
                 "model": model,
                 "message": reason,
             }),
+            Self::Structured { detail, .. } => detail.clone(),
             other => serde_json::Value::String(other.detail().to_owned()),
+        }
+    }
+
+    /// 400 + 对象 detail。`message` 只用于日志，不出网。
+    #[must_use]
+    pub fn bad_request_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::BAD_REQUEST,
+            message: "请求参数无效".to_owned(),
+            detail,
+        }
+    }
+
+    /// 404 + 对象 detail。
+    #[must_use]
+    pub fn not_found_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::NOT_FOUND,
+            message: "资源不存在".to_owned(),
+            detail,
+        }
+    }
+
+    /// 409 + 对象 detail。
+    #[must_use]
+    pub fn conflict_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::CONFLICT,
+            message: "资源状态冲突".to_owned(),
+            detail,
+        }
+    }
+
+    /// 503 + 对象 detail。
+    #[must_use]
+    pub fn service_unavailable_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "依赖未就绪".to_owned(),
+            detail,
         }
     }
 }
@@ -205,6 +257,34 @@ impl From<crate::admission::AtCapacity> for ApiError {
             "{capacity}，请 {} 秒后重试",
             crate::admission::RETRY_AFTER_SECS
         ))
+    }
+}
+
+impl From<roostbot_store::McpStoreError> for ApiError {
+    fn from(err: roostbot_store::McpStoreError) -> Self {
+        use roostbot_store::McpStoreError;
+        match err {
+            // 契约：不区分"不存在"与"无权查看"，统一 404。
+            McpStoreError::ServerNotFound(name) => {
+                Self::not_found_with(json!({ "code": "server_not_found", "name": name }))
+            }
+            McpStoreError::ServerExists(name) => {
+                Self::conflict_with(json!({ "code": "server_exists", "name": name }))
+            }
+            McpStoreError::SecretNotFound(name) => {
+                Self::not_found_with(json!({ "code": "secret_not_found", "name": name }))
+            }
+            McpStoreError::SecretExists(name) => {
+                Self::conflict_with(json!({ "code": "secret_exists", "name": name }))
+            }
+            McpStoreError::TooManyServers { limit } => {
+                Self::conflict_with(json!({ "code": "too_many_servers", "limit": limit }))
+            }
+            McpStoreError::Unavailable(message) => {
+                tracing::error!(error = %message, "MCP 存储不可用");
+                Self::service_unavailable_with(json!({ "code": "mcp_store_unavailable" }))
+            }
+        }
     }
 }
 

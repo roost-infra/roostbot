@@ -1,0 +1,504 @@
+//! Postgres 实现。
+//!
+//! 并发原语：
+//! - 单工作区上限 20：`pg_advisory_xact_lock` 按 workspace 串行化，再做 count→insert，
+//!   避免两个并发 import 都看到 19 条而各写 1 条；
+//! - import 原子性：整个批次在一个事务里，任一条冲突/失败都回滚；
+//! - 唯一性权威：(workspace_id, name) 主键，重复插入由数据库拒绝。
+//!
+//! 跨工作区汇总依赖 `workspaces` 表（批次 1 的 0004 迁移）：本分支单独跑迁移会缺这张表，
+//! 合并后按编号顺序执行即可。
+
+use async_trait::async_trait;
+use roostbot_core::WorkspaceId;
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use super::{
+    MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
+    McpTransport, McpVaultSecret, revokes_approval_rules,
+};
+
+/// `timestamptz` 统一按 UTC、毫秒精度、RFC 3339 输出（与契约 §1 的时间形状一致）。
+const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
+
+/// server 行的列清单（不带表别名；需要 join 的查询用派生表）。
+fn server_columns() -> String {
+    format!(
+        "workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, tools, \
+         to_char(tools_synced_at at time zone 'UTC', {RFC3339_SQL}) as tools_synced_at, \
+         to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
+         to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
+    )
+}
+
+fn secret_columns() -> String {
+    format!(
+        "workspace_id, name, fingerprint, \
+         to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct PgMcpStore {
+    pool: PgPool,
+}
+
+impl PgMcpStore {
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn db_error(err: &sqlx::Error) -> McpStoreError {
+    McpStoreError::Unavailable(err.to_string())
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, McpStoreError> {
+    serde_json::to_value(value)
+        .map_err(|err| McpStoreError::Unavailable(format!("序列化 MCP 配置失败: {err}")))
+}
+
+fn string_list(value: Value) -> Vec<String> {
+    serde_json::from_value(value).unwrap_or_default()
+}
+
+fn tool_list(value: Value) -> Vec<McpTool> {
+    serde_json::from_value(value).unwrap_or_default()
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ServerRow {
+    workspace_id: Uuid,
+    name: String,
+    transport: String,
+    command: Option<String>,
+    args: Value,
+    env_refs: Value,
+    url: Option<String>,
+    header_refs: Value,
+    enabled: bool,
+    tools: Value,
+    tools_synced_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl ServerRow {
+    fn into_server(self) -> Result<McpServer, McpStoreError> {
+        let transport = McpTransport::parse(&self.transport).ok_or_else(|| {
+            McpStoreError::Unavailable(format!("数据库里的 transport 非法: {}", self.transport))
+        })?;
+        Ok(McpServer {
+            workspace_id: WorkspaceId::from_uuid(self.workspace_id),
+            name: self.name,
+            transport,
+            command: self.command,
+            args: string_list(self.args),
+            env_refs: string_list(self.env_refs),
+            url: self.url,
+            header_refs: string_list(self.header_refs),
+            enabled: self.enabled,
+            tools: tool_list(self.tools),
+            tools_synced_at: self.tools_synced_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct SecretRow {
+    workspace_id: Uuid,
+    name: String,
+    fingerprint: String,
+    created_at: String,
+}
+
+impl SecretRow {
+    fn into_secret(self) -> McpVaultSecret {
+        McpVaultSecret {
+            workspace_id: WorkspaceId::from_uuid(self.workspace_id),
+            name: self.name,
+            fingerprint: self.fingerprint,
+            created_at: self.created_at,
+        }
+    }
+}
+
+async fn fetch_server(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: WorkspaceId,
+    name: &str,
+) -> Result<McpServer, McpStoreError> {
+    let sql = format!(
+        "select {} from mcp_servers where workspace_id = $1 and name = $2",
+        server_columns()
+    );
+    sqlx::query_as::<_, ServerRow>(&sql)
+        .bind(workspace_id.as_uuid())
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|err| db_error(&err))?
+        .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?
+        .into_server()
+}
+
+#[async_trait]
+impl McpStore for PgMcpStore {
+    async fn create_server(
+        &self,
+        workspace_id: WorkspaceId,
+        draft: McpServerDraft,
+    ) -> Result<McpServer, McpStoreError> {
+        let mut created = self.create_servers(workspace_id, vec![draft]).await?;
+        created
+            .pop()
+            .ok_or_else(|| McpStoreError::Unavailable("批量创建返回了空结果".to_owned()))
+    }
+
+    async fn create_servers(
+        &self,
+        workspace_id: WorkspaceId,
+        drafts: Vec<McpServerDraft>,
+    ) -> Result<Vec<McpServer>, McpStoreError> {
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+
+        // 上限是"读 count 再写"的检查，必须在工作区粒度串行化，否则并发 import 会一起越界。
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(workspace_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| db_error(&err))?;
+        let existing: i64 =
+            sqlx::query_scalar("select count(*) from mcp_servers where workspace_id = $1")
+                .bind(workspace_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|err| db_error(&err))?;
+        let existing = usize::try_from(existing).unwrap_or(usize::MAX);
+        if existing.saturating_add(drafts.len()) > MAX_SERVERS_PER_WORKSPACE {
+            // tx 在这里 drop → 回滚（还没写任何行）。
+            return Err(McpStoreError::TooManyServers {
+                limit: MAX_SERVERS_PER_WORKSPACE,
+            });
+        }
+
+        let sql = format!(
+            "insert into mcp_servers \
+             (workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning {}",
+            server_columns()
+        );
+        let mut created = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let args = to_json(&draft.args)?;
+            let env_refs = to_json(&draft.env_refs)?;
+            let header_refs = to_json(&draft.header_refs)?;
+            let row = sqlx::query_as::<_, ServerRow>(&sql)
+                .bind(workspace_id.as_uuid())
+                .bind(&draft.name)
+                .bind(draft.transport.as_str())
+                .bind(&draft.command)
+                .bind(args)
+                .bind(env_refs)
+                .bind(&draft.url)
+                .bind(header_refs)
+                .bind(draft.enabled)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|err| {
+                    if is_unique_violation(&err) {
+                        McpStoreError::ServerExists(draft.name.clone())
+                    } else {
+                        db_error(&err)
+                    }
+                })?;
+            created.push(row.into_server()?);
+        }
+        tx.commit().await.map_err(|err| db_error(&err))?;
+        Ok(created)
+    }
+
+    async fn list_servers(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<McpServer>, McpStoreError> {
+        let sql = format!(
+            "select {} from mcp_servers where workspace_id = $1 order by name",
+            server_columns()
+        );
+        let rows = sqlx::query_as::<_, ServerRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
+        rows.into_iter().map(ServerRow::into_server).collect()
+    }
+
+    async fn get_server(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<McpServer, McpStoreError> {
+        let sql = format!(
+            "select {} from mcp_servers where workspace_id = $1 and name = $2",
+            server_columns()
+        );
+        sqlx::query_as::<_, ServerRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?
+            .into_server()
+    }
+
+    async fn update_server(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        draft: McpServerDraft,
+    ) -> Result<McpServer, McpStoreError> {
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        let old = fetch_server(&mut tx, workspace_id, name).await?;
+
+        // 配置变更清缓存（契约 §4）；审批规则撤销见 revokes_approval_rules 的文档。
+        let invalidate = revokes_approval_rules(&old, &draft);
+        let tools = if invalidate {
+            Value::Array(Vec::new())
+        } else {
+            to_json(&old.tools)?
+        };
+        let synced_at = if invalidate {
+            None
+        } else {
+            old.tools_synced_at
+        };
+
+        let args = to_json(&draft.args)?;
+        let env_refs = to_json(&draft.env_refs)?;
+        let header_refs = to_json(&draft.header_refs)?;
+        let sql = format!(
+            "update mcp_servers set transport = $3, command = $4, args = $5, env_refs = $6, \
+             url = $7, header_refs = $8, enabled = $9, tools = $10, \
+             tools_synced_at = $11::timestamptz, updated_at = now() \
+             where workspace_id = $1 and name = $2 returning {}",
+            server_columns()
+        );
+        let row = sqlx::query_as::<_, ServerRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .bind(draft.transport.as_str())
+            .bind(&draft.command)
+            .bind(args)
+            .bind(env_refs)
+            .bind(&draft.url)
+            .bind(header_refs)
+            .bind(draft.enabled)
+            .bind(tools)
+            .bind(synced_at)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+        tx.commit().await.map_err(|err| db_error(&err))?;
+        row.into_server()
+    }
+
+    async fn delete_server(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<(), McpStoreError> {
+        let affected = sqlx::query("delete from mcp_servers where workspace_id = $1 and name = $2")
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?
+            .rows_affected();
+        if affected == 0 {
+            return Err(McpStoreError::ServerNotFound(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn set_enabled(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        enabled: bool,
+    ) -> Result<McpServer, McpStoreError> {
+        let sql = format!(
+            "update mcp_servers set enabled = $3, updated_at = now() \
+             where workspace_id = $1 and name = $2 returning {}",
+            server_columns()
+        );
+        sqlx::query_as::<_, ServerRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .bind(enabled)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?
+            .into_server()
+    }
+
+    async fn set_tools(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        tools: Vec<McpTool>,
+        synced_at: &str,
+    ) -> Result<McpServer, McpStoreError> {
+        let tools = to_json(&tools)?;
+        let sql = format!(
+            "update mcp_servers set tools = $3, tools_synced_at = $4::timestamptz, \
+             updated_at = now() where workspace_id = $1 and name = $2 returning {}",
+            server_columns()
+        );
+        sqlx::query_as::<_, ServerRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .bind(tools)
+            .bind(synced_at)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?
+            .into_server()
+    }
+
+    async fn list_servers_for_user(&self, user_id: &str) -> Result<Vec<McpServer>, McpStoreError> {
+        // 派生表让列清单保持一份；workspaces 表由批次 1 的 0004 迁移提供。
+        let sql = format!(
+            "select s.* from (select {} from mcp_servers) s \
+             join workspaces w on w.id = s.workspace_id \
+             where w.user_id = $1 order by s.workspace_id, s.name",
+            server_columns()
+        );
+        let rows = sqlx::query_as::<_, ServerRow>(&sql)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
+        rows.into_iter().map(ServerRow::into_server).collect()
+    }
+
+    async fn create_secret(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+    ) -> Result<McpVaultSecret, McpStoreError> {
+        let sql = format!(
+            "insert into mcp_vault_secrets (workspace_id, name, ciphertext, fingerprint) \
+             values ($1, $2, $3, $4) returning {}",
+            secret_columns()
+        );
+        sqlx::query_as::<_, SecretRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .bind(ciphertext)
+            .bind(fingerprint)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|err| {
+                if is_unique_violation(&err) {
+                    McpStoreError::SecretExists(name.to_owned())
+                } else {
+                    db_error(&err)
+                }
+            })
+            .map(SecretRow::into_secret)
+    }
+
+    async fn update_secret(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+    ) -> Result<McpVaultSecret, McpStoreError> {
+        let sql = format!(
+            "update mcp_vault_secrets set ciphertext = $3, fingerprint = $4 \
+             where workspace_id = $1 and name = $2 returning {}",
+            secret_columns()
+        );
+        let row = sqlx::query_as::<_, SecretRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .bind(ciphertext)
+            .bind(fingerprint)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or_else(|| McpStoreError::SecretNotFound(name.to_owned()))?;
+        Ok(row.into_secret())
+    }
+
+    async fn list_secrets(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<McpVaultSecret>, McpStoreError> {
+        let sql = format!(
+            "select {} from mcp_vault_secrets where workspace_id = $1 order by name",
+            secret_columns()
+        );
+        let rows = sqlx::query_as::<_, SecretRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(rows.into_iter().map(SecretRow::into_secret).collect())
+    }
+
+    async fn delete_secret(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<(), McpStoreError> {
+        let affected =
+            sqlx::query("delete from mcp_vault_secrets where workspace_id = $1 and name = $2")
+                .bind(workspace_id.as_uuid())
+                .bind(name)
+                .execute(&self.pool)
+                .await
+                .map_err(|err| db_error(&err))?
+                .rows_affected();
+        if affected == 0 {
+            return Err(McpStoreError::SecretNotFound(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn secret_exists(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<bool, McpStoreError> {
+        let exists: bool = sqlx::query_scalar(
+            "select exists(select 1 from mcp_vault_secrets where workspace_id = $1 and name = $2)",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        Ok(exists)
+    }
+}

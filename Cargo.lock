@@ -1860,6 +1860,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "http",
@@ -1873,6 +1874,7 @@ dependencies = [
  "roostbot-wire",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",
@@ -2047,6 +2049,7 @@ name = "roostbot-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "roostbot-agent",
  "roostbot-core",
  "roostbot-db",
@@ -2056,6 +2059,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -13,9 +13,14 @@
 //! **items 是模型上下文的唯一真相**：events 表只用于 run 内回放，重连时读的是它；
 //! 跨回合的历史必须走 items。
 
+pub mod mcp;
 pub mod memory;
 pub mod pg;
 
+pub use mcp::{
+    MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
+    McpTransport, McpVaultSecret, MemoryMcpStore, PgMcpStore, revokes_approval_rules,
+};
 pub use memory::MemoryThreadStore;
 pub use pg::PgThreadStore;
 
