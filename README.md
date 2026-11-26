@@ -38,6 +38,7 @@ just worker        # 另开一个终端跑后台任务
 | `roostbot-db` | 连接池、迁移、仓储 | core, protocol |
 | `roostbot-agent` | agent 循环、消息、工具协议、中间件、子代理协议 | core, protocol |
 | `roostbot-tools` | 具体工具实现（多 agent 协作四件套） | agent, core |
+| `roostbot-client` | 类型安全客户端：路径 + DTO + SSE 解码，传输层可替换（骨架） | core, protocol |
 | `roostbot-wire` | 内部事件 → 线上帧的映射（纯函数，可单测） | agent, protocol |
 | `roostbot-config` | 分层配置 + 溯源（骨架） | serde |
 | `roostbot-policy` | 沙箱策略 / 命令规则 / guardian（骨架） | serde |

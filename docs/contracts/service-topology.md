@@ -139,7 +139,8 @@ codex app-server            一个进程，持有全部会话状态
 ### 我们能抄的一条、不该抄的一条
 
 **该抄**：`app-server-client` 这个 crate。它把"调用自己"变成类型安全的库调用——
-测试、worker、将来的 CLI 都用它。我们现在只有协议没有 client，写测试时只能手拼 HTTP。
+测试、worker、将来的 CLI 都用它。我们已经补了 `roostbot-client`（**骨架**）：
+路径构造 + DTO 解析 + SSE 增量解码 + `Transport` trait（传输可替换，真 HTTP 待接）。
 
 **不该抄**：124 个 crate 的粒度。它服务于百人团队与全球发行的编译时间，
 一个 3–4 人团队维护 14 个 crate 已经够，再多就是负担。

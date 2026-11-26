@@ -16,6 +16,7 @@
 | 9 | **code-mode**（脚本调工具） | `roostbot-code-mode` | `CodeRuntime` trait、`ScriptRequest/Result`、`ToolInvocation` 记录 | V8 运行时 **或** 远端沙箱运行时（选型未定）；工具注入；超时与资源限制 | P2 |
 | 10 | **Guardian**（危险动作二次复核） | `roostbot-policy` | `Guardian` trait、`Action`、`GuardianVerdict`、`PermissiveGuardian` | 由一个 agent 复核（需要 runtime）；与审批流串起来 | P3 |
 | 11 | **schema 导出**（类型不漂移） | — | 未开始 | `roostbot-server --dump-schema`（schemars → JSON Schema） | P0（半天） |
+| 14 | **类型安全客户端** | `roostbot-client` | `Client<T: Transport>`、paths、DTO、`FrameDecoder`、`RecordingTransport` | 真 HTTP 传输（reqwest/hyper）；`after` 游标重连 | P0 |
 | 12 | **背压**（显式拒绝而非排队） | — | 未开始 | SSE 连接数上限、并发回合上限、`429 + Retry-After` | P1 |
 
 ## 为什么骨架阶段就写测试

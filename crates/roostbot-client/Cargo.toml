@@ -1,0 +1,25 @@
+[package]
+name = "roostbot-client"
+description = "类型安全的客户端（骨架）：路径构造 + DTO 解析 + SSE 解码，传输层可替换。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-core = { workspace = true }
+roostbot-protocol = { workspace = true }
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+async-stream = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

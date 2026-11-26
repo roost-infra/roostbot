@@ -28,6 +28,90 @@ pub fn encode_frame(frame: &Frame) -> String {
     )
 }
 
+/// 增量解码器：喂字节块，吐出完整帧。
+///
+/// 服务端 `encode_frame` 与这个解码器是一对：任何客户端（我们的 `roostbot-client`、
+/// 前端、将来的 CLI）都必须按同一套规则切帧。
+///
+/// 规则：
+/// - 一帧以**空行**结束；`\n\n` 与 `\r\n\r\n` 都接受。
+/// - `:` 开头是注释（心跳 `: ping`），丢弃。
+/// - 只认识 `id:` / `event:` / `data:`；其它字段忽略（SSE 规范允许）。
+/// - `data:` 可以多行，按规范用 `\n` 拼接。
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buffer: String,
+}
+
+impl FrameDecoder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 喂一段文本，返回其中已经完整的帧。
+    pub fn push(&mut self, chunk: &str) -> Vec<Frame> {
+        self.buffer.push_str(chunk);
+        let mut frames = Vec::new();
+        loop {
+            let Some((raw, rest)) = split_frame(&self.buffer) else {
+                break;
+            };
+            let consumed = self.buffer.len() - rest.len();
+            self.buffer.drain(..consumed);
+            if let Some(frame) = parse_frame(&raw) {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+}
+
+/// 找第一个空行边界，返回（帧文本，剩余文本）。
+fn split_frame(buffer: &str) -> Option<(String, String)> {
+    let lf = buffer.find("\n\n").map(|idx| (idx, 2));
+    let crlf = buffer.find("\r\n\r\n").map(|idx| (idx, 4));
+    let (idx, width) = match (lf, crlf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((buffer[..idx].to_owned(), buffer[idx + width..].to_owned()))
+}
+
+fn parse_frame(raw: &str) -> Option<Frame> {
+    let mut data = String::new();
+    let mut has_data = false;
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let Some((field, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        if field == "data" {
+            if has_data {
+                data.push('\n');
+            }
+            data.push_str(value);
+            has_data = true;
+        }
+    }
+    if !has_data {
+        return None;
+    }
+    serde_json::from_str(&data).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +156,56 @@ mod tests {
             },
         );
         assert_eq!(frame_id(&frame), format!("run:{run_id}#42"));
+    }
+
+    #[test]
+    fn decoder_handles_split_and_multiple_frames() {
+        let run_id = RunId::now();
+        let thread_id = ThreadId::now();
+        let a = Frame::new(
+            run_id,
+            thread_id,
+            1,
+            Notification::TurnStarted {
+                turn_id: TurnId::now(),
+            },
+        );
+        let b = Frame::new(
+            run_id,
+            thread_id,
+            2,
+            Notification::TurnCompleted {
+                turn_id: TurnId::now(),
+                status: crate::item::TurnStatus::Completed,
+                error: None,
+            },
+        );
+        let text = format!("{}{}", encode_frame(&a), encode_frame(&b));
+
+        // 故意在帧中间切断
+        let split = text.len() / 2;
+        let mut decoder = FrameDecoder::new();
+        let first = decoder.push(&text[..split]);
+        let second = decoder.push(&text[split..]);
+        let mut all = first;
+        all.extend(second);
+        assert_eq!(all, vec![a, b]);
+    }
+
+    #[test]
+    fn decoder_ignores_keepalive_comments() {
+        let mut decoder = FrameDecoder::new();
+        assert!(decoder.push(": ping\n\n").is_empty());
+        assert!(decoder.push(":\n\n").is_empty());
+    }
+
+    #[test]
+    fn decoder_accepts_crlf_and_multiline_data() {
+        let payload = r#"{"run_id":"018f0000-0000-7000-8000-000000000000","thread_id":"018f0000-0000-7000-8000-000000000001","seq":1,"type":"turn_started","turn_id":"018f0000-0000-7000-8000-000000000002"}"#;
+        let raw = format!("id: run:x#1\r\nevent: turn_started\r\ndata: {payload}\r\n\r\n");
+        let mut decoder = FrameDecoder::new();
+        let frames = decoder.push(&raw);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 1);
     }
 }
