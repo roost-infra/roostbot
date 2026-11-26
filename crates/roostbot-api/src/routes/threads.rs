@@ -96,7 +96,10 @@ fn home_workspace(state: &AppState, user_id: &str) -> roostbot_protocol::Workspa
         name: "home".to_owned(),
         description: None,
         access: roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite,
-        root_path: state.workspace_root(workspace_id).to_string_lossy().into_owned(),
+        root_path: state
+            .workspace_root(workspace_id)
+            .to_string_lossy()
+            .into_owned(),
         status: roostbot_protocol::workspace::WorkspaceStatus::Ready,
         created_at: String::new(),
         updated_at: String::new(),

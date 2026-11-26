@@ -218,10 +218,19 @@ else
 fi
 
 TABLES=$(sql "select string_agg(tablename, ',' order by tablename) from pg_tables where schemaname='public' and tablename <> '_sqlx_migrations'")
-EXPECTED_TABLES="artifact_comments,artifact_reads,artifact_versions,artifacts,events,items,jobs,mcp_servers,mcp_vault_secrets,runs,threads,user_api_keys,user_preferences,user_trading_permission,users,workspaces"
-if [[ "$TABLES" == "$EXPECTED_TABLES" ]]; then
-    pass "16 张业务表齐全"
+# 基线表 + 后续批次（approvals/approval_rules）。用"必须都在"判定，
+# 避免每加一张表就改一次脚本。
+REQUIRED_TABLES="artifact_comments artifact_reads artifact_versions artifacts events items jobs \
+mcp_servers mcp_vault_secrets runs threads user_api_keys user_preferences user_trading_permission \
+users workspaces approvals approval_rules"
+MISSING_TABLES=""
+for t in $REQUIRED_TABLES; do
+    if [[ ",$TABLES," != *",$t,"* ]]; then MISSING_TABLES="$MISSING_TABLES $t"; fi
+done
+if [[ -z "$MISSING_TABLES" ]]; then
+    pass "业务表齐全（$(echo $REQUIRED_TABLES | wc -w | tr -d ' ') 张）"
 else
+    fail "缺少表：$MISSING_TABLES（实际: $TABLES）"
     fail "表清单不符合预期：$TABLES"
 fi
 
