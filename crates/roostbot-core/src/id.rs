@@ -54,6 +54,12 @@ macro_rules! id_type {
 id_type!(ThreadId, "一条对话线程。");
 id_type!(RunId, "一次回合执行（run ledger 的主键）。");
 id_type!(TurnId, "用户可见的一个回合（一次提问 + 一次回答）。");
+id_type!(
+    ItemId,
+    "最小持久单元：服务端生成，跨 turn 唯一，前端按它 upsert。"
+);
+id_type!(UserId, "账号 id。");
+id_type!(WorkspaceId, "工作区 id（文件与配额的边界）。");
 
 #[cfg(test)]
 mod tests {

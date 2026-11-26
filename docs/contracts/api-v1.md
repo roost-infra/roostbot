@@ -170,6 +170,10 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 `{thread, turns, items}`。当前 Postgres 只有 `runs` / `items` 两张相关表：`turns` 仅内存实现填充，
 Postgres 下 turn 的终态由 `runs.status` 表达；补 `turns` 表之前不要依赖 PG 的 `turns` 字段。
 
+**游标**：`Item` 带 `seq`（**线程内单调、无空洞**），列表与 SSE 都用它做游标；
+分页形状统一为 `PageRequest { limit, after }` → `Page { items, next_cursor }`
+（`roostbot_core::page`，默认 50 条、上限 200）。
+
 **并发约定**：同一线程同时最多一个 `running` 的 turn；第二个请求返回 **409**，
 detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"插话"（发 `/answer` 或等当前 turn 结束）。
 

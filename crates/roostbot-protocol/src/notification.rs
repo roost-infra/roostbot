@@ -6,7 +6,8 @@
 use roostbot_core::{RunId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
-use crate::item::{Item, ItemId, TurnStatus};
+use crate::item::{Item, TurnStatus};
+use roostbot_core::ItemId;
 
 /// 通知。序列化后是 `{"type": "...", ...}`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

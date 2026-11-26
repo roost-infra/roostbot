@@ -9,37 +9,9 @@
 //! （started → delta… → completed），前端可以按 id 做 upsert、做撤销、做局部重渲染，
 //! 不用靠"事件顺序 + 自己拼状态"。
 
+pub use roostbot_core::ItemId;
 use roostbot_core::{RunId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-
-/// item 的 id。由服务端生成，跨 turn 唯一。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ItemId(Uuid);
-
-impl ItemId {
-    #[must_use]
-    pub fn now() -> Self {
-        Self(Uuid::now_v7())
-    }
-
-    #[must_use]
-    pub const fn from_uuid(id: Uuid) -> Self {
-        Self(id)
-    }
-
-    #[must_use]
-    pub const fn as_uuid(&self) -> Uuid {
-        self.0
-    }
-}
-
-impl std::fmt::Display for ItemId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 /// item 的类别与载荷。
 ///
