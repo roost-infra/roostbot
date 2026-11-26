@@ -1,0 +1,25 @@
+[package]
+name = "roostbot-sandbox"
+description = "沙箱 provider 实现（骨架）：docker / daytona / local，机器生命周期与机器内执行分两层。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-exec = { workspace = true }
+roostbot-policy = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# process：docker CLI 与 local 的子进程；fs：local 的读写；net + io-util：fake_http 测试服务。
+tokio = { workspace = true, features = ["process", "fs", "net", "io-util"] }
+# multipart：Daytona 的文件上传端点只收 multipart/form-data；
+# query：toolbox 的 /files 用 query 传 path（0.13 起单独开关）。
+reqwest = { workspace = true, features = ["multipart", "query"] }

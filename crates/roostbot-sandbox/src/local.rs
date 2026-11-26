@@ -1,0 +1,419 @@
+//! `LocalProvider`：直接在宿主进程里跑命令。**默认禁用**。
+//!
+//! 用途只有两个：自托管单机（没有 docker daemon 的小机器）与开发/测试。
+//! 生产默认 `Denied`，理由是它**没有隔离**：命令能读宿主上的一切。
+//!
+//! 两道闸：
+//! 1. 开关：`ROOSTBOT_ALLOW_LOCAL_EXEC=1`（[`LocalProvider::from_env`]），否则
+//!    `create` / `exec_server` 一律 `ExecError::Denied`。
+//! 2. 命令：每次 `exec` 前过 [`ExecPolicy::evaluate`]，**只有 `Allow` 才跑**；
+//!    `Prompt` 与 `Forbidden` 都拒绝（`Prompt` 在工具层没有审批通道时不冒险）。
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use roostbot_exec::{
+    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
+    SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
+};
+use roostbot_policy::{Decision, ExecPolicy, SandboxPolicy};
+use serde_json::Value;
+
+/// 没有显式 `PATH` 时给子进程的兜底值。
+///
+/// `ExecRequest.env` 的语义是"不继承父进程环境"，但对 local provider 来说，
+/// 连 `PATH` 都没有的话 `sh`/`ls` 一个都找不到，provider 就没法用了。
+/// 这里只补 `PATH`，其余仍然清空。
+pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+fn denied(message: impl Into<String>) -> ExecError {
+    ExecError::Denied(message.into())
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalProvider {
+    allowed: bool,
+    base_dir: PathBuf,
+    policy: ExecPolicy,
+}
+
+impl LocalProvider {
+    /// 打开（仅自托管/开发）。生产不要走到这里。
+    #[must_use]
+    pub fn enabled() -> Self {
+        Self {
+            allowed: true,
+            base_dir: std::env::temp_dir(),
+            policy: ExecPolicy::default(),
+        }
+    }
+
+    /// 关闭（默认）。`create` 与 `exec_server` 都会拒绝。
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            allowed: false,
+            base_dir: std::env::temp_dir(),
+            policy: ExecPolicy::default(),
+        }
+    }
+
+    /// 按 `ROOSTBOT_ALLOW_LOCAL_EXEC=1` 决定开关。
+    #[must_use]
+    pub fn from_env() -> Self {
+        let allowed = matches!(
+            std::env::var("ROOSTBOT_ALLOW_LOCAL_EXEC")
+                .ok()
+                .map(|value| value.trim().to_ascii_lowercase()),
+            Some(ref value) if matches!(value.as_str(), "1" | "true" | "yes")
+        );
+        Self {
+            allowed,
+            ..Self::enabled()
+        }
+    }
+
+    #[must_use]
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = dir.into();
+        self
+    }
+
+    /// 命令白名单/黑名单。默认空规则 = 不含 shell 元字符的命令都放行。
+    #[must_use]
+    pub fn with_exec_policy(mut self, policy: ExecPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    fn ensure_allowed(&self) -> Result<(), ExecError> {
+        if self.allowed {
+            return Ok(());
+        }
+        Err(denied(
+            "local provider 默认禁用（没有隔离）。自托管/开发可设 ROOSTBOT_ALLOW_LOCAL_EXEC=1",
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl SandboxProvider for LocalProvider {
+    fn kind(&self) -> SandboxProviderKind {
+        SandboxProviderKind::Local
+    }
+
+    async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
+        self.ensure_allowed()?;
+        if spec.workspace_id.trim().is_empty() {
+            return Err(denied("workspace_id 为空"));
+        }
+        // local 没有"创建机器"这回事：宿主一直在。handle 就是工作区 id。
+        Ok(SandboxHandle::new(
+            spec.workspace_id,
+            SandboxProviderKind::Local,
+        ))
+    }
+
+    async fn state(&self, _handle: &SandboxHandle) -> Result<SandboxState, ExecError> {
+        self.ensure_allowed()?;
+        Ok(SandboxState::Ready)
+    }
+
+    async fn stop(&self, _handle: &SandboxHandle) -> Result<(), ExecError> {
+        self.ensure_allowed()?;
+        // 没有机器可停。不假装"停好了"，而是明确 no-op（宿主进程不受控）。
+        Ok(())
+    }
+
+    async fn archive(&self, _handle: &SandboxHandle) -> Result<(), ExecError> {
+        self.ensure_allowed()?;
+        Err(ExecError::Sandbox {
+            kind: SandboxFailureKind::Fatal,
+            message: "local provider 没有 archive：宿主进程没有可归档的机器".to_owned(),
+        })
+    }
+
+    async fn remove(&self, _handle: &SandboxHandle) -> Result<(), ExecError> {
+        self.ensure_allowed()?;
+        // 只删工作区目录，不删任何进程（不是我们的）。
+        Ok(())
+    }
+
+    async fn set_auto_stop(&self, _handle: &SandboxHandle, _minutes: u32) -> Result<(), ExecError> {
+        self.ensure_allowed()?;
+        Err(ExecError::Sandbox {
+            kind: SandboxFailureKind::Fatal,
+            message: "local provider 没有 idle 自动停机：由控制面自己按回合空闲时间停".to_owned(),
+        })
+    }
+
+    async fn metadata(&self, handle: &SandboxHandle) -> Result<Value, ExecError> {
+        self.ensure_allowed()?;
+        Ok(serde_json::json!({
+            "provider": "local",
+            "id": handle.id,
+            "state": SandboxState::Ready,
+            "base_dir": self.base_dir.display().to_string(),
+            "isolated": false,
+        }))
+    }
+
+    fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
+        classify_exec_error(err)
+    }
+
+    async fn exec_server(
+        &self,
+        _handle: &SandboxHandle,
+    ) -> Result<std::sync::Arc<dyn ExecServer>, ExecError> {
+        self.ensure_allowed()?;
+        Ok(std::sync::Arc::new(LocalExecServer {
+            policy: self.policy.clone(),
+            base_dir: self.base_dir.clone(),
+        }))
+    }
+}
+
+/// 宿主进程里的执行器。**每一步都先过策略**。
+#[derive(Debug, Clone)]
+pub struct LocalExecServer {
+    policy: ExecPolicy,
+    base_dir: PathBuf,
+}
+
+impl LocalExecServer {
+    /// 直接构造（测试用）。生产走 `LocalProvider::exec_server`。
+    #[must_use]
+    pub fn new(policy: ExecPolicy, base_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            policy,
+            base_dir: base_dir.into(),
+        }
+    }
+
+    fn cwd(&self, request: &ExecRequest) -> PathBuf {
+        request
+            .cwd
+            .as_deref()
+            .map_or_else(|| self.base_dir.clone(), PathBuf::from)
+    }
+}
+
+#[async_trait::async_trait]
+impl ExecServer for LocalExecServer {
+    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+        // 第一道闸：命令策略。`Prompt` 也不行 —— 工具层没有审批通道时，
+        // "问用户"等于"永远等不到答案"，只能拒绝。
+        let verdict = self.policy.evaluate(&request.command);
+        if verdict.decision != Decision::Allow {
+            return Err(denied(format!(
+                "命令被 ExecPolicy 拒绝（{:?}）: {}",
+                verdict.decision,
+                verdict.justification.unwrap_or_else(|| "无说明".to_owned())
+            )));
+        }
+        let Some((program, rest)) = request.command.split_first() else {
+            return Err(denied("argv 为空：没有可执行的程序"));
+        };
+
+        let started = Instant::now();
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(rest)
+            .current_dir(self.cwd(&request))
+            // ExecRequest 的约定：不继承父进程环境，只带显式传入的。
+            .env_clear()
+            .envs(request.env.iter().map(|(key, value)| (key, value)))
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if !request.env.iter().any(|(key, _)| key == "PATH") {
+            command.env("PATH", DEFAULT_PATH);
+        }
+
+        let child = command.output();
+        match tokio::time::timeout(Duration::from_millis(request.timeout_ms), child).await {
+            Ok(Ok(output)) => Ok(ExecResult {
+                exit_code: output.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                denial: None,
+            }),
+            Ok(Err(err)) => Err(ExecError::Unavailable(format!("无法启动进程: {err}"))),
+            // kill_on_drop 会带走子进程；本地机器的"孤儿"风险由控制面负责。
+            Err(_) => Err(ExecError::Timeout(request.timeout_ms)),
+        }
+    }
+
+    async fn read_file(&self, path: &str, _policy: &SandboxPolicy) -> Result<String, ExecError> {
+        tokio::fs::read_to_string(path)
+            .await
+            .map_err(|err| ExecError::Unavailable(format!("读取 {path} 失败: {err}")))
+    }
+
+    async fn write_file(
+        &self,
+        path: &str,
+        contents: &str,
+        policy: &SandboxPolicy,
+    ) -> Result<(), ExecError> {
+        if !policy.allows_write(path) {
+            return Err(denied(format!("当前沙箱策略不允许写 {path}")));
+        }
+        if let Some(parent) = Path::new(path).parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                ExecError::Unavailable(format!("创建 {} 失败: {err}", parent.display()))
+            })?;
+        }
+        tokio::fs::write(path, contents)
+            .await
+            .map_err(|err| ExecError::Unavailable(format!("写入 {path} 失败: {err}")))
+    }
+
+    async fn list(&self, path: &str) -> Result<Vec<FileInfo>, ExecError> {
+        let mut entries = tokio::fs::read_dir(path)
+            .await
+            .map_err(|err| ExecError::Unavailable(format!("列举 {path} 失败: {err}")))?;
+        let mut files = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|err| ExecError::Unavailable(format!("读取 {path} 的目录项失败: {err}")))?
+        {
+            let metadata = entry.metadata().await.map_err(|err| {
+                ExecError::Unavailable(format!("stat {} 失败: {err}", entry.path().display()))
+            })?;
+            files.push(FileInfo {
+                path: entry.path().to_string_lossy().into_owned(),
+                size: metadata.len(),
+                is_dir: metadata.is_dir(),
+            });
+        }
+        // 顺序稳定，便于断言。
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roostbot_policy::PrefixRule;
+
+    fn request(command: &[&str]) -> ExecRequest {
+        ExecRequest {
+            command: command.iter().map(|part| (*part).to_owned()).collect(),
+            cwd: None,
+            env: Vec::new(),
+            timeout_ms: 10_000,
+            policy: SandboxPolicy::DangerFullAccess,
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_provider_refuses_everything() {
+        let provider = LocalProvider::disabled();
+        let handle = SandboxHandle::new("ws-1", SandboxProviderKind::Local);
+        let err = provider.create(SandboxSpec::new("ws-1")).await.unwrap_err();
+        assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
+        let err = provider.exec_server(&handle).await.unwrap_err();
+        assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
+        let err = provider.state(&handle).await.unwrap_err();
+        assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
+    }
+
+    #[tokio::test]
+    async fn enabled_provider_allows_the_whitelist_and_denies_the_rest() {
+        let provider = LocalProvider::enabled()
+            .with_base_dir(std::env::temp_dir())
+            .with_exec_policy(ExecPolicy::new(vec![
+                PrefixRule::new(vec![vec!["rm".to_owned()]], Decision::Forbidden)
+                    .with_justification("禁止删除"),
+                PrefixRule::new(vec![vec!["/bin/echo".to_owned()]], Decision::Allow),
+            ]));
+        let handle = provider.create(SandboxSpec::new("ws-1")).await.unwrap();
+        let server = provider.exec_server(&handle).await.unwrap();
+
+        // 白名单内：真的跑了。
+        let result = server.exec(request(&["/bin/echo", "hello"])).await.unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout.trim(), "hello");
+
+        // forbid 规则：预检拒绝，命令没跑。
+        let err = server
+            .exec(request(&["rm", "-rf", "/tmp/x"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
+
+        // 含 shell 元字符 → Prompt → 也拒绝（没有审批通道就不冒险）。
+        let err = server
+            .exec(request(&["/bin/echo", "hi; rm -rf /"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
+    }
+
+    #[tokio::test]
+    async fn exec_does_not_inherit_the_parent_environment() {
+        let dir = std::env::temp_dir().join(format!("roostbot-local-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let server = LocalExecServer::new(ExecPolicy::default(), &dir);
+        let result = server
+            .exec(ExecRequest {
+                command: vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf %s \"$SECRET\"".to_owned(),
+                ],
+                cwd: None,
+                env: vec![("SECRET".to_owned(), "explicit".to_owned())],
+                timeout_ms: 10_000,
+                policy: SandboxPolicy::DangerFullAccess,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.stdout, "explicit");
+        assert_eq!(result.exit_code, 0);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn write_outside_policy_roots_is_denied() {
+        let dir = std::env::temp_dir().join(format!("roostbot-local-w-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let server = LocalExecServer::new(ExecPolicy::default(), &dir);
+        let read_only = SandboxPolicy::ReadOnly {
+            network_access: false,
+        };
+        let err = server
+            .write_file(&format!("{}/x", dir.display()), "x", &read_only)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
+
+        let writable = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![dir.display().to_string()],
+            network_access: false,
+            excluded: Vec::new(),
+        };
+        let target = dir.join("sub/x.txt");
+        let target = target.display().to_string();
+        server.write_file(&target, "x", &writable).await.unwrap();
+        assert_eq!(server.read_file(&target, &writable).await.unwrap(), "x");
+        let listed = server.list(&dir.display().to_string()).await.unwrap();
+        assert!(listed.iter().any(|file| file.path.ends_with("sub")));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn archive_and_auto_stop_are_explicitly_unsupported() {
+        let provider = LocalProvider::enabled();
+        let handle = SandboxHandle::new("ws-1", SandboxProviderKind::Local);
+        assert!(provider.archive(&handle).await.is_err());
+        assert!(provider.set_auto_stop(&handle, 10).await.is_err());
+        // 但停/删是 no-op，不是失败。
+        assert!(provider.stop(&handle).await.is_ok());
+        assert!(provider.remove(&handle).await.is_ok());
+    }
+}

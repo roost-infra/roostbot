@@ -1,0 +1,351 @@
+//! 沙箱 provider 实现：`docker` / `daytona` / `local`。
+//!
+//! 接口分两层，都在 `roostbot-exec` 里：
+//!
+//! | 层 | trait | 谁调 | 回答什么 |
+//! |---|---|---|---|
+//! | 机器生命周期 | [`SandboxProvider`] | 控制面 | 开/停/归档/销毁/分类失败 |
+//! | 机器内执行 | [`ExecServer`] | 工具层 | 跑命令、读写文件 |
+//!
+//! 本 crate 只做实现与选择（[`ProviderRegistry::from_settings`]），不含任何策略判断
+//! 之外的决定 —— 什么时候开停机是控制面的事。
+//!
+//! 迁移自 dsalpha（`src/ptc_agent/core/sandbox/`），取舍见
+//! `docs/design/sandbox-providers.md`。**没有**迁：桌面（RFB/novnc）、浏览器、
+//! preview URL、磁盘/CPU 指标、后台会话、snapshot 编排、平台密钥。
+
+pub mod daytona;
+pub mod docker;
+/// 测试支撑：起在本机端口的假 Daytona 服务（回放响应 + 记录请求）。
+/// 只在测试里用，生产路径不要引用。
+pub mod fake_http;
+pub mod local;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::sync::Arc;
+
+use thiserror::Error;
+
+pub use roostbot_exec::{
+    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
+    SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
+};
+
+/// 默认镜像。真部署要换成带 runner 的工作区镜像（见 `docs/design/sandbox-providers.md`）。
+pub const DEFAULT_IMAGE: &str = "debian:bookworm-slim";
+
+/// Daytona 控制面默认地址（`daytona/_sync/daytona.py:142`，`DAYTONA_API_URL` 的默认值）。
+pub const DEFAULT_DAYTONA_BASE_URL: &str = "https://app.daytona.io/api";
+
+// ---------------------------------------------------------------- 配置
+
+/// 一个部署的沙箱配置。对应配置文件的 `sandbox:` 段：
+///
+/// ```yaml
+/// sandbox:
+///   provider: daytona      # docker | daytona | local
+///   docker: { image: ..., cpus: 1.0, memory_mb: 1024 }
+///   daytona: { api_key: ..., base_url: ..., snapshot: ... }
+///   allow_local_exec: false
+/// ```
+///
+/// 环境变量覆盖同名项（[`SandboxSettings::from_env`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SandboxSettings {
+    /// 配置原文，由 [`ProviderRegistry::from_settings`] 解析。
+    /// 故意不在这里解析：配置里写错名字要在启动时**报错**，不能静默回退到 docker。
+    pub provider: String,
+    pub docker: DockerSettings,
+    pub daytona: DaytonaSettings,
+    /// 本机执行的**总开关**，默认关。只给自托管/开发用。
+    pub allow_local_exec: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockerSettings {
+    /// docker CLI 的名字或绝对路径。
+    pub binary: String,
+    pub image: String,
+    pub cpus: Option<f32>,
+    pub memory_mb: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaytonaSettings {
+    /// `ROOSTBOT_DAYTONA_API_KEY`。只以 `Authorization: Bearer` 出现，不落日志。
+    pub api_key: String,
+    /// `ROOSTBOT_DAYTONA_BASE_URL`。测试靠它指向 `fake_http`。
+    pub base_url: String,
+    /// 从哪个 snapshot 起。`None` 用 Daytona 的默认镜像。
+    pub snapshot: Option<String>,
+    /// Daytona target（region）。
+    pub target: Option<String>,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self {
+            provider: "docker".to_owned(),
+            docker: DockerSettings {
+                binary: "docker".to_owned(),
+                image: DEFAULT_IMAGE.to_owned(),
+                cpus: None,
+                memory_mb: None,
+            },
+            daytona: DaytonaSettings {
+                api_key: String::new(),
+                base_url: DEFAULT_DAYTONA_BASE_URL.to_owned(),
+                snapshot: None,
+                target: None,
+            },
+            allow_local_exec: false,
+        }
+    }
+}
+
+impl SandboxSettings {
+    /// 从环境变量读。空白视为未配置（同 `roostbot-core` 的约定）。
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut settings = Self::default();
+        if let Some(value) = non_empty("ROOSTBOT_SANDBOX_PROVIDER") {
+            settings.provider = value;
+        }
+        if let Some(value) = non_empty("ROOSTBOT_SANDBOX_IMAGE") {
+            settings.docker.image = value;
+        }
+        if let Some(value) = non_empty("ROOSTBOT_DOCKER_BINARY") {
+            settings.docker.binary = value;
+        }
+        if let Some(value) = non_empty("ROOSTBOT_SANDBOX_CPUS").and_then(|raw| raw.parse().ok()) {
+            settings.docker.cpus = Some(value);
+        }
+        if let Some(value) =
+            non_empty("ROOSTBOT_SANDBOX_MEMORY_MB").and_then(|raw| raw.parse().ok())
+        {
+            settings.docker.memory_mb = Some(value);
+        }
+        if let Some(value) = non_empty("ROOSTBOT_DAYTONA_API_KEY") {
+            settings.daytona.api_key = value;
+        }
+        if let Some(value) = non_empty("ROOSTBOT_DAYTONA_BASE_URL") {
+            settings.daytona.base_url = value;
+        }
+        if let Some(value) = non_empty("ROOSTBOT_DAYTONA_SNAPSHOT") {
+            settings.daytona.snapshot = Some(value);
+        }
+        if let Some(value) = non_empty("ROOSTBOT_DAYTONA_TARGET") {
+            settings.daytona.target = Some(value);
+        }
+        settings.allow_local_exec = matches!(
+            non_empty("ROOSTBOT_ALLOW_LOCAL_EXEC").as_deref(),
+            Some("1" | "true" | "TRUE" | "yes")
+        );
+        settings
+    }
+}
+
+/// 读环境变量，空白视为未配置。
+fn non_empty(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+// ---------------------------------------------------------------- registry
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RegistryError {
+    #[error("未知的 sandbox provider: {0:?}（可选 docker / daytona / local）")]
+    UnknownProvider(String),
+    /// 名字对但缺关键配置：宁可不启动，也不要在第一次开机器时才发现。
+    #[error("provider {provider} 缺少配置: {missing}")]
+    MissingConfig {
+        provider: &'static str,
+        missing: &'static str,
+    },
+    /// P2/P3 的名字先能被配置解析出来，但要明确"还没实现"。
+    #[error("provider {0} 尚未实现（规划中）")]
+    NotImplemented(SandboxProviderKind),
+}
+
+/// 按配置构造好的 provider 集合。
+///
+/// 控制面从 `default_provider()` 拿机器生命周期；工具层永远只拿到 `ExecServer`。
+/// 其它 provider 也一并构造（配了 key 的 daytona、打开开关的 local），
+/// 便于一个部署里按工作区切后端，而不必改配置重启。
+#[derive(Debug, Clone)]
+pub struct ProviderRegistry {
+    default: Arc<dyn SandboxProvider>,
+    providers: BTreeMap<SandboxProviderKind, Arc<dyn SandboxProvider>>,
+}
+
+impl ProviderRegistry {
+    pub fn from_settings(settings: &SandboxSettings) -> Result<Self, RegistryError> {
+        let requested: SandboxProviderKind = settings
+            .provider
+            .parse()
+            .map_err(|()| RegistryError::UnknownProvider(settings.provider.clone()))?;
+
+        let mut providers: BTreeMap<SandboxProviderKind, Arc<dyn SandboxProvider>> =
+            BTreeMap::new();
+
+        let docker: Arc<dyn SandboxProvider> = Arc::new(
+            docker::DockerProvider::new(&settings.docker.image)
+                .with_binary(&settings.docker.binary)
+                .with_resources(settings.docker.cpus, settings.docker.memory_mb),
+        );
+        providers.insert(SandboxProviderKind::Docker, docker);
+
+        if !settings.daytona.api_key.trim().is_empty() {
+            let daytona: Arc<dyn SandboxProvider> = Arc::new(
+                daytona::DaytonaProvider::new(
+                    settings.daytona.api_key.clone(),
+                    settings.daytona.base_url.clone(),
+                )
+                .with_snapshot(settings.daytona.snapshot.clone())
+                .with_target(settings.daytona.target.clone()),
+            );
+            providers.insert(SandboxProviderKind::Daytona, daytona);
+        }
+
+        if settings.allow_local_exec {
+            let local: Arc<dyn SandboxProvider> = Arc::new(local::LocalProvider::enabled());
+            providers.insert(SandboxProviderKind::Local, local);
+        }
+
+        // 被选中的那个必须真的能构造：缺配置就在启动时报错。
+        match requested {
+            SandboxProviderKind::Daytona
+                if !providers.contains_key(&SandboxProviderKind::Daytona) =>
+            {
+                return Err(RegistryError::MissingConfig {
+                    provider: "daytona",
+                    missing: "ROOSTBOT_DAYTONA_API_KEY",
+                });
+            }
+            SandboxProviderKind::Local if !providers.contains_key(&SandboxProviderKind::Local) => {
+                return Err(RegistryError::MissingConfig {
+                    provider: "local",
+                    missing: "ROOSTBOT_ALLOW_LOCAL_EXEC=1",
+                });
+            }
+            SandboxProviderKind::E2b | SandboxProviderKind::Ssh => {
+                return Err(RegistryError::NotImplemented(requested));
+            }
+            _ => {}
+        }
+
+        let default = providers
+            .get(&requested)
+            .cloned()
+            .ok_or(RegistryError::NotImplemented(requested))?;
+        Ok(Self { default, providers })
+    }
+
+    /// 配置里选中的那个 provider。控制面只调它。
+    #[must_use]
+    pub fn default_provider(&self) -> &Arc<dyn SandboxProvider> {
+        &self.default
+    }
+
+    #[must_use]
+    pub fn get(&self, kind: SandboxProviderKind) -> Option<&Arc<dyn SandboxProvider>> {
+        self.providers.get(&kind)
+    }
+
+    /// 这个部署里可用的 provider（含默认）。
+    #[must_use]
+    pub fn kinds(&self) -> Vec<SandboxProviderKind> {
+        self.providers.keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn daytona_settings() -> SandboxSettings {
+        SandboxSettings {
+            provider: "daytona".to_owned(),
+            daytona: DaytonaSettings {
+                api_key: "test-key".to_owned(),
+                base_url: "http://127.0.0.1:1".to_owned(),
+                snapshot: None,
+                target: None,
+            },
+            ..SandboxSettings::default()
+        }
+    }
+
+    #[test]
+    fn registry_selects_the_configured_provider() {
+        let registry = ProviderRegistry::from_settings(&daytona_settings()).unwrap();
+        assert_eq!(
+            registry.default_provider().kind(),
+            SandboxProviderKind::Daytona,
+            "配置 provider: daytona 时默认 provider 必须是 Daytona"
+        );
+        // docker 也构造好了（一个部署可以按工作区切后端），但没有 local。
+        assert!(registry.get(SandboxProviderKind::Docker).is_some());
+        assert!(registry.get(SandboxProviderKind::Local).is_none());
+        assert_eq!(
+            registry.kinds(),
+            vec![SandboxProviderKind::Docker, SandboxProviderKind::Daytona]
+        );
+    }
+
+    #[test]
+    fn registry_rejects_unknown_and_unimplemented_providers() {
+        let mut settings = SandboxSettings {
+            provider: "kubernetes".to_owned(),
+            ..SandboxSettings::default()
+        };
+        assert_eq!(
+            ProviderRegistry::from_settings(&settings).unwrap_err(),
+            RegistryError::UnknownProvider("kubernetes".to_owned())
+        );
+
+        settings.provider = "e2b".to_owned();
+        assert!(matches!(
+            ProviderRegistry::from_settings(&settings).unwrap_err(),
+            RegistryError::NotImplemented(SandboxProviderKind::E2b)
+        ));
+    }
+
+    #[test]
+    fn registry_fails_fast_when_the_selected_provider_lacks_config() {
+        let mut settings = SandboxSettings {
+            provider: "daytona".to_owned(),
+            ..SandboxSettings::default()
+        };
+        assert_eq!(
+            ProviderRegistry::from_settings(&settings).unwrap_err(),
+            RegistryError::MissingConfig {
+                provider: "daytona",
+                missing: "ROOSTBOT_DAYTONA_API_KEY",
+            }
+        );
+
+        // local 同理：没开总开关就不允许选它。
+        settings.provider = "local".to_owned();
+        assert_eq!(
+            ProviderRegistry::from_settings(&settings).unwrap_err(),
+            RegistryError::MissingConfig {
+                provider: "local",
+                missing: "ROOSTBOT_ALLOW_LOCAL_EXEC=1",
+            }
+        );
+    }
+
+    #[test]
+    fn docker_is_the_default_provider() {
+        let registry = ProviderRegistry::from_settings(&SandboxSettings::default()).unwrap();
+        assert_eq!(
+            registry.default_provider().kind(),
+            SandboxProviderKind::Docker
+        );
+    }
+}
