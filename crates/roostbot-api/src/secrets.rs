@@ -27,18 +27,28 @@ const V0_PREFIX: &str = "v0:";
 pub enum SecretError {
     #[error("密钥封装失败: {0}")]
     Seal(String),
+    #[error("密钥解封失败: {0}")]
+    Open(String),
 }
 
 /// 可替换的密钥封装器。
 ///
-/// 只暴露两件事：把明文变成可入库的字节（[`Self::seal`]），以及计算一个
-/// 不能还原明文的短指纹（[`Self::fingerprint`]）。
+/// 对外只承载三件事：把明文变成可入库的字节（[`Self::seal`]）、计算一个
+/// 不能还原明文的短指纹（[`Self::fingerprint`]）、以及**仅限需要把短命凭据
+/// 重放给上游的流程**（OAuth device flow 的 `device_code`、Claude PKCE 的
+/// verifier）把封装后的字节读回来（[`Self::open`]）。
+///
+/// `open` 不是给"回显凭据"用的：账号列表 / 状态接口永远只给 `account_ref`
+/// 与 `status`，不调用它。
 pub trait SecretBox: Send + Sync + std::fmt::Debug {
     /// 封装明文。**调用方在拿到结果后必须立刻丢弃明文。**
     fn seal(&self, plaintext: &str) -> Result<Vec<u8>, SecretError>;
 
     /// 回显用的指纹：SHA-256 前 8 字节 hex（16 字符）。
     fn fingerprint(&self, plaintext: &str) -> String;
+
+    /// 解封 [`Self::seal`] 的输出。**只在必须重放给上游时调用。**
+    fn open(&self, sealed: &[u8]) -> Result<String, SecretError>;
 }
 
 /// v1 的占位实现。
@@ -65,6 +75,17 @@ impl SecretBox for V1SecretBox {
         // 带算法前缀：将来换 KMS 时指纹格式仍能自解释。
         let digest = sha256_hex(plaintext.as_bytes());
         format!("{FINGERPRINT_PREFIX}{}", &digest[..FINGERPRINT_HEX_LEN])
+    }
+
+    /// v1 的"解封"就是去前缀 + base64 解码；**同样不是解密**。
+    fn open(&self, sealed: &[u8]) -> Result<String, SecretError> {
+        let raw = std::str::from_utf8(sealed)
+            .map_err(|err| SecretError::Open(format!("不是 UTF-8: {err}")))?;
+        let encoded = raw
+            .strip_prefix(V0_PREFIX)
+            .ok_or_else(|| SecretError::Open("未知的方案前缀".to_owned()))?;
+        let bytes = base64_decode(encoded)?;
+        String::from_utf8(bytes).map_err(|err| SecretError::Open(format!("不是 UTF-8: {err}")))
     }
 }
 
@@ -96,9 +117,58 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// 标准 base64 解码（只接受规范补位；v1 自己的输出一定是规范的）。
+fn base64_decode(input: &str) -> Result<Vec<u8>, SecretError> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if !input.len().is_multiple_of(4) {
+        return Err(SecretError::Open("base64 长度不是 4 的倍数".to_owned()));
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    for chunk in input.as_bytes().chunks(4) {
+        let mut bits: u32 = 0;
+        let mut padding = 0usize;
+        for (index, byte) in chunk.iter().enumerate() {
+            let value = if *byte == b'=' {
+                // `=` 只允许出现在末尾两位。
+                if index < 2 {
+                    return Err(SecretError::Open("base64 补位位置非法".to_owned()));
+                }
+                padding += 1;
+                0
+            } else {
+                let position = ALPHABET
+                    .iter()
+                    .position(|candidate| candidate == byte)
+                    .ok_or_else(|| SecretError::Open("base64 含非法字符".to_owned()))?;
+                u8::try_from(position).map_err(|_| SecretError::Open("base64 越界".to_owned()))?
+            };
+            bits = (bits << 6) | u32::from(value);
+        }
+        out.push((bits >> 16) as u8);
+        if padding < 2 {
+            out.push((bits >> 8) as u8);
+        }
+        if padding < 1 {
+            out.push(bits as u8);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seal_and_open_round_trip() {
+        let secrets = V1SecretBox;
+        for plaintext in ["", "sk-test-secret", "device-code-123", "腾讯"] {
+            let sealed = secrets.seal(plaintext).expect("封装");
+            assert_eq!(secrets.open(&sealed).expect("解封"), plaintext);
+        }
+        assert!(secrets.open(b"plain").is_err());
+        assert!(secrets.open(b"v0:not-base64!").is_err());
+    }
 
     #[test]
     fn base64_matches_known_vectors() {

@@ -42,6 +42,7 @@ impl Harness {
             jwt_audience: "authenticated".to_owned(),
             service_token: None,
             market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
         };
         let app = router(AppState::new(settings, None));
         Self { app, data_dir }

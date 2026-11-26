@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, MarketStore,
-    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
-    MemoryMarketStore, MemoryMcpStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
-    MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
-    PgAutomationStore, PgBotStore, PgMarketStore, PgMcpStore, PgShareLinkStore, PgSkillStore,
-    PgThreadStore, PgUserStore, PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore,
-    UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, IntegrationStore,
+    MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
+    MemoryBotStore, MemoryIntegrationStore, MemoryMarketStore, MemoryMcpStore,
+    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemoryThreadStore, MemoryUserStore,
+    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
+    PgIntegrationStore, PgMarketStore, PgMcpStore, PgShareLinkStore, PgSkillStore, PgThreadStore,
+    PgUserStore, PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore, UserStore,
+    WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -56,6 +57,9 @@ pub struct Stores {
     pub skills: Arc<dyn SkillStore>,
     /// 分享链接（匿名只读入口的分享码）。批次 9a 新增。
     pub share_links: Arc<dyn ShareLinkStore>,
+    /// 外部账号集成（微信 / OAuth / 连接应用）的凭据与上游退避窗口。
+    /// 批次 12a 新增。
+    pub integrations: Arc<dyn IntegrationStore>,
 }
 
 impl Stores {
@@ -79,6 +83,7 @@ impl Stores {
                 bots: Arc::new(PgBotStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
                 share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
+                integrations: Arc::new(PgIntegrationStore::new(pool.clone())),
                 memory: memory.clone(),
                 skills: Arc::new(PgSkillStore::new(pool.clone())),
             },
@@ -93,6 +98,7 @@ impl Stores {
                 bots: Arc::new(MemoryBotStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
                 share_links: Arc::new(MemoryShareLinkStore::new()),
+                integrations: Arc::new(MemoryIntegrationStore::new()),
                 memory,
                 skills: Arc::new(MemorySkillStore::new()),
             },
@@ -142,6 +148,7 @@ pub struct AppStateBuilder {
     user: Option<Arc<dyn UserStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
+    integrations: Option<Arc<dyn IntegrationStore>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -198,6 +205,16 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_market_store(mut self, store: Arc<dyn MarketStore>) -> Self {
         self.market = Some(store);
+        self
+    }
+
+    /// 显式注入集成账号存储（测试隔离上游退避窗口时用）。
+    #[must_use]
+    pub fn with_integration_store<S>(mut self, store: Arc<S>) -> Self
+    where
+        S: IntegrationStore + 'static,
+    {
+        self.integrations = Some(store);
         self
     }
 
@@ -277,6 +294,9 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.market {
             stores.market = store;
+        }
+        if let Some(store) = self.integrations {
+            stores.integrations = store;
         }
         if let Some(store) = self.memory {
             stores.memory = store;
@@ -390,6 +410,7 @@ impl AppState {
             user: None,
             approval: None,
             market: None,
+            integrations: None,
             memory: None,
             skills: None,
             catalog: None,

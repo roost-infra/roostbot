@@ -15,6 +15,7 @@ pub mod approval;
 pub mod artifact;
 pub mod automation;
 pub mod bot;
+pub mod integration;
 pub mod market;
 pub mod mcp;
 pub mod memory;
@@ -41,6 +42,10 @@ pub use automation::{
 pub use bot::{
     Bot, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite, DmInviteStatus, DmMessage,
     DmThread, MemoryBotStore, NewBot, PgBotStore, Room, RoomRound,
+};
+pub use integration::{
+    IntegrationAccount, IntegrationStore, IntegrationStoreError, MemoryIntegrationStore,
+    NewIntegrationAccount, PgIntegrationStore, UpstreamCooldown,
 };
 pub use market::{
     DOWN_AFTER_FAILURES, MarketCacheEntry, MarketHealth, MarketStore, MarketStoreError,

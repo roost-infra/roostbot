@@ -20,6 +20,7 @@ pub use repo::automations::{
 };
 pub use repo::bots::{BotRepo, BotRow};
 pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
+pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrationAccountRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::market::{MarketCacheRow, MarketRepo};

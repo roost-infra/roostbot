@@ -13,6 +13,7 @@ pub mod contract;
 mod conversation;
 pub mod demo_model;
 pub mod error;
+pub mod integrations;
 pub mod market;
 pub mod ratelimit;
 pub mod router;

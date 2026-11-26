@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod automations;
 pub mod bots;
 pub mod dm;
+pub mod integrations;
 pub mod items;
 pub mod jobs;
 pub mod market;
