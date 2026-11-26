@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotStore, MarketStore, McpStore,
-    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
-    MemoryMarketStore, MemoryMcpStore, MemoryShareLinkStore, MemoryThreadStore, MemoryUserStore,
-    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
-    PgMarketStore, PgMcpStore, PgShareLinkStore, PgThreadStore, PgUserStore, PgWorkspaceStore,
-    ShareLinkStore, ThreadStore, UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, MarketStore,
+    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
+    MemoryMarketStore, MemoryMcpStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
+    MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
+    PgAutomationStore, PgBotStore, PgMarketStore, PgMcpStore, PgShareLinkStore, PgSkillStore,
+    PgThreadStore, PgUserStore, PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore,
+    UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -49,6 +50,10 @@ pub struct Stores {
     pub bots: Arc<dyn BotStore>,
     /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
     pub market: Arc<dyn MarketStore>,
+    /// 记忆（挂载点后端；DiskMemoryStore，两种模式同一个实现）。
+    pub memory: Arc<dyn MemoryStore>,
+    /// 技能（用户级与工作区级）。
+    pub skills: Arc<dyn SkillStore>,
     /// 分享链接（匿名只读入口的分享码）。批次 9a 新增。
     pub share_links: Arc<dyn ShareLinkStore>,
 }
@@ -60,6 +65,8 @@ impl Stores {
     /// 因此 `cargo test` 不依赖数据库。
     #[must_use]
     pub fn from_settings(settings: &Settings, db: Option<&PgPool>) -> Self {
+        // 记忆的真相是磁盘（`docs/design/memory.md` §4），两种模式同一个实现。
+        let memory: Arc<dyn MemoryStore> = Arc::new(DiskMemoryStore::new(&settings.data_dir));
         match (settings.database_url.is_some(), db) {
             (true, Some(pool)) => Self {
                 thread: Arc::new(PgThreadStore::new(pool.clone())),
@@ -72,6 +79,8 @@ impl Stores {
                 bots: Arc::new(PgBotStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
                 share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
+                memory: memory.clone(),
+                skills: Arc::new(PgSkillStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -84,6 +93,8 @@ impl Stores {
                 bots: Arc::new(MemoryBotStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
                 share_links: Arc::new(MemoryShareLinkStore::new()),
+                memory,
+                skills: Arc::new(MemorySkillStore::new()),
             },
         }
     }
@@ -131,6 +142,8 @@ pub struct AppStateBuilder {
     user: Option<Arc<dyn UserStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
+    memory: Option<Arc<dyn MemoryStore>>,
+    skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
     model_factory: Option<Arc<dyn ModelFactory>>,
     artifact_source: Option<Arc<dyn ArtifactSource>>,
@@ -185,6 +198,20 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_market_store(mut self, store: Arc<dyn MarketStore>) -> Self {
         self.market = Some(store);
+        self
+    }
+
+    /// 显式注入记忆后端（测试用小容量夹具）。
+    #[must_use]
+    pub fn with_memory_store(mut self, store: Arc<dyn MemoryStore>) -> Self {
+        self.memory = Some(store);
+        self
+    }
+
+    /// 显式注入技能存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_skill_store(mut self, store: Arc<dyn SkillStore>) -> Self {
+        self.skills = Some(store);
         self
     }
 
@@ -250,6 +277,12 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.market {
             stores.market = store;
+        }
+        if let Some(store) = self.memory {
+            stores.memory = store;
+        }
+        if let Some(store) = self.skills {
+            stores.skills = store;
         }
 
         AppState {
@@ -357,6 +390,8 @@ impl AppState {
             user: None,
             approval: None,
             market: None,
+            memory: None,
+            skills: None,
             catalog: None,
             model_factory: None,
             artifact_source: None,

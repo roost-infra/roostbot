@@ -472,6 +472,106 @@
     "path": "/api/v1/dm/sent"
   },
   {
+    "method": "GET",
+    "path": "/api/v1/memory/user"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/memory/user/read"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/memory/workspaces/{workspace_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/memory/workspaces/{workspace_id}/read"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/memo/user"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/memo/user/read"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/memo/user/download"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/memo/user/write"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/memo/user/upload"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/memo/user"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/memo/user/regenerate"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/notes"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/notes/{*path}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/search"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/knowledge/summary"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/skills"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/skills"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/skills/limits"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/skills/{name}/content"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/skills/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/skills/{name}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/skills/{name}/move"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/skills"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/workspaces/{workspace_id}/skills/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workspaces/{workspace_id}/skills/{name}"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/share-links"
   },

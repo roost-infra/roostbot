@@ -17,7 +17,9 @@ pub mod automation;
 pub mod bot;
 pub mod market;
 pub mod mcp;
+pub mod memory;
 pub mod share_link;
+pub mod skill;
 pub mod thread;
 pub mod user;
 pub mod workspace;
@@ -48,9 +50,15 @@ pub use mcp::{
     MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
     McpTransport, McpVaultSecret, MemoryMcpStore, PgMcpStore, revokes_approval_rules,
 };
+pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
 pub use share_link::{
     MemoryShareLinkStore, NewShareLink, PgShareLinkStore, SHARE_PERMISSION_READ, ShareLink,
     ShareLinkPatch, ShareLinkStore,
+};
+pub use skill::{
+    MAX_SKILL_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_SCOPE,
+    MAX_SKILLS_TOTAL_BYTES, MemorySkillStore, NewSkill, PgSkillStore, SkillLimits, SkillPatch,
+    SkillRecord, SkillStore, SkillStoreError,
 };
 pub use thread::{
     HistoryProjection, MemoryThreadStore, PgThreadStore, ProjectionPolicy, RetentionPolicy,

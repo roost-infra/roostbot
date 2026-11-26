@@ -212,6 +212,29 @@ impl ApiError {
             detail,
         }
     }
+
+    /// 501 + 对象 detail：路由已存在、功能按规格暂缓（如 `skills/{name}/move`）。
+    #[must_use]
+    pub fn not_implemented_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::NOT_IMPLEMENTED,
+            message: "功能暂缓".to_owned(),
+            detail,
+        }
+    }
+
+    /// 413 + 对象 detail。用于容量型写操作（记忆 / 技能）超限。
+    ///
+    /// 413 而不是 400：语义是"请求本身合法，但体积超出这个资源的容量"，
+    /// 客户端据此给用户"删点旧内容"的提示，而不是以为参数写错了。
+    #[must_use]
+    pub fn payload_too_large_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: "内容超出容量上限".to_owned(),
+            detail,
+        }
+    }
 }
 
 impl IntoResponse for ApiError {

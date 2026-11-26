@@ -1,6 +1,6 @@
 # 批次 06：多智能体（bot / room / dm）
 
-> 状态：**未开始** ｜ 契约内路由 26 条：✅ 0 ／ ☐ 25 ／ ⇄ 1 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 26 条：✅ 26 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：依赖批次 3（线程）；引擎的子代理能力（ADR 0006）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -19,32 +19,32 @@
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
-| ☐ | `GET` | `/api/v1/bots` | web/src/api/bots.ts:104 |
-| ☐ | `POST` | `/api/v1/bots` | web/src/api/bots.ts:116 |
-| ☐ | `DELETE` | `/api/v1/bots/{bot_id}` | web/src/api/bots.ts:126 |
-| ☐ | `GET` | `/api/v1/bots/{bot_id}` | web/src/api/bots.ts:111 |
-| ☐ | `PATCH` | `/api/v1/bots/{bot_id}` | web/src/api/bots.ts:121 |
-| ☐ | `GET` | `/api/v1/bots/messages` | web/src/api/bots.ts:157 |
-| ⇄ | `GET` | `/api/v1/bots/messages/stream` | web/src/api/bots.ts:192 |
-| ☐ | `GET` | `/api/v1/dm/contacts` | web/src/api/guestDm.ts:83 |
-| ☐ | `POST` | `/api/v1/dm/contacts/{peer_bot_id}/block` | web/src/api/guestDm.ts:158 |
-| ☐ | `POST` | `/api/v1/dm/contacts/{peer_bot_id}/send` | web/src/api/guestDm.ts:125 |
-| ☐ | `GET` | `/api/v1/dm/invites` | web/src/api/guestDm.ts:108 |
-| ☐ | `POST` | `/api/v1/dm/invites` | web/src/api/guestDm.ts:99 |
-| ☐ | `DELETE` | `/api/v1/dm/invites/{invite_id}` | web/src/api/guestDm.ts:115 |
-| ☐ | `GET` | `/api/v1/dm/requests` | web/src/api/guestDm.ts:90 |
-| ☐ | `POST` | `/api/v1/dm/requests/{peer_bot_id}/accept` | web/src/api/guestDm.ts:136 |
-| ☐ | `POST` | `/api/v1/dm/requests/{peer_bot_id}/decline` | web/src/api/guestDm.ts:147 |
-| ☐ | `GET` | `/api/v1/dm/sent` | web/src/api/guestDm.ts:76 |
-| ☐ | `GET` | `/api/v1/rooms` | web/src/api/rooms.ts:155 |
-| ☐ | `POST` | `/api/v1/rooms` | web/src/api/rooms.ts:167 |
-| ☐ | `GET` | `/api/v1/rooms/{room_id}` | web/src/api/rooms.ts:162 |
-| ☐ | `PATCH` | `/api/v1/rooms/{room_id}` | web/src/api/rooms.ts:174 |
-| ☐ | `GET` | `/api/v1/rooms/{room_id}/log` | web/src/api/rooms.ts:215 |
-| ☐ | `POST` | `/api/v1/rooms/{room_id}/members` | web/src/api/rooms.ts:183 |
-| ☐ | `DELETE` | `/api/v1/rooms/{room_id}/members/{bot_id}` | web/src/api/rooms.ts:194 |
-| ☐ | `POST` | `/api/v1/rooms/{room_id}/messages` | web/src/api/rooms.ts:202 |
-| ☐ | `GET` | `/api/v1/rooms/{room_id}/stream` | web/src/api/rooms.ts:262 |
+| ✅ | `GET` | `/api/v1/bots` | web/src/api/bots.ts:104 |
+| ✅ | `POST` | `/api/v1/bots` | web/src/api/bots.ts:116 |
+| ✅ | `DELETE` | `/api/v1/bots/{bot_id}` | web/src/api/bots.ts:126 |
+| ✅ | `GET` | `/api/v1/bots/{bot_id}` | web/src/api/bots.ts:111 |
+| ✅ | `PATCH` | `/api/v1/bots/{bot_id}` | web/src/api/bots.ts:121 |
+| ✅ | `GET` | `/api/v1/bots/messages` | web/src/api/bots.ts:157 |
+| ✅ | `GET` | `/api/v1/bots/messages/stream` | web/src/api/bots.ts:192 |
+| ✅ | `GET` | `/api/v1/dm/contacts` | web/src/api/guestDm.ts:83 |
+| ✅ | `POST` | `/api/v1/dm/contacts/{peer_bot_id}/block` | web/src/api/guestDm.ts:158 |
+| ✅ | `POST` | `/api/v1/dm/contacts/{peer_bot_id}/send` | web/src/api/guestDm.ts:125 |
+| ✅ | `GET` | `/api/v1/dm/invites` | web/src/api/guestDm.ts:108 |
+| ✅ | `POST` | `/api/v1/dm/invites` | web/src/api/guestDm.ts:99 |
+| ✅ | `DELETE` | `/api/v1/dm/invites/{invite_id}` | web/src/api/guestDm.ts:115 |
+| ✅ | `GET` | `/api/v1/dm/requests` | web/src/api/guestDm.ts:90 |
+| ✅ | `POST` | `/api/v1/dm/requests/{peer_bot_id}/accept` | web/src/api/guestDm.ts:136 |
+| ✅ | `POST` | `/api/v1/dm/requests/{peer_bot_id}/decline` | web/src/api/guestDm.ts:147 |
+| ✅ | `GET` | `/api/v1/dm/sent` | web/src/api/guestDm.ts:76 |
+| ✅ | `GET` | `/api/v1/rooms` | web/src/api/rooms.ts:155 |
+| ✅ | `POST` | `/api/v1/rooms` | web/src/api/rooms.ts:167 |
+| ✅ | `GET` | `/api/v1/rooms/{room_id}` | web/src/api/rooms.ts:162 |
+| ✅ | `PATCH` | `/api/v1/rooms/{room_id}` | web/src/api/rooms.ts:174 |
+| ✅ | `GET` | `/api/v1/rooms/{room_id}/log` | web/src/api/rooms.ts:215 |
+| ✅ | `POST` | `/api/v1/rooms/{room_id}/members` | web/src/api/rooms.ts:183 |
+| ✅ | `DELETE` | `/api/v1/rooms/{room_id}/members/{bot_id}` | web/src/api/rooms.ts:194 |
+| ✅ | `POST` | `/api/v1/rooms/{room_id}/messages` | web/src/api/rooms.ts:202 |
+| ✅ | `GET` | `/api/v1/rooms/{room_id}/stream` | web/src/api/rooms.ts:262 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓
 

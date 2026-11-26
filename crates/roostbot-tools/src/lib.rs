@@ -5,13 +5,18 @@
 //! 增减工具不应该触碰调度代码。
 //!
 //! 目前有：多 agent 协作四件套（见 `subagent`）、回合计划（见 `plan`）、
-//! 文件读写三件套（见 `fs`）。
+//! 文件读写三件套（见 `fs`）、以及把多个后端挂成一棵树的 [`CompositeFs`]
+//! （记忆 = 文件系统挂载点）。
 
 pub mod fs;
 pub mod plan;
 pub mod subagent;
 
-pub use fs::{FileSystem, ListDir, LocalFs, ReadFile, RemoveOutcome, WriteFile, fs_tools};
+pub use fs::{
+    AGENTS_ROOT, CompositeFs, DirEntry, EntryKind, FileSystem, FsLimits, ListDir, ListDirResult,
+    LocalFs, Mount, ReadFile, ReadFileResult, RemoveOutcome, SKILLS_PREFIX, USER_MEMORY_PREFIX,
+    Usage, WORKSPACE_MEMORY_PREFIX, WriteFile, fs_tools,
+};
 pub use plan::{PlanState, UpdatePlan};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
 

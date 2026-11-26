@@ -36,7 +36,16 @@ mod tests {
     fn every_path_is_absolute() {
         for (_, path) in declared() {
             assert!(path.starts_with('/'), "路径必须是绝对路径: {path}");
-            assert!(!path.contains('*'), "不支持通配: {path}");
+            // 通配只允许以 axum 0.8 的参数形式出现（`{*path}`，对应契约里的
+            // `{path:path}`），不允许裸 `*` 这种不受契约校验的花样。
+            for segment in path.split('/') {
+                if segment.contains('*') {
+                    assert!(
+                        segment.starts_with("{*") && segment.ends_with('}'),
+                        "通配必须写成 {{*path}} 形式: {path}"
+                    );
+                }
+            }
         }
     }
 }

@@ -18,8 +18,13 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => JSON.parse(readFileSync(join(ROOT, p), 'utf8'));
 
 const contract = read('contract/api-contract.json').routes;
+// 与 check-contract.mjs 一致的归一化：`{path:path}`（FastAPI）与 `{*path}`（axum）
+// 是同一条路由。
+const normalizePath = (path) => path.replace(/\{[^}]+\}/g, '{}');
 const implemented = new Set(
-  read('contract/implemented-routes.json').map((r) => `${r.method} ${r.path}`),
+  read('contract/implemented-routes.json').map(
+    (r) => `${r.method} ${normalizePath(r.path)}`,
+  ),
 );
 
 // 决策表：一条路由是"设计上被取代/暂缓"还是"真的待办"
@@ -47,7 +52,7 @@ const excluded = {
 
 const rows = contract.map((r) => {
   const key = `${r.method} ${r.path}`;
-  const done = implemented.has(key);
+  const done = implemented.has(`${r.method} ${normalizePath(r.path)}`);
   const decision = decisions.get(key) ?? '保留';
   const batch = BATCHES.find((b) => b.patterns.some((p) => p.test(r.path)));
   let status = 'todo';
@@ -76,7 +81,9 @@ for (const r of rows) counts[r.status] += 1;
 const total = rows.length;
 
 // 我们自己新增、dsalpha 总表里没有的接口
-const contractKeys = new Set(contract.map((r) => `${r.method} ${r.path}`));
+const contractKeys = new Set(
+  contract.map((r) => `${r.method} ${normalizePath(r.path)}`),
+);
 const extra = [...implemented].filter((k) => !contractKeys.has(k)).sort();
 
 const byBatch = new Map();

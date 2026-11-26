@@ -110,7 +110,8 @@ CompositeFilesystemBackend（按路径前缀路由）
 工作区根目录
   ├─ （普通文件）
   ├─ .agents/user/       → 用户记忆（跨工作区）
-  └─ .agents/workspace/  → 工作区记忆
+  ├─ .agents/workspace/  → 工作区记忆
+  └─ .agents/skills/     → 技能内容（只读；写走 /api/v1/skills）
 ```
 
 - `CompositeFs { mounts: Vec<(prefix, Arc<dyn FileSystem>)>, default: Arc<dyn FileSystem> }`
@@ -118,8 +119,9 @@ CompositeFilesystemBackend（按路径前缀路由）
 - v1 记忆后端就是**另一个 `LocalFs`**（根在 `<data_dir>/memory/<user_id>/`），
   将来换成 DB/对象存储只换实现；
 - 容量：单条记忆 **256 KiB**，user 层总计 **8 MiB**（超限返回
-  `ToolError::Failed("记忆空间已满 …")`，而不是静默失败）；
-- 只读浏览 API 排在批次 2（users 模块）之后，端点 `GET /api/v1/memory`。
+  `ToolError::QuotaExceeded` → HTTP 413 `memory_full`，而不是静默截断）；
+- 只读浏览 API：`GET /api/v1/memory/user[/read]` 与
+  `GET /api/v1/memory/workspaces/{workspace_id}[/read]`（批次 8b）。
 
 ### 明确不做（v1）
 
@@ -133,3 +135,25 @@ CompositeFilesystemBackend（按路径前缀路由）
    不允许缓存到 `AppState` 里跨请求复用；
 2. **不新建工具**：记忆读写复用 `read_file` / `write_file`，只在提示词里告知路径约定；
 3. **写记忆要过策略**：`.agents/**` 的写权限跟工作区 `access` 一致（`read_only` 时禁止写记忆）。
+
+### 落地（批次 8b）
+
+| 关注点 | 落点 |
+|---|---|
+| 前缀路由 | `crates/roostbot-tools/src/fs/composite.rs`（`CompositeFs` / `Mount` / `FsLimits`） |
+| 挂载点装配 | `crates/roostbot-api/src/routes/workspaces.rs::workspace_composite_fs`（**每请求**构造） |
+| 记忆根目录 | `crates/roostbot-store/src/memory/mod.rs`（`DiskMemoryStore`，`user_root` / `workspace_root` / `memo_root`） |
+| 技能（DB 真相 + 只读投影） | `crates/roostbot-store/src/skill/`、`crates/roostbot-api/src/skills_fs.rs`、迁移 `0013_memory_skills.sql` |
+| 容量检查 | `CompositeFs::check_limits`（写挂载点前）；错误 `ToolError::QuotaExceeded` → 413 `memory_full` |
+| 写权限检查 | `CompositeFs.writable`（来自 `workspace.access`）；`read_only` 时挂载点写入 → 403 `write_denied` |
+
+四个挂载点：`.agents/user`（带容量）、`.agents/workspace`（带容量）、`.agents/skills`（只读，
+从 `SkillStore` 投影为 `<name>/SKILL.md`）；其余路径走默认后端（工作区目录）。
+
+前缀匹配规则：路径**等于**挂载点或以「挂载点 + `/`」开头才算命中（`.agents/user2` 不命中），
+多个命中时**最长前缀优先**；`.agents` 这类挂载点祖先目录由 `CompositeFs` 合成（默认后端的
+真实目录项 + 虚拟挂载目录），所以模型 `list_dir(".agents")` 能看到三层。
+
+v1 已知取舍：容量是「先检查再写」，没有跨请求写锁——并发写可能短暂越过总量上限；换成
+DB/对象存储时用配额行的 CAS 收紧。技能同样（唯一性是数据库索引，字节配额是应用层尽力而为）。
+

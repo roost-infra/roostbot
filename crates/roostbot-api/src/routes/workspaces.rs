@@ -5,10 +5,12 @@
 //!    不匹配一律 404（不区分"不存在"与"无权查看"，避免探测）。
 //! 2. **根目录**：`root_path` 由服务端按 `<data_dir>/workspaces/<id>` 算出来，
 //!    请求体里没有这个字段，客户端无从影响。
-//! 3. **权限**：`access` → `SandboxPolicy` 的映射只在 [`workspace_fs`] 一处做，
-//!    文件接口不各自判断（否则迟早有一处漏判）。
+//! 3. **权限**：`access` → `SandboxPolicy` 的映射只在 [`workspace_backend`] 一处做，
+//!    文件接口不各自判断（否则迟早有一处漏判）。`.agents/*` 挂载点的写权限
+//!    跟同一个 `access` 走，见 [`workspace_composite_fs`]。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -17,12 +19,16 @@ use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess, WorkspaceQuota, WorkspaceStatus};
-use roostbot_tools::LocalFs;
+use roostbot_tools::{
+    CompositeFs, FileSystem, FsLimits, LocalFs, Mount, SKILLS_PREFIX, USER_MEMORY_PREFIX,
+    WORKSPACE_MEMORY_PREFIX,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::skills_fs::SkillFs;
 use crate::state::AppState;
 use axum::http::Method;
 use axum::routing::{delete, get, post, put};
@@ -172,8 +178,11 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), ApiError> {
     std::fs::create_dir_all(path).map_err(|_| ApiError::Internal("工作区根目录不可用".to_owned()))
 }
 
-/// 按 `access` 造文件系统；**权限映射只有这一处**。
-pub(crate) fn workspace_fs(state: &AppState, workspace: &Workspace) -> Result<LocalFs, ApiError> {
+/// 按 `access` 造**默认后端**；权限映射只有这一处。
+pub(crate) fn workspace_backend(
+    state: &AppState,
+    workspace: &Workspace,
+) -> Result<LocalFs, ApiError> {
     // 以服务端算出的路径为准，不信库里的旧值被外部改过的情况：
     // root_path 前缀必须就是 `<data_dir>/workspaces/`。
     let root = canonical_root(state, workspace)?;
@@ -195,7 +204,86 @@ pub(crate) fn workspace_fs(state: &AppState, workspace: &Workspace) -> Result<Lo
     Ok(LocalFs::new(root, policy))
 }
 
-fn canonical_root(state: &AppState, workspace: &Workspace) -> Result<PathBuf, ApiError> {
+/// 工作区文件系统 = 默认后端（工作区目录）+ `.agents/*` 挂载点。
+///
+/// **每请求按 principal 现场构造，禁止缓存进 `AppState`。** 这个组合绑定了
+/// `user_id`（用户记忆的根、技能的作用域），跨请求复用会把一个用户的记忆
+/// 读写给另一个用户——dsalpha 的源码注释专门警告过这一点
+/// （`docs/design/memory.md` §2）。
+pub(crate) fn workspace_composite_fs(
+    state: &AppState,
+    principal: &Principal,
+    workspace: &Workspace,
+) -> Result<Arc<dyn FileSystem>, ApiError> {
+    let backend = workspace_backend(state, workspace)?;
+    // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
+    let writable = !matches!(workspace.access, WorkspaceAccess::ReadOnly);
+
+    // 用户记忆（跨工作区）：根由服务端按 principal 决定，不接受客户端传。
+    let user_root = state.stores.memory.user_root(&principal.user_id);
+    ensure_dir(&user_root)?;
+    // 工作区记忆：跟着工作区根目录走。
+    let workspace_memory_root = state.stores.memory.workspace_root(backend.root());
+    ensure_dir(&workspace_memory_root)?;
+
+    let limits = state.stores.memory.limits();
+    let fs_limits = FsLimits {
+        max_entry_bytes: limits.max_entry_bytes,
+        max_total_bytes: limits.max_total_bytes,
+    };
+    // 挂载点后端的写权限不靠各自的 `SandboxPolicy`：它们的根在工作区之外，
+    // 由 `CompositeFs::writable`（来自 `access`）统一判，避免两套判定漂移。
+    let mounts = vec![
+        Mount::new(
+            USER_MEMORY_PREFIX,
+            Arc::new(LocalFs::new(user_root, SandboxPolicy::DangerFullAccess)),
+        )
+        .with_limits(fs_limits),
+        Mount::new(
+            WORKSPACE_MEMORY_PREFIX,
+            Arc::new(LocalFs::new(
+                workspace_memory_root,
+                SandboxPolicy::DangerFullAccess,
+            )),
+        )
+        .with_limits(fs_limits),
+        Mount::new(
+            SKILLS_PREFIX,
+            Arc::new(SkillFs::new(
+                Arc::clone(&state.stores.skills),
+                principal.user_id.clone(),
+                Some(workspace.id),
+            )),
+        ),
+    ];
+    Ok(Arc::new(CompositeFs::new(
+        Arc::new(backend),
+        mounts,
+        writable,
+    )))
+}
+
+/// 取（必要时建）当前用户的 home 工作区。
+///
+/// `knowledge` 这类**没有 workspace_id 的接口**都挂在 home 工作区上，语义与
+/// `GET /workspaces/home` 完全一致（幂等，并发由存储层部分唯一索引保证）。
+pub(crate) async fn ensure_home_workspace(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Workspace, ApiError> {
+    let candidate = new_workspace(
+        state,
+        &principal.user_id,
+        "home",
+        None,
+        WorkspaceAccess::WorkspaceWrite,
+    );
+    let stored = state.stores.workspace.ensure_home(candidate).await?;
+    ensure_dir(&state.workspace_root(stored.id))?;
+    Ok(stored)
+}
+
+pub(crate) fn canonical_root(state: &AppState, workspace: &Workspace) -> Result<PathBuf, ApiError> {
     let root = PathBuf::from(&workspace.root_path);
     let expected = state.workspace_root(workspace.id);
     if root != expected {
@@ -385,16 +473,8 @@ pub async fn home_workspace(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<WorkspaceView>, ApiError> {
-    let candidate = new_workspace(
-        &state,
-        &principal.user_id,
-        "home",
-        None,
-        WorkspaceAccess::WorkspaceWrite,
-    );
-    let stored = state.stores.workspace.ensure_home(candidate).await?;
     // 目录按**存储返回的 id** 建：并发时只有一个 id 真正生效，
-    // 失败那方的目录不会成为孤儿。
-    ensure_dir(&state.workspace_root(stored.id))?;
+    // 失败那方的目录不会成为孤儿（逻辑在 `ensure_home_workspace` 里）。
+    let stored = ensure_home_workspace(&state, &principal).await?;
     Ok(Json(view(&state, &stored)))
 }

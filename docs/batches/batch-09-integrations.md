@@ -1,6 +1,6 @@
 # 批次 09：支线集成
 
-> 状态：**未开始** ｜ 契约内路由 96 条：✅ 0 ／ ☐ 96 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 96 条：✅ 17 ／ ☐ 79 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 1–5 全部 + 容器（claude-code）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -66,8 +66,8 @@
 | ☐ | `PUT` | `/api/v1/connected-apps/key` | web/src/pages/Apps/api.ts:41 |
 | ☐ | `POST` | `/api/v1/content-desk/ops` | web/src/pages/ContentDesk/ContentDesk.tsx:69 |
 | ☐ | `GET` | `/api/v1/content-desk/state` | web/src/pages/ContentDesk/ContentDesk.tsx:59 |
-| ☐ | `GET` | `/api/v1/features` | web/src/api/features.ts:15 |
-| ☐ | `PUT` | `/api/v1/features/{key}` | web/src/api/features.ts:20 |
+| ✅ | `GET` | `/api/v1/features` | web/src/api/features.ts:15 |
+| ✅ | `PUT` | `/api/v1/features/{key}` | web/src/api/features.ts:20 |
 | ☐ | `POST` | `/api/v1/keys/test` | web/src/api/model.ts:281 |
 | ☐ | `GET` | `/api/v1/marketplace` | web/src/pages/ChatAgent/utils/api/marketplace.ts:82 |
 | ☐ | `DELETE` | `/api/v1/oauth/{key}` | web/src/api/oauth.ts:108 |
@@ -88,18 +88,18 @@
 | ☐ | `POST` | `/api/v1/plugins/{name}/update` | web/src/pages/ChatAgent/utils/api/plugins.ts:251 |
 | ☐ | `POST` | `/api/v1/plugins/{name}/update/upload` | web/src/pages/ChatAgent/utils/api/plugins.ts:267 |
 | ☐ | `POST` | `/api/v1/plugins/upload` | web/src/pages/ChatAgent/utils/api/plugins.ts:229 |
-| ☐ | `GET` | `/api/v1/providers/{provider}/available-models` | web/src/api/model.ts:349 |
-| ☐ | `GET` | `/api/v1/providers/{provider}/models` | web/src/api/model.ts:358 |
-| ☐ | `POST` | `/api/v1/providers/custom/models` | web/src/api/model.ts:389 |
-| ☐ | `GET` | `/api/v1/public/shared/{share_token}` | web/src/pages/SharedChat/api.ts:130 |
-| ☐ | `GET` | `/api/v1/public/shared/{share_token}/files` | web/src/pages/SharedChat/api.ts:256 |
-| ☐ | `GET` | `/api/v1/public/shared/{share_token}/files/download` | web/src/pages/SharedChat/api.ts:302 |
-| ☐ | `GET` | `/api/v1/public/shared/{share_token}/files/read` | web/src/pages/SharedChat/api.ts:292 |
-| ☐ | `POST` | `/api/v1/public/shared/{share_token}/files/resolve` | web/src/pages/SharedChat/api.ts:272 |
-| ☐ | `GET` | `/api/v1/public/shared/{share_token}/files/serve/{path:path}` | web/src/pages/SharedChat/api.ts:168 |
-| ☐ | `GET` | `/api/v1/public/shared/{share_token}/replay` | web/src/pages/SharedChat/api.ts:208 |
-| ☐ | `GET` | `/api/v1/share-links/{code}` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:23 |
-| ☐ | `GET` | `/api/v1/subagents` | web/src/pages/ChatAgent/utils/api/subagents.ts:191 |
+| ✅ | `GET` | `/api/v1/providers/{provider}/available-models` | web/src/api/model.ts:349 |
+| ✅ | `GET` | `/api/v1/providers/{provider}/models` | web/src/api/model.ts:358 |
+| ✅ | `POST` | `/api/v1/providers/custom/models` | web/src/api/model.ts:389 |
+| ✅ | `GET` | `/api/v1/public/shared/{share_token}` | web/src/pages/SharedChat/api.ts:130 |
+| ✅ | `GET` | `/api/v1/public/shared/{share_token}/files` | web/src/pages/SharedChat/api.ts:256 |
+| ✅ | `GET` | `/api/v1/public/shared/{share_token}/files/download` | web/src/pages/SharedChat/api.ts:302 |
+| ✅ | `GET` | `/api/v1/public/shared/{share_token}/files/read` | web/src/pages/SharedChat/api.ts:292 |
+| ✅ | `POST` | `/api/v1/public/shared/{share_token}/files/resolve` | web/src/pages/SharedChat/api.ts:272 |
+| ✅ | `GET` | `/api/v1/public/shared/{share_token}/files/serve/{path:path}` | web/src/pages/SharedChat/api.ts:168 |
+| ✅ | `GET` | `/api/v1/public/shared/{share_token}/replay` | web/src/pages/SharedChat/api.ts:208 |
+| ✅ | `GET` | `/api/v1/share-links/{code}` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:23 |
+| ✅ | `GET` | `/api/v1/subagents` | web/src/pages/ChatAgent/utils/api/subagents.ts:191 |
 | ☐ | `DELETE` | `/api/v1/subagents/{name:path}` | web/src/pages/ChatAgent/utils/api/subagents.ts:209 |
 | ☐ | `PUT` | `/api/v1/subagents/{name:path}` | web/src/pages/ChatAgent/utils/api/subagents.ts:197 |
 | ☐ | `GET` | `/api/v1/wechat/qr-status` | web/src/pages/Settings/panels/WeChatTab.tsx:85 |
@@ -107,9 +107,9 @@
 | ☐ | `GET` | `/api/v1/wechat/recent` | web/src/pages/Settings/panels/WeChatTab.tsx:55 |
 | ☐ | `GET` | `/api/v1/wechat/status` | web/src/pages/Settings/panels/WeChatTab.tsx:43 |
 | ☐ | `POST` | `/api/v1/wechat/unbind` | web/src/pages/Settings/panels/WeChatTab.tsx:130 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/share-links` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:39 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/share-links` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:17 |
-| ☐ | `PATCH` | `/api/v1/workspaces/{workspace_id}/share-links/{code}` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:34 |
+| ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/share-links` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:39 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/share-links` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:17 |
+| ✅ | `PATCH` | `/api/v1/workspaces/{workspace_id}/share-links/{code}` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:34 |
 | ☐ | `GET` | `/ws/v1/computers/{computer_id}/desktop` | web/src/pages/Computers/useDesktopSession.ts:123 |
 | ☐ | `GET` | `/ws/v1/market-data/aggregates/{market}` | web/src/pages/MarketView/utils/api.ts:29 |
 | ☐ | `GET` | `/ws/v1/market-data/status` | web/src/pages/MarketView/hooks/useMarketDataWS.ts:250 |

@@ -7,6 +7,15 @@
 //!   `canonicalize` 校验前缀，符号链接逃逸也会被拦下。
 //! - 写权限交给 `roostbot_policy::SandboxPolicy::allows_write`（删除也算写）。
 //! - 工具只负责读写，**不做审批**：审批由 `ApprovalGate` 按工具名拦截。
+//! - 记忆是**文件系统的挂载点**（见 [`composite`]）：一个工作区对外只暴露一棵树，
+//!   其中 `.agents/*` 由 [`CompositeFs`] 前缀路由到别的后端；模型不需要新工具。
+
+pub mod composite;
+
+pub use composite::{
+    AGENTS_ROOT, CompositeFs, FsLimits, Mount, SKILLS_PREFIX, USER_MEMORY_PREFIX,
+    WORKSPACE_MEMORY_PREFIX,
+};
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -78,6 +87,18 @@ pub struct ListDirResult {
     pub truncated: bool,
 }
 
+/// 后端的容量视图，供 [`CompositeFs`] 判容量挂载点的配额。
+///
+/// 默认实现返回 `None`（"这个后端不参与计量"），所以容器 / 远端实现不必关心；
+/// 只有容量型后端（记忆层）需要实现它。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    /// 后端根目录当前占用（字节）。
+    pub total: u64,
+    /// 目标路径当前占用（字节）；不存在算 0。覆盖写时用它做差额，避免重复计数。
+    pub entry: u64,
+}
+
 /// 文件系统抽象：本地磁盘、容器内文件系统、远端 exec-server 都可以实现它。
 ///
 /// 路径参数一律是**相对根目录**的路径；路径解析与写权限判定由实现负责，
@@ -112,6 +133,14 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
     /// 非空目录返回 [`ToolError::Conflict`]，删除不是递归的：递归删目录不可回滚，
     /// 要么显式加 `recursive` 参数，要么由上层单独确认。删除同样受写策略约束。
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError>;
+
+    /// 容量视图（总占用 + 目标路径占用）。
+    ///
+    /// 默认 `Ok(None)`：**不参与计量**。只有挂到 [`CompositeFs`] 容量挂载点的后端
+    /// （v1 是记忆层）才实现它——别让每个后端都去遍历目录。
+    async fn usage(&self, _rel: &str) -> Result<Option<Usage>, ToolError> {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------- 本地实现
@@ -418,6 +447,41 @@ impl FileSystem for LocalFs {
             Ok(RemoveOutcome::File)
         }
     }
+
+    /// 容量视图：遍历根目录求总占用，再单独 stat 目标路径。
+    ///
+    /// 只被挂在容量挂载点（`.agents/user` / `.agents/workspace`）上的 `LocalFs` 调用，
+    /// 目录规模由配额本身兜住（≤ 8 MiB），不做额外截断。
+    async fn usage(&self, rel: &str) -> Result<Option<Usage>, ToolError> {
+        let root = std::fs::canonicalize(&self.root).map_err(|_| Self::out_of_bounds(rel))?;
+        let total = dir_size(&root);
+        // 目标可能还不存在（新建）：`resolve` 会走"找最近存在的祖先"那条路。
+        let entry = match self.resolve(rel) {
+            Ok(target) => std::fs::metadata(&target).map_or(0, |meta| meta.len()),
+            // 路径本身非法时把错误留给真正的写操作，这里只报告"新文件 0 字节"。
+            Err(_) => 0,
+        };
+        Ok(Some(Usage { total, entry }))
+    }
+}
+
+/// 递归求目录占用（字节）。符号链接不跟随，读不到的子项按 0 计。
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            total = total.saturating_add(dir_size(&entry.path()));
+        } else if file_type.is_file() {
+            total = total.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
+        }
+    }
+    total
 }
 
 impl LocalFs {
@@ -1077,5 +1141,24 @@ mod tests {
                 "{path} 实际: {err:?}"
             );
         }
+    }
+
+    /// 容量计量：总占用与目标路径占用分开报（覆盖写要按差额算）。
+    #[tokio::test]
+    async fn usage_reports_total_and_entry_bytes() {
+        let root = TempRoot::create();
+        std::fs::create_dir_all(root.path.join("nested")).expect("建子目录");
+        std::fs::write(root.path.join("a.md"), "1234").expect("写夹具");
+        std::fs::write(root.path.join("nested").join("b.md"), "12").expect("写夹具");
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+
+        let usage = fs
+            .usage("a.md")
+            .await
+            .expect("应能计量")
+            .expect("有容量视图");
+        assert_eq!(usage.entry, 4);
+        assert_eq!(usage.total, 6);
+        assert_eq!(fs.usage("missing.md").await.unwrap().unwrap().entry, 0);
     }
 }

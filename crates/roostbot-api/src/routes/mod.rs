@@ -16,6 +16,10 @@ pub mod features;
 pub mod files;
 pub mod health;
 pub mod keys;
+pub mod skills;
+pub mod memory;
+pub mod memo;
+pub mod knowledge;
 pub mod market;
 pub mod market_data;
 pub mod mcp;
@@ -96,6 +100,11 @@ pub fn modules() -> Vec<Module> {
         bots::module(),
         rooms::module(),
         dm::module(),
+        // 批次 8b：记忆（挂载点）与技能，memo/knowledge 是它们的文件面。
+        memory::module(),
+        memo::module(),
+        knowledge::module(),
+        skills::module(),
         // 批次 9a：分享链接（写面）+ 匿名公开面 + 只读集成。
         share_links::module(),
         public::module(),

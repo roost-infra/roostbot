@@ -19,6 +19,7 @@ pub mod router;
 pub mod routes;
 pub mod runs;
 pub mod secrets;
+pub mod skills_fs;
 pub mod state;
 pub mod turn;
 
@@ -30,4 +31,5 @@ pub use demo_model::EchoModel;
 pub use error::ApiError;
 pub use router::router;
 pub use secrets::{SecretBox, SecretError, V1SecretBox};
+pub use skills_fs::SkillFs;
 pub use state::{AppState, AppStateBuilder, Stores};

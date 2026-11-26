@@ -1,6 +1,6 @@
 # 批次 07：自动化
 
-> 状态：**未开始** ｜ 契约内路由 13 条：✅ 0 ／ ☐ 13 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 13 条：✅ 13 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 3（线程/回合） + 批次 6（bot 目标）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -17,19 +17,19 @@
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
-| ☐ | `GET` | `/api/v1/automations` | web/src/pages/Automations/utils/api.ts:27 |
-| ☐ | `POST` | `/api/v1/automations` | web/src/pages/Automations/utils/api.ts:30 |
-| ☐ | `DELETE` | `/api/v1/automations/{automation_id}` | web/src/pages/Automations/utils/api.ts:36 |
-| ☐ | `PATCH` | `/api/v1/automations/{automation_id}` | web/src/pages/Automations/utils/api.ts:33 |
-| ☐ | `GET` | `/api/v1/automations/{automation_id}/executions` | web/src/pages/Automations/utils/api.ts:48 |
-| ☐ | `POST` | `/api/v1/automations/{automation_id}/executions/{execution_id}/dismiss` | web/src/pages/Automations/utils/api.ts:62 |
-| ☐ | `POST` | `/api/v1/automations/{automation_id}/executions/{execution_id}/skip` | web/src/pages/Automations/utils/api.ts:57 |
-| ☐ | `POST` | `/api/v1/automations/{automation_id}/pause` | web/src/pages/Automations/utils/api.ts:39 |
-| ☐ | `POST` | `/api/v1/automations/{automation_id}/resume` | web/src/pages/Automations/utils/api.ts:42 |
-| ☐ | `POST` | `/api/v1/automations/{automation_id}/trigger` | web/src/pages/Automations/utils/api.ts:45 |
-| ☐ | `PUT` | `/api/v1/automations/delivery-default` | web/src/pages/Automations/utils/api.ts:80 |
-| ☐ | `GET` | `/api/v1/automations/delivery-options` | web/src/pages/Automations/utils/api.ts:67 |
-| ☐ | `GET` | `/api/v1/automations/executions` | web/src/pages/Automations/utils/api.ts:53 |
+| ✅ | `GET` | `/api/v1/automations` | web/src/pages/Automations/utils/api.ts:27 |
+| ✅ | `POST` | `/api/v1/automations` | web/src/pages/Automations/utils/api.ts:30 |
+| ✅ | `DELETE` | `/api/v1/automations/{automation_id}` | web/src/pages/Automations/utils/api.ts:36 |
+| ✅ | `PATCH` | `/api/v1/automations/{automation_id}` | web/src/pages/Automations/utils/api.ts:33 |
+| ✅ | `GET` | `/api/v1/automations/{automation_id}/executions` | web/src/pages/Automations/utils/api.ts:48 |
+| ✅ | `POST` | `/api/v1/automations/{automation_id}/executions/{execution_id}/dismiss` | web/src/pages/Automations/utils/api.ts:62 |
+| ✅ | `POST` | `/api/v1/automations/{automation_id}/executions/{execution_id}/skip` | web/src/pages/Automations/utils/api.ts:57 |
+| ✅ | `POST` | `/api/v1/automations/{automation_id}/pause` | web/src/pages/Automations/utils/api.ts:39 |
+| ✅ | `POST` | `/api/v1/automations/{automation_id}/resume` | web/src/pages/Automations/utils/api.ts:42 |
+| ✅ | `POST` | `/api/v1/automations/{automation_id}/trigger` | web/src/pages/Automations/utils/api.ts:45 |
+| ✅ | `PUT` | `/api/v1/automations/delivery-default` | web/src/pages/Automations/utils/api.ts:80 |
+| ✅ | `GET` | `/api/v1/automations/delivery-options` | web/src/pages/Automations/utils/api.ts:67 |
+| ✅ | `GET` | `/api/v1/automations/executions` | web/src/pages/Automations/utils/api.ts:53 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓
 
@@ -52,8 +52,6 @@
 ## 7. 明确不做
 
 - 事件触发的复杂编排（v1 只做定时）
-- `target_kind = "bot"`（派活给 bot）：依赖批次 6。数据模型保留 `target_kind` 字段与白名单，
-  v1 传 `bot` 返回 400 `{"detail":{"code":"unsupported_target","hint":"v1 只支持 thread"}}`。
 
 ## 8. 通用门禁（每批都必须过）
 
