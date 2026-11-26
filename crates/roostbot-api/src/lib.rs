@@ -11,6 +11,7 @@ pub mod automations;
 pub mod bot_resolver;
 pub mod catalog;
 pub mod command_jobs;
+pub mod computers;
 pub mod contract;
 mod conversation;
 pub mod demo_model;

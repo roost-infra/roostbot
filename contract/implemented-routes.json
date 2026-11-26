@@ -806,5 +806,117 @@
   {
     "method": "GET",
     "path": "/api/v1/billing/roost"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/providers"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/ssh/key"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/ssh/pairings"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/ssh/pairings/{token}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/ssh/pairings/{token}/connect"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/ssh/probe"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/{computer_id}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/computers/{computer_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/computers/{computer_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/start"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/stop"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/reconnect"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/reinstall"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/spec"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/always-on"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/make-primary"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/{computer_id}/events"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/{computer_id}/storage"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/files-backup"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/{computer_id}/ssh"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/computers/{computer_id}/desktop/sessions"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/desktop/session"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/computers/{computer_id}/desktop/session/{session_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/desktop/takeover"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/desktop/screenshot"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/computers/{computer_id}/browser-quality"
   }
 ]

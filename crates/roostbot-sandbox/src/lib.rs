@@ -264,6 +264,71 @@ impl ProviderRegistry {
     }
 }
 
+/// 注册表本身就是一个"默认 provider 门面"：控制面只拿到一个
+/// `Arc<dyn SandboxProvider>` 时，生命周期动作落到配置选中的 provider，
+/// 而"这个部署有哪些 kind / 按 kind 取后端"由注册表回答。
+///
+/// 这样 API 状态里只需要一个 `Arc<dyn SandboxProvider>` 字段，不必再暴露注册表类型
+/// （`docs/design/api-modularization.md`：新模块尽量只加一个字段）。
+#[async_trait::async_trait]
+impl SandboxProvider for ProviderRegistry {
+    fn kind(&self) -> SandboxProviderKind {
+        self.default.kind()
+    }
+
+    fn handle_for(&self, workspace_id: &str) -> SandboxHandle {
+        self.default.handle_for(workspace_id)
+    }
+
+    fn preview(&self) -> Option<Arc<dyn roostbot_exec::sandbox::PreviewProvider>> {
+        self.default.preview()
+    }
+
+    async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
+        self.default.create(spec).await
+    }
+
+    async fn state(&self, handle: &SandboxHandle) -> Result<SandboxState, ExecError> {
+        self.default.state(handle).await
+    }
+
+    async fn stop(&self, handle: &SandboxHandle) -> Result<(), ExecError> {
+        self.default.stop(handle).await
+    }
+
+    async fn archive(&self, handle: &SandboxHandle) -> Result<(), ExecError> {
+        self.default.archive(handle).await
+    }
+
+    async fn remove(&self, handle: &SandboxHandle) -> Result<(), ExecError> {
+        self.default.remove(handle).await
+    }
+
+    async fn set_auto_stop(&self, handle: &SandboxHandle, minutes: u32) -> Result<(), ExecError> {
+        self.default.set_auto_stop(handle, minutes).await
+    }
+
+    async fn metadata(&self, handle: &SandboxHandle) -> Result<serde_json::Value, ExecError> {
+        self.default.metadata(handle).await
+    }
+
+    fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
+        self.default.classify_error(err)
+    }
+
+    async fn exec_server(&self, handle: &SandboxHandle) -> Result<Arc<dyn ExecServer>, ExecError> {
+        self.default.exec_server(handle).await
+    }
+
+    fn supported_kinds(&self) -> Vec<SandboxProviderKind> {
+        self.kinds()
+    }
+
+    fn provider_for(&self, kind: SandboxProviderKind) -> Option<Arc<dyn SandboxProvider>> {
+        self.get(kind).cloned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

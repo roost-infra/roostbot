@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod automations;
 pub mod bots;
 pub mod command_jobs;
+pub mod computers;
 pub mod dm;
 pub mod integrations;
 pub mod items;

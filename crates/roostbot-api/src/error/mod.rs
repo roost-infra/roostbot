@@ -11,7 +11,10 @@
 pub mod artifact;
 pub mod billing;
 pub mod bot;
+pub mod computer;
 pub mod integration;
+
+pub use computer::ComputerError;
 pub mod market;
 pub mod mcp;
 pub mod plugin;

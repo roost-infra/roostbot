@@ -1,0 +1,210 @@
+//! 电脑模块的错误：机器可读码的形状由本模块拥有（契约 §4）。
+//!
+//! 错误体统一 `{"detail": {...}}`；404 **不区分**"不存在"与"不是你的"。
+//! 新增的码（`invalid_request` / `pairing_not_found` / `provider_ref_taken` /
+//! `store_unavailable`）只用于契约 §4 没覆盖的输入校验与存储故障，不改变已列码的语义。
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use roostbot_core::WorkspaceId;
+use serde_json::{Value, json};
+
+use crate::error::ApiError;
+
+/// 电脑 / SSH 接口可能产生的错误。
+#[derive(Debug)]
+pub enum ComputerError {
+    /// 404 `computer_not_found`（不存在与不属于当前用户同形）。
+    NotFound,
+    /// 400 `invalid_kind`：kind 不在本部署可用列表里。
+    InvalidKind(String),
+    /// 400 `invalid_tier`：该 kind 不支持这个档位。
+    InvalidTier {
+        tier: String,
+        kind: String,
+        supported: Vec<&'static str>,
+    },
+    /// 400 `invalid_ssh_spec`：ssh 字段与 kind 不匹配 / 缺字段。
+    InvalidSshSpec(String),
+    /// 409 `computer_name_taken`。
+    NameTaken(String),
+    /// 409 `primary_conflict`：主机器 CAS 输。
+    PrimaryConflict,
+    /// 409 `always_on_quota`。
+    AlwaysOnQuota {
+        limit: usize,
+        used: usize,
+        plan_tier: u32,
+    },
+    /// 409 `invalid_state`（带 `current`）。
+    InvalidState {
+        current: String,
+        action: &'static str,
+    },
+    /// 409 `computer_has_workspaces`（带 `workspace_ids`）。
+    HasWorkspaces(Vec<WorkspaceId>),
+    /// 503 `insufficient_capacity`：高档位扩不出来，**不降级**（契约 §2.3）。
+    InsufficientCapacity,
+    /// 503 `provider_unavailable`。
+    ProviderUnavailable { computer_id: Option<String> },
+    /// 501 `desktop_unsupported`：路由在、能力按规格暂缓（契约 §3.3）。
+    DesktopUnsupported,
+    /// 409 `host_key_mismatch`：与首次信任的 host key 不一致。
+    HostKeyMismatch {
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    /// 404 `pairing_not_found`。
+    PairingNotFound,
+    /// 409 `pairing_expired`。
+    PairingExpired,
+    /// 409 `provider_ref_taken`：供应商沙箱已绑定别的机器（唯一索引 23505）。
+    ProviderRefTaken,
+    /// 400 `invalid_request`：契约没单列错误码的输入校验。
+    BadRequest(String),
+    /// 409 `conflict`：并发唯一性冲突（没有更具体的码时）。
+    Conflict(String),
+    /// 503 `store_unavailable`：存储故障。
+    StoreUnavailable(String),
+    /// 跨模块错误（鉴权 / 数据库），沿用 [`ApiError`] 的统一出口。
+    Api(ApiError),
+}
+
+impl ComputerError {
+    #[must_use]
+    pub const fn status(&self) -> StatusCode {
+        match self {
+            Self::NotFound | Self::PairingNotFound => StatusCode::NOT_FOUND,
+            Self::InvalidKind(_)
+            | Self::InvalidTier { .. }
+            | Self::InvalidSshSpec(_)
+            | Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::NameTaken(_)
+            | Self::PrimaryConflict
+            | Self::AlwaysOnQuota { .. }
+            | Self::InvalidState { .. }
+            | Self::HasWorkspaces(_)
+            | Self::HostKeyMismatch { .. }
+            | Self::PairingExpired
+            | Self::ProviderRefTaken
+            | Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::InsufficientCapacity
+            | Self::ProviderUnavailable { .. }
+            | Self::StoreUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::DesktopUnsupported => StatusCode::NOT_IMPLEMENTED,
+            Self::Api(err) => err.status(),
+        }
+    }
+
+    #[must_use]
+    pub fn detail_json(&self) -> Value {
+        match self {
+            Self::NotFound => json!({ "code": "computer_not_found" }),
+            Self::InvalidKind(kind) => json!({ "code": "invalid_kind", "kind": kind }),
+            Self::InvalidTier {
+                tier,
+                kind,
+                supported,
+            } => json!({
+                "code": "invalid_tier",
+                "tier": tier,
+                "kind": kind,
+                "supported_tiers": supported,
+            }),
+            Self::InvalidSshSpec(reason) => {
+                json!({ "code": "invalid_ssh_spec", "reason": reason })
+            }
+            Self::NameTaken(name) => json!({ "code": "computer_name_taken", "name": name }),
+            Self::PrimaryConflict => json!({ "code": "primary_conflict" }),
+            Self::AlwaysOnQuota {
+                limit,
+                used,
+                plan_tier,
+            } => json!({
+                "code": "always_on_quota",
+                "limit": limit,
+                "used": used,
+                "plan_tier": plan_tier,
+            }),
+            Self::InvalidState { current, action } => json!({
+                "code": "invalid_state",
+                "current": current,
+                "action": action,
+            }),
+            Self::HasWorkspaces(workspace_ids) => json!({
+                "code": "computer_has_workspaces",
+                "workspace_ids": workspace_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            }),
+            Self::InsufficientCapacity => json!({ "code": "insufficient_capacity" }),
+            Self::ProviderUnavailable { computer_id } => {
+                let mut detail = json!({ "code": "provider_unavailable" });
+                if let Some(computer_id) = computer_id {
+                    detail["computer_id"] = json!(computer_id);
+                }
+                detail
+            }
+            Self::DesktopUnsupported => json!({
+                "code": "desktop_unsupported",
+                "hint": "桌面会话 / 截图在 v1 暂缓，入口请按本错误码隐藏",
+            }),
+            Self::HostKeyMismatch { expected, actual } => json!({
+                "code": "host_key_mismatch",
+                "expected_fingerprint": expected,
+                "actual_fingerprint": actual,
+            }),
+            Self::PairingNotFound => json!({ "code": "pairing_not_found" }),
+            Self::PairingExpired => json!({ "code": "pairing_expired" }),
+            Self::ProviderRefTaken => json!({ "code": "provider_ref_taken" }),
+            Self::Conflict(_) => json!({ "code": "conflict" }),
+            Self::BadRequest(reason) => {
+                json!({ "code": "invalid_request", "reason": reason })
+            }
+            Self::StoreUnavailable(_) => json!({ "code": "store_unavailable" }),
+            Self::Api(err) => err.detail_json(),
+        }
+    }
+}
+
+impl IntoResponse for ComputerError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Api(err) => err.into_response(),
+            other => {
+                let status = other.status();
+                let detail = other.detail_json();
+                if status.is_server_error() {
+                    tracing::error!(status = %status, detail = %detail, "电脑请求失败");
+                }
+                (status, Json(json!({ "detail": detail }))).into_response()
+            }
+        }
+    }
+}
+
+impl From<ApiError> for ComputerError {
+    fn from(err: ApiError) -> Self {
+        Self::Api(err)
+    }
+}
+
+impl From<roostbot_store::ComputerStoreError> for ComputerError {
+    fn from(err: roostbot_store::ComputerStoreError) -> Self {
+        use roostbot_store::ComputerStoreError;
+        match err {
+            // 契约：不区分"不存在"与"无权查看"，统一 404。
+            ComputerStoreError::NotFound(_) => Self::NotFound,
+            ComputerStoreError::NameTaken(name) => Self::NameTaken(name),
+            ComputerStoreError::ProviderRefTaken { .. } => Self::ProviderRefTaken,
+            ComputerStoreError::PrimaryConflict => Self::PrimaryConflict,
+            ComputerStoreError::Conflict(message) => Self::Conflict(message),
+            ComputerStoreError::Unavailable(message) => {
+                tracing::error!(error = %message, "电脑存储不可用");
+                Self::StoreUnavailable(message)
+            }
+        }
+    }
+}

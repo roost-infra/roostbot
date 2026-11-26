@@ -20,6 +20,9 @@ pub use repo::automations::{
 };
 pub use repo::bots::{BotRepo, BotRow};
 pub use repo::command_jobs::{CommandJobRepo, CommandJobRow, NewCommandJobRow};
+pub use repo::computers::{
+    ComputerRepo, ComputerRow, NewComputerRow, PrimaryOutcome, SshKeyRow, SshPairingRow,
+};
 pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrationAccountRow};
 pub use repo::items::ItemRepo;

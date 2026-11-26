@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use roostbot_api::AppState;
 use roostbot_core::{Integrations, Settings};
+use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -53,8 +54,13 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    // 沙箱 provider 在启动时构造：配置写错（未知 provider / daytona 缺 key）
+    // 必须快速失败，不能回退到 docker 让第一次开机器才发现（批次 10 的约定）。
+    let sandbox = ProviderRegistry::from_settings(&SandboxSettings::from_env())
+        .context("构造 sandbox provider 失败")?;
     let state = AppState::builder(settings.clone(), db.clone())
         .with_config_integrations(Arc::new(integrations))
+        .with_sandbox_provider(Arc::new(sandbox))
         .build();
     let app = roostbot_api::router(state);
 

@@ -13,6 +13,7 @@ pub mod automations;
 pub mod billing;
 pub mod bots;
 pub mod calendar;
+pub mod computers;
 pub mod connected_apps;
 pub mod content_desk;
 pub mod dm;
@@ -135,6 +136,8 @@ pub fn modules() -> Vec<Module> {
         page_plugins::module(),
         content_desk::module(),
         billing::module(),
+        // 批次 11：电脑（机器）与 SSH 自带机；桌面入口在模块内统一 501。
+        computers::module(),
     ]
 }
 

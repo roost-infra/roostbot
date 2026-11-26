@@ -1,6 +1,6 @@
 # 批次 11：电脑（Computer 产品层）
 
-> 状态：**未开始** ｜ 契约内路由 46 条：✅ 0 ／ ☐ 46 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 46 条：✅ 27 ／ ☐ 19 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 10（执行面/Provider） + feat/sandbox-providers
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -32,33 +32,33 @@
 | ☐ | `GET` | `/api/v1/claude-code/status` | web/src/api/model.ts:170 |
 | ☐ | `DELETE` | `/api/v1/claude-code/token` | web/src/api/model.ts:244 |
 | ☐ | `PUT` | `/api/v1/claude-code/token` | web/src/api/model.ts:225 |
-| ☐ | `GET` | `/api/v1/computers` | web/src/pages/ChatAgent/utils/api/computers.ts:42 |
-| ☐ | `POST` | `/api/v1/computers` | web/src/pages/ChatAgent/utils/api/computers.ts:65 |
-| ☐ | `DELETE` | `/api/v1/computers/{computer_id}` | web/src/pages/ChatAgent/utils/api/computers.ts:223 |
-| ☐ | `PATCH` | `/api/v1/computers/{computer_id}` | web/src/pages/ChatAgent/utils/api/computers.ts:150 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/always-on` | web/src/pages/ChatAgent/utils/api/computers.ts:251 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/browser-quality` | web/src/pages/ChatAgent/utils/api/computers.ts:269 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/desktop/screenshot` | web/src/pages/Computers/desktopApi.ts:42 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/desktop/session` | web/src/pages/Computers/desktopApi.ts:31 |
-| ☐ | `DELETE` | `/api/v1/computers/{computer_id}/desktop/session/{session_id}` | web/src/pages/Computers/desktopApi.ts:38 |
-| ☐ | `GET` | `/api/v1/computers/{computer_id}/desktop/sessions` | web/src/pages/Computers/desktopApi.ts:25 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/desktop/takeover` | web/src/pages/Computers/desktopApi.ts:31 |
-| ☐ | `GET` | `/api/v1/computers/{computer_id}/events` | web/src/pages/ChatAgent/utils/api/computers.ts:322 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/files-backup` | web/src/pages/ChatAgent/utils/api/computers.ts:284 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/make-primary` | web/src/pages/ChatAgent/utils/api/computers.ts:241 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/reconnect` | web/src/pages/ChatAgent/utils/api/computers.ts:130 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/reinstall` | web/src/pages/ChatAgent/utils/api/computers.ts:112 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/spec` | web/src/pages/ChatAgent/utils/api/computers.ts:181 |
-| ☐ | `GET` | `/api/v1/computers/{computer_id}/ssh` | web/src/pages/Computers/desktopApi.ts:47 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/start` | web/src/pages/ChatAgent/utils/api/computers.ts:93 |
-| ☐ | `POST` | `/api/v1/computers/{computer_id}/stop` | web/src/pages/ChatAgent/utils/api/computers.ts:141 |
-| ☐ | `GET` | `/api/v1/computers/{computer_id}/storage` | web/src/pages/ChatAgent/utils/api/computers.ts:298 |
-| ☐ | `GET` | `/api/v1/computers/providers` | web/src/pages/ChatAgent/utils/api/computers.ts:51 |
-| ☐ | `GET` | `/api/v1/computers/ssh/key` | web/src/pages/ChatAgent/utils/api/computers.ts:327 |
-| ☐ | `POST` | `/api/v1/computers/ssh/pairings` | web/src/pages/ChatAgent/utils/api/computers.ts:354 |
-| ☐ | `GET` | `/api/v1/computers/ssh/pairings/{token}` | web/src/pages/ChatAgent/utils/api/computers.ts:364 |
-| ☐ | `POST` | `/api/v1/computers/ssh/pairings/{token}/connect` | web/src/pages/ChatAgent/utils/api/computers.ts:378 |
-| ☐ | `POST` | `/api/v1/computers/ssh/probe` | web/src/pages/ChatAgent/utils/api/computers.ts:341 |
+| ✅ | `GET` | `/api/v1/computers` | web/src/pages/ChatAgent/utils/api/computers.ts:42 |
+| ✅ | `POST` | `/api/v1/computers` | web/src/pages/ChatAgent/utils/api/computers.ts:65 |
+| ✅ | `DELETE` | `/api/v1/computers/{computer_id}` | web/src/pages/ChatAgent/utils/api/computers.ts:223 |
+| ✅ | `PATCH` | `/api/v1/computers/{computer_id}` | web/src/pages/ChatAgent/utils/api/computers.ts:150 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/always-on` | web/src/pages/ChatAgent/utils/api/computers.ts:251 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/browser-quality` | web/src/pages/ChatAgent/utils/api/computers.ts:269 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/desktop/screenshot` | web/src/pages/Computers/desktopApi.ts:42 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/desktop/session` | web/src/pages/Computers/desktopApi.ts:31 |
+| ✅ | `DELETE` | `/api/v1/computers/{computer_id}/desktop/session/{session_id}` | web/src/pages/Computers/desktopApi.ts:38 |
+| ✅ | `GET` | `/api/v1/computers/{computer_id}/desktop/sessions` | web/src/pages/Computers/desktopApi.ts:25 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/desktop/takeover` | web/src/pages/Computers/desktopApi.ts:31 |
+| ✅ | `GET` | `/api/v1/computers/{computer_id}/events` | web/src/pages/ChatAgent/utils/api/computers.ts:322 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/files-backup` | web/src/pages/ChatAgent/utils/api/computers.ts:284 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/make-primary` | web/src/pages/ChatAgent/utils/api/computers.ts:241 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/reconnect` | web/src/pages/ChatAgent/utils/api/computers.ts:130 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/reinstall` | web/src/pages/ChatAgent/utils/api/computers.ts:112 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/spec` | web/src/pages/ChatAgent/utils/api/computers.ts:181 |
+| ✅ | `GET` | `/api/v1/computers/{computer_id}/ssh` | web/src/pages/Computers/desktopApi.ts:47 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/start` | web/src/pages/ChatAgent/utils/api/computers.ts:93 |
+| ✅ | `POST` | `/api/v1/computers/{computer_id}/stop` | web/src/pages/ChatAgent/utils/api/computers.ts:141 |
+| ✅ | `GET` | `/api/v1/computers/{computer_id}/storage` | web/src/pages/ChatAgent/utils/api/computers.ts:298 |
+| ✅ | `GET` | `/api/v1/computers/providers` | web/src/pages/ChatAgent/utils/api/computers.ts:51 |
+| ✅ | `GET` | `/api/v1/computers/ssh/key` | web/src/pages/ChatAgent/utils/api/computers.ts:327 |
+| ✅ | `POST` | `/api/v1/computers/ssh/pairings` | web/src/pages/ChatAgent/utils/api/computers.ts:354 |
+| ✅ | `GET` | `/api/v1/computers/ssh/pairings/{token}` | web/src/pages/ChatAgent/utils/api/computers.ts:364 |
+| ✅ | `POST` | `/api/v1/computers/ssh/pairings/{token}/connect` | web/src/pages/ChatAgent/utils/api/computers.ts:378 |
+| ✅ | `POST` | `/api/v1/computers/ssh/probe` | web/src/pages/ChatAgent/utils/api/computers.ts:341 |
 | ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-control` | web/src/pages/ChatAgent/utils/api/sandbox.ts:93 |
 | ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-navigate` | web/src/pages/ChatAgent/utils/api/sandbox.ts:121 |
 | ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-view` | web/src/pages/ChatAgent/utils/api/sandbox.ts:65 |

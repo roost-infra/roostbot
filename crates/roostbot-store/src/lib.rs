@@ -15,6 +15,7 @@ pub mod approval;
 pub mod artifact;
 pub mod automation;
 pub mod bot;
+pub mod computer;
 pub mod integration;
 pub mod market;
 pub mod mcp;
@@ -44,6 +45,11 @@ pub use bot::{
     ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DEFAULT_MEMORY_SCOPES, DmContact,
     DmContactStatus, DmInvite, DmInviteStatus, DmMessage, DmThread, MemoryBotStore, NewBot,
     PgBotStore, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, json_list, string_list,
+};
+pub use computer::{
+    BoundWorkspace, ComputerKind, ComputerRecord, ComputerStatus, ComputerStore,
+    ComputerStoreError, MemoryComputerStore, NewComputer, NewSshPairing, PgComputerStore,
+    PrimaryOutcome, ResourceTier, SshClientKey, SshPairing, SshPairingStatus, StoredSshKey,
 };
 pub use integration::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, MemoryIntegrationStore,

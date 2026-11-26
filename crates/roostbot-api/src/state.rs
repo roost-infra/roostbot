@@ -9,14 +9,15 @@ use roostbot_core::{Integrations, Settings, WorkspaceId};
 use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, IntegrationStore,
-    MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
-    MemoryBotStore, MemoryIntegrationStore, MemoryMarketStore, MemoryMcpStore, MemoryPluginStore,
-    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemoryThreadStore, MemoryUserStore,
-    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
-    PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
-    PgThreadStore, PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
-    ThreadStore, UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotStore, ComputerStore, DiskMemoryStore,
+    IntegrationStore, MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
+    MemoryAutomationStore, MemoryBotStore, MemoryComputerStore, MemoryIntegrationStore,
+    MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
+    MemoryStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
+    PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore, PgIntegrationStore,
+    PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore, PgThreadStore,
+    PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore, ThreadStore, UserStore,
+    WorkspaceStore,
 };
 use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
@@ -30,6 +31,8 @@ use crate::catalog::{
 use crate::runs::RunHub;
 use crate::secrets::{SecretBox, V1SecretBox};
 
+/// 默认沙箱 provider：按环境配置构造注册表；配置坏掉时退回 docker。
+///
 /// 所有持久化存储的集合。
 ///
 /// **新模块只加这里的字段**（外加 [`Stores::from_settings`] 里的一行），不再动
@@ -65,6 +68,8 @@ pub struct Stores {
     /// 外部账号集成（微信 / OAuth / 连接应用）的凭据与上游退避窗口。
     /// 批次 12a 新增。
     pub integrations: Arc<dyn IntegrationStore>,
+    /// 电脑（机器）与其 SSH 配对。批次 11 新增。
+    pub computers: Arc<dyn ComputerStore>,
 }
 
 impl Stores {
@@ -92,6 +97,7 @@ impl Stores {
                 memory: memory.clone(),
                 skills: Arc::new(PgSkillStore::new(pool.clone())),
                 plugins: Arc::new(PgPluginStore::new(pool.clone())),
+                computers: Arc::new(PgComputerStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -108,6 +114,7 @@ impl Stores {
                 memory,
                 skills: Arc::new(MemorySkillStore::new()),
                 plugins: Arc::new(MemoryPluginStore::new()),
+                computers: Arc::new(MemoryComputerStore::new()),
             },
         }
     }
@@ -189,6 +196,7 @@ pub struct AppStateBuilder {
     sandbox: SandboxChoice,
     exec: Option<Arc<dyn ExecServer>>,
     command_jobs: Option<Arc<dyn CommandJobStore>>,
+    computer: Option<Arc<dyn ComputerStore>>,
 }
 
 /// 沙箱 provider 的来源。
@@ -349,6 +357,20 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入电脑存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_computer_store(mut self, store: Arc<dyn ComputerStore>) -> Self {
+        self.computer = Some(store);
+        self
+    }
+
+    /// 显式注入沙箱 provider（测试用假实现；生产注入注册表）。
+    #[must_use]
+    pub fn with_sandbox_provider(mut self, sandbox: Arc<dyn SandboxProvider>) -> Self {
+        self.sandbox = SandboxChoice::Provider(sandbox);
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> AppState {
         let mut stores = Stores::from_settings(&self.settings, self.db.as_ref());
@@ -381,6 +403,9 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.skills {
             stores.skills = store;
+        }
+        if let Some(store) = self.computer {
+            stores.computers = store;
         }
 
         let sandbox = match self.sandbox {
@@ -519,7 +544,22 @@ impl AppState {
             sandbox: SandboxChoice::FromEnv,
             exec: None,
             command_jobs: None,
+            computer: None,
         }
+    }
+
+    /// 取执行面；没配置时给 503 `sandbox_not_ready`。
+    ///
+    /// 批次 10 与批次 11 的口径统一在这里：`sandbox: Option<..>` 表示"这个部署
+    /// 没有执行面"，调用方要么显式处理 `None`，要么用这个访问器拿到 503。
+    pub fn sandbox_provider(&self) -> Result<&Arc<dyn SandboxProvider>, crate::error::ApiError> {
+        self.sandbox
+            .as_ref()
+            .ok_or_else(|| crate::error::ApiError::Structured {
+                status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                message: "执行面未配置".to_owned(),
+                detail: serde_json::json!({ "code": "sandbox_not_ready" }),
+            })
     }
 
     /// 记下"这个模型构造失败"；列表接口据此标 `available: false`。

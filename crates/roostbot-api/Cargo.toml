@@ -24,6 +24,8 @@ roostbot-policy = { workspace = true }
 # 控制面只认 SandboxProvider，工具层只认 ExecServer（见 docs/design/sandbox-providers.md）。
 roostbot-exec = { workspace = true }
 roostbot-sandbox = { workspace = true }
+# SSH 客户端密钥：Ed25519 生成用 ring（已在 reqwest/rustls 的依赖树里，不新增编译单元）。
+ring = "0.17"
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
