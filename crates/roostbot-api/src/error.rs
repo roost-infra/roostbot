@@ -3,6 +3,8 @@
 //! **形状是契约**：FastAPI 默认返回 `{"detail": "…"}`，前端按这个解析。
 //! 所以这里固定输出同名结构，不做 RFC 7807 那套。
 
+use std::any::Any;
+
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -89,6 +91,29 @@ impl IntoResponse for ApiError {
         }
         response
     }
+}
+
+/// `CatchPanicLayer` 的兜底响应：panic → 500，形状与其它错误一致。
+///
+/// **panic 内容与 backtrace 只进日志**，不放进响应体；`detail` 固定是对象。
+#[must_use]
+pub fn panic_response(payload: Box<dyn Any + Send>) -> Response {
+    // `panic!` 的 payload 通常是 `&'static str` 或 `String`；其余类型只记"未知"。
+    let message = match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(message) => (*message).to_owned(),
+            Err(_) => "未知 panic".to_owned(),
+        },
+    };
+    tracing::error!(panic = %message, "请求处理 panic，已兜底为 500");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "detail": { "code": "internal", "message": "服务内部错误" }
+        })),
+    )
+        .into_response()
 }
 
 impl std::fmt::Display for ApiError {

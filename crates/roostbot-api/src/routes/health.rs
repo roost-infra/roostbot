@@ -1,4 +1,7 @@
 //! 健康检查。`/health` 是 docker healthcheck 用的，必须永远轻量；`ready` 会探数据库。
+//!
+//! 注意：没配 `DATABASE_URL` 时 `AppState` 用内存 store 兜底，这是自托管/开发的
+//! **正常状态**，`ready` 必须报 200 而不是降级。
 
 use axum::Json;
 use axum::extract::State;
@@ -16,17 +19,22 @@ pub async fn live() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// 就绪：数据库可达才算 ready；不可达返回 503（与 Python 版语义一致）。
+/// 就绪：
+/// - 没配库（内存模式）→ 200 + `{"status":"ready","store":"memory"}`，这是正常状态；
+/// - 配了库 → `select 1` 探活，成功 200 + `store: "postgres"`，失败 503。
 pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     let Some(db) = state.db.as_ref() else {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "degraded", "detail": "database unconfigured" })),
+            StatusCode::OK,
+            Json(json!({ "status": "ready", "store": "memory" })),
         );
     };
 
     match sqlx::query_scalar::<_, i32>("select 1").fetch_one(db).await {
-        Ok(_) => (StatusCode::OK, Json(json!({ "status": "ready" }))),
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ready", "store": "postgres" })),
+        ),
         Err(err) => {
             tracing::warn!(error = %err, "就绪探针失败");
             (

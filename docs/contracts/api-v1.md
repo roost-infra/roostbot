@@ -36,7 +36,10 @@
 | 410 | 已失效 | 游标过期、分享链接过期 |
 | 422 | 语义错 | 参数合法但业务不允许（如工作区不是 ready 状态） |
 | 429 | 限流 | 带 `Retry-After`（秒）；在飞回合 / SSE 连接共享预算（`ROOSTBOT_MAX_INFLIGHT_TURNS`，默认 8），超额立刻拒绝、不排队。回合槽有租约（`ROOSTBOT_TURN_LEASE_SECS`，默认 3600s）：到期未归还则强制回收并告警，避免 worker 崩溃后槽位永久锁死 |
+| 500 | 内部错误 | 未捕获异常（panic）等；`detail` 为对象 `{"code": "internal", "message": "服务内部错误"}`。panic 内容与 backtrace **只进日志**，不出网 |
 | 503 | 不可用 | 依赖未就绪（沙箱未启动、数据库不可达） |
+
+**`detail` 的机器可读码**：`turn_in_progress`（409，见 §4 并发约定）、`internal`（500）。其余 `detail` 是字符串。
 
 ---
 
