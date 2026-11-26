@@ -124,7 +124,7 @@
   "name": "研究",
   "root_path": "/home/langalpha/workspaces/01a2...",
   "status": "ready",                // idle | starting | ready | stopped | error
-  "policy": { "type": "workspace_write", "writable_roots": ["..."], "network_access": false },
+  "access": "workspace_write",      // read_only | workspace_write | full（内部 SandboxPolicy 的简化，见 layering.md）
   "is_pinned": false,
   "created_at": "...",
   "updated_at": "..."
