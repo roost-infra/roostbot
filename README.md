@@ -90,6 +90,7 @@ just worker        # 另开一个终端跑后台任务
 | `docs/contracts/layering.md` | **概念分层**：三套设计的可见性带、概念归属表、三处撞车裁决、接口评审三条检查 |
 | `docs/contracts/loop-machinery.md` | **Loop 周边六件事**：压缩、运行时上下文、工具面冻结、记忆、子代理编排、沙箱工具（Codex 做法 + 我们的映射） |
 | `docs/contracts/planning-and-goals.md` | **规划与目标**：回合级 plan（已实现）、线程级 goal（Codex 形状 + 自动续跑）、任务识别三层、落地清单 |
+| `docs/contracts/mcp.md` | **MCP**：工作区级配置、进程跑在沙箱、密钥只存引用、发现与缓存、与审批的关系 |
 | `docs/contracts/artifacts.md` | **制品**：文件+分享码+版本快照+评论；12 条 v1 端点、版本三规则、与审批的边界 |
 | `docs/contracts/approvals.md` | **审批**：生命周期、数据模型、三个端点、幂等与超时、跨实例限制、approve_always 作用域 |
 | `docs/contracts/model-catalog.md` | **模型目录**：启动时清单、套餐 tier 过滤、`GET /v1/models`、线程选择与校验 |
