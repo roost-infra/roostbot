@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use roostbot_core::RunId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -24,6 +25,13 @@ pub const ENV_KEY: &str = "ROOSTBOT_MAX_INFLIGHT_TURNS";
 pub const DEFAULT_LIMIT: usize = 8;
 /// 429 时回给客户端的等待秒数。
 pub const RETRY_AFTER_SECS: u64 = 5;
+/// 环境变量：回合槽的租约时长（秒）。租约到期仍未归还，视为泄露并强制回收。
+///
+/// 这不是"回合最长时长"，而是**防呆**：worker 崩了、或者骨架阶段还没有 worker 来接回合时，
+/// 槽位不会永久锁死（否则默认 8 次请求之后 API 就永久 429）。
+pub const LEASE_ENV_KEY: &str = "ROOSTBOT_TURN_LEASE_SECS";
+/// 默认租约：1 小时。
+pub const DEFAULT_LEASE_SECS: u64 = 3_600;
 
 /// 预算耗尽。handler 通过 `From` 映射成 `ApiError::TooManyRequests`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +54,8 @@ pub struct Admission {
     semaphore: Arc<Semaphore>,
     /// 已接受但未结束的回合：permit 挂在 `run_id` 上，等 worker 释放。
     turns: Arc<Mutex<HashMap<RunId, OwnedSemaphorePermit>>>,
+    /// 回合槽的租约；到期未释放则强制回收（见 `LEASE_ENV_KEY`）。
+    lease: Duration,
 }
 
 impl Admission {
@@ -57,17 +67,29 @@ impl Admission {
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .filter(|limit| *limit > 0)
             .unwrap_or(DEFAULT_LIMIT);
-        Self::with_limit(limit)
+        let lease_secs = std::env::var(LEASE_ENV_KEY)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(DEFAULT_LEASE_SECS);
+        Self::with_limit_and_lease(limit, Duration::from_secs(lease_secs))
     }
 
     /// 显式指定上限（测试与将来的配置接线用）。`0` 会被抬到 `1`。
     #[must_use]
     pub fn with_limit(limit: usize) -> Self {
+        Self::with_limit_and_lease(limit, Duration::from_secs(DEFAULT_LEASE_SECS))
+    }
+
+    /// 显式指定上限与租约（测试用）。
+    #[must_use]
+    pub fn with_limit_and_lease(limit: usize, lease: Duration) -> Self {
         let limit = limit.max(1);
         Self {
             limit,
             semaphore: Arc::new(Semaphore::new(limit)),
             turns: Arc::new(Mutex::new(HashMap::new())),
+            lease,
         }
     }
 
@@ -94,6 +116,27 @@ impl Admission {
             .lock()
             .expect("准入表锁未被毒化")
             .insert(run_id, permit);
+
+        // 租约看门狗：到期还没被 `release_turn` 归还，就强制回收并告警。
+        // 骨架阶段没有 worker 接回合，正是靠这条避免 8 次之后永久 429。
+        let this = self.clone();
+        let lease = self.lease;
+        tokio::spawn(async move {
+            tokio::time::sleep(lease).await;
+            let reclaimed = this
+                .turns
+                .lock()
+                .expect("准入表锁未被毒化")
+                .remove(&run_id)
+                .is_some();
+            if reclaimed {
+                tracing::warn!(
+                    %run_id,
+                    lease_secs = lease.as_secs(),
+                    "回合槽租约到期仍未归还，已强制回收（worker 未接入或已崩溃）"
+                );
+            }
+        });
         Ok(())
     }
 
@@ -124,8 +167,8 @@ impl fmt::Debug for Admission {
 mod tests {
     use super::*;
 
-    #[test]
-    fn turn_slots_are_leased_and_released_explicitly() {
+    #[tokio::test]
+    async fn turn_slots_are_leased_and_released_explicitly() {
         let admission = Admission::with_limit(1);
         let first = RunId::now();
         let second = RunId::now();
@@ -142,8 +185,8 @@ mod tests {
         assert!(admission.try_acquire_turn(second).is_ok());
     }
 
-    #[test]
-    fn streams_share_the_budget_and_release_on_drop() {
+    #[tokio::test]
+    async fn streams_share_the_budget_and_release_on_drop() {
         let admission = Admission::with_limit(1);
         let permit = admission.try_acquire_stream().unwrap();
         assert!(admission.try_acquire_turn(RunId::now()).is_err());
@@ -155,5 +198,30 @@ mod tests {
     #[test]
     fn zero_limit_is_raised_to_one() {
         assert_eq!(Admission::with_limit(0).limit(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_is_reclaimed() {
+        let admission = Admission::with_limit_and_lease(1, Duration::from_millis(50));
+        admission.try_acquire_turn(RunId::now()).unwrap();
+        assert_eq!(admission.in_flight_turns(), 1);
+
+        // 等租约过期
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(admission.in_flight_turns(), 0, "到期应被强制回收");
+        // 槽位真的回来了
+        admission.try_acquire_turn(RunId::now()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_release_beats_the_lease() {
+        let admission = Admission::with_limit_and_lease(1, Duration::from_millis(50));
+        let run = RunId::now();
+        admission.try_acquire_turn(run).unwrap();
+        admission.release_turn(run);
+        assert_eq!(admission.in_flight_turns(), 0);
+        // 再等一会儿也不该重复回收（没有 permit 可回收）
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(admission.in_flight_turns(), 0);
     }
 }
