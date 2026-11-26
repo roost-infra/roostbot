@@ -82,6 +82,7 @@ just contract      # 导出已实现路由 + 校验缺口（没装 just 就用�
 - `contract/api-contract.json` — dsalpha web 调用的 342 条接口，作为"别漏功能"的检查表
 - `contract/implemented-routes.json` — 后端已实现的路由（由 `--dump-routes` 导出）
 - `contract/coverage-budget.json` — 缺口报告（`enforced: false`，不阻断 CI）
+- `contract/v1-scope.md` — **施工清单**：342 条逐条标 `替换/简化/保留/暂缓` + P0/P1/P2 优先级（由 `scripts/gen-scope.mjs` 生成）
 
 路由表在 `crates/roostbot-api/src/contract.rs`，**既是 Router 的构建源，也是导出源**，
 所以不会出现"实现了但没登记"或"登记了但没实现"。详见 `contract/README.md` 与 ADR 0005。
