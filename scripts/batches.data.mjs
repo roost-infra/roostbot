@@ -131,7 +131,7 @@ export const BATCHES = [
     risks: ['密钥加密是占位实现，上线前必须换 KMS；这条写在代码注释里而不是只写在文档里。'],
     deps: '无',
     outOfScope: ['avatar（对象存储）', 'portfolio / watchlists（交易域）'],
-  },,
+  },
   {
     id: '02b',
     slug: 'user-center',
