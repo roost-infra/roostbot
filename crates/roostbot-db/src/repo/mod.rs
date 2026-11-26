@@ -1,9 +1,12 @@
 pub mod approvals;
 pub mod artifacts;
 pub mod automations;
+pub mod bots;
+pub mod dm;
 pub mod items;
 pub mod jobs;
 pub mod market;
+pub mod rooms;
 pub mod runs;
 pub mod threads;
 pub mod users;

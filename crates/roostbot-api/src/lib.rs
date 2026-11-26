@@ -10,6 +10,7 @@ pub mod auth;
 pub mod automations;
 pub mod catalog;
 pub mod contract;
+mod conversation;
 pub mod demo_model;
 pub mod error;
 pub mod market;

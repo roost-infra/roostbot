@@ -52,9 +52,9 @@
 重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
-  <div class="card"><b>79 / 342</b><span>契约命中（23.1%）</span></div>
-  <div class="card"><b>233</b><span>待实现</span></div>
-  <div class="card"><b>13</b><span>已取代（设计如此）</span></div>
+  <div class="card"><b>105 / 342</b><span>契约命中（30.7%）</span></div>
+  <div class="card"><b>208</b><span>待实现</span></div>
+  <div class="card"><b>12</b><span>已取代（设计如此）</span></div>
   <div class="card"><b>10</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>7</b><span>待确认（券商/交易域）</span></div>
   <div class="card"><b>13</b><span>新增接口（总表外）</span></div>
@@ -107,8 +107,8 @@
 <tr>
       <td>06 多智能体（bot / room / dm）</td>
       <td>26</td>
-      <td>0</td>
-      <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
+      <td>26</td>
+      <td><div class="bar"><i style="width:100%"></i></div><span class="pct">100%</span></td>
       <td><a href="./batches/batch-06-multi-agent.md">batch-06</a></td>
     </tr>
 <tr>
@@ -1218,186 +1218,186 @@
     </details>
 <details >
       <summary>06 多智能体（bot / room / dm） <span class="muted">(26)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <span class="ic">☐</span>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/bots</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/bots</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/bots/{bot_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/bots/{bot_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PATCH</code>
           <span class="path">/bots/{bot_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/bots/messages</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row replaced">
-          <span class="ic">⇄</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/bots/messages/stream</span>
-          <span class="b replaced">已取代</span>
+          <span class="b done">已实现</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/dm/contacts</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/dm/contacts/{peer_bot_id}/block</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/dm/contacts/{peer_bot_id}/send</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/dm/invites</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/dm/invites</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/dm/invites/{invite_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/dm/requests</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/dm/requests/{peer_bot_id}/accept</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/dm/requests/{peer_bot_id}/decline</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/dm/sent</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/rooms</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/rooms</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/rooms/{room_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PATCH</code>
           <span class="path">/rooms/{room_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/rooms/{room_id}/log</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/rooms/{room_id}/members</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/rooms/{room_id}/members/{bot_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/rooms/{room_id}/messages</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/rooms/{room_id}/stream</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li></ul>
     </details>

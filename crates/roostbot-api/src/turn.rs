@@ -8,29 +8,15 @@
 //! 调用方拿到的 `run_id` 可以用来查状态或订阅 SSE。
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use roostbot_agent::MiddlewareChain;
-use roostbot_agent::builtin::ApprovalGate;
-use roostbot_agent::engine::{Engine, EngineOutcome};
-use roostbot_agent::event::{AgentEventRecord, AgentScope};
-use roostbot_agent::message::Message;
-use roostbot_agent::middleware::TurnCtx;
 use roostbot_agent::model::Model;
-use roostbot_agent::sink::AgentSink;
-use roostbot_agent::tool::ToolRegistry;
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
-use roostbot_protocol::{Notification, Thread, Turn, TurnStatus};
-use roostbot_store::{HistoryProjection, ProjectionPolicy, ThreadEvent, ThreadStore};
-use roostbot_wire::WireMapper;
-use tokio::sync::mpsc;
+use roostbot_protocol::{Thread, Turn, TurnStatus};
 
-use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::{Principal, plan_tier};
 use crate::catalog::CatalogError;
 use crate::error::ApiError;
-use crate::runs::RunHub;
 use crate::state::AppState;
 
 /// 起回合的输入。`model` 只在**首次**发消息时生效；线程选定后不可更改。
@@ -207,66 +193,9 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
     Ok(StartedTurn { run_id, turn_id })
 }
 
-/// 构造用户的 home 工作区（`ensure_home` 会按用户去重，幂等）。
-fn home_workspace(state: &AppState, user_id: &str) -> roostbot_protocol::Workspace {
-    let workspace_id = roostbot_core::WorkspaceId::now();
-    roostbot_protocol::Workspace {
-        id: workspace_id,
-        owner_id: user_id.to_owned(),
-        name: "home".to_owned(),
-        description: None,
-        access: roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite,
-        root_path: state
-            .workspace_root(workspace_id)
-            .to_string_lossy()
-            .into_owned(),
-        status: roostbot_protocol::workspace::WorkspaceStatus::Ready,
-        created_at: String::new(),
-        updated_at: String::new(),
-    }
-}
-
-/// 读历史：读 items → 投影成模型消息，并算出本轮 turn.index。
-async fn load_history(
-    state: &AppState,
-    thread_id: ThreadId,
-) -> Result<(Vec<Message>, u32), ApiError> {
-    let stored = state.stores.thread.load(thread_id).await?;
-    let history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
-    let turn_index = u32::try_from(stored.turns.len())
-        .unwrap_or(u32::MAX)
-        .saturating_add(1);
-    Ok((history, turn_index))
-}
-
-/// 起跑前先把 turn 与用户消息落库（同步 await）。
-///
-/// 必须在返回 202 **之前**完成：否则紧接着的 GET 可能读到旧历史。
-async fn persist_turn_start(
-    state: &AppState,
-    thread_id: ThreadId,
-    run_id: RunId,
-    turn: Turn,
-    user_item: Item,
-) -> Result<(), ApiError> {
-    state
-        .stores
-        .thread
-        .append(thread_id, ThreadEvent::TurnStarted(turn))
-        .await?;
-    state
-        .stores
-        .thread
-        .append(
-            thread_id,
-            ThreadEvent::ItemUpserted {
-                run_id,
-                item: user_item,
-            },
-        )
-        .await?;
-    Ok(())
-}
+// 起跑的共享助手在 `crate::conversation`：房间（rooms）与私信（dm）也走同一条路径，
+// 避免两套"落库 + 起跑"实现漂移。
+use crate::conversation::{home_workspace, load_history, persist_turn_start, spawn_run};
 
 /// 目录错误 → 契约 §4 的 400 `model_unavailable`。
 fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
@@ -278,7 +207,9 @@ fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
         CatalogError::ProviderMissing(provider) => {
             format!("模型 {key} 的 provider {provider} 未配置")
         }
-        CatalogError::KeyMissing(env) => format!("模型 {key} 的密钥（环境变量 {env}）未配置"),
+        CatalogError::KeyMissing(env) => {
+            format!("平台未配置模型 {key} 的密钥（环境变量 {env} 未设置）")
+        }
         CatalogError::Invalid(reason) => format!("模型清单无效: {reason}"),
     };
     tracing::warn!(model = %key, reason = err.reason(), error = %err, "模型不可用");
@@ -287,144 +218,4 @@ fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
         reason: err.reason(),
         message,
     }
-}
-
-/// 把内部事件映射成帧，写进 run 的广播通道；同时把 item 快照送进落库队列。
-///
-/// 增量（`item_delta`）不落库：落库的是 item 快照，最终 `item_completed` 带全文。
-struct HubSink {
-    mapper: std::sync::Mutex<WireMapper>,
-    hub: RunHub,
-    run_id: RunId,
-    persist: mpsc::UnboundedSender<Item>,
-}
-
-impl AgentSink for HubSink {
-    fn emit(&self, record: AgentEventRecord) {
-        let frames = self.mapper.lock().expect("映射器锁未被毒化").push(&record);
-        for frame in frames {
-            if let Some(item) = persistable_item(&frame.notification) {
-                // 队列无界且顺序发送；写任务失败只记日志，不影响回合。
-                let _ = self.persist.send(item);
-            }
-            self.hub.emit(self.run_id, frame);
-        }
-    }
-}
-
-/// 哪些通知携带"要落库的 item 快照"。
-fn persistable_item(notification: &Notification) -> Option<Item> {
-    match notification {
-        Notification::ItemStarted { item }
-        | Notification::ItemUpdated { item }
-        | Notification::ItemCompleted { item } => Some(item.clone()),
-        Notification::ItemDelta { .. }
-        | Notification::TurnStarted { .. }
-        | Notification::TurnCompleted { .. } => None,
-    }
-}
-
-/// 在后台跑一个回合。
-///
-/// turn 与用户消息已经由 [`persist_turn_start`] 写好；这里只负责：引擎产生的 item
-/// 由单条 mpsc 串行写库，回合结束后写 `TurnFinished`，保证 `GET /threads/{id}`
-/// 在回合结束时一定能读到完整历史。
-fn spawn_run(
-    state: &AppState,
-    thread_id: ThreadId,
-    run_id: RunId,
-    turn_id: TurnId,
-    history: Vec<Message>,
-    prompt: String,
-    model: Arc<dyn Model>,
-) {
-    state.runs.create(thread_id, run_id);
-    let hub: RunHub = state.runs.clone();
-    let admission = state.admission.clone();
-    let store: Arc<dyn ThreadStore> = state.stores.thread.clone();
-    // 审批接线（契约 approvals.md §5/§6）：每个 run 一个 broker，
-    // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定
-    // （默认 300s），guarded 工具集合由 `ROOSTBOT_GUARDED_TOOLS` 决定。
-    let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.stores.approval.clone();
-    let guarded_tools = approval_broker::guarded_tools_from_env();
-    let approval_timeout = Duration::from_secs(approval_broker::approval_timeout_secs());
-
-    tokio::spawn(async move {
-        let scope = AgentScope::root(thread_id, run_id);
-
-        // 引擎事件：帧走广播，item 快照走单写队列（保序）。
-        let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<Item>();
-        let writer_store = store.clone();
-        let writer = tokio::spawn(async move {
-            while let Some(item) = persist_rx.recv().await {
-                if let Err(err) = writer_store
-                    .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
-                    .await
-                {
-                    tracing::warn!(%run_id, error = %err, "item 落库失败");
-                }
-            }
-        });
-
-        let sink = HubSink {
-            mapper: std::sync::Mutex::new(WireMapper::new(scope, turn_id)),
-            hub: hub.clone(),
-            run_id,
-            persist: persist_tx,
-        };
-
-        let broker = Arc::new(DbApprovalBroker::new(
-            approvals,
-            thread_id,
-            run_id,
-            turn_id,
-            approval_timeout,
-        ));
-        let mut middlewares = MiddlewareChain::new();
-        middlewares.push(Arc::new(
-            ApprovalGate::new(broker, guarded_tools).with_timeout_secs(approval_timeout.as_secs()),
-        ));
-        let engine = Engine::new(model, Arc::new(ToolRegistry::new()), middlewares, 4);
-
-        let mut messages = history;
-        messages.push(Message::user(prompt));
-
-        let result = {
-            let mut ctx = TurnCtx::new(scope, messages, &sink);
-            engine.run(&mut ctx).await
-        };
-
-        // 关闭写入端并等写任务排空，再写终态：顺序反过来会让 GET 看到半截历史。
-        drop(sink);
-        let _ = writer.await;
-
-        let status = match &result {
-            Ok(EngineOutcome::Completed { .. }) => TurnStatus::Completed,
-            Ok(EngineOutcome::Stopped { .. }) => TurnStatus::Cancelled,
-            Ok(EngineOutcome::Interrupted { .. }) => TurnStatus::Interrupted,
-            Err(_) => TurnStatus::Failed,
-        };
-        if let Err(err) = store
-            .append(
-                thread_id,
-                ThreadEvent::TurnFinished {
-                    run_id,
-                    turn_id,
-                    status,
-                },
-            )
-            .await
-        {
-            tracing::warn!(%run_id, error = %err, "回合终态未落库");
-        }
-
-        match &result {
-            Ok(outcome) => tracing::info!(%run_id, ?outcome, "回合结束"),
-            Err(err) => tracing::warn!(%run_id, error = %err, "回合失败"),
-        }
-
-        // 归还准入槽位，并给在途订阅者一点时间收完尾巴。
-        admission.release_turn(run_id);
-        hub.retire_later(run_id);
-    });
 }

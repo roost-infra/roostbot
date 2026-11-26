@@ -1,0 +1,821 @@
+//! 房间：一组成员 bot 共享一条有序日志（批次 6，契约 9 条）。
+//!
+//! - `GET/POST /api/v1/rooms`、`GET/PATCH /api/v1/rooms/{room_id}`；
+//! - `GET /api/v1/rooms/{room_id}/log`（按 seq 增量读）；
+//! - `POST/DELETE /api/v1/rooms/{room_id}/members[/{bot_id}]`；
+//! - `POST /api/v1/rooms/{room_id}/messages`（起一轮，202）；
+//! - `GET /api/v1/rooms/{room_id}/stream`（SSE，复用 RunHub 的 thread 帧）。
+//!
+//! **房间消息走既有 thread/turn/item 协议**：每个房间一条 `thread_id`，消息是这条
+//! 线程的 turn；`GET …/log` 只是把 items 投影成带 sender 的日志行，不另存正文。
+//!
+//! 访问：owner 本人，或拥有房间里任一活 bot；非成员 **403**（房间是共享资源，
+//! 与工作区"非 owner 404"的语义不同）。不存在的房间仍是 404。
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use roostbot_agent::model::Model;
+use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_protocol::item::{Item, ItemKind, ThreadSettings};
+use roostbot_protocol::{Notification, Thread, Turn, TurnStatus, frame_id};
+use roostbot_store::{Bot, Room, RoomRound};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::auth::{Principal, plan_tier};
+use crate::catalog::CatalogError;
+use crate::conversation::{home_workspace, load_history, persist_turn_start, spawn_run};
+use crate::error::ApiError;
+use crate::error::bot::BotError;
+use crate::routes::{Module, Route, route};
+use crate::state::AppState;
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/rooms", || get(list_rooms)),
+    route(Method::POST, "/api/v1/rooms", || post(create_room)),
+    route(Method::GET, "/api/v1/rooms/{room_id}", || get(get_room)),
+    route(Method::PATCH, "/api/v1/rooms/{room_id}", || {
+        patch(update_room)
+    }),
+    route(Method::GET, "/api/v1/rooms/{room_id}/log", || {
+        get(get_room_log)
+    }),
+    route(Method::POST, "/api/v1/rooms/{room_id}/members", || {
+        post(add_member)
+    }),
+    route(
+        Method::DELETE,
+        "/api/v1/rooms/{room_id}/members/{bot_id}",
+        || delete(remove_member),
+    ),
+    route(Method::POST, "/api/v1/rooms/{room_id}/messages", || {
+        post(post_message)
+    }),
+    route(Method::GET, "/api/v1/rooms/{room_id}/stream", || {
+        get(stream_room)
+    }),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
+
+/// 每个房间的成员上限（`GET /rooms` 的 `max_bots`，沿用前端字段名）。
+pub const MAX_MEMBERS_PER_ROOM: usize = 20;
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 200;
+const DEFAULT_LOG_LIMIT: usize = 100;
+const MAX_NAME_CHARS: usize = 120;
+
+fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, BotError> {
+    Uuid::parse_str(raw).map_err(|_| {
+        BotError::bad_request(json!({ "code": "invalid_uuid", "field": field, "value": raw }))
+    })
+}
+
+fn normalize_name(raw: &str) -> Result<String, BotError> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(BotError::bad_request(json!({
+            "code": "invalid_name",
+            "max_chars": MAX_NAME_CHARS,
+        })));
+    }
+    Ok(name.to_owned())
+}
+
+// ------------------------------------------------------------------ 视图
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomMemberView {
+    pub bot_id: Uuid,
+    pub name: String,
+    pub role: String,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomView {
+    pub room_id: Uuid,
+    pub owner_id: String,
+    pub name: String,
+    pub thread_id: ThreadId,
+    pub created_at: String,
+    pub updated_at: String,
+    pub members: Vec<RoomMemberView>,
+}
+
+async fn member_views(state: &AppState, room_id: Uuid) -> Result<Vec<RoomMemberView>, BotError> {
+    let ids = state.stores.bots.room_members(room_id).await?;
+    let mut views = Vec::with_capacity(ids.len());
+    for bot_id in ids {
+        // 软删的 bot 不再出现（成员行保留，视图跳过）。
+        if let Some(bot) = state.stores.bots.get_bot(bot_id).await? {
+            views.push(RoomMemberView {
+                bot_id: bot.id,
+                name: bot.name,
+                role: bot.role,
+                status: "active",
+            });
+        }
+    }
+    Ok(views)
+}
+
+async fn room_view(state: &AppState, room: &Room) -> Result<RoomView, BotError> {
+    Ok(RoomView {
+        room_id: room.id,
+        owner_id: room.owner_id.clone(),
+        name: room.name.clone(),
+        thread_id: room.thread_id,
+        created_at: room.created_at.clone(),
+        updated_at: room.updated_at.clone(),
+        members: member_views(state, room.id).await?,
+    })
+}
+
+// ------------------------------------------------------------------ 请求体
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// 前端按工作区过滤；v1 的房间没有 workspace 列，接受但忽略。
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateRoomBody {
+    pub name: String,
+    #[serde(default)]
+    pub member_bot_ids: Vec<String>,
+    /// 前端会带 workspace_id；v1 接受但忽略。
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateRoomBody {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddMemberBody {
+    pub bot_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SendMessageBody {
+    #[serde(default)]
+    pub content: String,
+    /// 回答这一轮的成员 bot；省略 = 第一个成员。
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    /// 覆盖 bot 的默认模型；省略 = bot.model / 目录默认。
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LogQuery {
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamQuery {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// 帧游标：`?last_seq=`（前端）或 `?after=`（与 threads 一致）。
+    #[serde(default)]
+    pub last_seq: Option<u64>,
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+// ------------------------------------------------------------------ 助手
+
+async fn load_room_by_id(state: &AppState, room_id: Uuid) -> Result<Room, BotError> {
+    state
+        .stores
+        .bots
+        .get_room(room_id)
+        .await?
+        .ok_or_else(BotError::room_not_found)
+}
+
+/// 成员（owner 或拥有成员 bot）才能访问。
+async fn accessible_room(
+    state: &AppState,
+    principal: &Principal,
+    raw_id: &str,
+) -> Result<Room, BotError> {
+    let room_id = parse_uuid(raw_id, "room_id")?;
+    let room = load_room_by_id(state, room_id).await?;
+    if state
+        .stores
+        .bots
+        .room_for_user(room.id, &principal.user_id)
+        .await?
+        .is_none()
+    {
+        return Err(BotError::room_forbidden());
+    }
+    Ok(room)
+}
+
+/// owner 才能改房间 / 改成员。
+async fn owned_room(
+    state: &AppState,
+    principal: &Principal,
+    raw_id: &str,
+) -> Result<Room, BotError> {
+    let room_id = parse_uuid(raw_id, "room_id")?;
+    let room = load_room_by_id(state, room_id).await?;
+    if room.owner_id != principal.user_id {
+        return Err(BotError::room_forbidden());
+    }
+    Ok(room)
+}
+
+/// 按 id 取存在的 bot（不要求归属：房间可以拉别的用户的 bot）。
+async fn require_bot(state: &AppState, bot_id: Uuid) -> Result<Bot, BotError> {
+    state
+        .stores
+        .bots
+        .get_bot(bot_id)
+        .await?
+        .ok_or_else(|| BotError::NotFound(json!({ "code": "bot_not_found", "bot_id": bot_id })))
+}
+
+fn model_unavailable(key: &str, err: &CatalogError) -> BotError {
+    let message = match err {
+        CatalogError::UnknownModel(_) => format!("未知模型 {key}"),
+        CatalogError::Locked { tier, plan } => {
+            format!("模型 {key} 需要套餐 tier {tier}，当前套餐 tier {plan}")
+        }
+        CatalogError::ProviderMissing(provider) => {
+            format!("模型 {key} 的 provider {provider} 未配置")
+        }
+        CatalogError::KeyMissing(env) => {
+            format!("平台未配置模型 {key} 的密钥（环境变量 {env} 未设置）")
+        }
+        CatalogError::Invalid(reason) => format!("模型清单无效: {reason}"),
+    };
+    tracing::warn!(model = %key, reason = err.reason(), error = %err, "模型不可用");
+    BotError::BadRequest(json!({
+        "code": "model_unavailable",
+        "model": key,
+        "reason": err.reason(),
+        "message": message,
+    }))
+}
+
+async fn resolve_model(
+    state: &AppState,
+    principal: &Principal,
+    bot: &Bot,
+    requested: Option<&str>,
+) -> Result<Arc<dyn Model>, BotError> {
+    let selected = requested
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| bot.model.clone())
+        .unwrap_or_else(|| state.catalog.default_key().to_owned());
+    let plan = plan_tier(state.stores.user.as_ref(), principal).await;
+    let resolved = state
+        .catalog
+        .resolve_for(&selected, plan)
+        .map_err(|err| model_unavailable(&selected, &err))?;
+    state.model_factory.build(&resolved).map_err(|err| {
+        tracing::error!(model = %selected, error = %err, "模型构造失败");
+        state.mark_model_unavailable(&selected);
+        BotError::Api(ApiError::ModelInitFailed {
+            model: selected.clone(),
+            reason: err.to_string(),
+        })
+    })
+}
+
+/// 起跑失败时把 `begin_run` 占住的槽放掉（否则房间会被永久锁住）。
+async fn release_run(state: &AppState, thread_id: ThreadId, run_id: RunId, turn_id: TurnId) {
+    if let Err(err) = state
+        .stores
+        .thread
+        .append(
+            thread_id,
+            roostbot_store::ThreadEvent::TurnFinished {
+                run_id,
+                turn_id,
+                status: TurnStatus::Cancelled,
+            },
+        )
+        .await
+    {
+        tracing::warn!(%run_id, error = %err, "释放房间回合失败");
+    }
+}
+
+// ------------------------------------------------------------------ 端点
+
+/// `GET /api/v1/rooms`
+pub async fn list_rooms(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, BotError> {
+    let limit = query
+        .limit
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_LIMIT)
+        .min(MAX_LIMIT);
+    let rooms = state
+        .stores
+        .bots
+        .list_rooms(&principal.user_id, limit)
+        .await?;
+    let mut views = Vec::with_capacity(rooms.len());
+    for room in &rooms {
+        views.push(room_view(&state, room).await?);
+    }
+    Ok(Json(json!({
+        "rooms": views,
+        "max_bots": MAX_MEMBERS_PER_ROOM,
+    })))
+}
+
+/// `POST /api/v1/rooms` —— 建房间 + 一条会话线程 + 初始成员。
+pub async fn create_room(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<CreateRoomBody>,
+) -> Result<Response, BotError> {
+    let name = normalize_name(&body.name)?;
+    if body.member_bot_ids.len() > MAX_MEMBERS_PER_ROOM {
+        return Err(BotError::Conflict(json!({
+            "code": "room_member_limit_reached",
+            "limit": MAX_MEMBERS_PER_ROOM,
+        })));
+    }
+    let mut members = Vec::with_capacity(body.member_bot_ids.len());
+    for raw in &body.member_bot_ids {
+        let bot_id = parse_uuid(raw, "bot_id")?;
+        let bot = require_bot(&state, bot_id).await?;
+        members.push(bot.id);
+    }
+
+    // 房间的会话线程挂在 owner 的 home 工作区下（线程需要真实 workspace 外键）。
+    let home = state
+        .stores
+        .workspace
+        .ensure_home(home_workspace(&state, &principal.user_id))
+        .await?;
+    let thread_id = ThreadId::now();
+    state
+        .stores
+        .thread
+        .create(
+            Thread {
+                id: thread_id,
+                workspace_id: home.id,
+                title: Some(name.clone()),
+                parent_thread_id: None,
+                settings: ThreadSettings::default(),
+                updated_at: String::new(),
+            },
+            &principal.user_id,
+        )
+        .await?;
+
+    let room = state
+        .stores
+        .bots
+        .create_room(
+            Room {
+                id: Uuid::now_v7(),
+                owner_id: principal.user_id.clone(),
+                name,
+                thread_id,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            &members,
+        )
+        .await?;
+
+    let location = format!("/api/v1/rooms/{}", room.id);
+    let mut response = (StatusCode::CREATED, Json(room_view(&state, &room).await?)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_LOCATION,
+        HeaderValue::from_str(&location).expect("location 是合法头值"),
+    );
+    Ok(response)
+}
+
+/// `GET /api/v1/rooms/{room_id}`
+pub async fn get_room(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw): Path<String>,
+) -> Result<Json<RoomView>, BotError> {
+    let room = accessible_room(&state, &principal, &raw).await?;
+    Ok(Json(room_view(&state, &room).await?))
+}
+
+/// `PATCH /api/v1/rooms/{room_id}` —— 目前只能改名。
+pub async fn update_room(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw): Path<String>,
+    Json(body): Json<UpdateRoomBody>,
+) -> Result<Json<RoomView>, BotError> {
+    let room = owned_room(&state, &principal, &raw).await?;
+    let name = normalize_name(body.name.as_deref().unwrap_or_default())?;
+    let updated = state.stores.bots.update_room(room.id, &name).await?;
+    Ok(Json(room_view(&state, &updated).await?))
+}
+
+/// `POST /api/v1/rooms/{room_id}/members` —— 加一个已存在的 bot（可以是别的用户的）。
+pub async fn add_member(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw): Path<String>,
+    Json(body): Json<AddMemberBody>,
+) -> Result<Json<RoomView>, BotError> {
+    let room = owned_room(&state, &principal, &raw).await?;
+    let bot_id = parse_uuid(&body.bot_id, "bot_id")?;
+    let bot = require_bot(&state, bot_id).await?;
+    let members = state.stores.bots.room_members(room.id).await?;
+    if !members.contains(&bot.id) && members.len() >= MAX_MEMBERS_PER_ROOM {
+        return Err(BotError::Conflict(json!({
+            "code": "room_member_limit_reached",
+            "limit": MAX_MEMBERS_PER_ROOM,
+        })));
+    }
+    state.stores.bots.add_room_member(room.id, bot.id).await?;
+    Ok(Json(room_view(&state, &room).await?))
+}
+
+/// `DELETE /api/v1/rooms/{room_id}/members/{bot_id}`
+pub async fn remove_member(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((raw_room, raw_bot)): Path<(String, String)>,
+) -> Result<Json<Value>, BotError> {
+    let room = owned_room(&state, &principal, &raw_room).await?;
+    let bot_id = parse_uuid(&raw_bot, "bot_id")?;
+    if !state
+        .stores
+        .bots
+        .remove_room_member(room.id, bot_id)
+        .await?
+    {
+        return Err(BotError::NotFound(json!({
+            "code": "room_member_not_found",
+            "bot_id": bot_id,
+        })));
+    }
+    Ok(Json(json!({ "ok": true, "bot_id": bot_id })))
+}
+
+/// `GET /api/v1/rooms/{room_id}/log?since_seq=&limit=`
+///
+/// 日志行是 items 的投影：`sender` 来自 `room_rounds`（items 本身不携带 sender）。
+pub async fn get_room_log(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw): Path<String>,
+    Query(query): Query<LogQuery>,
+) -> Result<Json<Value>, BotError> {
+    let room = accessible_room(&state, &principal, &raw).await?;
+    let since = query.since_seq.unwrap_or(0);
+    let limit = query
+        .limit
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_LOG_LIMIT)
+        .min(MAX_LIMIT);
+
+    let stored = state.stores.thread.load(room.thread_id).await?;
+    let latest_seq = stored
+        .items
+        .iter()
+        .filter_map(|item| item.seq)
+        .max()
+        .unwrap_or(0);
+    let rounds: HashMap<TurnId, RoomRound> = state
+        .stores
+        .bots
+        .room_rounds(room.id)
+        .await?
+        .into_iter()
+        .map(|round| (round.round_id, round))
+        .collect();
+
+    let entries: Vec<Value> = stored
+        .items
+        .iter()
+        .filter(|item| item.seq.unwrap_or(0) > since)
+        .take(limit)
+        .map(|item| log_entry(room.id, item, rounds.get(&item.turn_id)))
+        .collect();
+
+    Ok(Json(
+        json!({ "entries": entries, "latest_seq": latest_seq }),
+    ))
+}
+
+fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
+    let (sender_type, sender_id, kind) = match &item.kind {
+        ItemKind::UserMessage { .. } => (
+            "user",
+            round.map_or_else(String::new, |round| round.user_id.clone()),
+            "message",
+        ),
+        ItemKind::Error { .. } => ("system", "system".to_owned(), "system"),
+        _ => (
+            "bot",
+            round
+                .and_then(|round| round.bot_id)
+                .map_or_else(|| "system".to_owned(), |bot_id| bot_id.to_string()),
+            "status",
+        ),
+    };
+    let content = match &item.kind {
+        ItemKind::UserMessage { text }
+        | ItemKind::AgentMessage { text }
+        | ItemKind::Reasoning { text } => text.clone(),
+        ItemKind::ToolCall { name, args, .. } => format!("{name} {args}"),
+        ItemKind::ToolResult { preview, .. } => preview.clone(),
+        ItemKind::ApprovalRequest { reason, .. } => reason.clone(),
+        ItemKind::Plan { steps } => steps
+            .iter()
+            .map(|step| step.step.clone())
+            .collect::<Vec<_>>()
+            .join("; "),
+        ItemKind::Error { message } => message.clone(),
+    };
+    json!({
+        "seq": item.seq,
+        "room_id": room_id,
+        "round_id": item.turn_id,
+        "sender_type": sender_type,
+        "sender_id": sender_id,
+        "kind": kind,
+        "content": content,
+        "created_at": Value::Null,
+    })
+}
+
+/// `POST /api/v1/rooms/{room_id}/messages` —— 起一轮，202。
+///
+/// 这一轮由 `bot_id`（缺省 = 第一个成员）回答；房间没成员时只记一条 user 消息。
+pub async fn post_message(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw): Path<String>,
+    Json(body): Json<SendMessageBody>,
+) -> Result<Response, BotError> {
+    let room = accessible_room(&state, &principal, &raw).await?;
+    let content = body.content.trim();
+    if content.is_empty() {
+        return Err(BotError::bad_request(json!({ "code": "empty_message" })));
+    }
+    if content.chars().count() > 20_000 {
+        return Err(BotError::bad_request(json!({
+            "code": "message_too_long",
+            "max_chars": 20_000,
+        })));
+    }
+
+    let member_ids = state.stores.bots.room_members(room.id).await?;
+    let responder = if let Some(raw_bot) = body.bot_id.as_deref() {
+        let bot_id = parse_uuid(raw_bot, "bot_id")?;
+        if !member_ids.contains(&bot_id) {
+            return Err(BotError::Forbidden(json!({
+                "code": "bot_not_member",
+                "bot_id": bot_id,
+            })));
+        }
+        Some(require_bot(&state, bot_id).await?)
+    } else {
+        let mut responder = None;
+        for bot_id in &member_ids {
+            if let Some(bot) = state.stores.bots.get_bot(*bot_id).await? {
+                responder = Some(bot);
+                break;
+            }
+        }
+        responder
+    };
+    let model = match &responder {
+        Some(bot) => Some(resolve_model(&state, &principal, bot, body.model.as_deref()).await?),
+        None => None,
+    };
+
+    let thread_id = room.thread_id;
+    let run_id = RunId::now();
+    // 并发准入的权威在 thread store（同一线程只允许一个 running run）。
+    if let Err(err) = state.stores.thread.begin_run(thread_id, run_id).await {
+        return match err {
+            roostbot_store::StoreError::Conflict(_) => Err(BotError::Conflict(json!({
+                "code": "turn_in_progress",
+                "room_id": room.id,
+                "thread_id": thread_id,
+            }))),
+            other => Err(other.into()),
+        };
+    }
+    let turn_id = TurnId::now();
+    if let Err(err) = state.admission.try_acquire_turn(run_id) {
+        release_run(&state, thread_id, run_id, turn_id).await;
+        return Err(BotError::Api(err.into()));
+    }
+
+    let (history, turn_index) = match load_history(&state, thread_id).await {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            release_run(&state, thread_id, run_id, turn_id).await;
+            return Err(err.into());
+        }
+    };
+    let turn = Turn {
+        id: turn_id,
+        thread_id,
+        run_id,
+        index: turn_index,
+        status: TurnStatus::Running,
+    };
+    let user_item = Item {
+        seq: None,
+        id: roostbot_core::ItemId::now(),
+        turn_id,
+        status: roostbot_protocol::item::ItemStatus::Completed,
+        kind: ItemKind::UserMessage {
+            text: content.to_owned(),
+        },
+    };
+    let user_item_id = user_item.id;
+    if let Err(err) = persist_turn_start(&state, thread_id, run_id, turn, user_item).await {
+        release_run(&state, thread_id, run_id, turn_id).await;
+        return Err(err.into());
+    }
+    if let Err(err) = state
+        .stores
+        .bots
+        .add_round(RoomRound {
+            room_id: room.id,
+            round_id: turn_id,
+            user_id: principal.user_id.clone(),
+            bot_id: responder.as_ref().map(|bot| bot.id),
+        })
+        .await
+    {
+        release_run(&state, thread_id, run_id, turn_id).await;
+        return Err(err.into());
+    }
+
+    match model {
+        Some(model) => spawn_run(
+            &state,
+            thread_id,
+            run_id,
+            turn_id,
+            history,
+            content.to_owned(),
+            model,
+        ),
+        None => {
+            // 没有成员可以回答：把这一轮直接收尾，房间不会一直被锁住。
+            release_run(&state, thread_id, run_id, turn_id).await;
+        }
+    }
+
+    // 回显服务端分配的 item seq（GET /log 的游标）。
+    let message_seq = state
+        .stores
+        .thread
+        .load(thread_id)
+        .await
+        .ok()
+        .and_then(|stored| {
+            stored
+                .items
+                .iter()
+                .find(|item| item.id == user_item_id)
+                .and_then(|item| item.seq)
+        })
+        .unwrap_or(0);
+
+    let mut response = (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "message_seq": message_seq,
+            "round_id": turn_id,
+            "round_status": if responder.is_some() { "running" } else { "logged" },
+            "run_id": run_id,
+            "thread_id": thread_id,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CONTENT_LOCATION,
+        HeaderValue::from_str(&format!("/api/v1/threads/{thread_id}"))
+            .expect("location 是合法头值"),
+    );
+    Ok(response)
+}
+
+/// `GET /api/v1/rooms/{room_id}/stream?last_seq=` —— SSE。
+///
+/// 帧来自房间线程的 run（turn / item），与 `GET /threads/{id}/events` 同一套协议；
+/// `last_seq` 等价于 `after` 游标。
+pub async fn stream_room(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw): Path<String>,
+    Query(query): Query<StreamQuery>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, BotError> {
+    let room = accessible_room(&state, &principal, &raw).await?;
+
+    let run_id = match query.run_id.as_deref() {
+        Some(raw_run) => RunId::from_uuid(parse_uuid(raw_run, "run_id")?),
+        None => state
+            .runs
+            .latest_for_thread(room.thread_id)
+            .ok_or_else(|| {
+                BotError::NotFound(json!({
+                    "code": "no_active_round",
+                    "room_id": room.id,
+                }))
+            })?,
+    };
+
+    let permit = state.admission.try_acquire_stream()?;
+    let after = query.after.or(query.last_seq);
+    let (replay, mut rx) = state
+        .runs
+        .subscribe(run_id, after)
+        .ok_or_else(|| BotError::NotFound(json!({ "code": "run_not_found" })))?;
+
+    let stream = async_stream::stream! {
+        let _permit = permit;
+        for frame in replay {
+            let terminal = is_terminal(&frame);
+            yield Ok::<_, Infallible>(sse_event(&frame));
+            if terminal {
+                return;
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(frame) => {
+                    let terminal = is_terminal(&frame);
+                    yield Ok::<_, Infallible>(sse_event(&frame));
+                    if terminal {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(%run_id, skipped, "房间 SSE 订阅者落后，已跳过若干帧");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
+
+fn is_terminal(frame: &roostbot_protocol::Frame) -> bool {
+    matches!(frame.notification, Notification::TurnCompleted { .. })
+}
+
+fn sse_event(frame: &roostbot_protocol::Frame) -> SseEvent {
+    let data = serde_json::to_string(frame).unwrap_or_else(|_| "{}".to_owned());
+    SseEvent::default()
+        .id(frame_id(frame))
+        .event(frame.notification.type_name())
+        .data(data)
+}

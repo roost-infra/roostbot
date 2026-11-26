@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, MarketStore, McpStore, MemoryApprovalStore,
-    MemoryArtifactStore, MemoryAutomationStore, MemoryMarketStore, MemoryMcpStore,
-    MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
-    PgAutomationStore, PgMarketStore, PgMcpStore, PgThreadStore, PgUserStore, PgWorkspaceStore,
-    ThreadStore, UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotStore, MarketStore, McpStore,
+    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
+    MemoryMarketStore, MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgMarketStore, PgMcpStore,
+    PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -44,6 +44,8 @@ pub struct Stores {
     pub approval: Arc<dyn ApprovalStore>,
     /// 自动化（定时任务）。
     pub automations: Arc<dyn AutomationStore>,
+    /// 多智能体：bot 身份、房间、私信。
+    pub bots: Arc<dyn BotStore>,
     /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
     pub market: Arc<dyn MarketStore>,
 }
@@ -64,6 +66,7 @@ impl Stores {
                 user: Arc::new(PgUserStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
                 automations: Arc::new(PgAutomationStore::new(pool.clone())),
+                bots: Arc::new(PgBotStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
             },
             _ => Self {
@@ -74,6 +77,7 @@ impl Stores {
                 user: Arc::new(MemoryUserStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
                 automations: Arc::new(MemoryAutomationStore::new()),
+                bots: Arc::new(MemoryBotStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
             },
         }

@@ -366,5 +366,109 @@
   {
     "method": "GET",
     "path": "/api/v1/news/{article_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/bots"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/bots"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/bots/messages"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/bots/messages/stream"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/bots/{bot_id}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/bots/{bot_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/bots/{bot_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/rooms"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/rooms"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/rooms/{room_id}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/rooms/{room_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/rooms/{room_id}/log"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/rooms/{room_id}/members"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/rooms/{room_id}/members/{bot_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/rooms/{room_id}/messages"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/rooms/{room_id}/stream"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/dm/contacts"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/dm/contacts/{peer_bot_id}/block"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/dm/contacts/{peer_bot_id}/send"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/dm/invites"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/dm/invites"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/dm/invites/{invite_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/dm/requests"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/dm/requests/{peer_bot_id}/accept"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/dm/requests/{peer_bot_id}/decline"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/dm/sent"
   }
 ]

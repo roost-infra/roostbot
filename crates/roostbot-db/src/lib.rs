@@ -18,9 +18,12 @@ pub use repo::automations::{
     AUTOMATION_FIRE_JOB, AutomationRepo, AutomationRow, AutomationUpdateRow, ExecutionRow,
     NewAutomationRow, NewExecutionRow, NextRunUpdate,
 };
+pub use repo::bots::{BotRepo, BotRow};
+pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::market::{MarketCacheRow, MarketRepo};
+pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
 pub use repo::threads::{ThreadRepo, ThreadRow};
 pub use repo::users::{

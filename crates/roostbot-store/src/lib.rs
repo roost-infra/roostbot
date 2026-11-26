@@ -14,6 +14,7 @@
 pub mod approval;
 pub mod artifact;
 pub mod automation;
+pub mod bot;
 pub mod market;
 pub mod mcp;
 pub mod thread;
@@ -33,6 +34,10 @@ pub use automation::{
     AutomationStoreError, ClaimedAutomation, CronError, CronSchedule, Delivery, ExecutionStatus,
     ExecutionTrigger, MAX_CONSECUTIVE_FAILURES, MemoryAutomationStore, NewAutomation,
     PgAutomationStore, TargetKind,
+};
+pub use bot::{
+    Bot, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite, DmInviteStatus, DmMessage,
+    DmThread, MemoryBotStore, NewBot, PgBotStore, Room, RoomRound,
 };
 pub use market::{
     DOWN_AFTER_FAILURES, MarketCacheEntry, MarketHealth, MarketStore, MarketStoreError,
