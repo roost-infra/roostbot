@@ -1,85 +1,189 @@
-//! 映射层：`AgentEvent` → `roostbot_protocol::Event`。
+//! 映射层：内部 `AgentEvent` → 线上 `Notification`（thread / turn / item）。
 //!
-//! 存在理由（照搬 Codex 的分层，见 `docs/design/codex-notes.md`）：
-//! 内部事件描述"发生了什么"，线上事件描述"用户看到什么"。两者会分叉：
+//! 为什么需要这一层、为什么它是有状态的：
 //!
-//! - 内部会有 `ToolCallFinished { ok, preview }`，线上可能要拆成多个 UI 项；
-//! - 线上有 `KeepAlive` 与游标，内部完全不需要；
-//! - 将来做"历史分页/线程列表"时，线上还会有大量内部不存在的事件。
+//! - 引擎按"发生了什么"发事件（`TextDelta` 一条一条），
+//!   前端按"渲染单元"消费（一个 `agent_message` item 从 started 到 completed）；
+//! - item 有稳定 id 与累积文本，所以映射器必须记住"当前打开的 item 是哪个"。
+//!   这也正是 Codex 的 `item_builders.rs` 做的事。
 //!
-//! 所以映射必须是一个**显式的、可单测的**函数，而不是在引擎里 `match`。
+//! 一个 `WireMapper` 只服务一个回合（run）。跨回合共享会串味。
 
 use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus};
-use roostbot_protocol::{Event, Frame, Lane, RunStatus};
+use roostbot_core::TurnId;
+use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, TurnStatus};
+use roostbot_protocol::notification::{Frame, Notification};
 
-/// 把一个回合的内部事件映射成线上帧。
-#[derive(Debug, Clone, Copy)]
-pub struct FrameMapper {
+/// 把内部事件流映射成帧流。
+#[derive(Debug)]
+pub struct WireMapper {
     scope: AgentScope,
-    lane: Lane,
+    turn_id: TurnId,
+    seq: u64,
+    /// 正在流式输出的文本 item（id + 已累积的文本）。
+    open_text: Option<(ItemId, String)>,
 }
 
-impl FrameMapper {
+impl WireMapper {
     #[must_use]
-    pub fn new(scope: AgentScope) -> Self {
-        // lane 是从"有没有父线程"推出来的，agent 自己不需要知道 lane 这个概念。
-        let lane = match scope.parent_thread_id {
-            Some(parent) => Lane::Task(parent.as_uuid()),
-            None => Lane::Root,
+    pub fn new(scope: AgentScope, turn_id: TurnId) -> Self {
+        Self {
+            scope,
+            turn_id,
+            seq: 0,
+            open_text: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn turn_id(&self) -> TurnId {
+        self.turn_id
+    }
+
+    /// 处理一条内部事件，产出 0..n 条通知。
+    pub fn push(&mut self, record: &AgentEventRecord) -> Vec<Frame> {
+        let mut out = Vec::new();
+        match &record.event {
+            AgentEvent::RunStarted => {
+                out.push(self.frame(Notification::TurnStarted {
+                    turn_id: self.turn_id,
+                }));
+            }
+            AgentEvent::TextDelta { text } => {
+                let item_id = if let Some((id, buffer)) = &mut self.open_text {
+                    buffer.push_str(text);
+                    *id
+                } else {
+                    let id = ItemId::now();
+                    self.open_text = Some((id, text.clone()));
+                    out.push(self.frame(Notification::ItemStarted {
+                        item: self.item(
+                            id,
+                            ItemStatus::Started,
+                            ItemKind::AgentMessage {
+                                text: String::new(),
+                            },
+                        ),
+                    }));
+                    id
+                };
+                out.push(self.frame(Notification::ItemDelta {
+                    item_id,
+                    delta: text.clone(),
+                }));
+            }
+            AgentEvent::Reasoning { text } => {
+                // 推理是一次性快照：started + completed 两条，避免和正文抢同一个流。
+                let id = ItemId::now();
+                let kind = ItemKind::Reasoning { text: text.clone() };
+                out.push(self.frame(Notification::ItemStarted {
+                    item: self.item(id, ItemStatus::Started, kind.clone()),
+                }));
+                out.push(self.frame(Notification::ItemCompleted {
+                    item: self.item(id, ItemStatus::Completed, kind),
+                }));
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                name,
+                args,
+            } => {
+                out.extend(self.close_text());
+                let id = ItemId::now();
+                out.push(self.frame(Notification::ItemStarted {
+                    item: self.item(
+                        id,
+                        ItemStatus::Started,
+                        ItemKind::ToolCall {
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            args: args.clone(),
+                        },
+                    ),
+                }));
+            }
+            AgentEvent::ToolCallFinished(outcome) => {
+                let id = ItemId::now();
+                out.push(self.frame(Notification::ItemCompleted {
+                    item: self.item(
+                        id,
+                        ItemStatus::Completed,
+                        ItemKind::ToolResult {
+                            call_id: outcome.call_id.clone(),
+                            ok: outcome.ok,
+                            preview: outcome.preview.clone(),
+                        },
+                    ),
+                }));
+            }
+            AgentEvent::Interrupted { reason, payload } => {
+                out.extend(self.close_text());
+                let id = ItemId::now();
+                out.push(self.frame(Notification::ItemStarted {
+                    item: self.item(
+                        id,
+                        ItemStatus::Started,
+                        ItemKind::ApprovalRequest {
+                            reason: reason.clone(),
+                            payload: payload.clone(),
+                        },
+                    ),
+                }));
+            }
+            AgentEvent::RunFinished { status, error } => {
+                out.extend(self.close_text());
+                if let (AgentStatus::Failed, Some(message)) = (status, error) {
+                    let id = ItemId::now();
+                    out.push(self.frame(Notification::ItemCompleted {
+                        item: self.item(
+                            id,
+                            ItemStatus::Failed,
+                            ItemKind::Error {
+                                message: message.clone(),
+                            },
+                        ),
+                    }));
+                }
+                out.push(self.frame(Notification::TurnCompleted {
+                    turn_id: self.turn_id,
+                    status: match status {
+                        AgentStatus::Completed => TurnStatus::Completed,
+                        AgentStatus::Failed => TurnStatus::Failed,
+                        AgentStatus::Cancelled => TurnStatus::Cancelled,
+                    },
+                    error: error.clone(),
+                }));
+            }
+        }
+        out
+    }
+
+    fn close_text(&mut self) -> Vec<Frame> {
+        let Some((id, text)) = self.open_text.take() else {
+            return Vec::new();
         };
-        Self { scope, lane }
+        vec![self.frame(Notification::ItemCompleted {
+            item: self.item(id, ItemStatus::Completed, ItemKind::AgentMessage { text }),
+        })]
     }
 
-    #[must_use]
-    pub const fn lane(&self) -> Lane {
-        self.lane
+    fn item(&self, id: ItemId, status: ItemStatus, kind: ItemKind) -> Item {
+        Item {
+            id,
+            turn_id: self.turn_id,
+            status,
+            kind,
+        }
     }
 
-    #[must_use]
-    pub fn to_frame(&self, record: &AgentEventRecord) -> Frame {
+    fn frame(&mut self, notification: Notification) -> Frame {
+        self.seq += 1;
         Frame::new(
             self.scope.run_id,
-            record.seq,
-            self.lane,
-            map_event(&self.scope, &record.event),
+            self.scope.thread_id,
+            self.seq,
+            notification,
         )
-    }
-}
-
-fn map_event(scope: &AgentScope, event: &AgentEvent) -> Event {
-    match event {
-        AgentEvent::RunStarted => Event::RunStart {
-            thread_id: scope.thread_id,
-            run_id: scope.run_id,
-        },
-        AgentEvent::TextDelta { text } => Event::TextDelta { text: text.clone() },
-        AgentEvent::Reasoning { text } => Event::Reasoning { text: text.clone() },
-        AgentEvent::ToolCallStarted {
-            call_id,
-            name,
-            args,
-        } => Event::ToolCall {
-            call_id: call_id.clone(),
-            name: name.clone(),
-            args: args.clone(),
-        },
-        AgentEvent::ToolCallFinished(outcome) => Event::ToolResult {
-            call_id: outcome.call_id.clone(),
-            ok: outcome.ok,
-            preview: outcome.preview.clone(),
-        },
-        AgentEvent::Interrupted { reason, payload } => Event::Interrupt {
-            reason: reason.clone(),
-            payload: payload.clone(),
-        },
-        AgentEvent::RunFinished { status, error } => Event::RunEnd {
-            status: match status {
-                AgentStatus::Completed => RunStatus::Completed,
-                AgentStatus::Failed => RunStatus::Failed,
-                AgentStatus::Cancelled => RunStatus::Cancelled,
-            },
-            error: error.clone(),
-        },
     }
 }
 
@@ -87,89 +191,147 @@ fn map_event(scope: &AgentScope, event: &AgentEvent) -> Event {
 mod tests {
     use roostbot_agent::event::ToolOutcome;
     use roostbot_core::{RunId, ThreadId};
-    use serde_json::json;
+    use roostbot_protocol::notification::Notification;
 
     use super::*;
 
-    fn root() -> AgentScope {
-        AgentScope::root(ThreadId::now(), RunId::now())
+    fn mapper() -> WireMapper {
+        WireMapper::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            TurnId::now(),
+        )
+    }
+
+    fn names(frames: &[Frame]) -> Vec<&'static str> {
+        frames.iter().map(|f| f.notification.type_name()).collect()
     }
 
     #[test]
-    fn root_scope_maps_to_root_lane() {
-        let scope = root();
-        let mapper = FrameMapper::new(scope);
-        assert_eq!(mapper.lane(), Lane::Root);
-
-        let frame = mapper.to_frame(&AgentEventRecord::new(1, AgentEvent::RunStarted));
-        assert_eq!(frame.seq, 1);
-        assert_eq!(frame.run_id, scope.run_id);
-        assert!(
-            matches!(frame.event, Event::RunStart { thread_id, .. } if thread_id == scope.thread_id)
-        );
-    }
-
-    #[test]
-    fn subagent_scope_maps_to_task_lane_keyed_by_parent() {
-        let parent = ThreadId::now();
-        let scope = AgentScope {
-            thread_id: ThreadId::now(),
-            run_id: RunId::now(),
-            parent_thread_id: Some(parent),
-        };
-        let mapper = FrameMapper::new(scope);
-        assert_eq!(mapper.lane(), Lane::Task(parent.as_uuid()));
-    }
-
-    #[test]
-    fn every_agent_event_maps_and_keeps_seq() {
-        let scope = root();
-        let mapper = FrameMapper::new(scope);
-        let events = [
-            AgentEvent::RunStarted,
-            AgentEvent::TextDelta { text: "hi".into() },
-            AgentEvent::Reasoning { text: "why".into() },
-            AgentEvent::ToolCallStarted {
-                call_id: "c1".into(),
-                name: "echo".into(),
-                args: json!({"text": "x"}),
-            },
-            AgentEvent::ToolCallFinished(ToolOutcome {
-                call_id: "c1".into(),
-                ok: true,
-                preview: "x".into(),
-            }),
-            AgentEvent::Interrupted {
-                reason: "approve".into(),
-                payload: json!({"order": 1}),
-            },
+    fn text_turn_becomes_one_streaming_item() {
+        let mut m = mapper();
+        let mut frames = m.push(&AgentEventRecord::new(1, AgentEvent::RunStarted));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::TextDelta { text: "你".into() },
+        )));
+        frames.extend(m.push(&AgentEventRecord::new(
+            3,
+            AgentEvent::TextDelta { text: "好".into() },
+        )));
+        frames.extend(m.push(&AgentEventRecord::new(
+            4,
             AgentEvent::RunFinished {
                 status: AgentStatus::Completed,
                 error: None,
             },
-        ];
-        for (index, event) in events.into_iter().enumerate() {
-            let seq = u64::try_from(index).unwrap() + 1;
-            let frame = mapper.to_frame(&AgentEventRecord::new(seq, event));
-            assert_eq!(frame.seq, seq);
-            // 关键不变量：内部事件不会变成 KeepAlive（那是传输层专属）。
-            assert!(!matches!(frame.event, Event::KeepAlive));
-        }
+        )));
+
+        assert_eq!(
+            names(&frames),
+            [
+                "turn_started",
+                "item_started",
+                "item_delta",
+                "item_delta",
+                "item_completed",
+                "turn_completed"
+            ]
+        );
+        // 两个 delta 属于同一个 item
+        let ids: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match &f.notification {
+                Notification::ItemDelta { item_id, .. } => Some(*item_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids[0], ids[1]);
+        // 结束时的 item 带完整文本
+        let done = frames
+            .iter()
+            .find_map(|f| match &f.notification {
+                Notification::ItemCompleted { item } => Some(item.clone()),
+                _ => None,
+            })
+            .expect("有 completed");
+        assert!(matches!(done.kind, ItemKind::AgentMessage { ref text } if text == "你好"));
+        // seq 单调
+        let seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
-    fn failed_run_carries_error_text() {
-        let mapper = FrameMapper::new(root());
-        let frame = mapper.to_frame(&AgentEventRecord::new(
-            9,
+    fn tool_call_closes_open_text_first() {
+        let mut m = mapper();
+        let mut frames = m.push(&AgentEventRecord::new(1, AgentEvent::RunStarted));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::TextDelta {
+                text: "查一下".into(),
+            },
+        )));
+        frames.extend(m.push(&AgentEventRecord::new(
+            3,
+            AgentEvent::ToolCallStarted {
+                call_id: "c1".into(),
+                name: "search".into(),
+                args: serde_json::json!({"q": "x"}),
+            },
+        )));
+        frames.extend(m.push(&AgentEventRecord::new(
+            4,
+            AgentEvent::ToolCallFinished(ToolOutcome {
+                call_id: "c1".into(),
+                ok: true,
+                preview: "3 条".into(),
+            }),
+        )));
+
+        assert_eq!(
+            names(&frames),
+            [
+                "turn_started",
+                "item_started", // agent_message
+                "item_delta",
+                "item_completed", // 正文先收尾
+                "item_started",   // tool_call
+                "item_completed"  // tool_result
+            ]
+        );
+    }
+
+    #[test]
+    fn interrupt_leaves_an_approval_item_open() {
+        let mut m = mapper();
+        let mut frames = m.push(&AgentEventRecord::new(1, AgentEvent::RunStarted));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::Interrupted {
+                reason: "需要确认下单".into(),
+                payload: serde_json::json!({"order": 1}),
+            },
+        )));
+        assert_eq!(names(&frames), ["turn_started", "item_started"]);
+        assert!(matches!(
+            frames[1].notification,
+            Notification::ItemStarted { ref item } if matches!(item.kind, ItemKind::ApprovalRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn failure_emits_error_item_then_turn_completed() {
+        let mut m = mapper();
+        let mut frames = m.push(&AgentEventRecord::new(1, AgentEvent::RunStarted));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
             AgentEvent::RunFinished {
                 status: AgentStatus::Failed,
                 error: Some("boom".into()),
             },
-        ));
-        assert!(matches!(
-            frame.event,
-            Event::RunEnd { status: RunStatus::Failed, error: Some(ref e) } if e == "boom"
-        ));
+        )));
+        assert_eq!(
+            names(&frames),
+            ["turn_started", "item_completed", "turn_completed"]
+        );
     }
 }

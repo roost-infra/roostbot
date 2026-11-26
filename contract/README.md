@@ -1,12 +1,13 @@
 # 契约目录
 
-前端（dsalpha 仓库的 `web/`）**不动**，所以它是我们唯一的产品契约。这里把它变成可校验的文件。
+前端将同期重写（ADR 0008），所以这里的内容从"必须逐条兼容的契约"降级为**行为参考清单**：
+用来确认"新前端要的功能，后端有没有对应实现"，不再作为 CI 硬预算（`enforced: false`）。
 
 | 文件 | 是什么 | 谁生成 |
 |---|---|---|
 | `api-contract.json` | web 实际调用的每一条后端接口（方法 + 路径 + 调用点） | `scripts/sync-contract.mjs`，输入是 dsalpha 的调用点提取 |
 | `implemented-routes.json` | 后端已实现的路由 | `cargo run -p roostbot-server -- --dump-routes` |
-| `coverage-budget.json` | 允许的最大缺口数（棘轮：只降不升） | 人工，随实现进度更新 |
+| `coverage-budget.json` | 缺口数与是否强制（`enforced`） | 人工 |
 
 ## 为什么这样设计
 

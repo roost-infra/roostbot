@@ -34,7 +34,7 @@ just worker        # 另开一个终端跑后台任务
 | crate | 职责 | 允许依赖 |
 |---|---|---|
 | `roostbot-core` | 领域类型、错误、时钟、配置、哈希 | 无（纯逻辑） |
-| `roostbot-protocol` | 线上契约：SSE 事件 / 帧 / 游标 | core |
+| `roostbot-protocol` | 线上契约：Thread / Turn / Item、通知、帧与游标 | core |
 | `roostbot-db` | 连接池、迁移、仓储 | core, protocol |
 | `roostbot-agent` | agent 循环、消息、工具协议、中间件、子代理协议 | core, protocol |
 | `roostbot-tools` | 具体工具实现（多 agent 协作四件套） | agent, core |
@@ -61,7 +61,7 @@ just worker        # 另开一个终端跑后台任务
 
 ## 前端契约
 
-前端在 dsalpha 仓库、不随本项目改动，所以它的调用点是我们的产品契约：
+前端将同期重写（ADR 0008），dsalpha 的调用点降级为**行为参考清单**（不再强制逐条兼容）：
 
 ```bash
 just contract      # 导出已实现路由 + 校验缺口（没装 just 就用下面两行）
@@ -69,9 +69,9 @@ just contract      # 导出已实现路由 + 校验缺口（没装 just 就用�
 # NODE_NO_WARNINGS=1 node scripts/check-contract.mjs
 ```
 
-- `contract/api-contract.json` — web 调用的 342 条接口（358 个调用点）
+- `contract/api-contract.json` — dsalpha web 调用的 342 条接口，作为"别漏功能"的检查表
 - `contract/implemented-routes.json` — 后端已实现的路由（由 `--dump-routes` 导出）
-- `contract/coverage-budget.json` — 缺口棘轮，只降不升
+- `contract/coverage-budget.json` — 缺口报告（`enforced: false`，不阻断 CI）
 
 路由表在 `crates/roostbot-api/src/contract.rs`，**既是 Router 的构建源，也是导出源**，
 所以不会出现"实现了但没登记"或"登记了但没实现"。详见 `contract/README.md` 与 ADR 0005。

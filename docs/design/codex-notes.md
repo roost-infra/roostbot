@@ -113,8 +113,10 @@ Codex 的循环不是一个 `while` 里调模型，而是**把外部输入统一
 是给"用户屏幕上出现什么"用的 → 线上。**
 副产品：`KeepAlive` 从引擎里消失了——它本来就不该是引擎的事件，是传输层的心跳。
 
-与 Codex 的差异：它的对外协议是 `thread/turn/item` 三层对象模型；
-我们的对外协议被前端锁死为 dsalpha 的扁平事件，所以只搬了"分层"这个手法，没搬对象模型。
+**更新（ADR 0008）**：前端确认可以同期重写后，我们把对象模型也搬过来了 ——
+`roostbot-protocol` 现在就是 `Thread / Turn / Item` + `item_started / item_delta / item_completed`，
+`roostbot-wire` 从无状态映射升级为有状态的 item 组装器（对应 Codex 的 `item_builders.rs`）。
+传输仍用 HTTP + SSE 而不是 JSON-RPC over stdio，因为我们的客户端是浏览器。
 
 ## 4. 另外两个可以晚点抄的
 

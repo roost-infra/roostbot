@@ -24,9 +24,10 @@ use roostbot_agent::middleware::TurnCtx;
 use roostbot_agent::model::{ModelResponse, ScriptedModel};
 use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
+use roostbot_core::TurnId;
 use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::{Frame, frame_id};
-use roostbot_wire::FrameMapper;
+use roostbot_wire::WireMapper;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -37,14 +38,19 @@ use crate::state::AppState;
 
 /// 把内部事件映射成帧并推给 SSE 连接。
 struct ChannelSink {
-    mapper: FrameMapper,
+    mapper: std::sync::Mutex<WireMapper>,
     tx: mpsc::Sender<Frame>,
 }
 
 impl AgentSink for ChannelSink {
     fn emit(&self, record: roostbot_agent::event::AgentEventRecord) {
+        // 映射器有状态（记住当前打开的 item），所以包了一层锁；
+        // 引擎是单任务驱动的，锁不会竞争，只是为了让 `emit(&self)` 成立。
+        let frames = self.mapper.lock().expect("映射器锁未被毒化").push(&record);
         // 广播失败只意味着客户端走了：引擎不该因此失败。
-        let _ = self.tx.try_send(self.mapper.to_frame(&record));
+        for frame in frames {
+            let _ = self.tx.try_send(frame);
+        }
     }
 }
 
@@ -101,9 +107,13 @@ pub async fn stream_events(
         4,
     );
 
-    let mapper = FrameMapper::new(AgentScope::root(thread_id, run_id));
+    let turn_id = TurnId::now();
+    let mapper = WireMapper::new(AgentScope::root(thread_id, run_id), turn_id);
     tokio::spawn(async move {
-        let sink = ChannelSink { mapper, tx };
+        let sink = ChannelSink {
+            mapper: std::sync::Mutex::new(mapper),
+            tx,
+        };
         let mut ctx = TurnCtx::new(
             AgentScope::root(thread_id, run_id),
             vec![Message::user("hello")],
@@ -121,7 +131,7 @@ pub async fn stream_events(
         Ok::<_, Infallible>(
             SseEvent::default()
                 .id(frame_id(&frame))
-                .event(frame.event.type_name())
+                .event(frame.notification.type_name())
                 .data(data),
         )
     });

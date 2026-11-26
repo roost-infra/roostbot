@@ -88,6 +88,10 @@ if (!quiet) {
 }
 
 const maxMissing = Number(budget.max_missing ?? 0);
+if (budget.enforced === false) {
+  if (!quiet) console.log(`\n参考模式（enforced=false）：缺口 ${missing.length}，不作为失败条件`);
+  process.exit(0);
+}
 if (missing.length > maxMissing) {
   console.error(
     `\n覆盖回退：缺口 ${missing.length} 条 > 预算 ${maxMissing} 条。` +
