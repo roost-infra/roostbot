@@ -131,6 +131,54 @@ export const BATCHES = [
     risks: ['密钥加密是占位实现，上线前必须换 KMS；这条写在代码注释里而不是只写在文档里。'],
     deps: '无',
     outOfScope: ['avatar（对象存储）', 'portfolio / watchlists（交易域）'],
+  },,
+  {
+    id: '02b',
+    slug: 'user-center',
+    title: '用户中心（进阶）',
+    status: '未开始',
+    patterns: [
+      /^\/api\/v1\/users\/me\/(avatar|portfolio|watchlists|thread-events)/,
+      /^\/api\/v1\/users\/me\/preferences$/,
+      /^\/api\/v1\/users$/,
+      /^\/api\/auth\/sync$/,
+    ],
+    goal:
+      '把用户中心补全：头像、持仓、自选股、线程事件流、偏好重置、用户创建与 auth 同步。' +
+      '17 条里 portfolio/watchlists 是交易域的**用户数据**（持仓与关注），不含券商连接。',
+    tables: [
+      '`portfolio_holdings(id, user_id, symbol, shares, cost_basis, currency, created_at, updated_at)`',
+      '`watchlists(id, user_id, name, position, created_at)` + `watchlist_items(id, watchlist_id, symbol, position, note)`',
+      '`thread_events(id, user_id, thread_id, kind, payload jsonb, created_at)`',
+      'users 表补 `avatar_path text`',
+    ],
+    constraints: [
+      '**持仓不做行情估值**：没有 mark price 时 `market_value` 与 `unrealized_pnl` 返回 null，' +
+        '不要用成本价冒充市价（批次 8a 的行情有 `as_of` 才可用）。',
+      '自选股 `unique (watchlist_id, symbol)`：重复添加是**幂等 200**，不是 409。',
+      '`avatar` 是 base64，≤256 KiB、只接受 png/jpeg；落 `<data_dir>/avatars/<user_id>.<ext>`，' +
+        '响应只给 `avatar_url`，不回显文件系统路径。',
+      '`DELETE /users/me/preferences` 是**重置为默认**（等于 PUT 一份默认值），不是删行。',
+      '`POST /auth/sync` 必须幂等：以 auth 提供的 `sub` 为准 upsert，**不让请求体改 plan_tier**。',
+      '`POST /users` 只做 ensure（已存在返回 200），不允许客户端指定 `id` 以外的敏感字段。',
+      '`thread-events` 是用户级变更流（thread 创建/回合结束/归档），分页 `?after=`。',
+    ],
+    acceptance: [
+      'PUT 持仓 → GET 列表包含它；symbol 重复创建 → 409 `holding_exists`',
+      'GET portfolio 在无行情时 `market_value` 为 null（不是 0）',
+      '自选股重复添加 → 200 且列表仍只有一条',
+      '自选股条目重排后 GET 顺序正确',
+      '头像上传 257 KiB → 413；jpeg/png 均可、其它 415',
+      'DELETE preferences 后 GET 返回默认值',
+      'auth/sync 两次 → 只有一行、plan_tier 没被请求体改动',
+      'thread-events 分页正确、只返回自己的',
+    ],
+    risks: [
+      'portfolio 与批次 12 的 connected-apps 有概念重叠：持仓是用户手填/导入，不来自券商 API。',
+      'watchlists 与 market-data 的联动（带价格的自选股）留在批次 8 的行情接口里，本批只存列表。',
+    ],
+    deps: '批次 2（users/preferences）',
+    outOfScope: ['券商连接与真实持仓同步', '自选股的实时报价', '头像裁剪/多尺寸'],
   },
   {
     id: '03',
