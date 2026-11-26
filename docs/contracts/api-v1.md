@@ -115,12 +115,45 @@
 
 **加 type 是兼容变更**（旧前端忽略未知类型）；改已有 type 的字段是破坏性变更。
 
+### 2.3b Computer（用户的机器）
+
+工作区（Workspace）是**目录**，Computer 是**跑这些目录的那台机器**。
+一个用户可有多台（docker 本地 / daytona / e2b / ssh 自带机），其中恰好一台 `is_primary`。
+
+```jsonc
+{
+  "id": "01a2...",
+  "owner_id": "user-...",
+  "kind": "docker",                  // docker | daytona | e2b | ssh | local（provider 层见 sandbox-providers）
+  "name": "我的机器",
+  "is_primary": true,
+  "status": "running",               // creating | running | stopped | archived | error | deleted
+  "resource_tier": "standard",       // free | standard | pro（决定 CPU/内存/是否 always-on）
+  "is_always_on": false,
+  "root_dir": "/home/agent",         // 机器内的根；工作区是它下面的子目录
+  "last_activity_at": "...",         // 空闲回收依据
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+**不暴露的字段**（内部）：`provider_ref`（供应商沙箱 id）、`provider_config`（含凭据引用）、
+`platform_secret_version` / `mcp_config_version` / `layout_version`（迁移与同步用）。
+
+约束（照 dsalpha `migrations/versions/046_computers.py`）：
+
+- `unique (kind, provider_ref) where provider_ref is not null and status <> 'deleted'`
+  —— 一个供应商沙箱只能绑一台；
+- `unique (user_id) where is_primary and status <> 'deleted'` —— 每人恰好一台主机器；
+- `resource_tier` 与 `is_always_on` 一起决定配额；`always-on` 按人计数（有索引）。
+
 ### 2.4 Workspace
 
 ```jsonc
 {
   "id": "01a2...",
   "owner_id": "user-...",           // 归属（数据库 user_id）
+  "computer_id": "01a2...",         // 文件在哪台机器上（见 §2.3b）；null = 控制面本地（自托管）
   "name": "研究",
   "description": "对比两只票的估值",  // 可为 null
   "root_path": "/data/workspaces/01a2...", // 服务端决定，客户端只读
