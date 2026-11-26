@@ -8,10 +8,17 @@
 //! 文件读写三件套（见 `fs`）、以及把多个后端挂成一棵树的 [`CompositeFs`]
 //! （记忆 = 文件系统挂载点）。
 
+pub mod exec;
 pub mod fs;
 pub mod plan;
 pub mod subagent;
 
+pub use exec::{
+    CommandJob, CommandJobId, CommandJobStore, CommandOutcome, CommandStatus, DEFAULT_TIMEOUT_MS,
+    DEFAULT_WAIT_SECS, MAX_TIMEOUT_MS, MemoryCommandJobStore, NewCommandJob, OUTPUT_LIMIT,
+    RunCommand, RunCommandArgs, TAIL_LIMIT, TOOL_NAME, WAIT_ENV, WORKSPACE_MOUNT, shell_argv,
+    wait_from_env,
+};
 pub use fs::{
     AGENTS_ROOT, CompositeFs, DirEntry, EntryKind, FileSystem, FsLimits, ListDir, ListDirResult,
     LocalFs, Mount, ReadFile, ReadFileResult, RemoveOutcome, SKILLS_PREFIX, USER_MEMORY_PREFIX,

@@ -650,5 +650,29 @@
   {
     "method": "GET",
     "path": "/api/v1/keys"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/start"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/stop"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/stats"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/packages"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/preview-url"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/preview-health"
   }
 ]

@@ -98,6 +98,12 @@ pub struct AgentScope {
     pub run_id: roostbot_core::RunId,
     /// 子代理的父线程；根回合为 `None`。
     pub parent_thread_id: Option<roostbot_core::ThreadId>,
+    /// 这一回合的 turn id。
+    ///
+    /// 由起跑方（`roostbot-api` 的 `spawn_run`）填：工具要按回合归属落库
+    /// （交棒命令的 `command_jobs.turn_id`），而已有构造点（测试、子代理）
+    /// 不想被迫编一个，所以是可选的。
+    pub turn_id: Option<roostbot_core::TurnId>,
 }
 
 impl AgentScope {
@@ -107,7 +113,15 @@ impl AgentScope {
             thread_id,
             run_id,
             parent_thread_id: None,
+            turn_id: None,
         }
+    }
+
+    /// 补上 turn id（链式，不动已有构造点）。
+    #[must_use]
+    pub const fn with_turn_id(mut self, turn_id: roostbot_core::TurnId) -> Self {
+        self.turn_id = Some(turn_id);
+        self
     }
 
     #[must_use]
@@ -130,6 +144,7 @@ mod tests {
             thread_id: ThreadId::now(),
             run_id: run,
             parent_thread_id: Some(thread),
+            turn_id: None,
         };
         assert!(child.is_subagent());
     }

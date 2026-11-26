@@ -13,12 +13,16 @@ workspace = true
 [dependencies]
 roostbot-agent = { workspace = true }
 roostbot-core = { workspace = true }
+# `run_command` 只认 ExecServer（机器内怎么执行），不认 provider（机器从哪来）。
+roostbot-exec = { workspace = true }
 roostbot-policy = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
 thiserror = { workspace = true }
-
-[dev-dependencies]
+tracing = { workspace = true }
+# 交棒：命令进独立任务 + 等待上限（time::timeout）。
 tokio = { workspace = true }
+# command_jobs.id = UUIDv7（按时间有序，索引友好，同 roostbot-core 的 id）。
+uuid = { workspace = true }

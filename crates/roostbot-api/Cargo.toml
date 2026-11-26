@@ -18,9 +18,12 @@ roostbot-store = { workspace = true }
 roostbot-wire = { workspace = true }
 roostbot-db = { workspace = true }
 roostbot-providers = { workspace = true }
-# 文件接口复用 LocalFs（路径校验与写策略只有一套实现）。
+# 文件接口复用 LocalFs（路径校验与写策略只有一套实现）；run_command 的接线在工具层。
 roostbot-tools = { workspace = true }
 roostbot-policy = { workspace = true }
+# 控制面只认 SandboxProvider，工具层只认 ExecServer（见 docs/design/sandbox-providers.md）。
+roostbot-exec = { workspace = true }
+roostbot-sandbox = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }

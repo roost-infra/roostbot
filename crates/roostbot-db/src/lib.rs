@@ -19,6 +19,7 @@ pub use repo::automations::{
     NewAutomationRow, NewExecutionRow, NextRunUpdate,
 };
 pub use repo::bots::{BotRepo, BotRow};
+pub use repo::command_jobs::{CommandJobRepo, CommandJobRow, NewCommandJobRow};
 pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};

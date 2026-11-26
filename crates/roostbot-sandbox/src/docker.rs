@@ -12,8 +12,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use roostbot_exec::{
-    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
-    SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
+    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, PreviewProvider, PreviewUrl,
+    SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
+    SandboxState, classify_exec_error,
 };
 use roostbot_policy::SandboxPolicy;
 use serde_json::Value;
@@ -540,6 +541,17 @@ impl SandboxProvider for DockerProvider {
         SandboxProviderKind::Docker
     }
 
+    /// 与 `create` 同一条命名规则：不先起容器也能查状态/停机。
+    fn handle_for(&self, workspace_id: &str) -> SandboxHandle {
+        SandboxHandle::new(container_name(workspace_id), SandboxProviderKind::Docker)
+    }
+
+    fn preview(&self) -> Option<std::sync::Arc<dyn PreviewProvider>> {
+        Some(std::sync::Arc::new(DockerPreview {
+            binary: self.binary.clone(),
+        }))
+    }
+
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
         let name = container_name(&spec.workspace_id);
         let spec = self.effective_spec(spec);
@@ -685,6 +697,83 @@ impl SandboxProvider for DockerProvider {
             binary: self.binary.clone(),
             container: handle.id.clone(),
         }))
+    }
+}
+
+/// docker 的预览能力：**只认已经发布的端口**。
+///
+/// `create_args` 不发布端口（容器只当执行宿主，见 `docs/design/sandbox-providers.md`
+/// §5「不做 preview 端口代理」），所以默认情况下这里返回 `Ok(None)` →
+/// HTTP 501 `preview_unsupported`。**不伪造 URL**：端口没映射到宿主时
+/// `http://127.0.0.1:<port>` 连的是宿主的别的进程。
+#[derive(Debug, Clone)]
+pub struct DockerPreview {
+    binary: String,
+}
+
+/// 从 `docker inspect` 的输出里找 `port` 在宿主上映射到哪个端口。
+///
+/// 两种写法都认：`NetworkSettings.Ports["8080/tcp"][{HostPort}]`（运行中）
+/// 与 `HostConfig.PortBindings["8080/tcp"][{HostPort}]`（配置）。
+#[must_use]
+pub fn published_host_port(info: &Value, port: u16) -> Option<u16> {
+    // 不能用 JSON Pointer：键是 `3000/tcp`，`/` 在 pointer 里是分隔符。
+    let key = format!("{port}/tcp");
+    let bindings = [
+        info.get("NetworkSettings")
+            .and_then(|value| value.get("Ports"))
+            .and_then(|value| value.get(&key)),
+        info.get("HostConfig")
+            .and_then(|value| value.get("PortBindings"))
+            .and_then(|value| value.get(&key)),
+    ];
+    bindings
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|binding| binding.get("HostPort").and_then(Value::as_str))
+        .find_map(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|host_port| *host_port > 0)
+}
+
+#[async_trait::async_trait]
+impl PreviewProvider for DockerPreview {
+    async fn preview_url(
+        &self,
+        handle: &SandboxHandle,
+        port: u16,
+    ) -> Result<Option<PreviewUrl>, ExecError> {
+        validate_name(&handle.id)?;
+        if port == 0 {
+            return Err(fatal("端口必须是 1..=65535"));
+        }
+        // 与 provider 的其他动作一致：查询失败按明确错误上抛，不吞成"不支持"——
+        // 否则 daemon 抖动会被前端理解成"这个 provider 没有预览能力"。
+        let output = run_cli(&self.binary, &inspect_args(&handle.id), 30_000).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_not_found(&stderr) {
+                return Ok(None);
+            }
+            return Err(fatal(format!(
+                "docker inspect {} 失败: {}",
+                handle.id,
+                stderr.trim()
+            )));
+        }
+        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        let info = match parsed {
+            Value::Array(items) => items.into_iter().next().unwrap_or(Value::Null),
+            other => other,
+        };
+        Ok(
+            published_host_port(&info, port).map(|host_port| PreviewUrl {
+                url: format!("http://127.0.0.1:{host_port}"),
+                // 本机端口映射没有"过期"概念：容器停了 URL 就失效。
+                expires_at: None,
+            }),
+        )
     }
 }
 
@@ -1158,7 +1247,65 @@ mod tests {
         assert_eq!(result.exit_code, 0);
         assert!(result.stdout.contains("hello"));
 
+        // 批次 10 的验收形状：`run_command` 实际发的就是 `/bin/bash -lc <shell 串>`。
+        let result = server
+            .exec(ExecRequest {
+                command: vec![
+                    "/bin/bash".to_owned(),
+                    "-lc".to_owned(),
+                    "echo hi".to_owned(),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                timeout_ms: 30_000,
+                policy: SandboxPolicy::DangerFullAccess,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 0, "stderr = {}", result.stderr);
+        assert_eq!(result.stdout.trim(), "hi");
+
         provider.remove(&handle).await.unwrap();
         assert_eq!(provider.state(&handle).await.unwrap(), SandboxState::Gone);
+    }
+
+    /// `handle_for` 必须与 `create` 用同一个名字，否则"不先起容器也能停机/查状态"
+    /// 会指向另一台机器（或一台都不存在）。
+    #[test]
+    fn handle_for_matches_the_created_container_name() {
+        let provider = DockerProvider::new("debian:bookworm-slim");
+        let workspace_id = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        assert_eq!(
+            provider.handle_for(workspace_id).id,
+            container_name(workspace_id)
+        );
+        assert_eq!(
+            provider.handle_for(workspace_id).provider,
+            SandboxProviderKind::Docker
+        );
+    }
+
+    /// 预览只认**已发布**的端口；两种 inspect 形状都认，没有就是 `None`。
+    #[test]
+    fn published_host_port_reads_both_inspect_shapes() {
+        let network = serde_json::json!({
+            "NetworkSettings": { "Ports": { "3000/tcp": [ { "HostIp": "127.0.0.1", "HostPort": "49153" } ] } }
+        });
+        assert_eq!(published_host_port(&network, 3000), Some(49153));
+
+        let host_config = serde_json::json!({
+            "HostConfig": { "PortBindings": { "8080/tcp": [ { "HostPort": "8080" } ] } }
+        });
+        assert_eq!(published_host_port(&host_config, 8080), Some(8080));
+
+        // 端口没发布 / 是别的端口 / HostPort 是空串或 0：一律 None（不伪造 URL）。
+        let empty = serde_json::json!({ "NetworkSettings": { "Ports": {} } });
+        assert_eq!(published_host_port(&empty, 3000), None);
+        assert_eq!(published_host_port(&host_config, 3001), None);
+        let zero = serde_json::json!({
+            "HostConfig": { "PortBindings": { "3000/tcp": [ { "HostPort": "0" } ] } }
+        });
+        assert_eq!(published_host_port(&zero, 3000), None);
+        assert_eq!(published_host_port(&serde_json::json!({}), 3000), None);
     }
 }

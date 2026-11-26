@@ -571,6 +571,20 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
             .collect::<Vec<_>>()
             .join("; "),
         ItemKind::Error { message } => message.clone(),
+        // 交棒命令的回写：房间消息是"状态"类，只回显一行摘要。
+        ItemKind::CommandOutput {
+            status,
+            stdout_tail,
+            still_running,
+            ..
+        } => {
+            let tail = stdout_tail.lines().last().unwrap_or_default();
+            if *still_running {
+                format!("命令仍在运行（{status}）")
+            } else {
+                format!("命令 {status}: {tail}")
+            }
+        }
     };
     json!({
         "seq": item.seq,

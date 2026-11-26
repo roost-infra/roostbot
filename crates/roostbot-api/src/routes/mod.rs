@@ -28,6 +28,7 @@ pub mod news;
 pub mod providers;
 pub mod public;
 pub mod rooms;
+pub mod sandbox;
 pub mod share_links;
 pub mod skills;
 pub mod subagents;
@@ -112,6 +113,8 @@ pub fn modules() -> Vec<Module> {
         providers::module(),
         subagents::module(),
         keys::module(),
+        // 批次 10：沙箱控制面（start / stop / stats / packages / preview）。
+        sandbox::module(),
     ]
 }
 

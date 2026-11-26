@@ -7,7 +7,8 @@
 //! - `noop`：契约示例；
 //! - [`APPROVAL_SWEEP_JOB`]：审批超时清扫（契约 `approvals.md` §5）；
 //! - [`AUTOMATION_SWEEP_JOB`]：认领到期的自动化（数据库 `next_run_at` + SKIP LOCKED）；
-//! - [`AUTOMATION_FIRE_JOB`]：消费一次自动化触发，调 API 层的 `start_turn` 起回合。
+//! - [`AUTOMATION_FIRE_JOB`]：消费一次自动化触发，调 API 层的 `start_turn` 起回合；
+//! - [`COMMAND_JOB_WATCH_JOB`]：交棒命令的回写（批次 10，每 5 秒一轮）。
 //!
 //! 两类清扫都**故意不用进程内定时器**：API/worker 一重启定时器就丢，多副本还会重复。
 //! 这里把"下一次"写回 `jobs` 表，数据库是唯一调度器；清扫本身用 SQL 条件做幂等，
@@ -39,6 +40,12 @@ const AUTOMATION_SWEEP_BATCH: usize = 50;
 /// 消费一条 `automation_fire`（实际起回合的能力在 `roostbot_api`）。
 const AUTOMATION_FIRE_JOB: &str = roostbot_db::AUTOMATION_FIRE_JOB;
 
+/// 批次 10：交棒命令的回写。`run_command` 超过等待上限时把命令交给 `command_jobs`，
+/// 这里每 5 秒把已结束的行回写成 thread 的一个 `command_output` item。
+const COMMAND_JOB_WATCH_JOB: &str = "command_job_watch";
+/// 5 秒：与自动化清扫同一个粒度；回写晚 5 秒对用户没有感知。
+const COMMAND_JOB_WATCH_INTERVAL: TimeDelta = TimeDelta::seconds(5);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
@@ -52,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
 
     seed_approval_sweep(&pool).await?;
     seed_automation_sweep(&pool).await?;
+    seed_command_job_watch(&pool).await?;
 
     // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
@@ -88,6 +96,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     pool.close().await;
+    Ok(())
+}
+
+/// 启动时播种一次交棒命令的回写任务（幂等）。
+async fn seed_command_job_watch(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted = roostbot_db::JobRepo::ensure_scheduled(
+        pool,
+        COMMAND_JOB_WATCH_JOB,
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .context("播种命令回写任务失败")?;
+    if inserted {
+        tracing::info!(kind = COMMAND_JOB_WATCH_JOB, "已播种交棒命令回写任务");
+    }
     Ok(())
 }
 
@@ -148,6 +172,7 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         APPROVAL_SWEEP_JOB => run_approval_sweep(pool).await,
         AUTOMATION_SWEEP_JOB => run_automation_sweep(state, pool).await,
         AUTOMATION_FIRE_JOB => run_automation_fire(state, &job.payload).await,
+        COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
         other => Err(format!("未注册的任务类型: {other}")),
     };
 
@@ -236,6 +261,49 @@ async fn run_automation_fire(state: &AppState, payload: &serde_json::Value) -> R
         ?outcome,
         "自动化触发处理完毕"
     );
+    Ok(())
+}
+
+/// 回写一轮交棒命令的输出，并把下一次回写排进 `jobs` 表（5 秒后）。
+///
+/// 失败时**不**自排：`JobRepo::fail` 会按退避重排当前任务，否则一次数据库抖动
+/// 会同时留下"重试的旧任务"和"新排的任务"两条链（与审批清扫同一套约定）。
+async fn run_command_job_watch(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    let Some(jobs) = state.command_jobs.as_ref() else {
+        // worker 一定有数据库，理论上到不了这里；真到了也要让链条继续走。
+        tracing::warn!("没有 command_jobs 账本（数据库缺失？），跳过本轮回写");
+        roostbot_db::JobRepo::enqueue(
+            pool,
+            COMMAND_JOB_WATCH_JOB,
+            &serde_json::json!({}),
+            Some(Utc::now() + COMMAND_JOB_WATCH_INTERVAL),
+        )
+        .await
+        .map_err(|err| format!("自排下一次命令回写失败: {err}"))?;
+        return Ok(());
+    };
+
+    let summary =
+        roostbot_api::command_jobs::watch_once(jobs.as_ref(), state.stores.thread.as_ref())
+            .await
+            .map_err(|err| format!("回写交棒命令失败: {err}"))?;
+    if summary.finished > 0 || summary.still_running > 0 {
+        tracing::info!(
+            finished = summary.finished,
+            still_running = summary.still_running,
+            skipped = summary.skipped,
+            "交棒命令回写"
+        );
+    }
+
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        COMMAND_JOB_WATCH_JOB,
+        &serde_json::json!({}),
+        Some(Utc::now() + COMMAND_JOB_WATCH_INTERVAL),
+    )
+    .await
+    .map_err(|err| format!("自排下一次命令回写失败: {err}"))?;
     Ok(())
 }
 

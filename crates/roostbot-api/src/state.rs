@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
+use roostbot_exec::ExecServer;
+use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, MarketStore,
     McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
@@ -15,6 +17,7 @@ use roostbot_store::{
     PgThreadStore, PgUserStore, PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore,
     UserStore, WorkspaceStore,
 };
+use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
 
 use crate::admission::Admission;
@@ -126,6 +129,22 @@ pub struct AppState {
     ///
     /// v1 的限制：`ThreadStore` 还没有写 `settings` 的接口，所以这里在进程内记录一份
     /// （内存存储同时也会把 `settings.model` 写进线程；Postgres 目前只读不写）。
+    /// 沙箱 provider（控制面：开/停/查/预览）。
+    ///
+    /// `None` = 这个部署**没有配置执行面**（`ROOSTBOT_SANDBOX_PROVIDER` 空白）：
+    /// 6 条 `sandbox/*` 接口返回 503，`run_command` 不注册。
+    pub sandbox: Option<Arc<dyn SandboxProvider>>,
+    /// 进程级执行器（显式注入 / local 单机）。
+    ///
+    /// docker / daytona 的回合在 `spawn_run` 里按**线程所属工作区**解析
+    /// `provider.exec_server(handle)`：`ExecRequest` 里没有 workspace 字段，
+    /// 一个全局执行器无法在多工作区之间路由。
+    pub exec: Option<Arc<dyn ExecServer>>,
+    /// 交棒命令账本（`command_jobs`）。
+    ///
+    /// **故意不进 [`Stores`]**：它是任务账本（批次 11 会和 computers 一起收口），
+    /// 不是领域存储；有数据库才有，没有数据库时交棒降级为"超时失败"。
+    pub command_jobs: Option<Arc<dyn CommandJobStore>>,
     /// 构造失败的模型：下一次 `GET /v1/models` 标 `available: false`。
     failed_models: Arc<Mutex<HashSet<String>>>,
 }
@@ -149,6 +168,20 @@ pub struct AppStateBuilder {
     artifact_source: Option<Arc<dyn ArtifactSource>>,
     artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
     secrets: Option<Arc<dyn SecretBox>>,
+    /// 三态：`FromEnv`（默认）/ 显式关闭 / 显式注入。
+    sandbox: SandboxChoice,
+    exec: Option<Arc<dyn ExecServer>>,
+    command_jobs: Option<Arc<dyn CommandJobStore>>,
+}
+
+/// 沙箱 provider 的来源。
+///
+/// 三态的原因：`Option` 的 `None` 同时表示"没设置"与"显式关闭"，而这两件事
+/// 在测试里必须能区分（一个要用环境变量，一个要断言 503）。
+enum SandboxChoice {
+    FromEnv,
+    Disabled,
+    Provider(Arc<dyn SandboxProvider>),
 }
 
 impl AppStateBuilder {
@@ -254,6 +287,34 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入沙箱 provider（测试/自托管：不读环境变量）。
+    #[must_use]
+    pub fn with_sandbox(mut self, provider: Arc<dyn SandboxProvider>) -> Self {
+        self.sandbox = SandboxChoice::Provider(provider);
+        self
+    }
+
+    /// 显式关闭执行面：6 条 `sandbox/*` 接口返回 503，`run_command` 不注册。
+    #[must_use]
+    pub fn without_sandbox(mut self) -> Self {
+        self.sandbox = SandboxChoice::Disabled;
+        self
+    }
+
+    /// 显式注入执行器（测试的假 `ExecServer`，或 local 单机部署）。
+    #[must_use]
+    pub fn with_exec(mut self, exec: Arc<dyn ExecServer>) -> Self {
+        self.exec = Some(exec);
+        self
+    }
+
+    /// 显式注入交棒账本（测试用内存实现；生产由 `db` 自动构造）。
+    #[must_use]
+    pub fn with_command_jobs(mut self, jobs: Arc<dyn CommandJobStore>) -> Self {
+        self.command_jobs = Some(jobs);
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> AppState {
         let mut stores = Stores::from_settings(&self.settings, self.db.as_ref());
@@ -285,6 +346,19 @@ impl AppStateBuilder {
             stores.skills = store;
         }
 
+        let sandbox = match self.sandbox {
+            SandboxChoice::Provider(provider) => Some(provider),
+            SandboxChoice::Disabled => None,
+            SandboxChoice::FromEnv => crate::sandbox::provider_from_env(),
+        };
+        // 交棒账本只在有数据库时存在（内存模式没有"另一个进程"来收命令）。
+        let command_jobs = self.command_jobs.or_else(|| {
+            self.db.as_ref().map(|pool| {
+                Arc::new(crate::command_jobs::PgCommandJobStore::new(pool.clone()))
+                    as Arc<dyn CommandJobStore>
+            })
+        });
+
         AppState {
             settings: Arc::new(self.settings),
             db: self.db,
@@ -302,6 +376,9 @@ impl AppStateBuilder {
             artifact_blobs: self
                 .artifact_blobs
                 .unwrap_or_else(|| Arc::new(DirArtifactBlobs::from_env())),
+            sandbox,
+            exec: self.exec,
+            command_jobs,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -397,6 +474,9 @@ impl AppState {
             artifact_source: None,
             artifact_blobs: None,
             secrets: None,
+            sandbox: SandboxChoice::FromEnv,
+            exec: None,
+            command_jobs: None,
         }
     }
 
@@ -473,6 +553,8 @@ impl std::fmt::Debug for AppState {
             .field("max_inflight", &self.admission.limit())
             .field("active_runs", &self.runs.len())
             .field("models", &self.catalog.is_empty())
+            .field("sandbox", &self.sandbox.as_ref().map(|p| p.kind()))
+            .field("command_jobs", &self.command_jobs.is_some())
             .finish_non_exhaustive()
     }
 }

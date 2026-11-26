@@ -28,8 +28,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub use roostbot_exec::{
-    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
-    SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
+    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, PreviewProvider, PreviewUrl,
+    SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
+    SandboxState, classify_exec_error,
 };
 
 /// 默认镜像。真部署要换成带 runner 的工作区镜像（见 `docs/design/sandbox-providers.md`）。

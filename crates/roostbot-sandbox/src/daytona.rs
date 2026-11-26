@@ -539,6 +539,21 @@ impl SandboxProvider for DaytonaProvider {
         SandboxProviderKind::Daytona
     }
 
+    /// 与 `create` 同一套命名（`roostbot-ws-<12>`），不先查也能停机/查状态。
+    fn handle_for(&self, workspace_id: &str) -> SandboxHandle {
+        SandboxHandle::new(sandbox_name(workspace_id), SandboxProviderKind::Daytona)
+    }
+
+    /// 预览：**不实现**（显式 `None`）。
+    ///
+    /// Daytona 的预览地址在 Python SDK 的 `get_preview_url` 里，属于本仓库
+    /// `docs/design/sandbox-providers.md` §5 明确不迁的能力（没有 Rust 端点抄写目标、
+    /// 也没有前端 iframe 契约）。返回 `None` → HTTP 501 `preview_unsupported`，
+    /// 而不是拼一个 `https://<port>-<id>.proxy.daytona.work` 猜出来的地址。
+    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_exec::PreviewProvider>> {
+        None
+    }
+
     /// 幂等：同名沙箱已存在就复用/唤醒，不再开第二台（与 docker 的固定容器名一致）。
     ///
     /// 这也是 `stop` 的"可恢复"落地的地方：`stop` 之后同一个 workspace 再 `create`，

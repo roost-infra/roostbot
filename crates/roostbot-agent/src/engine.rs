@@ -314,6 +314,7 @@ impl Engine {
                     thread_id: ctx.scope.thread_id,
                     run_id: ctx.scope.run_id,
                     call_id: call.id.clone(),
+                    turn_id: ctx.scope.turn_id,
                 };
                 let name = call.name.clone();
                 let args = call.args.clone();
