@@ -163,6 +163,7 @@ impl Model for RecordingModel {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 3,
+                ..Usage::default()
             },
             ..ModelResponse::default()
         })

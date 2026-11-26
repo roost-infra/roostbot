@@ -155,8 +155,10 @@ impl Middleware for UsageBudget {
     }
 
     async fn after_model(&self, _ctx: &mut TurnCtx<'_>, response: &mut ModelResponse) -> Flow {
-        let spent =
-            u64::from(response.usage.input_tokens) + u64::from(response.usage.output_tokens);
+        let spent = response
+            .usage
+            .input_tokens
+            .saturating_add(response.usage.output_tokens);
         let total = self.used.fetch_add(spent, Ordering::SeqCst) + spent;
         if total > self.max_tokens {
             Flow::Stop {

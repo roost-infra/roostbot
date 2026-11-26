@@ -1,0 +1,24 @@
+[package]
+name = "roostbot-providers"
+description = "真实模型适配：OpenAI 兼容（DeepSeek / OpenRouter / xAI / Groq / Ollama / vLLM）+ fixture 回放。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-agent = { workspace = true }
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+async-openai = { version = "0.43", default-features = false, features = ["rustls", "chat-completion", "byot"] }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

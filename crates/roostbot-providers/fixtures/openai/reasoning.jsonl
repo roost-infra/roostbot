@@ -1,0 +1,5 @@
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"先想"}}]}
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"一下"}}]}
+data: {"choices":[{"index":0,"delta":{"content":"答案"}}]}
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+data: [DONE]

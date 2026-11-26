@@ -5,6 +5,7 @@ members = [
     "crates/roostbot-protocol",
     "crates/roostbot-db",
     "crates/roostbot-agent",
+    "crates/roostbot-providers",
     "crates/roostbot-tools",
     "crates/roostbot-wire",
     "crates/roostbot-client",
@@ -34,6 +35,7 @@ roostbot-core = { path = "crates/roostbot-core" }
 roostbot-protocol = { path = "crates/roostbot-protocol" }
 roostbot-db = { path = "crates/roostbot-db" }
 roostbot-agent = { path = "crates/roostbot-agent" }
+roostbot-providers = { path = "crates/roostbot-providers" }
 roostbot-tools = { path = "crates/roostbot-tools" }
 roostbot-wire = { path = "crates/roostbot-wire" }
 roostbot-client = { path = "crates/roostbot-client" }
@@ -76,6 +78,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 http-body-util = "0.1"
 tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls", "stream", "json",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

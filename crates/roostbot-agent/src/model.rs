@@ -10,24 +10,11 @@ use thiserror::Error;
 use crate::message::{Message, ToolCall};
 use crate::tool::ToolSpec;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-}
-
-impl Usage {
-    /// 累加（饱和）：一次回合可能多轮，token 会叠加。
-    pub fn add(&mut self, other: Self) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-    }
-
-    #[must_use]
-    pub const fn total(&self) -> u32 {
-        self.input_tokens.saturating_add(self.output_tokens)
-    }
-}
+/// 用量口径只有一份，定义在 `roostbot-core`（含 cache 与 estimated）。
+///
+/// 这里 `pub use` 是为了保持 `roostbot_agent::model::Usage` 路径不变；
+/// agent 层不要再定义平行的用量类型（两份类型会让计费口径分叉）。
+pub use roostbot_core::Usage;
 
 #[derive(Debug, Clone)]
 pub struct ModelRequest {

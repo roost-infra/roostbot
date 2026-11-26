@@ -1,0 +1,23 @@
+{
+  "id": "chatcmpl-1",
+  "object": "chat.completion",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "完整响应",
+        "reasoning_content": "思考"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 50,
+    "completion_tokens": 7,
+    "total_tokens": 57,
+    "prompt_tokens_details": {
+      "cached_tokens": 16
+    }
+  }
+}

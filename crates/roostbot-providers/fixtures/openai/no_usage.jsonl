@@ -1,0 +1,3 @@
+data: {"choices":[{"index":0,"delta":{"content":"没有 usage"}}]}
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+data: [DONE]

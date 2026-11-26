@@ -716,6 +716,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 5,
+                ..Usage::default()
             },
             ..ModelResponse::default()
         }
@@ -731,6 +732,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 3,
                 output_tokens: 1,
+                ..Usage::default()
             },
             ..ModelResponse::default()
         }
@@ -751,6 +753,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 3,
                 output_tokens: 1,
+                ..Usage::default()
             },
             ..ModelResponse::default()
         }

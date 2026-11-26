@@ -23,8 +23,9 @@ impl Model for EchoModel {
         Ok(ModelResponse {
             text: Some(format!("收到：{prompt}")),
             usage: Usage {
-                input_tokens: u32::try_from(prompt.chars().count()).unwrap_or(u32::MAX),
+                input_tokens: u64::try_from(prompt.chars().count()).unwrap_or(u64::MAX),
                 output_tokens: 8,
+                ..Usage::default()
             },
             ..ModelResponse::default()
         })

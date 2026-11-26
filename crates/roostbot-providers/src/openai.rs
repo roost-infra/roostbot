@@ -1,0 +1,722 @@
+//! OpenAI 兼容适配器（DeepSeek / OpenRouter / xAI / Groq / Ollama / vLLM）。
+//!
+//! **传输、鉴权、SSE 解析、重试全部交给 `async-openai`**；我们只做两件事：
+//!
+//! 1. 把 `ModelRequest` 映射成 chat-completions 请求体；
+//! 2. 把 chunk / response 映射回 `ModelResponse`。
+//!
+//! 为什么用 `byot`（bring your own types）而不是 SDK 的默认类型：
+//! DeepSeek 的 `reasoning_content` 不在 OpenAI schema 里，SDK 的类型会把它丢掉。
+//! `byot` 让我们用自己的 DTO 复用 SDK 的 HTTP/SSE 管线——仍然不写一行传输代码。
+
+use async_openai::Client;
+use async_openai::config::OpenAIConfig;
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use roostbot_agent::message::{Message, Role};
+use roostbot_agent::model::{
+    Model, ModelError, ModelRequest, ModelResponse, PieceSink, StreamPiece, Usage,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// 连接配置。`Debug` 会把 api_key 打码——它绝不能出现在日志里。
+#[derive(Clone)]
+pub struct OpenAiCompatConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// 额外 HTTP 头：OpenRouter 的 `HTTP-Referer` / `X-Title`、代理鉴权等。
+    pub extra_headers: Vec<(String, String)>,
+    /// 透传给 provider 的额外顶层字段（`reasoning_effort`、`parallel_tool_calls`…）。
+    pub extra: Value,
+}
+
+impl OpenAiCompatConfig {
+    #[must_use]
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            extra_headers: Vec::new(),
+            extra: Value::Null,
+        }
+    }
+
+    #[must_use]
+    pub fn with_extra_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn with_extra(mut self, extra: Value) -> Self {
+        self.extra = extra;
+        self
+    }
+}
+
+impl std::fmt::Debug for OpenAiCompatConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &redact(&self.api_key))
+            .field("model", &self.model)
+            .field(
+                "extra_headers",
+                &self
+                    .extra_headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn redact(secret: &str) -> String {
+    if secret.is_empty() {
+        "<未设置>".to_owned()
+    } else {
+        format!("<已设置 {} 字符>", secret.chars().count())
+    }
+}
+
+/// 构造 SDK 的 client config：请求头在**构造期**校验，坏配置不会拖到第一次请求才炸。
+fn build_sdk_config(config: &OpenAiCompatConfig) -> Result<OpenAIConfig, ModelError> {
+    let mut sdk = OpenAIConfig::new()
+        .with_api_base(config.base_url.trim_end_matches('/'))
+        .with_api_key(&config.api_key);
+    for (name, value) in &config.extra_headers {
+        let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|err| ModelError::Config(format!("非法请求头名 {name}: {err}")))?;
+        sdk = sdk
+            .with_header(header, value.clone())
+            .map_err(|err| ModelError::Config(format!("非法请求头 {name}: {err}")))?;
+    }
+    Ok(sdk)
+}
+
+pub struct OpenAiCompatModel {
+    client: Client<OpenAIConfig>,
+    model: String,
+    extra: Value,
+}
+
+impl std::fmt::Debug for OpenAiCompatModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatModel")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenAiCompatModel {
+    pub fn new(config: &OpenAiCompatConfig) -> Result<Self, ModelError> {
+        if config.model.trim().is_empty() {
+            return Err(ModelError::Config("model 不能为空".to_owned()));
+        }
+        Ok(Self {
+            client: Client::with_config(build_sdk_config(config)?),
+            model: config.model.clone(),
+            extra: config.extra.clone(),
+        })
+    }
+
+    fn body(&self, request: &ModelRequest, stream: bool) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "messages": request.messages.iter().map(to_sdk_message).collect::<Vec<_>>(),
+            "stream": stream,
+        });
+
+        if !request.tools.is_empty() {
+            body["tools"] = Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .map(|spec| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": spec.name,
+                                "description": spec.description,
+                                "parameters": spec.parameters,
+                            }
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(system) = &request.system {
+            // OpenAI 兼容层用一条 system 消息表达；它是列表第一项。
+            if let Some(items) = body["messages"].as_array_mut() {
+                items.insert(0, json!({"role": "system", "content": system}));
+            }
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(max_tokens) = request.max_output_tokens {
+            body["max_completion_tokens"] = json!(max_tokens);
+        }
+        if stream {
+            // 不声明这个，多数 provider 不会在流末尾给 usage。
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        if let Value::Object(extra) = &self.extra {
+            for (key, value) in extra {
+                body[key] = value.clone();
+            }
+        }
+        body
+    }
+}
+
+fn to_sdk_message(message: &Message) -> Value {
+    match message.role {
+        Role::System => json!({"role": "system", "content": message.content}),
+        Role::User => json!({"role": "user", "content": message.content}),
+        Role::Tool => json!({
+            "role": "tool",
+            "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+            "content": message.content,
+        }),
+        Role::Assistant => {
+            let mut value = json!({"role": "assistant", "content": message.content});
+            if !message.tool_calls.is_empty() {
+                value["tool_calls"] = Value::Array(
+                    message
+                        .tool_calls
+                        .iter()
+                        .map(|call| {
+                            json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": call.args.to_string(),
+                                }
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            value
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 响应 DTO（故意宽松：provider 之间有差异，未知字段忽略而不是报错）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ChatResponse {
+    #[serde(default)]
+    choices: Vec<Choice>,
+    usage: Option<UsageDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Choice {
+    message: Option<ResponseMessage>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponseMessage {
+    content: Option<String>,
+    /// DeepSeek 扩展字段；非流式响应里也有。
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ResponseToolCall>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponseToolCall {
+    id: Option<String>,
+    function: Option<FunctionCall>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FunctionCall {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ChatChunk {
+    #[serde(default)]
+    choices: Vec<ChunkChoice>,
+    usage: Option<UsageDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChunkChoice {
+    #[serde(default)]
+    delta: Delta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Delta {
+    content: Option<String>,
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCallDelta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ToolCallDelta {
+    #[serde(default)]
+    index: u32,
+    id: Option<String>,
+    function: Option<FunctionCall>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UsageDto {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    prompt_tokens_details: Option<PromptDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PromptDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+}
+
+fn usage_from(dto: Option<&UsageDto>) -> Usage {
+    dto.map_or_else(
+        || Usage {
+            estimated: true,
+            ..Usage::default()
+        },
+        |usage| Usage {
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+            cache_read_tokens: usage
+                .prompt_tokens_details
+                .as_ref()
+                .map_or(0, |details| details.cached_tokens),
+            cache_write_tokens: 0,
+            estimated: false,
+        },
+    )
+}
+
+/// 流式拼装：文本、reasoning、按 index 累积的工具调用、usage、finish_reason。
+#[derive(Debug, Default)]
+pub(crate) struct Accumulator {
+    text: String,
+    reasoning: String,
+    tool_calls: std::collections::BTreeMap<u32, ToolCallBuilder>,
+    usage: Option<Usage>,
+    finish_reason: Option<String>,
+    saw_any: bool,
+}
+
+#[derive(Debug, Default)]
+struct ToolCallBuilder {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+impl Accumulator {
+    pub(crate) fn push(&mut self, chunk: &ChatChunk) -> Vec<StreamPiece> {
+        let mut pieces = Vec::new();
+        if let Some(usage) = chunk.usage.as_ref() {
+            self.usage = Some(usage_from(Some(usage)));
+        }
+        let Some(choice) = chunk.choices.first() else {
+            return pieces;
+        };
+        if let Some(reason) = &choice.finish_reason {
+            self.finish_reason = Some(reason.clone());
+        }
+        if let Some(text) = &choice.delta.content
+            && !text.is_empty()
+        {
+            self.saw_any = true;
+            self.text.push_str(text);
+            pieces.push(StreamPiece::Text(text.clone()));
+        }
+        if let Some(reasoning) = &choice.delta.reasoning_content
+            && !reasoning.is_empty()
+        {
+            self.saw_any = true;
+            self.reasoning.push_str(reasoning);
+            pieces.push(StreamPiece::Reasoning(reasoning.clone()));
+        }
+        for delta in &choice.delta.tool_calls {
+            self.saw_any = true;
+            let entry = self.tool_calls.entry(delta.index).or_default();
+            if let Some(id) = &delta.id {
+                entry.id = Some(id.clone());
+            }
+            if let Some(function) = &delta.function {
+                if let Some(name) = &function.name {
+                    entry.name.push_str(name);
+                }
+                if let Some(arguments) = &function.arguments {
+                    entry.arguments.push_str(arguments);
+                }
+            }
+        }
+        pieces
+    }
+
+    pub(crate) fn finish(self) -> ModelResponse {
+        let tool_calls = self
+            .tool_calls
+            .into_iter()
+            .map(|(index, builder)| roostbot_agent::message::ToolCall {
+                id: builder.id.unwrap_or_else(|| format!("call_{index}")),
+                name: builder.name,
+                args: serde_json::from_str(&builder.arguments).unwrap_or(Value::Null),
+            })
+            .collect();
+        ModelResponse {
+            text: (!self.text.is_empty()).then_some(self.text),
+            reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+            tool_calls,
+            usage: self.usage.unwrap_or(Usage {
+                estimated: true,
+                ..Usage::default()
+            }),
+            finish_reason: self.finish_reason,
+        }
+    }
+}
+
+#[async_trait]
+impl Model for OpenAiCompatModel {
+    async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+        let body = self.body(request, false);
+        let response: ChatResponse = self
+            .client
+            .chat()
+            .create_byot(body)
+            .await
+            .map_err(map_openai_error)?;
+        let choice = response.choices.into_iter().next().unwrap_or_default();
+        let message = choice.message.unwrap_or_default();
+        Ok(ModelResponse {
+            text: message.content,
+            reasoning: message.reasoning_content,
+            tool_calls: message
+                .tool_calls
+                .into_iter()
+                .map(|call| roostbot_agent::message::ToolCall {
+                    id: call.id.unwrap_or_else(|| "call_0".to_owned()),
+                    name: call
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.name.clone())
+                        .unwrap_or_default(),
+                    args: call
+                        .function
+                        .and_then(|f| f.arguments)
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or(Value::Null),
+                })
+                .collect(),
+            usage: usage_from(response.usage.as_ref()),
+            finish_reason: choice.finish_reason,
+        })
+    }
+
+    async fn stream(
+        &self,
+        request: &ModelRequest,
+        sink: PieceSink<'_>,
+    ) -> Result<ModelResponse, ModelError> {
+        let body = self.body(request, true);
+        let mut stream = self
+            .client
+            .chat()
+            .create_stream_byot::<Value, ChatChunk>(body)
+            .await
+            .map_err(map_openai_error)?;
+
+        let mut acc = Accumulator::default();
+        while let Some(item) = stream.next().await {
+            let chunk = item.map_err(map_openai_error)?;
+            for piece in acc.push(&chunk) {
+                sink(piece);
+            }
+        }
+        Ok(acc.finish())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 错误映射
+// ---------------------------------------------------------------------------
+
+const CONTEXT_MARKERS: &[&str] = &[
+    "context_length_exceeded",
+    "maximum context",
+    "context window",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+];
+
+const FILTER_MARKERS: &[&str] = &[
+    "content_filter",
+    "content policy",
+    "content_policy_violation",
+    "content management policy",
+];
+
+fn has_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn classify(status: u16, body: &str) -> ModelError {
+    let lower = body.to_ascii_lowercase();
+    if has_any(&lower, CONTEXT_MARKERS) {
+        return ModelError::ContextOverflow(format!("{status}: {body}"));
+    }
+    if has_any(&lower, FILTER_MARKERS) {
+        return ModelError::Refused(format!("{status}: {body}"));
+    }
+    if status == 429 || status >= 500 {
+        return ModelError::Upstream(format!("{status}: {body}"));
+    }
+    ModelError::Config(format!("{status}: {body}"))
+}
+
+pub(crate) fn map_openai_error(error: async_openai::error::OpenAIError) -> ModelError {
+    use async_openai::error::OpenAIError;
+    match error {
+        OpenAIError::ApiError(response) => classify(
+            response.status_code.as_u16(),
+            &response.api_error.to_string(),
+        ),
+        OpenAIError::Reqwest(err) => ModelError::Upstream(format!("网络错误: {err}")),
+        OpenAIError::StreamError(err) => ModelError::Upstream(format!("流中断: {err}")),
+        OpenAIError::InvalidArgument(message) => ModelError::Config(message),
+        other => ModelError::Config(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roostbot_agent::message::ToolCall;
+    use roostbot_agent::tool::ToolSpec;
+
+    fn config() -> OpenAiCompatConfig {
+        OpenAiCompatConfig::new(
+            "https://api.deepseek.com/v1",
+            "sk-secret-value",
+            "deepseek-chat",
+        )
+    }
+
+    fn model() -> OpenAiCompatModel {
+        OpenAiCompatModel::new(&config()).expect("构造模型")
+    }
+
+    fn chunk(json: &str) -> ChatChunk {
+        serde_json::from_str(json).expect("chunk 应可解析")
+    }
+
+    #[test]
+    fn debug_never_leaks_the_api_key() {
+        let printed = format!("{:?}", config());
+        assert!(
+            !printed.contains("sk-secret-value"),
+            "api_key 泄漏: {printed}"
+        );
+        assert!(printed.contains("已设置"), "应说明已设置但不打印内容");
+        assert!(!format!("{:?}", model()).contains("sk-secret-value"));
+    }
+
+    #[test]
+    fn extra_headers_reach_the_sdk_and_stay_out_of_debug() {
+        use async_openai::config::Config as _;
+
+        let headers_config = config()
+            .with_extra_header("HTTP-Referer", "https://roostbot.example")
+            .with_extra_header("X-Title", "roostbot");
+        let sdk = build_sdk_config(&headers_config).expect("合法请求头应通过校验");
+        let headers = sdk.headers();
+        assert_eq!(
+            headers
+                .get("HTTP-Referer")
+                .and_then(|value| value.to_str().ok()),
+            Some("https://roostbot.example")
+        );
+        assert_eq!(
+            headers.get("X-Title").and_then(|value| value.to_str().ok()),
+            Some("roostbot")
+        );
+        assert_eq!(
+            headers
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer sk-secret-value"),
+            "api_key 必须真的进了 Authorization 头"
+        );
+
+        let printed = format!("{headers_config:?}");
+        assert!(printed.contains("HTTP-Referer"), "头名可以出现");
+        assert!(
+            !printed.contains("https://roostbot.example"),
+            "头值不进 Debug: {printed}"
+        );
+
+        // 非法头名在构造期就失败，不拖到请求时。
+        let bad = config().with_extra_header("bad header", "x");
+        assert!(matches!(build_sdk_config(&bad), Err(ModelError::Config(_))));
+    }
+
+    #[test]
+    fn body_maps_messages_tools_and_extra() {
+        let model =
+            OpenAiCompatModel::new(&config().with_extra(json!({"reasoning_effort": "high"})))
+                .unwrap();
+        let request = ModelRequest {
+            system: Some("你是助理".to_owned()),
+            messages: vec![
+                Message::user("下单"),
+                Message::assistant(
+                    "好的",
+                    vec![ToolCall {
+                        id: "call_1".to_owned(),
+                        name: "place_order".to_owned(),
+                        args: json!({"qty": 1}),
+                    }],
+                ),
+                Message::tool_result("call_1", "ok"),
+            ],
+            tools: vec![ToolSpec {
+                name: "place_order".to_owned(),
+                description: "下单".to_owned(),
+                parameters: json!({"type": "object"}),
+            }],
+            temperature: Some(0.2),
+            max_output_tokens: Some(512),
+        };
+        let body = model.body(&request, true);
+
+        assert_eq!(body["model"], "deepseek-chat");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!((body["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+        assert_eq!(body["max_completion_tokens"], 512);
+        // system 被插到最前面
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["role"], "user");
+        // assistant 的工具调用按 OpenAI 形状序列化参数
+        assert_eq!(
+            body["messages"][2]["tool_calls"][0]["function"]["name"],
+            "place_order"
+        );
+        assert_eq!(
+            body["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            "{\"qty\":1}"
+        );
+        assert_eq!(body["messages"][3]["tool_call_id"], "call_1");
+        assert_eq!(body["tools"][0]["function"]["name"], "place_order");
+        // provider 专属字段透传
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn accumulator_assembles_fragmented_tool_calls() {
+        let mut acc = Accumulator::default();
+        let mut pieces = Vec::new();
+        for raw in [
+            r#"{"choices":[{"delta":{"content":"看一"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"下"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"先确认路径"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            pieces.extend(acc.push(&chunk(raw)));
+        }
+        let response = acc.finish();
+
+        assert_eq!(response.text.as_deref(), Some("看一下"));
+        assert_eq!(response.reasoning.as_deref(), Some("先确认路径"));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "call_a");
+        assert_eq!(response.tool_calls[0].name, "read_file");
+        assert_eq!(response.tool_calls[0].args, json!({"path": "a.rs"}));
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        assert!(pieces.contains(&StreamPiece::Text("看一".to_owned())));
+        assert!(pieces.contains(&StreamPiece::Reasoning("先确认路径".to_owned())));
+    }
+
+    #[test]
+    fn usage_maps_cached_tokens() {
+        let mut acc = Accumulator::default();
+        acc.push(&chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,
+                "prompt_tokens_details":{"cached_tokens":64}}}"#,
+        ));
+        let usage = acc.finish().usage;
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 64);
+        assert!(!usage.estimated, "provider 上报的用量不是估算");
+    }
+
+    #[test]
+    fn missing_usage_is_marked_estimated() {
+        let mut acc = Accumulator::default();
+        acc.push(&chunk(r#"{"choices":[{"delta":{"content":"hi"}}]}"#));
+        let usage = acc.finish().usage;
+        assert!(usage.estimated);
+        assert_eq!(usage.billable(), 0, "估算值不能计费");
+    }
+
+    #[test]
+    fn error_classification_matches_retryability() {
+        assert!(matches!(
+            classify(429, "rate limited"),
+            ModelError::Upstream(_)
+        ));
+        assert!(matches!(
+            classify(503, "upstream down"),
+            ModelError::Upstream(_)
+        ));
+        assert!(classify(429, "rate limited").is_retryable());
+
+        let overflow = classify(400, "context_length_exceeded: max 8192");
+        assert!(matches!(overflow, ModelError::ContextOverflow(_)));
+        assert!(!overflow.is_retryable(), "上下文超长重试没意义");
+
+        let refused = classify(400, "content_filter triggered");
+        assert!(matches!(refused, ModelError::Refused(_)));
+        assert!(!refused.is_retryable());
+
+        let config = classify(401, "invalid api key");
+        assert!(matches!(config, ModelError::Config(_)));
+        assert!(!config.is_retryable(), "凭据错误重试无意义");
+    }
+
+    #[test]
+    fn empty_model_name_is_rejected() {
+        let bad = OpenAiCompatConfig::new("https://x", "k", "   ");
+        assert!(matches!(
+            OpenAiCompatModel::new(&bad),
+            Err(ModelError::Config(_))
+        ));
+    }
+}
