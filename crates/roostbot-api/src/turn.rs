@@ -31,6 +31,7 @@ use roostbot_agent::model::Model;
 use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
+use roostbot_store::ThreadEventKind;
 
 use crate::auth::{Principal, plan_tier};
 use crate::bot_resolver;
@@ -175,6 +176,20 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         )
         .await?;
 
+    // 变更流："线程创建"（用户级 feed 的另一个写入点）。
+    // `create` 是幂等的（已存在只刷新 `updated_at`），所以只在这一回合**真的新建**
+    // 线程时写一条 —— 否则第二个回合又会冒出一条"新线程"。
+    if stored_thread.is_none() {
+        record_thread_event(
+            state.stores.user_center.as_ref(),
+            &user_id,
+            thread_id,
+            ThreadEventKind::ThreadCreated,
+            serde_json::json!({ "workspace_id": home.id.to_string() }),
+        )
+        .await;
+    }
+
     match state.stores.thread.begin_run(thread_id, run_id).await {
         Ok(()) => {}
         Err(roostbot_store::StoreError::Conflict(_)) => {
@@ -259,7 +274,9 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
 
 // 起跑的共享助手在 `crate::conversation`：房间（rooms）与私信（dm）也走同一条路径，
 // 避免两套"落库 + 起跑"实现漂移。
-use crate::conversation::{RunStart, home_workspace, load_history, persist_turn_start, spawn_run};
+use crate::conversation::{
+    RunStart, home_workspace, load_history, persist_turn_start, record_thread_event, spawn_run,
+};
 
 /// 目录错误 → 契约 §4 的 400 `model_unavailable`。
 fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {

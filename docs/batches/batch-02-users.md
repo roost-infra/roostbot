@@ -1,6 +1,6 @@
 # 批次 02：用户中心
 
-> 状态：**已完成** ｜ 契约内路由 28 条：✅ 10 ／ ☐ 18 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 28 条：✅ 27 ／ ☐ 1 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：无
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -21,33 +21,33 @@
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
 | ☐ | `GET` | `/api/auth/models` | web/src/hooks/usePlatformModels.ts:27 |
-| ☐ | `POST` | `/api/v1/auth/sync` | web/src/contexts/AuthContext.tsx:132 |
+| ✅ | `POST` | `/api/v1/auth/sync` | web/src/contexts/AuthContext.tsx:132 |
 | ✅ | `GET` | `/api/v1/models` | web/src/api/model.ts:28 |
-| ☐ | `POST` | `/api/v1/users` | web/src/pages/Dashboard/utils/api.ts:256 |
+| ✅ | `POST` | `/api/v1/users` | web/src/pages/Dashboard/utils/api.ts:256 |
 | ✅ | `GET` | `/api/v1/users/me` | web/src/pages/Dashboard/utils/api.ts:261 |
 | ✅ | `PUT` | `/api/v1/users/me` | web/src/pages/Dashboard/utils/api.ts:277 |
 | ✅ | `GET` | `/api/v1/users/me/api-keys` | web/src/api/model.ts:248 |
 | ✅ | `PUT` | `/api/v1/users/me/api-keys` | web/src/api/model.ts:253 |
 | ✅ | `DELETE` | `/api/v1/users/me/api-keys/{provider}` | web/src/api/model.ts:258 |
-| ☐ | `POST` | `/api/v1/users/me/avatar` | web/src/pages/Dashboard/utils/api.ts:313 |
-| ☐ | `GET` | `/api/v1/users/me/portfolio` | web/src/pages/Dashboard/utils/portfolio.ts:29 |
-| ☐ | `POST` | `/api/v1/users/me/portfolio` | web/src/pages/Dashboard/utils/portfolio.ts:35 |
-| ☐ | `DELETE` | `/api/v1/users/me/portfolio/{holding_id}` | web/src/pages/Dashboard/utils/portfolio.ts:58 |
-| ☐ | `PUT` | `/api/v1/users/me/portfolio/{holding_id}` | web/src/pages/Dashboard/utils/portfolio.ts:51 |
-| ☐ | `DELETE` | `/api/v1/users/me/preferences` | web/src/pages/Dashboard/utils/api.ts:305 |
+| ✅ | `POST` | `/api/v1/users/me/avatar` | web/src/pages/Dashboard/utils/api.ts:313 |
+| ✅ | `GET` | `/api/v1/users/me/portfolio` | web/src/pages/Dashboard/utils/portfolio.ts:29 |
+| ✅ | `POST` | `/api/v1/users/me/portfolio` | web/src/pages/Dashboard/utils/portfolio.ts:35 |
+| ✅ | `DELETE` | `/api/v1/users/me/portfolio/{holding_id}` | web/src/pages/Dashboard/utils/portfolio.ts:58 |
+| ✅ | `PUT` | `/api/v1/users/me/portfolio/{holding_id}` | web/src/pages/Dashboard/utils/portfolio.ts:51 |
+| ✅ | `DELETE` | `/api/v1/users/me/preferences` | web/src/pages/Dashboard/utils/api.ts:305 |
 | ✅ | `GET` | `/api/v1/users/me/preferences` | web/src/pages/Dashboard/utils/api.ts:267 |
 | ✅ | `PUT` | `/api/v1/users/me/preferences` | web/src/pages/Dashboard/utils/api.ts:294 |
-| ☐ | `GET` | `/api/v1/users/me/thread-events` | web/src/lib/threadLifecycle/feedClient.ts:49 |
+| ✅ | `GET` | `/api/v1/users/me/thread-events` | web/src/lib/threadLifecycle/feedClient.ts:49 |
 | ✅ | `GET` | `/api/v1/users/me/trading-permission` | web/src/api/tradingPermission.ts:9 |
 | ✅ | `PUT` | `/api/v1/users/me/trading-permission` | web/src/api/tradingPermission.ts:14 |
-| ☐ | `GET` | `/api/v1/users/me/watchlists` | web/src/pages/Dashboard/utils/watchlist.ts:21 |
-| ☐ | `POST` | `/api/v1/users/me/watchlists` | web/src/pages/Dashboard/utils/watchlist.ts:26 |
-| ☐ | `DELETE` | `/api/v1/users/me/watchlists/{watchlist_id}` | web/src/pages/Dashboard/utils/watchlist.ts:39 |
-| ☐ | `PUT` | `/api/v1/users/me/watchlists/{watchlist_id}` | web/src/pages/Dashboard/utils/watchlist.ts:32 |
-| ☐ | `GET` | `/api/v1/users/me/watchlists/{watchlist_id}/items` | web/src/pages/Dashboard/utils/watchlistItems.ts:28 |
-| ☐ | `POST` | `/api/v1/users/me/watchlists/{watchlist_id}/items` | web/src/pages/Dashboard/utils/watchlistItems.ts:37 |
-| ☐ | `DELETE` | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | web/src/pages/Dashboard/utils/watchlistItems.ts:65 |
-| ☐ | `PUT` | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | web/src/pages/Dashboard/utils/watchlistItems.ts:56 |
+| ✅ | `GET` | `/api/v1/users/me/watchlists` | web/src/pages/Dashboard/utils/watchlist.ts:21 |
+| ✅ | `POST` | `/api/v1/users/me/watchlists` | web/src/pages/Dashboard/utils/watchlist.ts:26 |
+| ✅ | `DELETE` | `/api/v1/users/me/watchlists/{watchlist_id}` | web/src/pages/Dashboard/utils/watchlist.ts:39 |
+| ✅ | `PUT` | `/api/v1/users/me/watchlists/{watchlist_id}` | web/src/pages/Dashboard/utils/watchlist.ts:32 |
+| ✅ | `GET` | `/api/v1/users/me/watchlists/{watchlist_id}/items` | web/src/pages/Dashboard/utils/watchlistItems.ts:28 |
+| ✅ | `POST` | `/api/v1/users/me/watchlists/{watchlist_id}/items` | web/src/pages/Dashboard/utils/watchlistItems.ts:37 |
+| ✅ | `DELETE` | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | web/src/pages/Dashboard/utils/watchlistItems.ts:65 |
+| ✅ | `PUT` | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | web/src/pages/Dashboard/utils/watchlistItems.ts:56 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓
 

@@ -22,7 +22,10 @@ use roostbot_agent::tool::ToolRegistry;
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::item::Item;
 use roostbot_protocol::{Notification, Turn, TurnStatus};
-use roostbot_store::{Bot, HistoryProjection, ProjectionPolicy, ThreadEvent, ThreadStore};
+use roostbot_store::{
+    Bot, HistoryProjection, NewThreadEvent, ProjectionPolicy, ThreadEvent, ThreadEventKind,
+    ThreadStore, UserCenterStore,
+};
 use roostbot_tools::{RunCommand, TOOL_NAME as RUN_COMMAND_TOOL, wait_from_env};
 use roostbot_wire::WireMapper;
 use tokio::sync::mpsc;
@@ -84,6 +87,32 @@ pub(crate) fn home_workspace(state: &AppState, user_id: &str) -> roostbot_protoc
         status: roostbot_protocol::workspace::WorkspaceStatus::Ready,
         created_at: String::new(),
         updated_at: String::new(),
+    }
+}
+
+/// 写一条**用户级变更流**事件（`GET /users/me/thread-events`）。
+///
+/// 尽力而为：feed 不是真相（真相是 items，见 ADR 0003），写失败只记日志，
+/// 绝不让"事件流没写进去"把一次正常的回合或线程创建变成 500。
+///
+/// 传 `&dyn UserCenterStore` 而不是 `&AppState`：回合在后台 task 里跑，
+/// 那里拿不到 `AppState`（也不该依赖整个状态），只借出需要的那一个存储。
+pub(crate) async fn record_thread_event(
+    store: &dyn UserCenterStore,
+    user_id: &str,
+    thread_id: ThreadId,
+    kind: ThreadEventKind,
+    payload: serde_json::Value,
+) {
+    let thread = thread_id.to_string();
+    let event = NewThreadEvent {
+        user_id,
+        thread_id: &thread,
+        kind,
+        payload,
+    };
+    if let Err(err) = store.record_thread_event(event).await {
+        tracing::warn!(%thread_id, error = %err, "线程事件写入失败（变更流尽力而为）");
     }
 }
 
@@ -170,6 +199,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
     let store: Arc<dyn ThreadStore> = state.stores.thread.clone();
+    let user_center: Arc<dyn UserCenterStore> = state.stores.user_center.clone();
     // 审批接线（契约 approvals.md §5/§6）：每个 run 一个 broker，
     // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定（默认 300s）。
     //
@@ -290,6 +320,28 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             .await
         {
             tracing::warn!(%run_id, error = %err, "回合终态未落库");
+        }
+
+        // 变更流："回合结束"（用户级 feed 的写入点之一）。
+        // 归属从线程读：`spawn_run` 的调用方（回合 / 房间 / 私信）不一定带着 user_id，
+        // 而 `threads.user_id` 才是权威。
+        match store.owner(thread_id).await {
+            Ok(Some(user_id)) => {
+                record_thread_event(
+                    user_center.as_ref(),
+                    &user_id,
+                    thread_id,
+                    ThreadEventKind::TurnFinished,
+                    serde_json::json!({
+                        "run_id": run_id.to_string(),
+                        "turn_id": turn_id.to_string(),
+                        "status": status,
+                    }),
+                )
+                .await;
+            }
+            Ok(None) => tracing::warn!(%thread_id, "回合结束但线程没有 owner，跳过变更流"),
+            Err(err) => tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流"),
         }
 
         match &result {

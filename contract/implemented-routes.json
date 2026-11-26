@@ -68,6 +68,14 @@
     "path": "/api/v1/workspaces/{workspace_id}/files/upload"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/users"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/auth/sync"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/users/me"
   },
@@ -102,6 +110,70 @@
   {
     "method": "PUT",
     "path": "/api/v1/users/me/trading-permission"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/users/me/avatar"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/{user_id}/avatar"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/users/me/preferences"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me/portfolio"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/users/me/portfolio"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/users/me/portfolio/{holding_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/users/me/portfolio/{holding_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me/watchlists"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/users/me/watchlists"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/users/me/watchlists/{watchlist_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/users/me/watchlists/{watchlist_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me/watchlists/{watchlist_id}/items"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/users/me/watchlists/{watchlist_id}/items"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me/thread-events"
   },
   {
     "method": "POST",

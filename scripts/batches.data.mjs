@@ -136,7 +136,7 @@ export const BATCHES = [
     id: '02b',
     slug: 'user-center',
     title: '用户中心（进阶）',
-    status: '未开始',
+    status: '已完成',
     patterns: [
       /^\/api\/v1\/users\/me\/(avatar|portfolio|watchlists|thread-events)/,
       /^\/api\/v1\/users\/me\/preferences$/,

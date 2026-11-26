@@ -1,0 +1,146 @@
+# 用户中心（进阶）接口形状（批次 2b）
+
+> 状态：**已实现**（批次 2b）。本文只记录**响应形状与状态码**，不改
+> `docs/contracts/api-v1.md`（那份是全局约定，改动要走 ADR）。
+> 路由真相仍是 `crates/roostbot-api/src/routes/{users,user_center}.rs` 的 `ROUTES`。
+>
+> 迁移：`crates/roostbot-db/migrations/0022_user_center.sql`。
+> 存储：`roostbot_store::UserCenterStore`（`Stores::user_center`）。
+
+## 0. 通用
+
+- 错误体沿用 `{"detail": "..."}`；语义明确的错误 `detail` 是对象且带 `code`。
+- 时间 RFC 3339，毫秒，UTC（`...Z`）。
+- 新建类接口回 `201` + `Content-Location`。
+- 越权与不存在同形：**404**（`holding_not_found` / `watchlist_not_found` /
+  `watchlist_item_not_found`）。
+
+## 1. 身份自举
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| POST | `/api/v1/users` | `{display_name?, avatar_url?}` | `200`（已存在）/ `201`（新建）+ `Content-Location: /api/v1/users/me`，body = User |
+| POST | `/api/v1/auth/sync` | `{display_name?, avatar_url?}` | `200` User |
+
+- `user_id` 只来自 JWT 的 `sub`（`Principal`）。请求体里的 `id` / `sub` /
+  `plan_tier` / `created_at` **不在 DTO 里，传了也被忽略**。
+- `plan_tier` 只由 `UserStore::set_plan_tier`（订阅 webhook / 运维）修改。
+- `auth/sync` 幂等：两次调用只有一行，`created_at` 不变。
+
+User 对象（与批次 2 的 `GET /users/me` 一致）：
+
+```jsonc
+{ "id": "...", "display_name": null, "avatar_url": null, "plan_tier": 0,
+  "created_at": "...", "updated_at": "..." }
+```
+
+## 2. 头像
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| POST | `/api/v1/users/me/avatar` | `{content_base64, content_type}` | `200 {avatar_url, content_type, size_bytes}` |
+| GET | `/api/v1/users/{user_id}/avatar` | — | 图片字节（`image/png` \| `image/jpeg`） |
+
+- 只接受 `image/png` / `image/jpeg`（`; charset=...` 参数会被忽略），否则
+  **415** `unsupported_media_type`；同时校验**文件头魔数**，声明与内容不符也是 415。
+- 解码后 > 256 KiB → **413** `avatar_too_large`（`detail.max_bytes = 262144`）。
+- 落盘：`<data_dir>/avatars/<user_id>.<png|jpg>`，原子写（临时文件 + rename）。
+- `avatar_url` 是**相对 API 路径**：`/api/v1/users/<url-encoded user_id>/avatar`。
+  **不含 `data_dir` / 宿主机路径**。前端直接用（同源）。
+- `GET .../avatar` **不要求 Bearer**：浏览器 `<img src>` 不会带 `Authorization`。
+  代价是头像公开可读（同 GitHub avatars），内容只是用户自己上传的图片。
+- `users.avatar_path` 存相对 `data_dir` 的路径，`users.avatar_url` 存上面那条 URL。
+
+## 3. 偏好
+
+| 方法 | 路径 | 响应 |
+|---|---|---|
+| DELETE | `/api/v1/users/me/preferences` | `204` |
+
+- 语义是**重置为默认值**（等价 `PUT {}`），不是删行。
+- 之后 `GET` 返回 `{}`（与"新用户"同一形状）。
+
+## 4. 持仓
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/api/v1/users/me/portfolio` | — | `{holdings: [Holding]}` |
+| POST | `/api/v1/users/me/portfolio` | `{symbol, shares, cost_basis?, currency?}` | `201` Holding |
+| PUT | `/api/v1/users/me/portfolio/{holding_id}` | 同字段，全部可选 | `200` Holding |
+| DELETE | `/api/v1/users/me/portfolio/{holding_id}` | — | `204` |
+
+```jsonc
+{
+  "id": "...", "symbol": "AAPL", "shares": 10.0, "cost_basis": 150.0,
+  "currency": "USD",
+  "market_value": null,     // 无行情 → null（不是 0，也不是 cost_basis）
+  "unrealized_pnl": null,   // 同上
+  "price_as_of": null,      // 估值来源的时间戳；null = 没有来源
+  "created_at": "...", "updated_at": "..."
+}
+```
+
+- **不做估值**：批次 8a 的行情接入前，`market_value` / `unrealized_pnl` 恒为 `null`。
+  用成本价冒充市价会让"市值"永远等于成本 —— 数字看着合理但全错。
+  前端拿到 `null` 显示 "—"。
+- `symbol` 规范化：去空白 + 大写，允许 `[A-Za-z0-9._-]{1,32}`，否则
+  **400** `invalid_symbol`。
+- 同一用户同一 symbol 重复创建 → **409** `holding_exists`
+  （`detail.symbol` 是规范化后的 symbol）。
+- `shares ∈ (0, 1e12]`（400 `invalid_shares`）；`cost_basis ∈ [0, 1e12]`
+  （400 `invalid_cost_basis`，缺省 0）；`currency` 三位字母（默认 `USD`）。
+
+## 5. 自选股
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/api/v1/users/me/watchlists` | — | `{watchlists: [Watchlist]}` |
+| POST | `/api/v1/users/me/watchlists` | `{name, position?}` | `201` Watchlist |
+| PUT | `/api/v1/users/me/watchlists/{watchlist_id}` | `{name?, position?}` | `200` Watchlist |
+| DELETE | `/api/v1/users/me/watchlists/{watchlist_id}` | — | `204` |
+| GET | `/api/v1/users/me/watchlists/{watchlist_id}/items` | — | `{items: [Item]}` |
+| POST | `/api/v1/users/me/watchlists/{watchlist_id}/items` | `{symbol, note?, position?}` | `201` 新建 / **`200` 已存在** |
+| PUT | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | `{note?, position?}` | `200` Item |
+| DELETE | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | — | `204` |
+
+```jsonc
+// Watchlist
+{ "id": "...", "name": "关注", "position": 0, "created_at": "..." }
+// Item
+{ "id": "...", "watchlist_id": "...", "symbol": "AAPL", "position": 0,
+  "note": "长期", "created_at": "..." }
+```
+
+- **重复添加是幂等 200**（`unique (watchlist_id, symbol)`）：返回已存在的那一条，
+  不覆盖 `note` / `position`，列表仍只有一条。不是 409。
+- 排序：`position` 升序 → `created_at` → `id`。
+- `PUT .../items/{id}` 的 `note`：省略 = 不改，`null` = 清空，字符串 = 写入。
+- 删除 watchlist 连带删除其 items（`on delete cascade`）。
+- `name` 1–100 字符（400 `invalid_watchlist_name`）；`note` ≤500（400 `invalid_note`）。
+
+## 6. 变更流
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/api/v1/users/me/thread-events` | `?after=<id>&limit=`（默认 50，上限 200） | `{events: [Event], next_after}` |
+
+```jsonc
+{
+  "events": [
+    { "id": 42, "thread_id": "...", "kind": "thread_created",
+      "payload": {"workspace_id": "..."}, "created_at": "..." },
+    { "id": 43, "thread_id": "...", "kind": "turn_finished",
+      "payload": {"run_id": "...", "turn_id": "...", "status": "completed"},
+      "created_at": "..." }
+  ],
+  "next_after": 43   // 空页时是 null
+}
+```
+
+- `kind ∈ thread_created | turn_finished | thread_archived`。
+  本批写入点：`turn::start_turn`（线程创建，仅首次）、`conversation::spawn_run`
+  （回合结束，含房间 / 私信回合）。`thread_archived` 的写入点随归档路由（批次 3）。
+- `?after=` 是**自增 id 的开区间**（`id > after`），不是 base64 cursor。
+- 只返回本人的事件（`where user_id = $1`），越权不会漏数据。
+- 写入是**尽力而为**：feed 不是真相（真相是 items，ADR 0003），写失败只记日志，
+  不影响回合。

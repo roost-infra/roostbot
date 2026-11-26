@@ -25,6 +25,7 @@ pub mod share_link;
 pub mod skill;
 pub mod thread;
 pub mod user;
+pub mod user_center;
 pub mod workspace;
 
 pub use approval::{
@@ -86,6 +87,11 @@ pub use thread::{
 pub use user::{
     ApiKeyRecord, MemoryUserStore, PgUserStore, TradingLevel, TradingPermissionRecord, UserRecord,
     UserStore,
+};
+pub use user_center::{
+    HoldingPatch, HoldingRecord, MemoryUserCenterStore, NewHolding, NewThreadEvent,
+    PgUserCenterStore, ThreadEventKind, ThreadEventRecord, UserCenterError, UserCenterStore,
+    WatchlistItemRecord, WatchlistRecord,
 };
 pub use workspace::{MemoryWorkspaceStore, PgWorkspaceStore, WorkspaceStore};
 

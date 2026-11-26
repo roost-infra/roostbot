@@ -238,6 +238,18 @@ impl ApiError {
         }
     }
 
+    /// 415 + 对象 detail：请求体类型不被接受（如头像只收 png/jpeg）。
+    ///
+    /// 415 而不是 400：客户端据此知道"换个格式再传"，而不是"参数写错了"。
+    #[must_use]
+    pub fn unsupported_media_type_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            message: "不支持的媒体类型".to_owned(),
+            detail,
+        }
+    }
+
     /// 413 + 对象 detail。用于容量型写操作（记忆 / 技能）超限。
     ///
     /// 413 而不是 400：语义是"请求本身合法，但体积超出这个资源的容量"，

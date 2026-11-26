@@ -16,7 +16,7 @@
 | 01 | 工作区与文件 | 已完成 | [batch-01-workspaces-files.md](./batch-01-workspaces-files.md) |
 | 01b | 工作区与文件（进阶） | 未开始 | [batch-01b-workspace-files-advanced.md](./batch-01b-workspace-files-advanced.md) |
 | 02 | 用户中心 | 已完成 | [batch-02-users.md](./batch-02-users.md) |
-| 02b | 用户中心（进阶） | 未开始 | [batch-02b-user-center.md](./batch-02b-user-center.md) |
+| 02b | 用户中心（进阶） | 已完成 | [batch-02b-user-center.md](./batch-02b-user-center.md) |
 | 03 | 线程、回合与审批 | 已完成 | [batch-03-threads-approvals.md](./batch-03-threads-approvals.md) |
 | 04 | 制品 | 已完成 | [batch-04-artifacts.md](./batch-04-artifacts.md) |
 | 05 | MCP（工作区级配置） | 已完成（配置面） | [batch-05-mcp.md](./batch-05-mcp.md) |
