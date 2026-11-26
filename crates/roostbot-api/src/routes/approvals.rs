@@ -21,6 +21,30 @@ use uuid::Uuid;
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{get, post};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/threads/{thread_id}/approvals", || {
+        get(list_approvals)
+    }),
+    route(Method::GET, "/api/v1/approvals/{approval_id}", || {
+        get(get_approval)
+    }),
+    route(
+        Method::POST,
+        "/api/v1/approvals/{approval_id}/answer",
+        || post(answer_approval),
+    ),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 审批响应体。是契约 §3 响应字段的**超集**：额外带回归属与时间戳，
 /// 方便前端在没有线程上下文时直接渲染（加字段是兼容变更）。

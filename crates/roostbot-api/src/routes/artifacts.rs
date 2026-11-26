@@ -25,6 +25,75 @@ use crate::artifacts::{SnapshotError, collect_snapshot, generate_share_code};
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{delete, get, patch, post, put};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/artifacts/{artifact_id}", || {
+        get(get_artifact)
+    }),
+    route(Method::PATCH, "/api/v1/artifacts/{artifact_id}", || {
+        patch(patch_artifact)
+    }),
+    route(
+        Method::GET,
+        "/api/v1/artifacts/{artifact_id}/versions",
+        || get(list_versions),
+    ),
+    route(
+        Method::PUT,
+        "/api/v1/artifacts/{artifact_id}/binding",
+        || put(put_binding),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/artifacts/{artifact_id}/binding",
+        || delete(delete_binding),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/publish",
+        || post(publish),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/unshare",
+        || post(unshare),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/artifacts/{artifact_id}/comments",
+        || get(list_comments),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/comments",
+        || post(create_comment),
+    ),
+    route(
+        Method::PATCH,
+        "/api/v1/artifacts/{artifact_id}/comments/{comment_id}",
+        || patch(update_comment),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/artifacts/{artifact_id}/comments/{comment_id}",
+        || delete(delete_comment),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/comments/read",
+        || post(mark_comments_read),
+    ),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 评论正文上限（防呆，不是业务规则）。
 const MAX_COMMENT_CHARS: usize = 10_000;

@@ -10,6 +10,22 @@ use serde_json::json;
 
 use crate::auth::{Principal, plan_tier};
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::get;
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    // 前端调 `/api/v1/models`；`/v1/models` 是契约文档里的简写，保留别名。
+    route(Method::GET, "/api/v1/models", || get(list_models)),
+    route(Method::GET, "/v1/models", || get(list_models)),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 pub async fn list_models(
     State(state): State<AppState>,

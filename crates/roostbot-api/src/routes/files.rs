@@ -23,6 +23,44 @@ use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::routes::workspaces::{workspace_for, workspace_fs};
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{delete, get, post, put};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files",
+        || get(list_files),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files/read",
+        || get(read_file),
+    ),
+    route(
+        Method::PUT,
+        "/api/v1/workspaces/{workspace_id}/files/write",
+        || put(write_file),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/workspaces/{workspace_id}/files",
+        || delete(delete_entry),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/upload",
+        || post(upload_file),
+    ),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 列目录的递归深度上限：再深就不是"看一眼目录"，该用专门的文件浏览器接口了。
 const MAX_DEPTH: u32 = 5;

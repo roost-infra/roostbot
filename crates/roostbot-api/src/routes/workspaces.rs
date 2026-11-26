@@ -24,6 +24,40 @@ use serde_json::{Value, json};
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{delete, get, post, put};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/workspaces", || get(list_workspaces)),
+    route(Method::POST, "/api/v1/workspaces", || {
+        post(create_workspace)
+    }),
+    // 静态段必须写在 `{workspace_id}` 之前（matchit 静态优先，但顺序更易读）。
+    route(Method::GET, "/api/v1/workspaces/home", || {
+        get(home_workspace)
+    }),
+    // 前端（dsalpha web）用 POST 建/取 home；GET 是同一语义的别名。
+    route(Method::POST, "/api/v1/workspaces/home", || {
+        post(home_workspace)
+    }),
+    route(Method::GET, "/api/v1/workspaces/{workspace_id}", || {
+        get(get_workspace)
+    }),
+    route(Method::PUT, "/api/v1/workspaces/{workspace_id}", || {
+        put(update_workspace)
+    }),
+    route(Method::DELETE, "/api/v1/workspaces/{workspace_id}", || {
+        delete(delete_workspace)
+    }),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 列表默认条数 / 上限（与 `docs/contracts/api-v1.md` §1 的分页约定一致）。
 const DEFAULT_LIMIT: usize = 50;

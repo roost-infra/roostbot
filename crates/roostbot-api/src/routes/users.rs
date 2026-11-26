@@ -18,7 +18,45 @@ use serde_json::{Value, json};
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{delete, get, put};
 use roostbot_store::{ApiKeyRecord, TradingLevel, TradingPermissionRecord, UserRecord};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/users/me", || get(get_me)),
+    route(Method::PUT, "/api/v1/users/me", || put(put_me)),
+    route(Method::GET, "/api/v1/users/me/preferences", || {
+        get(get_preferences)
+    }),
+    route(Method::PUT, "/api/v1/users/me/preferences", || {
+        put(put_preferences)
+    }),
+    route(Method::GET, "/api/v1/users/me/api-keys", || {
+        get(list_api_keys)
+    }),
+    route(Method::PUT, "/api/v1/users/me/api-keys", || {
+        put(put_api_key)
+    }),
+    route(
+        Method::DELETE,
+        "/api/v1/users/me/api-keys/{provider}",
+        || delete(delete_api_key),
+    ),
+    route(Method::GET, "/api/v1/users/me/trading-permission", || {
+        get(get_trading_permission)
+    }),
+    route(Method::PUT, "/api/v1/users/me/trading-permission", || {
+        put(put_trading_permission)
+    }),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 资料回显。`plan_tier` 是**其它接口的输入**（模型 locked），一并回显方便前端解释。
 fn user_json(user: &UserRecord) -> Value {

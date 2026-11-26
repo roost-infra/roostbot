@@ -41,6 +41,29 @@ use crate::catalog::CatalogError;
 use crate::error::ApiError;
 use crate::runs::RunHub;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{get, post};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
+        post(post_message)
+    }),
+    route(Method::GET, "/api/v1/threads/{thread_id}", || {
+        get(get_thread)
+    }),
+    route(Method::GET, "/api/v1/threads/{thread_id}/events", || {
+        get(stream_events)
+    }),
+    route(Method::GET, "/api/v1/runs/{run_id}", || get(get_run)),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 把内部事件映射成帧，写进 run 的广播通道；同时把 item 快照送进落库队列。
 ///

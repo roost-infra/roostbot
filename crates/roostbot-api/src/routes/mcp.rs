@@ -26,6 +26,65 @@ use serde_json::json;
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{delete, get, patch, post, put};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    // MCP：工作区级配置（批次 5a，docs/contracts/mcp.md §3 的前 14 条）
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers",
+        || get(list_workspace_servers),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers",
+        || post(create_server),
+    ),
+    route(
+        Method::PUT,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}",
+        || put(update_server),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}",
+        || delete(delete_server),
+    ),
+    route(
+        Method::PATCH,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/enabled",
+        || patch(set_server_enabled),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/import",
+        || post(import_servers),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/discover",
+        || post(discover_server),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/tools",
+        || get(server_tools),
+    ),
+    // MCP：跨工作区汇总与试连
+    route(Method::GET, "/api/v1/mcp/servers", || get(list_all_servers)),
+    route(Method::POST, "/api/v1/mcp/servers/probe", || {
+        post(probe_server)
+    }),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// server 名：进 URL 路径，只允许小写与 `_-`。
 pub const SERVER_NAME_PATTERN: &str = "^[a-z0-9][a-z0-9_-]{0,63}$";

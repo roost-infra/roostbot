@@ -24,6 +24,31 @@ use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::routes::mcp::parse_workspace;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{delete, get, post, put};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/mcp/vault/secrets", || {
+        get(list_secrets)
+    }),
+    route(Method::POST, "/api/v1/mcp/vault/secrets", || {
+        post(create_secret)
+    }),
+    route(Method::PUT, "/api/v1/mcp/vault/secrets/{name}", || {
+        put(update_secret)
+    }),
+    route(Method::DELETE, "/api/v1/mcp/vault/secrets/{name}", || {
+        delete(delete_secret)
+    }),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// secret 名：环境变量风格，允许大写（与 server 名的小写规则不同）。
 pub const SECRET_NAME_PATTERN: &str = "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$";
