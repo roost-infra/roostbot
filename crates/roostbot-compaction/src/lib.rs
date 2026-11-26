@@ -8,6 +8,20 @@
 //! - 摘要：一次模型调用，可能要换便宜模型、可能失败、可能超时。
 //!
 //! dsalpha 那份 7k 行压缩中间件长歪，就是因为两件事缠在一起。
+//!
+//! 现在两种压缩都在这个 crate 里，但**互不替代**：
+//!
+//! - 预算压缩（[`compact_to_budget`]）：纯函数，不调模型，只丢旧 turn；
+//!   便宜、永远可执行、会丢语义，是任何情况下都能走完的兜底；
+//! - 摘要压缩（[`Compactor`]）：一次模型调用，可能失败/超时/换模型，用于需要保留语义时。
+//!
+//! 两者都只产出"新的消息列表"，替换 `Vec<Message>` 的动作留给 engine。
+
+mod budget_compaction;
+mod estimate;
+
+pub use budget_compaction::{BudgetCompaction, compact_to_budget};
+pub use estimate::{estimate_message_tokens, estimate_messages_tokens, estimate_tokens};
 
 use roostbot_agent::message::Message;
 use thiserror::Error;
@@ -77,6 +91,20 @@ impl TokenBudget {
             CompactionPlan::Warn { remaining }
         } else {
             CompactionPlan::None
+        }
+    }
+
+    /// 需要压缩时直接产出压缩结果；`None` 表示还够用。
+    ///
+    /// 决策口径与 [`TokenBudget::plan`] 完全一致：只有 `Compact` 才动手，
+    /// `Warn` 只是提醒模型记笔记，不丢历史。压缩本身不调模型
+    /// （见 [`compact_to_budget`]），所以这条路径在任何情况下都能返回。
+    #[must_use]
+    pub fn compact_if_needed(&self, messages: Vec<Message>) -> Option<BudgetCompaction> {
+        let used = estimate_messages_tokens(&messages);
+        match self.plan(used) {
+            CompactionPlan::Compact { .. } => Some(compact_to_budget(messages, self)),
+            CompactionPlan::None | CompactionPlan::Warn { remaining: _ } => None,
         }
     }
 }
