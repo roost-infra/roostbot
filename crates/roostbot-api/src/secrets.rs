@@ -12,7 +12,11 @@
 //! libsodium 留一个 trait。**接 KMS 之前不得用于生产环境**。
 //! 详见 [`V1SecretBox::seal`] 的注释。
 
+use std::sync::OnceLock;
+
+use hmac::{Hmac, Mac};
 use roostbot_core::hash::sha256_hex;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// 指纹长度（hex 字符数）：SHA-256 前 8 字节 = 16 个 hex 字符。
@@ -49,6 +53,16 @@ pub trait SecretBox: Send + Sync + std::fmt::Debug {
 
     /// 解封 [`Self::seal`] 的输出。**只在必须重放给上游时调用。**
     fn open(&self, sealed: &[u8]) -> Result<String, SecretError>;
+
+    /// 用实现内部的签名密钥对消息做 HMAC-SHA256，返回小写 hex。
+    ///
+    /// 用于 `files/download-url` 这类**不落库**的短期签名 URL（批次 1b）。
+    /// v1 的默认实现用**进程内随机密钥**：链接有效期 ≤5 分钟，进程重启后
+    /// 旧链接失效是可接受的；接 KMS 后由实现提供跨实例稳定的密钥
+    /// （届时必须覆盖本方法）。
+    fn sign(&self, message: &str) -> String {
+        hmac_sha256_hex(process_signing_key(), message.as_bytes())
+    }
 }
 
 /// v1 的占位实现。
@@ -87,6 +101,46 @@ impl SecretBox for V1SecretBox {
         let bytes = base64_decode(encoded)?;
         String::from_utf8(bytes).map_err(|err| SecretError::Open(format!("不是 UTF-8: {err}")))
     }
+}
+
+/// HMAC-SHA256（RFC 2104），返回小写 hex。
+///
+/// 短期下载链接的签名用它；`hmac` crate 已在依赖树里（OAuth 的 `state` 签名同源）。
+#[must_use]
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC 接受任意长度密钥");
+    mac.update(message);
+    hex(&mac.finalize().into_bytes())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 进程级签名密钥。
+///
+/// 优先读 `/dev/urandom`；读不到（极少见）时用进程 id + 纳秒时间派生——
+/// 仍然每个进程不同，只是熵低一些。签名 URL 不是长期凭据，这个强度足够。
+fn process_signing_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = [0_u8; 32];
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read as _;
+            if file.read_exact(&mut key).is_ok() {
+                return key;
+            }
+        }
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let seed = format!("{}:{nanos}", std::process::id());
+        key.copy_from_slice(&Sha256::digest(seed.as_bytes()));
+        key
+    })
 }
 
 /// 标准 base64（含 `=` 补位）。
@@ -181,6 +235,28 @@ mod tests {
         ] {
             assert_eq!(base64_encode(input.as_bytes()), expected, "输入 {input:?}");
         }
+    }
+
+    #[test]
+    fn hmac_matches_rfc4231_vector() {
+        // RFC 4231 §4.2：key = 20 个 0x0b，data = "Hi There"。
+        let digest = hmac_sha256_hex(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            digest,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn sign_is_deterministic_within_process_and_keyed() {
+        let secrets = V1SecretBox;
+        assert_eq!(secrets.sign("message"), secrets.sign("message"));
+        assert_ne!(secrets.sign("message"), secrets.sign("message "));
+        assert_eq!(
+            secrets.sign("message").len(),
+            64,
+            "HMAC-SHA256 是 32 字节 hex"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! `ensure_home` 用一把锁串行化"查 → 插"，对应数据库的
 //! `workspaces_one_home_per_user` 部分唯一索引。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -21,6 +22,10 @@ fn now_rfc3339() -> String {
 #[derive(Debug, Default)]
 pub struct MemoryWorkspaceStore {
     workspaces: Mutex<HashMap<WorkspaceId, Workspace>>,
+    /// `POST /workspaces/reorder` 写入的顺序；`None` = 未排序。
+    ///
+    /// 与 Postgres 的 `workspaces.position` 对应，排序规则见 [`Self::sort_owned`]。
+    positions: Mutex<HashMap<WorkspaceId, i32>>,
 }
 
 impl MemoryWorkspaceStore {
@@ -35,6 +40,20 @@ impl MemoryWorkspaceStore {
             .values()
             .find(|workspace| workspace.owner_id == user_id && workspace.name == "home")
             .cloned()
+    }
+
+    /// `position nulls last, updated_at desc, id desc` 的内存等价物。
+    fn sort_owned(owned: &mut [Workspace], positions: &HashMap<WorkspaceId, i32>) {
+        owned.sort_by(|left, right| {
+            match (positions.get(&left.id), positions.get(&right.id)) {
+                (Some(left), Some(right)) => left.cmp(right),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            }
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| right.id.cmp(&left.id))
+        });
     }
 }
 
@@ -76,13 +95,9 @@ impl WorkspaceStore for MemoryWorkspaceStore {
             .filter(|workspace| workspace.owner_id == user_id)
             .cloned()
             .collect();
-        // 与 SQL 的 `order by updated_at desc, id desc` 一致。
-        owned.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then(right.id.cmp(&left.id))
-        });
+        // 与 SQL 的 `order by position nulls last, updated_at desc, id desc` 一致。
+        let positions = self.positions.lock().expect("工作区排序锁未被毒化");
+        Self::sort_owned(&mut owned, &positions);
         owned.truncate(limit);
         Ok(owned)
     }
@@ -111,6 +126,11 @@ impl WorkspaceStore for MemoryWorkspaceStore {
             .is_some_and(|workspace| workspace.owner_id == user_id);
         if owns {
             workspaces.remove(&workspace_id);
+            drop(workspaces);
+            self.positions
+                .lock()
+                .expect("工作区排序锁未被毒化")
+                .remove(&workspace_id);
         }
         Ok(owns)
     }
@@ -129,5 +149,20 @@ impl WorkspaceStore for MemoryWorkspaceStore {
         };
         workspaces.insert(stored.id, stored.clone());
         Ok(stored)
+    }
+
+    async fn reorder(&self, user_id: &str, ids: &[WorkspaceId]) -> Result<(), StoreError> {
+        let workspaces = self.workspaces.lock().expect("工作区存储锁未被毒化");
+        let mut positions = self.positions.lock().expect("工作区排序锁未被毒化");
+        for (index, id) in ids.iter().enumerate() {
+            // 不属于该用户的 id 直接忽略：与 SQL 的 `where user_id = $2` 一致。
+            if workspaces
+                .get(id)
+                .is_some_and(|workspace| workspace.owner_id == user_id)
+            {
+                positions.insert(*id, i32::try_from(index).unwrap_or(i32::MAX));
+            }
+        }
+        Ok(())
     }
 }

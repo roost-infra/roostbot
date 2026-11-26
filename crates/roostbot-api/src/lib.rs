@@ -26,10 +26,12 @@ pub mod routes;
 pub mod runs;
 pub mod sandbox;
 pub mod secrets;
+pub mod signing;
 pub mod skills_fs;
 pub mod state;
 pub mod thread_lifecycle;
 pub mod turn;
+pub mod workspace_copy;
 
 pub use admission::Admission;
 pub use bot_resolver::{ModelChoice, choose_model, guarded_tools, memory_scopes, narrow_tools};

@@ -28,6 +28,7 @@ pub mod thread_meta;
 pub mod user;
 pub mod user_center;
 pub mod workspace;
+pub mod workspace_files;
 
 pub use approval::{
     Approval, ApprovalDecision, ApprovalStatus, ApprovalStore, ApprovalStoreError,
@@ -100,6 +101,10 @@ pub use user_center::{
     WatchlistItemRecord, WatchlistRecord,
 };
 pub use workspace::{MemoryWorkspaceStore, PgWorkspaceStore, WorkspaceStore};
+pub use workspace_files::{
+    ChartAnnotation, FileGrant, FileUpload, MemoryWorkspaceFilesStore, NewWorkspaceEvent,
+    PgWorkspaceFilesStore, UploadStatus, WorkspaceEvent, WorkspaceFilesStore,
+};
 
 use roostbot_core::{ThreadId, WorkspaceId};
 use roostbot_protocol::{Item, Thread, Turn};

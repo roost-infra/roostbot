@@ -1,6 +1,6 @@
 # 批次 01：工作区与文件
 
-> 状态：**已完成** ｜ 契约内路由 22 条：✅ 11 ／ ☐ 8 ／ ⇄ 0 ／ ⊘ 3 ｜
+> 状态：**已完成** ｜ 契约内路由 22 条：✅ 19 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 3 ｜
 > 依赖：无（本批是其它工作区级批次的前置）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -28,17 +28,17 @@
 | ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/files` | web/src/pages/ChatAgent/utils/api/messages.ts:841 |
 | ⊘ | `POST` | `/api/v1/workspaces/{workspace_id}/files/backup` | web/src/pages/ChatAgent/utils/api/files.ts:258 |
 | ⊘ | `GET` | `/api/v1/workspaces/{workspace_id}/files/backup-status` | web/src/pages/ChatAgent/utils/api/files.ts:264 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/files/download` | web/src/pages/ChatAgent/utils/api/files.ts:51 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/files/download-url` | web/src/pages/ChatAgent/utils/api/files.ts:228 |
+| ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/files/download` | web/src/pages/ChatAgent/utils/api/files.ts:51 |
+| ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/files/download-url` | web/src/pages/ChatAgent/utils/api/files.ts:228 |
 | ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/files/read` | web/src/pages/ChatAgent/utils/api/files.ts:34 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/files/resolve` | web/src/pages/ChatAgent/utils/api/files.ts:21 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/files/resolve` | web/src/pages/ChatAgent/utils/api/files.ts:21 |
 | ⊘ | `POST` | `/api/v1/workspaces/{workspace_id}/files/restore-choice` | web/src/pages/ChatAgent/utils/api/workspaces.ts:182 |
 | ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/files/upload` | web/src/pages/ChatAgent/utils/api/files.ts:317 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads` | web/src/pages/ChatAgent/utils/api/files.ts:372 |
-| ☐ | `DELETE` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}` | web/src/pages/ChatAgent/utils/api/files.ts:403 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}` | web/src/pages/ChatAgent/utils/api/files.ts:396 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete` | web/src/pages/ChatAgent/utils/api/files.ts:388 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts` | web/src/pages/ChatAgent/utils/api/files.ts:380 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads` | web/src/pages/ChatAgent/utils/api/files.ts:372 |
+| ✅ | `DELETE` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}` | web/src/pages/ChatAgent/utils/api/files.ts:403 |
+| ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}` | web/src/pages/ChatAgent/utils/api/files.ts:396 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete` | web/src/pages/ChatAgent/utils/api/files.ts:388 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts` | web/src/pages/ChatAgent/utils/api/files.ts:380 |
 | ✅ | `PUT` | `/api/v1/workspaces/{workspace_id}/files/write` | web/src/pages/ChatAgent/utils/api/files.ts:276 |
 | ✅ | `POST` | `/api/v1/workspaces/home` | web/src/pages/ChatAgent/utils/api/workspaces.ts:70 |
 

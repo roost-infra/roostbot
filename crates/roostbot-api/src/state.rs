@@ -14,11 +14,12 @@ use roostbot_store::{
     MemoryAutomationStore, MemoryBotStore, MemoryComputerStore, MemoryIntegrationStore,
     MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
     MemoryStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserStore,
-    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
-    PgComputerStore, PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore,
-    PgShareLinkStore, PgSkillStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore,
-    PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore, ThreadMetaStore,
-    ThreadStore, UserCenterStore, UserStore, WorkspaceStore,
+    MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
+    PgAutomationStore, PgBotStore, PgComputerStore, PgIntegrationStore, PgMarketStore, PgMcpStore,
+    PgPluginStore, PgShareLinkStore, PgSkillStore, PgThreadMetaStore, PgThreadStore,
+    PgUserCenterStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
+    ShareLinkStore, SkillStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserStore,
+    WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
@@ -83,6 +84,10 @@ pub struct Stores {
     /// **只加这一个字段**：四个功能共用同一个 trait，避免每个批次都往
     /// `Stores` 里塞一行、合并时在同一处冲突。
     pub thread_meta: Arc<dyn ThreadMetaStore>,
+    /// 工作区文件进阶元数据：分片上传 / 文件授权 / 图表批注 / 事件流。批次 1b 新增。
+    /// **只加这一个字段**：这四类数据生命周期相同（都跟着工作区走），
+    /// 拆成四个 store 字段会让 `state.rs` 再次成为合并冲突点。
+    pub files_meta: Arc<dyn WorkspaceFilesStore>,
 }
 
 impl Stores {
@@ -113,6 +118,7 @@ impl Stores {
                 plugins: Arc::new(PgPluginStore::new(pool.clone())),
                 computers: Arc::new(PgComputerStore::new(pool.clone())),
                 thread_meta: Arc::new(PgThreadMetaStore::new(pool.clone())),
+                files_meta: Arc::new(PgWorkspaceFilesStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -132,6 +138,7 @@ impl Stores {
                 plugins: Arc::new(MemoryPluginStore::new()),
                 computers: Arc::new(MemoryComputerStore::new()),
                 thread_meta: Arc::new(MemoryThreadMetaStore::new()),
+                files_meta: Arc::new(MemoryWorkspaceFilesStore::new()),
             },
         }
     }
@@ -218,6 +225,7 @@ pub struct AppStateBuilder {
     command_jobs: Option<Arc<dyn CommandJobStore>>,
     computer: Option<Arc<dyn ComputerStore>>,
     thread_meta: Option<Arc<dyn ThreadMetaStore>>,
+    files_meta: Option<Arc<dyn WorkspaceFilesStore>>,
 }
 
 /// 沙箱 provider 的来源。
@@ -405,8 +413,22 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入工作区文件进阶元数据存储（测试用小夹具 / 隔离事件流）。
+    #[must_use]
+    pub fn with_files_meta_store(mut self, store: Arc<dyn WorkspaceFilesStore>) -> Self {
+        self.files_meta = Some(store);
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> AppState {
+        // 制品来源与工作区文件同源：`ROOSTBOT_WORKSPACES_DIR` 优先（历史部署），
+        // 否则 `<data_dir>/workspaces`——`AppState::workspace_root` 用后者。
+        // 两处不一致时"从工作区路径发布"会读到另一个目录（批次 1b 的 2 条接口）。
+        let artifact_root = std::env::var(crate::artifacts::WORKSPACES_DIR_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map_or_else(|| self.settings.data_dir.join("workspaces"), PathBuf::from);
         let mut stores = Stores::from_settings(&self.settings, self.db.as_ref());
         if let Some(store) = self.thread {
             stores.thread = store;
@@ -447,6 +469,9 @@ impl AppStateBuilder {
         if let Some(store) = self.thread_meta {
             stores.thread_meta = store;
         }
+        if let Some(store) = self.files_meta {
+            stores.files_meta = store;
+        }
 
         let sandbox = match self.sandbox {
             SandboxChoice::Provider(provider) => Some(provider),
@@ -478,7 +503,7 @@ impl AppStateBuilder {
                 .unwrap_or_else(|| Arc::new(ProviderModelFactory)),
             artifact_source: self
                 .artifact_source
-                .unwrap_or_else(|| Arc::new(DirWorkspaceSource::from_env())),
+                .unwrap_or_else(|| Arc::new(DirWorkspaceSource::new(artifact_root))),
             artifact_blobs: self
                 .artifact_blobs
                 .unwrap_or_else(|| Arc::new(DirArtifactBlobs::from_env())),
@@ -588,6 +613,7 @@ impl AppState {
             command_jobs: None,
             computer: None,
             thread_meta: None,
+            files_meta: None,
         }
     }
 
@@ -631,6 +657,15 @@ impl AppState {
             .data_dir
             .join("workspaces")
             .join(workspace_id.to_string())
+    }
+
+    /// 分片上传的临时片根目录：`<data_dir>/uploads/<upload_id>/`。
+    ///
+    /// 与工作区目录分开：未完成的上传**不是**工作区文件，取消时整目录删掉即可，
+    /// 不会污染用户的文件浏览视图（`GET /files` 看不到 `.parts`）。
+    #[must_use]
+    pub fn uploads_root(&self) -> PathBuf {
+        self.settings.data_dir.join("uploads")
     }
 
     pub fn db(&self) -> Result<&PgPool, crate::ApiError> {

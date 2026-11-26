@@ -93,7 +93,8 @@ impl WorkspaceRepo {
             "select id, user_id, name, description, access, root_path, status, \
                to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at \
-             from workspaces where user_id = $1 order by updated_at desc, id desc limit $2",
+             from workspaces where user_id = $1 \
+             order by position asc nulls last, updated_at desc, id desc limit $2",
         )
         .bind(user_id)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
@@ -141,6 +142,26 @@ impl WorkspaceRepo {
             .execute(pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// 整批写 `position`：一条 UPDATE + `unnest … with ordinality`，事务内完成。
+    ///
+    /// 只更新属于该用户的 id；列表顺序因此由数据库决定，不靠客户端回读
+    /// （`list_by_user` 按 `position nulls last, updated_at desc` 排）。
+    pub async fn reorder(pool: &PgPool, user_id: &str, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "update workspaces w \
+             set position = (data.ord - 1)::integer \
+             from (select id, ord from unnest($1::uuid[]) with ordinality as t(id, ord)) data \
+             where w.id = data.id and w.user_id = $2",
+        )
+        .bind(ids)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// 幂等地取（或建）该用户的 `home`。

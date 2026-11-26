@@ -1,6 +1,6 @@
 # 批次 04：制品
 
-> 状态：**已完成** ｜ 契约内路由 21 条：✅ 12 ／ ☐ 9 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 21 条：✅ 14 ／ ☐ 7 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：依赖批次 1（工作区目录）；binding 依赖批次 3（线程）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -38,8 +38,8 @@
 | ✅ | `POST` | `/api/v1/artifacts/{artifact_id}/unshare` | web/src/pages/ChatAgent/utils/api/artifacts.ts:121 |
 | ✅ | `GET` | `/api/v1/artifacts/{artifact_id}/versions` | web/src/pages/ChatAgent/utils/api/artifacts.ts:127 |
 | ☐ | `GET` | `/api/v1/artifacts/threads/{thread_id}/queued-comments` | web/src/pages/ChatAgent/utils/api/artifacts.ts:208 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/artifacts` | web/src/pages/ChatAgent/utils/api/artifacts.ts:40 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/artifacts` | web/src/pages/ChatAgent/utils/api/artifacts.ts:46 |
+| ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/artifacts` | web/src/pages/ChatAgent/utils/api/artifacts.ts:40 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/artifacts` | web/src/pages/ChatAgent/utils/api/artifacts.ts:46 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓
 

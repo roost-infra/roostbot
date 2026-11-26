@@ -18,4 +18,5 @@ pub mod thread_meta;
 pub mod threads;
 pub mod user_center;
 pub mod users;
+pub mod workspace_files;
 pub mod workspaces;

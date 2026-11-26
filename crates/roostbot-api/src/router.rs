@@ -54,13 +54,17 @@ pub fn is_timeout_excluded(path: &str) -> bool {
 /// 路径对应的请求体上限。
 ///
 /// 规则（去掉尾斜杠后）：
-/// - 以 `/files/upload` 结尾 → 64 MiB（工作区文件）；
+/// - 含 `/files/upload` → 64 MiB（工作区文件：单次上传 + 分片 `files/uploads/*`）；
 /// - 以 `/upload` 结尾 → 4 MiB（插件清单上传，base64 信封）；
 /// - 其余 → 2 MiB。
+///
+/// 分片路径是 `/files/uploads/{upload_id}/parts` 这类**不以 `/files/upload`
+/// 结尾**的形状，所以判"含"而不是判"结尾"：一片 16 MiB 的 base64 约 21.3 MiB，
+/// 按 2 MiB 卡会把合法分片挡在门口。
 #[must_use]
 pub fn body_limit_for(path: &str) -> usize {
     let path = path.trim_end_matches('/');
-    if path.ends_with("/files/upload") {
+    if path.contains("/files/upload") {
         UPLOAD_BODY_LIMIT
     } else if path.ends_with("/upload") {
         PLUGIN_UPLOAD_BODY_LIMIT
@@ -168,6 +172,16 @@ mod tests {
             "上传路由必须放宽到 64 MiB"
         );
         assert_eq!(body_limit_for("/api/v1/files/upload/"), 64 * 1024 * 1024);
+        // 分片上传的三个子路径（init/part/complete）都要放宽：一片 16 MiB 的
+        // base64 信封约 21.3 MiB，按默认 2 MiB 会 413。
+        for path in [
+            "/api/v1/workspaces/{workspace_id}/files/uploads",
+            "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}",
+            "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts",
+            "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete",
+        ] {
+            assert_eq!(body_limit_for(path), UPLOAD_BODY_LIMIT, "{path}");
+        }
         // 插件上传：base64 信封需要比 2 MiB 略宽。
         assert_eq!(
             body_limit_for("/api/v1/plugins/upload"),
@@ -184,7 +198,7 @@ mod tests {
         assert_eq!(body_limit_for("/health"), 2 * 1024 * 1024);
         // 已注册的路由：上传放宽，其余一律默认。
         for route in all_routes() {
-            let expected = if route.path.ends_with("/files/upload") {
+            let expected = if route.path.contains("/files/upload") {
                 UPLOAD_BODY_LIMIT
             } else if route.path.ends_with("/upload") {
                 PLUGIN_UPLOAD_BODY_LIMIT

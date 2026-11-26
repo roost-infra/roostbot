@@ -85,6 +85,24 @@ impl ArtifactStore for MemoryArtifactStore {
         Self::artifact(&inner, artifact_id)
     }
 
+    async fn list_by_workspace(&self, workspace_id: Uuid) -> Result<Vec<Artifact>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let mut found: Vec<Artifact> = inner
+            .artifacts
+            .values()
+            .filter(|artifact| artifact.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        // 与 SQL 的 `order by updated_at desc, id desc` 一致。
+        found.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        Ok(found)
+    }
+
     async fn update(
         &self,
         artifact_id: Uuid,

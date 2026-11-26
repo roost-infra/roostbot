@@ -30,4 +30,9 @@ pub trait WorkspaceStore: Send + Sync + std::fmt::Debug {
     async fn delete(&self, workspace_id: WorkspaceId, user_id: &str) -> Result<bool, StoreError>;
     /// 幂等取/建该用户的 `home`：已存在时返回已有的（传入的 id 被丢弃）。
     async fn ensure_home(&self, workspace: Workspace) -> Result<Workspace, StoreError>;
+    /// 整批写 `position`（0 基，按 `ids` 顺序）。不属于该用户的 id 被忽略。
+    ///
+    /// 列表排序是 `position nulls last, updated_at desc`：没参与重排的工作区
+    /// 仍按"最近修改"排在后面。顺序由存储层决定，不靠调用方回读。
+    async fn reorder(&self, user_id: &str, ids: &[WorkspaceId]) -> Result<(), StoreError>;
 }

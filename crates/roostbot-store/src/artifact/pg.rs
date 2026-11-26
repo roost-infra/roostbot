@@ -117,6 +117,13 @@ impl ArtifactStore for PgArtifactStore {
         load_artifact(self, artifact_id).await
     }
 
+    async fn list_by_workspace(&self, workspace_id: Uuid) -> Result<Vec<Artifact>, StoreError> {
+        let rows = ArtifactRepo::list_by_workspace(&self.pool, workspace_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(rows.into_iter().map(artifact_from_row).collect())
+    }
+
     async fn update(
         &self,
         artifact_id: Uuid,
