@@ -78,9 +78,21 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
     // 模型校验失败（400）不该建线程，所以 create 放到校验之后。
     let stored_thread = match state.stores.thread.load(thread_id).await {
         Ok(stored) => stored.thread,
-        Err(roostbot_store::StoreError::NotFound(_)) => None,
+        Err(roostbot_store::StoreError::NotFound(_)) => {
+            // 「已软删」不能当成「首次创建」：否则给已删除的线程发消息会复活它。
+            if state.stores.thread.deleted(thread_id).await? {
+                return Err(thread_not_found(thread_id));
+            }
+            None
+        }
         Err(err) => return Err(err.into()),
     };
+    // 归属：别人的线程一律 404（不泄露存在性）；首次创建时 owner 为 None。
+    if stored_thread.is_some()
+        && state.stores.thread.owner(thread_id).await?.as_deref() != Some(user_id.as_str())
+    {
+        return Err(thread_not_found(thread_id));
+    }
     let current = stored_thread
         .as_ref()
         .and_then(|thread| thread.settings.model.clone());
@@ -261,8 +273,16 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
 // 避免两套"落库 + 起跑"实现漂移。
 use crate::conversation::{RunStart, home_workspace, load_history, persist_turn_start, spawn_run};
 
+/// 线程不存在 / 不属于当前用户 / 已软删：统一 404，对象 detail（批次 3.5）。
+pub(crate) fn thread_not_found(thread_id: ThreadId) -> ApiError {
+    ApiError::not_found_with(serde_json::json!({
+        "code": "thread_not_found",
+        "thread_id": thread_id.to_string(),
+    }))
+}
+
 /// 目录错误 → 契约 §4 的 400 `model_unavailable`。
-fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
+pub(crate) fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
     let message = match err {
         CatalogError::UnknownModel(_) => format!("未知模型 {key}"),
         CatalogError::Locked { tier, plan } => {

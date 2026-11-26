@@ -13,17 +13,18 @@ use roostbot_store::{
     IntegrationStore, MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
     MemoryAutomationStore, MemoryBotStore, MemoryComputerStore, MemoryIntegrationStore,
     MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
-    MemoryStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore, PgIntegrationStore,
-    PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore, PgThreadStore,
-    PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore, ThreadStore, UserStore,
-    WorkspaceStore,
+    MemoryStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore,
+    PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgThreadMetaStore, PgThreadStore, PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore,
+    SkillStore, ThreadMetaStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
 
 use crate::admission::Admission;
 use crate::artifacts::{ArtifactBlobs, ArtifactSource, DirArtifactBlobs, DirWorkspaceSource};
+use crate::cancels::Cancels;
 use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
     ProviderModelFactory,
@@ -70,6 +71,11 @@ pub struct Stores {
     pub integrations: Arc<dyn IntegrationStore>,
     /// 电脑（机器）与其 SSH 配对。批次 11 新增。
     pub computers: Arc<dyn ComputerStore>,
+    /// 线程元数据（反馈 / 已读 / 定时唤醒 / 市场观察）。批次 3.5 新增。
+    ///
+    /// **只加这一个字段**：四个功能共用同一个 trait，避免每个批次都往
+    /// `Stores` 里塞一行、合并时在同一处冲突。
+    pub thread_meta: Arc<dyn ThreadMetaStore>,
 }
 
 impl Stores {
@@ -98,6 +104,7 @@ impl Stores {
                 skills: Arc::new(PgSkillStore::new(pool.clone())),
                 plugins: Arc::new(PgPluginStore::new(pool.clone())),
                 computers: Arc::new(PgComputerStore::new(pool.clone())),
+                thread_meta: Arc::new(PgThreadMetaStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -115,6 +122,7 @@ impl Stores {
                 skills: Arc::new(MemorySkillStore::new()),
                 plugins: Arc::new(MemoryPluginStore::new()),
                 computers: Arc::new(MemoryComputerStore::new()),
+                thread_meta: Arc::new(MemoryThreadMetaStore::new()),
             },
         }
     }
@@ -129,6 +137,8 @@ pub struct AppState {
     pub admission: Admission,
     /// 在飞回合的事件扇出（传输层，不是持久化）。
     pub runs: RunHub,
+    /// 在飞回合的取消登记表（`interrupt` 与引擎之间的握手点）。
+    pub cancels: Cancels,
     /// 全部持久化存储。新模块只往 [`Stores`] 加字段。
     pub stores: Stores,
     /// 密钥封装器（用户 BYOK key 与 MCP vault 共用）。
@@ -197,6 +207,7 @@ pub struct AppStateBuilder {
     exec: Option<Arc<dyn ExecServer>>,
     command_jobs: Option<Arc<dyn CommandJobStore>>,
     computer: Option<Arc<dyn ComputerStore>>,
+    thread_meta: Option<Arc<dyn ThreadMetaStore>>,
 }
 
 /// 沙箱 provider 的来源。
@@ -363,6 +374,12 @@ impl AppStateBuilder {
         self.computer = Some(store);
         self
     }
+    /// 显式注入线程元数据存储（测试隔离反馈 / 唤醒等状态时用）。
+    #[must_use]
+    pub fn with_thread_meta_store(mut self, store: Arc<dyn ThreadMetaStore>) -> Self {
+        self.thread_meta = Some(store);
+        self
+    }
 
     /// 显式注入沙箱 provider（测试用假实现；生产注入注册表）。
     #[must_use]
@@ -407,6 +424,9 @@ impl AppStateBuilder {
         if let Some(store) = self.computer {
             stores.computers = store;
         }
+        if let Some(store) = self.thread_meta {
+            stores.thread_meta = store;
+        }
 
         let sandbox = match self.sandbox {
             SandboxChoice::Provider(provider) => Some(provider),
@@ -426,6 +446,7 @@ impl AppStateBuilder {
             db: self.db,
             admission: self.admission,
             runs: RunHub::new(),
+            cancels: Cancels::new(),
             stores,
             integrations: self
                 .config_integrations
@@ -545,6 +566,7 @@ impl AppState {
             exec: None,
             command_jobs: None,
             computer: None,
+            thread_meta: None,
         }
     }
 

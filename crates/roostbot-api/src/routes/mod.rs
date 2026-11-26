@@ -41,6 +41,7 @@ pub mod sandbox;
 pub mod share_links;
 pub mod skills;
 pub mod subagents;
+pub mod thread_lifecycle;
 pub mod threads;
 pub mod users;
 pub mod wechat;
@@ -100,6 +101,8 @@ pub fn modules() -> Vec<Module> {
         files::module(),
         users::module(),
         threads::module(),
+        // 批次 3.5：线程生命周期（CRUD / interrupt / 反馈 / 唤醒 / liveness）。
+        thread_lifecycle::module(),
         approvals::module(),
         artifacts::module(),
         mcp::module(),

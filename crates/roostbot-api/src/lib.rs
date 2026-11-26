@@ -9,6 +9,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod automations;
 pub mod bot_resolver;
+pub mod cancels;
 pub mod catalog;
 pub mod command_jobs;
 pub mod computers;
@@ -27,6 +28,7 @@ pub mod sandbox;
 pub mod secrets;
 pub mod skills_fs;
 pub mod state;
+pub mod thread_lifecycle;
 pub mod turn;
 
 pub use admission::Admission;

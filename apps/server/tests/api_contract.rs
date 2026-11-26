@@ -622,7 +622,7 @@ async fn second_post_on_busy_thread_is_409_with_object_detail() {
                 settings: roostbot_protocol::item::ThreadSettings::default(),
                 updated_at: String::new(),
             },
-            "user-1",
+            "user-test-token",
         )
         .await
         .unwrap();

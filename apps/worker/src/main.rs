@@ -8,7 +8,8 @@
 //! - [`APPROVAL_SWEEP_JOB`]：审批超时清扫（契约 `approvals.md` §5）；
 //! - [`AUTOMATION_SWEEP_JOB`]：认领到期的自动化（数据库 `next_run_at` + SKIP LOCKED）；
 //! - [`AUTOMATION_FIRE_JOB`]：消费一次自动化触发，调 API 层的 `start_turn` 起回合；
-//! - [`COMMAND_JOB_WATCH_JOB`]：交棒命令的回写（批次 10，每 5 秒一轮）。
+//! - [`COMMAND_JOB_WATCH_JOB`]：交棒命令的回写（批次 10，每 5 秒一轮）；
+//! - [`WAKEUP_SWEEP_JOB`]：认领到期的线程定时唤醒（`thread_wakeups.fire_at` + SKIP LOCKED）。
 //!
 //! 两类清扫都**故意不用进程内定时器**：API/worker 一重启定时器就丢，多副本还会重复。
 //! 这里把"下一次"写回 `jobs` 表，数据库是唯一调度器；清扫本身用 SQL 条件做幂等，
@@ -46,6 +47,12 @@ const COMMAND_JOB_WATCH_JOB: &str = "command_job_watch";
 /// 5 秒：与自动化清扫同一个粒度；回写晚 5 秒对用户没有感知。
 const COMMAND_JOB_WATCH_INTERVAL: TimeDelta = TimeDelta::seconds(5);
 
+/// 线程定时唤醒到期认领：每 5 秒扫一次（与自动化清扫同频）。
+const WAKEUP_SWEEP_JOB: &str = "wakeup_sweep";
+const WAKEUP_SWEEP_INTERVAL: TimeDelta = TimeDelta::seconds(5);
+/// 单次最多认领多少条唤醒。
+const WAKEUP_SWEEP_BATCH: usize = 50;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
@@ -60,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
     seed_approval_sweep(&pool).await?;
     seed_automation_sweep(&pool).await?;
     seed_command_job_watch(&pool).await?;
+    seed_wakeup_sweep(&pool).await?;
 
     // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
@@ -111,6 +119,22 @@ async fn seed_command_job_watch(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     .context("播种命令回写任务失败")?;
     if inserted {
         tracing::info!(kind = COMMAND_JOB_WATCH_JOB, "已播种交棒命令回写任务");
+    }
+    Ok(())
+}
+
+/// 启动时播种一次线程唤醒清扫任务（幂等）。
+async fn seed_wakeup_sweep(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted = roostbot_db::JobRepo::ensure_scheduled(
+        pool,
+        WAKEUP_SWEEP_JOB,
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .context("播种唤醒清扫任务失败")?;
+    if inserted {
+        tracing::info!(kind = WAKEUP_SWEEP_JOB, "已播种线程唤醒清扫任务");
     }
     Ok(())
 }
@@ -173,6 +197,7 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         AUTOMATION_SWEEP_JOB => run_automation_sweep(state, pool).await,
         AUTOMATION_FIRE_JOB => run_automation_fire(state, &job.payload).await,
         COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
+        WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
         other => Err(format!("未注册的任务类型: {other}")),
     };
 
@@ -236,6 +261,27 @@ async fn run_automation_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(
     )
     .await
     .map_err(|err| format!("自排下一次自动化清扫失败: {err}"))?;
+    Ok(())
+}
+
+/// 认领到期唤醒并起回合，然后把下一次清扫排进 `jobs` 表（5 秒后）。
+///
+/// 认领（含置 `fired`）在 store 的 `for update skip locked` 里完成；
+/// 起回合失败只记日志，不回滚成 `pending`——否则线程忙的时候会每 5 秒重烧一次。
+async fn run_wakeup_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    let fired = roostbot_api::thread_lifecycle::sweep_wakeups(state, WAKEUP_SWEEP_BATCH).await?;
+    if fired > 0 {
+        tracing::info!(fired, "唤醒调度：已起回合");
+    }
+
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        WAKEUP_SWEEP_JOB,
+        &serde_json::json!({}),
+        Some(Utc::now() + WAKEUP_SWEEP_INTERVAL),
+    )
+    .await
+    .map_err(|err| format!("自排下一次唤醒清扫失败: {err}"))?;
     Ok(())
 }
 

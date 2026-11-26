@@ -214,7 +214,8 @@ impl Harness {
                     settings: ThreadSettings::default(),
                     updated_at: String::new(),
                 },
-                user,
+                // 与 `auth.rs` 的派生一致：HTTP 面的 owner 是 `user-<token>`。
+                &format!("user-{user}"),
             )
             .await
             .expect("落线程");

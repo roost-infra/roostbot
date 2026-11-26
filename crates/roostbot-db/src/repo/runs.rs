@@ -5,7 +5,7 @@
 //! - 终结用 CAS：`UPDATE … WHERE id = $1 AND status = 'running'`，只有一次能成功。
 
 use chrono::{DateTime, Utc};
-use roostbot_core::{RunId, ThreadId};
+use roostbot_core::{RunId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
@@ -38,6 +38,19 @@ impl RunStatusDb {
     pub const fn is_terminal(self) -> bool {
         !matches!(self, Self::Queued | Self::Running)
     }
+
+    /// 从数据库文本解析。未知取值按 `Failed` 处理（读路径不把坏数据当成功）。
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "cancelled" => Self::Cancelled,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Failed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -69,22 +82,25 @@ impl RunRepo {
     /// 用调用方已经生成好的 `run_id` 落一行 running。
     ///
     /// 与 [`RunRepo::create`] 的区别：id 由上层（HTTP 已回给客户端）决定。
-    /// 冲突时静默跳过（重放 / 重复 append 不应让回合失败）。
+    /// `turn_id` 在 `TurnStarted` 落库时补齐（准入时还没有 turn id）；
+    /// 同一个 run 重复写入不覆盖已有的 `turn_id`。
     pub async fn start_with_id(
         pool: &PgPool,
         run_id: RunId,
         thread_id: ThreadId,
+        turn_id: Option<TurnId>,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             // 只忽略**主键**冲突（幂等重放同一个 run_id）。
             // 不能写成裸 `on conflict do nothing`：那会把
             // `runs_one_running_per_thread` 的唯一冲突一起吞掉，
             // 于是"同线程第二个回合"变成静默成功，API 回 503 而不是 409。
-            "insert into runs (id, thread_id, status) values ($1, $2, 'running') \
-             on conflict (id) do nothing",
+            "insert into runs (id, thread_id, turn_id, status) values ($1, $2, $3, 'running') \
+             on conflict (id) do update set turn_id = coalesce(runs.turn_id, excluded.turn_id)",
         )
         .bind(run_id.as_uuid())
         .bind(thread_id.as_uuid())
+        .bind(turn_id.map(|turn_id| turn_id.as_uuid()))
         .execute(pool)
         .await?;
         Ok(())
@@ -116,6 +132,36 @@ impl RunRepo {
         .bind(run_id.as_uuid())
         .fetch_optional(pool)
         .await
+    }
+
+    /// 按 `(thread_id, turn_id)` 反查 run。interrupt / status 依赖这一条。
+    pub async fn run_for_turn(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<Run>, sqlx::Error> {
+        sqlx::query_as::<_, Run>(
+            "select id, thread_id, status, error, started_at, finished_at from runs \
+             where thread_id = $1 and turn_id = $2",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(turn_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 该线程当前 running 的 run（部分唯一索引保证最多一条）。
+    pub async fn running_for_thread(
+        pool: &PgPool,
+        thread_id: ThreadId,
+    ) -> Result<Option<RunId>, sqlx::Error> {
+        let row: Option<(uuid::Uuid,)> = sqlx::query_as(
+            "select id from runs where thread_id = $1 and status = 'running' limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|(id,)| RunId::from_uuid(id)))
     }
 
     /// 追加事件。`(run_id, seq)` 是主键，重复序号会被数据库拒绝。

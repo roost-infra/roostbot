@@ -94,7 +94,12 @@ pub async fn post_message(
     let location = format!("/api/v1/runs/{}", started.run_id);
     let mut response = (
         StatusCode::ACCEPTED,
-        Json(json!({ "run_id": started.run_id, "thread_id": thread_id, "status": "running" })),
+        Json(json!({
+            "run_id": started.run_id,
+            "turn_id": started.turn_id,
+            "thread_id": thread_id,
+            "status": "running"
+        })),
     )
         .into_response();
     response.headers_mut().insert(
@@ -110,14 +115,28 @@ pub async fn post_message(
 /// `turns` 目前只有内存实现会填充（PG 没有 turns 表，见 `docs/contracts/api-v1.md`）。
 pub async fn get_thread(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     Path(thread_id): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
-    let stored = state.stores.thread.load(thread_id).await?;
+    // 归属与软删：别人的、已删的、从未存在的都回同一个 404 对象，
+    // 不区分「不存在」与「无权查看」（避免被当成存在性探针）。
+    match state.stores.thread.owner(thread_id).await? {
+        Some(owner) if owner == principal.user_id => {}
+        _ => return Err(crate::turn::thread_not_found(thread_id)),
+    }
+    let stored = state
+        .stores
+        .thread
+        .load(thread_id)
+        .await
+        .map_err(|err| match err {
+            roostbot_store::StoreError::NotFound(_) => crate::turn::thread_not_found(thread_id),
+            other => other.into(),
+        })?;
     let Some(thread) = stored.thread else {
-        return Err(ApiError::NotFound("线程不存在".to_owned()));
+        return Err(crate::turn::thread_not_found(thread_id));
     };
     // 设置直接从存储读（两种存储都落库，不再需要进程内登记）。
 
@@ -213,12 +232,17 @@ fn seq_from_last_event_id(raw: &str) -> Option<u64> {
 /// 晚到的客户端会拿到 404 —— 此时应当去 `GET /threads/{id}` 取历史。
 pub async fn stream_events(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     Path(thread_id): Path<String>,
     Query(query): Query<EventsQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
+    // 与 `GET /threads/{id}` 同一口径：别人的 / 已软删的线程连事件流都不给。
+    match state.stores.thread.owner(thread_id).await? {
+        Some(owner) if owner == principal.user_id => {}
+        _ => return Err(crate::turn::thread_not_found(thread_id)),
+    }
 
     let run_id = match query.run_id.as_deref() {
         Some(raw) => raw

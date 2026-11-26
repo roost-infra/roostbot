@@ -5,12 +5,19 @@
 //!
 //! `parent_thread_id` 是子代理的父子关系（ADR 0006：子代理就是另一个 thread，
 //! 一列就够），由迁移 `0014_share_links.sql` 加上；子代理的只读查询只读这一列。
+//!
+//! 生命周期（批次 3.5，迁移 `0019_thread_lifecycle.sql`）：
+//! - `archived_at` 非空 = 已归档；`GET /threads` 默认只列未归档；
+//! - `deleted_at` 非空 = 软删；**所有读路径都加 `deleted_at is null`**，
+//!   删除本身是一条 update，历史行保留；
+//! - 列表游标是 `(updated_at, id)`：同毫秒的线程靠 id 兜底，不依赖 offset。
 
 use roostbot_core::ThreadId;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 const THREAD_COLUMNS: &str = "id, user_id, title, workspace_id, parent_thread_id, bot_id, settings, \
+     archived_at::text as archived_at, deleted_at::text as deleted_at, \
      updated_at::text as updated_at";
 
 #[derive(Debug, Clone, FromRow)]
@@ -24,8 +31,22 @@ pub struct ThreadRow {
     /// 非空 = 这条线程属于哪个 bot 身份（批次 6b，见迁移 `0021_bot_identity.sql`）。
     pub bot_id: Option<Uuid>,
     pub settings: serde_json::Value,
+    /// 非空 = 已归档。
+    pub archived_at: Option<String>,
+    /// 非空 = 已软删（历史行仍保留）。
+    pub deleted_at: Option<String>,
     /// RFC 3339（SQL 里 `updated_at::text`）。
     pub updated_at: String,
+}
+
+/// 线程列表游标：上一页最后一条的 `(updated_at, id)`。
+///
+/// PG 只用 `id` 回查该行的 `updated_at`（避免解析时间字符串），
+/// 内存实现两者都用；两条路径的排序键一致。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCursor {
+    pub updated_at: String,
+    pub id: Uuid,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +58,7 @@ impl ThreadRepo {
     /// `parent_thread_id` / `bot_id` 只在首次插入时写入（父线程与身份对已有线程不可变）；
     /// 已存在的行不动它，与 `workspace_id` 的 `coalesce` 语义一致——重复 create 不能把
     /// 子代理"升格"成根线程，也不能把一条已有身份的线程换到别的 bot 上。
+    /// 已软删的行**不复活**：`deleted_at` 保持不变，上层据此回 404。
     pub async fn upsert(
         pool: &PgPool,
         thread_id: ThreadId,
@@ -98,17 +120,61 @@ impl ThreadRepo {
 
     pub async fn get(pool: &PgPool, thread_id: ThreadId) -> Result<Option<ThreadRow>, sqlx::Error> {
         sqlx::query_as::<_, ThreadRow>(&format!(
-            "select {THREAD_COLUMNS} from threads where id = $1"
+            "select {THREAD_COLUMNS} from threads where id = $1 and deleted_at is null"
         ))
         .bind(thread_id.as_uuid())
         .fetch_optional(pool)
         .await
     }
 
+    /// 行存在且已软删。给「已删线程不能再起回合」用：`get` 对两种不存在都返回 `None`，
+    /// 不能据此把「已删」误判成「首次创建」。
+    pub async fn is_deleted(pool: &PgPool, thread_id: ThreadId) -> Result<bool, sqlx::Error> {
+        let (deleted,): (bool,) = sqlx::query_as(
+            "select exists(select 1 from threads where id = $1 and deleted_at is not null)",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_one(pool)
+        .await?;
+        Ok(deleted)
+    }
+
     pub async fn list(pool: &PgPool, limit: usize) -> Result<Vec<ThreadRow>, sqlx::Error> {
         sqlx::query_as::<_, ThreadRow>(&format!(
-            "select {THREAD_COLUMNS} from threads order by updated_at desc limit $1"
+            "select {THREAD_COLUMNS} from threads where deleted_at is null \
+             order by updated_at desc limit $1"
         ))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 分页列表：只列该用户、未删、归档状态匹配的线程。
+    ///
+    /// 游标用 `(updated_at, id) < (cursor.updated_at, cursor.id)` 的行比较；
+    /// `cursor.updated_at` 由子查询按 id 回查（客户端不该传时间串），
+    /// 这样不用在 Rust 侧解析 PostgreSQL 的时间文本。
+    pub async fn list_page(
+        pool: &PgPool,
+        user_id: &str,
+        limit: usize,
+        cursor: Option<ThreadCursor>,
+        archived: bool,
+    ) -> Result<Vec<ThreadRow>, sqlx::Error> {
+        let cursor_id = cursor.as_ref().map(|cursor| cursor.id);
+        sqlx::query_as::<_, ThreadRow>(&format!(
+            "select {columns} from threads t \
+             where t.user_id = $1 and t.deleted_at is null \
+               and (t.archived_at is not null) = $2 \
+               and ($3::uuid is null or (t.updated_at, t.id) < ( \
+                     select c.updated_at, c.id from threads c \
+                     where c.id = $3 and c.user_id = $1)) \
+             order by t.updated_at desc, t.id desc limit $4",
+            columns = THREAD_COLUMNS.replace(", ", ", t."),
+        ))
+        .bind(user_id)
+        .bind(archived)
+        .bind(cursor_id)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(pool)
         .await
@@ -125,7 +191,7 @@ impl ThreadRepo {
     ) -> Result<Vec<ThreadRow>, sqlx::Error> {
         sqlx::query_as::<_, ThreadRow>(&format!(
             "select {THREAD_COLUMNS} from threads \
-             where user_id = $1 and parent_thread_id is not null \
+             where user_id = $1 and parent_thread_id is not null and deleted_at is null \
                and ($2::uuid is null or parent_thread_id = $2) \
              order by updated_at desc limit $3"
         ))
@@ -134,5 +200,68 @@ impl ThreadRepo {
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(pool)
         .await
+    }
+
+    /// 改标题 / 归档状态。不存在的线程返回 `None`。
+    ///
+    /// `title` 的三态：`None` = 不改，`Some(None)` = 清空，`Some(Some(v))` = 写入。
+    pub async fn update(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        title: Option<Option<String>>,
+        archived: Option<bool>,
+    ) -> Result<Option<ThreadRow>, sqlx::Error> {
+        let (set_title, new_title) = match &title {
+            Some(value) => (true, value.clone()),
+            None => (false, None),
+        };
+        let affected = sqlx::query(
+            "update threads set \
+                 title = case when $2 then $3 else title end, \
+                 archived_at = case when $4::boolean is null then archived_at \
+                                    when $4 then now() else null end, \
+                 updated_at = now() \
+             where id = $1 and deleted_at is null",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(set_title)
+        .bind(new_title)
+        .bind(archived)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Ok(None);
+        }
+        Self::get(pool, thread_id).await
+    }
+
+    /// 软删。**同一条 SQL 里挡住在跑的回合**：先查再删会有竞态。
+    ///
+    /// 返回 `true` 表示本次删除生效；`false` 表示行不存在、已删，
+    /// 或仍有 running 的 run——调用方再用 [`ThreadRepo::get`] / [`ThreadRepo::has_running`]
+    /// 区分 404 与 409。
+    pub async fn soft_delete(pool: &PgPool, thread_id: ThreadId) -> Result<bool, sqlx::Error> {
+        let affected = sqlx::query(
+            "update threads t set deleted_at = now(), updated_at = now() \
+             where t.id = $1 and t.deleted_at is null \
+               and not exists (select 1 from runs r \
+                               where r.thread_id = t.id and r.status = 'running')",
+        )
+        .bind(thread_id.as_uuid())
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
+    pub async fn has_running(pool: &PgPool, thread_id: ThreadId) -> Result<bool, sqlx::Error> {
+        let (running,): (bool,) = sqlx::query_as(
+            "select exists(select 1 from runs where thread_id = $1 and status = 'running')",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_one(pool)
+        .await?;
+        Ok(running)
     }
 }

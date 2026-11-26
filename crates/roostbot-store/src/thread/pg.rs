@@ -8,13 +8,15 @@
 //! 依赖它）；子代理就是另一个 thread（ADR 0006），所以没有单独的 agent 表。
 
 use async_trait::async_trait;
-use roostbot_core::{RunId, ThreadId};
+use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_db::{ItemRepo, RunRepo, RunStatusDb, ThreadRepo};
 use roostbot_protocol::{Thread, TurnStatus};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{ThreadEvent, ThreadStore};
+use super::{
+    DeleteOutcome, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
+};
 use crate::{StoreError, StoredThread};
 
 /// 单次加载的历史上限。超过这个量应当走压缩 / 分页（尚未实现）。
@@ -48,6 +50,24 @@ const fn run_status(status: TurnStatus) -> RunStatusDb {
         TurnStatus::Failed => RunStatusDb::Failed,
         TurnStatus::Cancelled => RunStatusDb::Cancelled,
         TurnStatus::Interrupted => RunStatusDb::Interrupted,
+    }
+}
+
+/// `runs.status` → 协议 turn 状态（running 的回合也算一个显式状态）。
+const fn turn_status(status: RunStatusDb) -> TurnStatus {
+    match status {
+        RunStatusDb::Running | RunStatusDb::Queued => TurnStatus::Running,
+        RunStatusDb::Completed => TurnStatus::Completed,
+        RunStatusDb::Failed => TurnStatus::Failed,
+        RunStatusDb::Cancelled => TurnStatus::Cancelled,
+        RunStatusDb::Interrupted => TurnStatus::Interrupted,
+    }
+}
+
+fn summary_from_row(row: &roostbot_db::repo::threads::ThreadRow) -> ThreadSummary {
+    ThreadSummary {
+        thread: thread_from_row(row),
+        archived: row.archived_at.is_some(),
     }
 }
 
@@ -88,8 +108,9 @@ impl ThreadStore for PgThreadStore {
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError> {
         match event {
             // turn 没有独立的表：起跑时保证 run 行存在（items.run_id 有外键）。
+            // `TurnStarted` 把 `turn_id` 补到 run 行上，interrupt / status 才能反查。
             ThreadEvent::TurnStarted(turn) => {
-                RunRepo::start_with_id(&self.pool, turn.run_id, thread_id)
+                RunRepo::start_with_id(&self.pool, turn.run_id, thread_id, Some(turn.id))
                     .await
                     .map_err(|err| db_error(&err))
             }
@@ -128,7 +149,7 @@ impl ThreadStore for PgThreadStore {
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError> {
         // 权威在数据库：部分唯一索引 `runs_one_running_per_thread`。
         // 唯一冲突 = 该线程已有在跑的回合 → 409 turn_in_progress。
-        match RunRepo::start_with_id(&self.pool, run_id, thread_id).await {
+        match RunRepo::start_with_id(&self.pool, run_id, thread_id, None).await {
             Ok(()) => Ok(()),
             Err(err) if is_unique_violation(&err) => {
                 Err(StoreError::Conflict("该线程已有在跑的回合".to_owned()))
@@ -174,6 +195,97 @@ impl ThreadStore for PgThreadStore {
         ThreadRepo::stamp_bot(&self.pool, thread_id, bot_id, force)
             .await
             .map_err(|err| db_error(&err))
+    }
+
+    async fn deleted(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
+        ThreadRepo::is_deleted(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn list_page(
+        &self,
+        user_id: &str,
+        limit: usize,
+        cursor: Option<ThreadCursor>,
+        archived: bool,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        let rows = ThreadRepo::list_page(
+            &self.pool,
+            user_id,
+            limit,
+            cursor.map(|cursor| roostbot_db::ThreadCursor {
+                updated_at: cursor.updated_at,
+                id: cursor.id.as_uuid(),
+            }),
+            archived,
+        )
+        .await
+        .map_err(|err| db_error(&err))?;
+        Ok(rows.iter().map(summary_from_row).collect())
+    }
+
+    async fn update_thread(
+        &self,
+        thread_id: ThreadId,
+        title: Option<Option<String>>,
+        archived: Option<bool>,
+    ) -> Result<ThreadSummary, StoreError> {
+        let row = ThreadRepo::update(&self.pool, thread_id, title, archived)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or(StoreError::NotFound(thread_id))?;
+        Ok(summary_from_row(&row))
+    }
+
+    async fn soft_delete(&self, thread_id: ThreadId) -> Result<DeleteOutcome, StoreError> {
+        if ThreadRepo::soft_delete(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            return Ok(DeleteOutcome::Deleted);
+        }
+        if ThreadRepo::has_running(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            return Ok(DeleteOutcome::Busy);
+        }
+        Ok(DeleteOutcome::NotFound)
+    }
+
+    async fn run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<TurnRun>, StoreError> {
+        Ok(RunRepo::run_for_turn(&self.pool, thread_id, turn_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(|run| TurnRun {
+                run_id: RunId::from_uuid(run.id),
+                status: turn_status(RunStatusDb::parse(&run.status)),
+            }))
+    }
+
+    async fn running_run(&self, thread_id: ThreadId) -> Result<Option<RunId>, StoreError> {
+        RunRepo::running_for_thread(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError> {
+        let row = ThreadRepo::get(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or(StoreError::NotFound(thread_id))?;
+        let count = ItemRepo::count_by_thread(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(ThreadStats {
+            item_count: u64::try_from(count).unwrap_or(0),
+            last_activity_at: Some(row.updated_at).filter(|value| !value.is_empty()),
+        })
     }
 }
 
