@@ -1,17 +1,18 @@
 #!/usr/bin/env node
-// 生成 docs/progress.html：把契约总表、已实现路由、批次计划合成一张可读的进度看板。
+// 生成 docs/progress.html：把契约总表、已实现路由、批次规格合成一张进度看板。
 //
-// 数据源（全部是仓库里的既有文件，不手写数字）：
-//   contract/api-contract.json      342 条前端调用 → 后端契约
+// 数据源（全部是仓库里既有文件，不手写数字）：
+//   contract/api-contract.json        342 条前端调用 → 后端契约
 //   contract/implemented-routes.json  --dump-routes 的输出
-//   docs/batches/README.md          批次归属（这里用模块 → 批次的映射表）
+//   contract/v1-scope.md              每条路由的决策（替换/简化/保留/暂缓）
+//   scripts/batches.data.mjs          批次规格（与 gen-batch-docs.mjs 共用）
 //
 // 用法：node scripts/gen-progress.mjs [--check]
-//   --check 只校验生成结果与磁盘上的一致（不给 CI 用，供人手动确认）
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BATCHES } from './batches.data.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => JSON.parse(readFileSync(join(ROOT, p), 'utf8'));
@@ -21,34 +22,14 @@ const implemented = new Set(
   read('contract/implemented-routes.json').map((r) => `${r.method} ${r.path}`),
 );
 
-// 模块 → 批次。这里刻意手写：批次是"人的决策"，不该从路径猜。
-const batchOf = {
-  workspaces: '1 工作区与文件',
-  users: '2 用户中心',
-  threads: '3 线程与审批',
-  artifacts: '4 制品',
-  mcp: '5 MCP',
-  bots: '6 多智能体（bot/room/dm）',
-  rooms: '6 多智能体（bot/room/dm）',
-  dm: '6 多智能体（bot/room/dm）',
-  automations: '7 自动化',
-  'market-data': '8 行情与记忆',
-  market: '8 行情与记忆',
-  memo: '8 行情与记忆',
-  memory: '8 行情与记忆',
-  knowledge: '8 行情与记忆',
-  skills: '8 行情与记忆',
-  insights: '8 行情与记忆',
-  'claude-code': '9 支线集成',
-  wechat: '9 支线集成',
-  plugins: '9 支线集成',
-  'public': '9 支线集成',
-  'content-desk': '9 支线集成',
-  news: '9 支线集成',
-  share: '9 支线集成',
-};
+// 决策表：一条路由是"设计上被取代/暂缓"还是"真的待办"
+const decisions = new Map();
+for (const m of readFileSync(join(ROOT, 'contract/v1-scope.md'), 'utf8').matchAll(
+  /^\| (GET|POST|PUT|PATCH|DELETE) \| `([^`]+)` \| (替换|保留|简化|暂缓|待定) \|/gm,
+)) {
+  decisions.set(`${m[1]} /api/v1${m[2]}`, m[3]);
+}
 
-// 明确不做 / 移交（与 docs/batches/README.md §4 对齐）
 const excluded = {
   'GET /api/v1/workspaces/quota': '移交 roost-console',
   'GET /api/v1/mcp/brokerages': '券商连接不做',
@@ -56,89 +37,82 @@ const excluded = {
   'GET /api/v1/mcp/brokerages/{name}/icon': '券商连接不做',
 };
 
-// 在飞：批次 3 的审批三条（工作树 feat/batch3-approvals）
-const inflight = new Set([
-  'GET /api/v1/threads/{thread_id}/approvals',
-  'GET /api/v1/approvals/{approval_id}',
-  'POST /api/v1/approvals/{approval_id}/answer',
-]);
-
-const moduleOf = (path) => {
-  const m = path.match(/^\/api\/(?:v\d+\/)?([a-z0-9-]+)/);
-  return m ? m[1] : 'other';
-};
-
 const rows = contract.map((r) => {
   const key = `${r.method} ${r.path}`;
-  const mod = moduleOf(r.path);
   const done = implemented.has(key);
-  const fly = inflight.has(key);
-  const ex = excluded[key];
+  const decision = decisions.get(key) ?? '保留';
+  const batch = BATCHES.find((b) => b.patterns.some((p) => p.test(r.path)));
+  let status = 'todo';
+  if (done) status = 'done';
+  else if (excluded[key]) status = 'excluded';
+  else if (decision === '替换') status = 'replaced';
+  else if (decision === '暂缓') status = 'deferred';
   return {
     method: r.method,
     path: r.path,
-    module: mod,
-    batch: batchOf[mod] ?? '未排期',
-    status: done ? 'done' : fly ? 'inflight' : ex ? 'excluded' : 'todo',
-    note: ex ?? '',
+    batch: batch ? `${batch.id} ${batch.title}` : '未排期',
+    batchId: batch?.id ?? '99',
+    slug: batch?.slug ?? 'unassigned',
+    status,
+    note: excluded[key] ?? (decision === '替换' ? '被 thread/turn/item 取代' : decision === '暂缓' ? 'v1 暂缓' : ''),
   };
 });
 
-// 我们自己新增、dsalpha 总表里没有的接口（健康检查、模型别名、审批…）
-const contractKeys = new Set(contract.map((r) => `${r.method} ${r.path}`));
-const extra = [...implemented].filter((k) => !contractKeys.has(k)).sort();
-
-const counts = { done: 0, inflight: 0, excluded: 0, todo: 0 };
+const counts = { done: 0, todo: 0, replaced: 0, deferred: 0, excluded: 0 };
 for (const r of rows) counts[r.status] += 1;
 const total = rows.length;
 
+// 我们自己新增、dsalpha 总表里没有的接口
+const contractKeys = new Set(contract.map((r) => `${r.method} ${r.path}`));
+const extra = [...implemented].filter((k) => !contractKeys.has(k)).sort();
+
 const byBatch = new Map();
+for (const b of BATCHES) byBatch.set(`${b.id} ${b.title}`, { spec: b, rows: [] });
 for (const r of rows) {
-  if (!byBatch.has(r.batch)) byBatch.set(r.batch, []);
-  byBatch.get(r.batch).push(r);
+  if (!byBatch.has(r.batch)) byBatch.set(r.batch, { spec: null, rows: [] });
+  byBatch.get(r.batch).rows.push(r);
 }
-const batchOrder = [...byBatch.keys()].sort();
 
 const esc = (s) =>
   String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
-const badge = (status) =>
-  ({
-    done: '<span class="b done">已完成</span>',
-    inflight: '<span class="b fly">在飞</span>',
-    excluded: '<span class="b ex">不做</span>',
-    todo: '<span class="b todo">未开始</span>',
-  })[status];
+const ICON = { done: '✅', todo: '☐', replaced: '⇄', deferred: '⊘', excluded: '⊖' };
+const LABEL = { done: '已实现', todo: '待实现', replaced: '已取代', deferred: '暂缓', excluded: '不做/移交' };
 
-const batchTable = batchOrder
-  .map((b) => {
-    const list = byBatch.get(b);
+const batchRows = [...byBatch.entries()]
+  .sort((a, b) => a[0].localeCompare(b[0]))
+  .map(([name, { spec, rows: list }]) => {
     const done = list.filter((r) => r.status === 'done').length;
-    const fly = list.filter((r) => r.status === 'inflight').length;
-    const pct = Math.round((done / list.length) * 100);
+    const pct = list.length ? Math.round((done / list.length) * 100) : 0;
+    const link = spec ? `<a href="./batches/batch-${spec.id}-${spec.slug}.md">batch-${spec.id}</a>` : '—';
     return `<tr>
-      <td>${esc(b)}</td><td>${list.length}</td><td>${done}</td><td>${fly}</td>
+      <td>${esc(name)}</td>
+      <td>${list.length}</td>
+      <td>${done}</td>
       <td><div class="bar"><i style="width:${pct}%"></i></div><span class="pct">${pct}%</span></td>
+      <td>${link}</td>
     </tr>`;
   })
   .join('\n');
 
-const sections = batchOrder
-  .map((b) => {
-    const list = byBatch.get(b);
+const sections = [...byBatch.entries()]
+  .sort((a, b) => a[0].localeCompare(b[0]))
+  .map(([name, { spec, rows: list }]) => {
     const items = list
+      .sort((x, y) => x.path.localeCompare(y.path))
       .map(
         (r) => `<li class="row ${r.status}">
-          <input type="checkbox" ${r.status === 'done' ? 'checked' : ''} disabled>
+          <span class="ic">${ICON[r.status]}</span>
           <code>${esc(r.method)}</code>
           <span class="path">${esc(r.path.replace('/api/v1/', '/'))}</span>
-          ${badge(r.status)}
+          <span class="b ${r.status}">${LABEL[r.status]}</span>
           ${r.note ? `<span class="note">${esc(r.note)}</span>` : ''}
         </li>`,
       )
       .join('\n');
-    return `<details ${b.startsWith('1 ') || b.startsWith('3 ') ? 'open' : ''}>
-      <summary>${esc(b)} <span class="muted">(${list.length})</span></summary>
+    const open = spec && (spec.id === '01' || spec.id === '03') ? 'open' : '';
+    return `<details ${open}>
+      <summary>${esc(name)} <span class="muted">(${list.length})</span></summary>
       <ul class="rows">${items}</ul>
     </details>`;
   })
@@ -150,12 +124,13 @@ const html = `<!doctype html>
 <title>roostbot 进度看板</title>
 <style>
   :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --fg:#e6e8ee; --muted:#8b93a7;
-          --done:#3fb950; --fly:#d29922; --todo:#4a5163; --ex:#7d8590; }
+          --done:#3fb950; --todo:#4a5163; --replaced:#a371f7; --deferred:#7d8590; --ex:#f0883e; }
   * { box-sizing:border-box }
   body { margin:0; padding:32px; background:var(--bg); color:var(--fg);
          font:14px/1.6 ui-sans-serif,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif }
   h1 { margin:0 0 4px; font-size:22px }
   .sub { color:var(--muted); margin-bottom:24px }
+  .sub code { color:var(--fg) }
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:24px }
   .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px }
   .card b { display:block; font-size:24px; line-height:1.2 }
@@ -174,40 +149,48 @@ const html = `<!doctype html>
   .muted { color:var(--muted); font-weight:400 }
   ul.rows { list-style:none; margin:10px 0 0; padding:0 }
   .row { display:flex; align-items:center; gap:10px; padding:4px 0; border-top:1px dashed var(--line) }
-  .row code { color:var(--fly); min-width:58px }
+  .row .ic { width:16px; text-align:center }
+  .row code { color:#d2a8ff; min-width:58px }
   .row .path { color:var(--fg); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px }
-  .row.done .path { color:var(--muted); text-decoration:line-through }
-  .b { margin-left:auto; font-size:11px; padding:1px 8px; border-radius:999px; border:1px solid var(--line) }
-  .b.done { color:var(--done); border-color:#1f4029 } .b.fly { color:var(--fly); border-color:#4a3a12 }
-  .b.todo { color:var(--muted) } .b.ex { color:var(--ex); border-color:#333 }
-  .note { color:var(--ex); font-size:12px; margin-left:8px }
+  .row.done .path { color:var(--muted) }
+  .row.replaced .path, .row.deferred .path { color:var(--muted); text-decoration:line-through }
+  .b { margin-left:auto; font-size:11px; padding:1px 8px; border-radius:999px; border:1px solid var(--line); white-space:nowrap }
+  .b.done { color:var(--done); border-color:#1f4029 }
+  .b.todo { color:var(--muted) }
+  .b.replaced { color:var(--replaced); border-color:#3a2d5a }
+  .b.deferred { color:var(--deferred); border-color:#333 }
+  .b.excluded { color:var(--ex); border-color:#4a3320 }
+  .note { color:var(--muted); font-size:12px }
   footer { color:var(--muted); font-size:12px; margin-top:24px }
   a { color:#58a6ff }
 </style></head>
 <body>
 <h1>roostbot 进度看板</h1>
-<div class="sub">数据来自 <code>contract/api-contract.json</code>（${total} 条）与 <code>--dump-routes</code>。
-重新生成：<code>node scripts/gen-progress.mjs</code></div>
+<div class="sub">数据来自 <code>contract/api-contract.json</code>（${total} 条）、
+<code>contract/v1-scope.md</code>（决策）与 <code>--dump-routes</code>（已实现）。
+重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
   <div class="card"><b>${counts.done} / ${total}</b><span>契约命中（${((counts.done / total) * 100).toFixed(1)}%）</span></div>
-  <div class="card"><b>${counts.inflight}</b><span>在飞（批次 3 审批）</span></div>
-  <div class="card"><b>${counts.todo}</b><span>未开始</span></div>
-  <div class="card"><b>${counts.excluded}</b><span>移交 / 不做</span></div>
+  <div class="card"><b>${counts.todo}</b><span>待实现</span></div>
+  <div class="card"><b>${counts.replaced}</b><span>已取代（设计如此）</span></div>
+  <div class="card"><b>${counts.deferred + counts.excluded}</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>${extra.length}</b><span>新增接口（总表外）</span></div>
 </div>
 
 <table>
-  <thead><tr><th>批次</th><th>条数</th><th>已完成</th><th>在飞</th><th>进度</th></tr></thead>
-  <tbody>${batchTable}</tbody>
+  <thead><tr><th>批次</th><th>条数</th><th>已完成</th><th>进度</th><th>文档</th></tr></thead>
+  <tbody>${batchRows}</tbody>
 </table>
+
+${sections}
 
 <details>
   <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(${extra.length})</span></summary>
   <ul class="rows">
     ${extra
       .map(
-        (k) => `<li class="row done"><input type="checkbox" checked disabled>
+        (k) => `<li class="row done"><span class="ic">✅</span>
           <code>${esc(k.split(' ')[0])}</code>
           <span class="path">${esc(k.split(' ')[1].replace('/api/v1/', '/'))}</span>
           <span class="b done">已实现</span></li>`,
@@ -216,11 +199,9 @@ const html = `<!doctype html>
   </ul>
 </details>
 
-${sections}
-
 <footer>
-  说明：<code>已完成</code> 指 <code>--dump-routes</code> 里有、且与 dsalpha 契约路径一致；
-  「在飞」是尚未合并的工作树分支。新增批次后请同步 <code>scripts/gen-progress.mjs</code> 里的 <code>batchOf</code> 映射。
+  图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓 ｜ ⊖ 不做或已移交。<br>
+  状态判定顺序：已实现 → 明确不做/移交 → 契约决策（替换/暂缓）→ 待实现。
 </footer>
 </body></html>
 `;
@@ -233,4 +214,7 @@ if (process.argv.includes('--check')) {
   process.exit(same ? 0 : 1);
 }
 writeFileSync(out, html);
-console.log(`docs/progress.html 已生成：done=${counts.done} inflight=${counts.inflight} todo=${counts.todo} excluded=${counts.excluded}`);
+console.log(
+  `docs/progress.html 已生成：done=${counts.done} todo=${counts.todo} replaced=${counts.replaced} ` +
+  `deferred=${counts.deferred} excluded=${counts.excluded} extra=${extra.length}`,
+);

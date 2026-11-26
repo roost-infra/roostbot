@@ -4,12 +4,13 @@
 <title>roostbot 进度看板</title>
 <style>
   :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --fg:#e6e8ee; --muted:#8b93a7;
-          --done:#3fb950; --fly:#d29922; --todo:#4a5163; --ex:#7d8590; }
+          --done:#3fb950; --todo:#4a5163; --replaced:#a371f7; --deferred:#7d8590; --ex:#f0883e; }
   * { box-sizing:border-box }
   body { margin:0; padding:32px; background:var(--bg); color:var(--fg);
          font:14px/1.6 ui-sans-serif,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif }
   h1 { margin:0 0 4px; font-size:22px }
   .sub { color:var(--muted); margin-bottom:24px }
+  .sub code { color:var(--fg) }
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:24px }
   .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px }
   .card b { display:block; font-size:24px; line-height:1.2 }
@@ -28,2554 +29,2590 @@
   .muted { color:var(--muted); font-weight:400 }
   ul.rows { list-style:none; margin:10px 0 0; padding:0 }
   .row { display:flex; align-items:center; gap:10px; padding:4px 0; border-top:1px dashed var(--line) }
-  .row code { color:var(--fly); min-width:58px }
+  .row .ic { width:16px; text-align:center }
+  .row code { color:#d2a8ff; min-width:58px }
   .row .path { color:var(--fg); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px }
-  .row.done .path { color:var(--muted); text-decoration:line-through }
-  .b { margin-left:auto; font-size:11px; padding:1px 8px; border-radius:999px; border:1px solid var(--line) }
-  .b.done { color:var(--done); border-color:#1f4029 } .b.fly { color:var(--fly); border-color:#4a3a12 }
-  .b.todo { color:var(--muted) } .b.ex { color:var(--ex); border-color:#333 }
-  .note { color:var(--ex); font-size:12px; margin-left:8px }
+  .row.done .path { color:var(--muted) }
+  .row.replaced .path, .row.deferred .path { color:var(--muted); text-decoration:line-through }
+  .b { margin-left:auto; font-size:11px; padding:1px 8px; border-radius:999px; border:1px solid var(--line); white-space:nowrap }
+  .b.done { color:var(--done); border-color:#1f4029 }
+  .b.todo { color:var(--muted) }
+  .b.replaced { color:var(--replaced); border-color:#3a2d5a }
+  .b.deferred { color:var(--deferred); border-color:#333 }
+  .b.excluded { color:var(--ex); border-color:#4a3320 }
+  .note { color:var(--muted); font-size:12px }
   footer { color:var(--muted); font-size:12px; margin-top:24px }
   a { color:#58a6ff }
 </style></head>
 <body>
 <h1>roostbot 进度看板</h1>
-<div class="sub">数据来自 <code>contract/api-contract.json</code>（342 条）与 <code>--dump-routes</code>。
-重新生成：<code>node scripts/gen-progress.mjs</code></div>
+<div class="sub">数据来自 <code>contract/api-contract.json</code>（342 条）、
+<code>contract/v1-scope.md</code>（决策）与 <code>--dump-routes</code>（已实现）。
+重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
   <div class="card"><b>47 / 342</b><span>契约命中（13.7%）</span></div>
-  <div class="card"><b>0</b><span>在飞（批次 3 审批）</span></div>
-  <div class="card"><b>291</b><span>未开始</span></div>
-  <div class="card"><b>4</b><span>移交 / 不做</span></div>
+  <div class="card"><b>272</b><span>待实现</span></div>
+  <div class="card"><b>13</b><span>已取代（设计如此）</span></div>
+  <div class="card"><b>10</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>12</b><span>新增接口（总表外）</span></div>
 </div>
 
 <table>
-  <thead><tr><th>批次</th><th>条数</th><th>已完成</th><th>在飞</th><th>进度</th></tr></thead>
+  <thead><tr><th>批次</th><th>条数</th><th>已完成</th><th>进度</th><th>文档</th></tr></thead>
   <tbody><tr>
-      <td>1 工作区与文件</td><td>55</td><td>17</td><td>0</td>
-      <td><div class="bar"><i style="width:31%"></i></div><span class="pct">31%</span></td>
+      <td>01 工作区与文件</td>
+      <td>22</td>
+      <td>11</td>
+      <td><div class="bar"><i style="width:50%"></i></div><span class="pct">50%</span></td>
+      <td><a href="./batches/batch-01-workspaces-files.md">batch-01</a></td>
     </tr>
 <tr>
-      <td>2 用户中心</td><td>25</td><td>9</td><td>0</td>
-      <td><div class="bar"><i style="width:36%"></i></div><span class="pct">36%</span></td>
+      <td>02 用户中心</td>
+      <td>26</td>
+      <td>9</td>
+      <td><div class="bar"><i style="width:35%"></i></div><span class="pct">35%</span></td>
+      <td><a href="./batches/batch-02-users.md">batch-02</a></td>
     </tr>
 <tr>
-      <td>3 线程与审批</td><td>32</td><td>2</td><td>0</td>
+      <td>03 线程、回合与审批</td>
+      <td>32</td>
+      <td>2</td>
       <td><div class="bar"><i style="width:6%"></i></div><span class="pct">6%</span></td>
+      <td><a href="./batches/batch-03-threads-approvals.md">batch-03</a></td>
     </tr>
 <tr>
-      <td>4 制品</td><td>19</td><td>12</td><td>0</td>
+      <td>04 制品</td>
+      <td>19</td>
+      <td>12</td>
       <td><div class="bar"><i style="width:63%"></i></div><span class="pct">63%</span></td>
+      <td><a href="./batches/batch-04-artifacts.md">batch-04</a></td>
     </tr>
 <tr>
-      <td>5 MCP</td><td>28</td><td>6</td><td>0</td>
-      <td><div class="bar"><i style="width:21%"></i></div><span class="pct">21%</span></td>
+      <td>05 MCP（工作区级配置）</td>
+      <td>34</td>
+      <td>12</td>
+      <td><div class="bar"><i style="width:35%"></i></div><span class="pct">35%</span></td>
+      <td><a href="./batches/batch-05-mcp.md">batch-05</a></td>
     </tr>
 <tr>
-      <td>6 多智能体（bot/room/dm）</td><td>26</td><td>0</td><td>0</td>
+      <td>06 多智能体（bot / room / dm）</td>
+      <td>26</td>
+      <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
+      <td><a href="./batches/batch-06-multi-agent.md">batch-06</a></td>
     </tr>
 <tr>
-      <td>7 自动化</td><td>13</td><td>0</td><td>0</td>
+      <td>07 自动化</td>
+      <td>13</td>
+      <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
+      <td><a href="./batches/batch-07-automations.md">batch-07</a></td>
     </tr>
 <tr>
-      <td>8 行情与记忆</td><td>42</td><td>0</td><td>0</td>
+      <td>08 行情、记忆与技能</td>
+      <td>46</td>
+      <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
+      <td><a href="./batches/batch-08-market-memory.md">batch-08</a></td>
     </tr>
 <tr>
-      <td>9 支线集成</td><td>39</td><td>0</td><td>0</td>
+      <td>09 支线集成</td>
+      <td>92</td>
+      <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
+      <td><a href="./batches/batch-09-integrations.md">batch-09</a></td>
     </tr>
 <tr>
-      <td>未排期</td><td>63</td><td>1</td><td>0</td>
-      <td><div class="bar"><i style="width:2%"></i></div><span class="pct">2%</span></td>
+      <td>未排期</td>
+      <td>32</td>
+      <td>1</td>
+      <td><div class="bar"><i style="width:3%"></i></div><span class="pct">3%</span></td>
+      <td>—</td>
     </tr></tbody>
 </table>
+
+<details open>
+      <summary>01 工作区与文件 <span class="muted">(22)</span></summary>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>DELETE</code>
+          <span class="path">/workspaces/{workspace_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/workspaces/{workspace_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>DELETE</code>
+          <span class="path">/workspaces/{workspace_id}/files</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/files</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/files/backup</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/files/backup-status</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/files/download</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/files/download-url</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/files/read</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/files/resolve</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/files/restore-choice</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/files/upload</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/files/uploads</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}/complete</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}/parts</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/workspaces/{workspace_id}/files/write</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/home</span>
+          <span class="b done">已实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>02 用户中心 <span class="muted">(26)</span></summary>
+      <ul class="rows"><li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/api/auth/models</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/auth/sync</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/users/me</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/users/me</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/users/me/api-keys</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/users/me/api-keys</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>DELETE</code>
+          <span class="path">/users/me/api-keys/{provider}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/users/me/avatar</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/users/me/portfolio</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/users/me/portfolio</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/users/me/portfolio/{holding_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/users/me/portfolio/{holding_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/users/me/preferences</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/users/me/preferences</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/users/me/preferences</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/users/me/thread-events</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/users/me/trading-permission</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/users/me/trading-permission</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/users/me/watchlists</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/users/me/watchlists</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/users/me/watchlists/{watchlist_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/users/me/watchlists/{watchlist_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/users/me/watchlists/{watchlist_id}/items</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/users/me/watchlists/{watchlist_id}/items</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/users/me/watchlists/{watchlist_id}/items/{item_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/users/me/watchlists/{watchlist_id}/items/{item_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details open>
+      <summary>03 线程、回合与审批 <span class="muted">(32)</span></summary>
+      <ul class="rows"><li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/threads/{thread_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/threads/{thread_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/cancel</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/commands</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/commands/{command_id}/stop</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/threads/{thread_id}/feedback</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/feedback</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/feedback</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/market-watch</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/messages</span>
+          <span class="b done">已实现</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/messages/stream</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/offload</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/retry</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/seen</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/share</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/share</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/status</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/stream</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/summarize</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/tasks/{task_id}/cancel</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/tasks/{task_id}/history</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/tasks/{task_id}/messages</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/tasks/{task_id}/status</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/turns</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/wakeups</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/threads/{thread_id}/wakeups/cancel</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>GET</code>
+          <span class="path">/threads/{thread_id}/watch</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/threads/dispatches/liveness</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>POST</code>
+          <span class="path">/threads/messages</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li></ul>
+    </details>
+<details >
+      <summary>04 制品 <span class="muted">(19)</span></summary>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/artifacts/{artifact_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PATCH</code>
+          <span class="path">/artifacts/{artifact_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>DELETE</code>
+          <span class="path">/artifacts/{artifact_id}/binding</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/artifacts/{artifact_id}/binding</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/artifacts/{artifact_id}/comments</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/comments</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>DELETE</code>
+          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PATCH</code>
+          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}/messages</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}/read</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/comments/read</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/artifacts/{artifact_id}/destinations</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/grant</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/left-out</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/publish</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/status</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/artifacts/{artifact_id}/unshare</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/artifacts/{artifact_id}/versions</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/artifacts/threads/{thread_id}/queued-comments</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>05 MCP（工作区级配置） <span class="muted">(34)</span></summary>
+      <ul class="rows"><li class="row excluded">
+          <span class="ic">⊖</span>
+          <code>GET</code>
+          <span class="path">/mcp/brokerages</span>
+          <span class="b excluded">不做/移交</span>
+          <span class="note">券商连接不做</span>
+        </li>
+<li class="row excluded">
+          <span class="ic">⊖</span>
+          <code>PATCH</code>
+          <span class="path">/mcp/brokerages/{name}/enabled</span>
+          <span class="b excluded">不做/移交</span>
+          <span class="note">券商连接不做</span>
+        </li>
+<li class="row excluded">
+          <span class="ic">⊖</span>
+          <code>GET</code>
+          <span class="path">/mcp/brokerages/{name}/icon</span>
+          <span class="b excluded">不做/移交</span>
+          <span class="note">券商连接不做</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/mcp/builtin-servers</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/mcp/builtin-servers/{name}/enabled</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/mcp/builtin-servers/{name}/tools</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/mcp/oauth/callback</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/mcp/oauth/start-pending</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/mcp/oauth/start-pending/upload</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/mcp/servers</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/mcp/servers</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/mcp/servers/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/mcp/servers/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/mcp/servers/{name}/binding</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/mcp/servers/{name}/enabled</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/mcp/servers/{name}/new-workspaces</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/mcp/servers/{name}/oauth</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/mcp/servers/{name}/oauth/refresh-schemas</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/mcp/servers/{name}/oauth/start</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/mcp/servers/{name}/tools</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/mcp/servers/import</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/mcp/servers/probe</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/mcp/vault/blueprints</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/mcp/vault/secrets</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/mcp/vault/secrets</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>DELETE</code>
+          <span class="path">/mcp/vault/secrets/{name}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/mcp/vault/secrets/{name}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/mcp/vault/secrets/{name}/reveal</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/mcp/servers</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/mcp/servers</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}/discover</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PATCH</code>
+          <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}/enabled</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/mcp/servers/import</span>
+          <span class="b done">已实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>06 多智能体（bot / room / dm） <span class="muted">(26)</span></summary>
+      <ul class="rows"><li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/bots</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/bots</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/bots/{bot_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/bots/{bot_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/bots/{bot_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/bots/messages</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>GET</code>
+          <span class="path">/bots/messages/stream</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/dm/contacts</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/dm/contacts/{peer_bot_id}/block</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/dm/contacts/{peer_bot_id}/send</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/dm/invites</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/dm/invites</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/dm/invites/{invite_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/dm/requests</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/dm/requests/{peer_bot_id}/accept</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/dm/requests/{peer_bot_id}/decline</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/dm/sent</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/rooms</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/rooms</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/rooms/{room_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/rooms/{room_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/rooms/{room_id}/log</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/rooms/{room_id}/members</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/rooms/{room_id}/members/{bot_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/rooms/{room_id}/messages</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/rooms/{room_id}/stream</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>07 自动化 <span class="muted">(13)</span></summary>
+      <ul class="rows"><li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/automations</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/automations</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/automations/{automation_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/automations/{automation_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/automations/{automation_id}/executions</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/automations/{automation_id}/executions/{execution_id}/dismiss</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/automations/{automation_id}/executions/{execution_id}/skip</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/automations/{automation_id}/pause</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/automations/{automation_id}/resume</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/automations/{automation_id}/trigger</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/automations/delivery-default</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/automations/delivery-options</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/automations/executions</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>08 行情、记忆与技能 <span class="muted">(46)</span></summary>
+      <ul class="rows"><li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/insights/{market_insight_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/insights/generate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/insights/today</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/knowledge/notes</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/knowledge/notes/{path:path}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/knowledge/search</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/knowledge/summary</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/bars/{instrument}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/daily/indexes/{symbol}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/daily/stocks/{symbol}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/intraday/indexes/{symbol}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/intraday/stocks/{symbol}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/market-status</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/search/stocks</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/snapshots/indexes</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/snapshots/stocks</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/snapshots/stocks/{symbol}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/stocks/{symbol}/analyst-data</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market-data/stocks/{symbol}/overview</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/market-data/stocks/names</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market/bots</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market/bots/{slug}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/market/bots/{slug}/install</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/market/me/installs</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/marketplace</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/memo/user</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/memo/user</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/memo/user/download</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/memo/user/read</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/memo/user/regenerate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/memo/user/upload</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/memo/user/write</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/memory/user</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/memory/user/read</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/memory/workspaces/{workspace_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/memory/workspaces/{workspace_id}/read</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/news</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/news/{article_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/research/quarter/{symbol}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/skills</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/skills</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/skills/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/skills/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/skills/{name}/content</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>POST</code>
+          <span class="path">/skills/{name}/move</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/skills/limits</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>09 支线集成 <span class="muted">(92)</span></summary>
+      <ul class="rows"><li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/billing/roost</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/calendar/earnings</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/claude-code/computers</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/claude-code/computers/{computer_id}/sign-in</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/claude-code/computers/{computer_id}/sign-in/code</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/claude-code/computers/{computer_id}/token</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/claude-code/computers/{computer_id}/token</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/claude-code/custody</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/claude-code/custody</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/claude-code/setup</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/claude-code/sign-in</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/claude-code/sign-in/code</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/claude-code/status</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/claude-code/token</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/claude-code/token</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/computers/{computer_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/computers/{computer_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/always-on</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/browser-quality</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/desktop/screenshot</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/desktop/session</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/computers/{computer_id}/desktop/session/{session_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers/{computer_id}/desktop/sessions</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/desktop/takeover</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers/{computer_id}/events</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/files-backup</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/make-primary</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/reconnect</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/reinstall</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/spec</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers/{computer_id}/ssh</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/start</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/{computer_id}/stop</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers/{computer_id}/storage</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers/providers</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers/ssh/key</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/ssh/pairings</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/computers/ssh/pairings/{token}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/ssh/pairings/{token}/connect</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/computers/ssh/probe</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/connected-apps</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/connected-apps/{slug}/connect</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/connected-apps/accounts/{account_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/connected-apps/key</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/connected-apps/key</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/content-desk/ops</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/content-desk/state</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/features</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/features/{key}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/keys/test</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/oauth/{key}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/oauth/{key}/device/initiate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/oauth/{key}/device/poll</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/oauth/{key}/status</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/oauth/claude/callback</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/oauth/claude/initiate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/page-plugins</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/page-plugins/{plugin_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/plugins</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/plugins</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/plugins/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/plugins/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/plugins/{name}/enabled</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/plugins/{name}/export</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/plugins/{name}/sse-upgrades</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/plugins/{name}/update</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/plugins/{name}/update/upload</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/plugins/upload</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/providers/{provider}/available-models</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/providers/{provider}/models</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/providers/custom/models</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files/download</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files/read</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/public/shared/{share_token}/files/resolve</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files/serve/{path:path}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/replay</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/share-links/{code}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/subagents</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/subagents/{name:path}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/subagents/{name:path}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/wechat/qr-status</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/wechat/qrcode</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/wechat/recent</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/wechat/status</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/wechat/unbind</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/ws/v1/computers/{computer_id}/desktop</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/ws/v1/market-data/aggregates/{market}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/ws/v1/market-data/status</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>未排期 <span class="muted">(32)</span></summary>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/models</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/orders</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/orders/{attempt_id}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/sec-proxy/document</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/users</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/artifacts</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/artifacts</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/chart-annotations</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/duplicate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/events</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/file-grant</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/move</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/move</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/move/cancel</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/refresh</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/browser-control</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/browser-navigate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/browser-view</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/packages</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/preview-health</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/preview-url</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/stats</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/share-links</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/share-links</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/workspaces/{workspace_id}/share-links/{code}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/skills</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/start</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/stop</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row excluded">
+          <span class="ic">⊖</span>
+          <code>GET</code>
+          <span class="path">/workspaces/quota</span>
+          <span class="b excluded">不做/移交</span>
+          <span class="note">移交 roost-console</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/reorder</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
 
 <details>
   <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(12)</span></summary>
   <ul class="rows">
-    <li class="row done"><input type="checkbox" checked disabled>
+    <li class="row done"><span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/approvals/{approval_id}</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/runs/{run_id}</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/approvals</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/events</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/workspaces/home</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}/tools</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/health</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/health/live</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/health/ready</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/v1/models</span>
           <span class="b done">已实现</span></li>
-<li class="row done"><input type="checkbox" checked disabled>
+<li class="row done"><span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/approvals/{approval_id}/answer</span>
           <span class="b done">已实现</span></li>
   </ul>
 </details>
 
-<details open>
-      <summary>1 工作区与文件 <span class="muted">(55)</span></summary>
-      <ul class="rows"><li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/workspaces</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/workspaces</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>DELETE</code>
-          <span class="path">/workspaces/{workspace_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/workspaces/{workspace_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/artifacts</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/artifacts</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/chart-annotations</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/duplicate</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/events</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/file-grant</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>DELETE</code>
-          <span class="path">/workspaces/{workspace_id}/files</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/files</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/files/backup</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/files/backup-status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/files/download</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/files/download-url</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/files/read</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/files/resolve</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/files/restore-choice</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/files/upload</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/files/uploads</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}/complete</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/files/uploads/{upload_id}/parts</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/workspaces/{workspace_id}/files/write</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/mcp/servers</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/mcp/servers</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}/discover</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PATCH</code>
-          <span class="path">/workspaces/{workspace_id}/mcp/servers/{name}/enabled</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/mcp/servers/import</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/move</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/move</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/move/cancel</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/refresh</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/browser-control</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/browser-navigate</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/browser-view</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/packages</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/preview-health</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/preview-url</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/stats</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/share-links</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/share-links</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/workspaces/{workspace_id}/share-links/{code}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/skills</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/start</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/stop</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/home</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row excluded">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/workspaces/quota</span>
-          <span class="b ex">不做</span>
-          <span class="note">移交 roost-console</span>
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/workspaces/reorder</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>2 用户中心 <span class="muted">(25)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/users</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/users/me</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/users/me</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/users/me/api-keys</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/users/me/api-keys</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>DELETE</code>
-          <span class="path">/users/me/api-keys/{provider}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/users/me/avatar</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/users/me/portfolio</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/users/me/portfolio</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/users/me/portfolio/{holding_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/users/me/portfolio/{holding_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/users/me/preferences</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/users/me/preferences</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/users/me/preferences</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/users/me/thread-events</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/users/me/trading-permission</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/users/me/trading-permission</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/users/me/watchlists</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/users/me/watchlists</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/users/me/watchlists/{watchlist_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/users/me/watchlists/{watchlist_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/users/me/watchlists/{watchlist_id}/items</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/users/me/watchlists/{watchlist_id}/items</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/users/me/watchlists/{watchlist_id}/items/{item_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/users/me/watchlists/{watchlist_id}/items/{item_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details open>
-      <summary>3 线程与审批 <span class="muted">(32)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/threads/{thread_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/threads/{thread_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/cancel</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/commands</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/commands/{command_id}/stop</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/threads/{thread_id}/feedback</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/feedback</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/feedback</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/market-watch</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/messages</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/messages/stream</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/offload</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/retry</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/seen</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/share</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/share</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/stream</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/summarize</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/tasks/{task_id}/cancel</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/tasks/{task_id}/history</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/tasks/{task_id}/messages</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/tasks/{task_id}/status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/turns</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/wakeups</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/{thread_id}/wakeups/cancel</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/{thread_id}/watch</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/threads/dispatches/liveness</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/threads/messages</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>4 制品 <span class="muted">(19)</span></summary>
-      <ul class="rows"><li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/artifacts/{artifact_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PATCH</code>
-          <span class="path">/artifacts/{artifact_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>DELETE</code>
-          <span class="path">/artifacts/{artifact_id}/binding</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/artifacts/{artifact_id}/binding</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/artifacts/{artifact_id}/comments</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/comments</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>DELETE</code>
-          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PATCH</code>
-          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}/messages</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/comments/{comment_id}/read</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/comments/read</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/artifacts/{artifact_id}/destinations</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/grant</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/left-out</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/publish</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/artifacts/{artifact_id}/unshare</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/artifacts/{artifact_id}/versions</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/artifacts/threads/{thread_id}/queued-comments</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>5 MCP <span class="muted">(28)</span></summary>
-      <ul class="rows"><li class="row excluded">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/brokerages</span>
-          <span class="b ex">不做</span>
-          <span class="note">券商连接不做</span>
-        </li>
-<li class="row excluded">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/mcp/brokerages/{name}/enabled</span>
-          <span class="b ex">不做</span>
-          <span class="note">券商连接不做</span>
-        </li>
-<li class="row excluded">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/brokerages/{name}/icon</span>
-          <span class="b ex">不做</span>
-          <span class="note">券商连接不做</span>
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/builtin-servers</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/mcp/builtin-servers/{name}/enabled</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/builtin-servers/{name}/tools</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/oauth/callback</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/mcp/oauth/start-pending</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/mcp/oauth/start-pending/upload</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/mcp/servers</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/mcp/servers</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/mcp/servers/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/mcp/servers/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/mcp/servers/{name}/binding</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/mcp/servers/{name}/enabled</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/mcp/servers/{name}/new-workspaces</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/mcp/servers/{name}/oauth</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/mcp/servers/{name}/oauth/refresh-schemas</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/mcp/servers/{name}/oauth/start</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/servers/{name}/tools</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/mcp/servers/import</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/mcp/servers/probe</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/vault/blueprints</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/mcp/vault/secrets</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>POST</code>
-          <span class="path">/mcp/vault/secrets</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>DELETE</code>
-          <span class="path">/mcp/vault/secrets/{name}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>PUT</code>
-          <span class="path">/mcp/vault/secrets/{name}</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/mcp/vault/secrets/{name}/reveal</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>6 多智能体（bot/room/dm） <span class="muted">(26)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/bots</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/bots</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/bots/{bot_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/bots/{bot_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/bots/{bot_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/bots/messages</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/bots/messages/stream</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/dm/contacts</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/dm/contacts/{peer_bot_id}/block</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/dm/contacts/{peer_bot_id}/send</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/dm/invites</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/dm/invites</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/dm/invites/{invite_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/dm/requests</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/dm/requests/{peer_bot_id}/accept</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/dm/requests/{peer_bot_id}/decline</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/dm/sent</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/rooms</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/rooms</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/rooms/{room_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/rooms/{room_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/rooms/{room_id}/log</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/rooms/{room_id}/members</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/rooms/{room_id}/members/{bot_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/rooms/{room_id}/messages</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/rooms/{room_id}/stream</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>7 自动化 <span class="muted">(13)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/automations</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/automations</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/automations/{automation_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/automations/{automation_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/automations/{automation_id}/executions</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/automations/{automation_id}/executions/{execution_id}/dismiss</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/automations/{automation_id}/executions/{execution_id}/skip</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/automations/{automation_id}/pause</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/automations/{automation_id}/resume</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/automations/{automation_id}/trigger</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/automations/delivery-default</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/automations/delivery-options</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/automations/executions</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>8 行情与记忆 <span class="muted">(42)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/insights/{market_insight_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/insights/generate</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/insights/today</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/knowledge/notes</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/knowledge/notes/{path:path}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/knowledge/search</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/knowledge/summary</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/bars/{instrument}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/daily/indexes/{symbol}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/daily/stocks/{symbol}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/intraday/indexes/{symbol}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/intraday/stocks/{symbol}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/market-status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/search/stocks</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/snapshots/indexes</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/snapshots/stocks</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/snapshots/stocks/{symbol}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/stocks/{symbol}/analyst-data</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market-data/stocks/{symbol}/overview</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/market-data/stocks/names</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market/bots</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market/bots/{slug}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/market/bots/{slug}/install</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/market/me/installs</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/memo/user</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/memo/user</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/memo/user/download</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/memo/user/read</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/memo/user/regenerate</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/memo/user/upload</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/memo/user/write</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/memory/user</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/memory/user/read</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/memory/workspaces/{workspace_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/memory/workspaces/{workspace_id}/read</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/skills</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/skills</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/skills/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/skills/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/skills/{name}/content</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/skills/{name}/move</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/skills/limits</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>9 支线集成 <span class="muted">(39)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/claude-code/computers</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/claude-code/computers/{computer_id}/sign-in</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/claude-code/computers/{computer_id}/sign-in/code</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/claude-code/computers/{computer_id}/token</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/claude-code/computers/{computer_id}/token</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/claude-code/custody</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/claude-code/custody</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/claude-code/setup</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/claude-code/sign-in</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/claude-code/sign-in/code</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/claude-code/status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/claude-code/token</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/claude-code/token</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/content-desk/ops</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/content-desk/state</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/news</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/news/{article_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/plugins</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/plugins</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/plugins/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/plugins/{name}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/plugins/{name}/enabled</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/plugins/{name}/export</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/plugins/{name}/sse-upgrades</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/plugins/{name}/update</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/plugins/{name}/update/upload</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/plugins/upload</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files/download</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files/read</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/public/shared/{share_token}/files/resolve</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files/serve/{path:path}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/replay</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/wechat/qr-status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/wechat/qrcode</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/wechat/recent</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/wechat/status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/wechat/unbind</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>未排期 <span class="muted">(63)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/api/auth/models</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/auth/sync</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/billing/roost</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/calendar/earnings</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/computers/{computer_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/computers/{computer_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/always-on</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/browser-quality</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/desktop/screenshot</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/desktop/session</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/computers/{computer_id}/desktop/session/{session_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers/{computer_id}/desktop/sessions</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/desktop/takeover</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers/{computer_id}/events</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/files-backup</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/make-primary</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/reconnect</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/reinstall</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/spec</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers/{computer_id}/ssh</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/start</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/{computer_id}/stop</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers/{computer_id}/storage</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers/providers</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers/ssh/key</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/ssh/pairings</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/computers/ssh/pairings/{token}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/ssh/pairings/{token}/connect</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/computers/ssh/probe</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/connected-apps</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/connected-apps/{slug}/connect</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/connected-apps/accounts/{account_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/connected-apps/key</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/connected-apps/key</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/features</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/features/{key}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/keys/test</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/marketplace</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row done">
-          <input type="checkbox" checked disabled>
-          <code>GET</code>
-          <span class="path">/models</span>
-          <span class="b done">已完成</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/oauth/{key}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/oauth/{key}/device/initiate</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/oauth/{key}/device/poll</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/oauth/{key}/status</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/oauth/claude/callback</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/oauth/claude/initiate</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/orders</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/orders/{attempt_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/page-plugins</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PATCH</code>
-          <span class="path">/page-plugins/{plugin_id}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/providers/{provider}/available-models</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/providers/{provider}/models</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>POST</code>
-          <span class="path">/providers/custom/models</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/research/quarter/{symbol}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/sec-proxy/document</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/share-links/{code}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/subagents</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>DELETE</code>
-          <span class="path">/subagents/{name:path}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>PUT</code>
-          <span class="path">/subagents/{name:path}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/ws/v1/computers/{computer_id}/desktop</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/ws/v1/market-data/aggregates/{market}</span>
-          <span class="b todo">未开始</span>
-          
-        </li>
-<li class="row todo">
-          <input type="checkbox"  disabled>
-          <code>GET</code>
-          <span class="path">/ws/v1/market-data/status</span>
-          <span class="b todo">未开始</span>
-          
-        </li></ul>
-    </details>
-
 <footer>
-  说明：<code>已完成</code> 指 <code>--dump-routes</code> 里有、且与 dsalpha 契约路径一致；
-  「在飞」是尚未合并的工作树分支。新增批次后请同步 <code>scripts/gen-progress.mjs</code> 里的 <code>batchOf</code> 映射。
+  图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓 ｜ ⊖ 不做或已移交。<br>
+  状态判定顺序：已实现 → 明确不做/移交 → 契约决策（替换/暂缓）→ 待实现。
 </footer>
 </body></html>
