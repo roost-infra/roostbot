@@ -1,7 +1,7 @@
 # 契约：Computer（用户的机器）
 
 > 状态：**已定稿，待实现**（批次 11）
-> 关系：`users → computers → workspaces → threads`（ADR 0013）
+> 关系：`users → computers → workspaces → threads`（ADR 0014）
 > 参考实现：dsalpha `migrations/versions/046_computers.py`、`src/server/models/computer.py`、
 > `src/server/services/computer_manager/`（18 个分片）
 
