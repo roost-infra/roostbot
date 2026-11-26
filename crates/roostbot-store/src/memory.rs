@@ -26,6 +26,8 @@ pub struct MemoryThreadStore {
 #[derive(Debug, Default)]
 struct MemoryThread {
     thread: Option<Thread>,
+    /// 线程所有者；`create` 首次写入后不再改变（对应 PG 的 `on conflict` 只刷新时间）。
+    owner: Option<String>,
     turns: Vec<Turn>,
     items: Vec<Item>,
     /// 每个线程的 seq 计数器（无空洞）。
@@ -43,9 +45,13 @@ impl MemoryThreadStore {
 
 #[async_trait]
 impl ThreadStore for MemoryThreadStore {
-    async fn create(&self, thread: Thread, _user_id: &str) -> Result<(), StoreError> {
+    async fn create(&self, thread: Thread, user_id: &str) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads.entry(thread.id).or_default();
+        // 已存在时保留原来的 owner（与 PG 的 `on conflict … do update` 一致）。
+        if entry.owner.is_none() {
+            entry.owner = Some(user_id.to_owned());
+        }
         // 已存在时保留原来的 title（POST 只带 id，不带 title）。
         match entry.thread.as_mut() {
             Some(existing) if thread.title.is_none() => {
@@ -145,6 +151,15 @@ impl ThreadStore for MemoryThreadStore {
             thread.settings = settings;
         }
         Ok(())
+    }
+
+    async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .threads
+            .lock()
+            .expect("线程存储锁未被毒化")
+            .get(&thread_id)
+            .and_then(|entry| entry.owner.clone()))
     }
 }
 

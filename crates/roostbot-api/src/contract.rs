@@ -10,7 +10,9 @@ use axum::http::Method;
 use axum::routing::MethodRouter;
 use axum::routing::{delete, get, patch, post, put};
 
-use crate::routes::{artifacts, files, health, mcp, mcp_vault, models, threads, users, workspaces};
+use crate::routes::{
+    approvals, artifacts, files, health, mcp, mcp_vault, models, threads, users, workspaces,
+};
 use crate::state::AppState;
 
 /// 一条路由：方法 + 路径 + 构造 `MethodRouter` 的闭包。
@@ -128,6 +130,18 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/runs/{run_id}", || {
         get(threads::get_run)
     }),
+    // 审批（批次 3，docs/contracts/approvals.md §3）
+    route(Method::GET, "/api/v1/threads/{thread_id}/approvals", || {
+        get(approvals::list_approvals)
+    }),
+    route(Method::GET, "/api/v1/approvals/{approval_id}", || {
+        get(approvals::get_approval)
+    }),
+    route(
+        Method::POST,
+        "/api/v1/approvals/{approval_id}/answer",
+        || post(approvals::answer_approval),
+    ),
     // 制品（批次 4a）：详情、修改、版本、绑定、分享、评论
     route(Method::GET, "/api/v1/artifacts/{artifact_id}", || {
         get(artifacts::get_artifact)

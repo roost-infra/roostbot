@@ -9,6 +9,7 @@ pub mod pool;
 pub mod repo;
 
 pub use pool::{DbError, connect, migrate};
+pub use repo::approvals::{ApprovalRepo, ApprovalRow, NewApprovalRow};
 pub use repo::artifacts::{
     AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentRow, NewArtifactRow,
     NewCommentRow, NewVersionRow, VersionRow,

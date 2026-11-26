@@ -213,6 +213,16 @@ impl ApiError {
         }
     }
 
+    /// 403 + 对象 detail（契约 §4 的 `approval_forbidden` 这类码）。
+    #[must_use]
+    pub fn forbidden_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::FORBIDDEN,
+            message: "无权操作该资源".to_owned(),
+            detail,
+        }
+    }
+
     /// 503 + 对象 detail。
     #[must_use]
     pub fn service_unavailable_with(detail: serde_json::Value) -> Self {
@@ -331,6 +341,25 @@ impl From<roostbot_store::StoreError> for ApiError {
             StoreError::Unavailable(_) => {
                 tracing::error!(error = %err, "线程存储不可用");
                 Self::ServiceUnavailable(err.to_string())
+            }
+        }
+    }
+}
+
+impl From<roostbot_store::ApprovalStoreError> for ApiError {
+    fn from(err: roostbot_store::ApprovalStoreError) -> Self {
+        use roostbot_store::ApprovalStoreError;
+        match err {
+            ApprovalStoreError::NotFound(_) => {
+                Self::not_found_with(json!({ "code": "approval_not_found" }))
+            }
+            // 只有创建路径会撞冲突；作答路径靠 CAS 返回 bool，不会走到这里。
+            ApprovalStoreError::Conflict(_) => {
+                Self::conflict_with(json!({ "code": "approval_already_decided" }))
+            }
+            ApprovalStoreError::Unavailable(_) => {
+                tracing::error!(error = %err, "审批存储不可用");
+                Self::service_unavailable_with(json!({ "code": "approval_store_unavailable" }))
             }
         }
     }
