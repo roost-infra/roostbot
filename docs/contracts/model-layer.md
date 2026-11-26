@@ -74,6 +74,26 @@ SDK 让"调真模型"变容易，但 CI 不能依赖网络与配额。做法：
 
 这套 fixture 同时是**计费与回归的基线**——换了 SDK 版本，跑一遍就知道有没有破坏。
 
+## 5.5 TLS 后端与容器要求（reqwest 0.13）
+
+`async-openai 0.43` 依赖 `reqwest 0.13`，而 `reqwest/rustls` 在 0.13 里等于：
+
+```text
+rustls + aws-lc-rs + rustls-platform-verifier（系统信任库）
+```
+
+0.12 时代是 `ring + webpki-roots`。这个变化有两个部署后果，必须写进镜像要求：
+
+| 后果 | 要求 |
+|---|---|
+| `rustls-platform-verifier` 用**系统信任库**；最小容器里没有 `/etc/ssl/certs` 会握手失败 | runner / workspace 镜像必须装 `ca-certificates`；或显式设 `SSL_CERT_FILE` |
+| `aws-lc-rs` 需要 cmake/C 工具链（或预编译产物） | CI 与交叉编译镜像需带 `cmake` + `clang`；否则换回 `ring`（见下） |
+
+**如果某天 aws-lc-rs 成为构建负担**，替代路径是 `rustls-no-provider` + 自己 `install_default_provider(ring)`，
+而不是退回 `native-tls`（那会把 openssl 拖进来，跨平台更糟）。
+
+诊断口诀：**本地能连、容器里 TLS 失败 → 先查 CA bundle，再查 DNS。**
+
 ## 6. 与 loop 的分工
 
 ```
