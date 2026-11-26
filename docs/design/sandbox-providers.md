@@ -1,0 +1,338 @@
+# 沙箱 provider 层：docker + daytona
+
+> 结论：把"机器生命周期"和"机器内执行"拆成两个 trait（都在 `roostbot-exec`），
+> 实现放进新 crate `roostbot-sandbox`。工具层只依赖 `ExecServer`，控制面只依赖
+> `SandboxProvider`。docker 与 daytona 同时迁过来，`local` 留作自托管开关。
+>
+> 迁移自 dsalpha `src/ptc_agent/core/sandbox/`（`runtime.py` 778 行 + `docker.py` 1140 行
+> + `daytona.py` 554 行 + `daytona_runtime.py` 420 行 + 一批 `_*.py`）。
+> 对照 `docs/contracts/execution-placement.md`：容器是"loop 的宿主 + 工具的沙箱"。
+
+---
+
+## 1. 为什么拆两层，而不是照搬 dsalpha 的 `SandboxRuntime`
+
+dsalpha 的 `SandboxRuntime`（`runtime.py:287`）是一个约 30 个抽象方法的单接口：
+
+| 组 | 方法 | 谁真正需要 |
+|---|---|---|
+| 生命周期 | `start / stop / delete / get_state / refresh_state / recover_from_error` | 控制面 |
+| 执行 | `exec / exec_as_root / open_stream` | 工具层 |
+| 文件 | `upload_file(s) / download_file(_stream) / list_files` | 工具层 |
+| 会话 | `create_session / session_execute / session_command_logs / session_logs / list_sessions / delete_session` | 后台任务（我们还没有） |
+| 环境 | `update_env / replace_env / update_secrets` | 平台密钥（不做） |
+| 预览/桌面 | `get_preview_url / get_preview_link / desktop_stream / start_desktop / ssh_command` | 前端 iframe / 远端桌面（不做） |
+| 能力/指标 | `archives / autostops / exec_output_cap / reports_metrics / get_metadata` | 混合 |
+
+问题不是方法多，而是**两组调用方被耦合**：
+
+1. **工具层被迫认识 provider**。工具只需要"跑命令、读写文件"四个动作，却要拿到一个
+   带桌面/预览/会话的宽接口，于是每个 provider 都要为不支持的能力写
+   `NotImplementedError`（docker 的 `archive`、e2b 的 `open_stream`…），
+   测试要覆盖一堆"应该抛错"的路径，新增 provider 时抄错一个默认值就静默走错分支。
+2. **"换执行后端"和"换机器"被绑死**。控制面要的是"开一台、查状态、停掉"；
+   拿到 Daytona 的 handle 后，工具层却可以直接 `stop` 它 —— 一个回合内的工具调用
+   有能力把整台机器关掉，这是权限边界问题，不只是设计洁癖。
+3. **能力差异只能靠运行时探测**。`runtime.py` 里满屏 `ClassVar` 布尔
+   （`archives`、`autostops`、`updates_env`、`mounts_livefs`…）+ `hasattr`，
+   说明书和实现容易漂移。
+
+我们拆成两个 trait：
+
+```rust
+// roostbot-exec::ExecServer —— 机器内执行（工具层唯一依赖）
+async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError>;
+async fn read_file(&self, path: &str, policy: &SandboxPolicy) -> Result<String, ExecError>;
+async fn write_file(&self, path: &str, contents: &str, policy: &SandboxPolicy) -> Result<(), ExecError>;
+async fn list(&self, path: &str) -> Result<Vec<FileInfo>, ExecError>;
+
+// roostbot-exec::SandboxProvider —— 机器生命周期（控制面唯一依赖）
+fn kind(&self) -> SandboxProviderKind;
+async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError>;
+async fn state(&self, handle: &SandboxHandle) -> Result<SandboxState, ExecError>;
+async fn stop(&self, handle: &SandboxHandle) -> Result<(), ExecError>;      // 可恢复
+async fn archive(&self, handle: &SandboxHandle) -> Result<(), ExecError>;   // 释放计算
+async fn remove(&self, handle: &SandboxHandle) -> Result<(), ExecError>;    // 销毁
+async fn set_auto_stop(&self, handle: &SandboxHandle, minutes: u32) -> Result<(), ExecError>;
+async fn metadata(&self, handle: &SandboxHandle) -> Result<serde_json::Value, ExecError>;
+fn classify_error(&self, err: &ExecError) -> SandboxFailureKind;
+async fn exec_server(&self, handle: &SandboxHandle) -> Result<Arc<dyn ExecServer>, ExecError>;
+```
+
+两层之间唯一的连接点是 `exec_server(handle)`：控制面拿到机器后，把"机器里的执行器"
+交给工具层，工具层从此只看见 4 个方法。**新增 provider 永远不改工具代码**。
+
+沙箱策略（`SandboxPolicy`）只落在**写**上：`write_file` 一律先问 `allows_write`；
+`exec` 在 local provider 上还要过命令策略 `ExecPolicy::evaluate`（非 `Allow` 即拒）。
+docker / daytona 的 `exec` **不**拿策略当闸门 —— 容器/远端沙箱本身就是边界，
+在容器里逐条比对命令前缀只会让"容器内跑 bash"变得不可用（策略要拦的是
+"要不要给这个 workspace 一台容器"，那是控制面的事）。
+
+`ExecServer` 保持薄，**故意没有** `open_stream`：我们还没有"跑一整个回合的
+line 协议进程"的需求（那是 harness 进容器之后的事，见 ADR 0010/0011）。
+真需要时按能力 trait 加，不要塞进 `ExecServer`。
+
+### 与 dsalpha 的签名差异
+
+| dsalpha | 我们 | 为什么 |
+|---|---|---|
+| `exec(command: str)`（shell 字符串） | `exec(ExecRequest{command: Vec<String>})`（argv） | argv 不经过 shell，注入面归零；需要 shell 的调用方显式写 `sh -c` |
+| `ExecResult(stdout, stderr, exit_code)` | 多 `duration_ms` 与 `denial` | 超时/拒绝要能解释；`denial` 走审批升级（`roostbot_policy::classify`） |
+| 状态 7 个（含 `stopping/archiving/error`） | 5 个（`Starting/Ready/Stopped/Archived/Gone`） | 中间态对控制面没有决策价值，只留"能不能用/要不要重建" |
+| `classify_error` 返回 4 类（含 `PATH_ABSENT`） | 5 类（`Transient/Gone/HostUnavailable/HostLost/Fatal`） | `PATH_ABSENT` 是文件层，不属于机器层；`Fatal` 是"别重试，找人" |
+| provider 有 `create/get/close/metrics_since` | `create` 幂等（含"唤醒"）+ `exec_server` | 重连不需要单独方法：`SandboxHandle{id, kind}` 就够，`exec_server` 懒取 toolbox 地址；连接池归 reqwest |
+
+---
+
+## 2. docker：CLI，不是 socket
+
+`crates/roostbot-sandbox/src/docker.rs`。
+
+用 `docker` CLI（`tokio::process`），不用 bollard / docker socket：
+
+- 运维可复现：出事时人手能跑**同一条**命令；
+- 少一层 API 版本协商；
+- 我们只用 6 个动词：`run / exec / inspect / stop / kill / rm`。
+
+### 命令构造是纯函数
+
+`create_args` / `exec_args` / `read_file_args` / `write_file_args` / `list_dir_args` /
+`*_args` 全是纯函数，不碰 daemon，因此参数顺序与注入防护可以离网单测。
+
+`docker run` 的参数顺序是**契约**（单测钉住）：
+
+```
+run -d --name <name> --label roostbot.workspace_id=<id>
+    [--cpus <n>] [--memory <mb>m]
+    [-e K=V ...]          # 按 spec 顺序
+    [-v host:container ...]
+    <image> sleep infinity
+```
+
+几个刻意的决定：
+
+| 决定 | 理由 |
+|---|---|
+| 名字 `roostbot-ws-<workspace_id 前 12 个安全字符>` | 由工作区派生 → `create` 幂等（同名复用/重启/重建） |
+| **不用 `--rm`** | `stop` 必须可恢复（`docker stop` + `start`）；`--rm` 会让 stop 连文件一起删。销毁走 `remove` |
+| 入口固定 `sleep infinity` | 骨架阶段容器只是执行宿主；将来 runner 进容器时改成镜像 CMD（`SandboxSpec` 加 `command`） |
+| `exec -i [-w cwd] [-e K=V] <name> <argv...>` | argv 逐个元素传，**不拼 shell**；`-w` 的值只作为 `-w` 的取值 |
+| 超时后 `docker kill` | `docker exec` 没有孤儿回收；杀掉容器是唯一能保证命令真停的手段（容器可重建，文件在挂载上） |
+| 文件写用 `sh -c 'cat > "$1"' roostbot <path>` + stdin | 路径是 `$1`，不拼进脚本 → 空格/引号/`$()` 都只是字面量 |
+| `find -printf '%y\t%s\t%p'` 而不是解析 `ls -l` | 固定列、能区分文件与目录 |
+| `archive` / `set_auto_stop` 明确报错 | docker 没有这两个动作（dsalpha `docker.py:518` 也是 raise）。静默成功会让控制面误以为有兜底 |
+
+### 集成测试怎么 gate
+
+两道闸：
+
+```rust
+#[tokio::test]
+#[ignore = "需要 docker daemon（ROOSTBOT_TEST_DOCKER=1 cargo test -- --ignored）"]
+async fn docker_daemon_smoke() {
+    if std::env::var("ROOSTBOT_TEST_DOCKER").ok().as_deref() != Some("1") { return; }
+    ...
+}
+```
+
+- `cargo test` 默认**跳过**（`#[ignore]`），不会碰宿主的容器；
+- 即便 `cargo test -- --ignored`，还要显式 `ROOSTBOT_TEST_DOCKER=1` 才真的跑 ——
+  防止 CI 上"顺手跑了全部 ignored"把机器上的 docker 占满。
+- 不跑 `scripts/pg-smoke.sh`（会抢端口/容器）。
+
+---
+
+## 3. daytona：纯 reqwest，端点抄自 Python SDK
+
+`crates/roostbot-sandbox/src/daytona.rs`。
+
+**Rust 没有 Daytona SDK**（crates.io 搜不到），所以端点、请求体、鉴权头全部照
+Python SDK 源码抄。SDK 版本 **0.210.0**，路径
+`/Users/hjx/dsalpha/.venv/lib/python3.13/site-packages/`（生成式客户端）。
+
+### 两套 base URL
+
+| 用途 | 地址 | 出处 |
+|---|---|---|
+| 控制面 | `https://app.daytona.io/api`（`ROOSTBOT_DAYTONA_BASE_URL` 可覆盖） | `daytona/_sync/daytona.py:142` |
+| toolbox | `{toolboxProxyUrl}/{sandboxId}/...` | `daytona/internal/toolbox_api_client_proxy.py:71-76`（资源路径前拼 `/{sandboxId}`）、`daytona/_sync/sandbox.py:213-215`（取一次并缓存） |
+
+鉴权两边一样：`Authorization: Bearer <api_key>`
+（`daytona/_sync/daytona.py:199`；toolbox 客户端复制同一份 default_headers，见 `:805`）。
+DSalpha 走 SDK 对象方法，我们直接发 HTTP，**响应解析也归我们**。
+
+### 端点清单（全部标在代码注释里）
+
+| 动作 | 方法 + 路径 | SDK 出处 |
+|---|---|---|
+| 创建 | `POST /sandbox` | `daytona_api_client/api/sandbox_api.py:895-896` |
+| 查状态 / 元数据 | `GET /sandbox/{sandboxIdOrName}` | `sandbox_api.py:4056-4057` |
+| 销毁 | `DELETE /sandbox/{sandboxIdOrName}` | `sandbox_api.py:1762-1763` |
+| 停机 | `POST /sandbox/{id}/stop` | `sandbox_api.py:12848-12849` |
+| 启动 | `POST /sandbox/{id}/start` | `sandbox_api.py:12557-12558` |
+| 归档 | `POST /sandbox/{id}/archive` | `sandbox_api.py:328-329` |
+| 自动停机 | `POST /sandbox/{id}/autostop/{interval}` | `sandbox_api.py:11991-11992` |
+| toolbox 地址 | `GET /sandbox/{id}/toolbox-proxy-url` → `{url}` | `sandbox_api.py:7442-7443` |
+| 执行 | `POST {toolbox}/{id}/process/execute` | `daytona_toolbox_api_client/api/process_api.py:1962-1963` |
+| 读文件 | `GET {toolbox}/{id}/files/download?path=` | `daytona_toolbox_api_client/api/file_system_api.py:871-872` |
+| 写文件 | `POST {toolbox}/{id}/files/upload-v2?path=`（multipart 字段 `file`） | `file_system_api.py:3461-3462` |
+| 列目录 | `GET {toolbox}/{id}/files?path=&depth=1` | `file_system_api.py:1997-1998` |
+
+### create 幂等 + 唤醒（`stop` 的"可恢复"落点）
+
+trait 里没有单独的 `start`/`resume` 动词（签名是任务书钉死的），所以恢复语义由
+`create` 承担：先按**名字**查（`GET /sandbox/{sandboxIdOrName}`，同名规则与 docker 一致：
+`roostbot-ws-<workspace_id 前 12>`）：
+
+| 查到 | 动作 |
+|---|---|
+| 404 | 正常 `POST /sandbox` 新建 |
+| `started` | 直接复用 |
+| `stopped` / `paused` / `archived` | `POST /sandbox/{id}/start`（归档的会走 restore → restoring）再等就绪 |
+| `starting` / `restoring` | 等就绪 |
+| `destroyed` / `error` | 名字可复用，新建 |
+
+于是"一个 workspace 一个沙箱"是**可重入**的：回合结束 → `stop` → 下个回合 `create` 叫醒，
+文件还在（与 docker 的"同名容器复用"是同一套语义）。
+
+### 字段与语义
+
+- `CreateSandbox`（`daytona_api_client/models/create_sandbox.py:37-54`）：
+  `snapshot`、`env`、`name`、`labels`、`cpu`（**整数核**）、`memory`（**GB 整数**）、
+  `autoStopInterval`（分钟）。
+  → `cpus: 1.5` 走 `ceil()` 成 2；`memory_mb: 1536` 走 `div_ceil(1024)` 成 2 GB。
+- 状态：`SandboxState` 有 25 个值（`models/sandbox_state.py:29-52`），
+  我们映射到 5 个；没见过的值按 `Gone`（宁可重建）。
+- 执行响应：`ExecuteResponse{exitCode?, result}`（`daytona_toolbox_api_client/models/execute_response.py:32-33`）。
+  **Daytona 不分开 stdout/stderr**，`result` 是两条流合并的输出
+  （dsalpha `daytona_runtime.py:184-195` 也是这么处理的）。缺 `exitCode` 视为 0。
+  若将来 API 补了 `stderr` 字段，解析器会用上。
+- 执行是 **shell 字符串**（`ExecuteRequest.command`），所以 `shell_join` 把 argv 逐个
+  单引号引用后拼起来：容器里的 shell 重新解析得到的 argv 与 `ExecRequest.command`
+  完全一致。直接 `join(" ")` 等于把 argv 语义降级成 shell 字符串，是注入面。
+
+### 错误映射
+
+`classify_failure(status, message)`（`daytona.rs`，单测覆盖）：
+
+| 输入 | 结果 | dsalpha 对应 |
+|---|---|---|
+| 404 | `Gone` | `daytona.py:263` |
+| 429 / 5xx | `Transient` | `daytona.py:265` |
+| 503 + "host recovers" | `HostUnavailable` | `daytona_secrets.py:67-77` |
+| "host refused" / "host lost" | `HostLost` | 任务的映射要求；语义上比 `HostUnavailable` 更重（换一台） |
+| 其余 4xx | `Fatal` | — |
+| 连不上 / 超时（`reqwest::Error::is_connect/is_timeout`） | `HostUnavailable` | `sandbox_transient` 的判断 |
+
+顺序：**先判 404**（"不存在"最确定），再看宿主措辞，最后看状态码。
+`state()` 把 404 翻成 `Ok(Gone)`（机器不存在是状态，不是错误）；
+`stop/archive/remove` 对 404 幂等（重复调用不报错）；
+`set_auto_stop`/`metadata`/`exec` 保留错误，让调用方看到 `Gone`。
+
+---
+
+## 4. 为什么 `ExecError` 多了一个变体
+
+原来只有 `Denied / Unavailable / Timeout / PathEscapes`。机器生死不能靠文案判断
+（dsalpha 花了两个 helper 在异常链上找 `status`/`code`，正是因为这个），
+所以加了一个**带结构化分类**的变体：
+
+```rust
+ExecError::Sandbox { kind: SandboxFailureKind, message: String }
+```
+
+旧变体的语义与报文完全没动，`match` 旧变体的代码也不受影响（没有 `#[non_exhaustive]`
+之外的破坏）。provider 在**构造错误时**就把 HTTP 状态翻成 kind，
+`classify_error` 只做兜底（`Timeout → Transient`、`Denied/PathEscapes → Fatal`）。
+
+---
+
+## 5. 从 dsalpha 迁了什么、**明确不迁**什么
+
+### 迁了
+
+| dsalpha | 我们 |
+|---|---|
+| docker provider（1140 行，docker SDK） | `docker.rs`（CLI + 纯函数 argv，约 600 行含测试） |
+| daytona provider + runtime（974 行，SDK） | `daytona.rs`（reqwest + 手写解析） |
+| `SandboxFailureKind` 的四类语义 | `SandboxFailureKind`（+`Fatal`） |
+| `RuntimeState` | `SandboxState`（7 → 5） |
+| 本地执行（dsalpha 没有独立 local provider） | `local.rs`，默认 `Denied`，`ROOSTBOT_ALLOW_LOCAL_EXEC=1` 才开 |
+| provider 选择（`_providers.py` 的 kind → 实现） | `ProviderRegistry::from_settings`（配置 `provider: daytona`） |
+
+### 明确不做（不是"以后顺手加"，是**不做**）
+
+| 能力 | dsalpha 位置 | 为什么不做 |
+|---|---|---|
+| 桌面 / RFB / novnc | `docker.py:485-515`、`daytona_runtime.py:323-345`、`desktop_ports.py` | 前端契约里没有远端桌面；要做得先有前端与一条二进制流协议 |
+| 浏览器（browser_runtime/） | `sandbox/browser_runtime/` | 属于 harness 能力，不是机器生命周期 |
+| preview URL / 端口代理 | `docker.py:349-460`、`daytona_runtime.py:353-377`、`preview_probe.py` | 我们的事件走控制面 SSE，不需要让用户直连容器端口 |
+| 磁盘 / CPU / 内存指标 | `_metrics.py`、`providers/daytona.py:195-214` | 计费在控制面按回合记账（ADR 0010）；telemetry 后端是另一个系统 |
+| 后台会话（session） | `runtime.py:529-563`、`_exec_sessions.py` | 回合内长任务用 `open_stream`（将来）或 runner 自己的 job，不需要 provider 会话 |
+| snapshot 编排 / 镜像配方 | `providers/_image_recipe.py`、`daytona.py:269-554` | 镜像构建是 CI 的事；`SandboxSpec.image` 已经是构建产物 |
+| 平台密钥 / secret 挂载 | `platform_secrets.py`、`daytona_secrets.py` | 与 ADR 0011 "key 不进容器"冲突；密钥走控制面代理 |
+| livefs 挂载 / `If-Match` CAS | `livefs_mount.py`、`wsfiles_transfer_runtime.py` | 是 A 拓扑（loop 在 worker、文件在远端）的补丁；我们选 C 拓扑（同容器），整类问题消失 |
+| tier 分档（`_tiers.py`） | `_providers.py` 的一半 | 计费模型还没定；现在 `SandboxSpec.cpus/memory_mb` 直接表达 |
+
+---
+
+## 6. P2 / P3
+
+### P2：e2b（`SandboxProviderKind::E2b`，注册表里明确 `NotImplemented`）
+
+难点：
+
+1. **Rust 没有官方 e2b SDK**，与 daytona 一样要抄端点；但 e2b 的 exec 走
+   **envd 的 HTTP/2 + gRPC 风格**接口（`_e2b_stream.py` 用 protobuf），不是纯 REST，
+   `reqwest` 要手写 protobuf 帧，比 daytona 贵一个量级。
+2. **文件传输分层**：`upload`/`download` 与 filesystem 走两套 API。
+3. e2b 的 sandbox 有 TTL 上限（`holds_always_on = False`），控制面要能表达
+   "这个后端不能常驻"。
+4. dsalpha 的 e2b 实现里有一堆"模板旧了就没磁盘指标"的兼容分支 —— 我们不做指标，
+   这块可以整段丢掉，是少有的"减法迁移"。
+
+### P3：ssh（用户自带机器）
+
+难点：
+
+1. **不是我们拥有的机器**：`remove` 不能真删（`recreatable = False` 在 dsalpha 里），
+   `archive`/`set_auto_stop` 无意义，`state` 只能是"连得上/连不上"。
+2. **凭据**：私钥/agent 转发/known_hosts。必须走控制面的 secret 存储，
+   不能落进配置。
+3. **文件传输没有 REST**：要么 tar over `exec`（dsalpha `_ssh_transport.py` 的做法），
+   要么 SFTP（多一个依赖）。前者复用 `ExecServer::exec` 的"无 shell 注入"，
+   但大文件要分块。
+4. **信任边界**：dsalpha 用 `trusted_host()` 区分"部署持有的机器"与"用户自己加的机器"，
+   MCP env / bot 凭据不能下发到后者。我们的 `SandboxSpec` 目前没有这个维度，
+   加 ssh 时要先补。
+
+### 顺带记一笔：kubernetes
+
+`execution-placement.md` 把 k8s 列进"计算提供者"。真要做时，`SandboxProvider`
+的语义（create/stop/archive）映射到 Pod/PVC 并不直：`archive` 对应
+"删 Pod 留 PVC"，`stop` 对应 scale 到 0 —— 值得单独一篇 ADR，不要硬塞。
+
+---
+
+## 7. 遗留问题（需要 Lead 决策）
+
+1. **`--rm` 与"stop 可恢复"冲突**：任务书写的是 `docker run -d --rm ...`，
+   但 `--rm` 让 `stop` 直接销毁容器，违反 `stop` 的"可恢复"语义。当前实现
+   **不用 `--rm`**，销毁走 `remove`。若 Lead 确认 docker 上不需要"停止后恢复"
+   （每次从挂载重建），可以改回 `--rm` 并让 `stop` 语义等于 `remove`。
+2. **镜像入口**：当前固定 `sleep infinity`。runner 进容器后必须改成镜像 CMD
+   （`SandboxSpec` 加 `command`/`entrypoint`），否则会覆盖镜像想跑的东西。
+3. **`ExecError` 新增 `Sandbox` 变体**：见 §4。若不允许动 `roostbot-exec` 的公开
+   enum，退化方案是"每个 provider 自带错误类型 + `From`"，但 trait 签名里的
+   `ExecError` 就装不下分类了。
+4. **`local` 的 `PATH` 兜底**：`ExecRequest.env` 约定"不继承父进程环境"，
+   但 local provider 连 `PATH` 都不给就一个程序都找不到。当前只补 `PATH`，
+   其余清空。若认为这违反契约，可以在 `ExecRequest` 上加显式的
+   `inherit_env: bool`。
+5. **trait 里没有 `start`/`resume`**：`stop` 的契约写的是"可恢复"，但签名里没有恢复动词。
+   当前实现把恢复放进 `create`（docker 复用/重启同名容器，daytona 先按名字查再
+   `POST /start`）。如果 Lead 认为"恢复"该是显式动作（控制面要能区分"重建"与"唤醒"），
+   就得给 `SandboxProvider` 加第 9 个方法 `resume(&handle)`。
+6. **daytona 的重连**：dsalpha 有 `provider.get(sandbox_id)`；我们让
+   `exec_server(handle)` 承担（懒取 toolbox 地址，第一次 exec 时取）。
+   需要确认控制面只持久化 `SandboxHandle`（id + kind）就够。

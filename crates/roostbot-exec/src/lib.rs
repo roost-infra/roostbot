@@ -8,10 +8,24 @@
 //! - `LocalExecServer`：骨架实现，一律返回 `Unavailable`（**故意不执行任何东西**）。
 //!
 //! 真正实现时有两个后端：本机进程（开发）与沙箱（生产）。
+//!
+//! 两层：
+//! - [`ExecServer`]：**机器内**怎么执行（exec / 读写文件）。工具层只依赖它。
+//! - [`SandboxProvider`]：**机器本身**的生命周期（create / state / stop / archive /
+//!   remove / classify）。控制面只依赖它。
+//!
+//! 拆两层的理由见 [`sandbox`] 模块文档与 `docs/design/sandbox-providers.md`。
 
 use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod sandbox;
+
+pub use sandbox::{
+    SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
+    SandboxState, classify_exec_error,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
@@ -58,6 +72,17 @@ pub enum ExecError {
     Timeout(u64),
     #[error("路径越界: {0}")]
     PathEscapes(String),
+    /// 沙箱层的失败，**带结构化的分类**。
+    ///
+    /// 为什么不复用 `Unavailable(String)`：机器生死不能靠文案判断
+    /// （`docs/design/sandbox-providers.md` §4）。provider 在构造错误时就知道
+    /// 是 404 还是 503，把它写进 `kind`，比让上层 `contains("not found")` 可靠。
+    /// 这是新增变体，旧变体的语义与报文都没动。
+    #[error("沙箱失败({kind:?}): {message}")]
+    Sandbox {
+        kind: sandbox::SandboxFailureKind,
+        message: String,
+    },
 }
 
 /// 执行后端。实现可以是本机、容器、或远端的 exec-server。
