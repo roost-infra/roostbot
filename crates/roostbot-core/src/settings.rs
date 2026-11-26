@@ -43,6 +43,12 @@ pub struct Settings {
     pub jwks_url: Option<String>,
     pub jwt_audience: String,
     pub service_token: Option<String>,
+    /// 行情 / 新闻上游的基地址（`ROOSTBOT_MARKET_BASE_URL`）。
+    ///
+    /// `None` = 未配置：行情接口一律回 **503 `market_unconfigured`**，绝不返回
+    /// 空数组或伪造数据。上游路径按「基地址 + 本服务收到的完整路径」拼接，
+    /// 因此上游需要提供同名路径（详见 `docs/contracts/market-data.md`）。
+    pub market_base_url: Option<String>,
 }
 
 impl Settings {
@@ -87,8 +93,26 @@ impl Settings {
             jwt_audience: env::var("ROOSTBOT_JWT_AUDIENCE")
                 .unwrap_or_else(|_| "authenticated".to_owned()),
             service_token: non_empty("ROOSTBOT_SERVICE_TOKEN"),
+            market_base_url: market_base_url()?,
         })
     }
+}
+
+/// 行情上游基地址：未配置返回 `None`；配了就必须是 `http(s)://`。
+///
+/// 去掉尾部 `/`，避免拼接时出现 `//api/v1/...`。
+fn market_base_url() -> CoreResult<Option<String>> {
+    let Some(raw) = non_empty("ROOSTBOT_MARKET_BASE_URL") else {
+        return Ok(None);
+    };
+    let base = raw.trim_end_matches('/').to_owned();
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err(CoreError::Config {
+            key: "ROOSTBOT_MARKET_BASE_URL".to_owned(),
+            reason: "必须是 http(s):// 开头的绝对地址".to_owned(),
+        });
+    }
+    Ok(Some(base))
 }
 
 /// 读环境变量，空白视为未配置。

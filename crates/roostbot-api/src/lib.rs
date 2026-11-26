@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod contract;
 pub mod demo_model;
 pub mod error;
+pub mod market;
 pub mod router;
 pub mod routes;
 pub mod runs;

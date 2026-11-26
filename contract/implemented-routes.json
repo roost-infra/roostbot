@@ -234,5 +234,85 @@
   {
     "method": "DELETE",
     "path": "/api/v1/mcp/vault/secrets/{name}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/bars/{instrument}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/daily/indexes/{symbol}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/daily/stocks/{symbol}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/intraday/indexes/{symbol}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/intraday/stocks/{symbol}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/market-status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/search/stocks"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/snapshots/indexes"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/snapshots/stocks"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/snapshots/stocks/{symbol}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/stocks/{symbol}/analyst-data"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/stocks/{symbol}/overview"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/market-data/stocks/names"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market/bots"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market/bots/{slug}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/market/bots/{slug}/install"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market/me/installs"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/news"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/news/{article_id}"
   }
 ]
