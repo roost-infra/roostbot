@@ -1,4 +1,4 @@
-# ADR 0013：Computer 是一等对象（修正 ADR 0011 的"v1 不做 computer"）
+# ADR 0014：Computer 是一等对象（修正 ADR 0011 的"v1 不做 computer"）
 
 - 状态：接受，**修正 ADR 0011 §"computer 层在 v1 不建模"**
 - 日期：2026-11-27

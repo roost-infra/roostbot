@@ -7,7 +7,7 @@
 
 ## 1. 目标
 
-把"一台机器"做成用户可见的产品对象：创建/启停/回收、主机器、always-on、资源档位、桌面会话、ssh 自带机、claude-code 的机器绑定。
+把"一台机器"做成用户可见的产品对象（1 台机器:N 个工作区，见 ADR 0014）：创建/启停/回收、主机器、always-on、资源档位、桌面会话、ssh 自带机、claude-code 的机器绑定。
 
 ## 2. 数据模型
 
@@ -70,7 +70,7 @@
 
 ## 4. 开发约束（硬性）
 
-- provider 层只实现"机器从哪来"；computer 是产品对象，两者不能混（见 ADR 0013）。
+- provider 层只实现"机器从哪来"；computer 是产品对象，两者不能混（见 ADR 0014）。
 - `provider_ref` / `provider_config` 是内部字段，**任何响应都不得回显**（含凭据引用）。
 - 主机器唯一；切换 primary 用 CAS，不是先删后建。
 - always-on 按人计数并受 tier 限制；超限 409 `always_on_quota`。

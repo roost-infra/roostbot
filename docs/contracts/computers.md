@@ -9,7 +9,9 @@
 
 ## 1. 为什么有这一层
 
-工作区（Workspace）是**一个目录**，Computer 是**跑这些目录的那台机器**。
+工作区（Workspace）是**机器里的一个目录**（`<root_dir>/<dir_name>`），
+Computer 是**跑这些目录的那台沙箱**。**基数 1:N**——一台机器挂多个工作区
+（dsalpha `create_workspace_on_computer` / `shared-sandbox` 是同一模型）。
 
 没有这一层时：`workspaces.root_path` 是控制面的绝对路径，文件只能落在 API 服务器上，
 `always-on` / `resource_tier` / `make-primary` / `ssh 自带机` 全都没有安放之处。

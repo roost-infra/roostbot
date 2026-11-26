@@ -154,9 +154,10 @@
   "id": "01a2...",
   "owner_id": "user-...",           // 归属（数据库 user_id）
   "computer_id": "01a2...",         // 文件在哪台机器上（见 §2.3b）；null = 控制面本地（自托管）
+  "dir_name": "research",           // 机器内的目录名；实际路径 = <computer.root_dir>/<dir_name>
   "name": "研究",
   "description": "对比两只票的估值",  // 可为 null
-  "root_path": "/data/workspaces/01a2...", // 服务端决定，客户端只读
+  "root_path": "/home/agent/research", // 服务端决定，客户端只读（= computer.root_dir + dir_name；computer_id 为 null 时是控制面路径）
   "status": "ready",                // starting | ready | stopped | error
   "access": "workspace_write",      // read_only | workspace_write | full（内部 SandboxPolicy 的简化，见 layering.md）
   "quota": {                        // v1 固定值，接计费前不统计
