@@ -14,8 +14,11 @@ pub use repo::artifacts::{
     AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentRow, NewArtifactRow,
     NewCommentRow, NewVersionRow, VersionRow,
 };
+pub use repo::bots::{BotRepo, BotRow};
+pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
+pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
 pub use repo::threads::{ThreadRepo, ThreadRow};
 pub use repo::users::{

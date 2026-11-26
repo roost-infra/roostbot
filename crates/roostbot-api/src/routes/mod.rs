@@ -9,11 +9,14 @@
 
 pub mod approvals;
 pub mod artifacts;
+pub mod bots;
+pub mod dm;
 pub mod files;
 pub mod health;
 pub mod mcp;
 pub mod mcp_vault;
 pub mod models;
+pub mod rooms;
 pub mod threads;
 pub mod users;
 pub mod workspaces;
@@ -76,6 +79,9 @@ pub fn modules() -> Vec<Module> {
         artifacts::module(),
         mcp::module(),
         mcp_vault::module(),
+        bots::module(),
+        rooms::module(),
+        dm::module(),
     ]
 }
 
