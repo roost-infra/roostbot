@@ -10,7 +10,13 @@ export const BATCHES = [
     slug: 'workspaces-files',
     title: '工作区与文件',
     status: '已完成',
-    patterns: [/^\/api\/v1\/workspaces(\/home)?$/, /^\/api\/v1\/workspaces\/\{workspace_id\}(\/files.*)?$/],
+    patterns: [
+      /^\/api\/v1\/workspaces(\/home)?$/,
+      /^\/api\/v1\/workspaces\/\{workspace_id\}(\/files.*)?$/,
+      // 工作区管理类：复制/移动/重排/刷新/事件/授权/图表批注
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/(duplicate|move|move\/cancel|reorder|refresh|events|file-grant|chart-annotations)$/,
+      /^\/api\/v1\/workspaces\/reorder$/,
+    ],
     goal:
       '让用户拥有"一个能放文件的地方"，并让 HTTP 面能列目录、读、写、删、上传。\n' +
       '文件不建表：磁盘是真相，DB 只记 `root_path`。',
@@ -43,7 +49,12 @@ export const BATCHES = [
     slug: 'users',
     title: '用户中心',
     status: '已完成',
-    patterns: [/^\/api\/v1\/users\/me/, /^\/api\/auth\/models$/, /^\/api\/v1\/auth\/sync$/],
+    patterns: [
+      /^\/api\/v1\/users(\/me.*)?$/,
+      /^\/api\/auth\/models$/,
+      /^\/api\/v1\/auth\/sync$/,
+      /^\/api\/v1\/models$/,
+    ],
     goal: '用户的资料、偏好、BYOK 密钥、交易权限。其中 BYOK 是"用户自带模型 key"的地基。',
     tables: [
       '`users(id, display_name, avatar_url, plan_tier, created_at, updated_at)`',
@@ -107,7 +118,7 @@ export const BATCHES = [
     slug: 'artifacts',
     title: '制品',
     status: '已完成',
-    patterns: [/^\/api\/v1\/artifacts/],
+    patterns: [/^\/api\/v1\/artifacts/, /^\/api\/v1\/workspaces\/\{workspace_id\}\/artifacts/],
     goal: '工作区里的文件 → 可分享的制品：版本快照、分享码、绑定线程、评论。',
     tables: [
       '`artifacts(id, workspace_id, path, name, code, shared_at, keep_updated, latest_seq, bound_thread_id)`',
@@ -207,7 +218,13 @@ export const BATCHES = [
     slug: 'market-memory',
     title: '行情、记忆与技能',
     status: '未开始',
-    patterns: [/^\/api\/v1\/market/, /^\/api\/v1\/memo/, /^\/api\/v1\/memory/, /^\/api\/v1\/knowledge/, /^\/api\/v1\/skills/, /^\/api\/v1\/insights/, /^\/api\/v1\/research/, /^\/api\/v1\/news/],
+    patterns: [
+      /^\/api\/v1\/market/, /^\/api\/v1\/memo/, /^\/api\/v1\/memory/,
+      /^\/api\/v1\/knowledge/, /^\/api\/v1\/skills/, /^\/api\/v1\/insights/,
+      /^\/api\/v1\/research/, /^\/api\/v1\/news/,
+      // 工作区级技能
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/skills/,
+    ],
     goal:
       '行情数据代理（外部转发 + 缓存）、跨回合记忆（挂载点模型）、用户/工作区级技能。\n' +
       '记忆与技能**不引入新工具**：模型用普通 read/write 访问 `.agents/*` 挂载点。',
@@ -239,7 +256,11 @@ export const BATCHES = [
     slug: 'integrations',
     title: '支线集成',
     status: '未开始',
-    patterns: [/^\/api\/v1\/(plugins|wechat|connected-apps|oauth|claude-code|public|share-links|calendar|marketplace|page-plugins|content-desk|features|keys|providers|subagents|billing)/, /^\/ws\/v1\//, /^\/api\/v1\/computers/],
+    patterns: [/^\/api\/v1\/(plugins|wechat|connected-apps|oauth|claude-code|public|share-links|calendar|marketplace|page-plugins|content-desk|features|keys|providers|subagents|billing)/, /^\/ws\/v1\//,
+      /^\/api\/v1\/computers/,
+      // 工作区级分享链接
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/share-links/,
+    ],
     goal: '外部渠道与生态集成：微信、插件、OAuth 应用、Claude Code 桥接、分享、日历、计费。',
     tables: ['按集成各自建表；v1 只有 `share_links` 与 `connected_apps` 需要持久化'],
     constraints: [
@@ -253,5 +274,40 @@ export const BATCHES = [
     deps: '批次 1–5 全部 + 容器（claude-code）',
     outOfScope: ['orders/portfolio/trading-permission（券商域，待确认）'],
   },
-];
 
+  {
+    id: '10',
+    slug: 'container-exec',
+    title: '容器与执行面',
+    status: '未开始',
+    patterns: [
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/(start|stop|sandbox\/.*)$/,
+      /^\/api\/v1\/computers/,
+      /^\/api\/v1\/claude-code/,
+      /^\/ws\/v1\//,
+    ],
+    goal:
+      '把 agent 从"只能读写文件"变成"能跑命令、能跑代码"。' +
+      '沙箱 provider 层（docker / daytona / e2b / ssh / local）+ 容器里的 runner，再加 PTC。',
+    tables: ['`sandboxes(workspace_id, provider_kind, handle_id, state, created_at, last_seen_at)`（可选，v1 也可只放列）'],
+    constraints: [
+      'provider 只管"机器从哪来"，工具层只认 `ExecServer`（薄接口）；两者不能混。',
+      'docker 默认 provider；`local` 默认拒绝，需 ROOSTBOT_ALLOW_LOCAL_EXEC=1 且逐命令过 ExecPolicy。',
+      '每个 exec 都要能走审批：ApprovalGate 的 guarded 工具含 run_command。',
+      '超时要 provider 侧终止（docker kill / sandbox stop），不能只 drop future。',
+      'PTC 生成的 Python 只在沙箱里跑，永不在控制面进程执行。',
+    ],
+    acceptance: [
+      '建工作区 → 起容器 → run_command 返回 exit_code/stdout/stderr',
+      '危险命令触发审批，拒绝后工具未执行',
+      '容器超时被杀，回合能继续（工具失败回模型）',
+      'daytona provider 用假 HTTP 服务验证请求形状与错误映射',
+    ],
+    risks: [
+      'Daytona 无 Rust SDK，只能按 REST 抄 Python SDK 的端点；字段变更需回归。',
+      'ssh provider 的 bootstrap 最重，放到最后。',
+    ],
+    deps: '批次 1（工作区）+ 批次 3（审批）+ roostbot-sandbox（provider 层）',
+    outOfScope: ['desktop / noVNC', 'browser runtime', 'preview proxy', '磁盘度量'],
+  },
+];

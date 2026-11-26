@@ -1,6 +1,6 @@
 # 批次 02：用户中心
 
-> 状态：**已完成** ｜ 契约内路由 26 条：✅ 9 ／ ☐ 17 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 28 条：✅ 10 ／ ☐ 18 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：无
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -16,12 +16,14 @@
 - `user_api_keys(user_id, provider, ciphertext, fingerprint)`
 - `user_trading_permission(user_id, level)`
 
-## 3. 接口清单（26 条）
+## 3. 接口清单（28 条）
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
 | ☐ | `GET` | `/api/auth/models` | web/src/hooks/usePlatformModels.ts:27 |
 | ☐ | `POST` | `/api/v1/auth/sync` | web/src/contexts/AuthContext.tsx:132 |
+| ✅ | `GET` | `/api/v1/models` | web/src/api/model.ts:28 |
+| ☐ | `POST` | `/api/v1/users` | web/src/pages/Dashboard/utils/api.ts:256 |
 | ✅ | `GET` | `/api/v1/users/me` | web/src/pages/Dashboard/utils/api.ts:261 |
 | ✅ | `PUT` | `/api/v1/users/me` | web/src/pages/Dashboard/utils/api.ts:277 |
 | ✅ | `GET` | `/api/v1/users/me/api-keys` | web/src/api/model.ts:248 |

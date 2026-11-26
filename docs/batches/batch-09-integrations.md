@@ -1,6 +1,6 @@
 # 批次 09：支线集成
 
-> 状态：**未开始** ｜ 契约内路由 93 条：✅ 0 ／ ☐ 93 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 96 条：✅ 0 ／ ☐ 96 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 1–5 全部 + 容器（claude-code）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -13,7 +13,7 @@
 
 - 按集成各自建表；v1 只有 `share_links` 与 `connected_apps` 需要持久化
 
-## 3. 接口清单（93 条）
+## 3. 接口清单（96 条）
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
@@ -107,6 +107,9 @@
 | ☐ | `GET` | `/api/v1/wechat/recent` | web/src/pages/Settings/panels/WeChatTab.tsx:55 |
 | ☐ | `GET` | `/api/v1/wechat/status` | web/src/pages/Settings/panels/WeChatTab.tsx:43 |
 | ☐ | `POST` | `/api/v1/wechat/unbind` | web/src/pages/Settings/panels/WeChatTab.tsx:130 |
+| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/share-links` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:39 |
+| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/share-links` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:17 |
+| ☐ | `PATCH` | `/api/v1/workspaces/{workspace_id}/share-links/{code}` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:34 |
 | ☐ | `GET` | `/ws/v1/computers/{computer_id}/desktop` | web/src/pages/Computers/useDesktopSession.ts:123 |
 | ☐ | `GET` | `/ws/v1/market-data/aggregates/{market}` | web/src/pages/MarketView/utils/api.ts:29 |
 | ☐ | `GET` | `/ws/v1/market-data/status` | web/src/pages/MarketView/hooks/useMarketDataWS.ts:250 |

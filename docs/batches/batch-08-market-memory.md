@@ -1,6 +1,6 @@
 # 批次 08：行情、记忆与技能
 
-> 状态：**未开始** ｜ 契约内路由 46 条：✅ 0 ／ ☐ 45 ／ ⇄ 0 ／ ⊘ 1 ｜
+> 状态：**未开始** ｜ 契约内路由 49 条：✅ 0 ／ ☐ 48 ／ ⇄ 0 ／ ⊘ 1 ｜
 > 依赖：批次 1（工作区）+ 批次 3（线程）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -15,7 +15,7 @@
 - `memory_entries(user_id, workspace_id, path, content, updated_at)`（或对象存储）
 - `skills(id, user_id, workspace_id, name, content)`
 
-## 3. 接口清单（46 条）
+## 3. 接口清单（49 条）
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
@@ -65,6 +65,9 @@
 | ☐ | `GET` | `/api/v1/skills/{name}/content` | web/src/pages/ChatAgent/utils/api/skills.ts:158 |
 | ⊘ | `POST` | `/api/v1/skills/{name}/move` | web/src/pages/ChatAgent/utils/api/skills.ts:87 |
 | ☐ | `GET` | `/api/v1/skills/limits` | web/src/pages/ChatAgent/utils/api/skills.ts:75 |
+| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/skills` | web/src/pages/ChatAgent/utils/api/skills.ts:172 |
+| ☐ | `DELETE` | `/api/v1/workspaces/{workspace_id}/skills/{name}` | web/src/pages/ChatAgent/utils/api/skills.ts:211 |
+| ☐ | `PATCH` | `/api/v1/workspaces/{workspace_id}/skills/{name}` | web/src/pages/ChatAgent/utils/api/skills.ts:187 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓
 

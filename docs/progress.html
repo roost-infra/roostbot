@@ -40,6 +40,7 @@
   .b.replaced { color:var(--replaced); border-color:#3a2d5a }
   .b.deferred { color:var(--deferred); border-color:#333 }
   .b.excluded { color:var(--ex); border-color:#4a3320 }
+  .b.pending { color:#d29922; border-color:#4a3a12 }
   .note { color:var(--muted); font-size:12px }
   footer { color:var(--muted); font-size:12px; margin-top:24px }
   a { color:#58a6ff }
@@ -52,26 +53,34 @@
 
 <div class="cards">
   <div class="card"><b>47 / 342</b><span>契约命中（13.7%）</span></div>
-  <div class="card"><b>272</b><span>待实现</span></div>
+  <div class="card"><b>265</b><span>待实现</span></div>
   <div class="card"><b>13</b><span>已取代（设计如此）</span></div>
   <div class="card"><b>10</b><span>暂缓 / 不做</span></div>
+  <div class="card"><b>7</b><span>待确认（券商/交易域）</span></div>
   <div class="card"><b>12</b><span>新增接口（总表外）</span></div>
 </div>
 
 <table>
   <thead><tr><th>批次</th><th>条数</th><th>已完成</th><th>进度</th><th>文档</th></tr></thead>
   <tbody><tr>
+      <td>—（待确认/不做）</td>
+      <td>4</td>
+      <td>0</td>
+      <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
+      <td>—</td>
+    </tr>
+<tr>
       <td>01 工作区与文件</td>
-      <td>22</td>
+      <td>31</td>
       <td>11</td>
-      <td><div class="bar"><i style="width:50%"></i></div><span class="pct">50%</span></td>
+      <td><div class="bar"><i style="width:35%"></i></div><span class="pct">35%</span></td>
       <td><a href="./batches/batch-01-workspaces-files.md">batch-01</a></td>
     </tr>
 <tr>
       <td>02 用户中心</td>
-      <td>26</td>
-      <td>9</td>
-      <td><div class="bar"><i style="width:35%"></i></div><span class="pct">35%</span></td>
+      <td>28</td>
+      <td>10</td>
+      <td><div class="bar"><i style="width:36%"></i></div><span class="pct">36%</span></td>
       <td><a href="./batches/batch-02-users.md">batch-02</a></td>
     </tr>
 <tr>
@@ -83,9 +92,9 @@
     </tr>
 <tr>
       <td>04 制品</td>
-      <td>19</td>
+      <td>21</td>
       <td>12</td>
-      <td><div class="bar"><i style="width:63%"></i></div><span class="pct">63%</span></td>
+      <td><div class="bar"><i style="width:57%"></i></div><span class="pct">57%</span></td>
       <td><a href="./batches/batch-04-artifacts.md">batch-04</a></td>
     </tr>
 <tr>
@@ -111,29 +120,60 @@
     </tr>
 <tr>
       <td>08 行情、记忆与技能</td>
-      <td>46</td>
+      <td>49</td>
       <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
       <td><a href="./batches/batch-08-market-memory.md">batch-08</a></td>
     </tr>
 <tr>
       <td>09 支线集成</td>
-      <td>92</td>
+      <td>95</td>
       <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
       <td><a href="./batches/batch-09-integrations.md">batch-09</a></td>
     </tr>
 <tr>
-      <td>未排期</td>
-      <td>32</td>
-      <td>1</td>
-      <td><div class="bar"><i style="width:3%"></i></div><span class="pct">3%</span></td>
-      <td>—</td>
+      <td>10 容器与执行面</td>
+      <td>9</td>
+      <td>0</td>
+      <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
+      <td><a href="./batches/batch-10-container-exec.md">batch-10</a></td>
     </tr></tbody>
 </table>
 
+<details >
+      <summary>—（待确认/不做） <span class="muted">(4)</span></summary>
+      <ul class="rows"><li class="row pending">
+          <span class="ic">⏳</span>
+          <code>GET</code>
+          <span class="path">/orders</span>
+          <span class="b pending">待确认</span>
+          <span class="note">券商域待确认</span>
+        </li>
+<li class="row pending">
+          <span class="ic">⏳</span>
+          <code>GET</code>
+          <span class="path">/orders/{attempt_id}</span>
+          <span class="b pending">待确认</span>
+          <span class="note">券商域待确认</span>
+        </li>
+<li class="row pending">
+          <span class="ic">⏳</span>
+          <code>GET</code>
+          <span class="path">/sec-proxy/document</span>
+          <span class="b pending">待确认</span>
+          <span class="note">安全代理待定</span>
+        </li>
+<li class="row excluded">
+          <span class="ic">⊖</span>
+          <code>GET</code>
+          <span class="path">/workspaces/quota</span>
+          <span class="b excluded">不做/移交</span>
+          <span class="note">移交 roost-console</span>
+        </li></ul>
+    </details>
 <details open>
-      <summary>01 工作区与文件 <span class="muted">(22)</span></summary>
+      <summary>01 工作区与文件 <span class="muted">(31)</span></summary>
       <ul class="rows"><li class="row done">
           <span class="ic">✅</span>
           <code>GET</code>
@@ -167,6 +207,34 @@
           <code>PUT</code>
           <span class="path">/workspaces/{workspace_id}</span>
           <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/chart-annotations</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/duplicate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/events</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/file-grant</span>
+          <span class="b todo">待实现</span>
           
         </li>
 <li class="row done">
@@ -281,16 +349,51 @@
           <span class="b done">已实现</span>
           
         </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/move</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row deferred">
+          <span class="ic">⊘</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/move</span>
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
+        </li>
+<li class="row replaced">
+          <span class="ic">⇄</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/move/cancel</span>
+          <span class="b replaced">已取代</span>
+          <span class="note">被 thread/turn/item 取代</span>
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/refresh</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
 <li class="row done">
           <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/workspaces/home</span>
           <span class="b done">已实现</span>
           
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/reorder</span>
+          <span class="b todo">待实现</span>
+          
         </li></ul>
     </details>
 <details >
-      <summary>02 用户中心 <span class="muted">(26)</span></summary>
+      <summary>02 用户中心 <span class="muted">(28)</span></summary>
       <ul class="rows"><li class="row todo">
           <span class="ic">☐</span>
           <code>GET</code>
@@ -302,6 +405,20 @@
           <span class="ic">☐</span>
           <code>POST</code>
           <span class="path">/auth/sync</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/models</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/users</span>
           <span class="b todo">待实现</span>
           
         </li>
@@ -347,33 +464,33 @@
           <span class="b todo">待实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row pending">
+          <span class="ic">⏳</span>
           <code>GET</code>
           <span class="path">/users/me/portfolio</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b pending">待确认</span>
+          <span class="note">券商域待确认</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row pending">
+          <span class="ic">⏳</span>
           <code>POST</code>
           <span class="path">/users/me/portfolio</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b pending">待确认</span>
+          <span class="note">券商域待确认</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row pending">
+          <span class="ic">⏳</span>
           <code>DELETE</code>
           <span class="path">/users/me/portfolio/{holding_id}</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b pending">待确认</span>
+          <span class="note">券商域待确认</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row pending">
+          <span class="ic">⏳</span>
           <code>PUT</code>
           <span class="path">/users/me/portfolio/{holding_id}</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b pending">待确认</span>
+          <span class="note">券商域待确认</span>
         </li>
 <li class="row todo">
           <span class="ic">☐</span>
@@ -408,14 +525,14 @@
           <code>GET</code>
           <span class="path">/users/me/trading-permission</span>
           <span class="b done">已实现</span>
-          
+          <span class="note">券商域待确认</span>
         </li>
 <li class="row done">
           <span class="ic">✅</span>
           <code>PUT</code>
           <span class="path">/users/me/trading-permission</span>
           <span class="b done">已实现</span>
-          
+          <span class="note">券商域待确认</span>
         </li>
 <li class="row todo">
           <span class="ic">☐</span>
@@ -702,7 +819,7 @@
         </li></ul>
     </details>
 <details >
-      <summary>04 制品 <span class="muted">(19)</span></summary>
+      <summary>04 制品 <span class="muted">(21)</span></summary>
       <ul class="rows"><li class="row done">
           <span class="ic">✅</span>
           <code>GET</code>
@@ -833,6 +950,20 @@
           <span class="ic">☐</span>
           <code>GET</code>
           <span class="path">/artifacts/threads/{thread_id}/queued-comments</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/artifacts</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/artifacts</span>
           <span class="b todo">待实现</span>
           
         </li></ul>
@@ -1358,7 +1489,7 @@
         </li></ul>
     </details>
 <details >
-      <summary>08 行情、记忆与技能 <span class="muted">(46)</span></summary>
+      <summary>08 行情、记忆与技能 <span class="muted">(49)</span></summary>
       <ul class="rows"><li class="row todo">
           <span class="ic">☐</span>
           <code>GET</code>
@@ -1680,10 +1811,31 @@
           <span class="path">/skills/limits</span>
           <span class="b todo">待实现</span>
           
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/skills</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
+          <span class="b todo">待实现</span>
+          
         </li></ul>
     </details>
 <details >
-      <summary>09 支线集成 <span class="muted">(92)</span></summary>
+      <summary>09 支线集成 <span class="muted">(95)</span></summary>
       <ul class="rows"><li class="row todo">
           <span class="ic">☐</span>
           <code>GET</code>
@@ -2310,6 +2462,27 @@
 <li class="row todo">
           <span class="ic">☐</span>
           <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/share-links</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/share-links</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PATCH</code>
+          <span class="path">/workspaces/{workspace_id}/share-links/{code}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
           <span class="path">/ws/v1/computers/{computer_id}/desktop</span>
           <span class="b todo">待实现</span>
           
@@ -2330,113 +2503,8 @@
         </li></ul>
     </details>
 <details >
-      <summary>未排期 <span class="muted">(32)</span></summary>
-      <ul class="rows"><li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/models</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/orders</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/orders/{attempt_id}</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/sec-proxy/document</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/users</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/artifacts</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/artifacts</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/chart-annotations</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/duplicate</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/events</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/file-grant</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row deferred">
-          <span class="ic">⊘</span>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/move</span>
-          <span class="b deferred">暂缓</span>
-          <span class="note">v1 暂缓</span>
-        </li>
-<li class="row deferred">
-          <span class="ic">⊘</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/move</span>
-          <span class="b deferred">暂缓</span>
-          <span class="note">v1 暂缓</span>
-        </li>
-<li class="row replaced">
-          <span class="ic">⇄</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/move/cancel</span>
-          <span class="b replaced">已取代</span>
-          <span class="note">被 thread/turn/item 取代</span>
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/refresh</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
+      <summary>10 容器与执行面 <span class="muted">(9)</span></summary>
+      <ul class="rows"><li class="row todo">
           <span class="ic">☐</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/sandbox/browser-control</span>
@@ -2487,48 +2555,6 @@
         </li>
 <li class="row todo">
           <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/share-links</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/share-links</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>PATCH</code>
-          <span class="path">/workspaces/{workspace_id}/share-links/{code}</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/skills</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>DELETE</code>
-          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>PATCH</code>
-          <span class="path">/workspaces/{workspace_id}/skills/{name}</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/start</span>
           <span class="b todo">待实现</span>
@@ -2538,20 +2564,6 @@
           <span class="ic">☐</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/stop</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row excluded">
-          <span class="ic">⊖</span>
-          <code>GET</code>
-          <span class="path">/workspaces/quota</span>
-          <span class="b excluded">不做/移交</span>
-          <span class="note">移交 roost-console</span>
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/reorder</span>
           <span class="b todo">待实现</span>
           
         </li></ul>

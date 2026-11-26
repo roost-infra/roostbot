@@ -30,6 +30,14 @@ for (const m of readFileSync(join(ROOT, 'contract/v1-scope.md'), 'utf8').matchAl
   decisions.set(`${m[1]} /api/v1${m[2]}`, m[3]);
 }
 
+// 待确认（券商/交易域）与不做：单独一档，别混进"未排期"
+const pendingPatterns = [
+  [/^\/api\/v1\/orders/, '券商域待确认'],
+  [/\/users\/me\/portfolio/, '券商域待确认'],
+  [/\/users\/me\/trading-permission/, '券商域待确认'],
+  [/^\/api\/v1\/sec-proxy/, '安全代理待定'],
+];
+
 const excluded = {
   'GET /api/v1/workspaces/quota': '移交 roost-console',
   'GET /api/v1/mcp/brokerages': '券商连接不做',
@@ -43,22 +51,27 @@ const rows = contract.map((r) => {
   const decision = decisions.get(key) ?? '保留';
   const batch = BATCHES.find((b) => b.patterns.some((p) => p.test(r.path)));
   let status = 'todo';
+  let pendingNote = null;
+  for (const [re, note] of pendingPatterns) {
+    if (re.test(r.path)) pendingNote = note;
+  }
   if (done) status = 'done';
   else if (excluded[key]) status = 'excluded';
+  else if (pendingNote) status = 'pending';
   else if (decision === '替换') status = 'replaced';
   else if (decision === '暂缓') status = 'deferred';
   return {
     method: r.method,
     path: r.path,
-    batch: batch ? `${batch.id} ${batch.title}` : '未排期',
+    batch: batch ? `${batch.id} ${batch.title}` : status === 'pending' || status === 'excluded' ? '—（待确认/不做）' : '未排期',
     batchId: batch?.id ?? '99',
     slug: batch?.slug ?? 'unassigned',
     status,
-    note: excluded[key] ?? (decision === '替换' ? '被 thread/turn/item 取代' : decision === '暂缓' ? 'v1 暂缓' : ''),
+    note: excluded[key] ?? pendingNote ?? (decision === '替换' ? '被 thread/turn/item 取代' : decision === '暂缓' ? 'v1 暂缓' : ''),
   };
 });
 
-const counts = { done: 0, todo: 0, replaced: 0, deferred: 0, excluded: 0 };
+const counts = { done: 0, todo: 0, replaced: 0, deferred: 0, excluded: 0, pending: 0 };
 for (const r of rows) counts[r.status] += 1;
 const total = rows.length;
 
@@ -76,8 +89,8 @@ for (const r of rows) {
 const esc = (s) =>
   String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
-const ICON = { done: '✅', todo: '☐', replaced: '⇄', deferred: '⊘', excluded: '⊖' };
-const LABEL = { done: '已实现', todo: '待实现', replaced: '已取代', deferred: '暂缓', excluded: '不做/移交' };
+const ICON = { done: '✅', todo: '☐', replaced: '⇄', deferred: '⊘', excluded: '⊖', pending: '⏳' };
+const LABEL = { done: '已实现', todo: '待实现', replaced: '已取代', deferred: '暂缓', excluded: '不做/移交', pending: '待确认' };
 
 const batchRows = [...byBatch.entries()]
   .sort((a, b) => a[0].localeCompare(b[0]))
@@ -160,6 +173,7 @@ const html = `<!doctype html>
   .b.replaced { color:var(--replaced); border-color:#3a2d5a }
   .b.deferred { color:var(--deferred); border-color:#333 }
   .b.excluded { color:var(--ex); border-color:#4a3320 }
+  .b.pending { color:#d29922; border-color:#4a3a12 }
   .note { color:var(--muted); font-size:12px }
   footer { color:var(--muted); font-size:12px; margin-top:24px }
   a { color:#58a6ff }
@@ -175,6 +189,7 @@ const html = `<!doctype html>
   <div class="card"><b>${counts.todo}</b><span>待实现</span></div>
   <div class="card"><b>${counts.replaced}</b><span>已取代（设计如此）</span></div>
   <div class="card"><b>${counts.deferred + counts.excluded}</b><span>暂缓 / 不做</span></div>
+  <div class="card"><b>${counts.pending}</b><span>待确认（券商/交易域）</span></div>
   <div class="card"><b>${extra.length}</b><span>新增接口（总表外）</span></div>
 </div>
 
