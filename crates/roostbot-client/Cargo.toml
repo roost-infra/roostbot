@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+http = ["dep:reqwest"]
+
 [dependencies]
 roostbot-core = { workspace = true }
 roostbot-protocol = { workspace = true }
@@ -20,6 +24,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = [
+    "rustls-tls", "stream", "json",
+] }
 
 [dev-dependencies]
+roostbot-api = { workspace = true }
 tokio = { workspace = true }

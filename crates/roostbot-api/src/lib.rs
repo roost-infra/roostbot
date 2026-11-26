@@ -3,6 +3,7 @@
 //! 契约提醒：前端未动，所以**错误体必须是 `{"detail": …}`**，SSE 帧必须带 `id`，
 //! 新建类接口在响应头回 `Content-Location`。这些都在 `error.rs` 与 `routes/` 里。
 
+pub mod admission;
 pub mod auth;
 pub mod contract;
 pub mod error;
@@ -10,6 +11,7 @@ pub mod router;
 pub mod routes;
 pub mod state;
 
+pub use admission::Admission;
 pub use error::ApiError;
 pub use router::router;
 pub use state::AppState;

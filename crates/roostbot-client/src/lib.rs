@@ -7,18 +7,24 @@
 //!
 //! ```text
 //! Client<T: Transport>   业务方法（health / post_message / run / events）
-//!   └─ Transport         HTTP 的实际实现（现在只有测试替身；将来接 reqwest）
+//!   └─ Transport         HTTP 实现（测试替身；feature = "http" 时是 reqwest）
 //!        └─ paths/DTO    纯函数与类型，无 I/O
 //! ```
 //!
-//! **传输层故意留空**：这一阶段只到骨架，真接 HTTP 时实现一个 `ReqwestTransport` 即可，
-//! 上层代码不用动。
+//! **传输层默认不引入 HTTP 依赖**：`default = []`，只有打开 `http` feature 才编译
+//! `reqwest`（`cargo check -p roostbot-client --all-features` 可验证）。
+//! 骨架替身 `UnavailableTransport` 仍在，测试与不需要网络的场景零依赖可用。
 
 pub mod client;
 pub mod dto;
 pub mod paths;
 pub mod transport;
 
+#[cfg(feature = "http")]
+pub mod reqwest_transport;
+
 pub use client::Client;
 pub use dto::{ApiErrorBody, HealthView, RunView, TurnAccepted};
+#[cfg(feature = "http")]
+pub use reqwest_transport::ReqwestTransport;
 pub use transport::{RecordingTransport, Transport, TransportError, UnavailableTransport};

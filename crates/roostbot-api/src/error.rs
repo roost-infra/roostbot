@@ -4,7 +4,7 @@
 //! 所以这里固定输出同名结构，不做 RFC 7807 那套。
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
@@ -15,6 +15,7 @@ pub enum ApiError {
     Forbidden(String),
     NotFound(String),
     Conflict(String),
+    TooManyRequests(String),
     ServiceUnavailable(String),
     NotImplemented(String),
     Internal(String),
@@ -29,6 +30,7 @@ impl ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -43,6 +45,7 @@ impl ApiError {
             | Self::Forbidden(d)
             | Self::NotFound(d)
             | Self::Conflict(d)
+            | Self::TooManyRequests(d)
             | Self::ServiceUnavailable(d)
             | Self::NotImplemented(d)
             | Self::Internal(d) => d,
@@ -53,10 +56,20 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
+        let retry_after = matches!(&self, Self::TooManyRequests(_));
         if status.is_server_error() {
             tracing::error!(status = %status, detail = self.detail(), "请求失败");
         }
-        (status, Json(json!({ "detail": self.detail() }))).into_response()
+        let mut response = (status, Json(json!({ "detail": self.detail() }))).into_response();
+        // 背压约定：429 必须带 Retry-After，客户端据此退避而不是立刻重试。
+        if retry_after {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&crate::admission::RETRY_AFTER_SECS.to_string())
+                    .expect("Retry-After 是合法头值"),
+            );
+        }
+        response
     }
 }
 
@@ -92,5 +105,14 @@ impl From<roostbot_core::CoreError> for ApiError {
             }
             CoreError::Unsupported(_) => Self::NotImplemented(err.to_string()),
         }
+    }
+}
+
+impl From<crate::admission::AtCapacity> for ApiError {
+    fn from(capacity: crate::admission::AtCapacity) -> Self {
+        Self::TooManyRequests(format!(
+            "{capacity}，请 {} 秒后重试",
+            crate::admission::RETRY_AFTER_SECS
+        ))
     }
 }

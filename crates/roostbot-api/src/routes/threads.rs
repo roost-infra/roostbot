@@ -15,7 +15,6 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
 use roostbot_agent::MiddlewareChain;
 use roostbot_agent::engine::{Engine, EngineOutcome};
 use roostbot_agent::event::AgentScope;
@@ -30,7 +29,6 @@ use roostbot_protocol::{Frame, frame_id};
 use roostbot_wire::WireMapper;
 use serde_json::json;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
@@ -63,12 +61,14 @@ fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
 ///
 /// 响应：`202 Accepted`，头里带 `Content-Location: /api/v1/runs/{run_id}`。
 pub async fn post_message(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     principal: Principal,
     Path(thread_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     let run_id = RunId::now();
+    // 背压：占不到回合槽就 429，不进入"已接受"状态（也不生成 run）。
+    state.admission.try_acquire_turn(run_id)?;
     tracing::info!(%thread_id, %run_id, user = %principal.user_id, "接受回合");
 
     let location = format!("/api/v1/runs/{run_id}");
@@ -89,11 +89,13 @@ pub async fn post_message(
 /// 演示：跑一个脚本化的回合，把事件实时转成 SSE。真实实现里 run 由 worker 驱动，
 /// 这里只是把"引擎 → 内部事件 → 映射 → 帧 → SSE"这条链路接通。
 pub async fn stream_events(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     principal: Principal,
     Path(thread_id): Path<String>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
+    // 背压：SSE 连接也占预算；拿不到立刻 429，绝不 `acquire().await` 挂住连接。
+    let permit = state.admission.try_acquire_stream()?;
     let run_id = RunId::now();
     let (tx, rx) = mpsc::channel::<Frame>(64);
 
@@ -126,15 +128,20 @@ pub async fn stream_events(
         }
     });
 
-    let stream = ReceiverStream::new(rx).map(|frame| {
-        let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_owned());
-        Ok::<_, Infallible>(
-            SseEvent::default()
-                .id(frame_id(&frame))
-                .event(frame.notification.type_name())
-                .data(data),
-        )
-    });
+    let stream = async_stream::stream! {
+        // permit 随流存活：客户端断开或流结束时 drop，槽位自动归还。
+        let _permit = permit;
+        let mut rx = rx;
+        while let Some(frame) = rx.recv().await {
+            let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_owned());
+            yield Ok::<_, Infallible>(
+                SseEvent::default()
+                    .id(frame_id(&frame))
+                    .event(frame.notification.type_name())
+                    .data(data),
+            );
+        }
+    };
 
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
