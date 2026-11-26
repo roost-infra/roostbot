@@ -23,17 +23,30 @@ pub enum ApiError {
     TurnInProgress {
         thread_id: roostbot_core::ThreadId,
     },
+    /// 文件路径越界/非法（400 + 对象 form 的 detail）。
+    ///
+    /// `reason` 只回显**相对路径**与原因，绝不带真实绝对路径
+    /// （与 `roostbot-tools` 的 `LocalFs` 一致：宿主路径不泄露给客户端）。
+    PathInvalid {
+        reason: String,
+    },
+    /// 写入被沙箱策略禁止（403 + 对象 form 的 detail）。
+    WriteDenied,
+    /// 目录非空，拒绝删除（409 + 对象 form 的 detail）。
+    DirectoryNotEmpty,
 }
 
 impl ApiError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::BadRequest(_) | Self::PathInvalid { .. } => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::WriteDenied => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) | Self::TurnInProgress { .. } => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::TurnInProgress { .. } | Self::DirectoryNotEmpty => {
+                StatusCode::CONFLICT
+            }
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
@@ -54,10 +67,13 @@ impl ApiError {
             | Self::NotImplemented(d)
             | Self::Internal(d) => d,
             Self::TurnInProgress { .. } => "该线程已有在跑的回合",
+            Self::PathInvalid { .. } => "路径非法",
+            Self::WriteDenied => "写入被策略禁止",
+            Self::DirectoryNotEmpty => "目录非空",
         }
     }
 
-    /// 错误体的 `detail`。**409 是对象**，其余是字符串。
+    /// 错误体的 `detail`。**409/403/路径类错误是对象**，其余是字符串。
     #[must_use]
     pub fn detail_json(&self) -> serde_json::Value {
         match self {
@@ -66,6 +82,12 @@ impl ApiError {
                 "thread_id": thread_id.to_string(),
                 "hint": "等当前回合结束，或改用 /answer 插话",
             }),
+            Self::PathInvalid { reason } => serde_json::json!({
+                "code": "path_invalid",
+                "reason": reason,
+            }),
+            Self::WriteDenied => serde_json::json!({ "code": "write_denied" }),
+            Self::DirectoryNotEmpty => serde_json::json!({ "code": "directory_not_empty" }),
             other => serde_json::Value::String(other.detail().to_owned()),
         }
     }
@@ -140,7 +162,9 @@ impl From<roostbot_store::StoreError> for ApiError {
         use roostbot_store::StoreError;
         match err {
             // 契约：不区分"不存在"与"无权查看"，统一 404。
-            StoreError::NotFound(_) => Self::NotFound(err.to_string()),
+            StoreError::NotFound(_) | StoreError::WorkspaceNotFound(_) => {
+                Self::NotFound(err.to_string())
+            }
             StoreError::Conflict(_) => Self::Conflict(err.to_string()),
             StoreError::Unavailable(_) => {
                 tracing::error!(error = %err, "线程存储不可用");

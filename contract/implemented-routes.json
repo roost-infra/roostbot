@@ -12,6 +12,54 @@
     "path": "/health/ready"
   },
   {
+    "method": "GET",
+    "path": "/api/v1/workspaces"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/home"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/quota"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/workspaces/{workspace_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workspaces/{workspace_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/read"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/workspaces/{workspace_id}/files/write"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workspaces/{workspace_id}/files"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/upload"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/threads/{thread_id}/messages"
   },

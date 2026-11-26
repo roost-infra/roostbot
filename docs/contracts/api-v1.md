@@ -1,6 +1,6 @@
 # API v1 约定（接口契约）
 
-> 状态：**契约阶段**，实现未开始。本文是前后端的唯一约定来源；
+> 状态：**契约阶段**，按批次实现中（批次 1 的 workspaces/files 已落地，见 §5.1）。本文是前后端的唯一约定来源；
 > 逐条路由的施工状态见 `contract/v1-scope.md`。
 > 改动本文 = 改动契约，必须同步前端与 `crates/roostbot-protocol`。
 
@@ -117,16 +117,28 @@
 ```jsonc
 {
   "id": "01a2...",
-  "owner_id": "user-...",
+  "owner_id": "user-...",           // 归属（数据库 user_id）
   "name": "研究",
-  "root_path": "/home/langalpha/workspaces/01a2...",
-  "status": "ready",                // idle | starting | ready | stopped | error
+  "description": "对比两只票的估值",  // 可为 null
+  "root_path": "/data/workspaces/01a2...", // 服务端决定，客户端只读
+  "status": "ready",                // starting | ready | stopped | error
   "access": "workspace_write",      // read_only | workspace_write | full（内部 SandboxPolicy 的简化，见 layering.md）
-  "is_pinned": false,
+  "quota": {                        // v1 固定值，接计费前不统计
+    "storage_bytes": 5368709120,
+    "used_bytes": 0
+  },
   "created_at": "...",
   "updated_at": "..."
 }
 ```
+
+**为什么没有 `idle` / `is_pinned`**：没有沙箱容器就没有"空闲运行态"，数据库 `check`
+也不允许 `idle`（`crates/roostbot-db/migrations/0004_workspaces.sql`）；`starting/stopped/error`
+留给接容器的批次（ADR 0011），当前恒为 `ready`。置顶与排序属于批次 2 的 `workspaces/reorder`，
+字段到时候再加（加字段是兼容变更）。
+
+`root_path` 由服务端按 `ROOSTBOT_DATA_DIR/workspaces/<id>` 生成，**请求体里没有这个字段**：
+让客户端决定根目录等于让它决定要读写宿主机哪个目录。
 
 ---
 
@@ -190,6 +202,52 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 5. **列表必带分页**；`?limit=&after=`。
 
 逐条映射与施工状态见 `contract/v1-scope.md`。
+
+---
+
+## 5.1 工作区与文件接口（批次 1，已实现 12 条）
+
+> 文件**不建表**：列目录/读/写/删都作用在 `root_path` 下的真实目录，复用
+> `roostbot-tools` 的 `LocalFs`（同一套路径越界防护 + 写策略）。
+> 上传只有**单次**形状；分片（`files/uploads/*`）、`files/download-url`、
+> `files/backup*`、`resolve`、`file-grant`、`move`、`duplicate`、`refresh`、
+> `sandbox/*` 属于批次 2 及以后（见 `docs/design/api-batches.md`）。
+
+| 方法 | 路径 | 请求 | 响应 | 说明 |
+|---|---|---|---|---|
+| GET | `/v1/workspaces` | `?limit=`（默认 50，上限 200） | `{items: [Workspace], next_cursor: null}` | 只返回自己的；按 `updated_at` 倒序 |
+| POST | `/v1/workspaces` | `{name, description?, access?}` | 201 Workspace + `Content-Location` | `access` 默认 `workspace_write`；`root_path` 服务端决定 |
+| GET | `/v1/workspaces/{id}` | — | Workspace | 不存在或非本人 → 404（不区分） |
+| PUT | `/v1/workspaces/{id}` | `{name, description?, access?}` | Workspace | 整份替换元数据；`root_path` 不可改 |
+| DELETE | `/v1/workspaces/{id}` | — | 204 | 只删元数据，**不删文件** |
+| GET | `/v1/workspaces/home` | — | Workspace | 幂等：没有就建；一人一间（部分唯一索引） |
+| GET | `/v1/workspaces/quota` | — | `{storage_bytes, used_bytes}` | v1 固定 `5 GiB` / `0` |
+| GET | `/v1/workspaces/{id}/files` | `?path=&depth=` | `{path, entries: [{path, kind, size}], truncated}` | `kind ∈ file\|dir`；`depth` 默认 1、上限 5 |
+| GET | `/v1/workspaces/{id}/files/read` | `?path=&offset=&limit=` | `{path, content, truncated, total_lines}` | `offset` 从 1 开始；单次最多 2000 行 / 256 KiB |
+| PUT | `/v1/workspaces/{id}/files/write` | `{path, content, create_dirs?}` | `{path, size_bytes}` | 原子写（临时文件 + rename）；内容上限 1 MiB |
+| DELETE | `/v1/workspaces/{id}/files` | `?path=` | 204 | 文件或**空**目录；非空 409；删根目录 400 |
+| POST | `/v1/workspaces/{id}/files/upload` | `{path, content_base64, create_dirs?}` | 201 `{path, size_bytes}` | **单次**上传（base64 JSON）；v1 不做分片/断点续传 |
+
+**上传为什么选 base64 JSON**：v1 只做单次上传，`multipart/form-data` 需要额外解析器与
+临时文件；base64 JSON 与写接口共用同一套路径校验、大小上限和错误映射，代价是体积 +33%
+（1 MiB 上限内可接受）。分片接口落地时再引入真正的流式上传。
+
+**`access` → `SandboxPolicy`**（见 `docs/contracts/layering.md`）：
+
+| access | SandboxPolicy | 文件接口的表现 |
+|---|---|---|
+| `read_only` | `ReadOnly { network_access: false }` | 读/列目录可用；写/删/上传 → 403 |
+| `workspace_write`（默认） | `WorkspaceWrite { writable_roots: [root_path] }` | 根目录内可写；越界仍被 `LocalFs` 拒绝 |
+| `full` | `DangerFullAccess` | 不做写限制（路径仍限制在根目录内） |
+
+**错误体**（沿用 `{"detail": ...}`，路径类与 409 是对象 form）：
+
+| 状态码 | `detail` | 何时 |
+|---|---|---|
+| 400 | `{"code": "path_invalid", "reason": "..."}` | 路径越界（`..`、绝对路径、符号链接逃逸）、路径为空、删根目录 |
+| 403 | `{"code": "write_denied"}` | `access=read_only` 下的写/删/上传；`workspace_write` 写到根目录外 |
+| 404 | `"..."` | 工作区不存在/非本人、文件或目录不存在 |
+| 409 | `{"code": "directory_not_empty"}` | 删除非空目录（递归删除不在此接口） |
 
 ---
 

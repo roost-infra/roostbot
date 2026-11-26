@@ -1,10 +1,14 @@
 //! 应用状态。所有 handler 只拿这一个东西。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use roostbot_agent::model::Model;
-use roostbot_core::Settings;
-use roostbot_store::{MemoryThreadStore, PgThreadStore, ThreadStore};
+use roostbot_core::{Settings, WorkspaceId};
+use roostbot_store::{
+    MemoryThreadStore, MemoryWorkspaceStore, PgThreadStore, PgWorkspaceStore, ThreadStore,
+    WorkspaceStore,
+};
 use sqlx::PgPool;
 
 use crate::admission::Admission;
@@ -22,6 +26,8 @@ pub struct AppState {
     pub runs: RunHub,
     /// 历史事实的存储。`DATABASE_URL` 有值 → Postgres，否则 → 内存。
     pub store: Arc<dyn ThreadStore>,
+    /// 工作区元数据。选择逻辑与 [`ThreadStore`] 相同。
+    pub workspaces: Arc<dyn WorkspaceStore>,
     /// 模型。默认回声模型（无状态，可连续多轮）；测试可注入录制模型。
     pub model: Arc<dyn Model>,
 }
@@ -48,14 +54,35 @@ impl AppState {
         store: Arc<dyn ThreadStore>,
         model: Arc<dyn Model>,
     ) -> Self {
+        let workspaces = default_workspace_store(&settings, db.as_ref());
         Self {
             settings: Arc::new(settings),
             db,
             admission,
             runs: RunHub::new(),
             store,
+            workspaces,
             model,
         }
+    }
+
+    /// 显式注入工作区存储（测试要预置数据或换实现时用）。
+    #[must_use]
+    pub fn with_workspace_store(mut self, workspaces: Arc<dyn WorkspaceStore>) -> Self {
+        self.workspaces = workspaces;
+        self
+    }
+
+    /// 工作区根目录：`<data_dir>/workspaces/<workspace_id>`。
+    ///
+    /// **服务端决定**，不接受客户端传——让客户端决定根目录等于让它决定
+    /// 要读写宿主机的哪个目录。
+    #[must_use]
+    pub fn workspace_root(&self, workspace_id: WorkspaceId) -> PathBuf {
+        self.settings
+            .data_dir
+            .join("workspaces")
+            .join(workspace_id.to_string())
     }
 
     pub fn db(&self) -> Result<&PgPool, crate::ApiError> {
@@ -73,6 +100,14 @@ fn default_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ThreadStor
     match (settings.database_url.is_some(), db) {
         (true, Some(pool)) => Arc::new(PgThreadStore::new(pool.clone())),
         _ => Arc::new(MemoryThreadStore::new()),
+    }
+}
+
+/// 工作区存储的选择逻辑与线程存储保持一致。
+fn default_workspace_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn WorkspaceStore> {
+    match (settings.database_url.is_some(), db) {
+        (true, Some(pool)) => Arc::new(PgWorkspaceStore::new(pool.clone())),
+        _ => Arc::new(MemoryWorkspaceStore::new()),
     }
 }
 

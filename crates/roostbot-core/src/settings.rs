@@ -1,6 +1,7 @@
 //! 运行配置。全部来自环境变量，启动时一次性解析并校验，之后只读。
 
 use std::env;
+use std::path::PathBuf;
 
 use crate::error::{CoreError, CoreResult};
 
@@ -34,6 +35,11 @@ pub struct Settings {
     pub log_filter: String,
     pub database_url: Option<String>,
     pub db_max_connections: u32,
+    /// 服务端数据的根目录（`ROOSTBOT_DATA_DIR`，默认 `./data`）。
+    ///
+    /// 工作区目录由服务端决定：`<data_dir>/workspaces/<workspace_id>`。
+    /// 客户端永远不能决定它（否则等于让它决定要读写宿主机哪个目录）。
+    pub data_dir: PathBuf,
     pub jwks_url: Option<String>,
     pub jwt_audience: String,
     pub service_token: Option<String>,
@@ -74,6 +80,9 @@ impl Settings {
             // 空字符串等于没配置：docker compose / CI 常用空值占位。
             database_url: non_empty("DATABASE_URL"),
             db_max_connections,
+            data_dir: PathBuf::from(
+                non_empty("ROOSTBOT_DATA_DIR").unwrap_or_else(|| "./data".to_owned()),
+            ),
             jwks_url: non_empty("ROOSTBOT_JWKS_URL"),
             jwt_audience: env::var("ROOSTBOT_JWT_AUDIENCE")
                 .unwrap_or_else(|_| "authenticated".to_owned()),
