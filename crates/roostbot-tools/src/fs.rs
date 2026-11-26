@@ -76,11 +76,13 @@ pub struct ListDirResult {
 /// 路径参数一律是**相对根目录**的路径；路径解析与写权限判定由实现负责，
 /// 工具层不接触真实绝对路径（避免把宿主机路径泄露给模型）。
 ///
-/// 目前是同步接口：本地实现足够快。若接远端容器，调用方需要
-/// `spawn_blocking`/独立执行器，或把 trait 改成异步（见模块注释与提交说明）。
+/// **异步接口**：本地实现内部仍用 `std::fs`（小文件足够快），
+/// 但容器/远端实现需要真正异步（RPC），所以接口先定成 async——
+/// 反过来的代价是将来要改所有调用点。
+#[async_trait::async_trait]
 pub trait FileSystem: Send + Sync + std::fmt::Debug {
     /// 按行读取。`offset` 从 1 开始；`limit` 为 `None` 时用 [`MAX_READ_LINES`]。
-    fn read_file(
+    async fn read_file(
         &self,
         rel: &str,
         offset: usize,
@@ -88,10 +90,15 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
     ) -> Result<ReadFileResult, ToolError>;
 
     /// 写入（实现必须保证原子性：同目录临时文件 + rename）。
-    fn write_file(&self, rel: &str, content: &str, create_dirs: bool) -> Result<(), ToolError>;
+    async fn write_file(
+        &self,
+        rel: &str,
+        content: &str,
+        create_dirs: bool,
+    ) -> Result<(), ToolError>;
 
     /// 列举目录。`depth` 为 1 时只看当前目录。
-    fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError>;
+    async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError>;
 }
 
 // ---------------------------------------------------------------- 本地实现
@@ -211,8 +218,9 @@ impl LocalFs {
     }
 }
 
+#[async_trait::async_trait]
 impl FileSystem for LocalFs {
-    fn read_file(
+    async fn read_file(
         &self,
         rel: &str,
         offset: usize,
@@ -274,7 +282,12 @@ impl FileSystem for LocalFs {
         })
     }
 
-    fn write_file(&self, rel: &str, content: &str, create_dirs: bool) -> Result<(), ToolError> {
+    async fn write_file(
+        &self,
+        rel: &str,
+        content: &str,
+        create_dirs: bool,
+    ) -> Result<(), ToolError> {
         if content.len() > MAX_WRITE_BYTES {
             return Err(ToolError::InvalidArgs(format!(
                 "内容超过 1 MiB 上限（{} 字节）",
@@ -332,7 +345,7 @@ impl FileSystem for LocalFs {
         Ok(())
     }
 
-    fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
+    async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
         let path = self.resolve(rel)?;
         let metadata =
             std::fs::metadata(&path).map_err(|err| Self::io_error("读取目录", rel, &err))?;
@@ -485,7 +498,8 @@ impl Tool for ReadFile {
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
         let result = self
             .fs
-            .read_file(&parsed.path, parsed.offset.unwrap_or(1), parsed.limit)?;
+            .read_file(&parsed.path, parsed.offset.unwrap_or(1), parsed.limit)
+            .await?;
 
         let mut content = result.content;
         if result.truncated {
@@ -548,7 +562,8 @@ impl Tool for WriteFile {
         let parsed: WriteFileArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
         self.fs
-            .write_file(&parsed.path, &parsed.content, parsed.create_dirs)?;
+            .write_file(&parsed.path, &parsed.content, parsed.create_dirs)
+            .await?;
         Ok(ToolOutput::text(format!("已写入 {}", parsed.path)))
     }
 }
@@ -602,7 +617,7 @@ impl Tool for ListDir {
     async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
         let parsed: ListDirArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
-        let listing = self.fs.list_dir(&parsed.path, parsed.depth)?;
+        let listing = self.fs.list_dir(&parsed.path, parsed.depth).await?;
 
         let mut lines = Vec::with_capacity(listing.entries.len() + 1);
         for entry in listing.entries {
