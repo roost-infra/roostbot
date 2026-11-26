@@ -82,7 +82,7 @@ Codex 的 `SandboxPolicy` 有三个变体、每个变体还有 `writable_roots`/
 
 1. **四个对象**：Thread / Turn / Item / Workspace（外加 User）。
 2. **五个事件**：`turn_started` / `item_started` / `item_delta` / `item_completed` / `turn_completed`。
-3. **能力声明**：`GET /v1/runtimes` 告诉你"这个 harness 能不能 resume、要不要审批卡片、有没有流式"。
+3. **固定能力**：只有一个 harness，所以不需要能力声明接口；流式、审批、恢复一直可用。
 4. **九个错误码**（见 `api-v1.md`）：409 靠 `detail.code` 细分。
 
 其余 320 条是资源 CRUD，与上面三套设计都无关——它们只依赖"资源化 REST"这一条规则。
@@ -97,7 +97,7 @@ Codex 的 `SandboxPolicy` 有三个变体、每个变体还有 `writable_roots`/
 |---|---|---|
 | 事件消费要按 `item_id` upsert | Codex 的 item 模型 | 收益更大（乱序/重连天然幂等）；提供 `items` 全量接口兜底 |
 | 要处理 `approval_request` item | 审批从"回调"变成"对象" | 卡片就是一个 item，不需要额外状态机 |
-| 要按 capabilities 分支 | harness 能力不一 | 只有 4 个 flag，且集中在 `GET /v1/runtimes` 一处 |
+| ~~按 capabilities 分支~~ | 已取消多 runtime，无需分支 | — |
 
 反过来，**变简单的**：mux 三层恢复没了、replay 没了、`/tasks/*` 四条没了、PAT 流程没了。
 
@@ -106,5 +106,5 @@ Codex 的 `SandboxPolicy` 有三个变体、每个变体还有 `writable_roots`/
 ## 6. 评审接口时的三条检查
 
 1. 响应体里有没有出现协议名/提供者名/内部阶段？（有就是泄漏）
-2. 新字段是不是"用户能理解的名词"？（`runtime_session_id` 这种是例外，标注为排障用）
+2. 新字段是不是"用户能理解的名词"？（内部 id 若要暴露，必须标注为"排障用"）
 3. 新字段是不是某套内部模型的直接序列化？（如果是，先问"前端真的要这个吗"）

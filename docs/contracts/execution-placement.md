@@ -72,7 +72,7 @@ dsalpha 是 A，而且它为此付了很重的代价。
   │ 只做：鉴权、回合账本、事件落库、SSE 扇出、token 签发
   │ 不执行任何 agent 代码、不碰用户文件
   │
-  │ RuntimeProvider（docker / daytona / kubernetes / local）
+  │ 计算提供者（docker / daytona / kubernetes / local）
   ▼
 工作区容器（一个 workspace 一个）
   ├─ roostbot-runner         ← 我们的 Rust 二进制（唯一的 harness）
