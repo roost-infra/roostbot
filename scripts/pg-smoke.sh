@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+# Postgres 集成冒烟：真库跑 0001–0007 迁移 + 连库端到端。
+#
+# 做的事：
+#   1. 起一个一次性的 postgres:16-alpine 容器（名字带 $$，不碰别人的容器）；
+#   2. 等正式 postmaster 起来（避开 initdb 临时实例，最多 30s）；
+#   3. 启动 roostbot-server 触发 sqlx migrate（不另写迁移逻辑，测的就是线上路径）；
+#   4. 断言迁移清单 / 索引 / 跨批次外键；
+#   5. 连库打端到端：health、workspace、users、models、两个回合、SSE、runs 终态、并发 409；
+#   6. 重启一次服务验证迁移幂等；
+#   7. 无论成功失败都删容器、停服务、清临时目录。
+#
+# 退出码：0 = 全部断言通过；1 = 至少一条失败；2 = 环境/工具缺失。
+#
+# 端口：默认 55432（库）/ 18080（API），被占用时自动向后找 10 个；也可用
+# `PG_PORT=… API_PORT=…` 显式指定。
+#
+# 注意：宿主机不一定有 psql，所有 SQL 都走 `docker exec $CONTAINER psql`。
+#
+# 已知失败（详见 docs/design/pg-smoke.md）：
+#   - artifacts.workspace_id / threads.workspace_id 没有外键；
+#   - GET /threads/{id} 丢 seq=0 的首条 item；
+#   - 同线程第二个 POST 返回 503 而不是 409 turn_in_progress。
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$ROOT"
+
+PG_IMAGE=${PG_IMAGE:-postgres:16-alpine}
+PG_USER=${PG_USER:-roost}
+PG_PASSWORD=${PG_PASSWORD:-roost}
+PG_DB=${PG_DB:-roostbot}
+PG_PORT=${PG_PORT:-}
+API_PORT=${API_PORT:-}
+TOKEN=${TOKEN:-smoke}
+AUTH="Authorization: Bearer $TOKEN"
+
+CONTAINER="roostbot-pg-smoke-$$"
+TMP_ROOT=${TMPDIR:-/tmp}
+TMP_ROOT=${TMP_ROOT%/}
+TMP_DIR=$(mktemp -d "$TMP_ROOT/roostbot-pg-smoke.XXXXXX")
+DATA_DIR="$TMP_DIR/data"
+LOG_DIR="$TMP_DIR/logs"
+mkdir -p "$DATA_DIR" "$LOG_DIR"
+SERVER_PID=""
+KEEP_TMP=0
+
+PASS=0
+FAIL=0
+WARN=0
+
+color() { if [[ -t 1 ]]; then printf '\033[%sm%s\033[0m' "$1" "$2"; else printf '%s' "$2"; fi; }
+pass() { PASS=$((PASS + 1)); printf '  %s %s\n' "$(color 32 PASS)" "$1"; }
+fail() { FAIL=$((FAIL + 1)); printf '  %s %s\n' "$(color 31 FAIL)" "$1"; }
+warn() { WARN=$((WARN + 1)); printf '  %s %s\n' "$(color 33 WARN)" "$1"; }
+info() { printf '  %s %s\n' "$(color 36 INFO)" "$1"; }
+section() { printf '\n%s\n' "$(color 1 "== $1")"; }
+
+die() { printf '%s %s\n' "$(color 31 FATAL)" "$1" >&2; exit 2; }
+
+cleanup() {
+    local status=$?
+    stop_server
+    if docker inspect "$CONTAINER" >/dev/null 2>&1; then
+        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    fi
+    if ((status != 0)) && [[ -s "$LOG_DIR/server.log" ]]; then
+        printf '\n--- server.log 末尾 ---\n'
+        tail -n 20 "$LOG_DIR/server.log" || true
+    fi
+    if ((KEEP_TMP)); then
+        printf '\n临时目录保留: %s\n' "$TMP_DIR"
+    else
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+
+need() { command -v "$1" >/dev/null 2>&1 || die "缺少命令：$1"; }
+need docker
+need cargo
+need curl
+need python3
+
+# 宿主机端口是否已被占用（不依赖 nc：bash 的 /dev/tcp 在 macOS/Linux 都有）。
+port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+pick_port() {
+    local port=$1 i
+    for i in $(seq 0 9); do
+        if ! port_busy "$port"; then printf '%s' "$port"; return 0; fi
+        port=$((port + 1))
+    done
+    return 1
+}
+
+if [[ -z "$PG_PORT" ]]; then
+    PG_PORT=$(pick_port 55432) || die "55432–55441 都被占用，无法起库"
+else
+    if port_busy "$PG_PORT"; then die "PG_PORT=$PG_PORT 已被占用"; fi
+fi
+if [[ -z "$API_PORT" ]]; then
+    API_PORT=$(pick_port 18080) || die "18080–18089 都被占用，无法起服务"
+else
+    if port_busy "$API_PORT"; then die "API_PORT=$API_PORT 已被占用"; fi
+fi
+
+DATABASE_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:${PG_PORT}/${PG_DB}"
+
+# docker exec psql 的薄包装：只要值，不要表头。
+sql() { docker exec "$CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAq -v ON_ERROR_STOP=1 -c "$1"; }
+# 允许失败的 SQL（用来验证约束真的会拒绝）。
+sql_expect_error() { docker exec "$CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAq -c "$1" 2>&1 || true; }
+new_uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
+
+jget() { # jget <file> <dot.path>，数字段按数组下标处理
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    value = json.load(fh)
+for part in sys.argv[2].split("."):
+    value = value[int(part)] if part.isdigit() else value[part]
+print(value)
+PY
+}
+
+wait_ready() {
+    local url="http://127.0.0.1:${API_PORT}/health/ready" i
+    for i in $(seq 1 60); do
+        if curl -sf --max-time 2 "$url" >"$TMP_DIR/ready.json" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+start_server() { # start_server <logfile>
+    local logfile=$1
+    DATABASE_URL="$DATABASE_URL" \
+        ROOSTBOT_ADDR="127.0.0.1:${API_PORT}" \
+        ROOSTBOT_DATA_DIR="$DATA_DIR" \
+        ROOSTBOT_LOG=info \
+        "$SERVER" >>"$logfile" 2>&1 &
+    SERVER_PID=$!
+    wait_ready
+}
+
+stop_server() {
+    if [[ -n "${SERVER_PID:-}" ]]; then
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+        SERVER_PID=""
+    fi
+}
+
+# ---------------------------------------------------------------- 0. 构建
+section "0. 构建与起库"
+cargo build -q -p roostbot-server || die "cargo build 失败"
+TARGET_DIR=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+SERVER="$TARGET_DIR/debug/roostbot-server"
+[[ -x "$SERVER" ]] || die "找不到服务端二进制：$SERVER"
+"$SERVER" --dump-routes >/dev/null || die "--dump-routes 失败"
+pass "roostbot-server 编译通过（--dump-routes）"
+
+# 数据目录用 tmpfs：每次都是全新库，且不会留下 postgres 镜像声明的匿名 volume。
+docker run -d --name "$CONTAINER" \
+    --tmpfs /var/lib/postgresql/data:rw,size=512m \
+    -e "POSTGRES_PASSWORD=${PG_PASSWORD}" -e "POSTGRES_USER=${PG_USER}" -e "POSTGRES_DB=${PG_DB}" \
+    -p "127.0.0.1:${PG_PORT}:5432" "$PG_IMAGE" >/dev/null || die "docker run 失败"
+# 不能只信 pg_isready：官方 entrypoint 会先起一个**临时** init 服务器（它也会
+# 「ready to accept connections」），随即关闭再起正式实例。等正式实例起来再连，
+# 否则会撞上 "the database system is shutting down"。
+for _ in $(seq 1 30); do
+    if docker logs "$CONTAINER" 2>&1 | awk '
+        /PostgreSQL init process complete/ { initialized = 1 }
+        initialized && /database system is ready to accept connections/ { ok = 1 }
+        END { exit !ok }'; then
+        break
+    fi
+    sleep 1
+done
+docker logs "$CONTAINER" 2>&1 | awk '
+    /PostgreSQL init process complete/ { initialized = 1 }
+    initialized && /database system is ready to accept connections/ { ok = 1 }
+    END { exit !ok }' || die "postgres 30s 内未就绪"
+PG_VERSION=$(sql "select version()")
+pass "Postgres 已就绪：${PG_VERSION%%,*}（端口 ${PG_PORT}，容器 ${CONTAINER}）"
+
+# ---------------------------------------------------------------- 1. 迁移
+section "1. 迁移 0001–0007（由服务端启动触发）"
+if start_server "$LOG_DIR/server.log"; then
+    pass "服务端启动 + 迁移完成，/health/ready 可用"
+else
+    fail "服务端 30s 内未就绪（看 server.log）"
+    exit 1
+fi
+if grep -q '"数据库就绪"' "$LOG_DIR/server.log"; then
+    pass "日志出现「数据库就绪」"
+else
+    fail "日志没有「数据库就绪」"
+fi
+
+MIG_COUNT=$(sql "select count(*) from _sqlx_migrations where success")
+MIG_VERSIONS=$(sql "select string_agg(version::text, ',' order by version) from _sqlx_migrations where success")
+MIG_DETAIL=$(sql "select string_agg(version || '=' || description, ' | ' order by version) from _sqlx_migrations where success")
+if [[ "$MIG_COUNT" == "7" && "$MIG_VERSIONS" == "1,2,3,4,5,6,7" ]]; then
+    pass "7 个迁移按 1..7 顺序全部 apply：$MIG_DETAIL"
+else
+    fail "迁移清单不符合预期：count=$MIG_COUNT versions=$MIG_VERSIONS（$MIG_DETAIL）"
+fi
+
+TABLES=$(sql "select string_agg(tablename, ',' order by tablename) from pg_tables where schemaname='public' and tablename <> '_sqlx_migrations'")
+EXPECTED_TABLES="artifact_comments,artifact_reads,artifact_versions,artifacts,events,items,jobs,mcp_servers,mcp_vault_secrets,runs,threads,user_api_keys,user_preferences,user_trading_permission,users,workspaces"
+if [[ "$TABLES" == "$EXPECTED_TABLES" ]]; then
+    pass "16 张业务表齐全"
+else
+    fail "表清单不符合预期：$TABLES"
+fi
+
+for index in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user; do
+    if [[ "$(sql "select count(*) from pg_indexes where schemaname='public' and indexname='$index'")" == "1" ]]; then
+        pass "索引存在：$index"
+    else
+        fail "索引缺失：$index"
+    fi
+done
+
+# 跨批次外键：逐条列出实际约束，别只信迁移文件里的注释。
+section "1b. 跨批次外键"
+fk_exists() { [[ "$(sql "select count(*) from pg_constraint where conname='$1' and contype='f'")" == "1" ]]; }
+for fk in items_thread_id_fkey runs_thread_id_fkey artifacts_bound_thread_id_fkey mcp_servers_workspace_id_fkey; do
+    if fk_exists "$fk"; then pass "外键存在：$fk"; else fail "外键缺失：$fk"; fi
+done
+if fk_exists "artifacts_workspace_id_fkey"; then
+    pass "外键存在：artifacts_workspace_id_fkey"
+else
+    fail "外键缺失：artifacts.workspace_id → workspaces（0006 只存了裸 uuid）"
+fi
+if fk_exists "threads_workspace_id_fkey"; then
+    pass "外键存在：threads_workspace_id_fkey"
+else
+    fail "外键缺失：threads.workspace_id → workspaces（0003 建列时 0004 还不存在）"
+fi
+if [[ "$(sql "select count(*) from pg_tables where schemaname='public' and tablename='approval_rules'")" == "0" ]]; then
+    info "approval_rules 不在主干（0008 在 feat/batch3-approvals 分支），本次无法验证其 thread_id 外键"
+fi
+
+# ---------------------------------------------------------------- 2. 只读接口
+section "2. 端到端：health / workspaces / users / models"
+if [[ "$(jget "$TMP_DIR/ready.json" status)" == "ready" && "$(jget "$TMP_DIR/ready.json" store)" == "postgres" ]]; then
+    pass "/health/ready → $(cat "$TMP_DIR/ready.json")"
+else
+    fail "/health/ready 不是 postgres ready：$(cat "$TMP_DIR/ready.json")"
+fi
+
+WS_CODE=$(curl -s -o "$TMP_DIR/ws.json" -w '%{http_code}' -X POST "http://127.0.0.1:${API_PORT}/api/v1/workspaces" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"smoke"}')
+WS_ID=$(jget "$TMP_DIR/ws.json" id 2>/dev/null || true)
+if [[ "$WS_CODE" == "201" && -n "$WS_ID" && "$(jget "$TMP_DIR/ws.json" name)" == "smoke" ]]; then
+    pass "POST /workspaces → $WS_CODE，id=$WS_ID，root_path=$(jget "$TMP_DIR/ws.json" root_path)"
+else
+    fail "POST /workspaces → $WS_CODE：$(cat "$TMP_DIR/ws.json")"
+fi
+
+curl -s -o "$TMP_DIR/wslist.json" "http://127.0.0.1:${API_PORT}/api/v1/workspaces" -H "$AUTH"
+if python3 - "$TMP_DIR/wslist.json" "$WS_ID" <<'PY'
+import json, sys
+items = json.load(open(sys.argv[1], encoding="utf-8"))["items"]
+sys.exit(0 if any(item["id"] == sys.argv[2] for item in items) else 1)
+PY
+then pass "GET /workspaces 列表包含刚建的工作区"; else fail "GET /workspaces 列表里找不到 $WS_ID"; fi
+
+curl -s -o "$TMP_DIR/me.json" "http://127.0.0.1:${API_PORT}/api/v1/users/me" -H "$AUTH"
+if [[ "$(jget "$TMP_DIR/me.json" id)" == "user-${TOKEN}" ]]; then
+    pass "GET /users/me → id=$(jget "$TMP_DIR/me.json" id)（0005 users 表已落库）"
+else
+    fail "GET /users/me 不符合预期：$(cat "$TMP_DIR/me.json")"
+fi
+
+curl -s -o "$TMP_DIR/models.json" "http://127.0.0.1:${API_PORT}/api/v1/models" -H "$AUTH"
+if python3 - "$TMP_DIR/models.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+echo = next(m for m in data["models"] if m["key"] == "echo")
+sys.exit(0 if data["default"] == "echo" and echo["available"] else 1)
+PY
+then pass "GET /models → default=echo，echo available=true（离线可跑）"; else fail "GET /models 不符合预期"; fi
+
+HOME1=$(curl -s -X POST "http://127.0.0.1:${API_PORT}/api/v1/workspaces/home" -H "$AUTH" -H 'Content-Type: application/json' -d '{}')
+HOME2=$(curl -s -X POST "http://127.0.0.1:${API_PORT}/api/v1/workspaces/home" -H "$AUTH" -H 'Content-Type: application/json' -d '{}')
+if [[ "$(printf '%s' "$HOME1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')" == \
+      "$(printf '%s' "$HOME2" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')" ]]; then
+    pass "POST /workspaces/home 两次 → 同一 id（workspaces_one_home_per_user 生效）"
+else
+    fail "POST /workspaces/home 两次返回了不同 id：$HOME1 / $HOME2"
+fi
+
+# ---------------------------------------------------------------- 3. 回合
+section "3. 端到端：回合 / SSE / 历史 / runs 终态"
+THREAD=$(new_uuid)
+MSG_CODE=$(curl -s -o "$TMP_DIR/msg1.json" -D "$TMP_DIR/msg1.hdr" -w '%{http_code}' \
+    -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"你好"}')
+RUN1=$(jget "$TMP_DIR/msg1.json" run_id 2>/dev/null || true)
+if [[ "$MSG_CODE" == "202" && -n "$RUN1" ]] && grep -qi "^content-location: /api/v1/runs/${RUN1}" "$TMP_DIR/msg1.hdr"; then
+    pass "POST messages（第一轮）→ 202，run_id=$RUN1，Content-Location 正确"
+else
+    fail "POST messages（第一轮）→ $MSG_CODE，body=$(cat "$TMP_DIR/msg1.json")"
+fi
+
+for _ in $(seq 1 40); do
+    curl -s -o "$TMP_DIR/run1.json" "http://127.0.0.1:${API_PORT}/api/v1/runs/${RUN1}" -H "$AUTH"
+    if [[ "$(jget "$TMP_DIR/run1.json" status 2>/dev/null || echo running)" == "completed" ]]; then break; fi
+    sleep 0.25
+done
+if [[ "$(jget "$TMP_DIR/run1.json" status 2>/dev/null || echo '')" == "completed" ]]; then
+    pass "runs 表终态：第一轮 status=completed（finished_at 非空）"
+else
+    fail "第一轮 run 没到 completed：$(cat "$TMP_DIR/run1.json" 2>/dev/null || echo '无响应')"
+fi
+
+# SSE 必须带 Bearer（契约把 events 也放在鉴权后面）。
+curl -sN --max-time 8 "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/events?run_id=${RUN1}" \
+    -H "$AUTH" >"$TMP_DIR/sse.txt" 2>/dev/null || true
+if grep -q '^event: turn_started' "$TMP_DIR/sse.txt" \
+    && grep -q '^event: item_completed' "$TMP_DIR/sse.txt" \
+    && grep -q '^event: turn_completed' "$TMP_DIR/sse.txt" \
+    && grep -q "^id: run:${RUN1}#1" "$TMP_DIR/sse.txt"; then
+    pass "SSE 回放帧完整：turn_started → item_completed → turn_completed（$(grep -c '^id: ' "$TMP_DIR/sse.txt") 帧）"
+else
+    fail "SSE 帧不完整（前 5 行：$(head -n 5 "$TMP_DIR/sse.txt" | tr '\n' ' ')）"
+fi
+
+MSG2_CODE=$(curl -s -o "$TMP_DIR/msg2.json" -w '%{http_code}' \
+    -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"第二轮"}')
+RUN2=$(jget "$TMP_DIR/msg2.json" run_id 2>/dev/null || true)
+if [[ "$MSG2_CODE" == "202" && -n "$RUN2" ]]; then
+    pass "POST messages（第二轮）→ 202，run_id=$RUN2（线程已存在，复用）"
+else
+    fail "POST messages（第二轮）→ $MSG2_CODE：$(cat "$TMP_DIR/msg2.json")"
+fi
+for _ in $(seq 1 40); do
+    curl -s -o "$TMP_DIR/run2.json" "http://127.0.0.1:${API_PORT}/api/v1/runs/${RUN2}" -H "$AUTH"
+    if [[ "$(jget "$TMP_DIR/run2.json" status 2>/dev/null || echo running)" == "completed" ]]; then break; fi
+    sleep 0.25
+done
+
+curl -s -o "$TMP_DIR/thread.json" "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}" -H "$AUTH"
+if ITEM_REPORT=$(python3 - "$TMP_DIR/thread.json" <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    items = json.load(fh)["items"]
+seqs = [item.get("seq") for item in items]
+user = [i for i in items if i["type"] == "user_message"]
+agent = [i for i in items if i["type"] == "agent_message"]
+problems = []
+if len(user) != 2:
+    problems.append(f"user_message={len(user)}（期望 2，两轮各一条）")
+if len(agent) != 2:
+    problems.append(f"agent_message={len(agent)}（期望 2）")
+if seqs and seqs != list(range(seqs[0], seqs[0] + len(seqs))):
+    problems.append(f"seq 不连续: {seqs}")
+if not seqs or seqs[0] != 0:
+    problems.append(f"首条 seq 不是 0: {seqs}（GET 丢了 seq=0 的 item）")
+print(f"items={[(i['seq'], i['type']) for i in items]}" + ("" if not problems else "；" + "；".join(problems)))
+sys.exit(1 if problems else 0)
+PY
+); then
+    pass "GET /threads/{id} 两轮齐全、seq 从 0 连续：$ITEM_REPORT"
+else
+    fail "GET /threads/{id} 历史不完整：$ITEM_REPORT"
+fi
+
+DB_ITEMS=$(sql "select count(*) || '/' || min(seq) || '/' || max(seq) from items where thread_id='${THREAD}'")
+if [[ "$DB_ITEMS" == "4/0/3" ]]; then
+    pass "items 表实际落了 4 条、seq 0..3 无空洞（说明写入正确，是读取丢了首条）"
+else
+    fail "items 表落库不符合预期（count/min/max = $DB_ITEMS）"
+fi
+
+THREAD_WS1=$(jget "$TMP_DIR/thread.json" thread.workspace_id)
+curl -s -o "$TMP_DIR/thread2.json" "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}" -H "$AUTH"
+THREAD_WS2=$(jget "$TMP_DIR/thread2.json" thread.workspace_id)
+if [[ "$THREAD_WS1" == "$THREAD_WS2" ]]; then
+    pass "thread.workspace_id 两次读取稳定：$THREAD_WS1"
+else
+    warn "thread.workspace_id 每次读取都变（$THREAD_WS1 → $THREAD_WS2）：列是 NULL，读侧用 WorkspaceId::now() 兜底"
+fi
+if [[ "$(sql "select count(*) from threads where id='${THREAD}' and workspace_id is null")" == "1" ]]; then
+    warn "threads.workspace_id 落库为 NULL（POST /threads 接口还没做，ThreadRepo::upsert 不写该列）"
+fi
+
+# ---------------------------------------------------------------- 4. 并发 409
+section "4. 并发准入：同线程第二个回合"
+# 直接造一个 running 的 run = 第一轮还在跑；随后的 POST 必须被数据库准入拒绝成 409。
+HELD_RUN=$(new_uuid)
+if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD', 'running')" >/dev/null; then
+    CONFLICT_CODE=$(curl -s -o "$TMP_DIR/conflict.json" -w '%{http_code}' \
+        -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+        -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"插话"}')
+    if [[ "$CONFLICT_CODE" == "409" ]] && grep -q 'turn_in_progress' "$TMP_DIR/conflict.json"; then
+        pass "已有 running 时第二个 POST → 409 turn_in_progress：$(cat "$TMP_DIR/conflict.json")"
+    else
+        fail "已有 running 时第二个 POST → $CONFLICT_CODE（期望 409 turn_in_progress）：$(cat "$TMP_DIR/conflict.json")"
+    fi
+    sql "delete from runs where id='$HELD_RUN'" >/dev/null
+else
+    fail "无法造 running run（$HELD_RUN），跳过 409 检查"
+fi
+
+# 契约级：部分唯一索引本身必须在库里生效（应用层吞掉是另一回事）。
+HOLD2=$(new_uuid)
+sql "insert into runs (id, thread_id, status) values ('$HOLD2', '$THREAD', 'running')" >/dev/null
+DUP_ERR=$(sql_expect_error "insert into runs (id, thread_id, status) values ('$(new_uuid)', '$THREAD', 'running')")
+if grep -q 'runs_one_running_per_thread' <<<"$DUP_ERR"; then
+    pass "数据库层 runs_one_running_per_thread 拒绝第二个 running（23505）"
+else
+    fail "部分唯一索引没拦住第二个 running：$DUP_ERR"
+fi
+sql "delete from runs where id='$HOLD2'" >/dev/null
+
+# ---------------------------------------------------------------- 5. 幂等
+section "5. 迁移幂等：重启服务"
+stop_server
+sleep 0.5
+if start_server "$LOG_DIR/server-2.log"; then
+    IDEMP_COUNT=$(sql "select count(*) from _sqlx_migrations")
+    IDEMP_VER=$(sql "select string_agg(version::text, ',' order by version) from _sqlx_migrations")
+    if [[ "$IDEMP_COUNT" == "7" && "$IDEMP_VER" == "1,2,3,4,5,6,7" ]] \
+        && grep -q '"数据库就绪"' "$LOG_DIR/server-2.log" \
+        && ! grep -q '迁移失败' "$LOG_DIR/server-2.log"; then
+        pass "重启后仍只有 7 条迁移记录、没有重复 apply、没有「迁移失败」"
+    else
+        fail "重启后迁移状态异常：count=$IDEMP_COUNT versions=$IDEMP_VER"
+    fi
+else
+    fail "重启后 30s 内未就绪（看 server-2.log）"
+fi
+
+# ---------------------------------------------------------------- 6. 结论
+section "结论"
+printf '  PASS=%d  FAIL=%d  WARN=%d\n' "$PASS" "$FAIL" "$WARN"
+printf '  库端口=%s  API 端口=%s  容器=%s（已清理）\n' "$PG_PORT" "$API_PORT" "$CONTAINER"
+if ((FAIL > 0)); then
+    printf '\n%s\n' "$(color 31 '冒烟失败：上面的 FAIL 就是当前主干的真实缺陷，详见 docs/design/pg-smoke.md')"
+    exit 1
+fi
+printf '\n%s\n' "$(color 32 '冒烟通过')"

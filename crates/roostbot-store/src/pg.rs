@@ -50,7 +50,14 @@ const fn run_status(status: TurnStatus) -> RunStatusDb {
 #[async_trait]
 impl ThreadStore for PgThreadStore {
     async fn create(&self, thread: Thread, user_id: &str) -> Result<(), StoreError> {
-        ThreadRepo::upsert(&self.pool, thread.id, user_id, thread.title.as_deref())
+        ThreadRepo::upsert(
+            &self.pool,
+            thread.id,
+            user_id,
+            thread.title.as_deref(),
+            // nil UUID 视为"未指定工作区"，落库为 NULL。
+            (!thread.workspace_id.as_uuid().is_nil()).then_some(thread.workspace_id.as_uuid()),
+        )
             .await
             .map_err(|err| db_error(&err))
     }
@@ -139,10 +146,11 @@ fn thread_from_row(row: &roostbot_db::repo::threads::ThreadRow) -> Thread {
     let settings: ThreadSettings = serde_json::from_value(row.settings.clone()).unwrap_or_default();
     Thread {
         id: ThreadId::from_uuid(row.id),
-        workspace_id: row.workspace_id.map_or_else(
-            roostbot_core::WorkspaceId::now,
-            roostbot_core::WorkspaceId::from_uuid,
-        ),
+        // 遗留行没有 workspace_id 时用 nil UUID——**不能**用 `now()`：
+        // 那会让同一个线程每次读出来属于不同工作区。
+        workspace_id: row
+            .workspace_id
+            .map_or_else(roostbot_core::WorkspaceId::default, roostbot_core::WorkspaceId::from_uuid),
         title: row.title.clone(),
         parent_thread_id: None,
         settings,

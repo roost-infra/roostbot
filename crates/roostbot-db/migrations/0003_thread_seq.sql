@@ -17,6 +17,24 @@ alter table items drop column position;
 
 alter table items add column seq bigint not null default 0;
 
+-- 升级路径：如果这个库已经跑过 0002 且 items 非空，旧行的 seq 全是 0，
+-- 直接建唯一索引会失败。先按 (created_at, item_id) 给每线程重排一次。
+with ranked as (
+    select thread_id, item_id,
+           row_number() over (partition by thread_id order by created_at, item_id) as rn
+    from items
+)
+update items i
+   set seq = r.rn
+  from ranked r
+ where i.thread_id = r.thread_id and i.item_id = r.item_id;
+
+-- 回填 threads.next_seq，保证新分配的序号接在历史之后。
+update threads t
+   set next_seq = coalesce(sub.max_seq, 0)
+  from (select thread_id, max(seq) as max_seq from items group by thread_id) sub
+ where t.id = sub.thread_id;
+
 create unique index items_thread_seq on items (thread_id, seq);
 
 drop sequence if exists items_position_seq;

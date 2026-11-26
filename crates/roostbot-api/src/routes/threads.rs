@@ -85,10 +85,20 @@ pub struct SendBody {
     pub model: Option<String>,
 }
 
-/// 建线程接口（`POST /v1/threads`）还没做，工作区暂时用 nil UUID 占位。
-/// 它一落地，这里就换成请求体里的 `workspace_id`。
-fn default_workspace() -> roostbot_core::WorkspaceId {
-    roostbot_core::WorkspaceId::from_uuid(uuid::Uuid::nil())
+/// 构造用户的 home 工作区（`ensure_home` 会按用户去重，幂等）。
+fn home_workspace(state: &AppState, user_id: &str) -> roostbot_protocol::Workspace {
+    let workspace_id = roostbot_core::WorkspaceId::now();
+    roostbot_protocol::Workspace {
+        id: workspace_id,
+        owner_id: user_id.to_owned(),
+        name: "home".to_owned(),
+        description: None,
+        access: roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite,
+        root_path: state.workspace_root(workspace_id).to_string_lossy().into_owned(),
+        status: roostbot_protocol::workspace::WorkspaceStatus::Ready,
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
 }
 
 fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
@@ -320,13 +330,20 @@ pub async fn post_message(
         }
     })?;
 
+    // 线程挂在用户的 home 工作区下：线程级设置（模型）与工作区级资源
+    // （文件、MCP）从此有共同的归属，后续 `POST /v1/threads` 也走同一条路。
+    let home = state
+        .workspaces
+        .ensure_home(home_workspace(&state, &principal.user_id))
+        .await?;
+
     // 校验通过后才建线程，并把选中的模型写进线程设置（两种存储都落库）。
     state
         .store
         .create(
             Thread {
                 id: thread_id,
-                workspace_id: default_workspace(),
+                workspace_id: home.id,
                 title: None,
                 parent_thread_id: None,
                 settings: roostbot_protocol::item::ThreadSettings {

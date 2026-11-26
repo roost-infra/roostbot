@@ -76,8 +76,12 @@ impl RunRepo {
         thread_id: ThreadId,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
+            // 只忽略**主键**冲突（幂等重放同一个 run_id）。
+            // 不能写成裸 `on conflict do nothing`：那会把
+            // `runs_one_running_per_thread` 的唯一冲突一起吞掉，
+            // 于是"同线程第二个回合"变成静默成功，API 回 503 而不是 409。
             "insert into runs (id, thread_id, status) values ($1, $2, 'running') \
-             on conflict do nothing",
+             on conflict (id) do nothing",
         )
         .bind(run_id.as_uuid())
         .bind(thread_id.as_uuid())

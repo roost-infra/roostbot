@@ -36,8 +36,11 @@ impl ItemRepo {
         thread_id: ThreadId,
     ) -> Result<i64, sqlx::Error> {
         let (seq,): (i64,) = sqlx::query_as(
+            // 先自增再取新值：first seq = 1。
+            // 内存实现也是 1 起（`entry.next_seq += 1`），两边必须一致，
+            // 否则 `after=0` 在 PG 下会吞掉第一条 item。
             "update threads set next_seq = next_seq + 1, updated_at = now() \
-             where id = $1 returning next_seq - 1",
+             where id = $1 returning next_seq",
         )
         .bind(thread_id.as_uuid())
         .fetch_one(&mut **tx)

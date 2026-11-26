@@ -28,14 +28,17 @@ impl ThreadRepo {
         thread_id: ThreadId,
         user_id: &str,
         title: Option<&str>,
+        workspace_id: Option<uuid::Uuid>,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "insert into threads (id, user_id, title) values ($1, $2, $3) \
-             on conflict (id) do update set updated_at = now()",
+            "insert into threads (id, user_id, title, workspace_id) values ($1, $2, $3, $4) \
+             on conflict (id) do update set updated_at = now(), \
+                 workspace_id = coalesce(threads.workspace_id, excluded.workspace_id)",
         )
         .bind(thread_id.as_uuid())
         .bind(user_id)
         .bind(title)
+        .bind(workspace_id)
         .execute(pool)
         .await?;
         Ok(())
