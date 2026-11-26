@@ -89,6 +89,12 @@ pub enum ToolError {
     /// 状态冲突（例如删除非空目录）。
     #[error("冲突: {0}")]
     Conflict(String),
+    /// 容量型后端（记忆 / 技能）写满。
+    ///
+    /// 单列一个变体的理由与其它变体一致：HTTP 面要翻成稳定的
+    /// `code=memory_full` 与 **413**，而不是把"空间满了"混进 400 让客户端猜。
+    #[error("空间已满: {0}")]
+    QuotaExceeded(String),
     #[error("超时")]
     Timeout,
 }

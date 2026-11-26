@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
-    MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgMcpStore, PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore,
-    UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, DiskMemoryStore, McpStore, MemoryApprovalStore,
+    MemoryArtifactStore, MemoryMcpStore, MemorySkillStore, MemoryStore, MemoryThreadStore,
+    MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgMcpStore,
+    PgSkillStore, PgThreadStore, PgUserStore, PgWorkspaceStore, SkillStore, ThreadStore, UserStore,
+    WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -41,6 +42,13 @@ pub struct Stores {
     pub user: Arc<dyn UserStore>,
     /// 审批与线程级放行规则。
     pub approval: Arc<dyn ApprovalStore>,
+    /// 记忆层后端（`.agents/user/` 与 `.agents/workspace/` 的挂载目标）。
+    ///
+    /// **这里只存"根在哪"，不存任何用户身份**：身份由 handler 按 principal 传给
+    /// [`MemoryStore`]，`CompositeFs` 每请求现场构造（缓存会串用户）。
+    pub memory: Arc<dyn MemoryStore>,
+    /// 技能（用户级 / 工作区级）。
+    pub skills: Arc<dyn SkillStore>,
 }
 
 impl Stores {
@@ -50,6 +58,8 @@ impl Stores {
     /// 因此 `cargo test` 不依赖数据库。
     #[must_use]
     pub fn from_settings(settings: &Settings, db: Option<&PgPool>) -> Self {
+        // 记忆的真相是磁盘（`docs/design/memory.md` §4），所以两种模式用同一个实现。
+        let memory: Arc<dyn MemoryStore> = Arc::new(DiskMemoryStore::new(&settings.data_dir));
         match (settings.database_url.is_some(), db) {
             (true, Some(pool)) => Self {
                 thread: Arc::new(PgThreadStore::new(pool.clone())),
@@ -58,6 +68,8 @@ impl Stores {
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
                 user: Arc::new(PgUserStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
+                memory,
+                skills: Arc::new(PgSkillStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -66,6 +78,8 @@ impl Stores {
                 mcp: Arc::new(MemoryMcpStore::new()),
                 user: Arc::new(MemoryUserStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
+                memory,
+                skills: Arc::new(MemorySkillStore::new()),
             },
         }
     }
@@ -112,6 +126,8 @@ pub struct AppStateBuilder {
     mcp: Option<Arc<dyn McpStore>>,
     user: Option<Arc<dyn UserStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
+    memory: Option<Arc<dyn MemoryStore>>,
+    skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
     model_factory: Option<Arc<dyn ModelFactory>>,
     artifact_source: Option<Arc<dyn ArtifactSource>>,
@@ -160,6 +176,20 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_approval_store(mut self, store: Arc<dyn ApprovalStore>) -> Self {
         self.approval = Some(store);
+        self
+    }
+
+    /// 显式注入记忆后端（测试用小容量 / 自定义 data_dir）。
+    #[must_use]
+    pub fn with_memory_store(mut self, store: Arc<dyn MemoryStore>) -> Self {
+        self.memory = Some(store);
+        self
+    }
+
+    /// 显式注入技能存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_skill_store(mut self, store: Arc<dyn SkillStore>) -> Self {
+        self.skills = Some(store);
         self
     }
 
@@ -222,6 +252,12 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.approval {
             stores.approval = store;
+        }
+        if let Some(store) = self.memory {
+            stores.memory = store;
+        }
+        if let Some(store) = self.skills {
+            stores.skills = store;
         }
 
         AppState {
@@ -328,6 +364,8 @@ impl AppState {
             mcp: None,
             user: None,
             approval: None,
+            memory: None,
+            skills: None,
             catalog: None,
             model_factory: None,
             artifact_source: None,

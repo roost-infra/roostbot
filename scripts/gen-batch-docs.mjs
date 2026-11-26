@@ -21,7 +21,12 @@ const decisions = new Map();
 for (const m of scopeText.matchAll(/^\| (GET|POST|PUT|PATCH|DELETE) \| `([^`]+)` \| (替换|保留|简化|暂缓|待定) \|/gm)) {
   decisions.set(`${m[1]} /api/v1${m[2]}`, m[3]);
 }
-const implemented = new Set(read('contract/implemented-routes.json').map((r) => `${r.method} ${r.path}`));
+// 路径参数一律折叠成 `{}`：契约里写的是 FastAPI 的 `{path:path}`，axum 导出的是
+// `{*path}`，两者是同一条路由（与 scripts/check-contract.mjs 的归一化一致）。
+const normalizePath = (path) => path.replace(/\{[^}]+\}/g, '{}');
+const implemented = new Set(
+  read('contract/implemented-routes.json').map((r) => `${r.method} ${normalizePath(r.path)}`),
+);
 
 const esc = (s) => String(s).replace(/[|]/g, '\\|');
 const cells = (list) => list.map((x) => `- ${x}`).join('\n');
@@ -32,7 +37,7 @@ for (const b of BATCHES) {
     .filter((r) => b.patterns.some((p) => p.test(r.path)))
     .map((r) => {
       const key = `${r.method} ${r.path}`;
-      const done = implemented.has(key);
+      const done = implemented.has(`${r.method} ${normalizePath(r.path)}`);
       const decision = decisions.get(key) ?? '保留';
       // 设计上被取代的路由（替换/暂缓）不该显示成"待办"
       const state = done ? 'done' : decision === '替换' ? 'replaced' : decision === '暂缓' ? 'deferred' : 'todo';

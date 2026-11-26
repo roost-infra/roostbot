@@ -14,6 +14,8 @@
 pub mod approval;
 pub mod artifact;
 pub mod mcp;
+pub mod memory;
+pub mod skill;
 pub mod thread;
 pub mod user;
 pub mod workspace;
@@ -29,6 +31,12 @@ pub use artifact::{
 pub use mcp::{
     MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
     McpTransport, McpVaultSecret, MemoryMcpStore, PgMcpStore, revokes_approval_rules,
+};
+pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
+pub use skill::{
+    MAX_SKILL_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_SCOPE,
+    MAX_SKILLS_TOTAL_BYTES, MemorySkillStore, NewSkill, PgSkillStore, SkillLimits, SkillPatch,
+    SkillRecord, SkillStore, SkillStoreError,
 };
 pub use thread::{
     HistoryProjection, MemoryThreadStore, PgThreadStore, ProjectionPolicy, RetentionPolicy,

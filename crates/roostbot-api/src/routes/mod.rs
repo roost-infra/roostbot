@@ -11,9 +11,13 @@ pub mod approvals;
 pub mod artifacts;
 pub mod files;
 pub mod health;
+pub mod knowledge;
 pub mod mcp;
 pub mod mcp_vault;
+pub mod memo;
+pub mod memory;
 pub mod models;
+pub mod skills;
 pub mod threads;
 pub mod users;
 pub mod workspaces;
@@ -76,6 +80,11 @@ pub fn modules() -> Vec<Module> {
         artifacts::module(),
         mcp::module(),
         mcp_vault::module(),
+        // 批次 8b：记忆与技能（挂载点模型）。顺序不影响路由，只影响 `--dump-routes`。
+        memory::module(),
+        memo::module(),
+        knowledge::module(),
+        skills::module(),
     ]
 }
 

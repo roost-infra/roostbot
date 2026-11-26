@@ -1,10 +1,14 @@
 //! 工作区文件接口：列目录、读、写、删、上传。
 //!
-//! **全部复用 `roostbot_tools::LocalFs`**：路径越界防护（先拒绝、再拼接、
+//! **全部复用 `roostbot_tools::FileSystem`**：路径越界防护（先拒绝、再拼接、
 //! 最后 canonicalize 校验前缀）与写策略只有一套实现，这里只负责：
-//! 1. 把 `workspace.access` 映射成 `SandboxPolicy`（在 `workspaces::workspace_fs`）；
+//! 1. 组装每请求的文件系统（`workspaces::workspace_composite_fs`：默认后端 =
+//!    工作区目录，`.agents/user` / `.agents/workspace` / `.agents/skills` 是挂载点）；
 //! 2. 把 `ToolError` 映射成契约里的状态码与 `code`（[`map_file_error`]）；
 //! 3. HTTP 形状（JSON）。
+//!
+//! 挂载点是"记忆 = 文件系统"的全部秘密：模型写 `.agents/user/a.md` 与写普通文件
+//! 走同一个接口，容量 / 越权 / 只读策略都在组合层判（见 `CompositeFs`）。
 //!
 //! 上传只有**单次**一种形状（`content_base64`），v1 不做分片/断点续传。
 
@@ -14,14 +18,14 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use base64::Engine as _;
 use roostbot_agent::tool::ToolError;
+use roostbot_tools::RemoveOutcome;
 use roostbot_tools::fs::MAX_WRITE_BYTES;
-use roostbot_tools::{FileSystem, RemoveOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
-use crate::routes::workspaces::{workspace_for, workspace_fs};
+use crate::routes::workspaces::{workspace_composite_fs, workspace_for};
 use crate::state::AppState;
 use axum::http::Method;
 use axum::routing::{delete, get, post, put};
@@ -139,18 +143,23 @@ struct EntryDto {
 /// - 目录非空 → 409 `directory_not_empty`
 /// - 不存在 → 404（与"无权查看"同一形状）
 /// - 其余 I/O 失败 → 400（客户端给的目标本身不可读写）
-fn map_file_error(err: ToolError) -> ApiError {
+pub(crate) fn map_file_error(err: ToolError) -> ApiError {
     match err {
         ToolError::InvalidArgs(reason) => ApiError::PathInvalid { reason },
         ToolError::Refused(_) => ApiError::WriteDenied,
         ToolError::Conflict(_) => ApiError::DirectoryNotEmpty,
         ToolError::NotFound(_) => ApiError::NotFound("文件或目录不存在".to_owned()),
         ToolError::Failed(message) => ApiError::BadRequest(message),
+        // 记忆容量超限：413 + `memory_full`（不静默截断，也不当成参数错误）。
+        ToolError::QuotaExceeded(message) => ApiError::payload_too_large_with(json!({
+            "code": "memory_full",
+            "message": message,
+        })),
         ToolError::Timeout => ApiError::ServiceUnavailable("文件操作超时".to_owned()),
     }
 }
 
-fn normalize_rel(raw: Option<&str>) -> String {
+pub(crate) fn normalize_rel(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|path| !path.is_empty())
         .unwrap_or(ROOT_PATH)
@@ -158,7 +167,7 @@ fn normalize_rel(raw: Option<&str>) -> String {
 }
 
 /// 删除工作区根目录是禁止的：`path="."` 会解析到根，空目录下会真把根删掉。
-fn reject_root_delete(path: &str) -> Result<(), ApiError> {
+pub(crate) fn reject_root_delete(path: &str) -> Result<(), ApiError> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed == ROOT_PATH || trimmed == "./" || trimmed == "/" {
         return Err(ApiError::PathInvalid {
@@ -178,7 +187,7 @@ pub async fn list_files(
     Query(query): Query<ListFilesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_fs(&state, &workspace)?;
+    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
 
     let path = normalize_rel(query.path.as_deref());
     let depth = query.depth.unwrap_or(1).clamp(1, MAX_DEPTH);
@@ -212,7 +221,7 @@ pub async fn read_file(
     Query(query): Query<ReadFileQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_fs(&state, &workspace)?;
+    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
 
     let result = fs
         .read_file(&query.path, query.offset.unwrap_or(1), query.limit)
@@ -235,7 +244,7 @@ pub async fn write_file(
     Json(body): Json<WriteBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_fs(&state, &workspace)?;
+    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
 
     fs.write_file(&body.path, &body.content, body.create_dirs)
         .await
@@ -258,7 +267,7 @@ pub async fn delete_entry(
 ) -> Result<StatusCode, ApiError> {
     reject_root_delete(&query.path)?;
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_fs(&state, &workspace)?;
+    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
 
     let outcome = fs.remove(&query.path).await.map_err(map_file_error)?;
     tracing::debug!(
@@ -284,7 +293,7 @@ pub async fn upload_file(
     Json(body): Json<UploadBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_fs(&state, &workspace)?;
+    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(body.content_base64.trim())
