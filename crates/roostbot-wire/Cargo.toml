@@ -1,0 +1,17 @@
+[package]
+name = "roostbot-wire"
+description = "内部事件 → 线上帧的映射层。agent 不认识前端，前端不认识 agent。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-agent = { workspace = true }
+roostbot-core = { workspace = true }
+roostbot-protocol = { workspace = true }
+serde_json = { workspace = true }

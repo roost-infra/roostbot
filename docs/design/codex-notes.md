@@ -99,6 +99,23 @@ Codex 的循环不是一个 `while` 里调模型，而是**把外部输入统一
 
 ---
 
+## 3.5 两套协议：已落地
+
+看完 Codex 的 `app-server-protocol` 之后，我们把"内部事件 / 线上事件"分开了：
+
+| 层 | crate | 内容 |
+|---|---|---|
+| 内部 | `roostbot-agent::event` | `AgentEvent`（RunStarted / TextDelta / ToolCallStarted / ToolCallFinished / Interrupted / RunFinished） |
+| 映射 | `roostbot-wire` | `FrameMapper::to_frame(record)`，纯函数 + 单测 |
+| 线上 | `roostbot-protocol` | `Event` / `Frame` / `Lane` / 游标 / SSE 编码 |
+
+判定规则（写进代码注释了）：**这条信息是给"谁在跑、跑了什么、花多少"用的 → 内部；
+是给"用户屏幕上出现什么"用的 → 线上。**
+副产品：`KeepAlive` 从引擎里消失了——它本来就不该是引擎的事件，是传输层的心跳。
+
+与 Codex 的差异：它的对外协议是 `thread/turn/item` 三层对象模型；
+我们的对外协议被前端锁死为 dsalpha 的扁平事件，所以只搬了"分层"这个手法，没搬对象模型。
+
 ## 4. 另外两个可以晚点抄的
 
 - **`input_queue.rs` + `turn.rs` 的"回合中输入"**：与第 2 节的 Op 队列是同一件事。

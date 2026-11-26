@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use roostbot_protocol::{Event, RunStatus};
 use thiserror::Error;
 
+use crate::event::{AgentEvent, AgentStatus, ToolOutcome};
 use crate::message::Message;
 use crate::middleware::{Flow, MiddlewareChain, TurnCtx};
 use crate::model::{Model, ModelError, ModelRequest};
@@ -65,14 +65,11 @@ impl Engine {
     /// 2. 工具错误不会让回合失败，而是作为 tool 消息回给模型；
     /// 3. 超过 `max_steps` 视为失败。
     pub async fn run(&self, ctx: &mut TurnCtx<'_>) -> Result<EngineOutcome, EngineError> {
-        ctx.emit(Event::RunStart {
-            thread_id: ctx.thread_id,
-            run_id: ctx.run_id,
-        });
+        ctx.emit(AgentEvent::RunStarted);
 
         if let Flow::Stop { reason } = self.middlewares.before_turn(ctx).await {
-            ctx.emit(Event::RunEnd {
-                status: RunStatus::Cancelled,
+            ctx.emit(AgentEvent::RunFinished {
+                status: AgentStatus::Cancelled,
                 error: None,
             });
             self.middlewares.after_turn(ctx).await;
@@ -103,8 +100,8 @@ impl Engine {
             let mut response = match self.model.complete(&request).await {
                 Ok(response) => response,
                 Err(err) => {
-                    ctx.emit(Event::RunEnd {
-                        status: RunStatus::Failed,
+                    ctx.emit(AgentEvent::RunFinished {
+                        status: AgentStatus::Failed,
                         error: Some(err.to_string()),
                     });
                     self.middlewares.after_turn(ctx).await;
@@ -113,12 +110,12 @@ impl Engine {
             };
 
             if let Some(reasoning) = response.reasoning.clone() {
-                ctx.emit(Event::Reasoning { text: reasoning });
+                ctx.emit(AgentEvent::Reasoning { text: reasoning });
             }
             if let Some(text) = response.text.clone()
                 && !text.is_empty()
             {
-                ctx.emit(Event::TextDelta { text: text.clone() });
+                ctx.emit(AgentEvent::TextDelta { text: text.clone() });
                 last_text.push_str(&text);
             }
 
@@ -137,8 +134,8 @@ impl Engine {
             }
 
             if tool_calls.is_empty() {
-                ctx.emit(Event::RunEnd {
-                    status: RunStatus::Completed,
+                ctx.emit(AgentEvent::RunFinished {
+                    status: AgentStatus::Completed,
                     error: None,
                 });
                 self.middlewares.after_turn(ctx).await;
@@ -146,15 +143,15 @@ impl Engine {
             }
 
             for call in tool_calls {
-                ctx.emit(Event::ToolCall {
+                ctx.emit(AgentEvent::ToolCallStarted {
                     call_id: call.id.clone(),
                     name: call.name.clone(),
                     args: call.args.clone(),
                 });
 
                 let tool_ctx = ToolCtx {
-                    thread_id: ctx.thread_id,
-                    run_id: ctx.run_id,
+                    thread_id: ctx.scope.thread_id,
+                    run_id: ctx.scope.run_id,
                     call_id: call.id.clone(),
                 };
 
@@ -165,11 +162,11 @@ impl Engine {
 
                 match result {
                     Ok(output) => {
-                        ctx.emit(Event::ToolResult {
+                        ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
                             call_id: call.id.clone(),
                             ok: true,
                             preview: output.preview.clone(),
-                        });
+                        }));
                         ctx.messages.push(Message::tool_result(
                             call.id.clone(),
                             output.content.clone(),
@@ -181,11 +178,11 @@ impl Engine {
                         }
                     }
                     Err(err) => {
-                        ctx.emit(Event::ToolResult {
+                        ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
                             call_id: call.id.clone(),
                             ok: false,
                             preview: err.to_string(),
-                        });
+                        }));
                         // 工具失败不终止回合：把它作为结果回给模型，由模型决定下一步。
                         ctx.messages.push(Message::tool_result(
                             call.id.clone(),
@@ -196,8 +193,8 @@ impl Engine {
             }
         }
 
-        ctx.emit(Event::RunEnd {
-            status: RunStatus::Failed,
+        ctx.emit(AgentEvent::RunFinished {
+            status: AgentStatus::Failed,
             error: Some("step limit".to_owned()),
         });
         self.middlewares.after_turn(ctx).await;
@@ -209,8 +206,8 @@ impl Engine {
         ctx: &mut TurnCtx<'_>,
         reason: String,
     ) -> Result<EngineOutcome, EngineError> {
-        ctx.emit(Event::RunEnd {
-            status: RunStatus::Cancelled,
+        ctx.emit(AgentEvent::RunFinished {
+            status: AgentStatus::Cancelled,
             error: None,
         });
         self.middlewares.after_turn(ctx).await;
@@ -223,7 +220,7 @@ impl Engine {
         reason: String,
         payload: serde_json::Value,
     ) -> Result<EngineOutcome, EngineError> {
-        ctx.emit(Event::Interrupt {
+        ctx.emit(AgentEvent::Interrupted {
             reason: reason.clone(),
             payload: payload.clone(),
         });
@@ -237,10 +234,10 @@ mod tests {
     use std::sync::Arc;
 
     use roostbot_core::RunId;
-    use roostbot_protocol::{Event, Lane, RunStatus};
     use serde_json::json;
 
     use super::*;
+    use crate::event::{AgentEvent, AgentScope, AgentStatus};
     use crate::message::ToolCall;
     use crate::middleware::Middleware;
     use crate::model::{ModelResponse, ScriptedModel};
@@ -304,9 +301,7 @@ mod tests {
         let thread_id = roostbot_core::ThreadId::now();
         let run_id = RunId::now();
         let mut ctx = TurnCtx::new(
-            thread_id,
-            run_id,
-            Lane::Root,
+            AgentScope::root(thread_id, run_id),
             vec![Message::user("2+3?")],
             &sink,
         );
@@ -315,18 +310,18 @@ mod tests {
         assert_eq!(outcome, EngineOutcome::Completed { text: "5".into() });
 
         let events = sink.events();
-        assert!(matches!(events.first(), Some(Event::RunStart { .. })));
+        assert!(matches!(events.first(), Some(AgentEvent::RunStarted)));
         assert!(matches!(
             events.last(),
-            Some(Event::RunEnd {
-                status: RunStatus::Completed,
+            Some(AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
                 ..
             })
         ));
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, Event::ToolCall { name, .. } if name == "add"))
+                .any(|e| matches!(e, AgentEvent::ToolCallStarted { name, .. } if name == "add"))
         );
     }
 
@@ -368,9 +363,7 @@ mod tests {
 
         let sink = MemorySink::default();
         let mut ctx = TurnCtx::new(
-            roostbot_core::ThreadId::now(),
-            RunId::now(),
-            Lane::Root,
+            AgentScope::root(roostbot_core::ThreadId::now(), RunId::now()),
             vec![Message::user("buy")],
             &sink,
         );
@@ -379,7 +372,7 @@ mod tests {
         assert!(matches!(outcome, EngineOutcome::Interrupted { .. }));
         assert!(matches!(
             sink.events().last(),
-            Some(Event::Interrupt { .. })
+            Some(AgentEvent::Interrupted { .. })
         ));
     }
 }

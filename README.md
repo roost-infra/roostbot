@@ -38,13 +38,16 @@ just worker        # 另开一个终端跑后台任务
 | `roostbot-db` | 连接池、迁移、仓储 | core, protocol |
 | `roostbot-agent` | agent 循环、消息、工具协议、中间件、子代理协议 | core, protocol |
 | `roostbot-tools` | 具体工具实现（多 agent 协作四件套） | agent, core |
+| `roostbot-wire` | 内部事件 → 线上帧的映射（纯函数，可单测） | agent, protocol |
 | `roostbot-api` | 路由、鉴权、错误映射、SSE 适配 | 以上全部 |
 | `roostbot-server` | 进程入口（装配 + 优雅关停） | api, db |
 | `roostbot-worker` | 后台任务进程 | db |
 
-依赖方向单向：`core ← protocol ← db/agent ← tools ← api ← apps`。**不允许反向，也不允许平级互赖。**
+依赖方向单向：`core ← protocol ← db/agent ← tools/wire ← api ← apps`。
+注意 `roostbot-agent` **不依赖** `roostbot-protocol`：引擎只发内部事件，映射在 `roostbot-wire`（ADR 0007）。**不允许反向，也不允许平级互赖。**
 
-多 agent 的设计参考了本机 Codex 源码，取舍记录在 `docs/design/codex-notes.md` 与 ADR 0006。
+多 agent 与"两套协议"的设计参考了本机 Codex 源码，取舍记录在
+`docs/design/codex-notes.md`、ADR 0006（多 agent）与 ADR 0007（事件分层）。
 
 ## 约定
 

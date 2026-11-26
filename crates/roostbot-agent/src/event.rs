@@ -1,0 +1,114 @@
+//! **内部**事件：agent 眼里的世界。
+//!
+//! 与线上事件（`roostbot-protocol::Event`）刻意分开，理由同 Codex 把
+//! `Op`/`EventMsg` 与 `thread/*`、`turn/*`、`item/*` 分成两套：
+//!
+//! - 内部事件描述**语义**（我调了模型、我跑了工具、我中断了），足够给日志、计费、审计用；
+//! - 线上事件描述**呈现**（帧、游标、lane、心跳），由 `roostbot-wire` 映射；
+//! - 新增内部事件不该逼前端升级；新增线上事件也不该污染循环。
+//!
+//! 判定标准：如果一条信息只对"谁在跑、跑了什么、花多少"有用，放这里；
+//! 如果它对"用户屏幕上出现什么"有用，放 protocol。
+
+use serde::{Deserialize, Serialize};
+
+/// 回合的终态。与数据库 `runs.status` 的取值一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// 一次工具调用的结果摘要（完整结果在 transcript 里）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    pub call_id: String,
+    pub ok: bool,
+    pub preview: String,
+}
+
+/// 内部事件。**没有**心跳、没有游标、没有 lane —— 那些是传输层的事。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    RunStarted,
+    TextDelta {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    ToolCallStarted {
+        call_id: String,
+        name: String,
+        args: serde_json::Value,
+    },
+    ToolCallFinished(ToolOutcome),
+    Interrupted {
+        reason: String,
+        payload: serde_json::Value,
+    },
+    RunFinished {
+        status: AgentStatus,
+        error: Option<String>,
+    },
+}
+
+/// 事件 + 回合内的单调序号。序号由 `TurnCtx` 维护，映射层用它生成游标。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentEventRecord {
+    pub seq: u64,
+    pub event: AgentEvent,
+}
+
+impl AgentEventRecord {
+    #[must_use]
+    pub const fn new(seq: u64, event: AgentEvent) -> Self {
+        Self { seq, event }
+    }
+}
+
+/// 事件属于谁：根线程，还是某个子代理线程。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentScope {
+    pub thread_id: roostbot_core::ThreadId,
+    pub run_id: roostbot_core::RunId,
+    /// 子代理的父线程；根回合为 `None`。
+    pub parent_thread_id: Option<roostbot_core::ThreadId>,
+}
+
+impl AgentScope {
+    #[must_use]
+    pub const fn root(thread_id: roostbot_core::ThreadId, run_id: roostbot_core::RunId) -> Self {
+        Self {
+            thread_id,
+            run_id,
+            parent_thread_id: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_subagent(&self) -> bool {
+        self.parent_thread_id.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roostbot_core::{RunId as CoreRunId, ThreadId};
+
+    #[test]
+    fn scope_marks_subagent() {
+        let thread = ThreadId::now();
+        let run = CoreRunId::now();
+        assert!(!AgentScope::root(thread, run).is_subagent());
+        let child = AgentScope {
+            thread_id: ThreadId::now(),
+            run_id: run,
+            parent_thread_id: Some(thread),
+        };
+        assert!(child.is_subagent());
+    }
+}

@@ -3,7 +3,8 @@
 //! 这里演示三件与前端契约有关的事：
 //! 1. `POST …/messages` 返回 **202 + `Content-Location`**，前端靠这个头拿到 run_id；
 //! 2. `GET …/events` 是 SSE，用 `id: run:<run_id>#<seq>` 做游标；
-//! 3. 引擎 → 事件 → SSE 是单向的：引擎不认识 HTTP。
+//! 3. **引擎只发内部事件**，映射成前端帧是 `roostbot-wire` 的职责 ——
+//!    HTTP 层不 `match` 引擎的枚举，引擎也不知道 `KeepAlive` 的存在。
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -15,14 +16,17 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
+use roostbot_agent::MiddlewareChain;
+use roostbot_agent::engine::{Engine, EngineOutcome};
+use roostbot_agent::event::AgentScope;
 use roostbot_agent::message::Message;
 use roostbot_agent::middleware::TurnCtx;
 use roostbot_agent::model::{ModelResponse, ScriptedModel};
-use roostbot_agent::sink::EventSink;
+use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
-use roostbot_agent::{Engine, MiddlewareChain};
 use roostbot_core::{RunId, ThreadId};
-use roostbot_protocol::{Event, Frame, Lane};
+use roostbot_protocol::{Frame, frame_id};
+use roostbot_wire::FrameMapper;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -31,15 +35,16 @@ use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// 把引擎事件转成 SSE 的 sink。
+/// 把内部事件映射成帧并推给 SSE 连接。
 struct ChannelSink {
-    tx: mpsc::Sender<Event>,
+    mapper: FrameMapper,
+    tx: mpsc::Sender<Frame>,
 }
 
-impl EventSink for ChannelSink {
-    fn emit(&self, event: Event) {
+impl AgentSink for ChannelSink {
+    fn emit(&self, record: roostbot_agent::event::AgentEventRecord) {
         // 广播失败只意味着客户端走了：引擎不该因此失败。
-        let _ = self.tx.try_send(event);
+        let _ = self.tx.try_send(self.mapper.to_frame(&record));
     }
 }
 
@@ -73,10 +78,10 @@ pub async fn post_message(
     Ok(response)
 }
 
-/// `GET /api/v1/threads/{thread_id}/events?run_id=…`
+/// `GET /api/v1/threads/{thread_id}/events`
 ///
 /// 演示：跑一个脚本化的回合，把事件实时转成 SSE。真实实现里 run 由 worker 驱动，
-/// 这里只是把"引擎 → sink → SSE"这条链路接通，证明形状对了。
+/// 这里只是把"引擎 → 内部事件 → 映射 → 帧 → SSE"这条链路接通。
 pub async fn stream_events(
     State(_state): State<AppState>,
     principal: Principal,
@@ -84,7 +89,7 @@ pub async fn stream_events(
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     let run_id = RunId::now();
-    let (tx, rx) = mpsc::channel::<Event>(64);
+    let (tx, rx) = mpsc::channel::<Frame>(64);
 
     let engine = Engine::new(
         Arc::new(ScriptedModel::new(vec![ModelResponse {
@@ -96,33 +101,30 @@ pub async fn stream_events(
         4,
     );
 
+    let mapper = FrameMapper::new(AgentScope::root(thread_id, run_id));
     tokio::spawn(async move {
-        let sink = ChannelSink { tx };
+        let sink = ChannelSink { mapper, tx };
         let mut ctx = TurnCtx::new(
-            thread_id,
-            run_id,
-            Lane::Root,
+            AgentScope::root(thread_id, run_id),
             vec![Message::user("hello")],
             &sink,
         );
-        if let Err(err) = engine.run(&mut ctx).await {
-            tracing::warn!(error = %err, "演示回合失败");
+        match engine.run(&mut ctx).await {
+            Ok(EngineOutcome::Completed { .. }) => {}
+            Ok(other) => tracing::info!(?other, "演示回合未正常完成"),
+            Err(err) => tracing::warn!(error = %err, "演示回合失败"),
         }
     });
 
-    let stream = ReceiverStream::new(rx)
-        .enumerate()
-        .map(move |(index, event)| {
-            let seq = u64::try_from(index).unwrap_or(u64::MAX) + 1;
-            let frame = Frame::new(run_id, seq, Lane::Root, event);
-            let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_owned());
-            Ok::<_, Infallible>(
-                SseEvent::default()
-                    .id(format!("run:{run_id}#{seq}"))
-                    .event(frame.event.type_name())
-                    .data(data),
-            )
-        });
+    let stream = ReceiverStream::new(rx).map(|frame| {
+        let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_owned());
+        Ok::<_, Infallible>(
+            SseEvent::default()
+                .id(frame_id(&frame))
+                .event(frame.event.type_name())
+                .data(data),
+        )
+    });
 
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()

@@ -6,6 +6,7 @@ members = [
     "crates/roostbot-db",
     "crates/roostbot-agent",
     "crates/roostbot-tools",
+    "crates/roostbot-wire",
     "crates/roostbot-api",
     "apps/server",
     "apps/worker",
@@ -26,6 +27,7 @@ roostbot-protocol = { path = "crates/roostbot-protocol" }
 roostbot-db = { path = "crates/roostbot-db" }
 roostbot-agent = { path = "crates/roostbot-agent" }
 roostbot-tools = { path = "crates/roostbot-tools" }
+roostbot-wire = { path = "crates/roostbot-wire" }
 roostbot-api = { path = "crates/roostbot-api" }
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
