@@ -181,6 +181,9 @@ impl HistoryProjection {
                 | ItemKind::Reasoning { .. }
                 | ItemKind::Plan { .. }
                 | ItemKind::ApprovalRequest { .. }
+                // 交棒命令的输出是 UI 事实（`command_output`）；工具结果已经以
+                // `tool_result` 进过上下文，再注入一次会让同一条命令出现两遍。
+                | ItemKind::CommandOutput { .. }
                 | ItemKind::Error { .. } => {}
             }
         }

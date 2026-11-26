@@ -95,6 +95,14 @@ pub enum ToolError {
     /// `code=memory_full` 与 **413**，而不是把"空间满了"混进 400 让客户端猜。
     #[error("空间已满: {0}")]
     QuotaExceeded(String),
+    /// 需要人工审批才能执行；**本次没有执行**。
+    ///
+    /// 与 [`Self::Refused`] 的区别：`Refused` 是终局（策略禁止、目标不可写），
+    /// 这个变体表示"路径本身合法，但要先问人"。真正把问题送到前端的是
+    /// `ApprovalGate`（`before_tool`）；工具层返回它，是给"没有接审批中间件"
+    /// 的直接调用方一个**不会静默放行**的明确形状。
+    #[error("需要审批: {0}")]
+    NeedsApproval(String),
     #[error("超时")]
     Timeout,
 }
@@ -105,6 +113,9 @@ pub struct ToolCtx {
     pub thread_id: roostbot_core::ThreadId,
     pub run_id: roostbot_core::RunId,
     pub call_id: String,
+    /// 所属回合。交棒（`command_jobs`）要按回合归属，watcher 才能把输出
+    /// 回写成一个 `command_output` item；没有回合上下文的直接调用为 `None`。
+    pub turn_id: Option<roostbot_core::TurnId>,
 }
 
 #[async_trait]

@@ -1,6 +1,6 @@
 # 批次 10：容器与执行面
 
-> 状态：**进行中（provider 层已完成）** ｜ 契约内路由 6 条：✅ 0 ／ ☐ 6 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**进行中（provider 层已完成）** ｜ 契约内路由 6 条：✅ 6 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 1（工作区）+ 批次 3（审批）+ feat/sandbox-providers（已合并）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -18,12 +18,12 @@
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/packages` | web/src/pages/ChatAgent/utils/api/sandbox.ts:14 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/preview-health` | web/src/pages/ChatAgent/utils/api/sandbox.ts:157 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/preview-url` | web/src/pages/ChatAgent/utils/api/sandbox.ts:24 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/sandbox/stats` | web/src/pages/ChatAgent/utils/api/sandbox.ts:9 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/start` | web/src/pages/ChatAgent/components/SandboxSettingsPanel.tsx:105 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/stop` | web/src/pages/ChatAgent/components/SandboxSettingsPanel.tsx:105 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/packages` | web/src/pages/ChatAgent/utils/api/sandbox.ts:14 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/preview-health` | web/src/pages/ChatAgent/utils/api/sandbox.ts:157 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/preview-url` | web/src/pages/ChatAgent/utils/api/sandbox.ts:24 |
+| ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/sandbox/stats` | web/src/pages/ChatAgent/utils/api/sandbox.ts:9 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/start` | web/src/pages/ChatAgent/components/SandboxSettingsPanel.tsx:105 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/stop` | web/src/pages/ChatAgent/components/SandboxSettingsPanel.tsx:105 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓
 

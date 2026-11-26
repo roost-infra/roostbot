@@ -24,6 +24,7 @@ use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::item::Item;
 use roostbot_protocol::{Notification, Turn, TurnStatus};
 use roostbot_store::{HistoryProjection, ProjectionPolicy, ThreadEvent, ThreadStore};
+use roostbot_tools::{RunCommand, TOOL_NAME as RUN_COMMAND_TOOL, wait_from_env};
 use roostbot_wire::WireMapper;
 use tokio::sync::mpsc;
 
@@ -148,6 +149,8 @@ pub(crate) fn spawn_run(
     prompt: String,
     model: Arc<dyn Model>,
 ) {
+    // AppState 是句柄（内部全是 Arc）：克隆一份给后台任务，避免整段 spawn 借用 &AppState。
+    let state = state.clone();
     state.runs.create(thread_id, run_id);
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
@@ -157,10 +160,16 @@ pub(crate) fn spawn_run(
     // （默认 300s），guarded 工具集合由 `ROOSTBOT_GUARDED_TOOLS` 决定。
     let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.stores.approval.clone();
     let guarded_tools = approval_broker::guarded_tools_from_env();
+    // `run_command` 在默认 guarded 集合里 → 审批先行；工具内部的命令策略因此
+    // 不必再为"含 shell 元字符"拒一次（否则问完又反悔）。
+    let run_command_preapproved = guarded_tools
+        .iter()
+        .any(|prefix| RUN_COMMAND_TOOL.starts_with(prefix.as_str()));
     let approval_timeout = Duration::from_secs(approval_broker::approval_timeout_secs());
 
     tokio::spawn(async move {
-        let scope = AgentScope::root(thread_id, run_id);
+        // 回合的 turn id 也进 scope：工具要按回合落库（交棒命令的归属）。
+        let scope = AgentScope::root(thread_id, run_id).with_turn_id(turn_id);
 
         // 引擎事件：帧走广播，item 快照走单写队列（保序）。
         let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<Item>();
@@ -194,7 +203,37 @@ pub(crate) fn spawn_run(
         middlewares.push(Arc::new(
             ApprovalGate::new(broker, guarded_tools).with_timeout_secs(approval_timeout.as_secs()),
         ));
-        let engine = Engine::new(model, Arc::new(ToolRegistry::new()), middlewares, 4);
+        // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
+        // 没 provider 的部署给模型一个必然失败的工具，比没有这个工具更糟。
+        let registry = ToolRegistry::new();
+        // 交棒等待上限。引擎的工具超时**必须**比它长：否则 `timeout` 会在工具
+        // 内部到达等待上限之前把整个工具 future 丢掉，命令变成"没人收口的孤儿"，
+        // 模型只看到一个 Timeout。留 60 秒给审批之后的收尾。
+        let command_wait = wait_from_env();
+        let mut engine_tool_timeout = None;
+        if let Some(exec) = crate::sandbox::turn_exec(&state, thread_id).await {
+            let mut tool = RunCommand::new(
+                exec.server,
+                roostbot_policy::ExecPolicy::default(),
+                command_wait,
+            )
+            .with_default_cwd(exec.cwd);
+            if let Some(jobs) = state.command_jobs.clone() {
+                tool = tool.with_jobs(jobs);
+            }
+            // `run_command` 在默认 guarded 集合里：`ApprovalGate` 已经在
+            // `before_tool` 问过人，工具不必再为"含 shell 元字符"拒一次
+            // （否则 `ls -la | head` 这种正常命令永远跑不了）。
+            if run_command_preapproved {
+                tool = tool.with_prompt_preapproved();
+            }
+            registry.register(Arc::new(tool));
+            engine_tool_timeout = Some(crate::sandbox::engine_tool_timeout(command_wait));
+        }
+        let mut engine = Engine::new(model, Arc::new(registry), middlewares, 4);
+        if let Some(timeout) = engine_tool_timeout {
+            engine = engine.with_tool_timeout(timeout);
+        }
 
         let mut messages = history;
         messages.push(Message::user(prompt));

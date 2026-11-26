@@ -52,6 +52,31 @@ pub enum ItemKind {
     Plan { steps: Vec<PlanStep> },
     /// 错误（回合级）。
     Error { message: String },
+    /// 交棒（hand-off）出去的命令的输出。
+    ///
+    /// `run_command` 超过等待上限时**不杀**命令：它写一行 `command_jobs` 并立刻返回
+    /// `{status: "running", job_id}`，worker 的 `command_job_watch` 在命令结束
+    /// （或确认失联）后把结果 **upsert 到同一个 item id**（= job id 派生的 `ItemId`）。
+    ///
+    /// `still_running` 就是"回合已经结束、命令还在跑"的显式标注：回合取消**不杀**
+    /// job（与 dsalpha 的 hand-off 一致），前端据此显示"仍在运行"而不是"输出丢了"。
+    ///
+    /// 加变体是**兼容**变更：旧帧里没有这个类型，前端按未知类型忽略。
+    CommandOutput {
+        /// `command_jobs.id`。
+        job_id: String,
+        /// `running` / `done` / `failed` / `killed`。
+        status: String,
+        /// 结束时的退出码；还在跑时为 `None`。
+        #[serde(default)]
+        exit_code: Option<i32>,
+        /// 输出尾巴（完整输出只在沙箱里，这里按上限截断）。
+        #[serde(default)]
+        stdout_tail: String,
+        /// 回合已经不在了但命令仍在跑。
+        #[serde(default)]
+        still_running: bool,
+    },
 }
 
 impl ItemKind {
@@ -66,6 +91,7 @@ impl ItemKind {
             Self::Plan { .. } => "plan",
             Self::ApprovalRequest { .. } => "approval_request",
             Self::Error { .. } => "error",
+            Self::CommandOutput { .. } => "command_output",
         }
     }
 
@@ -205,6 +231,62 @@ mod tests {
         };
         let json = serde_json::to_value(&resolved).unwrap();
         assert_eq!(json["decision"], "timeout");
+    }
+
+    /// 批次 10：交棒命令的回写 item。
+    ///
+    /// 两条断言：新变体可往返；**取消回合**时写的"仍在运行"帧只有最小字段
+    /// （`exit_code` / `stdout_tail` 缺失）也必须可读——那是旧帧兼容的落点。
+    #[test]
+    fn command_output_round_trips_and_tolerates_partial_frames() {
+        let running = ItemKind::CommandOutput {
+            job_id: "job-1".into(),
+            status: "running".into(),
+            exit_code: None,
+            stdout_tail: String::new(),
+            still_running: true,
+        };
+        let json = serde_json::to_value(&running).unwrap();
+        assert_eq!(json["type"], "command_output");
+        assert_eq!(json["status"], "running");
+        assert_eq!(json["still_running"], true);
+        assert_eq!(
+            serde_json::from_value::<ItemKind>(json).unwrap(),
+            running,
+            "序列化必须可反序列化"
+        );
+
+        // 只有 type/status 的最小子集（将来缩减字段、或别的实例写的旧帧）。
+        let partial: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "command_output",
+            "job_id": "job-2",
+            "status": "running",
+        }))
+        .expect("缺省字段应可读");
+        assert!(matches!(
+            partial,
+            ItemKind::CommandOutput {
+                exit_code: None,
+                still_running: false,
+                ..
+            }
+        ));
+
+        let done = ItemKind::CommandOutput {
+            job_id: "job-3".into(),
+            status: "done".into(),
+            exit_code: Some(0),
+            stdout_tail: "hi\n".into(),
+            still_running: false,
+        };
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["exit_code"], 0);
+        assert_eq!(
+            serde_json::from_value::<ItemKind>(json).unwrap(),
+            done,
+            "结束帧必须带 exit_code"
+        );
+        assert_eq!(done.type_name(), "command_output");
     }
 
     #[test]

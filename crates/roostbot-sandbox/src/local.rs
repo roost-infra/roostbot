@@ -102,6 +102,17 @@ impl SandboxProvider for LocalProvider {
         SandboxProviderKind::Local
     }
 
+    /// 宿主进程没有"机器名"：handle 就是工作区 id（与 `create` 一致）。
+    fn handle_for(&self, workspace_id: &str) -> SandboxHandle {
+        SandboxHandle::new(workspace_id, SandboxProviderKind::Local)
+    }
+
+    /// 预览：宿主上没有端口映射，`http://127.0.0.1:<port>` 是**用户自己的**进程，
+    /// 不是沙箱的。显式返回 `None` → HTTP 501。
+    fn preview(&self) -> Option<std::sync::Arc<dyn roostbot_exec::PreviewProvider>> {
+        None
+    }
+
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
         self.ensure_allowed()?;
         if spec.workspace_id.trim().is_empty() {

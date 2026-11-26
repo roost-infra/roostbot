@@ -224,6 +224,23 @@ mod tests {
 
     use super::*;
 
+    /// 15：`run_command` 必须在**默认** guarded 集合里（审批先行）。
+    ///
+    /// 断言常量而不是 `guarded_tools_from_env()`：测试进程的环境变量不受控，
+    /// 而"默认集合里有什么"是代码事实。默认集合为空时 `guarded_tools_from_env`
+    /// 才回退到它，这条不变量由 `default_guarded_tools_cover_run_command` 守住。
+    #[test]
+    fn default_guarded_tools_cover_run_command() {
+        assert!(
+            DEFAULT_GUARDED_TOOLS.contains(&"run_command"),
+            "run_command 必须在默认审批集合里，否则 agent 可以静默跑任意命令"
+        );
+        assert!(DEFAULT_GUARDED_TOOLS.contains(&"write_file"));
+        assert!(DEFAULT_GUARDED_TOOLS.contains(&"publish_artifact"));
+        // 集合非空 → `guarded_tools_from_env()` 在没有覆盖时必须返回它。
+        assert!(!guarded_tools_from_env().is_empty());
+    }
+
     fn request() -> ApprovalRequest {
         ApprovalRequest {
             id: ApprovalId::now(),

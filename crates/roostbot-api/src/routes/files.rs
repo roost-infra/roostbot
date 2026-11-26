@@ -156,6 +156,9 @@ pub(crate) fn map_file_error(err: ToolError) -> ApiError {
             "message": message,
         })),
         ToolError::Timeout => ApiError::ServiceUnavailable("文件操作超时".to_owned()),
+        // 文件工具不会返回它（审批只挂在 `run_command` 上），但映射必须穷尽：
+        // 契约语义是"要人点头"，HTTP 面按 403 处理，不假装成功。
+        ToolError::NeedsApproval(reason) => ApiError::Forbidden(reason),
     }
 }
 

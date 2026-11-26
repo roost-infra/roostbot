@@ -336,3 +336,80 @@ ExecError::Sandbox { kind: SandboxFailureKind, message: String }
 6. **daytona 的重连**：dsalpha 有 `provider.get(sandbox_id)`；我们让
    `exec_server(handle)` 承担（懒取 toolbox 地址，第一次 exec 时取）。
    需要确认控制面只持久化 `SandboxHandle`（id + kind）就够。
+
+---
+
+## 8. 批次 10 的接线（`run_command` + 6 条控制面接口）
+
+provider 层不动，这一节记录**谁在调它、取舍是什么**。代码：
+`crates/roostbot-tools/src/exec.rs`、`crates/roostbot-api/src/{sandbox,command_jobs}.rs`、
+`crates/roostbot-api/src/routes/sandbox.rs`、`apps/worker`。
+
+### 8.1 开关：`ROOSTBOT_SANDBOX_PROVIDER`
+
+- **空白 = 没有执行面**：6 条 `sandbox/*` 接口统一 503 `sandbox_not_configured`，
+  `run_command` **不注册**（不要给模型一个必然失败的工具）。
+- 非空 = 名字（`docker` / `daytona` / `local`），与 `SandboxSettings` 同一套解析；
+  配错名字不静默回退 docker（`ProviderRegistry` 报错 → 执行面关闭 + error 日志）。
+- `local` 还有第二道闸 `ROOSTBOT_ALLOW_LOCAL_EXEC=1`（`LocalProvider` 自己拒绝）。
+
+### 8.2 工作区 → 机器 → 执行器
+
+`SandboxProvider` 加了一个纯函数式方法 `handle_for(workspace_id)`（与 `create` 的命名
+规则一致），于是**不先起机器也能查状态 / 停机 / 要预览地址**，不需要为批次 10 建
+`sandboxes` 表（表留到批次 11 与 computers 合并）。
+
+`AppState` 三块：`sandbox`（控制面）、`exec`（注入的执行器，测试/local）、
+`command_jobs`（交棒账本，有数据库才有）。回合里的 `run_command` 在 `spawn_run`
+里解析：注入了 `exec` 就用它，否则 `provider.create(工作区 spec)` → `exec_server(handle)`。
+容器把工作区根目录挂到 `/workspace`，命令默认在那里跑。
+
+### 8.3 `run_command`
+
+- 收 **shell 字符串**，执行 argv 固定 `["/bin/bash", "-lc", <command>]`
+  （`ExecRequest` 是 argv，见 §1 的签名差异表）。
+- `ExecPolicy::evaluate` 用的就是这条 argv：`Forbidden` → 拒绝；`Prompt` →
+  `ToolError::NeedsApproval`（**不执行**）。
+  但 `run_command` 在 `ROOSTBOT_GUARDED_TOOLS` 默认集合里，`ApprovalGate` 已经在
+  `before_tool` 问过人，所以工具用 `with_prompt_preapproved()` 声明这一点——
+  否则 `ls -la | head` 这种正常命令会出现"问完又反悔"。
+- **mount_guard**：命令字符串含 `.agents/`（或 `.agents\`）直接拒绝，提示改用
+  文件工具。**这是防误写，不是安全边界**：`base64 -d | sh`、`cd .agents && …`、
+  变量拼路径都能绕过。真正的边界是"容器里没有 `.agents` 的宿主路径"+ 审批。
+- 交棒：见 ADR 0014。`command_jobs(id, thread_id, run_id, turn_id, command,
+  wait_secs, status, exit_code, stdout_tail, stderr_tail, started_at, ended_at,
+  notified_at)`；watcher 是 worker 的 `command_job_watch`（每 5s 自排）。
+
+### 8.4 6 条接口
+
+| 接口 | 行为 | provider 不支持时 |
+|---|---|---|
+| `POST /workspaces/{id}/start` | `create`（幂等：复用/唤醒） | — |
+| `POST /workspaces/{id}/stop` | `stop`（幂等：不存在也算停好）；**不**先 create | — |
+| `GET …/sandbox/stats` | `{state, provider, uptime_ms}`（uptime 从 metadata 的 `created_at` 算，读不到报 0） | — |
+| `POST …/sandbox/packages` | `["pip","install","--",…]` / `["npm","install","--",…]`，包名先过字符白名单 | — |
+| `POST …/sandbox/preview-url` | `{url, expires_at}` | **501 `preview_unsupported`** |
+| `POST …/sandbox/preview-health` | TCP 连接延迟 `{ok, latency_ms}` | **501 `preview_unsupported`** |
+
+预览是**能力 trait** `PreviewProvider`（`SandboxProvider::preview()` 默认 `None`），
+不撑大主接口：
+
+- **docker**：只认 `NetworkSettings.Ports` / `HostConfig.PortBindings` 里**已发布**的
+  端口，回 `http://127.0.0.1:<宿主端口>`。`create_args` 不发布端口（本批不做 preview
+  端口代理），所以默认就是 501 —— 不伪造 URL。
+- **daytona**：显式不实现（Python SDK 的 `get_preview_url` 没有抄写目标），回 501。
+- **local**：宿主端口是用户自己的进程，不是沙箱的，回 501。
+
+`packages` 也过 `ExecPolicy`：`Forbidden` → 403 `exec_forbidden`；`Prompt` 视为放行——
+**HTTP 请求本身就是已登录用户的显式动作**（前端点了"安装"），与 agent 自己发起的
+`run_command`（走 `ApprovalGate`）不同。如果 Lead 要求这条也弹审批框，需要把
+`DbApprovalBroker` 接进 handler 并接受同步等待 300s。
+
+### 8.5 已知取舍
+
+1. **进程重启丢等待器**：交棒行会停在 `running`，watcher 只回写一次"仍在运行"提醒，
+   不猜终态（ADR 0014 决策 5）。
+2. **`items.run_id` 外键**：watcher 用 job 行里的 `run_id` upsert item；run 行已存在
+   （`thread.begin_run` 写入，回合结束不回删）。
+3. **`AppState.exec` 是单进程执行器**：`ExecRequest` 没有 workspace 字段，一个全局
+   执行器无法在多工作区之间路由，所以 docker/daytona 的回合走"每回合解析"。

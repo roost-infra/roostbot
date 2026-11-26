@@ -23,8 +23,8 @@ use thiserror::Error;
 pub mod sandbox;
 
 pub use sandbox::{
-    SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
-    SandboxState, classify_exec_error,
+    PreviewProvider, PreviewUrl, SandboxFailureKind, SandboxHandle, SandboxProvider,
+    SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

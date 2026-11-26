@@ -167,6 +167,35 @@ pub enum SandboxFailureKind {
     Fatal,
 }
 
+/// 一个可以直接访问的预览地址。
+///
+/// v1 只回答"哪个 URL + 什么时候过期"：代理、鉴权、鉴权头都不在这里
+/// （`docs/design/sandbox-providers.md` §5 明确不做 preview proxy）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewUrl {
+    pub url: String,
+    /// `None` = 没有过期概念（本机 docker 的端口映射）。
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// 预览能力的**能力 trait**（可选实现，不撑大 [`SandboxProvider`]）。
+///
+/// 照 `sandbox.rs` 顶部的约定：桌面 / 预览 / 指标这类"只有部分 provider 支持"的
+/// 动作按能力 trait 加，主接口只留一个 `preview()` 取用点。
+#[async_trait::async_trait]
+pub trait PreviewProvider: Send + Sync + std::fmt::Debug {
+    /// 端口对应的 URL。
+    ///
+    /// `Ok(None)` = **这个 provider（或这台机器）不支持预览**：调用方必须返回
+    /// 501 `preview_unsupported`，不能拼一个看起来像真的 URL。
+    async fn preview_url(
+        &self,
+        handle: &SandboxHandle,
+        port: u16,
+    ) -> Result<Option<PreviewUrl>, ExecError>;
+}
+
 /// 生命周期后端。
 ///
 /// **只有控制面调它**；工具层拿到的是 [`Self::exec_server`] 的返回值（`ExecServer`），
@@ -174,6 +203,18 @@ pub enum SandboxFailureKind {
 #[async_trait::async_trait]
 pub trait SandboxProvider: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> SandboxProviderKind;
+
+    /// 由 `workspace_id` 派生这台机器的 handle。
+    ///
+    /// 与 `create` 用**同一套命名规则**（docker：`roostbot-ws-<前 12 位>`），
+    /// 因此控制面不必先 `create` 才能查状态 / 停机 / 要预览地址，
+    /// 也不必为此维护一张 `sandboxes` 表（表留到批次 11 与 computers 合并）。
+    fn handle_for(&self, workspace_id: &str) -> SandboxHandle;
+
+    /// 预览能力。默认 `None`：provider 不支持 → HTTP 501 `preview_unsupported`。
+    fn preview(&self) -> Option<Arc<dyn PreviewProvider>> {
+        None
+    }
 
     /// 创建机器。**幂等**：同一 `spec.workspace_id` 重复调用复用同一台机器
     /// （docker 靠固定容器名，daytona 由实现决定）。

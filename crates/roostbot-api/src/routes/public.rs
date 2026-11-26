@@ -149,6 +149,19 @@ fn anonymous_item(item: &Item) -> Option<Value> {
         }
         ItemKind::Plan { steps } => json!({ "type": "plan", "steps": steps }),
         ItemKind::Error { message } => json!({ "type": "error", "message": message }),
+        ItemKind::CommandOutput {
+            status,
+            exit_code,
+            stdout_tail,
+            still_running,
+            ..
+        } => json!({
+            "type": "command_output",
+            "status": status,
+            "exit_code": exit_code,
+            "stdout_tail": stdout_tail,
+            "still_running": still_running,
+        }),
         ItemKind::ApprovalRequest { .. } => return None,
     };
     let status = serde_json::to_value(item.status).unwrap_or(Value::Null);
