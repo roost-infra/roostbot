@@ -35,17 +35,16 @@
 |---|---|---|---|---|
 | Thread / Turn / Item | Codex | ① | ✅ | 对象本体 |
 | Workspace | dsalpha | ① | ✅ | 对象本体 |
-| `runtime`（dsh/claude-code/codex/grok-build） | roost-cloud | ① | ✅ | `Thread.runtime` + `GET /v1/runtimes` |
-| capabilities（streaming/resume/subagents/permissions） | roost-cloud | ① | ✅ | `GET /v1/runtimes` 的字段 |
+| 外部 CLI（Claude Code / Codex / Grok / DSH） | roost-cloud | ② | ❌ | 作为工具被 loop 调用；它的能力由工具 schema 表达 |
 | 访问级别（只读/可写/完全） | Codex 的 `SandboxPolicy` 简化 | ① | ✅ | `Workspace.access` 三值枚举 |
 | Run | dsalpha | ② | ❌ | 由 Turn 表达（1:1） |
-| RuntimeProvider（docker/daytona/k8s/local） | roost-cloud | ② | ❌ | 只出现在日志与运维接口 |
+| 计算提供者（docker/daytona/k8s/local） | roost-cloud | ② | ❌ | 只出现在日志与运维接口 |
 | SandboxPolicy 完整结构 | Codex | ② | ❌ | 简化成 `Workspace.access` |
 | ExecPolicy / 命令前缀规则 | Codex | ② | ❌ | 只在拒绝时回 `detail.code` |
 | Approval | Codex + roost-cloud | ①/② | 半 | 请求走 `approval_request` item；内部 broker 不可见 |
 | Job / Outbox / 租约 | dsalpha | ③ | ❌ | 完全内部 |
 | checkpoint / 图状态 | dsalpha | ③ | ❌ | 已废弃（ADR 0003/0008） |
-| ACP 帧 / Codex app-server 通知 | roost-cloud | ③ | ❌ | 由 adapter 翻译成内部事件 |
+| 外部 CLI 的私有事件（stream-json 等） | roost-cloud | ③ | ❌ | 由工具实现翻译成 item |
 | ConfigLayerStack | Codex | ③ | ❌ | 但可以通过 `GET /v1/config/explain` 暴露（运维用，非产品 API） |
 
 ---
@@ -58,12 +57,11 @@ dsalpha 的 `run`（一次执行）与 Codex 的 `turn`（一问一答）在 99%
 **裁决**：对外只有 `turn`；`run` 留在内部（数据库里仍可叫 `runs`，因为它还承担"执行单元"语义，
 一个 turn 未来可能重试出多个 run——那时对外仍是同一个 turn，带 `retry_of`）。
 
-### 3.2 `workspace` vs `runtime`
+### 3.2 `workspace` vs 执行环境
 
-dsalpha 的 workspace 是**文件与配额**；roost-cloud 的 runtime 是**跑 harness 的容器**。
-**裁决**：`workspace` 是产品名词（用户看得见），`runtime` 是**部署形态**（用户看不见）。
-两者通过内部的 `RuntimeSpec` 关联。前端只知道"我的工作区在哪、能不能访问"，
-不知道它在 Docker 还是 Daytona 上。
+dsalpha 的 workspace 是**文件与配额**；执行环境（容器/沙箱）是**部署形态**。
+**裁决**：`workspace` 是产品名词（用户看得见），执行环境用户看不见。
+前端只知道"我的工作区在哪、能不能访问"，不知道它在 Docker 还是 Daytona 上。
 
 ### 3.3 `policy` 要不要暴露
 

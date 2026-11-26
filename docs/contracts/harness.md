@@ -1,0 +1,84 @@
+# Harness 契约：只有一个，就是我们自己的 loop
+
+> 决策见 ADR 0010（已改写）。**不引入 roost-cloud 的 RuntimeProvider / AgentAdapter 四层模型**，
+> 也不做"每个线程选一个 harness"。
+>
+> 我们的 harness = `roostbot-agent` 的 loop + 中间件链 + 工具层。
+> 外部 CLI（Claude Code / Codex / Grok / DSH）**不是并列的 runtime，而是 loop 调用的工具**。
+
+---
+
+## 1. 为什么不做多 runtime
+
+引入 `AgentAdapter` 抽象的前提是"多个 harness 能力不同、要按线程选"。代价：
+
+| 代价 | 具体 |
+|---|---|
+| 能力矩阵爆炸 | 4 个 harness × 6 个能力位，前端要按 capability 分支 |
+| 协议客户端 | ACP 客户端 + Codex app-server 两套；ACP 的权限桥接还是坏的（roost-cloud 实测） |
+| 事件归一化 | 每个 harness 一套私有事件，翻译成本高 |
+| 审批不可控 | harness 自带审批，绕过我们的 `order_governance` |
+| 用量归因 | 依赖 harness 上报（roost-cloud 实测未归一化） |
+
+而这些代价换来的"多一个 harness 可选"，对我们**不是核心价值**——
+产品价值在平台工具、交易审批、PTC 执行、上下文策略，这些只有自己的 loop 才管得住。
+
+## 2. 我们的 harness 是什么
+
+```text
+Turn 进来
+  │
+  ├─ before_turn      提示词装配 / 运行时上下文 / 技能加载 / 工具面
+  ├─ 循环（≤ max_steps）
+  │    ├─ before_model   消息窗口裁剪 / 缓存断点 / thinking 绑定
+  │    ├─ 模型调用       经控制面代理（key 不进沙箱）
+  │    ├─ after_model    steering / 重复调用守卫 / 审批中断
+  │    ├─ 工具执行       ├─ 平台工具（行情、订单、制品、记忆）
+  │    │                └─ 沙箱工具（bash / 写文件 / PTC 跑脚本）
+  │    └─ after_tool     结果落库 / 大结果逐出 / provenance
+  └─ after_turn       压缩 / 计费 / outbox
+```
+
+这六个钩子就是"harness"的全部对外形状（内部实现见 `roostbot-agent`）。
+
+## 3. 外部 CLI 怎么用：当工具，不当 runtime
+
+Claude Code / Codex / Grok / DSH 仍然可以出现在产品里，但形态变了：
+
+| 旧设想（多 runtime） | 现在 |
+|---|---|
+| `Thread.runtime = "claude-code"`，由 Claude Code 接管整个回合 | 一个工具 `claude_code({ task, cwd })`，在沙箱里跑 `claude -p ... --output-format stream-json`，把输出翻译成 item |
+| 每个 harness 一套会话与审批 | 会话与审批都在我们的 loop 里；CLI 只是"被调用方" |
+| `GET /v1/runtimes` 暴露能力矩阵 | 不需要；工具能力由工具自己的 schema 描述 |
+
+好处：
+
+- **审批仍然在我们手里**：CLI 想跑危险命令，走的是它的工具调用 → 我们拦；
+- **用量仍然在我们手里**：模型调用经控制面代理，token 记账不依赖 CLI 上报；
+- **上下文策略仍然在我们手里**：CLI 的输出只是工具结果，进不进上下文由中间件决定。
+
+代价：CLI 的"自主性"被削弱（它不能自己多轮），适合"给一个明确任务，拿结果"的场景——
+这恰好是 `claude_code` 这个产品功能原本的定位。
+
+## 4. 对线上契约的影响
+
+| 项 | 决定 |
+|---|---|
+| `Thread.runtime` | **不加**。所有线程同一个 harness |
+| `Turn.runtime_session_id` | **不加**。会话状态就是我们的 items |
+| `GET /v1/runtimes` | **不做**。没有可选的 runtime |
+| 能力声明 | 不需要：前端面对的是固定能力集；个别工具的能力由工具 schema 表达 |
+
+**线的形状因此更简单**：Thread / Turn / Item + 5 个事件 + 9 个错误码，没有"按 harness 分支"这件事。
+
+## 5. 将来若要加第二个 harness
+
+保留的接缝（现在不用，但别堵死）：
+
+1. `Turn` 里留一个**内部**字段记录"这回合由哪个执行器跑的"（不出现在 API）；
+2. `AgentSession` 这个概念先不引入，但 `roostbot-agent::Engine` 已经把
+   "模型调用 / 工具执行 / 事件出口"三者解耦（`Model` / `Tool` / `AgentSink` trait），
+   真要接第二个执行器时是新增实现，不是重构。
+
+判断条件（写入 ADR 0010）：只有当"某个外部 harness 的能力明显超过我们能维护的 loop，
+且我们的差异化能力已全部能通过 MCP/工具注入"时，才重新引入多 runtime。

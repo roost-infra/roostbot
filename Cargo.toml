@@ -14,7 +14,6 @@ members = [
     "crates/roostbot-patch",
     "crates/roostbot-code-mode",
     "crates/roostbot-compaction",
-    "crates/roostbot-runtime",
     "crates/roostbot-api",
     "apps/server",
     "apps/worker",
@@ -43,7 +42,6 @@ roostbot-exec = { path = "crates/roostbot-exec" }
 roostbot-patch = { path = "crates/roostbot-patch" }
 roostbot-code-mode = { path = "crates/roostbot-code-mode" }
 roostbot-compaction = { path = "crates/roostbot-compaction" }
-roostbot-runtime = { path = "crates/roostbot-runtime" }
 roostbot-api = { path = "crates/roostbot-api" }
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }

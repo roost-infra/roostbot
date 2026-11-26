@@ -46,7 +46,6 @@ just worker        # 另开一个终端跑后台任务
 | `roostbot-patch` | 补丁格式解析（骨架） | 无 |
 | `roostbot-code-mode` | 脚本调工具的运行时 trait（骨架） | agent |
 | `roostbot-compaction` | 预算与摘要分层（骨架） | agent |
-| `roostbot-runtime` | 运行时契约（骨架）：AgentAdapter × RuntimeProvider | agent, core |
 | `roostbot-api` | 路由、鉴权、错误映射、SSE 适配 | 以上全部 |
 | `roostbot-server` | 进程入口（装配 + 优雅关停） | api, db |
 | `roostbot-worker` | 后台任务进程 | db |
@@ -54,7 +53,7 @@ just worker        # 另开一个终端跑后台任务
 依赖方向单向：`core ← protocol ← db/agent ← tools/wire ← api ← apps`。
 注意 `roostbot-agent` **不依赖** `roostbot-protocol`：引擎只发内部事件，映射在 `roostbot-wire`（ADR 0007）。**不允许反向，也不允许平级互赖。**
 
-运行时策略见 ADR 0010：默认 `native`（自带 loop），ACP harness 可选。
+运行时策略见 ADR 0010：**只做一个 harness（自研 loop）**，外部 CLI 作为工具被调用。
 多 agent 与"两套协议"的设计参考了本机 Codex 源码，取舍记录在
 `docs/design/codex-notes.md`、ADR 0006（多 agent）与 ADR 0007（事件分层）。
 
@@ -78,7 +77,7 @@ just worker        # 另开一个终端跑后台任务
 | `docs/contracts/api-v1.md` | **接口约定**：通用约定、对象（Thread/Turn/Item/Workspace）、SSE 事件流、7 条会话接口、资源化 REST 规则、前端必改项 |
 | `docs/contracts/execution-placement.md` | **执行位置**：runtime 跑在哪儿、容器模型、控制面↔runner 四端点协议、MVP 迁移路径 |
 | `docs/contracts/layering.md` | **概念分层**：三套设计的可见性带、概念归属表、三处撞车裁决、接口评审三条检查 |
-| `docs/contracts/agent-runtime.md` | **运行时契约**：四层模型、Provider × Adapter 正交、能力矩阵、事件归一化、4 个已知缺口 |
+| `docs/contracts/harness.md` | **Harness 契约**：只有一个 loop；外部 CLI 作为工具而非并列 runtime；为什么不做多 runtime |
 | `docs/contracts/migration.md` | **迁移契约**：旧表/字段/状态/错误码/鉴权到新对象的逐项映射，明确丢弃了什么、为什么 |
 | `contract/v1-scope.md` | 342 条路由逐条决策（替换/简化/保留/暂缓）+ P0/P1/P2 |
 | `docs/design/skeletons.md` | 已搭骨架的 11 个设计，各自缺什么 |

@@ -54,7 +54,6 @@
   "archived_at": null,
   "share": { "token": "...", "permissions": ["read"], "shared_at": "..." },  // 未分享为 null
   "bot_id": null,                   // 由 bot 发起时非 null
-  "runtime": "dsh",                 // dsh | claude-code | codex | grok-build | hermes
   "settings": {
     "model": "deepseek-chat",
     "subagents_allowed": true,
@@ -70,9 +69,8 @@
 **注意**：线程**没有状态字段**。旧模型的 `conversation_threads.current_status` 是"最后一个 run 的状态"，
 新模型里状态属于 **Turn**；线程是否需要"当前在跑"由 `GET /v1/threads/{id}` 的 `active_turn_id` 表达。
 
-**运行时**：`thread.runtime` 决定这一条线程由哪个 harness 执行（dsh / claude-code / codex / grok-build / hermes）。
-不同 harness 的能力不同（streaming、resume、subagents、permissions），前端据此隐藏不可用操作。
-契约见 `docs/contracts/agent-runtime.md`。
+**执行器**：所有线程由同一个 harness（我们的 loop）执行，没有"选 runtime"这回事。
+外部 CLI（Claude Code / Codex 等）是 loop 调用的工具，不是并列 runtime。见 `docs/contracts/harness.md`。
 
 ### 2.2 Turn
 
@@ -84,7 +82,6 @@
   "status": "running",              // running | completed | failed | cancelled | interrupted
   "error": null,
   "retry_of": null,                 // 重试时指向被重试的 turn
-  "runtime_session_id": null,       // harness 侧会话 id（resume / 排障用）
   "started_at": "...",
   "finished_at": null,
   "usage": { "input_tokens": 0, "output_tokens": 0 }
@@ -157,14 +154,13 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 
 | 方法 | 路径 | 请求 | 响应 | 说明 |
 |---|---|---|---|---|
-| POST | `/v1/threads` | `{workspace_id, runtime?, title?, first_message?}` | 201 Thread | `first_message` 存在时等价于随后立即发一个 turn；`runtime` 省略用账号默认 |
+| POST | `/v1/threads` | `{workspace_id, title?, first_message?}` | 201 Thread | `first_message` 存在时等价于随后立即发一个 turn |
 | GET | `/v1/threads/{id}` | — | Thread + `turns: Turn[]` + `items: Item[]` | 历史即 items；替代旧 replay/turns 两个接口 |
 | POST | `/v1/threads/{id}/turns` | `{message, attachments?, settings?, retry_of?}` | 202 Turn | 回合异步执行；`Idempotency-Key` 去重 |
 | POST | `/v1/threads/{id}/turns/{turn_id}/interrupt` | — | 202 | 打断正在跑的回合；已结束则 409 |
 | POST | `/v1/threads/{id}/turns/{turn_id}/answer` | `{approval_id, decision, reason?}` | 202 | 回答 `approval_request` |
 | POST | `/v1/threads/{id}/compact` | `{target_tokens?}` | 202 | 合并旧 summarize + offload |
 | GET | `/v1/threads/{id}/events` | — | SSE | 见 §3 |
-| GET | `/v1/runtimes` | `?workspace_id=&refresh=` | `RuntimesResponse` | capabilities 的唯一出口：选择器 + UI 能力分支；60s 缓存（见 `agent-runtime.md` §8） |
 
 **并发约定**：同一线程同时最多一个 `running` 的 turn；第二个请求返回 **409**，
 detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"插话"（发 `/answer` 或等当前 turn 结束）。

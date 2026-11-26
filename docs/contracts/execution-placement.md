@@ -75,9 +75,8 @@ dsalpha 是 A，而且它为此付了很重的代价。
   │ RuntimeProvider（docker / daytona / kubernetes / local）
   ▼
 工作区容器（一个 workspace 一个）
-  ├─ roostbot-runner         ← 我们的 Rust 二进制
-  │    ├─ native loop（roostbot-agent）
-  │    └─ ACP adapter（dsh / claude-code / grok-build / codex）
+  ├─ roostbot-runner         ← 我们的 Rust 二进制（唯一的 harness）
+  │    └─ loop（roostbot-agent）+ 工具层
   └─ /workspace              ← 用户文件
 ```
 
@@ -85,7 +84,7 @@ dsalpha 是 A，而且它为此付了很重的代价。
 
 1. **隔离**：一个租户的回合跑飞了只影响自己的容器；
 2. **就近**：工具要读写 `/workspace`，在容器内是本地文件系统，不需要跨网络；
-3. **统一**：native 与 ACP 同一位置，`AgentAdapter` 的实现形态一致（都在 runner 里）；
+3. **统一**：只有一个 harness，runner 就是它的宿主，没有"多 runtime 共置"的复杂度；
 4. **摆脱第 2 节那套机制**：一个容器只服务一个 workspace，**不需要跨租户围栏**。
 
 第 4 条是最大收益：`WriterGuard` 那种"一条连接兼三职"的设计，在容器模型里失去存在理由。
@@ -101,7 +100,7 @@ POST /turn        { turn_id, thread_id, runtime, prompt, settings, mcp_servers[]
                   → 202 { accepted: true }
 GET  /turn/{id}/events?after=<seq>     SSE，与对前端的帧同构（同一套 Notification）
 POST /turn/{id}/cancel { reason }
-GET  /health      { ready, runtimes: [{kind, available, auth}] }
+GET  /health      { ready, busy: <int> }
 ```
 
 鉴权：控制面签发 **workspace token**（HMAC、短时、绑定 workspace_id + turn_id），
@@ -216,12 +215,7 @@ runner 仍是独立进程，控制面仍通过同样的四个端点调它。
 
 ---
 
-## 8. 与 `GET /v1/runtimes` 的关系
+## 8. 探测与能力声明（已不需要）
 
-| 探测位置 | `scope` | 什么时候用 |
-|---|---|---|
-| 控制面 | `control_plane` | 展示"平台侧支持哪些 harness" |
-| 工作区容器 | `workspace` | 展示"你这个工作区里实际能用哪些" |
-
-两者可能不同：控制面装了 Claude Code，但某个工作区镜像里没装。
-**前端选择器应该以 `scope: workspace` 的结果为准**；`control_plane` 只用于诊断。
+只有一个 harness，所以不需要能力探测接口。工具是否可用由工具自己返回明确的 503/`detail.code`。
+容器健康检查只需要 `ready` 与当前在跑几个 turn（用于过载拒绝）。
