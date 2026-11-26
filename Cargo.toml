@@ -78,8 +78,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 http-body-util = "0.1"
 tempfile = "3"
-reqwest = { version = "0.12", default-features = false, features = [
-    "rustls-tls", "stream", "json",
+# 0.13 与 async-openai 0.43 的 reqwest 对齐，避免同一 workspace 编两套 TLS/HTTP 栈。
+# 注意 feature 改名：0.12 的 `rustls-tls` → 0.13 的 `rustls`（自带 aws-lc-rs 提供者，
+# 根证书改用 rustls-platform-verifier 读系统信任库）。
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls", "stream", "json",
 ] }
 
 [workspace.lints.rust]
