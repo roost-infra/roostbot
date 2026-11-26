@@ -1,0 +1,440 @@
+//! 最小 cron 解析与下一次触发时间。
+//!
+//! 语法是**手写子集**（不引 cron crate，见批次 07 §6）：
+//!
+//! ```text
+//! 分 时 日 月 周
+//! *          任意值
+//! */n        从字段下界开始每 n 个取一个
+//! 数字        单个值
+//! a,b,c      逗号列表（列表项只能是单个数字）
+//! ```
+//!
+//! 周字段 0 = 周日 … 6 = 周六，兼容标准 cron 的 7 = 周日。
+//! 日与周**同时受限**时按 Vixie 语义取"或"（先到者触发）；否则取"与"。
+//!
+//! 时间一律按 UTC 计算：v1 的自动化没有时区字段，数据库里存的是 timestamptz。
+
+use chrono::{DateTime, Datelike, Days, NaiveDate, TimeDelta, Timelike, Utc};
+use thiserror::Error;
+
+/// 一次解析成功的排班。矩阵比原始字符串大，但匹配是 O(1) 且不用每次重解析。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronSchedule {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    days: [bool; 31],
+    months: [bool; 12],
+    weekdays: [bool; 7],
+    /// 日字段是否"受限"（不是以 `*` 开头）。Vixie 的 dom/dow 或语义需要它。
+    dom_restricted: bool,
+    /// 周字段是否受限。
+    dow_restricted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CronError {
+    #[error("cron 必须是 5 段（分 时 日 月 周），实际 {0} 段")]
+    FieldCount(usize),
+    #[error("{field} 字段非法: {value:?}")]
+    InvalidField { field: &'static str, value: String },
+    #[error("{field} 字段超出范围 {value}（允许 {min}–{max}）")]
+    OutOfRange {
+        field: &'static str,
+        value: u32,
+        min: u32,
+        max: u32,
+    },
+    #[error("{field} 的步长必须 ≥ 1")]
+    ZeroStep { field: &'static str },
+    #[error("cron 永远不会有下一次触发")]
+    Never,
+}
+
+impl CronSchedule {
+    /// 解析五个字段。失败时返回可展示给客户端的 [`CronError`]。
+    #[allow(clippy::similar_names)] // minute/hour/day/month/weekday 字段名天然相近
+    pub fn parse(raw: &str) -> Result<Self, CronError> {
+        let fields: Vec<&str> = raw.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(CronError::FieldCount(fields.len()));
+        }
+
+        let (minute_field, _) = parse_field(fields[0], "分", 0, 59)?;
+        let (hour_field, _) = parse_field(fields[1], "时", 0, 23)?;
+        let (day_field, dom_restricted) = parse_field(fields[2], "日", 1, 31)?;
+        let (month_field, _) = parse_field(fields[3], "月", 1, 12)?;
+        let (weekday_field, dow_restricted) = parse_field(fields[4], "周", 0, 7)?;
+
+        let mut schedule = Self {
+            minutes: [false; 60],
+            hours: [false; 24],
+            days: [false; 31],
+            months: [false; 12],
+            weekdays: [false; 7],
+            dom_restricted,
+            dow_restricted,
+        };
+        for value in minute_field {
+            schedule.minutes[value as usize] = true;
+        }
+        for value in hour_field {
+            schedule.hours[value as usize] = true;
+        }
+        for value in day_field {
+            // 日字段的 1 落到下标 0。
+            schedule.days[value as usize - 1] = true;
+        }
+        for value in month_field {
+            schedule.months[value as usize - 1] = true;
+        }
+        for value in weekday_field {
+            // 7 视为周日；0 也是周日，所以两者都落到下标 0。
+            schedule.weekdays[value as usize % 7] = true;
+        }
+        Ok(schedule)
+    }
+
+    /// `now` 之后（严格大于）的下一次触发时刻，按分钟对齐。
+    ///
+    /// 搜索窗口 10 年：足够覆盖 `0 0 29 2 *` 跨世纪闰年规则（2096 → 2104 要 8 年），
+    /// 又不会为"2 月 31 日"这种永不成立的条件无限循环——找不到就返回 `None`。
+    #[must_use]
+    pub fn next_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let mut candidate = now.with_second(0)?.with_nanosecond(0)? + TimeDelta::minutes(1);
+        let horizon = candidate + TimeDelta::days(366 * 10);
+
+        while candidate < horizon {
+            if !self.month_matches(candidate.month()) {
+                candidate = next_month_start(candidate)?;
+                continue;
+            }
+            if !self.day_matches(candidate) {
+                candidate = next_day_start(candidate)?;
+                continue;
+            }
+            if !self.hours[usize::try_from(candidate.hour()).ok()?] {
+                candidate = next_hour_start(candidate)?;
+                continue;
+            }
+            if !self.minutes[usize::try_from(candidate.minute()).ok()?] {
+                candidate += TimeDelta::minutes(1);
+                continue;
+            }
+            return Some(candidate);
+        }
+        None
+    }
+
+    fn month_matches(&self, month: u32) -> bool {
+        usize::try_from(month)
+            .ok()
+            .and_then(|month| month.checked_sub(1))
+            .and_then(|index| self.months.get(index).copied())
+            .unwrap_or(false)
+    }
+
+    fn day_matches(&self, candidate: DateTime<Utc>) -> bool {
+        let dom = usize::try_from(candidate.day())
+            .ok()
+            .and_then(|day| day.checked_sub(1))
+            .and_then(|index| self.days.get(index).copied())
+            .unwrap_or(false);
+        let dow = usize::try_from(candidate.weekday().num_days_from_sunday())
+            .ok()
+            .and_then(|index| self.weekdays.get(index).copied())
+            .unwrap_or(false);
+        if self.dom_restricted && self.dow_restricted {
+            // Vixie：两者都受限时"先到者"触发。
+            dom || dow
+        } else {
+            dom && dow
+        }
+    }
+}
+
+fn parse_field(
+    raw: &str,
+    field: &'static str,
+    min: u32,
+    max: u32,
+) -> Result<(Vec<u32>, bool), CronError> {
+    if raw.is_empty() {
+        return Err(CronError::InvalidField {
+            field,
+            value: raw.to_owned(),
+        });
+    }
+    // "受限"按标准 cron 的定义：字段不以 `*` 开头（`*/n` 也不受限）。
+    let restricted = !raw.starts_with('*');
+    let mut values = std::collections::BTreeSet::new();
+
+    for item in raw.split(',') {
+        if item.is_empty() {
+            return Err(CronError::InvalidField {
+                field,
+                value: raw.to_owned(),
+            });
+        }
+        if item == "*" {
+            for value in min..=max {
+                values.insert(value);
+            }
+        } else if let Some(step) = item.strip_prefix("*/") {
+            let step = parse_number(step, field)?;
+            if step == 0 {
+                return Err(CronError::ZeroStep { field });
+            }
+            let mut value = min;
+            loop {
+                values.insert(value);
+                let Some(next) = value.checked_add(step) else {
+                    break;
+                };
+                if next > max {
+                    break;
+                }
+                value = next;
+            }
+        } else {
+            let value = parse_number(item, field)?;
+            if value < min || value > max {
+                return Err(CronError::OutOfRange {
+                    field,
+                    value,
+                    min,
+                    max,
+                });
+            }
+            values.insert(value);
+        }
+    }
+
+    if values.is_empty() {
+        return Err(CronError::InvalidField {
+            field,
+            value: raw.to_owned(),
+        });
+    }
+    Ok((values.into_iter().collect(), restricted))
+}
+
+fn parse_number(raw: &str, field: &'static str) -> Result<u32, CronError> {
+    raw.parse::<u32>().map_err(|_| CronError::InvalidField {
+        field,
+        value: raw.to_owned(),
+    })
+}
+
+/// 下一个月第一天的 00:00。
+fn next_month_start(time: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (year, month) = if time.month() == 12 {
+        (time.year().checked_add(1)?, 1)
+    } else {
+        (time.year(), time.month() + 1)
+    };
+    NaiveDate::from_ymd_opt(year, month, 1)?
+        .and_hms_opt(0, 0, 0)
+        .map(|naive| naive.and_utc())
+}
+
+/// 下一天 00:00。
+fn next_day_start(time: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    time.date_naive()
+        .checked_add_days(Days::new(1))?
+        .and_hms_opt(0, 0, 0)
+        .map(|naive| naive.and_utc())
+}
+
+/// 下一个整点（23:xx → 次日 00:00）。
+fn next_hour_start(time: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    Some(time.with_minute(0)?.with_second(0)?.with_nanosecond(0)? + TimeDelta::hours(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .expect("测试时间是合法 RFC 3339")
+            .with_timezone(&Utc)
+    }
+
+    fn next(cron: &str, now: &str) -> DateTime<Utc> {
+        CronSchedule::parse(cron)
+            .expect("cron 应当合法")
+            .next_after(at(now))
+            .expect("应当有下一次触发")
+    }
+
+    // ------------------------------------------------------- 解析
+
+    #[test]
+    fn parses_wildcards_steps_numbers_and_lists() {
+        assert!(CronSchedule::parse("* * * * *").is_ok());
+        assert!(CronSchedule::parse("*/5 */2 */3 */4 */2").is_ok());
+        assert!(CronSchedule::parse("0,15,30,45 9,18 1,15 1,6,12 0,3").is_ok());
+        // 周 7 是周日。
+        assert!(CronSchedule::parse("0 0 * * 7").is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_crons() {
+        assert_eq!(
+            CronSchedule::parse("* * * *"),
+            Err(CronError::FieldCount(4))
+        );
+        assert_eq!(
+            CronSchedule::parse("* * * * * *"),
+            Err(CronError::FieldCount(6))
+        );
+        assert!(matches!(
+            CronSchedule::parse("60 * * * *"),
+            Err(CronError::OutOfRange { field: "分", .. })
+        ));
+        assert!(matches!(
+            CronSchedule::parse("* 24 * * *"),
+            Err(CronError::OutOfRange { field: "时", .. })
+        ));
+        assert!(matches!(
+            CronSchedule::parse("* * 0 * *"),
+            Err(CronError::OutOfRange { field: "日", .. })
+        ));
+        assert!(matches!(
+            CronSchedule::parse("* * * 13 *"),
+            Err(CronError::OutOfRange { field: "月", .. })
+        ));
+        assert!(matches!(
+            CronSchedule::parse("* * * * 8"),
+            Err(CronError::OutOfRange { field: "周", .. })
+        ));
+        assert!(matches!(
+            CronSchedule::parse("*/0 * * * *"),
+            Err(CronError::ZeroStep { field: "分" })
+        ));
+        // 范围语法不在子集里。
+        assert!(CronSchedule::parse("1-5 * * * *").is_err());
+        assert!(CronSchedule::parse("a * * * *").is_err());
+        assert!(CronSchedule::parse("1,,2 * * * *").is_err());
+        assert!(CronSchedule::parse("  ").is_err());
+    }
+
+    // ------------------------------------------------------- 下一次触发
+
+    #[test]
+    fn next_is_strictly_after_now_and_minute_aligned() {
+        // 10:15:30 的 */15 下一次是 10:30，不是 10:15。
+        let computed = next("*/15 * * * *", "2026-11-27T10:15:30Z");
+        assert_eq!(computed, at("2026-11-27T10:30:00Z"));
+        // 秒与纳秒被截掉。
+        let computed = next("*/15 * * * *", "2026-11-27T10:16:00Z");
+        assert_eq!(computed, at("2026-11-27T10:30:00Z"));
+    }
+
+    #[test]
+    fn next_crosses_hour_day_month_and_year() {
+        // 跨小时。
+        assert_eq!(
+            next("0 * * * *", "2026-11-27T10:30:00Z"),
+            at("2026-11-27T11:00:00Z")
+        );
+        // 跨天：04-30 之后是 05-01（4 月只有 30 天）。
+        assert_eq!(
+            next("0 0 1 * *", "2026-04-30T23:59:00Z"),
+            at("2026-05-01T00:00:00Z")
+        );
+        // 跨月：11-01 之后的下一个 31 日是 12-31。
+        assert_eq!(
+            next("0 0 31 * *", "2026-11-01T00:00:00Z"),
+            at("2026-12-31T00:00:00Z")
+        );
+        // 跨年。
+        assert_eq!(
+            next("0 0 1 1 *", "2026-11-27T01:02:00Z"),
+            at("2027-01-01T00:00:00Z")
+        );
+        // 月末边界：12-31 23:59 之后是 01-01 00:00。
+        assert_eq!(
+            next("0 0 * * *", "2026-12-31T23:59:00Z"),
+            at("2027-01-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn next_handles_leap_years() {
+        // 2025 不是闰年：下一次 2 月 29 日是 2028。
+        assert_eq!(
+            next("0 0 29 2 *", "2025-01-01T00:00:00Z"),
+            at("2028-02-29T00:00:00Z")
+        );
+        // 落在闰日当天也能继续往后算。
+        assert_eq!(
+            next("0 0 29 2 *", "2028-02-29T00:00:00Z"),
+            at("2032-02-29T00:00:00Z")
+        );
+        // 2 月 31 日永远不存在。
+        assert_eq!(
+            CronSchedule::parse("0 0 31 2 *")
+                .expect("语法合法")
+                .next_after(at("2026-01-01T00:00:00Z")),
+            None
+        );
+    }
+
+    #[test]
+    fn next_matches_weekdays_and_lists() {
+        // 2026-11-27 是周五；下一个周一 09:00 是 11-30。
+        let computed = next("0 9 * * 1", "2026-11-27T10:00:00Z");
+        assert_eq!(computed, at("2026-11-30T09:00:00Z"));
+        assert_eq!(computed.weekday(), chrono::Weekday::Mon);
+
+        // 列表：每天 09:00 与 18:00。
+        assert_eq!(
+            next("0 9,18 * * *", "2026-11-27T10:00:00Z"),
+            at("2026-11-27T18:00:00Z")
+        );
+        assert_eq!(
+            next("0 9,18 * * *", "2026-11-27T19:00:00Z"),
+            at("2026-11-28T09:00:00Z")
+        );
+
+        // 周 7 = 周日。
+        assert_eq!(
+            next("0 0 * * 7", "2026-11-27T10:00:00Z"),
+            at("2026-11-29T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn dom_and_dow_both_restricted_use_vixie_or() {
+        // 2026-11-27 周五：`1 日` 或 `周一`，先到的是 11-30 周一。
+        assert_eq!(
+            next("0 0 1 * 1", "2026-11-27T10:00:00Z"),
+            at("2026-11-30T00:00:00Z")
+        );
+        // 到了 12 月，12-01 周二早于下一个周一 12-07。
+        assert_eq!(
+            next("0 0 1 * 1", "2026-11-30T00:00:00Z"),
+            at("2026-12-01T00:00:00Z")
+        );
+        // 日字段为 `*` 时只看周。
+        assert_eq!(
+            next("0 0 * * 1", "2026-11-27T10:00:00Z"),
+            at("2026-11-30T00:00:00Z")
+        );
+        // 周字段为 `*` 时只看日。
+        assert_eq!(
+            next("0 0 1 * *", "2026-11-27T10:00:00Z"),
+            at("2026-12-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn boundary_values_work() {
+        assert_eq!(
+            next("59 23 31 12 *", "2026-11-27T00:00:00Z"),
+            at("2026-12-31T23:59:00Z")
+        );
+    }
+}

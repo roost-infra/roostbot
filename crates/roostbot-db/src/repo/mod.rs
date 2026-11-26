@@ -1,5 +1,6 @@
 pub mod approvals;
 pub mod artifacts;
+pub mod automations;
 pub mod items;
 pub mod jobs;
 pub mod runs;

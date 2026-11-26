@@ -7,6 +7,7 @@ pub mod admission;
 pub mod approval_broker;
 pub mod artifacts;
 pub mod auth;
+pub mod automations;
 pub mod catalog;
 pub mod contract;
 pub mod demo_model;
@@ -16,6 +17,7 @@ pub mod routes;
 pub mod runs;
 pub mod secrets;
 pub mod state;
+pub mod turn;
 
 pub use admission::Admission;
 pub use catalog::{

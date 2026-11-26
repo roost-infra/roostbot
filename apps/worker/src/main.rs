@@ -3,18 +3,21 @@
 //! 一个进程可以跑多个并发槽；认领靠 `FOR UPDATE SKIP LOCKED`，所以起多少个都不会重复执行。
 //! 真正的业务处理按 `kind` 分派。
 //!
-//! 目前有两个任务：
+//! 目前的任务：
 //! - `noop`：契约示例；
-//! - [`APPROVAL_SWEEP_JOB`]：审批超时清扫（worker 的第一个真实任务，契约 `approvals.md` §5）。
+//! - [`APPROVAL_SWEEP_JOB`]：审批超时清扫（契约 `approvals.md` §5）；
+//! - [`AUTOMATION_SWEEP_JOB`]：认领到期的自动化（数据库 `next_run_at` + SKIP LOCKED）；
+//! - [`AUTOMATION_FIRE_JOB`]：消费一次自动化触发，调 API 层的 `start_turn` 起回合。
 //!
-//! 超时清扫**故意不用进程内定时器**：API/worker 一重启定时器就丢，多副本还会重复。
-//! 这里把"下一次"写回 `jobs` 表（`run_at = now + 30s`），数据库是唯一调度器；
-//! 清扫本身用 `status = 'pending' and expires_at <= now` 做幂等，重复跑没有副作用。
+//! 两类清扫都**故意不用进程内定时器**：API/worker 一重启定时器就丢，多副本还会重复。
+//! 这里把"下一次"写回 `jobs` 表，数据库是唯一调度器；清扫本身用 SQL 条件做幂等，
+//! 重复跑没有副作用。自动化触发也先落 `jobs` 再消费，所以 API 重启不丢触发。
 
 use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{TimeDelta, Utc};
+use roostbot_api::AppState;
 use roostbot_core::Settings;
 use roostbot_store::ApprovalStore;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +31,14 @@ const APPROVAL_SWEEP_JOB: &str = "approval_timeout_sweep";
 /// 契约 §5：每 30 秒一次。
 const APPROVAL_SWEEP_INTERVAL: TimeDelta = TimeDelta::seconds(30);
 
+/// 自动化到期认领：每 5 秒扫一次（cron 的最小粒度是分钟，5 秒足够准）。
+const AUTOMATION_SWEEP_JOB: &str = "automation_sweep";
+const AUTOMATION_SWEEP_INTERVAL: TimeDelta = TimeDelta::seconds(5);
+/// 一次清扫最多认领多少条，避免一批积压把单个 worker 卡太久。
+const AUTOMATION_SWEEP_BATCH: usize = 50;
+/// 消费一条 `automation_fire`（实际起回合的能力在 `roostbot_api`）。
+const AUTOMATION_FIRE_JOB: &str = roostbot_db::AUTOMATION_FIRE_JOB;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
@@ -40,17 +51,22 @@ async fn main() -> anyhow::Result<()> {
     roostbot_db::migrate(&pool).await.context("迁移失败")?;
 
     seed_approval_sweep(&pool).await?;
+    seed_automation_sweep(&pool).await?;
+
+    // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
+    // 自动化触发不能自己复制一份准入 / 落库逻辑。
+    let state = AppState::new(settings.clone(), Some(pool.clone()));
 
     let worker_id = format!("worker-{}", std::process::id());
     tracing::info!(%worker_id, concurrency = CONCURRENCY, "worker 启动");
 
     let mut handles = Vec::with_capacity(CONCURRENCY);
     for slot in 0..CONCURRENCY {
-        let pool = pool.clone();
+        let state = state.clone();
         let worker_id = format!("{worker_id}#{slot}");
         handles.push(tokio::spawn(async move {
             loop {
-                match run_once(&pool, &worker_id).await {
+                match run_once(&state, &worker_id).await {
                     Ok(true) => {}
                     Ok(false) => tokio::time::sleep(Duration::from_millis(500)).await,
                     Err(err) => {
@@ -75,6 +91,22 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 启动时播种一次自动化清扫任务（幂等）。
+async fn seed_automation_sweep(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted = roostbot_db::JobRepo::ensure_scheduled(
+        pool,
+        AUTOMATION_SWEEP_JOB,
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .context("播种自动化清扫任务失败")?;
+    if inserted {
+        tracing::info!(kind = AUTOMATION_SWEEP_JOB, "已播种自动化清扫任务");
+    }
+    Ok(())
+}
+
 /// 启动时播种一次清扫任务（幂等）：没有 queued/running 的同类任务才插。
 ///
 /// 链条中断（比如清扫任务连续失败进了 dead）后，下一次 worker 重启会重新播种。
@@ -94,7 +126,11 @@ async fn seed_approval_sweep(pool: &sqlx::PgPool) -> anyhow::Result<()> {
 }
 
 /// 认领并处理一条任务。返回 `true` 表示处理过任务，可以立刻再认领。
-async fn run_once(pool: &sqlx::PgPool, worker_id: &str) -> anyhow::Result<bool> {
+async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
+    let pool = state
+        .db
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("worker 需要 DATABASE_URL"))?;
     let Some(job) = roostbot_db::JobRepo::claim(pool, worker_id, LEASE)
         .await
         .context("认领任务失败")?
@@ -110,6 +146,8 @@ async fn run_once(pool: &sqlx::PgPool, worker_id: &str) -> anyhow::Result<bool> 
             Ok(())
         }
         APPROVAL_SWEEP_JOB => run_approval_sweep(pool).await,
+        AUTOMATION_SWEEP_JOB => run_automation_sweep(state, pool).await,
+        AUTOMATION_FIRE_JOB => run_automation_fire(state, &job.payload).await,
         other => Err(format!("未注册的任务类型: {other}")),
     };
 
@@ -146,6 +184,58 @@ async fn run_approval_sweep(pool: &sqlx::PgPool) -> Result<(), String> {
     )
     .await
     .map_err(|err| format!("自排下一次审批清扫失败: {err}"))?;
+    Ok(())
+}
+
+/// 认领到期自动化，并把下一次清扫排进 `jobs` 表。
+///
+/// `claim_due` 在**同一个数据库事务**里推进 `next_run_at`、插执行记录、排
+/// `automation_fire`——多 worker 并发扫时靠 `for update skip locked` 保证
+/// 同一条只被一个人拿到。这里不再重复入队。
+async fn run_automation_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    let claimed = state
+        .stores
+        .automations
+        .claim_due(Utc::now(), AUTOMATION_SWEEP_BATCH)
+        .await
+        .map_err(|err| format!("自动化到期认领失败: {err}"))?;
+    if !claimed.is_empty() {
+        tracing::info!(count = claimed.len(), "自动化调度：已认领到期任务");
+    }
+
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        AUTOMATION_SWEEP_JOB,
+        &serde_json::json!({}),
+        Some(Utc::now() + AUTOMATION_SWEEP_INTERVAL),
+    )
+    .await
+    .map_err(|err| format!("自排下一次自动化清扫失败: {err}"))?;
+    Ok(())
+}
+
+/// 消费一次自动化触发：调 API 层的执行器起回合。
+///
+/// 业务失败（线程忙、模型不可用…）已经由执行器写进执行记录并累计熔断计数，
+/// 这里返回 `Ok` 让 job 完成——不要靠 job 重试把同一分钟烧穿。
+/// 只有存储/解析错误才返回 `Err`，交给 `JobRepo::fail` 退避重试。
+async fn run_automation_fire(state: &AppState, payload: &serde_json::Value) -> Result<(), String> {
+    let fire: roostbot_store::AutomationFireJob = serde_json::from_value(payload.clone())
+        .map_err(|err| format!("automation_fire 载荷非法: {err}"))?;
+    let outcome = roostbot_api::automations::execute_fire(
+        state,
+        fire.automation_id,
+        Some(fire.execution_id),
+        fire.manual,
+    )
+    .await
+    .map_err(|err| format!("自动化触发失败: {err}"))?;
+    tracing::info!(
+        automation_id = %fire.automation_id,
+        execution_id = %fire.execution_id,
+        ?outcome,
+        "自动化触发处理完毕"
+    );
     Ok(())
 }
 

@@ -14,6 +14,10 @@ pub use repo::artifacts::{
     AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentRow, NewArtifactRow,
     NewCommentRow, NewVersionRow, VersionRow,
 };
+pub use repo::automations::{
+    AUTOMATION_FIRE_JOB, AutomationRepo, AutomationRow, AutomationUpdateRow, ExecutionRow,
+    NewAutomationRow, NewExecutionRow, NextRunUpdate,
+};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
