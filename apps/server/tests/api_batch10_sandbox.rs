@@ -216,6 +216,7 @@ impl Harness {
             database_url: None,
             db_max_connections: 1,
             market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
             data_dir: data_dir.path().to_path_buf(),
             jwks_url: None,
             jwt_audience: "authenticated".to_owned(),

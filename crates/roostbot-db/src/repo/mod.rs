@@ -4,6 +4,7 @@ pub mod automations;
 pub mod bots;
 pub mod command_jobs;
 pub mod dm;
+pub mod integrations;
 pub mod items;
 pub mod jobs;
 pub mod market;

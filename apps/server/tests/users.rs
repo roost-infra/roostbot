@@ -33,6 +33,7 @@ fn test_settings() -> Settings {
         jwt_audience: "authenticated".to_owned(),
         service_token: None,
         market_base_url: None,
+        integrations: roostbot_core::IntegrationSettings::default(),
     }
 }
 

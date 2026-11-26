@@ -10,6 +10,7 @@
 
 pub mod artifact;
 pub mod bot;
+pub mod integration;
 pub mod market;
 pub mod mcp;
 

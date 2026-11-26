@@ -28,6 +28,60 @@ impl Env {
     }
 }
 
+/// 一个外部集成 provider 的部署级配置（批次 12a）。
+///
+/// 全部来自环境变量，`None` = 未配置。`base_url` 是上游的**服务根地址**
+/// （已去掉尾部 `/`），路径由各集成自己拼；`client_id` / `secret` 只用于
+/// 访问上游，**永不回显**。
+///
+/// `Debug` 是手写的：`secret` 只显示 `<已设置>` / `<未设置>`，避免配置被
+/// `{:?}` 打进日志（与 `OpenAiCompatConfig` 同一做法）。
+#[derive(Clone, Default)]
+pub struct ProviderSettings {
+    pub base_url: Option<String>,
+    pub client_id: Option<String>,
+    pub secret: Option<String>,
+}
+
+impl ProviderSettings {
+    /// 有 base URL 才算"部署已配置"；没有就一律 503 `integration_unconfigured`。
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.base_url.is_some()
+    }
+}
+
+impl std::fmt::Debug for ProviderSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderSettings")
+            .field("base_url", &self.base_url)
+            .field("client_id", &self.client_id)
+            .field("secret", &redacted(self.secret.as_ref()))
+            .finish()
+    }
+}
+
+fn redacted(value: Option<&String>) -> &'static str {
+    if value.is_some() {
+        "<已设置>"
+    } else {
+        "<未设置>"
+    }
+}
+
+/// 全部外部集成的部署配置：微信 / OAuth / 连接应用 / 财报日历。
+///
+/// 每组都读 `ROOSTBOT_<PROVIDER>_BASE_URL` / `_CLIENT_ID` / `_SECRET`。
+#[derive(Debug, Clone, Default)]
+pub struct IntegrationSettings {
+    pub wechat: ProviderSettings,
+    /// OAuth 上游与 Claude 回调签名的密钥（`ROOSTBOT_OAUTH_SECRET`）共用这一组。
+    pub oauth: ProviderSettings,
+    pub connected_apps: ProviderSettings,
+    /// 财报日历上游（`ROOSTBOT_CALENDAR_BASE_URL`）。
+    pub calendar: ProviderSettings,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub env: Env,
@@ -49,6 +103,8 @@ pub struct Settings {
     /// 空数组或伪造数据。上游路径按「基地址 + 本服务收到的完整路径」拼接，
     /// 因此上游需要提供同名路径（详见 `docs/contracts/market-data.md`）。
     pub market_base_url: Option<String>,
+    /// 外部账号集成的部署配置（批次 12a）。
+    pub integrations: IntegrationSettings,
 }
 
 impl Settings {
@@ -94,6 +150,12 @@ impl Settings {
                 .unwrap_or_else(|_| "authenticated".to_owned()),
             service_token: non_empty("ROOSTBOT_SERVICE_TOKEN"),
             market_base_url: market_base_url()?,
+            integrations: IntegrationSettings {
+                wechat: provider_settings("ROOSTBOT_WECHAT")?,
+                oauth: provider_settings("ROOSTBOT_OAUTH")?,
+                connected_apps: provider_settings("ROOSTBOT_CONNECTED_APPS")?,
+                calendar: provider_settings("ROOSTBOT_CALENDAR")?,
+            },
         })
     }
 }
@@ -113,6 +175,29 @@ fn market_base_url() -> CoreResult<Option<String>> {
         });
     }
     Ok(Some(base))
+}
+
+/// 一个 provider 的三项配置。`base_url` 必须是 http(s) 绝对地址。
+fn provider_settings(prefix: &str) -> CoreResult<ProviderSettings> {
+    let base_url = match non_empty(&format!("{prefix}_BASE_URL")) {
+        Some(raw) => {
+            let base = raw.trim_end_matches('/').to_owned();
+            if !(base.starts_with("http://") || base.starts_with("https://")) {
+                return Err(CoreError::Config {
+                    key: format!("{prefix}_BASE_URL"),
+                    reason: "必须是 http(s):// 开头的绝对地址".to_owned(),
+                });
+            }
+            Some(base)
+        }
+        None => None,
+    };
+    Ok(ProviderSettings {
+        base_url,
+        client_id: non_empty(&format!("{prefix}_CLIENT_ID")),
+        // 空字符串同样视为未配置：docker compose 常用空值占位。
+        secret: non_empty(&format!("{prefix}_SECRET")),
+    })
 }
 
 /// 读环境变量，空白视为未配置。
@@ -140,6 +225,23 @@ mod tests {
             normalize(Some(" postgres://x ".to_owned())).as_deref(),
             Some("postgres://x")
         );
+    }
+
+    #[test]
+    fn provider_debug_redacts_secret() {
+        let settings = ProviderSettings {
+            base_url: Some("https://wechat.example.test".to_owned()),
+            client_id: Some("client-1".to_owned()),
+            secret: Some("super-secret-token".to_owned()),
+        };
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains("super-secret-token"), "Debug 泄露了 secret");
+        assert!(debug.contains("<已设置>"));
+        assert!(settings.is_configured());
+
+        let unset = ProviderSettings::default();
+        assert!(!unset.is_configured());
+        assert!(format!("{unset:?}").contains("<未设置>"));
     }
 
     #[test]

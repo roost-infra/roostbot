@@ -674,5 +674,73 @@
   {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/sandbox/preview-health"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/wechat/status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/wechat/qrcode"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/wechat/qr-status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/wechat/recent"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/wechat/unbind"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/oauth/{key}/status"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/oauth/{key}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/oauth/{key}/device/initiate"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/oauth/{key}/device/poll"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/oauth/claude/initiate"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/oauth/claude/callback"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/connected-apps"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/connected-apps/{slug}/connect"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/connected-apps/accounts/{account_id}"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/connected-apps/key"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/connected-apps/key"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/calendar/earnings"
   }
 ]

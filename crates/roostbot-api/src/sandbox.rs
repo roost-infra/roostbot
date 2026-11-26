@@ -252,6 +252,7 @@ mod tests {
             database_url: None,
             db_max_connections: 1,
             market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
             data_dir: std::env::temp_dir().join(format!("roostbot-api-sbx-{}", std::process::id())),
             jwks_url: None,
             jwt_audience: "authenticated".to_owned(),

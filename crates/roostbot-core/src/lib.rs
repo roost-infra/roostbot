@@ -15,5 +15,5 @@ pub use clock::{Clock, SystemClock};
 pub use error::{CoreError, CoreResult};
 pub use id::{ItemId, RunId, ThreadId, TurnId, UserId, WorkspaceId};
 pub use page::{Cursor, Page, PageRequest};
-pub use settings::{Env, Settings};
+pub use settings::{Env, IntegrationSettings, ProviderSettings, Settings};
 pub use usage::Usage;
