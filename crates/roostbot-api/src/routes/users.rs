@@ -93,7 +93,7 @@ pub async fn get_me(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    let user = state.users.get_or_create(&principal.user_id).await?;
+    let user = state.stores.user.get_or_create(&principal.user_id).await?;
     Ok(Json(user_json(&user)))
 }
 
@@ -145,9 +145,10 @@ pub async fn put_me(
         None => None,
     };
 
-    state.users.get_or_create(&principal.user_id).await?;
+    state.stores.user.get_or_create(&principal.user_id).await?;
     let user = state
-        .users
+        .stores
+        .user
         .update_profile(&principal.user_id, display_name, avatar_url)
         .await?;
     Ok(Json(user_json(&user)))
@@ -160,7 +161,13 @@ pub async fn get_preferences(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(state.users.get_preferences(&principal.user_id).await?))
+    Ok(Json(
+        state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await?,
+    ))
 }
 
 /// `PUT /api/v1/users/me/preferences` —— **整对象替换**，返回落库后的对象。
@@ -174,9 +181,10 @@ pub async fn put_preferences(
             "preferences 必须是 JSON 对象".to_owned(),
         ));
     }
-    state.users.get_or_create(&principal.user_id).await?;
+    state.stores.user.get_or_create(&principal.user_id).await?;
     state
-        .users
+        .stores
+        .user
         .put_preferences(&principal.user_id, &payload)
         .await?;
     Ok(Json(payload))
@@ -226,7 +234,7 @@ pub async fn list_api_keys(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    let keys = state.users.list_api_keys(&principal.user_id).await?;
+    let keys = state.stores.user.list_api_keys(&principal.user_id).await?;
     let keys: Vec<Value> = keys.iter().map(api_key_json).collect();
     Ok(Json(json!({ "keys": keys })))
 }
@@ -249,7 +257,7 @@ pub async fn put_api_key(
         ));
     }
 
-    state.users.get_or_create(&principal.user_id).await?;
+    state.stores.user.get_or_create(&principal.user_id).await?;
 
     // 明文在此只出现两次：算指纹、封装；之后 body 被 drop。
     let fingerprint = state.secrets.fingerprint(&body.key);
@@ -260,7 +268,8 @@ pub async fn put_api_key(
     drop(body);
 
     let record = state
-        .users
+        .stores
+        .user
         .put_api_key(&principal.user_id, &provider, &ciphertext, &fingerprint)
         .await?;
     Ok(Json(api_key_json(&record)))
@@ -274,7 +283,8 @@ pub async fn delete_api_key(
 ) -> Result<StatusCode, ApiError> {
     let provider = normalize_provider(&provider)?;
     if state
-        .users
+        .stores
+        .user
         .delete_api_key(&principal.user_id, &provider)
         .await?
     {
@@ -301,7 +311,8 @@ pub async fn get_trading_permission(
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
     let permission = state
-        .users
+        .stores
+        .user
         .get_trading_permission(&principal.user_id)
         .await?;
     Ok(Json(trading_permission_json(&permission)))
@@ -315,9 +326,10 @@ pub async fn put_trading_permission(
 ) -> Result<Json<Value>, ApiError> {
     let level = TradingLevel::parse(body.level.trim())
         .ok_or_else(|| ApiError::BadRequest("level 必须是 none、read 或 trade".to_owned()))?;
-    state.users.get_or_create(&principal.user_id).await?;
+    state.stores.user.get_or_create(&principal.user_id).await?;
     let permission = state
-        .users
+        .stores
+        .user
         .put_trading_permission(&principal.user_id, level)
         .await?;
     Ok(Json(trading_permission_json(&permission)))

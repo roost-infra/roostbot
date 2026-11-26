@@ -25,4 +25,4 @@ pub use demo_model::EchoModel;
 pub use error::ApiError;
 pub use router::router;
 pub use secrets::{SecretBox, SecretError, V1SecretBox};
-pub use state::AppState;
+pub use state::{AppState, AppStateBuilder, Stores};

@@ -286,6 +286,7 @@ async fn tools_returns_cached_list() {
     );
 
     state
+        .stores
         .mcp
         .set_tools(
             workspace_id(WORKSPACE),
@@ -367,7 +368,7 @@ async fn vault_secret_never_returned_in_plaintext() {
     assert!(list.contains("sha256:"));
 
     // Debug 也不许带明文：存储（含内部行）与响应视图都检查一遍。
-    let store_debug = format!("{:?}", state.mcp);
+    let store_debug = format!("{:?}", state.stores.mcp);
     assert!(
         !store_debug.contains(SECRET_VALUE),
         "存储 Debug 不能含明文: {store_debug}"

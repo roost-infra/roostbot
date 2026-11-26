@@ -113,7 +113,8 @@ async fn wait_for_finished_turns(state: &AppState, thread_id: ThreadId, expected
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let finished = state
-            .store
+            .stores
+            .thread
             .load(thread_id)
             .await
             .map(|stored| {
@@ -607,7 +608,8 @@ async fn second_post_on_busy_thread_is_409_with_object_detail() {
     // 先把线程占住（模拟一个正在跑的回合）。
     let thread_id = THREAD.parse::<roostbot_core::ThreadId>().unwrap();
     state
-        .store
+        .stores
+        .thread
         .create(
             roostbot_protocol::Thread {
                 id: thread_id,
@@ -622,7 +624,8 @@ async fn second_post_on_busy_thread_is_409_with_object_detail() {
         .await
         .unwrap();
     state
-        .store
+        .stores
+        .thread
         .begin_run(thread_id, roostbot_core::RunId::now())
         .await
         .unwrap();

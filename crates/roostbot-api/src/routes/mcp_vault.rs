@@ -136,7 +136,7 @@ pub async fn list_secrets(
     Query(query): Query<VaultQuery>,
 ) -> Result<Json<Vec<McpVaultSecret>>, ApiError> {
     let workspace_id = workspace_from(&query)?;
-    let secrets = state.mcp.list_secrets(workspace_id).await?;
+    let secrets = state.stores.mcp.list_secrets(workspace_id).await?;
     Ok(Json(secrets))
 }
 
@@ -163,6 +163,7 @@ pub async fn create_secret(
         .map_err(|err| crate::error::ApiError::Internal(format!("secret 封装失败: {err}")))?;
     let fingerprint = state.secrets.fingerprint(value);
     let secret = state
+        .stores
         .mcp
         .create_secret(workspace_id, &name, ciphertext, fingerprint)
         .await?;
@@ -195,6 +196,7 @@ pub async fn update_secret(
         .map_err(|err| crate::error::ApiError::Internal(format!("secret 封装失败: {err}")))?;
     let fingerprint = state.secrets.fingerprint(value);
     let secret = state
+        .stores
         .mcp
         .update_secret(workspace_id, &name, ciphertext, fingerprint)
         .await?;
@@ -209,7 +211,7 @@ pub async fn delete_secret(
     Query(query): Query<VaultQuery>,
 ) -> Result<StatusCode, ApiError> {
     let workspace_id = workspace_from(&query)?;
-    state.mcp.delete_secret(workspace_id, &name).await?;
+    state.stores.mcp.delete_secret(workspace_id, &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

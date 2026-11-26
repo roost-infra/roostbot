@@ -31,7 +31,7 @@ pub async fn list_models(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Json<serde_json::Value> {
-    let plan_tier = plan_tier(state.users.as_ref(), &principal).await;
+    let plan_tier = plan_tier(state.stores.user.as_ref(), &principal).await;
     let mut models = state.catalog.list_for_tier(plan_tier);
     // 构造失败过的模型：下一次列表可见地标成不可用。
     for model in &mut models {

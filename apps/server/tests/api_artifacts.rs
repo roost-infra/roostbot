@@ -48,9 +48,10 @@ impl Harness {
     fn new() -> Self {
         let source = Arc::new(FakeSource::new());
         let blobs = Arc::new(FakeBlobs::new());
-        let state = AppState::new(test_settings(), None)
+        let state = AppState::builder(test_settings(), None)
             .with_artifact_source(source.clone())
-            .with_artifact_blobs(blobs.clone());
+            .with_artifact_blobs(blobs.clone())
+            .build();
         let app = roostbot_api::router(state.clone());
         Self {
             app,
@@ -64,7 +65,8 @@ impl Harness {
     async fn seed(&self, path: &str) -> Uuid {
         let id = Uuid::now_v7();
         self.state
-            .artifacts
+            .stores
+            .artifact
             .create(NewArtifact {
                 id,
                 workspace_id: self.workspace_id,
@@ -260,7 +262,8 @@ async fn unshare_then_publish_generates_new_code() {
 
     let stored = harness
         .state
-        .artifacts
+        .stores
+        .artifact
         .get(artifact_id)
         .await
         .expect("制品存在");

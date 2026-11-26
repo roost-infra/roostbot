@@ -341,7 +341,7 @@ async fn ensure_secret_refs(
     if env_refs.is_empty() && header_refs.is_empty() {
         return Ok(());
     }
-    let secrets = state.mcp.list_secrets(workspace_id).await?;
+    let secrets = state.stores.mcp.list_secrets(workspace_id).await?;
     let existing: HashSet<&str> = secrets.iter().map(|secret| secret.name.as_str()).collect();
     for name in env_refs.iter().chain(header_refs) {
         if !existing.contains(name.as_str()) {
@@ -382,7 +382,7 @@ pub async fn create_server(
         .map_err(ConfigError::into_api_error)?;
     ensure_secret_refs(&state, workspace_id, &draft.env_refs, &draft.header_refs).await?;
 
-    let server = state.mcp.create_server(workspace_id, draft).await?;
+    let server = state.stores.mcp.create_server(workspace_id, draft).await?;
     let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers/{name}");
     Ok(created_response(&location, Json(ServerView::of(&server))))
 }
@@ -394,7 +394,7 @@ pub async fn list_workspace_servers(
     AxumPath(workspace_id): AxumPath<String>,
 ) -> Result<Json<Vec<ServerView>>, ApiError> {
     let workspace_id = parse_workspace(&workspace_id)?;
-    let servers = state.mcp.list_servers(workspace_id).await?;
+    let servers = state.stores.mcp.list_servers(workspace_id).await?;
     Ok(Json(servers.iter().map(ServerView::of).collect()))
 }
 
@@ -419,7 +419,7 @@ pub async fn update_server(
         })));
     }
     // 先确认资源存在（404 优先），再校验配置与引用。
-    let before = state.mcp.get_server(workspace_id, &name).await?;
+    let before = state.stores.mcp.get_server(workspace_id, &name).await?;
     let draft = body
         .into_draft(name.clone())
         .map_err(ConfigError::into_api_error)?;
@@ -435,7 +435,11 @@ pub async fn update_server(
         );
     }
 
-    let server = state.mcp.update_server(workspace_id, &name, draft).await?;
+    let server = state
+        .stores
+        .mcp
+        .update_server(workspace_id, &name, draft)
+        .await?;
     Ok(Json(ServerView::of(&server)))
 }
 
@@ -446,7 +450,7 @@ pub async fn delete_server(
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let workspace_id = parse_workspace(&workspace_id)?;
-    state.mcp.delete_server(workspace_id, &name).await?;
+    state.stores.mcp.delete_server(workspace_id, &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -464,7 +468,11 @@ pub async fn set_server_enabled(
             "message": "enabled 必须是布尔值",
         })));
     };
-    let server = state.mcp.set_enabled(workspace_id, &name, enabled).await?;
+    let server = state
+        .stores
+        .mcp
+        .set_enabled(workspace_id, &name, enabled)
+        .await?;
     Ok(Json(ServerView::of(&server)))
 }
 
@@ -509,7 +517,7 @@ pub async fn import_servers(
     }
 
     // 引用校验一次取全量 secret，避免 N 次查询。
-    let secrets = state.mcp.list_secrets(workspace_id).await?;
+    let secrets = state.stores.mcp.list_secrets(workspace_id).await?;
     let existing: HashSet<&str> = secrets.iter().map(|secret| secret.name.as_str()).collect();
     for (index, draft) in drafts.iter().enumerate() {
         if let Some(missing) = draft
@@ -525,7 +533,11 @@ pub async fn import_servers(
         }
     }
 
-    let created = state.mcp.create_servers(workspace_id, drafts).await?;
+    let created = state
+        .stores
+        .mcp
+        .create_servers(workspace_id, drafts)
+        .await?;
     let views: Vec<ServerView> = created.iter().map(ServerView::of).collect();
     let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers");
     Ok(created_response(&location, Json(views)))
@@ -554,7 +566,7 @@ pub async fn server_tools(
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
 ) -> Result<Json<ToolsView>, ApiError> {
     let workspace_id = parse_workspace(&workspace_id)?;
-    let server = state.mcp.get_server(workspace_id, &name).await?;
+    let server = state.stores.mcp.get_server(workspace_id, &name).await?;
     Ok(Json(ToolsView {
         tools: server.tools,
         synced_at: server.tools_synced_at,
@@ -566,7 +578,11 @@ pub async fn list_all_servers(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Vec<ServerSummaryView>>, ApiError> {
-    let servers = state.mcp.list_servers_for_user(&principal.user_id).await?;
+    let servers = state
+        .stores
+        .mcp
+        .list_servers_for_user(&principal.user_id)
+        .await?;
     Ok(Json(servers.iter().map(ServerSummaryView::of).collect()))
 }
 

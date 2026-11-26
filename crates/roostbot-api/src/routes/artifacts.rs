@@ -212,7 +212,7 @@ fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, ApiError> {
 }
 
 async fn load_artifact(state: &AppState, artifact_id: Uuid) -> Result<Artifact, ApiError> {
-    Ok(state.artifacts.get(artifact_id).await?)
+    Ok(state.stores.artifact.get(artifact_id).await?)
 }
 
 async fn view(
@@ -220,9 +220,14 @@ async fn view(
     principal: &Principal,
     artifact: Artifact,
 ) -> Result<ArtifactView, ApiError> {
-    let open_comments = state.artifacts.open_comment_count(artifact.id).await?;
+    let open_comments = state
+        .stores
+        .artifact
+        .open_comment_count(artifact.id)
+        .await?;
     let unread = state
-        .artifacts
+        .stores
+        .artifact
         .unread_count(artifact.id, &principal.user_id)
         .await?;
     Ok(ArtifactView::of(&artifact, open_comments, unread))
@@ -299,7 +304,7 @@ pub async fn patch_artifact(
         label: body.label,
         keep_updated: body.keep_updated,
     };
-    let artifact = state.artifacts.update(artifact_id, patch).await?;
+    let artifact = state.stores.artifact.update(artifact_id, patch).await?;
     Ok(Json(view(&state, &principal, artifact).await?))
 }
 
@@ -310,7 +315,7 @@ pub async fn list_versions(
 ) -> Result<Json<Vec<VersionView>>, ApiError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
-    let versions = state.artifacts.versions(artifact_id).await?;
+    let versions = state.stores.artifact.versions(artifact_id).await?;
     Ok(Json(versions.iter().map(VersionView::of).collect()))
 }
 
@@ -331,7 +336,8 @@ pub async fn put_binding(
         .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))?;
     load_artifact(&state, artifact_id).await?;
     let artifact = state
-        .artifacts
+        .stores
+        .artifact
         .set_binding(artifact_id, Some(thread_id))
         .await?;
     Ok(Json(view(&state, &principal, artifact).await?))
@@ -344,7 +350,7 @@ pub async fn delete_binding(
 ) -> Result<Json<ArtifactView>, ApiError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
-    let artifact = state.artifacts.set_binding(artifact_id, None).await?;
+    let artifact = state.stores.artifact.set_binding(artifact_id, None).await?;
     Ok(Json(view(&state, &principal, artifact).await?))
 }
 
@@ -366,7 +372,7 @@ pub async fn publish(
     .map_err(|err| snapshot_error(err, &artifact.path))?;
 
     // 内容没变：不出新版本。已分享则原样返回；未分享则补一个新码（撤销后重新发布）。
-    if let Some(latest) = state.artifacts.latest_version(artifact_id).await?
+    if let Some(latest) = state.stores.artifact.latest_version(artifact_id).await?
         && latest.sha256 == snapshot.sha256
         && latest.entry_path == snapshot.entry_path
     {
@@ -374,7 +380,8 @@ pub async fn publish(
             artifact
         } else {
             state
-                .artifacts
+                .stores
+                .artifact
                 .set_share(artifact_id, Some(generate_share_code()))
                 .await?
         };
@@ -403,7 +410,8 @@ pub async fn publish(
         published_at: String::new(),
     };
     let artifact = state
-        .artifacts
+        .stores
+        .artifact
         .append_version(version, generate_share_code())
         .await?;
     Ok(Json(view(&state, &principal, artifact).await?))
@@ -416,7 +424,7 @@ pub async fn unshare(
 ) -> Result<Json<ArtifactView>, ApiError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
-    let artifact = state.artifacts.set_share(artifact_id, None).await?;
+    let artifact = state.stores.artifact.set_share(artifact_id, None).await?;
     Ok(Json(view(&state, &principal, artifact).await?))
 }
 
@@ -444,7 +452,7 @@ pub async fn list_comments(
 ) -> Result<Json<Vec<CommentView>>, ApiError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
-    let comments = state.artifacts.comments(artifact_id).await?;
+    let comments = state.stores.artifact.comments(artifact_id).await?;
     Ok(Json(comments.iter().map(CommentView::of).collect()))
 }
 
@@ -467,7 +475,8 @@ pub async fn create_comment(
     }
 
     let comment = state
-        .artifacts
+        .stores
+        .artifact
         .add_comment(
             artifact_id,
             Uuid::now_v7(),
@@ -498,7 +507,8 @@ pub async fn update_comment(
     let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
     let text = comment_text(body.body.as_deref())?;
     let updated = state
-        .artifacts
+        .stores
+        .artifact
         .update_comment(comment.artifact_id, comment_id, &text)
         .await?
         .ok_or_else(|| ApiError::NotFound("评论不存在".to_owned()))?;
@@ -514,7 +524,8 @@ pub async fn delete_comment(
     let comment_id = parse_uuid(&raw_comment, "comment_id")?;
     let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
     let deleted = state
-        .artifacts
+        .stores
+        .artifact
         .delete_comment(comment.artifact_id, comment_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("评论不存在".to_owned()))?;
@@ -530,7 +541,8 @@ pub async fn mark_comments_read(
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     state
-        .artifacts
+        .stores
+        .artifact
         .mark_read(artifact_id, &principal.user_id)
         .await?;
     Ok(Json(json!({ "unread": 0 })))
@@ -544,7 +556,8 @@ async fn owned_open_comment(
 ) -> Result<ArtifactComment, ApiError> {
     load_artifact(state, artifact_id).await?;
     let comment = state
-        .artifacts
+        .stores
+        .artifact
         .comment(artifact_id, comment_id)
         .await?
         .filter(|comment| comment.deleted_at.is_none())
