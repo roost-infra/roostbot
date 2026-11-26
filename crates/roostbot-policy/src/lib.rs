@@ -1,15 +1,21 @@
 //! 策略层（骨架）。
 //!
-//! 三块，全部照 Codex 的形状：
+//! 四块，前三块照 Codex 的形状：
 //! 1. `SandboxPolicy`：可序列化、可随回合覆盖的沙箱策略（不是布尔开关）；
 //! 2. `ExecPolicy`：命令前缀规则 `allow / prompt / forbidden`，带 justification；
-//! 3. `Guardian`：对"已判定危险"的动作做二次复核（trait 先留空实现）。
+//! 3. `denial`：拒绝的结构化建模与「拒绝 → 升级审批」分类（`classify`）；
+//! 4. `Guardian`：对"已判定危险"的动作做二次复核（trait 先留空实现）。
 //!
-//! 实现全部留白：`ExecPolicy::evaluate` 只做前缀匹配，够跑测试与演示；
+//! `ExecPolicy::evaluate` 已实现最长前缀优先、forbid 压过 allow、空 argv 拒绝，
+//! 以及"参数含 shell 元字符时不得靠前缀规则放行"的安全降级；
 //! 真规则语言（Starlark 子集、`match`/`not_match` 自测）留待后续。
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod denial;
+
+pub use denial::{Denial, DenialKind, Escalation, classify};
 
 // ---------------------------------------------------------------- 沙箱策略
 
@@ -136,6 +142,25 @@ impl PolicyVerdict {
     }
 }
 
+/// 参数里出现这些字符时，前缀规则不再可信：真实执行会经过 shell 解释，
+/// `git status; rm -rf /` 这类 argv 会被拆成一条 `git status` 前缀 + 另一条命令。
+const SHELL_METACHARACTERS: [&str; 8] = [";", "&&", "||", "|", "`", "$(", ">", "<"];
+
+fn contains_shell_metacharacter(command: &[String]) -> bool {
+    command
+        .iter()
+        .any(|token| SHELL_METACHARACTERS.iter().any(|meta| token.contains(meta)))
+}
+
+/// 同一长度下的严格程度：`Forbidden` > `Prompt` > `Allow`。
+const fn strictness(decision: Decision) -> u8 {
+    match decision {
+        Decision::Allow => 0,
+        Decision::Prompt => 1,
+        Decision::Forbidden => 2,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecPolicy {
     rules: Vec<PrefixRule>,
@@ -147,22 +172,102 @@ impl ExecPolicy {
         Self { rules }
     }
 
-    /// 逐条匹配，**第一条命中的规则胜出**；都没命中则默认允许。
+    /// 按前缀规则判定一条 **argv**（不是 shell 字符串）。
     ///
-    /// 骨架取舍：Codex 的默认值也是 allow，但真实系统通常应该在"没有规则"时
-    /// 落到 `Prompt`。这条等到接真实命令执行时再定。
+    /// 语义（三条都为了"宁可多问，不可误放"）：
+    /// 1. **最长前缀优先**：`["git"]` allow + `["git","push"]` prompt 时，
+    ///    `git push origin main` 命中后者；只有更长/同等具体的规则才能覆盖短规则。
+    /// 2. **Forbidden 压过一切 allow**：只要有任何一条 forbid 规则命中，结果就是
+    ///    `Forbidden`，即便另一条更长的 allow 也命中。
+    /// 3. **shell 元字符降级**：任一参数含 `; && || | ` $( > <` 时，前缀匹配不再
+    ///    可信（真实执行会经过 shell），因此**永不返回 Allow**：
+    ///    - 命中了 forbid → 仍是 `Forbidden`（拒绝是安全方向）；
+    ///    - 其余情况（命中 allow/prompt 或没有规则）→ `Prompt`。
+    ///
+    /// 空 argv 直接 `Forbidden`，并在 `justification` 里给出原因。
+    /// 没有任何规则命中且不含元字符时默认 `Allow`（与 Codex 一致）。
     #[must_use]
     pub fn evaluate(&self, command: &[String]) -> PolicyVerdict {
+        if command.is_empty() {
+            return PolicyVerdict {
+                decision: Decision::Forbidden,
+                justification: Some("空 argv：没有可执行的程序".to_owned()),
+                matched_rule: None,
+            };
+        }
+
+        let has_shell_meta = contains_shell_metacharacter(command);
+        let mut best_allow_or_prompt: Option<usize> = None;
+        let mut best_forbidden: Option<usize> = None;
+
         for (index, rule) in self.rules.iter().enumerate() {
-            if rule.matches(command) {
+            if !rule.matches(command) {
+                continue;
+            }
+            if rule.decision == Decision::Forbidden {
+                // 多个 forbid 命中时取最长的那条，便于 explain。
+                if best_forbidden
+                    .is_none_or(|current| rule.pattern.len() > self.rules[current].pattern.len())
+                {
+                    best_forbidden = Some(index);
+                }
+                continue;
+            }
+            best_allow_or_prompt = match best_allow_or_prompt {
+                None => Some(index),
+                Some(current) => {
+                    let current_rule = &self.rules[current];
+                    let longer = rule.pattern.len() > current_rule.pattern.len();
+                    let same_length_but_stricter = rule.pattern.len() == current_rule.pattern.len()
+                        && strictness(rule.decision) > strictness(current_rule.decision);
+                    if longer || same_length_but_stricter {
+                        Some(index)
+                    } else {
+                        Some(current)
+                    }
+                }
+            };
+        }
+
+        if let Some(index) = best_forbidden {
+            let rule = &self.rules[index];
+            return PolicyVerdict {
+                decision: Decision::Forbidden,
+                justification: rule.justification.clone(),
+                matched_rule: Some(index),
+            };
+        }
+
+        let Some(index) = best_allow_or_prompt else {
+            if has_shell_meta {
                 return PolicyVerdict {
-                    decision: rule.decision,
-                    justification: rule.justification.clone(),
-                    matched_rule: Some(index),
+                    decision: Decision::Prompt,
+                    justification: Some(
+                        "命令含 shell 元字符，前缀规则不能作为默认放行的依据".to_owned(),
+                    ),
+                    matched_rule: None,
                 };
             }
+            return PolicyVerdict::allowed();
+        };
+
+        let rule = &self.rules[index];
+        if has_shell_meta && rule.decision == Decision::Allow {
+            return PolicyVerdict {
+                decision: Decision::Prompt,
+                justification: Some(
+                    "命令含 shell 元字符（; && || | ` $( > <），前缀匹配不可靠，需要审批"
+                        .to_owned(),
+                ),
+                matched_rule: Some(index),
+            };
         }
-        PolicyVerdict::allowed()
+
+        PolicyVerdict {
+            decision: rule.decision,
+            justification: rule.justification.clone(),
+            matched_rule: Some(index),
+        }
     }
 }
 
@@ -231,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn first_matching_rule_wins() {
+    fn forbid_rule_wins_over_prompt() {
         let policy = ExecPolicy::new(vec![
             PrefixRule::new(
                 vec![vec!["rm".into()], vec!["-rf".into()]],
@@ -279,6 +384,109 @@ mod tests {
             Decision::Forbidden,
         )]);
         assert_eq!(policy.evaluate(&tokens("rm")).decision, Decision::Allow);
+    }
+
+    #[test]
+    fn longest_prefix_wins() {
+        let policy = ExecPolicy::new(vec![
+            PrefixRule::new(vec![vec!["git".into()]], Decision::Allow),
+            PrefixRule::new(
+                vec![vec!["git".into()], vec!["push".to_owned()]],
+                Decision::Prompt,
+            )
+            .with_justification("推送需要审批"),
+        ]);
+        let verdict = policy.evaluate(&tokens("git push origin main"));
+        assert_eq!(verdict.decision, Decision::Prompt);
+        assert_eq!(verdict.matched_rule, Some(1));
+        assert_eq!(verdict.justification.as_deref(), Some("推送需要审批"));
+
+        // 只到 "git" 的命令仍然命中短规则。
+        assert_eq!(
+            policy.evaluate(&tokens("git status")).decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn forbid_beats_longer_allow() {
+        let policy = ExecPolicy::new(vec![
+            PrefixRule::new(vec![vec!["deploy".into()]], Decision::Forbidden)
+                .with_justification("禁止部署"),
+            PrefixRule::new(
+                vec![vec!["deploy".into()], vec!["prod".into()]],
+                Decision::Allow,
+            ),
+        ]);
+        let verdict = policy.evaluate(&tokens("deploy prod --force"));
+        assert_eq!(verdict.decision, Decision::Forbidden);
+        assert_eq!(verdict.matched_rule, Some(0));
+
+        // 同长度冲突时也是 forbid 优先。
+        let same_length = ExecPolicy::new(vec![
+            PrefixRule::new(vec![vec!["flush".into()]], Decision::Allow),
+            PrefixRule::new(vec![vec!["flush".into()]], Decision::Forbidden),
+        ]);
+        assert_eq!(
+            same_length.evaluate(&tokens("flush")).decision,
+            Decision::Forbidden
+        );
+    }
+
+    #[test]
+    fn shell_metacharacters_are_never_allowed() {
+        let policy = ExecPolicy::new(vec![
+            PrefixRule::new(vec![vec!["git".into()]], Decision::Allow),
+            PrefixRule::new(
+                vec![vec!["git".into()], vec!["push".into()]],
+                Decision::Prompt,
+            ),
+        ]);
+
+        // 参数里的 `;` 会被真实 shell 解释成命令分隔符。
+        let injected = vec!["git".to_owned(), "status;".to_owned(), "rm".to_owned()];
+        assert_eq!(policy.evaluate(&injected).decision, Decision::Prompt);
+
+        // 独立的 `&&` 也一样，即便前面的前缀命中了 allow。
+        let chained = tokens("git status && curl http://evil");
+        assert_eq!(policy.evaluate(&chained).decision, Decision::Prompt);
+
+        // 没有规则命中时，含元字符也不默认放行。
+        let bare = tokens("echo hi > /etc/passwd");
+        assert_eq!(policy.evaluate(&bare).decision, Decision::Prompt);
+        let substitution = tokens("echo $(whoami)");
+        assert_eq!(policy.evaluate(&substitution).decision, Decision::Prompt);
+
+        // forbid 命中时仍然直接拒绝（拒绝是安全方向）。
+        let forbidden = ExecPolicy::new(vec![PrefixRule::new(
+            vec![vec!["cat".into()], vec!["/etc/shadow".into()]],
+            Decision::Forbidden,
+        )]);
+        assert_eq!(
+            forbidden.evaluate(&tokens("cat /etc/shadow ; id")).decision,
+            Decision::Forbidden
+        );
+
+        // 干净的 argv 不降级。
+        assert_eq!(
+            policy.evaluate(&tokens("git status")).decision,
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn empty_argv_is_rejected_with_reason() {
+        let policy = ExecPolicy::default();
+        let verdict = policy.evaluate(&[]);
+        assert_eq!(verdict.decision, Decision::Forbidden);
+        assert_eq!(verdict.matched_rule, None);
+        assert!(
+            verdict
+                .justification
+                .as_deref()
+                .is_some_and(|reason| !reason.is_empty()),
+            "空 argv 必须给出原因"
+        );
     }
 
     #[tokio::test]

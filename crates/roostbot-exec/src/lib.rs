@@ -31,6 +31,12 @@ pub struct ExecResult {
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u64,
+    /// 若本次执行被沙箱/策略拒绝，这里给出结构化原因；正常结束为 `None`。
+    ///
+    /// 「执行了但被拒绝」不是 `ExecError`：命令确实跑起来了，只是动作被拦下，
+    /// 上层应据此走 `roostbot_policy::classify` 的升级审批路径。
+    #[serde(default)]
+    pub denial: Option<roostbot_policy::Denial>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +48,8 @@ pub struct FileInfo {
 
 #[derive(Debug, Error)]
 pub enum ExecError {
+    /// **预检**拒绝：命令连尝试执行都没有发生（例如 cwd 在只读策略之外）。
+    /// 执行后才发现被沙箱拒绝，属于 [`ExecResult::denial`]，不是错误。
     #[error("被策略拒绝: {0}")]
     Denied(String),
     #[error("执行后端不可用: {0}")]
@@ -157,5 +165,44 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ExecError::Denied(_)));
+    }
+
+    #[test]
+    fn result_can_carry_a_sandbox_denial_and_serializes() {
+        let result = ExecResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "Operation not permitted".to_owned(),
+            duration_ms: 7,
+            denial: Some(
+                roostbot_policy::Denial::new(
+                    roostbot_policy::DenialKind::SandboxWriteDenied,
+                    "/etc/passwd",
+                )
+                .with_argv(vec!["tee".to_owned(), "/etc/passwd".to_owned()]),
+            ),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("\"sandbox_write_denied\""), "json = {json}");
+        assert!(json.contains("\"denial\""), "json = {json}");
+        let parsed: ExecResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, result);
+
+        // 正常结束：denial 为 None，旧报文反序列化也仍然成立。
+        let ok = ExecResult {
+            exit_code: 0,
+            stdout: "ok".to_owned(),
+            stderr: String::new(),
+            duration_ms: 1,
+            denial: None,
+        };
+        let json = serde_json::to_string(&ok).unwrap();
+        assert!(json.contains("\"denial\":null"), "json = {json}");
+        assert_eq!(serde_json::from_str::<ExecResult>(&json).unwrap(), ok);
+
+        let legacy: ExecResult =
+            serde_json::from_str(r#"{"exit_code":0,"stdout":"","stderr":"","duration_ms":3}"#)
+                .unwrap();
+        assert_eq!(legacy.denial, None);
     }
 }
