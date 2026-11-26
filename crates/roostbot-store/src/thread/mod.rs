@@ -24,6 +24,44 @@ use uuid::Uuid;
 
 use crate::{StoreError, StoredThread};
 
+/// 线程列表游标：上一页最后一条的 `(updated_at, id)`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCursor {
+    pub updated_at: String,
+    pub id: ThreadId,
+}
+
+/// 列表行：线程本身 + 生命周期列（协议 `Thread` 不带归档/删除状态）。
+#[derive(Debug, Clone)]
+pub struct ThreadSummary {
+    pub thread: Thread,
+    pub archived: bool,
+}
+
+/// 软删的三种结果。调用方据此决定 204 / 409 / 404。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    /// 仍有 running 的回合。
+    Busy,
+    /// 不存在或已删。
+    NotFound,
+}
+
+/// `turn → run` 反查结果（interrupt / status 用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnRun {
+    pub run_id: RunId,
+    pub status: TurnStatus,
+}
+
+/// 线程统计（`GET /threads/{id}/status` 用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadStats {
+    pub item_count: u64,
+    pub last_activity_at: Option<String>,
+}
+
 /// 新产生的事实（写入用）。
 ///
 /// `ItemUpserted` 带 `run_id`：`items.run_id` 有外键，而协议里的 `Item` 不携带
@@ -99,6 +137,49 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
         bot_id: Uuid,
         force: bool,
     ) -> Result<bool, StoreError>;
+
+    /// 行存在且已软删（`deleted_at` 非空）。
+    ///
+    /// `load` 对「不存在」与「已删」都返回 `NotFound`；起回合时需要把已删的线程
+    /// 与首次创建区分开，否则会复活一个已删除的线程。
+    async fn deleted(&self, thread_id: ThreadId) -> Result<bool, StoreError>;
+
+    /// 某用户的线程分页列表（已删不出现；`archived` 选择归档/未归档）。
+    ///
+    /// `limit` 由调用方夹到 1..=200；`cursor` 是上一页最后一条的
+    /// `(updated_at, id)`，按 `updated_at desc, id desc` 排序。
+    async fn list_page(
+        &self,
+        user_id: &str,
+        limit: usize,
+        cursor: Option<ThreadCursor>,
+        archived: bool,
+    ) -> Result<Vec<ThreadSummary>, StoreError>;
+
+    /// 改标题 / 归档。`title` 三态：`None` 不改、`Some(None)` 清空、`Some(Some)` 写入。
+    async fn update_thread(
+        &self,
+        thread_id: ThreadId,
+        title: Option<Option<String>>,
+        archived: Option<bool>,
+    ) -> Result<ThreadSummary, StoreError>;
+
+    /// 软删；有 running 回合时返回 [`DeleteOutcome::Busy`]。
+    async fn soft_delete(&self, thread_id: ThreadId) -> Result<DeleteOutcome, StoreError>;
+
+    /// 按 `(thread_id, turn_id)` 反查 run。
+    async fn run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        turn_id: roostbot_core::TurnId,
+    ) -> Result<Option<TurnRun>, StoreError>;
+
+    /// 该线程当前 running 的 run（没有则 `None`）。
+    async fn running_run(&self, thread_id: ThreadId) -> Result<Option<RunId>, StoreError>;
+
+    /// item 数与最后活动时间。`last_activity_at` 用线程的 `updated_at`
+    /// （两种存储都会在 item 写入时刷新它）。
+    async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError>;
 }
 /// 一个 turn 的视图。
 #[derive(Debug, Clone, PartialEq)]

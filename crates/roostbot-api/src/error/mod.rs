@@ -328,6 +328,15 @@ impl From<crate::admission::AtCapacity> for ApiError {
     }
 }
 
+impl From<roostbot_store::ThreadMetaStoreError> for ApiError {
+    fn from(err: roostbot_store::ThreadMetaStoreError) -> Self {
+        // 目前只有「存储不可用」一种；字段校验（rating / UUID）在 handler 里
+        // 先做成 400，不会落到这里。
+        tracing::error!(error = %err, "线程元数据存储不可用");
+        Self::service_unavailable_with(json!({ "code": "thread_meta_unavailable" }))
+    }
+}
+
 impl From<roostbot_store::StoreError> for ApiError {
     fn from(err: roostbot_store::StoreError) -> Self {
         use roostbot_store::StoreError;

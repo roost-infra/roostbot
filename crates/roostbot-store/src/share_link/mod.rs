@@ -81,6 +81,11 @@ pub trait ShareLinkStore: Send + Sync + std::fmt::Debug {
     /// 由 API 层用 [`ShareLink::is_active`] 判定。
     async fn get(&self, code: &str) -> Result<Option<ShareLink>, StoreError>;
 
+    /// 某线程的链接（迁移 0019 的 `share_links_one_per_thread` 保证最多一条）。
+    ///
+    /// 含已撤销：重新分享要复用同一个 code，所以不能按 `revoked_at` 过滤。
+    async fn get_by_thread(&self, thread_id: Uuid) -> Result<Option<ShareLink>, StoreError>;
+
     /// 某工作区的链接（含已撤销，前端要展示"已撤销"状态）。
     async fn list(&self, workspace_id: Uuid, limit: usize) -> Result<Vec<ShareLink>, StoreError>;
 

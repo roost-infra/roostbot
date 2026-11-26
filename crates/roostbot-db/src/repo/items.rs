@@ -101,6 +101,15 @@ impl ItemRepo {
         Ok(())
     }
 
+    /// 线程的 item 总数（`GET /threads/{id}/status` 用，不走全量加载）。
+    pub async fn count_by_thread(pool: &PgPool, thread_id: ThreadId) -> Result<i64, sqlx::Error> {
+        let (count,): (i64,) = sqlx::query_as("select count(*) from items where thread_id = $1")
+            .bind(thread_id.as_uuid())
+            .fetch_one(pool)
+            .await?;
+        Ok(count)
+    }
+
     /// 按 seq 升序取线程历史。`after` 是游标（只取 seq 更大的）。
     pub async fn list_by_thread(
         pool: &PgPool,

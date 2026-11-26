@@ -195,6 +195,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     } = start;
     // AppState 是句柄（内部全是 Arc）：克隆一份给后台任务，避免整段 spawn 借用 &AppState。
     let state = state.clone();
+    // **取消登记**：这是 HTTP 的 `POST …/interrupt` 与后台引擎之间的握手点。
+    // 登记发生在返回 202 之前（spawn_run 返回后 handler 才回响应），所以客户端
+    // 拿到响应时 interrupt 一定能打到这面 flag；回合结束无论成败都会移除。
+    let cancellation = state.cancels.register(thread_id, run_id, turn_id);
     state.runs.create(thread_id, run_id);
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
@@ -286,6 +290,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, 4);
+        // 取消接线：这是「点了停止没反应」的根因——之前这里没有把 flag 交给引擎。
+        engine = engine.with_cancellation(cancellation);
         if let Some(timeout) = engine_tool_timeout {
             engine = engine.with_tool_timeout(timeout);
         }
@@ -348,6 +354,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Ok(outcome) => tracing::info!(%run_id, ?outcome, "回合结束"),
             Err(err) => tracing::warn!(%run_id, error = %err, "回合失败"),
         }
+
+        // 回合已到终态：取消登记可以摘掉（interrupt 之后再来会查存储回 200 finished）。
+        state.cancels.remove(run_id);
 
         // 归还准入槽位，并给在途订阅者一点时间收完尾巴。
         admission.release_turn(run_id);

@@ -11,12 +11,21 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use roostbot_core::{RunId, ThreadId};
+use chrono::{SecondsFormat, Utc};
+use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::{Item, Thread, Turn};
 use uuid::Uuid;
 
-use super::{ThreadEvent, ThreadStore};
+use super::{
+    DeleteOutcome, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
+};
 use crate::{StoreError, StoredThread};
+
+/// 与 PG 的 `now()` 对齐：固定长度 RFC 3339（UTC、微秒），
+/// 内存实现的 `(updated_at, id)` 游标才能直接按字符串比较。
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
 
 #[derive(Debug, Default)]
 pub struct MemoryThreadStore {
@@ -34,6 +43,12 @@ struct MemoryThread {
     next_seq: u64,
     /// 在跑的 run（同一线程只允许一个）。
     running: Option<RunId>,
+    /// 已归档（对应 PG 的 `archived_at is not null`）。
+    archived: bool,
+    /// 软删时间；非空 = 不可见。
+    deleted_at: Option<String>,
+    /// 最后活动时间（对应 PG 的 `threads.updated_at`）。
+    updated_at: String,
     /// `stamp_bot` 真正写到的次数（测试用：`Once` 的第二次不该再写）。
     stamps: usize,
 }
@@ -67,18 +82,21 @@ impl ThreadStore for MemoryThreadStore {
         if entry.owner.is_none() {
             entry.owner = Some(user_id.to_owned());
         }
+        entry.updated_at = now();
         // 已存在时保留原来的 title（POST 只带 id，不带 title）。
         match entry.thread.as_mut() {
             Some(existing) if thread.title.is_none() => {
                 existing.parent_thread_id = thread.parent_thread_id;
+                existing.updated_at.clone_from(&entry.updated_at);
             }
             _ => {
+                let mut thread = thread;
+                thread.updated_at.clone_from(&entry.updated_at);
                 // 整体替换时保住已有身份：对应 PG 的 `bot_id = coalesce(...)`。
-                let mut incoming = thread;
-                if incoming.bot_id.is_none() {
-                    incoming.bot_id = entry.thread.as_ref().and_then(|existing| existing.bot_id);
+                if thread.bot_id.is_none() {
+                    thread.bot_id = entry.thread.as_ref().and_then(|existing| existing.bot_id);
                 }
-                entry.thread = Some(incoming);
+                entry.thread = Some(thread);
             }
         }
         Ok(())
@@ -88,6 +106,7 @@ impl ThreadStore for MemoryThreadStore {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads
             .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
             .ok_or(StoreError::NotFound(thread_id))?;
         Ok(StoredThread {
             thread: entry.thread.clone(),
@@ -99,6 +118,10 @@ impl ThreadStore for MemoryThreadStore {
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads.entry(thread_id).or_default();
+        entry.updated_at = now();
+        if let Some(thread) = entry.thread.as_mut() {
+            thread.updated_at.clone_from(&entry.updated_at);
+        }
         match event {
             ThreadEvent::TurnStarted(turn) => {
                 if let Some(existing) = entry
@@ -144,6 +167,7 @@ impl ThreadStore for MemoryThreadStore {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         Ok(threads
             .values()
+            .filter(|entry| entry.deleted_at.is_none())
             .filter_map(|entry| entry.thread.clone())
             .take(limit)
             .collect())
@@ -158,6 +182,7 @@ impl ThreadStore for MemoryThreadStore {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         let mut children: Vec<Thread> = threads
             .values()
+            .filter(|entry| entry.deleted_at.is_none())
             .filter(|entry| entry.owner.as_deref() == Some(user_id))
             .filter_map(|entry| entry.thread.clone())
             .filter(|thread| thread.parent_thread_id.is_some())
@@ -177,6 +202,9 @@ impl ThreadStore for MemoryThreadStore {
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads.entry(thread_id).or_default();
+        if entry.deleted_at.is_some() {
+            return Err(StoreError::NotFound(thread_id));
+        }
         if let Some(running) = entry.running {
             return Err(StoreError::Conflict(format!(
                 "线程已有在跑的回合: {running}"
@@ -193,6 +221,7 @@ impl ThreadStore for MemoryThreadStore {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads
             .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
             .ok_or(StoreError::NotFound(thread_id))?;
         if let Some(thread) = entry.thread.as_mut() {
             thread.settings = settings;
@@ -206,6 +235,7 @@ impl ThreadStore for MemoryThreadStore {
             .lock()
             .expect("线程存储锁未被毒化")
             .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
             .and_then(|entry| entry.owner.clone()))
     }
 
@@ -219,6 +249,9 @@ impl ThreadStore for MemoryThreadStore {
         let Some(entry) = threads.get_mut(&thread_id) else {
             return Ok(false);
         };
+        if entry.deleted_at.is_some() {
+            return Ok(false);
+        }
         let mut thread = entry.thread.take().unwrap_or_else(|| Thread {
             id: thread_id,
             workspace_id: roostbot_core::WorkspaceId::default(),
@@ -237,6 +270,143 @@ impl ThreadStore for MemoryThreadStore {
         entry.thread = Some(thread);
         entry.stamps += 1;
         Ok(true)
+    }
+
+    async fn deleted(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
+        Ok(self
+            .threads
+            .lock()
+            .expect("线程存储锁未被毒化")
+            .get(&thread_id)
+            .is_some_and(|entry| entry.deleted_at.is_some()))
+    }
+
+    async fn list_page(
+        &self,
+        user_id: &str,
+        limit: usize,
+        cursor: Option<ThreadCursor>,
+        archived: bool,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let mut rows: Vec<ThreadSummary> = threads
+            .values()
+            .filter(|entry| entry.deleted_at.is_none())
+            .filter(|entry| entry.owner.as_deref() == Some(user_id))
+            .filter(|entry| entry.archived == archived)
+            .filter_map(|entry| {
+                entry.thread.clone().map(|thread| ThreadSummary {
+                    thread,
+                    archived: entry.archived,
+                })
+            })
+            .collect();
+        // `updated_at desc, id desc`，与 PG 的排序键一致。
+        rows.sort_by(|left, right| {
+            right
+                .thread
+                .updated_at
+                .cmp(&left.thread.updated_at)
+                .then_with(|| right.thread.id.to_string().cmp(&left.thread.id.to_string()))
+        });
+        if let Some(cursor) = cursor {
+            rows.retain(|row| {
+                (
+                    row.thread.updated_at.as_str(),
+                    row.thread.id.to_string().as_str(),
+                ) < (cursor.updated_at.as_str(), cursor.id.to_string().as_str())
+            });
+        }
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    async fn update_thread(
+        &self,
+        thread_id: ThreadId,
+        title: Option<Option<String>>,
+        archived: Option<bool>,
+    ) -> Result<ThreadSummary, StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        if let Some(title) = title
+            && let Some(thread) = entry.thread.as_mut()
+        {
+            thread.title = title;
+        }
+        if let Some(archived) = archived {
+            entry.archived = archived;
+        }
+        entry.updated_at = now();
+        if let Some(thread) = entry.thread.as_mut() {
+            thread.updated_at.clone_from(&entry.updated_at);
+        }
+        let thread = entry
+            .thread
+            .clone()
+            .ok_or(StoreError::NotFound(thread_id))?;
+        Ok(ThreadSummary {
+            thread,
+            archived: entry.archived,
+        })
+    }
+
+    async fn soft_delete(&self, thread_id: ThreadId) -> Result<DeleteOutcome, StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let Some(entry) = threads.get_mut(&thread_id) else {
+            return Ok(DeleteOutcome::NotFound);
+        };
+        if entry.deleted_at.is_some() {
+            return Ok(DeleteOutcome::NotFound);
+        }
+        if entry.running.is_some() {
+            return Ok(DeleteOutcome::Busy);
+        }
+        entry.deleted_at = Some(now());
+        Ok(DeleteOutcome::Deleted)
+    }
+
+    async fn run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<TurnRun>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.get(&thread_id).and_then(|entry| {
+            entry
+                .turns
+                .iter()
+                .find(|turn| turn.id == turn_id)
+                .map(|turn| TurnRun {
+                    run_id: turn.run_id,
+                    status: turn.status,
+                })
+        }))
+    }
+
+    async fn running_run(&self, thread_id: ThreadId) -> Result<Option<RunId>, StoreError> {
+        Ok(self
+            .threads
+            .lock()
+            .expect("线程存储锁未被毒化")
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .and_then(|entry| entry.running))
+    }
+
+    async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        Ok(ThreadStats {
+            item_count: u64::try_from(entry.items.len()).unwrap_or(u64::MAX),
+            last_activity_at: Some(entry.updated_at.clone()).filter(|value| !value.is_empty()),
+        })
     }
 }
 

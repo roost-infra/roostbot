@@ -1,6 +1,6 @@
 # 批次 03：线程、回合与审批
 
-> 状态：**已完成** ｜ 契约内路由 32 条：✅ 2 ／ ☐ 19 ／ ⇄ 11 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 32 条：✅ 17 ／ ☐ 4 ／ ⇄ 11 ／ ⊘ 0 ｜
 > 依赖：依赖批次 1 的 `workspaces`（线程挂在 home 工作区）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -21,26 +21,26 @@
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
-| ☐ | `GET` | `/api/v1/threads` | web/src/pages/ChatAgent/utils/api/threads.ts:157 |
-| ☐ | `POST` | `/api/v1/threads` | web/src/pages/ChatAgent/utils/api/threads.ts:68 |
-| ☐ | `DELETE` | `/api/v1/threads/{thread_id}` | web/src/pages/ChatAgent/utils/api/threads.ts:180 |
+| ✅ | `GET` | `/api/v1/threads` | web/src/pages/ChatAgent/utils/api/threads.ts:157 |
+| ✅ | `POST` | `/api/v1/threads` | web/src/pages/ChatAgent/utils/api/threads.ts:68 |
+| ✅ | `DELETE` | `/api/v1/threads/{thread_id}` | web/src/pages/ChatAgent/utils/api/threads.ts:180 |
 | ✅ | `GET` | `/api/v1/threads/{thread_id}` | web/src/pages/ChatAgent/utils/api/threads.ts:79 |
-| ☐ | `PATCH` | `/api/v1/threads/{thread_id}` | web/src/pages/ChatAgent/utils/api/threads.ts:209 |
+| ✅ | `PATCH` | `/api/v1/threads/{thread_id}` | web/src/pages/ChatAgent/utils/api/threads.ts:209 |
 | ⇄ | `POST` | `/api/v1/threads/{thread_id}/cancel` | web/src/pages/ChatAgent/utils/api/messages.ts:242 |
 | ☐ | `GET` | `/api/v1/threads/{thread_id}/commands` | web/src/pages/ChatAgent/utils/api/threads.ts:125 |
 | ☐ | `POST` | `/api/v1/threads/{thread_id}/commands/{command_id}/stop` | web/src/pages/ChatAgent/utils/api/threads.ts:133 |
-| ☐ | `DELETE` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:25 |
-| ☐ | `GET` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:32 |
-| ☐ | `POST` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:14 |
-| ☐ | `GET` | `/api/v1/threads/{thread_id}/market-watch` | web/src/pages/ChatAgent/utils/api/threads.ts:96 |
+| ✅ | `DELETE` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:25 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:32 |
+| ✅ | `POST` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:14 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/market-watch` | web/src/pages/ChatAgent/utils/api/threads.ts:96 |
 | ✅ | `POST` | `/api/v1/threads/{thread_id}/messages` | web/src/pages/ChatAgent/utils/api/messages.ts:172 |
 | ⇄ | `GET` | `/api/v1/threads/{thread_id}/messages/stream` | web/src/pages/ChatAgent/utils/api/messages.ts:665 |
 | ☐ | `POST` | `/api/v1/threads/{thread_id}/offload` | web/src/pages/ChatAgent/utils/api/threads.ts:294 |
 | ⇄ | `POST` | `/api/v1/threads/{thread_id}/retry` | web/src/pages/ChatAgent/utils/api/messages.ts:211 |
-| ☐ | `POST` | `/api/v1/threads/{thread_id}/seen` | web/src/lib/threadLifecycle/seen.ts:44 |
-| ☐ | `GET` | `/api/v1/threads/{thread_id}/share` | web/src/pages/ChatAgent/utils/api/threads.ts:262 |
-| ☐ | `POST` | `/api/v1/threads/{thread_id}/share` | web/src/pages/ChatAgent/utils/api/threads.ts:276 |
-| ☐ | `GET` | `/api/v1/threads/{thread_id}/status` | web/src/pages/ChatAgent/utils/api/messages.ts:356 |
+| ✅ | `POST` | `/api/v1/threads/{thread_id}/seen` | web/src/lib/threadLifecycle/seen.ts:44 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/share` | web/src/pages/ChatAgent/utils/api/threads.ts:262 |
+| ✅ | `POST` | `/api/v1/threads/{thread_id}/share` | web/src/pages/ChatAgent/utils/api/threads.ts:276 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/status` | web/src/pages/ChatAgent/utils/api/messages.ts:356 |
 | ⇄ | `GET` | `/api/v1/threads/{thread_id}/stream` | web/src/pages/ChatAgent/utils/api/messages.ts:710 |
 | ☐ | `POST` | `/api/v1/threads/{thread_id}/summarize` | web/src/pages/ChatAgent/utils/api/threads.ts:288 |
 | ⇄ | `POST` | `/api/v1/threads/{thread_id}/tasks/{task_id}/cancel` | web/src/pages/ChatAgent/utils/api/messages.ts:826 |
@@ -48,10 +48,10 @@
 | ⇄ | `POST` | `/api/v1/threads/{thread_id}/tasks/{task_id}/messages` | web/src/pages/ChatAgent/utils/api/messages.ts:767 |
 | ⇄ | `GET` | `/api/v1/threads/{thread_id}/tasks/{task_id}/status` | web/src/pages/ChatAgent/utils/api/messages.ts:797 |
 | ⇄ | `GET` | `/api/v1/threads/{thread_id}/turns` | web/src/pages/ChatAgent/utils/api/messages.ts:681 |
-| ☐ | `GET` | `/api/v1/threads/{thread_id}/wakeups` | web/src/pages/ChatAgent/utils/api/threads.ts:104 |
-| ☐ | `POST` | `/api/v1/threads/{thread_id}/wakeups/cancel` | web/src/pages/ChatAgent/utils/api/threads.ts:117 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/wakeups` | web/src/pages/ChatAgent/utils/api/threads.ts:104 |
+| ✅ | `POST` | `/api/v1/threads/{thread_id}/wakeups/cancel` | web/src/pages/ChatAgent/utils/api/threads.ts:117 |
 | ⇄ | `GET` | `/api/v1/threads/{thread_id}/watch` | web/src/pages/ChatAgent/utils/api/messages.ts:530 |
-| ☐ | `GET` | `/api/v1/threads/dispatches/liveness` | web/src/pages/ChatAgent/utils/api/messages.ts:455 |
+| ✅ | `GET` | `/api/v1/threads/dispatches/liveness` | web/src/pages/ChatAgent/utils/api/messages.ts:455 |
 | ⇄ | `POST` | `/api/v1/threads/messages` | web/src/pages/ChatAgent/utils/api/messages.ts:171 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓

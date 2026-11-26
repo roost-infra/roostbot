@@ -61,6 +61,16 @@ impl ShareLinkStore for MemoryShareLinkStore {
             .cloned())
     }
 
+    async fn get_by_thread(&self, thread_id: Uuid) -> Result<Option<ShareLink>, StoreError> {
+        Ok(self
+            .links
+            .lock()
+            .expect("分享链接存储锁未被毒化")
+            .values()
+            .find(|link| link.thread_id == Some(thread_id))
+            .cloned())
+    }
+
     async fn list(&self, workspace_id: Uuid, limit: usize) -> Result<Vec<ShareLink>, StoreError> {
         let links = self.links.lock().expect("分享链接存储锁未被毒化");
         let mut found: Vec<ShareLink> = links

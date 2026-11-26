@@ -14,6 +14,7 @@ pub mod rooms;
 pub mod runs;
 pub mod share_links;
 pub mod skills;
+pub mod thread_meta;
 pub mod threads;
 pub mod user_center;
 pub mod users;

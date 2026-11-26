@@ -72,6 +72,13 @@ impl ShareLinkStore for PgShareLinkStore {
             .map(link_from_row))
     }
 
+    async fn get_by_thread(&self, thread_id: Uuid) -> Result<Option<ShareLink>, StoreError> {
+        Ok(ShareLinkRepo::get_by_thread(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(link_from_row))
+    }
+
     async fn list(&self, workspace_id: Uuid, limit: usize) -> Result<Vec<ShareLink>, StoreError> {
         let rows = ShareLinkRepo::list(&self.pool, workspace_id, limit)
             .await

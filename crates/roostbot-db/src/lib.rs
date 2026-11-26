@@ -36,7 +36,8 @@ pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
 pub use repo::share_links::{NewShareLinkRow, ShareLinkRepo, ShareLinkRow, ShareLinkUpdateRow};
 pub use repo::skills::{SkillRepo, SkillRow};
-pub use repo::threads::{ThreadRepo, ThreadRow};
+pub use repo::thread_meta::{FeedbackRow, NewFeedbackRow, NewWakeupRow, ThreadMetaRepo, WakeupRow};
+pub use repo::threads::{ThreadCursor, ThreadRepo, ThreadRow};
 pub use repo::user_center::{
     AvatarRepo, HoldingRepo, HoldingRow, ThreadEventRepo, ThreadEventRow, WatchlistItemRow,
     WatchlistRepo, WatchlistRow,

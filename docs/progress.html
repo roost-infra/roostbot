@@ -52,12 +52,12 @@
 重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
-  <div class="card"><b>230 / 342</b><span>契约命中（67.3%）</span></div>
-  <div class="card"><b>88</b><span>待实现</span></div>
+  <div class="card"><b>245 / 342</b><span>契约命中（71.6%）</span></div>
+  <div class="card"><b>73</b><span>待实现</span></div>
   <div class="card"><b>12</b><span>已取代（设计如此）</span></div>
   <div class="card"><b>9</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>3</b><span>待确认（券商/交易域）</span></div>
-  <div class="card"><b>18</b><span>新增接口（总表外）</span></div>
+  <div class="card"><b>19</b><span>新增接口（总表外）</span></div>
 </div>
 
 <table>
@@ -100,8 +100,8 @@
 <tr>
       <td>03 线程、回合与审批</td>
       <td>32</td>
-      <td>2</td>
-      <td><div class="bar"><i style="width:6%"></i></div><span class="pct">6%</span></td>
+      <td>17</td>
+      <td><div class="bar"><i style="width:53%"></i></div><span class="pct">53%</span></td>
       <td><a href="./batches/batch-03-threads-approvals.md">batch-03</a></td>
     </tr>
 <tr>
@@ -649,25 +649,25 @@
     </details>
 <details open>
       <summary>03 线程、回合与审批 <span class="muted">(32)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <span class="ic">☐</span>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/threads</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/threads/{thread_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row done">
@@ -677,11 +677,11 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PATCH</code>
           <span class="path">/threads/{thread_id}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row replaced">
@@ -705,32 +705,32 @@
           <span class="b todo">待实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/threads/{thread_id}/feedback</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/feedback</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/threads/{thread_id}/feedback</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/market-watch</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row done">
@@ -761,32 +761,32 @@
           <span class="b replaced">已取代</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/threads/{thread_id}/seen</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/share</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/threads/{thread_id}/share</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/status</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row replaced">
@@ -838,18 +838,18 @@
           <span class="b replaced">已取代</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/wakeups</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/threads/{thread_id}/wakeups/cancel</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row replaced">
@@ -859,11 +859,11 @@
           <span class="b replaced">已取代</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/dispatches/liveness</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row replaced">
@@ -2622,7 +2622,7 @@
     </details>
 
 <details>
-  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(18)</span></summary>
+  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(19)</span></summary>
   <ul class="rows">
     <li class="row done"><span class="ic">✅</span>
           <code>DELETE</code>
@@ -2695,6 +2695,10 @@
 <li class="row done"><span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/approvals/{}/answer</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/threads/{}/turns/{}/interrupt</span>
           <span class="b done">已实现</span></li>
   </ul>
 </details>

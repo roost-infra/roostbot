@@ -73,6 +73,19 @@ impl ShareLinkRepo {
         .await
     }
 
+    /// 按线程取分享码。迁移 `0019` 的部分唯一索引保证一个线程最多一条。
+    pub async fn get_by_thread(
+        pool: &PgPool,
+        thread_id: Uuid,
+    ) -> Result<Option<ShareLinkRow>, sqlx::Error> {
+        sqlx::query_as::<_, ShareLinkRow>(&format!(
+            "select {SHARE_LINK_COLUMNS} from share_links where thread_id = $1"
+        ))
+        .bind(thread_id)
+        .fetch_optional(pool)
+        .await
+    }
+
     pub async fn list(
         pool: &PgPool,
         workspace_id: Uuid,

@@ -193,6 +193,70 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/dispatches/liveness"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/threads/{thread_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/threads/{thread_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/turns/{turn_id}/interrupt"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/feedback"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/feedback"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/threads/{thread_id}/feedback"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/share"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/share"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/seen"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/market-watch"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/wakeups"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/wakeups/cancel"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/threads/{thread_id}/approvals"
   },
   {

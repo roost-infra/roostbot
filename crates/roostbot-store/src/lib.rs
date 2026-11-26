@@ -24,6 +24,7 @@ pub mod plugin;
 pub mod share_link;
 pub mod skill;
 pub mod thread;
+pub mod thread_meta;
 pub mod user;
 pub mod user_center;
 pub mod workspace;
@@ -81,8 +82,13 @@ pub use skill::{
     SkillRecord, SkillStore, SkillStoreError,
 };
 pub use thread::{
-    HistoryProjection, MemoryThreadStore, PgThreadStore, ProjectionPolicy, RetentionPolicy,
-    ThreadEvent, ThreadStore, TurnView,
+    DeleteOutcome, HistoryProjection, MemoryThreadStore, PgThreadStore, ProjectionPolicy,
+    RetentionPolicy, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
+    TurnView,
+};
+pub use thread_meta::{
+    Feedback, MemoryThreadMetaStore, NewFeedback, NewWakeup, PgThreadMetaStore, ThreadMetaStore,
+    ThreadMetaStoreError, Wakeup, WakeupStatus,
 };
 pub use user::{
     ApiKeyRecord, MemoryUserStore, PgUserStore, TradingLevel, TradingPermissionRecord, UserRecord,
