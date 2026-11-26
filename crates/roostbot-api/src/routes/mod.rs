@@ -42,6 +42,7 @@ pub mod share_links;
 pub mod skills;
 pub mod subagents;
 pub mod threads;
+pub mod user_center;
 pub mod users;
 pub mod wechat;
 pub mod workspaces;
@@ -99,6 +100,8 @@ pub fn modules() -> Vec<Module> {
         workspaces::module(),
         files::module(),
         users::module(),
+        // 批次 2b：用户中心进阶（持仓 / 自选股 / 事件流 / 头像 / 偏好重置）。
+        user_center::module(),
         threads::module(),
         approvals::module(),
         artifacts::module(),

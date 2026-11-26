@@ -1,6 +1,16 @@
 //! 用户中心：`/api/v1/users/me/*`。
 //!
-//! 9 条 P0 接口（批次 2）：资料、偏好、BYOK key、交易权限。
+//! 批次 2 的 9 条 P0 接口（资料、偏好、BYOK key、交易权限）+ 批次 2b 的
+//! 2 条**身份自举**接口：
+//!
+//! - `POST /api/v1/users`：ensure 语义（存在 200 / 新建 201），
+//!   请求体只接受 `display_name` / `avatar_url`；**`plan_tier`、`created_at`、`id`
+//!   一律不接受**（DTO 里没有这些字段，多余字段被忽略而不是"顺便改掉"）。
+//! - `POST /api/v1/auth/sync`：以 auth 的 `sub`（= [`Principal::user_id`]）为准做
+//!   幂等 upsert；两次调用只留一行，套餐等级只由内部接口（订阅 webhook）改。
+//!
+//! 剩下的 15 条（持仓 / 自选股 / 事件流 / 头像 / 偏好重置）在
+//! [`crate::routes::user_center`]。
 //!
 //! **密钥安全底线**（见 [`crate::secrets`]）：
 //! - 明文只用于 `fingerprint` + `seal` 各一次，随后丢弃；
@@ -12,6 +22,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,12 +30,15 @@ use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
 use axum::http::Method;
-use axum::routing::{delete, get, put};
+use axum::routing::{delete, get, post, put};
 use roostbot_store::{ApiKeyRecord, TradingLevel, TradingPermissionRecord, UserRecord};
 
 use crate::routes::{Module, Route, route};
 
 pub const ROUTES: &[Route] = &[
+    // 批次 2b：身份自举。两条都不允许请求体改 plan_tier / created_at。
+    route(Method::POST, "/api/v1/users", || post(ensure_user)),
+    route(Method::POST, "/api/v1/auth/sync", || post(auth_sync)),
     route(Method::GET, "/api/v1/users/me", || get(get_me)),
     route(Method::PUT, "/api/v1/users/me", || put(put_me)),
     route(Method::GET, "/api/v1/users/me/preferences", || {
@@ -107,50 +121,174 @@ pub struct UpdateProfileBody {
     pub avatar_url: Option<String>,
 }
 
+/// 资料字段的唯一校验点：`PUT /me`、`POST /users`、`POST /auth/sync` 共用，
+/// 避免三条入口各写一份"多长算太长"。
+fn normalize_display_name(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest("display_name 不能为空".to_owned()));
+    }
+    if trimmed.chars().count() > 100 {
+        return Err(ApiError::BadRequest(
+            "display_name 最多 100 个字符".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_avatar_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 2048 {
+        return Err(ApiError::BadRequest("avatar_url 过长".to_owned()));
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(ApiError::BadRequest(
+            "avatar_url 必须是 http(s) URL".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// `PUT /api/v1/users/me` —— 部分更新资料；用户不存在时先建。
 pub async fn put_me(
     State(state): State<AppState>,
     principal: Principal,
     Json(body): Json<UpdateProfileBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let display_name = match body.display_name.as_deref() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(ApiError::BadRequest("display_name 不能为空".to_owned()));
-            }
-            if trimmed.chars().count() > 100 {
-                return Err(ApiError::BadRequest(
-                    "display_name 最多 100 个字符".to_owned(),
-                ));
-            }
-            Some(trimmed)
-        }
-        None => None,
-    };
-
-    let avatar_url = match body.avatar_url.as_deref() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.len() > 2048 {
-                return Err(ApiError::BadRequest("avatar_url 过长".to_owned()));
-            }
-            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-                return Err(ApiError::BadRequest(
-                    "avatar_url 必须是 http(s) URL".to_owned(),
-                ));
-            }
-            Some(trimmed)
-        }
-        None => None,
-    };
+    let display_name = body
+        .display_name
+        .as_deref()
+        .map(normalize_display_name)
+        .transpose()?;
+    let avatar_url = body
+        .avatar_url
+        .as_deref()
+        .map(normalize_avatar_url)
+        .transpose()?;
 
     state.stores.user.get_or_create(&principal.user_id).await?;
     let user = state
         .stores
         .user
-        .update_profile(&principal.user_id, display_name, avatar_url)
+        .update_profile(
+            &principal.user_id,
+            display_name.as_deref(),
+            avatar_url.as_deref(),
+        )
         .await?;
+    Ok(Json(user_json(&user)))
+}
+
+// ---------------------------------------------------------------- 身份自举
+
+/// `POST /api/v1/users` 与 `POST /api/v1/auth/sync` 的请求体。
+///
+/// **只有两个允许客户端写的字段。** `plan_tier`（付费等级）、`created_at`、
+/// `id` 都不在结构体里：serde 默认忽略未知字段，所以客户端传了也只会被丢弃
+/// —— 这是"敏感字段不接受"的实现方式（不是靠 handler 里逐个检查）。
+#[derive(Debug, Default, Deserialize)]
+pub struct EnsureUserBody {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+/// 解析请求体里允许的两个字段（其余忽略）。
+fn ensure_fields(body: &EnsureUserBody) -> Result<(Option<String>, Option<String>), ApiError> {
+    Ok((
+        body.display_name
+            .as_deref()
+            .map(normalize_display_name)
+            .transpose()?,
+        body.avatar_url
+            .as_deref()
+            .map(normalize_avatar_url)
+            .transpose()?,
+    ))
+}
+
+/// `POST /api/v1/users` —— **ensure** 语义。
+///
+/// 已存在 → `200`；不存在 → 建行并返回 `201` + `Content-Location`。
+/// 幂等：连续两次调用不会重置 `plan_tier` / `created_at`，也不会产生第二行。
+///
+/// 为什么不接受 `id`：`users.id` 是 JWT 的 `sub`（见迁移 0005），
+/// 让请求体指定 id 等于让客户端冒充别人。
+pub async fn ensure_user(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<EnsureUserBody>,
+) -> Result<Response, ApiError> {
+    let (display_name, avatar_url) = ensure_fields(&body)?;
+
+    if let Some(existing) = state.stores.user.get(&principal.user_id).await? {
+        let user = if display_name.is_some() || avatar_url.is_some() {
+            state
+                .stores
+                .user
+                .update_profile(
+                    &principal.user_id,
+                    display_name.as_deref(),
+                    avatar_url.as_deref(),
+                )
+                .await?
+        } else {
+            existing
+        };
+        return Ok((StatusCode::OK, Json(user_json(&user))).into_response());
+    }
+
+    state.stores.user.get_or_create(&principal.user_id).await?;
+    let user = state
+        .stores
+        .user
+        .update_profile(
+            &principal.user_id,
+            display_name.as_deref(),
+            avatar_url.as_deref(),
+        )
+        .await?;
+    // `users/me` 是这条 ensure 之后的稳定读取位置。
+    Ok(crate::routes::user_center::created(
+        "/api/v1/users/me",
+        user_json(&user),
+    ))
+}
+
+/// `POST /api/v1/auth/sync` —— 登录后把 auth 的档案同步进来。
+///
+/// **以 auth 的 `sub` 为准**：`user_id` 唯一来源是 [`Principal`]（JWT 的 `sub`），
+/// 请求体里的 `sub` / `plan_tier` / `created_at` 一律忽略。两次调用只留一行，
+/// 套餐等级只由内部接口（`UserStore::set_plan_tier`，订阅 webhook）改。
+pub async fn auth_sync(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<EnsureUserBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (display_name, avatar_url) = ensure_fields(&body)?;
+
+    let created = state.stores.user.get(&principal.user_id).await?.is_none();
+    let user = state.stores.user.get_or_create(&principal.user_id).await?;
+    // 幂等：没带字段时就原样返回（不刷新 `updated_at` 以外的任何东西）。
+    let user = if display_name.is_some() || avatar_url.is_some() {
+        state
+            .stores
+            .user
+            .update_profile(
+                &principal.user_id,
+                display_name.as_deref(),
+                avatar_url.as_deref(),
+            )
+            .await?
+    } else {
+        user
+    };
+    tracing::info!(
+        user = %principal.user_id,
+        created,
+        "auth/sync 完成"
+    );
     Ok(Json(user_json(&user)))
 }
 

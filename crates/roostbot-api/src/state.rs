@@ -13,11 +13,11 @@ use roostbot_store::{
     IntegrationStore, MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
     MemoryAutomationStore, MemoryBotStore, MemoryComputerStore, MemoryIntegrationStore,
     MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
-    MemoryStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore, PgIntegrationStore,
-    PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore, PgThreadStore,
-    PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore, ThreadStore, UserStore,
-    WorkspaceStore,
+    MemoryStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore,
+    PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgThreadStore, PgUserCenterStore, PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore,
+    SkillStore, ThreadStore, UserCenterStore, UserStore, WorkspaceStore,
 };
 use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
@@ -49,6 +49,12 @@ pub struct Stores {
     pub mcp: Arc<dyn McpStore>,
     /// 用户中心（资料 / 偏好 / BYOK key / 交易权限）。
     pub user: Arc<dyn UserStore>,
+    /// 用户中心进阶（批次 2b）：持仓、自选股、线程事件流、头像路径。
+    ///
+    /// 为什么是一个 trait 而不是四个：它们都属于"这个用户自己的数据"，
+    /// 共享同一套归属校验与错误形状；拆开会让 `Stores` 每批多三行，
+    /// 而这四个模块的合并冲突面几乎重叠。
+    pub user_center: Arc<dyn UserCenterStore>,
     /// 审批与线程级放行规则。
     pub approval: Arc<dyn ApprovalStore>,
     /// 自动化（定时任务）。
@@ -88,6 +94,7 @@ impl Stores {
                 artifact: Arc::new(PgArtifactStore::new(pool.clone())),
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
                 user: Arc::new(PgUserStore::new(pool.clone())),
+                user_center: Arc::new(PgUserCenterStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
                 automations: Arc::new(PgAutomationStore::new(pool.clone())),
                 bots: Arc::new(PgBotStore::new(pool.clone())),
@@ -105,6 +112,7 @@ impl Stores {
                 artifact: Arc::new(MemoryArtifactStore::new()),
                 mcp: Arc::new(MemoryMcpStore::new()),
                 user: Arc::new(MemoryUserStore::new()),
+                user_center: Arc::new(MemoryUserCenterStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
                 automations: Arc::new(MemoryAutomationStore::new()),
                 bots: Arc::new(MemoryBotStore::new()),
@@ -180,6 +188,7 @@ pub struct AppStateBuilder {
     artifact: Option<Arc<dyn ArtifactStore>>,
     mcp: Option<Arc<dyn McpStore>>,
     user: Option<Arc<dyn UserStore>>,
+    user_center: Option<Arc<dyn UserCenterStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
     integrations: Option<Arc<dyn IntegrationStore>>,
@@ -244,6 +253,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_user_store(mut self, store: Arc<dyn UserStore>) -> Self {
         self.user = Some(store);
+        self
+    }
+
+    /// 显式注入用户中心进阶存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_user_center_store(mut self, store: Arc<dyn UserCenterStore>) -> Self {
+        self.user_center = Some(store);
         self
     }
 
@@ -389,6 +405,9 @@ impl AppStateBuilder {
         if let Some(store) = self.user {
             stores.user = store;
         }
+        if let Some(store) = self.user_center {
+            stores.user_center = store;
+        }
         if let Some(store) = self.approval {
             stores.approval = store;
         }
@@ -530,6 +549,7 @@ impl AppState {
             artifact: None,
             mcp: None,
             user: None,
+            user_center: None,
             approval: None,
             market: None,
             integrations: None,
