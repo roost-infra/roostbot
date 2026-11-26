@@ -19,6 +19,7 @@
 | 9 | **code-mode**（脚本调工具） | `roostbot-code-mode` | `CodeRuntime` trait、`ScriptRequest/Result`、`ToolInvocation` 记录 | V8 运行时 **或** 远端沙箱运行时（选型未定）；工具注入；超时与资源限制 | P2 |
 | 10 | **Guardian**（危险动作二次复核） | `roostbot-policy` | `Guardian` trait、`Action`、`GuardianVerdict`、`PermissiveGuardian` | 由一个 agent 复核（需要 runtime）；与审批流串起来 | P3 |
 | 11 | **schema 导出**（类型不漂移） | — | 未开始 | `roostbot-server --dump-schema`（schemars → JSON Schema） | P0（半天） |
+| 15 | **线程级 goal**（目标 + 预算 + 自动续跑） | — | 未开始 | `Thread.goal` 持久化、get/create/update 三工具、jobs 续跑、预算硬闸 | P1 |
 | 14 | **类型安全客户端** | `roostbot-client` | `Client<T: Transport>`、paths、DTO、`FrameDecoder`、`RecordingTransport`、`ReqwestTransport`（feature `http`，含 UTF-8 安全的 SSE 切块） | `after` 游标重连 | P0 |
 | 12 | **背压**（显式拒绝而非排队）✅ | `roostbot-api::admission` | `Admission`（`tokio::sync::Semaphore`，`ROOSTBOT_MAX_INFLIGHT_TURNS` 默认 8）、回合与 SSE 共享预算、`429 + Retry-After: 5` | worker 在 turn 结束时调 `release_turn`（骨架阶段已接受的 run 持有 permit） | P1 |
 

@@ -22,6 +22,8 @@ pub struct WireMapper {
     seq: u64,
     /// 正在流式输出的文本 item（id + 已累积的文本）。
     open_text: Option<(ItemId, String)>,
+    /// 计划 item 的 id：同一回合内反复更新同一个 item。
+    plan_item: Option<ItemId>,
 }
 
 impl WireMapper {
@@ -32,6 +34,7 @@ impl WireMapper {
             turn_id,
             seq: 0,
             open_text: None,
+            plan_item: None,
         }
     }
 
@@ -114,6 +117,45 @@ impl WireMapper {
                             preview: outcome.preview.clone(),
                         },
                     ),
+                }));
+            }
+            AgentEvent::PlanUpdated { steps } => {
+                let steps: Vec<roostbot_protocol::PlanStep> = steps
+                    .iter()
+                    .map(|step| roostbot_protocol::PlanStep {
+                        step: step.step.clone(),
+                        status: match step.status {
+                            roostbot_agent::plan::PlanStepStatus::Pending => {
+                                roostbot_protocol::PlanStepStatus::Pending
+                            }
+                            roostbot_agent::plan::PlanStepStatus::InProgress => {
+                                roostbot_protocol::PlanStepStatus::InProgress
+                            }
+                            roostbot_agent::plan::PlanStepStatus::Completed => {
+                                roostbot_protocol::PlanStepStatus::Completed
+                            }
+                        },
+                    })
+                    .collect();
+                // 计划是**同一个 item 反复更新**：有则更新，无则新建。
+                let item_id = if let Some(id) = self.plan_item {
+                    id
+                } else {
+                    let id = ItemId::now();
+                    self.plan_item = Some(id);
+                    out.push(self.frame(Notification::ItemStarted {
+                        item: self.item(
+                            id,
+                            ItemStatus::Started,
+                            ItemKind::Plan {
+                                steps: steps.clone(),
+                            },
+                        ),
+                    }));
+                    id
+                };
+                out.push(self.frame(Notification::ItemUpdated {
+                    item: self.item(item_id, ItemStatus::Started, ItemKind::Plan { steps }),
                 }));
             }
             AgentEvent::ApprovalRequested {

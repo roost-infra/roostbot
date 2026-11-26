@@ -9,6 +9,8 @@ pub mod item;
 pub mod notification;
 pub mod sse;
 
-pub use item::{Item, ItemId, ItemKind, ItemStatus, Thread, Turn, TurnStatus};
+pub use item::{
+    Item, ItemId, ItemKind, ItemStatus, PlanStep, PlanStepStatus, Thread, Turn, TurnStatus,
+};
 pub use notification::{Frame, Notification};
 pub use sse::{encode_frame, frame_id};

@@ -87,6 +87,7 @@ just worker        # 另开一个终端跑后台任务
 | `docs/contracts/service-topology.md` | **服务拓扑**：模块化单体 + 最多 5 个进程、表所有权、三阶段拆分与触发条件、现在该做/别做 |
 | `docs/contracts/execution-placement.md` | **执行位置**：runtime 跑在哪儿、容器模型、控制面↔runner 四端点协议、MVP 迁移路径 |
 | `docs/contracts/layering.md` | **概念分层**：三套设计的可见性带、概念归属表、三处撞车裁决、接口评审三条检查 |
+| `docs/contracts/planning-and-goals.md` | **规划与目标**：回合级 plan（已实现）、线程级 goal（Codex 形状 + 自动续跑）、任务识别三层、落地清单 |
 | `docs/contracts/model-layer.md` | **模型层**：用哪个 SDK、`Model` trait 是唯一耦合点、SDK 不管的五件事、录制回放测试 |
 | `docs/contracts/harness.md` | **Harness 契约**：只有一个 loop；外部 CLI 作为工具而非并列 runtime；为什么不做多 runtime |
 | `docs/contracts/migration.md` | **迁移契约**：旧表/字段/状态/错误码/鉴权到新对象的逐项映射，明确丢弃了什么、为什么 |

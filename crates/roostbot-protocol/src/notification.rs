@@ -18,6 +18,10 @@ pub enum Notification {
     ItemStarted { item: Item },
     /// 文本增量。只有 `is_streamable()` 的 item 会有。
     ItemDelta { item_id: ItemId, delta: String },
+    /// item 内容被**更新**（同一个 id 整表替换）。
+    ///
+    /// 目前只用于 `plan`：模型每改一次计划就发一条，前端按 id upsert。
+    ItemUpdated { item: Item },
     /// item 结束（含最终内容）。
     ItemCompleted { item: Item },
     /// 回合结束。每个 turn 恰好一个。
@@ -36,6 +40,7 @@ impl Notification {
             Self::TurnStarted { .. } => "turn_started",
             Self::ItemStarted { .. } => "item_started",
             Self::ItemDelta { .. } => "item_delta",
+            Self::ItemUpdated { .. } => "item_updated",
             Self::ItemCompleted { .. } => "item_completed",
             Self::TurnCompleted { .. } => "turn_completed",
         }

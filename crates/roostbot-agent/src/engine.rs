@@ -256,6 +256,10 @@ impl Engine {
 
                 match result {
                     Ok(output) => {
+                        // 工具捎带的事件（计划更新等）先发，再发结果。
+                        for event in output.events.clone() {
+                            ctx.emit(event);
+                        }
                         ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
                             call_id: call.id.clone(),
                             ok: true,

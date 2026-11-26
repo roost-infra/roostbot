@@ -24,7 +24,7 @@ pub enum AgentStatus {
 }
 
 /// 一次工具调用的结果摘要（完整结果在 transcript 里）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutcome {
     pub call_id: String,
     pub ok: bool,
@@ -32,7 +32,8 @@ pub struct ToolOutcome {
 }
 
 /// 内部事件。**没有**心跳、没有游标、没有 lane —— 那些是传输层的事。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     RunStarted,
     TextDelta {
@@ -47,6 +48,10 @@ pub enum AgentEvent {
         args: serde_json::Value,
     },
     ToolCallFinished(ToolOutcome),
+    /// 计划更新（整表替换）。
+    PlanUpdated {
+        steps: Vec<crate::plan::PlanStep>,
+    },
     /// 工具执行前需要人工确认（`before_tool` 钩子发出的）。
     ApprovalRequested {
         approval_id: crate::approval::ApprovalId,

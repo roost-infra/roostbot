@@ -70,6 +70,8 @@ pub enum ItemKind {
         reason: String,
         payload: serde_json::Value,
     },
+    /// 计划 / 待办清单。每次更新整表替换（前端按 item id upsert）。
+    Plan { steps: Vec<PlanStep> },
     /// 错误（回合级）。
     Error { message: String },
 }
@@ -83,6 +85,7 @@ impl ItemKind {
             Self::Reasoning { .. } => "reasoning",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
+            Self::Plan { .. } => "plan",
             Self::ApprovalRequest { .. } => "approval_request",
             Self::Error { .. } => "error",
         }
@@ -93,6 +96,21 @@ impl ItemKind {
     pub const fn is_streamable(&self) -> bool {
         matches!(self, Self::AgentMessage { .. } | Self::Reasoning { .. })
     }
+}
+
+/// 计划里的一步。对齐 Codex 的 `plan_tool.rs`：只有三态，没有优先级/负责人。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub step: String,
+    pub status: PlanStepStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -95,6 +95,7 @@ impl Tool for SpawnAgent {
             })
             .to_string(),
             preview: format!("已派生 {}", handle.id),
+            events: Vec::new(),
         })
     }
 }
@@ -194,6 +195,7 @@ impl Tool for WaitAgent {
         Ok(ToolOutput {
             content: json!({ "message": message, "timed_out": timed_out }).to_string(),
             preview: message,
+            events: Vec::new(),
         })
     }
 }

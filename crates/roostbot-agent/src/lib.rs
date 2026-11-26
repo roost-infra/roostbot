@@ -13,6 +13,7 @@ pub mod event;
 pub mod message;
 pub mod middleware;
 pub mod model;
+pub mod plan;
 pub mod sink;
 pub mod subagent;
 pub mod tool;

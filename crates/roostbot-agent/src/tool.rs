@@ -41,6 +41,12 @@ pub struct ToolOutput {
     pub content: String,
     /// 给前端展示的简短预览。
     pub preview: String,
+    /// 工具想顺带发出的内部事件（计划更新、制品产出…）。
+    ///
+    /// 引擎会在 `ToolCallFinished` 之前按顺序发出。工具自己拿不到 sink，
+    /// 所以走"返回值捎带"这条路，而不是给工具注入事件通道。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<crate::event::AgentEvent>,
 }
 
 impl ToolOutput {
@@ -48,7 +54,18 @@ impl ToolOutput {
     pub fn text(content: impl Into<String>) -> Self {
         let content = content.into();
         let preview = content.chars().take(200).collect();
-        Self { content, preview }
+        Self {
+            content,
+            preview,
+            events: Vec::new(),
+        }
+    }
+
+    /// 捎带一个事件（例如计划更新）。
+    #[must_use]
+    pub fn with_event(mut self, event: crate::event::AgentEvent) -> Self {
+        self.events.push(event);
+        self
     }
 }
 

@@ -6,8 +6,10 @@
 //!
 //! 目前只有多 agent 协作的四个工具，见 `subagent`。
 
+pub mod plan;
 pub mod subagent;
 
+pub use plan::{PlanState, UpdatePlan};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
 
 use std::sync::Arc;
