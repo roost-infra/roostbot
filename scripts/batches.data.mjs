@@ -254,11 +254,11 @@ export const BATCHES = [
   {
     id: '09',
     slug: 'integrations',
-    title: '支线集成',
-    status: '未开始',
-    patterns: [/^\/api\/v1\/(plugins|wechat|connected-apps|oauth|claude-code|public|share-links|calendar|marketplace|page-plugins|content-desk|features|keys|providers|subagents|billing)/, /^\/ws\/v1\//,
-      /^\/api\/v1\/computers/,
-      // 工作区级分享链接
+    title: '支线集成（无需外部账号）',
+    status: '已完成',
+    // 9a 只含"不需要外部账号"的部分；需要三方账号的模块归批次 12。
+    patterns: [
+      /^\/api\/v1\/(public|share-links|features|keys|providers|subagents)/,
       /^\/api\/v1\/workspaces\/\{workspace_id\}\/share-links/,
     ],
     goal: '外部渠道与生态集成：微信、插件、OAuth 应用、Claude Code 桥接、分享、日历、计费。',

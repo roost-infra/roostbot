@@ -21,7 +21,7 @@
 | 06 | 多智能体（bot / room / dm） | 未开始 | [batch-06-multi-agent.md](./batch-06-multi-agent.md) |
 | 07 | 自动化 | 未开始 | [batch-07-automations.md](./batch-07-automations.md) |
 | 08 | 行情、记忆与技能 | 未开始 | [batch-08-market-memory.md](./batch-08-market-memory.md) |
-| 09 | 支线集成 | 未开始 | [batch-09-integrations.md](./batch-09-integrations.md) |
+| 09 | 支线集成（无需外部账号） | 已完成 | [batch-09-integrations.md](./batch-09-integrations.md) |
 | 10 | 容器与执行面 | 进行中（provider 层已完成） | [batch-10-container-exec.md](./batch-10-container-exec.md) |
 | 11 | 电脑（Computer 产品层） | 未开始 | [batch-11-computers.md](./batch-11-computers.md) |
 | 12 | 外部集成（除 claude-code） | 未开始 | [batch-12-external-integrations.md](./batch-12-external-integrations.md) |

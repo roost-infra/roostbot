@@ -126,10 +126,10 @@
       <td><a href="./batches/batch-08-market-memory.md">batch-08</a></td>
     </tr>
 <tr>
-      <td>09 支线集成</td>
-      <td>95</td>
+      <td>09 支线集成（无需外部账号）</td>
+      <td>20</td>
       <td>17</td>
-      <td><div class="bar"><i style="width:18%"></i></div><span class="pct">18%</span></td>
+      <td><div class="bar"><i style="width:85%"></i></div><span class="pct">85%</span></td>
       <td><a href="./batches/batch-09-integrations.md">batch-09</a></td>
     </tr>
 <tr>
@@ -141,14 +141,14 @@
     </tr>
 <tr>
       <td>11 电脑（Computer 产品层）</td>
-      <td>3</td>
+      <td>46</td>
       <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
       <td><a href="./batches/batch-11-computers.md">batch-11</a></td>
     </tr>
 <tr>
       <td>12 外部集成（除 claude-code）</td>
-      <td>0</td>
+      <td>32</td>
       <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
       <td><a href="./batches/batch-12-external-integrations.md">batch-12</a></td>
@@ -1849,22 +1849,196 @@
         </li></ul>
     </details>
 <details >
-      <summary>09 支线集成 <span class="muted">(95)</span></summary>
+      <summary>09 支线集成（无需外部账号） <span class="muted">(20)</span></summary>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/features</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PUT</code>
+          <span class="path">/features/{key}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/keys/test</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/providers/{provider}/available-models</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/providers/{provider}/models</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/providers/custom/models</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files/download</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files/read</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/public/shared/{share_token}/files/resolve</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/files/serve/{path:path}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/public/shared/{share_token}/replay</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/share-links/{code}</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/subagents</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>DELETE</code>
+          <span class="path">/subagents/{name:path}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>PUT</code>
+          <span class="path">/subagents/{name:path}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{workspace_id}/share-links</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/share-links</span>
+          <span class="b done">已实现</span>
+          
+        </li>
+<li class="row done">
+          <span class="ic">✅</span>
+          <code>PATCH</code>
+          <span class="path">/workspaces/{workspace_id}/share-links/{code}</span>
+          <span class="b done">已实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>10 容器与执行面 <span class="muted">(6)</span></summary>
       <ul class="rows"><li class="row todo">
           <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/billing/roost</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/packages</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/preview-health</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/preview-url</span>
           <span class="b todo">待实现</span>
           
         </li>
 <li class="row todo">
           <span class="ic">☐</span>
           <code>GET</code>
-          <span class="path">/calendar/earnings</span>
+          <span class="path">/workspaces/{workspace_id}/sandbox/stats</span>
           <span class="b todo">待实现</span>
           
         </li>
 <li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/start</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/stop</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>11 电脑（Computer 产品层） <span class="muted">(46)</span></summary>
+      <ul class="rows"><li class="row todo">
           <span class="ic">☐</span>
           <code>GET</code>
           <span class="path">/claude-code/computers</span>
@@ -2146,6 +2320,65 @@
         </li>
 <li class="row todo">
           <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/browser-control</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/browser-navigate</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{workspace_id}/sandbox/browser-view</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/ws/v1/computers/{computer_id}/desktop</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/ws/v1/market-data/aggregates/{market}</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/ws/v1/market-data/status</span>
+          <span class="b todo">待实现</span>
+          
+        </li></ul>
+    </details>
+<details >
+      <summary>12 外部集成（除 claude-code） <span class="muted">(32)</span></summary>
+      <ul class="rows"><li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/billing/roost</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
+          <code>GET</code>
+          <span class="path">/calendar/earnings</span>
+          <span class="b todo">待实现</span>
+          
+        </li>
+<li class="row todo">
+          <span class="ic">☐</span>
           <code>GET</code>
           <span class="path">/connected-apps</span>
           <span class="b todo">待实现</span>
@@ -2190,27 +2423,6 @@
           <span class="ic">☐</span>
           <code>GET</code>
           <span class="path">/content-desk/state</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/features</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>PUT</code>
-          <span class="path">/features/{key}</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/keys/test</span>
           <span class="b todo">待实现</span>
           
         </li>
@@ -2340,104 +2552,6 @@
           <span class="b todo">待实现</span>
           
         </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/providers/{provider}/available-models</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/providers/{provider}/models</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>POST</code>
-          <span class="path">/providers/custom/models</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files/download</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files/read</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>POST</code>
-          <span class="path">/public/shared/{share_token}/files/resolve</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/files/serve/{path:path}</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/public/shared/{share_token}/replay</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/share-links/{code}</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/subagents</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>DELETE</code>
-          <span class="path">/subagents/{name:path}</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>PUT</code>
-          <span class="path">/subagents/{name:path}</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
 <li class="row todo">
           <span class="ic">☐</span>
           <code>GET</code>
@@ -2472,122 +2586,7 @@
           <span class="path">/wechat/unbind</span>
           <span class="b todo">待实现</span>
           
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/share-links</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/share-links</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row done">
-          <span class="ic">✅</span>
-          <code>PATCH</code>
-          <span class="path">/workspaces/{workspace_id}/share-links/{code}</span>
-          <span class="b done">已实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/ws/v1/computers/{computer_id}/desktop</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/ws/v1/market-data/aggregates/{market}</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/ws/v1/market-data/status</span>
-          <span class="b todo">待实现</span>
-          
         </li></ul>
-    </details>
-<details >
-      <summary>10 容器与执行面 <span class="muted">(6)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/packages</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/preview-health</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/preview-url</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>GET</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/stats</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/start</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/stop</span>
-          <span class="b todo">待实现</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>11 电脑（Computer 产品层） <span class="muted">(3)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/browser-control</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/browser-navigate</span>
-          <span class="b todo">待实现</span>
-          
-        </li>
-<li class="row todo">
-          <span class="ic">☐</span>
-          <code>POST</code>
-          <span class="path">/workspaces/{workspace_id}/sandbox/browser-view</span>
-          <span class="b todo">待实现</span>
-          
-        </li></ul>
-    </details>
-<details >
-      <summary>12 外部集成（除 claude-code） <span class="muted">(0)</span></summary>
-      <ul class="rows"></ul>
     </details>
 
 <details>
