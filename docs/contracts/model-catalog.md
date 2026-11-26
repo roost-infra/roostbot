@@ -153,8 +153,10 @@ ModelCatalog (启动时加载 models.json)
 
 ## 6. 未决
 
-1. **BYOK**（用户自带 key）：需要凭据表 + 加密 + 轮换，v1 不做。
-2. **套餐来源**：我们还没有 `plan_tier`；v1 固定 `0`（所有人可用的模型），表结构先留列。
+1. **BYOK**（用户自带 key）：批次 2 已落 `user_api_keys` 表与 `/users/me/api-keys` 接口，
+   但 v1 的 `SecretBox` 是 `v0:` base64 占位（**不是加密**）；接 KMS 并让模型解析真正读取用户 key 之后才算完成。
+2. **套餐来源**：批次 2 起从 `users.plan_tier` 读（0 = 免费，>0 需订阅）；
+   订阅写入（webhook / 计费）还没有，先由运维 / 测试直接改表。
 3. **热重载清单**：改 JSON 要重启；若运维需要 SIGHUP 热加载，另开任务。
 4. **每模型定价**：`providers.json` 在 dsalpha 里带 pricing（input/output/cache 分档），
    我们的计费还没做，等计费落地再补。

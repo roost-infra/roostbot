@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
 use roostbot_core::Settings;
-use roostbot_store::{MemoryThreadStore, PgThreadStore, ThreadStore};
+use roostbot_store::{
+    MemoryThreadStore, MemoryUserStore, PgThreadStore, PgUserStore, ThreadStore, UserStore,
+};
 use sqlx::PgPool;
 
 use crate::admission::Admission;
@@ -15,6 +17,7 @@ use crate::catalog::{
     ProviderModelFactory,
 };
 use crate::runs::RunHub;
+use crate::secrets::{SecretBox, V1SecretBox};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +30,10 @@ pub struct AppState {
     pub runs: RunHub,
     /// 历史事实的存储。`DATABASE_URL` 有值 → Postgres，否则 → 内存。
     pub store: Arc<dyn ThreadStore>,
+    /// 用户中心（资料 / 偏好 / BYOK key / 交易权限）。选择逻辑同 [`ThreadStore`]。
+    pub users: Arc<dyn UserStore>,
+    /// API key 的封装器。v1 是占位实现（**不是加密**），见 [`crate::secrets`]。
+    pub secrets: Arc<dyn SecretBox>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
     /// 模型工厂。生产实现走 provider 适配器；测试注入假工厂，避免打网络。
@@ -78,16 +85,34 @@ impl AppState {
         catalog: Arc<ModelCatalog>,
         model_factory: Arc<dyn ModelFactory>,
     ) -> Self {
+        // 先按 `&settings` 选好存储，再把它 move 进 Arc。
+        let users = default_user_store(&settings, db.as_ref());
         Self {
             settings: Arc::new(settings),
             db,
             admission,
             runs: RunHub::new(),
             store,
+            users,
+            secrets: Arc::new(V1SecretBox),
             catalog,
             model_factory,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// 显式注入用户存储（测试预置 tier / 数据时用）。
+    #[must_use]
+    pub fn with_user_store(mut self, users: Arc<dyn UserStore>) -> Self {
+        self.users = users;
+        self
+    }
+
+    /// 显式注入密钥封装器（测试或换 KMS 实现时用）。
+    #[must_use]
+    pub fn with_secret_box(mut self, secrets: Arc<dyn SecretBox>) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     /// 记下"这个模型构造失败"；列表接口据此标 `available: false`。
@@ -151,6 +176,14 @@ fn default_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ThreadStor
     match (settings.database_url.is_some(), db) {
         (true, Some(pool)) => Arc::new(PgThreadStore::new(pool.clone())),
         _ => Arc::new(MemoryThreadStore::new()),
+    }
+}
+
+/// 用户存储的选择逻辑与线程存储保持一致：**数据库就绪才走 Postgres**。
+fn default_user_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn UserStore> {
+    match (settings.database_url.is_some(), db) {
+        (true, Some(pool)) => Arc::new(PgUserStore::new(pool.clone())),
+        _ => Arc::new(MemoryUserStore::new()),
     }
 }
 

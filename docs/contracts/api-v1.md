@@ -128,6 +128,22 @@
 }
 ```
 
+### 2.5 User
+
+```jsonc
+{
+  "id": "user-...",                 // 来自 JWT sub（v1 由 token 派生）
+  "display_name": null,
+  "avatar_url": null,               // 头像上传（对象存储）未落地，先只回显 URL
+  "plan_tier": 0,                   // 0 = 免费；GET /v1/models 的 locked 由它现算
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+`PUT /v1/users/me` 是**部分更新**：省略或 `null` 表示该字段不动。用户首次访问
+`GET /v1/users/me` 时自动建行（幂等，tier 0）。
+
 ---
 
 ## 3. 事件流（SSE）
@@ -188,6 +204,24 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 3. **启动/停止是动作**：`POST /v1/{res}/{id}/actions/{verb}`，`verb ∈ start|stop|restart|archive|duplicate`。
 4. **批量更新用 PATCH**，不再每个字段一个端点（旧 `/mcp/servers/{name}/enabled` 并入 `PATCH .../mcp/servers/{name}`）。
 5. **列表必带分页**；`?limit=&after=`。
+
+### 5.1 用户中心（批次 2，已实现）
+
+| 方法 | 路径 | 请求 | 响应 | 说明 |
+|---|---|---|---|---|
+| GET | `/v1/users/me` | — | User | 首次调用建行（幂等）；`plan_tier` 从这里读 |
+| PUT | `/v1/users/me` | `{display_name?, avatar_url?}` | User | 部分更新；`null`/省略 = 不修改 |
+| GET | `/v1/users/me/preferences` | — | JSON 对象 | 没有行时 `{}`（不返回 404） |
+| PUT | `/v1/users/me/preferences` | JSON 对象 | JSON 对象 | **整对象替换**；按用户隔离 |
+| GET | `/v1/users/me/api-keys` | — | `{keys: [{provider, fingerprint, created_at}]}` | 只回指纹，**永不回显明文/密文** |
+| PUT | `/v1/users/me/api-keys` | `{provider, key}`（`api_key` 是别名） | `{provider, fingerprint, created_at}` | 同一 provider 覆盖写；明文只用于封装一次 |
+| DELETE | `/v1/users/me/api-keys/{provider}` | — | 204 | 不存在 → 404 |
+| GET | `/v1/users/me/trading-permission` | — | `{level, updated_at}` | 默认 `level: "none"` |
+| PUT | `/v1/users/me/trading-permission` | `{level}`（`none\|read\|trade`） | `{level, updated_at}` | 独立于偏好：agent 可写偏好，不能改这条 |
+
+**密钥存储**：`user_api_keys` 只存 `ciphertext` 与 `fingerprint`。v1 的
+`ciphertext` 是 base64 + `v0:` 前缀的**占位实现，不是加密**（接 KMS 前不得用于生产）；
+`fingerprint` 是 SHA-256 前 8 字节 hex。详见 `crates/roostbot-api/src/secrets.rs`。
 
 逐条映射与施工状态见 `contract/v1-scope.md`。
 

@@ -15,9 +15,14 @@
 
 pub mod memory;
 pub mod pg;
+pub mod user;
 
 pub use memory::MemoryThreadStore;
 pub use pg::PgThreadStore;
+pub use user::{
+    ApiKeyRecord, MemoryUserStore, PgUserStore, TradingLevel, TradingPermissionRecord, UserRecord,
+    UserStore,
+};
 
 use roostbot_agent::message::{Message, Role, ToolCall};
 use roostbot_core::{RunId, ThreadId};
@@ -29,6 +34,8 @@ use thiserror::Error;
 pub enum StoreError {
     #[error("线程不存在: {0}")]
     NotFound(ThreadId),
+    #[error("用户不存在")]
+    UserNotFound,
     #[error("存储不可用: {0}")]
     Unavailable(String),
     #[error("并发冲突: {0}")]
