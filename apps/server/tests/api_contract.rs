@@ -167,3 +167,155 @@ async fn events_share_the_admission_budget() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_retry_after(response.headers());
 }
+
+/// 端到端：POST 起一个真回合 → 从 SSE 看到完整事件序列。
+///
+/// 这条测试覆盖的正是"loop 接进 API"这件事：准入 → 起跑 → 事件扇出 → 终态。
+#[tokio::test]
+async fn post_then_stream_sees_the_whole_turn() {
+    let app = app();
+
+    // 1) 起回合，拿到 run_id
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/threads/{THREAD}/messages"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"message":"你好"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let location = response
+        .headers()
+        .get(header::CONTENT_LOCATION)
+        .expect("必须有 Content-Location")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let run_id = location
+        .rsplit('/')
+        .next()
+        .expect("location 末尾是 run_id")
+        .to_owned();
+
+    // 2) 订阅 SSE，读到流自然结束
+    let stream_response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/threads/{THREAD}/events?run_id={run_id}"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_response.status(), StatusCode::OK);
+
+    let body = stream_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("event: turn_started"),
+        "缺少 turn_started：{text}"
+    );
+    assert!(text.contains("event: item_started"), "缺少 item_started");
+    assert!(text.contains("event: item_delta"), "缺少 item_delta");
+    assert!(
+        text.contains("event: item_completed"),
+        "缺少 item_completed"
+    );
+    assert!(
+        text.contains("event: turn_completed"),
+        "缺少 turn_completed"
+    );
+    // 游标形状：run:<run_id>#<seq>
+    assert!(
+        text.contains(&format!("id: run:{run_id}#1")),
+        "游标格式不对"
+    );
+    // 内容来自脚本模型
+    assert!(text.contains("收到：你好"), "正文没进 item");
+}
+
+/// 未知 run 的流应当 404，而不是挂住。
+#[tokio::test]
+async fn streaming_unknown_run_is_404() {
+    let response = app()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/threads/{THREAD}/events?run_id=018f0000-0000-7000-8000-00000000dead"
+                ))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// 回合结束后仍可回放：`after` 游标只返回之后的帧。
+#[tokio::test]
+async fn replay_after_cursor_returns_only_the_tail() {
+    let app = app();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/threads/{THREAD}/messages"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"message":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let run_id = response
+        .headers()
+        .get(header::CONTENT_LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 等回合跑完（脚本模型是瞬时的，给 200ms 足够）
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/threads/{THREAD}/events?run_id={run_id}&after=1"
+                ))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+        .to_string();
+    // 第 1 帧（turn_started）被跳过
+    assert!(
+        !text.contains("event: turn_started"),
+        "after=1 不该回放第 1 帧"
+    );
+    assert!(text.contains("event: item_delta"), "应回放后续帧");
+    assert!(text.contains("event: turn_completed"));
+}

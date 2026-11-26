@@ -10,10 +10,23 @@ use thiserror::Error;
 use crate::message::{Message, ToolCall};
 use crate::tool::ToolSpec;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+}
+
+impl Usage {
+    /// 累加（饱和）：一次回合可能多轮，token 会叠加。
+    pub fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+    }
+
+    #[must_use]
+    pub const fn total(&self) -> u32 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -50,9 +63,37 @@ pub enum ModelError {
     Core(#[from] CoreError),
 }
 
+/// 流式片段。适配器按到达顺序回调；`Text`/`Reasoning` 会被原样变成增量事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamPiece {
+    Text(String),
+    Reasoning(String),
+}
+
+/// 增量回调。用 `&mut dyn` 而不是 channel：引擎在同一个任务里消费，顺序天然正确。
+pub type PieceSink<'a> = &'a mut (dyn FnMut(StreamPiece) + Send);
+
 #[async_trait]
 pub trait Model: Send + Sync + std::fmt::Debug {
+    /// 一次性拿完整响应。
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError>;
+
+    /// 流式拿响应。默认实现退化成"一次 complete + 一个完整片段"，
+    /// 真实适配器（SDK 支持流式时）应当覆盖它。
+    async fn stream(
+        &self,
+        request: &ModelRequest,
+        sink: PieceSink<'_>,
+    ) -> Result<ModelResponse, ModelError> {
+        let response = self.complete(request).await?;
+        if let Some(reasoning) = &response.reasoning {
+            sink(StreamPiece::Reasoning(reasoning.clone()));
+        }
+        if let Some(text) = &response.text {
+            sink(StreamPiece::Text(text.clone()));
+        }
+        Ok(response)
+    }
 }
 
 /// 按脚本返回的模型：演示、测试、契约对拍用。
@@ -77,5 +118,23 @@ impl Model for ScriptedModel {
         guard
             .pop_front()
             .ok_or_else(|| ModelError::Upstream("脚本已耗尽".to_owned()))
+    }
+
+    /// 把文本按字符切碎，模拟真实流式。
+    async fn stream(
+        &self,
+        request: &ModelRequest,
+        sink: PieceSink<'_>,
+    ) -> Result<ModelResponse, ModelError> {
+        let response = self.complete(request).await?;
+        if let Some(reasoning) = &response.reasoning {
+            sink(StreamPiece::Reasoning(reasoning.clone()));
+        }
+        if let Some(text) = &response.text {
+            for chunk in text.chars().collect::<Vec<_>>().chunks(4) {
+                sink(StreamPiece::Text(chunk.iter().collect()));
+            }
+        }
+        Ok(response)
     }
 }

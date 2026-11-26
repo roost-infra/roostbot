@@ -19,6 +19,14 @@ HTTP (axum) ──► Engine (agent 循环) ──► EventSink ──► SSE
 `GET /api/v1/threads/{id}/events`（SSE，游标 `run:<id>#<seq>`）、`GET /api/v1/runs/{id}`。
 worker 能认领 `jobs` 表里的任务（`SKIP LOCKED` + 租约 + 退避/死信）。
 
+## 现在能跑什么
+
+`POST /api/v1/threads/{id}/messages` 会真的起一个回合：准入 → 引擎跑 loop → 事件经 `RunHub`
+扇出给 `GET …/events` 的 SSE 订阅者，回合结束后帧保留 300 秒可回放（`?after=` / `Last-Event-ID`）。
+
+引擎已实现：流式增量、协作式取消、工具超时、审批（`ApprovalBroker`）、用量累计与预算、
+系统提示词、步骤上限。模型目前是脚本替身（`ScriptedModel`），接真模型时只换 `Model` 实现。
+
 ## 快速开始
 
 ```bash

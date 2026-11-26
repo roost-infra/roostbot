@@ -19,6 +19,8 @@ pub enum AgentStatus {
     Completed,
     Failed,
     Cancelled,
+    /// 暂停等待人工确认（回合结束，但语义上"未完成"）。
+    Interrupted,
 }
 
 /// 一次工具调用的结果摘要（完整结果在 transcript 里）。
@@ -45,6 +47,12 @@ pub enum AgentEvent {
         args: serde_json::Value,
     },
     ToolCallFinished(ToolOutcome),
+    /// 工具执行前需要人工确认（`before_tool` 钩子发出的）。
+    ApprovalRequested {
+        approval_id: crate::approval::ApprovalId,
+        action: String,
+        payload: serde_json::Value,
+    },
     Interrupted {
         reason: String,
         payload: serde_json::Value,

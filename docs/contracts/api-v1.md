@@ -144,7 +144,9 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 | 事件类型 | `turn_started`、`item_started`、`item_delta`、`item_completed`、`turn_completed` |
 | 心跳 | 每 **15s** 一条注释帧 `: ping`（不占 seq，不进历史） |
 | 游标 | 单调递增；跨线程不连续 |
-| 重连 | 从 `Last-Event-ID` 的下一个 seq 续；游标早于保留窗口 → **410**，前端改为 `GET /v1/threads/{id}` 全量重取 |
+| 重连 | `?after=<seq>` 或 `Last-Event-ID: run:<id>#<seq>`，两选一（query 优先）；服务端**回放**该 run 已发出的帧再转实时 |
+| 保留窗口 | 回合结束后帧保留 **300 秒**（内存环形缓冲，最多 10 000 帧）；超出后才 404，前端改为 `GET /v1/threads/{id}` 全量重取 |
+| 结束 | 收到 `turn_completed` 后连接由服务端主动关闭；客户端断线重连可用上面的游标续 |
 | 多线程 | 每个线程一条流；子代理是独立线程，独立流 |
 | 压缩 | **禁止**（`Content-Encoding` 不得为 gzip） |
 

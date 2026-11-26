@@ -82,6 +82,11 @@ pub trait Middleware: Send + Sync + std::fmt::Debug {
         Flow::Continue
     }
 
+    /// 每个工具调用**之前**。审批、限流、工具面校验都挂这里。
+    async fn before_tool(&self, _ctx: &mut TurnCtx<'_>, _call: &crate::message::ToolCall) -> Flow {
+        Flow::Continue
+    }
+
     async fn after_tool(
         &self,
         _ctx: &mut TurnCtx<'_>,
@@ -143,6 +148,20 @@ impl MiddlewareChain {
     pub async fn after_model(&self, ctx: &mut TurnCtx<'_>, response: &mut ModelResponse) -> Flow {
         for middleware in &self.items {
             let flow = middleware.after_model(ctx, response).await;
+            if !flow.is_continue() {
+                return flow;
+            }
+        }
+        Flow::Continue
+    }
+
+    pub async fn before_tool(
+        &self,
+        ctx: &mut TurnCtx<'_>,
+        call: &crate::message::ToolCall,
+    ) -> Flow {
+        for middleware in &self.items {
+            let flow = middleware.before_tool(ctx, call).await;
             if !flow.is_continue() {
                 return flow;
             }

@@ -116,6 +116,22 @@ impl WireMapper {
                     ),
                 }));
             }
+            AgentEvent::ApprovalRequested {
+                action, payload, ..
+            } => {
+                out.extend(self.close_text());
+                let id = ItemId::now();
+                out.push(self.frame(Notification::ItemStarted {
+                    item: self.item(
+                        id,
+                        ItemStatus::Started,
+                        ItemKind::ApprovalRequest {
+                            reason: format!("需要确认 {action}"),
+                            payload: payload.clone(),
+                        },
+                    ),
+                }));
+            }
             AgentEvent::Interrupted { reason, payload } => {
                 out.extend(self.close_text());
                 let id = ItemId::now();
@@ -150,6 +166,7 @@ impl WireMapper {
                         AgentStatus::Completed => TurnStatus::Completed,
                         AgentStatus::Failed => TurnStatus::Failed,
                         AgentStatus::Cancelled => TurnStatus::Cancelled,
+                        AgentStatus::Interrupted => TurnStatus::Interrupted,
                     },
                     error: error.clone(),
                 }));

@@ -9,6 +9,7 @@ pub mod contract;
 pub mod error;
 pub mod router;
 pub mod routes;
+pub mod runs;
 pub mod state;
 
 pub use admission::Admission;

@@ -6,6 +6,7 @@ use roostbot_core::Settings;
 use sqlx::PgPool;
 
 use crate::admission::Admission;
+use crate::runs::RunHub;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -14,6 +15,8 @@ pub struct AppState {
     pub db: Option<PgPool>,
     /// 背压：在飞回合与 SSE 连接共用的预算。
     pub admission: Admission,
+    /// 在飞回合的事件扇出（传输层，不是持久化）。
+    pub runs: RunHub,
 }
 
 impl AppState {
@@ -29,6 +32,7 @@ impl AppState {
             settings: Arc::new(settings),
             db,
             admission,
+            runs: RunHub::new(),
         }
     }
 
@@ -45,6 +49,7 @@ impl std::fmt::Debug for AppState {
             .field("env", &self.settings.env.as_str())
             .field("db", &self.db.is_some())
             .field("max_inflight", &self.admission.limit())
+            .field("active_runs", &self.runs.len())
             .finish()
     }
 }

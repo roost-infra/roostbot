@@ -6,6 +6,8 @@
 //! - 事件通过 `EventSink` 发出，与传输层（SSE / WebSocket）解耦。
 
 pub mod approval;
+pub mod builtin;
+pub mod cancel;
 pub mod engine;
 pub mod event;
 pub mod message;
@@ -18,11 +20,14 @@ pub mod tool;
 pub use approval::{
     ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalId, ApprovalRequest, DenyAllBroker,
 };
+pub use cancel::{CancelFlag, CancelReason, Cancellation, NeverCancel};
 pub use engine::{Engine, EngineError, EngineOutcome};
 pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutcome};
 pub use message::{Message, Role, ToolCall};
 pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
-pub use model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
+pub use model::{
+    Model, ModelError, ModelRequest, ModelResponse, PieceSink, ScriptedModel, StreamPiece, Usage,
+};
 pub use sink::{AgentSink, FanoutSink, MemorySink, NullSink};
 pub use subagent::{
     ParentScope, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner, SubAgentSpec,

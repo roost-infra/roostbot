@@ -41,6 +41,21 @@ Turn 进来
 
 这六个钩子就是"harness"的全部对外形状（内部实现见 `roostbot-agent`）。
 
+### 已经能跑的部分（loop 已落地）
+
+| 能力 | 状态 | 落点 |
+|---|---|---|
+| 流式模型调用（增量 → `item_delta`） | ✅ | `Model::stream` + `Engine` 内回调 |
+| 协作式取消（检查点退出 + 终态事件） | ✅ | `CancelFlag` / `Cancellation` |
+| 工具超时（默认 120s） | ✅ | `Engine::with_tool_timeout` |
+| 工具失败不终止回合 | ✅ | 失败作为 tool 消息回给模型 |
+| 审批（执行前问 `ApprovalBroker`） | ✅ | `builtin::ApprovalGate` + `before_tool` 钩子 |
+| 用量累计与预算上限 | ✅ | `Usage::add` + `builtin::UsageBudget` |
+| 系统提示词注入 | ✅ | `builtin::SystemPrompt` |
+| 步骤上限 | ✅ | `Engine::max_steps` |
+
+**还没有**：压缩、运行时上下文、工具面冻结、记忆、子代理编排（都在 `skeletons.md` 里排队）。
+
 ## 3. 外部 CLI 怎么用：当工具，不当 runtime
 
 Claude Code / Codex / Grok / DSH 仍然可以出现在产品里，但形态变了：

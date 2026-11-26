@@ -1,55 +1,61 @@
-//! 线程与回合的 HTTP 面（骨架）。
+//! 线程与回合的 HTTP 面。
 //!
-//! 这里演示三件与前端契约有关的事：
-//! 1. `POST …/messages` 返回 **202 + `Content-Location`**，前端靠这个头拿到 run_id；
-//! 2. `GET …/events` 是 SSE，用 `id: run:<run_id>#<seq>` 做游标；
-//! 3. **引擎只发内部事件**，映射成前端帧是 `roostbot-wire` 的职责 ——
-//!    HTTP 层不 `match` 引擎的枚举，引擎也不知道 `KeepAlive` 的存在。
+//! 三段职责分得很清：
+//! 1. `POST …/messages` 只做**准入 + 起跑**：占一个回合槽、建广播通道、把引擎扔到后台，
+//!    立刻回 202 与 `Content-Location`；
+//! 2. `GET …/events` 只做**订阅**：从 `RunHub` 拿广播接收端，把帧转成 SSE；
+//! 3. 引擎只发内部事件，映射成前端帧是 `roostbot-wire` 的事。
 
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use roostbot_agent::MiddlewareChain;
-use roostbot_agent::engine::{Engine, EngineOutcome};
+use roostbot_agent::engine::Engine;
 use roostbot_agent::event::AgentScope;
 use roostbot_agent::message::Message;
 use roostbot_agent::middleware::TurnCtx;
 use roostbot_agent::model::{ModelResponse, ScriptedModel};
 use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
-use roostbot_core::TurnId;
-use roostbot_core::{RunId, ThreadId};
+use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::{Frame, frame_id};
 use roostbot_wire::WireMapper;
+use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::broadcast;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::runs::RunHub;
 use crate::state::AppState;
 
-/// 把内部事件映射成帧并推给 SSE 连接。
-struct ChannelSink {
+/// 把内部事件映射成帧，写进 run 的广播通道。
+struct HubSink {
     mapper: std::sync::Mutex<WireMapper>,
-    tx: mpsc::Sender<Frame>,
+    hub: RunHub,
+    run_id: RunId,
 }
 
-impl AgentSink for ChannelSink {
+impl AgentSink for HubSink {
     fn emit(&self, record: roostbot_agent::event::AgentEventRecord) {
-        // 映射器有状态（记住当前打开的 item），所以包了一层锁；
-        // 引擎是单任务驱动的，锁不会竞争，只是为了让 `emit(&self)` 成立。
         let frames = self.mapper.lock().expect("映射器锁未被毒化").push(&record);
-        // 广播失败只意味着客户端走了：引擎不该因此失败。
         for frame in frames {
-            let _ = self.tx.try_send(frame);
+            self.hub.emit(self.run_id, frame);
         }
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SendBody {
+    /// 骨架阶段：直接当成用户消息。真实实现里这是一个请求 DTO（附件、设置、幂等键…）。
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
@@ -57,19 +63,74 @@ fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
         .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))
 }
 
+/// 在后台跑一个回合。骨架用 `ScriptedModel`（回声），接真模型时只换这一行。
+fn spawn_run(state: &AppState, thread_id: ThreadId, run_id: RunId, prompt: String) {
+    state.runs.create(thread_id, run_id);
+    let turn_id = TurnId::now();
+    let hub: RunHub = state.runs.clone();
+    let admission = state.admission.clone();
+
+    tokio::spawn(async move {
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![ModelResponse {
+                text: Some(format!("收到：{prompt}")),
+                usage: roostbot_agent::model::Usage {
+                    input_tokens: prompt.chars().count() as u32,
+                    output_tokens: 8,
+                },
+                ..ModelResponse::default()
+            }])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        );
+
+        let sink = HubSink {
+            mapper: std::sync::Mutex::new(WireMapper::new(
+                AgentScope::root(thread_id, run_id),
+                turn_id,
+            )),
+            hub: hub.clone(),
+            run_id,
+        };
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(thread_id, run_id),
+            vec![Message::user(prompt)],
+            &sink,
+        );
+
+        match engine.run(&mut ctx).await {
+            Ok(outcome) => tracing::info!(%run_id, ?outcome, "回合结束"),
+            Err(err) => tracing::warn!(%run_id, error = %err, "回合失败"),
+        }
+
+        // 归还准入槽位，并给在途订阅者一点时间收完尾巴。
+        admission.release_turn(run_id);
+        hub.retire_later(run_id);
+    });
+}
+
 /// `POST /api/v1/threads/{thread_id}/messages`
 ///
-/// 响应：`202 Accepted`，头里带 `Content-Location: /api/v1/runs/{run_id}`。
+/// 202 + `Content-Location: /api/v1/runs/{run_id}`；槽位满时 429 + `Retry-After`。
 pub async fn post_message(
     State(state): State<AppState>,
     principal: Principal,
     Path(thread_id): Path<String>,
+    body: Option<Json<SendBody>>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     let run_id = RunId::now();
-    // 背压：占不到回合槽就 429，不进入"已接受"状态（也不生成 run）。
+
     state.admission.try_acquire_turn(run_id)?;
+
+    let prompt = body
+        .and_then(|Json(body)| body.message)
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| "hello".to_owned());
+
     tracing::info!(%thread_id, %run_id, user = %principal.user_id, "接受回合");
+    spawn_run(&state, thread_id, run_id, prompt);
 
     let location = format!("/api/v1/runs/{run_id}");
     let mut response = (
@@ -84,62 +145,89 @@ pub async fn post_message(
     Ok(response)
 }
 
-/// `GET /api/v1/threads/{thread_id}/events`
+#[derive(Debug, Deserialize, Default)]
+pub struct EventsQuery {
+    /// 不传就用该线程最近的一个 run。
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// 回放游标：只发 `seq > after` 的帧。等价于 `Last-Event-ID` 头。
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+/// 从 `Last-Event-ID`（`run:<run_id>#<seq>`）里解出 seq。
+fn seq_from_last_event_id(raw: &str) -> Option<u64> {
+    raw.rsplit_once('#')
+        .and_then(|(_, seq)| seq.parse::<u64>().ok())
+}
+
+/// `GET /api/v1/threads/{thread_id}/events[?run_id=…]`
 ///
-/// 演示：跑一个脚本化的回合，把事件实时转成 SSE。真实实现里 run 由 worker 驱动，
-/// 这里只是把"引擎 → 内部事件 → 映射 → 帧 → SSE"这条链路接通。
+/// SSE。游标 `run:<run_id>#<seq>`；run 结束（宽限期过后）流自然结束，
+/// 晚到的客户端会拿到 404 —— 此时应当去 `GET /threads/{id}` 取历史。
 pub async fn stream_events(
     State(state): State<AppState>,
-    principal: Principal,
+    _principal: Principal,
     Path(thread_id): Path<String>,
+    Query(query): Query<EventsQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
-    // 背压：SSE 连接也占预算；拿不到立刻 429，绝不 `acquire().await` 挂住连接。
+
+    let run_id = match query.run_id.as_deref() {
+        Some(raw) => raw
+            .parse::<RunId>()
+            .map_err(|_| ApiError::BadRequest("run_id 不是合法 UUID".to_owned()))?,
+        None => state
+            .runs
+            .latest_for_thread(thread_id)
+            .ok_or_else(|| ApiError::NotFound("该线程没有在跑的回合".to_owned()))?,
+    };
+
+    // SSE 与回合共享同一个预算：连接也要占槽（断开即归还）。
     let permit = state.admission.try_acquire_stream()?;
-    let run_id = RunId::now();
-    let (tx, rx) = mpsc::channel::<Frame>(64);
 
-    let engine = Engine::new(
-        Arc::new(ScriptedModel::new(vec![ModelResponse {
-            text: Some(format!("你好，{}。", principal.user_id)),
-            ..ModelResponse::default()
-        }])),
-        Arc::new(ToolRegistry::new()),
-        MiddlewareChain::new(),
-        4,
-    );
-
-    let turn_id = TurnId::now();
-    let mapper = WireMapper::new(AgentScope::root(thread_id, run_id), turn_id);
-    tokio::spawn(async move {
-        let sink = ChannelSink {
-            mapper: std::sync::Mutex::new(mapper),
-            tx,
-        };
-        let mut ctx = TurnCtx::new(
-            AgentScope::root(thread_id, run_id),
-            vec![Message::user("hello")],
-            &sink,
-        );
-        match engine.run(&mut ctx).await {
-            Ok(EngineOutcome::Completed { .. }) => {}
-            Ok(other) => tracing::info!(?other, "演示回合未正常完成"),
-            Err(err) => tracing::warn!(error = %err, "演示回合失败"),
-        }
+    // 游标优先级：`?after=` > `Last-Event-ID` 头。
+    let after = query.after.or_else(|| {
+        headers
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(seq_from_last_event_id)
     });
 
+    let (replay, mut rx) = state
+        .runs
+        .subscribe(run_id, after)
+        .ok_or_else(|| ApiError::NotFound("run 不存在或已结束".to_owned()))?;
+
     let stream = async_stream::stream! {
-        // permit 随流存活：客户端断开或流结束时 drop，槽位自动归还。
         let _permit = permit;
-        let mut rx = rx;
-        while let Some(frame) = rx.recv().await {
-            let data = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_owned());
-            yield Ok::<_, Infallible>(
-                SseEvent::default()
-                    .id(frame_id(&frame))
-                    .event(frame.notification.type_name())
-                    .data(data),
-            );
+
+        // 1) 先补历史（回放），然后 2) 转实时。
+        for frame in replay {
+            let terminal = is_terminal(&frame);
+            yield Ok::<_, Infallible>(sse_event(&frame));
+            if terminal {
+                return;
+            }
+        }
+
+        loop {
+            match rx.recv().await {
+                Ok(frame) => {
+                    let terminal = is_terminal(&frame);
+                    yield Ok::<_, Infallible>(sse_event(&frame));
+                    // 终态到了：主动收尾，不依赖通道关闭。
+                    if terminal {
+                        break;
+                    }
+                }
+                // 客户端跟不上：跳过丢失的帧，继续发最新的。
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(%run_id, skipped, "SSE 订阅者落后，已跳过若干帧");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
         }
     };
 
@@ -150,7 +238,22 @@ pub async fn stream_events(
     ))
 }
 
-/// `GET /api/v1/runs/{run_id}`：查回合状态（骨架，未接数据库时返回 503）。
+fn is_terminal(frame: &Frame) -> bool {
+    matches!(
+        frame.notification,
+        roostbot_protocol::Notification::TurnCompleted { .. }
+    )
+}
+
+fn sse_event(frame: &Frame) -> SseEvent {
+    let data = serde_json::to_string(frame).unwrap_or_else(|_| "{}".to_owned());
+    SseEvent::default()
+        .id(frame_id(frame))
+        .event(frame.notification.type_name())
+        .data(data)
+}
+
+/// `GET /api/v1/runs/{run_id}`：查回合状态（未接数据库时 503）。
 pub async fn get_run(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
