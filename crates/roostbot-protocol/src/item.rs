@@ -10,7 +10,7 @@
 //! 不用靠"事件顺序 + 自己拼状态"。
 
 pub use roostbot_core::ItemId;
-use roostbot_core::{RunId, ThreadId, TurnId, WorkspaceId};
+use roostbot_core::{BotId, RunId, ThreadId, TurnId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 /// item 的类别与载荷。
@@ -141,6 +141,13 @@ pub struct Thread {
     pub title: Option<String>,
     /// 子代理线程的父线程。
     pub parent_thread_id: Option<ThreadId>,
+    /// 这条线程**属于**哪个 bot 身份（批次 6b）。
+    ///
+    /// `None` 有两种可能：bot 层出现之前的遗留线程（resolver 会在首次使用时
+    /// 盖一次，见 `roostbot-api/src/bot_resolver.rs`），或不再是私聊的线程
+    /// （房间线程的发送者是每轮的成员，不落在线程上）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
     pub settings: ThreadSettings,
     /// RFC 3339。
     pub updated_at: String,

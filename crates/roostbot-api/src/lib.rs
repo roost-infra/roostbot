@@ -8,6 +8,7 @@ pub mod approval_broker;
 pub mod artifacts;
 pub mod auth;
 pub mod automations;
+pub mod bot_resolver;
 pub mod catalog;
 pub mod contract;
 mod conversation;
@@ -24,6 +25,7 @@ pub mod state;
 pub mod turn;
 
 pub use admission::Admission;
+pub use bot_resolver::{ModelChoice, choose_model, guarded_tools, memory_scopes, narrow_tools};
 pub use catalog::{
     CatalogError, ModelCatalog, ModelEntry, ModelFactory, ModelView, ProviderEntry, ResolvedModel,
 };

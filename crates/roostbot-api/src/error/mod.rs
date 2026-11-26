@@ -183,6 +183,15 @@ impl ApiError {
         }
     }
 
+    /// 409 `bot_paused`：bot 已暂停，**不回答**这一轮（批次 6b，对齐 dsalpha）。
+    ///
+    /// 线程、events、历史仍然可读（`threads stay readable`）：被拒的只有"发送"。
+    /// 形状按契约是对象 detail：`{"detail": {"code": "bot_paused", "bot_id": …}}`。
+    #[must_use]
+    pub fn bot_paused(bot_id: uuid::Uuid) -> Self {
+        Self::conflict_with(json!({ "code": "bot_paused", "bot_id": bot_id }))
+    }
+
     /// 409 + 对象 detail。
     #[must_use]
     pub fn conflict_with(detail: serde_json::Value) -> Self {
@@ -317,6 +326,27 @@ impl From<roostbot_store::StoreError> for ApiError {
             StoreError::Unavailable(_) => {
                 tracing::error!(error = %err, "线程存储不可用");
                 Self::ServiceUnavailable(err.to_string())
+            }
+        }
+    }
+}
+
+impl From<roostbot_store::BotStoreError> for ApiError {
+    fn from(err: roostbot_store::BotStoreError) -> Self {
+        use roostbot_store::BotStoreError;
+        match err {
+            // 契约：不区分"不存在"与"无权查看"，统一 404。
+            BotStoreError::NotFound(id) => Self::not_found_with(json!({
+                "code": "bot_not_found",
+                "bot_id": id,
+            })),
+            BotStoreError::Conflict(_) => {
+                tracing::info!(error = %err, "多智能体存储冲突");
+                Self::conflict_with(json!({ "code": "conflict" }))
+            }
+            BotStoreError::Unavailable(_) => {
+                tracing::error!(error = %err, "bot 存储不可用");
+                Self::service_unavailable_with(json!({ "code": "bot_store_unavailable" }))
             }
         }
     }

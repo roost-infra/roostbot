@@ -12,6 +12,7 @@ use roostbot_core::{RunId, ThreadId};
 use roostbot_db::{ItemRepo, RunRepo, RunStatusDb, ThreadRepo};
 use roostbot_protocol::{Thread, TurnStatus};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::{ThreadEvent, ThreadStore};
 use crate::{StoreError, StoredThread};
@@ -61,6 +62,7 @@ impl ThreadStore for PgThreadStore {
             // nil UUID 视为"未指定工作区"，落库为 NULL。
             (!thread.workspace_id.as_uuid().is_nil()).then_some(thread.workspace_id.as_uuid()),
             thread.parent_thread_id.map(|parent| parent.as_uuid()),
+            thread.bot_id.map(|bot| bot.as_uuid()),
         )
         .await
         .map_err(|err| db_error(&err))
@@ -161,6 +163,18 @@ impl ThreadStore for PgThreadStore {
             .map_err(|err| db_error(&err))?
             .map(|row| row.user_id))
     }
+
+    async fn stamp_bot(
+        &self,
+        thread_id: ThreadId,
+        bot_id: Uuid,
+        force: bool,
+    ) -> Result<bool, StoreError> {
+        // 权威在 SQL：`where bot_id is null` 就是"只盖一次"。
+        ThreadRepo::stamp_bot(&self.pool, thread_id, bot_id, force)
+            .await
+            .map_err(|err| db_error(&err))
+    }
 }
 
 /// 数据库行 → 协议线程。遗留行的 `workspace_id` 为空时用 nil UUID 占位。
@@ -177,6 +191,7 @@ fn thread_from_row(row: &roostbot_db::repo::threads::ThreadRow) -> Thread {
         ),
         title: row.title.clone(),
         parent_thread_id: row.parent_thread_id.map(ThreadId::from_uuid),
+        bot_id: row.bot_id.map(roostbot_core::BotId::from_uuid),
         settings,
         updated_at: row.updated_at.clone(),
     }
@@ -203,6 +218,7 @@ mod tests {
             workspace_id: roostbot_core::WorkspaceId::now(),
             title: title.map(ToOwned::to_owned),
             parent_thread_id: None,
+            bot_id: None,
             settings: ThreadSettings::default(),
             updated_at: "2026-11-26T00:00:00Z".to_owned(),
         }

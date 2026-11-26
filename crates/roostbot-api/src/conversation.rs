@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use roostbot_agent::MiddlewareChain;
-use roostbot_agent::builtin::ApprovalGate;
 use roostbot_agent::engine::{Engine, EngineOutcome};
 use roostbot_agent::event::{AgentEventRecord, AgentScope};
 use roostbot_agent::message::Message;
@@ -23,11 +22,12 @@ use roostbot_agent::tool::ToolRegistry;
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::item::Item;
 use roostbot_protocol::{Notification, Turn, TurnStatus};
-use roostbot_store::{HistoryProjection, ProjectionPolicy, ThreadEvent, ThreadStore};
+use roostbot_store::{Bot, HistoryProjection, ProjectionPolicy, ThreadEvent, ThreadStore};
 use roostbot_wire::WireMapper;
 use tokio::sync::mpsc;
 
 use crate::approval_broker::{self, DbApprovalBroker};
+use crate::bot_resolver;
 use crate::error::ApiError;
 use crate::runs::RunHub;
 use crate::state::AppState;
@@ -134,30 +134,67 @@ pub(crate) async fn persist_turn_start(
     Ok(())
 }
 
+/// 起跑一个回合的输入（字段多，打包成一个结构体：`spawn_run` 的签名保持可读，
+/// 也避免"参数多到只能靠位置记"的接线错误）。
+pub(crate) struct RunStart {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub turn_id: TurnId,
+    /// 已投影好的历史（不含本轮的 user 消息，`prompt` 会追加上去）。
+    pub history: Vec<Message>,
+    pub prompt: String,
+    pub model: Arc<dyn Model>,
+    /// 这一轮的身份（批次 6b）；`None` = 没有 bot 层（legacy 行为）。
+    pub bot: Option<Bot>,
+}
+
 /// 在后台跑一个回合。
 ///
 /// turn 与用户消息已经由 [`persist_turn_start`] 写好；这里只负责：引擎产生的 item
 /// 由单条 mpsc 串行写库，回合结束后写 `TurnFinished`，保证 `GET /threads/{id}`
 /// 在回合结束时一定能读到完整历史。
-pub(crate) fn spawn_run(
-    state: &AppState,
-    thread_id: ThreadId,
-    run_id: RunId,
-    turn_id: TurnId,
-    history: Vec<Message>,
-    prompt: String,
-    model: Arc<dyn Model>,
-) {
+pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
+    let RunStart {
+        thread_id,
+        run_id,
+        turn_id,
+        history,
+        prompt,
+        model,
+        bot,
+    } = start;
     state.runs.create(thread_id, run_id);
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
     let store: Arc<dyn ThreadStore> = state.stores.thread.clone();
     // 审批接线（契约 approvals.md §5/§6）：每个 run 一个 broker，
-    // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定
-    // （默认 300s），guarded 工具集合由 `ROOSTBOT_GUARDED_TOOLS` 决定。
+    // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定（默认 300s）。
+    //
+    // 需要审批的工具集合（批次 6b）：由**这一轮的身份**的 `approval` 档决定，
+    // `ROOSTBOT_GUARDED_TOOLS` 只在没有 bot 身份时是 fallback
+    // （见 `bot_resolver::guarded_tools`）。
     let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.stores.approval.clone();
-    let guarded_tools = approval_broker::guarded_tools_from_env();
     let approval_timeout = Duration::from_secs(approval_broker::approval_timeout_secs());
+
+    // 身份的三层装配都在**起跑前**算好，后台任务只拿结果：
+    // 1. 工具面：空的基础注册表 → 按 `tools_allow` / `tools_deny` 过滤。
+    //    v1 的基础注册表是空的（文件 / MCP 工具由批次 5b 注入），所以这里的
+    //    过滤暂时过滤不到任何东西——但装配点已经在了，5b 接上工具后自动生效。
+    let toolset = bot_resolver::narrow_tools(bot.as_ref(), ToolRegistry::new());
+    // 2. 审批档：`ask` / `edits` 需要批，`auto` / `full` 不批（策略仍在工具内生效）。
+    let gate = bot_resolver::approval_gate(
+        Arc::new(DbApprovalBroker::new(
+            approvals,
+            thread_id,
+            run_id,
+            turn_id,
+            approval_timeout,
+        )),
+        bot.as_ref(),
+        approval_timeout,
+    );
+    // 3. 记忆范围：进 `TurnCtx`（v1 只承载，`CompositeFs` 还不按它过滤，见字段文档）。
+    let memory_scopes = bot_resolver::memory_scopes(bot.as_ref());
 
     tokio::spawn(async move {
         let scope = AgentScope::root(thread_id, run_id);
@@ -183,24 +220,15 @@ pub(crate) fn spawn_run(
             persist: persist_tx,
         };
 
-        let broker = Arc::new(DbApprovalBroker::new(
-            approvals,
-            thread_id,
-            run_id,
-            turn_id,
-            approval_timeout,
-        ));
         let mut middlewares = MiddlewareChain::new();
-        middlewares.push(Arc::new(
-            ApprovalGate::new(broker, guarded_tools).with_timeout_secs(approval_timeout.as_secs()),
-        ));
-        let engine = Engine::new(model, Arc::new(ToolRegistry::new()), middlewares, 4);
+        middlewares.push(Arc::new(gate));
+        let engine = Engine::new(model, Arc::new(toolset), middlewares, 4);
 
         let mut messages = history;
         messages.push(Message::user(prompt));
 
         let result = {
-            let mut ctx = TurnCtx::new(scope, messages, &sink);
+            let mut ctx = TurnCtx::new(scope, messages, &sink).with_memory_scopes(memory_scopes);
             engine.run(&mut ctx).await
         };
 

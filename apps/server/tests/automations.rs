@@ -56,6 +56,7 @@ impl Harness {
                     workspace_id: WorkspaceId::now(),
                     title: None,
                     parent_thread_id: None,
+                    bot_id: None,
                     settings: ThreadSettings::default(),
                     updated_at: String::new(),
                 },

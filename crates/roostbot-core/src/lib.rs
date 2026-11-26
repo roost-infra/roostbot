@@ -13,7 +13,7 @@ pub mod usage;
 
 pub use clock::{Clock, SystemClock};
 pub use error::{CoreError, CoreResult};
-pub use id::{ItemId, RunId, ThreadId, TurnId, UserId, WorkspaceId};
+pub use id::{BotId, ItemId, RunId, ThreadId, TurnId, UserId, WorkspaceId};
 pub use page::{Cursor, Page, PageRequest};
 pub use settings::{Env, Settings};
 pub use usage::Usage;

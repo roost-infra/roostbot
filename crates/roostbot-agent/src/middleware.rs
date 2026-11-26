@@ -37,6 +37,16 @@ pub struct TurnCtx<'a> {
     pub scope: AgentScope,
     pub step: u32,
     pub messages: Vec<Message>,
+    /// 本回合的身份带来的**记忆范围**（bot 的 `memory_scopes`）。
+    ///
+    /// 这是"这一轮的身份能看见哪些记忆"的运行时载体：`workspace` = 只工作区记忆，
+    /// `user` = 跨工作区的用户记忆，空 = 没有 bot 身份（legacy，不限制）。
+    ///
+    /// **v1 的限制**：这里只承载范围，`CompositeFs` 的挂载点过滤还没接
+    /// （见 `roostbot-tools/src/fs/composite.rs`，批次 5b 注入工具面时一起做）。
+    /// 也就是说引擎**不会**因为 `memory_scopes` 少了某个范围就拒绝读写对应的
+    /// `.agents/*` 路径——不要把它当成已生效的隔离。
+    pub memory_scopes: Vec<String>,
     sink: &'a dyn AgentSink,
     seq: u64,
 }
@@ -48,9 +58,17 @@ impl<'a> TurnCtx<'a> {
             scope,
             step: 0,
             messages,
+            memory_scopes: Vec::new(),
             sink,
             seq: 0,
         }
+    }
+
+    /// 带上本回合的记忆范围（bot 身份决定，见字段文档）。
+    #[must_use]
+    pub fn with_memory_scopes(mut self, memory_scopes: Vec<String>) -> Self {
+        self.memory_scopes = memory_scopes;
+        self
     }
 
     /// 发一个内部事件，自动带序号。

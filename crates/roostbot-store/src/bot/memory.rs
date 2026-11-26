@@ -14,8 +14,8 @@ use roostbot_core::ThreadId;
 use uuid::Uuid;
 
 use super::{
-    Bot, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite, DmInviteStatus, DmMessage,
-    DmThread, NewBot, Room, RoomRound, now_rfc3339,
+    Bot, BotStatus, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite, DmInviteStatus,
+    DmMessage, DmThread, NewBot, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, now_rfc3339,
 };
 
 #[derive(Debug, Default)]
@@ -49,6 +49,34 @@ impl MemoryBotStore {
     }
 }
 
+impl Inner {
+    /// 名字冲突判定（与 PG 的 `bots_name_per_user` 一致）。
+    ///
+    /// `named` 为真时只和**用户命名**的 analyst 比较：派生 CoS 由服务端命名，
+    /// 不占用用户的命名空间，也不算"这个名字被占了"。
+    fn name_taken(
+        &self,
+        user_id: &str,
+        name: &str,
+        named: bool,
+        exclude: Option<Uuid>,
+    ) -> Option<Uuid> {
+        if !named {
+            return None;
+        }
+        self.bots
+            .values()
+            .find(|existing| {
+                existing.user_id == user_id
+                    && existing.name == name
+                    && existing.role == ROLE_ANALYST
+                    && Some(existing.id) != exclude
+                    && !self.deleted.contains(&existing.id)
+            })
+            .map(|existing| existing.id)
+    }
+}
+
 /// 有序 pair：DM 线程 / 联系人只认 (min, max)。
 fn ordered(bot_x: Uuid, bot_y: Uuid) -> (Uuid, Uuid) {
     if bot_x <= bot_y {
@@ -76,14 +104,14 @@ impl Inner {
 impl BotStore for MemoryBotStore {
     async fn create_bot(&self, bot: NewBot) -> Result<Bot, BotStoreError> {
         let mut inner = self.lock();
-        if inner.bots.values().any(|existing| {
-            existing.user_id == bot.user_id
-                && existing.name == bot.name
-                && !inner.deleted.contains(&existing.id)
-        }) {
+        // 与 PG 的 `bots_name_per_user`（`role = 'analyst'`）一致：CoS 由服务端命名，
+        // 不占用用户命名空间。
+        if let Some(existing) =
+            inner.name_taken(&bot.user_id, &bot.name, bot.role == ROLE_ANALYST, None)
+        {
             return Err(BotStoreError::Conflict(format!(
-                "用户 {} 已有名为 {} 的 bot",
-                bot.user_id, bot.name
+                "用户 {} 已有名为 {} 的 bot（{}）",
+                bot.user_id, bot.name, existing
             )));
         }
         let bot = bot.into_bot(now_rfc3339());
@@ -97,6 +125,17 @@ impl BotStore for MemoryBotStore {
             return Ok(None);
         }
         Ok(inner.bots.get(&bot_id).cloned())
+    }
+
+    async fn bot_for_user(
+        &self,
+        user_id: &str,
+        bot_id: Uuid,
+    ) -> Result<Option<Bot>, BotStoreError> {
+        Ok(self
+            .get_bot(bot_id)
+            .await?
+            .filter(|bot| bot.user_id == user_id))
     }
 
     async fn list_bots(&self, user_id: &str, limit: usize) -> Result<Vec<Bot>, BotStoreError> {
@@ -122,28 +161,83 @@ impl BotStore for MemoryBotStore {
         if inner.deleted.contains(&bot.id) || !inner.bots.contains_key(&bot.id) {
             return Err(BotStoreError::NotFound(bot.id));
         }
-        let name_taken = inner.bots.values().any(|existing| {
-            existing.id != bot.id
-                && existing.user_id == bot.user_id
-                && existing.name == bot.name
-                && !inner.deleted.contains(&existing.id)
-        });
-        if name_taken {
+        if let Some(existing) = inner.name_taken(
+            &bot.user_id,
+            &bot.name,
+            bot.role == ROLE_ANALYST,
+            Some(bot.id),
+        ) {
             return Err(BotStoreError::Conflict(format!(
-                "用户 {} 已有名为 {} 的 bot",
-                bot.user_id, bot.name
+                "用户 {} 已有名为 {} 的 bot（{}）",
+                bot.user_id, bot.name, existing
             )));
         }
         let existing = inner
             .bots
             .get_mut(&bot.id)
             .ok_or(BotStoreError::NotFound(bot.id))?;
+        // 整体覆写（与 PG 的 `update` 一致）：可编辑字段就是身份层的全部列。
+        existing.workspace_id = bot.workspace_id;
         existing.name = bot.name;
         existing.role = bot.role;
         existing.runtime = bot.runtime;
+        existing.persona = bot.persona;
+        existing.avatar = bot.avatar;
+        existing.provider = bot.provider;
         existing.model = bot.model;
+        existing.skills = bot.skills;
+        existing.tools_allow = bot.tools_allow;
+        existing.tools_deny = bot.tools_deny;
+        existing.approval = bot.approval;
+        existing.memory_scopes = bot.memory_scopes;
+        existing.status = bot.status;
+        existing.primary_thread_id = bot.primary_thread_id;
         existing.updated_at = now_rfc3339();
         Ok(existing.clone())
+    }
+
+    async fn default_bot_for_workspace(
+        &self,
+        workspace_id: Uuid,
+        role: &str,
+    ) -> Result<Option<Bot>, BotStoreError> {
+        let inner = self.lock();
+        let mut candidates: Vec<&Bot> = inner
+            .bots
+            .values()
+            .filter(|bot| {
+                bot.workspace_id == Some(workspace_id)
+                    && bot.role == role
+                    && !inner.deleted.contains(&bot.id)
+            })
+            .collect();
+        // 与 PG 的 `order by created_at, id` 一致：默认身份必须确定。
+        candidates.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then(left.id.cmp(&right.id))
+        });
+        Ok(candidates.first().map(|bot| (*bot).clone()))
+    }
+
+    async fn ensure_chief_of_staff(&self, bot: NewBot) -> Result<Bot, BotStoreError> {
+        let mut inner = self.lock();
+        // 近路：已经有活的 CoS（锁内判断，对应 PG 的 on conflict 输赢两支）。
+        if let Some(existing) = inner
+            .bots
+            .values()
+            .find(|existing| {
+                existing.user_id == bot.user_id
+                    && existing.role == ROLE_CHIEF_OF_STAFF
+                    && !inner.deleted.contains(&existing.id)
+            })
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let bot = bot.into_bot(now_rfc3339());
+        inner.bots.insert(bot.id, bot.clone());
+        Ok(bot)
     }
 
     async fn delete_bot(&self, bot_id: Uuid, user_id: &str) -> Result<bool, BotStoreError> {
@@ -157,6 +251,10 @@ impl BotStore for MemoryBotStore {
             return Ok(false);
         }
         inner.deleted.insert(bot_id);
+        // 与 PG 一致：软删同时收成 `paused`，删掉的 bot 不能"还在回答"。
+        if let Some(bot) = inner.bots.get_mut(&bot_id) {
+            bot.status = BotStatus::Paused;
+        }
         Ok(true)
     }
 

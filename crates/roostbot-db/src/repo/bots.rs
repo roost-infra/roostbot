@@ -1,10 +1,16 @@
-//! bot 仓储（迁移 `0010_bots.sql`）。
+//! bot 仓储（迁移 `0010_bots.sql` + `0021_bot_identity.sql`）。
 //!
 //! 并发原语：
-//! - `bots_name_per_user` 部分唯一索引（`deleted_at is null`）保证同一用户的活 bot
-//!   名字唯一；重复创建由数据库拒绝（23505 → 由 store 翻成 Conflict）；
+//! - `bots_name_per_user` 部分唯一索引（`deleted_at is null and role = 'analyst'`）
+//!   保证同一用户的**用户命名** bot 名字唯一；CoS 由服务端命名，独占自己的命名空间；
+//! - `bots_one_chief_of_staff` 部分唯一索引（`role = 'chief_of_staff' and deleted_at is null`）
+//!   保证一个用户只有一个活的 CoS，也是 `ensure_chief_of_staff` 的 `on conflict` 目标；
 //! - 删除是**软删**（`deleted_at = now()`），读接口一律带 `deleted_at is null`，
 //!   行保留可审计；名字因此可以在软删后复用。
+//!
+//! JSONB 列（avatar / skills / tools_allow / tools_deny / memory_scopes）在这一层
+//! 用 `serde_json::Value` 透传：校验与默认值在领域层（`roostbot-store`）做，
+//! 仓储不猜语义。
 
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -13,18 +19,40 @@ use uuid::Uuid;
 pub struct BotRow {
     pub id: Uuid,
     pub user_id: String,
+    /// 归属的工作区（Home 的 bot 也有归属）。存量行为 `NULL`（见迁移 0021）。
+    pub workspace_id: Option<Uuid>,
     pub name: String,
     pub role: String,
     pub runtime: String,
+    pub persona: String,
+    pub avatar: serde_json::Value,
+    pub provider: Option<String>,
     pub model: Option<String>,
+    pub skills: serde_json::Value,
+    pub tools_allow: serde_json::Value,
+    pub tools_deny: serde_json::Value,
+    /// `ask` / `edits` / `auto` / `full`（数据库 check 保证取值）。
+    pub approval: String,
+    pub memory_scopes: serde_json::Value,
+    /// `active` / `paused`（数据库 check 保证取值）。
+    pub status: String,
+    pub primary_thread_id: Option<Uuid>,
+    pub created_by: String,
     /// RFC 3339（SQL 里 `::text`）。
     pub created_at: String,
     pub updated_at: String,
 }
 
-const BOT_COLUMNS: &str = "id, user_id, name, role, runtime, model, \
+const BOT_COLUMNS: &str = "id, user_id, workspace_id, name, role, runtime, persona, avatar, \
+                           provider, model, skills, tools_allow, tools_deny, approval, \
+                           memory_scopes, status, primary_thread_id, created_by, \
                            to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                            to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at";
+
+/// 可编辑字段的 SQL 片段（create 与 update 共用一份，避免两处漂移）。
+const BOT_WRITE_COLUMNS: &str = "id, user_id, workspace_id, name, role, runtime, persona, avatar, \
+                                 provider, model, skills, tools_allow, tools_deny, approval, \
+                                 memory_scopes, status, primary_thread_id, created_by";
 
 #[derive(Debug, Clone, Default)]
 pub struct BotRepo;
@@ -32,15 +60,28 @@ pub struct BotRepo;
 impl BotRepo {
     pub async fn create(pool: &PgPool, bot: &BotRow) -> Result<BotRow, sqlx::Error> {
         sqlx::query_as::<_, BotRow>(&format!(
-            "insert into bots (id, user_id, name, role, runtime, model) \
-             values ($1, $2, $3, $4, $5, $6) returning {BOT_COLUMNS}"
+            "insert into bots ({BOT_WRITE_COLUMNS}) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
+             returning {BOT_COLUMNS}"
         ))
         .bind(bot.id)
         .bind(&bot.user_id)
+        .bind(bot.workspace_id)
         .bind(&bot.name)
         .bind(&bot.role)
         .bind(&bot.runtime)
+        .bind(&bot.persona)
+        .bind(&bot.avatar)
+        .bind(&bot.provider)
         .bind(&bot.model)
+        .bind(&bot.skills)
+        .bind(&bot.tools_allow)
+        .bind(&bot.tools_deny)
+        .bind(&bot.approval)
+        .bind(&bot.memory_scopes)
+        .bind(&bot.status)
+        .bind(bot.primary_thread_id)
+        .bind(&bot.created_by)
         .fetch_one(pool)
         .await
     }
@@ -69,10 +110,77 @@ impl BotRepo {
         .await
     }
 
+    /// 一个工作区的默认 bot（`role` 通常是 `analyst`）：最老的那个是默认。
+    ///
+    /// `order by created_at, id` 而不是不带序的 `limit 1`：默认身份必须**确定**，
+    /// 否则同一工作区的两个回合可能跑在不同的 bot 上。
+    pub async fn default_for_workspace(
+        pool: &PgPool,
+        workspace_id: Uuid,
+        role: &str,
+    ) -> Result<Option<BotRow>, sqlx::Error> {
+        sqlx::query_as::<_, BotRow>(&format!(
+            "select {BOT_COLUMNS} from bots \
+             where workspace_id = $1 and role = $2 and deleted_at is null \
+             order by created_at, id limit 1"
+        ))
+        .bind(workspace_id)
+        .bind(role)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 用户的 Chief of Staff：有就取，没有就建。
+    ///
+    /// `on conflict (user_id) where role = 'chief_of_staff' and deleted_at is null`
+    /// 命中部分唯一索引 `bots_one_chief_of_staff`：并发懒创建由数据库收敛成一行，
+    /// 输的那一方走后面的 `select` 拿到赢家的行。
+    pub async fn ensure_chief_of_staff(pool: &PgPool, bot: &BotRow) -> Result<BotRow, sqlx::Error> {
+        let inserted = sqlx::query_as::<_, BotRow>(&format!(
+            "insert into bots ({BOT_WRITE_COLUMNS}) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
+             on conflict (user_id) where role = 'chief_of_staff' and deleted_at is null do nothing \
+             returning {BOT_COLUMNS}"
+        ))
+        .bind(bot.id)
+        .bind(&bot.user_id)
+        .bind(bot.workspace_id)
+        .bind(&bot.name)
+        .bind(&bot.role)
+        .bind(&bot.runtime)
+        .bind(&bot.persona)
+        .bind(&bot.avatar)
+        .bind(&bot.provider)
+        .bind(&bot.model)
+        .bind(&bot.skills)
+        .bind(&bot.tools_allow)
+        .bind(&bot.tools_deny)
+        .bind(&bot.approval)
+        .bind(&bot.memory_scopes)
+        .bind(&bot.status)
+        .bind(bot.primary_thread_id)
+        .bind(&bot.created_by)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(row) = inserted {
+            return Ok(row);
+        }
+        sqlx::query_as::<_, BotRow>(&format!(
+            "select {BOT_COLUMNS} from bots \
+             where user_id = $1 and role = 'chief_of_staff' and deleted_at is null \
+             order by created_at, id limit 1"
+        ))
+        .bind(&bot.user_id)
+        .fetch_one(pool)
+        .await
+    }
+
     /// 整体覆写可编辑字段；不存在或已软删时返回 `None`。
     pub async fn update(pool: &PgPool, bot: &BotRow) -> Result<Option<BotRow>, sqlx::Error> {
         sqlx::query_as::<_, BotRow>(&format!(
-            "update bots set name = $2, role = $3, runtime = $4, model = $5, \
+            "update bots set name = $2, role = $3, runtime = $4, persona = $5, avatar = $6, \
+                 provider = $7, model = $8, skills = $9, tools_allow = $10, tools_deny = $11, \
+                 approval = $12, memory_scopes = $13, status = $14, primary_thread_id = $15, \
                  updated_at = now() \
              where id = $1 and deleted_at is null returning {BOT_COLUMNS}"
         ))
@@ -80,19 +188,31 @@ impl BotRepo {
         .bind(&bot.name)
         .bind(&bot.role)
         .bind(&bot.runtime)
+        .bind(&bot.persona)
+        .bind(&bot.avatar)
+        .bind(&bot.provider)
         .bind(&bot.model)
+        .bind(&bot.skills)
+        .bind(&bot.tools_allow)
+        .bind(&bot.tools_deny)
+        .bind(&bot.approval)
+        .bind(&bot.memory_scopes)
+        .bind(&bot.status)
+        .bind(bot.primary_thread_id)
         .fetch_optional(pool)
         .await
     }
 
     /// 软删：只有 owner 能删；返回是否真的改了一行。
+    ///
+    /// 同时把 `status` 收成 `paused`：软删的 bot 不能以任何方式"还在回答"。
     pub async fn soft_delete(
         pool: &PgPool,
         bot_id: Uuid,
         user_id: &str,
     ) -> Result<bool, sqlx::Error> {
         let rows = sqlx::query(
-            "update bots set deleted_at = now(), updated_at = now() \
+            "update bots set deleted_at = now(), status = 'paused', updated_at = now() \
              where id = $1 and user_id = $2 and deleted_at is null",
         )
         .bind(bot_id)

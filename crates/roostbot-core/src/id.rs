@@ -70,6 +70,7 @@ id_type!(
 );
 id_type!(UserId, "账号 id。");
 id_type!(WorkspaceId, "工作区 id（文件与配额的边界）。");
+id_type!(BotId, "一个 bot 身份：线程属于它（见批次 6b）。");
 
 #[cfg(test)]
 mod tests {

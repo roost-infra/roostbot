@@ -1,0 +1,1263 @@
+//! 回合的身份：**这一轮以哪个 bot 的身份跑**（批次 6b）。
+//!
+//! 对齐 dsalpha `src/server/services/bots/resolver.py`：bot 是会话层的身份，
+//! 线程属于它。每回合入口（`POST /threads/{id}/messages` 与 `automation_fire`
+//! 共用的 `turn::start_turn`）先问这里一次，答案决定四件事：
+//!
+//! 1. **哪个模型**（身份带模型，见 [`choose_model`]）；
+//! 2. **工具面**（`tools_allow` / `tools_deny`，见 [`narrow_tools`]）；
+//! 3. **哪些工具要审批**（`approval` 档，见 [`guarded_tools`]）；
+//! 4. **记忆范围**（`memory_scopes`，见 [`memory_scopes`]，v1 只进运行时上下文）。
+//!
+//! ## resolver 的四个分支（顺序是契约）
+//!
+//! 1. 线程自己带 `bot_id` → 用它（bot 已删或不属于这个用户 → 落到地方默认，并改绑；
+//!    被暂停 → 409，见任务 D 的 [`ApiError::bot_paused`]）；
+//! 2. 否则该**工作区**的默认 analyst（最老的那一个，见
+//!    [`roostbot_store::BotStore::default_bot_for_workspace`]）；
+//! 3. 否则是 Home → **懒创建** `chief_of_staff`（`created_by = "system"`），之后直接复用；
+//! 4. 都没有 → `None`：**不报错**。legacy 线程（bot 层之前的行）照旧跑，
+//!    只是没有身份可言。
+//!
+//! 命中后，若线程还没有 `bot_id`，**盖一次**
+//! （`update threads set bot_id = $1 where id = $2 and bot_id is null`），
+//! 之后不再写：`stamp_bot(..., force = false)` 的 SQL 在数据库里保证这一点。
+//!
+//! 与 dsalpha 的两处**有意差异**（都需要 Lead 拍板，见 PR 说明）：
+//! - 非 Home 工作区**不**懒创建 analyst（dsalpha 的 `ensure_workspace_bot` 会建）。
+//!   我们的分析师由迁移回填、或用户显式 `POST /bots` 建；一个没有 analyst 的工作区
+//!   继续按 legacy 跑（分支 4 才可达，且不会偷偷多出一行身份）。
+//! - bot 行对**存量** 0010 行允许 `workspace_id` 为空（迁移里只能回填到 Home）；
+//!   所以"bot 属于别的地方"这条只在 bot 有 workspace 时才判。
+//!
+//! ## paused 的边界
+//!
+//! `paused` 的 bot **不回答**：发送被拒（409 `bot_paused`），但线程、events、历史
+//! 仍然可读（dsalpha：threads stay readable）。拒绝发生在**盖章之前**：
+//! 一次被拒的发送不该留下归属写入。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use roostbot_agent::builtin::ApprovalGate;
+use roostbot_agent::tool::ToolRegistry;
+use roostbot_core::ThreadId;
+use roostbot_protocol::Workspace;
+use roostbot_store::{ApprovalMode, Bot, BotStatus, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, StoreError};
+
+use crate::approval_broker::{self, DEFAULT_GUARDED_TOOLS};
+use crate::conversation::home_workspace;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// Home 工作区的名字。`workspaces_one_home_per_user` 这个部分唯一索引就是按它定义的
+/// （迁移 `0004_workspaces.sql`），所以"是不是 Home"判定读名字，不读 id。
+pub const HOME_WORKSPACE_NAME: &str = "home";
+
+/// Home 的派生身份名（对齐 dsalpha 的 `ensure_home_bot`）。
+///
+/// 名字只用于展示；真正的不变量是 `(user_id, role = 'chief_of_staff')` 上的部分唯一索引。
+pub const CHIEF_OF_STAFF_NAME: &str = "Chief of Staff";
+
+/// 懒创建 CoS 时记的创建者：它不是任何一个用户"手建"的 bot。
+pub const SYSTEM_CREATOR: &str = "system";
+
+/// 这间工作区是不是 Home（Home 的默认身份是 CoS，不是 analyst）。
+#[must_use]
+pub fn is_home_workspace(workspace: &Workspace) -> bool {
+    workspace.name == HOME_WORKSPACE_NAME
+}
+
+/// 这一轮以哪个 bot 的身份跑；`None` = 没有 bot 层（legacy 行为，不报错）。
+///
+/// `workspace` 是这一轮所在的**地方**：`None` 或 Home 都按 Home 处理
+/// （dsalpha 的约定：`workspace = None` 就是 Home）。
+///
+/// 错误只有两种：存储不可用（5xx），以及命中的 bot 已暂停（409 `bot_paused`）。
+pub async fn resolve_turn_bot(
+    state: &AppState,
+    user_id: &str,
+    thread_id: ThreadId,
+    workspace: Option<&Workspace>,
+) -> Result<Option<Bot>, ApiError> {
+    let thread = match state.stores.thread.load(thread_id).await {
+        Ok(stored) => stored.thread,
+        // 新线程（首次发消息）：还没有行，谈不上"线程带身份"。
+        Err(StoreError::NotFound(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
+    let carried = thread.as_ref().and_then(|thread| thread.bot_id);
+
+    let mut rebind = false;
+    let mut bot = None;
+    if let Some(carried) = carried {
+        bot = state
+            .stores
+            .bots
+            .bot_for_user(user_id, carried.as_uuid())
+            .await?;
+        if bot.is_none() {
+            // 线程带的 bot 已经不解析（软删 / 别人的账号）：线程不能留在
+            // "指向空"的状态，改绑到地方的默认身份。
+            rebind = true;
+            tracing::warn!(
+                %thread_id,
+                bot_id = %carried,
+                "线程带的 bot 已删或不属于该用户，改绑地方的默认身份"
+            );
+        }
+    }
+
+    if bot.is_none() {
+        bot = default_bot(state, user_id, workspace).await?;
+        // 原身份不解析时才需要覆盖；legacy（从来没盖过）只盖一次。
+        rebind |= carried.is_some();
+    }
+
+    let Some(bot) = bot else {
+        // legacy 线程：没有身份也照旧跑，不报错。
+        tracing::debug!(%thread_id, "没有 bot 身份，按 legacy 行为跑这一轮");
+        return Ok(None);
+    };
+
+    if bot.status == BotStatus::Paused {
+        // 拒绝在盖章之前：被拒的发送不该留下归属写入。
+        return Err(ApiError::bot_paused(bot.id));
+    }
+
+    if let Some(thread) = &thread
+        && thread.bot_id.map(|carried| carried.as_uuid()) != Some(bot.id)
+    {
+        // 归属元数据写失败不拦回合（dsalpha 同口径：never fail a turn over a
+        // provenance write）。
+        match state
+            .stores
+            .thread
+            .stamp_bot(thread_id, bot.id, rebind)
+            .await
+        {
+            Ok(true) => tracing::info!(%thread_id, bot_id = %bot.id, "线程身份已盖章"),
+            Ok(false) => tracing::debug!(%thread_id, "线程身份已被其它回合盖上，保留它"),
+            Err(err) => {
+                tracing::warn!(%thread_id, bot_id = %bot.id, error = %err, "线程身份盖章失败");
+            }
+        }
+    }
+
+    Ok(Some(bot))
+}
+
+/// 地方的默认身份：Home 是 CoS（懒创建），其它工作区是它的 analyst。
+async fn default_bot(
+    state: &AppState,
+    user_id: &str,
+    workspace: Option<&Workspace>,
+) -> Result<Option<Bot>, ApiError> {
+    if let Some(workspace) = workspace
+        && !is_home_workspace(workspace)
+    {
+        // 别人的地方：不代它回答（身份跨用户 = 越权）。
+        if workspace.owner_id != user_id {
+            tracing::info!(
+                workspace_id = %workspace.id,
+                "工作区不属于这个用户，没有可用的默认身份"
+            );
+            return Ok(None);
+        }
+        return Ok(state
+            .stores
+            .bots
+            .default_bot_for_workspace(workspace.id.as_uuid(), ROLE_ANALYST)
+            .await?);
+    }
+    ensure_home_bot(state, user_id).await.map(Some)
+}
+
+/// 用户的 CoS：有就取；没有就用**这个用户自己的 Home 工作区**建一行。
+///
+/// 幂等由数据库收敛（`bots_one_chief_of_staff` 部分唯一索引 + `on conflict`），
+/// 所以并发懒创建只会留下一行。
+async fn ensure_home_bot(state: &AppState, user_id: &str) -> Result<Bot, ApiError> {
+    let home = state
+        .stores
+        .workspace
+        .ensure_home(home_workspace(state, user_id))
+        .await?;
+    let bot = state
+        .stores
+        .bots
+        .ensure_chief_of_staff(roostbot_store::NewBot {
+            id: uuid::Uuid::now_v7(),
+            user_id: user_id.to_owned(),
+            workspace_id: Some(home.id.as_uuid()),
+            name: CHIEF_OF_STAFF_NAME.to_owned(),
+            role: ROLE_CHIEF_OF_STAFF.to_owned(),
+            runtime: "harness".to_owned(),
+            persona: String::new(),
+            avatar: serde_json::json!({}),
+            provider: None,
+            model: None,
+            skills: Vec::new(),
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
+            approval: ApprovalMode::Ask,
+            memory_scopes: roostbot_store::DEFAULT_MEMORY_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            status: BotStatus::Active,
+            primary_thread_id: None,
+            created_by: SYSTEM_CREATOR.to_owned(),
+        })
+        .await?;
+    Ok(bot)
+}
+
+// ------------------------------------------------------------------ 模型
+
+/// 一回合实际用的模型，以及它是不是**线程自己的**设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// 送进目录校验、最终构造 `dyn Model` 的 key。
+    pub selected: String,
+    /// `true` = 模型来自 bot 身份，**不要**写进线程设置（见 [`choose_model`]）。
+    pub from_bot: bool,
+}
+
+/// 模型优先级：**bot 的 model > 线程设置 > 请求 > 目录默认**。
+///
+/// 语义是"以谁的身份跑"：身份带模型，所以 bot 定了模型时，线程设置与请求里的
+/// model 都被它盖过（请求被忽略，记一条 debug 日志——那不是线程设置，谈不上
+/// "线程模型不可变"）。
+///
+/// 反过来，`from_bot = false` 时调用方要把 `selected` 落进线程设置：线程级 model
+/// 仍然**不可改**（`ApiError::ModelImmutable` 管的是这一层）。这就是两类模型的
+/// 区别：换掉 bot 的 model（`PATCH /bots/{id}`）下一回合就生效，不算"改线程"；
+/// 给线程换模型仍然只有"新线程"这一条路。
+#[must_use]
+pub fn choose_model(
+    bot: Option<&Bot>,
+    thread_model: Option<&str>,
+    requested: Option<&str>,
+    default_key: &str,
+) -> ModelChoice {
+    if let Some(model) = bot
+        .and_then(|bot| bot.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        if requested.is_some_and(|requested| requested != model) {
+            tracing::debug!(
+                bot_model = model,
+                requested,
+                "请求的 model 被 bot 身份覆盖（身份带模型）"
+            );
+        }
+        return ModelChoice {
+            selected: model.to_owned(),
+            from_bot: true,
+        };
+    }
+    let selected = requested.or(thread_model).unwrap_or(default_key);
+    ModelChoice {
+        selected: selected.to_owned(),
+        from_bot: false,
+    }
+}
+
+// ------------------------------------------------------------------ 工具面
+
+/// 按 bot 的工具面政策过滤 registry：**先 allow（非空 = 白名单），再减 deny**。
+///
+/// 过滤发生在**构造工具集**时，不在工具内部判断（dsalpha `tools/bots/scope.py`
+/// 同口径）：被滤掉的工具对模型不可见，而不是调用时才被拒——模型不该被诱导
+/// 去调一个注定失败的签名。
+///
+/// `allow` 为空 = 全集；`deny` 永远压过 `allow`；两个都空 = 原样返回。
+/// 注册表里没有的名字（插件卸了、批次 5b 还没接上的工具）自然被忽略。
+#[must_use]
+pub fn narrow_tools(bot: Option<&Bot>, registry: ToolRegistry) -> ToolRegistry {
+    let Some(bot) = bot else {
+        return registry;
+    };
+    if bot.tools_allow.is_empty() && bot.tools_deny.is_empty() {
+        return registry;
+    }
+    let allow: HashSet<&str> = bot
+        .tools_allow
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let deny: HashSet<&str> = bot
+        .tools_deny
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .collect();
+    for spec in registry.specs() {
+        let name = spec.name.as_str();
+        let kept = (allow.is_empty() || allow.contains(name)) && !deny.contains(name);
+        if !kept {
+            registry.unregister(name);
+        }
+    }
+    registry
+}
+
+// ------------------------------------------------------------------ 审批
+
+/// 这一轮**哪些工具需要人工批准**：由 bot 的 `approval` 档决定，
+/// 覆盖 `ROOSTBOT_GUARDED_TOOLS`（env 只在没有 bot 身份时是 fallback）。
+///
+/// | 档位 | 需要审批的工具 |
+/// |------|----------------|
+/// | `ask` | guarded 面 = env 配置的集合 ∪ 默认三个写工具（env 没配时就是默认三个） |
+/// | `edits` | 只写类：`write_file` / `run_command` / `publish_artifact` |
+/// | `auto` / `full` | 空集合：不产生审批 item |
+///
+/// `ask` 与 `edits` 在默认配置下**是同一集合**（默认 guarded 就是那三个写工具）；
+/// 差别只在 env 额外配了别的工具时显形。这是"guarded 面"与"写类子集"的本义，
+/// 不是两者写反了。
+///
+/// **审批关掉不等于策略关掉**：`auto` / `full` 下 `ExecPolicy` 的 `Forbidden` 与
+/// 工作区的 `access` 仍然在工具内部生效（见 `roostbot-sandbox` / `roostbot-tools`），
+/// 审批只是"要不要问人"这一层。
+#[must_use]
+pub fn guarded_tools(bot: Option<&Bot>) -> Vec<String> {
+    let fallback = approval_broker::guarded_tools_from_env();
+    let Some(bot) = bot else {
+        return fallback;
+    };
+    let mut tools = match bot.approval {
+        ApprovalMode::Ask => {
+            let mut union = fallback;
+            for name in DEFAULT_GUARDED_TOOLS {
+                if !union.iter().any(|tool| tool == name) {
+                    union.push((*name).to_owned());
+                }
+            }
+            union
+        }
+        ApprovalMode::Edits => DEFAULT_GUARDED_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        ApprovalMode::Auto | ApprovalMode::Full => Vec::new(),
+    };
+    // 空名字会让 `starts_with("")` 命中一切：装配期就丢掉，别让它变成"全都批"。
+    tools.retain(|tool| !tool.trim().is_empty());
+    tools
+}
+
+/// 本回合的审批中间件（`spawn_run` 与回合级测试共用同一条装配路径）。
+#[must_use]
+pub fn approval_gate(
+    broker: Arc<dyn roostbot_agent::approval::ApprovalBroker>,
+    bot: Option<&Bot>,
+    timeout: Duration,
+) -> ApprovalGate {
+    ApprovalGate::new(broker, guarded_tools(bot)).with_timeout_secs(timeout.as_secs())
+}
+
+// ------------------------------------------------------------------ 记忆
+
+/// 本回合的记忆范围（`memory_scopes`）。
+///
+/// **v1 的实际支持程度**：范围只被放进运行时上下文（`TurnCtx::memory_scopes`），
+/// `CompositeFs` 还没有按它过滤挂载点——所以它现在**不构成隔离**。
+/// 空 = 没有身份（legacy），不限制。批次 5b 接工具面时在构造 `CompositeFs`
+/// 的地方按这个集合挑挂载点，限制才真正生效（见 `TurnCtx` 的字段文档与 TODO）。
+#[must_use]
+pub fn memory_scopes(bot: Option<&Bot>) -> Vec<String> {
+    bot.map(|bot| {
+        bot.memory_scopes
+            .iter()
+            .map(|scope| scope.trim().to_owned())
+            .filter(|scope| !scope.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use roostbot_agent::MiddlewareChain;
+    use roostbot_agent::approval::{
+        ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalRequest,
+    };
+    use roostbot_agent::engine::{Engine, EngineOutcome};
+    use roostbot_agent::event::{AgentEvent, AgentScope};
+    use roostbot_agent::message::Message;
+    use roostbot_agent::middleware::TurnCtx;
+    use roostbot_agent::model::{ModelResponse, ScriptedModel, Usage};
+    use roostbot_agent::sink::MemorySink;
+    use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
+    use roostbot_core::{Env, RunId, Settings, ThreadId, WorkspaceId};
+    use roostbot_policy::{Decision, ExecPolicy, PrefixRule};
+    use roostbot_protocol::item::ThreadSettings;
+    use roostbot_protocol::workspace::{WorkspaceAccess, WorkspaceStatus};
+    use roostbot_protocol::{Thread, Workspace};
+    use roostbot_store::{
+        Bot, BotStatus, DEFAULT_MEMORY_SCOPES, MemoryThreadStore, NewBot, ROLE_ANALYST,
+        ROLE_CHIEF_OF_STAFF,
+    };
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const USER: &str = "user-6b";
+
+    fn test_settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join("roostbot-bot-identity-tests"),
+            market_base_url: None,
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn state() -> AppState {
+        AppState::builder(test_settings(), None).build()
+    }
+
+    /// 需要断言"盖了几次章"的用例：把内存线程存储的句柄留下来。
+    fn state_with_threads() -> (AppState, Arc<MemoryThreadStore>) {
+        let threads = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(threads.clone())
+            .build();
+        (state, threads)
+    }
+
+    fn workspace(owner: &str, name: &str) -> Workspace {
+        Workspace {
+            id: WorkspaceId::now(),
+            owner_id: owner.to_owned(),
+            name: name.to_owned(),
+            description: None,
+            access: WorkspaceAccess::WorkspaceWrite,
+            root_path: std::env::temp_dir()
+                .join(format!("roostbot-6b-{}", Uuid::now_v7()))
+                .to_string_lossy()
+                .into_owned(),
+            status: WorkspaceStatus::Ready,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn new_bot(user: &str, name: &str, role: &str, workspace_id: Option<Uuid>) -> NewBot {
+        NewBot {
+            id: Uuid::now_v7(),
+            user_id: user.to_owned(),
+            workspace_id,
+            name: name.to_owned(),
+            role: role.to_owned(),
+            runtime: "harness".to_owned(),
+            persona: String::new(),
+            avatar: json!({}),
+            provider: None,
+            model: None,
+            skills: Vec::new(),
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
+            approval: ApprovalMode::Ask,
+            memory_scopes: DEFAULT_MEMORY_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            status: BotStatus::Active,
+            primary_thread_id: None,
+            created_by: user.to_owned(),
+        }
+    }
+
+    fn thread_in(workspace_id: WorkspaceId, bot: Option<Uuid>) -> Thread {
+        Thread {
+            id: ThreadId::now(),
+            workspace_id,
+            title: None,
+            parent_thread_id: None,
+            bot_id: bot.map(roostbot_core::BotId::from_uuid),
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    async fn stored_bot_id(state: &AppState, thread_id: ThreadId) -> Option<Uuid> {
+        state
+            .stores
+            .thread
+            .load(thread_id)
+            .await
+            .expect("线程应存在")
+            .thread
+            .expect("线程行应存在")
+            .bot_id
+            .map(|bot_id| bot_id.as_uuid())
+    }
+
+    /// 盖章写入次数（内存实现上等价于 SQL 的 `rows_affected` 累计）。
+    fn stamps(threads: &MemoryThreadStore, thread_id: ThreadId) -> usize {
+        threads.stamp_writes(thread_id)
+    }
+
+    // ------------------------------------------------------------ resolver
+
+    /// 分支 1：线程自己带 bot → 用它，不盖章（已经盖过了）。
+    #[tokio::test]
+    async fn thread_carried_bot_wins() {
+        let (state, threads) = state_with_threads();
+        let home = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(&state, USER))
+            .await
+            .unwrap();
+        let carried = state
+            .stores
+            .bots
+            .create_bot(new_bot(
+                USER,
+                "分析师",
+                ROLE_ANALYST,
+                Some(home.id.as_uuid()),
+            ))
+            .await
+            .unwrap();
+        let thread = thread_in(home.id, Some(carried.id));
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+
+        let resolved = resolve_turn_bot(&state, USER, thread.id, Some(&home))
+            .await
+            .expect("同用户携带的 bot 应解析成功")
+            .expect("应命中");
+        assert_eq!(resolved.id, carried.id);
+        assert_eq!(stamps(&threads, thread.id), 0, "已经带身份的线程不该再写");
+    }
+
+    /// 分支 3 + 幂等：Home 线程 → 懒创建 CoS；第二次不建第二行、也不再盖章。
+    #[tokio::test]
+    async fn home_thread_creates_chief_of_staff_once() {
+        let (state, threads) = state_with_threads();
+        let home = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(&state, USER))
+            .await
+            .unwrap();
+        let thread = thread_in(home.id, None);
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+
+        let first = resolve_turn_bot(&state, USER, thread.id, Some(&home))
+            .await
+            .unwrap()
+            .expect("Home 应该有默认身份");
+        assert_eq!(first.role, ROLE_CHIEF_OF_STAFF);
+        assert_eq!(first.created_by, SYSTEM_CREATOR);
+        assert_eq!(first.workspace_id, Some(home.id.as_uuid()));
+        assert_eq!(stamps(&threads, thread.id), 1, "legacy 线程首次使用盖一次");
+        assert_eq!(stored_bot_id(&state, thread.id).await, Some(first.id));
+
+        let second = resolve_turn_bot(&state, USER, thread.id, Some(&home))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, first.id, "第二次拿到同一个 CoS");
+        assert_eq!(
+            stamps(&threads, thread.id),
+            1,
+            "第二次不该再写（bot_id is null 不再命中）"
+        );
+
+        let all = state.stores.bots.list_bots(USER, 50).await.unwrap();
+        let home_bots: Vec<&Bot> = all
+            .iter()
+            .filter(|bot| bot.role == ROLE_CHIEF_OF_STAFF)
+            .collect();
+        assert_eq!(home_bots.len(), 1, "一个用户只有一个活的 CoS");
+    }
+
+    /// 分支 2：非 Home 工作区 → 该工作区最老的 analyst，并盖到线程上。
+    #[tokio::test]
+    async fn workspace_analyst_is_the_place_default() {
+        let state = state();
+        let scene = workspace(USER, "项目甲");
+        let scene = state.stores.workspace.create(scene).await.unwrap();
+        let analyst = state
+            .stores
+            .bots
+            .create_bot(new_bot(
+                USER,
+                "项目甲",
+                ROLE_ANALYST,
+                Some(scene.id.as_uuid()),
+            ))
+            .await
+            .unwrap();
+        let thread = thread_in(scene.id, None);
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+
+        let resolved = resolve_turn_bot(&state, USER, thread.id, Some(&scene))
+            .await
+            .unwrap()
+            .expect("工作区有 analyst");
+        assert_eq!(resolved.id, analyst.id);
+        assert_eq!(resolved.role, ROLE_ANALYST);
+        assert_eq!(stored_bot_id(&state, thread.id).await, Some(analyst.id));
+    }
+
+    /// 分支 4：非 Home 工作区没有 analyst → `None`，**不报错**（legacy 照旧跑）。
+    #[tokio::test]
+    async fn workspace_without_analyst_keeps_legacy() {
+        let (state, threads) = state_with_threads();
+        let scene = state
+            .stores
+            .workspace
+            .create(workspace(USER, "空工作区"))
+            .await
+            .unwrap();
+        let thread = thread_in(scene.id, None);
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+
+        let resolved = resolve_turn_bot(&state, USER, thread.id, Some(&scene))
+            .await
+            .unwrap();
+        assert!(resolved.is_none(), "没有身份时返回 None，不是错误");
+        assert_eq!(stored_bot_id(&state, thread.id).await, None);
+        assert_eq!(stamps(&threads, thread.id), 0);
+    }
+
+    /// 线程带的 bot 已被软删 → 落到地方默认，并**改绑**（force）。
+    #[tokio::test]
+    async fn deleted_carried_bot_is_rebound() {
+        let state = state();
+        let home = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(&state, USER))
+            .await
+            .unwrap();
+        let gone = state
+            .stores
+            .bots
+            .create_bot(new_bot(USER, "临时", ROLE_ANALYST, Some(home.id.as_uuid())))
+            .await
+            .unwrap();
+        let thread = thread_in(home.id, Some(gone.id));
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+        assert!(state.stores.bots.delete_bot(gone.id, USER).await.unwrap());
+
+        let resolved = resolve_turn_bot(&state, USER, thread.id, Some(&home))
+            .await
+            .unwrap()
+            .expect("应落到 Home 的 CoS");
+        assert_ne!(resolved.id, gone.id);
+        assert_eq!(resolved.role, ROLE_CHIEF_OF_STAFF);
+        assert_eq!(stored_bot_id(&state, thread.id).await, Some(resolved.id));
+    }
+
+    /// 暂停 → 409 `bot_paused`，且**不**留下盖章（拒绝在写之前）。
+    #[tokio::test]
+    async fn paused_bot_refuses_the_turn() {
+        let state = state();
+        let home = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(&state, USER))
+            .await
+            .unwrap();
+        let mut spec = new_bot(USER, "打烊", ROLE_ANALYST, Some(home.id.as_uuid()));
+        spec.status = BotStatus::Paused;
+        let paused = state.stores.bots.create_bot(spec).await.unwrap();
+        let thread = thread_in(home.id, None);
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+        // 线程带着这个暂停的 bot（第一条消息时盖过）。
+        assert!(
+            state
+                .stores
+                .thread
+                .stamp_bot(thread.id, paused.id, false)
+                .await
+                .unwrap()
+        );
+
+        let error = resolve_turn_bot(&state, USER, thread.id, Some(&home))
+            .await
+            .expect_err("paused 的 bot 不回答");
+        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+        let detail = error.detail_json();
+        assert_eq!(detail["code"], "bot_paused");
+        assert_eq!(detail["bot_id"], json!(paused.id));
+    }
+
+    /// 别人的工作区：不代它回答（没有默认身份）。
+    #[tokio::test]
+    async fn foreign_workspace_has_no_default() {
+        let state = state();
+        let scene = state
+            .stores
+            .workspace
+            .create(workspace("someone-else", "别人的地方"))
+            .await
+            .unwrap();
+        let _ = state
+            .stores
+            .bots
+            .create_bot(new_bot(
+                "someone-else",
+                "别人的分析师",
+                ROLE_ANALYST,
+                Some(scene.id.as_uuid()),
+            ))
+            .await
+            .unwrap();
+        let thread = thread_in(scene.id, None);
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+
+        assert!(
+            resolve_turn_bot(&state, USER, thread.id, Some(&scene))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// 线程不存在（首次发消息）：resolver 不报错，只回答"没有线程行"。
+    #[tokio::test]
+    async fn missing_thread_is_not_an_error() {
+        let state = state();
+        let home = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(&state, USER))
+            .await
+            .unwrap();
+        let resolved = resolve_turn_bot(&state, USER, ThreadId::now(), Some(&home))
+            .await
+            .unwrap()
+            .expect("Home 仍然有默认身份");
+        assert_eq!(resolved.role, ROLE_CHIEF_OF_STAFF);
+    }
+
+    /// 盖章是"只盖一次"：store 层第二次返回 `false`（`where bot_id is null` 不命中）。
+    #[tokio::test]
+    async fn stamp_writes_only_once() {
+        let (state, threads) = state_with_threads();
+        let home = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(&state, USER))
+            .await
+            .unwrap();
+        let thread = thread_in(home.id, None);
+        state
+            .stores
+            .thread
+            .create(thread.clone(), USER)
+            .await
+            .unwrap();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+
+        assert!(
+            state
+                .stores
+                .thread
+                .stamp_bot(thread.id, first, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .stores
+                .thread
+                .stamp_bot(thread.id, second, false)
+                .await
+                .unwrap(),
+            "已有身份时不再写"
+        );
+        assert_eq!(stored_bot_id(&state, thread.id).await, Some(first));
+        assert_eq!(stamps(&threads, thread.id), 1);
+    }
+
+    // --------------------------------------------------------------- 模型
+
+    fn bot_with_model(model: Option<&str>) -> Bot {
+        let mut bot = new_bot(USER, "带模型", ROLE_ANALYST, None)
+            .into_bot("2026-11-27T00:00:00.000Z".to_owned());
+        bot.model = model.map(str::to_owned);
+        bot
+    }
+
+    /// 模型优先级：bot > 线程 > 请求 > 目录默认，且 bot 的模型不落线程设置。
+    #[test]
+    fn model_priority_prefers_the_identity() {
+        let bot = bot_with_model(Some("identity-model"));
+        let choice = choose_model(
+            Some(&bot),
+            Some("thread-model"),
+            Some("requested"),
+            "default",
+        );
+        assert_eq!(choice.selected, "identity-model");
+        assert!(choice.from_bot, "身份带的模型不写回线程设置");
+
+        let choice = choose_model(None, Some("thread-model"), Some("requested"), "default");
+        assert_eq!(choice.selected, "requested");
+        assert!(!choice.from_bot);
+
+        let choice = choose_model(None, Some("thread-model"), None, "default");
+        assert_eq!(choice.selected, "thread-model");
+
+        let choice = choose_model(None, None, None, "default");
+        assert_eq!(choice.selected, "default");
+
+        // bot 存在但没定模型：与没有 bot 完全一样（legacy 语义）。
+        let choice = choose_model(
+            Some(&bot_with_model(None)),
+            Some("thread-model"),
+            None,
+            "default",
+        );
+        assert_eq!(choice.selected, "thread-model");
+        assert!(!choice.from_bot);
+    }
+
+    // ------------------------------------------------------------- 工具面
+
+    #[derive(Debug)]
+    struct NamedTool {
+        name: &'static str,
+    }
+
+    #[async_trait]
+    impl Tool for NamedTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>(self.name, "测试工具")
+        }
+
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    fn registry() -> ToolRegistry {
+        let registry = ToolRegistry::new();
+        for name in ["read_file", "write_file", "run_command"] {
+            registry.register(Arc::new(NamedTool { name }));
+        }
+        registry
+    }
+
+    fn names(registry: &ToolRegistry) -> Vec<String> {
+        let mut names: Vec<String> = registry
+            .surface()
+            .specs()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn bot_with_tools(allow: &[&str], deny: &[&str]) -> Bot {
+        let mut bot = new_bot(USER, "工具面", ROLE_ANALYST, None)
+            .into_bot("2026-11-27T00:00:00.000Z".to_owned());
+        bot.tools_allow = allow.iter().map(|name| (*name).to_owned()).collect();
+        bot.tools_deny = deny.iter().map(|name| (*name).to_owned()).collect();
+        bot
+    }
+
+    /// `tools_deny` 永远压过 allow；`allow` 非空 = 白名单。
+    #[test]
+    fn tools_allow_and_deny_narrow_the_surface() {
+        // 没有 bot：全集。
+        assert_eq!(
+            names(&narrow_tools(None, registry())),
+            vec!["read_file", "run_command", "write_file"]
+        );
+        // deny：只减掉它。
+        assert_eq!(
+            names(&narrow_tools(
+                Some(&bot_with_tools(&[], &["write_file"])),
+                registry()
+            )),
+            vec!["read_file", "run_command"]
+        );
+        // allow：只保留它。
+        assert_eq!(
+            names(&narrow_tools(
+                Some(&bot_with_tools(&["read_file"], &[])),
+                registry()
+            )),
+            vec!["read_file"]
+        );
+        // 两个都有：先 allow 再减 deny（deny 优先）。
+        assert_eq!(
+            names(&narrow_tools(
+                Some(&bot_with_tools(
+                    &["read_file", "write_file"],
+                    &["write_file"]
+                )),
+                registry()
+            )),
+            vec!["read_file"]
+        );
+    }
+
+    // --------------------------------------------------------------- 审批
+
+    /// 审批档决定"哪些工具要批"；没有 bot 时才是 env 的 fallback。
+    #[test]
+    fn approval_mode_decides_the_guarded_set() {
+        let mut bot = new_bot(USER, "审批", ROLE_ANALYST, None)
+            .into_bot("2026-11-27T00:00:00.000Z".to_owned());
+
+        bot.approval = ApprovalMode::Edits;
+        let edits = guarded_tools(Some(&bot));
+        let writes: Vec<String> = DEFAULT_GUARDED_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(edits, writes, "edits = 只批写类");
+
+        bot.approval = ApprovalMode::Ask;
+        let ask = guarded_tools(Some(&bot));
+        for name in DEFAULT_GUARDED_TOOLS {
+            assert!(ask.iter().any(|tool| tool == name), "ask 覆盖 guarded 面");
+        }
+
+        for mode in [ApprovalMode::Auto, ApprovalMode::Full] {
+            bot.approval = mode;
+            assert!(guarded_tools(Some(&bot)).is_empty(), "{mode} 不批");
+        }
+
+        // legacy（没有 bot）：env / 默认集合。
+        assert_eq!(
+            guarded_tools(None),
+            approval_broker::guarded_tools_from_env()
+        );
+    }
+
+    /// 记录"问过几次审批"的 broker（一律放行）。
+    #[derive(Debug)]
+    struct RecordingBroker {
+        asked: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ApprovalBroker for RecordingBroker {
+        async fn request(
+            &self,
+            _request: ApprovalRequest,
+        ) -> Result<ApprovalDecision, ApprovalError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(ApprovalDecision::Approve)
+        }
+
+        async fn is_preapproved(&self, _action: &str) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct WriteTool {
+        used: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for WriteTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>("write_file", "写文件（测试用）")
+        }
+
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            self.used.store(true, Ordering::SeqCst);
+            Ok(ToolOutput::text("written"))
+        }
+    }
+
+    /// 跑一个回合：模型先调一次 `write_file`，再收尾成文本。
+    async fn run_one_turn(bot: &Bot, tool: Arc<dyn Tool>) -> (MemorySink, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let broker = Arc::new(RecordingBroker {
+            asked: asked.clone(),
+        });
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(approval_gate(
+            broker,
+            Some(bot),
+            Duration::from_secs(1),
+        )));
+
+        let registry = ToolRegistry::new();
+        registry.register(tool);
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                ModelResponse {
+                    tool_calls: vec![roostbot_agent::message::ToolCall {
+                        id: "c1".to_owned(),
+                        name: "write_file".to_owned(),
+                        args: json!({"path": "a.txt"}),
+                    }],
+                    usage: Usage::default(),
+                    ..ModelResponse::default()
+                },
+                ModelResponse {
+                    text: Some("改好了".to_owned()),
+                    usage: Usage::default(),
+                    ..ModelResponse::default()
+                },
+            ])),
+            Arc::new(registry),
+            chain,
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![Message::user("写一下 a.txt")],
+            &sink,
+        );
+        let outcome = engine.run(&mut ctx).await.expect("回合应跑完");
+        assert!(
+            matches!(outcome, EngineOutcome::Completed { .. }),
+            "放行后应完成，得到 {outcome:?}"
+        );
+        (sink, asked)
+    }
+
+    /// `approval = "ask"`：写文件前产生审批请求；放行后工具真的执行。
+    #[tokio::test]
+    async fn ask_approval_asks_before_writing() {
+        let mut bot = new_bot(USER, "问一下", ROLE_ANALYST, None)
+            .into_bot("2026-11-27T00:00:00.000Z".to_owned());
+        bot.approval = ApprovalMode::Ask;
+        let used = Arc::new(AtomicBool::new(false));
+        let (sink, asked) = run_one_turn(&bot, Arc::new(WriteTool { used: used.clone() })).await;
+
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "写文件前必须问一次");
+        assert!(used.load(Ordering::SeqCst), "放行后工具应执行");
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ApprovalRequested { .. })),
+            "ask 档必须产生审批 item"
+        );
+    }
+
+    /// `approval = "full"`：不问人，但**策略**（`ExecPolicy`）在工具里照样拒绝。
+    #[tokio::test]
+    async fn full_approval_skips_the_gate_but_not_the_policy() {
+        let mut bot = new_bot(USER, "放开", ROLE_ANALYST, None)
+            .into_bot("2026-11-27T00:00:00.000Z".to_owned());
+        bot.approval = ApprovalMode::Full;
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let broker = Arc::new(RecordingBroker {
+            asked: asked.clone(),
+        });
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(approval_gate(
+            broker,
+            Some(&bot),
+            Duration::from_secs(1),
+        )));
+
+        // run_command：ExecPolicy 把 `rm` 前缀判成 Forbidden（与审批档无关）。
+        let policy = ExecPolicy::new(vec![PrefixRule::new(
+            vec![vec!["rm".to_owned()]],
+            Decision::Forbidden,
+        )]);
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(PolicyTool { policy }));
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                ModelResponse {
+                    tool_calls: vec![roostbot_agent::message::ToolCall {
+                        id: "c1".to_owned(),
+                        name: "run_command".to_owned(),
+                        args: json!({"argv": ["rm", "-rf", "/"]}),
+                    }],
+                    usage: Usage::default(),
+                    ..ModelResponse::default()
+                },
+                ModelResponse {
+                    text: Some("被拒了".to_owned()),
+                    usage: Usage::default(),
+                    ..ModelResponse::default()
+                },
+            ])),
+            Arc::new(registry),
+            chain,
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![Message::user("删掉它")],
+            &sink,
+        );
+        engine.run(&mut ctx).await.expect("工具失败不终止回合");
+
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "full 档不问人");
+        let events = sink.events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ApprovalRequested { .. })),
+            "full 档不该产生审批 item"
+        );
+        let outcome = events.iter().find_map(|event| match event {
+            AgentEvent::ToolCallFinished(outcome) if outcome.call_id == "c1" => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        });
+        let outcome = outcome.expect("应有工具结果");
+        assert!(!outcome.ok, "ExecPolicy 仍然拒绝：审批关掉不等于策略关掉");
+        assert!(
+            outcome.preview.contains("ExecPolicy"),
+            "拒绝原因来自 ExecPolicy，得到 {}",
+            outcome.preview
+        );
+    }
+
+    /// 一个把 `ExecPolicy` 挡在工具内部的 `run_command`（真实实现见 `roostbot-sandbox`）。
+    #[derive(Debug)]
+    struct PolicyTool {
+        policy: ExecPolicy,
+    }
+
+    #[async_trait]
+    impl Tool for PolicyTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>("run_command", "跑命令（测试用）")
+        }
+
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            let command: Vec<String> = args
+                .get("argv")
+                .and_then(|argv| argv.as_array())
+                .map(|tokens| {
+                    tokens
+                        .iter()
+                        .filter_map(|token| token.as_str())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let verdict = self.policy.evaluate(&command);
+            if verdict.decision == Decision::Forbidden {
+                return Err(ToolError::Refused(format!(
+                    "命令被 ExecPolicy 拒绝：{}",
+                    verdict.justification.unwrap_or_default()
+                )));
+            }
+            Ok(ToolOutput::text("ran"))
+        }
+    }
+
+    // ------------------------------------------------------------- 记忆范围
+
+    #[test]
+    fn memory_scopes_follow_the_identity() {
+        let mut bot = new_bot(USER, "记忆", ROLE_ANALYST, None)
+            .into_bot("2026-11-27T00:00:00.000Z".to_owned());
+        bot.memory_scopes = vec!["workspace".to_owned(), "user".to_owned()];
+        assert_eq!(memory_scopes(Some(&bot)), vec!["workspace", "user"]);
+        assert!(memory_scopes(None).is_empty(), "没有身份 = 不限制");
+    }
+
+    /// 回合上下文带上记忆范围（v1 只承载；`CompositeFs` 的过滤还没接）。
+    #[test]
+    fn turn_ctx_carries_memory_scopes() {
+        let sink = MemorySink::default();
+        let ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![Message::user("hi")],
+            &sink,
+        )
+        .with_memory_scopes(vec!["workspace".to_owned()]);
+        assert_eq!(ctx.memory_scopes, vec!["workspace"]);
+    }
+
+    /// 状态/审批档的字符串与数据库取值一致（迁移 0021 的 check 约束）。
+    #[test]
+    fn enum_labels_match_the_migration() {
+        for (mode, raw) in [
+            (ApprovalMode::Ask, "ask"),
+            (ApprovalMode::Edits, "edits"),
+            (ApprovalMode::Auto, "auto"),
+            (ApprovalMode::Full, "full"),
+        ] {
+            assert_eq!(mode.as_str(), raw);
+            assert_eq!(ApprovalMode::parse(raw), Some(mode));
+        }
+        for (status, raw) in [(BotStatus::Active, "active"), (BotStatus::Paused, "paused")] {
+            assert_eq!(status.as_str(), raw);
+            assert_eq!(BotStatus::parse(raw), Some(status));
+        }
+    }
+}

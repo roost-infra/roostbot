@@ -617,6 +617,7 @@ async fn second_post_on_busy_thread_is_409_with_object_detail() {
                 workspace_id: roostbot_core::WorkspaceId::default(),
                 title: None,
                 parent_thread_id: None,
+                bot_id: None,
                 settings: roostbot_protocol::item::ThreadSettings::default(),
                 updated_at: String::new(),
             },
