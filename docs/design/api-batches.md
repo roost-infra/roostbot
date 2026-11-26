@@ -7,7 +7,7 @@
 
 | 批次 | 范围 | 条数 | 出口（可演示） |
 |---|---|---:|---|
-| **1** | workspaces CRUD + files | ~14 | 建工作区、上传/读/写/删文件 |
+| **1** | workspaces CRUD + files | 11 | 建工作区、上传/读/写/删文件 |
 | **2** | users + auth + models | ~10 | 我是谁、我的套餐、可用模型、选模型 |
 | **3** | threads 补齐 + approvals | ~10 | 完整聊天闭环（含审批卡） |
 | **4** | artifacts（产物） | 19 | agent 产出文件 → 侧栏可预览、分享 |
@@ -21,9 +21,34 @@
 
 ---
 
+## 0. 明确不实现（已移交或不做）
+
+| 路由 | 处理 | 原因 |
+|---|---|---|
+| `GET /api/v1/workspaces/quota` | **移交 `roost-console`** | 配额与计费收敛到 console，我们不再自建 quota 服务 |
+| `GET /api/v1/mcp/brokerages` | **不做** | 券商连接不在本项目范围 |
+| `PATCH /api/v1/mcp/brokerages/{name}/enabled` | **不做** | 同上 |
+| `GET /api/v1/mcp/brokerages/{name}/icon` | **不做** | 同上 |
+
+### 待确认（疑似同属券商/交易域，暂缓实现）
+
+`orders`（2）、`users/me/portfolio`（4）、`users/me/trading-permission`（2）、
+`connected-apps`（5）、`oauth`（6）。
+
+这 19 条要么依赖券商连接，要么是交易权限/持仓数据。**在确认它们归属之前不实现**，
+避免做出一个没有数据来源的空壳。
+
+### 由此产生的一个连锁影响
+
+`plan_tier` 的来源也要改：套餐等级属于 `roost-console` 的 entitlements。
+现在 `auth::plan_tier(&Principal)` 固定返回 `0`，接线时改成**调用 console**（带 service token），
+而不是在我们库里建套餐表。
+
+---
+
 ## 批次 1：workspaces + files（当前）
 
-### 第一批实现（12 条）
+### 第一批实现（11 条）
 
 ```
 GET    /api/v1/workspaces
@@ -32,7 +57,6 @@ GET    /api/v1/workspaces/{id}
 PUT    /api/v1/workspaces/{id}
 DELETE /api/v1/workspaces/{id}
 GET    /api/v1/workspaces/home
-GET    /api/v1/workspaces/quota            （先返回固定配额）
 
 GET    /api/v1/workspaces/{id}/files       （列目录）
 GET    /api/v1/workspaces/{id}/files/read

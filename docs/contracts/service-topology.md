@@ -37,6 +37,24 @@
 
 ---
 
+## 2.5 不属于我们的服务：`roost-console`
+
+配额、计费与套餐权益（entitlements）已收敛到独立的 **`roost-console`** 服务，
+**不在本仓库实现**。由此产生三条约束：
+
+| 约束 | 说明 |
+|---|---|
+| 不建 quota/计费表 | `GET /workspaces/quota` 一类端点移交 console；我们不自建 quota 服务 |
+| 不建套餐表 | `plan_tier` 来自 console 的 entitlements；当前固定 0，接线后改为调 console |
+| 走 service token 调用 | 与其它内网服务一致，用 `INTERNAL/SERVICE TOKEN`，不用用户 JWT |
+
+画在总图上是这样：
+
+```text
+浏览器 → roostbot（本仓库） → roost-console（配额/计费/权益，独立部署）
+                              → runner（执行，见 ADR 0011）
+```
+
 ## 3. 五个进程与表的所有权
 
 | 进程 | 拥有的表（唯一写者） | 只读 |
