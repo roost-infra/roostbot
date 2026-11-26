@@ -120,6 +120,15 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// 工具调用是否**必须**经过人工审批。
+    ///
+    /// 默认 `false`：内置工具的危险动作由 `ApprovalGate` 的守卫前缀（配置）判定。
+    /// 插件工具按清单里的高危权限（`fs:write` / `exec` …）返回 `true`——
+    /// 让"权限 → 审批"的判定跟着工具自己走，中间件不必背下插件名清单。
+    fn requires_approval(&self) -> bool {
+        false
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError>;
 }
 
@@ -195,14 +204,17 @@ impl ToolRegistry {
     }
 }
 
-/// 一步之内的**工具面快照**：广告给模型的签名、实际可执行的工具、并行性判定，
-/// 三者来自同一次抓取。
+/// 一步之内的**工具面快照**：广告给模型的签名、实际可执行的工具、并行性判定、
+/// 审批要求，四者来自同一次抓取。
 ///
 /// 为什么需要它（抄 Codex `session/turn.rs` 的 "Capture once so context, advertised
 /// tools, and tool calls share one request view"）：模型这一轮看到的工具集合必须
 /// 和引擎这一轮**能执行**的工具集合逐字一致。分开读 registry 会出现两种错位：
 /// 广告了 A 但执行时 A 已注销（模型被诱导调用不存在的工具），或广告里没有 B
 /// 但执行时 B 已注册（模型没有理由调用它）。
+///
+/// 审批要求同样必须在快照里：`ApprovalGate` 在 `before_tool` 里拿到的是快照，
+/// 而不是 registry——步内注册/注销不应该改变"这一步要不要问用户"。
 ///
 /// 语义：
 /// - 每步开始抓一次；**步内**注册/注销不影响本步（快照持有 `Arc<dyn Tool>`）；
@@ -214,6 +226,7 @@ pub struct ToolSurface {
     specs: Vec<ToolSpec>,
     tools: BTreeMap<String, Arc<dyn Tool>>,
     parallel: BTreeMap<String, bool>,
+    approval: BTreeMap<String, bool>,
 }
 
 impl ToolSurface {
@@ -233,10 +246,15 @@ impl ToolSurface {
             .iter()
             .map(|(name, tool)| (name.clone(), tool.supports_parallel()))
             .collect();
+        let approval = tools
+            .iter()
+            .map(|(name, tool)| (name.clone(), tool.requires_approval()))
+            .collect();
         Self {
             specs,
             tools,
             parallel,
+            approval,
         }
     }
 
@@ -256,6 +274,15 @@ impl ToolSurface {
     #[must_use]
     pub fn supports_parallel(&self, name: &str) -> bool {
         self.parallel.get(name).copied().unwrap_or(false)
+    }
+
+    /// 本步该工具是否**必须**审批（工具自己声明的，见 [`Tool::requires_approval`]）。
+    ///
+    /// 未知工具按"不需要"处理：查不到的工具根本不在本步工具面里，
+    /// 真正执行前会先因"不在工具面"报错。`ApprovalGate` 把它与守卫前缀**取或**。
+    #[must_use]
+    pub fn requires_approval(&self, name: &str) -> bool {
+        self.approval.get(name).copied().unwrap_or(false)
     }
 
     #[must_use]
@@ -307,5 +334,42 @@ mod tests {
         let spec = &registry.specs()[0];
         assert_eq!(spec.name, "echo");
         assert!(spec.parameters.get("properties").is_some());
+    }
+
+    /// 声明了审批要求的工具，其要求必须随工具面快照一起被看到。
+    #[test]
+    fn surface_captures_approval_requirement() {
+        #[derive(Debug)]
+        struct Guarded;
+
+        #[async_trait]
+        impl Tool for Guarded {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::from_schema::<EchoArgs>("guarded", "需要审批的工具")
+            }
+
+            fn requires_approval(&self) -> bool {
+                true
+            }
+
+            async fn call(
+                &self,
+                _ctx: &ToolCtx,
+                _args: serde_json::Value,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::text("ok"))
+            }
+        }
+
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(Echo));
+        registry.register(Arc::new(Guarded));
+
+        let surface = registry.surface();
+        assert!(surface.requires_approval("guarded"));
+        // 默认实现：内置工具不声明审批要求（危险动作仍由 ApprovalGate 的前缀判定）。
+        assert!(!surface.requires_approval("echo"));
+        // 不在工具面里的名字不吓人：按"不需要"处理。
+        assert!(!surface.requires_approval("nope"));
     }
 }

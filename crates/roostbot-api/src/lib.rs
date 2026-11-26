@@ -14,6 +14,7 @@ mod conversation;
 pub mod demo_model;
 pub mod error;
 pub mod market;
+pub mod plugin_tools;
 pub mod ratelimit;
 pub mod router;
 pub mod routes;

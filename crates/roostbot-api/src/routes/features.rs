@@ -49,17 +49,19 @@ const FEATURES: &[(&str, bool)] = &[
     ("public_share", true),
     ("subagents", true),
     ("providers", true),
-    // 批次 9 明确不做的部分（需要三方账号 / 容器 / roost-console）。
+    // 批次 12b：插件 / 市场 / 页面插件 / 内容台（控制面已落地）。
+    ("content_desk", true),
+    ("marketplace", true),
+    ("page_plugins", true),
+    ("plugins", true),
+    // 仍未做的集成（需要三方账号 / 容器 / roost-console）。
+    // `billing` 仍为 false：转发已实现（未配 console 时 503），但计费本体不在本批。
     ("billing", false),
     ("calendar", false),
     ("claude_code", false),
     ("computers", false),
     ("connected_apps", false),
-    ("content_desk", false),
-    ("marketplace", false),
     ("oauth", false),
-    ("page_plugins", false),
-    ("plugins", false),
     ("wechat", false),
 ];
 
@@ -120,7 +122,13 @@ mod tests {
     #[test]
     fn every_feature_has_a_documented_state() {
         // 明确不做的集成必须在清单里以 false 出现，前端才知道要隐藏入口。
-        for deferred in ["billing", "wechat", "oauth", "claude_code", "plugins"] {
+        for deferred in [
+            "billing",
+            "wechat",
+            "oauth",
+            "claude_code",
+            "connected_apps",
+        ] {
             assert!(
                 FEATURES
                     .iter()
@@ -128,11 +136,20 @@ mod tests {
                 "{deferred} 应作为 false 列出"
             );
         }
-        // 已实现的公开分享必须是 true。
-        assert!(
-            FEATURES
-                .iter()
-                .any(|(key, enabled)| *key == "public_share" && *enabled)
-        );
+        // 已实现的能力必须是 true（含批次 12b 的插件控制面）。
+        for implemented in [
+            "public_share",
+            "plugins",
+            "marketplace",
+            "page_plugins",
+            "content_desk",
+        ] {
+            assert!(
+                FEATURES
+                    .iter()
+                    .any(|(key, enabled)| *key == implemented && *enabled),
+                "{implemented} 应作为 true 列出"
+            );
+        }
     }
 }

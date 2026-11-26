@@ -27,6 +27,8 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# 插件上传契约测试要构造 `{filename, content_base64}` 信封。
+base64 = { workspace = true }
 tower = { workspace = true }
 http-body-util = { workspace = true }
 serde_json = { workspace = true }

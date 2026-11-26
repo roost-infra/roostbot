@@ -47,8 +47,10 @@ impl Middleware for SystemPrompt {
 
 /// 需要人工确认的工具。
 ///
-/// 命中 `guarded` 前缀的工具在执行前问 `ApprovalBroker`；
-/// 拒绝则整回合 `Stop`（不是"跳过这一个工具"——用户拒绝意味着不该继续）。
+/// 命中 `guarded` 前缀**或**工具自己在工具面上声明了审批要求
+/// （`Tool::requires_approval`，插件按清单里的高危权限声明）时，
+/// 执行前问 `ApprovalBroker`；拒绝则整回合 `Stop`（不是"跳过这一个工具"——
+/// 用户拒绝意味着不该继续）。
 ///
 /// 放行规则的判定顺序（契约 `approvals.md` §5/§7）：
 /// 1. 本回合内选过 `ApproveAlways` 的工具 → 不问；
@@ -82,14 +84,28 @@ impl ApprovalGate {
         self
     }
 
-    fn needs_approval(&self, tool: &str) -> bool {
-        let always = self.always.lock().expect("锁未被毒化");
-        if always.iter().any(|name| name == tool) {
-            return false;
-        }
+    /// 命中守卫前缀（配置侧的"哪些内置工具要问"）。
+    fn matches_guarded(&self, tool: &str) -> bool {
         self.guarded
             .iter()
             .any(|prefix| tool.starts_with(prefix.as_str()))
+    }
+
+    fn is_always(&self, tool: &str) -> bool {
+        self.always
+            .lock()
+            .expect("锁未被毒化")
+            .iter()
+            .any(|name| name == tool)
+    }
+
+    /// 是否要问用户：**工具面声明**（插件高危权限）或守卫前缀，二者取或；
+    /// 本回合已选 `ApproveAlways` 的一律不问。
+    fn needs_approval(&self, tool: &str, surface: &crate::tool::ToolSurface) -> bool {
+        if self.is_always(tool) {
+            return false;
+        }
+        surface.requires_approval(tool) || self.matches_guarded(tool)
     }
 }
 
@@ -114,9 +130,9 @@ impl Middleware for ApprovalGate {
         &self,
         ctx: &mut TurnCtx<'_>,
         call: &ToolCall,
-        _surface: &crate::tool::ToolSurface,
+        surface: &crate::tool::ToolSurface,
     ) -> Flow {
-        if !self.needs_approval(&call.name) {
+        if !self.needs_approval(&call.name, surface) {
             return Flow::Continue;
         }
         // 持久化规则命中：直接放行，**不产生**一条"问了又立刻通过"的 item。
@@ -346,7 +362,6 @@ mod tests {
     /// 线程级规则命中：不发审批 item，直接执行（契约 §7 "先查规则表，命中则跳过询问"）。
     #[derive(Debug)]
     struct PreapprovedBroker;
-
     #[async_trait]
     impl ApprovalBroker for PreapprovedBroker {
         async fn request(
@@ -395,5 +410,116 @@ mod tests {
                 .any(|event| matches!(event, AgentEvent::ApprovalRequested { .. })),
             "规则命中不该产生审批 item"
         );
+    }
+
+    /// 插件工具：审批要求来自**工具面**（`Tool::requires_approval`），
+    /// 不是 `ApprovalGate` 的守卫前缀。名字模拟 `plugin__<plugin>__<tool>`。
+    #[derive(Debug, Default)]
+    struct SurfaceGuardedTool {
+        used: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Tool for SurfaceGuardedTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>(
+                "plugin__market-brief__run",
+                "插件工具（测试用）",
+            )
+        }
+
+        fn requires_approval(&self) -> bool {
+            true
+        }
+
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            self.used.store(true, Ordering::SeqCst);
+            Ok(ToolOutput::text("ran"))
+        }
+    }
+
+    fn approve_all() -> Arc<dyn ApprovalBroker> {
+        #[derive(Debug)]
+        struct ApproveBroker;
+
+        #[async_trait]
+        impl ApprovalBroker for ApproveBroker {
+            async fn request(
+                &self,
+                _request: crate::approval::ApprovalRequest,
+            ) -> Result<ApprovalDecision, ApprovalError> {
+                Ok(ApprovalDecision::Approve)
+            }
+        }
+
+        Arc::new(ApproveBroker)
+    }
+
+    /// 守卫前缀为空：只有工具面声明能让插件工具被拦下（拒绝 → 不执行）。
+    #[tokio::test]
+    async fn gate_blocks_tool_that_declares_approval_on_the_surface() {
+        let tool = Arc::new(SurfaceGuardedTool::default());
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(ApprovalGate::new(
+            Arc::new(DenyAllBroker),
+            Vec::<String>::new(),
+        )));
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![tool_call_response(
+                "plugin__market-brief__run",
+            )])),
+            registry_with(tool.clone()),
+            chain,
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("拒绝不是引擎错误");
+        assert!(matches!(outcome, EngineOutcome::Stopped { .. }));
+        assert!(
+            !tool.used.load(Ordering::SeqCst),
+            "未审批的插件工具不得执行"
+        );
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ApprovalRequested { .. })),
+            "工具面声明的审批要求必须真的问到用户"
+        );
+    }
+
+    /// 同一工具、同一个 broker 放行后正常执行。
+    #[tokio::test]
+    async fn gate_runs_surface_declared_tool_after_approval() {
+        let tool = Arc::new(SurfaceGuardedTool::default());
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(ApprovalGate::new(
+            approve_all(),
+            Vec::<String>::new(),
+        )));
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                tool_call_response("plugin__market-brief__run"),
+                ModelResponse {
+                    text: Some("跑完了".to_owned()),
+                    usage: Usage::default(),
+                    ..ModelResponse::default()
+                },
+            ])),
+            registry_with(tool.clone()),
+            chain,
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("批准后应完成");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert!(tool.used.load(Ordering::SeqCst));
     }
 }

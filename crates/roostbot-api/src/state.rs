@@ -5,15 +5,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
-use roostbot_core::{Settings, WorkspaceId};
+use roostbot_core::{Integrations, Settings, WorkspaceId};
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, MarketStore,
     McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
-    MemoryMarketStore, MemoryMcpStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
-    MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
-    PgAutomationStore, PgBotStore, PgMarketStore, PgMcpStore, PgShareLinkStore, PgSkillStore,
-    PgThreadStore, PgUserStore, PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore,
-    UserStore, WorkspaceStore,
+    MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
+    MemoryStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
+    PgArtifactStore, PgAutomationStore, PgBotStore, PgMarketStore, PgMcpStore, PgPluginStore,
+    PgShareLinkStore, PgSkillStore, PgThreadStore, PgUserStore, PgWorkspaceStore, PluginStore,
+    ShareLinkStore, SkillStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -56,6 +56,8 @@ pub struct Stores {
     pub skills: Arc<dyn SkillStore>,
     /// 分享链接（匿名只读入口的分享码）。批次 9a 新增。
     pub share_links: Arc<dyn ShareLinkStore>,
+    /// 插件 / 页面插件 / 内容台（批次 12b）。三张表一个 trait，见 `roostbot_store::plugin`。
+    pub plugins: Arc<dyn PluginStore>,
 }
 
 impl Stores {
@@ -79,6 +81,7 @@ impl Stores {
                 bots: Arc::new(PgBotStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
                 share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
+                plugins: Arc::new(PgPluginStore::new(pool.clone())),
                 memory: memory.clone(),
                 skills: Arc::new(PgSkillStore::new(pool.clone())),
             },
@@ -93,6 +96,7 @@ impl Stores {
                 bots: Arc::new(MemoryBotStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
                 share_links: Arc::new(MemoryShareLinkStore::new()),
+                plugins: Arc::new(MemoryPluginStore::new()),
                 memory,
                 skills: Arc::new(MemorySkillStore::new()),
             },
@@ -111,6 +115,11 @@ pub struct AppState {
     pub runs: RunHub,
     /// 全部持久化存储。新模块只往 [`Stores`] 加字段。
     pub stores: Stores,
+    /// 外部集成配置（批次 12b：计费转发地址、市场静态清单）。
+    ///
+    /// 与 [`Settings`] 分开：`Settings` 是每批都要加字段的中心结构，
+    /// 集成地址单独一个结构，新增集成时不改既有测试的 `Settings { … }` 字面量。
+    pub integrations: Arc<Integrations>,
     /// 密钥封装器（用户 BYOK key 与 MCP vault 共用）。
     /// v1 是 base64 占位（**不是加密**），接 KMS 时只换这一处实现。
     pub secrets: Arc<dyn SecretBox>,
@@ -144,6 +153,8 @@ pub struct AppStateBuilder {
     market: Option<Arc<dyn MarketStore>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
+    plugins: Option<Arc<dyn PluginStore>>,
+    integrations: Option<Arc<Integrations>>,
     catalog: Option<Arc<ModelCatalog>>,
     model_factory: Option<Arc<dyn ModelFactory>>,
     artifact_source: Option<Arc<dyn ArtifactSource>>,
@@ -212,6 +223,20 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_skill_store(mut self, store: Arc<dyn SkillStore>) -> Self {
         self.skills = Some(store);
+        self
+    }
+
+    /// 显式注入插件存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_plugin_store(mut self, store: Arc<dyn PluginStore>) -> Self {
+        self.plugins = Some(store);
+        self
+    }
+
+    /// 显式注入外部集成配置（测试指向假 console / 临时市场清单）。
+    #[must_use]
+    pub fn with_integrations(mut self, integrations: Arc<Integrations>) -> Self {
+        self.integrations = Some(integrations);
         self
     }
 
@@ -284,6 +309,9 @@ impl AppStateBuilder {
         if let Some(store) = self.skills {
             stores.skills = store;
         }
+        if let Some(store) = self.plugins {
+            stores.plugins = store;
+        }
 
         AppState {
             settings: Arc::new(self.settings),
@@ -291,6 +319,7 @@ impl AppStateBuilder {
             admission: self.admission,
             runs: RunHub::new(),
             stores,
+            integrations: self.integrations.unwrap_or_else(default_integrations),
             secrets: self.secrets.unwrap_or_else(|| Arc::new(V1SecretBox)),
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             model_factory: self
@@ -392,6 +421,8 @@ impl AppState {
             market: None,
             memory: None,
             skills: None,
+            plugins: None,
+            integrations: None,
             catalog: None,
             model_factory: None,
             artifact_source: None,
@@ -432,6 +463,19 @@ impl AppState {
         self.db
             .as_ref()
             .ok_or_else(|| crate::ApiError::ServiceUnavailable("数据库未配置".to_owned()))
+    }
+}
+
+/// 集成配置的默认来源：环境变量。配置写错时**不静默篡改语义**——
+/// 记一条 error 并退化成"未配置"（计费 503 / 市场空目录），
+/// 生产入口（`apps/server`）会先校验一次，错误的配置在那里就会启动失败。
+fn default_integrations() -> Arc<Integrations> {
+    match Integrations::from_env() {
+        Ok(integrations) => Arc::new(integrations),
+        Err(err) => {
+            tracing::error!(error = %err, "集成配置解析失败；按未配置处理（计费 503 / 市场空目录）");
+            Arc::new(Integrations::default())
+        }
     }
 }
 

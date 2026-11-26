@@ -9,9 +9,11 @@
 //! 模块错误，不再往这里加变体与三个 match。
 
 pub mod artifact;
+pub mod billing;
 pub mod bot;
 pub mod market;
 pub mod mcp;
+pub mod plugin;
 
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
