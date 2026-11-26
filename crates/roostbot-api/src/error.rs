@@ -116,3 +116,18 @@ impl From<crate::admission::AtCapacity> for ApiError {
         ))
     }
 }
+
+impl From<roostbot_store::StoreError> for ApiError {
+    fn from(err: roostbot_store::StoreError) -> Self {
+        use roostbot_store::StoreError;
+        match err {
+            // 契约：不区分"不存在"与"无权查看"，统一 404。
+            StoreError::NotFound(_) => Self::NotFound(err.to_string()),
+            StoreError::Conflict(_) => Self::Conflict(err.to_string()),
+            StoreError::Unavailable(_) => {
+                tracing::error!(error = %err, "线程存储不可用");
+                Self::ServiceUnavailable(err.to_string())
+            }
+        }
+    }
+}

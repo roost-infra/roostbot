@@ -1507,6 +1507,7 @@ name = "roostbot-api"
 version = "0.1.0"
 dependencies = [
  "async-stream",
+ "async-trait",
  "axum",
  "chrono",
  "futures-util",
@@ -1516,6 +1517,7 @@ dependencies = [
  "roostbot-core",
  "roostbot-db",
  "roostbot-protocol",
+ "roostbot-store",
  "roostbot-wire",
  "serde",
  "serde_json",
@@ -1653,12 +1655,16 @@ name = "roostbot-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "dotenvy",
  "http-body-util",
+ "roostbot-agent",
  "roostbot-api",
  "roostbot-core",
  "roostbot-db",
+ "roostbot-protocol",
+ "roostbot-store",
  "serde_json",
  "tokio",
  "tower",
@@ -1671,10 +1677,15 @@ name = "roostbot-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "roostbot-agent",
  "roostbot-core",
+ "roostbot-db",
  "roostbot-protocol",
  "serde",
+ "serde_json",
+ "sqlx",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

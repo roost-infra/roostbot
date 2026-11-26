@@ -6,6 +6,7 @@
 pub mod admission;
 pub mod auth;
 pub mod contract;
+pub mod demo_model;
 pub mod error;
 pub mod router;
 pub mod routes;
@@ -13,6 +14,7 @@ pub mod runs;
 pub mod state;
 
 pub use admission::Admission;
+pub use demo_model::EchoModel;
 pub use error::ApiError;
 pub use router::router;
 pub use state::AppState;

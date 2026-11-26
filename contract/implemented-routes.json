@@ -17,6 +17,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/{thread_id}"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/threads/{thread_id}/events"
   },
   {

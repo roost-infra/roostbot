@@ -4,10 +4,21 @@
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::{Admission, AppState};
 use roostbot_core::{Env, Settings};
 use tower::ServiceExt;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use roostbot_agent::message::Role;
+use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
+use roostbot_core::ThreadId;
+use roostbot_protocol::TurnStatus;
+use roostbot_store::MemoryThreadStore;
 
 const THREAD: &str = "018f0000-0000-7000-8000-000000000000";
 
@@ -62,6 +73,91 @@ fn assert_retry_after(headers: &HeaderMap) {
         .get(header::RETRY_AFTER)
         .expect("429 必须带 Retry-After");
     assert_eq!(value.to_str().unwrap(), "5");
+}
+
+// ---------------------------------------------------------------- 多轮对话
+
+fn thread_id() -> ThreadId {
+    THREAD.parse().expect("THREAD 是合法 UUID")
+}
+
+async fn post_message(app: &axum::Router, thread: &str, message: &str) -> Response {
+    let body = serde_json::json!({ "message": message }).to_string();
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/threads/{thread}/messages"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// 等后台回合真正写完终态（内存存储里 turn.status 不再是 running）。
+async fn wait_for_finished_turns(state: &AppState, thread_id: ThreadId, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let finished = state
+            .store
+            .load(thread_id)
+            .await
+            .map(|stored| {
+                stored
+                    .turns
+                    .iter()
+                    .filter(|turn| turn.status != TurnStatus::Running)
+                    .count()
+            })
+            .unwrap_or(0);
+        if finished >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "回合未在 5s 内结束（已完成 {finished} 个）"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// 记录每次 `ModelRequest`，并按最后一条 user 消息回声。
+#[derive(Debug, Default)]
+struct RecordingModel {
+    requests: Arc<Mutex<Vec<ModelRequest>>>,
+}
+
+impl RecordingModel {
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests.lock().expect("锁未被毒化").clone()
+    }
+}
+
+#[async_trait]
+impl Model for RecordingModel {
+    async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+        self.requests
+            .lock()
+            .expect("锁未被毒化")
+            .push(request.clone());
+        let prompt = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map_or("", |message| message.content.as_str());
+        Ok(ModelResponse {
+            text: Some(format!("回答：{prompt}")),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 3,
+            },
+            ..ModelResponse::default()
+        })
+    }
 }
 
 #[tokio::test]
@@ -318,4 +414,125 @@ async fn replay_after_cursor_returns_only_the_tail() {
     );
     assert!(text.contains("event: item_delta"), "应回放后续帧");
     assert!(text.contains("event: turn_completed"));
+}
+
+// ---------------------------------------------------- 多轮历史（端到端）
+
+/// 最关键的一条：第二轮请求的 messages 里必须同时有第一轮的 user 与 assistant。
+#[tokio::test]
+async fn second_turn_sees_first_turn() {
+    let store = Arc::new(MemoryThreadStore::new());
+    let model = Arc::new(RecordingModel::default());
+    let state = AppState::with_components(
+        test_settings(),
+        None,
+        Admission::with_limit(4),
+        store,
+        model.clone(),
+    );
+    let app = roostbot_api::router(state.clone());
+
+    let first = post_message(&app, THREAD, "你好").await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    wait_for_finished_turns(&state, thread_id(), 1).await;
+
+    let second = post_message(&app, THREAD, "再说一次").await;
+    assert_eq!(second.status(), StatusCode::ACCEPTED);
+    wait_for_finished_turns(&state, thread_id(), 2).await;
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "每个回合各调用一次模型");
+
+    let messages = &requests[1].messages;
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == Role::User && message.content == "你好"),
+        "第二轮看不到第一轮的 user：{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.content == "回答：你好"),
+        "第二轮看不到第一轮的 assistant：{messages:?}"
+    );
+    let last = messages.last().expect("至少有一条消息");
+    assert_eq!(last.role, Role::User);
+    assert_eq!(last.content, "再说一次", "本轮提问必须在末尾");
+}
+
+/// `GET /threads/{id}` 返回两轮 item，且顺序与 position 一致。
+#[tokio::test]
+async fn get_thread_returns_items_in_order() {
+    let state = test_state();
+    let app = roostbot_api::router(state.clone());
+
+    assert_eq!(
+        post_message(&app, THREAD, "你好").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait_for_finished_turns(&state, thread_id(), 1).await;
+    assert_eq!(
+        post_message(&app, THREAD, "再说一次").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait_for_finished_turns(&state, thread_id(), 2).await;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/threads/{THREAD}"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(json["thread"]["id"], THREAD);
+    assert_eq!(json["turns"].as_array().unwrap().len(), 2);
+
+    let items = json["items"].as_array().expect("items 必须是数组");
+    assert_eq!(items.len(), 4, "两轮各 user + agent_message");
+    let kinds: Vec<&str> = items
+        .iter()
+        .map(|item| item["type"].as_str().expect("item 必须有 type"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message",
+            "agent_message",
+            "user_message",
+            "agent_message"
+        ],
+        "items 必须按 position 升序"
+    );
+    assert_eq!(items[0]["text"], "你好");
+    assert_eq!(items[1]["text"], "收到：你好");
+    assert_eq!(items[2]["text"], "再说一次");
+    assert_eq!(items[3]["text"], "收到：再说一次");
+}
+
+/// 未知线程读历史是 404，不能造一个空线程。
+#[tokio::test]
+async fn get_unknown_thread_is_404() {
+    let response = app()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/threads/018f0000-0000-7000-8000-0000000000ff")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json.get("detail").is_some(), "错误体缺少 detail: {json}");
 }

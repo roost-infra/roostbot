@@ -40,6 +40,9 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
         post(threads::post_message)
     }),
+    route(Method::GET, "/api/v1/threads/{thread_id}", || {
+        get(threads::get_thread)
+    }),
     route(Method::GET, "/api/v1/threads/{thread_id}/events", || {
         get(threads::stream_events)
     }),

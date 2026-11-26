@@ -1,10 +1,11 @@
 //! 线程与回合的 HTTP 面。
 //!
 //! 三段职责分得很清：
-//! 1. `POST …/messages` 只做**准入 + 起跑**：占一个回合槽、建广播通道、把引擎扔到后台，
-//!    立刻回 202 与 `Content-Location`；
+//! 1. `POST …/messages` 只做**准入 + 组装历史 + 起跑**：占一个回合槽、把 items 投影成
+//!    模型消息、建广播通道、把引擎扔到后台，立刻回 202 与 `Content-Location`；
 //! 2. `GET …/events` 只做**订阅**：从 `RunHub` 拿广播接收端，把帧转成 SSE；
-//! 3. 引擎只发内部事件，映射成前端帧是 `roostbot-wire` 的事。
+//! 3. 引擎只发内部事件，映射成前端帧是 `roostbot-wire` 的事；同一路事件顺手落 items
+//!    （模型上下文的真相），所以下一轮能看到这一轮。
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -16,38 +17,59 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use roostbot_agent::MiddlewareChain;
-use roostbot_agent::engine::Engine;
+use roostbot_agent::engine::{Engine, EngineOutcome};
+use roostbot_agent::event::AgentEventRecord;
 use roostbot_agent::event::AgentScope;
 use roostbot_agent::message::Message;
 use roostbot_agent::middleware::TurnCtx;
-use roostbot_agent::model::{ModelResponse, ScriptedModel};
 use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_core::{RunId, ThreadId, TurnId};
-use roostbot_protocol::{Frame, frame_id};
+use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
+use roostbot_protocol::{Frame, Notification, Thread, Turn, TurnStatus, frame_id};
+use roostbot_store::{HistoryProjection, ProjectionPolicy, ThreadEvent, ThreadStore};
 use roostbot_wire::WireMapper;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::runs::RunHub;
 use crate::state::AppState;
 
-/// 把内部事件映射成帧，写进 run 的广播通道。
+/// 把内部事件映射成帧，写进 run 的广播通道；同时把 item 快照送进落库队列。
+///
+/// 增量（`item_delta`）不落库：落库的是 item 快照，最终 `item_completed` 带全文。
 struct HubSink {
     mapper: std::sync::Mutex<WireMapper>,
     hub: RunHub,
     run_id: RunId,
+    persist: mpsc::UnboundedSender<Item>,
 }
 
 impl AgentSink for HubSink {
-    fn emit(&self, record: roostbot_agent::event::AgentEventRecord) {
+    fn emit(&self, record: AgentEventRecord) {
         let frames = self.mapper.lock().expect("映射器锁未被毒化").push(&record);
         for frame in frames {
+            if let Some(item) = persistable_item(&frame.notification) {
+                // 队列无界且顺序发送；写任务失败只记日志，不影响回合。
+                let _ = self.persist.send(item);
+            }
             self.hub.emit(self.run_id, frame);
         }
+    }
+}
+
+/// 哪些通知携带"要落库的 item 快照"。
+fn persistable_item(notification: &Notification) -> Option<Item> {
+    match notification {
+        Notification::ItemStarted { item }
+        | Notification::ItemUpdated { item }
+        | Notification::ItemCompleted { item } => Some(item.clone()),
+        Notification::ItemDelta { .. }
+        | Notification::TurnStarted { .. }
+        | Notification::TurnCompleted { .. } => None,
     }
 }
 
@@ -63,43 +85,145 @@ fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
         .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))
 }
 
-/// 在后台跑一个回合。骨架用 `ScriptedModel`（回声），接真模型时只换这一行。
-fn spawn_run(state: &AppState, thread_id: ThreadId, run_id: RunId, prompt: String) {
+/// 读历史：幂等建线程（PG 下写 `threads` 行）→ 读 items → 投影成模型消息。
+///
+/// 返回 `(历史消息, 本轮 turn.index)`。历史窗口由 [`ProjectionPolicy::default`] 决定。
+async fn load_history(
+    state: &AppState,
+    thread_id: ThreadId,
+    user_id: &str,
+) -> Result<(Vec<Message>, u32), ApiError> {
+    state
+        .store
+        .create(
+            Thread {
+                id: thread_id,
+                title: None,
+                parent_thread_id: None,
+            },
+            user_id,
+        )
+        .await?;
+
+    let stored = state.store.load(thread_id).await?;
+    let history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+    let turn_index = u32::try_from(stored.turns.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+    Ok((history, turn_index))
+}
+
+/// 起跑前先把 turn 与用户消息落库（同步 await）。
+///
+/// 必须在返回 202 **之前**完成：否则紧接着的第二条 POST / GET 可能读到旧历史
+/// （第一轮的 user item 还没写入），多轮对话在快节奏客户端上会偶发丢轮。
+async fn persist_turn_start(
+    state: &AppState,
+    thread_id: ThreadId,
+    run_id: RunId,
+    turn: Turn,
+    user_item: Item,
+) -> Result<(), ApiError> {
+    state
+        .store
+        .append(thread_id, ThreadEvent::TurnStarted(turn))
+        .await?;
+    state
+        .store
+        .append(
+            thread_id,
+            ThreadEvent::ItemUpserted {
+                run_id,
+                item: user_item,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// 在后台跑一个回合。
+///
+/// turn 与用户消息已经由 [`persist_turn_start`] 写好；这里只负责：引擎产生的 item
+/// 由单条 mpsc 串行写库，回合结束后写 `TurnFinished`，保证 `GET /threads/{id}`
+/// 在回合结束时一定能读到完整历史。
+fn spawn_run(
+    state: &AppState,
+    thread_id: ThreadId,
+    run_id: RunId,
+    turn_id: TurnId,
+    history: Vec<Message>,
+    prompt: String,
+) {
     state.runs.create(thread_id, run_id);
-    let turn_id = TurnId::now();
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
+    let store: Arc<dyn ThreadStore> = state.store.clone();
+    let model = state.model.clone();
 
     tokio::spawn(async move {
+        let scope = AgentScope::root(thread_id, run_id);
+
+        // 引擎事件：帧走广播，item 快照走单写队列（保序）。
+        let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<Item>();
+        let writer_store = store.clone();
+        let writer = tokio::spawn(async move {
+            while let Some(item) = persist_rx.recv().await {
+                if let Err(err) = writer_store
+                    .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
+                    .await
+                {
+                    tracing::warn!(%run_id, error = %err, "item 落库失败");
+                }
+            }
+        });
+
+        let sink = HubSink {
+            mapper: std::sync::Mutex::new(WireMapper::new(scope, turn_id)),
+            hub: hub.clone(),
+            run_id,
+            persist: persist_tx,
+        };
+
         let engine = Engine::new(
-            Arc::new(ScriptedModel::new(vec![ModelResponse {
-                text: Some(format!("收到：{prompt}")),
-                usage: roostbot_agent::model::Usage {
-                    input_tokens: prompt.chars().count() as u32,
-                    output_tokens: 8,
-                },
-                ..ModelResponse::default()
-            }])),
+            model,
             Arc::new(ToolRegistry::new()),
             MiddlewareChain::new(),
             4,
         );
 
-        let sink = HubSink {
-            mapper: std::sync::Mutex::new(WireMapper::new(
-                AgentScope::root(thread_id, run_id),
-                turn_id,
-            )),
-            hub: hub.clone(),
-            run_id,
-        };
-        let mut ctx = TurnCtx::new(
-            AgentScope::root(thread_id, run_id),
-            vec![Message::user(prompt)],
-            &sink,
-        );
+        let mut messages = history;
+        messages.push(Message::user(prompt));
 
-        match engine.run(&mut ctx).await {
+        let result = {
+            let mut ctx = TurnCtx::new(scope, messages, &sink);
+            engine.run(&mut ctx).await
+        };
+
+        // 关闭写入端并等写任务排空，再写终态：顺序反过来会让 GET 看到半截历史。
+        drop(sink);
+        let _ = writer.await;
+
+        let status = match &result {
+            Ok(EngineOutcome::Completed { .. }) => TurnStatus::Completed,
+            Ok(EngineOutcome::Stopped { .. }) => TurnStatus::Cancelled,
+            Ok(EngineOutcome::Interrupted { .. }) => TurnStatus::Interrupted,
+            Err(_) => TurnStatus::Failed,
+        };
+        if let Err(err) = store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status,
+                },
+            )
+            .await
+        {
+            tracing::warn!(%run_id, error = %err, "回合终态未落库");
+        }
+
+        match &result {
             Ok(outcome) => tracing::info!(%run_id, ?outcome, "回合结束"),
             Err(err) => tracing::warn!(%run_id, error = %err, "回合失败"),
         }
@@ -129,8 +253,46 @@ pub async fn post_message(
         .filter(|message| !message.trim().is_empty())
         .unwrap_or_else(|| "hello".to_owned());
 
-    tracing::info!(%thread_id, %run_id, user = %principal.user_id, "接受回合");
-    spawn_run(&state, thread_id, run_id, prompt);
+    // 读历史放在准入之后：429 的请求不应该碰存储。
+    let (history, turn_index) = match load_history(&state, thread_id, &principal.user_id).await {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            // 不能漏掉已经占用的槽位，否则存储故障会让 API 永久 429。
+            state.admission.release_turn(run_id);
+            return Err(err);
+        }
+    };
+
+    tracing::info!(
+        %thread_id,
+        %run_id,
+        user = %principal.user_id,
+        history_messages = history.len(),
+        "接受回合"
+    );
+    let turn_id = TurnId::now();
+    let turn = Turn {
+        id: turn_id,
+        thread_id,
+        run_id,
+        index: turn_index,
+        status: TurnStatus::Running,
+    };
+    let user_item = Item {
+        id: ItemId::now(),
+        turn_id,
+        status: ItemStatus::Completed,
+        kind: ItemKind::UserMessage {
+            text: prompt.clone(),
+        },
+    };
+    if let Err(err) = persist_turn_start(&state, thread_id, run_id, turn, user_item).await {
+        // 存储失败时不接受这个回合：没落库的历史不可重放。
+        state.admission.release_turn(run_id);
+        return Err(err);
+    }
+
+    spawn_run(&state, thread_id, run_id, turn_id, history, prompt);
 
     let location = format!("/api/v1/runs/{run_id}");
     let mut response = (
@@ -143,6 +305,29 @@ pub async fn post_message(
         HeaderValue::from_str(&location).expect("location 是合法头值"),
     );
     Ok(response)
+}
+
+/// `GET /api/v1/threads/{thread_id}`
+///
+/// 历史即 items：`{ thread, turns, items }`，items 按 `position` 升序。
+/// `turns` 目前只有内存实现会填充（PG 没有 turns 表，见 `docs/contracts/api-v1.md`）。
+pub async fn get_thread(
+    State(state): State<AppState>,
+    _principal: Principal,
+    Path(thread_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    let stored = state.store.load(thread_id).await?;
+    let Some(thread) = stored.thread else {
+        return Err(ApiError::NotFound("线程不存在".to_owned()));
+    };
+
+    Ok(Json(json!({
+        "thread": thread,
+        "turns": stored.turns,
+        "items": stored.items,
+    }))
+    .into_response())
 }
 
 #[derive(Debug, Deserialize, Default)]

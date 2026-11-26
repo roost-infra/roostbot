@@ -9,5 +9,7 @@ pub mod pool;
 pub mod repo;
 
 pub use pool::{DbError, connect, migrate};
+pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
+pub use repo::threads::{ThreadRepo, ThreadRow};

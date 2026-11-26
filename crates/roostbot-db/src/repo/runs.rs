@@ -66,6 +66,26 @@ impl RunRepo {
         Ok(id)
     }
 
+    /// 用调用方已经生成好的 `run_id` 落一行 running。
+    ///
+    /// 与 [`RunRepo::create`] 的区别：id 由上层（HTTP 已回给客户端）决定。
+    /// 冲突时静默跳过（重放 / 重复 append 不应让回合失败）。
+    pub async fn start_with_id(
+        pool: &PgPool,
+        run_id: RunId,
+        thread_id: ThreadId,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into runs (id, thread_id, status) values ($1, $2, 'running') \
+             on conflict do nothing",
+        )
+        .bind(run_id.as_uuid())
+        .bind(thread_id.as_uuid())
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     /// 终结一个 run。返回 `true` 表示本次迁移生效（CAS 赢家）。
     pub async fn finalize(
         pool: &PgPool,
