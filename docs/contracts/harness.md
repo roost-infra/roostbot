@@ -75,6 +75,40 @@ Claude Code / Codex / Grok / DSH 仍然可以出现在产品里，但形态变�
 代价：CLI 的"自主性"被削弱（它不能自己多轮），适合"给一个明确任务，拿结果"的场景——
 这恰好是 `claude_code` 这个产品功能原本的定位。
 
+## 3.5 与 Codex 的 loop 对照
+
+Codex 的 loop 是**五层嵌套**（`codex-rs/core/src/session/` 下约 4 000 行）：
+
+| 层 | 落点 | 职责 |
+|---|---|---|
+| 1. 提交循环 | `handlers.rs`（940 行） | Op 队列：用户输入、打断、审批应答的入口 |
+| 2. 回合循环 | `turn.rs:227` | 排空待处理输入（steering）→ 建提示词 → 采样 → 判断还要不要继续 |
+| 3. 采样重试循环 | `turn.rs:1154` | 可重试错误退避重试；`ContextWindowExceeded` / `UsageLimitReached` 单独处理 |
+| 4. 工具调度闸门 | `tools/parallel.rs:100` | 每个调用一个 task；`supports_parallel` 拿读锁并发，否则写锁串行 |
+| 5. 单工具执行 | `tools/router.rs` | 真正跑工具，带取消与终态标记 |
+
+几个值得注意的判定：
+
+- **继续条件**：`needs_follow_up = model_needs_follow_up || has_pending_input`（`turn.rs:322`）——
+  用户中途插话也算"继续"，不打断当前回合；
+- **滚动压缩**：`should_roll_over = needs_follow_up && (请求新窗口 || token 到顶)`（`:342`），
+  满足就在回合内压缩（`:355`），而不是等下一个回合；
+- **重试**：只重试 `is_retryable()` 的错误，`max_retries` 上限，退避由 `handle_retryable_response_stream_error` 做；
+- **计划**：plan item 除了 `update_plan` 工具，还会从消息分段里推导（`handle_plan_segments` `:1626`）。
+
+### 我们的 Engine 现在的差距
+
+| 能力 | Codex | 我们 | 价值 / 成本 |
+|---|---|---|---|
+| 并行工具调用 | ✅ 读写锁闸门 | ❌ 串行 | **高 / 中**：多工具回合快一倍以上 |
+| 可重试错误退避 | ✅ | ❌ 直接失败整回合 | **高 / 低**：`ModelError::Upstream` 已有分类，加循环即可 |
+| 中途插话（steering） | ✅ 输入队列 | ❌ | 中 / 中 |
+| 滚动压缩 | ✅ 回合内 | ❌（middleware 留了钩子） | 高 / 高（依赖真实 token 计数） |
+| 模型降级 | ✅ | ❌ | 低 / 中 |
+
+**建议顺序**：并行工具 → 重试 → steering → 压缩。
+前两个各约半天，能立刻改善体验；后两个要等真实模型与长对话数据。
+
 ## 4. 对线上契约的影响
 
 | 项 | 决定 |
