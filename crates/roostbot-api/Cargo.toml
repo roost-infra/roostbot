@@ -18,8 +18,12 @@ roostbot-store = { workspace = true }
 roostbot-wire = { workspace = true }
 roostbot-db = { workspace = true }
 roostbot-providers = { workspace = true }
+# 文件接口复用 LocalFs（路径校验与写策略只有一套实现）。
+roostbot-tools = { workspace = true }
+roostbot-policy = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 http = { workspace = true }

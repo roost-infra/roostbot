@@ -1,0 +1,186 @@
+//! 工作区仓储。
+//!
+//! 并发原语（对应迁移 `0004_workspaces.sql`）：
+//! - `workspaces_one_home_per_user`：每个用户最多一间 `home`，
+//!   `ensure_home` 用 `insert … on conflict (user_id) where name = 'home' do nothing`
+//!   一次往返完成"没有就建、有就取"，不先查再插（会有竞态）；
+//! - `(user_id, updated_at desc)`：列表按最近修改排序。
+//!
+//! 归属校验写在 SQL 的 `where` 里（`user_id = $n`），不靠调用方先查后判。
+//!
+//! 时间列统一由 SQL 产出 RFC 3339（UTC，毫秒）：契约要求这个形状，
+//! 而 `timestamptz::text` 给的是 `2026-11-26 21:00:00+08`（不是 RFC 3339）。
+
+use roostbot_core::WorkspaceId;
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, FromRow)]
+pub struct WorkspaceRow {
+    pub id: Uuid,
+    pub user_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// `read_only` / `workspace_write` / `full`（数据库 check 保证取值）。
+    pub access: String,
+    pub root_path: String,
+    /// `starting` / `ready` / `stopped` / `error`。
+    pub status: String,
+    /// RFC 3339（UTC，毫秒）。
+    pub created_at: String,
+    /// RFC 3339（UTC，毫秒）。
+    pub updated_at: String,
+}
+
+/// 新增工作区。`root_path` 由调用方（服务端）决定。
+#[derive(Debug, Clone, Copy)]
+pub struct NewWorkspace<'a> {
+    pub id: WorkspaceId,
+    pub user_id: &'a str,
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    pub access: &'a str,
+    pub root_path: &'a str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceRepo;
+
+impl WorkspaceRepo {
+    /// 建工作区。同用户重复的 `home` 会撞部分唯一索引（23505 → 409）。
+    pub async fn create(
+        pool: &PgPool,
+        new: &NewWorkspace<'_>,
+    ) -> Result<WorkspaceRow, sqlx::Error> {
+        sqlx::query_as::<_, WorkspaceRow>(
+            "insert into workspaces (id, user_id, name, description, access, root_path) \
+             values ($1, $2, $3, $4, $5, $6) \
+             returning id, user_id, name, description, access, root_path, status, \
+               to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at",
+        )
+        .bind(new.id.as_uuid())
+        .bind(new.user_id)
+        .bind(new.name)
+        .bind(new.description)
+        .bind(new.access)
+        .bind(new.root_path)
+        .fetch_one(pool)
+        .await
+    }
+
+    pub async fn get(
+        pool: &PgPool,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceRow>, sqlx::Error> {
+        sqlx::query_as::<_, WorkspaceRow>(
+            "select id, user_id, name, description, access, root_path, status, \
+               to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at \
+             from workspaces where id = $1",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn list_by_user(
+        pool: &PgPool,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceRow>, sqlx::Error> {
+        sqlx::query_as::<_, WorkspaceRow>(
+            "select id, user_id, name, description, access, root_path, status, \
+               to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at \
+             from workspaces where user_id = $1 order by updated_at desc, id desc limit $2",
+        )
+        .bind(user_id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 改名字/描述/权限。返回 `None` = 工作区不存在或不属于该用户（统一 404）。
+    pub async fn update(
+        pool: &PgPool,
+        workspace_id: WorkspaceId,
+        user_id: &str,
+        name: &str,
+        description: Option<&str>,
+        access: &str,
+    ) -> Result<Option<WorkspaceRow>, sqlx::Error> {
+        sqlx::query_as::<_, WorkspaceRow>(
+            "update workspaces set name = $3, description = $4, access = $5, updated_at = now() \
+             where id = $1 and user_id = $2 \
+             returning id, user_id, name, description, access, root_path, status, \
+               to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(user_id)
+        .bind(name)
+        .bind(description)
+        .bind(access)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 删除。`false` = 不存在或不属于该用户。
+    ///
+    /// 只删元数据，**不删 `root_path` 下的文件**：删目录不可回滚，
+    /// 由调用方决定是否另行清理（后续批次的垃圾回收）。
+    pub async fn delete(
+        pool: &PgPool,
+        workspace_id: WorkspaceId,
+        user_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query("delete from workspaces where id = $1 and user_id = $2")
+            .bind(workspace_id.as_uuid())
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 幂等地取（或建）该用户的 `home`。
+    ///
+    /// `root_path` 由调用方按 `id` 算好：并发时只有一个 insert 真正生效，
+    /// 另一个请求的 `id` 会被丢弃（返回的是已存在那间的行）。
+    pub async fn ensure_home(
+        pool: &PgPool,
+        new: &NewWorkspace<'_>,
+    ) -> Result<WorkspaceRow, sqlx::Error> {
+        let inserted = sqlx::query_as::<_, WorkspaceRow>(
+            "insert into workspaces (id, user_id, name, description, access, root_path) \
+             values ($1, $2, $3, $4, $5, $6) \
+             on conflict (user_id) where name = 'home' do nothing \
+             returning id, user_id, name, description, access, root_path, status, \
+               to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at",
+        )
+        .bind(new.id.as_uuid())
+        .bind(new.user_id)
+        .bind(new.name)
+        .bind(new.description)
+        .bind(new.access)
+        .bind(new.root_path)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some(row) = inserted {
+            return Ok(row);
+        }
+
+        // 冲突分支（另一个请求先建好了）：读回那间。
+        sqlx::query_as::<_, WorkspaceRow>(
+            "select id, user_id, name, description, access, root_path, status, \
+               to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
+               to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at \
+             from workspaces where user_id = $1 and name = 'home'",
+        )
+        .bind(new.user_id)
+        .fetch_one(pool)
+        .await
+    }
+}

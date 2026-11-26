@@ -3,8 +3,6 @@
 //! **形状是契约**：FastAPI 默认返回 `{"detail": "…"}`，前端按这个解析。
 //! 所以这里固定输出同名结构，不做 RFC 7807 那套。
 
-use std::any::Any;
-
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +23,17 @@ pub enum ApiError {
     TurnInProgress {
         thread_id: roostbot_core::ThreadId,
     },
+    /// 文件路径越界/非法（400 + 对象 form 的 detail）。
+    ///
+    /// `reason` 只回显**相对路径**与原因，绝不带真实绝对路径
+    /// （与 `roostbot-tools` 的 `LocalFs` 一致：宿主路径不泄露给客户端）。
+    PathInvalid {
+        reason: String,
+    },
+    /// 写入被沙箱策略禁止（403 + 对象 form 的 detail）。
+    WriteDenied,
+    /// 目录非空，拒绝删除（409 + 对象 form 的 detail）。
+    DirectoryNotEmpty,
     /// 模型不能用于本次请求（400 + 对象 form 的 detail）。
     ModelUnavailable {
         model: String,
@@ -48,13 +57,16 @@ impl ApiError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_) | Self::ModelUnavailable { .. } => StatusCode::BAD_REQUEST,
-            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) | Self::TurnInProgress { .. } | Self::ModelImmutable { .. } => {
-                StatusCode::CONFLICT
+            Self::BadRequest(_) | Self::PathInvalid { .. } | Self::ModelUnavailable { .. } => {
+                StatusCode::BAD_REQUEST
             }
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) | Self::WriteDenied => StatusCode::FORBIDDEN,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_)
+            | Self::TurnInProgress { .. }
+            | Self::DirectoryNotEmpty
+            | Self::ModelImmutable { .. } => StatusCode::CONFLICT,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
@@ -75,13 +87,16 @@ impl ApiError {
             | Self::NotImplemented(d)
             | Self::Internal(d) => d,
             Self::TurnInProgress { .. } => "该线程已有在跑的回合",
+            Self::PathInvalid { .. } => "路径非法",
             Self::ModelUnavailable { message, .. } => message,
             Self::ModelImmutable { .. } => "线程的模型不可更改",
-            Self::ModelInitFailed { reason, .. } => reason,
+            Self::ModelInitFailed { .. } => "模型初始化失败",
+            Self::WriteDenied => "写入被策略禁止",
+            Self::DirectoryNotEmpty => "目录非空",
         }
     }
 
-    /// 错误体的 `detail`。**409/模型类错误是对象**，其余是字符串。
+    /// 错误体的 `detail`。**409/403/路径类错误是对象**，其余是字符串。
     #[must_use]
     pub fn detail_json(&self) -> serde_json::Value {
         match self {
@@ -109,13 +124,18 @@ impl ApiError {
                 "thread_id": thread_id.to_string(),
                 "current": current,
                 "requested": requested,
-                "hint": "换模型请新建线程",
             }),
             Self::ModelInitFailed { model, reason } => serde_json::json!({
                 "code": "model_init_failed",
                 "model": model,
-                "message": reason,
+                "reason": reason,
             }),
+            Self::PathInvalid { reason } => serde_json::json!({
+                "code": "path_invalid",
+                "reason": reason,
+            }),
+            Self::WriteDenied => serde_json::json!({ "code": "write_denied" }),
+            Self::DirectoryNotEmpty => serde_json::json!({ "code": "directory_not_empty" }),
             other => serde_json::Value::String(other.detail().to_owned()),
         }
     }
@@ -139,29 +159,6 @@ impl IntoResponse for ApiError {
         }
         response
     }
-}
-
-/// `CatchPanicLayer` 的兜底响应：panic → 500，形状与其它错误一致。
-///
-/// **panic 内容与 backtrace 只进日志**，不放进响应体；`detail` 固定是对象。
-#[must_use]
-pub fn panic_response(payload: Box<dyn Any + Send>) -> Response {
-    // `panic!` 的 payload 通常是 `&'static str` 或 `String`；其余类型只记"未知"。
-    let message = match payload.downcast::<String>() {
-        Ok(message) => *message,
-        Err(payload) => match payload.downcast::<&'static str>() {
-            Ok(message) => (*message).to_owned(),
-            Err(_) => "未知 panic".to_owned(),
-        },
-    };
-    tracing::error!(panic = %message, "请求处理 panic，已兜底为 500");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({
-            "detail": { "code": "internal", "message": "服务内部错误" }
-        })),
-    )
-        .into_response()
 }
 
 impl std::fmt::Display for ApiError {
@@ -213,7 +210,9 @@ impl From<roostbot_store::StoreError> for ApiError {
         use roostbot_store::StoreError;
         match err {
             // 契约：不区分"不存在"与"无权查看"，统一 404。
-            StoreError::NotFound(_) => Self::NotFound(err.to_string()),
+            StoreError::NotFound(_) | StoreError::WorkspaceNotFound(_) => {
+                Self::NotFound(err.to_string())
+            }
             StoreError::Conflict(_) => Self::Conflict(err.to_string()),
             StoreError::Unavailable(_) => {
                 tracing::error!(error = %err, "线程存储不可用");
@@ -221,4 +220,25 @@ impl From<roostbot_store::StoreError> for ApiError {
             }
         }
     }
+}
+
+/// panic 的统一响应：**只给固定的 500 形状**，panic 内容只进日志。
+///
+/// 放在最外层 `CatchPanicLayer` 里用（见 `router.rs`）：panic 内容可能包含
+/// 用户数据或内部路径，绝不能出现在响应体里。
+#[allow(clippy::needless_pass_by_value)] // CatchPanicLayer 的签名要求按值取
+pub fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
+    let detail = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("<non-string panic>");
+    tracing::error!(panic = %detail, "请求处理 panic");
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(serde_json::json!({
+            "detail": {"code": "internal", "message": "服务内部错误"}
+        })),
+    )
+        .into_response()
 }

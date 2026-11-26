@@ -23,6 +23,7 @@ fn test_settings() -> Settings {
         log_filter: "info".to_owned(),
         database_url: None,
         db_max_connections: 1,
+        data_dir: std::path::PathBuf::from("./data"),
         jwks_url: None,
         jwt_audience: "authenticated".to_owned(),
         service_token: None,

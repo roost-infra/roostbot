@@ -5,8 +5,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
-use roostbot_core::Settings;
-use roostbot_store::{MemoryThreadStore, PgThreadStore, ThreadStore};
+use roostbot_core::{Settings, WorkspaceId};
+use roostbot_store::{
+    MemoryThreadStore, MemoryWorkspaceStore, PgThreadStore, PgWorkspaceStore, ThreadStore,
+    WorkspaceStore,
+};
 use sqlx::PgPool;
 
 use crate::admission::Admission;
@@ -31,6 +34,8 @@ pub struct AppState {
     pub catalog: Arc<ModelCatalog>,
     /// 模型工厂。生产实现走 provider 适配器；测试注入假工厂，避免打网络。
     pub model_factory: Arc<dyn ModelFactory>,
+    /// 工作区元数据。选择逻辑与 [`ThreadStore`] 相同。
+    pub workspaces: Arc<dyn WorkspaceStore>,
     /// 线程首次选定的模型。
     ///
     /// v1 的限制：`ThreadStore` 还没有写 `settings` 的接口，所以这里在进程内记录一份
@@ -78,6 +83,7 @@ impl AppState {
         catalog: Arc<ModelCatalog>,
         model_factory: Arc<dyn ModelFactory>,
     ) -> Self {
+        let workspaces = default_workspace_store(&settings, db.as_ref());
         Self {
             settings: Arc::new(settings),
             db,
@@ -86,6 +92,7 @@ impl AppState {
             store,
             catalog,
             model_factory,
+            workspaces,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -104,6 +111,25 @@ impl AppState {
             .lock()
             .expect("失败模型表锁未被毒化")
             .contains(key)
+    }
+
+    /// 显式注入工作区存储（测试要预置数据或换实现时用）。
+    #[must_use]
+    pub fn with_workspace_store(mut self, workspaces: Arc<dyn WorkspaceStore>) -> Self {
+        self.workspaces = workspaces;
+        self
+    }
+
+    /// 工作区根目录：`<data_dir>/workspaces/<workspace_id>`。
+    ///
+    /// **服务端决定**，不接受客户端传——让客户端决定根目录等于让它决定
+    /// 要读写宿主机的哪个目录。
+    #[must_use]
+    pub fn workspace_root(&self, workspace_id: WorkspaceId) -> PathBuf {
+        self.settings
+            .data_dir
+            .join("workspaces")
+            .join(workspace_id.to_string())
     }
 
     pub fn db(&self) -> Result<&PgPool, crate::ApiError> {
@@ -151,6 +177,14 @@ fn default_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ThreadStor
     match (settings.database_url.is_some(), db) {
         (true, Some(pool)) => Arc::new(PgThreadStore::new(pool.clone())),
         _ => Arc::new(MemoryThreadStore::new()),
+    }
+}
+
+/// 工作区存储选择：与 [`default_store`] 同一套规则。
+fn default_workspace_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn WorkspaceStore> {
+    match (settings.database_url.is_some(), db) {
+        (true, Some(pool)) => Arc::new(PgWorkspaceStore::new(pool.clone())),
+        _ => Arc::new(MemoryWorkspaceStore::new()),
     }
 }
 

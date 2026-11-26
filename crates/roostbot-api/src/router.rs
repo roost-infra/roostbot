@@ -157,14 +157,14 @@ mod tests {
             2 * 1024 * 1024
         );
         assert_eq!(body_limit_for("/health"), 2 * 1024 * 1024);
-        // 当前已注册的路由里没有上传路径，全部应是 2 MiB。
+        // 已注册的路由：上传放宽，其余一律默认。
         for route in ROUTES {
-            assert_eq!(
-                body_limit_for(route.path),
-                DEFAULT_BODY_LIMIT,
-                "已注册路由不该命中上传放宽: {}",
-                route.path
-            );
+            let expected = if route.path.ends_with("/files/upload") {
+                UPLOAD_BODY_LIMIT
+            } else {
+                DEFAULT_BODY_LIMIT
+            };
+            assert_eq!(body_limit_for(route.path), expected, "{}", route.path);
         }
     }
 

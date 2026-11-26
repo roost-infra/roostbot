@@ -8,9 +8,9 @@
 
 use axum::http::Method;
 use axum::routing::MethodRouter;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 
-use crate::routes::{health, models, threads};
+use crate::routes::{files, health, models, threads, workspaces};
 use crate::state::AppState;
 
 /// 一条路由：方法 + 路径 + 构造 `MethodRouter` 的闭包。
@@ -39,6 +39,56 @@ pub const ROUTES: &[Route] = &[
     // 模型目录：前端调 `/api/v1/models`；`/v1/models` 是契约文档里的简写，保留别名。
     route(Method::GET, "/api/v1/models", || get(models::list_models)),
     route(Method::GET, "/v1/models", || get(models::list_models)),
+    // 工作区（批次 1：CRUD + home）
+    route(Method::GET, "/api/v1/workspaces", || {
+        get(workspaces::list_workspaces)
+    }),
+    route(Method::POST, "/api/v1/workspaces", || {
+        post(workspaces::create_workspace)
+    }),
+    // 静态段必须写在 `{workspace_id}` 之前（matchit 静态优先，但顺序更易读）。
+    route(Method::GET, "/api/v1/workspaces/home", || {
+        get(workspaces::home_workspace)
+    }),
+    // 前端（dsalpha web）用 POST 建/取 home；GET 是同一语义的别名。
+    route(Method::POST, "/api/v1/workspaces/home", || {
+        post(workspaces::home_workspace)
+    }),
+    route(Method::GET, "/api/v1/workspaces/{workspace_id}", || {
+        get(workspaces::get_workspace)
+    }),
+    route(Method::PUT, "/api/v1/workspaces/{workspace_id}", || {
+        put(workspaces::update_workspace)
+    }),
+    route(Method::DELETE, "/api/v1/workspaces/{workspace_id}", || {
+        delete(workspaces::delete_workspace)
+    }),
+    // 工作区文件（复用 LocalFs）
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files",
+        || get(files::list_files),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files/read",
+        || get(files::read_file),
+    ),
+    route(
+        Method::PUT,
+        "/api/v1/workspaces/{workspace_id}/files/write",
+        || put(files::write_file),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/workspaces/{workspace_id}/files",
+        || delete(files::delete_entry),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/upload",
+        || post(files::upload_file),
+    ),
     // 线程与回合
     route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
         post(threads::post_message)

@@ -29,6 +29,8 @@ fn test_settings() -> Settings {
         log_filter: "info".to_owned(),
         database_url: None,
         db_max_connections: 1,
+        // 这些测试不碰工作区；给个临时目录当 data_dir 只为满足构造。
+        data_dir: std::env::temp_dir().join("roostbot-test-data"),
         jwks_url: None,
         jwt_audience: "authenticated".to_owned(),
         service_token: None,

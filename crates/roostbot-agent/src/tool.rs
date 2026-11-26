@@ -69,14 +69,26 @@ impl ToolOutput {
     }
 }
 
+/// 工具执行失败的原因。
+///
+/// 分类的意义：HTTP 面（`roostbot-api`）要把它翻成状态码与稳定的 `code`，
+/// 所以"参数错 / 策略拒绝 / 不存在 / 冲突 / 超时"必须是**不同的变体**，
+/// 不能靠 `Failed` 里拼字符串去猜。
 #[derive(Debug, Error)]
 pub enum ToolError {
     #[error("参数无效: {0}")]
     InvalidArgs(String),
     #[error("工具执行失败: {0}")]
     Failed(String),
+    /// 被策略（`SandboxPolicy` / 审批）拒绝。
     #[error("工具被拒绝: {0}")]
     Refused(String),
+    /// 目标不存在（文件/目录）。
+    #[error("不存在: {0}")]
+    NotFound(String),
+    /// 状态冲突（例如删除非空目录）。
+    #[error("冲突: {0}")]
+    Conflict(String),
     #[error("超时")]
     Timeout,
 }

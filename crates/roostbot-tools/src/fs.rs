@@ -1,11 +1,11 @@
-//! 文件工具：`read_file` / `write_file` / `list_dir`。
+//! 文件工具：`read_file` / `write_file` / `list_dir`，以及给 HTTP 面复用的 `remove`。
 //!
 //! 设计要点：
 //! - 文件系统走自己定义的 [`FileSystem`] trait，[`LocalFs`] 只是本地实现；
 //!   接容器/远端时换一个实现即可，工具本身不认识 `std::fs`。
 //! - 所有路径参数都是**相对根目录**的路径；先拒绝、再拼接、最后用
 //!   `canonicalize` 校验前缀，符号链接逃逸也会被拦下。
-//! - 写权限交给 `roostbot_policy::SandboxPolicy::allows_write`。
+//! - 写权限交给 `roostbot_policy::SandboxPolicy::allows_write`（删除也算写）。
 //! - 工具只负责读写，**不做审批**：审批由 `ApprovalGate` 按工具名拦截。
 
 use std::io::{BufRead, BufReader, Write as _};
@@ -56,6 +56,13 @@ pub enum EntryKind {
     Dir,
 }
 
+/// `remove` 删掉的是什么。HTTP 面据此决定要不要回 204 / 提示"目录已删"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    File,
+    Dir,
+}
+
 /// 一个目录项；`path` 是相对被列举目录的路径，分隔符统一为 `/`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
@@ -99,6 +106,12 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
 
     /// 列举目录。`depth` 为 1 时只看当前目录。
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError>;
+
+    /// 删除文件或**空**目录。
+    ///
+    /// 非空目录返回 [`ToolError::Conflict`]，删除不是递归的：递归删目录不可回滚，
+    /// 要么显式加 `recursive` 参数，要么由上层单独确认。删除同样受写策略约束。
+    async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError>;
 }
 
 // ---------------------------------------------------------------- 本地实现
@@ -190,8 +203,13 @@ impl LocalFs {
         Ok(canonical_ancestor.join(suffix))
     }
 
-    /// 统一把 I/O 错误压成不泄露绝对路径的 `Failed`。
+    /// 统一把 I/O 错误压成不泄露绝对路径的 `Failed` / `NotFound`。
+    ///
+    /// `NotFound` 单列一个变体：HTTP 面要把它翻成 404（文件不存在 ≠ 工具坏掉）。
     fn io_error(action: &str, rel: &str, err: &std::io::Error) -> ToolError {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return ToolError::NotFound(format!("{action}失败: {rel}（文件或目录不存在）"));
+        }
         ToolError::Failed(format!("{action}失败: {rel}（{:?}）", err.kind()))
     }
 
@@ -215,6 +233,19 @@ impl LocalFs {
         candidates
             .iter()
             .any(|candidate| self.policy.allows_write(candidate))
+    }
+
+    /// 写/删的统一权限检查。
+    ///
+    /// 删除也是破坏性写：只读策略下不能靠"删"绕过写限制。
+    fn ensure_writable(&self, rel: &str, target: &Path) -> Result<(), ToolError> {
+        if self.write_permitted(rel, target, &self.root.join(rel)) {
+            Ok(())
+        } else {
+            Err(ToolError::Refused(format!(
+                "策略禁止写入 {rel}（可申请审批）"
+            )))
+        }
     }
 }
 
@@ -299,12 +330,7 @@ impl FileSystem for LocalFs {
         // writable_roots 在不同部署里可能是相对前缀、未规范化的绝对路径，或已经是
         // canonicalize 后的路径（macOS 的 /var -> /private/var）。三种表示都判一次；
         // excluded 也对三种表示生效，避免借表示差异绕过排除项。
-        let joined = self.root.join(rel);
-        if !self.write_permitted(rel, &target, &joined) {
-            return Err(ToolError::Failed(format!(
-                "策略禁止写入 {rel}（可申请审批）"
-            )));
-        }
+        self.ensure_writable(rel, &target)?;
 
         // 目标就是根目录本身时，parent 在根之外——必须在创建临时文件之前拦下。
         let canonical_root =
@@ -368,6 +394,29 @@ impl FileSystem for LocalFs {
             truncated = true;
         }
         Ok(ListDirResult { entries, truncated })
+    }
+
+    async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
+        let target = self.resolve(rel)?;
+        // 先判权限再判存在：只读工作区里"删一个不存在的文件"应当是 403（无权限），
+        // 而不是 404——否则可以用状态码探测哪些路径存在。
+        self.ensure_writable(rel, &target)?;
+        let metadata =
+            std::fs::symlink_metadata(&target).map_err(|err| Self::io_error("删除", rel, &err))?;
+
+        if metadata.is_dir() {
+            // 非空就拒绝：递归删目录不可回滚，不在这里悄悄做。
+            let mut children =
+                std::fs::read_dir(&target).map_err(|err| Self::io_error("删除目录", rel, &err))?;
+            if children.next().is_some() {
+                return Err(ToolError::Conflict(format!("目录非空: {rel}")));
+            }
+            std::fs::remove_dir(&target).map_err(|err| Self::io_error("删除目录", rel, &err))?;
+            Ok(RemoveOutcome::Dir)
+        } else {
+            std::fs::remove_file(&target).map_err(|err| Self::io_error("删除", rel, &err))?;
+            Ok(RemoveOutcome::File)
+        }
     }
 }
 
@@ -752,7 +801,10 @@ mod tests {
             .call(&ctx(), json!({ "path": "missing.txt" }))
             .await
             .expect_err("缺失文件应报错");
-        assert!(matches!(err, ToolError::Failed(_)), "实际: {err:?}");
+        assert!(
+            matches!(err, ToolError::NotFound(_)),
+            "缺失文件应当是 NotFound（HTTP 404），实际: {err:?}"
+        );
         let message = err.to_string();
         assert!(
             !message.contains(&*root.path.to_string_lossy()),
@@ -855,7 +907,7 @@ mod tests {
             .await
             .expect_err("只读策略必须拒绝");
         assert!(
-            matches!(err, ToolError::Failed(ref message) if message.contains("策略禁止写入 denied.txt")),
+            matches!(err, ToolError::Refused(ref message) if message.contains("策略禁止写入 denied.txt")),
             "实际: {err:?}"
         );
         assert!(!root.path.join("denied.txt").exists());
@@ -900,7 +952,7 @@ mod tests {
             .await
             .expect_err("不在 writable_roots 内必须拒绝");
         assert!(
-            matches!(err, ToolError::Failed(ref message) if message.contains("策略禁止写入 outside.txt")),
+            matches!(err, ToolError::Refused(ref message) if message.contains("策略禁止写入 outside.txt")),
             "实际: {err:?}"
         );
     }
@@ -958,5 +1010,72 @@ mod tests {
             !message.contains(&*outside.path.to_string_lossy()),
             "不应泄露外部绝对路径: {message}"
         );
+    }
+
+    // ------------------------------------------------------------ remove
+
+    #[tokio::test]
+    async fn remove_deletes_file_and_empty_dir() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("a.txt"), "x").expect("写夹具");
+        std::fs::create_dir(root.path.join("empty")).expect("建空目录");
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+
+        assert_eq!(
+            fs.remove("a.txt").await.expect("删文件"),
+            RemoveOutcome::File
+        );
+        assert!(!root.path.join("a.txt").exists());
+
+        assert_eq!(
+            fs.remove("empty").await.expect("删空目录"),
+            RemoveOutcome::Dir
+        );
+        assert!(!root.path.join("empty").exists());
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_non_empty_dir() {
+        let root = TempRoot::create();
+        std::fs::create_dir_all(root.path.join("full")).expect("建目录");
+        std::fs::write(root.path.join("full").join("keep.txt"), "x").expect("写夹具");
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+
+        let err = fs.remove("full").await.expect_err("非空目录必须拒绝");
+        assert!(
+            matches!(err, ToolError::Conflict(ref message) if message.contains("目录非空")),
+            "实际: {err:?}"
+        );
+        assert!(root.path.join("full").join("keep.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn remove_denied_by_read_only_policy() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("keep.txt"), "x").expect("写夹具");
+        let fs = root.fs(SandboxPolicy::ReadOnly {
+            network_access: false,
+        });
+
+        let err = fs.remove("keep.txt").await.expect_err("只读策略不能删");
+        assert!(
+            matches!(err, ToolError::Refused(_)),
+            "删除被策略拒绝应当是 Refused（HTTP 403），实际: {err:?}"
+        );
+        assert!(root.path.join("keep.txt").exists(), "文件不能被删掉");
+    }
+
+    #[tokio::test]
+    async fn remove_outside_root_is_invalid_args() {
+        let root = TempRoot::create();
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+
+        for path in ["../etc/passwd", "/etc/passwd", ""] {
+            let err = fs.remove(path).await.expect_err("越界路径必须拒绝");
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "{path} 实际: {err:?}"
+            );
+        }
     }
 }

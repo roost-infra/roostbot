@@ -11,7 +11,7 @@ pub mod fs;
 pub mod plan;
 pub mod subagent;
 
-pub use fs::{FileSystem, ListDir, LocalFs, ReadFile, WriteFile, fs_tools};
+pub use fs::{FileSystem, ListDir, LocalFs, ReadFile, RemoveOutcome, WriteFile, fs_tools};
 pub use plan::{PlanState, UpdatePlan};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
 
