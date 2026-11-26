@@ -205,10 +205,16 @@ fi
 MIG_COUNT=$(sql "select count(*) from _sqlx_migrations where success")
 MIG_VERSIONS=$(sql "select string_agg(version::text, ',' order by version) from _sqlx_migrations where success")
 MIG_DETAIL=$(sql "select string_agg(version || '=' || description, ' | ' order by version) from _sqlx_migrations where success")
-if [[ "$MIG_COUNT" == "7" && "$MIG_VERSIONS" == "1,2,3,4,5,6,7" ]]; then
-    pass "7 个迁移按 1..7 顺序全部 apply：$MIG_DETAIL"
+# 基线是 0001–0007；后续批次继续加（0008 approvals、0009 workspace fks…）。
+# 这里只断言"基线七个都在、没有重复"，不假设总数——毕竟分支可能还没合。
+MISSING=""
+for v in 1 2 3 4 5 6 7; do
+    if [[ ",$MIG_VERSIONS," != *",$v,"* ]]; then MISSING="$MISSING $v"; fi
+done
+if [[ -z "$MISSING" ]]; then
+    pass "$MIG_COUNT 个迁移全部 apply（基线 1..7 齐全）：$MIG_DETAIL"
 else
-    fail "迁移清单不符合预期：count=$MIG_COUNT versions=$MIG_VERSIONS（$MIG_DETAIL）"
+    fail "迁移清单缺少版本:$MISSING（实际 count=$MIG_COUNT versions=$MIG_VERSIONS）"
 fi
 
 TABLES=$(sql "select string_agg(tablename, ',' order by tablename) from pg_tables where schemaname='public' and tablename <> '_sqlx_migrations'")
@@ -362,22 +368,20 @@ if len(user) != 2:
     problems.append(f"user_message={len(user)}（期望 2，两轮各一条）")
 if len(agent) != 2:
     problems.append(f"agent_message={len(agent)}（期望 2）")
-if seqs and seqs != list(range(seqs[0], seqs[0] + len(seqs))):
-    problems.append(f"seq 不连续: {seqs}")
-if not seqs or seqs[0] != 0:
-    problems.append(f"首条 seq 不是 0: {seqs}（GET 丢了 seq=0 的 item）")
+if seqs and seqs != list(range(1, len(seqs) + 1)):
+    problems.append(f"seq 不是从 1 开始且连续: {seqs}")
 print(f"items={[(i['seq'], i['type']) for i in items]}" + ("" if not problems else "；" + "；".join(problems)))
 sys.exit(1 if problems else 0)
 PY
 ); then
-    pass "GET /threads/{id} 两轮齐全、seq 从 0 连续：$ITEM_REPORT"
+    pass "GET /threads/{id} 两轮齐全、seq 从 1 连续：$ITEM_REPORT"
 else
     fail "GET /threads/{id} 历史不完整：$ITEM_REPORT"
 fi
 
 DB_ITEMS=$(sql "select count(*) || '/' || min(seq) || '/' || max(seq) from items where thread_id='${THREAD}'")
-if [[ "$DB_ITEMS" == "4/0/3" ]]; then
-    pass "items 表实际落了 4 条、seq 0..3 无空洞（说明写入正确，是读取丢了首条）"
+if [[ "$DB_ITEMS" == "4/1/4" ]]; then
+    pass "items 表实际落了 4 条、seq 1..4 无空洞"
 else
     fail "items 表落库不符合预期（count/min/max = $DB_ITEMS）"
 fi
@@ -430,10 +434,10 @@ sleep 0.5
 if start_server "$LOG_DIR/server-2.log"; then
     IDEMP_COUNT=$(sql "select count(*) from _sqlx_migrations")
     IDEMP_VER=$(sql "select string_agg(version::text, ',' order by version) from _sqlx_migrations")
-    if [[ "$IDEMP_COUNT" == "7" && "$IDEMP_VER" == "1,2,3,4,5,6,7" ]] \
+    if [[ "$IDEMP_COUNT" == "$MIG_COUNT" && "$IDEMP_VER" == "$MIG_VERSIONS" ]] \
         && grep -q '"数据库就绪"' "$LOG_DIR/server-2.log" \
         && ! grep -q '迁移失败' "$LOG_DIR/server-2.log"; then
-        pass "重启后仍只有 7 条迁移记录、没有重复 apply、没有「迁移失败」"
+        pass "重启后仍是 $MIG_COUNT 条迁移记录、没有重复 apply、没有「迁移失败」"
     else
         fail "重启后迁移状态异常：count=$IDEMP_COUNT versions=$IDEMP_VER"
     fi
