@@ -234,5 +234,85 @@
   {
     "method": "DELETE",
     "path": "/api/v1/mcp/vault/secrets/{name}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/share-links"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/share-links"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/workspaces/{workspace_id}/share-links/{code}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/share-links/{code}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/public/shared/{share_token}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/public/shared/{share_token}/files"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/public/shared/{share_token}/files/download"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/public/shared/{share_token}/files/read"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/public/shared/{share_token}/files/resolve"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/public/shared/{share_token}/files/serve/{path}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/public/shared/{share_token}/replay"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/features"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/features/{key}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/providers/{provider}/models"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/providers/{provider}/available-models"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/providers/custom/models"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/subagents"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/subagents/{name}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/subagents/{name}/turns"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/keys"
   }
 ]

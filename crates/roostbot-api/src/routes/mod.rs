@@ -9,11 +9,17 @@
 
 pub mod approvals;
 pub mod artifacts;
+pub mod features;
 pub mod files;
 pub mod health;
+pub mod keys;
 pub mod mcp;
 pub mod mcp_vault;
 pub mod models;
+pub mod providers;
+pub mod public;
+pub mod share_links;
+pub mod subagents;
 pub mod threads;
 pub mod users;
 pub mod workspaces;
@@ -76,6 +82,13 @@ pub fn modules() -> Vec<Module> {
         artifacts::module(),
         mcp::module(),
         mcp_vault::module(),
+        // 批次 9a：分享链接（写面）+ 匿名公开面 + 只读集成。
+        share_links::module(),
+        public::module(),
+        features::module(),
+        providers::module(),
+        subagents::module(),
+        keys::module(),
     ]
 }
 

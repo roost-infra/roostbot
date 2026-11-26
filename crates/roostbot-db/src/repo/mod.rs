@@ -3,6 +3,7 @@ pub mod artifacts;
 pub mod items;
 pub mod jobs;
 pub mod runs;
+pub mod share_links;
 pub mod threads;
 pub mod users;
 pub mod workspaces;

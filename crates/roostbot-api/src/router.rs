@@ -72,6 +72,10 @@ pub fn router(state: AppState) -> Router {
         }
     }
 
+    // 匿名公开面（`/api/v1/public/*`）：按 IP 限流 + `Cache-Control: no-store`。
+    // 见 `crate::ratelimit`：只按路径前缀判定，新加公开接口不需要再记一遍。
+    let plain = plain.layer(axum::middleware::from_fn(crate::ratelimit::guard));
+
     // 只给非 SSE 路由加总超时；SSE 是长连接，超时会把流掐成 504。
     let plain = harden(plain.layer(TimeoutLayer::with_status_code(
         StatusCode::GATEWAY_TIMEOUT,

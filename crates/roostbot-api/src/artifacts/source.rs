@@ -122,6 +122,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dir_source_lists_workspace_root_with_empty_rel_dir() {
+        // 匿名公开面要列整棵文件树：空 `rel_dir` = 根目录（`read` 仍拒绝空路径）。
+        let root = tempfile::tempdir().expect("临时目录");
+        let workspace = Uuid::now_v7();
+        let dir = root.path().join(workspace.to_string());
+        std::fs::create_dir_all(dir.join("reports")).unwrap();
+        std::fs::write(dir.join("README.md"), b"# readme").unwrap();
+        std::fs::write(dir.join("reports/a.md"), b"# a").unwrap();
+
+        let source = DirWorkspaceSource::new(root.path());
+        assert_eq!(
+            source.list(workspace, "").await.unwrap(),
+            vec!["README.md".to_owned(), "reports/a.md".to_owned()]
+        );
+        assert!(matches!(
+            source.read(workspace, "").await,
+            Err(ArtifactSourceError::InvalidPath(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn fake_source_infers_directories_from_prefixes() {
         let source = FakeSource::new();
         let workspace = Uuid::now_v7();
@@ -161,7 +182,12 @@ impl ArtifactSource for DirWorkspaceSource {
         rel_dir: &str,
     ) -> Result<Vec<String>, ArtifactSourceError> {
         let root = self.root_for(workspace_id);
-        let dir = resolve_in(&root, rel_dir)?;
+        // 空 `rel_dir` = 工作区根目录（匿名公开面要列整棵树）；`read` 仍然拒绝空路径。
+        let dir = if rel_dir.is_empty() {
+            root
+        } else {
+            resolve_in(&root, rel_dir)?
+        };
         if !dir.is_dir() {
             return Err(ArtifactSourceError::NotFound(rel_dir.to_owned()));
         }
@@ -314,7 +340,12 @@ impl ArtifactSource for FakeSource {
         workspace_id: Uuid,
         rel_dir: &str,
     ) -> Result<Vec<String>, ArtifactSourceError> {
-        let prefix = format!("{}/", rel_dir.trim_end_matches('/'));
+        // 空 `rel_dir` = 根目录：前缀为空，所有文件都算命中。
+        let prefix = if rel_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", rel_dir.trim_end_matches('/'))
+        };
         let files = self.files.lock().expect("FakeSource 锁未被毒化");
         let mut entries: Vec<String> = files
             .keys()

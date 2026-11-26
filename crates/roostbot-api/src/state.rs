@@ -8,9 +8,9 @@ use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
     ApprovalStore, ArtifactStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
-    MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgMcpStore, PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore,
-    UserStore, WorkspaceStore,
+    MemoryMcpStore, MemoryShareLinkStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgMcpStore, PgShareLinkStore, PgThreadStore, PgUserStore,
+    PgWorkspaceStore, ShareLinkStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -41,6 +41,8 @@ pub struct Stores {
     pub user: Arc<dyn UserStore>,
     /// 审批与线程级放行规则。
     pub approval: Arc<dyn ApprovalStore>,
+    /// 分享链接（匿名只读入口的分享码）。批次 9a 新增。
+    pub share_links: Arc<dyn ShareLinkStore>,
 }
 
 impl Stores {
@@ -58,6 +60,7 @@ impl Stores {
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
                 user: Arc::new(PgUserStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
+                share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -66,6 +69,7 @@ impl Stores {
                 mcp: Arc::new(MemoryMcpStore::new()),
                 user: Arc::new(MemoryUserStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
+                share_links: Arc::new(MemoryShareLinkStore::new()),
             },
         }
     }

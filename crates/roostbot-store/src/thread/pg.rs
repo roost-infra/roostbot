@@ -1,9 +1,11 @@
 //! 线程存储的 Postgres 实现：包一层 `PgPool` + `roostbot-db` 的仓储。
 //!
 //! 与内存实现的差异（也是待补的契约缺口）：
-//! - `threads` 表没有 `parent_thread_id` 列，读出来的 `Thread.parent_thread_id` 恒为 `None`；
 //! - 没有 `turns` 表，`StoredThread.turns` 恒为空；turn 的终态只体现在
 //!   `runs.status`（`TurnFinished` → `RunRepo::finalize`）。
+//!
+//! `parent_thread_id` 从迁移 `0014_share_links.sql` 起落库（子代理的只读查询
+//! 依赖它）；子代理就是另一个 thread（ADR 0006），所以没有单独的 agent 表。
 
 use async_trait::async_trait;
 use roostbot_core::{RunId, ThreadId};
@@ -58,6 +60,7 @@ impl ThreadStore for PgThreadStore {
             thread.title.as_deref(),
             // nil UUID 视为"未指定工作区"，落库为 NULL。
             (!thread.workspace_id.as_uuid().is_nil()).then_some(thread.workspace_id.as_uuid()),
+            thread.parent_thread_id.map(|parent| parent.as_uuid()),
         )
         .await
         .map_err(|err| db_error(&err))
@@ -104,6 +107,18 @@ impl ThreadStore for PgThreadStore {
 
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError> {
         let rows = ThreadRepo::list(&self.pool, limit)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(rows.into_iter().map(|row| thread_from_row(&row)).collect())
+    }
+
+    async fn list_children(
+        &self,
+        user_id: &str,
+        parent: Option<ThreadId>,
+        limit: usize,
+    ) -> Result<Vec<Thread>, StoreError> {
+        let rows = ThreadRepo::list_children(&self.pool, user_id, parent, limit)
             .await
             .map_err(|err| db_error(&err))?;
         Ok(rows.into_iter().map(|row| thread_from_row(&row)).collect())
@@ -161,7 +176,7 @@ fn thread_from_row(row: &roostbot_db::repo::threads::ThreadRow) -> Thread {
             roostbot_core::WorkspaceId::from_uuid,
         ),
         title: row.title.clone(),
-        parent_thread_id: None,
+        parent_thread_id: row.parent_thread_id.map(ThreadId::from_uuid),
         settings,
         updated_at: row.updated_at.clone(),
     }
