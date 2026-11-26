@@ -13,9 +13,18 @@
 //! **items 是模型上下文的唯一真相**：events 表只用于 run 内回放，重连时读的是它；
 //! 跨回合的历史必须走 items。
 
+pub mod artifact;
+pub mod artifact_memory;
+pub mod artifact_pg;
 pub mod memory;
 pub mod pg;
 
+pub use artifact::{
+    Artifact, ArtifactComment, ArtifactOrigin, ArtifactPatch, ArtifactStore, ArtifactVersion,
+    NewArtifact,
+};
+pub use artifact_memory::MemoryArtifactStore;
+pub use artifact_pg::PgArtifactStore;
 pub use memory::MemoryThreadStore;
 pub use pg::PgThreadStore;
 
@@ -24,6 +33,7 @@ use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -33,6 +43,8 @@ pub enum StoreError {
     Unavailable(String),
     #[error("并发冲突: {0}")]
     Conflict(String),
+    #[error("制品不存在: {0}")]
+    ArtifactNotFound(Uuid),
 }
 
 /// 一次加载出来的全部事实。

@@ -16,6 +16,8 @@ roostbot-protocol = { workspace = true }
 roostbot-agent = { workspace = true }
 roostbot-db = { workspace = true }
 async-trait = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

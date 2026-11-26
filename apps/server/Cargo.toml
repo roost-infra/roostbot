@@ -34,3 +34,4 @@ roostbot-agent = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-store = { workspace = true }
 async-trait = { workspace = true }
+uuid = { workspace = true }

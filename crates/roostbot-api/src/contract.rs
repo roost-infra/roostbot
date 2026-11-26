@@ -8,9 +8,9 @@
 
 use axum::http::Method;
 use axum::routing::MethodRouter;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post, put};
 
-use crate::routes::{health, models, threads};
+use crate::routes::{artifacts, health, models, threads};
 use crate::state::AppState;
 
 /// 一条路由：方法 + 路径 + 构造 `MethodRouter` 的闭包。
@@ -52,6 +52,63 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/runs/{run_id}", || {
         get(threads::get_run)
     }),
+    // 制品（批次 4a）：详情、修改、版本、绑定、分享、评论
+    route(Method::GET, "/api/v1/artifacts/{artifact_id}", || {
+        get(artifacts::get_artifact)
+    }),
+    route(Method::PATCH, "/api/v1/artifacts/{artifact_id}", || {
+        patch(artifacts::patch_artifact)
+    }),
+    route(
+        Method::GET,
+        "/api/v1/artifacts/{artifact_id}/versions",
+        || get(artifacts::list_versions),
+    ),
+    route(
+        Method::PUT,
+        "/api/v1/artifacts/{artifact_id}/binding",
+        || put(artifacts::put_binding),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/artifacts/{artifact_id}/binding",
+        || delete(artifacts::delete_binding),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/publish",
+        || post(artifacts::publish),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/unshare",
+        || post(artifacts::unshare),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/artifacts/{artifact_id}/comments",
+        || get(artifacts::list_comments),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/comments",
+        || post(artifacts::create_comment),
+    ),
+    route(
+        Method::PATCH,
+        "/api/v1/artifacts/{artifact_id}/comments/{comment_id}",
+        || patch(artifacts::update_comment),
+    ),
+    route(
+        Method::DELETE,
+        "/api/v1/artifacts/{artifact_id}/comments/{comment_id}",
+        || delete(artifacts::delete_comment),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/comments/read",
+        || post(artifacts::mark_comments_read),
+    ),
 ];
 
 /// 供 `--dump-routes` 与测试使用：`[(方法, 路径)]`。

@@ -9,6 +9,10 @@ pub mod pool;
 pub mod repo;
 
 pub use pool::{DbError, connect, migrate};
+pub use repo::artifacts::{
+    AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentRow, NewArtifactRow,
+    NewCommentRow, NewVersionRow, VersionRow,
+};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
