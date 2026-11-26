@@ -4,11 +4,14 @@
 //! `core/src/tools/handlers/`）：循环只负责调度，工具是产品能力，
 //! 增减工具不应该触碰调度代码。
 //!
-//! 目前只有多 agent 协作的四个工具，见 `subagent`。
+//! 目前有：多 agent 协作四件套（见 `subagent`）、回合计划（见 `plan`）、
+//! 文件读写三件套（见 `fs`）。
 
+pub mod fs;
 pub mod plan;
 pub mod subagent;
 
+pub use fs::{FileSystem, ListDir, LocalFs, ReadFile, WriteFile, fs_tools};
 pub use plan::{PlanState, UpdatePlan};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
 
@@ -23,6 +26,17 @@ pub fn with_subagent_tools(
     hub: Arc<roostbot_agent::SubAgentHub>,
 ) -> ToolRegistry {
     for tool in subagent_tools(hub) {
+        registry.register(tool);
+    }
+    registry
+}
+
+/// 把文件读写工具注册进一个 registry。
+///
+/// `fs` 是 [`FileSystem`] 的实现：本地用 [`LocalFs`]，将来接容器只需换实现。
+#[must_use]
+pub fn with_fs_tools(registry: ToolRegistry, fs: Arc<dyn FileSystem>) -> ToolRegistry {
+    for tool in fs_tools(fs) {
         registry.register(tool);
     }
     registry

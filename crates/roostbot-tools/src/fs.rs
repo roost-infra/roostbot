@@ -1,0 +1,947 @@
+//! 文件工具：`read_file` / `write_file` / `list_dir`。
+//!
+//! 设计要点：
+//! - 文件系统走自己定义的 [`FileSystem`] trait，[`LocalFs`] 只是本地实现；
+//!   接容器/远端时换一个实现即可，工具本身不认识 `std::fs`。
+//! - 所有路径参数都是**相对根目录**的路径；先拒绝、再拼接、最后用
+//!   `canonicalize` 校验前缀，符号链接逃逸也会被拦下。
+//! - 写权限交给 `roostbot_policy::SandboxPolicy::allows_write`。
+//! - 工具只负责读写，**不做审批**：审批由 `ApprovalGate` 按工具名拦截。
+
+use std::io::{BufRead, BufReader, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
+use roostbot_policy::SandboxPolicy;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// 单次读取的默认（也是最大）行数。
+pub const MAX_READ_LINES: usize = 2_000;
+/// 单次读取的字节上限。
+pub const MAX_READ_BYTES: usize = 256 * 1024;
+/// 单次写入的字节上限（1 MiB）。
+pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
+/// 单次列目录返回的条目上限。
+pub const MAX_LIST_ENTRIES: usize = 500;
+
+/// 列目录时跳过的目录名。
+const NOISE_DIRS: [&str; 3] = [".git", "node_modules", "target"];
+/// 递归遍历的硬上限：防止在超大目录树里先把内存吃光。
+const MAX_SCAN_ENTRIES: usize = 10_000;
+
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------- 文件系统抽象
+
+/// 一次读取的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFileResult {
+    /// 读到的内容（按原样保留换行，不附加截断提示）。
+    pub content: String,
+    /// 文件总行数（用于截断提示）。
+    pub total_lines: usize,
+    /// 是否因行数/字节上限截断。
+    pub truncated: bool,
+}
+
+/// 目录项类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+/// 一个目录项；`path` 是相对被列举目录的路径，分隔符统一为 `/`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub path: String,
+    pub kind: EntryKind,
+    pub size: u64,
+}
+
+/// 一次列目录的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListDirResult {
+    pub entries: Vec<DirEntry>,
+    pub truncated: bool,
+}
+
+/// 文件系统抽象：本地磁盘、容器内文件系统、远端 exec-server 都可以实现它。
+///
+/// 路径参数一律是**相对根目录**的路径；路径解析与写权限判定由实现负责，
+/// 工具层不接触真实绝对路径（避免把宿主机路径泄露给模型）。
+///
+/// 目前是同步接口：本地实现足够快。若接远端容器，调用方需要
+/// `spawn_blocking`/独立执行器，或把 trait 改成异步（见模块注释与提交说明）。
+pub trait FileSystem: Send + Sync + std::fmt::Debug {
+    /// 按行读取。`offset` 从 1 开始；`limit` 为 `None` 时用 [`MAX_READ_LINES`]。
+    fn read_file(
+        &self,
+        rel: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<ReadFileResult, ToolError>;
+
+    /// 写入（实现必须保证原子性：同目录临时文件 + rename）。
+    fn write_file(&self, rel: &str, content: &str, create_dirs: bool) -> Result<(), ToolError>;
+
+    /// 列举目录。`depth` 为 1 时只看当前目录。
+    fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError>;
+}
+
+// ---------------------------------------------------------------- 本地实现
+
+/// 本地文件系统：所有路径都被限制在 `root` 之内。
+#[derive(Debug, Clone)]
+pub struct LocalFs {
+    root: PathBuf,
+    policy: SandboxPolicy,
+}
+
+impl LocalFs {
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>, policy: SandboxPolicy) -> Self {
+        Self {
+            root: root.into(),
+            policy,
+        }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> &SandboxPolicy {
+        &self.policy
+    }
+
+    /// 统一的越界错误：只回显模型给的相对路径，绝不带真实绝对路径。
+    fn out_of_bounds(rel: &str) -> ToolError {
+        ToolError::InvalidArgs(format!("路径越界: {rel}"))
+    }
+
+    /// 把相对路径解析成 `root` 内的绝对路径。
+    ///
+    /// 顺序固定：**先拒绝、再拼接、最后校验**。
+    fn resolve(&self, rel: &str) -> Result<PathBuf, ToolError> {
+        // 1) 先拒绝：空串、绝对路径、任一分量是 `..`、含 NUL。
+        if rel.is_empty()
+            || rel.contains('\0')
+            || looks_absolute(rel)
+            || Path::new(rel).components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(Self::out_of_bounds(rel));
+        }
+
+        let canonical_root =
+            std::fs::canonicalize(&self.root).map_err(|_| Self::out_of_bounds(rel))?;
+        let joined = self.root.join(rel);
+
+        // 3) 目标已存在：canonicalize 之后必须仍在根目录内（顺带解决符号链接逃逸）。
+        if joined.exists() {
+            let canonical = std::fs::canonicalize(&joined).map_err(|_| Self::out_of_bounds(rel))?;
+            return if canonical.starts_with(&canonical_root) {
+                Ok(canonical)
+            } else {
+                Err(Self::out_of_bounds(rel))
+            };
+        }
+
+        // 4) 目标不存在：逐级向上找到第一个存在的祖先，再拼回剩余分量。
+        let mut ancestor = joined.parent();
+        while let Some(dir) = ancestor {
+            if dir.exists() {
+                break;
+            }
+            ancestor = dir.parent();
+        }
+        let Some(ancestor) = ancestor else {
+            return Err(Self::out_of_bounds(rel));
+        };
+
+        let canonical_ancestor =
+            std::fs::canonicalize(ancestor).map_err(|_| Self::out_of_bounds(rel))?;
+        if !canonical_ancestor.starts_with(&canonical_root) {
+            return Err(Self::out_of_bounds(rel));
+        }
+        // 剩余分量只可能是 Normal（上面的 `..` 检查已经保证）。
+        let suffix = joined
+            .strip_prefix(ancestor)
+            .map_err(|_| Self::out_of_bounds(rel))?;
+        Ok(canonical_ancestor.join(suffix))
+    }
+
+    /// 统一把 I/O 错误压成不泄露绝对路径的 `Failed`。
+    fn io_error(action: &str, rel: &str, err: &std::io::Error) -> ToolError {
+        ToolError::Failed(format!("{action}失败: {rel}（{:?}）", err.kind()))
+    }
+
+    /// 写权限判定。`excluded` 对每种路径表示都生效（宁可多拒），
+    /// 只要有一种表示被 `allows_write` 放行即可（兼容不同的 roots 写法）。
+    fn write_permitted(&self, rel: &str, target: &Path, joined: &Path) -> bool {
+        let target = target.to_string_lossy();
+        let joined = joined.to_string_lossy();
+        let candidates = [rel, target.as_ref(), joined.as_ref()];
+
+        if let SandboxPolicy::WorkspaceWrite { excluded, .. } = &self.policy {
+            let excluded_hit = candidates.iter().any(|candidate| {
+                excluded
+                    .iter()
+                    .any(|excluded_path| candidate.starts_with(excluded_path.as_str()))
+            });
+            if excluded_hit {
+                return false;
+            }
+        }
+        candidates
+            .iter()
+            .any(|candidate| self.policy.allows_write(candidate))
+    }
+}
+
+impl FileSystem for LocalFs {
+    fn read_file(
+        &self,
+        rel: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<ReadFileResult, ToolError> {
+        let path = self.resolve(rel)?;
+        let file = std::fs::File::open(&path).map_err(|err| Self::io_error("读取", rel, &err))?;
+
+        // `offset` 按 1 基行号处理；0 视作 1，避免调用方传 0 时行为反直觉。
+        let start = offset.max(1);
+        let max_lines = limit.unwrap_or(MAX_READ_LINES).min(MAX_READ_LINES);
+
+        let mut reader = BufReader::new(file);
+        let mut content: Vec<u8> = Vec::new();
+        let mut total_lines = 0usize;
+        let mut selected_lines = 0usize;
+        let mut truncated = false;
+        let mut buf: Vec<u8> = Vec::new();
+
+        loop {
+            buf.clear();
+            let read = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|err| Self::io_error("读取", rel, &err))?;
+            if read == 0 {
+                break;
+            }
+            total_lines += 1;
+            if total_lines < start {
+                continue;
+            }
+            if truncated || selected_lines >= max_lines {
+                truncated = true;
+                continue;
+            }
+
+            let room = MAX_READ_BYTES.saturating_sub(content.len());
+            if buf.len() > room {
+                if room > 0 {
+                    // 字节上限落在多字节字符中间时，退到最近的 UTF-8 边界。
+                    let mut cut = room.min(buf.len());
+                    while cut > 0 && (buf[cut] & 0xC0) == 0x80 {
+                        cut -= 1;
+                    }
+                    content.extend_from_slice(&buf[..cut]);
+                }
+                truncated = true;
+                selected_lines += 1;
+                continue;
+            }
+            content.extend_from_slice(&buf);
+            selected_lines += 1;
+        }
+
+        Ok(ReadFileResult {
+            content: String::from_utf8_lossy(&content).into_owned(),
+            total_lines,
+            truncated,
+        })
+    }
+
+    fn write_file(&self, rel: &str, content: &str, create_dirs: bool) -> Result<(), ToolError> {
+        if content.len() > MAX_WRITE_BYTES {
+            return Err(ToolError::InvalidArgs(format!(
+                "内容超过 1 MiB 上限（{} 字节）",
+                content.len()
+            )));
+        }
+
+        let target = self.resolve(rel)?;
+        // writable_roots 在不同部署里可能是相对前缀、未规范化的绝对路径，或已经是
+        // canonicalize 后的路径（macOS 的 /var -> /private/var）。三种表示都判一次；
+        // excluded 也对三种表示生效，避免借表示差异绕过排除项。
+        let joined = self.root.join(rel);
+        if !self.write_permitted(rel, &target, &joined) {
+            return Err(ToolError::Failed(format!(
+                "策略禁止写入 {rel}（可申请审批）"
+            )));
+        }
+
+        // 目标就是根目录本身时，parent 在根之外——必须在创建临时文件之前拦下。
+        let canonical_root =
+            std::fs::canonicalize(&self.root).map_err(|_| Self::out_of_bounds(rel))?;
+        let Some(parent) = target.parent() else {
+            return Err(Self::out_of_bounds(rel));
+        };
+        if !parent.starts_with(&canonical_root) {
+            return Err(Self::out_of_bounds(rel));
+        }
+
+        if create_dirs {
+            std::fs::create_dir_all(parent).map_err(|err| Self::io_error("创建目录", rel, &err))?;
+        } else if !parent.is_dir() {
+            return Err(ToolError::Failed(format!(
+                "写入失败: {rel}（父目录不存在）"
+            )));
+        }
+
+        let tmp = parent.join(format!(
+            ".roostbot-write-{}-{}.tmp",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let result = (|| -> std::io::Result<()> {
+            {
+                let mut file = std::fs::File::create(&tmp)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+            }
+            std::fs::rename(&tmp, &target)
+        })();
+
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Self::io_error("写入", rel, &err));
+        }
+        Ok(())
+    }
+
+    fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
+        let path = self.resolve(rel)?;
+        let metadata =
+            std::fs::metadata(&path).map_err(|err| Self::io_error("读取目录", rel, &err))?;
+        if !metadata.is_dir() {
+            return Err(ToolError::Failed(format!("不是目录: {rel}")));
+        }
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        Self::walk(
+            &path,
+            Path::new(""),
+            depth.max(1),
+            &mut entries,
+            &mut truncated,
+        );
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        if entries.len() > MAX_LIST_ENTRIES {
+            entries.truncate(MAX_LIST_ENTRIES);
+            truncated = true;
+        }
+        Ok(ListDirResult { entries, truncated })
+    }
+}
+
+impl LocalFs {
+    fn walk(
+        dir: &Path,
+        prefix: &Path,
+        depth: u32,
+        entries: &mut Vec<DirEntry>,
+        truncated: &mut bool,
+    ) {
+        if *truncated {
+            return;
+        }
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return;
+        };
+
+        let mut children = Vec::new();
+        for entry in read_dir.flatten() {
+            children.push(entry);
+        }
+        children.sort_by_key(std::fs::DirEntry::file_name);
+
+        for entry in children {
+            if entries.len() >= MAX_SCAN_ENTRIES {
+                *truncated = true;
+                return;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if NOISE_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+
+            let rel = prefix.join(name.as_ref());
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                entries.push(DirEntry {
+                    path: display_path(&rel),
+                    kind: EntryKind::Dir,
+                    size: 0,
+                });
+                if depth > 1 {
+                    Self::walk(&entry.path(), &rel, depth - 1, entries, truncated);
+                }
+            } else {
+                // 不跟随符号链接：列目录不负责判断链接目标，读取时另有 resolve 兜底。
+                let size = std::fs::symlink_metadata(entry.path()).map_or(0, |meta| meta.len());
+                entries.push(DirEntry {
+                    path: display_path(&rel),
+                    kind: EntryKind::File,
+                    size,
+                });
+            }
+        }
+    }
+}
+
+fn looks_absolute(raw: &str) -> bool {
+    if Path::new(raw).is_absolute() {
+        return true;
+    }
+    // 即使在 Unix 上也拒绝 Windows 盘符路径，避免跨平台策略不一致。
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
+}
+
+fn display_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn unique_suffix() -> String {
+    let sequence = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("{nanos}-{sequence}")
+}
+
+// ---------------------------------------------------------------- read_file
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ReadFileArgs {
+    /// 相对根目录的文件路径。
+    pub path: String,
+    /// 起始行号（从 1 开始），默认 1。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// 最多读取多少行；默认 2000，超过 2000 按 2000 处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct ReadFile {
+    fs: Arc<dyn FileSystem>,
+}
+
+impl ReadFile {
+    #[must_use]
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self { fs }
+    }
+}
+
+#[async_trait]
+impl Tool for ReadFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<ReadFileArgs>(
+            "read_file",
+            "读取根目录内的文本文件。按行返回，可用 offset/limit 分页；\
+             超过 2000 行或 256 KiB 会截断并给出总行数。路径必须相对根目录。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: ReadFileArgs =
+            serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+        let result = self
+            .fs
+            .read_file(&parsed.path, parsed.offset.unwrap_or(1), parsed.limit)?;
+
+        let mut content = result.content;
+        if result.truncated {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str("…（已截断，共 ");
+            content.push_str(&result.total_lines.to_string());
+            content.push_str(" 行）\n");
+        }
+        Ok(ToolOutput::text(content))
+    }
+}
+
+// ---------------------------------------------------------------- write_file
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct WriteFileArgs {
+    /// 相对根目录的文件路径。
+    pub path: String,
+    /// 文件内容，最大 1 MiB。
+    pub content: String,
+    /// 自动创建缺失的父目录，默认 true。
+    #[serde(default = "default_create_dirs")]
+    pub create_dirs: bool,
+}
+
+const fn default_create_dirs() -> bool {
+    true
+}
+
+#[derive(Debug)]
+pub struct WriteFile {
+    fs: Arc<dyn FileSystem>,
+}
+
+impl WriteFile {
+    #[must_use]
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self { fs }
+    }
+}
+
+#[async_trait]
+impl Tool for WriteFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<WriteFileArgs>(
+            "write_file",
+            "在根目录内原子写文件（同目录临时文件 + rename）。内容上限 1 MiB；\
+             默认自动创建父目录。是否允许写入由沙箱策略判定。",
+        )
+    }
+
+    /// 同批写入同一文件会互相覆盖：必须串行。
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: WriteFileArgs =
+            serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+        self.fs
+            .write_file(&parsed.path, &parsed.content, parsed.create_dirs)?;
+        Ok(ToolOutput::text(format!("已写入 {}", parsed.path)))
+    }
+}
+
+// ---------------------------------------------------------------- list_dir
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ListDirArgs {
+    /// 相对根目录的目录路径，默认 `.`。
+    #[serde(default = "default_list_path")]
+    pub path: String,
+    /// 递归深度，默认 1（只看当前目录）。
+    #[serde(default = "default_depth")]
+    pub depth: u32,
+}
+
+fn default_list_path() -> String {
+    ".".to_owned()
+}
+
+const fn default_depth() -> u32 {
+    1
+}
+
+#[derive(Debug)]
+pub struct ListDir {
+    fs: Arc<dyn FileSystem>,
+}
+
+impl ListDir {
+    #[must_use]
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self { fs }
+    }
+}
+
+#[async_trait]
+impl Tool for ListDir {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<ListDirArgs>(
+            "list_dir",
+            "列出根目录内的目录。最多 500 条，按名字排序，跳过 .git / node_modules / target；\
+             每行形如 `dir  src/` 或 `file  a.rs (1234 B)`。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: ListDirArgs =
+            serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+        let listing = self.fs.list_dir(&parsed.path, parsed.depth)?;
+
+        let mut lines = Vec::with_capacity(listing.entries.len() + 1);
+        for entry in listing.entries {
+            match entry.kind {
+                EntryKind::Dir => lines.push(format!("dir  {}/", entry.path)),
+                EntryKind::File => lines.push(format!("file  {} ({} B)", entry.path, entry.size)),
+            }
+        }
+        if listing.truncated {
+            lines.push("…（已截断，仅显示前 500 项）".to_owned());
+        }
+        Ok(ToolOutput::text(lines.join("\n")))
+    }
+}
+
+/// 三个文件工具；顺序即暴露给模型的顺序。
+#[must_use]
+pub fn fs_tools(fs: Arc<dyn FileSystem>) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(ReadFile::new(Arc::clone(&fs))),
+        Arc::new(WriteFile::new(Arc::clone(&fs))),
+        Arc::new(ListDir::new(fs)),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use roostbot_core::{RunId, ThreadId};
+    use serde_json::json;
+
+    use super::*;
+
+    /// 同一进程内并行跑测试时，时间戳可能撞车，再补一个自增序号。
+    static TEST_ROOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// 自带清理的临时根目录；不引 `tempfile`。
+    struct TempRoot {
+        path: PathBuf,
+    }
+
+    impl TempRoot {
+        fn create() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("系统时钟应晚于 Unix 纪元")
+                .as_nanos();
+            let sequence = TEST_ROOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "roostbot-tools-fs-{}-{nanos}-{sequence}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("创建临时根目录");
+            Self { path }
+        }
+
+        fn fs(&self, policy: SandboxPolicy) -> Arc<dyn FileSystem> {
+            Arc::new(LocalFs::new(self.path.clone(), policy))
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn ctx() -> ToolCtx {
+        ToolCtx {
+            thread_id: ThreadId::now(),
+            run_id: RunId::now(),
+            call_id: "test-call".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_absolute_path() {
+        let root = TempRoot::create();
+        let tool = ReadFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        for path in ["/etc/passwd", "C:\\Windows\\win.ini", "c:/windows/win.ini"] {
+            let err = tool
+                .call(&ctx(), json!({ "path": path }))
+                .await
+                .expect_err("绝对路径必须被拒绝");
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "{path} 应返回 InvalidArgs，实际: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_parent_traversal() {
+        let root = TempRoot::create();
+        let tool = ReadFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        for path in ["../etc/passwd", "a/../../b", "..", "a/.."] {
+            let err = tool
+                .call(&ctx(), json!({ "path": path }))
+                .await
+                .expect_err("包含 .. 的路径必须被拒绝");
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "{path} 应返回 InvalidArgs，实际: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_file_reads_within_root() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("hello.txt"), "hello\nworld\n").expect("写夹具");
+        let tool = ReadFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "path": "hello.txt" }))
+            .await
+            .expect("应读到文件");
+        assert_eq!(output.content, "hello\nworld\n");
+    }
+
+    #[tokio::test]
+    async fn read_file_missing_is_error_without_absolute_path_leak() {
+        let root = TempRoot::create();
+        let tool = ReadFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let err = tool
+            .call(&ctx(), json!({ "path": "missing.txt" }))
+            .await
+            .expect_err("缺失文件应报错");
+        assert!(matches!(err, ToolError::Failed(_)), "实际: {err:?}");
+        let message = err.to_string();
+        assert!(
+            !message.contains(&*root.path.to_string_lossy()),
+            "错误信息不应泄露临时根目录: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_truncates_at_line_limit() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("lines.txt"), "l1\nl2\nl3\nl4\nl5\n").expect("写夹具");
+        let tool = ReadFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(
+                &ctx(),
+                json!({ "path": "lines.txt", "offset": 2, "limit": 2 }),
+            )
+            .await
+            .expect("应成功");
+        assert!(output.content.contains("l2"), "{}", output.content);
+        assert!(output.content.contains("l3"), "{}", output.content);
+        assert!(!output.content.contains("l1"), "{}", output.content);
+        assert!(!output.content.contains("l4"), "{}", output.content);
+        assert!(
+            output.content.contains("…（已截断，共 5 行）"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_creates_and_reads_back() {
+        let root = TempRoot::create();
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+        let writer = WriteFile::new(Arc::clone(&fs));
+        let reader = ReadFile::new(fs);
+
+        writer
+            .call(
+                &ctx(),
+                json!({ "path": "nested/deep/a.txt", "content": "写进来的内容\n" }),
+            )
+            .await
+            .expect("应写入成功，并自动建父目录");
+        let output = reader
+            .call(&ctx(), json!({ "path": "nested/deep/a.txt" }))
+            .await
+            .expect("应读回");
+        assert_eq!(output.content, "写进来的内容\n");
+    }
+
+    #[tokio::test]
+    async fn write_file_is_atomic() {
+        let root = TempRoot::create();
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+        let writer = WriteFile::new(Arc::clone(&fs));
+        let content = "第一版\n".repeat(100);
+
+        writer
+            .call(&ctx(), json!({ "path": "atomic.txt", "content": content }))
+            .await
+            .expect("应写入成功");
+        writer
+            .call(
+                &ctx(),
+                json!({ "path": "atomic.txt", "content": "第二版\n" }),
+            )
+            .await
+            .expect("覆盖写应成功");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&root.path)
+            .expect("读目录")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+
+        let read_back = ReadFile::new(fs)
+            .call(&ctx(), json!({ "path": "atomic.txt" }))
+            .await
+            .expect("应读回");
+        assert_eq!(read_back.content, "第二版\n");
+    }
+
+    #[tokio::test]
+    async fn write_denied_by_read_only_policy() {
+        let root = TempRoot::create();
+        let tool = WriteFile::new(root.fs(SandboxPolicy::ReadOnly {
+            network_access: false,
+        }));
+
+        let err = tool
+            .call(&ctx(), json!({ "path": "denied.txt", "content": "x" }))
+            .await
+            .expect_err("只读策略必须拒绝");
+        assert!(
+            matches!(err, ToolError::Failed(ref message) if message.contains("策略禁止写入 denied.txt")),
+            "实际: {err:?}"
+        );
+        assert!(!root.path.join("denied.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn write_allowed_by_workspace_write_policy() {
+        let root = TempRoot::create();
+        let fs = root.fs(SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![root.path.to_string_lossy().into_owned()],
+            network_access: false,
+            excluded: Vec::new(),
+        });
+
+        WriteFile::new(Arc::clone(&fs))
+            .call(
+                &ctx(),
+                json!({ "path": "nested/ok.txt", "content": "allowed" }),
+            )
+            .await
+            .expect("根目录在 writable_roots 内，应允许");
+        let output = ReadFile::new(fs)
+            .call(&ctx(), json!({ "path": "nested/ok.txt" }))
+            .await
+            .expect("应读回");
+        assert_eq!(output.content, "allowed");
+    }
+
+    #[tokio::test]
+    async fn write_denied_when_outside_writable_roots() {
+        let root = TempRoot::create();
+        let other = TempRoot::create();
+        let other_canonical = std::fs::canonicalize(&other.path).expect("canonicalize 另一个根");
+        let tool = WriteFile::new(root.fs(SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![other_canonical.to_string_lossy().into_owned()],
+            network_access: false,
+            excluded: Vec::new(),
+        }));
+
+        let err = tool
+            .call(&ctx(), json!({ "path": "outside.txt", "content": "x" }))
+            .await
+            .expect_err("不在 writable_roots 内必须拒绝");
+        assert!(
+            matches!(err, ToolError::Failed(ref message) if message.contains("策略禁止写入 outside.txt")),
+            "实际: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_dir_sorted_and_skips_noise() {
+        let root = TempRoot::create();
+        for noise in [".git", "node_modules", "target"] {
+            std::fs::create_dir_all(root.path.join(noise)).expect("建噪声目录");
+            std::fs::write(root.path.join(noise).join("x"), "x").expect("写噪声文件");
+        }
+        std::fs::create_dir_all(root.path.join("src")).expect("建 src");
+        std::fs::write(root.path.join("src").join("main.rs"), "fn main() {}\n").expect("写 src");
+        std::fs::write(root.path.join("a.rs"), "x".repeat(1234)).expect("写 a.rs");
+
+        let tool = ListDir::new(root.fs(SandboxPolicy::DangerFullAccess));
+        let output = tool
+            .call(&ctx(), json!({ "path": ".", "depth": 1 }))
+            .await
+            .expect("应列出目录");
+        let content = output.content;
+
+        assert!(content.contains("dir  src/"), "{content}");
+        assert!(content.contains("file  a.rs (1234 B)"), "{content}");
+        for noise in [".git", "node_modules", "target"] {
+            assert!(!content.contains(noise), "不应出现 {noise}: {content}");
+        }
+        let a = content.find("a.rs").expect("有 a.rs");
+        let src = content.find("src/").expect("有 src/");
+        assert!(a < src, "应按名字排序: {content}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escape_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempRoot::create();
+        let outside = TempRoot::create();
+        std::fs::write(outside.path.join("secret.txt"), "TOP SECRET").expect("写外部文件");
+        symlink(&outside.path, root.path.join("escape")).expect("建符号链接");
+
+        let tool = ReadFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+        let err = tool
+            .call(&ctx(), json!({ "path": "escape/secret.txt" }))
+            .await
+            .expect_err("符号链接逃逸必须被拒绝");
+        assert!(
+            matches!(err, ToolError::InvalidArgs(ref message) if message.contains("路径越界")),
+            "实际: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(!message.contains("TOP SECRET"));
+        assert!(
+            !message.contains(&*outside.path.to_string_lossy()),
+            "不应泄露外部绝对路径: {message}"
+        );
+    }
+}
