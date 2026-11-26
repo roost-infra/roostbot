@@ -18,6 +18,8 @@ path = "src/main.rs"
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
 roostbot-db = { workspace = true }
+# 启动时构造 sandbox provider 注册表（配置错就快速失败，不静默回退）。
+roostbot-sandbox = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -33,6 +35,8 @@ serde_json = { workspace = true }
 roostbot-agent = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-store = { workspace = true }
+roostbot-exec = { workspace = true }
+roostbot-policy = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 # 工作区文件测试要用真实目录；TempDir 负责清理。

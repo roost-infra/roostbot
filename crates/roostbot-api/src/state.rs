@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
+use roostbot_exec::SandboxProvider;
+use roostbot_sandbox::{DEFAULT_IMAGE, ProviderRegistry, SandboxSettings};
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, MarketStore,
-    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
-    MemoryMarketStore, MemoryMcpStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
-    MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
-    PgAutomationStore, PgBotStore, PgMarketStore, PgMcpStore, PgShareLinkStore, PgSkillStore,
-    PgThreadStore, PgUserStore, PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore,
-    UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotStore, ComputerStore, DiskMemoryStore,
+    MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
+    MemoryBotStore, MemoryComputerStore, MemoryMarketStore, MemoryMcpStore, MemoryShareLinkStore,
+    MemorySkillStore, MemoryStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore,
+    PgMarketStore, PgMcpStore, PgShareLinkStore, PgSkillStore, PgThreadStore, PgUserStore,
+    PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -25,6 +27,20 @@ use crate::catalog::{
 };
 use crate::runs::RunHub;
 use crate::secrets::{SecretBox, V1SecretBox};
+
+/// 默认沙箱 provider：按环境配置构造注册表；配置坏掉时退回 docker。
+///
+/// 生产入口（`apps/server`）会显式构造注册表并注入，**启动即失败**；
+/// 这里的回退只服务"没有注入 provider"的测试与无数据库开发。
+fn default_sandbox() -> Arc<dyn SandboxProvider> {
+    match ProviderRegistry::from_settings(&SandboxSettings::from_env()) {
+        Ok(registry) => Arc::new(registry),
+        Err(error) => {
+            tracing::warn!(%error, "沙箱配置不可用，回退到 docker 默认 provider");
+            Arc::new(roostbot_sandbox::docker::DockerProvider::new(DEFAULT_IMAGE))
+        }
+    }
+}
 
 /// 所有持久化存储的集合。
 ///
@@ -56,6 +72,8 @@ pub struct Stores {
     pub skills: Arc<dyn SkillStore>,
     /// 分享链接（匿名只读入口的分享码）。批次 9a 新增。
     pub share_links: Arc<dyn ShareLinkStore>,
+    /// 电脑（机器）与其 SSH 配对。批次 11 新增。
+    pub computers: Arc<dyn ComputerStore>,
 }
 
 impl Stores {
@@ -81,6 +99,7 @@ impl Stores {
                 share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
                 memory: memory.clone(),
                 skills: Arc::new(PgSkillStore::new(pool.clone())),
+                computers: Arc::new(PgComputerStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -95,6 +114,7 @@ impl Stores {
                 share_links: Arc::new(MemoryShareLinkStore::new()),
                 memory,
                 skills: Arc::new(MemorySkillStore::new()),
+                computers: Arc::new(MemoryComputerStore::new()),
             },
         }
     }
@@ -111,6 +131,11 @@ pub struct AppState {
     pub runs: RunHub,
     /// 全部持久化存储。新模块只往 [`Stores`] 加字段。
     pub stores: Stores,
+    /// 沙箱 provider（机器生命周期的唯一入口）。
+    ///
+    /// 生产注入 [`ProviderRegistry`]（默认 provider 门面 + "本部署有哪些 kind"）；
+    /// 测试注入假 provider，所以 `cargo test` 不碰 docker/daytona。
+    pub sandbox: Arc<dyn SandboxProvider>,
     /// 密钥封装器（用户 BYOK key 与 MCP vault 共用）。
     /// v1 是 base64 占位（**不是加密**），接 KMS 时只换这一处实现。
     pub secrets: Arc<dyn SecretBox>,
@@ -149,6 +174,8 @@ pub struct AppStateBuilder {
     artifact_source: Option<Arc<dyn ArtifactSource>>,
     artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
     secrets: Option<Arc<dyn SecretBox>>,
+    computer: Option<Arc<dyn ComputerStore>>,
+    sandbox: Option<Arc<dyn SandboxProvider>>,
 }
 
 impl AppStateBuilder {
@@ -254,6 +281,20 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入电脑存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_computer_store(mut self, store: Arc<dyn ComputerStore>) -> Self {
+        self.computer = Some(store);
+        self
+    }
+
+    /// 显式注入沙箱 provider（测试用假实现；生产注入注册表）。
+    #[must_use]
+    pub fn with_sandbox_provider(mut self, sandbox: Arc<dyn SandboxProvider>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> AppState {
         let mut stores = Stores::from_settings(&self.settings, self.db.as_ref());
@@ -284,6 +325,9 @@ impl AppStateBuilder {
         if let Some(store) = self.skills {
             stores.skills = store;
         }
+        if let Some(store) = self.computer {
+            stores.computers = store;
+        }
 
         AppState {
             settings: Arc::new(self.settings),
@@ -291,6 +335,7 @@ impl AppStateBuilder {
             admission: self.admission,
             runs: RunHub::new(),
             stores,
+            sandbox: self.sandbox.unwrap_or_else(default_sandbox),
             secrets: self.secrets.unwrap_or_else(|| Arc::new(V1SecretBox)),
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             model_factory: self
@@ -397,6 +442,8 @@ impl AppState {
             artifact_source: None,
             artifact_blobs: None,
             secrets: None,
+            computer: None,
+            sandbox: None,
         }
     }
 

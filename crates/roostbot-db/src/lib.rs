@@ -19,6 +19,9 @@ pub use repo::automations::{
     NewAutomationRow, NewExecutionRow, NextRunUpdate,
 };
 pub use repo::bots::{BotRepo, BotRow};
+pub use repo::computers::{
+    ComputerRepo, ComputerRow, NewComputerRow, PrimaryOutcome, SshKeyRow, SshPairingRow,
+};
 pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};

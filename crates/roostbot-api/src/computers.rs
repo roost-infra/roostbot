@@ -1,0 +1,1619 @@
+//! 电脑产品层的服务：状态机、provider 调用、SSH、存储统计、文件备份与事件扇出。
+//!
+//! 分层：
+//! - **存储**（`roostbot-store::computer`）：只读写事实，不碰 provider；
+//! - **本模块**：唯一知道状态机（契约 §2.1）与"什么时候调 provider 的哪个动作"的地方；
+//! - **路由**（`routes/computers.rs`）：只做 HTTP 形状，不写业务判断。
+//!
+//! 状态机（契约 §2.1）：
+//!
+//! ```text
+//! creating → starting → running → stopping → stopped
+//!     └──────────┴──────────┴──→ error ──→（只能由 reconnect / reinstall 离开）
+//! ```
+//!
+//! `deleted` 是终态。**可启动集合** = `stopped` ∪ `creating`：`creating` 也算，因为
+//! create 绑好沙箱后崩溃会停在 `creating`，必须还能被 start 拉起，否则机器永远卡死。
+//!
+//! # v1 能力限制（不夸大）
+//!
+//! - `storage.used_bytes` 只对 docker/daytona 之类能拿到 `ExecServer` 的机器统计
+//!   （`du -sb <root_dir>`）；拿不到或非零退出码时返回 `null`，不是 0；
+//! - `files-backup` **只复制文本文件**：`ExecServer::read_file` 返回的是字符串，
+//!   二进制文件在 v1 无法无损备份（跳过并记在 manifest 里）。跨机器恢复（11b）没有做；
+//! - SSH 探活只有 TCP 连接 + **客户端上报的** host key 指纹比对：服务端没有 SSH
+//!   传输层实现（不引入 ssh 客户端 crate），**不读取真实 host key、不执行任何命令**；
+//! - events 是**进程内**广播：多副本部署时 SSE 需要外部总线（v1 单副本）。
+
+use std::collections::HashMap;
+use std::net::ToSocketAddrs;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use futures_util::Stream;
+use roostbot_core::ComputerId;
+use roostbot_exec::{
+    ExecError, ExecRequest, ExecServer, SandboxFailureKind, SandboxHandle, SandboxProvider,
+    SandboxProviderKind, SandboxSpec, SandboxState,
+};
+use roostbot_policy::SandboxPolicy;
+use roostbot_protocol::workspace::FIXED_STORAGE_BYTES;
+use roostbot_store::{
+    ComputerKind, ComputerRecord, ComputerStatus, ComputerStore, NewComputer, NewSshPairing,
+    PrimaryOutcome, ResourceTier, SshClientKey, SshPairing, SshPairingStatus,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::error::ComputerError;
+use crate::state::AppState;
+
+// ---------------------------------------------------------------- 常量与能力表
+
+/// 名字长度上限（契约 §3.2：1..255）。
+pub const MAX_NAME_CHARS: usize = 255;
+/// 机器内根目录默认值（契约 §2 的对象示例）。
+pub const DEFAULT_ROOT_DIR: &str = "/home/agent";
+/// 单次备份最多复制的文件数（防止远端目录不可控）。
+const MAX_BACKUP_FILES: usize = 2_000;
+/// 单文件上限：超过就跳过（v1 只备份文本，没有流式传输）。
+const MAX_BACKUP_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// 备份递归深度上限。
+const MAX_BACKUP_DEPTH: usize = 8;
+
+/// always-on 配额。
+///
+/// **来源是假设**（契约 §2 只写"受配额限制"，计费与套餐在 `roost-console`）。
+/// 接 console 后这几个常量换成从套餐配置读取，调用点不变。
+/// `plan_tier` 的映射同样按假设：0 = free，1 = standard，>=2 = pro。
+const ALWAYS_ON_QUOTA_FREE: usize = 0;
+const ALWAYS_ON_QUOTA_STANDARD: usize = 1;
+const ALWAYS_ON_QUOTA_PRO: usize = 3;
+
+/// 每个 kind 支持的档位（契约 §2.3）。`ssh` 只有一档。
+#[must_use]
+pub fn tiers_for(kind: ComputerKind) -> &'static [ResourceTier] {
+    const SSH: &[ResourceTier] = &[ResourceTier::Standard];
+    const DOCKER: &[ResourceTier] = &[ResourceTier::Standard, ResourceTier::Performance];
+    const DAYTONA: &[ResourceTier] = &[
+        ResourceTier::Standard,
+        ResourceTier::Performance,
+        ResourceTier::Max,
+    ];
+    const E2B: &[ResourceTier] = &[
+        ResourceTier::Standard,
+        ResourceTier::Performance,
+        ResourceTier::Max,
+        ResourceTier::Xlarge,
+    ];
+    match kind {
+        ComputerKind::Docker => DOCKER,
+        ComputerKind::Daytona => DAYTONA,
+        ComputerKind::E2b => E2B,
+        ComputerKind::Ssh => SSH,
+    }
+}
+
+/// 档位 → 资源。**假设值**：dsalpha 的 `_tiers.py` 数值没有随契约给出，
+/// 接 console 的套餐表之前先给一组能表达"高档更大"的常量。
+/// `None` = 用 provider 默认（docker 的配置项 / daytona snapshot）。
+const fn tier_resources(tier: ResourceTier) -> (Option<f32>, Option<u32>) {
+    match tier {
+        ResourceTier::Standard => (None, None),
+        ResourceTier::Performance => (Some(2.0), Some(2_048)),
+        ResourceTier::Max => (Some(4.0), Some(8_192)),
+        ResourceTier::Xlarge => (Some(8.0), Some(16_384)),
+    }
+}
+
+/// always-on 配额（见上面的假设说明）。
+#[must_use]
+pub const fn always_on_quota(plan_tier: u32) -> usize {
+    match plan_tier {
+        0 => ALWAYS_ON_QUOTA_FREE,
+        1 => ALWAYS_ON_QUOTA_STANDARD,
+        _ => ALWAYS_ON_QUOTA_PRO,
+    }
+}
+
+// ---------------------------------------------------------------- 请求 / 响应形状
+
+/// `POST /computers` 的请求体（契约 §3.2）。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CreateComputer {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub resource_tier: Option<String>,
+    #[serde(default)]
+    pub os_platform: Option<String>,
+    #[serde(default)]
+    pub os_image: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    /// 默认 true；只有 `kind=ssh` 允许关（契约 §3.2）。
+    #[serde(default)]
+    pub files_backup: Option<bool>,
+    /// 创建时就开 always-on（契约 §3.2 的校验顺序里有"若请求就带"）。
+    #[serde(default)]
+    pub is_always_on: Option<bool>,
+    /// `kind=ssh` 必填；其它 kind 传了要 400。
+    #[serde(default)]
+    pub ssh: Option<SshSpec>,
+}
+
+/// 自带机的连接信息（契约 §3.2）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshSpec {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    /// 首次信任的 host key（`ssh-ed25519 AAAA...`）；之后不一致 → 409。
+    pub host_key: String,
+}
+
+const fn default_ssh_port() -> u16 {
+    22
+}
+
+/// 机器响应视图。
+///
+/// **刻意不含** `provider_ref` / `provider_config` / `platform_secret_version` /
+/// `mcp_config_version` / `layout_version` / `artifacts`（契约 §2）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ComputerView {
+    pub id: ComputerId,
+    pub owner_id: String,
+    pub kind: ComputerKind,
+    pub name: String,
+    pub description: Option<String>,
+    pub is_primary: bool,
+    pub status: ComputerStatus,
+    pub resource_tier: ResourceTier,
+    pub is_always_on: bool,
+    pub root_dir: String,
+    pub os_platform: Option<String>,
+    pub os_image: Option<String>,
+    pub region: Option<String>,
+    pub last_activity_at: Option<String>,
+    pub stopped_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ComputerView {
+    #[must_use]
+    pub fn of(record: &ComputerRecord) -> Self {
+        Self {
+            id: record.id,
+            owner_id: record.user_id.clone(),
+            kind: record.kind,
+            name: record.name.clone(),
+            description: record.description.clone(),
+            is_primary: record.is_primary,
+            status: record.status,
+            resource_tier: record.resource_tier,
+            is_always_on: record.is_always_on,
+            root_dir: record.root_dir.clone(),
+            os_platform: record.os_platform.clone(),
+            os_image: record.os_image.clone(),
+            region: record.region.clone(),
+            last_activity_at: record.last_activity_at.clone(),
+            stopped_at: record.stopped_at.clone(),
+            created_at: record.created_at.clone(),
+            updated_at: record.updated_at.clone(),
+        }
+    }
+}
+
+/// 主机器 / always-on 这类"只改一个开关"的请求体。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlwaysOnBody {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecBody {
+    pub resource_tier: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PatchComputer {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// `POST /computers/ssh/pairings` 的请求体。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CreatePairing {
+    /// 绑定到已有机器时用它（host/port/username 从机器的 provider_config 取）。
+    #[serde(default)]
+    pub computer_id: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// 首次信任的 host key；给了就计算并保存指纹。
+    #[serde(default)]
+    pub host_key: Option<String>,
+}
+
+/// `POST /computers/ssh/probe` / `pairings/{token}/connect` 的请求体。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProbeHost {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub host_key: Option<String>,
+    /// 客户端已知的指纹；不一致 → 409 host_key_mismatch。
+    #[serde(default)]
+    pub expected_fingerprint: Option<String>,
+}
+
+// ---------------------------------------------------------------- 事件扇出
+
+/// 一次状态迁移（SSE 帧的数据体，契约 §3.1）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ComputerEvent {
+    pub computer_id: String,
+    /// 迁移前状态（新建时为 `creating`）。
+    pub from: String,
+    pub to: String,
+    /// RFC 3339（UTC，毫秒）。
+    pub at: String,
+}
+
+/// 进程内事件中心。
+///
+/// **不是持久化**：只把状态迁移实时推给当前订阅者。多副本部署需要一个总线
+/// （v1 单副本，先不做；契约只要求 SSE 帧形状）。
+#[derive(Debug, Default)]
+struct EventHub {
+    senders: Mutex<HashMap<ComputerId, broadcast::Sender<ComputerEvent>>>,
+}
+
+static EVENTS: LazyLock<EventHub> = LazyLock::new(EventHub::default);
+
+impl EventHub {
+    fn sender(&self, computer_id: ComputerId) -> broadcast::Sender<ComputerEvent> {
+        let mut senders = self.senders.lock().expect("事件中心锁未被毒化");
+        senders
+            .entry(computer_id)
+            .or_insert_with(|| broadcast::channel(64).0)
+            .clone()
+    }
+
+    fn publish(&self, event: ComputerEvent, computer_id: ComputerId) {
+        let sender = self.sender(computer_id);
+        // 没有订阅者时 send 失败是正常的（SSE 不是持久队列）。
+        let _ = sender.send(event);
+    }
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn publish_event(computer_id: ComputerId, from: ComputerStatus, to: ComputerStatus) {
+    let event = ComputerEvent {
+        computer_id: computer_id.to_string(),
+        from: from.as_str().to_owned(),
+        to: to.as_str().to_owned(),
+        at: now_rfc3339(),
+    };
+    EVENTS.publish(event, computer_id);
+}
+
+/// 订阅一台机器的状态迁移（路由层校验归属后调用）。
+#[must_use]
+pub fn subscribe_events(computer_id: ComputerId) -> broadcast::Receiver<ComputerEvent> {
+    EVENTS.sender(computer_id).subscribe()
+}
+
+/// SSE 流的数据源：收到事件就渲染一帧。
+pub fn event_stream(
+    mut receiver: broadcast::Receiver<ComputerEvent>,
+) -> impl Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> {
+    async_stream::stream! {
+        loop {
+            match receiver.recv().await {
+                Ok(event) => {
+                    let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned());
+                    yield Ok(axum::response::sse::Event::default()
+                        .event("status")
+                        .data(data));
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "电脑 SSE 订阅者落后，已跳过若干帧");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 服务
+
+pub struct ComputerService<'a> {
+    state: &'a AppState,
+}
+
+impl<'a> ComputerService<'a> {
+    #[must_use]
+    pub fn new(state: &'a AppState) -> Self {
+        Self { state }
+    }
+
+    fn store(&self) -> &Arc<dyn ComputerStore> {
+        &self.state.stores.computers
+    }
+
+    // ------------------------------------------------------------ 列表 / 详情 / 改名 / 删除
+
+    pub async fn list(&self, user_id: &str) -> Result<Vec<ComputerView>, ComputerError> {
+        let records = self.store().list(user_id).await?;
+        Ok(records.iter().map(ComputerView::of).collect())
+    }
+
+    pub async fn get(&self, user_id: &str, raw_id: &str) -> Result<ComputerView, ComputerError> {
+        let computer = self.require(user_id, raw_id).await?;
+        Ok(ComputerView::of(&computer))
+    }
+
+    pub async fn patch(
+        &self,
+        user_id: &str,
+        raw_id: &str,
+        patch: PatchComputer,
+    ) -> Result<ComputerView, ComputerError> {
+        if patch.name.is_none() && patch.description.is_none() {
+            return Err(ComputerError::BadRequest(
+                "至少提供 name 或 description 之一".to_owned(),
+            ));
+        }
+        let mut computer = self.require(user_id, raw_id).await?;
+        if let Some(name) = patch.name {
+            let name = name.trim().to_owned();
+            validate_name(&name)?;
+            // 名字用户内唯一：先查后写（契约 §7 没有 name 唯一索引，并发重复由接口兜底）。
+            let siblings = self.store().list(user_id).await?;
+            if siblings
+                .iter()
+                .any(|other| other.id != computer.id && other.name == name)
+            {
+                return Err(ComputerError::NameTaken(name));
+            }
+            computer.name = name;
+        }
+        if let Some(description) = patch.description {
+            computer.description = Some(description);
+        }
+        let saved = self.store().update(&computer).await?;
+        Ok(ComputerView::of(&saved))
+    }
+
+    pub async fn delete(&self, user_id: &str, raw_id: &str) -> Result<(), ComputerError> {
+        let computer = self.require(user_id, raw_id).await?;
+        let bound = self.store().bound_workspaces(computer.id).await?;
+        if !bound.is_empty() {
+            return Err(ComputerError::HasWorkspaces(
+                bound.into_iter().map(|workspace| workspace.id).collect(),
+            ));
+        }
+
+        let deleted = self.store().soft_delete(user_id, computer.id).await?;
+        if !deleted {
+            return Err(ComputerError::NotFound);
+        }
+        // 异步销毁供应商侧：先回应客户端，销毁失败只记日志（软删已经落库）。
+        if let Some(handle) = Self::handle_of(&computer)
+            && let Some(provider) = self.provider_for(computer.kind)
+        {
+            tokio::spawn(async move {
+                if let Err(error) = provider.remove(&handle).await {
+                    tracing::warn!(error = %error, "电脑软删后的 provider.remove 失败");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ 创建
+
+    pub async fn create(
+        &self,
+        user_id: &str,
+        body: CreateComputer,
+    ) -> Result<ComputerView, ComputerError> {
+        // 1) name（缺省给默认名；用户内唯一）
+        let explicit_name = match body.name {
+            Some(raw) => {
+                let name = raw.trim().to_owned();
+                validate_name(&name)?;
+                Some(name)
+            }
+            None => None,
+        };
+        // 2) kind 必须在本部署可用列表里
+        let kind = match body.kind.as_deref() {
+            Some(raw) => ComputerKind::parse(raw)
+                .ok_or_else(|| ComputerError::InvalidKind(raw.to_owned()))?,
+            None => self.default_kind(),
+        };
+        if !self.kind_available(kind) {
+            return Err(ComputerError::InvalidKind(kind.to_string()));
+        }
+        // 3) tier 必须被该 kind 支持
+        let tier = match body.resource_tier.as_deref() {
+            Some(raw) => ResourceTier::parse(raw).ok_or_else(|| Self::invalid_tier(raw, kind))?,
+            None => ResourceTier::Standard,
+        };
+        if !tiers_for(kind).contains(&tier) {
+            return Err(Self::invalid_tier(tier.as_str(), kind));
+        }
+        // 4) ssh 与 kind 匹配
+        let ssh = validate_ssh_spec(body.ssh, kind)?;
+        if body.files_backup == Some(false) && kind != ComputerKind::Ssh {
+            return Err(ComputerError::BadRequest(
+                "files_backup=false 只允许 kind=ssh（其它 kind 的文件在机器里，服务端要负责备份）"
+                    .to_owned(),
+            ));
+        }
+        // 5) always-on 配额（若请求就带）
+        let want_always_on = body.is_always_on.unwrap_or(false);
+        if want_always_on {
+            self.check_always_on_quota(user_id, 1).await?;
+        }
+
+        let existing = self.store().list(user_id).await?;
+        let name = explicit_name.unwrap_or_else(|| default_name(&existing));
+        if existing.iter().any(|other| other.name == name) {
+            return Err(ComputerError::NameTaken(name));
+        }
+
+        let provider_config = match (&ssh, kind) {
+            (Some(ssh), ComputerKind::Ssh) => json!({
+                "ssh": {
+                    "host": ssh.host,
+                    "port": ssh.port,
+                    "username": ssh.username,
+                    "host_key": ssh.host_key,
+                    "host_key_fingerprint": host_key_fingerprint(&ssh.host_key),
+                },
+                "files_backup": body.files_backup.unwrap_or(true),
+            }),
+            _ => json!({}),
+        };
+        let root_dir = DEFAULT_ROOT_DIR.to_owned();
+        let mut computer = self
+            .store()
+            .create(NewComputer {
+                id: ComputerId::now(),
+                user_id: user_id.to_owned(),
+                kind,
+                name,
+                description: None,
+                resource_tier: tier,
+                is_always_on: want_always_on,
+                os_platform: body
+                    .os_platform
+                    .clone()
+                    .or_else(|| Some("linux".to_owned())),
+                os_image: body.os_image.clone(),
+                region: body.region.clone(),
+                root_dir,
+                provider_config,
+            })
+            .await?;
+
+        if kind == ComputerKind::Ssh {
+            // 自带机：状态由控制面记录，起不动 provider（连接走配对 + 探活）。
+            let from = computer.status;
+            computer.status = ComputerStatus::Running;
+            computer.last_activity_at = Some(now_rfc3339());
+            let saved = self.store().update(&computer).await?;
+            if from != saved.status {
+                publish_event(saved.id, from, saved.status);
+            }
+            return Ok(ComputerView::of(&saved));
+        }
+
+        // 6) 起沙箱：失败的账留在 error 行上（契约 §3.2「建行先落库」）。
+        let provider =
+            self.provider_for(kind)
+                .ok_or_else(|| ComputerError::ProviderUnavailable {
+                    computer_id: Some(computer.id.to_string()),
+                })?;
+        let spec = Self::spec_for(&computer);
+        match provider.create(spec).await {
+            Ok(handle) => {
+                let from = computer.status;
+                computer.status = ComputerStatus::Running;
+                computer.provider_ref = Some(handle.id);
+                computer.last_error = None;
+                computer.last_activity_at = Some(now_rfc3339());
+                let saved = self.store().update(&computer).await?;
+                if from != saved.status {
+                    publish_event(saved.id, from, saved.status);
+                }
+                Ok(ComputerView::of(&saved))
+            }
+            Err(error) => {
+                let from = computer.status;
+                computer.status = ComputerStatus::Error;
+                computer.last_error = Some(error.to_string());
+                let saved = self.store().update(&computer).await?;
+                if from != saved.status {
+                    publish_event(saved.id, from, saved.status);
+                }
+                Err(self.provider_error(saved.id, saved.resource_tier, &error))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 生命周期
+
+    pub async fn start(&self, user_id: &str, raw_id: &str) -> Result<ComputerView, ComputerError> {
+        let mut computer = self.require(user_id, raw_id).await?;
+        if !computer.status.can_start() {
+            return Err(ComputerError::InvalidState {
+                current: computer.status.as_str().to_owned(),
+                action: "start",
+            });
+        }
+        if computer.kind == ComputerKind::Ssh {
+            computer.last_activity_at = Some(now_rfc3339());
+            self.transition(&mut computer, ComputerStatus::Running)
+                .await?;
+            return Ok(ComputerView::of(&computer));
+        }
+
+        self.transition(&mut computer, ComputerStatus::Starting)
+            .await?;
+        let provider =
+            self.provider_for(computer.kind)
+                .ok_or_else(|| ComputerError::ProviderUnavailable {
+                    computer_id: Some(computer.id.to_string()),
+                })?;
+        let spec = Self::spec_for(&computer);
+        match provider.create(spec).await {
+            Ok(handle) => {
+                computer.provider_ref = Some(handle.id);
+                computer.last_error = None;
+                computer.last_activity_at = Some(now_rfc3339());
+                self.transition(&mut computer, ComputerStatus::Running)
+                    .await?;
+                Ok(ComputerView::of(&computer))
+            }
+            Err(error) => {
+                computer.last_error = Some(error.to_string());
+                self.transition(&mut computer, ComputerStatus::Error)
+                    .await?;
+                Err(self.provider_error(computer.id, computer.resource_tier, &error))
+            }
+        }
+    }
+
+    pub async fn stop(&self, user_id: &str, raw_id: &str) -> Result<ComputerView, ComputerError> {
+        let mut computer = self.require(user_id, raw_id).await?;
+        // `error` 只能由 reconnect / reinstall 离开（契约 §2.1）。
+        if !matches!(
+            computer.status,
+            ComputerStatus::Creating | ComputerStatus::Starting | ComputerStatus::Running
+        ) {
+            return Err(ComputerError::InvalidState {
+                current: computer.status.as_str().to_owned(),
+                action: "stop",
+            });
+        }
+        self.transition(&mut computer, ComputerStatus::Stopping)
+            .await?;
+
+        if let Some(handle) = Self::handle_of(&computer)
+            && let Some(provider) = self.provider_for(computer.kind)
+            && let Err(error) = provider.stop(&handle).await
+        {
+            computer.last_error = Some(error.to_string());
+            self.transition(&mut computer, ComputerStatus::Error)
+                .await?;
+            return Err(self.provider_error(computer.id, computer.resource_tier, &error));
+        }
+        computer.stopped_at = Some(now_rfc3339());
+        self.transition(&mut computer, ComputerStatus::Stopped)
+            .await?;
+        Ok(ComputerView::of(&computer))
+    }
+
+    pub async fn reconnect(
+        &self,
+        user_id: &str,
+        raw_id: &str,
+    ) -> Result<ComputerView, ComputerError> {
+        let mut computer = self.require(user_id, raw_id).await?;
+        if computer.kind == ComputerKind::Ssh {
+            computer.last_error = None;
+            self.transition(&mut computer, ComputerStatus::Running)
+                .await?;
+            return Ok(ComputerView::of(&computer));
+        }
+        let Some(handle) = Self::handle_of(&computer) else {
+            // 没有 provider_ref = 从没绑上沙箱。保持 error，让 reinstall 重建。
+            computer.last_error = Some("没有 provider_ref，无法探活".to_owned());
+            let _ = self.save(&mut computer).await;
+            return Err(ComputerError::ProviderUnavailable {
+                computer_id: Some(computer.id.to_string()),
+            });
+        };
+        let provider =
+            self.provider_for(computer.kind)
+                .ok_or_else(|| ComputerError::ProviderUnavailable {
+                    computer_id: Some(computer.id.to_string()),
+                })?;
+        match provider.state(&handle).await {
+            Ok(SandboxState::Gone) => {
+                computer.last_error = Some("provider 报告沙箱已不存在（Gone）".to_owned());
+                self.transition(&mut computer, ComputerStatus::Error)
+                    .await?;
+                Err(ComputerError::ProviderUnavailable {
+                    computer_id: Some(computer.id.to_string()),
+                })
+            }
+            Ok(_state) => {
+                computer.last_error = None;
+                computer.stopped_at = None;
+                computer.last_activity_at = Some(now_rfc3339());
+                self.transition(&mut computer, ComputerStatus::Running)
+                    .await?;
+                Ok(ComputerView::of(&computer))
+            }
+            Err(error) => {
+                computer.last_error = Some(error.to_string());
+                self.transition(&mut computer, ComputerStatus::Error)
+                    .await?;
+                Err(self.provider_error(computer.id, computer.resource_tier, &error))
+            }
+        }
+    }
+
+    pub async fn reinstall(
+        &self,
+        user_id: &str,
+        raw_id: &str,
+    ) -> Result<ComputerView, ComputerError> {
+        let mut computer = self.require(user_id, raw_id).await?;
+        if computer.kind == ComputerKind::Ssh {
+            return Err(ComputerError::InvalidState {
+                current: computer.status.as_str().to_owned(),
+                action: "reinstall",
+            });
+        }
+        let provider =
+            self.provider_for(computer.kind)
+                .ok_or_else(|| ComputerError::ProviderUnavailable {
+                    computer_id: Some(computer.id.to_string()),
+                })?;
+
+        // 旧 provider_ref 记进 provider_config.history（契约 §5.1：旧值不覆盖，便于仲裁）。
+        let old_ref = computer.provider_ref.clone();
+        if let Some(handle) = Self::handle_of(&computer)
+            && let Err(error) = provider.remove(&handle).await
+        {
+            // 已经没了也算删好（Gone 是状态不是错误）；其余失败保留线索继续重建。
+            tracing::warn!(error = %error, computer_id = %computer.id, "reinstall 前 remove 失败");
+        }
+        if let Some(old_ref) = old_ref {
+            push_provider_history(&mut computer.provider_config, &old_ref);
+        }
+        self.transition(&mut computer, ComputerStatus::Starting)
+            .await?;
+
+        let spec = Self::spec_for(&computer);
+        match provider.create(spec).await {
+            Ok(handle) => {
+                computer.provider_ref = Some(handle.id);
+                computer.last_error = None;
+                computer.last_activity_at = Some(now_rfc3339());
+                self.transition(&mut computer, ComputerStatus::Running)
+                    .await?;
+                Ok(ComputerView::of(&computer))
+            }
+            Err(error) => {
+                computer.last_error = Some(error.to_string());
+                self.transition(&mut computer, ComputerStatus::Error)
+                    .await?;
+                Err(self.provider_error(computer.id, computer.resource_tier, &error))
+            }
+        }
+    }
+
+    /// 改档位：**停机后生效**。返回 `{resource_tier, applies_at}`。
+    pub async fn spec(
+        &self,
+        user_id: &str,
+        raw_id: &str,
+        body: SpecBody,
+    ) -> Result<Value, ComputerError> {
+        let mut computer = self.require(user_id, raw_id).await?;
+        let tier = ResourceTier::parse(&body.resource_tier)
+            .ok_or_else(|| Self::invalid_tier(&body.resource_tier, computer.kind))?;
+        if !tiers_for(computer.kind).contains(&tier) {
+            return Err(Self::invalid_tier(tier.as_str(), computer.kind));
+        }
+        computer.resource_tier = tier;
+        let applies_at = matches!(
+            computer.status,
+            ComputerStatus::Stopped | ComputerStatus::Creating | ComputerStatus::Error
+        )
+        .then(now_rfc3339);
+        let saved = self.save(&mut computer).await?;
+        Ok(json!({
+            "resource_tier": saved.resource_tier,
+            "applies_at": applies_at,
+            "note": if applies_at.is_some() {
+                "下一次 start 生效"
+            } else {
+                "停机后生效（当前机器正在运行）"
+            },
+        }))
+    }
+
+    pub async fn always_on(
+        &self,
+        user_id: &str,
+        raw_id: &str,
+        body: AlwaysOnBody,
+    ) -> Result<ComputerView, ComputerError> {
+        let computer = self.require(user_id, raw_id).await?;
+        if body.enabled && !computer.is_always_on {
+            self.check_always_on_quota(user_id, 1).await?;
+        }
+        let updated = self
+            .store()
+            .set_always_on(user_id, computer.id, body.enabled)
+            .await?;
+        Ok(ComputerView::of(&updated))
+    }
+
+    /// CAS 切换主机器：`Claimed` → 200；`AlreadyPrimary` → 409 `primary_conflict`。
+    pub async fn make_primary(
+        &self,
+        user_id: &str,
+        raw_id: &str,
+    ) -> Result<ComputerView, ComputerError> {
+        let computer = self.require(user_id, raw_id).await?;
+        match self.store().make_primary(user_id, computer.id).await? {
+            PrimaryOutcome::Claimed(record) => Ok(ComputerView::of(&record)),
+            PrimaryOutcome::AlreadyPrimary => Err(ComputerError::PrimaryConflict),
+            PrimaryOutcome::NotFound => Err(ComputerError::NotFound),
+        }
+    }
+
+    // ------------------------------------------------------------ providers / storage / backup
+
+    /// 本部署可用的 kind 与能力位。`available` 来自 provider 注册表；
+    /// `ssh` 是产品能力（自带机，不需要 provider 生命周期）。
+    pub fn providers(&self) -> Value {
+        let supported = self.state.sandbox.supported_kinds();
+        let views: Vec<Value> = [
+            ComputerKind::Docker,
+            ComputerKind::Daytona,
+            ComputerKind::E2b,
+            ComputerKind::Ssh,
+        ]
+        .into_iter()
+        .filter(|kind| Self::kind_available_with(*kind, &supported))
+        .map(|kind| {
+            json!({
+                "kind": kind.as_str(),
+                "available": true,
+                "supports_desktop": false,
+                "tiers": tiers_for(kind).iter().map(|tier| tier.as_str()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+        json!({
+            "providers": views,
+            "default_kind": self.default_kind().as_str(),
+        })
+    }
+
+    /// `{used_bytes, quota_bytes}`。`used_bytes` 拿不到就是 `null`（不是 0）。
+    pub async fn storage(&self, user_id: &str, raw_id: &str) -> Result<Value, ComputerError> {
+        let computer = self.require(user_id, raw_id).await?;
+        let used_bytes = self.used_bytes(&computer).await;
+        Ok(json!({
+            "used_bytes": used_bytes,
+            "quota_bytes": FIXED_STORAGE_BYTES,
+            "breakdown": Value::Null,
+        }))
+    }
+
+    /// 立刻备份工作区文件，返回 `{backup_id, path, bytes}`。
+    ///
+    /// 限制：只复制**文本文件**（`ExecServer::read_file` 返回字符串），单文件 5 MiB、
+    /// 最多 2000 个文件；二进制文件跳过并写进 manifest。
+    pub async fn files_backup(&self, user_id: &str, raw_id: &str) -> Result<Value, ComputerError> {
+        let computer = self.require(user_id, raw_id).await?;
+        if computer.kind == ComputerKind::Ssh {
+            return Err(ComputerError::BadRequest(
+                "kind=ssh 是用户自己的机器，服务端不备份它的文件".to_owned(),
+            ));
+        }
+        let handle =
+            Self::handle_of(&computer).ok_or_else(|| ComputerError::ProviderUnavailable {
+                computer_id: Some(computer.id.to_string()),
+            })?;
+        let provider =
+            self.provider_for(computer.kind)
+                .ok_or_else(|| ComputerError::ProviderUnavailable {
+                    computer_id: Some(computer.id.to_string()),
+                })?;
+        let exec = provider
+            .exec_server(&handle)
+            .await
+            .map_err(|error| self.provider_error(computer.id, computer.resource_tier, &error))?;
+
+        let workspaces = self.store().bound_workspaces(computer.id).await?;
+        let stamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+        let backup_id = format!("{stamp}-{}", &Uuid::now_v7().to_string()[..8]);
+        let backup_dir = self
+            .state
+            .settings
+            .data_dir
+            .join("backups")
+            .join(computer.id.to_string())
+            .join(&backup_id);
+        tokio::fs::create_dir_all(&backup_dir)
+            .await
+            .map_err(|error| ComputerError::StoreUnavailable(error.to_string()))?;
+
+        let policy = SandboxPolicy::ReadOnly {
+            network_access: false,
+        };
+        let mut bytes = 0u64;
+        let mut file_count = 0usize;
+        let mut copied = Vec::new();
+        for workspace in &workspaces {
+            let Some(dir_name) = workspace.dir_name.as_deref() else {
+                continue;
+            };
+            let source = format!(
+                "{}/{}",
+                computer.root_dir.trim_end_matches('/'),
+                dir_name.trim_start_matches('/')
+            );
+            let destination = backup_dir.join(dir_name);
+            copy_tree(
+                exec.as_ref(),
+                &source,
+                &destination,
+                &policy,
+                &mut bytes,
+                &mut file_count,
+            )
+            .await;
+            copied.push(json!({
+                "workspace_id": workspace.id,
+                "dir_name": dir_name,
+                "source": source,
+            }));
+        }
+
+        let manifest = json!({
+            "computer_id": computer.id,
+            "created_at": now_rfc3339(),
+            "root_dir": computer.root_dir,
+            "files": file_count,
+            "bytes": bytes,
+            "workspaces": copied,
+            "limits": {
+                "text_only": true,
+                "max_files": MAX_BACKUP_FILES,
+                "max_file_bytes": MAX_BACKUP_FILE_BYTES,
+                "max_depth": MAX_BACKUP_DEPTH,
+            },
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| ComputerError::StoreUnavailable(error.to_string()))?;
+        tokio::fs::write(backup_dir.join("manifest.json"), &manifest_bytes)
+            .await
+            .map_err(|error| ComputerError::StoreUnavailable(error.to_string()))?;
+        bytes = bytes.saturating_add(manifest_bytes.len() as u64);
+
+        Ok(json!({
+            "backup_id": backup_id,
+            "path": backup_dir.to_string_lossy(),
+            "bytes": bytes,
+            "files": file_count,
+        }))
+    }
+
+    // ------------------------------------------------------------ SSH
+
+    /// `GET /computers/ssh/key`：用户的客户端公钥（幂等；私钥永不回显）。
+    pub async fn ssh_key(&self, user_id: &str) -> Result<Value, ComputerError> {
+        let key = self.ensure_ssh_key(user_id).await?;
+        let public_key = key.public_key.clone();
+        Ok(json!({
+            "public_key": public_key,
+            "fingerprint": key.fingerprint,
+            "authorized_keys_command": format!(
+                "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '{public_key}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+            ),
+            "created_at": key.created_at,
+        }))
+    }
+
+    async fn ensure_ssh_key(&self, user_id: &str) -> Result<SshClientKey, ComputerError> {
+        if let Some(stored) = self.store().get_ssh_key(user_id).await? {
+            return Ok(stored.view);
+        }
+        let generated = generate_ssh_key()?;
+        let sealed = self
+            .state
+            .secrets
+            .seal(&generated.private_key_pem)
+            .map_err(|error| ComputerError::StoreUnavailable(error.to_string()))?;
+        let key = self
+            .store()
+            .put_ssh_key(
+                user_id,
+                &sealed,
+                &generated.fingerprint,
+                &generated.public_key,
+            )
+            .await?;
+        Ok(key)
+    }
+
+    /// `POST /computers/ssh/pairings`：一次性 token，15 分钟过期。
+    pub async fn create_pairing(
+        &self,
+        user_id: &str,
+        body: CreatePairing,
+    ) -> Result<Value, ComputerError> {
+        let mut payload = json!({});
+        let mut host_fingerprint: Option<String> = None;
+        if let Some(host_key) = body
+            .host_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+        {
+            host_fingerprint = Some(host_key_fingerprint(host_key));
+            payload["host_key"] = json!(host_key);
+        }
+        if let Some(raw_id) = body.computer_id.as_deref() {
+            let computer = self.require(user_id, raw_id).await?;
+            if computer.kind != ComputerKind::Ssh {
+                return Err(ComputerError::BadRequest(
+                    "只有 kind=ssh 的机器有 SSH 连接信息".to_owned(),
+                ));
+            }
+            let ssh = computer
+                .provider_config
+                .get("ssh")
+                .cloned()
+                .ok_or_else(|| ComputerError::StoreUnavailable("机器缺少 ssh 配置".to_owned()))?;
+            payload["computer_id"] = json!(computer.id);
+            payload["host"] = ssh.get("host").cloned().unwrap_or(Value::Null);
+            payload["port"] = ssh.get("port").cloned().unwrap_or(Value::Null);
+            payload["username"] = ssh.get("username").cloned().unwrap_or(Value::Null);
+            if host_fingerprint.is_none() {
+                host_fingerprint = ssh
+                    .get("host_key_fingerprint")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        } else {
+            let host = body
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .ok_or_else(|| {
+                    ComputerError::InvalidSshSpec("host 必填（或提供 computer_id）".to_owned())
+                })?;
+            payload["host"] = json!(host);
+            payload["port"] = json!(body.port.unwrap_or(default_ssh_port()));
+            payload["username"] = json!(body.username.unwrap_or_default());
+        }
+
+        let token = Uuid::new_v4().simple().to_string();
+        let expires_at = (Utc::now() + chrono::Duration::minutes(15))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let pairing = self
+            .store()
+            .create_pairing(NewSshPairing {
+                token,
+                user_id: user_id.to_owned(),
+                payload,
+                expires_at,
+            })
+            .await?;
+        let host_fingerprint = host_fingerprint.or_else(|| pairing.host_fingerprint.clone());
+        Ok(pairing_view(&pairing, host_fingerprint.as_deref()))
+    }
+
+    /// `GET /computers/ssh/pairings/{token}`：查询配对状态（过期会被懒标记）。
+    pub async fn get_pairing(&self, user_id: &str, token: &str) -> Result<Value, ComputerError> {
+        let pairing = self.require_pairing(user_id, token).await?;
+        Ok(pairing_view(&pairing, pairing.host_fingerprint.as_deref()))
+    }
+
+    /// `POST /computers/ssh/pairings/{token}/connect`：确认连接。
+    ///
+    /// 服务端只做 TCP 探活 + 客户端上报 host key 的指纹比对（见模块文档的限制）。
+    pub async fn connect_pairing(
+        &self,
+        user_id: &str,
+        token: &str,
+        body: ProbeHost,
+    ) -> Result<Value, ComputerError> {
+        let pairing = self.require_pairing(user_id, token).await?;
+        if pairing.status != SshPairingStatus::Pending {
+            return Err(ComputerError::InvalidState {
+                current: pairing.status.as_str().to_owned(),
+                action: "connect",
+            });
+        }
+
+        let actual = body
+            .host_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .map(host_key_fingerprint);
+        if let (Some(expected), Some(actual)) =
+            (pairing.host_fingerprint.as_deref(), actual.as_deref())
+            && expected != actual
+        {
+            return Err(ComputerError::HostKeyMismatch {
+                expected: Some(expected.to_owned()),
+                actual: Some(actual.to_owned()),
+            });
+        }
+
+        let host = pairing
+            .payload
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let port = pairing
+            .payload
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or_else(default_ssh_port);
+        if host.is_empty() || !tcp_probe(host, port).await {
+            return Err(ComputerError::ProviderUnavailable { computer_id: None });
+        }
+
+        let updated = self
+            .store()
+            .update_pairing(
+                user_id,
+                token,
+                SshPairingStatus::Connected,
+                actual.as_deref(),
+            )
+            .await?
+            .ok_or(ComputerError::PairingNotFound)?;
+        Ok(pairing_view(&updated, updated.host_fingerprint.as_deref()))
+    }
+
+    /// `POST /computers/ssh/probe`：只探活，不建机器、不执行命令。
+    pub async fn probe(&self, body: ProbeHost) -> Result<Value, ComputerError> {
+        let host = body
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| ComputerError::InvalidSshSpec("host 必填".to_owned()))?;
+        let port = body.port.unwrap_or_else(default_ssh_port);
+        let actual = body
+            .host_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .map(host_key_fingerprint);
+        if let (Some(expected), Some(actual)) =
+            (body.expected_fingerprint.as_deref(), actual.as_deref())
+            && expected != actual
+        {
+            return Err(ComputerError::HostKeyMismatch {
+                expected: Some(expected.to_owned()),
+                actual: Some(actual.to_owned()),
+            });
+        }
+        let reachable = tcp_probe(host, port).await;
+        Ok(json!({
+            "reachable": reachable,
+            "host": host,
+            "port": port,
+            "host_fingerprint": actual,
+            "note": "v1 只做 TCP 连接与客户端上报 host key 的指纹比对，不读取真实 host key、不执行命令",
+        }))
+    }
+
+    /// `GET /computers/{id}/ssh`：连接信息（**不含私钥**，也不含 host_key 原文）。
+    pub async fn computer_ssh(&self, user_id: &str, raw_id: &str) -> Result<Value, ComputerError> {
+        let computer = self.require(user_id, raw_id).await?;
+        if computer.kind != ComputerKind::Ssh {
+            return Err(ComputerError::BadRequest(
+                "只有 kind=ssh 的机器有 SSH 连接信息".to_owned(),
+            ));
+        }
+        let ssh = computer
+            .provider_config
+            .get("ssh")
+            .ok_or_else(|| ComputerError::StoreUnavailable("机器缺少 ssh 配置".to_owned()))?;
+        Ok(json!({
+            "host": ssh.get("host").cloned().unwrap_or(Value::Null),
+            "port": ssh.get("port").cloned().unwrap_or(Value::Null),
+            "username": ssh.get("username").cloned().unwrap_or(Value::Null),
+            "fingerprint": ssh.get("host_key_fingerprint").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    // ------------------------------------------------------------ 内部助手
+
+    async fn require(&self, user_id: &str, raw_id: &str) -> Result<ComputerRecord, ComputerError> {
+        let id: ComputerId = raw_id.parse().map_err(|_| ComputerError::NotFound)?;
+        self.store()
+            .get(user_id, id)
+            .await?
+            .ok_or(ComputerError::NotFound)
+    }
+
+    async fn require_pairing(
+        &self,
+        user_id: &str,
+        token: &str,
+    ) -> Result<SshPairing, ComputerError> {
+        let pairing = self
+            .store()
+            .get_pairing(user_id, token)
+            .await?
+            .ok_or(ComputerError::PairingNotFound)?;
+        if pairing.status == SshPairingStatus::Pending && pairing_expired(&pairing) {
+            self.store()
+                .update_pairing(user_id, token, SshPairingStatus::Expired, None)
+                .await?;
+            return Err(ComputerError::PairingExpired);
+        }
+        Ok(pairing)
+    }
+
+    /// 状态迁移 + 落库 + 事件。`from == to` 时只落库不发事件。
+    async fn transition(
+        &self,
+        computer: &mut ComputerRecord,
+        to: ComputerStatus,
+    ) -> Result<(), ComputerError> {
+        let from = computer.status;
+        computer.status = to;
+        let saved = self.store().update(computer).await?;
+        *computer = saved;
+        if from != to {
+            publish_event(computer.id, from, to);
+        }
+        Ok(())
+    }
+
+    async fn save(&self, computer: &mut ComputerRecord) -> Result<ComputerRecord, ComputerError> {
+        let saved = self.store().update(computer).await?;
+        *computer = saved.clone();
+        Ok(saved)
+    }
+
+    fn handle_of(computer: &ComputerRecord) -> Option<SandboxHandle> {
+        computer.provider_ref.as_ref().map(|provider_ref| {
+            SandboxHandle::new(provider_ref.clone(), sandbox_kind(computer.kind))
+        })
+    }
+
+    fn spec_for(computer: &ComputerRecord) -> SandboxSpec {
+        let (cpus, memory_mb) = tier_resources(computer.resource_tier);
+        let mut spec = SandboxSpec::new(computer.id.to_string());
+        spec.image.clone_from(&computer.os_image);
+        spec.cpus = cpus;
+        spec.memory_mb = memory_mb;
+        spec
+    }
+
+    fn provider_for(&self, kind: ComputerKind) -> Option<Arc<dyn SandboxProvider>> {
+        let kind = sandbox_kind(kind);
+        if let Some(provider) = self.state.sandbox.provider_for(kind) {
+            return Some(provider);
+        }
+        // 单个 provider（测试里的假实现）只能回答自己那一种：回退到默认 provider。
+        (self.state.sandbox.kind() == kind).then(|| Arc::clone(&self.state.sandbox))
+    }
+
+    fn kind_available(&self, kind: ComputerKind) -> bool {
+        Self::kind_available_with(kind, &self.state.sandbox.supported_kinds())
+    }
+
+    fn kind_available_with(kind: ComputerKind, supported: &[SandboxProviderKind]) -> bool {
+        match kind {
+            // 自带机是产品能力：不需要 provider 生命周期，连接走配对 + 探活（契约 §3.4）。
+            ComputerKind::Ssh => true,
+            other => supported.contains(&sandbox_kind(other)),
+        }
+    }
+
+    fn default_kind(&self) -> ComputerKind {
+        match self.state.sandbox.kind() {
+            SandboxProviderKind::Docker => ComputerKind::Docker,
+            SandboxProviderKind::Daytona => ComputerKind::Daytona,
+            // local / e2b / ssh：v1 的产品默认是 docker（总是被注册表构造出来）。
+            SandboxProviderKind::Local | SandboxProviderKind::E2b | SandboxProviderKind::Ssh => {
+                ComputerKind::Docker
+            }
+        }
+    }
+
+    fn invalid_tier(tier: &str, kind: ComputerKind) -> ComputerError {
+        ComputerError::InvalidTier {
+            tier: tier.to_owned(),
+            kind: kind.to_string(),
+            supported: tiers_for(kind)
+                .iter()
+                .map(|supported| supported.as_str())
+                .collect(),
+        }
+    }
+
+    /// always-on 配额检查。`extra` 是"本次请求还要再加几台"（创建时 = 1）。
+    async fn check_always_on_quota(
+        &self,
+        user_id: &str,
+        extra: usize,
+    ) -> Result<(), ComputerError> {
+        let plan_tier = self.plan_tier(user_id).await;
+        let limit = always_on_quota(plan_tier);
+        let used = self.store().count_always_on(user_id).await?;
+        if used.saturating_add(extra) > limit {
+            return Err(ComputerError::AlwaysOnQuota {
+                limit,
+                used,
+                plan_tier,
+            });
+        }
+        Ok(())
+    }
+
+    async fn plan_tier(&self, user_id: &str) -> u32 {
+        match self.state.stores.user.get(user_id).await {
+            Ok(Some(user)) => user.plan_tier,
+            Ok(None) => 0,
+            Err(error) => {
+                tracing::warn!(%error, %user_id, "套餐等级读取失败，按 tier 0 处理");
+                0
+            }
+        }
+    }
+
+    async fn used_bytes(&self, computer: &ComputerRecord) -> Option<u64> {
+        let handle = Self::handle_of(computer)?;
+        let provider = self.provider_for(computer.kind)?;
+        let exec = provider.exec_server(&handle).await.ok()?;
+        let request = ExecRequest {
+            command: vec!["du".to_owned(), "-sb".to_owned(), computer.root_dir.clone()],
+            cwd: None,
+            env: Vec::new(),
+            timeout_ms: 10_000,
+            policy: SandboxPolicy::ReadOnly {
+                network_access: false,
+            },
+        };
+        let result = exec.exec(request).await.ok()?;
+        if result.exit_code != 0 {
+            return None;
+        }
+        result
+            .stdout
+            .split_whitespace()
+            .next()
+            .and_then(|raw| raw.parse::<u64>().ok())
+    }
+
+    /// provider 失败 → 契约错误码。
+    ///
+    /// 高档位（非 standard）遇到 `Fatal` 按契约 §2.3 报 `insufficient_capacity`
+    /// （**不降级**）；其它失败一律 `provider_unavailable`。这是 v1 的映射假设：
+    /// provider 没有单独的"容量不足"分类。
+    fn provider_error(
+        &self,
+        computer_id: ComputerId,
+        tier: ResourceTier,
+        error: &ExecError,
+    ) -> ComputerError {
+        // 契约 §2.3：高档位扩不出来**不能降级**，宁可让 start 失败并报容量不足。
+        if tier != ResourceTier::Standard
+            && self.state.sandbox.classify_error(error) == SandboxFailureKind::Fatal
+        {
+            ComputerError::InsufficientCapacity
+        } else {
+            ComputerError::ProviderUnavailable {
+                computer_id: Some(computer_id.to_string()),
+            }
+        }
+    }
+}
+
+fn sandbox_kind(kind: ComputerKind) -> SandboxProviderKind {
+    match kind {
+        ComputerKind::Docker => SandboxProviderKind::Docker,
+        ComputerKind::Daytona => SandboxProviderKind::Daytona,
+        ComputerKind::E2b => SandboxProviderKind::E2b,
+        ComputerKind::Ssh => SandboxProviderKind::Ssh,
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), ComputerError> {
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(ComputerError::BadRequest(format!(
+            "name 长度必须在 1..{MAX_NAME_CHARS} 之间"
+        )));
+    }
+    Ok(())
+}
+
+fn default_name(existing: &[ComputerRecord]) -> String {
+    const BASE: &str = "我的机器";
+    if !existing.iter().any(|computer| computer.name == BASE) {
+        return BASE.to_owned();
+    }
+    let mut index = 2;
+    loop {
+        let candidate = format!("{BASE} {index}");
+        if !existing.iter().any(|computer| computer.name == candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+/// ssh 字段与 kind 的匹配校验（契约 §3.2）。
+fn validate_ssh_spec(
+    ssh: Option<SshSpec>,
+    kind: ComputerKind,
+) -> Result<Option<SshSpec>, ComputerError> {
+    if ssh.is_some() && kind != ComputerKind::Ssh {
+        return Err(ComputerError::InvalidSshSpec(
+            "ssh 字段只在 kind=ssh 时允许；其它 kind 请删掉 ssh".to_owned(),
+        ));
+    }
+    let Some(ssh) = ssh else {
+        if kind == ComputerKind::Ssh {
+            return Err(ComputerError::InvalidSshSpec(
+                "kind=ssh 必须提供 ssh{host,port,username,host_key}".to_owned(),
+            ));
+        }
+        return Ok(None);
+    };
+    if ssh.host.trim().is_empty() {
+        return Err(ComputerError::InvalidSshSpec(
+            "ssh.host 不能为空".to_owned(),
+        ));
+    }
+    if ssh.username.trim().is_empty() {
+        return Err(ComputerError::InvalidSshSpec(
+            "ssh.username 不能为空".to_owned(),
+        ));
+    }
+    if ssh.host_key.trim().is_empty() {
+        return Err(ComputerError::InvalidSshSpec(
+            "ssh.host_key 不能为空（首次信任）".to_owned(),
+        ));
+    }
+    if ssh.port == 0 {
+        return Err(ComputerError::InvalidSshSpec(
+            "ssh.port 必须在 1..65535".to_owned(),
+        ));
+    }
+    Ok(Some(ssh))
+}
+
+fn push_provider_history(config: &mut Value, old_ref: &str) {
+    let object = config
+        .as_object_mut()
+        .expect("provider_config 建行时一定是对象");
+    let history = object
+        .entry("history")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(entries) = history.as_array_mut() {
+        entries.push(json!({
+            "provider_ref": old_ref,
+            "replaced_at": now_rfc3339(),
+        }));
+    }
+}
+
+fn pairing_expired(pairing: &SshPairing) -> bool {
+    DateTime::parse_from_rfc3339(&pairing.expires_at)
+        .is_ok_and(|expires_at| Utc::now() >= expires_at.with_timezone(&Utc))
+}
+
+fn pairing_view(pairing: &SshPairing, host_fingerprint: Option<&str>) -> Value {
+    json!({
+        "token": pairing.token,
+        "status": pairing.status,
+        "host": pairing.payload.get("host").cloned().unwrap_or(Value::Null),
+        "port": pairing.payload.get("port").cloned().unwrap_or(Value::Null),
+        "username": pairing.payload.get("username").cloned().unwrap_or(Value::Null),
+        "host_fingerprint": host_fingerprint,
+        "expires_at": pairing.expires_at,
+        "created_at": pairing.created_at,
+    })
+}
+
+// ---------------------------------------------------------------- SSH 密钥材料
+
+/// 生成好的一把客户端密钥。
+struct GeneratedSshKey {
+    /// OpenSSH 格式（`ssh-ed25519 AAAA...`），可以给用户。
+    public_key: String,
+    /// `SHA256:<base64>`，与 `ssh-keygen -l` 同形。
+    fingerprint: String,
+    /// 私钥（PKCS#8 PEM）。**只用来封存，绝不回显**。
+    private_key_pem: String,
+}
+
+fn generate_ssh_key() -> Result<GeneratedSshKey, ComputerError> {
+    use base64::engine::general_purpose::STANDARD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| ComputerError::StoreUnavailable("生成 Ed25519 密钥失败".to_owned()))?;
+    let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| ComputerError::StoreUnavailable("解析 Ed25519 密钥失败".to_owned()))?;
+    let public = key_pair.public_key().as_ref();
+
+    let mut blob = Vec::with_capacity(4 + 11 + 4 + public.len());
+    push_ssh_string(&mut blob, b"ssh-ed25519");
+    push_ssh_string(&mut blob, public);
+    let public_key = format!("ssh-ed25519 {}", STANDARD.encode(&blob));
+    let fingerprint = ssh_fingerprint(&blob);
+    let private_key_pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        STANDARD.encode(pkcs8.as_ref())
+    );
+
+    Ok(GeneratedSshKey {
+        public_key,
+        fingerprint,
+        private_key_pem,
+    })
+}
+
+fn push_ssh_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn ssh_fingerprint(blob: &[u8]) -> String {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    let digest = Sha256::digest(blob);
+    format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
+}
+
+/// host key → 指纹。
+///
+/// 接受 `ssh-ed25519 AAAA...`（按 OpenSSH blob 算）或已是 `SHA256:...` 的指纹；
+/// 无法解析时把原串当 blob 算——**不假装读到了真实的 host key**。
+fn host_key_fingerprint(host_key: &str) -> String {
+    let host_key = host_key.trim();
+    if host_key.starts_with("SHA256:") {
+        return host_key.to_owned();
+    }
+    if let Some(encoded) = host_key.split_whitespace().nth(1)
+        && let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(encoded)
+    {
+        return ssh_fingerprint(&blob);
+    }
+    ssh_fingerprint(host_key.as_bytes())
+}
+
+// ---------------------------------------------------------------- TCP 探活
+
+/// 只做 TCP 连接（3s 超时），**不执行任何命令、不做 SSH 握手**。
+async fn tcp_probe(host: &str, port: u16) -> bool {
+    let target = format!("{host}:{port}");
+    tokio::task::spawn_blocking(move || {
+        let Ok(addresses) = target.to_socket_addrs() else {
+            return false;
+        };
+        addresses.into_iter().any(|address| {
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3)).is_ok()
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------- 工作区文件复制
+
+/// 递归复制一个工作区目录下的**文本文件**。
+///
+/// 显式栈而不是递归 async fn：避免给递归 future 装箱。
+/// 限制见 [`ComputerService::files_backup`] 的文档。
+async fn copy_tree(
+    exec: &dyn ExecServer,
+    source: &str,
+    destination: &std::path::Path,
+    policy: &SandboxPolicy,
+    bytes: &mut u64,
+    files: &mut usize,
+) {
+    let mut stack = vec![(source.to_owned(), destination.to_path_buf(), 0usize)];
+    while let Some((current, target, depth)) = stack.pop() {
+        if depth > MAX_BACKUP_DEPTH {
+            continue;
+        }
+        let entries = match exec.list(&current).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(path = %current, error = %error, "备份时列目录失败，跳过");
+                continue;
+            }
+        };
+        for entry in entries {
+            if *files >= MAX_BACKUP_FILES {
+                return;
+            }
+            if entry.is_dir {
+                let relative = relative_to(&entry.path, source);
+                if relative.is_empty() {
+                    continue;
+                }
+                stack.push((entry.path.clone(), target.join(&relative), depth + 1));
+                continue;
+            }
+            if entry.size > MAX_BACKUP_FILE_BYTES {
+                continue;
+            }
+            let relative = relative_to(&entry.path, source);
+            if relative.is_empty() || relative.starts_with("..") {
+                continue;
+            }
+            let file_path = target.join(&relative);
+            if let Some(parent) = file_path.parent()
+                && tokio::fs::create_dir_all(parent).await.is_err()
+            {
+                continue;
+            }
+            // `read_file` 返回 String：二进制/不可读文件在 v1 备份不了，直接跳过。
+            if let Ok(contents) = exec.read_file(&entry.path, policy).await
+                && tokio::fs::write(&file_path, contents.as_bytes())
+                    .await
+                    .is_ok()
+            {
+                *bytes = bytes.saturating_add(contents.len() as u64);
+                *files += 1;
+            }
+        }
+    }
+}
+
+fn relative_to(path: &str, root: &str) -> String {
+    path.strip_prefix(root).map_or_else(
+        || path.trim_start_matches('/').to_owned(),
+        |rest| rest.trim_start_matches('/').to_owned(),
+    )
+}

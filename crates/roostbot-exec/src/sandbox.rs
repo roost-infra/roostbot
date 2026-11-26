@@ -167,7 +167,7 @@ pub enum SandboxFailureKind {
     Fatal,
 }
 
-/// 生命周期后端。
+/// 生命周期后端。在 `crates/roostbot-sandbox` 里由 `ProviderRegistry` 实现（默认 provider 门面）；
 ///
 /// **只有控制面调它**；工具层拿到的是 [`Self::exec_server`] 的返回值（`ExecServer`），
 /// 因此新增 provider 永远不需要改工具代码。
@@ -211,6 +211,22 @@ pub trait SandboxProvider: Send + Sync + std::fmt::Debug {
     /// provider 往返（docker 是本地 CLI，daytona 是一次 HTTP）。机器真的不在，
     /// 第一条 `exec` 会给出明确失败。
     async fn exec_server(&self, handle: &SandboxHandle) -> Result<Arc<dyn ExecServer>, ExecError>;
+
+    /// 本部署里可用的 provider 种类。控制面的 `GET /computers/providers`
+    /// 从它取"哪些 kind 能建机器"，**不要在 API 层写死一张表**。
+    ///
+    /// 默认只有自己；`roostbot-sandbox` 的 `ProviderRegistry` 覆盖成注册表里的全部。
+    fn supported_kinds(&self) -> Vec<SandboxProviderKind> {
+        vec![self.kind()]
+    }
+
+    /// 按 `kind` 取一个 provider（控制面按 `computer.kind` 选后端）。
+    ///
+    /// 默认返回 `None`：单个 provider 只能回答自己那一种；注册表覆盖本方法。
+    /// 调用方在 `None` 时应回退到默认 provider（当 `kind == self.kind()`）。
+    fn provider_for(&self, _kind: SandboxProviderKind) -> Option<Arc<dyn SandboxProvider>> {
+        None
+    }
 }
 
 /// 三个 provider 共用的错误分类：`ExecError` 里带的 [`SandboxFailureKind`] 直接用，

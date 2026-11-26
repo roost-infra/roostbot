@@ -10,6 +10,9 @@
 
 pub mod artifact;
 pub mod bot;
+pub mod computer;
+
+pub use computer::ComputerError;
 pub mod market;
 pub mod mcp;
 

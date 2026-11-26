@@ -11,6 +11,7 @@ pub mod approvals;
 pub mod artifacts;
 pub mod automations;
 pub mod bots;
+pub mod computers;
 pub mod dm;
 pub mod features;
 pub mod files;
@@ -112,6 +113,8 @@ pub fn modules() -> Vec<Module> {
         providers::module(),
         subagents::module(),
         keys::module(),
+        // 批次 11：电脑（机器）与 SSH 自带机；桌面入口在模块内统一 501。
+        computers::module(),
     ]
 }
 

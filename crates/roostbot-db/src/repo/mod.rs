@@ -2,6 +2,7 @@ pub mod approvals;
 pub mod artifacts;
 pub mod automations;
 pub mod bots;
+pub mod computers;
 pub mod dm;
 pub mod items;
 pub mod jobs;

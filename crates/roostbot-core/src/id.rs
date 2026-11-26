@@ -70,6 +70,10 @@ id_type!(
 );
 id_type!(UserId, "账号 id。");
 id_type!(WorkspaceId, "工作区 id（文件与配额的边界）。");
+id_type!(
+    ComputerId,
+    "一台电脑（沙箱）id。工作区落在它上面（ADR 0014）。"
+);
 
 #[cfg(test)]
 mod tests {
