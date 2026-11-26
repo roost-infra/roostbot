@@ -1,0 +1,15 @@
+//! 领域基座：标识符、错误、时钟、配置、哈希。
+//!
+//! 这一层**不做 I/O**，也不依赖 axum / sqlx / tokio。所有上层 crate 都可以依赖它，
+//! 它不依赖任何上层 —— 这是 workspace 里唯一允许"所有人都依赖"的 crate。
+
+pub mod clock;
+pub mod error;
+pub mod hash;
+pub mod id;
+pub mod settings;
+
+pub use clock::{Clock, SystemClock};
+pub use error::{CoreError, CoreResult};
+pub use id::{RunId, ThreadId, TurnId};
+pub use settings::{Env, Settings};

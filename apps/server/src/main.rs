@@ -1,0 +1,95 @@
+//! 服务入口。
+//!
+//! 启动顺序是固定的：配置 → 日志 → 数据库（可缺省）→ 迁移 → 路由 → 监听。
+//! 任何一步失败都必须**快速失败**，不要带着半初始化状态对外服务。
+
+use std::net::SocketAddr;
+
+use anyhow::Context;
+use roostbot_api::AppState;
+use roostbot_core::Settings;
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+
+    let settings = Settings::from_env().context("读取配置失败")?;
+    init_tracing(&settings.log_filter);
+
+    tracing::info!(
+        env = settings.env.as_str(),
+        addr = %settings.addr,
+        version = env!("CARGO_PKG_VERSION"),
+        "roostbot 启动中"
+    );
+
+    let db = if settings.database_url.clone().is_some() {
+        let pool = roostbot_db::connect(&settings)
+            .await
+            .context("连接数据库失败")?;
+        roostbot_db::migrate(&pool).await.context("迁移失败")?;
+        tracing::info!("数据库就绪");
+        Some(pool)
+    } else {
+        if settings.env.is_dev() {
+            tracing::warn!("未配置 DATABASE_URL：以无数据库模式启动（仅 /health 与演示 SSE 可用）");
+        }
+        None
+    };
+
+    let state = AppState::new(settings.clone(), db.clone());
+    let app = roostbot_api::router(state);
+
+    let addr: SocketAddr = settings
+        .addr
+        .parse()
+        .context("ROOSTBOT_ADDR 不是合法地址")?;
+    let listener = TcpListener::bind(addr).await.context("绑定端口失败")?;
+    tracing::info!(%addr, "开始监听");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("服务异常退出")?;
+
+    if let Some(pool) = db {
+        pool.close().await;
+    }
+    tracing::info!("已退出");
+    Ok(())
+}
+
+fn init_tracing(filter: &str) {
+    let env_filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(true)
+        .with_level(true)
+        .json()
+        .init();
+}
+
+/// Ctrl-C 或 SIGTERM 时开始优雅关停：停止接受新连接，等在途请求结束。
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.expect("注册 Ctrl-C 失败");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("注册 SIGTERM 失败")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => tracing::info!("收到 Ctrl-C，开始关停"),
+        () = terminate => tracing::info!("收到 SIGTERM，开始关停"),
+    }
+}

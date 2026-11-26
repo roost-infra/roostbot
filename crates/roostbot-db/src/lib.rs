@@ -1,0 +1,13 @@
+//! Postgres 访问层。
+//!
+//! 约定：
+//! - 不使用 ORM，SQL 明文可见（迁移在 `migrations/`，查询在 `repo/`）；
+//! - 不使用 `sqlx::query!` 宏，因此**构建不需要数据库**；类型映射走 `FromRow`；
+//! - 每个仓储函数都写明它依赖的并发原语（CAS / SKIP LOCKED / 唯一索引）。
+
+pub mod pool;
+pub mod repo;
+
+pub use pool::{DbError, connect, migrate};
+pub use repo::jobs::{Job, JobRepo};
+pub use repo::runs::{Run, RunRepo, RunStatusDb};

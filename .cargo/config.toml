@@ -1,0 +1,7 @@
+[alias]
+b = "build"
+c = "check --workspace --all-targets"
+t = "test --workspace"
+l = "clippy --workspace --all-targets -- -D warnings"
+f = "fmt --all"
+fv = "fmt --all -- --check"

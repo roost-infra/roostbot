@@ -1,0 +1,20 @@
+//! 自研 agent 循环。
+//!
+//! 设计取舍（见 `docs/adr/0002-own-agent-loop.md`）：
+//! - **不移植任何图框架**。循环只有 "调模型 → 跑工具 → 再调模型"，状态是显式的 `Vec<Message>`；
+//! - 中间件只有 6 个钩子，按顺序执行；钩子返回 `Flow` 决定继续 / 停止 / 中断；
+//! - 事件通过 `EventSink` 发出，与传输层（SSE / WebSocket）解耦。
+
+pub mod engine;
+pub mod message;
+pub mod middleware;
+pub mod model;
+pub mod sink;
+pub mod tool;
+
+pub use engine::{Engine, EngineError, EngineOutcome};
+pub use message::{Message, Role, ToolCall};
+pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
+pub use model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
+pub use sink::EventSink;
+pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec};

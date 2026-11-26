@@ -1,0 +1,31 @@
+[package]
+name = "roostbot-server"
+description = "HTTP 服务入口：装配配置、连接池、路由与优雅关停。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "roostbot-server"
+path = "src/main.rs"
+
+[dependencies]
+roostbot-core = { workspace = true }
+roostbot-api = { workspace = true }
+roostbot-db = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dotenvy = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
