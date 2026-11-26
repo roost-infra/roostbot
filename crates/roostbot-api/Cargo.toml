@@ -17,6 +17,7 @@ roostbot-agent = { workspace = true }
 roostbot-store = { workspace = true }
 roostbot-wire = { workspace = true }
 roostbot-db = { workspace = true }
+roostbot-providers = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
@@ -32,6 +33,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 sqlx = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 http-body-util = { workspace = true }

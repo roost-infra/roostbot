@@ -23,21 +23,40 @@ pub enum ApiError {
     TurnInProgress {
         thread_id: roostbot_core::ThreadId,
     },
+    /// 模型不能用于本次请求（400 + 对象 form 的 detail）。
+    ModelUnavailable {
+        model: String,
+        reason: &'static str,
+        message: String,
+    },
+    /// 线程已选过别的模型（409 + 对象 form 的 detail）。换模型 = 新线程。
+    ModelImmutable {
+        thread_id: roostbot_core::ThreadId,
+        current: String,
+        requested: String,
+    },
+    /// 模型校验通过但构造失败（500 + 对象 form 的 detail）。
+    ModelInitFailed {
+        model: String,
+        reason: String,
+    },
 }
 
 impl ApiError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::BadRequest(_) | Self::ModelUnavailable { .. } => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) | Self::TurnInProgress { .. } => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::TurnInProgress { .. } | Self::ModelImmutable { .. } => {
+                StatusCode::CONFLICT
+            }
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Internal(_) | Self::ModelInitFailed { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -54,10 +73,13 @@ impl ApiError {
             | Self::NotImplemented(d)
             | Self::Internal(d) => d,
             Self::TurnInProgress { .. } => "该线程已有在跑的回合",
+            Self::ModelUnavailable { message, .. } => message,
+            Self::ModelImmutable { .. } => "线程的模型不可更改",
+            Self::ModelInitFailed { reason, .. } => reason,
         }
     }
 
-    /// 错误体的 `detail`。**409 是对象**，其余是字符串。
+    /// 错误体的 `detail`。**409/模型类错误是对象**，其余是字符串。
     #[must_use]
     pub fn detail_json(&self) -> serde_json::Value {
         match self {
@@ -65,6 +87,32 @@ impl ApiError {
                 "code": "turn_in_progress",
                 "thread_id": thread_id.to_string(),
                 "hint": "等当前回合结束，或改用 /answer 插话",
+            }),
+            Self::ModelUnavailable {
+                model,
+                reason,
+                message,
+            } => serde_json::json!({
+                "code": "model_unavailable",
+                "model": model,
+                "reason": reason,
+                "message": message,
+            }),
+            Self::ModelImmutable {
+                thread_id,
+                current,
+                requested,
+            } => serde_json::json!({
+                "code": "model_immutable",
+                "thread_id": thread_id.to_string(),
+                "current": current,
+                "requested": requested,
+                "hint": "换模型请新建线程",
+            }),
+            Self::ModelInitFailed { model, reason } => serde_json::json!({
+                "code": "model_init_failed",
+                "model": model,
+                "message": reason,
             }),
             other => serde_json::Value::String(other.detail().to_owned()),
         }

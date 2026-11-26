@@ -10,7 +10,7 @@ use axum::http::Method;
 use axum::routing::MethodRouter;
 use axum::routing::{get, post};
 
-use crate::routes::{health, threads};
+use crate::routes::{health, models, threads};
 use crate::state::AppState;
 
 /// 一条路由：方法 + 路径 + 构造 `MethodRouter` 的闭包。
@@ -36,6 +36,9 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/health", || get(health::health)),
     route(Method::GET, "/health/live", || get(health::live)),
     route(Method::GET, "/health/ready", || get(health::ready)),
+    // 模型目录：前端调 `/api/v1/models`；`/v1/models` 是契约文档里的简写，保留别名。
+    route(Method::GET, "/api/v1/models", || get(models::list_models)),
+    route(Method::GET, "/v1/models", || get(models::list_models)),
     // 线程与回合
     route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
         post(threads::post_message)

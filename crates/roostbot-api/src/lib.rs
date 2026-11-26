@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod auth;
+pub mod catalog;
 pub mod contract;
 pub mod demo_model;
 pub mod error;
@@ -14,6 +15,9 @@ pub mod runs;
 pub mod state;
 
 pub use admission::Admission;
+pub use catalog::{
+    CatalogError, ModelCatalog, ModelEntry, ModelFactory, ModelView, ProviderEntry, ResolvedModel,
+};
 pub use demo_model::EchoModel;
 pub use error::ApiError;
 pub use router::router;

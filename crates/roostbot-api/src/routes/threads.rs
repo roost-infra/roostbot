@@ -22,6 +22,7 @@ use roostbot_agent::event::AgentEventRecord;
 use roostbot_agent::event::AgentScope;
 use roostbot_agent::message::Message;
 use roostbot_agent::middleware::TurnCtx;
+use roostbot_agent::model::Model;
 use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_core::{RunId, ThreadId, TurnId};
@@ -33,7 +34,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::auth::Principal;
+use crate::auth::{Principal, plan_tier};
+use crate::catalog::CatalogError;
 use crate::error::ApiError;
 use crate::runs::RunHub;
 use crate::state::AppState;
@@ -78,6 +80,9 @@ pub struct SendBody {
     /// 骨架阶段：直接当成用户消息。真实实现里这是一个请求 DTO（附件、设置、幂等键…）。
     #[serde(default)]
     pub message: Option<String>,
+    /// 可选模型 key。只在**首次**发消息时生效；线程选定后不可更改（409）。
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// 建线程接口（`POST /v1/threads`）还没做，工作区暂时用 nil UUID 占位。
@@ -91,29 +96,16 @@ fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
         .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))
 }
 
-/// 读历史：幂等建线程（PG 下写 `threads` 行）→ 读 items → 投影成模型消息。
+/// 读历史：读 items → 投影成模型消息。
+///
+/// 线程已由 [`post_message`] 在校验通过后幂等创建，这里**不再**创建 ——
+/// 模型校验失败（400）的请求不应该在存储里留下空线程。
 ///
 /// 返回 `(历史消息, 本轮 turn.index)`。历史窗口由 [`ProjectionPolicy::default`] 决定。
 async fn load_history(
     state: &AppState,
     thread_id: ThreadId,
-    user_id: &str,
 ) -> Result<(Vec<Message>, u32), ApiError> {
-    state
-        .store
-        .create(
-            Thread {
-                id: thread_id,
-                workspace_id: default_workspace(),
-                title: None,
-                parent_thread_id: None,
-                settings: roostbot_protocol::item::ThreadSettings::default(),
-                updated_at: String::new(),
-            },
-            user_id,
-        )
-        .await?;
-
     let stored = state.store.load(thread_id).await?;
     let history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
     let turn_index = u32::try_from(stored.turns.len())
@@ -150,6 +142,29 @@ async fn persist_turn_start(
     Ok(())
 }
 
+/// 目录错误 → 契约 §4 的 400 `model_unavailable`。
+fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
+    let message = match err {
+        CatalogError::UnknownModel(_) => format!("未知模型 {key}"),
+        CatalogError::Locked { tier, plan } => {
+            format!("模型 {key} 需要套餐 tier {tier}，当前套餐 tier {plan}")
+        }
+        CatalogError::ProviderMissing(provider) => {
+            format!("模型 {key} 的 provider {provider} 未配置")
+        }
+        CatalogError::KeyMissing(env) => {
+            format!("平台未配置模型 {key} 的密钥（环境变量 {env} 未设置）")
+        }
+        CatalogError::Invalid(reason) => format!("模型清单无效: {reason}"),
+    };
+    tracing::warn!(model = %key, reason = err.reason(), error = %err, "模型不可用");
+    ApiError::ModelUnavailable {
+        model: key.to_owned(),
+        reason: err.reason(),
+        message,
+    }
+}
+
 /// 在后台跑一个回合。
 ///
 /// turn 与用户消息已经由 [`persist_turn_start`] 写好；这里只负责：引擎产生的 item
@@ -162,12 +177,12 @@ fn spawn_run(
     turn_id: TurnId,
     history: Vec<Message>,
     prompt: String,
+    model: Arc<dyn Model>,
 ) {
     state.runs.create(thread_id, run_id);
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
     let store: Arc<dyn ThreadStore> = state.store.clone();
-    let model = state.model.clone();
 
     tokio::spawn(async move {
         let scope = AgentScope::root(thread_id, run_id);
@@ -255,13 +270,60 @@ pub async fn post_message(
     let thread_id = parse_thread_id(&thread_id)?;
     let run_id = RunId::now();
 
-    let prompt = body
-        .and_then(|Json(body)| body.message)
+    let SendBody { message, model } = body.map_or_else(SendBody::default, |Json(body)| body);
+    let prompt = message
         .filter(|message| !message.trim().is_empty())
         .unwrap_or_else(|| "hello".to_owned());
+    let requested = model.and_then(|model| {
+        let model = model.trim();
+        (!model.is_empty()).then(|| model.to_owned())
+    });
 
-    // 先做并发准入（数据库/内存里的"该线程只能有一个在跑回合"），再占 admission 槽位。
-    // 顺序反了会"占了槽再失败"，白占一个名额。
+    // 先读线程设置：线程可能还不存在（首次发消息），NotFound 视为新建。
+    // 模型校验失败（400）不该建线程，所以 create 放到校验之后。
+    let stored_thread = match state.store.load(thread_id).await {
+        Ok(stored) => stored.thread,
+        Err(roostbot_store::StoreError::NotFound(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
+    let current = state.thread_models.get(thread_id).or_else(|| {
+        stored_thread
+            .as_ref()
+            .and_then(|thread| thread.settings.model.clone())
+    });
+
+    // 模型一旦选定就不可改：换模型 = 新线程（上下文语义不同）。
+    if let (Some(current), Some(requested)) = (&current, &requested)
+        && current != requested
+    {
+        return Err(ApiError::ModelImmutable {
+            thread_id,
+            current: current.clone(),
+            requested: requested.clone(),
+        });
+    }
+
+    // 校验顺序与契约 §4 一致：存在 → visible → tier → provider key。
+    let selected = requested
+        .or(current)
+        .unwrap_or_else(|| state.catalog.default_key().to_owned());
+    let plan = plan_tier(&principal);
+    let resolved = state
+        .catalog
+        .resolve_for(&selected, plan)
+        .map_err(|err| model_unavailable(&selected, &err))?;
+    let model: Arc<dyn Model> = state.model_factory.build(&resolved).map_err(|err| {
+        tracing::error!(model = %selected, error = %err, "模型构造失败");
+        // 契约 §4：构造失败要标记不可用，下一次列表可见。
+        state.mark_model_unavailable(&selected);
+        ApiError::ModelInitFailed {
+            model: selected.clone(),
+            reason: err.to_string(),
+        }
+    })?;
+
+    // 校验通过后才建线程。内存存储会把 `settings.model` 一起存下来；
+    // Postgres 目前没有写 settings 的接口，`thread_models` 补进程内的一份。
     state
         .store
         .create(
@@ -270,12 +332,15 @@ pub async fn post_message(
                 workspace_id: default_workspace(),
                 title: None,
                 parent_thread_id: None,
-                settings: roostbot_protocol::item::ThreadSettings::default(),
+                settings: roostbot_protocol::item::ThreadSettings {
+                    model: Some(selected.clone()),
+                },
                 updated_at: String::new(),
             },
             &principal.user_id,
         )
         .await?;
+
     match state.store.begin_run(thread_id, run_id).await {
         Ok(()) => {}
         Err(roostbot_store::StoreError::Conflict(_)) => {
@@ -283,6 +348,8 @@ pub async fn post_message(
         }
         Err(err) => return Err(err.into()),
     }
+    // 赢下并发准入后才登记模型：输掉 409 的请求不该改线程的模型。
+    state.thread_models.set(thread_id, selected.clone());
 
     state.admission.try_acquire_turn(run_id).map_err(|err| {
         // admission 失败：把刚抢到的 run 放掉，否则这个线程会被永久锁住。
@@ -290,7 +357,7 @@ pub async fn post_message(
     })?;
 
     // 读历史放在准入之后：429 的请求不应该碰存储。
-    let (history, turn_index) = match load_history(&state, thread_id, &principal.user_id).await {
+    let (history, turn_index) = match load_history(&state, thread_id).await {
         Ok(prepared) => prepared,
         Err(err) => {
             // 不能漏掉已经占用的槽位，否则存储故障会让 API 永久 429。
@@ -329,7 +396,7 @@ pub async fn post_message(
         return Err(err);
     }
 
-    spawn_run(&state, thread_id, run_id, turn_id, history, prompt);
+    spawn_run(&state, thread_id, run_id, turn_id, history, prompt, model);
 
     let location = format!("/api/v1/runs/{run_id}");
     let mut response = (
@@ -356,9 +423,13 @@ pub async fn get_thread(
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     let stored = state.store.load(thread_id).await?;
-    let Some(thread) = stored.thread else {
+    let Some(mut thread) = stored.thread else {
         return Err(ApiError::NotFound("线程不存在".to_owned()));
     };
+    // 进程内登记优先（Postgres 还没写 settings）；没有登记时保留存储里的值。
+    if let Some(model) = state.thread_models.get(thread_id) {
+        thread.settings.model = Some(model);
+    }
 
     // 游标分页：`after` 是线程内 seq，不是偏移量。
     let page = roostbot_core::PageRequest::normalized(query.limit, query.after);

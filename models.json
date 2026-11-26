@@ -1,0 +1,49 @@
+{
+  "default": "echo",
+  "models": [
+    {
+      "key": "echo",
+      "display_name": "Echo (dev)",
+      "provider": "local",
+      "model_id": "echo",
+      "tier": 0,
+      "visible": true,
+      "context_window": 128000,
+      "reasoning_efforts": []
+    },
+    {
+      "key": "deepseek-v4.1-flash",
+      "display_name": "DeepSeek V4.1 Flash",
+      "provider": "deepseek",
+      "model_id": "deepseek-chat",
+      "tier": 0,
+      "visible": true,
+      "context_window": 128000,
+      "reasoning_efforts": []
+    },
+    {
+      "key": "claude-opus-5-5",
+      "display_name": "Claude Opus 5.5",
+      "provider": "anthropic",
+      "model_id": "claude-opus-5-5",
+      "tier": 3,
+      "visible": true,
+      "context_window": 200000,
+      "reasoning_efforts": ["low", "medium", "high"]
+    }
+  ],
+  "providers": {
+    "local": {
+      "base_url": "http://localhost:0",
+      "api_key_env": "ROOSTBOT_LOCAL_API_KEY"
+    },
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "ROOSTBOT_DEEPSEEK_API_KEY"
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key_env": "ROOSTBOT_ANTHROPIC_API_KEY"
+    }
+  }
+}

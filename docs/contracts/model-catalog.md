@@ -30,34 +30,44 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 
 ## 2. 我们的清单形状（v1 只取必需字段）
 
-`models.yaml`（放仓库根，启动时加载）：
+`models.json`（放仓库根，启动时加载；与 dsalpha 一样用 JSON，不引入 YAML 依赖）：
 
-```yaml
-models:
-  - key: deepseek-v4.1-flash          # 唯一键，ThreadSettings.model 存的就是它
-    display_name: DeepSeek V4.1 Flash
-    provider: deepseek                 # → providers 段
-    model_id: deepseek-chat            # 厂商真实模型名
-    tier: 0                            # 最低套餐；0 = 所有人可用
-    visible: true
-    context_window: 128000
-    reasoning_efforts: []              # 空 = 该模型没有推理档位（前端不渲染选择器）
-  - key: claude-opus-5-5
-    display_name: Claude Opus 5.5
-    provider: anthropic
-    model_id: claude-opus-5-5
-    tier: 3
-    visible: true
-    context_window: 200000
-    reasoning_efforts: [low, medium, high]
-
-providers:
-  deepseek:
-    base_url: https://api.deepseek.com/v1
-    api_key_env: ROOSTBOT_DEEPSEEK_API_KEY     # 密钥只从环境变量读，不进清单
-  anthropic:
-    base_url: https://api.anthropic.com/v1
-    api_key_env: ROOSTBOT_ANTHROPIC_API_KEY
+```jsonc
+{
+  "default": "echo",
+  "models": [
+    {
+      "key": "deepseek-v4.1-flash",       // 唯一键，ThreadSettings.model 存的就是它
+      "display_name": "DeepSeek V4.1 Flash",
+      "provider": "deepseek",             // → providers 段
+      "model_id": "deepseek-chat",        // 厂商真实模型名
+      "tier": 0,                          // 最低套餐；0 = 所有人可用
+      "visible": true,
+      "context_window": 128000,
+      "reasoning_efforts": []             // 空 = 该模型没有推理档位（前端不渲染选择器）
+    },
+    {
+      "key": "claude-opus-5-5",
+      "display_name": "Claude Opus 5.5",
+      "provider": "anthropic",
+      "model_id": "claude-opus-5-5",
+      "tier": 3,
+      "visible": true,
+      "context_window": 200000,
+      "reasoning_efforts": ["low", "medium", "high"]
+    }
+  ],
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "ROOSTBOT_DEEPSEEK_API_KEY"   // 密钥只从环境变量读，不进清单
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key_env": "ROOSTBOT_ANTHROPIC_API_KEY"
+    }
+  }
+}
 ```
 
 三条硬约束（dsalpha 的教训）：
@@ -117,7 +127,7 @@ providers:
 ## 5. 与 `roostbot-providers` 的接法
 
 ```text
-ModelCatalog (启动时加载 models.yaml)
+ModelCatalog (启动时加载 models.json)
    └─ resolve(key) -> ProviderSpec { base_url, api_key(从 env 读), model_id, extra }
         └─ roostbot_providers::OpenAiCompatConfig::new(...) → build_model()
              └─ Arc<dyn Model>  （按 key 缓存，避免每回合重建 client）
@@ -136,6 +146,6 @@ ModelCatalog (启动时加载 models.yaml)
 
 1. **BYOK**（用户自带 key）：需要凭据表 + 加密 + 轮换，v1 不做。
 2. **套餐来源**：我们还没有 `plan_tier`；v1 固定 `0`（所有人可用的模型），表结构先留列。
-3. **热重载清单**：改 yaml 要重启；若运维需要 SIGHUP 热加载，另开任务。
+3. **热重载清单**：改 JSON 要重启；若运维需要 SIGHUP 热加载，另开任务。
 4. **每模型定价**：`providers.json` 在 dsalpha 里带 pricing（input/output/cache 分档），
    我们的计费还没做，等计费落地再补。

@@ -40,3 +40,13 @@ where
         Ok(Self { user_id })
     }
 }
+
+/// 当前用户的套餐等级。
+///
+/// v1 **固定 0**：还没有套餐/订阅表，所有 tier 0 模型对所有人开放。
+/// 将来接套餐表时**只改这里**（从 JWT claim 或 `users.plan_tier` 读），
+/// `GET /v1/models` 与发消息的 locked 校验都从这里取值。
+#[must_use]
+pub const fn plan_tier(_principal: &Principal) -> u32 {
+    0
+}
