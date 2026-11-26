@@ -107,6 +107,43 @@ Postgres
 
 ---
 
+## 6.5 先例：Codex 的 app-server 也是模块化单体
+
+`codex-rs` 有 **124 个 crate**，但只产出一个二进制（`codex`，`app-server` 是它的子命令）。
+crate 数量是**编译期**的手段，不是部署拓扑。
+
+它的真实形态是：
+
+```text
+codex app-server            一个进程，持有全部会话状态
+      │
+      ├─ 124 个 crate        编译期模块边界（core / protocol / tools / sandboxing …）
+      ├─ UDS 控制套接字       CLI / TUI / IDE 扩展作为客户端连上来
+      ├─ app-server-daemon   守护进程管理长活实例，stdio-to-uds 把 stdio 客户端桥到 UDS
+      └─ exec-server         唯一拆出去的进程（安全边界：执行与沙箱）
+```
+
+**关键点**：它拆分进程的唯一理由是**信任边界**（命令执行要隔离），不是"领域不同"。
+线程、工具、配置、遥测、认证全在一个进程里。
+
+| Codex | 我们 |
+|---|---|
+| `core` + `tools` + `protocol` | `roostbot-agent` + `roostbot-tools` + `roostbot-protocol` |
+| `app-server` | `roostbot-api` |
+| `app-server-protocol` / `-client` | `roostbot-protocol`（有线协议）；**client 待建** |
+| `exec-server`（UDS） | runner（容器内，HTTP 四端点） |
+| `sandboxing` / `execpolicy` | `roostbot-exec` / `roostbot-policy` |
+| `cli` / `tui` | web 前端（不在本仓库） |
+| 124 个 crate | **14 个**（我们不需要为编译时间付这么大代价） |
+
+### 我们能抄的一条、不该抄的一条
+
+**该抄**：`app-server-client` 这个 crate。它把"调用自己"变成类型安全的库调用——
+测试、worker、将来的 CLI 都用它。我们现在只有协议没有 client，写测试时只能手拼 HTTP。
+
+**不该抄**：124 个 crate 的粒度。它服务于百人团队与全球发行的编译时间，
+一个 3–4 人团队维护 14 个 crate 已经够，再多就是负担。
+
 ## 7. 成本视角
 
 每个服务都要付：部署流水线、配置管理、指标与告警、值班手册、版本矩阵。
