@@ -17,6 +17,7 @@ pub mod automation;
 pub mod bot;
 pub mod market;
 pub mod mcp;
+pub mod share_link;
 pub mod thread;
 pub mod user;
 pub mod workspace;
@@ -46,6 +47,10 @@ pub use market::{
 pub use mcp::{
     MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
     McpTransport, McpVaultSecret, MemoryMcpStore, PgMcpStore, revokes_approval_rules,
+};
+pub use share_link::{
+    MemoryShareLinkStore, NewShareLink, PgShareLinkStore, SHARE_PERMISSION_READ, ShareLink,
+    ShareLinkPatch, ShareLinkStore,
 };
 pub use thread::{
     HistoryProjection, MemoryThreadStore, PgThreadStore, ProjectionPolicy, RetentionPolicy,

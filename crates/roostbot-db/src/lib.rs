@@ -25,6 +25,7 @@ pub use repo::jobs::{Job, JobRepo};
 pub use repo::market::{MarketCacheRow, MarketRepo};
 pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
+pub use repo::share_links::{NewShareLinkRow, ShareLinkRepo, ShareLinkRow, ShareLinkUpdateRow};
 pub use repo::threads::{ThreadRepo, ThreadRow};
 pub use repo::users::{
     ApiKeyRepo, ApiKeyRow, PreferencesRepo, TradingPermissionRepo, TradingPermissionRow, UserRepo,

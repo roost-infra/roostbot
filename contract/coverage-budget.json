@@ -1,5 +1,5 @@
 {
-  "$comment": "前端将同期重写，缺口不再作为 CI 硬预算；enforced=false 时只报告不失败。实现对齐后可改回 true。",
+  "$comment": "前端将同期重写，缺口不再作为 CI 硬预算；enforced=false 时只报告不失败。实现对齐后可改回 true。批次 9a 落地 20 条接口后缺口 295 → 278（只允许调小）。",
   "enforced": false,
-  "max_missing": 295
+  "max_missing": 278
 }

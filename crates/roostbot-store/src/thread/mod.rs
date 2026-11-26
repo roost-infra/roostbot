@@ -49,6 +49,18 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError>;
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError>;
 
+    /// 子代理线程（`parent_thread_id` 非空），按 `updated_at` 倒序。
+    ///
+    /// 只读查询，**归属过滤在存储层做**（`user_id`），不靠调用方事后筛：
+    /// 子代理是线程，跨用户列出等于泄露别人的对话。`parent` 为 `Some` 时
+    /// 只取该父线程的直接子代理。
+    async fn list_children(
+        &self,
+        user_id: &str,
+        parent: Option<ThreadId>,
+        limit: usize,
+    ) -> Result<Vec<Thread>, StoreError>;
+
     /// 为该线程**抢占**一个在跑的回合。
     ///
     /// 这是并发准入的权威：同一线程同时只允许一个 running 的 run。

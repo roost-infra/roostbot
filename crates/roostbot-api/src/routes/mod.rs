@@ -12,15 +12,21 @@ pub mod artifacts;
 pub mod automations;
 pub mod bots;
 pub mod dm;
+pub mod features;
 pub mod files;
 pub mod health;
+pub mod keys;
 pub mod market;
 pub mod market_data;
 pub mod mcp;
 pub mod mcp_vault;
 pub mod models;
 pub mod news;
+pub mod providers;
+pub mod public;
 pub mod rooms;
+pub mod share_links;
+pub mod subagents;
 pub mod threads;
 pub mod users;
 pub mod workspaces;
@@ -90,6 +96,13 @@ pub fn modules() -> Vec<Module> {
         bots::module(),
         rooms::module(),
         dm::module(),
+        // 批次 9a：分享链接（写面）+ 匿名公开面 + 只读集成。
+        share_links::module(),
+        public::module(),
+        features::module(),
+        providers::module(),
+        subagents::module(),
+        keys::module(),
     ]
 }
 

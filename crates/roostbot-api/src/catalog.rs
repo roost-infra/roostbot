@@ -292,6 +292,24 @@ impl ModelCatalog {
         self.api_key(provider).is_some()
     }
 
+    /// 清单里配置了该 provider 吗。
+    ///
+    /// 批次 9a 的 `GET /providers/{provider}/models` 用它区分"未知 provider"（404）
+    /// 与"已知但当前没有模型"（空列表）。**不暴露 `api_key_env` 与密钥**。
+    #[must_use]
+    pub fn has_provider(&self, provider: &str) -> bool {
+        self.providers.contains_key(provider)
+    }
+
+    /// 某个 provider 的模型清单（按套餐过滤，规则同 [`Self::list_for_tier`]）。
+    #[must_use]
+    pub fn list_for_provider(&self, provider: &str, plan_tier: u32) -> Vec<ModelView> {
+        self.list_for_tier(plan_tier)
+            .into_iter()
+            .filter(|model| model.provider == provider)
+            .collect()
+    }
+
     /// 读取 provider 的密钥；未配置/空白视为缺失。
     fn api_key(&self, provider: &str) -> Option<String> {
         let entry = self.providers.get(provider)?;

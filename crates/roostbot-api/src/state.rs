@@ -9,9 +9,10 @@ use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BotStore, MarketStore, McpStore,
     MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
-    MemoryMarketStore, MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
-    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgMarketStore, PgMcpStore,
-    PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore, UserStore, WorkspaceStore,
+    MemoryMarketStore, MemoryMcpStore, MemoryShareLinkStore, MemoryThreadStore, MemoryUserStore,
+    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
+    PgMarketStore, PgMcpStore, PgShareLinkStore, PgThreadStore, PgUserStore, PgWorkspaceStore,
+    ShareLinkStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -48,6 +49,8 @@ pub struct Stores {
     pub bots: Arc<dyn BotStore>,
     /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
     pub market: Arc<dyn MarketStore>,
+    /// 分享链接（匿名只读入口的分享码）。批次 9a 新增。
+    pub share_links: Arc<dyn ShareLinkStore>,
 }
 
 impl Stores {
@@ -68,6 +71,7 @@ impl Stores {
                 automations: Arc::new(PgAutomationStore::new(pool.clone())),
                 bots: Arc::new(PgBotStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
+                share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -79,6 +83,7 @@ impl Stores {
                 automations: Arc::new(MemoryAutomationStore::new()),
                 bots: Arc::new(MemoryBotStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
+                share_links: Arc::new(MemoryShareLinkStore::new()),
             },
         }
     }

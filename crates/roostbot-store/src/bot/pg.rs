@@ -539,7 +539,7 @@ mod tests {
 
         // --- rooms：一条线程 + 成员；访问判定 = owner 或成员 bot owner。
         let room_thread = ThreadId::now();
-        roostbot_db::ThreadRepo::upsert(&pool, room_thread, "user-host", None, None)
+        roostbot_db::ThreadRepo::upsert(&pool, room_thread, "user-host", None, None, None)
             .await
             .expect("建房间线程");
         let room = store
@@ -646,7 +646,7 @@ mod tests {
         );
 
         let dm_thread = ThreadId::now();
-        roostbot_db::ThreadRepo::upsert(&pool, dm_thread, "user-host", None, None)
+        roostbot_db::ThreadRepo::upsert(&pool, dm_thread, "user-host", None, None, None)
             .await
             .expect("建 DM 线程");
         let mapped = store

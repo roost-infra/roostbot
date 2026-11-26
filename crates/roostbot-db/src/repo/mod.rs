@@ -8,6 +8,7 @@ pub mod jobs;
 pub mod market;
 pub mod rooms;
 pub mod runs;
+pub mod share_links;
 pub mod threads;
 pub mod users;
 pub mod workspaces;

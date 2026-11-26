@@ -126,6 +126,31 @@ impl ThreadStore for MemoryThreadStore {
             .collect())
     }
 
+    async fn list_children(
+        &self,
+        user_id: &str,
+        parent: Option<ThreadId>,
+        limit: usize,
+    ) -> Result<Vec<Thread>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let mut children: Vec<Thread> = threads
+            .values()
+            .filter(|entry| entry.owner.as_deref() == Some(user_id))
+            .filter_map(|entry| entry.thread.clone())
+            .filter(|thread| thread.parent_thread_id.is_some())
+            .filter(|thread| parent.is_none_or(|parent| thread.parent_thread_id == Some(parent)))
+            .collect();
+        // 与 PG 的 `order by updated_at desc` 一致；同时间戳按 id 稳定排序。
+        children.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.to_string().cmp(&left.id.to_string()))
+        });
+        children.truncate(limit);
+        Ok(children)
+    }
+
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads.entry(thread_id).or_default();
