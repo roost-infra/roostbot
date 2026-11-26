@@ -188,6 +188,46 @@ async fn health_is_ok_and_reports_version() {
     assert_eq!(json["service"], "roostbot");
 }
 
+/// 没配数据库（内存模式）是**正常状态**：ready 必须 200 且标明 store=memory。
+#[tokio::test]
+async fn ready_in_memory_mode_is_ready() {
+    let response = app()
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "status": "ready", "store": "memory" })
+    );
+}
+
+/// 请求体超过 2 MiB 时由 DefaultBodyLimit 直接 413，不进 handler。
+#[tokio::test]
+async fn oversized_json_body_is_413() {
+    let payload = format!(r#"{{"message":"{}"}}"#, "a".repeat(2 * 1024 * 1024 + 1));
+    let response = app()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/threads/{THREAD}/messages"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 #[tokio::test]
 async fn missing_bearer_returns_detail_shape() {
     let response = app()

@@ -1,24 +1,88 @@
 //! 路由装配：从 `contract::ROUTES` 构建，不在这里重复写路径。
 //!
-//! 层顺序（由外到内）：Timeout → RequestId → Trace → CORS → 路由。
+//! 层顺序（由外到内）：
+//! CatchPanic → Timeout（仅非 SSE）→ RequestId → Trace → CORS → DefaultBodyLimit → 路由。
+//!
+//! 两条工程化例外：
+//! - **SSE 不设总超时**：长回合可能流几个小时，1 小时超时会把连接掐成误导性的 504；
+//! - **请求体上限按路径区分**：JSON 2 MiB，文件上传 64 MiB（见 [`body_limit_for`]）。
+//!
 //! 注意 **不做 gzip 包装**：SSE 压缩会破坏增量输出，Python 版也是选择性压缩。
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::routing::MethodRouter;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::contract::ROUTES;
+use crate::error::panic_response;
 use crate::state::AppState;
 
+/// 普通 HTTP 请求的总超时（SSE 除外）。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// 默认请求体上限：2 MiB。
+pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// 文件上传的请求体上限：64 MiB。
+pub const UPLOAD_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// 路径是否排除在 [`TimeoutLayer`] 之外。
+///
+/// 规则：去掉尾斜杠后以 `/events` 结尾的路径是 SSE 长连接，不能有总超时。
+#[must_use]
+pub fn is_timeout_excluded(path: &str) -> bool {
+    path.trim_end_matches('/').ends_with("/events")
+}
+
+/// 路径对应的请求体上限。
+///
+/// 规则：去掉尾斜杠后以 `/files/upload` 结尾 → 64 MiB，其余 → 2 MiB。
+///
+/// 上传路由还没实现（另一分支在做），这里先只提供判定函数；实现落地时直接接上即可。
+#[must_use]
+pub fn body_limit_for(path: &str) -> usize {
+    if path.trim_end_matches('/').ends_with("/files/upload") {
+        UPLOAD_BODY_LIMIT
+    } else {
+        DEFAULT_BODY_LIMIT
+    }
+}
+
 pub fn router(state: AppState) -> Router {
-    // 同一路径的多个方法合并成一个 MethodRouter（route 不能被调用两次）。
+    let mut plain: Router<AppState> = Router::new();
+    let mut sse: Router<AppState> = Router::new();
+
+    for (path, method_router) in routes_by_path() {
+        // 每个路由单独设体上限：上传放宽，其余 2 MiB。
+        let method_router = method_router.layer(DefaultBodyLimit::max(body_limit_for(path)));
+        if is_timeout_excluded(path) {
+            sse = sse.route(path, method_router);
+        } else {
+            plain = plain.route(path, method_router);
+        }
+    }
+
+    // 只给非 SSE 路由加总超时；SSE 是长连接，超时会把流掐成 504。
+    let plain = harden(plain.layer(TimeoutLayer::with_status_code(
+        StatusCode::GATEWAY_TIMEOUT,
+        REQUEST_TIMEOUT,
+    )));
+    let sse = harden(sse);
+
+    plain.merge(sse).with_state(state)
+}
+
+/// 同一路径的多个方法合并成一个 `MethodRouter`（`route` 不能被调用两次）。
+fn routes_by_path() -> BTreeMap<&'static str, MethodRouter<AppState>> {
     let mut by_path: BTreeMap<&'static str, MethodRouter<AppState>> = BTreeMap::new();
     for route in ROUTES {
         let handler = (route.make)();
@@ -29,24 +93,108 @@ pub fn router(state: AppState) -> Router {
             })
             .or_insert(handler);
     }
+    by_path
+}
 
-    let mut app = Router::new();
-    for (path, method_router) in by_path {
-        app = app.route(path, method_router);
+/// 公共层（由外到内）：CatchPanic → Trace → RequestId → CORS。
+///
+/// CatchPanic 必须是最外层，才能兜住路由以及其它层里的 panic。
+fn harden<S>(router: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(TraceLayer::new_for_http())
+        .layer(CatchPanicLayer::custom(panic_response))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::get;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[test]
+    fn only_events_paths_are_timeout_excluded() {
+        assert!(is_timeout_excluded("/api/v1/threads/{id}/events"));
+        assert!(is_timeout_excluded("/api/v1/threads/{id}/events/"));
+        assert!(!is_timeout_excluded("/api/v1/threads/{id}"));
+        assert!(!is_timeout_excluded("/api/v1/threads/{id}/messages"));
+        assert!(!is_timeout_excluded("/health"));
+        // 真实路由表：excluded 的恰好是 SSE 那一条。
+        for route in ROUTES {
+            assert_eq!(
+                is_timeout_excluded(route.path),
+                route.path.ends_with("/events"),
+                "超时判定与路由表不一致: {}",
+                route.path
+            );
+        }
     }
 
-    app.layer(
-        CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any),
-    )
-    .layer(PropagateRequestIdLayer::x_request_id())
-    .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-    .layer(TraceLayer::new_for_http())
-    .layer(TimeoutLayer::with_status_code(
-        StatusCode::GATEWAY_TIMEOUT,
-        Duration::from_secs(3600),
-    ))
-    .with_state(state)
+    #[test]
+    fn body_limit_is_2_mib_except_uploads() {
+        assert_eq!(
+            body_limit_for("/api/v1/files/upload"),
+            64 * 1024 * 1024,
+            "上传路由必须放宽到 64 MiB"
+        );
+        assert_eq!(body_limit_for("/api/v1/files/upload/"), 64 * 1024 * 1024);
+        assert_eq!(
+            body_limit_for("/api/v1/threads/{id}/messages"),
+            2 * 1024 * 1024
+        );
+        assert_eq!(body_limit_for("/health"), 2 * 1024 * 1024);
+        // 当前已注册的路由里没有上传路径，全部应是 2 MiB。
+        for route in ROUTES {
+            assert_eq!(
+                body_limit_for(route.path),
+                DEFAULT_BODY_LIMIT,
+                "已注册路由不该命中上传放宽: {}",
+                route.path
+            );
+        }
+    }
+
+    /// panic → 500 + `{"detail":{"code":"internal",...}}`，且 panic 内容不出网。
+    #[tokio::test]
+    async fn panic_becomes_500_with_internal_detail() {
+        async fn boom() {
+            panic!("测试 panic：这段内容不能进响应体");
+        }
+
+        let app = harden(Router::new().route("/boom", get(boom)));
+
+        let response = app
+            .oneshot(Request::builder().uri("/boom").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "detail": { "code": "internal", "message": "服务内部错误" }
+            })
+        );
+        assert!(
+            !String::from_utf8_lossy(&body).contains("测试 panic"),
+            "panic 内容不应出现在响应体: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
 }
