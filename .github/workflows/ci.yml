@@ -22,6 +22,18 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --workspace --release
 
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      # 1) 已实现路由必须与提交的文件一致（防止有人改了 ROUTES 忘了重新导出）
+      - run: cargo run -q -p roostbot-server -- --dump-routes > /tmp/routes.json
+      - run: diff -u contract/implemented-routes.json /tmp/routes.json
+      # 2) 前端契约的缺口必须在预算内
+      - run: NODE_NO_WARNINGS=1 node scripts/check-contract.mjs
+
   deny:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,26 @@
+[
+  {
+    "method": "GET",
+    "path": "/health"
+  },
+  {
+    "method": "GET",
+    "path": "/health/live"
+  },
+  {
+    "method": "GET",
+    "path": "/health/ready"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/messages"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/events"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/runs/{run_id}"
+  }
+]

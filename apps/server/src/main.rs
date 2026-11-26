@@ -13,6 +13,16 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // 导出已实现的路由清单，供 contract 校验脚本使用；不启动服务。
+    if std::env::args().any(|arg| arg == "--dump-routes") {
+        let routes: Vec<serde_json::Value> = roostbot_api::contract::declared()
+            .into_iter()
+            .map(|(method, path)| serde_json::json!({ "method": method, "path": path }))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&routes)?);
+        return Ok(());
+    }
+
     let _ = dotenvy::dotenv();
 
     let settings = Settings::from_env().context("读取配置失败")?;

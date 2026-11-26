@@ -1,0 +1,42 @@
+# 契约目录
+
+前端（dsalpha 仓库的 `web/`）**不动**，所以它是我们唯一的产品契约。这里把它变成可校验的文件。
+
+| 文件 | 是什么 | 谁生成 |
+|---|---|---|
+| `api-contract.json` | web 实际调用的每一条后端接口（方法 + 路径 + 调用点） | `scripts/sync-contract.mjs`，输入是 dsalpha 的调用点提取 |
+| `implemented-routes.json` | 后端已实现的路由 | `cargo run -p roostbot-server -- --dump-routes` |
+| `coverage-budget.json` | 允许的最大缺口数（棘轮：只降不升） | 人工，随实现进度更新 |
+
+## 为什么这样设计
+
+- **路由只有一份真相**：`crates/roostbot-api/src/contract.rs` 的 `ROUTES` 表既构建 axum Router，
+  也通过 `--dump-routes` 导出，所以"实现了什么"和"CI 校验的清单"不可能漂移。
+- **路径参数归一化**：`{thread_id}` 与 `{id}` 都折叠成 `{}` 再比对，避免因为改名误报。
+- **外部路径单独归类**：`/sb/`（Supabase）、`/console-api/`（Roost Console）、`/relay/`、
+  以及少数与后端共前缀但由平台提供的 `/api/auth/*`，都放进 `api-contract.json` 的 `external`，
+  不计入缺口 —— 否则它们会永远挂在"未实现"里。
+
+## 日常怎么用
+
+```bash
+just contract        # 重新导出已实现路由 + 跑校验
+just contract-check  # 只跑校验
+```
+
+输出会给出：覆盖率、缺口总数、按前缀分组的缺口、以及前 10 条缺口及其在 web 源码里的调用点。
+**实现一批接口后，把 `coverage-budget.json` 的 `max_missing` 调小**，同一个 PR 里完成。
+
+## 什么时候需要重新生成 `api-contract.json`
+
+dsalpha 的 `web/` 有改动时：
+
+1. 在 dsalpha 仓库重新提取调用点（见 `dsalpha-rust-rewrite/tools/` 与 `data/client_calls.json`）；
+2. `node scripts/sync-contract.mjs <client_calls.json> contract/api-contract.json`；
+3. 看 diff：新增的接口就是后端要补的，删除的是可以不管的。
+
+## 局限
+
+- 清单来自**静态提取**，动态拼接的 URL（WebSocket、iframe、`path:path` 静态资源）可能不在里面；
+  这些在实现时以 dsalpha 的路由表为准（`dsalpha-rust-rewrite/01-接口总表.md`）。
+- `method` 有时靠上下文推断，个别条目可能不准；发现不对就改提取器，不要手改 JSON。

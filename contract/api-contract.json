@@ -1,0 +1,2814 @@
+{
+  "$comment": "前端契约清单：web/ 实际调用的后端接口。由 scripts/sync-contract.mjs 生成，不要手改。",
+  "source": "dsalpha web/src（静态调用点提取）",
+  "counts": {
+    "routes": 342,
+    "sites": 358,
+    "external": 7
+  },
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/auth/models",
+      "transport": "rest",
+      "sites": [
+        "web/src/hooks/usePlatformModels.ts:27"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/artifacts/{artifact_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:52"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/artifacts/{artifact_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:57"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/artifacts/{artifact_id}/binding",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:76"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/artifacts/{artifact_id}/binding",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:71"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/artifacts/{artifact_id}/comments",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:145"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/comments",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:154"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:183"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:178"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/messages",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:164"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/read",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:195"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/comments/read",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:201"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/artifacts/{artifact_id}/destinations",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:88"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/grant",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:133"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/left-out",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:63"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/publish",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:115"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/status",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:103"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/artifacts/{artifact_id}/unshare",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:121"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/artifacts/{artifact_id}/versions",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:127"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/artifacts/threads/{thread_id}/queued-comments",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:208"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/sync",
+      "transport": "rest",
+      "sites": [
+        "web/src/contexts/AuthContext.tsx:132"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/automations",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:27"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:30"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/automations/{automation_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:36"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/automations/{automation_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:33"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/automations/{automation_id}/executions",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:48"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations/{automation_id}/executions/{execution_id}/dismiss",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:62"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations/{automation_id}/executions/{execution_id}/skip",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:57"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations/{automation_id}/pause",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:39"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations/{automation_id}/resume",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:42"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/automations/{automation_id}/trigger",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:45"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/automations/delivery-default",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:80"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/automations/delivery-options",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:67"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/automations/executions",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Automations/utils/api.ts:53"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/billing/roost",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/roostBilling.ts:16"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/bots.ts:104"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/bots",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/bots.ts:116"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/bots/{bot_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/bots.ts:126"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots/{bot_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/bots.ts:111"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/bots/{bot_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/bots.ts:121"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots/messages",
+      "transport": "sse",
+      "sites": [
+        "web/src/api/bots.ts:157"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/bots/messages/stream",
+      "transport": "sse",
+      "sites": [
+        "web/src/api/bots.ts:192"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/calendar/earnings",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:504"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/claude-code/computers",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:99"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/claude-code/computers/{computer_id}/sign-in",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:117"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/claude-code/computers/{computer_id}/sign-in/code",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:122"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/claude-code/computers/{computer_id}/token",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:127"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/claude-code/computers/{computer_id}/token",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:112"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/claude-code/custody",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:204"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/claude-code/custody",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:217"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/claude-code/setup",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:161"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/claude-code/sign-in",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:232"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/claude-code/sign-in/code",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:239"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/claude-code/status",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:170"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/claude-code/token",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:244"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/claude-code/token",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:225"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:42"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:65"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/computers/{computer_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:223"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/computers/{computer_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:150"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/always-on",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:251"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/browser-quality",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:269"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/desktop/screenshot",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Computers/desktopApi.ts:42"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/desktop/session",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Computers/desktopApi.ts:31"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/computers/{computer_id}/desktop/session/{session_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Computers/desktopApi.ts:38"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers/{computer_id}/desktop/sessions",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Computers/desktopApi.ts:25"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/desktop/takeover",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Computers/desktopApi.ts:31"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers/{computer_id}/events",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:322"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/files-backup",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:284"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/make-primary",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:241"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/reconnect",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:130"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/reinstall",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:112"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/spec",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:181"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers/{computer_id}/ssh",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Computers/desktopApi.ts:47"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/start",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:93"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/{computer_id}/stop",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:141"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers/{computer_id}/storage",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:298"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers/providers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:51"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers/ssh/key",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:327"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/ssh/pairings",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:354"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/computers/ssh/pairings/{token}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:364"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/ssh/pairings/{token}/connect",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:378"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/computers/ssh/probe",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/computers.ts:341"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/connected-apps",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Apps/api.ts:36"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/connected-apps/{slug}/connect",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Apps/api.ts:57"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/connected-apps/accounts/{account_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Apps/api.ts:65"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/connected-apps/key",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Apps/api.ts:48"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/connected-apps/key",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Apps/api.ts:41"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/content-desk/ops",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ContentDesk/ContentDesk.tsx:69"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/content-desk/state",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ContentDesk/ContentDesk.tsx:59"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/dm/contacts",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:83"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/dm/contacts/{peer_bot_id}/block",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:158"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/dm/contacts/{peer_bot_id}/send",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:125"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/dm/invites",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:108"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/dm/invites",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:99"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/dm/invites/{invite_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:115"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/dm/requests",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:90"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/dm/requests/{peer_bot_id}/accept",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:136"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/dm/requests/{peer_bot_id}/decline",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:147"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/dm/sent",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/guestDm.ts:76"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/features",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/features.ts:15"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/features/{key}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/features.ts:20"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/insights/{market_insight_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:484"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/insights/generate",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:489"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:474"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/keys/test",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:281"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/knowledge/notes",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx:62"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/knowledge/notes/{path:path}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx:109"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/knowledge/search",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx:94"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/knowledge/summary",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx:61"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/bars/{instrument}",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/bars/barsClient.ts:68"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/daily/indexes/{symbol}",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/bars/legacyBars.ts:76"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/daily/stocks/{symbol}",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/bars/legacyBars.ts:76"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/intraday/indexes/{symbol}",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/bars/legacyBars.ts:77",
+        "web/src/pages/Dashboard/utils/api.ts:118"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/intraday/stocks/{symbol}",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/bars/legacyBars.ts:77"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/market-status",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/marketUtils.ts:225"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/search/stocks",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/marketUtils.ts:208"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/snapshots/indexes",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/quotes/snapshotApi.ts:28",
+        "web/src/pages/MarketView/utils/api.ts:42"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/snapshots/stocks",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/quotes/snapshotApi.ts:47"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/snapshots/stocks/{symbol}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/MarketView/utils/api.ts:43"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/stocks/{symbol}/analyst-data",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/MarketView/utils/api.ts:189"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market-data/stocks/{symbol}/overview",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/MarketView/utils/api.ts:168"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/market-data/stocks/names",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:383"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market/bots",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Store/api.ts:123"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market/bots/{slug}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Store/api.ts:131"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/market/bots/{slug}/install",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Store/api.ts:146"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/market/me/installs",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Store/api.ts:153"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/marketplace",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/marketplace.ts:82"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/brokerages",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/brokerages.ts:68"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/mcp/brokerages/{name}/enabled",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/brokerages.ts:78"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/brokerages/{name}/icon",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/brandArt.ts:130"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/builtin-servers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:24"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/mcp/builtin-servers/{name}/enabled",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:32"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/builtin-servers/{name}/tools",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:688"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/oauth/callback",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpOauth.ts:17"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/oauth/start-pending",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpOauth.ts:392"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/oauth/start-pending/upload",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpOauth.ts:387"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/servers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:641"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:699"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/mcp/servers/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:712"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/mcp/servers/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:707"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/mcp/servers/{name}/binding",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:737"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/mcp/servers/{name}/enabled",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:719"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/mcp/servers/{name}/new-workspaces",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:726"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/mcp/servers/{name}/oauth",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpOauth.ts:401"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/{name}/oauth/refresh-schemas",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpOauth.ts:418"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/{name}/oauth/start",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcpOauth.ts:250"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/servers/{name}/tools",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:664"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/import",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:749"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/servers/probe",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:606"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/vault/blueprints",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/userVault.ts:46"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/vault/secrets",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/userVault.ts:22"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/mcp/vault/secrets",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/userVault.ts:56"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/mcp/vault/secrets/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/userVault.ts:76"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/mcp/vault/secrets/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/userVault.ts:64"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/mcp/vault/secrets/{name}/reveal",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/userVault.ts:70"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/memo/user",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memos.ts:111"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memo/user",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memos.ts:60"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memo/user/download",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memos.ts:135"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memo/user/read",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memos.ts:65"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/memo/user/regenerate",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memos.ts:118"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/memo/user/upload",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memos.ts:88"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/memo/user/write",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memos.ts:103"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memory/user",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memory.ts:28"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memory/user/read",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memory.ts:33"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memory/workspaces/{workspace_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memory.ts:42"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/memory/workspaces/{workspace_id}/read",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/memory.ts:53"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/models",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:28",
+        "web/src/pages/ChatAgent/utils/api/metadata.ts:14"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/news",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:448"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/news/{article_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:464"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/oauth/{key}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/oauth.ts:108"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/oauth/{key}/device/initiate",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/oauth.ts:112"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/oauth/{key}/device/poll",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/oauth.ts:124"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/oauth/{key}/status",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/oauth.ts:103"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/oauth/claude/callback",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/oauth.ts:152"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/oauth/claude/initiate",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/oauth.ts:143"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/orders",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/orders.ts:205"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/orders/{attempt_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/orders.ts:213"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/page-plugins",
+      "transport": "rest",
+      "sites": [
+        "web/src/plugins/api.ts:13"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/page-plugins/{plugin_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/plugins/api.ts:19"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/plugins",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:186"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/plugins",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:210"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/plugins/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:299"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/plugins/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:192"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/plugins/{name}/enabled",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:276"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/plugins/{name}/export",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:310"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/plugins/{name}/sse-upgrades",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:288"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/plugins/{name}/update",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:251"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/plugins/{name}/update/upload",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:267"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/plugins/upload",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/plugins.ts:229"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/providers/{provider}/available-models",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:349"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/providers/{provider}/models",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:358"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/providers/custom/models",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:389"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/public/shared/{share_token}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/SharedChat/api.ts:130"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/public/shared/{share_token}/files",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/SharedChat/api.ts:256"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/public/shared/{share_token}/files/download",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/SharedChat/api.ts:302"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/public/shared/{share_token}/files/read",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/SharedChat/api.ts:292"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/public/shared/{share_token}/files/resolve",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/SharedChat/api.ts:272"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/public/shared/{share_token}/files/serve/{path:path}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/SharedChat/api.ts:168"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/public/shared/{share_token}/replay",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/SharedChat/api.ts:208"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/research/quarter/{symbol}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Research/quarterData.ts:49"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/rooms",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/rooms.ts:155"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/rooms",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/rooms.ts:167"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/rooms/{room_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/rooms.ts:162"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/rooms/{room_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/rooms.ts:174"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/rooms/{room_id}/log",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/rooms.ts:215"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/rooms/{room_id}/members",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/rooms.ts:183"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/rooms/{room_id}/members/{bot_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/rooms.ts:194"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/rooms/{room_id}/messages",
+      "transport": "sse",
+      "sites": [
+        "web/src/api/rooms.ts:202"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/rooms/{room_id}/stream",
+      "transport": "sse",
+      "sites": [
+        "web/src/api/rooms.ts:262"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sec-proxy/document",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/components/charts/SecFilingViewer.tsx:13"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/share-links/{code}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/shareLinks.ts:23"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/skills",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:58"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/skills",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:100"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/skills/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:131"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/skills/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:111",
+        "web/src/pages/ChatAgent/utils/api/skills.ts:124"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/skills/{name}/content",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:158"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/skills/{name}/move",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:87"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/skills/limits",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:75"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/subagents",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/subagents.ts:191"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/subagents/{name:path}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/subagents.ts:209"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/subagents/{name:path}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/subagents.ts:197"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:157",
+        "web/src/pages/ChatAgent/utils/api/threads.ts:167"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:68"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/threads/{thread_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:180",
+        "web/src/pages/MarketView/utils/api.ts:212"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:79"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/threads/{thread_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:209"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/cancel",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:242"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/commands",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:125"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/commands/{command_id}/stop",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:133"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/threads/{thread_id}/feedback",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/feedback.ts:25"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/feedback",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/feedback.ts:32"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/feedback",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/feedback.ts:14"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/market-watch",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:96"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/messages",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:172",
+        "web/src/pages/ChatAgent/utils/api/messages.ts:875"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/messages/stream",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:665"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/offload",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:294"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/retry",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:211"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/seen",
+      "transport": "rest",
+      "sites": [
+        "web/src/lib/threadLifecycle/seen.ts:44"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/share",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:262"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/share",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:276"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/status",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:356",
+        "web/src/pages/ChatAgent/utils/api/messages.ts:374"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/stream",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:710"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/summarize",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:288"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/cancel",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:826"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/history",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:815"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/messages",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:767"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/status",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:797"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/turns",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:681"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/wakeups",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:104"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/{thread_id}/wakeups/cancel",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/threads.ts:117"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/{thread_id}/watch",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:530"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/threads/dispatches/liveness",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:455"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/threads/messages",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:171"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/users",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:256"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:261"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/users/me",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:277"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me/api-keys",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:248"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/users/me/api-keys",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:253"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/users/me/api-keys/{provider}",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/model.ts:258"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/users/me/avatar",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:313"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me/portfolio",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/portfolio.ts:29"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/users/me/portfolio",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/portfolio.ts:35"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/users/me/portfolio/{holding_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/portfolio.ts:58"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/users/me/portfolio/{holding_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/portfolio.ts:51"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/users/me/preferences",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:305"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me/preferences",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:267"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/users/me/preferences",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Dashboard/utils/api.ts:294"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me/thread-events",
+      "transport": "sse",
+      "sites": [
+        "web/src/lib/threadLifecycle/feedClient.ts:49"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me/trading-permission",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/tradingPermission.ts:9"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/users/me/trading-permission",
+      "transport": "rest",
+      "sites": [
+        "web/src/api/tradingPermission.ts:14"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me/watchlists",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlist.ts:21"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/users/me/watchlists",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlist.ts:26"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/users/me/watchlists/{watchlist_id}",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlist.ts:39"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/users/me/watchlists/{watchlist_id}",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlist.ts:32"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/me/watchlists/{watchlist_id}/items",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlistItems.ts:28"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/users/me/watchlists/{watchlist_id}/items",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlistItems.ts:37"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlistItems.ts:65"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/Dashboard/utils/watchlistItems.ts:56"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/wechat/qr-status",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Settings/panels/WeChatTab.tsx:85"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/wechat/qrcode",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Settings/panels/WeChatTab.tsx:76"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/wechat/recent",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Settings/panels/WeChatTab.tsx:55"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/wechat/status",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Settings/panels/WeChatTab.tsx:43"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/wechat/unbind",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/Settings/panels/WeChatTab.tsx:130"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:29"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:43"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/workspaces/{workspace_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:55"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:61"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workspaces/{workspace_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:76",
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:91"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/artifacts",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:40"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/artifacts",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/artifacts.ts:46"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/chart-annotations",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/MarketView/hooks/useChartAnnotationSync.ts:48"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/duplicate",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:103"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/events",
+      "transport": "sse",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:245"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/file-grant",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/shareLinks.ts:44"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/workspaces/{workspace_id}/files",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:297"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/files",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/messages.ts:841"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/files/backup",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:258"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/files/backup-status",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:264"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/files/download",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:51",
+        "web/src/pages/ChatAgent/utils/api/files.ts:68",
+        "web/src/pages/ChatAgent/utils/api/files.ts:129",
+        "web/src/pages/ChatAgent/utils/api/files.ts:251",
+        "web/src/pages/Rooms/components/RoomPanel.tsx:320"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/files/download-url",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:228"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/files/read",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:34",
+        "web/src/pages/ChatAgent/utils/api/files.ts:290"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/files/resolve",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:21"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/files/restore-choice",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:182"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/files/upload",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:317"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/files/uploads",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:372"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:403"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:396"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:388"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:380"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workspaces/{workspace_id}/files/write",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/files.ts:276"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/mcp/servers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:392"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/mcp/servers",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:415"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:429"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/discover",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:452"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/enabled",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:441"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/import",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/mcp.ts:629"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/move",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:138"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/move",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:128"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/move/cancel",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:151"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/refresh",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:19"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-control",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:93"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-navigate",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:121"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-view",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:65"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/sandbox/packages",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:14"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/sandbox/preview-health",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:157"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/sandbox/preview-url",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:24"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/sandbox/stats",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/sandbox.ts:9"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/{workspace_id}/share-links",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/shareLinks.ts:39"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/share-links",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/shareLinks.ts:17"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/{workspace_id}/share-links/{code}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/shareLinks.ts:34"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/skills",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:172"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/workspaces/{workspace_id}/skills/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:211"
+      ]
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/workspaces/{workspace_id}/skills/{name}",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/skills.ts:187",
+        "web/src/pages/ChatAgent/utils/api/skills.ts:200"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/start",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/components/SandboxSettingsPanel.tsx:105",
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:216"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/{workspace_id}/stop",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/components/SandboxSettingsPanel.tsx:105"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/home",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:70"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workspaces/quota",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:194"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workspaces/reorder",
+      "transport": "rest",
+      "sites": [
+        "web/src/pages/ChatAgent/utils/api/workspaces.ts:82"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/ws/v1/computers/{computer_id}/desktop",
+      "transport": "websocket",
+      "sites": [
+        "web/src/pages/Computers/useDesktopSession.ts:123"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/ws/v1/market-data/aggregates/{market}",
+      "transport": "websocket",
+      "sites": [
+        "web/src/pages/MarketView/utils/api.ts:29"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/ws/v1/market-data/status",
+      "transport": "websocket",
+      "sites": [
+        "web/src/pages/MarketView/hooks/useMarketDataWS.ts:250"
+      ]
+    }
+  ],
+  "external": [
+    {
+      "path": "/api/auth/connected-apps/revoke-all",
+      "service": "平台侧（撤销全部连接）",
+      "sites": [
+        "web/src/api/connectedApps.ts:16"
+      ]
+    },
+    {
+      "path": "/api/auth/invitations/redeem",
+      "service": "平台侧（邀请码兑换）",
+      "sites": [
+        "web/src/api/invitations.ts:5"
+      ]
+    },
+    {
+      "path": "/console-api/v1/billing/orders",
+      "service": "Roost Console（计费与套餐）",
+      "sites": [
+        "web/src/pages/Settings/panels/PlanPanel.tsx:160"
+      ]
+    },
+    {
+      "path": "/console-api/v1/billing/orders/{order_id}",
+      "service": "Roost Console（计费与套餐）",
+      "sites": [
+        "web/src/pages/Settings/panels/PlanPanel.tsx:134"
+      ]
+    },
+    {
+      "path": "/sb/auth/v1/logout",
+      "service": "Supabase（前端直连，经 nginx 代理）",
+      "sites": [
+        "web/src/lib/supabase.ts:1"
+      ]
+    },
+    {
+      "path": "/sb/auth/v1/token",
+      "service": "Supabase（前端直连，经 nginx 代理）",
+      "sites": [
+        "web/src/lib/supabase.ts:1"
+      ]
+    },
+    {
+      "path": "/sb/auth/v1/user",
+      "service": "Supabase（前端直连，经 nginx 代理）",
+      "sites": [
+        "web/src/lib/supabase.ts:1"
+      ]
+    }
+  ]
+}

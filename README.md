@@ -53,6 +53,23 @@ just worker        # 另开一个终端跑后台任务
 - **`unsafe` 禁止**（workspace lint），`unused_must_use` 为 deny。
 - 构建**不需要数据库**：不用 `sqlx::query!` 宏，全部走显式 SQL + `FromRow`。
 
+## 前端契约
+
+前端在 dsalpha 仓库、不随本项目改动，所以它的调用点是我们的产品契约：
+
+```bash
+just contract      # 导出已实现路由 + 校验缺口（没装 just 就用下面两行）
+# cargo run -q -p roostbot-server -- --dump-routes > contract/implemented-routes.json
+# NODE_NO_WARNINGS=1 node scripts/check-contract.mjs
+```
+
+- `contract/api-contract.json` — web 调用的 342 条接口（358 个调用点）
+- `contract/implemented-routes.json` — 后端已实现的路由（由 `--dump-routes` 导出）
+- `contract/coverage-budget.json` — 缺口棘轮，只降不升
+
+路由表在 `crates/roostbot-api/src/contract.rs`，**既是 Router 的构建源，也是导出源**，
+所以不会出现"实现了但没登记"或"登记了但没实现"。详见 `contract/README.md` 与 ADR 0005。
+
 ## 目录
 
 ```

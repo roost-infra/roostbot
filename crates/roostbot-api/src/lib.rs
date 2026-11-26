@@ -4,6 +4,7 @@
 //! 新建类接口在响应头回 `Content-Location`。这些都在 `error.rs` 与 `routes/` 里。
 
 pub mod auth;
+pub mod contract;
 pub mod error;
 pub mod router;
 pub mod routes;

@@ -1,0 +1,4 @@
+{
+  "$comment": "棘轮：缺口数只能调小。实现一批接口后把 max_missing 改成当前值，写进同一个 PR。",
+  "max_missing": 341
+}
