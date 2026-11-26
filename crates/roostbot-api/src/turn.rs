@@ -1,8 +1,26 @@
 //! 起一个回合：**HTTP 与 worker 共用**的唯一入口。
 //!
 //! `POST /threads/{id}/messages` 与自动化的 `automation_fire` 都走
-//! [`start_turn`]：模型校验、工作区归属、并发准入、历史投影、落库与后台引擎
-//! 只有一套实现。否则两处各写一份，迟早出现"接口能发、定时任务不能发"的漂移。
+//! [`start_turn`]：**身份解析**（批次 6b）、模型校验、工作区归属、并发准入、
+//! 历史投影、落库与后台引擎只有一套实现。否则两处各写一份，迟早出现
+//! "接口能发、定时任务不能发"的漂移。
+//!
+//! ## 这一轮以谁的身份跑
+//!
+//! 每回合先问 [`crate::bot_resolver::resolve_turn_bot`]：线程带的 bot → 地方的默认
+//! analyst → Home 的 CoS（懒创建）→ 没有（legacy，照旧跑）。答案决定模型、工具面、
+//! 审批档与记忆范围；`paused` 的 bot 在这一步就 409，不写任何东西。
+//!
+//! ## 模型优先级（与 dsalpha 对齐）
+//!
+//! `bot.model` > **线程设置** > 请求里的 `model` > 目录默认。
+//!
+//! - bot 带模型时：它**就是**这一轮的模型。线程设置与请求里的 model 都被盖过
+//!   （记一条 debug 日志），因为"以谁的身份跑"本来就包含模型；
+//! - bot 不带模型时：与批次 6 之前完全一样——首轮把请求（或默认）写进线程设置；
+//! - **线程级 model 仍然不可改**（[`ApiError::ModelImmutable`]）：换模型 = 新线程，
+//!   上下文语义不同。bot 的 model 不属于这条约束：`PATCH /bots/{id}` 改了它，
+//!   **下一回合就生效**，因为身份不写回线程设置（见 [`crate::bot_resolver::choose_model`]）。
 //!
 //! 边界：本函数只负责**接受**回合（202 / job 成功），引擎在后台跑；
 //! 调用方拿到的 `run_id` 可以用来查状态或订阅 SSE。
@@ -10,16 +28,20 @@
 use std::sync::Arc;
 
 use roostbot_agent::model::Model;
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
 
 use crate::auth::{Principal, plan_tier};
+use crate::bot_resolver;
 use crate::catalog::CatalogError;
 use crate::error::ApiError;
 use crate::state::AppState;
 
 /// 起回合的输入。`model` 只在**首次**发消息时生效；线程选定后不可更改。
+///
+/// 例外：这一轮命中的 bot **带了模型**（批次 6b）时，请求里的 `model` 会被身份盖过
+/// （见模块文档的模型优先级）。
 #[derive(Debug, Clone)]
 pub struct StartTurn {
     pub thread_id: ThreadId,
@@ -63,7 +85,8 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         .as_ref()
         .and_then(|thread| thread.settings.model.clone());
 
-    // 模型一旦选定就不可改：换模型 = 新线程（上下文语义不同）。
+    // 线程级模型一旦选定就不可改：换模型 = 新线程（上下文语义不同）。
+    // bot 的 model 不在这一层：它是身份参数，见模块文档的优先级表。
     if let (Some(current), Some(requested)) = (&current, &requested)
         && current != requested
     {
@@ -74,10 +97,35 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         });
     }
 
-    // 校验顺序与契约 §4 一致：存在 → visible → tier → provider key。
-    let selected = requested
-        .or(current.clone())
-        .unwrap_or_else(|| state.catalog.default_key().to_owned());
+    // 这一轮**在哪个地方**跑：已存在的线程以自己的工作区为准（房间 / DM 线程挂在
+    // home），新线程落在用户的 home。先定地方，再问身份——"地方的默认 bot"要它。
+    let home = state
+        .stores
+        .workspace
+        .ensure_home(home_workspace(state, &user_id))
+        .await?;
+    let workspace = match stored_thread.as_ref().map(|thread| thread.workspace_id) {
+        Some(workspace_id) if workspace_id != home.id && !workspace_id.as_uuid().is_nil() => state
+            .stores
+            .workspace
+            .get(workspace_id)
+            .await?
+            .unwrap_or_else(|| home.clone()),
+        _ => home.clone(),
+    };
+
+    // 这一轮以谁的身份跑（批次 6b）。`paused` 的 bot 在这里就 409，
+    // 且发生在盖章 / 建线程之前：被拒的发送不留任何写入。
+    let bot = bot_resolver::resolve_turn_bot(state, &user_id, thread_id, Some(&workspace)).await?;
+
+    // 模型优先级：bot.model > 线程设置 > 请求 > 目录默认（见模块文档）。
+    let choice = bot_resolver::choose_model(
+        bot.as_ref(),
+        current.as_deref(),
+        requested.as_deref(),
+        state.catalog.default_key(),
+    );
+    let selected = choice.selected.clone();
     let principal = Principal {
         user_id: user_id.clone(),
     };
@@ -96,26 +144,30 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         }
     })?;
 
-    // 线程挂在用户的 home 工作区下：线程级设置（模型）与工作区级资源
-    // （文件、MCP）从此有共同的归属。
-    let home = state
-        .stores
-        .workspace
-        .ensure_home(home_workspace(state, &user_id))
-        .await?;
-
     // 校验通过后才建线程，并把选中的模型写进线程设置（两种存储都落库）。
+    //
+    // 身份在**建线程时**就写上（新线程因此第一次发送后就有 `bot_id`）；
+    // 已存在的线程在 resolver 里已经"盖一次"，`create` 也不会覆盖它
+    // （内存实现保住已有 bot_id，PG 侧是 `coalesce`）。
+    let thread_model = if choice.from_bot {
+        // 模型来自 bot 身份：**不**写进线程设置，否则 `PATCH /bots` 改的模型会被
+        // 线程里的旧值挡住（那就不再是"下一回合生效"）。
+        None
+    } else {
+        Some(selected.clone())
+    };
     state
         .stores
         .thread
         .create(
             Thread {
                 id: thread_id,
-                workspace_id: home.id,
+                workspace_id: workspace.id,
                 title: None,
                 parent_thread_id: None,
+                bot_id: bot.as_ref().map(|bot| BotId::from_uuid(bot.id)),
                 settings: ThreadSettings {
-                    model: Some(selected.clone()),
+                    model: thread_model.clone(),
                 },
                 updated_at: String::new(),
             },
@@ -131,14 +183,15 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         Err(err) => return Err(err.into()),
     }
     // 赢下并发准入后才落模型：输掉 409 的请求不该改线程的设置。
-    if current.as_deref() != Some(selected.as_str()) {
+    // 只有"线程自己的模型"才落库：bot 带的模型属于身份，见上面的 thread_model。
+    if thread_model.is_some() && current.as_deref() != Some(selected.as_str()) {
         state
             .stores
             .thread
             .set_settings(
                 thread_id,
                 ThreadSettings {
-                    model: Some(selected.clone()),
+                    model: thread_model.clone(),
                 },
             )
             .await?;
@@ -189,13 +242,24 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         return Err(err);
     }
 
-    spawn_run(state, thread_id, run_id, turn_id, history, prompt, model);
+    spawn_run(
+        state,
+        RunStart {
+            thread_id,
+            run_id,
+            turn_id,
+            history,
+            prompt,
+            model,
+            bot,
+        },
+    );
     Ok(StartedTurn { run_id, turn_id })
 }
 
 // 起跑的共享助手在 `crate::conversation`：房间（rooms）与私信（dm）也走同一条路径，
 // 避免两套"落库 + 起跑"实现漂移。
-use crate::conversation::{home_workspace, load_history, persist_turn_start, spawn_run};
+use crate::conversation::{RunStart, home_workspace, load_history, persist_turn_start, spawn_run};
 
 /// 目录错误 → 契约 §4 的 400 `model_unavailable`。
 fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {

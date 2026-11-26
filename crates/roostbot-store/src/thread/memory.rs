@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::{Item, Thread, Turn};
+use uuid::Uuid;
 
 use super::{ThreadEvent, ThreadStore};
 use crate::{StoreError, StoredThread};
@@ -33,12 +34,27 @@ struct MemoryThread {
     next_seq: u64,
     /// 在跑的 run（同一线程只允许一个）。
     running: Option<RunId>,
+    /// `stamp_bot` 真正写到的次数（测试用：`Once` 的第二次不该再写）。
+    stamps: usize,
 }
 
 impl MemoryThreadStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 测试用：这条线程被盖过几次身份（对应 SQL 的 `rows_affected` 累计）。
+    ///
+    /// 只对内存实现有意义——它让"legacy 线程只被盖一次"可以断言成计数，
+    /// 而不是间接观察 `bot_id` 有没有变（变了也可能被覆盖成同一个值）。
+    #[must_use]
+    pub fn stamp_writes(&self, thread_id: ThreadId) -> usize {
+        self.threads
+            .lock()
+            .expect("线程存储锁未被毒化")
+            .get(&thread_id)
+            .map_or(0, |entry| entry.stamps)
     }
 }
 
@@ -56,7 +72,14 @@ impl ThreadStore for MemoryThreadStore {
             Some(existing) if thread.title.is_none() => {
                 existing.parent_thread_id = thread.parent_thread_id;
             }
-            _ => entry.thread = Some(thread),
+            _ => {
+                // 整体替换时保住已有身份：对应 PG 的 `bot_id = coalesce(...)`。
+                let mut incoming = thread;
+                if incoming.bot_id.is_none() {
+                    incoming.bot_id = entry.thread.as_ref().and_then(|existing| existing.bot_id);
+                }
+                entry.thread = Some(incoming);
+            }
         }
         Ok(())
     }
@@ -185,6 +208,36 @@ impl ThreadStore for MemoryThreadStore {
             .get(&thread_id)
             .and_then(|entry| entry.owner.clone()))
     }
+
+    async fn stamp_bot(
+        &self,
+        thread_id: ThreadId,
+        bot_id: Uuid,
+        force: bool,
+    ) -> Result<bool, StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let Some(entry) = threads.get_mut(&thread_id) else {
+            return Ok(false);
+        };
+        let mut thread = entry.thread.take().unwrap_or_else(|| Thread {
+            id: thread_id,
+            workspace_id: roostbot_core::WorkspaceId::default(),
+            title: None,
+            parent_thread_id: None,
+            bot_id: None,
+            settings: roostbot_protocol::item::ThreadSettings::default(),
+            updated_at: String::new(),
+        });
+        // 与 SQL 的 `where bot_id is null` 一一对应：已经带身份的线程不再写。
+        if thread.bot_id.is_some() && !force {
+            entry.thread = Some(thread);
+            return Ok(false);
+        }
+        thread.bot_id = Some(roostbot_core::BotId::from_uuid(bot_id));
+        entry.thread = Some(thread);
+        entry.stamps += 1;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +253,7 @@ mod seq_tests {
             workspace_id: WorkspaceId::now(),
             title: None,
             parent_thread_id: None,
+            bot_id: None,
             settings: ThreadSettings::default(),
             updated_at: "2026-11-26T00:00:00Z".to_owned(),
         }

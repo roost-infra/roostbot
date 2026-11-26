@@ -167,6 +167,7 @@ impl Harness {
                     workspace_id: self.workspace,
                     title: Some(title.to_owned()),
                     parent_thread_id: parent,
+                    bot_id: None,
                     settings: ThreadSettings {
                         model: Some("echo".to_owned()),
                     },

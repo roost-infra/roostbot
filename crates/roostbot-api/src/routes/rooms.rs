@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::auth::{Principal, plan_tier};
 use crate::catalog::CatalogError;
-use crate::conversation::{home_workspace, load_history, persist_turn_start, spawn_run};
+use crate::conversation::{RunStart, home_workspace, load_history, persist_turn_start, spawn_run};
 use crate::error::ApiError;
 use crate::error::bot::BotError;
 use crate::routes::{Module, Route, route};
@@ -398,6 +398,8 @@ pub async fn create_room(
                 workspace_id: home.id,
                 title: Some(name.clone()),
                 parent_thread_id: None,
+                // 房间线程不属于某一个 bot：发送者是每轮的成员，见 room_rounds。
+                bot_id: None,
                 settings: ThreadSettings::default(),
                 updated_at: String::new(),
             },
@@ -706,17 +708,24 @@ pub async fn post_message(
         return Err(err.into());
     }
 
-    match model {
-        Some(model) => spawn_run(
+    // 后面还要用 responder 判断这一轮是否有人回答（回显 round_status）。
+    let has_responder = responder.is_some();
+    match (model, responder) {
+        (Some(model), responder) => spawn_run(
             &state,
-            thread_id,
-            run_id,
-            turn_id,
-            history,
-            content.to_owned(),
-            model,
+            RunStart {
+                thread_id,
+                run_id,
+                turn_id,
+                history,
+                prompt: content.to_owned(),
+                model,
+                // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围
+                // 与私聊线程走同一套装配。
+                bot: responder,
+            },
         ),
-        None => {
+        (None, _) => {
             // 没有成员可以回答：把这一轮直接收尾，房间不会一直被锁住。
             release_run(&state, thread_id, run_id, turn_id).await;
         }
@@ -743,7 +752,7 @@ pub async fn post_message(
         Json(json!({
             "message_seq": message_seq,
             "round_id": turn_id,
-            "round_status": if responder.is_some() { "running" } else { "logged" },
+            "round_status": if has_responder { "running" } else { "logged" },
             "run_id": run_id,
             "thread_id": thread_id,
         })),

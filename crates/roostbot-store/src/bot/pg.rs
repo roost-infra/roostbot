@@ -13,8 +13,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    Bot, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite, DmInviteStatus, DmMessage,
-    DmThread, NewBot, Room, RoomRound,
+    ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite,
+    DmInviteStatus, DmMessage, DmThread, NewBot, Room, RoomRound, json_list, string_list,
 };
 
 #[derive(Debug, Clone)]
@@ -50,13 +50,91 @@ fn bot_from_row(row: BotRow) -> Bot {
     Bot {
         id: row.id,
         user_id: row.user_id,
+        workspace_id: row.workspace_id,
         name: row.name,
         role: row.role,
         runtime: row.runtime,
+        persona: row.persona,
+        avatar: row.avatar,
+        provider: row.provider,
         model: row.model,
+        skills: string_list(&row.skills),
+        tools_allow: string_list(&row.tools_allow),
+        tools_deny: string_list(&row.tools_deny),
+        approval: approval_mode(&row.approval),
+        memory_scopes: string_list(&row.memory_scopes),
+        status: bot_status(&row.status),
+        primary_thread_id: row.primary_thread_id,
+        created_by: row.created_by,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
+}
+
+/// 领域类型 → 数据库行（`create` / `update` / `ensure_chief_of_staff` 共用）。
+fn bot_to_row(bot: Bot) -> BotRow {
+    BotRow {
+        id: bot.id,
+        user_id: bot.user_id,
+        workspace_id: bot.workspace_id,
+        name: bot.name,
+        role: bot.role,
+        runtime: bot.runtime,
+        persona: bot.persona,
+        avatar: bot.avatar,
+        provider: bot.provider,
+        model: bot.model,
+        skills: json_list(&bot.skills),
+        tools_allow: json_list(&bot.tools_allow),
+        tools_deny: json_list(&bot.tools_deny),
+        approval: bot.approval.as_str().to_owned(),
+        memory_scopes: json_list(&bot.memory_scopes),
+        status: bot.status.as_str().to_owned(),
+        primary_thread_id: bot.primary_thread_id,
+        created_by: bot.created_by,
+        created_at: bot.created_at,
+        updated_at: bot.updated_at,
+    }
+}
+
+fn new_bot_row(bot: NewBot) -> BotRow {
+    BotRow {
+        id: bot.id,
+        user_id: bot.user_id,
+        workspace_id: bot.workspace_id,
+        name: bot.name,
+        role: bot.role,
+        runtime: bot.runtime,
+        persona: bot.persona,
+        avatar: bot.avatar,
+        provider: bot.provider,
+        model: bot.model,
+        skills: json_list(&bot.skills),
+        tools_allow: json_list(&bot.tools_allow),
+        tools_deny: json_list(&bot.tools_deny),
+        approval: bot.approval.as_str().to_owned(),
+        memory_scopes: json_list(&bot.memory_scopes),
+        status: bot.status.as_str().to_owned(),
+        primary_thread_id: bot.primary_thread_id,
+        created_by: bot.created_by,
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+/// 数据库里的审批档。取值非法是**数据坏了**，不是请求问题：翻成 `Unavailable`。
+fn approval_mode(raw: &str) -> ApprovalMode {
+    ApprovalMode::parse(raw).unwrap_or_else(|| {
+        tracing::warn!(value = raw, "数据库里的审批档非法，按最保守的 ask 处理");
+        ApprovalMode::Ask
+    })
+}
+
+fn bot_status(raw: &str) -> BotStatus {
+    BotStatus::parse(raw).unwrap_or_else(|| {
+        tracing::warn!(value = raw, "数据库里的 bot 状态非法，按 active 处理");
+        BotStatus::Active
+    })
 }
 
 fn room_from_row(row: RoomRow) -> Room {
@@ -136,21 +214,9 @@ fn message_from_row(row: DmMessageRow) -> DmMessage {
 #[async_trait]
 impl BotStore for PgBotStore {
     async fn create_bot(&self, bot: NewBot) -> Result<Bot, BotStoreError> {
-        let row = BotRepo::create(
-            &self.pool,
-            &BotRow {
-                id: bot.id,
-                user_id: bot.user_id,
-                name: bot.name,
-                role: bot.role,
-                runtime: bot.runtime,
-                model: bot.model,
-                created_at: String::new(),
-                updated_at: String::new(),
-            },
-        )
-        .await
-        .map_err(|err| db_error(&err))?;
+        let row = BotRepo::create(&self.pool, &new_bot_row(bot))
+            .await
+            .map_err(|err| db_error(&err))?;
         Ok(bot_from_row(row))
     }
 
@@ -161,6 +227,17 @@ impl BotStore for PgBotStore {
             .map(|row| row.map(bot_from_row))
     }
 
+    async fn bot_for_user(
+        &self,
+        user_id: &str,
+        bot_id: Uuid,
+    ) -> Result<Option<Bot>, BotStoreError> {
+        Ok(self
+            .get_bot(bot_id)
+            .await?
+            .filter(|bot| bot.user_id == user_id))
+    }
+
     async fn list_bots(&self, user_id: &str, limit: usize) -> Result<Vec<Bot>, BotStoreError> {
         BotRepo::list_by_user(&self.pool, user_id, limit)
             .await
@@ -169,22 +246,15 @@ impl BotStore for PgBotStore {
     }
 
     async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError> {
-        let row = BotRepo::update(
-            &self.pool,
-            &BotRow {
-                id: bot.id,
-                user_id: bot.user_id,
-                name: bot.name,
-                role: bot.role,
-                runtime: bot.runtime,
-                model: bot.model,
-                created_at: String::new(),
-                updated_at: String::new(),
-            },
-        )
-        .await
-        .map_err(|err| db_error(&err))?
-        .ok_or(BotStoreError::NotFound(bot.id))?;
+        let id = bot.id;
+        let mut row = bot_to_row(bot);
+        // 时间戳由数据库产出，不参与 update 的写入列。
+        row.created_at = String::new();
+        row.updated_at = String::new();
+        let row = BotRepo::update(&self.pool, &row)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or(BotStoreError::NotFound(id))?;
         Ok(bot_from_row(row))
     }
 
@@ -192,6 +262,24 @@ impl BotStore for PgBotStore {
         BotRepo::soft_delete(&self.pool, bot_id, user_id)
             .await
             .map_err(|err| db_error(&err))
+    }
+
+    async fn default_bot_for_workspace(
+        &self,
+        workspace_id: Uuid,
+        role: &str,
+    ) -> Result<Option<Bot>, BotStoreError> {
+        BotRepo::default_for_workspace(&self.pool, workspace_id, role)
+            .await
+            .map_err(|err| db_error(&err))
+            .map(|row| row.map(bot_from_row))
+    }
+
+    async fn ensure_chief_of_staff(&self, bot: NewBot) -> Result<Bot, BotStoreError> {
+        let row = BotRepo::ensure_chief_of_staff(&self.pool, &new_bot_row(bot))
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(bot_from_row(row))
     }
 
     async fn create_room(&self, room: Room, members: &[Uuid]) -> Result<Room, BotStoreError> {
@@ -491,16 +579,31 @@ mod tests {
     use sqlx::PgPool;
 
     use super::*;
-    use crate::BotStore;
+    use crate::{BotStore, DEFAULT_MEMORY_SCOPES, ROLE_ANALYST};
 
     fn new_bot(user_id: &str, name: &str) -> NewBot {
         NewBot {
             id: Uuid::now_v7(),
             user_id: user_id.to_owned(),
+            workspace_id: None,
             name: name.to_owned(),
-            role: "analyst".to_owned(),
+            role: ROLE_ANALYST.to_owned(),
             runtime: "harness".to_owned(),
+            persona: String::new(),
+            avatar: serde_json::json!({}),
+            provider: None,
             model: Some("echo".to_owned()),
+            skills: Vec::new(),
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
+            approval: ApprovalMode::Ask,
+            memory_scopes: DEFAULT_MEMORY_SCOPES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            status: BotStatus::Active,
+            primary_thread_id: None,
+            created_by: user_id.to_owned(),
         }
     }
 
@@ -539,7 +642,7 @@ mod tests {
 
         // --- rooms：一条线程 + 成员；访问判定 = owner 或成员 bot owner。
         let room_thread = ThreadId::now();
-        roostbot_db::ThreadRepo::upsert(&pool, room_thread, "user-host", None, None, None)
+        roostbot_db::ThreadRepo::upsert(&pool, room_thread, "user-host", None, None, None, None)
             .await
             .expect("建房间线程");
         let room = store
@@ -646,7 +749,7 @@ mod tests {
         );
 
         let dm_thread = ThreadId::now();
-        roostbot_db::ThreadRepo::upsert(&pool, dm_thread, "user-host", None, None, None)
+        roostbot_db::ThreadRepo::upsert(&pool, dm_thread, "user-host", None, None, None, None)
             .await
             .expect("建 DM 线程");
         let mapped = store

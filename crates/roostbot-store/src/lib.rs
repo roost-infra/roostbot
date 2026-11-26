@@ -41,8 +41,9 @@ pub use automation::{
     PgAutomationStore, TargetKind,
 };
 pub use bot::{
-    Bot, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite, DmInviteStatus, DmMessage,
-    DmThread, MemoryBotStore, NewBot, PgBotStore, Room, RoomRound,
+    ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DEFAULT_MEMORY_SCOPES, DmContact,
+    DmContactStatus, DmInvite, DmInviteStatus, DmMessage, DmThread, MemoryBotStore, NewBot,
+    PgBotStore, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, json_list, string_list,
 };
 pub use integration::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, MemoryIntegrationStore,

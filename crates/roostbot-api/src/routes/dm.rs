@@ -335,6 +335,8 @@ async fn ensure_dm_thread(
                 workspace_id: home.id,
                 title: Some(format!("DM {} ↔ {}", my.name, peer.name)),
                 parent_thread_id: None,
+                // DM 线程是两个 bot 之间的会话，不归属于其中任何一个。
+                bot_id: None,
                 settings: ThreadSettings::default(),
                 updated_at: String::new(),
             },

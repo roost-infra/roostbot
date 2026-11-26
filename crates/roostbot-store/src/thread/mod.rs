@@ -20,6 +20,7 @@ use roostbot_agent::message::{Message, Role, ToolCall};
 use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
+use uuid::Uuid;
 
 use crate::{StoreError, StoredThread};
 
@@ -83,6 +84,21 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 审批作答要区分"不是线程所有者 → 403 `approval_forbidden`"，
     /// 而线程对象本身不携带 owner。线程不存在时返回 `None`。
     async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError>;
+
+    /// 给线程盖一次 bot 身份（批次 6b，`threads.bot_id`）。
+    ///
+    /// `force = false`：只在 `bot_id is null` 时写——这就是"legacy 线程首次使用时
+    /// 盖一次，之后不再写"。`force = true`：线程原来带的 bot 已删或不属于这个用户，
+    /// 改绑到地方的默认身份。
+    ///
+    /// 返回是否真的改到了行；`false` = 已经有身份（或线程不存在）。
+    /// 这是**归属元数据**，不改 `updated_at`。
+    async fn stamp_bot(
+        &self,
+        thread_id: ThreadId,
+        bot_id: Uuid,
+        force: bool,
+    ) -> Result<bool, StoreError>;
 }
 /// 一个 turn 的视图。
 #[derive(Debug, Clone, PartialEq)]

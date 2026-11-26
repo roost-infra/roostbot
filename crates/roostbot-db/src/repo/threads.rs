@@ -10,7 +10,7 @@ use roostbot_core::ThreadId;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-const THREAD_COLUMNS: &str = "id, user_id, title, workspace_id, parent_thread_id, settings, \
+const THREAD_COLUMNS: &str = "id, user_id, title, workspace_id, parent_thread_id, bot_id, settings, \
      updated_at::text as updated_at";
 
 #[derive(Debug, Clone, FromRow)]
@@ -21,6 +21,8 @@ pub struct ThreadRow {
     pub workspace_id: Option<Uuid>,
     /// 非空 = 这是某个父线程的子代理线程。
     pub parent_thread_id: Option<Uuid>,
+    /// 非空 = 这条线程属于哪个 bot 身份（批次 6b，见迁移 `0021_bot_identity.sql`）。
+    pub bot_id: Option<Uuid>,
     pub settings: serde_json::Value,
     /// RFC 3339（SQL 里 `updated_at::text`）。
     pub updated_at: String,
@@ -32,30 +34,66 @@ pub struct ThreadRepo;
 impl ThreadRepo {
     /// 幂等创建：已存在时只刷新 `updated_at`，不改 owner。
     ///
-    /// `parent_thread_id` 只在首次插入时写入（父线程不可变）；已存在的行不动它，
-    /// 与 `workspace_id` 的 `coalesce` 语义一致——重复 create 不能把子代理"升格"成根线程。
+    /// `parent_thread_id` / `bot_id` 只在首次插入时写入（父线程与身份对已有线程不可变）；
+    /// 已存在的行不动它，与 `workspace_id` 的 `coalesce` 语义一致——重复 create 不能把
+    /// 子代理"升格"成根线程，也不能把一条已有身份的线程换到别的 bot 上。
     pub async fn upsert(
         pool: &PgPool,
         thread_id: ThreadId,
         user_id: &str,
         title: Option<&str>,
-        workspace_id: Option<uuid::Uuid>,
-        parent_thread_id: Option<uuid::Uuid>,
+        workspace_id: Option<Uuid>,
+        parent_thread_id: Option<Uuid>,
+        bot_id: Option<Uuid>,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "insert into threads (id, user_id, title, workspace_id, parent_thread_id) \
-             values ($1, $2, $3, $4, $5) \
+            "insert into threads (id, user_id, title, workspace_id, parent_thread_id, bot_id) \
+             values ($1, $2, $3, $4, $5, $6) \
              on conflict (id) do update set updated_at = now(), \
-                 workspace_id = coalesce(threads.workspace_id, excluded.workspace_id)",
+                 workspace_id = coalesce(threads.workspace_id, excluded.workspace_id), \
+                 bot_id = coalesce(threads.bot_id, excluded.bot_id)",
         )
         .bind(thread_id.as_uuid())
         .bind(user_id)
         .bind(title)
         .bind(workspace_id)
         .bind(parent_thread_id)
+        .bind(bot_id)
         .execute(pool)
         .await?;
         Ok(())
+    }
+
+    /// 给线程盖一次 bot 身份。返回是否真的改到了行。
+    ///
+    /// `force = false`（默认语义）：`where bot_id is null`——已经带身份的线程不再写，
+    /// 这就是"legacy 线程首次使用时盖一次"。`force = true`：线程原来的 bot 已删或
+    /// 不属于这个用户，改绑到地方的默认（resolver 的 rebind 分支）。
+    ///
+    /// **不动 `updated_at`**：这是归属元数据，不是一次读写；
+    /// 让它参与排序会把"首次发消息"变成线程列表里的一次跳动。
+    pub async fn stamp_bot(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        bot_id: Uuid,
+        force: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let rows = if force {
+            sqlx::query("update threads set bot_id = $2 where id = $1")
+                .bind(thread_id.as_uuid())
+                .bind(bot_id)
+                .execute(pool)
+                .await?
+                .rows_affected()
+        } else {
+            sqlx::query("update threads set bot_id = $2 where id = $1 and bot_id is null")
+                .bind(thread_id.as_uuid())
+                .bind(bot_id)
+                .execute(pool)
+                .await?
+                .rows_affected()
+        };
+        Ok(rows > 0)
     }
 
     pub async fn get(pool: &PgPool, thread_id: ThreadId) -> Result<Option<ThreadRow>, sqlx::Error> {

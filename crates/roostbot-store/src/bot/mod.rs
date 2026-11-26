@@ -1,4 +1,4 @@
-//! 多智能体存储：bot / room / dm（迁移 `0010_bots.sql`）。
+//! 多智能体存储：bot / room / dm（迁移 `0010_bots.sql` + `0021_bot_identity.sql`）。
 //!
 //! 与 [`crate::ThreadStore`] 一样是**存储中立 trait**：实现见
 //! [`crate::MemoryBotStore`] 与 [`crate::PgBotStore`]。
@@ -8,6 +8,11 @@
 //! - 房间消息的正文在 `items` 里，`RoomRound` 只补"这一轮是谁发起、谁回答"；
 //! - DM 的每段对话是一条 thread（[`DmThread`]），消息同时写投递账本
 //!   [`DmMessage`] 供 `/dm/sent` 与 `/bots/messages` 读取。
+//!
+//! 身份层（批次 6b，对齐 dsalpha `112_bots_rooms.py`）：bot 带
+//! workspace / persona / model / tools / approval / memory scope / status，
+//! **线程属于它**（`threads.bot_id`）。默认身份由 [`BotStore::default_bot_for_workspace`]
+//! 与 [`BotStore::ensure_chief_of_staff`] 回答，不在这里猜"该用哪个"。
 //!
 //! 时间戳统一 RFC 3339（UTC，毫秒，`Z`），与其它存储一致：同格式下字典序 = 时间序。
 
@@ -25,17 +30,171 @@ use uuid::Uuid;
 use crate::rfc3339;
 
 /// 一个 bot：用户可见的**持久身份**（不是线程，也不是引擎内的临时子代理）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 对齐 dsalpha `112` 的列：身份带 workspace（Home 的 bot 也有归属）、persona、
+/// model、工具面（allow / deny）、审批档、记忆范围与状态。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bot {
     pub id: Uuid,
     pub user_id: String,
+    /// 归属的工作区。存量行（0010 时代）可为 `None`：它们没有地方，
+    /// resolver 不因 NULL 拒绝（那是遗留数据，不是"没有地方"的错误）。
+    pub workspace_id: Option<Uuid>,
     pub name: String,
-    /// `analyst` / `chief_of_staff`（后者由服务端派生，v1 不建）。
+    /// `analyst` / `chief_of_staff`。后者由服务端派生（Home 的 bot），不能手建。
     pub role: String,
     pub runtime: String,
+    /// 身份的语气/指令正文（进系统提示词的那部分，v1 只存与回显）。
+    pub persona: String,
+    /// 头像等展示元数据（jsonb 对象，形状由前端决定）。
+    pub avatar: serde_json::Value,
+    /// 模型 provider 的标识（不是密钥）；密钥永远不进 bot 行。
+    pub provider: Option<String>,
     pub model: Option<String>,
+    /// 绑定的技能名。
+    pub skills: Vec<String>,
+    /// 工具白名单：非空 = 只保留这些（空 = 全集）。
+    pub tools_allow: Vec<String>,
+    /// 工具黑名单：**永远**压过 allow。
+    pub tools_deny: Vec<String>,
+    pub approval: ApprovalMode,
+    /// 记忆范围（`workspace` / `user` / …）。v1 只进运行时上下文，见 `TurnCtx`。
+    pub memory_scopes: Vec<String>,
+    pub status: BotStatus,
+    /// 这个身份的主会话线程（v1 只存与回显，没有"自动重开"逻辑）。
+    pub primary_thread_id: Option<Uuid>,
+    /// 谁建的：`user_id` = 用户手建；`system` = 服务端派生的 CoS。
+    pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// 审批档位（`bots.approval`，数据库 check 保证取值）。
+///
+/// 语义见 `roostbot-api/src/bot_resolver.rs::guarded_tools`：
+/// - `ask`：guarded 面（`ROOSTBOT_GUARDED_TOOLS` ∪ 默认三个写工具）都要批；
+/// - `edits`：只批写类（`write_file` / `run_command` / `publish_artifact`）；
+/// - `auto` / `full`：不批（v1 两者等价；审批关掉**不等于**策略关掉，
+///   `ExecPolicy` / `SandboxPolicy` 仍在工具内部生效）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalMode {
+    Ask,
+    Edits,
+    Auto,
+    Full,
+}
+
+impl ApprovalMode {
+    /// 数据库里的取值。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Edits => "edits",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ask" => Some(Self::Ask),
+            "edits" => Some(Self::Edits),
+            "auto" => Some(Self::Auto),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+impl Default for ApprovalMode {
+    /// 与数据库默认值一致：`ask`（最保守）。
+    fn default() -> Self {
+        Self::Ask
+    }
+}
+
+impl std::fmt::Display for ApprovalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// bot 状态（`bots.status`，数据库 check 保证取值）。
+///
+/// `paused` 的 bot **不回答**：它的线程仍可读（`GET /threads/{id}` 照旧 200），
+/// 但发送被拒（409 `bot_paused`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BotStatus {
+    /// 默认：正常回答。
+    #[default]
+    Active,
+    Paused,
+}
+
+impl BotStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BotStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一个 bot 的默认记忆范围（迁移里的默认值）。
+pub const DEFAULT_MEMORY_SCOPES: &[&str] = &["workspace"];
+
+/// 用户命名、可以被 HTTP 创建的 bot 角色。
+pub const ROLE_ANALYST: &str = "analyst";
+/// Home 的派生身份：服务端懒创建，不能手建（`POST /bots` 只允许 analyst）。
+pub const ROLE_CHIEF_OF_STAFF: &str = "chief_of_staff";
+
+/// jsonb 列 → 字符串列表。
+///
+/// 形状不对（不是数组 / 元素不是字符串）时当空：一行脏数据不该让读接口 500，
+/// 也不该把"没有限制"误读成"全部禁止"（空列表在 `tools_allow` 里的语义是全集）。
+#[must_use]
+pub fn string_list(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 字符串列表 → jsonb（写入用）。
+#[must_use]
+pub fn json_list(values: &[String]) -> serde_json::Value {
+    serde_json::Value::Array(
+        values
+            .iter()
+            .map(|value| serde_json::Value::String(value.clone()))
+            .collect(),
+    )
 }
 
 /// 一条 bot 的初始写入（时间戳由存储填）。
@@ -43,10 +202,22 @@ pub struct Bot {
 pub struct NewBot {
     pub id: Uuid,
     pub user_id: String,
+    pub workspace_id: Option<Uuid>,
     pub name: String,
     pub role: String,
     pub runtime: String,
+    pub persona: String,
+    pub avatar: serde_json::Value,
+    pub provider: Option<String>,
     pub model: Option<String>,
+    pub skills: Vec<String>,
+    pub tools_allow: Vec<String>,
+    pub tools_deny: Vec<String>,
+    pub approval: ApprovalMode,
+    pub memory_scopes: Vec<String>,
+    pub status: BotStatus,
+    pub primary_thread_id: Option<Uuid>,
+    pub created_by: String,
 }
 
 impl NewBot {
@@ -56,10 +227,22 @@ impl NewBot {
         Bot {
             id: self.id,
             user_id: self.user_id,
+            workspace_id: self.workspace_id,
             name: self.name,
             role: self.role,
             runtime: self.runtime,
+            persona: self.persona,
+            avatar: self.avatar,
+            provider: self.provider,
             model: self.model,
+            skills: self.skills,
+            tools_allow: self.tools_allow,
+            tools_deny: self.tools_deny,
+            approval: self.approval,
+            memory_scopes: self.memory_scopes,
+            status: self.status,
+            primary_thread_id: self.primary_thread_id,
+            created_by: self.created_by,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -227,15 +410,33 @@ pub enum BotStoreError {
 pub trait BotStore: Send + Sync + std::fmt::Debug {
     // ---------------------------------------------------------------- bots
 
-    /// 建 bot。同一用户下活 bot 重名 → [`BotStoreError::Conflict`]。
+    /// 建 bot。同一用户下两个**用户命名**（`analyst`）的活 bot 重名 →
+    /// [`BotStoreError::Conflict`]；CoS 由服务端命名，不受这条约束。
     async fn create_bot(&self, bot: NewBot) -> Result<Bot, BotStoreError>;
     /// 读 bot；软删的一律当作不存在。
     async fn get_bot(&self, bot_id: Uuid) -> Result<Option<Bot>, BotStoreError>;
+    /// 取属于该用户的活 bot。别人的 / 已软删的一律 `None`（不区分"不存在"与"无权"）。
+    async fn bot_for_user(&self, user_id: &str, bot_id: Uuid)
+    -> Result<Option<Bot>, BotStoreError>;
     async fn list_bots(&self, user_id: &str, limit: usize) -> Result<Vec<Bot>, BotStoreError>;
-    /// 整体覆写可编辑字段（name / role / runtime / model），刷新 `updated_at`。
+    /// 整体覆写可编辑字段（身份层的全部列，`id` / `user_id` / `created_by` 除外），
+    /// 刷新 `updated_at`。
     async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError>;
     /// 软删；只有 owner 能删。`false` = 不存在、不属于该用户或已删。
     async fn delete_bot(&self, bot_id: Uuid, user_id: &str) -> Result<bool, BotStoreError>;
+    /// 一个工作区的默认 bot（`role` 通常是 `analyst`）：**最老的**那个。
+    ///
+    /// 顺序确定是要求而不是实现细节：同一工作区的两个回合不能跑在不同的默认身份上。
+    async fn default_bot_for_workspace(
+        &self,
+        workspace_id: Uuid,
+        role: &str,
+    ) -> Result<Option<Bot>, BotStoreError>;
+    /// 用户的 Chief of Staff：有就取，没有就建（`role = 'chief_of_staff'`）。
+    ///
+    /// 幂等由数据库的部分唯一索引收敛（[`NewBot::role`] 固定为 CoS）：
+    /// 并发懒创建只会留下一行，输的一方拿到赢家的行。`bot.id` 只在真正插入时生效。
+    async fn ensure_chief_of_staff(&self, bot: NewBot) -> Result<Bot, BotStoreError>;
 
     // --------------------------------------------------------------- rooms
 

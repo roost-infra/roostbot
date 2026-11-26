@@ -14,7 +14,7 @@ pub mod usage;
 
 pub use clock::{Clock, SystemClock};
 pub use error::{CoreError, CoreResult};
-pub use id::{ItemId, RunId, ThreadId, TurnId, UserId, WorkspaceId};
+pub use id::{BotId, ItemId, RunId, ThreadId, TurnId, UserId, WorkspaceId};
 pub use integrations::{
     CONSOLE_BASE_URL_ENV, DEFAULT_MARKETPLACE_FILE, Integrations, MARKETPLACE_FILE_ENV,
 };

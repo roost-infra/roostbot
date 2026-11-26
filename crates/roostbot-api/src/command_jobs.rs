@@ -263,6 +263,7 @@ mod tests {
             .create(
                 Thread {
                     id: thread_id,
+                    bot_id: None,
                     workspace_id: WorkspaceId::now(),
                     title: None,
                     parent_thread_id: None,
