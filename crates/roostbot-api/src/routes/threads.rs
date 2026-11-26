@@ -41,6 +41,29 @@ use crate::catalog::CatalogError;
 use crate::error::ApiError;
 use crate::runs::RunHub;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{get, post};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
+        post(post_message)
+    }),
+    route(Method::GET, "/api/v1/threads/{thread_id}", || {
+        get(get_thread)
+    }),
+    route(Method::GET, "/api/v1/threads/{thread_id}/events", || {
+        get(stream_events)
+    }),
+    route(Method::GET, "/api/v1/runs/{run_id}", || get(get_run)),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 把内部事件映射成帧，写进 run 的广播通道；同时把 item 快照送进落库队列。
 ///
@@ -121,7 +144,7 @@ async fn load_history(
     state: &AppState,
     thread_id: ThreadId,
 ) -> Result<(Vec<Message>, u32), ApiError> {
-    let stored = state.store.load(thread_id).await?;
+    let stored = state.stores.thread.load(thread_id).await?;
     let history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
     let turn_index = u32::try_from(stored.turns.len())
         .unwrap_or(u32::MAX)
@@ -141,11 +164,13 @@ async fn persist_turn_start(
     user_item: Item,
 ) -> Result<(), ApiError> {
     state
-        .store
+        .stores
+        .thread
         .append(thread_id, ThreadEvent::TurnStarted(turn))
         .await?;
     state
-        .store
+        .stores
+        .thread
         .append(
             thread_id,
             ThreadEvent::ItemUpserted {
@@ -197,11 +222,11 @@ fn spawn_run(
     state.runs.create(thread_id, run_id);
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
-    let store: Arc<dyn ThreadStore> = state.store.clone();
+    let store: Arc<dyn ThreadStore> = state.stores.thread.clone();
     // 审批接线（契约 approvals.md §5/§6）：每个 run 一个 broker，
     // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定
     // （默认 300s），guarded 工具集合由 `ROOSTBOT_GUARDED_TOOLS` 决定。
-    let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.approvals.clone();
+    let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.stores.approval.clone();
     let guarded_tools = approval_broker::guarded_tools_from_env();
     let approval_timeout = Duration::from_secs(approval_broker::approval_timeout_secs());
 
@@ -308,7 +333,7 @@ pub async fn post_message(
 
     // 先读线程设置：线程可能还不存在（首次发消息），NotFound 视为新建。
     // 模型校验失败（400）不该建线程，所以 create 放到校验之后。
-    let stored_thread = match state.store.load(thread_id).await {
+    let stored_thread = match state.stores.thread.load(thread_id).await {
         Ok(stored) => stored.thread,
         Err(roostbot_store::StoreError::NotFound(_)) => None,
         Err(err) => return Err(err.into()),
@@ -332,7 +357,7 @@ pub async fn post_message(
     let selected = requested
         .or(current.clone())
         .unwrap_or_else(|| state.catalog.default_key().to_owned());
-    let plan = plan_tier(state.users.as_ref(), &principal).await;
+    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
     let resolved = state
         .catalog
         .resolve_for(&selected, plan)
@@ -350,13 +375,15 @@ pub async fn post_message(
     // 线程挂在用户的 home 工作区下：线程级设置（模型）与工作区级资源
     // （文件、MCP）从此有共同的归属，后续 `POST /v1/threads` 也走同一条路。
     let home = state
-        .workspaces
+        .stores
+        .workspace
         .ensure_home(home_workspace(&state, &principal.user_id))
         .await?;
 
     // 校验通过后才建线程，并把选中的模型写进线程设置（两种存储都落库）。
     state
-        .store
+        .stores
+        .thread
         .create(
             Thread {
                 id: thread_id,
@@ -372,7 +399,7 @@ pub async fn post_message(
         )
         .await?;
 
-    match state.store.begin_run(thread_id, run_id).await {
+    match state.stores.thread.begin_run(thread_id, run_id).await {
         Ok(()) => {}
         Err(roostbot_store::StoreError::Conflict(_)) => {
             return Err(ApiError::TurnInProgress { thread_id });
@@ -382,7 +409,8 @@ pub async fn post_message(
     // 赢下并发准入后才落模型：输掉 409 的请求不该改线程的设置。
     if current.as_deref() != Some(selected.as_str()) {
         state
-            .store
+            .stores
+            .thread
             .set_settings(
                 thread_id,
                 roostbot_protocol::item::ThreadSettings {
@@ -463,7 +491,7 @@ pub async fn get_thread(
     Query(query): Query<HistoryQuery>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
-    let stored = state.store.load(thread_id).await?;
+    let stored = state.stores.thread.load(thread_id).await?;
     let Some(thread) = stored.thread else {
         return Err(ApiError::NotFound("线程不存在".to_owned()));
     };

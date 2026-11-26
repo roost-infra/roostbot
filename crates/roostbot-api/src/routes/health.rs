@@ -10,6 +10,22 @@ use axum::response::IntoResponse;
 use serde_json::json;
 
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::get;
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/health", || get(health)),
+    route(Method::GET, "/health/live", || get(live)),
+    route(Method::GET, "/health/ready", || get(ready)),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 pub async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "service": "roostbot", "version": env!("CARGO_PKG_VERSION") }))

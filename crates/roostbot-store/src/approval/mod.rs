@@ -10,6 +10,11 @@
 //!   换线程 = 换上下文，不跟着人走。
 //!
 //! 时间戳统一 RFC 3339（UTC，毫秒，`Z`），与其它存储一致。
+pub mod memory;
+pub mod pg;
+
+pub use memory::MemoryApprovalStore;
+pub use pg::PgApprovalStore;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};

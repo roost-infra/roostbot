@@ -8,6 +8,11 @@
 //!
 //! 时间戳统一是 RFC 3339 字符串（PG 实现直接 `::text`）；内存实现只在
 //! 同一进程内比较，格式一致即可。
+pub mod memory;
+pub mod pg;
+
+pub use memory::MemoryArtifactStore;
+pub use pg::PgArtifactStore;
 
 use async_trait::async_trait;
 use roostbot_core::ThreadId;

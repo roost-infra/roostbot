@@ -128,7 +128,7 @@ async fn body_json(response: Response) -> Value {
 #[tokio::test]
 async fn get_me_creates_user_on_first_call() {
     let state = AppState::new(test_settings(), None);
-    let users = state.users.clone();
+    let users = state.stores.user.clone();
     let app = roostbot_api::router(state);
 
     let first = get(&app, "/api/v1/users/me", TOKEN).await;
@@ -256,9 +256,15 @@ async fn api_key_debug_never_contains_plaintext() {
 
     // 存储返回的元数据：结构上就不含明文 / 密文。
     let state = AppState::new(test_settings(), None);
-    state.users.get_or_create(&user_id(TOKEN)).await.unwrap();
+    state
+        .stores
+        .user
+        .get_or_create(&user_id(TOKEN))
+        .await
+        .unwrap();
     let record = state
-        .users
+        .stores
+        .user
         .put_api_key(
             &user_id(TOKEN),
             "openai",
@@ -359,7 +365,7 @@ fn catalog_json() -> &'static str {
 #[tokio::test]
 async fn plan_tier_defaults_to_zero_and_gates_models() {
     let state = state_with_catalog(catalog_json());
-    let users = state.users.clone();
+    let users = state.stores.user.clone();
     let app = roostbot_api::router(state);
     let id = user_id(TOKEN);
 

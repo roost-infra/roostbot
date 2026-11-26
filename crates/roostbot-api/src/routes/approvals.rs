@@ -21,6 +21,30 @@ use uuid::Uuid;
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{get, post};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/threads/{thread_id}/approvals", || {
+        get(list_approvals)
+    }),
+    route(Method::GET, "/api/v1/approvals/{approval_id}", || {
+        get(get_approval)
+    }),
+    route(
+        Method::POST,
+        "/api/v1/approvals/{approval_id}/answer",
+        || post(answer_approval),
+    ),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 审批响应体。是契约 §3 响应字段的**超集**：额外带回归属与时间戳，
 /// 方便前端在没有线程上下文时直接渲染（加字段是兼容变更）。
@@ -139,7 +163,7 @@ async fn ensure_owner(
     approval: &Approval,
     principal: &Principal,
 ) -> Result<(), ApiError> {
-    match state.store.owner(approval.thread_id).await? {
+    match state.stores.thread.owner(approval.thread_id).await? {
         Some(owner) if owner == principal.user_id => Ok(()),
         Some(_) => Err(approval_forbidden()),
         None => Err(approval_not_found()),
@@ -164,7 +188,7 @@ pub async fn list_approvals(
         .parse()
         .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))?;
 
-    match state.store.owner(thread_id).await? {
+    match state.stores.thread.owner(thread_id).await? {
         Some(owner) if owner == principal.user_id => {}
         Some(_) => return Err(approval_forbidden()),
         None => return Err(ApiError::NotFound("线程不存在".to_owned())),
@@ -182,7 +206,7 @@ pub async fn list_approvals(
         })));
     }
 
-    let approvals = state.approvals.list_pending(thread_id).await?;
+    let approvals = state.stores.approval.list_pending(thread_id).await?;
     let items: Vec<ApprovalView> = approvals.iter().map(ApprovalView::of).collect();
     Ok(Json(json!({ "items": items, "next_cursor": null })))
 }
@@ -195,7 +219,8 @@ pub async fn get_approval(
 ) -> Result<Json<ApprovalView>, ApiError> {
     let id = parse_approval_id(&raw)?;
     let approval = state
-        .approvals
+        .stores
+        .approval
         .get(id)
         .await?
         .ok_or_else(approval_not_found)?;
@@ -212,7 +237,8 @@ pub async fn answer_approval(
 ) -> Result<Json<ApprovalView>, ApiError> {
     let id = parse_approval_id(&raw)?;
     let approval = state
-        .approvals
+        .stores
+        .approval
         .get(id)
         .await?
         .ok_or_else(approval_not_found)?;
@@ -245,18 +271,20 @@ pub async fn answer_approval(
     // worker 每 30 秒清扫一次；在它跑到之前，时间戳本身就是权威。
     if approval.expires_at <= rfc3339(Utc::now()) {
         // 顺手把过期的落库，让紧接着的 GET 也能读到 expired。
-        let _ = state.approvals.expire_overdue(Utc::now()).await;
-        let refreshed = state.approvals.get(id).await?.unwrap_or(approval);
+        let _ = state.stores.approval.expire_overdue(Utc::now()).await;
+        let refreshed = state.stores.approval.get(id).await?.unwrap_or(approval);
         return Err(expired(&refreshed));
     }
 
     let won = state
-        .approvals
+        .stores
+        .approval
         .decide(id, decision, &principal.user_id)
         .await?;
     if !won {
         let current = state
-            .approvals
+            .stores
+            .approval
             .get(id)
             .await?
             .ok_or_else(approval_not_found)?;
@@ -266,13 +294,15 @@ pub async fn answer_approval(
     if decision == ApprovalDecision::ApproveAlways {
         // 本线程该工具之后不再询问（broker 的 `is_preapproved` 会短路）。
         state
-            .approvals
+            .stores
+            .approval
             .add_rule(approval.thread_id, &approval.tool, &principal.user_id)
             .await?;
     }
 
     let updated = state
-        .approvals
+        .stores
+        .approval
         .get(id)
         .await?
         .ok_or_else(approval_not_found)?;

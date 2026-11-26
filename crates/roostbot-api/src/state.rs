@@ -23,6 +23,54 @@ use crate::catalog::{
 use crate::runs::RunHub;
 use crate::secrets::{SecretBox, V1SecretBox};
 
+/// 所有持久化存储的集合。
+///
+/// **新模块只加这里的字段**（外加 [`Stores::from_settings`] 里的一行），不再动
+/// [`AppState`] 本体——这样多个批次同时合入时不会在 `state.rs` 的结构体上互相冲突。
+#[derive(Clone)]
+pub struct Stores {
+    /// 历史事实（线程 / 回合 / items）。
+    pub thread: Arc<dyn ThreadStore>,
+    /// 工作区元数据。
+    pub workspace: Arc<dyn WorkspaceStore>,
+    /// 制品元数据（分享码、版本、评论）。
+    pub artifact: Arc<dyn ArtifactStore>,
+    /// MCP 配置与 vault 密钥。
+    pub mcp: Arc<dyn McpStore>,
+    /// 用户中心（资料 / 偏好 / BYOK key / 交易权限）。
+    pub user: Arc<dyn UserStore>,
+    /// 审批与线程级放行规则。
+    pub approval: Arc<dyn ApprovalStore>,
+}
+
+impl Stores {
+    /// 默认存储：**唯一的"Pg 还是内存"判定点**。
+    ///
+    /// 现有契约测试用 `database_url: None, db: None` 构造状态，必须落到内存实现，
+    /// 因此 `cargo test` 不依赖数据库。
+    #[must_use]
+    pub fn from_settings(settings: &Settings, db: Option<&PgPool>) -> Self {
+        match (settings.database_url.is_some(), db) {
+            (true, Some(pool)) => Self {
+                thread: Arc::new(PgThreadStore::new(pool.clone())),
+                workspace: Arc::new(PgWorkspaceStore::new(pool.clone())),
+                artifact: Arc::new(PgArtifactStore::new(pool.clone())),
+                mcp: Arc::new(PgMcpStore::new(pool.clone())),
+                user: Arc::new(PgUserStore::new(pool.clone())),
+                approval: Arc::new(PgApprovalStore::new(pool.clone())),
+            },
+            _ => Self {
+                thread: Arc::new(MemoryThreadStore::new()),
+                workspace: Arc::new(MemoryWorkspaceStore::new()),
+                artifact: Arc::new(MemoryArtifactStore::new()),
+                mcp: Arc::new(MemoryMcpStore::new()),
+                user: Arc::new(MemoryUserStore::new()),
+                approval: Arc::new(MemoryApprovalStore::new()),
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<Settings>,
@@ -32,25 +80,15 @@ pub struct AppState {
     pub admission: Admission,
     /// 在飞回合的事件扇出（传输层，不是持久化）。
     pub runs: RunHub,
-    /// 历史事实的存储。`DATABASE_URL` 有值 → Postgres，否则 → 内存。
-    pub store: Arc<dyn ThreadStore>,
-    /// 用户中心（资料 / 偏好 / BYOK key / 交易权限）。选择逻辑同 [`ThreadStore`]。
-    pub users: Arc<dyn UserStore>,
+    /// 全部持久化存储。新模块只往 [`Stores`] 加字段。
+    pub stores: Stores,
     /// 密钥封装器（用户 BYOK key 与 MCP vault 共用）。
     /// v1 是 base64 占位（**不是加密**），接 KMS 时只换这一处实现。
     pub secrets: Arc<dyn SecretBox>,
-    /// MCP 配置与 vault 密钥的存储。选择规则与 [`Self::store`] 一致。
-    pub mcp: Arc<dyn McpStore>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
     /// 模型工厂。生产实现走 provider 适配器；测试注入假工厂，避免打网络。
     pub model_factory: Arc<dyn ModelFactory>,
-    /// 工作区元数据。选择逻辑与 [`ThreadStore`] 相同。
-    pub workspaces: Arc<dyn WorkspaceStore>,
-    /// 制品元数据（分享码、版本、评论）。选择规则与 [`Self::store`] 相同。
-    pub artifacts: Arc<dyn ArtifactStore>,
-    /// 审批与线程级放行规则（批次 3）。选择规则与 [`Self::store`] 相同。
-    pub approvals: Arc<dyn ApprovalStore>,
     /// 读工作区文件。批次 1 合并后可换成读 `workspaces.root_path`（见 `artifacts/source.rs`）。
     pub artifact_source: Arc<dyn ArtifactSource>,
     /// 快照落盘目录。
@@ -63,7 +101,153 @@ pub struct AppState {
     failed_models: Arc<Mutex<HashSet<String>>>,
 }
 
+/// [`AppState`] 的构造器：字段都自带默认值，调用方只覆盖关心的那几个。
+pub struct AppStateBuilder {
+    settings: Settings,
+    db: Option<PgPool>,
+    admission: Admission,
+    thread: Option<Arc<dyn ThreadStore>>,
+    workspace: Option<Arc<dyn WorkspaceStore>>,
+    artifact: Option<Arc<dyn ArtifactStore>>,
+    mcp: Option<Arc<dyn McpStore>>,
+    user: Option<Arc<dyn UserStore>>,
+    approval: Option<Arc<dyn ApprovalStore>>,
+    catalog: Option<Arc<ModelCatalog>>,
+    model_factory: Option<Arc<dyn ModelFactory>>,
+    artifact_source: Option<Arc<dyn ArtifactSource>>,
+    artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
+    secrets: Option<Arc<dyn SecretBox>>,
+}
+
+impl AppStateBuilder {
+    /// 显式注入准入预算（测试把上限压到 1 时用）。
+    #[must_use]
+    pub fn with_admission(mut self, admission: Admission) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    #[must_use]
+    pub fn with_thread_store(mut self, store: Arc<dyn ThreadStore>) -> Self {
+        self.thread = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_workspace_store(mut self, store: Arc<dyn WorkspaceStore>) -> Self {
+        self.workspace = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_artifact_store(mut self, store: Arc<dyn ArtifactStore>) -> Self {
+        self.artifact = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_mcp_store(mut self, store: Arc<dyn McpStore>) -> Self {
+        self.mcp = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_user_store(mut self, store: Arc<dyn UserStore>) -> Self {
+        self.user = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_approval_store(mut self, store: Arc<dyn ApprovalStore>) -> Self {
+        self.approval = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_model_factory(mut self, model_factory: Arc<dyn ModelFactory>) -> Self {
+        self.model_factory = Some(model_factory);
+        self
+    }
+
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Arc<ModelCatalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// 显式注入制品来源（测试用假实现）。
+    #[must_use]
+    pub fn with_artifact_source<S>(mut self, source: Arc<S>) -> Self
+    where
+        S: ArtifactSource + 'static,
+    {
+        self.artifact_source = Some(source);
+        self
+    }
+
+    /// 显式注入快照落盘实现（测试用假实现）。
+    #[must_use]
+    pub fn with_artifact_blobs<B>(mut self, blobs: Arc<B>) -> Self
+    where
+        B: ArtifactBlobs + 'static,
+    {
+        self.artifact_blobs = Some(blobs);
+        self
+    }
+
+    /// 显式注入密钥封装器（测试或换 KMS 实现时用）。
+    #[must_use]
+    pub fn with_secret_box(mut self, secrets: Arc<dyn SecretBox>) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    #[must_use]
+    pub fn build(self) -> AppState {
+        let mut stores = Stores::from_settings(&self.settings, self.db.as_ref());
+        if let Some(store) = self.thread {
+            stores.thread = store;
+        }
+        if let Some(store) = self.workspace {
+            stores.workspace = store;
+        }
+        if let Some(store) = self.artifact {
+            stores.artifact = store;
+        }
+        if let Some(store) = self.mcp {
+            stores.mcp = store;
+        }
+        if let Some(store) = self.user {
+            stores.user = store;
+        }
+        if let Some(store) = self.approval {
+            stores.approval = store;
+        }
+
+        AppState {
+            settings: Arc::new(self.settings),
+            db: self.db,
+            admission: self.admission,
+            runs: RunHub::new(),
+            stores,
+            secrets: self.secrets.unwrap_or_else(|| Arc::new(V1SecretBox)),
+            catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
+            model_factory: self
+                .model_factory
+                .unwrap_or_else(|| Arc::new(ProviderModelFactory)),
+            artifact_source: self
+                .artifact_source
+                .unwrap_or_else(|| Arc::new(DirWorkspaceSource::from_env())),
+            artifact_blobs: self
+                .artifact_blobs
+                .unwrap_or_else(|| Arc::new(DirArtifactBlobs::from_env())),
+            failed_models: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+}
+
 impl AppState {
+    /// 用默认存储、目录、工厂构造（生产入口）。
     #[must_use]
     pub fn new(settings: Settings, db: Option<PgPool>) -> Self {
         Self::with_admission(settings, db, Admission::from_env())
@@ -72,11 +256,9 @@ impl AppState {
     /// 显式注入准入预算（测试把上限压到 1 时用）。
     #[must_use]
     pub fn with_admission(settings: Settings, db: Option<PgPool>, admission: Admission) -> Self {
-        let store = default_store(&settings, db.as_ref());
-        let artifacts = default_artifact_store(&settings, db.as_ref());
-        let catalog = Arc::new(load_catalog());
-        let factory: Arc<dyn ModelFactory> = Arc::new(ProviderModelFactory);
-        Self::with_artifacts(settings, db, admission, store, artifacts, catalog, factory)
+        Self::builder(settings, db)
+            .with_admission(admission)
+            .build()
     }
 
     /// 兼容旧调用方（测试）：固定返回同一个模型，目录用默认加载结果。
@@ -88,10 +270,11 @@ impl AppState {
         store: Arc<dyn ThreadStore>,
         model: Arc<dyn Model>,
     ) -> Self {
-        let catalog = Arc::new(load_catalog());
-        let factory: Arc<dyn ModelFactory> = Arc::new(FixedModelFactory::new(model));
-        let artifacts = default_artifact_store(&settings, db.as_ref());
-        Self::with_artifacts(settings, db, admission, store, artifacts, catalog, factory)
+        Self::builder(settings, db)
+            .with_admission(admission)
+            .with_thread_store(store)
+            .with_model_factory(Arc::new(FixedModelFactory::new(model)))
+            .build()
     }
 
     /// 兼容旧调用方：制品存储按默认规则构造。
@@ -104,16 +287,12 @@ impl AppState {
         catalog: Arc<ModelCatalog>,
         model_factory: Arc<dyn ModelFactory>,
     ) -> Self {
-        let artifacts = default_artifact_store(&settings, db.as_ref());
-        Self::with_artifacts(
-            settings,
-            db,
-            admission,
-            store,
-            artifacts,
-            catalog,
-            model_factory,
-        )
+        Self::builder(settings, db)
+            .with_admission(admission)
+            .with_thread_store(store)
+            .with_catalog(catalog)
+            .with_model_factory(model_factory)
+            .build()
     }
 
     /// 显式注入全部组件（测试用：内存存储 + 自定义目录 + 假工厂）。
@@ -127,44 +306,34 @@ impl AppState {
         catalog: Arc<ModelCatalog>,
         model_factory: Arc<dyn ModelFactory>,
     ) -> Self {
-        // 先按 `&settings` 选好存储，再把 settings move 进 Arc。
-        let workspaces = default_workspace_store(&settings, db.as_ref());
-        let users = default_user_store(&settings, db.as_ref());
-        let mcp = default_mcp_store(&settings, db.as_ref());
-        let approvals = default_approval_store(&settings, db.as_ref());
+        Self::builder(settings, db)
+            .with_admission(admission)
+            .with_thread_store(store)
+            .with_artifact_store(artifacts)
+            .with_catalog(catalog)
+            .with_model_factory(model_factory)
+            .build()
+    }
 
-        Self {
-            settings: Arc::new(settings),
+    /// 构造器入口：字段自带默认值，只覆盖关心的那几个。
+    #[must_use]
+    pub fn builder(settings: Settings, db: Option<PgPool>) -> AppStateBuilder {
+        AppStateBuilder {
+            settings,
             db,
-            admission,
-            runs: RunHub::new(),
-            store,
-            users,
-            secrets: Arc::new(V1SecretBox),
-            mcp,
-            catalog,
-            model_factory,
-            workspaces,
-            artifacts,
-            approvals,
-            artifact_source: Arc::new(DirWorkspaceSource::from_env()),
-            artifact_blobs: Arc::new(DirArtifactBlobs::from_env()),
-            failed_models: Arc::new(Mutex::new(HashSet::new())),
+            admission: Admission::from_env(),
+            thread: None,
+            workspace: None,
+            artifact: None,
+            mcp: None,
+            user: None,
+            approval: None,
+            catalog: None,
+            model_factory: None,
+            artifact_source: None,
+            artifact_blobs: None,
+            secrets: None,
         }
-    }
-
-    /// 显式注入用户存储（测试预置 tier / 数据时用）。
-    #[must_use]
-    pub fn with_user_store(mut self, users: Arc<dyn UserStore>) -> Self {
-        self.users = users;
-        self
-    }
-
-    /// 显式注入密钥封装器（测试或换 KMS 实现时用）。
-    #[must_use]
-    pub fn with_secret_box(mut self, secrets: Arc<dyn SecretBox>) -> Self {
-        self.secrets = secrets;
-        self
     }
 
     /// 记下"这个模型构造失败"；列表接口据此标 `available: false`。
@@ -181,33 +350,6 @@ impl AppState {
             .lock()
             .expect("失败模型表锁未被毒化")
             .contains(key)
-    }
-
-    /// 显式注入制品来源（测试用假实现）。
-    #[must_use]
-    pub fn with_artifact_source<S>(mut self, source: Arc<S>) -> Self
-    where
-        S: ArtifactSource + 'static,
-    {
-        self.artifact_source = source;
-        self
-    }
-
-    /// 显式注入了快照落盘实现（测试用假实现）。
-    #[must_use]
-    pub fn with_artifact_blobs<B>(mut self, blobs: Arc<B>) -> Self
-    where
-        B: ArtifactBlobs + 'static,
-    {
-        self.artifact_blobs = blobs;
-        self
-    }
-
-    /// 显式注入工作区存储（测试要预置数据或换实现时用）。
-    #[must_use]
-    pub fn with_workspace_store(mut self, workspaces: Arc<dyn WorkspaceStore>) -> Self {
-        self.workspaces = workspaces;
-        self
     }
 
     /// 工作区根目录：`<data_dir>/workspaces/<workspace_id>`。
@@ -256,59 +398,6 @@ fn load_catalog() -> ModelCatalog {
             );
             ModelCatalog::dev_echo()
         }
-    }
-}
-
-/// 存储选择：**只有两者都就绪才走 Postgres**。
-///
-/// 现有契约测试用 `database_url: None, db: None` 构造状态，必须落到内存实现，
-/// 因此 `cargo test` 不依赖数据库。
-fn default_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ThreadStore> {
-    match (settings.database_url.is_some(), db) {
-        (true, Some(pool)) => Arc::new(PgThreadStore::new(pool.clone())),
-        _ => Arc::new(MemoryThreadStore::new()),
-    }
-}
-
-/// 工作区存储选择：与 [`default_store`] 同一套规则。
-fn default_workspace_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn WorkspaceStore> {
-    match (settings.database_url.is_some(), db) {
-        (true, Some(pool)) => Arc::new(PgWorkspaceStore::new(pool.clone())),
-        _ => Arc::new(MemoryWorkspaceStore::new()),
-    }
-}
-
-/// 用户存储的选择逻辑与线程存储保持一致：**数据库就绪才走 Postgres**。
-fn default_user_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn UserStore> {
-    match (settings.database_url.is_some(), db) {
-        (true, Some(pool)) => Arc::new(PgUserStore::new(pool.clone())),
-        _ => Arc::new(MemoryUserStore::new()),
-    }
-}
-
-/// 制品存储选择：与 [`default_store`] 同一套规则。
-fn default_artifact_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ArtifactStore> {
-    match (settings.database_url.is_some(), db) {
-        (true, Some(pool)) => Arc::new(PgArtifactStore::new(pool.clone())),
-        _ => Arc::new(MemoryArtifactStore::new()),
-    }
-}
-
-/// MCP 存储选择：与 [`default_store`] 同一规则，保证测试永远落到内存实现。
-fn default_mcp_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn McpStore> {
-    match (settings.database_url.is_some(), db) {
-        (true, Some(pool)) => Arc::new(PgMcpStore::new(pool.clone())),
-        _ => Arc::new(MemoryMcpStore::new()),
-    }
-}
-
-/// 审批存储选择：与 [`default_store`] 同一规则。
-///
-/// 多副本时 API 的 broker 会轮询**同一个数据库**；答案落库后任意实例都能看到。
-fn default_approval_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ApprovalStore> {
-    match (settings.database_url.is_some(), db) {
-        (true, Some(pool)) => Arc::new(PgApprovalStore::new(pool.clone())),
-        _ => Arc::new(MemoryApprovalStore::new()),
     }
 }
 

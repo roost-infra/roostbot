@@ -127,7 +127,8 @@ async fn wait_for_finished_turns(state: &AppState, thread_id: ThreadId, expected
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let finished = state
-            .store
+            .stores
+            .thread
             .load(thread_id)
             .await
             .map(|stored| {

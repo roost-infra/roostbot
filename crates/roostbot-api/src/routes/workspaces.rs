@@ -24,6 +24,40 @@ use serde_json::{Value, json};
 use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
+use axum::http::Method;
+use axum::routing::{delete, get, post, put};
+
+use crate::routes::{Module, Route, route};
+
+pub const ROUTES: &[Route] = &[
+    route(Method::GET, "/api/v1/workspaces", || get(list_workspaces)),
+    route(Method::POST, "/api/v1/workspaces", || {
+        post(create_workspace)
+    }),
+    // 静态段必须写在 `{workspace_id}` 之前（matchit 静态优先，但顺序更易读）。
+    route(Method::GET, "/api/v1/workspaces/home", || {
+        get(home_workspace)
+    }),
+    // 前端（dsalpha web）用 POST 建/取 home；GET 是同一语义的别名。
+    route(Method::POST, "/api/v1/workspaces/home", || {
+        post(home_workspace)
+    }),
+    route(Method::GET, "/api/v1/workspaces/{workspace_id}", || {
+        get(get_workspace)
+    }),
+    route(Method::PUT, "/api/v1/workspaces/{workspace_id}", || {
+        put(update_workspace)
+    }),
+    route(Method::DELETE, "/api/v1/workspaces/{workspace_id}", || {
+        delete(delete_workspace)
+    }),
+];
+
+/// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
+#[must_use]
+pub fn module() -> Module {
+    Module::new(ROUTES)
+}
 
 /// 列表默认条数 / 上限（与 `docs/contracts/api-v1.md` §1 的分页约定一致）。
 const DEFAULT_LIMIT: usize = 50;
@@ -124,7 +158,7 @@ pub(crate) async fn workspace_for(
     raw_id: &str,
 ) -> Result<Workspace, ApiError> {
     let workspace_id = parse_workspace_id(raw_id)?;
-    let Some(workspace) = state.workspaces.get(workspace_id).await? else {
+    let Some(workspace) = state.stores.workspace.get(workspace_id).await? else {
         return Err(ApiError::NotFound("工作区不存在".to_owned()));
     };
     if workspace.owner_id != principal.user_id {
@@ -241,7 +275,11 @@ pub async fn list_workspaces(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let workspaces = state.workspaces.list(&principal.user_id, limit).await?;
+    let workspaces = state
+        .stores
+        .workspace
+        .list(&principal.user_id, limit)
+        .await?;
     let items: Vec<WorkspaceView> = workspaces
         .iter()
         .map(|workspace| view(&state, workspace))
@@ -268,7 +306,7 @@ pub async fn create_workspace(
     let root = state.workspace_root(workspace.id);
     ensure_dir(&root)?;
 
-    let stored = match state.workspaces.create(workspace).await {
+    let stored = match state.stores.workspace.create(workspace).await {
         Ok(stored) => stored,
         Err(err) => {
             // 元数据没建成，把刚建的空目录清掉（不留孤儿目录）。
@@ -312,7 +350,7 @@ pub async fn update_workspace(
         access: body.access.unwrap_or(existing.access),
         ..existing
     };
-    let stored = state.workspaces.update(updated).await?;
+    let stored = state.stores.workspace.update(updated).await?;
     Ok(Json(view(&state, &stored)))
 }
 
@@ -327,7 +365,8 @@ pub async fn delete_workspace(
 ) -> Result<StatusCode, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
     if !state
-        .workspaces
+        .stores
+        .workspace
         .delete(workspace.id, &principal.user_id)
         .await?
     {
@@ -353,7 +392,7 @@ pub async fn home_workspace(
         None,
         WorkspaceAccess::WorkspaceWrite,
     );
-    let stored = state.workspaces.ensure_home(candidate).await?;
+    let stored = state.stores.workspace.ensure_home(candidate).await?;
     // 目录按**存储返回的 id** 建：并发时只有一个 id 真正生效，
     // 失败那方的目录不会成为孤儿。
     ensure_dir(&state.workspace_root(stored.id))?;

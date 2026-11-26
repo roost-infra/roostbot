@@ -52,7 +52,8 @@ impl Harness {
         let state = AppState::new(test_settings(), None);
         let thread_id = ThreadId::now();
         state
-            .store
+            .stores
+            .thread
             .create(
                 Thread {
                     id: thread_id,
@@ -78,7 +79,8 @@ impl Harness {
     async fn seed(&self, tool: &str, expires_in_secs: i64) -> Uuid {
         let approval = self
             .state
-            .approvals
+            .stores
+            .approval
             .create_pending(NewApproval {
                 id: Uuid::now_v7(),
                 thread_id: self.thread_id,
@@ -147,7 +149,8 @@ impl Harness {
 
     async fn status_of(&self, id: Uuid) -> roostbot_store::Approval {
         self.state
-            .approvals
+            .stores
+            .approval
             .get(id)
             .await
             .expect("存储可读")
@@ -216,7 +219,8 @@ async fn answer_always_writes_rule() {
     assert!(
         harness
             .state
-            .approvals
+            .stores
+            .approval
             .has_rule(harness.thread_id, "write_file")
             .await
             .expect("规则表可读"),
@@ -226,7 +230,8 @@ async fn answer_always_writes_rule() {
     assert!(
         !harness
             .state
-            .approvals
+            .stores
+            .approval
             .has_rule(harness.thread_id, "run_command")
             .await
             .expect("规则表可读")

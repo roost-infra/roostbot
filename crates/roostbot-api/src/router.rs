@@ -1,4 +1,5 @@
-//! 路由装配：从 `contract::ROUTES` 构建，不在这里重复写路径。
+//! 路由装配：从各模块的 `routes::<module>::ROUTES`（经 [`crate::routes::modules`]）构建，
+//! 不在这里重复写路径。
 //!
 //! 层顺序（由外到内）：
 //! CatchPanic → Timeout（仅非 SSE）→ RequestId → Trace → CORS → DefaultBodyLimit → 路由。
@@ -22,8 +23,8 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::contract::ROUTES;
 use crate::error::panic_response;
+use crate::routes::all_routes;
 use crate::state::AppState;
 
 /// 普通 HTTP 请求的总超时（SSE 除外）。
@@ -84,7 +85,7 @@ pub fn router(state: AppState) -> Router {
 /// 同一路径的多个方法合并成一个 `MethodRouter`（`route` 不能被调用两次）。
 fn routes_by_path() -> BTreeMap<&'static str, MethodRouter<AppState>> {
     let mut by_path: BTreeMap<&'static str, MethodRouter<AppState>> = BTreeMap::new();
-    for route in ROUTES {
+    for route in all_routes() {
         let handler = (route.make)();
         by_path
             .entry(route.path)
@@ -134,7 +135,7 @@ mod tests {
         assert!(!is_timeout_excluded("/api/v1/threads/{id}/messages"));
         assert!(!is_timeout_excluded("/health"));
         // 真实路由表：excluded 的恰好是 SSE 那一条。
-        for route in ROUTES {
+        for route in all_routes() {
             assert_eq!(
                 is_timeout_excluded(route.path),
                 route.path.ends_with("/events"),
@@ -158,7 +159,7 @@ mod tests {
         );
         assert_eq!(body_limit_for("/health"), 2 * 1024 * 1024);
         // 已注册的路由：上传放宽，其余一律默认。
-        for route in ROUTES {
+        for route in all_routes() {
             let expected = if route.path.ends_with("/files/upload") {
                 UPLOAD_BODY_LIMIT
             } else {
