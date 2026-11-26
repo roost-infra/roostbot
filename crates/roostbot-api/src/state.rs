@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ArtifactStore, McpStore, MemoryArtifactStore, MemoryMcpStore, MemoryThreadStore,
-    MemoryUserStore, MemoryWorkspaceStore, PgArtifactStore, PgMcpStore, PgThreadStore, PgUserStore,
-    PgWorkspaceStore, ThreadStore, UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
+    MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
+    PgArtifactStore, PgMcpStore, PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore,
+    UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -48,6 +49,8 @@ pub struct AppState {
     pub workspaces: Arc<dyn WorkspaceStore>,
     /// 制品元数据（分享码、版本、评论）。选择规则与 [`Self::store`] 相同。
     pub artifacts: Arc<dyn ArtifactStore>,
+    /// 审批与线程级放行规则（批次 3）。选择规则与 [`Self::store`] 相同。
+    pub approvals: Arc<dyn ApprovalStore>,
     /// 读工作区文件。批次 1 合并后可换成读 `workspaces.root_path`（见 `artifacts/source.rs`）。
     pub artifact_source: Arc<dyn ArtifactSource>,
     /// 快照落盘目录。
@@ -128,6 +131,7 @@ impl AppState {
         let workspaces = default_workspace_store(&settings, db.as_ref());
         let users = default_user_store(&settings, db.as_ref());
         let mcp = default_mcp_store(&settings, db.as_ref());
+        let approvals = default_approval_store(&settings, db.as_ref());
 
         Self {
             settings: Arc::new(settings),
@@ -142,6 +146,7 @@ impl AppState {
             model_factory,
             workspaces,
             artifacts,
+            approvals,
             artifact_source: Arc::new(DirWorkspaceSource::from_env()),
             artifact_blobs: Arc::new(DirArtifactBlobs::from_env()),
             failed_models: Arc::new(Mutex::new(HashSet::new())),
@@ -294,6 +299,16 @@ fn default_mcp_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn McpSto
     match (settings.database_url.is_some(), db) {
         (true, Some(pool)) => Arc::new(PgMcpStore::new(pool.clone())),
         _ => Arc::new(MemoryMcpStore::new()),
+    }
+}
+
+/// 审批存储选择：与 [`default_store`] 同一规则。
+///
+/// 多副本时 API 的 broker 会轮询**同一个数据库**；答案落库后任意实例都能看到。
+fn default_approval_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ApprovalStore> {
+    match (settings.database_url.is_some(), db) {
+        (true, Some(pool)) => Arc::new(PgApprovalStore::new(pool.clone())),
+        _ => Arc::new(MemoryApprovalStore::new()),
     }
 }
 

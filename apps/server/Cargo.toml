@@ -34,6 +34,7 @@ roostbot-agent = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-store = { workspace = true }
 async-trait = { workspace = true }
+chrono = { workspace = true }
 # 工作区文件测试要用真实目录；TempDir 负责清理。
 tempfile = { workspace = true }
 uuid = { workspace = true }

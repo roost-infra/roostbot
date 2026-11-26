@@ -13,6 +13,9 @@
 //! **items 是模型上下文的唯一真相**：events 表只用于 run 内回放，重连时读的是它；
 //! 跨回合的历史必须走 items。
 
+pub mod approval;
+pub mod approval_memory;
+pub mod approval_pg;
 pub mod artifact;
 pub mod artifact_memory;
 pub mod artifact_pg;
@@ -21,6 +24,12 @@ pub mod memory;
 pub mod pg;
 pub mod user;
 
+pub use approval::{
+    Approval, ApprovalDecision, ApprovalStatus, ApprovalStore, ApprovalStoreError, NewApproval,
+    rfc3339,
+};
+pub use approval_memory::MemoryApprovalStore;
+pub use approval_pg::PgApprovalStore;
 pub use artifact::{
     Artifact, ArtifactComment, ArtifactOrigin, ArtifactPatch, ArtifactStore, ArtifactVersion,
     NewArtifact,
@@ -112,6 +121,12 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
         thread_id: ThreadId,
         settings: roostbot_protocol::item::ThreadSettings,
     ) -> Result<(), StoreError>;
+
+    /// 线程所有者（`threads.user_id`）。
+    ///
+    /// 审批作答要区分"不是线程所有者 → 403 `approval_forbidden`"，
+    /// 而线程对象本身不携带 owner。线程不存在时返回 `None`。
+    async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError>;
 }
 
 /// 工作区存储接口。形状照 [`ThreadStore`]：只读写事实，不管 HTTP 与文件系统。
@@ -501,6 +516,7 @@ mod tests {
                 ItemKind::ApprovalRequest {
                     reason: "要下单".into(),
                     payload: serde_json::json!({}),
+                    decision: None,
                 },
             ),
             item(

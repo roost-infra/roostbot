@@ -121,6 +121,18 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/approvals"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/approvals/{approval_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/approvals/{approval_id}/answer"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/artifacts/{artifact_id}"
   },
   {

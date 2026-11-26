@@ -131,6 +131,13 @@ impl ThreadStore for PgThreadStore {
         }
         Ok(())
     }
+
+    async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
+        Ok(ThreadRepo::get(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(|row| row.user_id))
+    }
 }
 
 /// 数据库行 → 协议线程。遗留行的 `workspace_id` 为空时用 nil UUID 占位。

@@ -24,6 +24,11 @@ pub struct WireMapper {
     open_text: Option<(ItemId, String)>,
     /// 计划 item 的 id：同一回合内反复更新同一个 item。
     plan_item: Option<ItemId>,
+    /// 尚未作答的审批 item：id → (reason, payload)。
+    ///
+    /// `ApprovalResolved` 只带 decision，`item_updated` 要交完整快照
+    /// （落库时整条 payload 会被替换），所以得在这里记住原件。
+    open_approvals: std::collections::BTreeMap<ItemId, (String, serde_json::Value)>,
 }
 
 impl WireMapper {
@@ -35,6 +40,7 @@ impl WireMapper {
             seq: 0,
             open_text: None,
             plan_item: None,
+            open_approvals: std::collections::BTreeMap::new(),
         }
     }
 
@@ -159,17 +165,48 @@ impl WireMapper {
                 }));
             }
             AgentEvent::ApprovalRequested {
-                action, payload, ..
+                approval_id,
+                action,
+                payload,
             } => {
                 out.extend(self.close_text());
-                let id = ItemId::now();
+                // 不变量：approval_request item 的 id **就是** approval id。
+                // DB 里 `approvals.item_id` 与作答接口的 `{approval_id}` 因此能对齐，
+                // `ApprovalResolved` 也能直接命中同一个 item，不需要额外映射。
+                let id = ItemId::from_uuid(approval_id.as_uuid());
+                let reason = format!("需要确认 {action}");
+                self.open_approvals
+                    .insert(id, (reason.clone(), payload.clone()));
                 out.push(self.frame(Notification::ItemStarted {
                     item: self.item(
                         id,
                         ItemStatus::Started,
                         ItemKind::ApprovalRequest {
-                            reason: format!("需要确认 {action}"),
+                            reason,
                             payload: payload.clone(),
+                            decision: None,
+                        },
+                    ),
+                }));
+            }
+            AgentEvent::ApprovalResolved {
+                approval_id,
+                decision,
+            } => {
+                let id = ItemId::from_uuid(approval_id.as_uuid());
+                let (reason, payload) = self
+                    .open_approvals
+                    .remove(&id)
+                    .unwrap_or_else(|| (String::new(), serde_json::Value::Null));
+                // 同一个 item id 的 `item_updated`，不新建 item（契约 §7）。
+                out.push(self.frame(Notification::ItemUpdated {
+                    item: self.item(
+                        id,
+                        ItemStatus::Completed,
+                        ItemKind::ApprovalRequest {
+                            reason,
+                            payload,
+                            decision: Some(decision.clone()),
                         },
                     ),
                 }));
@@ -184,6 +221,7 @@ impl WireMapper {
                         ItemKind::ApprovalRequest {
                             reason: reason.clone(),
                             payload: payload.clone(),
+                            decision: None,
                         },
                     ),
                 }));
@@ -375,6 +413,60 @@ mod tests {
         assert!(matches!(
             frames[1].notification,
             Notification::ItemStarted { ref item } if matches!(item.kind, ItemKind::ApprovalRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn approval_resolution_updates_the_same_item() {
+        let mut m = mapper();
+        let approval_id = roostbot_agent::approval::ApprovalId::now();
+        let mut frames = m.push(&AgentEventRecord::new(1, AgentEvent::RunStarted));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::ApprovalRequested {
+                approval_id,
+                action: "write_file".into(),
+                payload: serde_json::json!({"path": "a.txt"}),
+            },
+        )));
+        frames.extend(m.push(&AgentEventRecord::new(
+            3,
+            AgentEvent::ApprovalResolved {
+                approval_id,
+                decision: "approve".into(),
+            },
+        )));
+
+        assert_eq!(
+            names(&frames),
+            ["turn_started", "item_started", "item_updated"],
+            "作答只更新同一个 item，不新建"
+        );
+
+        let started = frames.iter().find_map(|frame| match &frame.notification {
+            Notification::ItemStarted { item } => Some(item.clone()),
+            _ => None,
+        });
+        let updated = frames.iter().find_map(|frame| match &frame.notification {
+            Notification::ItemUpdated { item } => Some(item.clone()),
+            _ => None,
+        });
+        let started = started.expect("有 item_started");
+        let updated = updated.expect("有 item_updated");
+        assert_eq!(started.id, updated.id, "必须是同一个 item id");
+        assert_eq!(
+            started.id.as_uuid(),
+            approval_id.as_uuid(),
+            "item id 就是 approval id"
+        );
+        assert_eq!(updated.status, ItemStatus::Completed);
+        assert!(matches!(
+            updated.kind,
+            ItemKind::ApprovalRequest {
+                decision: Some(ref decision),
+                ref reason,
+                ..
+            } if decision == "approve" && reason == "需要确认 write_file"
         ));
     }
 

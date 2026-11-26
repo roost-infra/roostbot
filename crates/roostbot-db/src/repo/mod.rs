@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod artifacts;
 pub mod items;
 pub mod jobs;

@@ -1,13 +1,17 @@
-//! 审批（骨架）。
+//! 审批：**有 id 的请求-响应对**，可以并发多个，回答从存储/前端回来，且有超时。
 //!
-//! 参考 Codex `protocol/src/approvals.rs` 的形状：审批是**有 id 的请求-响应对**，
-//! 可以并发多个，回答走普通输入通道，且有超时。
-//!
-//! 我们线上已经有 `approval_request` item（展示用）；这里补的是"回答怎么回来"。
+//! 参考 Codex `protocol/src/approvals.rs` 的形状。这里只有"契约"——
+//! 真正的等待与浏览器作答在 `roostbot-api::approval_broker`（数据库是真相）。
+
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+/// 超时不是"用户拒绝"，但 v1 仍按拒绝处理；`reason` 用这个常量，
+/// 前端 item 上也能从 `deny` 里区分出 `timeout`（契约 §5）。
+pub const TIMEOUT_REASON: &str = "timeout";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -19,9 +23,23 @@ impl ApprovalId {
         Self(Uuid::now_v7())
     }
 
+    /// 从已有 UUID 构造（从数据库/路径参数读回来时用）。
+    #[must_use]
+    pub const fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
     #[must_use]
     pub const fn as_uuid(&self) -> Uuid {
         self.0
+    }
+}
+
+impl FromStr for ApprovalId {
+    type Err = uuid::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Uuid::from_str(raw).map(Self)
     }
 }
 
@@ -69,6 +87,17 @@ pub enum ApprovalError {
 #[async_trait::async_trait]
 pub trait ApprovalBroker: Send + Sync + std::fmt::Debug {
     async fn request(&self, request: ApprovalRequest) -> Result<ApprovalDecision, ApprovalError>;
+
+    /// 该动作是否已被**线程级规则**永久放行（`approval_rules`）。
+    ///
+    /// [`crate::builtin::ApprovalGate`] 在发 `ApprovalRequested` **之前**调用它：
+    /// 命中就不打扰用户，也不产生一条"问了又立刻通过"的假 item。
+    ///
+    /// 默认 `false`：没有规则表的实现（如 [`DenyAllBroker`]）永远要问。
+    /// 查询失败也按 `false` 处理——宁可多问一次，也不要默默放行。
+    async fn is_preapproved(&self, _action: &str) -> bool {
+        false
+    }
 }
 
 /// 默认实现：一律拒绝。**没有审批者时宁可拒绝，也不要默默放行。**

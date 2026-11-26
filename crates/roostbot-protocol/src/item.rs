@@ -41,6 +41,12 @@ pub enum ItemKind {
     ApprovalRequest {
         reason: String,
         payload: serde_json::Value,
+        /// 作答结论：`approve` / `deny` / `approve_always` / `timeout`。
+        ///
+        /// 待决时为 `None`；作答后由 `item_updated`（同一 item id）带回。
+        /// `serde(default)` 保证**旧帧**（没有这个字段）仍可反序列化。
+        #[serde(default)]
+        decision: Option<String>,
     },
     /// 计划 / 待办清单。每次更新整表替换（前端按 item id upsert）。
     Plan { steps: Vec<PlanStep> },
@@ -164,6 +170,41 @@ mod tests {
         assert_eq!(json["status"], "completed");
         assert_eq!(json["type"], "agent_message");
         assert_eq!(json["text"], "hi");
+    }
+
+    #[test]
+    fn approval_request_accepts_old_frames_without_decision() {
+        // 批次 3 之前落库/发出过的帧没有 `decision` 字段，必须还能反序列化。
+        let old = serde_json::json!({
+            "id": ItemId::now(),
+            "turn_id": TurnId::now(),
+            "status": "started",
+            "type": "approval_request",
+            "reason": "需要确认 write_file",
+            "payload": {"path": "a.txt"}
+        });
+        let item: Item = serde_json::from_value(old).expect("旧帧应可读");
+        assert!(matches!(
+            item.kind,
+            ItemKind::ApprovalRequest { decision: None, .. }
+        ));
+
+        // 新帧带 decision；待决时显式是 null。
+        let pending = ItemKind::ApprovalRequest {
+            reason: "x".into(),
+            payload: serde_json::json!({}),
+            decision: None,
+        };
+        let json = serde_json::to_value(&pending).unwrap();
+        assert_eq!(json["decision"], serde_json::Value::Null);
+
+        let resolved = ItemKind::ApprovalRequest {
+            reason: "x".into(),
+            payload: serde_json::json!({}),
+            decision: Some("timeout".into()),
+        };
+        let json = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(json["decision"], "timeout");
     }
 
     #[test]

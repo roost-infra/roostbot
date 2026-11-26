@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 roostbot-core = { workspace = true }
 roostbot-db = { workspace = true }
+roostbot-store = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

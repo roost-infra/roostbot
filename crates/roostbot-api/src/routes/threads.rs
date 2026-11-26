@@ -17,6 +17,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use roostbot_agent::MiddlewareChain;
+use roostbot_agent::builtin::ApprovalGate;
 use roostbot_agent::engine::{Engine, EngineOutcome};
 use roostbot_agent::event::AgentEventRecord;
 use roostbot_agent::event::AgentScope;
@@ -34,6 +35,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
+use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::{Principal, plan_tier};
 use crate::catalog::CatalogError;
 use crate::error::ApiError;
@@ -183,6 +185,12 @@ fn spawn_run(
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
     let store: Arc<dyn ThreadStore> = state.store.clone();
+    // 审批接线（契约 approvals.md §5/§6）：每个 run 一个 broker，
+    // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定
+    // （默认 300s），guarded 工具集合由 `ROOSTBOT_GUARDED_TOOLS` 决定。
+    let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.approvals.clone();
+    let guarded_tools = approval_broker::guarded_tools_from_env();
+    let approval_timeout = Duration::from_secs(approval_broker::approval_timeout_secs());
 
     tokio::spawn(async move {
         let scope = AgentScope::root(thread_id, run_id);
@@ -208,12 +216,18 @@ fn spawn_run(
             persist: persist_tx,
         };
 
-        let engine = Engine::new(
-            model,
-            Arc::new(ToolRegistry::new()),
-            MiddlewareChain::new(),
-            4,
-        );
+        let broker = Arc::new(DbApprovalBroker::new(
+            approvals,
+            thread_id,
+            run_id,
+            turn_id,
+            approval_timeout,
+        ));
+        let mut middlewares = MiddlewareChain::new();
+        middlewares.push(Arc::new(
+            ApprovalGate::new(broker, guarded_tools).with_timeout_secs(approval_timeout.as_secs()),
+        ));
+        let engine = Engine::new(model, Arc::new(ToolRegistry::new()), middlewares, 4);
 
         let mut messages = history;
         messages.push(Message::user(prompt));

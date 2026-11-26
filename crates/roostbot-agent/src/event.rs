@@ -58,6 +58,15 @@ pub enum AgentEvent {
         action: String,
         payload: serde_json::Value,
     },
+    /// 审批已有结论（放行 / 拒绝 / 超时）。
+    ///
+    /// 映射层必须把它落成**同一个** approval item 的 `item_updated`，
+    /// 而不是新 item：前端按 id upsert，历史回放才只有一个审批框。
+    ApprovalResolved {
+        approval_id: crate::approval::ApprovalId,
+        /// `approve` / `deny` / `approve_always` / `timeout`。
+        decision: String,
+    },
     Interrupted {
         reason: String,
         payload: serde_json::Value,

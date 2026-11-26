@@ -38,6 +38,35 @@ impl JobRepo {
         Ok(id)
     }
 
+    /// 幂等排一条**周期**任务：该 kind 当前没有 queued/running 任务时才插入。
+    ///
+    /// 典型用法是 worker 启动时播种 `approval_timeout_sweep`：
+    /// 多副本同时启动最多各插一条（`not exists` 不是原子的），但清扫本身幂等，
+    /// 多一条链只是多几次空更新。
+    pub async fn ensure_scheduled(
+        pool: &PgPool,
+        kind: &str,
+        payload: &Value,
+        run_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, sqlx::Error> {
+        let id = uuid::Uuid::now_v7();
+        let affected = sqlx::query(
+            "insert into jobs (id, kind, payload, run_at) \
+             select $1, $2, $3, coalesce($4, now()) \
+             where not exists ( \
+                 select 1 from jobs where kind = $2 and status in ('queued', 'running') \
+             )",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(payload)
+        .bind(run_at)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
     /// 认领一条到期任务。租约 60 秒：超过这个时间仍 running 的任务会被重新认领。
     pub async fn claim(
         pool: &PgPool,

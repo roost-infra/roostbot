@@ -1,0 +1,364 @@
+//! 真实审批 broker：**数据库是真相**，短轮询等作答（契约 `approvals.md` §5/§6）。
+//!
+//! 为什么不是内存 channel：引擎在 A 实例上阻塞等审批，用户可能把答案 POST 到 B 实例。
+//! 答案先落库，A 每秒读一次数据库就能看到——多副本时行为仍然正确，只是最多慢 1 秒。
+//!
+//! 生命周期：
+//! 1. 线程级规则命中（`approval_rules`）→ 直接 `Approve`，不建 pending；
+//! 2. 否则 `create_pending`（`expires_at = now + timeout`）；
+//! 3. 轮询到 `approved` / `denied` / `expired` 或自身 deadline；
+//! 4. 自身 deadline 到达 → `Deny { reason: "timeout" }`。**过期由 worker 落库**，
+//!    这里只负责把等待收口，不抢数据库的权威。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{TimeDelta, Utc};
+use roostbot_agent::approval::{
+    ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalRequest, TIMEOUT_REASON,
+};
+use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
+use roostbot_store::{ApprovalStatus, ApprovalStore, ApprovalStoreError, NewApproval};
+
+/// 契约 §5：默认 300 秒。
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+/// 契约 §6：多副本下 A 实例靠 1 秒一次的短轮询发现答案。
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub const APPROVAL_TIMEOUT_ENV: &str = "ROOSTBOT_APPROVAL_TIMEOUT_SECS";
+/// 需要人工确认的工具（逗号分隔）。默认覆盖三个"会改外部状态"的工具。
+pub const GUARDED_TOOLS_ENV: &str = "ROOSTBOT_GUARDED_TOOLS";
+pub const DEFAULT_GUARDED_TOOLS: &[&str] = &["write_file", "run_command", "publish_artifact"];
+
+/// `ROOSTBOT_APPROVAL_TIMEOUT_SECS`，非法值回退默认，避免一个手滑的环境变量把审批变成秒拒。
+#[must_use]
+pub fn approval_timeout_secs() -> u64 {
+    std::env::var(APPROVAL_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_SECS)
+}
+
+/// `ROOSTBOT_GUARDED_TOOLS`：逗号分隔；未配置（或全空）时用 [`DEFAULT_GUARDED_TOOLS`]。
+#[must_use]
+pub fn guarded_tools_from_env() -> Vec<String> {
+    let configured: Vec<String> = std::env::var(GUARDED_TOOLS_ENV)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if configured.is_empty() {
+        DEFAULT_GUARDED_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
+    } else {
+        configured
+    }
+}
+
+/// 数据库驱动的审批 broker。**每个 run 一个**：它知道 thread/run/turn，
+/// 所以 `create_pending` 能补齐审批行的归属（`ApprovalRequest` 本身只有动作与参数）。
+#[derive(Debug)]
+pub struct DbApprovalBroker {
+    approvals: Arc<dyn ApprovalStore>,
+    thread_id: ThreadId,
+    run_id: RunId,
+    turn_id: TurnId,
+    poll_interval: Duration,
+    timeout: Duration,
+}
+
+impl DbApprovalBroker {
+    #[must_use]
+    pub fn new(
+        approvals: Arc<dyn ApprovalStore>,
+        thread_id: ThreadId,
+        run_id: RunId,
+        turn_id: TurnId,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            approvals,
+            thread_id,
+            run_id,
+            turn_id,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            timeout,
+        }
+    }
+
+    /// 测试用：把 1 秒的轮询缩短，避免用例真的等一秒。
+    #[must_use]
+    pub const fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
+        self.poll_interval = poll_interval;
+        self
+    }
+
+    /// 把已决的存储行翻成引擎看得懂的决定。
+    async fn resolve(
+        &self,
+        approval: &roostbot_store::Approval,
+    ) -> Result<ApprovalDecision, ApprovalError> {
+        match approval.status {
+            ApprovalStatus::Approved => {
+                let always = approval.decision.as_deref() == Some("approve_always");
+                if always {
+                    // 冗余但安全：HTTP 作答时已经写过一次（幂等 upsert）。
+                    // 这样即使答案来自别的实例/别的入口，规则也不会漏。
+                    self.approvals
+                        .add_rule(self.thread_id, &approval.tool, "approval-broker")
+                        .await
+                        .map_err(|err| unavailable(&err))?;
+                }
+                Ok(if always {
+                    ApprovalDecision::ApproveAlways
+                } else {
+                    ApprovalDecision::Approve
+                })
+            }
+            ApprovalStatus::Denied => Ok(ApprovalDecision::Deny {
+                // 用户填的 reason 没有落库（契约 §2 的表没有该列），
+                // 空串让 gate 输出"用户拒绝执行 X"而不是"…：deny"。
+                reason: String::new(),
+            }),
+            ApprovalStatus::Expired => Ok(ApprovalDecision::Deny {
+                reason: TIMEOUT_REASON.to_owned(),
+            }),
+            ApprovalStatus::Pending => Err(ApprovalError::Unavailable(
+                "pending 的审批还不能翻成决定".to_owned(),
+            )),
+        }
+    }
+}
+
+fn unavailable(err: &ApprovalStoreError) -> ApprovalError {
+    ApprovalError::Unavailable(err.to_string())
+}
+
+#[async_trait]
+impl ApprovalBroker for DbApprovalBroker {
+    async fn request(&self, request: ApprovalRequest) -> Result<ApprovalDecision, ApprovalError> {
+        // 1) 线程级规则命中：不再询问，也不产生 pending 行。
+        if self.is_preapproved(&request.action).await {
+            return Ok(ApprovalDecision::Approve);
+        }
+
+        let id = request.id.as_uuid();
+        let timeout_secs = i64::try_from(self.timeout.as_secs()).unwrap_or(i64::MAX);
+        let record = self
+            .approvals
+            .create_pending(NewApproval {
+                id,
+                thread_id: self.thread_id,
+                run_id: self.run_id,
+                turn_id: self.turn_id,
+                // 不变量：审批 id 就是 approval_request item 的 id（见 roostbot-wire）。
+                item_id: ItemId::from_uuid(id),
+                tool: request.action.clone(),
+                arguments: request.payload.clone(),
+                risk: None,
+                expires_at: Utc::now() + TimeDelta::seconds(timeout_secs),
+            })
+            .await
+            .map_err(|err| unavailable(&err))?;
+
+        // 2) 创建时可能带回一条已决记录（同 id 幂等重放）。
+        if record.status != ApprovalStatus::Pending {
+            return self.resolve(&record).await;
+        }
+
+        // 3) 短轮询：数据库是真相，答案可能来自另一个实例。
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        loop {
+            match self
+                .approvals
+                .get(id)
+                .await
+                .map_err(|err| unavailable(&err))?
+            {
+                Some(approval) if approval.status != ApprovalStatus::Pending => {
+                    return self.resolve(&approval).await;
+                }
+                // 行被删（线程级联删除）或仍是 pending：继续等。
+                Some(_) | None => {}
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                // 契约 §5：超时 = 拒绝，但 reason 固定为 "timeout" 以便区分。
+                return Ok(ApprovalDecision::Deny {
+                    reason: TIMEOUT_REASON.to_owned(),
+                });
+            }
+            tokio::time::sleep(self.poll_interval.min(deadline - now)).await;
+        }
+    }
+
+    async fn is_preapproved(&self, action: &str) -> bool {
+        // 查询失败按"没规则"处理：宁可多问一次，也不要默默放行。
+        self.approvals
+            .has_rule(self.thread_id, action)
+            .await
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use roostbot_agent::approval::{ApprovalDecision, ApprovalId, ApprovalRequest};
+    use roostbot_core::{RunId, ThreadId, TurnId};
+    use roostbot_store::{
+        ApprovalDecision as StoreDecision, ApprovalStatus, ApprovalStore, MemoryApprovalStore,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    fn request() -> ApprovalRequest {
+        ApprovalRequest {
+            id: ApprovalId::now(),
+            action: "write_file".to_owned(),
+            reason: "工具 write_file 需要确认".to_owned(),
+            payload: json!({"path": "a.txt"}),
+            timeout_secs: 1,
+        }
+    }
+
+    fn broker(
+        store: Arc<MemoryApprovalStore>,
+        timeout: Duration,
+        poll: Duration,
+    ) -> DbApprovalBroker {
+        DbApprovalBroker::new(store, ThreadId::now(), RunId::now(), TurnId::now(), timeout)
+            .with_poll_interval(poll)
+    }
+
+    /// 没人作答 → 自身 deadline 到达后返回 deny/timeout；
+    /// 数据库里的行仍是 pending（过期由 worker 的 sweep 落库，进程内不做判定）。
+    #[tokio::test]
+    async fn broker_times_out_to_deny() {
+        let store = Arc::new(MemoryApprovalStore::new());
+        let broker = broker(
+            store.clone(),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+        );
+        let request = request();
+        let id = request.id.as_uuid();
+
+        let decision = broker.request(request).await.expect("超时不是 broker 错误");
+        match decision {
+            ApprovalDecision::Deny { reason } => assert_eq!(reason, "timeout"),
+            other => panic!("超时应是 Deny，得到 {other:?}"),
+        }
+
+        let stored = store.get(id).await.unwrap().expect("pending 行已建");
+        assert_eq!(
+            stored.status,
+            ApprovalStatus::Pending,
+            "broker 不替 worker 标记过期"
+        );
+    }
+
+    /// 后台 100ms 后作答 → 轮询看到状态变化并返回对应决定。
+    #[tokio::test]
+    async fn broker_returns_when_decided() {
+        let store = Arc::new(MemoryApprovalStore::new());
+        let broker = broker(
+            store.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        );
+        let request = request();
+        let id = request.id.as_uuid();
+
+        let decider = store.clone();
+        let background = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // 等 broker 先把 pending 行建出来。
+            loop {
+                if decider.get(id).await.unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                decider
+                    .decide(id, StoreDecision::Approve, "user-1")
+                    .await
+                    .unwrap(),
+                "后台作答应赢下 CAS"
+            );
+        });
+
+        let decision = broker.request(request).await.expect("应拿到决定");
+        background.await.unwrap();
+        assert_eq!(decision, ApprovalDecision::Approve);
+
+        let stored = store.get(id).await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Approved);
+        assert_eq!(stored.decided_by.as_deref(), Some("user-1"));
+    }
+
+    /// `approve_always` → 引擎拿到 `ApproveAlways`，且规则落库（后续直接短路）。
+    #[tokio::test]
+    async fn approve_always_returns_always_and_persists_rule() {
+        let store = Arc::new(MemoryApprovalStore::new());
+        let broker = broker(
+            store.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+        );
+        let request = request();
+        let id = request.id.as_uuid();
+
+        let decider = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            loop {
+                if decider.get(id).await.unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            decider
+                .decide(id, StoreDecision::ApproveAlways, "user-1")
+                .await
+                .unwrap();
+        });
+
+        let decision = broker.request(request).await.expect("应拿到决定");
+        assert_eq!(decision, ApprovalDecision::ApproveAlways);
+
+        let second = broker.request(ApprovalRequest {
+            id: ApprovalId::now(),
+            action: "write_file".to_owned(),
+            reason: "再问一次".to_owned(),
+            payload: json!({}),
+            timeout_secs: 1,
+        });
+        let decision = second.await.expect("规则命中应直接返回");
+        assert_eq!(
+            decision,
+            ApprovalDecision::Approve,
+            "规则命中走短路，不再等作答"
+        );
+        assert!(
+            store
+                .has_rule(broker.thread_id, "write_file")
+                .await
+                .unwrap(),
+            "approve_always 必须落库"
+        );
+    }
+}
