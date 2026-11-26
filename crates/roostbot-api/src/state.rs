@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
-    MemoryMarketStore, MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
-    PgApprovalStore, PgArtifactStore, PgMarketStore, PgMcpStore, PgThreadStore, PgUserStore,
-    PgWorkspaceStore, ThreadStore, UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, AutomationStore, MarketStore, McpStore, MemoryApprovalStore,
+    MemoryArtifactStore, MemoryAutomationStore, MemoryMarketStore, MemoryMcpStore,
+    MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
+    PgAutomationStore, PgMarketStore, PgMcpStore, PgThreadStore, PgUserStore, PgWorkspaceStore,
+    ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -41,6 +42,8 @@ pub struct Stores {
     pub user: Arc<dyn UserStore>,
     /// 审批与线程级放行规则。
     pub approval: Arc<dyn ApprovalStore>,
+    /// 自动化（定时任务）。
+    pub automations: Arc<dyn AutomationStore>,
     /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
     pub market: Arc<dyn MarketStore>,
 }
@@ -60,6 +63,7 @@ impl Stores {
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
                 user: Arc::new(PgUserStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
+                automations: Arc::new(PgAutomationStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
             },
             _ => Self {
@@ -69,6 +73,7 @@ impl Stores {
                 mcp: Arc::new(MemoryMcpStore::new()),
                 user: Arc::new(MemoryUserStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
+                automations: Arc::new(MemoryAutomationStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
             },
         }

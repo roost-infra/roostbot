@@ -52,6 +52,8 @@
 ## 7. 明确不做
 
 - 事件触发的复杂编排（v1 只做定时）
+- `target_kind = "bot"`（派活给 bot）：依赖批次 6。数据模型保留 `target_kind` 字段与白名单，
+  v1 传 `bot` 返回 400 `{"detail":{"code":"unsupported_target","hint":"v1 只支持 thread"}}`。
 
 ## 8. 通用门禁（每批都必须过）
 

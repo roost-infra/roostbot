@@ -2113,6 +2113,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dotenvy",
+ "roostbot-api",
  "roostbot-core",
  "roostbot-db",
  "roostbot-store",

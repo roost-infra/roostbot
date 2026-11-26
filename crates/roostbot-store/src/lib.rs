@@ -13,6 +13,7 @@
 
 pub mod approval;
 pub mod artifact;
+pub mod automation;
 pub mod market;
 pub mod mcp;
 pub mod thread;
@@ -26,6 +27,12 @@ pub use approval::{
 pub use artifact::{
     Artifact, ArtifactComment, ArtifactOrigin, ArtifactPatch, ArtifactStore, ArtifactVersion,
     MemoryArtifactStore, NewArtifact, PgArtifactStore,
+};
+pub use automation::{
+    Automation, AutomationExecution, AutomationFireJob, AutomationPatch, AutomationStore,
+    AutomationStoreError, ClaimedAutomation, CronError, CronSchedule, Delivery, ExecutionStatus,
+    ExecutionTrigger, MAX_CONSECUTIVE_FAILURES, MemoryAutomationStore, NewAutomation,
+    PgAutomationStore, TargetKind,
 };
 pub use market::{
     DOWN_AFTER_FAILURES, MarketCacheEntry, MarketHealth, MarketStore, MarketStoreError,

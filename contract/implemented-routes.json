@@ -221,6 +221,58 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/automations"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/automations"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/automations/executions"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/automations/delivery-options"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/automations/delivery-default"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/automations/{automation_id}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/automations/{automation_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/automations/{automation_id}/executions"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/automations/{automation_id}/pause"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/automations/{automation_id}/resume"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/automations/{automation_id}/trigger"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/automations/{automation_id}/executions/{execution_id}/skip"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/automations/{automation_id}/executions/{execution_id}/dismiss"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/mcp/vault/secrets"
   },
   {

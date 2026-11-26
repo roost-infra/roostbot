@@ -298,6 +298,26 @@ impl From<roostbot_store::StoreError> for ApiError {
     }
 }
 
+impl From<roostbot_store::AutomationStoreError> for ApiError {
+    fn from(err: roostbot_store::AutomationStoreError) -> Self {
+        use roostbot_store::AutomationStoreError;
+        match err {
+            AutomationStoreError::NotFound(_) => {
+                Self::not_found_with(json!({ "code": "automation_not_found" }))
+            }
+            AutomationStoreError::InvalidCron(reason) => Self::bad_request_with(json!({
+                "code": "invalid_cron",
+                "reason": reason,
+                "hint": "支持 m h dom mon dow；字段可用 *、*/n、数字与逗号列表",
+            })),
+            AutomationStoreError::Unavailable(_) => {
+                tracing::error!(error = %err, "自动化存储不可用");
+                Self::service_unavailable_with(json!({ "code": "automation_store_unavailable" }))
+            }
+        }
+    }
+}
+
 impl From<roostbot_store::ApprovalStoreError> for ApiError {
     fn from(err: roostbot_store::ApprovalStoreError) -> Self {
         use roostbot_store::ApprovalStoreError;
