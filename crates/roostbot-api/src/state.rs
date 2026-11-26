@@ -5,18 +5,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use roostbot_agent::model::Model;
-use roostbot_core::{Settings, WorkspaceId};
+use roostbot_core::{Integrations, Settings, WorkspaceId};
 use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BotStore, DiskMemoryStore, IntegrationStore,
     MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
-    MemoryBotStore, MemoryIntegrationStore, MemoryMarketStore, MemoryMcpStore,
+    MemoryBotStore, MemoryIntegrationStore, MemoryMarketStore, MemoryMcpStore, MemoryPluginStore,
     MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemoryThreadStore, MemoryUserStore,
     MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
-    PgIntegrationStore, PgMarketStore, PgMcpStore, PgShareLinkStore, PgSkillStore, PgThreadStore,
-    PgUserStore, PgWorkspaceStore, ShareLinkStore, SkillStore, ThreadStore, UserStore,
-    WorkspaceStore,
+    PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgThreadStore, PgUserStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
+    ThreadStore, UserStore, WorkspaceStore,
 };
 use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
@@ -58,6 +58,8 @@ pub struct Stores {
     pub memory: Arc<dyn MemoryStore>,
     /// 技能（用户级与工作区级）。
     pub skills: Arc<dyn SkillStore>,
+    /// 插件 / 页面插件 / 内容台（三表共用一个 trait）。
+    pub plugins: Arc<dyn PluginStore>,
     /// 分享链接（匿名只读入口的分享码）。批次 9a 新增。
     pub share_links: Arc<dyn ShareLinkStore>,
     /// 外部账号集成（微信 / OAuth / 连接应用）的凭据与上游退避窗口。
@@ -89,6 +91,7 @@ impl Stores {
                 integrations: Arc::new(PgIntegrationStore::new(pool.clone())),
                 memory: memory.clone(),
                 skills: Arc::new(PgSkillStore::new(pool.clone())),
+                plugins: Arc::new(PgPluginStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -104,6 +107,7 @@ impl Stores {
                 integrations: Arc::new(MemoryIntegrationStore::new()),
                 memory,
                 skills: Arc::new(MemorySkillStore::new()),
+                plugins: Arc::new(MemoryPluginStore::new()),
             },
         }
     }
@@ -151,6 +155,10 @@ pub struct AppState {
     /// **故意不进 [`Stores`]**：它是任务账本（批次 11 会和 computers 一起收口），
     /// 不是领域存储；有数据库才有，没有数据库时交棒降级为"超时失败"。
     pub command_jobs: Option<Arc<dyn CommandJobStore>>,
+    /// 外部集成的部署配置（`ROOSTBOT_CONSOLE_BASE_URL` 等，批次 12b）。
+    ///
+    /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
+    pub integrations: Arc<Integrations>,
     /// 构造失败的模型：下一次 `GET /v1/models` 标 `available: false`。
     failed_models: Arc<Mutex<HashSet<String>>>,
 }
@@ -168,6 +176,8 @@ pub struct AppStateBuilder {
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
     integrations: Option<Arc<dyn IntegrationStore>>,
+    /// 部署配置（与上面同名字段的区别见 [`AppState::integrations`]）。
+    config_integrations: Option<Arc<Integrations>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -248,6 +258,13 @@ impl AppStateBuilder {
         S: IntegrationStore + 'static,
     {
         self.integrations = Some(store);
+        self
+    }
+
+    /// 显式注入外部集成的部署配置。
+    #[must_use]
+    pub fn with_config_integrations(mut self, integrations: Arc<Integrations>) -> Self {
+        self.config_integrations = Some(integrations);
         self
     }
 
@@ -385,6 +402,9 @@ impl AppStateBuilder {
             admission: self.admission,
             runs: RunHub::new(),
             stores,
+            integrations: self
+                .config_integrations
+                .unwrap_or_else(|| Arc::new(Integrations::default())),
             secrets: self.secrets.unwrap_or_else(|| Arc::new(V1SecretBox)),
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             model_factory: self
@@ -488,6 +508,7 @@ impl AppState {
             approval: None,
             market: None,
             integrations: None,
+            config_integrations: None,
             memory: None,
             skills: None,
             catalog: None,

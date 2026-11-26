@@ -10,9 +10,11 @@
 pub mod approvals;
 pub mod artifacts;
 pub mod automations;
+pub mod billing;
 pub mod bots;
 pub mod calendar;
 pub mod connected_apps;
+pub mod content_desk;
 pub mod dm;
 pub mod features;
 pub mod files;
@@ -21,6 +23,7 @@ pub mod keys;
 pub mod knowledge;
 pub mod market;
 pub mod market_data;
+pub mod marketplace;
 pub mod mcp;
 pub mod mcp_vault;
 pub mod memo;
@@ -28,6 +31,8 @@ pub mod memory;
 pub mod models;
 pub mod news;
 pub mod oauth;
+pub mod page_plugins;
+pub mod plugins;
 pub mod providers;
 pub mod public;
 pub mod rooms;
@@ -124,6 +129,12 @@ pub fn modules() -> Vec<Module> {
         oauth::module(),
         connected_apps::module(),
         calendar::module(),
+        // 批次 12b：插件 / 市场 / 页面插件 / 内容台 / 计费转发。
+        plugins::module(),
+        marketplace::module(),
+        page_plugins::module(),
+        content_desk::module(),
+        billing::module(),
     ]
 }
 

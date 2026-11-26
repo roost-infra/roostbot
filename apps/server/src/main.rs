@@ -4,10 +4,11 @@
 //! 任何一步失败都必须**快速失败**，不要带着半初始化状态对外服务。
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context;
 use roostbot_api::AppState;
-use roostbot_core::Settings;
+use roostbot_core::{Integrations, Settings};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -26,6 +27,9 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
 
     let settings = Settings::from_env().context("读取配置失败")?;
+    // 外部集成配置（计费转发地址 / 市场静态清单）单独校验：写错了启动就失败，
+    // 而不是等到第一次查计费才 503。
+    let integrations = Integrations::from_env().context("读取集成配置失败")?;
     init_tracing(&settings.log_filter);
 
     tracing::info!(
@@ -49,7 +53,9 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let state = AppState::new(settings.clone(), db.clone());
+    let state = AppState::builder(settings.clone(), db.clone())
+        .with_config_integrations(Arc::new(integrations))
+        .build();
     let app = roostbot_api::router(state);
 
     let addr: SocketAddr = settings

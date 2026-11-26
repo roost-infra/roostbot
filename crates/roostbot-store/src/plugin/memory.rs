@@ -1,0 +1,379 @@
+//! 插件存储的内存实现：契约测试与无数据库模式。
+//!
+//! 语义与 Postgres 实现逐条对齐：
+//! - 同名插件 → [`PluginStoreError::Exists`]；超过上限 → `TooManyPlugins`；
+//! - `update_plugin` 保留 `enabled` 与 `installed_at`（换清单不等于重新安装）；
+//! - 页面插件 PATCH 是 upsert：省略的字段保持原值；
+//! - 内容台状态**每用户一行**，`content_desk_state` 重复调用不改 `updated_at`。
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use chrono::{SecondsFormat, Utc};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::plugin::{
+    ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, PagePlugin, PagePluginPatch, Plugin,
+    PluginManifest, PluginStore, PluginStoreError,
+};
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+#[derive(Debug, Default)]
+struct Data {
+    /// user_id → 插件名 → 插件。
+    plugins: BTreeMap<String, BTreeMap<String, Plugin>>,
+    /// user_id → plugin_id → 页面插件。
+    page_plugins: BTreeMap<String, BTreeMap<String, PagePlugin>>,
+    /// user_id → 内容台状态（单行）。
+    content_desk: BTreeMap<String, ContentDeskState>,
+}
+
+#[derive(Debug, Default)]
+pub struct MemoryPluginStore {
+    data: Mutex<Data>,
+}
+
+impl MemoryPluginStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
+        self.data.lock().expect("插件存储锁未被毒化")
+    }
+}
+
+fn from_new(id: Uuid, new: NewPlugin, timestamp: &str) -> Plugin {
+    Plugin {
+        id,
+        user_id: new.user_id,
+        workspace_id: new.workspace_id,
+        name: new.manifest.name.clone(),
+        version: new.manifest.version.clone(),
+        description: new.manifest.description.clone(),
+        manifest: new.manifest,
+        enabled: new.enabled,
+        installed_at: timestamp.to_owned(),
+        updated_at: timestamp.to_owned(),
+    }
+}
+
+fn apply_manifest(plugin: &mut Plugin, manifest: PluginManifest) {
+    plugin.name.clone_from(&manifest.name);
+    plugin.version.clone_from(&manifest.version);
+    plugin.description.clone_from(&manifest.description);
+    plugin.manifest = manifest;
+    plugin.updated_at = now();
+}
+
+#[async_trait]
+impl PluginStore for MemoryPluginStore {
+    async fn list_plugins(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Plugin>, PluginStoreError> {
+        let data = self.lock();
+        let mut found: Vec<Plugin> = data
+            .plugins
+            .get(user_id)
+            .map(|plugins| plugins.values().cloned().collect())
+            .unwrap_or_default();
+        // 与 PG 的 `order by installed_at desc, name asc` 一致。
+        found.sort_by(|left, right| {
+            right
+                .installed_at
+                .cmp(&left.installed_at)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        found.truncate(limit);
+        Ok(found)
+    }
+
+    async fn get_plugin(
+        &self,
+        user_id: &str,
+        name: &str,
+    ) -> Result<Option<Plugin>, PluginStoreError> {
+        Ok(self
+            .lock()
+            .plugins
+            .get(user_id)
+            .and_then(|plugins| plugins.get(name))
+            .cloned())
+    }
+
+    async fn create_plugin(&self, plugin: NewPlugin) -> Result<Plugin, PluginStoreError> {
+        let mut data = self.lock();
+        let plugins = data.plugins.entry(plugin.user_id.clone()).or_default();
+        if plugins.contains_key(&plugin.manifest.name) {
+            return Err(PluginStoreError::Exists(plugin.manifest.name));
+        }
+        if plugins.len() >= MAX_PLUGINS_PER_USER {
+            return Err(PluginStoreError::TooManyPlugins {
+                limit: MAX_PLUGINS_PER_USER,
+            });
+        }
+        let timestamp = now();
+        let stored = from_new(Uuid::now_v7(), plugin, &timestamp);
+        plugins.insert(stored.name.clone(), stored.clone());
+        Ok(stored)
+    }
+
+    async fn update_plugin(
+        &self,
+        user_id: &str,
+        name: &str,
+        plugin: NewPlugin,
+    ) -> Result<Plugin, PluginStoreError> {
+        let mut data = self.lock();
+        let stored = data
+            .plugins
+            .get_mut(user_id)
+            .and_then(|plugins| plugins.get_mut(name))
+            .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))?;
+        apply_manifest(stored, plugin.manifest);
+        Ok(stored.clone())
+    }
+
+    async fn set_plugin_enabled(
+        &self,
+        user_id: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<Plugin, PluginStoreError> {
+        let mut data = self.lock();
+        let stored = data
+            .plugins
+            .get_mut(user_id)
+            .and_then(|plugins| plugins.get_mut(name))
+            .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))?;
+        stored.enabled = enabled;
+        stored.updated_at = now();
+        Ok(stored.clone())
+    }
+
+    async fn delete_plugin(&self, user_id: &str, name: &str) -> Result<bool, PluginStoreError> {
+        let mut data = self.lock();
+        Ok(data
+            .plugins
+            .get_mut(user_id)
+            .and_then(|plugins| plugins.remove(name))
+            .is_some())
+    }
+
+    async fn list_page_plugins(&self, user_id: &str) -> Result<Vec<PagePlugin>, PluginStoreError> {
+        let data = self.lock();
+        Ok(data
+            .page_plugins
+            .get(user_id)
+            .map(|plugins| plugins.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn upsert_page_plugin(
+        &self,
+        user_id: &str,
+        plugin_id: &str,
+        patch: PagePluginPatch,
+    ) -> Result<PagePlugin, PluginStoreError> {
+        let mut data = self.lock();
+        let plugins = data.page_plugins.entry(user_id.to_owned()).or_default();
+        let timestamp = now();
+        if let Some(page) = plugins.get_mut(plugin_id) {
+            if let Some(enabled) = patch.enabled {
+                page.enabled = enabled;
+            }
+            if let Some(config) = patch.config {
+                page.config = config;
+            }
+            page.updated_at = timestamp;
+            return Ok(page.clone());
+        }
+        let page = PagePlugin {
+            plugin_id: plugin_id.to_owned(),
+            enabled: patch.enabled.unwrap_or(false),
+            config: patch.config.unwrap_or_else(|| json!({})),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        plugins.insert(plugin_id.to_owned(), page.clone());
+        Ok(page)
+    }
+
+    async fn content_desk_state(
+        &self,
+        user_id: &str,
+    ) -> Result<ContentDeskState, PluginStoreError> {
+        let mut data = self.lock();
+        if let Some(state) = data.content_desk.get(user_id) {
+            return Ok(state.clone());
+        }
+        let timestamp = now();
+        let state = ContentDeskState {
+            payload: json!({}),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        data.content_desk.insert(user_id.to_owned(), state.clone());
+        Ok(state)
+    }
+
+    async fn put_content_desk_state(
+        &self,
+        user_id: &str,
+        payload: Value,
+    ) -> Result<ContentDeskState, PluginStoreError> {
+        let mut data = self.lock();
+        let timestamp = now();
+        let created_at = data
+            .content_desk
+            .get(user_id)
+            .map_or_else(|| timestamp.clone(), |state| state.created_at.clone());
+        let state = ContentDeskState {
+            payload,
+            created_at,
+            updated_at: timestamp,
+        };
+        data.content_desk.insert(user_id.to_owned(), state.clone());
+        Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::PluginManifest;
+
+    fn manifest(name: &str, version: &str, permissions: &[&str]) -> PluginManifest {
+        PluginManifest::parse(&json!({
+            "name": name,
+            "version": version,
+            "tools": [{
+                "name": "run",
+                "description": "d",
+                "parameters": {"type": "object"}
+            }],
+            "permissions": permissions
+        }))
+        .expect("合法清单")
+    }
+
+    fn new_plugin(name: &str, version: &str, permissions: &[&str]) -> NewPlugin {
+        NewPlugin {
+            user_id: "user-alice".to_owned(),
+            workspace_id: None,
+            manifest: manifest(name, version, permissions),
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_name_is_conflict_and_update_keeps_enabled() {
+        let store = MemoryPluginStore::new();
+        let created = store
+            .create_plugin(new_plugin("market-brief", "1.0.0", &[]))
+            .await
+            .expect("安装");
+        assert!(created.enabled);
+
+        let duplicate = store
+            .create_plugin(new_plugin("market-brief", "1.0.1", &[]))
+            .await;
+        assert!(matches!(duplicate, Err(PluginStoreError::Exists(_))));
+
+        // 停用后换清单：enabled 与 installed_at 必须保留。
+        store
+            .set_plugin_enabled("user-alice", "market-brief", false)
+            .await
+            .expect("停用");
+        let updated = store
+            .update_plugin(
+                "user-alice",
+                "market-brief",
+                new_plugin("market-brief", "2.0.0", &["fs:write"]),
+            )
+            .await
+            .expect("更新");
+        assert_eq!(updated.version, "2.0.0");
+        assert!(!updated.enabled);
+        assert_eq!(updated.installed_at, created.installed_at);
+        assert!(updated.requires_approval());
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_user_and_removes_on_delete() {
+        let store = MemoryPluginStore::new();
+        store
+            .create_plugin(new_plugin("one", "1.0.0", &[]))
+            .await
+            .unwrap();
+        let mut other = new_plugin("two", "1.0.0", &[]);
+        other.user_id = "user-bob".to_owned();
+        store.create_plugin(other).await.unwrap();
+
+        let alice = store.list_plugins("user-alice", 10).await.unwrap();
+        assert_eq!(alice.len(), 1);
+        assert_eq!(alice[0].name, "one");
+
+        assert!(store.delete_plugin("user-alice", "one").await.unwrap());
+        assert!(!store.delete_plugin("user-alice", "one").await.unwrap());
+        assert!(
+            store
+                .list_plugins("user-alice", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn page_plugin_patch_merges_and_content_desk_is_idempotent() {
+        let store = MemoryPluginStore::new();
+        let created = store
+            .upsert_page_plugin(
+                "user-alice",
+                "content-desk",
+                PagePluginPatch {
+                    enabled: Some(true),
+                    config: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(created.enabled);
+        assert_eq!(created.config, json!({}));
+
+        let patched = store
+            .upsert_page_plugin(
+                "user-alice",
+                "content-desk",
+                PagePluginPatch {
+                    enabled: None,
+                    config: Some(json!({"layout": "wide"})),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(patched.enabled, "省略 enabled 不应改动它");
+        assert_eq!(patched.config, json!({"layout": "wide"}));
+
+        let first = store.content_desk_state("user-alice").await.unwrap();
+        let second = store.content_desk_state("user-alice").await.unwrap();
+        assert_eq!(first, second, "重复读取必须幂等");
+        assert_eq!(first.payload, json!({}));
+
+        let written = store
+            .put_content_desk_state("user-alice", json!({"draft": "x"}))
+            .await
+            .unwrap();
+        assert_eq!(written.payload, json!({"draft": "x"}));
+        assert_eq!(written.created_at, first.created_at);
+    }
+}

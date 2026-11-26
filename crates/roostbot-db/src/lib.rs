@@ -25,6 +25,10 @@ pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrat
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::market::{MarketCacheRow, MarketRepo};
+pub use repo::plugins::{
+    ContentDeskRepo, ContentDeskRow, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo,
+    PluginRow, PluginUpdateRow,
+};
 pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
 pub use repo::share_links::{NewShareLinkRow, ShareLinkRepo, ShareLinkRow, ShareLinkUpdateRow};

@@ -742,5 +742,69 @@
   {
     "method": "GET",
     "path": "/api/v1/calendar/earnings"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/plugins"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/plugins"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/plugins/upload"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/plugins/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/plugins/{name}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/plugins/{name}/enabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/plugins/{name}/export"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/plugins/{name}/update"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/plugins/{name}/update/upload"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/plugins/{name}/sse-upgrades"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/marketplace"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/page-plugins"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/page-plugins/{plugin_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/content-desk/state"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/content-desk/ops"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/billing/roost"
   }
 ]

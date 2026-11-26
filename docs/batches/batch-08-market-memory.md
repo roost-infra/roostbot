@@ -1,6 +1,6 @@
 # 批次 08：行情、记忆与技能
 
-> 状态：**未开始** ｜ 契约内路由 49 条：✅ 44 ／ ☐ 5 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 49 条：✅ 45 ／ ☐ 4 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 1（工作区）+ 批次 3（线程）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -43,7 +43,7 @@
 | ✅ | `GET` | `/api/v1/market/bots/{slug}` | web/src/pages/Store/api.ts:131 |
 | ✅ | `POST` | `/api/v1/market/bots/{slug}/install` | web/src/pages/Store/api.ts:146 |
 | ✅ | `GET` | `/api/v1/market/me/installs` | web/src/pages/Store/api.ts:153 |
-| ☐ | `GET` | `/api/v1/marketplace` | web/src/pages/ChatAgent/utils/api/marketplace.ts:82 |
+| ✅ | `GET` | `/api/v1/marketplace` | web/src/pages/ChatAgent/utils/api/marketplace.ts:82 |
 | ✅ | `DELETE` | `/api/v1/memo/user` | web/src/pages/ChatAgent/utils/api/memos.ts:111 |
 | ✅ | `GET` | `/api/v1/memo/user` | web/src/pages/ChatAgent/utils/api/memos.ts:60 |
 | ✅ | `GET` | `/api/v1/memo/user/download` | web/src/pages/ChatAgent/utils/api/memos.ts:135 |

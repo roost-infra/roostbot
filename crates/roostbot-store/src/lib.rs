@@ -19,6 +19,7 @@ pub mod integration;
 pub mod market;
 pub mod mcp;
 pub mod memory;
+pub mod plugin;
 pub mod share_link;
 pub mod skill;
 pub mod thread;
@@ -56,6 +57,12 @@ pub use mcp::{
     McpTransport, McpVaultSecret, MemoryMcpStore, PgMcpStore, revokes_approval_rules,
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
+pub use plugin::{
+    ContentDeskState, HIGH_RISK_PERMISSIONS, MAX_MANIFEST_BYTES, MAX_PLUGIN_TOOLS,
+    MAX_PLUGINS_PER_USER, MAX_UPLOAD_BYTES, ManifestError, MemoryPluginStore, NewPlugin,
+    PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore, Plugin, PluginManifest,
+    PluginStore, PluginStoreError, PluginTool, is_high_risk_permission, is_valid_plugin_name,
+};
 pub use share_link::{
     MemoryShareLinkStore, NewShareLink, PgShareLinkStore, SHARE_PERMISSION_READ, ShareLink,
     ShareLinkPatch, ShareLinkStore,

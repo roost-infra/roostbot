@@ -8,6 +8,7 @@ pub mod integrations;
 pub mod items;
 pub mod jobs;
 pub mod market;
+pub mod plugins;
 pub mod rooms;
 pub mod runs;
 pub mod share_links;

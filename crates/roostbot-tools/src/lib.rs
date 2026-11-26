@@ -11,6 +11,7 @@
 pub mod exec;
 pub mod fs;
 pub mod plan;
+pub mod plugin;
 pub mod subagent;
 
 pub use exec::{
@@ -25,6 +26,9 @@ pub use fs::{
     Usage, WORKSPACE_MEMORY_PREFIX, WriteFile, fs_tools,
 };
 pub use plan::{PlanState, UpdatePlan};
+pub use plugin::{
+    PLUGIN_TOOL_PREFIX, PluginTool, PluginToolSpec, plugin_tools, tool_name, with_plugin_tools,
+};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
 
 use std::sync::Arc;

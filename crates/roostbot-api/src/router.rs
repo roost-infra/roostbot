@@ -6,7 +6,8 @@
 //!
 //! 两条工程化例外：
 //! - **SSE 不设总超时**：长回合可能流几个小时，1 小时超时会把连接掐成误导性的 504；
-//! - **请求体上限按路径区分**：JSON 2 MiB，文件上传 64 MiB（见 [`body_limit_for`]）。
+//! - **请求体上限按路径区分**：JSON 2 MiB，工作区文件上传 64 MiB，
+//!   插件上传 4 MiB（base64 膨胀，见 [`body_limit_for`]）。
 //!
 //! 注意 **不做 gzip 包装**：SSE 压缩会破坏增量输出，Python 版也是选择性压缩。
 
@@ -36,6 +37,12 @@ pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// 文件上传的请求体上限：64 MiB。
 pub const UPLOAD_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
+/// 插件上传的请求体上限：4 MiB。
+///
+/// 插件文件本身 ≤ 2 MiB（base64 解码后），但 v1 的传输是 **JSON + base64**
+/// （膨胀 4/3 ≈ 2.7 MiB），按 2 MiB 卡会把合法上限挡在门口。
+pub const PLUGIN_UPLOAD_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
 /// 路径是否排除在 [`TimeoutLayer`] 之外。
 ///
 /// 规则：去掉尾斜杠后以 `/events` 结尾的路径是 SSE 长连接，不能有总超时。
@@ -46,13 +53,17 @@ pub fn is_timeout_excluded(path: &str) -> bool {
 
 /// 路径对应的请求体上限。
 ///
-/// 规则：去掉尾斜杠后以 `/files/upload` 结尾 → 64 MiB，其余 → 2 MiB。
-///
-/// 上传路由还没实现（另一分支在做），这里先只提供判定函数；实现落地时直接接上即可。
+/// 规则（去掉尾斜杠后）：
+/// - 以 `/files/upload` 结尾 → 64 MiB（工作区文件）；
+/// - 以 `/upload` 结尾 → 4 MiB（插件清单上传，base64 信封）；
+/// - 其余 → 2 MiB。
 #[must_use]
 pub fn body_limit_for(path: &str) -> usize {
-    if path.trim_end_matches('/').ends_with("/files/upload") {
+    let path = path.trim_end_matches('/');
+    if path.ends_with("/files/upload") {
         UPLOAD_BODY_LIMIT
+    } else if path.ends_with("/upload") {
+        PLUGIN_UPLOAD_BODY_LIMIT
     } else {
         DEFAULT_BODY_LIMIT
     }
@@ -157,6 +168,15 @@ mod tests {
             "上传路由必须放宽到 64 MiB"
         );
         assert_eq!(body_limit_for("/api/v1/files/upload/"), 64 * 1024 * 1024);
+        // 插件上传：base64 信封需要比 2 MiB 略宽。
+        assert_eq!(
+            body_limit_for("/api/v1/plugins/upload"),
+            PLUGIN_UPLOAD_BODY_LIMIT
+        );
+        assert_eq!(
+            body_limit_for("/api/v1/plugins/{name}/update/upload"),
+            PLUGIN_UPLOAD_BODY_LIMIT
+        );
         assert_eq!(
             body_limit_for("/api/v1/threads/{id}/messages"),
             2 * 1024 * 1024
@@ -166,6 +186,8 @@ mod tests {
         for route in all_routes() {
             let expected = if route.path.ends_with("/files/upload") {
                 UPLOAD_BODY_LIMIT
+            } else if route.path.ends_with("/upload") {
+                PLUGIN_UPLOAD_BODY_LIMIT
             } else {
                 DEFAULT_BODY_LIMIT
             };

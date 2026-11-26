@@ -1,6 +1,6 @@
 # 批次 12：外部集成（除 claude-code）
 
-> 状态：**未开始** ｜ 契约内路由 33 条：✅ 17 ／ ☐ 16 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 33 条：✅ 33 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 2（用户/密钥）+ 批次 5（工作区级配置）+ 批次 9a（features 开关）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -20,34 +20,34 @@
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
-| ☐ | `GET` | `/api/v1/billing/roost` | web/src/lib/roostBilling.ts:16 |
+| ✅ | `GET` | `/api/v1/billing/roost` | web/src/lib/roostBilling.ts:16 |
 | ✅ | `GET` | `/api/v1/calendar/earnings` | web/src/pages/Dashboard/utils/api.ts:504 |
 | ✅ | `GET` | `/api/v1/connected-apps` | web/src/pages/Apps/api.ts:36 |
 | ✅ | `POST` | `/api/v1/connected-apps/{slug}/connect` | web/src/pages/Apps/api.ts:57 |
 | ✅ | `DELETE` | `/api/v1/connected-apps/accounts/{account_id}` | web/src/pages/Apps/api.ts:65 |
 | ✅ | `DELETE` | `/api/v1/connected-apps/key` | web/src/pages/Apps/api.ts:48 |
 | ✅ | `PUT` | `/api/v1/connected-apps/key` | web/src/pages/Apps/api.ts:41 |
-| ☐ | `POST` | `/api/v1/content-desk/ops` | web/src/pages/ContentDesk/ContentDesk.tsx:69 |
-| ☐ | `GET` | `/api/v1/content-desk/state` | web/src/pages/ContentDesk/ContentDesk.tsx:59 |
-| ☐ | `GET` | `/api/v1/marketplace` | web/src/pages/ChatAgent/utils/api/marketplace.ts:82 |
+| ✅ | `POST` | `/api/v1/content-desk/ops` | web/src/pages/ContentDesk/ContentDesk.tsx:69 |
+| ✅ | `GET` | `/api/v1/content-desk/state` | web/src/pages/ContentDesk/ContentDesk.tsx:59 |
+| ✅ | `GET` | `/api/v1/marketplace` | web/src/pages/ChatAgent/utils/api/marketplace.ts:82 |
 | ✅ | `DELETE` | `/api/v1/oauth/{key}` | web/src/api/oauth.ts:108 |
 | ✅ | `POST` | `/api/v1/oauth/{key}/device/initiate` | web/src/api/oauth.ts:112 |
 | ✅ | `POST` | `/api/v1/oauth/{key}/device/poll` | web/src/api/oauth.ts:124 |
 | ✅ | `GET` | `/api/v1/oauth/{key}/status` | web/src/api/oauth.ts:103 |
 | ✅ | `POST` | `/api/v1/oauth/claude/callback` | web/src/api/oauth.ts:152 |
 | ✅ | `POST` | `/api/v1/oauth/claude/initiate` | web/src/api/oauth.ts:143 |
-| ☐ | `GET` | `/api/v1/page-plugins` | web/src/plugins/api.ts:13 |
-| ☐ | `PATCH` | `/api/v1/page-plugins/{plugin_id}` | web/src/plugins/api.ts:19 |
-| ☐ | `GET` | `/api/v1/plugins` | web/src/pages/ChatAgent/utils/api/plugins.ts:186 |
-| ☐ | `POST` | `/api/v1/plugins` | web/src/pages/ChatAgent/utils/api/plugins.ts:210 |
-| ☐ | `DELETE` | `/api/v1/plugins/{name}` | web/src/pages/ChatAgent/utils/api/plugins.ts:299 |
-| ☐ | `GET` | `/api/v1/plugins/{name}` | web/src/pages/ChatAgent/utils/api/plugins.ts:192 |
-| ☐ | `PATCH` | `/api/v1/plugins/{name}/enabled` | web/src/pages/ChatAgent/utils/api/plugins.ts:276 |
-| ☐ | `GET` | `/api/v1/plugins/{name}/export` | web/src/pages/ChatAgent/utils/api/plugins.ts:310 |
-| ☐ | `POST` | `/api/v1/plugins/{name}/sse-upgrades` | web/src/pages/ChatAgent/utils/api/plugins.ts:288 |
-| ☐ | `POST` | `/api/v1/plugins/{name}/update` | web/src/pages/ChatAgent/utils/api/plugins.ts:251 |
-| ☐ | `POST` | `/api/v1/plugins/{name}/update/upload` | web/src/pages/ChatAgent/utils/api/plugins.ts:267 |
-| ☐ | `POST` | `/api/v1/plugins/upload` | web/src/pages/ChatAgent/utils/api/plugins.ts:229 |
+| ✅ | `GET` | `/api/v1/page-plugins` | web/src/plugins/api.ts:13 |
+| ✅ | `PATCH` | `/api/v1/page-plugins/{plugin_id}` | web/src/plugins/api.ts:19 |
+| ✅ | `GET` | `/api/v1/plugins` | web/src/pages/ChatAgent/utils/api/plugins.ts:186 |
+| ✅ | `POST` | `/api/v1/plugins` | web/src/pages/ChatAgent/utils/api/plugins.ts:210 |
+| ✅ | `DELETE` | `/api/v1/plugins/{name}` | web/src/pages/ChatAgent/utils/api/plugins.ts:299 |
+| ✅ | `GET` | `/api/v1/plugins/{name}` | web/src/pages/ChatAgent/utils/api/plugins.ts:192 |
+| ✅ | `PATCH` | `/api/v1/plugins/{name}/enabled` | web/src/pages/ChatAgent/utils/api/plugins.ts:276 |
+| ✅ | `GET` | `/api/v1/plugins/{name}/export` | web/src/pages/ChatAgent/utils/api/plugins.ts:310 |
+| ✅ | `POST` | `/api/v1/plugins/{name}/sse-upgrades` | web/src/pages/ChatAgent/utils/api/plugins.ts:288 |
+| ✅ | `POST` | `/api/v1/plugins/{name}/update` | web/src/pages/ChatAgent/utils/api/plugins.ts:251 |
+| ✅ | `POST` | `/api/v1/plugins/{name}/update/upload` | web/src/pages/ChatAgent/utils/api/plugins.ts:267 |
+| ✅ | `POST` | `/api/v1/plugins/upload` | web/src/pages/ChatAgent/utils/api/plugins.ts:229 |
 | ✅ | `GET` | `/api/v1/wechat/qr-status` | web/src/pages/Settings/panels/WeChatTab.tsx:85 |
 | ✅ | `GET` | `/api/v1/wechat/qrcode` | web/src/pages/Settings/panels/WeChatTab.tsx:76 |
 | ✅ | `GET` | `/api/v1/wechat/recent` | web/src/pages/Settings/panels/WeChatTab.tsx:55 |
