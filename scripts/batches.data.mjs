@@ -361,4 +361,60 @@ export const BATCHES = [
     deps: '批次 10（执行面/Provider） + feat/sandbox-providers',
     outOfScope: ['机器组（一用户多机并行）', '跨机器迁移工作区（move 另算）'],
   },
+
+  {
+    id: '12',
+    slug: 'external-integrations',
+    title: '外部集成（除 claude-code）',
+    status: '未开始',
+    patterns: [
+      /^\/api\/v1\/wechat/,
+      /^\/api\/v1\/oauth/,
+      /^\/api\/v1\/connected-apps/,
+      /^\/api\/v1\/calendar/,
+      /^\/api\/v1\/plugins/,
+      /^\/api\/v1\/marketplace/,
+      /^\/api\/v1\/page-plugins/,
+      /^\/api\/v1\/content-desk/,
+      /^\/api\/v1\/billing/,
+    ],
+    goal:
+      '把需要外部账号的集成做成"有配置就通、没配置就诚实 503"的控制面。' +
+      '范围：微信扫码绑定、OAuth（含 Claude 登录回调）、连接应用、财报日历、' +
+      '插件安装/启停/导出、市场、页面插件、内容台、计费查询。' +
+      'claude-code 的机器绑定不在本批（属批次 11）。',
+    tables: [
+      '`integration_accounts(user_id, provider, account_ref, ciphertext, fingerprint, status, created_at)`（微信 / OAuth / 连接应用共用）',
+      '`plugins(id, user_id, workspace_id, name, version, manifest jsonb, enabled, installed_at)`',
+      '`page_plugins(id, user_id, plugin_id, enabled, config jsonb)`',
+      '`content_desk_state(user_id, payload jsonb)`（v1 单行 upsert）',
+    ],
+    constraints: [
+      '**没配置就 503 `integration_unconfigured`，绝不返回假成功或空数组**；' +
+        '上游地址与凭据全部来自配置（`ROOSTBOT_<PROVIDER>_BASE_URL` / `_CLIENT_ID` / `_SECRET`）。',
+      '外部凭据与 `user_api_keys` 同级：密文 + 指纹，永不回显；响应只给 `account_ref` 与状态。',
+      '所有 webhook / callback **必须验签**；没有验签或验签失败一律 401（含 `oauth/*/callback`）。',
+      '第三方调用要有超时与退避；429 按 `Retry-After` 冷却，窗口内不再打上游（照批次 8a 的做法）。',
+      '`billing/*` 只转发 `roost-console`（`ROOSTBOT_CONSOLE_BASE_URL`），**不建计费表**。',
+      '插件的 `manifest` 需要严格 schema（name/version/tools[]），非法清单 400 `invalid_manifest`；' +
+        '插件工具只有 `enabled` 时才进 ToolSurface。',
+      '`plugins/{name}/sse-upgrades` 是流式升级日志：未实现时返回 501，不要伪造进度。',
+    ],
+    acceptance: [
+      '未配置微信 → GET /wechat/status 返回 configured=false，POST /wechat/qrcode 503',
+      'OAuth callback 缺签名 → 401；签名正确但 state 不匹配 → 400 `invalid_state`',
+      '连接应用列表不含任何密文/凭据；删除账号后列表少一条',
+      '插件上传非法 manifest → 400 invalid_manifest；合法 → 201 且 GET 列表可见',
+      '插件 enabled=false 时其工具不出现在 ToolSurface',
+      'GET /billing/roost 在未配 console 时 503；配了则转发并原样返回',
+      '所有集成路由在 `features` 里按配置反映可用性',
+    ],
+    risks: [
+      '微信扫码登录有真实账号依赖，测试只能靠假上游（扫码轮询状态机要单独测）。',
+      '插件工具进 ToolSurface 会扩大攻击面：manifest 里的命令/URL 必须过策略与审批。',
+      'OAuth 的 device flow 与 callback 两条路径状态机不同，别混用。',
+    ],
+    deps: '批次 2（用户/密钥）+ 批次 5（工作区级配置）+ 批次 9a（features 开关）',
+    outOfScope: ['claude-code 的机器绑定与登录流程（批次 11）', '真实第三方账号的联调', '计费逻辑本体（roost-console）'],
+  },
 ];

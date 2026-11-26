@@ -24,6 +24,7 @@
 | 09 | 支线集成 | 未开始 | [batch-09-integrations.md](./batch-09-integrations.md) |
 | 10 | 容器与执行面 | 进行中（provider 层已完成） | [batch-10-container-exec.md](./batch-10-container-exec.md) |
 | 11 | 电脑（Computer 产品层） | 未开始 | [batch-11-computers.md](./batch-11-computers.md) |
+| 12 | 外部集成（除 claude-code） | 未开始 | [batch-12-external-integrations.md](./batch-12-external-integrations.md) |
 
 ## 3. 依赖关系
 
