@@ -1,0 +1,18 @@
+[package]
+name = "roostbot-store"
+description = "线程持久化与历史投影（骨架）。抄 Codex 的 thread-store：存储中立 trait + projection。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-core = { workspace = true }
+roostbot-protocol = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,20 @@
+[package]
+name = "roostbot-compaction"
+description = "上下文压缩（骨架）：预算计算与摘要调用分离，形状同 Codex 的 compact*.rs。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-agent = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

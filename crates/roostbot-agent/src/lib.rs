@@ -5,6 +5,7 @@
 //! - 中间件只有 6 个钩子，按顺序执行；钩子返回 `Flow` 决定继续 / 停止 / 中断；
 //! - 事件通过 `EventSink` 发出，与传输层（SSE / WebSocket）解耦。
 
+pub mod approval;
 pub mod engine;
 pub mod event;
 pub mod message;
@@ -14,6 +15,9 @@ pub mod sink;
 pub mod subagent;
 pub mod tool;
 
+pub use approval::{
+    ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalId, ApprovalRequest, DenyAllBroker,
+};
 pub use engine::{Engine, EngineError, EngineOutcome};
 pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutcome};
 pub use message::{Message, Role, ToolCall};

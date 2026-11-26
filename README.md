@@ -39,6 +39,13 @@ just worker        # 另开一个终端跑后台任务
 | `roostbot-agent` | agent 循环、消息、工具协议、中间件、子代理协议 | core, protocol |
 | `roostbot-tools` | 具体工具实现（多 agent 协作四件套） | agent, core |
 | `roostbot-wire` | 内部事件 → 线上帧的映射（纯函数，可单测） | agent, protocol |
+| `roostbot-config` | 分层配置 + 溯源（骨架） | serde |
+| `roostbot-policy` | 沙箱策略 / 命令规则 / guardian（骨架） | serde |
+| `roostbot-store` | 线程持久化 trait + 历史投影（骨架） | core, protocol |
+| `roostbot-exec` | 执行后端 trait（骨架，拒绝执行） | policy |
+| `roostbot-patch` | 补丁格式解析（骨架） | 无 |
+| `roostbot-code-mode` | 脚本调工具的运行时 trait（骨架） | agent |
+| `roostbot-compaction` | 预算与摘要分层（骨架） | agent |
 | `roostbot-api` | 路由、鉴权、错误映射、SSE 适配 | 以上全部 |
 | `roostbot-server` | 进程入口（装配 + 优雅关停） | api, db |
 | `roostbot-worker` | 后台任务进程 | db |
@@ -48,6 +55,9 @@ just worker        # 另开一个终端跑后台任务
 
 多 agent 与"两套协议"的设计参考了本机 Codex 源码，取舍记录在
 `docs/design/codex-notes.md`、ADR 0006（多 agent）与 ADR 0007（事件分层）。
+
+还没实现、只搭了骨架的设计（配置分层、审批、沙箱策略、命令规则、补丁、执行后端、
+历史投影、压缩、代码模式、guardian）见 `docs/design/skeletons.md`，里面列了每项"已搭什么 / 待实现什么 / 优先级"。
 
 ## 约定
 

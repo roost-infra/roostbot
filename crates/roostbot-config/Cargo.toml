@@ -1,0 +1,16 @@
+[package]
+name = "roostbot-config"
+description = "分层配置 + 溯源。抄 Codex 的 ConfigLayerStack：每层带来源，能回答「这个值从哪来」。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
