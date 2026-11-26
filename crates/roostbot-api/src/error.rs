@@ -51,18 +51,32 @@ pub enum ApiError {
         model: String,
         reason: String,
     },
+    /// 制品不存在（404 + 对象 form 的 detail）。
+    ArtifactNotFound(String),
+    /// 无权修改该制品/评论（403 + 对象 form 的 detail）。
+    ArtifactForbidden,
+    /// 目录制品超过上限（400 + 对象 form 的 detail）。
+    ArtifactTooLarge {
+        reason: &'static str,
+    },
+    /// 制品路径非法/不存在（400 + 对象 form 的 detail）。
+    InvalidPath(String),
 }
 
 impl ApiError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_) | Self::PathInvalid { .. } | Self::ModelUnavailable { .. } => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::BadRequest(_)
+            | Self::PathInvalid { .. }
+            | Self::ModelUnavailable { .. }
+            | Self::ArtifactTooLarge { .. }
+            | Self::InvalidPath(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) | Self::WriteDenied => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Forbidden(_) | Self::WriteDenied | Self::ArtifactForbidden => {
+                StatusCode::FORBIDDEN
+            }
+            Self::NotFound(_) | Self::ArtifactNotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_)
             | Self::TurnInProgress { .. }
             | Self::DirectoryNotEmpty
@@ -85,12 +99,16 @@ impl ApiError {
             | Self::TooManyRequests(d)
             | Self::ServiceUnavailable(d)
             | Self::NotImplemented(d)
-            | Self::Internal(d) => d,
+            | Self::Internal(d)
+            | Self::ArtifactNotFound(d)
+            | Self::InvalidPath(d) => d,
             Self::TurnInProgress { .. } => "该线程已有在跑的回合",
             Self::PathInvalid { .. } => "路径非法",
             Self::ModelUnavailable { message, .. } => message,
             Self::ModelImmutable { .. } => "线程的模型不可更改",
             Self::ModelInitFailed { .. } => "模型初始化失败",
+            Self::ArtifactForbidden => "无权操作该制品",
+            Self::ArtifactTooLarge { reason } => reason,
             Self::WriteDenied => "写入被策略禁止",
             Self::DirectoryNotEmpty => "目录非空",
         }
@@ -128,6 +146,19 @@ impl ApiError {
             Self::ModelInitFailed { model, reason } => serde_json::json!({
                 "code": "model_init_failed",
                 "model": model,
+                "reason": reason,
+            }),
+            Self::ArtifactNotFound(artifact_id) => serde_json::json!({
+                "code": "artifact_not_found",
+                "artifact_id": artifact_id,
+            }),
+            Self::ArtifactForbidden => serde_json::json!({ "code": "artifact_forbidden" }),
+            Self::ArtifactTooLarge { reason } => serde_json::json!({
+                "code": "artifact_too_large",
+                "reason": reason,
+            }),
+            Self::InvalidPath(reason) => serde_json::json!({
+                "code": "invalid_path",
                 "reason": reason,
             }),
             Self::PathInvalid { reason } => serde_json::json!({
@@ -213,6 +244,9 @@ impl From<roostbot_store::StoreError> for ApiError {
             StoreError::NotFound(_)
             | StoreError::WorkspaceNotFound(_)
             | StoreError::UserNotFound => Self::NotFound(err.to_string()),
+            StoreError::ArtifactNotFound(artifact_id) => {
+                Self::ArtifactNotFound(artifact_id.to_string())
+            }
             StoreError::Conflict(_) => Self::Conflict(err.to_string()),
             StoreError::Unavailable(_) => {
                 tracing::error!(error = %err, "线程存储不可用");

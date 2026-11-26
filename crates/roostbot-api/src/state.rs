@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgThreadStore, PgUserStore,
-    PgWorkspaceStore, ThreadStore, UserStore, WorkspaceStore,
+    ArtifactStore, MemoryArtifactStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
+    PgArtifactStore, PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore, UserStore,
+    WorkspaceStore,
 };
 use sqlx::PgPool;
 
 use crate::admission::Admission;
+use crate::artifacts::{ArtifactBlobs, ArtifactSource, DirArtifactBlobs, DirWorkspaceSource};
 use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
     ProviderModelFactory,
@@ -41,6 +43,12 @@ pub struct AppState {
     pub model_factory: Arc<dyn ModelFactory>,
     /// 工作区元数据。选择逻辑与 [`ThreadStore`] 相同。
     pub workspaces: Arc<dyn WorkspaceStore>,
+    /// 制品元数据（分享码、版本、评论）。选择规则与 [`Self::store`] 相同。
+    pub artifacts: Arc<dyn ArtifactStore>,
+    /// 读工作区文件。批次 1 合并后可换成读 `workspaces.root_path`（见 `artifacts/source.rs`）。
+    pub artifact_source: Arc<dyn ArtifactSource>,
+    /// 快照落盘目录。
+    pub artifact_blobs: Arc<dyn ArtifactBlobs>,
     /// 线程首次选定的模型。
     ///
     /// v1 的限制：`ThreadStore` 还没有写 `settings` 的接口，所以这里在进程内记录一份
@@ -59,9 +67,10 @@ impl AppState {
     #[must_use]
     pub fn with_admission(settings: Settings, db: Option<PgPool>, admission: Admission) -> Self {
         let store = default_store(&settings, db.as_ref());
+        let artifacts = default_artifact_store(&settings, db.as_ref());
         let catalog = Arc::new(load_catalog());
         let factory: Arc<dyn ModelFactory> = Arc::new(ProviderModelFactory);
-        Self::with_model_factory(settings, db, admission, store, catalog, factory)
+        Self::with_artifacts(settings, db, admission, store, artifacts, catalog, factory)
     }
 
     /// 兼容旧调用方（测试）：固定返回同一个模型，目录用默认加载结果。
@@ -75,16 +84,40 @@ impl AppState {
     ) -> Self {
         let catalog = Arc::new(load_catalog());
         let factory: Arc<dyn ModelFactory> = Arc::new(FixedModelFactory::new(model));
-        Self::with_model_factory(settings, db, admission, store, catalog, factory)
+        let artifacts = default_artifact_store(&settings, db.as_ref());
+        Self::with_artifacts(settings, db, admission, store, artifacts, catalog, factory)
     }
 
-    /// 显式注入全部组件（测试用：内存存储 + 自定义目录 + 假工厂）。
+    /// 兼容旧调用方：制品存储按默认规则构造。
     #[must_use]
     pub fn with_model_factory(
         settings: Settings,
         db: Option<PgPool>,
         admission: Admission,
         store: Arc<dyn ThreadStore>,
+        catalog: Arc<ModelCatalog>,
+        model_factory: Arc<dyn ModelFactory>,
+    ) -> Self {
+        let artifacts = default_artifact_store(&settings, db.as_ref());
+        Self::with_artifacts(
+            settings,
+            db,
+            admission,
+            store,
+            artifacts,
+            catalog,
+            model_factory,
+        )
+    }
+
+    /// 显式注入全部组件（测试用：内存存储 + 自定义目录 + 假工厂）。
+    #[must_use]
+    pub fn with_artifacts(
+        settings: Settings,
+        db: Option<PgPool>,
+        admission: Admission,
+        store: Arc<dyn ThreadStore>,
+        artifacts: Arc<dyn ArtifactStore>,
         catalog: Arc<ModelCatalog>,
         model_factory: Arc<dyn ModelFactory>,
     ) -> Self {
@@ -102,6 +135,9 @@ impl AppState {
             catalog,
             model_factory,
             workspaces,
+            artifacts,
+            artifact_source: Arc::new(DirWorkspaceSource::from_env()),
+            artifact_blobs: Arc::new(DirArtifactBlobs::from_env()),
             failed_models: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -134,6 +170,26 @@ impl AppState {
             .lock()
             .expect("失败模型表锁未被毒化")
             .contains(key)
+    }
+
+    /// 显式注入制品来源（测试用假实现）。
+    #[must_use]
+    pub fn with_artifact_source<S>(mut self, source: Arc<S>) -> Self
+    where
+        S: ArtifactSource + 'static,
+    {
+        self.artifact_source = source;
+        self
+    }
+
+    /// 显式注入了快照落盘实现（测试用假实现）。
+    #[must_use]
+    pub fn with_artifact_blobs<B>(mut self, blobs: Arc<B>) -> Self
+    where
+        B: ArtifactBlobs + 'static,
+    {
+        self.artifact_blobs = blobs;
+        self
     }
 
     /// 显式注入工作区存储（测试要预置数据或换实现时用）。
@@ -216,6 +272,14 @@ fn default_user_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn UserS
     match (settings.database_url.is_some(), db) {
         (true, Some(pool)) => Arc::new(PgUserStore::new(pool.clone())),
         _ => Arc::new(MemoryUserStore::new()),
+    }
+}
+
+/// 制品存储选择：与 [`default_store`] 同一套规则。
+fn default_artifact_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn ArtifactStore> {
+    match (settings.database_url.is_some(), db) {
+        (true, Some(pool)) => Arc::new(PgArtifactStore::new(pool.clone())),
+        _ => Arc::new(MemoryArtifactStore::new()),
     }
 }
 

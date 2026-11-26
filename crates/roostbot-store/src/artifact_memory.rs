@@ -1,0 +1,403 @@
+//! 制品存储的内存实现：契约测试与无数据库模式。
+//!
+//! 语义与 Postgres 实现保持一致：
+//! - `append_version` 只接受 `latest_seq + 1`；
+//! - 评论软删：行还在，列表过滤 `deleted_at`；
+//! - `unread_count` 比较 `created_at > last_read_at`，没有读取记录时全部未读。
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use chrono::{SecondsFormat, Utc};
+use roostbot_core::ThreadId;
+use uuid::Uuid;
+
+use crate::StoreError;
+use crate::artifact::{
+    Artifact, ArtifactComment, ArtifactPatch, ArtifactStore, ArtifactVersion, NewArtifact,
+};
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+#[derive(Debug, Default)]
+pub struct MemoryArtifactStore {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    artifacts: HashMap<Uuid, Artifact>,
+    versions: HashMap<Uuid, Vec<ArtifactVersion>>,
+    comments: HashMap<Uuid, Vec<ArtifactComment>>,
+    /// `(artifact_id, user_id)` → `last_read_at`。
+    reads: HashMap<(Uuid, String), String>,
+}
+
+impl MemoryArtifactStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn artifact(inner: &Inner, artifact_id: Uuid) -> Result<Artifact, StoreError> {
+        inner
+            .artifacts
+            .get(&artifact_id)
+            .cloned()
+            .ok_or(StoreError::ArtifactNotFound(artifact_id))
+    }
+}
+
+#[async_trait]
+impl ArtifactStore for MemoryArtifactStore {
+    async fn create(&self, artifact: NewArtifact) -> Result<Artifact, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        if inner.artifacts.contains_key(&artifact.id) {
+            return Err(StoreError::Conflict(format!("制品已存在: {}", artifact.id)));
+        }
+        let timestamp = now();
+        let stored = Artifact {
+            id: artifact.id,
+            workspace_id: artifact.workspace_id,
+            path: artifact.path,
+            name: artifact.name,
+            title: artifact.title,
+            label: artifact.label,
+            code: None,
+            shared_at: None,
+            keep_updated: artifact.keep_updated,
+            latest_seq: 0,
+            bound_thread_id: None,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        inner.artifacts.insert(stored.id, stored.clone());
+        inner.versions.insert(stored.id, Vec::new());
+        inner.comments.insert(stored.id, Vec::new());
+        Ok(stored)
+    }
+
+    async fn get(&self, artifact_id: Uuid) -> Result<Artifact, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        Self::artifact(&inner, artifact_id)
+    }
+
+    async fn update(
+        &self,
+        artifact_id: Uuid,
+        patch: ArtifactPatch,
+    ) -> Result<Artifact, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let artifact = inner
+            .artifacts
+            .get_mut(&artifact_id)
+            .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
+        if let Some(title) = patch.title {
+            artifact.title = title;
+        }
+        if let Some(label) = patch.label {
+            artifact.label = label;
+        }
+        if let Some(keep_updated) = patch.keep_updated {
+            artifact.keep_updated = keep_updated;
+        }
+        artifact.updated_at = now();
+        Ok(artifact.clone())
+    }
+
+    async fn set_binding(
+        &self,
+        artifact_id: Uuid,
+        thread_id: Option<ThreadId>,
+    ) -> Result<Artifact, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let artifact = inner
+            .artifacts
+            .get_mut(&artifact_id)
+            .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
+        artifact.bound_thread_id = thread_id.map(|id| id.as_uuid());
+        artifact.updated_at = now();
+        Ok(artifact.clone())
+    }
+
+    async fn set_share(
+        &self,
+        artifact_id: Uuid,
+        code: Option<String>,
+    ) -> Result<Artifact, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        if let Some(code) = &code
+            && inner
+                .artifacts
+                .values()
+                .any(|other| other.id != artifact_id && other.code.as_ref() == Some(code))
+        {
+            return Err(StoreError::Conflict("分享码冲突".to_owned()));
+        }
+        let artifact = inner
+            .artifacts
+            .get_mut(&artifact_id)
+            .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
+        artifact.shared_at = code.as_ref().map(|_| now());
+        artifact.code = code;
+        artifact.updated_at = now();
+        Ok(artifact.clone())
+    }
+
+    async fn append_version(
+        &self,
+        version: ArtifactVersion,
+        code: String,
+    ) -> Result<Artifact, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        if inner
+            .artifacts
+            .values()
+            .any(|other| other.id != version.artifact_id && other.code.as_deref() == Some(&code))
+        {
+            return Err(StoreError::Conflict("分享码冲突".to_owned()));
+        }
+        let latest_seq = inner
+            .artifacts
+            .get(&version.artifact_id)
+            .map(|artifact| artifact.latest_seq)
+            .ok_or(StoreError::ArtifactNotFound(version.artifact_id))?;
+        if version.seq != latest_seq + 1 {
+            return Err(StoreError::Conflict(format!(
+                "版本号不连续: 期望 {}，收到 {}",
+                latest_seq + 1,
+                version.seq
+            )));
+        }
+        let versions = inner.versions.entry(version.artifact_id).or_default();
+        if versions.iter().any(|existing| existing.seq == version.seq) {
+            return Err(StoreError::Conflict(format!("版本已存在: {}", version.seq)));
+        }
+        let mut version = version;
+        version.published_at = now();
+        versions.push(version.clone());
+        let artifact = inner
+            .artifacts
+            .get_mut(&version.artifact_id)
+            .ok_or(StoreError::ArtifactNotFound(version.artifact_id))?;
+        artifact.latest_seq = version.seq;
+        artifact.code = Some(code);
+        artifact.shared_at = Some(version.published_at.clone());
+        artifact.updated_at = now();
+        Ok(artifact.clone())
+    }
+
+    async fn latest_version(
+        &self,
+        artifact_id: Uuid,
+    ) -> Result<Option<ArtifactVersion>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        Ok(inner
+            .versions
+            .get(&artifact_id)
+            .and_then(|versions| versions.iter().max_by_key(|version| version.seq))
+            .cloned())
+    }
+
+    async fn versions(&self, artifact_id: Uuid) -> Result<Vec<ArtifactVersion>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let mut versions = inner
+            .versions
+            .get(&artifact_id)
+            .cloned()
+            .unwrap_or_default();
+        versions.sort_by_key(|version| version.seq);
+        Ok(versions)
+    }
+
+    async fn open_comment_count(&self, artifact_id: Uuid) -> Result<u32, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let count = inner.comments.get(&artifact_id).map_or(0, |comments| {
+            comments
+                .iter()
+                .filter(|comment| comment.deleted_at.is_none())
+                .count()
+        });
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    async fn unread_count(&self, artifact_id: Uuid, user_id: &str) -> Result<u32, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let last_read = inner
+            .reads
+            .get(&(artifact_id, user_id.to_owned()))
+            .map(String::as_str);
+        let count = inner.comments.get(&artifact_id).map_or(0, |comments| {
+            comments
+                .iter()
+                .filter(|comment| comment.deleted_at.is_none())
+                .filter(|comment| {
+                    last_read.is_none_or(|last_read| comment.created_at.as_str() > last_read)
+                })
+                .count()
+        });
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    async fn comments(&self, artifact_id: Uuid) -> Result<Vec<ArtifactComment>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let mut comments: Vec<_> = inner
+            .comments
+            .get(&artifact_id)
+            .map(|comments| {
+                comments
+                    .iter()
+                    .filter(|comment| comment.deleted_at.is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        comments.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(comments)
+    }
+
+    async fn comment(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Option<ArtifactComment>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        Ok(inner.comments.get(&artifact_id).and_then(|comments| {
+            comments
+                .iter()
+                .find(|comment| comment.id == comment_id)
+                .cloned()
+        }))
+    }
+
+    async fn add_comment(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        version_seq: Option<i32>,
+        author: &str,
+        body: &str,
+    ) -> Result<ArtifactComment, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        if !inner.artifacts.contains_key(&artifact_id) {
+            return Err(StoreError::ArtifactNotFound(artifact_id));
+        }
+        let timestamp = now();
+        let comment = ArtifactComment {
+            id: comment_id,
+            artifact_id,
+            version_seq,
+            author: author.to_owned(),
+            body: body.to_owned(),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+            deleted_at: None,
+        };
+        inner
+            .comments
+            .entry(artifact_id)
+            .or_default()
+            .push(comment.clone());
+        Ok(comment)
+    }
+
+    async fn update_comment(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        body: &str,
+    ) -> Result<Option<ArtifactComment>, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let Some(comment) = inner.comments.get_mut(&artifact_id).and_then(|comments| {
+            comments
+                .iter_mut()
+                .find(|comment| comment.id == comment_id && comment.deleted_at.is_none())
+        }) else {
+            return Ok(None);
+        };
+        body.clone_into(&mut comment.body);
+        comment.updated_at = now();
+        Ok(Some(comment.clone()))
+    }
+
+    async fn delete_comment(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Option<ArtifactComment>, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let Some(comment) = inner.comments.get_mut(&artifact_id).and_then(|comments| {
+            comments
+                .iter_mut()
+                .find(|comment| comment.id == comment_id && comment.deleted_at.is_none())
+        }) else {
+            return Ok(None);
+        };
+        let timestamp = now();
+        comment.deleted_at = Some(timestamp.clone());
+        comment.updated_at = timestamp;
+        Ok(Some(comment.clone()))
+    }
+
+    async fn mark_read(&self, artifact_id: Uuid, user_id: &str) -> Result<(), StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        inner.reads.insert((artifact_id, user_id.to_owned()), now());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifact::{ArtifactOrigin, ArtifactVersion};
+
+    fn new_artifact() -> NewArtifact {
+        NewArtifact {
+            id: Uuid::now_v7(),
+            workspace_id: Uuid::now_v7(),
+            path: "reports/a.md".to_owned(),
+            name: "a.md".to_owned(),
+            title: None,
+            label: None,
+            keep_updated: true,
+        }
+    }
+
+    fn version(artifact_id: Uuid, seq: i32) -> ArtifactVersion {
+        ArtifactVersion {
+            artifact_id,
+            seq,
+            entry_path: "a.md".to_owned(),
+            byte_len: 3,
+            sha256: "abc".to_owned(),
+            origin: ArtifactOrigin::Owner,
+            title: None,
+            label: None,
+            published_at: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn append_version_requires_next_seq() {
+        let store = MemoryArtifactStore::new();
+        let artifact = store.create(new_artifact()).await.unwrap();
+        store
+            .append_version(version(artifact.id, 1), "ABC".to_owned())
+            .await
+            .unwrap();
+        let conflict = store
+            .append_version(version(artifact.id, 1), "DEF".to_owned())
+            .await;
+        assert!(matches!(conflict, Err(StoreError::Conflict(_))));
+        let updated = store.get(artifact.id).await.unwrap();
+        assert_eq!(updated.latest_seq, 1);
+        assert_eq!(updated.code.as_deref(), Some("ABC"));
+    }
+}

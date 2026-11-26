@@ -118,5 +118,53 @@
   {
     "method": "GET",
     "path": "/api/v1/runs/{run_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/artifacts/{artifact_id}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/artifacts/{artifact_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/artifacts/{artifact_id}/versions"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/artifacts/{artifact_id}/binding"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/artifacts/{artifact_id}/binding"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/publish"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/unshare"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/artifacts/{artifact_id}/comments"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/comments"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/comments/read"
   }
 ]

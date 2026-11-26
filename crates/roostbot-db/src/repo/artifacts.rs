@@ -1,0 +1,414 @@
+//! 制品仓储。
+//!
+//! 并发原语（ADR 0003：不变量写在数据库里）：
+//! - 版本号由 `artifacts.latest_seq` 串行分配：`select … for update` 锁住制品行，
+//!   再插入 `(artifact_id, seq)`；`seq != latest_seq + 1` 一律拒绝，不覆盖旧快照。
+//! - 分享码是 `artifacts.code` 上的唯一约束；冲突由数据库拒绝。
+//! - 评论是软删（`deleted_at`），列表只取 `deleted_at is null`。
+
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+/// `artifacts` 行。时间戳是 `::text`，与 `ThreadRepo` 的约定一致。
+#[derive(Debug, Clone, FromRow)]
+pub struct ArtifactRow {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub path: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub label: Option<String>,
+    pub code: Option<String>,
+    pub shared_at: Option<String>,
+    pub keep_updated: bool,
+    pub latest_seq: i32,
+    pub bound_thread_id: Option<Uuid>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewArtifactRow {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub path: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub label: Option<String>,
+    pub keep_updated: bool,
+}
+
+/// `PATCH` 的三字段：`None` = 不改；`Some(None)` = 置空。
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactUpdateRow {
+    pub title: Option<Option<String>>,
+    pub label: Option<Option<String>>,
+    pub keep_updated: Option<bool>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct VersionRow {
+    pub artifact_id: Uuid,
+    pub seq: i32,
+    pub entry_path: String,
+    pub byte_len: i64,
+    pub sha256: String,
+    pub origin: String,
+    pub title: Option<String>,
+    pub label: Option<String>,
+    pub published_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewVersionRow {
+    pub artifact_id: Uuid,
+    pub seq: i32,
+    pub entry_path: String,
+    pub byte_len: i64,
+    pub sha256: String,
+    pub origin: String,
+    pub title: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct CommentRow {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub version_seq: Option<i32>,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCommentRow {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub version_seq: Option<i32>,
+    pub author: String,
+    pub body: String,
+}
+
+/// 追加版本的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendOutcome {
+    Applied,
+    /// 制品不存在（可能刚被删）。
+    Missing,
+    /// `seq` 不是下一个版本号（并发发布），调用方应重新读取后重试或回 409。
+    NotNext,
+}
+
+const ARTIFACT_COLUMNS: &str = "id, workspace_id, path, name, title, label, code, \
+     shared_at::text as shared_at, keep_updated, latest_seq, bound_thread_id, \
+     created_at::text as created_at, updated_at::text as updated_at";
+
+const VERSION_COLUMNS: &str = "artifact_id, seq, entry_path, byte_len, sha256, origin, title, label, published_at::text as published_at";
+
+const COMMENT_COLUMNS: &str = "id, artifact_id, version_seq, author, body, \
+     created_at::text as created_at, updated_at::text as updated_at, deleted_at::text as deleted_at";
+
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactRepo;
+
+impl ArtifactRepo {
+    /// 插入制品。返回 `false` 表示 id 已存在（调用方决定是 409 还是幂等）。
+    pub async fn create(pool: &PgPool, row: &NewArtifactRow) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
+            "insert into artifacts (id, workspace_id, path, name, title, label, keep_updated) \
+             values ($1, $2, $3, $4, $5, $6, $7) on conflict (id) do nothing",
+        )
+        .bind(row.id)
+        .bind(row.workspace_id)
+        .bind(&row.path)
+        .bind(&row.name)
+        .bind(&row.title)
+        .bind(&row.label)
+        .bind(row.keep_updated)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(inserted > 0)
+    }
+
+    pub async fn get(pool: &PgPool, artifact_id: Uuid) -> Result<Option<ArtifactRow>, sqlx::Error> {
+        sqlx::query_as::<_, ArtifactRow>(&format!(
+            "select {ARTIFACT_COLUMNS} from artifacts where id = $1"
+        ))
+        .bind(artifact_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 改 title/label/keep_updated；`$2/$4` 是"是否本次要改"的开关，
+    /// 这样 `null` 能表达"清空"，与省略字段区分开。
+    pub async fn update(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        patch: &ArtifactUpdateRow,
+    ) -> Result<Option<ArtifactRow>, sqlx::Error> {
+        let (set_title, title) = match &patch.title {
+            Some(value) => (true, value.as_deref()),
+            None => (false, None),
+        };
+        let (set_label, label) = match &patch.label {
+            Some(value) => (true, value.as_deref()),
+            None => (false, None),
+        };
+        sqlx::query_as::<_, ArtifactRow>(&format!(
+            "update artifacts set \
+                 title = case when $2 then $3 else title end, \
+                 label = case when $4 then $5 else label end, \
+                 keep_updated = coalesce($6, keep_updated), \
+                 updated_at = now() \
+             where id = $1 returning {ARTIFACT_COLUMNS}"
+        ))
+        .bind(artifact_id)
+        .bind(set_title)
+        .bind(title)
+        .bind(set_label)
+        .bind(label)
+        .bind(patch.keep_updated)
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn set_binding(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        thread_id: Option<Uuid>,
+    ) -> Result<Option<ArtifactRow>, sqlx::Error> {
+        sqlx::query_as::<_, ArtifactRow>(&format!(
+            "update artifacts set bound_thread_id = $2, updated_at = now() \
+             where id = $1 returning {ARTIFACT_COLUMNS}"
+        ))
+        .bind(artifact_id)
+        .bind(thread_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// `code = None` 即 `unshare`：同时清空 `shared_at`。
+    pub async fn set_share(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        code: Option<&str>,
+    ) -> Result<Option<ArtifactRow>, sqlx::Error> {
+        sqlx::query_as::<_, ArtifactRow>(&format!(
+            "update artifacts set \
+                 code = $2, \
+                 shared_at = case when $2 is null then null else now() end, \
+                 updated_at = now() \
+             where id = $1 returning {ARTIFACT_COLUMNS}"
+        ))
+        .bind(artifact_id)
+        .bind(code)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 原子追加版本：锁制品行 → 校验 seq → 插版本 → 更新 `latest_seq`/分享码。
+    pub async fn append_version(
+        pool: &PgPool,
+        version: &NewVersionRow,
+        code: &str,
+    ) -> Result<AppendOutcome, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let current: Option<(i32,)> =
+            sqlx::query_as("select latest_seq from artifacts where id = $1 for update")
+                .bind(version.artifact_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((latest_seq,)) = current else {
+            return Ok(AppendOutcome::Missing);
+        };
+        if version.seq != latest_seq + 1 {
+            return Ok(AppendOutcome::NotNext);
+        }
+
+        sqlx::query(
+            "insert into artifact_versions \
+                 (artifact_id, seq, entry_path, byte_len, sha256, origin, title, label) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(version.artifact_id)
+        .bind(version.seq)
+        .bind(&version.entry_path)
+        .bind(version.byte_len)
+        .bind(&version.sha256)
+        .bind(&version.origin)
+        .bind(&version.title)
+        .bind(&version.label)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "update artifacts set latest_seq = $2, code = $3, shared_at = now(), updated_at = now() \
+             where id = $1",
+        )
+        .bind(version.artifact_id)
+        .bind(version.seq)
+        .bind(code)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(AppendOutcome::Applied)
+    }
+
+    pub async fn latest_version(
+        pool: &PgPool,
+        artifact_id: Uuid,
+    ) -> Result<Option<VersionRow>, sqlx::Error> {
+        sqlx::query_as::<_, VersionRow>(&format!(
+            "select {VERSION_COLUMNS} from artifact_versions \
+             where artifact_id = $1 order by seq desc limit 1"
+        ))
+        .bind(artifact_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn versions(
+        pool: &PgPool,
+        artifact_id: Uuid,
+    ) -> Result<Vec<VersionRow>, sqlx::Error> {
+        sqlx::query_as::<_, VersionRow>(&format!(
+            "select {VERSION_COLUMNS} from artifact_versions \
+             where artifact_id = $1 order by seq asc"
+        ))
+        .bind(artifact_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    pub async fn open_comment_count(pool: &PgPool, artifact_id: Uuid) -> Result<i64, sqlx::Error> {
+        let (count,): (i64,) = sqlx::query_as(
+            "select count(*) from artifact_comments \
+             where artifact_id = $1 and deleted_at is null",
+        )
+        .bind(artifact_id)
+        .fetch_one(pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// 当前用户未读：没有读取记录时视为全部未读（`-infinity`）。
+    pub async fn unread_count(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        user_id: &str,
+    ) -> Result<i64, sqlx::Error> {
+        let (count,): (i64,) = sqlx::query_as(
+            "select count(*) from artifact_comments c \
+             where c.artifact_id = $1 and c.deleted_at is null \
+               and c.created_at > coalesce( \
+                   (select r.last_read_at from artifact_reads r \
+                    where r.artifact_id = $1 and r.user_id = $2), \
+                   '-infinity'::timestamptz)",
+        )
+        .bind(artifact_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
+        Ok(count)
+    }
+
+    pub async fn comments(
+        pool: &PgPool,
+        artifact_id: Uuid,
+    ) -> Result<Vec<CommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentRow>(&format!(
+            "select {COMMENT_COLUMNS} from artifact_comments \
+             where artifact_id = $1 and deleted_at is null order by created_at asc, id asc"
+        ))
+        .bind(artifact_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    pub async fn comment(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Option<CommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentRow>(&format!(
+            "select {COMMENT_COLUMNS} from artifact_comments \
+             where artifact_id = $1 and id = $2"
+        ))
+        .bind(artifact_id)
+        .bind(comment_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn insert_comment(pool: &PgPool, row: &NewCommentRow) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into artifact_comments (id, artifact_id, version_seq, author, body) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(row.id)
+        .bind(row.artifact_id)
+        .bind(row.version_seq)
+        .bind(&row.author)
+        .bind(&row.body)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 只改正文；已软删的评论不可再改（返回 `None`）。
+    pub async fn update_comment(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        body: &str,
+    ) -> Result<Option<CommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentRow>(&format!(
+            "update artifact_comments set body = $3, updated_at = now() \
+             where artifact_id = $1 and id = $2 and deleted_at is null \
+             returning {COMMENT_COLUMNS}"
+        ))
+        .bind(artifact_id)
+        .bind(comment_id)
+        .bind(body)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 软删：`deleted_at` 只写一次，重复删除返回 `None`。
+    pub async fn delete_comment(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<Option<CommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentRow>(&format!(
+            "update artifact_comments set deleted_at = now(), updated_at = now() \
+             where artifact_id = $1 and id = $2 and deleted_at is null \
+             returning {COMMENT_COLUMNS}"
+        ))
+        .bind(artifact_id)
+        .bind(comment_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn mark_read(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        user_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into artifact_reads (user_id, artifact_id, last_read_at) \
+             values ($1, $2, now()) \
+             on conflict (user_id, artifact_id) do update set last_read_at = now()",
+        )
+        .bind(user_id)
+        .bind(artifact_id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+}
