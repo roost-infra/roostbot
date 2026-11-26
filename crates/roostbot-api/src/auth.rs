@@ -43,10 +43,22 @@ where
 
 /// 当前用户的套餐等级。
 ///
-/// v1 **固定 0**：还没有套餐/订阅表，所有 tier 0 模型对所有人开放。
-/// 将来接套餐表时**只改这里**（从 JWT claim 或 `users.plan_tier` 读），
-/// `GET /v1/models` 与发消息的 locked 校验都从这里取值。
-#[must_use]
-pub const fn plan_tier(_principal: &Principal) -> u32 {
-    0
+/// **从 `users.plan_tier` 读**（批次 2 的接线点）：`GET /v1/models` 的
+/// `locked` 与发消息的模型校验都从这里取值，用户 tier 一升级立刻生效。
+///
+/// 查询失败或用户不存在都按 **0**（免费）处理：读接口不该因为一次数据库抖动
+/// 把所有人挡在付费模型外面；失败会留下一条 warn 日志。
+pub async fn plan_tier(users: &dyn roostbot_store::UserStore, principal: &Principal) -> u32 {
+    match users.get(&principal.user_id).await {
+        Ok(Some(user)) => user.plan_tier,
+        Ok(None) => 0,
+        Err(err) => {
+            tracing::warn!(
+                user_id = %principal.user_id,
+                error = %err,
+                "套餐等级读取失败，按 tier 0 处理"
+            );
+            0
+        }
+    }
 }

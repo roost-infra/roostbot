@@ -10,7 +10,7 @@ use axum::http::Method;
 use axum::routing::MethodRouter;
 use axum::routing::{delete, get, post, put};
 
-use crate::routes::{files, health, models, threads, workspaces};
+use crate::routes::{files, health, models, threads, users, workspaces};
 use crate::state::AppState;
 
 /// 一条路由：方法 + 路径 + 构造 `MethodRouter` 的闭包。
@@ -89,6 +89,32 @@ pub const ROUTES: &[Route] = &[
         "/api/v1/workspaces/{workspace_id}/files/upload",
         || post(files::upload_file),
     ),
+    // 用户中心（批次 2）：资料 / 偏好 / BYOK key / 交易权限
+    route(Method::GET, "/api/v1/users/me", || get(users::get_me)),
+    route(Method::PUT, "/api/v1/users/me", || put(users::put_me)),
+    route(Method::GET, "/api/v1/users/me/preferences", || {
+        get(users::get_preferences)
+    }),
+    route(Method::PUT, "/api/v1/users/me/preferences", || {
+        put(users::put_preferences)
+    }),
+    route(Method::GET, "/api/v1/users/me/api-keys", || {
+        get(users::list_api_keys)
+    }),
+    route(Method::PUT, "/api/v1/users/me/api-keys", || {
+        put(users::put_api_key)
+    }),
+    route(
+        Method::DELETE,
+        "/api/v1/users/me/api-keys/{provider}",
+        || delete(users::delete_api_key),
+    ),
+    route(Method::GET, "/api/v1/users/me/trading-permission", || {
+        get(users::get_trading_permission)
+    }),
+    route(Method::PUT, "/api/v1/users/me/trading-permission", || {
+        put(users::put_trading_permission)
+    }),
     // 线程与回合
     route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
         post(threads::post_message)

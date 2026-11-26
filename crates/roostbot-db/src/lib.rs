@@ -13,4 +13,8 @@ pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
 pub use repo::threads::{ThreadRepo, ThreadRow};
+pub use repo::users::{
+    ApiKeyRepo, ApiKeyRow, PreferencesRepo, TradingPermissionRepo, TradingPermissionRow, UserRepo,
+    UserRow,
+};
 pub use repo::workspaces::{NewWorkspace, WorkspaceRepo, WorkspaceRow};

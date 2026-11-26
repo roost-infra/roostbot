@@ -305,7 +305,7 @@ pub async fn post_message(
     let selected = requested
         .or(current.clone())
         .unwrap_or_else(|| state.catalog.default_key().to_owned());
-    let plan = plan_tier(&principal);
+    let plan = plan_tier(state.users.as_ref(), &principal).await;
     let resolved = state
         .catalog
         .resolve_for(&selected, plan)

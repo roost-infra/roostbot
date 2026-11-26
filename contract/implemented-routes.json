@@ -13,6 +13,14 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/models"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/workspaces"
   },
   {
@@ -24,8 +32,8 @@
     "path": "/api/v1/workspaces/home"
   },
   {
-    "method": "GET",
-    "path": "/api/v1/workspaces/quota"
+    "method": "POST",
+    "path": "/api/v1/workspaces/home"
   },
   {
     "method": "GET",
@@ -58,6 +66,42 @@
   {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/files/upload"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/users/me"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me/preferences"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/users/me/preferences"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me/api-keys"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/users/me/api-keys"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/users/me/api-keys/{provider}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/users/me/trading-permission"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/users/me/trading-permission"
   },
   {
     "method": "POST",
