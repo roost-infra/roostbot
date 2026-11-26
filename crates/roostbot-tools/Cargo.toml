@@ -1,0 +1,23 @@
+[package]
+name = "roostbot-tools"
+description = "具体工具实现。循环（roostbot-agent）不认识它们，按需注册进 ToolRegistry。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-agent = { workspace = true }
+roostbot-core = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

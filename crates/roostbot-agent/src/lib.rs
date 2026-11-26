@@ -10,6 +10,7 @@ pub mod message;
 pub mod middleware;
 pub mod model;
 pub mod sink;
+pub mod subagent;
 pub mod tool;
 
 pub use engine::{Engine, EngineError, EngineOutcome};
@@ -17,4 +18,8 @@ pub use message::{Message, Role, ToolCall};
 pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
 pub use model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
 pub use sink::EventSink;
+pub use subagent::{
+    ParentScope, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner, SubAgentSpec,
+    WaitOutcome,
+};
 pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec};
