@@ -6,7 +6,8 @@
 //! 3. 取消是协作式的：在检查点退出并发终态，不靠 drop future；
 //! 4. 流式增量只发一次（发出后不再用 `response.text` 重复发）；
 //! 5. 工具可以并发执行，但事件按**原始调用顺序**发（重放稳定）；
-//! 6. 已发出流式增量后不再重试采样（否则正文会重复）。
+//! 6. 已发出流式增量后不再重试采样（否则正文会重复）；
+//! 7. 一步之内广告给模型的工具与实际能执行的工具来自同一份快照（见 `ToolSurface`）。
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -181,10 +182,23 @@ impl Engine {
                     .await;
             }
 
+            // ---- 工具面冻结：每步开始抓一次快照 ----
+            //
+            // 抄 Codex `session/turn.rs` 的 "Capture once so context, advertised tools,
+            // and tool calls share one request view"：本步**广告**给模型的 `specs`、
+            // **实际执行**用的 `tools`、以及 `before_tool` 里中间件看到的，必须是
+            // 同一份快照的三个视图。分开读 registry 会让三者错位（广告了却执行不了，
+            // 或没广告却能被调用）。
+            //
+            // 快照之前发生的注册/注销都算上，快照之后的（中间件、工具、子代理在
+            // 本步内动的 registry）一律推迟到**下一步**生效。`specs` 已按名字排序，
+            // 顺序稳定，不会每步抖动而打断 prompt 前缀缓存。
+            let surface = self.tools.surface();
+
             let mut request = ModelRequest {
                 system: None,
                 messages: ctx.messages.clone(),
-                tools: self.tools.specs(),
+                tools: surface.specs().to_vec(),
                 temperature: None,
                 max_output_tokens: None,
             };
@@ -280,7 +294,8 @@ impl Engine {
                 }
 
                 // 工具执行前：审批 / 限流 / 工具面校验。串行、按序。
-                match self.middlewares.before_tool(ctx, &call).await {
+                // 中间件拿到的是**本步**的快照，而不是可能已被改动的 registry。
+                match self.middlewares.before_tool(ctx, &call, &surface).await {
                     Flow::Continue => {}
                     Flow::Stop { reason } => {
                         abort_all(&dispatched);
@@ -292,8 +307,9 @@ impl Engine {
                     }
                 }
 
-                let tool = self.tools.get(&call.name);
-                let parallel = tool.as_ref().is_some_and(|tool| tool.supports_parallel());
+                // 只查快照：本步没有的工具就报错（回合继续），**不回退**到 registry。
+                let tool = surface.get(&call.name).cloned();
+                let parallel = surface.supports_parallel(&call.name);
                 let tool_ctx = ToolCtx {
                     thread_id: ctx.scope.thread_id,
                     run_id: ctx.scope.run_id,
@@ -583,7 +599,10 @@ fn abort_all(dispatched: &VecDeque<DispatchedTool>) {
     }
 }
 
-/// 在闸门内真正跑一个工具：未知工具与超时都在这里收口。
+/// 在闸门内真正跑一个工具：工具面外的调用与超时都在这里收口。
+///
+/// "不在本步工具面内"是**工具结果**而不是回合错误：模型可能保留着上一步的工具名，
+/// 让它看到错误并自己纠正，比直接中断回合更有用（不变量 2）。
 async fn execute_tool(
     tool: Option<Arc<dyn Tool>>,
     name: String,
@@ -592,7 +611,7 @@ async fn execute_tool(
     timeout: Duration,
 ) -> Result<ToolOutput, ToolError> {
     let Some(tool) = tool else {
-        return Err(ToolError::Failed(format!("未知工具: {name}")));
+        return Err(ToolError::Failed(format!("工具不在本步工具面内: {name}")));
     };
     match tokio::time::timeout(timeout, tool.call(ctx, args)).await {
         Ok(outcome) => outcome,
@@ -625,7 +644,7 @@ mod tests {
     use crate::cancel::CancelFlag;
     use crate::event::{AgentEvent, AgentScope, AgentStatus};
     use crate::message::ToolCall;
-    use crate::middleware::MiddlewareChain;
+    use crate::middleware::{Middleware, MiddlewareChain};
     use crate::model::{ModelResponse, PieceSink, ScriptedModel};
     use crate::sink::MemorySink;
     use crate::tool::{ToolOutput, ToolSpec};
@@ -775,7 +794,7 @@ mod tests {
     }
 
     fn registry_with(tools: Vec<Arc<dyn crate::tool::Tool>>) -> ToolRegistry {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         for tool in tools {
             registry.register(tool);
         }
@@ -886,7 +905,7 @@ mod tests {
     #[tokio::test]
     async fn tool_call_runs_and_loop_continues() {
         let tool = Arc::new(FixedTool::new("echo", true));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(tool.clone());
 
         let engine = Engine::new(
@@ -921,7 +940,7 @@ mod tests {
     #[tokio::test]
     async fn failed_tool_does_not_end_the_turn() {
         let tool = Arc::new(FixedTool::new("bad", false));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(tool);
 
         let engine = Engine::new(
@@ -948,7 +967,7 @@ mod tests {
     #[tokio::test]
     async fn approval_gate_denies_and_skips_the_tool() {
         let tool = Arc::new(FixedTool::new("place_order", true));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(tool.clone());
 
         let mut chain = MiddlewareChain::new();
@@ -977,7 +996,7 @@ mod tests {
     #[tokio::test]
     async fn approval_gate_allows_when_broker_approves() {
         let tool = Arc::new(FixedTool::new("place_order", true));
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(tool.clone());
 
         let mut chain = MiddlewareChain::new();
@@ -1318,6 +1337,288 @@ mod tests {
         ));
     }
 
+    // ------------------------------------------------------ 工具面冻结（快照）
+
+    /// 记录每次采样时请求里广告的工具名——断言"模型这一步看到什么"。
+    #[derive(Debug, Default)]
+    struct RecordingModel {
+        responses: Mutex<VecDeque<ModelResponse>>,
+        advertised: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl RecordingModel {
+        fn new(responses: Vec<ModelResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                advertised: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// 每一步广告给模型的工具名（按请求里的顺序）。
+        fn advertised(&self) -> Vec<Vec<String>> {
+            self.advertised.lock().expect("锁未被毒化").clone()
+        }
+    }
+
+    #[async_trait]
+    impl Model for RecordingModel {
+        async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.advertised
+                .lock()
+                .expect("锁未被毒化")
+                .push(request.tools.iter().map(|spec| spec.name.clone()).collect());
+            self.responses
+                .lock()
+                .expect("锁未被毒化")
+                .pop_front()
+                .ok_or_else(|| ModelError::Upstream("脚本已耗尽".to_owned()))
+        }
+    }
+
+    /// 在 `before_model` 里动一次 registry：验证"步内注册/注销推迟到下一步"。
+    #[derive(Debug)]
+    struct MutateOnBeforeModel {
+        registry: ToolRegistry,
+        register: Option<Arc<dyn crate::tool::Tool>>,
+        remove: Option<&'static str>,
+        done: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Middleware for MutateOnBeforeModel {
+        fn name(&self) -> &'static str {
+            "test_mutate_registry"
+        }
+
+        async fn before_model(&self, _ctx: &mut TurnCtx<'_>, _request: &mut ModelRequest) -> Flow {
+            if self.done.swap(true, Ordering::SeqCst) {
+                return Flow::Continue;
+            }
+            if let Some(tool) = &self.register {
+                self.registry.register(Arc::clone(tool));
+            }
+            if let Some(name) = self.remove {
+                self.registry.unregister(name);
+            }
+            Flow::Continue
+        }
+    }
+
+    /// 在 `before_tool` 里注销一个工具：验证本步仍能执行（快照持有 `Arc`），
+    /// 同时验证中间件在 `before_tool` 里看到的 `surface` 就是本步快照。
+    #[derive(Debug)]
+    struct RemoveOnBeforeTool {
+        registry: ToolRegistry,
+        name: &'static str,
+        surface_had: AtomicBool,
+        registry_lost: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Middleware for RemoveOnBeforeTool {
+        fn name(&self) -> &'static str {
+            "test_remove_tool"
+        }
+
+        async fn before_tool(
+            &self,
+            _ctx: &mut TurnCtx<'_>,
+            call: &crate::message::ToolCall,
+            surface: &crate::tool::ToolSurface,
+        ) -> Flow {
+            if call.name != self.name {
+                return Flow::Continue;
+            }
+            self.surface_had
+                .store(surface.get(self.name).is_some(), Ordering::SeqCst);
+            self.registry.unregister(self.name);
+            self.registry_lost
+                .store(self.registry.get(self.name).is_none(), Ordering::SeqCst);
+            Flow::Continue
+        }
+    }
+
+    /// 1. 本步模型请求用的是步初快照：`before_model` 里注销工具，请求里仍然有它。
+    #[tokio::test]
+    async fn model_request_uses_the_snapshot() {
+        let alpha = Arc::new(FixedTool::new("alpha", true));
+        let bravo = Arc::new(FixedTool::new("bravo", true));
+        let registry = registry_with(vec![alpha, bravo]);
+        let handle = registry.clone();
+
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(MutateOnBeforeModel {
+            registry: registry.clone(),
+            register: None,
+            remove: Some("bravo"),
+            done: AtomicBool::new(false),
+        }));
+
+        let model = Arc::new(RecordingModel::new(vec![text_response("ok")]));
+        let engine = Engine::new(model.clone(), Arc::new(registry), chain, 4);
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        engine.run(&mut ctx).await.expect("回合应成功");
+
+        assert_eq!(
+            model.advertised(),
+            vec![vec!["alpha".to_owned(), "bravo".to_owned()]],
+            "请求里的工具必须来自步初快照"
+        );
+        assert!(
+            handle.get("bravo").is_none(),
+            "中间件确实在步内注销了 bravo（快照与 registry 已分叉）"
+        );
+    }
+
+    /// 2. 步内注册的工具本步不广告、不执行，下一步才出现。
+    #[tokio::test]
+    async fn tool_added_mid_step_appears_next_step() {
+        let alpha = Arc::new(FixedTool::new("alpha", true));
+        let late = Arc::new(FixedTool::new("late", true));
+        let registry = registry_with(vec![alpha.clone()]);
+
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(MutateOnBeforeModel {
+            registry: registry.clone(),
+            register: Some(late.clone()),
+            remove: None,
+            done: AtomicBool::new(false),
+        }));
+
+        let model = Arc::new(RecordingModel::new(vec![
+            tool_call_response("alpha"),
+            tool_call_response("late"),
+            text_response("done"),
+        ]));
+        let engine = Engine::new(model.clone(), Arc::new(registry), chain, 4);
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("回合应成功");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert!(alpha.used());
+        assert!(late.used(), "下一步快照里的新工具应可执行");
+
+        assert_eq!(
+            model.advertised(),
+            vec![
+                vec!["alpha".to_owned()],
+                vec!["alpha".to_owned(), "late".to_owned()],
+                vec!["alpha".to_owned(), "late".to_owned()],
+            ],
+            "步内注册的 late 只能从下一步开始广告"
+        );
+    }
+
+    /// 3. 步内注销的工具本步仍能执行（快照持有 `Arc`），下一步不再广告。
+    #[tokio::test]
+    async fn tool_removed_mid_step_still_runs_in_current_step() {
+        let alpha = Arc::new(FixedTool::new("alpha", true));
+        let registry = registry_with(vec![alpha.clone()]);
+        let handle = registry.clone();
+
+        let remover = Arc::new(RemoveOnBeforeTool {
+            registry: registry.clone(),
+            name: "alpha",
+            surface_had: AtomicBool::new(false),
+            registry_lost: AtomicBool::new(false),
+        });
+        let mut chain = MiddlewareChain::new();
+        chain.push(remover.clone());
+
+        let model = Arc::new(RecordingModel::new(vec![
+            tool_call_response("alpha"),
+            text_response("done"),
+        ]));
+        let engine = Engine::new(model.clone(), Arc::new(registry), chain, 4);
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("回合应成功");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert!(alpha.used(), "步内注销不影响本步执行");
+        assert!(
+            remover.surface_had.load(Ordering::SeqCst),
+            "before_tool 看到的 surface 应包含本步工具"
+        );
+        assert!(
+            remover.registry_lost.load(Ordering::SeqCst),
+            "registry 里确实已经注销"
+        );
+        assert!(handle.is_empty());
+        assert_eq!(
+            model.advertised(),
+            vec![vec!["alpha".to_owned()], vec![]],
+            "下一步不再广告已注销的工具"
+        );
+    }
+
+    /// 4. 模型调用快照里没有的工具：返回错误结果、不 panic、回合继续到自然结束。
+    #[tokio::test]
+    async fn unknown_tool_returns_error_result_not_panic() {
+        let registry = registry_with(vec![Arc::new(FixedTool::new("alpha", true))]);
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                tool_call_response("ghost"),
+                text_response("recovered"),
+            ])),
+            Arc::new(registry),
+            MiddlewareChain::new(),
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("回合应继续到结束");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+
+        let events = sink.events();
+        let rejected = events.iter().find_map(|event| match event {
+            AgentEvent::ToolCallFinished(outcome) if !outcome.ok => Some(outcome.preview.clone()),
+            _ => None,
+        });
+        let preview = rejected.expect("应有失败的 ToolCallFinished");
+        assert!(
+            preview.contains("工具不在本步工具面内: ghost"),
+            "错误应指明工具面，实际 {preview}"
+        );
+        assert!(
+            ctx.messages
+                .iter()
+                .any(|message| message.content.starts_with("ERROR:")),
+            "错误应作为工具结果回给模型"
+        );
+    }
+
+    /// 5. 注册顺序不影响快照顺序：`specs` 始终按名字排序（prompt 缓存友好）。
+    #[tokio::test]
+    async fn specs_order_is_stable() {
+        let forward = registry_with(vec![
+            Arc::new(FixedTool::new("charlie", true)),
+            Arc::new(FixedTool::new("alpha", true)),
+            Arc::new(FixedTool::new("bravo", true)),
+        ]);
+        let backward = registry_with(vec![
+            Arc::new(FixedTool::new("bravo", true)),
+            Arc::new(FixedTool::new("charlie", true)),
+            Arc::new(FixedTool::new("alpha", true)),
+        ]);
+
+        let names = |registry: &ToolRegistry| -> Vec<String> {
+            registry
+                .surface()
+                .specs()
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect()
+        };
+        let expected = vec!["alpha".to_owned(), "bravo".to_owned(), "charlie".to_owned()];
+        assert_eq!(names(&forward), expected);
+        assert_eq!(names(&backward), expected);
+    }
+
     #[tokio::test]
     async fn context_overflow_is_not_retried() {
         let model = Arc::new(FakeModel::new(vec![
@@ -1390,7 +1691,7 @@ mod order_tests {
     }
 
     fn registry(tools: Vec<Arc<dyn Tool>>) -> Arc<ToolRegistry> {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         for tool in tools {
             registry.register(tool);
         }

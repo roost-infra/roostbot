@@ -10,7 +10,7 @@ use crate::event::{AgentEvent, AgentScope};
 use crate::message::Message;
 use crate::model::{ModelRequest, ModelResponse};
 use crate::sink::AgentSink;
-use crate::tool::ToolOutput;
+use crate::tool::{ToolOutput, ToolSurface};
 
 /// 钩子的返回值。
 #[derive(Debug, Clone, PartialEq)]
@@ -83,7 +83,16 @@ pub trait Middleware: Send + Sync + std::fmt::Debug {
     }
 
     /// 每个工具调用**之前**。审批、限流、工具面校验都挂这里。
-    async fn before_tool(&self, _ctx: &mut TurnCtx<'_>, _call: &crate::message::ToolCall) -> Flow {
+    ///
+    /// `surface` 是本步开始时的工具面快照——与广告给模型的签名、引擎实际执行的
+    /// 工具是**同一份**视图。中间件要判断"这个工具本步存在吗"时读它，而不是
+    /// registry：registry 可能已被本步内的注册/注销改动。
+    async fn before_tool(
+        &self,
+        _ctx: &mut TurnCtx<'_>,
+        _call: &crate::message::ToolCall,
+        _surface: &ToolSurface,
+    ) -> Flow {
         Flow::Continue
     }
 
@@ -159,9 +168,10 @@ impl MiddlewareChain {
         &self,
         ctx: &mut TurnCtx<'_>,
         call: &crate::message::ToolCall,
+        surface: &ToolSurface,
     ) -> Flow {
         for middleware in &self.items {
-            let flow = middleware.before_tool(ctx, call).await;
+            let flow = middleware.before_tool(ctx, call, surface).await;
             if !flow.is_continue() {
                 return flow;
             }

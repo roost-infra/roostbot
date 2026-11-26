@@ -34,4 +34,4 @@ pub use subagent::{
     ParentScope, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner, SubAgentSpec,
     WaitOutcome,
 };
-pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec};
+pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface};

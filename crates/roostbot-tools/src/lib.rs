@@ -19,7 +19,7 @@ use roostbot_agent::ToolRegistry;
 /// 把多 agent 协作工具注册进一个 registry。
 #[must_use]
 pub fn with_subagent_tools(
-    mut registry: ToolRegistry,
+    registry: ToolRegistry,
     hub: Arc<roostbot_agent::SubAgentHub>,
 ) -> ToolRegistry {
     for tool in subagent_tools(hub) {

@@ -5,7 +5,7 @@
 //! - **沙箱工具**：把调用转成沙箱里的一次执行（PTC 模式），实现细节在 provider 层。
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -106,9 +106,14 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
 }
 
 /// 按名字索引的工具集合。
+///
+/// 内部用 `Arc<RwLock<..>>`：`ToolRegistry` 是**句柄**而不是值——clone 出去的所有句柄
+/// 看到同一个集合，所以工具可以在跑回合的过程中注册/注销（例如按需加载工具、
+/// 子代理交接）。引擎靠 [`ToolRegistry::surface`] 在每步开始时抓一份快照，把
+/// "步内改动"隔离在下一步。
 #[derive(Debug, Default, Clone)]
 pub struct ToolRegistry {
-    tools: BTreeMap<String, Arc<dyn Tool>>,
+    tools: Arc<RwLock<BTreeMap<String, Arc<dyn Tool>>>>,
 }
 
 impl ToolRegistry {
@@ -117,19 +122,122 @@ impl ToolRegistry {
         Self::default()
     }
 
-    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+    fn read_tools(&self) -> RwLockReadGuard<'_, BTreeMap<String, Arc<dyn Tool>>> {
+        // 锁中毒只意味着某个持锁线程 panic 过；集合本身仍是一致的（写入是单条 insert/remove），
+        // 所以继续用而不是把整个回合拖垮。
+        self.tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_tools(&self) -> RwLockWriteGuard<'_, BTreeMap<String, Arc<dyn Tool>>> {
+        self.tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 注册（同名的会被覆盖）。
+    ///
+    /// 取 `&self` 而不是 `&mut self`：注册表是共享句柄，步内注册只影响**下一步**的
+    /// 工具面快照，对正在执行的这一步无效。
+    pub fn register(&self, tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
-        self.tools.insert(name, tool);
+        self.write_tools().insert(name, tool);
+    }
+
+    /// 注销；返回是否真的移除了。
+    pub fn unregister(&self, name: &str) -> bool {
+        self.write_tools().remove(name).is_some()
     }
 
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        self.read_tools().get(name).cloned()
     }
 
     #[must_use]
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|t| t.spec()).collect()
+        self.read_tools().values().map(|t| t.spec()).collect()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.read_tools().len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.read_tools().is_empty()
+    }
+
+    /// 抓一份本步的工具面快照（见 [`ToolSurface`]）。
+    #[must_use]
+    pub fn surface(&self) -> ToolSurface {
+        ToolSurface::capture(self)
+    }
+}
+
+/// 一步之内的**工具面快照**：广告给模型的签名、实际可执行的工具、并行性判定，
+/// 三者来自同一次抓取。
+///
+/// 为什么需要它（抄 Codex `session/turn.rs` 的 "Capture once so context, advertised
+/// tools, and tool calls share one request view"）：模型这一轮看到的工具集合必须
+/// 和引擎这一轮**能执行**的工具集合逐字一致。分开读 registry 会出现两种错位：
+/// 广告了 A 但执行时 A 已注销（模型被诱导调用不存在的工具），或广告里没有 B
+/// 但执行时 B 已注册（模型没有理由调用它）。
+///
+/// 语义：
+/// - 每步开始抓一次；**步内**注册/注销不影响本步（快照持有 `Arc<dyn Tool>`）；
+/// - 执行时只查快照，查不到就作为工具结果报错（回合继续，让模型自己纠正），
+///   **不回退**到 registry；
+/// - `specs` 按工具名排序：顺序抖动会让 prompt 前缀缓存失效，每步重新计费。
+#[derive(Debug, Clone, Default)]
+pub struct ToolSurface {
+    specs: Vec<ToolSpec>,
+    tools: BTreeMap<String, Arc<dyn Tool>>,
+    parallel: BTreeMap<String, bool>,
+}
+
+impl ToolSurface {
+    /// 从 registry 抓快照。读锁只取一次，保证拿到的是同一时刻的视图。
+    #[must_use]
+    pub fn capture(registry: &ToolRegistry) -> Self {
+        let tools = registry.read_tools().clone();
+        Self::from_tools(tools)
+    }
+
+    fn from_tools(tools: BTreeMap<String, Arc<dyn Tool>>) -> Self {
+        let mut specs: Vec<ToolSpec> = tools.values().map(|tool| tool.spec()).collect();
+        // 稳定顺序：按名字排序。registry 本身是 BTreeMap，但这里显式排序，
+        // 让"顺序稳定"成为 ToolSurface 自己的契约，而不是依赖 registry 的实现细节。
+        specs.sort_by(|left, right| left.name.cmp(&right.name));
+        let parallel = tools
+            .iter()
+            .map(|(name, tool)| (name.clone(), tool.supports_parallel()))
+            .collect();
+        Self {
+            specs,
+            tools,
+            parallel,
+        }
+    }
+
+    /// 本步广告给模型的工具签名（按名字排序）。
+    #[must_use]
+    pub fn specs(&self) -> &[ToolSpec] {
+        &self.specs
+    }
+
+    /// 本步实际可执行的工具；查不到表示"不在本步工具面内"。
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.get(name)
+    }
+
+    /// 本步的并行性判定。未知工具（不该出现）按串行处理，保证安全顺序。
+    #[must_use]
+    pub fn supports_parallel(&self, name: &str) -> bool {
+        self.parallel.get(name).copied().unwrap_or(false)
     }
 
     #[must_use]
@@ -175,7 +283,7 @@ mod tests {
 
     #[test]
     fn registry_indexes_by_spec_name() {
-        let mut registry = ToolRegistry::new();
+        let registry = ToolRegistry::new();
         registry.register(Arc::new(Echo));
         assert_eq!(registry.len(), 1);
         let spec = &registry.specs()[0];

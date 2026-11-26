@@ -84,7 +84,12 @@ impl Middleware for ApprovalGate {
         "approval_gate"
     }
 
-    async fn before_tool(&self, ctx: &mut TurnCtx<'_>, call: &ToolCall) -> Flow {
+    async fn before_tool(
+        &self,
+        ctx: &mut TurnCtx<'_>,
+        call: &ToolCall,
+        _surface: &crate::tool::ToolSurface,
+    ) -> Flow {
         if !self.needs_approval(&call.name) {
             return Flow::Continue;
         }
