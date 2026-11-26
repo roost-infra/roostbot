@@ -29,6 +29,8 @@ Layer 4  AgentAdapter            容器里的 harness：dsh / claude-code / code
                                  → trait AgentAdapter
 ```
 
+执行位置见 `execution-placement.md`：默认一个 workspace 一个容器，native loop 与 ACP harness 都在容器内的 runner 里。
+
 **关键**：Layer 3 与 Layer 4 **正交**。
 
 ```
