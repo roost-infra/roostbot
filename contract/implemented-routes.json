@@ -166,5 +166,61 @@
   {
     "method": "POST",
     "path": "/api/v1/artifacts/{artifact_id}/comments/read"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/enabled"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/import"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/discover"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/mcp/servers/{name}/tools"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/servers"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/mcp/servers/probe"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/vault/secrets"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/mcp/vault/secrets"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/mcp/vault/secrets/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/mcp/vault/secrets/{name}"
   }
 ]

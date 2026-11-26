@@ -1,0 +1,453 @@
+//! 内存实现：契约测试与无数据库开发用。
+//!
+//! 与 Postgres 实现的语义保持一致：
+//! - `create_servers` 整体原子（先校验完整批次，再一次性写入）；
+//! - 单工作区上限 20，在锁内判断（对应 Postgres 的 advisory lock + count）；
+//! - 配置变更清空工具缓存，只改 `enabled` 不清；
+//! - 密钥只以 ciphertext + fingerprint 保存，`StoredSecret` 的 `Debug` 手写脱敏。
+//!
+//! 差异：没有 `workspaces` 表，[`McpStore::list_servers_for_user`] 返回全部 server
+//! （跨工作区汇总的归属过滤只有 Postgres 实现有）。
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use roostbot_core::WorkspaceId;
+
+use super::{
+    MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
+    McpVaultSecret, now_rfc3339, revokes_approval_rules,
+};
+
+#[derive(Debug, Default)]
+pub struct MemoryMcpStore {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    servers: HashMap<(WorkspaceId, String), McpServer>,
+    secrets: HashMap<(WorkspaceId, String), StoredSecret>,
+}
+
+/// 库里的一行密钥。**不在任何对外视图里**；`Debug` 手写脱敏，密文不进日志。
+struct StoredSecret {
+    ciphertext: Vec<u8>,
+    fingerprint: String,
+    created_at: String,
+}
+
+impl fmt::Debug for StoredSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredSecret")
+            .field(
+                "ciphertext",
+                &format_args!("<redacted {} bytes>", self.ciphertext.len()),
+            )
+            .field("fingerprint", &self.fingerprint)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+impl StoredSecret {
+    fn view(&self, workspace_id: WorkspaceId, name: &str) -> McpVaultSecret {
+        McpVaultSecret {
+            workspace_id,
+            name: name.to_owned(),
+            fingerprint: self.fingerprint.clone(),
+            created_at: self.created_at.clone(),
+        }
+    }
+}
+
+impl MemoryMcpStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().expect("MCP 存储锁未被毒化")
+    }
+}
+
+#[async_trait]
+impl McpStore for MemoryMcpStore {
+    async fn create_server(
+        &self,
+        workspace_id: WorkspaceId,
+        draft: McpServerDraft,
+    ) -> Result<McpServer, McpStoreError> {
+        let mut created = self.create_servers(workspace_id, vec![draft]).await?;
+        created
+            .pop()
+            .ok_or_else(|| McpStoreError::Unavailable("批量创建返回了空结果".to_owned()))
+    }
+
+    async fn create_servers(
+        &self,
+        workspace_id: WorkspaceId,
+        drafts: Vec<McpServerDraft>,
+    ) -> Result<Vec<McpServer>, McpStoreError> {
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut inner = self.lock();
+
+        let existing = inner
+            .servers
+            .keys()
+            .filter(|(candidate, _)| *candidate == workspace_id)
+            .count();
+        if existing.saturating_add(drafts.len()) > MAX_SERVERS_PER_WORKSPACE {
+            return Err(McpStoreError::TooManyServers {
+                limit: MAX_SERVERS_PER_WORKSPACE,
+            });
+        }
+
+        // 先整批检查（含批次内重名），再写入——任何一条冲突都不改变存储。
+        let mut seen = HashSet::with_capacity(drafts.len());
+        for draft in &drafts {
+            if !seen.insert(draft.name.as_str())
+                || inner
+                    .servers
+                    .contains_key(&(workspace_id, draft.name.clone()))
+            {
+                return Err(McpStoreError::ServerExists(draft.name.clone()));
+            }
+        }
+
+        let now = now_rfc3339();
+        let mut created = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let server = McpServer {
+                workspace_id,
+                name: draft.name,
+                transport: draft.transport,
+                command: draft.command,
+                args: draft.args,
+                env_refs: draft.env_refs,
+                url: draft.url,
+                header_refs: draft.header_refs,
+                enabled: draft.enabled,
+                tools: Vec::new(),
+                tools_synced_at: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            inner
+                .servers
+                .insert((workspace_id, server.name.clone()), server.clone());
+            created.push(server);
+        }
+        Ok(created)
+    }
+
+    async fn list_servers(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<McpServer>, McpStoreError> {
+        let inner = self.lock();
+        let mut servers: Vec<McpServer> = inner
+            .servers
+            .values()
+            .filter(|server| server.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        servers.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(servers)
+    }
+
+    async fn get_server(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<McpServer, McpStoreError> {
+        let inner = self.lock();
+        inner
+            .servers
+            .get(&(workspace_id, name.to_owned()))
+            .cloned()
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))
+    }
+
+    async fn update_server(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        draft: McpServerDraft,
+    ) -> Result<McpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let key = (workspace_id, name.to_owned());
+        let old = inner
+            .servers
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+
+        // 配置变更 = 换了进程/端点/注入凭据：工具缓存与审批规则都失效。
+        let invalidate = revokes_approval_rules(&old, &draft);
+        let server = McpServer {
+            workspace_id,
+            // 名字来自路径，PUT 不接受改名。
+            name: name.to_owned(),
+            transport: draft.transport,
+            command: draft.command,
+            args: draft.args,
+            env_refs: draft.env_refs,
+            url: draft.url,
+            header_refs: draft.header_refs,
+            enabled: draft.enabled,
+            tools: if invalidate { Vec::new() } else { old.tools },
+            tools_synced_at: if invalidate {
+                None
+            } else {
+                old.tools_synced_at
+            },
+            created_at: old.created_at,
+            updated_at: now_rfc3339(),
+        };
+        inner.servers.insert(key, server.clone());
+        Ok(server)
+    }
+
+    async fn delete_server(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<(), McpStoreError> {
+        let mut inner = self.lock();
+        inner
+            .servers
+            .remove(&(workspace_id, name.to_owned()))
+            .map(|_| ())
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))
+    }
+
+    async fn set_enabled(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        enabled: bool,
+    ) -> Result<McpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = inner
+            .servers
+            .get_mut(&(workspace_id, name.to_owned()))
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+        server.enabled = enabled;
+        server.updated_at = now_rfc3339();
+        Ok(server.clone())
+    }
+
+    async fn set_tools(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        tools: Vec<McpTool>,
+        synced_at: &str,
+    ) -> Result<McpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = inner
+            .servers
+            .get_mut(&(workspace_id, name.to_owned()))
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+        server.tools = tools;
+        server.tools_synced_at = Some(synced_at.to_owned());
+        server.updated_at = now_rfc3339();
+        Ok(server.clone())
+    }
+
+    async fn list_servers_for_user(&self, _user_id: &str) -> Result<Vec<McpServer>, McpStoreError> {
+        // 无 workspaces 表：内存模式不做归属过滤（仅开发/测试）。
+        let inner = self.lock();
+        let mut servers: Vec<McpServer> = inner.servers.values().cloned().collect();
+        servers.sort_by(|left, right| {
+            left.workspace_id
+                .cmp(&right.workspace_id)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        Ok(servers)
+    }
+
+    async fn create_secret(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+    ) -> Result<McpVaultSecret, McpStoreError> {
+        let mut inner = self.lock();
+        let key = (workspace_id, name.to_owned());
+        if inner.secrets.contains_key(&key) {
+            return Err(McpStoreError::SecretExists(name.to_owned()));
+        }
+        let record = StoredSecret {
+            ciphertext,
+            fingerprint,
+            created_at: now_rfc3339(),
+        };
+        let view = record.view(workspace_id, name);
+        inner.secrets.insert(key, record);
+        Ok(view)
+    }
+
+    async fn update_secret(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+    ) -> Result<McpVaultSecret, McpStoreError> {
+        let mut inner = self.lock();
+        let record = inner
+            .secrets
+            .get_mut(&(workspace_id, name.to_owned()))
+            .ok_or_else(|| McpStoreError::SecretNotFound(name.to_owned()))?;
+        record.ciphertext = ciphertext;
+        record.fingerprint = fingerprint;
+        Ok(record.view(workspace_id, name))
+    }
+
+    async fn list_secrets(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<McpVaultSecret>, McpStoreError> {
+        let inner = self.lock();
+        let mut secrets: Vec<McpVaultSecret> = inner
+            .secrets
+            .iter()
+            .filter(|((candidate, _), _)| *candidate == workspace_id)
+            .map(|((_, name), record)| record.view(workspace_id, name))
+            .collect();
+        secrets.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(secrets)
+    }
+
+    async fn delete_secret(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<(), McpStoreError> {
+        let mut inner = self.lock();
+        inner
+            .secrets
+            .remove(&(workspace_id, name.to_owned()))
+            .map(|_| ())
+            .ok_or_else(|| McpStoreError::SecretNotFound(name.to_owned()))
+    }
+
+    async fn secret_exists(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+    ) -> Result<bool, McpStoreError> {
+        let inner = self.lock();
+        Ok(inner.secrets.contains_key(&(workspace_id, name.to_owned())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::McpTransport;
+
+    fn draft(name: &str) -> McpServerDraft {
+        McpServerDraft {
+            name: name.to_owned(),
+            transport: McpTransport::Stdio,
+            command: Some("npx".to_owned()),
+            args: Vec::new(),
+            env_refs: Vec::new(),
+            url: None,
+            header_refs: Vec::new(),
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_create_is_all_or_nothing() {
+        let store = MemoryMcpStore::new();
+        let workspace = WorkspaceId::now();
+        let err = store
+            .create_servers(workspace, vec![draft("one"), draft("two"), draft("one")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpStoreError::ServerExists(name) if name == "one"));
+        assert!(
+            store.list_servers(workspace).await.unwrap().is_empty(),
+            "批次里有一条重复，整批都不能落库"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_limit_is_twenty() {
+        let store = MemoryMcpStore::new();
+        let workspace = WorkspaceId::now();
+        for index in 0..MAX_SERVERS_PER_WORKSPACE {
+            store
+                .create_server(workspace, draft(&format!("server{index}")))
+                .await
+                .unwrap();
+        }
+        let err = store
+            .create_server(workspace, draft("overflow"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpStoreError::TooManyServers { limit: 20 }));
+    }
+
+    #[tokio::test]
+    async fn config_change_clears_tools_cache_but_enabled_does_not() {
+        let store = MemoryMcpStore::new();
+        let workspace = WorkspaceId::now();
+        store
+            .create_server(workspace, draft("github"))
+            .await
+            .unwrap();
+        store
+            .set_tools(
+                workspace,
+                "github",
+                vec![McpTool {
+                    name: "read_csv".to_owned(),
+                    description: None,
+                    input_schema: serde_json::json!({ "type": "object" }),
+                }],
+                "2026-11-26T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+
+        // 只启停：缓存保留。
+        let server = store.set_enabled(workspace, "github", false).await.unwrap();
+        assert_eq!(server.tools.len(), 1);
+        assert!(server.tools_synced_at.is_some());
+
+        // 换 command：缓存失效。
+        let mut changed = draft("github");
+        changed.command = Some("uvx".to_owned());
+        let server = store
+            .update_server(workspace, "github", changed)
+            .await
+            .unwrap();
+        assert!(server.tools.is_empty());
+        assert!(server.tools_synced_at.is_none());
+    }
+
+    #[test]
+    fn stored_secret_debug_never_contains_ciphertext() {
+        let secret = StoredSecret {
+            ciphertext: b"not-a-real-ciphertext".to_vec(),
+            fingerprint: "sha256:0123456789abcdef".to_owned(),
+            created_at: "2026-11-26T00:00:00.000Z".to_owned(),
+        };
+        let debug = format!("{secret:?}");
+        assert!(!debug.contains("not-a-real-ciphertext"));
+        assert!(debug.contains("redacted"));
+        assert!(debug.contains("sha256:0123456789abcdef"));
+    }
+}

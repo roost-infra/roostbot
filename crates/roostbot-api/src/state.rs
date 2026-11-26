@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ArtifactStore, MemoryArtifactStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
-    PgArtifactStore, PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore, UserStore,
-    WorkspaceStore,
+    ArtifactStore, McpStore, MemoryArtifactStore, MemoryMcpStore, MemoryThreadStore,
+    MemoryUserStore, MemoryWorkspaceStore, PgArtifactStore, PgMcpStore, PgThreadStore, PgUserStore,
+    PgWorkspaceStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -35,8 +35,11 @@ pub struct AppState {
     pub store: Arc<dyn ThreadStore>,
     /// 用户中心（资料 / 偏好 / BYOK key / 交易权限）。选择逻辑同 [`ThreadStore`]。
     pub users: Arc<dyn UserStore>,
-    /// API key 的封装器。v1 是占位实现（**不是加密**），见 [`crate::secrets`]。
+    /// 密钥封装器（用户 BYOK key 与 MCP vault 共用）。
+    /// v1 是 base64 占位（**不是加密**），接 KMS 时只换这一处实现。
     pub secrets: Arc<dyn SecretBox>,
+    /// MCP 配置与 vault 密钥的存储。选择规则与 [`Self::store`] 一致。
+    pub mcp: Arc<dyn McpStore>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
     /// 模型工厂。生产实现走 provider 适配器；测试注入假工厂，避免打网络。
@@ -124,6 +127,8 @@ impl AppState {
         // 先按 `&settings` 选好存储，再把 settings move 进 Arc。
         let workspaces = default_workspace_store(&settings, db.as_ref());
         let users = default_user_store(&settings, db.as_ref());
+        let mcp = default_mcp_store(&settings, db.as_ref());
+
         Self {
             settings: Arc::new(settings),
             db,
@@ -132,6 +137,7 @@ impl AppState {
             store,
             users,
             secrets: Arc::new(V1SecretBox),
+            mcp,
             catalog,
             model_factory,
             workspaces,
@@ -280,6 +286,14 @@ fn default_artifact_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn A
     match (settings.database_url.is_some(), db) {
         (true, Some(pool)) => Arc::new(PgArtifactStore::new(pool.clone())),
         _ => Arc::new(MemoryArtifactStore::new()),
+    }
+}
+
+/// MCP 存储选择：与 [`default_store`] 同一规则，保证测试永远落到内存实现。
+fn default_mcp_store(settings: &Settings, db: Option<&PgPool>) -> Arc<dyn McpStore> {
+    match (settings.database_url.is_some(), db) {
+        (true, Some(pool)) => Arc::new(PgMcpStore::new(pool.clone())),
+        _ => Arc::new(MemoryMcpStore::new()),
     }
 }
 

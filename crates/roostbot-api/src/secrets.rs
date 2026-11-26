@@ -16,6 +16,7 @@ use roostbot_core::hash::sha256_hex;
 use thiserror::Error;
 
 /// 指纹长度（hex 字符数）：SHA-256 前 8 字节 = 16 个 hex 字符。
+const FINGERPRINT_PREFIX: &str = "sha256:";
 const FINGERPRINT_HEX_LEN: usize = 16;
 
 /// v1 占位封装的方案前缀。换成真正的加密时应当改成新前缀（例如 `v1:`），
@@ -61,8 +62,9 @@ impl SecretBox for V1SecretBox {
     }
 
     fn fingerprint(&self, plaintext: &str) -> String {
+        // 带算法前缀：将来换 KMS 时指纹格式仍能自解释。
         let digest = sha256_hex(plaintext.as_bytes());
-        digest[..FINGERPRINT_HEX_LEN].to_owned()
+        format!("{FINGERPRINT_PREFIX}{}", &digest[..FINGERPRINT_HEX_LEN])
     }
 }
 
@@ -121,8 +123,17 @@ mod tests {
         assert_eq!(sealed, "v0:c2stdGVzdC1zZWNyZXQ=");
 
         let fingerprint = secrets.fingerprint("sk-test-secret");
-        assert_eq!(fingerprint.len(), FINGERPRINT_HEX_LEN);
-        assert!(fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            fingerprint.len(),
+            FINGERPRINT_PREFIX.len() + FINGERPRINT_HEX_LEN
+        );
+        assert!(fingerprint.starts_with(FINGERPRINT_PREFIX));
+        assert!(
+            fingerprint[FINGERPRINT_PREFIX.len()..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit()),
+            "前缀之后必须是 hex"
+        );
         assert_eq!(
             fingerprint,
             secrets.fingerprint("sk-test-secret"),

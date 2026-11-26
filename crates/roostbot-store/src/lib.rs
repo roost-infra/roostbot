@@ -16,9 +16,9 @@
 pub mod artifact;
 pub mod artifact_memory;
 pub mod artifact_pg;
+pub mod mcp;
 pub mod memory;
 pub mod pg;
-
 pub mod user;
 
 pub use artifact::{
@@ -27,6 +27,10 @@ pub use artifact::{
 };
 pub use artifact_memory::MemoryArtifactStore;
 pub use artifact_pg::PgArtifactStore;
+pub use mcp::{
+    MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
+    McpTransport, McpVaultSecret, MemoryMcpStore, PgMcpStore, revokes_approval_rules,
+};
 pub use memory::{MemoryThreadStore, MemoryWorkspaceStore};
 pub use pg::{PgThreadStore, PgWorkspaceStore};
 pub use user::{

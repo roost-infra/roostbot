@@ -231,10 +231,10 @@ async fn api_keys_list_never_returns_plaintext() {
     let json: Value = serde_json::from_str(&raw).expect("JSON");
     let key = &json["keys"][0];
     assert_eq!(key["provider"], "openai");
-    assert_eq!(
-        key["fingerprint"].as_str().expect("指纹").len(),
-        16,
-        "指纹是 SHA-256 前 8 字节 hex"
+    let fingerprint = key["fingerprint"].as_str().expect("指纹");
+    assert!(
+        fingerprint.starts_with("sha256:") && fingerprint.len() == "sha256:".len() + 16,
+        "指纹是 sha256: + SHA-256 前 8 字节 hex（算法前缀便于将来换 KMS）: {fingerprint}"
     );
     assert!(key["created_at"].as_str().is_some());
     assert!(key.get("ciphertext").is_none());
