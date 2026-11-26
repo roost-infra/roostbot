@@ -19,6 +19,10 @@ pub enum ApiError {
     ServiceUnavailable(String),
     NotImplemented(String),
     Internal(String),
+    /// 同一线程已有在跑的回合（409 + 对象 form 的 detail）。
+    TurnInProgress {
+        thread_id: roostbot_core::ThreadId,
+    },
 }
 
 impl ApiError {
@@ -29,7 +33,7 @@ impl ApiError {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::TurnInProgress { .. } => StatusCode::CONFLICT,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
@@ -49,6 +53,20 @@ impl ApiError {
             | Self::ServiceUnavailable(d)
             | Self::NotImplemented(d)
             | Self::Internal(d) => d,
+            Self::TurnInProgress { .. } => "该线程已有在跑的回合",
+        }
+    }
+
+    /// 错误体的 `detail`。**409 是对象**，其余是字符串。
+    #[must_use]
+    pub fn detail_json(&self) -> serde_json::Value {
+        match self {
+            Self::TurnInProgress { thread_id } => serde_json::json!({
+                "code": "turn_in_progress",
+                "thread_id": thread_id.to_string(),
+                "hint": "等当前回合结束，或改用 /answer 插话",
+            }),
+            other => serde_json::Value::String(other.detail().to_owned()),
         }
     }
 }
@@ -60,7 +78,7 @@ impl IntoResponse for ApiError {
         if status.is_server_error() {
             tracing::error!(status = %status, detail = self.detail(), "请求失败");
         }
-        let mut response = (status, Json(json!({ "detail": self.detail() }))).into_response();
+        let mut response = (status, Json(json!({ "detail": self.detail_json() }))).into_response();
         // 背压约定：429 必须带 Retry-After，客户端据此退避而不是立刻重试。
         if retry_after {
             response.headers_mut().insert(

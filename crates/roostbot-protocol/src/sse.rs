@@ -125,6 +125,7 @@ mod tests {
         let thread_id = ThreadId::now();
         let item = Item {
             id: ItemId::now(),
+            seq: None,
             turn_id: TurnId::now(),
             status: ItemStatus::Started,
             kind: ItemKind::AgentMessage {

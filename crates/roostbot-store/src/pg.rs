@@ -6,7 +6,7 @@
 //!   `runs.status`（`TurnFinished` → `RunRepo::finalize`）。
 
 use async_trait::async_trait;
-use roostbot_core::ThreadId;
+use roostbot_core::{RunId, ThreadId};
 use roostbot_db::{ItemRepo, RunRepo, RunStatusDb, ThreadRepo};
 use roostbot_protocol::{Thread, TurnStatus};
 use sqlx::PgPool;
@@ -62,15 +62,11 @@ impl ThreadStore for PgThreadStore {
         else {
             return Err(StoreError::NotFound(thread_id));
         };
-        let items = ItemRepo::list_by_thread(&self.pool, thread_id, DEFAULT_ITEM_LIMIT)
+        let items = ItemRepo::list_by_thread(&self.pool, thread_id, None, DEFAULT_ITEM_LIMIT)
             .await
             .map_err(|err| db_error(&err))?;
         Ok(StoredThread {
-            thread: Some(Thread {
-                id: ThreadId::from_uuid(row.id),
-                title: row.title,
-                parent_thread_id: None,
-            }),
+            thread: Some(thread_from_row(&row)),
             turns: Vec::new(),
             items,
         })
@@ -102,27 +98,67 @@ impl ThreadStore for PgThreadStore {
         let rows = ThreadRepo::list(&self.pool, limit)
             .await
             .map_err(|err| db_error(&err))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| Thread {
-                id: ThreadId::from_uuid(row.id),
-                title: row.title,
-                parent_thread_id: None,
-            })
-            .collect())
+        Ok(rows.into_iter().map(|row| thread_from_row(&row)).collect())
     }
+    async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError> {
+        // 权威在数据库：部分唯一索引 `runs_one_running_per_thread`。
+        // 唯一冲突 = 该线程已有在跑的回合 → 409 turn_in_progress。
+        match RunRepo::start_with_id(&self.pool, run_id, thread_id).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_unique_violation(&err) => {
+                Err(StoreError::Conflict("该线程已有在跑的回合".to_owned()))
+            }
+            Err(err) => Err(db_error(&err)),
+        }
+    }
+}
+
+/// 数据库行 → 协议线程。遗留行的 `workspace_id` 为空时用 nil UUID 占位。
+fn thread_from_row(row: &roostbot_db::repo::threads::ThreadRow) -> Thread {
+    use roostbot_protocol::item::ThreadSettings;
+    let settings: ThreadSettings = serde_json::from_value(row.settings.clone()).unwrap_or_default();
+    Thread {
+        id: ThreadId::from_uuid(row.id),
+        workspace_id: row.workspace_id.map_or_else(
+            roostbot_core::WorkspaceId::now,
+            roostbot_core::WorkspaceId::from_uuid,
+        ),
+        title: row.title.clone(),
+        parent_thread_id: None,
+        settings,
+        updated_at: row.updated_at.clone(),
+    }
+}
+
+/// Postgres 唯一约束冲突。
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
 }
 
 #[cfg(test)]
 mod tests {
-    use roostbot_protocol::{Item, ItemId, ItemKind, ItemStatus, Turn, TurnStatus};
+    use roostbot_core::ItemId;
+    use roostbot_protocol::item::ThreadSettings;
+    use roostbot_protocol::{Item, ItemKind, ItemStatus, Turn, TurnStatus};
 
     use super::*;
     use crate::{HistoryProjection, ProjectionPolicy};
     use roostbot_core::{RunId, TurnId};
 
+    fn test_thread(id: ThreadId, title: Option<&str>) -> Thread {
+        Thread {
+            id,
+            workspace_id: roostbot_core::WorkspaceId::now(),
+            title: title.map(ToOwned::to_owned),
+            parent_thread_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: "2026-11-26T00:00:00Z".to_owned(),
+        }
+    }
+
     fn item(turn_id: TurnId, text: &str) -> Item {
         Item {
+            seq: None,
             id: ItemId::now(),
             turn_id,
             status: ItemStatus::Completed,
@@ -143,14 +179,7 @@ mod tests {
         let run_id = RunId::now();
         let turn_id = TurnId::now();
         store
-            .create(
-                Thread {
-                    id: thread_id,
-                    title: Some("pg 测试".into()),
-                    parent_thread_id: None,
-                },
-                "user-test",
-            )
+            .create(test_thread(thread_id, Some("pg 测试")), "user-test")
             .await
             .expect("建线程");
         store

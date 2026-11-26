@@ -228,6 +228,7 @@ impl WireMapper {
 
     fn item(&self, id: ItemId, status: ItemStatus, kind: ItemKind) -> Item {
         Item {
+            seq: None,
             id,
             turn_id: self.turn_id,
             status,

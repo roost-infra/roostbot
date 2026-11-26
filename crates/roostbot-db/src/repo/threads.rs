@@ -12,6 +12,10 @@ pub struct ThreadRow {
     pub id: Uuid,
     pub user_id: String,
     pub title: Option<String>,
+    pub workspace_id: Option<Uuid>,
+    pub settings: serde_json::Value,
+    /// RFC 3339（SQL 里 `updated_at::text`）。
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -38,7 +42,7 @@ impl ThreadRepo {
     }
 
     pub async fn get(pool: &PgPool, thread_id: ThreadId) -> Result<Option<ThreadRow>, sqlx::Error> {
-        sqlx::query_as::<_, ThreadRow>("select id, user_id, title from threads where id = $1")
+        sqlx::query_as::<_, ThreadRow>("select id, user_id, title, workspace_id, settings, updated_at::text as updated_at from threads where id = $1")
             .bind(thread_id.as_uuid())
             .fetch_optional(pool)
             .await
@@ -46,7 +50,7 @@ impl ThreadRepo {
 
     pub async fn list(pool: &PgPool, limit: usize) -> Result<Vec<ThreadRow>, sqlx::Error> {
         sqlx::query_as::<_, ThreadRow>(
-            "select id, user_id, title from threads order by updated_at desc limit $1",
+            "select id, user_id, title, workspace_id, settings, updated_at::text as updated_at from threads order by updated_at desc limit $1",
         )
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(pool)

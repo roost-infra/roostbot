@@ -69,6 +69,13 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     async fn load(&self, thread_id: ThreadId) -> Result<StoredThread, StoreError>;
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError>;
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError>;
+
+    /// 为该线程**抢占**一个在跑的回合。
+    ///
+    /// 这是并发准入的权威：同一线程同时只允许一个 running 的 run。
+    /// 已被占用时返回 [`StoreError::Conflict`]，API 据此回 409 `turn_in_progress`。
+    /// 必须先于 admission 槽位调用——否则会"占了槽再失败"，白占一个名额。
+    async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError>;
 }
 
 /// 一个 turn 的视图。
@@ -274,6 +281,7 @@ mod tests {
 
     fn item(turn_id: TurnId, kind: ItemKind) -> Item {
         Item {
+            seq: Some(0),
             id: ItemId::now(),
             turn_id,
             status: ItemStatus::Completed,

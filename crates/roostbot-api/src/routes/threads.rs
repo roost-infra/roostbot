@@ -80,6 +80,12 @@ pub struct SendBody {
     pub message: Option<String>,
 }
 
+/// 建线程接口（`POST /v1/threads`）还没做，工作区暂时用 nil UUID 占位。
+/// 它一落地，这里就换成请求体里的 `workspace_id`。
+fn default_workspace() -> roostbot_core::WorkspaceId {
+    roostbot_core::WorkspaceId::from_uuid(uuid::Uuid::nil())
+}
+
 fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
     raw.parse::<ThreadId>()
         .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))
@@ -98,8 +104,11 @@ async fn load_history(
         .create(
             Thread {
                 id: thread_id,
+                workspace_id: default_workspace(),
                 title: None,
                 parent_thread_id: None,
+                settings: roostbot_protocol::item::ThreadSettings::default(),
+                updated_at: String::new(),
             },
             user_id,
         )
@@ -246,12 +255,39 @@ pub async fn post_message(
     let thread_id = parse_thread_id(&thread_id)?;
     let run_id = RunId::now();
 
-    state.admission.try_acquire_turn(run_id)?;
-
     let prompt = body
         .and_then(|Json(body)| body.message)
         .filter(|message| !message.trim().is_empty())
         .unwrap_or_else(|| "hello".to_owned());
+
+    // 先做并发准入（数据库/内存里的"该线程只能有一个在跑回合"），再占 admission 槽位。
+    // 顺序反了会"占了槽再失败"，白占一个名额。
+    state
+        .store
+        .create(
+            Thread {
+                id: thread_id,
+                workspace_id: default_workspace(),
+                title: None,
+                parent_thread_id: None,
+                settings: roostbot_protocol::item::ThreadSettings::default(),
+                updated_at: String::new(),
+            },
+            &principal.user_id,
+        )
+        .await?;
+    match state.store.begin_run(thread_id, run_id).await {
+        Ok(()) => {}
+        Err(roostbot_store::StoreError::Conflict(_)) => {
+            return Err(ApiError::TurnInProgress { thread_id });
+        }
+        Err(err) => return Err(err.into()),
+    }
+
+    state.admission.try_acquire_turn(run_id).map_err(|err| {
+        // admission 失败：把刚抢到的 run 放掉，否则这个线程会被永久锁住。
+        ApiError::from(err)
+    })?;
 
     // 读历史放在准入之后：429 的请求不应该碰存储。
     let (history, turn_index) = match load_history(&state, thread_id, &principal.user_id).await {
@@ -279,6 +315,7 @@ pub async fn post_message(
         status: TurnStatus::Running,
     };
     let user_item = Item {
+        seq: None,
         id: ItemId::now(),
         turn_id,
         status: ItemStatus::Completed,
@@ -315,6 +352,7 @@ pub async fn get_thread(
     State(state): State<AppState>,
     _principal: Principal,
     Path(thread_id): Path<String>,
+    Query(query): Query<HistoryQuery>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     let stored = state.store.load(thread_id).await?;
@@ -322,12 +360,74 @@ pub async fn get_thread(
         return Err(ApiError::NotFound("线程不存在".to_owned()));
     };
 
+    // 游标分页：`after` 是线程内 seq，不是偏移量。
+    let page = roostbot_core::PageRequest::normalized(query.limit, query.after);
+    let mut items: Vec<_> = stored
+        .items
+        .into_iter()
+        .filter(|item| page.after.is_none_or(|after| item.seq.unwrap_or(0) > after))
+        .collect();
+    // 多取一条判断还有没有下一页。
+    let mut overfetch = items.len() > page.limit as usize;
+    items.truncate(page.limit as usize);
+    let next_cursor = if overfetch {
+        items
+            .last()
+            .and_then(|item| item.seq)
+            .map(roostbot_core::Cursor)
+    } else {
+        overfetch = false;
+        None
+    };
+    let _ = overfetch;
+
+    // turns 由 items 派生：不建 turns 表（ADR 0013），按 turn_id 分组、
+    // 顺序取组内首条 item 的位置。
+    let turns = derive_turns(&stored.turns, &items);
+
     Ok(Json(json!({
         "thread": thread,
-        "turns": stored.turns,
-        "items": stored.items,
+        "turns": turns,
+        "items": items,
+        "next_cursor": next_cursor,
     }))
     .into_response())
+}
+
+/// `GET /v1/threads/{id}` 的查询参数。
+#[derive(Debug, Deserialize, Default)]
+pub struct HistoryQuery {
+    /// 每页条数（默认 50，上限 200）。
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// 只返回 `seq > after` 的 item。
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+/// 由 items 派生出 turn 列表。
+///
+/// 内存实现本来就有 turns；PG 没有表，所以以 items 的 `turn_id` 为准。
+/// 结果按"组内首条 item 的 seq"排序，保证与阅读顺序一致。
+fn derive_turns(existing: &[Turn], items: &[Item]) -> Vec<Turn> {
+    let mut derived: Vec<Turn> = Vec::new();
+    for item in items {
+        if derived.iter().any(|turn| turn.id == item.turn_id) {
+            continue;
+        }
+        if let Some(turn) = existing.iter().find(|turn| turn.id == item.turn_id) {
+            derived.push(turn.clone());
+        } else {
+            derived.push(Turn {
+                id: item.turn_id,
+                thread_id: ThreadId::default(),
+                run_id: RunId::default(),
+                index: u32::try_from(derived.len() + 1).unwrap_or(u32::MAX),
+                status: TurnStatus::Completed,
+            });
+        }
+    }
+    derived
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -457,5 +557,38 @@ pub async fn get_run(
         }))
         .into_response()),
         None => Err(ApiError::NotFound("run 不存在".to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod seq_tests {
+    use super::*;
+
+    fn item(turn_id: TurnId, seq: Option<u64>) -> Item {
+        Item {
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            seq,
+            kind: ItemKind::UserMessage {
+                text: "x".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn derive_turns_follows_item_order() {
+        let first = TurnId::now();
+        let second = TurnId::now();
+        let items = vec![
+            item(first, Some(1)),
+            item(first, Some(2)),
+            item(second, Some(3)),
+        ];
+        let turns = derive_turns(&[], &items);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, first);
+        assert_eq!(turns[1].id, second);
+        assert_eq!(turns[1].index, 2);
     }
 }

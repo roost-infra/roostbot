@@ -10,7 +10,7 @@
 //! 不用靠"事件顺序 + 自己拼状态"。
 
 pub use roostbot_core::ItemId;
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{RunId, ThreadId, TurnId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 /// item 的类别与载荷。
@@ -98,6 +98,12 @@ pub struct Item {
     pub id: ItemId,
     pub turn_id: TurnId,
     pub status: ItemStatus,
+    /// 线程内单调、无空洞的序号，**只有从存储读出来时才有值**。
+    ///
+    /// 实时 SSE 帧里是 `None`（那时候用帧的 `id: run:<run_id>#<seq>` 做游标）；
+    /// `GET /v1/threads/{id}` 读历史时才有值，用作 `?after=` 游标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(flatten)]
     pub kind: ItemKind,
 }
@@ -125,9 +131,20 @@ pub struct Turn {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
+    pub workspace_id: WorkspaceId,
     pub title: Option<String>,
     /// 子代理线程的父线程。
     pub parent_thread_id: Option<ThreadId>,
+    pub settings: ThreadSettings,
+    /// RFC 3339。
+    pub updated_at: String,
+}
+
+/// 线程级设置。模型是唯一**必须**在线程上确定的项，其余先留空。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[cfg(test)]
@@ -138,6 +155,7 @@ mod tests {
     fn item_serializes_kind_inline() {
         let item = Item {
             id: ItemId::now(),
+            seq: None,
             turn_id: TurnId::now(),
             status: ItemStatus::Completed,
             kind: ItemKind::AgentMessage { text: "hi".into() },

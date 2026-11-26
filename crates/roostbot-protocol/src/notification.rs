@@ -84,6 +84,7 @@ mod tests {
     fn notification_is_tagged_and_flattened_into_frame() {
         let item = Item {
             id: ItemId::now(),
+            seq: None,
             turn_id: TurnId::now(),
             status: ItemStatus::Started,
             kind: ItemKind::AgentMessage {

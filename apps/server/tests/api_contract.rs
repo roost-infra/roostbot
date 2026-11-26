@@ -60,6 +60,15 @@ fn post_message_request() -> Request<Body> {
         .unwrap()
 }
 
+fn post_message_request_for(thread: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/threads/{thread}/messages"))
+        .header(header::AUTHORIZATION, "Bearer test-token")
+        .body(Body::empty())
+        .unwrap()
+}
+
 fn events_request() -> Request<Body> {
     Request::builder()
         .uri(format!("/api/v1/threads/{THREAD}/events"))
@@ -236,14 +245,23 @@ async fn run_lookup_without_db_is_503() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
-/// 背压：上限 1 时，第二次发消息必须立刻 429 + `Retry-After`，而不是排队。
+/// 背压：上限 1 时，第二条消息必须立刻 429 + `Retry-After`，而不是排队。
+///
+/// 注意：第二条发到**另一个线程**——同一线程的第二个回合会先撞上 409 `turn_in_progress`
+/// （per-thread 准入优先于全局背压，这是有意的）。
 #[tokio::test]
 async fn second_message_is_429_with_retry_after() {
     let app = app_with_limit(1);
     let first = app.clone().oneshot(post_message_request()).await.unwrap();
     assert_eq!(first.status(), StatusCode::ACCEPTED);
 
-    let second = app.clone().oneshot(post_message_request()).await.unwrap();
+    let second = app
+        .clone()
+        .oneshot(post_message_request_for(
+            "018f0000-0000-7000-8000-0000000000aa",
+        ))
+        .await
+        .unwrap();
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_retry_after(second.headers());
     let body = second.into_body().collect().await.unwrap().to_bytes();
@@ -535,4 +553,56 @@ async fn get_unknown_thread_is_404() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(json.get("detail").is_some(), "错误体缺少 detail: {json}");
+}
+
+/// 同线程已有在跑的回合时，第二个 POST 必须 409 且带对象 form 的 detail。
+#[tokio::test]
+async fn second_post_on_busy_thread_is_409_with_object_detail() {
+    let state = test_state();
+    let app = roostbot_api::router(state.clone());
+
+    // 先把线程占住（模拟一个正在跑的回合）。
+    let thread_id = THREAD.parse::<roostbot_core::ThreadId>().unwrap();
+    state
+        .store
+        .create(
+            roostbot_protocol::Thread {
+                id: thread_id,
+                workspace_id: roostbot_core::WorkspaceId::default(),
+                title: None,
+                parent_thread_id: None,
+                settings: roostbot_protocol::item::ThreadSettings::default(),
+                updated_at: String::new(),
+            },
+            "user-1",
+        )
+        .await
+        .unwrap();
+    state
+        .store
+        .begin_run(thread_id, roostbot_core::RunId::now())
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/threads/{THREAD}/messages"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"message":"再来一条"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+        .to_string();
+    assert!(
+        body.contains("turn_in_progress"),
+        "409 的 detail 必须是对象：{body}"
+    );
+    assert!(body.contains("thread_id"), "detail 应带 thread_id：{body}");
 }

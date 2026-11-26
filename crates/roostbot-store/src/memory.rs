@@ -2,15 +2,16 @@
 //!
 //! 语义与 Postgres 实现保持一致：
 //! - `create` 幂等；
-//! - `ItemUpserted` 按 `(thread_id, item_id)` 原地替换，**不改变顺序**
-//!   （对应数据库里 position 只在首次插入时分配）；
-//! - `TurnFinished` 只改状态。
+//! - `ItemUpserted` 按 `(thread_id, item_id)` 原地替换，**不改变 seq**
+//!   （对应数据库里 seq 只在首次插入时分配）；
+//! - `TurnFinished` 只改状态；
+//! - `begin_run` 用每线程的"在跑集合"挡并发，对应数据库的部分唯一索引。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use roostbot_core::ThreadId;
+use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::{Item, Thread, Turn};
 
 use crate::{StoreError, StoredThread, ThreadEvent, ThreadStore};
@@ -25,6 +26,10 @@ struct MemoryThread {
     thread: Option<Thread>,
     turns: Vec<Turn>,
     items: Vec<Item>,
+    /// 每个线程的 seq 计数器（无空洞）。
+    next_seq: u64,
+    /// 在跑的 run（同一线程只允许一个）。
+    running: Option<RunId>,
 }
 
 impl MemoryThreadStore {
@@ -82,8 +87,14 @@ impl ThreadStore for MemoryThreadStore {
                     .iter_mut()
                     .find(|existing| existing.id == item.id)
                 {
+                    // seq 是首次插入时分配的，更新不改它。
+                    let seq = existing.seq;
                     *existing = item;
+                    existing.seq = seq;
                 } else {
+                    entry.next_seq += 1;
+                    let mut item = item;
+                    item.seq = Some(entry.next_seq);
                     entry.items.push(item);
                 }
             }
@@ -93,6 +104,7 @@ impl ThreadStore for MemoryThreadStore {
                 if let Some(turn) = entry.turns.iter_mut().find(|turn| turn.id == turn_id) {
                     turn.status = status;
                 }
+                entry.running = None;
             }
         }
         Ok(())
@@ -105,5 +117,153 @@ impl ThreadStore for MemoryThreadStore {
             .filter_map(|entry| entry.thread.clone())
             .take(limit)
             .collect())
+    }
+
+    async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads.entry(thread_id).or_default();
+        if let Some(running) = entry.running {
+            return Err(StoreError::Conflict(format!(
+                "线程已有在跑的回合: {running}"
+            )));
+        }
+        entry.running = Some(run_id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod seq_tests {
+    use super::*;
+    use roostbot_core::{TurnId, WorkspaceId};
+    use roostbot_protocol::item::ThreadSettings;
+    use roostbot_protocol::{ItemKind, ItemStatus, Thread, TurnStatus};
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            workspace_id: WorkspaceId::now(),
+            title: None,
+            parent_thread_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: "2026-11-26T00:00:00Z".to_owned(),
+        }
+    }
+
+    async fn store_with_thread() -> (MemoryThreadStore, ThreadId, RunId, TurnId) {
+        let store = MemoryThreadStore::new();
+        let thread_id = ThreadId::now();
+        let run_id = RunId::now();
+        let turn_id = TurnId::now();
+        store.create(thread(thread_id), "u1").await.unwrap();
+        store.begin_run(thread_id, run_id).await.unwrap();
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(roostbot_protocol::Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .unwrap();
+        (store, thread_id, run_id, turn_id)
+    }
+
+    fn message(turn_id: TurnId, text: &str) -> Item {
+        Item {
+            id: roostbot_core::ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            seq: None,
+            kind: ItemKind::UserMessage {
+                text: text.to_owned(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn seq_is_gapless_and_stable_across_upsert() {
+        let (store, thread_id, run_id, turn_id) = store_with_thread().await;
+
+        let first = message(turn_id, "一");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemUpserted {
+                    run_id,
+                    item: first.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let second = message(turn_id, "二");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemUpserted {
+                    run_id,
+                    item: second,
+                },
+            )
+            .await
+            .unwrap();
+
+        let stored = store.load(thread_id).await.unwrap();
+        assert_eq!(
+            stored.items.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            vec![Some(1), Some(2)],
+            "seq 必须从 1 开始、无空洞"
+        );
+
+        // 更新第一条：seq 不变，不会消耗新序号
+        let mut updated = first;
+        if let ItemKind::UserMessage { text } = &mut updated.kind {
+            text.push_str("（改）");
+        }
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemUpserted {
+                    run_id,
+                    item: updated,
+                },
+            )
+            .await
+            .unwrap();
+        let stored = store.load(thread_id).await.unwrap();
+        assert_eq!(stored.items.len(), 2);
+        assert_eq!(stored.items[0].seq, Some(1), "upsert 不该消耗新序号");
+    }
+
+    #[tokio::test]
+    async fn second_run_on_same_thread_conflicts() {
+        let store = MemoryThreadStore::new();
+        let thread_id = ThreadId::now();
+        store.create(thread(thread_id), "u1").await.unwrap();
+        store.begin_run(thread_id, RunId::now()).await.unwrap();
+
+        let err = store.begin_run(thread_id, RunId::now()).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::Conflict(_)),
+            "同线程第二个回合应冲突"
+        );
+
+        // 回合结束后可以再抢
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id: RunId::now(),
+                    turn_id: TurnId::now(),
+                    status: TurnStatus::Completed,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store.begin_run(thread_id, RunId::now()).await.is_ok());
     }
 }
