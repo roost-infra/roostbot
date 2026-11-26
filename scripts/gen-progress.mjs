@@ -4,7 +4,7 @@
 // 数据源（全部是仓库里的既有文件，不手写数字）：
 //   contract/api-contract.json      342 条前端调用 → 后端契约
 //   contract/implemented-routes.json  --dump-routes 的输出
-//   docs/design/api-batches.md       批次归属（这里用模块 → 批次的映射表）
+//   docs/batches/README.md          批次归属（这里用模块 → 批次的映射表）
 //
 // 用法：node scripts/gen-progress.mjs [--check]
 //   --check 只校验生成结果与磁盘上的一致（不给 CI 用，供人手动确认）
@@ -48,7 +48,7 @@ const batchOf = {
   share: '9 支线集成',
 };
 
-// 明确不做 / 移交（与 docs/design/api-batches.md §0 对齐）
+// 明确不做 / 移交（与 docs/batches/README.md §4 对齐）
 const excluded = {
   'GET /api/v1/workspaces/quota': '移交 roost-console',
   'GET /api/v1/mcp/brokerages': '券商连接不做',

@@ -94,7 +94,7 @@ impl std::str::FromStr for WorkspaceStatus {
     }
 }
 
-/// 配额。v1 是**固定值**：接计费前不做真实统计（见 `docs/design/api-batches.md`）。
+/// 配额。v1 是**固定值**：接计费前不做真实统计（见 `docs/batches/README.md`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceQuota {
     /// 每用户可用空间（5 GiB）。

@@ -244,7 +244,7 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 > `roostbot-tools` 的 `LocalFs`（同一套路径越界防护 + 写策略）。
 > 上传只有**单次**形状；分片（`files/uploads/*`）、`files/download-url`、
 > `files/backup*`、`resolve`、`file-grant`、`move`、`duplicate`、`refresh`、
-> `sandbox/*` 属于批次 2 及以后（见 `docs/design/api-batches.md`）。
+> `sandbox/*` 属于批次 2 及以后（见 `docs/batches/README.md`）。
 
 | 方法 | 路径 | 请求 | 响应 | 说明 |
 |---|---|---|---|---|

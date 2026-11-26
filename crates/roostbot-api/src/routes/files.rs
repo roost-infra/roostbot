@@ -238,7 +238,7 @@ pub async fn delete_entry(
 /// `POST /api/v1/workspaces/{workspace_id}/files/upload`
 ///
 /// v1 只有**单次**上传：JSON `{path, content_base64}`。分片（`files/uploads/*`）
-/// 与 `download-url` 留给批次 2（见 `docs/design/api-batches.md`）。
+/// 与 `download-url` 留给批次 2（见 `docs/batches/README.md`）。
 pub async fn upload_file(
     State(state): State<AppState>,
     principal: Principal,
