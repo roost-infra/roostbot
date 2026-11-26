@@ -27,6 +27,12 @@ worker 能认领 `jobs` 表里的任务（`SKIP LOCKED` + 租约 + 退避/死信
 引擎已实现：流式增量、协作式取消、工具超时、审批（`ApprovalBroker`）、用量累计与预算、
 系统提示词、步骤上限。模型目前是脚本替身（`ScriptedModel`），接真模型时只换 `Model` 实现。
 
+## 进度看板
+
+`docs/progress.html` 是按契约总表生成的进度看板（可直接用浏览器打开）：
+`node scripts/gen-progress.mjs` 重新生成，数据来自 `contract/api-contract.json`
+与 `--dump-routes`。
+
 ## 快速开始
 
 ```bash
