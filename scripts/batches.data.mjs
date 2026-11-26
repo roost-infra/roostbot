@@ -281,10 +281,9 @@ export const BATCHES = [
     title: '容器与执行面',
     status: '未开始',
     patterns: [
-      /^\/api\/v1\/workspaces\/\{workspace_id\}\/(start|stop|sandbox\/.*)$/,
-      /^\/api\/v1\/computers/,
-      /^\/api\/v1\/claude-code/,
-      /^\/ws\/v1\//,
+      // 执行面：工作区起停 + 沙箱运维（不含电脑产品层）
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/(start|stop)$/,
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/sandbox\/(stats|packages|preview-url|preview-health)$/,
     ],
     goal:
       '把 agent 从"只能读写文件"变成"能跑命令、能跑代码"。' +
@@ -309,5 +308,46 @@ export const BATCHES = [
     ],
     deps: '批次 1（工作区）+ 批次 3（审批）+ roostbot-sandbox（provider 层）',
     outOfScope: ['desktop / noVNC', 'browser runtime', 'preview proxy', '磁盘度量'],
+  },
+
+  {
+    id: '11',
+    slug: 'computers',
+    title: '电脑（Computer 产品层）',
+    status: '未开始',
+    patterns: [
+      /^\/api\/v1\/computers/,
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/sandbox\/browser/,
+      /^\/api\/v1\/claude-code/,
+      /^\/ws\/v1\//,
+    ],
+    goal:
+      '把"一台机器"做成用户可见的产品对象：创建/启停/回收、主机器、always-on、' +
+      '资源档位、桌面会话、ssh 自带机、claude-code 的机器绑定。',
+    tables: [
+      '`computers(computer_id, user_id, kind, provider_ref, name, is_primary, status, resource_tier, is_always_on, root_dir, provider_config jsonb, last_activity_at, stopped_at, …)`',
+      '唯一索引：`(kind, provider_ref) where status<>deleted`、`(user_id) where is_primary and status<>deleted`',
+      '`workspaces.computer_id`（0015 回填，null = 控制面本地）',
+    ],
+    constraints: [
+      'provider 层只实现"机器从哪来"；computer 是产品对象，两者不能混（见 ADR 0013）。',
+      '`provider_ref` / `provider_config` 是内部字段，**任何响应都不得回显**（含凭据引用）。',
+      '主机器唯一；切换 primary 用 CAS，不是先删后建。',
+      'always-on 按人计数并受 tier 限制；超限 409 `always_on_quota`。',
+      '回收（stop/archive）不删卷；`delete` 才是销毁，且要先解绑工作区。',
+      '桌面（noVNC/截图）放到 11b，先做生命周期与文件/exec。',
+    ],
+    acceptance: [
+      '建机器 → 建工作区（落在该机器）→ 读写文件走 provider 而非本地路径',
+      '同一供应商沙箱不能绑两台机器（唯一索引）',
+      'stop 后 start，工作区文件仍在',
+      '切换主机器后，新工作区默认落在新主机器',
+    ],
+    risks: [
+      'provider_ref 的生命周期与供应商侧可能漂移（沙箱被平台回收），需要 reconcile。',
+      '桌面相关依赖 noVNC 与端口代理，成本独立评估。',
+    ],
+    deps: '批次 10（执行面/Provider） + feat/sandbox-providers',
+    outOfScope: ['机器组（一用户多机并行）', '跨机器迁移工作区（move 另算）'],
   },
 ];

@@ -23,6 +23,7 @@
 | 08 | 行情、记忆与技能 | 未开始 | [batch-08-market-memory.md](./batch-08-market-memory.md) |
 | 09 | 支线集成 | 未开始 | [batch-09-integrations.md](./batch-09-integrations.md) |
 | 10 | 容器与执行面 | 未开始 | [batch-10-container-exec.md](./batch-10-container-exec.md) |
+| 11 | 电脑（Computer 产品层） | 未开始 | [batch-11-computers.md](./batch-11-computers.md) |
 
 ## 3. 依赖关系
 
