@@ -1877,6 +1877,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "reqwest",
  "roostbot-agent",
  "roostbot-core",
  "roostbot-db",

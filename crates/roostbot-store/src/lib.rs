@@ -13,6 +13,7 @@
 
 pub mod approval;
 pub mod artifact;
+pub mod market;
 pub mod mcp;
 pub mod thread;
 pub mod user;
@@ -25,6 +26,10 @@ pub use approval::{
 pub use artifact::{
     Artifact, ArtifactComment, ArtifactOrigin, ArtifactPatch, ArtifactStore, ArtifactVersion,
     MemoryArtifactStore, NewArtifact, PgArtifactStore,
+};
+pub use market::{
+    DOWN_AFTER_FAILURES, MarketCacheEntry, MarketHealth, MarketStore, MarketStoreError,
+    MemoryMarketStore, PgMarketStore, UpstreamFailure, UpstreamState,
 };
 pub use mcp::{
     MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,

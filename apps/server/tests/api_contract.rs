@@ -34,6 +34,7 @@ fn test_settings() -> Settings {
         jwks_url: None,
         jwt_audience: "authenticated".to_owned(),
         service_token: None,
+        market_base_url: None,
     }
 }
 

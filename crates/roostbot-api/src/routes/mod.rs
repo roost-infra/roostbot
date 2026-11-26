@@ -11,9 +11,12 @@ pub mod approvals;
 pub mod artifacts;
 pub mod files;
 pub mod health;
+pub mod market;
+pub mod market_data;
 pub mod mcp;
 pub mod mcp_vault;
 pub mod models;
+pub mod news;
 pub mod threads;
 pub mod users;
 pub mod workspaces;
@@ -76,6 +79,9 @@ pub fn modules() -> Vec<Module> {
         artifacts::module(),
         mcp::module(),
         mcp_vault::module(),
+        market_data::module(),
+        market::module(),
+        news::module(),
     ]
 }
 

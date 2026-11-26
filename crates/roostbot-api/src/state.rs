@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use roostbot_agent::model::Model;
 use roostbot_core::{Settings, WorkspaceId};
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
-    MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgMcpStore, PgThreadStore, PgUserStore, PgWorkspaceStore, ThreadStore,
-    UserStore, WorkspaceStore,
+    ApprovalStore, ArtifactStore, MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
+    MemoryMarketStore, MemoryMcpStore, MemoryThreadStore, MemoryUserStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgMarketStore, PgMcpStore, PgThreadStore, PgUserStore,
+    PgWorkspaceStore, ThreadStore, UserStore, WorkspaceStore,
 };
 use sqlx::PgPool;
 
@@ -41,6 +41,8 @@ pub struct Stores {
     pub user: Arc<dyn UserStore>,
     /// 审批与线程级放行规则。
     pub approval: Arc<dyn ApprovalStore>,
+    /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
+    pub market: Arc<dyn MarketStore>,
 }
 
 impl Stores {
@@ -58,6 +60,7 @@ impl Stores {
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
                 user: Arc::new(PgUserStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
+                market: Arc::new(PgMarketStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -66,6 +69,7 @@ impl Stores {
                 mcp: Arc::new(MemoryMcpStore::new()),
                 user: Arc::new(MemoryUserStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
+                market: Arc::new(MemoryMarketStore::new()),
             },
         }
     }
@@ -112,6 +116,7 @@ pub struct AppStateBuilder {
     mcp: Option<Arc<dyn McpStore>>,
     user: Option<Arc<dyn UserStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
+    market: Option<Arc<dyn MarketStore>>,
     catalog: Option<Arc<ModelCatalog>>,
     model_factory: Option<Arc<dyn ModelFactory>>,
     artifact_source: Option<Arc<dyn ArtifactSource>>,
@@ -160,6 +165,12 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_approval_store(mut self, store: Arc<dyn ApprovalStore>) -> Self {
         self.approval = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn with_market_store(mut self, store: Arc<dyn MarketStore>) -> Self {
+        self.market = Some(store);
         self
     }
 
@@ -222,6 +233,9 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.approval {
             stores.approval = store;
+        }
+        if let Some(store) = self.market {
+            stores.market = store;
         }
 
         AppState {
@@ -328,6 +342,7 @@ impl AppState {
             mcp: None,
             user: None,
             approval: None,
+            market: None,
             catalog: None,
             model_factory: None,
             artifact_source: None,
