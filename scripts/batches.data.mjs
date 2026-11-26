@@ -13,9 +13,8 @@ export const BATCHES = [
     patterns: [
       /^\/api\/v1\/workspaces(\/home)?$/,
       /^\/api\/v1\/workspaces\/\{workspace_id\}(\/files.*)?$/,
-      // 工作区管理类：复制/移动/重排/刷新/事件/授权/图表批注
-      /^\/api\/v1\/workspaces\/\{workspace_id\}\/(duplicate|move|move\/cancel|reorder|refresh|events|file-grant|chart-annotations)$/,
-      /^\/api\/v1\/workspaces\/reorder$/,
+      // 工作区管理类（复制/移动/重排/刷新/事件/授权/批注）归批次 1b
+
     ],
     goal:
       '让用户拥有"一个能放文件的地方"，并让 HTTP 面能列目录、读、写、删、上传。\n' +
@@ -43,6 +42,61 @@ export const BATCHES = [
     ],
     deps: '无（本批是其它工作区级批次的前置）',
     outOfScope: ['分片上传 5 条', 'move/duplicate/reorder/refresh', 'sandbox/* 11 条（等容器）', 'skills/share-links/artifacts 子路由'],
+  },
+  {
+    id: '01b',
+    slug: 'workspace-files-advanced',
+    title: '工作区与文件（进阶）',
+    status: '未开始',
+    patterns: [
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/(duplicate|move|move\/cancel|reorder|refresh|events|file-grant|chart-annotations)$/,
+      /^\/api\/v1\/workspaces\/reorder$/,
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/files\/(uploads|download|download-url|resolve)/,
+      /^\/api\/v1\/workspaces\/\{workspace_id\}\/artifacts/,
+    ],
+    goal:
+      '把工作区与文件补齐到前端能真正用：分片上传、下载与大文件下载链接、路径解析、' +
+      '工作区复制/重排/刷新/事件流、文件授权、图表批注、工作区级制品列表。',
+    tables: [
+      '`file_uploads(id, workspace_id, path, size_bytes, part_size, parts jsonb, status, created_at)`',
+      '`file_grants(token, workspace_id, path, expires_at, created_at)`',
+      '`chart_annotations(id, workspace_id, chart_id, payload jsonb, created_at)`',
+      '`workspace_events(id, workspace_id, kind, payload jsonb, created_at)`',
+    ],
+    constraints: [
+      '分片上传：`init` 返回 `upload_id` 与 `part_size`；`parts` 必须**按 part 号幂等**（重传同号覆盖）；' +
+        '`complete` 前校验**全部 part 到齐且 sha256 一致**，缺片 409 `upload_incomplete`。',
+      '`download` 走流式（不要整文件读进内存）；`download-url` 返回**带签名的临时 URL**（有效期 ≤5 分钟），' +
+        '签名密钥来自 `SecretBox`，URL 里不出现宿主绝对路径。',
+      '`resolve` 把"用户输入的路径"解析成规范形态（相对 workspace root），越界 → 400 `path_invalid`，' +
+        '响应只给相对路径。',
+      '`duplicate` 复制整棵目录树，**排除 `.agents/`**（记忆不随工作区复制）；单次上限 5 000 文件 / 200 MiB。',
+      '`refresh` 只重算体积与文件数（不重建目录），返回 `{files, bytes}`。',
+      '`file-grant` 是**只读、限定单文件、带过期**的令牌；不能授予目录、不能写。',
+      '`events` 返回工作区变更流（上传/写入/删除/复制），分页用 `?after=`；不做 SSE（用轮询）。',
+      '`chart-annotations` 按 `chart_id` 分组，PATCH 语义是整条替换。',
+    ],
+    acceptance: [
+      '分片上传 3 片 → complete → 文件内容与 sha256 一致；缺一片 → 409 upload_incomplete',
+      'download 大文件（>8 MiB）不 OOM（流式），Content-Length 正确',
+      'download-url 过期后 → 403 `url_expired`；URL 里不含宿主路径',
+      'resolve 传 `../../etc/passwd` → 400 且错误里不含宿主路径',
+      'duplicate 后新工作区不含 `.agents/`',
+      'file-grant 只能读一个文件、过期后 403',
+      'events 分页 `after` 正确、`reorder` 改变列表顺序',
+    ],
+    risks: [
+      '分片上传的并发 complete 与重传要防重复合并；用 upload 行做 CAS。',
+      '`download-url` 的签名 URL 一旦泄露等同于只读授权，有效期必须短。',
+      'chart-annotations 与渠道前端强耦合，字段以契约里的调用点为准。',
+    ],
+    deps: '批次 1（工作区与文件）+ 批次 4（制品）',
+    outOfScope: [
+      '分片上传的断点续传（v1 允许客户端重传整片）',
+      'files/backup 三条（暂缓：需要对象存储与恢复流程）',
+      'workspaces/move 两条（暂缓：跨机器移动依赖批次 11 的 computers）',
+      'workspaces/quota（移交 roost-console）',
+    ],
   },
   {
     id: '02',

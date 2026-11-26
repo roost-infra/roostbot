@@ -14,6 +14,7 @@
 | 批次 | 标题 | 状态 | 文档 |
 |---|---|---|---|
 | 01 | 工作区与文件 | 已完成 | [batch-01-workspaces-files.md](./batch-01-workspaces-files.md) |
+| 01b | 工作区与文件（进阶） | 未开始 | [batch-01b-workspace-files-advanced.md](./batch-01b-workspace-files-advanced.md) |
 | 02 | 用户中心 | 已完成 | [batch-02-users.md](./batch-02-users.md) |
 | 03 | 线程、回合与审批 | 已完成 | [batch-03-threads-approvals.md](./batch-03-threads-approvals.md) |
 | 04 | 制品 | 已完成 | [batch-04-artifacts.md](./batch-04-artifacts.md) |

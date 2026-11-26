@@ -1,6 +1,6 @@
 # 批次 01：工作区与文件
 
-> 状态：**已完成** ｜ 契约内路由 31 条：✅ 11 ／ ☐ 14 ／ ⇄ 1 ／ ⊘ 5 ｜
+> 状态：**已完成** ｜ 契约内路由 22 条：✅ 11 ／ ☐ 8 ／ ⇄ 0 ／ ⊘ 3 ｜
 > 依赖：无（本批是其它工作区级批次的前置）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -15,7 +15,7 @@
 - `workspaces(id, user_id, name, description, access, root_path, status, created_at, updated_at)`
 - `workspaces_one_home_per_user`（部分唯一索引：每人一间 home）
 
-## 3. 接口清单（31 条）
+## 3. 接口清单（22 条）
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
@@ -24,10 +24,6 @@
 | ✅ | `DELETE` | `/api/v1/workspaces/{workspace_id}` | web/src/pages/ChatAgent/utils/api/workspaces.ts:55 |
 | ✅ | `GET` | `/api/v1/workspaces/{workspace_id}` | web/src/pages/ChatAgent/utils/api/workspaces.ts:61 |
 | ✅ | `PUT` | `/api/v1/workspaces/{workspace_id}` | web/src/pages/ChatAgent/utils/api/workspaces.ts:76 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/chart-annotations` | web/src/pages/MarketView/hooks/useChartAnnotationSync.ts:48 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/duplicate` | web/src/pages/ChatAgent/utils/api/workspaces.ts:103 |
-| ☐ | `GET` | `/api/v1/workspaces/{workspace_id}/events` | web/src/pages/ChatAgent/utils/api/workspaces.ts:245 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/file-grant` | web/src/pages/ChatAgent/utils/api/shareLinks.ts:44 |
 | ✅ | `DELETE` | `/api/v1/workspaces/{workspace_id}/files` | web/src/pages/ChatAgent/utils/api/files.ts:297 |
 | ✅ | `GET` | `/api/v1/workspaces/{workspace_id}/files` | web/src/pages/ChatAgent/utils/api/messages.ts:841 |
 | ⊘ | `POST` | `/api/v1/workspaces/{workspace_id}/files/backup` | web/src/pages/ChatAgent/utils/api/files.ts:258 |
@@ -44,12 +40,7 @@
 | ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/complete` | web/src/pages/ChatAgent/utils/api/files.ts:388 |
 | ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/files/uploads/{upload_id}/parts` | web/src/pages/ChatAgent/utils/api/files.ts:380 |
 | ✅ | `PUT` | `/api/v1/workspaces/{workspace_id}/files/write` | web/src/pages/ChatAgent/utils/api/files.ts:276 |
-| ⊘ | `GET` | `/api/v1/workspaces/{workspace_id}/move` | web/src/pages/ChatAgent/utils/api/workspaces.ts:138 |
-| ⊘ | `POST` | `/api/v1/workspaces/{workspace_id}/move` | web/src/pages/ChatAgent/utils/api/workspaces.ts:128 |
-| ⇄ | `POST` | `/api/v1/workspaces/{workspace_id}/move/cancel` | web/src/pages/ChatAgent/utils/api/workspaces.ts:151 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/refresh` | web/src/pages/ChatAgent/utils/api/sandbox.ts:19 |
 | ✅ | `POST` | `/api/v1/workspaces/home` | web/src/pages/ChatAgent/utils/api/workspaces.ts:70 |
-| ☐ | `POST` | `/api/v1/workspaces/reorder` | web/src/pages/ChatAgent/utils/api/workspaces.ts:82 |
 
 图例：✅ 已实现 ｜ ☐ 待实现 ｜ ⇄ 被 thread/turn/item 取代 ｜ ⊘ v1 暂缓
 
