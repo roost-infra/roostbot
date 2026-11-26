@@ -68,6 +68,11 @@ impl Tool for SpawnAgent {
         )
     }
 
+    /// 会改 hub（登记新 agent）：串行，避免同批调用与 wait/close 乱序。
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
         let parsed: SpawnAgentArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
@@ -128,6 +133,11 @@ impl Tool for SendMessage {
         ToolSpec::from_schema::<SendMessageArgs>("send_message", "给一个正在跑的子代理追加消息。")
     }
 
+    /// 会改 hub（投递到子代理的输入队列）：串行，保持模型给出的先后顺序。
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
     async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
         let parsed: SendMessageArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
@@ -174,6 +184,12 @@ impl Tool for WaitAgent {
             "wait_agent",
             "等子代理结束（或超时）。超时不代表失败，可以稍后再等。",
         )
+    }
+
+    /// 等待本身不改 hub，但同批里 `spawn_agent → wait_agent` 的顺序有语义：
+    /// 若 wait 并发抢在前面执行，会变成"未知子代理"。所以也走写锁。
+    fn supports_parallel(&self) -> bool {
+        false
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
@@ -224,6 +240,11 @@ impl CloseAgent {
 impl Tool for CloseAgent {
     fn spec(&self) -> ToolSpec {
         ToolSpec::from_schema::<CloseAgentArgs>("close_agent", "停止一个子代理并释放它占用的资源。")
+    }
+
+    /// 会改 hub（注销 agent）：串行，避免与同批的 send/wait 竞争。
+    fn supports_parallel(&self) -> bool {
+        false
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {

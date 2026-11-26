@@ -63,6 +63,17 @@ pub enum ModelError {
     Core(#[from] CoreError),
 }
 
+impl ModelError {
+    /// 重试有没有意义。
+    ///
+    /// 只有 `Upstream` 可重试（网络错误、429、5xx 都归到这里）；`ContextOverflow`
+    /// 重试还是同一段上下文，`Refused` 是模型明确拒绝，重试只会重复烧钱。
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::Upstream(_))
+    }
+}
+
 /// 流式片段。适配器按到达顺序回调；`Text`/`Reasoning` 会被原样变成增量事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamPiece {

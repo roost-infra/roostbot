@@ -92,6 +92,11 @@ impl Tool for UpdatePlan {
         )
     }
 
+    /// 同回合共享 `PlanState`，且"后一次整表替换"依赖调用顺序：必须串行。
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
     async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
         let parsed: UpdatePlanArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;

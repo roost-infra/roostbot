@@ -93,6 +93,15 @@ pub struct ToolCtx {
 pub trait Tool: Send + Sync + std::fmt::Debug {
     fn spec(&self) -> ToolSpec;
 
+    /// 能否与其他工具调用**并发**执行。
+    ///
+    /// 默认 `true`：大多数工具是只读的（读文件、查行情、搜索），并发没有副作用。
+    /// 有共享可变状态、或要求"同回合按调用顺序执行"的工具必须返回 `false`——
+    /// 引擎会把它放进写锁，既串行、又与并发批互斥。
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError>;
 }
 
