@@ -222,7 +222,20 @@ TABLES=$(sql "select string_agg(tablename, ',' order by tablename) from pg_table
 # 避免每加一张表就改一次脚本。
 REQUIRED_TABLES="artifact_comments artifact_reads artifact_versions artifacts events items jobs \
 mcp_servers mcp_vault_secrets runs threads user_api_keys user_preferences user_trading_permission \
-users workspaces approvals approval_rules"
+users workspaces approvals approval_rules bots rooms room_members room_rounds dm_contacts \
+dm_invites dm_messages dm_threads automations automation_executions automation_delivery_defaults \
+market_cache skills share_links"
+# 新批次的唯一索引（部分索引最易因条件改写而静默失效，逐条验）
+for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user \
+           bots_name_per_user dm_contacts_pair dm_threads_pair \
+           skills_user_scope_name skills_workspace_scope_name; do
+    if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='${idx}'")" ]]; then
+        pass "索引存在：$idx"
+    else
+        fail "索引缺失：$idx"
+    fi
+done
+
 MISSING_TABLES=""
 for t in $REQUIRED_TABLES; do
     if [[ ",$TABLES," != *",$t,"* ]]; then MISSING_TABLES="$MISSING_TABLES $t"; fi
@@ -408,6 +421,82 @@ if [[ "$(sql "select count(*) from threads where id='${THREAD}' and workspace_id
 fi
 
 # ---------------------------------------------------------------- 4. 并发 409
+section "3b. 新模块落库：bots / automations / skills / share-links / market"
+API="http://127.0.0.1:${API_PORT}/api/v1"
+
+# bots：建一个 + 列表能查到（软删索引、user_id 归属）
+BOT_CODE=$(curl -s -o "$TMP_DIR/bot.json" -w '%{http_code}' -X POST "$API/bots" \
+    -H "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke-bot","role":"analyst","runtime":"native"}')
+BOT_ID=$(jget "$TMP_DIR/bot.json" bot_id 2>/dev/null || true)
+if [[ "$BOT_CODE" == "201" && -n "$BOT_ID" ]]; then
+    pass "POST /bots → 201，id=$BOT_ID"
+else
+    fail "POST /bots → $BOT_CODE：$(cat "$TMP_DIR/bot.json")"
+fi
+curl -s -o "$TMP_DIR/bots.json" "$API/bots" -H "$AUTH"
+if [[ -n "$(sql "select 1 from bots where name='smoke-bot' and deleted_at is null")" ]]; then
+    pass "bots 表落库（deleted_at 为空）"
+else
+    fail "bots 表没有 smoke-bot 行"
+fi
+
+# automations：建一条 cron，next_run_at 必须被算出来
+AUTO_CODE=$(curl -s -o "$TMP_DIR/auto.json" -w '%{http_code}' -X POST "$API/automations" \
+    -H "$AUTH" -H 'Content-Type: application/json' \
+    -d "{\"name\":\"nightly\",\"cron\":\"0 3 * * *\",\"target_kind\":\"thread\",\"target_id\":\"${THREAD}\",\"prompt\":\"check\"}")
+AUTO_ID=$(jget "$TMP_DIR/auto.json" id 2>/dev/null || true)
+NEXT_RUN=$(sql "select next_run_at from automations where id='${AUTO_ID:-00000000-0000-0000-0000-000000000000}'")
+if [[ "$AUTO_CODE" == "201" && -n "$NEXT_RUN" ]]; then
+    pass "POST /automations → 201，next_run_at=$NEXT_RUN（cron 已算出下次时间）"
+else
+    fail "POST /automations → $AUTO_CODE：$(cat "$TMP_DIR/auto.json")"
+fi
+
+# skills：用户级技能落库（部分唯一索引 user+scope+name）
+SKILL_CODE=$(curl -s -o "$TMP_DIR/skill.json" -w '%{http_code}' -X POST "$API/skills" \
+    -H "$AUTH" -H 'Content-Type: application/json' \
+    -d '{"name":"smoke-skill","content":"# smoke"}')
+if [[ "$SKILL_CODE" == "201" ]] && [[ -n "$(sql "select 1 from skills where name='smoke-skill'")" ]]; then
+    pass "POST /skills → 201 且落库"
+else
+    fail "POST /skills → $SKILL_CODE：$(cat "$TMP_DIR/skill.json")"
+fi
+
+# share-links：建分享 → 匿名可读 → 撤销后 404
+HOME_ID=$(curl -s "$API/workspaces/home" -H "$AUTH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+LINK_CODE=$(curl -s -o "$TMP_DIR/link.json" -w '%{http_code}' -X POST "$API/workspaces/${HOME_ID}/share-links" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d "{\"thread_id\":\"${THREAD}\"}")
+CODE=$(jget "$TMP_DIR/link.json" code 2>/dev/null || true)
+PUB_CODE=$(curl -s -o /dev/null -w '%{http_code}' "$API/../public/shared/${CODE:-none}" 2>/dev/null || echo 000)
+if [[ "$LINK_CODE" == "201" && -n "$(sql "select 1 from share_links where code='${CODE:-none}'")" ]]; then
+    pass "POST /workspaces/{id}/share-links → 201，code=$CODE 落库"
+else
+    fail "POST share-links → $LINK_CODE：$(cat "$TMP_DIR/link.json")"
+fi
+PUB_CODE=$(curl -s -o "$TMP_DIR/pub.json" -w '%{http_code}' "$API/public/shared/${CODE:-none}")
+if [[ "$PUB_CODE" == "200" ]]; then
+    pass "匿名 GET /public/shared/{code} → 200（分享码可用）"
+else
+    fail "匿名访问分享 → $PUB_CODE：$(cat "$TMP_DIR/pub.json" 2>/dev/null)"
+fi
+curl -s -o /dev/null -X PATCH "$API/workspaces/${HOME_ID}/share-links/${CODE}" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"revoked":true}'
+REVOKED_CODE=$(curl -s -o /dev/null -w '%{http_code}' "$API/public/shared/${CODE}")
+if [[ "$REVOKED_CODE" == "404" ]]; then
+    pass "撤销分享后匿名访问 → 404（不是靠缓存过期）"
+else
+    fail "撤销后仍返回 $REVOKED_CODE"
+fi
+
+# market-data：没配上游时必须 503，而不是空数组
+MARKET_CODE=$(curl -s -o "$TMP_DIR/market.json" -w '%{http_code}' "$API/market-data/status")
+if [[ "$MARKET_CODE" == "200" && "$(jget "$TMP_DIR/market.json" configured)" == "False" ]]; then
+    pass "GET /market-data/status → configured=false（未配上游）"
+else
+    fail "GET /market-data/status → $MARKET_CODE：$(cat "$TMP_DIR/market.json")"
+fi
+
 section "4. 并发准入：同线程第二个回合"
 # 直接造一个 running 的 run = 第一轮还在跑；随后的 POST 必须被数据库准入拒绝成 409。
 HELD_RUN=$(new_uuid)
