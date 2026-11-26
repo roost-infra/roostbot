@@ -156,14 +156,126 @@ trait RuntimeProvider {
 
 ---
 
-## 8. API 影响
+## 8. `GET /v1/runtimes` —— capabilities 的唯一出口
 
-| 变更 | 说明 |
+前端的选择器、能力分支（要不要审批卡片、要不要"恢复会话"）只从这里取数据。
+所以这个接口的形状要**小而且稳定**；内部模型的变化不能直接透出去。
+
+### 8.1 请求
+
+```
+GET /v1/runtimes                        # 探测控制面本机
+GET /v1/runtimes?workspace_id=<id>      # 探测该工作区容器内（需 workspace ready）
+GET /v1/runtimes?refresh=true           # 绕过缓存强制重探
+```
+
+探测会 spawn 真实二进制，代价不小，所以服务端**必须带缓存**（见 §8.4）。
+
+### 8.2 响应
+
+```jsonc
+{
+  "runtimes": [
+    {
+      "kind": "dsh",
+      "label": "DSH",
+      "available": true,
+      "auth": "ok",                       // ok | missing | unknown
+      "version": "1.4.2",
+      "capabilities": {
+        "streaming": true,
+        "tools": "native",                // native | platform | none
+        "permissions": "bridge",          // native | bridge | none
+        "resume": true,
+        "subagents": false,
+        "mcp": true,
+        "images": { "input": true, "output": false },
+        "max_context_tokens": 128000      // 可选；缺省 = 未知
+      },
+      "models": ["deepseek-chat"],        // 空数组 = 由 harness 自己决定
+      "install_hint": null,               // 不可用时才有
+      "problems": []                      // 已脱敏
+    },
+    {
+      "kind": "codex",
+      "label": "Codex",
+      "available": false,
+      "auth": "missing",
+      "capabilities": { "...": "..." },
+      "models": [],
+      "install_hint": "安装 codex-cli 后重试",
+      "problems": ["binary not found"]
+    }
+  ],
+  "default": "dsh",
+  "scope": { "type": "control_plane" },   // 或 { "type": "workspace", "workspace_id": "..." }
+  "checked_at": "2026-11-26T21:30:00.000+08:00",
+  "stale": false
+}
+```
+
+### 8.3 字段语义
+
+| 字段 | 含义 | 前端怎么用 |
+|---|---|---|
+| `available` | 二进制在、能完成握手 | 选择器只列 `available && auth != "missing"` 的项 |
+| `auth` | `ok` 有可用凭据 / `missing` 没登录 / `unknown` 探测不出来（如 OAuth 会话） | `missing` 时引导登录；`unknown` 允许选但提示"可能不可用" |
+| `capabilities.streaming` | 是否逐字流式 | false → 不显示打字机效果，等 `item_completed` 一次渲染 |
+| `capabilities.permissions` | `native` 自己弹审批 / `bridge` 平台接管 / `none` 没有 | 只有 `bridge` 才渲染 `approval_request` 卡片并调 `/answer` |
+| `capabilities.resume` | 能否恢复上一次会话 | false → 隐藏"恢复"按钮 |
+| `capabilities.subagents` | harness 自己能派子代理 | 与平台的 `spawn_agent` 工具无关，只影响提示 |
+| `capabilities.mcp` | 能挂 MCP server | false → 隐藏 MCP 配置入口 |
+| `max_context_tokens` | 上下文窗口 | 算"还剩多少"；缺省时显示"未知"而不是 0 |
+| `models` | harness 明确支持的模型 | 空数组表示"不枚举"，此时模型选择器用平台的 `GET /v1/models` |
+| `install_hint` | 安装指引（**不含服务器路径**） | 直接展示 |
+| `problems` | 探测问题（已脱敏） | 折叠展示，供用户自助排障 |
+| `scope` | 这次探测是在哪做的 | 标签页切换工作区时要重新取 |
+| `stale` | 是否来自缓存 | true 时显示"检测于 x 分钟前"+ 刷新按钮 |
+
+### 8.4 缓存与并发
+
+| 项 | 约定 |
 |---|---|
-| `Thread.runtime` | 新增字段：`"dsh" \| "claude-code" \| "codex" \| "grok-build" \| ...` |
-| `Turn.runtime_session_id` | harness 侧的会话 id（用于 resume 与排障） |
-| `GET /v1/runtimes` | 新增：返回各 harness 的 probe 结果与 capabilities，供前端做选择器 |
-| `POST /v1/threads` | 请求体可带 `runtime`，省略时用账号默认值 |
+| TTL | **60 秒**（`Cache-Control: private, max-age=60`） |
+| 并发合并 | 同一 scope 的并发探测只跑一次（single-flight） |
+| `refresh=true` | 绕过缓存，但服务端仍做 30 秒节流（防滥用），超频返回缓存 + `stale: true` |
+| 缓存键 | `(scope, harness kind)`；`refresh` 不改变键，只让值失效 |
+| 探测失败 | **不返回 5xx**；失败信息进 `problems`，`available: false` |
 
-前端影响：线程创建时多一个"用哪个 harness"的选择；不同 harness 的能力差异要在 UI 上体现
-（比如 Codex 不支持 resume，就不显示"恢复"）。
+### 8.5 错误
+
+| 码 | 何时 |
+|---|---|
+| 400 | `workspace_id` 不是合法 UUID |
+| 404 | 指定了 `workspace_id` 但工作区不存在或无权访问 |
+| 409 | 指定了 `workspace_id` 但工作区**未 ready**（`detail.code = "workspace_not_ready"`） |
+| 200 | 其余一切，包括所有 harness 都探测失败 |
+
+### 8.6 刻意不返回的东西
+
+| 不返回 | 为什么 |
+|---|---|
+| `binary` 路径 | 暴露服务器文件系统结构 |
+| `command` / `args` | 内部启动细节，属于 Layer 3/4 |
+| `env` / 凭据状态细节 | 凭据是平台资产 |
+| Provider（`docker` / `daytona`） | 部署形态，用户不该关心（见 `layering.md`） |
+| 探测耗时、内部错误栈 | 只在服务端日志里 |
+
+### 8.7 与内部类型的关系
+
+内部 `roostbot_runtime::AgentCapabilities` 有 `models` 与更多字段；线上 `RuntimeCapabilities`
+是它的**子集 + 一个可选窗口值**。映射在 `roostbot-wire` 做，与 `AgentEvent → Item` 同一条原则：
+**内部模型变了，线上形状不动。**
+
+---
+
+## 9. 对 Thread / Turn 的连带约定
+
+| 字段 | 位置 | 说明 |
+|---|---|---|
+| `runtime` | `Thread` | 线程级选择；创建后**不可改**（改 = 新建线程），因为 harness 的会话状态不可迁移 |
+| `runtime_session_id` | `Turn` | harness 侧会话 id，排障与 resume 用；对用户只读 |
+| `default` | `GET /v1/runtimes` | 账号级默认，创建线程时省略 `runtime` 就用它 |
+
+**为什么 runtime 不可改**：每个 harness 有自己的会话文件/状态，换 harness 等于换上下文；
+"改运行时"在产品上等价于"用另一个 bot 重开一段对话"，应当是新建线程。

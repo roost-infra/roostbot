@@ -7,8 +7,13 @@
 
 pub mod item;
 pub mod notification;
+pub mod runtime;
 pub mod sse;
 
 pub use item::{Item, ItemId, ItemKind, ItemStatus, Thread, Turn, TurnStatus};
 pub use notification::{Frame, Notification};
+pub use runtime::{
+    ImagesCapability, PermissionsCapability, RuntimeAuth, RuntimeCapabilities, RuntimeKind,
+    RuntimeScope, RuntimeSummary, RuntimesResponse, ToolsCapability,
+};
 pub use sse::{encode_frame, frame_id};

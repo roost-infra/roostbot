@@ -164,7 +164,7 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 | POST | `/v1/threads/{id}/turns/{turn_id}/answer` | `{approval_id, decision, reason?}` | 202 | 回答 `approval_request` |
 | POST | `/v1/threads/{id}/compact` | `{target_tokens?}` | 202 | 合并旧 summarize + offload |
 | GET | `/v1/threads/{id}/events` | — | SSE | 见 §3 |
-| GET | `/v1/runtimes` | — | `[{kind, probe, capabilities}]` | 各 harness 的探测结果，供前端做选择器（见 `agent-runtime.md`） |
+| GET | `/v1/runtimes` | `?workspace_id=&refresh=` | `RuntimesResponse` | capabilities 的唯一出口：选择器 + UI 能力分支；60s 缓存（见 `agent-runtime.md` §8） |
 
 **并发约定**：同一线程同时最多一个 `running` 的 turn；第二个请求返回 **409**，
 detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"插话"（发 `/answer` 或等当前 turn 结束）。
