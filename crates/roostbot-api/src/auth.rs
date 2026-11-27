@@ -25,6 +25,20 @@ fn bearer_token(parts: &Parts) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
+/// 本地联调开关：`ROOSTBOT_DEV_NO_AUTH=1` 时允许**不带 Bearer**，主体固定为 `user-dev`。
+///
+/// 为什么不是一个"dev 模式自动放行"：`ROOSTBOT_ENV` 的默认值就是 dev，自动放行会让
+/// 所有既有的 401 断言与真实部署的边界一起失效。显式开关意味着**只有你主动打开它**
+/// 才有匿名入口，而且它在生产环境仍可用（运维不该靠 env 名字保护鉴权）。
+fn dev_anonymous() -> Option<Principal> {
+    let enabled = std::env::var("ROOSTBOT_DEV_NO_AUTH")
+        .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    enabled.then(|| Principal {
+        user_id: "user-dev".to_owned(),
+    })
+}
+
 fn principal_of(token: &str) -> Principal {
     // TODO(auth): 校验签名、aud、exp；失败返回 401 且 detail 与 Python 版一致。
     // 目前用 token 派出一个稳定 id，方便本地联调与测试。
@@ -40,8 +54,10 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let token = bearer_token(parts)
-            .ok_or_else(|| ApiError::Unauthorized("缺少 Bearer 凭据".to_owned()))?;
+        let Some(token) = bearer_token(parts) else {
+            return dev_anonymous()
+                .ok_or_else(|| ApiError::Unauthorized("缺少 Bearer 凭据".to_owned()));
+        };
         Ok(principal_of(token))
     }
 }
@@ -60,7 +76,10 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(bearer_token(parts).map(principal_of)))
+        if let Some(token) = bearer_token(parts) {
+            return Ok(Self(Some(principal_of(token))));
+        }
+        Ok(Self(dev_anonymous()))
     }
 }
 

@@ -73,12 +73,16 @@ pub fn module() -> Module {
 }
 
 /// 资料回显。`plan_tier` 是**其它接口的输入**（模型 locked），一并回显方便前端解释。
-fn user_json(user: &UserRecord) -> Value {
+fn user_json(user: &UserRecord, deployment_serves: bool) -> Value {
     json!({
         "id": user.id,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
         "plan_tier": user.plan_tier,
+        // 前端 Setup 门禁读这两个字段：本部署自带密钥 → 不需要用户再配 key；
+        // `access_tier` 是我们单一档位（plan_tier）对外的等价表示。
+        "deployment_serves": deployment_serves,
+        "access_tier": user.plan_tier,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
     })
@@ -108,7 +112,7 @@ pub async fn get_me(
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
     let user = state.stores.user.get_or_create(&principal.user_id).await?;
-    Ok(Json(user_json(&user)))
+    Ok(Json(user_json(&user, state.catalog.deployment_serves())))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -176,7 +180,7 @@ pub async fn put_me(
             avatar_url.as_deref(),
         )
         .await?;
-    Ok(Json(user_json(&user)))
+    Ok(Json(user_json(&user, state.catalog.deployment_serves())))
 }
 
 // ---------------------------------------------------------------- 身份自举
@@ -236,7 +240,11 @@ pub async fn ensure_user(
         } else {
             existing
         };
-        return Ok((StatusCode::OK, Json(user_json(&user))).into_response());
+        return Ok((
+            StatusCode::OK,
+            Json(user_json(&user, state.catalog.deployment_serves())),
+        )
+            .into_response());
     }
 
     state.stores.user.get_or_create(&principal.user_id).await?;
@@ -252,7 +260,7 @@ pub async fn ensure_user(
     // `users/me` 是这条 ensure 之后的稳定读取位置。
     Ok(crate::routes::user_center::created(
         "/api/v1/users/me",
-        user_json(&user),
+        user_json(&user, state.catalog.deployment_serves()),
     ))
 }
 
@@ -289,7 +297,7 @@ pub async fn auth_sync(
         created,
         "auth/sync 完成"
     );
-    Ok(Json(user_json(&user)))
+    Ok(Json(user_json(&user, state.catalog.deployment_serves())))
 }
 
 // ---------------------------------------------------------------- 偏好

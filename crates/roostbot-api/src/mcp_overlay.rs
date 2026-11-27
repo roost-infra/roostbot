@@ -160,6 +160,11 @@ pub async fn refresh_best_effort(state: &AppState, workspace_id: WorkspaceId) {
     }
 }
 
+/// Overlay 目标解析的上限。
+///
+/// 它只影响"这次刷不刷 overlay"，不该拖住回合。
+const OVERLAY_TARGET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// 选落点：执行面从哪来，overlay 就落在哪。
 ///
 /// - `state.exec`（测试注入 / 单机本地执行）：宿主路径；
@@ -180,7 +185,14 @@ async fn target_for(state: &AppState, workspace_id: WorkspaceId) -> Option<Overl
             // 机器不在时 exec/read 会失败，这一次刷新退化成 best-effort（下个 start
             // 或回合收口）。start 路由自己的 `create` 计数也不被这里放大。
             let handle = provider.handle_for(&workspace_id.to_string());
-            let server = provider.exec_server(&handle).await.ok()?;
+            // 供应商的 CLI 可能**无限阻塞**（实测：docker 守护进程卡死时
+            // `exec_server` 永不返回，整个回合就此挂住）。overlay 是 best-effort，
+            // 超时就跳过这一次刷新——下个回合/下次配置变更会重试。
+            let server =
+                tokio::time::timeout(OVERLAY_TARGET_TIMEOUT, provider.exec_server(&handle))
+                    .await
+                    .ok()?
+                    .ok()?;
             let cwd =
                 crate::sandbox::default_cwd(provider.kind(), &state.workspace_root(workspace_id));
             let policy = SandboxPolicy::WorkspaceWrite {

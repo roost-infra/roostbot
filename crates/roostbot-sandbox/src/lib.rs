@@ -105,13 +105,23 @@ impl Default for SandboxSettings {
     }
 }
 
+/// `provider` 取这个值 = 不注册任何执行面。
+pub const NO_PROVIDER: &str = "none";
+
 impl SandboxSettings {
     /// 从环境变量读。空白视为未配置（同 `roostbot-core` 的约定）。
     #[must_use]
     pub fn from_env() -> Self {
         let mut settings = Self::default();
-        if let Some(value) = non_empty("ROOSTBOT_SANDBOX_PROVIDER") {
-            settings.provider = value;
+        // **空白 = 这个部署没有执行面**（文档承诺的语义）。之前 `non_empty` 把空白
+        // 当"未配置"，于是保留默认 `docker`——docker CLI 卡死时整个回合会挂在
+        // overlay 刷新里。显式写空（`ROOSTBOT_SANDBOX_PROVIDER=`）现在真的关掉执行面。
+        match std::env::var("ROOSTBOT_SANDBOX_PROVIDER") {
+            Ok(value) if value.trim().is_empty() => {
+                NO_PROVIDER.clone_into(&mut settings.provider);
+            }
+            Ok(value) => value.trim().clone_into(&mut settings.provider),
+            Err(_) => {}
         }
         if let Some(value) = non_empty("ROOSTBOT_SANDBOX_IMAGE") {
             settings.docker.image = value;

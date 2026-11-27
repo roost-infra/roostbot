@@ -349,6 +349,17 @@ impl ModelCatalog {
             .collect()
     }
 
+    /// 本部署是否**自带**可用的 provider 密钥（`deployment_serves`）。
+    ///
+    /// 语义：部署的配置里有至少一个 provider 的 env 密钥非空——即"用户不需要自带
+    /// 密钥也能跑默认模型"。没有密钥的 provider 不算（它连第一个请求都发不出去）。
+    #[must_use]
+    pub fn deployment_serves(&self) -> bool {
+        self.providers
+            .keys()
+            .any(|provider| self.api_key(provider).is_some())
+    }
+
     /// 读取 provider 的密钥；未配置/空白视为缺失。
     fn api_key(&self, provider: &str) -> Option<String> {
         let entry = self.providers.get(provider)?;

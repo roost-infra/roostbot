@@ -64,8 +64,19 @@ async fn main() -> anyhow::Result<()> {
 
     // 沙箱 provider 在启动时构造：配置写错（未知 provider / daytona 缺 key）
     // 必须快速失败，不能回退到 docker 让第一次开机器才发现（批次 10 的约定）。
-    let sandbox = ProviderRegistry::from_settings(&SandboxSettings::from_env())
-        .context("构造 sandbox provider 失败")?;
+    let sandbox_settings = SandboxSettings::from_env();
+    // `ROOSTBOT_SANDBOX_PROVIDER=` 空白 = 这个部署没有执行面（纯对话/本地开发）。
+    let sandbox = if sandbox_settings.provider == roostbot_sandbox::NO_PROVIDER {
+        tracing::info!(
+            "未配置执行面（ROOSTBOT_SANDBOX_PROVIDER 空白）：不注册 run_command/execute_code"
+        );
+        None
+    } else {
+        Some(
+            ProviderRegistry::from_settings(&sandbox_settings)
+                .context("构造 sandbox provider 失败")?,
+        )
+    };
     // 帧总线：按配置选实现（memory / redis / nats）。连不上就快速失败——
     // 绝不让第一帧才发现，否则 SSE 会在中途悄悄收不到东西。
     let frames = roostbot_api::runs::Runs::from_settings(
@@ -74,13 +85,16 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("构造帧总线失败")?;
     tracing::info!("帧总线就绪");
-    let state = AppState::builder(settings.clone(), db.clone())
+    let mut builder = AppState::builder(settings.clone(), db.clone())
         .with_telemetry(telemetry.telemetry())
         .with_frames(frames)
         .with_secret_box(Arc::new(secrets))
-        .with_config_integrations(Arc::new(integrations))
-        .with_sandbox_provider(Arc::new(sandbox))
-        .build();
+        .with_config_integrations(Arc::new(integrations));
+    builder = match sandbox {
+        Some(registry) => builder.with_sandbox_provider(Arc::new(registry)),
+        None => builder.without_sandbox_provider(),
+    };
+    let state = builder.build();
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);

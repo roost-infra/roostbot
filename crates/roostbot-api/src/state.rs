@@ -505,6 +505,15 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式声明**这个部署没有执行面**（`ROOSTBOT_SANDBOX_PROVIDER=` 空白）。
+    ///
+    /// 与"没调用 `with_sandbox_provider`"等价，但意图写在调用点：不是漏配，是选择。
+    #[must_use]
+    pub fn without_sandbox_provider(mut self) -> Self {
+        self.sandbox = SandboxChoice::Disabled;
+        self
+    }
+
     /// 显式注入工作区文件进阶元数据存储（测试用小夹具 / 隔离事件流）。
     #[must_use]
     pub fn with_files_meta_store(mut self, store: Arc<dyn WorkspaceFilesStore>) -> Self {
