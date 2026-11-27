@@ -8,6 +8,7 @@ pub mod error;
 pub mod hash;
 pub mod id;
 pub mod integrations;
+pub mod mcp;
 pub mod page;
 pub mod settings;
 pub mod usage;
