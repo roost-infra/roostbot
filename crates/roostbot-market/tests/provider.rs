@@ -176,16 +176,16 @@ fn snapshots_provider() -> (EastmoneyProvider, FakeTransport) {
 }
 
 fn row(envelope: &Value) -> &Value {
-    &envelope["data"]["snapshots"][0]
+    &envelope["snapshots"][0]
 }
 
 fn assert_envelope(envelope: &Value) {
     assert_eq!(envelope["stale"], false, "{envelope}");
-    assert!(envelope.get("data").is_some(), "信封必须有 data");
+    assert!(envelope.get("as_of").is_some(), "信封必须有 as_of");
     let as_of = envelope["as_of"].as_str().expect("as_of 是字符串");
     DateTime::parse_from_rfc3339(as_of)
         .unwrap_or_else(|err| panic!("as_of 不是 RFC 3339：{as_of} {err}"));
-    for field in ["data", "as_of", "stale", "source"] {
+    for field in ["as_of", "stale", "source"] {
         assert!(envelope.get(field).is_some(), "信封缺 {field}: {envelope}");
     }
 }
@@ -201,7 +201,7 @@ async fn snapshot_divides_by_decimal_and_keeps_ms_time() {
         .expect("快照成功");
     assert_envelope(&envelope);
     assert_eq!(envelope["source"], "upstream");
-    assert_eq!(envelope["data"]["count"], 1);
+    assert_eq!(envelope["count"], 1);
 
     let row = row(&envelope);
     assert_eq!(row["symbol"], "AAPL");
@@ -346,12 +346,12 @@ async fn daily_parses_open_close_high_low_rows() {
         .await
         .expect("日线成功");
     assert_envelope(&envelope);
-    assert_eq!(envelope["data"]["currency"], "USD");
-    assert_eq!(envelope["data"]["timezone"], "America/New_York");
-    assert_eq!(envelope["data"]["price_treatment"], "adjusted");
-    assert_eq!(envelope["data"]["count"], 5);
+    assert_eq!(envelope["currency"], "USD");
+    assert_eq!(envelope["timezone"], "America/New_York");
+    assert_eq!(envelope["price_treatment"], "adjusted");
+    assert_eq!(envelope["count"], 5);
 
-    let rows = envelope["data"]["data"].as_array().expect("bars 数组");
+    let rows = envelope["data"].as_array().expect("bars 数组");
     assert_eq!(rows.len(), 5);
     let first = &rows[0];
     assert_eq!(first["open"], 352.865);
@@ -377,8 +377,8 @@ async fn daily_index_is_in_shanghai_time() {
         .daily(InstrumentKind::Index, "000300.SH", 3)
         .await
         .expect("指数日线成功");
-    assert_eq!(envelope["data"]["timezone"], "Asia/Shanghai");
-    let rows = envelope["data"]["data"].as_array().expect("bars 数组");
+    assert_eq!(envelope["timezone"], "Asia/Shanghai");
+    let rows = envelope["data"].as_array().expect("bars 数组");
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[2]["close"], 4063.06);
     assert_eq!(rows[2]["time_iso"], "2026-11-27T00:00:00.000+08:00");
@@ -396,7 +396,7 @@ async fn daily_range_filters_by_from_and_to() {
         )
         .await
         .expect("范围日线成功");
-    let rows = envelope["data"]["data"].as_array().expect("bars 数组");
+    let rows = envelope["data"].as_array().expect("bars 数组");
     assert_eq!(rows.len(), 2, "只有 11-24 与 11-25");
     assert_eq!(rows[0]["time_iso"], "2026-11-24T00:00:00.000-05:00");
     assert_eq!(rows[1]["time_iso"], "2026-11-25T00:00:00.000-05:00");
@@ -419,7 +419,7 @@ async fn intraday_parses_beijing_timestamps_into_venue_time() {
         .await
         .expect("分时成功");
     assert_envelope(&envelope);
-    let data = &envelope["data"];
+    let data = &envelope;
     assert_eq!(data["interval"], "1min");
     assert_eq!(data["timezone"], "America/New_York");
     assert_eq!(data["currency"], "USD");
@@ -448,7 +448,7 @@ async fn intraday_aggregates_to_the_requested_interval() {
         .intraday(InstrumentKind::Stock, "AAPL", "5min")
         .await
         .expect("5 分钟分时成功");
-    let data = &envelope["data"];
+    let data = &envelope;
     assert_eq!(data["interval"], "5min");
     let rows = data["data"].as_array().expect("分时数组");
     assert_eq!(
@@ -466,8 +466,8 @@ async fn search_maps_eastmoney_results_to_frontend_shape() {
     let (provider, transport) = snapshots_provider();
     let envelope = provider.search("apple", 10).await.expect("搜索成功");
     assert_envelope(&envelope);
-    let results = envelope["data"]["results"].as_array().expect("results");
-    assert_eq!(envelope["data"]["count"], results.len());
+    let results = envelope["results"].as_array().expect("results");
+    assert_eq!(envelope["count"], results.len());
     let first = &results[0];
     assert_eq!(first["symbol"], "AAPL");
     assert_eq!(first["name"], "苹果");
@@ -490,11 +490,8 @@ async fn search_without_hits_is_an_empty_result_not_an_error() {
         .search("zzzznotareal", 10)
         .await
         .expect("空搜索也是成功");
-    assert_eq!(envelope["data"]["count"], 0);
-    assert_eq!(
-        envelope["data"]["results"].as_array().map(Vec::len),
-        Some(0)
-    );
+    assert_eq!(envelope["count"], 0);
+    assert_eq!(envelope["results"].as_array().map(Vec::len), Some(0));
 }
 
 #[tokio::test]
@@ -666,7 +663,7 @@ async fn market_status_is_offline_and_time_zone_aware() {
     let (provider, transport) = snapshots_provider();
     let envelope = provider.market_status().await.expect("市场状态");
     assert_envelope(&envelope);
-    let data = &envelope["data"];
+    let data = &envelope;
     let market = data["market"].as_str().expect("market");
     assert!(matches!(market, "open" | "closed"), "{market}");
     assert!(data["afterHours"].is_boolean());
@@ -696,7 +693,7 @@ async fn bars_returns_the_protocol_series_shape() {
     };
     let envelope = provider.bars("AAPL", &query).await.expect("bars 成功");
     assert_envelope(&envelope);
-    let series = &envelope["data"]["series"];
+    let series = &envelope["series"];
     let header = &series["header"];
     assert_eq!(header["ts_unit"], "ms");
     assert_eq!(header["publisher"], "eastmoney");
@@ -707,7 +704,7 @@ async fn bars_returns_the_protocol_series_shape() {
     assert_eq!(records.len(), 5);
     assert!(records[0]["time"].as_i64().unwrap_or(0) > 0);
     assert_eq!(header["watermark"], records[4]["time"]);
-    assert_eq!(envelope["data"]["page"]["has_more"], false);
+    assert_eq!(envelope["page"]["has_more"], false);
     assert!(transport.urls().iter().any(|url| url.contains("klt=101")));
 }
 
@@ -725,9 +722,7 @@ async fn bars_after_returns_only_newer_records() {
         )
         .await
         .expect("bars 成功");
-    let records = all["data"]["series"]["records"]
-        .as_array()
-        .expect("records");
+    let records = all["series"]["records"].as_array().expect("records");
     let watermark = records[2]["time"].as_i64().expect("第三条时间");
     let delta = provider
         .bars(
@@ -740,9 +735,7 @@ async fn bars_after_returns_only_newer_records() {
         )
         .await
         .expect("增量成功");
-    let delta_records = delta["data"]["series"]["records"]
-        .as_array()
-        .expect("records");
+    let delta_records = delta["series"]["records"].as_array().expect("records");
     assert_eq!(delta_records.len(), 2);
     for record in delta_records {
         assert!(record["time"].as_i64().unwrap_or(0) > watermark);
@@ -785,6 +778,6 @@ async fn names_returns_a_symbol_to_name_map() {
         .names(&["AAPL".to_owned()])
         .await
         .expect("名称成功");
-    assert_eq!(envelope["data"]["names"]["AAPL"], "苹果");
-    assert_eq!(envelope["data"]["count"], 1);
+    assert_eq!(envelope["names"]["AAPL"], "苹果");
+    assert_eq!(envelope["count"], 1);
 }

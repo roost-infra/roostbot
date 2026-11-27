@@ -937,13 +937,22 @@ impl MarketProvider for EastmoneyProvider {
 }
 
 /// 一次成功取数的统一信封。
+///
+/// **对象摊平到顶层**，数组才放进 `data`：前端（复用 dsalpha 的那套）
+/// 读的是 `body.data`（K 线数组）/ `body.snapshots`（快照），不是 `body.data.data`。
 fn envelope(data: Value, as_of: DateTime<Utc>, tz: Tz) -> Value {
-    json!({
-        "data": data,
-        "as_of": rfc3339_in(as_of, tz),
-        "stale": false,
-        "source": "upstream",
-    })
+    let mut body = match data {
+        Value::Object(map) => map,
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("data".to_owned(), other);
+            map
+        }
+    };
+    body.insert("as_of".to_owned(), Value::String(rfc3339_in(as_of, tz)));
+    body.insert("stale".to_owned(), Value::Bool(false));
+    body.insert("source".to_owned(), Value::String("upstream".to_owned()));
+    Value::Object(body)
 }
 
 fn search_row(row: &Value) -> Option<Value> {

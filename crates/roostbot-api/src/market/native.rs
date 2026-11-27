@@ -101,7 +101,7 @@ async fn single_snapshot(
         .snapshots(kind, &[symbol.to_owned()])
         .await
         .map_err(map_error)?;
-    let Some(row) = envelope.pointer("/data/snapshots/0").cloned() else {
+    let Some(row) = envelope.pointer("/snapshots/0").cloned() else {
         return Err(MarketError::Api(ApiError::NotFound(format!(
             "未知标的：{symbol}"
         ))));

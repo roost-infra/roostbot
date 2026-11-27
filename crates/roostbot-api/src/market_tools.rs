@@ -234,7 +234,10 @@ fn decode_value(envelope: &Value) -> Result<MarketReply, MarketGatewayError> {
         });
     }
     Ok(MarketReply {
-        data: envelope.get("data").cloned().unwrap_or(Value::Null),
+        // 信封已扁平化：`data` 就是整份 body（K 线数组在 `data.data`，
+        // 快照在 `data.snapshots`）。工具侧 `bar_rows`/`snapshot_rows`
+        // 两种都兼容，不再二次拆包。
+        data: envelope.clone(),
         as_of,
         stale: envelope
             .get("stale")

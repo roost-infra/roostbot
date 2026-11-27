@@ -430,12 +430,24 @@ fn envelope(
     status: StatusCode,
     retry_after: Option<u64>,
 ) -> Response {
-    let body = json!({
-        "data": data,
-        "as_of": format_as_of(as_of),
-        "stale": stale,
-        "source": source,
-    });
+    // 对象**摊平到顶层**，只有数组/标量才包进 `data`：前端读
+    // `body.data`（K 线数组）与 `body.snapshots`/`body.results`（批响应），
+    // 再包一层 `data` 会让它拿到对象而不是数组。
+    let body = match data {
+        Value::Object(map) => {
+            let mut map = map.clone();
+            map.insert("as_of".to_owned(), Value::String(format_as_of(as_of)));
+            map.insert("stale".to_owned(), Value::Bool(stale));
+            map.insert("source".to_owned(), Value::String(source.to_owned()));
+            Value::Object(map)
+        }
+        other => json!({
+            "data": other,
+            "as_of": format_as_of(as_of),
+            "stale": stale,
+            "source": source,
+        }),
+    };
     let mut response = (status, Json(body)).into_response();
     attach_backpressure_headers(&mut response, stale, retry_after);
     response
