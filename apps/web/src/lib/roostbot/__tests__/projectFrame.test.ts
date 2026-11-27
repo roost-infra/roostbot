@@ -1,0 +1,235 @@
+// @vitest-environment node
+/**
+ * `projectFrame`: one of our frames → the dsalpha events the live handler
+ * chain consumes (`session/stream/processStreamEvent.ts`).
+ *
+ * The assertions name the fields the handlers actually read (`content_type`,
+ * `tool_calls[].id`, `interrupt_id`, …), because a projection that is merely
+ * "an event with the right name" renders nothing.
+ */
+import { describe, expect, it } from 'vitest';
+import { projectFrame } from '../projectFrame';
+import { frame, item } from './fixtures';
+
+const names = (frames: Parameters<typeof projectFrame>[0][]) => frames.flatMap((f) => projectFrame(f)).map((e) => e.event);
+
+describe('text: started + 2 deltas + completed', () => {
+  const frames = [
+    frame(1, 'turn_started', { turn_id: 'turn-1' }),
+    frame(2, 'item_started', { item: item('agent_message', { text: '' }, { id: 'msg-1', status: 'started' }) }),
+    frame(3, 'item_delta', { item_id: 'msg-1', delta: '你好' }),
+    frame(4, 'item_delta', { item_id: 'msg-1', delta: '，世界' }),
+    frame(5, 'item_completed', { item: item('agent_message', { text: '你好，世界' }, { id: 'msg-1' }) }),
+  ];
+  const events = frames.flatMap((f) => projectFrame(f));
+
+  it('opens the turn with metadata naming the run, the thread and the turn', () => {
+    expect(events[0]).toMatchObject({
+      event: 'metadata',
+      run_id: expect.any(String),
+      thread_id: expect.any(String),
+      turn_id: 'turn-1',
+    });
+  });
+
+  it('yields metadata plus three message chunks: two deltas and the close', () => {
+    expect(events.map((e) => e.event)).toEqual([
+      'metadata', 'message_chunk', 'message_chunk', 'message_chunk',
+    ]);
+    const chunks = events.filter((e) => e.event === 'message_chunk');
+    expect(chunks.map((e) => e.content)).toEqual(['你好', '，世界', '']);
+    for (const chunk of chunks) expect(chunk.content_type).toBe('text');
+    // The close is the content-less `finish_reason` chunk dsalpha's own model
+    // calls end with; `handleTextContent` uses it to drop `isStreaming`.
+    expect(chunks[2].finish_reason).toBe('stop');
+  });
+
+  it('stamps a numeric order (a string cursor would break segment merging)', () => {
+    for (const event of events) {
+      expect(typeof event._eventId).toBe('number');
+      expect(String(event._cursor)).toMatch(/^run:.+#\d+$/);
+    }
+    expect(events.slice(1).map((e) => e._eventId)).toEqual([3, 4, 5]);
+  });
+
+  it('does not repeat the item’s full text on completion', () => {
+    // `item_completed(agent_message)` carries the accumulated text; emitting it
+    // would double every reply.
+    expect(events.filter((e) => e.content === '你好，世界')).toHaveLength(0);
+  });
+});
+
+describe('reasoning: a snapshot item, not a stream', () => {
+  it('opens, carries its text once and closes', () => {
+    const frames = [
+      frame(2, 'item_started', { item: item('reasoning', { text: 'bond markets…' }, { id: 'r1', status: 'started' }) }),
+      frame(3, 'item_completed', { item: item('reasoning', { text: 'bond markets…' }, { id: 'r1' }) }),
+    ];
+    const events = frames.flatMap((f) => projectFrame(f));
+    expect(events.map((e) => [e.event, e.content_type, e.content])).toEqual([
+      ['message_chunk', 'reasoning_signal', 'start'],
+      ['message_chunk', 'reasoning', 'bond markets…'],
+      ['message_chunk', 'reasoning_signal', 'complete'],
+    ]);
+  });
+
+  it('carries a delta as a thought when the stream says the item is reasoning', () => {
+    // `ItemDelta` names no kind; the transport remembers the `item_started`'s.
+    const events = projectFrame(frame(4, 'item_delta', { item_id: 'r1', delta: 'more' }), { itemKind: 'reasoning' });
+    expect(events).toEqual([expect.objectContaining({ event: 'message_chunk', content_type: 'reasoning', content: 'more' })]);
+  });
+
+  it('treats an unhinted delta as text, which is what our wire streams', () => {
+    const events = projectFrame(frame(4, 'item_delta', { item_id: 'm1', delta: 'more' }));
+    expect(events).toEqual([expect.objectContaining({ event: 'message_chunk', content_type: 'text', content: 'more' })]);
+  });
+});
+
+describe('tools: call and result pair up', () => {
+  it('emits tool_calls with the full arguments, then the result on the same id', () => {
+    const call = item('tool_call', { call_id: 'call-1', name: 'web_search', args: { q: 'rust' } }, { id: 'tc-1', status: 'started' });
+    const result = item('tool_result', { call_id: 'call-1', ok: true, preview: '3 hits' }, { id: 'tr-1' });
+    const callEvents = projectFrame(frame(6, 'item_started', { item: call }));
+    const resultEvents = projectFrame(frame(7, 'item_completed', { item: result }));
+
+    expect(callEvents).toEqual([expect.objectContaining({
+      event: 'tool_calls',
+      tool_calls: [{ id: 'call-1', name: 'web_search', args: { q: 'rust' } }],
+    })]);
+    expect(resultEvents).toEqual([expect.objectContaining({
+      event: 'tool_call_result',
+      tool_call_id: 'call-1',
+      content: '3 hits',
+      content_type: 'text',
+      status: 'success',
+    })]);
+    // We never emit tool_call_chunks: our arguments arrive whole.
+    expect(names([frame(6, 'item_started', { item: call })])).not.toContain('tool_call_chunks');
+  });
+
+  it('never draws a result before its call (the handler skips orphans)', () => {
+    const result = item('tool_result', { call_id: 'call-9', ok: true, preview: 'x' });
+    // A `tool_result` that is still in progress has no result to show.
+    expect(projectFrame(frame(8, 'item_started', { item: result }))).toEqual([]);
+  });
+
+  it('marks a cancelled result as a failure carrying the preview', () => {
+    // The engine synthesizes `ToolResult{ok:false, preview:"已取消（user）"}` for
+    // a call the stop swallowed (the "no dangling tool call" invariant).
+    const cancelled = item('tool_result', { call_id: 'call-2', ok: false, preview: '已取消（user）' });
+    const [event] = projectFrame(frame(9, 'item_completed', { item: cancelled }));
+    expect(event).toMatchObject({
+      event: 'tool_call_result',
+      tool_call_id: 'call-2',
+      content: '已取消（user）',
+      status: 'error',
+    });
+  });
+});
+
+describe('approval: item → interrupt', () => {
+  const approval = item('approval_request', {
+    reason: '需要确认 mcp__broker__place_order',
+    payload: { symbol: 'AAPL', qty: 1 },
+    decision: null,
+  }, { id: 'ap-1', status: 'started' });
+
+  it('is an interrupt keyed by the item id, with one action request', () => {
+    const events = projectFrame(frame(10, 'item_completed', { item: approval }));
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      event: 'interrupt',
+      interrupt_id: 'ap-1',
+      role: 'assistant',
+      action_requests: [{
+        // The tool name has to be recovered from the reason: our item drops it.
+        name: 'mcp__broker__place_order',
+        args: { symbol: 'AAPL', qty: 1 },
+        description: '需要确认 mcp__broker__place_order',
+      }],
+    });
+  });
+
+  it('passes a HITL payload through with its own type', () => {
+    const question = item('approval_request', {
+      reason: '需要用户选择',
+      payload: { type: 'ask_user_question', question: '哪一份？', options: ['A', 'B'] },
+      decision: null,
+    }, { id: 'ap-2' });
+    const [event] = projectFrame(frame(11, 'item_started', { item: question }));
+    const requests = event.action_requests as Record<string, unknown>[];
+    expect(requests[0]).toMatchObject({
+      type: 'ask_user_question', question: '哪一份？', options: ['A', 'B'],
+    });
+  });
+
+  it('stays quiet once the approval is answered', () => {
+    const answered = { ...approval, decision: 'approve' };
+    expect(projectFrame(frame(12, 'item_updated', { item: answered }))).toEqual([]);
+  });
+});
+
+describe('user message and turn end', () => {
+  it('projects a stored user message', () => {
+    const [event] = projectFrame(frame(13, 'item_completed', { item: item('user_message', { text: 'hi' }) }));
+    expect(event).toMatchObject({ event: 'user_message', content: 'hi' });
+  });
+
+  it('closes a completed turn with finish', () => {
+    const [event] = projectFrame(frame(14, 'turn_completed', { turn_id: 'turn-1', status: 'completed', error: null }));
+    expect(event).toMatchObject({ event: 'finish', finish_reason: 'stop' });
+  });
+
+  it('closes a cancelled turn as stopped', () => {
+    const [event] = projectFrame(frame(15, 'turn_completed', { turn_id: 'turn-1', status: 'cancelled', error: null }));
+    expect(event).toMatchObject({ event: 'finish', finish_reason: 'stopped' });
+  });
+
+  it('reports a failed turn as an error instead of a finish', () => {
+    const events = projectFrame(frame(16, 'turn_completed', { status: 'failed', error: 'upstream 500' }));
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: 'error', error: 'upstream 500' });
+  });
+});
+
+describe('inbox splice', () => {
+  it('opens a steering continuation for a steered message', () => {
+    const [event] = projectFrame(frame(17, 'inbox_spliced', {
+      inbox_id: 'ib-1', kind: 'steer', disposition: 'steered',
+    }));
+    expect(event).toMatchObject({ event: 'steering_delivered', messages: [] });
+  });
+
+  it('says nothing for a queued one, which no turn has taken yet', () => {
+    expect(projectFrame(frame(18, 'inbox_spliced', { inbox_id: 'ib-2', kind: 'queue', disposition: 'queued' }))).toEqual([]);
+  });
+});
+
+describe('forward compatibility', () => {
+  it('ignores an unknown notification type', () => {
+    expect(projectFrame(frame(19, 'brand_new_notification', { whatever: 1 }))).toEqual([]);
+  });
+
+  it('ignores an unknown item kind', () => {
+    expect(projectFrame(frame(20, 'item_completed', { item: item('future_kind', { payload: 1 }) }))).toEqual([]);
+  });
+
+  it('survives a malformed frame instead of throwing', () => {
+    expect(projectFrame({} as never)).toEqual([]);
+    expect(projectFrame(undefined as never)).toEqual([]);
+    // A frame whose item is not an object draws nothing.
+    expect(projectFrame(frame(21, 'item_started', { item: 'nope' as unknown as never }))).toEqual([]);
+  });
+
+  it('does not emit the three events it has no facts for', () => {
+    const everything = names([
+      frame(22, 'turn_started', { turn_id: 't' }),
+      frame(23, 'item_completed', { item: item('agent_message', { text: 'x' }) }),
+      frame(24, 'turn_completed', { status: 'completed', error: null }),
+    ]);
+    expect(everything).not.toContain('provenance');
+    expect(everything).not.toContain('task_steering_accepted');
+    expect(everything).not.toContain('model_fallback');
+    expect(everything).not.toContain('thread_created');
+  });
+});

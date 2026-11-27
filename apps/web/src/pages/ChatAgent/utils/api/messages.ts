@@ -6,38 +6,115 @@ import { api } from '@/api/client';
 import type { ArtifactCommentSendFields, CommentSend, WorkflowRunStatus } from '@/types/api';
 import type { CancelOutcome, HeldSteer } from '../cancelOutcome';
 import { bearerTokenOf, refreshAccessToken } from '@/lib/authToken';
+import { paths } from '@/lib/roostbot/endpoints';
+import type { RoostbotItem } from '@/lib/roostbot/frames';
+import { projectHistory } from '@/lib/roostbot/projectHistory';
 import { PING_STREAM_BEAT_MS, RUN_STREAM_BEAT_MS, watchStreamSilence } from '@/lib/streamSilence';
-import { baseURL, getAuthHeaders, streamFetch, postSSEStream } from './transport';
+import {
+  baseURL,
+  getAuthHeaders,
+  streamFetch,
+  streamRoostbot,
+  postSSEStream,
+  parseRunIdFromContentLocation,
+  parseThreadIdFromContentLocation,
+  type StreamResult,
+} from './transport';
 
 /**
- * Which part of the history a replay covers. With neither bound the server
- * replays the whole thread; with either it opens on a `history_page` event
- * saying where the page starts and whether older turns remain.
+ * Which part of the history a replay covers.
+ *
+ * dsalpha names the older turns by turn index (`before_turn`); roostbot pages
+ * items by `seq` (`?before=<seq>`, exclusive). `beforeTurn` is kept for the
+ * callers' sake, but there is no turning an index into a seq without reading
+ * every page in between, so only an explicit `beforeSeq` pages back. See the
+ * report's TODO.
  */
 export interface ReplayPageRequest {
-  /** The newest this many checkpointed turns (before `beforeTurn` if given). */
+  /** The newest this many items. */
   limit?: number;
-  /** Only turns older than this one: the previous page's first turn. */
+  /** Only turns older than this one (dsalpha's cursor; unused here — see above). */
   beforeTurn?: number;
+  /** Only items older than this seq: the previous page's oldest `seq`. */
+  beforeSeq?: number;
   signal?: AbortSignal;
 }
 
-export async function replayThreadHistory(
+/** `GET /threads/{id}`'s page, in the route's own shape (`threads.rs::get_thread`). */
+export interface ThreadHistoryPage {
+  items: RoostbotItem[];
+  /** Exclusive seq cursor of the next page (older) / previous page (newer). */
+  next_cursor?: number | null;
+  prev_cursor?: number | null;
+}
+
+/**
+ * One page of a thread's items — the history truth on our backend.
+ *
+ * `limit` / `before` are SQL-side cursors (`before` = items with `seq < before`,
+ * so pages walk backwards from the newest page). The route caps `limit` at 200.
+ */
+export async function fetchThreadHistory(
   threadId: string,
-  onEvent: (event: Record<string, unknown>) => void = () => {},
-  { limit, beforeTurn, signal }: ReplayPageRequest = {},
-) {
+  { limit, before, signal }: { limit?: number; before?: number; signal?: AbortSignal | null } = {},
+): Promise<ThreadHistoryPage> {
   if (!threadId) throw new Error('Thread ID is required');
   const params = new URLSearchParams();
   if (limit != null) params.set('limit', String(limit));
-  if (beforeTurn != null) params.set('before_turn', String(beforeTurn));
+  if (before != null) params.set('before', String(before));
   const query = params.toString();
+  const path = paths.thread(threadId);
   const authHeaders = await getAuthHeaders();
-  return await streamFetch(
-    `/api/v1/threads/${threadId}/messages/replay${query ? `?${query}` : ''}`,
-    { method: 'GET', headers: { ...authHeaders }, signal },
-    onEvent,
-  );
+  // Raw fetch, like every other stream/read here: the abort has to surface as an
+  // `AbortError` the page paths can read (`replayHistory` distinguishes a stop
+  // from a failure), and the auth headers are the shared ones.
+  const response = await fetch(`${baseURL}${path}${query ? `?${query}` : ''}`, {
+    method: 'GET',
+    headers: { ...authHeaders },
+    ...(signal ? { signal } : {}),
+  });
+  // A brand-new thread's read is a 404 the caller skips silently; it looks for
+  // the status in the message (`streamFetch` throws the same shape for /replay).
+  if (response.status === 404) throw new Error('HTTP error! status: 404');
+  if (!response.ok) throw await httpFailure(response, 'GET', path);
+  // A gateway's HTML error page is no page; only a JSON body can name items.
+  const data = typeof response.json === 'function'
+    ? await response.json().catch(() => ({} as Record<string, unknown>))
+    : ({} as Record<string, unknown>);
+  return {
+    items: Array.isArray(data?.items) ? (data.items as RoostbotItem[]) : [],
+    next_cursor: typeof data?.next_cursor === 'number' ? data.next_cursor : null,
+    prev_cursor: typeof data?.prev_cursor === 'number' ? data.prev_cursor : null,
+  };
+}
+
+/**
+ * The thread's history, replayed through the **same** event stream shape a live
+ * turn produces: `projectHistory` folds the items into `user_message` /
+ * `message_chunk` / `tool_calls` / `tool_call_result` … and every one of them
+ * goes to the same `onEvent` the live frames go to. A refresh therefore
+ * rebuilds the transcript with one handler chain, not two.
+ */
+export async function replayThreadHistory(
+  threadId: string,
+  onEvent: (event: Record<string, unknown>) => void = () => {},
+  { limit, beforeTurn, beforeSeq, signal }: ReplayPageRequest = {},
+) {
+  if (!threadId) throw new Error('Thread ID is required');
+  // Nothing to page on: kept so the signature still takes dsalpha's cursor.
+  void beforeTurn;
+  try {
+    const page = await fetchThreadHistory(threadId, { limit, before: beforeSeq, signal });
+    for (const event of projectHistory(page.items, threadId)) onEvent(event);
+    return { disconnected: false, aborted: false, contentLocation: null } as StreamResult;
+  } catch (error) {
+    // An aborted read is a stop, not a failure — the caller settles on the flag.
+    const name = (error as { name?: string })?.name;
+    if (name === 'AbortError' || name === 'CanceledError') {
+      return { disconnected: false, aborted: true, contentLocation: null } as StreamResult;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -115,66 +192,133 @@ export async function sendChatMessageStream(
   threadId: string | null = null,
   {
     onEvent = () => {},
-    additionalContext = null,
-    locale = 'en-US',
-    timezone = 'America/New_York',
-    checkpointId = null,
-    forkFromTurn = null,
-    expectedLatestRunId = null,
     llmModel = null,
-    reasoningEffort = null,
-    fastMode = null,
-    platform = null,
     onRunIdResolved = null,
     signal = null,
-    requestKey = null,
-    threadSettings = {},
     steerOnly = false,
-    artifactComments = null,
-    keepFullContext = false,
+    threadSettings = {},
   }: SendChatMessageOptions = {},
 ) {
-  // For checkpoint replay (regenerate/retry), send empty messages
-  const messages = checkpointId && !message ? [] : [{ role: 'user', content: message }];
+  const targetThread = threadId && threadId !== '__default__'
+    ? threadId
+    : await createThread(workspaceId, llmModel, signal);
+  const authHeaders = await getAuthHeaders();
   const body: Record<string, unknown> = {
-    messages,
-    locale,
-    timezone,
+    message,
+    ...(llmModel ? { model: llmModel } : {}),
+    // Admission's mode, when a run is already going: our route reads it.
+    ...(steerOnly ? { mode: 'steer' } : {}),
   };
-  // A send to a thread may leave the workspace out: the server reads it off the thread.
-  if (workspaceId) body.workspace_id = workspaceId;
-  if (requestKey) body.request_key = requestKey;
-  if (steerOnly) body.steer_only = true;
-  if (artifactComments?.ids.length) {
-    const fields: ArtifactCommentSendFields = { artifact_comment_ids: [...artifactComments.ids], reading: artifactComments.reading };
-    Object.assign(body, fields);
+  // `threadSettings.subagentsAllowed` / locale / timezone / request_key have no
+  // field on our send body; they are the old backend's. Dropped until ours has
+  // them (the route would ignore them, which hides a real difference).
+  void threadSettings;
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseURL}${paths.messages(targetThread)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    // A stop before the headers arrived is an intentional abort, not a failure:
+    // the caller settles the send on the flag rather than showing an error.
+    if ((error as { name?: string })?.name === 'AbortError') {
+      return { disconnected: false, aborted: true, contentLocation: null } as StreamResult;
+    }
+    throw error;
   }
-  if (keepFullContext) body.keep_full_context = true;
-  if (additionalContext) {
-    body.additional_context = additionalContext;
+  if (!response.ok) throw await httpFailure(response, 'POST', paths.messages(targetThread));
+
+  // 202 + `Content-Location: /api/v1/runs/{run_id}` when a run started. A send
+  // the inbox took instead (`steered` / `queued`, while another run is going)
+  // answers `{inbox_id, disposition}` with no location: there is no run of its
+  // own to subscribe to, and the running stream delivers it.
+  const contentLocation = response.headers.get('Content-Location');
+  const runId = parseRunIdFromContentLocation(contentLocation);
+  if (!runId) return { disconnected: false, aborted: false, contentLocation } as StreamResult;
+
+  const resolvedThread = parseThreadIdFromContentLocation(contentLocation) ?? targetThread;
+  onRunIdResolved?.(runId, resolvedThread);
+
+  // Subscribe to that run's frames. The route replays from seq 0 before going
+  // live, so a run that started while the POST was answered loses nothing; a
+  // run that already ended (404, past the hub's grace) falls back to its items.
+  const url = `${paths.events(resolvedThread)}?run_id=${encodeURIComponent(runId)}`;
+  try {
+    const result = await streamRoostbot(
+      url,
+      { method: 'GET', headers: authHeaders, ...(signal ? { signal } : {}) },
+      onEvent,
+    );
+    return { ...result, contentLocation };
+  } catch (error) {
+    if ((error as { status?: number })?.status !== 404) throw error;
+    const page = await fetchThreadHistory(resolvedThread, {});
+    for (const event of projectHistory(page.items, resolvedThread)) onEvent(event);
+    return { disconnected: false, aborted: false, contentLocation } as StreamResult;
   }
-  if (checkpointId) {
-    body.checkpoint_id = checkpointId;
-  }
-  if (forkFromTurn != null) {
-    body.fork_from_turn = forkFromTurn;
-    if (expectedLatestRunId) body.expected_latest_run_id = expectedLatestRunId;
-  }
-  if (llmModel) body.llm_model = llmModel;
-  if (reasoningEffort) body.reasoning_effort = reasoningEffort;
-  if (fastMode != null) body.fast_mode = fastMode;
-  if (platform) body.platform = platform;
-  if (threadSettings.subagentsAllowed !== undefined) body.subagents_allowed = threadSettings.subagentsAllowed;
-  // Use /threads/{id}/messages for existing thread, /threads/messages for new
-  const isNewThread = !threadId || threadId === '__default__';
-  const url = isNewThread
-    ? '/api/v1/threads/messages'
-    : `/api/v1/threads/${threadId}/messages`;
-  return await postSSEStream(url, body, {
-    onEvent,
-    onRunIdResolved,
-    signal: steerOnly ? withDeadline(signal, STEER_ANSWER_TIMEOUT_MS) : signal,
+}
+
+/**
+ * `POST /api/v1/threads` → the id of the thread a first message runs on.
+ *
+ * roostbot has no `POST /threads/messages`: a send addresses an existing
+ * thread. The route answers 201 with `Content-Location: /api/v1/threads/{id}`
+ * and the thread view as its body.
+ */
+async function createThread(
+  workspaceId: string,
+  model: string | null,
+  signal: AbortSignal | null,
+): Promise<string> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(`${baseURL}${paths.threads()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
+    body: JSON.stringify({
+      ...(workspaceId ? { workspace_id: workspaceId } : {}),
+      ...(model ? { model } : {}),
+    }),
+    ...(signal ? { signal } : {}),
   });
+  if (!response.ok) throw await httpFailure(response, 'POST', paths.threads());
+  // `Thread` serializes its id as `id` (our entity naming); the 201's
+  // `Content-Location` also names the path, but the shared parser there is
+  // pinned to the `/messages/…` stream shape and must keep answering null for
+  // paths without it.
+  const body = (await response.json().catch(() => ({}))) as { id?: unknown; thread_id?: unknown };
+  const created = typeof body.id === 'string' ? body.id : body.thread_id;
+  if (typeof created === 'string' && created) return created;
+  throw new Error('thread create answered no thread id');
+}
+
+/** A non-2xx answer as the `{status, errorInfo}` shape the callers already read. */
+async function httpFailure(response: Response, method: string, url: string) {
+  let detail = '';
+  let errorInfo: Record<string, unknown> | undefined;
+  const text = await response.text().catch(() => '');
+  try {
+    const body = JSON.parse(text) as { detail?: unknown };
+    if (body?.detail && typeof body.detail === 'object') {
+      errorInfo = body.detail as Record<string, unknown>;
+      detail = typeof errorInfo.message === 'string' ? errorInfo.message : text;
+    } else {
+      detail = typeof body?.detail === 'string' ? body.detail : text;
+    }
+  } catch {
+    detail = text;
+  }
+  console.error(`[api] ${method} ${url} failed:`, response.status, detail);
+  const error = new Error(detail || `HTTP error! status: ${response.status}`) as Error & {
+    status?: number;
+    errorInfo?: Record<string, unknown>;
+  };
+  error.status = response.status;
+  if (errorInfo) error.errorInfo = errorInfo;
+  return error;
 }
 
 /**
@@ -215,35 +359,79 @@ export { isNoOpCancellation } from '../cancelOutcome';
 export type { CancelNoOpState, CancelOutcome, HeldSteer } from '../cancelOutcome';
 
 /**
- * Hard-cancel the workflow for a thread (stops the main agent AND kills all
- * subagents immediately, flushing the checkpoint so the next message resumes
- * from the last committed step).
+ * Stop a thread's turn.
  *
- * Pass ``runId`` to target a specific run. Without it the backend cancels the
- * latest active run — which, if a slow/retried cancel lands after the stopped
- * turn already tore down and the user started a new one, would hard-cancel that
- * *new* turn. The stop flow captures the run id at stop entry to avoid this.
+ * roostbot's stop is `POST /threads/{id}/turns/{turn_id}/interrupt`: 202
+ * `{run_id, state:"cancelling"}` for a turn still in flight, 200
+ * `{state:"finished", status}` when it is already over. It is **cooperative**
+ * (the route only sets the run's cancel flag), so `cancelled: true` here means
+ * "asked", and the turn's own `turn_completed{cancelled}` frame is what settles
+ * the transcript.
  *
- * Resolving is not proof of a stop — read {@link CancelOutcome.state} before
- * treating the turn as cancelled.
+ * `turnId` is optional: without it the thread's newest turn is the target,
+ * resolved from its newest item. That is a read before the write — two round
+ * trips instead of one — and it can target a run that just started, which the
+ * route answers as `finished` (a benign no-op). `runId` is the run the caller
+ * means to stop: the answer names the run actually stopped, so a mismatch says
+ * the write landed on another run.
  *
- * @param {string} threadId - The thread ID to cancel
- * @param {string|null} runId - The specific run to cancel; null = latest active
+ * Resolving is not proof of a stop — read {@link CancelOutcome.cancelled}.
  */
 export async function cancelWorkflow(
   threadId: string,
   runId: string | null = null,
+  turnId: string | null = null,
 ): Promise<CancelOutcome> {
   if (!threadId) throw new Error('Thread ID is required');
-  // Bound the request: the shared API client sets no global timeout, so a
-  // network-level hang (not a 4xx) would block each stopWorkflow retry until the
-  // browser's ~60s default — delaying the "couldn't stop" toast by minutes. 5s
-  // is ample for a cancel POST.
-  const { data } = await api.post(`/api/v1/threads/${threadId}/cancel`, undefined, {
-    timeout: 5000,
-    params: runId ? { run_id: runId } : undefined,
-  });
-  return data;
+  const targetTurn = turnId ?? await latestTurnId(threadId);
+  if (!targetTurn) {
+    // Nothing has ever run on this thread: there is nothing to stop.
+    return { cancelled: false, state: 'no_active_run', message: 'thread has no turn', thread_id: threadId };
+  }
+  try {
+    // Bound the request: the shared client sets no global timeout, so a
+    // network-level hang would block the stop path for the browser's ~60s.
+    const { data } = await api.post(paths.interrupt(threadId, targetTurn), undefined, { timeout: 5000 });
+    const state = (data as { state?: string })?.state;
+    const stoppedRun = (data as { run_id?: string })?.run_id;
+    if (state === 'cancelling') {
+      // The route stopped the newest turn's run; if the caller named another run,
+      // the turn it meant was already over and this write landed on a later one.
+      const mismatch = runId !== null && stoppedRun !== undefined && stoppedRun !== runId;
+      return {
+        cancelled: true,
+        thread_id: threadId,
+        message: mismatch ? `cancelling ${stoppedRun} (asked to stop ${runId})` : `cancelling ${stoppedRun ?? ''}`.trim(),
+        // Steers the server hands back have no equivalent here yet: our route
+        // keeps them in the inbox for the next turn (T9), it does not return them.
+        returned_steers: [],
+      };
+    }
+    return {
+      cancelled: false,
+      state: 'already_finished',
+      message: typeof (data as { status?: unknown })?.status === 'string'
+        ? String((data as { status?: unknown }).status)
+        : 'finished',
+      thread_id: threadId,
+    };
+  } catch (error) {
+    // 404 turn_not_found / thread_not_found: the turn (or thread) is gone, which
+    // is the same benign "nothing left to stop" the old route answered 200 for.
+    const status = (error as { status?: number })?.status ?? (error as { response?: { status?: number } })?.response?.status;
+    if (status === 404) {
+      return { cancelled: false, state: 'run_not_found', message: 'turn not found', thread_id: threadId };
+    }
+    throw error;
+  }
+}
+
+/** The thread's newest turn: its newest item names it (`seq` is the read order). */
+async function latestTurnId(threadId: string): Promise<string | null> {
+  const page = await fetchThreadHistory(threadId, { limit: 1 });
+  const newest = page.items[page.items.length - 1];
+  const turn = newest?.turn_id;
+  return typeof turn === 'string' && turn ? turn : null;
 }
 
 /**

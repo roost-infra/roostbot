@@ -1,23 +1,173 @@
 /**
- * roostbot 的 `items` → 前端内部的 `ChatMessage[]`。
+ * roostbot 的 `items` → **和实时流同一套**前端事件序列。
  *
- * 我们的历史真相在 `items` 表（一条 item = 用户消息 / 回复 / 思考 / 工具调用 /
- * 工具结果 / 审批 / 计划 / 错误 / 压缩记录…）。这里把它投影成前端渲染需要的形状。
+ * 前端的状态是从事件流长出来的：刷新、翻页、恢复都只是「把历史重新喂回同一个
+ * handler 链」。所以历史不另写一套形状，而是把 items 合成 `projectFrame` 会用
+ * 的那批事件（`metadata` / `user_message` / `message_chunk` / `tool_calls` /
+ * `tool_call_result` / `artifact` / `interrupt` / `error` / `finish`）。
  *
- * **不做补偿**：前端需要但 item 里没有的字段，先改后端把数据写进 item，
- * 而不是在这里推。
+ * 与 `projectFrame` 的唯一区别是**信封**：历史回放的处理器
+ * （`session/history/replayHistory.ts`）靠 `turn_index` + `role` 认气泡，所以
+ * 这里每个事件都带 `turn_index`（1 起）与 `role`/`agent`；实时处理器只读它认识
+ * 的字段，多出来的无害。
+ *
+ * **不做补偿**：缺字段就是缺，宁可少画（或落进汇报的 TODO），不在这里造数据。
+ * 工具调用与结果按 seq 顺序原样输出——成对是后端的不变量
+ * （`docs/design/web-chat-protocol.md` 的「历史自洽不变量」），这里只排序，
+ * 不配对、不改写；缺结果的老数据让 handler 自己跳过（它会 warn 后跳过孤儿结果）。
  */
+import {
+  approvalInterrupt,
+  commandOutput,
+  errorEvent,
+  reasoningChunk,
+  reasoningSignal,
+  textChunk,
+  todoUpdate,
+  toolCalls,
+  toolResult,
+  workflowStatus,
+  type FrontendEvent,
+} from './events';
+import { asString, itemType, type RoostbotItem } from './frames';
 
-/** 我们后端的 item（与 `roostbot-protocol` 的 `Item` 同形）。 */
-export interface RoostbotItem {
-  id: string;
-  turn_id: string;
-  seq: number | null;
-  status: 'started' | 'completed' | 'failed';
-  kind: Record<string, unknown> & { type?: string };
+const ASSISTANT = 'assistant' as const;
+const USER = 'user' as const;
+
+/**
+ * items → 事件序列：
+ *
+ * ```
+ * metadata
+ * ├─ turn 1: user_message → assistant 的 message_chunk / reasoning / tool_calls /
+ * │          tool_call_result / artifact / interrupt / error
+ * ├─ turn 2: …
+ * finish
+ * ```
+ *
+ * - `seq` 是线程内单调序号（**只有从存储读出来时才有**），按它升序才是阅读顺序；
+ *   缺失的项按原数组位置兜底（稳定排序）。
+ * - `turn_index` 按 turn 首次出现的顺序从 1 编。
+ * - 一个 turn 里**没有** user_message item（翻页把回合头切掉了）时补一条空正文的
+ *   `user_message`：回放处理器要用它建这一对的气泡（正文为空时它不画 user 行，
+ *   只建 assistant 占位）。这是形状需要，不是数据补偿。
+ * - 末尾一条 `finish`：dsalpha 每条流都以它收尾（`finish_reason:"stop"`）。
+ *
+ * `run_id` 我们不填：`GET /threads/{id}` 的 `turns` 是**由 items 派生**的
+ * （`derive_turns(&[], &items)`），里面没有真实 run id。见汇报的 TODO。
+ */
+export function projectHistory(items: RoostbotItem[], threadId: string): FrontendEvent[] {
+  const ordered = orderBySeq(items);
+  const events: FrontendEvent[] = [
+    { event: 'metadata', run_id: '', thread_id: threadId, agent: 'main' },
+  ];
+  for (const [index, turn] of groupByTurn(ordered).entries()) {
+    const turnIndex = index + 1;
+    // 回合内顺序即 items 顺序（seq 升序）。user_message 在正常回合里就是第一条；
+    // steer 的 user_message 出现在回合中间，按它真实的位置画。
+    if (!turn.some((item) => itemType(item) === 'user_message')) {
+      events.push(envelope(threadId, {
+        event: 'user_message', content: '', role: USER,
+      }, turnIndex, seqOf(turn[0])));
+    }
+    for (const item of turn) {
+      for (const event of projectItem(item)) {
+        events.push(envelope(threadId, event, turnIndex, seqOf(item)));
+      }
+    }
+  }
+  events.push({ event: 'finish', finish_reason: 'stop', agent: 'main' });
+  return events;
 }
 
-/** 骨架：先原样透出，接入消息列表时再投影成 `ChatMessage`。 */
-export function projectHistory(items: RoostbotItem[]): unknown[] {
-  return items;
+/** 历史信封：回放处理器按 `turn_index` + `role` 找气泡。 */
+function envelope(
+  threadId: string,
+  event: FrontendEvent,
+  turnIndex: number,
+  seq: number | undefined,
+): FrontendEvent {
+  event.turn_index = turnIndex;
+  // 与实时事件同信封：`dispatch` 的通用分支靠它把视图切到这条线程。
+  if (threadId) event.thread_id = threadId;
+  if (seq !== undefined) event._eventId = seq;
+  if (event.role === undefined) event.role = ASSISTANT;
+  if (event.agent === undefined) event.agent = 'main';
+  return event;
+}
+
+function seqOf(item: RoostbotItem | undefined): number | undefined {
+  const seq = item?.seq;
+  return typeof seq === 'number' ? seq : undefined;
+}
+
+/** 按 `seq` 升序；没有 seq 的项保持相对位置（稳定排序，用原下标兜底）。 */
+function orderBySeq(items: RoostbotItem[]): RoostbotItem[] {
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      const left = seqOf(a.item) ?? Number.POSITIVE_INFINITY;
+      const right = seqOf(b.item) ?? Number.POSITIVE_INFINITY;
+      return left === right ? a.index - b.index : left - right;
+    })
+    .map(({ item }) => item);
+}
+
+/** 按 turn 首次出现的顺序分组（`turns` 是 1 起的阅读序号）。 */
+function groupByTurn(items: RoostbotItem[]): RoostbotItem[][] {
+  const turns: RoostbotItem[][] = [];
+  const byTurnId = new Map<string, RoostbotItem[]>();
+  for (const item of items) {
+    const turnId = typeof item.turn_id === 'string' ? item.turn_id : '';
+    let turn = byTurnId.get(turnId);
+    if (!turn) {
+      turn = [];
+      byTurnId.set(turnId, turn);
+      turns.push(turn);
+    }
+    turn.push(item);
+  }
+  return turns;
+}
+
+/** 一条 item → 与实时投影同形状的事件。 */
+function projectItem(item: RoostbotItem): FrontendEvent[] {
+  switch (itemType(item)) {
+    case 'agent_message': {
+      // 历史里的正文是**完整**的：一条 item 一个 chunk（回放处理器每个 chunk
+      // 落一个段，多余的空 chunk 只会添垃圾）。
+      const text = asString(item.text) ?? '';
+      return text ? [textChunk(text)] : [];
+    }
+    case 'reasoning': {
+      const text = asString(item.text) ?? '';
+      return text
+        ? [reasoningSignal('start'), reasoningChunk(text), reasoningSignal('complete')]
+        : [reasoningSignal('start'), reasoningSignal('complete')];
+    }
+    case 'tool_call':
+      return toolCalls(item);
+    case 'tool_result':
+      return toolResult(item);
+    case 'user_message':
+      return [{ event: 'user_message', content: asString(item.text) ?? '', role: USER, metadata: {} }];
+    case 'approval_request': {
+      const decision = item.decision;
+      // 已作答的审批在历史里不画卡片：答案由紧随的 tool_call_result 落定。
+      if (typeof decision === 'string' && decision.length > 0) return [];
+      return [approvalInterrupt(item)];
+    }
+    case 'error':
+      return [errorEvent(asString(item.message) ?? '')];
+    case 'plan':
+      return [todoUpdate(item)];
+    case 'command_output':
+      return [commandOutput(item)];
+    case 'sub_agent_result':
+      return [workflowStatus(item)];
+    default:
+      // system_message / summary / compaction / series_marker 不是对话内容；
+      // 未知类型静默（加变体是兼容变更）。
+      return [];
+  }
 }
