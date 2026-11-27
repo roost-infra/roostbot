@@ -329,10 +329,20 @@ pub struct ThreadOrigin {
 }
 
 /// 线程元数据。只保留协议认识的键，未知键在读写设置时被忽略。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ThreadOrigin>,
+    /// 子代理的可编辑说明（`PUT /api/v1/subagents/{name}`）。
+    ///
+    /// 线程本身没有 `description` 列，但 dsalpha 的 `SubagentView` 有这个字段；
+    /// 放在 `settings.metadata` 里既不用迁移，也不影响回合语义（元数据不参与
+    /// 模型请求）。`None` = 没设置，不是空串。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 子代理的人格设定。位置与语义同上（`None` = 没设置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
 }
 
 #[cfg(test)]

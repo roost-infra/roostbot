@@ -300,7 +300,7 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 | PUT | `/v1/workspaces/{id}` | `{name, description?, access?}` | Workspace | 整份替换元数据；`root_path` 不可改 |
 | DELETE | `/v1/workspaces/{id}` | — | 204 | 只删元数据，**不删文件** |
 | GET | `/v1/workspaces/home` | — | Workspace | 幂等：没有就建；一人一间（部分唯一索引） |
-| GET | `/v1/workspaces/quota` | — | `{storage_bytes, used_bytes}` | v1 固定 `5 GiB` / `0` |
+| GET | `/v1/workspaces/quota` | — | dsalpha `WorkspaceQuotaResponse`：`{performance, max, xlarge, always_on, computers}`，每项 `{used, limit}` 或 `null` | **每能力计数配额**（不是存储用量）；v1 只有 `always_on` 有真实来源，其余 `null` |
 | GET | `/v1/workspaces/{id}/files` | `?path=&depth=` | `{path, entries: [{path, kind, size}], truncated}` | `kind ∈ file\|dir`；`depth` 默认 1、上限 5 |
 | GET | `/v1/workspaces/{id}/files/read` | `?path=&offset=&limit=` | `{path, content, truncated, total_lines}` | `offset` 从 1 开始；单次最多 2000 行 / 256 KiB |
 | PUT | `/v1/workspaces/{id}/files/write` | `{path, content, create_dirs?}` | `{path, size_bytes}` | 原子写（临时文件 + rename）；内容上限 1 MiB |

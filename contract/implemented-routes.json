@@ -57,6 +57,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/workspaces/quota"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}"
   },
   {
@@ -949,7 +953,7 @@
   },
   {
     "method": "GET",
-    "path": "/api/v1/public/shared/{share_token}/files/serve/{path}"
+    "path": "/api/v1/public/shared/{share_token}/files/serve/{*path}"
   },
   {
     "method": "GET",
@@ -1014,6 +1018,10 @@
   {
     "method": "GET",
     "path": "/api/v1/keys"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/keys/test"
   },
   {
     "method": "POST",

@@ -340,6 +340,36 @@ impl ModelCatalog {
         self.providers.contains_key(provider)
     }
 
+    /// 该 provider 在清单里的服务根地址。未配置 → `None`。
+    ///
+    /// `POST /keys/test` 用它决定默认打到哪；**不暴露 `api_key_env`**。
+    #[must_use]
+    pub fn provider_base_url(&self, provider: &str) -> Option<&str> {
+        self.providers
+            .get(provider)
+            .map(|entry| entry.base_url.as_str())
+    }
+
+    /// 该 provider 的第一个模型 id（`POST /keys/test` 的一次推理调用用它）。
+    #[must_use]
+    pub fn first_model_id_for_provider(&self, provider: &str) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|entry| entry.provider == provider && entry.visible)
+            .map(|entry| entry.model_id.as_str())
+    }
+
+    /// 清单里有没有这个模型 key（不看套餐 / 不要求 provider 密钥）。
+    ///
+    /// 子代理编辑用它校验 `model` 字段：这里只回答"这个 key 存在吗"，
+    /// 不该因为部署没配该 provider 的 key 就把一个合法模型判成未知。
+    #[must_use]
+    pub fn has_model(&self, key: &str) -> bool {
+        self.models
+            .iter()
+            .any(|entry| entry.key == key && entry.visible)
+    }
+
     /// 某个 provider 的模型清单（按套餐过滤，规则同 [`Self::list_for_tier`]）。
     #[must_use]
     pub fn list_for_provider(&self, provider: &str, plan_tier: u32) -> Vec<ModelView> {
