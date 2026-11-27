@@ -76,6 +76,8 @@ impl SkillStore for MemorySkillStore {
             name: skill.name,
             description: skill.description,
             content: skill.content,
+            source_plugin: skill.source_plugin,
+            enabled: true,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -131,6 +133,61 @@ impl SkillStore for MemorySkillStore {
             .remove(&(user_id.to_owned(), workspace_id, name.to_lowercase()))
             .is_some())
     }
+
+    async fn list_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<SkillRecord>, SkillStoreError> {
+        let inner = self.inner.lock().expect("技能存储锁未被毒化");
+        let mut records: Vec<SkillRecord> = inner
+            .values()
+            .filter(|record| {
+                record.user_id == user_id && record.source_plugin.as_deref() == Some(source_plugin)
+            })
+            .cloned()
+            .collect();
+        records.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+        Ok(records)
+    }
+
+    async fn delete_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<u64, SkillStoreError> {
+        let mut inner = self.inner.lock().expect("技能存储锁未被毒化");
+        let keys: Vec<SkillKey> = inner
+            .iter()
+            .filter(|(_, record)| {
+                record.user_id == user_id && record.source_plugin.as_deref() == Some(source_plugin)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let removed = keys.len() as u64;
+        for key in keys {
+            inner.remove(&key);
+        }
+        Ok(removed)
+    }
+
+    async fn set_enabled_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, SkillStoreError> {
+        let mut inner = self.inner.lock().expect("技能存储锁未被毒化");
+        let mut changed = 0u64;
+        for record in inner.values_mut() {
+            if record.user_id == user_id && record.source_plugin.as_deref() == Some(source_plugin) {
+                record.enabled = enabled;
+                record.updated_at = now_rfc3339();
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +201,7 @@ mod tests {
             name: name.to_owned(),
             description: None,
             content: content.to_owned(),
+            source_plugin: None,
         }
     }
 
@@ -276,5 +334,66 @@ mod tests {
             matches!(missing, SkillStoreError::NotFound(_)),
             "{missing:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn provenance_bulk_ops_only_touch_the_plugin_rows() {
+        let store = MemorySkillStore::new();
+        store
+            .create(draft("mine", "用户自己的"))
+            .await
+            .expect("建技能");
+        let mut from_plugin = draft("review", "插件装的");
+        from_plugin.source_plugin = Some("market-brief".to_owned());
+        store.create(from_plugin).await.expect("建插件技能");
+
+        assert_eq!(
+            store
+                .list_by_source_plugin("user-alice", "market-brief")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 停用不删行：用户自己的那条字段不变。
+        assert_eq!(
+            store
+                .set_enabled_by_source_plugin("user-alice", "market-brief", false)
+                .await
+                .unwrap(),
+            1
+        );
+        let records = store.list("user-alice", None).await.unwrap();
+        assert_eq!(records.len(), 2);
+        let plugin_skill = records
+            .iter()
+            .find(|r| r.name == "review")
+            .expect("插件技能");
+        assert!(!plugin_skill.enabled);
+        assert!(
+            records
+                .iter()
+                .find(|r| r.name == "mine")
+                .expect("自己的")
+                .enabled
+        );
+
+        // 卸载只删 provenance 匹配的行。
+        assert_eq!(
+            store
+                .delete_by_source_plugin("user-alice", "market-brief")
+                .await
+                .unwrap(),
+            1
+        );
+        let names: Vec<String> = store
+            .list("user-alice", None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|record| record.name)
+            .collect();
+        assert_eq!(names, vec!["mine"]);
     }
 }

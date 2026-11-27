@@ -27,6 +27,7 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 fn server_columns() -> String {
     format!(
         "workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, tools, \
+         source_plugin, \
          to_char(tools_synced_at at time zone 'UTC', {RFC3339_SQL}) as tools_synced_at, \
          to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
          to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
@@ -85,6 +86,7 @@ struct ServerRow {
     header_refs: Value,
     enabled: bool,
     tools: Value,
+    source_plugin: Option<String>,
     tools_synced_at: Option<String>,
     created_at: String,
     updated_at: String,
@@ -107,6 +109,7 @@ impl ServerRow {
             enabled: self.enabled,
             tools: tool_list(self.tools),
             tools_synced_at: self.tools_synced_at,
+            source_plugin: self.source_plugin,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -196,8 +199,9 @@ impl McpStore for PgMcpStore {
 
         let sql = format!(
             "insert into mcp_servers \
-             (workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning {}",
+             (workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
+              source_plugin) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning {}",
             server_columns()
         );
         let mut created = Vec::with_capacity(drafts.len());
@@ -215,6 +219,7 @@ impl McpStore for PgMcpStore {
                 .bind(&draft.url)
                 .bind(header_refs)
                 .bind(draft.enabled)
+                .bind(&draft.source_plugin)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|err| {
@@ -396,6 +401,59 @@ impl McpStore for PgMcpStore {
             .await
             .map_err(|err| db_error(&err))?;
         rows.into_iter().map(ServerRow::into_server).collect()
+    }
+
+    async fn list_servers_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+    ) -> Result<Vec<McpServer>, McpStoreError> {
+        let sql = format!(
+            "select {} from mcp_servers where workspace_id = $1 and source_plugin = $2 \
+             order by name",
+            server_columns()
+        );
+        let rows = sqlx::query_as::<_, ServerRow>(&sql)
+            .bind(workspace_id.as_uuid())
+            .bind(source_plugin)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
+        rows.into_iter().map(ServerRow::into_server).collect()
+    }
+
+    async fn delete_servers_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+    ) -> Result<u64, McpStoreError> {
+        let result =
+            sqlx::query("delete from mcp_servers where workspace_id = $1 and source_plugin = $2")
+                .bind(workspace_id.as_uuid())
+                .bind(source_plugin)
+                .execute(&self.pool)
+                .await
+                .map_err(|err| db_error(&err))?;
+        Ok(result.rows_affected())
+    }
+
+    async fn set_enabled_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, McpStoreError> {
+        let result = sqlx::query(
+            "update mcp_servers set enabled = $3, updated_at = now() \
+             where workspace_id = $1 and source_plugin = $2",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(source_plugin)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        Ok(result.rows_affected())
     }
 
     async fn create_secret(

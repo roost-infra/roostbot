@@ -5,12 +5,13 @@
 //! `ApiError` 只兜住跨模块错误（数据库 / 鉴权）。
 //!
 //! 码表（`docs/contracts/plugins.md` §6）：
-//! - 400 `invalid_manifest`（带 `field`）/ `invalid_name` / `invalid_enabled` /
-//!   `name_mismatch` / `invalid_upload` / `invalid_plugin_id`
+//! - 400 `invalid_name` / `invalid_enabled` / `invalid_plugin_id`
 //! - 404 `plugin_not_found`
-//! - 409 `plugin_exists` / `too_many_plugins`
-//! - 413 `upload_too_large`
-//! - 501 `upgrade_stream_unsupported`
+//! - 409 `plugin_exists` / `too_many_plugins` / `name_mismatch`
+//! - 413 `upload_too_large`（包 > 8 MiB）
+//! - 422 `invalid_plugin_manifest`（带 `field`）/ `invalid_archive` /
+//!   `multiple_plugins`（带 `candidates`）
+//! - 501 `source_url_unsupported` / `upgrade_stream_unsupported`
 //! - 503 `plugin_store_unavailable`
 //! - 500 `marketplace_invalid` / `marketplace_unreadable`
 
@@ -29,21 +30,23 @@ pub enum PluginError {
     Exists(String),
     /// 409：单用户插件数达到软上限。
     TooManyPlugins { limit: usize },
-    /// 400：清单 schema 非法，`field` 是出网的字段路径（`tools[2].name`）。
+    /// 422：`plugin.json` 非法（缺字段 / 字段类型错 / 版本非法），带字段路径。
     InvalidManifest { field: String, reason: String },
+    /// 422：归档读不了（不是 zip/tar.gz、CRC 坏、路径逃逸、超限）。
+    InvalidArchive { reason: String },
+    /// 422：一个归档里有多个 `plugin.json`（marketplace 仓库），带候选列表。
+    MultiplePlugins { candidates: Vec<String> },
     /// 400：插件名不符合 `[a-z0-9-]{1,64}`。
     InvalidName { name: String },
     /// 400：`PATCH …/enabled` 缺 `enabled` 或不是布尔。
     InvalidEnabled,
-    /// 400：路径名与清单里的 `name` 不一致。
+    /// 409：路径名与包里 `plugin.json` 的 `name` 不一致。
     NameMismatch { name: String, path_name: String },
-    /// 400：上传信封非法（缺 `filename` / base64 解不开 / 内容不是 UTF-8）。
-    InvalidUpload { field: &'static str, reason: String },
-    /// 413：解码后的文件超过 2 MiB。
+    /// 413：上传的包超过 8 MiB。
     UploadTooLarge { limit: usize },
     /// 400 + 自定义 detail（页面插件的字段校验等）。
     BadRequest(Value),
-    /// 501：路由存在、能力按规格暂缓（`sse-upgrades`）。
+    /// 501：路由存在、能力按规格暂缓（`source_url` / `sse-upgrades`）。
     NotImplemented(Value),
     /// 500：本实例自己的静态文件坏了（市场清单不是合法 JSON / 读不了）。
     Internal(Value),
@@ -58,13 +61,15 @@ impl PluginError {
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Exists(_) | Self::TooManyPlugins { .. } => StatusCode::CONFLICT,
+            Self::Exists(_) | Self::TooManyPlugins { .. } | Self::NameMismatch { .. } => {
+                StatusCode::CONFLICT
+            }
             Self::InvalidManifest { .. }
-            | Self::InvalidName { .. }
-            | Self::InvalidEnabled
-            | Self::NameMismatch { .. }
-            | Self::InvalidUpload { .. }
-            | Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            | Self::InvalidArchive { .. }
+            | Self::MultiplePlugins { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::InvalidName { .. } | Self::InvalidEnabled | Self::BadRequest(_) => {
+                StatusCode::BAD_REQUEST
+            }
             Self::UploadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -82,9 +87,18 @@ impl PluginError {
                 json!({ "code": "too_many_plugins", "limit": limit })
             }
             Self::InvalidManifest { field, reason } => json!({
-                "code": "invalid_manifest",
+                "code": "invalid_plugin_manifest",
                 "field": field,
                 "reason": reason,
+            }),
+            Self::InvalidArchive { reason } => json!({
+                "code": "invalid_archive",
+                "reason": reason,
+            }),
+            Self::MultiplePlugins { candidates } => json!({
+                "code": "multiple_plugins",
+                "candidates": candidates,
+                "hint": "用 subdir 选中其中一个插件目录再上传",
             }),
             Self::InvalidName { name } => json!({
                 "code": "invalid_name",
@@ -100,11 +114,6 @@ impl PluginError {
                 "code": "name_mismatch",
                 "name": name,
                 "path_name": path_name,
-            }),
-            Self::InvalidUpload { field, reason } => json!({
-                "code": "invalid_upload",
-                "field": field,
-                "reason": reason,
             }),
             Self::UploadTooLarge { limit } => json!({
                 "code": "upload_too_large",
@@ -167,10 +176,18 @@ impl From<PluginError> for ApiError {
             PluginError::TooManyPlugins { limit } => {
                 Self::conflict_with(json!({ "code": "too_many_plugins", "limit": limit }))
             }
-            PluginError::InvalidManifest { field, reason } => Self::bad_request_with(json!({
-                "code": "invalid_manifest",
+            PluginError::InvalidManifest { field, reason } => Self::unprocessable_with(json!({
+                "code": "invalid_plugin_manifest",
                 "field": field,
                 "reason": reason,
+            })),
+            PluginError::InvalidArchive { reason } => Self::unprocessable_with(json!({
+                "code": "invalid_archive",
+                "reason": reason,
+            })),
+            PluginError::MultiplePlugins { candidates } => Self::unprocessable_with(json!({
+                "code": "multiple_plugins",
+                "candidates": candidates,
             })),
             PluginError::InvalidName { name } => Self::bad_request_with(json!({
                 "code": "invalid_name",
@@ -182,15 +199,10 @@ impl From<PluginError> for ApiError {
                 "field": "enabled",
                 "message": "enabled 必须是布尔值",
             })),
-            PluginError::NameMismatch { name, path_name } => Self::bad_request_with(json!({
+            PluginError::NameMismatch { name, path_name } => Self::conflict_with(json!({
                 "code": "name_mismatch",
                 "name": name,
                 "path_name": path_name,
-            })),
-            PluginError::InvalidUpload { field, reason } => Self::bad_request_with(json!({
-                "code": "invalid_upload",
-                "field": field,
-                "reason": reason,
             })),
             PluginError::UploadTooLarge { limit } => Self::payload_too_large_with(json!({
                 "code": "upload_too_large",

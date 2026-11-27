@@ -33,6 +33,8 @@ fn skill_record(row: SkillRow) -> SkillRecord {
         name: row.name,
         description: row.description,
         content: row.content,
+        source_plugin: row.source_plugin,
+        enabled: row.enabled,
         created_at: fmt_time(row.created_at),
         updated_at: fmt_time(row.updated_at),
     }
@@ -87,6 +89,7 @@ impl SkillStore for PgSkillStore {
             &skill.name,
             skill.description.as_deref(),
             &skill.content,
+            skill.source_plugin.as_deref(),
         )
         .await
         .map(skill_record)
@@ -137,5 +140,37 @@ impl SkillStore for PgSkillStore {
         .await
         .map(|rows| rows > 0)
         .map_err(|err| db_error(&err, name))
+    }
+
+    async fn list_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<SkillRecord>, SkillStoreError> {
+        SkillRepo::list_by_source_plugin(&self.pool, user_id, source_plugin)
+            .await
+            .map(|rows| rows.into_iter().map(skill_record).collect())
+            .map_err(|err| db_error(&err, source_plugin))
+    }
+
+    async fn delete_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<u64, SkillStoreError> {
+        SkillRepo::delete_by_source_plugin(&self.pool, user_id, source_plugin)
+            .await
+            .map_err(|err| db_error(&err, source_plugin))
+    }
+
+    async fn set_enabled_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, SkillStoreError> {
+        SkillRepo::set_enabled_by_source_plugin(&self.pool, user_id, source_plugin, enabled)
+            .await
+            .map_err(|err| db_error(&err, source_plugin))
     }
 }

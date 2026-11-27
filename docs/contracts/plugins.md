@@ -1,64 +1,91 @@
-# 插件 / 市场 / 页面插件 / 内容台 / 计费转发（批次 12b）
+# 插件 / 市场 / 页面插件 / 内容台 / 计费转发（批次 12b + 12c）
 
 > 范围：16 条路由（plugins 10、marketplace 1、page-plugins 2、content-desk 2、billing 1）。
-> 迁移 [`0018_plugins.sql`](../../crates/roostbot-db/migrations/0018_plugins.sql)。
-> 行为以本文为准；批次 9a 的 `docs/contracts/integrations.md` §7 把这些列为"本批不做"，
-> 本批按 12b 的范围落地，其余（微信 / OAuth / 连接应用 / 日历）仍属于兄弟批次。
+> 迁移 [`0018_plugins.sql`](../../crates/roostbot-db/migrations/0018_plugins.sql) +
+> [`0023_plugin_provenance.sql`](../../crates/roostbot-db/migrations/0023_plugin_provenance.sql)。
+> 行为以本文为准；ADR [`0016`](../adr/0016-plugin-fan-out.md) 记录"插件是分发包装"的决策。
+> 其余 12b 路由（微信 / OAuth / 连接应用 / 日历）仍属于兄弟批次。
 
 ---
 
-## 1. 插件清单（manifest）严格 schema
+## 1. 插件包格式（zip / tar.gz）
+
+```text
+plugin.json              必填
+mcp.json                 可选，{"mcpServers": {name: {type, command, args, env} | {type, url, headers}}}
+skills/<name>/SKILL.md   可选，可多个（一个目录一个技能）
+README.md                可选
+```
+
+`plugin.json`（**宽容 schema**：未知顶层字段容忍并原样保留）：
 
 ```jsonc
 {
-  "name": "market-brief",              // 必填，^[a-z0-9-]{1,64}$（与库里的 check 同一份）
-  "version": "1.2.0",                  // 必填，1–64 位字母/数字/.+-
-  "description": "每日行情简报",        // 可选，≤ 2000 字符
-  "tools": [{                          // 必填；单插件 ≤ 32 条，工具名不得重复
-    "name": "fetch_quote",             // 必填，1–64 位小写字母/数字/_/-
-    "description": "读一条行情",        // 必填，≤ 2000 字符
-    "parameters": {"type": "object"}   // 必填，JSON Schema 对象；有 type 就必须是 object
-  }],
-  "commands": ["daily-brief"],         // 可选，≤ 64 条，[a-z0-9-]{1,64}，不得重复
-  "permissions": ["fs:read"]           // 可选，≤ 32 条，[a-z0-9:_-]{1,64}，不得重复
+  "name": "market-brief",     // 必填，^[a-z0-9-]{1,64}$
+  "version": "1.2.0",         // 必填，1–64 位字母/数字/.+-
+  "description": "每日行情简报", // 可选，≤ 2000 字符
+  "author": "…",              // 可选
+  "license": "MIT",           // 可选
+  "keywords": ["行情"]         // 可选，字符串数组
 }
 ```
 
-校验顺序（`roostbot_store::PluginManifest::parse_bytes`）：
-
-1. **字节数** ≤ 256 KiB（超限直接 400，不先解析 JSON）；
-2. 必须是**合法 JSON 对象**；
-3. **未知字段一律拒绝**（`premissions` 这种拼写错误不能被静默忽略）；
-4. `name` → `version` → `description` → `tools[]` → `commands[]` → `permissions[]`。
-
-所有写路径（`POST /plugins`、`POST /plugins/upload`、`POST /plugins/{name}/update`、
-`.../update/upload`）都**先全量校验再落库**：不存在"落了一半"的插件
-（与 `routes/mcp.rs` 的 import 同一做法）。
-
-失败一律 **400 `invalid_manifest`**，`detail` 是对象并给**字段路径**：
+校验顺序：归档可读 → 定位唯一的 `plugin.json`（`subdir` 先选子树）→ 清单必填字段。
+失败一律 **422**，`detail` 是对象：
 
 ```jsonc
-{"detail": {"code": "invalid_manifest", "field": "tools[2].name", "reason": "…"}}
+{"detail": {"code": "invalid_plugin_manifest", "field": "name", "reason": "必填"}}
+{"detail": {"code": "invalid_archive", "reason": "zip 打不开: …"}}
+{"detail": {"code": "multiple_plugins", "candidates": [".", "plugins/two"],
+            "hint": "用 subdir 选中其中一个插件目录再上传"}}
 ```
+
+- 包 ≤ **8 MiB**（`MAX_PACKAGE_BYTES`）→ 超限 **413 `upload_too_large`**；
+- 解包总量 ≤ 64 MiB、文件数 ≤ 2000（防 zip bomb）；路径逃逸（`..`）直接 422；
+- 没建模的顶层条目（LICENSE / 扩展目录）报 `info` 诊断，不阻断安装；
+- 技能内容约定：`SKILL.md` 是正文，同目录其它文本文件按路径排序后用
+  `<!-- file: <相对路径> -->` 分隔拼进同一条 `content`；二进制文件跳过并记 warning。
 
 ---
 
-## 2. 插件（10 条）
+## 2. Fan-out（核心）
+
+插件**不是第四层配置**。装好之后：
+
+| 包里的东西 | 落到哪 | provenance |
+|---|---|---|
+| `skills/<name>/` | `skills` 表一行（用户级） | `skills.source_plugin = <插件名>` |
+| `mcpServers.<key>` | `mcp_servers` 表一行（用户 home 工作区） | `mcp_servers.source_plugin = <插件名>` |
+
+agent 侧只看见技能与 MCP server：`.agents/skills` 投影读 `skills`，
+MCP 消费者读 `mcp_servers`——**没有任何 `plugin__` 工具前缀**。
+
+- 技能名：1–80 字符，只允许字母 / 数字 / `.` `-` `_`（与 `/api/v1/skills` 同一规则）；
+- MCP server 名：`^[a-z0-9][a-z0-9_-]{0,63}$`；
+- `env` / `headers` 只保存**键名**（`env_refs` / `header_refs`），值绝不落库
+  （v1 没有 secret 绑定）；报告里带 `secrets_not_bound` warning；
+- 同名技能 / MCP server 已存在（用户自己建的或别的插件占着）→ 该组件 `exists`，
+  **不覆盖**；整个插件重复安装 → **409 `plugin_exists`**；
+- 组件级失败不拖垮整包：非法技能名 / 单条 MCP 配置坏 → 201 + `invalid` 状态。
+
+---
+
+## 3. 插件（10 条）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/plugins` | 列表（`?limit=`，默认 50 / 上限 200） |
-| `POST` | `/api/v1/plugins` | 请求体**就是清单**，201 + `Content-Location` |
-| `GET` | `/api/v1/plugins/{name}` | 单个 |
-| `DELETE` | `/api/v1/plugins/{name}` | 卸载，204 |
-| `PATCH` | `/api/v1/plugins/{name}/enabled` | `{"enabled": bool}` |
-| `GET` | `/api/v1/plugins/{name}/export` | 导出**可直接再导入的清单**（附件下载） |
-| `POST` | `/api/v1/plugins/{name}/update` | 换清单（名字必须与路径一致） |
-| `POST` | `/api/v1/plugins/{name}/update/upload` | 同上，走 base64 信封 |
-| `POST` | `/api/v1/plugins/upload` | base64 信封安装，201 |
-| `POST` | `/api/v1/plugins/{name}/sse-upgrades` | 升级流：**v1 未实现 → 501** |
+| `POST` | `/api/v1/plugins` | `{source_url}` 远程安装：v1 **501 `source_url_unsupported`** |
+| `POST` | `/api/v1/plugins/upload` | **multipart**（`file` + 可选 `subdir`），201 |
+| `GET` | `/api/v1/plugins/{name}` | 单个（含组件状态） |
+| `DELETE` | `/api/v1/plugins/{name}` | 卸载：删两类 fan-out 行 + 插件行，204 |
+| `PATCH` | `/api/v1/plugins/{name}/enabled` | 插件级启停（不删行） |
+| `GET` | `/api/v1/plugins/{name}/export` | 重新打成 zip（可再次上传） |
+| `POST` | `/api/v1/plugins/{name}/update` | 远程更新：v1 **501 `source_url_unsupported`** |
+| `POST` | `/api/v1/plugins/{name}/update/upload` | multipart 替换（先删旧 fan-out） |
+| `POST` | `/api/v1/plugins/{name}/sse-upgrades` | **501 `upgrade_stream_unsupported`**（MCP 细节，归 mcpp 批次） |
 
-列表与单个的形状：
+视图：
 
 ```jsonc
 // GET /api/v1/plugins
@@ -69,71 +96,49 @@
   "name": "market-brief",
   "version": "1.2.0",
   "description": "每日行情简报",
+  "author": "Roost", "license": "MIT", "keywords": ["行情"],
   "enabled": true,
-  "requires_approval": false,          // 清单声明了高危权限 → true
-  "tools": [{
-    "name": "fetch_quote",
-    "description": "读一条行情",
-    "parameters": {"type": "object"},
-    "tool_name": "plugin__market-brief__fetch_quote"   // 注入工具面后的名字
-  }],
-  "commands": [],
-  "permissions": ["fs:read"],
+  "readme_excerpt": "…",                 // README 前 2000 字符
+  "components": [
+    {"kind": "skill", "key": "review", "name": "review", "status": "enabled",
+     "enabled": true, "source_plugin": "market-brief"},
+    {"kind": "mcp", "key": "github", "name": "github", "status": "enabled",
+     "enabled": true, "source_plugin": "market-brief"}
+  ],
   "installed_at": "…", "updated_at": "…"
 }
 ```
 
 - 插件是**用户级**：路径里没有工作区段；`plugins.workspace_id` 列预留（v1 恒 `null`）。
-- 同一用户同名 → 409 `plugin_exists`；单用户上限 64（软上限）→ 409 `too_many_plugins`。
-- `PATCH …/enabled` 缺 `enabled` → 400 `invalid_enabled`。
-- `update` 的清单 `name` 与路径不一致 → 400 `name_mismatch`（先判 404 再判 mismatch）。
-- `export` 的响应体**就是** `PluginManifest::to_value()`，因此"导出 → 再导入"
-  是结构性的 round-trip（有契约测试），响应头带
-  `Content-Disposition: attachment; filename="<name>-<version>.json"`。
-
-### 2.1 上传信封（v1 不做 multipart）
+- 上传 / 更新响应是 `{plugin: PluginView, report: InstallReport}`：
 
 ```jsonc
-POST /api/v1/plugins/upload
-{"filename": "market-brief.json", "content_base64": "eyJuYW1lIjoi…"}
+// 201 POST /plugins/upload；200 POST /plugins/{name}/update/upload
+{
+  "plugin": { /* PluginView */ },
+  "report": {
+    "components": [
+      {"kind": "skill", "key": "review", "name": "review", "status": "created",
+       "reason": "", "warnings": []},
+      {"kind": "mcp", "key": "Bad_Name", "name": "", "status": "invalid",
+       "reason": "MCP server 名必须匹配 …", "warnings": []},
+      {"kind": "skill", "key": "taken", "name": "taken", "status": "exists",
+       "reason": "同名技能已存在，保持原样", "warnings": []}
+    ],
+    "diagnostics": [
+      {"level": "info", "scope": "plugin", "target": "LICENSE",
+       "code": "unmodeled_file", "message": "…"}
+    ],
+    "servers_created": 0, "skills_created": 1
+  }
+}
 ```
 
-- `filename` 必填（≤ 255 字符）；`content_base64` 必填，标准 base64，**填充可省略**；
-- 解码后 ≤ **2 MiB** → 超限 **413 `upload_too_large`**（`limit_bytes`）；
-- 信封/编码问题 → 400 `invalid_upload`（`field` = `filename` 或 `content_base64`）；
-- 内容本身仍走 §1 的清单校验（超 256 KiB → 400 `invalid_manifest`）。
-- 为了给 base64 留出空间，这两条路由的请求体上限是 4 MiB
-  （`router::PLUGIN_UPLOAD_BODY_LIMIT`）。
-
-### 2.2 升级流（`sse-upgrades`）
-
-v1 **没有升级流水线**，所以先确认插件存在（否则 404），再回：
-
-```jsonc
-501 {"detail": {"code": "upgrade_stream_unsupported", "name": "market-brief", "hint": "…"}}
-```
-
-**不伪造进度事件**：如果回 200 + 一条 SSE 流，前端会以为升级在跑。
-
----
-
-## 3. 工具面：插件工具什么时候出现
-
-**唯一转换点**是 `roostbot_api::plugin_tools`：
-
-1. `enabled = false` 的插件**整条跳过**——工具不注册，模型看不到、也调不到
-   （不是"调了再拒绝"）；
-2. 启用的插件按 `plugin__<插件名>__<工具名>` 注册（两个插件可以同名工具，不互相覆盖）；
-3. 清单的 `permissions` 出现**高危权限**之一 → 该插件的**所有**工具
-   `Tool::requires_approval() == true`，`ApprovalGate` 在 `before_tool` 里
-   与守卫前缀**取或**后决定是否问用户：
-
-   高危集合（`HIGH_RISK_PERMISSIONS`）：`exec`、`shell`、`fs:write`、`fs:delete`、
-   `net:outbound`、`secrets:read`。
-
-4. v1 **没有插件执行管线**（真正执行要在用户沙箱里，属批次 10/11 的能力）：
-   工具被调用时回 `ToolError::Refused` 并说明原因，**不伪造执行结果**。
-   先注册、再诚实拒绝，是为了让"启停 + 审批"这条链路在 v1 就能被验证。
+- `status` ∈ `created` / `exists` / `updated` / `invalid` / `skipped`；
+- `PATCH …/enabled` 缺 `enabled` → 400 `invalid_enabled`；停用后技能**不在**
+  `.agents/skills` 投影里、MCP server 不启用，但**行还在**；
+- `update/upload` 的包名必须与路径名一致，否则 **409 `name_mismatch`**；
+- 上游 `plugin.json` 的未知字段在 export 时原样回写（round-trip）。
 
 ---
 
@@ -151,7 +156,7 @@ v1 **没有升级流水线**，所以先确认插件存在（否则 404），再
   （与批次 12a 的 503 `integration_unconfigured` 语义不同）；
 - 文件坏了（非 JSON / 形状不对 / 条目不是对象）→ **500 `marketplace_invalid`**：
   回空列表会把"运维贴错文件"伪装成"目录为空"；
-- 接受裸数组 `[…]` 或 `{"plugins": […]}` 两种写法。
+- 接受裸数组 `[…]` 或 `{"plugins": […]} ` 两种写法。
 
 ---
 
@@ -230,30 +235,42 @@ topic, clip}`、默认风格 `style-default`；`revision` 从 0 起，成功写�
 
 ---
 
-## 8. 存储（迁移 0018）
+## 8. 存储（迁移 0018 + 0023）
 
 ```
 plugins(id, user_id, workspace_id?, name, version, description?, manifest jsonb,
+        mcp_document jsonb?, readme text?, components jsonb, source_ref text?,
         enabled, installed_at, updated_at)   unique (user_id, name)
 page_plugins(id, user_id, plugin_id, enabled, config jsonb, created_at, updated_at)
         unique (user_id, plugin_id)
 content_desk_state(user_id pk, payload jsonb, created_at, updated_at)
+
+-- 0023
+skills(..., source_plugin text?, enabled boolean not null default true)
+mcp_servers(..., source_plugin text?)
 ```
 
-- `Stores` 只加**一个字段**（`plugins: Arc<dyn PluginStore>`）：三张表同属
-  "插件 / 内容台"控制面，一个 trait 覆盖，避免每个批次都往 `Stores` 加字段；
-- 名字格式、唯一性、单行语义都写在数据库里（`check` / `unique` / 主键），
-  handler 的查重只是为了让报错更具体；
+- `skills` / `mcp_servers` 上的部分索引 `(user_id, source_plugin)` /
+  `(workspace_id, source_plugin)` 是卸载 / 启停的定位器；
+- `Stores` 仍只加**一个字段**（`plugins: Arc<dyn PluginStore>`）；fan-out 直接
+  复用既有的 `skills` / `mcp` store；
 - 内存实现（无数据库模式 / 契约测试）与 Postgres 实现逐条对齐语义。
 
 ---
 
-## 9. 明确不做 / 已知取舍
+## 9. 明确不做 / 与 dsalpha 的差距
 
-- **插件执行**：v1 只做控制面 + 工具面声明；真正执行要沙箱（批次 10/11）。
-  因此插件工具的调用一律诚实拒绝，而不是在控制面进程里跑用户代码。
-- **升级流水线**：`sse-upgrades` 501；升级 = `update` 换清单。
-- **multipart 上传**：v1 只收 JSON + base64（≤ 2 MiB）。
+- **远程来源**：`source_url`（git / archive）与远程更新 501。v1 只收上传包。
+- **sse-upgrades**：501；legacy `sse` 条目按原样装成 `sse` server，
+  探测 / 升级成 streamable HTTP 属 MCP 细节（mcpp 批次）。
+- **secrets / bindings**：包里的 `env` / `headers` 值不落库、不写 vault，
+  也没有 `POST /plugins/{name}/bindings`；用户需自行配置 secret 引用。
+- **多文件技能归档**：`skills` 表只有一个 `content` 字段，`references/` 等按
+  约定拼进正文；dsalpha 的多文件归档 / 对象存储不在 v1。
+- **子代理 / 命令组件**：dsalpha 的 `agents/`、slash command 不在本批；
+  报告里只会有 `skill` / `mcp` 两种 kind。
+- **部分道具**：安装整体不是事务（先占名 → fan-out → 报告；失败回滚已写行），
+  与 dsalpha 的取舍一致。
 - **市场写操作 / 远端商店**：只读本地静态清单，也不做缓存。
 - **内容台生成**：需要模型流水线与发布通道，v1 只持久化 state。
 - **计费本体**：属 `roost-console`，本服务只转发。

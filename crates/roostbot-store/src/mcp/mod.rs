@@ -92,6 +92,10 @@ pub struct McpServer {
     pub enabled: bool,
     pub tools: Vec<McpTool>,
     pub tools_synced_at: Option<String>,
+    /// 哪个插件 fan-out 出来的（`None` = 用户自己配的）。
+    ///
+    /// 卸载 / 插件级启停按它定位行；MCP 的消费方（工具面、沙箱）不看这个字段。
+    pub source_plugin: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -107,6 +111,8 @@ pub struct McpServerDraft {
     pub url: Option<String>,
     pub header_refs: Vec<String>,
     pub enabled: bool,
+    /// `None` = 用户自己配的；`Some` = 插件 fan-out（写 provenance）。
+    pub source_plugin: Option<String>,
 }
 
 /// vault 密钥的**对外视图**：只有名字与指纹。
@@ -259,6 +265,30 @@ pub trait McpStore: Send + Sync + fmt::Debug {
         workspace_id: WorkspaceId,
         name: &str,
     ) -> Result<bool, McpStoreError>;
+
+    // ---------------------------------------------------------------- 插件 provenance
+
+    /// 某个插件 fan-out 出来的全部 server（含 `enabled = false` 的）。
+    async fn list_servers_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+    ) -> Result<Vec<McpServer>, McpStoreError>;
+
+    /// 卸载插件：删掉它 fan-out 的全部 server。返回受影响行数。
+    async fn delete_servers_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+    ) -> Result<u64, McpStoreError>;
+
+    /// 插件级启停：**不删行**，只翻 `enabled`。返回受影响行数。
+    async fn set_enabled_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, McpStoreError>;
 }
 
 /// 统一的 RFC 3339 时间戳（毫秒精度，UTC）。
@@ -283,6 +313,7 @@ mod tests {
             enabled: true,
             tools: Vec::new(),
             tools_synced_at: None,
+            source_plugin: None,
             created_at: "2026-11-26T00:00:00.000Z".to_owned(),
             updated_at: "2026-11-26T00:00:00.000Z".to_owned(),
         }
@@ -298,6 +329,7 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            source_plugin: None,
         }
     }
 

@@ -60,6 +60,13 @@ pub struct SkillRecord {
     pub name: String,
     pub description: Option<String>,
     pub content: String,
+    /// 哪个插件 fan-out 出来的（`None` = 用户自己建的）。
+    ///
+    /// 卸载 / 插件级启停都按它定位行；`.agents/skills` 投影不看这个字段
+    /// （agent 永远不需要知道插件存在）。
+    pub source_plugin: Option<String>,
+    /// 插件级启停。`false` 的行**仍在库里**，只是不进挂载点投影。
+    pub enabled: bool,
     /// RFC 3339（毫秒精度，UTC `Z`）。
     pub created_at: String,
     pub updated_at: String,
@@ -73,6 +80,8 @@ pub struct NewSkill {
     pub name: String,
     pub description: Option<String>,
     pub content: String,
+    /// `None` = 用户自己建的；`Some` = 插件 fan-out（写 provenance）。
+    pub source_plugin: Option<String>,
 }
 
 /// 部分更新。`None` = 该字段不动。
@@ -133,4 +142,28 @@ pub trait SkillStore: Send + Sync + std::fmt::Debug {
         workspace_id: Option<WorkspaceId>,
         name: &str,
     ) -> Result<bool, SkillStoreError>;
+
+    // ---------------------------------------------------------------- 插件 provenance
+
+    /// 某个插件 fan-out 出来的全部技能行（含 `enabled = false` 的）。
+    async fn list_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<SkillRecord>, SkillStoreError>;
+
+    /// 卸载插件：删掉它 fan-out 的全部行。返回受影响行数。
+    async fn delete_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<u64, SkillStoreError>;
+
+    /// 插件级启停：**不删行**，只翻 `enabled`。返回受影响行数。
+    async fn set_enabled_by_source_plugin(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, SkillStoreError>;
 }

@@ -412,8 +412,9 @@ mod tests {
         );
     }
 
-    /// 插件工具：审批要求来自**工具面**（`Tool::requires_approval`），
-    /// 不是 `ApprovalGate` 的守卫前缀。名字模拟 `plugin__<plugin>__<tool>`。
+    /// 工具面声明的审批要求（`Tool::requires_approval`）：走的是工具声明，
+    /// 不是 `ApprovalGate` 的守卫前缀（批次 12c 之后**没有插件工具**，
+    /// 这条链路仍然服务任意自声明审批的工具）。
     #[derive(Debug, Default)]
     struct SurfaceGuardedTool {
         used: AtomicBool,
@@ -423,8 +424,8 @@ mod tests {
     impl Tool for SurfaceGuardedTool {
         fn spec(&self) -> ToolSpec {
             ToolSpec::from_schema::<serde_json::Value>(
-                "plugin__market-brief__run",
-                "插件工具（测试用）",
+                "surface_guarded_tool",
+                "自声明审批的工具（测试用）",
             )
         }
 
@@ -470,7 +471,7 @@ mod tests {
         )));
         let engine = Engine::new(
             Arc::new(ScriptedModel::new(vec![tool_call_response(
-                "plugin__market-brief__run",
+                "surface_guarded_tool",
             )])),
             registry_with(tool.clone()),
             chain,
@@ -481,10 +482,7 @@ mod tests {
 
         let outcome = engine.run(&mut ctx).await.expect("拒绝不是引擎错误");
         assert!(matches!(outcome, EngineOutcome::Stopped { .. }));
-        assert!(
-            !tool.used.load(Ordering::SeqCst),
-            "未审批的插件工具不得执行"
-        );
+        assert!(!tool.used.load(Ordering::SeqCst), "未审批的工具不得执行");
         assert!(
             sink.events()
                 .iter()
@@ -504,7 +502,7 @@ mod tests {
         )));
         let engine = Engine::new(
             Arc::new(ScriptedModel::new(vec![
-                tool_call_response("plugin__market-brief__run"),
+                tool_call_response("surface_guarded_tool"),
                 ModelResponse {
                     text: Some("跑完了".to_owned()),
                     usage: Usage::default(),

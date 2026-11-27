@@ -1,18 +1,20 @@
-//! 批次 12b 契约测试：插件 / 市场 / 页面插件 / 内容台 / 计费转发。
+//! 批次 12b/12c 契约测试：插件（分发包装）/ 市场 / 页面插件 / 内容台 / 计费转发。
 //!
 //! 全部**离网**：`AppState::builder(settings, None)` 落到内存存储；集成配置
 //! （console 地址 / 市场清单路径）用 `with_integrations` 注入；计费转发用一个
 //! `127.0.0.1` 的假 console，`cargo test` 不碰数据库、真实网络与用户目录。
 //!
-//! 覆盖的验收点（规格 §5）：
-//! - 非法清单 → 400 `invalid_manifest` 且给出字段；合法上传 → 201 且列表可见；
-//! - 导出内容可直接再导入（round-trip）；
-//! - `enabled=false` 的插件工具**不在** ToolSurface；启用后注册，
-//!   高危权限的工具带审批标记；
-//! - `sse-upgrades` → 501；市场缺文件 → 200 空列表；
-//! - 页面插件启停、内容台 state 幂等、ops 写入 / 乐观 revision / 未知 op / 超限；
-//! - 计费未配置 → 503，配置后转发并原样返回上游响应。
+//! 插件部分（12c）覆盖的验收点：
+//! - 上传 zip/tar.gz（multipart）→ 201；`skills/` fan-out 成 SkillStore 行、
+//!   `mcpServers` fan-out 成 McpStore 行，两处都带 `source_plugin`；
+//! - 技能出现在 `.agents/skills/<name>/SKILL.md` 投影里；`enabled=false` 后
+//!   投影里没有它、但行还在；
+//! - 卸载删掉两处 fan-out 行；致命问题 422（坏归档 / 缺 name / 多插件）；
+//! - 可容忍问题 201 + 每组件 status（非法技能名 → `invalid`）；
+//! - export 能直接再上传（round-trip）；`source_url` / `sse-upgrades` 501；
+//! - 工具面里**没有** `plugin__` 前缀（空壳已删）。
 
+use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,14 +24,17 @@ use axum::extract::State;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::response::Response;
 use axum::{Router, routing::any};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
-use roostbot_api::{AppState, plugin_tools, router};
+use roostbot_agent::tool::ToolRegistry;
+use roostbot_api::{AppState, SkillFs, router};
 use roostbot_core::{Env, Integrations, Settings};
-use roostbot_store::is_high_risk_permission;
+use roostbot_store::ComponentKind;
+use roostbot_tools::FileSystem;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use zip::write::SimpleFileOptions;
 
 const ALICE: &str = "alice-token";
 
@@ -89,7 +94,7 @@ impl Harness {
         }
     }
 
-    /// 从内存存储里读回插件（工具面测试要看启用状态的**存储事实**）。
+    /// 从内存存储里读回插件（fan-out 测试要看**存储事实**）。
     async fn stored_plugins(&self) -> Vec<roostbot_store::Plugin> {
         self.state
             .stores
@@ -97,6 +102,29 @@ impl Harness {
             .list_plugins(&self.user, 100)
             .await
             .expect("读插件列表")
+    }
+
+    async fn stored_skills(&self) -> Vec<roostbot_store::SkillRecord> {
+        self.state
+            .stores
+            .skills
+            .list(&self.user, None)
+            .await
+            .expect("读技能列表")
+    }
+
+    async fn stored_servers(&self) -> Vec<roostbot_store::McpServer> {
+        self.state
+            .stores
+            .mcp
+            .list_servers_for_user(&self.user)
+            .await
+            .expect("读 MCP server 列表")
+    }
+
+    /// `.agents/skills` 的只读投影（与回合装配同一个实现）。
+    fn skills_fs(&self) -> SkillFs {
+        SkillFs::new(self.state.stores.skills.clone(), self.user.clone(), None)
     }
 }
 
@@ -107,12 +135,24 @@ async fn call(
     body: Option<Vec<u8>>,
     token: Option<&str>,
 ) -> Response {
+    let content_type = body.is_some().then_some("application/json");
+    call_ct(app, method, uri, body, content_type, token).await
+}
+
+async fn call_ct(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Vec<u8>>,
+    content_type: Option<&str>,
+    token: Option<&str>,
+) -> Response {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(token) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
     }
     let body = body.map_or_else(Body::empty, Body::from);
     app.clone()
@@ -141,159 +181,140 @@ async fn body_json(response: Response) -> Value {
     })
 }
 
-// ------------------------------------------------------------ 清单夹具
-
-/// 一个最小合法清单（`tools` 里的名字与权限由参数决定）。
-fn manifest(name: &str, tools: &[&str], permissions: &[&str]) -> Value {
-    let tools: Vec<Value> = tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "name": tool,
-                "description": "测试工具",
-                "parameters": {"type": "object", "properties": {}}
-            })
-        })
-        .collect();
-    json!({
-        "name": name,
-        "version": "1.0.0",
-        "description": "测试插件",
-        "tools": tools,
-        "commands": [],
-        "permissions": permissions,
-    })
-}
-
 fn raw(value: &Value) -> Vec<u8> {
-    serde_json::to_vec(value).expect("序列化清单")
+    serde_json::to_vec(value).expect("序列化 JSON")
 }
 
-fn upload_body(filename: &str, content: &[u8]) -> Value {
-    json!({ "filename": filename, "content_base64": STANDARD.encode(content) })
+// ------------------------------------------------------------ 包夹具
+
+fn plugin_manifest(name: &str, version: &str) -> Vec<u8> {
+    raw(&json!({
+        "name": name,
+        "version": version,
+        "description": "测试插件",
+        "author": "Roost",
+        "license": "MIT",
+        "keywords": ["test"],
+        // 未知顶层字段必须被容忍并原样保留（export round-trip）。
+        "x-unknown": {"kept": true},
+    }))
 }
 
-async fn upload(app: &Router, value: &Value) -> Response {
-    call(
+fn skill_md(body: &str) -> Vec<u8> {
+    format!("---\ndescription: 测试技能\n---\n\n# 测试技能\n\n{body}\n").into_bytes()
+}
+
+fn mcp_json(value: &Value) -> Vec<u8> {
+    raw(value)
+}
+
+fn zip_file(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut buffer = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buffer);
+        for (path, data) in entries {
+            zip.start_file(*path, SimpleFileOptions::default())
+                .expect("写 zip 条目");
+            zip.write_all(data).expect("写 zip 内容");
+        }
+        zip.finish().expect("收口 zip");
+    }
+    buffer.into_inner()
+}
+
+fn tgz_file(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (path, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, *path, data.as_slice())
+            .expect("写 tar 条目");
+    }
+    let encoder = builder.into_inner().expect("收口 tar");
+    encoder.finish().expect("收口 gzip")
+}
+
+/// 一个最小插件包：`plugin.json` + 额外条目。
+fn plugin_zip(name: &str, version: &str, extra: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut entries: Vec<(&str, Vec<u8>)> = vec![("plugin.json", plugin_manifest(name, version))];
+    entries.extend(extra.iter().map(|(path, data)| (*path, data.clone())));
+    zip_file(&entries)
+}
+
+fn multipart(parts: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
+    const BOUNDARY: &str = "----roostbot-test-boundary";
+    let mut body = Vec::new();
+    for (name, filename, data) in parts {
+        body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+        match filename {
+            Some(filename) => body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            ),
+            None => body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+            ),
+        }
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={BOUNDARY}"), body)
+}
+
+async fn upload(app: &Router, bytes: &[u8], filename: &str) -> Response {
+    let (content_type, body) = multipart(&[("file", Some(filename), bytes)]);
+    call_ct(
         app,
         Method::POST,
         "/api/v1/plugins/upload",
-        Some(raw(&upload_body("plugin.json", &raw(value)))),
+        Some(body),
+        Some(&content_type),
         Some(ALICE),
     )
     .await
 }
 
-// ------------------------------------------------------------ 1. 清单校验
-
-#[tokio::test]
-async fn invalid_manifest_missing_field_names_it() {
-    let h = Harness::new();
-    let body = raw(&json!({"name": "market-brief", "tools": []}));
+async fn get_plugin_view(app: &Router, name: &str) -> Value {
     let response = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins",
-        Some(body),
+        app,
+        Method::GET,
+        &format!("/api/v1/plugins/{name}"),
+        None,
         Some(ALICE),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let detail = body_json(response).await;
-    assert_eq!(detail["detail"]["code"], "invalid_manifest");
-    assert_eq!(detail["detail"]["field"], "version");
+    assert_eq!(response.status(), StatusCode::OK);
+    body_json(response).await
 }
 
-#[tokio::test]
-async fn invalid_manifest_bad_name_is_rejected() {
-    let h = Harness::new();
-    for name in ["Market_Brief", "", "行情"] {
-        let response = call(
-            &h.app,
-            Method::POST,
-            "/api/v1/plugins",
-            Some(raw(&manifest(name, &["run"], &[]))),
-            Some(ALICE),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "name={name:?}");
-        let detail = body_json(response).await;
-        assert_eq!(detail["detail"]["code"], "invalid_manifest");
-        assert_eq!(detail["detail"]["field"], "name");
-    }
+fn component<'a>(view: &'a Value, kind: &str, key: &str) -> &'a Value {
+    view["components"]
+        .as_array()
+        .expect("组件数组")
+        .iter()
+        .find(|component| component["kind"] == kind && component["key"] == key)
+        .unwrap_or_else(|| panic!("组件清单里没有 {kind}:{key}：{view}"))
 }
 
-#[tokio::test]
-async fn invalid_manifest_too_many_tools_is_rejected() {
-    let h = Harness::new();
-    let names: Vec<String> = (0..=roostbot_store::MAX_PLUGIN_TOOLS)
-        .map(|index| format!("tool_{index}"))
-        .collect();
-    let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
-    let response = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins",
-        Some(raw(&manifest("many-tools", &borrowed, &[]))),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let detail = body_json(response).await;
-    assert_eq!(detail["detail"]["field"], "tools");
-}
+// ------------------------------------------------------------ 1. 上传 + fan-out
 
 #[tokio::test]
-async fn invalid_manifest_unknown_field_is_not_ignored() {
+async fn upload_zip_with_skill_creates_plugin_and_component() {
     let h = Harness::new();
-    let mut value = manifest("market-brief", &["run"], &[]);
-    value["premissions"] = json!(["exec"]);
-    let response = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins",
-        Some(raw(&value)),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let detail = body_json(response).await;
-    assert_eq!(
-        detail["detail"]["field"], "premissions",
-        "拼错的字段必须被指出，而不是静默忽略"
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[("skills/review/SKILL.md", skill_md("审查 diff"))],
     );
-}
-
-#[tokio::test]
-async fn oversized_manifest_is_400_with_manifest_field() {
-    let h = Harness::new();
-    let mut value = manifest("big", &["run"], &[]);
-    // 参数 schema 里塞 300 KiB 描述，让整份清单超过 256 KiB。
-    value["tools"][0]["parameters"] = json!({
-        "type": "object",
-        "description": "x".repeat(300 * 1024),
-    });
-    let response = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins",
-        Some(raw(&value)),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let detail = body_json(response).await;
-    assert_eq!(detail["detail"]["code"], "invalid_manifest");
-    assert_eq!(detail["detail"]["field"], "manifest");
-}
-
-// ------------------------------------------------------------ 2. 上传 / 列表
-
-#[tokio::test]
-async fn upload_creates_plugin_and_list_shows_it() {
-    let h = Harness::new();
-    let value = manifest("market-brief", &["fetch_quote"], &["fs:read"]);
-    let response = upload(&h.app, &value).await;
+    let response = upload(&h.app, &bytes, "market-brief.zip").await;
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(
         response
@@ -303,108 +324,124 @@ async fn upload_creates_plugin_and_list_shows_it() {
         Some("/api/v1/plugins/market-brief")
     );
     let created = body_json(response).await;
-    assert_eq!(created["name"], "market-brief");
-    assert_eq!(created["enabled"], true);
-    assert_eq!(
-        created["tools"][0]["tool_name"], "plugin__market-brief__fetch_quote",
-        "工具面名字必须带插件前缀"
-    );
+    assert_eq!(created["plugin"]["name"], "market-brief");
+    assert_eq!(created["plugin"]["version"], "1.0.0");
+    assert_eq!(created["plugin"]["enabled"], true);
+    assert_eq!(created["report"]["skills_created"], 1);
+    assert_eq!(created["report"]["components"][0]["kind"], "skill");
+    assert_eq!(created["report"]["components"][0]["key"], "review");
+    assert_eq!(created["report"]["components"][0]["status"], "created");
 
-    let listed =
-        body_json(call(&h.app, Method::GET, "/api/v1/plugins", None, Some(ALICE)).await).await;
-    assert_eq!(listed["plugins"].as_array().expect("数组").len(), 1);
-    assert_eq!(listed["plugins"][0]["name"], "market-brief");
-    assert_eq!(listed["next_cursor"], Value::Null);
+    let view = get_plugin_view(&h.app, "market-brief").await;
+    assert_eq!(component(&view, "skill", "review")["enabled"], true);
+    assert_eq!(component(&view, "skill", "review")["status"], "enabled");
+    // 插件不再声明工具（空壳已删）。
+    assert!(view.get("tools").is_none(), "插件视图不该再有工具清单");
 }
 
 #[tokio::test]
-async fn upload_envelope_is_validated() {
+async fn uploaded_skill_appears_in_the_agents_skills_projection() {
     let h = Harness::new();
-    // 缺 filename
-    let response = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins/upload",
-        Some(raw(&json!({"content_base64": "e30="}))),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[
+            ("skills/review/SKILL.md", skill_md("审查 diff")),
+            (
+                "skills/review/references/notes.md",
+                "# 备注\n\n- 先看测试".as_bytes().to_vec(),
+            ),
+        ],
+    );
     assert_eq!(
-        body_json(response).await["detail"]["code"],
-        "invalid_upload"
+        upload(&h.app, &bytes, "market-brief.zip").await.status(),
+        StatusCode::CREATED
     );
 
-    // 坏 base64
-    let response = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins/upload",
-        Some(raw(&json!({"filename": "a.json", "content_base64": "***"}))),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body_json(response).await["detail"]["field"],
-        "content_base64"
-    );
-}
-
-#[tokio::test]
-async fn upload_over_two_mib_is_413() {
-    let h = Harness::new();
-    let big = vec![b'a'; roostbot_store::MAX_UPLOAD_BYTES + 1];
-    let response = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins/upload",
-        Some(raw(&upload_body("big.json", &big))),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(
-        body_json(response).await["detail"]["code"],
-        "upload_too_large"
-    );
-}
-
-#[tokio::test]
-async fn plugins_require_a_bearer_token() {
-    let h = Harness::new();
-    let response = call(&h.app, Method::GET, "/api/v1/plugins", None, None).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-// ------------------------------------------------------------ 3. 导出 round-trip
-
-#[tokio::test]
-async fn export_can_be_imported_again() {
-    let h = Harness::new();
-    let value = manifest("market-brief", &["fetch_quote", "run"], &["fs:read"]);
-    assert_eq!(upload(&h.app, &value).await.status(), StatusCode::CREATED);
-
-    let response = call(
-        &h.app,
-        Method::GET,
-        "/api/v1/plugins/market-brief/export",
-        None,
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    // 投影就是 `.agents/skills/<name>/SKILL.md`（批次 8b 的实现，直接复用）。
+    let fs = h.skills_fs();
+    let read = fs
+        .read_file("review/SKILL.md", 1, None)
+        .await
+        .expect("技能在投影里");
+    assert!(read.content.contains("审查 diff"));
     assert!(
-        response
-            .headers()
-            .get(header::CONTENT_DISPOSITION)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains("market-brief-1.0.0.json")),
-        "导出必须带附件文件名"
+        read.content.contains("references/notes.md"),
+        "多文件技能按约定拼进同一条 content：{}",
+        read.content
     );
-    let exported = body_bytes(response).await;
 
-    // 卸载后把导出的字节原样再导入：必须 201，且形状一致。
+    // 存储事实：一行技能，带 provenance。
+    let skills = h.stored_skills().await;
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "review");
+    assert_eq!(skills[0].source_plugin.as_deref(), Some("market-brief"));
+    assert!(skills[0].enabled);
+}
+
+#[tokio::test]
+async fn upload_with_mcp_json_writes_a_server_row_with_provenance() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[(
+            "mcp.json",
+            mcp_json(&json!({
+                "mcpServers": {
+                    "github": {
+                        "type": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "server-github"],
+                        "env": {"GITHUB_TOKEN": "should-not-be-stored"}
+                    }
+                }
+            })),
+        )],
+    );
+    let response = upload(&h.app, &bytes, "market-brief.zip").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["report"]["servers_created"], 1);
+    assert_eq!(created["report"]["components"][0]["kind"], "mcp");
+    assert_eq!(created["report"]["components"][0]["key"], "github");
+    assert_eq!(created["report"]["components"][0]["status"], "created");
+
+    let servers = h.stored_servers().await;
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "github");
+    assert_eq!(servers[0].source_plugin.as_deref(), Some("market-brief"));
+    assert_eq!(servers[0].command.as_deref(), Some("npx"));
+    assert_eq!(servers[0].env_refs, vec!["GITHUB_TOKEN"]);
+    // 值绝不落库。
+    assert!(!format!("{servers:?}").contains("should-not-be-stored"));
+}
+
+#[tokio::test]
+async fn uninstall_removes_skill_and_mcp_rows() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[
+            ("skills/review/SKILL.md", skill_md("审查 diff")),
+            (
+                "mcp.json",
+                mcp_json(&json!({
+                    "mcpServers": {
+                        "github": {"type": "stdio", "command": "npx"}
+                    }
+                })),
+            ),
+        ],
+    );
+    assert_eq!(
+        upload(&h.app, &bytes, "market-brief.zip").await.status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(h.stored_skills().await.len(), 1);
+    assert_eq!(h.stored_servers().await.len(), 1);
+
     let deleted = call(
         &h.app,
         Method::DELETE,
@@ -415,78 +452,28 @@ async fn export_can_be_imported_again() {
     .await;
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
 
-    let reimported = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins",
-        Some(exported),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(reimported.status(), StatusCode::CREATED);
-    let view = body_json(reimported).await;
-    assert_eq!(view["name"], "market-brief");
-    assert_eq!(view["version"], "1.0.0");
-    assert_eq!(view["tools"].as_array().expect("工具数组").len(), 2);
-    assert_eq!(view["permissions"], json!(["fs:read"]));
+    assert!(h.stored_plugins().await.is_empty());
+    assert!(h.stored_skills().await.is_empty(), "技能行必须一起删");
+    assert!(
+        h.stored_servers().await.is_empty(),
+        "MCP server 行必须一起删"
+    );
+    let read = h.skills_fs().read_file("review/SKILL.md", 1, None).await;
+    assert!(read.is_err(), "卸载后投影里也不该有它");
 }
 
 #[tokio::test]
-async fn update_rejects_name_mismatch_and_replaces_version() {
+async fn disabled_plugin_hides_skills_from_the_projection_but_keeps_rows() {
     let h = Harness::new();
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[("skills/review/SKILL.md", skill_md("审查 diff"))],
+    );
     assert_eq!(
-        upload(&h.app, &manifest("market-brief", &["run"], &[]))
-            .await
-            .status(),
+        upload(&h.app, &bytes, "market-brief.zip").await.status(),
         StatusCode::CREATED
     );
-
-    // 路径名与清单名不一致 → 400 name_mismatch
-    let mismatch = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins/market-brief/update",
-        Some(raw(&manifest("other-name", &["run"], &[]))),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(mismatch).await["detail"]["code"], "name_mismatch");
-
-    // 一致 → 换版本，enabled 保留
-    let mut next = manifest("market-brief", &["run"], &["exec"]);
-    next["version"] = json!("2.0.0");
-    let updated = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/plugins/market-brief/update",
-        Some(raw(&next)),
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(updated.status(), StatusCode::OK);
-    let view = body_json(updated).await;
-    assert_eq!(view["version"], "2.0.0");
-    assert_eq!(view["enabled"], true);
-    assert_eq!(view["requires_approval"], true, "exec 是高危权限");
-}
-
-// ------------------------------------------------------------ 4. 工具面
-
-#[tokio::test]
-async fn disabled_plugin_tools_are_not_on_the_tool_surface() {
-    let h = Harness::new();
-    assert_eq!(
-        upload(&h.app, &manifest("market-brief", &["run"], &["fs:read"]))
-            .await
-            .status(),
-        StatusCode::CREATED
-    );
-
-    // 启用状态：工具在面上。
-    let enabled_surface = plugin_tools::surface(&h.stored_plugins().await);
-    assert_eq!(enabled_surface.len(), 1);
-    assert!(enabled_surface.get("plugin__market-brief__run").is_some());
 
     let patched = call(
         &h.app,
@@ -497,68 +484,406 @@ async fn disabled_plugin_tools_are_not_on_the_tool_surface() {
     )
     .await;
     assert_eq!(patched.status(), StatusCode::OK);
-    assert_eq!(body_json(patched).await["enabled"], false);
+    let view = body_json(patched).await;
+    assert_eq!(view["enabled"], false);
+    assert_eq!(component(&view, "skill", "review")["enabled"], false);
+    assert_eq!(component(&view, "skill", "review")["status"], "disabled");
 
-    // 停用状态：工具面里**没有**这个工具。
-    let plugins = h.stored_plugins().await;
-    assert_eq!(plugins.len(), 1);
-    assert!(!plugins[0].enabled);
-    let disabled_surface = plugin_tools::surface(&plugins);
+    // 行还在（用户改过的内容不能丢），只是不进投影。
+    let skills = h.stored_skills().await;
+    assert_eq!(skills.len(), 1);
+    assert!(!skills[0].enabled);
     assert!(
-        disabled_surface.is_empty(),
-        "停用的插件工具不得注册进 ToolSurface"
+        h.skills_fs()
+            .read_file("review/SKILL.md", 1, None)
+            .await
+            .is_err(),
+        "停用插件的技能不得出现在 .agents/skills"
     );
-    assert!(disabled_surface.get("plugin__market-brief__run").is_none());
+
+    // 重新启用 → 回到投影。
+    let patched = call(
+        &h.app,
+        Method::PATCH,
+        "/api/v1/plugins/market-brief/enabled",
+        Some(raw(&json!({"enabled": true}))),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    assert!(
+        h.skills_fs()
+            .read_file("review/SKILL.md", 1, None)
+            .await
+            .is_ok()
+    );
+}
+
+// ------------------------------------------------------------ 2. 致命 422
+
+#[tokio::test]
+async fn bad_zip_is_422_invalid_archive() {
+    let h = Harness::new();
+    let response = upload(&h.app, b"this is not an archive", "broken.zip").await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "invalid_archive");
+    assert!(h.stored_plugins().await.is_empty());
 }
 
 #[tokio::test]
-async fn enabled_plugin_with_high_risk_permission_requires_approval() {
+async fn missing_name_is_422_with_the_field() {
     let h = Harness::new();
-    let risky = manifest("risky", &["exec_shell"], &["exec"]);
-    assert_eq!(upload(&h.app, &risky).await.status(), StatusCode::CREATED);
-    let safe = manifest("safe", &["read_note"], &["fs:read"]);
-    assert_eq!(upload(&h.app, &safe).await.status(), StatusCode::CREATED);
+    let bytes = zip_file(&[(
+        "plugin.json",
+        raw(&json!({"version": "1.0.0", "description": "缺 name"})),
+    )]);
+    let response = upload(&h.app, &bytes, "plugin.zip").await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "invalid_plugin_manifest");
+    assert_eq!(detail["detail"]["field"], "name");
+    assert!(h.stored_plugins().await.is_empty(), "422 不该落库");
+}
 
-    let surface = plugin_tools::surface(&h.stored_plugins().await);
-    assert_eq!(surface.len(), 2);
+#[tokio::test]
+async fn two_manifests_in_one_archive_is_422_multiple_plugins() {
+    let h = Harness::new();
+    let bytes = zip_file(&[
+        ("plugin.json", plugin_manifest("one", "1.0.0")),
+        ("plugins/two/plugin.json", plugin_manifest("two", "1.0.0")),
+    ]);
+    let response = upload(&h.app, &bytes, "marketplace.zip").await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "multiple_plugins");
+    let candidates = detail["detail"]["candidates"].as_array().expect("候选列表");
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().any(|candidate| candidate == "."));
     assert!(
-        surface.requires_approval("plugin__risky__exec_shell"),
-        "高危权限的插件工具必须带审批标记"
+        candidates
+            .iter()
+            .any(|candidate| candidate == "plugins/two")
+    );
+    assert!(h.stored_plugins().await.is_empty());
+}
+
+#[tokio::test]
+async fn subdir_selects_one_plugin_out_of_a_multi_plugin_archive() {
+    let h = Harness::new();
+    let bytes = zip_file(&[
+        ("plugin.json", plugin_manifest("root-one", "1.0.0")),
+        ("plugins/two/plugin.json", plugin_manifest("two", "1.0.0")),
+        ("plugins/two/skills/review/SKILL.md", skill_md("two 的技能")),
+    ]);
+    let (content_type, body) = multipart(&[
+        ("file", Some("marketplace.zip"), bytes.as_slice()),
+        ("subdir", None, b"plugins/two"),
+    ]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["plugin"]["name"], "two");
+    assert_eq!(h.stored_skills().await.len(), 1);
+}
+
+#[tokio::test]
+async fn oversized_package_is_413() {
+    let h = Harness::new();
+    // 用伪随机字节：全 `a` 的 8 MiB 会被 deflate 压到几 KB，测不到 413。
+    let mut state = 0x1234_5678u32;
+    let big: Vec<u8> = (0..=roostbot_store::MAX_PACKAGE_BYTES)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let bytes = plugin_zip("big", "1.0.0", &[("big.bin", big)]);
+    let response = upload(&h.app, &bytes, "big.zip").await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body_json(response).await["detail"]["code"],
+        "upload_too_large"
+    );
+}
+
+#[tokio::test]
+async fn upload_requires_a_file_field() {
+    let h = Harness::new();
+    let (content_type, body) = multipart(&[("subdir", None, b"whatever")]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["detail"]["code"],
+        "invalid_upload"
+    );
+}
+
+// ------------------------------------------------------------ 3. 可容忍 201
+
+#[tokio::test]
+async fn invalid_skill_name_is_201_with_invalid_component() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[
+            // 空格在技能名里非法 → 这条组件 invalid，但整个包照常装。
+            ("skills/bad name/SKILL.md", skill_md("坏的")),
+            ("skills/good/SKILL.md", skill_md("好的")),
+        ],
+    );
+    let response = upload(&h.app, &bytes, "market-brief.zip").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    let components = created["report"]["components"].as_array().expect("组件");
+    let bad = components
+        .iter()
+        .find(|component| component["key"] == "bad name")
+        .expect("非法技能要有结果");
+    assert_eq!(bad["status"], "invalid");
+    assert!(!bad["reason"].as_str().unwrap_or_default().is_empty());
+    let good = components
+        .iter()
+        .find(|component| component["key"] == "good")
+        .expect("合法技能照常装");
+    assert_eq!(good["status"], "created");
+    assert_eq!(h.stored_skills().await.len(), 1);
+}
+
+#[tokio::test]
+async fn installing_the_same_plugin_twice_is_409() {
+    let h = Harness::new();
+    let bytes = plugin_zip("market-brief", "1.0.0", &[]);
+    assert_eq!(
+        upload(&h.app, &bytes, "market-brief.zip").await.status(),
+        StatusCode::CREATED
+    );
+    let again = upload(&h.app, &bytes, "market-brief.zip").await;
+    assert_eq!(
+        again.status(),
+        StatusCode::CONFLICT,
+        "同名插件重复安装：整个插件 409（组件级 exists 只用于跨插件撞名）"
+    );
+    let detail = body_json(again).await;
+    assert_eq!(detail["detail"]["code"], "plugin_exists");
+    assert_eq!(detail["detail"]["name"], "market-brief");
+}
+
+// ------------------------------------------------------------ 4. 更新 / 导出
+
+#[tokio::test]
+async fn update_upload_replaces_the_old_fan_out() {
+    let h = Harness::new();
+    let first = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[("skills/old/SKILL.md", skill_md("旧技能"))],
+    );
+    assert_eq!(
+        upload(&h.app, &first, "market-brief.zip").await.status(),
+        StatusCode::CREATED
+    );
+
+    let second = plugin_zip(
+        "market-brief",
+        "2.0.0",
+        &[
+            ("skills/old/SKILL.md", skill_md("旧技能 v2")),
+            ("skills/new/SKILL.md", skill_md("新技能")),
+        ],
+    );
+    let (content_type, body) = multipart(&[("file", Some("market-brief.zip"), second.as_slice())]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/market-brief/update/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["plugin"]["version"], "2.0.0");
+    assert_eq!(updated["report"]["skills_created"], 2);
+
+    let mut names: Vec<String> = h
+        .stored_skills()
+        .await
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["new", "old"], "旧 fan-out 必须先删再装");
+    let skills = h.stored_skills().await;
+    let old = skills
+        .iter()
+        .find(|skill| skill.name == "old")
+        .expect("old");
+    assert!(old.content.contains("旧技能 v2"), "内容要被新包替换");
+}
+
+#[tokio::test]
+async fn update_upload_rejects_a_different_plugin_name() {
+    let h = Harness::new();
+    assert_eq!(
+        upload(&h.app, &plugin_zip("market-brief", "1.0.0", &[]), "a.zip")
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let (content_type, body) = multipart(&[(
+        "file",
+        Some("other.zip"),
+        plugin_zip("other", "2.0.0", &[]).as_slice(),
+    )]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/market-brief/update/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["detail"]["code"], "name_mismatch");
+}
+
+#[tokio::test]
+async fn export_can_be_uploaded_again() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[
+            ("skills/review/SKILL.md", skill_md("审查 diff")),
+            (
+                "README.md",
+                "# Market Brief\n\n每日简报。".as_bytes().to_vec(),
+            ),
+        ],
+    );
+    assert_eq!(
+        upload(&h.app, &bytes, "market-brief.zip").await.status(),
+        StatusCode::CREATED
+    );
+
+    let response = call(
+        &h.app,
+        Method::GET,
+        "/api/v1/plugins/market-brief/export",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/zip")
     );
     assert!(
-        !surface.requires_approval("plugin__safe__read_note"),
-        "只声明低危权限的工具不进审批"
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("market-brief-1.0.0.zip")),
+        "导出必须带附件文件名"
     );
-    assert!(is_high_risk_permission("exec"));
+    let exported = body_bytes(response).await;
 
-    // 响应里也要暴露这个标记（前端据此展示"需要审批"）。
-    let view = body_json(
+    // 卸载后把导出的 zip 原样再导入：201，技能还在，未知字段也保住了。
+    assert_eq!(
         call(
             &h.app,
-            Method::GET,
-            "/api/v1/plugins/risky",
+            Method::DELETE,
+            "/api/v1/plugins/market-brief",
             None,
             Some(ALICE),
         )
-        .await,
-    )
-    .await;
-    assert_eq!(view["requires_approval"], true);
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let reimported = upload(&h.app, &exported, "round-trip.zip").await;
+    assert_eq!(reimported.status(), StatusCode::CREATED);
+    let view = get_plugin_view(&h.app, "market-brief").await;
+    assert_eq!(component(&view, "skill", "review")["enabled"], true);
+    assert_eq!(component(&view, "skill", "review")["status"], "enabled");
+    let skills = h.stored_skills().await;
+    assert!(skills[0].content.contains("审查 diff"));
 }
 
-// ------------------------------------------------------------ 5. sse-upgrades
+// ------------------------------------------------------------ 5. 501 / 工具面
 
 #[tokio::test]
-async fn sse_upgrades_is_501_and_never_fakes_progress() {
+async fn source_url_install_is_501() {
+    let h = Harness::new();
+    let response = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins",
+        Some(raw(
+            &json!({"source_url": "https://example.com/plugin.zip"}),
+        )),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "source_url_unsupported");
+    assert!(h.stored_plugins().await.is_empty(), "501 不假装拉取");
+}
+
+#[tokio::test]
+async fn update_route_and_sse_upgrades_are_501() {
     let h = Harness::new();
     assert_eq!(
-        upload(&h.app, &manifest("market-brief", &["run"], &[]))
+        upload(&h.app, &plugin_zip("market-brief", "1.0.0", &[]), "a.zip")
             .await
             .status(),
         StatusCode::CREATED
     );
 
-    let response = call(
+    let update = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/market-brief/update",
+        Some(raw(
+            &json!({"source_url": "https://example.com/plugin.zip"}),
+        )),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(update.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        body_json(update).await["detail"]["code"],
+        "source_url_unsupported"
+    );
+
+    let upgrade = call(
         &h.app,
         Method::POST,
         "/api/v1/plugins/market-brief/sse-upgrades",
@@ -566,9 +891,9 @@ async fn sse_upgrades_is_501_and_never_fakes_progress() {
         Some(ALICE),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(upgrade.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(
-        response
+        upgrade
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
@@ -576,8 +901,10 @@ async fn sse_upgrades_is_501_and_never_fakes_progress() {
         "application/json",
         "未实现时不能改回 SSE（否则前端会等流）"
     );
-    let detail = body_json(response).await;
-    assert_eq!(detail["detail"]["code"], "upgrade_stream_unsupported");
+    assert_eq!(
+        body_json(upgrade).await["detail"]["code"],
+        "upgrade_stream_unsupported"
+    );
 
     // 不存在的插件先 404（比 501 更准确）。
     let missing = call(
@@ -589,6 +916,102 @@ async fn sse_upgrades_is_501_and_never_fakes_progress() {
     )
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn plugins_no_longer_contribute_tools_to_the_surface() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[
+            ("skills/review/SKILL.md", skill_md("审查 diff")),
+            (
+                "mcp.json",
+                mcp_json(&json!({
+                    "mcpServers": {"github": {"type": "stdio", "command": "npx"}}
+                })),
+            ),
+        ],
+    );
+    assert_eq!(
+        upload(&h.app, &bytes, "market-brief.zip").await.status(),
+        StatusCode::CREATED
+    );
+
+    // 插件只 fan-out 技能 / MCP，不再往工具面注入 `plugin__` 工具。
+    let view = get_plugin_view(&h.app, "market-brief").await;
+    assert!(view.get("tools").is_none());
+    let kinds: Vec<&str> = view["components"]
+        .as_array()
+        .expect("组件")
+        .iter()
+        .map(|component| component["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert!(kinds.iter().all(|kind| matches!(*kind, "skill" | "mcp")));
+
+    // 真正的工具面（文件工具三件套 + 本回合可注册的工具）里没有插件命名空间。
+    let fs: Arc<dyn FileSystem> = Arc::new(h.skills_fs());
+    let registry = ToolRegistry::new();
+    for tool in roostbot_tools::fs_tools(fs) {
+        registry.register(tool);
+    }
+    let surface = registry.surface();
+    assert!(
+        surface
+            .specs()
+            .iter()
+            .all(|spec| !spec.name.starts_with("plugin__")),
+        "工具面里不该再出现 plugin__ 前缀：{:?}",
+        surface
+            .specs()
+            .iter()
+            .map(|spec| &spec.name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn plugins_require_a_bearer_token() {
+    let h = Harness::new();
+    for (method, uri, body) in [
+        (Method::GET, "/api/v1/plugins", None),
+        (
+            Method::POST,
+            "/api/v1/plugins",
+            Some(raw(&json!({"source_url": "x"}))),
+        ),
+        (Method::DELETE, "/api/v1/plugins/market-brief", None),
+    ] {
+        let response = call(&h.app, method, uri, body, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn tgz_upload_works_too() {
+    let h = Harness::new();
+    let bytes = tgz_file(&[
+        ("plugin.json", plugin_manifest("market-brief", "1.0.0")),
+        ("skills/review/SKILL.md", skill_md("tar 里的技能")),
+    ]);
+    let response = upload(&h.app, &bytes, "market-brief.tar.gz").await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{:?}",
+        body_json(response).await
+    );
+    let skills = h.stored_skills().await;
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].source_plugin.as_deref(), Some("market-brief"));
+}
+
+/// 组件种类枚举是公开契约的一部分（报告里只用 `skill` / `mcp`）。
+#[test]
+fn component_kinds_are_skill_and_mcp_only() {
+    assert_eq!(ComponentKind::Skill.as_str(), "skill");
+    assert_eq!(ComponentKind::Mcp.as_str(), "mcp");
 }
 
 // ------------------------------------------------------------ 6. 市场

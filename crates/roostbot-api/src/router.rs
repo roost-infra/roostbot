@@ -7,7 +7,7 @@
 //! 两条工程化例外：
 //! - **SSE 不设总超时**：长回合可能流几个小时，1 小时超时会把连接掐成误导性的 504；
 //! - **请求体上限按路径区分**：JSON 2 MiB，工作区文件上传 64 MiB，
-//!   插件上传 4 MiB（base64 膨胀，见 [`body_limit_for`]）。
+//!   插件上传 12 MiB（8 MiB 的 zip/tar.gz + multipart 开销，见 [`body_limit_for`]）。
 //!
 //! 注意 **不做 gzip 包装**：SSE 压缩会破坏增量输出，Python 版也是选择性压缩。
 
@@ -37,11 +37,11 @@ pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// 文件上传的请求体上限：64 MiB。
 pub const UPLOAD_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// 插件上传的请求体上限：4 MiB。
+/// 插件上传的请求体上限：12 MiB。
 ///
-/// 插件文件本身 ≤ 2 MiB（base64 解码后），但 v1 的传输是 **JSON + base64**
-/// （膨胀 4/3 ≈ 2.7 MiB），按 2 MiB 卡会把合法上限挡在门口。
-pub const PLUGIN_UPLOAD_BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// 包本身 ≤ 8 MiB（`MAX_PACKAGE_BYTES`），但传输是 **multipart**：boundary、
+/// 头部、`subdir` 字段都要占几 KiB，按 8 MiB 卡会把恰好 8 MiB 的合法包挡在门口。
+pub const PLUGIN_UPLOAD_BODY_LIMIT: usize = 12 * 1024 * 1024;
 
 /// 路径是否排除在 [`TimeoutLayer`] 之外。
 ///

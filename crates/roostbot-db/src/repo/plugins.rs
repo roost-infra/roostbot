@@ -1,4 +1,4 @@
-//! 插件 / 页面插件 / 内容台仓储（批次 12b）。
+//! 插件 / 页面插件 / 内容台仓储（批次 12b，12c 扩安装事实）。
 //!
 //! 并发原语（ADR 0003）：
 //! - 插件名唯一性：`unique (user_id, name)` 是权威，`create` 用
@@ -19,7 +19,8 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 
 fn plugin_columns() -> String {
     format!(
-        "id, user_id, workspace_id, name, version, description, manifest, enabled, \
+        "id, user_id, workspace_id, name, version, description, manifest, mcp_document, readme, \
+         components, source_ref, enabled, \
          to_char(installed_at at time zone 'UTC', {RFC3339_SQL}) as installed_at, \
          to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
     )
@@ -50,8 +51,16 @@ pub struct PluginRow {
     pub name: String,
     pub version: String,
     pub description: Option<String>,
-    /// 清单本体（已是校验过的 JSON；读回时由 store 再 parse 一次）。
+    /// `plugin.json` 原文（已是校验过的 JSON；读回时由 store 再 parse 一次）。
     pub manifest: Value,
+    /// `mcp.json` 原文（NULL = 包里没有这个文件）。
+    pub mcp_document: Option<Value>,
+    /// README 原文（capped）。
+    pub readme: Option<String>,
+    /// 安装报告里的每组件结果。
+    pub components: Value,
+    /// 上传文件名。
+    pub source_ref: Option<String>,
     pub enabled: bool,
     pub installed_at: String,
     pub updated_at: String,
@@ -67,10 +76,15 @@ pub struct NewPluginRow {
     pub version: String,
     pub description: Option<String>,
     pub manifest: Value,
+    pub mcp_document: Option<Value>,
+    pub readme: Option<String>,
+    pub components: Value,
+    pub source_ref: Option<String>,
     pub enabled: bool,
 }
 
-/// 更新插件：只换清单（名字是主键的一部分，不可改），保留 `enabled` 与安装时间。
+/// 更新插件：换安装事实（名字是主键的一部分，不可改），
+/// 保留 `enabled` / `installed_at` / components（components 由 fan-out 后写）。
 #[derive(Debug, Clone)]
 pub struct PluginUpdateRow {
     pub user_id: String,
@@ -78,6 +92,9 @@ pub struct PluginUpdateRow {
     pub version: String,
     pub description: Option<String>,
     pub manifest: Value,
+    pub mcp_document: Option<Value>,
+    pub readme: Option<String>,
+    pub source_ref: Option<String>,
 }
 
 /// `page_plugins` 行。
@@ -106,8 +123,9 @@ impl PluginRepo {
     pub async fn create(pool: &PgPool, row: &NewPluginRow) -> Result<bool, sqlx::Error> {
         let inserted = sqlx::query(
             "insert into plugins \
-             (id, user_id, workspace_id, name, version, description, manifest, enabled) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8) \
+             (id, user_id, workspace_id, name, version, description, manifest, mcp_document, \
+              readme, components, source_ref, enabled) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              on conflict (user_id, name) do nothing",
         )
         .bind(row.id)
@@ -117,6 +135,10 @@ impl PluginRepo {
         .bind(&row.version)
         .bind(&row.description)
         .bind(&row.manifest)
+        .bind(&row.mcp_document)
+        .bind(&row.readme)
+        .bind(&row.components)
+        .bind(&row.source_ref)
         .bind(row.enabled)
         .execute(pool)
         .await?
@@ -163,13 +185,14 @@ impl PluginRepo {
         .await
     }
 
-    /// 换清单（版本 / 描述 / 正文）。不存在返回 `None`（API 翻成 404）。
+    /// 换安装事实。不存在返回 `None`（API 翻成 404）。
     pub async fn update(
         pool: &PgPool,
         row: &PluginUpdateRow,
     ) -> Result<Option<PluginRow>, sqlx::Error> {
         sqlx::query_as::<_, PluginRow>(&format!(
-            "update plugins set version = $3, description = $4, manifest = $5, updated_at = now() \
+            "update plugins set version = $3, description = $4, manifest = $5, \
+             mcp_document = $6, readme = $7, source_ref = $8, updated_at = now() \
              where user_id = $1 and name = $2 returning {}",
             plugin_columns()
         ))
@@ -178,6 +201,28 @@ impl PluginRepo {
         .bind(&row.version)
         .bind(&row.description)
         .bind(&row.manifest)
+        .bind(&row.mcp_document)
+        .bind(&row.readme)
+        .bind(&row.source_ref)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 写组件安装报告（fan-out 完成后）。
+    pub async fn set_components(
+        pool: &PgPool,
+        user_id: &str,
+        name: &str,
+        components: &Value,
+    ) -> Result<Option<PluginRow>, sqlx::Error> {
+        sqlx::query_as::<_, PluginRow>(&format!(
+            "update plugins set components = $3, updated_at = now() \
+             where user_id = $1 and name = $2 returning {}",
+            plugin_columns()
+        ))
+        .bind(user_id)
+        .bind(name)
+        .bind(components)
         .fetch_optional(pool)
         .await
     }
@@ -258,17 +303,13 @@ impl PagePluginRepo {
 pub struct ContentDeskRepo;
 
 impl ContentDeskRepo {
-    /// 读状态；没有行时**建一行默认值**（单行 upsert，语义幂等）。
-    ///
-    /// 冲突分支把 `user_id` 赋给自己：只为拿到 `returning` 的整行，
-    /// **不动 `updated_at`**，所以重复读取不会让状态"看起来刚变过"。
     pub async fn read_or_create(
         pool: &PgPool,
         user_id: &str,
     ) -> Result<ContentDeskRow, sqlx::Error> {
         sqlx::query_as::<_, ContentDeskRow>(&format!(
             "insert into content_desk_state (user_id) values ($1) \
-             on conflict (user_id) do update set user_id = content_desk_state.user_id \
+             on conflict (user_id) do update set user_id = excluded.user_id \
              returning {}",
             content_desk_columns()
         ))
@@ -277,7 +318,6 @@ impl ContentDeskRepo {
         .await
     }
 
-    /// 覆盖写入 payload（`updated_at` 由数据库推进）。
     pub async fn put(
         pool: &PgPool,
         user_id: &str,
@@ -285,7 +325,7 @@ impl ContentDeskRepo {
     ) -> Result<ContentDeskRow, sqlx::Error> {
         sqlx::query_as::<_, ContentDeskRow>(&format!(
             "insert into content_desk_state (user_id, payload) values ($1, $2) \
-             on conflict (user_id) do update set payload = excluded.payload, updated_at = now() \
+             on conflict (user_id) do update set payload = $2, updated_at = now() \
              returning {}",
             content_desk_columns()
         ))

@@ -61,6 +61,9 @@ impl SkillFs {
                 records.push(record);
             }
         }
+        // 插件级启停（批次 12c）：停用的行仍在库里，但不进挂载点投影。
+        // agent 只看见"有哪些技能"，永远不需要知道"插件"这个概念。
+        records.retain(|record| record.enabled);
         records.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
         Ok(records)
     }
@@ -74,12 +77,17 @@ impl SkillFs {
                 .await
                 .map_err(store_error)?
         {
-            return Ok(Some(record));
+            // 停用的技能按"不存在"处理；工作区级停用后允许落到用户级同名技能。
+            if record.enabled {
+                return Ok(Some(record));
+            }
         }
-        self.store
+        Ok(self
+            .store
             .get(&self.user_id, None, name)
             .await
-            .map_err(store_error)
+            .map_err(store_error)?
+            .filter(|record| record.enabled))
     }
 }
 

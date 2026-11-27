@@ -431,6 +431,8 @@ async fn create_in_scope(
             name,
             description,
             content: body.content,
+            // 手动创建的技能没有插件 provenance。
+            source_plugin: None,
         })
         .await
         .map_err(map_skill_error)?;

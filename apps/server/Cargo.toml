@@ -29,12 +29,16 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-# 插件上传契约测试要构造 `{filename, content_base64}` 信封。
+# 插件上传契约测试要现场打 zip / 读 export 回来的 zip。
 base64 = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
 tower = { workspace = true }
 http-body-util = { workspace = true }
 serde_json = { workspace = true }
 roostbot-agent = { workspace = true }
+roostbot-tools = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-store = { workspace = true }
 # 批次 10 的沙箱接口契约测试：假 provider / 假执行器直接实现 provider 层的 trait。

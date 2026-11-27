@@ -280,6 +280,8 @@ impl ServerBody {
             url,
             header_refs: self.header_refs,
             enabled: self.enabled,
+            // 路由只写用户自己配的 server；插件 fan-out 的 provenance 只在安装路径写。
+            source_plugin: None,
         })
     }
 }

@@ -68,10 +68,11 @@ pub use mcp::{
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
 pub use plugin::{
-    ContentDeskState, HIGH_RISK_PERMISSIONS, MAX_MANIFEST_BYTES, MAX_PLUGIN_TOOLS,
-    MAX_PLUGINS_PER_USER, MAX_UPLOAD_BYTES, ManifestError, MemoryPluginStore, NewPlugin,
-    PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore, Plugin, PluginManifest,
-    PluginStore, PluginStoreError, PluginTool, is_high_risk_permission, is_valid_plugin_name,
+    ComponentKind, ContentDeskState, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES,
+    MAX_PLUGINS_PER_USER, MAX_README_BYTES, MAX_UNPACKED_BYTES, ManifestError, MemoryPluginStore,
+    NewPlugin, PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore, Plugin,
+    PluginComponent, PluginManifest, PluginStore, PluginStoreError, is_valid_plugin_name,
+    is_valid_version,
 };
 pub use share_link::{
     MemoryShareLinkStore, NewShareLink, PgShareLinkStore, SHARE_PERMISSION_READ, ShareLink,
