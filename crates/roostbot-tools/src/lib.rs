@@ -31,7 +31,7 @@ pub use exec::{
 pub use fs::{
     AGENTS_ROOT, CompositeFs, DirEntry, EntryKind, FileSystem, FsLimits, ListDir, ListDirResult,
     LocalFs, Mount, ReadFile, ReadFileResult, RemoveOutcome, SKILLS_PREFIX, USER_MEMORY_PREFIX,
-    Usage, WORKSPACE_MEMORY_PREFIX, WriteFile, fs_tools,
+    Usage, WORKSPACE_MEMORY_PREFIX, WriteFile, fs_tools, is_within_workspace,
 };
 pub use plan::{PlanState, UpdatePlan};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};

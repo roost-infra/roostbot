@@ -13,7 +13,7 @@ pub mod history;
 
 use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus};
 use roostbot_core::TurnId;
-use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, TurnStatus};
+use roostbot_protocol::item::{ActionKind, Item, ItemId, ItemKind, ItemStatus, TurnStatus};
 use roostbot_protocol::notification::{Frame, Notification};
 
 /// 流式正文 item 的线上类型名（`item_delta.kind`）。
@@ -46,17 +46,27 @@ pub struct WireMapper {
     open_text: Option<OpenText>,
     /// 计划 item 的 id：同一回合内反复更新同一个 item。
     plan_item: Option<ItemId>,
-    /// 尚未作答的审批 item：id → (reason, action, payload)。
+    /// 尚未作答的审批 item：id → 原件。
     ///
-    /// `ApprovalResolved` 只带 decision，`item_updated` 要交完整快照
+    /// `ApprovalResolved` 只带 decision/message，`item_updated` 要交完整快照
     /// （落库时整条 payload 会被替换），所以得在这里记住原件。
-    /// `action`（工具名）也在原件里：作答帧必须与请求帧给同一个工具名，
-    /// 否则前端会在作答时把卡片判成另一种。
-    open_approvals: std::collections::BTreeMap<ItemId, (String, String, serde_json::Value)>,
+    /// `action`（工具名）与 `tool_call_id` 也在原件里：作答帧必须与请求帧给同一份，
+    /// 否则前端会在作答时把卡片判成另一种、或丢掉与真实调用配对的 id。
+    open_approvals: std::collections::BTreeMap<ItemId, OpenApproval>,
     /// 回合边界是否取到了 queued prompt（进 `turn_completed.next_turn_queued`）。
     ///
     /// 由 `InboxSpliced { disposition: Claimed }` 置位；`TurnCompleted` 读取。
     next_turn_queued: bool,
+}
+
+/// 一条尚未作答的审批 item 的原件。
+#[derive(Debug, Clone)]
+struct OpenApproval {
+    reason: String,
+    action: String,
+    kind: ActionKind,
+    tool_call_id: Option<String>,
+    payload: serde_json::Value,
 }
 
 impl WireMapper {
@@ -202,7 +212,9 @@ impl WireMapper {
             }
             AgentEvent::ApprovalRequested {
                 approval_id,
+                kind,
                 action,
+                tool_call_id,
                 payload,
             } => {
                 out.extend(self.close_text());
@@ -211,17 +223,28 @@ impl WireMapper {
                 // `ApprovalResolved` 也能直接命中同一个 item，不需要额外映射。
                 let id = ItemId::from_uuid(approval_id.as_uuid());
                 let reason = format!("需要确认 {action}");
-                self.open_approvals
-                    .insert(id, (reason.clone(), action.clone(), payload.clone()));
+                self.open_approvals.insert(
+                    id,
+                    OpenApproval {
+                        reason: reason.clone(),
+                        action: action.clone(),
+                        kind: *kind,
+                        tool_call_id: tool_call_id.clone(),
+                        payload: payload.clone(),
+                    },
+                );
                 out.push(self.frame(Notification::ItemStarted {
                     item: self.item(
                         id,
                         ItemStatus::Started,
                         ItemKind::ApprovalRequest {
+                            kind: *kind,
                             reason,
                             action: action.clone(),
                             payload: payload.clone(),
                             decision: None,
+                            message: None,
+                            tool_call_id: tool_call_id.clone(),
                         },
                     ),
                 }));
@@ -229,52 +252,70 @@ impl WireMapper {
             AgentEvent::ApprovalResolved {
                 approval_id,
                 decision,
+                message,
             } => {
                 let id = ItemId::from_uuid(approval_id.as_uuid());
-                let (reason, action, payload) = self
+                let original = self
                     .open_approvals
                     .remove(&id)
-                    .unwrap_or_else(|| (String::new(), String::new(), serde_json::Value::Null));
+                    .unwrap_or_else(|| OpenApproval {
+                        reason: String::new(),
+                        action: String::new(),
+                        kind: ActionKind::ToolApproval,
+                        tool_call_id: None,
+                        payload: serde_json::Value::Null,
+                    });
                 // 同一个 item id 的 `item_updated`，不新建 item（契约 §7）。
                 out.push(self.frame(Notification::ItemUpdated {
                     item: self.item(
                         id,
                         ItemStatus::Completed,
                         ItemKind::ApprovalRequest {
-                            reason,
-                            action,
-                            payload,
+                            kind: original.kind,
+                            reason: original.reason,
+                            action: original.action,
+                            payload: original.payload,
                             decision: Some(decision.clone()),
+                            message: message.clone(),
+                            tool_call_id: original.tool_call_id,
                         },
                     ),
                 }));
             }
             AgentEvent::Interrupted { reason, payload } => {
-                // 工具审批中断（`kind = "tool_approval"`）**不**再落一条 item：
+                // 审批中断（payload 里带 `action_requests`）**不**再落一条 item：
                 // 前面每个 `ApprovalRequested` 已经是 id = approval_id 的
                 // `approval_request` item（前端按它投影成 interrupt 卡片，
                 // `interrupt_id` 就是作答用的 approval id）。再落一条
                 // `action: ""` 的重复卡片没人能答，只会遮住真正的卡片。
-                if payload.get("kind").and_then(serde_json::Value::as_str) == Some("tool_approval")
-                {
+                if payload.get("action_requests").is_some() {
                     out.extend(self.close_text());
                     return out;
                 }
                 out.extend(self.close_text());
                 let id = ItemId::now();
-                out.push(self.frame(Notification::ItemStarted {
-                    item: self.item(
-                        id,
-                        ItemStatus::Started,
-                        ItemKind::ApprovalRequest {
-                            reason: reason.clone(),
-                            // 打断不是工具审批：没有工具名，显式空串。
-                            action: String::new(),
-                            payload: payload.clone(),
-                            decision: None,
-                        },
-                    ),
-                }));
+                out.push(
+                    self.frame(Notification::ItemStarted {
+                        item: self.item(
+                            id,
+                            ItemStatus::Started,
+                            ItemKind::ApprovalRequest {
+                                kind: payload
+                                    .get("kind")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(ActionKind::parse)
+                                    .unwrap_or(ActionKind::ToolApproval),
+                                reason: reason.clone(),
+                                // 打断不是工具审批：没有工具名，显式空串。
+                                action: String::new(),
+                                payload: payload.clone(),
+                                decision: None,
+                                message: None,
+                                tool_call_id: None,
+                            },
+                        ),
+                    }),
+                );
             }
             AgentEvent::RequestSeriesStarted {
                 series_id,
@@ -597,7 +638,9 @@ mod tests {
             2,
             AgentEvent::ApprovalRequested {
                 approval_id,
+                kind: ActionKind::ToolApproval,
                 action: "write_file".into(),
+                tool_call_id: Some("call_00_real".into()),
                 payload: serde_json::json!({"path": "a.txt"}),
             },
         )));
@@ -636,7 +679,9 @@ mod tests {
             2,
             AgentEvent::ApprovalRequested {
                 approval_id,
+                kind: ActionKind::ToolApproval,
                 action: "write_file".into(),
+                tool_call_id: Some("call_00_real".into()),
                 payload: serde_json::json!({"path": "a.txt"}),
             },
         )));
@@ -645,6 +690,7 @@ mod tests {
             AgentEvent::ApprovalResolved {
                 approval_id,
                 decision: "approve".into(),
+                message: None,
             },
         )));
 
@@ -676,9 +722,87 @@ mod tests {
             ItemKind::ApprovalRequest {
                 decision: Some(ref decision),
                 ref reason,
+                tool_call_id: Some(ref tool_call_id),
                 ..
-            } if decision == "approve" && reason == "需要确认 write_file"
+            } if decision == "approve"
+                && reason == "需要确认 write_file"
+                && tool_call_id == "call_00_real"
         ));
+    }
+
+    /// P1：审批 item 带走 `kind` / `tool_call_id` / 拒绝理由 `message`。
+    ///
+    /// 这三条是前端卡片与续跑配对的依据：`kind` 选卡片分支，`tool_call_id`
+    /// 是模型那次调用的真实 id，`message` 是用户拒绝时填的理由。
+    #[test]
+    fn approval_item_carries_kind_tool_call_id_and_deny_message() {
+        let mut m = mapper();
+        let approval_id = roostbot_agent::approval::ApprovalId::now();
+        let mut frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ApprovalRequested {
+                approval_id,
+                kind: ActionKind::WorkspaceCreate,
+                action: "manage_workspaces".to_owned(),
+                tool_call_id: Some("call_00_ws".to_owned()),
+                payload: serde_json::json!({"name": "research"}),
+            },
+        ));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::ApprovalResolved {
+                approval_id,
+                decision: "deny".to_owned(),
+                message: Some("先别建".to_owned()),
+            },
+        )));
+
+        let started = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::ItemStarted { item } => Some(item),
+                _ => None,
+            })
+            .expect("有 item_started");
+        let updated = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::ItemUpdated { item } => Some(item),
+                _ => None,
+            })
+            .expect("有 item_updated");
+
+        let ItemKind::ApprovalRequest {
+            kind,
+            action,
+            tool_call_id,
+            decision,
+            message,
+            ..
+        } = &updated.kind
+        else {
+            panic!("期望 approval_request，得到 {:?}", updated.kind);
+        };
+        assert_eq!(*kind, ActionKind::WorkspaceCreate);
+        assert_eq!(action, "manage_workspaces");
+        assert_eq!(tool_call_id.as_deref(), Some("call_00_ws"));
+        assert_eq!(decision.as_deref(), Some("deny"));
+        assert_eq!(message.as_deref(), Some("先别建"));
+
+        // 请求帧与作答帧必须给同一个 kind / tool_call_id（前端按 id upsert）。
+        assert!(matches!(
+            &started.kind,
+            ItemKind::ApprovalRequest {
+                kind: ActionKind::WorkspaceCreate,
+                tool_call_id: Some(id),
+                message: None,
+                ..
+            } if id == "call_00_ws"
+        ));
+        let json = serde_json::to_value(updated).unwrap();
+        assert_eq!(json["kind"], "workspace_create");
+        assert_eq!(json["tool_call_id"], "call_00_ws");
+        assert_eq!(json["message"], "先别建");
     }
 
     #[test]
@@ -808,7 +932,7 @@ mod compaction_tests {
     use roostbot_agent::compression::CompactionStrategy;
     use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentStatus};
     use roostbot_agent::model::Usage;
-    use roostbot_protocol::item::{ItemId, ItemKind};
+    use roostbot_protocol::item::{ActionKind, ItemId, ItemKind};
     use roostbot_protocol::notification::Notification;
 
     use crate::tests::mapper;
@@ -987,7 +1111,9 @@ mod compaction_tests {
             1,
             AgentEvent::ApprovalRequested {
                 approval_id,
+                kind: ActionKind::ToolApproval,
                 action: "write_file".to_owned(),
+                tool_call_id: Some("call_00_real".to_owned()),
                 payload: serde_json::json!({"path": "a.txt"}),
             },
         ));
@@ -996,6 +1122,7 @@ mod compaction_tests {
             AgentEvent::ApprovalResolved {
                 approval_id,
                 decision: "approve".to_owned(),
+                message: None,
             },
         )));
 

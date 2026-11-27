@@ -47,6 +47,13 @@ pub struct TurnCtx<'a> {
     /// （见 `roostbot-tools/src/fs/composite.rs`）。引擎本身不做路径判断——
     /// 隔离在**装配期**成形，工具层只看见被裁过的树。
     pub memory_scopes: Vec<String>,
+    /// 本回合的**用户**（线程所有者）。审批中间件用它读用户级永久允许。
+    ///
+    /// 为什么在 `TurnCtx` 而不是 scope：scope 是"事件属于谁"（线程/回合），
+    /// 用户是**权限主体**；两者生命周期不同（一条线程可以换发送者，房间回合尤其
+    /// 如此），审批门只认线程所有者。`None` = 没有用户上下文（legacy/测试），
+    /// 此时不读偏好（等价于"每次问"）。
+    pub user_id: Option<String>,
     /// 本步模型响应里的**全部**工具调用（引擎在派发前写入，下一步被覆盖）。
     ///
     /// 审批中间件用它把"同一次 assistant 响应里需要审批的多个调用"收进
@@ -72,6 +79,7 @@ impl<'a> TurnCtx<'a> {
             step: 0,
             messages,
             memory_scopes: Vec::new(),
+            user_id: None,
             step_tool_calls: Vec::new(),
             sink,
             seq: 0,
@@ -94,6 +102,13 @@ impl<'a> TurnCtx<'a> {
     #[must_use]
     pub fn with_memory_scopes(mut self, memory_scopes: Vec<String>) -> Self {
         self.memory_scopes = memory_scopes;
+        self
+    }
+
+    /// 带上本回合的权限主体（线程所有者）；审批门据此读用户级永久允许。
+    #[must_use]
+    pub fn with_user_id(mut self, user_id: Option<String>) -> Self {
+        self.user_id = user_id;
         self
     }
 

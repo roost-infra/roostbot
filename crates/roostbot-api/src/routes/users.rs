@@ -317,6 +317,11 @@ pub async fn get_preferences(
 }
 
 /// `PUT /api/v1/users/me/preferences` —— **整对象替换**，返回落库后的对象。
+///
+/// 两个**严格布尔**键（P2 用户级永久允许）在这里校验：
+/// `auto_approve_delegate` / `auto_approve_workspace_create`。值不是 JSON bool
+/// 时回 400，不猜用户意图（字符串 `"yes"`、数字 `1` 都不当 true）。
+/// 其它键原样透传（偏好是开放对象，未知键不属于本层）。
 pub async fn put_preferences(
     State(state): State<AppState>,
     principal: Principal,
@@ -326,6 +331,24 @@ pub async fn put_preferences(
         return Err(ApiError::BadRequest(
             "preferences 必须是 JSON 对象".to_owned(),
         ));
+    }
+    for key in [
+        crate::approval_broker::auto_approve_preference_key(roostbot_core::ActionKind::Delegate)
+            .expect("delegate 有偏好键"),
+        crate::approval_broker::auto_approve_preference_key(
+            roostbot_core::ActionKind::WorkspaceCreate,
+        )
+        .expect("workspace_create 有偏好键"),
+    ] {
+        if let Some(value) = payload.get(key)
+            && !value.is_boolean()
+        {
+            return Err(ApiError::bad_request_with(serde_json::json!({
+                "code": "invalid_preference",
+                "key": key,
+                "expected": "boolean",
+            })));
+        }
     }
     state.stores.user.get_or_create(&principal.user_id).await?;
     state
@@ -479,4 +502,96 @@ pub async fn put_trading_permission(
         .put_trading_permission(&principal.user_id, level)
         .await?;
     Ok(Json(trading_permission_json(&permission)))
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use roostbot_core::{Env, Settings};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::auth::Principal;
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-prefs-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    /// P2：两个永久允许键必须是**严格布尔**；字符串 "yes" → 400，不猜。
+    #[tokio::test]
+    async fn preference_values_must_be_booleans() {
+        let state = AppState::builder(settings(), None).build();
+        let principal = Principal {
+            user_id: "user-alice".to_owned(),
+        };
+
+        let err = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"auto_approve_delegate": "yes"})),
+        )
+        .await
+        .expect_err("非 bool 必须 400");
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.detail_json()["code"], "invalid_preference");
+        assert_eq!(err.detail_json()["key"], "auto_approve_delegate");
+
+        // 数字 1 也不算 true。
+        let err = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"auto_approve_workspace_create": 1})),
+        )
+        .await
+        .expect_err("数字不是 bool");
+        assert_eq!(err.detail_json()["code"], "invalid_preference");
+
+        // 合法：bool true / false 都接受，落库后原样返回。
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({
+                "auto_approve_delegate": true,
+                "auto_approve_workspace_create": false,
+                "theme": "dark",
+            })),
+        )
+        .await
+        .expect("bool 合法");
+        assert_eq!(saved["auto_approve_delegate"], true);
+        assert_eq!(saved["theme"], "dark");
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回偏好");
+        assert_eq!(stored["auto_approve_delegate"], true);
+        // 缺省 = 每次问（读取点按严格 true 判定，见 approval_broker 的测试）。
+        state
+            .stores
+            .user
+            .put_preferences(&principal.user_id, &json!({}))
+            .await
+            .expect("清空偏好");
+        let empty = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回空偏好");
+        assert!(empty.get("auto_approve_delegate").is_none());
+    }
 }

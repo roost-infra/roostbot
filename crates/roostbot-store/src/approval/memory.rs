@@ -65,14 +65,18 @@ impl ApprovalStore for MemoryApprovalStore {
             turn_id: new.turn_id,
             item_id: new.item_id,
             tool: new.tool,
+            action_kind: new.action_kind,
+            tool_call_id: new.tool_call_id,
             arguments: new.arguments,
             risk: new.risk,
             status: ApprovalStatus::Pending,
             decision: None,
+            decision_message: None,
             decided_by: None,
             decided_at: None,
             expires_at: rfc3339(new.expires_at),
             created_at: now_rfc3339(),
+            attempt_id: None,
         };
         inner.approvals.insert(approval.id, approval.clone());
         Ok(approval)
@@ -105,6 +109,7 @@ impl ApprovalStore for MemoryApprovalStore {
         id: Uuid,
         decision: ApprovalDecision,
         by: &str,
+        message: Option<&str>,
     ) -> Result<bool, ApprovalStoreError> {
         let mut inner = self.lock();
         let approval = inner
@@ -118,6 +123,7 @@ impl ApprovalStore for MemoryApprovalStore {
         }
         approval.status = decision.status();
         approval.decision = Some(decision.as_str().to_owned());
+        approval.decision_message = message.map(ToOwned::to_owned);
         approval.decided_by = Some(by.to_owned());
         approval.decided_at = Some(now_rfc3339());
         Ok(true)
@@ -165,6 +171,8 @@ mod tests {
             turn_id: TurnId::now(),
             item_id: ItemId::now(),
             tool: tool.to_owned(),
+            action_kind: roostbot_core::ActionKind::ToolApproval,
+            tool_call_id: Some("call_00_test".to_owned()),
             arguments: serde_json::json!({"path": "a.txt"}),
             risk: None,
             expires_at: Utc::now() + chrono::TimeDelta::seconds(expires_in_secs),
@@ -183,14 +191,19 @@ mod tests {
 
         assert!(
             store
-                .decide(approval.id, ApprovalDecision::Approve, "user-1")
+                .decide(
+                    approval.id,
+                    ApprovalDecision::Approve,
+                    "user-1",
+                    Some("同意但下次注意"),
+                )
                 .await
                 .unwrap(),
             "第一次作答应该赢"
         );
         assert!(
             !store
-                .decide(approval.id, ApprovalDecision::Deny, "user-1")
+                .decide(approval.id, ApprovalDecision::Deny, "user-1", None)
                 .await
                 .unwrap(),
             "已决的审批不能再改"
@@ -199,6 +212,11 @@ mod tests {
         let stored = store.get(approval.id).await.unwrap().unwrap();
         assert_eq!(stored.status, ApprovalStatus::Approved);
         assert_eq!(stored.decision.as_deref(), Some("approve"));
+        assert_eq!(
+            stored.decision_message.as_deref(),
+            Some("同意但下次注意"),
+            "作答理由落 decision_message（审计字段）"
+        );
         assert_eq!(stored.decided_by.as_deref(), Some("user-1"));
         assert!(stored.decided_at.is_some());
     }
@@ -231,7 +249,7 @@ mod tests {
         // 过期后作答必须输。
         assert!(
             !store
-                .decide(overdue.id, ApprovalDecision::Approve, "user-1")
+                .decide(overdue.id, ApprovalDecision::Approve, "user-1", None)
                 .await
                 .unwrap()
         );

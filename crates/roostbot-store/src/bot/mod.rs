@@ -75,8 +75,9 @@ pub struct Bot {
 /// 审批档位（`bots.approval`，数据库 check 保证取值）。
 ///
 /// 语义见 `roostbot-api/src/bot_resolver.rs::guarded_tools`：
-/// - `ask`：guarded 面（`ROOSTBOT_GUARDED_TOOLS` ∪ 默认三个写工具）都要批；
-/// - `edits`：只批写类（`write_file` / `run_command` / `publish_artifact`）；
+/// - `ask`：guarded 面（`ROOSTBOT_GUARDED_TOOLS` ∪ 默认集合）都要批；
+/// - `edits`：默认集合（P1 收敛为 `publish_artifact`；本地执行面再加
+///   `run_command` / `execute_code`）；
 /// - `auto` / `full`：不批（v1 两者等价；审批关掉**不等于**策略关掉，
 ///   `ExecPolicy` / `SandboxPolicy` 仍在工具内部生效）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

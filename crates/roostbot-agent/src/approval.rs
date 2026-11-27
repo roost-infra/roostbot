@@ -5,6 +5,7 @@
 
 use std::str::FromStr;
 
+use roostbot_core::ActionKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -66,14 +67,36 @@ pub enum ApprovalDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
     pub id: ApprovalId,
+    /// 动作分类（`tool_approval` / `workspace_create` / …），见
+    /// [`roostbot_core::ActionKind`] 与 `docs/design/permissions.md` §2。
+    pub kind: ActionKind,
     /// 动作的机器可读标识（例如工具名、命令首词）。
     pub action: String,
+    /// **真实**的 tool_call id（模型那次调用的 `tool_calls[*].id`）。
+    ///
+    /// 以前续跑用审批 id 冒充 call id，历史里模型的调用与审批对不上；
+    /// 现在把它落进审批行，续跑按它物化 `ToolCall`/`ToolResult`。
+    /// `None` = 非工具审批（用户打断 / 将来的结构动作），续跑回退到审批 id。
+    pub tool_call_id: Option<String>,
     /// 为什么要问（给用户看的理由）。
     pub reason: String,
     /// 动作参数，供 UI 渲染。
     pub payload: serde_json::Value,
     /// 超时后自动按 Deny 处理（秒）。
     pub timeout_secs: u64,
+}
+
+/// 用户级**永久允许**（`user_preferences.payload` 的两个严格布尔键）。
+///
+/// 判定时机是**提出调用时一次**（[`crate::builtin::ApprovalGate`]）：命中就直接
+/// `Continue`，不落审批行、不发 `ApprovalRequested`。作答后不会再读一次——
+/// 续跑回合由 `ResumeCall` 明确执行/拒绝，不存在"重跑时设置变了"的窗口。
+#[async_trait::async_trait]
+pub trait ApprovalPreferences: Send + Sync + std::fmt::Debug {
+    /// 该用户是否已永久允许这类动作。
+    ///
+    /// 读取失败 / 值不是 bool 都按 `false`（宁可多问一次，也不要默默放行）。
+    async fn auto_approved(&self, user_id: &str, kind: ActionKind) -> bool;
 }
 
 #[derive(Debug, Error)]
@@ -139,7 +162,9 @@ mod tests {
     fn request() -> ApprovalRequest {
         ApprovalRequest {
             id: ApprovalId::now(),
+            kind: ActionKind::ToolApproval,
             action: "place_order".to_owned(),
+            tool_call_id: Some("call_00_order".to_owned()),
             reason: "下单需要确认".to_owned(),
             payload: serde_json::json!({"symbol": "AAPL"}),
             timeout_secs: 300,

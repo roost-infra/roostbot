@@ -268,7 +268,7 @@ async fn approval_interrupt_is_terminal_and_records_nothing_dangling() {
     assert_eq!(reason, "tool_approval");
     assert!(!tool.used.load(Ordering::SeqCst), "审批前工具绝不能执行");
     assert_eq!(payload["kind"], "tool_approval");
-    assert_eq!(payload["call_id"], "c1");
+    assert_eq!(payload["tool_call_id"], "c1");
     assert_eq!(payload["action"], "write_file");
     assert_eq!(
         broker.opened().len(),

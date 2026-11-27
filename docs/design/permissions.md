@@ -130,18 +130,21 @@ Content-Location: /api/v1/runs/{run_id}
 
 ### 3.5 永久允许（用户级）
 
-```sql
--- 迁移 0037：users 加两列（严格布尔语义由应用层保证：NULL/false = 每次问）
-alter table users
-  add auto_approve_delegate boolean,
-  add auto_approve_workspace_create boolean;
+**不加列**：两个严格布尔键放 `user_preferences.payload`（`PUT /users/me/preferences`
+整对象替换，DTO 层校验值必须是 JSON bool，非 bool 回 400 `invalid_preference`）：
+
+```json
+{ "auto_approve_delegate": true, "auto_approve_workspace_create": false }
 ```
 
-命名对齐 dsalpha（`auto_approve_handoffs` / `auto_approve_workspace_creation`），
-我们落成列而不是 JSONB，因为只有两个、要索引与审计。
+- 缺省 / `false` / 非 bool（字符串 `"yes"`、数字 `1`）= **每次问**（不猜用户意图）；
+- 键名对齐 dsalpha（`auto_approve_handoffs` / `auto_approve_workspace_creation`）；
+- 选择 `payload` 而不是列（P2 已拍板）：只有两个键、且**先全局**（不按工作区）；
+  将来加"生效范围"或第三个动作时不必改表。
 
-**读取时机**：`ApprovalGate::needs_approval` 之前，用**用户偏好**判断
-“这类动作是否可以跳过卡片”；命中就 `Flow::Continue` 并**不**产生审批行。
+**读取时机**：`ApprovalGate` 判定**提出调用时**一次——`TurnCtx.user_id`
+（线程所有者）→ `ApprovalPreferences::auto_approved(user_id, kind)` → 命中就
+`Flow::Continue`，**不落审批行、不发 ApprovalRequested**。读取失败按"每次问"。
 
 **不读执行时**：中断后续跑会不会重跑工具？不会——我们的续跑回合由
 `ResumeCall` 明确执行一次，不存在“重跑时设置变了”的窗口。但为了与 dsalpha 的
@@ -212,14 +215,18 @@ dsalpha 把作答塞回 `POST /messages`，因为它要从 LangGraph 检查点�
 
 ## 9. 迁移与兼容
 
-1. 新增迁移 `0037_permissions.sql`（§3.2 + §3.5 的列 + 决策值域）；
+1. 新增迁移 `0037_permissions.sql`：审批行的 `action_kind` / `tool_call_id` /
+   `decision_message` / `attempt_id`、决策值域加 `cancelled`、
+   `approvals_pending_by_owner_action` 索引；**用户偏好不加列**（§3.5）；
 2. `DEFAULT_GUARDED_TOOLS` 从 ["write_file","run_command","execute_code","publish_artifact"]
-   收敛为 ["publish_artifact"]；本地执行面（`ROOSTBOT_ALLOW_LOCAL_EXEC=1`）自动把
-   `run_command`、`execute_code` 加回去（入口在 `bot_resolver::guarded_tools`）；
-3. 旧数据：已有 pending 审批的 `action_kind` 默认 `tool_approval`，tool_call_id 为空
+   收敛为 ["publish_artifact"]；本地执行面（`ROOSTBOT_ALLOW_LOCAL_EXEC=1` 生效）自动把
+   `run_command`、`execute_code` 加回去（入口在 `bot_resolver::guarded_tools`，
+   判定在 `sandbox::is_local_exec_surface`）；
+3. 旧数据：已有 pending 审批的 `action_kind` 默认 `tool_approval`，`tool_call_id` 为空
    （续跑时回退到"审批 id 作为 call_id"，与今天行为一致）；
-4. 前端：卡片读 `kind`/`message`，作答带 `message`；行为不变；
-5. `approve_always` 现在写线程规则——保留；用户偏好是新增的第二层，不冲突。
+4. 前端：卡片读 `kind`/`message`/`tool_call_id`，作答带 `message`；`action`/`payload`/
+   `decision` 的旧形状不变；
+5. `approve_always` 仍写线程规则——保留；用户偏好是新增的第二层，不冲突。
 
 ## 10. 测试矩阵
 
@@ -227,30 +234,71 @@ dsalpha 把作答塞回 `POST /messages`，因为它要从 LangGraph 检查点�
 |---|---|
 | 日常 write_file / run_command（沙箱执行面） | 不产生审批行，直接执行 |
 | 同一命令（本地执行面） | 仍弹卡（名单自动加回）|
-| `publish_artifact` | 弹卡；批准后执行并落 tool_result |
-| 用户偏好 `auto_approve_workspace_create=true` | 该类动作不弹卡 |
+| `publish_artifact` | 工作区内发布不弹；跨出工作区才弹 |
+| 用户偏好 `auto_approve_workspace_create=true` | 该类动作不弹卡；false/缺省弹 |
+| 偏好值非 bool | 400 `invalid_preference`，不猜 |
 | 偏好读取时机 | 提出调用时求值一次，作答后不二次判定 |
-| 批量 2 个危险调用 | 一个 interrupt 两条 action_request；逐个作答各自续跑 |
-| deny + message | tool_result 含理由，`decision_message` 落库 |
-| 超时后作答 | 409 `approval_decided` |
+| 批量 2 个危险调用 | 一个 interrupt 两条 action_request；`index/count` 正确 |
+| 逐个作答 | 答 A 后续跑 A，B 仍 pending |
+| deny + message | tool_result 含理由，`decision_message` 落库、item 同步 |
+| 真实 `tool_call_id` | 续跑 item 的 call_id 与模型调用一致 |
+| 超时后作答 | 409 `approval_expired` |
 | 取消 | 中断回合 `/cancel` → 200 `no_active_run` |
 | 历史不变量 | 中断→续跑后 `project()` 无悬挂 tool_call |
+| 配置解析 | `ROOSTBOT_GUARDED_ACTIONS` 覆盖 / 非法值启动失败 |
+| 旧数据兼容 | `action_kind` 缺省 = tool_approval，message/tool_call_id 为 None |
+| `approve_always` | 写线程规则，后续同工具不再弹 |
 | 权限隔离 | 别人的审批 → 403（契约）/ 线程不存在 → 404 |
 
 ## 11. 分批实施
 
 ```
-P1（本批，1–2 天）：ActionKind + 守卫名单收敛 + message/tool_call_id + 迁移 0037
-P2（半天）：用户级永久允许（两列 + 提出时求值 + 设置页字段）
+P1（已落地）：ActionKind + 守卫名单收敛 + message/tool_call_id + 迁移 0037
+P2（已落地）：用户级永久允许（payload 严格布尔 + 提出时求值 + 设置页字段）
 P3（另批）：egress_grants（出网目的地级授权，接 sandbox policy 的 network）
 P4（另批）：交易协议 / 订单审批（v1 不做，保留设计）
 ```
 
-## 12. 未决问题
+## 12. 未决问题（已拍板）
 
-1. **本地执行面的默认值**：是否要求显式 `ROOSTBOT_ALLOW_LOCAL_EXEC=1` 才放开
-   `run_command` 审批？（当前方案：是）
-2. **`publish_artifact` 的边界**：发布到工作区外算危险；工作区内写了算不算？
-   当前方案：只有跨出工作区才弹卡。
-3. 用户偏好是否需要"生效范围"（仅本工作区 / 全局）？dsalpha 是全局；
-   我们的工作区是隔离单位，可能希望按工作区。**当前方案：先全局**，需要时再加范围列。
+1. **本地执行面的默认值**：要求显式 `ROOSTBOT_ALLOW_LOCAL_EXEC=1` 才把
+   `run_command` / `execute_code` 加回审批名单。理由：本地命令没有隔离边界；
+   开关没开时 local provider 本身不可用，不会出现"能跑但不问"的窗口。
+2. **`publish_artifact` 的边界**：只有**跨出当前工作区**才弹卡。判定复用
+   `roostbot-tools` 的 `is_within_workspace`（`LocalFs::resolve` 唯一一套路径边界：
+   绝对路径/`..`/NUL/符号链接逃逸都算跨出）。
+3. **用户偏好的生效范围**：**先全局**（`user_preferences.payload`，不按工作区）；
+   需要时再加范围列 / 对象。
+
+## 13. 实现状态（P1+P2）
+
+**已落地**：
+
+- `roostbot-core::ActionKind`（protocol re-export）：`tool_approval` /
+  `workspace_create` / `workspace_delete` / `thread_delete` / `delegate`；
+  item 的 `kind` 缺省 = `tool_approval`；
+- `ApprovalRequest` item 加 `kind` / `message` / `tool_call_id`（加性、默认 None）；
+- 名单收敛：`DEFAULT_GUARDED_TOOLS = ["publish_artifact"]`，本地执行面加回
+  `run_command` / `execute_code`；`ROOSTBOT_GUARDED_ACTIONS` 严格解析
+  （非法值 = 启动失败，`apps/server` 校验）；
+- interrupt payload：`kind` / `approval_id` / `action` / `tool_call_id` /
+  `reason` / `payload` / `index` / `count` + `action_requests[*]`（含 `kind` 与
+  真实 `tool_call_id`）；
+- 作答：`POST /approvals/{id}/answer` 接受 `message`（≤500 字），deny 文案
+  `用户拒绝执行 {action}：{message}`；`decision_message` 落库、审批 item 同步；
+  续跑 `ToolCall.id` 取审批行的真实 `tool_call_id`（旧行回退审批 id）；
+- 用户级永久允许：`ApprovalPreferences` 在 `ApprovalGate` 提出调用时读一次，
+  命中直接 Continue（不落行、不发 item）；`PUT /users/me/preferences` 严格
+  bool 校验；
+- `publish_artifact` 边界：`PublishArtifactBoundary` 用 `is_within_workspace`
+  判定，工作区内发布不弹卡。
+
+**延后**：
+
+- `workspace_delete` / `thread_delete` / `delegate` 目前**没有工具产生**，只有
+  枚举、判定路径与单测（测试注入的假调用）；真实工具留给对应的
+  `manage_workspaces` / `manage_threads` / 交棒批次；
+- `attempt_id`（订单 keyed 决策）只有列，v1 不写；
+- P3 `egress_grants`、P4 交易协议 / 订单审批；
+- 前端设置页的两个开关（本批只保证后端契约与校验）。
+

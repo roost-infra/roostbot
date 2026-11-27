@@ -3,6 +3,7 @@
 //! 这一层**不做 I/O**，也不依赖 axum / sqlx / tokio。所有上层 crate 都可以依赖它，
 //! 它不依赖任何上层 —— 这是 workspace 里唯一允许"所有人都依赖"的 crate。
 
+pub mod action;
 pub mod clock;
 pub mod error;
 pub mod hash;
@@ -14,6 +15,7 @@ pub mod settings;
 pub mod text;
 pub mod usage;
 
+pub use action::ActionKind;
 pub use clock::{Clock, SystemClock};
 pub use error::{CoreError, CoreResult};
 pub use id::{BotId, ComputerId, ItemId, RunId, ThreadId, TurnId, UserId, WorkspaceId};

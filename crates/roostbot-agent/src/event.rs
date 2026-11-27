@@ -58,7 +58,12 @@ pub enum AgentEvent {
     /// 工具执行前需要人工确认（`before_tool` 钩子发出的）。
     ApprovalRequested {
         approval_id: crate::approval::ApprovalId,
+        /// 动作分类（`tool_approval` / `workspace_create` / …）。
+        kind: roostbot_core::ActionKind,
         action: String,
+        /// 真实 tool_call id（映射层写进 item，续跑按它配对）。
+        #[serde(default)]
+        tool_call_id: Option<String>,
         payload: serde_json::Value,
     },
     /// 审批已有结论（放行 / 拒绝 / 超时）。
@@ -69,6 +74,9 @@ pub enum AgentEvent {
         approval_id: crate::approval::ApprovalId,
         /// `approve` / `deny` / `approve_always` / `timeout`。
         decision: String,
+        /// 用户拒绝时填的理由（进 item 的 `message`，前端卡片显示）。
+        #[serde(default)]
+        message: Option<String>,
     },
     Interrupted {
         reason: String,

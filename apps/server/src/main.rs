@@ -35,6 +35,11 @@ async fn main() -> anyhow::Result<()> {
     // 外部集成配置（计费转发地址 / 市场静态清单）单独校验：写错了启动就失败，
     // 而不是等到第一次查计费才 503。
     let integrations = Integrations::from_env().context("读取集成配置失败")?;
+    // 审批动作分类（`ROOSTBOT_GUARDED_ACTIONS`）：非法值 = 启动失败。
+    // 不静默回退——运维会以为某类动作仍然弹卡，实际却没有。
+    roostbot_api::bot_resolver::guarded_actions_from_env()
+        .map_err(anyhow::Error::msg)
+        .context("解析 ROOSTBOT_GUARDED_ACTIONS 失败")?;
     // telemetry 必须在任何指标打点与 subscribers 之前初始化：
     // 未配置（两个出口都没设）时是 no-op，不会绑端口、也不会 panic。
     let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-api"))

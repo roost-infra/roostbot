@@ -428,35 +428,24 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // `ROOSTBOT_GUARDED_TOOLS` 只在没有 bot 身份时是 fallback
     // （见 `bot_resolver::guarded_tools`）。
     let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.stores.approval.clone();
-    // 需要审批的工具集合由**本轮身份**决定（批次 6b）；`ROOSTBOT_GUARDED_TOOLS`
-    // 只在没有 bot 身份时是 fallback（见 `bot_resolver::guarded_tools`）。
-    let guarded_tools = bot_resolver::guarded_tools(bot.as_ref());
-    // `run_command` 在默认 guarded 集合里 → 审批先行；工具内部的命令策略因此
-    // 不必再为"含 shell 元字符"拒一次（否则问完又反悔）。
-    let run_command_preapproved = guarded_tools
-        .iter()
-        .any(|prefix| RUN_COMMAND_TOOL.starts_with(prefix.as_str()));
+    // 执行面是否直接落在宿主上（local）：决定 `run_command` / `execute_code`
+    // 是否加回审批名单（见 `sandbox::is_local_exec_surface` 与方案 §2）。
+    let local_exec = crate::sandbox::is_local_exec_surface(&state);
+    let guarded_tools = bot_resolver::guarded_tools(bot.as_ref(), local_exec);
+    // `run_command` 被守卫时要先审批，审批通过后工具内部不能再被 ExecPolicy 的
+    // `Prompt` 拒一次（否则问完又反悔）。沙箱面没有人可问：隔离本身是边界，
+    // `Prompt`（通常是含 shell 元字符的命令）直接放行，Forbidden 仍然拦。
+    let run_command_preapproved = !local_exec
+        || guarded_tools
+            .iter()
+            .any(|prefix| RUN_COMMAND_TOOL.starts_with(prefix.as_str()));
     let approval_timeout = Duration::from_secs(approval_broker::approval_timeout_secs());
 
     // 身份的三层装配都在**起跑前**算好，后台任务只拿结果：
     // 1. 工具面：在后台任务里**先注册批次 10 的执行面工具**，再按身份的
     //    `tools_allow` / `tools_deny` 过滤（见下方 `narrow_tools`）。
     // 2. 审批档：`ask` / `edits` 需要批，`auto` / `full` 不批（策略仍在工具内生效）。
-    // 等审批也要能被 Stop 打断（那条路径不是引擎检查点，之前要等满 300s 超时）。
-    let cancel_handle: std::sync::Arc<dyn roostbot_agent::cancel::Cancellation> =
-        cancellation.clone();
-    let gate = bot_resolver::approval_gate(
-        Arc::new(
-            DbApprovalBroker::new(approvals, thread_id, run_id, turn_id, approval_timeout)
-                .with_cancellation(cancel_handle),
-        ),
-        bot.as_ref(),
-        approval_timeout,
-    );
-    // 3. 记忆范围与技能白名单：**两者都在这里真正生效**（批次 6d）——
-    //    `memory_scopes` 决定 `.agents/user` / `.agents/workspace` 哪几层可见，
-    //    `skills` 决定 `.agents/skills` 投影哪些技能（见 `turn_workspace_fs`）。
-    //    同时仍然进 `TurnCtx`（工具可以读它做自己的判断）。
+    // 3. 记忆范围与技能白名单：见下方 `memory_scopes`。
     let memory_scopes = bot_resolver::memory_scopes(bot.as_ref());
     // 空 = 全部已启用技能（向后兼容），非空 = 白名单。
     let bot_skills = bot
@@ -522,6 +511,34 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             persist: persist_tx,
             metrics: metrics.clone(),
         };
+
+        // 权限主体：线程所有者（权威来源），用户级永久允许从 `user_preferences`
+        // 读（严格布尔；缺省/非 bool = 每次问）。读不到 owner 时不读偏好。
+        let user_id = store.owner(thread_id).await.ok().flatten();
+        // `publish_artifact` 的边界：工作区内的发布不弹卡，跨出才弹。宿主根目录
+        // 与 `turn_exec` 用同一个解析（local 是宿主路径，容器是挂载点）。
+        let workspace_root = match workspace_id {
+            Some(workspace_id) => crate::sandbox::workspace_host_root(&state, workspace_id).await,
+            None => None,
+        };
+        // 等审批也要能被 Stop 打断（那条路径不是引擎检查点，之前要等满 300s 超时）。
+        let cancel_handle: std::sync::Arc<dyn roostbot_agent::cancel::Cancellation> =
+            cancellation.clone();
+        let gate = bot_resolver::approval_gate(
+            Arc::new(
+                DbApprovalBroker::new(approvals, thread_id, run_id, turn_id, approval_timeout)
+                    .with_cancellation(cancel_handle),
+            ),
+            bot_resolver::ApprovalGateContext {
+                bot: bot.as_ref(),
+                local_exec,
+                workspace_root: workspace_root.as_deref(),
+                preferences: Some(Arc::new(approval_broker::UserPreferenceApprovals::new(
+                    state.stores.user.clone(),
+                ))),
+            },
+            approval_timeout,
+        );
 
         let mut middlewares = MiddlewareChain::new();
         middlewares.push(Arc::new(gate));
@@ -669,7 +686,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         }
 
         let (result, next_turn) = {
-            let mut ctx = TurnCtx::new(scope, messages, &sink).with_memory_scopes(memory_scopes);
+            let mut ctx = TurnCtx::new(scope, messages, &sink)
+                .with_memory_scopes(memory_scopes)
+                .with_user_id(user_id.clone());
             let result = engine.run(&mut ctx).await;
             // 引擎在发 `RunFinished` 之前取走的排队消息；起跑方负责开新回合。
             (result, ctx.take_next_turn())
