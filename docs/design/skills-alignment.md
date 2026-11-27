@@ -1,0 +1,107 @@
+# Skill 层完整对齐（T7a / T7b）
+
+> 目标：agent 能**自己装 skill**（在沙箱里写文件），平台能把它们**发现、列出、保留**，
+> 并且 skill 能携带多文件、斜杠命令、工具白名单。
+
+## dsalpha 的实现（读代码后的结论）
+
+### 存储：`user_skills` 表（真相在 DB，不在文件）
+
+```sql
+user_skills(
+  user_id, workspace_id NULL,     -- NULL = 用户级
+  name, command,                  -- command = 斜杠命令别名（创建后以列为准）
+  description, license, frontmatter jsonb,
+  allowed_tools jsonb,            -- 该 skill 允许/需要的工具
+  enabled, confirmed,             -- confirmed = 用户确认后才生效
+  plugin_id, plugin_skill_dir,    -- 来自插件时记溯源
+  content_hash,
+  archive_key TEXT, archive_blob BYTEA, file_count,
+  CHECK ((archive_key IS NULL) <> (archive_blob IS NULL))   -- 有行必有字节
+)
+```
+
+最后那个 CHECK 的理由写在注释里：**"a row with no retrievable bytes would advertise
+a skill in the manifest that can never be materialized"**——行存在但字节取不到 =
+前端列出一个永远装不上的 skill。
+
+### 下发：`.agents/skills/<name>/` + 两个索引文件
+
+```
+.agents/skills/
+  <name>/SKILL.md  (+ references/ scripts/ assets/)
+  .skills_manifest.json     ← 模块级清单（增量同步用：size+mtime/hash）
+  skills-lock.json          ← 所有权与版本（owner / sourceType / sync.linkedSkillId / confirmed）
+```
+
+### 三种 skill 来源，**所有权决定能否删除**
+
+| 来源 | lock 标记 | 同步行为 |
+|---|---|---|
+| 平台 skill | `owner=platform` | 可替换/裁剪 |
+| 服务端管理的用户 skill | `owner=user, sourceType=langalpha-user` | 可替换/裁剪（DB 是真相） |
+| **agent 自己装的** | `owner=user, sourceType≠langalpha-user` | **永不替换、永不删除** |
+| 双向同步（linked） | `sync.linkedSkillId` 有值 | 只有 reconciler 能写 |
+
+`lock.py:27` 原文：
+
+> Installed by the agent inside the sandbox — **no server-side source of truth, so the sync may
+> never replace or remove it**.
+
+### 消费：skill 不是工具，是"读完才加载"
+
+`middleware/skills/middleware.py:1-12`：
+
+> The agent loads a skill by **reading its SKILL.md with the `Read` tool**; the middleware
+> detects the read and **silently loads the skill's tools**.
+> A stack with a runtime-context baseline freezes the manifest once per turn.
+
+也就是：`SKILL.md` 里写 "读我之后你就能用 X 工具"，中间件在 `awrap_model_call` 里按
+"已加载的 skill"过滤工具面。
+
+## 我们的现状
+
+| 项 | 状态 |
+|---|---|
+| `skills` 表（name/content/scope/enabled/source_plugin） | ✅ 批次 8b |
+| `.agents/skills/<name>/SKILL.md` 只读投影 | ✅ |
+| 停用即不可见（`enabled=false` 过滤） | ✅ |
+| **多文件 skill（references/scripts）** | ❌ 只有单条 content |
+| **`command` 斜杠别名** | ❌ |
+| **`allowed_tools`** | ❌ |
+| **`confirmed`** | ❌ |
+| **agent 自装 + lock + 永不删除** | ❌（我们只读投影） |
+| **`.skills_manifest.json` / `skills-lock.json`** | ❌ |
+| `POST /skills/{name}/move` | ❌ 501 |
+| `GET /skills/limits` | ✅ |
+| 上传 zip | ❌（只有 JSON content） |
+
+## T7a：存储与物化（本批）
+
+1. **schema**（迁移 `0031_skill_files.sql`）：
+   `skills` 加 `files jsonb`（path→text，上限 64 文件 / 1 MiB）、`entry_path`（默认 `SKILL.md`）、
+   `content_hash`、`file_count`、`command`、`allowed_tools jsonb`、`confirmed`。
+   保留旧 `content` 列作单文件兼容（读时 `files` 为空则用 `content`）。
+2. **物化**：写整棵目录 + `.skills_manifest.json`（name→hash）+ `skills-lock.json`
+   （`owner`/`sourceType`/`confirmed`/`version`）。
+3. **agent 自装发现**：扫描 `<ws>/.agents/skills/*/SKILL.md`，
+   不在 DB 也不在 lock 的 → 标 `owner=user, sourceType=agent`，**写进 lock**，
+   API 列表里 `source: "agent"`；**同步永不删除它们**。
+4. **路由**：`POST /skills` 支持 multipart zip 与 JSON（content 或 files）；
+   `GET /skills/{name}/content` 返回整棵文件树；`POST /skills/{name}/move` 实现；
+   `GET /skills/limits` 返回真实上限。
+5. **prompt 清单**：回合开始把"可用 skill 清单（name + description）"注入系统提示
+   （一次/回合，冻结），让模型知道有哪些可读。
+
+## T7b：动态工具加载（后续）
+
+`allowed_tools` 的语义是"读了这个 skill 之后，工具面多出/限定为这些"。
+它要求引擎在**工具调用后**检查"是否读了某个 skill 的 SKILL.md"，并在下一步扩展工具面。
+我们的 `ToolSurface` 是每步快照，扩展点清晰，但要等 MCP/插件工具落地后才有实际效果——
+所以 T7b 排在 T7a 之后。
+
+## 明确不做（v1）
+
+- 双向同步 reconciler（agent 改 skill 回写 DB）——只做"发现 + 不删除"；
+- 对象存储（archive_blob）——我们 Postgres 内联，上限 1 MiB；
+- skill 市场（`marketplace` 那条已归批次 12b）。
