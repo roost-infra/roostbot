@@ -162,6 +162,8 @@ fn row_to_job(row: CommandJobRow) -> CommandJob {
         stdout_tail: row.stdout_tail,
         stderr_tail: row.stderr_tail,
         wait_secs: u64::try_from(row.wait_secs).unwrap_or(0),
+        started_at: row.started_at,
+        ended_at: row.ended_at,
     }
 }
 
@@ -232,6 +234,32 @@ impl CommandJobStore for PgCommandJobStore {
         .await
         .map(|rows| rows.into_iter().map(row_to_job).collect())
         .map_err(|err| store_error(&err))
+    }
+
+    async fn list_by_thread(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<CommandJob>, roostbot_agent::tool::ToolError> {
+        CommandJobRepo::list_by_thread(
+            &self.pool,
+            thread_id.as_uuid(),
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        )
+        .await
+        .map(|rows| rows.into_iter().map(row_to_job).collect())
+        .map_err(|err| store_error(&err))
+    }
+
+    async fn find_in_thread(
+        &self,
+        thread_id: ThreadId,
+        id: CommandJobId,
+    ) -> Result<Option<CommandJob>, roostbot_agent::tool::ToolError> {
+        CommandJobRepo::find_in_thread(&self.pool, thread_id.as_uuid(), id)
+            .await
+            .map(|row| row.map(row_to_job))
+            .map_err(|err| store_error(&err))
     }
 }
 

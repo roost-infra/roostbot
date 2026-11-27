@@ -122,7 +122,7 @@ pub fn modules() -> Vec<Module> {
         market_data::module(),
         market::module(),
         news::module(),
-        // 财报研究：路由在、上游未接 → 501 `research_unavailable`（不编数字）。
+        // 财报研究：转发行情上游的同名路径（未配置 → 503，上游 4xx 透传）。
         research::module(),
         bots::module(),
         rooms::module(),

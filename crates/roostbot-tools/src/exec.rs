@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_exec::{ExecError, ExecRequest, ExecResult, ExecServer};
@@ -151,6 +152,11 @@ pub struct CommandJob {
     pub stdout_tail: String,
     pub stderr_tail: String,
     pub wait_secs: u64,
+    /// **交棒时刻**（账本行写入的时间），不是命令真正开始的时刻：
+    /// 命令先跑满 `wait_secs` 才被交棒，那一段账本里没有。
+    pub started_at: DateTime<Utc>,
+    /// 终态时刻；`running` 时一定是 `None`（收口和写 `ended_at` 是同一条 SQL）。
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
 /// 收口一条命令时写入的终态。
@@ -211,6 +217,23 @@ pub trait CommandJobStore: Send + Sync + std::fmt::Debug {
         grace: Duration,
         limit: usize,
     ) -> Result<Vec<CommandJob>, ToolError>;
+
+    /// 某个线程的命令账本行，**新的在前**，最多 `limit` 行。
+    ///
+    /// 只读，不改 `notified_at`：这是 `GET /threads/{id}/commands` 的投影，
+    /// 不能因为页面轮询就把 watcher 该回写的行认领掉。
+    async fn list_by_thread(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<CommandJob>, ToolError>;
+
+    /// 按 id 取一行（详情 / stop 的存在性判定），限定在线程内；没有就是 `None`。
+    async fn find_in_thread(
+        &self,
+        thread_id: ThreadId,
+        id: CommandJobId,
+    ) -> Result<Option<CommandJob>, ToolError>;
 }
 
 /// 内存实现：测试与无数据库模式（与 `roostbot-store` 的内存实现同一定位）。
@@ -222,7 +245,8 @@ pub struct MemoryCommandJobStore {
 #[derive(Debug, Clone)]
 struct MemoryRow {
     job: CommandJob,
-    started_at: Instant,
+    /// 单调时钟：只给 `claim_still_running` 量"跑了多久"（墙钟会跳）。
+    handed_off_at: Instant,
     /// 已经回写过 item（finished）或写过"仍在运行"（running）。
     notified: bool,
 }
@@ -275,8 +299,10 @@ impl CommandJobStore for MemoryCommandJobStore {
                 stdout_tail: String::new(),
                 stderr_tail: String::new(),
                 wait_secs: job.wait_secs,
+                started_at: Utc::now(),
+                ended_at: None,
             },
-            started_at: Instant::now(),
+            handed_off_at: Instant::now(),
             notified: false,
         });
         Ok(())
@@ -291,6 +317,7 @@ impl CommandJobStore for MemoryCommandJobStore {
         row.job.exit_code = outcome.exit_code;
         row.job.stdout_tail = outcome.stdout_tail;
         row.job.stderr_tail = outcome.stderr_tail;
+        row.job.ended_at = Some(Utc::now());
         // 终态要再回写一次 item（可能已经写过一条"仍在运行"）。
         row.notified = false;
         Ok(())
@@ -327,13 +354,51 @@ impl CommandJobStore for MemoryCommandJobStore {
                 continue;
             }
             let due = Duration::from_secs(row.job.wait_secs).saturating_add(grace);
-            if row.started_at.elapsed() < due {
+            if row.handed_off_at.elapsed() < due {
                 continue;
             }
             row.notified = true;
             claimed.push(row.job.clone());
         }
         Ok(claimed)
+    }
+
+    async fn list_by_thread(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<CommandJob>, ToolError> {
+        let mut rows: Vec<CommandJob> = self
+            .rows
+            .lock()
+            .expect("内存 job 表锁未被毒化")
+            .iter()
+            .filter(|row| row.job.thread_id == thread_id)
+            .map(|row| row.job.clone())
+            .collect();
+        // 新的在前；`started_at` 同微秒时按 id（UUIDv7 时间有序）兜底，
+        // 与 Postgres 实现的 `order by started_at desc, id desc` 一致。
+        rows.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    async fn find_in_thread(
+        &self,
+        thread_id: ThreadId,
+        id: CommandJobId,
+    ) -> Result<Option<CommandJob>, ToolError> {
+        Ok(self
+            .rows
+            .lock()
+            .expect("内存 job 表锁未被毒化")
+            .iter()
+            .find(|row| row.job.id == id && row.job.thread_id == thread_id)
+            .map(|row| row.job.clone()))
     }
 }
 

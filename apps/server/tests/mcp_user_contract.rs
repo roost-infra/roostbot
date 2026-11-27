@@ -843,12 +843,12 @@ async fn oauth_start_with_config_returns_authorize_url() {
 async fn excluded_routes_are_absent() {
     let app = roostbot_api::router(plain_state());
 
-    // 券商连接：目录是**诚实空列表**（A3：200 `{brokerages: []}`），前端据此
-    // 隐藏券商区块；但"开关 / 图标"没有对象，仍然 404（不假造成功）。
+    // 券商连接：v1 **明确非目标** → 501 `brokerages_unsupported`（空列表会读成
+    // "你还没连券商"，是撒谎）；"开关 / 图标"没有对象，仍然 404（不假造成功）。
     let (status, _, body) =
         json_body(call(&app, Method::GET, "/api/v1/mcp/brokerages", None).await).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "brokerages": [] }));
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["detail"]["code"], "brokerages_unsupported");
     let (status, _, _) = json_body(
         call(
             &app,

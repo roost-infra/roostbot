@@ -12,7 +12,7 @@ use axum::response::Response;
 use axum::routing::get;
 
 use crate::error::market::MarketError;
-use crate::market::{Forward, encode_segment, proxy, ttl};
+use crate::market::{Forward, Shape, encode_segment, proxy, ttl};
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 
@@ -43,6 +43,7 @@ async fn list_news(
             body: None,
             ttl: Some(ttl::NEWS),
             authorization: None,
+            shape: Shape::Envelope,
         },
     )
     .await
@@ -63,6 +64,7 @@ async fn get_article(
             body: None,
             ttl: Some(ttl::FUNDAMENTAL),
             authorization: None,
+            shape: Shape::Envelope,
         },
     )
     .await

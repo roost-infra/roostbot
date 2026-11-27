@@ -325,6 +325,14 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/commands/{command_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/commands/{command_id}/stop"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/threads/{thread_id}/share"
   },
   {

@@ -18,7 +18,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 
 use crate::error::market::MarketError;
-use crate::market::{Forward, encode_segment, proxy, ttl};
+use crate::market::{Forward, Shape, encode_segment, proxy, ttl};
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 
@@ -101,6 +101,7 @@ async fn get_data(
             body: None,
             ttl,
             authorization: None,
+            shape: Shape::Envelope,
         },
     )
     .await
@@ -247,6 +248,7 @@ async fn stock_names(
             body: Some(body),
             ttl: Some(ttl::NAMES),
             authorization: None,
+            shape: Shape::Envelope,
         },
     )
     .await
