@@ -6,16 +6,16 @@
 use async_trait::async_trait;
 use roostbot_core::ThreadId;
 use roostbot_db::{
-    AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentRow, NewArtifactRow,
-    NewCommentRow, NewVersionRow, VersionRow,
+    AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentMessageRow, CommentRow,
+    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, VersionRow,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::StoreError;
 use crate::artifact::{
-    Artifact, ArtifactComment, ArtifactOrigin, ArtifactPatch, ArtifactStore, ArtifactVersion,
-    NewArtifact,
+    Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
+    ArtifactPatch, ArtifactStore, ArtifactVersion, LeftOutFile, LeftOutReason, NewArtifact,
 };
 
 #[derive(Debug, Clone)]
@@ -89,6 +89,38 @@ fn comment_from_row(row: CommentRow) -> ArtifactComment {
         created_at: row.created_at,
         updated_at: row.updated_at,
         deleted_at: row.deleted_at,
+    }
+}
+
+fn message_from_row(row: CommentMessageRow) -> ArtifactCommentMessage {
+    ArtifactCommentMessage {
+        id: row.id,
+        artifact_id: row.artifact_id,
+        comment_id: row.comment_id,
+        seq: row.seq,
+        author: row.author,
+        body: row.body,
+        created_at: row.created_at,
+    }
+}
+
+fn left_out_from_row(row: LeftOutRow) -> LeftOutFile {
+    LeftOutFile {
+        reason: LeftOutReason::parse(&row.reason).unwrap_or(LeftOutReason::Binary),
+        path: row.path,
+    }
+}
+
+fn grant_from_row(row: GrantRow) -> ArtifactGrant {
+    ArtifactGrant {
+        id: row.id,
+        artifact_id: row.artifact_id,
+        user_id: row.user_id,
+        code: row.code,
+        // check 约束保证只有 `read`；读取时仍按领域常量收敛。
+        permission: "read",
+        expires_at: row.expires_at,
+        created_at: row.created_at,
     }
 }
 
@@ -299,5 +331,146 @@ impl ArtifactStore for PgArtifactStore {
         ArtifactRepo::mark_read(&self.pool, artifact_id, user_id)
             .await
             .map_err(|err| db_error(&err))
+    }
+
+    // ------------------------------------------------------------ 批次 4b
+
+    async fn list_by_thread(&self, thread_id: ThreadId) -> Result<Vec<Artifact>, StoreError> {
+        let rows = ArtifactRepo::list_by_thread(&self.pool, thread_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(rows.into_iter().map(artifact_from_row).collect())
+    }
+
+    async fn comment_messages(
+        &self,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactCommentMessage>, StoreError> {
+        Ok(ArtifactRepo::comment_messages(&self.pool, artifact_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .into_iter()
+            .map(message_from_row)
+            .collect())
+    }
+
+    async fn add_comment_message(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        message_id: Uuid,
+        author: &str,
+        body: &str,
+    ) -> Result<Option<ArtifactCommentMessage>, StoreError> {
+        Ok(ArtifactRepo::insert_comment_message(
+            &self.pool,
+            artifact_id,
+            comment_id,
+            message_id,
+            author,
+            body,
+        )
+        .await
+        .map_err(|err| db_error(&err))?
+        .map(message_from_row))
+    }
+
+    async fn mark_comment_read(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        user_id: &str,
+    ) -> Result<bool, StoreError> {
+        ArtifactRepo::mark_comment_read(&self.pool, artifact_id, comment_id, user_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn unread_comments(
+        &self,
+        artifact_id: Uuid,
+        user_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactComment>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        Ok(
+            ArtifactRepo::unread_comments(&self.pool, artifact_id, user_id, after, limit)
+                .await
+                .map_err(|err| db_error(&err))?
+                .into_iter()
+                .map(comment_from_row)
+                .collect(),
+        )
+    }
+
+    async fn record_left_out(
+        &self,
+        artifact_id: Uuid,
+        version_seq: i32,
+        files: &[LeftOutFile],
+    ) -> Result<(), StoreError> {
+        let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+        let reasons: Vec<String> = files
+            .iter()
+            .map(|file| file.reason.as_str().to_owned())
+            .collect();
+        ArtifactRepo::record_left_out(&self.pool, artifact_id, version_seq, &paths, &reasons)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn left_out(
+        &self,
+        artifact_id: Uuid,
+        version_seq: i32,
+    ) -> Result<Vec<LeftOutFile>, StoreError> {
+        Ok(ArtifactRepo::left_out(&self.pool, artifact_id, version_seq)
+            .await
+            .map_err(|err| db_error(&err))?
+            .into_iter()
+            .map(left_out_from_row)
+            .collect())
+    }
+
+    async fn grant(
+        &self,
+        artifact_id: Uuid,
+        user_id: Option<&str>,
+        code: String,
+        expires_at: String,
+    ) -> Result<(ArtifactGrant, bool), StoreError> {
+        if let Some(existing) = ArtifactRepo::grant_by_target(&self.pool, artifact_id, user_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            return Ok((grant_from_row(existing), false));
+        }
+        let grant_id = Uuid::now_v7();
+        let inserted = ArtifactRepo::insert_grant(
+            &self.pool,
+            grant_id,
+            artifact_id,
+            user_id,
+            &code,
+            &expires_at,
+        )
+        .await
+        .map_err(|err| db_error(&err))?;
+        if !inserted {
+            // 并发下另一个请求先插入了同一目标：读回来，仍然幂等。
+            if let Some(existing) = ArtifactRepo::grant_by_target(&self.pool, artifact_id, user_id)
+                .await
+                .map_err(|err| db_error(&err))?
+            {
+                return Ok((grant_from_row(existing), false));
+            }
+            return Err(StoreError::Conflict("授权码冲突".to_owned()));
+        }
+        ArtifactRepo::grant_by_id(&self.pool, grant_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(|row| (grant_from_row(row), true))
+            .ok_or_else(|| StoreError::Conflict("授权写入后读不到".to_owned()))
     }
 }

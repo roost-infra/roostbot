@@ -79,11 +79,57 @@ create table artifact_reads (
 );
 ```
 
+批次 4b（迁移 `0025_artifact_tail.sql`）新增四张表：
+
+```sql
+create table artifact_comment_messages (   -- 评论线程里的回复，seq 从 1 递增
+    id uuid primary key,
+    artifact_id uuid not null references artifacts (id) on delete cascade,
+    comment_id  uuid not null references artifact_comments (id) on delete cascade,
+    seq         integer not null check (seq >= 1),
+    author      text not null,
+    body        text not null,
+    created_at  timestamptz not null default now(),
+    unique (comment_id, seq)
+);
+
+create table artifact_comment_reads (      -- 单条已读（与 artifact_reads 取并集）
+    user_id    text not null,
+    comment_id uuid not null references artifact_comments (id) on delete cascade,
+    read_at    timestamptz not null default now(),
+    primary key (user_id, comment_id)
+);
+
+create table artifact_left_out (           -- 某次发布的排除清单
+    artifact_id uuid not null,
+    version_seq integer not null,
+    path        text not null,
+    reason      text not null check (reason in ('agent_state', 'too_large', 'binary')),
+    primary key (artifact_id, version_seq, path),
+    foreign key (artifact_id, version_seq)
+        references artifact_versions (artifact_id, seq) on delete cascade
+);
+
+create table artifact_grants (             -- 只读、带过期的访问码
+    id          uuid primary key,
+    artifact_id uuid not null references artifacts (id) on delete cascade,
+    user_id     text,                      -- null = 匿名
+    code        text not null unique,
+    permission  text not null default 'read' check (permission = 'read'),
+    expires_at  timestamptz not null,
+    created_at  timestamptz not null default now()
+);
+create unique index artifact_grants_by_target
+    on artifact_grants (artifact_id, coalesce(user_id, ''));
+```
+
 `code` 用 6–8 位 base32（去 `0/O/1/I/l`），**不可枚举**：从 `latest_seq` 猜不到别人。
 
 ---
 
-## 3. v1 的 12 条（19 条里砍 7 条）
+## 3. v1 的 19 条
+
+批次 4 的 12 条：
 
 ```
 GET    /v1/artifacts/{artifact_id}
@@ -100,11 +146,40 @@ DELETE /v1/artifacts/{artifact_id}/comments/{comment_id}
 POST   /v1/artifacts/{artifact_id}/comments/read 标记已读（更新 unread）
 ```
 
-**不做**：`destinations`、`grant`、`left-out`、`status`、`queued-comments`（分发与外部集成）、
-`comments/{id}/messages`（评论线程化）、`comments/{id}/read`（单条已读，用批量已读代替）。
+批次 4b 补齐的 7 条：
 
-理由：分发（发到微信/邮件/Notion）依赖外部集成，属于批次 9；
-评论线程化在 v1 只是"回复"的排版问题，先做平铺。
+```
+POST   /v1/artifacts/{artifact_id}/comments/{comment_id}/messages  评论线程里追加一条回复
+POST   /v1/artifacts/{artifact_id}/comments/{comment_id}/read      标记该条评论已读
+GET    /v1/artifacts/{artifact_id}/destinations                    可发布到的目标列表
+POST   /v1/artifacts/{artifact_id}/grant                           发只读、带过期的访问码
+POST   /v1/artifacts/{artifact_id}/left-out                        最近一次发布的排除清单
+POST   /v1/artifacts/{artifact_id}/status                          构建/发布状态
+GET    /v1/artifacts/threads/{thread_id}/queued-comments           线程待处理的未读评论
+```
+
+### 3.1 形状
+
+- `CommentView` 新增 `messages: [{id, artifact_id, comment_id, seq, author, body, created_at}]`：
+  根评论正文仍在 `body`，`messages` 只放回复（`seq` 从 1 递增）。
+  `POST comments/{id}/messages` 返回**整条评论**（201 + `Content-Location`），只有评论作者能回复。
+- `POST comments/{id}/read` → `{comment_id, unread}`；单条已读与批量已读的并集决定 `unread`（幂等）。
+- `destinations` → `{artifact_id, configured: false, destinations: []}`：v1 没有外部目标（批次 9 才有分发），
+  **不编造**目标；`configured` 让前端区分"没有目标"与"还没配置"。
+- `grant` → `{grant_id, artifact_id, user_id, code, permission: "read", expires_at, expires_in, created_at}`。
+  请求体 `{user_id?, expires_in?, permission?}`：`expires_in` 默认 3600 秒（60 秒–30 天）；
+  只允许 `read`，否则 400 `grant_read_only`；给了 `user_id` 但用户不存在 → 404 `user_not_found`；
+  同一 `(artifact_id, 目标)` 重复授权幂等（200，返回第一次那把码）。
+- `left-out` → `{artifact_id, version_seq, left_out: [{path, reason}]}`，`reason ∈
+  agent_state | too_large | binary`，来自最近一次发布；没发布过时 `version_seq` 为 null、列表为空。
+  发布时这些文件**不进快照**：`.agents/`、单文件 > 10 MiB、含 NUL 的二进制。
+- `status` → `{state, version?, error?, updated_at}`，`state ∈ ready | building | failed`。
+  v1 发布是同步的：有版本 = `ready`（`version` 是 `ArtifactVersionResponse`），
+  没有版本 = `failed`（`error: "version_missing"`）；`building` 保留给将来的异步发布。
+- `queued-comments` → `{comments: [QueuedCommentView], next_after}`，按创建时间升序；
+  `QueuedCommentView` = `CommentView` + `workspace_id / artifact_path / artifact_name`。
+  `?after=` 接收上一页的 `next_after`（RFC 3339 严格大于），`?limit=` 默认 20 / 上限 200。
+  只返回"绑定了该线程的制品"上当前用户未读的评论；线程不存在或不属于调用方一律 404。
 
 ---
 

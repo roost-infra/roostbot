@@ -4,7 +4,9 @@
 //! - 制品不存在 → 404 `artifact_not_found`（不区分"不存在"与"无权查看"）；
 //! - 评论不存在 → 404 字符串 detail；
 //! - 非作者改删评论 → 403 `artifact_forbidden`；
-//! - 目录制品超过上限 → 400 `artifact_too_large`；路径非法 → 400 `invalid_path`。
+//! - 目录制品超过上限 → 400 `artifact_too_large`；路径非法 → 400 `invalid_path`；
+//! - 批次 4b：线程/用户不存在 → 404 `thread_not_found` / `user_not_found`；
+//!   授权只能只读 → 400 `grant_read_only`；游标非法 → 400 `invalid_after`。
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -28,6 +30,16 @@ pub enum ArtifactError {
     TooLarge { reason: &'static str },
     /// 制品路径非法/不存在（400 `invalid_path`）。
     InvalidPath(String),
+    /// 队列所属线程不存在或不属于调用方（404 `thread_not_found`，不泄露存在性）。
+    ThreadNotFound,
+    /// 授权目标用户不存在（404 `user_not_found`）。
+    UserNotFound(String),
+    /// 授权请求了只读以外的权限（400 `grant_read_only`）。
+    GrantReadOnly,
+    /// 授权有效期不在允许区间（400 `grant_expiry_invalid`）。
+    GrantExpiry,
+    /// `queued-comments?after=` 不是合法 RFC 3339（400 `invalid_after`）。
+    InvalidAfter,
     /// 服务端内部错误（500）。
     Internal(String),
     /// 跨模块错误（存储 / 数据库 / 鉴权），沿用 [`ApiError`] 的出口。
@@ -38,10 +50,16 @@ impl ArtifactError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_) | Self::TooLarge { .. } | Self::InvalidPath(_) => {
-                StatusCode::BAD_REQUEST
-            }
-            Self::NotFound(_) | Self::CommentNotFound => StatusCode::NOT_FOUND,
+            Self::BadRequest(_)
+            | Self::TooLarge { .. }
+            | Self::InvalidPath(_)
+            | Self::GrantReadOnly
+            | Self::GrantExpiry
+            | Self::InvalidAfter => StatusCode::BAD_REQUEST,
+            Self::NotFound(_)
+            | Self::CommentNotFound
+            | Self::ThreadNotFound
+            | Self::UserNotFound(_) => StatusCode::NOT_FOUND,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Api(err) => err.status(),
@@ -67,6 +85,14 @@ impl ArtifactError {
                 "code": "invalid_path",
                 "reason": reason,
             }),
+            Self::ThreadNotFound => json!({ "code": "thread_not_found" }),
+            Self::UserNotFound(user_id) => json!({
+                "code": "user_not_found",
+                "user_id": user_id,
+            }),
+            Self::GrantReadOnly => json!({ "code": "grant_read_only" }),
+            Self::GrantExpiry => json!({ "code": "grant_expiry_invalid" }),
+            Self::InvalidAfter => json!({ "code": "invalid_after" }),
             Self::Api(err) => err.detail_json(),
         }
     }
@@ -127,6 +153,22 @@ impl From<ArtifactError> for ApiError {
                 "code": "invalid_path",
                 "reason": reason,
             })),
+            ArtifactError::ThreadNotFound => {
+                Self::not_found_with(json!({ "code": "thread_not_found" }))
+            }
+            ArtifactError::UserNotFound(user_id) => Self::not_found_with(json!({
+                "code": "user_not_found",
+                "user_id": user_id,
+            })),
+            ArtifactError::GrantReadOnly => {
+                Self::bad_request_with(json!({ "code": "grant_read_only" }))
+            }
+            ArtifactError::GrantExpiry => {
+                Self::bad_request_with(json!({ "code": "grant_expiry_invalid" }))
+            }
+            ArtifactError::InvalidAfter => {
+                Self::bad_request_with(json!({ "code": "invalid_after" }))
+            }
             ArtifactError::Internal(message) => Self::Internal(message),
         }
     }

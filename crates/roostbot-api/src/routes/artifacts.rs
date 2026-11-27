@@ -11,12 +11,14 @@
 //! - 发布不额外审批（契约 §5：制品是 agent 的产品，不是危险动作）。
 
 use axum::Json;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use roostbot_core::ThreadId;
 use roostbot_store::{
-    Artifact, ArtifactComment, ArtifactOrigin, ArtifactPatch, ArtifactVersion, NewArtifact,
+    Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
+    ArtifactPatch, ArtifactVersion, LeftOutFile, NewArtifact,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -90,6 +92,42 @@ pub const ROUTES: &[Route] = &[
         Method::POST,
         "/api/v1/artifacts/{artifact_id}/comments/read",
         || post(mark_comments_read),
+    ),
+    // 批次 4b：评论线程、单条已读、目标列表、授权、排除清单、状态、待处理评论。
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/messages",
+        || post(add_comment_message),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/read",
+        || post(mark_comment_read),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/artifacts/{artifact_id}/destinations",
+        || get(list_destinations),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/grant",
+        || post(create_grant),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/left-out",
+        || post(list_left_out),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/artifacts/{artifact_id}/status",
+        || post(get_status),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/artifacts/threads/{thread_id}/queued-comments",
+        || get(list_queued_comments),
     ),
     // 批次 1b：工作区级制品（列表 + 从工作区路径发布）。
     route(
@@ -195,6 +233,31 @@ impl VersionView {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CommentMessageView {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub comment_id: Uuid,
+    pub seq: i32,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+impl CommentMessageView {
+    fn of(message: &ArtifactCommentMessage) -> Self {
+        Self {
+            id: message.id,
+            artifact_id: message.artifact_id,
+            comment_id: message.comment_id,
+            seq: message.seq,
+            author: message.author.clone(),
+            body: message.body.clone(),
+            created_at: message.created_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CommentView {
     pub id: Uuid,
     pub artifact_id: Uuid,
@@ -204,10 +267,19 @@ pub struct CommentView {
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
+    /// 评论线程里的回复（批次 4b）；根评论正文在 `body`，这里按 `seq` 升序。
+    pub messages: Vec<CommentMessageView>,
 }
 
 impl CommentView {
     fn of(comment: &ArtifactComment) -> Self {
+        Self::with_messages(comment, std::iter::empty())
+    }
+
+    fn with_messages<'a>(
+        comment: &ArtifactComment,
+        messages: impl Iterator<Item = &'a ArtifactCommentMessage>,
+    ) -> Self {
         Self {
             id: comment.id,
             artifact_id: comment.artifact_id,
@@ -217,8 +289,111 @@ impl CommentView {
             created_at: comment.created_at.clone(),
             updated_at: comment.updated_at.clone(),
             deleted_at: comment.deleted_at.clone(),
+            messages: messages.map(CommentMessageView::of).collect(),
         }
     }
+}
+
+/// `GET /artifacts/{id}/destinations`（批次 4b）。
+///
+/// v1 没有外部发布目标（微信 / 邮件 / Notion 属于批次 9），所以
+/// `destinations` 永远是空数组、`configured` 永远是 `false`——不编造目标。
+#[derive(Debug, Clone, Serialize)]
+pub struct DestinationsView {
+    pub artifact_id: Uuid,
+    pub configured: bool,
+    pub destinations: Vec<serde_json::Value>,
+}
+
+/// `POST /artifacts/{id}/status`（批次 4b）。
+///
+/// v1 发布是同步的：有版本就是 `ready`，没有版本就是 `failed`
+/// （`version_missing`）；`building` 保留给将来异步发布，永不出现。
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactStatusView {
+    pub state: &'static str,
+    pub version: Option<VersionView>,
+    pub error: Option<&'static str>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LeftOutFileView {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+impl LeftOutFileView {
+    fn of(file: &LeftOutFile) -> Self {
+        Self {
+            path: file.path.clone(),
+            reason: file.reason.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LeftOutView {
+    pub artifact_id: Uuid,
+    /// 这些排除项属于哪个版本；从未发布过时为 null。
+    pub version_seq: Option<i32>,
+    pub left_out: Vec<LeftOutFileView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrantView {
+    pub grant_id: Uuid,
+    pub artifact_id: Uuid,
+    pub user_id: Option<String>,
+    pub code: String,
+    pub permission: &'static str,
+    pub expires_at: String,
+    pub expires_in: i64,
+    pub created_at: String,
+}
+
+impl GrantView {
+    fn of(grant: &ArtifactGrant) -> Self {
+        let expires_in = parse_timestamp(&grant.expires_at)
+            .map_or(0, |expires_at| (expires_at - Utc::now()).num_seconds())
+            .max(0);
+        Self {
+            grant_id: grant.id,
+            artifact_id: grant.artifact_id,
+            user_id: grant.user_id.clone(),
+            code: grant.code.clone(),
+            permission: grant.permission,
+            expires_at: grant.expires_at.clone(),
+            expires_in,
+            created_at: grant.created_at.clone(),
+        }
+    }
+}
+
+/// 解析时间戳：内存实现写 RFC 3339；PG 的 `::text` 是
+/// `2026-11-27 11:32:41.123456+00`（空格分隔、两位时区），两种都认。
+fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .or_else(|_| DateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f%#z"))
+        .map(|parsed| parsed.with_timezone(&Utc))
+        .ok()
+}
+
+/// 队列里的评论：评论本身 + 它属于哪个制品/工作区（轮询侧不用再查一次）。
+#[derive(Debug, Clone, Serialize)]
+pub struct QueuedCommentView {
+    #[serde(flatten)]
+    pub comment: CommentView,
+    pub workspace_id: Uuid,
+    pub artifact_path: String,
+    pub artifact_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QueuedCommentsView {
+    pub comments: Vec<QueuedCommentView>,
+    /// 下一页游标（`?after=` 直接回传）；本页没取满时为 null。
+    pub next_after: Option<String>,
 }
 
 fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, ArtifactError> {
@@ -303,6 +478,36 @@ pub struct CommentBody {
 pub struct UpdateCommentBody {
     #[serde(default, alias = "content")]
     pub body: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CommentMessageBody {
+    /// 与评论正文同一套字段名：`body`，兼容 `content`。
+    #[serde(default, alias = "content")]
+    pub body: Option<String>,
+}
+
+/// 授权请求（批次 4b）。
+///
+/// `user_id` 省略 = 匿名授权（只发只读码）；`permission` 省略 = `read`，
+/// 显式给别的值一律 400——v1 只允许只读。
+#[derive(Debug, Deserialize, Default)]
+pub struct GrantBody {
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<i64>,
+    #[serde(default)]
+    pub permission: Option<String>,
+}
+
+/// `?after=&limit=`：`after` 是 RFC 3339 时间游标（严格大于）。
+#[derive(Debug, Deserialize, Default)]
+pub struct QueuedCommentsQuery {
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 // ---------------------------------------------------------------- 详情 / 修改
@@ -453,6 +658,12 @@ pub(crate) async fn publish_artifact(
         .artifact
         .append_version(version, generate_share_code())
         .await?;
+    // 排除清单属于这个版本：publish 同步写完，left-out 直接读它，不重扫文件系统。
+    state
+        .stores
+        .artifact
+        .record_left_out(artifact_id, seq, &snapshot.left_out)
+        .await?;
     view(state, principal, artifact).await
 }
 
@@ -492,7 +703,20 @@ pub async fn list_comments(
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let comments = state.stores.artifact.comments(artifact_id).await?;
-    Ok(Json(comments.iter().map(CommentView::of).collect()))
+    let messages = state.stores.artifact.comment_messages(artifact_id).await?;
+    Ok(Json(
+        comments
+            .iter()
+            .map(|comment| {
+                CommentView::with_messages(
+                    comment,
+                    messages
+                        .iter()
+                        .filter(|message| message.comment_id == comment.id),
+                )
+            })
+            .collect(),
+    ))
 }
 
 pub async fn create_comment(
@@ -551,7 +775,7 @@ pub async fn update_comment(
         .update_comment(comment.artifact_id, comment_id, &text)
         .await?
         .ok_or(ArtifactError::CommentNotFound)?;
-    Ok(Json(CommentView::of(&updated)))
+    Ok(Json(comment_view(&state, &updated).await?))
 }
 
 pub async fn delete_comment(
@@ -568,7 +792,7 @@ pub async fn delete_comment(
         .delete_comment(comment.artifact_id, comment_id)
         .await?
         .ok_or(ArtifactError::CommentNotFound)?;
-    Ok(Json(CommentView::of(&deleted)))
+    Ok(Json(comment_view(&state, &deleted).await?))
 }
 
 /// 批量已读：返回新未读数（刚刚读过，所以恒为 0）。
@@ -585,6 +809,303 @@ pub async fn mark_comments_read(
         .mark_read(artifact_id, &principal.user_id)
         .await?;
     Ok(Json(json!({ "unread": 0 })))
+}
+
+// ---------------------------------------------------------------- 批次 4b：评论线程
+
+/// `POST /artifacts/{id}/comments/{comment_id}/messages`
+///
+/// 往评论线程追加一条回复（根评论正文不动），返回**整条评论**（带全部消息），
+/// 与 dsalpha 的 `CommentResponse` 一致。只有评论作者能回复，其余 403。
+pub async fn add_comment_message(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw, raw_comment)): AxumPath<(String, String)>,
+    Json(body): Json<CommentMessageBody>,
+) -> Result<Response, ArtifactError> {
+    let artifact_id = parse_uuid(&raw, "artifact_id")?;
+    let comment_id = parse_uuid(&raw_comment, "comment_id")?;
+    let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
+    let text = comment_text(body.body.as_deref())?;
+    let message_id = Uuid::now_v7();
+    let message = state
+        .stores
+        .artifact
+        .add_comment_message(
+            artifact_id,
+            comment_id,
+            message_id,
+            &principal.user_id,
+            &text,
+        )
+        .await?
+        .ok_or(ArtifactError::CommentNotFound)?;
+    let view = comment_view(&state, &comment).await?;
+    let location = format!(
+        "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/messages/{}",
+        message.id
+    );
+    let location = HeaderValue::from_str(&location)
+        .map_err(|_| ArtifactError::Internal("Content-Location 头非法".to_owned()))?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::CONTENT_LOCATION, location)],
+        Json(view),
+    )
+        .into_response())
+}
+
+/// `POST /artifacts/{id}/comments/{comment_id}/read`
+///
+/// 只把这一条标记为已读（不动同制品的其他评论）；重复调用幂等。
+/// 返回该评论标记后制品的未读数，方便调用方直接更新角标。
+pub async fn mark_comment_read(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((raw, raw_comment)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, ArtifactError> {
+    let artifact_id = parse_uuid(&raw, "artifact_id")?;
+    let comment_id = parse_uuid(&raw_comment, "comment_id")?;
+    load_artifact(&state, artifact_id).await?;
+    if !state
+        .stores
+        .artifact
+        .mark_comment_read(artifact_id, comment_id, &principal.user_id)
+        .await?
+    {
+        return Err(ArtifactError::CommentNotFound);
+    }
+    let unread = state
+        .stores
+        .artifact
+        .unread_count(artifact_id, &principal.user_id)
+        .await?;
+    Ok(Json(json!({
+        "comment_id": comment_id,
+        "unread": unread,
+    })))
+}
+
+/// `GET /artifacts/{id}/destinations`
+///
+/// v1 没有配置外部目标（批次 9 才有分发）：空列表 + `configured:false`。
+pub async fn list_destinations(
+    State(state): State<AppState>,
+    _principal: Principal,
+    AxumPath(raw): AxumPath<String>,
+) -> Result<Json<DestinationsView>, ArtifactError> {
+    let artifact_id = parse_uuid(&raw, "artifact_id")?;
+    load_artifact(&state, artifact_id).await?;
+    Ok(Json(DestinationsView {
+        artifact_id,
+        configured: false,
+        destinations: Vec::new(),
+    }))
+}
+
+/// 授权有效期：默认 1 小时，最小 1 分钟、最大 30 天。
+const DEFAULT_GRANT_SECONDS: i64 = 60 * 60;
+const MIN_GRANT_SECONDS: i64 = 60;
+const MAX_GRANT_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+/// `POST /artifacts/{id}/grant`
+///
+/// 发一个**只读、带过期**的访问码；`user_id` 可选（给了就绑到该用户，
+/// 用户不存在 404）。同一目标重复授权幂等：返回第一次那把码（200 而不是 201）。
+pub async fn create_grant(
+    State(state): State<AppState>,
+    _principal: Principal,
+    AxumPath(raw): AxumPath<String>,
+    body: Option<Json<GrantBody>>,
+) -> Result<Response, ArtifactError> {
+    let artifact_id = parse_uuid(&raw, "artifact_id")?;
+    load_artifact(&state, artifact_id).await?;
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+
+    if let Some(permission) = body.permission.as_deref()
+        && permission != "read"
+    {
+        return Err(ArtifactError::GrantReadOnly);
+    }
+    let expires_in = body.expires_in.unwrap_or(DEFAULT_GRANT_SECONDS);
+    if !(MIN_GRANT_SECONDS..=MAX_GRANT_SECONDS).contains(&expires_in) {
+        return Err(ArtifactError::GrantExpiry);
+    }
+    if let Some(user_id) = body.user_id.as_deref()
+        && state.stores.user.get(user_id).await?.is_none()
+    {
+        return Err(ArtifactError::UserNotFound(user_id.to_owned()));
+    }
+
+    let expires_at =
+        (Utc::now() + Duration::seconds(expires_in)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let (grant, created) = state
+        .stores
+        .artifact
+        .grant(
+            artifact_id,
+            body.user_id.as_deref(),
+            generate_share_code(),
+            expires_at,
+        )
+        .await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(GrantView::of(&grant))).into_response())
+}
+
+/// `POST /artifacts/{id}/left-out`
+///
+/// 最近一次发布**排除**了哪些文件、为什么（`.agents/`、单文件超限、二进制）。
+/// 从未发布过时 `version_seq` 为 null、列表为空——不猜当前目录。
+pub async fn list_left_out(
+    State(state): State<AppState>,
+    _principal: Principal,
+    AxumPath(raw): AxumPath<String>,
+) -> Result<Json<LeftOutView>, ArtifactError> {
+    let artifact_id = parse_uuid(&raw, "artifact_id")?;
+    let artifact = load_artifact(&state, artifact_id).await?;
+    let (version_seq, left_out) = if artifact.latest_seq > 0 {
+        let files = state
+            .stores
+            .artifact
+            .left_out(artifact_id, artifact.latest_seq)
+            .await?;
+        (Some(artifact.latest_seq), files)
+    } else {
+        (None, Vec::new())
+    };
+    Ok(Json(LeftOutView {
+        artifact_id,
+        version_seq,
+        left_out: left_out.iter().map(LeftOutFileView::of).collect(),
+    }))
+}
+
+/// `POST /artifacts/{id}/status`
+///
+/// v1 发布是同步的：版本在 = `ready`，版本缺失 = `failed`（`version_missing`）；
+/// `building` 只为将来的异步发布保留，v1 永不返回。
+pub async fn get_status(
+    State(state): State<AppState>,
+    _principal: Principal,
+    AxumPath(raw): AxumPath<String>,
+) -> Result<Json<ArtifactStatusView>, ArtifactError> {
+    let artifact_id = parse_uuid(&raw, "artifact_id")?;
+    let artifact = load_artifact(&state, artifact_id).await?;
+    let version = state.stores.artifact.latest_version(artifact_id).await?;
+    Ok(Json(match version {
+        Some(version) => ArtifactStatusView {
+            state: "ready",
+            updated_at: version.published_at.clone(),
+            version: Some(VersionView::of(&version)),
+            error: None,
+        },
+        None => ArtifactStatusView {
+            state: "failed",
+            version: None,
+            error: Some("version_missing"),
+            updated_at: artifact.updated_at,
+        },
+    }))
+}
+
+/// `GET /artifacts/threads/{thread_id}/queued-comments?after=&limit=`
+///
+/// 该线程绑定的制品上、当前用户还没读的评论，按创建时间升序。`after` 是上一页
+/// 返回的 `next_after`（RFC 3339）；线程不存在或不属于调用方一律 404。
+pub async fn list_queued_comments(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(raw_thread): AxumPath<String>,
+    Query(query): Query<QueuedCommentsQuery>,
+) -> Result<Json<QueuedCommentsView>, ArtifactError> {
+    let thread_id = raw_thread
+        .parse::<ThreadId>()
+        .map_err(|_| ArtifactError::ThreadNotFound)?;
+    if state.stores.thread.owner(thread_id).await?.as_deref() != Some(&principal.user_id) {
+        return Err(ArtifactError::ThreadNotFound);
+    }
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    let after = match query.after.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            DateTime::parse_from_rfc3339(raw).map_err(|_| ArtifactError::InvalidAfter)?;
+            Some(raw.to_owned())
+        }
+        _ => None,
+    };
+
+    let artifacts = state.stores.artifact.list_by_thread(thread_id).await?;
+    let mut items: Vec<(ArtifactComment, Artifact)> = Vec::new();
+    let mut messages: Vec<ArtifactCommentMessage> = Vec::new();
+    for artifact in artifacts {
+        let comments = state
+            .stores
+            .artifact
+            .unread_comments(artifact.id, &principal.user_id, after.as_deref(), limit)
+            .await?;
+        if comments.is_empty() {
+            continue;
+        }
+        messages.extend(state.stores.artifact.comment_messages(artifact.id).await?);
+        items.extend(
+            comments
+                .into_iter()
+                .map(|comment| (comment, artifact.clone())),
+        );
+    }
+    items.sort_by(|(left, _), (right, _)| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    items.truncate(limit);
+
+    let next_after = if items.len() == limit {
+        items.last().map(|(comment, _)| comment.created_at.clone())
+    } else {
+        None
+    };
+    let comments = items
+        .iter()
+        .map(|(comment, artifact)| QueuedCommentView {
+            comment: CommentView::with_messages(
+                comment,
+                messages
+                    .iter()
+                    .filter(|message| message.comment_id == comment.id),
+            ),
+            workspace_id: artifact.workspace_id,
+            artifact_path: artifact.path.clone(),
+            artifact_name: artifact.name.clone(),
+        })
+        .collect();
+    Ok(Json(QueuedCommentsView {
+        comments,
+        next_after,
+    }))
+}
+
+/// 读一条评论的全部消息（更新/删除/回复都返回"整条评论"）。
+async fn comment_view(
+    state: &AppState,
+    comment: &ArtifactComment,
+) -> Result<CommentView, ArtifactError> {
+    let messages = state
+        .stores
+        .artifact
+        .comment_messages(comment.artifact_id)
+        .await?;
+    Ok(CommentView::with_messages(
+        comment,
+        messages
+            .iter()
+            .filter(|message| message.comment_id == comment.id),
+    ))
 }
 
 async fn owned_open_comment(
@@ -690,4 +1211,19 @@ pub async fn publish_workspace_artifact(
             .map_err(|_| ArtifactError::Internal("Content-Location 头非法".to_owned()))?,
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_timestamp;
+
+    #[test]
+    fn parses_both_rfc3339_and_postgres_text_timestamps() {
+        // 内存实现（UTC，RFC 3339）。
+        assert!(parse_timestamp("2026-11-27T03:32:41.123456Z").is_some());
+        // PG 的 `timestamptz::text`：空格分隔、两位时区。
+        assert!(parse_timestamp("2026-11-27 03:32:41.123456+00").is_some());
+        assert!(parse_timestamp("2026-11-27 03:32:41+08").is_some());
+        assert!(parse_timestamp("not-a-time").is_none());
+    }
 }

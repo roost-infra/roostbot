@@ -35,8 +35,9 @@ pub use approval::{
     MemoryApprovalStore, NewApproval, PgApprovalStore, rfc3339,
 };
 pub use artifact::{
-    Artifact, ArtifactComment, ArtifactOrigin, ArtifactPatch, ArtifactStore, ArtifactVersion,
-    MemoryArtifactStore, NewArtifact, PgArtifactStore,
+    Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
+    ArtifactPatch, ArtifactStore, ArtifactVersion, LeftOutFile, LeftOutReason, MemoryArtifactStore,
+    NewArtifact, PgArtifactStore,
 };
 pub use automation::{
     Automation, AutomationExecution, AutomationFireJob, AutomationPatch, AutomationStore,
