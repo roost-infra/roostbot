@@ -1,0 +1,23 @@
+-- 删除死表 events（0033）。
+--
+-- 为什么删——不是"暂时不用"，是设计已经换了：
+--
+--   1. ADR 0003 当初把 events 定为"事件日志是回放的唯一真相"；同一天的
+--      ADR 0013 把职责拆开：`items` 是跨回合历史的真相，`events` 只服务
+--      run 内 SSE 回放。
+--   2. 实现最终选了**进程内**回放：`crates/roostbot-api/src/runs.rs` 的
+--      `MemoryFrameBus`（`tokio::broadcast` + 每 run 一个回放 `Vec<Frame>`）。
+--      帧从来没有落过库：`RunRepo::append_event` 当时全仓没有任何调用方，
+--      生产路径一次也没写过这张表（该函数已随本次提交删除）。
+--   3. 所以这张表既不是真相（真相在 items），也没有数据。留着只会让后来人
+--      误以为帧有持久化，或在排查回放问题时去查一张永远为空的表。
+--
+-- 如果将来需要"重启后精确回放流式帧"：
+--
+--   走 `FrameBus` 的**外部实现**（Redis Streams / NATS JetStream，见
+--   docs/design/frame-bus.md 与 crates/roostbot-frame），**不要重建这张表**。
+--   帧级持久化的位置是总线的后端，不是 `runs` 的附属表——增量、游标、保留期
+--   （总线契约第 1/2/4 条）属于总线，关系行存储不是它的形状。
+--
+-- 幂等：`if exists` 让手工重放安全；sqlx 本身每份迁移只 apply 一次。
+drop table if exists events;

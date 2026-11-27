@@ -7,8 +7,8 @@
 //!   以及**模型上下文**（`Vec<Message>`）；
 //! - [`RetentionPolicy`]：多久、多大之后可以归档（对应 Codex 的 rollout 冷压缩）。
 //!
-//! **items 是模型上下文的唯一真相**：events 表只用于 run 内回放，重连时读的是它；
-//! 跨回合的历史必须走 items。
+//! **items 是模型上下文的唯一真相**：run 内帧回放走 `FrameBus`（进程内，不落库；
+//! `events` 表已由 0033 删除）；跨回合的历史必须走 items。
 
 pub mod memory;
 pub mod pg;

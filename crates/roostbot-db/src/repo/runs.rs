@@ -179,22 +179,4 @@ impl RunRepo {
         .await?;
         Ok(row.map(|(id,)| RunId::from_uuid(id)))
     }
-
-    /// 追加事件。`(run_id, seq)` 是主键，重复序号会被数据库拒绝。
-    pub async fn append_event(
-        pool: &PgPool,
-        run_id: RunId,
-        seq: i64,
-        lane: &str,
-        payload: &serde_json::Value,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("insert into events (run_id, seq, lane, payload) values ($1, $2, $3, $4)")
-            .bind(run_id.as_uuid())
-            .bind(seq)
-            .bind(lane)
-            .bind(payload)
-            .execute(pool)
-            .await?;
-        Ok(())
-    }
 }

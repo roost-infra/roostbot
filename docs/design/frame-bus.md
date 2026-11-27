@@ -9,6 +9,9 @@
 
 这不是性能优化，是迟早要还的功能缺口。抽成 trait 之后，换实现不动业务代码。
 
+帧级持久化的正确位置是 FrameBus 的**外部实现**（下表的 NATS / Redis），不是
+`events` 表：后者从未接线，已由 `0033_drop_events.sql` 删除。
+
 ## 契约（六条）
 
 1. **序号单调**：同一 run 的 `Frame::seq` 严格递增，从 1 起；`after` = "只发 `seq > after`"。
