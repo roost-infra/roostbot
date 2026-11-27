@@ -125,7 +125,7 @@ CARGO_INCREMENTAL=0 cargo fmt --all || die "fmt 失败"
 # 注意：`cargo test <名字>` 是**测试名过滤**，不是选包——必须拼成 `-p <pkg>`。
 # 合并已经发生：用合并提交的父差集算受影响 crate（main...branch 此时为空，会退化成只测 api）。
 PKG_FLAGS=$(git diff --name-only HEAD^1 HEAD -- crates apps 2>/dev/null \
-  | awk -F/ '{ if ($1=="crates") print "roostbot-"$2; else if ($1=="apps" && $2=="server") print "roostbot-server"; else if ($1=="apps" && $2=="worker") print "roostbot-worker" }' \
+  | awk -F/ '{ if ($1=="crates") print ($2 ~ /^roostbot-/ ? $2 : "roostbot-"$2); else if ($1=="apps" && $2=="server") print "roostbot-server"; else if ($1=="apps" && $2=="worker") print "roostbot-worker" }' \
   | sort -u | awk '{printf "-p %s ", $0}')
 [[ -n "$PKG_FLAGS" ]] || PKG_FLAGS="-p roostbot-api"
 
