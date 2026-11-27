@@ -138,6 +138,12 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
         force: bool,
     ) -> Result<bool, StoreError>;
 
+    /// 解除父子关联（`DELETE /subagents/{name}`）：把 `parent_thread_id` 置空。
+    ///
+    /// **不删线程**：子代理的对话历史仍然是用户可读的事实（ADR 0013），
+    /// 只是不再出现在父线程的子代理列表里。返回是否改到了行。
+    async fn detach_parent(&self, thread_id: ThreadId) -> Result<bool, StoreError>;
+
     /// 行存在且已软删（`deleted_at` 非空）。
     ///
     /// `load` 对「不存在」与「已删」都返回 `NotFound`；起回合时需要把已删的线程
@@ -281,6 +287,9 @@ impl HistoryProjection {
                 // 交棒命令的输出是 UI 事实（`command_output`）；工具结果已经以
                 // `tool_result` 进过上下文，再注入一次会让同一条命令出现两遍。
                 | ItemKind::CommandOutput { .. }
+                // 子代理的完成通知是父线程的 UI/审计事实；子代理的结论已经由
+                // `wait_agent` 的 tool 结果进过上下文，再注入一次会重复。
+                | ItemKind::SubAgentResult { .. }
                 | ItemKind::Error { .. } => {}
             }
         }

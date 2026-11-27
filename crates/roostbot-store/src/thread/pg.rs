@@ -197,6 +197,12 @@ impl ThreadStore for PgThreadStore {
             .map_err(|err| db_error(&err))
     }
 
+    async fn detach_parent(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
+        ThreadRepo::detach_parent(&self.pool, thread_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
     async fn deleted(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
         ThreadRepo::is_deleted(&self.pool, thread_id)
             .await

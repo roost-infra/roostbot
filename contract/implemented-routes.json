@@ -860,6 +860,14 @@
     "path": "/api/v1/subagents/{name}/turns"
   },
   {
+    "method": "PUT",
+    "path": "/api/v1/subagents/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/subagents/{name}"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/keys"
   },

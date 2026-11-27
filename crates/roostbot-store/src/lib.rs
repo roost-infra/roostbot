@@ -23,6 +23,7 @@ pub mod memory;
 pub mod plugin;
 pub mod share_link;
 pub mod skill;
+pub mod subagent;
 pub mod thread;
 pub mod thread_meta;
 pub mod user;
@@ -83,6 +84,10 @@ pub use skill::{
     MAX_SKILL_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_SCOPE,
     MAX_SKILLS_TOTAL_BYTES, MemorySkillStore, NewSkill, PgSkillStore, SkillLimits, SkillPatch,
     SkillRecord, SkillStore, SkillStoreError,
+};
+pub use subagent::{
+    MAX_NAME_LEN, MemorySubAgentStore, NewSubAgent, PgSubAgentStore, SubAgentRecord,
+    SubAgentStatus, SubAgentStore, SubAgentStoreError,
 };
 pub use thread::{
     DeleteOutcome, HistoryProjection, MemoryThreadStore, PgThreadStore, ProjectionPolicy,

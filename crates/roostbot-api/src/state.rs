@@ -13,13 +13,14 @@ use roostbot_store::{
     IntegrationStore, MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
     MemoryAutomationStore, MemoryBotStore, MemoryComputerStore, MemoryIntegrationStore,
     MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
-    MemoryStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserStore,
-    MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
-    PgAutomationStore, PgBotStore, PgComputerStore, PgIntegrationStore, PgMarketStore, PgMcpStore,
-    PgPluginStore, PgShareLinkStore, PgSkillStore, PgThreadMetaStore, PgThreadStore,
-    PgUserCenterStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
-    ShareLinkStore, SkillStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserStore,
-    WorkspaceFilesStore, WorkspaceStore,
+    MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore,
+    MemoryUserCenterStore, MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore,
+    PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserStore,
+    PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
+    SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserStore, WorkspaceFilesStore,
+    WorkspaceStore,
 };
 use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
@@ -88,6 +89,10 @@ pub struct Stores {
     /// **只加这一个字段**：这四类数据生命周期相同（都跟着工作区走），
     /// 拆成四个 store 字段会让 `state.rs` 再次成为合并冲突点。
     pub files_meta: Arc<dyn WorkspaceFilesStore>,
+    /// 子代理登记表（短名字 / 并发槽位 / 深度）。批次 6c 新增。
+    ///
+    /// 子代理线程本身仍在 `thread` 里；这里只是运行层的登记与并发不变量。
+    pub subagent: Arc<dyn SubAgentStore>,
 }
 
 impl Stores {
@@ -119,6 +124,7 @@ impl Stores {
                 computers: Arc::new(PgComputerStore::new(pool.clone())),
                 thread_meta: Arc::new(PgThreadMetaStore::new(pool.clone())),
                 files_meta: Arc::new(PgWorkspaceFilesStore::new(pool.clone())),
+                subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -139,6 +145,7 @@ impl Stores {
                 computers: Arc::new(MemoryComputerStore::new()),
                 thread_meta: Arc::new(MemoryThreadMetaStore::new()),
                 files_meta: Arc::new(MemoryWorkspaceFilesStore::new()),
+                subagent: Arc::new(MemorySubAgentStore::new()),
             },
         }
     }
@@ -226,6 +233,7 @@ pub struct AppStateBuilder {
     computer: Option<Arc<dyn ComputerStore>>,
     thread_meta: Option<Arc<dyn ThreadMetaStore>>,
     files_meta: Option<Arc<dyn WorkspaceFilesStore>>,
+    subagent: Option<Arc<dyn SubAgentStore>>,
 }
 
 /// 沙箱 provider 的来源。
@@ -420,6 +428,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入子代理登记表（测试隔离并发槽位时用）。
+    #[must_use]
+    pub fn with_subagent_store(mut self, store: Arc<dyn SubAgentStore>) -> Self {
+        self.subagent = Some(store);
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> AppState {
         // 制品来源与工作区文件同源：`ROOSTBOT_WORKSPACES_DIR` 优先（历史部署），
@@ -471,6 +486,9 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.files_meta {
             stores.files_meta = store;
+        }
+        if let Some(store) = self.subagent {
+            stores.subagent = store;
         }
 
         let sandbox = match self.sandbox {
@@ -608,6 +626,7 @@ impl AppState {
             artifact_source: None,
             artifact_blobs: None,
             secrets: None,
+            subagent: None,
             sandbox: SandboxChoice::FromEnv,
             exec: None,
             command_jobs: None,

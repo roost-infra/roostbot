@@ -842,22 +842,40 @@ async fn subagents_are_read_from_thread_parent_links() {
     let other = harness.get(format!("/api/v1/subagents/{child}"), BOB).await;
     assert_eq!(other.status(), StatusCode::NOT_FOUND);
 
-    // 契约里是 PUT/DELETE：v1 只读，写方法一律 405。
-    for method in [Method::PUT, Method::DELETE] {
-        let response = harness
-            .call(
-                method.clone(),
-                format!("/api/v1/subagents/{child}"),
-                Some(ALICE),
-                Some(json!({ "enabled": true })),
+    // 批次 6c：写面接上了。这个 child 没有登记行（批次 9a 的旧形状），
+    // PUT 按"没有在跑的回合"幂等回 finished；DELETE 移除关联但保留线程。
+    let response = harness
+        .call(
+            Method::PUT,
+            format!("/api/v1/subagents/{child}"),
+            Some(ALICE),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["status"], json!("finished"));
+
+    let response = harness
+        .call(
+            Method::DELETE,
+            format!("/api/v1/subagents/{child}"),
+            Some(ALICE),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let listed = body_json(
+        harness
+            .get(
+                format!("/api/v1/subagents?parent_thread_id={parent}"),
+                ALICE,
             )
-            .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::METHOD_NOT_ALLOWED,
-            "子代理在 v1 是只读的"
-        );
-    }
+            .await,
+    )
+    .await;
+    assert_eq!(listed["subagents"], json!([]));
 }
 
 #[tokio::test]

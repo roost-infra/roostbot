@@ -118,6 +118,21 @@ impl ThreadRepo {
         Ok(rows > 0)
     }
 
+    /// 解除子代理的父子关联（`DELETE /subagents/{name}`）：只清 `parent_thread_id`。
+    ///
+    /// 线程本身保留（历史是事实）；返回是否真的改到了行。
+    pub async fn detach_parent(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
+        let rows = sqlx::query(
+            "update threads set parent_thread_id = null, updated_at = now() \
+             where id = $1 and parent_thread_id is not null and deleted_at is null",
+        )
+        .bind(thread_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(rows > 0)
+    }
+
     pub async fn get(pool: &PgPool, thread_id: ThreadId) -> Result<Option<ThreadRow>, sqlx::Error> {
         sqlx::query_as::<_, ThreadRow>(&format!(
             "select {THREAD_COLUMNS} from threads where id = $1 and deleted_at is null"
