@@ -437,7 +437,21 @@ pub async fn delete_thread(
     let thread_id = parse_thread_id(&raw_thread)?;
     owned_thread_id(&state, &principal, &thread_id).await?;
     match state.stores.thread.soft_delete(thread_id).await? {
-        DeleteOutcome::Deleted => Ok(StatusCode::NO_CONTENT),
+        DeleteOutcome::Deleted => {
+            // 软删不会触发外键的 `on delete set null`：主会话指向一条已删线程
+            // 会让 UI 点进去 404（批次 6d），所以显式清空。失败不拦删除
+            // （线程已经删了，重试也拿不到它），只记日志。
+            match state.stores.bots.clear_primary_thread(thread_id).await {
+                Ok(0) => {}
+                Ok(cleared) => {
+                    tracing::info!(%thread_id, cleared, "已清空指向该线程的 bot 主会话");
+                }
+                Err(err) => {
+                    tracing::warn!(%thread_id, error = %err, "清空 bot 主会话失败");
+                }
+            }
+            Ok(StatusCode::NO_CONTENT)
+        }
         DeleteOutcome::Busy => Err(thread_busy(thread_id)),
         DeleteOutcome::NotFound => Err(thread_not_found(thread_id)),
     }

@@ -42,10 +42,10 @@ pub struct TurnCtx<'a> {
     /// 这是"这一轮的身份能看见哪些记忆"的运行时载体：`workspace` = 只工作区记忆，
     /// `user` = 跨工作区的用户记忆，空 = 没有 bot 身份（legacy，不限制）。
     ///
-    /// **v1 的限制**：这里只承载范围，`CompositeFs` 的挂载点过滤还没接
-    /// （见 `roostbot-tools/src/fs/composite.rs`，批次 5b 注入工具面时一起做）。
-    /// 也就是说引擎**不会**因为 `memory_scopes` 少了某个范围就拒绝读写对应的
-    /// `.agents/*` 路径——不要把它当成已生效的隔离。
+    /// 装配方（`roostbot-api` 的 `turn_workspace_fs`）按它裁剪挂载点：不在集合里的
+    /// `.agents/*` 层读 404、写 403 `memory_scope_denied`
+    /// （见 `roostbot-tools/src/fs/composite.rs`）。引擎本身不做路径判断——
+    /// 隔离在**装配期**成形，工具层只看见被裁过的树。
     pub memory_scopes: Vec<String>,
     sink: &'a dyn AgentSink,
     seq: u64,

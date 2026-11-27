@@ -103,14 +103,18 @@ pub struct BotView {
     /// provider 的名字（不是密钥：密钥只在服务端环境里）。
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// 技能白名单：非空 = `.agents/skills` 只投影这些名字（空 = 全部已启用）。
     pub skills: Vec<String>,
     pub tools_allow: Vec<String>,
     pub tools_deny: Vec<String>,
     /// `ask` / `edits` / `auto` / `full`。
     pub approval: String,
+    /// 记忆范围：回合内裁剪 `.agents/*` 挂载点（空 = 不限制）。
     pub memory_scopes: Vec<String>,
     /// `active` / `paused`（paused 的 bot 不回答，见 `crate::bot_resolver`）。
     pub status: String,
+    /// 主会话线程：服务端在**第一次以这个 bot 开线程**时写入，线程被删时清空。
+    /// `PATCH /bots/{id}` 仍可显式改（三重语义：缺省 / null / 值）。
     pub primary_thread_id: Option<Uuid>,
     /// `user_id`（用户手建）或 `system`（Home 的 CoS）。
     pub created_by: String,

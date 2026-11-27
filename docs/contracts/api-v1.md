@@ -313,6 +313,7 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 |---|---|---|
 | 400 | `{"code": "path_invalid", "reason": "..."}` | 路径越界（`..`、绝对路径、符号链接逃逸）、路径为空、删根目录 |
 | 403 | `{"code": "write_denied"}` | `access=read_only` 下的写/删/上传；`workspace_write` 写到根目录外 |
+| 403 | `{"code": "memory_scope_denied", "scope": "user"}` | **agent 面**写 bot 未被授权（`bots.memory_scopes`）的记忆层；用户面（HTTP）不受 bot scopes 限制 |
 | 404 | `"..."` | 工作区不存在/非本人、文件或目录不存在 |
 | 409 | `{"code": "directory_not_empty"}` | 删除非空目录（递归删除不在此接口） |
 

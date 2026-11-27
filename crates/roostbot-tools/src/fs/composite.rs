@@ -21,6 +21,20 @@
 //! 3. **容量与写权限在这里判**：容量挂载点（[`Mount::with_limits`]）单条 / 总量
 //!    超限返回 [`ToolError::QuotaExceeded`]（HTTP 413 `memory_full`），**不静默截断**；
 //!    写挂载点还要过工作区 `access` 策略（`read_only` 时拒绝，见 [`CompositeFs::writable`]）。
+//!
+//! ## 被身份排除的挂载点（`bots.memory_scopes`）
+//!
+//! 一个 bot 可能只被允许看见其中一层记忆。装配方用 [`Mount::deny_scope`] 把
+//! **不授权**的层标成"隐藏"而不是干脆不挂载，原因有三：
+//!
+//! - **读/列按不存在回**（`NotFound`）：不泄露"那一层里有什么"，与真实缺文件同形；
+//! - **写单独报**（[`ToolError::MemoryScopeDenied`] → HTTP 403 `memory_scope_denied`）：
+//!   模型需要知道"这是范围问题"，而不是"路径写错了"；
+//! - **兜底后端不会接住**：不挂载会让 `.agents/user/x` 落到默认后端（工作区目录），
+//!   一旦用户真在工作区里建过 `.agents/user/`，隔离就漏了。隐藏层先把前缀吃掉。
+//!
+//! 隐藏只作用于**这个实例**（每请求/每回合按身份构造），不影响 HTTP 用户面
+//! （那个面按 principal 全量挂载）。
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
@@ -59,6 +73,8 @@ pub struct Mount {
     prefix: String,
     backend: Arc<dyn FileSystem>,
     limits: Option<FsLimits>,
+    /// 被身份排除的记忆层名（`user` / `workspace`）；`None` = 可见。
+    denied_scope: Option<String>,
 }
 
 impl Mount {
@@ -75,6 +91,7 @@ impl Mount {
             prefix,
             backend,
             limits: None,
+            denied_scope: None,
         }
     }
 
@@ -82,6 +99,15 @@ impl Mount {
     #[must_use]
     pub const fn with_limits(mut self, limits: FsLimits) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    /// 把这一层标成**身份未授权**（`bots.memory_scopes` 不含它）。
+    ///
+    /// 语义见模块文档：读/列按不存在回，写报 [`ToolError::MemoryScopeDenied`]。
+    #[must_use]
+    pub fn deny_scope(mut self, scope: impl Into<String>) -> Self {
+        self.denied_scope = Some(scope.into());
         self
     }
 
@@ -95,6 +121,12 @@ impl Mount {
         self.limits
     }
 
+    /// 被排除的层名；`None` = 这一层对本实例可见。
+    #[must_use]
+    pub fn denied_scope(&self) -> Option<&str> {
+        self.denied_scope.as_deref()
+    }
+
     #[must_use]
     pub fn backend(&self) -> &Arc<dyn FileSystem> {
         &self.backend
@@ -105,6 +137,8 @@ impl Mount {
 enum Route<'a> {
     /// 命中挂载点；`rel` 是**相对挂载根**的路径（根为 `.`）。
     Mount { mount: &'a Mount, rel: String },
+    /// 命中一个**被身份排除**的挂载点：这一层对本实例不存在。
+    Denied { mount: &'a Mount },
     /// 落到默认后端。
     Default(String),
 }
@@ -149,22 +183,19 @@ impl CompositeFs {
     ///
     /// 规范化在匹配**之前**做，所以 `.agents/user/../workspace/x` 这类路径不会
     /// 借前缀差异跳进另一个挂载点（直接按越界拒绝）。
+    ///
+    /// 命中被身份排除的挂载点时返回 [`Route::Denied`]：前缀已经被它吃掉，
+    /// **不会**落到默认后端（否则隔离会漏，见模块文档）。
     fn route<'a>(&'a self, rel: &str) -> Result<Route<'a>, ToolError> {
         let normalized = normalize_rel(rel)?;
         for mount in &self.mounts {
             if normalized == mount.prefix {
-                return Ok(Route::Mount {
-                    mount,
-                    rel: ".".to_owned(),
-                });
+                return Ok(mount_route(mount, ".".to_owned()));
             }
             if let Some(rest) = normalized.strip_prefix(&mount.prefix) {
                 // 边界必须是 `/`：`.agents/user2` 不是 `.agents/user` 的子路径。
                 if let Some(rest) = rest.strip_prefix('/') {
-                    return Ok(Route::Mount {
-                        mount,
-                        rel: rest.to_owned(),
-                    });
+                    return Ok(mount_route(mount, rest.to_owned()));
                 }
             }
         }
@@ -175,11 +206,35 @@ impl CompositeFs {
         }))
     }
 
-    /// `rel` 的第一段是否落在某个挂载点的路径上（`.agents` / `.agents/user` 这类虚拟目录）。
+    /// `rel` 的第一段是否落在某个**可见**挂载点的路径上
+    /// （`.agents` / `.agents/user` 这类虚拟目录）。
+    ///
+    /// 被排除的层不算：它们对本实例不存在，不该在父目录里露出名字。
     fn is_ancestor_of_mount(&self, rel: &str) -> bool {
         self.mounts
             .iter()
+            .filter(|mount| mount.denied_scope.is_none())
             .any(|mount| mount_under(&mount.prefix, rel).is_some())
+    }
+
+    /// 这个路径是否落在某个被排除的层之下（含层根本身）。
+    ///
+    /// 用来把默认后端里真实存在的 `.agents/user/…` 也滤掉：不挂载不等于看不见，
+    /// 工作区目录里可能真有同名的用户自建目录。
+    fn denied_at(&self, rel: &str) -> Option<&str> {
+        self.mounts
+            .iter()
+            .filter(|mount| mount.denied_scope.is_some())
+            .find(|mount| under_prefix(rel, &mount.prefix))
+            .and_then(|mount| mount.denied_scope.as_deref())
+    }
+
+    /// 列目录时：`entry`（相对当前 `rel`）是否属于某个被排除的层。
+    ///
+    /// 例：列 `.agents` 时，真实目录里的 `user` 若被排除就不该出现。
+    fn entry_is_denied(&self, rel: &str, entry: &str) -> bool {
+        let path = join(rel, entry);
+        self.denied_at(&path).is_some()
     }
 
     /// 容量检查。`Ok(())` 才允许写到后端。
@@ -226,6 +281,8 @@ impl FileSystem for CompositeFs {
             Route::Mount { mount, rel: inner } => {
                 mount.backend.read_file(&inner, offset, limit).await
             }
+            // 读被排除的层 = 不存在：不泄露那一层里有什么。
+            Route::Denied { .. } => Err(denied_not_found(rel)),
             Route::Default(inner) => self.default.read_file(&inner, offset, limit).await,
         }
     }
@@ -249,6 +306,11 @@ impl FileSystem for CompositeFs {
                 }
                 mount.backend.write_file(&inner, content, create_dirs).await
             }
+            // 写被排除的层要**明确**报范围问题（HTTP 403 `memory_scope_denied`）：
+            // 与"工作区只读"（`Refused` → `write_denied`）是两件事。
+            Route::Denied { mount } => Err(scope_denied(
+                mount.denied_scope.as_deref().unwrap_or_default(),
+            )),
             Route::Default(inner) => self.default.write_file(&inner, content, create_dirs).await,
         }
     }
@@ -256,8 +318,13 @@ impl FileSystem for CompositeFs {
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
         let normalized = normalize_rel(rel)?;
         let depth = depth.max(1);
-        if let Route::Mount { mount, rel: inner } = self.route(&normalized)? {
-            return mount.backend.list_dir(&inner, depth).await;
+        match self.route(&normalized)? {
+            Route::Mount { mount, rel: inner } => {
+                return mount.backend.list_dir(&inner, depth).await;
+            }
+            // 列被排除的层 = 不存在。
+            Route::Denied { .. } => return Err(denied_not_found(rel)),
+            Route::Default(_) => {}
         }
         // 没命中挂载点，但这个目录可能是挂载点的祖先（例如 `.agents`）：
         // 把默认后端的目录项与虚拟挂载目录合并，否则模型看不到 `.agents/user`。
@@ -272,6 +339,8 @@ impl FileSystem for CompositeFs {
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
         let normalized = normalize_rel(rel)?;
         match self.route(&normalized)? {
+            // 删被排除的层 = 不存在（连"有没有"都不确认）。
+            Route::Denied { .. } => Err(denied_not_found(rel)),
             Route::Mount { mount, rel: inner } => {
                 if inner == "." {
                     return Err(ToolError::InvalidArgs(format!(
@@ -300,6 +369,8 @@ impl FileSystem for CompositeFs {
     async fn usage(&self, rel: &str) -> Result<Option<super::Usage>, ToolError> {
         match self.route(rel)? {
             Route::Mount { mount, rel: inner } => mount.backend.usage(&inner).await,
+            // 计量也不暴露被排除的层（`None` = 这个后端不参与计量）。
+            Route::Denied { .. } => Ok(None),
             Route::Default(inner) => self.default.usage(&inner).await,
         }
     }
@@ -315,6 +386,7 @@ impl CompositeFs {
         let mut truncated = false;
 
         // 1) 默认后端可能真有这个目录（用户自己建过 `.agents`），有就合并进来。
+        //    被身份排除的层即使在真实目录里存在也要滤掉（隔离不能靠"刚好没建"）。
         match self.default.list_dir(&normalized_or_root(rel), depth).await {
             Ok(listing) => {
                 entries = listing.entries;
@@ -324,11 +396,15 @@ impl CompositeFs {
             Err(ToolError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
+        entries.retain(|entry| !self.entry_is_denied(rel, &entry.path));
 
-        // 2) 挂载点在这一层的"第一段"目录项。
+        // 2) 挂载点在这一层的"第一段"目录项。被排除的层不出现。
         let mut seen: BTreeSet<String> = entries.iter().map(|entry| entry.path.clone()).collect();
         let mut virtual_dirs: BTreeSet<String> = BTreeSet::new();
         for mount in &self.mounts {
+            if mount.denied_scope.is_some() {
+                continue;
+            }
             let Some(rest) = mount_under(&mount.prefix, rel) else {
                 continue;
             };
@@ -386,7 +462,9 @@ impl CompositeFs {
     }
 
     fn mount_at(&self, prefix: &str) -> Option<&Mount> {
-        self.mounts.iter().find(|mount| mount.prefix == prefix)
+        self.mounts
+            .iter()
+            .find(|mount| mount.prefix == prefix && mount.denied_scope.is_none())
     }
 }
 
@@ -457,6 +535,37 @@ fn mount_under<'a>(prefix: &'a str, rel: &str) -> Option<&'a str> {
     }
     let rest = prefix.strip_prefix(rel)?;
     rest.strip_prefix('/')
+}
+
+/// 命中挂载点后按"是否被身份排除"分派。
+fn mount_route(mount: &Mount, rel: String) -> Route<'_> {
+    if mount.denied_scope.is_some() {
+        Route::Denied { mount }
+    } else {
+        Route::Mount { mount, rel }
+    }
+}
+
+/// 读/列/删一个被排除的层：**按不存在回**（不泄露里面有什么）。
+fn denied_not_found(rel: &str) -> ToolError {
+    ToolError::NotFound(format!("路径不存在: {rel}"))
+}
+
+/// 写一个被排除的层：明确报范围问题（HTTP 403 `memory_scope_denied`）。
+fn scope_denied(scope: &str) -> ToolError {
+    ToolError::MemoryScopeDenied(scope.to_owned())
+}
+
+/// `path` 是否等于 `prefix` 或位于它之下（边界必须是 `/`）。
+///
+/// 与 [`mount_under`] 方向相反：那个问"`rel` 是不是 `prefix` 的祖先"，
+/// 这个问"`path` 是不是 `prefix` 的子路径"。
+fn under_prefix(path: &str, prefix: &str) -> bool {
+    if path == prefix {
+        return true;
+    }
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalized_or_root(rel: &str) -> String {
@@ -564,6 +673,123 @@ mod tests {
             }
             CompositeFs::new(self.default.fs(), mounts, writable)
         }
+
+        /// 只有 `visible` 列出的层可见；其余层标成"身份未授权"（`memory_scopes`）。
+        fn composite_scoped(&self, visible: &[&str]) -> CompositeFs {
+            let visible = |scope: &str| visible.contains(&scope);
+            let user = Mount::new(USER_MEMORY_PREFIX, self.user.fs());
+            let user = if visible("user") {
+                user
+            } else {
+                user.deny_scope("user")
+            };
+            let workspace = Mount::new(WORKSPACE_MEMORY_PREFIX, self.workspace.fs());
+            let workspace = if visible("workspace") {
+                workspace
+            } else {
+                workspace.deny_scope("workspace")
+            };
+            CompositeFs::new(
+                self.default.fs(),
+                vec![user, workspace, Mount::new(SKILLS_PREFIX, self.skills.fs())],
+                true,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_mount_reads_as_missing_and_writes_name_the_scope() {
+        let fixture = Fixture::new();
+        // user 层被排除；workspace 层照旧。写入用后端自己的句柄（agent 面看不见）。
+        fixture
+            .user
+            .fs()
+            .write_file("secret.md", "用户记忆", true)
+            .await
+            .expect("直接写用户层");
+        let fs = fixture.composite_scoped(&["workspace"]);
+
+        let err = fs
+            .read_file(".agents/user/secret.md", 1, None)
+            .await
+            .expect_err("被排除的层读不到");
+        assert!(
+            matches!(err, ToolError::NotFound(_)),
+            "读按不存在回（不泄露内容）: {err:?}"
+        );
+        assert!(
+            fs.list_dir(".agents/user", 1).await.is_err(),
+            "被排除的层列不出来"
+        );
+
+        let err = fs
+            .write_file(".agents/user/x.md", "x", true)
+            .await
+            .expect_err("被排除的层写不进");
+        assert!(
+            matches!(err, ToolError::MemoryScopeDenied(ref scope) if scope == "user"),
+            "写要明确报范围: {err:?}"
+        );
+        assert!(!fixture.user.path.join("x.md").exists(), "拒绝时不能落盘");
+
+        // 可见的那一层不受影响。
+        fs.write_file(".agents/workspace/ok.md", "ok", true)
+            .await
+            .expect("workspace 层应可写");
+        assert_eq!(
+            fs.read_file(".agents/workspace/ok.md", 1, None)
+                .await
+                .expect("workspace 层应可读")
+                .content,
+            "ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_mount_disappears_from_listings_even_if_it_exists_on_disk() {
+        let fixture = Fixture::new();
+        // 工作区里**真的**有一个 `.agents/user/` 目录（用户自建）：隐藏层不能靠
+        // "刚好没建"来保证隔离，父目录列表也要把它滤掉。
+        let default = fixture.default.fs();
+        default
+            .write_file(".agents/user/fake.md", "工作区里的同名目录", true)
+            .await
+            .expect("在默认后端建同名目录");
+
+        let fs = fixture.composite_scoped(&["workspace"]);
+        let agents = fs.list_dir(".agents", 1).await.expect("列 .agents");
+        let names: Vec<&str> = agents
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["skills", "workspace"],
+            "user 不该出现: {names:?}"
+        );
+
+        // 深度展开同样不泄露。
+        let agents2 = fs.list_dir(".agents", 2).await.expect("列两层");
+        let paths: Vec<&str> = agents2
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert!(
+            !paths.iter().any(|path| path.starts_with("user")),
+            "{paths:?}"
+        );
+
+        // 两个层都被排除时，`.agents` 只剩 skills。
+        let none = fixture.composite_scoped(&[]);
+        let agents = none.list_dir(".agents", 1).await.expect("列 .agents");
+        let names: Vec<&str> = agents
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(names, vec!["skills"], "{names:?}");
     }
 
     #[tokio::test]

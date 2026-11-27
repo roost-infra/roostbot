@@ -58,10 +58,13 @@ pub struct Bot {
     /// 工具黑名单：**永远**压过 allow。
     pub tools_deny: Vec<String>,
     pub approval: ApprovalMode,
-    /// 记忆范围（`workspace` / `user` / …）。v1 只进运行时上下文，见 `TurnCtx`。
+    /// 记忆范围（`workspace` / `user`）。回合内按它裁剪 `.agents/*` 挂载点
+    /// （批次 6d）：空 = 不限制（v1 兼容语义），非空 = 白名单。
     pub memory_scopes: Vec<String>,
     pub status: BotStatus,
-    /// 这个身份的主会话线程（v1 只存与回显，没有"自动重开"逻辑）。
+    /// 这个身份的主会话线程（批次 6d）：第一次以它开线程时写入，
+    /// 线程被删时清空。**只写一次**（`where primary_thread_id is null`），
+    /// 之后由 `GET /bots/{id}` 回显给 UI。
     pub primary_thread_id: Option<Uuid>,
     /// 谁建的：`user_id` = 用户手建；`system` = 服务端派生的 CoS。
     pub created_by: String,
@@ -437,6 +440,26 @@ pub trait BotStore: Send + Sync + std::fmt::Debug {
     /// 幂等由数据库的部分唯一索引收敛（[`NewBot::role`] 固定为 CoS）：
     /// 并发懒创建只会留下一行，输的一方拿到赢家的行。`bot.id` 只在真正插入时生效。
     async fn ensure_chief_of_staff(&self, bot: NewBot) -> Result<Bot, BotStoreError>;
+
+    /// 把主会话线程定成 `thread_id`（批次 6d）：**只在为空时写**。
+    ///
+    /// 返回 `true` = 本次写入；`false` = 已经有主会话（不覆盖），或 bot 不存在 / 已软删。
+    /// 并发语义：`primary_thread_id is null` 是 CAS 条件，同一 bot 的两个"第一回合"
+    /// 只有一个能拿到主会话——不会出现两轮互相覆盖、主会话来回跳。
+    async fn set_primary_thread(
+        &self,
+        bot_id: Uuid,
+        thread_id: roostbot_core::ThreadId,
+    ) -> Result<bool, BotStoreError>;
+
+    /// 清空指向 `thread_id` 的主会话，返回清掉的行数。
+    ///
+    /// 线程删除是**软删**，外键的 `on delete set null` 不会触发，所以由调用方
+    /// （`DELETE /threads/{id}`）显式调用：`primary_thread_id` 不能指向已删线程。
+    async fn clear_primary_thread(
+        &self,
+        thread_id: roostbot_core::ThreadId,
+    ) -> Result<u64, BotStoreError>;
 
     // --------------------------------------------------------------- rooms
 

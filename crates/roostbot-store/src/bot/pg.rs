@@ -282,6 +282,22 @@ impl BotStore for PgBotStore {
         Ok(bot_from_row(row))
     }
 
+    async fn set_primary_thread(
+        &self,
+        bot_id: Uuid,
+        thread_id: ThreadId,
+    ) -> Result<bool, BotStoreError> {
+        BotRepo::set_primary_thread(&self.pool, bot_id, thread_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn clear_primary_thread(&self, thread_id: ThreadId) -> Result<u64, BotStoreError> {
+        BotRepo::clear_primary_thread(&self.pool, thread_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
     async fn create_room(&self, room: Room, members: &[Uuid]) -> Result<Room, BotStoreError> {
         let row = RoomRepo::create(
             &self.pool,
