@@ -178,6 +178,21 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 单独一个方法而不是 `load`：`sync_session_system` 只要这一个字符串，
     /// 为它读整条线程不值得。
     async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError>;
+
+    /// 每个 turn 的**首条 item 的 seq**，按 seq 升序（= 回合的阅读顺序）。
+    ///
+    /// `GET /threads/{id}?before_turn=N` 用它把"第 N 个回合"翻译成排他游标：
+    /// 第 N 个回合的首 seq 就是 `seq < 首 seq` 的上界，也就是"第 N 个回合之前
+    /// 的全部 item"。N 的编号与 `GET /threads/{id}/turns` 的 `turn_index` 同源
+    /// （1 起、按首条 item 的 seq 排序）。
+    ///
+    /// 单独一个方法而不是 `load` 整条线程再分组：长线程上翻一页不该读 5000 条
+    /// （PG 实现就是一条 `group by turn_id` 的聚合查询）。
+    async fn turn_start_seqs(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(roostbot_core::TurnId, u64)>, StoreError>;
+
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError>;
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError>;
 
@@ -348,6 +363,27 @@ pub(crate) fn finish_page(
         None
     };
     (items, next_cursor, prev_cursor)
+}
+
+/// 由 items（任意顺序）算每个 turn 的首条 item 的 seq，按 seq 升序。
+///
+/// 这是 `before_turn` 的锚点：第 N 组的 seq 就是"第 N 个回合"在
+/// `GET /threads/{id}/turns` 里的 `turn_index`。内存实现直接分组；PG 实现用
+/// 同样的语义写成一条聚合查询（`group by turn_id` + `min(seq)`），两条路径的
+/// 结果由契约测试对拍。
+pub(crate) fn turn_start_seqs(items: &[Item]) -> Vec<(roostbot_core::TurnId, u64)> {
+    let mut starts: Vec<(roostbot_core::TurnId, u64)> = Vec::new();
+    for item in items {
+        let Some(seq) = item.seq else {
+            continue; // 没有落库 seq 的 item 不属于可翻页的历史
+        };
+        if starts.iter().any(|(turn_id, _)| *turn_id == item.turn_id) {
+            continue;
+        }
+        starts.push((item.turn_id, seq));
+    }
+    starts.sort_by_key(|(_, seq)| *seq);
+    starts
 }
 
 /// 一个 turn 的视图。
@@ -865,6 +901,7 @@ mod tests {
                 turn_id,
                 ItemKind::ApprovalRequest {
                     reason: "要下单".into(),
+                    action: "place_order".into(),
                     payload: serde_json::json!({}),
                     decision: None,
                 },

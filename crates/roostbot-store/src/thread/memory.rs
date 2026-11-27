@@ -215,6 +215,18 @@ impl ThreadStore for MemoryThreadStore {
             }))
     }
 
+    async fn turn_start_seqs(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(roostbot_core::TurnId, u64)>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        Ok(super::turn_start_seqs(&entry.items))
+    }
+
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads.entry(thread_id).or_default();

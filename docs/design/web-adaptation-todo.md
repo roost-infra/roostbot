@@ -246,3 +246,38 @@ P0.0 → P0.3/P0.4 → P1（FE 已完成，等 BE 收口）→ P2 → P3 → P4
 适配层因此把 `_eventId` 归一成**数字 seq**，游标原文另存 `_cursor`，重连走 `?after=<seq>`。
 
 > 任何"用事件 id 排序"的地方，都要先确认 id 的**数值语义**，不能用字符串比较。
+
+---
+
+# 8. P1.5 交付记录（`feat/p15-protocol`）
+
+上面 6 个缺口全部**加字段/加参数**，不动协议语义；旧帧（缺字段）仍可读，
+新帧对旧客户端是"多一个不认识的键"（忽略即可）。
+
+| # | 缺口 | 状态 | 线上字段 / 语义 | 落点 |
+|---|---|---|---|---|
+| 1 | `ItemDelta` 不带 `kind` | ✅ | `item_delta.kind`：item 类型名（`agent_message` / `reasoning`），与 `ItemKind::type_name()` 同源；缺省空串 = 未知 | `roostbot-protocol` 的 `Notification::ItemDelta`；`roostbot-wire` 的 `WireMapper`（`open_text` 记住类型名）|
+| 2 | `ApprovalRequest` 不带 `action` | ✅ | `action`：**工具名**（`AgentEvent::ApprovalRequested.action` 原值），不是中文 `reason`；非工具审批（打断）空串；旧帧空串 | `ItemKind::ApprovalRequest`；wire 的请求/作答两帧共用同一份原件（`open_approvals` 存 reason+action+payload）|
+| 3 | `InboxSpliced` 不带 `text` | ✅ | `inbox_spliced.text`：steer 的正文；回合边界的 `queued` 取走是空串（正文由新回合自己的 user item 落）；旧帧空串 | `Notification::InboxSpliced`；wire 原样转发引擎事件的 `text` |
+| 4 | `turn_completed` 无 token 汇总 | ✅ | `token_totals: {input_tokens, output_tokens}`，**从 `usage` 派生**（不新增计数）；`usage` 保持完整形状（含缓存读/写）；未知时字段不出现 | `Notification::TurnCompleted` + `TokenTotals::from_usage`；wire 在 `RunFinished` 填 |
+| 5 | `GET /runs/{id}` 不返回 `turn_id` | ✅ | `turn_id`：`runs.turn_id` 列（迁移 `0019`）原样透出；准入后、`TurnStarted` 落库前是 `null`（**不需要**从 items 反查）| `routes/threads.rs` 的 `run_view`；`roostbot-db::repo::runs::Run` 补读到这一列；client `RunView.turn_id` |
+| 6 | 分页只认 `seq`，前端用 `before_turn` | ✅ | `GET /threads/{id}?before_turn=N&limit=K`：`turn_index < N` 的**最后 K 条**（升序）。实现：`turn_index`（1 起、按回合首条 item 的 seq）= 存储层 `turn_start_seqs`（PG 一条 `group by turn_id` + `min(seq)`）→ 第 N 个回合的首 seq 作 `before` 上界 → 走现有 `load_page` | `routes/threads.rs`（`HistoryQuery.before_turn` / `turn_anchor`）；`ThreadStore::turn_start_seqs`（内存 + PG）；`ItemRepo::turn_start_seqs` |
+
+`before_turn` 的边界（都有测试）：
+
+- 与 `before` **或** `after` 同时给 → **400 `cursor_conflict`**（以前被静默忽略，前端翻旧页"成功但没动"）；
+- 第 1 个回合之前 / `before_turn=0` / 超出末回合 → **200 空页**（拿不到锚点时不猜"整条线程都算之前"）；
+- 线程不存在仍然是 404（空页不等于"线程可以不存在"）。
+
+**前端跟进（下一批）**：
+
+- `projectFrame` 的 `item_delta` 分支改读 `frame.kind`（不再依赖 `FrameHint`；hint 留作旧帧兜底）；
+- `approvalInterrupt` 用 `item.action` 判卡片分支，删掉从中文 `reason` 反解的 `toolNameFromReason`；
+- `inbox_spliced` 的 `steering_delivered.messages[]` 用 `frame.text` 填（现在发的是空投递）；
+- `projectFrame` 的 `turn_completed` 分支把 `token_totals`/`usage` 一起投影成 `run_end`（前端 `run_end` 只读 `token_totals`）；
+- 翻旧页带 `before_turn`（`GET /threads/{id}`），冲突时按 `detail.code = cursor_conflict` 处理。
+
+> **口径提醒**：dsalpha 的 `run_end.token_totals` 是**线程累计**；我们给的是**本回合**
+> `usage` 的同源值（`turn_completed` 一直是回合级）。适配层要么按回合求和，
+> 要么保持读 `usage`——两种都行，但不能把"回合量"直接当"线程量"显示。
+

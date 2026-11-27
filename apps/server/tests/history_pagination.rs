@@ -331,6 +331,95 @@ async fn assert_store_contract(store: &dyn ThreadStore) {
     assert_eq!(seqs(&window), vec![6, 7, 8]);
 }
 
+/// `turn_start_seqs`：每个回合的首个 seq，按 seq 升序（`before_turn` 的锚点）。
+///
+/// 两个实现必须给出同一组锚点：内存是"遍历 items 分组"，PG 是一条
+/// `group by turn_id` + `min(seq)` 的聚合。
+async fn assert_turn_start_contract(store: &dyn ThreadStore) {
+    // 空线程（有 turn 行、没有 item）：空表，不是 NotFound。
+    let (empty_thread, _) = seed(store, 0).await;
+    let empty = store
+        .turn_start_seqs(empty_thread)
+        .await
+        .expect("读空线程的回合锚点");
+    assert!(empty.is_empty(), "没有 item 就没有锚点");
+
+    // 3 个回合 × 2 条 item → 首 seq = 1 / 3 / 5。
+    let thread_id = ThreadId::now();
+    store
+        .create(thread(thread_id), OWNER)
+        .await
+        .expect("建线程");
+    let mut turn_ids = Vec::new();
+    for index in 1..=3_u32 {
+        let run_id = RunId::now();
+        let turn_id = TurnId::now();
+        turn_ids.push(turn_id);
+        store.begin_run(thread_id, run_id).await.expect("抢占回合");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        let items = (0..2)
+            .map(|offset| message(turn_id, index as usize * 10 + offset))
+            .collect();
+        store
+            .append(thread_id, ThreadEvent::ItemsUpserted { run_id, items })
+            .await
+            .expect("写 items");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收尾回合");
+    }
+
+    let starts = store.turn_start_seqs(thread_id).await.expect("读回合锚点");
+    assert_eq!(
+        starts.iter().map(|(_, seq)| *seq).collect::<Vec<_>>(),
+        vec![1, 3, 5],
+        "每个回合的首个 seq，按 seq 升序"
+    );
+    assert_eq!(
+        starts
+            .iter()
+            .map(|(turn_id, _)| *turn_id)
+            .collect::<Vec<_>>(),
+        turn_ids,
+        "锚点按回合的阅读顺序排列（= turn_index 的顺序）"
+    );
+
+    // before_turn 的用法：第 2 个回合的首 seq = 3 → `seq < 3` 只剩第 1 回合。
+    let first_turn = store
+        .load_page(
+            thread_id,
+            PageCursor {
+                after: None,
+                before: Some(starts[1].1),
+            },
+            10,
+        )
+        .await
+        .expect("用锚点翻旧页");
+    assert_eq!(seqs(&first_turn), vec![1, 2]);
+}
+
 /// 5000 条线程只读一页：返回条数 = limit（不是 5000），统计仍能读出总量。
 async fn seed_and_read_one_page(store: &dyn ThreadStore) -> ThreadId {
     const TOTAL: usize = 5_000;
@@ -360,6 +449,7 @@ async fn seed_and_read_one_page(store: &dyn ThreadStore) -> ThreadId {
 async fn memory_store_matches_pagination_contract() {
     let store = MemoryThreadStore::new();
     assert_store_contract(&store).await;
+    assert_turn_start_contract(&store).await;
     let thread_id = seed_and_read_one_page(&store).await;
 
     // 长线程翻到中段也只返回一页，且方向、游标正确。
@@ -391,6 +481,7 @@ async fn pg_store_matches_memory_pagination_contract() {
     let store = PgThreadStore::new(pool.clone());
 
     assert_store_contract(&store).await;
+    assert_turn_start_contract(&store).await;
     let thread_id = seed_and_read_one_page(&store).await;
 
     // #8 的直接断言：SQL 侧一页只取 `limit + 1` 行（多的一条用于判断方向）。

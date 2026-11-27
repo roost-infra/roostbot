@@ -15,7 +15,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use roostbot_core::{ItemId, RunId, ThreadId};
+use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::Item;
 use roostbot_protocol::{Frame, Turn, TurnStatus, frame_id};
 use serde::Deserialize;
@@ -230,6 +230,11 @@ async fn ensure_existing_thread(
 /// 历史即 items：`{ thread, turns, items, next_cursor, prev_cursor }`，items 按
 /// `seq` **升序**。默认返回**最新一页**；`before` 往更旧翻、`after` 往更新翻，
 /// 两个游标都是排他 seq。`turns` 由本页 items 派生（PG 没有 turns 表）。
+///
+/// 也接受 `before_turn=N`（dsalpha 的翻旧页写法）：返回 `turn_index < N` 的
+/// **最后 `limit` 条** item（升序）。`before_turn` 与 `before` / `after` 是同一
+/// 维度的不同坐标，同时给回 400 `cursor_conflict`（绝不静默忽略——那正是
+/// 前端翻旧页看似成功、实际原地不动的成因）。
 pub async fn get_thread(
     State(state): State<AppState>,
     principal: Principal,
@@ -239,10 +244,16 @@ pub async fn get_thread(
     let thread_id = parse_thread_id(&thread_id)?;
     // `after` / `before` 是同一维度的两个方向，同时给没有确定语义。
     if query.after.is_some() && query.before.is_some() {
-        return Err(ApiError::bad_request_with(json!({
-            "code": "cursor_conflict",
-            "message": "after 与 before 不能同时使用：一次只朝一个方向翻页",
-        })));
+        return Err(cursor_conflict(
+            "after 与 before 不能同时使用：一次只朝一个方向翻页",
+        ));
+    }
+    // `before_turn` 是"翻旧页"的另一种坐标（回合序号而不是 seq）。两者同时给
+    // 无法判断以哪个为准，不能挑一个用（旧行为就是忽略前者，前端翻页无效）。
+    if query.before_turn.is_some() && (query.before.is_some() || query.after.is_some()) {
+        return Err(cursor_conflict(
+            "before_turn 与 before/after 不能同时使用：回合序号与 seq 游标只取一个",
+        ));
     }
     // 归属与软删：别人的、已删的、从未存在的都回同一个 404 对象，
     // 不区分「不存在」与「无权查看」（避免被当成存在性探针）。
@@ -252,6 +263,10 @@ pub async fn get_thread(
     }
     // SQL 侧游标分页：只读需要的一页（`limit + 1` 行封顶），不再全量加载后切片。
     let page_request = roostbot_core::PageRequest::normalized(query.limit, query.after);
+    let before = match query.before_turn {
+        Some(turn_index) => turn_before_cursor(&state, thread_id, turn_index).await?,
+        None => query.before,
+    };
     let stored = state
         .stores
         .thread
@@ -259,7 +274,7 @@ pub async fn get_thread(
             thread_id,
             roostbot_store::thread::PageCursor {
                 after: page_request.after,
-                before: query.before,
+                before,
             },
             page_request.limit as usize,
         )
@@ -306,6 +321,45 @@ pub struct HistoryQuery {
     /// 只返回 `seq < before` 的 item（向更旧方向翻页，聊天界面向上加载）。
     #[serde(default)]
     pub before: Option<u64>,
+    /// 只返回 `turn_index < before_turn` 的最后 `limit` 条 item（dsalpha 的翻旧页写法）。
+    ///
+    /// `turn_index` 是 `GET /threads/{id}/turns` 的编号（1 起、按回合首条 item
+    /// 的 seq 排序）。与 `before` / `after` 同时给是 400 `cursor_conflict`
+    /// （以前被静默忽略，前端翻旧页因此"成功但没动"）。
+    #[serde(default)]
+    pub before_turn: Option<u32>,
+}
+
+/// 一次翻页请求里两个坐标（seq 游标 / 回合序号）冲突时的唯一错误。
+fn cursor_conflict(message: &str) -> ApiError {
+    ApiError::bad_request_with(json!({
+        "code": "cursor_conflict",
+        "message": message,
+    }))
+}
+
+/// `before_turn=N` → `before` 游标（排他 seq）。
+///
+/// 第 N 个回合的首条 item 的 seq 就是上界：`seq < 首 seq` 恰好是第 N 个回合
+/// 之前的**全部** item（首 seq 属于第 N 回合，所以不会把它带进来）。
+///
+/// 找不到第 N 个回合（`N = 0`，或 N 超过末回合）时给 `Some(0)`：没有 item 的
+/// seq 小于 0，于是得到**空页**（200）。这里刻意不把"拿不到锚点"解释成
+/// "整条线程都算第 N 回合之前"——前端只有在拿到真实 `turn_index` 时才会用它
+/// 翻页，猜错时回空页比回全量更能暴露问题。
+async fn turn_before_cursor(
+    state: &AppState,
+    thread_id: ThreadId,
+    turn_index: u32,
+) -> Result<Option<u64>, ApiError> {
+    let starts = state.stores.thread.turn_start_seqs(thread_id).await?;
+    Ok(Some(turn_anchor(&starts, turn_index).unwrap_or(0)))
+}
+
+/// 纯函数：`turn_index`（1 起）→ 该回合首条 item 的 seq。
+fn turn_anchor(starts: &[(TurnId, u64)], turn_index: u32) -> Option<u64> {
+    let position = usize::try_from(turn_index).ok()?.checked_sub(1)?;
+    starts.get(position).map(|(_, seq)| *seq)
 }
 
 /// 由 items 派生出 turn 列表。
@@ -482,25 +536,35 @@ pub async fn get_run(
     let db = state.db()?;
     let run = roostbot_db::RunRepo::get(db, run_id).await?;
     match run {
-        Some(run) => {
-            // 命中率是派生值：从 `runs.usage` 的 JSON 里读分子分母，与
-            // `turn_completed.cache_hit_ratio` 同一口径（`Usage::cache_hit_ratio`）。
-            let cache_hit_ratio = run.usage.as_ref().and_then(cache_hit_ratio_from_json);
-            Ok(Json(json!({
-                "run_id": run.id,
-                "thread_id": run.thread_id,
-                "status": run.status,
-                "error": run.error,
-                // 回合用量（含 cache_read_tokens / cache_write_tokens）。旧库没有这一列时
-                // 是 null；有就是 `Usage` 的完整形状，与 `turn_completed.usage` 同源。
-                "usage": run.usage,
-                // 前缀缓存命中率（`cache_read / input`）；旧库没有用量时是 null。
-                "cache_hit_ratio": cache_hit_ratio,
-            }))
-            .into_response())
-        }
+        Some(run) => Ok(Json(run_view(&run)).into_response()),
         None => Err(ApiError::NotFound("run 不存在".to_owned())),
     }
+}
+
+/// `GET /runs/{id}` 的响应形状。
+///
+/// 单独一个函数是为了可测：路由要数据库，而 `turn_id` 的映射（NULL → `null`，
+/// 有值 → 字符串）不需要数据库就能断言。
+fn run_view(run: &roostbot_db::Run) -> serde_json::Value {
+    json!({
+        "run_id": &run.id,
+        "thread_id": &run.thread_id,
+        // 这个 run 服务的回合（`runs.turn_id`，`TurnStarted` 落库时补齐）。
+        //
+        // 取消流程拿它直接 `POST /threads/{id}/turns/{turn_id}/interrupt`，
+        // 省掉一次"先 GET …/turns 找最新回合"的往返——那个往返有竞态（两次
+        // 读之间可能又开了一回合）。旧行 / 刚准入还没落 turn 时是 `null`。
+        "turn_id": run
+            .turn_id
+            .map(|turn_id| TurnId::from_uuid(turn_id).to_string()),
+        "status": &run.status,
+        "error": &run.error,
+        // 回合用量（含 cache_read_tokens / cache_write_tokens）。旧库没有这一列时
+        // 是 null；有就是 `Usage` 的完整形状，与 `turn_completed.usage` 同源。
+        "usage": &run.usage,
+        // 前缀缓存命中率（`cache_read / input`）；旧库没有用量时是 null。
+        "cache_hit_ratio": run.usage.as_ref().and_then(cache_hit_ratio_from_json),
+    })
 }
 
 /// 从 `runs.usage` 的 JSON 形状派生前缀缓存命中率。
@@ -573,5 +637,61 @@ mod seq_tests {
         assert_eq!(turns[0].id, first);
         assert_eq!(turns[1].id, second);
         assert_eq!(turns[1].index, 2);
+    }
+
+    /// P1.5 #6：`before_turn=N` 的锚点是第 N 个回合的**首条 seq**。
+    ///
+    /// `turn_index` 与 `GET /threads/{id}/turns` 同源（1 起、按首 seq 排序）；
+    /// 0 / 超出末回合没有锚点（调用方把 `None` 变成空页，不是全量）。
+    #[test]
+    fn before_turn_anchor_is_the_first_seq_of_that_turn() {
+        let starts = [
+            (TurnId::now(), 1_u64),
+            (TurnId::now(), 5),
+            (TurnId::now(), 9),
+        ];
+        assert_eq!(turn_anchor(&starts, 1), Some(1));
+        assert_eq!(turn_anchor(&starts, 2), Some(5));
+        assert_eq!(turn_anchor(&starts, 3), Some(9));
+
+        // 不存在的回合：0 与超出末回合都没有锚点。
+        assert_eq!(turn_anchor(&starts, 0), None);
+        assert_eq!(turn_anchor(&starts, 4), None);
+        assert_eq!(turn_anchor(&[], 1), None);
+    }
+
+    /// P1.5 #5：`GET /runs/{id}` 的响应带 `turn_id`（`runs.turn_id` 原样透出）。
+    ///
+    /// 路由要数据库（无库 503），所以这里断言的是响应构造函数：`turn_id`
+    /// 有值 → 字符串，旧行（NULL）→ `null`。`DATABASE_URL` 存在时
+    /// `apps/server/tests/runs_turn_id.rs` 还走一次真路由（含 SQL 选列）。
+    #[test]
+    fn run_view_exposes_turn_id() {
+        let turn_id = TurnId::now();
+        let run = roostbot_db::Run {
+            id: uuid::Uuid::now_v7(),
+            thread_id: uuid::Uuid::now_v7(),
+            turn_id: Some(turn_id.as_uuid()),
+            status: "running".to_owned(),
+            error: None,
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+            usage: None,
+        };
+        let view = run_view(&run);
+        assert_eq!(
+            view["turn_id"].as_str(),
+            Some(turn_id.to_string().as_str()),
+            "turn_id 必须是这个 run 的回合"
+        );
+        assert_eq!(view["status"], "running");
+
+        // 准入后、TurnStarted 落库前：列是 NULL → JSON null（不是空串）。
+        let pending = roostbot_db::Run {
+            turn_id: None,
+            ..run
+        };
+        let view = run_view(&pending);
+        assert_eq!(view["turn_id"], serde_json::Value::Null);
     }
 }

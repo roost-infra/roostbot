@@ -46,6 +46,13 @@ pub struct RunView {
     pub status: String,
     #[serde(default)]
     pub error: Option<String>,
+    /// 这个 run 服务的回合（`runs.turn_id`）。
+    ///
+    /// 取消流程拿它直接打 `POST …/turns/{turn_id}/interrupt`，不必先查最新回合。
+    /// `serde(default)`：旧服务端没有这个字段 → `None`；run 刚准入、`TurnStarted`
+    /// 还没落库时也是 `None`。
+    #[serde(default)]
+    pub turn_id: Option<roostbot_core::TurnId>,
 }
 
 #[cfg(test)]
@@ -76,5 +83,26 @@ mod tests {
             "018f0000-0000-7000-8000-000000000001"
         );
         assert_eq!(parsed.location, None);
+    }
+
+    /// P1.5 #5：`GET /runs/{id}` 的 `turn_id` 可读；旧服务端没有这个字段也能读。
+    #[test]
+    fn run_view_carries_turn_id_when_present() {
+        let json = r#"{"run_id":"018f0000-0000-7000-8000-000000000000",
+                       "thread_id":"018f0000-0000-7000-8000-000000000001",
+                       "status":"running",
+                       "turn_id":"018f0000-0000-7000-8000-000000000002"}"#;
+        let parsed: RunView = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed.turn_id.expect("新服务端必须带 turn_id").to_string(),
+            "018f0000-0000-7000-8000-000000000002"
+        );
+
+        // 旧服务端 / 刚准入还没落 turn：字段缺失 → None（不是解析失败）。
+        let old = r#"{"run_id":"018f0000-0000-7000-8000-000000000000",
+                      "thread_id":"018f0000-0000-7000-8000-000000000001",
+                      "status":"running"}"#;
+        let parsed: RunView = serde_json::from_str(old).expect("旧响应应可读");
+        assert_eq!(parsed.turn_id, None);
     }
 }

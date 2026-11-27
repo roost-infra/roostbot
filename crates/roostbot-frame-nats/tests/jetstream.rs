@@ -38,6 +38,7 @@ fn delta_frame(run_id: RunId, thread_id: ThreadId, delta: &str) -> Frame {
         Notification::ItemDelta {
             item_id: ItemId::now(),
             delta: delta.to_owned(),
+            kind: "agent_message".to_owned(),
         },
     )
 }
@@ -137,6 +138,7 @@ async fn emit_live_seq_follows_engine_frames() {
     let live_notification = Notification::ItemDelta {
         item_id: ItemId::now(),
         delta: "subagent".to_owned(),
+        kind: "agent_message".to_owned(),
     };
     let live = bus
         .emit_live(run_id, live_notification.clone())
