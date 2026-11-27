@@ -21,6 +21,26 @@
   },
   {
     "method": "GET",
+    "path": "/api/auth/models"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/invitations/redeem"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/invitations/redeem"
+  },
+  {
+    "method": "POST",
+    "path": "/api/auth/connected-apps/revoke-all"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/connected-apps/revoke-all"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/workspaces"
   },
   {
@@ -262,6 +282,14 @@
   {
     "method": "POST",
     "path": "/api/v1/threads/{thread_id}/turns/{turn_id}/interrupt"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/turns"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/cancel"
   },
   {
     "method": "GET",

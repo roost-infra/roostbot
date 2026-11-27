@@ -22,7 +22,7 @@ use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{RunId, ThreadId, TurnId, WorkspaceId};
 use roostbot_protocol::item::{Item, ItemKind, ThreadSettings};
 use roostbot_protocol::{Notification, Thread, Turn, TurnStatus, frame_id};
 use roostbot_store::{Bot, Room, RoomRound};
@@ -115,6 +115,90 @@ pub struct RoomView {
     pub created_at: String,
     pub updated_at: String,
     pub members: Vec<RoomMemberView>,
+    // ---------------------------------------------------------------- P2.1
+    /// 房间公告。v1 的 `rooms` 表没有这一列（只有 id/owner_id/name/thread_id），
+    /// 也没有写它的接口 → 空串（前端读空串 = "没有公告"），不回显编造内容。
+    pub bulletin: String,
+    /// 主持人 bot。v1 没有"主持人"这个角色（`room_members` 没有 role 列；
+    /// 每轮由请求里指定的 bot 或第一个成员回答）→ `null`。
+    pub host_bot_id: Option<Uuid>,
+    /// 最高日志 seq，与 `GET /rooms/{id}/log` 的 `latest_seq` 同口径。
+    pub latest_seq: u64,
+    /// 最新一条消息的预览（截断到 [`PREVIEW_CHARS`] 个字符）；没有消息 → `null`。
+    pub preview: Option<String>,
+    /// 最新一轮的 id（最新一条消息所属的 turn）。
+    pub round_id: Option<TurnId>,
+    /// 最新一轮的状态，前端词表 `queued|running|failed|finished`。
+    ///
+    /// v1 只分得出两种：有在跑的 run → `"running"`；否则有轮次 → `"finished"`。
+    /// **失败/取消不单独报**：`room_rounds` 不存结果，`load_tail` 也不带 turns，
+    /// 现算要读整条线程或多一次查询——按 `finished`（"这一轮结束了"）报。
+    pub round_status: Option<&'static str>,
+    /// 房间的会话线程挂在哪个工作区（线程行的 `workspace_id`）。
+    pub workspace_id: Option<WorkspaceId>,
+    /// 房间状态。v1 没有归档功能 → 恒 `"active"`（前端词表 active/archived）。
+    pub status: &'static str,
+}
+
+/// 列表预览的截断长度（**字符**，不是字节：中文一条消息就 3 字节/字）。
+const PREVIEW_CHARS: usize = 200;
+/// 取"最新一条消息"的投影窗口大小。
+///
+/// 房间列表按房间数放大，**不能**用 `load`（长线程会读满 5000 条）：这里只要
+/// 最后几条就够算 `latest_seq` / `preview` / `round_id`。
+const PREVIEW_WINDOW: usize = 5;
+
+/// 房间列表/详情要算的那几个派生字段（一次 `load_tail` + 一次 `running_run`）。
+struct RoomFacts {
+    latest_seq: u64,
+    preview: Option<String>,
+    round_id: Option<TurnId>,
+    round_status: Option<&'static str>,
+    workspace_id: Option<WorkspaceId>,
+}
+
+async fn room_facts(state: &AppState, room: &Room) -> Result<RoomFacts, BotError> {
+    let stored = state
+        .stores
+        .thread
+        .load_tail(room.thread_id, PREVIEW_WINDOW)
+        .await?;
+    let latest_seq = stored
+        .items
+        .iter()
+        .filter_map(|item| item.seq)
+        .max()
+        .unwrap_or(0);
+    // 会话级 system 是模型上下文事实，不是房间消息：预览与轮次都跳过它。
+    let newest = stored
+        .items
+        .iter()
+        .filter(|item| !matches!(item.kind, ItemKind::SystemMessage { .. }))
+        .max_by_key(|item| item.seq.unwrap_or(0));
+    let preview = newest.map(|item| truncate_chars(&item_content(item), PREVIEW_CHARS));
+    let round_id = newest.map(|item| item.turn_id);
+    let running = state.stores.thread.running_run(room.thread_id).await?;
+    let round_status = if running.is_some() {
+        Some("running")
+    } else if round_id.is_some() {
+        Some("finished")
+    } else {
+        None
+    };
+    Ok(RoomFacts {
+        latest_seq,
+        preview,
+        round_id,
+        round_status,
+        workspace_id: stored.thread.as_ref().map(|thread| thread.workspace_id),
+    })
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    text.chars().take(max).collect()
 }
 
 async fn member_views(state: &AppState, room_id: Uuid) -> Result<Vec<RoomMemberView>, BotError> {
@@ -135,6 +219,7 @@ async fn member_views(state: &AppState, room_id: Uuid) -> Result<Vec<RoomMemberV
 }
 
 async fn room_view(state: &AppState, room: &Room) -> Result<RoomView, BotError> {
+    let facts = room_facts(state, room).await?;
     Ok(RoomView {
         room_id: room.id,
         owner_id: room.owner_id.clone(),
@@ -143,6 +228,14 @@ async fn room_view(state: &AppState, room: &Room) -> Result<RoomView, BotError> 
         created_at: room.created_at.clone(),
         updated_at: room.updated_at.clone(),
         members: member_views(state, room.id).await?,
+        bulletin: String::new(),
+        host_bot_id: None,
+        latest_seq: facts.latest_seq,
+        preview: facts.preview,
+        round_id: facts.round_id,
+        round_status: facts.round_status,
+        workspace_id: facts.workspace_id,
+        status: "active",
     })
 }
 
@@ -591,7 +684,22 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
             "status",
         ),
     };
-    let content = match &item.kind {
+    let content = item_content(item);
+    json!({
+        "seq": item.seq,
+        "room_id": room_id,
+        "round_id": item.turn_id,
+        "sender_type": sender_type,
+        "sender_id": sender_id,
+        "kind": kind,
+        "content": content,
+        "created_at": Value::Null,
+    })
+}
+
+/// item → 一段可读正文。日志行与房间列表预览共用这一处，避免两边措辞漂移。
+fn item_content(item: &Item) -> String {
+    match &item.kind {
         ItemKind::UserMessage { text }
         | ItemKind::AgentMessage { text }
         | ItemKind::Reasoning { text }
@@ -645,17 +753,7 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
                 format!("命令 {status}: {tail}")
             }
         }
-    };
-    json!({
-        "seq": item.seq,
-        "room_id": room_id,
-        "round_id": item.turn_id,
-        "sender_type": sender_type,
-        "sender_id": sender_id,
-        "kind": kind,
-        "content": content,
-        "created_at": Value::Null,
-    })
+    }
 }
 
 /// `POST /api/v1/rooms/{room_id}/messages` —— 起一轮，202。

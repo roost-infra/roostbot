@@ -1,34 +1,45 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 WorkspacesResponse / Workspace），不是从后端生成。P0.0 只放必需字段；config/resource_tier/dir_name/computer_id 等 P2.1 再补。",
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 WorkspacesResponse / Workspace，不是从后端生成）。P2.1：Workspace 的 config/resource_tier/dir_name/computer_id/previous_dir_names 已实现，全部进 required；`total`/`offset` 是条件字段（只有知道总数时才回），留在 optional。",
   "endpoint": "GET /api/v1/workspaces",
-  "source": "apps/web/src/types/api.ts::WorkspacesResponse, Workspace",
+  "source": "apps/web/src/types/api.ts::WorkspacesResponse, Workspace；消费方 apps/web/src/hooks/useWorkspaces.ts",
   "required": {
     "workspaces": [
       {
         "workspace_id": "018f0000-0000-7000-8000-000000000002",
+        "id": "018f0000-0000-7000-8000-000000000002",
+        "owner_id": "user-alice-token",
         "name": "home",
-        "is_home": true
+        "is_home": true,
+        "description": null,
+        "access": "workspace_write",
+        "status": "ready",
+        "root_path": "/tmp/roostbot/workspaces/018f0000-0000-7000-8000-000000000002",
+        "config": {},
+        "resource_tier": null,
+        "dir_name": "018f0000-0000-7000-8000-000000000002",
+        "computer_id": null,
+        "previous_dir_names": [],
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z"
       }
-    ]
-  },
-  "optional": {
+    ],
     "items": [
       {
         "id": "018f0000-0000-7000-8000-000000000002",
         "workspace_id": "018f0000-0000-7000-8000-000000000002",
         "name": "home",
-        "is_home": true,
-        "description": null,
-        "status": "ready",
-        "config": {},
-        "resource_tier": null,
-        "dir_name": null,
-        "computer_id": null,
-        "created_at": "2026-01-01T00:00:00.000Z",
-        "updated_at": "2026-01-01T00:00:00.000Z"
+        "is_home": true
       }
     ],
-    "next_cursor": null,
-    "total": 1
+    "next_cursor": null
+  },
+  "optional": {
+    "$comment": "total/offset 只在'存储里所有行都装进了这一页'时才出现（服务端没有 count 查询，硬数出来的总数会被并发写立刻作废）。前端 WorkspacesResponse.total 本来就是可选的，两种都要 tolerate。quota 是既有字段（v1 固定值），前端不读。",
+    "total": 1,
+    "offset": 0,
+    "quota": {
+      "storage_bytes": 5368709120,
+      "used_bytes": 0
+    }
   }
 }

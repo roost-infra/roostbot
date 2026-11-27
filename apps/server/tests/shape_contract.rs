@@ -20,7 +20,8 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::{AppState, ModelCatalog, router};
-use roostbot_core::{Env, Settings};
+use roostbot_core::{ComputerId, Env, Settings};
+use roostbot_store::{ComputerKind, NewComputer, ResourceTier};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -98,6 +99,7 @@ fn check_shape(actual: &Value, required: &Value, path: &str) -> Result<(), Strin
 
 struct Harness {
     app: Router,
+    state: AppState,
     _dir: tempfile::TempDir,
 }
 
@@ -121,7 +123,8 @@ impl Harness {
             .with_catalog(Arc::new(ModelCatalog::dev_echo()))
             .build();
         Self {
-            app: router(state),
+            app: router(state.clone()),
+            state,
             _dir: dir,
         }
     }
@@ -195,6 +198,8 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "thread-list",
         "thread-detail",
         "workspace-list",
+        "computer-list",
+        "room-list",
         "models",
     ] {
         let document = load_fixture(name);
@@ -288,6 +293,70 @@ async fn workspace_list_response_matches_fixture() {
     let (status, body) = harness.send("GET", "/api/v1/workspaces", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_fixture("workspace-list", &body);
+}
+
+/// 电脑列表：**必须真有一台机器**，否则 `computers: []` 会让数组断言空转通过。
+///
+/// 直接往存储里种一行（不走 `POST /computers`）：这里只要形状，不需要 provider；
+/// `status = creating` 也让运行时字段（arch/disk/…）落在诚实的那一侧——`null`。
+#[tokio::test]
+async fn computer_list_response_matches_fixture() {
+    let harness = Harness::new();
+    // 令牌派生的 user_id 从 Home 的 owner_id 拿，避免再抄一份 "user-<token>" 的规则。
+    let (status, home) = harness.send("POST", "/api/v1/workspaces/home", None).await;
+    assert_eq!(status, StatusCode::OK, "建 Home 失败: {home}");
+    let owner_id = home["owner_id"].as_str().expect("Home 必须有 owner_id");
+    harness
+        .state
+        .stores
+        .computers
+        .create(NewComputer {
+            id: ComputerId::now(),
+            user_id: owner_id.to_owned(),
+            kind: ComputerKind::Docker,
+            name: "形状契约机器".to_owned(),
+            description: None,
+            resource_tier: ResourceTier::Standard,
+            is_always_on: false,
+            os_platform: None,
+            os_image: None,
+            region: None,
+            root_dir: roostbot_api::computers::DEFAULT_ROOT_DIR.to_owned(),
+            provider_config: json!({}),
+        })
+        .await
+        .expect("种一台机器");
+
+    let (status, body) = harness.send("GET", "/api/v1/computers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["computers"].as_array().map(Vec::len),
+        Some(1),
+        "种了一台就必须列出一台: {body}"
+    );
+    assert_fixture("computer-list", &body);
+}
+
+/// 房间列表：先建一个房间，理由同上（空的 `rooms: []` 会让断言空转）。
+#[tokio::test]
+async fn room_list_response_matches_fixture() {
+    let harness = Harness::new();
+    let (status, room) = harness
+        .send(
+            "POST",
+            "/api/v1/rooms",
+            Some(json!({ "name": "形状契约房间" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建房间失败: {room}");
+    let (status, body) = harness.send("GET", "/api/v1/rooms", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["rooms"].as_array().map(Vec::len),
+        Some(1),
+        "建了一个房间就必须列出一个: {body}"
+    );
+    assert_fixture("room-list", &body);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # 批次 02：用户中心
 
-> 状态：**已完成** ｜ 契约内路由 28 条：✅ 27 ／ ☐ 1 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 28 条：✅ 28 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：无
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -20,7 +20,7 @@
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
-| ☐ | `GET` | `/api/auth/models` | web/src/hooks/usePlatformModels.ts:27 |
+| ✅ | `GET` | `/api/auth/models` | web/src/hooks/usePlatformModels.ts:27 |
 | ✅ | `POST` | `/api/v1/auth/sync` | web/src/contexts/AuthContext.tsx:132 |
 | ✅ | `GET` | `/api/v1/models` | web/src/api/model.ts:28 |
 | ✅ | `POST` | `/api/v1/users` | web/src/pages/Dashboard/utils/api.ts:256 |

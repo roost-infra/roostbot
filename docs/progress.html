@@ -52,12 +52,12 @@
 重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
-  <div class="card"><b>283 / 342</b><span>契约命中（82.7%）</span></div>
-  <div class="card"><b>29</b><span>待实现</span></div>
-  <div class="card"><b>12</b><span>已取代（设计如此）</span></div>
+  <div class="card"><b>286 / 342</b><span>契约命中（83.6%）</span></div>
+  <div class="card"><b>28</b><span>待实现</span></div>
+  <div class="card"><b>10</b><span>已取代（设计如此）</span></div>
   <div class="card"><b>15</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>3</b><span>待确认（券商/交易域）</span></div>
-  <div class="card"><b>25</b><span>新增接口（总表外）</span></div>
+  <div class="card"><b>29</b><span>新增接口（总表外）</span></div>
 </div>
 
 <table>
@@ -86,8 +86,8 @@
 <tr>
       <td>02 用户中心</td>
       <td>28</td>
-      <td>27</td>
-      <td><div class="bar"><i style="width:96%"></i></div><span class="pct">96%</span></td>
+      <td>28</td>
+      <td><div class="bar"><i style="width:100%"></i></div><span class="pct">100%</span></td>
       <td><a href="./batches/batch-02-users.md">batch-02</a></td>
     </tr>
 <tr>
@@ -100,8 +100,8 @@
 <tr>
       <td>03 线程、回合与审批</td>
       <td>32</td>
-      <td>17</td>
-      <td><div class="bar"><i style="width:53%"></i></div><span class="pct">53%</span></td>
+      <td>19</td>
+      <td><div class="bar"><i style="width:59%"></i></div><span class="pct">59%</span></td>
       <td><a href="./batches/batch-03-threads-approvals.md">batch-03</a></td>
     </tr>
 <tr>
@@ -446,11 +446,11 @@
     </details>
 <details >
       <summary>02 用户中心 <span class="muted">(28)</span></summary>
-      <ul class="rows"><li class="row todo">
-          <span class="ic">☐</span>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/api/auth/models</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row done">
@@ -684,11 +684,11 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row replaced">
-          <span class="ic">⇄</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/threads/{thread_id}/cancel</span>
-          <span class="b replaced">已取代</span>
+          <span class="b done">已实现</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
 <li class="row todo">
@@ -831,11 +831,11 @@
           <span class="b replaced">已取代</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
-<li class="row replaced">
-          <span class="ic">⇄</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/turns</span>
-          <span class="b replaced">已取代</span>
+          <span class="b done">已实现</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
 <li class="row done">
@@ -2622,7 +2622,7 @@
     </details>
 
 <details>
-  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(25)</span></summary>
+  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(29)</span></summary>
   <ul class="rows">
     <li class="row done"><span class="ic">✅</span>
           <code>DELETE</code>
@@ -2710,7 +2710,23 @@
           <span class="b done">已实现</span></li>
 <li class="row done"><span class="ic">✅</span>
           <code>POST</code>
+          <span class="path">/api/auth/connected-apps/revoke-all</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/api/auth/invitations/redeem</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
           <span class="path">/approvals/{}/answer</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/connected-apps/revoke-all</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/invitations/redeem</span>
           <span class="b done">已实现</span></li>
 <li class="row done"><span class="ic">✅</span>
           <code>POST</code>
