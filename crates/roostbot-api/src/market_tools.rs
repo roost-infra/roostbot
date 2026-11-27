@@ -2,13 +2,16 @@
 //!
 //! 三件事，都只做在这一层：
 //!
-//! 1. **能力门禁**：[`deps`] 看 `ROOSTBOT_MARKET_BASE_URL` 有没有配置。没配置就
-//!    回 [`MarketToolsDeps::unavailable`]，`roostbot_tools::with_market_tools`
+//! 1. **能力门禁**：[`deps`] 决定数据源：配了 `ROOSTBOT_MARKET_BASE_URL` 用
+//!    [`ProxyGateway`]；没配且原生 provider 可用（未设
+//!    `ROOSTBOT_MARKET_DISABLED=1`）用 [`NativeGateway`]（东方财富）；两者都
+//!    没有才回 [`MarketToolsDeps::unavailable`]，`roostbot_tools::with_market_tools`
 //!    原样返回 registry —— 模型看不到注定 503 的工具（与 `routes/features.rs`
 //!    的 `market` 能力位同一判定）。
 //! 2. **薄包装**：[`ProxyGateway`] 把 [`MarketRequest`] 翻成上游路径 + query +
-//!    TTL，再走 `market::proxy::forward`。缓存 / 429 退避 / stale 降级全部复用
-//!    代理层，这里**不建 reqwest 客户端**、不算任何指标。
+//!    TTL，再走 `market::proxy::forward`；[`NativeGateway`] 直接把同一请求交给
+//!    `roostbot_market::MarketProvider`。缓存 / 429 退避 / stale 降级全部复用
+//!    下层，这里**不建 reqwest 客户端**、不算任何指标。
 //! 3. **错误翻译**：代理层的 [`MarketError`] → [`MarketGatewayError`]（工具层再把
 //!    它翻成模型能读懂的 `market_*` 工具错误，见 `roostbot_tools::market`）。
 //!
@@ -29,6 +32,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::Method;
+use roostbot_market::{InstrumentKind, MarketProvider, SnapshotKind};
 use roostbot_tools::{
     MarketGateway, MarketGatewayError, MarketKind, MarketReply, MarketRequest, MarketToolsDeps,
 };
@@ -50,16 +54,23 @@ const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
 /// 行情工具的装配依赖。
 ///
-/// `market` 能力 = `ROOSTBOT_MARKET_BASE_URL` 已配置。未配置时返回不可用依赖，
-/// [`roostbot_tools::with_market_tools`] 不会注册任何行情工具。
+/// 数据源优先级与 `/market-data/*` 路由一致：
+/// 1. 配了 `ROOSTBOT_MARKET_BASE_URL` → [`ProxyGateway`]（原有行为）；
+/// 2. 没配且原生 provider 可用 → [`NativeGateway`]（东方财富，无需 key）；
+/// 3. 两者都没有（`ROOSTBOT_MARKET_DISABLED=1`）→ 不注册任何行情工具。
 #[must_use]
 pub fn deps(state: &AppState) -> MarketToolsDeps {
-    if state.settings.market_base_url.is_none() {
-        return MarketToolsDeps::unavailable();
+    if state.settings.market_base_url.is_some() {
+        return MarketToolsDeps::enabled(Arc::new(ProxyGateway {
+            state: state.clone(),
+        }));
     }
-    MarketToolsDeps::enabled(Arc::new(ProxyGateway {
-        state: state.clone(),
-    }))
+    if let Some(provider) = state.market_provider.as_ref() {
+        return MarketToolsDeps::enabled(Arc::new(NativeGateway {
+            provider: Arc::clone(provider),
+        }));
+    }
+    MarketToolsDeps::unavailable()
 }
 
 /// 把工具层的"要什么"接到代理层的一次 `forward`。
@@ -108,6 +119,45 @@ impl MarketGateway for ProxyGateway {
             });
         }
         decode_envelope(&bytes)
+    }
+}
+
+/// 原生数据源（东方财富）的薄包装：同一套 [`MarketRequest`]，不走 HTTP 代理，
+/// 直接调 `roostbot_market`。缓存 / stale / 错误分类由 provider 负责。
+#[derive(Debug)]
+struct NativeGateway {
+    provider: Arc<roostbot_market::EastmoneyProvider>,
+}
+
+#[async_trait]
+impl MarketGateway for NativeGateway {
+    async fn fetch(&self, request: MarketRequest) -> Result<MarketReply, MarketGatewayError> {
+        let envelope = match request {
+            MarketRequest::Snapshots { kind, symbols } => {
+                let kind = match kind {
+                    MarketKind::Stocks => SnapshotKind::Stocks,
+                    MarketKind::Indexes => SnapshotKind::Indexes,
+                };
+                self.provider.snapshots(kind, &symbols).await
+            }
+            MarketRequest::Daily {
+                kind,
+                symbol,
+                from,
+                to,
+            } => {
+                let kind = match kind {
+                    MarketKind::Stocks => InstrumentKind::Stock,
+                    MarketKind::Indexes => InstrumentKind::Index,
+                };
+                self.provider
+                    .daily_range(kind, &symbol, from.as_deref(), to.as_deref())
+                    .await
+            }
+            MarketRequest::MarketStatus => self.provider.market_status().await,
+        }
+        .map_err(map_native_error)?;
+        decode_value(&envelope)
     }
 }
 
@@ -167,6 +217,11 @@ fn decode_envelope(bytes: &Bytes) -> Result<MarketReply, MarketGatewayError> {
         serde_json::from_slice(bytes).map_err(|err| MarketGatewayError::Invalid {
             message: format!("代理响应不是 JSON：{err}"),
         })?;
+    decode_value(&envelope)
+}
+
+/// 已经解析好的信封 → 工具层 [`MarketReply`]。代理层与原生 provider 共用。
+fn decode_value(envelope: &Value) -> Result<MarketReply, MarketGatewayError> {
     let as_of = envelope
         .get("as_of")
         .and_then(Value::as_str)
@@ -191,6 +246,29 @@ fn decode_envelope(bytes: &Bytes) -> Result<MarketReply, MarketGatewayError> {
             .unwrap_or("upstream")
             .to_owned(),
     })
+}
+
+/// 原生 provider 错误 → 工具层错误。分类与代理层一致：
+/// 未知标的是 `Rejected`（404），网络 / 5xx 是 `Unavailable`（可重试），
+/// 429 保留 `Retry-After`。
+fn map_native_error(err: roostbot_market::MarketError) -> MarketGatewayError {
+    match err {
+        roostbot_market::MarketError::NotFound { .. } => {
+            MarketGatewayError::Rejected { status: 404 }
+        }
+        roostbot_market::MarketError::Upstream { message, .. } => {
+            MarketGatewayError::Unavailable { message }
+        }
+        roostbot_market::MarketError::RateLimited { retry_after_secs } => {
+            MarketGatewayError::RateLimited { retry_after_secs }
+        }
+        roostbot_market::MarketError::Invalid { message } => {
+            MarketGatewayError::Invalid { message }
+        }
+        roostbot_market::MarketError::Rejected { status } => {
+            MarketGatewayError::Rejected { status }
+        }
+    }
 }
 
 /// 代理层错误 → 工具层错误（保留"能不能重试"的区别）。
@@ -231,7 +309,7 @@ mod tests {
     use super::*;
     use crate::state::AppState;
 
-    fn test_settings(market_base_url: Option<&str>) -> Settings {
+    fn test_settings(market_base_url: Option<&str>, market_disabled: bool) -> Settings {
         Settings {
             env: Env::Dev,
             addr: "127.0.0.1:0".to_owned(),
@@ -241,6 +319,7 @@ mod tests {
             data_dir: std::env::temp_dir()
                 .join(format!("roostbot-market-tools-{}", Uuid::now_v7())),
             market_base_url: market_base_url.map(str::to_owned),
+            market_disabled,
             integrations: roostbot_core::IntegrationSettings::default(),
             jwks_url: None,
             jwt_audience: "authenticated".to_owned(),
@@ -249,7 +328,11 @@ mod tests {
     }
 
     fn test_state(market_base_url: Option<&str>) -> AppState {
-        AppState::builder(test_settings(market_base_url), None).build()
+        AppState::builder(test_settings(market_base_url, false), None).build()
+    }
+
+    fn test_state_disabled() -> AppState {
+        AppState::builder(test_settings(None, true), None).build()
     }
 
     fn ctx() -> ToolCtx {
@@ -368,15 +451,28 @@ mod tests {
         })
     }
 
-    /// 能力门禁：没有 `ROOSTBOT_MARKET_BASE_URL` → 一个行情工具都不注册。
+    /// 能力门禁：没有上游、原生也被 `ROOSTBOT_MARKET_DISABLED=1` 关掉 →
+    /// 一个行情工具都不注册。
     #[test]
-    fn market_tools_are_absent_without_an_upstream() {
-        let state = test_state(None);
+    fn market_tools_are_absent_when_both_sources_are_unavailable() {
+        let state = test_state_disabled();
         assert!(!deps(&state).is_available());
         let registry = registry_for(&state);
         assert!(registry.is_empty(), "{:?}", registry.specs());
         for name in roostbot_tools::MARKET_TOOL_NAMES {
             assert!(registry.get(name).is_none(), "{name} 不该出现");
+        }
+    }
+
+    /// 没有上游但原生 provider 可用（默认）→ 三个行情工具照常注册。
+    #[test]
+    fn market_tools_are_registered_by_the_native_source() {
+        let state = test_state(None);
+        assert!(deps(&state).is_available(), "原生数据源默认启用");
+        let registry = registry_for(&state);
+        assert_eq!(registry.len(), roostbot_tools::MARKET_TOOL_NAMES.len());
+        for name in roostbot_tools::MARKET_TOOL_NAMES {
+            assert!(registry.get(name).is_some(), "{name} 应在原生模式下注册");
         }
     }
 

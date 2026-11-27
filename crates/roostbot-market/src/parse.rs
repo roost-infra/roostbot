@@ -1,0 +1,369 @@
+//! 东方财富 JSON → 本服务响应形状的解析与单位换算。
+//!
+//! 关键事实（全部来自录制的真实响应，见 `tests/fixtures/`）：
+//!
+//! - 快照 `f43` 等价格是**放大后的整数**，除数由 `f59`（也就是接口里的
+//!   `decimal`）决定：`10^decimal`。AAPL `decimal=3`：`358700 / 1000 = 358.7`；
+//!   沪深 300 `decimal=2`：`406306 / 100 = 4063.06`。
+//! - 涨跌额 `f169` 用同一个除数；涨跌幅 `f170` 固定 ×100（`88` = `0.88%`）。
+//! - K 线 `klines` 每行是 `日期,开,收,高,低,量`——注意是**开、收、高、低**的顺序，
+//!   不是 OHLC。价格已经是最终值，**不再除 decimal**。
+//! - 分时 `trends` 每行是 `时间,开,收,高,低,量`，时间一律**北京时间**
+//!   （美股也一样：`22:30` = 美东 09:30），要按 `Asia/Shanghai` 解析再转 epoch。
+//! - `f86` 是行情时间（epoch 秒）；`f107` 是市场号，用来决定时区与币种。
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use chrono_tz::Tz;
+use serde_json::{Value, json};
+
+use crate::InstrumentKind;
+use crate::secid::{SecId, normalize_symbol};
+
+/// 美股时区。
+pub(crate) const US_TZ: Tz = chrono_tz::America::New_York;
+/// A 股时区。
+pub(crate) const CN_TZ: Tz = chrono_tz::Asia::Shanghai;
+/// 港股时区。
+pub(crate) const HK_TZ: Tz = chrono_tz::Asia::Hong_Kong;
+
+/// 东方财富行情时间的来源时区：分时 `trends` 的时间戳永远是北京时间。
+const TRENDS_TZ: Tz = CN_TZ;
+
+/// 市场号 → 交易所时区。
+#[must_use]
+pub(crate) fn tz_for_market(market: u32) -> Tz {
+    match market {
+        0 | 1 => CN_TZ,
+        116 => HK_TZ,
+        _ => US_TZ,
+    }
+}
+
+/// 市场号 → 币种。
+#[must_use]
+pub(crate) fn currency_for_market(market: u32) -> &'static str {
+    match market {
+        0 | 1 => "CNY",
+        116 => "HKD",
+        _ => "USD",
+    }
+}
+
+/// 读一个可能是整数 / 浮点的字段。
+pub(crate) fn int_field(data: &Value, key: &str) -> Option<i64> {
+    data.get(key).and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|number| number as i64))
+    })
+}
+
+/// 读一个数值字段。
+pub(crate) fn number_field(data: &Value, key: &str) -> Option<f64> {
+    data.get(key).and_then(Value::as_f64)
+}
+
+/// 把"上游用 0 表示不适用"的数值折叠成 `None`（JSON `null`），不把 0 当事实。
+pub(crate) fn nonzero(value: Option<f64>) -> Option<f64> {
+    value.filter(|number| *number != 0.0)
+}
+
+/// 除以 `10^digits`（`decimal` 字段就是 `digits`）。
+pub(crate) fn scaled(data: &Value, key: &str, digits: u32) -> Option<f64> {
+    number_field(data, key).map(|value| divide(value, digits))
+}
+
+fn divide(value: f64, digits: u32) -> f64 {
+    let factor = 10f64.powi(i32::try_from(digits.min(6)).unwrap_or(6));
+    round_to(value / factor, digits.min(6))
+}
+
+fn round_to(value: f64, digits: u32) -> f64 {
+    let factor = 10f64.powi(i32::try_from(digits).unwrap_or(0));
+    (value * factor).round() / factor
+}
+
+/// RFC 3339，带交易所时区偏移（`2026-11-27T09:30:00.000-05:00`）。
+#[must_use]
+pub(crate) fn rfc3339_in(time: DateTime<Utc>, tz: Tz) -> String {
+    time.with_timezone(&tz)
+        .to_rfc3339_opts(SecondsFormat::Millis, tz == chrono_tz::UTC)
+}
+
+/// RFC 3339，UTC、毫秒、`Z`。
+#[must_use]
+pub(crate) fn rfc3339_utc(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// `YYYY-MM-DD` + 交易所时区的零点 → epoch ms。
+fn venue_midnight_ms(date: &str, tz: Tz) -> Option<i64> {
+    let date = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
+    let naive = date.and_hms_opt(0, 0, 0)?;
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .map(|time| time.timestamp_millis())
+}
+
+/// K 线第一列 → epoch ms：日线用交易所零点，分钟线按北京时间解析。
+fn kline_time_ms(raw: &str, venue_tz: Tz) -> Option<i64> {
+    if raw.contains(':') {
+        let naive = NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M").ok()?;
+        return TRENDS_TZ
+            .from_local_datetime(&naive)
+            .earliest()
+            .map(|time| time.with_timezone(&Utc).timestamp_millis());
+    }
+    venue_midnight_ms(raw, venue_tz)
+}
+
+/// 一个快照行。`kind` 决定 `asset_class`，`requested` 原样回显给前端做键。
+#[must_use]
+pub(crate) fn snapshot_row(
+    kind: InstrumentKind,
+    requested: &str,
+    secid: &SecId,
+    data: &Value,
+) -> Value {
+    let digits = int_field(data, "f59").unwrap_or(2).clamp(0, 6);
+    let digits = u32::try_from(digits).unwrap_or(2);
+    let market = int_field(data, "f107").map_or(secid.market, |value| {
+        u32::try_from(value).unwrap_or(secid.market)
+    });
+    let tz = tz_for_market(market);
+    let as_of_ms = int_field(data, "f86").map(|seconds| seconds.saturating_mul(1000));
+    let code = data
+        .get("f57")
+        .and_then(Value::as_str)
+        .unwrap_or(&secid.code);
+    let symbol = {
+        let requested = normalize_symbol(requested);
+        if requested.is_empty() {
+            code.to_owned()
+        } else {
+            requested
+        }
+    };
+    let name = data.get("f58").and_then(Value::as_str);
+    json!({
+        "symbol": symbol,
+        "requested": [requested],
+        "name": name,
+        "name_local": name,
+        "name_en": Value::Null,
+        "currency": currency_for_market(market),
+        "asset_class": kind.asset_class(),
+        "price": scaled(data, "f43", digits),
+        "change": scaled(data, "f169", digits),
+        "change_percent": scaled(data, "f170", 2),
+        "previous_close": scaled(data, "f60", digits),
+        "open": scaled(data, "f46", digits),
+        "high": scaled(data, "f44", digits),
+        "low": scaled(data, "f45", digits),
+        "volume": int_field(data, "f47"),
+        "amount": nonzero(number_field(data, "f48")),
+        "market_cap": nonzero(number_field(data, "f116")),
+        // 东方财富对指数 / 不适用标的给 0；0 不是"市盈率 0 倍"，对外必须是 null。
+        "pe_ratio": nonzero(scaled(data, "f162", 2)),
+        "pb_ratio": nonzero(scaled(data, "f167", 2)),
+        "source": "eastmoney",
+        "as_of": as_of_ms,
+        "as_of_iso": as_of_ms
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .map(|time| rfc3339_in(time, tz)),
+        "eastmoney_code": code,
+    })
+}
+
+/// K 线一行：`时间,开,收,高,低,量`（`Open` 在前、`Close` 在后）。
+///
+/// 日线的时间是 `YYYY-MM-DD`；分钟线的第一列是 `YYYY-MM-DD HH:MM`，且和
+/// `trends2` 一样是**北京时间**（实测 `klt=5` 的美股行是 `2026-11-28 01:50`
+/// = 美东 12:50）。
+#[must_use]
+pub(crate) fn parse_kline_line(line: &str, tz: Tz) -> Option<Value> {
+    let mut parts = line.split(',');
+    let raw_time = parts.next()?.trim().to_owned();
+    let open = parts.next()?.trim().parse::<f64>().ok()?;
+    let close = parts.next()?.trim().parse::<f64>().ok()?;
+    let high = parts.next()?.trim().parse::<f64>().ok()?;
+    let low = parts.next()?.trim().parse::<f64>().ok()?;
+    let volume = parts
+        .next()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .unwrap_or(0.0) as i64;
+    let time = kline_time_ms(&raw_time, tz)?;
+    Some(json!({
+        "time": time,
+        "open": open,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+        "time_iso": DateTime::<Utc>::from_timestamp_millis(time)
+            .map(|time| rfc3339_in(time, tz)),
+    }))
+}
+
+/// 分时一行：`时间,开,收,高,低,量`，时间按**北京时间**解析。
+#[must_use]
+pub(crate) fn parse_trend_line(line: &str, venue_tz: Tz) -> Option<Value> {
+    let mut parts = line.split(',');
+    let time_raw = parts.next()?.trim();
+    let open = parts.next()?.trim().parse::<f64>().ok()?;
+    let close = parts.next()?.trim().parse::<f64>().ok()?;
+    let high = parts.next()?.trim().parse::<f64>().ok()?;
+    let low = parts.next()?.trim().parse::<f64>().ok()?;
+    let volume = parts
+        .next()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .unwrap_or(0.0) as i64;
+    let naive = NaiveDateTime::parse_from_str(time_raw, "%Y-%m-%d %H:%M").ok()?;
+    let utc = TRENDS_TZ
+        .from_local_datetime(&naive)
+        .earliest()?
+        .with_timezone(&Utc);
+    Some(json!({
+        "time": utc.timestamp_millis(),
+        "open": open,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+        "time_iso": rfc3339_in(utc, venue_tz),
+    }))
+}
+
+/// 把 1 分钟行按"每个交易日从开盘起 N 根"聚合（5m / 15m / 30m / 1h / 4h）。
+///
+/// 不用 epoch 对齐：美股 09:30 开盘，按整点切会把第一根切掉半小时。按交易日
+/// 内计数切，第一根从开盘开始，和图表预期一致。
+#[must_use]
+pub(crate) fn aggregate_trends(rows: &[Value], minutes: u32) -> Vec<Value> {
+    if minutes <= 1 {
+        return rows.to_vec();
+    }
+    let mut out: Vec<Value> =
+        Vec::with_capacity(rows.len().div_ceil(usize::try_from(minutes).unwrap_or(1)));
+    let mut bucket: Option<(String, u32, Value)> = None;
+    for row in rows {
+        let date = row
+            .get("time_iso")
+            .and_then(Value::as_str)
+            .and_then(|raw| raw.get(0..10))
+            .unwrap_or_default()
+            .to_owned();
+        let start_new = bucket
+            .as_ref()
+            .is_none_or(|(bucket_date, count, _)| bucket_date != &date || *count >= minutes);
+        if start_new {
+            if let Some((_, _, aggregated)) = bucket.take() {
+                out.push(aggregated);
+            }
+            bucket = Some((date, 1, row.clone()));
+            continue;
+        }
+        if let Some((_, count, aggregated)) = bucket.as_mut() {
+            *count += 1;
+            // 收盘 / 最高 / 最低 / 量都往后并；开盘保持第一根。
+            aggregated["close"] = row["close"].clone();
+            merge_extreme(aggregated, "high", row, true);
+            merge_extreme(aggregated, "low", row, false);
+            let volume = row.get("volume").and_then(Value::as_i64).unwrap_or(0);
+            let total = aggregated
+                .get("volume")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .saturating_add(volume);
+            aggregated["volume"] = json!(total);
+        }
+    }
+    if let Some((_, _, aggregated)) = bucket {
+        out.push(aggregated);
+    }
+    out
+}
+
+fn merge_extreme(aggregated: &mut Value, key: &str, row: &Value, take_max: bool) {
+    let Some(candidate) = row.get(key).and_then(Value::as_f64) else {
+        return;
+    };
+    let current = aggregated.get(key).and_then(Value::as_f64);
+    let replace = current.is_none_or(|current| {
+        if take_max {
+            candidate > current
+        } else {
+            candidate < current
+        }
+    });
+    if replace {
+        aggregated[key] = json!(candidate);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn aapl_snapshot() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/snapshot_aapl.json"))
+            .expect("fixture 必须是 JSON")
+    }
+
+    #[test]
+    fn price_uses_the_decimal_field() {
+        let payload = aapl_snapshot();
+        let data = &payload["data"];
+        assert_eq!(int_field(data, "f59"), Some(3));
+        assert_eq!(scaled(data, "f43", 3), Some(358.7));
+        assert_eq!(scaled(data, "f169", 3), Some(3.12));
+        assert_eq!(scaled(data, "f170", 2), Some(0.88));
+    }
+
+    #[test]
+    fn kline_rows_are_open_close_high_low() {
+        let row = parse_kline_line("2026-11-20,352.865,342.560,354.340,340.560,80692545", US_TZ)
+            .expect("行可解析");
+        assert_eq!(row["open"], 352.865);
+        assert_eq!(row["close"], 342.56);
+        assert_eq!(row["high"], 354.34);
+        assert_eq!(row["low"], 340.56);
+        assert_eq!(row["volume"], 80_692_545_i64);
+        assert!(row["time"].as_i64().unwrap_or(0) > 0);
+        assert!(
+            row["time_iso"].as_str().unwrap_or("").contains("-05:00")
+                || row["time_iso"].as_str().unwrap_or("").contains("-04:00")
+        );
+    }
+
+    #[test]
+    fn trend_rows_are_beijing_time() {
+        let row = parse_trend_line(
+            "2026-11-27 22:30,358.440,358.800,358.840,358.360,736424",
+            US_TZ,
+        )
+        .expect("行可解析");
+        // 北京 22:30 == 美东 09:30（11 月，EST = UTC-5，北京 = UTC+8）。
+        let iso = row["time_iso"].as_str().expect("带时区时间");
+        assert!(iso.contains("T09:30:00.000-05:00"), "{iso}");
+    }
+
+    #[test]
+    fn aggregation_keeps_open_and_sums_volume() {
+        let rows: Vec<Value> = [
+            "2026-11-27 09:30,1.0,1.1,1.2,0.9,10",
+            "2026-11-27 09:31,1.1,1.3,1.4,1.0,20",
+            "2026-11-27 09:32,1.3,1.2,1.5,1.1,30",
+        ]
+        .iter()
+        .filter_map(|line| parse_trend_line(line, CN_TZ))
+        .collect();
+        let aggregated = aggregate_trends(&rows, 2);
+        assert_eq!(aggregated.len(), 2);
+        assert_eq!(aggregated[0]["open"], 1.0);
+        assert_eq!(aggregated[0]["close"], 1.3);
+        assert_eq!(aggregated[0]["high"], 1.4);
+        assert_eq!(aggregated[0]["low"], 0.9);
+        assert_eq!(aggregated[0]["volume"], 30);
+    }
+}

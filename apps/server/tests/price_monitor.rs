@@ -280,6 +280,7 @@ fn test_settings(base_url: Option<&str>) -> Settings {
         database_url: None,
         db_max_connections: 1,
         market_base_url: base_url.map(str::to_owned),
+        market_disabled: false,
         integrations: roostbot_core::IntegrationSettings::default(),
         data_dir: std::env::temp_dir().join("roostbot-price-monitor-tests"),
         jwks_url: None,

@@ -1,10 +1,13 @@
 //! 行情数据代理（批次 8a）：`/api/v1/market-data/*` 13 条 + 本层状态 1 条。
 //!
-//! **本模块不拥有行情数据**：所有读接口都把请求转发给
-//! `ROOSTBOT_MARKET_BASE_URL`，并缓存最近一次响应；未配置上游时统一
-//! 503 `market_unconfigured`，绝不返回空数组或伪造数据。
+//! **本模块不拥有行情数据**：读接口按配置选数据源——
+//! 配了 `ROOSTBOT_MARKET_BASE_URL` 就转发上游并缓存；没配且原生数据源未禁用
+//! （`ROOSTBOT_MARKET_DISABLED` 不是 `1`）就走 `roostbot-market`（东方财富）；
+//! 两者都没有才统一 503 `market_unconfigured`，绝不返回空数组或伪造数据。
 //!
-//! 形状与语义见 `docs/contracts/market-data.md`：
+//! overview / analyst-data 没有原生实现，仍只来自上游。
+//!
+//! 形状与语义见 `docs/contracts/market-data.md` 与 `docs/design/market-data.md`：
 //! - 数据响应统一信封 `{data, as_of, stale, source}`；
 //! - 缓存未过期 → 不访问上游；过期 → 仍可用于 `stale: true` 降级；
 //! - 上游 429 → 按 `Retry-After` 退避，退避窗口内不再打上游。
@@ -92,6 +95,10 @@ async fn get_data(
     query: Option<String>,
     ttl: Option<Duration>,
 ) -> Result<Response, MarketError> {
+    // 配了上游 → 原有代理（行为不变）；没配且原生未禁用 → 东方财富。
+    if state.settings.market_base_url.is_none() {
+        return crate::market::native::forward(state, &path, query.as_deref()).await;
+    }
     proxy::forward(
         state,
         Forward {
@@ -239,6 +246,9 @@ async fn stock_names(
     body: Bytes,
 ) -> Result<Response, MarketError> {
     let path = "/api/v1/market-data/stocks/names".to_owned();
+    if state.settings.market_base_url.is_none() {
+        return crate::market::native::names(&state, &body).await;
+    }
     proxy::forward(
         &state,
         Forward {
@@ -255,5 +265,9 @@ async fn stock_names(
 }
 
 async fn status(State(state): State<AppState>) -> Response {
-    proxy::status(&state).await
+    if state.settings.market_base_url.is_some() || !crate::market::native_available(&state) {
+        proxy::status(&state).await
+    } else {
+        crate::market::native::status(&state).await
+    }
 }

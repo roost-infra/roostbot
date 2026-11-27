@@ -143,6 +143,12 @@ pub struct Settings {
     /// 空数组或伪造数据。上游路径按「基地址 + 本服务收到的完整路径」拼接，
     /// 因此上游需要提供同名路径（详见 `docs/contracts/market-data.md`）。
     pub market_base_url: Option<String>,
+    /// 显式关闭**原生**行情数据源（`ROOSTBOT_MARKET_DISABLED=1`）。
+    ///
+    /// 默认 `false`：未配置 `ROOSTBOT_MARKET_BASE_URL` 时行情页 / 行情工具走
+    /// 内置的东方财富数据源，而不是整块 503。设为 `1` 后能力位回到"只有上游
+    /// 可用"的老语义（测试与"完全不联网"的部署用）。
+    pub market_disabled: bool,
     /// 外部账号集成的部署配置（批次 12a）。
     pub integrations: IntegrationSettings,
 }
@@ -190,6 +196,7 @@ impl Settings {
                 .unwrap_or_else(|_| "authenticated".to_owned()),
             service_token: non_empty("ROOSTBOT_SERVICE_TOKEN"),
             market_base_url: market_base_url()?,
+            market_disabled: flag("ROOSTBOT_MARKET_DISABLED"),
             integrations: IntegrationSettings {
                 wechat: provider_settings("ROOSTBOT_WECHAT")?,
                 oauth: provider_settings("ROOSTBOT_OAUTH")?,
@@ -198,6 +205,14 @@ impl Settings {
             },
         })
     }
+}
+
+/// 布尔开关：`1` / `true` / `yes`（大小写不敏感）= 打开；其它（含未设置）= 关闭。
+fn flag(name: &str) -> bool {
+    matches!(
+        env::var(name).ok().as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
 }
 
 /// 行情上游基地址：未配置返回 `None`；配了就必须是 `http(s)://`。

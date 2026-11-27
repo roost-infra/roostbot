@@ -373,6 +373,7 @@ mod tests {
             jwt_audience: "authenticated".to_owned(),
             service_token: None,
             market_base_url: None,
+            market_disabled: false,
             integrations: IntegrationSettings {
                 wechat: ProviderSettings {
                     base_url: Some(base_url.to_owned()),

@@ -39,6 +39,7 @@ fn test_settings() -> Settings {
         database_url: None,
         db_max_connections: 1,
         market_base_url: None,
+        market_disabled: false,
         integrations: roostbot_core::IntegrationSettings::default(),
         data_dir: std::path::PathBuf::from("./data"),
         jwks_url: None,
@@ -676,10 +677,11 @@ async fn features_are_static_but_overridable() {
         "计费归 roost-console，这里明确不做"
     );
     assert_eq!(flag(&features, "wechat"), json!(false));
-    // A7：电脑（P2.1/P2.2）已落地；行情上游未配置 → `market` 默认关，前端据此
-    // 不调用 `/market-data/*`。
+    // A7：电脑（P2.1/P2.2）已落地。行情上游没配时 `market` 现在由原生数据源
+    // （东方财富）兜底，所以默认为 true；新闻 / 市场 / 研究仍只来自上游，保持 false。
     assert_eq!(flag(&features, "computers"), json!(true));
-    assert_eq!(flag(&features, "market"), json!(false));
+    assert_eq!(flag(&features, "market"), json!(true));
+    assert_eq!(flag(&features, "news"), json!(false));
 
     let put = harness
         .call(

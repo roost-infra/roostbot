@@ -548,6 +548,7 @@ mod tests {
             db_max_connections: 1,
             data_dir: std::env::temp_dir().join(format!("roostbot-approvals-{}", Uuid::now_v7())),
             market_base_url: None,
+            market_disabled: false,
             integrations: roostbot_core::IntegrationSettings::default(),
             jwks_url: None,
             jwt_audience: "authenticated".to_owned(),

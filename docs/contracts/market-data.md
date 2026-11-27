@@ -2,6 +2,13 @@
 
 > 决定（产品口径）：**本服务不自建行情库**。行情、新闻、bot 市场都只是
 > 「转发上游 → 缓存最近一次响应 → 上游故障时降级」的代理层；数据事实永远在上游。
+>
+> **更新（原生数据源）**：`/api/v1/market-data/*` 的读接口在未配置
+> `ROOSTBOT_MARKET_BASE_URL` 时会走内置的东方财富数据源（除非
+> `ROOSTBOT_MARKET_DISABLED=1`）；`news` / `market` / `research` 与
+> `overview` / `analyst-data` 仍只来自上游，未配置时照旧 503。
+> 数据源优先级、secid 映射、单位换算、TTL 与降级见
+> [`docs/design/market-data.md`](../design/market-data.md)。
 
 ---
 
@@ -10,9 +17,11 @@
 | 环境变量 | 含义 |
 |---|---|
 | `ROOSTBOT_MARKET_BASE_URL` | 行情 / 新闻 / bot 市场 / 财报研究的上游基地址（`http(s)://` 绝对地址） |
+| `ROOSTBOT_MARKET_DISABLED` | `1` = 关闭原生东方财富数据源（未配上游时 `market-data` 回到 503） |
+| `ROOSTBOT_MARKET_NO_PROXY` | `1` = 行情请求忽略环境代理，直连东方财富 |
 
-- 未配置时，**所有** `/api/v1/market-data/*`、`/api/v1/market/*`、`/api/v1/news*`、
-  `/api/v1/research/quarter/*` 数据接口返回 **503**：
+- 未配置上游且原生被禁用时，**所有** `/api/v1/market-data/*`、`/api/v1/market/*`、
+  `/api/v1/news*`、`/api/v1/research/quarter/*` 数据接口返回 **503**：
 
   ```json
   { "detail": { "code": "market_unconfigured", "message": "未配置行情上游（ROOSTBOT_MARKET_BASE_URL）" } }

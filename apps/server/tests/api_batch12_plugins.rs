@@ -55,6 +55,7 @@ fn test_settings(data_dir: &std::path::Path) -> Settings {
         jwt_audience: "authenticated".to_owned(),
         service_token: None,
         market_base_url: None,
+        market_disabled: false,
         integrations: roostbot_core::IntegrationSettings::default(),
     }
 }

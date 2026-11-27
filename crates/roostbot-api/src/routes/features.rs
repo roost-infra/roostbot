@@ -23,8 +23,12 @@
 //!
 //! | key | capability | 何时为 true |
 //! |---|---|---|
-//! | `market` / `news` / `marketplace` / `research` | `MarketData` | 配了 `ROOSTBOT_MARKET_BASE_URL` |
+//! | `market` | `MarketQuotes` | 配了 `ROOSTBOT_MARKET_BASE_URL`，或原生数据源（东方财富）未禁用 |
+//! | `news` / `marketplace` / `research` | `MarketData` | 配了 `ROOSTBOT_MARKET_BASE_URL`（原生不提供这三块） |
 //! | `brokerages` | `Brokerages` | **恒 false**（v1 明确不做券商） |
+//!
+//! `ROOSTBOT_MARKET_DISABLED=1` 是"完全不联网"的部署开关：关掉原生的同时，
+//! 没有上游的 `market` 也会回到 false。
 //!
 //! 这样同一份代码在有上游的部署里显示行情 / 新闻 / 市场 / 研究入口，在没有
 //! 上游的部署里全部隐藏——不用改代码，也不用让用户点进一个必然 503 的页面。
@@ -62,6 +66,13 @@ enum Capability {
     /// 行情 / 新闻 / bot 市场 / 财报研究共用 `ROOSTBOT_MARKET_BASE_URL`：
     /// 未配置时这些接口一律 503，前端不该显示入口。
     MarketData,
+    /// **行情读接口**：上游配了，或原生数据源（东方财富）未禁用。
+    ///
+    /// 与 [`Capability::MarketData`] 分开：原生只实现了 `market-data` 的
+    /// 报价 / 分时 / 日线 / K 线 / 搜索 / 状态，没有实现新闻、bot 市场与财报研究
+    /// （那几条仍只来自上游）。把 `market` 和它们绑在同一个能力位上，会让
+    /// 没有上游的部署显示"新闻 / 市场 / 研究"入口，点进去却 503。
+    MarketQuotes,
     /// 券商连接：v1 **明确非目标**（不下单、不接券商账号）。与配置无关，恒 false。
     Brokerages,
 }
@@ -71,6 +82,9 @@ impl Capability {
     fn available(self, state: &AppState) -> bool {
         match self {
             Self::MarketData => state.settings.market_base_url.is_some(),
+            Self::MarketQuotes => {
+                state.settings.market_base_url.is_some() || !state.settings.market_disabled
+            }
             Self::Brokerages => false,
         }
     }
@@ -240,16 +254,14 @@ const FEATURES: &[FeatureDef] = &[
         enabled: false,
         capability: None,
     },
-    // 行情 / 新闻 / 市场 / 财报研究：代码都在（转发层），但都指向同一个上游
-    // `ROOSTBOT_MARKET_BASE_URL`。`enabled: true` 表示"代码已实现"，
-    // 最终值由 `Capability::MarketData` 决定：没配上游 → 全部 false（前端不发起
-    // 必然 503 的调用），配了 → 全部 true。
+    // 行情 / 新闻 / 市场 / 财报研究：代码都在（转发层）。`market` 有原生
+    // 数据源兜底（`MarketQuotes`），新闻 / 市场 / 研究仍只认上游（`MarketData`）。
     FeatureDef {
         key: "market",
         label: "Market data",
-        description: "Live quotes, intraday charts and market status from the configured upstream.",
+        description: "Live quotes, intraday charts and market status, from the configured upstream or the built-in source.",
         enabled: true,
-        capability: Some(Capability::MarketData),
+        capability: Some(Capability::MarketQuotes),
     },
     FeatureDef {
         key: "news",
@@ -381,7 +393,7 @@ mod tests {
             .unwrap_or_else(|| panic!("清单里缺少 {key}"))
     }
 
-    fn test_settings(market_base_url: Option<&str>) -> Settings {
+    fn test_settings(market_base_url: Option<&str>, market_disabled: bool) -> Settings {
         Settings {
             env: Env::Dev,
             addr: "127.0.0.1:0".to_owned(),
@@ -390,6 +402,7 @@ mod tests {
             db_max_connections: 1,
             data_dir: std::env::temp_dir().join(format!("roostbot-features-{}", Uuid::now_v7())),
             market_base_url: market_base_url.map(str::to_owned),
+            market_disabled,
             integrations: roostbot_core::IntegrationSettings::default(),
             jwks_url: None,
             jwt_audience: "authenticated".to_owned(),
@@ -397,8 +410,8 @@ mod tests {
         }
     }
 
-    fn test_state(market_base_url: Option<&str>) -> AppState {
-        AppState::builder(test_settings(market_base_url), None).build()
+    fn test_state(market_base_url: Option<&str>, market_disabled: bool) -> AppState {
+        AppState::builder(test_settings(market_base_url, market_disabled), None).build()
     }
 
     fn is_enabled(list: &[Value], key: &str) -> bool {
@@ -443,37 +456,57 @@ mod tests {
         }
     }
 
-    /// 能力位声明：行情系四个共用 `MarketData`，券商是恒 false 的 `Brokerages`。
+    /// 能力位声明：`market` 单独用 `MarketQuotes`（原生兜底），
+    /// 新闻 / 市场 / 研究共用 `MarketData`（只认上游）；券商恒 false。
     #[test]
     fn capability_gates_are_declared() {
-        for key in ["market", "news", "marketplace", "research"] {
+        assert_eq!(find("market").capability, Some(Capability::MarketQuotes));
+        for key in ["news", "marketplace", "research"] {
             assert_eq!(find(key).capability, Some(Capability::MarketData), "{key}");
         }
         assert_eq!(find("brokerages").capability, Some(Capability::Brokerages));
         assert_eq!(find("computers").capability, None);
     }
 
-    /// 未配置上游 → 依赖行情的开关**全部 false**，前端据此不发起必然 503 的调用。
+    /// 未配置上游、原生未禁用 → `market` 仍然可用（东方财富兜底）；
+    /// 新闻 / 市场 / 研究没有原生实现，仍为 false。
     #[test]
-    fn without_an_upstream_every_market_capability_is_off() {
-        let list = features(&test_state(None));
-        for key in ["market", "news", "marketplace", "research", "brokerages"] {
-            assert!(!is_enabled(&list, key), "{key} 没有上游时必须为 false");
+    fn native_market_keeps_quotes_available_without_an_upstream() {
+        let list = features(&test_state(None, false));
+        assert!(is_enabled(&list, "market"), "原生数据源默认启用");
+        for key in ["news", "marketplace", "research", "brokerages"] {
+            assert!(!is_enabled(&list, key), "{key} 原生不提供，必须为 false");
         }
-        // 不依赖上游的开关不受影响。
+        // 不依赖行情的开关不受影响。
         assert!(is_enabled(&list, "computers"));
         assert!(is_enabled(&list, "plugins"));
+    }
+
+    /// 显式 `ROOSTBOT_MARKET_DISABLED=1` 且没有上游 → 回到"全部 false"。
+    #[test]
+    fn explicitly_disabled_native_market_turns_every_market_flag_off() {
+        let list = features(&test_state(None, true));
+        for key in ["market", "news", "marketplace", "research", "brokerages"] {
+            assert!(
+                !is_enabled(&list, key),
+                "{key} 在禁用原生且无上游时必须是 false"
+            );
+        }
+        assert!(is_enabled(&list, "computers"));
     }
 
     /// 配置了上游（测试 settings）→ market/news/marketplace/research 全 true；
     /// brokerages 仍然 false（非目标，不是配置问题）。
     #[test]
     fn with_an_upstream_the_market_capabilities_are_on() {
-        let list = features(&test_state(Some("http://127.0.0.1:9")));
+        let list = features(&test_state(Some("http://127.0.0.1:9"), false));
         for key in ["market", "news", "marketplace", "research"] {
             assert!(is_enabled(&list, key), "{key} 有上游时应为 true");
         }
         assert!(!is_enabled(&list, "brokerages"), "券商是明确非目标");
+        // 上游配了而原生被禁用：仍以配置为准。
+        let list = features(&test_state(Some("http://127.0.0.1:9"), true));
+        assert!(is_enabled(&list, "market"), "上游优先于原生开关");
     }
 
     /// 用户覆盖打不开缺失的能力位；`user_override` 仍如实回显用户的意图。
@@ -483,12 +516,12 @@ mod tests {
             .lock()
             .expect("能力开关锁未被毒化")
             .insert("market".to_owned(), true);
-        let list = features(&test_state(None));
+        let list = features(&test_state(None, true));
         let market = list
             .iter()
             .find(|feature| feature["key"] == "market")
             .expect("market");
-        assert_eq!(market["enabled"], false, "没有上游时覆盖不能硬开");
+        assert_eq!(market["enabled"], false, "禁用原生且无上游时覆盖不能硬开");
         assert_eq!(market["user_override"], true);
         OVERRIDES
             .lock()
@@ -513,7 +546,7 @@ mod tests {
 
     #[test]
     fn feature_objects_carry_every_frontend_field() {
-        let list = features(&test_state(None));
+        let list = features(&test_state(None, false));
         assert_eq!(list.len(), FEATURES.len());
         for feature in &list {
             for field in [
