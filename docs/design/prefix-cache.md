@@ -94,3 +94,74 @@
 
 - 客户端侧缓存/KV 复用（DeepSeek 服务端自动）；
 - 自建 tokenizer 精确计数（用 `estimate`，只用于触发线，不用于计费）。
+
+---
+
+# 第二轮（T8b）：头部不变量 —— 按 DSH 的实际实现修正
+
+> 上一版的这一节是**推测**，作废。下面是读 DSH 源码后的结论，逐条给引用。
+
+## DSH 的实际模型（三条，全部有出处）
+
+**① 会话前缀 = `system/message`（surface node 0）+ tools，且从不被压缩**
+
+> An envelope that alone approaches the window is not surface-compaction work — compaction
+> **shrinks derived history, never the system prompt, tools, or session prefix**.
+> —— `dsh-compaction/README.md:162`
+
+**② system 消息是**会话级事件**（写在 node 0），不是每回合重新注入**
+
+压缩的回放里会提到 "the derived `system/message` at surface node 0"，以及
+"a shadowed in-history `system/message` in its surface position"（`dsh-compaction-basic/README.md:120`）——
+说明 system 是 surface 上的一条普通事件，**新增提示是"在历史中追加一条 system/message"**，不是改写开头。
+
+**③ 压缩替换的是历史中的一段，头部前缀保持可复用**
+
+> **Replacing rather than append-only.** Each checkpoint **invalidates reuse from the first replaced
+> history token**; the unchanged request prefix before that range **remains reusable**.
+> —— `dsh-compaction-basic/README.md:181`
+
+**④ 压缩调用本身复用热前缀**
+
+> The replayed system prompt, tools, and shadowed-region messages match the conversation's last
+> routed request **byte-for-byte**, so the provider's **warm prefix cache is reused** up to the
+> trailing instruction; only that instruction, and the summary output, is uncached.
+> —— `dsh-compaction-basic/README.md:234`（另见 `:109`、`:120`）
+
+## 我们的三处偏差
+
+| 偏差 | 现状 | 后果 |
+|---|---|---|
+| **system 每回合插在头部** | `skills_prompt.rs:131` `ctx.messages.insert(0, …)` | 每次技能清单变化 → 整段历史位移 → 全冷 |
+| **压缩调用用的是另一套头** | `model_compactor.rs:96-101`：`system = "你是一个上下文压缩器…"`、`tools = []` | 摘要调用**完全冷启动**（DSH 是热前缀，只付指令+输出） |
+| **窗口裁剪每回合移动头部** | `trim_to_window` 锚定末尾（`thread/mod.rs:363-388`），默认 200 回合/400 条 | 超过上限后**每回合从第一个 token 冷** |
+
+## T8b 要做的三件事
+
+1. **回合头部不变量**
+   - 系统提示成为**会话级**内容（线程创建时写一次，`ItemKind::SystemMessage` 或线程设置），投影时置于最前；
+   - 技能清单**变化时追加**一条 in-history system 消息（内容 = 纯函数渲染，变化才追加）；
+   - 断言：同一线程后续回合的 `[system][tools][messages…]` 前缀逐字节不变。
+
+2. **压缩复用热前缀**
+   - `CompactionRequest` 携带"当前会话的 system 与 tools"；
+   - `ModelCompactor` 用**它们**构造请求：`system` 原样、`tools` 原样、`messages` = 被压缩的那段原文，
+     最后追加指令消息；
+   - 断言：摘要请求的前 N 条与被压缩的对话请求**逐字节一致**。
+
+3. **裁剪改为粘性（最后保险）**
+   - 超过上限时不是"恰好保留最近 N 条"，而是**按块量化起点**（例如 25 个 turn 一块），
+     头每 25 回合才动一次；
+   - 同时把默认上限抬高（200 → 1000 回合），因为**长历史应当由压缩处理，而不是每回合裁剪**。
+
+## 验收
+
+1. 300 回合模拟：头变动次数 ≤ 回合数 / 25（改动前是每回合都变）；
+2. 技能清单变化 → 只有一条新 system 追加，前缀不变；
+3. 摘要请求的 `system` 与 `tools` 与主对话请求**完全相同**（逐字节）；
+4. 现有 7 条前缀不变量测试保持绿。
+
+## 仍属于固有成本（不修）
+
+- **换模型**：缓存按模型/部署隔离；
+- **压缩本身**：替换点之后的历史失效——这是压缩的代价，不是 bug，但要能用 `SeriesMarker` 归因。
