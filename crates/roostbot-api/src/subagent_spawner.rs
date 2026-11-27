@@ -564,7 +564,9 @@ impl SubAgentSpawner for RealSubAgentSpawner {
             title: Some(title_for(&spec.task)),
             parent_thread_id: Some(parent.thread_id),
             // 身份继承：模型、工具面、审批档都由同一个 bot 决定（批次 6b 的窄化）。
-            bot_id: parent_thread.bot_id,
+            // 交棒（`delegate_to_analyst`）可以在 spec 里显式指定目标身份——那时
+            // 子线程跑的是**目标分析师**，不是父线程当前的身份。
+            bot_id: spec.bot_id.or(parent_thread.bot_id),
             settings: ThreadSettings::default(),
             updated_at: String::new(),
         };
