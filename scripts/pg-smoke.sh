@@ -220,7 +220,7 @@ fi
 TABLES=$(sql "select string_agg(tablename, ',' order by tablename) from pg_tables where schemaname='public' and tablename <> '_sqlx_migrations'")
 # 基线表 + 后续批次（approvals/approval_rules）。用"必须都在"判定，
 # 避免每加一张表就改一次脚本。
-REQUIRED_TABLES="artifact_comments artifact_reads artifact_versions artifacts events items jobs \
+REQUIRED_TABLES="artifact_comments artifact_reads artifact_versions artifacts items jobs \
 mcp_servers mcp_vault_secrets mcp_builtin_enabled runs threads user_api_keys user_preferences user_trading_permission \
 users workspaces approvals approval_rules bots rooms room_members room_rounds dm_contacts \
 dm_invites dm_messages dm_threads automations automation_executions automation_delivery_defaults \
@@ -249,6 +249,14 @@ if [[ -z "$MISSING_TABLES" ]]; then
 else
     fail "缺少表：$MISSING_TABLES（实际: $TABLES）"
     fail "表清单不符合预期：$TABLES"
+fi
+
+# 0033 删掉了死表 events：它从未接线（`RunRepo::append_event` 无调用方），
+# run 内帧回放走进程内 `FrameBus`。这条断言挡住"迁移被回退"与"顺手重建"。
+if [[ "$(sql "select to_regclass('events') is null")" == "t" ]]; then
+    pass "events 表不存在（0033_drop_events 已删除；帧回放走 FrameBus）"
+else
+    fail "events 表仍然存在（0033_drop_events.sql 没生效，或被重新建表）"
 fi
 
 # 跨批次外键：逐条列出实际约束，别只信迁移文件里的注释。

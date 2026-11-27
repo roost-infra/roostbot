@@ -8,8 +8,8 @@
 //! 线程侧的设计参考 Codex 的 `thread-store`：**存储中立的 trait** + 一层
 //! **projection** 把"事实"（turn / item 行）装配成 UI 要的视图与模型要的消息。
 //!
-//! **items 是模型上下文的唯一真相**：events 表只用于 run 内回放，重连时读的是它；
-//! 跨回合的历史必须走 items。
+//! **items 是模型上下文的唯一真相**：run 内帧回放走 `FrameBus`（进程内，不落库；
+//! `events` 表已由 0033 删除）；跨回合的历史必须走 items。
 
 pub mod approval;
 pub mod artifact;
