@@ -15,8 +15,8 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
-    MAX_USER_SERVERS, UserMcpBinding, UserMcpServer, UserMcpServerDraft, UserMcpStore,
-    user_config_changed,
+    MAX_USER_SERVERS, PendingOAuthState, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
+    UserMcpStore, user_config_changed,
 };
 use crate::mcp::{McpStoreError, McpTool, McpTransport};
 
@@ -26,7 +26,7 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 fn server_columns() -> String {
     format!(
         "user_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
-         new_workspaces, tools, \
+         new_workspaces, tools, provider_config, \
          to_char(tools_synced_at at time zone 'UTC', {RFC3339_SQL}) as tools_synced_at, \
          to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
          to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
@@ -79,6 +79,7 @@ struct UserServerRow {
     enabled: bool,
     new_workspaces: bool,
     tools: Value,
+    provider_config: Value,
     tools_synced_at: Option<String>,
     created_at: String,
     updated_at: String,
@@ -101,6 +102,7 @@ impl UserServerRow {
             enabled: self.enabled,
             new_workspaces: self.new_workspaces,
             tools: tool_list(self.tools),
+            provider_config: self.provider_config,
             tools_synced_at: self.tools_synced_at,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -436,6 +438,99 @@ impl UserMcpStore for PgUserMcpStore {
         .execute(&self.pool)
         .await
         .map_err(|err| db_error(&err))?;
+        Ok(())
+    }
+
+    async fn set_provider_config(
+        &self,
+        user_id: &str,
+        name: &str,
+        provider_config: Value,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let sql = format!(
+            "update mcp_servers set provider_config = $3, updated_at = now() \
+             where scope = 'user' and user_id = $1 and name = $2 returning {}",
+            server_columns()
+        );
+        sqlx::query_as::<_, UserServerRow>(&sql)
+            .bind(user_id)
+            .bind(name)
+            .bind(provider_config)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?
+            .into_server()
+    }
+
+    async fn create_pending_oauth(&self, pending: PendingOAuthState) -> Result<(), McpStoreError> {
+        sqlx::query(
+            "insert into mcp_oauth_pending \
+             (state, user_id, server_name, redirect_uri, return_to, code_verifier, \
+              created_at, expires_at) \
+             values ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz)",
+        )
+        .bind(&pending.state)
+        .bind(&pending.user_id)
+        .bind(&pending.server_name)
+        .bind(&pending.redirect_uri)
+        .bind(&pending.return_to)
+        .bind(&pending.code_verifier)
+        .bind(&pending.created_at)
+        .bind(&pending.expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        Ok(())
+    }
+
+    async fn claim_pending_oauth(
+        &self,
+        state: &str,
+    ) -> Result<Option<PendingOAuthState>, McpStoreError> {
+        // 单条 UPDATE 就是单次认领：两个并发的 callback 只有一个能拿到行
+        // （另一个的 `consumed_at is null` 已经不成立）。
+        let sql = format!(
+            "update mcp_oauth_pending set consumed_at = now() \
+             where state = $1 and consumed_at is null and expires_at > now() \
+             returning state, user_id, server_name, redirect_uri, return_to, code_verifier, \
+               to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
+               to_char(expires_at at time zone 'UTC', {RFC3339_SQL}) as expires_at"
+        );
+        #[derive(sqlx::FromRow)]
+        struct PendingRow {
+            state: String,
+            user_id: String,
+            server_name: String,
+            redirect_uri: String,
+            return_to: Option<String>,
+            code_verifier: String,
+            created_at: String,
+            expires_at: String,
+        }
+        let row = sqlx::query_as::<_, PendingRow>(&sql)
+            .bind(state)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(row.map(|row| PendingOAuthState {
+            state: row.state,
+            user_id: row.user_id,
+            server_name: row.server_name,
+            redirect_uri: row.redirect_uri,
+            return_to: row.return_to,
+            code_verifier: row.code_verifier,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        }))
+    }
+
+    async fn delete_pending_oauth(&self, state: &str) -> Result<(), McpStoreError> {
+        sqlx::query("delete from mcp_oauth_pending where state = $1")
+            .bind(state)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
         Ok(())
     }
 }

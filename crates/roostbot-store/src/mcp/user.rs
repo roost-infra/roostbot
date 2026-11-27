@@ -22,6 +22,7 @@ pub use memory::MemoryUserMcpStore;
 pub use pg::PgUserMcpStore;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::{McpStoreError, McpTool, McpTransport};
@@ -45,6 +46,12 @@ pub struct UserMcpServer {
     pub new_workspaces: bool,
     pub tools: Vec<McpTool>,
     pub tools_synced_at: Option<String>,
+    /// 第三方 OAuth 的**加密**配置（`provider_config.oauth`）。
+    ///
+    /// 里面只有 `SecretBox` 封装后的密文（`v1:<nonce>:<ct>`）与端点/客户端 id
+    /// 这类非秘密元数据；明文 access/refresh token 与 client secret 从不入库，
+    /// 也**从不**进任何响应视图（`GET /mcp/servers` 的序列化形状里没有这个字段）。
+    pub provider_config: Value,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -72,6 +79,25 @@ pub struct UserMcpServerDraft {
 pub struct UserMcpBinding {
     pub env_refs: Option<Vec<String>>,
     pub header_refs: Option<Vec<String>>,
+}
+
+/// 一次待完成的 MCP OAuth 授权（`mcp_oauth_pending` 一行）。
+///
+/// **不是** token：只有 CSRF 用的 `state`、PKCE 的 `code_verifier` 与回跳信息。
+/// `claim_pending_oauth` 是**单次认领**（原子地把 `consumed_at` 写上），所以同一个
+/// state 只能换一次 code；过期 / 未知 / 重放都由它返回 `None`，API 统一翻成
+/// `oauth_state_invalid`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOAuthState {
+    pub state: String,
+    pub user_id: String,
+    pub server_name: String,
+    pub redirect_uri: String,
+    pub return_to: Option<String>,
+    /// PKCE S256 的原文（短命、一次性；不是凭据）。
+    pub code_verifier: String,
+    pub created_at: String,
+    pub expires_at: String,
 }
 
 /// 用户级 MCP 存储接口。
@@ -165,6 +191,32 @@ pub trait UserMcpStore: Send + Sync + std::fmt::Debug {
         name: &str,
         enabled: bool,
     ) -> Result<(), McpStoreError>;
+
+    // ------------------------------------------------------- 第三方 OAuth（0039 起）
+
+    /// 覆盖 server 行上的 `provider_config`（OAuth 客户端配置与加密 token 都在这）。
+    ///
+    /// 只碰这一个列：transport / url / 工具缓存都不动，所以换 token 不会把快照打掉。
+    async fn set_provider_config(
+        &self,
+        user_id: &str,
+        name: &str,
+        provider_config: Value,
+    ) -> Result<UserMcpServer, McpStoreError>;
+
+    /// 落一条待授权 state。`state` 主键冲突 = `Unavailable`（随机 32 字节，实际不会）。
+    async fn create_pending_oauth(&self, pending: PendingOAuthState) -> Result<(), McpStoreError>;
+
+    /// **原子单次认领**：只有未过期且未消费的 state 能返回 `Some`，并在同一语句里
+    /// 写入 `consumed_at`。过期 / 未知 / 已用一律 `None`（调用方统一 400
+    /// `oauth_state_invalid`，不泄露是哪一种）。
+    async fn claim_pending_oauth(
+        &self,
+        state: &str,
+    ) -> Result<Option<PendingOAuthState>, McpStoreError>;
+
+    /// 清掉一条 state（换取 token 失败时用，避免留下可重放的半成品）。
+    async fn delete_pending_oauth(&self, state: &str) -> Result<(), McpStoreError>;
 }
 
 /// 配置变更是否要清工具缓存（换 transport/command/args/url/引用 = 换能力）。

@@ -306,9 +306,9 @@
 | GET | `/mcp/builtin-servers` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:24` |
 | PATCH | `/mcp/builtin-servers/{name}/enabled` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:32` |
 | GET | `/mcp/builtin-servers/{name}/tools` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcp.ts:688` |
-| GET | `/mcp/oauth/callback` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:17` |
-| POST | `/mcp/oauth/start-pending` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:392` |
-| POST | `/mcp/oauth/start-pending/upload` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:387` |
+| GET | `/mcp/oauth/callback` | 保留 | MCP 第三方 OAuth（state + PKCE + 加密 token） | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:17` |
+| POST | `/mcp/oauth/start-pending` | 保留 | MCP 第三方 OAuth（state + PKCE + 加密 token） | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:392` |
+| POST | `/mcp/oauth/start-pending/upload` | 保留 | MCP 第三方 OAuth（state + PKCE + 加密 token） | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:387` |
 | GET | `/mcp/servers` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:641` |
 | POST | `/mcp/servers` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:699` |
 | DELETE | `/mcp/servers/{name}` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:712` |
@@ -316,8 +316,8 @@
 | PATCH | `/mcp/servers/{name}/binding` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:737` |
 | PATCH | `/mcp/servers/{name}/enabled` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:719` |
 | PATCH | `/mcp/servers/{name}/new-workspaces` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:726` |
-| DELETE | `/mcp/servers/{name}/oauth` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:401` |
-| POST | `/mcp/servers/{name}/oauth/refresh-schemas` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:418` |
+| DELETE | `/mcp/servers/{name}/oauth` | 保留 | MCP 第三方 OAuth（state + PKCE + 加密 token） | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:401` |
+| POST | `/mcp/servers/{name}/oauth/refresh-schemas` | 保留 | MCP 第三方 OAuth（state + PKCE + 加密 token） | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:418` |
 | POST | `/mcp/servers/{name}/oauth/start` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:250` |
 | GET | `/mcp/servers/{name}/tools` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:664` |
 | POST | `/mcp/servers/import` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:749` |
