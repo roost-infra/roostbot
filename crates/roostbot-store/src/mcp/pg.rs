@@ -21,7 +21,7 @@ use super::{
 };
 
 /// `timestamptz` 统一按 UTC、毫秒精度、RFC 3339 输出（与契约 §1 的时间形状一致）。
-const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
+pub(crate) const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 
 /// server 行的列清单（不带表别名；需要 join 的查询用派生表）。
 fn server_columns() -> String {
@@ -53,7 +53,7 @@ impl PgMcpStore {
     }
 }
 
-fn db_error(err: &sqlx::Error) -> McpStoreError {
+pub(crate) fn db_error(err: &sqlx::Error) -> McpStoreError {
     McpStoreError::Unavailable(err.to_string())
 }
 

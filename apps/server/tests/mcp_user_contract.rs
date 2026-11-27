@@ -14,7 +14,7 @@ use http_body_util::BodyExt;
 use roostbot_api::{AppState, BuiltinMcpCatalog, McpOAuthConfig};
 use roostbot_core::{Env, Settings, WorkspaceId};
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess, WorkspaceStatus};
-use roostbot_store::McpTool;
+use roostbot_store::{McpServerKey, SnapshotToolDraft};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -253,21 +253,21 @@ async fn user_server_crud_uniqueness_and_tools_cache() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({ "tools": [], "synced_at": null }));
 
+    // T1 起 tools 端点读工具快照（不是 mcp_servers.tools 缓存）。
     state
         .stores
-        .mcp_user
-        .set_tools(
-            &user_id(),
-            "github",
-            vec![McpTool {
-                name: "read_csv".to_owned(),
-                description: Some("读 CSV".to_owned()),
-                input_schema: json!({ "type": "object" }),
-            }],
+        .mcp_snapshots
+        .replace_snapshot(
+            &McpServerKey::user(user_id(), "github"),
+            vec![SnapshotToolDraft::new(
+                "read_csv",
+                "读 CSV",
+                json!({ "type": "object" }),
+            )],
             "2026-11-27T00:00:00.000Z",
         )
         .await
-        .expect("写用户级工具缓存");
+        .expect("写用户级工具快照");
     let (status, _, body) = json_body(
         call(
             &app,
@@ -281,6 +281,8 @@ async fn user_server_crud_uniqueness_and_tools_cache() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["synced_at"], "2026-11-27T00:00:00.000Z");
     assert_eq!(body["tools"][0]["name"], "read_csv");
+    assert_eq!(body["tools"][0]["binding"], "ptc");
+    assert_eq!(body["tools"][0]["source"], "default");
 
     // 启停 / new-workspaces 开关。
     let (status, _, body) = json_body(

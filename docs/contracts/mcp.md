@@ -68,6 +68,29 @@ create unique index mcp_servers_workspace_scope_name
 create unique index mcp_servers_user_scope_name
     on mcp_servers (user_id, name) where scope = 'user';
 
+-- 迁移 0029（T1）：稳定主键 + 工具绑定设置 + 工具快照。
+-- 快照独立成表：绑定是"每个工具一条"，需要库层唯一约束；
+-- 且"同步过但零工具"与"从未同步"必须可区分（表里有没有行）。
+alter table mcp_servers
+    add column id uuid not null default gen_random_uuid() primary key,
+    add column binding_preset text
+        check (binding_preset is null or binding_preset = 'ptc_only'),
+    add column tool_binding jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(tool_binding) = 'object');
+
+create table mcp_tool_snapshots (
+    server_id   uuid not null references mcp_servers (id) on delete cascade,
+    tool_name   text not null,
+    -- NFKC + trim + casefold（不删分隔符）；唯一键保证一个折叠名只有一条绑定
+    folded_name text not null check (folded_name <> ''),
+    description text not null default '',
+    schema      jsonb not null default '{}'::jsonb,
+    binding     text not null default 'ptc'
+                check (binding in ('ptc','direct','both')),
+    synced_at   timestamptz not null default now(),
+    primary key (server_id, folded_name)
+);
+
 -- 内置服务：清单是部署配置（builtin_mcp.json），数据库只存"这个用户关了没有"。
 create table mcp_builtin_enabled (
     user_id    text not null,
@@ -112,7 +135,7 @@ DELETE /v1/workspaces/{id}/mcp/servers/{name}         删
 PATCH  /v1/workspaces/{id}/mcp/servers/{name}/enabled 启停
 POST   /v1/workspaces/{id}/mcp/servers/import         从 JSON 批量导入（原子）
 POST   /v1/workspaces/{id}/mcp/servers/{name}/discover  触发发现（要求沙箱就绪）
-GET    /v1/workspaces/{id}/mcp/servers/{name}/tools   读缓存的工具清单
+GET    /v1/workspaces/{id}/mcp/servers/{name}/tools   读工具快照（含每工具 binding/source）
 ```
 
 另有跨工作区汇总 `GET /v1/mcp/servers`（当前用户的工作区级行）与试连
@@ -130,7 +153,7 @@ DELETE /v1/mcp/servers/{name}                        删（204）
 PATCH  /v1/mcp/servers/{name}/enabled                启停（{enabled}）
 PATCH  /v1/mcp/servers/{name}/binding                改 vault 引用
 PATCH  /v1/mcp/servers/{name}/new-workspaces         是否自动带入新工作区
-GET    /v1/mcp/servers/{name}/tools                  读缓存的工具清单
+GET    /v1/mcp/servers/{name}/tools                  读工具快照（含每工具 binding/source）
 POST   /v1/mcp/servers/import                        批量导入（原子）
 ```
 
@@ -213,6 +236,36 @@ POST   /v1/mcp/servers/{name}/oauth/start   返回 {authorize_url, state, expire
 
 **缓存是必须的**：每回合都去问一次 MCP server 会让回合启动多几百毫秒；
 缓存过期策略：`tools_synced_at` 超过 **10 分钟** 或 server 配置变更即失效。
+
+### 4.1 工具快照与绑定（T1，已实现）
+
+`GET .../tools`（工作区级与用户级**同一形状**）读 `mcp_tool_snapshots`，并在读时用
+**唯一实现** `roostbot_store::mcp::binding::resolve_tool` 算当前 `binding` 与 `source`：
+
+```jsonc
+{
+  "tools": [
+    {
+      "name": "read_file",
+      "folded_name": "read_file",
+      "description": "读文件",
+      "schema": {"type": "object", "properties": {}},
+      "binding": "ptc",          // ptc | direct | both
+      "source": "preset"         // user | preset | group | default | policy
+    }
+  ],
+  "synced_at": "2026-11-27T00:00:00.000Z"   // null = 从未同步过
+}
+```
+
+- server 存在但**从未同步**：200 + `tools: []` + `synced_at: null`（不是 404，详情页要能打开）；
+  不存在的 server 仍 404。
+- 绑定优先级：用户 per-tool override > server 行预设 `ptc_only` > 组默认 > `ptc`，
+  再按组 `allowed_bindings` 钳一次（被钳标 `policy`）；下单类工具永远 `direct`（v1 无券商，
+  规则位在 `resolve_tool`，测试覆盖）。
+- `schema` 是 server 给的 input schema；`description` 单独存一列。
+- 折叠只用于**比较**（唯一键、绑定查找、后续 relay/wrapper），**不用于**改写转发给
+  vendor 的原始 `tool_name`；跨语言向量见 `assets/mcp/fold_vectors.json`。
 
 ---
 

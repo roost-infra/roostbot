@@ -10,12 +10,22 @@
 //! 已知限制：[`McpStore::list_servers_for_user`] 的内存实现没有 `workspaces` 表可 join，
 //! 只能返回全部工作区级 server；Postgres 实现按 `workspaces.user_id` 过滤，语义与契约一致。
 
+pub mod binding;
 pub mod memory;
 pub mod pg;
+pub mod snapshot;
 pub mod user;
 
+pub use binding::{
+    BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, ResolvedTool,
+    ToolBinding, ToolGroup, ToolKind, classify_tool, resolve_tool, split_tools,
+};
 pub use memory::MemoryMcpStore;
 pub use pg::PgMcpStore;
+pub use snapshot::{
+    McpServerKey, McpSnapshotStore, MemoryMcpSnapshotStore, PgMcpSnapshotStore, SnapshotTool,
+    SnapshotToolDraft, ToolSnapshot,
+};
 pub use user::{
     MAX_USER_SERVERS, MemoryUserMcpStore, PgUserMcpStore, UserMcpBinding, UserMcpServer,
     UserMcpServerDraft, UserMcpStore,

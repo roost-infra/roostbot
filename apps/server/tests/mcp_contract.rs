@@ -10,7 +10,7 @@ use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::AppState;
 use roostbot_core::{Env, Settings, WorkspaceId};
-use roostbot_store::McpTool;
+use roostbot_store::{McpServerKey, SnapshotToolDraft};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -269,10 +269,10 @@ async fn discover_returns_503_sandbox_not_ready() {
     assert_eq!(body, json!({ "tools": [], "synced_at": null }));
 }
 
-// ------------------------------------------------------------ 5. 读缓存
+// ------------------------------------------------------------ 5. 读工具快照 + 绑定
 
 #[tokio::test]
-async fn tools_returns_cached_list() {
+async fn tools_returns_snapshot_with_binding_and_source() {
     let state = test_state();
     let app = roostbot_api::router(state.clone());
     assert_eq!(
@@ -287,21 +287,22 @@ async fn tools_returns_cached_list() {
         StatusCode::CREATED
     );
 
+    // T1 起 tools 端点读的是 mcp_tool_snapshots（不再是 mcp_servers.tools 缓存）；
+    // 一次发现落库 = 整批替换快照，binding 由唯一解析函数物化。
     state
         .stores
-        .mcp
-        .set_tools(
-            workspace_id(WORKSPACE),
-            "github",
-            vec![McpTool {
-                name: "read_csv".to_owned(),
-                description: Some("读 CSV 并返回前 N 行".to_owned()),
-                input_schema: json!({ "type": "object", "properties": {} }),
-            }],
+        .mcp_snapshots
+        .replace_snapshot(
+            &McpServerKey::workspace(workspace_id(WORKSPACE), "github"),
+            vec![SnapshotToolDraft::new(
+                "read_csv",
+                "读 CSV 并返回前 N 行",
+                json!({ "type": "object", "properties": {} }),
+            )],
             "2026-11-26T23:40:00.000Z",
         )
         .await
-        .expect("写缓存");
+        .expect("写快照");
 
     let (status, _, body) = json_body(
         call(
@@ -316,8 +317,12 @@ async fn tools_returns_cached_list() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["synced_at"], "2026-11-26T23:40:00.000Z");
     assert_eq!(body["tools"][0]["name"], "read_csv");
+    assert_eq!(body["tools"][0]["folded_name"], "read_csv");
     assert_eq!(body["tools"][0]["description"], "读 CSV 并返回前 N 行");
-    assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+    assert_eq!(body["tools"][0]["schema"]["type"], "object");
+    // 没有任何 override / 预设：默认 ptc，来源 default。
+    assert_eq!(body["tools"][0]["binding"], "ptc");
+    assert_eq!(body["tools"][0]["source"], "default");
 }
 
 // ------------------------------------------------------------ 6. 明文永不出现

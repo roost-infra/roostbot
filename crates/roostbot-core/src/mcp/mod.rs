@@ -37,9 +37,29 @@ pub fn fold_tool_name(name: &str) -> String {
     out
 }
 
+/// `names` 里是否有与 `name` 折叠后相同的项。
+///
+/// **只用于比较**（拒绝清单、绑定查找），绝不用它构造清单或改写转发内容。
+/// 空白名（折叠后为空串）永远不匹配任何集合：没有身份的名字若命中"集合里也有
+/// 一个空名"，会把一条错误配置扩散成"所有空白名工具都被拒绝/允许"。
+#[must_use]
+pub fn folded_contains<I, S>(names: I, name: &str) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let folded = fold_tool_name(name);
+    if folded.is_empty() {
+        return false;
+    }
+    names
+        .into_iter()
+        .any(|candidate| fold_tool_name(candidate.as_ref()) == folded)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fold_tool_name;
+    use super::{fold_tool_name, folded_contains};
 
     #[test]
     fn folds_like_python_casefold() {
@@ -82,5 +102,25 @@ mod tests {
             fold_tool_name("get-stock-data")
         );
         assert_ne!(fold_tool_name("a.b"), fold_tool_name("ab"));
+    }
+
+    #[test]
+    fn folded_contains_matches_only_the_same_spelling() {
+        let set = ["Get Stock Data", "placeOrder"];
+        assert!(folded_contains(set, "get stock data"));
+        assert!(folded_contains(set, "GET STOCK DATA"));
+        assert!(folded_contains(set, "PLACEORDER"));
+        // 分隔符不同 = 不同工具，不能命中。
+        assert!(!folded_contains(set, "get_stock_data"));
+        assert!(!folded_contains(set, "place order"));
+        assert!(!folded_contains(set, "cancelorder"));
+    }
+
+    #[test]
+    fn empty_names_never_match() {
+        assert_eq!(fold_tool_name(""), "");
+        assert_eq!(fold_tool_name("   "), "");
+        assert!(!folded_contains(["", "   ", "read"], ""));
+        assert!(!folded_contains(Vec::<&str>::new(), "read"));
     }
 }
