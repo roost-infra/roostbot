@@ -17,6 +17,7 @@ pub mod contract;
 mod conversation;
 pub mod demo_model;
 pub mod error;
+pub mod frame_bus;
 pub mod inbox;
 pub mod integrations;
 pub mod market;

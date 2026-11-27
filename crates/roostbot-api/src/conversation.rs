@@ -327,7 +327,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // 登记发生在返回 202 之前（spawn_run 返回后 handler 才回响应），所以客户端
     // 拿到响应时 interrupt 一定能打到这面 flag；回合结束无论成败都会移除。
     let cancellation = state.cancels.register(thread_id, run_id, turn_id);
-    state.runs.create(thread_id, run_id);
+    state.runs.open(thread_id, run_id);
     let hub: RunHub = state.runs.clone();
     let admission = state.admission.clone();
     let store: Arc<dyn ThreadStore> = state.stores.thread.clone();

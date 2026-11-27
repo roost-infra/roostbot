@@ -24,6 +24,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::frame_bus::FrameSubscription;
 use crate::state::AppState;
 use axum::http::Method;
 use axum::routing::{delete, get, post};
@@ -380,7 +381,7 @@ pub async fn stream_events(
             .and_then(seq_from_last_event_id)
     });
 
-    let (replay, mut rx) = state
+    let FrameSubscription { replay, live } = state
         .runs
         .subscribe(run_id, after)
         .ok_or_else(|| ApiError::NotFound("run 不存在或已结束".to_owned()))?;
@@ -389,6 +390,7 @@ pub async fn stream_events(
         let _permit = permit;
 
         // 1) 先补历史（回放），然后 2) 转实时。
+        let mut rx = live;
         for frame in replay {
             let terminal = is_terminal(&frame);
             yield Ok::<_, Infallible>(sse_event(&frame));

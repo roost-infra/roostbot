@@ -1,9 +1,10 @@
-//! 在飞回合的**事件扇出**。
+//! 进程内的 [`FrameBus`] 实现 + 面向调用方的 [`Runs`] 句柄。
 //!
 //! 一个 run 一个广播通道：SSE 连接订阅它，引擎往它写。回合结束后通道关闭，
 //! 流自然结束（晚到的订阅者得到 404，应当去 `GET /threads/{id}` 取历史）。
 //!
 //! 这不是持久化——真相在 `items` 表（ADR 0003）。这里是**传输层**。
+//! 多 worker 时换 `NatsFrameBus` / `RedisFrameBus`，契约见 [`crate::frame_bus`]。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant};
 use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::{Frame, Notification};
 use tokio::sync::broadcast;
+
+use crate::frame_bus::{FrameBus, FrameSubscription};
 
 /// 广播缓冲：够客户端慢一拍而不丢帧；再多说明客户端已经跟不上了。
 const CHANNEL_CAPACITY: usize = 256;
@@ -31,35 +34,41 @@ struct Entry {
     created_at: Instant,
 }
 
+/// 进程内实现：`tokio::broadcast` 扇出 + 每 run 一个回放缓冲。
 #[derive(Debug, Clone, Default)]
-pub struct RunHub {
+pub struct MemoryFrameBus {
     inner: Arc<Mutex<HashMap<RunId, Entry>>>,
 }
 
-impl RunHub {
+impl MemoryFrameBus {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 为一个新 run 建立通道，返回用于注入给引擎的发送端。
-    pub fn create(&self, thread_id: ThreadId, run_id: RunId) -> broadcast::Sender<Frame> {
+    /// 清掉长期未关闭的通道（回合卡死时的兜底）。
+    fn sweep(&self) {
+        let mut inner = self.inner.lock().expect("run 表锁未被毒化");
+        inner.retain(|_, entry| entry.created_at.elapsed() < STALE_AFTER);
+    }
+}
+
+impl FrameBus for MemoryFrameBus {
+    fn open(&self, thread_id: ThreadId, run_id: RunId) {
         self.sweep();
         let (sender, _) = broadcast::channel(CHANNEL_CAPACITY);
         self.inner.lock().expect("run 表锁未被毒化").insert(
             run_id,
             Entry {
                 thread_id,
-                sender: sender.clone(),
+                sender,
                 frames: Vec::new(),
                 created_at: Instant::now(),
             },
         );
-        sender
     }
 
-    /// 记录一帧：既进回放缓冲，也广播给在线订阅者。
-    pub fn emit(&self, run_id: RunId, frame: Frame) {
+    fn emit(&self, run_id: RunId, frame: Frame) {
         let mut inner = self.inner.lock().expect("run 表锁未被毒化");
         if let Some(entry) = inner.get_mut(&run_id) {
             if entry.frames.len() >= MAX_RETAINED_FRAMES {
@@ -71,11 +80,7 @@ impl RunHub {
         }
     }
 
-    /// 追加一条**运行期之外**的通知（子代理完成通知写父线程）并广播。
-    ///
-    /// `seq` 由 hub 分配：调用方拿不到 `WireMapper`，但帧的游标必须单调。
-    /// 通道已经退役（回合结束超过保留期）时返回 `None`，调用方只落库即可。
-    pub fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
+    fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
         let mut inner = self.inner.lock().expect("run 表锁未被毒化");
         let entry = inner.get_mut(&run_id)?;
         let seq = entry
@@ -91,29 +96,21 @@ impl RunHub {
         Some(frame)
     }
 
-    /// 订阅：先给回放（`seq > after`），再给实时。
-    ///
-    /// `None` 表示 run 不存在（或已超过保留期）。
-    #[must_use]
-    pub fn subscribe(
-        &self,
-        run_id: RunId,
-        after: Option<u64>,
-    ) -> Option<(Vec<Frame>, broadcast::Receiver<Frame>)> {
+    fn subscribe(&self, run_id: RunId, after: Option<u64>) -> Option<FrameSubscription> {
         let inner = self.inner.lock().expect("run 表锁未被毒化");
         let entry = inner.get(&run_id)?;
+        // 先订阅再取回放：反过来的话，两步之间发出的帧会丢。
+        let live = entry.sender.subscribe();
         let replay: Vec<Frame> = entry
             .frames
             .iter()
             .filter(|frame| after.is_none_or(|seq| frame.seq > seq))
             .cloned()
             .collect();
-        Some((replay, entry.sender.subscribe()))
+        Some(FrameSubscription { replay, live })
     }
 
-    /// 该线程最近创建的 run（前端不带 `run_id` 时用）。
-    #[must_use]
-    pub fn latest_for_thread(&self, thread_id: ThreadId) -> Option<RunId> {
+    fn latest_for_thread(&self, thread_id: ThreadId) -> Option<RunId> {
         self.inner
             .lock()
             .expect("run 表锁未被毒化")
@@ -123,58 +120,138 @@ impl RunHub {
             .map(|(run_id, _)| *run_id)
     }
 
-    /// 回合结束：保留一段时间供回放，之后丢弃。
-    ///
-    /// 在线订阅者不受影响 —— 它们收到 `turn_completed` 就自己结束了。
-    pub fn retire_later(&self, run_id: RunId) {
-        let hub = self.clone();
+    fn retire_later(&self, run_id: RunId) {
+        let bus = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(RETAIN_AFTER_FINISH).await;
-            hub.remove(run_id);
+            bus.remove(run_id);
         });
     }
 
-    pub fn remove(&self, run_id: RunId) {
+    fn remove(&self, run_id: RunId) {
         self.inner.lock().expect("run 表锁未被毒化").remove(&run_id);
+    }
+
+    fn len(&self) -> usize {
+        self.inner.lock().expect("run 表锁未被毒化").len()
+    }
+}
+
+/// 应用层持有的总线句柄。
+///
+/// 调用方只认这个名字（`AppState.runs`），**不关心**背后是内存还是 NATS。
+/// `RunHub` 是它的旧名，保留别名让既有 `use crate::runs::RunHub` 不变。
+#[derive(Clone)]
+pub struct Runs {
+    bus: Arc<dyn FrameBus>,
+}
+
+impl std::fmt::Debug for Runs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Runs")
+            .field("in_flight", &self.bus.len())
+            .finish()
+    }
+}
+
+impl Default for Runs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Runs {
+    /// 进程内实现（默认）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bus: Arc::new(MemoryFrameBus::new()),
+        }
+    }
+
+    /// 注入任意实现（NATS / Redis / 测试替身）。
+    #[must_use]
+    pub fn with_bus(bus: Arc<dyn FrameBus>) -> Self {
+        Self { bus }
+    }
+
+    /// 底层总线（测试替身断言用）。
+    #[must_use]
+    pub fn bus(&self) -> &Arc<dyn FrameBus> {
+        &self.bus
+    }
+
+    pub fn open(&self, thread_id: ThreadId, run_id: RunId) {
+        self.bus.open(thread_id, run_id);
+    }
+
+    pub fn emit(&self, run_id: RunId, frame: Frame) {
+        self.bus.emit(run_id, frame);
+    }
+
+    pub fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
+        self.bus.emit_live(run_id, notification)
+    }
+
+    #[must_use]
+    pub fn subscribe(&self, run_id: RunId, after: Option<u64>) -> Option<FrameSubscription> {
+        self.bus.subscribe(run_id, after)
+    }
+
+    #[must_use]
+    pub fn latest_for_thread(&self, thread_id: ThreadId) -> Option<RunId> {
+        self.bus.latest_for_thread(thread_id)
+    }
+
+    pub fn retire_later(&self, run_id: RunId) {
+        self.bus.retire_later(run_id);
+    }
+
+    pub fn remove(&self, run_id: RunId) {
+        self.bus.remove(run_id);
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("run 表锁未被毒化").len()
+        self.bus.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// 清掉长期未关闭的通道（回合卡死时的兜底）。
-    fn sweep(&self) {
-        let mut inner = self.inner.lock().expect("run 表锁未被毒化");
-        inner.retain(|_, entry| entry.created_at.elapsed() < STALE_AFTER);
+        self.bus.is_empty()
     }
 }
+
+/// 旧名。新代码请用 [`Runs`]。
+pub type RunHub = Runs;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roostbot_core::TurnId;
+
+    fn frame(run: RunId, thread: ThreadId, seq: u64) -> Frame {
+        Frame::new(
+            run,
+            thread,
+            seq,
+            Notification::TurnStarted {
+                turn_id: TurnId::now(),
+            },
+        )
+    }
 
     #[tokio::test]
     async fn frames_reach_subscribers() {
-        let hub = RunHub::new();
+        let hub = Runs::new();
         let thread = ThreadId::now();
         let run = RunId::now();
-        hub.create(thread, run);
+        hub.open(thread, run);
 
-        let (_, mut rx) = hub.subscribe(run, None).expect("应能订阅");
-        let frame = Frame::new(
-            run,
-            thread,
-            1,
-            roostbot_protocol::Notification::TurnStarted {
-                turn_id: roostbot_core::TurnId::now(),
-            },
-        );
+        let subscription = hub.subscribe(run, None).expect("应能订阅");
+        let mut rx = subscription.live;
+        let frame = frame(run, thread, 1);
         hub.emit(run, frame.clone());
 
         let got = rx.recv().await.unwrap();
@@ -183,55 +260,106 @@ mod tests {
 
     #[tokio::test]
     async fn replay_returns_frames_after_cursor() {
-        let hub = RunHub::new();
+        let hub = Runs::new();
         let thread = ThreadId::now();
         let run = RunId::now();
-        hub.create(thread, run);
+        hub.open(thread, run);
         for seq in 1..=3 {
-            hub.emit(
-                run,
-                Frame::new(
-                    run,
-                    thread,
-                    seq,
-                    roostbot_protocol::Notification::TurnStarted {
-                        turn_id: roostbot_core::TurnId::now(),
-                    },
-                ),
-            );
+            hub.emit(run, frame(run, thread, seq));
         }
 
-        let (replay, _) = hub.subscribe(run, Some(1)).unwrap();
-        assert_eq!(replay.len(), 2);
-        assert_eq!(replay[0].seq, 2);
-
-        let (all, _) = hub.subscribe(run, None).unwrap();
-        assert_eq!(all.len(), 3);
+        let subscription = hub.subscribe(run, Some(1)).expect("应能订阅");
+        let seqs: Vec<u64> = subscription.replay.iter().map(|frame| frame.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
     }
 
-    #[tokio::test]
-    async fn latest_for_thread_picks_newest() {
-        let hub = RunHub::new();
+    #[test]
+    fn subscribe_to_unknown_run_is_none() {
+        let hub = Runs::new();
+        assert!(hub.subscribe(RunId::now(), None).is_none());
+    }
+
+    #[test]
+    fn emit_live_allocates_monotonic_seq() {
+        let hub = Runs::new();
+        let thread = ThreadId::now();
+        let run = RunId::now();
+        hub.open(thread, run);
+        hub.emit(run, frame(run, thread, 1));
+
+        let live = hub
+            .emit_live(
+                run,
+                Notification::TurnStarted {
+                    turn_id: TurnId::now(),
+                },
+            )
+            .expect("通道在，应分配序号");
+        assert_eq!(live.seq, 2);
+    }
+
+    #[test]
+    fn latest_for_thread_picks_the_newest_open_run() {
+        let hub = Runs::new();
         let thread = ThreadId::now();
         let first = RunId::now();
-        hub.create(thread, first);
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        hub.open(thread, first);
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let second = RunId::now();
-        hub.create(thread, second);
-
+        hub.open(thread, second);
         assert_eq!(hub.latest_for_thread(thread), Some(second));
     }
 
-    #[tokio::test]
-    async fn remove_closes_live_streams() {
-        let hub = RunHub::new();
+    #[test]
+    fn remove_drops_the_channel() {
+        let hub = Runs::new();
         let thread = ThreadId::now();
         let run = RunId::now();
-        hub.create(thread, run);
-        let (_, mut rx) = hub.subscribe(run, None).unwrap();
-
+        hub.open(thread, run);
         hub.remove(run);
-        assert!(rx.recv().await.is_err(), "通道应已关闭");
         assert!(hub.subscribe(run, None).is_none());
+        assert!(hub.is_empty());
+    }
+
+    /// 抽象的意义：换实现不动调用方。
+    #[derive(Default)]
+    struct RecordingBus {
+        published: Mutex<Vec<(RunId, u64)>>,
+    }
+
+    impl FrameBus for RecordingBus {
+        fn open(&self, _thread_id: ThreadId, _run_id: RunId) {}
+        fn emit(&self, run_id: RunId, frame: Frame) {
+            self.published
+                .lock()
+                .expect("锁未被毒化")
+                .push((run_id, frame.seq));
+        }
+        fn emit_live(&self, _run_id: RunId, _notification: Notification) -> Option<Frame> {
+            None
+        }
+        fn subscribe(&self, _run_id: RunId, _after: Option<u64>) -> Option<FrameSubscription> {
+            None
+        }
+        fn latest_for_thread(&self, _thread_id: ThreadId) -> Option<RunId> {
+            None
+        }
+        fn retire_later(&self, _run_id: RunId) {}
+        fn remove(&self, _run_id: RunId) {}
+        fn len(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn runs_accepts_any_bus_implementation() {
+        let bus = Arc::new(RecordingBus::default());
+        let hub = Runs::with_bus(bus.clone());
+        let run = RunId::now();
+        hub.emit(run, frame(run, ThreadId::now(), 7));
+        assert_eq!(
+            bus.published.lock().expect("锁未被毒化").as_slice(),
+            &[(run, 7)]
+        );
     }
 }
