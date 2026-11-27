@@ -50,6 +50,9 @@ roostbot-code-mode = { path = "crates/roostbot-code-mode" }
 roostbot-compaction = { path = "crates/roostbot-compaction" }
 roostbot-api = { path = "crates/roostbot-api" }
 
+# 工具名折叠：完整 case folding（Rust 标准库只有小写，差异表见 roostbot-core）。
+unicode-normalization = "0.1"
+
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "fs", "io-util"] }
 axum = { version = "0.8", features = ["macros", "multipart"] }
 tower = "0.5"
