@@ -183,3 +183,31 @@ P0.0 → P0.3/P0.4 → P1（FE 已完成，等 BE 收口）→ P2 → P3 → P4
 第 5 单：P3 面板（按页面，一次一个）
 第 6 单：P4（或标记为 v1.1）
 ```
+
+---
+
+# 7. BE-P0P1 交付记录（`feat/be-compat-p0p1`）
+
+只记后端已经落地的事；前端那半仍然待做。
+
+| 项 | 状态 | 位置 / 备注 |
+|---|---|---|
+| P0.0 形状契约 | ✅ | `contract/fixtures/*.json`（手写自前端 TS）+ `apps/server/tests/shape_contract.rs`；"响应 keys ⊇ required keys"，缺字段红 |
+| P0.2 `/api/auth/models` | ✅ | `routes/auth_aliases.rs`；`model_tier: 0`（本部署没有平台分级，不拿 `users.plan_tier` 冒充），`byok_providers`/`oauth_providers` 空 |
+| P0.2 `/api/auth/invitations/redeem` | ⚠️ 501 | 本部署没有邀请码体系（原以为有 `/api/v1` 对应物，实际没有）；501 + `message` 比伪造"邀请码无效"诚实 |
+| P0.2 `/api/auth/connected-apps/revoke-all` | ✅ | 原以为有 `/api/v1` 对应物，实际没有；新增 `service::revoke_all` 并同时注册 `/api/v1/connected-apps/revoke-all`，两个路径同一个 handler |
+| P0.3 features | ✅ | 每条对象含 `key/label/description/tradeoffs/enabled/gate/min_tier/user_override`；`gate` 恒 `none`、`min_tier` 恒 `null`；orders / insights / news / calendar / claude_code(_runtime) `enabled:false` |
+| P0.4 models | ✅（诚实子集） | `models` 分组 + `model_metadata`（provider/display_name/tier + 真实 available/locked）+ `system_defaults`；`compaction_profiles`/`search_providers`/`provider_catalog`/`key_candidates` 空；旧扁平数组移到 `catalog`。清单见 `docs/contracts/model-catalog.md` §3 |
+| P1 错误体 `message` | ✅ | `ApiError::detail_json()` 每个变体都返回对象且带 `message`（字符串变体也包一层）；`error/mod.rs` 单测穷尽 match |
+| P1 `GET /threads/{id}/turns` | ✅ | items 按 `turn_id` 分组（复用 `derive_turns`）；`turn_index` 取服务端 turn.index；`edit_checkpoint_id`/`regenerate_checkpoint_id` 诚实给 `null`（没有 checkpoint 机制） |
+| P1 `POST /threads/{id}/cancel` | ✅ | 有 running run → 触发 `Cancels::cancel_run` 并 200 `cancelled:true`；没有 → 200 `{cancelled:false, state:"no_active_run"}`（幂等，不 404）；指定了别的 run → `another_run_active` |
+| P0.0 附带：列表别名 | ✅ | threads 响应加 `threads`（行加 `thread_id`）；workspaces 响应加 `workspaces`（行加 `workspace_id`/`is_home`）；旧 `items` 保留 |
+
+**还没做（P2+ 的形状，fixture 的 `optional` 段已经记下来）**：
+
+- threads 列表：`total`（需要 count 查询）、`offset` 分页、`is_pinned`/`latest_run_id`/`latest_run_seq`/`bot_id`/`fast_mode`/`archived_at`；线程详情的扁平形状（现在顶层补了 3 个必需键，`thread` 包装仍在）。
+- workspaces：`config`/`resource_tier`/`dir_name`/`computer_id`/`previous_dir_names`/`root_dir` 等。
+- computers / rooms / dm / memory / artifacts / plugins / mcp / skills 的形状（P2.3/P2.4/P3）。
+- `models` 的 `provider_catalog` / `key_candidates` / `compaction_profiles` / `search_providers` / `gateway_index`（需要真实的 provider 目录与网关索引，不能编）。
+- `/threads/{id}/retry`、`/summarize`、`/offload`、`/commands`、`/watch`、`tasks/*`（前端先隐藏或走 FE 适配）。
+

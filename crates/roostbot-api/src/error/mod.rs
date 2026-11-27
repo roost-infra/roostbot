@@ -124,12 +124,18 @@ impl ApiError {
         }
     }
 
-    /// 错误体的 `detail`。**409/403/路径类错误是对象**，其余是字符串。
+    /// 错误体的 `detail`。
+    ///
+    /// **每个分支都是对象，且一定带 `message` 字符串**：dsalpha 的
+    /// `transport.ts` 只读 `body.detail.message`（没有 message 就退化成
+    /// "HTTP error! status: …"），所以字符串变体也包一层 `{"message": "…"}`。
+    /// `code` 保持不变，前端仍按码分支。
     #[must_use]
     pub fn detail_json(&self) -> serde_json::Value {
         match self {
             Self::TurnInProgress { thread_id } => serde_json::json!({
                 "code": "turn_in_progress",
+                "message": "该线程已有在跑的回合",
                 "thread_id": thread_id.to_string(),
                 "hint": "等当前回合结束，或改用 /answer 插话",
             }),
@@ -149,23 +155,48 @@ impl ApiError {
                 requested,
             } => serde_json::json!({
                 "code": "model_immutable",
+                "message": "线程的模型不可更改",
                 "thread_id": thread_id.to_string(),
                 "current": current,
                 "requested": requested,
             }),
             Self::ModelInitFailed { model, reason } => serde_json::json!({
                 "code": "model_init_failed",
+                "message": "模型初始化失败",
                 "model": model,
                 "reason": reason,
             }),
             Self::PathInvalid { reason } => serde_json::json!({
                 "code": "path_invalid",
+                "message": format!("路径非法: {reason}"),
                 "reason": reason,
             }),
-            Self::WriteDenied => serde_json::json!({ "code": "write_denied" }),
-            Self::DirectoryNotEmpty => serde_json::json!({ "code": "directory_not_empty" }),
-            Self::Structured { detail, .. } => detail.clone(),
-            other => serde_json::Value::String(other.detail().to_owned()),
+            Self::WriteDenied => serde_json::json!({
+                "code": "write_denied",
+                "message": "写入被策略禁止",
+            }),
+            Self::DirectoryNotEmpty => serde_json::json!({
+                "code": "directory_not_empty",
+                "message": "目录非空",
+            }),
+            Self::Structured {
+                message: fallback,
+                detail,
+                ..
+            } => match detail {
+                // 调用点写了 message 就尊重它；没写就补本变体的类级说明，
+                // 保证 detail.message 一定是非空字符串。
+                serde_json::Value::Object(fields) => {
+                    let mut fields = fields.clone();
+                    fields
+                        .entry("message")
+                        .or_insert_with(|| serde_json::Value::String(fallback.clone()));
+                    serde_json::Value::Object(fields)
+                }
+                other => serde_json::json!({ "message": fallback, "detail": other }),
+            },
+            // 字符串变体：包成对象，文案原样进 message（信息量最高）。
+            other => serde_json::json!({ "message": other.detail() }),
         }
     }
 
@@ -448,4 +479,111 @@ pub fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> axum::res
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// 每种变体一个样本。**加新变体必须在这里加一行**，否则下面那个
+    /// 穷尽 match 编译不过——这就是"遍历每种变体"的机器保证。
+    fn every_variant() -> Vec<ApiError> {
+        let thread_id = roostbot_core::ThreadId::now();
+        vec![
+            ApiError::BadRequest("参数不合法".to_owned()),
+            ApiError::Unauthorized("缺少令牌".to_owned()),
+            ApiError::Forbidden("无权访问".to_owned()),
+            ApiError::NotFound("资源不存在".to_owned()),
+            ApiError::Conflict("状态冲突".to_owned()),
+            ApiError::TooManyRequests("请稍后再试".to_owned()),
+            ApiError::ServiceUnavailable("依赖未就绪".to_owned()),
+            ApiError::NotImplemented("功能暂缓".to_owned()),
+            ApiError::Internal("内部错误".to_owned()),
+            ApiError::TurnInProgress { thread_id },
+            ApiError::PathInvalid {
+                reason: "../etc".to_owned(),
+            },
+            ApiError::WriteDenied,
+            ApiError::DirectoryNotEmpty,
+            ApiError::ModelUnavailable {
+                model: "premium".to_owned(),
+                reason: "locked",
+                message: "该模型需要 tier 3".to_owned(),
+            },
+            ApiError::ModelImmutable {
+                thread_id,
+                current: "a".to_owned(),
+                requested: "b".to_owned(),
+            },
+            ApiError::ModelInitFailed {
+                model: "broken".to_owned(),
+                reason: "bad url".to_owned(),
+            },
+            // detail 里没有 message：构造器必须补上。
+            ApiError::conflict_with(serde_json::json!({ "code": "thread_busy" })),
+            // 非对象的 detail 也必须补出一个 message。
+            ApiError::bad_request_with(serde_json::json!("原始字符串")),
+        ]
+    }
+
+    #[test]
+    fn every_variant_detail_carries_a_message() {
+        for error in every_variant() {
+            // 穷尽 match：新增变体会让这里编译失败，提醒补样本。
+            match &error {
+                ApiError::BadRequest(_)
+                | ApiError::Unauthorized(_)
+                | ApiError::Forbidden(_)
+                | ApiError::NotFound(_)
+                | ApiError::Conflict(_)
+                | ApiError::TooManyRequests(_)
+                | ApiError::ServiceUnavailable(_)
+                | ApiError::NotImplemented(_)
+                | ApiError::Internal(_)
+                | ApiError::TurnInProgress { .. }
+                | ApiError::PathInvalid { .. }
+                | ApiError::WriteDenied
+                | ApiError::DirectoryNotEmpty
+                | ApiError::ModelUnavailable { .. }
+                | ApiError::ModelImmutable { .. }
+                | ApiError::ModelInitFailed { .. }
+                | ApiError::Structured { .. } => {}
+            }
+            let detail = error.detail_json();
+            let object = detail
+                .as_object()
+                .unwrap_or_else(|| panic!("detail 必须是对象: {detail}"));
+            let message = object
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("detail 必须带字符串 message: {detail}"));
+            assert!(!message.trim().is_empty(), "message 不能为空: {detail}");
+            // 有 code 的变体必须保留 code（前端按码分支）。
+            if let Some(code) = object.get("code") {
+                assert!(
+                    code.as_str().is_some_and(|code| !code.is_empty()),
+                    "code 必须是非空字符串: {detail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn string_variants_keep_their_text_in_message() {
+        let detail = ApiError::BadRequest("cursor 格式不合法".to_owned()).detail_json();
+        assert_eq!(detail["message"], "cursor 格式不合法");
+        assert!(detail.get("code").is_none(), "字符串变体没有 code");
+    }
+
+    #[test]
+    fn structured_detail_keeps_its_own_message() {
+        let detail = ApiError::conflict_with(serde_json::json!({
+            "code": "turn_in_progress",
+            "message": "自定义文案",
+        }))
+        .detail_json();
+        assert_eq!(detail["message"], "自定义文案");
+        assert_eq!(detail["code"], "turn_in_progress");
+    }
 }

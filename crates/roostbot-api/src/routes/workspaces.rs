@@ -72,6 +72,10 @@ pub fn module() -> Module {
 /// 列表默认条数 / 上限（与 `docs/contracts/api-v1.md` §1 的分页约定一致）。
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
+
+/// Home 工作区的名字。存储层用部分唯一索引 `(user_id) where name = 'home'`
+/// 认它，所以 `is_home` 也按这个名字算——两处判定必须是同一个。
+const HOME_WORKSPACE_NAME: &str = "home";
 /// 名字与描述的长度上限：只是防呆，不是业务规则。
 const MAX_NAME_CHARS: usize = 120;
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
@@ -85,6 +89,9 @@ const MAX_REORDER_IDS: usize = 500;
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceView {
     pub id: WorkspaceId,
+    /// dsalpha 的 `Workspace.workspace_id`：`id` 的别名（P0.0 形状契约）。
+    /// `id` 保留给旧消费方，P2.1 再决定是否收敛成只有一个。
+    pub workspace_id: WorkspaceId,
     pub owner_id: String,
     pub name: String,
     pub description: Option<String>,
@@ -92,6 +99,9 @@ pub struct WorkspaceView {
     pub status: WorkspaceStatus,
     pub root_path: String,
     pub quota: WorkspaceQuota,
+    /// 用户 Home。存储层对 Home 的判定就是"名为 home 的那间"
+    /// （`WorkspaceRepo::ensure_home` 的 `where name = 'home'`），这里如实映射。
+    pub is_home: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -101,6 +111,7 @@ impl WorkspaceView {
     fn of(workspace: &Workspace) -> Self {
         Self {
             id: workspace.id,
+            workspace_id: workspace.id,
             owner_id: workspace.owner_id.clone(),
             name: workspace.name.clone(),
             description: workspace.description.clone(),
@@ -108,6 +119,7 @@ impl WorkspaceView {
             status: workspace.status,
             root_path: workspace.root_path.clone(),
             quota: WorkspaceQuota::default(),
+            is_home: workspace.name == HOME_WORKSPACE_NAME,
             created_at: workspace.created_at.clone(),
             updated_at: workspace.updated_at.clone(),
         }
@@ -349,7 +361,7 @@ pub(crate) async fn ensure_home_workspace(
     let candidate = new_workspace(
         state,
         &principal.user_id,
-        "home",
+        HOME_WORKSPACE_NAME,
         None,
         WorkspaceAccess::WorkspaceWrite,
     );
@@ -448,7 +460,13 @@ pub async fn list_workspaces(
         .map(|workspace| view(&state, workspace))
         .collect();
     // 游标分页留到前端重写后统一做（`?after=` 现在没有调用点）。
-    Ok(Json(json!({ "items": items, "next_cursor": null })))
+    // `workspaces` 是 dsalpha `WorkspacesResponse` 的键（P0.0 形状契约），
+    // `items` 是既有键（旧消费方），两个都给、内容是同一份。
+    Ok(Json(json!({
+        "items": &items,
+        "workspaces": items,
+        "next_cursor": null,
+    })))
 }
 
 /// `POST /api/v1/workspaces`

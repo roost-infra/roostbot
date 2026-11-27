@@ -121,12 +121,20 @@ pub fn is_public_path(path: &str) -> bool {
     path.starts_with(PUBLIC_PATH_PREFIX)
 }
 
-/// 匿名公开面的 429（`detail` 是字符串，带 `Retry-After`，与契约 §1 一致）。
+/// 匿名公开面的 429（带 `Retry-After`，与契约 §1 一致）。
+///
+/// `detail` 是带 `message` 的对象：dsalpha 的 `transport.ts` 只读
+/// `detail.message`，字符串 detail 会被降级成 "HTTP error! status: 429"。
 #[must_use]
 pub fn too_many_requests(retry_after: u64) -> Response {
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
-        Json(json!({ "detail": "匿名访问过于频繁，请稍后重试" })),
+        Json(json!({
+            "detail": {
+                "code": "rate_limited",
+                "message": "匿名访问过于频繁，请稍后重试",
+            }
+        })),
     )
         .into_response();
     if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {

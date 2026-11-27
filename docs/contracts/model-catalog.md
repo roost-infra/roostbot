@@ -87,11 +87,38 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 
 ---
 
-## 3. `GET /v1/models`
+## 3. `GET /api/v1/models`（P0.4：前端形状 + 诚实子集）
+
+dsalpha 的 `ModelsResponse`（`apps/web/src/api/model.ts`）很大；这里只实现
+**模型选择器真正读的字段**，其余诚实返回空值：
 
 ```jsonc
 {
-  "models": [
+  // 按 provider 分组 —— useAllModels/ModelSelector 按这个渲染 <optgroup>
+  "models": {
+    "deepseek": { "models": ["deepseek-v4.1-flash"] }
+  },
+  // 访问过滤按 metadata.provider 分组；缺了它选择器一个模型都不显示
+  "model_metadata": {
+    "deepseek-v4.1-flash": {
+      "provider": "deepseek",
+      "display_name": "DeepSeek V4.1 Flash",
+      "tier": 0,
+      "context_window": 128000,
+      "available": true,          // 多给的诚实事实（不在前端类型里）
+      "locked": false,            // 同上
+      "reasoning_efforts": ["low", "high"]  // 空数组/缺省 = 没有推理档位
+    }
+  },
+  "system_defaults": { "default_model": "deepseek-v4.1-flash" }, // 空目录时 {}
+  // 本部署没有这些概念：空对象/空数组，不编造
+  "compaction_profiles": {},
+  "search_providers": {},
+  "provider_catalog": [],
+  "key_candidates": {},
+
+  // 旧形状（加字段保留，向后兼容）：扁平数组 + plan_tier + default
+  "catalog": [
     {
       "key": "deepseek-v4.1-flash",
       "display_name": "DeepSeek V4.1 Flash",
@@ -99,11 +126,11 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
       "tier": 0,
       "context_window": 128000,
       "reasoning_efforts": [],
-      "available": true,          // false = 平台 key 未配置（诚实告诉前端，而不是隐藏）
-      "locked": false             // true = 套餐不够，前端灰显并提示升级
+      "available": true,
+      "locked": false
     }
   ],
-  "plan_tier": 1,                 // 当前用户的套餐等级
+  "plan_tier": 1,
   "default": "deepseek-v4.1-flash"
 }
 ```
@@ -116,6 +143,18 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 | `tier > plan_tier` | 返回，`locked: true`（灰显，可点击升级；**不隐藏**） |
 | 平台 key 未配置（`api_key_env` 未设） | 返回，`available: false` |
 | 用户的 BYOK 模型 | v1 不做；将来 `locked: false` 且 `available: true` |
+
+**未实现（P2/P3 再补，现在返回空值）**：
+
+| 字段 | 为什么不填 |
+|---|---|
+| `compaction_profiles` | 没有前端那套 compaction preset 目录 |
+| `search_providers` | 没有 web-search provider 目录 |
+| `provider_catalog` | 没有 `brand_key` / `access_type` / 分组元数据，不编造 |
+| `key_candidates` | 没有"同一把 key 挂在别的 slug 下"的历史；精确 slug 匹配 |
+| `gateway_index` | 没有网关目录 |
+
+形状契约在 `contract/fixtures/models.json`（手写自前端 TS，`apps/server/tests/shape_contract.rs` 校验）。
 
 为什么"不隐藏而是灰显"：隐藏会让用户以为产品没有这个能力；灰显能解释为什么。
 

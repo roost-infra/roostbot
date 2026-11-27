@@ -656,15 +656,24 @@ async fn features_are_static_but_overridable() {
     let features = harness.get("/api/v1/features", ALICE).await;
     assert_eq!(features.status(), StatusCode::OK);
     let features = body_json(features).await;
-    let flags = &features["features"];
-    assert_eq!(flags["public_share"], json!(true));
-    assert_eq!(flags["share_links"], json!(true));
+    // P0.3：`features` 是对象数组（每条带 key/label/...），不再是 {key: bool}。
+    let flag = |features: &Value, key: &str| -> Value {
+        features["features"]
+            .as_array()
+            .expect("features 必须是数组")
+            .iter()
+            .find(|feature| feature["key"] == key)
+            .unwrap_or_else(|| panic!("缺开关 {key}: {features}"))["enabled"]
+            .clone()
+    };
+    assert_eq!(flag(&features, "public_share"), json!(true));
+    assert_eq!(flag(&features, "share_links"), json!(true));
     assert_eq!(
-        flags["billing"],
+        flag(&features, "billing"),
         json!(false),
         "计费归 roost-console，这里明确不做"
     );
-    assert_eq!(flags["wechat"], json!(false));
+    assert_eq!(flag(&features, "wechat"), json!(false));
 
     let put = harness
         .call(
@@ -675,13 +684,15 @@ async fn features_are_static_but_overridable() {
         )
         .await;
     assert_eq!(put.status(), StatusCode::OK);
+    let refreshed = body_json(put).await;
     assert_eq!(
-        body_json(put).await,
-        json!({ "key": "calendar", "enabled": true })
+        flag(&refreshed, "calendar"),
+        json!(true),
+        "PUT 也必须回全量列表"
     );
 
     let features = body_json(harness.get("/api/v1/features", ALICE).await).await;
-    assert_eq!(features["features"]["calendar"], json!(true));
+    assert_eq!(flag(&features, "calendar"), json!(true));
 
     // 未知开关：400，不凭空创建。
     let unknown = harness

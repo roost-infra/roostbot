@@ -338,8 +338,8 @@ async fn trading_permission_defaults_to_none() {
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     let detail = body_json(invalid).await;
     assert!(
-        detail["detail"].as_str().is_some(),
-        "错误体必须是 {{detail}} 形状: {detail}"
+        detail["detail"]["message"].as_str().is_some(),
+        "错误体必须是 {{detail: {{message}}}} 形状: {detail}"
     );
 }
 
@@ -376,7 +376,7 @@ async fn plan_tier_defaults_to_zero_and_gates_models() {
     assert_eq!(response.status(), StatusCode::OK);
     let json = body_json(response).await;
     assert_eq!(json["plan_tier"], 0, "没有用户行时按免费套餐");
-    let premium = json["models"]
+    let premium = json["catalog"]
         .as_array()
         .unwrap()
         .iter()
@@ -389,7 +389,7 @@ async fn plan_tier_defaults_to_zero_and_gates_models() {
     assert_eq!(created.plan_tier, 0);
     let json = body_json(get(&app, "/api/v1/models", TOKEN).await).await;
     assert_eq!(json["plan_tier"], 0);
-    let premium = json["models"]
+    let premium = json["catalog"]
         .as_array()
         .unwrap()
         .iter()
@@ -402,7 +402,7 @@ async fn plan_tier_defaults_to_zero_and_gates_models() {
 
     let json = body_json(get(&app, "/api/v1/models", TOKEN).await).await;
     assert_eq!(json["plan_tier"], 3);
-    let premium = json["models"]
+    let premium = json["catalog"]
         .as_array()
         .unwrap()
         .iter()

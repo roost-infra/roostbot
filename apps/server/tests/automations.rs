@@ -457,14 +457,14 @@ async fn bot_target_returns_400_unsupported_target() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body,
-        json!({
-            "detail": {
-                "code": "unsupported_target",
-                "hint": "v1 只支持 thread",
-            }
-        })
+    assert_eq!(body["detail"]["code"], "unsupported_target");
+    assert_eq!(body["detail"]["hint"], "v1 只支持 thread");
+    // 错误契约：detail 必须是对象且一定带 message（dsalpha 的 transport 只读它）。
+    assert!(
+        body["detail"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "detail 缺 message: {body}"
     );
 }
 

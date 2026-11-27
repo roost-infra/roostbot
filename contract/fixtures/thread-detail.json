@@ -1,0 +1,21 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 Thread），不是从后端生成。dsalpha 的 getThread 把响应本身当 Thread 读，所以必需键在顶层。P0.0 只放必需字段。",
+  "endpoint": "GET /api/v1/threads/{thread_id}",
+  "source": "apps/web/src/types/api.ts::Thread + apps/web/src/pages/ChatAgent/utils/api/threads.ts::getThread",
+  "required": {
+    "thread_id": "018f0000-0000-7000-8000-000000000001",
+    "workspace_id": "018f0000-0000-7000-8000-000000000002",
+    "title": "第一轮对话"
+  },
+  "optional": {
+    "thread": {
+      "id": "018f0000-0000-7000-8000-000000000001",
+      "workspace_id": "018f0000-0000-7000-8000-000000000002",
+      "title": "第一轮对话"
+    },
+    "turns": [],
+    "items": [],
+    "next_cursor": null,
+    "prev_cursor": null
+  }
+}
