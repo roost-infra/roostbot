@@ -356,6 +356,34 @@
     "path": "/api/v1/artifacts/{artifact_id}/comments/read"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/messages"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/read"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/artifacts/{artifact_id}/destinations"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/grant"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/left-out"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/artifacts/{artifact_id}/status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/artifacts/threads/{thread_id}/queued-comments"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/artifacts"
   },

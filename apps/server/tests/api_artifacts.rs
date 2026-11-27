@@ -13,7 +13,9 @@ use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::AppState;
 use roostbot_api::artifacts::{FakeBlobs, FakeSource, is_share_code};
-use roostbot_core::{Env, Settings};
+use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
+use roostbot_protocol::Thread;
+use roostbot_protocol::item::ThreadSettings;
 use roostbot_store::NewArtifact;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -129,6 +131,47 @@ impl Harness {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         body_json(response).await
+    }
+
+    /// 建一个属于 `token` 的线程（queued-comments 的归属靠它）。
+    async fn seed_thread(&self, token: &str) -> ThreadId {
+        let thread_id = ThreadId::now();
+        self.state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::from_uuid(self.workspace_id),
+                    title: Some("制品评论".to_owned()),
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: "2026-11-27T00:00:00Z".to_owned(),
+                },
+                &format!("user-{token}"),
+            )
+            .await
+            .expect("内存线程存储建线程失败");
+        thread_id
+    }
+
+    /// 通过 HTTP 建评论，返回它的 id。
+    async fn seed_comment(&self, artifact_id: Uuid, token: &str, body: &str) -> Uuid {
+        let response = self
+            .call(
+                Method::POST,
+                format!("/api/v1/artifacts/{artifact_id}/comments"),
+                token,
+                Some(json!({ "body": body })),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        body_json(response).await["id"]
+            .as_str()
+            .expect("评论有 id")
+            .parse()
+            .expect("评论 id 是 UUID")
     }
 }
 
@@ -608,4 +651,656 @@ async fn unknown_artifact_is_404_with_object_detail() {
     let body = body_json(response).await;
     assert_eq!(body["detail"]["code"], "artifact_not_found");
     assert_eq!(body["detail"]["artifact_id"], missing.to_string());
+}
+
+// ---------------------------------------------------------------- 批次 4b：评论线程
+
+#[tokio::test]
+async fn comment_message_appends_and_is_listed_with_comment() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let comment_id = harness
+        .seed_comment(artifact_id, OWNER_TOKEN, "根评论")
+        .await;
+
+    let created = harness
+        .call(
+            Method::POST,
+            format!(
+                "{}/comments/{comment_id}/messages",
+                artifact_uri(artifact_id)
+            ),
+            OWNER_TOKEN,
+            Some(json!({ "body": "第一条回复" })),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert!(
+        created.headers().get(header::CONTENT_LOCATION).is_some(),
+        "追加消息必须回 Content-Location"
+    );
+    let created = body_json(created).await;
+    assert_eq!(created["body"], "根评论", "根评论正文不被回复覆盖");
+    assert_eq!(created["messages"].as_array().expect("消息是数组").len(), 1);
+    assert_eq!(created["messages"][0]["seq"], 1);
+    assert_eq!(created["messages"][0]["body"], "第一条回复");
+    assert_eq!(created["messages"][0]["author"], "user-alice");
+
+    // 再回一条：seq 递增，GET /comments 里能看到两条。
+    let second = harness
+        .call(
+            Method::POST,
+            format!(
+                "{}/comments/{comment_id}/messages",
+                artifact_uri(artifact_id)
+            ),
+            OWNER_TOKEN,
+            Some(json!({ "content": "第二条回复" })),
+        )
+        .await;
+    assert_eq!(second.status(), StatusCode::CREATED);
+    assert_eq!(body_json(second).await["messages"][1]["seq"], 2);
+
+    let listed = body_json(
+        harness
+            .call(
+                Method::GET,
+                format!("{}/comments", artifact_uri(artifact_id)),
+                OWNER_TOKEN,
+                None,
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(listed.as_array().expect("评论是数组").len(), 1);
+    assert_eq!(
+        listed[0]["messages"].as_array().expect("消息是数组").len(),
+        2
+    );
+    assert_eq!(listed[0]["messages"][1]["body"], "第二条回复");
+}
+
+#[tokio::test]
+async fn comment_message_rejects_other_author_and_unknown_comment() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let comment_id = harness
+        .seed_comment(artifact_id, OWNER_TOKEN, "根评论")
+        .await;
+
+    let forbidden = harness
+        .call(
+            Method::POST,
+            format!(
+                "{}/comments/{comment_id}/messages",
+                artifact_uri(artifact_id)
+            ),
+            OTHER_TOKEN,
+            Some(json!({ "body": "插一句" })),
+        )
+        .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(forbidden).await["detail"]["code"],
+        "artifact_forbidden"
+    );
+
+    let missing = harness
+        .call(
+            Method::POST,
+            format!(
+                "{}/comments/{}/messages",
+                artifact_uri(artifact_id),
+                Uuid::now_v7()
+            ),
+            OWNER_TOKEN,
+            Some(json!({ "body": "回复不存在的评论" })),
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(missing).await["detail"], "评论不存在");
+
+    let empty = harness
+        .call(
+            Method::POST,
+            format!(
+                "{}/comments/{comment_id}/messages",
+                artifact_uri(artifact_id)
+            ),
+            OWNER_TOKEN,
+            Some(json!({ "body": "   " })),
+        )
+        .await;
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn comment_read_is_idempotent_and_only_reads_one() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let first = harness
+        .seed_comment(artifact_id, OWNER_TOKEN, "第一条")
+        .await;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let second = harness
+        .seed_comment(artifact_id, OWNER_TOKEN, "第二条")
+        .await;
+
+    assert_eq!(
+        harness.artifact_json(artifact_id, OWNER_TOKEN).await["unread"],
+        2
+    );
+
+    let read = harness
+        .call(
+            Method::POST,
+            format!("{}/comments/{first}/read", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(body_json(read).await["unread"], 1);
+
+    // 重复标记幂等：未读数不会再变。
+    for _ in 0..2 {
+        let again = harness
+            .call(
+                Method::POST,
+                format!("{}/comments/{first}/read", artifact_uri(artifact_id)),
+                OWNER_TOKEN,
+                None,
+            )
+            .await;
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(body_json(again).await["unread"], 1);
+    }
+    assert_eq!(
+        harness.artifact_json(artifact_id, OWNER_TOKEN).await["unread"],
+        1,
+        "只读一条，另一条仍未读"
+    );
+
+    let missing = harness
+        .call(
+            Method::POST,
+            format!(
+                "{}/comments/{}/read",
+                artifact_uri(artifact_id),
+                Uuid::now_v7()
+            ),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(missing).await["detail"], "评论不存在");
+    let _ = second;
+}
+
+// ---------------------------------------------------------------- 批次 4b：目标 / 授权
+
+#[tokio::test]
+async fn destinations_is_empty_and_unconfigured() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+
+    let response = harness
+        .call(
+            Method::GET,
+            format!("{}/destinations", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["artifact_id"], artifact_id.to_string());
+    assert_eq!(body["configured"], false);
+    assert_eq!(body["destinations"], json!([]), "v1 不编造外部目标");
+
+    let missing = harness
+        .call(
+            Method::GET,
+            format!("{}/destinations", artifact_uri(Uuid::now_v7())),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(missing).await["detail"]["code"],
+        "artifact_not_found"
+    );
+}
+
+#[tokio::test]
+async fn grant_is_read_only_expiring_and_idempotent() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+
+    let created = harness
+        .call(
+            Method::POST,
+            format!("{}/grant", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    assert_eq!(created["permission"], "read");
+    assert!(created["user_id"].is_null(), "无 user_id = 匿名授权");
+    let code = created["code"].as_str().expect("授权有码").to_owned();
+    assert!(is_share_code(&code), "授权码同分享码字符集: {code}");
+    assert!(created["expires_in"].as_i64().expect("有过期秒数") > 0);
+    assert!(created["expires_at"].is_string());
+    let grant_id = created["grant_id"]
+        .as_str()
+        .expect("有 grant_id")
+        .to_owned();
+
+    // 重复授权幂等：同一把码、同一个 grant_id，200 而不是 201。
+    let repeated = harness
+        .call(
+            Method::POST,
+            format!("{}/grant", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+    let repeated = body_json(repeated).await;
+    assert_eq!(repeated["grant_id"], grant_id);
+    assert_eq!(repeated["code"], code);
+
+    let write = harness
+        .call(
+            Method::POST,
+            format!("{}/grant", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "permission": "write" })),
+        )
+        .await;
+    assert_eq!(write.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(write).await["detail"]["code"], "grant_read_only");
+
+    for bad in [
+        json!({ "expires_in": 0 }),
+        json!({ "expires_in": 30 * 24 * 3600 + 1 }),
+    ] {
+        let response = harness
+            .call(
+                Method::POST,
+                format!("{}/grant", artifact_uri(artifact_id)),
+                OWNER_TOKEN,
+                Some(bad),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(response).await["detail"]["code"],
+            "grant_expiry_invalid"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grant_to_user_requires_existing_user() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    harness
+        .state
+        .stores
+        .user
+        .get_or_create("user-bob")
+        .await
+        .expect("内存用户存储建用户失败");
+
+    let first = harness
+        .call(
+            Method::POST,
+            format!("{}/grant", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "user_id": "user-bob", "expires_in": 600 })),
+        )
+        .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first = body_json(first).await;
+    assert_eq!(first["user_id"], "user-bob");
+    assert!(first["expires_in"].as_i64().expect("有过期秒数") <= 600);
+
+    let again = harness
+        .call(
+            Method::POST,
+            format!("{}/grant", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "user_id": "user-bob", "expires_in": 600 })),
+        )
+        .await;
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(body_json(again).await["code"], first["code"]);
+
+    let ghost = harness
+        .call(
+            Method::POST,
+            format!("{}/grant", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "user_id": "user-ghost" })),
+        )
+        .await;
+    assert_eq!(ghost.status(), StatusCode::NOT_FOUND);
+    let ghost = body_json(ghost).await;
+    assert_eq!(ghost["detail"]["code"], "user_not_found");
+    assert_eq!(ghost["detail"]["user_id"], "user-ghost");
+}
+
+// ---------------------------------------------------------------- 批次 4b：排除清单 / 状态
+
+#[tokio::test]
+async fn left_out_lists_publish_exclusions() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/bundle").await;
+    harness.source.insert(
+        harness.workspace_id,
+        "reports/bundle/index.md",
+        b"# index".to_vec(),
+    );
+    harness.source.insert(
+        harness.workspace_id,
+        "reports/bundle/note.md",
+        b"note".to_vec(),
+    );
+    harness.source.insert(
+        harness.workspace_id,
+        "reports/bundle/.agents/state.json",
+        b"{}".to_vec(),
+    );
+    harness.source.insert(
+        harness.workspace_id,
+        "reports/bundle/blob.bin",
+        b"\x00\x01binary".to_vec(),
+    );
+    harness.source.insert(
+        harness.workspace_id,
+        "reports/bundle/big.txt",
+        vec![b'x'; 10 * 1024 * 1024 + 1],
+    );
+
+    let published = harness.publish(artifact_id, OWNER_TOKEN).await;
+    assert_eq!(published.status(), StatusCode::OK);
+
+    // 排除项确实没进快照。
+    let files = harness.blobs.files(artifact_id, 1).expect("快照缺失");
+    let names: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(names, vec!["index.md", "note.md"]);
+
+    let response = harness
+        .call(
+            Method::POST,
+            format!("{}/left-out", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["artifact_id"], artifact_id.to_string());
+    assert_eq!(body["version_seq"], 1);
+    let left_out = body["left_out"].as_array().expect("排除清单是数组");
+    assert_eq!(left_out.len(), 3);
+    assert_eq!(
+        left_out
+            .iter()
+            .map(|entry| (
+                entry["path"].as_str().unwrap(),
+                entry["reason"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (".agents/state.json", "agent_state"),
+            ("big.txt", "too_large"),
+            ("blob.bin", "binary"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn left_out_is_empty_before_publish() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/bundle").await;
+    harness.source.insert(
+        harness.workspace_id,
+        "reports/bundle/index.md",
+        b"#".to_vec(),
+    );
+
+    let response = harness
+        .call(
+            Method::POST,
+            format!("{}/left-out", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(body["version_seq"].is_null());
+    assert_eq!(body["left_out"], json!([]));
+}
+
+#[tokio::test]
+async fn status_is_ready_after_publish() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    harness
+        .source
+        .insert(harness.workspace_id, "reports/a.md", b"# v1".to_vec());
+    harness.publish(artifact_id, OWNER_TOKEN).await;
+
+    let response = harness
+        .call(
+            Method::POST,
+            format!("{}/status", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["state"], "ready");
+    assert!(body["error"].is_null());
+    assert_eq!(body["version"]["seq"], 1);
+    assert_eq!(body["version"]["origin"], "owner");
+    assert!(body["updated_at"].is_string());
+}
+
+#[tokio::test]
+async fn status_failed_when_version_is_missing() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+
+    let response = harness
+        .call(
+            Method::POST,
+            format!("{}/status", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["state"], "failed", "v1 没有版本就是 failed");
+    assert_eq!(body["error"], "version_missing");
+    assert!(body["version"].is_null());
+
+    let missing = harness
+        .call(
+            Method::POST,
+            format!("{}/status", artifact_uri(Uuid::now_v7())),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------- 批次 4b：待处理评论
+
+#[tokio::test]
+async fn queued_comments_paginate_by_after_cursor() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
+    let bound = harness
+        .call(
+            Method::PUT,
+            format!("{}/binding", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "thread_id": thread_id.to_string() })),
+        )
+        .await;
+    assert_eq!(bound.status(), StatusCode::OK);
+
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        ids.push(
+            harness
+                .seed_comment(artifact_id, OWNER_TOKEN, &format!("评论 {index}"))
+                .await,
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let first = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/threads/{thread_id}/queued-comments?limit=2"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = body_json(first).await;
+    let comments = first["comments"].as_array().expect("评论是数组");
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["id"], ids[0].to_string(), "按创建时间升序");
+    assert_eq!(comments[0]["artifact_path"], "reports/a.md");
+    assert_eq!(
+        comments[0]["workspace_id"],
+        harness.workspace_id.to_string()
+    );
+    assert!(comments[0]["messages"].is_array());
+    let next_after = first["next_after"]
+        .as_str()
+        .expect("取满一页必须给游标")
+        .to_owned();
+
+    let second = harness
+        .call(
+            Method::GET,
+            format!(
+                "/api/v1/artifacts/threads/{thread_id}/queued-comments?limit=2&after={next_after}"
+            ),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second = body_json(second).await;
+    let comments = second["comments"].as_array().expect("评论是数组");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0]["id"], ids[2].to_string());
+    assert!(second["next_after"].is_null(), "没取满 = 没有下一页");
+}
+
+#[tokio::test]
+async fn queued_comments_skips_read_and_unbound_artifacts() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let unbound = harness.seed("reports/b.md").await;
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
+    harness
+        .call(
+            Method::PUT,
+            format!("{}/binding", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "thread_id": thread_id.to_string() })),
+        )
+        .await;
+
+    let first = harness.seed_comment(artifact_id, OWNER_TOKEN, "会读").await;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    harness.seed_comment(artifact_id, OWNER_TOKEN, "没读").await;
+    harness.seed_comment(unbound, OWNER_TOKEN, "别的制品").await;
+
+    harness
+        .call(
+            Method::POST,
+            format!("{}/comments/{first}/read", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+
+    let response = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/threads/{thread_id}/queued-comments"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let comments = body["comments"].as_array().expect("评论是数组");
+    assert_eq!(comments.len(), 1, "已读的、未绑定线程的都不出现");
+    assert_eq!(comments[0]["body"], "没读");
+}
+
+#[tokio::test]
+async fn queued_comments_cross_user_and_bad_cursor_are_404_or_400() {
+    let harness = Harness::new();
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
+
+    let cross_user = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/threads/{thread_id}/queued-comments"),
+            OTHER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(cross_user.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(cross_user).await["detail"]["code"],
+        "thread_not_found"
+    );
+
+    let unknown = harness
+        .call(
+            Method::GET,
+            format!(
+                "/api/v1/artifacts/threads/{}/queued-comments",
+                Uuid::now_v7()
+            ),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    let bad_cursor = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/threads/{thread_id}/queued-comments?after=not-a-time"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(bad_cursor).await["detail"]["code"],
+        "invalid_after"
+    );
 }

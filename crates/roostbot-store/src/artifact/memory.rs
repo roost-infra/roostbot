@@ -9,17 +9,31 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use roostbot_core::ThreadId;
 use uuid::Uuid;
 
 use crate::StoreError;
 use crate::artifact::{
-    Artifact, ArtifactComment, ArtifactPatch, ArtifactStore, ArtifactVersion, NewArtifact,
+    Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactPatch, ArtifactStore,
+    ArtifactVersion, LeftOutFile, NewArtifact,
 };
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+/// 与 SQL 的 `created_at > $after` 一致：解析失败按"没有游标"处理，
+/// 路由层已经先校验过格式，这里只是兜底。
+fn after_cursor(created_at: &str, after: Option<&str>) -> bool {
+    let Some(after) = after else {
+        return true;
+    };
+    let parsed = |raw: &str| DateTime::parse_from_rfc3339(raw).ok();
+    match (parsed(created_at), parsed(after)) {
+        (Some(created_at), Some(after)) => created_at > after,
+        _ => created_at > after,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -32,8 +46,16 @@ struct Inner {
     artifacts: HashMap<Uuid, Artifact>,
     versions: HashMap<Uuid, Vec<ArtifactVersion>>,
     comments: HashMap<Uuid, Vec<ArtifactComment>>,
-    /// `(artifact_id, user_id)` → `last_read_at`。
+    /// 评论线程里的回复（根评论正文仍在 `comments` 的 `body`）。
+    messages: Vec<ArtifactCommentMessage>,
+    /// `(artifact_id, user_id)` → `last_read_at`（批量已读）。
     reads: HashMap<(Uuid, String), String>,
+    /// 单条已读：`(comment_id, user_id)`。
+    comment_reads: HashMap<(Uuid, String), String>,
+    /// `(artifact_id, version_seq)` → 发布时的排除清单。
+    left_out: HashMap<(Uuid, i32), Vec<LeftOutFile>>,
+    /// `(artifact_id, user_id)` → 授权；匿名用空串占位（与 PG 的 coalesce 一致）。
+    grants: HashMap<(Uuid, String), ArtifactGrant>,
 }
 
 impl MemoryArtifactStore {
@@ -255,6 +277,11 @@ impl ArtifactStore for MemoryArtifactStore {
                 .filter(|comment| {
                     last_read.is_none_or(|last_read| comment.created_at.as_str() > last_read)
                 })
+                .filter(|comment| {
+                    !inner
+                        .comment_reads
+                        .contains_key(&(comment.id, user_id.to_owned()))
+                })
                 .count()
         });
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
@@ -368,6 +395,204 @@ impl ArtifactStore for MemoryArtifactStore {
         let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
         inner.reads.insert((artifact_id, user_id.to_owned()), now());
         Ok(())
+    }
+
+    // ------------------------------------------------------------ 批次 4b
+
+    async fn list_by_thread(&self, thread_id: ThreadId) -> Result<Vec<Artifact>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let mut found: Vec<Artifact> = inner
+            .artifacts
+            .values()
+            .filter(|artifact| artifact.bound_thread_id == Some(thread_id.as_uuid()))
+            .cloned()
+            .collect();
+        found.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        Ok(found)
+    }
+
+    async fn comment_messages(
+        &self,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactCommentMessage>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let mut messages: Vec<_> = inner
+            .messages
+            .iter()
+            .filter(|message| message.artifact_id == artifact_id)
+            .cloned()
+            .collect();
+        messages.sort_by(|left, right| {
+            left.comment_id
+                .cmp(&right.comment_id)
+                .then_with(|| left.seq.cmp(&right.seq))
+        });
+        Ok(messages)
+    }
+
+    async fn add_comment_message(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        message_id: Uuid,
+        author: &str,
+        body: &str,
+    ) -> Result<Option<ArtifactCommentMessage>, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let open = inner.comments.get(&artifact_id).is_some_and(|comments| {
+            comments
+                .iter()
+                .any(|comment| comment.id == comment_id && comment.deleted_at.is_none())
+        });
+        if !open {
+            return Ok(None);
+        }
+        let seq = inner
+            .messages
+            .iter()
+            .filter(|message| message.comment_id == comment_id)
+            .map(|message| message.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let message = ArtifactCommentMessage {
+            id: message_id,
+            artifact_id,
+            comment_id,
+            seq,
+            author: author.to_owned(),
+            body: body.to_owned(),
+            created_at: now(),
+        };
+        inner.messages.push(message.clone());
+        Ok(Some(message))
+    }
+
+    async fn mark_comment_read(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        user_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let open = inner.comments.get(&artifact_id).is_some_and(|comments| {
+            comments
+                .iter()
+                .any(|comment| comment.id == comment_id && comment.deleted_at.is_none())
+        });
+        if !open {
+            return Ok(false);
+        }
+        // `insert ... on conflict do update`：重复标记只刷新时间，仍然幂等。
+        inner
+            .comment_reads
+            .insert((comment_id, user_id.to_owned()), now());
+        Ok(true)
+    }
+
+    async fn unread_comments(
+        &self,
+        artifact_id: Uuid,
+        user_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactComment>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let last_read = inner
+            .reads
+            .get(&(artifact_id, user_id.to_owned()))
+            .map(String::as_str);
+        let mut comments: Vec<_> = inner
+            .comments
+            .get(&artifact_id)
+            .map(|comments| {
+                comments
+                    .iter()
+                    .filter(|comment| comment.deleted_at.is_none())
+                    .filter(|comment| {
+                        last_read.is_none_or(|last_read| comment.created_at.as_str() > last_read)
+                    })
+                    .filter(|comment| {
+                        !inner
+                            .comment_reads
+                            .contains_key(&(comment.id, user_id.to_owned()))
+                    })
+                    .filter(|comment| after_cursor(&comment.created_at, after))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        comments.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        comments.truncate(limit);
+        Ok(comments)
+    }
+
+    async fn record_left_out(
+        &self,
+        artifact_id: Uuid,
+        version_seq: i32,
+        files: &[LeftOutFile],
+    ) -> Result<(), StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        inner
+            .left_out
+            .insert((artifact_id, version_seq), files.to_vec());
+        Ok(())
+    }
+
+    async fn left_out(
+        &self,
+        artifact_id: Uuid,
+        version_seq: i32,
+    ) -> Result<Vec<LeftOutFile>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let mut files = inner
+            .left_out
+            .get(&(artifact_id, version_seq))
+            .cloned()
+            .unwrap_or_default();
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(files)
+    }
+
+    async fn grant(
+        &self,
+        artifact_id: Uuid,
+        user_id: Option<&str>,
+        code: String,
+        expires_at: String,
+    ) -> Result<(ArtifactGrant, bool), StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        if !inner.artifacts.contains_key(&artifact_id) {
+            return Err(StoreError::ArtifactNotFound(artifact_id));
+        }
+        let key = (artifact_id, user_id.unwrap_or_default().to_owned());
+        if let Some(existing) = inner.grants.get(&key) {
+            return Ok((existing.clone(), false));
+        }
+        if inner.grants.values().any(|grant| grant.code == code) {
+            return Err(StoreError::Conflict("授权码冲突".to_owned()));
+        }
+        let grant = ArtifactGrant {
+            id: Uuid::now_v7(),
+            artifact_id,
+            user_id: user_id.map(str::to_owned),
+            code,
+            permission: "read",
+            expires_at,
+            created_at: now(),
+        };
+        inner.grants.insert(key, grant.clone());
+        Ok((grant, true))
     }
 }
 

@@ -17,6 +17,7 @@ pub use source::{
     WORKSPACES_DIR_ENV,
 };
 
+use roostbot_store::{LeftOutFile, LeftOutReason};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -24,6 +25,13 @@ use uuid::Uuid;
 pub const MAX_DIRECTORY_FILES: usize = 200;
 /// 目录制品的总量上限（50 MiB）。
 pub const MAX_DIRECTORY_BYTES: u64 = 50 * 1024 * 1024;
+/// 单个文件的上限：超过就不进快照，记进 `left_out`（`too_large`）。
+///
+/// 比总量上限小一个量级：一个 40 MiB 的文件会把整个目录制品挤爆，
+/// 而它几乎不可能是可以内联的正文。
+pub const MAX_SINGLE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// 判定二进制的嗅探窗口（与 git 的 NUL 判定同一思路）。
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 /// 一次发布要写进快照的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +42,8 @@ pub struct Snapshot {
     pub files: Vec<SnapshotFile>,
     pub byte_len: i64,
     pub sha256: String,
+    /// 发布时被排除的文件（`.agents/`、超限、二进制），批次 4b 的 left-out。
+    pub left_out: Vec<LeftOutFile>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,7 +97,19 @@ fn file_snapshot(path: &str, bytes: Vec<u8>) -> Snapshot {
         files: vec![(name, bytes)],
         byte_len,
         sha256,
+        // 显式指定的单个文件永远不是"被排除"：用户点名的就是这个文件。
+        left_out: Vec::new(),
     }
+}
+
+/// 目录制品里永远不是产物内容的路径：`.agents/` 是 agent 的运行时状态。
+fn is_agent_state(rel: &str) -> bool {
+    rel.split('/').any(|part| part == ".agents")
+}
+
+/// 含 NUL 的文件按二进制处理；纯文本（含 UTF-8 中文）不会命中。
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0)
 }
 
 async fn directory_snapshot(
@@ -97,23 +119,49 @@ async fn directory_snapshot(
 ) -> Result<Snapshot, SnapshotError> {
     let mut entries = source.list(workspace_id, path).await?;
     entries.sort();
-    if entries.len() > MAX_DIRECTORY_FILES {
-        return Err(SnapshotError::TooManyFiles);
-    }
     if entries.is_empty() {
         return Err(SnapshotError::EmptyDirectory);
     }
 
     let mut files = Vec::with_capacity(entries.len());
+    let mut left_out = Vec::new();
     let mut total: u64 = 0;
     for rel in entries {
+        // `.agents/` 是状态不是产品：先判路径，连读都不读。
+        if is_agent_state(&rel) {
+            left_out.push(LeftOutFile {
+                path: rel,
+                reason: LeftOutReason::AgentState,
+            });
+            continue;
+        }
         let full = format!("{}/{}", path.trim_end_matches('/'), rel);
         let bytes = source.read(workspace_id, &full).await?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SINGLE_FILE_BYTES {
+            left_out.push(LeftOutFile {
+                path: rel,
+                reason: LeftOutReason::TooLarge,
+            });
+            continue;
+        }
+        if is_binary(&bytes) {
+            left_out.push(LeftOutFile {
+                path: rel,
+                reason: LeftOutReason::Binary,
+            });
+            continue;
+        }
+        if files.len() >= MAX_DIRECTORY_FILES {
+            return Err(SnapshotError::TooManyFiles);
+        }
         total = total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         if total > MAX_DIRECTORY_BYTES {
             return Err(SnapshotError::TooManyBytes);
         }
         files.push((rel, bytes));
+    }
+    if files.is_empty() {
+        return Err(SnapshotError::EmptyDirectory);
     }
 
     let entry_path = files
@@ -131,6 +179,7 @@ async fn directory_snapshot(
         byte_len: i64::try_from(total).unwrap_or(i64::MAX),
         sha256: sha256_of(&by_name),
         files,
+        left_out,
     })
 }
 

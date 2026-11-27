@@ -102,6 +102,37 @@ pub enum AppendOutcome {
     NotNext,
 }
 
+/// 评论线程里的一条消息（批次 4b）。
+#[derive(Debug, Clone, FromRow)]
+pub struct CommentMessageRow {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub comment_id: Uuid,
+    pub seq: i32,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// 发布时的排除项（批次 4b）。
+#[derive(Debug, Clone, FromRow)]
+pub struct LeftOutRow {
+    pub path: String,
+    pub reason: String,
+}
+
+/// 只读、带过期的授权（批次 4b）。
+#[derive(Debug, Clone, FromRow)]
+pub struct GrantRow {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub user_id: Option<String>,
+    pub code: String,
+    pub permission: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
 const ARTIFACT_COLUMNS: &str = "id, workspace_id, path, name, title, label, code, \
      shared_at::text as shared_at, keep_updated, latest_seq, bound_thread_id, \
      created_at::text as created_at, updated_at::text as updated_at";
@@ -110,6 +141,14 @@ const VERSION_COLUMNS: &str = "artifact_id, seq, entry_path, byte_len, sha256, o
 
 const COMMENT_COLUMNS: &str = "id, artifact_id, version_seq, author, body, \
      created_at::text as created_at, updated_at::text as updated_at, deleted_at::text as deleted_at";
+
+const MESSAGE_COLUMNS: &str = "id, artifact_id, comment_id, seq, author, body, \
+     created_at::text as created_at";
+
+const LEFT_OUT_COLUMNS: &str = "path, reason";
+
+const GRANT_COLUMNS: &str = "id, artifact_id, user_id, code, permission, \
+     expires_at::text as expires_at, created_at::text as created_at";
 
 #[derive(Debug, Clone, Default)]
 pub struct ArtifactRepo;
@@ -313,6 +352,9 @@ impl ArtifactRepo {
     }
 
     /// 当前用户未读：没有读取记录时视为全部未读（`-infinity`）。
+    ///
+    /// 单条已读（`artifact_comment_reads`）也算读过——否则"读了一条"之后
+    /// 制品详情的 `unread` 不会下降。
     pub async fn unread_count(
         pool: &PgPool,
         artifact_id: Uuid,
@@ -324,7 +366,10 @@ impl ArtifactRepo {
                and c.created_at > coalesce( \
                    (select r.last_read_at from artifact_reads r \
                     where r.artifact_id = $1 and r.user_id = $2), \
-                   '-infinity'::timestamptz)",
+                   '-infinity'::timestamptz) \
+               and not exists ( \
+                   select 1 from artifact_comment_reads cr \
+                   where cr.comment_id = c.id and cr.user_id = $2)",
         )
         .bind(artifact_id)
         .bind(user_id)
@@ -427,5 +472,207 @@ impl ArtifactRepo {
         .execute(pool)
         .await?;
         Ok(())
+    }
+
+    // ------------------------------------------------------------ 批次 4b
+
+    /// 绑定了该线程的全部制品（`artifact_versions` 不参与）。
+    pub async fn list_by_thread(
+        pool: &PgPool,
+        thread_id: Uuid,
+    ) -> Result<Vec<ArtifactRow>, sqlx::Error> {
+        sqlx::query_as::<_, ArtifactRow>(&format!(
+            "select {ARTIFACT_COLUMNS} from artifacts where bound_thread_id = $1 \
+             order by updated_at desc, id desc"
+        ))
+        .bind(thread_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    pub async fn comment_messages(
+        pool: &PgPool,
+        artifact_id: Uuid,
+    ) -> Result<Vec<CommentMessageRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentMessageRow>(&format!(
+            "select {MESSAGE_COLUMNS} from artifact_comment_messages \
+             where artifact_id = $1 order by comment_id asc, seq asc"
+        ))
+        .bind(artifact_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 追加一条消息：`seq` 在同一条 SQL 里取 `max(seq) + 1`。
+    ///
+    /// 评论不存在/已软删时 `insert … select` 选中 0 行，返回 `None`。
+    /// 并发撞上 `unique (comment_id, seq)` 由调用方映射成 409。
+    pub async fn insert_comment_message(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        message_id: Uuid,
+        author: &str,
+        body: &str,
+    ) -> Result<Option<CommentMessageRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentMessageRow>(&format!(
+            "insert into artifact_comment_messages \
+                 (id, artifact_id, comment_id, seq, author, body) \
+             select $1, $2, c.id, \
+                    coalesce((select max(seq) from artifact_comment_messages \
+                              where comment_id = $3), 0) + 1, \
+                    $4, $5 \
+             from artifact_comments c \
+             where c.id = $3 and c.artifact_id = $2 and c.deleted_at is null \
+             returning {MESSAGE_COLUMNS}"
+        ))
+        .bind(message_id)
+        .bind(artifact_id)
+        .bind(comment_id)
+        .bind(author)
+        .bind(body)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 单条已读：upsert，重复标记幂等。返回是否命中一条未删评论。
+    pub async fn mark_comment_read(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        user_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let affected = sqlx::query(
+            "insert into artifact_comment_reads (user_id, comment_id) \
+             select $1, c.id from artifact_comments c \
+             where c.id = $2 and c.artifact_id = $3 and c.deleted_at is null \
+             on conflict (user_id, comment_id) do update set read_at = now()",
+        )
+        .bind(user_id)
+        .bind(comment_id)
+        .bind(artifact_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 未读评论：制品级批量已读与单条已读取并集；`after` 是严格大于的时间游标。
+    pub async fn unread_comments(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        user_id: &str,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<CommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentRow>(&format!(
+            "select {COMMENT_COLUMNS} from artifact_comments c \
+             where c.artifact_id = $1 and c.deleted_at is null \
+               and c.created_at > coalesce( \
+                   (select r.last_read_at from artifact_reads r \
+                    where r.artifact_id = $1 and r.user_id = $2), \
+                   '-infinity'::timestamptz) \
+               and not exists ( \
+                   select 1 from artifact_comment_reads cr \
+                   where cr.comment_id = c.id and cr.user_id = $2) \
+               and ($3::text is null or c.created_at > ($3::text)::timestamptz) \
+             order by c.created_at asc, c.id asc limit $4"
+        ))
+        .bind(artifact_id)
+        .bind(user_id)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 一次发布写一批排除项（`unnest` 两列，空列表即 no-op）。
+    pub async fn record_left_out(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        version_seq: i32,
+        paths: &[String],
+        reasons: &[String],
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into artifact_left_out (artifact_id, version_seq, path, reason) \
+             select $1::uuid, $2::integer, * from unnest($3::text[], $4::text[]) \
+             on conflict do nothing",
+        )
+        .bind(artifact_id)
+        .bind(version_seq)
+        .bind(paths)
+        .bind(reasons)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn left_out(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        version_seq: i32,
+    ) -> Result<Vec<LeftOutRow>, sqlx::Error> {
+        sqlx::query_as::<_, LeftOutRow>(&format!(
+            "select {LEFT_OUT_COLUMNS} from artifact_left_out \
+             where artifact_id = $1 and version_seq = $2 order by path asc"
+        ))
+        .bind(artifact_id)
+        .bind(version_seq)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 同一目标（用户或匿名）的既有授权；幂等复用。
+    pub async fn grant_by_target(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        user_id: Option<&str>,
+    ) -> Result<Option<GrantRow>, sqlx::Error> {
+        sqlx::query_as::<_, GrantRow>(&format!(
+            "select {GRANT_COLUMNS} from artifact_grants \
+             where artifact_id = $1 and coalesce(user_id, '') = coalesce($2, '')"
+        ))
+        .bind(artifact_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn grant_by_id(
+        pool: &PgPool,
+        grant_id: Uuid,
+    ) -> Result<Option<GrantRow>, sqlx::Error> {
+        sqlx::query_as::<_, GrantRow>(&format!(
+            "select {GRANT_COLUMNS} from artifact_grants where id = $1"
+        ))
+        .bind(grant_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 插入授权；`false` = 撞了唯一约束（目标已授权或分享码重复）。
+    pub async fn insert_grant(
+        pool: &PgPool,
+        grant_id: Uuid,
+        artifact_id: Uuid,
+        user_id: Option<&str>,
+        code: &str,
+        expires_at: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
+            "insert into artifact_grants (id, artifact_id, user_id, code, expires_at) \
+             values ($1, $2, $3, $4, ($5::text)::timestamptz) \
+             on conflict do nothing",
+        )
+        .bind(grant_id)
+        .bind(artifact_id)
+        .bind(user_id)
+        .bind(code)
+        .bind(expires_at)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(inserted > 0)
     }
 }

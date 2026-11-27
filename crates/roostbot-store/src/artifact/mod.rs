@@ -111,6 +111,76 @@ pub struct ArtifactComment {
     pub deleted_at: Option<String>,
 }
 
+/// 评论线程里的一条消息（批次 4b）。
+///
+/// `seq` 是评论内的 1-based 序号；根评论正文仍在 [`ArtifactComment::body`]，
+/// 这里只存"回复"。序号由存储实现在同一条 SQL 里分配（`max(seq) + 1`），
+/// `unique (comment_id, seq)` 兜住并发。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactCommentMessage {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    pub comment_id: Uuid,
+    pub seq: i32,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// 发布时被排除的文件，及其原因（批次 4b 的 left-out）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftOutReason {
+    /// `.agents/` 下的 agent 状态，永远不是制品内容。
+    AgentState,
+    /// 单文件超过上限。
+    TooLarge,
+    /// 含 NUL 的二进制文件。
+    Binary,
+}
+
+impl LeftOutReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentState => "agent_state",
+            Self::TooLarge => "too_large",
+            Self::Binary => "binary",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "agent_state" => Some(Self::AgentState),
+            "too_large" => Some(Self::TooLarge),
+            "binary" => Some(Self::Binary),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOutFile {
+    pub path: String,
+    pub reason: LeftOutReason,
+}
+
+/// 只读、带过期的制品授权（批次 4b）。
+///
+/// `permission` 在数据库里被 check 约束钉死成 `read`，领域类型里也就不再
+/// 用枚举表达"写"——v1 没有可写的外部目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactGrant {
+    pub id: Uuid,
+    pub artifact_id: Uuid,
+    /// `None` = 匿名授权（只发码，不绑用户）。
+    pub user_id: Option<String>,
+    pub code: String,
+    pub permission: &'static str,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
 /// 制品存储接口。
 ///
 /// 权限（谁能改、谁能发布）不在这里：存储层只回答"有没有 / 是什么"，
@@ -186,4 +256,74 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
         comment_id: Uuid,
     ) -> Result<Option<ArtifactComment>, StoreError>;
     async fn mark_read(&self, artifact_id: Uuid, user_id: &str) -> Result<(), StoreError>;
+
+    // ------------------------------------------------------------ 批次 4b
+
+    /// 绑定了该线程的全部制品（`bound_thread_id = thread_id`）。
+    async fn list_by_thread(&self, thread_id: ThreadId) -> Result<Vec<Artifact>, StoreError>;
+
+    /// 某条评论下的消息，按 `seq` 升序。
+    async fn comment_messages(
+        &self,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactCommentMessage>, StoreError>;
+
+    /// 往评论线程追加一条消息。评论不存在或已软删返回 `None`。
+    ///
+    /// `seq` 由存储分配；并发追加撞上唯一约束时返回 [`StoreError::Conflict`]。
+    async fn add_comment_message(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        message_id: Uuid,
+        author: &str,
+        body: &str,
+    ) -> Result<Option<ArtifactCommentMessage>, StoreError>;
+
+    /// 标记单条评论已读（幂等）。评论不存在或已软删返回 `false`。
+    async fn mark_comment_read(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        user_id: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// 该用户在某制品上还没读的评论，按创建时间升序。
+    ///
+    /// "已读"有两条途径：制品级批量已读（`artifact_reads.last_read_at`）与
+    /// 单条已读（`artifact_comment_reads`）。两者任一成立就算读过。
+    /// `after` 是 RFC 3339 游标（严格大于），用于 `queued-comments` 轮询。
+    async fn unread_comments(
+        &self,
+        artifact_id: Uuid,
+        user_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactComment>, StoreError>;
+
+    /// 记录一次发布产生的排除清单（写入 `artifact_left_out`）。
+    async fn record_left_out(
+        &self,
+        artifact_id: Uuid,
+        version_seq: i32,
+        files: &[LeftOutFile],
+    ) -> Result<(), StoreError>;
+
+    /// 读某个版本的排除清单；版本不存在时返回空列表（不编造）。
+    async fn left_out(
+        &self,
+        artifact_id: Uuid,
+        version_seq: i32,
+    ) -> Result<Vec<LeftOutFile>, StoreError>;
+
+    /// 幂等授予只读访问：同一 `(artifact_id, user_id)` 已存在就原样返回。
+    ///
+    /// 返回 `(授权, 是否本次新建)`；`code` 由调用方生成（与分享码同一字符集）。
+    async fn grant(
+        &self,
+        artifact_id: Uuid,
+        user_id: Option<&str>,
+        code: String,
+        expires_at: String,
+    ) -> Result<(ArtifactGrant, bool), StoreError>;
 }
