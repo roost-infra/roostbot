@@ -1,6 +1,6 @@
 # 批次 05：MCP（工作区级 + 用户级 + 内置目录）
 
-> 状态：**已完成（配置面）** ｜ 契约内路由 34 条：✅ 26 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 8 ｜
+> 状态：**已完成（配置面）** ｜ 契约内路由 34 条：✅ 31 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 3 ｜
 > 依赖：依赖批次 1（workspaces 外键）；执行依赖容器（ADR 0011）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -87,7 +87,7 @@ MCP server 进程跑在用户沙箱里；配置分**工作区级**与**用户级
 
 - brokerages 3 条（券商连接不在本项目范围；路由不存在 → 404）
 - vault/secrets/{name}/reveal（密钥永不回显）
-- ~~oauth 5 条~~（已补齐：`routes/mcp_oauth.rs`，state + PKCE + 加密 token + overlay 刷新）
+- oauth 5 条：start-pending / upload / callback / disconnect / refresh-schemas（需要三方 OAuth 应用与回调域名）
 
 ## 8. 通用门禁（每批都必须过）
 

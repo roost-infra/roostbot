@@ -35,6 +35,7 @@ fn test_settings() -> roostbot_core::Settings {
         jwks_url: None,
         jwt_audience: "authenticated".to_owned(),
         service_token: None,
+        market_disabled: false,
     }
 }
 
