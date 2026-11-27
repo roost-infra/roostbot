@@ -25,6 +25,8 @@ tracing = { workspace = true }
 # 交棒：命令进独立任务 + 等待上限（time::timeout）。
 # net / process / io-util：PTC 的控制面 RPC 回环 + 测试里的宿主执行器。
 tokio = { workspace = true, features = ["net", "process", "io-util"] }
+# command_jobs 的时间列（交棒 / 结束时刻，HTTP 面要按 RFC 3339 给出）。
+chrono = { workspace = true }
 # command_jobs.id = UUIDv7（按时间有序，索引友好，同 roostbot-core 的 id）。
 uuid = { workspace = true }
 

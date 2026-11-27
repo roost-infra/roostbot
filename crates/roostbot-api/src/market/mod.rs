@@ -14,7 +14,7 @@
 
 pub mod proxy;
 
-pub use proxy::{Forward, encode_segment, forward, status};
+pub use proxy::{Forward, Shape, encode_segment, forward, status};
 
 use std::sync::OnceLock;
 use std::time::Duration;

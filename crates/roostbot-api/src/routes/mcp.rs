@@ -31,6 +31,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::Principal;
+use crate::error::ApiError;
 use crate::error::mcp::McpError;
 use crate::mcp_surface::{MCP_OAUTH_STATE_TTL_SECONDS, valid_server_name};
 use crate::state::AppState;
@@ -86,9 +87,9 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/mcp/servers/probe", || {
         post(probe_server)
     }),
-    // 券商 MCP 目录：v1 **不做券商连接**，但接口存在并返回诚实空列表
-    // （`{brokerages: []}`）——前端的 Plugins 页据此隐藏券商区块，而不是把
-    // 404 当成加载失败。
+    // 券商 MCP 目录：v1 **明确不做券商连接** → 501 `brokerages_unsupported`，
+    // 不是空列表（空列表等于说"你还没连券商"，那是撒谎）。前端按
+    // `features.brokerages=false` 隐藏券商区块。
     route(Method::GET, "/api/v1/mcp/brokerages", || {
         get(list_brokerages)
     }),
@@ -1295,19 +1296,24 @@ pub async fn start_user_server_oauth(
     }))
 }
 
-/// `GET /api/v1/mcp/brokerages` —— 券商 MCP 目录。
+/// `GET /api/v1/mcp/brokerages` —— 券商 MCP 目录：**501 `brokerages_unsupported`**。
 ///
-/// v1 **明确不做券商连接**（不下单、不接券商账号），所以这里返回诚实的空目录
-/// 而不是 404：前端 `getBrokerages()` 读 `data.brokerages ?? []`，空数组让它
-/// 隐藏券商区块；404 会被当成"加载失败"重试。
+/// v1 **明确不做券商连接**（不下单、不接券商账号）。接口存在是为了让"没做"有
+/// 一个机器可读的答案，而不是让前端猜：404 会被当成"加载失败"重试，空列表
+/// （`{brokerages: []}`）则等于告诉用户"你还没连券商"——两句都不是事实。
+/// 事实是"这个产品不提供券商连接"，所以是 501，前端按 `features.brokerages=false`
+/// 连调用都不发。
 ///
 /// 为什么仍然要求 Bearer：目录是账号级配置面，与同模块的 `/mcp/servers` 一致。
-/// 空数组**不是**占位数据：它表达"本部署没有任何券商连接器"。
 pub async fn list_brokerages(
     State(_state): State<AppState>,
     _principal: Principal,
-) -> Json<serde_json::Value> {
-    Json(json!({ "brokerages": [] }))
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Err(ApiError::not_implemented_with(json!({
+        "code": "brokerages_unsupported",
+        "message": "v1 明确不做券商连接（不下单、不接券商账号），本部署没有任何券商连接器",
+        "hint": "前端按 features.brokerages=false 隐藏券商区块",
+    })))
 }
 
 #[cfg(test)]
@@ -1316,6 +1322,7 @@ mod tests {
     use crate::auth::Principal;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
     use roostbot_store::{BindingPreset, SnapshotToolDraft};
     use serde_json::json;
     use tower::ServiceExt;
@@ -1557,17 +1564,55 @@ mod tests {
 
     // ---------------------------------------------------------- /mcp/brokerages
 
-    /// A3：v1 不做券商连接，列表是**诚实的空目录**（200，不是 404）。
+    /// A3：v1 不做券商连接 → **501 `brokerages_unsupported`**，不是空列表。
+    /// 空列表会读成"你还没连券商"（撒谎）；501 的机器可读码才是事实。
     #[tokio::test]
-    async fn brokerages_are_an_honest_empty_list() {
-        let Json(body) = list_brokerages(
+    async fn brokerages_are_a_501_because_v1_does_not_connect_brokerages() {
+        let error = list_brokerages(
             State(test_state()),
             Principal {
                 user_id: "alice".to_owned(),
             },
         )
-        .await;
-        assert_eq!(body, json!({ "brokerages": [] }));
+        .await
+        .expect_err("v1 不接券商");
+        assert_eq!(error.status(), StatusCode::NOT_IMPLEMENTED);
+        let detail = error.detail_json();
+        assert_eq!(detail["code"], "brokerages_unsupported");
+        assert!(
+            detail["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+        assert!(
+            detail.get("brokerages").is_none(),
+            "501 里不能夹带空的券商列表，那等于给前端一条假数据: {detail}"
+        );
+    }
+
+    /// 完整路由：501 的 `detail.code` 稳定（前端 / 探针都按它判定）。
+    #[tokio::test]
+    async fn brokerages_route_is_501_with_the_code() {
+        let app = crate::router::router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp/brokerages")
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(json["detail"]["code"], "brokerages_unsupported");
     }
 
     /// A3：未授权 → 401（目录是账号级配置面）。

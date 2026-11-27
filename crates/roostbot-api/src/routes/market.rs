@@ -15,7 +15,7 @@ use axum::routing::{get, post};
 
 use crate::auth::Principal;
 use crate::error::market::MarketError;
-use crate::market::{Forward, encode_segment, proxy, ttl};
+use crate::market::{Forward, Shape, encode_segment, proxy, ttl};
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 
@@ -59,6 +59,7 @@ async fn list_bots(
             body: None,
             ttl: Some(ttl::MARKETPLACE),
             authorization: None,
+            shape: Shape::Envelope,
         },
     )
     .await
@@ -79,6 +80,7 @@ async fn get_bot(
             body: None,
             ttl: Some(ttl::MARKETPLACE),
             authorization: None,
+            shape: Shape::Envelope,
         },
     )
     .await
@@ -103,6 +105,7 @@ async fn install_bot(
             body: Some(body),
             ttl: None,
             authorization: authorization(&headers),
+            shape: Shape::Envelope,
         },
     )
     .await
@@ -125,6 +128,7 @@ async fn my_installs(
             body: None,
             ttl: None,
             authorization: authorization(&headers),
+            shape: Shape::Envelope,
         },
     )
     .await

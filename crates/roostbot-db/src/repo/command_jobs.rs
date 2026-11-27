@@ -151,6 +151,43 @@ impl CommandJobRepo {
             .fetch_all(pool)
             .await
     }
+
+    /// 某个线程的账本行，**新的在前**，最多 `limit` 行。
+    ///
+    /// 只读投影：**不改** `notified_at`。`GET /threads/{id}/commands` 会被前端
+    /// 每 15s 轮询一次，若这里顺手认领，watcher 就再也回写不了终态 item。
+    pub async fn list_by_thread(
+        pool: &PgPool,
+        thread_id: uuid::Uuid,
+        limit: i64,
+    ) -> Result<Vec<CommandJobRow>, sqlx::Error> {
+        let sql = format!(
+            "select {COLUMNS} from command_jobs \
+             where thread_id = $1 \
+             order by started_at desc, id desc \
+             limit $2"
+        );
+        sqlx::query_as::<_, CommandJobRow>(&sql)
+            .bind(thread_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+    }
+
+    /// 按 id 取一行。带 `thread_id` 约束：详情 / stop 的归属判定在 SQL 里做，
+    /// 不靠调用方"查完再比"。
+    pub async fn find_in_thread(
+        pool: &PgPool,
+        thread_id: uuid::Uuid,
+        id: uuid::Uuid,
+    ) -> Result<Option<CommandJobRow>, sqlx::Error> {
+        let sql = format!("select {COLUMNS} from command_jobs where id = $1 and thread_id = $2");
+        sqlx::query_as::<_, CommandJobRow>(&sql)
+            .bind(id)
+            .bind(thread_id)
+            .fetch_optional(pool)
+            .await
+    }
 }
 
 #[cfg(test)]

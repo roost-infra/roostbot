@@ -2967,6 +2967,7 @@ name = "roostbot-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "roostbot-agent",
  "roostbot-core",
  "roostbot-exec",

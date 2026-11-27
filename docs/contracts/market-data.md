@@ -9,10 +9,10 @@
 
 | 环境变量 | 含义 |
 |---|---|
-| `ROOSTBOT_MARKET_BASE_URL` | 行情 / 新闻 / bot 市场的上游基地址（`http(s)://` 绝对地址） |
+| `ROOSTBOT_MARKET_BASE_URL` | 行情 / 新闻 / bot 市场 / 财报研究的上游基地址（`http(s)://` 绝对地址） |
 
-- 未配置时，**所有** `/api/v1/market-data/*`、`/api/v1/market/*`、`/api/v1/news*`
-  数据接口返回 **503**：
+- 未配置时，**所有** `/api/v1/market-data/*`、`/api/v1/market/*`、`/api/v1/news*`、
+  `/api/v1/research/quarter/*` 数据接口返回 **503**：
 
   ```json
   { "detail": { "code": "market_unconfigured", "message": "未配置行情上游（ROOSTBOT_MARKET_BASE_URL）" } }
@@ -30,7 +30,7 @@
 
 ## 2. 响应信封
 
-所有**数据**响应统一为：
+所有**数据**响应统一为（`/research/quarter/{symbol}` 例外，见 §2.1）：
 
 ```json
 {
@@ -50,6 +50,16 @@
 
 `as_of` 是**有效性的一部分**：没有 `as_of` 的响应不被当作有效数据。
 错误响应（4xx / 5xx）不走信封，形状仍是 `{"detail": …}`。
+
+
+### 2.1 例外：`/research/quarter/{symbol}` 原样透传
+
+财报研究页（`apps/web/src/pages/Research/quarterData.ts`）直接读
+`quarter.metrics` / `quarter.selected`，不认 `{data, …}` 信封。所以这一条用
+`Shape::Raw`：**上游 JSON 原样返回**，缓存 / 429 退避 / stale 降级照旧；降级只体现
+在 `Warning: 110` 响应头，不往上游对象里加字段（那会改形状）。
+未配置上游仍是 503 `market_unconfigured`；上游 4xx（例如 404）原状态码透传。
+缓存 TTL 5 分钟（`ttl::FUNDAMENTAL`）。
 
 ## 3. 缓存与 TTL
 

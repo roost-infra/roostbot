@@ -23,6 +23,22 @@ use crate::error::market::MarketError;
 use crate::market::{DEFAULT_RETRY_AFTER_SECS, http_client};
 use crate::state::AppState;
 
+/// 响应的封装方式。
+///
+/// 行情 / 新闻接口统一走 [`Shape::Envelope`]（`{data, as_of, stale, source}`，
+/// 前端按 `data` 读，见 `docs/contracts/market-data.md`）。
+///
+/// [`Shape::Raw`] 把**上游的 JSON 原样**返回（不加信封）：有些页面直接读上游
+/// 形状（例如 `/research/quarter/{symbol}` 读 `quarter.metrics`），套一层信封
+/// 会让它在 `metrics` 上取到 undefined。缓存、退避、降级照旧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// 包 `{data, as_of, stale, source}`。
+    Envelope,
+    /// 原样透传上游 JSON（只有成功 / 缓存命中 / stale 降级会回到这里）。
+    Raw,
+}
+
 /// 一次转发的输入。`ttl = None` 表示不缓存（私有接口 / 写操作）。
 #[derive(Debug)]
 pub struct Forward<'a> {
@@ -38,9 +54,12 @@ pub struct Forward<'a> {
     pub ttl: Option<Duration>,
     /// 透传给上游的 `Authorization`（私有接口用）。
     pub authorization: Option<&'a str>,
+    /// 成功响应是否包信封（见 [`Shape`]）。
+    pub shape: Shape,
 }
 
-/// 转发一个请求。成功时返回统一的信封（`data / as_of / stale / source`）。
+/// 转发一个请求。成功时按 [`Forward::shape`] 返回统一信封或原样上游 JSON；
+/// 失败与降级的语义两种形状一致。
 pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response, MarketError> {
     let Some(base) = state.settings.market_base_url.as_deref() else {
         return Err(MarketError::Unconfigured);
@@ -69,8 +88,9 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
     if let Some(entry) = &cached
         && entry.expires_at > now
     {
-        return Ok(envelope(
+        return Ok(reply(
             &entry.payload,
+            request.shape,
             entry.as_of,
             false,
             "cache",
@@ -90,8 +110,9 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
     if health.in_cooldown(now) {
         let retry_after = health.retry_after_secs.unwrap_or(DEFAULT_RETRY_AFTER_SECS);
         if let Some(entry) = cached {
-            return Ok(envelope(
+            return Ok(reply(
                 &entry.payload,
+                request.shape,
                 entry.as_of,
                 true,
                 "stale_cache",
@@ -125,6 +146,7 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
                     message: "上游不可达或超时".to_owned(),
                 },
                 None,
+                request.shape,
             );
         }
     };
@@ -151,6 +173,7 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
                     message: "读取上游响应失败".to_owned(),
                 },
                 None,
+                request.shape,
             );
         }
     };
@@ -174,7 +197,15 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
                     }
                 }
                 record_success(state, status.as_u16(), now).await;
-                Ok(envelope(&payload, as_of, false, "upstream", status, None))
+                Ok(reply(
+                    &payload,
+                    request.shape,
+                    as_of,
+                    false,
+                    "upstream",
+                    status,
+                    None,
+                ))
             }
             Err(err) => {
                 tracing::warn!(error = %err, path = %request.path, "上游返回的不是 JSON");
@@ -194,6 +225,7 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
                         message: "上游返回的不是 JSON".to_owned(),
                     },
                     None,
+                    request.shape,
                 )
             }
         };
@@ -217,6 +249,7 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
                 retry_after_secs: retry_after,
             },
             Some(retry_after),
+            request.shape,
         );
     }
 
@@ -242,6 +275,7 @@ pub async fn forward(state: &AppState, request: Forward<'_>) -> Result<Response,
             message: format!("上游返回 {status}"),
         },
         retry_after,
+        request.shape,
     )
 }
 
@@ -365,6 +399,28 @@ fn format_as_of(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// 按 [`Shape`] 组装成功响应：信封或原样上游 JSON。
+fn reply(
+    data: &Value,
+    shape: Shape,
+    as_of: DateTime<Utc>,
+    stale: bool,
+    source: &'static str,
+    status: StatusCode,
+    retry_after: Option<u64>,
+) -> Response {
+    match shape {
+        Shape::Envelope => envelope(data, as_of, stale, source, status, retry_after),
+        Shape::Raw => {
+            // 原样透传：不把自己的 `as_of` / `stale` 塞进上游对象（那会改形状）；
+            // 降级与退避仍通过响应头表达，前端不读也不影响它的 JSON。
+            let mut response = (status, Json(data)).into_response();
+            attach_backpressure_headers(&mut response, stale, retry_after);
+            response
+        }
+    }
+}
+
 /// 统一信封：**所有数据响应都带 `as_of`**（RFC 3339），降级数据带 `stale: true`。
 fn envelope(
     data: &Value,
@@ -381,6 +437,12 @@ fn envelope(
         "source": source,
     });
     let mut response = (status, Json(body)).into_response();
+    attach_backpressure_headers(&mut response, stale, retry_after);
+    response
+}
+
+/// 降级（`Warning: 110`）与限流（`Retry-After`）的响应头：信封与原样透传共用。
+fn attach_backpressure_headers(response: &mut Response, stale: bool, retry_after: Option<u64>) {
     if stale {
         response.headers_mut().insert(
             header::WARNING,
@@ -392,7 +454,6 @@ fn envelope(
     {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
-    response
 }
 
 /// 上游失败时的降级：有过期数据就回 stale（200），没有就报错。
@@ -400,10 +461,12 @@ fn degraded_or_error(
     cached: Option<MarketCacheEntry>,
     error: MarketError,
     retry_after: Option<u64>,
+    shape: Shape,
 ) -> Result<Response, MarketError> {
     match cached {
-        Some(entry) => Ok(envelope(
+        Some(entry) => Ok(reply(
             &entry.payload,
+            shape,
             entry.as_of,
             true,
             "stale_cache",

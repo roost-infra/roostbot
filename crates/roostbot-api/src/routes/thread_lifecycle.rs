@@ -27,6 +27,7 @@ use roostbot_store::{
     DeleteOutcome, NewFeedback, NewShareLink, ShareLink, ShareLinkPatch, StoreError, ThreadCursor,
     ThreadSummary, Wakeup,
 };
+use roostbot_tools::{CommandJob, CommandStatus};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -81,11 +82,21 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/threads/{thread_id}/status", || {
         get(get_status)
     }),
-    // 后台交棒命令列表。前端 `fetchCommands` 读 `{thread_id, commands}`；本部署
-    // 还没有"列出 + 停止"的完整面，所以是**诚实的空列表**（见 handler）。
+    // 后台交棒命令：列表 + 详情 + stop。数据源是 `command_jobs` 账本（交棒时
+    // 写入、等待器/watcher 收口），不是斜杠命令。
     route(Method::GET, "/api/v1/threads/{thread_id}/commands", || {
         get(list_commands)
     }),
+    route(
+        Method::GET,
+        "/api/v1/threads/{thread_id}/commands/{command_id}",
+        || get(get_command),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/threads/{thread_id}/commands/{command_id}/stop",
+        || post(stop_command),
+    ),
     route(Method::GET, "/api/v1/threads/{thread_id}/share", || {
         get(get_share)
     }),
@@ -790,30 +801,230 @@ pub async fn get_status(
     })))
 }
 
+/// `GET /api/v1/threads/{id}/commands` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct CommandListQuery {
+    /// 最多返回多少行；缺省 [`DEFAULT_COMMANDS_LIMIT`]，夹到 1..=[`MAX_COMMANDS_LIMIT`]。
+    pub limit: Option<u32>,
+}
+
+/// 一次回多少条命令（前端托盘每 15s 轮询一次，50 条足够翻到本轮相关的行）。
+const DEFAULT_COMMANDS_LIMIT: u32 = 50;
+/// 上限：再大就只是把整张账本拖进响应，托盘也画不下。
+const MAX_COMMANDS_LIMIT: u32 = 200;
+
 /// `GET /api/v1/threads/{id}/commands` —— 线程的后台（交棒）命令列表。
 ///
 /// 前端唯一的消费者是 `fetchCommands`（`ChatAgent/utils/api/threads.ts`），它读
 /// `CommandsResponse = {thread_id, commands: CommandRun[]}`：托盘里那些"工具返回
-/// 后仍在跑"的 Bash/ExecuteCode 行。**不是斜杠命令**——斜杠命令由 `useSkills`
-/// 从 `GET /skills` 的 `command` 字段合成，与这里无关。
+/// 后仍在跑"的行。**不是斜杠命令**——斜杠命令由 `useSkills` 从 `GET /skills` 的
+/// `command` 字段合成，与这里无关。
 ///
-/// 本部署只把交棒写进 `command_jobs` 账本（worker 的 watcher 负责回写 item），
-/// 还没有 `commands/{id}/stop` 与命令日志文件这两块面；在托盘里列出可"停止"的
-/// 行会让每个 Stop 都是 404。因此这里返回**诚实的空列表**：200 + 空数组，让
-/// 托盘安静地什么都不显示（探针里的 404 消失），而不是伪造 `CommandRun`。
+/// 数据源是 **`command_jobs` 账本**（交棒时写一行，等待器 / watcher 收口）：
+/// 新的在前，只读，不改 `notified_at`。
 ///
-/// 没有技能 → 也走到这里：仍然是空数组（从不 404）。
+/// ## 与前端 `CommandRun` 的字段对照（账本没有的字段怎么给）
+///
+/// | `CommandRun` | 来源 | 说明 |
+/// |---|---|---|
+/// | `command_id` | `command_jobs.id` | UUID 字符串 |
+/// | `tool` | 常量 `"Bash"` | 只有 `run_command` 会写这张表；`execute_code` 走 `ptc_runs` |
+/// | `description` | `command` 原文 | 账本**不存** agent 的说明；命令原文是真实的替代，托盘按它命名 |
+/// | `exit_code` | `command_jobs.exit_code` | 运行中为 `null` |
+/// | `tool_call_id` | **恒 `null`** | 账本不存 tool call id：托盘行不可点开工具卡（`CommandListRows` 对 null 有分支） |
+/// | `log_path` | **恒 `""`** | 本部署**没有命令日志文件**，不编造路径；尾部输出在详情接口 |
+/// | `started_at` | `command_jobs.started_at` | 见 [`command_run_json`] 的说明：这是交棒时刻 |
+/// | `handed_off_at` | 同上 | 交棒时刻就是账本行写入时刻 |
+/// | `ended_at` | `command_jobs.ended_at` | 运行中为 `null` |
+/// | `status` | `done→completed` / `killed→stopped` / `failed→failed` / `running→running` | 见 [`command_state`] |
+/// | `failure_reason` | 推导 | `failed` 且有退出码 → `exit`；没有退出码 → `lost` |
+/// | `stopping` | 不返回 | 本部署没有可用的 stop（见 [`stop_command`]） |
 pub async fn list_commands(
     State(state): State<AppState>,
     principal: Principal,
     Path(raw_thread): Path<String>,
+    Query(query): Query<CommandListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let thread_id = parse_thread_id(&raw_thread)?;
     owned_thread_id(&state, &principal, &thread_id).await?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_COMMANDS_LIMIT)
+        .clamp(1, MAX_COMMANDS_LIMIT);
+    let jobs = list_command_jobs(&state, thread_id, limit).await?;
     Ok(Json(json!({
         "thread_id": thread_id.to_string(),
-        "commands": [],
+        "commands": jobs.iter().map(command_run_json).collect::<Vec<_>>(),
     })))
+}
+
+/// `GET /api/v1/threads/{id}/commands/{command_id}` —— 单条命令的详情。
+///
+/// 列表已经给了状态与时间；这里补的是**托盘展开要看的输出**：账本里的
+/// `stdout_tail` / `stderr_tail`（各最多 8 KiB，见 `roostbot_tools::TAIL_LIMIT`）。
+/// 形状是列表行（`CommandRun`）**加上** `thread_id` 与两条尾部输出，不放信封。
+pub async fn get_command(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((raw_thread, raw_command)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let thread_id = parse_thread_id(&raw_thread)?;
+    owned_thread_id(&state, &principal, &thread_id).await?;
+    let command_id = parse_command_id(&raw_command)?;
+    let job = find_command_job(&state, thread_id, command_id).await?;
+    let mut detail = command_run_json(&job);
+    detail["thread_id"] = json!(thread_id.to_string());
+    detail["stdout_tail"] = json!(job.stdout_tail);
+    detail["stderr_tail"] = json!(job.stderr_tail);
+    Ok(Json(detail))
+}
+
+/// `POST /api/v1/threads/{id}/commands/{command_id}/stop` —— **诚实的不支持**。
+///
+/// 交棒之后的命令不在本进程里：执行 future 在独立任务里，容器 / 宿主机上的
+/// 进程由 provider 持有；`roostbot-exec` 的 `ExecServer` 只有"发起 + 等结果"，
+/// **没有 kill / cancel 的 API**。控制面既没有进程句柄，也没有 provider 的终止
+/// 通道，所以这里给 **501 `command_stop_unsupported`**，而不是回一个假的
+/// `{stopped:true}` 让前端把行画成"已停止"。
+///
+/// 已经结束的命令再停是 **409 `command_already_ended`**（它已经没有了可停止的
+/// 对象）；不存在 / 不属于这个线程的 id 是 404。
+///
+/// 默认的 300s 等待上限到点只是**交棒**，命令继续跑——这也是为什么托盘里会出现
+/// 仍可运行的行、而这里停不掉它。
+pub async fn stop_command(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((raw_thread, raw_command)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let thread_id = parse_thread_id(&raw_thread)?;
+    owned_thread_id(&state, &principal, &thread_id).await?;
+    let command_id = parse_command_id(&raw_command)?;
+    let job = find_command_job(&state, thread_id, command_id).await?;
+    if job.status != CommandStatus::Running {
+        return Err(ApiError::conflict_with(json!({
+            "code": "command_already_ended",
+            "message": "这条命令已经结束，没有可停止的对象",
+            "thread_id": thread_id.to_string(),
+            "command_id": job.id.to_string(),
+            "status": command_state(&job).0,
+        })));
+    }
+    Err(ApiError::not_implemented_with(json!({
+        "code": "command_stop_unsupported",
+        "message": "本部署没有命令终止通道（命令已交棒到独立进程，执行面不提供 kill API），请等它自己结束",
+        "thread_id": thread_id.to_string(),
+        "command_id": job.id.to_string(),
+        "status": "running",
+    })))
+}
+
+/// 账本读取失败 → 500（存储故障不是"这个线程没有命令"）。
+fn command_ledger_error(err: &roostbot_agent::tool::ToolError) -> ApiError {
+    ApiError::Internal(format!("command_jobs 读取失败: {err}"))
+}
+
+/// 线程的命令行；没有账本（无库部署）就是空列表。
+async fn list_command_jobs(
+    state: &AppState,
+    thread_id: ThreadId,
+    limit: u32,
+) -> Result<Vec<CommandJob>, ApiError> {
+    let Some(store) = state.command_jobs.as_deref() else {
+        return Ok(Vec::new());
+    };
+    store
+        .list_by_thread(thread_id, usize::try_from(limit).unwrap_or(usize::MAX))
+        .await
+        .map_err(|err| command_ledger_error(&err))
+}
+
+/// 线程内的一条命令；不存在（或不属于这个线程）→ 404。
+async fn find_command_job(
+    state: &AppState,
+    thread_id: ThreadId,
+    command_id: uuid::Uuid,
+) -> Result<CommandJob, ApiError> {
+    let Some(store) = state.command_jobs.as_deref() else {
+        return Err(command_not_found(thread_id, command_id));
+    };
+    store
+        .find_in_thread(thread_id, command_id)
+        .await
+        .map_err(|err| command_ledger_error(&err))?
+        .ok_or_else(|| command_not_found(thread_id, command_id))
+}
+
+fn command_not_found(thread_id: ThreadId, command_id: uuid::Uuid) -> ApiError {
+    ApiError::not_found_with(json!({
+        "code": "command_not_found",
+        "message": "这个线程里没有这条命令",
+        "thread_id": thread_id.to_string(),
+        "command_id": command_id.to_string(),
+    }))
+}
+
+fn parse_command_id(raw: &str) -> Result<uuid::Uuid, ApiError> {
+    raw.parse::<uuid::Uuid>().map_err(|_| {
+        ApiError::bad_request_with(json!({
+            "code": "invalid_command_id",
+            "message": "command_id 不是合法 UUID",
+        }))
+    })
+}
+
+/// 账本状态 → 前端 `CommandRun` 的 `status` 与 `failure_reason`。
+///
+/// `done` 是"进程退出码 0"，对应前端的 `completed`；`killed`（provider 终止 /
+/// 未来的 stop）对应 `stopped`；`failed` 按有没有退出码区分：有退出码是命令自己
+/// 失败（`exit`），没有退出码是它随着电脑失联（`lost`）。
+fn command_state(job: &CommandJob) -> (&'static str, Option<&'static str>) {
+    match job.status {
+        CommandStatus::Running => ("running", None),
+        CommandStatus::Done => ("completed", None),
+        CommandStatus::Killed => ("stopped", None),
+        CommandStatus::Failed => (
+            "failed",
+            Some(if job.exit_code.is_some() {
+                "exit"
+            } else {
+                "lost"
+            }),
+        ),
+    }
+}
+
+/// 一行账本 → `CommandRun`（前端 `apps/web/src/types/commands.ts`）。
+///
+/// **时间语义**：账本只在**交棒**时写行，命令真正的开始时刻（工具等它的那
+/// `wait_secs`）没有落库。所以 `started_at = handed_off_at = 账本 started_at`，
+/// 托盘里的"已运行 N 分钟"会比真实运行时间短一段等待期；不拿 `- wait_secs`
+/// 反推（那会假装每个命令都恰好等满上限）。
+///
+/// `tool_call_id` 与 `log_path` 没有真实来源：前者给 `null`（托盘行不可点开
+/// 工具卡），后者给空串（本部署没有 `.agents/.../commands/*.log` 这类文件）。
+/// 缺的字段不编：尾部输出改由详情接口回。
+fn command_run_json(job: &CommandJob) -> Value {
+    let (status, failure_reason) = command_state(job);
+    json!({
+        "command_id": job.id.to_string(),
+        "tool": "Bash",
+        "description": job.command,
+        // 账本没有 agent 的说明；这里多给一份命令原文，前端可直显。
+        "command": job.command,
+        "status": status,
+        "exit_code": job.exit_code,
+        "failure_reason": failure_reason,
+        "tool_call_id": Value::Null,
+        "log_path": "",
+        "started_at": format_instant(job.started_at),
+        "handed_off_at": format_instant(job.started_at),
+        "ended_at": job.ended_at.map(format_instant),
+    })
+}
+
+fn format_instant(time: chrono::DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 /// `GET /api/v1/threads/{id}/share` —— 分享状态。
@@ -1068,10 +1279,15 @@ pub async fn dispatches_liveness(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use roostbot_core::{Env, Settings};
+    use roostbot_tools::{
+        CommandJobStore, CommandOutcome, CommandStatus, MemoryCommandJobStore, NewCommandJob,
+    };
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -1124,6 +1340,80 @@ mod tests {
         (state, principal, thread_id)
     }
 
+    /// 同 [`fixture`]，但接上内存交棒账本（`command_jobs` 的测试实现）。
+    async fn fixture_with_jobs() -> (AppState, Principal, ThreadId, Arc<MemoryCommandJobStore>) {
+        let jobs = Arc::new(MemoryCommandJobStore::new());
+        let state = AppState::builder(settings(), None)
+            .with_command_jobs(Arc::clone(&jobs) as Arc<dyn CommandJobStore>)
+            .build();
+        let principal = Principal {
+            user_id: USER.to_owned(),
+        };
+        let workspace = ensure_home_workspace(&state, &principal)
+            .await
+            .expect("home 工作区");
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: Some("命令测试".to_owned()),
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                &principal.user_id,
+            )
+            .await
+            .expect("建线程");
+        (state, principal, thread_id, jobs)
+    }
+
+    /// 往账本里交棒一行，返回 job id。
+    async fn start_job(
+        jobs: &MemoryCommandJobStore,
+        thread_id: ThreadId,
+        command: &str,
+    ) -> uuid::Uuid {
+        let id = Uuid::now_v7();
+        jobs.start(NewCommandJob {
+            id,
+            thread_id,
+            run_id: RunId::now(),
+            turn_id: Some(roostbot_core::TurnId::now()),
+            command: command.to_owned(),
+            wait_secs: 300,
+        })
+        .await
+        .expect("交棒");
+        id
+    }
+
+    async fn finish_job(
+        jobs: &MemoryCommandJobStore,
+        id: uuid::Uuid,
+        status: CommandStatus,
+        exit_code: Option<i32>,
+        stdout_tail: &str,
+        stderr_tail: &str,
+    ) {
+        jobs.finish(
+            id,
+            CommandOutcome {
+                status,
+                exit_code,
+                stdout_tail: stdout_tail.to_owned(),
+                stderr_tail: stderr_tail.to_owned(),
+            },
+        )
+        .await
+        .expect("收口");
+    }
+
     async fn body_json(response: axum::response::Response) -> Value {
         let body = response
             .into_body()
@@ -1164,24 +1454,272 @@ mod tests {
 
     // ------------------------------------------------------- A2：/threads/{id}/commands
 
-    /// A2：正常 → 200 + `{thread_id, commands: []}`（前端 `CommandsResponse` 形状）。
+    /// A2：没有账本（无库部署）→ 200 + 空数组，而不是 404。
     #[tokio::test]
-    async fn commands_are_an_honest_empty_list() {
+    async fn commands_without_a_ledger_are_an_honest_empty_list() {
         let (state, principal, thread_id) = fixture().await;
-        let Json(body) = list_commands(State(state), principal, Path(thread_id.to_string()))
-            .await
-            .expect("列表");
+        let Json(body) = list_commands(
+            State(state),
+            principal,
+            Path(thread_id.to_string()),
+            Query(CommandListQuery::default()),
+        )
+        .await
+        .expect("列表");
         assert_eq!(body["thread_id"], thread_id.to_string());
         assert_eq!(body["commands"], json!([]));
+    }
+
+    /// A2：账本里的三种状态（running / done / killed）→ 新的在前，形状对齐
+    /// 前端 `CommandRun`（`apps/web/src/types/commands.ts`）。
+    #[tokio::test]
+    async fn commands_list_the_ledger_newest_first_in_the_frontend_shape() {
+        let (state, principal, thread_id, jobs) = fixture_with_jobs().await;
+        let done = start_job(&jobs, thread_id, "make build").await;
+        let killed = start_job(&jobs, thread_id, "npm run watch").await;
+        let running = start_job(&jobs, thread_id, "pytest -q").await;
+        finish_job(&jobs, done, CommandStatus::Done, Some(0), "built\n", "").await;
+        finish_job(&jobs, killed, CommandStatus::Killed, None, "", "").await;
+
+        let Json(body) = list_commands(
+            State(state.clone()),
+            principal.clone(),
+            Path(thread_id.to_string()),
+            Query(CommandListQuery::default()),
+        )
+        .await
+        .expect("列表");
+
+        let rows = body["commands"].as_array().expect("commands 是数组");
+        assert_eq!(rows.len(), 3);
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|row| row["command_id"].as_str().expect("command_id"))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![running.to_string(), killed.to_string(), done.to_string()],
+            "新的在前（交棒时刻倒序）"
+        );
+
+        // 运行中：没有结束时间、没有退出码、没有失败原因。
+        let live = &rows[0];
+        assert_eq!(live["status"], "running");
+        assert!(live["ended_at"].is_null());
+        assert!(live["exit_code"].is_null());
+        assert!(live["failure_reason"].is_null());
+        assert_eq!(live["description"], "pytest -q");
+        assert_eq!(live["command"], "pytest -q");
+        assert_eq!(live["tool"], "Bash");
+        assert!(
+            live["tool_call_id"].is_null(),
+            "账本没有 tool call id：不许编"
+        );
+        assert_eq!(live["log_path"], "", "本部署没有命令日志文件：不给假路径");
+        assert_eq!(
+            live["started_at"], live["handed_off_at"],
+            "账本只记交棒时刻"
+        );
+        chrono::DateTime::parse_from_rfc3339(live["started_at"].as_str().expect("started_at"))
+            .expect("时间是 RFC 3339");
+
+        // 被 kill：前端读作 stopped。
+        assert_eq!(rows[1]["status"], "stopped");
+        assert!(rows[1]["ended_at"].is_string());
+        assert!(rows[1]["failure_reason"].is_null());
+
+        // done：前端读作 completed，退出码原样。
+        assert_eq!(rows[2]["status"], "completed");
+        assert_eq!(rows[2]["exit_code"], 0);
+        assert!(rows[2]["ended_at"].is_string());
+
+        // limit：只取最新的 2 条。
+        let Json(body) = list_commands(
+            State(state),
+            principal,
+            Path(thread_id.to_string()),
+            Query(CommandListQuery { limit: Some(2) }),
+        )
+        .await
+        .expect("带 limit 的列表");
+        assert_eq!(body["commands"].as_array().expect("commands").len(), 2);
+    }
+
+    /// A2：详情 → 账本里的 stdout/stderr 尾部与退出码（托盘展开看这个）。
+    #[tokio::test]
+    async fn command_detail_returns_the_tails_and_exit_code() {
+        let (state, principal, thread_id, jobs) = fixture_with_jobs().await;
+        let id = start_job(&jobs, thread_id, "cargo test").await;
+        finish_job(
+            &jobs,
+            id,
+            CommandStatus::Failed,
+            Some(101),
+            "test failed\n",
+            "error[E0308]\n",
+        )
+        .await;
+
+        let Json(body) = get_command(
+            State(state),
+            principal,
+            Path((thread_id.to_string(), id.to_string())),
+        )
+        .await
+        .expect("详情");
+
+        assert_eq!(body["thread_id"], thread_id.to_string());
+        assert_eq!(body["command_id"], id.to_string());
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["failure_reason"], "exit");
+        assert_eq!(body["exit_code"], 101);
+        assert_eq!(body["stdout_tail"], "test failed\n");
+        assert_eq!(body["stderr_tail"], "error[E0308]\n");
+        assert_eq!(body["log_path"], "");
+    }
+
+    /// A2：失败但**没有**退出码（电脑失联）→ `failure_reason=lost`，不猜 `exit`。
+    #[tokio::test]
+    async fn failed_without_an_exit_code_reads_as_lost() {
+        let (state, principal, thread_id, jobs) = fixture_with_jobs().await;
+        let id = start_job(&jobs, thread_id, "long-task").await;
+        finish_job(
+            &jobs,
+            id,
+            CommandStatus::Failed,
+            None,
+            "",
+            "provider hung up\n",
+        )
+        .await;
+
+        let Json(body) = get_command(
+            State(state),
+            principal,
+            Path((thread_id.to_string(), id.to_string())),
+        )
+        .await
+        .expect("详情");
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["failure_reason"], "lost");
+        assert!(body["exit_code"].is_null());
+    }
+
+    /// 详情：未知命令 / 别的线程的命令 → 404；非法 id → 400。
+    #[tokio::test]
+    async fn command_detail_is_404_for_unknown_commands() {
+        let (state, principal, thread_id, jobs) = fixture_with_jobs().await;
+        let unknown = Uuid::now_v7();
+        let error = get_command(
+            State(state.clone()),
+            principal.clone(),
+            Path((thread_id.to_string(), unknown.to_string())),
+        )
+        .await
+        .expect_err("没有这条命令");
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+        assert_eq!(error.detail_json()["code"], "command_not_found");
+
+        // 命令属于别的线程：同样 404（不泄露存在性）。
+        let foreign = start_job(&jobs, ThreadId::now(), "echo hi").await;
+        let error = get_command(
+            State(state.clone()),
+            principal.clone(),
+            Path((thread_id.to_string(), foreign.to_string())),
+        )
+        .await
+        .expect_err("不是这个线程的命令");
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+
+        // 非 UUID 的 id 是参数错误，不是"没找到"。
+        let error = get_command(
+            State(state),
+            principal,
+            Path((thread_id.to_string(), "not-a-uuid".to_owned())),
+        )
+        .await
+        .expect_err("非法 id");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.detail_json()["code"], "invalid_command_id");
+    }
+
+    /// A2：stop **没有 kill 通道** → 501 `command_stop_unsupported`，不假装 killed。
+    #[tokio::test]
+    async fn stop_is_an_honest_501_and_leaves_the_row_running() {
+        let (state, principal, thread_id, jobs) = fixture_with_jobs().await;
+        let id = start_job(&jobs, thread_id, "npm run dev").await;
+
+        let error = stop_command(
+            State(state),
+            principal,
+            Path((thread_id.to_string(), id.to_string())),
+        )
+        .await
+        .expect_err("没有 kill 通道");
+        assert_eq!(error.status(), StatusCode::NOT_IMPLEMENTED);
+        let detail = error.detail_json();
+        assert_eq!(detail["code"], "command_stop_unsupported");
+        assert_eq!(detail["status"], "running");
+        assert!(
+            detail["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+        // 账本没被改：还是 running（没有"假装停止"）。
+        assert_eq!(jobs.get(id).expect("行还在").status, CommandStatus::Running);
+    }
+
+    /// 已结束的命令再停 → 409 `command_already_ended`（没有可停止的对象）。
+    #[tokio::test]
+    async fn stopping_an_ended_command_is_a_conflict() {
+        let (state, principal, thread_id, jobs) = fixture_with_jobs().await;
+        let id = start_job(&jobs, thread_id, "true").await;
+        finish_job(&jobs, id, CommandStatus::Done, Some(0), "", "").await;
+
+        let error = stop_command(
+            State(state),
+            principal,
+            Path((thread_id.to_string(), id.to_string())),
+        )
+        .await
+        .expect_err("已经结束");
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert_eq!(error.detail_json()["code"], "command_already_ended");
+    }
+
+    /// stop 经完整路由也是 501（注册没漏、状态码没被别处改写）。
+    #[tokio::test]
+    async fn stop_over_http_is_501() {
+        let (state, _, thread_id, jobs) = fixture_with_jobs().await;
+        let id = start_job(&jobs, thread_id, "sleep 1").await;
+        let response = crate::router::router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/threads/{thread_id}/commands/{id}/stop"))
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = body_json(response).await;
+        assert_eq!(body["detail"]["code"], "command_stop_unsupported");
     }
 
     /// A2：不存在的线程 → 404（不泄露别人是否存在）。
     #[tokio::test]
     async fn commands_of_a_missing_thread_are_404() {
         let (state, principal, _) = fixture().await;
-        let error = list_commands(State(state), principal, Path(ThreadId::now().to_string()))
-            .await
-            .expect_err("没有这条线程");
+        let error = list_commands(
+            State(state),
+            principal,
+            Path(ThreadId::now().to_string()),
+            Query(CommandListQuery::default()),
+        )
+        .await
+        .expect_err("没有这条线程");
         assert_eq!(error.status(), StatusCode::NOT_FOUND);
     }
 
@@ -1208,15 +1746,25 @@ mod tests {
         let other = Principal {
             user_id: "user-bob".to_owned(),
         };
-        let error = list_commands(State(state.clone()), other, Path(thread_id.to_string()))
-            .await
-            .expect_err("不是 bob 的线程");
+        let error = list_commands(
+            State(state.clone()),
+            other,
+            Path(thread_id.to_string()),
+            Query(CommandListQuery::default()),
+        )
+        .await
+        .expect_err("不是 bob 的线程");
         assert_eq!(error.status(), StatusCode::NOT_FOUND);
         // 对照：真正的所有者能读。
         assert!(
-            list_commands(State(state), principal, Path(thread_id.to_string()))
-                .await
-                .is_ok()
+            list_commands(
+                State(state),
+                principal,
+                Path(thread_id.to_string()),
+                Query(CommandListQuery::default()),
+            )
+            .await
+            .is_ok()
         );
     }
 
