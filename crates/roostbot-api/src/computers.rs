@@ -171,6 +171,10 @@ const fn default_ssh_port() -> u16 {
 #[derive(Debug, Clone, Serialize)]
 pub struct ComputerView {
     pub id: ComputerId,
+    /// dsalpha 的 `Computer.computer_id`：`id` 的别名（P2.1 形状契约）。
+    /// 前端 `ComputersDialog` / `ComputerDetails` 只读 `computer_id`。
+    /// `id` 保留给旧消费方，与 `WorkspaceView` 的 `workspace_id` 同一套做法。
+    pub computer_id: ComputerId,
     pub owner_id: String,
     pub kind: ComputerKind,
     pub name: String,
@@ -187,6 +191,86 @@ pub struct ComputerView {
     pub stopped_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    // ---------------------------------------------------------------- P2.1 运行时字段
+    /// 客户端可见的配置。`provider_config` 含凭据引用，**永不出响应**，
+    /// 所以这里给空对象（= "没有可公开的配置"），不编内容。
+    pub config: Value,
+    /// 桌面状态。v1 的桌面 6 条路由一律 501（`desktop_unsupported`，没有会话），
+    /// 所以恒 `"off"`——这是事实，不是猜测。
+    pub desktop_state: &'static str,
+    /// 桌面传输方式。同上：没有桌面就没有传输方式 → `null`。
+    pub desktop_transport: Option<String>,
+    /// 机器架构（`uname -m`）。来自 provider 的 `metadata()`；拿不到 → `null`。
+    pub arch: Option<String>,
+    /// 系统与版本（"Ubuntu 24.04 LTS"）。同上。
+    pub distro: Option<String>,
+    /// 最近一次磁盘读数。provider metadata 没给完整读数 → `null`
+    /// （**不由服务端现算**：`level` 是产品口径，见 `ComputerDiskView`）。
+    pub disk: Option<ComputerDiskView>,
+    /// 磁盘剩余字节。provider metadata 直接给的优先，否则取 `disk.free_bytes`；
+    /// 两个都没有 → `null`。
+    pub disk_free_bytes: Option<u64>,
+}
+
+/// 磁盘读数（前端 `ComputerDisk`）。
+///
+/// 五个字段**全部来自 provider metadata**：我们不在这里按剩余比例算
+/// `level`（healthy/notice/warning/critical 的阈值是产品口径，不在本仓库里，
+/// 自己拟一个等于编数据）。读数不全就整块 `null`。
+#[derive(Debug, Clone, Serialize)]
+pub struct ComputerDiskView {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub measured_at: String,
+    pub level: String,
+}
+
+impl ComputerDiskView {
+    /// 只认**形状完整**的读数；少一个必需字段就返回 `None`（宁缺勿编）。
+    fn from_metadata(disk: &Value) -> Option<Self> {
+        let bytes = |key: &str| disk.get(key).and_then(Value::as_u64);
+        let string = |key: &str| disk.get(key).and_then(Value::as_str);
+        Some(Self {
+            used_bytes: bytes("used_bytes")?,
+            total_bytes: bytes("total_bytes")?,
+            free_bytes: bytes("free_bytes")?,
+            measured_at: string("measured_at")?.to_owned(),
+            level: string("level")?.to_owned(),
+        })
+    }
+}
+
+/// provider `metadata()` 里我们认得的运行时事实。缺什么就是 `None`。
+#[derive(Debug, Clone, Default)]
+struct RuntimeFacts {
+    arch: Option<String>,
+    distro: Option<String>,
+    disk: Option<ComputerDiskView>,
+    disk_free_bytes: Option<u64>,
+}
+
+impl RuntimeFacts {
+    fn from_metadata(meta: &Value) -> Self {
+        let string = |key: &str| {
+            meta.get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let disk = meta.get("disk").and_then(ComputerDiskView::from_metadata);
+        // 顶层 `disk_free_bytes` 优先；没有就从完整读数里取同一个事实。
+        let disk_free_bytes = meta
+            .get("disk_free_bytes")
+            .and_then(Value::as_u64)
+            .or_else(|| disk.as_ref().map(|disk| disk.free_bytes));
+        Self {
+            arch: string("arch"),
+            distro: string("distro"),
+            disk,
+            disk_free_bytes,
+        }
+    }
 }
 
 impl ComputerView {
@@ -194,6 +278,7 @@ impl ComputerView {
     pub fn of(record: &ComputerRecord) -> Self {
         Self {
             id: record.id,
+            computer_id: record.id,
             owner_id: record.user_id.clone(),
             kind: record.kind,
             name: record.name.clone(),
@@ -210,7 +295,25 @@ impl ComputerView {
             stopped_at: record.stopped_at.clone(),
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),
+            config: json!({}),
+            desktop_state: "off",
+            desktop_transport: None,
+            arch: None,
+            distro: None,
+            disk: None,
+            disk_free_bytes: None,
         }
+    }
+
+    /// 填运行时读数（只有 `list` / `get` 会花这次 provider 往返，见
+    /// [`ComputerService::view`]）。
+    #[must_use]
+    fn with_runtime(mut self, facts: RuntimeFacts) -> Self {
+        self.arch = facts.arch;
+        self.distro = facts.distro;
+        self.disk = facts.disk;
+        self.disk_free_bytes = facts.disk_free_bytes;
+        self
     }
 }
 
@@ -372,12 +475,53 @@ impl<'a> ComputerService<'a> {
 
     pub async fn list(&self, user_id: &str) -> Result<Vec<ComputerView>, ComputerError> {
         let records = self.store().list(user_id).await?;
-        Ok(records.iter().map(ComputerView::of).collect())
+        let mut views = Vec::with_capacity(records.len());
+        for record in &records {
+            views.push(self.view(record).await);
+        }
+        Ok(views)
     }
 
     pub async fn get(&self, user_id: &str, raw_id: &str) -> Result<ComputerView, ComputerError> {
         let computer = self.require(user_id, raw_id).await?;
-        Ok(ComputerView::of(&computer))
+        Ok(self.view(&computer).await)
+    }
+
+    /// 视图 + 运行时读数的**唯一**装配点。
+    ///
+    /// 只在 `list` / `get` 上采集：`arch` / `distro` / `disk` 要一次 provider
+    /// 往返（docker 是本地 CLI、daytona 是一次 HTTP），塞进每个 mutation 响应会
+    /// 让"改个名字"也去问供应商；前端在这两处读它，mutation 之后本来就会重新拉列表。
+    async fn view(&self, computer: &ComputerRecord) -> ComputerView {
+        let facts = self.runtime_facts(computer).await;
+        ComputerView::of(computer).with_runtime(facts)
+    }
+
+    /// 运行时事实。**问不到就是空**（`null`），绝不编：
+    /// - `kind=ssh` 是用户自己的机器，服务端没有它的 provider；
+    /// - 只有 `running` 的机器才有活的 provider 沙箱（停机后 vendor 那边查不到）；
+    /// - provider 报错只记 debug 日志，不影响列表/详情的可用性。
+    async fn runtime_facts(&self, computer: &ComputerRecord) -> RuntimeFacts {
+        if computer.kind == ComputerKind::Ssh || computer.status != ComputerStatus::Running {
+            return RuntimeFacts::default();
+        }
+        let Some(handle) = Self::handle_of(computer) else {
+            return RuntimeFacts::default();
+        };
+        let Some(provider) = self.provider_for(computer.kind) else {
+            return RuntimeFacts::default();
+        };
+        match provider.metadata(&handle).await {
+            Ok(meta) => RuntimeFacts::from_metadata(&meta),
+            Err(error) => {
+                tracing::debug!(
+                    computer = %computer.id,
+                    %error,
+                    "provider metadata 取不到，运行时字段按 null 返回"
+                );
+                RuntimeFacts::default()
+            }
+        }
     }
 
     pub async fn patch(
@@ -1639,4 +1783,85 @@ fn relative_to(path: &str, root: &str) -> String {
         || path.trim_start_matches('/').to_owned(),
         |rest| rest.trim_start_matches('/').to_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// provider 真的给了读数：四个运行时字段都填上。
+    #[test]
+    fn runtime_facts_read_arch_distro_and_disk() {
+        let facts = RuntimeFacts::from_metadata(&json!({
+            "provider": "fake",
+            "arch": "x86_64",
+            "distro": "Ubuntu 24.04 LTS",
+            "disk": {
+                "used_bytes": 1024,
+                "total_bytes": 4096,
+                "free_bytes": 3072,
+                "measured_at": "2026-01-01T00:00:00.000Z",
+                "level": "healthy",
+            },
+            "disk_free_bytes": 3072,
+        }));
+        assert_eq!(facts.arch.as_deref(), Some("x86_64"));
+        assert_eq!(facts.distro.as_deref(), Some("Ubuntu 24.04 LTS"));
+        let disk = facts.disk.expect("完整读数应保留");
+        assert_eq!(disk.used_bytes, 1024);
+        assert_eq!(disk.total_bytes, 4096);
+        assert_eq!(disk.free_bytes, 3072);
+        assert_eq!(disk.level, "healthy");
+        assert_eq!(facts.disk_free_bytes, Some(3072));
+    }
+
+    /// 没有运行时读数的 provider（docker / daytona 的 metadata 就是这个形状）：
+    /// **全是 null，不编**。
+    #[test]
+    fn runtime_facts_stay_null_when_metadata_has_none() {
+        let facts = RuntimeFacts::from_metadata(&json!({ "provider": "docker", "id": "x" }));
+        assert!(facts.arch.is_none());
+        assert!(facts.distro.is_none());
+        assert!(facts.disk.is_none());
+        assert!(facts.disk_free_bytes.is_none());
+    }
+
+    /// 读数不全（缺 level / 缺 measured_at）→ 整块 null：宁可没有，也不要一个
+    /// 前端读不了的类型。顶层的 `disk_free_bytes` 仍然照给。
+    #[test]
+    fn incomplete_disk_reading_is_dropped_not_patched() {
+        let facts = RuntimeFacts::from_metadata(&json!({
+            "disk": { "used_bytes": 1, "total_bytes": 2, "free_bytes": 1 },
+            "disk_free_bytes": 1,
+        }));
+        assert!(facts.disk.is_none(), "缺 measured_at/level 的读数不该出现");
+        assert_eq!(
+            facts.disk_free_bytes,
+            Some(1),
+            "顶层读数与 disk 是独立的两个事实"
+        );
+    }
+
+    /// `disk_free_bytes` 缺省时从完整读数里取同一个事实，不重复编。
+    #[test]
+    fn disk_free_bytes_falls_back_to_the_disk_reading() {
+        let facts = RuntimeFacts::from_metadata(&json!({
+            "disk": {
+                "used_bytes": 1,
+                "total_bytes": 4,
+                "free_bytes": 3,
+                "measured_at": "2026-01-01T00:00:00.000Z",
+                "level": "notice",
+            },
+        }));
+        assert_eq!(facts.disk_free_bytes, Some(3));
+    }
+
+    /// 空串不算事实（provider 常把"不知道"写成空串）。
+    #[test]
+    fn empty_strings_are_treated_as_missing() {
+        let facts = RuntimeFacts::from_metadata(&json!({ "arch": "", "distro": "" }));
+        assert!(facts.arch.is_none());
+        assert!(facts.distro.is_none());
+    }
 }

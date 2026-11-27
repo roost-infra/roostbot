@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess, WorkspaceQuota, WorkspaceStatus};
+use roostbot_store::ResourceTier;
 use roostbot_tools::{
     CompositeFs, FileSystem, FsLimits, LocalFs, Mount, SKILLS_PREFIX, USER_MEMORY_PREFIX,
     WORKSPACE_MEMORY_PREFIX,
@@ -72,6 +73,9 @@ pub fn module() -> Module {
 /// 列表默认条数 / 上限（与 `docs/contracts/api-v1.md` §1 的分页约定一致）。
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
+/// 单次可跳过的行数上限。只是防呆：存储层的 `list` 只有 `limit`，
+/// 内存里切片前先按 `limit + offset` 取，不限制的话一次请求能把整表拉出来。
+const MAX_OFFSET: usize = 10_000;
 
 /// Home 工作区的名字。存储层用部分唯一索引 `(user_id) where name = 'home'`
 /// 认它，所以 `is_home` 也按这个名字算——两处判定必须是同一个。
@@ -102,8 +106,34 @@ pub struct WorkspaceView {
     /// 用户 Home。存储层对 Home 的判定就是"名为 home 的那间"
     /// （`WorkspaceRepo::ensure_home` 的 `where name = 'home'`），这里如实映射。
     pub is_home: bool,
+    /// dsalpha `Workspace.config`：客户端可见的配置。
+    ///
+    /// v1 的 `workspaces` 表没有 config 列，也没有写它的接口——这里如实给
+    /// **空对象**（= "没有配置"），不编内容。真存了 config 再填这里。
+    pub config: Value,
+    /// 沙箱档位。v1 的档位在**电脑**上（`computers.resource_tier`），工作区行
+    /// 没有这一列 → 恒 `null`（前端类型本来就是 `resource_tier?`）。
+    pub resource_tier: Option<ResourceTier>,
+    /// 工作区在磁盘上的目录名：`root_path` 的最后一段
+    /// （`<data_dir>/workspaces/<dir_name>`）。前端拿它拼电脑内的相对路径。
+    pub dir_name: String,
+    /// 工作区跑在哪台电脑上。v1 没有"工作区 → 电脑"的绑定列 → 恒 `null`
+    /// （Home 也从不绑电脑，与前端注释 "Absent on Home" 一致）。
+    pub computer_id: Option<String>,
+    /// 改名搬过的历史目录名，最近的在前。v1 不支持改名搬目录 → 恒空数组
+    /// （`[]` = "没搬过"，不是"不知道"）。
+    pub previous_dir_names: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// `root_path` 的最后一段。布局是 `<data_dir>/workspaces/<workspace_id>`，
+/// 所以正常情况下就是 id；取不到（根路径异常）时退回 id，保持字段非空。
+fn dir_name_of(workspace: &Workspace, root_path: &str) -> String {
+    Path::new(root_path).file_name().map_or_else(
+        || workspace.id.to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 impl WorkspaceView {
@@ -120,6 +150,12 @@ impl WorkspaceView {
             root_path: workspace.root_path.clone(),
             quota: WorkspaceQuota::default(),
             is_home: workspace.name == HOME_WORKSPACE_NAME,
+            // P2.1：前端 `Workspace` 的字段（内部没有对应列的给诚实默认值）。
+            config: json!({}),
+            resource_tier: None,
+            dir_name: dir_name_of(workspace, &workspace.root_path),
+            computer_id: None,
+            previous_dir_names: Vec::new(),
             created_at: workspace.created_at.clone(),
             updated_at: workspace.updated_at.clone(),
         }
@@ -136,6 +172,8 @@ pub(crate) fn view(state: &AppState, workspace: &Workspace) -> WorkspaceView {
         .workspace_root(workspace.id)
         .to_string_lossy()
         .into_owned();
+    // `dir_name` 跟着**渲染出来的** root_path 走，否则数据目录搬家后两者会指向不同目录。
+    view.dir_name = dir_name_of(workspace, &view.root_path);
     view
 }
 
@@ -145,6 +183,10 @@ pub(crate) fn view(state: &AppState, workspace: &Workspace) -> WorkspaceView {
 pub struct ListQuery {
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 偏移。前端 `useWorkspaces` 一直带这个参数；存储层 `list` 只有 `limit`，
+    /// 所以这里按 `limit + offset` 取再切片（见 [`list_workspaces`]）。
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -444,29 +486,48 @@ pub(crate) fn new_workspace(
 // ---------------------------------------------------------------- CRUD
 
 /// `GET /api/v1/workspaces`
+///
+/// 分页：`?limit=&offset=`。存储层只有 `limit`（没有 count 查询），所以这里
+/// **按 `limit + offset` 取一页再切**，并只在真的知道总数时才回 `total`：
+/// - 取回的行数 < `limit + offset` → 全表都在这页里，`total = 行数`，`offset` 一并给；
+/// - 取回的行数 == `limit + offset` → 后面可能还有，**诚实省略** `total` / `offset`
+///   （前端 `WorkspacesResponse.total` 本来就是可选的，见 P0 形状契约）。
+///
+/// 不为了凑一个 `total` 去数全表：那要多一次全表扫描，而且数出来的值会被并发写
+/// 立刻作废。
 pub async fn list_workspaces(
     State(state): State<AppState>,
     principal: Principal,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let workspaces = state
+    let offset = query.offset.unwrap_or(0).min(MAX_OFFSET);
+    let window = state
         .stores
         .workspace
-        .list(&principal.user_id, limit)
+        .list(&principal.user_id, limit.saturating_add(offset))
         .await?;
-    let items: Vec<WorkspaceView> = workspaces
+    // 窗口没吃满 = 存储里就没有更多行了，此时窗口行数就是总数。
+    let total = (window.len() < limit.saturating_add(offset)).then_some(window.len());
+    let items: Vec<WorkspaceView> = window
         .iter()
+        .skip(offset)
+        .take(limit)
         .map(|workspace| view(&state, workspace))
         .collect();
     // 游标分页留到前端重写后统一做（`?after=` 现在没有调用点）。
     // `workspaces` 是 dsalpha `WorkspacesResponse` 的键（P0.0 形状契约），
     // `items` 是既有键（旧消费方），两个都给、内容是同一份。
-    Ok(Json(json!({
+    let mut body = json!({
         "items": &items,
         "workspaces": items,
         "next_cursor": null,
-    })))
+    });
+    if let Some(total) = total {
+        body["total"] = json!(total);
+        body["offset"] = json!(offset);
+    }
+    Ok(Json(body))
 }
 
 /// `POST /api/v1/workspaces`

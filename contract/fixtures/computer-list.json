@@ -1,0 +1,66 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 ComputersResponse / Computer，不是从后端生成）。P2.1：运行时字段（arch/distro/disk/disk_free_bytes）从 provider 的 metadata() 取，拿不到就 null——required 段只要求**键存在**，值给 null 表示'字段可空'；真实读数长什么样见 optional。",
+  "endpoint": "GET /api/v1/computers",
+  "source": "apps/web/src/types/api.ts::ComputersResponse, Computer；消费方 apps/web/src/pages/ChatAgent/components/ComputersDialog.tsx、ComputerDetails.tsx",
+  "required": {
+    "computers": [
+      {
+        "computer_id": "01900000-0000-7000-8000-000000000000",
+        "id": "01900000-0000-7000-8000-000000000000",
+        "owner_id": "user-alice-token",
+        "kind": "docker",
+        "name": "Docker 机器",
+        "description": null,
+        "is_primary": true,
+        "status": "running",
+        "resource_tier": "standard",
+        "is_always_on": false,
+        "root_dir": "/home/agent",
+        "os_platform": null,
+        "os_image": null,
+        "region": null,
+        "last_activity_at": null,
+        "stopped_at": null,
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z",
+        "config": {},
+        "desktop_state": "off",
+        "desktop_transport": null,
+        "arch": null,
+        "distro": null,
+        "disk": null,
+        "disk_free_bytes": null
+      }
+    ],
+    "next_cursor": null
+  },
+  "optional": {
+    "$comment": "运行时字段的来源与'没有数据'的判定：只对 kind!=ssh 且 status=running 的机器问 provider.metadata()；provider 报错/停机/自带机 → 四个字段都是 null。以下是一个 provider 真的给了读数时的形状。",
+    "runtime_example": {
+      "arch": "x86_64",
+      "distro": "Ubuntu 24.04 LTS",
+      "disk": {
+        "used_bytes": 1073741824,
+        "total_bytes": 42949672960,
+        "free_bytes": 41875931136,
+        "measured_at": "2026-01-01T00:00:00.000Z",
+        "level": "healthy"
+      },
+      "disk_free_bytes": 41875931136
+    },
+    "known_gaps": {
+      "$comment": "前端 Computer 里我们**故意**不实现的字段（P2.2+）：provider_ref 是内部列不外泄；workspace_count / ssh / files_backup / spec_change / start_failure / running_since / estimated_credits / reservation_expires_at 还没有数据源；desktop_* 在 v1 桌面 6 条路由一律 501，所以 state 恒 off、transport 恒 null。",
+      "missing": [
+        "workspace_count",
+        "ssh",
+        "files_backup",
+        "spec_change",
+        "start_failure",
+        "running_since",
+        "estimated_credits",
+        "reservation_expires_at",
+        "supports_ssh"
+      ]
+    }
+  }
+}
