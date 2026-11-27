@@ -1020,10 +1020,11 @@ mod tests {
         let _ = queued;
 
         // 第一回合的 `turn_completed` 带上 next_turn_queued=true。
-        let (frames, _) = state
+        let frames = state
             .runs
             .subscribe(started.run_id, None)
-            .expect("run 的帧还在保留期");
+            .expect("run 的帧还在保留期")
+            .replay;
         let completed = frames
             .iter()
             .find_map(|frame| match &frame.notification {

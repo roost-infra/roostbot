@@ -443,11 +443,12 @@ async fn interrupt_really_stops_the_run_and_is_idempotent() {
         .parse::<RunId>()
         .unwrap();
 
-    let (replay, rx) = harness
+    let subscription = harness
         .state
         .runs
         .subscribe(run_id, None)
         .expect("run 通道应存在");
+    let (replay, rx) = (subscription.replay, subscription.live);
 
     let (status, _, body) = harness
         .send(

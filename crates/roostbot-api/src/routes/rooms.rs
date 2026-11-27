@@ -38,6 +38,7 @@ use crate::catalog::CatalogError;
 use crate::conversation::{RunStart, home_workspace, load_history, persist_turn_start, spawn_run};
 use crate::error::ApiError;
 use crate::error::bot::BotError;
+use crate::frame_bus::FrameSubscription;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 
@@ -862,13 +863,14 @@ pub async fn stream_room(
 
     let permit = state.admission.try_acquire_stream()?;
     let after = query.after.or(query.last_seq);
-    let (replay, mut rx) = state
+    let FrameSubscription { replay, live } = state
         .runs
         .subscribe(run_id, after)
         .ok_or_else(|| BotError::NotFound(json!({ "code": "run_not_found" })))?;
 
     let stream = async_stream::stream! {
         let _permit = permit;
+        let mut rx = live;
         for frame in replay {
             let terminal = is_terminal(&frame);
             yield Ok::<_, Infallible>(sse_event(&frame));

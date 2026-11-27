@@ -276,7 +276,8 @@ impl RealSubAgentSpawner {
                 return Ok(WaitOutcome::TimedOut);
             }
 
-            if let Some((replay, mut receiver)) = self.state.runs.subscribe(run_id, None) {
+            if let Some(subscription) = self.state.runs.subscribe(run_id, None) {
+                let (replay, mut receiver) = (subscription.replay, subscription.live);
                 // 回放里可能已经有终态（spawn 先落库、调用方才 subscribe）。
                 if let Some(status) = replay
                     .iter()
