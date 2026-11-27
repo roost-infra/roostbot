@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -845,7 +845,7 @@ pub async fn stream_room(
     principal: Principal,
     Path(raw): Path<String>,
     Query(query): Query<StreamQuery>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, BotError> {
+) -> Result<Response, BotError> {
     let room = accessible_room(&state, &principal, &raw).await?;
 
     let run_id = match query.run_id.as_deref() {
@@ -895,11 +895,23 @@ pub async fn stream_room(
         }
     };
 
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
+    // SSE 头：少了这两个，部署在 nginx 后面时整段流会被**缓冲到结束**才吐出去
+    // （用户看到的就是"模型已经说完，页面还在一个字一个字地出"）。
+    // `X-Accel-Buffering: no` 关掉 nginx 的响应缓冲；`no-cache` 防止任何中间层缓存。
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(response)
 }
 
 fn is_terminal(frame: &roostbot_protocol::Frame) -> bool {

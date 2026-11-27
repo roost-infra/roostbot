@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use roostbot_core::{ItemId, RunId, ThreadId};
@@ -352,7 +352,7 @@ pub async fn stream_events(
     Path(thread_id): Path<String>,
     Query(query): Query<EventsQuery>,
     headers: axum::http::HeaderMap,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
     // 与 `GET /threads/{id}` 同一口径：别人的 / 已软删的线程连事件流都不给。
     match state.stores.thread.owner(thread_id).await? {
@@ -418,11 +418,23 @@ pub async fn stream_events(
         }
     };
 
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
+    // SSE 头：少了这两个，部署在 nginx 后面时整段流会被**缓冲到结束**才吐出去
+    // （用户看到的就是"模型已经说完，页面还在一个字一个字地出"）。
+    // `X-Accel-Buffering: no` 关掉 nginx 的响应缓冲；`no-cache` 防止任何中间层缓存。
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(response)
 }
 
 fn is_terminal(frame: &Frame) -> bool {
