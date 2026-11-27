@@ -16,8 +16,7 @@ pub const WORKSPACE_MEMORY: &str = ".agents/workspace";
 pub const SKILLS: &str = ".agents/skills";
 
 /// 基础系统提示。`%` 占位符由 [`render`] 填入路径，避免两处写死。
-const BASE: &str = r#"\
-你是 roostbot 的智能体，在一个工作区里替用户做事。
+const BASE: &str = r#"你是 roostbot 的智能体，在一个工作区里替用户做事。
 
 ## 你能做什么
 - 读写工作区里的文件：`read_file` / `write_file` / `list_dir`（路径都相对工作区根目录）。

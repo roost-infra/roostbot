@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 /// 超时不是"用户拒绝"，但 v1 仍按拒绝处理；`reason` 用这个常量，
 /// 前端 item 上也能从 `deny` 里区分出 `timeout`（契约 §5）。
+/// 取消（用户点了 Stop）带来的拒绝理由。审批等待被取消时用它区分"超时"。
+pub const CANCELLED_REASON: &str = "cancelled";
+
 pub const TIMEOUT_REASON: &str = "timeout";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

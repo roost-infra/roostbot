@@ -310,7 +310,12 @@ pub async fn list_automations(
         .automations
         .list(&principal.user_id, normalize_limit(query.limit))
         .await?;
-    Ok(Json(json!({ "items": items, "next_cursor": null })))
+    // 前端读 `{automations}`；旧 `items` 保留（我们的 client 与既有测试在用）。
+    Ok(Json(json!({
+        "automations": items,
+        "items": items,
+        "next_cursor": null,
+    })))
 }
 
 /// `POST /api/v1/automations`
@@ -523,7 +528,12 @@ pub async fn list_executions(
         .automations
         .list_executions(id, normalize_limit(query.limit))
         .await?;
-    Ok(Json(json!({ "items": items, "next_cursor": null })))
+    // 前端读 `{executions}`；旧 `items` 保留。
+    Ok(Json(json!({
+        "executions": items,
+        "items": items,
+        "next_cursor": null,
+    })))
 }
 
 /// `GET /api/v1/automations/executions`
@@ -537,7 +547,11 @@ pub async fn list_user_executions(
         .automations
         .list_user_executions(&principal.user_id, normalize_limit(query.limit))
         .await?;
-    Ok(Json(json!({ "items": items, "next_cursor": null })))
+    Ok(Json(json!({
+        "executions": items,
+        "items": items,
+        "next_cursor": null,
+    })))
 }
 
 /// `POST .../executions/{execution_id}/skip`

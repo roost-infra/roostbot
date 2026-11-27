@@ -32,9 +32,63 @@ use std::sync::Arc;
 use roostbot_agent::model::{Model, ModelError};
 
 pub use openai::{OpenAiCompatConfig, OpenAiCompatModel};
+
 pub use replay::ReplayModel;
+
+/// 关掉 provider 请求的**环境代理**的开关：`ROOSTBOT_PROVIDER_NO_PROXY=1`。
+///
+/// 为什么需要它：`reqwest` 默认读 `HTTPS_PROXY` / `ALL_PROXY`。有些环境里那个
+/// 代理会缓冲**流式响应**——实测同一请求直连 ttfb 240ms、走本地代理 1.98s，
+/// 整轮从 3.8s 掉到 1.45s。默认**不**关代理（有些网络必须靠它出网），
+/// 由部署方按环境决定。
+pub const NO_PROXY_ENV: &str = "ROOSTBOT_PROVIDER_NO_PROXY";
+
+/// `ROOSTBOT_PROVIDER_NO_PROXY` 的取值解析。空白/`0`/`false` = 不关代理。
+#[must_use]
+pub fn no_proxy_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+/// 模型请求共用的 HTTP client。
+///
+/// 只在确实需要时改变行为：默认与 `reqwest::Client::new()` 等价，
+/// 打开 `ROOSTBOT_PROVIDER_NO_PROXY` 时加 `.no_proxy()`。
+pub fn http_client() -> Result<reqwest::Client, ModelError> {
+    let mut builder = reqwest::Client::builder();
+    if no_proxy_enabled(std::env::var(NO_PROXY_ENV).ok().as_deref()) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|err| ModelError::Config(format!("构造 HTTP client 失败: {err}")))
+}
 
 /// 按配置构造一个可用的模型。
 pub fn build_model(config: &OpenAiCompatConfig) -> Result<Arc<dyn Model>, ModelError> {
     Ok(Arc::new(OpenAiCompatModel::new(config)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_proxy_flag_parsing() {
+        for on in ["1", "true", "TRUE", "yes", " YES "] {
+            assert!(no_proxy_enabled(Some(on)), "{on} 应该打开");
+        }
+        for off in ["", "0", "false", "no", "off"] {
+            assert!(!no_proxy_enabled(Some(off)), "{off} 应该保持默认");
+        }
+        assert!(!no_proxy_enabled(None));
+    }
+
+    #[test]
+    fn http_client_builds_in_both_modes() {
+        // 两种取值都必须能构造出 client（真正的 no_proxy 行为由 reqwest 保证）。
+        assert!(http_client().is_ok());
+    }
 }

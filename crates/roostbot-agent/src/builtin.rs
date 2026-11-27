@@ -178,6 +178,14 @@ impl Middleware for ApprovalGate {
                             reason: format!("用户未在时限内确认 {}，已拒绝执行", call.name),
                         }
                     }
+                    ApprovalDecision::Deny { reason }
+                        if reason == crate::approval::CANCELLED_REASON =>
+                    {
+                        // 用户取消：工具没执行，回合按"已取消"收尾。
+                        Flow::Stop {
+                            reason: format!("已取消，未执行 {}", call.name),
+                        }
+                    }
                     ApprovalDecision::Deny { reason } if reason.trim().is_empty() => {
                         // 数据库 broker 只回"拒绝"：用户填的原因没有落库（契约 §2 的表
                         // 没有该列），不能留下"用户拒绝执行 X："这种半句话。

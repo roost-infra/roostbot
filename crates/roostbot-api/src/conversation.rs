@@ -434,14 +434,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // 1. 工具面：在后台任务里**先注册批次 10 的执行面工具**，再按身份的
     //    `tools_allow` / `tools_deny` 过滤（见下方 `narrow_tools`）。
     // 2. 审批档：`ask` / `edits` 需要批，`auto` / `full` 不批（策略仍在工具内生效）。
+    // 等审批也要能被 Stop 打断（那条路径不是引擎检查点，之前要等满 300s 超时）。
+    let cancel_handle: std::sync::Arc<dyn roostbot_agent::cancel::Cancellation> =
+        cancellation.clone();
     let gate = bot_resolver::approval_gate(
-        Arc::new(DbApprovalBroker::new(
-            approvals,
-            thread_id,
-            run_id,
-            turn_id,
-            approval_timeout,
-        )),
+        Arc::new(
+            DbApprovalBroker::new(approvals, thread_id, run_id, turn_id, approval_timeout)
+                .with_cancellation(cancel_handle),
+        ),
         bot.as_ref(),
         approval_timeout,
     );

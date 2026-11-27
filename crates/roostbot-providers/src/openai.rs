@@ -122,7 +122,10 @@ impl OpenAiCompatModel {
             return Err(ModelError::Config("model 不能为空".to_owned()));
         }
         Ok(Self {
-            client: Client::with_config(build_sdk_config(config)?),
+            // 注入自己的 client：`ROOSTBOT_PROVIDER_NO_PROXY=1` 时绕开环境代理
+            // （代理缓冲流式响应会让首包慢 1–3 秒，见 `crate::NO_PROXY_ENV`）。
+            client: Client::with_config(build_sdk_config(config)?)
+                .with_http_client(crate::http_client()?),
             model: config.model.clone(),
             extra: config.extra.clone(),
         })

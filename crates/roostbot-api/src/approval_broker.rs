@@ -70,6 +70,11 @@ pub fn guarded_tools_from_env() -> Vec<String> {
 
 /// 数据库驱动的审批 broker。**每个 run 一个**：它知道 thread/run/turn，
 /// 所以 `create_pending` 能补齐审批行的归属（`ApprovalRequest` 本身只有动作与参数）。
+/// 取消时写进审批行的作答人。
+pub const CANCEL_DECISION_BY: &str = "cancelled";
+/// 取消带来的拒绝理由（`ApprovalGate` 据此把文案说成"已取消"而不是"用户拒绝"）。
+pub const CANCELLED_REASON: &str = "cancelled";
+
 #[derive(Debug)]
 pub struct DbApprovalBroker {
     approvals: Arc<dyn ApprovalStore>,
@@ -78,6 +83,11 @@ pub struct DbApprovalBroker {
     turn_id: TurnId,
     poll_interval: Duration,
     timeout: Duration,
+    /// 取消标记：**等审批的时候也要能停**。
+    ///
+    /// 之前只有引擎在"检查点"看这面 flag，而阻塞在 `before_tool` 等审批的那段
+    /// 不是检查点——用户点停止后要等满 300s 超时才收尾（实测一轮 301s）。
+    cancel: Option<Arc<dyn roostbot_agent::cancel::Cancellation>>,
 }
 
 impl DbApprovalBroker {
@@ -96,7 +106,19 @@ impl DbApprovalBroker {
             turn_id,
             poll_interval: DEFAULT_POLL_INTERVAL,
             timeout,
+            cancel: None,
         }
+    }
+
+    /// 让"等审批"可被取消打断。取消时把 pending 行结算成 deny（reason
+    /// `cancelled`），这样前端不会留一条永远 pending 的审批。
+    #[must_use]
+    pub fn with_cancellation(
+        mut self,
+        cancel: Arc<dyn roostbot_agent::cancel::Cancellation>,
+    ) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// 测试用：把 1 秒的轮询缩短，避免用例真的等一秒。
@@ -193,6 +215,25 @@ impl ApprovalBroker for DbApprovalBroker {
                 }
                 // 行被删（线程级联删除）或仍是 pending：继续等。
                 Some(_) | None => {}
+            }
+
+            // 取消：先结算 pending 行，再按"拒绝"返回，让引擎立刻收尾。
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled())
+            {
+                let _ = self
+                    .approvals
+                    .decide(
+                        id,
+                        roostbot_store::ApprovalDecision::Deny,
+                        CANCEL_DECISION_BY,
+                    )
+                    .await;
+                return Ok(ApprovalDecision::Deny {
+                    reason: CANCELLED_REASON.to_owned(),
+                });
             }
 
             let now = tokio::time::Instant::now();
