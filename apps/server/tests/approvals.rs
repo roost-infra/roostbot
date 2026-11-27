@@ -131,6 +131,8 @@ impl Harness {
                 turn_id: TurnId::now(),
                 item_id: ItemId::now(),
                 tool: tool.to_owned(),
+                action_kind: roostbot_core::ActionKind::ToolApproval,
+                tool_call_id: Some("call_00_seed".to_owned()),
                 arguments: json!({"path": "a.txt"}),
                 risk: None,
                 expires_at: Utc::now() + TimeDelta::seconds(expires_in_secs),

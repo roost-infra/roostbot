@@ -152,6 +152,27 @@ pub struct LocalFs {
     policy: SandboxPolicy,
 }
 
+/// 目标路径是否落在 `root` 工作区内。
+///
+/// **复用** [`LocalFs::resolve`] 的那一套判定（拒绝空串/绝对路径/`..`/NUL，
+/// 再 canonicalize 校验前缀，符号链接逃逸也拦得住）——不要在别处再写一份
+/// "是否越界"。审批层用它回答 `publish_artifact` 的边界问题：工作区内不弹卡，
+/// 跨出工作区才弹。
+///
+/// 语义边界：相对路径解析成功 = 在内；绝对路径 / `..` / 解析失败 = 在外。
+#[must_use]
+pub fn is_within_workspace(root: &Path, target: &str) -> bool {
+    // 只做路径判定，不读不写：策略取最严的只读即可（`resolve` 不看写权限）。
+    LocalFs::new(
+        root.to_path_buf(),
+        SandboxPolicy::ReadOnly {
+            network_access: false,
+        },
+    )
+    .resolve_for_read(target)
+    .is_ok()
+}
+
 impl LocalFs {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>, policy: SandboxPolicy) -> Self {

@@ -18,7 +18,7 @@ pub use pg::PgApprovalStore;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
-use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
+use roostbot_core::{ActionKind, ItemId, RunId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -116,6 +116,10 @@ pub struct NewApproval {
     /// 对应的 `approval_request` item。与审批 id 相同（见 `roostbot-wire` 的不变量）。
     pub item_id: ItemId,
     pub tool: String,
+    /// 动作分类（迁移 0037 的 `action_kind`，缺省 `tool_approval`）。
+    pub action_kind: ActionKind,
+    /// 模型那次调用的**真实** tool_call id（续跑按它物化调用；旧行可为空）。
+    pub tool_call_id: Option<String>,
     pub arguments: serde_json::Value,
     pub risk: Option<String>,
     pub expires_at: DateTime<Utc>,
@@ -130,15 +134,23 @@ pub struct Approval {
     pub turn_id: TurnId,
     pub item_id: ItemId,
     pub tool: String,
+    /// 动作分类（`tool_approval` / `workspace_create` / …）。
+    pub action_kind: ActionKind,
+    /// 真实 tool_call id（旧行 / 非工具审批为 `None`）。
+    pub tool_call_id: Option<String>,
     pub arguments: serde_json::Value,
     pub risk: Option<String>,
     pub status: ApprovalStatus,
-    /// `approve` / `deny` / `approve_always` / `timeout`；待决时为 `None`。
+    /// `approve` / `deny` / `approve_always` / `timeout` / `cancelled`；待决时为 `None`。
     pub decision: Option<String>,
+    /// 用户作答时填的理由（拒绝理由，≤500 字）；审计字段，终态行保留。
+    pub decision_message: Option<String>,
     pub decided_by: Option<String>,
     pub decided_at: Option<String>,
     pub expires_at: String,
     pub created_at: String,
+    /// 订单类 keyed 动作的 attempt id（v1 留空）。
+    pub attempt_id: Option<Uuid>,
 }
 
 impl Approval {
@@ -173,12 +185,17 @@ pub trait ApprovalStore: Send + Sync + std::fmt::Debug {
 
     /// CAS 作答：只有 `pending` 且未过期的行能被改，返回是否赢。
     ///
+    /// `message` 是用户填的拒绝理由（≤500 字），落 `decision_message`；同意时
+    /// 一般为 `None`。它是**审计字段**：终态行保留，`/answer` 与 item 的
+    /// `message` 都从这里读。
+    ///
     /// 输掉不代表错误——调用方重新读一次，把最终状态翻成 409 的对象 detail。
     async fn decide(
         &self,
         id: Uuid,
         decision: ApprovalDecision,
         by: &str,
+        message: Option<&str>,
     ) -> Result<bool, ApprovalStoreError>;
 
     /// 把 `expires_at <= now` 的 pending 标成 `expired`（`decision = "timeout"`）。

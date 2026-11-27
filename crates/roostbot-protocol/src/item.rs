@@ -9,6 +9,7 @@
 //! （started → delta… → completed），前端可以按 id 做 upsert、做撤销、做局部重渲染，
 //! 不用靠"事件顺序 + 自己拼状态"。
 
+pub use roostbot_core::ActionKind;
 pub use roostbot_core::ItemId;
 use roostbot_core::{BotId, RunId, ThreadId, TurnId, WorkspaceId};
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,13 @@ pub enum ItemKind {
     },
     /// 需要人工确认。
     ApprovalRequest {
+        /// 动作分类（`tool_approval` / `workspace_create` / …）。
+        ///
+        /// 这是审批的**唯一分类维度**（`docs/design/permissions.md` §2）：
+        /// 前端据此选卡片分支，后端据此判用户偏好；不再从 `action`/`reason`
+        /// 反解。`serde(default)` = `tool_approval`，旧数据/旧帧仍然可读。
+        #[serde(default)]
+        kind: ActionKind,
         reason: String,
         /// 请求确认的**工具名**（`AgentEvent::ApprovalRequested.action` 的原值）。
         ///
@@ -74,6 +82,17 @@ pub enum ItemKind {
         /// `serde(default)` 保证**旧帧**（没有这个字段）仍可反序列化。
         #[serde(default)]
         decision: Option<String>,
+        /// 用户拒绝时填的理由（≤500 字）。待决 / 同意时为 `None`。
+        ///
+        /// 加性字段：旧帧没有它，读路径不受影响。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// **真实**的 tool_call id（模型那次调用的 `tool_calls[*].id`）。
+        ///
+        /// 续跑用它物化 `ToolCall`/`ToolResult`，前端用它把卡片与这次调用对上。
+        /// 旧数据（P1 之前）没有它 → `None`，续跑回退到审批 id。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// 计划 / 待办清单。每次更新整表替换（前端按 item id upsert）。
     Plan { steps: Vec<PlanStep> },
@@ -380,26 +399,35 @@ mod tests {
             item.kind,
             ItemKind::ApprovalRequest {
                 decision: None,
+                kind: ActionKind::ToolApproval,
                 ref action,
+                message: None,
+                tool_call_id: None,
                 ..
             } if action.is_empty()
         ));
 
         // 新帧带 decision；待决时显式是 null。
         let pending = ItemKind::ApprovalRequest {
+            kind: ActionKind::ToolApproval,
             reason: "x".into(),
             action: "write_file".into(),
             payload: serde_json::json!({}),
             decision: None,
+            message: None,
+            tool_call_id: None,
         };
         let json = serde_json::to_value(&pending).unwrap();
         assert_eq!(json["decision"], serde_json::Value::Null);
 
         let resolved = ItemKind::ApprovalRequest {
+            kind: ActionKind::ToolApproval,
             reason: "x".into(),
             action: "write_file".into(),
             payload: serde_json::json!({}),
             decision: Some("timeout".into()),
+            message: None,
+            tool_call_id: None,
         };
         let json = serde_json::to_value(&resolved).unwrap();
         assert_eq!(json["decision"], "timeout");
@@ -412,10 +440,13 @@ mod tests {
     #[test]
     fn approval_request_action_is_the_tool_name_not_the_reason() {
         let kind = ItemKind::ApprovalRequest {
+            kind: ActionKind::ToolApproval,
             reason: "需要确认 write_file".into(),
             action: "write_file".into(),
             payload: serde_json::json!({"path": "a.txt"}),
             decision: None,
+            message: None,
+            tool_call_id: Some("call_00_abc".into()),
         };
         let json = serde_json::to_value(&kind).unwrap();
         assert_eq!(json["type"], "approval_request");
@@ -434,16 +465,81 @@ mod tests {
 
         // 非工具审批（用户打断）没有工具名：显式空串，不是历史遗留的缺字段。
         let interrupted = ItemKind::ApprovalRequest {
+            kind: ActionKind::ToolApproval,
             reason: "用户打断".into(),
             action: String::new(),
             payload: serde_json::Value::Null,
             decision: None,
+            message: None,
+            tool_call_id: None,
         };
         assert_eq!(
             serde_json::to_value(&interrupted).unwrap()["action"],
             "",
             "没有工具名就写空串（显式字段，前端据此不画工具卡片）"
         );
+    }
+
+    /// P1：`kind` / `message` / `tool_call_id` 是加性字段。
+    ///
+    /// 三条断言：
+    /// 1. 缺这三个字段的旧帧可读，`kind` 缺省 = `tool_approval`；
+    /// 2. 新帧往返一致，`kind` 的线上值是 snake_case；
+    /// 3. `message` / `tool_call_id` 为 `None` 时不写进 JSON（旧形状不变）。
+    #[test]
+    fn approval_request_round_trips_kind_message_and_tool_call_id() {
+        let old: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "approval_request",
+            "reason": "需要确认 publish_artifact",
+            "action": "publish_artifact",
+            "payload": {"path": "reports/a.md"}
+        }))
+        .expect("旧帧应可读");
+        assert!(matches!(
+            old,
+            ItemKind::ApprovalRequest {
+                kind: ActionKind::ToolApproval,
+                message: None,
+                tool_call_id: None,
+                ..
+            }
+        ));
+
+        let denied = ItemKind::ApprovalRequest {
+            kind: ActionKind::WorkspaceCreate,
+            reason: "建工作区".into(),
+            action: "manage_workspaces".into(),
+            payload: serde_json::json!({"action": "create"}),
+            decision: Some("deny".into()),
+            message: Some("现在不要建".into()),
+            tool_call_id: Some("call_00_real".into()),
+        };
+        let json = serde_json::to_value(&denied).unwrap();
+        assert_eq!(json["kind"], "workspace_create");
+        assert_eq!(json["message"], "现在不要建");
+        assert_eq!(json["tool_call_id"], "call_00_real");
+        assert_eq!(
+            serde_json::from_value::<ItemKind>(json).unwrap(),
+            denied,
+            "新字段必须往返一致"
+        );
+
+        let lean = ItemKind::ApprovalRequest {
+            kind: ActionKind::ToolApproval,
+            reason: "x".into(),
+            action: "publish_artifact".into(),
+            payload: serde_json::json!({}),
+            decision: None,
+            message: None,
+            tool_call_id: None,
+        };
+        let json = serde_json::to_value(&lean).unwrap();
+        assert!(
+            json.get("message").is_none() && json.get("tool_call_id").is_none(),
+            "缺省字段不落 JSON（旧形状不变）"
+        );
+        // `kind` 一定写出来：前端卡片分支依赖它。
+        assert_eq!(json["kind"], "tool_approval");
     }
 
     /// 批次 10：交棒命令的回写 item。

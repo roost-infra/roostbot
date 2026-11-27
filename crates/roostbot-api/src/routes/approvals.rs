@@ -31,7 +31,8 @@ use chrono::Utc;
 use roostbot_agent::engine::ResumeCall;
 use roostbot_agent::message::ToolCall;
 use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
-use roostbot_store::{Approval, ApprovalDecision, ApprovalStatus, rfc3339};
+use roostbot_protocol::item::{ActionKind, ItemKind, ItemStatus};
+use roostbot_store::{Approval, ApprovalDecision, ApprovalStatus, ThreadEvent, rfc3339};
 use roostbot_telemetry::RunSource;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,10 +76,15 @@ pub struct ApprovalView {
     pub turn_id: TurnId,
     pub item_id: ItemId,
     pub tool: String,
+    /// 动作分类（P1，迁移 0037）。
+    pub action_kind: ActionKind,
+    /// 真实 tool_call id（旧行为空）。
+    pub tool_call_id: Option<String>,
     pub arguments: Value,
     pub risk: Option<String>,
     pub status: ApprovalStatus,
     pub decision: Option<String>,
+    pub decision_message: Option<String>,
     pub decided_by: Option<String>,
     pub decided_at: Option<String>,
     pub expires_at: String,
@@ -94,10 +100,13 @@ impl ApprovalView {
             turn_id: approval.turn_id,
             item_id: approval.item_id,
             tool: approval.tool.clone(),
+            action_kind: approval.action_kind,
+            tool_call_id: approval.tool_call_id.clone(),
             arguments: approval.arguments.clone(),
             risk: approval.risk.clone(),
             status: approval.status,
             decision: approval.decision.clone(),
+            decision_message: approval.decision_message.clone(),
             decided_by: approval.decided_by.clone(),
             decided_at: approval.decided_at.clone(),
             expires_at: approval.expires_at.clone(),
@@ -121,9 +130,17 @@ pub struct ListQuery {
 pub struct AnswerBody {
     #[serde(default)]
     pub decision: Option<String>,
+    /// 拒绝理由（≤500 字），落 `decision_message` 与 item 的 `message`。
+    #[serde(default)]
+    pub message: Option<String>,
+    /// 旧字段名（契约早期版本叫 `reason`）；与 `message` 同义，保留兼容。
     #[serde(default)]
     pub reason: Option<String>,
 }
+
+/// 拒绝理由上限（字符数，不是字节）：超过按 400 拒绝，不截断——截断会让
+/// 用户以为理由完整送达。
+pub const MAX_DECISION_MESSAGE_CHARS: usize = 500;
 
 // ------------------------------------------------------------- 错误（契约 §4）
 
@@ -185,10 +202,10 @@ pub fn deny_preview(tool: &str, reason: Option<&str>) -> String {
 
 /// 把已结算的审批翻成续跑回合要补的那次工具调用。
 ///
-/// `call_id` 用**审批 id**：中断发生在任何 `ToolCallStarted` 之前，模型那次
-/// `tool_call.id` 从未进过 items，所以这里物化的这一对（`tool_call` + `tool_result`）
-/// 只要自洽即可；用审批 id 还让前端能把卡片、tool_call 与作答接口对齐。
-/// 模型原来那个 id 在中断 payload 的 `call_id` 里（诊断用，不进历史）。
+/// `call_id` 取审批行的 `tool_call_id`（模型那次调用的**真实** id）：
+/// 中断发生在任何 `ToolCallStarted` 之前，续跑回合物化的这一对
+/// （`tool_call` + `tool_result`）用它，模型上下文里"我发起过这次调用"与历史
+/// 就逐字对得上。旧行没有这个字段时回退到审批 id（与 P1 之前的行为一致）。
 #[must_use]
 pub fn resume_call(
     approval: &Approval,
@@ -196,7 +213,10 @@ pub fn resume_call(
     reason: Option<&str>,
 ) -> ResumeCall {
     let call = ToolCall {
-        id: approval.id.to_string(),
+        id: approval
+            .tool_call_id
+            .clone()
+            .unwrap_or_else(|| approval.id.to_string()),
         name: approval.tool.clone(),
         args: approval.arguments.clone(),
     };
@@ -204,6 +224,85 @@ pub fn resume_call(
         ApprovalDecision::Deny => ResumeCall::deny(call, deny_preview(&approval.tool, reason)),
         ApprovalDecision::Approve | ApprovalDecision::ApproveAlways => ResumeCall::approve(call),
     }
+}
+
+/// 作答后把审批 item 同步成终态（同一个 item id 的 `ItemUpserted`）。
+///
+/// items 是历史真相：前端刷新后从历史重建卡片，读的是 item 的
+/// `decision` / `message` / `tool_call_id`，不是 `GET /approvals` 的实时行。
+/// 所以作答必须在起跑续跑回合**之前**把 item 落好，否则重放时卡片还是 pending。
+///
+/// 读完最近的 item 就够：审批 item 是本回合中断前最后写的几条之一。
+/// 找不到（旧数据 / 被裁剪）时用审批行重建一条，形状与 `WireMapper` 同源。
+async fn sync_decision_item(
+    state: &AppState,
+    approval: &Approval,
+    decision: ApprovalDecision,
+    message: Option<&str>,
+) -> Result<(), ApiError> {
+    const ITEM_WINDOW: usize = 64;
+    let existing = state
+        .stores
+        .thread
+        .load_tail(approval.thread_id, ITEM_WINDOW)
+        .await?
+        .items
+        .into_iter()
+        .find(|item| item.id == approval.item_id);
+
+    let item = match existing {
+        Some(mut item) => {
+            if let ItemKind::ApprovalRequest {
+                kind,
+                reason,
+                action,
+                payload,
+                tool_call_id,
+                ..
+            } = item.kind
+            {
+                item.kind = ItemKind::ApprovalRequest {
+                    kind,
+                    reason,
+                    action,
+                    payload,
+                    decision: Some(decision.as_str().to_owned()),
+                    message: message.map(ToOwned::to_owned),
+                    tool_call_id: tool_call_id.or_else(|| approval.tool_call_id.clone()),
+                };
+            }
+            item.status = ItemStatus::Completed;
+            item
+        }
+        None => roostbot_protocol::item::Item {
+            seq: None,
+            id: approval.item_id,
+            turn_id: approval.turn_id,
+            status: ItemStatus::Completed,
+            kind: ItemKind::ApprovalRequest {
+                kind: approval.action_kind,
+                reason: format!("需要确认 {}", approval.tool),
+                action: approval.tool.clone(),
+                payload: approval.arguments.clone(),
+                decision: Some(decision.as_str().to_owned()),
+                message: message.map(ToOwned::to_owned),
+                tool_call_id: approval.tool_call_id.clone(),
+            },
+        },
+    };
+    state
+        .stores
+        .thread
+        .append(
+            approval.thread_id,
+            ThreadEvent::ItemUpserted {
+                // 归属原来的（被中断的）回合：seq 不变，历史顺序不变。
+                run_id: approval.run_id,
+                item,
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------- 归属
@@ -306,16 +405,23 @@ pub async fn answer_approval(
         .and_then(ApprovalDecision::parse)
         .ok_or_else(invalid_decision)?;
 
-    // 拒绝原因：不落审批行（§2 的表没有该列），但**会进工具结果**——
-    // 模型看到的拒绝理由必须与用户填的一致，否则它只能瞎猜为什么被拒。
-    let reason = body
-        .reason
+    // 拒绝理由：`message` 是契约字段，`reason` 是旧名字（同义，保留兼容）。
+    // 不猜语义：只去掉首尾空白；空串等于没填。超长按 400 拒绝（不截断）。
+    let message = body
+        .message
         .as_deref()
+        .or(body.reason.as_deref())
         .map(str::trim)
-        .filter(|reason| !reason.is_empty())
+        .filter(|message| !message.is_empty())
         .map(ToOwned::to_owned);
-    if let Some(reason) = &reason {
-        tracing::info!(%id, tool = %approval.tool, reason, "审批作答附带原因");
+    if let Some(message) = &message {
+        if message.chars().count() > MAX_DECISION_MESSAGE_CHARS {
+            return Err(ApiError::bad_request_with(json!({
+                "code": "message_too_long",
+                "max_chars": MAX_DECISION_MESSAGE_CHARS,
+            })));
+        }
+        tracing::info!(%id, tool = %approval.tool, message, "审批作答附带理由");
     }
 
     // 先按读到的事实回确定的 409（已决/已过期），再尝试 CAS。
@@ -337,7 +443,7 @@ pub async fn answer_approval(
     let won = state
         .stores
         .approval
-        .decide(id, decision, &principal.user_id)
+        .decide(id, decision, &principal.user_id, message.as_deref())
         .await?;
     if !won {
         let current = state
@@ -365,6 +471,9 @@ pub async fn answer_approval(
         .await?
         .ok_or_else(approval_not_found)?;
 
+    // 历史真相：先把审批 item 同步成终态，再起续跑回合。
+    sync_decision_item(&state, &updated, decision, message.as_deref()).await?;
+
     // ---- 续跑：起一个**没有用户消息**的新回合，先把这次工具调用结算掉 ----
     //
     // 顺序不能反：审批必须先结算（CAS 已赢），续跑回合才允许开始；否则用户
@@ -378,7 +487,7 @@ pub async fn answer_approval(
         crate::turn::StartTurn::resume(
             updated.thread_id,
             principal.user_id.clone(),
-            resume_call(&updated, decision, reason.as_deref()),
+            resume_call(&updated, decision, message.as_deref()),
         ),
         RunSource::Approval,
     )
@@ -396,4 +505,380 @@ pub async fn answer_approval(
             .expect("location 是合法头值"),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chrono::TimeDelta;
+    use roostbot_agent::model::{Model, ModelResponse};
+    use roostbot_core::{Env, Settings, Usage};
+    use roostbot_protocol::Thread;
+    use roostbot_protocol::item::ThreadSettings;
+    use roostbot_store::{HistoryProjection, NewApproval, ProjectionPolicy};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::auth::Principal;
+    use crate::catalog::{FixedModelFactory, ModelCatalog};
+
+    const USER: &str = "user-alice";
+    const CATALOG: &str = r#"
+    {
+      "default": "echo",
+      "providers": {
+        "local": {"base_url": "", "api_key_env": "UNUSED"}
+      },
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
+      ]
+    }
+    "#;
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-approvals-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn state(model: Arc<dyn Model>) -> AppState {
+        AppState::builder(settings(), None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(Arc::new(FixedModelFactory::new(model)))
+            .build()
+    }
+
+    fn text(text: &str) -> ModelResponse {
+        ModelResponse {
+            text: Some(text.to_owned()),
+            usage: Usage::default(),
+            ..ModelResponse::default()
+        }
+    }
+
+    async fn fixture(model: Arc<dyn Model>) -> (AppState, Principal, ThreadId) {
+        let state = state(model);
+        let principal = Principal {
+            user_id: USER.to_owned(),
+        };
+        let workspace = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(
+                &state,
+                &principal.user_id,
+            ))
+            .await
+            .expect("建 home");
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings {
+                        model: Some("echo".to_owned()),
+                        ..ThreadSettings::default()
+                    },
+                    updated_at: String::new(),
+                },
+                &principal.user_id,
+            )
+            .await
+            .expect("建线程");
+        (state, principal, thread_id)
+    }
+
+    /// 种一条 pending 审批（形状与 `ApprovalGate` 落的一致：item id = 审批 id）。
+    async fn seed(
+        state: &AppState,
+        thread_id: ThreadId,
+        tool: &str,
+        tool_call_id: &str,
+        expires_in_secs: i64,
+    ) -> (Uuid, ItemId) {
+        let id = Uuid::now_v7();
+        let item_id = ItemId::from_uuid(id);
+        state
+            .stores
+            .approval
+            .create_pending(NewApproval {
+                id,
+                thread_id,
+                run_id: RunId::now(),
+                turn_id: TurnId::now(),
+                item_id,
+                tool: tool.to_owned(),
+                action_kind: ActionKind::ToolApproval,
+                tool_call_id: Some(tool_call_id.to_owned()),
+                arguments: json!({"path": "/tmp/outside.md"}),
+                risk: None,
+                expires_at: Utc::now() + TimeDelta::seconds(expires_in_secs),
+            })
+            .await
+            .expect("建待决审批");
+        (id, item_id)
+    }
+
+    async fn answer(
+        state: &AppState,
+        principal: &Principal,
+        id: Uuid,
+        decision: &str,
+        message: Option<&str>,
+    ) -> Result<Response, ApiError> {
+        answer_approval(
+            State(state.clone()),
+            principal.clone(),
+            Path(id.to_string()),
+            Some(Json(AnswerBody {
+                decision: Some(decision.to_owned()),
+                message: message.map(ToOwned::to_owned),
+                reason: None,
+            })),
+        )
+        .await
+    }
+
+    /// 等线程上的回合跑完（续跑是后台任务）。
+    async fn wait_turn_done(state: &AppState, thread_id: ThreadId) {
+        for _ in 0..600 {
+            let stored = state.stores.thread.load(thread_id).await.expect("读线程");
+            if stored
+                .turns
+                .last()
+                .is_none_or(|turn| turn.status != roostbot_protocol::TurnStatus::Running)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("续跑回合 6s 内没有结束");
+    }
+
+    async fn items(state: &AppState, thread_id: ThreadId) -> Vec<roostbot_protocol::item::Item> {
+        state
+            .stores
+            .thread
+            .load(thread_id)
+            .await
+            .expect("读线程")
+            .items
+    }
+
+    /// 7 + 9 + 12：批量审批逐个作答；A 续跑后 B 仍 pending；
+    /// 续跑用的 `tool_call_id` 是模型的**真实** id，历史成对。
+    #[tokio::test]
+    async fn answering_one_of_two_approvals_resumes_with_the_real_tool_call_id() {
+        let model = Arc::new(roostbot_agent::model::ScriptedModel::new(vec![
+            text("A 处理完了"),
+            text("B 也处理完了"),
+        ]));
+        let (state, principal, thread_id) = fixture(model).await;
+        let (a, _) = seed(&state, thread_id, "publish_artifact", "call_00_A", 60).await;
+        let (b, _) = seed(&state, thread_id, "publish_artifact", "call_00_B", 60).await;
+
+        let response = answer(&state, &principal, a, "approve", None)
+            .await
+            .expect("第一个作答应被接受");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        wait_turn_done(&state, thread_id).await;
+
+        let stored_a = state.stores.approval.get(a).await.unwrap().unwrap();
+        assert_eq!(stored_a.status, ApprovalStatus::Approved);
+        let stored_b = state.stores.approval.get(b).await.unwrap().unwrap();
+        assert_eq!(
+            stored_b.status,
+            ApprovalStatus::Pending,
+            "答 A 不能顺带结算 B"
+        );
+
+        let stored_items = items(&state, thread_id).await;
+        let calls: Vec<&roostbot_protocol::item::Item> = stored_items
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::ToolCall { .. }))
+            .collect();
+        assert!(
+            calls.iter().any(|item| matches!(
+                &item.kind,
+                ItemKind::ToolCall { call_id, .. } if call_id == "call_00_A"
+            )),
+            "续跑必须用真实 tool_call id（不是审批 id）"
+        );
+        // 历史不变量：每个 tool_call 都有同 id 的 tool_result。
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        let projected = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+        let call_ids: Vec<&str> = projected
+            .iter()
+            .flat_map(|message| message.tool_calls.iter())
+            .map(|call| call.id.as_str())
+            .collect();
+        for call_id in call_ids {
+            assert!(
+                projected.iter().any(|message| {
+                    message.role == roostbot_agent::message::Role::Tool
+                        && message.tool_call_id.as_deref() == Some(call_id)
+                }),
+                "{call_id} 没有对应的 tool 消息（悬挂的 tool_call）"
+            );
+        }
+
+        // B 还能作答：deny + message（8 + 16）。
+        let response = answer(&state, &principal, b, "deny", Some("这个制品还没准备好"))
+            .await
+            .expect("B 仍可作答");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        wait_turn_done(&state, thread_id).await;
+
+        let stored_b = state.stores.approval.get(b).await.unwrap().unwrap();
+        assert_eq!(stored_b.status, ApprovalStatus::Denied);
+        assert_eq!(
+            stored_b.decision_message.as_deref(),
+            Some("这个制品还没准备好"),
+            "审计字段终态保留"
+        );
+
+        let stored_items = items(&state, thread_id).await;
+        let preview = stored_items.iter().find_map(|item| match &item.kind {
+            ItemKind::ToolResult {
+                call_id, preview, ..
+            } if call_id == "call_00_B" => Some(preview.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            preview.as_deref(),
+            Some("用户拒绝执行 publish_artifact：这个制品还没准备好"),
+            "拒绝文案 = 用户拒绝执行 {{action}}：{{message}}"
+        );
+        // item 的 decision/message 同步（历史真相）。
+        let approval_item = stored_items
+            .iter()
+            .find(|item| item.id.as_uuid() == b)
+            .expect("审批 item 已同步");
+        assert!(matches!(
+            &approval_item.kind,
+            ItemKind::ApprovalRequest {
+                decision: Some(decision),
+                message: Some(message),
+                tool_call_id: Some(tool_call_id),
+                ..
+            } if decision == "deny"
+                && message == "这个制品还没准备好"
+                && tool_call_id == "call_00_B"
+        ));
+    }
+
+    /// 10：超时后作答 → 409 `approval_expired`。
+    #[tokio::test]
+    async fn answering_an_expired_approval_is_409() {
+        let (state, principal, thread_id) =
+            fixture(Arc::new(roostbot_agent::model::ScriptedModel::new(vec![]))).await;
+        let (id, _) = seed(&state, thread_id, "publish_artifact", "call_00_T", -5).await;
+        let err = answer(&state, &principal, id, "approve", None)
+            .await
+            .expect_err("过期作答必须失败");
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(err.detail_json()["code"], "approval_expired");
+    }
+
+    /// 15：`approve_always` 仍写线程级规则，后续同工具走短路（不再弹卡）。
+    #[tokio::test]
+    async fn approve_always_writes_the_thread_rule() {
+        let (state, principal, thread_id) =
+            fixture(Arc::new(roostbot_agent::model::ScriptedModel::new(vec![
+                text("以后都行"),
+            ])))
+            .await;
+        let (id, _) = seed(&state, thread_id, "publish_artifact", "call_00_AL", 60).await;
+        answer(&state, &principal, id, "approve_always", None)
+            .await
+            .expect("approve_always 应被接受");
+        wait_turn_done(&state, thread_id).await;
+
+        assert!(
+            state
+                .stores
+                .approval
+                .has_rule(thread_id, "publish_artifact")
+                .await
+                .unwrap(),
+            "approve_always 必须落线程规则"
+        );
+        let broker = crate::approval_broker::DbApprovalBroker::new(
+            state.stores.approval.clone(),
+            thread_id,
+            RunId::now(),
+            TurnId::now(),
+            Duration::from_secs(1),
+        );
+        assert!(
+            roostbot_agent::approval::ApprovalBroker::is_preapproved(&broker, "publish_artifact")
+                .await,
+            "规则命中 = 后续同工具不再弹卡"
+        );
+    }
+
+    /// 11：中断回合之后没有在跑的 run → `/cancel` 200 `no_active_run`（幂等）。
+    #[tokio::test]
+    async fn cancel_after_an_interrupted_turn_is_no_active_run() {
+        let (state, principal, thread_id) =
+            fixture(Arc::new(roostbot_agent::model::ScriptedModel::new(vec![
+                text("算了"),
+            ])))
+            .await;
+        let (id, _) = seed(&state, thread_id, "publish_artifact", "call_00_C", 60).await;
+        answer(&state, &principal, id, "approve", None)
+            .await
+            .expect("作答");
+        wait_turn_done(&state, thread_id).await;
+
+        let response = crate::routes::thread_lifecycle::cancel_thread(
+            State(state.clone()),
+            principal,
+            Path(thread_id.to_string()),
+            Query(crate::routes::thread_lifecycle::CancelQuery::default()),
+        )
+        .await
+        .expect("取消是幂等的 200");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("读 body");
+        let json: Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(json["cancelled"], false);
+        assert_eq!(json["state"], "no_active_run");
+    }
+
+    /// 退出：`/answer` 起跑失败不该留下"审批已结算但工具没结果"的悬挂。
+    #[tokio::test]
+    async fn answer_rejects_a_missing_approval() {
+        let (state, principal, _) =
+            fixture(Arc::new(roostbot_agent::model::ScriptedModel::new(vec![]))).await;
+        let err = answer(&state, &principal, Uuid::now_v7(), "approve", None)
+            .await
+            .expect_err("不存在的审批 404");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert_eq!(err.detail_json()["code"], "approval_not_found");
+    }
 }

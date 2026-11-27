@@ -18,14 +18,16 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 
 fn approval_columns() -> String {
     format!(
-        "id, thread_id, run_id, turn_id, item_id, tool, arguments, risk, status, decision, decided_by, \
+        "id, thread_id, run_id, turn_id, item_id, tool, action_kind, tool_call_id, arguments, risk, \
+         status, decision, decision_message, decided_by, \
          to_char(decided_at at time zone 'UTC', {RFC3339_SQL}) as decided_at, \
          to_char(expires_at at time zone 'UTC', {RFC3339_SQL}) as expires_at, \
-         to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at"
+         to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, attempt_id"
     )
 }
 
-/// 一行审批。`status` / `decision` 保持数据库字符串，由存储层映射成领域枚举。
+/// 一行审批。`status` / `decision` / `action_kind` 保持数据库字符串，
+/// 由存储层映射成领域枚举。
 #[derive(Debug, Clone, FromRow)]
 pub struct ApprovalRow {
     pub id: Uuid,
@@ -34,14 +36,19 @@ pub struct ApprovalRow {
     pub turn_id: Uuid,
     pub item_id: Uuid,
     pub tool: String,
+    /// 迁移 0037：`tool_approval` / `workspace_create` / …（缺省 `tool_approval`）。
+    pub action_kind: String,
+    pub tool_call_id: Option<String>,
     pub arguments: serde_json::Value,
     pub risk: Option<String>,
     pub status: String,
     pub decision: Option<String>,
+    pub decision_message: Option<String>,
     pub decided_by: Option<String>,
     pub decided_at: Option<String>,
     pub expires_at: String,
     pub created_at: String,
+    pub attempt_id: Option<Uuid>,
 }
 
 /// 建一条待决审批的输入（时间与状态由存储/数据库决定）。
@@ -53,6 +60,8 @@ pub struct NewApprovalRow {
     pub turn_id: Uuid,
     pub item_id: Uuid,
     pub tool: String,
+    pub action_kind: String,
+    pub tool_call_id: Option<String>,
     pub arguments: serde_json::Value,
     pub risk: Option<String>,
     pub expires_at: DateTime<Utc>,
@@ -66,8 +75,9 @@ impl ApprovalRepo {
     pub async fn create(pool: &PgPool, new: &NewApprovalRow) -> Result<ApprovalRow, sqlx::Error> {
         sqlx::query(
             "insert into approvals \
-                 (id, thread_id, run_id, turn_id, item_id, tool, arguments, risk, expires_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 (id, thread_id, run_id, turn_id, item_id, tool, action_kind, tool_call_id, \
+                  arguments, risk, expires_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(new.id)
         .bind(new.thread_id)
@@ -75,6 +85,8 @@ impl ApprovalRepo {
         .bind(new.turn_id)
         .bind(new.item_id)
         .bind(&new.tool)
+        .bind(&new.action_kind)
+        .bind(&new.tool_call_id)
         .bind(&new.arguments)
         .bind(&new.risk)
         .bind(new.expires_at)
@@ -120,16 +132,19 @@ impl ApprovalRepo {
         status: &str,
         decision: &str,
         by: &str,
+        message: Option<&str>,
     ) -> Result<bool, sqlx::Error> {
         let affected = sqlx::query(
             "update approvals \
-             set status = $2, decision = $3, decided_by = $4, decided_at = now() \
+             set status = $2, decision = $3, decided_by = $4, decided_at = now(), \
+                 decision_message = $5 \
              where id = $1 and status = 'pending' and expires_at > now()",
         )
         .bind(id)
         .bind(status)
         .bind(decision)
         .bind(by)
+        .bind(message)
         .execute(pool)
         .await?
         .rows_affected();

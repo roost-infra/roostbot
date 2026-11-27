@@ -166,6 +166,16 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// 这个工具产生的审批属于哪一类动作（[`roostbot_core::ActionKind`]）。
+    ///
+    /// 默认 `ToolApproval`：内置危险工具由守卫名单判定。将来的结构动作工具
+    /// （`manage_workspaces` / `manage_threads` / 交棒）各自声明自己的 kind，
+    /// `ApprovalGate` 据此走"kind 是否在守卫动作集合里 + 用户偏好"这一条判定，
+    /// 而不是把工具名硬编码进名单。
+    fn action_kind(&self) -> roostbot_core::ActionKind {
+        roostbot_core::ActionKind::ToolApproval
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError>;
 }
 
@@ -264,6 +274,7 @@ pub struct ToolSurface {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     parallel: BTreeMap<String, bool>,
     approval: BTreeMap<String, bool>,
+    action_kind: BTreeMap<String, roostbot_core::ActionKind>,
 }
 
 impl ToolSurface {
@@ -287,11 +298,16 @@ impl ToolSurface {
             .iter()
             .map(|(name, tool)| (name.clone(), tool.requires_approval()))
             .collect();
+        let action_kind = tools
+            .iter()
+            .map(|(name, tool)| (name.clone(), tool.action_kind()))
+            .collect();
         Self {
             specs,
             tools,
             parallel,
             approval,
+            action_kind,
         }
     }
 
@@ -320,6 +336,18 @@ impl ToolSurface {
     #[must_use]
     pub fn requires_approval(&self, name: &str) -> bool {
         self.approval.get(name).copied().unwrap_or(false)
+    }
+
+    /// 本步该工具的动作分类（[`Tool::action_kind`]）；未知工具按 `tool_approval`。
+    ///
+    /// 在快照里取，和 `requires_approval` 同源：步内注册/注销不能让
+    /// "这一步属于哪类动作"在派发过程中变化。
+    #[must_use]
+    pub fn action_kind(&self, name: &str) -> roostbot_core::ActionKind {
+        self.action_kind
+            .get(name)
+            .copied()
+            .unwrap_or(roostbot_core::ActionKind::ToolApproval)
     }
 
     #[must_use]

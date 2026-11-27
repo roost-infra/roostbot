@@ -38,12 +38,13 @@
 //! 仍然可读（dsalpha：threads stay readable）。拒绝发生在**盖章之前**：
 //! 一次被拒的发送不该留下归属写入。
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use roostbot_agent::builtin::ApprovalGate;
 use roostbot_agent::tool::ToolRegistry;
-use roostbot_core::ThreadId;
+use roostbot_core::{ActionKind, ThreadId};
 use roostbot_protocol::Workspace;
 use roostbot_store::{ApprovalMode, Bot, BotStatus, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, StoreError};
 
@@ -326,37 +327,34 @@ pub fn is_tool_allowed(bot: Option<&Bot>, name: &str) -> bool {
 ///
 /// | 档位 | 需要审批的工具 |
 /// |------|----------------|
-/// | `ask` | guarded 面 = env 配置的集合 ∪ 默认写工具（见 `DEFAULT_GUARDED_TOOLS`） |
-/// | `edits` | 只写类：`write_file` / `run_command` / `execute_code` / `publish_artifact` |
+/// | `ask` | guarded 面 = env 配置的集合 ∪ 默认集合（`DEFAULT_GUARDED_TOOLS` + 本地执行面附加） |
+/// | `edits` | 只写类：默认集合 + 本地执行面附加 |
 /// | `auto` / `full` | 空集合：不产生审批 item |
 ///
-/// `ask` 与 `edits` 在默认配置下**是同一集合**（默认 guarded 就是那几个写工具）；
-/// 差别只在 env 额外配了别的工具时显形。这是"guarded 面"与"写类子集"的本义，
-/// 不是两者写反了。
+/// **P1 收敛**：默认集合只剩 `publish_artifact`；`run_command` / `execute_code`
+/// 只在 `local_exec = true`（执行面直接落在宿主上，`ROOSTBOT_ALLOW_LOCAL_EXEC=1`
+/// 生效）时加回。沙箱里命令的边界由 sandbox policy 兜底，不是审批。
 ///
 /// **审批关掉不等于策略关掉**：`auto` / `full` 下 `ExecPolicy` 的 `Forbidden` 与
 /// 工作区的 `access` 仍然在工具内部生效（见 `roostbot-sandbox` / `roostbot-tools`），
 /// 审批只是"要不要问人"这一层。
 #[must_use]
-pub fn guarded_tools(bot: Option<&Bot>) -> Vec<String> {
-    let fallback = approval_broker::guarded_tools_from_env();
+pub fn guarded_tools(bot: Option<&Bot>, local_exec: bool) -> Vec<String> {
+    let fallback = approval_broker::guarded_tools_from_env(local_exec);
     let Some(bot) = bot else {
         return fallback;
     };
     let mut tools = match bot.approval {
         ApprovalMode::Ask => {
             let mut union = fallback;
-            for name in DEFAULT_GUARDED_TOOLS {
-                if !union.iter().any(|tool| tool == name) {
-                    union.push((*name).to_owned());
+            for name in default_guarded_tools(local_exec) {
+                if !union.iter().any(|tool| tool == &name) {
+                    union.push(name);
                 }
             }
             union
         }
-        ApprovalMode::Edits => DEFAULT_GUARDED_TOOLS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect(),
+        ApprovalMode::Edits => default_guarded_tools(local_exec),
         ApprovalMode::Auto | ApprovalMode::Full => Vec::new(),
     };
     // 空名字会让 `starts_with("")` 命中一切：装配期就丢掉，别让它变成"全都批"。
@@ -364,14 +362,67 @@ pub fn guarded_tools(bot: Option<&Bot>) -> Vec<String> {
     tools
 }
 
+/// 默认工具名单 + 本地执行面附加项（不受 env 影响，供 `ask`/`edits` 合并）。
+fn default_guarded_tools(local_exec: bool) -> Vec<String> {
+    let mut tools: Vec<String> = DEFAULT_GUARDED_TOOLS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    if local_exec {
+        tools.extend(
+            approval_broker::LOCAL_GUARDED_TOOLS
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
+    }
+    tools
+}
+
+/// 本回合**哪些动作分类需要人工批准**（`ROOSTBOT_GUARDED_ACTIONS`）。
+///
+/// 解析失败在启动路径（`apps/server`）已经快速失败；这里回退默认并记 error，
+/// 只是防御性兜底（库里直接装配的入口不会带着坏配置静默放行）。
+#[must_use]
+pub fn guarded_actions() -> Vec<ActionKind> {
+    approval_broker::guarded_actions()
+}
+
+/// 配置解析的启动校验入口（`apps/server` 用；非法值 = 启动失败）。
+pub use crate::approval_broker::guarded_actions_from_env;
+
+/// 装配审批中间件所需的**运行时上下文**（都来自这一轮的线程/部署）。
+///
+/// 放一个结构体而不是继续加参数：这些值一起决定"要不要问"，分开传容易漏。
+pub struct ApprovalGateContext<'a> {
+    /// 本回合身份（决定 `approval` 档）。
+    pub bot: Option<&'a Bot>,
+    /// 执行面是否直接落在宿主上（本地 provider + `ROOSTBOT_ALLOW_LOCAL_EXEC`）。
+    pub local_exec: bool,
+    /// 工作区根目录（`publish_artifact` 的边界判定）；`None` = 不做参数级豁免。
+    pub workspace_root: Option<&'a Path>,
+    /// 用户级永久允许的读取器；`None` = 每次都问（legacy/测试装配）。
+    pub preferences: Option<Arc<dyn roostbot_agent::approval::ApprovalPreferences>>,
+}
+
 /// 本回合的审批中间件（`spawn_run` 与回合级测试共用同一条装配路径）。
 #[must_use]
 pub fn approval_gate(
     broker: Arc<dyn roostbot_agent::approval::ApprovalBroker>,
-    bot: Option<&Bot>,
+    context: ApprovalGateContext<'_>,
     timeout: Duration,
 ) -> ApprovalGate {
-    ApprovalGate::new(broker, guarded_tools(bot)).with_timeout_secs(timeout.as_secs())
+    let mut gate = ApprovalGate::new(broker, guarded_tools(context.bot, context.local_exec))
+        .with_timeout_secs(timeout.as_secs())
+        .with_guarded_actions(guarded_actions());
+    if let Some(root) = context.workspace_root {
+        gate = gate.with_exemption(Arc::new(approval_broker::PublishArtifactBoundary::new(
+            root,
+        )));
+    }
+    if let Some(preferences) = context.preferences {
+        gate = gate.with_preferences(preferences);
+    }
+    gate
 }
 
 // ------------------------------------------------------------------ 记忆
@@ -1011,34 +1062,49 @@ mod tests {
     // --------------------------------------------------------------- 审批
 
     /// 审批档决定"哪些工具要批"；没有 bot 时才是 env 的 fallback。
+    ///
+    /// P1 收敛后：`edits` = 默认集合（只剩 `publish_artifact`），`write_file` /
+    /// `run_command` / `execute_code` 不再默认弹卡；本地执行面才加回后两者。
     #[test]
     fn approval_mode_decides_the_guarded_set() {
         let mut bot = new_bot(USER, "审批", ROLE_ANALYST, None)
             .into_bot("2026-11-27T00:00:00.000Z".to_owned());
 
         bot.approval = ApprovalMode::Edits;
-        let edits = guarded_tools(Some(&bot));
+        let edits = guarded_tools(Some(&bot), false);
         let writes: Vec<String> = DEFAULT_GUARDED_TOOLS
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        assert_eq!(edits, writes, "edits = 只批写类");
+        assert_eq!(edits, writes, "edits = 默认集合");
+        assert!(
+            !edits.iter().any(|tool| tool == "write_file"),
+            "日常写文件不再弹卡"
+        );
 
         bot.approval = ApprovalMode::Ask;
-        let ask = guarded_tools(Some(&bot));
+        let ask = guarded_tools(Some(&bot), false);
         for name in DEFAULT_GUARDED_TOOLS {
             assert!(ask.iter().any(|tool| tool == name), "ask 覆盖 guarded 面");
+        }
+        // 本地执行面：命令与代码工具加回来（没有隔离边界）。
+        let local = guarded_tools(Some(&bot), true);
+        for name in approval_broker::LOCAL_GUARDED_TOOLS {
+            assert!(
+                local.iter().any(|tool| tool == name),
+                "{name} 必须在本地名单里"
+            );
         }
 
         for mode in [ApprovalMode::Auto, ApprovalMode::Full] {
             bot.approval = mode;
-            assert!(guarded_tools(Some(&bot)).is_empty(), "{mode} 不批");
+            assert!(guarded_tools(Some(&bot), false).is_empty(), "{mode} 不批");
         }
 
         // legacy（没有 bot）：env / 默认集合。
         assert_eq!(
-            guarded_tools(None),
-            approval_broker::guarded_tools_from_env()
+            guarded_tools(None, false),
+            approval_broker::guarded_tools_from_env(false)
         );
     }
 
@@ -1075,7 +1141,7 @@ mod tests {
     #[async_trait]
     impl Tool for WriteTool {
         fn spec(&self) -> ToolSpec {
-            ToolSpec::from_schema::<serde_json::Value>("write_file", "写文件（测试用）")
+            ToolSpec::from_schema::<serde_json::Value>("publish_artifact", "发布制品（测试用）")
         }
 
         async fn call(
@@ -1088,7 +1154,7 @@ mod tests {
         }
     }
 
-    /// 跑**被中断**的一回合：模型调一次 `write_file` → 审批落行 → 终态中断。
+    /// 跑**被中断**的一回合：模型调一次 `publish_artifact` → 审批落行 → 终态中断。
     ///
     /// 工具执行在**续跑**回合里（`POST /approvals/{id}/answer` 那条路），
     /// 这里手动起一个续跑回合把两段拼起来验证。
@@ -1100,7 +1166,12 @@ mod tests {
         let mut chain = MiddlewareChain::new();
         chain.push(Arc::new(approval_gate(
             broker,
-            Some(bot),
+            ApprovalGateContext {
+                bot: Some(bot),
+                local_exec: false,
+                workspace_root: None,
+                preferences: None,
+            },
             Duration::from_secs(1),
         )));
 
@@ -1111,8 +1182,8 @@ mod tests {
                 ModelResponse {
                     tool_calls: vec![roostbot_agent::message::ToolCall {
                         id: "c1".to_owned(),
-                        name: "write_file".to_owned(),
-                        args: json!({"path": "a.txt"}),
+                        name: "publish_artifact".to_owned(),
+                        args: json!({"path": "/tmp/outside.md"}),
                     }],
                     usage: Usage::default(),
                     ..ModelResponse::default()
@@ -1148,7 +1219,12 @@ mod tests {
             Arc::new(RecordingBroker {
                 asked: Arc::new(AtomicUsize::new(0)),
             }),
-            Some(bot),
+            ApprovalGateContext {
+                bot: Some(bot),
+                local_exec: false,
+                workspace_root: None,
+                preferences: None,
+            },
             Duration::from_secs(1),
         )));
         let registry = ToolRegistry::new();
@@ -1202,8 +1278,8 @@ mod tests {
             tool,
             ToolCall {
                 id: "c1".to_owned(),
-                name: "write_file".to_owned(),
-                args: json!({"path": "a.txt"}),
+                name: "publish_artifact".to_owned(),
+                args: json!({"path": "/tmp/outside.md"}),
             },
         )
         .await;
@@ -1230,7 +1306,12 @@ mod tests {
         let mut chain = MiddlewareChain::new();
         chain.push(Arc::new(approval_gate(
             broker,
-            Some(&bot),
+            ApprovalGateContext {
+                bot: Some(&bot),
+                local_exec: false,
+                workspace_root: None,
+                preferences: None,
+            },
             Duration::from_secs(1),
         )));
 

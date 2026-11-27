@@ -910,10 +910,13 @@ mod tests {
             item(
                 turn_id,
                 ItemKind::ApprovalRequest {
+                    kind: roostbot_core::ActionKind::ToolApproval,
                     reason: "要下单".into(),
                     action: "place_order".into(),
                     payload: serde_json::json!({}),
                     decision: None,
+                    message: None,
+                    tool_call_id: None,
                 },
             ),
             item(

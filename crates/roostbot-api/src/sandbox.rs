@@ -33,6 +33,57 @@ use crate::state::AppState;
 /// 执行面总开关。
 pub const PROVIDER_ENV: &str = "ROOSTBOT_SANDBOX_PROVIDER";
 
+/// 本部署的执行面是不是**直接落在宿主上**（`local`）。
+///
+/// 审批的名单收敛依赖这个判定（`docs/design/permissions.md` §2）：
+///
+/// - 沙箱面（docker / daytona / 未配置）：`run_command` / `execute_code`
+///   的边界由 sandbox policy 兜底，**不**在默认审批名单里；
+/// - 本地面：命令直接作用在宿主上，没有隔离边界，必须逐次点头。
+///
+/// 判定两条：
+/// 1. 注入了 `state.exec`（测试 / 本地单机）——它就是宿主执行器；
+/// 2. provider 是 `Local` **且** `ROOSTBOT_ALLOW_LOCAL_EXEC=1` 生效
+///    （配置成 local 但开关没开 = 执行面不可用，不该因此把命令当成"已隔离"）。
+#[must_use]
+pub fn is_local_exec_surface(state: &AppState) -> bool {
+    if state.exec.is_some() {
+        return true;
+    }
+    state
+        .sandbox
+        .as_ref()
+        .is_some_and(|provider| provider.kind() == SandboxProviderKind::Local)
+        && roostbot_sandbox::allow_local_exec_from_env()
+}
+
+/// 工作区在**宿主上**的根目录（local 的 cwd / PTC 产物对比 / publish 边界都用它）。
+///
+/// 读不到工作区（`Err`）返回 `None`；`Ok(None)` 按旧布局回退到"只有 id"的路径，
+/// 与 `turn_exec` 的历史行为一致。
+pub async fn workspace_host_root(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+) -> Option<std::path::PathBuf> {
+    let (owner_id, dir_name) = workspace_parts(state, workspace_id).await?;
+    Some(state.workspace_root_parts(workspace_id, &owner_id, &dir_name))
+}
+
+/// 工作区的归属信息（`owner_id` + 目录名）：宿主路径的唯一来源。
+///
+/// 读不到工作区时返回 `None`（调用方退回旧布局）；`Ok(None)` 用空串，
+/// 与 `AppState::workspace_root_parts` 的回退一致（不编第二个根目录）。
+async fn workspace_parts(state: &AppState, workspace_id: WorkspaceId) -> Option<(String, String)> {
+    match state.stores.workspace.get(workspace_id).await {
+        Ok(Some(workspace)) => Some((workspace.owner_id, workspace.dir_name)),
+        Ok(None) => Some((String::new(), String::new())),
+        Err(err) => {
+            tracing::warn!(%workspace_id, error = %err, "读工作区失败，无法确定宿主根目录");
+            None
+        }
+    }
+}
+
 /// 按环境变量构造 provider。`None` = 未配置（或配置无效）。
 ///
 /// 配置无效时**不**静默回退到 docker：一个拼错的名字应该表现为"执行面关闭 +
@@ -199,14 +250,9 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
     };
     // owner + 目录名决定宿主路径（新布局按用户隔离）；读不到工作区时退回旧布局，
     // 与 `AppState::workspace_root_parts` 的回退一致（不编第二个根目录）。
-    let (owner_id, dir_name) = match state.stores.workspace.get(workspace_id).await {
-        Ok(Some(workspace)) => (workspace.owner_id, workspace.dir_name),
-        Ok(None) => (String::new(), String::new()),
-        Err(err) => {
-            tracing::warn!(%workspace_id, error = %err, "读工作区失败，路径按 id 处理");
-            (String::new(), String::new())
-        }
-    };
+    let (owner_id, dir_name) = workspace_parts(state, workspace_id)
+        .await
+        .unwrap_or_default();
     let host_root = state.workspace_root_parts(workspace_id, &owner_id, &dir_name);
 
     if let Some(server) = state.exec.clone() {

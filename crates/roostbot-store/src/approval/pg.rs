@@ -43,14 +43,20 @@ fn approval_from_row(row: ApprovalRow) -> Result<Approval, ApprovalStoreError> {
         turn_id: TurnId::from_uuid(row.turn_id),
         item_id: ItemId::from_uuid(row.item_id),
         tool: row.tool,
+        action_kind: roostbot_core::ActionKind::parse(&row.action_kind).ok_or_else(|| {
+            ApprovalStoreError::Unavailable(format!("未知 action_kind: {}", row.action_kind))
+        })?,
+        tool_call_id: row.tool_call_id,
         arguments: row.arguments,
         risk: row.risk,
         status: parse_status(&row.status)?,
         decision: row.decision,
+        decision_message: row.decision_message,
         decided_by: row.decided_by,
         decided_at: row.decided_at,
         expires_at: row.expires_at,
         created_at: row.created_at,
+        attempt_id: row.attempt_id,
     })
 }
 
@@ -66,6 +72,8 @@ impl ApprovalStore for PgApprovalStore {
                 turn_id: new.turn_id.as_uuid(),
                 item_id: new.item_id.as_uuid(),
                 tool: new.tool,
+                action_kind: new.action_kind.as_str().to_owned(),
+                tool_call_id: new.tool_call_id,
                 arguments: new.arguments,
                 risk: new.risk,
                 expires_at: new.expires_at,
@@ -98,6 +106,7 @@ impl ApprovalStore for PgApprovalStore {
         id: Uuid,
         decision: ApprovalDecision,
         by: &str,
+        message: Option<&str>,
     ) -> Result<bool, ApprovalStoreError> {
         ApprovalRepo::decide(
             &self.pool,
@@ -105,6 +114,7 @@ impl ApprovalStore for PgApprovalStore {
             decision.status().as_str(),
             decision.as_str(),
             by,
+            message,
         )
         .await
         .map_err(|err| db_error(&err))
@@ -153,6 +163,8 @@ mod tests {
             // broker 的不变量：审批 id 就是 approval_request item 的 id。
             item_id: ItemId::from_uuid(id),
             tool: tool.to_owned(),
+            action_kind: roostbot_core::ActionKind::ToolApproval,
+            tool_call_id: Some("call_00_pg".to_owned()),
             arguments: json!({"path": "a.txt"}),
             risk: None,
             expires_at: Utc::now() + TimeDelta::seconds(expires_in_secs),
@@ -192,19 +204,31 @@ mod tests {
         // CAS：第一次赢，第二次输。
         assert!(
             store
-                .decide(pending.id, ApprovalDecision::ApproveAlways, "user-1")
+                .decide(
+                    pending.id,
+                    ApprovalDecision::ApproveAlways,
+                    "user-1",
+                    Some("以后都行"),
+                )
                 .await
                 .expect("作答")
         );
         assert!(
             !store
-                .decide(pending.id, ApprovalDecision::Deny, "user-1")
+                .decide(pending.id, ApprovalDecision::Deny, "user-1", None)
                 .await
                 .expect("重复作答不应报错")
         );
         let decided = store.get(pending.id).await.expect("读回").expect("存在");
         assert_eq!(decided.status, ApprovalStatus::Approved);
         assert_eq!(decided.decision.as_deref(), Some("approve_always"));
+        assert_eq!(
+            decided.decision_message.as_deref(),
+            Some("以后都行"),
+            "decision_message 落库（终态保留）"
+        );
+        assert_eq!(decided.action_kind, roostbot_core::ActionKind::ToolApproval);
+        assert_eq!(decided.tool_call_id.as_deref(), Some("call_00_pg"));
         assert_eq!(decided.decided_by.as_deref(), Some("user-1"));
 
         // 规则幂等写入。

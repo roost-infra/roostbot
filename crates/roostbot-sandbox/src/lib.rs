@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+pub use local::allow_local_exec_from_env;
 pub use roostbot_exec::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, PreviewProvider, PreviewUrl,
     SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
