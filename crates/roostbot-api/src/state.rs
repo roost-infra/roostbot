@@ -21,7 +21,7 @@ use roostbot_store::{
     ShareLinkStore, SkillStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserStore,
     WorkspaceFilesStore, WorkspaceStore,
 };
-use roostbot_tools::CommandJobStore;
+use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
 
 use crate::admission::Admission;
@@ -188,6 +188,11 @@ pub struct AppState {
     /// **故意不进 [`Stores`]**：它是任务账本（批次 11 会和 computers 一起收口），
     /// 不是领域存储；有数据库才有，没有数据库时交棒降级为"超时失败"。
     pub command_jobs: Option<Arc<dyn CommandJobStore>>,
+    /// PTC 运行账本（`ptc_runs`，批次 13）。
+    ///
+    /// 与 [`AppState::command_jobs`] 同一取舍：任务账本，**不进 [`Stores`]**；
+    /// 有数据库才有，没有数据库时 `execute_code` 只回尾部输出（全量不落库）。
+    pub ptc_runs: Option<Arc<dyn PtcRunStore>>,
     /// 外部集成的部署配置（`ROOSTBOT_CONSOLE_BASE_URL` 等，批次 12b）。
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
@@ -223,6 +228,7 @@ pub struct AppStateBuilder {
     sandbox: SandboxChoice,
     exec: Option<Arc<dyn ExecServer>>,
     command_jobs: Option<Arc<dyn CommandJobStore>>,
+    ptc_runs: Option<Arc<dyn PtcRunStore>>,
     computer: Option<Arc<dyn ComputerStore>>,
     thread_meta: Option<Arc<dyn ThreadMetaStore>>,
     files_meta: Option<Arc<dyn WorkspaceFilesStore>>,
@@ -393,6 +399,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入 PTC 运行账本（测试用内存实现；生产由 `db` 自动构造）。
+    #[must_use]
+    pub fn with_ptc_runs(mut self, runs: Arc<dyn PtcRunStore>) -> Self {
+        self.ptc_runs = Some(runs);
+        self
+    }
+
     /// 显式注入电脑存储（测试用内存实现）。
     #[must_use]
     pub fn with_computer_store(mut self, store: Arc<dyn ComputerStore>) -> Self {
@@ -485,6 +498,12 @@ impl AppStateBuilder {
                     as Arc<dyn CommandJobStore>
             })
         });
+        // PTC 运行账本与交棒账本同源：有数据库才有（全量输出要落库）。
+        let ptc_runs = self.ptc_runs.or_else(|| {
+            self.db.as_ref().map(|pool| {
+                Arc::new(crate::ptc_runs::PgPtcRunStore::new(pool.clone())) as Arc<dyn PtcRunStore>
+            })
+        });
 
         AppState {
             settings: Arc::new(self.settings),
@@ -510,6 +529,7 @@ impl AppStateBuilder {
             sandbox,
             exec: self.exec,
             command_jobs,
+            ptc_runs,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -611,6 +631,7 @@ impl AppState {
             sandbox: SandboxChoice::FromEnv,
             exec: None,
             command_jobs: None,
+            ptc_runs: None,
             computer: None,
             thread_meta: None,
             files_meta: None,
@@ -715,6 +736,7 @@ impl std::fmt::Debug for AppState {
             .field("models", &self.catalog.is_empty())
             .field("sandbox", &self.sandbox.as_ref().map(|p| p.kind()))
             .field("command_jobs", &self.command_jobs.is_some())
+            .field("ptc_runs", &self.ptc_runs.is_some())
             .finish_non_exhaustive()
     }
 }

@@ -313,11 +313,11 @@ pub fn narrow_tools(bot: Option<&Bot>, registry: ToolRegistry) -> ToolRegistry {
 ///
 /// | 档位 | 需要审批的工具 |
 /// |------|----------------|
-/// | `ask` | guarded 面 = env 配置的集合 ∪ 默认三个写工具（env 没配时就是默认三个） |
-/// | `edits` | 只写类：`write_file` / `run_command` / `publish_artifact` |
+/// | `ask` | guarded 面 = env 配置的集合 ∪ 默认写工具（见 `DEFAULT_GUARDED_TOOLS`） |
+/// | `edits` | 只写类：`write_file` / `run_command` / `execute_code` / `publish_artifact` |
 /// | `auto` / `full` | 空集合：不产生审批 item |
 ///
-/// `ask` 与 `edits` 在默认配置下**是同一集合**（默认 guarded 就是那三个写工具）；
+/// `ask` 与 `edits` 在默认配置下**是同一集合**（默认 guarded 就是那几个写工具）；
 /// 差别只在 env 额外配了别的工具时显形。这是"guarded 面"与"写类子集"的本义，
 /// 不是两者写反了。
 ///
@@ -956,6 +956,34 @@ mod tests {
                 registry()
             )),
             vec!["read_file"]
+        );
+    }
+
+    /// PTC（批次 13）：生成的 SDK 只导出 `narrow_tools` 之后还在工具面里的工具。
+    ///
+    /// 这是"被 `tools_deny` 的工具不可导入"的执行点：SDK 在**过滤之后**按快照生成，
+    /// 不给模型一个"看上去能调、实际被拒"的函数。
+    #[test]
+    fn ptc_sdk_follows_the_narrowed_tool_surface() {
+        let registry = ToolRegistry::new();
+        for name in ["read_file", "search_filings", "execute_code"] {
+            registry.register(Arc::new(NamedTool { name }));
+        }
+        let bot = bot_with_tools(&[], &["search_filings"]);
+        let toolset = narrow_tools(Some(&bot), registry);
+        let sdk = roostbot_tools::render_sdk(
+            &toolset.surface(),
+            &roostbot_tools::CapabilitySet::read_only(),
+        );
+        assert!(sdk.contains("def read_file("), "允许的工具要导出");
+        assert!(sdk.contains("__all__"), "要显式列出导出");
+        assert!(
+            !sdk.contains("search_filings"),
+            "被 deny 的工具不能出现在 SDK 里"
+        );
+        assert!(
+            !sdk.contains("def execute_code("),
+            "execute_code 不能从脚本里递归调用"
         );
     }
 

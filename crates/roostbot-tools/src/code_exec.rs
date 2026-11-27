@@ -1,0 +1,2657 @@
+//! `execute_code`：模型写一段 Python，**在沙箱里跑**，工具调用发生在 Python 里。
+//!
+//! 契约：`docs/contracts/ptc.md`。三条硬边界：
+//!
+//! 1. **每次执行是一个新进程**（不是持久 kernel）：`python3 -I -B -c <bootstrap> <code.py>`。
+//!    上一个进程的全局状态不会污染下一次；状态靠工作区里的文件。
+//! 2. **只回尾部输出**：stdout / stderr 各 32 KiB 尾部进上下文，全量进
+//!    `ptc_runs` 账本（[`PtcRunStore`]）。读 5000 行 CSV 的中间结果永远不进上下文。
+//! 3. **安全边界是能力清单 + 沙箱，不是逐次审批**：`execute_code` 本身在 guarded
+//!    集合里（调用前问一次人），脚本内部不再弹审批（脚本不是交互式会话）。
+//!
+//! ## 执行落点
+//!
+//! - 代码写在 `<workspace>/.roostbot/runs/<run_id>/code.py`（宿主侧写，容器里经挂载可见）；
+//! - cwd = 工作区在沙箱里的路径（local 是宿主路径，容器是 `/workspace`）；
+//! - env **不继承控制面**：只有白名单 + 本次显式声明的 `env`（见 [`build_env`]）；
+//! - 超时由 provider 终止（local：进程组 SIGKILL；docker：kill 容器），结果标
+//!   `killed: true`（不是 HTTP 错误，契约 §8）。
+//!
+//! ## `-I` 与 `PYTHONPATH` 的矛盾
+//!
+//! CPython 的 `-I` 隐含 `-E -P -s`：**`PYTHONPATH` 被忽略**，脚本目录也不在 `sys.path`。
+//! 契约要求的"`python -I -B code.py` + `PYTHONPATH` 注入 `sitecustomize`"两条同时做
+//! 不到。这里保留 `-I -B`（隔离更重要），用一个**不修改用户代码的引导串**把 SDK 目录
+//! 放进 `sys.path` 并显式 import `sitecustomize`，再用 `runpy.run_path` 执行 code.py：
+//! 行号、`__future__`、traceback 都还是用户文件自己的。`sitecustomize.py` 仍然会写进
+//! `.roostbot/sdk/`——非 `-I` 的 runner（以及未来的 provider）靠 `PYTHONPATH` 就能拿到它。
+//!
+//! ## 工具面（`roostbot_tools`）
+//!
+//! 按本回合的 [`ToolSurface`] 生成本次的 `roostbot_tools.py`：
+//!
+//! | 类别 | 去向 | v1 状态 |
+//! |---|---|---|
+//! | 沙箱本地 | `read_file` / `write_file` / `list_dir`（不在 surface 时） | ✅ 直接走文件系统 |
+//! | 控制面 | surface 里的其它工具（含 control-plane 的 file 工具） | ✅ 经回环 RPC → 控制面 `Tool::call` |
+//! | MCP | `mcp__*` | ⛔ 只留 `MCP_PENDING` 与 `_call_mcp_tool` 桩（批次 14） |
+//!
+//! `execute_code` 自己永远不进 SDK（不能递归）。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use async_trait::async_trait;
+use roostbot_agent::tool::{
+    Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_exec::{ExecError, ExecRequest, ExecResult, ExecServer};
+use roostbot_policy::SandboxPolicy;
+
+/// 工具名。审批白名单（`ROOSTBOT_GUARDED_TOOLS`）按它匹配。
+pub const TOOL_NAME: &str = "execute_code";
+/// 代码体积上限（64 KiB）。
+pub const MAX_CODE_BYTES: usize = 64 * 1024;
+/// 默认运行时长（秒）。
+pub const DEFAULT_TIMEOUT_S: u64 = 120;
+/// 运行时长上限（秒）：超过按上限截断。
+pub const MAX_TIMEOUT_S: u64 = 900;
+/// 单条流回给模型的上限（尾部）。
+pub const OUTPUT_LIMIT: usize = 32 * 1024;
+/// 产物：单文件上限（50 MiB）。
+pub const ARTIFACT_FILE_LIMIT: u64 = 50 * 1024 * 1024;
+/// 产物：单次运行上限（200 MiB）。
+pub const ARTIFACT_RUN_LIMIT: u64 = 200 * 1024 * 1024;
+/// 产物清单最多列多少条（超出的只计数，不逐条回）。
+pub const ARTIFACT_LIST_LIMIT: usize = 200;
+/// 沙箱里的 Python。固定 `python3`（与 dsalpha 一致；`python` 在多数镜像里不存在）。
+pub const PYTHON: &str = "python3";
+/// 工作区里的 PTC 状态目录（**不算产物**）。
+pub const STATE_DIR: &str = ".roostbot";
+/// 本次运行的代码目录（相对工作区）。
+pub const RUNS_DIR: &str = ".roostbot/runs";
+/// 生成的 SDK 目录（相对工作区）。
+pub const SDK_DIR: &str = ".roostbot/sdk";
+/// 沙箱内 SDK 的模块名。
+pub const SDK_MODULE: &str = "roostbot_tools";
+/// 能力清单环境变量。
+pub const CAPABILITIES_ENV: &str = "ROOSTBOT_CAPABILITIES";
+/// 工作区（沙箱内）环境变量。
+pub const TURN_CWD_ENV: &str = "ROOSTBOT_TURN_CWD";
+/// SDK 目录环境变量。
+pub const SDK_PATH_ENV: &str = "ROOSTBOT_SDK_PATH";
+/// 控制面 RPC 地址 / bearer token 环境变量。
+pub const RPC_URL_ENV: &str = "ROOSTBOT_RPC_URL";
+pub const RPC_TOKEN_ENV: &str = "ROOSTBOT_RPC_TOKEN";
+/// 部署侧"允许联网"的能力名清单（逗号分隔），默认空 = 不联网。
+pub const NET_CAPABILITIES_ENV: &str = "ROOSTBOT_PTC_NET_CAPABILITIES";
+/// 能力被拒时脚本里写出的哨兵；工具据此把退出码翻成 `capability_denied`。
+pub const CAPABILITY_SENTINEL: &str = "[roostbot] capability_denied";
+/// 没有显式 `PATH` 时给沙箱的兜底 PATH。
+pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+/// 一次运行允许的控制面 RPC 调用数上限（防止脚本把控制面拖死）。
+pub const MAX_RPC_CALLS: usize = 1_000;
+/// 单个 RPC 请求体上限。
+pub const RPC_BODY_LIMIT: usize = 1024 * 1024;
+/// 控制面工具结果回给脚本的上限（契约 §4.3：超过 256 KiB 就落文件、只回路径）。
+pub const RPC_RESULT_LIMIT: usize = 256 * 1024;
+/// 超限结果的落盘目录（相对工作区；`.roostbot/` 不算产物）。
+pub const RPC_RESULTS_DIR: &str = ".roostbot/rpc-results";
+/// provider 超时之外再等多久（给"收尾 + 杀进程组"的时间）。
+pub const OUTER_GRACE: Duration = Duration::from_secs(30);
+/// 沙箱本地文件工具（不在 surface 时由 SDK 直接实现）。
+pub const LOCAL_FILE_TOOLS: [&str; 3] = ["read_file", "write_file", "list_dir"];
+/// MCP 工具名前缀（沙箱内 MCP 客户端是批次 14 的事）。
+pub const MCP_TOOL_PREFIX: &str = "mcp__";
+/// 快照遍历的条目上限（防止在超大目录里把内存吃光）。
+const SNAPSHOT_MAX_ENTRIES: usize = 5_000;
+/// 快照遍历跳过的目录（噪声目录 + PTC 自己的状态目录）。
+const SNAPSHOT_SKIP_DIRS: [&str; 5] = [".git", "node_modules", "target", STATE_DIR, ".agents"];
+
+// ---------------------------------------------------------------- 能力清单
+
+/// 一条能力。字符串形式与契约 §5.2 一致。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Capability {
+    /// 只读工作区（**缺省就有**，声明不声明都存在）。
+    FsRead,
+    /// 写工作区。
+    FsWriteWorkspace,
+    /// 联网到某个具名能力（`net:market-data`）。
+    Net(String),
+}
+
+impl Capability {
+    /// 解析一条能力。未知 / 形状不对 → `None`（调用方翻成 `capability_denied`）。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "fs:read" => Some(Self::FsRead),
+            "fs:write:workspace" => Some(Self::FsWriteWorkspace),
+            other => {
+                let name = other.strip_prefix("net:")?.trim();
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+                {
+                    return None;
+                }
+                Some(Self::Net(name.to_owned()))
+            }
+        }
+    }
+
+    /// 规范字符串（写进 env / 账本）。
+    #[must_use]
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::FsRead => "fs:read".to_owned(),
+            Self::FsWriteWorkspace => "fs:write:workspace".to_owned(),
+            Self::Net(name) => format!("net:{name}"),
+        }
+    }
+}
+
+/// 一组能力（集合语义）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapabilitySet {
+    inner: BTreeSet<Capability>,
+}
+
+impl CapabilitySet {
+    /// 只读工作区（缺省能力）。
+    #[must_use]
+    pub fn read_only() -> Self {
+        let mut set = Self::default();
+        set.insert(Capability::FsRead);
+        set
+    }
+
+    /// 解析显式声明。空列表 = 只读（`fs:read` 隐式存在）。
+    pub fn parse(raw: &[String]) -> Result<Self, CodeExecError> {
+        let mut set = Self::read_only();
+        for item in raw {
+            let capability = Capability::parse(item)
+                .ok_or_else(|| CodeExecError::CapabilityDenied(format!("未知能力: {item}")))?;
+            set.insert(capability);
+        }
+        Ok(set)
+    }
+
+    /// 部署允许的上限：只读 + 写工作区 + `ROOSTBOT_PTC_NET_CAPABILITIES` 列出的联网能力。
+    ///
+    /// **v1 没有 bot 级能力字段**（`Bot` 只有 `tools_allow` / `tools_deny` / `approval`）。
+    /// "超出 bot 允许范围"落成两条：`tools_deny` 可以直接去掉 `execute_code`，
+    /// 联网能力由部署配置显式放行。
+    #[must_use]
+    pub fn deployment_ceiling() -> Self {
+        let mut set = Self::default();
+        set.insert(Capability::FsRead);
+        set.insert(Capability::FsWriteWorkspace);
+        if let Ok(raw) = std::env::var(NET_CAPABILITIES_ENV) {
+            for item in raw.split(',') {
+                if let Some(Capability::Net(name)) = Capability::parse(item) {
+                    set.insert(Capability::Net(name));
+                }
+            }
+        }
+        set
+    }
+
+    fn insert(&mut self, capability: Capability) {
+        self.inner.insert(capability);
+    }
+
+    /// 是否包含某条能力。
+    #[must_use]
+    pub fn contains(&self, capability: &Capability) -> bool {
+        self.inner.contains(capability)
+    }
+
+    /// 是否允许写工作区。
+    #[must_use]
+    pub fn allows_write(&self) -> bool {
+        self.inner.contains(&Capability::FsWriteWorkspace)
+    }
+
+    /// 是否声明了任何联网能力。
+    #[must_use]
+    pub fn allows_network(&self) -> bool {
+        self.inner
+            .iter()
+            .any(|capability| matches!(capability, Capability::Net(_)))
+    }
+
+    /// 规范顺序的字符串列表（账本 / env 用）。
+    #[must_use]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.inner.iter().map(Capability::as_str).collect()
+    }
+
+    /// 逗号拼接（env 用）。
+    #[must_use]
+    pub fn to_csv(&self) -> String {
+        self.to_strings().join(",")
+    }
+
+    /// 声明是否落在上限内。
+    pub fn check_within(&self, ceiling: &Self) -> Result<(), CodeExecError> {
+        for capability in &self.inner {
+            if !ceiling.contains(capability) {
+                return Err(CodeExecError::CapabilityDenied(format!(
+                    "{} 超出本次部署允许的范围（{}）",
+                    capability.as_str(),
+                    ceiling.to_csv()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- 错误
+
+/// 工具层的失败形状：稳定的 `code` + 人话。
+///
+/// 契约 §8 的 `400 code_too_large` / `400 capability_denied` / `503 sandbox_not_ready`
+/// 在 v1 没有 PTC 的 HTTP 端点，落点是**工具错误**（回合里回给模型）；`code` 仍然
+/// 稳定，未来接 HTTP 面时直接映射状态码即可（[`CodeExecError::status`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeExecError {
+    /// 代码超过 64 KiB。
+    CodeTooLarge { bytes: usize, limit: usize },
+    /// 能力未声明却使用 / 未知能力 / 超出部署允许的范围。
+    CapabilityDenied(String),
+    /// 沙箱不可用 / provider 报错。
+    Sandbox(String),
+    /// 参数形状不对（显式 env 用了保留前缀等）。
+    Invalid(String),
+}
+
+impl CodeExecError {
+    /// 稳定的机器码（契约 §8 的 `detail.code`）。
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::CodeTooLarge { .. } => "code_too_large",
+            Self::CapabilityDenied(_) => "capability_denied",
+            Self::Sandbox(_) => "sandbox_not_ready",
+            Self::Invalid(_) => "invalid_args",
+        }
+    }
+
+    /// 对应的 HTTP 状态码（契约 §8；v1 没有端点，留给未来的 HTTP 面）。
+    #[must_use]
+    pub const fn status(&self) -> u16 {
+        match self {
+            Self::CodeTooLarge { .. } | Self::CapabilityDenied(_) | Self::Invalid(_) => 400,
+            Self::Sandbox(_) => 503,
+        }
+    }
+
+    /// 翻成工具错误：参数/能力类 = `InvalidArgs`（HTTP 面是 400），沙箱类 = `Failed`。
+    #[must_use]
+    pub fn into_tool_error(self) -> ToolError {
+        match self {
+            Self::Sandbox(_) => ToolError::Failed(self.to_string()),
+            _ => ToolError::InvalidArgs(self.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for CodeExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = self.code();
+        match self {
+            Self::CodeTooLarge { bytes, limit } => write!(
+                f,
+                "{code}: 代码 {bytes} 字节，超过上限 {limit} 字节（64 KiB）"
+            ),
+            Self::CapabilityDenied(message) | Self::Sandbox(message) | Self::Invalid(message) => {
+                write!(f, "{code}: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CodeExecError {}
+
+// ---------------------------------------------------------------- 产物
+
+/// 产物是新增还是修改。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactChange {
+    Created,
+    Modified,
+}
+
+/// 一个产物（相对工作区根）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artifact {
+    pub path: String,
+    pub change: ArtifactChange,
+    pub size: u64,
+}
+
+/// 一次运行的文件快照：相对路径 → (mtime, size)。
+type Snapshot = HashMap<String, (SystemTime, u64)>;
+
+/// 遍历工作区抓一份快照（跳过噪声目录与 `.roostbot/`：PTC 自己的落盘不是产物）。
+fn snapshot_workspace(root: &Path) -> std::io::Result<Snapshot> {
+    let mut snapshot = Snapshot::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    let mut visited = 0usize;
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // 刚被删掉的目录不算错误（脚本可能正在清理）。
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            visited += 1;
+            if visited > SNAPSHOT_MAX_ENTRIES {
+                return Ok(snapshot);
+            }
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if metadata.is_dir() {
+                if SNAPSHOT_SKIP_DIRS.contains(&name.as_str()) || name.starts_with(".git") {
+                    continue;
+                }
+                stack.push((entry.path(), rel));
+                continue;
+            }
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            snapshot.insert(rel, (modified, metadata.len()));
+        }
+    }
+    Ok(snapshot)
+}
+
+/// 前后快照的差：新增 + 修改（删除不报——契约只要"新增/修改"）。
+fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> Vec<Artifact> {
+    let mut artifacts = Vec::new();
+    for (path, (modified, size)) in after {
+        match before.get(path) {
+            None => artifacts.push(Artifact {
+                path: path.clone(),
+                change: ArtifactChange::Created,
+                size: *size,
+            }),
+            Some((old_modified, old_size)) => {
+                if old_size != size || old_modified != modified {
+                    artifacts.push(Artifact {
+                        path: path.clone(),
+                        change: ArtifactChange::Modified,
+                        size: *size,
+                    });
+                }
+            }
+        }
+    }
+    artifacts.sort_by(|left, right| left.path.cmp(&right.path));
+    artifacts
+}
+
+// ---------------------------------------------------------------- 账本
+
+/// 一次运行的状态。与数据库 `ptc_runs.status` 的取值一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtcStatus {
+    Running,
+    Done,
+    Failed,
+    Killed,
+}
+
+impl PtcStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
+    }
+}
+
+/// 执行前要登记的一行。
+#[derive(Debug, Clone)]
+pub struct NewPtcRun {
+    pub id: uuid::Uuid,
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub turn_id: Option<TurnId>,
+    pub code: String,
+    pub code_bytes: usize,
+    /// 显式声明 + 隐式 `fs:read` 的规范字符串。
+    pub capabilities: Vec<String>,
+}
+
+/// 收口时写入的终态（**全量**输出在这里，不是尾部）。
+#[derive(Debug, Clone)]
+pub struct PtcRunOutcome {
+    pub status: PtcStatus,
+    pub exit_code: Option<i32>,
+    pub killed: bool,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+    pub artifacts: Vec<Artifact>,
+}
+
+/// `ptc_runs` 的读写口。
+///
+/// 生产实现包 `roostbot_db::PtcRunRepo`（`crates/roostbot-api/src/ptc_runs.rs`）；
+/// 测试与无数据库模式用 [`MemoryPtcRunStore`]。与 `CommandJobStore` 一样**不进
+/// `Stores`**：它是运行账本，不是领域存储。
+#[async_trait]
+pub trait PtcRunStore: Send + Sync + std::fmt::Debug {
+    /// 执行前登记一行 `running`。
+    async fn start(&self, run: NewPtcRun) -> Result<(), ToolError>;
+
+    /// 收口：写终态、全量输出与产物清单。
+    async fn finish(&self, id: uuid::Uuid, outcome: PtcRunOutcome) -> Result<(), ToolError>;
+}
+
+/// 内存实现：测试与无数据库模式。
+#[derive(Debug, Default)]
+pub struct MemoryPtcRunStore {
+    rows: std::sync::Mutex<Vec<StoredPtcRun>>,
+}
+
+/// 内存账本里的一行（测试断言用）。
+#[derive(Debug, Clone)]
+pub struct StoredPtcRun {
+    pub id: uuid::Uuid,
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub turn_id: Option<TurnId>,
+    pub code: String,
+    pub capabilities: Vec<String>,
+    pub outcome: Option<PtcRunOutcome>,
+}
+
+impl MemoryPtcRunStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前所有行（按登记顺序）。
+    #[must_use]
+    pub fn runs(&self) -> Vec<StoredPtcRun> {
+        self.rows
+            .lock()
+            .expect("内存 ptc_runs 表锁未被毒化")
+            .clone()
+    }
+
+    /// 单条（测试断言用）。
+    #[must_use]
+    pub fn get(&self, id: uuid::Uuid) -> Option<StoredPtcRun> {
+        self.rows
+            .lock()
+            .expect("内存 ptc_runs 表锁未被毒化")
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+    }
+}
+
+#[async_trait]
+impl PtcRunStore for MemoryPtcRunStore {
+    async fn start(&self, run: NewPtcRun) -> Result<(), ToolError> {
+        let mut rows = self.rows.lock().expect("内存 ptc_runs 表锁未被毒化");
+        if rows.iter().any(|row| row.id == run.id) {
+            return Err(ToolError::Conflict(format!("ptc run {} 已存在", run.id)));
+        }
+        rows.push(StoredPtcRun {
+            id: run.id,
+            thread_id: run.thread_id,
+            run_id: run.run_id,
+            turn_id: run.turn_id,
+            code: run.code,
+            capabilities: run.capabilities,
+            outcome: None,
+        });
+        Ok(())
+    }
+
+    async fn finish(&self, id: uuid::Uuid, outcome: PtcRunOutcome) -> Result<(), ToolError> {
+        let mut rows = self.rows.lock().expect("内存 ptc_runs 表锁未被毒化");
+        let Some(row) = rows.iter_mut().find(|row| row.id == id) else {
+            return Err(ToolError::NotFound(format!("ptc run {id} 不存在")));
+        };
+        row.outcome = Some(outcome);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- 参数
+
+/// `execute_code` 的参数。
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct ExecuteCodeArgs {
+    /// 要在沙箱里执行的 Python 代码（≤ 64 KiB）。
+    pub code: String,
+    /// 运行时长上限（秒），默认 120，超过 900 按 900。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+    /// 本次运行显式声明的能力：`fs:read` / `fs:write:workspace` / `net:<name>`。
+    /// 缺省 = 只读工作区 + 不联网。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    /// 额外注入的环境变量（只注入这里显式声明的；不继承控制面环境）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+// ---------------------------------------------------------------- 工具
+
+/// 在沙箱里跑一段模型写的 Python。
+#[derive(Debug)]
+pub struct ExecuteCode {
+    server: Arc<dyn ExecServer>,
+    /// 控制面看得见的工作区根目录（写 code.py / SDK，跑完对比 mtime）。
+    workspace_root: PathBuf,
+    /// 沙箱里工作区的路径（local = 宿主路径，容器 = 挂载点）。
+    sandbox_workspace: String,
+    /// 部署允许的能力上限。
+    ceiling: CapabilitySet,
+    /// 本回合的工具面（生成 SDK + RPC 派发用）。`None` = 没接工具面。
+    surface: Option<ToolSurface>,
+    /// 运行账本；`None` = 没有数据库（全量输出不落库，只回尾部）。
+    runs: Option<Arc<dyn PtcRunStore>>,
+    /// 默认时长（测试可以把默认压小，生产用 [`DEFAULT_TIMEOUT_S`]）。
+    default_timeout_s: u64,
+    /// 是否启动控制面 RPC 桥（远端沙箱连不回来，测试可以关掉）。
+    rpc: bool,
+}
+
+impl ExecuteCode {
+    #[must_use]
+    pub fn new(
+        server: Arc<dyn ExecServer>,
+        workspace_root: impl Into<PathBuf>,
+        sandbox_workspace: impl Into<String>,
+    ) -> Self {
+        Self {
+            server,
+            workspace_root: workspace_root.into(),
+            sandbox_workspace: sandbox_workspace.into(),
+            ceiling: CapabilitySet::deployment_ceiling(),
+            surface: None,
+            runs: None,
+            default_timeout_s: DEFAULT_TIMEOUT_S,
+            rpc: true,
+        }
+    }
+
+    /// 接上本回合的工具面（生成 SDK、RPC 派发都靠它）。
+    #[must_use]
+    pub fn with_surface(mut self, surface: ToolSurface) -> Self {
+        self.surface = Some(surface);
+        self
+    }
+
+    /// 覆盖部署允许的能力上限。
+    #[must_use]
+    pub fn with_ceiling(mut self, ceiling: CapabilitySet) -> Self {
+        self.ceiling = ceiling;
+        self
+    }
+
+    /// 接上 `ptc_runs` 账本（全量输出落库）。
+    #[must_use]
+    pub fn with_runs(mut self, runs: Arc<dyn PtcRunStore>) -> Self {
+        self.runs = Some(runs);
+        self
+    }
+
+    /// 覆盖默认时长（秒）；测试用。
+    #[must_use]
+    pub fn with_default_timeout_s(mut self, seconds: u64) -> Self {
+        self.default_timeout_s = seconds.max(1);
+        self
+    }
+
+    /// 关闭控制面 RPC 桥（远端 provider 的回连通道还没有，测试也可以关掉）。
+    #[must_use]
+    pub const fn without_rpc(mut self) -> Self {
+        self.rpc = false;
+        self
+    }
+
+    /// 代码在宿主上的路径。
+    fn host_code_path(&self, run_id: uuid::Uuid) -> PathBuf {
+        self.workspace_root
+            .join(RUNS_DIR)
+            .join(run_id.to_string())
+            .join("code.py")
+    }
+
+    /// 代码在沙箱里的路径（写进 argv）。
+    fn sandbox_code_path(&self, run_id: uuid::Uuid) -> String {
+        sandbox_join(
+            &self.sandbox_workspace,
+            &format!("{RUNS_DIR}/{run_id}/code.py"),
+        )
+    }
+
+    /// SDK 在沙箱里的目录。
+    fn sandbox_sdk_dir(&self) -> String {
+        sandbox_join(&self.sandbox_workspace, SDK_DIR)
+    }
+
+    /// 写 code.py / roostbot_tools.py / sitecustomize.py。
+    async fn prepare_files(
+        &self,
+        run_id: uuid::Uuid,
+        code: &str,
+        capabilities: &CapabilitySet,
+    ) -> Result<(), CodeExecError> {
+        let code_path = self.host_code_path(run_id);
+        if let Some(parent) = code_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| sandbox_io(&err))?;
+        }
+        tokio::fs::write(&code_path, code)
+            .await
+            .map_err(|err| sandbox_io(&err))?;
+
+        let sdk_dir = self.workspace_root.join(SDK_DIR);
+        tokio::fs::create_dir_all(&sdk_dir)
+            .await
+            .map_err(|err| sandbox_io(&err))?;
+        let sdk_source = self.surface.as_ref().map_or_else(
+            || render_sdk(&ToolSurface::default(), capabilities),
+            |surface| render_sdk(surface, capabilities),
+        );
+        tokio::fs::write(sdk_dir.join(format!("{SDK_MODULE}.py")), sdk_source)
+            .await
+            .map_err(|err| sandbox_io(&err))?;
+        tokio::fs::write(sdk_dir.join("sitecustomize.py"), sitecustomize_source())
+            .await
+            .map_err(|err| sandbox_io(&err))?;
+        // matplotlib 的缓存/配置目录（`MPLCONFIGDIR` 指到这儿）：**不算产物**，
+        // 否则画一张图会在产物清单里多出一条 `~/.config/matplotlib`。
+        tokio::fs::create_dir_all(self.workspace_root.join(STATE_DIR).join("mpl"))
+            .await
+            .map_err(|err| sandbox_io(&err))?;
+        Ok(())
+    }
+
+    /// 采集执行前后的产物差。
+    async fn artifacts_before_after(
+        &self,
+        before: Snapshot,
+    ) -> Result<(Vec<Artifact>, bool, u64), CodeExecError> {
+        let root = self.workspace_root.clone();
+        let after = tokio::task::spawn_blocking(move || snapshot_workspace(&root))
+            .await
+            .map_err(|err| CodeExecError::Sandbox(format!("产物快照任务失败: {err}")))?
+            .map_err(|err| sandbox_io(&err))?;
+        let artifacts = diff_snapshots(&before, &after);
+        let mut total = 0u64;
+        for artifact in &artifacts {
+            total = total.saturating_add(artifact.size);
+        }
+        let truncated = artifacts.len() > ARTIFACT_LIST_LIMIT
+            || total > ARTIFACT_RUN_LIMIT
+            || artifacts
+                .iter()
+                .any(|artifact| artifact.size > ARTIFACT_FILE_LIMIT);
+        Ok((artifacts, truncated, total))
+    }
+}
+
+/// 沙箱路径拼接（沙箱一律 POSIX；不走 `Path` 以免在 Windows 控制面上拼出 `\`）。
+fn sandbox_join(base: &str, relative: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        relative.to_owned()
+    } else {
+        format!("{base}/{relative}")
+    }
+}
+
+fn sandbox_io(err: &std::io::Error) -> CodeExecError {
+    CodeExecError::Sandbox(format!("写工作区失败: {err}"))
+}
+
+/// 尾部截断：超长只留尾部，并标注截掉了多少字节。
+fn tail_output(raw: &str, limit: usize) -> String {
+    if raw.len() <= limit {
+        return raw.to_owned();
+    }
+    let mut start = raw.len() - limit;
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…（已截断 {start} 字节）\n{}", &raw[start..])
+}
+
+/// 沙箱里的 `python3 -I -B -c <bootstrap> <code.py>`。
+///
+/// 引导串不碰用户代码：只把 SDK 目录放进 `sys.path`、import `sitecustomize`
+/// （chdir + 能力守卫），再 `runpy.run_path` 跑用户文件（见模块文档）。
+#[must_use]
+pub fn code_argv(code_path: &str, sdk_path: &str) -> Vec<String> {
+    let bootstrap = format!(
+        "import sys; sys.path.insert(0, {sdk}); import sitecustomize; import runpy; \
+         runpy.run_path(sys.argv[1], run_name='__main__')",
+        sdk = python_literal(sdk_path)
+    );
+    vec![
+        PYTHON.to_owned(),
+        "-I".to_owned(),
+        "-B".to_owned(),
+        "-c".to_owned(),
+        bootstrap,
+        code_path.to_owned(),
+    ]
+}
+
+/// 把任意字符串变成一个**合法 Python 字面量**（JSON 字符串与 Python 兼容）。
+fn python_literal(raw: &str) -> String {
+    serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+/// 沙箱里的环境变量：白名单 + 显式声明的 `env`。**绝不继承控制面环境**。
+#[must_use]
+pub fn build_env(
+    sandbox_workspace: &str,
+    sdk_path: &str,
+    capabilities: &CapabilitySet,
+    rpc: Option<(&str, &str)>,
+    explicit: Option<&BTreeMap<String, String>>,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            "PATH".to_owned(),
+            std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_owned()),
+        ),
+        ("HOME".to_owned(), sandbox_workspace.to_owned()),
+        (
+            "LANG".to_owned(),
+            std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_owned()),
+        ),
+        (TURN_CWD_ENV.to_owned(), sandbox_workspace.to_owned()),
+        (SDK_PATH_ENV.to_owned(), sdk_path.to_owned()),
+        ("PYTHONPATH".to_owned(), sdk_path.to_owned()),
+        (CAPABILITIES_ENV.to_owned(), capabilities.to_csv()),
+        // 无显示环境下的 matplotlib：画图落文件，不进上下文（契约验收 3）。
+        ("MPLBACKEND".to_owned(), "Agg".to_owned()),
+        // 缓存配置也塞进 `.roostbot/`（不算产物），否则它会在工作区里
+        // 生成 `~/.config/matplotlib` 并污染产物清单。
+        (
+            "MPLCONFIGDIR".to_owned(),
+            format!(
+                "{}/{STATE_DIR}/mpl",
+                sandbox_workspace.trim_end_matches('/')
+            ),
+        ),
+    ];
+    if let Some((url, token)) = rpc {
+        env.push((RPC_URL_ENV.to_owned(), url.to_owned()));
+        env.push((RPC_TOKEN_ENV.to_owned(), token.to_owned()));
+    }
+    if let Some(explicit) = explicit {
+        for (key, value) in explicit {
+            env.push((key.clone(), value.clone()));
+        }
+    }
+    env
+}
+
+/// 显式 `env` 不允许覆盖控制面的保留变量（否则 `ROOSTBOT_CAPABILITIES` 能被脚本伪造）。
+fn validate_explicit_env(explicit: Option<&BTreeMap<String, String>>) -> Result<(), CodeExecError> {
+    let Some(explicit) = explicit else {
+        return Ok(());
+    };
+    for key in explicit.keys() {
+        if key.starts_with("ROOSTBOT_") {
+            return Err(CodeExecError::Invalid(format!(
+                "env 不允许覆盖保留变量 {key}（能力清单只能通过 capabilities 声明）"
+            )));
+        }
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(CodeExecError::Invalid(format!("env 变量名非法: {key}")));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 控制面 RPC
+
+/// 控制面 RPC 桥：脚本经回环 HTTP 调 surface 里的工具（**不经过模型**）。
+///
+/// v1 只对本机/同网络可见的 provider 有效（local；docker 需要 host-gateway，
+/// 见契约 §7 的 runner 端点）。远端 provider 里脚本会拿到 `ROOSTBOT_RPC_URL=none`，
+/// 调用时抛出明确错误，而不是假装成功。
+#[derive(Debug)]
+pub struct RpcBridge {
+    /// 脚本用的地址（`http://127.0.0.1:<port>/call`）。
+    url: String,
+    /// 随机 bearer token：控制面之外的本机进程猜不到。
+    token: String,
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RpcBridge {
+    fn drop(&mut self) {
+        // 运行结束就撤桥：token 随进程消失，脚本不能再调控制面。
+        self.task.abort();
+    }
+}
+
+impl RpcBridge {
+    /// 测试用：脚本实际要连的地址。
+    #[must_use]
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+
+    /// 测试用：bearer token。
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 脚本用的 URL。
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+/// 请求体。
+#[derive(Debug, Deserialize)]
+struct RpcRequest {
+    token: String,
+    tool: String,
+    #[serde(default)]
+    args: Value,
+}
+
+/// 起一个只监听 127.0.0.1 的 RPC 桥。`surface` 是本次运行允许被调用的工具集合。
+pub async fn start_rpc_bridge(
+    surface: ToolSurface,
+    ctx: ToolCtx,
+    result_dir: Option<PathBuf>,
+) -> std::io::Result<RpcBridge> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::now_v7().simple(),
+        uuid::Uuid::now_v7().simple()
+    );
+    let task_token = token.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                break;
+            };
+            let surface = surface.clone();
+            let ctx = ctx.clone();
+            let token = task_token.clone();
+            let calls = Arc::clone(&calls);
+            let result_dir = result_dir.clone();
+            tokio::spawn(async move {
+                if let Err(err) = serve_rpc(
+                    stream,
+                    &surface,
+                    &ctx,
+                    &token,
+                    &calls,
+                    result_dir.as_deref(),
+                )
+                .await
+                {
+                    tracing::debug!(error = %err, "PTC 控制面 RPC 连接结束");
+                }
+            });
+        }
+    });
+    Ok(RpcBridge {
+        url: format!("http://{addr}/call"),
+        token,
+        addr,
+        task,
+    })
+}
+
+async fn serve_rpc(
+    stream: tokio::net::TcpStream,
+    surface: &ToolSurface,
+    ctx: &ToolCtx,
+    token: &str,
+    calls: &AtomicUsize,
+    result_dir: Option<&Path>,
+) -> std::io::Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half.take(RPC_BODY_LIMIT as u64));
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).await?;
+    let response = if read == 0 {
+        rpc_error("bad_request", "空请求")
+    } else {
+        match serde_json::from_str::<RpcRequest>(&line) {
+            Ok(request) => dispatch_rpc(request, surface, ctx, token, calls, result_dir).await,
+            Err(err) => rpc_error("bad_request", &format!("请求不是合法 JSON: {err}")),
+        }
+    };
+    let mut payload = serde_json::to_vec(&response).unwrap_or_default();
+    payload.push(b'\n');
+    write_half.write_all(&payload).await?;
+    write_half.shutdown().await?;
+    Ok(())
+}
+
+async fn dispatch_rpc(
+    request: RpcRequest,
+    surface: &ToolSurface,
+    ctx: &ToolCtx,
+    token: &str,
+    calls: &AtomicUsize,
+    result_dir: Option<&Path>,
+) -> Value {
+    if request.token != token {
+        return rpc_error("unauthorized", "token 不匹配");
+    }
+    if request.tool == TOOL_NAME {
+        return rpc_error(
+            "recursive_execute_code",
+            "execute_code 不能从脚本里再调自己（每次运行都是新进程）",
+        );
+    }
+    if calls.fetch_add(1, Ordering::SeqCst) >= MAX_RPC_CALLS {
+        return rpc_error(
+            "rpc_call_limit",
+            &format!("本次运行的控制面调用超过 {MAX_RPC_CALLS} 次"),
+        );
+    }
+    let Some(tool) = surface.get(&request.tool) else {
+        return rpc_error(
+            "tool_not_in_surface",
+            &format!(
+                "{} 不在本回合工具面里（被 tools_deny 过滤或未注册）",
+                request.tool
+            ),
+        );
+    };
+    match tool.call(ctx, request.args).await {
+        Ok(output) => {
+            let result = serde_json::from_str::<Value>(&output.content)
+                .unwrap_or(Value::String(output.content));
+            let result = bound_rpc_result(result, result_dir).await;
+            json!({ "ok": true, "result": result })
+        }
+        Err(err) => rpc_error(tool_error_code(&err), &err.to_string()),
+    }
+}
+
+/// 契约 §4.3：结构化结果超过 256 KiB → 落文件、只回 `{truncated, path, bytes}`。
+///
+/// 为什么在控制面落盘而不是脚本里：脚本可能没有 `fs:write:workspace`，
+/// 而"把大结果从上下文里挪出去"是控制面的职责；落盘目录是 `.roostbot/`，
+/// 不属于工作区产物（快照会跳过它）。
+async fn bound_rpc_result(result: Value, result_dir: Option<&Path>) -> Value {
+    let encoded = serde_json::to_vec(&result).unwrap_or_default();
+    let bytes = encoded.len();
+    if bytes <= RPC_RESULT_LIMIT {
+        return result;
+    }
+    if let Some(dir) = result_dir {
+        let name = format!("{}.json", uuid::Uuid::now_v7().simple());
+        let path = dir.join(&name);
+        let written = async {
+            tokio::fs::create_dir_all(dir).await?;
+            tokio::fs::write(&path, &encoded).await
+        }
+        .await;
+        match written {
+            Ok(()) => {
+                return json!({
+                    "truncated": true,
+                    "path": format!("{RPC_RESULTS_DIR}/{name}"),
+                    "bytes": bytes,
+                    "note": "结果超过 256 KiB，已落到工作区；用 read_file 分段读。",
+                });
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "PTC 大结果落盘失败，改为只回摘要");
+            }
+        }
+    }
+    json!({
+        "truncated": true,
+        "path": Value::Null,
+        "bytes": bytes,
+        "note": "结果超过 256 KiB，且本次运行没有可写的结果目录；只回字节数。",
+    })
+}
+
+/// 工具错误 → 稳定的 RPC 错误码。
+fn tool_error_code(err: &ToolError) -> &'static str {
+    match err {
+        ToolError::InvalidArgs(_) => "invalid_args",
+        ToolError::Failed(_) => "failed",
+        ToolError::Refused(_) => "refused",
+        ToolError::NotFound(_) => "not_found",
+        ToolError::Conflict(_) => "conflict",
+        ToolError::QuotaExceeded(_) => "quota_exceeded",
+        ToolError::NeedsApproval(_) => "needs_approval",
+        ToolError::Timeout => "timeout",
+    }
+}
+
+fn rpc_error(code: &str, message: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": { "code": code, "message": message },
+    })
+}
+
+// ---------------------------------------------------------------- 工具实现
+
+#[async_trait]
+impl Tool for ExecuteCode {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<ExecuteCodeArgs>(
+            TOOL_NAME,
+            "在沙箱里执行一段 Python 代码（每次一个新进程）。代码里可以 `from roostbot_tools import ...` \
+             直接调用本次运行可用的工具，做循环、聚合、画图——只有 print 的尾部结果回到上下文。\
+             默认只读工作区、不联网；写文件要显式声明 fs:write:workspace，联网要声明 net:<name>。",
+        )
+    }
+
+    /// 代码会改工作区：与 `run_command` 一样串行（同批并发脚本可能互相踩文件）。
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let parsed: ExecuteCodeArgs = serde_json::from_value(args)
+            .map_err(|err| ToolError::InvalidArgs(format!("invalid_args: {err}")))?;
+        self.run(ctx, parsed)
+            .await
+            .map_err(CodeExecError::into_tool_error)
+    }
+}
+
+impl ExecuteCode {
+    async fn run(&self, ctx: &ToolCtx, args: ExecuteCodeArgs) -> Result<ToolOutput, CodeExecError> {
+        // 1. 校验：代码体积 → 能力解析 → 能力上限 → 显式 env。
+        let code_bytes = args.code.len();
+        if code_bytes > MAX_CODE_BYTES {
+            return Err(CodeExecError::CodeTooLarge {
+                bytes: code_bytes,
+                limit: MAX_CODE_BYTES,
+            });
+        }
+        let capabilities = CapabilitySet::parse(args.capabilities.as_deref().unwrap_or(&[]))?;
+        capabilities.check_within(&self.ceiling)?;
+        validate_explicit_env(args.env.as_ref())?;
+
+        let timeout_s = args
+            .timeout_s
+            .unwrap_or(self.default_timeout_s)
+            .clamp(1, MAX_TIMEOUT_S);
+        let run_id = uuid::Uuid::now_v7();
+
+        // 2. 落盘：code.py + SDK + sitecustomize。
+        self.prepare_files(run_id, &args.code, &capabilities)
+            .await?;
+        let code_path = self.sandbox_code_path(run_id);
+        let sdk_path = self.sandbox_sdk_dir();
+
+        // 3. 执行前快照（产物对比的基线）。
+        let root = self.workspace_root.clone();
+        let before = tokio::task::spawn_blocking(move || snapshot_workspace(&root))
+            .await
+            .map_err(|err| CodeExecError::Sandbox(format!("产物快照任务失败: {err}")))?
+            .map_err(|err| sandbox_io(&err))?;
+
+        // 4. 账本登记（失败只记日志：账本不该把一次运行变成失败）。
+        if let Some(runs) = &self.runs {
+            let run = NewPtcRun {
+                id: run_id,
+                thread_id: ctx.thread_id,
+                run_id: ctx.run_id,
+                turn_id: ctx.turn_id,
+                code: args.code.clone(),
+                code_bytes,
+                capabilities: capabilities.to_strings(),
+            };
+            if let Err(err) = runs.start(run).await {
+                tracing::warn!(run = %run_id, error = %err, "ptc_runs 登记失败，本次运行照常");
+            }
+        }
+
+        // 5. 控制面 RPC 桥（脚本里调 surface 工具的唯一通道）。
+        let bridge = if self.rpc {
+            match &self.surface {
+                Some(surface) => match start_rpc_bridge(
+                    surface.clone(),
+                    ctx.clone(),
+                    Some(self.workspace_root.clone()),
+                )
+                .await
+                {
+                    Ok(bridge) => Some(bridge),
+                    Err(err) => {
+                        tracing::warn!(run = %run_id, error = %err, "PTC 控制面 RPC 桥启动失败");
+                        None
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let rpc = bridge.as_ref().map(|bridge| (bridge.url(), bridge.token()));
+
+        // 6. 执行。
+        let env = build_env(
+            &self.sandbox_workspace,
+            &sdk_path,
+            &capabilities,
+            rpc,
+            args.env.as_ref(),
+        );
+        let policy = if capabilities.allows_write() {
+            SandboxPolicy::WorkspaceWrite {
+                writable_roots: vec![self.sandbox_workspace.clone()],
+                network_access: capabilities.allows_network(),
+                excluded: Vec::new(),
+            }
+        } else {
+            SandboxPolicy::ReadOnly {
+                network_access: capabilities.allows_network(),
+            }
+        };
+        let request = ExecRequest {
+            command: code_argv(&code_path, &sdk_path),
+            cwd: Some(self.sandbox_workspace.clone()),
+            env,
+            timeout_ms: timeout_s.saturating_mul(1_000),
+            policy,
+        };
+
+        let started = Instant::now();
+        let outcome = run_with_grace(Arc::clone(&self.server), request, timeout_s).await;
+        // 先撤桥再对比产物：脚本结束后不应再有控制面调用。
+        drop(bridge);
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        // 7. 产物对比。
+        let (mut artifacts, artifacts_truncated, artifacts_bytes) =
+            self.artifacts_before_after(before).await?;
+
+        let (status, exit_code, killed, stdout, stderr) = match outcome {
+            RunOutcome::Finished(result) => (
+                if result.exit_code == 0 {
+                    PtcStatus::Done
+                } else {
+                    PtcStatus::Failed
+                },
+                Some(result.exit_code),
+                false,
+                result.stdout,
+                result.stderr,
+            ),
+            RunOutcome::Killed => (PtcStatus::Killed, None, true, String::new(), String::new()),
+            RunOutcome::Failed(message) => {
+                return Err(CodeExecError::Sandbox(message));
+            }
+        };
+
+        // 8. 账本收口（全量输出在这里；回给模型的是尾部）。
+        let outcome_record = PtcRunOutcome {
+            status,
+            exit_code,
+            killed,
+            duration_ms,
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+            artifacts: artifacts.clone(),
+        };
+        let settled = match &self.runs {
+            Some(runs) => Some(runs.finish(run_id, outcome_record).await),
+            None => None,
+        };
+        if let Some(Err(err)) = settled {
+            tracing::warn!(run = %run_id, error = %err, "ptc_runs 收口失败");
+        }
+
+        // 9. 能力违反：先看脚本守卫生成的哨兵（进程内拦截），再看产物（进程外兜底）。
+        if let Some(reason) = capability_violation(&stderr) {
+            return Err(CodeExecError::CapabilityDenied(reason));
+        }
+        if !capabilities.allows_write() && !artifacts.is_empty() {
+            let names: Vec<&str> = artifacts.iter().map(|item| item.path.as_str()).collect();
+            return Err(CodeExecError::CapabilityDenied(format!(
+                "运行改动了工作区文件（{}），但本次运行没有声明 fs:write:workspace。\
+                 重新声明该能力后再跑（这也是 approval 批准的范围）。",
+                names.join(", ")
+            )));
+        }
+        if artifacts.len() > ARTIFACT_LIST_LIMIT {
+            artifacts.truncate(ARTIFACT_LIST_LIMIT);
+        }
+
+        // 10. 回给模型：尾部输出 + 产物清单。
+        let artifact_count = artifacts.len();
+        let stdout_truncated = stdout.len() > OUTPUT_LIMIT;
+        let stderr_truncated = stderr.len() > OUTPUT_LIMIT;
+        let content = json!({
+            "run_id": run_id.to_string(),
+            "code_path": format!("{RUNS_DIR}/{run_id}/code.py"),
+            "exit_code": exit_code,
+            "killed": killed,
+            "stdout": tail_output(&stdout, OUTPUT_LIMIT),
+            "stderr": tail_output(&stderr, OUTPUT_LIMIT),
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+            "duration_ms": duration_ms,
+            "timeout_s": timeout_s,
+            "capabilities": capabilities.to_strings(),
+            "artifacts": artifacts,
+            "artifacts_truncated": artifacts_truncated,
+            "artifacts_bytes": artifacts_bytes,
+            "note": "全量输出在 ptc_runs 账本；产物不会自动 publish，需要时显式调用 publish_artifact。",
+        })
+        .to_string();
+        let preview = match exit_code {
+            Some(code) => format!("exit {code} · {duration_ms} ms · {artifact_count} 个产物"),
+            None => format!("killed · {duration_ms} ms"),
+        };
+        Ok(ToolOutput {
+            content,
+            preview,
+            events: Vec::new(),
+        })
+    }
+}
+
+/// 执行结果（把三种结局拉平，方便统一走账本）。
+enum RunOutcome {
+    Finished(ExecResult),
+    Killed,
+    Failed(String),
+}
+
+/// TODO(ptc-stream): 目前 provider 一次性把全量 stdout/stderr 收进 `ExecResult`，
+/// 一段 `while True: print(...)` 在超时之前就能把控制面内存吃满。真正的解法是
+/// runner 侧按 32 KiB 尾部流式落账本（契约 §7 的 SSE），v1 接受这个上限。
+///
+/// 调 provider，并加一层"比 provider 超时再等 [`OUTER_GRACE`]"的安全网。
+async fn run_with_grace(
+    server: Arc<dyn ExecServer>,
+    request: ExecRequest,
+    timeout_s: u64,
+) -> RunOutcome {
+    let budget = Duration::from_millis(timeout_s.saturating_mul(1_000)) + OUTER_GRACE;
+    match tokio::time::timeout(budget, server.exec(request)).await {
+        Ok(Ok(result)) => RunOutcome::Finished(result),
+        // provider 到点终止 / 外层兜底超时：契约 §8 —— 200 结果里 killed:true。
+        Ok(Err(ExecError::Timeout(_))) | Err(_) => RunOutcome::Killed,
+        Ok(Err(ExecError::Denied(reason))) => RunOutcome::Failed(format!("exec_denied: {reason}")),
+        Ok(Err(ExecError::Unavailable(reason))) => {
+            RunOutcome::Failed(format!("sandbox_not_ready: {reason}"))
+        }
+        Ok(Err(ExecError::PathEscapes(reason))) => {
+            RunOutcome::Failed(format!("sandbox_path_invalid: {reason}"))
+        }
+        Ok(Err(ExecError::Sandbox { kind, message })) => {
+            RunOutcome::Failed(format!("sandbox_not_ready: {kind:?}: {message}"))
+        }
+    }
+}
+
+/// 脚本守卫写出的 `[roostbot] capability_denied: ...` → 具体原因。
+fn capability_violation(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .find(|line| line.contains(CAPABILITY_SENTINEL))
+        .map(|line| line[line.find(CAPABILITY_SENTINEL).unwrap_or(0)..].to_owned())
+}
+
+// ---------------------------------------------------------------- SDK 生成
+
+/// 渲染本次运行的 `roostbot_tools.py`。
+///
+/// 导出：`read_file` / `write_file` / `list_dir`（沙箱本地；若在 surface 里则改走控制面），
+/// 以及 surface 里其它非 MCP 工具（控制面 RPC）。`execute_code` 永不导出。
+#[must_use]
+pub fn render_sdk(surface: &ToolSurface, capabilities: &CapabilitySet) -> String {
+    let mut exported = String::new();
+    let mut mcp_pending: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let surface_names: Vec<String> = surface
+        .specs()
+        .iter()
+        .map(|spec| spec.name.clone())
+        .collect();
+
+    for spec in surface.specs() {
+        if spec.name == TOOL_NAME {
+            continue;
+        }
+        if spec.name.starts_with(MCP_TOOL_PREFIX) {
+            mcp_pending.push(spec.name.clone());
+            continue;
+        }
+        let mut ident = python_ident(&spec.name);
+        if used.contains(&ident) {
+            // 冲突：用完整名字（含前缀）的 snake_case，这是契约 §4.2 的"加模块前缀"。
+            ident = python_ident(&spec.name.replace("__", "_"));
+        }
+        while used.contains(&ident) {
+            ident.push('_');
+        }
+        used.insert(ident.clone());
+        names.push(ident.clone());
+        exported.push_str(&render_wrapper(&ident, spec));
+        exported.push('\n');
+    }
+
+    // 沙箱本地的文件工具：surface 没给就用 SDK 自带的实现（这是"只读工作区"的默认能力）。
+    let mut local_primitives = String::new();
+    for tool in LOCAL_FILE_TOOLS {
+        if surface_names.iter().any(|name| name == tool) || used.contains(tool) {
+            continue;
+        }
+        used.insert(tool.to_owned());
+        names.push(tool.to_owned());
+        local_primitives.push_str(&render_local_primitive(tool));
+    }
+    // surface 里的 file 工具已经作为 RPC 包装导出；名字要进 __all__。
+
+    let mut out = String::new();
+    out.push_str(&sdk_header(capabilities));
+    out.push_str(SDK_COMMON);
+    out.push_str(&local_primitives);
+    out.push_str(&exported);
+    let pending = serde_json::to_string(&mcp_pending).unwrap_or_else(|_| "[]".to_owned());
+    writeln!(out, "\nMCP_PENDING = {pending}").expect("写 String 不会失败");
+    out.push_str(SDK_MCP_STUB);
+    names.sort();
+    names.dedup();
+    let all = names
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(out, "\n__all__ = [{all}]").expect("写 String 不会失败");
+    out
+}
+
+fn sdk_header(capabilities: &CapabilitySet) -> String {
+    format!(
+        "\"\"\"roostbot_tools — 本次运行（execute_code）可用的工具面。\n\n\
+         由控制面按本回合的 ToolSurface 生成，**只导出本次运行可用的工具**：\n\
+         被 tools_deny 过滤掉的工具不在这里，也不能从本模块导入。\n\n\
+         能力清单: {caps}\n\
+         缺省能力是只读工作区（fs:read）+ 不联网。写文件要声明 fs:write:workspace。\n\n\
+         三类去向：沙箱本地（read_file / write_file / list_dir 直接走文件系统）、\n\
+         控制面（其余工具经 ROOSTBOT_RPC_URL 回调控制面）、MCP（v1 未实现，见 MCP_PENDING）。\n\
+         \"\"\"\n\n",
+        caps = capabilities.to_csv()
+    )
+}
+
+/// SDK 的公共部分（静态，无插值：避免 `format!` 的大括号地狱）。
+const SDK_COMMON: &str = r#"
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from typing import Any, Optional
+
+_WORKSPACE = os.path.realpath(os.environ.get("ROOSTBOT_TURN_CWD") or os.getcwd())
+_CAPABILITIES = frozenset(
+    part for part in os.environ.get("ROOSTBOT_CAPABILITIES", "fs:read").split(",") if part
+)
+
+
+def _deny(reason):
+    sys.stderr.write("\n[roostbot] capability_denied: " + reason + "\n")
+    sys.stderr.flush()
+    raise PermissionError(reason)
+
+
+def _require_write():
+    if "fs:write:workspace" not in _CAPABILITIES:
+        _deny("fs:write:workspace 未在 capabilities 中声明（本次运行只读工作区）")
+
+
+def _workspace_path(path):
+    raw = os.fspath(path)
+    target = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(_WORKSPACE, raw))
+    if target != _WORKSPACE and not target.startswith(_WORKSPACE + os.sep):
+        raise ValueError("路径越界（只允许工作区内）: " + raw)
+    return target
+
+
+def _call_control_plane(tool, args):
+    url = os.environ.get("ROOSTBOT_RPC_URL")
+    token = os.environ.get("ROOSTBOT_RPC_TOKEN")
+    if not url or not token:
+        raise RuntimeError(
+            "控制面 RPC 不可用：本次运行没有回连通道"
+            "（远端沙箱 v1 还没有，见 docs/contracts/ptc.md §7）"
+        )
+    body = json.dumps({"token": token, "tool": tool, "args": args or {}}).encode("utf-8")
+    request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.URLError as error:
+        raise RuntimeError("控制面 RPC 失败: " + str(error)) from error
+    if not payload.get("ok"):
+        detail = payload.get("error") or {}
+        raise RuntimeError(str(detail.get("code", "rpc_error")) + ": " + str(detail.get("message", "")))
+    return payload.get("result")
+
+
+"#;
+
+/// MCP 桩（静态）。
+const SDK_MCP_STUB: &str = r#"
+def _call_mcp_tool(server, tool, args=None):
+    """TODO(ptc-mcp): 沙箱内 MCP 客户端（批次 14）。
+
+    v1 **不假装支持**：MCP_PENDING 列出了本次运行属于 MCP 的工具名，
+    调用一律抛 NotImplementedError（相当于 501），而不是返回一个假结果。
+    这些工具仍可让模型直接调用（那是控制面的一次工具调用）。
+    """
+    raise NotImplementedError(
+        "ptc-mcp: 沙箱内 MCP 客户端未实现（501）；请改用模型工具调用。"
+        "MCP_PENDING 列出的是本应由沙箱内 MCP 客户端承担的工具。"
+    )
+
+"#;
+
+fn render_local_primitive(tool: &str) -> String {
+    match tool {
+        "read_file" => r#"
+def read_file(path, offset=0, limit=None):
+    """读取工作区内的文本文件。offset 从 0 开始，limit 默认 2000 行。"""
+    target = _workspace_path(path)
+    with open(target, "r", encoding="utf-8", errors="replace") as handle:
+        lines = handle.readlines()
+    limit = 2000 if limit is None else int(limit)
+    return "".join(lines[int(offset):int(offset) + limit])
+
+"#
+        .to_owned(),
+        "write_file" => r#"
+def write_file(path, contents):
+    """写工作区内的文本文件（需要 fs:write:workspace）。"""
+    _require_write()
+    target = _workspace_path(path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = target + ".roostbot-tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(contents)
+    os.replace(tmp, target)
+    return {"path": os.path.relpath(target, _WORKSPACE), "bytes": len(contents.encode("utf-8"))}
+
+"#
+        .to_owned(),
+        "list_dir" => r#"
+def list_dir(path="."):
+    """列工作区内的目录（路径是相对工作区根的）。"""
+    target = _workspace_path(path)
+    entries = []
+    for name in sorted(os.listdir(target)):
+        full = os.path.join(target, name)
+        is_dir = os.path.isdir(full)
+        entries.append({
+            "path": os.path.relpath(full, _WORKSPACE),
+            "kind": "dir" if is_dir else "file",
+            "size": 0 if is_dir else os.path.getsize(full),
+        })
+    return entries
+
+"#
+        .to_owned(),
+        other => format!("\n# 未知的本地文件工具 {other}\n"),
+    }
+}
+
+/// 一个控制面工具的 Python 包装：签名由 JSON Schema 生成，调用走 RPC。
+fn render_wrapper(ident: &str, spec: &ToolSpec) -> String {
+    let (params, call) = python_signature(spec);
+    let doc = escape_docstring(&spec.description);
+    format!(
+        "def {ident}({params}):\n    \"\"\"{doc}\n\n    经控制面 RPC 调用工具 `{name}`。\n    \"\"\"\n    return _call_control_plane(\"{name}\", {call})\n",
+        name = spec.name
+    )
+}
+
+/// 从 JSON Schema 生成 `(参数列表, 调用字典)`。
+fn python_signature(spec: &ToolSpec) -> (String, String) {
+    let properties = spec
+        .parameters
+        .get("properties")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if properties.is_empty() {
+        return ("**kwargs".to_owned(), "dict(**kwargs)".to_owned());
+    }
+    let required: BTreeSet<String> = spec
+        .parameters
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut params = Vec::new();
+    let mut call = Vec::new();
+    for (key, property) in &properties {
+        let ident = python_ident(key);
+        let annotation = python_annotation(property);
+        if required.contains(key) {
+            params.push(format!("{ident}: {annotation}"));
+        } else {
+            let default = property
+                .get("default")
+                .map_or_else(|| "None".to_owned(), std::string::ToString::to_string);
+            params.push(format!("{ident}: Optional[{annotation}] = {default}"));
+        }
+        call.push(format!("{key:?}: {ident}"));
+    }
+    (params.join(", "), format!("{{{}}}", call.join(", ")))
+}
+
+fn python_annotation(property: &Value) -> String {
+    match property.get("type").and_then(Value::as_str) {
+        Some("string") => "str".to_owned(),
+        Some("integer") => "int".to_owned(),
+        Some("number") => "float".to_owned(),
+        Some("boolean") => "bool".to_owned(),
+        Some("array") => "list".to_owned(),
+        Some("object") => "dict".to_owned(),
+        _ => "Any".to_owned(),
+    }
+}
+
+/// 合法的 Python 标识符（`snake_case` 保留，非法字符换 `_`）。
+#[must_use]
+pub fn python_ident(raw: &str) -> String {
+    let mut ident: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if ident.is_empty() {
+        return "_tool".to_owned();
+    }
+    if ident.starts_with(|ch: char| ch.is_ascii_digit()) {
+        ident.insert(0, '_');
+    }
+    ident
+}
+
+fn escape_docstring(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace("\"\"\"", "'''")
+        .replace('\n', "\n    ")
+}
+
+/// 生成 `sitecustomize.py`：chdir 到工作区 + 能力守卫（只读工作区时拦写入）。
+///
+/// 由引导串显式 import（`-I` 会忽略 `PYTHONPATH`，见模块文档），同时留在
+/// `.roostbot/sdk/` 里给非 `-I` 的 runner 用。
+#[must_use]
+pub fn sitecustomize_source() -> &'static str {
+    SITECUSTOMIZE
+}
+
+const SITECUSTOMIZE: &str = r#""""PTC 解释器启动钩子：进工作区 + 按能力清单守住文件系统。
+
+由 execute_code 的引导串显式 import；也在 .roostbot/sdk/ 里给非 -I 的 runner 用。
+这里只做**进程内**的防误写（审计钩子），真正的边界是沙箱与能力清单：
+子进程写文件、`base64|sh` 之类的绕过由运行后的产物对比兜底。
+"""
+
+import os
+import sys
+
+_SDK = os.environ.get("ROOSTBOT_SDK_PATH")
+if _SDK and _SDK not in sys.path:
+    sys.path.insert(0, _SDK)
+
+_CWD = os.environ.get("ROOSTBOT_TURN_CWD")
+if _CWD:
+    try:
+        os.chdir(_CWD)
+    except OSError:
+        pass
+
+_CAPABILITIES = frozenset(
+    part for part in os.environ.get("ROOSTBOT_CAPABILITIES", "fs:read").split(",") if part
+)
+_SENTINEL = "[roostbot] capability_denied"
+_WRITE_EVENTS = frozenset({
+    "os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.link", "os.symlink",
+    "os.chmod", "os.chown", "os.utime", "os.truncate", "shutil.rmtree",
+})
+_LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
+# 声明了任意 `net:<name>` 就放行出网：域名级别的白名单在部署侧
+# （`ROOSTBOT_PTC_NET_CAPABILITIES`）与沙箱策略里，进程内只做"声明过没有"。
+_HAS_NET = any(part.startswith("net:") for part in _CAPABILITIES)
+
+
+def _deny(reason):
+    sys.stderr.write("\n" + _SENTINEL + ": " + reason + "\n")
+    sys.stderr.flush()
+    raise PermissionError(reason)
+
+
+def _guard(event, args):
+    if event == "open" and len(args) >= 2:
+        mode = args[1]
+        if isinstance(mode, str) and any(flag in mode for flag in "wax+"):
+            if "fs:write:workspace" not in _CAPABILITIES:
+                _deny("fs:write:workspace 未在 capabilities 中声明（本次运行只读工作区）")
+        return
+    if event in _WRITE_EVENTS:
+        if "fs:write:workspace" not in _CAPABILITIES:
+            _deny("fs:write:workspace 未在 capabilities 中声明（本次运行只读工作区）")
+        return
+    if event == "socket.connect" and len(args) >= 2:
+        address = args[1]
+        host = address[0] if isinstance(address, tuple) and address else None
+        if host not in _LOOPBACK and not _HAS_NET:
+            _deny("本次运行没有声明 net:<name> 能力（只有本机控制面 RPC 可以连）")
+
+
+sys.addaudithook(_guard)
+"#;
+
+// ---------------------------------------------------------------- 小助手
+
+/// 给 registry 注册 `execute_code`（接线用；测试也可以直接用）。
+pub fn with_execute_code(registry: ToolRegistry, tool: ExecuteCode) -> ToolRegistry {
+    registry.register(Arc::new(tool));
+    registry
+}
+
+/// 本回合工具面里是否有 `execute_code`（用来判断是否要二次装配 SDK）。
+#[must_use]
+pub fn surface_has_execute_code(surface: &ToolSurface) -> bool {
+    surface.specs().iter().any(|spec| spec.name == TOOL_NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use roostbot_agent::tool::ToolRegistry;
+    use roostbot_core::{RunId, ThreadId, TurnId};
+    use serde_json::json;
+
+    use super::*;
+
+    // ------------------------------------------------------------ 夹具
+
+    #[derive(Debug, Clone)]
+    enum FakeOutcome {
+        Finished(ExecResult),
+        Timeout(u64),
+        Unavailable(String),
+    }
+
+    /// 回放用的假执行器：记录请求、按配置结束 / 超时，可选地在工作区里"留下产物"。
+    #[derive(Debug)]
+    struct FakeExec {
+        requests: Mutex<Vec<ExecRequest>>,
+        outcome: FakeOutcome,
+        /// 相对 workspace 的文件（`exec` 时写进去，模拟脚本落盘）。
+        touch: Vec<String>,
+        delay: Duration,
+        workspace: PathBuf,
+    }
+
+    impl FakeExec {
+        fn new(workspace: &Path, outcome: FakeOutcome) -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                outcome,
+                touch: Vec::new(),
+                delay: Duration::ZERO,
+                workspace: workspace.to_path_buf(),
+            })
+        }
+
+        fn ok(workspace: &Path) -> Arc<Self> {
+            Self::new(workspace, finished(0, "", ""))
+        }
+
+        fn with_touch(mut self: Arc<Self>, path: &str) -> Arc<Self> {
+            // 构造后还要改，只能用 Arc::get_mut；测试里独一无二，可以。
+            Arc::get_mut(&mut self)
+                .expect("唯一引用")
+                .touch
+                .push(path.to_owned());
+            self
+        }
+
+        fn with_delay(mut self: Arc<Self>, delay: Duration) -> Arc<Self> {
+            Arc::get_mut(&mut self).expect("唯一引用").delay = delay;
+            self
+        }
+
+        fn requests(&self) -> Vec<ExecRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ExecServer for FakeExec {
+        async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+            self.requests.lock().unwrap().push(request.clone());
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            for relative in &self.touch {
+                let path = self.workspace.join(relative);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(path, b"artifact").unwrap();
+            }
+            match &self.outcome {
+                FakeOutcome::Finished(result) => Ok(result.clone()),
+                FakeOutcome::Timeout(ms) => Err(ExecError::Timeout(*ms)),
+                FakeOutcome::Unavailable(message) => Err(ExecError::Unavailable(message.clone())),
+            }
+        }
+
+        async fn read_file(
+            &self,
+            _path: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<String, ExecError> {
+            Err(ExecError::Unavailable("测试不读文件".to_owned()))
+        }
+
+        async fn write_file(
+            &self,
+            _path: &str,
+            _contents: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<(), ExecError> {
+            Err(ExecError::Unavailable("测试不写文件".to_owned()))
+        }
+
+        async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
+            Err(ExecError::Unavailable("测试不列目录".to_owned()))
+        }
+    }
+
+    /// 真在宿主上跑的测试执行器（离网；只用本机 python3）。
+    #[derive(Debug)]
+    struct HostExec;
+
+    #[async_trait]
+    impl ExecServer for HostExec {
+        async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+            let Some((program, rest)) = request.command.split_first() else {
+                return Err(ExecError::Unavailable("空 argv".to_owned()));
+            };
+            let started = Instant::now();
+            let mut command = tokio::process::Command::new(program);
+            command
+                .args(rest)
+                .env_clear()
+                .envs(request.env.iter().map(|(key, value)| (key, value)))
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            if let Some(cwd) = request.cwd.as_deref() {
+                command.current_dir(cwd);
+            }
+            if !request.env.iter().any(|(key, _)| key == "PATH") {
+                command.env("PATH", DEFAULT_PATH);
+            }
+            match tokio::time::timeout(Duration::from_millis(request.timeout_ms), command.output())
+                .await
+            {
+                Ok(Ok(output)) => Ok(ExecResult {
+                    exit_code: output.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    denial: None,
+                }),
+                Ok(Err(err)) => Err(ExecError::Unavailable(format!("无法启动进程: {err}"))),
+                Err(_) => Err(ExecError::Timeout(request.timeout_ms)),
+            }
+        }
+
+        async fn read_file(
+            &self,
+            _path: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<String, ExecError> {
+            Err(ExecError::Unavailable("测试不读文件".to_owned()))
+        }
+
+        async fn write_file(
+            &self,
+            _path: &str,
+            _contents: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<(), ExecError> {
+            Err(ExecError::Unavailable("测试不写文件".to_owned()))
+        }
+
+        async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
+            Err(ExecError::Unavailable("测试不列目录".to_owned()))
+        }
+    }
+
+    fn ctx() -> ToolCtx {
+        ToolCtx {
+            thread_id: ThreadId::now(),
+            run_id: RunId::now(),
+            call_id: "call-1".to_owned(),
+            turn_id: Some(TurnId::now()),
+        }
+    }
+
+    fn finished(exit_code: i32, stdout: &str, stderr: &str) -> FakeOutcome {
+        FakeOutcome::Finished(ExecResult {
+            exit_code,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            duration_ms: 7,
+            denial: None,
+        })
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        runs: Arc<MemoryPtcRunStore>,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let root = dir.path().to_path_buf();
+        Fixture {
+            _dir: dir,
+            root,
+            runs: Arc::new(MemoryPtcRunStore::new()),
+        }
+    }
+
+    fn tool(server: Arc<dyn ExecServer>, fixture: &Fixture) -> ExecuteCode {
+        ExecuteCode::new(
+            server,
+            fixture.root.clone(),
+            fixture.root.to_string_lossy().into_owned(),
+        )
+        .with_runs(Arc::clone(&fixture.runs) as Arc<dyn PtcRunStore>)
+        .with_ceiling(CapabilitySet::deployment_ceiling())
+    }
+
+    fn parse(output: &ToolOutput) -> Value {
+        serde_json::from_str(&output.content).expect("工具输出必须是 JSON")
+    }
+
+    fn python_available() -> bool {
+        std::process::Command::new(PYTHON)
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn skip_without_python(test: &str) -> bool {
+        if python_available() {
+            return false;
+        }
+        eprintln!("跳过 {test}：本机没有 {PYTHON}");
+        true
+    }
+
+    // ------------------------------------------------------------ 执行
+
+    /// 1：`print(1+1)` → stdout `2`（真跑本机 python；没有 python 就跳过）。
+    #[tokio::test]
+    async fn print_one_plus_one_returns_two() {
+        if skip_without_python("print_one_plus_one_returns_two") {
+            return;
+        }
+        let fixture = fixture();
+        let exec = tool(Arc::new(HostExec), &fixture);
+        let output = exec
+            .call(&ctx(), json!({ "code": "print(1 + 1)" }))
+            .await
+            .expect("应执行成功");
+        let body = parse(&output);
+        assert_eq!(body["exit_code"], 0);
+        assert_eq!(body["stdout"], "2\n");
+        assert_eq!(body["killed"], false);
+    }
+
+    /// 2：读 5000 行 CSV 聚合 → 只有聚合结果回上下文，且 < 8 KiB。
+    #[tokio::test]
+    async fn csv_aggregation_returns_small_context() {
+        if skip_without_python("csv_aggregation_returns_small_context") {
+            return;
+        }
+        let fixture = fixture();
+        let mut csv = String::from("amount\n");
+        for index in 0..5_000 {
+            writeln!(csv, "{}.0", index % 100).expect("写 String 不会失败");
+        }
+        std::fs::write(fixture.root.join("data.csv"), csv).unwrap();
+
+        let code = r#"
+import csv
+rows = 0
+total = 0.0
+with open("data.csv", newline="") as handle:
+    for row in csv.DictReader(handle):
+        rows += 1
+        total += float(row["amount"])
+print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
+"#;
+        let exec = tool(Arc::new(HostExec), &fixture);
+        let output = exec
+            .call(&ctx(), json!({ "code": code }))
+            .await
+            .expect("应执行成功");
+        assert!(output.content.len() < 8 * 1024, "上下文必须很小");
+        let body = parse(&output);
+        assert_eq!(body["exit_code"], 0);
+        assert!(body["stdout"].as_str().unwrap().contains("rows=5000"));
+    }
+
+    /// 两个并发运行：run_id / 进程目录互不干扰（同一个 tool 实例）。
+    #[tokio::test]
+    async fn concurrent_runs_use_distinct_run_directories() {
+        let fixture = fixture();
+        let fake = FakeExec::new(&fixture.root, finished(0, "ok\n", ""))
+            .with_delay(Duration::from_millis(40));
+        let exec = Arc::new(tool(fake.clone(), &fixture));
+        let ctx = ctx();
+        let (first, second) = tokio::join!(
+            exec.call(&ctx, json!({ "code": "print(1)" })),
+            exec.call(&ctx, json!({ "code": "print(2)" })),
+        );
+        assert!(first.is_ok() && second.is_ok());
+        let runs = fixture.runs.runs();
+        assert_eq!(runs.len(), 2);
+        assert_ne!(runs[0].id, runs[1].id);
+        let mut ids: Vec<String> = runs.iter().map(|run| run.id.to_string()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 2, "两次运行必须是两个 run_id");
+
+        // 每次运行各自的 code.py 都在自己的目录里。
+        for run in &runs {
+            let path = fixture
+                .root
+                .join(RUNS_DIR)
+                .join(run.id.to_string())
+                .join("code.py");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), run.code);
+        }
+    }
+
+    /// 7：超时 → `killed: true`（契约 §8：不是错误，是结果的一部分）。
+    #[tokio::test]
+    async fn timeout_is_reported_as_killed() {
+        let fixture = fixture();
+        let fake = FakeExec::new(&fixture.root, FakeOutcome::Timeout(1_000));
+        let exec = tool(fake, &fixture);
+        let body = parse(
+            &exec
+                .call(
+                    &ctx(),
+                    json!({ "code": "while True: pass", "timeout_s": 1 }),
+                )
+                .await
+                .expect("超时不是工具错误"),
+        );
+        assert_eq!(body["killed"], true);
+        assert!(body["exit_code"].is_null());
+        let run = fixture.runs.runs().pop().expect("应有账本行");
+        assert_eq!(run.outcome.unwrap().status, PtcStatus::Killed);
+    }
+
+    /// 8：stderr 超限只回尾部；全量进账本。
+    #[tokio::test]
+    async fn stderr_is_truncated_to_the_tail_but_full_output_goes_to_the_ledger() {
+        let fixture = fixture();
+        let mut stderr = "x".repeat(64 * 1024);
+        stderr.push_str("TAIL\n");
+        let fake = FakeExec::new(&fixture.root, finished(1, "", &stderr));
+        let exec = tool(fake, &fixture);
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": "raise SystemExit(1)" }))
+                .await
+                .expect("非零退出码是正常结果"),
+        );
+        let returned = body["stderr"].as_str().unwrap();
+        assert!(returned.len() < OUTPUT_LIMIT + 64, "只回尾部");
+        assert!(returned.ends_with("TAIL\n"));
+        assert!(returned.contains("已截断"));
+        assert_eq!(body["stderr_truncated"], true);
+
+        let run = fixture.runs.runs().pop().unwrap();
+        let outcome = run.outcome.unwrap();
+        assert_eq!(outcome.stderr.len(), 64 * 1024 + 5, "账本要全量");
+        assert_eq!(outcome.status, PtcStatus::Failed);
+    }
+
+    /// 9：env 是白名单——控制面的 `ROOSTBOT_MARKET_BASE_URL` 不会泄漏进沙箱。
+    #[tokio::test]
+    async fn env_whitelist_excludes_control_plane_secrets() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture);
+        exec.call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .unwrap();
+        let request = &fake.requests()[0];
+        let keys: Vec<&str> = request.env.iter().map(|(key, _)| key.as_str()).collect();
+        for required in [
+            "PATH",
+            "HOME",
+            "LANG",
+            TURN_CWD_ENV,
+            SDK_PATH_ENV,
+            CAPABILITIES_ENV,
+        ] {
+            assert!(keys.contains(&required), "缺 {required}: {keys:?}");
+        }
+        assert!(
+            !keys.iter().any(|key| key.contains("MARKET")),
+            "控制面市场变量不能继承: {keys:?}"
+        );
+        assert!(
+            request
+                .env
+                .iter()
+                .any(|(key, value)| key == CAPABILITIES_ENV && value == "fs:read"),
+            "缺省能力必须只有 fs:read"
+        );
+    }
+
+    /// 显式 `env` 不能覆盖 `ROOSTBOT_*`（否则脚本能伪造能力清单）。
+    #[tokio::test]
+    async fn explicit_env_cannot_override_reserved_variables() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture);
+        let err = exec
+            .call(
+                &ctx(),
+                json!({
+                    "code": "print(1)",
+                    "env": { "ROOSTBOT_CAPABILITIES": "fs:write:workspace" },
+                }),
+            )
+            .await
+            .expect_err("保留变量必须拒绝");
+        assert!(err.to_string().contains("invalid_args"), "{err}");
+        assert!(fake.requests().is_empty(), "校验失败不能进沙箱");
+    }
+
+    // ------------------------------------------------------------ 能力
+
+    /// 3：未声明 `fs:write:workspace` 却改了文件 → capability_denied（400）。
+    #[tokio::test]
+    async fn writing_without_the_capability_is_denied() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root).with_touch("note.txt");
+        let exec = tool(fake, &fixture);
+        let err = exec
+            .call(&ctx(), json!({ "code": "open('note.txt','w').write('x')" }))
+            .await
+            .expect_err("产物变化必须被能力检查拦下");
+        assert!(err.to_string().contains("capability_denied"), "{err}");
+    }
+
+    /// 声明了写能力 → 同样的产物变化不再报错，并进产物清单。
+    #[tokio::test]
+    async fn writing_with_the_capability_lists_artifacts() {
+        let fixture = fixture();
+        std::fs::write(fixture.root.join("old.txt"), "old").unwrap();
+        let fake = FakeExec::ok(&fixture.root)
+            .with_touch("note.txt")
+            .with_touch("old.txt");
+        let exec = tool(fake, &fixture);
+        let body = parse(
+            &exec
+                .call(
+                    &ctx(),
+                    json!({
+                        "code": "open('note.txt','w').write('x')",
+                        "capabilities": ["fs:write:workspace"],
+                    }),
+                )
+                .await
+                .expect("应执行成功"),
+        );
+        let artifacts = body["artifacts"].as_array().unwrap();
+        let names: Vec<&str> = artifacts
+            .iter()
+            .map(|item| item["path"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"note.txt"), "{names:?}");
+        assert!(names.contains(&"old.txt"), "{names:?}");
+        let note = artifacts
+            .iter()
+            .find(|item| item["path"] == "note.txt")
+            .unwrap();
+        assert_eq!(note["change"], "created");
+        let old = artifacts
+            .iter()
+            .find(|item| item["path"] == "old.txt")
+            .unwrap();
+        assert_eq!(old["change"], "modified");
+    }
+
+    /// 4：声明了部署未放行的 `net:*` → capability_denied（400）。
+    #[tokio::test]
+    async fn capability_outside_the_ceiling_is_denied() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture).with_ceiling(CapabilitySet::read_only());
+        let err = exec
+            .call(
+                &ctx(),
+                json!({
+                    "code": "print(1)",
+                    "capabilities": ["net:market-data"],
+                }),
+            )
+            .await
+            .expect_err("超出上限必须拒绝");
+        assert!(err.to_string().contains("capability_denied"), "{err}");
+        assert!(fake.requests().is_empty());
+    }
+
+    /// 未知能力同样拒绝，且不执行。
+    #[tokio::test]
+    async fn unknown_capability_is_denied() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture);
+        let err = exec
+            .call(
+                &ctx(),
+                json!({ "code": "print(1)", "capabilities": ["fs:delete:/"] }),
+            )
+            .await
+            .expect_err("未知能力必须拒绝");
+        assert!(err.to_string().contains("capability_denied"), "{err}");
+        assert!(fake.requests().is_empty());
+    }
+
+    // ------------------------------------------------------------ 限制
+
+    /// 6：代码 65 KiB → code_too_large（400），连沙箱都不进。
+    #[tokio::test]
+    async fn code_over_64_kib_is_rejected() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture);
+        let code = "x".repeat(65 * 1024);
+        let err = exec
+            .call(&ctx(), json!({ "code": code }))
+            .await
+            .expect_err("超限必须拒绝");
+        assert!(err.to_string().contains("code_too_large"), "{err}");
+        assert!(fake.requests().is_empty(), "超限的代码不能进沙箱");
+    }
+
+    /// 沙箱不可用 → `sandbox_not_ready`（契约 §8 的 503；v1 落在工具错误里）。
+    #[tokio::test]
+    async fn unavailable_sandbox_is_reported_as_sandbox_not_ready() {
+        let fixture = fixture();
+        let fake = FakeExec::new(
+            &fixture.root,
+            FakeOutcome::Unavailable("no docker daemon".to_owned()),
+        );
+        let exec = tool(fake, &fixture);
+        let err = exec
+            .call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .expect_err("沙箱不可用必须失败");
+        assert!(err.to_string().contains("sandbox_not_ready"), "{err}");
+    }
+
+    /// 超时上限 900s、默认 120s。
+    #[tokio::test]
+    async fn timeout_defaults_and_clamps() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture);
+        exec.call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .unwrap();
+        exec.call(&ctx(), json!({ "code": "print(1)", "timeout_s": 5_000 }))
+            .await
+            .unwrap();
+        let requests = fake.requests();
+        assert_eq!(requests[0].timeout_ms, DEFAULT_TIMEOUT_S * 1_000);
+        assert_eq!(requests[1].timeout_ms, MAX_TIMEOUT_S * 1_000);
+    }
+
+    /// 进程怎么起：`python3 -I -B -c <bootstrap> <code.py>`；cwd 是工作区。
+    #[tokio::test]
+    async fn python_is_started_isolated_in_the_workspace() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture);
+        exec.call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .unwrap();
+        let request = &fake.requests()[0];
+        assert_eq!(request.command[0], PYTHON);
+        assert_eq!(request.command[1], "-I");
+        assert_eq!(request.command[2], "-B");
+        assert_eq!(request.command[3], "-c");
+        let code_path = request.command.last().unwrap();
+        assert!(code_path.ends_with("/code.py"), "{code_path}");
+        assert!(
+            request.command[4].contains("runpy.run_path"),
+            "引导串不能修改用户代码"
+        );
+        assert_eq!(
+            request.cwd.as_deref(),
+            Some(fixture.root.to_string_lossy().as_ref())
+        );
+    }
+
+    // ------------------------------------------------------------ SDK
+
+    fn registry_with(names: &[&str]) -> ToolRegistry {
+        let registry = ToolRegistry::new();
+        for name in names {
+            registry.register(Arc::new(NamedTool {
+                name: (*name).to_owned(),
+            }));
+        }
+        registry
+    }
+
+    #[derive(Debug)]
+    struct NamedTool {
+        name: String,
+    }
+
+    #[async_trait]
+    impl Tool for NamedTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.clone(),
+                description: "测试工具".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"],
+                }),
+            }
+        }
+
+        async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text(json!({ "echo": args }).to_string()))
+        }
+    }
+
+    /// 5 / 7（契约验收）：SDK 里有允许的工具；被过滤的工具不出现；执行完落盘。
+    #[tokio::test]
+    async fn sdk_is_written_with_the_allowed_tool_surface() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let registry = registry_with(&["read_file", "search_filings", TOOL_NAME]);
+        let exec = tool(fake, &fixture).with_surface(registry.surface());
+        exec.call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .unwrap();
+
+        let sdk_path = fixture.root.join(SDK_DIR).join("roostbot_tools.py");
+        let sdk = std::fs::read_to_string(&sdk_path).unwrap();
+        assert!(sdk.contains("def search_filings("), "允许的工具要导出");
+        assert!(
+            sdk.contains("_call_control_plane(\"search_filings\""),
+            "{sdk}"
+        );
+        assert!(
+            sdk.contains("def read_file("),
+            "surface 里的 file 工具走控制面"
+        );
+        assert!(
+            sdk.contains("_call_control_plane(\"read_file\""),
+            "file 工具在 surface 里时应走控制面 RPC"
+        );
+        assert!(!sdk.contains("def execute_code("), "execute_code 不能递归");
+        assert!(sdk.contains("__all__"), "要显式列出导出");
+        assert!(
+            fixture.root.join(SDK_DIR).join("sitecustomize.py").exists(),
+            "sitecustomize 必须落盘"
+        );
+    }
+
+    /// 6：SDK 里不含被 deny 的工具（deny 已经在 surface 之前生效）。
+    #[tokio::test]
+    async fn sdk_does_not_contain_tools_outside_the_surface() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let registry = registry_with(&["read_file"]);
+        let surface = registry.surface();
+        let sdk = {
+            let exec = tool(fake, &fixture).with_surface(surface);
+            exec.call(&ctx(), json!({ "code": "print(1)" }))
+                .await
+                .unwrap();
+            std::fs::read_to_string(fixture.root.join(SDK_DIR).join("roostbot_tools.py")).unwrap()
+        };
+        assert!(!sdk.contains("search_filings"), "surface 外的工具不能出现");
+        assert!(sdk.contains("write_file"), "缺省文件原语仍然可用");
+    }
+
+    /// MCP 只留接口 + TODO，不假装支持。
+    #[test]
+    fn mcp_tools_are_pending_not_exported() {
+        let registry = registry_with(&["mcp__market__get_stock_data"]);
+        let sdk = render_sdk(&registry.surface(), &CapabilitySet::read_only());
+        assert!(sdk.contains("MCP_PENDING"), "{sdk}");
+        assert!(sdk.contains("mcp__market__get_stock_data"));
+        assert!(
+            !sdk.contains("def mcp__market__get_stock_data("),
+            "不能导出假实现"
+        );
+        assert!(sdk.contains("def _call_mcp_tool("), "留桩接口");
+        assert!(sdk.contains("NotImplementedError"));
+    }
+
+    /// 生成的 SDK 在语法上是合法 Python（本机 python 可用时）。
+    #[tokio::test]
+    async fn generated_sdk_is_valid_python() {
+        if skip_without_python("generated_sdk_is_valid_python") {
+            return;
+        }
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let registry = registry_with(&["search_filings", "plan"]);
+        let exec = tool(fake, &fixture).with_surface(registry.surface());
+        exec.call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .unwrap();
+        let sdk = fixture.root.join(SDK_DIR).join("roostbot_tools.py");
+        let output = tokio::process::Command::new(PYTHON)
+            .arg("-I")
+            .arg("-c")
+            .arg(format!(
+                "import sys; sys.path.insert(0, {:?}); import roostbot_tools; print(len(roostbot_tools.__all__))",
+                fixture.root.join(SDK_DIR).to_string_lossy()
+            ))
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "SDK 语法/导入失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(sdk.exists());
+    }
+
+    /// 脚本里 `from roostbot_tools import read_file` 真的可用（真实 python）。
+    #[tokio::test]
+    async fn sdk_local_file_tools_are_importable_and_usable() {
+        if skip_without_python("sdk_local_file_tools_are_importable_and_usable") {
+            return;
+        }
+        let fixture = fixture();
+        std::fs::write(fixture.root.join("input.txt"), "hello\nworld\n").unwrap();
+        let code = r#"
+from roostbot_tools import list_dir, read_file, write_file
+
+print(read_file("input.txt").strip())
+print([entry["path"] for entry in list_dir(".") if entry["kind"] == "file"])
+"#;
+        let exec = tool(Arc::new(HostExec), &fixture);
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": code }))
+                .await
+                .expect("应执行成功"),
+        );
+        assert_eq!(body["exit_code"], 0);
+        assert!(body["stdout"].as_str().unwrap().contains("hello"), "{body}");
+        // 没声明写能力：write_file 必须被守卫拦下（脚本里抛 PermissionError）。
+        let write_code = r#"
+from roostbot_tools import write_file
+write_file("out.txt", "x")
+"#;
+        let err = exec
+            .call(&ctx(), json!({ "code": write_code }))
+            .await
+            .expect_err("未声明写能力必须拦下");
+        assert!(err.to_string().contains("capability_denied"), "{err}");
+    }
+
+    // ------------------------------------------------------------ RPC
+
+    /// 控制面 RPC：脚本能调 surface 里的工具（派发到 `Tool::call`）。
+    #[tokio::test]
+    async fn rpc_bridge_dispatches_control_plane_tools() {
+        let registry = registry_with(&["read_file", "search_filings"]);
+        let bridge = start_rpc_bridge(registry.surface(), ctx(), None)
+            .await
+            .unwrap();
+        let response = rpc_roundtrip(
+            bridge.addr(),
+            &json!({
+                "token": bridge.token(),
+                "tool": "search_filings",
+                "args": { "query": "AAPL" },
+            }),
+        )
+        .await;
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["echo"]["query"], "AAPL");
+    }
+
+    /// RPC：token 不对 / 调 `execute_code` 自己 → 明确的错误码。
+    #[tokio::test]
+    async fn rpc_bridge_rejects_bad_tokens_and_recursion() {
+        let registry = registry_with(&[TOOL_NAME, "read_file"]);
+        let bridge = start_rpc_bridge(registry.surface(), ctx(), None)
+            .await
+            .unwrap();
+
+        let bad = rpc_roundtrip(
+            bridge.addr(),
+            &json!({ "token": "nope", "tool": "read_file", "args": {} }),
+        )
+        .await;
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["code"], "unauthorized");
+
+        let recursive = rpc_roundtrip(
+            bridge.addr(),
+            &json!({ "token": bridge.token(), "tool": TOOL_NAME, "args": {} }),
+        )
+        .await;
+        assert_eq!(recursive["error"]["code"], "recursive_execute_code");
+    }
+
+    /// 契约 §4.3：控制面返回 > 256 KiB → 落文件，只回 `{truncated, path, bytes}`。
+    #[tokio::test]
+    async fn oversized_rpc_results_are_spilled_to_a_file() {
+        #[derive(Debug)]
+        struct BigTool;
+
+        #[async_trait]
+        impl Tool for BigTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::from_schema::<serde_json::Value>(
+                    "big_result",
+                    "返回一个超大结果（测试 256 KiB 上限）",
+                )
+            }
+
+            async fn call(&self, _ctx: &ToolCtx, _args: Value) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::text(
+                    json!({ "blob": "x".repeat(300 * 1024) }).to_string(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path().join(RPC_RESULTS_DIR);
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(BigTool));
+        let bridge = start_rpc_bridge(registry.surface(), ctx(), Some(results.clone()))
+            .await
+            .unwrap();
+        let response = rpc_roundtrip(
+            bridge.addr(),
+            &json!({ "token": bridge.token(), "tool": "big_result", "args": {} }),
+        )
+        .await;
+        assert_eq!(response["ok"], true, "{response}");
+        let result = &response["result"];
+        assert_eq!(result["truncated"], true, "{result}");
+        assert!(
+            result["bytes"].as_u64().unwrap() as usize > RPC_RESULT_LIMIT,
+            "{result}"
+        );
+        let path = result["path"].as_str().expect("要回工作区相对路径");
+        assert!(path.starts_with(RPC_RESULTS_DIR), "{path}");
+
+        // 文件真的落盘，且是全量结果（回给脚本的只有路径）。
+        let file = results.join(path.rsplit('/').next().unwrap());
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(raw.len() > RPC_RESULT_LIMIT, "落盘的是全量结果");
+        assert!(raw.contains("blob"));
+    }
+
+    async fn rpc_roundtrip(addr: std::net::SocketAddr, request: &Value) -> Value {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut payload = serde_json::to_vec(request).unwrap();
+        payload.push(b'\n');
+        write_half.write_all(&payload).await.unwrap();
+        write_half.shutdown().await.unwrap();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    // ------------------------------------------------------------ 杂项
+
+    #[test]
+    fn identifiers_and_tails() {
+        assert_eq!(python_ident("get_stock_data"), "get_stock_data");
+        assert_eq!(python_ident("plugin__a__b"), "plugin__a__b");
+        assert_eq!(python_ident("1weird-name"), "_1weird_name");
+        assert_eq!(tail_output("abc", 10), "abc");
+        assert!(tail_output(&"a".repeat(100), 10).contains("已截断 90 字节"));
+    }
+
+    #[test]
+    fn capability_parse_accepts_the_documented_shapes() {
+        assert_eq!(Capability::parse("fs:read"), Some(Capability::FsRead));
+        assert_eq!(
+            Capability::parse("fs:write:workspace"),
+            Some(Capability::FsWriteWorkspace)
+        );
+        assert_eq!(
+            Capability::parse("net:market-data"),
+            Some(Capability::Net("market-data".to_owned()))
+        );
+        assert_eq!(Capability::parse("net:"), None);
+        assert_eq!(Capability::parse("gpu:1"), None);
+        assert!(CapabilitySet::parse(&[]).unwrap().to_csv() == "fs:read");
+    }
+
+    #[test]
+    fn error_codes_match_the_contract() {
+        let too_large = CodeExecError::CodeTooLarge { bytes: 1, limit: 2 };
+        assert_eq!(too_large.code(), "code_too_large");
+        assert_eq!(too_large.status(), 400);
+        assert_eq!(
+            CodeExecError::CapabilityDenied("x".to_owned()).code(),
+            "capability_denied"
+        );
+        assert_eq!(CodeExecError::Sandbox("x".to_owned()).status(), 503);
+    }
+
+    #[test]
+    fn sitecustomize_guards_writes_and_network() {
+        let source = sitecustomize_source();
+        assert!(source.contains("fs:write:workspace"));
+        assert!(source.contains("addaudithook"));
+        assert!(source.contains("socket.connect"));
+        assert!(
+            source.contains("_HAS_NET"),
+            "声明了 net:<name> 就要放行出网（否则能力形同虚设）"
+        );
+        assert!(source.contains("ROOSTBOT_SDK_PATH"));
+    }
+}

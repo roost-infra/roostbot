@@ -32,6 +32,7 @@ pub use repo::plugins::{
     ContentDeskRepo, ContentDeskRow, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo,
     PluginRow, PluginUpdateRow,
 };
+pub use repo::ptc_runs::{NewPtcRunRow, PtcRunOutcomeRow, PtcRunRepo, PtcRunRow};
 pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
 pub use repo::runs::{Run, RunRepo, RunStatusDb};
 pub use repo::share_links::{NewShareLinkRow, ShareLinkRepo, ShareLinkRow, ShareLinkUpdateRow};

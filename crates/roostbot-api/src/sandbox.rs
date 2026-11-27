@@ -13,7 +13,7 @@
 //! 6 条 HTTP 返回 503 `sandbox_not_configured`、`run_command` 不注册。
 //! 不给一个"必然失败"的工具，比让模型反复撞墙好。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use roostbot_core::{ThreadId, WorkspaceId};
@@ -137,11 +137,17 @@ pub async fn exec_for_workspace(
     Ok((server, cwd))
 }
 
-/// 回合里用的执行器（`run_command` 的 `server`）。
+/// 回合里用的执行器（`run_command` / `execute_code` 的 `server`）。
 #[derive(Debug, Clone)]
 pub struct TurnExec {
     pub server: Arc<dyn ExecServer>,
+    /// 沙箱里工作区的路径（local = 宿主路径，容器 = 挂载点）。
     pub cwd: String,
+    /// 控制面看得见的工作区根目录。
+    ///
+    /// PTC 在它下面写 `.roostbot/{runs,sdk}`、并在运行前后对比 mtime 得出产物清单；
+    /// 容器 / 远端 provider 靠挂载或同步让这个目录与沙箱里的 `cwd` 对应。
+    pub workspace_root: PathBuf,
 }
 
 /// 为一条线程解析执行器；`None` = 不注册 `run_command`。
@@ -173,11 +179,16 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
         return Some(TurnExec {
             server,
             cwd: host_root.to_string_lossy().into_owned(),
+            workspace_root: host_root,
         });
     }
 
     match exec_for_workspace(state, workspace_id).await {
-        Ok((server, cwd)) => Some(TurnExec { server, cwd }),
+        Ok((server, cwd)) => Some(TurnExec {
+            server,
+            cwd,
+            workspace_root: host_root,
+        }),
         Err(err) => {
             tracing::warn!(
                 %workspace_id,
@@ -392,7 +403,7 @@ mod tests {
         (state, thread_id, workspace_id)
     }
 
-    /// 14：没配置执行面 → `turn_exec` 返回 None → 引擎里**没有** `run_command`。
+    /// 14：没配置执行面 → `turn_exec` 返回 None → 引擎里**没有** `run_command` / `execute_code`。
     ///
     /// 注册逻辑只有一处（`spawn_run`：`if let Some(exec) = turn_exec(..)`），
     /// 所以这里的 None 就等于"agent 看不到这个工具"。
@@ -419,6 +430,11 @@ mod tests {
             exec.cwd,
             state.workspace_root(workspace_id).to_string_lossy(),
             "local/注入路径用宿主工作区目录"
+        );
+        assert_eq!(
+            exec.workspace_root,
+            state.workspace_root(workspace_id),
+            "PTC 的落盘与产物对比用宿主工作区根目录"
         );
     }
 
