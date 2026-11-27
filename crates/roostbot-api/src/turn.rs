@@ -309,6 +309,11 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         return Err(err);
     }
 
+    // 本回合的 vault：只写该工作区**启用 server 实际引用**的密钥；引用为空不写。
+    // 发布失败只 WARN——vault 不可用不该让回合失败（受影响的只是 MCP 凭据）。
+    let vault_file =
+        crate::vault::prepare_vault_for_run(state, &user_id, workspace.id, run_id).await;
+
     spawn_run(
         state,
         RunStart {
@@ -321,6 +326,7 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
             context_window: resolved.context_window,
             bot,
+            vault_file,
         },
     );
     Ok(StartedTurn { run_id, turn_id })

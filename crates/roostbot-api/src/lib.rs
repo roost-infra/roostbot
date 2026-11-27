@@ -38,6 +38,7 @@ pub mod state;
 pub mod subagent_spawner;
 pub mod thread_lifecycle;
 pub mod turn;
+pub mod vault;
 pub mod workspace_copy;
 
 pub use admission::Admission;
@@ -47,9 +48,9 @@ pub use catalog::{
 };
 pub use demo_model::EchoModel;
 pub use error::ApiError;
-pub use mcp_surface::{BuiltinMcpCatalog, BuiltinMcpServer, McpOAuthConfig};
+pub use mcp_surface::{BuiltinMcpCatalog, BuiltinMcpServer, McpOAuthConfig, VaultBlueprint};
 pub use router::router;
-pub use secrets::{SecretBox, SecretError, V1SecretBox};
+pub use secrets::{SecretBox, SecretError, V1SecretBox, V2SecretBox, VAULT_KEY_ENV};
 pub use skills_fs::SkillFs;
 pub use skills_prompt::SkillPrompt;
 pub use skills_sync::{SkillSyncReport, is_agent_installed, sync_workspace_skills};

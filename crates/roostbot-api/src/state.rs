@@ -35,7 +35,7 @@ use crate::catalog::{
 };
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
-use crate::secrets::{SecretBox, V1SecretBox};
+use crate::secrets::{SecretBox, V2SecretBox, VAULT_KEY_ENV};
 
 /// 默认沙箱 provider：按环境配置构造注册表；配置坏掉时退回 docker。
 ///
@@ -181,7 +181,8 @@ pub struct AppState {
     /// 全部持久化存储。新模块只往 [`Stores`] 加字段。
     pub stores: Stores,
     /// 密钥封装器（用户 BYOK key 与 MCP vault 共用）。
-    /// v1 是 base64 占位（**不是加密**），接 KMS 时只换这一处实现。
+    /// 默认是 [`V2SecretBox`]（AES-256-GCM）；生产入口显式注入同一实现，
+    /// 非 dev 环境缺 `ROOSTBOT_VAULT_KEY` 时**启动失败**。接 KMS 时只换这一处。
     pub secrets: Arc<dyn SecretBox>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
@@ -571,6 +572,16 @@ impl AppStateBuilder {
             })
         });
 
+        // 默认封装器：非 dev 环境缺 `ROOSTBOT_VAULT_KEY` 时 fail closed，
+        // 绝不悄悄退回 base64 占位实现（生产入口还会先给出可读的启动错误）。
+        let env = self.settings.env;
+        let secrets: Arc<dyn SecretBox> =
+            self.secrets.unwrap_or_else(|| {
+                Arc::new(V2SecretBox::from_env(env).unwrap_or_else(|err| {
+                    panic!("初始化 vault 加密失败（{VAULT_KEY_ENV}）: {err}")
+                }))
+            });
+
         AppState {
             settings: Arc::new(self.settings),
             db: self.db,
@@ -581,7 +592,7 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
-            secrets: self.secrets.unwrap_or_else(|| Arc::new(V1SecretBox)),
+            secrets,
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             builtin_mcp: self
                 .builtin_mcp

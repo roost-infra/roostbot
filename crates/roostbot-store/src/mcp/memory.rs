@@ -15,10 +15,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
+use roostbot_core::hash::sha256_hex;
 
 use super::{
-    MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
-    McpVaultSecret, now_rfc3339, revokes_approval_rules,
+    MAX_SECRETS_PER_USER, MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore,
+    McpStoreError, McpTool, McpVaultSecret, UserVaultSecret, VaultSnapshot, now_rfc3339,
+    revokes_approval_rules,
 };
 
 #[derive(Debug, Default)]
@@ -30,6 +32,8 @@ pub struct MemoryMcpStore {
 struct Inner {
     servers: HashMap<(WorkspaceId, String), McpServer>,
     secrets: HashMap<(WorkspaceId, String), StoredSecret>,
+    /// 用户级 vault（0030 起的真相）。键是 `(user_id, name)`。
+    user_secrets: HashMap<(String, String), StoredUserSecret>,
 }
 
 /// 库里的一行密钥。**不在任何对外视图里**；`Debug` 手写脱敏，密文不进日志。
@@ -61,6 +65,67 @@ impl StoredSecret {
             created_at: self.created_at.clone(),
         }
     }
+}
+
+/// 用户级 vault 的一行。`Debug` 手写脱敏，密文不进日志。
+struct StoredUserSecret {
+    ciphertext: Vec<u8>,
+    fingerprint: String,
+    description: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl fmt::Debug for StoredUserSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredUserSecret")
+            .field(
+                "ciphertext",
+                &format_args!("<redacted {} bytes>", self.ciphertext.len()),
+            )
+            .field("fingerprint", &self.fingerprint)
+            .field("description", &self.description)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl StoredUserSecret {
+    fn view(&self, name: &str) -> UserVaultSecret {
+        UserVaultSecret {
+            name: name.to_owned(),
+            fingerprint: self.fingerprint.clone(),
+            description: self.description.clone(),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+        }
+    }
+}
+
+/// 内存实现的密文聚合指纹：与 Postgres 的 `md5(string_agg(...))` 同构，
+/// 只是把 md5 换成 sha256（本 crate 不引 md5）。它只用于**同一实现内**的
+/// 前后比较（收敛循环），不跨实现、也不对外暴露。
+fn user_fingerprint(inner: &Inner, user_id: &str) -> String {
+    let mut names: Vec<&String> = inner
+        .user_secrets
+        .keys()
+        .filter(|(candidate, _)| candidate == user_id)
+        .map(|(_, name)| name)
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    names.sort();
+    let canonical = names
+        .iter()
+        .map(|name| {
+            let record = &inner.user_secrets[&(user_id.to_owned(), (*name).clone())];
+            format!("{name}:{}", sha256_hex(&record.ciphertext))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    sha256_hex(canonical.as_bytes())
 }
 
 impl MemoryMcpStore {
@@ -410,6 +475,110 @@ impl McpStore for MemoryMcpStore {
         let inner = self.lock();
         Ok(inner.secrets.contains_key(&(workspace_id, name.to_owned())))
     }
+
+    async fn create_user_secret(
+        &self,
+        user_id: &str,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+        description: &str,
+    ) -> Result<UserVaultSecret, McpStoreError> {
+        let mut inner = self.lock();
+        let key = (user_id.to_owned(), name.to_owned());
+        if inner.user_secrets.contains_key(&key) {
+            return Err(McpStoreError::SecretExists(name.to_owned()));
+        }
+        let count = inner
+            .user_secrets
+            .keys()
+            .filter(|(candidate, _)| candidate == user_id)
+            .count();
+        if count >= MAX_SECRETS_PER_USER {
+            return Err(McpStoreError::TooManySecrets {
+                limit: MAX_SECRETS_PER_USER,
+            });
+        }
+        let now = now_rfc3339();
+        let record = StoredUserSecret {
+            ciphertext,
+            fingerprint,
+            description: description.to_owned(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let view = record.view(name);
+        inner.user_secrets.insert(key, record);
+        Ok(view)
+    }
+
+    async fn update_user_secret(
+        &self,
+        user_id: &str,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+    ) -> Result<UserVaultSecret, McpStoreError> {
+        let mut inner = self.lock();
+        let record = inner
+            .user_secrets
+            .get_mut(&(user_id.to_owned(), name.to_owned()))
+            .ok_or_else(|| McpStoreError::SecretNotFound(name.to_owned()))?;
+        record.ciphertext = ciphertext;
+        record.fingerprint = fingerprint;
+        record.updated_at = now_rfc3339();
+        Ok(record.view(name))
+    }
+
+    async fn list_user_secrets(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<UserVaultSecret>, McpStoreError> {
+        let inner = self.lock();
+        let mut secrets: Vec<UserVaultSecret> = inner
+            .user_secrets
+            .iter()
+            .filter(|((candidate, _), _)| candidate == user_id)
+            .map(|((_, name), record)| record.view(name))
+            .collect();
+        secrets.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(secrets)
+    }
+
+    async fn delete_user_secret(&self, user_id: &str, name: &str) -> Result<(), McpStoreError> {
+        let mut inner = self.lock();
+        inner
+            .user_secrets
+            .remove(&(user_id.to_owned(), name.to_owned()))
+            .map(|_| ())
+            .ok_or_else(|| McpStoreError::SecretNotFound(name.to_owned()))
+    }
+
+    async fn user_secret_exists(&self, user_id: &str, name: &str) -> Result<bool, McpStoreError> {
+        let inner = self.lock();
+        Ok(inner
+            .user_secrets
+            .contains_key(&(user_id.to_owned(), name.to_owned())))
+    }
+
+    async fn user_vault_snapshot(&self, user_id: &str) -> Result<VaultSnapshot, McpStoreError> {
+        let inner = self.lock();
+        let ciphertexts = inner
+            .user_secrets
+            .iter()
+            .filter(|((candidate, _), _)| candidate == user_id)
+            .map(|((_, name), record)| (name.clone(), record.ciphertext.clone()))
+            .collect();
+        Ok(VaultSnapshot {
+            ciphertexts,
+            fingerprint: user_fingerprint(&inner, user_id),
+        })
+    }
+
+    async fn user_vault_fingerprint(&self, user_id: &str) -> Result<String, McpStoreError> {
+        let inner = self.lock();
+        Ok(user_fingerprint(&inner, user_id))
+    }
 }
 
 #[cfg(test)]
@@ -499,6 +668,164 @@ mod tests {
             .unwrap();
         assert!(server.tools.is_empty());
         assert!(server.tools_synced_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn user_vault_uniqueness_limit_and_scope() {
+        let store = MemoryMcpStore::new();
+        let user = "user-a";
+        for index in 0..MAX_SECRETS_PER_USER {
+            store
+                .create_user_secret(
+                    user,
+                    &format!("SECRET_{index}"),
+                    b"v1:ciphertext".to_vec(),
+                    format!("sha256:{index}"),
+                    "",
+                )
+                .await
+                .unwrap();
+        }
+        // 第 51 条 → 上限错误。
+        let err = store
+            .create_user_secret(
+                user,
+                "OVERFLOW",
+                b"v1:x".to_vec(),
+                "sha256:x".to_owned(),
+                "",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpStoreError::TooManySecrets { limit: 50 }));
+
+        // 同名 → SecretExists（唯一性是存储层权威）。
+        let other = MemoryMcpStore::new();
+        other
+            .create_user_secret(
+                user,
+                "GH_TOKEN",
+                b"v1:a".to_vec(),
+                "sha256:a".to_owned(),
+                "",
+            )
+            .await
+            .unwrap();
+        let err = other
+            .create_user_secret(
+                user,
+                "GH_TOKEN",
+                b"v1:b".to_vec(),
+                "sha256:b".to_owned(),
+                "",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpStoreError::SecretExists(name) if name == "GH_TOKEN"));
+
+        // 另一个用户同名可以存在（作用域是用户，不是全局）。
+        other
+            .create_user_secret(
+                "user-b",
+                "GH_TOKEN",
+                b"v1:c".to_vec(),
+                "sha256:c".to_owned(),
+                "",
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.list_user_secrets(user).await.unwrap().len(), 1);
+        assert_eq!(other.list_user_secrets("user-b").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn user_vault_fingerprint_tracks_ciphertext_not_description() {
+        let store = MemoryMcpStore::new();
+        assert_eq!(
+            store.user_vault_fingerprint("user-a").await.unwrap(),
+            "",
+            "空库指纹为空串（与 SQL 的 coalesce 对齐）"
+        );
+
+        // 同样的密文、不同的描述 → 指纹相同（描述不在聚合里）。
+        let first = MemoryMcpStore::new();
+        first
+            .create_user_secret(
+                "user-a",
+                "A",
+                b"v1:same".to_vec(),
+                "sha256:a".to_owned(),
+                "描述一",
+            )
+            .await
+            .unwrap();
+        let second = MemoryMcpStore::new();
+        second
+            .create_user_secret(
+                "user-a",
+                "A",
+                b"v1:same".to_vec(),
+                "sha256:a".to_owned(),
+                "描述二",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first.user_vault_fingerprint("user-a").await.unwrap(),
+            second.user_vault_fingerprint("user-a").await.unwrap(),
+            "描述变更不该推进指纹"
+        );
+
+        // 密文变化 → 指纹变化。
+        let before = first.user_vault_fingerprint("user-a").await.unwrap();
+        first
+            .update_user_secret(
+                "user-a",
+                "A",
+                b"v1:changed".to_vec(),
+                "sha256:new".to_owned(),
+            )
+            .await
+            .unwrap();
+        let after = first.user_vault_fingerprint("user-a").await.unwrap();
+        assert_ne!(before, after);
+        let snapshot = first.user_vault_snapshot("user-a").await.unwrap();
+        assert_eq!(snapshot.ciphertexts["A"], b"v1:changed");
+        assert_eq!(snapshot.fingerprint, after);
+        // Debug 不泄漏密文。
+        let debug = format!("{snapshot:?}");
+        assert!(!debug.contains("v1:changed"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn user_vault_reads_v0_and_next_write_is_v1() {
+        let store = MemoryMcpStore::new();
+        // 迁移期的旧行：v0 前缀（这里不经过真实加密，只验证存储原样保留）。
+        store
+            .create_user_secret(
+                "user-a",
+                "LEGACY",
+                b"v0:bGVnYWN5LXZhbHVl".to_vec(),
+                "sha256:legacy".to_owned(),
+                "",
+            )
+            .await
+            .unwrap();
+        let snapshot = store.user_vault_snapshot("user-a").await.unwrap();
+        assert!(snapshot.ciphertexts["LEGACY"].starts_with(b"v0:"));
+
+        // 写路径（路由 / 服务）下一次写入用 V2 的 seal，落库就是 v1。
+        store
+            .update_user_secret(
+                "user-a",
+                "LEGACY",
+                b"v1:bmV3LW5vbmNl:bmV3LWN0".to_vec(),
+                "sha256:new".to_owned(),
+            )
+            .await
+            .unwrap();
+        let snapshot = store.user_vault_snapshot("user-a").await.unwrap();
+        assert!(snapshot.ciphertexts["LEGACY"].starts_with(b"v1:"));
     }
 
     #[test]

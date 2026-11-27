@@ -98,16 +98,17 @@ async fn seed_workspace(state: &AppState, raw: &str) {
         .expect("内存工作区建种子失败");
 }
 
-/// 直接往工作区 vault 里写一个 secret（明文只在测试里，落库是密文占位）。
-async fn seed_secret(state: &AppState, raw: &str, name: &str) {
+/// 直接往**用户级** vault 里写一个 secret（明文只在测试里，落库是密文占位）。
+async fn seed_secret(state: &AppState, user_id: &str, name: &str) {
     state
         .stores
         .mcp
-        .create_secret(
-            workspace_id(raw),
+        .create_user_secret(
+            user_id,
             name,
             b"ciphertext-placeholder".to_vec(),
             format!("sha256:{name}"),
+            "",
         )
         .await
         .expect("写入测试 secret 失败");
@@ -445,7 +446,7 @@ async fn binding_rejects_unknown_vault_secret() {
 async fn binding_accepts_existing_vault_secret() {
     let state = plain_state();
     seed_workspace(&state, WORKSPACE).await;
-    seed_secret(&state, WORKSPACE, "GH_TOKEN").await;
+    seed_secret(&state, &user_id(), "GH_TOKEN").await;
     let app = roostbot_api::router(state.clone());
     create_user_server(&app, "github", false).await;
 

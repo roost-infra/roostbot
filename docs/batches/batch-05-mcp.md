@@ -1,6 +1,6 @@
 # 批次 05：MCP（工作区级 + 用户级 + 内置目录）
 
-> 状态：**已完成（配置面）** ｜ 契约内路由 34 条：✅ 24 ／ ☐ 1 ／ ⇄ 0 ／ ⊘ 9 ｜
+> 状态：**已完成（配置面）** ｜ 契约内路由 34 条：✅ 25 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 9 ｜
 > 依赖：依赖批次 1（workspaces 外键）；执行依赖容器（ADR 0011）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -41,7 +41,7 @@ MCP server 进程跑在用户沙箱里；配置分**工作区级**与**用户级
 | ✅ | `GET` | `/api/v1/mcp/servers/{name}/tools` | web/src/pages/ChatAgent/utils/api/mcp.ts:664 |
 | ✅ | `POST` | `/api/v1/mcp/servers/import` | web/src/pages/ChatAgent/utils/api/mcp.ts:749 |
 | ✅ | `POST` | `/api/v1/mcp/servers/probe` | web/src/pages/ChatAgent/utils/api/mcp.ts:606 |
-| ☐ | `GET` | `/api/v1/mcp/vault/blueprints` | web/src/pages/ChatAgent/utils/api/userVault.ts:46 |
+| ✅ | `GET` | `/api/v1/mcp/vault/blueprints` | web/src/pages/ChatAgent/utils/api/userVault.ts:46 |
 | ✅ | `GET` | `/api/v1/mcp/vault/secrets` | web/src/pages/ChatAgent/utils/api/userVault.ts:22 |
 | ✅ | `POST` | `/api/v1/mcp/vault/secrets` | web/src/pages/ChatAgent/utils/api/userVault.ts:56 |
 | ✅ | `DELETE` | `/api/v1/mcp/vault/secrets/{name}` | web/src/pages/ChatAgent/utils/api/userVault.ts:76 |

@@ -549,6 +549,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/mcp/vault/blueprints"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/market-data/bars/{instrument}"
   },
   {

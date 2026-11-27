@@ -65,13 +65,14 @@ pub use market::{
     MemoryMarketStore, PgMarketStore, UpstreamFailure, UpstreamState,
 };
 pub use mcp::{
-    BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit,
+    BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, MAX_SECRETS_PER_USER,
     MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer, McpServerDraft, McpServerKey,
     McpSnapshotStore, McpStore, McpStoreError, McpTool, McpTransport, McpVaultSecret,
     MemoryMcpSnapshotStore, MemoryMcpStore, MemoryUserMcpStore, PgMcpSnapshotStore, PgMcpStore,
     PgUserMcpStore, ResolvedTool, SnapshotTool, SnapshotToolDraft, ToolBinding, ToolGroup,
     ToolKind, ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft, UserMcpStore,
-    classify_tool, resolve_tool, revokes_approval_rules, split_tools,
+    UserVaultSecret, VaultSnapshot, classify_tool, resolve_tool, revokes_approval_rules,
+    split_tools,
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
 pub use plugin::{

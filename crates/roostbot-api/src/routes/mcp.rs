@@ -31,7 +31,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::Principal;
-use crate::error::ApiError;
 use crate::error::mcp::McpError;
 use crate::mcp_surface::{MCP_OAUTH_STATE_TTL_SECONDS, valid_server_name};
 use crate::state::AppState;
@@ -472,16 +471,18 @@ fn sandbox_not_ready(workspace_id: Option<&str>) -> McpError {
 }
 
 /// `env_refs` / `header_refs` 引用的 secret 必须已存在（值是值，引用是引用）。
+///
+/// 0030 起 vault 是**用户级**：工作区级 server 的引用也按调用者用户的 vault 校验。
 async fn ensure_secret_refs(
     state: &AppState,
-    workspace_id: WorkspaceId,
+    user_id: &str,
     env_refs: &[String],
     header_refs: &[String],
 ) -> Result<(), McpError> {
     if env_refs.is_empty() && header_refs.is_empty() {
         return Ok(());
     }
-    let secrets = state.stores.mcp.list_secrets(workspace_id).await?;
+    let secrets = state.stores.mcp.list_user_secrets(user_id).await?;
     let existing: HashSet<&str> = secrets.iter().map(|secret| secret.name.as_str()).collect();
     for name in env_refs.iter().chain(header_refs) {
         if !existing.contains(name.as_str()) {
@@ -506,7 +507,7 @@ fn created_response(location: &str, body: impl IntoResponse) -> Response {
 /// `POST /api/v1/workspaces/{workspace_id}/mcp/servers`
 pub async fn create_server(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
     Json(body): Json<ServerBody>,
 ) -> Result<Response, McpError> {
@@ -520,7 +521,13 @@ pub async fn create_server(
     let draft = body
         .into_draft(name.clone())
         .map_err(ConfigError::into_mcp_error)?;
-    ensure_secret_refs(&state, workspace_id, &draft.env_refs, &draft.header_refs).await?;
+    ensure_secret_refs(
+        &state,
+        &principal.user_id,
+        &draft.env_refs,
+        &draft.header_refs,
+    )
+    .await?;
 
     let server = state.stores.mcp.create_server(workspace_id, draft).await?;
     // overlay 触发点：配置变更后让沙箱里的 wrapper/config 跟上来（best-effort，
@@ -559,7 +566,7 @@ pub async fn list_workspace_servers(
 /// `PUT /api/v1/workspaces/{workspace_id}/mcp/servers/{name}`
 pub async fn update_server(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
     Json(body): Json<ServerBody>,
 ) -> Result<Json<ServerView>, McpError> {
@@ -581,7 +588,13 @@ pub async fn update_server(
     let draft = body
         .into_draft(name.clone())
         .map_err(ConfigError::into_mcp_error)?;
-    ensure_secret_refs(&state, workspace_id, &draft.env_refs, &draft.header_refs).await?;
+    ensure_secret_refs(
+        &state,
+        &principal.user_id,
+        &draft.env_refs,
+        &draft.header_refs,
+    )
+    .await?;
 
     // 契约 §6：换了 command/url/参数/密钥就是换了能力，approval_rules 必须撤销。
     // 审批表属于批次 3；先把判定记录在日志里，批次 3 落地后在 store 的 update 里接上删除。
@@ -644,7 +657,7 @@ pub async fn set_server_enabled(
 /// 任何一条非法都返回第一个错误位置且一条都不落库；写入由 store 在一个事务里完成。
 pub async fn import_servers(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
     Json(body): Json<ImportBody>,
 ) -> Result<Response, McpError> {
@@ -678,8 +691,12 @@ pub async fn import_servers(
         }
     }
 
-    // 引用校验一次取全量 secret，避免 N 次查询。
-    let secrets = state.stores.mcp.list_secrets(workspace_id).await?;
+    // 引用校验一次取全量 secret，避免 N 次查询（用户级 vault）。
+    let secrets = state
+        .stores
+        .mcp
+        .list_user_secrets(&principal.user_id)
+        .await?;
     let existing: HashSet<&str> = secrets.iter().map(|secret| secret.name.as_str()).collect();
     for (index, draft) in drafts.iter().enumerate() {
         if let Some(missing) = draft
@@ -848,26 +865,19 @@ fn secret_not_found(name: &str) -> McpError {
     McpError::bad_request(json!({ "code": "secret_not_found", "name": name }))
 }
 
-/// 该用户名下**任一工作区** vault 里的 secret 名（去重）。
+/// 该用户 vault 里的 secret 名（去重）。
 ///
-/// 用户级 server 是跨工作区的，而本仓库的 vault 仍是工作区级（契约 §2）：没有
-/// 用户级 vault。所以"引用存在"只能按"该用户至少有一个工作区存过这个名字"判定。
-/// 继承到另一个工作区时若那边没有同名 secret，运行期会解析失败——这是本批次
-/// 刻意的取舍，写进 `docs/contracts/mcp.md`，不假装有用户级 vault。
+/// 0030 起 vault 是用户级：用户级 server 的引用天然跨工作区，一条查询就够，
+/// 不再需要"扫该用户所有工作区"（那是工作区级 vault 时期的将就）。
 async fn user_secret_names(state: &AppState, user_id: &str) -> Result<HashSet<String>, McpError> {
-    let workspaces = state
+    Ok(state
         .stores
-        .workspace
-        .list(user_id, 100)
-        .await
-        .map_err(ApiError::from)?;
-    let mut names = HashSet::new();
-    for workspace in workspaces {
-        for secret in state.stores.mcp.list_secrets(workspace.id).await? {
-            names.insert(secret.name);
-        }
-    }
-    Ok(names)
+        .mcp
+        .list_user_secrets(user_id)
+        .await?
+        .into_iter()
+        .map(|secret| secret.name)
+        .collect())
 }
 
 async fn ensure_user_secret_refs(

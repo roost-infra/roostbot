@@ -340,6 +340,41 @@ class VaultTests(WorkspaceCase):
 
 
 # ---------------------------------------------------------------------------
+# 明确不做：沙箱里没有通用 `vault` 模块（只有 ${vault:NAME} 引用）
+# ---------------------------------------------------------------------------
+
+
+class NoGenericVaultModuleTests(WorkspaceCase):
+    def test_import_vault_fails_in_the_sandbox_layout(self) -> None:
+        """我们**不**给 `from vault import get`：一段被注入的代码不能把用户
+        全部密钥读进上下文。沙箱里只允许 `${vault:NAME}` 引用受限文件。
+
+        用与其它用例相同的工作区布局（`.agents/tools` + `.roostbot`）跑一个
+        隔离子进程，确认 `import vault` 是 ModuleNotFoundError。
+        """
+        # 把客户端放进包布局里，模拟 T3 overlay 写进沙箱后的 sys.path。
+        shutil.copy(ASSET_DIR / "mcp_client.py", os.path.join(self.tools, "mcp_client.py"))
+        self.assertFalse(os.path.exists(os.path.join(self.tools, "vault.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.agents, "vault.py")))
+
+        code = (
+            "import sys, os;"
+            "sys.path[:] = [p for p in sys.path if p not in ('', os.getcwd())];"
+            "import vault"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            cwd=self.ws,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ModuleNotFoundError", proc.stderr)
+        self.assertIn("vault", proc.stderr)
+
+
+# ---------------------------------------------------------------------------
 # http transport：headers / session / JSON + SSE 两种回复
 # ---------------------------------------------------------------------------
 

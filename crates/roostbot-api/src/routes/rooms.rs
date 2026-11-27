@@ -767,6 +767,8 @@ pub async fn post_message(
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围
                 // 与私聊线程走同一套装配。
                 bot: responder,
+                // vault 发布只在 turn.rs 的线程回合路径接线；房间这一轮不写。
+                vault_file: None,
             },
         ),
         (None, _) => {

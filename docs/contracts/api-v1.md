@@ -264,9 +264,11 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 | GET | `/v1/users/me/trading-permission` | — | `{level, updated_at}` | 默认 `level: "none"` |
 | PUT | `/v1/users/me/trading-permission` | `{level}`（`none\|read\|trade`） | `{level, updated_at}` | 独立于偏好：agent 可写偏好，不能改这条 |
 
-**密钥存储**：`user_api_keys` 只存 `ciphertext` 与 `fingerprint`。v1 的
-`ciphertext` 是 base64 + `v0:` 前缀的**占位实现，不是加密**（接 KMS 前不得用于生产）；
-`fingerprint` 是 SHA-256 前 8 字节 hex。详见 `crates/roostbot-api/src/secrets.rs`。
+**密钥存储**：`user_api_keys` 只存 `ciphertext` 与 `fingerprint`。
+`ciphertext` 是 `V2SecretBox` 的 AES-256-GCM 输出（`v1:<nonce>:<ct>`；旧 `v0:`
+行读时兼容、下一次写入升级）；密钥来自 `ROOSTBOT_VAULT_KEY`（32 字节 base64，
+非 dev 环境缺失即启动失败，dev 缺失回退固定 dev 密钥 + WARN）。`fingerprint`
+是 SHA-256 前 8 字节 hex。详见 `crates/roostbot-api/src/secrets.rs`。
 
 逐条映射与施工状态见 `contract/v1-scope.md`。
 

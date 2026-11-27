@@ -187,6 +187,8 @@ pub(crate) struct RunStart {
     pub context_window: u32,
     /// 这一轮的身份（批次 6b）；`None` = 没有 bot 层（legacy 行为）。
     pub bot: Option<Bot>,
+    /// 本回合发布过的 vault 文件；run 结束时删除（`None` = 没有发布）。
+    pub vault_file: Option<std::path::PathBuf>,
 }
 
 /// 回合结束日志。
@@ -221,6 +223,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         model,
         context_window,
         bot,
+        vault_file,
     } = start;
     // AppState 是句柄（内部全是 Arc）：克隆一份给后台任务，避免整段 spawn 借用 &AppState。
     let state = state.clone();
@@ -426,6 +429,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             let mut ctx = TurnCtx::new(scope, messages, &sink).with_memory_scopes(memory_scopes);
             engine.run(&mut ctx).await
         };
+        // 明文 vault 文件只在 run 期间存在：引擎一结束就删（成功 / 失败 / 取消都一样）。
+        if let Some(path) = vault_file.as_deref() {
+            crate::vault::remove_vault_file(path);
+        }
         // 终态落库要带用量：PG 写进 `runs.usage`，`GET /v1/runs/{id}` 原样透出
         // （含缓存读/写）。失败路径没有可信用量，传 `None`。
         let usage = result.as_ref().ok().map(|outcome| *outcome.usage());
@@ -743,6 +750,7 @@ mod tests {
                 model,
                 context_window: 128_000,
                 bot: None,
+                vault_file: None,
             },
         );
     }

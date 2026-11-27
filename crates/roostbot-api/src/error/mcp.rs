@@ -22,6 +22,9 @@ pub enum McpError {
     TooManyServers {
         limit: usize,
     },
+    TooManySecrets {
+        limit: usize,
+    },
     /// 存储不可用（503 `mcp_store_unavailable`）。
     Unavailable(String),
     /// 参数/配置校验失败（400 + 对象 detail，码由调用方给出）。
@@ -49,9 +52,10 @@ impl McpError {
             Self::ServerNotFound(_) | Self::SecretNotFound(_) | Self::BuiltinNotFound(_) => {
                 StatusCode::NOT_FOUND
             }
-            Self::ServerExists(_) | Self::SecretExists(_) | Self::TooManyServers { .. } => {
-                StatusCode::CONFLICT
-            }
+            Self::ServerExists(_)
+            | Self::SecretExists(_)
+            | Self::TooManyServers { .. }
+            | Self::TooManySecrets { .. } => StatusCode::CONFLICT,
             Self::Unavailable(_) | Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Api(err) => err.status(),
@@ -69,6 +73,9 @@ impl McpError {
             Self::BuiltinNotFound(name) => json!({ "code": "builtin_not_found", "name": name }),
             Self::TooManyServers { limit } => {
                 json!({ "code": "too_many_servers", "limit": limit })
+            }
+            Self::TooManySecrets { limit } => {
+                json!({ "code": "too_many_secrets", "limit": limit })
             }
             Self::Unavailable(_) => json!({ "code": "mcp_store_unavailable" }),
             Self::BadRequest(detail) | Self::ServiceUnavailable(detail) => detail.clone(),
@@ -103,6 +110,7 @@ impl From<roostbot_store::McpStoreError> for McpError {
             McpStoreError::SecretNotFound(name) => Self::SecretNotFound(name),
             McpStoreError::SecretExists(name) => Self::SecretExists(name),
             McpStoreError::TooManyServers { limit } => Self::TooManyServers { limit },
+            McpStoreError::TooManySecrets { limit } => Self::TooManySecrets { limit },
             McpStoreError::Unavailable(message) => Self::Unavailable(message),
         }
     }
@@ -136,6 +144,9 @@ impl From<McpError> for ApiError {
             }
             McpError::TooManyServers { limit } => {
                 Self::conflict_with(json!({ "code": "too_many_servers", "limit": limit }))
+            }
+            McpError::TooManySecrets { limit } => {
+                Self::conflict_with(json!({ "code": "too_many_secrets", "limit": limit }))
             }
             McpError::Unavailable(message) => {
                 tracing::error!(error = %message, "MCP 存储不可用");
