@@ -140,6 +140,14 @@ const MAX_NOTE_CHARS: usize = 500;
 const EVENTS_DEFAULT_LIMIT: usize = 50;
 const EVENTS_MAX_LIMIT: usize = 200;
 
+/// 逻辑 id：前端在没有选中具体自选时发 `default`（`watchlistItems.ts` 的
+/// `listWatchlistItems`）。它**不是 UUID**：按用户的默认自选解析（列表第一条，
+/// 即 `position`、`created_at` 最小的那条，与前端 `listWatchlists()[0]` 一致）。
+const DEFAULT_WATCHLIST_ID: &str = "default";
+
+/// 懒创建出来的默认自选的名字。只在用户第一次往 `default` 里加条目时出现。
+const DEFAULT_WATCHLIST_NAME: &str = "Default";
+
 // ---------------------------------------------------------------- 错误映射
 
 /// 存储错误 → 契约里的状态码 + `code`。
@@ -639,7 +647,8 @@ pub struct UpdateWatchlistBody {
 #[derive(Debug, Deserialize)]
 pub struct AddItemBody {
     pub symbol: String,
-    #[serde(default)]
+    /// 前端 `AddWatchlistItemPayload` 用的键是 `notes`；`note` 是既有契约名。
+    #[serde(default, alias = "notes")]
     pub note: Option<String>,
     #[serde(default)]
     pub position: Option<i32>,
@@ -651,7 +660,8 @@ pub struct UpdateItemBody {
     ///
     /// 必须走 [`double_option`]：`Option<Option<String>>` 的默认反序列化把
     /// `null` 与"字段缺失"都折成 `None`，那样**清空 note 就永远做不到**。
-    #[serde(default, deserialize_with = "double_option")]
+    /// `notes` 是前端 `UpdateWatchlistItemPayload` 的键。
+    #[serde(default, alias = "notes", deserialize_with = "double_option")]
     pub note: Option<Option<String>>,
     #[serde(default)]
     pub position: Option<i32>,
@@ -681,6 +691,9 @@ fn watchlist_json(watchlist: &WatchlistRecord) -> Value {
 
 fn item_json(item: &WatchlistItemRecord) -> Value {
     json!({
+        // 前端 `useWatchlistData` 按 `watchlist_item_id` 认行（删除也用它），
+        // `id` 保留给既有契约消费方。两者是同一个值。
+        "watchlist_item_id": item.id,
         "id": item.id,
         "watchlist_id": item.watchlist_id,
         "symbol": item.symbol,
@@ -715,6 +728,44 @@ fn normalize_note(raw: Option<String>) -> Result<Option<String>, ApiError> {
             Ok(Some(note))
         }
     }
+}
+
+/// 把路径里的 `watchlist_id` 解析成真实 UUID。
+///
+/// - 非 `default`：原样返回（非法 UUID 由存储层翻译成 404，保持既有语义）；
+/// - `default`：取该用户的自选列表第一条（前端 `listWatchlists()[0]` 的同一顺序）。
+///   `create_if_missing` 时懒创建一条 `Default`（写路径），否则 `None`（读路径 =
+///   空列表，不在 GET 上产生副作用）。
+async fn resolve_watchlist_id(
+    state: &AppState,
+    user_id: &str,
+    raw: &str,
+    create_if_missing: bool,
+) -> Result<Option<String>, ApiError> {
+    if raw != DEFAULT_WATCHLIST_ID {
+        return Ok(Some(raw.to_owned()));
+    }
+    let watchlists = state
+        .stores
+        .user_center
+        .list_watchlists(user_id)
+        .await
+        .map_err(map_store_error)?;
+    if let Some(first) = watchlists.first() {
+        return Ok(Some(first.id.clone()));
+    }
+    if !create_if_missing {
+        return Ok(None);
+    }
+    // `watchlists.user_id` 有外键：先确保用户行在（与 `create_watchlist` 同一条路）。
+    state.stores.user.get_or_create(user_id).await?;
+    let created = state
+        .stores
+        .user_center
+        .create_watchlist(user_id, DEFAULT_WATCHLIST_NAME, 0)
+        .await
+        .map_err(map_store_error)?;
+    Ok(Some(created.id))
 }
 
 /// `GET /api/v1/users/me/watchlists`
@@ -800,11 +851,19 @@ pub async fn delete_watchlist(
 }
 
 /// `GET /api/v1/users/me/watchlists/{watchlist_id}/items` —— 按 position 升序。
+///
+/// `watchlist_id` 可以是逻辑 id `default`（前端在没有选中具体自选时发它）：
+/// 取该用户第一条自选；一条都没有时返回 `{items: []}`（读不建行）。
 pub async fn list_watchlist_items(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(watchlist_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let Some(watchlist_id) =
+        resolve_watchlist_id(&state, &principal.user_id, &watchlist_id, false).await?
+    else {
+        return Ok(Json(json!({ "items": [] })));
+    };
     let items = state
         .stores
         .user_center
@@ -819,12 +878,19 @@ pub async fn list_watchlist_items(
 ///
 /// **幂等**：`(watchlist_id, symbol)` 已存在 → `200` 且返回已有条目（不改 note /
 /// position）；新建 → `201` + `Content-Location`。前端可以乐观地"点一下就加"。
+///
+/// `watchlist_id = default` 且用户还没有任何自选时，**懒创建**一条 `Default`
+/// （否则"在空账号上关注一只股票"会失败）；响应里的 `watchlist_id` 与
+/// `Content-Location` 都用解析后的真实 UUID。
 pub async fn add_watchlist_item(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(watchlist_id): AxumPath<String>,
     Json(body): Json<AddItemBody>,
 ) -> Result<Response, ApiError> {
+    let watchlist_id = resolve_watchlist_id(&state, &principal.user_id, &watchlist_id, true)
+        .await?
+        .expect("写路径总会解析出一个自选（不存在则懒创建）");
     let symbol = normalize_symbol(&body.symbol)?;
     let note = normalize_note(body.note)?;
     let (item, was_created) = state
@@ -857,6 +923,13 @@ pub async fn update_watchlist_item(
     AxumPath((watchlist_id, item_id)): AxumPath<(String, String)>,
     Json(body): Json<UpdateItemBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let Some(watchlist_id) =
+        resolve_watchlist_id(&state, &principal.user_id, &watchlist_id, false).await?
+    else {
+        return Err(ApiError::not_found_with(
+            json!({ "code": "watchlist_not_found" }),
+        ));
+    };
     // `Some(None)` 与 `None` 在这里分得开：前者来自显式 `"note": null`，表示清空。
     let note: Option<Option<String>> = match body.note {
         None => None,
@@ -884,6 +957,13 @@ pub async fn delete_watchlist_item(
     principal: Principal,
     AxumPath((watchlist_id, item_id)): AxumPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    let Some(watchlist_id) =
+        resolve_watchlist_id(&state, &principal.user_id, &watchlist_id, false).await?
+    else {
+        return Err(ApiError::not_found_with(
+            json!({ "code": "watchlist_item_not_found" }),
+        ));
+    };
     if state
         .stores
         .user_center
@@ -1019,5 +1099,277 @@ mod tests {
         assert_eq!(normalize_currency("usd").expect("合法"), "USD");
         assert!(normalize_currency("US").is_err());
         assert!(normalize_currency("US1").is_err());
+    }
+
+    // ------------------------------------------------- A1：watchlist items / default
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn settings() -> roostbot_core::Settings {
+        roostbot_core::Settings {
+            env: roostbot_core::Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-uc-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn state() -> AppState {
+        AppState::builder(settings(), None).build()
+    }
+
+    fn principal(user: &str) -> Principal {
+        Principal {
+            user_id: user.to_owned(),
+        }
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        serde_json::from_slice(&body).expect("JSON")
+    }
+
+    async fn add(
+        state: &AppState,
+        user: &str,
+        watchlist: &str,
+        body: AddItemBody,
+    ) -> (StatusCode, Value) {
+        let response = add_watchlist_item(
+            State(state.clone()),
+            principal(user),
+            AxumPath(watchlist.to_owned()),
+            Json(body),
+        )
+        .await
+        .expect("加条目");
+        let status = response.status();
+        (status, json_body(response).await)
+    }
+
+    /// A1：一个没有自选的账号读 `default` → 200 + 空数组（不是 404）。
+    #[tokio::test]
+    async fn default_is_empty_before_any_watchlist_exists() {
+        let state = state();
+        let Json(body) = list_watchlist_items(
+            State(state),
+            principal("user-empty"),
+            AxumPath(DEFAULT_WATCHLIST_ID.to_owned()),
+        )
+        .await
+        .expect("default 不该 404");
+        assert_eq!(body, json!({ "items": [] }));
+    }
+
+    /// A1：`default` 写路径懒创建自选；响应形状带 `watchlist_item_id`，且
+    /// `watchlist_id` 是真实 UUID（不是字面量 "default"）。
+    #[tokio::test]
+    async fn default_add_lazily_creates_a_watchlist_and_returns_the_frontend_shape() {
+        let state = state();
+        let user = "user-default-add";
+        let (status, item) = add(
+            &state,
+            user,
+            DEFAULT_WATCHLIST_ID,
+            AddItemBody {
+                symbol: " aapl ".to_owned(),
+                note: Some("核心持仓".to_owned()),
+                position: None,
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(item["symbol"], "AAPL");
+        assert_eq!(item["note"], "核心持仓");
+        assert_eq!(item["id"], item["watchlist_item_id"], "前端按这个键认行");
+        let watchlist_id = item["watchlist_id"].as_str().expect("watchlist_id");
+        assert_ne!(watchlist_id, DEFAULT_WATCHLIST_ID);
+        Uuid::parse_str(watchlist_id).expect("必须是真实 UUID");
+
+        // 自选列表里出现了懒创建的那一条（前端 listWatchlists()[0] 会拿到它）。
+        let watchlists = state
+            .stores
+            .user_center
+            .list_watchlists(user)
+            .await
+            .expect("列自选");
+        assert_eq!(watchlists.len(), 1);
+        assert_eq!(watchlists[0].name, DEFAULT_WATCHLIST_NAME);
+
+        // 再用 default 读：同一个自选里的条目。
+        let Json(listed) = list_watchlist_items(
+            State(state.clone()),
+            principal(user),
+            AxumPath(DEFAULT_WATCHLIST_ID.to_owned()),
+        )
+        .await
+        .expect("读 items");
+        assert_eq!(listed["items"].as_array().expect("数组").len(), 1);
+        assert_eq!(
+            listed["items"][0]["watchlist_item_id"],
+            item["watchlist_item_id"]
+        );
+    }
+
+    /// A1：真实 UUID 路径仍然工作（显式建自选 + 加/列/删）。
+    #[tokio::test]
+    async fn a_real_uuid_watchlist_round_trips() {
+        let state = state();
+        let user = "user-uuid";
+        state.stores.user.get_or_create(user).await.expect("用户行");
+        let watchlist = state
+            .stores
+            .user_center
+            .create_watchlist(user, "长期跟踪", 0)
+            .await
+            .expect("建自选");
+
+        let (status, item) = add(
+            &state,
+            user,
+            &watchlist.id,
+            AddItemBody {
+                symbol: "MSFT".to_owned(),
+                note: None,
+                position: None,
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let Json(listed) = list_watchlist_items(
+            State(state.clone()),
+            principal(user),
+            AxumPath(watchlist.id.clone()),
+        )
+        .await
+        .expect("列 items");
+        assert_eq!(listed["items"].as_array().expect("数组").len(), 1);
+        assert_eq!(listed["items"][0]["symbol"], "MSFT");
+
+        let item_id = item["watchlist_item_id"].as_str().expect("item id");
+        delete_watchlist_item(
+            State(state.clone()),
+            principal(user),
+            AxumPath((watchlist.id.clone(), item_id.to_owned())),
+        )
+        .await
+        .expect("删条目");
+        let Json(listed) =
+            list_watchlist_items(State(state), principal(user), AxumPath(watchlist.id))
+                .await
+                .expect("再列");
+        assert_eq!(listed["items"], json!([]));
+    }
+
+    /// A1：`default` 的重复添加是幂等 200（同一行，不新建）。
+    #[tokio::test]
+    async fn default_add_is_idempotent() {
+        let state = state();
+        let user = "user-default-idempotent";
+        let body = || AddItemBody {
+            symbol: "NVDA".to_owned(),
+            note: None,
+            position: None,
+        };
+        let (first_status, first) = add(&state, user, DEFAULT_WATCHLIST_ID, body()).await;
+        let (second_status, second) = add(&state, user, DEFAULT_WATCHLIST_ID, body()).await;
+        assert_eq!(first_status, StatusCode::CREATED);
+        assert_eq!(second_status, StatusCode::OK);
+        assert_eq!(first["watchlist_item_id"], second["watchlist_item_id"]);
+    }
+
+    /// A1：前端 `notes` 是 `note` 的别名（Add 与 Update 都认）。
+    #[tokio::test]
+    async fn notes_alias_is_accepted_on_add_and_update() {
+        let add_body: AddItemBody =
+            serde_json::from_value(json!({"symbol": "TSLA", "notes": "从对话框"}))
+                .expect("反序列化");
+        assert_eq!(add_body.note.as_deref(), Some("从对话框"));
+
+        let update_body: UpdateItemBody =
+            serde_json::from_value(json!({"notes": "改过"})).expect("反序列化");
+        assert_eq!(update_body.note, Some(Some("改过".to_owned())));
+        let cleared: UpdateItemBody =
+            serde_json::from_value(json!({"note": null})).expect("反序列化");
+        assert_eq!(cleared.note, Some(None), "null 表示清空，不是不改");
+    }
+
+    /// A1：`default` 是**每个用户自己的**；别人的真实 UUID → 404。
+    #[tokio::test]
+    async fn default_is_scoped_to_the_user_and_others_uuids_404() {
+        let state = state();
+        let (_, item) = add(
+            &state,
+            "user-alice",
+            DEFAULT_WATCHLIST_ID,
+            AddItemBody {
+                symbol: "AMZN".to_owned(),
+                note: None,
+                position: None,
+            },
+        )
+        .await;
+        let alice_watchlist = item["watchlist_id"].as_str().expect("uuid");
+
+        // bob 的 default 是空的：看不到 alice 的条目。
+        let Json(bob_default) = list_watchlist_items(
+            State(state.clone()),
+            principal("user-bob"),
+            AxumPath(DEFAULT_WATCHLIST_ID.to_owned()),
+        )
+        .await
+        .expect("bob 的 default");
+        assert_eq!(bob_default["items"], json!([]));
+
+        // bob 拿 alice 的真实 UUID → 404（越权与不存在同形）。
+        let error = list_watchlist_items(
+            State(state),
+            principal("user-bob"),
+            AxumPath(alice_watchlist.to_owned()),
+        )
+        .await
+        .expect_err("不是 bob 的自选");
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A1：未授权 → 401；不存在的 UUID → 404。
+    #[tokio::test]
+    async fn default_items_are_guarded() {
+        let state = state();
+        let unauthenticated = crate::router::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/users/me/watchlists/default/items")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let error = list_watchlist_items(
+            State(state),
+            principal("user-alice"),
+            AxumPath(Uuid::now_v7().to_string()),
+        )
+        .await
+        .expect_err("不存在");
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -40,6 +40,18 @@
 - `GET /api/v1/mcp/vault/secrets`（400）：参数契约不一致
 - `GET /threads/{id}/share`（404）：未分享时的语义（应为空而非错误）
 
+#### A 类处理结果（feat/be-gaps-a）
+
+| 缺口 | 处理 |
+|---|---|
+| `watchlists/default/items` | **补实现**：`default` 解析成用户第一条自选（读为空数组、写时懒创建 `Default`）；item 补前端认行的 `watchlist_item_id`，`notes` 作 `note` 别名 |
+| `threads/{id}/commands` | **诚实空**：探针标签写的是"斜杠命令"，但前端唯一消费者 `fetchCommands` 读的是**后台交棒命令**（`CommandRun`）；斜杠命令一直由 `/skills` 的 `command` 字段供给。本部署没有 stop/日志面，所以 200 + `{thread_id, commands: []}`（不再是 404） |
+| `mcp/brokerages` | **诚实空**：`{brokerages: []}`（200）；v1 不做券商连接，前端据此隐藏区块 |
+| `research/quarter/{symbol}` | **501** `research_unavailable`：页面读 `quarter.metrics`，给空对象会 TypeError；错误态才是它吃得下的形状。不伪造财报 |
+| `mcp/vault/secrets` 400 | **修参数契约**：`?workspace_id=` 改可选；GET 形状对齐 `{secrets, remaining_slots}`（`masked_value` = 指纹） |
+| `threads/{id}/share` | **改语义**：未分享/已撤销 → 200 + `is_shared:false`（非 404）；POST 认 `{is_shared}`，`false` = 撤销；`share_url` 是页面路由 `/s/<code>` |
+| `features` | `computers` 改 `on`（P2.1/P2.2 已落地）；新增 `market`（默认 `off`）供前端门禁行情调用 |
+
 ### B. 上游未配置（前端不该调用）
 
 - `news` / `market-data/*` / `connected-apps` / `oauth/*/status` / `market/bots`

@@ -837,16 +837,18 @@ async fn oauth_start_with_config_returns_authorize_url() {
     assert_eq!(body["detail"]["code"], "server_not_found");
 }
 
-// ------------------------------------------------------------ 16. 明确不做的 4 类
+// ------------------------------------------------------------ 16. 明确不做 / 诚实空
 
 #[tokio::test]
 async fn excluded_routes_are_absent() {
     let app = roostbot_api::router(plain_state());
 
-    // 券商连接（3 条）：不在范围，统一 404，而不是"存在但空"。
-    let (status, _, _) =
+    // 券商连接：目录是**诚实空列表**（A3：200 `{brokerages: []}`），前端据此
+    // 隐藏券商区块；但"开关 / 图标"没有对象，仍然 404（不假造成功）。
+    let (status, _, body) =
         json_body(call(&app, Method::GET, "/api/v1/mcp/brokerages", None).await).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "brokerages": [] }));
     let (status, _, _) = json_body(
         call(
             &app,

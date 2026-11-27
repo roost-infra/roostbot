@@ -81,6 +81,11 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/threads/{thread_id}/status", || {
         get(get_status)
     }),
+    // 后台交棒命令列表。前端 `fetchCommands` 读 `{thread_id, commands}`；本部署
+    // 还没有"列出 + 停止"的完整面，所以是**诚实的空列表**（见 handler）。
+    route(Method::GET, "/api/v1/threads/{thread_id}/commands", || {
+        get(list_commands)
+    }),
     route(Method::GET, "/api/v1/threads/{thread_id}/share", || {
         get(get_share)
     }),
@@ -261,12 +266,25 @@ fn wakeup_json(wakeup: &Wakeup) -> Value {
     })
 }
 
-fn share_json(link: &ShareLink) -> Value {
+/// 线程分享状态，形状按前端 `ThreadShareStatus`
+/// （`apps/web/src/types/api.ts`）：`{is_shared, share_token, share_url, permissions}`。
+///
+/// - **未分享 / 已撤销 → `is_shared:false`，不是 404**：`ThreadSharePanel` 把
+///   读失败当错误面板，只有 200 + false 才显示"分享"开关。
+/// - `share_url` 是**页面路由** `/s/<code>`（前端拼 `window.location.origin`
+///   后复制），不是 `/api/v1/public/shared/<code>` 这个 API 路径。
+/// - `permissions`：v1 的线程分享是匿名只读页；`allow_files` / `allow_download`
+///   还没有按链接落地的开关（文件授权是 `/share-links` 的独立面），所以恒为
+///   false——**不回显请求里的值**，避免 UI 显示一个并未生效的开关。
+fn share_json(link: Option<&ShareLink>) -> Value {
+    let active = link.filter(|link| link.is_active());
     json!({
-        "code": link.code,
-        "url": format!("/api/v1/public/shared/{}", link.code),
-        "created_at": link.created_at,
-        "revoked": !link.is_active(),
+        "is_shared": active.is_some(),
+        "share_token": active.map(|link| link.code.clone()).unwrap_or_default(),
+        "share_url": active
+            .map(|link| format!("/s/{}", link.code))
+            .unwrap_or_default(),
+        "permissions": { "allow_files": false, "allow_download": false },
     })
 }
 
@@ -772,7 +790,36 @@ pub async fn get_status(
     })))
 }
 
-/// `GET /api/v1/threads/{id}/share`：已有 → 200；没有 → 404。
+/// `GET /api/v1/threads/{id}/commands` —— 线程的后台（交棒）命令列表。
+///
+/// 前端唯一的消费者是 `fetchCommands`（`ChatAgent/utils/api/threads.ts`），它读
+/// `CommandsResponse = {thread_id, commands: CommandRun[]}`：托盘里那些"工具返回
+/// 后仍在跑"的 Bash/ExecuteCode 行。**不是斜杠命令**——斜杠命令由 `useSkills`
+/// 从 `GET /skills` 的 `command` 字段合成，与这里无关。
+///
+/// 本部署只把交棒写进 `command_jobs` 账本（worker 的 watcher 负责回写 item），
+/// 还没有 `commands/{id}/stop` 与命令日志文件这两块面；在托盘里列出可"停止"的
+/// 行会让每个 Stop 都是 404。因此这里返回**诚实的空列表**：200 + 空数组，让
+/// 托盘安静地什么都不显示（探针里的 404 消失），而不是伪造 `CommandRun`。
+///
+/// 没有技能 → 也走到这里：仍然是空数组（从不 404）。
+pub async fn list_commands(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw_thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let thread_id = parse_thread_id(&raw_thread)?;
+    owned_thread_id(&state, &principal, &thread_id).await?;
+    Ok(Json(json!({
+        "thread_id": thread_id.to_string(),
+        "commands": [],
+    })))
+}
+
+/// `GET /api/v1/threads/{id}/share` —— 分享状态。
+///
+/// **未分享 / 已撤销 → 200 + `is_shared:false`**（不是 404）：前端把 404 当
+/// "加载失败"，面板会显示错误而不是分享开关。形状见 [`share_json`]。
 pub async fn get_share(
     State(state): State<AppState>,
     principal: Principal,
@@ -780,36 +827,76 @@ pub async fn get_share(
 ) -> Result<Json<Value>, ApiError> {
     let thread_id = parse_thread_id(&raw_thread)?;
     owned_thread_id(&state, &principal, &thread_id).await?;
-    let Some(link) = state
+    let link = state
         .stores
         .share_links
         .get_by_thread(thread_id.as_uuid())
-        .await?
-    else {
-        return Err(ApiError::not_found_with(json!({
-            "code": "share_not_found",
-            "thread_id": thread_id.to_string(),
-        })));
-    };
-    Ok(Json(share_json(&link)))
+        .await?;
+    Ok(Json(share_json(link.as_ref())))
 }
 
-/// `POST /api/v1/threads/{id}/share`：**幂等**，已有就复用同一个 code。
+/// `POST /api/v1/threads/{id}/share` 的请求体。
+///
+/// 形状按前端 `updateThreadSharing`：`{is_shared, permissions?}`。
+/// 缺 body（老调用方）或缺 `is_shared` 时按"分享"处理，与旧行为一致。
+#[derive(Debug, Default, Deserialize)]
+pub struct ThreadShareBody {
+    #[serde(default)]
+    pub is_shared: Option<bool>,
+    /// 前端会发 `allow_files` / `allow_download`；v1 线程分享是只读页，还没有
+    /// 按链接落地的文件权限，收到但**不落库、不回显**（见 [`share_json`]）。
+    #[serde(default)]
+    pub permissions: Option<Value>,
+}
+
+/// `POST /api/v1/threads/{id}/share` —— 打开 / 撤销分享。
+///
+/// - `is_shared:true`（或省略）：**幂等**，已有就复用同一个 code，撤销过的恢复；
+/// - `is_shared:false`：撤销（`revoked_at` 置位，公开页立即 404）。没有链接时
+///   仍然 200 + `is_shared:false`——"它本来就没分享"是成功状态，不是 404。
 pub async fn create_share(
     State(state): State<AppState>,
     principal: Principal,
     Path(raw_thread): Path<String>,
+    body: Option<Json<ThreadShareBody>>,
 ) -> Result<Json<Value>, ApiError> {
+    let body = body.map_or_else(ThreadShareBody::default, |Json(body)| body);
     let thread_id = parse_thread_id(&raw_thread)?;
     let thread = owned_thread(&state, &principal, &thread_id).await?;
-
-    // 已有链接：撤销过的顺手恢复，code 不变。
-    if let Some(existing) = state
+    let existing = state
         .stores
         .share_links
         .get_by_thread(thread_id.as_uuid())
-        .await?
-    {
+        .await?;
+
+    // `is_shared:false` = 撤销；本来就没分享 → 幂等成功。
+    if body.is_shared == Some(false) {
+        let Some(existing) = existing else {
+            return Ok(Json(share_json(None)));
+        };
+        if !existing.is_active() {
+            return Ok(Json(share_json(Some(&existing))));
+        }
+        let revoked = state
+            .stores
+            .share_links
+            .update(
+                &existing.code,
+                ShareLinkPatch {
+                    title: None,
+                    revoked: Some(true),
+                },
+            )
+            .await?;
+        return Ok(Json(match revoked.as_ref() {
+            // 行没了（并发删线程等）：状态就是"未分享"，不拿旧的 active 行糊弄。
+            Some(link) => share_json(Some(link)),
+            None => share_json(None),
+        }));
+    }
+
+    // 已有链接：撤销过的顺手恢复，code 不变。
+    if let Some(existing) = existing {
         let link = if existing.is_active() {
             existing
         } else {
@@ -826,7 +913,7 @@ pub async fn create_share(
                 .await?
                 .unwrap_or(existing)
         };
-        return Ok(Json(share_json(&link)));
+        return Ok(Json(share_json(Some(&link))));
     }
 
     // 工作区：线程自身的工作区；遗留行没有工作区时落到 home。
@@ -848,7 +935,7 @@ pub async fn create_share(
             title: thread.title.clone(),
         };
         match state.stores.share_links.create(new).await {
-            Ok(link) => return Ok(Json(share_json(&link))),
+            Ok(link) => return Ok(Json(share_json(Some(&link)))),
             Err(StoreError::Conflict(_)) => {
                 // 可能是分享码碰撞，也可能是并发 POST 已经建了同一线程的链接：
                 // 后者直接复用，前者换码重试。
@@ -858,7 +945,7 @@ pub async fn create_share(
                     .get_by_thread(thread_id.as_uuid())
                     .await?
                 {
-                    return Ok(Json(share_json(&existing)));
+                    return Ok(Json(share_json(Some(&existing))));
                 }
             }
             Err(err) => return Err(err.into()),
@@ -977,4 +1064,313 @@ pub async fn dispatches_liveness(
         "workers": state.admission.in_flight_turns(),
         "now": now_rfc3339(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use roostbot_core::{Env, Settings};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const USER: &str = "user-alice";
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-threads-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    async fn fixture() -> (AppState, Principal, ThreadId) {
+        let state = AppState::builder(settings(), None).build();
+        let principal = Principal {
+            user_id: USER.to_owned(),
+        };
+        let workspace = ensure_home_workspace(&state, &principal)
+            .await
+            .expect("home 工作区");
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: Some("分享测试".to_owned()),
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                &principal.user_id,
+            )
+            .await
+            .expect("建线程");
+        (state, principal, thread_id)
+    }
+
+    async fn body_json(response: axum::response::Response) -> Value {
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        serde_json::from_slice(&body).expect("JSON")
+    }
+
+    async fn get(state: &AppState, uri: &str) -> axum::response::Response {
+        crate::router::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求")
+    }
+
+    async fn post_json(state: &AppState, uri: &str, body: &str) -> axum::response::Response {
+        crate::router::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .expect("请求")
+    }
+
+    // ------------------------------------------------------- A2：/threads/{id}/commands
+
+    /// A2：正常 → 200 + `{thread_id, commands: []}`（前端 `CommandsResponse` 形状）。
+    #[tokio::test]
+    async fn commands_are_an_honest_empty_list() {
+        let (state, principal, thread_id) = fixture().await;
+        let Json(body) = list_commands(State(state), principal, Path(thread_id.to_string()))
+            .await
+            .expect("列表");
+        assert_eq!(body["thread_id"], thread_id.to_string());
+        assert_eq!(body["commands"], json!([]));
+    }
+
+    /// A2：不存在的线程 → 404（不泄露别人是否存在）。
+    #[tokio::test]
+    async fn commands_of_a_missing_thread_are_404() {
+        let (state, principal, _) = fixture().await;
+        let error = list_commands(State(state), principal, Path(ThreadId::now().to_string()))
+            .await
+            .expect_err("没有这条线程");
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A2：未授权 → 401。
+    #[tokio::test]
+    async fn commands_require_a_bearer() {
+        let (state, _, thread_id) = fixture().await;
+        let response = crate::router::router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/threads/{thread_id}/commands"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A2：别人的线程 → 404（归属过滤在 `owned_thread_id`）。
+    #[tokio::test]
+    async fn commands_of_someone_elses_thread_are_404() {
+        let (state, principal, thread_id) = fixture().await;
+        let other = Principal {
+            user_id: "user-bob".to_owned(),
+        };
+        let error = list_commands(State(state.clone()), other, Path(thread_id.to_string()))
+            .await
+            .expect_err("不是 bob 的线程");
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+        // 对照：真正的所有者能读。
+        assert!(
+            list_commands(State(state), principal, Path(thread_id.to_string()))
+                .await
+                .is_ok()
+        );
+    }
+
+    // ------------------------------------------------------- A6：/threads/{id}/share
+
+    /// A6：未分享 → **200 + is_shared:false**（不是 404）。
+    #[tokio::test]
+    async fn unshared_thread_reports_not_shared() {
+        let (state, principal, thread_id) = fixture().await;
+        let Json(body) = get_share(State(state), principal, Path(thread_id.to_string()))
+            .await
+            .expect("未分享不是错误");
+        assert_eq!(body["is_shared"], false);
+        assert_eq!(body["share_token"], "");
+        assert_eq!(body["share_url"], "");
+        assert_eq!(body["permissions"]["allow_files"], false);
+        assert_eq!(body["permissions"]["allow_download"], false);
+    }
+
+    /// A6：已分享 → is_shared:true；`share_url` 是页面路由 `/s/<code>`。
+    #[tokio::test]
+    async fn sharing_mints_a_page_url_and_reads_back() {
+        let (state, principal, thread_id) = fixture().await;
+        let Json(shared) = create_share(
+            State(state.clone()),
+            principal.clone(),
+            Path(thread_id.to_string()),
+            Some(Json(ThreadShareBody {
+                is_shared: Some(true),
+                permissions: None,
+            })),
+        )
+        .await
+        .expect("分享");
+
+        let code = shared["share_token"].as_str().expect("token");
+        assert_eq!(shared["is_shared"], true);
+        assert_eq!(shared["share_url"], format!("/s/{code}"));
+
+        // 再读一次：同一个 code（幂等）。
+        let Json(status) = get_share(State(state), principal, Path(thread_id.to_string()))
+            .await
+            .expect("读状态");
+        assert_eq!(status["is_shared"], true);
+        assert_eq!(status["share_token"], code);
+    }
+
+    /// A6：撤销后 → is_shared:false，公开页立即 404；再分享复用同一个 code。
+    #[tokio::test]
+    async fn revoking_then_resharing_reuses_the_code() {
+        let (state, principal, thread_id) = fixture().await;
+        let Json(shared) = create_share(
+            State(state.clone()),
+            principal.clone(),
+            Path(thread_id.to_string()),
+            None,
+        )
+        .await
+        .expect("老调用方不带 body 也是分享");
+        let code = shared["share_token"].as_str().expect("token").to_owned();
+
+        let Json(revoked) = create_share(
+            State(state.clone()),
+            principal.clone(),
+            Path(thread_id.to_string()),
+            Some(Json(ThreadShareBody {
+                is_shared: Some(false),
+                permissions: None,
+            })),
+        )
+        .await
+        .expect("撤销");
+        assert_eq!(revoked["is_shared"], false);
+        assert_eq!(revoked["share_token"], "");
+
+        // 公开面：撤销后立刻 404（真相在数据库的 revoked_at，不靠缓存）。
+        let public =
+            crate::routes::public::shared(State(state.clone()), axum::extract::Path(code.clone()))
+                .await
+                .expect_err("撤销后公开页不可读");
+        assert_eq!(public.status(), StatusCode::NOT_FOUND);
+
+        // 再分享：同一个 code 恢复。
+        let Json(reshared) = create_share(
+            State(state),
+            principal,
+            Path(thread_id.to_string()),
+            Some(Json(ThreadShareBody {
+                is_shared: Some(true),
+                permissions: None,
+            })),
+        )
+        .await
+        .expect("再分享");
+        assert_eq!(reshared["is_shared"], true);
+        assert_eq!(reshared["share_token"], code);
+    }
+
+    /// A6：撤销一个从没分享过的线程 → 200 + is_shared:false（幂等，不是 404）。
+    #[tokio::test]
+    async fn revoking_an_unshared_thread_is_idempotent() {
+        let (state, principal, thread_id) = fixture().await;
+        let Json(body) = create_share(
+            State(state),
+            principal,
+            Path(thread_id.to_string()),
+            Some(Json(ThreadShareBody {
+                is_shared: Some(false),
+                permissions: None,
+            })),
+        )
+        .await
+        .expect("本来就没分享");
+        assert_eq!(body["is_shared"], false);
+    }
+
+    /// A6：未授权 → 401；不存在 / 别人的线程 → 404。
+    #[tokio::test]
+    async fn share_status_is_guarded() {
+        let (state, _, thread_id) = fixture().await;
+        let unauthenticated = crate::router::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/threads/{thread_id}/share"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = get(
+            &state,
+            &format!("/api/v1/threads/{}/share", ThreadId::now()),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A6：走完整 HTTP 路由时形状不变（POST 读 body 的 is_shared）。
+    #[tokio::test]
+    async fn share_over_http_honors_the_body() {
+        let (state, _, thread_id) = fixture().await;
+        let response = post_json(
+            &state,
+            &format!("/api/v1/threads/{thread_id}/share"),
+            r#"{"is_shared":true,"permissions":{"allow_files":true}}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["is_shared"], true);
+        assert!(body["share_token"].as_str().is_some_and(|t| !t.is_empty()));
+        // v1 不落地按链接的文件权限：请求里的 true 不会回显成已生效。
+        assert_eq!(body["permissions"]["allow_files"], false);
+    }
 }

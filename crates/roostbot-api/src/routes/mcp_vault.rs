@@ -2,9 +2,9 @@
 //!
 //! # 作用域是**用户级**（0030 迁移起）
 //!
-//! 路径里的 `?workspace_id=` **沿用以兼容旧契约**（前端与 5a 的调用方都在发），
-//! 但它**不再决定密钥归属**：密钥属于当前 Bearer 的 `user_id`，被这个用户的
-//! 所有工作区共享。响应里的 `workspace_id` 仍是路径里那个，只为形状不变。
+//! 路径里的 `?workspace_id=` **只为兼容旧契约**，且**可选**（前端 4 条 vault 调用
+//! 都不带它）：密钥归属由当前 Bearer 的 `user_id` 决定，被这个用户的所有工作区
+//! 共享。带了参数只在响应里回显一个 `workspace_id`，不带就不回显。
 //!
 //! dsalpa 的教训：同一个用户的两个工作区读同一份凭据，工作区级 vault 会让
 //! "在 A 配过的 token"在 B 里不存在；用户级 MCP server 的 `env_refs` 更是
@@ -13,11 +13,11 @@
 //!
 //! # 三条不可退让的规则
 //!
-//! 1. **只写不读**：没有任何端点回显明文，`GET` 只返回名字 + 指纹；
+//! 1. **只写不读**：没有任何端点回显明文，`GET` 只返回名字 + 指纹（`masked_value`）；
 //! 2. **明文不落库**：写入立即经 [`crate::secrets::SecretBox::seal`]（AES-256-GCM），
 //!    落库的是密文 + 指纹；
 //! 3. **明文不进日志/Debug**：本模块不 `tracing::` 请求体，响应体类型
-//!    [`McpVaultSecret`] 本来就没有密文字段。
+//!    [`VaultSecretView`] 本来就没有密文字段。
 //!
 //! `GET /mcp/vault/blueprints` 是同一套 vault 的**元数据**面：从内置清单与
 //! 已启用插件的 `mcpServers.env` 键名收集"建议配置但尚未配置"的名字，
@@ -30,7 +30,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
-use roostbot_store::{MAX_PLUGINS_PER_USER, McpVaultSecret, UserVaultSecret};
+use roostbot_store::{MAX_PLUGINS_PER_USER, MAX_SECRETS_PER_USER, UserVaultSecret};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -84,6 +84,9 @@ pub struct SecretBody {
     /// 明文只在本次请求里存在；`secret` 是兼容别名。
     #[serde(default, alias = "secret")]
     pub value: Option<String>,
+    /// 给人看的说明（前端创建表单会发）；不是秘密，可以进日志。
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// **手写 `Debug`**：请求体里有明文，derive 出来的 `Debug` 等于给日志埋雷。
@@ -95,22 +98,22 @@ impl std::fmt::Debug for SecretBody {
                 "value",
                 &self.value.as_ref().map_or("<absent>", |_| "<redacted>"),
             )
+            .field("description", &self.description)
             .finish()
     }
 }
 
 /// 解析路径里的 `workspace_id`。
 ///
-/// **语义已改为用户级**，但参数仍要求：旧前端 / 旧调用方都在发它，删掉等于
-/// 破坏 HTTP 契约。它现在只影响响应里的 `workspace_id` 字段。
-fn workspace_from(query: &VaultQuery) -> Result<WorkspaceId, McpError> {
-    let Some(raw) = query.workspace_id.as_deref() else {
-        return Err(McpError::bad_request(json!({
-            "code": "workspace_id_required",
-            "hint": "路径沿用以兼容；vault 的语义已是用户级，请继续带 ?workspace_id=",
-        })));
-    };
-    parse_workspace(raw)
+/// **语义是用户级，参数是可选**：0030 之前的前端都会带 `?workspace_id=`，但
+/// 现在的调用方（`userVault.ts` 的 4 条）一个参数都不带。删掉参数不会破坏
+/// 任何语义——它只决定响应里是否回显一个 `workspace_id` 形状字段。要求它
+/// 必填正是探针里 `GET /mcp/vault/secrets → 400` 的原因。
+fn workspace_from(query: &VaultQuery) -> Result<Option<WorkspaceId>, McpError> {
+    match query.workspace_id.as_deref() {
+        Some(raw) => parse_workspace(raw).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn valid_secret_name(name: &str) -> bool {
@@ -145,44 +148,86 @@ fn required_value(body: &SecretBody) -> Result<&str, McpError> {
         })
 }
 
-fn secret_location(workspace_id: WorkspaceId, name: &str) -> String {
-    format!("/api/v1/mcp/vault/secrets/{name}?workspace_id={workspace_id}")
-}
-
-/// 存储视图（用户级）→ HTTP 契约视图（仍带路径里的 workspace_id）。
-fn user_view(secret: UserVaultSecret, workspace_id: WorkspaceId) -> McpVaultSecret {
-    McpVaultSecret {
-        workspace_id,
-        name: secret.name,
-        fingerprint: secret.fingerprint,
-        created_at: secret.created_at,
+fn secret_location(workspace_id: Option<WorkspaceId>, name: &str) -> String {
+    match workspace_id {
+        Some(workspace_id) => {
+            format!("/api/v1/mcp/vault/secrets/{name}?workspace_id={workspace_id}")
+        }
+        None => format!("/api/v1/mcp/vault/secrets/{name}"),
     }
 }
 
-/// `GET /api/v1/mcp/vault/secrets?workspace_id=…`
+/// 一条密钥的 HTTP 视图，**形状按前端 `UserVaultSecret`**
+/// （`apps/web/src/pages/ChatAgent/utils/api/userVault.ts`）：
+/// `user_vault_secret_id / name / description / masked_value / created_at / updated_at`。
 ///
-/// 只返回 `{workspace_id, name, fingerprint, created_at}`；**没有 ciphertext / value 字段**。
-/// 列出的是**当前用户**的全部密钥（跨工作区共享），`workspace_id` 只是形状兼容。
+/// - `user_vault_secret_id`：vault 的主键是 `(user_id, name)`，名字在用户内唯一，
+///   前端后续的 edit/delete 也按 name 走，所以它就是这个名字；不另编一个 id。
+/// - `masked_value`：**没有明文可遮**（永不回显）。这里给 `sha256:<16 hex>` 指纹：
+///   它由明文单向派生、可用于"换没换值"的判断，且不含任何可还原的秘密。
+/// - `workspace_id`：只有请求带了 `?workspace_id=` 才回显（旧契约形状兼容）。
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultSecretView {
+    pub user_vault_secret_id: String,
+    pub name: String,
+    pub description: String,
+    pub masked_value: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+/// `GET /api/v1/mcp/vault/secrets` 的响应：`{secrets: [...], remaining_slots}`。
+///
+/// `remaining_slots` 来自 `MAX_SECRETS_PER_USER` 与当前行数的差——前端用它做
+/// "还能加几个"与"到上限"的文案，不是编出来的数字。
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultSecretList {
+    pub secrets: Vec<VaultSecretView>,
+    pub remaining_slots: usize,
+}
+
+impl VaultSecretView {
+    fn of(secret: UserVaultSecret, workspace_id: Option<WorkspaceId>) -> Self {
+        Self {
+            user_vault_secret_id: secret.name.clone(),
+            name: secret.name,
+            description: secret.description,
+            masked_value: secret.fingerprint,
+            created_at: secret.created_at,
+            updated_at: secret.updated_at,
+            workspace_id,
+        }
+    }
+}
+
+/// `GET /api/v1/mcp/vault/secrets`（`?workspace_id=` 可选）
+///
+/// 只返回前端读取的 `{secrets: [...], remaining_slots}`；**没有 ciphertext /
+/// value 字段**。列出的是**当前用户**的全部密钥（跨工作区共享）。
 pub async fn list_secrets(
     State(state): State<AppState>,
     principal: Principal,
     Query(query): Query<VaultQuery>,
-) -> Result<Json<Vec<McpVaultSecret>>, McpError> {
+) -> Result<Json<VaultSecretList>, McpError> {
     let workspace_id = workspace_from(&query)?;
     let secrets = state
         .stores
         .mcp
         .list_user_secrets(&principal.user_id)
         .await?;
-    Ok(Json(
-        secrets
+    let remaining_slots = MAX_SECRETS_PER_USER.saturating_sub(secrets.len());
+    Ok(Json(VaultSecretList {
+        secrets: secrets
             .into_iter()
-            .map(|secret| user_view(secret, workspace_id))
+            .map(|secret| VaultSecretView::of(secret, workspace_id))
             .collect(),
-    ))
+        remaining_slots,
+    }))
 }
 
-/// `POST /api/v1/mcp/vault/secrets?workspace_id=…`
+/// `POST /api/v1/mcp/vault/secrets`（`?workspace_id=` 可选）
 ///
 /// 落库到**当前用户**的 vault（`UNIQUE(user_id, name)`，上限 50）。
 pub async fn create_secret(
@@ -209,9 +254,15 @@ pub async fn create_secret(
     let secret = state
         .stores
         .mcp
-        .create_user_secret(&principal.user_id, &name, ciphertext, fingerprint, "")
+        .create_user_secret(
+            &principal.user_id,
+            &name,
+            ciphertext,
+            fingerprint,
+            body.description.as_deref().unwrap_or(""),
+        )
         .await?;
-    let secret = user_view(secret, workspace_id);
+    let secret = VaultSecretView::of(secret, workspace_id);
 
     let mut response = (StatusCode::CREATED, Json(secret)).into_response();
     response.headers_mut().insert(
@@ -221,14 +272,16 @@ pub async fn create_secret(
     Ok(response)
 }
 
-/// `PUT /api/v1/mcp/vault/secrets/{name}?workspace_id=…`
+/// `PUT /api/v1/mcp/vault/secrets/{name}`（`?workspace_id=` 可选）
+///
+/// 覆写**密文与指纹**；描述不在覆写范围（存储层 update 只收密文/指纹）。
 pub async fn update_secret(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(name): AxumPath<String>,
     Query(query): Query<VaultQuery>,
     Json(body): Json<SecretBody>,
-) -> Result<Json<McpVaultSecret>, McpError> {
+) -> Result<Json<VaultSecretView>, McpError> {
     let workspace_id = workspace_from(&query)?;
     if !valid_secret_name(&name) {
         return Err(invalid_secret_name(&name));
@@ -245,10 +298,10 @@ pub async fn update_secret(
         .mcp
         .update_user_secret(&principal.user_id, &name, ciphertext, fingerprint)
         .await?;
-    Ok(Json(user_view(secret, workspace_id)))
+    Ok(Json(VaultSecretView::of(secret, workspace_id)))
 }
 
-/// `DELETE /api/v1/mcp/vault/secrets/{name}?workspace_id=…`
+/// `DELETE /api/v1/mcp/vault/secrets/{name}`（`?workspace_id=` 可选）
 pub async fn delete_secret(
     State(state): State<AppState>,
     principal: Principal,
@@ -413,6 +466,7 @@ mod tests {
     use axum::extract::State;
     use roostbot_core::{Env, Settings};
     use roostbot_store::{NewPlugin, PluginManifest};
+    use tower::ServiceExt;
     use uuid::Uuid;
 
     use super::*;
@@ -592,6 +646,7 @@ mod tests {
         let body = SecretBody {
             name: Some("GITHUB_TOKEN".to_owned()),
             value: Some(String::new()),
+            description: None,
         };
         assert!(required_value(&body).is_err());
     }
@@ -601,9 +656,126 @@ mod tests {
         let body = SecretBody {
             name: Some("GITHUB_TOKEN".to_owned()),
             value: Some("ghp_super_secret_value_123".to_owned()),
+            description: Some("用于 GitHub API".to_owned()),
         };
         let debug = format!("{body:?}");
         assert!(!debug.contains("ghp_super_secret_value_123"), "{debug}");
         assert!(debug.contains("<redacted>"));
+    }
+
+    // ------------------------------------------------------- A5：vault 参数/形状
+
+    /// A5：**不带** `workspace_id` 也能读——这正是探针里 400 的现场。
+    #[tokio::test]
+    async fn list_secrets_without_workspace_id_is_ok() {
+        let state = state_with_builtin(r#"{"servers":[]}"#);
+        let user = "user-vault-noparam";
+        state
+            .stores
+            .mcp
+            .create_user_secret(
+                user,
+                "GITHUB_TOKEN",
+                b"v1:fake".to_vec(),
+                "sha256:0123456789abcdef".to_owned(),
+                "gh token",
+            )
+            .await
+            .expect("种子 secret");
+
+        let Json(body) = list_secrets(
+            State(state),
+            principal(user),
+            Query(VaultQuery { workspace_id: None }),
+        )
+        .await
+        .expect("不带参数也能列");
+
+        // 形状按 `userVault.ts` 的 `UserVaultSecretList`。
+        assert_eq!(body.remaining_slots, MAX_SECRETS_PER_USER - 1);
+        assert_eq!(body.secrets.len(), 1);
+        let secret = &body.secrets[0];
+        assert_eq!(secret.user_vault_secret_id, "GITHUB_TOKEN");
+        assert_eq!(secret.name, "GITHUB_TOKEN");
+        assert_eq!(secret.description, "gh token");
+        assert_eq!(secret.masked_value, "sha256:0123456789abcdef");
+        assert!(
+            secret.workspace_id.is_none(),
+            "没带参数就不回显 workspace_id"
+        );
+        // 永不回显明文（连字段都不存在）。
+        let json = serde_json::to_value(&body).expect("序列化");
+        assert!(json["secrets"][0].get("value").is_none());
+        assert!(json["secrets"][0].get("ciphertext").is_none());
+        assert_eq!(json["remaining_slots"], MAX_SECRETS_PER_USER - 1);
+    }
+
+    /// A5：**带** `workspace_id` 仍然工作（旧契约兼容），且只影响回显。
+    #[tokio::test]
+    async fn list_secrets_with_workspace_id_echoes_it() {
+        let state = state_with_builtin(r#"{"servers":[]}"#);
+        let user = "user-vault-param";
+        let workspace_id = roostbot_core::WorkspaceId::now();
+        state
+            .stores
+            .mcp
+            .create_user_secret(
+                user,
+                "OPENAI_KEY",
+                b"v1:fake".to_vec(),
+                "sha256:fedcba9876543210".to_owned(),
+                "",
+            )
+            .await
+            .expect("种子 secret");
+
+        let Json(body) = list_secrets(
+            State(state),
+            principal(user),
+            Query(VaultQuery {
+                workspace_id: Some(workspace_id.to_string()),
+            }),
+        )
+        .await
+        .expect("带参数也能列");
+
+        assert_eq!(body.secrets.len(), 1);
+        assert_eq!(body.secrets[0].workspace_id, Some(workspace_id));
+    }
+
+    /// A5：非法 `workspace_id` 仍然 400（参数从"必填"改成"可选但校验"）。
+    #[tokio::test]
+    async fn list_secrets_rejects_an_invalid_workspace_id() {
+        let state = state_with_builtin(r#"{"servers":[]}"#);
+        let error = list_secrets(
+            State(state),
+            principal("user-vault-invalid"),
+            Query(VaultQuery {
+                workspace_id: Some("not-a-uuid".to_owned()),
+            }),
+        )
+        .await
+        .expect_err("非法 id");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+
+    /// A5：未授权 → 401（鉴权在参数解析之前，缺 Bearer 不会被当成参数错误）。
+    #[tokio::test]
+    async fn vault_secrets_require_a_bearer() {
+        let state = state_with_builtin(r#"{"servers":[]}"#);
+        let app = crate::router::router(state);
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/mcp/vault/secrets")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
     }
 }

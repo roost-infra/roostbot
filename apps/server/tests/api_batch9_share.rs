@@ -676,6 +676,10 @@ async fn features_are_static_but_overridable() {
         "计费归 roost-console，这里明确不做"
     );
     assert_eq!(flag(&features, "wechat"), json!(false));
+    // A7：电脑（P2.1/P2.2）已落地；行情上游未配置 → `market` 默认关，前端据此
+    // 不调用 `/market-data/*`。
+    assert_eq!(flag(&features, "computers"), json!(true));
+    assert_eq!(flag(&features, "market"), json!(false));
 
     let put = harness
         .call(

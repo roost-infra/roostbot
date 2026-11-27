@@ -99,16 +99,22 @@ User 对象（与批次 2 的 `GET /users/me` 一致）：
 | PUT | `/api/v1/users/me/watchlists/{watchlist_id}` | `{name?, position?}` | `200` Watchlist |
 | DELETE | `/api/v1/users/me/watchlists/{watchlist_id}` | — | `204` |
 | GET | `/api/v1/users/me/watchlists/{watchlist_id}/items` | — | `{items: [Item]}` |
-| POST | `/api/v1/users/me/watchlists/{watchlist_id}/items` | `{symbol, note?, position?}` | `201` 新建 / **`200` 已存在** |
-| PUT | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | `{note?, position?}` | `200` Item |
+| POST | `/api/v1/users/me/watchlists/{watchlist_id}/items` | `{symbol, note?, position?}`（`notes` 是别名） | `201` 新建 / **`200` 已存在** |
+| PUT | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | `{note?, position?}`（`notes` 是别名） | `200` Item |
 | DELETE | `/api/v1/users/me/watchlists/{watchlist_id}/items/{item_id}` | — | `204` |
+
+`{watchlist_id}` 除真实 UUID 外还接受逻辑 id **`default`**：解析成该用户的
+第一条自选（`position` → `created_at` → `id`，与前端取 `listWatchlists()[0]`
+的顺序一致）。**读** `default` 且一条自选都没有 → `200 {items: []}`（不建行）；
+**写** `default` 且没有自选 → 懒创建一条名为 `Default` 的自选。响应里的
+`watchlist_id` 与 `Content-Location` 都用解析后的真实 UUID。
 
 ```jsonc
 // Watchlist
 { "id": "...", "name": "关注", "position": 0, "created_at": "..." }
-// Item
-{ "id": "...", "watchlist_id": "...", "symbol": "AAPL", "position": 0,
-  "note": "长期", "created_at": "..." }
+// Item（`watchlist_item_id` 是前端认行的键；`id` 保留给旧消费方，两者同值）
+{ "watchlist_item_id": "...", "id": "...", "watchlist_id": "...", "symbol": "AAPL",
+  "position": 0, "note": "长期", "created_at": "..." }
 ```
 
 - **重复添加是幂等 200**（`unique (watchlist_id, symbol)`）：返回已存在的那一条，

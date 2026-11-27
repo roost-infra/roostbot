@@ -177,12 +177,29 @@ POST   /v1/mcp/servers/import                        批量导入（原子）
 ### 3.2.1 用户级 vault（5 条）
 
 ```text
-GET    /v1/mcp/vault/secrets?workspace_id=…            列（name / fingerprint / created_at，永不回显明文）
-POST   /v1/mcp/vault/secrets?workspace_id=…            建（409 secret_exists / too_many_secrets）
-PUT    /v1/mcp/vault/secrets/{name}?workspace_id=…     覆写
-DELETE /v1/mcp/vault/secrets/{name}?workspace_id=…     删（204）
+GET    /v1/mcp/vault/secrets[?workspace_id=…]          列（形状见下；永不回显明文）
+POST   /v1/mcp/vault/secrets[?workspace_id=…]          建（409 secret_exists / too_many_secrets）
+PUT    /v1/mcp/vault/secrets/{name}[?workspace_id=…]   覆写
+DELETE /v1/mcp/vault/secrets/{name}[?workspace_id=…]   删（204）
 GET    /v1/mcp/vault/blueprints                        "建议配置但尚未配置"的元数据列表
 ```
+
+`workspace_id` **可选**：vault 从 0030 起是用户级，参数只为旧契约的形状兼容
+（带了就回显，不带就不回显）。缺参数不再 400——前端的 4 条 vault 调用都不带它。
+
+`GET …/secrets` 的形状与前端的 `UserVaultSecretList` 对齐：
+
+```jsonc
+{ "secrets": [ {
+    "user_vault_secret_id": "GITHUB_TOKEN",   // vault 主键是 (user_id, name)
+    "name": "GITHUB_TOKEN", "description": "" ,
+    "masked_value": "sha256:0123456789abcdef", // 指纹，不是明文；"换没换值"可判断
+    "created_at": "...", "updated_at": "..."
+  } ], "remaining_slots": 49 }
+```
+
+`masked_value` 是 `sha256:` + 16 hex 的**指纹**：服务端没有明文可遮（也不该有）。
+`remaining_slots = MAX_SECRETS_PER_USER - secrets.len()`。
 
 `/blueprints` 只从内置清单的 `vault_blueprints` 与已启用插件的
 `mcpServers.*.env` / `.headers` **键名**收集；没有声明 → `200 []`。形状：
@@ -229,7 +246,8 @@ POST   /v1/mcp/servers/{name}/oauth/start   返回 {authorize_url, state, expire
 
 | 路由 | 处理 |
 |---|---|
-| `GET /mcp/brokerages`、`PATCH /mcp/brokerages/{name}/enabled`、`GET /mcp/brokerages/{name}/icon` | **不做**：券商连接不在本项目范围；不注册，响应里不存在 |
+| `GET /mcp/brokerages` | **诚实空列表** `{brokerages: []}`：v1 不做券商连接，但接口存在，前端据此隐藏券商区块（不是 404） |
+| `PATCH /mcp/brokerages/{name}/enabled`、`GET /mcp/brokerages/{name}/icon` | **不做**：没有券商连接，空目录之外没有可开关/取图标的对象；不注册，响应里不存在 |
 | `GET /mcp/vault/secrets/{name}/reveal` | **永不做**：密钥永不回显 |
 | `POST /mcp/oauth/start-pending`、`POST /mcp/oauth/start-pending/upload`、`GET /mcp/oauth/callback`、`DELETE /mcp/servers/{name}/oauth`、`POST /mcp/servers/{name}/oauth/refresh-schemas` | **本批不做**：需要三方 OAuth 应用与回调域名；`oauth/start` 只做"返回 URL 或 503" |
 
