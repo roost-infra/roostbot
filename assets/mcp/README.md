@@ -150,5 +150,5 @@ python3 -c "import sys; sys.path.insert(0,'/tmp/ws/.agents'); from tools.demo im
 | egress relay / OAuth per-session grant | 不做 | 依赖 T5 |
 | SSE 旧传输 | 不做，只 `stdio` + streamable `http` | 新 server 不再需要 sse |
 | modern `server/discover` 协商 | 不做，直接 legacy `initialize` | demo/绝大多数 server 都支持；可后置 |
-| 机器级 `_internal` 并集 / union ledger | 不做 | T3 的 overlay 负责 |
+| 机器级 `_internal` 并集 / union ledger | ✅ T3 已做：`.agents/.internal/tools/` + `.union.json` 账本 | 沙箱内 flock reconcile |
 | `${VAR}` 从进程环境解析（builtin） | 不做 | 我们只有用户 server，统一 vault-only |

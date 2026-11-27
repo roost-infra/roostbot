@@ -1960,6 +1960,7 @@ dependencies = [
  "roostbot-core",
  "roostbot-db",
  "roostbot-exec",
+ "roostbot-mcp-overlay",
  "roostbot-policy",
  "roostbot-protocol",
  "roostbot-providers",
@@ -2078,6 +2079,25 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "roostbot-mcp-overlay"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "roostbot-core",
+ "roostbot-exec",
+ "roostbot-policy",
+ "roostbot-tools",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

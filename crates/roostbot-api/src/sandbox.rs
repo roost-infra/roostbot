@@ -176,6 +176,8 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
     let host_root = state.workspace_root(workspace_id);
 
     if let Some(server) = state.exec.clone() {
+        // overlay 触发点：回合开始前（幂等：生成指纹没变就只读一次账本）。
+        crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
         return Some(TurnExec {
             server,
             cwd: host_root.to_string_lossy().into_owned(),
@@ -184,11 +186,15 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
     }
 
     match exec_for_workspace(state, workspace_id).await {
-        Ok((server, cwd)) => Some(TurnExec {
-            server,
-            cwd,
-            workspace_root: host_root,
-        }),
+        Ok((server, cwd)) => {
+            // overlay 触发点：回合开始前（幂等：指纹没变就只读一次账本）。
+            crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
+            Some(TurnExec {
+                server,
+                cwd,
+                workspace_root: host_root,
+            })
+        }
         Err(err) => {
             tracing::warn!(
                 %workspace_id,

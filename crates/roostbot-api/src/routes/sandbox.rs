@@ -88,6 +88,8 @@ pub async fn start_sandbox(
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
     let provider = control::require(&state)?;
     let handle = control::ensure_workspace(&state, workspace.id).await?;
+    // overlay 触发点：机器起来后把工作区启用过的 MCP wrapper 装进去（幂等）。
+    crate::mcp_overlay::refresh_best_effort(&state, workspace.id).await;
     let sandbox_state = provider
         .state(&handle)
         .await
