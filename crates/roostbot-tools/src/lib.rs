@@ -8,12 +8,19 @@
 //! 文件读写三件套（见 `fs`）、以及把多个后端挂成一棵树的 [`CompositeFs`]
 //! （记忆 = 文件系统挂载点）。
 
+pub mod agent;
 pub mod code_exec;
 pub mod exec;
 pub mod fs;
 pub mod plan;
 pub mod subagent;
 
+pub use agent::{
+    AgentToolDeps, AgentToolError, AgentToolFamily, AgentToolGates, ArtifactService, DISABLED_ENV,
+    KnowledgeService, ListKnowledgeNotes, ListRooms, PostToRoom, PublishArtifact,
+    ReadKnowledgeNote, ReadRoom, RoomService, ScheduleWakeup, SearchKnowledgeBase, ThreadStatus,
+    ThreadStatusService, WriteKnowledgeNote, parse_fire_at, with_agent_tools,
+};
 pub use code_exec::{
     Artifact, ArtifactChange, Capability, CapabilitySet, CodeExecError, DEFAULT_TIMEOUT_S,
     ExecuteCode, ExecuteCodeArgs, LOCAL_FILE_TOOLS, MAX_CODE_BYTES, MAX_TIMEOUT_S,

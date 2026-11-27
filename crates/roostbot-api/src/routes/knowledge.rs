@@ -70,7 +70,7 @@ pub struct SearchQuery {
 }
 
 /// 把相对知识库的路径拼成工作区内的路径，并拦掉空段 / 前缀重复。
-fn knowledge_path(rel: &str) -> String {
+pub(crate) fn knowledge_path(rel: &str) -> String {
     let rel = rel.trim().trim_matches('/');
     let rel = rel.strip_prefix(KNOWLEDGE_DIR).unwrap_or(rel);
     let rel = rel.trim_matches('/');
