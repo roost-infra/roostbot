@@ -106,3 +106,80 @@ P2：工作区/线程/房间/电脑列表不再 undefined
 P3：文件/记忆/制品/插件页能用
 P4：行情中心（或 flag 关掉）
 ```
+
+---
+
+# 6. 依赖关系
+
+## 6.1 前置：形状契约机制（P0.0）
+
+```
+fixture 测试（contract/fixtures + shape_contract.rs）
+   └─ 阻塞所有"后端改形状"的条目（P0.3 / P0.4 / P2.x / P3.x）
+      理由：没有可执行的契约，形状改完三个月又漂
+```
+
+## 6.2 依赖图
+
+```text
+P0.0 fixtures ──┬─→ P0.3 features ──┬─→ P1 对话页可用
+                ├─→ P0.4 models ────┘
+                ├─→ P0.2 /api/auth 别名
+                └─→ P2.x 各模块形状
+
+P0.1 鉴权模式（独立，只影响登录）
+
+P1 对话页
+  ├─ FE：projectFrame/projectHistory/transport/messages   ← 已在进行（web-adapter）
+  ├─ BE：GET /turns、POST /cancel、错误体补 message        ← 可并行
+  └─ 验收依赖 P0.3 + P0.4（模型/功能开关就位）
+
+P2 列表
+  ├─ P2.1 workspaces ──→ P3.1 文件面板
+  ├─ P2.2 threads
+  ├─ P2.3 computers
+  ├─ P2.4 rooms/dm ──→ P2.5 四处小流式（复用 P1 的 projectFrame）
+  └─ 验收依赖 P1（对话页壳能跑起来才知道列表对不对）
+
+P3 面板/设置
+  ├─ P3.1 文件面板 ← P2.1
+  ├─ P3.2 记忆/备忘录（依赖 P2.1 工作区）
+  ├─ P3.3 制品面板 ← P1（聊天里要能渲染卡片）
+  └─ P3.4 插件/MCP/技能设置（依赖 P0.4 模型/密钥页）
+
+P4 垂直
+  ├─ 行情中心 ← P2.1 P2.2（导航与线程）+ 新增 market-data 形状 + 唯一需要的 WS
+  └─ news/calendar/insights：缺模块，直接 flag 关（无依赖）
+```
+
+## 6.3 可以并行的组合（按文件作用域隔离）
+
+| 并行组 | 允许同时动 | 冲突点 |
+|---|---|---|
+| **A（现在）** | telemetry（`conversation.rs`/`runs.rs`/`ops/`）· web-adapter（`apps/web/**`） | 无 |
+| **B** | P0.0+P0.2+P0.3+P0.4+P1-BE 合成**一个** BE agent | `routes/mod.rs`、`error/mod.rs` 是热点，**同一时刻只能一个 BE agent 注册路由** |
+| **C** | P2.1 / P2.2 / P2.3 / P2.4 可拆成 2 个 BE agent（不同 route 文件）| 同一模块只能一个；`routes/mod.rs` 若需新增模块则串行 |
+| **D** | FE 侧（P2.5 / P3 页面适配）**一次一个** agent | `apps/web/src` 全共享，并行必冲突 |
+
+## 6.4 关键路径
+
+```
+P0.0 → P0.3/P0.4 → P1（FE 已完成，等 BE 收口）→ P2 → P3 → P4
+```
+
+**最短"可见成果"路径**：P0.0 + P0.2 + P0.3 + P0.4 + P1-BE（约 3 天，一个 agent）
+→ 前端能登录、选模型、跑通一轮对话。
+
+**最长的支线**：P4 行情中心（含 WS，是唯一需要新增传输协议的地方），可以一直挂着 flag 关。
+
+## 6.5 派单建议
+
+```
+第 1 单（现在）：BE-P0P1  —— fixtures + /api/auth 别名 + features/models 形状
+                              + 错误体 message + /turns + /cancel
+第 2 单（FE，等 web-adapter 合并）：P2.5 四处小流式 + P0 FE 侧 features 消费
+第 3 单：P2.1+P2.2（workspaces + threads 形状）
+第 4 单：P2.3+P2.4（computers + rooms/dm）
+第 5 单：P3 面板（按页面，一次一个）
+第 6 单：P4（或标记为 v1.1）
+```
