@@ -26,7 +26,10 @@ use roostbot_store::{
     Bot, HistoryProjection, NewThreadEvent, ProjectionPolicy, ThreadEvent, ThreadEventKind,
     ThreadStore, UserCenterStore,
 };
-use roostbot_tools::{RunCommand, TOOL_NAME as RUN_COMMAND_TOOL, wait_from_env};
+use roostbot_tools::{
+    EXECUTE_CODE_TOOL, ExecuteCode, MAX_TIMEOUT_S as CODE_MAX_TIMEOUT_S, RunCommand,
+    TOOL_NAME as RUN_COMMAND_TOOL, wait_from_env,
+};
 use roostbot_wire::WireMapper;
 use tokio::sync::mpsc;
 
@@ -271,7 +274,23 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 交棒等待上限。引擎的工具超时**必须**比它长，否则命令会变成没人收口的孤儿。
         let command_wait = wait_from_env();
         let mut engine_tool_timeout = None;
+        // 二次装配用的执行器信息（`narrow_tools` 之后才能生成 SDK）。
+        let mut ptc_exec: Option<(
+            Arc<dyn roostbot_exec::ExecServer>,
+            std::path::PathBuf,
+            String,
+        )> = None;
         if let Some(exec) = crate::sandbox::turn_exec(&state, thread_id).await {
+            // `execute_code` 用同一台执行器，但要先留一份给后面的二次装配。
+            let code_server = Arc::clone(&exec.server);
+            let code_root = exec.workspace_root.clone();
+            let code_cwd = exec.cwd.clone();
+            ptc_exec = Some((
+                Arc::clone(&code_server),
+                code_root.clone(),
+                code_cwd.clone(),
+            ));
+
             let mut tool = RunCommand::new(
                 exec.server,
                 roostbot_policy::ExecPolicy::default(),
@@ -285,7 +304,19 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 tool = tool.with_prompt_preapproved();
             }
             registry.register(Arc::new(tool));
-            engine_tool_timeout = Some(crate::sandbox::engine_tool_timeout(command_wait));
+
+            // PTC（批次 13）：先注册"还没接工具面"的实例，等 `narrow_tools` 之后再
+            // 用它自己的快照重装配——SDK 只导出**本回合真正允许**的工具。
+            let mut code = ExecuteCode::new(code_server, code_root, code_cwd);
+            if let Some(runs) = state.ptc_runs.clone() {
+                code = code.with_runs(runs);
+            }
+            registry.register(Arc::new(code));
+
+            // 引擎的工具超时必须同时覆盖交棒等待与 PTC 的最大时长（900s），
+            // 否则一段 10 分钟的脚本会先被引擎的 timeout 带走（没人收口账本）。
+            let longest = command_wait.max(Duration::from_secs(CODE_MAX_TIMEOUT_S));
+            engine_tool_timeout = Some(crate::sandbox::engine_tool_timeout(longest));
         }
         // 子代理工具（批次 6c）：有数据库才装配真实 spawner——内存存储随进程
         // 消亡，"后台子回合"没有可恢复的语义，所以保持占位实现。
@@ -300,6 +331,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         let registry = roostbot_tools::with_subagent_tools(registry, subagents);
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);
+
+        // PTC 的二次装配：只有 `execute_code` 还在工具面里时才重装配（被 deny 就不装）。
+        if toolset.get(EXECUTE_CODE_TOOL).is_some()
+            && let Some((server, root, cwd)) = ptc_exec
+        {
+            let surface = toolset.surface();
+            let mut code = ExecuteCode::new(server, root, cwd).with_surface(surface);
+            if let Some(runs) = state.ptc_runs.clone() {
+                code = code.with_runs(runs);
+            }
+            toolset.register(Arc::new(code));
+        }
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, 4);
         // 取消接线：这是「点了停止没反应」的根因——之前这里没有把 flag 交给引擎。
         engine = engine.with_cancellation(cancellation);

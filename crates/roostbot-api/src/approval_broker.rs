@@ -28,7 +28,12 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const APPROVAL_TIMEOUT_ENV: &str = "ROOSTBOT_APPROVAL_TIMEOUT_SECS";
 /// 需要人工确认的工具（逗号分隔）。默认覆盖三个"会改外部状态"的工具。
 pub const GUARDED_TOOLS_ENV: &str = "ROOSTBOT_GUARDED_TOOLS";
-pub const DEFAULT_GUARDED_TOOLS: &[&str] = &["write_file", "run_command", "publish_artifact"];
+pub const DEFAULT_GUARDED_TOOLS: &[&str] = &[
+    "write_file",
+    "run_command",
+    "execute_code",
+    "publish_artifact",
+];
 
 /// `ROOSTBOT_APPROVAL_TIMEOUT_SECS`，非法值回退默认，避免一个手滑的环境变量把审批变成秒拒。
 #[must_use]
@@ -237,6 +242,10 @@ mod tests {
         );
         assert!(DEFAULT_GUARDED_TOOLS.contains(&"write_file"));
         assert!(DEFAULT_GUARDED_TOOLS.contains(&"publish_artifact"));
+        assert!(
+            DEFAULT_GUARDED_TOOLS.contains(&"execute_code"),
+            "execute_code 跑的是模型写的代码，必须在默认审批集合里（批次 13）"
+        );
         // 集合非空 → `guarded_tools_from_env()` 在没有覆盖时必须返回它。
         assert!(!guarded_tools_from_env().is_empty());
     }

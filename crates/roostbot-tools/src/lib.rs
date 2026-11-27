@@ -8,11 +8,20 @@
 //! 文件读写三件套（见 `fs`）、以及把多个后端挂成一棵树的 [`CompositeFs`]
 //! （记忆 = 文件系统挂载点）。
 
+pub mod code_exec;
 pub mod exec;
 pub mod fs;
 pub mod plan;
 pub mod subagent;
 
+pub use code_exec::{
+    Artifact, ArtifactChange, Capability, CapabilitySet, CodeExecError, DEFAULT_TIMEOUT_S,
+    ExecuteCode, ExecuteCodeArgs, LOCAL_FILE_TOOLS, MAX_CODE_BYTES, MAX_TIMEOUT_S,
+    MemoryPtcRunStore, NewPtcRun, OUTPUT_LIMIT as CODE_OUTPUT_LIMIT, PtcRunOutcome, PtcRunStore,
+    PtcStatus, RpcBridge, StoredPtcRun, TOOL_NAME as EXECUTE_CODE_TOOL, build_env, code_argv,
+    render_sdk, sitecustomize_source, start_rpc_bridge, surface_has_execute_code,
+    with_execute_code,
+};
 pub use exec::{
     CommandJob, CommandJobId, CommandJobStore, CommandOutcome, CommandStatus, DEFAULT_TIMEOUT_MS,
     DEFAULT_WAIT_SECS, MAX_TIMEOUT_MS, MemoryCommandJobStore, NewCommandJob, OUTPUT_LIMIT,

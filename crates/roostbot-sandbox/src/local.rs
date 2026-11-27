@@ -240,9 +240,27 @@ impl ExecServer for LocalExecServer {
         if !request.env.iter().any(|(key, _)| key == "PATH") {
             command.env("PATH", DEFAULT_PATH);
         }
+        // `output()` 会自动给 stdout/stderr 接管道；改成 `spawn()` 之后要显式接，
+        // 否则子进程直接写继承来的 fd，输出就丢了。
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // 让命令自成一个**进程组**：超时要杀的是整棵进程树，不只是直接子进程
+        // （`sh -c 'sleep 100 &'` 的后代也是命令的一部分，见批次 13 §5.3）。
+        #[cfg(unix)]
+        command.process_group(0);
 
-        let child = command.output();
-        match tokio::time::timeout(Duration::from_millis(request.timeout_ms), child).await {
+        let child = command
+            .spawn()
+            .map_err(|err| ExecError::Unavailable(format!("无法启动进程: {err}")))?;
+        #[cfg(unix)]
+        let child_pid = child.id();
+        match tokio::time::timeout(
+            Duration::from_millis(request.timeout_ms),
+            child.wait_with_output(),
+        )
+        .await
+        {
             Ok(Ok(output)) => Ok(ExecResult {
                 exit_code: output.status.code().unwrap_or(-1),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -250,9 +268,16 @@ impl ExecServer for LocalExecServer {
                 duration_ms: started.elapsed().as_millis() as u64,
                 denial: None,
             }),
-            Ok(Err(err)) => Err(ExecError::Unavailable(format!("无法启动进程: {err}"))),
-            // kill_on_drop 会带走子进程；本地机器的"孤儿"风险由控制面负责。
-            Err(_) => Err(ExecError::Timeout(request.timeout_ms)),
+            Ok(Err(err)) => Err(ExecError::Unavailable(format!("等待进程失败: {err}"))),
+            // 超时：先杀进程组（`wait_with_output` 被 drop 时 kill_on_drop 只带走直接子进程），
+            // 再把超时交回上层。本地机器的"孤儿"风险由控制面负责。
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    kill_process_group(pid).await;
+                }
+                Err(ExecError::Timeout(request.timeout_ms))
+            }
         }
     }
 
@@ -304,6 +329,26 @@ impl ExecServer for LocalExecServer {
         files.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(files)
     }
+}
+
+/// 超时后杀掉整个进程组：`kill -KILL -<pgid>`。
+///
+/// 不给 `unsafe` 开洞（workspace `unsafe_code = "forbid"`），也不额外引 `nix`：
+/// 用系统的 `/bin/kill`。进程组不存在时它自然失败，不需要错误处理——超时本身
+/// 已经是失败路径，这里只做"尽量清理"。
+#[cfg(unix)]
+async fn kill_process_group(pgid: u32) {
+    let group = format!("-{pgid}");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", group.as_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -414,6 +459,51 @@ mod tests {
         assert_eq!(server.read_file(&target, &writable).await.unwrap(), "x");
         let listed = server.list(&dir.display().to_string()).await.unwrap();
         assert!(listed.iter().any(|file| file.path.ends_with("sub")));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 批次 13 §5.3：超时杀的是**进程组**。
+    ///
+    /// 脚本在后台起一个子 shell，0.8 秒后写产物；命令 150ms 就超时。
+    /// 如果只杀直接子进程（原来 `child.kill()` 的语义），后台子 shell 会活到
+    /// 0.8 秒并写出文件——那正是"超时之后工作区还在被改"的 bug。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() {
+        let dir = std::env::temp_dir().join(format!("roostbot-local-pg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("leaked.txt");
+        let script = dir.join("spawn-child.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "sh -c 'sleep 0.8; echo leaked > \"{}\"' &\nwait\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+
+        let provider = LocalProvider::enabled()
+            .with_base_dir(&dir)
+            .with_exec_policy(ExecPolicy::new(Vec::new()));
+        let handle = provider.create(SandboxSpec::new("pg")).await.unwrap();
+        let server = provider.exec_server(&handle).await.unwrap();
+        let request = ExecRequest {
+            command: vec!["/bin/sh".to_owned(), script.to_string_lossy().into_owned()],
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            env: Vec::new(),
+            timeout_ms: 150,
+            policy: SandboxPolicy::DangerFullAccess,
+        };
+        let err = server.exec(request).await.unwrap_err();
+        assert!(matches!(err, ExecError::Timeout(_)), "err = {err:?}");
+
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(
+            !marker.exists(),
+            "超时后整个进程组都要被清理，后台子 shell 不能再写工作区"
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

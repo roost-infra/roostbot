@@ -228,7 +228,7 @@ market_cache skills share_links computers ssh_client_keys ssh_pairings command_j
 file_uploads file_grants chart_annotations workspace_events \
 integration_accounts plugins page_plugins content_desk_state subagents \
 portfolio_holdings watchlists watchlist_items thread_events thread_feedback thread_seen \
-thread_wakeups thread_market_watch"
+thread_wakeups thread_market_watch ptc_runs"
 # 唯一索引（含 9 个部分索引）：条件被改写会静默失效，逐条验。
 for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user \
            bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair \
