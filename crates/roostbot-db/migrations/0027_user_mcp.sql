@@ -37,8 +37,11 @@ alter table mcp_servers
     );
 
 -- 2) 主键 → 两条部分唯一索引。
-alter table mcp_servers alter column workspace_id drop not null;
+--
+-- **顺序不能反**：Postgres 不允许对"主键里的列"执行 `drop not null`
+-- （报 `column "workspace_id" is in a primary key`），所以必须先拆主键。
 alter table mcp_servers drop constraint mcp_servers_pkey;
+alter table mcp_servers alter column workspace_id drop not null;
 
 create unique index mcp_servers_workspace_scope_name
     on mcp_servers (workspace_id, name) where scope = 'workspace';

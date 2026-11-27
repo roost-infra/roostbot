@@ -228,15 +228,9 @@ market_cache skills share_links computers ssh_client_keys ssh_pairings command_j
 file_uploads file_grants chart_annotations workspace_events \
 integration_accounts plugins page_plugins content_desk_state subagents \
 portfolio_holdings watchlists watchlist_items thread_events thread_feedback thread_seen \
-thread_wakeups thread_market_watch ptc_runs"
+thread_wakeups thread_market_watch ptc_runs artifact_comment_messages artifact_comment_reads artifact_grants artifact_left_out mcp_tool_snapshots user_vault_secrets"
 # 唯一索引（含 9 个部分索引）：条件被改写会静默失效，逐条验。
-for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user \
-           bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair \
-           skills_user_scope_name skills_workspace_scope_name \
-           mcp_servers_workspace_scope_name mcp_servers_user_scope_name \
-           computers_kind_provider_ref computers_one_primary_per_user \
-           share_links_one_per_thread approvals_one_pending_per_item \
-           subagents_running_slot; do
+for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user             bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair             skills_user_scope_name skills_workspace_scope_name             mcp_servers_workspace_scope_name mcp_servers_user_scope_name             computers_kind_provider_ref computers_one_primary_per_user             share_links_one_per_thread approvals_one_pending_per_item             subagents_running_slot artifact_grants_by_target skills_user_scope_command skills_workspace_scope_command ; do
     if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='${idx}'")" ]]; then
         pass "索引存在：$idx"
     else
