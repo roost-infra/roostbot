@@ -293,8 +293,8 @@ async fn workspace_list_has_p21_fields_and_keeps_items() {
         "没搬过目录 = 空数组"
     );
     assert_eq!(
-        workspace["dir_name"], workspace["workspace_id"],
-        "目录名就是 <data_dir>/workspaces/<id> 的最后一段"
+        workspace["dir_name"], "home",
+        "Home 的目录名固定是 home（P2.2 起目录名 = 名字的规范化拼写）"
     );
     assert_eq!(
         workspace["dir_name"], home["dir_name"],
@@ -313,7 +313,7 @@ async fn workspace_detail_has_dir_name_and_computer_id() {
         .await;
 
     assert_eq!(detail["dir_name"], home["dir_name"]);
-    assert_eq!(detail["dir_name"], workspace_id);
+    assert_eq!(detail["dir_name"], "home");
     assert_eq!(detail["computer_id"], Value::Null);
     assert_eq!(detail["config"], json!({}));
     assert_eq!(detail["resource_tier"], Value::Null);

@@ -404,6 +404,22 @@ impl ThreadStore for PgThreadStore {
             .map_err(|err| db_error(&err))
     }
 
+    async fn workspace_has_running_run(
+        &self,
+        workspace_id: roostbot_core::WorkspaceId,
+    ) -> Result<bool, StoreError> {
+        sqlx::query_scalar::<_, bool>(
+            "select exists ( \
+                 select 1 from runs r join threads t on t.id = r.thread_id \
+                 where t.workspace_id = $1 and t.deleted_at is null and r.status = 'running' \
+             )",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))
+    }
+
     async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError> {
         let row = ThreadRepo::get(&self.pool, thread_id)
             .await

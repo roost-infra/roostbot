@@ -71,8 +71,13 @@ pub fn require(state: &AppState) -> Result<&Arc<dyn SandboxProvider>, ApiError> 
 ///
 /// 工作区根目录挂到容器里的 [`WORKSPACE_MOUNT`]：命令默认在那里跑，
 /// `cd x && npm test` 才有意义。远端 provider 忽略 mounts（文件在远端机器上）。
-pub fn spec_for(state: &AppState, workspace_id: WorkspaceId) -> SandboxSpec {
-    let root = state.workspace_root(workspace_id);
+pub fn spec_for(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    owner_id: &str,
+    dir_name: &str,
+) -> SandboxSpec {
+    let root = state.workspace_root_parts(workspace_id, owner_id, dir_name);
     SandboxSpec {
         mounts: vec![(
             root.to_string_lossy().into_owned(),
@@ -86,11 +91,17 @@ pub fn spec_for(state: &AppState, workspace_id: WorkspaceId) -> SandboxSpec {
 pub async fn ensure_workspace(
     state: &AppState,
     workspace_id: WorkspaceId,
+    owner_id: &str,
+    dir_name: &str,
 ) -> Result<SandboxHandle, ApiError> {
     let provider = Arc::clone(require(state)?);
-    crate::routes::workspaces::ensure_dir(&state.workspace_root(workspace_id))?;
+    crate::routes::workspaces::ensure_dir(&state.workspace_root_parts(
+        workspace_id,
+        owner_id,
+        dir_name,
+    ))?;
     provider
-        .create(spec_for(state, workspace_id))
+        .create(spec_for(state, workspace_id, owner_id, dir_name))
         .await
         .map_err(exec_api_error)
 }
@@ -124,13 +135,15 @@ pub fn default_cwd(provider: SandboxProviderKind, host_root: &Path) -> String {
 pub async fn exec_for_workspace(
     state: &AppState,
     workspace_id: WorkspaceId,
+    owner_id: &str,
+    dir_name: &str,
 ) -> Result<(Arc<dyn ExecServer>, String), ApiError> {
     let provider = Arc::clone(require(state)?);
-    let root = state.workspace_root(workspace_id);
+    let root = state.workspace_root_parts(workspace_id, owner_id, dir_name);
     crate::routes::workspaces::ensure_dir(&root)?;
     let cwd = default_cwd(provider.kind(), &root);
     let handle = provider
-        .create(spec_for(state, workspace_id))
+        .create(spec_for(state, workspace_id, owner_id, dir_name))
         .await
         .map_err(exec_api_error)?;
     let server = provider
@@ -184,7 +197,17 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
             return None;
         }
     };
-    let host_root = state.workspace_root(workspace_id);
+    // owner + 目录名决定宿主路径（新布局按用户隔离）；读不到工作区时退回旧布局，
+    // 与 `AppState::workspace_root_parts` 的回退一致（不编第二个根目录）。
+    let (owner_id, dir_name) = match state.stores.workspace.get(workspace_id).await {
+        Ok(Some(workspace)) => (workspace.owner_id, workspace.dir_name),
+        Ok(None) => (String::new(), String::new()),
+        Err(err) => {
+            tracing::warn!(%workspace_id, error = %err, "读工作区失败，路径按 id 处理");
+            (String::new(), String::new())
+        }
+    };
+    let host_root = state.workspace_root_parts(workspace_id, &owner_id, &dir_name);
 
     if let Some(server) = state.exec.clone() {
         // overlay 触发点：回合开始前（幂等：生成指纹没变就只读一次账本）。
@@ -205,6 +228,8 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
         server: Arc::new(LazySandboxExec {
             state: state.clone(),
             workspace_id,
+            owner_id,
+            dir_name,
         }),
         cwd,
         workspace_root: host_root,
@@ -219,6 +244,8 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
 struct LazySandboxExec {
     state: AppState,
     workspace_id: WorkspaceId,
+    owner_id: String,
+    dir_name: String,
 }
 
 // `AppState` 不实现 `Debug`（它持有连接池与一堆 trait object），而 `ExecServer`
@@ -237,9 +264,14 @@ impl LazySandboxExec {
     /// 这里**不加** `sandbox_not_ready` 前缀：工具层（`run_command` /
     /// `execute_code`）会统一加，重复拼会得到双前缀。
     async fn resolve(&self) -> Result<(Arc<dyn ExecServer>, String), ExecError> {
-        exec_for_workspace(&self.state, self.workspace_id)
-            .await
-            .map_err(|err| ExecError::Unavailable(err.to_string()))
+        exec_for_workspace(
+            &self.state,
+            self.workspace_id,
+            &self.owner_id,
+            &self.dir_name,
+        )
+        .await
+        .map_err(|err| ExecError::Unavailable(err.to_string()))
     }
 }
 
@@ -499,12 +531,14 @@ mod tests {
             .expect("注入执行器后必须有工具");
         assert_eq!(
             exec.cwd,
-            state.workspace_root(workspace_id).to_string_lossy(),
+            state
+                .workspace_root_parts(workspace_id, "", "")
+                .to_string_lossy(),
             "local/注入路径用宿主工作区目录"
         );
         assert_eq!(
             exec.workspace_root,
-            state.workspace_root(workspace_id),
+            state.workspace_root_parts(workspace_id, "", ""),
             "PTC 的落盘与产物对比用宿主工作区根目录"
         );
     }
@@ -693,13 +727,13 @@ mod tests {
             .without_sandbox()
             .build();
         let workspace_id = WorkspaceId::now();
-        let spec = super::spec_for(&state, workspace_id);
+        let spec = super::spec_for(&state, workspace_id, "", "");
         assert_eq!(spec.workspace_id, workspace_id.to_string());
         assert_eq!(
             spec.mounts,
             vec![(
                 state
-                    .workspace_root(workspace_id)
+                    .workspace_root_parts(workspace_id, "", "")
                     .to_string_lossy()
                     .into_owned(),
                 WORKSPACE_MOUNT.to_owned()

@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
+use roostbot_core::text::casefold;
 use roostbot_protocol::Workspace;
 
 use super::WorkspaceStore;
@@ -42,6 +43,24 @@ impl MemoryWorkspaceStore {
             .cloned()
     }
 
+    /// 同用户内目录名（casefold 后）是否已被别的工作区占用。
+    ///
+    /// 对应 Postgres 的 `workspaces_user_dir_name` 唯一索引；`exclude` 用于改名时
+    /// 放过自己那行。
+    fn dir_name_taken(
+        workspaces: &HashMap<WorkspaceId, Workspace>,
+        owner_id: &str,
+        dir_name: &str,
+        exclude: Option<WorkspaceId>,
+    ) -> bool {
+        let key = casefold(dir_name);
+        workspaces.values().any(|workspace| {
+            workspace.owner_id == owner_id
+                && Some(workspace.id) != exclude
+                && casefold(&workspace.dir_name) == key
+        })
+    }
+
     /// `position nulls last, updated_at desc, id desc` 的内存等价物。
     fn sort_owned(owned: &mut [Workspace], positions: &HashMap<WorkspaceId, i32>) {
         owned.sort_by(|left, right| {
@@ -71,6 +90,12 @@ impl WorkspaceStore for MemoryWorkspaceStore {
             return Err(StoreError::Conflict(format!(
                 "用户 {} 已经有 home 工作区",
                 workspace.owner_id
+            )));
+        }
+        if Self::dir_name_taken(&workspaces, &workspace.owner_id, &workspace.dir_name, None) {
+            return Err(StoreError::Conflict(format!(
+                "目录名已被占用: {}",
+                workspace.dir_name
             )));
         }
         let now = now_rfc3339();
@@ -104,17 +129,31 @@ impl WorkspaceStore for MemoryWorkspaceStore {
 
     async fn update(&self, workspace: Workspace) -> Result<Workspace, StoreError> {
         let mut workspaces = self.workspaces.lock().expect("工作区存储锁未被毒化");
+        // 先做归属 + 唯一性检查（只读借用），再拿可变借用：同一把锁里不能同时
+        // 借 &mut map 和 &map。
+        let owner = workspaces
+            .get(&workspace.id)
+            .filter(|existing| existing.owner_id == workspace.owner_id)
+            .map(|existing| existing.owner_id.clone())
+            .ok_or(StoreError::WorkspaceNotFound(workspace.id))?;
+        if Self::dir_name_taken(&workspaces, &owner, &workspace.dir_name, Some(workspace.id)) {
+            return Err(StoreError::Conflict(format!(
+                "目录名已被占用: {}",
+                workspace.dir_name
+            )));
+        }
         let existing = workspaces
             .get_mut(&workspace.id)
             .ok_or(StoreError::WorkspaceNotFound(workspace.id))?;
-        if existing.owner_id != workspace.owner_id {
-            return Err(StoreError::WorkspaceNotFound(workspace.id));
-        }
-        // root_path / created_at 不可改：前者是文件边界，后者是事实。
+        // created_at 是事实，不可改；root_path / dir_name / computer_id 可改：
+        // 改名 = 改目录（`routes::workspaces::update_workspace` 先挪目录再写行）。
         existing.name = workspace.name;
         existing.description = workspace.description;
         existing.access = workspace.access;
         existing.status = workspace.status;
+        existing.dir_name = workspace.dir_name;
+        existing.computer_id = workspace.computer_id;
+        existing.root_path = workspace.root_path;
         existing.updated_at = now_rfc3339();
         Ok(existing.clone())
     }

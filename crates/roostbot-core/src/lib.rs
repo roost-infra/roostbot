@@ -11,6 +11,7 @@ pub mod integrations;
 pub mod mcp;
 pub mod page;
 pub mod settings;
+pub mod text;
 pub mod usage;
 
 pub use clock::{Clock, SystemClock};

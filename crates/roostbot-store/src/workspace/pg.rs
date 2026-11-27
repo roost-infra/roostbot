@@ -46,6 +46,8 @@ fn workspace_from_row(row: &roostbot_db::WorkspaceRow) -> Result<Workspace, Stor
         description: row.description.clone(),
         access,
         status,
+        computer_id: row.computer_id.map(roostbot_core::ComputerId::from_uuid),
+        dir_name: row.dir_name.clone(),
         root_path: row.root_path.clone(),
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
@@ -61,6 +63,8 @@ impl WorkspaceStore for PgWorkspaceStore {
             name: &workspace.name,
             description: workspace.description.as_deref(),
             access: workspace.access.as_str(),
+            dir_name: &workspace.dir_name,
+            computer_id: workspace.computer_id.map(|id| id.as_uuid()),
             root_path: &workspace.root_path,
         };
         let row = WorkspaceRepo::create(&self.pool, &new)
@@ -91,6 +95,9 @@ impl WorkspaceStore for PgWorkspaceStore {
             &workspace.name,
             workspace.description.as_deref(),
             workspace.access.as_str(),
+            &workspace.dir_name,
+            workspace.computer_id.map(|id| id.as_uuid()),
+            &workspace.root_path,
         )
         .await
         .map_err(|err| db_error(&err))?;
@@ -118,6 +125,8 @@ impl WorkspaceStore for PgWorkspaceStore {
             name: "home",
             description: workspace.description.as_deref(),
             access: workspace.access.as_str(),
+            dir_name: &workspace.dir_name,
+            computer_id: workspace.computer_id.map(|id| id.as_uuid()),
             root_path: &workspace.root_path,
         };
         let row = WorkspaceRepo::ensure_home(&self.pool, &new)

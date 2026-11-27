@@ -3,7 +3,7 @@
 //! 目前只有工具名折叠——它是**唯一实现**：快照写入、绑定查找、沙箱 wrapper、
 //! egress relay 的拒绝判定都用它，避免三处各写一套后漂移。
 
-mod casefold_table;
+pub(crate) mod casefold_table;
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -23,18 +23,7 @@ use unicode_normalization::UnicodeNormalization;
 #[must_use]
 pub fn fold_tool_name(name: &str) -> String {
     let normalized: String = name.nfkc().collect();
-    let trimmed = normalized.trim();
-    let mut out = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        match casefold_table::CASEFOLD_EXPANSIONS
-            .iter()
-            .find(|(from, _)| *from == ch)
-        {
-            Some((_, expansion)) => out.push_str(expansion),
-            None => out.extend(ch.to_lowercase()),
-        }
-    }
-    out
+    crate::text::casefold(normalized.trim())
 }
 
 /// `names` 里是否有与 `name` 折叠后相同的项。

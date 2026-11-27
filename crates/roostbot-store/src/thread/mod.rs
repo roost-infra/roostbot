@@ -298,6 +298,16 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 该线程当前 running 的 run（没有则 `None`）。
     async fn running_run(&self, thread_id: ThreadId) -> Result<Option<RunId>, StoreError>;
 
+    /// 该工作区里是否还有 running 回合（`threads.workspace_id` + `runs.status`）。
+    ///
+    /// 搬家 / 改名 / 移动工作区目录的前置条件：有在跑的回合时目录可能正在被
+    /// 读写，动它会把一个正在进行的回合打断（409 `workspace_busy`）。
+    /// 软删的线程不算（它们已经不可见，也不会再起回合）。
+    async fn workspace_has_running_run(
+        &self,
+        workspace_id: roostbot_core::WorkspaceId,
+    ) -> Result<bool, StoreError>;
+
     /// item 数与最后活动时间。`last_activity_at` 用线程的 `updated_at`
     /// （两种存储都会在 item 写入时刷新它）。
     async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError>;

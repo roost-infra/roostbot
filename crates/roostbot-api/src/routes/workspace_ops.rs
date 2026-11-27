@@ -27,12 +27,13 @@ use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::routes::files::normalize_relative;
 use crate::routes::workspaces::{
-    canonical_root, ensure_dir, new_workspace, normalize_name, view, workspace_backend,
-    workspace_for,
+    canonical_root, ensure_dir, ensure_dir_name_free, name_error, new_workspace, view,
+    workspace_backend, workspace_for,
 };
 use crate::signing::{now_unix, rfc3339_of};
 use crate::state::AppState;
 use crate::workspace_copy::{CopyError, MAX_COPY_BYTES, MAX_COPY_FILES, copy_workspace_tree};
+use crate::workspace_names::{checked_workspace_name, workspace_folder_name};
 use axum::http::Method;
 use axum::routing::{get, post};
 
@@ -148,17 +149,22 @@ pub async fn duplicate_workspace(
     Json(body): Json<DuplicateBody>,
 ) -> Result<Response, ApiError> {
     let source = workspace_for(&state, &principal, &workspace_id).await?;
-    let name = normalize_name(&body.name)?;
+    let name = checked_workspace_name(&body.name).map_err(|error| name_error(&error))?;
+    let dir_name = workspace_folder_name(&name).map_err(|error| name_error(&error))?;
+    ensure_dir_name_free(&state, &principal.user_id, &dir_name, None).await?;
     let source_root = canonical_root(&state, &source)?;
 
+    // 副本放在**源工作区的那台电脑**上：复制是目录树复制，换机器没有意义。
     let candidate = new_workspace(
         &state,
         &principal.user_id,
         &name,
         source.description.clone(),
         source.access,
+        dir_name,
+        source.computer_id,
     );
-    let root = state.workspace_root(candidate.id);
+    let root = state.workspace_root(&candidate);
     ensure_dir(&root)?;
     let stored = state.stores.workspace.create(candidate).await?;
 

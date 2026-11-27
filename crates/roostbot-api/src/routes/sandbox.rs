@@ -87,7 +87,13 @@ pub async fn start_sandbox(
 ) -> Result<Json<Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
     let provider = control::require(&state)?;
-    let handle = control::ensure_workspace(&state, workspace.id).await?;
+    let handle = control::ensure_workspace(
+        &state,
+        workspace.id,
+        &workspace.owner_id,
+        &workspace.dir_name,
+    )
+    .await?;
     // overlay 触发点：机器起来后把工作区启用过的 MCP wrapper 装进去（幂等）。
     crate::mcp_overlay::refresh_best_effort(&state, workspace.id).await;
     let sandbox_state = provider
@@ -226,7 +232,13 @@ pub async fn install_packages(
         }
     }
 
-    let (server, default_cwd) = control::exec_for_workspace(&state, workspace.id).await?;
+    let (server, default_cwd) = control::exec_for_workspace(
+        &state,
+        workspace.id,
+        &workspace.owner_id,
+        &workspace.dir_name,
+    )
+    .await?;
     let request = roostbot_exec::ExecRequest {
         command: argv,
         cwd: Some(default_cwd),

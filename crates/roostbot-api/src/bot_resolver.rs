@@ -474,6 +474,8 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             status: WorkspaceStatus::Ready,
+            computer_id: None,
+            dir_name: name.to_owned(),
             created_at: String::new(),
             updated_at: String::new(),
         }

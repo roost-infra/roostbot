@@ -45,6 +45,7 @@ pub mod thread_lifecycle;
 pub mod turn;
 pub mod vault;
 pub mod workspace_copy;
+pub mod workspace_names;
 
 pub use admission::Admission;
 pub use bot_resolver::{ModelChoice, choose_model, guarded_tools, memory_scopes, narrow_tools};

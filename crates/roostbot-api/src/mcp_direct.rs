@@ -373,7 +373,7 @@ pub async fn resolve_direct_tools(
 ) -> DirectSurface {
     let catalog = direct_catalog(state, workspace_id, bot).await;
     let approval = requires_approval_for_direct(bot);
-    let workspace_root = state.workspace_root(workspace_id);
+    let workspace_root = state.workspace_root_for_id(workspace_id).await;
     let mut surface = DirectSurface::default();
     // 全局折叠判重：两个 server 的工具规范化后可能同名，模型面只能有一个。
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
@@ -1874,7 +1874,10 @@ mod tests {
         assert_eq!(rendered["bytes"], json!(RESULT_MAX_BYTES + 1024));
         let relative = rendered["path"].as_str().expect("回相对路径");
         assert!(relative.starts_with(MCP_RESULTS_RELPATH), "{relative}");
-        let path = state.workspace_root(workspace_id).join(relative);
+        let path = state
+            .workspace_root_for_id(workspace_id)
+            .await
+            .join(relative);
         let stored = std::fs::read_to_string(&path).expect("结果文件应存在");
         assert_eq!(stored.len(), RESULT_MAX_BYTES + 1024);
         assert!(stored.bytes().all(|byte| byte == b'a'));
@@ -1972,7 +1975,12 @@ mod tests {
                 outcome,
                 roostbot_mcp_overlay::install::InstallOutcome::Installed(_)
             ));
-            let layout = OverlayLayout::new(state.workspace_root(workspace_id).to_string_lossy());
+            let layout = OverlayLayout::new(
+                state
+                    .workspace_root_for_id(workspace_id)
+                    .await
+                    .to_string_lossy(),
+            );
             let module = std::fs::read_to_string(layout.union_module("demo")).expect("wrapper");
             assert!(module.contains("call_tool"), "{module}");
             assert!(module.contains("Echo"), "{module}");

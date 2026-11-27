@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use roostbot_core::WorkspaceId;
+use roostbot_store::WorkspaceStore;
 use uuid::Uuid;
 
 /// `ROOSTBOT_WORKSPACES_DIR` 的默认值（与 `.env.example` 保持一致）。
@@ -160,20 +162,63 @@ mod tests {
     }
 }
 
+/// 按 `workspaces` 表的 `owner_id` + `dir_name` 解析根目录的来源。
+///
+/// 与 `AppState::workspace_root` 用**同一个**计算式
+/// （[`crate::state::workspace_root_in`]）：目录名是名字的规范化拼写、新行按
+/// 用户隔离、旧行 `dir_name = id` 保持原路径。分成两个实现（这个与
+/// [`DirWorkspaceSource`]）而不是拼字符串：拼一份路径就必须和 `AppState`
+/// 逐字节一致，否则"从工作区路径发布"会读到另一个目录（批次 1b 的 2 条接口）。
+#[derive(Clone)]
+pub struct StoreWorkspaceSource {
+    store: Arc<dyn WorkspaceStore>,
+    data_dir: PathBuf,
+}
+
+impl std::fmt::Debug for StoreWorkspaceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `dyn WorkspaceStore` 不保证 Debug 的稳定形状；这里只打印 data_dir。
+        f.debug_struct("StoreWorkspaceSource")
+            .field("data_dir", &self.data_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreWorkspaceSource {
+    #[must_use]
+    pub fn new(store: Arc<dyn WorkspaceStore>, data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            store,
+            data_dir: data_dir.into(),
+        }
+    }
+
+    async fn root_for(&self, workspace_id: Uuid) -> Result<PathBuf, ArtifactSourceError> {
+        let id = WorkspaceId::from_uuid(workspace_id);
+        let workspace = self
+            .store
+            .get(id)
+            .await
+            .map_err(|err| ArtifactSourceError::Io(err.to_string()))?
+            .ok_or_else(|| ArtifactSourceError::NotFound(workspace_id.to_string()))?;
+        Ok(crate::state::workspace_root_in(
+            &self.data_dir,
+            workspace.id,
+            &workspace.owner_id,
+            &workspace.dir_name,
+        ))
+    }
+}
+
 #[async_trait]
-impl ArtifactSource for DirWorkspaceSource {
+impl ArtifactSource for StoreWorkspaceSource {
     async fn read(
         &self,
         workspace_id: Uuid,
         rel_path: &str,
     ) -> Result<Vec<u8>, ArtifactSourceError> {
-        let root = self.root_for(workspace_id);
-        let path = resolve_in(&root, rel_path)?;
-        let metadata = std::fs::metadata(&path).map_err(|err| io_error(rel_path, &err))?;
-        if metadata.is_dir() {
-            return Err(ArtifactSourceError::IsDirectory(rel_path.to_owned()));
-        }
-        std::fs::read(&path).map_err(|err| io_error(rel_path, &err))
+        let root = self.root_for(workspace_id).await?;
+        read_in(&root, rel_path)
     }
 
     async fn list(
@@ -181,20 +226,54 @@ impl ArtifactSource for DirWorkspaceSource {
         workspace_id: Uuid,
         rel_dir: &str,
     ) -> Result<Vec<String>, ArtifactSourceError> {
-        let root = self.root_for(workspace_id);
-        // 空 `rel_dir` = 工作区根目录（匿名公开面要列整棵树）；`read` 仍然拒绝空路径。
-        let dir = if rel_dir.is_empty() {
-            root
-        } else {
-            resolve_in(&root, rel_dir)?
-        };
-        if !dir.is_dir() {
-            return Err(ArtifactSourceError::NotFound(rel_dir.to_owned()));
-        }
-        let mut files = Vec::new();
-        walk_files(&dir, Path::new(""), &mut files);
-        files.sort();
-        Ok(files)
+        let root = self.root_for(workspace_id).await?;
+        list_in(&root, rel_dir)
+    }
+}
+
+/// 从已解析的根目录读一个文件（`DirWorkspaceSource` 与 `StoreWorkspaceSource` 共用）。
+fn read_in(root: &Path, rel_path: &str) -> Result<Vec<u8>, ArtifactSourceError> {
+    let path = resolve_in(root, rel_path)?;
+    let metadata = std::fs::metadata(&path).map_err(|err| io_error(rel_path, &err))?;
+    if metadata.is_dir() {
+        return Err(ArtifactSourceError::IsDirectory(rel_path.to_owned()));
+    }
+    std::fs::read(&path).map_err(|err| io_error(rel_path, &err))
+}
+
+/// 从已解析的根目录递归列文件。
+fn list_in(root: &Path, rel_dir: &str) -> Result<Vec<String>, ArtifactSourceError> {
+    // 空 `rel_dir` = 工作区根目录（匿名公开面要列整棵树）；`read` 仍然拒绝空路径。
+    let dir = if rel_dir.is_empty() {
+        root.to_path_buf()
+    } else {
+        resolve_in(root, rel_dir)?
+    };
+    if !dir.is_dir() {
+        return Err(ArtifactSourceError::NotFound(rel_dir.to_owned()));
+    }
+    let mut files = Vec::new();
+    walk_files(&dir, Path::new(""), &mut files);
+    files.sort();
+    Ok(files)
+}
+
+#[async_trait]
+impl ArtifactSource for DirWorkspaceSource {
+    async fn read(
+        &self,
+        workspace_id: Uuid,
+        rel_path: &str,
+    ) -> Result<Vec<u8>, ArtifactSourceError> {
+        read_in(&self.root_for(workspace_id), rel_path)
+    }
+
+    async fn list(
+        &self,
+        workspace_id: Uuid,
+        rel_dir: &str,
+    ) -> Result<Vec<String>, ArtifactSourceError> {
+        list_in(&self.root_for(workspace_id), rel_dir)
     }
 }
 

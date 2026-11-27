@@ -1,7 +1,7 @@
 //! 批次 1 的契约测试：workspaces CRUD + home/quota + 文件接口。
 //!
 //! 全部**不连数据库**：`AppState::new(settings, None)` 会落到内存存储；
-//! 文件确实落在 `TempDir/workspaces/<id>` 里（文件不建表，读写必须是真的）。
+//! 文件确实落在 `TempDir/workspaces/...` 里（文件不建表，读写必须是真的）。
 
 use std::path::{Path, PathBuf};
 
@@ -165,13 +165,15 @@ async fn create_then_get_workspace() {
     assert!(created["created_at"].as_str().is_some());
     assert!(created["updated_at"].as_str().is_some());
 
-    // root_path 由服务端决定：<data_dir>/workspaces/<id>，且目录真的建了。
+    // root_path 由服务端决定：<data_dir>/workspaces/<owner>/<dir_name>，且目录真的建了。
+    // P2.2 起目录名是名字的规范化拼写（不再用 id）。
     let root = created["root_path"]
         .as_str()
         .expect("root_path 必须是字符串");
+    assert_eq!(created["dir_name"], "研究", "新建时目录名 = 名字");
     assert!(
-        root.ends_with(&workspace_id),
-        "root_path 必须以 workspace id 结尾: {root}"
+        root.ends_with("/研究"),
+        "root_path 必须以 dir_name 结尾: {root}"
     );
     assert!(root.starts_with(&*harness.workspaces_dir().to_string_lossy()));
     assert!(Path::new(root).is_dir(), "建工作区必须建目录");
@@ -243,7 +245,11 @@ async fn update_workspace_renames_and_changes_access() {
     assert_eq!(updated["name"], "新名字");
     assert_eq!(updated["description"], "改过了");
     assert_eq!(updated["access"], "read_only");
-    assert_eq!(updated["root_path"], root, "改权限不能换根目录");
+    // P2.2：改名 = 改目录，root_path 跟着目录名走。
+    assert_eq!(updated["dir_name"], "新名字");
+    assert!(updated["root_path"].as_str().unwrap().ends_with("/新名字"));
+    assert!(!Path::new(&root).exists(), "旧目录应当被挪走");
+    assert!(Path::new(updated["root_path"].as_str().unwrap()).is_dir());
     assert_eq!(updated["id"], created["id"]);
 
     // 名字不能是空白。
@@ -336,7 +342,7 @@ async fn write_then_read_roundtrip() {
     assert_eq!(written["path"], "docs/a.txt");
     assert_eq!(written["size_bytes"], 18);
 
-    // 文件真的落在 <data_dir>/workspaces/<id>/docs/a.txt。
+    // 文件真的落在响应里的 root_path 下。
     let on_disk = Path::new(workspace["root_path"].as_str().unwrap()).join("docs/a.txt");
     assert_eq!(
         std::fs::read_to_string(&on_disk).expect("文件应存在"),

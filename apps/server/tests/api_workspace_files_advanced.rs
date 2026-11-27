@@ -27,8 +27,19 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn root_of(harness: &Harness, workspace_id: &str) -> PathBuf {
-    harness.path(&format!("workspaces/{workspace_id}"))
+/// 工作区根目录：P2.2 起按用户隔离（`workspaces/<owner>/<dir_name>`），
+/// 所以从详情接口拿服务端算出来的 `root_path`，不自己拼。
+async fn root_of(harness: &Harness, workspace_id: &str) -> PathBuf {
+    let (status, _, workspace) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{workspace}");
+    PathBuf::from(workspace["root_path"].as_str().expect("root_path"))
 }
 
 async fn init_upload(
@@ -315,7 +326,7 @@ async fn download_streams_file_over_eight_mib_with_content_length() {
     let harness = Harness::new();
     let workspace_id = id_of(&harness.create_workspace(ALICE, "download", None).await);
     let length = 8 * 1024 * 1024 + 13;
-    let root = root_of(&harness, &workspace_id);
+    let root = root_of(&harness, &workspace_id).await;
     std::fs::write(root.join("big.bin"), vec![7_u8; length]).expect("写大文件夹具");
 
     let (status, headers, body) = harness
@@ -355,7 +366,7 @@ async fn download_streams_file_over_eight_mib_with_content_length() {
 async fn download_rejects_directories_and_traversal() {
     let harness = Harness::new();
     let workspace_id = id_of(&harness.create_workspace(ALICE, "download-bad", None).await);
-    std::fs::create_dir_all(root_of(&harness, &workspace_id).join("docs")).unwrap();
+    std::fs::create_dir_all(root_of(&harness, &workspace_id).await.join("docs")).unwrap();
 
     let (status, _, body) = harness
         .raw(
@@ -556,7 +567,7 @@ async fn resolve_returns_normalized_relative_path() {
 async fn duplicate_copies_tree_but_not_agents_or_git() {
     let harness = Harness::new();
     let workspace_id = id_of(&harness.create_workspace(ALICE, "src", None).await);
-    let root = root_of(&harness, &workspace_id);
+    let root = root_of(&harness, &workspace_id).await;
     std::fs::write(root.join("a.txt"), "a").unwrap();
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/b.txt"), "bb").unwrap();
@@ -580,7 +591,7 @@ async fn duplicate_copies_tree_but_not_agents_or_git() {
         "新建类接口要回 Content-Location"
     );
     let copy_id = id_of(&copy);
-    let copy_root = root_of(&harness, &copy_id);
+    let copy_root = root_of(&harness, &copy_id).await;
     assert_eq!(
         std::fs::read_to_string(copy_root.join("a.txt")).unwrap(),
         "a"
@@ -598,7 +609,7 @@ async fn duplicate_copies_tree_but_not_agents_or_git() {
 async fn duplicate_over_limit_is_409_copy_too_large() {
     let harness = Harness::new();
     let workspace_id = id_of(&harness.create_workspace(ALICE, "huge", None).await);
-    let root = root_of(&harness, &workspace_id);
+    let root = root_of(&harness, &workspace_id).await;
     std::fs::create_dir_all(&root).unwrap();
     // 上限 5 000 文件：写 5 001 个，第 5 001 个必须触发 409。
     for index in 0..=5_000 {
@@ -627,7 +638,7 @@ async fn duplicate_over_limit_is_409_copy_too_large() {
 async fn refresh_recomputes_file_count_and_bytes() {
     let harness = Harness::new();
     let workspace_id = id_of(&harness.create_workspace(ALICE, "size", None).await);
-    let root = root_of(&harness, &workspace_id);
+    let root = root_of(&harness, &workspace_id).await;
     std::fs::write(root.join("a.txt"), "12345").unwrap();
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/b.txt"), "123").unwrap();
@@ -846,7 +857,7 @@ async fn events_cover_upload_and_duplicate() {
 async fn file_grant_rejects_directories() {
     let harness = Harness::new();
     let workspace_id = id_of(&harness.create_workspace(ALICE, "grant-dir", None).await);
-    std::fs::create_dir_all(root_of(&harness, &workspace_id).join("docs")).unwrap();
+    std::fs::create_dir_all(root_of(&harness, &workspace_id).await.join("docs")).unwrap();
 
     let (status, _, body) = harness
         .send(
@@ -980,7 +991,7 @@ async fn file_grant_cannot_write_and_caps_ttl() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        std::fs::read_to_string(root_of(&harness, &workspace_id).join("a.txt")).unwrap(),
+        std::fs::read_to_string(root_of(&harness, &workspace_id).await.join("a.txt")).unwrap(),
         "a",
         "文件内容不能被令牌改动"
     );
