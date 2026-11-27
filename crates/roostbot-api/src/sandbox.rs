@@ -177,11 +177,8 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
     }
 
     // 工作区决定默认 cwd（local 用宿主路径），所以两条路都要读一次线程。
-    let workspace_id = match state.stores.thread.load(thread_id).await {
-        Ok(stored) => match stored.thread {
-            Some(thread) => thread.workspace_id,
-            None => return None,
-        },
+    let workspace_id = match state.stores.thread.load_thread(thread_id).await {
+        Ok(thread) => thread?.workspace_id,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读线程失败，本回合不注册 run_command");
             return None;

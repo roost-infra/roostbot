@@ -82,9 +82,9 @@ pub async fn resolve_turn_bot(
     thread_id: ThreadId,
     workspace: Option<&Workspace>,
 ) -> Result<Option<Bot>, ApiError> {
-    let thread = match state.stores.thread.load(thread_id).await {
-        Ok(stored) => stored.thread,
-        // 新线程（首次发消息）：还没有行，谈不上"线程带身份"。
+    // 只要 `bot_id`：用元数据读，别把整条线程的 items 也读出来（每回合一次）。
+    let thread = match state.stores.thread.load_thread(thread_id).await {
+        Ok(thread) => thread,
         Err(StoreError::NotFound(_)) => None,
         Err(err) => return Err(err.into()),
     };
