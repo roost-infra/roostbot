@@ -3,6 +3,9 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 
 import { renderWithProviders } from '@/test/utils';
 
+// The managed-apps section is feature-gated; this file renders it as configured.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+
 vi.mock('../hooks', () => ({
   useConnectedApps: vi.fn(),
   useSaveComposioKey: vi.fn(),

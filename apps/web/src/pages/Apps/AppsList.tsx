@@ -17,6 +17,8 @@ import { ErrorBanner } from '@/components/ui/error-banner';
 import { ListSkeleton } from '@/components/mcp/McpPrimitives';
 import { useToast } from '@/components/ui/use-toast';
 import { failureText } from '@/lib/failureText';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
+import { FeatureOff } from '@/components/FeatureOff';
 import { useConnectedApps, useConnectConnectedApp, useDisconnectConnectedAccount, useSaveComposioKey } from './hooks';
 import type { ConnectedApp, ConnectedAppsStatus } from './api';
 import './Apps.css';
@@ -120,6 +122,10 @@ function AppCard({
 export function AppsList() {
   const { t } = useTranslation();
   const { toast } = useToast();
+  // The managed-apps section exists only when the integration is configured.
+  // Off, no request goes out (the hook is disabled) and the section says so
+  // instead of showing the setup form as if this deployment supported it.
+  const connectedAppsEnabled = useFeatureEnabled('connected_apps');
   const query = useConnectedApps();
   const saveKey = useSaveComposioKey();
   const connect = useConnectConnectedApp();
@@ -185,6 +191,10 @@ export function AppsList() {
 
   const showSetup = !configured || editingKey;
   const busy = saveKey.isPending || connect.isPending || disconnect.isPending;
+
+  if (!connectedAppsEnabled) {
+    return <FeatureOff hint={t('apps.notEnabled')} />;
+  }
 
   return (
     <>

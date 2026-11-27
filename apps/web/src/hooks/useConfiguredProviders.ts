@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { useQueries, useQuery, type UseQueryResult } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/queryKeys';
 import { useApiKeys } from './useApiKeys';
+import { useFeatureEnabled } from './useFeatures';
 import {
   getOAuthStatus,
   SUBSCRIPTIONS,
@@ -41,10 +42,13 @@ export interface ConfiguredProvider {
   parent_provider?: string;
 }
 
-function statusQuery(provider: SubscriptionProvider) {
+function statusQuery(provider: SubscriptionProvider, enabled: boolean) {
   return {
     queryKey: queryKeys.oauth.status(subscriptionKey(provider)),
     queryFn: () => getOAuthStatus(provider),
+    // /oauth/{provider}/status answers 503 until the subscription integration
+    // is configured. Disabled, the query stays idle: no request, no error row.
+    enabled,
     staleTime: 60_000,
     retry: false,
   };
@@ -52,7 +56,8 @@ function statusQuery(provider: SubscriptionProvider) {
 
 /** One subscription's status, from the cache every surface that shows it shares. */
 export function useOAuthStatus(provider: SubscriptionProvider) {
-  return useQuery(statusQuery(provider));
+  const oauthEnabled = useFeatureEnabled('oauth');
+  return useQuery(statusQuery(provider, oauthEnabled));
 }
 
 // Module scope, so useQueries reruns it only when a status changes.
@@ -69,8 +74,12 @@ const combineStatuses = (results: UseQueryResult<OAuthStatus>[]) => ({
  */
 export function useConfiguredProviders() {
   const { apiKeys, isLoading: keysLoading } = useApiKeys();
+  // One flag for the three subscription statuses: with `oauth` off the whole
+  // feature is unconfigured upstream, so none of the three is requested (each
+  // one alone would 503 on every surface that lists providers).
+  const oauthEnabled = useFeatureEnabled('oauth');
   const oauth = useQueries({
-    queries: SUBSCRIPTIONS.map((s) => statusQuery(s.provider)),
+    queries: SUBSCRIPTIONS.map((s) => statusQuery(s.provider, oauthEnabled)),
     combine: combineStatuses,
   });
   const { statuses } = oauth;

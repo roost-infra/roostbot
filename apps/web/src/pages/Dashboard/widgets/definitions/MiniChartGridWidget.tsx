@@ -180,7 +180,13 @@ function MiniChartGridWidget({ instance }: WidgetRenderProps<MiniChartGridConfig
   // coalesced snapshot request for all ≤18 symbols, shared with the watchlist /
   // portfolio widgets). Folded in at render only — the daily-bar delta baseline
   // in `sparkStateRef` stays REST-owned so the merge never sees a live value.
-  const { quotes } = useQuotes(effectiveSymbols, { staleTime: 30_000, refetchInterval: 60_000 });
+  // The live overlay is a /market-data snapshot read, gated in the quote layer
+  // by the `market` feature. The 30-day daily-bar series above still renders —
+  // it is a different upstream (bars).
+  const { quotes } = useQuotes(effectiveSymbols, {
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+  });
 
   const { data, isLoading } = useQuery<CellData[]>({
     queryKey: ['mini-chart-grid', effectiveSymbols.join(',')],

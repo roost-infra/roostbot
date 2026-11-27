@@ -9,6 +9,7 @@
  *   unsubscribe(symbols)  unsubscribe from symbol aggregates
  */
 import { useState, useRef, useCallback, useEffect } from 'react';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { useQueryClient } from '@tanstack/react-query';
 import { getMarketDataWSUrl } from '../utils/api';
 import { getAccessToken } from '@/lib/authToken';
@@ -28,6 +29,8 @@ const HIDDEN_CLOSE_DELAY_MS = 60000; // close 60s after page hidden
 // keepalives after the close, so its being connected says nothing about data.
 const TICK_MAX_AGE_MS = 5 * 60000;
 const TICK_SWEEP_MS = 30000;
+/** What a feature-off hook exposes: no prints, whatever an old socket buffered. */
+const EMPTY_PRICES: Map<string, PriceUpdate> = new Map();
 
 // The feed spells a US class share as Massive does (BRK.B) whichever spelling
 // subscribed to it (BRK-B), so a print belongs to each subscribed spelling.
@@ -85,10 +88,16 @@ interface SessionData {
 
 export default function useMarketDataWS(): UseMarketDataWSReturn {
   const queryClient = useQueryClient();
+  // The realtime feed is the `market` feature's upstream. With it off there is
+  // no aggregates endpoint to connect to (the preflight status route 404s and
+  // the handshake is refused), so the hook never opens a socket.
+  const marketEnabled = useFeatureEnabled('market');
   const [prices, setPrices] = useState<Map<string, PriceUpdate>>(() => new Map());
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [dataLevel, setDataLevel] = useState<DataLevel>(null);
-  const [ginlixDataEnabled, setGinlixDataEnabled] = useState(true); // assume enabled until preflight says otherwise
+  // Fail closed on the feature flag: with market data off the feed starts
+  // disabled, and the connect effect turns it on only if the flag says so.
+  const [ginlixDataEnabled, setGinlixDataEnabled] = useState(marketEnabled);
 
   const wsRef = useRef<WebSocket | null>(null);
   const subscribedRef = useRef<Map<string, number>>(new Map()); // symbol → refCount
@@ -258,9 +267,10 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   }, []);
 
   const connect = useCallback(async (): Promise<void> => {
-    if (disabledRef.current || !mountedRef.current) return;
+    if (!marketEnabled || disabledRef.current || !mountedRef.current) return;
     if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) return;
 
+    setGinlixDataEnabled(true);
     setConnectionStatus('connecting');
     intentionalCloseRef.current = false;
 
@@ -366,7 +376,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       // onerror is always followed by onclose — onclose handles reconnect/disable
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [processMessage, resetStaleTimer, checkEndpointAvailable]);
+  }, [processMessage, resetStaleTimer, checkEndpointAvailable, marketEnabled]);
 
   const scheduleReconnect = useCallback((): void => {
     if (disabledRef.current || !mountedRef.current) return;
@@ -435,16 +445,26 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     }
   }, []);
 
-  // Auto-connect on mount
+  // Auto-connect on mount — and only while the market feature is on. Turning
+  // it off tears the socket down; turning it back on connects again.
   useEffect(() => {
     mountedRef.current = true;
+    if (!marketEnabled) {
+      disabledRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }
+    disabledRef.current = false;
+    // `connect` is the stateful half; kept out of the effect body so this
+    // branch does no synchronous setState (the off state is derived below).
     connect();
     return () => {
       mountedRef.current = false;
       disconnect();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [marketEnabled]);
 
   // Drop prints past TICK_MAX_AGE_MS, so a symbol that stopped trading (the
   // close, a halt, a thin name) falls back to its quote row instead of
@@ -487,5 +507,14 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     };
   }, [connect, disconnect]);
 
-  return { prices, connectionStatus, dataLevel, ginlixDataEnabled, subscribe, unsubscribe };
+  // With the feature off the surface reads as disabled even before/without the
+  // (stateful) connect path: fail closed on the flag itself.
+  return {
+    prices: marketEnabled ? prices : EMPTY_PRICES,
+    connectionStatus: marketEnabled ? connectionStatus : 'disabled',
+    dataLevel,
+    ginlixDataEnabled: marketEnabled && ginlixDataEnabled,
+    subscribe,
+    unsubscribe,
+  };
 }

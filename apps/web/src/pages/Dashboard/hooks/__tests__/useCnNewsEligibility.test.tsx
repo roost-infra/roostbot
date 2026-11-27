@@ -31,6 +31,14 @@ vi.mock('../useCnNewsEligibility', async (importOriginal) => ({
   useCnNewsEligibility: vi.fn(),
 }));
 
+// The news feeds are feature-gated; this file pins provider selection while the
+// capability is configured.
+vi.mock('@/hooks/useFeatures', () => ({
+  useFeatureEnabled: () => true,
+  useFeatures: () => ({ isPending: false, data: [] }),
+  isFeatureEnabled: () => true,
+}));
+
 import { getNews, getIndex } from '../../utils/api';
 import { getSnapshotIndexes } from '@/lib/quotes/snapshotApi';
 import { fetchMarketStatus } from '@/lib/marketUtils';

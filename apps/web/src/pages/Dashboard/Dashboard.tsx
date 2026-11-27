@@ -19,7 +19,9 @@ import { DashboardGrid } from './widgets/framework/DashboardGrid';
 import { DashboardStack } from './widgets/framework/DashboardStack';
 import { AddWidgetDialog } from './widgets/framework/AddWidgetDialog';
 import { PresetsDialog } from './widgets/framework/PresetsDialog';
-import { getWidget, widgetPlugin } from './widgets/framework/WidgetRegistry';
+import { getWidget } from './widgets/framework/WidgetRegistry';
+import { filterVisibleWidgets } from './widgets/framework/visibility';
+import { useFeatures } from '@/hooks/useFeatures';
 import { defaultLayout } from './widgets/presets';
 import { placeAtBottom } from './widgets/framework/reconcile';
 import { newWidgetId } from './widgets/framework/ids';
@@ -54,15 +56,14 @@ function DashboardPage({ marketEnabled, enabledPlugins, dashboardPrefs }: Dashbo
   const isMobile = useIsMobile();
   const { showPersonalizationBanner, setShowPersonalizationBanner } = useOnboarding();
   const { prefs, update, applyPreset, resetToDefault, editable } = dashboardPrefs;
-  // A user who turned the market plugin off still has its widgets in saved
+  // A user who turned a plugin or feature off still has its widgets in saved
   // preferences. Hide those cells without rewriting the saved layout, so
-  // turning the plugin back on restores them.
+  // turning the switch back on restores them. A widget with a `requiredFeature`
+  // is not mounted at all while the flag is off, so its data hooks (and the
+  // request to an unconfigured upstream) never run.
+  const { data: features } = useFeatures();
   const visiblePrefs = (() => {
-    if (marketEnabled) return prefs;
-    const widgets = prefs.widgets.filter((widget) => {
-      const owner = widgetPlugin(widget.type);
-      return !owner || enabledPlugins.has(owner);
-    });
+    const widgets = filterVisibleWidgets(prefs.widgets, { enabledPlugins, features });
     if (widgets.length === prefs.widgets.length) return prefs;
     if (widgets.length === 0) return defaultLayout('assistant');
     return { ...prefs, widgets };

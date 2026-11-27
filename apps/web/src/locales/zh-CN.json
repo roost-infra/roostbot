@@ -34,7 +34,11 @@
     "failed": "失败",
     "language": "语言",
     "languageCurrent": "语言：{{language}}",
-    "optional": "（可选）"
+    "optional": "（可选）",
+    "featureOff": {
+      "title": "未启用",
+      "description": "此能力尚未在服务端配置。"
+    }
   },
   "auth": {
     "login": "登录",
@@ -968,7 +972,8 @@
         "cnInfo": "当前市场为 A 股，热力图使用本地 A 股 ETF 行情；只有切到美股时才使用 TradingView 的美股 ETF 数据。",
         "cnBroad": "宽基",
         "cnSector": "行业",
-        "cnTheme": "主题与跨境"
+        "cnTheme": "主题与跨境",
+        "notEnabled": "服务端未配置行情数据。"
       },
       "economicEvents": {
         "title": "财经日历",
@@ -1129,7 +1134,8 @@
         "title": "市场概览",
         "description": "主要指数实时磁贴，附缩略走势图。",
         "noChartData": "暂无图表数据",
-        "showIndex": "显示 {{name}}"
+        "showIndex": "显示 {{name}}",
+        "notEnabled": "服务端未配置行情数据。"
       },
       "insightBrief": {
         "title": "AI 每日简报",
@@ -1201,7 +1207,8 @@
         "summary": "{{count}} 个标的 · {{days}}天",
         "empty": "暂无数据",
         "symbols": "标的",
-        "symbolsPlaceholder": "添加标的（按回车）"
+        "symbolsPlaceholder": "添加标的（按回车）",
+        "notEnabled": "服务端未配置行情数据。"
       },
       "chart": {
         "title": "价格图表",
@@ -7657,7 +7664,8 @@
       "event": "事件",
       "risk": "风控",
       "investor": "投资大佬"
-    }
+    },
+    "notEnabled": "服务端未配置 Bot 市场。"
   },
   "apps": {
     "shell": {
@@ -7702,7 +7710,8 @@
     "popupNote": "浏览器拦截了授权窗口；允许本站弹窗后重试。",
     "authorizeTitle": "授权 {{name}}",
     "authorizeNote": "在浏览器里完成授权，然后回来刷新。",
-    "footnote": "上游 token 留在 Composio；dsalpha 只在你的 vault 里保存项目 Key。工具通过 composio 连接器提供给 Bot。"
+    "footnote": "上游 token 留在 Composio；dsalpha 只在你的 vault 里保存项目 Key。工具通过 composio 连接器提供给 Bot。",
+    "notEnabled": "服务端未配置连接应用。"
   },
   "linkMenu": {
     "openInBrowser": "在 Agent 浏览器中打开",

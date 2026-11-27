@@ -164,6 +164,8 @@ export function useWatchlistData() {
     [items]
   );
 
+  // Gated in the quote layer: with the `market` feature off no snapshot request
+  // goes out and the rows simply have no live price.
   const { quotes, isLoading: quotesLoading, refetch: refetchQuotes } = useQuotes(symbols, {
     staleTime: 1000 * 30,
     refetchInterval: 60000,

@@ -34,7 +34,11 @@
     "failed": "Failed",
     "language": "Language",
     "languageCurrent": "Language: {{language}}",
-    "optional": "(Optional)"
+    "optional": "(Optional)",
+    "featureOff": {
+      "title": "Not enabled",
+      "description": "This capability is not configured on this deployment yet."
+    }
   },
   "auth": {
     "login": "Sign in",
@@ -920,7 +924,8 @@
         "cnInfo": "The dashboard is on CN, so this board uses local A-share ETF quotes. TradingView US ETF data is used only in the US market.",
         "cnBroad": "Broad",
         "cnSector": "Sector",
-        "cnTheme": "Theme & cross-border"
+        "cnTheme": "Theme & cross-border",
+        "notEnabled": "Market data is not configured on this server."
       },
       "economicEvents": {
         "title": "Economic Calendar",
@@ -1081,7 +1086,8 @@
         "title": "Markets Overview",
         "description": "Live tiles for major indices with sparklines.",
         "noChartData": "No chart data",
-        "showIndex": "Show {{name}}"
+        "showIndex": "Show {{name}}",
+        "notEnabled": "Market data is not configured on this server."
       },
       "insightBrief": {
         "title": "AI Daily Brief",
@@ -1153,7 +1159,8 @@
         "summary": "{{count}} symbols · {{days}}d",
         "empty": "No data available",
         "symbols": "Symbols",
-        "symbolsPlaceholder": "Add a symbol (Enter)"
+        "symbolsPlaceholder": "Add a symbol (Enter)",
+        "notEnabled": "Market data is not configured on this server."
       },
       "chart": {
         "title": "Price Chart",
@@ -7739,7 +7746,8 @@
       "event": "Events",
       "risk": "Risk",
       "investor": "Investor minds"
-    }
+    },
+    "notEnabled": "The bot market is not configured on this server."
   },
   "apps": {
     "shell": {
@@ -7784,7 +7792,8 @@
     "popupNote": "Your browser blocked the authorization window; allow popups for this site and try again.",
     "authorizeTitle": "Authorize {{name}}",
     "authorizeNote": "Finish in the browser, then come back and refresh.",
-    "footnote": "Provider tokens stay with Composio; dsalpha only keeps the project key in your vault. Tools appear to your bots through the composio connector."
+    "footnote": "Provider tokens stay with Composio; dsalpha only keeps the project key in your vault. Tools appear to your bots through the composio connector.",
+    "notEnabled": "Connected apps are not configured on this server."
   },
   "linkMenu": {
     "openInBrowser": "Open in agent browser",

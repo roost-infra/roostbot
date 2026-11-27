@@ -110,6 +110,8 @@ export function usePortfolioData() {
     [holdings]
   );
 
+  // The quote layer is gated on the `market` feature centrally; off, holdings
+  // list without live prices rather than generating 503s.
   const { quotes, isLoading: quotesLoading, refetch: refetchQuotes } = useQuotes(symbols, {
     staleTime: 1000 * 30,
     refetchInterval: 60000,

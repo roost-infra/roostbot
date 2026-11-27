@@ -51,6 +51,13 @@ export interface WidgetDefinition<C = unknown> {
   settingsComponent?: ComponentType<WidgetSettingsProps<C>>;
   singleton?: boolean;
   /**
+   * Feature flag this widget needs. Off (or absent while the flags load), the
+   * dashboard leaves the widget out of the grid instead of mounting it — the
+   * rule for surfaces whose endpoint would answer 503 upstream-unconfigured.
+   * A widget that should instead say "not enabled" in place does its own gate.
+   */
+  requiredFeature?: string;
+  /**
    * When true, the widget opts out of manual vertical resize: its cell height
    * is driven entirely by whatever it reports to `fitHeight`. The grid locks
    * `minH === maxH === measured-rows` so the resize grip can't stretch the
