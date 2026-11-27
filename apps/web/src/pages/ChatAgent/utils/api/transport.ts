@@ -5,6 +5,8 @@
  */
 import { api } from '@/api/client';
 import { getAuthHeaders } from '@/lib/authToken';
+import type { RoostbotFrameWithEvent } from '@/lib/roostbot/frames';
+import { projectFrame, type FrontendEvent } from '@/lib/roostbot/projectFrame';
 import { holdReload } from '@/lib/reloadHolds';
 import { RUN_STREAM_BEAT_MS, watchStreamSilence, type StreamSilenceWatch } from '@/lib/streamSilence';
 
@@ -28,6 +30,16 @@ export function parseRunIdFromContentLocation(
   contentLocation: string | null | undefined,
 ): string | null {
   if (!contentLocation) return null;
+  // roostbot answers a send with `Content-Location: /api/v1/runs/{run_id}`: the
+  // run id is the last path segment, not a query parameter.
+  const path = /\/runs\/([^/?#]+)\/?$/.exec(contentLocation.split('?')[0]);
+  if (path) {
+    try {
+      return decodeURIComponent(path[1]);
+    } catch {
+      return path[1];
+    }
+  }
   const qIdx = contentLocation.indexOf('?');
   if (qIdx === -1) return null;
   try {
@@ -310,3 +322,46 @@ function duplicateRequestError(frame: Record<string, unknown>): Error & { status
   }
   return Object.assign(new Error(message || 'HTTP error! status: 409'), { status: 409, errorInfo });
 }
+
+/**
+ * Our own stream (`GET /threads/{id}/events?run_id=…`), read through the same
+ * SSE parser as every other stream here.
+ *
+ * The parser hands `onEvent` the parsed `data` object with two additions:
+ * `event` (the `event:` line — our notification type name) and `_eventId`
+ * (the `id:` line; `run:<run_id>#<seq>` does not parse as an int, so it stays
+ * the cursor string). `projectFrame` is the only thing that knows what our
+ * frames mean: it turns one frame into 0..n dsalpha events, and those are what
+ * `onEvent` receives. Nothing else in the app parses our wire format.
+ */
+export async function streamRoostbot(
+  url: string,
+  opts: RequestInit,
+  onEvent: (event: FrontendEvent) => void,
+  onHeaders?: (contentLocation: string | null) => void,
+): Promise<StreamResult> {
+  // `item_delta` names no kind on the wire, so remember each item's kind from the
+  // frame that opened it and hand it to the projector. This is the stream's own
+  // state, not the projection's: `projectFrame` stays a pure function.
+  const kinds = new Map<string, string>();
+  return await streamFetch(
+    url,
+    opts,
+    (payload) => {
+      const frame = payload as RoostbotFrameWithEvent;
+      const item = frame.item as { id?: unknown; type?: unknown } | undefined;
+      if (item && typeof item.id === 'string' && typeof item.type === 'string') {
+        kinds.set(item.id, item.type);
+      }
+      const itemId = typeof frame.item_id === 'string' ? frame.item_id : undefined;
+      const hint = itemId !== undefined ? { itemKind: kinds.get(itemId) } : undefined;
+      // One frame can yield several events (e.g. a plan update, or a turn's
+      // terminal frame); zero means the frame carries nothing this view draws.
+      for (const event of projectFrame(frame, hint)) onEvent(event);
+    },
+    onHeaders,
+    // The server keepalives every 15s, so silence past the bound is a dead socket.
+    { beatMs: RUN_STREAM_BEAT_MS },
+  );
+}
+

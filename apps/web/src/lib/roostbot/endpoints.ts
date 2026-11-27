@@ -9,6 +9,8 @@
 export const API_BASE: string = import.meta.env.VITE_API_BASE_URL ?? '';
 
 export const paths = {
+  /** GET：线程列表；POST：建线程（201 + `Content-Location: /api/v1/threads/{id}`）。 */
+  threads: () => '/api/v1/threads',
   /** GET：历史（items 分页，游标是线程内 seq）。 */
   thread: (threadId: string) => `/api/v1/threads/${threadId}`,
   /** POST：发消息；202 + `Content-Location: /api/v1/runs/{run_id}`。 */

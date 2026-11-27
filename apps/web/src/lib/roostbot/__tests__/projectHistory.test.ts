@@ -1,0 +1,131 @@
+// @vitest-environment node
+/**
+ * `projectHistory`: our stored items → the same event sequence a live turn
+ * produces, so a refresh rebuilds the transcript through one handler chain.
+ *
+ * The assertions are about the **order** and the **envelope**
+ * (`turn_index` / `role`), because that is what the replay handler
+ * (`session/history/replayHistory.ts`) keys its bubbles on.
+ */
+import { describe, expect, it } from 'vitest';
+import { projectHistory } from '../projectHistory';
+import { storedItem } from './fixtures';
+
+/** One turn of a real transcript: user, reply, a tool pair, the closing reply. */
+const items = [
+  storedItem(1, 'user_message', { text: 'hi' }, { id: 'u1', turn_id: 'turn-1' }),
+  storedItem(2, 'agent_message', { text: 'let me look' }, { id: 'a1', turn_id: 'turn-1' }),
+  storedItem(3, 'tool_call', { call_id: 'call-1', name: 'web_search', args: { q: 'rust' } }, { id: 'tc1', turn_id: 'turn-1' }),
+  storedItem(4, 'tool_result', { call_id: 'call-1', ok: true, preview: '3 hits' }, { id: 'tr1', turn_id: 'turn-1' }),
+  storedItem(5, 'agent_message', { text: 'done' }, { id: 'a2', turn_id: 'turn-1' }),
+  storedItem(6, 'user_message', { text: 'again' }, { id: 'u2', turn_id: 'turn-2' }),
+  storedItem(7, 'agent_message', { text: 'ok' }, { id: 'a3', turn_id: 'turn-2' }),
+];
+
+describe('history: the event sequence', () => {
+  const events = projectHistory(items, 'thread-1');
+
+  it('opens with metadata and closes with finish', () => {
+    expect(events[0]).toMatchObject({ event: 'metadata', thread_id: 'thread-1' });
+    expect(events[events.length - 1]).toMatchObject({ event: 'finish', finish_reason: 'stop' });
+  });
+
+  it('keeps the transcript order: user → assistant → tool call → result → assistant', () => {
+    expect(events.slice(1, -1).map((e) => e.event)).toEqual([
+      'user_message',
+      'message_chunk',
+      'tool_calls',
+      'tool_call_result',
+      'message_chunk',
+      'user_message',
+      'message_chunk',
+    ]);
+  });
+
+  it('numbers the turns, and stamps every event with its own seq', () => {
+    const body = events.slice(1, -1);
+    expect(body.map((e) => e.turn_index)).toEqual([1, 1, 1, 1, 1, 2, 2]);
+    expect(body.map((e) => e._eventId)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  it('carries the roles each handler branch requires', () => {
+    const [user, chunk, call, result] = events.slice(1, 5);
+    expect(user).toMatchObject({ role: 'user', content: 'hi' });
+    // The replay processor only reads a `message_chunk` whose role is assistant.
+    expect(chunk).toMatchObject({ role: 'assistant', content_type: 'text', content: 'let me look' });
+    expect(call).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'call-1', name: 'web_search', args: { q: 'rust' } }] });
+    expect(result).toMatchObject({ role: 'tool', tool_call_id: 'call-1', status: 'success', content: '3 hits' });
+  });
+
+  it('pairs every call with its result, in order', () => {
+    const calls = events.filter((e) => e.event === 'tool_calls');
+    const results = events.filter((e) => e.event === 'tool_call_result');
+    expect(calls).toHaveLength(results.length);
+    calls.forEach((_, i) => {
+      expect((calls[i].tool_calls as { id: string }[])[0].id).toBe(results[i].tool_call_id);
+      // A result after its call, never before: the handler skips orphan results.
+      expect(events.indexOf(results[i] as never)).toBeGreaterThan(events.indexOf(calls[i] as never));
+    });
+  });
+
+  it('sorts by seq, not by the array it was handed', () => {
+    const shuffled = [items[4], items[1], items[0], items[3], items[2], items[5], items[6]];
+    expect(projectHistory(shuffled, 'thread-1')).toEqual(events);
+  });
+});
+
+describe('history: shapes the live stream also produces', () => {
+  it('opens a reasoning block, fills it once and closes it', () => {
+    const events = projectHistory([
+      storedItem(1, 'user_message', { text: 'hi' }),
+      storedItem(2, 'reasoning', { text: 'thinking…' }, { id: 'r1' }),
+      storedItem(3, 'agent_message', { text: 'answer' }, { id: 'a1' }),
+    ], 'thread-1');
+    expect(events.filter((e) => e.event === 'message_chunk').map((e) => [e.content_type, e.content])).toEqual([
+      ['reasoning_signal', 'start'],
+      ['reasoning', 'thinking…'],
+      ['reasoning_signal', 'complete'],
+      ['text', 'answer'],
+    ]);
+  });
+
+  it('renders a pending approval as an interrupt and skips the answered one', () => {
+    const events = projectHistory([
+      storedItem(1, 'user_message', { text: 'buy it' }),
+      storedItem(2, 'approval_request', {
+        reason: '需要确认 mcp__broker__place_order', payload: { qty: 1 }, decision: null,
+      }, { id: 'ap-1' }),
+      storedItem(3, 'approval_request', {
+        reason: '需要确认 mcp__broker__place_order', payload: { qty: 1 }, decision: 'approve',
+      }, { id: 'ap-2' }),
+      storedItem(4, 'tool_call', { call_id: 'c1', name: 'mcp__broker__place_order', args: { qty: 1 } }),
+      storedItem(5, 'tool_result', { call_id: 'c1', ok: true, preview: 'placed' }),
+    ], 'thread-1');
+    const interrupts = events.filter((e) => e.event === 'interrupt');
+    expect(interrupts).toHaveLength(1);
+    expect(interrupts[0]).toMatchObject({ interrupt_id: 'ap-1', turn_index: 1 });
+  });
+
+  it('keeps a cancelled call visible as a failed result', () => {
+    const events = projectHistory([
+      storedItem(1, 'user_message', { text: 'go' }),
+      storedItem(2, 'tool_call', { call_id: 'c1', name: 'run_command', args: { cmd: 'ls' } }),
+      storedItem(3, 'tool_result', { call_id: 'c1', ok: false, preview: '已取消（user）' }),
+    ], 'thread-1');
+    expect(events.find((e) => e.event === 'tool_call_result')).toMatchObject({
+      tool_call_id: 'c1', status: 'error', content: '已取消（user）',
+    });
+  });
+
+  it('opens a turn head when a page cut it off, and draws nothing for it', () => {
+    // A second page can start mid-turn: the reply's items are there, its user
+    // message is not. The replay handler needs the opener to create the pair.
+    const events = projectHistory([storedItem(9, 'agent_message', { text: 'tail' }, { turn_id: 'turn-9' })], 'thread-1');
+    expect(events.slice(1, -1).map((e) => e.event)).toEqual(['user_message', 'message_chunk']);
+    expect(events[1]).toMatchObject({ content: '', turn_index: 1 });
+  });
+
+  it('is empty-safe: a thread with no items still opens and closes', () => {
+    expect(projectHistory([], 'thread-1').map((e) => e.event)).toEqual(['metadata', 'finish']);
+  });
+});
