@@ -36,6 +36,26 @@ pub const MCP_OAUTH_SCOPE_ENV: &str = "ROOSTBOT_MCP_OAUTH_SCOPE";
 /// 待授权 `state` 的有效期（秒）。回包原样告诉前端，避免它猜。
 pub const MCP_OAUTH_STATE_TTL_SECONDS: u64 = 600;
 
+/// 一条内置 MCP server 声明的 vault 凭据元数据。
+///
+/// 与 dsalpa 的 `VaultBlueprint` 同形：**纯元数据，不碰值**。用于
+/// `GET /api/v1/mcp/vault/blueprints` 的 "recommended but not set" 列表，
+/// 让用户不必翻文档就知道某个集成需要哪个 secret 名。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultBlueprint {
+    /// 就是 vault 里的 secret 名（同一个名字的多个声明是别名，`used_by` 合并）。
+    pub name: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub docs_url: Option<String>,
+    /// 前端对**值**做校验的提示（后端永不拿它跑明文）。
+    #[serde(default)]
+    pub regex: Option<String>,
+}
+
 /// 一条内置 MCP server 的静态声明。**不含密钥**。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuiltinMcpServer {
@@ -52,6 +72,9 @@ pub struct BuiltinMcpServer {
     /// 进程级开关：`false` 表示这个部署不启用它（同名条目仍可存在）。
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// 这个 server 期望用户在 vault 里配的凭据（**只有元数据**）。
+    #[serde(default)]
+    pub vault_blueprints: Vec<VaultBlueprint>,
 }
 
 const fn default_enabled() -> bool {
@@ -131,6 +154,14 @@ impl BuiltinMcpCatalog {
                 }
                 _ => {}
             }
+            for blueprint in &server.vault_blueprints {
+                if !valid_vault_blueprint_name(&blueprint.name) {
+                    return Err(format!(
+                        "内置 MCP {} 的 vault blueprint 名字非法: {}",
+                        server.name, blueprint.name
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -159,6 +190,17 @@ impl BuiltinMcpCatalog {
 
 /// 清单路径：`ROOSTBOT_BUILTIN_MCP_PATH` 优先，否则 `models.json` 的同级目录。
 #[must_use]
+/// vault secret 名：与 roostbot-api 的 `SECRET_NAME_PATTERN` 同一规则。
+fn valid_vault_blueprint_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    name.len() <= 64
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
 pub fn builtin_mcp_path() -> PathBuf {
     if let Ok(raw) = std::env::var(BUILTIN_MCP_PATH_ENV)
         && !raw.trim().is_empty()

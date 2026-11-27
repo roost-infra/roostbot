@@ -100,23 +100,30 @@ create table mcp_builtin_enabled (
     primary key (user_id, name)
 );
 
-create table mcp_vault_secrets (
-    workspace_id uuid not null references workspaces (id) on delete cascade,
-    name         text not null,
-    ciphertext   bytea not null,
-    fingerprint  text not null,
-    created_at   timestamptz not null default now(),
-    primary key (workspace_id, name)
+-- 0030 起：一个用户的密钥被他的所有工作区共享。
+create table user_vault_secrets (
+    user_id     text not null,
+    name        text not null,
+    value       bytea not null,          -- SecretBox 密文（v1:<nonce>:<ct>）
+    fingerprint text not null,
+    description text not null default '',
+    created_at  timestamptz not null default now(),
+    updated_at  timestamptz not null default now(),
+    primary key (user_id, name)          -- 上限 50 由存储层 enforce
 );
 ```
 
-**密钥只存引用**：`env_refs` / `header_refs` 里是 secret 名，值在 `mcp_vault_secrets`
-（密文 + 指纹，永不回显）。runner 启动 MCP 时按引用取明文注入环境变量。
+**作用域是用户级**：`/mcp/vault/secrets?workspace_id=…` 的路径沿用以兼容旧契约，
+但 `workspace_id` 只影响响应的形状；值按 Bearer 的 `user_id` 落库，被该用户所有
+工作区共享。0030 迁移把旧的 `mcp_vault_secrets` 按 `workspaces.user_id` 上卷
+（同名取 `created_at` 最新），旧表保留只读、不再读写。
 
-**用户级没有独立的 vault**：本仓库的 vault 仍是工作区级（`(workspace_id, name)`）。
-所以用户级 server 的引用只能按"该用户**任一**工作区里存在这个名字"校验
-（`PATCH .../binding` 与创建/导入都走同一条规则）；继承到另一个工作区时，若那边
-没有同名 secret，运行期会解析失败。这是本批次刻意的取舍，不新增用户级 vault。
+**密钥只存引用**：`env_refs` / `header_refs` 里是 secret 名，值在 `user_vault_secrets`
+（密文 + 指纹，永不回显）。runner 启动 MCP 时按引用取明文写入**本 run** 的受限文件
+（0600 / 目录 0700，run 结束删除），且只写该工作区启用 server 实际引用的名字。
+
+**用户级 vault 是唯一真相**：用户级 server 的引用校验直接查 `user_vault_secrets`，
+不再按"任一工作区存在"将就。
 
 **"binding" 就是 vault 引用**：没有第二张绑定表，`PATCH .../binding` 改的就是
 `env_refs` / `header_refs` 两列——一份真相。
@@ -166,6 +173,22 @@ POST   /v1/mcp/servers/import                        批量导入（原子）
 `POST .../import` 与工作区级同一条原子规则：先整批校验（名字 / transport /
 必填 / 引用 / 批次内重名），任何一条非法返回第一个错误位置且**一条都不落库**。
 存储层同样在一个事务里写入（单用户上限 20）。
+
+### 3.2.1 用户级 vault（5 条）
+
+```text
+GET    /v1/mcp/vault/secrets?workspace_id=…            列（name / fingerprint / created_at，永不回显明文）
+POST   /v1/mcp/vault/secrets?workspace_id=…            建（409 secret_exists / too_many_secrets）
+PUT    /v1/mcp/vault/secrets/{name}?workspace_id=…     覆写
+DELETE /v1/mcp/vault/secrets/{name}?workspace_id=…     删（204）
+GET    /v1/mcp/vault/blueprints                        "建议配置但尚未配置"的元数据列表
+```
+
+`/blueprints` 只从内置清单的 `vault_blueprints` 与已启用插件的
+`mcpServers.*.env` / `.headers` **键名**收集；没有声明 → `200 []`。形状：
+`{name, label?, description?, regex?, docs_url?, used_by: [server…], configured}`；
+`configured` 来自当前用户已有的 secret 名，不建第二张表。
+`GET /v1/mcp/vault/secrets/{name}/reveal` **永不做**（明文不出控制面）。
 
 ### 3.3 内置目录（3 条，批次 5b，已实现）
 
@@ -314,4 +337,5 @@ MCP 工具是**外部能力**，比平台工具更不可控。规则：
    本批次只有 `oauth/start` 的 200/503。
 3. 单个作用区的 MCP server 数量上限（工作区级与用户级都是 20）。
 4. MCP 工具调用的体积上限（结果太大要截断，走工具的通用截断策略即可）。
-5. 用户级 vault：现在没有，用户级 server 的引用按"任一工作区存在"校验（§2）。
+5. ~~用户级 vault：现在没有~~ → 0030 起是用户级（`user_vault_secrets`），
+   `workspace_id` 只为旧契约保留；reveal 与沙箱通用 `vault` 模块仍然永不做。

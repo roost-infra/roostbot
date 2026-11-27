@@ -2,10 +2,14 @@
 //!
 //! 边界（`docs/contracts/mcp.md` §2）：
 //! - `McpServer.env_refs` / `header_refs` 里只有 **secret 名**，没有值；
-//! - 值以 `ciphertext + fingerprint` 存在 `mcp_vault_secrets`，对外视图
-//!   [`McpVaultSecret`] **不含 ciphertext**；
+//! - 值以 `ciphertext + fingerprint` 存在 `user_vault_secrets`（**用户级**，
+//!   0030 迁移起；工作区级 `mcp_vault_secrets` 只作为迁移期的只读旧表），
+//!   对外视图 [`McpVaultSecret`] / [`UserVaultSecret`] **不含 ciphertext**；
 //! - 明文只存在于 API 进程里"请求体 → `SecretBox::seal`"之间，存储层拿不到它，
 //!   也没有任何接口能把它读回来。
+//!
+//! 为什么是用户级：同一用户的多个工作区读同一份凭据；工作区级会让"在 A 配过的
+//! key"在 B 里不存在，而用户级 server 的 `env_refs` 天然跨工作区。
 //!
 //! 已知限制：[`McpStore::list_servers_for_user`] 的内存实现没有 `workspaces` 表可 join，
 //! 只能返回全部工作区级 server；Postgres 实现按 `workspaces.user_id` 过滤，语义与契约一致。
@@ -31,6 +35,7 @@ pub use user::{
     UserMcpServerDraft, UserMcpStore,
 };
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
@@ -40,6 +45,9 @@ use thiserror::Error;
 
 /// 单工作区的 MCP server 上限（`docs/contracts/mcp.md` §8 建议值 20）。
 pub const MAX_SERVERS_PER_WORKSPACE: usize = 20;
+
+/// 单用户的 vault 密钥上限（与 dsalpa 的 `MAX_SECRETS_PER_USER` 对齐）。
+pub const MAX_SECRETS_PER_USER: usize = 50;
 
 /// 传输方式。与数据库的 `transport` 列一一对应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -141,6 +149,41 @@ pub struct McpVaultSecret {
     pub created_at: String,
 }
 
+/// **用户级** vault 密钥的存储视图：名字、指纹、描述、时间戳。
+///
+/// 与 [`McpVaultSecret`] 的区别只是没有 `workspace_id`——0030 起作用域是用户，
+/// HTTP 契约沿用了旧的 workspace 字段，转换在 API 层做。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserVaultSecret {
+    pub name: String,
+    /// 明文的短指纹（`sha256:…`），**不是**收敛用的密文聚合指纹。
+    pub fingerprint: String,
+    pub description: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 一次 `vault_snapshot` 的结果：整库密文 + 密文聚合指纹。
+///
+/// 两者来自**同一条 SQL**（一个已提交状态），所以发布方可以用指纹判断
+/// "我写出去的是不是当前库"。`Debug` 手写：密文不进日志。
+#[derive(Clone, PartialEq, Eq)]
+pub struct VaultSnapshot {
+    /// `name -> ciphertext`（仍然是密文；解密只发生在 API 进程把它写进沙箱时）。
+    pub ciphertexts: BTreeMap<String, Vec<u8>>,
+    /// `md5(string_agg(name || ':' || md5(value), ',' order by name))`，空库为 `""`。
+    pub fingerprint: String,
+}
+
+impl fmt::Debug for VaultSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultSnapshot")
+            .field("secrets", &self.ciphertexts.len())
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
+}
+
 /// 配置变更是否需要撤销审批规则（`docs/contracts/mcp.md` §6）。
 ///
 /// "允许 `foo` 跑某个命令，不等于允许它换一个命令跑"。`approval_rules` 表属于
@@ -168,6 +211,8 @@ pub enum McpStoreError {
     SecretExists(String),
     #[error("单个工作区的 MCP server 已达上限: {limit}")]
     TooManyServers { limit: usize },
+    #[error("单个用户的 vault 密钥已达上限: {limit}")]
+    TooManySecrets { limit: usize },
     #[error("MCP 存储不可用: {0}")]
     Unavailable(String),
 }
@@ -280,6 +325,43 @@ pub trait McpStore: Send + Sync + fmt::Debug {
         name: &str,
     ) -> Result<bool, McpStoreError>;
 
+    // ------------------------------------------------- 用户级 vault（0030 起）
+
+    /// 写一个**新的**用户级 secret。已存在 → [`McpStoreError::SecretExists`]；
+    /// 超过 [`MAX_SECRETS_PER_USER`] → [`McpStoreError::TooManySecrets`]。
+    async fn create_user_secret(
+        &self,
+        user_id: &str,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+        description: &str,
+    ) -> Result<UserVaultSecret, McpStoreError>;
+
+    /// 覆写已有用户级 secret 的密文与指纹（名字 / 描述不变）。
+    async fn update_user_secret(
+        &self,
+        user_id: &str,
+        name: &str,
+        ciphertext: Vec<u8>,
+        fingerprint: String,
+    ) -> Result<UserVaultSecret, McpStoreError>;
+
+    async fn list_user_secrets(&self, user_id: &str)
+    -> Result<Vec<UserVaultSecret>, McpStoreError>;
+
+    async fn delete_user_secret(&self, user_id: &str, name: &str) -> Result<(), McpStoreError>;
+
+    /// 用户级 `env_refs` / `header_refs` 的引用校验。
+    async fn user_secret_exists(&self, user_id: &str, name: &str) -> Result<bool, McpStoreError>;
+
+    /// **一条**查询同时取整库密文与聚合指纹（Postgres）；内存实现用等价的稳定
+    /// 摘要。指纹只看 `name + ciphertext`：描述变更不推进它。
+    async fn user_vault_snapshot(&self, user_id: &str) -> Result<VaultSnapshot, McpStoreError>;
+
+    /// 只算聚合指纹，不解密（收敛循环用）。
+    async fn user_vault_fingerprint(&self, user_id: &str) -> Result<String, McpStoreError>;
+
     // ---------------------------------------------------------------- 插件 provenance
 
     /// 某个插件 fan-out 出来的全部 server（含 `enabled = false` 的）。
@@ -371,6 +453,32 @@ mod tests {
         assert!(
             revokes_approval_rules(&old, &renamed_env),
             "换注入的密钥也是换能力"
+        );
+    }
+
+    /// 0030 迁移的内容断言：`cargo test` 不连数据库，但迁移是规格的一部分，
+    /// 至少锁住"上卷到用户级 + 同名取最新 + 旧表保留"的 SQL 形状。
+    #[test]
+    fn user_vault_migration_upscopes_workspace_rows() {
+        const MIGRATION: &str = include_str!("../../../roostbot-db/migrations/0030_user_vault.sql");
+        for needle in [
+            "create table user_vault_secrets",
+            "primary key (user_id, name)",
+            "insert into user_vault_secrets",
+            "from mcp_vault_secrets",
+            "join workspaces",
+            "distinct on (w.user_id, s.name)",
+            "order by w.user_id, s.name, s.created_at desc",
+            "on conflict (user_id, name) do nothing",
+        ] {
+            assert!(
+                MIGRATION.contains(needle),
+                "0030 迁移缺少 {needle:?}；工作区级行必须上卷到 owner 用户并取最新"
+            );
+        }
+        assert!(
+            !MIGRATION.contains("drop table mcp_vault_secrets"),
+            "旧表必须保留（回滚 = 密钥全丢）"
         );
     }
 

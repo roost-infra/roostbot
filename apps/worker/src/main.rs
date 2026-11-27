@@ -15,11 +15,12 @@
 //! 这里把"下一次"写回 `jobs` 表，数据库是唯一调度器；清扫本身用 SQL 条件做幂等，
 //! 重复跑没有副作用。自动化触发也先落 `jobs` 再消费，所以 API 重启不丢触发。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{TimeDelta, Utc};
-use roostbot_api::AppState;
+use roostbot_api::{AppState, V2SecretBox};
 use roostbot_core::Settings;
 use roostbot_store::ApprovalStore;
 use tracing_subscriber::EnvFilter;
@@ -58,6 +59,9 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let settings = Settings::from_env().context("读取配置失败")?;
     init_tracing(&settings.log_filter);
+    // 与 API 同一套失败语义：非 dev 缺 `ROOSTBOT_VAULT_KEY` → 启动失败。
+    let secrets = V2SecretBox::from_env(settings.env)
+        .context("初始化 vault 加密失败（ROOSTBOT_VAULT_KEY）")?;
 
     let pool = roostbot_db::connect(&settings)
         .await
@@ -71,7 +75,9 @@ async fn main() -> anyhow::Result<()> {
 
     // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
-    let state = AppState::new(settings.clone(), Some(pool.clone()));
+    let state = AppState::builder(settings.clone(), Some(pool.clone()))
+        .with_secret_box(Arc::new(secrets))
+        .build();
 
     let worker_id = format!("worker-{}", std::process::id());
     tracing::info!(%worker_id, concurrency = CONCURRENCY, "worker 启动");

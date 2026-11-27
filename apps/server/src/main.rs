@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use roostbot_api::AppState;
+use roostbot_api::{AppState, V2SecretBox};
 use roostbot_core::{Integrations, Settings};
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
 use tokio::net::TcpListener;
@@ -28,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
 
     let settings = Settings::from_env().context("读取配置失败")?;
+    // vault 加密：非 dev 环境没有 `ROOSTBOT_VAULT_KEY` 就**启动失败**（fail closed），
+    // dev 缺省时用固定 dev 密钥 + WARN（见 `roostbot_api::secrets`）。
+    let secrets = V2SecretBox::from_env(settings.env)
+        .context("初始化 vault 加密失败（ROOSTBOT_VAULT_KEY）")?;
     // 外部集成配置（计费转发地址 / 市场静态清单）单独校验：写错了启动就失败，
     // 而不是等到第一次查计费才 503。
     let integrations = Integrations::from_env().context("读取集成配置失败")?;
@@ -59,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
     let sandbox = ProviderRegistry::from_settings(&SandboxSettings::from_env())
         .context("构造 sandbox provider 失败")?;
     let state = AppState::builder(settings.clone(), db.clone())
+        .with_secret_box(Arc::new(secrets))
         .with_config_integrations(Arc::new(integrations))
         .with_sandbox_provider(Arc::new(sandbox))
         .build();
