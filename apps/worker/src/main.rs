@@ -23,7 +23,7 @@ use chrono::{TimeDelta, Utc};
 use roostbot_api::{AppState, V2SecretBox};
 use roostbot_core::Settings;
 use roostbot_store::ApprovalStore;
-use tracing_subscriber::EnvFilter;
+use roostbot_telemetry::TelemetryConfig;
 
 const LEASE: TimeDelta = TimeDelta::seconds(60);
 const MAX_ATTEMPTS: i32 = 5;
@@ -58,7 +58,10 @@ const WAKEUP_SWEEP_BATCH: usize = 50;
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let settings = Settings::from_env().context("读取配置失败")?;
-    init_tracing(&settings.log_filter);
+    // 与 API 同一套 no-op 语义；worker 的指标端口是 9093（见 observability.md）。
+    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-worker"))
+        .context("初始化 telemetry 失败")?;
+    init_tracing(&settings.log_filter, &telemetry);
     // 与 API 同一套失败语义：非 dev 缺 `ROOSTBOT_VAULT_KEY` → 启动失败。
     let secrets = V2SecretBox::from_env(settings.env)
         .context("初始化 vault 加密失败（ROOSTBOT_VAULT_KEY）")?;
@@ -76,8 +79,12 @@ async fn main() -> anyhow::Result<()> {
     // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
     let state = AppState::builder(settings.clone(), Some(pool.clone()))
+        .with_telemetry(telemetry.telemetry())
         .with_secret_box(Arc::new(secrets))
         .build();
+    // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
+    // 进程级 gauge 本来就该按实例区分）。
+    roostbot_api::telemetry_sampler::spawn(&state);
 
     let worker_id = format!("worker-{}", std::process::id());
     tracing::info!(%worker_id, concurrency = CONCURRENCY, "worker 启动");
@@ -88,7 +95,11 @@ async fn main() -> anyhow::Result<()> {
         let worker_id = format!("{worker_id}#{slot}");
         handles.push(tokio::spawn(async move {
             loop {
-                match run_once(&state, &worker_id).await {
+                // 槽位占用：领取任务前 +1，任务（或失败退避）结束 -1。
+                state.telemetry.worker_slot_inc();
+                let result = run_once(&state, &worker_id).await;
+                state.telemetry.worker_slot_dec();
+                match result {
                     Ok(true) => {}
                     Ok(false) => tokio::time::sleep(Duration::from_millis(500)).await,
                     Err(err) => {
@@ -110,6 +121,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     pool.close().await;
+    if let Err(err) = telemetry.shutdown() {
+        tracing::warn!(error = %err, "telemetry 关停失败");
+    }
     Ok(())
 }
 
@@ -359,11 +373,7 @@ async fn run_command_job_watch(state: &AppState, pool: &sqlx::PgPool) -> Result<
     Ok(())
 }
 
-fn init_tracing(filter: &str) {
-    let env_filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .json()
-        .init();
+/// JSON 日志 + 可选 OTel 层（实现与 API 共用 `roostbot-telemetry`）。
+fn init_tracing(filter: &str, telemetry: &roostbot_telemetry::TelemetryGuard) {
+    roostbot_telemetry::init_tracing(filter, telemetry);
 }

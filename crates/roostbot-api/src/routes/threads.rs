@@ -386,8 +386,11 @@ pub async fn stream_events(
         .subscribe(run_id, after)
         .ok_or_else(|| ApiError::NotFound("run 不存在或已结束".to_owned()))?;
 
+    // SSE 连接指标：RAII 递减（客户端断连时 axum 直接丢 body，不会调任何收尾代码）。
+    let guard = roostbot_telemetry::SseGuard::new(state.telemetry.clone(), "threads");
     let stream = async_stream::stream! {
         let _permit = permit;
+        let mut guard = guard;
 
         // 1) 先补历史（回放），然后 2) 转实时。
         let mut rx = live;
@@ -395,6 +398,7 @@ pub async fn stream_events(
             let terminal = is_terminal(&frame);
             yield Ok::<_, Infallible>(sse_event(&frame));
             if terminal {
+                guard.disconnect("turn_completed");
                 return;
             }
         }
@@ -406,14 +410,19 @@ pub async fn stream_events(
                     yield Ok::<_, Infallible>(sse_event(&frame));
                     // 终态到了：主动收尾，不依赖通道关闭。
                     if terminal {
+                        guard.disconnect("turn_completed");
                         break;
                     }
                 }
                 // 客户端跟不上：跳过丢失的帧，继续发最新的。
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(%run_id, skipped, "SSE 订阅者落后，已跳过若干帧");
+                    guard.slow_consumer();
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => {
+                    guard.disconnect("channel_closed");
+                    break;
+                }
             }
         }
     };

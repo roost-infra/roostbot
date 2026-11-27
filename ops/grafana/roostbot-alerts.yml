@@ -1,0 +1,260 @@
+# roostbot 告警规则（Grafana Unified Alerting  provisioning 格式，6 条）
+#
+# 部署方式（与现有栈一致，folder `Roost`）：
+#   cp ops/grafana/roostbot-alerts.yml /opt/observability/grafana/provisioning/alerting/
+#   docker compose restart grafana
+#
+# 也可以直接在 Grafana UI 里照着建（现有的 Roost 告警就是 MCP 建的）。
+#
+# 注意（沿用现有栈的现实）：
+#   * datasourceUid `prometheus` 是 47.90 上已预置的数据源；
+#   * **没有 contact point**：规则会 firing，但不会真的发通知。要收通知先在
+#     Grafana → Alerting → Contact points 里加（邮件 / Slack / webhook）再挂到
+#     notification policy 上；
+#   * 所有查询都带 `job=~"roostbot-.*"`，与 ops/prometheus/roostbot.yml 的 job 名对齐。
+#
+# 阈值来自 docs/design/observability.md §9。
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: roostbot
+    folder: Roost
+    interval: 1m
+    rules:
+      # 1) HTTP 5xx 比例 > 1%（5m）
+      - uid: roostbot-http-5xx-ratio
+        title: Roostbot HTTP 5xx 比例 > 1%
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                sum(rate(http_requests_total{job=~"roostbot-.*",status=~"5.."}[5m]))
+                /
+                clamp_min(sum(rate(http_requests_total{job=~"roostbot-.*"}[5m])), 0.0001)
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 0.01
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: roostbot HTTP 5xx 比例超过 1%
+          description: 5 分钟内 5xx / 全部请求 > 1%。先看 http_requests_total{status=~"5.."} 的 route，再按 route 查日志或 trace。
+        labels: { severity: critical, service: roostbot }
+        isPaused: false
+
+      # 2) http_request_duration_seconds p95 > 2s（10m）
+      - uid: roostbot-http-p95
+        title: Roostbot HTTP p95 延迟 > 2s
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                histogram_quantile(0.95,
+                  sum by (le) (rate(http_request_duration_seconds_bucket{job=~"roostbot-.*",route!~".*/events"}[10m])))
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 2
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        annotations:
+          summary: roostbot HTTP p95 延迟超过 2s
+          description: 已排除 SSE（route!~".*/events"）。按 route / method 拆开看是哪个接口慢；模型慢看 model_* 指标，不要在这里下结论。
+        labels: { severity: warning, service: roostbot }
+        isPaused: false
+
+      # 3) runs_finished_total{status="failed"} 比例 > 5%（15m）
+      - uid: roostbot-runs-failed
+        title: Roostbot 回合失败率 > 5%
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                sum(rate(runs_finished_total{job=~"roostbot-.*",status="failed"}[15m]))
+                /
+                clamp_min(sum(rate(runs_finished_total{job=~"roostbot-.*"}[15m])), 0.0001)
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 0.05
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        annotations:
+          summary: roostbot 回合失败率超过 5%
+          description: 15 分钟窗口。failed 只统计引擎返回错误；cancelled / interrupted 是用户行为，不在分母口径里单独告警。
+        labels: { severity: warning, service: roostbot }
+        isPaused: false
+
+      # 4) model_ttft_seconds p95 > 3s（10m）
+      - uid: roostbot-model-ttft
+        title: Roostbot 模型首包 p95 > 3s
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                histogram_quantile(0.95,
+                  sum by (le) (rate(model_ttft_seconds_bucket{job=~"roostbot-.*"}[10m])))
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 3
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        annotations:
+          summary: roostbot 模型首包 p95 超过 3s
+          description: 首正文增量延迟。若 ttft 大而 model_chunk_gap p95 正常，是上游首包慢（排队 / provider），不是我们的循环。
+        labels: { severity: warning, service: roostbot }
+        isPaused: false
+
+      # 5) approvals_pending > 50（10m）
+      - uid: roostbot-approvals-pending
+        title: Roostbot 待审批堆积 > 50
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: max(approvals_pending{job=~"roostbot-.*"})
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 50
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        annotations:
+          summary: roostbot 待审批数超过 50
+          description: 用户在等审批，回合会一直挂着（默认 300s 超时）。查 approvals 表与 approval_timeout_sweep job 是否在跑。
+        labels: { severity: warning, service: roostbot }
+        isPaused: false
+
+      # 6) jobs_dead > 0
+      - uid: roostbot-jobs-dead
+        title: Roostbot 死信任务 > 0
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: max(jobs_dead{job=~"roostbot-.*"})
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 0
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 0m
+        annotations:
+          summary: roostbot 有死信任务（jobs.status='dead'）
+          description: 重试 5 次仍失败。查 jobs.last_error；修好后手工把 status 改回 queued（或重放）。
+        labels: { severity: critical, service: roostbot }
+        isPaused: false

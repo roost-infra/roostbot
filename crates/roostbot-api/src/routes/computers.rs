@@ -309,11 +309,13 @@ pub async fn stream_events(
         .get(&principal.user_id, &computer_id)
         .await?;
     let receiver = subscribe_events(computer.id);
-    Ok(Sse::new(event_stream(receiver)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
+    Ok(
+        Sse::new(event_stream(receiver, state.telemetry.clone())).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        ),
+    )
 }
 
 /// `GET .../storage`：`{used_bytes, quota_bytes}`（拿不到就 null）。

@@ -2,7 +2,11 @@
 //! 不在这里重复写路径。
 //!
 //! 层顺序（由外到内）：
-//! CatchPanic → Timeout（仅非 SSE）→ RequestId → Trace → CORS → DefaultBodyLimit → 路由。
+//! Telemetry → CatchPanic → Timeout（仅非 SSE）→ RequestId → Trace → CORS →
+//! DefaultBodyLimit → 路由。
+//!
+//! Telemetry 必须最外层：panic 被 CatchPanic 兜成 500 之后它还能看到最终状态码，
+//! 否则 5xx 指标永远是 0（最需要它的场景正好漏掉）。
 //!
 //! 两条工程化例外：
 //! - **SSE 不设总超时**：长回合可能流几个小时，1 小时超时会把连接掐成误导性的 504；
@@ -107,7 +111,16 @@ pub fn router(state: AppState) -> Router {
     )));
     let sse = harden(sse);
 
-    plain.merge(sse).with_state(state)
+    // 指标层：`Router::layer` 只包已匹配的路由，所以中间件一定能拿到
+    // `MatchedPath`（route 模板）；未匹配的 404 不进这里（不产生 label 基数）。
+    let telemetry = state.telemetry.clone();
+    plain
+        .merge(sse)
+        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            telemetry,
+            roostbot_telemetry::http::track,
+        ))
 }
 
 /// 同一路径的多个方法合并成一个 `MethodRouter`（`route` 不能被调用两次）。
@@ -168,6 +181,20 @@ mod tests {
                 is_timeout_excluded(route.path),
                 route.path.ends_with("/events"),
                 "超时判定与路由表不一致: {}",
+                route.path
+            );
+        }
+    }
+
+    /// SSE 判定只有一套口径：telemetry 的耗时排除与 router 的超时排除必须一致，
+    /// 否则会出现"超时排除了但时长直方图没排除"（p95 被长连接拉爆）。
+    #[test]
+    fn telemetry_sse_detection_matches_the_router_rule() {
+        for route in all_routes() {
+            assert_eq!(
+                roostbot_telemetry::http::is_sse_route(route.path),
+                is_timeout_excluded(route.path),
+                "SSE 判定不一致: {}",
                 route.path
             );
         }

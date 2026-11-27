@@ -18,6 +18,8 @@ path = "src/main.rs"
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
 roostbot-db = { workspace = true }
+# 可观测：OTLP trace + Prometheus 指标（未配置时 no-op）。
+roostbot-telemetry = { workspace = true }
 # 启动时构造 sandbox provider 注册表（配置错就快速失败，不静默回退）。
 roostbot-sandbox = { workspace = true }
 axum = { workspace = true }

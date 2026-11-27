@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
@@ -23,7 +22,6 @@ use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use roostbot_agent::model::Model;
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemKind, ThreadSettings};
 use roostbot_protocol::{Notification, Thread, Turn, TurnStatus, frame_id};
@@ -307,7 +305,7 @@ async fn resolve_model(
     principal: &Principal,
     bot: &Bot,
     requested: Option<&str>,
-) -> Result<(Arc<dyn Model>, u32), BotError> {
+) -> Result<crate::conversation::TurnModel, BotError> {
     let selected = requested
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -334,7 +332,12 @@ async fn resolve_model(
             reason: err.to_string(),
         })
     })?;
-    Ok((model, context_window))
+    Ok(crate::conversation::TurnModel {
+        model,
+        context_window,
+        provider: resolved.provider,
+        key: resolved.key,
+    })
 }
 
 /// 起跑失败时把 `begin_run` 占住的槽放掉（否则房间会被永久锁住）。
@@ -776,7 +779,15 @@ pub async fn post_message(
     // 后面还要用 responder 判断这一轮是否有人回答（回显 round_status）。
     let has_responder = responder.is_some();
     match (model, responder) {
-        (Some((model, context_window)), responder) => spawn_run(
+        (
+            Some(crate::conversation::TurnModel {
+                model,
+                context_window,
+                provider,
+                key,
+            }),
+            responder,
+        ) => spawn_run(
             &state,
             RunStart {
                 thread_id,
@@ -793,6 +804,9 @@ pub async fn post_message(
                 bot: responder,
                 // vault 发布只在 turn.rs 的线程回合路径接线；房间这一轮不写。
                 vault_file: None,
+                source: roostbot_telemetry::RunSource::Room,
+                provider,
+                model_key: key,
             },
         ),
         (None, _) => {
@@ -868,13 +882,17 @@ pub async fn stream_room(
         .subscribe(run_id, after)
         .ok_or_else(|| BotError::NotFound(json!({ "code": "run_not_found" })))?;
 
+    // SSE 连接指标：RAII 递减，客户端断连也不会漏减。
+    let guard = roostbot_telemetry::SseGuard::new(state.telemetry.clone(), "rooms");
     let stream = async_stream::stream! {
         let _permit = permit;
+        let mut guard = guard;
         let mut rx = live;
         for frame in replay {
             let terminal = is_terminal(&frame);
             yield Ok::<_, Infallible>(sse_event(&frame));
             if terminal {
+                guard.disconnect("turn_completed");
                 return;
             }
         }
@@ -884,13 +902,18 @@ pub async fn stream_room(
                     let terminal = is_terminal(&frame);
                     yield Ok::<_, Infallible>(sse_event(&frame));
                     if terminal {
+                        guard.disconnect("turn_completed");
                         break;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(%run_id, skipped, "房间 SSE 订阅者落后，已跳过若干帧");
+                    guard.slow_consumer();
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => {
+                    guard.disconnect("channel_closed");
+                    break;
+                }
             }
         }
     };

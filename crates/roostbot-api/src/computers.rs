@@ -327,8 +327,10 @@ pub fn subscribe_events(computer_id: ComputerId) -> broadcast::Receiver<Computer
 /// SSE 流的数据源：收到事件就渲染一帧。
 pub fn event_stream(
     mut receiver: broadcast::Receiver<ComputerEvent>,
+    telemetry: roostbot_telemetry::Telemetry,
 ) -> impl Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> {
     async_stream::stream! {
+        let mut guard = roostbot_telemetry::SseGuard::new(telemetry, "computers");
         loop {
             match receiver.recv().await {
                 Ok(event) => {
@@ -339,8 +341,12 @@ pub fn event_stream(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "电脑 SSE 订阅者落后，已跳过若干帧");
+                    guard.slow_consumer();
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => {
+                    guard.disconnect("channel_closed");
+                    break;
+                }
             }
         }
     }
