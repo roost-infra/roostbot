@@ -16,6 +16,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use roostbot_core::ThreadId;
+use roostbot_protocol::Workspace;
 use roostbot_store::{
     Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
     ArtifactPatch, ArtifactVersion, LeftOutFile, NewArtifact,
@@ -1177,7 +1178,37 @@ pub async fn publish_workspace_artifact(
     Json(body): Json<WorkspacePublishBody>,
 ) -> Result<Response, ArtifactError> {
     let workspace = workspace_for(&state, &principal, &raw).await?;
-    let path = normalize_relative(&body.path)?;
+    let view = publish_workspace_path(
+        &state, &principal, &workspace, &body.path, body.title, body.label, None,
+    )
+    .await?;
+    let location = format!("/api/v1/artifacts/{}", view.id);
+    let mut response = (StatusCode::CREATED, Json(view)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_LOCATION,
+        HeaderValue::from_str(&location)
+            .map_err(|_| ArtifactError::Internal("Content-Location 头非法".to_owned()))?,
+    );
+    Ok(response)
+}
+
+/// 从工作区路径发布的服务函数：**HTTP 面与 agent 工具共用这一份**。
+///
+/// 同一 `(workspace, path)` 已有制品就复用（版本历史连续），否则新建；
+/// 之后统一走 [`publish_artifact`]（快照 / 版本 / 分享码只有一份实现）。
+///
+/// `name` 只在新建制品时使用（省略 = 路径最后一段）；已有制品保留原名，
+/// 与"发布不重命名"的语义一致。
+pub(crate) async fn publish_workspace_path(
+    state: &AppState,
+    principal: &Principal,
+    workspace: &Workspace,
+    raw_path: &str,
+    title: Option<String>,
+    label: Option<String>,
+    name: Option<&str>,
+) -> Result<ArtifactView, ArtifactError> {
+    let path = normalize_relative(raw_path)?;
 
     let existing = state
         .stores
@@ -1189,28 +1220,24 @@ pub async fn publish_workspace_artifact(
     let artifact = if let Some(artifact) = existing {
         artifact
     } else {
-        let name = path.rsplit('/').next().unwrap_or(path.as_str()).to_owned();
+        let name = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path.as_str()).to_owned());
         let artifact = NewArtifact {
             id: Uuid::now_v7(),
             workspace_id: workspace.id.as_uuid(),
             path,
             name,
-            title: body.title,
-            label: body.label,
+            title,
+            label,
             keep_updated: true,
         };
         state.stores.artifact.create(artifact).await?
     };
 
-    let view = publish_artifact(&state, &principal, artifact).await?;
-    let location = format!("/api/v1/artifacts/{}", view.id);
-    let mut response = (StatusCode::CREATED, Json(view)).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_LOCATION,
-        HeaderValue::from_str(&location)
-            .map_err(|_| ArtifactError::Internal("Content-Location 头非法".to_owned()))?,
-    );
-    Ok(response)
+    publish_artifact(state, principal, artifact).await
 }
 
 #[cfg(test)]

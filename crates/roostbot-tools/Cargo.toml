@@ -27,6 +27,8 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["net", "process", "io-util"] }
 # command_jobs 的时间列（交棒 / 结束时刻，HTTP 面要按 RFC 3339 给出）。
 chrono = { workspace = true }
+# 定时唤醒的 "本地时间 + IANA 时区" 解析（只收 RFC 3339 与 zoned 时间，不收简写）。
+chrono-tz = { workspace = true }
 # command_jobs.id = UUIDv7（按时间有序，索引友好，同 roostbot-core 的 id）。
 uuid = { workspace = true }
 

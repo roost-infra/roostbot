@@ -564,6 +564,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         {
             registry = roostbot_tools::with_fs_tools(registry, fs);
         }
+        // 核心工具（自唤醒 / 状态 / 知识 / 房间 / 制品）：能力缺失的一族不注册。
+        let registry = roostbot_tools::with_agent_tools(
+            registry,
+            crate::agent_tools::deps(&state, thread_id).await,
+        );
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
         // 交棒等待上限。引擎的工具超时**必须**比它长，否则命令会变成没人收口的孤儿。
         let command_wait = wait_from_env();
