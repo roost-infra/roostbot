@@ -25,6 +25,20 @@ pub enum Notification {
     ItemUpdated { item: Item },
     /// item 结束（含最终内容）。
     ItemCompleted { item: Item },
+    /// 收件箱消息被取走（T9：steering / queue / interrupt）。
+    ///
+    /// 这是"消息已收下 / 已进入上下文"的实时回执：`inbox_id` 与
+    /// `POST …/messages` 202 响应里的 `inbox_id` 相同；steer 被取走时它同时是
+    /// 落进历史的 `UserMessage` item id（前端可以按 id 去重）。
+    ///
+    /// 加变体是**兼容**变更：旧帧里没有这个类型，旧客户端按未知类型忽略。
+    InboxSpliced {
+        inbox_id: ItemId,
+        /// `steer` / `queue` / `interrupt`。
+        kind: String,
+        /// `steered`（进了下一步上下文）/ `queued`（回合边界取走）/ `interrupted`。
+        disposition: String,
+    },
     /// 回合结束。每个 turn 恰好一个。
     TurnCompleted {
         turn_id: TurnId,
@@ -36,6 +50,10 @@ pub enum Notification {
         /// 缓存字段是前缀缓存是否命中的唯一证据，前端/计费都从这里看。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<roostbot_core::Usage>,
+        /// 收件箱里还有一条 queued prompt，本回合结束后会**自动开新回合**
+        /// （T9 回合边界）。旧帧没有这个字段（`serde(default)`）= `false`。
+        #[serde(default)]
+        next_turn_queued: bool,
     },
 }
 
@@ -49,6 +67,7 @@ impl Notification {
             Self::ItemDelta { .. } => "item_delta",
             Self::ItemUpdated { .. } => "item_updated",
             Self::ItemCompleted { .. } => "item_completed",
+            Self::InboxSpliced { .. } => "inbox_spliced",
             Self::TurnCompleted { .. } => "turn_completed",
         }
     }
@@ -126,12 +145,14 @@ mod tests {
                 cache_write_tokens: 8,
                 estimated: false,
             }),
+            next_turn_queued: true,
         };
         assert_eq!(n.type_name(), "turn_completed");
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(json["status"], "cancelled");
         assert_eq!(json["usage"]["cache_read_tokens"], 64);
         assert_eq!(json["usage"]["cache_write_tokens"], 8);
+        assert_eq!(json["next_turn_queued"], true);
 
         // 旧帧没有 usage 字段，必须还能反序列化（`serde(default)`）。
         let old: Notification = serde_json::from_value(serde_json::json!({
@@ -143,7 +164,11 @@ mod tests {
         .expect("旧帧应可读");
         assert!(matches!(
             old,
-            Notification::TurnCompleted { usage: None, .. }
+            Notification::TurnCompleted {
+                usage: None,
+                next_turn_queued: false,
+                ..
+            }
         ));
     }
 }

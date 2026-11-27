@@ -211,6 +211,7 @@ mod tests {
                 status: TurnStatus::Completed,
                 error: None,
                 usage: None,
+                next_turn_queued: false,
             },
         );
         let text = format!(

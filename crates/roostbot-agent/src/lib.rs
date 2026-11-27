@@ -11,6 +11,7 @@ pub mod cancel;
 pub mod compression;
 pub mod engine;
 pub mod event;
+pub mod inbox;
 pub mod message;
 pub mod middleware;
 pub mod model;

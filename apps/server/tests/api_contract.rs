@@ -293,8 +293,8 @@ async fn run_lookup_without_db_is_503() {
 
 /// 背压：上限 1 时，第二条消息必须立刻 429 + `Retry-After`，而不是排队。
 ///
-/// 注意：第二条发到**另一个线程**——同一线程的第二个回合会先撞上 409 `turn_in_progress`
-/// （per-thread 准入优先于全局背压，这是有意的）。
+/// 注意：第二条发到**另一个线程**——同一线程的第二个回合现在会走收件箱
+/// （T9：`mode=auto` → steer，202），不会消耗新的回合槽，也就撞不上全局背压。
 #[tokio::test]
 async fn second_message_is_429_with_retry_after() {
     let app = app_with_limit(1);
@@ -601,9 +601,10 @@ async fn get_unknown_thread_is_404() {
     assert!(json.get("detail").is_some(), "错误体缺少 detail: {json}");
 }
 
-/// 同线程已有在跑的回合时，第二个 POST 必须 409 且带对象 form 的 detail。
+/// 同线程已有在跑的回合时，第二个 POST **不再 409**：进收件箱并 202
+/// `{inbox_id, disposition}`（T9：steering / queue / interrupt）。
 #[tokio::test]
-async fn second_post_on_busy_thread_is_409_with_object_detail() {
+async fn second_post_on_busy_thread_is_steered_into_the_inbox() {
     let state = test_state();
     let app = roostbot_api::router(state.clone());
 
@@ -646,12 +647,18 @@ async fn second_post_on_busy_thread_is_409_with_object_detail() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "回合在跑时不该再回 409"
+    );
     let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
         .to_string();
-    assert!(
-        body.contains("turn_in_progress"),
-        "409 的 detail 必须是对象：{body}"
-    );
-    assert!(body.contains("thread_id"), "detail 应带 thread_id：{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("202 的 body 是 JSON");
+    assert_eq!(json["disposition"], "steered");
+    assert!(json["inbox_id"].is_string(), "202 必须回 inbox_id：{body}");
+
+    let pending = state.stores.inbox.list_pending(thread_id).await.unwrap();
+    assert_eq!(pending.len(), 1, "消息必须进了收件箱");
+    assert_eq!(pending[0].content, "再来一条");
 }

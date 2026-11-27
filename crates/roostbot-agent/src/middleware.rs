@@ -49,6 +49,12 @@ pub struct TurnCtx<'a> {
     pub memory_scopes: Vec<String>,
     sink: &'a dyn AgentSink,
     seq: u64,
+    /// 回合边界取走的 queued prompt（由引擎写入，起跑方 `spawn_run` 读走）。
+    ///
+    /// 放在 `TurnCtx` 而不是 `EngineOutcome`：终态枚举的每个变体都被大量测试
+    /// 与调用方匹配，加字段会波及无关代码；这里只在"引擎结束之后、起跑方
+    /// 决定要不要开新回合"这一小段被读到。
+    next_turn: Option<crate::inbox::InboxMessage>,
 }
 
 impl<'a> TurnCtx<'a> {
@@ -61,6 +67,7 @@ impl<'a> TurnCtx<'a> {
             memory_scopes: Vec::new(),
             sink,
             seq: 0,
+            next_turn: None,
         }
     }
 
@@ -69,6 +76,19 @@ impl<'a> TurnCtx<'a> {
     pub fn with_memory_scopes(mut self, memory_scopes: Vec<String>) -> Self {
         self.memory_scopes = memory_scopes;
         self
+    }
+
+    /// 引擎在回合边界取到一条 queued prompt 时调用。
+    pub(crate) fn set_next_turn(&mut self, next: crate::inbox::InboxMessage) {
+        self.next_turn = Some(next);
+    }
+
+    /// 起跑方取走回合边界取到的 queued prompt。
+    ///
+    /// 返回 `Some` = 本回合结束后要**立刻开一个新回合**（内容就是它）；
+    /// `None` = 没有排队的新回合（失败 / 被打断 / 被中间件 Stop 都不会有）。
+    pub fn take_next_turn(&mut self) -> Option<crate::inbox::InboxMessage> {
+        self.next_turn.take()
     }
 
     /// 发一个内部事件，自动带序号。

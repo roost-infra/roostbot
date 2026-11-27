@@ -180,6 +180,7 @@ mod tests {
                 status: crate::item::TurnStatus::Completed,
                 error: None,
                 usage: None,
+                next_turn_queued: false,
             },
         );
         let text = format!("{}{}", encode_frame(&a), encode_frame(&b));

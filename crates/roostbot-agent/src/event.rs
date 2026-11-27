@@ -74,6 +74,24 @@ pub enum AgentEvent {
         reason: String,
         payload: serde_json::Value,
     },
+    /// 收件箱的消息被取走（T9）。
+    ///
+    /// 两种用途：
+    /// 1. **steering**（`disposition = Steered`）：引擎已把 `text` 追加到本步
+    ///    上下文；映射层要据此落一条 `ItemKind::UserMessage`（items 是历史真相），
+    ///    并给前端发 `inbox_spliced` 回执。`item_id` 就是最终 item id。
+    /// 2. **回合边界**（`disposition = Claimed`）：一条 queued prompt 被取走，
+    ///    映射层据此让 `turn_completed.next_turn_queued = true`。
+    InboxSpliced {
+        /// 收件箱行 id；steer 时同时是落库的 `UserMessage` item id。
+        item_id: roostbot_core::ItemId,
+        kind: crate::inbox::InboxKind,
+        disposition: crate::inbox::InboxDisposition,
+        /// steer 的正文（落 item 用）；回合边界的 queued 消息为空（正文由
+        /// 新回合的起跑方写成它自己的 user item）。
+        #[serde(default)]
+        text: String,
+    },
     /// 上下文被压缩了一次（本步请求组装前）。
     ///
     /// 映射层要产出一条 `ItemKind::Compaction` 的可视记录；`summary` 非空时

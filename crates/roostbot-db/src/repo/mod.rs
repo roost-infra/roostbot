@@ -5,6 +5,7 @@ pub mod bots;
 pub mod command_jobs;
 pub mod computers;
 pub mod dm;
+pub mod inbox;
 pub mod integrations;
 pub mod items;
 pub mod jobs;

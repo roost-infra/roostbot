@@ -6,7 +6,8 @@
 #   2. 等正式 postmaster 起来（避开 initdb 临时实例，最多 30s）；
 #   3. 启动 roostbot-server 触发 sqlx migrate（不另写迁移逻辑，测的就是线上路径）；
 #   4. 断言迁移清单 / 索引 / 跨批次外键；
-#   5. 连库打端到端：health、workspace、users、models、两个回合、SSE、runs 终态、并发 409；
+#   5. 连库打端到端：health、workspace、users、models、两个回合、SSE、runs 终态、
+#      收件箱（steering / queue / interrupt / 幂等 / 撤销）；
 #   6. 重启一次服务验证迁移幂等；
 #   7. 无论成功失败都删容器、停服务、清临时目录。
 #
@@ -19,8 +20,7 @@
 #
 # 已知失败（详见 docs/design/pg-smoke.md）：
 #   - artifacts.workspace_id / threads.workspace_id 没有外键；
-#   - GET /threads/{id} 丢 seq=0 的首条 item；
-#   - 同线程第二个 POST 返回 503 而不是 409 turn_in_progress。
+#   - GET /threads/{id} 丢 seq=0 的首条 item。
 
 set -euo pipefail
 
@@ -228,9 +228,11 @@ market_cache skills share_links computers ssh_client_keys ssh_pairings command_j
 file_uploads file_grants chart_annotations workspace_events \
 integration_accounts plugins page_plugins content_desk_state subagents \
 portfolio_holdings watchlists watchlist_items thread_events thread_feedback thread_seen \
-thread_wakeups thread_market_watch ptc_runs artifact_comment_messages artifact_comment_reads artifact_grants artifact_left_out mcp_tool_snapshots user_vault_secrets"
+thread_wakeups thread_market_watch ptc_runs artifact_comment_messages artifact_comment_reads artifact_grants artifact_left_out mcp_tool_snapshots user_vault_secrets \
+thread_inbox"
 # 唯一索引（含 9 个部分索引）：条件被改写会静默失效，逐条验。
-for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user             bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair             skills_user_scope_name skills_workspace_scope_name             mcp_servers_workspace_scope_name mcp_servers_user_scope_name             computers_kind_provider_ref computers_one_primary_per_user             share_links_one_per_thread approvals_one_pending_per_item             subagents_running_slot artifact_grants_by_target skills_user_scope_command skills_workspace_scope_command ; do
+for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user             bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair             skills_user_scope_name skills_workspace_scope_name             mcp_servers_workspace_scope_name mcp_servers_user_scope_name             computers_kind_provider_ref computers_one_primary_per_user             share_links_one_per_thread approvals_one_pending_per_item             subagents_running_slot artifact_grants_by_target skills_user_scope_command skills_workspace_scope_command \
+            thread_inbox_pending thread_inbox_claim_once thread_inbox_idempotency thread_inbox_steer_by_run ; do
     if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='${idx}'")" ]]; then
         pass "索引存在：$idx"
     else
@@ -491,21 +493,102 @@ else
     fail "GET /market-data/status → $MARKET_CODE：$(cat "$TMP_DIR/market.json")"
 fi
 
-section "4. 并发准入：同线程第二个回合"
-# 直接造一个 running 的 run = 第一轮还在跑；随后的 POST 必须被数据库准入拒绝成 409。
+section "4. 收件箱：同线程第二个回合（T9，不再 409）"
+# 直接造一个 running 的 run = 第一轮还在跑；随后的 POST 进收件箱并 202。
 HELD_RUN=$(new_uuid)
 if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD', 'running')" >/dev/null; then
-    CONFLICT_CODE=$(curl -s -o "$TMP_DIR/conflict.json" -w '%{http_code}' \
+    STEER_CODE=$(curl -s -o "$TMP_DIR/steer.json" -w '%{http_code}' \
         -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
         -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"插话"}')
-    if [[ "$CONFLICT_CODE" == "409" ]] && grep -q 'turn_in_progress' "$TMP_DIR/conflict.json"; then
-        pass "已有 running 时第二个 POST → 409 turn_in_progress：$(cat "$TMP_DIR/conflict.json")"
+    STEER_ID=$(jget "$TMP_DIR/steer.json" inbox_id 2>/dev/null || true)
+    STEER_DISP=$(jget "$TMP_DIR/steer.json" disposition 2>/dev/null || true)
+    if [[ "$STEER_CODE" == "202" && "$STEER_DISP" == "steered" && -n "$STEER_ID" ]]; then
+        pass "running 时 POST → 202 steered，inbox_id=$STEER_ID"
     else
-        fail "已有 running 时第二个 POST → $CONFLICT_CODE（期望 409 turn_in_progress）：$(cat "$TMP_DIR/conflict.json")"
+        fail "running 时 POST → $STEER_CODE（期望 202 steered）：$(cat "$TMP_DIR/steer.json")"
     fi
+    if [[ "$(sql "select count(*) from thread_inbox where id='${STEER_ID:-00000000-0000-0000-0000-000000000000}' and thread_id='${THREAD}' and kind='steer' and status='pending' and run_id='${HELD_RUN}'")" == "1" ]]; then
+        pass "steer 落库（thread_inbox pending，绑定 run_id=${HELD_RUN}）"
+    else
+        fail "thread_inbox 没有绑定该 run 的 steer 行"
+    fi
+
+    # mode=queue：同一 running run，存着等下一个回合边界。
+    QUEUE_CODE=$(curl -s -o "$TMP_DIR/queue.json" -w '%{http_code}' \
+        -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+        -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"排队","mode":"queue"}')
+    if [[ "$QUEUE_CODE" == "202" && "$(jget "$TMP_DIR/queue.json" disposition 2>/dev/null || true)" == "queued" ]]; then
+        pass "mode=queue → 202 queued"
+    else
+        fail "mode=queue → $QUEUE_CODE：$(cat "$TMP_DIR/queue.json")"
+    fi
+
+    # 幂等：同一 Idempotency-Key 重放返回同一 inbox_id，不产生第二条。
+    IDEM_A=$(curl -s -o "$TMP_DIR/idem-a.json" -w '%{http_code}' \
+        -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+        -H "$AUTH" -H 'Content-Type: application/json' -H 'Idempotency-Key: smoke-key-1' \
+        -d '{"message":"只来一次"}')
+    IDEM_B=$(curl -s -o "$TMP_DIR/idem-b.json" -w '%{http_code}' \
+        -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+        -H "$AUTH" -H 'Content-Type: application/json' -H 'Idempotency-Key: smoke-key-1' \
+        -d '{"message":"只来一次"}')
+    IDEM_A_ID=$(jget "$TMP_DIR/idem-a.json" inbox_id 2>/dev/null || true)
+    IDEM_B_ID=$(jget "$TMP_DIR/idem-b.json" inbox_id 2>/dev/null || true)
+    if [[ "$IDEM_A" == "202" && "$IDEM_B" == "202" && -n "$IDEM_A_ID" && "$IDEM_A_ID" == "$IDEM_B_ID" ]]; then
+        pass "Idempotency-Key 重放 → 同一 inbox_id=$IDEM_A_ID"
+    else
+        fail "幂等重放 → $IDEM_A/$IDEM_B（inbox_id=$IDEM_A_ID/$IDEM_B_ID）"
+    fi
+    if [[ "$(sql "select count(*) from thread_inbox where thread_id='${THREAD}' and idempotency_key='smoke-key-1'")" == "1" ]]; then
+        pass "幂等键在库里只有一行"
+    else
+        fail "幂等键落库行数不是 1"
+    fi
+
+    # GET /inbox：当前 3 条 pending（steer + queue + 幂等那条）。
+    INBOX_CODE=$(curl -s -o "$TMP_DIR/inbox.json" -w '%{http_code}' \
+        "$API/threads/${THREAD}/inbox" -H "$AUTH")
+    INBOX_COUNT=$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["items"]))' "$TMP_DIR/inbox.json" 2>/dev/null || echo -1)
+    if [[ "$INBOX_CODE" == "200" && "$INBOX_COUNT" == "3" ]]; then
+        pass "GET /threads/{id}/inbox → 200，3 条 pending"
+    else
+        fail "GET inbox → $INBOX_CODE count=$INBOX_COUNT：$(cat "$TMP_DIR/inbox.json" 2>/dev/null)"
+    fi
+
+    # 撤销一条 pending：DELETE 204，之后列表只剩 2 条。
+    CANCEL_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+        "$API/threads/${THREAD}/inbox/${IDEM_A_ID}" -H "$AUTH")
+    if [[ "$CANCEL_CODE" == "204" ]]; then
+        pass "DELETE /threads/{id}/inbox/{item} → 204"
+    else
+        fail "DELETE inbox item → $CANCEL_CODE"
+    fi
+    if [[ "$(sql "select count(*) from thread_inbox where id='${IDEM_A_ID}' and status='cancelled'")" == "1" ]]; then
+        pass "撤销在库里落成 cancelled"
+    else
+        fail "撤销后 thread_inbox 状态不是 cancelled"
+    fi
+
+    # mode=interrupt：先写收件箱，再取消在飞 run（这里 run 是手工造的，取消登记
+    # 不在进程里；202 与落库仍然必须成立）。
+    INT_CODE=$(curl -s -o "$TMP_DIR/interrupt.json" -w '%{http_code}' \
+        -X POST "${API}/threads/${THREAD}/messages" \
+        -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"别算了","mode":"interrupt"}')
+    if [[ "$INT_CODE" == "202" && "$(jget "$TMP_DIR/interrupt.json" disposition 2>/dev/null || true)" == "interrupted" ]]; then
+        pass "mode=interrupt → 202 interrupted"
+    else
+        fail "mode=interrupt → $INT_CODE：$(cat "$TMP_DIR/interrupt.json" 2>/dev/null)"
+    fi
+    if [[ "$(sql "select count(*) from thread_inbox where thread_id='${THREAD}' and status='pending'")" == "3" ]]; then
+        pass "收件箱 pending=3（steer + queue + interrupt）"
+    else
+        fail "收件箱 pending 数不是 3"
+    fi
+
+    sql "delete from thread_inbox where thread_id='$THREAD'" >/dev/null
     sql "delete from runs where id='$HELD_RUN'" >/dev/null
 else
-    fail "无法造 running run（$HELD_RUN），跳过 409 检查"
+    fail "无法造 running run（$HELD_RUN），跳过收件箱检查"
 fi
 
 # 契约级：部分唯一索引本身必须在库里生效（应用层吞掉是另一回事）。

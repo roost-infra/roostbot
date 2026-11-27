@@ -231,6 +231,16 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 `{thread, turns, items}`。当前 Postgres 只有 `runs` / `items` 两张相关表：`turns` 仅内存实现填充，
 Postgres 下 turn 的终态由 `runs.status` 表达；补 `turns` 表之前不要依赖 PG 的 `turns` 字段。
 
+**收件箱（T9：steering / queue / interrupt）**：`POST /api/v1/threads/{id}/messages` 增加
+`mode: auto|steer|queue|interrupt`（默认 `auto`）与 `Idempotency-Key` 头。线程有 running run 时
+不再 409：消息进收件箱并回 **202 `{inbox_id, disposition}`**（`steered` / `queued` / `interrupted`）；
+空闲时仍直接开回合。`GET /api/v1/threads/{id}/inbox` 列出 pending，
+`DELETE /api/v1/threads/{id}/inbox/{item_id}` 撤销 pending（204，已取走 404）。
+`steer` 在**下一个 step** 追加进模型上下文并落 `UserMessage` item；`queue` 在**回合边界**
+（一次一条）开新回合，`turn_completed.next_turn_queued=true` 通知前端。
+SSE 新增 `inbox_spliced {inbox_id, kind, disposition}` 回执。语义与验收见
+`docs/design/thread-inbox.md`。
+
 **游标**：`Item` 带 `seq`（**线程内单调、无空洞**），列表与 SSE 都用它做游标；
 分页形状统一为 `PageRequest { limit, after }` → `Page { items, next_cursor }`
 （`roostbot_core::page`，默认 50 条、上限 200）。

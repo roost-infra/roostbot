@@ -72,6 +72,19 @@ impl Cancels {
         Some(*run_id)
     }
 
+    /// 按 run id 取消（收件箱的 `mode=interrupt` 用：HTTP 层手里只有
+    /// `running_run` 给的 run，没有 turn id，不该为此再查一次存储）。
+    ///
+    /// 返回 `false` = 这面 flag 不在本进程（run 已结束或由别的副本执行）。
+    pub fn cancel_run(&self, run_id: RunId) -> bool {
+        let inner = self.inner.lock().expect("取消表锁未被毒化");
+        let Some(entry) = inner.get(&run_id) else {
+            return false;
+        };
+        entry.flag.cancel();
+        true
+    }
+
     /// 回合结束：移除登记。重复移除无副作用。
     pub fn remove(&self, run_id: RunId) {
         self.inner.lock().expect("取消表锁未被毒化").remove(&run_id);

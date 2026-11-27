@@ -10,18 +10,18 @@ use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BotStore, ComputerStore, DiskMemoryStore,
-    IntegrationStore, MarketStore, McpSnapshotStore, McpStore, MemoryApprovalStore,
+    InboxStore, IntegrationStore, MarketStore, McpSnapshotStore, McpStore, MemoryApprovalStore,
     MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore, MemoryComputerStore,
-    MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore,
-    MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore,
-    MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore,
-    MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore, PgIntegrationStore,
-    PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
-    PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore,
-    PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
-    SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserMcpStore, UserStore,
-    WorkspaceFilesStore, WorkspaceStore,
+    MemoryInboxStore, MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore,
+    MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
+    MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore,
+    MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore, PgInboxStore,
+    PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
+    PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
+    PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
+    PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
+    UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
@@ -105,6 +105,11 @@ pub struct Stores {
     ///
     /// 子代理线程本身仍在 `thread` 里；这里只是运行层的登记与并发不变量。
     pub subagent: Arc<dyn SubAgentStore>,
+    /// 线程收件箱（T9：steering / queue / interrupt）。
+    ///
+    /// 与 `thread` 分开放：历史真相在 items，收件箱只是"还没进入历史"的暂存，
+    /// 两者的生命周期与清理规则不同（收件箱行会被取消 / 消费掉）。
+    pub inbox: Arc<dyn InboxStore>,
 }
 
 impl Stores {
@@ -139,6 +144,7 @@ impl Stores {
                 thread_meta: Arc::new(PgThreadMetaStore::new(pool.clone())),
                 files_meta: Arc::new(PgWorkspaceFilesStore::new(pool.clone())),
                 subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
+                inbox: Arc::new(PgInboxStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -162,6 +168,7 @@ impl Stores {
                 thread_meta: Arc::new(MemoryThreadMetaStore::new()),
                 files_meta: Arc::new(MemoryWorkspaceFilesStore::new()),
                 subagent: Arc::new(MemorySubAgentStore::new()),
+                inbox: Arc::new(MemoryInboxStore::new()),
             },
         }
     }

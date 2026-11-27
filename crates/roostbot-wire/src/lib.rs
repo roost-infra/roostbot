@@ -29,6 +29,10 @@ pub struct WireMapper {
     /// `ApprovalResolved` 只带 decision，`item_updated` 要交完整快照
     /// （落库时整条 payload 会被替换），所以得在这里记住原件。
     open_approvals: std::collections::BTreeMap<ItemId, (String, serde_json::Value)>,
+    /// 回合边界是否取到了 queued prompt（进 `turn_completed.next_turn_queued`）。
+    ///
+    /// 由 `InboxSpliced { disposition: Claimed }` 置位；`TurnCompleted` 读取。
+    next_turn_queued: bool,
 }
 
 impl WireMapper {
@@ -41,6 +45,7 @@ impl WireMapper {
             open_text: None,
             plan_item: None,
             open_approvals: std::collections::BTreeMap::new(),
+            next_turn_queued: false,
         }
     }
 
@@ -226,6 +231,29 @@ impl WireMapper {
                     ),
                 }));
             }
+            AgentEvent::InboxSpliced {
+                item_id,
+                kind,
+                disposition,
+                text,
+            } => {
+                // steering 已追加进本步上下文：**先落 UserMessage item**（历史真相），
+                // 再发回执。item id 用收件箱行 id，202 的 `inbox_id` 因此能对上。
+                if *disposition == roostbot_agent::inbox::InboxDisposition::Steered {
+                    let kind = ItemKind::UserMessage { text: text.clone() };
+                    out.push(self.frame(Notification::ItemCompleted {
+                        item: self.item(*item_id, ItemStatus::Completed, kind),
+                    }));
+                }
+                if *disposition == roostbot_agent::inbox::InboxDisposition::Claimed {
+                    self.next_turn_queued = true;
+                }
+                out.push(self.frame(Notification::InboxSpliced {
+                    inbox_id: *item_id,
+                    kind: kind.as_str().to_owned(),
+                    disposition: disposition.as_str().to_owned(),
+                }));
+            }
             AgentEvent::ContextCompacted {
                 strategy,
                 tokens_before,
@@ -286,6 +314,8 @@ impl WireMapper {
                     error: error.clone(),
                     // 缓存读/写跟着回合结束帧走：前端/计费不必再拉一次 run。
                     usage: Some(*usage),
+                    // 回合边界取到了排队消息：本帧之后会自动开新回合。
+                    next_turn_queued: self.next_turn_queued,
                 }));
             }
         }
@@ -524,6 +554,107 @@ mod tests {
             names(&frames),
             ["turn_started", "item_completed", "turn_completed"]
         );
+    }
+
+    // ------------------------------------------------------ 收件箱（T9）
+
+    /// 验收 7 的映射半边：steer 收件箱行落成 UserMessage item（item id = inbox id），
+    /// 同时发一条 `inbox_spliced` 回执。
+    #[test]
+    fn steering_splice_maps_to_a_user_message_item_and_an_ack() {
+        let scope = AgentScope::root(ThreadId::now(), RunId::now());
+        let turn_id = TurnId::now();
+        let mut mapper = WireMapper::new(scope, turn_id);
+        let inbox_id = ItemId::now();
+
+        let frames = mapper.push(&AgentEventRecord::new(
+            3,
+            AgentEvent::InboxSpliced {
+                item_id: inbox_id,
+                kind: roostbot_agent::inbox::InboxKind::Steer,
+                disposition: roostbot_agent::inbox::InboxDisposition::Steered,
+                text: "再去看看资产负债表".to_owned(),
+            },
+        ));
+        assert_eq!(frames.len(), 2, "先落 item，再发回执");
+        let Notification::ItemCompleted { item } = &frames[0].notification else {
+            panic!(
+                "第一条必须是 item_completed，得到 {:?}",
+                frames[0].notification
+            );
+        };
+        assert_eq!(item.id, inbox_id, "item id 必须等于收件箱 id");
+        assert_eq!(item.turn_id, turn_id);
+        assert_eq!(item.status, ItemStatus::Completed);
+        assert!(matches!(
+            &item.kind,
+            ItemKind::UserMessage { text } if text == "再去看看资产负债表"
+        ));
+        // 落库由 `roostbot-api` 的 HubSink 完成（它对 ItemCompleted 一律入队）；
+        // 这里只断言映射层产出的 item 形状正确。
+
+        let Notification::InboxSpliced {
+            inbox_id: ack_id,
+            kind,
+            disposition,
+        } = &frames[1].notification
+        else {
+            panic!(
+                "第二条必须是 inbox_spliced，得到 {:?}",
+                frames[1].notification
+            );
+        };
+        assert_eq!(ack_id, &inbox_id);
+        assert_eq!(kind, "steer");
+        assert_eq!(disposition, "steered");
+
+        // 没有队列 → turn_completed 的 next_turn_queued 为假。
+        let frames = mapper.push(&AgentEventRecord::new(
+            4,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                error: None,
+                usage: roostbot_core::Usage::default(),
+            },
+        ));
+        let Notification::TurnCompleted {
+            next_turn_queued, ..
+        } = &frames[0].notification
+        else {
+            panic!("必须是 turn_completed");
+        };
+        assert!(!next_turn_queued);
+    }
+
+    /// 验收 2 的映射半边：边界 claim 后，`turn_completed.next_turn_queued = true`。
+    #[test]
+    fn boundary_claim_sets_next_turn_queued_on_turn_completed() {
+        let scope = AgentScope::root(ThreadId::now(), RunId::now());
+        let mut mapper = WireMapper::new(scope, TurnId::now());
+        mapper.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::InboxSpliced {
+                item_id: ItemId::now(),
+                kind: roostbot_agent::inbox::InboxKind::Queue,
+                disposition: roostbot_agent::inbox::InboxDisposition::Claimed,
+                text: String::new(),
+            },
+        ));
+        let frames = mapper.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                error: None,
+                usage: roostbot_core::Usage::default(),
+            },
+        ));
+        let Notification::TurnCompleted {
+            next_turn_queued, ..
+        } = &frames[0].notification
+        else {
+            panic!("必须是 turn_completed");
+        };
+        assert!(next_turn_queued, "边界 claim 后必须告诉前端要开新回合");
     }
 }
 
