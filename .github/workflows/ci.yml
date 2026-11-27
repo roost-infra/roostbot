@@ -22,6 +22,18 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --workspace --release
 
+  pg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      # 真库冒烟：脚本自己起 postgres:16 容器、跑 0001..N 迁移、
+      # 断言 52 张表 / 13 个唯一索引 / 6 条外键 / 47 条端到端，最后清理容器。
+      # 它覆盖的是"内存模式永远测不出"的那类缺陷（部分唯一索引、seq 起点、跨批次外键）。
+      - run: bash scripts/pg-smoke.sh
+
   contract:
     runs-on: ubuntu-latest
     steps:
