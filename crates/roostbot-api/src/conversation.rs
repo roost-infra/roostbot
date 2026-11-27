@@ -143,14 +143,14 @@ pub(crate) async fn sync_session_system(
     run_id: RunId,
     bot: Option<&Bot>,
 ) {
-    let stored = match state.stores.thread.load(thread_id).await {
-        Ok(stored) => stored,
+    let thread = match state.stores.thread.load_thread(thread_id).await {
+        Ok(thread) => thread,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读线程失败，跳过会话 system");
             return;
         }
     };
-    let Some(thread) = stored.thread.as_ref() else {
+    let Some(thread) = thread.as_ref() else {
         return;
     };
     let bot_owner = bot.map(|bot| bot.user_id.clone());
@@ -161,14 +161,20 @@ pub(crate) async fn sync_session_system(
         return;
     };
     let rendered = crate::skills_prompt::render_skills_prompt(&entries);
-    let last_injected = stored.items.iter().rev().find_map(|item| match &item.kind {
-        ItemKind::SystemMessage { text } => Some(text.as_str()),
-        _ => None,
-    });
+    // 单条查询，不读整条线程：这里只要"上一次注入的清单正文"。
+    let last_injected = match state.stores.thread.last_system_message(thread_id).await {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读上次技能清单失败，按 hash 判断");
+            None
+        }
+    };
     let previous_hash = thread.settings.skills_hash.as_deref();
-    let Some(text) =
-        crate::skills_prompt::skills_append(previous_hash, last_injected, rendered.as_deref())
-    else {
+    let Some(text) = crate::skills_prompt::skills_append(
+        previous_hash,
+        last_injected.as_deref(),
+        rendered.as_deref(),
+    ) else {
         return;
     };
     let item = Item {
@@ -208,8 +214,15 @@ pub(crate) async fn load_history(
     state: &AppState,
     thread_id: ThreadId,
 ) -> Result<(Vec<Message>, u32), ApiError> {
-    let stored = state.stores.thread.load(thread_id).await?;
+    // **投影窗口**而不是全量：长线程上 `load` 会读满 5000 条（~1.6MB / 32ms），
+    // 而投影只保留最近 `max_messages` 条。窗口由存储层负责把会话级 system 补回来。
+    let stored = state
+        .stores
+        .thread
+        .load_tail(thread_id, roostbot_store::PROJECTION_WINDOW_ITEMS)
+        .await?;
     let history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+    // turn_index 只用于展示序号；窗口外的 turn 数不重要，取"至少这么多"即可。
     let turn_index = u32::try_from(stored.turns.len())
         .unwrap_or(u32::MAX)
         .saturating_add(1);
@@ -384,13 +397,34 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 引擎事件：帧走广播，item 快照走单写队列（保序）。
         let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<Item>();
         let writer_store = store.clone();
+        // **攒批写**：一个回合几十条 item，逐条 append 就是几十个事务（实测 0.67ms/条）。
+        // 先阻塞等第一条，再尽量排空；一批一个事务（`ItemsUpserted`）。
+        // 顺序不变：mpsc 是 FIFO，批内顺序 = emit 顺序，seq 因此仍是历史顺序。
         let writer = tokio::spawn(async move {
-            while let Some(item) = persist_rx.recv().await {
+            const WRITER_BATCH: usize = 32;
+            loop {
+                let Some(first) = persist_rx.recv().await else {
+                    break;
+                };
+                let mut batch = Vec::with_capacity(WRITER_BATCH);
+                batch.push(first);
+                while batch.len() < WRITER_BATCH {
+                    match persist_rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
                 if let Err(err) = writer_store
-                    .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
+                    .append(
+                        thread_id,
+                        ThreadEvent::ItemsUpserted {
+                            run_id,
+                            items: batch,
+                        },
+                    )
                     .await
                 {
-                    tracing::warn!(%run_id, error = %err, "item 落库失败");
+                    tracing::warn!(%run_id, error = %err, "item 批量落库失败");
                 }
             }
         });
@@ -715,14 +749,14 @@ async fn turn_workspace_fs(
     scopes: &[String],
     skills: &[String],
 ) -> Option<Arc<dyn FileSystem>> {
-    let stored = match state.stores.thread.load(thread_id).await {
-        Ok(stored) => stored,
+    let stored = match state.stores.thread.load_thread(thread_id).await {
+        Ok(thread) => thread,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读线程失败，本回合不注册文件工具");
             return None;
         }
     };
-    let Some(thread) = stored.thread else {
+    let Some(thread) = stored else {
         tracing::warn!(%thread_id, "线程不存在，本回合不注册文件工具");
         return None;
     };

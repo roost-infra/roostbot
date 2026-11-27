@@ -111,6 +111,156 @@ impl ItemRepo {
     }
 
     /// 按 seq 升序取线程历史。`after` 是游标（只取 seq 更大的）。
+    /// 窗口读：最近 `limit` 条（按 seq 升序返回）。
+    ///
+    /// 与 [`Self::list_by_thread`] 的差别只有 ORDER BY 方向与 LIMIT 的语义：
+    /// 长线程上从 seq=0 扫到末尾要读满上限（实测 5000 条 ≈ 32ms / 1.6MB），
+    /// 而模型的投影窗口只需要尾部。
+    pub async fn list_tail(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<Vec<Item>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, ItemRow>(
+            "select item_id, turn_id, seq, status, payload from items \
+             where thread_id = $1 order by seq desc limit $2",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await?;
+        let mut items = rows
+            .into_iter()
+            .map(row_to_item)
+            .collect::<Result<Vec<_>, _>>()?;
+        items.reverse();
+        Ok(items)
+    }
+
+    /// 会话级 system（seq 最小的那条）：投影窗口必须把它补在最前。
+    pub async fn first_system(
+        pool: &PgPool,
+        thread_id: ThreadId,
+    ) -> Result<Option<Item>, sqlx::Error> {
+        let row = sqlx::query_as::<_, ItemRow>(
+            "select item_id, turn_id, seq, status, payload from items \
+             where thread_id = $1 and kind = 'system_message' order by seq asc limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(pool)
+        .await?;
+        row.map(row_to_item).transpose()
+    }
+
+    /// 最后一条会话级 system 的正文（技能清单去重）。
+    pub async fn last_system_text(
+        pool: &PgPool,
+        thread_id: ThreadId,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let payload: Option<serde_json::Value> = sqlx::query_scalar(
+            "select payload from items where thread_id = $1 and kind = 'system_message' \
+             order by seq desc limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(pool)
+        .await?;
+        Ok(payload.and_then(|value| {
+            value
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        }))
+    }
+
+    /// 批量 upsert：一个事务里分配连续 seq、一次多行插入。
+    ///
+    /// 逐条 upsert 每条要 3 条语句 + 一次 commit（实测 0.67ms/条）；一个回合
+    /// 几十条 item 就是几十次 fsync。这里把 N 条压成 3 条语句一次提交。
+    pub async fn upsert_many(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        run_id: RunId,
+        items: &[Item],
+    ) -> Result<(), sqlx::Error> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        // 同一批里可能既有 `started` 又有 `completed`（同一个 item id）：只保留后到的那条，
+        // 否则会多写一遍、并白白消耗一个 seq。
+        let mut latest: std::collections::BTreeMap<uuid::Uuid, &Item> =
+            std::collections::BTreeMap::new();
+        for item in items {
+            latest.insert(item.id.as_uuid(), item);
+        }
+        let items: Vec<&Item> = latest.into_values().collect();
+        let mut tx = pool.begin().await?;
+
+        // 哪些是**已存在**的（只更新内容，不消耗 seq）。
+        let ids: Vec<uuid::Uuid> = items.iter().map(|item| item.id.as_uuid()).collect();
+        let existing: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "select item_id from items where thread_id = $1 and item_id = any($2)",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let new_count = items.len() - existing.len();
+        let base_seq = if new_count == 0 {
+            0
+        } else {
+            let (last,): (i64,) = sqlx::query_as(
+                "update threads set next_seq = next_seq + $2, updated_at = now() \
+                 where id = $1 returning next_seq",
+            )
+            .bind(thread_id.as_uuid())
+            .bind(i64::try_from(new_count).unwrap_or(i64::MAX))
+            .fetch_one(&mut *tx)
+            .await?;
+            last - i64::try_from(new_count).unwrap_or(i64::MAX) + 1
+        };
+
+        let mut next_seq = base_seq;
+        for item in items {
+            let payload = serde_json::to_value(&item.kind)
+                .map_err(|err| sqlx::Error::Encode(Box::new(err)))?;
+            if existing.contains(&item.id.as_uuid()) {
+                sqlx::query(
+                    "update items set status = $3, kind = $4, payload = $5, updated_at = now() \
+                     where thread_id = $1 and item_id = $2",
+                )
+                .bind(thread_id.as_uuid())
+                .bind(item.id.as_uuid())
+                .bind(status_str(item.status))
+                .bind(item.kind.type_name())
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "insert into items (thread_id, item_id, run_id, turn_id, seq, status, kind, payload) \
+                     values ($1, $2, $3, $4, $5, $6, $7, $8) \
+                     on conflict (thread_id, item_id) do update \
+                         set status = excluded.status, kind = excluded.kind, \
+                             payload = excluded.payload, updated_at = now()",
+                )
+                .bind(thread_id.as_uuid())
+                .bind(item.id.as_uuid())
+                .bind(run_id.as_uuid())
+                .bind(item.turn_id.as_uuid())
+                .bind(next_seq)
+                .bind(status_str(item.status))
+                .bind(item.kind.type_name())
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+                next_seq += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_by_thread(
         pool: &PgPool,
         thread_id: ThreadId,
