@@ -1,6 +1,6 @@
 # 批次 03：线程、回合与审批
 
-> 状态：**已完成** ｜ 契约内路由 32 条：✅ 19 ／ ☐ 4 ／ ⇄ 9 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 32 条：✅ 20 ／ ☐ 3 ／ ⇄ 9 ／ ⊘ 0 ｜
 > 依赖：依赖批次 1 的 `workspaces`（线程挂在 home 工作区）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -27,7 +27,7 @@
 | ✅ | `GET` | `/api/v1/threads/{thread_id}` | web/src/pages/ChatAgent/utils/api/threads.ts:79 |
 | ✅ | `PATCH` | `/api/v1/threads/{thread_id}` | web/src/pages/ChatAgent/utils/api/threads.ts:209 |
 | ✅ | `POST` | `/api/v1/threads/{thread_id}/cancel` | web/src/pages/ChatAgent/utils/api/messages.ts:242 |
-| ☐ | `GET` | `/api/v1/threads/{thread_id}/commands` | web/src/pages/ChatAgent/utils/api/threads.ts:125 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/commands` | web/src/pages/ChatAgent/utils/api/threads.ts:125 |
 | ☐ | `POST` | `/api/v1/threads/{thread_id}/commands/{command_id}/stop` | web/src/pages/ChatAgent/utils/api/threads.ts:133 |
 | ✅ | `DELETE` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:25 |
 | ✅ | `GET` | `/api/v1/threads/{thread_id}/feedback` | web/src/pages/ChatAgent/utils/api/feedback.ts:32 |

@@ -1,6 +1,6 @@
 # 批次 08：行情、记忆与技能
 
-> 状态：**未开始** ｜ 契约内路由 49 条：✅ 45 ／ ☐ 4 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 49 条：✅ 46 ／ ☐ 3 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 1（工作区）+ 批次 3（线程）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -57,7 +57,7 @@
 | ✅ | `GET` | `/api/v1/memory/workspaces/{workspace_id}/read` | web/src/pages/ChatAgent/utils/api/memory.ts:53 |
 | ✅ | `GET` | `/api/v1/news` | web/src/pages/Dashboard/utils/api.ts:448 |
 | ✅ | `GET` | `/api/v1/news/{article_id}` | web/src/pages/Dashboard/utils/api.ts:464 |
-| ☐ | `GET` | `/api/v1/research/quarter/{symbol}` | web/src/pages/Research/quarterData.ts:49 |
+| ✅ | `GET` | `/api/v1/research/quarter/{symbol}` | web/src/pages/Research/quarterData.ts:49 |
 | ✅ | `GET` | `/api/v1/skills` | web/src/pages/ChatAgent/utils/api/skills.ts:58 |
 | ✅ | `POST` | `/api/v1/skills` | web/src/pages/ChatAgent/utils/api/skills.ts:100 |
 | ✅ | `DELETE` | `/api/v1/skills/{name}` | web/src/pages/ChatAgent/utils/api/skills.ts:131 |

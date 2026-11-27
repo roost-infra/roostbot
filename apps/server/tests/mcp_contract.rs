@@ -345,12 +345,14 @@ async fn vault_secret_never_returned_in_plaintext() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(created["name"], "GITHUB_TOKEN");
+    // 形状对齐前端 `UserVaultSecret`：`masked_value` 是指纹（不是明文）。
     assert!(
-        created["fingerprint"]
+        created["masked_value"]
             .as_str()
             .is_some_and(|fingerprint| fingerprint.starts_with("sha256:")),
         "响应必须带指纹: {created}"
     );
+    assert_eq!(created["user_vault_secret_id"], "GITHUB_TOKEN");
     assert_eq!(
         headers
             .get(header::CONTENT_LOCATION)
@@ -430,7 +432,7 @@ async fn vault_secret_never_returned_in_plaintext() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, _, list) = json_body(call(&app, Method::GET, &secrets_uri, None).await).await;
-    assert_eq!(list, json!([]));
+    assert_eq!(list, json!({ "secrets": [], "remaining_slots": 50 }));
 }
 
 // ------------------------------------------------------------ 7. 引用必须存在
@@ -699,13 +701,31 @@ async fn probe_returns_503_sandbox_not_ready() {
     assert_eq!(body["detail"]["workspace_id"], Value::Null);
 }
 
-// ------------------------------------------------------------ 13. vault 必须带工作区
+// ------------------------------------------------------------ 13. vault 的 workspace_id 可选
 
+/// A5：`workspace_id` 从"必填"改成"可选"——前端的 4 条 vault 调用都不带它，
+/// 带参数只为旧契约的形状兼容（只影响回显）。
 #[tokio::test]
-async fn vault_requires_workspace_id() {
+async fn vault_accepts_requests_with_and_without_workspace_id() {
     let app = roostbot_api::router(test_state());
+
+    // 不带参数：200 + 前端读取的 `{secrets, remaining_slots}` 空列表。
     let (status, _, body) =
         json_body(call(&app, Method::GET, "/api/v1/mcp/vault/secrets", None).await).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["detail"]["code"], "workspace_id_required");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "secrets": [], "remaining_slots": 50 }));
+
+    // 带参数：仍然 200；每个 secret 会回显 workspace_id（这里没有 secret，只验状态）。
+    let (status, _, body) = json_body(
+        call(
+            &app,
+            Method::GET,
+            &format!("/api/v1/mcp/vault/secrets?workspace_id={WORKSPACE}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["secrets"], json!([]));
 }

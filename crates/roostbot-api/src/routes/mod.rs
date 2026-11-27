@@ -37,6 +37,7 @@ pub mod page_plugins;
 pub mod plugins;
 pub mod providers;
 pub mod public;
+pub mod research;
 pub mod rooms;
 pub mod sandbox;
 pub mod share_links;
@@ -121,6 +122,8 @@ pub fn modules() -> Vec<Module> {
         market_data::module(),
         market::module(),
         news::module(),
+        // 财报研究：路由在、上游未接 → 501 `research_unavailable`（不编数字）。
+        research::module(),
         bots::module(),
         rooms::module(),
         dm::module(),

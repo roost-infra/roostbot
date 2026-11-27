@@ -72,6 +72,18 @@
     "path": "/api/v1/workspaces/reorder"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/move"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/move"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/move/cancel"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/files"
   },
@@ -309,6 +321,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/commands"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/threads/{thread_id}/share"
   },
   {
@@ -466,6 +482,10 @@
   {
     "method": "POST",
     "path": "/api/v1/mcp/servers/probe"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/brokerages"
   },
   {
     "method": "POST",
@@ -666,6 +686,10 @@
   {
     "method": "GET",
     "path": "/api/v1/news/{article_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/research/quarter/{symbol}"
   },
   {
     "method": "GET",

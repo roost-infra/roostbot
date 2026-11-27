@@ -355,6 +355,7 @@ async fn features_mark_unimplemented_modules_disabled() {
         "insights",
         "news",
         "calendar",
+        "market",
         "claude_code",
         "claude_code_runtime",
     ] {

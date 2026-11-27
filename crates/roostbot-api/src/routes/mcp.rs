@@ -86,11 +86,17 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/mcp/servers/probe", || {
         post(probe_server)
     }),
+    // 券商 MCP 目录：v1 **不做券商连接**，但接口存在并返回诚实空列表
+    // （`{brokerages: []}`）——前端的 Plugins 页据此隐藏券商区块，而不是把
+    // 404 当成加载失败。
+    route(Method::GET, "/api/v1/mcp/brokerages", || {
+        get(list_brokerages)
+    }),
     // MCP：用户级 server（批次 5b，跨工作区；`scope='user'`，不绑工作区）。
-    // 显式**不做**：`GET /mcp/brokerages`、`PATCH /mcp/brokerages/{name}/enabled`、
-    // `GET /mcp/brokerages/{name}/icon`（券商连接不在本项目范围），以及
+    // 显式**不做**：`PATCH /mcp/brokerages/{name}/enabled`、
+    // `GET /mcp/brokerages/{name}/icon`（v1 没有券商连接，改开关/取图标都无对象），以及
     // `GET /mcp/vault/secrets/{name}/reveal`（密钥永不回显）——它们没有注册，
-    // 因此统一落到 404，而不是一个"存在但空"的假接口。
+    // 因此统一落到 404。
     route(Method::POST, "/api/v1/mcp/servers", || {
         post(create_user_server)
     }),
@@ -1158,8 +1164,8 @@ pub async fn import_user_servers(
 // ===========================================================================
 // 内置目录：清单是部署配置（`builtin_mcp.json`），enabled 是每用户状态。
 //
-// **不做**：`GET /mcp/brokerages` / `PATCH /mcp/brokerages/{name}/enabled` /
-// `GET /mcp/brokerages/{name}/icon`（券商连接不在范围），
+// **不做**：`PATCH /mcp/brokerages/{name}/enabled` / `GET /mcp/brokerages/{name}/icon`
+// （v1 没有券商连接，空目录之外没有可开关/取图标的对象），
 // `GET /mcp/vault/secrets/{name}/reveal`（密钥永不回显）。都没有注册 → 404。
 // ===========================================================================
 
@@ -1289,12 +1295,30 @@ pub async fn start_user_server_oauth(
     }))
 }
 
+/// `GET /api/v1/mcp/brokerages` —— 券商 MCP 目录。
+///
+/// v1 **明确不做券商连接**（不下单、不接券商账号），所以这里返回诚实的空目录
+/// 而不是 404：前端 `getBrokerages()` 读 `data.brokerages ?? []`，空数组让它
+/// 隐藏券商区块；404 会被当成"加载失败"重试。
+///
+/// 为什么仍然要求 Bearer：目录是账号级配置面，与同模块的 `/mcp/servers` 一致。
+/// 空数组**不是**占位数据：它表达"本部署没有任何券商连接器"。
+pub async fn list_brokerages(
+    State(_state): State<AppState>,
+    _principal: Principal,
+) -> Json<serde_json::Value> {
+    Json(json!({ "brokerages": [] }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::Principal;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
     use roostbot_store::{BindingPreset, SnapshotToolDraft};
     use serde_json::json;
+    use tower::ServiceExt;
 
     fn test_settings() -> roostbot_core::Settings {
         roostbot_core::Settings {
@@ -1529,5 +1553,56 @@ mod tests {
         assert_eq!(views[0].folded_name, "get_stock_data");
         assert_eq!(views[1].folded_name, "get-stock-data");
         assert_ne!(views[0].folded_name, views[1].folded_name);
+    }
+
+    // ---------------------------------------------------------- /mcp/brokerages
+
+    /// A3：v1 不做券商连接，列表是**诚实的空目录**（200，不是 404）。
+    #[tokio::test]
+    async fn brokerages_are_an_honest_empty_list() {
+        let Json(body) = list_brokerages(
+            State(test_state()),
+            Principal {
+                user_id: "alice".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(body, json!({ "brokerages": [] }));
+    }
+
+    /// A3：未授权 → 401（目录是账号级配置面）。
+    #[tokio::test]
+    async fn brokerages_route_rejects_a_request_without_a_bearer() {
+        let app = crate::router::router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp/brokerages")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A3 的"不存在"边：空目录之外没有可开关的券商对象，改开关仍是 404
+    /// （明确不在 v1 范围，不假造成功）。
+    #[tokio::test]
+    async fn brokerage_toggle_is_still_not_implemented() {
+        let app = crate::router::router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/mcp/brokerages/robinhood/enabled")
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

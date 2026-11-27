@@ -135,6 +135,13 @@ const FEATURES: &[FeatureDef] = &[
         description: "Install and manage workspace plugins.",
         enabled: true,
     },
+    // P2.1/P2.2：绑定电脑 + 跨电脑迁移已落地，前端可以显示电脑入口。
+    FeatureDef {
+        key: "computers",
+        label: "Computers",
+        description: "Attach the user's own machines to run workspaces.",
+        enabled: true,
+    },
     // 仍未做的集成（需要三方账号 / 容器 / roost-console）。
     // `billing` 仍为 false：转发已实现（未配 console 时 503），但计费本体不在本批。
     FeatureDef {
@@ -163,12 +170,6 @@ const FEATURES: &[FeatureDef] = &[
         enabled: false,
     },
     FeatureDef {
-        key: "computers",
-        label: "Computers",
-        description: "Attach the user's own machines to run workspaces.",
-        enabled: false,
-    },
-    FeatureDef {
         key: "connected_apps",
         label: "Connected apps",
         description: "Connect third-party SaaS accounts through the integrations proxy.",
@@ -178,6 +179,14 @@ const FEATURES: &[FeatureDef] = &[
         key: "insights",
         label: "Insights",
         description: "Portfolio and trading insights over the user's activity.",
+        enabled: false,
+    },
+    // 行情门禁：前端在它为 false 时不调用 `/market-data/*` / `/news` 等上游
+    // （本部署没有配置行情上游，调用只会得到 503，见 web-api-gaps 的 B 类）。
+    FeatureDef {
+        key: "market",
+        label: "Market data",
+        description: "Live quotes, intraday charts and market status from the configured upstream.",
         enabled: false,
     },
     FeatureDef {
@@ -292,19 +301,40 @@ mod tests {
             "insights",
             "news",
             "calendar",
+            "market",
         ] {
             assert!(!find(deferred).enabled, "{deferred} 应作为 false 列出");
         }
-        // 已实现的能力必须是 true（含批次 12b 的插件控制面）。
+        // 已实现的能力必须是 true（含批次 12b 的插件控制面与 P2.1/P2.2 的电脑）。
         for implemented in [
             "public_share",
             "plugins",
             "marketplace",
             "page_plugins",
             "content_desk",
+            "computers",
         ] {
             assert!(find(implemented).enabled, "{implemented} 应作为 true 列出");
         }
+    }
+
+    /// A7：电脑已落地（P2.1/P2.2）→ `computers=true`；行情上游未配置，新增的
+    /// `market` 门禁必须默认 `false`，前端据此不调用 `/market-data/*`。
+    #[test]
+    fn computers_is_on_and_market_is_off() {
+        assert!(find("computers").enabled);
+        assert!(!find("market").enabled);
+        let list = features();
+        let computers = list
+            .iter()
+            .find(|feature| feature["key"] == "computers")
+            .expect("computers");
+        let market = list
+            .iter()
+            .find(|feature| feature["key"] == "market")
+            .expect("market");
+        assert_eq!(computers["enabled"], true);
+        assert_eq!(market["enabled"], false);
     }
 
     #[test]

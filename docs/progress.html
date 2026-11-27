@@ -52,10 +52,10 @@
 重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
-  <div class="card"><b>286 / 342</b><span>契约命中（83.6%）</span></div>
-  <div class="card"><b>28</b><span>待实现</span></div>
-  <div class="card"><b>10</b><span>已取代（设计如此）</span></div>
-  <div class="card"><b>15</b><span>暂缓 / 不做</span></div>
+  <div class="card"><b>292 / 342</b><span>契约命中（85.4%）</span></div>
+  <div class="card"><b>26</b><span>待实现</span></div>
+  <div class="card"><b>9</b><span>已取代（设计如此）</span></div>
+  <div class="card"><b>12</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>3</b><span>待确认（券商/交易域）</span></div>
   <div class="card"><b>29</b><span>新增接口（总表外）</span></div>
 </div>
@@ -79,8 +79,8 @@
 <tr>
       <td>01b 工作区与文件（进阶）</td>
       <td>11</td>
-      <td>8</td>
-      <td><div class="bar"><i style="width:73%"></i></div><span class="pct">73%</span></td>
+      <td>11</td>
+      <td><div class="bar"><i style="width:100%"></i></div><span class="pct">100%</span></td>
       <td><a href="./batches/batch-01b-workspace-files-advanced.md">batch-01b</a></td>
     </tr>
 <tr>
@@ -100,8 +100,8 @@
 <tr>
       <td>03 线程、回合与审批</td>
       <td>32</td>
-      <td>19</td>
-      <td><div class="bar"><i style="width:59%"></i></div><span class="pct">59%</span></td>
+      <td>20</td>
+      <td><div class="bar"><i style="width:63%"></i></div><span class="pct">63%</span></td>
       <td><a href="./batches/batch-03-threads-approvals.md">batch-03</a></td>
     </tr>
 <tr>
@@ -114,8 +114,8 @@
 <tr>
       <td>05 MCP（工作区级 + 用户级 + 内置目录）</td>
       <td>34</td>
-      <td>25</td>
-      <td><div class="bar"><i style="width:74%"></i></div><span class="pct">74%</span></td>
+      <td>26</td>
+      <td><div class="bar"><i style="width:76%"></i></div><span class="pct">76%</span></td>
       <td><a href="./batches/batch-05-mcp.md">batch-05</a></td>
     </tr>
 <tr>
@@ -142,8 +142,8 @@
 <tr>
       <td>08 行情、记忆与技能</td>
       <td>49</td>
-      <td>45</td>
-      <td><div class="bar"><i style="width:92%"></i></div><span class="pct">92%</span></td>
+      <td>46</td>
+      <td><div class="bar"><i style="width:94%"></i></div><span class="pct">94%</span></td>
       <td><a href="./batches/batch-08-market-memory.md">batch-08</a></td>
     </tr>
 <tr>
@@ -408,25 +408,25 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row deferred">
-          <span class="ic">⊘</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/workspaces/{workspace_id}/move</span>
-          <span class="b deferred">暂缓</span>
+          <span class="b done">已实现</span>
           <span class="note">v1 暂缓</span>
         </li>
-<li class="row deferred">
-          <span class="ic">⊘</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/move</span>
-          <span class="b deferred">暂缓</span>
+          <span class="b done">已实现</span>
           <span class="note">v1 暂缓</span>
         </li>
-<li class="row replaced">
-          <span class="ic">⇄</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/move/cancel</span>
-          <span class="b replaced">已取代</span>
+          <span class="b done">已实现</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
 <li class="row done">
@@ -691,11 +691,11 @@
           <span class="b done">已实现</span>
           <span class="note">被 thread/turn/item 取代</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{thread_id}/commands</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row todo">
@@ -1012,11 +1012,11 @@
     </details>
 <details >
       <summary>05 MCP（工作区级 + 用户级 + 内置目录） <span class="muted">(34)</span></summary>
-      <ul class="rows"><li class="row excluded">
-          <span class="ic">⊖</span>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/mcp/brokerages</span>
-          <span class="b excluded">不做/移交</span>
+          <span class="b done">已实现</span>
           <span class="note">券商连接不做</span>
         </li>
 <li class="row excluded">
@@ -1802,11 +1802,11 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/research/quarter/{symbol}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row done">

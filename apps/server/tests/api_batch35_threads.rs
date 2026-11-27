@@ -620,39 +620,65 @@ async fn share_is_idempotent_and_reuses_the_same_code() {
     let harness = Harness::new();
     let thread = harness.create_thread(ALICE, "分享").await;
     let id = thread_id_of(&thread);
+    let uri = format!("/api/v1/threads/{id}/share");
+
+    // 未分享 → 200 + is_shared:false（A6：不是 404——前端把 404 当加载失败）。
+    let (status, _, initial) = harness.send("GET", &uri, ALICE, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["is_shared"], false);
+    assert_eq!(initial["share_token"], "");
+    assert_eq!(initial["share_url"], "");
+    assert_eq!(initial["permissions"]["allow_files"], false);
 
     let (status, _, first) = harness
-        .send("POST", &format!("/api/v1/threads/{id}/share"), ALICE, None)
+        .send("POST", &uri, ALICE, Some(json!({ "is_shared": true })))
         .await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    let code = first["code"].as_str().expect("必须有 code").to_owned();
-    assert!(
-        first["url"]
-            .as_str()
-            .unwrap()
-            .ends_with(&format!("/api/v1/public/shared/{code}"))
-    );
+    let code = first["share_token"]
+        .as_str()
+        .expect("必须有 share_token")
+        .to_owned();
+    assert_eq!(first["is_shared"], true);
+    // `share_url` 是页面路由（前端拼 origin 后复制），不是 API 路径。
+    assert_eq!(first["share_url"], format!("/s/{code}"));
+    assert!(!code.is_empty());
 
     let (status, _, second) = harness
-        .send("POST", &format!("/api/v1/threads/{id}/share"), ALICE, None)
+        .send("POST", &uri, ALICE, Some(json!({ "is_shared": true })))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(second["code"], code, "第二次 POST 不能生成新码");
+    assert_eq!(second["share_token"], code, "第二次 POST 不能生成新码");
 
-    let (status, _, got) = harness
-        .send("GET", &format!("/api/v1/threads/{id}/share"), ALICE, None)
+    let (status, _, got) = harness.send("GET", &uri, ALICE, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["is_shared"], true);
+    assert_eq!(got["share_token"], code);
+
+    // 撤销：is_shared:false，公开页立即 404。
+    let (status, _, revoked) = harness
+        .send("POST", &uri, ALICE, Some(json!({ "is_shared": false })))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(got["code"], code);
-    assert!(got["created_at"].is_string());
+    assert_eq!(revoked["is_shared"], false);
+    assert_eq!(revoked["share_token"], "");
+    let (status, _, _) = harness
+        .send("GET", &format!("/api/v1/public/shared/{code}"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "撤销后公开页必须 404");
 
-    // 没分享的线程 → 404。
-    let other = harness.create_thread(ALICE, "没分享").await;
+    // 再分享：复用同一个 code。
+    let (_, _, again) = harness
+        .send("POST", &uri, ALICE, Some(json!({ "is_shared": true })))
+        .await;
+    assert_eq!(again["share_token"], code);
+
+    // 别人的线程仍然 404（归属过滤不变）。
+    let other = harness.create_thread(ALICE, "别人的").await;
     let (status, _, _) = harness
         .send(
             "GET",
             &format!("/api/v1/threads/{}/share", thread_id_of(&other)),
-            ALICE,
+            BOB,
             None,
         )
         .await;

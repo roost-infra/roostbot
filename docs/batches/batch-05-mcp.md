@@ -1,6 +1,6 @@
 # 批次 05：MCP（工作区级 + 用户级 + 内置目录）
 
-> 状态：**已完成（配置面）** ｜ 契约内路由 34 条：✅ 25 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 9 ｜
+> 状态：**已完成（配置面）** ｜ 契约内路由 34 条：✅ 26 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 8 ｜
 > 依赖：依赖批次 1（workspaces 外键）；执行依赖容器（ADR 0011）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -19,7 +19,7 @@ MCP server 进程跑在用户沙箱里；配置分**工作区级**与**用户级
 
 | 状态 | 方法 | 路径 | 前端调用点 |
 |---|---|---|---|
-| ⊘ | `GET` | `/api/v1/mcp/brokerages` | web/src/pages/ChatAgent/utils/api/brokerages.ts:68 |
+| ✅ | `GET` | `/api/v1/mcp/brokerages` | web/src/pages/ChatAgent/utils/api/brokerages.ts:68 |
 | ⊘ | `PATCH` | `/api/v1/mcp/brokerages/{name}/enabled` | web/src/pages/ChatAgent/utils/api/brokerages.ts:78 |
 | ⊘ | `GET` | `/api/v1/mcp/brokerages/{name}/icon` | web/src/lib/brandArt.ts:130 |
 | ✅ | `GET` | `/api/v1/mcp/builtin-servers` | web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:24 |
