@@ -332,6 +332,9 @@ pub async fn put_preferences(
             "preferences 必须是 JSON 对象".to_owned(),
         ));
     }
+    // 键在前端的形状是 `other_preference.<key>`（`useAutoApprove`），
+    // 顶层同名键是 P1 早期的落库形状，一并校验以兼容存量数据。
+    let nested = payload.get("other_preference");
     for key in [
         crate::approval_broker::auto_approve_preference_key(roostbot_core::ActionKind::Delegate)
             .expect("delegate 有偏好键"),
@@ -340,6 +343,15 @@ pub async fn put_preferences(
         )
         .expect("workspace_create 有偏好键"),
     ] {
+        if let Some(value) = nested.and_then(|other| other.get(key))
+            && !value.is_boolean()
+        {
+            return Err(ApiError::bad_request_with(serde_json::json!({
+                "code": "invalid_preference",
+                "key": format!("other_preference.{key}"),
+                "expected": "boolean",
+            })));
+        }
         if let Some(value) = payload.get(key)
             && !value.is_boolean()
         {
@@ -351,12 +363,15 @@ pub async fn put_preferences(
         }
     }
     state.stores.user.get_or_create(&principal.user_id).await?;
-    state
+    // **不是整对象替换**：前端每个设置面板只发自己那一列，服务端必须合并
+    // （`model_preference` 递归、其余浅合并、null 删键），否则保存一个设置
+    // 会把兄弟键全冲掉。语义只有一份，见 store 的 `merge_preference_patch`。
+    let merged = state
         .stores
         .user
-        .put_preferences(&principal.user_id, &payload)
+        .merge_preferences(&principal.user_id, &payload)
         .await?;
-    Ok(Json(payload))
+    Ok(Json(merged))
 }
 
 // ---------------------------------------------------------------- API keys
@@ -529,6 +544,38 @@ mod preference_tests {
         }
     }
 
+    /// PUT 是**部分 patch**：保存一个面板不能冲掉其他面板。
+    #[tokio::test]
+    async fn preference_patch_merges_instead_of_replacing() {
+        let state = AppState::builder(settings(), None).build();
+        let principal = Principal {
+            user_id: "user-alice".to_owned(),
+        };
+        let _ = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"theme": "dark"})),
+        )
+        .await
+        .expect("首次写");
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"other_preference": {"auto_approve_handoffs": true}})),
+        )
+        .await
+        .expect("第二次写");
+        assert_eq!(saved["theme"], "dark", "兄弟键必须保留");
+        assert_eq!(saved["other_preference"]["auto_approve_handoffs"], true);
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回");
+        assert_eq!(stored["theme"], "dark");
+    }
+
     /// P2：两个永久允许键必须是**严格布尔**；字符串 "yes" → 400，不猜。
     #[tokio::test]
     async fn preference_values_must_be_booleans() {
@@ -540,19 +587,22 @@ mod preference_tests {
         let err = put_preferences(
             State(state.clone()),
             principal.clone(),
-            Json(json!({"auto_approve_delegate": "yes"})),
+            Json(json!({"other_preference": {"auto_approve_handoffs": "yes"}})),
         )
         .await
         .expect_err("非 bool 必须 400");
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(err.detail_json()["code"], "invalid_preference");
-        assert_eq!(err.detail_json()["key"], "auto_approve_delegate");
+        assert_eq!(
+            err.detail_json()["key"],
+            "other_preference.auto_approve_handoffs"
+        );
 
         // 数字 1 也不算 true。
         let err = put_preferences(
             State(state.clone()),
             principal.clone(),
-            Json(json!({"auto_approve_workspace_create": 1})),
+            Json(json!({"other_preference": {"auto_approve_workspace_creation": 1}})),
         )
         .await
         .expect_err("数字不是 bool");
@@ -563,14 +613,16 @@ mod preference_tests {
             State(state.clone()),
             principal.clone(),
             Json(json!({
-                "auto_approve_delegate": true,
-                "auto_approve_workspace_create": false,
+                "other_preference": {
+                    "auto_approve_handoffs": true,
+                    "auto_approve_workspace_creation": false,
+                },
                 "theme": "dark",
             })),
         )
         .await
         .expect("bool 合法");
-        assert_eq!(saved["auto_approve_delegate"], true);
+        assert_eq!(saved["other_preference"]["auto_approve_handoffs"], true);
         assert_eq!(saved["theme"], "dark");
         let stored = state
             .stores
@@ -578,7 +630,7 @@ mod preference_tests {
             .get_preferences(&principal.user_id)
             .await
             .expect("读回偏好");
-        assert_eq!(stored["auto_approve_delegate"], true);
+        assert_eq!(stored["other_preference"]["auto_approve_handoffs"], true);
         // 缺省 = 每次问（读取点按严格 true 判定，见 approval_broker 的测试）。
         state
             .stores

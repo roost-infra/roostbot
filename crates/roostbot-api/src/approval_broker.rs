@@ -165,9 +165,11 @@ pub fn guarded_actions() -> Vec<ActionKind> {
 /// 其余 kind 每次都要问。
 #[must_use]
 pub const fn auto_approve_preference_key(kind: ActionKind) -> Option<&'static str> {
+    // 键名与前端设置页（`useAutoApprove`）和 dsalpha 的 `other_preference` 一致：
+    // 它们的写入点在 `preferences.other_preference.<key>`。
     match kind {
-        ActionKind::Delegate => Some("auto_approve_delegate"),
-        ActionKind::WorkspaceCreate => Some("auto_approve_workspace_create"),
+        ActionKind::Delegate => Some("auto_approve_handoffs"),
+        ActionKind::WorkspaceCreate => Some("auto_approve_workspace_creation"),
         ActionKind::ToolApproval | ActionKind::WorkspaceDelete | ActionKind::ThreadDelete => None,
     }
 }
@@ -193,7 +195,13 @@ impl UserPreferenceApprovals {
         let Some(key) = auto_approve_preference_key(kind) else {
             return false;
         };
-        matches!(payload.get(key), Some(serde_json::Value::Bool(true)))
+        // 主路径：`other_preference.<key>`（前端 / dsalpha 的形状）；
+        // 兼容早期顶层键（P1 落地时用过，存量数据可能还在）。
+        let nested = payload
+            .get("other_preference")
+            .and_then(|other| other.get(key));
+        matches!(nested, Some(serde_json::Value::Bool(true)))
+            || matches!(payload.get(key), Some(serde_json::Value::Bool(true)))
     }
 }
 
@@ -545,15 +553,15 @@ mod tests {
     /// 偏好读取是**严格布尔**：只有 JSON `true` 放行，其它一律每次问。
     #[test]
     fn preference_payload_requires_a_strict_boolean() {
-        let true_payload = json!({"auto_approve_delegate": true});
+        let true_payload = json!({"other_preference": {"auto_approve_handoffs": true}});
         assert!(UserPreferenceApprovals::payload_allows(
             &true_payload,
             ActionKind::Delegate
         ));
         for not_bool in [
-            json!({"auto_approve_delegate": "yes"}),
-            json!({"auto_approve_delegate": 1}),
-            json!({"auto_approve_delegate": false}),
+            json!({"other_preference": {"auto_approve_handoffs": "yes"}}),
+            json!({"other_preference": {"auto_approve_handoffs": 1}}),
+            json!({"other_preference": {"auto_approve_handoffs": false}}),
             json!({}),
         ] {
             assert!(
@@ -563,12 +571,15 @@ mod tests {
         }
         // 没有用户级开关的 kind 永远不放行。
         assert!(!UserPreferenceApprovals::payload_allows(
-            &json!({"auto_approve_workspace_create": true, "auto_approve_delegate": true}),
+            &json!({"other_preference": {
+                "auto_approve_workspace_creation": true,
+                "auto_approve_handoffs": true,
+            }}),
             ActionKind::WorkspaceDelete
         ));
         assert_eq!(
             auto_approve_preference_key(ActionKind::WorkspaceCreate),
-            Some("auto_approve_workspace_create")
+            Some("auto_approve_workspace_creation")
         );
     }
 
@@ -844,7 +855,10 @@ mod tests {
         let users = Arc::new(MemoryUserStore::new());
         users.get_or_create("u1").await.expect("建用户");
         users
-            .put_preferences("u1", &json!({"auto_approve_delegate": true}))
+            .put_preferences(
+                "u1",
+                &json!({"other_preference": {"auto_approve_handoffs": true}}),
+            )
             .await
             .expect("写偏好");
         let reader = UserPreferenceApprovals::new(users.clone());
@@ -861,7 +875,10 @@ mod tests {
         );
 
         users
-            .put_preferences("u1", &json!({"auto_approve_delegate": "yes"}))
+            .put_preferences(
+                "u1",
+                &json!({"other_preference": {"auto_approve_handoffs": "yes"}}),
+            )
             .await
             .expect("改写偏好");
         assert!(

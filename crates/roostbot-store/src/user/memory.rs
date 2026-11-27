@@ -100,6 +100,21 @@ impl UserStore for MemoryUserStore {
             .unwrap_or_else(|| Value::Object(serde_json::Map::new())))
     }
 
+    async fn merge_preferences(&self, user_id: &str, patch: &Value) -> Result<Value, StoreError> {
+        let mut inner = self.inner.lock().expect("用户存储锁未被毒化");
+        if !inner.users.contains_key(user_id) {
+            return Err(StoreError::UserNotFound);
+        }
+        let existing = inner
+            .preferences
+            .get(user_id)
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let merged = super::merge_preference_patch(&existing, patch);
+        inner.preferences.insert(user_id.to_owned(), merged.clone());
+        Ok(merged)
+    }
+
     async fn put_preferences(&self, user_id: &str, payload: &Value) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().expect("用户存储锁未被毒化");
         if !inner.users.contains_key(user_id) {

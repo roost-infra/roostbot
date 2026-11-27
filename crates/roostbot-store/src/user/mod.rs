@@ -121,8 +121,18 @@ pub trait UserStore: Send + Sync + std::fmt::Debug {
     /// 没有行时返回 `{}`（新用户读到空偏好，而不是 404）。
     async fn get_preferences(&self, user_id: &str) -> Result<Value, StoreError>;
 
-    /// 整对象替换（PUT 语义）。
+    /// 整对象替换（PUT 语义）。仅测试/迁移用；HTTP 面走 [`Self::merge_preferences`]。
     async fn put_preferences(&self, user_id: &str, payload: &Value) -> Result<(), StoreError>;
+
+    /// 合并写入（HTTP `PUT /users/me/preferences` 的语义），返回合并后的全量。
+    ///
+    /// 规则与前端 `useUpdatePreferences` 的本地镜像一致：
+    /// - `null` 删除该键（任意深度，只要出现在 patch 里）；
+    /// - `model_preference` **递归**合并（它的 `profiles` 按模型名分桶）；
+    /// - 其余对象**浅合并**一层（`other_preference` 的兄弟键因此保留，
+    ///   而它内部的 `dashboard` 值整体替换）；
+    /// - 非对象值直接替换。
+    async fn merge_preferences(&self, user_id: &str, patch: &Value) -> Result<Value, StoreError>;
 
     async fn list_api_keys(&self, user_id: &str) -> Result<Vec<ApiKeyRecord>, StoreError>;
 
@@ -149,3 +159,7 @@ pub trait UserStore: Send + Sync + std::fmt::Debug {
         level: TradingLevel,
     ) -> Result<TradingPermissionRecord, StoreError>;
 }
+
+/// 合并一份偏好 patch。实现只有一份（`roostbot-db` 的 `merge_payload`），
+/// PG / 内存两套 store 都调它——"本地能存、线上丢键"不该靠两套代码对拍发现。
+pub use roostbot_db::repo::users::merge_payload as merge_preference_patch;

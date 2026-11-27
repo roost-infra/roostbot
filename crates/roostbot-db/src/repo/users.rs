@@ -128,6 +128,160 @@ impl PreferencesRepo {
         .await?;
         Ok(())
     }
+
+    /// 合并写入并返回全量。`for update` 让同一用户的并发写串行：
+    /// `PUT` 是部分 patch，后到的写入必须看到前一个的结果。
+    pub async fn merge(pool: &PgPool, user_id: &str, patch: &Value) -> Result<Value, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let existing: Option<Value> = sqlx::query_scalar(
+            "select payload from user_preferences where user_id = $1 for update",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let merged = crate::repo::users::merge_payload(
+            &existing.unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+            patch,
+        );
+        sqlx::query(
+            "insert into user_preferences (user_id, payload) values ($1, $2) \
+             on conflict (user_id) do update \
+             set payload = excluded.payload, updated_at = now()",
+        )
+        .bind(user_id)
+        .bind(&merged)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(merged)
+    }
+}
+
+/// 合并一份偏好 patch（PG 与内存实现共用，语义只有一份）。
+///
+/// - `null` 删除该键；
+/// - `model_preference` 递归合并（`profiles` 按模型名分桶）；
+/// - 其余对象浅合并一层（`other_preference` 的兄弟键保留，内部 `dashboard` 整体替换）；
+/// - 非对象值直接替换。
+#[must_use]
+pub fn merge_payload(existing: &Value, patch: &Value) -> Value {
+    fn shallow(
+        base: &serde_json::Map<String, Value>,
+        patch: &serde_json::Map<String, Value>,
+    ) -> serde_json::Map<String, Value> {
+        let mut merged = base.clone();
+        for (key, value) in patch {
+            if value.is_null() {
+                merged.remove(key);
+            } else {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        merged
+    }
+    fn deep(
+        base: &serde_json::Map<String, Value>,
+        patch: &serde_json::Map<String, Value>,
+    ) -> serde_json::Map<String, Value> {
+        let mut merged = base.clone();
+        for (key, value) in patch {
+            if value.is_null() {
+                merged.remove(key);
+            } else if let (Some(Value::Object(base_child)), Value::Object(patch_child)) =
+                (merged.get(key), value)
+            {
+                merged.insert(key.clone(), Value::Object(deep(base_child, patch_child)));
+            } else {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        merged
+    }
+    let (Value::Object(base), Value::Object(patch_map)) = (existing, patch) else {
+        return patch.clone();
+    };
+    let mut merged = base.clone();
+    for (key, value) in patch_map {
+        if value.is_null() {
+            merged.remove(key);
+        } else if let (Some(Value::Object(base_child)), Value::Object(patch_child)) =
+            (merged.get(key), value)
+        {
+            let child = if key == "model_preference" {
+                deep(base_child, patch_child)
+            } else {
+                shallow(base_child, patch_child)
+            };
+            merged.insert(key.clone(), Value::Object(child));
+        } else {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+#[cfg(test)]
+mod preference_merge_tests {
+    use serde_json::json;
+
+    use super::merge_payload;
+
+    /// 顶层浅合并：保存一个设置不能冲掉别的列。
+    #[test]
+    fn top_level_patch_preserves_siblings() {
+        let existing = json!({"theme": "dark", "other_preference": {"onboarding": {"v": 1}}});
+        let merged = merge_payload(&existing, &json!({"locale": "zh-CN"}));
+        assert_eq!(merged["theme"], "dark");
+        assert_eq!(merged["locale"], "zh-CN");
+        assert_eq!(merged["other_preference"]["onboarding"]["v"], 1);
+    }
+
+    /// `other_preference` 浅合并一层：兄弟键保留，`dashboard` 整体替换。
+    #[test]
+    fn other_preference_is_shallow_but_keeps_siblings() {
+        let existing = json!({
+            "other_preference": {
+                "onboarding": {"v": 1},
+                "auto_approve_handoffs": true,
+                "dashboard": {"widgets": ["a"], "layouts": {}},
+            }
+        });
+        let merged = merge_payload(
+            &existing,
+            &json!({"other_preference": {"dashboard": {"widgets": ["b"]}}}),
+        );
+        assert_eq!(merged["other_preference"]["auto_approve_handoffs"], true);
+        assert_eq!(merged["other_preference"]["onboarding"]["v"], 1);
+        // dashboard 值整体替换（前端注释里的 "replaces the dashboard key wholesale"）。
+        assert_eq!(
+            merged["other_preference"]["dashboard"],
+            json!({"widgets": ["b"]})
+        );
+    }
+
+    /// `model_preference` 递归合并：改一个模型不能冲掉同列其他模型的 profile。
+    #[test]
+    fn model_preference_merges_recursively() {
+        let existing = json!({"model_preference": {"profiles": {"a": {"t": 1}, "b": {"t": 2}}}});
+        let merged = merge_payload(
+            &existing,
+            &json!({"model_preference": {"profiles": {"b": {"t": 9}}}}),
+        );
+        assert_eq!(merged["model_preference"]["profiles"]["a"]["t"], 1);
+        assert_eq!(merged["model_preference"]["profiles"]["b"]["t"], 9);
+    }
+
+    /// `null` 删键（任意深度，只要出现在 patch 里）。
+    #[test]
+    fn null_deletes_a_key() {
+        let existing = json!({"theme": "dark", "other_preference": {"dashboard": {"x": 1}}});
+        let merged = merge_payload(
+            &existing,
+            &json!({"theme": null, "other_preference": {"dashboard": null}}),
+        );
+        assert!(merged.get("theme").is_none());
+        assert!(merged["other_preference"].get("dashboard").is_none());
+    }
 }
 
 /// BYOK 密钥：只读回指纹，没有"取明文"的查询。

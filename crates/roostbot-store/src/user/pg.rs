@@ -116,6 +116,12 @@ impl UserStore for PgUserStore {
             .map_err(|err| db_error(&err))
     }
 
+    async fn merge_preferences(&self, user_id: &str, patch: &Value) -> Result<Value, StoreError> {
+        PreferencesRepo::merge(&self.pool, user_id, patch)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
     async fn list_api_keys(&self, user_id: &str) -> Result<Vec<ApiKeyRecord>, StoreError> {
         ApiKeyRepo::list(&self.pool, user_id)
             .await
