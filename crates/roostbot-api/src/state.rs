@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use roostbot_agent::model::Model;
 use roostbot_core::{Integrations, Settings, WorkspaceId};
@@ -233,6 +233,12 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
+    /// 原生行情数据源（东方财富）。
+    ///
+    /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
+    /// `ROOSTBOT_MARKET_BASE_URL` 时，`/api/v1/market-data/*` 与行情工具走它，
+    /// 不再整块 503；配了上游时仍优先走代理层。
+    pub market_provider: Option<Arc<roostbot_market::EastmoneyProvider>>,
     /// 构造失败的模型：下一次 `GET /v1/models` 标 `available: false`。
     failed_models: Arc<Mutex<HashSet<String>>>,
     /// 指标句柄（未配置 telemetry 时是 no-op）。
@@ -641,6 +647,8 @@ impl AppStateBuilder {
             }
         });
 
+        let market_provider = native_market_provider(self.settings.market_disabled);
+
         AppState {
             settings: Arc::new(self.settings),
             db: self.db,
@@ -651,6 +659,7 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
+            market_provider,
             secrets,
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             builtin_mcp: self
@@ -988,4 +997,21 @@ impl std::fmt::Debug for AppState {
             .field("telemetry", &self.telemetry.enabled())
             .finish_non_exhaustive()
     }
+}
+
+/// 进程内共享的原生行情 provider。
+///
+/// 共享的原因：reqwest 连接池只建一次，报价缓存也能跨请求复用；provider 的
+/// 构造不触网，所以任何 `AppState`（包括单测）都可以安全地拿到它。
+/// `ROOSTBOT_MARKET_DISABLED=1` 时返回 `None`，能力位回到"只有上游可用"。
+fn native_market_provider(disabled: bool) -> Option<Arc<roostbot_market::EastmoneyProvider>> {
+    if disabled {
+        return None;
+    }
+    static PROVIDER: OnceLock<Arc<roostbot_market::EastmoneyProvider>> = OnceLock::new();
+    Some(
+        PROVIDER
+            .get_or_init(|| Arc::new(roostbot_market::EastmoneyProvider::from_env()))
+            .clone(),
+    )
 }

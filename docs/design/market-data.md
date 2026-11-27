@@ -1,0 +1,184 @@
+# 行情数据源：原生（东方财富）+ 上游代理
+
+> 决定（本批次）：`/api/v1/market-data/*` **不再依赖 `ROOSTBOT_MARKET_BASE_URL`**。
+> 没配上游时走内置的东方财富公开接口；配了上游时行为完全不变。行情仍然是
+> "读外部事实"，本地只做转发 / 解析 / 短 TTL 缓存，**不自建行情库**。
+
+---
+
+## 1. 数据源优先级
+
+| 条件 | 走哪里 | 谁负责缓存 / 降级 |
+|---|---|---|
+| `ROOSTBOT_MARKET_BASE_URL` 已配置 | 代理层 `market::proxy::forward`（行为不变） | `market_cache`（Pg / 内存） |
+| 未配置，且未设 `ROOSTBOT_MARKET_DISABLED=1` | `market::native` → `roostbot_market::EastmoneyProvider` | crate 内 TTL 缓存 |
+| 未配置，且 `ROOSTBOT_MARKET_DISABLED=1` | 无数据源：`503 market_unconfigured` | — |
+
+`features.market` 的能力位 = `上游已配置 || 原生未禁用`，与上表同一判定
+（`routes/features.rs` 的 `Capability::MarketQuotes`）。`news` / `marketplace` /
+`research` 仍只认上游（`Capability::MarketData`）：原生没有实现这三块，
+不能让前端显示一个点进去就 503 的入口。
+
+## 2. 覆盖的路径
+
+| 路径 | 原生实现 |
+|---|---|
+| `GET /snapshots/stocks`、`/snapshots/indexes` | ✅ `stock/get` 批量（并发逐 symbol） |
+| `GET /snapshots/stocks/{symbol}` | ✅ 单行（契约要求直接回一行，不包 `snapshots`） |
+| `GET /intraday/{stocks\|indexes}/{symbol}` | ✅ `trends2/get`（1 分钟，按 `interval` 聚合） |
+| `GET /daily/{stocks\|indexes}/{symbol}` | ✅ `kline/get`（`klt=101`，按 `from`/`to` 过滤） |
+| `GET /bars/{instrument}` | ✅ `kline/get`（schema → `klt`；4h 由 60m 聚合） |
+| `GET /search/stocks` | ✅ `suggest/get` |
+| `GET /market-status` | ✅ 由交易所时钟推算（美股 + A 股），不访问上游 |
+| `GET /status` | ✅ 回显 provider 观察到的健康度 |
+| `POST /stocks/names` | ✅ 复用快照（`f58`） |
+| `GET /stocks/{symbol}/overview` | ✖ 仍只来自上游（503 `market_unconfigured`） |
+| `GET /stocks/{symbol}/analyst-data` | ✖ 同上 |
+
+行情工具（`get_quote` / `get_daily_prices` / `get_market_overview`）的注册门禁
+同步：上游配了走 `ProxyGateway`，否则原生可用就注册 `NativeGateway`，
+两者都没有才不注册（`market_tools.rs` 的 `deps`）。
+
+## 3. 响应形状
+
+与代理层完全一致（前端与工具已按它写）：
+
+```json
+{ "data": { "...内层形状..." }, "as_of": "2026-11-27T12:59:59.000-05:00", "stale": false, "source": "upstream" }
+```
+
+`source` 取值：`upstream` / `cache` / `stale_cache`。`stale: true` 的响应同时带
+`Warning: 110 - "Response is stale"`（与代理层一致）。
+
+内层形状：
+
+- 快照批量：`{as_of, snapshots: [SnapshotData], count}`
+- 快照单条：`SnapshotData` 本身
+- 分时 / 日线：`{symbol, name, currency, timezone, price_treatment, count, data: [Bar], cache?}`
+- K 线协议：`{series: {header, records}, page, cache}`
+- 搜索：`{query, results, count}`
+- 市场状态：`{market, afterHours, earlyHours, serverTime, timezone, exchanges, cn}`
+- 名称：`{names: {SYM: 名称}, count}`
+
+### 时间字段
+
+- 信封 `as_of`、行内 `*_iso`、`market-status.serverTime`：**RFC 3339 带交易所时区**
+  （美股 `America/New_York`、A 股 `Asia/Shanghai`）。
+- 图表的 `time`、快照行的 `as_of`：保留 **Unix 毫秒**。这是前端
+  `lib/bars/*`（`utcMsToChartSec`、`rowsToChartBars`）与 `dateStrInTz` 定义的
+  协议单位，换成字符串会让图表静默算错；因此额外提供 `*_iso` 供人读 / 审计。
+
+## 4. 字段与单位换算（东方财富）
+
+### 4.1 secid 映射
+
+`secid = <market>.<code>`：
+
+| 市场 | market | 例 |
+|---|---|---|
+| 美股 NASDAQ / NYSE / AMEX | 105 / 106 / 107 | `105.AAPL`、`106.JPM` |
+| 美股指数 | 100 | `100.SPX` / `100.NDX` / `100.DJIA` / `100.RUT` / `100.VIX` |
+| 上交所（A 股 / 指数） | 1 | `1.600519` / `1.000300` |
+| 深交所（A 股 / 指数） | 0 | `0.000001` / `0.399001` |
+| 港股 | 116 | `116.00700` |
+
+解析顺序（`crates/roostbot-market/src/secid.rs`）：
+
+1. **内置表**：前端常用拼写 → secid
+   - 美股指数：`SPX`/`GSPC` → `100.SPX`，`NDX`/`IXIC` → `100.NDX`，
+     `DJIA`/`DJI` → `100.DJIA`，`RUT`、`VIX`
+   - A 股：`600519`、`000001` 等；`000001` **按接口分开**：
+     股票 → `0.000001`（平安银行），指数 → `1.000001`（上证指数）；
+     `000300` / `399001` 只作为指数解析。
+2. **后缀**：`.SH`/`.SS` → 1，`.SZ`/`.BJ` → 0，`.HK` → 116。
+3. **纯数字推断**：6/9/5 开头 → 沪；其余 → 深；指数 399/899 → 深。
+4. **搜索反查**：以上都没命中时打 `searchapi.eastmoney.com/api/suggest/get`，
+   取 `QuoteID` / `MktNum`。正负结果都缓存（未知 ticker 默认 5 分钟内不再打搜索，
+   见 `secid_negative_ttl`）。
+
+### 4.2 快照字段
+
+| 响应字段 | 上游字段 | 换算 |
+|---|---|---|
+| `price` | `f43` | ÷ `10^f59` |
+| `high` / `low` / `open` | `f44` / `f45` / `f46` | ÷ `10^f59` |
+| `previous_close` | `f60` | ÷ `10^f59` |
+| `change` | `f169` | ÷ `10^f59` |
+| `change_percent` | `f170` | ÷ 100（`88` → `0.88%`） |
+| `volume` | `f47` | 原值 |
+| `pe_ratio` / `pb_ratio` | `f162` / `f167` | ÷ 100；上游 0 表示"不适用" → `null` |
+| `market_cap` / `amount` | `f116` / `f48` | 原值；0（指数）→ `null` |
+| `as_of` | `f86` | × 1000（秒 → 毫秒） |
+| `currency` | `f107` | 0/1 → CNY，100/105/106/107 → USD，116 → HKD |
+| `asset_class` | 接口 kind | `equity` / `index` |
+
+例：AAPL `f43=358700, f59=3` → `358.700`；沪深 300 `f43=406306, f59=2` → `4063.06`。
+
+### 4.3 K 线 / 分时
+
+- `klines` 每行是 `时间,开,收,高,低,量`（**开、收、高、低**，不是 OHLC）。
+  日线价格已经是最终值，不再除 decimal。
+- `trends` 每行是 `时间,开,收,高,低,量`；**时间戳永远是北京时间**
+  （美股 `22:30` = 美东 `09:30`），按 `Asia/Shanghai` 解析后再转 epoch。
+  分钟 K 线（`klt=1/5/15/30/60`）的第一列同样带北京时间。
+- 按 `interval` 聚合：每个交易日从开盘起每 N 根合并（5m/15m/30m/1h/4h）。
+  按交易日计数而不是按整点对齐，避免美股 09:30 开盘时第一根只剩半小时。
+
+## 5. 缓存 / TTL / 降级
+
+选**crate 内 TTL 缓存**（`roostbot_market::cache`），不复用 `roostbot-store`
+的 `market_cache`，理由：
+
+- 原生数据源必须能在"没有数据库 / 没有上游配置"的部署里独立工作；
+- 缓存与 provider 同生命周期，行情工具与路由共享同一份；
+- 离线测试可以把 TTL 调成 0 直接验证 stale，不需要 DB 或 sleep。
+
+| 接口 | TTL |
+|---|---|
+| 快照 / 实时报价 | 5s |
+| 市场状态 | 15s |
+| 分时 / 盘中 K 线 | 30s |
+| 日线 / 日线 K 线 | 60s |
+| 搜索 | 30s |
+| 名称 | 1h |
+| secid 解析 | 1h（负缓存 5min） |
+
+语义与代理层一致：
+
+- 未过期命中 → `source: "cache"`，**不访问上游**；
+- 上游失败（网络 / 5xx / 429 / 非 JSON）且有过期条目 → `200` +
+  `stale: true` + `source: "stale_cache"` + 原始 `as_of`；
+- 没有过期条目 → 按错误分类返回 502 / 429 / 404。
+
+## 6. 错误分类
+
+| 上游情况 | 原生错误 | HTTP |
+|---|---|---|
+| 未知 symbol（内置 + 搜索都找不到） | `NotFound` | 404 |
+| 网络 / 超时 / 5xx | `Upstream` | 502 `upstream_unavailable` |
+| 429 | `RateLimited` | 429 + `Retry-After` |
+| 4xx | `Rejected` | 原状态码 |
+| 非 JSON / 缺字段 | `Invalid` | 502 `upstream_invalid` |
+
+任何路径都不 panic：上游 `data: null`（例如东方财富对 `100.RUT` / `100.VIX`
+当前返回 `rc=100`）按 `NotFound` 处理，批量快照里跳过该行。
+
+## 7. 开关
+
+| 环境变量 | 默认 | 含义 |
+|---|---|---|
+| `ROOSTBOT_MARKET_BASE_URL` | 空 | 配了就走上游代理，优先于原生 |
+| `ROOSTBOT_MARKET_DISABLED` | 空 | `1`/`true`/`yes` = 关掉原生数据源（"完全不联网"的部署 / 离线契约测试） |
+| `ROOSTBOT_MARKET_NO_PROXY` | 空 | `1` = 让 reqwest `.no_proxy()`，直连东方财富；默认跟随环境代理 |
+
+`ROOSTBOT_MARKET_NO_PROXY` 与 `ROOSTBOT_PROVIDER_NO_PROXY` 语义相同但**独立**：
+行情直连不该被 provider 的代理策略牵连。
+
+## 8. 测试
+
+全部离网：`crates/roostbot-market/tests/fixtures/` 是录制下来的真实响应，
+测试注入的 `FakeTransport` 按 URL 片段回放并计数。
+
+```bash
+cargo test -p roostbot-market -p roostbot-api
+```

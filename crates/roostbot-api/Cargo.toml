@@ -23,6 +23,7 @@ roostbot-store = { workspace = true }
 roostbot-wire = { workspace = true }
 roostbot-db = { workspace = true }
 roostbot-providers = { workspace = true }
+roostbot-market = { workspace = true }
 # 文件接口复用 LocalFs（路径校验与写策略只有一套实现）；run_command 的接线在工具层。
 roostbot-tools = { workspace = true }
 # MCP overlay 生成（T3）：工作区 wrapper / 配置 / 并集账本。

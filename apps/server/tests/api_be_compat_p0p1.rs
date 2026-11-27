@@ -35,6 +35,7 @@ fn settings(data_dir: PathBuf) -> Settings {
         database_url: None,
         db_max_connections: 1,
         market_base_url: None,
+        market_disabled: false,
         data_dir,
         jwks_url: None,
         jwt_audience: "authenticated".to_owned(),

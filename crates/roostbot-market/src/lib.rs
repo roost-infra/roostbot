@@ -1,0 +1,163 @@
+//! 原生行情数据源（东方财富）。
+//!
+//! 这个 crate 是**数据源**，不是行情库：每次调用都去上游取当前值，最多在
+//! 进程内留一个很短的 TTL 缓存（见 [`EastmoneyProvider`]）。它存在的原因：
+//! `ROOSTBOT_MARKET_BASE_URL` 未配置时，行情页 / 行情工具不该整块 503——
+//! 东方财富的公开接口从本机直连可用，不需要 key、不需要代理、不依赖 dsalpha。
+//!
+//! ## 形状
+//!
+//! 所有方法返回与代理层 `Shape::Envelope` 完全一致的信封：
+//! `{ data, as_of, stale, source }`。`data` 里是**前端 / 工具已经按代理层写好的
+//! 内层形状**（见 `docs/design/market-data.md` 的对照表）。
+//!
+//! ## 时间
+//!
+//! 信封 `as_of` 与行内 `*_iso` 一律 RFC 3339 且带交易所时区
+//! （美股 `America/New_York`、A 股 `Asia/Shanghai`）。图表的 `time` / 快照行的
+//! `as_of` 保留 Unix 毫秒：那是前端协议（`utcMsToChartSec`）定义的单位，换成字符串
+//! 会让 `lib/bars/*` 直接算错。
+//!
+//! ## 开关
+//!
+//! - `ROOSTBOT_MARKET_NO_PROXY=1`：让 reqwest 忽略环境里的 `HTTPS_PROXY` 等，
+//!   直连东方财富（默认跟随环境）。
+//! - `ROOSTBOT_MARKET_DISABLED=1` 在 API 层判定（能力位），见
+//!   `roostbot-api::routes::features`。
+
+pub mod cache;
+pub mod eastmoney;
+pub mod error;
+pub mod parse;
+pub mod secid;
+pub mod transport;
+
+pub use eastmoney::{EastmoneyConfig, EastmoneyProvider, ProviderHealth};
+pub use error::MarketError;
+pub use secid::SecId;
+pub use transport::{HttpResponse, HttpTransport, ReqwestTransport, no_proxy_enabled};
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+/// 快照接口的标的类别（对应 `/snapshots/{stocks|indexes}`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Stocks,
+    Indexes,
+}
+
+impl SnapshotKind {
+    /// 路由段名（`stocks` / `indexes`）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stocks => "stocks",
+            Self::Indexes => "indexes",
+        }
+    }
+
+    /// 从路由段名解析。
+    #[must_use]
+    pub fn from_segment(raw: &str) -> Option<Self> {
+        match raw {
+            "stocks" => Some(Self::Stocks),
+            "indexes" => Some(Self::Indexes),
+            _ => None,
+        }
+    }
+
+    /// 解析 secid 时使用的标的类别。
+    #[must_use]
+    pub const fn instrument(self) -> InstrumentKind {
+        match self {
+            Self::Stocks => InstrumentKind::Stock,
+            Self::Indexes => InstrumentKind::Index,
+        }
+    }
+}
+
+/// 单个标的的类别（`/intraday`、`/daily`、`/bars` 用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrumentKind {
+    Stock,
+    Index,
+}
+
+impl InstrumentKind {
+    /// 路由段名（`stocks` / `indexes`）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stock => "stocks",
+            Self::Index => "indexes",
+        }
+    }
+
+    /// 从路由段名解析。
+    #[must_use]
+    pub fn from_segment(raw: &str) -> Option<Self> {
+        match raw {
+            "stocks" => Some(Self::Stock),
+            "indexes" => Some(Self::Index),
+            _ => None,
+        }
+    }
+
+    /// 快照行里的 `asset_class`（前端用来区分"点位"与"价格"）。
+    #[must_use]
+    pub const fn asset_class(self) -> &'static str {
+        match self {
+            Self::Stock => "equity",
+            Self::Index => "index",
+        }
+    }
+}
+
+/// `GET /api/v1/market-data/bars/{instrument}` 的查询。
+#[derive(Debug, Clone, Default)]
+pub struct BarsQuery {
+    /// 协议 schema：`ohlcv-1m` / `ohlcv-5m` / … / `ohlcv-1d`。
+    pub schema: String,
+    /// 只要严格新于这个 epoch-ms 的记录（增量轮询）。
+    pub after: Option<i64>,
+    /// 最多返回多少根；`None` 由 provider 决定（默认 300）。
+    pub limit: Option<u32>,
+}
+
+/// 一个行情数据源。实现方自己负责 HTTP、缓存与降级。
+///
+/// 方法返回的信封形状与 `roostbot-api::market::proxy` 一致
+/// （`{data, as_of, stale, source}`），这样上层路由与行情工具不需要区分
+/// "上游代理"和"原生数据源"。
+#[async_trait]
+pub trait MarketProvider: Send + Sync + std::fmt::Debug {
+    /// 市场状态（开市 / 盘前 / 盘后）。`data` 形状见前端 `MarketStatusData`。
+    async fn market_status(&self) -> Result<Value, MarketError>;
+
+    /// 批量快照。`data = {as_of, snapshots: [...], count}`。
+    async fn snapshots(&self, kind: SnapshotKind, symbols: &[String])
+    -> Result<Value, MarketError>;
+
+    /// 分时。`data = {symbol, interval, timezone, currency, count, data: [...]}`。
+    async fn intraday(
+        &self,
+        kind: InstrumentKind,
+        symbol: &str,
+        interval: &str,
+    ) -> Result<Value, MarketError>;
+
+    /// 日线。`data = {symbol, currency, timezone, price_treatment, count, data: [...]}`。
+    async fn daily(
+        &self,
+        kind: InstrumentKind,
+        symbol: &str,
+        days: u32,
+    ) -> Result<Value, MarketError>;
+
+    /// CMDP 渐进式 K 线。`data = {series: {header, records}, page, cache}`。
+    async fn bars(&self, instrument: &str, query: &BarsQuery) -> Result<Value, MarketError>;
+
+    /// 标的搜索。`data = {query, results: [...], count}`。
+    async fn search(&self, query: &str, limit: usize) -> Result<Value, MarketError>;
+}

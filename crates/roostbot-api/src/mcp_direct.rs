@@ -1315,6 +1315,7 @@ mod tests {
             database_url: None,
             db_max_connections: 1,
             market_base_url: None,
+            market_disabled: false,
             integrations: roostbot_core::IntegrationSettings::default(),
             data_dir,
             jwks_url: None,

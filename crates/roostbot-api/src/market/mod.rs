@@ -12,9 +12,12 @@
 //!
 //! 形状见 `docs/contracts/market-data.md`。
 
+pub mod native;
 pub mod proxy;
 
 pub use proxy::{Forward, Shape, encode_segment, forward, status};
+
+use crate::state::AppState;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -61,4 +64,14 @@ pub mod ttl {
     pub const MARKETPLACE: Duration = Duration::from_secs(300);
     /// 无缓存（按用户隔离或写操作）。
     pub const NONE: Option<Duration> = None;
+}
+
+/// 这台部署是否启用**原生**行情数据源。
+///
+/// 与"上游是否配置"分开：`ROOSTBOT_MARKET_BASE_URL` 配了优先走代理，没配时
+/// 只要没有被 `ROOSTBOT_MARKET_DISABLED=1` 显式关掉，就由
+/// [`native`]（东方财富）兜底。
+#[must_use]
+pub fn native_available(state: &AppState) -> bool {
+    state.market_provider.is_some() && !state.settings.market_disabled
 }

@@ -127,6 +127,9 @@ fn test_settings(base_url: Option<&str>) -> Settings {
         jwt_audience: "authenticated".to_owned(),
         service_token: None,
         market_base_url: base_url.map(str::to_owned),
+        // 本文件验证"代理层没配上游"的老语义：显式关掉原生数据源，否则
+        // /market-data/* 会走东方财富（真实网络），离线契约测试不该依赖它。
+        market_disabled: true,
         integrations: roostbot_core::IntegrationSettings::default(),
     }
 }
