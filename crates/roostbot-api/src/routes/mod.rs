@@ -42,6 +42,7 @@ pub mod rooms;
 pub mod sandbox;
 pub mod share_links;
 pub mod skills;
+pub mod subagent_tasks;
 pub mod subagents;
 pub mod thread_lifecycle;
 pub mod threads;
@@ -138,6 +139,8 @@ pub fn modules() -> Vec<Module> {
         features::module(),
         providers::module(),
         subagents::module(),
+        // 子代理任务面板：/threads/{id}/tasks/{task_id}/{status,history,messages,cancel}。
+        subagent_tasks::module(),
         keys::module(),
         // 批次 10：沙箱控制面（start / stop / stats / packages / preview）。
         sandbox::module(),

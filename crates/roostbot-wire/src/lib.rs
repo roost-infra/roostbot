@@ -9,6 +9,8 @@
 //!
 //! 一个 `WireMapper` 只服务一个回合（run）。跨回合共享会串味。
 
+pub mod history;
+
 use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus};
 use roostbot_core::TurnId;
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, TurnStatus};
