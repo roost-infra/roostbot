@@ -758,6 +758,8 @@ pub async fn post_message(
             &state,
             RunStart {
                 thread_id,
+                // 房间回合没有工作区上下文（与 vault 发布同一处限制）。
+                workspace_id: None,
                 run_id,
                 turn_id,
                 history,

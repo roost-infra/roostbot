@@ -19,6 +19,7 @@ pub mod demo_model;
 pub mod error;
 pub mod integrations;
 pub mod market;
+pub mod mcp_direct;
 pub mod mcp_overlay;
 pub mod mcp_surface;
 pub mod plugin_fanout;

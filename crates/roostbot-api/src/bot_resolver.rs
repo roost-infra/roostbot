@@ -38,7 +38,6 @@
 //! 仍然可读（dsalpha：threads stay readable）。拒绝发生在**盖章之前**：
 //! 一次被拒的发送不该留下归属写入。
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -286,26 +285,38 @@ pub fn narrow_tools(bot: Option<&Bot>, registry: ToolRegistry) -> ToolRegistry {
     if bot.tools_allow.is_empty() && bot.tools_deny.is_empty() {
         return registry;
     }
-    let allow: HashSet<&str> = bot
-        .tools_allow
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !name.is_empty())
-        .collect();
-    let deny: HashSet<&str> = bot
-        .tools_deny
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !name.is_empty())
-        .collect();
     for spec in registry.specs() {
-        let name = spec.name.as_str();
-        let kept = (allow.is_empty() || allow.contains(name)) && !deny.contains(name);
-        if !kept {
-            registry.unregister(name);
+        if !is_tool_allowed(Some(bot), &spec.name) {
+            registry.unregister(&spec.name);
         }
     }
     registry
+}
+
+/// 一个工具名是否在身份的工具面里（`tools_allow` / `tools_deny`）。
+///
+/// **窄化的唯一实现**：[`narrow_tools`] 用它过滤已有注册表；T4 的直接工具面
+/// （`mcp_direct`）在 `narrow_tools` **之后**才并入工具集，所以它必须用同一个
+/// 判定自己筛一遍——否则"deny 了的工具"还会以 JSON 工具的身份出现。
+///
+/// 语义与 [`narrow_tools`] 一致：`allow` 为空 = 全集；`deny` 永远压过 `allow`；
+/// 空白名忽略（空 allow 不能变成"全都不许"）。
+#[must_use]
+pub fn is_tool_allowed(bot: Option<&Bot>, name: &str) -> bool {
+    let Some(bot) = bot else {
+        return true;
+    };
+    let allow_empty = bot.tools_allow.iter().all(String::is_empty);
+    let allowed = allow_empty
+        || bot
+            .tools_allow
+            .iter()
+            .any(|allowed| !allowed.is_empty() && allowed == name);
+    let denied = bot
+        .tools_deny
+        .iter()
+        .any(|denied| !denied.is_empty() && denied == name);
+    allowed && !denied
 }
 
 // ------------------------------------------------------------------ 审批
