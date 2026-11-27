@@ -1,0 +1,1103 @@
+/* Rooms: a list of rooms beside the open one, each room a member strip, a
+   transcript, the round's live line and the composer. The page fills its route
+   column (never a viewport unit) and only the log scrolls, so the composer
+   stays put while the discussion runs. */
+.rooms-page {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-bg-page);
+  color: var(--color-text-primary);
+}
+
+.rooms-page__header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px clamp(16px, 3vw, 28px);
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.rooms-page__title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  color: var(--color-text-primary);
+}
+
+.rooms-page__title h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rooms-page__subtitle {
+  font-size: 12.5px;
+  color: var(--color-text-tertiary);
+  min-width: 0;
+}
+
+.rooms-page__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rooms-page__workspace {
+  width: 180px;
+}
+
+.rooms-page__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+/* ── List ─────────────────────────────────────────────────────────────── */
+
+.rooms-list {
+  flex: none;
+  width: 264px;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-right: 1px solid var(--color-border-muted);
+}
+
+.rooms-list__row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--motion-quick) var(--ease-out);
+}
+
+.rooms-list__row:hover {
+  background: var(--color-bg-card-hover);
+}
+
+.rooms-list__row.is-active {
+  background: var(--color-bg-card);
+  border-color: var(--color-border-muted);
+}
+
+.rooms-list__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.rooms-list__name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rooms-list__meta {
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-list__placeholder,
+.rooms-list__empty {
+  padding: 16px 8px;
+  font-size: 12.5px;
+  color: var(--color-text-tertiary);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rooms-list__empty-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.rooms-list__empty-body {
+  margin: 0;
+  line-height: 1.5;
+}
+
+/* ── Detail / panel ───────────────────────────────────────────────────── */
+
+.rooms-detail {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rooms-select {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  color: var(--color-text-tertiary);
+  text-align: center;
+}
+
+.rooms-select__title {
+  margin: 6px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.rooms-select__body {
+  margin: 0;
+  font-size: 12.5px;
+  max-width: 360px;
+}
+
+.rooms-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rooms-panel__placeholder {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  font-size: 13px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-panel__header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.rooms-panel__back {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  flex: none;
+}
+
+.rooms-panel__back:hover {
+  background: var(--color-bg-card-hover);
+}
+
+.rooms-panel__heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rooms-panel__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rooms-panel__sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rooms-live__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-text-tertiary);
+}
+
+.rooms-live.is-live .rooms-live__dot {
+  background: var(--color-success);
+}
+
+.rooms-panel__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.rooms-panel__responder {
+  width: 168px;
+}
+
+.rooms-panel__members {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.rooms-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-muted);
+  background: var(--color-bg-card);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.rooms-member[data-paused] {
+  opacity: 0.65;
+}
+
+.rooms-member__icon {
+  width: 12px;
+  height: 12px;
+  color: var(--color-text-tertiary);
+  flex: none;
+}
+
+.rooms-member__name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
+}
+
+.rooms-member__role {
+  font-size: 10.5px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-member__badge {
+  font-size: 10px;
+  line-height: 1.6;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--color-bg-card-hover);
+  color: var(--color-text-secondary);
+}
+
+.rooms-member__badge--paused {
+  color: var(--color-text-tertiary);
+}
+
+.rooms-member__remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  padding: 0 1px;
+}
+
+.rooms-member__remove:hover {
+  color: var(--color-text-primary);
+}
+
+.rooms-member-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rooms-member-add__select {
+  width: 160px;
+}
+
+.rooms-member-add__empty {
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-panel__bulletin {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--color-border-muted);
+  font-size: 12.5px;
+  color: var(--color-text-secondary);
+}
+
+.rooms-panel__bulletin-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rooms-panel__bulletin-edit {
+  border: none;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  flex: none;
+}
+
+.rooms-panel__bulletin--empty {
+  color: var(--color-text-tertiary);
+}
+
+.rooms-panel__bulletin--editing {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.rooms-panel__bulletin-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.rooms-panel__log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+}
+
+.rooms-log__row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: min(680px, 86%);
+}
+
+.rooms-log__row--user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.rooms-log__sender {
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-log__bubble {
+  padding: 7px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border-muted);
+  background: var(--color-bg-card);
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rooms-log__row--user .rooms-log__bubble {
+  background: var(--color-bg-tool-card);
+}
+
+/* The room talking about itself: a notice, not anybody's message. */
+.rooms-log__status {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 90%;
+  padding: 3px 10px;
+  border: 1px dashed var(--color-border-muted);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+  text-align: center;
+}
+
+.rooms-panel__round {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 0 16px;
+  border-top: 1px solid var(--color-border-muted);
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.rooms-panel__round-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-accent-primary);
+  flex: none;
+}
+
+.rooms-panel__error {
+  margin: 0 16px 6px;
+}
+
+.rooms-panel__archived {
+  flex: none;
+  padding: 12px 16px;
+  font-size: 12.5px;
+  color: var(--color-text-tertiary);
+  border-top: 1px solid var(--color-border-muted);
+}
+
+.rooms-panel__composer {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--color-border-muted);
+}
+
+.rooms-panel__composer textarea {
+  max-height: 140px;
+  resize: none;
+}
+
+/* ── Phone: one pane at a time ────────────────────────────────────────── */
+
+@media (max-width: 767px) {
+  .rooms-page__header {
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .rooms-page__subtitle {
+    display: none;
+  }
+
+  .rooms-page__workspace {
+    width: 140px;
+  }
+
+  .rooms-list {
+    width: 100%;
+    border-right: none;
+  }
+
+  .rooms-detail {
+    display: none;
+  }
+
+  .rooms-page--detail .rooms-list {
+    display: none;
+  }
+
+  .rooms-page--detail .rooms-detail {
+    display: flex;
+  }
+
+  .rooms-panel__back {
+    display: inline-flex;
+  }
+
+  .rooms-panel__responder {
+    width: 132px;
+  }
+
+  /* The member strip repeats what the log already shows by each reply, and
+     with several bots plus the add controls it is the densest row on a phone.
+     Members are managed on desktop; the room itself stays fully usable here. */
+  .rooms-panel__members {
+    display: none;
+  }
+
+  .rooms-panel__actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .rooms-log__row {
+    max-width: 92%;
+  }
+}
+
+/* A reply may carry markdown: the bubble lets the renderer own its whitespace
+   instead of drawing the source preformatted, like a chat bubble. */
+.rooms-log__bubble--markdown {
+  white-space: normal;
+}
+
+.rooms-log__bubble--markdown .markdown-root {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+/* A workspace HTML report opened from a room reply: a right-side drawer over
+   the room, sandboxed so the document cannot script the app. */
+.rooms-artifact {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  width: min(60vw, 760px);
+  height: 100dvh;
+  border-left: 1px solid var(--color-border-muted);
+  background: var(--color-bg-elevated);
+}
+
+.rooms-artifact__header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.rooms-artifact__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.rooms-artifact__state {
+  padding: 24px;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.rooms-artifact__frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: #fff;
+}
+
+@media (max-width: 767px) {
+  .rooms-artifact {
+    width: 100%;
+  }
+}
+
+.rooms-member__make-host {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  padding: 0 1px;
+}
+
+.rooms-member__make-host:hover {
+  color: var(--color-text-primary);
+}
+
+/* The left rail holds rooms and, below them, direct chats and the bot inbox. */
+.rooms-list__section {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-list__quiet {
+  padding: 2px 10px 8px;
+}
+
+.rooms-list__bot .rooms-list__name {
+  font-weight: 500;
+}
+
+/* Bot-to-bot inbox: a conversation in the detail pane, not a drawer. */
+.rooms-bot-messages {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  width: 100%;
+  border-left: 0;
+  background: var(--color-bg-elevated);
+}
+
+.rooms-bot-messages__header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--color-border-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rooms-bot-messages__state {
+  padding: 24px;
+  font-size: 13px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-bot-messages__list {
+  flex: 1;
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+  overflow-y: auto;
+  padding: 16px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rooms-bot-messages__row {
+  border: 1px solid var(--color-border-muted);
+  border-radius: 10px;
+  background: var(--color-bg-card);
+  padding: 9px 11px;
+}
+
+.rooms-bot-messages__route {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+
+.rooms-bot-messages__meta {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-bot-messages__body {
+  margin-top: 5px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.rooms-bot-messages__body .markdown-root {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+@media (max-width: 767px) {
+  .rooms-bot-messages__header { padding: 10px 14px; }
+  .rooms-bot-messages__list { padding: 12px 14px 20px; }
+}
+
+/* A room row in the left list: the group's face, its name and last message. */
+.rooms-list__row--room {
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+}
+
+.rooms-list__body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.rooms-list__row--room .rooms-list__name {
+  width: 100%;
+}
+
+.rooms-list__preview {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rooms-list__unread {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--color-accent-primary);
+}
+
+/* A group conversation: a lead avatar, the sender's name, then its conclusion. */
+.rooms-log__row {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: min(680px, 86%);
+}
+
+.rooms-log__lead {
+  display: inline-flex;
+  flex: none;
+  padding-top: 1px;
+}
+
+.rooms-log__content {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rooms-log__row--user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.rooms-log__row--user .rooms-log__content {
+  align-items: flex-end;
+}
+
+.rooms-log__day {
+  align-self: center;
+  padding: 10px 0 2px;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+}
+
+/* A pair conversation in the bot inbox: two faces, then the latest line. */
+.rooms-list__row--exchange {
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+}
+
+.rooms-exchange__faces {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  width: 32px;
+}
+
+.rooms-exchange__faces > :last-child {
+  margin-left: -8px;
+  filter: drop-shadow(0 0 1px var(--color-bg-page));
+}
+
+/* One pair's exchange inside the drawer. */
+.rooms-bot-messages__pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rooms-bot-messages__swap {
+  color: var(--color-text-tertiary);
+  font-weight: 400;
+}
+
+.rooms-bot-messages__day {
+  align-self: center;
+  padding: 8px 0 0;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+}
+
+.rooms-bot-messages__row--exchange {
+  display: flex;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.rooms-bot-messages__lead {
+  display: inline-flex;
+  flex: none;
+  padding-top: 1px;
+}
+
+.rooms-bot-messages__content {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rooms-bot-messages__name {
+  font-size: 11.5px;
+  color: var(--color-text-tertiary);
+}
+
+.rooms-bot-messages__row--exchange .rooms-bot-messages__body {
+  margin-top: 0;
+  padding: 7px 11px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 12px;
+  background: var(--color-bg-card);
+}
+
+.rooms-bot-messages__row--exchange .rooms-bot-messages__body .markdown-root {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.rooms-bot-messages__row--exchange .rooms-bot-messages__meta {
+  margin-left: 0;
+}
+
+/* Desktop already has the conversation navigator in the app sidebar; the
+   page keeps its own list only on small screens, where that sidebar is gone. */
+@media (min-width: 768px) {
+  .rooms-page__body > .rooms-list {
+    display: none;
+  }
+}
+
+/* A quiet footer under a room/exchange: every AI answer is research, not advice. */
+.rooms-ai-disclaimer {
+  flex: none;
+  margin: 0;
+  padding: 7px 16px 9px;
+  border-top: 1px solid var(--color-border-muted);
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  line-height: 1.4;
+  text-align: center;
+}
+
+/* Guest DM: a conversation with a bot owned by another account. */
+.rooms-guest-messages__badge {
+  margin-left: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 999px;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: lowercase;
+}
+
+.rooms-guest-messages__row--mine .rooms-bot-messages__body {
+  border-color: color-mix(in srgb, var(--color-accent-primary) 30%, var(--color-border-muted));
+}
+
+.rooms-guest-messages__status {
+  color: var(--color-text-tertiary);
+  font-weight: 400;
+}
+
+.rooms-guest-messages__waiting {
+  margin: 0;
+  padding: 10px 16px;
+  border-top: 1px solid var(--color-border-muted);
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.rooms-guest-messages__composer {
+  display: flex;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--color-border-muted);
+}
+
+.rooms-guest-messages__composer textarea {
+  min-height: 44px;
+  flex: 1;
+  resize: none;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 10px;
+  background: var(--color-bg-card);
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: 13px;
+}
+
+.rooms-guest-messages__error {
+  margin: 0;
+  padding: 0 16px 8px;
+  color: var(--color-loss);
+  font-size: 12px;
+}
+
+.rooms-guest-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, #000 42%, transparent);
+}
+
+.rooms-guest-dialog__sheet {
+  width: min(560px, 100%);
+  max-height: min(86vh, 760px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 14px;
+  background: var(--color-bg-page);
+  box-shadow: 0 18px 50px rgb(0 0 0 / 22%);
+}
+
+.rooms-guest-dialog__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 10px 16px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.rooms-guest-dialog__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rooms-guest-dialog__body {
+  overflow-y: auto;
+  padding: 4px 16px 16px;
+}
+
+.rooms-guest-dialog__section {
+  padding-top: 14px;
+}
+
+.rooms-guest-dialog__section h3 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.rooms-guest-dialog__inline {
+  display: flex;
+  gap: 8px;
+}
+
+.rooms-guest-dialog__inline > :first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+.rooms-guest-dialog__link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--color-border-muted);
+  border-radius: 10px;
+}
+
+.rooms-guest-dialog__link code {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.rooms-guest-dialog__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rooms-guest-dialog__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.rooms-guest-dialog__row:last-child {
+  border-bottom: none;
+}
+
+.rooms-guest-dialog__name {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.rooms-guest-dialog__muted {
+  color: var(--color-text-tertiary);
+  font-size: 11.5px;
+}

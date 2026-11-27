@@ -5,3 +5,7 @@
 *.rs.bk
 # 契约测试的临时数据目录（`apps/server/tests/*` 里用 `./data` 当 data_dir）
 /apps/server/data/
+# 前端依赖与构建产物（apps/web 自己也有 .gitignore，这里兜底）
+/apps/web/node_modules/
+/apps/web/dist/
+/apps/web/.vite/

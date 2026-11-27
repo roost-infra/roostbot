@@ -1,0 +1,651 @@
+/* The Settings page shell: a rail of sections beside one scrolling content
+   column, laid out as the Plugins page is. The scroll port is the column
+   rather than the root, so the desktop shell's drag strip can sit above both
+   and stay put while the page scrolls, and the rail keeps its place. */
+.settings-page {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--color-bg-page);
+}
+
+.settings-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+/* ---------- Rail ---------- */
+.settings-rail {
+  width: 240px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 10px 16px;
+  overflow-y: auto;
+  border-right: 1px solid var(--color-border-subtle);
+  scrollbar-width: thin;
+}
+
+.settings-rail-nav { display: flex; flex-direction: column; }
+/* A sliver between rows, so a hovered row never runs into the selected one. */
+.settings-rail-group { display: flex; flex-direction: column; gap: 2px; }
+
+.settings-rail-label {
+  margin: 18px 8px 4px;
+  font-size: 0.71875rem;
+  font-weight: 500;
+  color: var(--color-text-quaternary);
+}
+
+.settings-rail-link,
+.settings-result {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--color-text-tertiary);
+  font-size: 0.8125rem;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color var(--motion-quick) var(--ease-out), color var(--motion-quick) var(--ease-out);
+}
+.settings-rail-link:hover { background: var(--color-bg-subtle); color: var(--color-text-primary); }
+.settings-rail-link.is-active { background: var(--color-bg-hover); color: var(--color-text-primary); }
+.settings-rail-link:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--color-focus-ring); }
+
+.settings-rail-icon { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }
+.settings-rail-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- Search ---------- */
+.settings-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin: 2px 0 4px;
+}
+.settings-search-icon {
+  position: absolute;
+  left: 9px;
+  width: 14px;
+  height: 14px;
+  color: var(--color-text-quaternary);
+  pointer-events: none;
+}
+.settings-search input {
+  width: 100%;
+  height: 32px;
+  padding: 0 28px 0 30px;
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius);
+  background: var(--color-bg-input);
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: 0.8125rem;
+  outline: none;
+}
+.settings-search input::placeholder { color: var(--color-text-quaternary); }
+.settings-search input::-webkit-search-cancel-button { display: none; }
+.settings-search input:focus-visible {
+  border-color: var(--color-border-elevated);
+  box-shadow: 0 0 0 1px var(--color-focus-ring);
+}
+.settings-search-clear {
+  position: absolute;
+  right: 5px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-quaternary);
+  cursor: pointer;
+}
+/* The shortcut, shown while the field is idle. */
+.settings-search-key {
+  position: absolute;
+  right: 8px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  line-height: 1;
+  color: var(--color-text-quaternary);
+  pointer-events: none;
+}
+.settings-search-clear:hover { color: var(--color-text-primary); background: var(--color-bg-hover); }
+
+.settings-results { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; }
+/* Two lines, the setting and the section it opens. */
+.settings-result { height: auto; min-height: 40px; padding: 5px 8px; align-items: flex-start; }
+.settings-result .settings-rail-icon { margin-top: 2px; }
+.settings-result.is-active { background: var(--color-bg-hover); color: var(--color-text-primary); }
+.settings-result-name {
+  display: block;
+  color: var(--color-text-primary);
+  line-height: 18px;
+}
+.settings-result-section {
+  display: block;
+  font-size: 0.71875rem;
+  line-height: 15px;
+  color: var(--color-text-quaternary);
+}
+.settings-results-empty {
+  margin: 4px 8px;
+  font-size: 0.78125rem;
+  color: var(--color-text-tertiary);
+}
+
+/* A phone's way into the search; the desktop rail shows the field itself. */
+.settings-search-toggle {
+  display: none;
+  flex-shrink: 0;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 14px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+}
+.settings-search-toggle svg { width: 14px; height: 14px; }
+
+/* ---------- Content column ---------- */
+.settings-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  /* A section short enough to need no scrollbar must not sit 4px to the
+     right of one that does; the gutter is reserved either way. */
+  scrollbar-gutter: stable;
+}
+
+.settings-column {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: var(--page-top) 40px 64px;
+}
+
+.settings-head { margin-bottom: 28px; }
+.settings-head-title {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 30px;
+  letter-spacing: -0.015em;
+  color: var(--color-text-primary);
+}
+.settings-head-def {
+  margin: 4px 0 0;
+  font-size: 0.8125rem;
+  line-height: 18px;
+  color: var(--color-text-secondary);
+}
+
+.settings-content {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  /* `backwards`, not `both`: a fill that outlives the fade keeps this a
+     stacking context for good, and dialogs render inside it. */
+  animation: settings-section-in var(--motion-quick) var(--ease-out) backwards;
+}
+@keyframes settings-section-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ---------- Groups and rows ---------- */
+.settings-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin: 0 2px 8px;
+}
+.settings-group-title {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--color-text-primary);
+}
+.settings-group-desc {
+  margin: 2px 0 0;
+  font-size: 0.75rem;
+  line-height: 17px;
+  color: var(--color-text-tertiary);
+}
+
+.settings-card {
+  border: 1px solid var(--color-border-muted);
+  border-radius: var(--radius);
+  background: var(--color-bg-card);
+  container-type: inline-size;
+}
+.settings-card > * + * { border-top: 1px solid var(--color-border-muted); }
+
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-height: 56px;
+  padding: 11px 16px;
+  scroll-margin: 24px;
+}
+.settings-row-text { flex: 1 1 260px; min-width: 0; }
+.settings-row-label {
+  display: block;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--color-text-primary);
+}
+label.settings-row-label { cursor: pointer; }
+.settings-row-desc {
+  margin: 2px 0 0;
+  font-size: 0.75rem;
+  line-height: 17px;
+  color: var(--color-text-tertiary);
+}
+.settings-row-control { display: flex; flex-shrink: 0; max-width: 100%; }
+.settings-row.is-wide .settings-row-control { flex: 0 1 280px; }
+.settings-row.is-wide .settings-row-control > * { width: 100%; }
+
+.settings-card-body { padding: 14px 16px; scroll-margin: 24px; }
+
+/* A card too narrow for a name, its line and a choice side by side gives
+   every row one shape: the name with its control beside it whenever the two
+   fit, the line under both. Only a choice too wide for the name's line drops
+   under it, so a narrow card stays as dense as the content allows rather
+   than spending a line on every control. */
+@container (max-width: 600px) {
+  .settings-row { gap: 6px 12px; }
+  .settings-row-text { display: contents; }
+  .settings-row-label { order: 1; flex: 1 1 auto; min-width: 0; }
+  .settings-row-control { order: 2; }
+  .settings-row.is-wide .settings-row-control { flex: 1 1 180px; }
+  .settings-row-desc { order: 3; flex: 1 0 100%; margin: 0; }
+}
+
+/* The setting the search opened on, marked until the eye has found it. */
+.settings-row[data-found],
+.settings-card-body[data-found],
+.settings-group[data-found] {
+  /* motion-exempt: the hold is a wait, not motion */
+  animation: settings-found 1.6s var(--ease-out) backwards;
+}
+@keyframes settings-found {
+  0%, 60% { background-color: var(--color-bg-hover); }
+  100% { background-color: transparent; }
+}
+/* Choices drawn as cards of their own end on their own fill. */
+.settings-levels[data-found] > * {
+  /* motion-exempt: the hold is a wait, not motion */
+  animation: settings-found-card 1.6s var(--ease-out) backwards;
+}
+@keyframes settings-found-card {
+  0%, 60% { background-color: var(--color-bg-hover); }
+}
+.settings-card > :first-child[data-found] { border-top-left-radius: inherit; border-top-right-radius: inherit; }
+.settings-card > :last-child[data-found] { border-bottom-left-radius: inherit; border-bottom-right-radius: inherit; }
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-content { animation: none; }
+}
+
+@media (max-width: 1199px) {
+  .settings-column { padding-left: 28px; padding-right: 28px; }
+}
+
+/* ---------- Phone: the rail becomes the search over a row of pills ---------- */
+@media (max-width: 767px) {
+  .settings-body { flex-direction: column; }
+  .settings-rail {
+    width: auto;
+    padding: 8px 0;
+    overflow: visible;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border-subtle);
+  }
+  /* One row: the search is an icon at the head of the pills until it is
+     opened, and then takes the row until it is closed. */
+  .settings-rail:not(.is-searching) .settings-search { display: none; }
+  .settings-rail.is-searching .settings-search { margin: 0 12px; }
+  .settings-rail.is-searching .settings-rail-nav { display: none; }
+  .settings-results { margin: 6px 12px 0; }
+  .settings-rail-nav {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-padding-inline: 12px;
+  }
+  .settings-rail-nav::-webkit-scrollbar { display: none; }
+  /* Held at the row's start while the pills scroll under it, so the search
+     stays one tap away whichever section the row has scrolled to. */
+  .settings-search-toggle {
+    display: grid;
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--color-bg-page);
+    box-shadow: -12px 0 0 var(--color-bg-page), 6px 0 0 var(--color-bg-page);
+  }
+  .settings-rail-group { display: contents; }
+  .settings-rail-label,
+  .settings-rail-link .settings-rail-icon { display: none; }
+  .settings-rail-link {
+    flex-shrink: 0;
+    height: 28px;
+    padding: 0 11px;
+    border: 1px solid var(--color-border-muted);
+    border-radius: 14px;
+  }
+  .settings-rail-link.is-active {
+    background: var(--color-bg-elevated);
+    border-color: var(--color-border-default);
+  }
+  .settings-rail-name { overflow: visible; }
+  .settings-search-key { display: none; }
+  .settings-results { max-height: 50vh; overflow-y: auto; }
+
+  /* Phone: the section's name is in the pill above, so the header keeps only
+     the title, and everything below sits closer. */
+  .settings-column { padding: 14px 12px 48px; }
+  .settings-head { margin-bottom: 14px; }
+  .settings-head-title { font-size: 1.1875rem; line-height: 26px; }
+  .settings-head-def { display: none; }
+  .settings-content { gap: 18px; }
+  .settings-group-head { margin: 0 4px 6px; }
+  .settings-row { min-height: 48px; padding: 9px 12px; }
+  .settings-card-body { padding: 12px; }
+}
+
+/* ---------- Plan & usage (DSAlpha pricing page) ---------- */
+.settings-column--wide { max-width: 1120px; }
+
+.plan-page { display: flex; flex-direction: column; gap: 22px; }
+.plan-page__head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px 24px;
+}
+.plan-page__eyebrow {
+  margin: 0 0 6px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--color-text-quaternary);
+}
+.plan-page__title {
+  margin: 0;
+  font-size: 1.5rem;
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--color-text-primary);
+}
+.plan-page__sub {
+  margin: 6px 0 0;
+  max-width: 620px;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--color-text-tertiary);
+}
+.plan-toggle {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border-muted);
+}
+.plan-toggle button {
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  padding: 6px 13px;
+  font: inherit;
+  font-size: 0.75rem;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.plan-toggle button.is-active {
+  background: var(--color-bg-card);
+  color: var(--color-text-primary);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.14);
+}
+.plan-toggle button span { color: var(--color-text-quaternary); font-size: 0.6875rem; }
+
+.plan-page__grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.plan-card-ui {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 18px 16px 16px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 12px;
+  background: var(--color-bg-card);
+}
+.plan-card-ui.is-popular {
+  border-color: color-mix(in srgb, var(--color-accent-primary) 55%, var(--color-border-muted));
+}
+.plan-card-ui.is-current {
+  box-shadow: inset 0 0 0 1px var(--color-border-elevated);
+}
+.plan-card-ui__badge {
+  position: absolute;
+  top: -9px;
+  left: 14px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--color-text-primary);
+  color: var(--color-bg-card);
+  font-size: 0.625rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.plan-card-ui__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.plan-card-ui__head h3 { margin: 0; font-size: 0.9375rem; font-weight: 600; color: var(--color-text-primary); }
+.plan-card-ui__current {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--color-bg-subtle);
+  color: var(--color-text-tertiary);
+  font-size: 0.625rem;
+}
+.plan-card-ui__price { margin-top: 14px; display: flex; align-items: baseline; gap: 5px; }
+.plan-card-ui__price strong { font-size: 1.5rem; font-weight: 650; letter-spacing: -0.02em; }
+.plan-card-ui__price span { font-size: 0.75rem; color: var(--color-text-quaternary); }
+.plan-card-ui__note { margin: 4px 0 0; min-height: 16px; font-size: 0.6875rem; color: var(--color-text-quaternary); }
+.plan-card-ui__credits {
+  margin: 12px 0 0;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+.plan-card-ui__features {
+  margin: 12px 0 18px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: 1;
+}
+.plan-card-ui__features li {
+  position: relative;
+  padding-left: 15px;
+  font-size: 0.71875rem;
+  line-height: 1.45;
+  color: var(--color-text-tertiary);
+}
+.plan-card-ui__features li::before {
+  content: '✓';
+  position: absolute;
+  left: 0;
+  top: 0;
+  color: var(--color-text-primary);
+  font-size: 0.6875rem;
+}
+.plan-card-ui__cta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  border-radius: 7px;
+  border: 1px solid var(--color-border-default);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-primary);
+  font-size: 0.75rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+.plan-card-ui__cta:hover { background: var(--color-bg-hover); }
+.plan-card-ui__cta.is-primary {
+  background: var(--color-text-primary);
+  border-color: var(--color-text-primary);
+  color: var(--color-bg-card);
+}
+
+.plan-page__wallet {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 16px 18px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 10px;
+  background: var(--color-bg-card);
+}
+.plan-page__wallet h3 { margin: 0; font-size: 0.8125rem; font-weight: 600; }
+.plan-page__wallet p { margin: 3px 0 0; font-size: 0.75rem; color: var(--color-text-tertiary); }
+.plan-page__wallet-value { display: flex; align-items: baseline; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.plan-page__wallet-value strong { font-size: 1.25rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.plan-page__wallet-value span { font-size: 0.75rem; color: var(--color-text-quaternary); }
+.plan-page__wallet-value small { flex-basis: 100%; text-align: right; font-size: 0.6875rem; color: var(--color-text-quaternary); }
+.plan-page__links { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+.plan-page__links a { font-size: 0.75rem; color: var(--color-text-secondary); text-decoration: none; }
+.plan-page__links a:hover { color: var(--color-text-primary); text-decoration: underline; }
+.plan-page__hint { margin-left: auto; font-size: 0.6875rem; color: var(--color-text-quaternary); }
+
+@media (max-width: 980px) {
+  .plan-page__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .plan-page__grid { grid-template-columns: 1fr; }
+  .plan-page__wallet { align-items: flex-start; flex-direction: column; }
+  .plan-page__wallet-value { justify-content: flex-start; }
+  .plan-page__hint { margin-left: 0; flex-basis: 100%; }
+}
+
+.plan-card-ui__cta.is-muted { color: var(--color-text-quaternary); cursor: default; }
+.plan-card-ui__trial {
+  margin-top: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font: inherit;
+  font-size: 0.6875rem;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.plan-card-ui__trial:hover { color: var(--color-text-primary); text-decoration: underline; }
+.plan-card-ui__trial:disabled { opacity: 0.5; cursor: wait; }
+
+.plan-checkout {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgb(0 0 0 / 0.45);
+  backdrop-filter: blur(3px);
+}
+.plan-checkout__panel {
+  position: relative;
+  width: min(360px, 100%);
+  padding: 22px 20px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border-default);
+  background: var(--color-bg-card);
+  box-shadow: 0 24px 60px rgb(0 0 0 / 0.35);
+  text-align: center;
+}
+.plan-checkout__panel h3 { margin: 0 0 4px; font-size: 0.9375rem; font-weight: 650; }
+.plan-checkout__close {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.plan-checkout__close:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
+.plan-checkout__amount { margin: 10px 0 14px; font-size: 1.5rem; font-weight: 650; letter-spacing: -0.02em; }
+.plan-checkout__qr {
+  width: 220px;
+  height: 220px;
+  object-fit: contain;
+  margin: 0 auto 12px;
+  border-radius: 8px;
+  background: #fff;
+  padding: 6px;
+}
+.plan-checkout__pay {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 7px;
+  background: var(--color-text-primary);
+  color: var(--color-bg-card);
+  font-size: 0.75rem;
+  text-decoration: none;
+}
+.plan-checkout__hint { margin: 12px 0 0; font-size: 0.6875rem; line-height: 1.5; color: var(--color-text-quaternary); }
+.plan-checkout__error { margin: 12px 0; font-size: 0.75rem; color: var(--color-loss, #d9534f); }

@@ -1,0 +1,194 @@
+/* The conversation navigator in the app sidebar: compact rows above the
+   workspace tree, scrolling independently when a workspace has many rooms. */
+.conversation-nav {
+  flex: none;
+  max-height: 42vh;
+  overflow-y: auto;
+  padding: 2px 8px 6px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.conversation-nav__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 4px 2px;
+}
+
+.conversation-nav__title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-tertiary);
+}
+
+.conversation-nav__workspace {
+  max-width: 120px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 6px;
+  background: var(--color-bg-page);
+  color: var(--color-text-secondary);
+  font-size: 10.5px;
+  padding: 1px 3px;
+}
+
+.conversation-nav__section {
+  padding: 8px 4px 2px;
+}
+
+.conversation-nav__label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--color-text-tertiary);
+}
+
+.conversation-nav__row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 5px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.conversation-nav__row:hover {
+  background: var(--color-bg-card-hover);
+}
+
+.conversation-nav__body {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.conversation-nav__name {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-nav__preview {
+  overflow: hidden;
+  font-size: 10.5px;
+  color: var(--color-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-nav__quiet {
+  padding: 2px 8px;
+  font-size: 10.5px;
+  color: var(--color-text-tertiary);
+}
+
+.conversation-nav__faces {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  width: 28px;
+}
+
+.conversation-nav__faces > :last-child {
+  margin-left: -6px;
+}
+
+.conversation-nav__footer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 4px 2px;
+  font-size: 10px;
+  color: var(--color-text-tertiary);
+}
+
+/* The phone drawer is the only navigation it has; keep the three sections
+   whole (including exchanges) before the workspace tree starts. */
+@media (max-width: 767px) {
+  .conversation-nav {
+    max-height: 60vh;
+  }
+}
+
+/* The workspace/thread tree is secondary now: the conversation sections are
+   the navigation, and the old tree opens on demand. */
+.tree-caret { width: 12px; height: 12px; transition: transform var(--motion-quick) var(--ease-out); flex: none; }
+.tree-caret.is-open { transform: rotate(90deg); }
+.conversation-tree-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-top: 1px solid var(--color-border-muted);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  text-align: left;
+  cursor: pointer;
+}
+.conversation-tree-toggle:hover { color: var(--color-text-primary); }
+
+/* Conversations nested under their workspace row: group chats and bots as
+   entity rows, then the threads themselves as compact rows. Indented to the
+   workspace's child column. */
+.workspace-conversations { padding: 2px 8px 6px 34px; }
+.workspace-conversations__group { display: block; }
+.workspace-conversations__section { padding: 12px 6px 4px; font-family: inherit; font-size: 11px; font-weight: 600; line-height: 16px; letter-spacing: .03em; color: var(--color-text-tertiary); }
+.workspace-conversations__group:first-child .workspace-conversations__section { padding-top: 6px; }
+.workspace-conversations__row { display: flex; width: 100%; align-items: center; gap: 10px; min-height: 54px; padding: 8px; border: 0; border-radius: 10px; background: transparent; color: var(--color-text-primary); text-align: left; cursor: pointer; }
+.workspace-conversations__row:hover { background: var(--color-bg-card-hover); }
+.workspace-conversations__body { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 1px; }
+.workspace-conversations__name { overflow: hidden; font-size: 14px; font-weight: 400; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-conversations__preview { overflow: hidden; font-size: 13px; line-height: 18px; color: var(--color-text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
+.workspace-conversations__when { flex: none; margin-left: auto; padding-left: 6px; font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; color: var(--color-text-tertiary); }
+.workspace-conversations__signal { flex: none; color: var(--color-accent-primary); }
+.workspace-conversations__signal-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--color-accent-primary); }
+.workspace-conversations__signal-ring { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--color-accent-primary); }
+.workspace-conversations__quiet { padding: 3px 6px; font-size: 11px; color: var(--color-text-tertiary); }
+.workspace-conversations__more { display: block; width: 100%; margin-top: 2px; padding: 5px 6px; border: 0; background: transparent; text-align: left; cursor: pointer; font-size: 11px; color: var(--color-text-tertiary); }
+.workspace-conversations__more:hover { color: var(--color-text-primary); }
+.workspace-conversations__more:disabled { cursor: default; }
+.workspace-conversations__faces { display: inline-flex; flex: none; align-items: center; width: 30px; }
+.workspace-conversations__faces > :last-child { margin-left: -6px; }
+
+/* Compact thread rows in the same stream: a 13px title, one recency stamp at
+   the right, and the entity rows' 8px corner. The row keeps its inline left
+   padding (the run-state gutter) so titles stay aligned under each other. */
+.workspace-conversations .nav-panel-row { min-height: 30px; margin: 0; padding: 3px 8px; border-radius: 8px; gap: 7px; }
+.workspace-conversations .nav-thread-title { flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: 20px; }
+.workspace-conversations .nav-thread-when { flex: none; padding-left: 8px; font-size: 11px; line-height: 15px; color: var(--color-text-tertiary); font-variant-numeric: tabular-nums; }
+
+/* Fixed entry into the guest-DM manager, under the workspace's bot list. */
+.workspace-conversations__guest-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 8px 8px;
+  padding: 7px 10px;
+  border: 1px dashed var(--color-border-muted);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.workspace-conversations__guest-link:hover {
+  color: var(--color-text-primary);
+  background: var(--color-bg-hover, rgb(255 255 255 / 5%));
+}

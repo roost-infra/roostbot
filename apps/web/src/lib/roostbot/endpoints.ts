@@ -1,0 +1,25 @@
+/**
+ * 我们后端（roostbot）的路径常量。
+ *
+ * 前端其余部分一律不许出现 `/api/v1/...` 字面量——要新增端点，先加到这里。
+ * 这样后端改路径时只改一个文件。
+ */
+
+/** 与 `vite.config.js` 的 proxy 对齐；生产走同源。 */
+export const API_BASE: string = import.meta.env.VITE_API_BASE_URL ?? '';
+
+export const paths = {
+  /** GET：历史（items 分页，游标是线程内 seq）。 */
+  thread: (threadId: string) => `/api/v1/threads/${threadId}`,
+  /** POST：发消息；202 + `Content-Location: /api/v1/runs/{run_id}`。 */
+  messages: (threadId: string) => `/api/v1/threads/${threadId}/messages`,
+  /** GET：某次 run 的帧（SSE，`?after=` 或 `Last-Event-ID` 续传）。 */
+  events: (threadId: string) => `/api/v1/threads/${threadId}/events`,
+  /** POST：打断当前回合。 */
+  interrupt: (threadId: string, turnId: string) =>
+    `/api/v1/threads/${threadId}/turns/${turnId}/interrupt`,
+  /** GET：回合终态与用量（含缓存命中率）。 */
+  run: (runId: string) => `/api/v1/runs/${runId}`,
+  /** POST：回合内追加消息（steer / queue / interrupt）。 */
+  inbox: (threadId: string) => `/api/v1/threads/${threadId}/inbox`,
+} as const;
