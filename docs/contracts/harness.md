@@ -49,7 +49,7 @@ Turn 进来
 | 协作式取消（检查点退出 + 终态事件） | ✅ | `CancelFlag` / `Cancellation` |
 | 工具超时（默认 120s） | ✅ | `Engine::with_tool_timeout` |
 | 工具失败不终止回合 | ✅ | 失败作为 tool 消息回给模型 |
-| 审批（执行前问 `ApprovalBroker`） | ✅ | `builtin::ApprovalGate` + `before_tool` 钩子 |
+| 审批（执行前**中断**回合，作答后续跑） | ✅ | `builtin::ApprovalGate` + `before_tool` 钩子 → `Flow::Interrupt` |
 | 用量累计与预算上限 | ✅ | `Usage::add` + `builtin::UsageBudget` |
 | 系统提示词注入 | ✅ | `builtin::SystemPrompt` |
 | 步骤上限 | ✅ | `Engine::max_steps` |

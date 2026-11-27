@@ -47,6 +47,13 @@ pub struct TurnCtx<'a> {
     /// （见 `roostbot-tools/src/fs/composite.rs`）。引擎本身不做路径判断——
     /// 隔离在**装配期**成形，工具层只看见被裁过的树。
     pub memory_scopes: Vec<String>,
+    /// 本步模型响应里的**全部**工具调用（引擎在派发前写入，下一步被覆盖）。
+    ///
+    /// 审批中间件用它把"同一次 assistant 响应里需要审批的多个调用"收进
+    /// **一个**中断的 payload（`action_requests` 列表），而不是逐个中断——
+    /// 逐个中断时，第一个被批准之后其余调用已经从内存里消失，用户再也看不到
+    /// 它们（见 [`crate::builtin::ApprovalGate`]）。
+    step_tool_calls: Vec<crate::message::ToolCall>,
     sink: &'a dyn AgentSink,
     seq: u64,
     /// 回合边界取走的 queued prompt（由引擎写入，起跑方 `spawn_run` 读走）。
@@ -65,10 +72,22 @@ impl<'a> TurnCtx<'a> {
             step: 0,
             messages,
             memory_scopes: Vec::new(),
+            step_tool_calls: Vec::new(),
             sink,
             seq: 0,
             next_turn: None,
         }
+    }
+
+    /// 引擎在派发一步的工具调用之前写入（同一步的 `before_tool` 因此看得到全部）。
+    pub(crate) fn set_step_tool_calls(&mut self, calls: Vec<crate::message::ToolCall>) {
+        self.step_tool_calls = calls;
+    }
+
+    /// 本步模型响应里的全部工具调用（按模型给出的顺序）。
+    #[must_use]
+    pub fn step_tool_calls(&self) -> &[crate::message::ToolCall] {
+        &self.step_tool_calls
     }
 
     /// 带上本回合的记忆范围（bot 身份决定，见字段文档）。

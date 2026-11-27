@@ -577,12 +577,7 @@ impl SubAgentSpawner for RealSubAgentSpawner {
 
         let started = match start_turn(
             &self.state,
-            StartTurn {
-                thread_id,
-                user_id: owner.clone(),
-                prompt: spec.task,
-                model: None,
-            },
+            StartTurn::user(thread_id, owner.clone(), spec.task),
         )
         .await
         {
@@ -641,12 +636,7 @@ impl SubAgentSpawner for RealSubAgentSpawner {
         }
         let started = start_turn(
             &self.state,
-            StartTurn {
-                thread_id: handle.thread_id,
-                user_id: record.user_id.clone(),
-                prompt: message,
-                model: None,
-            },
+            StartTurn::user(handle.thread_id, record.user_id.clone(), message),
         )
         .await
         .map_err(|err| Self::map_api(&err))?;

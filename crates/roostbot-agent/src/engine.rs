@@ -93,6 +93,36 @@ impl EngineOutcome {
     }
 }
 
+/// 续跑：**审批已经结算**的一次工具调用，要在续跑回合的开头补上结果。
+///
+/// 背景（`ApprovalGate` 的终态中断）：中断发生在任何 `ToolCallStarted` 之前，
+/// 所以被中断的调用**没有**进 items；不补的话，模型永远不知道它发起过这次调用。
+/// 续跑回合把这个调用重新物化（`ToolCall` item + `ToolResult` item），
+/// 然后照常进模型循环——历史里于是有 `assistant(tool_calls)` + `tool` 成对。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeCall {
+    pub call: ToolCall,
+    /// `None` = 执行；`Some(reason)` = 用户拒绝，**不执行**，落一条失败结果。
+    pub denied: Option<String>,
+}
+
+impl ResumeCall {
+    /// 批准：真的执行这次调用。
+    #[must_use]
+    pub const fn approve(call: ToolCall) -> Self {
+        Self { call, denied: None }
+    }
+
+    /// 拒绝：不执行，把 `reason` 作为失败结果回给模型。
+    #[must_use]
+    pub fn deny(call: ToolCall, reason: impl Into<String>) -> Self {
+        Self {
+            call,
+            denied: Some(reason.into()),
+        }
+    }
+}
+
 pub struct Engine {
     model: Arc<dyn Model>,
     tools: Arc<ToolRegistry>,
@@ -106,6 +136,8 @@ pub struct Engine {
     compression: Option<Arc<dyn ContextCompression>>,
     /// 线程收件箱（T9）。`None` = 与接入前完全一样（没有 steering / 排队）。
     inbox: Option<Arc<dyn AgentInbox>>,
+    /// 续跑开头要补结果的工具调用（审批作答后）。空 = 与接入前完全一样。
+    resume_calls: Vec<ResumeCall>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -139,6 +171,7 @@ impl Engine {
             cancellation: None,
             compression: None,
             inbox: None,
+            resume_calls: Vec::new(),
         }
     }
 
@@ -190,6 +223,18 @@ impl Engine {
         self
     }
 
+    /// 续跑回合：开头先给这些**已结算审批**的调用补结果，再进模型循环。
+    ///
+    /// 引擎不会再问一次审批（那是刚答完的问题），执行/拒绝由 [`ResumeCall`] 决定。
+    /// 这条路径产出的 item 与普通工具步完全同形（`ToolCallStarted` →
+    /// `ToolCallFinished`），所以 `project()` 里 `assistant.tool_calls` 与
+    /// `role=tool` 一定成对（见 `tests/tool_pairing.rs`）。
+    #[must_use]
+    pub fn with_resume_calls(mut self, calls: Vec<ResumeCall>) -> Self {
+        self.resume_calls = calls;
+        self
+    }
+
     fn cancel_reason_str(&self) -> &'static str {
         self.cancelled_reason().map_or("user", CancelReason::as_str)
     }
@@ -209,6 +254,16 @@ impl Engine {
         }
 
         let mut usage = Usage::default();
+
+        // ---- 续跑：审批已结算的调用先补结果（不经过审批钩子）----
+        //
+        // 位置在循环之前：本步的请求必须已经带上 `assistant(tool_calls)` + `tool`，
+        // 模型看到的是"我发起过这次调用，结果是……"，而不是从零重来。
+        if !self.resume_calls.is_empty()
+            && let Some(outcome) = self.run_resume_calls(ctx, usage).await?
+        {
+            return Ok(outcome);
+        }
         // series 状态是**回合内**的：每次起跑一个新 `Engine`，第一请求就是回合的
         // 初始序列（编号 1，不单独发 marker——它不是"打断"）。跨回合能不能续上
         // 前缀，取决于消息/工具是否逐字节相同（由测试守）；series 的职责是把
@@ -454,6 +509,9 @@ impl Engine {
             }
 
             let tool_calls = response.tool_calls.clone();
+            // 审批中间件要看到"本步全部调用"：同一次响应里需要审批的多个调用
+            // 因此能进**同一个**中断，而不是一个个弹（见 `ApprovalGate`）。
+            ctx.set_step_tool_calls(tool_calls.clone());
             ctx.messages.push(Message::assistant(
                 response.text.clone().unwrap_or_default(),
                 tool_calls.clone(),
@@ -812,6 +870,130 @@ impl Engine {
         })
     }
 
+    /// 续跑开头：把**审批已结算**的调用物化进历史（`ToolCall` + `ToolResult` 成对）。
+    ///
+    /// 返回 `Some(outcome)` = 提前收尾（被取消）；`None` = 正常进入模型循环。
+    ///
+    /// 两条刻意的不变量：
+    /// 1. **不经过 `before_tool`**：审批刚答完，再问一次就是死循环；
+    /// 2. 每个调用都先 `ToolCallStarted` 再 `ToolCallFinished`（执行 / 拒绝 /
+    ///    不在工具面 / 被取消都算），所以`project()` 里不会出现悬挂的 tool_call。
+    async fn run_resume_calls(
+        &self,
+        ctx: &mut TurnCtx<'_>,
+        usage: Usage,
+    ) -> Result<Option<EngineOutcome>, EngineError> {
+        let calls: Vec<ToolCall> = self
+            .resume_calls
+            .iter()
+            .map(|resume| resume.call.clone())
+            .collect();
+        // 与 `HistoryProjection` 同一条合并规则：紧邻的空 `tool_calls` assistant
+        // 吸收这些调用。否则实时上下文与下一回合的投影会差一条消息（前缀分叉）。
+        let merge_into_last = ctx.messages.last().is_some_and(|message| {
+            message.role == Role::Assistant && message.tool_calls.is_empty()
+        });
+        if merge_into_last {
+            if let Some(last) = ctx.messages.last_mut() {
+                last.tool_calls.extend(calls);
+            }
+        } else {
+            ctx.messages.push(Message::assistant(String::new(), calls));
+        }
+
+        let surface = self.tools.surface();
+        for resume in &self.resume_calls {
+            if let Some(reason) = self.cancelled_reason() {
+                // 还没发过 `ToolCallStarted` 的调用没有 item，不需要补结果。
+                let reason = format!("已取消（{}）", reason.as_str());
+                return self.finish_cancelled(ctx, reason, usage).await.map(Some);
+            }
+
+            let call = &resume.call;
+            ctx.emit(AgentEvent::ToolCallStarted {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                args: call.args.clone(),
+            });
+
+            // 用户拒绝：**不执行**，失败结果就是拒绝理由（preview 原样，
+            // 不带 "工具执行失败:" 前缀——那句话是给真正的失败用的）。
+            if let Some(reason) = &resume.denied {
+                ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
+                    call_id: call.id.clone(),
+                    ok: false,
+                    preview: reason.clone(),
+                }));
+                ctx.messages.push(Message::tool_result(
+                    call.id.clone(),
+                    format!("ERROR: {reason}"),
+                ));
+                continue;
+            }
+
+            let tool_ctx = ToolCtx {
+                thread_id: ctx.scope.thread_id,
+                run_id: ctx.scope.run_id,
+                call_id: call.id.clone(),
+                turn_id: ctx.scope.turn_id,
+            };
+            let executing = execute_tool(
+                surface.get(&call.name).cloned(),
+                call.name.clone(),
+                &tool_ctx,
+                call.args.clone(),
+                self.tool_timeout,
+            );
+            let joined = if self.cancellation.is_some() {
+                tokio::select! {
+                    result = executing => Some(result),
+                    () = self.wait_cancelled() => None,
+                }
+            } else {
+                Some(executing.await)
+            };
+            let Some(result) = joined else {
+                // 结果被取消吞掉了：先补这条合成的结果，再收尾（与主循环同口径）。
+                let reason = self.cancelled_reason().map_or_else(
+                    || "已取消".to_owned(),
+                    |reason| format!("已取消（{}）", reason.as_str()),
+                );
+                Self::synthesize_cancelled_result(ctx, call, &reason);
+                return self.finish_cancelled(ctx, reason, usage).await.map(Some);
+            };
+
+            match result {
+                Ok(output) => {
+                    for event in output.events.clone() {
+                        ctx.emit(event);
+                    }
+                    ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
+                        call_id: call.id.clone(),
+                        ok: true,
+                        preview: output.preview.clone(),
+                    }));
+                    ctx.messages.push(Message::tool_result(
+                        call.id.clone(),
+                        output.content.clone(),
+                    ));
+                }
+                Err(err) => {
+                    // 失败（含"不在工具面内"/被拒绝）不终止回合：作为结果回给模型。
+                    ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
+                        call_id: call.id.clone(),
+                        ok: false,
+                        preview: err.to_string(),
+                    }));
+                    ctx.messages.push(Message::tool_result(
+                        call.id.clone(),
+                        format!("ERROR: {err}"),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// 给"已发 `ToolCallStarted`、结果被中止吞掉"的调用补一条**合成结果**。
     ///
     /// 不变量：每个 `ToolCallStarted` 最终都要有一条 `ToolCallFinished`（→ 一条
@@ -1124,6 +1306,7 @@ mod tests {
         }
     }
 
+    /// 线程级规则命中的 broker（真实实现查 `approval_rules`；这里是恒真）。
     #[derive(Debug)]
     struct AlwaysApprove;
 
@@ -1133,7 +1316,11 @@ mod tests {
             &self,
             _request: crate::approval::ApprovalRequest,
         ) -> Result<ApprovalDecision, ApprovalError> {
-            Ok(ApprovalDecision::Approve)
+            panic!("规则命中时不该再问 broker：中断路径才是产品路径");
+        }
+
+        async fn is_preapproved(&self, _action: &str) -> bool {
+            true
         }
     }
 
@@ -1402,8 +1589,10 @@ mod tests {
         );
     }
 
+    /// 需要审批 → 回合**终态中断**（不是 Stop：中断是"可续跑"的终态），
+    /// 工具不执行，卡片先发出去。
     #[tokio::test]
-    async fn approval_gate_denies_and_skips_the_tool() {
+    async fn approval_gate_interrupts_and_skips_the_tool() {
         let tool = Arc::new(FixedTool::new("place_order", true));
         let registry = ToolRegistry::new();
         registry.register(tool.clone());
@@ -1424,15 +1613,19 @@ mod tests {
         let mut ctx = ctx(&sink);
 
         let outcome = engine.run(&mut ctx).await.unwrap();
-        assert!(matches!(outcome, EngineOutcome::Stopped { .. }));
-        assert!(!tool.used(), "被拒绝的工具不能执行");
+        assert!(
+            matches!(outcome, EngineOutcome::Interrupted { .. }),
+            "中断是终态（可续跑），不是 Stop，得到 {outcome:?}"
+        );
+        assert!(!tool.used(), "未审批的工具不能执行");
         assert!(sink.events().iter().any(
             |e| matches!(e, AgentEvent::ApprovalRequested { action, .. } if action == "place_order")
         ));
     }
 
+    /// 线程级规则命中（`is_preapproved`）→ 不问、直接执行。
     #[tokio::test]
-    async fn approval_gate_allows_when_broker_approves() {
+    async fn approval_gate_allows_when_the_rule_matches() {
         let tool = Arc::new(FixedTool::new("place_order", true));
         let registry = ToolRegistry::new();
         registry.register(tool.clone());

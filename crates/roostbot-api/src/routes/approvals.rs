@@ -1,9 +1,23 @@
-//! 审批（批次 3，契约 `docs/contracts/approvals.md` §3/§4）。
+//! 审批（契约 `docs/contracts/approvals.md` §3/§4）。
 //!
 //! 三个端点：
 //! - `GET  /api/v1/threads/{thread_id}/approvals?status=pending`（默认只回 pending）；
 //! - `GET  /api/v1/approvals/{approval_id}`；
 //! - `POST /api/v1/approvals/{approval_id}/answer`（approve / deny / approve_always）。
+//!
+//! ## 作答 = 结算 + **续跑**（终态中断语义）
+//!
+//! 审批不再是"阻塞等待的回合"：`ApprovalGate` 落 pending 后立刻
+//! `Flow::Interrupt`，回合以 `Interrupted` 终态结束、不占任何槽。所以作答接口
+//! **必须**负责把人叫回来的那一步：
+//!
+//! 1. CAS 结算审批行（`approve` / `approve_always` / `deny`），
+//!    `approve_always` 额外写线程规则；
+//! 2. 起一个**续跑回合**（`StartTurn::resume`，`prompt = None`）：引擎在模型
+//!    循环之前执行/拒绝这次工具调用，落 `ToolCall` + `ToolResult` 成对 item，
+//!    再让模型接着往下说；
+//! 3. `202 Accepted` + `Content-Location: /api/v1/runs/{run_id}`——与发消息一致，
+//!    前端订阅 `/threads/{id}/events?run_id=` 继续看。
 //!
 //! 错误全部走 [`crate::error::ApiError`] 的对象 detail，码与契约 §4 一一对应。
 //! **幂等**：重复作答不是 500，而是 409 + 上一次的 `decision` / `decided_at`，
@@ -11,9 +25,14 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::Utc;
+use roostbot_agent::engine::ResumeCall;
+use roostbot_agent::message::ToolCall;
 use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
 use roostbot_store::{Approval, ApprovalDecision, ApprovalStatus, rfc3339};
+use roostbot_telemetry::RunSource;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -153,6 +172,40 @@ fn lost_race(approval: &Approval) -> ApiError {
     }
 }
 
+/// 拒绝时回给模型的失败结果（`ToolResult.preview` 原样，不带失败前缀）。
+///
+/// 形状：`用户拒绝执行 write_file：<原因>`；没填原因时不留半句话。
+#[must_use]
+pub fn deny_preview(tool: &str, reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) => format!("用户拒绝执行 {tool}：{reason}"),
+        None => format!("用户拒绝执行 {tool}"),
+    }
+}
+
+/// 把已结算的审批翻成续跑回合要补的那次工具调用。
+///
+/// `call_id` 用**审批 id**：中断发生在任何 `ToolCallStarted` 之前，模型那次
+/// `tool_call.id` 从未进过 items，所以这里物化的这一对（`tool_call` + `tool_result`）
+/// 只要自洽即可；用审批 id 还让前端能把卡片、tool_call 与作答接口对齐。
+/// 模型原来那个 id 在中断 payload 的 `call_id` 里（诊断用，不进历史）。
+#[must_use]
+pub fn resume_call(
+    approval: &Approval,
+    decision: ApprovalDecision,
+    reason: Option<&str>,
+) -> ResumeCall {
+    let call = ToolCall {
+        id: approval.id.to_string(),
+        name: approval.tool.clone(),
+        args: approval.arguments.clone(),
+    };
+    match decision {
+        ApprovalDecision::Deny => ResumeCall::deny(call, deny_preview(&approval.tool, reason)),
+        ApprovalDecision::Approve | ApprovalDecision::ApproveAlways => ResumeCall::approve(call),
+    }
+}
+
 // ------------------------------------------------------------------- 归属
 
 /// 审批必须属于当前用户所在的线程。
@@ -229,12 +282,14 @@ pub async fn get_approval(
 }
 
 /// `POST /api/v1/approvals/{approval_id}/answer`
+///
+/// 202 + `Content-Location: /api/v1/runs/{run_id}`（续跑回合的 run）。
 pub async fn answer_approval(
     State(state): State<AppState>,
     principal: Principal,
     Path(raw): Path<String>,
     body: Option<Json<AnswerBody>>,
-) -> Result<Json<ApprovalView>, ApiError> {
+) -> Result<Response, ApiError> {
     let id = parse_approval_id(&raw)?;
     let approval = state
         .stores
@@ -251,12 +306,15 @@ pub async fn answer_approval(
         .and_then(ApprovalDecision::parse)
         .ok_or_else(invalid_decision)?;
 
-    if let Some(reason) = body
+    // 拒绝原因：不落审批行（§2 的表没有该列），但**会进工具结果**——
+    // 模型看到的拒绝理由必须与用户填的一致，否则它只能瞎猜为什么被拒。
+    let reason = body
         .reason
         .as_deref()
-        .filter(|reason| !reason.trim().is_empty())
-    {
-        // 契约 §3 允许拒绝时带原因；v1 不落库（§2 的表没有该列），只留日志。
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(reason) = &reason {
         tracing::info!(%id, tool = %approval.tool, reason, "审批作答附带原因");
     }
 
@@ -306,5 +364,36 @@ pub async fn answer_approval(
         .get(id)
         .await?
         .ok_or_else(approval_not_found)?;
-    Ok(Json(ApprovalView::of(&updated)))
+
+    // ---- 续跑：起一个**没有用户消息**的新回合，先把这次工具调用结算掉 ----
+    //
+    // 顺序不能反：审批必须先结算（CAS 已赢），续跑回合才允许开始；否则用户
+    // 可能看到工具已经跑过、但审批行还是 pending。
+    //
+    // 起跑失败（线程被别的回合占着、模型不可用…）直接回错误：**不产生悬挂**——
+    // 工具结果由续跑回合自己落 item，没起跑就没有半对，历史里不会留下
+    // `assistant.tool_calls` 后面没有 `tool` 的坏形状。
+    let started = crate::turn::start_turn_with_source(
+        &state,
+        crate::turn::StartTurn::resume(
+            updated.thread_id,
+            principal.user_id.clone(),
+            resume_call(&updated, decision, reason.as_deref()),
+        ),
+        RunSource::Approval,
+    )
+    .await?;
+
+    let mut payload = serde_json::to_value(ApprovalView::of(&updated))
+        .map_err(|err| ApiError::Internal(format!("审批响应序列化失败: {err}")))?;
+    payload["run_id"] = json!(started.run_id.to_string());
+    payload["turn_id"] = json!(started.turn_id.to_string());
+
+    let mut response = (StatusCode::ACCEPTED, Json(payload)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_LOCATION,
+        axum::http::HeaderValue::from_str(&format!("/api/v1/runs/{}", started.run_id))
+            .expect("location 是合法头值"),
+    );
+    Ok(response)
 }

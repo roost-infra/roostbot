@@ -48,8 +48,59 @@ use crate::state::AppState;
 pub struct StartTurn {
     pub thread_id: ThreadId,
     pub user_id: String,
-    pub prompt: String,
+    /// 用户这一轮说的话；`None` = **续跑回合**。
+    ///
+    /// 续跑（`POST /approvals/{id}/answer`）不伪造一条用户消息：历史里已经有
+    /// `assistant(tool_calls)` + `tool(tool_result)` 成对，模型要的是"接着这次
+    /// 工具结果往下说"，而不是"用户又说了一句"。`conversation::spawn_run` 因此
+    /// 不再无条件 `push(Message::user(..))`。
+    pub prompt: Option<String>,
     pub model: Option<String>,
+    /// 续跑开头要补结果的工具调用（审批作答后，引擎在模型循环**之前**执行）。
+    ///
+    /// 空 = 普通回合；非空 = 续跑。`prompt` 与它互斥（续跑不写 user item）。
+    pub resume: Vec<roostbot_agent::engine::ResumeCall>,
+}
+
+impl StartTurn {
+    /// 普通回合：用户发了一句话。
+    #[must_use]
+    pub fn user(
+        thread_id: ThreadId,
+        user_id: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            thread_id,
+            user_id: user_id.into(),
+            prompt: Some(prompt.into()),
+            model: None,
+            resume: Vec::new(),
+        }
+    }
+
+    /// 续跑回合：审批已结算，先把这次调用补进历史再接着跑（无 user 消息）。
+    #[must_use]
+    pub fn resume(
+        thread_id: ThreadId,
+        user_id: impl Into<String>,
+        call: roostbot_agent::engine::ResumeCall,
+    ) -> Self {
+        Self {
+            thread_id,
+            user_id: user_id.into(),
+            prompt: None,
+            model: None,
+            resume: vec![call],
+        }
+    }
+
+    /// 指定模型（只在首次发消息时生效；续跑沿用线程设置）。
+    #[must_use]
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
+    }
 }
 
 /// 已接受的回合。
@@ -81,6 +132,7 @@ pub async fn start_turn_with_source(
         user_id,
         prompt,
         model,
+        resume,
     } = request;
     let run_id = RunId::now();
     let requested = model.and_then(|model| {
@@ -317,7 +369,9 @@ pub async fn start_turn_with_source(
         index: turn_index,
         status: TurnStatus::Running,
     };
-    let user_item = Item {
+    // 续跑回合没有 user item：历史里的"用户输入"早就在原地了，伪造一条会让
+    // 模型以为用户又说了话，也会把前缀缓存整段推走。
+    let user_item = prompt.as_ref().map(|prompt| Item {
         seq: None,
         id: ItemId::now(),
         turn_id,
@@ -325,7 +379,7 @@ pub async fn start_turn_with_source(
         kind: ItemKind::UserMessage {
             text: prompt.clone(),
         },
-    };
+    });
     if let Err(err) = persist_turn_start(state, thread_id, run_id, turn, user_item).await {
         // 存储失败时不接受这个回合：没落库的历史不可重放。
         state.admission.release_turn(run_id);
@@ -346,6 +400,7 @@ pub async fn start_turn_with_source(
             turn_id,
             history,
             prompt,
+            resume,
             model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
             context_window: resolved.context_window,
@@ -536,12 +591,7 @@ mod tests {
         let thread_a = ThreadId::now();
         start_turn(
             &state,
-            StartTurn {
-                thread_id: thread_a,
-                user_id: user.to_owned(),
-                prompt: "你好".to_owned(),
-                model: None,
-            },
+            StartTurn::user(thread_a, user.to_owned(), "你好".to_owned()),
         )
         .await
         .expect("第一回合应被接受");
@@ -566,12 +616,7 @@ mod tests {
         let thread_b = ThreadId::now();
         start_turn(
             &state,
-            StartTurn {
-                thread_id: thread_b,
-                user_id: user.to_owned(),
-                prompt: "再来".to_owned(),
-                model: None,
-            },
+            StartTurn::user(thread_b, user.to_owned(), "再来".to_owned()),
         )
         .await
         .expect("第二回合应被接受");
@@ -693,12 +738,7 @@ mod tests {
 
         start_turn(
             &state,
-            StartTurn {
-                thread_id: child,
-                user_id: user.to_owned(),
-                prompt: "派活".to_owned(),
-                model: None,
-            },
+            StartTurn::user(child, user.to_owned(), "派活".to_owned()),
         )
         .await
         .expect("子线程回合应被接受");
@@ -739,17 +779,9 @@ mod tests {
             .await
             .expect("建线程");
 
-        let err = start_turn(
-            &state,
-            StartTurn {
-                thread_id,
-                user_id: user.to_owned(),
-                prompt: "你好".to_owned(),
-                model: None,
-            },
-        )
-        .await
-        .expect_err("provider 冲突必须拒绝");
+        let err = start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect_err("provider 冲突必须拒绝");
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
         assert_eq!(err.detail_json()["code"], "provider_unavailable");
         assert_eq!(err.detail_json()["provider"], "cloud");

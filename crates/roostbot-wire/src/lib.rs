@@ -248,6 +248,16 @@ impl WireMapper {
                 }));
             }
             AgentEvent::Interrupted { reason, payload } => {
+                // 工具审批中断（`kind = "tool_approval"`）**不**再落一条 item：
+                // 前面每个 `ApprovalRequested` 已经是 id = approval_id 的
+                // `approval_request` item（前端按它投影成 interrupt 卡片，
+                // `interrupt_id` 就是作答用的 approval id）。再落一条
+                // `action: ""` 的重复卡片没人能答，只会遮住真正的卡片。
+                if payload.get("kind").and_then(serde_json::Value::as_str) == Some("tool_approval")
+                {
+                    out.extend(self.close_text());
+                    return out;
+                }
                 out.extend(self.close_text());
                 let id = ItemId::now();
                 out.push(self.frame(Notification::ItemStarted {
@@ -571,6 +581,47 @@ mod tests {
         assert!(matches!(
             frames[1].notification,
             Notification::ItemStarted { ref item } if matches!(item.kind, ItemKind::ApprovalRequest { .. })
+        ));
+    }
+
+    /// 工具审批中断**不再**落一条 `action: ""` 的重复卡片：卡片已经由
+    /// `ApprovalRequested`（id = approval id）发过了，多出来的那条没人能作答。
+    #[test]
+    fn tool_approval_interrupt_does_not_duplicate_the_card() {
+        let mut m = mapper();
+        let approval_id = roostbot_agent::approval::ApprovalId::now();
+        let mut frames = m.push(&AgentEventRecord::new(1, AgentEvent::RunStarted));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::ApprovalRequested {
+                approval_id,
+                action: "write_file".into(),
+                payload: serde_json::json!({"path": "a.txt"}),
+            },
+        )));
+        frames.extend(m.push(&AgentEventRecord::new(
+            3,
+            AgentEvent::Interrupted {
+                reason: "tool_approval".into(),
+                payload: serde_json::json!({
+                    "kind": "tool_approval",
+                    "approval_id": approval_id.to_string(),
+                    "action_requests": [],
+                }),
+            },
+        )));
+        assert_eq!(
+            names(&frames),
+            ["turn_started", "item_started"],
+            "中断本身不再产生 item（也没有帧）"
+        );
+        let Notification::ItemStarted { item } = &frames[1].notification else {
+            panic!("第二帧应是 item_started");
+        };
+        assert_eq!(item.id.as_uuid(), approval_id.as_uuid());
+        assert!(matches!(
+            &item.kind,
+            ItemKind::ApprovalRequest { action, decision: None, .. } if action == "write_file"
         ));
     }
 
