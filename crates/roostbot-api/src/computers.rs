@@ -457,6 +457,12 @@ pub fn event_stream(
 
 // ---------------------------------------------------------------- 服务
 
+/// 运行时事实（arch/distro/disk）的单台采集上限。
+///
+/// 它只影响**列表/详情的附加字段**：超时就返回 null，绝不让一页列表被某台
+/// 供应商的慢响应拖住。
+const RUNTIME_FACTS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 pub struct ComputerService<'a> {
     state: &'a AppState,
 }
@@ -475,10 +481,11 @@ impl<'a> ComputerService<'a> {
 
     pub async fn list(&self, user_id: &str) -> Result<Vec<ComputerView>, ComputerError> {
         let records = self.store().list(user_id).await?;
-        let mut views = Vec::with_capacity(records.len());
-        for record in &records {
-            views.push(self.view(record).await);
-        }
+        // **并行**采集运行时事实：原来逐台 await，N 台机器就是 N 个串行的 provider
+        // 往返（docker inspect 是进程、daytona 是一次 HTTP），列表延迟随机器数线性涨。
+        // 每台自己还有超时兜底（见 `runtime_facts`），所以最坏是一台慢、不是整页卡。
+        let views =
+            futures_util::future::join_all(records.iter().map(|record| self.view(record))).await;
         Ok(views)
     }
 
@@ -511,13 +518,22 @@ impl<'a> ComputerService<'a> {
         let Some(provider) = self.provider_for(computer.kind) else {
             return RuntimeFacts::default();
         };
-        match provider.metadata(&handle).await {
-            Ok(meta) => RuntimeFacts::from_metadata(&meta),
-            Err(error) => {
+        // 列表/详情不该被供应商拖住：超时就按"问不到"处理（字段 null）。
+        match tokio::time::timeout(RUNTIME_FACTS_TIMEOUT, provider.metadata(&handle)).await {
+            Ok(Ok(meta)) => RuntimeFacts::from_metadata(&meta),
+            Ok(Err(error)) => {
                 tracing::debug!(
                     computer = %computer.id,
                     %error,
                     "provider metadata 取不到，运行时字段按 null 返回"
+                );
+                RuntimeFacts::default()
+            }
+            Err(_) => {
+                tracing::debug!(
+                    computer = %computer.id,
+                    timeout_ms = RUNTIME_FACTS_TIMEOUT.as_millis(),
+                    "provider metadata 超时，运行时字段按 null 返回"
                 );
                 RuntimeFacts::default()
             }
