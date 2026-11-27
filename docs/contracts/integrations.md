@@ -86,7 +86,7 @@ share_links (
 | `GET` | `…/files/read?path=` | 读文本文件（非 UTF-8 → 400） |
 | `GET` | `…/files/download?path=` | 以附件下载原始字节 |
 | `POST` | `…/files/resolve` | 解析路径（只读：文件还是目录、多大） |
-| `GET` | `…/files/serve/{path}` | 内联直链（按扩展名给 content-type） |
+| `GET` | `…/files/serve/{path:path}` | 内联直链（按扩展名给 content-type；支持多级路径，`..`/绝对路径一律 404） |
 | `GET` | `…/replay` | 把分享的回合按顺序回放成 SSE |
 
 写方法（PUT/DELETE/PATCH）不在路由表里，一律 **405**；管理面没有 Bearer 一律 **401**。
@@ -193,8 +193,12 @@ share_links (
 | `GET` | `/api/v1/subagents` | 列出 `parent_thread_id` 非空的线程（`?parent_thread_id=`、`?limit=`） |
 | `GET` | `/api/v1/subagents/{name}` | 查一个子代理 |
 | `GET` | `/api/v1/subagents/{name}/turns` | 该子代理的回合与 items |
-| `PUT` | `/api/v1/subagents/{name}` | 取消（等价 `close`）；已结束 → `200 {status:"finished"}` |
-| `DELETE` | `/api/v1/subagents/{name}` | 移除：取消 + 断开关联（不删子线程），`204` |
+| `PUT` | `/api/v1/subagents/{name}` | 编辑 `name?/description?/persona?/model?`（`fields` 嵌套或扁平）；`version` 不一致 → `409 version_conflict`。无请求体 / `{enabled:false}` 仍是旧取消语义：已结束 → `200 {status:"finished"}` |
+| `DELETE` | `/api/v1/subagents/{name}` | 移除：在跑则 stop-then-delete + 断开关联（不删子线程），`204`；可选 `?version=` |
+
+`version` 用线程的 `updated_at` 充当乐观并发令牌（v1 没有独立版本列）；PUT/DELETE
+原样回传读到的值即可。`description` / `persona` 存在 `settings.metadata` 里
+（无迁移，不参与模型请求）。
 
 `{name}` 接受两种形状：spawn 返回的短名字（`sa-xxxxxxxx`）或子代理**线程 id**
 （批次 9a 的旧形状）。
@@ -235,6 +239,7 @@ share_links (
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/keys` | 当前用户 BYOK 的 provider 列表 |
+| `POST` | `/api/v1/keys/test` | 保存前用一次轻量推理调用验证 key（dsalpha `TestResult` 形状） |
 
 ```jsonc
 {
@@ -247,9 +252,9 @@ share_links (
 只回显 provider / 指纹 / 创建时间，明文与密文都不出网（与
 `GET /api/v1/users/me/api-keys` 同一份数据、同一套安全底线）。
 
-> 契约清单里 keys 只有 `POST /keys/test`；这批按任务范围实现的是
-> `GET /keys`（BYOK provider 列表），`POST /keys/test`（真的打一次 provider）
-> 需要出网与密钥使用，留给后续批次。
+> `POST /keys/test` 的 `api_key` 只用于这一次上游请求：不落库、不进日志、
+> 上游回显的 key 会被 `[REDACTED]`；失败用 `code` 区分
+> `invalid_key` / `provider_unreachable` / `provider_error`，provider 未配置 → `503`。
 
 ---
 

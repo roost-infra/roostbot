@@ -52,10 +52,10 @@
 重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
-  <div class="card"><b>297 / 342</b><span>契约命中（86.8%）</span></div>
-  <div class="card"><b>25</b><span>待实现</span></div>
+  <div class="card"><b>299 / 342</b><span>契约命中（87.4%）</span></div>
+  <div class="card"><b>24</b><span>待实现</span></div>
   <div class="card"><b>5</b><span>已取代（设计如此）</span></div>
-  <div class="card"><b>12</b><span>暂缓 / 不做</span></div>
+  <div class="card"><b>11</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>3</b><span>待确认（券商/交易域）</span></div>
   <div class="card"><b>30</b><span>新增接口（总表外）</span></div>
 </div>
@@ -64,7 +64,7 @@
   <thead><tr><th>批次</th><th>条数</th><th>已完成</th><th>进度</th><th>文档</th></tr></thead>
   <tbody><tr>
       <td>—（待确认/不做）</td>
-      <td>4</td>
+      <td>3</td>
       <td>0</td>
       <td><div class="bar"><i style="width:0%"></i></div><span class="pct">0%</span></td>
       <td>—</td>
@@ -149,8 +149,8 @@
 <tr>
       <td>09 支线集成（无需外部账号）</td>
       <td>20</td>
-      <td>19</td>
-      <td><div class="bar"><i style="width:95%"></i></div><span class="pct">95%</span></td>
+      <td>20</td>
+      <td><div class="bar"><i style="width:100%"></i></div><span class="pct">100%</span></td>
       <td><a href="./batches/batch-09-integrations.md">batch-09</a></td>
     </tr>
 <tr>
@@ -173,11 +173,18 @@
       <td>32</td>
       <td><div class="bar"><i style="width:100%"></i></div><span class="pct">100%</span></td>
       <td><a href="./batches/batch-12-external-integrations.md">batch-12</a></td>
+    </tr>
+<tr>
+      <td>未排期</td>
+      <td>1</td>
+      <td>1</td>
+      <td><div class="bar"><i style="width:100%"></i></div><span class="pct">100%</span></td>
+      <td>—</td>
     </tr></tbody>
 </table>
 
 <details >
-      <summary>—（待确认/不做） <span class="muted">(4)</span></summary>
+      <summary>—（待确认/不做） <span class="muted">(3)</span></summary>
       <ul class="rows"><li class="row pending">
           <span class="ic">⏳</span>
           <code>GET</code>
@@ -198,13 +205,6 @@
           <span class="path">/sec-proxy/document</span>
           <span class="b pending">待确认</span>
           <span class="note">安全代理待定</span>
-        </li>
-<li class="row excluded">
-          <span class="ic">⊖</span>
-          <code>GET</code>
-          <span class="path">/workspaces/quota</span>
-          <span class="b excluded">不做/移交</span>
-          <span class="note">移交 roost-console</span>
         </li></ul>
     </details>
 <details open>
@@ -1896,11 +1896,11 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/keys/test</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row done">
@@ -2618,6 +2618,16 @@
           <span class="path">/wechat/unbind</span>
           <span class="b done">已实现</span>
           
+        </li></ul>
+    </details>
+<details >
+      <summary>未排期 <span class="muted">(1)</span></summary>
+      <ul class="rows"><li class="row done">
+          <span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/quota</span>
+          <span class="b done">已实现</span>
+          <span class="note">移交 roost-console</span>
         </li></ul>
     </details>
 

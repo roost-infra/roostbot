@@ -454,6 +454,7 @@ async fn create_automation_thread(
     let settings = ThreadSettings {
         metadata: Some(ThreadMetadata {
             origin: Some(origin.clone()),
+            ..ThreadMetadata::default()
         }),
         ..ThreadSettings::default()
     };

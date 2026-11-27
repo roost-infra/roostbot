@@ -1,6 +1,6 @@
 # 批次 09：支线集成（无需外部账号）
 
-> 状态：**已完成** ｜ 契约内路由 20 条：✅ 19 ／ ☐ 1 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 20 条：✅ 20 ／ ☐ 0 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 1–5 全部 + 容器（claude-code）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -19,7 +19,7 @@
 |---|---|---|---|
 | ✅ | `GET` | `/api/v1/features` | web/src/api/features.ts:15 |
 | ✅ | `PUT` | `/api/v1/features/{key}` | web/src/api/features.ts:20 |
-| ☐ | `POST` | `/api/v1/keys/test` | web/src/api/model.ts:281 |
+| ✅ | `POST` | `/api/v1/keys/test` | web/src/api/model.ts:281 |
 | ✅ | `GET` | `/api/v1/providers/{provider}/available-models` | web/src/api/model.ts:349 |
 | ✅ | `GET` | `/api/v1/providers/{provider}/models` | web/src/api/model.ts:358 |
 | ✅ | `POST` | `/api/v1/providers/custom/models` | web/src/api/model.ts:389 |

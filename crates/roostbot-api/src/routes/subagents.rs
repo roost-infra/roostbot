@@ -7,10 +7,14 @@
 //! - `GET /api/v1/subagents`：列出 `parent_thread_id` 非空的线程（可按父线程过滤）；
 //! - `GET /api/v1/subagents/{name}`：查一个子代理（`name` = 短名字或线程 id）；
 //! - `GET /api/v1/subagents/{name}/turns`：该子代理的回合与 items；
-//! - `PUT /api/v1/subagents/{name}`：取消（等价 `close` 工具）。幂等：
+//! - `PUT /api/v1/subagents/{name}`：**编辑**子代理的 `name?/description?/persona?/model?`
+//!   （形状见 dsalpha 的 `SubagentWrite`）。`version` 是读到的 `updated_at`，
+//!   与当前不一致 → `409 version_conflict`。为了兼容旧的 `close` 语义，
+//!   **没有请求体**（或只带 `enabled: false`）时仍然取消：
 //!   已结束 → `200 {status: "finished"}`，在跑 → `200 {status: "cancelled"}`；
 //! - `DELETE /api/v1/subagents/{name}`：从父线程移除——取消 + 断开关联 +
-//!   删登记行，**不删子线程**（历史仍是事实），返回 `204`。
+//!   删登记行，**不删子线程**（历史仍是事实），返回 `204`。可选 `?version=`
+//!   与 PUT 同一套乐观并发检查。
 //!
 //! 归属过滤在存储层（`ThreadStore::list_children` 带 `user_id`），
 //! 不靠 handler 事后筛：跨用户列出/操作子代理等于泄露别人的对话。
@@ -22,12 +26,12 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, put};
 use roostbot_core::ThreadId;
-use roostbot_protocol::Thread;
+use roostbot_protocol::{Thread, ThreadMetadata};
 use roostbot_store::{
     HistoryProjection, ProjectionPolicy, StoredThread, SubAgentRecord, SubAgentStatus,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::auth::Principal;
 use crate::error::ApiError;
@@ -43,7 +47,7 @@ pub const ROUTES: &[Route] = &[
         get(list_turns)
     }),
     route(Method::PUT, "/api/v1/subagents/{name}", || {
-        put(cancel_subagent)
+        put(update_subagent)
     }),
     route(Method::DELETE, "/api/v1/subagents/{name}", || {
         delete(remove_subagent)
@@ -75,13 +79,21 @@ fn normalize_limit(raw: Option<u32>) -> usize {
 }
 
 /// 子代理视图。`name` 是 v1 的稳定标识（= 线程 id），见模块文档。
+///
+/// `version` 是乐观并发的令牌：v1 的线程没有独立的版本列，用 `updated_at`
+/// 充当（PUT/DELETE 原样回传）。`description` / `persona` 存在
+/// `settings.metadata` 里（见 [`ThreadMetadata`]），没设置就是 `null`。
 fn subagent_view(thread: &Thread) -> Value {
+    let metadata = thread.settings.metadata.as_ref();
     json!({
         "name": thread.id.to_string(),
         "thread_id": thread.id.to_string(),
         "parent_thread_id": thread.parent_thread_id.map(|parent| parent.to_string()),
         "title": thread.title,
+        "description": metadata.and_then(|meta| meta.description.clone()),
+        "persona": metadata.and_then(|meta| meta.persona.clone()),
         "model": thread.settings.model,
+        "version": thread.updated_at,
         "updated_at": thread.updated_at,
     })
 }
@@ -191,17 +203,195 @@ pub async fn list_turns(
     })))
 }
 
-/// `PUT /api/v1/subagents/{name}` —— 取消（等价 `close` 工具）。
+/// dsalpha `SubagentWrite.fields` 里 v1 能落地的字段。
+///
+/// dsalpha 的自定义子代理还有 `instructions` / `tools` / `connectors` 等；v1 的
+/// 子代理是**线程**，没有对应的列，这些键一律 400（不静默忽略，也不编造存储）。
+const EDITABLE_FIELDS: &[&str] = &[
+    "name",
+    "title",
+    "description",
+    "persona",
+    "model",
+    "enabled",
+];
+/// `description` 的长度上限（与 dsalpha `DESCRIPTION_MAX` 一致）。
+const DESCRIPTION_MAX: usize = 400;
+/// `persona` 没有 dsalpha 的对照上限；给一个防呆值，避免一整篇文章被塞进元数据。
+const PERSONA_MAX: usize = 4_000;
+/// 标题长度上限（与线程标题的实际使用一致）。
+const TITLE_MAX: usize = 255;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteQuery {
+    /// 读到的 `version`（= `updated_at`）；省略 = 不做乐观并发检查。
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+fn version_conflict() -> ApiError {
+    ApiError::conflict_with(json!({ "code": "version_conflict" }))
+}
+
+/// 请求体里的版本与当前线程不一致 → 409。`None` 不检查。
+fn check_version(thread: &Thread, version: Option<&str>) -> Result<(), ApiError> {
+    match version {
+        Some(version) if version != thread.updated_at => Err(version_conflict()),
+        _ => Ok(()),
+    }
+}
+
+/// `PUT /api/v1/subagents/{name}`：编辑；没有请求体 / 只带 `enabled: false` 时取消。
+///
+/// 编辑只认 [`EDITABLE_FIELDS`]（dsalpha `SubagentWrite.fields` 的子集，v1 有
+/// 地方存的字段）。`fields` 是 dsalpha 的嵌套写法，扁平写法也接受（薄客户端）。
+pub async fn update_subagent(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Result<Response, ApiError> {
+    let (thread_id, stored, record) = owned_child(&state, &principal, &name).await?;
+    let thread = stored.thread.as_ref().ok_or_else(subagent_not_found)?;
+
+    let Some(Json(body)) = body else {
+        return cancel_subagent(&state, &name, thread_id, record).await;
+    };
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("请求体必须是 JSON 对象".to_owned()))?;
+
+    check_version(thread, object.get("version").and_then(Value::as_str))?;
+
+    // dsalpha 的 `{fields: {...}}` 与扁平字段合并成一张待写表。
+    let mut flat = Map::new();
+    if let Some(fields) = object.get("fields") {
+        let fields = fields
+            .as_object()
+            .ok_or_else(|| ApiError::BadRequest("fields 必须是 JSON 对象".to_owned()))?;
+        for (key, value) in fields {
+            flat.insert(key.clone(), value.clone());
+        }
+    }
+    for key in EDITABLE_FIELDS {
+        if let Some(value) = object.get(*key) {
+            flat.insert((*key).to_owned(), value.clone());
+        }
+    }
+    for key in flat.keys() {
+        if !EDITABLE_FIELDS.contains(&key.as_str()) {
+            return Err(ApiError::bad_request_with(json!({
+                "code": "unsupported_field",
+                "field": key,
+                "supported": EDITABLE_FIELDS,
+            })));
+        }
+    }
+
+    // 兼容旧 contract：`{}` 或 `{"enabled": false}` = 取消（等价 close 工具）。
+    let legacy_cancel = flat.is_empty()
+        || (flat.len() == 1
+            && !object.contains_key("fields")
+            && flat.get("enabled") == Some(&Value::Bool(false)));
+    if legacy_cancel {
+        return cancel_subagent(&state, &name, thread_id, record).await;
+    }
+
+    // 标题（`name` 是 dsalpha 的别称）。
+    let mut next_title = thread.title.clone();
+    if let Some(raw) = flat.get("name").or_else(|| flat.get("title")) {
+        let value = raw
+            .as_str()
+            .ok_or_else(|| ApiError::BadRequest("name/title 必须是字符串".to_owned()))?
+            .trim();
+        if value.chars().count() > TITLE_MAX {
+            return Err(ApiError::BadRequest(format!(
+                "title 最多 {TITLE_MAX} 个字符"
+            )));
+        }
+        next_title = (!value.is_empty()).then(|| value.to_owned());
+    }
+
+    // 元数据（description / persona）：null 或空串 = 清除。
+    let mut settings = thread.settings.clone();
+    let mut metadata = settings.metadata.clone().unwrap_or_default();
+    let mut touched_metadata = false;
+    if let Some(raw) = flat.get("description") {
+        metadata.description = parse_optional_text(raw, "description", DESCRIPTION_MAX)?;
+        touched_metadata = true;
+    }
+    if let Some(raw) = flat.get("persona") {
+        metadata.persona = parse_optional_text(raw, "persona", PERSONA_MAX)?;
+        touched_metadata = true;
+    }
+
+    if let Some(raw) = flat.get("model") {
+        let model = parse_optional_text(raw, "model", 200)?;
+        if let Some(model) = &model
+            && !state.catalog.has_model(model)
+        {
+            return Err(ApiError::ModelUnavailable {
+                model: model.clone(),
+                reason: "unknown",
+                message: format!("未知模型: {model}"),
+            });
+        }
+        settings.model = model;
+    }
+    if touched_metadata {
+        settings.metadata = (metadata != ThreadMetadata::default()).then_some(metadata);
+    }
+
+    if settings != thread.settings {
+        state
+            .stores
+            .thread
+            .set_settings(thread_id, settings)
+            .await?;
+    }
+    if next_title != thread.title {
+        state
+            .stores
+            .thread
+            .update_thread(thread_id, Some(next_title), None)
+            .await?;
+    }
+
+    let updated = state
+        .stores
+        .thread
+        .load_thread(thread_id)
+        .await?
+        .ok_or_else(subagent_not_found)?;
+    Ok((StatusCode::OK, Json(subagent_view(&updated))).into_response())
+}
+
+/// 把 JSON 值解析成"可清除的文本"：`null` 或空白 → `None`；非字符串 → 400。
+fn parse_optional_text(raw: &Value, field: &str, max: usize) -> Result<Option<String>, ApiError> {
+    let Some(value) = raw.as_str() else {
+        if raw.is_null() {
+            return Ok(None);
+        }
+        return Err(ApiError::BadRequest(format!("{field} 必须是字符串或 null")));
+    };
+    let value = value.trim();
+    if value.chars().count() > max {
+        return Err(ApiError::BadRequest(format!("{field} 最多 {max} 个字符")));
+    }
+    Ok((!value.is_empty()).then(|| value.to_owned()))
+}
+
+/// 旧的 `PUT` 语义：取消（等价 `close` 工具）。
 ///
 /// 幂等：已经结束（登记终态或没有在跑的 run）→ `200 status: finished`；
 /// 在跑且取消标记打到了 → `200 status: cancelled`。子代理的终态由引擎在
 /// 检查点退出后写回（与 `POST …/interrupt` 的协作式取消同一套机制）。
-pub async fn cancel_subagent(
-    State(state): State<AppState>,
-    principal: Principal,
-    AxumPath(name): AxumPath<String>,
+async fn cancel_subagent(
+    state: &AppState,
+    name: &str,
+    thread_id: ThreadId,
+    record: Option<SubAgentRecord>,
 ) -> Result<Response, ApiError> {
-    let (thread_id, _, record) = owned_child(&state, &principal, &name).await?;
     let body = |status: &str, run_id: Option<uuid::Uuid>| {
         json!({
             "name": name,
@@ -248,12 +438,17 @@ pub async fn cancel_subagent(
 ///
 /// 三件事：取消（若在跑）、删登记行、把 `threads.parent_thread_id` 置空。
 /// **不删子线程**：它的对话历史仍然是用户可读的事实（ADR 0013）。
+/// 在跑时是 **stop-then-delete**（先打协作式取消标记再拆关联），与 dsalpha
+/// 的删除语义一致；`?version=` 给了就做乐观并发检查。
 pub async fn remove_subagent(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(name): AxumPath<String>,
+    Query(query): Query<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
-    let (thread_id, _, record) = owned_child(&state, &principal, &name).await?;
+    let (thread_id, stored, record) = owned_child(&state, &principal, &name).await?;
+    let thread = stored.thread.as_ref().ok_or_else(subagent_not_found)?;
+    check_version(thread, query.version.as_deref())?;
     if let Some(record) = &record {
         if record.status == SubAgentStatus::Running {
             state.cancels.cancel_for_turn(thread_id, record.turn_id);
@@ -293,4 +488,341 @@ fn turns_of(stored: &StoredThread) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use roostbot_core::{Env, Settings};
+    use roostbot_core::{RunId, TurnId, WorkspaceId};
+    use roostbot_protocol::ThreadSettings;
+    use roostbot_store::NewSubAgent;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const USER: &str = "user-alice";
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-sa-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn state() -> AppState {
+        AppState::builder(settings(), None).build()
+    }
+
+    async fn seed_thread(state: &AppState, owner: &str, parent: Option<ThreadId>) -> ThreadId {
+        let id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id,
+                    workspace_id: WorkspaceId::now(),
+                    title: Some("子代理".to_owned()),
+                    parent_thread_id: parent,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                owner,
+            )
+            .await
+            .expect("种线程");
+        id
+    }
+
+    async fn seed_subagent(
+        state: &AppState,
+        owner: &str,
+        status: Option<SubAgentStatus>,
+    ) -> (ThreadId, String) {
+        let parent = seed_thread(state, owner, None).await;
+        let thread = seed_thread(state, owner, Some(parent)).await;
+        let name = roostbot_agent::SubAgentHub::next_id();
+        state
+            .stores
+            .subagent
+            .register(
+                NewSubAgent {
+                    name: &name,
+                    thread_id: thread,
+                    parent_thread_id: parent,
+                    user_id: owner,
+                    parent_turn_id: TurnId::now(),
+                    depth: 1,
+                    role: Some("research"),
+                    run_id: RunId::now(),
+                    turn_id: TurnId::now(),
+                },
+                3,
+            )
+            .await
+            .expect("登记子代理");
+        if let Some(status) = status {
+            state
+                .stores
+                .subagent
+                .finish(&name, status, Some("结论"))
+                .await
+                .expect("写终态");
+        }
+        (thread, name)
+    }
+
+    async fn caller(
+        app: Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .oneshot(request.body(body).expect("请求"))
+            .await
+            .expect("响应");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    async fn version_of(state: &AppState, thread: ThreadId) -> String {
+        state
+            .stores
+            .thread
+            .load_thread(thread)
+            .await
+            .expect("读线程")
+            .expect("线程存在")
+            .updated_at
+    }
+
+    /// 1) PUT 编辑 description / persona / model，并返回 dsalpha 的视图字段。
+    #[tokio::test]
+    async fn put_edits_metadata_and_model_and_returns_the_view() {
+        let state = state();
+        let (thread, name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let version = version_of(&state, thread).await;
+        let app = crate::router::router(state.clone());
+
+        let (status, body) = caller(
+            app,
+            Method::PUT,
+            &format!("/api/v1/subagents/{name}"),
+            Some("alice"),
+            Some(json!({
+                "version": version,
+                "fields": {
+                    "name": "估值助手",
+                    "description": "只做估值",
+                    "persona": "谨慎、先给假设",
+                    "model": "echo",
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["title"], json!("估值助手"));
+        assert_eq!(body["description"], json!("只做估值"));
+        assert_eq!(body["persona"], json!("谨慎、先给假设"));
+        assert_eq!(body["model"], json!("echo"));
+        assert_eq!(body["thread_id"], json!(thread.to_string()));
+
+        // 真写进了线程设置，不是只在响应里拼的。
+        let stored = state
+            .stores
+            .thread
+            .load_thread(thread)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.settings.model.as_deref(), Some("echo"));
+        let metadata = stored.settings.metadata.expect("元数据");
+        assert_eq!(metadata.description.as_deref(), Some("只做估值"));
+        assert_eq!(metadata.persona.as_deref(), Some("谨慎、先给假设"));
+    }
+
+    /// 2) 未知字段 → 400 `unsupported_field`（不静默忽略）。
+    #[tokio::test]
+    async fn put_refuses_fields_v1_cannot_store() {
+        let state = state();
+        let (_thread, name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let app = crate::router::router(state);
+
+        let (status, body) = caller(
+            app,
+            Method::PUT,
+            &format!("/api/v1/subagents/{name}"),
+            Some("alice"),
+            Some(json!({ "fields": { "instructions": "很大一段" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["detail"]["code"], json!("unsupported_field"));
+        assert_eq!(body["detail"]["field"], json!("instructions"));
+    }
+
+    /// 3) 版本不一致 → 409 `version_conflict`。
+    #[tokio::test]
+    async fn put_refuses_a_stale_version() {
+        let state = state();
+        let (_thread, name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let app = crate::router::router(state);
+
+        let (status, body) = caller(
+            app,
+            Method::PUT,
+            &format!("/api/v1/subagents/{name}"),
+            Some("alice"),
+            Some(json!({ "version": "2000-01-01T00:00:00Z", "fields": { "description": "x" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["detail"]["code"], json!("version_conflict"));
+    }
+
+    /// 4) 别人的子代理 → 404（不区分"不存在"）。
+    #[tokio::test]
+    async fn put_and_delete_other_users_subagent_are_404() {
+        let state = state();
+        let (_thread, name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let app = crate::router::router(state);
+
+        let (status, body) = caller(
+            app.clone(),
+            Method::PUT,
+            &format!("/api/v1/subagents/{name}"),
+            Some("bob"),
+            Some(json!({ "fields": { "description": "偷看" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["detail"]["code"], json!("subagent_not_found"));
+
+        let (status, _) = caller(
+            app,
+            Method::DELETE,
+            &format!("/api/v1/subagents/{name}"),
+            Some("bob"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// 5) 未授权 → 401。
+    #[tokio::test]
+    async fn put_requires_a_bearer() {
+        let state = state();
+        let (_thread, name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let app = crate::router::router(state);
+        let (status, _) = caller(
+            app,
+            Method::PUT,
+            &format!("/api/v1/subagents/{name}"),
+            None,
+            Some(json!({ "fields": { "description": "x" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// 6) DELETE：在跑的子代理是 stop-then-delete（204 + 登记行删除 + 解除父子）。
+    #[tokio::test]
+    async fn delete_on_a_running_subagent_stops_then_detaches() {
+        let state = state();
+        let (thread, name) = seed_subagent(&state, USER, None).await;
+        let app = crate::router::router(state.clone());
+
+        let (status, _) = caller(
+            app,
+            Method::DELETE,
+            &format!("/api/v1/subagents/{name}"),
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(state.stores.subagent.get(&name).await.unwrap().is_none());
+        let stored = state
+            .stores
+            .thread
+            .load_thread(thread)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.parent_thread_id, None, "解除父子关联");
+    }
+
+    /// 7) DELETE 带过期 version → 409；线程与登记行不变。
+    #[tokio::test]
+    async fn delete_refuses_a_stale_version() {
+        let state = state();
+        let (_thread, name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let app = crate::router::router(state.clone());
+
+        let (status, body) = caller(
+            app,
+            Method::DELETE,
+            &format!("/api/v1/subagents/{name}?version=stale"),
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["detail"]["code"], json!("version_conflict"));
+        assert!(state.stores.subagent.get(&name).await.unwrap().is_some());
+    }
+
+    /// 8) 旧语义兼容：没有请求体 = 取消；已结束幂等 `finished`。
+    #[tokio::test]
+    async fn put_without_a_body_keeps_the_cancel_semantics() {
+        let state = state();
+        let (_thread, name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let app = crate::router::router(state);
+        let (status, body) = caller(
+            app,
+            Method::PUT,
+            &format!("/api/v1/subagents/{name}"),
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("finished"));
+    }
 }

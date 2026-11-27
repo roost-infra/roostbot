@@ -29,8 +29,8 @@ use roostbot_tools::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::Principal;
-use crate::computers::{ComputerService, CreateComputer};
+use crate::auth::{Principal, plan_tier};
+use crate::computers::{ComputerService, CreateComputer, always_on_quota};
 use crate::error::ApiError;
 use crate::skills_fs::SkillFs;
 use crate::state::AppState;
@@ -54,6 +54,10 @@ pub const ROUTES: &[Route] = &[
     // 前端（dsalpha web）用 POST 建/取 home；GET 是同一语义的别名。
     route(Method::POST, "/api/v1/workspaces/home", || {
         post(home_workspace)
+    }),
+    // 静态段必须写在 `{workspace_id}` 之前：`/quota` 不是工作区 id。
+    route(Method::GET, "/api/v1/workspaces/quota", || {
+        get(workspace_quota)
     }),
     route(Method::GET, "/api/v1/workspaces/{workspace_id}", || {
         get(get_workspace)
@@ -910,6 +914,38 @@ pub async fn home_workspace(
     Ok(Json(view(&state, &stored)))
 }
 
+/// `GET /api/v1/workspaces/quota`
+///
+/// dsalpha `WorkspaceQuotaResponse` 的形状：**每个能力的计数配额 + 已用**，
+/// 不是存储用量（存储用量在 `GET /computers/{id}/storage`）。
+///
+/// v1 没有平台订阅服务，所以 `performance` / `max` / `xlarge` / `computers`
+/// 四个字段恒为 `null`——**没有来源就给 null，不编一个数**。`always_on` 有
+/// 真实来源：`computers` 表里 `is_always_on` 的行数，上限由套餐档位决定
+/// （与 `POST /computers/{id}/always-on` 的闸门是同一个函数，不会两处不一致）。
+pub async fn workspace_quota(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<Value>, ApiError> {
+    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let used = state
+        .stores
+        .computers
+        .count_always_on(&principal.user_id)
+        .await
+        .map_err(|err| ApiError::Internal(format!("读取 always-on 配额失败: {err}")))?;
+    Ok(Json(json!({
+        "performance": Value::Null,
+        "max": Value::Null,
+        "xlarge": Value::Null,
+        "always_on": {
+            "used": used,
+            "limit": always_on_quota(plan),
+        },
+        "computers": Value::Null,
+    })))
+}
+
 // ---------------------------------------------------------------- reorder
 
 /// `POST /api/v1/workspaces/reorder`
@@ -1376,5 +1412,135 @@ mod tests {
             list_names(&legacy, ".agents").await,
             vec!["skills", "user", "workspace"]
         );
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use roostbot_core::{ComputerId, Env, Settings};
+    use roostbot_store::{ComputerKind, NewComputer, ResourceTier};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const USER: &str = "user-alice";
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-quota-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn state() -> AppState {
+        AppState::builder(settings(), None).build()
+    }
+
+    async fn get(app: axum::Router, token: Option<&str>) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/workspaces/quota");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .oneshot(request.body(Body::empty()).expect("请求"))
+            .await
+            .expect("响应");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn add_computer(state: &AppState, always_on: bool) {
+        state
+            .stores
+            .computers
+            .create(NewComputer {
+                id: ComputerId::now(),
+                user_id: USER.to_owned(),
+                kind: ComputerKind::Docker,
+                name: format!("c-{}", Uuid::now_v7()),
+                description: None,
+                resource_tier: ResourceTier::Standard,
+                is_always_on: always_on,
+                os_platform: Some("linux".to_owned()),
+                os_image: None,
+                region: None,
+                root_dir: "/workspace".to_owned(),
+                provider_config: json!({}),
+            })
+            .await
+            .expect("建电脑");
+    }
+
+    /// 1) 形状与 dsalpha `WorkspaceQuotaResponse` 一致：五个字段，缺来源的 null。
+    #[tokio::test]
+    async fn quota_shape_matches_dsalpha() {
+        let app = crate::router::router(state());
+        let (status, body) = get(app, Some("alice")).await;
+        assert_eq!(status, StatusCode::OK);
+        let object = body.as_object().expect("对象");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["always_on", "computers", "max", "performance", "xlarge"]
+        );
+        assert!(body["performance"].is_null());
+        assert!(body["max"].is_null());
+        assert!(body["xlarge"].is_null());
+        assert!(body["computers"].is_null(), "v1 没有电脑计数配额来源");
+        assert_eq!(body["always_on"]["used"], json!(0));
+        assert_eq!(body["always_on"]["limit"], json!(always_on_quota(0)));
+    }
+
+    /// 2) 未授权 → 401。
+    #[tokio::test]
+    async fn quota_requires_a_bearer() {
+        let app = crate::router::router(state());
+        let (status, _) = get(app, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// 3) 已用数只算 always-on；上限跟套餐档位走（与 always-on 闸门同一个函数）。
+    #[tokio::test]
+    async fn quota_counts_always_on_against_the_plan_limit() {
+        let state = state();
+        add_computer(&state, true).await;
+        add_computer(&state, false).await;
+        state.stores.user.get_or_create(USER).await.expect("建用户");
+        state
+            .stores
+            .user
+            .set_plan_tier(USER, 2)
+            .await
+            .expect("升级套餐");
+        let app = crate::router::router(state);
+        let (status, body) = get(app, Some("alice")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["always_on"]["used"], json!(1), "非 always-on 不算");
+        assert_eq!(body["always_on"]["limit"], json!(always_on_quota(2)));
     }
 }
