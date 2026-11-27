@@ -104,6 +104,12 @@ pub enum ThreadEventKind {
     ThreadCreated,
     TurnFinished,
     ThreadArchived,
+    /// agent 建了一个 bot（`create_bot` 工具）。设置页靠它刷新。
+    ///
+    /// 仍然挂在**发生这一变化的会话**上（`thread_events.thread_id` 是必填外键）：
+    /// 用户级 feed 按 `user_id` 分页，`payload` 里带 `bot_id` / `name` / `workspace_id`。
+    /// 迁移见 `0038_bot_events.sql`。
+    BotCreated,
 }
 
 impl ThreadEventKind {
@@ -113,6 +119,7 @@ impl ThreadEventKind {
             Self::ThreadCreated => "thread_created",
             Self::TurnFinished => "turn_finished",
             Self::ThreadArchived => "thread_archived",
+            Self::BotCreated => "bot_created",
         }
     }
 
@@ -123,6 +130,7 @@ impl ThreadEventKind {
             "thread_created" => Some(Self::ThreadCreated),
             "turn_finished" => Some(Self::TurnFinished),
             "thread_archived" => Some(Self::ThreadArchived),
+            "bot_created" => Some(Self::BotCreated),
             _ => None,
         }
     }

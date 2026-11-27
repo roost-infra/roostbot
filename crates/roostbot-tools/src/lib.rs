@@ -5,15 +5,21 @@
 //! 增减工具不应该触碰调度代码。
 //!
 //! 目前有：多 agent 协作四件套（见 `subagent`）、回合计划（见 `plan`）、
-//! 文件读写三件套（见 `fs`）、以及把多个后端挂成一棵树的 [`CompositeFs`]
-//! （记忆 = 文件系统挂载点）。
+//! 文件读写三件套（见 `fs`）、bot 与交棒四件套（见 `bots`），以及把多个后端
+//! 挂成一棵树的 [`CompositeFs`]（记忆 = 文件系统挂载点）。
 
+pub mod bots;
 pub mod code_exec;
 pub mod exec;
 pub mod fs;
 pub mod plan;
 pub mod subagent;
 
+pub use bots::{
+    BotActor, BotCard, BotDelegator, BotDirectory, BotToolsDeps, CREATE_BOT_TOOL, CreateBot,
+    DELEGATE_ACTION_KIND, DELEGATE_TOOL, DelegateToAnalyst, DelegatedTask, LIST_BOTS_TOOL,
+    ListBots, NewAnalyst, REPORT_TO_TOOL, ReportTo, ThreadReporter, parent_scope, with_bot_tools,
+};
 pub use code_exec::{
     Artifact, ArtifactChange, Capability, CapabilitySet, CodeExecError, DEFAULT_TIMEOUT_S,
     ExecuteCode, ExecuteCodeArgs, LOCAL_FILE_TOOLS, MAX_CODE_BYTES, MAX_TIMEOUT_S,

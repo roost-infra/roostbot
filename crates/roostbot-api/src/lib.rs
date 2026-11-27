@@ -9,6 +9,8 @@ pub mod artifacts;
 pub mod auth;
 pub mod automations;
 pub mod bot_resolver;
+pub mod bot_tools;
+mod bots_service;
 pub mod cancels;
 pub mod catalog;
 pub mod command_jobs;

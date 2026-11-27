@@ -28,14 +28,17 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use chrono::{SecondsFormat, Utc};
-use roostbot_core::WorkspaceId;
-use roostbot_protocol::Workspace;
-use roostbot_store::{Bot, DmMessage, NewBot};
+use roostbot_store::{Bot, DmMessage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::Principal;
+use crate::bots_service::{
+    self, BotDraft, default_memory_scopes, normalize_approval, normalize_avatar, normalize_list,
+    normalize_model, normalize_name, normalize_role, normalize_runtime, normalize_status,
+    normalize_thread_ref, parse_uuid,
+};
 use crate::error::bot::BotError;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
@@ -62,26 +65,13 @@ pub fn module() -> Module {
 }
 
 /// 每个用户的 bot 上限（`GET /bots` 回给前端展示）。
-pub const MAX_BOTS_PER_USER: usize = 20;
+pub use crate::bots_service::MAX_BOTS_PER_USER;
 /// 列表默认条数 / 上限（与 `api-v1.md` §1 的分页约定一致）。
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-const MAX_NAME_CHARS: usize = 120;
-/// 列表类字段（skills / tools / memory_scopes）的条数上限。
-const MAX_LIST_ITEMS: usize = 64;
-/// HTTP 手建只允许 `analyst`。`chief_of_staff` 是 Home 的**派生身份**：
-/// 由 resolver 懒创建（`created_by = "system"`），不接受客户端指定。
-const ROLE_ANALYST: &str = "analyst";
-const DEFAULT_RUNTIME: &str = "harness";
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
-fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, BotError> {
-    Uuid::parse_str(raw).map_err(|_| {
-        BotError::bad_request(json!({ "code": "invalid_uuid", "field": field, "value": raw }))
-    })
 }
 
 // ------------------------------------------------------------------ 视图
@@ -305,116 +295,25 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-fn normalize_name(raw: &str) -> Result<String, BotError> {
-    let name = raw.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return Err(BotError::bad_request(json!({
-            "code": "invalid_name",
-            "max_chars": MAX_NAME_CHARS,
-        })));
-    }
-    Ok(name.to_owned())
-}
-
-fn normalize_role(raw: Option<&str>) -> Result<String, BotError> {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        None | Some(ROLE_ANALYST) => Ok(ROLE_ANALYST.to_owned()),
-        Some(other) => Err(BotError::bad_request(json!({
-            "code": "invalid_role",
-            "role": other,
-            "allowed": [ROLE_ANALYST],
-        }))),
-    }
-}
-
-fn normalize_runtime(raw: Option<&str>) -> String {
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_RUNTIME)
-        .to_owned()
-}
-
-fn normalize_model(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-/// 列表类字段：去空白、丢空串、去重（保持顺序），并限制条数。
-fn normalize_list(field: &'static str, raw: &[String]) -> Result<Vec<String>, BotError> {
-    let mut cleaned: Vec<String> = Vec::with_capacity(raw.len());
-    for item in raw {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        if !cleaned.iter().any(|existing| existing == item) {
-            cleaned.push(item.to_owned());
+impl From<CreateBotBody> for BotDraft {
+    fn from(body: CreateBotBody) -> Self {
+        Self {
+            name: body.name,
+            role: body.role,
+            runtime: body.runtime,
+            model: body.model,
+            workspace_id: body.workspace_id,
+            persona: body.persona,
+            avatar: body.avatar,
+            provider: body.provider,
+            skills: body.skills,
+            tools_allow: body.tools_allow,
+            tools_deny: body.tools_deny,
+            approval: body.approval,
+            memory_scopes: body.memory_scopes,
+            status: body.status,
         }
     }
-    if cleaned.len() > MAX_LIST_ITEMS {
-        return Err(BotError::bad_request(json!({
-            "code": "too_many_items",
-            "field": field,
-            "limit": MAX_LIST_ITEMS,
-        })));
-    }
-    Ok(cleaned)
-}
-
-fn normalize_approval(raw: &str) -> Result<roostbot_store::ApprovalMode, BotError> {
-    let raw = raw.trim();
-    roostbot_store::ApprovalMode::parse(raw).ok_or_else(|| {
-        BotError::bad_request(json!({
-            "code": "invalid_approval",
-            "approval": raw,
-            "allowed": ["ask", "edits", "auto", "full"],
-        }))
-    })
-}
-
-fn normalize_status(raw: &str) -> Result<roostbot_store::BotStatus, BotError> {
-    let raw = raw.trim();
-    roostbot_store::BotStatus::parse(raw).ok_or_else(|| {
-        BotError::bad_request(json!({
-            "code": "invalid_status",
-            "status": raw,
-            "allowed": ["active", "paused"],
-        }))
-    })
-}
-
-/// 头像必须是 JSON 对象（`{}` 是默认值）。
-fn normalize_avatar(raw: &Value) -> Result<Value, BotError> {
-    if raw.is_object() {
-        Ok(raw.clone())
-    } else {
-        Err(BotError::bad_request(json!({
-            "code": "invalid_avatar",
-            "hint": "avatar 必须是 JSON 对象",
-        })))
-    }
-}
-
-/// `primary_thread_id` 的可选 UUID。
-fn normalize_thread_ref(raw: Option<&str>) -> Result<Option<Uuid>, BotError> {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        None => Ok(None),
-        Some(raw) => Uuid::parse_str(raw).map(Some).map_err(|_| {
-            BotError::bad_request(json!({
-                "code": "invalid_uuid",
-                "field": "primary_thread_id",
-                "value": raw,
-            }))
-        }),
-    }
-}
-
-fn default_memory_scopes() -> Vec<String> {
-    roostbot_store::DEFAULT_MEMORY_SCOPES
-        .iter()
-        .map(|scope| (*scope).to_owned())
-        .collect()
 }
 
 // ------------------------------------------------------------------ 助手
@@ -434,40 +333,6 @@ async fn owned_bot(state: &AppState, principal: &Principal, raw_id: &str) -> Res
     Ok(bot)
 }
 
-/// 建 bot 时的工作区归属。
-///
-/// 显式指定 → 必须是**自己的**工作区（别人的 → 400 `workspace_not_found`，
-/// 不泄露它是否存在）；省略 → 自己的 Home（`ensure_home` 幂等）。
-async fn bot_workspace(
-    state: &AppState,
-    principal: &Principal,
-    raw: Option<&str>,
-) -> Result<Workspace, BotError> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(state
-            .stores
-            .workspace
-            .ensure_home(crate::conversation::home_workspace(
-                state,
-                &principal.user_id,
-            ))
-            .await?);
-    };
-    let workspace_id = parse_uuid(raw, "workspace_id")?;
-    state
-        .stores
-        .workspace
-        .get(WorkspaceId::from_uuid(workspace_id))
-        .await?
-        .filter(|workspace| workspace.owner_id == principal.user_id)
-        .ok_or_else(|| {
-            BotError::bad_request(json!({
-                "code": "workspace_not_found",
-                "workspace_id": workspace_id,
-            }))
-        })
-}
-
 // ------------------------------------------------------------------ 端点
 
 /// `GET /api/v1/bots` —— 当前用户的活 bot，新的在前。
@@ -481,11 +346,6 @@ pub async fn list_bots(
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_LIMIT)
         .min(MAX_LIMIT);
-    let bots = state
-        .stores
-        .bots
-        .list_bots(&principal.user_id, limit)
-        .await?;
     // 工作区过滤（批次 6b）：bot 现在真的有归属，过滤在服务端做。
     let workspace = query
         .workspace_id
@@ -494,10 +354,8 @@ pub async fn list_bots(
         .filter(|value| !value.is_empty())
         .map(|raw| parse_uuid(raw, "workspace_id"))
         .transpose()?;
-    let bots: Vec<Bot> = bots
-        .into_iter()
-        .filter(|bot| workspace.is_none_or(|workspace| bot.workspace_id == Some(workspace)))
-        .collect();
+    let bots =
+        bots_service::list_in_workspace(&state, &principal.user_id, workspace, limit).await?;
     let views: Vec<BotView> = bots.iter().map(BotView::of).collect();
     Ok(Json(json!({
         "bots": views,
@@ -506,81 +364,15 @@ pub async fn list_bots(
 }
 
 /// `POST /api/v1/bots` —— 201 + `Location`。
+///
+/// 实现全在 [`crate::bots_service::create`]：agent 的 `create_bot` 工具走同一份
+/// 校验与默认值（薄包装），这里只负责线上面与响应头。
 pub async fn create_bot(
     State(state): State<AppState>,
     principal: Principal,
     Json(body): Json<CreateBotBody>,
 ) -> Result<Response, BotError> {
-    let name = normalize_name(&body.name)?;
-    let role = normalize_role(body.role.as_deref())?;
-    let runtime = normalize_runtime(body.runtime.as_deref());
-
-    let existing = state
-        .stores
-        .bots
-        .list_bots(&principal.user_id, MAX_BOTS_PER_USER)
-        .await?;
-    if existing.len() >= MAX_BOTS_PER_USER {
-        return Err(BotError::Conflict(json!({
-            "code": "bot_limit_reached",
-            "limit": MAX_BOTS_PER_USER,
-        })));
-    }
-
-    // 归属的工作区（批次 6b：bot 是身份层，Home 的 bot 也有归属）。
-    // 省略 = 用户的 Home：手建的 bot 不指定工作区时，落在"用户自己的地方"。
-    let workspace = bot_workspace(&state, &principal, body.workspace_id.as_deref()).await?;
-    let approval = match body.approval.as_deref() {
-        Some(raw) => normalize_approval(raw)?,
-        None => roostbot_store::ApprovalMode::default(),
-    };
-    let status = match body.status.as_deref() {
-        Some(raw) => normalize_status(raw)?,
-        None => roostbot_store::BotStatus::default(),
-    };
-    let avatar = match &body.avatar {
-        Some(avatar) => normalize_avatar(avatar)?,
-        None => json!({}),
-    };
-
-    let bot = state
-        .stores
-        .bots
-        .create_bot(NewBot {
-            id: Uuid::now_v7(),
-            user_id: principal.user_id.clone(),
-            workspace_id: Some(workspace.id.as_uuid()),
-            name,
-            role,
-            runtime,
-            persona: body
-                .persona
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_owned(),
-            avatar,
-            provider: normalize_model(body.provider.as_deref()),
-            model: normalize_model(body.model.as_deref()),
-            skills: normalize_list("skills", body.skills.as_deref().unwrap_or_default())?,
-            tools_allow: normalize_list(
-                "tools_allow",
-                body.tools_allow.as_deref().unwrap_or_default(),
-            )?,
-            tools_deny: normalize_list(
-                "tools_deny",
-                body.tools_deny.as_deref().unwrap_or_default(),
-            )?,
-            approval,
-            memory_scopes: match body.memory_scopes.as_deref() {
-                Some(scopes) => normalize_list("memory_scopes", scopes)?,
-                None => default_memory_scopes(),
-            },
-            status,
-            primary_thread_id: None,
-            created_by: principal.user_id.clone(),
-        })
-        .await?;
+    let bot = bots_service::create(&state, &principal.user_id, BotDraft::from(body)).await?;
 
     let location = format!("/api/v1/bots/{}", bot.id);
     let mut response = (StatusCode::CREATED, Json(BotView::of(&bot))).into_response();

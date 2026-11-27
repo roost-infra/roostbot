@@ -605,6 +605,17 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Arc::new(crate::subagent_spawner::FakeSubAgentSpawner)
         };
         let subagents = Arc::new(roostbot_agent::SubAgentHub::new(spawner));
+        // bot / 交棒工具（`list_bots` / `create_bot` / `delegate_to_analyst` / `report_to`）。
+        let registry = crate::bot_tools::attach(
+            registry,
+            &state,
+            thread_id,
+            turn_id,
+            workspace_id,
+            bot.as_ref(),
+            &subagents,
+        )
+        .await;
         let registry = roostbot_tools::with_subagent_tools(registry, subagents);
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);

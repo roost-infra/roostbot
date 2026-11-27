@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -32,6 +32,13 @@ pub struct SubAgentSpec {
     /// Codex 的语义：`fork_context: true` 时子代理继承父会话的 rollout；
     /// 否则只拿到 `task` 这一条消息，上下文干净、成本低。
     pub fork_context: bool,
+    /// 以哪个**持久身份**跑（`None` = 继承父线程的 `bot_id`）。
+    ///
+    /// 交棒（`delegate_to_analyst`）要的是「以目标分析师的身份起一条子线程」，
+    /// 而不是「用父线程的身份」：模型、工具面、审批档、记忆范围都挂在身份上
+    /// （见 `bot_resolver`），所以身份必须随 spec 一起传进去，由 spawner 落到
+    /// `threads.bot_id` 上。
+    pub bot_id: Option<BotId>,
 }
 
 impl SubAgentSpec {
@@ -41,6 +48,7 @@ impl SubAgentSpec {
             task: task.into(),
             role: None,
             fork_context: false,
+            bot_id: None,
         }
     }
 
@@ -53,6 +61,13 @@ impl SubAgentSpec {
     #[must_use]
     pub const fn with_fork_context(mut self, fork: bool) -> Self {
         self.fork_context = fork;
+        self
+    }
+
+    /// 指定子代理的身份（省略 = 继承父线程）。
+    #[must_use]
+    pub const fn with_bot_id(mut self, bot_id: BotId) -> Self {
+        self.bot_id = Some(bot_id);
         self
     }
 }
