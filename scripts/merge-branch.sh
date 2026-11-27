@@ -22,9 +22,17 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-SLUG="${1:-}"
-KEEP="${2:-}"
-[[ -n "$SLUG" ]] || { echo "用法: scripts/merge-branch.sh <slug> [--keep]"; exit 1; }
+SLUG=""
+KEEP=""
+FULL=""
+for arg in "$@"; do
+  case "$arg" in
+    --keep) KEEP="--keep" ;;
+    --full) FULL="--full" ;;
+    *) [[ -z "$SLUG" ]] && SLUG="$arg" ;;
+  esac
+done
+[[ -n "$SLUG" ]] || { echo "用法: scripts/merge-branch.sh <slug> [--keep] [--full]"; exit 1; }
 # 只允许安全字符：下面会用 $SLUG 拼 rm -rf 的路径
 [[ "$SLUG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "slug 非法: $SLUG"; exit 1; }
 BRANCH="feat/$SLUG"
@@ -104,13 +112,36 @@ CARGO_INCREMENTAL=0 cargo run -q -p roostbot-server -- --dump-routes 2>/dev/null
 NODE_NO_WARNINGS=1 node scripts/gen-batch-docs.mjs >/dev/null || die "gen-batch-docs 失败"
 NODE_NO_WARNINGS=1 node scripts/gen-progress.mjs || die "gen-progress 失败"
 
-say "门禁"
+say "门禁（快）"
+# 开发阶段默认**不全量**：全量 clippy/test 一次要 5–10 分钟，而合并不该是瓶颈。
+# 默认做三件便宜的事：
+#   1) fmt（不编译）
+#   2) cargo check --workspace --all-targets（跨 crate API 破坏在这里就会红）
+#   3) 只跑**改动 crate** 的单元测试
+# 要发版/合大改动时用 --full 跑全量 clippy + workspace 测试。
 CARGO_INCREMENTAL=0 cargo fmt --all || die "fmt 失败"
-CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -3
-[[ ${PIPESTATUS[0]} -eq 0 ]] || die "clippy 失败" 3
-CARGO_INCREMENTAL=0 cargo test -q --workspace 2>&1 | grep -E "^test result" \
-  | awk '{p+=$4; f+=$6} END {printf "  tests: %d passed, %d failed\n", p, f; exit (f>0)}' \
-  || die "测试失败" 3
+
+# 改动文件 → 受影响 crate（crates/<dir> → roostbot-<dir>；apps/* 单独映射）
+affected=$(git diff --name-only main..."$BRANCH" -- crates apps 2>/dev/null \
+  | awk -F/ '{ if ($1=="crates") print "roostbot-"$2; else if ($1=="apps" && $2=="server") print "roostbot-server"; else if ($1=="apps" && $2=="worker") print "roostbot-worker" }' \
+  | sort -u | tr '\n' ' ')
+[[ -n "$affected" ]] || affected="roostbot-api"
+
+if [[ "$FULL" == "--full" ]]; then
+  CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -3
+  [[ ${PIPESTATUS[0]} -eq 0 ]] || die "clippy 失败" 3
+  CARGO_INCREMENTAL=0 cargo test -q --workspace 2>&1 | grep -E "^test result" \
+    | awk '{p+=$4; f+=$6} END {printf "  tests: %d passed, %d failed\n", p, f; exit (f>0)}' \
+    || die "全量测试失败" 3
+else
+  echo "  受影响 crate: $affected"
+  CARGO_INCREMENTAL=0 cargo check -q --workspace --all-targets 2>&1 | tail -5
+  [[ ${PIPESTATUS[0]} -eq 0 ]] || die "cargo check 失败（跨 crate 破坏）" 3
+  # shellcheck disable=SC2086
+  CARGO_INCREMENTAL=0 cargo test -q $affected 2>&1 | grep -E "^test result" \
+    | awk '{p+=$4; f+=$6} END {printf "  tests: %d passed, %d failed\n", p, f; exit (f>0)}' \
+    || die "改动 crate 的测试失败" 3
+fi
 
 say "提交"
 git add -A

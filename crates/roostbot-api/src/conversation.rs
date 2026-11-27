@@ -255,24 +255,28 @@ pub(crate) async fn persist_turn_start(
     thread_id: ThreadId,
     run_id: RunId,
     turn: Turn,
-    user_item: Item,
+    user_item: Option<Item>,
 ) -> Result<(), ApiError> {
     state
         .stores
         .thread
         .append(thread_id, ThreadEvent::TurnStarted(turn))
         .await?;
-    state
-        .stores
-        .thread
-        .append(
-            thread_id,
-            ThreadEvent::ItemUpserted {
-                run_id,
-                item: user_item,
-            },
-        )
-        .await?;
+    // 续跑回合没有 user item（`None`）：历史里已经有那条用户消息，
+    // 续跑要的是"接着工具结果往下说"。
+    if let Some(user_item) = user_item {
+        state
+            .stores
+            .thread
+            .append(
+                thread_id,
+                ThreadEvent::ItemUpserted {
+                    run_id,
+                    item: user_item,
+                },
+            )
+            .await?;
+    }
     Ok(())
 }
 
@@ -289,7 +293,10 @@ pub(crate) struct RunStart {
     pub turn_id: TurnId,
     /// 已投影好的历史（不含本轮的 user 消息，`prompt` 会追加上去）。
     pub history: Vec<Message>,
-    pub prompt: String,
+    /// 用户这一轮说的话；`None` = **续跑回合**（不追加 user 消息）。
+    pub prompt: Option<String>,
+    /// 续跑开头要补结果的工具调用（审批作答后）；空 = 普通回合。
+    pub resume: Vec<roostbot_agent::engine::ResumeCall>,
     pub model: Arc<dyn Model>,
     /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
     ///
@@ -378,6 +385,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         turn_id,
         history,
         prompt,
+        resume,
         model,
         context_window,
         bot,
@@ -638,6 +646,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             ModelCompactor::new(Arc::clone(&model)),
         );
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, 4);
+        // 续跑：审批已结算的调用在模型循环**之前**补结果（否则模型看不到这次调用）。
+        engine = engine.with_resume_calls(resume);
         engine = engine.with_compression(Arc::new(compaction));
         // 取消接线：这是「点了停止没反应」的根因——之前这里没有把 flag 交给引擎。
         engine = engine.with_cancellation(cancellation);
@@ -650,8 +660,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             state.stores.inbox.clone(),
         )));
 
+        // 普通回合把用户这句话追加成最后一条消息；**续跑回合不追加**
+        // （`prompt == None`）：历史里已经有 `assistant(tool_calls)`，引擎会在
+        // 模型循环前补上这次的 `tool` 结果（见 `Engine::with_resume_calls`）。
         let mut messages = history;
-        messages.push(Message::user(prompt));
+        if let Some(prompt) = prompt {
+            messages.push(Message::user(prompt));
+        }
 
         let (result, next_turn) = {
             let mut ctx = TurnCtx::new(scope, messages, &sink).with_memory_scopes(memory_scopes);
@@ -1001,7 +1016,7 @@ mod tests {
                 text: prompt.to_owned(),
             },
         };
-        persist_turn_start(state, thread_id, run_id, turn, user_item)
+        persist_turn_start(state, thread_id, run_id, turn, Some(user_item))
             .await
             .expect("落 turn 与 user item");
         spawn_run(
@@ -1012,7 +1027,8 @@ mod tests {
                 run_id,
                 turn_id,
                 history,
-                prompt: prompt.to_owned(),
+                prompt: Some(prompt.to_owned()),
+                resume: Vec::new(),
                 model,
                 context_window: 128_000,
                 bot: None,

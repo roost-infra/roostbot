@@ -1,14 +1,22 @@
-//! 真实审批 broker：**数据库是真相**，短轮询等作答（契约 `approvals.md` §5/§6）。
+//! 真实审批 broker：**数据库是真相**（契约 `approvals.md` §5/§6）。
 //!
-//! 为什么不是内存 channel：引擎在 A 实例上阻塞等审批，用户可能把答案 POST 到 B 实例。
-//! 答案先落库，A 每秒读一次数据库就能看到——多副本时行为仍然正确，只是最多慢 1 秒。
+//! ## 两条路径
 //!
-//! 生命周期：
-//! 1. 线程级规则命中（`approval_rules`）→ 直接 `Approve`，不建 pending；
-//! 2. 否则 `create_pending`（`expires_at = now + timeout`）；
-//! 3. 轮询到 `approved` / `denied` / `expired` 或自身 deadline；
-//! 4. 自身 deadline 到达 → `Deny { reason: "timeout" }`。**过期由 worker 落库**，
-//!    这里只负责把等待收口，不抢数据库的权威。
+//! 产品路径是 [`DbApprovalBroker::open`]：**只落 pending 行、立刻返回**。
+//! `ApprovalGate` 随后返回 `Flow::Interrupt`，回合以 `Interrupted` 终态结束，
+//! 不占 run 槽位 / 准入 / SSE 订阅。作答与**续跑**在
+//! `POST /approvals/{id}/answer` 里完成（见 `routes::approvals`）。
+//!
+//! 保留 [`DbApprovalBroker::request`] 作为"同步问一句"的宿主入口（命令行 / 脚本 /
+//! 测试）：落行 + 短轮询等答案。产品路径已经不再调用它——回合挂在这里等 300 秒
+//! 会把槽位占死（实测停止要等 301.6s 才生效）。
+//!
+//! 多副本：答案可以先落到 B 实例，A 实例轮询数据库就能看到（`request` 路径）；
+//! `open` 路径干脆不等待，终态在数据库与 items 里，谁都能读。
+//!
+//! 生命周期（`open`）：线程级规则命中 → 不建；否则 `create_pending`
+//! （`expires_at = now + timeout`）。过期由 worker 的 sweep 落库（`decision = "timeout"`），
+//! **不再有"等待超时"的引擎路径**。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,6 +136,31 @@ impl DbApprovalBroker {
         self
     }
 
+    /// 落一条 pending（`expires_at = now + timeout`）。同 id 重放时数据库回原行
+    /// （`create_pending` 幂等），所以 `open` 重复调用不会产生第二条。
+    async fn create(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<roostbot_store::Approval, ApprovalError> {
+        let id = request.id.as_uuid();
+        let timeout_secs = i64::try_from(self.timeout.as_secs()).unwrap_or(i64::MAX);
+        self.approvals
+            .create_pending(NewApproval {
+                id,
+                thread_id: self.thread_id,
+                run_id: self.run_id,
+                turn_id: self.turn_id,
+                // 不变量：审批 id 就是 approval_request item 的 id（见 roostbot-wire）。
+                item_id: ItemId::from_uuid(id),
+                tool: request.action.clone(),
+                arguments: request.payload.clone(),
+                risk: None,
+                expires_at: Utc::now() + TimeDelta::seconds(timeout_secs),
+            })
+            .await
+            .map_err(|err| unavailable(&err))
+    }
+
     /// 把已决的存储行翻成引擎看得懂的决定。
     async fn resolve(
         &self,
@@ -178,23 +211,7 @@ impl ApprovalBroker for DbApprovalBroker {
         }
 
         let id = request.id.as_uuid();
-        let timeout_secs = i64::try_from(self.timeout.as_secs()).unwrap_or(i64::MAX);
-        let record = self
-            .approvals
-            .create_pending(NewApproval {
-                id,
-                thread_id: self.thread_id,
-                run_id: self.run_id,
-                turn_id: self.turn_id,
-                // 不变量：审批 id 就是 approval_request item 的 id（见 roostbot-wire）。
-                item_id: ItemId::from_uuid(id),
-                tool: request.action.clone(),
-                arguments: request.payload.clone(),
-                risk: None,
-                expires_at: Utc::now() + TimeDelta::seconds(timeout_secs),
-            })
-            .await
-            .map_err(|err| unavailable(&err))?;
+        let record = self.create(&request).await?;
 
         // 2) 创建时可能带回一条已决记录（同 id 幂等重放）。
         if record.status != ApprovalStatus::Pending {
@@ -245,6 +262,15 @@ impl ApprovalBroker for DbApprovalBroker {
             }
             tokio::time::sleep(self.poll_interval.min(deadline - now)).await;
         }
+    }
+
+    /// 终态中断路径：落 pending 行后**立刻**返回（不轮询、不等待）。
+    async fn open(&self, request: &ApprovalRequest) -> Result<(), ApprovalError> {
+        // 规则命中时连行都不建（调用方在 `is_preapproved` 处已经短路，这里兜底）。
+        if self.is_preapproved(&request.action).await {
+            return Ok(());
+        }
+        self.create(request).await.map(|_| ())
     }
 
     async fn is_preapproved(&self, action: &str) -> bool {
@@ -308,6 +334,41 @@ mod tests {
     ) -> DbApprovalBroker {
         DbApprovalBroker::new(store, ThreadId::now(), RunId::now(), TurnId::now(), timeout)
             .with_poll_interval(poll)
+    }
+
+    /// 终态中断路径：`open` 只落 pending 行、**立刻**返回。
+    ///
+    /// 旧路径 `request` 会在同一个 timeout（这里 300s）上等到有人作答；
+    /// 回合因此挂 300 秒，用户点停止也要等满。这条断言是那个 bug 的回归守卫。
+    #[tokio::test]
+    async fn open_returns_immediately_and_leaves_the_row_pending() {
+        let store = Arc::new(MemoryApprovalStore::new());
+        let broker = broker(
+            store.clone(),
+            Duration::from_secs(300),
+            Duration::from_secs(1),
+        );
+        let request = request();
+        let id = request.id.as_uuid();
+
+        let started = std::time::Instant::now();
+        broker.open(&request).await.expect("落行成功");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "open 不能等待：实测 {elapsed:?}"
+        );
+
+        let stored = store.get(id).await.unwrap().expect("pending 行已建");
+        assert_eq!(stored.status, ApprovalStatus::Pending);
+        assert_eq!(stored.tool, "write_file");
+        // 规则命中时连行都不建（这里没有规则，所以有一行）。
+        assert!(
+            !store
+                .has_rule(broker.thread_id, "write_file")
+                .await
+                .unwrap()
+        );
     }
 
     /// 没人作答 → 自身 deadline 到达后返回 deny/timeout；

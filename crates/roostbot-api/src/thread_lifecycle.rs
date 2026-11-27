@@ -29,12 +29,11 @@ pub async fn sweep_wakeups(state: &AppState, limit: usize) -> Result<usize, Stri
     for wakeup in due {
         match start_turn(
             state,
-            StartTurn {
-                thread_id: wakeup.thread_id,
-                user_id: wakeup.user_id.clone(),
-                prompt: wakeup.prompt.clone(),
-                model: None,
-            },
+            StartTurn::user(
+                wakeup.thread_id,
+                wakeup.user_id.clone(),
+                wakeup.prompt.clone(),
+            ),
         )
         .await
         {

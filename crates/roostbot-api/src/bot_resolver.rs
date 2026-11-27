@@ -412,7 +412,7 @@ mod tests {
     };
     use roostbot_agent::engine::{Engine, EngineOutcome};
     use roostbot_agent::event::{AgentEvent, AgentScope};
-    use roostbot_agent::message::Message;
+    use roostbot_agent::message::{Message, ToolCall};
     use roostbot_agent::middleware::TurnCtx;
     use roostbot_agent::model::{ModelResponse, ScriptedModel, Usage};
     use roostbot_agent::sink::MemorySink;
@@ -1054,8 +1054,12 @@ mod tests {
             &self,
             _request: ApprovalRequest,
         ) -> Result<ApprovalDecision, ApprovalError> {
+            panic!("终态中断路径不阻塞等作答：产品路径只调 `open`");
+        }
+
+        async fn open(&self, _request: &ApprovalRequest) -> Result<(), ApprovalError> {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            Ok(ApprovalDecision::Approve)
+            Ok(())
         }
 
         async fn is_preapproved(&self, _action: &str) -> bool {
@@ -1084,8 +1088,11 @@ mod tests {
         }
     }
 
-    /// 跑一个回合：模型先调一次 `write_file`，再收尾成文本。
-    async fn run_one_turn(bot: &Bot, tool: Arc<dyn Tool>) -> (MemorySink, Arc<AtomicUsize>) {
+    /// 跑**被中断**的一回合：模型调一次 `write_file` → 审批落行 → 终态中断。
+    ///
+    /// 工具执行在**续跑**回合里（`POST /approvals/{id}/answer` 那条路），
+    /// 这里手动起一个续跑回合把两段拼起来验证。
+    async fn run_until_interrupt(bot: &Bot, tool: Arc<dyn Tool>) -> (MemorySink, Arc<AtomicUsize>) {
         let asked = Arc::new(AtomicUsize::new(0));
         let broker = Arc::new(RecordingBroker {
             asked: asked.clone(),
@@ -1128,10 +1135,46 @@ mod tests {
         );
         let outcome = engine.run(&mut ctx).await.expect("回合应跑完");
         assert!(
-            matches!(outcome, EngineOutcome::Completed { .. }),
-            "放行后应完成，得到 {outcome:?}"
+            matches!(outcome, EngineOutcome::Interrupted { .. }),
+            "需要审批应以中断收尾（可续跑），得到 {outcome:?}"
         );
         (sink, asked)
+    }
+
+    /// 续跑回合：执行审批已放行的那次调用（与 `/answer` 起的东西同形）。
+    async fn run_resume(bot: &Bot, tool: Arc<dyn Tool>, call: ToolCall) {
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(approval_gate(
+            Arc::new(RecordingBroker {
+                asked: Arc::new(AtomicUsize::new(0)),
+            }),
+            Some(bot),
+            Duration::from_secs(1),
+        )));
+        let registry = ToolRegistry::new();
+        registry.register(tool);
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![ModelResponse {
+                text: Some("改好了".to_owned()),
+                usage: Usage::default(),
+                ..ModelResponse::default()
+            }])),
+            Arc::new(registry),
+            chain,
+            4,
+        )
+        .with_resume_calls(vec![roostbot_agent::engine::ResumeCall::approve(call)]);
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![Message::user("写一下 a.txt")],
+            &sink,
+        );
+        let outcome = engine.run(&mut ctx).await.expect("续跑回合应跑完");
+        assert!(
+            matches!(outcome, EngineOutcome::Completed { .. }),
+            "续跑应完成，得到 {outcome:?}"
+        );
     }
 
     /// `approval = "ask"`：写文件前产生审批请求；放行后工具真的执行。
@@ -1141,9 +1184,29 @@ mod tests {
             .into_bot("2026-11-27T00:00:00.000Z".to_owned());
         bot.approval = ApprovalMode::Ask;
         let used = Arc::new(AtomicBool::new(false));
-        let (sink, asked) = run_one_turn(&bot, Arc::new(WriteTool { used: used.clone() })).await;
+        let tool = Arc::new(WriteTool { used: used.clone() });
+        let (sink, asked) = run_until_interrupt(&bot, tool.clone()).await;
 
-        assert_eq!(asked.load(Ordering::SeqCst), 1, "写文件前必须问一次");
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "写文件前必须问一次（落 pending 行）"
+        );
+        assert!(
+            !used.load(Ordering::SeqCst),
+            "中断发生在执行之前：这一回合绝不能动文件"
+        );
+        // 作答 → 续跑回合执行那次调用。
+        run_resume(
+            &bot,
+            tool,
+            ToolCall {
+                id: "c1".to_owned(),
+                name: "write_file".to_owned(),
+                args: json!({"path": "a.txt"}),
+            },
+        )
+        .await;
         assert!(used.load(Ordering::SeqCst), "放行后工具应执行");
         assert!(
             sink.events()

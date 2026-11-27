@@ -3,13 +3,17 @@
 //! `AppState::new(..., None)` 落到 `MemoryThreadStore` + `MemoryApprovalStore`，
 //! 线程归属靠 `ThreadStore::create(thread, user_id)` 预置，所以 403 可测。
 
+use std::sync::Arc;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
 use chrono::{TimeDelta, Utc};
 use http_body_util::BodyExt;
+use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
 use roostbot_api::AppState;
+use roostbot_api::catalog::{FixedModelFactory, ModelCatalog};
 use roostbot_core::{Env, ItemId, RunId, Settings, ThreadId, TurnId};
 use roostbot_protocol::Thread;
 use roostbot_protocol::item::ThreadSettings;
@@ -17,6 +21,34 @@ use roostbot_store::NewApproval;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+const CATALOG: &str = r#"
+{
+  "default": "echo",
+  "providers": {
+    "local": {"base_url": "", "api_key_env": "UNUSED"}
+  },
+  "models": [
+    {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+     "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
+  ]
+}
+"#;
+
+/// 作答会起一个**续跑回合**：这里只需要一个永远有话说、且不出网的模型。
+#[derive(Debug)]
+struct AlwaysText;
+
+#[async_trait::async_trait]
+impl Model for AlwaysText {
+    async fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+        Ok(ModelResponse {
+            text: Some("收到".to_owned()),
+            usage: Usage::default(),
+            ..ModelResponse::default()
+        })
+    }
+}
 
 const OWNER_TOKEN: &str = "owner-token";
 const OTHER_TOKEN: &str = "intruder-token";
@@ -28,7 +60,8 @@ fn test_settings() -> Settings {
         log_filter: "info".to_owned(),
         database_url: None,
         db_max_connections: 1,
-        data_dir: std::env::temp_dir().join("roostbot-approval-tests"),
+        // 每个夹具一个独立 data_dir：作答会起续跑回合，工作区目录不能串。
+        data_dir: std::env::temp_dir().join(format!("roostbot-approval-tests-{}", Uuid::now_v7())),
         jwks_url: None,
         jwt_audience: "authenticated".to_owned(),
         service_token: None,
@@ -51,7 +84,14 @@ struct Harness {
 impl Harness {
     /// 建一个属于 `OWNER_TOKEN` 的线程。
     async fn new() -> Self {
-        let state = AppState::new(test_settings(), None);
+        // 作答现在会**续跑**（起一个没有 user 消息的新回合），所以夹具必须能
+        // 解析出模型：注入固定工厂，默认模型 key 仍然走目录里的 `echo`。
+        let state = AppState::builder(test_settings(), None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(Arc::new(FixedModelFactory::new(Arc::new(AlwaysText))))
+            .build();
         let thread_id = ThreadId::now();
         state
             .stores
@@ -179,13 +219,27 @@ async fn answer_approve() {
     let id = harness.seed("write_file", 60).await;
 
     let response = harness.answer(id, OWNER_TOKEN, "approve").await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "作答 = 结算 + 续跑：202 + Content-Location（与发消息一致）"
+    );
+    let location = response
+        .headers()
+        .get(header::CONTENT_LOCATION)
+        .expect("必须回 Content-Location")
+        .to_str()
+        .expect("头是 ASCII")
+        .to_owned();
     let json = body_json(response).await;
     assert_eq!(json["status"], "approved");
     assert_eq!(json["decision"], "approve");
     assert_eq!(json["decided_by"], user_id(OWNER_TOKEN));
     assert_eq!(json["tool"], "write_file");
     assert!(json["decided_at"].is_string(), "必须回 decided_at");
+    let run_id = json["run_id"].as_str().expect("回续跑的 run_id");
+    assert_eq!(location, format!("/api/v1/runs/{run_id}"));
+    assert!(json["turn_id"].is_string(), "回续跑的 turn_id");
 
     // GET 单个读到的是同一份事实。
     let response = harness.get(id, OWNER_TOKEN).await;
@@ -201,7 +255,7 @@ async fn answer_deny() {
     let id = harness.seed("run_command", 60).await;
 
     let response = harness.answer(id, OWNER_TOKEN, "deny").await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
     let json = body_json(response).await;
     assert_eq!(json["status"], "denied");
     assert_eq!(json["decision"], "deny");
@@ -214,7 +268,7 @@ async fn answer_always_writes_rule() {
     let id = harness.seed("write_file", 60).await;
 
     let response = harness.answer(id, OWNER_TOKEN, "approve_always").await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
     let json = body_json(response).await;
     assert_eq!(json["status"], "approved");
     assert_eq!(json["decision"], "approve_always");
@@ -247,7 +301,7 @@ async fn double_answer_is_409() {
     let id = harness.seed("write_file", 60).await;
 
     let first = harness.answer(id, OWNER_TOKEN, "approve").await;
-    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
 
     let second = harness.answer(id, OWNER_TOKEN, "deny").await;
     assert_eq!(
@@ -347,7 +401,7 @@ async fn list_only_pending() {
             .answer(decided, OWNER_TOKEN, "approve")
             .await
             .status(),
-        StatusCode::OK
+        StatusCode::ACCEPTED
     );
 
     let response = harness.list(OWNER_TOKEN).await;

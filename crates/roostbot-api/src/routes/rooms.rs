@@ -855,7 +855,7 @@ pub async fn post_message(
         },
     };
     let user_item_id = user_item.id;
-    if let Err(err) = persist_turn_start(&state, thread_id, run_id, turn, user_item).await {
+    if let Err(err) = persist_turn_start(&state, thread_id, run_id, turn, Some(user_item)).await {
         release_run(&state, thread_id, run_id, turn_id).await;
         return Err(err.into());
     }
@@ -894,7 +894,8 @@ pub async fn post_message(
                 run_id,
                 turn_id,
                 history,
-                prompt: content.to_owned(),
+                prompt: Some(content.to_owned()),
+                resume: Vec::new(),
                 model,
                 context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围

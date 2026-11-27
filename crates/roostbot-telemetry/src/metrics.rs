@@ -62,6 +62,12 @@ pub enum RunSource {
     Dm,
     /// 自动化触发（worker 的 `automation_fire`）。
     Automation,
+    /// 审批续跑（`POST /v1/approvals/{id}/answer` 起的新回合）。
+    ///
+    /// 它不是用户发的新消息：`prompt = None`，历史里只有
+    /// `assistant(tool_calls)` + `tool(tool_result)`。单独记一个 label 是为了让
+    /// "用户发消息" 与 "审批把人叫回来" 在 `runs_started_total` 里可区分。
+    Approval,
 }
 
 impl RunSource {
@@ -73,6 +79,7 @@ impl RunSource {
             Self::Room => "room",
             Self::Dm => "dm",
             Self::Automation => "automation",
+            Self::Approval => "approval",
         }
     }
 }
@@ -648,6 +655,8 @@ pub(crate) mod tests {
     fn run_and_model_metrics_use_low_cardinality_labels() {
         let (telemetry, registry, _provider) = test_telemetry();
         telemetry.run_started(RunSource::Automation);
+        // 审批续跑是**独立**的来源：用户没发消息，是"把人叫回来"。
+        telemetry.run_started(RunSource::Approval);
         telemetry.run_running_inc();
         telemetry.run_finished("failed", 12.5);
         telemetry.model_call("openai", "gpt-5", "ok");
@@ -659,6 +668,10 @@ pub(crate) mod tests {
         assert!(
             text.contains("runs_started_total{source=\"automation\"} 1"),
             "{text}"
+        );
+        assert!(
+            text.contains("runs_started_total{source=\"approval\"} 1"),
+            "审批续跑必须有自己的 source label：{text}"
         );
         assert!(text.contains("runs_running 1"), "{text}");
         assert!(

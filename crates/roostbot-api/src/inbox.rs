@@ -110,12 +110,8 @@ pub(crate) async fn accept(
     // 空闲：与现在完全一样，直接开回合。`mode=queue` 也走这里（空闲时排队没有意义）。
     match crate::turn::start_turn(
         state,
-        StartTurn {
-            thread_id,
-            user_id: principal.user_id.clone(),
-            prompt: prompt.clone(),
-            model: model.clone(),
-        },
+        StartTurn::user(thread_id, principal.user_id.clone(), prompt.clone())
+            .with_model(model.clone()),
     )
     .await
     {
@@ -279,12 +275,7 @@ pub(crate) async fn resume_queued_turn(
     };
     match crate::turn::start_turn(
         state,
-        StartTurn {
-            thread_id,
-            user_id,
-            prompt: item.text.clone(),
-            model: None,
-        },
+        StartTurn::user(thread_id, user_id, item.text.clone()),
     )
     .await
     {
@@ -887,12 +878,7 @@ mod tests {
         let thread = ThreadId::now();
         let started = crate::turn::start_turn(
             &state,
-            StartTurn {
-                thread_id: thread,
-                user_id: "user-a".to_owned(),
-                prompt: "查一下".to_owned(),
-                model: None,
-            },
+            StartTurn::user(thread, "user-a".to_owned(), "查一下".to_owned()),
         )
         .await
         .expect("第一回合被接受");
@@ -973,12 +959,7 @@ mod tests {
 
         let started = crate::turn::start_turn(
             &state,
-            StartTurn {
-                thread_id: thread,
-                user_id: "user-a".to_owned(),
-                prompt: "先查资料".to_owned(),
-                model: None,
-            },
+            StartTurn::user(thread, "user-a".to_owned(), "先查资料".to_owned()),
         )
         .await
         .expect("第一回合被接受");
@@ -1068,12 +1049,7 @@ mod tests {
 
         crate::turn::start_turn(
             &state,
-            StartTurn {
-                thread_id: thread,
-                user_id: "user-a".to_owned(),
-                prompt: "会失败".to_owned(),
-                model: None,
-            },
+            StartTurn::user(thread, "user-a".to_owned(), "会失败".to_owned()),
         )
         .await
         .expect("回合被接受");
@@ -1129,12 +1105,7 @@ mod tests {
 
         let started = crate::turn::start_turn(
             &state,
-            StartTurn {
-                thread_id: thread,
-                user_id: "user-a".to_owned(),
-                prompt: "原来的回合".to_owned(),
-                model: None,
-            },
+            StartTurn::user(thread, "user-a".to_owned(), "原来的回合".to_owned()),
         )
         .await
         .expect("回合被接受");

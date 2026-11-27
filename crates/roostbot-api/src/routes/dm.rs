@@ -743,7 +743,7 @@ pub async fn send_message(
             text: content.to_owned(),
         },
     };
-    if let Err(err) = persist_turn_start(&state, thread_id, run_id, turn, item).await {
+    if let Err(err) = persist_turn_start(&state, thread_id, run_id, turn, Some(item)).await {
         release_run(&state, thread_id, run_id, turn_id).await;
         return Err(err.into());
     }

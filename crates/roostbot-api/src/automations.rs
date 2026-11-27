@@ -139,11 +139,16 @@ impl AutomationExecutor for ThreadTurnExecutor {
     ) -> Result<RunId, ExecutorError> {
         let started = crate::turn::start_turn_with_source(
             state,
-            crate::turn::StartTurn {
-                thread_id,
-                user_id: automation.user_id.clone(),
-                prompt: automation.instruction.clone(),
-                model: automation.llm_model.clone(),
+            // 线程由 A 批的解析逻辑给出（new = 每条新线程 / continue = pin），
+            // 构造器用 approval 批引入的 `StartTurn::user`（prompt 变成 Option）。
+            {
+                let mut start = crate::turn::StartTurn::user(
+                    thread_id,
+                    automation.user_id.clone(),
+                    automation.instruction.clone(),
+                );
+                start.model = automation.llm_model.clone();
+                start
             },
             roostbot_telemetry::RunSource::Automation,
         )

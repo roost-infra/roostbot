@@ -89,7 +89,23 @@ pub enum ApprovalError {
 /// 谁来收审批请求并给出决定。实现可以是"等前端 POST /answer"、"命令行提示"，或自动拒绝。
 #[async_trait::async_trait]
 pub trait ApprovalBroker: Send + Sync + std::fmt::Debug {
+    /// **阻塞**等待一个决定。产品路径已经不再调用它（见 [`Self::open`]）：
+    /// 回合挂在这里等 300 秒会把 run 槽位与准入一起占死。保留它是为了
+    /// 命令行提示、脚本与"同步问一句"这类非 HTTP 宿主。
     async fn request(&self, request: ApprovalRequest) -> Result<ApprovalDecision, ApprovalError>;
+
+    /// 把一条审批**落成待决**并立刻返回（终态中断路径，契约 `approvals.md` §5）。
+    ///
+    /// 语义：调用方（[`crate::builtin::ApprovalGate`]）随后就返回
+    /// `Flow::Interrupt`，让回合**立刻**以 `Interrupted` 收尾；决定由
+    /// `POST /approvals/{id}/answer` 在**另一个回合**里带来（续跑）。
+    ///
+    /// 默认实现是 no-op：没有持久化的宿主（`DenyAllBroker` 等）不落行。
+    /// 落不了行时**不要**返回 `Ok`：前端会看到一张永远答不了的卡片，
+    /// 调用方按 `Err` 收尾（宁可停止回合，也不要留一个悬空审批）。
+    async fn open(&self, _request: &ApprovalRequest) -> Result<(), ApprovalError> {
+        Ok(())
+    }
 
     /// 该动作是否已被**线程级规则**永久放行（`approval_rules`）。
     ///

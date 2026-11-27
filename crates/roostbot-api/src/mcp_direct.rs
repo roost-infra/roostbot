@@ -1751,10 +1751,18 @@ mod tests {
                 args: json!({"text": "x"}),
             };
             let flow = gate.before_tool(&mut ctx, &call, &advertised).await;
-            assert!(
-                matches!(flow, Flow::Continue),
-                "同意后继续（approval={mode:?}）"
-            );
+            // 需要审批时返回**终态中断**（回合结束、等作答后续跑）；不需要时照常继续。
+            if expected {
+                assert!(
+                    matches!(flow, Flow::Interrupt { ref reason, .. } if reason == "tool_approval"),
+                    "应中断待作答（approval={mode:?}），得到 {flow:?}"
+                );
+            } else {
+                assert!(
+                    matches!(flow, Flow::Continue),
+                    "不该拦（approval={mode:?}），得到 {flow:?}"
+                );
+            }
             assert_eq!(
                 broker.asked.load(Ordering::SeqCst),
                 usize::from(expected),
@@ -2098,8 +2106,12 @@ mod tests {
             &self,
             _request: ApprovalRequest,
         ) -> Result<ApprovalDecision, ApprovalError> {
+            panic!("终态中断路径不阻塞等作答：产品路径只调 `open`");
+        }
+
+        async fn open(&self, _request: &ApprovalRequest) -> Result<(), ApprovalError> {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            Ok(ApprovalDecision::Approve)
+            Ok(())
         }
     }
 }
