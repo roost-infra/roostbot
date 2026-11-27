@@ -32,6 +32,19 @@ impl Usage {
         if self.estimated { 0 } else { self.total() }
     }
 
+    /// 前缀缓存命中率：`cache_read_tokens / input_tokens`。
+    ///
+    /// **唯一口径**：`input_tokens` 是 provider 上报的 `prompt_tokens`（含命中部分），
+    /// 所以这个比值天然 ≤ 1；输入为 0（空请求）没有命中率可言，返回 `None`。
+    ///
+    /// 只用于观察与告警（服务端前缀缓存是自动的），**不能用于计费**：计费仍按
+    /// 各字段原值。回合级汇总与单步指标都用这一个实现，避免两处算法漂移。
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)] // 用量是观察值，f64 精度足够
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        (self.input_tokens > 0).then(|| self.cache_read_tokens as f64 / self.input_tokens as f64)
+    }
+
     pub fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
@@ -60,6 +73,28 @@ mod tests {
         };
         assert_eq!(usage.total(), 150);
         assert_eq!(usage.billable(), 0);
+    }
+
+    #[test]
+    fn cache_hit_ratio_is_cache_read_over_input() {
+        let usage = Usage {
+            input_tokens: 200,
+            cache_read_tokens: 150,
+            ..Usage::default()
+        };
+        assert_eq!(usage.cache_hit_ratio(), Some(0.75));
+        assert_eq!(
+            Usage::default().cache_hit_ratio(),
+            None,
+            "没有输入就没有分母"
+        );
+        // 坏数据（cached > input）不 panic：比值 > 1 原样暴露，交给上层判断。
+        let bad = Usage {
+            input_tokens: 10,
+            cache_read_tokens: 20,
+            ..Usage::default()
+        };
+        assert_eq!(bad.cache_hit_ratio(), Some(2.0));
     }
 
     #[test]

@@ -334,18 +334,42 @@ pub async fn get_run(
     let db = state.db()?;
     let run = roostbot_db::RunRepo::get(db, run_id).await?;
     match run {
-        Some(run) => Ok(Json(json!({
-            "run_id": run.id,
-            "thread_id": run.thread_id,
-            "status": run.status,
-            "error": run.error,
-            // 回合用量（含 cache_read_tokens / cache_write_tokens）。旧库没有这一列时
-            // 是 null；有就是 `Usage` 的完整形状，与 `turn_completed.usage` 同源。
-            "usage": run.usage,
-        }))
-        .into_response()),
+        Some(run) => {
+            // 命中率是派生值：从 `runs.usage` 的 JSON 里读分子分母，与
+            // `turn_completed.cache_hit_ratio` 同一口径（`Usage::cache_hit_ratio`）。
+            let cache_hit_ratio = run.usage.as_ref().and_then(cache_hit_ratio_from_json);
+            Ok(Json(json!({
+                "run_id": run.id,
+                "thread_id": run.thread_id,
+                "status": run.status,
+                "error": run.error,
+                // 回合用量（含 cache_read_tokens / cache_write_tokens）。旧库没有这一列时
+                // 是 null；有就是 `Usage` 的完整形状，与 `turn_completed.usage` 同源。
+                "usage": run.usage,
+                // 前缀缓存命中率（`cache_read / input`）；旧库没有用量时是 null。
+                "cache_hit_ratio": cache_hit_ratio,
+            }))
+            .into_response())
+        }
         None => Err(ApiError::NotFound("run 不存在".to_owned())),
     }
+}
+
+/// 从 `runs.usage` 的 JSON 形状派生前缀缓存命中率。
+///
+/// 读**存储里的原值**而不是反序列化整个 `Usage`：旧库可能只有部分字段，
+/// 缺 `input_tokens` 时按"未知"（`None`）处理，不凭空造 0。
+#[allow(clippy::cast_precision_loss)] // 观察值，f64 精度足够
+fn cache_hit_ratio_from_json(usage: &serde_json::Value) -> Option<f64> {
+    let input = usage.get("input_tokens")?.as_u64()?;
+    if input == 0 {
+        return None;
+    }
+    let cached = usage
+        .get("cache_read_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Some(cached as f64 / input as f64)
 }
 
 #[cfg(test)]
@@ -364,6 +388,27 @@ mod seq_tests {
                 text: "x".to_owned(),
             },
         }
+    }
+
+    #[test]
+    fn cache_hit_ratio_is_derived_from_the_stored_usage_json() {
+        let value = serde_json::json!({"input_tokens": 100, "cache_read_tokens": 64});
+        let ratio = cache_hit_ratio_from_json(&value).expect("有分子分母就有比值");
+        assert!((ratio - 0.64).abs() < 1e-9, "{ratio}");
+
+        // 旧库缺字段：能算就算，缺分母按"未知"处理（不是 0）。
+        assert_eq!(
+            cache_hit_ratio_from_json(&serde_json::json!({"input_tokens": 10})),
+            Some(0.0)
+        );
+        assert_eq!(
+            cache_hit_ratio_from_json(&serde_json::json!({"cache_read_tokens": 10})),
+            None
+        );
+        assert_eq!(
+            cache_hit_ratio_from_json(&serde_json::json!({"input_tokens": 0})),
+            None
+        );
     }
 
     #[test]

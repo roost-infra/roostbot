@@ -74,6 +74,25 @@ pub enum AgentEvent {
         reason: String,
         payload: serde_json::Value,
     },
+    /// **请求序列（series）开始**：从这一步起，模型的请求前缀不再与上一步共享。
+    ///
+    /// 语义对齐 DSH `dsh-agent-loop` 的 `request/header`：完整头只在变化时重写，
+    /// 普通步骤、重试、同一 series 的后续回合都继承旧头。我们这边没有显式的 header
+    /// 协议（每次请求都发全量 prompt），但服务端前缀缓存按 token 前缀命中，所以
+    /// **一次前缀改写 = 一次 series 边界**。记下原因（工具表变 / 系统消息变 / 压缩 /
+    /// 历史被重写）才能把"这回合命中率怎么掉到 40%"归因到具体那一步。
+    RequestSeriesStarted {
+        /// 本回合内单调递增的 series 编号。
+        ///
+        /// 回合的初始序列是 1（不单独发 marker）；每次前缀被打断时 +1，
+        /// 所以第一条 `RequestSeriesStarted` 的编号是 2。
+        series_id: u64,
+        /// 稳定字符串：`tools_changed` / `system_changed` /
+        /// `messages_rewritten` / `compression`。
+        reason: String,
+        /// 触发边界的那一步（0 起）。
+        step: u32,
+    },
     /// 上下文被压缩了一次（本步请求组装前）。
     ///
     /// 映射层要产出一条 `ItemKind::Compaction` 的可视记录；`summary` 非空时

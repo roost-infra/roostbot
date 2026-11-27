@@ -616,6 +616,10 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
         } => format!(
             "上下文已压缩（{strategy}：{tokens_before} → {tokens_after} token，丢弃 {dropped_turns} 轮）"
         ),
+        // 请求序列边界：内部归因事实，房间日志只留一行，不打扰用户。
+        ItemKind::SeriesMarker { reason, step, .. } => {
+            format!("请求序列边界（第 {step} 步：{reason}）")
+        }
         // 交棒命令的回写：房间消息是"状态"类，只回显一行摘要。
         ItemKind::CommandOutput {
             status,

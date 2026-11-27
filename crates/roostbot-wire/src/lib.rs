@@ -226,6 +226,25 @@ impl WireMapper {
                     ),
                 }));
             }
+            AgentEvent::RequestSeriesStarted {
+                series_id,
+                reason,
+                step,
+            } => {
+                // 前缀缓存归因：新序列起点落一条内部 item（不进模型上下文，
+                // 见 `HistoryProjection`）。它在模型调用之前发出，回放顺序正确。
+                out.push(self.frame(Notification::ItemCompleted {
+                    item: self.item(
+                        ItemId::now(),
+                        ItemStatus::Completed,
+                        ItemKind::SeriesMarker {
+                            series_id: *series_id,
+                            reason: reason.clone(),
+                            step: *step,
+                        },
+                    ),
+                }));
+            }
             AgentEvent::ContextCompacted {
                 strategy,
                 tokens_before,
@@ -286,6 +305,8 @@ impl WireMapper {
                     error: error.clone(),
                     // 缓存读/写跟着回合结束帧走：前端/计费不必再拉一次 run。
                     usage: Some(*usage),
+                    // 派生字段：与 `Usage::cache_hit_ratio` 同源。
+                    cache_hit_ratio: usage.cache_hit_ratio(),
                 }));
             }
         }
@@ -339,6 +360,32 @@ mod tests {
 
     fn names(frames: &[Frame]) -> Vec<&'static str> {
         frames.iter().map(|f| f.notification.type_name()).collect()
+    }
+
+    /// T8/B：series 边界落成内部 `series_marker` item（不进模型上下文）。
+    #[test]
+    fn request_series_start_becomes_a_series_marker_item() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::RequestSeriesStarted {
+                series_id: 2,
+                reason: "tools_changed".to_owned(),
+                step: 3,
+            },
+        ));
+        assert_eq!(names(&frames), ["item_completed"]);
+        let Notification::ItemCompleted { item } = &frames[0].notification else {
+            panic!("期望 item_completed");
+        };
+        assert!(matches!(
+            item.kind,
+            ItemKind::SeriesMarker {
+                series_id: 2,
+                ref reason,
+                step: 3,
+            } if reason == "tools_changed"
+        ));
     }
 
     #[test]

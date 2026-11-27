@@ -211,6 +211,7 @@ mod tests {
                 status: TurnStatus::Completed,
                 error: None,
                 usage: None,
+                cache_hit_ratio: None,
             },
         );
         let text = format!(

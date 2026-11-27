@@ -63,6 +63,17 @@ impl<C: Compactor> CompressionHook<C> {
 
 #[async_trait]
 impl<C: Compactor + 'static> ContextCompression for CompressionHook<C> {
+    /// 中途压缩的紧急线：估算用量 ≥ 窗口的 95%。
+    ///
+    /// 比常规触发线（约窗口 70%）晚得多是刻意的：常规触发发生在**回合边界**，
+    /// 中途只处理"再不压，下一步就会被上游 400 掉"的情况。整数比较避免浮点
+    /// 在跨平台上的不一致（预算计算必须可复现）。
+    fn needs_overflow_compaction(&self, messages: &[Message]) -> bool {
+        let used = u64::from(estimate_messages_tokens(messages));
+        let window = u64::from(self.budget.context_window);
+        window > 0 && used.saturating_mul(100) >= window.saturating_mul(95)
+    }
+
     async fn compress(&self, messages: &mut Vec<Message>) -> Option<CompressionReport> {
         let tokens_before = estimate_messages_tokens(messages);
         if !self.budget.needs_compaction(tokens_before) {
@@ -425,6 +436,29 @@ mod tests {
         assert_eq!(message.role, Role::User);
         assert!(message.content.starts_with(roostbot_agent::SUMMARY_PREFIX));
         assert!(estimate_tokens(&message.content) > 1);
+    }
+
+    /// 中途压缩的紧急线是**窗口的 95%**，比常规触发线（约 70%）晚得多。
+    #[test]
+    fn overflow_threshold_is_95_percent_of_the_context_window() {
+        let hook = CompressionHook::new(
+            budget(),
+            FakeCompactor {
+                behavior: Behavior::Fail,
+            },
+        );
+        // window = 600 → 95% = 570 token。
+        let below = vec![Message::user(padded(569))];
+        assert!(
+            !hook.needs_overflow_compaction(&below),
+            "569/600 还没到 95%"
+        );
+        let at = vec![Message::user(padded(570))];
+        assert!(hook.needs_overflow_compaction(&at), "570/600 到线");
+        let over = vec![Message::user(padded(600))];
+        assert!(hook.needs_overflow_compaction(&over));
+        // 空历史不触发（也没有可压的东西）。
+        assert!(!hook.needs_overflow_compaction(&[]));
     }
 }
 

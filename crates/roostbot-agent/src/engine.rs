@@ -20,10 +20,10 @@ use tokio::task::JoinHandle;
 use crate::cancel::{CancelReason, Cancellation};
 use crate::compression::ContextCompression;
 use crate::event::{AgentEvent, AgentStatus, ToolOutcome};
-use crate::message::{Message, ToolCall};
+use crate::message::{Message, Role, ToolCall};
 use crate::middleware::{Flow, MiddlewareChain, TurnCtx};
 use crate::model::{Model, ModelError, ModelRequest, StreamPiece, Usage};
-use crate::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry};
+use crate::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 
 /// 工具闸门的许可：读（可并发）或写（互斥）。
 ///
@@ -34,6 +34,12 @@ enum GatePermit {
     Read(tokio::sync::OwnedRwLockReadGuard<()>),
     Write(tokio::sync::OwnedRwLockWriteGuard<()>),
 }
+
+/// 单步缓存命中率低于这个值时 `WARN`（普通回合的目标线）。
+///
+/// 长回合（>5 步）的正常值接近 1.0；掉到 0.9 以下说明某一步改写了已发过的前缀，
+/// 值得在日志里直接定位（`step` 字段与同一步的 series 事件对照）。
+pub const CACHE_HIT_RATIO_WARN: f64 = 0.9;
 
 /// 单个工具调用的默认超时。
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -157,7 +163,11 @@ impl Engine {
         self
     }
 
-    /// 接入上下文压缩。每步**组装请求前**调用一次（见 [`crate::compression`]）。
+    /// 接入上下文压缩。
+    ///
+    /// 默认**只在回合边界压一次**（`run` 的步骤 0）；回合内只有实现方
+    /// [`ContextCompression::needs_overflow_compaction`] 明确报告"不压就会超窗"时
+    /// 才会中途压，并显式开新 series + `WARN`（见 `docs/design/prefix-cache.md` C）。
     #[must_use]
     pub fn with_compression(mut self, compression: Arc<dyn ContextCompression>) -> Self {
         self.compression = Some(compression);
@@ -183,6 +193,12 @@ impl Engine {
         }
 
         let mut usage = Usage::default();
+        // series 状态是**回合内**的：每次起跑一个新 `Engine`，第一请求就是回合的
+        // 初始序列（编号 1，不单独发 marker——它不是"打断"）。跨回合能不能续上
+        // 前缀，取决于消息/工具是否逐字节相同（由测试守）；series 的职责是把
+        // "回合内为什么掉命中"归因到具体一步。
+        let mut series_id: u64 = 1;
+        let mut previous_prefix: Option<PrefixState> = None;
 
         for step in 0..self.max_steps {
             ctx.step = step;
@@ -193,15 +209,36 @@ impl Engine {
                     .await;
             }
 
-            // ---- 上下文压缩：每步**组装请求前**跑一次 ----
+            // ---- 上下文压缩：默认只在回合边界跑，中途仅"不压会超窗"例外 ----
             //
             // 位置很关键：必须在 `before_model` 之前，因为之后 `request.messages`
             // 就被复制进请求了；也必须在工具面快照之前，让本步广告的工具面与压缩
-            // 后的消息来自同一时刻。钩子自己决定"要不要压"（估算 > 预算才动手），
-            // 失败/超时按约定返回 `None`，绝不让回合失败（见 `crate::compression`）。
-            if let Some(compression) = &self.compression
+            // 后的消息来自同一时刻。钩子自己决定"要不要压"，失败/超时按约定返回
+            // `None`，绝不让回合失败（见 `crate::compression`）。
+            //
+            // 为什么回合内不再每步压：中途压缩会把**已经发过的前缀全部改写**，
+            // 本回合后续每一步都按全价重算——比"压完这一轮多花一次"贵得多
+            // （见 `docs/design/prefix-cache.md` C）。
+            let mid_turn = step > 0;
+            let compress_now = !mid_turn
+                || self
+                    .compression
+                    .as_ref()
+                    .is_some_and(|hook| hook.needs_overflow_compaction(&ctx.messages));
+            let mut compressed_mid_turn = false;
+            if compress_now
+                && let Some(compression) = &self.compression
                 && let Some(report) = compression.compress(&mut ctx.messages).await
             {
+                if mid_turn {
+                    compressed_mid_turn = true;
+                    tracing::warn!(
+                        step,
+                        tokens_before = report.tokens_before,
+                        tokens_after = report.tokens_after,
+                        "回合中途压缩：已发前缀被改写，本步起开新请求序列"
+                    );
+                }
                 ctx.emit(AgentEvent::ContextCompacted {
                     strategy: report.strategy,
                     tokens_before: report.tokens_before,
@@ -240,11 +277,49 @@ impl Engine {
                 }
             }
 
+            // ---- series 判定：这一步的请求还能不能延续上一步的前缀 ----
+            //
+            // 对齐 DSH `dsh-agent-loop` 的三条规则：header（config/tools）只在变化时
+            // 重写并显式标记新 series；同 series 的普通步骤 / 重试复用旧头；prompt
+            // 变化走追加而不是重写头部。我们每次请求都发全量 prompt，判定等价于
+            // "消息是不是上一步的前缀 + 追加" + "tools 是否逐字节相同" +
+            // "system（独立字段与消息里的前导 system）是否逐字节相同"。
+            let current_prefix = PrefixState::capture(&request);
+            let series_reason = if step == 0 {
+                // 初始序列：冷前缀是必然的，不记为"打断"。
+                None
+            } else if compressed_mid_turn {
+                Some(SeriesReason::Compression)
+            } else {
+                previous_prefix
+                    .as_ref()
+                    .and_then(|previous| SeriesReason::detect(previous, &current_prefix))
+            };
+            if let Some(reason) = series_reason {
+                series_id = series_id.saturating_add(1);
+                tracing::debug!(
+                    step,
+                    series_id,
+                    reason = reason.as_str(),
+                    tools_len = request.tools.len(),
+                    messages_len = request.messages.len(),
+                    "请求序列开始"
+                );
+                ctx.emit(AgentEvent::RequestSeriesStarted {
+                    series_id,
+                    reason: reason.as_str().to_owned(),
+                    step,
+                });
+            }
+            previous_prefix = Some(current_prefix);
+
             // 流式调用：增量在回调里立刻变成事件，最终的 `response.text` 只作兜底。
             // 可重试错误在 `stream_with_retry` 里退避重试；已发增量则不再重试。
             let streamed = match self.stream_with_retry(ctx, &request).await {
                 Ok(streamed) => streamed,
                 Err(err) => {
+                    tracing::warn!(step, error = %err, "模型调用失败，回合终止");
+                    log_turn_usage(&usage);
                     ctx.emit(AgentEvent::RunFinished {
                         status: AgentStatus::Failed,
                         error: Some(err.to_string()),
@@ -261,6 +336,17 @@ impl Engine {
             } = streamed;
             let mut response = response;
 
+            // ---- 每步缓存指标：定位"哪一步掉了命中率"的唯一证据 ----
+            //
+            // `input_tokens` / `cache_read_tokens` 来自 provider 上报（DeepSeek 的
+            // `prompt_cache_hit_tokens`）；`hit_ratio = cache_read / input`。
+            // `tools_len` / `messages_len` 与本步请求同源，series 事件给出归因。
+            log_step_usage(
+                step,
+                &response.usage,
+                request.tools.len(),
+                request.messages.len(),
+            );
             usage.add(response.usage);
             let had_streamed_reasoning = !streamed_reasoning.is_empty();
             if response.text.is_none() && !streamed_text.is_empty() {
@@ -290,6 +376,7 @@ impl Engine {
 
             if tool_calls.is_empty() {
                 let text = response.text.clone().unwrap_or_default();
+                log_turn_usage(&usage);
                 ctx.emit(AgentEvent::RunFinished {
                     status: AgentStatus::Completed,
                     error: None,
@@ -470,6 +557,7 @@ impl Engine {
             }
         }
 
+        log_turn_usage(&usage);
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Failed,
             error: Some("step limit".to_owned()),
@@ -566,6 +654,7 @@ impl Engine {
         reason: String,
         usage: Usage,
     ) -> Result<EngineOutcome, EngineError> {
+        log_turn_usage(&usage);
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
@@ -581,6 +670,7 @@ impl Engine {
         reason: String,
         usage: Usage,
     ) -> Result<EngineOutcome, EngineError> {
+        log_turn_usage(&usage);
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
@@ -601,6 +691,7 @@ impl Engine {
             reason: reason.clone(),
             payload: payload.clone(),
         });
+        log_turn_usage(&usage);
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Interrupted,
             error: None,
@@ -661,6 +752,156 @@ async fn execute_tool(
 /// 指数退避已经够用；指数上限取 2^16，避免溢出成天文数字。
 fn retry_delay(base: Duration, attempt: u32) -> Duration {
     base.saturating_mul(1u32 << attempt.min(16))
+}
+
+/// 一步模型调用的缓存指标。
+///
+/// `hit_ratio` 用 [`Usage::cache_hit_ratio`]（与回合汇总同一口径）。`input_tokens`
+/// 为 0 时没有分母，本行按 1.0 记（不告警），并用 `hit_ratio_known=false` 标注。
+fn log_step_usage(step: u32, usage: &Usage, tools_len: usize, messages_len: usize) {
+    let ratio = usage.cache_hit_ratio();
+    tracing::info!(
+        step,
+        input_tokens = usage.input_tokens,
+        cache_read_tokens = usage.cache_read_tokens,
+        hit_ratio = ratio.unwrap_or(1.0),
+        hit_ratio_known = ratio.is_some(),
+        tools_len,
+        messages_len,
+        "model step"
+    );
+    if ratio.is_some_and(|ratio| ratio < CACHE_HIT_RATIO_WARN) {
+        tracing::warn!(
+            step,
+            input_tokens = usage.input_tokens,
+            cache_read_tokens = usage.cache_read_tokens,
+            hit_ratio = ratio.unwrap_or(0.0),
+            tools_len,
+            messages_len,
+            "本步前缀缓存命中率低于 {CACHE_HIT_RATIO_WARN}"
+        );
+    }
+}
+
+/// 回合级缓存汇总（与 `turn_completed.usage` / `GET /v1/runs/{id}.usage` 同源）。
+fn log_turn_usage(usage: &Usage) {
+    let ratio = usage.cache_hit_ratio();
+    tracing::info!(
+        input_tokens = usage.input_tokens,
+        cache_read_tokens = usage.cache_read_tokens,
+        hit_ratio = ratio.unwrap_or(1.0),
+        hit_ratio_known = ratio.is_some(),
+        estimated = usage.estimated,
+        "回合缓存汇总"
+    );
+    if ratio.is_some_and(|ratio| ratio < CACHE_HIT_RATIO_WARN) {
+        tracing::warn!(
+            input_tokens = usage.input_tokens,
+            cache_read_tokens = usage.cache_read_tokens,
+            hit_ratio = ratio.unwrap_or(0.0),
+            "回合前缀缓存命中率低于 {CACHE_HIT_RATIO_WARN}"
+        );
+    }
+}
+
+/// 为什么这一步开了一个新请求序列。字符串是日志/线上 marker 的稳定取值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeriesReason {
+    /// 工具表在这一步与上一步不同（注册/注销 / schema 变化）。
+    ToolsChanged,
+    /// 独立 `system` 字段或消息里的前导 system 字节变了（技能清单变化走这里）。
+    SystemChanged,
+    /// 历史被非追加地改写了（中间件改写 / 压缩）。
+    MessagesRewritten,
+    /// 回合中途的紧急压缩（估算超过窗口 95%）。
+    Compression,
+}
+
+impl SeriesReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolsChanged => "tools_changed",
+            Self::SystemChanged => "system_changed",
+            Self::MessagesRewritten => "messages_rewritten",
+            Self::Compression => "compression",
+        }
+    }
+
+    /// 上一步与这一步的请求前缀关系 → 要不要开新 series。
+    fn detect(previous: &PrefixState, current: &PrefixState) -> Option<Self> {
+        if previous.system != current.system || previous.leading_system != current.leading_system {
+            return Some(Self::SystemChanged);
+        }
+        if !is_append_extension(&previous.messages, &current.messages) {
+            return Some(Self::MessagesRewritten);
+        }
+        if previous.tools != current.tools {
+            return Some(Self::ToolsChanged);
+        }
+        None
+    }
+}
+
+/// 决定"前缀还能不能续上"的那几块字节。
+///
+/// 刻意**不含** `Message.id` / `created_at`：它们不进 provider 的线上形状
+/// （跨回合历史投影会重新生成），拿它们比较会把"字节完全相同"误判成改写。
+#[derive(Debug, Clone, PartialEq)]
+struct PrefixState {
+    system: Option<String>,
+    /// 前导 system 消息（按序）。
+    leading_system: Vec<String>,
+    tools: Vec<ToolSpec>,
+    /// 请求消息的线上形状（role/content/reasoning/tool_calls/tool_call_id）。
+    messages: Vec<String>,
+}
+
+impl PrefixState {
+    fn capture(request: &ModelRequest) -> Self {
+        let leading_system = request
+            .messages
+            .iter()
+            .take_while(|message| message.role == Role::System)
+            .map(canonical_message)
+            .collect();
+        Self {
+            system: request.system.clone(),
+            leading_system,
+            tools: request.tools.clone(),
+            messages: request.messages.iter().map(canonical_message).collect(),
+        }
+    }
+}
+
+/// 一条消息的"线上形状"（provider 真正发出去的字段）。
+fn canonical_message(message: &Message) -> String {
+    let tool_calls: Vec<serde_json::Value> = message
+        .tool_calls
+        .iter()
+        .map(|call| serde_json::json!({ "id": call.id, "name": call.name, "args": call.args }))
+        .collect();
+    serde_json::json!({
+        "role": match message.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        },
+        "content": message.content,
+        "reasoning": message.reasoning,
+        "tool_calls": tool_calls,
+        "tool_call_id": message.tool_call_id,
+    })
+    .to_string()
+}
+
+/// `current` 是不是在 `previous` 之后**只追加**（前者的前 N 条与后者逐字节相同）。
+fn is_append_extension(previous: &[String], current: &[String]) -> bool {
+    current.len() >= previous.len()
+        && previous
+            .iter()
+            .zip(current.iter())
+            .all(|(left, right)| left == right)
 }
 
 #[cfg(test)]

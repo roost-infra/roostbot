@@ -200,7 +200,10 @@ pub(crate) struct RunStart {
 ///
 /// 用量逐字段展开而不是 `?usage`：缓存读/写是"前缀缓存有没有命中"的唯一证据，
 /// 必须能直接用 `cache_read_tokens=...` 检索；`?outcome` 会把它们埋进 Debug 树里。
+/// `hit_ratio` 与 `Usage::cache_hit_ratio` 同源，低于引擎的告警线时这里再 `WARN`
+/// 一次（引擎在 `roostbot-agent` 里，日志字段保持一致）。
 fn log_turn_end(run_id: RunId, status: TurnStatus, usage: &Usage) {
+    let hit_ratio = usage.cache_hit_ratio();
     tracing::info!(
         %run_id,
         status = ?status,
@@ -209,8 +212,19 @@ fn log_turn_end(run_id: RunId, status: TurnStatus, usage: &Usage) {
         cache_read_tokens = usage.cache_read_tokens,
         cache_write_tokens = usage.cache_write_tokens,
         usage_estimated = usage.estimated,
+        hit_ratio = hit_ratio.unwrap_or(1.0),
+        hit_ratio_known = hit_ratio.is_some(),
         "回合结束"
     );
+    if hit_ratio.is_some_and(|ratio| ratio < roostbot_agent::engine::CACHE_HIT_RATIO_WARN) {
+        tracing::warn!(
+            %run_id,
+            hit_ratio = hit_ratio.unwrap_or(0.0),
+            input_tokens = usage.input_tokens,
+            cache_read_tokens = usage.cache_read_tokens,
+            "回合前缀缓存命中率低于告警线"
+        );
+    }
 }
 
 /// 在后台跑一个回合。

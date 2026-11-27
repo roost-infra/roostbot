@@ -60,6 +60,18 @@ pub struct CompressionReport {
 pub trait ContextCompression: Send + Sync + std::fmt::Debug {
     /// 需要压缩时原地替换 `messages` 并返回账本；不需要或压不动时返回 `None`。
     async fn compress(&self, messages: &mut Vec<Message>) -> Option<CompressionReport>;
+
+    /// 回合**中途**是否已经到"不压就会超窗"的紧急程度。
+    ///
+    /// 引擎默认只在回合边界压一次（步骤 0）：中途压缩会把已经发过的前缀全部改写，
+    /// 本回合后续每一步都按全价重算，代价远大于"压完这一轮多花一次"。
+    /// 只有估算用量超过窗口的 95%（实现方口径见 `CompressionHook`）才允许中途压，
+    /// 并且引擎会显式开新 series + `WARN`。
+    ///
+    /// 默认 `false`：没有预算信息的实现方永远不会触发中途压缩。
+    fn needs_overflow_compaction(&self, _messages: &[Message]) -> bool {
+        false
+    }
 }
 
 /// 不压缩。引擎的默认值——没有接线时行为与接入前完全一样。
