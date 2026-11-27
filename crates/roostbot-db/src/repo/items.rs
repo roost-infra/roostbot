@@ -23,6 +23,57 @@ struct ItemRow {
     payload: serde_json::Value,
 }
 
+/// 分页查询行：比 [`ItemRow`] 多两个"相邻方向还有没有"的标志。
+///
+/// 标志由同一条 SQL 里的两个 `exists` 算出来（`items_thread_seq` 索引点查），
+/// 调用方因此不需要再发一次"有没有下一页"的查询。
+#[derive(Debug, Clone, FromRow)]
+struct ItemPageRow {
+    item_id: Uuid,
+    turn_id: Uuid,
+    seq: i64,
+    status: String,
+    payload: serde_json::Value,
+    has_older: bool,
+    has_newer: bool,
+}
+
+impl ItemPageRow {
+    fn into_item(self) -> Result<Item, sqlx::Error> {
+        row_to_item(ItemRow {
+            item_id: self.item_id,
+            turn_id: self.turn_id,
+            seq: self.seq,
+            status: self.status,
+            payload: self.payload,
+        })
+    }
+}
+
+/// 分页游标：`after` / `before` 都是**线程内 `seq`**（不是偏移量），且排他。
+///
+/// - 两个都为 `None` → 最新一页；
+/// - `before` → 更旧的一页（聊天界面向上加载历史）；
+/// - `after` → 更新的一页（兼容旧的 `after` 语义）。
+///
+/// 两个同时给时 SQL 按区间交集处理；HTTP 层会拒绝这种请求（400）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ItemPageCursor {
+    pub after: Option<u64>,
+    pub before: Option<u64>,
+}
+
+/// SQL 侧的一页 item。
+#[derive(Debug, Clone, Default)]
+pub struct ItemPage {
+    /// 按 `seq` **升序**；最多 `limit + 1` 行（多出的那条只用于判断方向）。
+    pub items: Vec<Item>,
+    /// 本页首条之前（更旧）是否还有行。
+    pub has_older: bool,
+    /// 本页末条之后（更新）是否还有行。
+    pub has_newer: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ItemRepo;
 
@@ -135,6 +186,81 @@ impl ItemRepo {
             .collect::<Result<Vec<_>, _>>()?;
         items.reverse();
         Ok(items)
+    }
+
+    /// **SQL 侧游标分页**：只读需要的那一页，不把整条线程读进内存。
+    ///
+    /// 三个方向（与 [`ItemPageCursor`] 对应）：
+    /// - `after = None, before = None` → 最新一页（`order by seq desc limit n+1`，
+    ///   返回时升序）；
+    /// - `before = Some(seq)` → 更旧的一页（`seq < before order by seq desc`）；
+    /// - `after = Some(seq)` → 更新的一页（`seq > after order by seq asc`）。
+    ///
+    /// 多取一条（`limit + 1`）是为了让调用方判断"该方向还有没有下一页"；
+    /// 这条不会出现在响应里。返回的 `items` **统一升序**：UI 的阅读顺序与
+    /// `derive_turns` 都依赖它，前端不需要再按方向排一次。
+    ///
+    /// `has_older` / `has_newer` 由同一条 SQL 的两个 `exists` 给出（走
+    /// `items_thread_seq` 唯一索引），调用方据此生成 `prev_cursor` / `next_cursor`。
+    pub async fn list_page(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        cursor: ItemPageCursor,
+        limit: usize,
+    ) -> Result<ItemPage, sqlx::Error> {
+        // 多取一条判断方向；调用方（store）会把它裁掉。
+        let fetch = limit.saturating_add(1);
+        let after = cursor
+            .after
+            .map(|value| i64::try_from(value).unwrap_or(i64::MAX));
+        let before = cursor
+            .before
+            .map(|value| i64::try_from(value).unwrap_or(i64::MAX));
+
+        // 两个方向只差页内 ORDER BY；外层统一再按升序排一次（即"内部反转"）。
+        let direction = if cursor.after.is_some() {
+            "asc"
+        } else {
+            "desc"
+        };
+        let sql = format!(
+            "with page as ( \
+                 select item_id, turn_id, seq, status, payload from items \
+                 where thread_id = $1 \
+                   and ($2::bigint is null or seq > $2) \
+                   and ($3::bigint is null or seq < $3) \
+                 order by seq {direction} limit $4 \
+             ), bounds as ( \
+                 select min(seq) as lo, max(seq) as hi from page \
+             ) \
+             select p.item_id, p.turn_id, p.seq, p.status, p.payload, \
+                    exists (select 1 from items i where i.thread_id = $1 and i.seq < b.lo) as has_older, \
+                    exists (select 1 from items i where i.thread_id = $1 and i.seq > b.hi) as has_newer \
+             from page p cross join bounds b \
+             order by p.seq asc"
+        );
+
+        let rows = sqlx::query_as::<_, ItemPageRow>(&sql)
+            .bind(thread_id.as_uuid())
+            .bind(after)
+            .bind(before)
+            .bind(i64::try_from(fetch).unwrap_or(i64::MAX))
+            .fetch_all(pool)
+            .await?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        let mut has_older = false;
+        let mut has_newer = false;
+        for row in rows {
+            has_older |= row.has_older;
+            has_newer |= row.has_newer;
+            items.push(row.into_item()?);
+        }
+        Ok(ItemPage {
+            items,
+            has_older,
+            has_newer,
+        })
     }
 
     /// 会话级 system（seq 最小的那条）：投影窗口必须把它补在最前。

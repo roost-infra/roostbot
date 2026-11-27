@@ -15,7 +15,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    DeleteOutcome, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
+    DeleteOutcome, PageCursor, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
+    ThreadSummary, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -142,12 +143,51 @@ impl ThreadStore for PgThreadStore {
         })
     }
 
+    async fn load_page(
+        &self,
+        thread_id: ThreadId,
+        cursor: PageCursor,
+        limit: usize,
+    ) -> Result<StoredPage, StoreError> {
+        let Some(row) = ThreadRepo::get(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        else {
+            return Err(StoreError::NotFound(thread_id));
+        };
+        // 只读一页：SQL 里 `order by seq … limit`，不再 load 整条线程。
+        let page = ItemRepo::list_page(
+            &self.pool,
+            thread_id,
+            roostbot_db::repo::items::ItemPageCursor {
+                after: cursor.after,
+                before: cursor.before,
+            },
+            limit,
+        )
+        .await
+        .map_err(|err| db_error(&err))?;
+        // 收尾逻辑与内存实现共用：裁掉多取的一条、算 next/prev 游标。
+        let (items, next_cursor, prev_cursor) = super::finish_page(
+            page.items,
+            page.has_older,
+            page.has_newer,
+            cursor.after.is_some(),
+            limit,
+        );
+        Ok(StoredPage {
+            thread: Some(thread_from_row(&row)),
+            items,
+            next_cursor,
+            prev_cursor,
+        })
+    }
+
     async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
         ItemRepo::last_system_text(&self.pool, thread_id)
             .await
             .map_err(|err| db_error(&err))
     }
-
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError> {
         match event {
             // turn 没有独立的表：起跑时保证 run 行存在（items.run_id 有外键）。
