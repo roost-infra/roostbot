@@ -243,8 +243,17 @@ fn spec_of_server(
     );
     let sandboxed: HashSet<&str> = split.sandbox.iter().map(String::as_str).collect();
     let direct: HashSet<&str> = split.direct.iter().map(String::as_str).collect();
-    for folded in direct.difference(&sandboxed) {
-        excluded.insert((name.to_owned(), (*folded).to_owned()));
+    // **只有 remote（sse/http）的 `direct`-only 工具才从 wrapper 里排除。**
+    //
+    // stdio 的 direct 路径按构造不存在（进程在沙箱里，控制面起不了它），
+    // 所以把它排除掉会让这个工具**两条路都走不通**——既没有 wrapper 可 import，
+    // 也没有 typed call 可发。dsalpha 的 `relayable` 是同一判断（它拨的是
+    // streamable HTTP，stdio 没有可拨地址）。这里保留 wrapper，让它退化成 ptc。
+    let remote = !matches!(transport, Transport::Stdio);
+    if remote {
+        for folded in direct.difference(&sandboxed) {
+            excluded.insert((name.to_owned(), (*folded).to_owned()));
+        }
     }
 
     McpServerSpec {
@@ -318,6 +327,65 @@ mod tests {
             jwt_audience: "authenticated".to_owned(),
             service_token: None,
         }
+    }
+
+    /// stdio 的 `direct`-only 工具**不能**从 wrapper 里排除——否则两条路都走不通。
+    #[test]
+    fn stdio_direct_only_tools_keep_their_wrapper() {
+        use roostbot_store::ToolBinding;
+        let snapshot = roostbot_store::ToolSnapshot {
+            synced_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            tools: vec![
+                roostbot_store::SnapshotTool {
+                    name: "echo".to_owned(),
+                    folded_name: "echo".to_owned(),
+                    description: "echo".to_owned(),
+                    schema: json!({"type": "object"}),
+                    binding: ToolBinding::Direct,
+                },
+                roostbot_store::SnapshotTool {
+                    name: "both_tool".to_owned(),
+                    folded_name: "both_tool".to_owned(),
+                    description: "both".to_owned(),
+                    schema: json!({"type": "object"}),
+                    binding: ToolBinding::Both,
+                },
+            ],
+        };
+        let mut excluded = ExcludedTools::new();
+        let _ = spec_of_server(
+            "demo",
+            McpTransport::Stdio,
+            Some("python3"),
+            &[],
+            &[],
+            None,
+            &[],
+            &snapshot,
+            &mut excluded,
+        );
+        assert!(excluded.is_empty(), "stdio 不应排除任何工具: {excluded:?}");
+
+        let mut excluded = ExcludedTools::new();
+        let _ = spec_of_server(
+            "demo",
+            McpTransport::Http,
+            None,
+            &[],
+            &[],
+            Some("https://example.com/mcp"),
+            &[],
+            &snapshot,
+            &mut excluded,
+        );
+        assert!(
+            excluded.contains(&("demo".to_owned(), "echo".to_owned())),
+            "http 的 direct-only 应该被排除: {excluded:?}"
+        );
+        assert!(
+            !excluded.contains(&("demo".to_owned(), "both_tool".to_owned())),
+            "both 两边都有，不应排除"
+        );
     }
 
     fn demo_draft() -> McpServerDraft {
