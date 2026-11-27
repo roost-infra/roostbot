@@ -26,6 +26,7 @@ pub mod mcp_overlay;
 pub mod mcp_surface;
 pub mod plugin_fanout;
 pub mod plugins_package;
+pub mod price_monitor;
 pub mod ptc_runs;
 pub mod ratelimit;
 pub mod router;

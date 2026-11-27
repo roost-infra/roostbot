@@ -8,6 +8,7 @@
 //! - [`APPROVAL_SWEEP_JOB`]：审批超时清扫（契约 `approvals.md` §5）；
 //! - [`AUTOMATION_SWEEP_JOB`]：认领到期的自动化（数据库 `next_run_at` + SKIP LOCKED）；
 //! - [`AUTOMATION_FIRE_JOB`]：消费一次自动化触发，调 API 层的 `start_turn` 起回合；
+//! - [`PRICE_MONITOR_TICK_JOB`]：价格触发监控的常驻评估器（每 30 秒一轮）；
 //! - [`COMMAND_JOB_WATCH_JOB`]：交棒命令的回写（批次 10，每 5 秒一轮）；
 //! - [`WAKEUP_SWEEP_JOB`]：认领到期的线程定时唤醒（`thread_wakeups.fire_at` + SKIP LOCKED）；
 //! - [`WORKSPACE_MOVE_JOB`]：消费一条工作区跨电脑迁移（P2.2 阶段 2，`workspace_moves`）。
@@ -45,6 +46,12 @@ const AUTOMATION_FIRE_JOB: &str = roostbot_db::AUTOMATION_FIRE_JOB;
 /// 线程忙时，下一次轮询等待的间隔（dsalpha `_WAIT_POLL_SECONDS`）。
 const AUTOMATION_WAIT_POLL: TimeDelta = TimeDelta::seconds(5);
 
+/// 价格触发监控：没有 `next_run_at` 可认领，靠自排的常驻评估器每 30 秒跑一轮。
+/// 与 `command_job_watch` 同一套"失败不双排"约定（失败交给 `JobRepo::fail` 退避）。
+const PRICE_MONITOR_TICK_JOB: &str = "price_monitor_tick";
+/// 30 秒：与 dsalpha 的 `_POLL_INTERVAL` 一致；快照 TTL 是 5 秒，一轮一份新行情。
+const PRICE_MONITOR_TICK_INTERVAL: TimeDelta = TimeDelta::seconds(30);
+
 /// 批次 10：交棒命令的回写。`run_command` 超过等待上限时把命令交给 `command_jobs`，
 /// 这里每 5 秒把已结束的行回写成 thread 的一个 `command_output` item。
 const COMMAND_JOB_WATCH_JOB: &str = "command_job_watch";
@@ -79,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
 
     seed_approval_sweep(&pool).await?;
     seed_automation_sweep(&pool).await?;
+    seed_price_monitor_tick(&pool).await?;
     seed_command_job_watch(&pool).await?;
     seed_wakeup_sweep(&pool).await?;
 
@@ -167,6 +175,22 @@ async fn seed_command_job_watch(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 启动时播种一次价格触发监控任务（幂等）。
+async fn seed_price_monitor_tick(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted = roostbot_db::JobRepo::ensure_scheduled(
+        pool,
+        PRICE_MONITOR_TICK_JOB,
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .context("播种价格监控任务失败")?;
+    if inserted {
+        tracing::info!(kind = PRICE_MONITOR_TICK_JOB, "已播种价格监控任务");
+    }
+    Ok(())
+}
+
 /// 启动时播种一次线程唤醒清扫任务（幂等）。
 async fn seed_wakeup_sweep(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     let inserted = roostbot_db::JobRepo::ensure_scheduled(
@@ -239,7 +263,10 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         }
         APPROVAL_SWEEP_JOB => run_approval_sweep(pool).await,
         AUTOMATION_SWEEP_JOB => run_automation_sweep(state, pool).await,
+        // A 批给 run_automation_fire 加了 pool（结算/重排要用），B 批加了价格 tick：
+        // 两侧都保留（冲突只因同一行被两边改）。
         AUTOMATION_FIRE_JOB => run_automation_fire(state, pool, &job.payload).await,
+        PRICE_MONITOR_TICK_JOB => run_price_monitor_tick(state, pool).await,
         COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
         WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
         WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
@@ -339,6 +366,38 @@ async fn run_automation_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(
     )
     .await
     .map_err(|err| format!("自排下一次自动化清扫失败: {err}"))?;
+    Ok(())
+}
+
+/// 跑一轮价格触发监控，并把下一轮排进 `jobs` 表（30 秒后）。
+///
+/// 评估失败（上游不可用 / 存储缺列）由 [`roostbot_api::price_monitor::tick`] 在
+/// 内部消化成"本轮跳过"，这里仍是 `Ok`：价格监控是常驻评估器，不该因为一次行情
+/// 抖动进 job 退避。真返回 `Err` 只可能是不可恢复错误——此时**不**自排，交给
+/// `JobRepo::fail` 按退避重排当前任务（与 `command_job_watch` 同一约定，避免双链）。
+async fn run_price_monitor_tick(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    let summary = roostbot_api::price_monitor::tick(state).await?;
+    if summary.triggered > 0 || summary.invalid > 0 || summary.fire_failed > 0 {
+        tracing::info!(
+            candidates = summary.candidates,
+            evaluated = summary.evaluated,
+            triggered = summary.triggered,
+            invalid = summary.invalid,
+            no_quote = summary.no_quote,
+            fire_failed = summary.fire_failed,
+            skipped = ?summary.skipped,
+            "价格监控：本轮完成"
+        );
+    }
+
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        PRICE_MONITOR_TICK_JOB,
+        &serde_json::json!({}),
+        Some(Utc::now() + PRICE_MONITOR_TICK_INTERVAL),
+    )
+    .await
+    .map_err(|err| format!("自排下一次价格监控失败: {err}"))?;
     Ok(())
 }
 
