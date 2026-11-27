@@ -42,6 +42,8 @@ const AUTOMATION_SWEEP_INTERVAL: TimeDelta = TimeDelta::seconds(5);
 const AUTOMATION_SWEEP_BATCH: usize = 50;
 /// 消费一条 `automation_fire`（实际起回合的能力在 `roostbot_api`）。
 const AUTOMATION_FIRE_JOB: &str = roostbot_db::AUTOMATION_FIRE_JOB;
+/// 线程忙时，下一次轮询等待的间隔（dsalpha `_WAIT_POLL_SECONDS`）。
+const AUTOMATION_WAIT_POLL: TimeDelta = TimeDelta::seconds(5);
 
 /// 批次 10：交棒命令的回写。`run_command` 超过等待上限时把命令交给 `command_jobs`，
 /// 这里每 5 秒把已结束的行回写成 thread 的一个 `command_output` item。
@@ -89,6 +91,24 @@ async fn main() -> anyhow::Result<()> {
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。
     roostbot_api::telemetry_sampler::spawn(&state);
+
+    // worker 启动时先结算上一个进程留下的未结算执行（心跳超时 → interrupted），
+    // 避免它们永远停在 pending/waiting。
+    match state
+        .stores
+        .automations
+        .settle_abandoned(Utc::now(), roostbot_store::ABANDONED_AFTER)
+        .await
+    {
+        Ok(settled) if !settled.is_empty() => {
+            tracing::warn!(
+                count = settled.len(),
+                "启动清扫：未结算的自动化执行标 interrupted"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => tracing::error!(error = %err, "启动清扫自动化执行失败"),
+    }
 
     let worker_id = format!("worker-{}", std::process::id());
     tracing::info!(%worker_id, concurrency = CONCURRENCY, "worker 启动");
@@ -219,7 +239,7 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         }
         APPROVAL_SWEEP_JOB => run_approval_sweep(pool).await,
         AUTOMATION_SWEEP_JOB => run_automation_sweep(state, pool).await,
-        AUTOMATION_FIRE_JOB => run_automation_fire(state, &job.payload).await,
+        AUTOMATION_FIRE_JOB => run_automation_fire(state, pool, &job.payload).await,
         COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
         WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
         WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
@@ -283,6 +303,24 @@ async fn run_approval_sweep(pool: &sqlx::PgPool) -> Result<(), String> {
 /// `automation_fire`——多 worker 并发扫时靠 `for update skip locked` 保证
 /// 同一条只被一个人拿到。这里不再重复入队。
 async fn run_automation_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    // 每一轮也顺手清扫心跳超时的执行：worker 崩在等待中间时，下一次重启
+    // （或同进程下一轮）把它结算成 interrupted。
+    match state
+        .stores
+        .automations
+        .settle_abandoned(Utc::now(), roostbot_store::ABANDONED_AFTER)
+        .await
+    {
+        Ok(settled) if !settled.is_empty() => {
+            tracing::warn!(
+                count = settled.len(),
+                "清扫：未结算的自动化执行标 interrupted"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "清扫自动化执行失败"),
+    }
+
     let claimed = state
         .stores
         .automations
@@ -330,7 +368,11 @@ async fn run_wakeup_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(), S
 /// 业务失败（线程忙、模型不可用…）已经由执行器写进执行记录并累计熔断计数，
 /// 这里返回 `Ok` 让 job 完成——不要靠 job 重试把同一分钟烧穿。
 /// 只有存储/解析错误才返回 `Err`，交给 `JobRepo::fail` 退避重试。
-async fn run_automation_fire(state: &AppState, payload: &serde_json::Value) -> Result<(), String> {
+async fn run_automation_fire(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
     let fire: roostbot_store::AutomationFireJob = serde_json::from_value(payload.clone())
         .map_err(|err| format!("automation_fire 载荷非法: {err}"))?;
     let outcome = roostbot_api::automations::execute_fire(
@@ -341,6 +383,21 @@ async fn run_automation_fire(state: &AppState, payload: &serde_json::Value) -> R
     )
     .await
     .map_err(|err| format!("自动化触发失败: {err}"))?;
+    // 线程忙：执行记录已经是 waiting，把同一条 fire 再排一次（5 秒后）。
+    // 不用 job 的失败退避——waiting 不是失败，退避会让排队越来越慢。
+    if matches!(
+        outcome,
+        roostbot_api::automations::FireOutcome::Waiting { .. }
+    ) {
+        roostbot_db::JobRepo::enqueue(
+            pool,
+            AUTOMATION_FIRE_JOB,
+            payload,
+            Some(Utc::now() + AUTOMATION_WAIT_POLL),
+        )
+        .await
+        .map_err(|err| format!("重排等待中的自动化触发失败: {err}"))?;
+    }
     tracing::info!(
         automation_id = %fire.automation_id,
         execution_id = %fire.execution_id,

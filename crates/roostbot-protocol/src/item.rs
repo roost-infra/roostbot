@@ -287,6 +287,33 @@ pub struct ThreadSettings {
     /// 一次并回填，属于一次性头部变化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_hash: Option<String>,
+    /// 线程来源元数据（自动化触发的线程带 `origin`）。
+    ///
+    /// 放在 `settings` 里是因为协议 `Thread` 还没有独立的 `metadata` 列；
+    /// 线上形状是 `thread.settings.metadata.origin`，与 dsalpha 的
+    /// `metadata.origin` 同义。老线程没有这个字段 → `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ThreadMetadata>,
+}
+
+/// 线程来源：`{"type":"automation","id":"<uuid>","name":"复盘"}`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadOrigin {
+    /// 来源类型（目前只有 `automation`）。
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// 来源对象的 id（自动化的 uuid）。
+    pub id: String,
+    /// 展示名。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// 线程元数据。只保留协议认识的键，未知键在读写设置时被忽略。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ThreadOrigin>,
 }
 
 #[cfg(test)]
@@ -548,6 +575,7 @@ mod tests {
         let with_hash = ThreadSettings {
             model: Some("m1".into()),
             skills_hash: Some("sha256:abc".into()),
+            ..ThreadSettings::default()
         };
         let json = serde_json::to_value(&with_hash).unwrap();
         assert_eq!(json["skills_hash"], "sha256:abc");

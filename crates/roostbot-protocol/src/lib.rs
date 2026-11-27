@@ -10,7 +10,10 @@ pub mod notification;
 pub mod sse;
 pub mod workspace;
 
-pub use item::{Item, ItemKind, ItemStatus, PlanStep, PlanStepStatus, Thread, Turn, TurnStatus};
+pub use item::{
+    Item, ItemKind, ItemStatus, PlanStep, PlanStepStatus, Thread, ThreadMetadata, ThreadOrigin,
+    ThreadSettings, Turn, TurnStatus,
+};
 pub use notification::{Frame, Notification, TokenTotals};
 pub use sse::{encode_frame, frame_id};
 pub use workspace::{

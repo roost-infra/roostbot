@@ -13,9 +13,14 @@
 //! 周字段 0 = 周日 … 6 = 周六，兼容标准 cron 的 7 = 周日。
 //! 日与周**同时受限**时按 Vixie 语义取"或"（先到者触发）；否则取"与"。
 //!
-//! 时间一律按 UTC 计算：v1 的自动化没有时区字段，数据库里存的是 timestamptz。
+//! `next_after` 按 UTC 算（老调用方）；`next_after_in_timezone` 按 IANA 时区算，
+//! 数据库里始终存 UTC 的 timestamptz。
 
-use chrono::{DateTime, Datelike, Days, NaiveDate, TimeDelta, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Days, LocalResult, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike,
+    Utc,
+};
+use chrono_tz::Tz;
 use thiserror::Error;
 
 /// 一次解析成功的排班。矩阵比原始字符串大，但匹配是 O(1) 且不用每次重解析。
@@ -49,6 +54,8 @@ pub enum CronError {
     ZeroStep { field: &'static str },
     #[error("cron 永远不会有下一次触发")]
     Never,
+    #[error("未知 IANA 时区: {0}")]
+    UnknownTimezone(String),
 }
 
 impl CronSchedule {
@@ -101,6 +108,66 @@ impl CronSchedule {
     /// 又不会为"2 月 31 日"这种永不成立的条件无限循环——找不到就返回 `None`。
     #[must_use]
     pub fn next_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.next_after_local(now.naive_utc())
+            .map(|naive| naive.and_utc())
+    }
+
+    /// 在某个 IANA 时区的当地时钟上找下一次触发，返回 UTC。
+    ///
+    /// 夏令时口径（与 dsalpha 的 croniter + zoneinfo 一致，但把边界写死）：
+    /// - 春季跳过的当地时间（如纽约 3 月某天的 02:30）**不存在**：跳过这个候选，
+    ///   顺延到下一个匹配的时刻，而不是假装它存在；
+    /// - 秋季重复的当地时间出现两次：取**较早**的那个 UTC 时刻（第一次出现）。
+    pub fn next_after_in_timezone(
+        &self,
+        now: DateTime<Utc>,
+        timezone: &str,
+    ) -> Result<Option<DateTime<Utc>>, CronError> {
+        let tz = parse_timezone(timezone)?;
+        Ok(self.next_after_tz(now, tz))
+    }
+
+    fn next_after_tz(&self, now: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
+        let mut candidate = now
+            .with_timezone(&tz)
+            .naive_local()
+            .with_second(0)?
+            .with_nanosecond(0)?
+            + TimeDelta::minutes(1);
+        let horizon = candidate + TimeDelta::days(366 * 10);
+
+        while candidate < horizon {
+            if !self.month_matches(candidate.month()) {
+                candidate = next_month_start(candidate)?;
+                continue;
+            }
+            if !self.day_matches(candidate) {
+                candidate = next_day_start(candidate)?;
+                continue;
+            }
+            if !self.hours[usize::try_from(candidate.hour()).ok()?] {
+                candidate = next_hour_start(candidate)?;
+                continue;
+            }
+            if !self.minutes[usize::try_from(candidate.minute()).ok()?] {
+                candidate += TimeDelta::minutes(1);
+                continue;
+            }
+            match tz.from_local_datetime(&candidate) {
+                LocalResult::Single(local) => return Some(local.with_timezone(&Utc)),
+                LocalResult::Ambiguous(earlier, _) => {
+                    return Some(earlier.with_timezone(&Utc));
+                }
+                // 这个墙上时间被夏令时跳过了：继续找下一个匹配的分钟。
+                LocalResult::None => {
+                    candidate += TimeDelta::minutes(1);
+                }
+            }
+        }
+        None
+    }
+
+    fn next_after_local(&self, now: NaiveDateTime) -> Option<NaiveDateTime> {
         let mut candidate = now.with_second(0)?.with_nanosecond(0)? + TimeDelta::minutes(1);
         let horizon = candidate + TimeDelta::days(366 * 10);
 
@@ -134,7 +201,7 @@ impl CronSchedule {
             .unwrap_or(false)
     }
 
-    fn day_matches(&self, candidate: DateTime<Utc>) -> bool {
+    fn day_matches(&self, candidate: NaiveDateTime) -> bool {
         let dom = usize::try_from(candidate.day())
             .ok()
             .and_then(|day| day.checked_sub(1))
@@ -151,6 +218,37 @@ impl CronSchedule {
             dom && dow
         }
     }
+}
+
+/// 解析 IANA 时区；`UTC` 也走同一张表（chrono-tz）。
+pub fn parse_timezone(name: &str) -> Result<Tz, CronError> {
+    name.trim()
+        .parse::<Tz>()
+        .map_err(|_| CronError::UnknownTimezone(name.to_owned()))
+}
+
+/// 时区是否合法（API 校验 400 `invalid_timezone` 用）。
+#[must_use]
+pub fn timezone_is_valid(name: &str) -> bool {
+    parse_timezone(name).is_ok()
+}
+
+/// 自动化时钟上的日期（"名称 — 2026-11-28" 的标题用）。
+///
+/// 时区坏了退回 UTC：一行脏数据不该让调度整条停摆。
+#[must_use]
+pub fn local_date(timezone: &str, now: DateTime<Utc>) -> String {
+    let tz = parse_timezone(timezone).unwrap_or(Tz::UTC);
+    now.with_timezone(&tz).format("%Y-%m-%d").to_string()
+}
+
+/// `next_after` 的时区版：解析 + 计算，供 store/API 共用。
+pub fn next_run_in_timezone(
+    cron: &str,
+    timezone: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, CronError> {
+    CronSchedule::parse(cron)?.next_after_in_timezone(now, timezone)
 }
 
 fn parse_field(
@@ -227,27 +325,24 @@ fn parse_number(raw: &str, field: &'static str) -> Result<u32, CronError> {
 }
 
 /// 下一个月第一天的 00:00。
-fn next_month_start(time: DateTime<Utc>) -> Option<DateTime<Utc>> {
+fn next_month_start(time: NaiveDateTime) -> Option<NaiveDateTime> {
     let (year, month) = if time.month() == 12 {
         (time.year().checked_add(1)?, 1)
     } else {
         (time.year(), time.month() + 1)
     };
-    NaiveDate::from_ymd_opt(year, month, 1)?
-        .and_hms_opt(0, 0, 0)
-        .map(|naive| naive.and_utc())
+    NaiveDate::from_ymd_opt(year, month, 1)?.and_hms_opt(0, 0, 0)
 }
 
 /// 下一天 00:00。
-fn next_day_start(time: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    time.date_naive()
+fn next_day_start(time: NaiveDateTime) -> Option<NaiveDateTime> {
+    time.date()
         .checked_add_days(Days::new(1))?
         .and_hms_opt(0, 0, 0)
-        .map(|naive| naive.and_utc())
 }
 
 /// 下一个整点（23:xx → 次日 00:00）。
-fn next_hour_start(time: DateTime<Utc>) -> Option<DateTime<Utc>> {
+fn next_hour_start(time: NaiveDateTime) -> Option<NaiveDateTime> {
     Some(time.with_minute(0)?.with_second(0)?.with_nanosecond(0)? + TimeDelta::hours(1))
 }
 
@@ -435,6 +530,68 @@ mod tests {
         assert_eq!(
             next("59 23 31 12 *", "2026-11-27T00:00:00Z"),
             at("2026-12-31T23:59:00Z")
+        );
+    }
+
+    // ------------------------------------------------------- IANA 时区 / 夏令时
+
+    fn next_in(cron: &str, timezone: &str, now: &str) -> DateTime<Utc> {
+        next_run_in_timezone(cron, timezone, at(now))
+            .expect("时区应当合法")
+            .expect("应当有下一次触发")
+    }
+
+    #[test]
+    fn new_york_keeps_local_nine_across_spring_forward() {
+        // 2026-03-08 02:00 EST → EDT。前一天当地 09:00 = 14:00Z，
+        // 当天当地 09:00 = 13:00Z：UTC 时刻提前了一小时，当地钟点不变。
+        assert_eq!(
+            next_in("0 9 * * *", "America/New_York", "2026-03-07T14:00:00Z"),
+            at("2026-03-08T13:00:00Z")
+        );
+    }
+
+    #[test]
+    fn new_york_keeps_local_nine_across_fall_back() {
+        // 2026-11-01 02:00 EDT → EST。前一天当地 09:00 = 13:00Z，
+        // 当天当地 09:00 = 14:00Z。
+        assert_eq!(
+            next_in("0 9 * * *", "America/New_York", "2026-10-31T13:00:00Z"),
+            at("2026-11-01T14:00:00Z")
+        );
+    }
+
+    #[test]
+    fn nonexistent_local_time_is_skipped_not_invented() {
+        // 2026-03-08 02:00→03:00，当地 02:30 不存在；顺延到 03-09 02:30 EDT
+        // （= 06:30Z），不能返回一个不存在的墙上时间。
+        assert_eq!(
+            next_in("30 2 * * *", "America/New_York", "2026-03-08T06:59:00Z"),
+            at("2026-03-09T06:30:00Z")
+        );
+    }
+
+    #[test]
+    fn invalid_timezone_is_rejected() {
+        assert_eq!(
+            parse_timezone("Mars/Olympus"),
+            Err(CronError::UnknownTimezone("Mars/Olympus".to_owned()))
+        );
+        assert!(!timezone_is_valid("Not/AZone"));
+        assert!(timezone_is_valid("UTC"));
+        assert!(timezone_is_valid("Asia/Shanghai"));
+    }
+
+    #[test]
+    fn local_date_uses_the_automation_clock() {
+        // 2026-11-28T01:00Z 在纽约仍是 11-27。
+        assert_eq!(
+            local_date("America/New_York", at("2026-11-28T01:00:00Z")),
+            "2026-11-27"
+        );
+        assert_eq!(
+            local_date("Asia/Shanghai", at("2026-11-28T01:00:00Z")),
+            "2026-11-28"
         );
     }
 }
