@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { mapSnapshotToStockQuote, fetchCompanyOverview, fetchAnalystData } from '../utils/api';
 import { useQuote } from '@/lib/quotes';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { isIndexFamilySpelling, isUSEquity } from '@/lib/bars/exchanges';
 import { fetchMarketStatus } from '@/lib/marketUtils';
 import type { StockInfo, RealTimePrice, SnapshotData } from '@/types/market';
@@ -56,9 +57,15 @@ export function useStockData({
     selectedStock,
     streamsLive,
 }: UseStockDataOptions): UseStockDataReturn {
+    // Quotes and market status are /market-data upstreams. With the `market`
+    // feature off they answer 503, so this page does not ask; the header/quote
+    // panel simply has no figures to show.
+    const marketEnabled = useFeatureEnabled('market');
     // 1. Stock Quote & Snapshot — sourced from the unified quote layer so this
     //    symbol shares one cache entry (and one poll) with the sidebar watchlist
     //    / portfolio showing it, and stays consistent with WS write-through.
+    // (The quote layer is gated on the `market` feature centrally; this hook
+    // only gates its own market-status read.)
     const { quote, isLoading: quoteLoading } = useQuote(selectedStock, {
         isIndex: isIndexFamilySpelling(selectedStock),
         // The socket streams US equities only, so it stands in for the poll
@@ -106,6 +113,7 @@ export function useStockData({
     const { data: marketStatus = null } = useQuery<MarketStatusData | null>({
         queryKey: ['dashboard', 'marketStatus'], // Matches cached value from useDashboardData
         queryFn: fetchMarketStatus,
+        enabled: marketEnabled,
         refetchInterval: 60000,
         refetchIntervalInBackground: false,
         staleTime: 30000,

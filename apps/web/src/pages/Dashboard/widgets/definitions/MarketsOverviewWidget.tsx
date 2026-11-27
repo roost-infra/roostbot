@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { LineChart } from 'lucide-react';
+import { FeatureOff } from '@/components/FeatureOff';
 import IndexMovementCard from '../../components/IndexMovementCard';
 import { useDashboardContext } from '../framework/DashboardDataContext';
 import { registerWidget } from '../framework/WidgetRegistry';
@@ -22,6 +24,10 @@ const COMPACT_WIDTH_PX = 640;
 function MarketsOverviewWidget({ instance }: WidgetRenderProps<MarketsOverviewConfig>) {
   const { t } = useTranslation();
   const { dashboard } = useDashboardContext();
+  // The index cards sit directly on /market-data; with the market feature off
+  // that upstream answers 503, so the widget says "not enabled" instead of
+  // drawing five empty tiles.
+  const marketEnabled = useFeatureEnabled('market');
 
   useWidgetContextExport(instance.id, {
     full: () => {
@@ -68,6 +74,14 @@ function MarketsOverviewWidget({ instance }: WidgetRenderProps<MarketsOverviewCo
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  if (!marketEnabled) {
+    return (
+      <div ref={containerRef} className="h-full">
+        <FeatureOff hint={t('dashboard.widgets.marketsOverview.notEnabled')} />
+      </div>
+    );
+  }
 
   return (
     <div ref={containerRef} className="h-full">

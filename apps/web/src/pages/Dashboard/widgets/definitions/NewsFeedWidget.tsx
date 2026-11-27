@@ -432,6 +432,9 @@ function NewsFeedWidget({ instance, updateConfig }: WidgetRenderProps<NewsFeedCo
 
 registerWidget<NewsFeedConfig>({
   type: 'news.feed',
+  // /news answers 503 until a news provider is configured, so the dashboard
+  // leaves this widget unmounted (and unfetched) while the flag is off.
+  requiredFeature: 'news',
   titleKey: 'dashboard.widgets.newsFeed.title',
   cardTitleKey: 'dashboard.widgets.newsFeed.cardTitle',
   descriptionKey: 'dashboard.widgets.newsFeed.description',

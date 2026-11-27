@@ -13,6 +13,7 @@
 import { useCallback, useMemo } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/queryKeys';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { getQuoteBatcher, quoteKey, type QuoteRow } from './quoteBatcher';
 
 export interface UseQuotesOptions {
@@ -49,6 +50,14 @@ export function useQuotes(symbols: string[], options: UseQuotesOptions = {}): Us
     refetchInterval = DEFAULT_REFETCH_MS,
   } = options;
   const queryClient = useQueryClient();
+  // The quote layer has exactly one upstream: /market-data snapshots. When the
+  // `market` capability is off, that upstream is unconfigured and answers 503,
+  // so no quote read is allowed to start — whichever surface asked (dashboard
+  // index row, watchlist, portfolio, automation price watch, MarketView). One
+  // gate here covers them all instead of a per-call-site option that a new
+  // consumer could forget.
+  const marketEnabled = useFeatureEnabled('market');
+  const fetching = enabled && marketEnabled;
 
   const keys = useMemo(() => {
     const seen = new Set<string>();
@@ -67,9 +76,9 @@ export function useQuotes(symbols: string[], options: UseQuotesOptions = {}): Us
     queries: keys.map((key) => ({
       queryKey: queryKeys.quote.detail(key),
       queryFn: () => getQuoteBatcher(queryClient).request(key, { isIndex }),
-      enabled,
+      enabled: fetching,
       staleTime,
-      refetchInterval: enabled ? refetchInterval : (false as const),
+      refetchInterval: fetching ? refetchInterval : (false as const),
       refetchIntervalInBackground: false,
     })),
   });
@@ -87,8 +96,8 @@ export function useQuotes(symbols: string[], options: UseQuotesOptions = {}): Us
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signature, keys]);
 
-  const isLoading = results.some((r) => r.isLoading);
-  const isFetching = results.some((r) => r.isFetching);
+  const isLoading = fetching && results.some((r) => r.isLoading);
+  const isFetching = fetching && results.some((r) => r.isFetching);
 
   const refetch = useCallback(() => {
     keys.forEach((key) => {
@@ -96,8 +105,18 @@ export function useQuotes(symbols: string[], options: UseQuotesOptions = {}): Us
     });
   }, [keys, queryClient]);
 
-  return { quotes, isLoading, isFetching, refetch };
+  return {
+    // Fail closed on the flag, not just on fetching: a row cached before the
+    // capability was switched off must not keep pricing a surface.
+    quotes: marketEnabled ? quotes : EMPTY_QUOTES,
+    isLoading,
+    isFetching,
+    refetch,
+  };
 }
+
+/** The map a feature-off quote layer exposes: nothing priced. */
+const EMPTY_QUOTES: Record<string, QuoteRow | undefined> = {};
 
 export interface UseQuoteOptions extends UseQuotesOptions {}
 

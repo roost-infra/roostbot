@@ -3,6 +3,9 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { renderWithProviders } from '@/test/utils';
 import type { MarketBotDetail, MarketBotListResponse, MarketInstallsResponse } from '../api';
 
+// The bot market is feature-gated; this file renders it with marketplace on.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+
 vi.mock('../hooks', () => ({
   useMarketBots: vi.fn(),
   useMyMarketInstalls: vi.fn(),

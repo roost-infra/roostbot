@@ -3,7 +3,7 @@
  */
 import { api, type RequestConfig } from '@/api/client';
 import { authSessionCheck } from '@/lib/authResets';
-import type { Thread } from '@/types/api';
+import type { Thread, ThreadShareStatus } from '@/types/api';
 import type { WakeupCancelResponse, WakeupsResponse } from '@/types/wakeups';
 import type { CommandStopResponse, CommandsResponse } from '@/types/commands';
 
@@ -252,15 +252,41 @@ export function updateThreadTitle(threadId: string, title: string | null) {
 
 // --- Streaming (fetch + ReadableStream; the API client does not stream) ---
 
+/** The status a thread that was never shared has. */
+const NOT_SHARED: ThreadShareStatus = {
+  is_shared: false,
+  share_token: '',
+  share_url: '',
+  permissions: {},
+};
+
 /**
- * Get current share status for a thread
+ * Get current share status for a thread.
+ *
+ * "Never shared" is the normal state, not a failure: the endpoint used to
+ * answer 404 for it and the backend is moving to a 200 `{share: null}`. Both
+ * are read as the empty status here, so the header/panel shows the off state
+ * instead of a load error (the caller's retry button and toast are for real
+ * failures only).
  * @param {string} threadId
- * @returns {Promise<Object>} { is_shared, share_token, share_url, permissions }
+ * @returns {Promise<ThreadShareStatus>} { is_shared, share_token, share_url, permissions }
  */
-export async function getThreadShareStatus(threadId: string) {
+export async function getThreadShareStatus(threadId: string): Promise<ThreadShareStatus> {
   if (!threadId) throw new Error('Thread ID is required');
-  const { data } = await api.get(`/api/v1/threads/${threadId}/share`);
-  return data;
+  try {
+    const { data } = await api.get(`/api/v1/threads/${threadId}/share`);
+    // `{share: null}` is the same "not shared" answer in the newer shape.
+    if (data && typeof data === 'object' && 'share' in data && data.share == null) {
+      return { ...NOT_SHARED };
+    }
+    return data as ThreadShareStatus;
+  } catch (err) {
+    const status = err as { status?: number; response?: { status?: number } };
+    if (status.status === 404 || status.response?.status === 404) {
+      return { ...NOT_SHARED };
+    }
+    throw err;
+  }
 }
 
 /**

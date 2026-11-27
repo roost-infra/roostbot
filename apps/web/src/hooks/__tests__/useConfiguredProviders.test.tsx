@@ -18,6 +18,9 @@ const h = vi.hoisted(() => ({
   status: (_provider: string): Record<string, unknown> => ({ connected: false }),
 }));
 
+// Subscription statuses are feature-gated; this file pins the provider list
+// with OAuth configured.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
 vi.mock('@/hooks/useApiKeys', () => ({
   useApiKeys: () => ({ isLoading: false, apiKeys: { byok_enabled: true, providers: h.keys } }),
 }));

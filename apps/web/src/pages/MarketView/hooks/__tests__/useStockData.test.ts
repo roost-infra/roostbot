@@ -17,6 +17,8 @@ const quoteState = vi.hoisted(() => ({
   calls: [] as Array<{ symbol: string | null; options: Record<string, unknown> }>,
 }));
 
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+
 vi.mock('@/lib/quotes', () => ({
   useQuote: (symbol: string | null, options: Record<string, unknown>) => {
     quoteState.calls.push({ symbol, options });

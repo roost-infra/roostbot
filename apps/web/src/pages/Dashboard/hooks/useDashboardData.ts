@@ -8,6 +8,7 @@ import {
   type DashboardMarket,
 } from '../utils/markets';
 import { useLocale } from '@/hooks/useLocale';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { useQuotes } from '@/lib/quotes';
 import { fetchMarketStatus } from '@/lib/marketUtils';
 import type { IndexData, SparklinePoint } from '@/types/market';
@@ -71,7 +72,15 @@ function flattenNewsPages(
  * the server cache and hit upstream directly, so we stop polling once the user
  * scrolls past page 1.
  */
-function useInfiniteNewsFeed(queryKey: (string | null)[], provider?: string, enabled = true) {
+function useInfiniteNewsFeed(
+  queryKey: (string | null)[],
+  provider?: string,
+  enabled = true,
+  // Whether the news feature is on, apart from the per-request `enabled` above
+  // (which also waits on CN eligibility). Off, nothing is requested and nothing
+  // reports itself as loading: the dashboard hides the news surface instead.
+  featureOn = true,
+) {
   const query = useInfiniteQuery({
     queryKey,
     queryFn: ({ pageParam }) => getNews({ limit: 50, provider, cursor: pageParam }),
@@ -86,8 +95,9 @@ function useInfiniteNewsFeed(queryKey: (string | null)[], provider?: string, ena
   const items = useMemo<NewsItem[]>(() => flattenNewsPages(query.data?.pages), [query.data]);
   return {
     items,
-    // A feed held back until its provider is decided is still loading.
-    isLoading: query.isLoading || (!enabled && !query.data),
+    // A feed held back until its provider is decided is still loading; a feed
+    // whose feature is off is not waiting for anything, it is hidden.
+    isLoading: query.isLoading || (featureOn && !enabled && !query.data),
     hasNextPage: !!query.hasNextPage,
     isFetchingNextPage: query.isFetchingNextPage,
     fetchNextPage: () => {
@@ -103,10 +113,18 @@ function useInfiniteNewsFeed(queryKey: (string | null)[], provider?: string, ena
  */
 export function useDashboardData(market: DashboardMarket = DEFAULT_DASHBOARD_MARKET): DashboardData {
   const locale = useLocale();
-  // 1. Market Status (Polls every 60s, cached globally)
+  // Both upstreams are optional capabilities. The flags decide whether the page
+  // may call them at all: their endpoints answer 503 until an operator
+  // configures a provider, and a dashboard must not turn that into a wall of
+  // failed requests. `market` is absent from old backends, so it reads as off.
+  const marketEnabled = useFeatureEnabled('market');
+  const newsEnabled = useFeatureEnabled('news');
+  // 1. Market Status (Polls every 60s, cached globally). Gated: with `market`
+  //    off this endpoint is a guaranteed 503, so the query never starts.
   const { data: marketStatus = null } = useQuery<MarketStatusData | null>({
     queryKey: ['dashboard', 'marketStatus'],
     queryFn: fetchMarketStatus,
+    enabled: marketEnabled,
     refetchInterval: 60000,
     refetchIntervalInBackground: false,
     staleTime: 30000,
@@ -122,6 +140,8 @@ export function useDashboardData(market: DashboardMarket = DEFAULT_DASHBOARD_MAR
 
   // Index price/change flows through the shared quote layer (['quote', NORM]),
   // so an index viewed in MarketView and shown here shares one cache entry.
+  // The layer itself is gated on the `market` feature, so no snapshots request
+  // goes out from here when market data is not configured.
   const { quotes: indexQuotes, isLoading: indexQuotesLoading } = useQuotes(indexSymbols, {
     isIndex: true,
     staleTime: 10000,
@@ -146,6 +166,9 @@ export function useDashboardData(market: DashboardMarket = DEFAULT_DASHBOARD_MAR
       }));
       return Object.fromEntries(entries);
     },
+    // Intraday series: the same `/market-data/intraday/*` upstream as the
+    // quotes, so the same feature gate — no sparkline fetch when market is off.
+    enabled: marketEnabled,
     refetchInterval: indexRefetch,
     refetchIntervalInBackground: false,
     staleTime: 10000,
@@ -179,12 +202,16 @@ export function useDashboardData(market: DashboardMarket = DEFAULT_DASHBOARD_MAR
   const cnNewsEligible = useCnNewsEligibility();
   const newsProvider = cnNewsEligible ? 'tushare' : undefined;
   const news = useInfiniteNewsFeed(
-    ['dashboard', 'news', newsProvider ?? null], newsProvider, cnNewsEligible !== null,
+    ['dashboard', 'news', newsProvider ?? null],
+    newsProvider,
+    newsEnabled && cnNewsEligible !== null,
+    newsEnabled,
   );
 
   // 4. Curated "Top" Feed (TickerTick) — cursor-paginated for infinite scroll,
-  //    also kept warm server-side.
-  const curated = useInfiniteNewsFeed(['dashboard', 'curatedNews'], 'tickertick');
+  //    also kept warm server-side. Gated by the same `news` flag: the backend
+  //    serves 503 for every /news route until a provider is configured.
+  const curated = useInfiniteNewsFeed(['dashboard', 'curatedNews'], 'tickertick', newsEnabled, newsEnabled);
 
   return {
     market,

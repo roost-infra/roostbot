@@ -6,6 +6,8 @@ import { ErrorBanner } from '@/components/ui/error-banner';
 import { ListSkeleton } from '@/components/mcp/McpPrimitives';
 import { EmptyState } from '@/pages/Plugins/components/EmptyState';
 import { failureText } from '@/lib/failureText';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
+import { FeatureOff } from '@/components/FeatureOff';
 import { useDebouncedValue } from '@/lib/useDebouncedValue';
 import { useMarketBots, useMyMarketInstalls } from './hooks';
 import { BotCard } from './components/BotCard';
@@ -36,6 +38,10 @@ function Store() {
 
   // Every keystroke rekeys nothing: the request follows the rested text only.
   const restedQuery = useDebouncedValue(query.trim(), 250);
+  // /market/bots is the `marketplace` capability. With it off the reads below
+  // stay idle and the page explains itself, rather than showing an empty grid
+  // or a load failure.
+  const marketplaceEnabled = useFeatureEnabled('marketplace');
   const bots = useMarketBots(restedQuery, category);
   const installs = useMyMarketInstalls(view === 'installed');
 
@@ -84,6 +90,23 @@ function Store() {
       ? iso
       : date.toLocaleDateString(i18n.language);
   };
+
+  if (!marketplaceEnabled) {
+    return (
+      <div className="store-page">
+        <div className="chrome-drag-strip" aria-hidden="true" />
+        <div className="store-scroll">
+          <div className="store-container">
+            <header className="store-header">
+              <h1 className="store-title">{t('store.title')}</h1>
+              <p className="store-tagline">{t('store.tagline')}</p>
+            </header>
+            <FeatureOff hint={t('store.notEnabled')} />
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="store-page">

@@ -11,6 +11,8 @@ import { useTranslation } from 'react-i18next';
 import { Loader } from '@/components/ui/loader';
 import { quoteKey } from '@/lib/quotes/quoteBatcher';
 import { useQuotes } from '@/lib/quotes';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
+import { FeatureOff } from '@/components/FeatureOff';
 import './CnEtfHeatmap.css';
 
 interface EtfRow {
@@ -84,9 +86,20 @@ export default function CnEtfHeatmap() {
   const { t, i18n } = useTranslation();
   const zh = i18n.language.toLowerCase().startsWith('zh');
   const symbols = useMemo(() => ROWS.flatMap((row) => row.items.map((item) => item.symbol)), []);
-  const { quotes, isLoading } = useQuotes(symbols, { staleTime: 15_000, refetchInterval: 30_000 });
+  // The board's colours come from /market-data snapshots. The quote layer is
+  // gated on the `market` feature, so nothing is requested when it is off; the
+  // board then says so instead of painting an empty grid.
+  const marketEnabled = useFeatureEnabled('market');
+  const { quotes, isLoading } = useQuotes(symbols, {
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+  });
 
   const nameOf = (item: EtfItem) => (zh ? item.nameZh : item.nameEn);
+
+  if (!marketEnabled) {
+    return <FeatureOff />;
+  }
 
   return (
     <div className="cn-etf" data-testid="cn-etf-heatmap">

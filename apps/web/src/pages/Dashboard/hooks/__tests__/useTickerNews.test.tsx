@@ -6,6 +6,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useTickerNews } from '../useTickerNews';
 
 vi.mock('../../utils/api', () => ({ getNews: vi.fn() }));
+// The feed is gated on the `news` flag; this file pins its polling.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
 import { getNews } from '../../utils/api';
 
 const mockGetNews = getNews as Mock;

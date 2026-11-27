@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { getNews } from '../utils/api';
 import {
   type DashboardNewsItem,
@@ -29,6 +30,9 @@ export function useTickerNews(rows: TickerRow[], cacheKey: string, provider: str
   // providers' feeds never serve each other's articles.
   const tickerKey = [...tickers].sort().join(',');
   const hasTickers = tickers.length > 0;
+  // Portfolio/watchlist news is the same /news upstream as the market feed.
+  // Gate it on the `news` flag: with it off every request would 503.
+  const newsEnabled = useFeatureEnabled('news');
 
   const query = useQuery<TickerNewsItem[]>({
     queryKey: ['dashboard', 'tickerNews', cacheKey, provider, tickerKey],
@@ -36,14 +40,14 @@ export function useTickerNews(rows: TickerRow[], cacheKey: string, provider: str
       const data = await getNews({ tickers, limit: 50, provider });
       return data.results?.length > 0 ? mapNewsResults(data.results) : [];
     },
-    enabled: hasTickers,
+    enabled: newsEnabled && hasTickers,
     staleTime: NEWS_STALE_MS,
     refetchInterval: NEWS_POLL_INTERVAL_MS,
     refetchIntervalInBackground: false,
   });
 
   return {
-    items: hasTickers ? (query.data ?? []) : [],
-    loading: hasTickers && query.isLoading,
+    items: newsEnabled && hasTickers ? (query.data ?? []) : [],
+    loading: newsEnabled && hasTickers && query.isLoading,
   };
 }

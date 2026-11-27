@@ -29,6 +29,14 @@ vi.mock('@/lib/marketUtils', async (importOriginal) => ({
   fetchMarketStatus: vi.fn(),
 }));
 
+// Every flag reads on: this file pins the data plumbing when the capabilities
+// are configured. The gates themselves have their own file.
+vi.mock('@/hooks/useFeatures', () => ({
+  useFeatureEnabled: () => true,
+  useFeatures: () => ({ isPending: false, data: [] }),
+  isFeatureEnabled: () => true,
+}));
+
 import { getNews, getIndex } from '../../utils/api';
 import { getSnapshotIndexes } from '@/lib/quotes/snapshotApi';
 import { fetchMarketStatus } from '@/lib/marketUtils';

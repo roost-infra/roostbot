@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+
 vi.mock('@/lib/quotes', () => ({
   useQuotes: () => ({
     quotes: {

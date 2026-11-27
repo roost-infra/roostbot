@@ -24,6 +24,8 @@ class FakeWebSocket {
 }
 
 vi.mock('@/lib/authToken', async (orig) => ({ ...(await orig<object>()), getAccessToken: async () => null }));
+// The socket is gated on the `market` flag; this file pins the day figures.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
 
 import useMarketDataWS from '../useMarketDataWS';
 

@@ -22,6 +22,9 @@ vi.mock('@/lib/quotes/snapshotApi', () => ({
   getSnapshotIndexes: vi.fn(),
 }));
 
+// Live quotes are gated on the `market` flag; this file pins the price math.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+
 import { getPortfolio } from '../../utils/api';
 import { getSnapshotStocks } from '@/lib/quotes/snapshotApi';
 

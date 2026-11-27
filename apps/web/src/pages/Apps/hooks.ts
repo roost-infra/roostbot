@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
+import { useFeatureEnabled } from '@/hooks/useFeatures';
+
 import {
   clearComposioKey,
   connectConnectedApp,
@@ -10,9 +12,15 @@ import {
 } from './api';
 
 export function useConnectedApps() {
+  // /connected-apps answers 503 while the integration is unconfigured, so the
+  // feature flag decides whether any surface reads it at all. Sharing the hook
+  // means every consumer (Apps, bot grants, the in-chat connect card) is gated
+  // by this one check instead of each remembering to be.
+  const enabled = useFeatureEnabled('connected_apps');
   return useQuery({
     queryKey: connectedAppsKeys.all,
     queryFn: getConnectedApps,
+    enabled,
     staleTime: 30_000,
   });
 }

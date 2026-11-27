@@ -2,6 +2,8 @@ import React, { type ReactElement, type ReactNode } from 'react';
 import { render, renderHook, type RenderOptions } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router';
+import { queryKeys } from '@/lib/queryKeys';
+import type { FeatureState } from '@/types/api';
 
 function createTestQueryClient() {
   return new QueryClient({
@@ -10,6 +12,26 @@ function createTestQueryClient() {
       mutations: { retry: false },
     },
   });
+}
+
+/**
+ * Prime a client's feature-flag cache with exactly the flags listed as on.
+ * Anything else reads off (the real hook fails closed), and -- because the
+ * primed data is fresh -- no /features request is attempted.
+ */
+function seedFeatures(client: QueryClient, enabled: readonly string[]): QueryClient {
+  const features: FeatureState[] = enabled.map((key) => ({
+    key,
+    label: key,
+    description: '',
+    tradeoffs: null,
+    enabled: true,
+    gate: 'none',
+    min_tier: null,
+    user_override: null,
+  }));
+  client.setQueryData(queryKeys.features.list(), features);
+  return client;
 }
 
 function createWrapper(queryClient: QueryClient, route = '/') {
@@ -41,4 +63,4 @@ export function renderHookWithProviders<TResult>(hook: () => TResult, { route = 
   return { ...renderHook(hook, { wrapper, ...options }), queryClient: client };
 }
 
-export { createTestQueryClient };
+export { createTestQueryClient, seedFeatures };

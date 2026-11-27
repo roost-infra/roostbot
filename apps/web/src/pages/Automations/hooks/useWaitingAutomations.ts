@@ -30,8 +30,14 @@ export function useWaitingAutomations(
   const enabled = isValidUuid(threadId) && active;
   const { data, isError } = useQuery({
     queryKey: queryKeys.automations.waiting(enabled ? threadId : ''),
-    queryFn: async () =>
-      (await listRecentRuns({ thread_id: threadId, status: 'waiting', limit: 10 })).data.executions,
+    queryFn: async () => {
+      const { data } = await listRecentRuns({ thread_id: threadId, status: 'waiting', limit: 10 });
+      // A deployment without the run feed (or one that answers without the
+      // array) used to make this queryFn resolve `undefined`, which React Query
+      // reports as "Query data cannot be undefined". An absent list IS the
+      // answer: nothing is waiting.
+      return data?.executions ?? [];
+    },
     enabled,
     retry: false,
     refetchInterval: (q) =>
