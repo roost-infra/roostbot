@@ -188,6 +188,17 @@ impl ThreadStore for PgThreadStore {
             .await
             .map_err(|err| db_error(&err))
     }
+
+    /// 每条 turn 的首个 seq：一条 `group by turn_id` 的聚合，不读整条线程。
+    ///
+    /// `min(seq)` 的升序就是回合的阅读顺序，与 `derive_turns` 的 `turn_index`
+    /// 同源（1 起）。空线程返回空表（不是 NotFound）。
+    async fn turn_start_seqs(&self, thread_id: ThreadId) -> Result<Vec<(TurnId, u64)>, StoreError> {
+        ItemRepo::turn_start_seqs(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError> {
         match event {
             // turn 没有独立的表：起跑时保证 run 行存在（items.run_id 有外键）。

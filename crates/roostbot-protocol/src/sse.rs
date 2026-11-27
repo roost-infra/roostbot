@@ -182,6 +182,7 @@ mod tests {
                 usage: None,
                 cache_hit_ratio: None,
                 next_turn_queued: false,
+                token_totals: None,
             },
         );
         let text = format!("{}{}", encode_frame(&a), encode_frame(&b));

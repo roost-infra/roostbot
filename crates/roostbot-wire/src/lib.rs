@@ -14,21 +14,43 @@ use roostbot_core::TurnId;
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, TurnStatus};
 use roostbot_protocol::notification::{Frame, Notification};
 
+/// 流式正文 item 的线上类型名（`item_delta.kind`）。
+///
+/// 与 `ItemKind::AgentMessage{…}.type_name()` 逐字同值（由
+/// `item_delta_carries_the_streamed_item_kind` 测试绑住）。写成常量是因为
+/// `type_name` 取 `&self`，不能出现在常量表达式里；改协议判别值必须同时改这里。
+const STREAMED_TEXT_KIND: &str = "agent_message";
+
+/// 正在流式输出的文本 item。
+///
+/// 映射器**知道**当前打开的是哪个 item（它是从 `ItemKind` 建出来的），所以
+/// `item_delta.kind` 由这里给，客户端不必自己维护"item_id → 类型"的映射
+/// ——乱序或重连后那份映射会错。
+#[derive(Debug)]
+struct OpenText {
+    id: ItemId,
+    text: String,
+    /// 这个 item 的线上类型名（`item_delta.kind` 原样用它）。
+    kind: &'static str,
+}
+
 /// 把内部事件流映射成帧流。
 #[derive(Debug)]
 pub struct WireMapper {
     scope: AgentScope,
     turn_id: TurnId,
     seq: u64,
-    /// 正在流式输出的文本 item（id + 已累积的文本）。
-    open_text: Option<(ItemId, String)>,
+    /// 正在流式输出的文本 item。
+    open_text: Option<OpenText>,
     /// 计划 item 的 id：同一回合内反复更新同一个 item。
     plan_item: Option<ItemId>,
-    /// 尚未作答的审批 item：id → (reason, payload)。
+    /// 尚未作答的审批 item：id → (reason, action, payload)。
     ///
     /// `ApprovalResolved` 只带 decision，`item_updated` 要交完整快照
     /// （落库时整条 payload 会被替换），所以得在这里记住原件。
-    open_approvals: std::collections::BTreeMap<ItemId, (String, serde_json::Value)>,
+    /// `action`（工具名）也在原件里：作答帧必须与请求帧给同一个工具名，
+    /// 否则前端会在作答时把卡片判成另一种。
+    open_approvals: std::collections::BTreeMap<ItemId, (String, String, serde_json::Value)>,
     /// 回合边界是否取到了 queued prompt（进 `turn_completed.next_turn_queued`）。
     ///
     /// 由 `InboxSpliced { disposition: Claimed }` 置位；`TurnCompleted` 读取。
@@ -64,12 +86,13 @@ impl WireMapper {
                 }));
             }
             AgentEvent::TextDelta { text } => {
-                let item_id = if let Some((id, buffer)) = &mut self.open_text {
-                    buffer.push_str(text);
-                    *id
-                } else {
+                if self.open_text.is_none() {
                     let id = ItemId::now();
-                    self.open_text = Some((id, text.clone()));
+                    self.open_text = Some(OpenText {
+                        id,
+                        text: String::new(),
+                        kind: STREAMED_TEXT_KIND,
+                    });
                     out.push(self.frame(Notification::ItemStarted {
                         item: self.item(
                             id,
@@ -79,11 +102,17 @@ impl WireMapper {
                             },
                         ),
                     }));
-                    id
+                }
+                let (item_id, kind) = {
+                    let open = self.open_text.as_mut().expect("上面刚保证有打开的 item");
+                    open.text.push_str(text);
+                    (open.id, open.kind)
                 };
                 out.push(self.frame(Notification::ItemDelta {
                     item_id,
                     delta: text.clone(),
+                    // 类型名来自这条 item 本身，不是客户端的猜测。
+                    kind: kind.to_owned(),
                 }));
             }
             AgentEvent::Reasoning { text } => {
@@ -181,13 +210,14 @@ impl WireMapper {
                 let id = ItemId::from_uuid(approval_id.as_uuid());
                 let reason = format!("需要确认 {action}");
                 self.open_approvals
-                    .insert(id, (reason.clone(), payload.clone()));
+                    .insert(id, (reason.clone(), action.clone(), payload.clone()));
                 out.push(self.frame(Notification::ItemStarted {
                     item: self.item(
                         id,
                         ItemStatus::Started,
                         ItemKind::ApprovalRequest {
                             reason,
+                            action: action.clone(),
                             payload: payload.clone(),
                             decision: None,
                         },
@@ -199,10 +229,10 @@ impl WireMapper {
                 decision,
             } => {
                 let id = ItemId::from_uuid(approval_id.as_uuid());
-                let (reason, payload) = self
+                let (reason, action, payload) = self
                     .open_approvals
                     .remove(&id)
-                    .unwrap_or_else(|| (String::new(), serde_json::Value::Null));
+                    .unwrap_or_else(|| (String::new(), String::new(), serde_json::Value::Null));
                 // 同一个 item id 的 `item_updated`，不新建 item（契约 §7）。
                 out.push(self.frame(Notification::ItemUpdated {
                     item: self.item(
@@ -210,6 +240,7 @@ impl WireMapper {
                         ItemStatus::Completed,
                         ItemKind::ApprovalRequest {
                             reason,
+                            action,
                             payload,
                             decision: Some(decision.clone()),
                         },
@@ -225,6 +256,8 @@ impl WireMapper {
                         ItemStatus::Started,
                         ItemKind::ApprovalRequest {
                             reason: reason.clone(),
+                            // 打断不是工具审批：没有工具名，显式空串。
+                            action: String::new(),
                             payload: payload.clone(),
                             decision: None,
                         },
@@ -271,6 +304,9 @@ impl WireMapper {
                     inbox_id: *item_id,
                     kind: kind.as_str().to_owned(),
                     disposition: disposition.as_str().to_owned(),
+                    // steer 的正文就是乐观行要显示的那一句话；回合边界的
+                    // queued 取走时引擎给的是空串（正文由新回合自己落 item）。
+                    text: text.clone(),
                 }));
             }
             AgentEvent::ContextCompacted {
@@ -337,6 +373,9 @@ impl WireMapper {
                     cache_hit_ratio: usage.cache_hit_ratio(),
                     // 回合边界取到了排队消息：本帧之后会自动开新回合。
                     next_turn_queued: self.next_turn_queued,
+                    // 前端 `run_end` 读的两个数：从同一个 `usage` 派生，
+                    // 不另记一套计数（两套数字迟早对不上）。
+                    token_totals: Some(roostbot_protocol::TokenTotals::from_usage(usage)),
                 }));
             }
         }
@@ -344,11 +383,15 @@ impl WireMapper {
     }
 
     fn close_text(&mut self) -> Vec<Frame> {
-        let Some((id, text)) = self.open_text.take() else {
+        let Some(open) = self.open_text.take() else {
             return Vec::new();
         };
         vec![self.frame(Notification::ItemCompleted {
-            item: self.item(id, ItemStatus::Completed, ItemKind::AgentMessage { text }),
+            item: self.item(
+                open.id,
+                ItemStatus::Completed,
+                ItemKind::AgentMessage { text: open.text },
+            ),
         })]
     }
 
@@ -644,6 +687,7 @@ mod tests {
             inbox_id: ack_id,
             kind,
             disposition,
+            text,
         } = &frames[1].notification
         else {
             panic!(
@@ -654,6 +698,7 @@ mod tests {
         assert_eq!(ack_id, &inbox_id);
         assert_eq!(kind, "steer");
         assert_eq!(disposition, "steered");
+        assert_eq!(text, "再去看看资产负债表", "P1.5 #3：回执带 steer 正文");
 
         // 没有队列 → turn_completed 的 next_turn_queued 为假。
         let frames = mapper.push(&AgentEventRecord::new(
@@ -820,6 +865,204 @@ mod compaction_tests {
         let json = serde_json::to_value(&frames[0]).unwrap();
         assert_eq!(json["usage"]["cache_read_tokens"], 768);
         assert_eq!(json["usage"]["cache_write_tokens"], 64);
+    }
+
+    // ------------------------------------------------------ P1.5 协议缺口
+
+    /// #1 的前半：流式正文的 `kind` 就是该 item 的类型名。
+    #[test]
+    fn item_delta_carries_the_streamed_item_kind() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::TextDelta {
+                text: "你".to_owned(),
+            },
+        ));
+        let Notification::ItemDelta { kind, delta, .. } = &frames[1].notification else {
+            panic!("第二帧必须是 item_delta，得到 {:?}", frames[1].notification);
+        };
+        assert_eq!(delta, "你");
+        assert_eq!(kind, "agent_message", "正文增量的 kind 是 item 类型名");
+        assert_eq!(
+            kind,
+            ItemKind::AgentMessage {
+                text: String::new()
+            }
+            .type_name(),
+            "映射器写的常量必须与协议的判别值同源"
+        );
+
+        // 序列化后客户端能直接读，不需要先看 item_started。
+        let json = serde_json::to_value(&frames[1]).unwrap();
+        assert_eq!(json["type"], "item_delta");
+        assert_eq!(json["kind"], "agent_message");
+    }
+
+    /// #1 的另一半：推理增量的 `kind` 是 `reasoning`（前端据此走"思考"分支）。
+    ///
+    /// 映射器目前把推理作为**快照**发（started + completed），不发 delta；
+    /// 所以这里断言的是线上词汇本身：`ItemKind::Reasoning.type_name()` 是前端
+    /// 需要认的第二个值。将来若改成流式，`kind` 直接取同一个 `type_name`。
+    #[test]
+    fn reasoning_delta_kind_is_reasoning() {
+        assert_eq!(
+            ItemKind::Reasoning {
+                text: String::new()
+            }
+            .type_name(),
+            "reasoning"
+        );
+        let delta = Notification::ItemDelta {
+            item_id: ItemId::now(),
+            delta: "想一想".to_owned(),
+            kind: ItemKind::Reasoning {
+                text: String::new(),
+            }
+            .type_name()
+            .to_owned(),
+        };
+        assert_eq!(serde_json::to_value(delta).unwrap()["kind"], "reasoning");
+    }
+
+    /// #2：审批 item 的 `action` 是工具名；请求帧与作答帧给同一个名字。
+    #[test]
+    fn approval_item_action_comes_from_the_requested_tool() {
+        let mut m = mapper();
+        let approval_id = roostbot_agent::approval::ApprovalId::now();
+        let mut frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ApprovalRequested {
+                approval_id,
+                action: "write_file".to_owned(),
+                payload: serde_json::json!({"path": "a.txt"}),
+            },
+        ));
+        frames.extend(m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::ApprovalResolved {
+                approval_id,
+                decision: "approve".to_owned(),
+            },
+        )));
+
+        let started = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::ItemStarted { item } => Some(item),
+                _ => None,
+            })
+            .expect("有 item_started");
+        let updated = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::ItemUpdated { item } => Some(item),
+                _ => None,
+            })
+            .expect("有 item_updated");
+        for item in [started, updated] {
+            let ItemKind::ApprovalRequest { reason, action, .. } = &item.kind else {
+                panic!("期望 approval_request，得到 {:?}", item.kind);
+            };
+            assert_eq!(action, "write_file", "action 必须是工具名");
+            assert_eq!(reason, "需要确认 write_file", "reason 保持人读的句子");
+            assert_ne!(action, reason, "action 不能退化成中文 reason");
+        }
+        // 落库/回放走的是序列化后的形状：`action` 必须在 JSON 顶层。
+        let json = serde_json::to_value(updated).unwrap();
+        assert_eq!(json["action"], "write_file");
+    }
+
+    /// #3：`inbox_spliced.text` 透传 steer 正文；回合边界的 queued 是空串。
+    #[test]
+    fn inbox_spliced_forwards_the_steer_text() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::InboxSpliced {
+                item_id: ItemId::now(),
+                kind: roostbot_agent::inbox::InboxKind::Steer,
+                disposition: roostbot_agent::inbox::InboxDisposition::Steered,
+                text: "再去看看资产负债表".to_owned(),
+            },
+        ));
+        let Notification::InboxSpliced {
+            text, disposition, ..
+        } = &frames[1].notification
+        else {
+            panic!(
+                "第二帧必须是 inbox_spliced，得到 {:?}",
+                frames[1].notification
+            );
+        };
+        assert_eq!(disposition, "steered");
+        assert_eq!(text, "再去看看资产负债表", "steer 的回执要带正文");
+        assert_eq!(
+            serde_json::to_value(&frames[1]).unwrap()["text"],
+            "再去看看资产负债表"
+        );
+
+        // 回合边界取走 queued：正文是空串（由新回合自己的 user item 落）。
+        let frames = m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::InboxSpliced {
+                item_id: ItemId::now(),
+                kind: roostbot_agent::inbox::InboxKind::Queue,
+                disposition: roostbot_agent::inbox::InboxDisposition::Claimed,
+                text: String::new(),
+            },
+        ));
+        let Notification::InboxSpliced { text, .. } = &frames[0].notification else {
+            panic!("必须是 inbox_spliced，得到 {:?}", frames[0].notification);
+        };
+        assert!(text.is_empty(), "queued 边界没有正文");
+    }
+
+    /// #4：`turn_completed.token_totals` 与 `usage` 同源（输入/输出两个数）。
+    #[test]
+    fn turn_completed_carries_token_totals_from_usage() {
+        let usage = Usage {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cache_read_tokens: 768,
+            cache_write_tokens: 64,
+            estimated: false,
+        };
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                error: None,
+                usage,
+            },
+        ));
+        let Notification::TurnCompleted {
+            usage: reported,
+            token_totals,
+            ..
+        } = &frames[0].notification
+        else {
+            panic!("期望 turn_completed，得到 {:?}", frames[0].notification);
+        };
+        let reported = reported.expect("turn_completed 必须带用量");
+        let totals = token_totals.expect("turn_completed 必须带 token 汇总");
+        assert_eq!(
+            totals.input_tokens, reported.input_tokens,
+            "汇总的输入必须与 usage 一致"
+        );
+        assert_eq!(
+            totals.output_tokens, reported.output_tokens,
+            "汇总的输出必须与 usage 一致"
+        );
+
+        let json = serde_json::to_value(&frames[0]).unwrap();
+        assert_eq!(json["token_totals"]["input_tokens"], 1_000);
+        assert_eq!(json["token_totals"]["output_tokens"], 200);
+        assert_eq!(
+            json["token_totals"]["input_tokens"], json["usage"]["input_tokens"],
+            "两个字段必须同源"
+        );
     }
 
     #[test]

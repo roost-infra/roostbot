@@ -58,6 +58,15 @@ pub enum ItemKind {
     /// 需要人工确认。
     ApprovalRequest {
         reason: String,
+        /// 请求确认的**工具名**（`AgentEvent::ApprovalRequested.action` 的原值）。
+        ///
+        /// 前端按这个名字判卡片分支，不必再从 `reason` 的中文散文里反解
+        /// （"需要确认 {action}" / "工具 {name} 需要确认" 都是人读的写法）。
+        /// 非工具审批（如用户打断）没有工具名，是空串。
+        ///
+        /// `serde(default)` 保证**旧帧**（没有这个字段）仍可反序列化。
+        #[serde(default)]
+        action: String,
         payload: serde_json::Value,
         /// 作答结论：`approve` / `deny` / `approve_always` / `timeout`。
         ///
@@ -342,12 +351,17 @@ mod tests {
         let item: Item = serde_json::from_value(old).expect("旧帧应可读");
         assert!(matches!(
             item.kind,
-            ItemKind::ApprovalRequest { decision: None, .. }
+            ItemKind::ApprovalRequest {
+                decision: None,
+                ref action,
+                ..
+            } if action.is_empty()
         ));
 
         // 新帧带 decision；待决时显式是 null。
         let pending = ItemKind::ApprovalRequest {
             reason: "x".into(),
+            action: "write_file".into(),
             payload: serde_json::json!({}),
             decision: None,
         };
@@ -356,11 +370,53 @@ mod tests {
 
         let resolved = ItemKind::ApprovalRequest {
             reason: "x".into(),
+            action: "write_file".into(),
             payload: serde_json::json!({}),
             decision: Some("timeout".into()),
         };
         let json = serde_json::to_value(&resolved).unwrap();
         assert_eq!(json["decision"], "timeout");
+    }
+
+    /// P1.5 #2：`action` 是**工具名**，不是中文 reason。
+    ///
+    /// 前端曾经只能从 `reason`（"需要确认 write_file"）反解工具名；这条
+    /// 断言把两者分开，防止将来有人为了"省一个字段"把它合回去。
+    #[test]
+    fn approval_request_action_is_the_tool_name_not_the_reason() {
+        let kind = ItemKind::ApprovalRequest {
+            reason: "需要确认 write_file".into(),
+            action: "write_file".into(),
+            payload: serde_json::json!({"path": "a.txt"}),
+            decision: None,
+        };
+        let json = serde_json::to_value(&kind).unwrap();
+        assert_eq!(json["type"], "approval_request");
+        assert_eq!(json["action"], "write_file", "action 必须是工具名");
+        assert_ne!(
+            json["action"], json["reason"],
+            "action 不能退化成中文 reason"
+        );
+        assert!(
+            json["action"]
+                .as_str()
+                .is_some_and(|action| !action.contains("需要确认")),
+            "action 里不应出现中文散文"
+        );
+        assert_eq!(serde_json::from_value::<ItemKind>(json).unwrap(), kind);
+
+        // 非工具审批（用户打断）没有工具名：显式空串，不是历史遗留的缺字段。
+        let interrupted = ItemKind::ApprovalRequest {
+            reason: "用户打断".into(),
+            action: String::new(),
+            payload: serde_json::Value::Null,
+            decision: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&interrupted).unwrap()["action"],
+            "",
+            "没有工具名就写空串（显式字段，前端据此不画工具卡片）"
+        );
     }
 
     /// 批次 10：交棒命令的回写 item。

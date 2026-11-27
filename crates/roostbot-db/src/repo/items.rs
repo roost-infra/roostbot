@@ -298,6 +298,33 @@ impl ItemRepo {
         }))
     }
 
+    /// 每条 turn 的首个 seq（`min(seq)`），按 seq 升序。
+    ///
+    /// `GET /threads/{id}?before_turn=N` 的锚点：`turn_index` 按"首条 item 的
+    /// seq"排序（与 `derive_turns` 同源），所以第 N 行就是第 N 回合的起点。
+    /// 一条聚合查询，不读 items 全表。
+    pub async fn turn_start_seqs(
+        pool: &PgPool,
+        thread_id: ThreadId,
+    ) -> Result<Vec<(roostbot_core::TurnId, u64)>, sqlx::Error> {
+        let rows: Vec<(uuid::Uuid, i64)> = sqlx::query_as(
+            "select turn_id, min(seq) as first_seq from items where thread_id = $1 \
+             group by turn_id order by first_seq asc",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_all(pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(turn_id, first_seq)| {
+                (
+                    roostbot_core::TurnId::from_uuid(turn_id),
+                    u64::try_from(first_seq).unwrap_or(0),
+                )
+            })
+            .collect())
+    }
+
     /// 批量 upsert：一个事务里分配连续 seq、一次多行插入。
     ///
     /// 逐条 upsert 每条要 3 条语句 + 一次 commit（实测 0.67ms/条）；一个回合

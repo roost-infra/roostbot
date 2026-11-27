@@ -57,6 +57,13 @@ impl RunStatusDb {
 pub struct Run {
     pub id: uuid::Uuid,
     pub thread_id: uuid::Uuid,
+    /// 这个 run 服务的回合（迁移 `0019` 的 `runs.turn_id`）。
+    ///
+    /// 准入时还没有 turn id，`TurnStarted` 落库时才补齐（见
+    /// [`RunRepo::start_with_id`]），所以这一列**可空**：旧行 / 刚准入的 run
+    /// 是 `NULL`。`GET /runs/{id}` 原样暴露给客户端（取消流程靠它省一次
+    /// "先查最新 turn"的 GET，避免竞态）。
+    pub turn_id: Option<uuid::Uuid>,
     pub status: String,
     pub error: Option<String>,
     pub started_at: DateTime<Utc>,
@@ -142,7 +149,7 @@ impl RunRepo {
 
     pub async fn get(pool: &PgPool, run_id: RunId) -> Result<Option<Run>, sqlx::Error> {
         sqlx::query_as::<_, Run>(
-            "select id, thread_id, status, error, started_at, finished_at, usage \
+            "select id, thread_id, turn_id, status, error, started_at, finished_at, usage \
              from runs where id = $1",
         )
         .bind(run_id.as_uuid())
@@ -157,7 +164,7 @@ impl RunRepo {
         turn_id: TurnId,
     ) -> Result<Option<Run>, sqlx::Error> {
         sqlx::query_as::<_, Run>(
-            "select id, thread_id, status, error, started_at, finished_at, usage \
+            "select id, thread_id, turn_id, status, error, started_at, finished_at, usage \
              from runs where thread_id = $1 and turn_id = $2",
         )
         .bind(thread_id.as_uuid())
