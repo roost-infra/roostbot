@@ -225,6 +225,14 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/inbox"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/threads/{thread_id}/inbox/{item_id}"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/threads/{thread_id}/events"
   },
   {

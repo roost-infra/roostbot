@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use crate::cancel::{CancelReason, Cancellation};
 use crate::compression::ContextCompression;
 use crate::event::{AgentEvent, AgentStatus, ToolOutcome};
+use crate::inbox::{AgentInbox, InboxDisposition, InboxKind};
 use crate::message::{Message, Role, ToolCall};
 use crate::middleware::{Flow, MiddlewareChain, TurnCtx};
 use crate::model::{Model, ModelError, ModelRequest, StreamPiece, Usage};
@@ -103,6 +104,8 @@ pub struct Engine {
     cancellation: Option<Arc<dyn Cancellation>>,
     /// 每步请求组装前的上下文压缩。`None` = 与接入前完全一样（不压缩）。
     compression: Option<Arc<dyn ContextCompression>>,
+    /// 线程收件箱（T9）。`None` = 与接入前完全一样（没有 steering / 排队）。
+    inbox: Option<Arc<dyn AgentInbox>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -135,6 +138,7 @@ impl Engine {
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             cancellation: None,
             compression: None,
+            inbox: None,
         }
     }
 
@@ -172,6 +176,17 @@ impl Engine {
     #[must_use]
     pub fn with_compression(mut self, compression: Arc<dyn ContextCompression>) -> Self {
         self.compression = Some(compression);
+        self
+    }
+
+    /// 接入线程收件箱（T9）。
+    ///
+    /// 每步组装请求前 claim steering；回合边界（**正常完成**与**被外部取消**）
+    /// claim 一条 queued prompt。失败 / 中间件 Stop / 审批插断不 claim：
+    /// 前两者自动开新回合会变成失败重试循环，后者要等人工恢复。
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: Arc<dyn AgentInbox>) -> Self {
+        self.inbox = Some(inbox);
         self
     }
 
@@ -253,6 +268,28 @@ impl Engine {
                     dropped_turns: report.dropped_turns,
                     summary: report.summary,
                 });
+            }
+
+            // ---- 收件箱：每步组装请求前取走 steering ----
+            //
+            // 位置在压缩之后、工具面/请求之前：
+            // * 压缩先把历史压到预算内，再把新 steering 追加到**末尾**，这条消息
+            //   不会立刻被同一轮压缩吃掉；
+            // * 请求在当时刻由 `ctx.messages` 复制，所以本步模型一定看得到它。
+            //
+            // 只追加、不重排：已发给模型的前缀逐字节不变（缓存命中的前提）。
+            // 取走即落 `UserMessage` item 由映射层完成（`InboxSpliced` 事件）。
+            if let Some(inbox) = &self.inbox {
+                let claimed = inbox.claim_steering(ctx.scope.run_id).await;
+                for message in claimed {
+                    ctx.messages.push(Message::user(message.text.clone()));
+                    ctx.emit(AgentEvent::InboxSpliced {
+                        item_id: message.id,
+                        kind: InboxKind::Steer,
+                        disposition: InboxDisposition::Steered,
+                        text: message.text,
+                    });
+                }
             }
 
             // ---- 工具面冻结：每步开始抓一次快照 ----
@@ -426,6 +463,8 @@ impl Engine {
             if tool_calls.is_empty() {
                 let text = response.text.clone().unwrap_or_default();
                 log_turn_usage(&usage);
+                // 回合边界：正常完成才取一条 queued prompt（取到=要开新回合）。
+                self.claim_boundary_queued(ctx).await;
                 ctx.emit(AgentEvent::RunFinished {
                     status: AgentStatus::Completed,
                     error: None,
@@ -720,6 +759,10 @@ impl Engine {
         usage: Usage,
     ) -> Result<EngineOutcome, EngineError> {
         log_turn_usage(&usage);
+        // 外部取消（含 interrupt）也是回合边界：已排队的消息要能继续跑。
+        // `finish_stopped` 刻意不这么做——那是中间件主动 Stop（预算 / 策略），
+        // 自动开新回合会绕过它变成无限循环。
+        self.claim_boundary_queued(ctx).await;
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
@@ -752,6 +795,29 @@ impl Engine {
             payload,
             usage,
         })
+    }
+}
+
+impl Engine {
+    /// 回合边界：取一条 queued prompt 放进 `TurnCtx`，并让映射层把
+    /// `turn_completed.next_turn_queued` 置真。
+    ///
+    /// 只在这里（以及正常完成处）调用；失败 / 中间件 Stop / 审批插断不排队。
+    async fn claim_boundary_queued(&self, ctx: &mut TurnCtx<'_>) {
+        let Some(inbox) = &self.inbox else {
+            return;
+        };
+        let Some(next) = inbox.claim_next_queued(ctx.scope.thread_id).await else {
+            return;
+        };
+        ctx.emit(AgentEvent::InboxSpliced {
+            item_id: next.id,
+            kind: next.kind,
+            disposition: InboxDisposition::Claimed,
+            // 正文由新回合的起跑方落成它自己的 user item；这里不重复。
+            text: String::new(),
+        });
+        ctx.set_next_turn(next);
     }
 }
 
@@ -965,7 +1031,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
-    use roostbot_core::{RunId, ThreadId};
+    use roostbot_core::{ItemId, RunId, ThreadId};
     use serde_json::json;
 
     use super::*;
@@ -973,6 +1039,7 @@ mod tests {
     use crate::builtin::{ApprovalGate, SystemPrompt, UsageBudget};
     use crate::cancel::CancelFlag;
     use crate::event::{AgentEvent, AgentScope, AgentStatus};
+    use crate::inbox::{AgentInbox, InboxKind, InboxMessage};
     use crate::message::ToolCall;
     use crate::middleware::{Middleware, MiddlewareChain};
     use crate::model::{ModelResponse, PieceSink, ScriptedModel};
@@ -2136,6 +2203,271 @@ mod tests {
             ["echo", "write_file"],
             "specs 必须按名字排序"
         );
+    }
+
+    // ------------------------------------------------------ 收件箱（T9）
+
+    /// 假收件箱：按脚本返回 steering / queued，并记录 claim 次数。
+    #[derive(Debug, Default)]
+    struct ScriptedInbox {
+        steering: Mutex<VecDeque<Vec<InboxMessage>>>,
+        queued: Mutex<VecDeque<InboxMessage>>,
+        steering_claims: AtomicUsize,
+        queued_claims: AtomicUsize,
+    }
+
+    impl ScriptedInbox {
+        fn new(steering: Vec<Vec<InboxMessage>>, queued: Vec<InboxMessage>) -> Self {
+            Self {
+                steering: Mutex::new(steering.into()),
+                queued: Mutex::new(queued.into()),
+                steering_claims: AtomicUsize::new(0),
+                queued_claims: AtomicUsize::new(0),
+            }
+        }
+
+        fn steering_claims(&self) -> usize {
+            self.steering_claims.load(Ordering::SeqCst)
+        }
+
+        fn queued_claims(&self) -> usize {
+            self.queued_claims.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl AgentInbox for ScriptedInbox {
+        async fn claim_steering(&self, _run_id: RunId) -> Vec<InboxMessage> {
+            self.steering_claims.fetch_add(1, Ordering::SeqCst);
+            self.steering
+                .lock()
+                .expect("锁未被毒化")
+                .pop_front()
+                .unwrap_or_default()
+        }
+
+        async fn claim_next_queued(&self, _thread_id: ThreadId) -> Option<InboxMessage> {
+            self.queued_claims.fetch_add(1, Ordering::SeqCst);
+            self.queued.lock().expect("锁未被毒化").pop_front()
+        }
+    }
+
+    fn steer(text: &str) -> InboxMessage {
+        InboxMessage {
+            id: ItemId::now(),
+            text: text.to_owned(),
+            kind: InboxKind::Steer,
+        }
+    }
+
+    fn queued(text: &str) -> InboxMessage {
+        InboxMessage {
+            id: ItemId::now(),
+            text: text.to_owned(),
+            kind: InboxKind::Queue,
+        }
+    }
+
+    /// 验收 1 + 8：steer 在**下一步**请求末尾出现，且已发出的前缀逐字节不变。
+    #[tokio::test]
+    async fn steering_is_appended_to_the_next_request_and_the_prefix_is_unchanged() {
+        let sink = MemorySink::default();
+        let thread = ThreadId::now();
+        let run = RunId::now();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(thread, run),
+            vec![Message::user("hi")],
+            &sink,
+        );
+
+        let steering = steer("再去看看资产负债表");
+        let steering_id = steering.id;
+        // 第 0 步没有 steer；第 1 步（工具调用之后）claim 到它。
+        let inbox = Arc::new(ScriptedInbox::new(
+            vec![Vec::new(), vec![steering.clone()]],
+            vec![],
+        ));
+        let model = Arc::new(CapturingModel::new(vec![
+            tool_call_response("no_such_tool"),
+            text_response("好的"),
+        ]));
+        let mut engine = Engine::new(
+            model.clone(),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        );
+        engine = engine.with_inbox(inbox.clone());
+
+        let outcome = engine.run(&mut ctx).await.expect("回合应完成");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert_eq!(inbox.steering_claims(), 2, "每步组装请求前各 claim 一次");
+
+        let requests = model.captured();
+        assert_eq!(requests.len(), 2, "一次工具调用 + 一次收尾");
+        // 第一步请求 = [hi]；第二步请求 = [hi, assistant(tool), tool_result, steer]。
+        assert_eq!(requests[0].messages.len(), 1);
+        let prefix: Vec<Vec<u8>> = requests[0]
+            .messages
+            .iter()
+            .map(|message| serde_json::to_vec(message).expect("消息可序列化"))
+            .collect();
+        let second_prefix: Vec<Vec<u8>> = requests[1]
+            .messages
+            .iter()
+            .take(prefix.len())
+            .map(|message| serde_json::to_vec(message).expect("消息可序列化"))
+            .collect();
+        assert_eq!(prefix, second_prefix, "已发给模型的前缀必须逐字节不变");
+        let last = requests[1].messages.last().expect("有 steer");
+        assert_eq!(last.content, "再去看看资产负债表");
+        assert!(matches!(last.role, crate::message::Role::User));
+
+        // 事件里带上收件箱 id（映射层据此落 UserMessage item）。
+        let spliced = sink.events().into_iter().find_map(|event| match event {
+            AgentEvent::InboxSpliced {
+                item_id,
+                disposition,
+                text,
+                ..
+            } => Some((item_id, disposition, text)),
+            _ => None,
+        });
+        let (item_id, disposition, text) = spliced.expect("必须发 InboxSpliced");
+        assert_eq!(item_id, steering_id);
+        assert_eq!(disposition, crate::inbox::InboxDisposition::Steered);
+        assert_eq!(text, "再去看看资产负债表");
+    }
+
+    /// 验收 2 的引擎半边：正常完成时 claim 一条 queued，并交给起跑方。
+    #[tokio::test]
+    async fn completed_turn_claims_one_queued_prompt() {
+        let sink = MemorySink::default();
+        let queued_message = queued("然后写个备忘录");
+        let inbox = Arc::new(ScriptedInbox::new(
+            vec![Vec::new()],
+            vec![queued_message.clone()],
+        ));
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("完成")])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_inbox(inbox.clone());
+
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("回合应完成");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert_eq!(inbox.queued_claims(), 1);
+        assert_eq!(ctx.take_next_turn(), Some(queued_message));
+        assert_eq!(ctx.take_next_turn(), None, "只取一次");
+        // Claimed 事件必须在 RunFinished 之前（映射层据此置 next_turn_queued）。
+        let events = sink.events();
+        let claimed = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    AgentEvent::InboxSpliced {
+                        disposition: crate::inbox::InboxDisposition::Claimed,
+                        ..
+                    }
+                )
+            })
+            .expect("必须发 Claimed 事件");
+        let finished = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::RunFinished { .. }))
+            .expect("必须发 RunFinished");
+        assert!(claimed < finished, "Claimed 必须在 RunFinished 之前");
+    }
+
+    /// 回合失败不 claim 队列：消息留在收件箱，不会变成失败重试循环。
+    #[tokio::test]
+    async fn failed_turn_keeps_the_queue_pending() {
+        let sink = MemorySink::default();
+        let inbox = Arc::new(ScriptedInbox::new(vec![Vec::new()], vec![queued("别丢")]));
+        // 空脚本 = 第一次调用就报错。
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_inbox(inbox.clone());
+
+        let mut ctx = ctx(&sink);
+        let err = engine.run(&mut ctx).await.expect_err("模型失败");
+        assert!(matches!(err, EngineError::Model(_)));
+        assert_eq!(inbox.queued_claims(), 0, "失败不取队列");
+        assert_eq!(ctx.take_next_turn(), None);
+    }
+
+    /// 中间件 Stop 不 claim 队列：自动开新回合会绕过 Stop（预算 / 策略）变成循环。
+    #[tokio::test]
+    async fn stopped_turn_does_not_drain_the_queue() {
+        #[derive(Debug)]
+        struct StopBeforeTurn;
+
+        #[async_trait]
+        impl Middleware for StopBeforeTurn {
+            fn name(&self) -> &'static str {
+                "test_stop_before_turn"
+            }
+
+            async fn before_turn(&self, _ctx: &mut TurnCtx<'_>) -> Flow {
+                Flow::Stop {
+                    reason: "预算用尽".to_owned(),
+                }
+            }
+        }
+
+        let sink = MemorySink::default();
+        let inbox = Arc::new(ScriptedInbox::new(vec![Vec::new()], vec![queued("不该开")]));
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(StopBeforeTurn));
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("不会用到")])),
+            Arc::new(ToolRegistry::new()),
+            chain,
+            4,
+        )
+        .with_inbox(inbox.clone());
+
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("Stop 不是错误");
+        assert!(matches!(outcome, EngineOutcome::Stopped { .. }));
+        assert_eq!(inbox.queued_claims(), 0, "Stop 不取队列");
+        assert_eq!(ctx.take_next_turn(), None);
+    }
+
+    /// 外部取消（interrupt 路径）是回合边界：队列要能继续跑。
+    #[tokio::test]
+    async fn cancelled_turn_claims_the_queue() {
+        let sink = MemorySink::default();
+        let queued_message = queued("接替被打断的回合");
+        let inbox = Arc::new(ScriptedInbox::new(
+            vec![Vec::new()],
+            vec![queued_message.clone()],
+        ));
+        let cancellation = Arc::new(CancelFlag::new());
+        cancellation.cancel();
+
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("不会用到")])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_inbox(inbox.clone())
+        .with_cancellation(cancellation);
+
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("取消不是错误");
+        assert!(matches!(outcome, EngineOutcome::Stopped { .. }));
+        assert_eq!(inbox.queued_claims(), 1);
+        assert_eq!(ctx.take_next_turn(), Some(queued_message));
     }
 }
 

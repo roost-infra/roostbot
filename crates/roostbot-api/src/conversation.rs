@@ -73,6 +73,7 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::ItemCompleted { item } => Some(item.clone()),
         Notification::ItemDelta { .. }
         | Notification::TurnStarted { .. }
+        | Notification::InboxSpliced { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -456,13 +457,20 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         if let Some(timeout) = engine_tool_timeout {
             engine = engine.with_tool_timeout(timeout);
         }
+        // 收件箱（T9）：引擎每步组装请求前 claim steering、回合边界 claim 一条
+        // queued prompt。适配器把存储错误降级为空结果（见 `crate::inbox`）。
+        engine = engine.with_inbox(Arc::new(crate::inbox::ApiInbox::new(
+            state.stores.inbox.clone(),
+        )));
 
         let mut messages = history;
         messages.push(Message::user(prompt));
 
-        let result = {
+        let (result, next_turn) = {
             let mut ctx = TurnCtx::new(scope, messages, &sink).with_memory_scopes(memory_scopes);
-            engine.run(&mut ctx).await
+            let result = engine.run(&mut ctx).await;
+            // 引擎在发 `RunFinished` 之前取走的排队消息；起跑方负责开新回合。
+            (result, ctx.take_next_turn())
         };
         // 明文 vault 文件只在 run 期间存在：引擎一结束就删（成功 / 失败 / 取消都一样）。
         if let Some(path) = vault_file.as_deref() {
@@ -530,6 +538,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
 
         // 归还准入槽位，并给在途订阅者一点时间收完尾巴。
         admission.release_turn(run_id);
+
+        // 回合边界：引擎已原子取走一条 queued prompt；旧 run 已落库（`begin_run`
+        // 的唯一索引要求这一点）、准入槽位也已归还，现在才开它的新回合。
+        // 起跑失败会把行放回 pending（消息不丢，下个边界再试）。
+        if let Some(next) = next_turn {
+            crate::inbox::resume_queued_turn(&state, thread_id, next).await;
+        }
+
         hub.retire_later(run_id);
     });
 }

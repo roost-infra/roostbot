@@ -16,6 +16,7 @@ pub mod artifact;
 pub mod automation;
 pub mod bot;
 pub mod computer;
+pub mod inbox;
 pub mod integration;
 pub mod market;
 pub mod mcp;
@@ -55,6 +56,9 @@ pub use computer::{
     BoundWorkspace, ComputerKind, ComputerRecord, ComputerStatus, ComputerStore,
     ComputerStoreError, MemoryComputerStore, NewComputer, NewSshPairing, PgComputerStore,
     PrimaryOutcome, ResourceTier, SshClientKey, SshPairing, SshPairingStatus, StoredSshKey,
+};
+pub use inbox::{
+    InboxItem, InboxKind, InboxStatus, InboxStore, MemoryInboxStore, NewInboxItem, PgInboxStore,
 };
 pub use integration::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, MemoryIntegrationStore,

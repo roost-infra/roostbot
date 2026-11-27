@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use roostbot_core::{RunId, ThreadId};
+use roostbot_core::{ItemId, RunId, ThreadId};
 use roostbot_protocol::item::Item;
 use roostbot_protocol::{Frame, Turn, TurnStatus, frame_id};
 use serde::Deserialize;
@@ -26,7 +26,7 @@ use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::state::AppState;
 use axum::http::Method;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 
 use crate::routes::{Module, Route, route};
 
@@ -37,6 +37,15 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/threads/{thread_id}", || {
         get(get_thread)
     }),
+    // 收件箱（T9）：UI 显示"还有 2 条待发送"，并允许撤销尚未消费的消息。
+    route(Method::GET, "/api/v1/threads/{thread_id}/inbox", || {
+        get(list_inbox)
+    }),
+    route(
+        Method::DELETE,
+        "/api/v1/threads/{thread_id}/inbox/{item_id}",
+        || delete(delete_inbox_item),
+    ),
     route(Method::GET, "/api/v1/threads/{thread_id}/events", || {
         get(stream_events)
     }),
@@ -57,7 +66,19 @@ pub struct SendBody {
     /// 可选模型 key。只在**首次**发消息时生效；线程选定后不可更改（409）。
     #[serde(default)]
     pub model: Option<String>,
+    /// 投递方式（T9）：`auto`（默认）/ `steer` / `queue` / `interrupt`。
+    ///
+    /// 空闲时一律直接开回合（`queue` 排队没有意义）；有 running run 时见
+    /// [`crate::inbox`]。
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// 附件。v1 只接受空数组：真实上传走 artifact 链（见设计文档"不做"）。
+    #[serde(default)]
+    pub attachments: Option<Vec<serde_json::Value>>,
 }
+
+/// `Idempotency-Key` 头的长度上限（防止一个头把唯一索引撑爆）。
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 200;
 
 fn parse_thread_id(raw: &str) -> Result<ThreadId, ApiError> {
     raw.parse::<ThreadId>()
@@ -71,42 +92,136 @@ pub async fn post_message(
     State(state): State<AppState>,
     principal: Principal,
     Path(thread_id): Path<String>,
+    headers: HeaderMap,
     body: Option<Json<SendBody>>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
-    let SendBody { message, model } = body.map_or_else(SendBody::default, |Json(body)| body);
+    let SendBody {
+        message,
+        model,
+        mode,
+        attachments,
+    } = body.map_or_else(SendBody::default, |Json(body)| body);
     let prompt = message
         .filter(|message| !message.trim().is_empty())
         .unwrap_or_else(|| "hello".to_owned());
 
-    // 起回合的能力与 automation_fire 共用一套：校验、准入、落库、后台引擎。
-    let started = crate::turn::start_turn(
+    let mode = match mode.as_deref() {
+        Some(raw) => crate::inbox::MessageMode::parse(raw).ok_or_else(|| {
+            ApiError::bad_request_with(json!({
+                "code": "invalid_message_mode",
+                "mode": raw,
+                "allowed": ["auto", "steer", "queue", "interrupt"],
+            }))
+        })?,
+        None => crate::inbox::MessageMode::Auto,
+    };
+    if attachments.is_some_and(|attachments| !attachments.is_empty()) {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "attachments_unsupported",
+            "message": "v1 只接受空 attachments；文件请走 artifact 上传",
+        })));
+    }
+    let idempotency_key = idempotency_key(&headers)?;
+
+    // 收件箱路径（线程在跑）与开回合路径都在 `inbox::accept` 里决定；
+    // 起回合的能力与 automation_fire 共用一套实现。
+    let outcome = crate::inbox::accept(
         &state,
-        crate::turn::StartTurn {
-            thread_id,
-            user_id: principal.user_id,
-            prompt,
-            model,
-        },
+        &principal,
+        thread_id,
+        prompt,
+        model,
+        mode,
+        idempotency_key.as_deref(),
     )
     .await?;
 
-    let location = format!("/api/v1/runs/{}", started.run_id);
-    let mut response = (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "run_id": started.run_id,
-            "turn_id": started.turn_id,
-            "thread_id": thread_id,
-            "status": "running"
-        })),
-    )
-        .into_response();
-    response.headers_mut().insert(
-        header::CONTENT_LOCATION,
-        HeaderValue::from_str(&location).expect("location 是合法头值"),
-    );
+    let body = crate::inbox::inboxed_body(thread_id, &outcome);
+    let mut response = (StatusCode::ACCEPTED, Json(body)).into_response();
+    if let crate::inbox::AcceptOutcome::Started(started) = outcome {
+        response.headers_mut().insert(
+            header::CONTENT_LOCATION,
+            HeaderValue::from_str(&format!("/api/v1/runs/{}", started.run_id))
+                .expect("location 是合法头值"),
+        );
+    }
     Ok(response)
+}
+
+/// 读取并校验 `Idempotency-Key`。空白/缺失 = 不去重；超长/非 ASCII = 400。
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(value) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let raw = value.to_str().map_err(|_| {
+        ApiError::bad_request_with(json!({
+            "code": "invalid_idempotency_key",
+            "message": "Idempotency-Key 必须是 ASCII",
+        }))
+    })?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "invalid_idempotency_key",
+            "message": format!("Idempotency-Key 不能超过 {MAX_IDEMPOTENCY_KEY_LEN} 字节"),
+        })));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+/// `GET /api/v1/threads/{id}/inbox`：pending 列表（按到达顺序）。
+pub async fn list_inbox(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(thread_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    ensure_existing_thread(&state, thread_id, &principal.user_id).await?;
+    let items = state.stores.inbox.list_pending(thread_id).await?;
+    let items: Vec<serde_json::Value> = items.iter().map(crate::inbox::pending_json).collect();
+    Ok(Json(json!({ "items": items })).into_response())
+}
+
+/// `DELETE /api/v1/threads/{id}/inbox/{item_id}`：撤销一条 pending（204）。
+///
+/// 只能撤销 pending：已被取走的行返回 404（前端应当已收到 `inbox_spliced` 帧）。
+pub async fn delete_inbox_item(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((thread_id, item_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    let item_id: ItemId = item_id.parse().map_err(|_| {
+        ApiError::bad_request_with(json!({
+            "code": "invalid_inbox_id",
+            "inbox_id": item_id,
+        }))
+    })?;
+    ensure_existing_thread(&state, thread_id, &principal.user_id).await?;
+    if state.stores.inbox.cancel(thread_id, item_id).await? {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    Err(ApiError::not_found_with(json!({
+        "code": "inbox_item_not_found",
+        "inbox_id": item_id,
+        "thread_id": thread_id,
+    })))
+}
+
+/// GET/DELETE 收件箱要求线程**已经存在**（首次发消息的"线程还不存在"语义只适用于发送）。
+async fn ensure_existing_thread(
+    state: &AppState,
+    thread_id: ThreadId,
+    user_id: &str,
+) -> Result<(), ApiError> {
+    match state.stores.thread.owner(thread_id).await? {
+        Some(owner) if owner == user_id => Ok(()),
+        _ => Err(crate::turn::thread_not_found(thread_id)),
+    }
 }
 
 /// `GET /api/v1/threads/{thread_id}`
