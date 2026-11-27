@@ -597,13 +597,21 @@ impl Engine {
                     Some(handle.await)
                 };
                 let Some(joined) = joined else {
-                    // 被中止的工具可能留下 `ToolCallStarted` 而没有 `ToolCallFinished`；
-                    // 这没问题——回合的终态事件已经把它截断，且只发一次。
+                    // 这个调用**已经发过 `ToolCallStarted`**，结果却被取消吞掉了。
+                    // 只截断实时 UI 不够：`ToolCallStarted` 也落库成 item，下一回合
+                    // 投影会得到"assistant.tool_calls 后面没有 tool 消息"的历史，
+                    // OpenAI 兼容接口直接 400（用户点过一次停止就发不出下一句）。
+                    // 所以在终态事件**之前**补一条合成的 `ToolResult`，让 item 顺序
+                    // 固定为 tool_call → tool_result → RunFinished。
+                    //
+                    // 只补这一条：队列里其余调用还没发过 `ToolCallStarted`，没有
+                    // item，也就不会悬挂（它们只在本轮内存上下文里被 abort）。
                     abort_all(&dispatched);
                     let reason = self.cancelled_reason().map_or_else(
                         || "已取消".to_owned(),
                         |reason| format!("已取消（{}）", reason.as_str()),
                     );
+                    Self::synthesize_cancelled_result(ctx, &call, &reason);
                     return self.finish_cancelled(ctx, reason, usage).await;
                 };
 
@@ -802,6 +810,29 @@ impl Engine {
             payload,
             usage,
         })
+    }
+
+    /// 给"已发 `ToolCallStarted`、结果被中止吞掉"的调用补一条**合成结果**。
+    ///
+    /// 不变量：每个 `ToolCallStarted` 最终都要有一条 `ToolCallFinished`（→ 一条
+    /// `ItemKind::ToolResult`），取消也不能例外。否则 items 里会留下悬挂的
+    /// `ToolCall`，`HistoryProjection::project` 只能兜底跳过它——投影出来的历史
+    /// 会"少一次工具调用"，而更旧的悬挂数据则会让请求直接 400。
+    ///
+    /// `preview` 带上原因（`user` / `timeout` / `shutdown`），让模型下一轮知道
+    /// "不是工具失败，是回合被停掉了"，不要自动重试同一个危险动作。
+    fn synthesize_cancelled_result(ctx: &mut TurnCtx<'_>, call: &ToolCall, reason: &str) {
+        ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
+            call_id: call.id.clone(),
+            ok: false,
+            preview: reason.to_owned(),
+        }));
+        // 同步本轮内存上下文，形状与正常失败路径一致（`ERROR:` 前缀由投影/
+        // provider 层统一加）。跨回合的真相仍是 items。
+        ctx.messages.push(Message::tool_result(
+            call.id.clone(),
+            format!("ERROR: {reason}"),
+        ));
     }
 }
 
@@ -1669,12 +1700,33 @@ mod tests {
                 ..
             })
         ));
+        // 已发过 `ToolCallStarted` 的那个（c1 / slow_a）必须补一条合成结果，
+        // 否则 items 里会留下没有 tool 消息跟随的 tool_call（下一轮 400）。
+        // 还没发过 `ToolCallStarted` 的（c2 / slow_b）不补：它没有 item。
+        let finished: Vec<&crate::event::ToolOutcome> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolCallFinished(outcome) => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished.len(), 1, "只给已发 ToolCallStarted 的调用补结果");
+        assert_eq!(finished[0].call_id, "c1");
+        assert!(!finished[0].ok);
         assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, AgentEvent::ToolCallFinished(_))),
-            "被中止的工具不该发完成事件"
+            finished[0].preview.contains("已取消"),
+            "合成结果要带原因: {}",
+            finished[0].preview
         );
+        let finished_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::ToolCallFinished(_)))
+            .expect("应有合成结果事件");
+        let end_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::RunFinished { .. }))
+            .expect("应有终态事件");
+        assert!(finished_at < end_at, "合成结果必须在终态事件之前");
     }
 
     // -------------------------------------------------------- 可重试错误退避

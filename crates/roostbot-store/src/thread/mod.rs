@@ -16,6 +16,8 @@ pub mod pg;
 pub use memory::MemoryThreadStore;
 pub use pg::PgThreadStore;
 
+use std::collections::BTreeSet;
+
 use roostbot_agent::message::{Message, Role, ToolCall, summary_message};
 use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
@@ -426,6 +428,24 @@ impl HistoryProjection {
         // 前导 system 之后才是第一条 user，所以初值取 system 的数量。
         let mut turn_start = 0;
 
+        // 配对自洽的兜底：本段历史里**已经有结果**的 `call_id`。
+        //
+        // 一个 `ToolCall` 只有在能找到对应 `ToolResult` 时才允许进上下文。旧数据里
+        // 被取消/中断的回合可能只留下 `ToolCallStarted`（一条没有结果的 `ToolCall`），
+        // 投影出 `assistant.tool_calls` 后面没有 tool 消息的形状，OpenAI 兼容接口
+        // 会直接 400：`An assistant message with 'tool_calls' must be followed by
+        // tool messages responding to each tool_call_id`。
+        //
+        // 新数据由引擎在取消收尾时补合成结果（见 `Engine::synthesize_cancelled_result`），
+        // 这里的跳过只服务于**上线前写坏的**历史。
+        let answered: BTreeSet<&str> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+
         if let Some((_, text)) = &session_system {
             messages.push(Message::system(text.clone()));
             turn_start = messages.len();
@@ -458,6 +478,11 @@ impl HistoryProjection {
                     name,
                     args,
                 } => {
+                    // 悬挂调用：没有结果就不产出（不产出空 assistant，也绝不产出
+                    // 没有 tool 消息跟着的 tool_calls）。
+                    if !answered.contains(call_id.as_str()) {
+                        continue;
+                    }
                     let call = ToolCall {
                         id: call_id.clone(),
                         name: name.clone(),
