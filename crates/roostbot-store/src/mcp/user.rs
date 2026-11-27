@@ -1,0 +1,180 @@
+//! 用户级 MCP（跨工作区，`scope='user'`）与内置服务的每用户开关。批次 5b。
+//!
+//! 与工作区级 [`super::McpStore`] 的分工：
+//! - [`McpStore`] 管 `scope='workspace'` 的行（0007 的既有语义，**本批次不改**）；
+//! - [`UserMcpStore`] 管 `scope='user'` 的行 + `mcp_builtin_enabled`。
+//!
+//! 两张面共用 `mcp_servers` 表，靠 `scope` 判别式分开（见迁移 `0027_user_mcp.sql`）。
+//! 用户级行**不绑定任何工作区**：`workspace_id is null`，`user_id` 非空；是否进入
+//! 某个工作区的可见列表由 `new_workspaces` 决定（`GET /workspaces/{id}/mcp/servers`
+//! 返回"工作区自有 + `new_workspaces=true` 的用户级"的并集）。
+//!
+//! 与 dsalpha 的差异（诚实记录）：dsalpha 的用户级 server 是账号级的
+//! `enabled_in_new_workspaces` + 每工作区覆盖标记，且 OAuth 凭据也在账号级；
+//! 本仓库的 vault 仍是**工作区级**，所以用户级 server 的 secret 引用只能按
+//! "该用户在任一工作区里存在这个名字"校验——继承到另一个工作区时若那边没有
+//! 同名 secret，运行期会解析失败。这是本批次刻意的取舍（不新增用户级 vault）。
+
+pub mod memory;
+pub mod pg;
+
+pub use memory::MemoryUserMcpStore;
+pub use pg::PgUserMcpStore;
+
+use async_trait::async_trait;
+use std::collections::BTreeMap;
+
+use super::{McpStoreError, McpTool, McpTransport};
+
+/// 单个用户的用户级 MCP server 上限（与工作区级相同的 20，契约 §8）。
+pub const MAX_USER_SERVERS: usize = 20;
+
+/// 一个用户级 MCP server 配置 + 工具缓存。**只含 secret 引用，不含值**。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserMcpServer {
+    pub user_id: String,
+    pub name: String,
+    pub transport: McpTransport,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env_refs: Vec<String>,
+    pub url: Option<String>,
+    pub header_refs: Vec<String>,
+    pub enabled: bool,
+    /// 之后新建的工作区是否自动带上它。只影响新工作区，不回溯已有工作区。
+    pub new_workspaces: bool,
+    pub tools: Vec<McpTool>,
+    pub tools_synced_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 写入用的用户级配置（时间戳、缓存由存储分配）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserMcpServerDraft {
+    pub name: String,
+    pub transport: McpTransport,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env_refs: Vec<String>,
+    pub url: Option<String>,
+    pub header_refs: Vec<String>,
+    pub enabled: bool,
+    pub new_workspaces: bool,
+}
+
+/// `PATCH .../binding` 的写入：`None` = 该组引用不动。
+///
+/// "binding" 就是**vault 引用**（`env_refs` / `header_refs` 里的 secret 名），
+/// 不是新的存储列：值永远在 vault 里，用户级行只存名字。存在性校验在 API 层做
+/// （不存在 → 400 `secret_not_found`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserMcpBinding {
+    pub env_refs: Option<Vec<String>>,
+    pub header_refs: Option<Vec<String>>,
+}
+
+/// 用户级 MCP 存储接口。
+///
+/// 错误复用 [`McpStoreError`]（`ServerNotFound` / `ServerExists` / `TooManyServers`
+/// / `Unavailable`），这样 API 的错误映射与工作区级只有一套。
+#[async_trait]
+pub trait UserMcpStore: Send + Sync + std::fmt::Debug {
+    /// 批量建用户级 server，**整体原子**：任一条重名/越界都不落库。
+    async fn create_servers(
+        &self,
+        user_id: &str,
+        drafts: Vec<UserMcpServerDraft>,
+    ) -> Result<Vec<UserMcpServer>, McpStoreError>;
+
+    /// 建单个（`import` 之外的单条创建）。
+    async fn create_server(
+        &self,
+        user_id: &str,
+        draft: UserMcpServerDraft,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let mut created = self.create_servers(user_id, vec![draft]).await?;
+        created.pop().ok_or_else(|| {
+            McpStoreError::Unavailable("批量创建用户级 MCP server 返回了空结果".to_owned())
+        })
+    }
+
+    /// 该用户全部用户级 server（按名字排序）。
+    async fn list_servers(&self, user_id: &str) -> Result<Vec<UserMcpServer>, McpStoreError>;
+
+    /// `new_workspaces = true` 的用户级 server：工作区列表的"继承"部分（含停用的，
+    /// 让 UI 还能看到并重新开启它）。
+    async fn list_inherited_servers(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<UserMcpServer>, McpStoreError>;
+
+    async fn get_server(&self, user_id: &str, name: &str) -> Result<UserMcpServer, McpStoreError>;
+
+    /// 整条替换配置。**配置变更会清空工具缓存**（契约 §4）。
+    async fn update_server(
+        &self,
+        user_id: &str,
+        name: &str,
+        draft: UserMcpServerDraft,
+    ) -> Result<UserMcpServer, McpStoreError>;
+
+    async fn delete_server(&self, user_id: &str, name: &str) -> Result<(), McpStoreError>;
+
+    /// 只改启停；不动工具缓存（开关不改变能力）。
+    async fn set_enabled(
+        &self,
+        user_id: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<UserMcpServer, McpStoreError>;
+
+    /// 是否自动带入之后新建的工作区。
+    async fn set_new_workspaces(
+        &self,
+        user_id: &str,
+        name: &str,
+        new_workspaces: bool,
+    ) -> Result<UserMcpServer, McpStoreError>;
+
+    /// 改 vault 引用（不换进程/端点，所以**不清工具缓存**）。
+    async fn set_binding(
+        &self,
+        user_id: &str,
+        name: &str,
+        binding: UserMcpBinding,
+    ) -> Result<UserMcpServer, McpStoreError>;
+
+    /// 写工具清单缓存（`discover` 在 5b 落地后由 runner 回填；测试直接调它造缓存）。
+    async fn set_tools(
+        &self,
+        user_id: &str,
+        name: &str,
+        tools: Vec<McpTool>,
+        synced_at: &str,
+    ) -> Result<UserMcpServer, McpStoreError>;
+
+    /// 内置服务的每用户开关（只返回"有显式状态"的名字；缺省 = 启用）。
+    async fn builtin_enabled(&self, user_id: &str)
+    -> Result<BTreeMap<String, bool>, McpStoreError>;
+
+    /// 幂等写内置服务开关。
+    async fn set_builtin_enabled(
+        &self,
+        user_id: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<(), McpStoreError>;
+}
+
+/// 配置变更是否要清工具缓存（换 transport/command/args/url/引用 = 换能力）。
+///
+/// `enabled` / `new_workspaces` 不算能力变更。
+pub(crate) fn user_config_changed(old: &UserMcpServer, draft: &UserMcpServerDraft) -> bool {
+    old.transport != draft.transport
+        || old.command != draft.command
+        || old.args != draft.args
+        || old.env_refs != draft.env_refs
+        || old.url != draft.url
+        || old.header_refs != draft.header_refs
+}

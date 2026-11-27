@@ -221,7 +221,7 @@ TABLES=$(sql "select string_agg(tablename, ',' order by tablename) from pg_table
 # 基线表 + 后续批次（approvals/approval_rules）。用"必须都在"判定，
 # 避免每加一张表就改一次脚本。
 REQUIRED_TABLES="artifact_comments artifact_reads artifact_versions artifacts events items jobs \
-mcp_servers mcp_vault_secrets runs threads user_api_keys user_preferences user_trading_permission \
+mcp_servers mcp_vault_secrets mcp_builtin_enabled runs threads user_api_keys user_preferences user_trading_permission \
 users workspaces approvals approval_rules bots rooms room_members room_rounds dm_contacts \
 dm_invites dm_messages dm_threads automations automation_executions automation_delivery_defaults \
 market_cache skills share_links computers ssh_client_keys ssh_pairings command_jobs \
@@ -233,6 +233,7 @@ thread_wakeups thread_market_watch"
 for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user \
            bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair \
            skills_user_scope_name skills_workspace_scope_name \
+           mcp_servers_workspace_scope_name mcp_servers_user_scope_name \
            computers_kind_provider_ref computers_one_primary_per_user \
            share_links_one_per_thread approvals_one_pending_per_item; do
     if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='${idx}'")" ]]; then

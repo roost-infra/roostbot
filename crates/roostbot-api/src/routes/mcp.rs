@@ -1,16 +1,18 @@
-//! MCP 工作区级配置（批次 5a，契约 `docs/contracts/mcp.md`）。
+//! MCP 配置面：工作区级（批次 5a）+ 用户级 / 内置目录 / OAuth 最小面（批次 5b）。
+//! 契约 `docs/contracts/mcp.md`。
 //!
-//! 本模块只做**配置面**：CRUD、启停、批量导入、读工具缓存。
 //! MCP server 真正跑在用户沙箱里（ADR 0011），控制面不 spawn 进程，因此：
-//! - `discover` / `probe` 一律 **503 `sandbox_not_ready`**——沙箱没就绪时**不伪造**工具清单；
-//! - `GET .../tools` 只回缓存（可能是空数组）+ `synced_at`。
+//! - `discover` / `probe` / 内置 `tools` 一律 **503 `sandbox_not_ready`**——沙箱没就绪时
+//!   **不伪造**工具清单；
+//! - `GET .../tools` 只回缓存（可能是空数组）+ `synced_at`；
+//! - `oauth/start` 在部署没配 OAuth 时 **503 `mcp_oauth_unconfigured`**。
 //!
-//! 5a 的已知限制：本分支还没有 `workspaces` 存储（批次 1），所以这里只解析
-//! `workspace_id`、**不校验归属**；批次 1 合并后在入口接 `workspace_for`。
-//! 跨工作区汇总的归属过滤在 `McpStore::list_servers_for_user` 里（Postgres 实现）。
+//! 两种作用域共用 `mcp_servers` 表（`scope='workspace'|'user'`，迁移 `0027_user_mcp.sql`）：
+//! 工作区级路由只碰 `workspace_id = $1` 的行，用户级只碰 `scope='user' and user_id = $1`，
+//! 两边查询互不串（用户级行的 `workspace_id` 是 `NULL`）。
 //!
-//! 密钥安全：`env_refs` / `header_refs` 只含 secret 名；写入走
-//! [`crate::secrets::SecretBox`]，响应与 `Debug` 里都不会出现明文。
+//! 密钥安全：`env_refs` / `header_refs` 只含 secret 名；值在 vault（密文 + 指纹），
+//! 响应与 `Debug` 里都不会出现明文，`reveal` **永不做**。
 
 use std::collections::HashSet;
 
@@ -19,12 +21,18 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
-use roostbot_store::{McpServer, McpServerDraft, McpTransport, revokes_approval_rules};
+use roostbot_store::{
+    McpServer, McpServerDraft, McpTransport, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
+    revokes_approval_rules,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::auth::Principal;
+use crate::error::ApiError;
 use crate::error::mcp::McpError;
+use crate::mcp_surface::{MCP_OAUTH_STATE_TTL_SECONDS, valid_server_name};
 use crate::state::AppState;
 use axum::http::Method;
 use axum::routing::{delete, get, patch, post, put};
@@ -78,6 +86,60 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/mcp/servers/probe", || {
         post(probe_server)
     }),
+    // MCP：用户级 server（批次 5b，跨工作区；`scope='user'`，不绑工作区）。
+    // 显式**不做**：`GET /mcp/brokerages`、`PATCH /mcp/brokerages/{name}/enabled`、
+    // `GET /mcp/brokerages/{name}/icon`（券商连接不在本项目范围），以及
+    // `GET /mcp/vault/secrets/{name}/reveal`（密钥永不回显）——它们没有注册，
+    // 因此统一落到 404，而不是一个"存在但空"的假接口。
+    route(Method::POST, "/api/v1/mcp/servers", || {
+        post(create_user_server)
+    }),
+    route(Method::POST, "/api/v1/mcp/servers/import", || {
+        post(import_user_servers)
+    }),
+    route(Method::PUT, "/api/v1/mcp/servers/{name}", || {
+        put(update_user_server)
+    }),
+    route(Method::DELETE, "/api/v1/mcp/servers/{name}", || {
+        delete(delete_user_server)
+    }),
+    route(Method::PATCH, "/api/v1/mcp/servers/{name}/enabled", || {
+        patch(set_user_server_enabled)
+    }),
+    route(Method::PATCH, "/api/v1/mcp/servers/{name}/binding", || {
+        patch(set_user_server_binding)
+    }),
+    route(
+        Method::PATCH,
+        "/api/v1/mcp/servers/{name}/new-workspaces",
+        || patch(set_user_server_new_workspaces),
+    ),
+    route(Method::GET, "/api/v1/mcp/servers/{name}/tools", || {
+        get(user_server_tools)
+    }),
+    // MCP OAuth 只做最小一条：返回待授权 URL，或者 503。
+    // **不做**（需要三方 OAuth 应用与回调域名）：`/mcp/oauth/start-pending`、
+    // `/mcp/oauth/start-pending/upload`、`/mcp/oauth/callback`、
+    // `DELETE /mcp/servers/{name}/oauth`、`/mcp/servers/{name}/oauth/refresh-schemas`。
+    route(
+        Method::POST,
+        "/api/v1/mcp/servers/{name}/oauth/start",
+        || post(start_user_server_oauth),
+    ),
+    // MCP：内置服务目录（静态清单 + 每用户开关）。
+    route(Method::GET, "/api/v1/mcp/builtin-servers", || {
+        get(list_builtin_servers)
+    }),
+    route(
+        Method::PATCH,
+        "/api/v1/mcp/builtin-servers/{name}/enabled",
+        || patch(set_builtin_enabled),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/mcp/builtin-servers/{name}/tools",
+        || get(builtin_server_tools),
+    ),
 ];
 
 /// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
@@ -105,6 +167,9 @@ pub struct ServerView {
     pub tools_synced_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// `"workspace"` = 该工作区自有；`"user"` = 用户级继承（`new_workspaces=true`）。
+    /// 工作区级路由自己产出的行永远是 `workspace`，这个字段是纯增量。
+    pub source: &'static str,
 }
 
 impl ServerView {
@@ -123,6 +188,28 @@ impl ServerView {
             tools_synced_at: server.tools_synced_at.clone(),
             created_at: server.created_at.clone(),
             updated_at: server.updated_at.clone(),
+            source: "workspace",
+        }
+    }
+
+    /// 用户级 server 在工作区列表里的投影：`workspace_id` 用被查询的工作区，
+    /// `source` 标 `"user"`（前端据此区分"自有"与"继承"）。
+    fn inherited(server: &UserMcpServer, workspace_id: WorkspaceId) -> Self {
+        Self {
+            workspace_id,
+            name: server.name.clone(),
+            transport: server.transport,
+            command: server.command.clone(),
+            args: server.args.clone(),
+            env_refs: server.env_refs.clone(),
+            url: server.url.clone(),
+            header_refs: server.header_refs.clone(),
+            enabled: server.enabled,
+            tools_count: server.tools.len(),
+            tools_synced_at: server.tools_synced_at.clone(),
+            created_at: server.created_at.clone(),
+            updated_at: server.updated_at.clone(),
+            source: "user",
         }
     }
 }
@@ -176,6 +263,10 @@ pub struct ServerBody {
     pub header_refs: Vec<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// 只对用户级 server 有意义：之后新建的工作区是否自动带上它。
+    /// 工作区级创建会忽略这个字段（库里有 check 拒绝它出现在 scope='workspace'）。
+    #[serde(default)]
+    pub new_workspaces: bool,
 }
 
 const fn default_enabled() -> bool {
@@ -284,6 +375,23 @@ impl ServerBody {
             source_plugin: None,
         })
     }
+
+    /// 同一个 body 转成用户级 draft（多一个 `new_workspaces`）。
+    fn into_user_draft(self, name: String) -> Result<UserMcpServerDraft, ConfigError> {
+        let new_workspaces = self.new_workspaces;
+        let draft = self.into_draft(name)?;
+        Ok(UserMcpServerDraft {
+            name: draft.name,
+            transport: draft.transport,
+            command: draft.command,
+            args: draft.args,
+            env_refs: draft.env_refs,
+            url: draft.url,
+            header_refs: draft.header_refs,
+            enabled: draft.enabled,
+            new_workspaces,
+        })
+    }
 }
 
 /// `workspace_id` 解析失败 → 400 对象体（路径参数格式错）。
@@ -294,18 +402,6 @@ pub(crate) fn parse_workspace(raw: &str) -> Result<WorkspaceId, McpError> {
             "workspace_id": raw,
         }))
     })
-}
-
-fn valid_server_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 64 {
-        return false;
-    }
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_lowercase() || first.is_ascii_digit())
-        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
 }
 
 fn invalid_server_name(name: &str) -> McpError {
@@ -392,12 +488,27 @@ pub async fn create_server(
 /// `GET /api/v1/workspaces/{workspace_id}/mcp/servers`
 pub async fn list_workspace_servers(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
 ) -> Result<Json<Vec<ServerView>>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let servers = state.stores.mcp.list_servers(workspace_id).await?;
-    Ok(Json(servers.iter().map(ServerView::of).collect()))
+    // 用户级 server 只继承 `new_workspaces=true` 的那些；同名的以工作区自有为准
+    // （更具体的作用域胜出），避免列表里出现两条同名行。
+    let inherited = state
+        .stores
+        .mcp_user
+        .list_inherited_servers(&principal.user_id)
+        .await?;
+    let owned: HashSet<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+    let mut views: Vec<ServerView> = servers.iter().map(ServerView::of).collect();
+    for server in &inherited {
+        if owned.contains(server.name.as_str()) {
+            continue;
+        }
+        views.push(ServerView::inherited(server, workspace_id));
+    }
+    Ok(Json(views))
 }
 
 /// `PUT /api/v1/workspaces/{workspace_id}/mcp/servers/{name}`
@@ -602,4 +713,511 @@ pub async fn probe_server(
         None => None,
     };
     Err(sandbox_not_ready(workspace_id.as_deref()))
+}
+
+// ===========================================================================
+// 用户级 server（批次 5b）：跨工作区，`scope='user'`，不绑任何工作区。
+//
+// 密钥安全与工作区级同一条底线：`env_refs` / `header_refs` 只存 secret 名，
+// 没有任何响应回显值（`GET .../reveal` **永不做**，也不注册）。
+// ===========================================================================
+
+/// 用户级 server 的响应视图：`source` 恒为 `"user"`，比工作区级多 `new_workspaces`。
+#[derive(Debug, Clone, Serialize)]
+pub struct UserServerView {
+    pub name: String,
+    pub transport: McpTransport,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env_refs: Vec<String>,
+    pub url: Option<String>,
+    pub header_refs: Vec<String>,
+    pub enabled: bool,
+    pub new_workspaces: bool,
+    pub tools_count: usize,
+    pub tools_synced_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub source: &'static str,
+}
+
+impl UserServerView {
+    fn of(server: &UserMcpServer) -> Self {
+        Self {
+            name: server.name.clone(),
+            transport: server.transport,
+            command: server.command.clone(),
+            args: server.args.clone(),
+            env_refs: server.env_refs.clone(),
+            url: server.url.clone(),
+            header_refs: server.header_refs.clone(),
+            enabled: server.enabled,
+            new_workspaces: server.new_workspaces,
+            tools_count: server.tools.len(),
+            tools_synced_at: server.tools_synced_at.clone(),
+            created_at: server.created_at.clone(),
+            updated_at: server.updated_at.clone(),
+            source: "user",
+        }
+    }
+}
+
+/// `PATCH .../new-workspaces`：兼容 `{"enabled": bool}`（dsalpha 前端形状）与
+/// `{"new_workspaces": bool}` 两种写法。
+#[derive(Debug, Default, Deserialize)]
+pub struct NewWorkspacesBody {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub new_workspaces: Option<bool>,
+}
+
+impl NewWorkspacesBody {
+    fn value(&self) -> Option<bool> {
+        self.new_workspaces.or(self.enabled)
+    }
+}
+
+/// `PATCH .../binding`：只改 vault 引用，`None` = 该组不动。
+///
+/// "binding" 是"把哪个 secret 名注入这个 server"，落库仍是 `env_refs` /
+/// `header_refs` 两列——没有第二份绑定表，也就没有第二份真相。
+#[derive(Debug, Default, Deserialize)]
+pub struct BindingBody {
+    #[serde(default)]
+    pub env_refs: Option<Vec<String>>,
+    #[serde(default)]
+    pub header_refs: Option<Vec<String>>,
+}
+
+fn secret_not_found(name: &str) -> McpError {
+    McpError::bad_request(json!({ "code": "secret_not_found", "name": name }))
+}
+
+/// 该用户名下**任一工作区** vault 里的 secret 名（去重）。
+///
+/// 用户级 server 是跨工作区的，而本仓库的 vault 仍是工作区级（契约 §2）：没有
+/// 用户级 vault。所以"引用存在"只能按"该用户至少有一个工作区存过这个名字"判定。
+/// 继承到另一个工作区时若那边没有同名 secret，运行期会解析失败——这是本批次
+/// 刻意的取舍，写进 `docs/contracts/mcp.md`，不假装有用户级 vault。
+async fn user_secret_names(state: &AppState, user_id: &str) -> Result<HashSet<String>, McpError> {
+    let workspaces = state
+        .stores
+        .workspace
+        .list(user_id, 100)
+        .await
+        .map_err(ApiError::from)?;
+    let mut names = HashSet::new();
+    for workspace in workspaces {
+        for secret in state.stores.mcp.list_secrets(workspace.id).await? {
+            names.insert(secret.name);
+        }
+    }
+    Ok(names)
+}
+
+async fn ensure_user_secret_refs(
+    state: &AppState,
+    user_id: &str,
+    env_refs: &[String],
+    header_refs: &[String],
+) -> Result<(), McpError> {
+    if env_refs.is_empty() && header_refs.is_empty() {
+        return Ok(());
+    }
+    let existing = user_secret_names(state, user_id).await?;
+    for name in env_refs.iter().chain(header_refs) {
+        if !existing.contains(name) {
+            return Err(secret_not_found(name));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/mcp/servers`：建用户级 server（跨工作区）。
+pub async fn create_user_server(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<ServerBody>,
+) -> Result<Response, McpError> {
+    let Some(name) = body.name.clone() else {
+        return Err(invalid_server_name(""));
+    };
+    if !valid_server_name(&name) {
+        return Err(invalid_server_name(&name));
+    }
+    let draft = body
+        .into_user_draft(name.clone())
+        .map_err(ConfigError::into_mcp_error)?;
+    ensure_user_secret_refs(
+        &state,
+        &principal.user_id,
+        &draft.env_refs,
+        &draft.header_refs,
+    )
+    .await?;
+
+    let server = state
+        .stores
+        .mcp_user
+        .create_server(&principal.user_id, draft)
+        .await?;
+    let location = format!("/api/v1/mcp/servers/{name}");
+    Ok(created_response(
+        &location,
+        Json(UserServerView::of(&server)),
+    ))
+}
+
+/// `PUT /api/v1/mcp/servers/{name}`
+pub async fn update_user_server(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ServerBody>,
+) -> Result<Json<UserServerView>, McpError> {
+    if !valid_server_name(&name) {
+        return Err(invalid_server_name(&name));
+    }
+    if let Some(requested) = &body.name
+        && requested != &name
+    {
+        return Err(McpError::bad_request(json!({
+            "code": "name_mismatch",
+            "name": requested,
+            "path_name": name,
+        })));
+    }
+    // 404 优先：先确认这一行存在，再校验配置与引用（与工作区级一致）。
+    state
+        .stores
+        .mcp_user
+        .get_server(&principal.user_id, &name)
+        .await?;
+    let draft = body
+        .into_user_draft(name.clone())
+        .map_err(ConfigError::into_mcp_error)?;
+    ensure_user_secret_refs(
+        &state,
+        &principal.user_id,
+        &draft.env_refs,
+        &draft.header_refs,
+    )
+    .await?;
+    let server = state
+        .stores
+        .mcp_user
+        .update_server(&principal.user_id, &name, draft)
+        .await?;
+    Ok(Json(UserServerView::of(&server)))
+}
+
+/// `DELETE /api/v1/mcp/servers/{name}`
+pub async fn delete_user_server(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+) -> Result<StatusCode, McpError> {
+    state
+        .stores
+        .mcp_user
+        .delete_server(&principal.user_id, &name)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PATCH /api/v1/mcp/servers/{name}/enabled`
+pub async fn set_user_server_enabled(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<EnabledBody>,
+) -> Result<Json<UserServerView>, McpError> {
+    let Some(enabled) = body.enabled else {
+        return Err(McpError::bad_request(json!({
+            "code": "invalid_enabled",
+            "message": "enabled 必须是布尔值",
+        })));
+    };
+    let server = state
+        .stores
+        .mcp_user
+        .set_enabled(&principal.user_id, &name, enabled)
+        .await?;
+    Ok(Json(UserServerView::of(&server)))
+}
+
+/// `PATCH /api/v1/mcp/servers/{name}/binding`
+///
+/// 只接受 vault 里**已存在**的 secret 名；不存在 → 400 `secret_not_found`
+/// （工作区级用的是 `secret_missing`，用户级按本批次契约用这个码）。
+pub async fn set_user_server_binding(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<BindingBody>,
+) -> Result<Json<UserServerView>, McpError> {
+    if !valid_server_name(&name) {
+        return Err(invalid_server_name(&name));
+    }
+    if body.env_refs.is_none() && body.header_refs.is_none() {
+        return Err(McpError::bad_request(json!({
+            "code": "binding_required",
+            "hint": "至少提供 env_refs 或 header_refs",
+        })));
+    }
+    let binding = UserMcpBinding {
+        env_refs: body.env_refs,
+        header_refs: body.header_refs,
+    };
+    ensure_user_secret_refs(
+        &state,
+        &principal.user_id,
+        binding.env_refs.as_deref().unwrap_or_default(),
+        binding.header_refs.as_deref().unwrap_or_default(),
+    )
+    .await?;
+    let server = state
+        .stores
+        .mcp_user
+        .set_binding(&principal.user_id, &name, binding)
+        .await?;
+    Ok(Json(UserServerView::of(&server)))
+}
+
+/// `PATCH /api/v1/mcp/servers/{name}/new-workspaces`
+pub async fn set_user_server_new_workspaces(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<NewWorkspacesBody>,
+) -> Result<Json<serde_json::Value>, McpError> {
+    let Some(new_workspaces) = body.value() else {
+        return Err(McpError::bad_request(json!({
+            "code": "invalid_new_workspaces",
+            "message": "enabled / new_workspaces 必须是布尔值",
+        })));
+    };
+    let server = state
+        .stores
+        .mcp_user
+        .set_new_workspaces(&principal.user_id, &name, new_workspaces)
+        .await?;
+    Ok(Json(json!({
+        "name": server.name,
+        "new_workspaces": server.new_workspaces,
+        "enabled_in_new_workspaces": server.new_workspaces,
+    })))
+}
+
+/// `GET /api/v1/mcp/servers/{name}/tools`：只读缓存，不伪造。
+pub async fn user_server_tools(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<ToolsView>, McpError> {
+    let server = state
+        .stores
+        .mcp_user
+        .get_server(&principal.user_id, &name)
+        .await?;
+    Ok(Json(ToolsView {
+        tools: server.tools,
+        synced_at: server.tools_synced_at,
+    }))
+}
+
+/// `POST /api/v1/mcp/servers/import`：用户级批量导入，**整体原子**。
+pub async fn import_user_servers(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<ImportBody>,
+) -> Result<Response, McpError> {
+    let entries = body.into_entries();
+    if entries.is_empty() {
+        return Ok(created_response(
+            "/api/v1/mcp/servers",
+            Json(Vec::<UserServerView>::new()),
+        ));
+    }
+
+    let mut drafts = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let name = entry.name.clone().unwrap_or_default();
+        if !valid_server_name(&name) {
+            return Err(import_invalid(
+                index,
+                format!("name 不符合 {SERVER_NAME_PATTERN}"),
+            ));
+        }
+        let draft = entry
+            .into_user_draft(name)
+            .map_err(|err| import_invalid(index, err.reason()))?;
+        drafts.push(draft);
+    }
+
+    let mut seen = HashSet::with_capacity(drafts.len());
+    for (index, draft) in drafts.iter().enumerate() {
+        if !seen.insert(draft.name.as_str()) {
+            return Err(import_invalid(index, "同批次内 name 重复"));
+        }
+    }
+
+    // 引用校验一次取全量（跨该用户所有工作区的 vault），避免 N 次查询。
+    let existing = user_secret_names(&state, &principal.user_id).await?;
+    for (index, draft) in drafts.iter().enumerate() {
+        if let Some(missing) = draft
+            .env_refs
+            .iter()
+            .chain(draft.header_refs.iter())
+            .find(|name| !existing.contains(name.as_str()))
+        {
+            return Err(import_invalid(
+                index,
+                format!("引用的 secret 不存在: {missing}"),
+            ));
+        }
+    }
+
+    let created = state
+        .stores
+        .mcp_user
+        .create_servers(&principal.user_id, drafts)
+        .await?;
+    let views: Vec<UserServerView> = created.iter().map(UserServerView::of).collect();
+    Ok(created_response("/api/v1/mcp/servers", Json(views)))
+}
+
+// ===========================================================================
+// 内置目录：清单是部署配置（`builtin_mcp.json`），enabled 是每用户状态。
+//
+// **不做**：`GET /mcp/brokerages` / `PATCH /mcp/brokerages/{name}/enabled` /
+// `GET /mcp/brokerages/{name}/icon`（券商连接不在范围），
+// `GET /mcp/vault/secrets/{name}/reveal`（密钥永不回显）。都没有注册 → 404。
+// ===========================================================================
+
+/// 一条内置服务（名字 / 描述 / transport + 该用户是否启用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct BuiltinServerView {
+    pub name: String,
+    pub description: String,
+    pub transport: McpTransport,
+    pub enabled: bool,
+}
+
+/// `GET /api/v1/mcp/builtin-servers` 的响应。
+#[derive(Debug, Clone, Serialize)]
+pub struct BuiltinServerList {
+    pub servers: Vec<BuiltinServerView>,
+}
+
+/// `GET /api/v1/mcp/builtin-servers`
+///
+/// 清单不存在 → **200 空列表**（这个部署没有内置服务，不是错误）。
+pub async fn list_builtin_servers(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<BuiltinServerList>, McpError> {
+    let enabled = state
+        .stores
+        .mcp_user
+        .builtin_enabled(&principal.user_id)
+        .await?;
+    let servers = state
+        .builtin_mcp
+        .servers()
+        .into_iter()
+        .map(|server| BuiltinServerView {
+            name: server.name.clone(),
+            description: server.description.clone(),
+            transport: server.transport,
+            // 没有显式行 = 启用（与 dsalpha 的 disable-marker 语义一致）。
+            enabled: enabled.get(&server.name).copied().unwrap_or(true),
+        })
+        .collect();
+    Ok(Json(BuiltinServerList { servers }))
+}
+
+/// `PATCH /api/v1/mcp/builtin-servers/{name}/enabled`：幂等（upsert）。
+pub async fn set_builtin_enabled(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<EnabledBody>,
+) -> Result<Json<serde_json::Value>, McpError> {
+    if !state.builtin_mcp.contains(&name) {
+        return Err(McpError::BuiltinNotFound(name));
+    }
+    let Some(enabled) = body.enabled else {
+        return Err(McpError::bad_request(json!({
+            "code": "invalid_enabled",
+            "message": "enabled 必须是布尔值",
+        })));
+    };
+    state
+        .stores
+        .mcp_user
+        .set_builtin_enabled(&principal.user_id, &name, enabled)
+        .await?;
+    Ok(Json(json!({ "name": name, "enabled": enabled })))
+}
+
+/// `GET /api/v1/mcp/builtin-servers/{name}/tools`
+///
+/// 工具清单必须来自执行面（runner 真的连上这个 server）；本批次没有那条链路，
+/// 所以**一律 503 `sandbox_not_ready`**，不返回空数组冒充"查过了"。
+pub async fn builtin_server_tools(
+    State(state): State<AppState>,
+    _principal: Principal,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Response, McpError> {
+    if !state.builtin_mcp.contains(&name) {
+        return Err(McpError::BuiltinNotFound(name));
+    }
+    Err(McpError::service_unavailable(json!({
+        "code": "sandbox_not_ready",
+        "builtin": name,
+        "hint": "内置服务的工具清单要等执行面（批次 5b），控制面不伪造",
+    })))
+}
+
+/// `POST /api/v1/mcp/servers/{name}/oauth/start` 的响应。
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthStartView {
+    pub authorize_url: String,
+    /// 不透明的一次性 state（本批次没有回调端点，因此不回验；形状先固定下来）。
+    pub state: String,
+    pub expires_in: u64,
+    pub redirect_uri: String,
+}
+
+/// `POST /api/v1/mcp/servers/{name}/oauth/start`
+///
+/// **最小可用**：没有 OAuth 部署配置 → 503 `mcp_oauth_unconfigured`；配置了 →
+/// 返回一个待授权的 URL。回调 / token 交换 / 刷新都不在本批次（见契约 §9）：
+/// 它们需要三方 OAuth 应用与回调域名，不是代码量问题。
+pub async fn start_user_server_oauth(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<OAuthStartView>, McpError> {
+    let Some(config) = state.mcp_oauth.as_ref() else {
+        return Err(McpError::service_unavailable(json!({
+            "code": "mcp_oauth_unconfigured",
+            "hint": "部署未配置 ROOSTBOT_MCP_OAUTH_AUTHORIZE_URL / CLIENT_ID / REDIRECT_URI",
+        })));
+    };
+    // 配置好了才轮到资源存在性：没有这一行 → 404（不区分"不存在"与"无权查看"）。
+    state
+        .stores
+        .mcp_user
+        .get_server(&principal.user_id, &name)
+        .await?;
+    let oauth_state = Uuid::now_v7().to_string();
+    Ok(Json(OAuthStartView {
+        authorize_url: config.authorize_url(&oauth_state),
+        state: oauth_state,
+        expires_in: MCP_OAUTH_STATE_TTL_SECONDS,
+        redirect_uri: config.redirect_uri.clone(),
+    }))
 }

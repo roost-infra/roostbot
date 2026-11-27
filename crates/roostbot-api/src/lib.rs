@@ -19,6 +19,7 @@ pub mod demo_model;
 pub mod error;
 pub mod integrations;
 pub mod market;
+pub mod mcp_surface;
 pub mod plugin_fanout;
 pub mod plugins_package;
 pub mod ratelimit;
@@ -41,6 +42,7 @@ pub use catalog::{
 };
 pub use demo_model::EchoModel;
 pub use error::ApiError;
+pub use mcp_surface::{BuiltinMcpCatalog, BuiltinMcpServer, McpOAuthConfig};
 pub use router::router;
 pub use secrets::{SecretBox, SecretError, V1SecretBox};
 pub use skills_fs::SkillFs;

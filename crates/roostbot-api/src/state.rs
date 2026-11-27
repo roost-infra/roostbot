@@ -13,13 +13,14 @@ use roostbot_store::{
     IntegrationStore, MarketStore, McpStore, MemoryApprovalStore, MemoryArtifactStore,
     MemoryAutomationStore, MemoryBotStore, MemoryComputerStore, MemoryIntegrationStore,
     MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
-    MemoryStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserStore,
-    MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore,
-    PgAutomationStore, PgBotStore, PgComputerStore, PgIntegrationStore, PgMarketStore, PgMcpStore,
-    PgPluginStore, PgShareLinkStore, PgSkillStore, PgThreadMetaStore, PgThreadStore,
-    PgUserCenterStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
-    ShareLinkStore, SkillStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserStore,
-    WorkspaceFilesStore, WorkspaceStore,
+    MemoryStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore,
+    MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore,
+    PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore, PgUserStore,
+    PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
+    ThreadMetaStore, ThreadStore, UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore,
+    WorkspaceStore,
 };
 use roostbot_tools::CommandJobStore;
 use sqlx::PgPool;
@@ -31,6 +32,7 @@ use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
     ProviderModelFactory,
 };
+use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
 use crate::secrets::{SecretBox, V1SecretBox};
 
@@ -48,8 +50,13 @@ pub struct Stores {
     pub workspace: Arc<dyn WorkspaceStore>,
     /// 制品元数据（分享码、版本、评论）。
     pub artifact: Arc<dyn ArtifactStore>,
-    /// MCP 配置与 vault 密钥。
+    /// MCP 配置与 vault 密钥（工作区级，批次 5a）。
     pub mcp: Arc<dyn McpStore>,
+    /// 用户级 MCP（跨工作区）与内置服务的每用户开关。批次 5b 新增。
+    ///
+    /// **只加这一个字段**：用户级 server 与内置开关共享同一套归属校验（`user_id`）
+    /// 与同一张表的两半，拆成两个字段只会让 `state.rs` 再次成为合并冲突点。
+    pub mcp_user: Arc<dyn UserMcpStore>,
     /// 用户中心（资料 / 偏好 / BYOK key / 交易权限）。
     pub user: Arc<dyn UserStore>,
     /// 用户中心进阶（批次 2b）：持仓、自选股、线程事件流、头像路径。
@@ -105,6 +112,7 @@ impl Stores {
                 workspace: Arc::new(PgWorkspaceStore::new(pool.clone())),
                 artifact: Arc::new(PgArtifactStore::new(pool.clone())),
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
+                mcp_user: Arc::new(PgUserMcpStore::new(pool.clone())),
                 user: Arc::new(PgUserStore::new(pool.clone())),
                 user_center: Arc::new(PgUserCenterStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
@@ -125,6 +133,7 @@ impl Stores {
                 workspace: Arc::new(MemoryWorkspaceStore::new()),
                 artifact: Arc::new(MemoryArtifactStore::new()),
                 mcp: Arc::new(MemoryMcpStore::new()),
+                mcp_user: Arc::new(MemoryUserMcpStore::new()),
                 user: Arc::new(MemoryUserStore::new()),
                 user_center: Arc::new(MemoryUserCenterStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
@@ -162,6 +171,11 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretBox>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
+    /// 内置 MCP 目录（部署静态清单 `builtin_mcp.json`，只读）。批次 5b。
+    pub builtin_mcp: Arc<BuiltinMcpCatalog>,
+    /// MCP OAuth 的最小部署配置；`None` = 这个部署没有 OAuth，
+    /// `oauth/start` 回 503 `mcp_oauth_unconfigured`。批次 5b。
+    pub mcp_oauth: Option<Arc<McpOAuthConfig>>,
     /// 模型工厂。生产实现走 provider 适配器；测试注入假工厂，避免打网络。
     pub model_factory: Arc<dyn ModelFactory>,
     /// 读工作区文件。批次 1 合并后可换成读 `workspaces.root_path`（见 `artifacts/source.rs`）。
@@ -215,6 +229,10 @@ pub struct AppStateBuilder {
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
+    builtin_mcp: Option<Arc<BuiltinMcpCatalog>>,
+    mcp_oauth: Option<Arc<McpOAuthConfig>>,
+    /// 显式关闭 OAuth：测试要确定地命中 503，而不是碰运气看进程环境变量。
+    mcp_oauth_disabled: bool,
     model_factory: Option<Arc<dyn ModelFactory>>,
     artifact_source: Option<Arc<dyn ArtifactSource>>,
     artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
@@ -335,6 +353,29 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_catalog(mut self, catalog: Arc<ModelCatalog>) -> Self {
         self.catalog = Some(catalog);
+        self
+    }
+
+    /// 显式注入内置 MCP 目录（测试隔离静态清单）。
+    #[must_use]
+    pub fn with_builtin_mcp_catalog(mut self, catalog: Arc<BuiltinMcpCatalog>) -> Self {
+        self.builtin_mcp = Some(catalog);
+        self
+    }
+
+    /// 显式注入 OAuth 部署配置（测试"已配置"分支）。
+    #[must_use]
+    pub fn with_mcp_oauth_config(mut self, config: Arc<McpOAuthConfig>) -> Self {
+        self.mcp_oauth = Some(config);
+        self.mcp_oauth_disabled = false;
+        self
+    }
+
+    /// 显式关闭 OAuth（不读环境变量），让 `oauth/start` 稳定回 503。
+    #[must_use]
+    pub fn without_mcp_oauth(mut self) -> Self {
+        self.mcp_oauth = None;
+        self.mcp_oauth_disabled = true;
         self
     }
 
@@ -498,6 +539,15 @@ impl AppStateBuilder {
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
             secrets: self.secrets.unwrap_or_else(|| Arc::new(V1SecretBox)),
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
+            builtin_mcp: self
+                .builtin_mcp
+                .unwrap_or_else(|| Arc::new(BuiltinMcpCatalog::from_env())),
+            mcp_oauth: self.mcp_oauth.or_else(|| {
+                (!self.mcp_oauth_disabled)
+                    .then(McpOAuthConfig::from_env)
+                    .flatten()
+                    .map(Arc::new)
+            }),
             model_factory: self
                 .model_factory
                 .unwrap_or_else(|| Arc::new(ProviderModelFactory)),
@@ -604,6 +654,9 @@ impl AppState {
             memory: None,
             skills: None,
             catalog: None,
+            builtin_mcp: None,
+            mcp_oauth: None,
+            mcp_oauth_disabled: false,
             model_factory: None,
             artifact_source: None,
             artifact_blobs: None,
@@ -713,6 +766,8 @@ impl std::fmt::Debug for AppState {
             .field("max_inflight", &self.admission.limit())
             .field("active_runs", &self.runs.len())
             .field("models", &self.catalog.is_empty())
+            .field("builtin_mcp", &self.builtin_mcp.servers().len())
+            .field("mcp_oauth", &self.mcp_oauth.is_some())
             .field("sandbox", &self.sandbox.as_ref().map(|p| p.kind()))
             .field("command_jobs", &self.command_jobs.is_some())
             .finish_non_exhaustive()

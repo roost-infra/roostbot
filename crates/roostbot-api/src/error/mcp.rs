@@ -17,6 +17,8 @@ pub enum McpError {
     ServerExists(String),
     SecretNotFound(String),
     SecretExists(String),
+    /// 内置服务名不在部署的 `builtin_mcp.json` 清单里（404 `builtin_not_found`）。
+    BuiltinNotFound(String),
     TooManyServers {
         limit: usize,
     },
@@ -44,7 +46,9 @@ impl McpError {
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
-            Self::ServerNotFound(_) | Self::SecretNotFound(_) => StatusCode::NOT_FOUND,
+            Self::ServerNotFound(_) | Self::SecretNotFound(_) | Self::BuiltinNotFound(_) => {
+                StatusCode::NOT_FOUND
+            }
             Self::ServerExists(_) | Self::SecretExists(_) | Self::TooManyServers { .. } => {
                 StatusCode::CONFLICT
             }
@@ -62,6 +66,7 @@ impl McpError {
             Self::ServerExists(name) => json!({ "code": "server_exists", "name": name }),
             Self::SecretNotFound(name) => json!({ "code": "secret_not_found", "name": name }),
             Self::SecretExists(name) => json!({ "code": "secret_exists", "name": name }),
+            Self::BuiltinNotFound(name) => json!({ "code": "builtin_not_found", "name": name }),
             Self::TooManyServers { limit } => {
                 json!({ "code": "too_many_servers", "limit": limit })
             }
@@ -125,6 +130,9 @@ impl From<McpError> for ApiError {
             }
             McpError::SecretExists(name) => {
                 Self::conflict_with(json!({ "code": "secret_exists", "name": name }))
+            }
+            McpError::BuiltinNotFound(name) => {
+                Self::not_found_with(json!({ "code": "builtin_not_found", "name": name }))
             }
             McpError::TooManyServers { limit } => {
                 Self::conflict_with(json!({ "code": "too_many_servers", "limit": limit }))

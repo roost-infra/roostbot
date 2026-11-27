@@ -64,8 +64,10 @@ pub use market::{
     MemoryMarketStore, PgMarketStore, UpstreamFailure, UpstreamState,
 };
 pub use mcp::{
-    MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore, McpStoreError, McpTool,
-    McpTransport, McpVaultSecret, MemoryMcpStore, PgMcpStore, revokes_approval_rules,
+    MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer, McpServerDraft, McpStore,
+    McpStoreError, McpTool, McpTransport, McpVaultSecret, MemoryMcpStore, MemoryUserMcpStore,
+    PgMcpStore, PgUserMcpStore, UserMcpBinding, UserMcpServer, UserMcpServerDraft, UserMcpStore,
+    revokes_approval_rules,
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
 pub use plugin::{

@@ -432,6 +432,54 @@
     "path": "/api/v1/mcp/servers/probe"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/mcp/servers"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/mcp/servers/import"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/mcp/servers/{name}"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/mcp/servers/{name}"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/mcp/servers/{name}/enabled"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/mcp/servers/{name}/binding"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/mcp/servers/{name}/new-workspaces"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/servers/{name}/tools"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/mcp/servers/{name}/oauth/start"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/builtin-servers"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/mcp/builtin-servers/{name}/enabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/builtin-servers/{name}/tools"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/automations"
   },
