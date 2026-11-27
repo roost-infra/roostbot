@@ -1,33 +1,37 @@
-//! 插件（批次 12b，10 条路由）：安装 / 列表 / 查询 / 删除 / 启停 / 导出 / 升级上传。
+//! 插件（批次 12c，10 条路由）：安装 / 列表 / 查询 / 删除 / 启停 / 导出 / 升级上传。
 //!
-//! 形状与错误码见 `docs/contracts/plugins.md`。核心约定：
+//! 形状与错误码见 `docs/contracts/plugins.md`。核心约定（与 dsalpha 对齐）：
 //!
-//! - **清单严格 schema**：`{name, version, description?, tools[], commands?, permissions?}`，
-//!   未知字段一律拒绝（[`roostbot_store::PluginManifest`]）。所有写路径都
-//!   **先全量校验再落库**（仿 `routes/mcp.rs` 的 import）：不存在"落了一半"的插件；
-//! - 上传是 **JSON + base64**（v1 不做 multipart）：`{filename, content_base64}`，
-//!   解码后 ≤ 2 MiB；清单本身 ≤ 256 KiB；
-//! - `GET …/export` 回的是**可直接再导入的清单**（导出 → 上传 round-trip 有测试）；
-//! - `POST …/sse-upgrades` 是流式升级日志：v1 没有升级流水线，所以回
-//!   **501 `upgrade_stream_unsupported`**（见 [`upgrade_stream_unsupported`]）；
-//!   绝不伪造进度事件。
+//! - 插件是**分发包装，不是第四层配置**：上传一个 zip / tar.gz，包里的
+//!   `skills/<name>/` 与 `mcpServers` 条目 fan-out 成 `skills` / `mcp_servers`
+//!   两表里的行（带 `source_plugin` provenance）。agent 侧只看见技能与 MCP
+//!   server——**没有 `plugin__` 工具前缀，也没有"插件工具"**；
+//! - 上传是 **multipart**（字段 `file` + 可选 `subdir`），包 ≤ 8 MiB；
+//! - 致命问题（归档读不了 / `plugin.json` 缺 name、version / 一个包多个插件）
+//!   → **422**，一个字节都不落库；可容忍的问题（某个技能名非法、同名已存在）
+//!   → **201 + 每组件 status**；
+//! - `GET …/export` 重新打成 zip，能直接再上传（round-trip 有契约测试）；
+//! - `POST /plugins` 的 `{source_url}` 安装、`POST …/update` 的远程更新在 v1
+//!   都回 **501**：不假装拉取，也不伪造进度；
+//! - `POST …/sse-upgrades` 仍 501：sse → streamable HTTP 的升级属于 MCP 细节
+//!   （mcpp 批次），v1 不在这里猜。
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::extract::multipart::Multipart;
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::Method;
 use axum::http::header;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
-use roostbot_store::{MAX_UPLOAD_BYTES, NewPlugin, Plugin, PluginManifest, is_valid_plugin_name};
-use roostbot_tools::tool_name;
+use roostbot_store::{MAX_PACKAGE_BYTES, Plugin, is_valid_plugin_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Principal;
 use crate::error::plugin::PluginError;
+use crate::plugin_fanout::{self, ComponentStatus, InstallReport};
+use crate::plugins_package::validate_package;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 
@@ -67,70 +71,75 @@ pub fn module() -> Module {
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-const MAX_FILENAME_CHARS: usize = 255;
+const MAX_README_EXCERPT_CHARS: usize = 2_000;
 
 // ---------------------------------------------------------------- 视图
 
-/// 清单里的一条工具 + 注入工具面后的名字。
-#[derive(Debug, Clone, Serialize)]
-pub struct PluginToolView {
-    pub name: String,
-    pub description: String,
-    pub parameters: Value,
-    /// `plugin__<插件>__<工具>`：两个插件可以声明同名工具，工具面上靠它区分。
-    pub tool_name: String,
-}
-
+/// 一个已安装插件。组件清单来自**当前行**，不是安装时的快照。
 #[derive(Debug, Clone, Serialize)]
 pub struct PluginView {
     pub name: String,
     pub version: String,
     pub description: Option<String>,
+    pub author: Option<String>,
+    pub license: Option<String>,
+    pub keywords: Vec<String>,
     pub enabled: bool,
-    /// 清单声明了高危权限 → 该插件的工具调用必须走审批（前端据此展示标记）。
-    pub requires_approval: bool,
-    pub tools: Vec<PluginToolView>,
-    pub commands: Vec<String>,
-    pub permissions: Vec<String>,
+    /// README 摘要（前 2000 字符）；原文在 export 里原样回写。
+    pub readme_excerpt: Option<String>,
+    /// 技能 + MCP server 的当前状态（`enabled` / `disabled`）。
+    pub components: Vec<ComponentStatus>,
     pub installed_at: String,
     pub updated_at: String,
 }
 
 impl PluginView {
-    fn of(plugin: &Plugin) -> Self {
-        let tool_views: Vec<PluginToolView> = plugin
-            .manifest
-            .tools
-            .iter()
-            .map(|tool| PluginToolView {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                parameters: tool.parameters.clone(),
-                tool_name: tool_name(&plugin.name, &tool.name),
-            })
-            .collect();
+    fn of(plugin: &Plugin, components: Vec<ComponentStatus>) -> Self {
         Self {
             name: plugin.name.clone(),
             version: plugin.version.clone(),
-            description: plugin.description.clone(),
+            description: plugin.manifest.description.clone(),
+            author: plugin.manifest.author.clone(),
+            license: plugin.manifest.license.clone(),
+            keywords: plugin.manifest.keywords.clone(),
             enabled: plugin.enabled,
-            requires_approval: plugin.requires_approval(),
-            tools: tool_views,
-            commands: plugin.manifest.commands.clone(),
-            permissions: plugin.manifest.permissions.clone(),
+            readme_excerpt: plugin
+                .readme
+                .as_ref()
+                .map(|readme| readme.chars().take(MAX_README_EXCERPT_CHARS).collect()),
+            components,
             installed_at: plugin.installed_at.clone(),
             updated_at: plugin.updated_at.clone(),
         }
     }
 }
 
-/// 上传信封：v1 只支持 JSON + base64（不做 multipart）。
-#[derive(Debug, Default, Deserialize)]
-pub struct UploadBody {
-    #[serde(default)]
-    pub filename: Option<String>,
-    #[serde(default)]
-    pub content_base64: Option<String>,
+/// 安装 / 更新响应：插件当前状态 + 这次调用的每组件报告。
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallResponse {
+    pub plugin: PluginView,
+    pub report: InstallReport,
+}
+
+async fn view_of(
+    state: &AppState,
+    principal: &Principal,
+    plugin: &Plugin,
+) -> Result<PluginView, PluginError> {
+    let components = plugin_fanout::live_components(state, principal, &plugin.name).await?;
+    Ok(PluginView::of(plugin, components))
+}
+
+async fn install_response(
+    state: &AppState,
+    principal: &Principal,
+    installed: plugin_fanout::Installed,
+) -> Result<Json<InstallResponse>, PluginError> {
+    let plugin = view_of(state, principal, &installed.plugin).await?;
+    Ok(Json(InstallResponse {
+        plugin,
+        report: installed.report,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -163,52 +172,6 @@ fn require_name(name: &str) -> Result<(), PluginError> {
     }
 }
 
-/// 原始字节 → 已校验清单（超限 → JSON → schema 的顺序在 `parse_bytes` 里）。
-fn parse_manifest(body: &[u8]) -> Result<PluginManifest, PluginError> {
-    PluginManifest::parse_bytes(body).map_err(|err| PluginError::InvalidManifest {
-        field: err.field,
-        reason: err.reason,
-    })
-}
-
-/// 解码上传信封。顺序：文件名 → base64 → 大小上限（先粗判再看解码结果）。
-fn decode_upload(body: UploadBody) -> Result<(String, Vec<u8>), PluginError> {
-    let filename = body
-        .filename
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| PluginError::InvalidUpload {
-            field: "filename",
-            reason: "filename 必填".to_owned(),
-        })?;
-    if filename.chars().count() > MAX_FILENAME_CHARS {
-        return Err(PluginError::InvalidUpload {
-            field: "filename",
-            reason: format!("filename 最多 {MAX_FILENAME_CHARS} 个字符"),
-        });
-    }
-    let encoded = body
-        .content_base64
-        .ok_or_else(|| PluginError::InvalidUpload {
-            field: "content_base64",
-            reason: "content_base64 必填".to_owned(),
-        })?;
-    // 填充可省：前端 `btoa` / `Buffer.toString("base64")` 的填充行为不一致，
-    // 统一按"去掉尾部 = 后用无填充解码器"处理，两种写法都能收。
-    let decoded = STANDARD_NO_PAD
-        .decode(encoded.trim().trim_end_matches('='))
-        .map_err(|err| PluginError::InvalidUpload {
-            field: "content_base64",
-            reason: format!("不是合法 base64: {err}"),
-        })?;
-    if decoded.len() > MAX_UPLOAD_BYTES {
-        return Err(PluginError::UploadTooLarge {
-            limit: MAX_UPLOAD_BYTES,
-        });
-    }
-    Ok((filename, decoded))
-}
-
 async fn owned_plugin(state: &AppState, user_id: &str, name: &str) -> Result<Plugin, PluginError> {
     require_name(name)?;
     state
@@ -232,6 +195,108 @@ fn created_response(location: &str, body: impl IntoResponse) -> Result<Response,
     Ok(response)
 }
 
+/// multipart 上传信封：`file`（必填）+ `subdir`（可选）。
+struct UploadedPackage {
+    filename: Option<String>,
+    subdir: Option<String>,
+    bytes: Vec<u8>,
+}
+
+async fn read_package(mut multipart: Multipart) -> Result<UploadedPackage, PluginError> {
+    let mut filename = None;
+    let mut subdir = None;
+    let mut bytes = None;
+    loop {
+        let field = multipart.next_field().await.map_err(|err| {
+            PluginError::BadRequest(json!({
+                "code": "invalid_upload",
+                "field": "file",
+                "reason": format!("multipart 读不了: {err}"),
+            }))
+        })?;
+        let Some(field) = field else { break };
+        match field.name().unwrap_or_default() {
+            "file" => {
+                if filename.is_none() {
+                    filename = field.file_name().map(str::to_owned);
+                }
+                let data = field.bytes().await.map_err(|err| {
+                    PluginError::BadRequest(json!({
+                        "code": "invalid_upload",
+                        "field": "file",
+                        "reason": format!("file 读不了: {err}"),
+                    }))
+                })?;
+                if data.len() > MAX_PACKAGE_BYTES {
+                    return Err(PluginError::UploadTooLarge {
+                        limit: MAX_PACKAGE_BYTES,
+                    });
+                }
+                bytes = Some(data.to_vec());
+            }
+            "subdir" => {
+                let text = field.text().await.map_err(|err| {
+                    PluginError::BadRequest(json!({
+                        "code": "invalid_upload",
+                        "field": "subdir",
+                        "reason": format!("subdir 读不了: {err}"),
+                    }))
+                })?;
+                subdir = Some(text).filter(|value| !value.trim().is_empty());
+            }
+            _ => {
+                // 未知字段忽略：前端可能带 `secrets` 之类的新字段。
+            }
+        }
+    }
+    let bytes = bytes.ok_or_else(|| {
+        PluginError::BadRequest(json!({
+            "code": "invalid_upload",
+            "field": "file",
+            "reason": "file 字段必填（zip 或 tar.gz）",
+        }))
+    })?;
+    Ok(UploadedPackage {
+        filename,
+        subdir,
+        bytes,
+    })
+}
+
+/// 解包 + 校验放到阻塞线程：8 MiB 的 zip 解包不该占着 reactor。
+async fn parse_package(
+    upload: UploadedPackage,
+) -> Result<(crate::plugins_package::ValidatedPackage, Option<String>), PluginError> {
+    let UploadedPackage {
+        filename,
+        subdir,
+        bytes,
+    } = upload;
+    let source_ref = filename.clone();
+    let package = tokio::task::spawn_blocking(move || {
+        validate_package(&bytes, filename.as_deref(), subdir.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        PluginError::Internal(json!({
+            "code": "plugin_parse_failed",
+            "reason": err.to_string(),
+        }))
+    })?
+    .map_err(PluginError::from)?;
+    Ok((package, source_ref))
+}
+
+/// 供 `POST /plugins` / `POST /plugins/{name}/update` 用的诚实 501。
+fn source_url_unsupported(route: &str) -> PluginError {
+    PluginError::NotImplemented(json!({
+        "code": "source_url_unsupported",
+        "hint": format!(
+            "v1 不支持从 URL / git 拉取插件；用 multipart 上传 zip 或 tar.gz（{route}）"
+        ),
+    }))
+}
+
 // ---------------------------------------------------------------- 列表 / 查询
 
 /// `GET /api/v1/plugins`
@@ -245,7 +310,10 @@ pub async fn list_plugins(
         .plugins
         .list_plugins(&principal.user_id, normalize_limit(query.limit))
         .await?;
-    let views: Vec<PluginView> = plugins.iter().map(PluginView::of).collect();
+    let mut views = Vec::with_capacity(plugins.len());
+    for plugin in &plugins {
+        views.push(view_of(&state, &principal, plugin).await?);
+    }
     Ok(Json(json!({
         "plugins": views,
         "next_cursor": Value::Null,
@@ -259,105 +327,55 @@ pub async fn get_plugin(
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<PluginView>, PluginError> {
     let plugin = owned_plugin(&state, &principal.user_id, &name).await?;
-    Ok(Json(PluginView::of(&plugin)))
+    Ok(Json(view_of(&state, &principal, &plugin).await?))
 }
 
 // ---------------------------------------------------------------- 安装 / 更新
 
-/// `POST /api/v1/plugins`：请求体**就是清单本身**。
-pub async fn create_plugin(
-    State(state): State<AppState>,
-    principal: Principal,
-    body: Bytes,
-) -> Result<Response, PluginError> {
-    let plugin = install(&state, &principal.user_id, parse_manifest(&body)?).await?;
-    let location = format!("/api/v1/plugins/{}", plugin.name);
-    created_response(&location, Json(PluginView::of(&plugin)))
+/// `POST /api/v1/plugins`：v1 只认 `{source_url}`，但**不拉取** → 501。
+///
+/// 路由仍然要求鉴权（`Principal`），否则未登录的请求会拿到 501 而不是 401。
+pub async fn create_plugin(_principal: Principal) -> Result<Response, PluginError> {
+    Err(source_url_unsupported("POST /api/v1/plugins"))
 }
 
-/// `POST /api/v1/plugins/upload`：`{filename, content_base64}` → 201。
+/// `POST /api/v1/plugins/upload`：multipart（`file` + 可选 `subdir`）→ 201。
 pub async fn upload_plugin(
     State(state): State<AppState>,
     principal: Principal,
-    Json(body): Json<UploadBody>,
+    multipart: Multipart,
 ) -> Result<Response, PluginError> {
-    let (_filename, content) = decode_upload(body)?;
-    let plugin = install(&state, &principal.user_id, parse_manifest(&content)?).await?;
-    let location = format!("/api/v1/plugins/{}", plugin.name);
-    created_response(&location, Json(PluginView::of(&plugin)))
+    let (package, source_ref) = parse_package(read_package(multipart).await?).await?;
+    let installed = plugin_fanout::install(&state, &principal, &package, source_ref).await?;
+    let name = installed.plugin.name.clone();
+    let body = install_response(&state, &principal, installed).await?;
+    let location = format!("/api/v1/plugins/{name}");
+    created_response(&location, body)
 }
 
-async fn install(
-    state: &AppState,
-    user_id: &str,
-    manifest: PluginManifest,
-) -> Result<Plugin, PluginError> {
-    Ok(state
-        .stores
-        .plugins
-        .create_plugin(NewPlugin {
-            user_id: user_id.to_owned(),
-            workspace_id: None,
-            manifest,
-            enabled: true,
-        })
-        .await?)
-}
-
-/// `POST /api/v1/plugins/{name}/update`：换清单，`enabled` 与安装时间保留。
+/// `POST /api/v1/plugins/{name}/update`：远程更新 v1 → 501（先确认 404）。
 pub async fn update_plugin(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(name): AxumPath<String>,
-    body: Bytes,
-) -> Result<Json<PluginView>, PluginError> {
-    let manifest = parse_manifest(&body)?;
-    let plugin = replace(&state, &principal.user_id, &name, manifest).await?;
-    Ok(Json(PluginView::of(&plugin)))
+) -> Result<Response, PluginError> {
+    let _ = owned_plugin(&state, &principal.user_id, &name).await?;
+    Err(source_url_unsupported(
+        "POST /api/v1/plugins/{name}/update/upload",
+    ))
 }
 
-/// `POST /api/v1/plugins/{name}/update/upload`：同 update，但走 base64 信封。
+/// `POST /api/v1/plugins/{name}/update/upload`：multipart 替换 → 200 + 报告。
 pub async fn update_plugin_upload(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(name): AxumPath<String>,
-    Json(body): Json<UploadBody>,
-) -> Result<Json<PluginView>, PluginError> {
-    let (_filename, content) = decode_upload(body)?;
-    let manifest = parse_manifest(&content)?;
-    let plugin = replace(&state, &principal.user_id, &name, manifest).await?;
-    Ok(Json(PluginView::of(&plugin)))
-}
-
-async fn replace(
-    state: &AppState,
-    user_id: &str,
-    name: &str,
-    manifest: PluginManifest,
-) -> Result<Plugin, PluginError> {
-    require_name(name)?;
-    // 先确认资源存在（404 优先于清单内容冲突），再判名字是否对得上。
-    let _existing = owned_plugin(state, user_id, name).await?;
-    if manifest.name != name {
-        return Err(PluginError::NameMismatch {
-            name: manifest.name,
-            path_name: name.to_owned(),
-        });
-    }
-    Ok(state
-        .stores
-        .plugins
-        .update_plugin(
-            user_id,
-            name,
-            NewPlugin {
-                user_id: user_id.to_owned(),
-                workspace_id: None,
-                manifest,
-                enabled: true,
-            },
-        )
-        .await?)
+    multipart: Multipart,
+) -> Result<Json<InstallResponse>, PluginError> {
+    let _ = owned_plugin(&state, &principal.user_id, &name).await?;
+    let (package, source_ref) = parse_package(read_package(multipart).await?).await?;
+    let installed = plugin_fanout::replace(&state, &principal, &name, &package, source_ref).await?;
+    install_response(&state, &principal, installed).await
 }
 
 // ---------------------------------------------------------------- 启停 / 卸载
@@ -373,61 +391,41 @@ pub async fn set_plugin_enabled(
     let Some(enabled) = body.enabled else {
         return Err(PluginError::InvalidEnabled);
     };
-    let plugin = state
-        .stores
-        .plugins
-        .set_plugin_enabled(&principal.user_id, &name, enabled)
-        .await?;
-    Ok(Json(PluginView::of(&plugin)))
+    let plugin = plugin_fanout::set_enabled(&state, &principal, &name, enabled).await?;
+    Ok(Json(view_of(&state, &principal, &plugin).await?))
 }
 
-/// `DELETE /api/v1/plugins/{name}` → 204。
+/// `DELETE /api/v1/plugins/{name}` → 204（技能 / MCP server 行一起删）。
 pub async fn uninstall_plugin(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(name): AxumPath<String>,
 ) -> Result<StatusCode, PluginError> {
     require_name(&name)?;
-    let removed = state
-        .stores
-        .plugins
-        .delete_plugin(&principal.user_id, &name)
-        .await?;
-    if removed {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(PluginError::NotFound(name))
-    }
+    plugin_fanout::uninstall(&state, &principal, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------- 导出
 
-/// `GET /api/v1/plugins/{name}/export`
-///
-/// 响应体**就是清单本身**，所以"导出的内容可以直接再导入"是结构性的，
-/// 不依赖两边各自维护序列化逻辑（round-trip 有契约测试）。
+/// `GET /api/v1/plugins/{name}/export`：重新打成可再上传的 zip。
 pub async fn export_plugin(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Response, PluginError> {
     let plugin = owned_plugin(&state, &principal.user_id, &name).await?;
-    let body = serde_json::to_vec_pretty(&plugin.manifest.to_value()).map_err(|err| {
-        PluginError::Internal(json!({
-            "code": "manifest_serialize_failed",
-            "reason": err.to_string(),
-        }))
-    })?;
+    let bytes = plugin_fanout::export_zip(&state, &principal, &plugin).await?;
     let disposition = format!(
-        "attachment; filename=\"{}-{}.json\"",
+        "attachment; filename=\"{}-{}.zip\"",
         plugin.name, plugin.version
     );
     let disposition = HeaderValue::from_str(&disposition)
         .map_err(|_| PluginError::Internal(json!({ "code": "invalid_content_disposition" })))?;
-    let mut response = (StatusCode::OK, body).into_response();
+    let mut response = (StatusCode::OK, bytes).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
+        HeaderValue::from_static("application/zip"),
     );
     response
         .headers_mut()
@@ -439,9 +437,8 @@ pub async fn export_plugin(
 
 /// `POST /api/v1/plugins/{name}/sse-upgrades`
 ///
-/// 规格明确：升级流水线未实现时返回 **501**，不要伪造进度事件。
-/// 先确认插件存在（404 优先），再诚实回 501——客户端据此知道"是功能没做",
-/// 而不是"我的插件不见了"。
+/// sse → streamable HTTP 的探测 / 升级是 **MCP 细节**（mcpp 批次），
+/// 插件层没有资格替它猜；先确认插件存在（404 优先），再诚实回 501。
 pub async fn upgrade_stream_unsupported(
     State(state): State<AppState>,
     principal: Principal,
@@ -451,15 +448,13 @@ pub async fn upgrade_stream_unsupported(
     Err(PluginError::NotImplemented(json!({
         "code": "upgrade_stream_unsupported",
         "name": plugin.name,
-        "hint": "v1 没有插件升级流水线；用 POST /plugins/{name}/update 换清单",
+        "hint": "sse 升级属于 MCP 细节（mcpp 批次）；v1 用 update/upload 换包",
     })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD;
-    use serde_json::json;
 
     #[test]
     fn limit_is_clamped() {
@@ -469,74 +464,16 @@ mod tests {
     }
 
     #[test]
-    fn upload_envelope_rejects_missing_fields_and_bad_base64() {
-        let err = decode_upload(UploadBody::default()).expect_err("缺 filename");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-
-        let err = decode_upload(UploadBody {
-            filename: Some("a.json".to_owned()),
-            content_base64: Some("***".to_owned()),
-        })
-        .expect_err("坏 base64");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-
-        // 未填充的 base64 也应接受。
-        let (name, decoded) = decode_upload(UploadBody {
-            filename: Some(" a.json ".to_owned()),
-            content_base64: Some(
-                STANDARD
-                    .encode(b"{\"a\":1}")
-                    .trim_end_matches('=')
-                    .to_owned(),
-            ),
-        })
-        .expect("未填充 base64");
-        assert_eq!(name, "a.json");
-        assert_eq!(decoded, b"{\"a\":1}");
+    fn names_are_validated_before_hitting_the_store() {
+        assert!(require_name("market-brief").is_ok());
+        assert!(require_name("Market_Brief").is_err());
+        assert!(require_name("").is_err());
     }
 
     #[test]
-    fn oversized_upload_is_413() {
-        let content = vec![b'a'; MAX_UPLOAD_BYTES + 1];
-        let err = decode_upload(UploadBody {
-            filename: Some("big.json".to_owned()),
-            content_base64: Some(STANDARD.encode(&content)),
-        })
-        .expect_err("超限");
-        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
-    #[test]
-    fn manifest_errors_become_invalid_manifest_with_a_field() {
-        let err = parse_manifest(b"{\"name\":\"x\"}").expect_err("缺 version");
-        let detail = err.detail_json();
-        assert_eq!(detail["code"], "invalid_manifest");
-        assert_eq!(detail["field"], "version");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn tool_names_are_prefixed_in_the_view() {
-        let manifest = PluginManifest::parse(&json!({
-            "name": "market-brief",
-            "version": "1.0.0",
-            "tools": [{"name": "run", "description": "d", "parameters": {"type": "object"}}]
-        }))
-        .expect("合法清单");
-        let plugin = Plugin {
-            id: uuid::Uuid::now_v7(),
-            user_id: "user-alice".to_owned(),
-            workspace_id: None,
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            description: None,
-            manifest,
-            enabled: true,
-            installed_at: "now".to_owned(),
-            updated_at: "now".to_owned(),
-        };
-        let view = PluginView::of(&plugin);
-        assert_eq!(view.tools[0].tool_name, "plugin__market-brief__run");
-        assert!(!view.requires_approval);
+    fn source_url_is_honestly_unsupported() {
+        let err = source_url_unsupported("POST /api/v1/plugins");
+        assert_eq!(err.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(err.detail_json()["code"], "source_url_unsupported");
     }
 }

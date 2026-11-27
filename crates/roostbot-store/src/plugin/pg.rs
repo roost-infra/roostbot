@@ -1,6 +1,6 @@
 //! 插件存储的 Postgres 实现：薄薄一层把 `roostbot-db` 的行映射成领域类型。
 //!
-//! 并发正确性都在数据库里（迁移 `0018_plugins.sql`）：
+//! 并发正确性都在数据库里（迁移 `0018_plugins.sql` + `0023_plugin_provenance.sql`）：
 //! - 同名插件的权威是 `unique (user_id, name)`，`on conflict do nothing` 返回 0 行
 //!   即"已存在"；
 //! - 页面插件 / 内容台的 upsert 各是一条 `insert … on conflict do update`，
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::plugin::{
     ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, PagePlugin, PagePluginPatch, Plugin,
-    PluginManifest, PluginStore, PluginStoreError,
+    PluginComponent, PluginManifest, PluginStore, PluginStoreError,
 };
 
 #[derive(Debug, Clone)]
@@ -38,12 +38,18 @@ fn db_error(err: &sqlx::Error) -> PluginStoreError {
     PluginStoreError::Unavailable(err.to_string())
 }
 
+fn components_from_value(value: &Value) -> Result<Vec<PluginComponent>, PluginStoreError> {
+    serde_json::from_value(value.clone())
+        .map_err(|err| PluginStoreError::Unavailable(format!("组件清单损坏: {err}")))
+}
+
 /// 行 → 领域类型。清单在读回时**再校验一次**：库里出现非法清单说明有人绕过了
 /// 写入路径，属于数据完整性问题，按"存储不可用"报（503）而不是假装能用。
 fn plugin_from_row(row: PluginRow) -> Result<Plugin, PluginStoreError> {
     let manifest = PluginManifest::parse(&row.manifest).map_err(|err| {
         PluginStoreError::Unavailable(format!("清单损坏（插件 {}）: {err}", row.name))
     })?;
+    let components = components_from_value(&row.components)?;
     Ok(Plugin {
         id: row.id,
         user_id: row.user_id,
@@ -52,6 +58,10 @@ fn plugin_from_row(row: PluginRow) -> Result<Plugin, PluginStoreError> {
         version: row.version,
         description: row.description,
         manifest,
+        mcp_document: row.mcp_document,
+        readme: row.readme,
+        components,
+        source_ref: row.source_ref,
         enabled: row.enabled,
         installed_at: row.installed_at,
         updated_at: row.updated_at,
@@ -74,6 +84,10 @@ fn content_desk_from_row(row: roostbot_db::ContentDeskRow) -> ContentDeskState {
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
+}
+
+fn components_value(components: &[PluginComponent]) -> Result<Value, PluginStoreError> {
+    serde_json::to_value(components).map_err(|err| PluginStoreError::Unavailable(err.to_string()))
 }
 
 #[async_trait]
@@ -118,6 +132,10 @@ impl PluginStore for PgPluginStore {
             version: plugin.manifest.version.clone(),
             description: plugin.manifest.description.clone(),
             manifest: plugin.manifest.to_value(),
+            mcp_document: plugin.mcp_document,
+            readme: plugin.readme,
+            components: components_value(&plugin.components)?,
+            source_ref: plugin.source_ref,
             enabled: plugin.enabled,
         };
         let inserted = PluginRepo::create(&self.pool, &row)
@@ -150,8 +168,26 @@ impl PluginStore for PgPluginStore {
             version: plugin.manifest.version.clone(),
             description: plugin.manifest.description.clone(),
             manifest: plugin.manifest.to_value(),
+            mcp_document: plugin.mcp_document,
+            readme: plugin.readme,
+            source_ref: plugin.source_ref,
         };
         PluginRepo::update(&self.pool, &row)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(plugin_from_row)
+            .transpose()?
+            .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))
+    }
+
+    async fn set_components(
+        &self,
+        user_id: &str,
+        name: &str,
+        components: Vec<PluginComponent>,
+    ) -> Result<Plugin, PluginStoreError> {
+        let components = components_value(&components)?;
+        PluginRepo::set_components(&self.pool, user_id, name, &components)
             .await
             .map_err(|err| db_error(&err))?
             .map(plugin_from_row)

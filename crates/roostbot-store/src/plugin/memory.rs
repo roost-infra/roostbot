@@ -2,7 +2,7 @@
 //!
 //! 语义与 Postgres 实现逐条对齐：
 //! - 同名插件 → [`PluginStoreError::Exists`]；超过上限 → `TooManyPlugins`；
-//! - `update_plugin` 保留 `enabled` 与 `installed_at`（换清单不等于重新安装）；
+//! - `update_plugin` 保留 `enabled` / `installed_at` / components；
 //! - 页面插件 PATCH 是 upsert：省略的字段保持原值；
 //! - 内容台状态**每用户一行**，`content_desk_state` 重复调用不改 `updated_at`。
 
@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::plugin::{
     ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, PagePlugin, PagePluginPatch, Plugin,
-    PluginManifest, PluginStore, PluginStoreError,
+    PluginComponent, PluginStore, PluginStoreError,
 };
 
 fn now() -> String {
@@ -58,17 +58,24 @@ fn from_new(id: Uuid, new: NewPlugin, timestamp: &str) -> Plugin {
         version: new.manifest.version.clone(),
         description: new.manifest.description.clone(),
         manifest: new.manifest,
+        mcp_document: new.mcp_document,
+        readme: new.readme,
+        components: new.components,
+        source_ref: new.source_ref,
         enabled: new.enabled,
         installed_at: timestamp.to_owned(),
         updated_at: timestamp.to_owned(),
     }
 }
 
-fn apply_manifest(plugin: &mut Plugin, manifest: PluginManifest) {
-    plugin.name.clone_from(&manifest.name);
-    plugin.version.clone_from(&manifest.version);
-    plugin.description.clone_from(&manifest.description);
-    plugin.manifest = manifest;
+/// 换安装事实：名字不可改，`enabled` / `installed_at` / components 保留。
+fn apply_facts(plugin: &mut Plugin, new: NewPlugin) {
+    plugin.version.clone_from(&new.manifest.version);
+    plugin.description.clone_from(&new.manifest.description);
+    plugin.manifest = new.manifest;
+    plugin.mcp_document = new.mcp_document;
+    plugin.readme = new.readme;
+    plugin.source_ref = new.source_ref;
     plugin.updated_at = now();
 }
 
@@ -138,7 +145,24 @@ impl PluginStore for MemoryPluginStore {
             .get_mut(user_id)
             .and_then(|plugins| plugins.get_mut(name))
             .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))?;
-        apply_manifest(stored, plugin.manifest);
+        apply_facts(stored, plugin);
+        Ok(stored.clone())
+    }
+
+    async fn set_components(
+        &self,
+        user_id: &str,
+        name: &str,
+        components: Vec<PluginComponent>,
+    ) -> Result<Plugin, PluginStoreError> {
+        let mut data = self.lock();
+        let stored = data
+            .plugins
+            .get_mut(user_id)
+            .and_then(|plugins| plugins.get_mut(name))
+            .ok_or_else(|| PluginStoreError::NotFound(name.to_owned()))?;
+        stored.components = components;
+        stored.updated_at = now();
         Ok(stored.clone())
     }
 
@@ -249,27 +273,26 @@ impl PluginStore for MemoryPluginStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::PluginManifest;
+    use crate::plugin::{ComponentKind, PluginManifest};
 
-    fn manifest(name: &str, version: &str, permissions: &[&str]) -> PluginManifest {
+    fn manifest(name: &str, version: &str) -> PluginManifest {
         PluginManifest::parse(&json!({
             "name": name,
             "version": version,
-            "tools": [{
-                "name": "run",
-                "description": "d",
-                "parameters": {"type": "object"}
-            }],
-            "permissions": permissions
+            "description": "测试插件"
         }))
         .expect("合法清单")
     }
 
-    fn new_plugin(name: &str, version: &str, permissions: &[&str]) -> NewPlugin {
+    fn new_plugin(name: &str, version: &str) -> NewPlugin {
         NewPlugin {
             user_id: "user-alice".to_owned(),
             workspace_id: None,
-            manifest: manifest(name, version, permissions),
+            manifest: manifest(name, version),
+            mcp_document: None,
+            readme: None,
+            components: Vec::new(),
+            source_ref: Some(format!("{name}.zip")),
             enabled: true,
         }
     }
@@ -278,17 +301,17 @@ mod tests {
     async fn duplicate_name_is_conflict_and_update_keeps_enabled() {
         let store = MemoryPluginStore::new();
         let created = store
-            .create_plugin(new_plugin("market-brief", "1.0.0", &[]))
+            .create_plugin(new_plugin("market-brief", "1.0.0"))
             .await
             .expect("安装");
         assert!(created.enabled);
 
         let duplicate = store
-            .create_plugin(new_plugin("market-brief", "1.0.1", &[]))
+            .create_plugin(new_plugin("market-brief", "1.0.1"))
             .await;
         assert!(matches!(duplicate, Err(PluginStoreError::Exists(_))));
 
-        // 停用后换清单：enabled 与 installed_at 必须保留。
+        // 停用后换包：enabled / installed_at / components 必须保留。
         store
             .set_plugin_enabled("user-alice", "market-brief", false)
             .await
@@ -297,24 +320,34 @@ mod tests {
             .update_plugin(
                 "user-alice",
                 "market-brief",
-                new_plugin("market-brief", "2.0.0", &["fs:write"]),
+                new_plugin("market-brief", "2.0.0"),
             )
             .await
             .expect("更新");
         assert_eq!(updated.version, "2.0.0");
         assert!(!updated.enabled);
         assert_eq!(updated.installed_at, created.installed_at);
-        assert!(updated.requires_approval());
+
+        let components = vec![PluginComponent::new(
+            ComponentKind::Skill,
+            "review",
+            "created",
+        )];
+        let with_components = store
+            .set_components("user-alice", "market-brief", components.clone())
+            .await
+            .expect("写组件");
+        assert_eq!(with_components.components, components);
     }
 
     #[tokio::test]
     async fn list_filters_by_user_and_removes_on_delete() {
         let store = MemoryPluginStore::new();
         store
-            .create_plugin(new_plugin("one", "1.0.0", &[]))
+            .create_plugin(new_plugin("one", "1.0.0"))
             .await
             .unwrap();
-        let mut other = new_plugin("two", "1.0.0", &[]);
+        let mut other = new_plugin("two", "1.0.0");
         other.user_id = "user-bob".to_owned();
         store.create_plugin(other).await.unwrap();
 

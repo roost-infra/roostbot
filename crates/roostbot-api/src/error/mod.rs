@@ -262,6 +262,17 @@ impl ApiError {
             detail,
         }
     }
+
+    /// 422 + 对象 detail。用于"请求格式合法但内容语义无法处理"
+    /// （插件清单 / 归档 / 多插件选择）。
+    #[must_use]
+    pub fn unprocessable_with(detail: serde_json::Value) -> Self {
+        Self::Structured {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "内容无法处理".to_owned(),
+            detail,
+        }
+    }
 }
 
 impl IntoResponse for ApiError {

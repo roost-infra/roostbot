@@ -135,6 +135,7 @@ impl McpStore for MemoryMcpStore {
                 enabled: draft.enabled,
                 tools: Vec::new(),
                 tools_synced_at: None,
+                source_plugin: draft.source_plugin,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             };
@@ -207,6 +208,8 @@ impl McpStore for MemoryMcpStore {
             } else {
                 old.tools_synced_at
             },
+            // 用户 PUT 一个插件装的 server 不改变它属于哪个插件。
+            source_plugin: old.source_plugin,
             created_at: old.created_at,
             updated_at: now_rfc3339(),
         };
@@ -271,6 +274,65 @@ impl McpStore for MemoryMcpStore {
                 .then_with(|| left.name.cmp(&right.name))
         });
         Ok(servers)
+    }
+
+    async fn list_servers_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+    ) -> Result<Vec<McpServer>, McpStoreError> {
+        let inner = self.lock();
+        let mut servers: Vec<McpServer> = inner
+            .servers
+            .values()
+            .filter(|server| {
+                server.workspace_id == workspace_id
+                    && server.source_plugin.as_deref() == Some(source_plugin)
+            })
+            .cloned()
+            .collect();
+        servers.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(servers)
+    }
+
+    async fn delete_servers_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+    ) -> Result<u64, McpStoreError> {
+        let mut inner = self.lock();
+        let keys: Vec<(WorkspaceId, String)> = inner
+            .servers
+            .iter()
+            .filter(|((candidate, _), server)| {
+                *candidate == workspace_id && server.source_plugin.as_deref() == Some(source_plugin)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let removed = keys.len() as u64;
+        for key in keys {
+            inner.servers.remove(&key);
+        }
+        Ok(removed)
+    }
+
+    async fn set_enabled_by_source_plugin(
+        &self,
+        workspace_id: WorkspaceId,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, McpStoreError> {
+        let mut inner = self.lock();
+        let mut changed = 0u64;
+        for ((candidate, _), server) in &mut inner.servers {
+            if *candidate == workspace_id && server.source_plugin.as_deref() == Some(source_plugin)
+            {
+                server.enabled = enabled;
+                server.updated_at = now_rfc3339();
+                changed += 1;
+            }
+        }
+        Ok(changed)
     }
 
     async fn create_secret(
@@ -365,6 +427,7 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            source_plugin: None,
         }
     }
 

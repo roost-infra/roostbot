@@ -1,29 +1,32 @@
-//! 插件控制面：插件清单、页面插件开关、内容台状态（批次 12b）。
+//! 插件控制面：插件安装事实、页面插件开关、内容台状态（批次 12c）。
 //!
 //! 三张表同属"插件 / 内容台"这一块控制面，因此**一个 store trait、一个
 //! `Stores` 字段**（`roostbot-api::Stores` 里只有 `plugins`）：
-//! - `plugins`：用户上传的插件（[`Plugin`]，正文是校验过的 [`PluginManifest`]）；
+//! - `plugins`：用户上传的插件包（[`Plugin`]），只记录**安装事实**
+//!   （plugin.json / mcp.json / README / 每组件结果）；
 //! - `page_plugins`：页面级插件的开关 / 配置（[`PagePlugin`]），PATCH 即 upsert；
 //! - `content_desk_state`：内容台状态，**每用户一行**（[`ContentDeskState`]）。
 //!
-//! 存储层只回答"有没有 / 是什么"，鉴权与状态码由 API 层决定（与其它模块一致）。
+//! 批次 12c 的边界：插件不是第四层配置，而是**分发包装**。安装 = 把包里的
+//! `skills/<name>/` 与 `mcpServers` 条目 fan-out 到 `skills` / `mcp_servers`
+//! 两张表（带 `source_plugin` provenance），agent 侧只看见技能与 MCP server。
+//! 因此这里**没有工具清单**——`plugin.json` 不再声明 `tools`。
 //!
-//! 清单校验在 [`PluginManifest::parse`] 里完成，store **只接受已校验的清单**：
-//! 写入路径因此不可能落下半成品（仿 `routes/mcp.rs` 的 import）。
+//! 存储层只回答"有没有 / 是什么"，鉴权与状态码由 API 层决定（与其它模块一致）。
 
 pub mod manifest;
 pub mod memory;
 pub mod pg;
 
 pub use manifest::{
-    HIGH_RISK_PERMISSIONS, MAX_COMMANDS, MAX_MANIFEST_BYTES, MAX_PERMISSIONS, MAX_PLUGIN_TOOLS,
-    MAX_UPLOAD_BYTES, ManifestError, PLUGIN_NAME_PATTERN, PluginManifest, PluginTool,
-    is_high_risk_permission, is_valid_plugin_name,
+    MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, MAX_README_BYTES, MAX_UNPACKED_BYTES,
+    ManifestError, PLUGIN_NAME_PATTERN, PluginManifest, is_valid_plugin_name, is_valid_version,
 };
 pub use memory::MemoryPluginStore;
 pub use pg::PgPluginStore;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
@@ -31,6 +34,77 @@ use uuid::Uuid;
 /// 单用户插件上限（**软上限**：count→insert 不在一个原子操作里，
 /// 与 MCP 的 20 条上限相比这里只防"无限灌"，不承担并发正确性）。
 pub const MAX_PLUGINS_PER_USER: usize = 64;
+
+/// 组件种类。插件只 fan-out 这两类（v1 不做 subagent / command）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComponentKind {
+    Skill,
+    Mcp,
+}
+
+impl ComponentKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
+/// 一条组件的安装结果。`status` 是安装行的词汇：
+/// `created` / `exists` / `updated` / `invalid` / `skipped`。
+///
+/// 这份清单存在 `plugins.components` 里，**也**是安装响应里 report 的内容：
+/// 没有落行的组件（名字非法、已存在）只能靠这里被看到。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginComponent {
+    pub kind: ComponentKind,
+    /// 包里的身份：`skills/` 下的目录名 / `mcpServers` 的 key。
+    pub key: String,
+    /// 落库后的行名（没有落行为空串）。
+    #[serde(default)]
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl PluginComponent {
+    #[must_use]
+    pub fn new(kind: ComponentKind, key: impl Into<String>, status: impl Into<String>) -> Self {
+        let key = key.into();
+        Self {
+            kind,
+            name: key.clone(),
+            key,
+            status: status.into(),
+            reason: String::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = reason.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+}
 
 /// 一个已安装的插件。
 #[derive(Debug, Clone, PartialEq)]
@@ -42,21 +116,19 @@ pub struct Plugin {
     pub name: String,
     pub version: String,
     pub description: Option<String>,
-    /// 校验过的清单本体（`name` / `version` / `description` 与上列字段同源）。
+    /// 校验过的 plugin.json（原文保留，export 原样回写）。
     pub manifest: PluginManifest,
+    /// mcp.json 原文（`None` = 包里没有这个文件）。export 原样回写。
+    pub mcp_document: Option<Value>,
+    /// README 原文（capped）。export 原样回写。
+    pub readme: Option<String>,
+    /// 安装报告里的每组件结果（含没有落行的 invalid / skipped）。
+    pub components: Vec<PluginComponent>,
+    /// 上传文件名（v1 只有 upload 一种安装来源）。
+    pub source_ref: Option<String>,
     pub enabled: bool,
     pub installed_at: String,
     pub updated_at: String,
-}
-
-impl Plugin {
-    /// 工具调用是否必须走审批：清单声明了高危权限就是。
-    ///
-    /// 这是"权限 → 审批"的唯一判定点，API 层与工具面都读它，避免两处规则漂移。
-    #[must_use]
-    pub fn requires_approval(&self) -> bool {
-        self.manifest.has_high_risk_permissions()
-    }
 }
 
 /// 安装 / 更新插件的输入。`installed_at` 由存储分配。
@@ -65,6 +137,10 @@ pub struct NewPlugin {
     pub user_id: String,
     pub workspace_id: Option<Uuid>,
     pub manifest: PluginManifest,
+    pub mcp_document: Option<Value>,
+    pub readme: Option<String>,
+    pub components: Vec<PluginComponent>,
+    pub source_ref: Option<String>,
     /// 新装时是否启用（API 默认 `true`；更新路径保留原值，不读这个字段）。
     pub enabled: bool,
 }
@@ -128,12 +204,21 @@ pub trait PluginStore: Send + Sync + std::fmt::Debug {
     /// 安装。同名已存在 → [`PluginStoreError::Exists`]；超过上限 → `TooManyPlugins`。
     async fn create_plugin(&self, plugin: NewPlugin) -> Result<Plugin, PluginStoreError>;
 
-    /// 换清单（版本 / 描述 / 正文），保留 `enabled` 与安装时间。不存在 → `NotFound`。
+    /// 换安装事实（版本 / 描述 / plugin.json / mcp.json / README），
+    /// 保留 `enabled`、`installed_at` 与 components（fan-out 之后再写）。
     async fn update_plugin(
         &self,
         user_id: &str,
         name: &str,
         plugin: NewPlugin,
+    ) -> Result<Plugin, PluginStoreError>;
+
+    /// 写组件安装报告（fan-out 完成后调用一次）。
+    async fn set_components(
+        &self,
+        user_id: &str,
+        name: &str,
+        components: Vec<PluginComponent>,
     ) -> Result<Plugin, PluginStoreError>;
 
     async fn set_plugin_enabled(
