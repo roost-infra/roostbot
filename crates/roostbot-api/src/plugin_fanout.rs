@@ -343,14 +343,11 @@ async fn fan_out(
         match state
             .stores
             .skills
-            .create(NewSkill {
-                user_id: user_id.to_owned(),
-                workspace_id: None,
-                name: plan.dir.clone(),
-                description: plan.description.clone(),
-                content: plan.content.clone(),
-                source_plugin: Some(plugin_name.to_owned()),
-            })
+            .create(
+                NewSkill::new(user_id, None, plan.dir.clone(), plan.content.clone())
+                    .with_description(plan.description.clone())
+                    .with_source_plugin(Some(plugin_name.to_owned())),
+            )
             .await
         {
             Ok(record) => components.push(

@@ -824,6 +824,14 @@
     "path": "/api/v1/workspaces/{workspace_id}/skills"
   },
   {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/skills"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/skills/sync"
+  },
+  {
     "method": "PATCH",
     "path": "/api/v1/workspaces/{workspace_id}/skills/{name}"
   },

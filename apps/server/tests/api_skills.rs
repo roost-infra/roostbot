@@ -127,8 +127,14 @@ async fn skill_crud_and_limits() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["max_skills_per_scope"], 100);
-    assert_eq!(body["max_skill_bytes"], 64 * 1024);
+    // T7a：单技能从"单条 64 KiB 正文"变成"整棵目录 1 MiB"，单文件 1 MiB，
+    // 入口文件（SKILL.md，会进模型上下文）仍是 64 KiB。
+    assert_eq!(body["max_skill_bytes"], 1024 * 1024);
     assert_eq!(body["max_total_bytes"], 1024 * 1024);
+    assert_eq!(body["max_files"], 64);
+    assert_eq!(body["max_file_bytes"], 1024 * 1024);
+    assert_eq!(body["max_entry_bytes"], 64 * 1024);
+    assert_eq!(body["max_upload_bytes"], 2 * 1024 * 1024);
     assert_eq!(body["used"]["skills"], 1);
     assert_eq!(body["used"]["bytes"], 2);
 
@@ -184,7 +190,8 @@ async fn content_over_64_kib_is_413() {
     let (status, body) = create_skill(&harness, ALICE, "big", &oversized).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
     assert_eq!(code_of(&body), "skill_limit_exceeded");
-    assert_eq!(body["detail"]["reason"], "content_too_large");
+    // 入口文件（SKILL.md）单独一层上限：它会整段进模型上下文。
+    assert_eq!(body["detail"]["reason"], "entry_too_large");
 
     let (_, _, body) = harness.send("GET", "/api/v1/skills", ALICE, None).await;
     assert_eq!(
@@ -329,25 +336,82 @@ async fn workspace_skills_override_user_skills_in_the_mount() {
 }
 
 #[tokio::test]
-async fn move_is_explicitly_not_implemented() {
+async fn move_renames_and_rescopes_with_conflicts() {
     let harness = Harness::new();
+    let ws = id_of(&harness.create_workspace(ALICE, "alice-main", None).await);
     let (status, _) = create_skill(&harness, ALICE, "review", "x").await;
     assert_eq!(status, StatusCode::CREATED);
+    harness
+        .send(
+            "PATCH",
+            "/api/v1/skills/review",
+            ALICE,
+            Some(json!({ "command": "rv", "allowed_tools": ["Read"], "confirmed": false })),
+        )
+        .await;
 
+    // 改名（作用域不动）。
     let (status, _, body) = harness
         .send(
             "POST",
             "/api/v1/skills/review/move",
             ALICE,
-            Some(json!({ "target": "workspace" })),
+            Some(json!({ "name": "code-review" })),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
-    assert_eq!(code_of(&body), "skill_move_unsupported");
-
-    // 技能还在原处（没有半执行）。
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "code-review");
+    assert_eq!(body["scope"], "user");
+    assert_eq!(body["command"], "rv");
+    assert_eq!(body["allowed_tools"], json!(["Read"]));
+    assert_eq!(body["confirmed"], false);
     let (status, _, _) = harness
         .send("GET", "/api/v1/skills/review/content", ALICE, None)
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NOT_FOUND, "旧名字应 404");
+
+    // 换作用域到工作区。
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            "/api/v1/skills/code-review/move",
+            ALICE,
+            Some(json!({ "to_workspace_id": ws })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"], "workspace");
+
+    // 目标作用域已有同名 → 409（taken 与 one 都在用户级）。
+    create_skill(&harness, ALICE, "taken", "y").await;
+    create_skill(&harness, ALICE, "one", "y").await;
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            "/api/v1/skills/one/move",
+            ALICE,
+            Some(json!({ "name": "taken" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code_of(&body), "skill_exists");
+
+    // 名字与作用域都没变 → 400，不是假 200。
+    let (status, _, body) = harness
+        .send("POST", "/api/v1/skills/taken/move", ALICE, Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code_of(&body), "skill_move_noop");
+
+    // 源不存在 → 404。
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            "/api/v1/skills/ghost/move",
+            ALICE,
+            Some(json!({ "name": "x" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(code_of(&body), "skill_not_found");
 }

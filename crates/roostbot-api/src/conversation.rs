@@ -305,6 +305,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
 
         let mut middlewares = MiddlewareChain::new();
         middlewares.push(Arc::new(gate));
+        // T7a：回合开始把技能物化到 `.agents/skills/`，并把清单注入系统提示。
+        // 清单每回合重建一次、内容只依赖 DB（不含时间戳），前缀缓存才不会被破坏。
+        // 物化失败不拦回合：旧目录仍然可用，最坏是这回合少一个刚装的技能。
+        if let Some(entries) =
+            turn_skill_prompt(&state, thread_id, bot_owner.as_deref(), &bot_skills).await
+        {
+            middlewares.push(crate::skills_prompt::middleware(&entries));
+        }
         // 文件面（批次 8 的挂载点模型，批次 6d 接上身份裁剪）：
         // `.agents/user` / `.agents/workspace` / `.agents/skills` 都在这一棵树上，
         // 挂载集合由**这一轮的 bot** 决定（记忆范围 + 技能白名单）。
@@ -482,6 +490,80 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         admission.release_turn(run_id);
         hub.retire_later(run_id);
     });
+}
+
+/// 回合开始时的技能准备：物化到磁盘 + 收集注入系统提示的清单（T7a）。
+///
+/// 两件事都**尽力而为**：读不到线程 / 工作区、物化失败都只少一份清单，不拦回合。
+/// 返回 `None` = 没有可用技能（不注入空的系统提示，否则每回合白白多一段 token）。
+async fn turn_skill_prompt(
+    state: &AppState,
+    thread_id: ThreadId,
+    bot_owner: Option<&str>,
+    whitelist: &[String],
+) -> Option<Vec<crate::skills_prompt::SkillPromptEntry>> {
+    let stored = state.stores.thread.load(thread_id).await.ok()?;
+    let thread = stored.thread?;
+    let workspace = match state.stores.workspace.get(thread.workspace_id).await {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读工作区失败，本回合不注入技能清单");
+            return None;
+        }
+    };
+    let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
+    let root = state.workspace_root(workspace.id);
+    if let Err(err) = crate::routes::workspaces::ensure_dir(&root) {
+        tracing::warn!(workspace = %workspace.id, error = %err, "建工作区目录失败");
+    }
+    // 物化（幂等）。失败只记日志：物化是投影，读不到 DB 时最安全的动作是什么都不做。
+    if let Err(err) = crate::skills_sync::sync_workspace_skills(
+        state.stores.skills.as_ref(),
+        &user_id,
+        workspace.id,
+        &root,
+    )
+    .await
+    {
+        tracing::warn!(workspace = %workspace.id, error = %err, "技能物化失败，本回合用旧目录");
+    }
+
+    // 合并作用域：工作区级覆盖同名用户级；停用的不进清单（模型看不见）。
+    let mut merged: std::collections::BTreeMap<String, roostbot_store::SkillRecord> =
+        std::collections::BTreeMap::new();
+    if let Ok(records) = state.stores.skills.list(&user_id, None).await {
+        for record in records {
+            merged.insert(record.name.to_lowercase(), record);
+        }
+    }
+    if let Ok(records) = state.stores.skills.list(&user_id, Some(workspace.id)).await {
+        for record in records {
+            merged.insert(record.name.to_lowercase(), record);
+        }
+    }
+    let permits = |name: &str| {
+        whitelist.is_empty() || whitelist.iter().any(|item| item.eq_ignore_ascii_case(name))
+    };
+    let managed: std::collections::HashSet<String> = merged.keys().cloned().collect();
+    let mut entries: Vec<crate::skills_prompt::SkillPromptEntry> = merged
+        .values()
+        .filter(|record| record.enabled && permits(&record.name))
+        .map(crate::skills_prompt::SkillPromptEntry::from_record)
+        .collect();
+    // agent 自装：没有 DB 行，从物化目录里发现（描述来自 SKILL.md frontmatter）。
+    entries.extend(
+        crate::skills_sync::list_agent_skills(&root, &managed)
+            .into_iter()
+            .filter(|meta| permits(&meta.name))
+            .map(|meta| {
+                crate::skills_prompt::SkillPromptEntry::new(
+                    meta.name,
+                    meta.description.unwrap_or_default(),
+                )
+            }),
+    );
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// 回合内的 `.agents/*` 文件系统：按**这一轮的身份**裁剪挂载点（批次 6d）。

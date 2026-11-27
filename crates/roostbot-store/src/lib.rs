@@ -86,9 +86,10 @@ pub use share_link::{
     ShareLinkPatch, ShareLinkStore,
 };
 pub use skill::{
-    MAX_SKILL_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_SCOPE,
-    MAX_SKILLS_TOTAL_BYTES, MemorySkillStore, NewSkill, PgSkillStore, SkillLimits, SkillPatch,
-    SkillRecord, SkillStore, SkillStoreError,
+    DEFAULT_ENTRY_PATH, MAX_SKILL_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_ENTRY_BYTES,
+    MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_NAME_CHARS, MAX_SKILL_UPLOAD_BYTES,
+    MAX_SKILLS_PER_SCOPE, MAX_SKILLS_TOTAL_BYTES, MemorySkillStore, NewSkill, PgSkillStore,
+    SkillLimits, SkillPatch, SkillRecord, SkillStore, SkillStoreError, effective_files, tree_hash,
 };
 pub use subagent::{
     MAX_NAME_LEN, MemorySubAgentStore, NewSubAgent, PgSubAgentStore, SubAgentRecord,
