@@ -25,7 +25,7 @@ pub use pg::PgMcpSnapshotStore;
 use std::fmt;
 
 use async_trait::async_trait;
-use roostbot_core::fold_tool_name;
+use roostbot_core::mcp::fold_tool_name;
 use roostbot_core::WorkspaceId;
 use serde_json::Value;
 

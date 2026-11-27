@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use roostbot_core::fold_tool_name;
+use roostbot_core::mcp::fold_tool_name;
 use serde::{Deserialize, Serialize};
 
 /// 一条工具可走的路径。

@@ -20,12 +20,12 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use roostbot_core::{WorkspaceId, fold_tool_name};
+use roostbot_core::WorkspaceId;
+use roostbot_core::mcp::fold_tool_name;
 use roostbot_store::{
-    BindingPreset, BindingSettings, BindingSource, McpServer, McpServerDraft, McpServerKey,
-    McpTransport,
-    SnapshotToolDraft, ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer,
-    UserMcpServerDraft, classify_tool, resolve_tool, revokes_approval_rules,
+    BindingSettings, BindingSource, McpServer, McpServerDraft, McpServerKey, McpTransport,
+    ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft, classify_tool,
+    resolve_tool, revokes_approval_rules,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1281,6 +1281,7 @@ pub async fn start_user_server_oauth(
 mod tests {
     use super::*;
     use crate::auth::Principal;
+    use roostbot_store::{BindingPreset, SnapshotToolDraft};
     use serde_json::json;
 
     fn test_settings() -> roostbot_core::Settings {

@@ -1,9 +1,11 @@
 {
-  "description": "MCP 工具名折叠的跨语言共享向量。Rust（roostbot_core::mcp::fold_tool_name 的测试）与 T2 沙箱 Python 客户端（fold_tool_name）读同一份文件，保证绑定、wrapper、relay 三处同名同义。语义定义在 /Users/hjx/dsalpha/src/server/services/egress/__init__.py:14-30：NFKC 归一化 + strip + casefold（本仓 Rust 侧为 NFKC + trim + Unicode 小写），不删除分隔符。folded 只用于比较，绝不用于改写转发给 vendor 的原始名字。",
+  "description": "MCP 工具名折叠的跨语言共享向量。Rust（roostbot_core::mcp::fold_tool_name 的测试）与 T2 沙箱 Python 客户端（fold_tool_name）读同一份文件，保证绑定、wrapper、relay 三处同名同义。语义以 /Users/hjx/dsalpha/src/server/services/egress/__init__.py:14-30 为准：NFKC 归一化 + strip + full casefold，不删除分隔符。folded 只用于比较，绝不用于改写转发给 vendor 的原始名字。",
   "vectors": [
     {"input": "Get Stock Data", "folded": "get stock data"},
     {"input": "GET_STOCK_DATA", "folded": "get_stock_data"},
     {"input": "get-stock-data", "folded": "get-stock-data"},
+    {"input": "Straße", "folded": "strasse"},
+    {"input": "ΣΊΣΥΦΟΣ", "folded": "σίσυφοσ"},
     {"input": "ｇｅｔ", "folded": "get"},
     {"input": "  padded  ", "folded": "padded"},
     {"input": "", "folded": ""},
@@ -15,6 +17,7 @@
   "distinct": [
     ["get_stock_data", "get-stock-data"],
     ["a.b", "ab"],
-    ["Get Stock Data", "get_stock_data"]
+    ["Get Stock Data", "get_stock_data"],
+    ["Straße", "Strasse"]
   ]
 }

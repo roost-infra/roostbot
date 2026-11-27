@@ -22,7 +22,7 @@ use super::{
     materialized_binding, normalize_drafts,
 };
 use crate::mcp::binding::ToolBinding;
-use roostbot_core::fold_tool_name;
+use roostbot_core::mcp::fold_tool_name;
 
 #[derive(Debug, Clone)]
 pub struct PgMcpSnapshotStore {
