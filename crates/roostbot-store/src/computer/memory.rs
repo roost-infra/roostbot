@@ -169,6 +169,8 @@ impl ComputerStore for MemoryComputerStore {
         existing.resource_tier = record.resource_tier;
         existing.is_always_on = record.is_always_on;
         existing.provider_config = record.provider_config.clone();
+        // 与 Postgres 实现对齐：整行更新包含 `root_dir`（自托管/测试要能改根目录）。
+        existing.root_dir.clone_from(&record.root_dir);
         existing.last_error.clone_from(&record.last_error);
         existing
             .last_activity_at

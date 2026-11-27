@@ -1,12 +1,13 @@
 //! 工作区存储的 Postgres 实现：薄薄一层把 `roostbot-db` 的行映射成领域类型。
 
 use async_trait::async_trait;
-use roostbot_core::WorkspaceId;
-use roostbot_db::{NewWorkspace, WorkspaceRepo};
+use roostbot_core::{ComputerId, WorkspaceId};
+use roostbot_db::{NewWorkspace, WorkspaceMoveRepo, WorkspaceRepo};
 use roostbot_protocol::{Workspace, WorkspaceAccess, WorkspaceStatus};
 use sqlx::PgPool;
+use uuid::Uuid;
 
-use super::WorkspaceStore;
+use super::{NewWorkspaceMove, WorkspaceMove, WorkspaceMovePhase, WorkspaceStore};
 use crate::StoreError;
 
 fn db_error(err: &sqlx::Error) -> StoreError {
@@ -51,6 +52,22 @@ fn workspace_from_row(row: &roostbot_db::WorkspaceRow) -> Result<Workspace, Stor
         root_path: row.root_path.clone(),
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
+    })
+}
+
+fn move_from_row(row: roostbot_db::WorkspaceMoveRow) -> Result<WorkspaceMove, StoreError> {
+    let phase = WorkspaceMovePhase::parse(&row.phase)
+        .ok_or_else(|| StoreError::Unavailable(format!("未知的 move phase: {}", row.phase)))?;
+    Ok(WorkspaceMove {
+        id: row.move_id,
+        workspace_id: WorkspaceId::from_uuid(row.workspace_id),
+        user_id: row.user_id,
+        source_computer_id: row.source_computer_id.map(ComputerId::from_uuid),
+        target_computer_id: ComputerId::from_uuid(row.target_computer_id),
+        phase,
+        error_code: row.error_code,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     })
 }
 
@@ -133,5 +150,115 @@ impl WorkspaceStore for PgWorkspaceStore {
             .await
             .map_err(|err| db_error(&err))?;
         workspace_from_row(&row)
+    }
+
+    async fn create_move(&self, new: NewWorkspaceMove) -> Result<WorkspaceMove, StoreError> {
+        let new = roostbot_db::NewWorkspaceMove {
+            move_id: new.id,
+            workspace_id: new.workspace_id,
+            user_id: &new.user_id,
+            source_computer_id: new.source_computer_id.map(|id| id.as_uuid()),
+            target_computer_id: new.target_computer_id.as_uuid(),
+        };
+        let row = WorkspaceMoveRepo::create(&self.pool, &new)
+            .await
+            .map_err(|err| db_error(&err))?;
+        move_from_row(row)
+    }
+
+    async fn get_move(&self, move_id: Uuid) -> Result<Option<WorkspaceMove>, StoreError> {
+        WorkspaceMoveRepo::get(&self.pool, move_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(move_from_row)
+            .transpose()
+    }
+
+    async fn latest_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        WorkspaceMoveRepo::latest(&self.pool, workspace_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(move_from_row)
+            .transpose()
+    }
+
+    async fn active_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        WorkspaceMoveRepo::active(&self.pool, workspace_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(move_from_row)
+            .transpose()
+    }
+
+    async fn claim_move(
+        &self,
+        move_id: Uuid,
+        stale_secs: i64,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        WorkspaceMoveRepo::claim(&self.pool, move_id, stale_secs)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(move_from_row)
+            .transpose()
+    }
+
+    async fn begin_commit(&self, move_id: Uuid) -> Result<Option<WorkspaceMove>, StoreError> {
+        WorkspaceMoveRepo::begin_commit(&self.pool, move_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(move_from_row)
+            .transpose()
+    }
+
+    async fn finish_commit(
+        &self,
+        move_id: Uuid,
+        workspace_id: WorkspaceId,
+        target_computer_id: ComputerId,
+    ) -> Result<bool, StoreError> {
+        WorkspaceMoveRepo::finish_commit(
+            &self.pool,
+            move_id,
+            workspace_id,
+            target_computer_id.as_uuid(),
+        )
+        .await
+        .map_err(|err| db_error(&err))
+    }
+
+    async fn finish_move(
+        &self,
+        move_id: Uuid,
+        phase: WorkspaceMovePhase,
+        error_code: Option<&str>,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        WorkspaceMoveRepo::finish(&self.pool, move_id, phase.as_str(), error_code)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(move_from_row)
+            .transpose()
+    }
+
+    async fn cancel_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        WorkspaceMoveRepo::cancel(&self.pool, workspace_id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(move_from_row)
+            .transpose()
+    }
+
+    async fn touch_move(&self, move_id: Uuid) -> Result<bool, StoreError> {
+        WorkspaceMoveRepo::touch(&self.pool, move_id)
+            .await
+            .map_err(|err| db_error(&err))
     }
 }

@@ -1,7 +1,6 @@
 # 工作区 ↔ 电脑绑定与目录名（P2.2）
 
-状态：阶段 1（绑定 + 命名 + 路径）已实现；阶段 2（跨电脑迁移）见
-`workspace-move`（迁移 `0035_workspace_moves.sql`）。
+状态：阶段 1（绑定 + 命名 + 路径）与阶段 2（跨电脑迁移）都已实现。
 
 本文是**不变量**的单一说明处：改 `crates/roostbot-api/src/workspace_names.rs`、
 `routes/workspaces.rs` 的创建/改名、或 `AppState::workspace_root` 之前先读这里。
@@ -108,11 +107,65 @@ v1 **没有机器数上限**（只有 always-on 配额，见 `docs/contracts/com
 行为不变（见 `routes/workspaces.rs` 的列表分页注释）。`previous_dir_names` 仍为
 `[]`：改名历史没有落库，如实为空数组而不是编造。
 
-## 6. 没做的
+## 6. 跨电脑迁移（阶段 2）
+
+数据表 `workspace_moves`（迁移 `0035_workspace_moves.sql`，阶段 1 的目录名迁移是
+`0034_workspace_dir_name.sql`）：`move_id / workspace_id / user_id /
+source_computer_id / target_computer_id / phase / error_code / created_at /
+updated_at`。部分唯一索引保证**同一工作区同时只有一个未结束的 move**。
+
+端点：
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| POST | `/workspaces/{id}/move` | 校验目标归属(404 `computer_not_found`)、源≠目标(409 `same_computer`)、running 回合(409 `workspace_busy`)、重复接单(409 `move_in_progress`)；202 + move 行 |
+| GET | `/workspaces/{id}/move` | 最新一次（没有则 `null`） |
+| POST | `/workspaces/{id}/move/cancel` | 只取消 `committing` 之前；已结束原样返回；否则 409 `not_cancellable` |
+
+执行（`crates/roostbot-api/src/workspace_move.rs`，worker 消费 `jobs` 的
+`workspace_move`）：
+
+```
+claimed ──claim──▶ copying ──begin_commit──▶ committing ──finish_commit──▶ done
+                     │                          │
+                     └─ cancel / 失败 ─▶ cancelled / failed（清理目标临时目录；源不动）
+```
+
+1. `claim_move` 是 CAS（`claimed → copying`；`copying` 超过 120s 才允许接管）：
+   job lease 过期后的第二个 worker 抢不到就退出；
+2. 源机 `tar -cf <临时 tar> <dir_name>; base64 < 临时 tar` → 文本 stdout；
+3. 目标机：`rm -rf <dir_name>.move-<move_id>` → 写 base64 → 解成 tar → 解包；
+4. 校验：源/目标两侧 `(find -type f 计数, 所有文件字节数)` 必须相等；
+5. 复制完、提交前重读 move 行：取消了就清目标临时目录返回（cancel 只在
+   `committing` 之前有效）；然后 `begin_commit`（CAS）；
+6. 目标机 `rm -rf <dir_name> && mv <临时>/<dir_name> <dir_name>`（同名旧目录是
+   上一次失败的自己，覆盖）；
+7. `finish_commit` 在**同一事务**里写 `workspaces.computer_id` + move 置 `done`；
+   提交成功后才 `rm -rf` 源目录；
+8. 失败/取消：只删目标临时目录，源不动，`phase + error_code` 落库。runner 死在
+   中途时，下一次执行先按 `workspace.computer_id == target` 判断是否已提交，
+   并把 `committing` 收口（幂等）。
+
+### 简化与风险（相对 dsalpha）
+
+- **没有强备份保证**：dsalpha 移动前把目录备份/搁置，留下"文件恢复"的兜底；我们
+  的 provider 都可重建，所以只保证"失败不动源、提交才删源"。风险：提交事务之后、
+  删源之前崩溃 → 源和目标各有一份（可用，多占空间）；目标机器在提交后立刻消失
+  则两边都可能没有完整副本（v1 接受，靠重试/重建）。
+- **数据通道是 tar + base64 走 `ExecServer` 文本 I/O**：大目录占内存、`exec` 的
+  stdout 上限由 provider 决定；没有流式/二进制通道。
+- **没有目录锁**：靠 `workspace_has_running_run` + move 行的 CAS；移动期间新起的
+  回合不会被拦（只有 POST 时的检查），这是已知窗口。
+- 机器 root_dir 的目录语义（`<root_dir>/<dir_name>`）仍是 `files-backup` 与迁移
+  的约定；docker 的 bind mount 来自控制面 `data_dir`，两者还没有合并。
+
+## 7. 没做的
 
 - **跨 provider 的目录语义**：`<computer.root_dir>/<dir_name>` 是电脑内的约定
   （`files-backup` 与阶段 2 的迁移都用它）；docker 的文件目前仍由控制面的
   `<data_dir>/workspaces/<dir_name>` bind mount 提供，两者是 P2 后续批次要合并
   的语义，本批不动。
 - Home 绑定（见 §1）。
-- 改名历史（`previous_dir_names`）。
+- 改名历史（`previous_dir_names`）；改名/迁移都不记历史目录名。
+- `make_primary` 触发的 Home 迁移、`from_backup` 迁移（dsalpha 的两种额外入口）。
+- 迁移的"目标机同名目录冲突"只按"上一次失败的自己"覆盖；不提供人工合并。

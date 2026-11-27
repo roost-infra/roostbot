@@ -47,6 +47,7 @@ pub mod threads;
 pub mod user_center;
 pub mod users;
 pub mod wechat;
+pub mod workspace_moves;
 pub mod workspace_ops;
 pub mod workspaces;
 
@@ -103,6 +104,8 @@ pub fn modules() -> Vec<Module> {
         // P0.2：dsalpha 调的 `/api/auth/*` 别名（模型权益 / 邀请码 / 连接应用）。
         auth_aliases::module(),
         workspaces::module(),
+        // P2.2 阶段 2：工作区跨电脑迁移（POST/GET /move、POST /move/cancel）。
+        workspace_moves::module(),
         files::module(),
         users::module(),
         // 批次 2b：用户中心进阶（持仓 / 自选股 / 事件流 / 头像 / 偏好重置）。

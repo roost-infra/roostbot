@@ -795,6 +795,21 @@ pub async fn update_workspace(
             detail: json!({ "code": "workspace_busy", "workspace_id": existing.id.to_string() }),
         });
     }
+    // 迁移进行中也不改名：迁移按旧 `dir_name` 打包/落盘，改名会让它提交到
+    // 一个已经不存在（或名字不对）的目录。两个目录动作不能交错。
+    if state
+        .stores
+        .workspace
+        .active_move(existing.id)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Structured {
+            status: StatusCode::CONFLICT,
+            message: "工作区正在迁移".to_owned(),
+            detail: json!({ "code": "workspace_busy", "workspace_id": existing.id.to_string() }),
+        });
+    }
 
     let old_root = state.workspace_root_parts(existing.id, &existing.owner_id, &old_dir_name);
     let new_root = state.workspace_root_parts(existing.id, &existing.owner_id, &new_dir_name);

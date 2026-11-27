@@ -52,4 +52,5 @@ pub use repo::workspace_files::{
     ChartAnnotationRow, FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow,
     WorkspaceFilesRepo,
 };
+pub use repo::workspace_moves::{NewWorkspaceMove, WorkspaceMoveRepo, WorkspaceMoveRow};
 pub use repo::workspaces::{NewWorkspace, WorkspaceRepo, WorkspaceRow};

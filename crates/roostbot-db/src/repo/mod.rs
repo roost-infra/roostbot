@@ -21,4 +21,5 @@ pub mod threads;
 pub mod user_center;
 pub mod users;
 pub mod workspace_files;
+pub mod workspace_moves;
 pub mod workspaces;

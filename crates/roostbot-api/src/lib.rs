@@ -45,6 +45,7 @@ pub mod thread_lifecycle;
 pub mod turn;
 pub mod vault;
 pub mod workspace_copy;
+pub mod workspace_move;
 pub mod workspace_names;
 
 pub use admission::Admission;
