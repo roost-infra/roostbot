@@ -16,10 +16,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use roostbot_core::{ThreadId, WorkspaceId};
 use roostbot_exec::{
-    ExecError, ExecServer, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
+    ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxHandle, SandboxProvider,
+    SandboxProviderKind, SandboxSpec,
 };
+use roostbot_policy::SandboxPolicy;
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
 use roostbot_tools::WORKSPACE_MOUNT;
 use serde_json::json;
@@ -150,13 +153,24 @@ pub struct TurnExec {
     pub workspace_root: PathBuf,
 }
 
-/// 为一条线程解析执行器；`None` = 不注册 `run_command`。
+/// 为一条线程解析执行器；`None` = **这个部署没有配置执行面**。
 ///
 /// 解析顺序：
 /// 1. `AppState.exec`（测试注入、local 单机）；
 /// 2. 线程所属工作区的沙箱（docker / daytona）。
 ///
-/// 任一步失败都返回 `None` 并 `warn`：**不要把注定失败的工具广告给模型**。
+/// # 为什么不在装配期把机器起来（T8/D）
+///
+/// 工具表是模型 prompt 前缀的一部分：`run_command` 从表里出现/消失会让**整段
+/// 前缀失效**。所以注册只看"**这个部署/这个工作区配置了执行面**"，不看"沙箱
+/// 此刻是否活着"：
+///
+/// - 配置了但机器没起来 → 工具仍在表里，调用时才解析执行器，失败按契约回
+///   `sandbox_not_ready`（[`LazySandboxExec`]）；
+/// - 没有配置（`state.sandbox` 与 `state.exec` 都为空）→ 返回 `None`，不注册。
+///
+/// 只有"读线程失败"这种**装配期不可恢复**的情况仍然返回 `None`（起跑方已经
+/// 落过这条线程，正常路径不会走到）。
 pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec> {
     if state.sandbox.is_none() && state.exec.is_none() {
         return None;
@@ -185,24 +199,78 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
         });
     }
 
-    match exec_for_workspace(state, workspace_id).await {
-        Ok((server, cwd)) => {
-            // overlay 触发点：回合开始前（幂等：指纹没变就只读一次账本）。
-            crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
-            Some(TurnExec {
-                server,
-                cwd,
-                workspace_root: host_root,
-            })
-        }
-        Err(err) => {
-            tracing::warn!(
-                %workspace_id,
-                error = %err,
-                "起沙箱/拿执行器失败，本回合不注册 run_command"
-            );
-            None
-        }
+    // 配置了 provider：注册**惰性执行器**。机器在第一次真正执行时才起，
+    // 失败不让工具从表里消失（否则沙箱抖动会打断整段 prompt 前缀）。
+    let provider = state.sandbox.as_ref()?;
+    let cwd = default_cwd(provider.kind(), &host_root);
+    crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
+    Some(TurnExec {
+        server: Arc::new(LazySandboxExec {
+            state: state.clone(),
+            workspace_id,
+        }),
+        cwd,
+        workspace_root: host_root,
+    })
+}
+
+/// 惰性执行器：注册时只绑定"工作区 + 部署配置"，执行时才起机器。
+///
+/// 失败统一翻成 [`ExecError::Unavailable`]（文案带稳定的 `sandbox_not_ready`），
+/// 由工具层落成模型可见的工具错误——与 `execute_code` 的契约 §8 code 一致。
+/// 这样"沙箱从可用变不可用"只影响**这一次调用**，不影响工具表与后续前缀。
+struct LazySandboxExec {
+    state: AppState,
+    workspace_id: WorkspaceId,
+}
+
+// `AppState` 不实现 `Debug`（它持有连接池与一堆 trait object），而 `ExecServer`
+// 要求 `Debug`；这里只打印诊断需要的工作区 id。
+impl std::fmt::Debug for LazySandboxExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazySandboxExec")
+            .field("workspace_id", &self.workspace_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LazySandboxExec {
+    /// 解析真实执行器；失败把 HTTP 侧的错误折成执行层错误。
+    ///
+    /// 这里**不加** `sandbox_not_ready` 前缀：工具层（`run_command` /
+    /// `execute_code`）会统一加，重复拼会得到双前缀。
+    async fn resolve(&self) -> Result<(Arc<dyn ExecServer>, String), ExecError> {
+        exec_for_workspace(&self.state, self.workspace_id)
+            .await
+            .map_err(|err| ExecError::Unavailable(err.to_string()))
+    }
+}
+
+#[async_trait]
+impl ExecServer for LazySandboxExec {
+    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+        let (server, _) = self.resolve().await?;
+        server.exec(request).await
+    }
+
+    async fn read_file(&self, path: &str, policy: &SandboxPolicy) -> Result<String, ExecError> {
+        let (server, _) = self.resolve().await?;
+        server.read_file(path, policy).await
+    }
+
+    async fn write_file(
+        &self,
+        path: &str,
+        contents: &str,
+        policy: &SandboxPolicy,
+    ) -> Result<(), ExecError> {
+        let (server, _) = self.resolve().await?;
+        server.write_file(path, contents, policy).await
+    }
+
+    async fn list(&self, path: &str) -> Result<Vec<FileInfo>, ExecError> {
+        let (server, _) = self.resolve().await?;
+        server.list(path).await
     }
 }
 
@@ -246,7 +314,7 @@ pub fn exec_api_error(err: ExecError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
@@ -455,6 +523,144 @@ mod tests {
         assert_eq!(
             exec.cwd, WORKSPACE_MOUNT,
             "容器里的命令要在工作区挂载点里跑"
+        );
+    }
+
+    /// 可切换"机器起不起得来"的 provider：`ready=false` 时 `create` 直接失败。
+    #[derive(Debug)]
+    struct FlakyProvider {
+        ready: AtomicBool,
+    }
+
+    impl FlakyProvider {
+        fn new(ready: bool) -> Self {
+            Self {
+                ready: AtomicBool::new(ready),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SandboxProvider for FlakyProvider {
+        fn kind(&self) -> SandboxProviderKind {
+            SandboxProviderKind::Docker
+        }
+
+        fn handle_for(&self, workspace_id: &str) -> SandboxHandle {
+            SandboxHandle::new(workspace_id.to_owned(), SandboxProviderKind::Docker)
+        }
+
+        async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
+            if self.ready.load(Ordering::SeqCst) {
+                Ok(SandboxHandle::new(
+                    spec.workspace_id,
+                    SandboxProviderKind::Docker,
+                ))
+            } else {
+                Err(ExecError::Unavailable(
+                    "docker daemon unreachable".to_owned(),
+                ))
+            }
+        }
+
+        async fn state(&self, _handle: &SandboxHandle) -> Result<SandboxState, ExecError> {
+            Ok(SandboxState::Ready)
+        }
+
+        async fn stop(&self, _handle: &SandboxHandle) -> Result<(), ExecError> {
+            Ok(())
+        }
+
+        async fn archive(&self, _handle: &SandboxHandle) -> Result<(), ExecError> {
+            Ok(())
+        }
+
+        async fn remove(&self, _handle: &SandboxHandle) -> Result<(), ExecError> {
+            Ok(())
+        }
+
+        async fn set_auto_stop(
+            &self,
+            _handle: &SandboxHandle,
+            _minutes: u32,
+        ) -> Result<(), ExecError> {
+            Ok(())
+        }
+
+        async fn metadata(&self, _handle: &SandboxHandle) -> Result<serde_json::Value, ExecError> {
+            Ok(serde_json::json!({}))
+        }
+
+        fn classify_error(&self, err: &ExecError) -> SandboxFailureKind {
+            roostbot_exec::classify_exec_error(err)
+        }
+
+        async fn exec_server(
+            &self,
+            _handle: &SandboxHandle,
+        ) -> Result<Arc<dyn ExecServer>, ExecError> {
+            Ok(Arc::new(CountingExec::default()))
+        }
+    }
+
+    /// T8/D：**沙箱从可用变不可用，工具表不变**。
+    ///
+    /// 旧行为是 `turn_exec` 在 `exec_for_workspace` 失败时返回 `None` →
+    /// `run_command` / `execute_code` 从工具表里消失 → 整段 prompt 前缀失效。
+    /// 现在注册只看"配置了执行面"，失败只影响**调用**（回 `sandbox_not_ready`）。
+    #[tokio::test]
+    async fn sandbox_flapping_keeps_the_tool_table_and_reports_sandbox_not_ready() {
+        use roostbot_agent::tool::{Tool, ToolCtx};
+        use roostbot_tools::RunCommand;
+
+        let provider = Arc::new(FlakyProvider::new(true));
+        let provider_dyn: Arc<dyn SandboxProvider> = provider.clone();
+        let builder = AppState::builder(settings(), None).with_sandbox(provider_dyn);
+        let (state, thread_id, _) = state_with_thread(builder).await;
+
+        let ready = super::turn_exec(&state, thread_id)
+            .await
+            .expect("配置了执行面就必须注册工具（机器此刻活着）");
+        let ready_tool = RunCommand::new(
+            Arc::clone(&ready.server),
+            roostbot_policy::ExecPolicy::default(),
+            std::time::Duration::from_secs(5),
+        )
+        .with_default_cwd(ready.cwd.clone());
+        let ready_spec = serde_json::to_string(&ready_tool.spec()).expect("可序列化");
+
+        // 沙箱挂了。
+        provider.ready.store(false, Ordering::SeqCst);
+        let down = super::turn_exec(&state, thread_id)
+            .await
+            .expect("沙箱抖动不能让工具从表里消失（否则整段前缀失效）");
+        assert_eq!(down.cwd, ready.cwd, "cwd 由部署配置决定，不依赖机器状态");
+        let down_tool = RunCommand::new(
+            Arc::clone(&down.server),
+            roostbot_policy::ExecPolicy::default(),
+            std::time::Duration::from_secs(5),
+        )
+        .with_default_cwd(down.cwd.clone());
+        assert_eq!(
+            serde_json::to_string(&down_tool.spec()).expect("可序列化"),
+            ready_spec,
+            "工具签名（prompt 前缀的一部分）必须逐字节相同"
+        );
+
+        // 调用才失败，并且带契约里的稳定 code。
+        let ctx = ToolCtx {
+            thread_id,
+            run_id: roostbot_core::RunId::now(),
+            call_id: "call-1".to_owned(),
+            turn_id: None,
+        };
+        let err = down_tool
+            .call(&ctx, serde_json::json!({ "command": "ls" }))
+            .await
+            .expect_err("机器没起来时调用必须失败");
+        assert!(
+            err.to_string().contains("sandbox_not_ready"),
+            "错误里要有稳定 code，实际: {err}"
         );
     }
 

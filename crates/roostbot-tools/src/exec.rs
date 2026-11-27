@@ -460,9 +460,11 @@ fn exec_error_to_tool(err: ExecError) -> ToolError {
         ExecError::Timeout(ms) => ToolError::Failed(format!("命令超时（{ms} ms），已在沙箱侧终止")),
         ExecError::Denied(reason) => ToolError::Refused(reason),
         ExecError::PathEscapes(reason) => ToolError::Refused(format!("路径越界: {reason}")),
-        ExecError::Unavailable(reason) => ToolError::Failed(format!("执行后端不可用: {reason}")),
+        // 与 `execute_code` 的契约 §8 保持同一个稳定 code：工具表按配置注册后，
+        // "沙箱没起来"是**一次调用**的失败（`sandbox_not_ready`），不是工具不存在。
+        ExecError::Unavailable(reason) => ToolError::Failed(format!("sandbox_not_ready: {reason}")),
         ExecError::Sandbox { kind, message } => {
-            ToolError::Failed(format!("沙箱失败（{kind:?}）: {message}"))
+            ToolError::Failed(format!("sandbox_not_ready: {kind:?}: {message}"))
         }
     }
 }

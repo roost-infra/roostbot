@@ -322,6 +322,9 @@ impl HistoryProjection {
                 // 压缩账本是 UI 事实：tokens 与 dropped_turns 已经在摘要本身里体现，
                 // 模型不需要看到"我被压缩了几次"。
                 | ItemKind::Compaction { .. }
+                // series 边界是**观测/归因事实**（前缀缓存为什么掉命中），不是
+                // 对话内容；进上下文只会平白改写前缀。
+                | ItemKind::SeriesMarker { .. }
                 | ItemKind::Error { .. } => {}
             }
         }

@@ -36,6 +36,12 @@ pub enum Notification {
         /// 缓存字段是前缀缓存是否命中的唯一证据，前端/计费都从这里看。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<roostbot_core::Usage>,
+        /// 本回合前缀缓存命中率（`cache_read / input`，与 `Usage::cache_hit_ratio` 同源）。
+        ///
+        /// 派生字段：`usage` 已经带了分子分母，这里只是省掉客户端各算一遍。
+        /// 旧帧没有它，`None` 表示未知（不是 0）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_hit_ratio: Option<f64>,
     },
 }
 
@@ -126,12 +132,14 @@ mod tests {
                 cache_write_tokens: 8,
                 estimated: false,
             }),
+            cache_hit_ratio: Some(0.64),
         };
         assert_eq!(n.type_name(), "turn_completed");
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(json["status"], "cancelled");
         assert_eq!(json["usage"]["cache_read_tokens"], 64);
         assert_eq!(json["usage"]["cache_write_tokens"], 8);
+        assert_eq!(json["cache_hit_ratio"], 0.64);
 
         // 旧帧没有 usage 字段，必须还能反序列化（`serde(default)`）。
         let old: Notification = serde_json::from_value(serde_json::json!({

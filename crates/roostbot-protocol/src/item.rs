@@ -123,6 +123,23 @@ pub enum ItemKind {
         #[serde(default)]
         summary_item_id: Option<ItemId>,
     },
+    /// 请求序列（series）边界标记：从这一步起模型请求前缀不再与上一步共享。
+    ///
+    /// 这是**内部归因事实**，不是给用户看的对话内容：落库是为了让"这回合命中率
+    /// 怎么掉到 40%"能在回放/审计里定位到具体原因。所有字段 `serde(default)`，
+    /// 旧帧里没有这个变体，读路径不能因为缺字段整条失败（加变体是兼容变更）。
+    SeriesMarker {
+        /// 回合内单调递增的 series 编号。
+        #[serde(default)]
+        series_id: u64,
+        /// `turn_start` / `tools_changed` / `system_changed` /
+        /// `messages_rewritten` / `compression`。
+        #[serde(default)]
+        reason: String,
+        /// 触发边界的那一步（0 起）。
+        #[serde(default)]
+        step: u32,
+    },
 }
 
 impl ItemKind {
@@ -141,6 +158,7 @@ impl ItemKind {
             Self::SubAgentResult { .. } => "sub_agent_result",
             Self::Summary { .. } => "summary",
             Self::Compaction { .. } => "compaction",
+            Self::SeriesMarker { .. } => "series_marker",
         }
     }
 
@@ -252,6 +270,35 @@ mod tests {
         assert_eq!(json["status"], "completed");
         assert_eq!(json["type"], "agent_message");
         assert_eq!(json["text"], "hi");
+    }
+
+    /// T8/B：series 边界 marker 往返；缺字段的旧/部分帧也要能读（`serde(default)`）。
+    #[test]
+    fn series_marker_round_trips_and_tolerates_missing_fields() {
+        let marker = ItemKind::SeriesMarker {
+            series_id: 3,
+            reason: "compression".into(),
+            step: 7,
+        };
+        assert_eq!(marker.type_name(), "series_marker");
+        let json = serde_json::to_value(&marker).unwrap();
+        assert_eq!(json["type"], "series_marker");
+        assert_eq!(json["reason"], "compression");
+        assert_eq!(json["step"], 7);
+        assert_eq!(json["series_id"], 3);
+
+        let partial: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "series_marker"
+        }))
+        .expect("缺字段的帧应可读");
+        assert!(matches!(
+            partial,
+            ItemKind::SeriesMarker {
+                series_id: 0,
+                reason,
+                step: 0,
+            } if reason.is_empty()
+        ));
     }
 
     #[test]

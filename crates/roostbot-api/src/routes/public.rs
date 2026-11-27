@@ -165,11 +165,12 @@ fn anonymous_item(item: &Item) -> Option<Value> {
         // 以下都是"内部事实"，匿名面不展示（返回 `None` 而不是空对象）：
         // - 审批请求：带 payload 与工具参数；
         // - 子代理完成通知：带线程 id 与协作细节；
-        // - 摘要 / 压缩账本：属于上下文管理，不是用户可见的对话内容。
+        // - 摘要 / 压缩账本 / series 边界：属于上下文管理，不是用户可见的对话内容。
         ItemKind::ApprovalRequest { .. }
         | ItemKind::SubAgentResult { .. }
         | ItemKind::Summary { .. }
-        | ItemKind::Compaction { .. } => return None,
+        | ItemKind::Compaction { .. }
+        | ItemKind::SeriesMarker { .. } => return None,
     };
     let status = serde_json::to_value(item.status).unwrap_or(Value::Null);
     let mut value = value;
