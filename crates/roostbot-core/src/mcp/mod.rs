@@ -73,6 +73,28 @@ mod tests {
         assert_eq!(fold_tool_name("ΣΊΣΥΦΟΣ"), "σίσυφοσ");
     }
 
+    /// 向量文件是跨语言契约的一部分：Rust 与沙箱里的 Python 读同一份。
+    #[test]
+    fn matches_shared_fold_vectors() {
+        let raw = include_str!("../../../../assets/mcp/fold_vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).expect("向量文件是 JSON");
+        for v in doc["vectors"].as_array().expect("vectors") {
+            let input = v["input"].as_str().expect("input");
+            let expected = v["folded"].as_str().expect("folded");
+            assert_eq!(fold_tool_name(input), expected, "向量不符: {input:?}");
+        }
+        for pair in doc["equal"].as_array().expect("equal") {
+            let a = pair[0].as_str().unwrap();
+            let b = pair[1].as_str().unwrap();
+            assert_eq!(fold_tool_name(a), fold_tool_name(b), "应相等: {a:?} {b:?}");
+        }
+        for pair in doc["distinct"].as_array().expect("distinct") {
+            let a = pair[0].as_str().unwrap();
+            let b = pair[1].as_str().unwrap();
+            assert_ne!(fold_tool_name(a), fold_tool_name(b), "应不等: {a:?} {b:?}");
+        }
+    }
+
     #[test]
     fn does_not_merge_separators() {
         assert_ne!(
@@ -80,44 +102,6 @@ mod tests {
             fold_tool_name("get-stock-data")
         );
         assert_ne!(fold_tool_name("a.b"), fold_tool_name("ab"));
-    }
-
-    /// 跨语言共享向量（`assets/mcp/fold_vectors.json`）：T2 的 Python 客户端读
-    /// 同一个文件，三处（Rust 绑定、Python 客户端、relay）因此不会各自漂移。
-    #[test]
-    fn repo_shared_vectors_hold() {
-        #[derive(serde::Deserialize)]
-        struct Vectors {
-            vectors: Vec<Vector>,
-            distinct: Vec<[String; 2]>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Vector {
-            input: String,
-            folded: String,
-        }
-
-        let parsed: Vectors = serde_json::from_str(include_str!(
-            "../../../assets/mcp/fold_vectors.json"
-        ))
-        .expect("fold_vectors.json 必须是合法 JSON");
-        assert!(!parsed.vectors.is_empty(), "共享向量不能是空文件");
-        for vector in &parsed.vectors {
-            assert_eq!(
-                fold_tool_name(&vector.input),
-                vector.folded,
-                "input={:?} 的折叠结果与 assets/mcp/fold_vectors.json 不一致",
-                vector.input
-            );
-        }
-        assert!(!parsed.distinct.is_empty(), "必须有不相等用的反例");
-        for [left, right] in &parsed.distinct {
-            assert_ne!(
-                fold_tool_name(left),
-                fold_tool_name(right),
-                "{left:?} 与 {right:?} 不能被折叠成同一个工具"
-            );
-        }
     }
 
     #[test]
