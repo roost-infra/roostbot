@@ -287,6 +287,9 @@ pub(crate) fn map_file_error(err: ToolError) -> ApiError {
         // 文件工具不会返回它（审批只挂在 `run_command` 上），但映射必须穷尽：
         // 契约语义是"要人点头"，HTTP 面按 403 处理，不假装成功。
         ToolError::NeedsApproval(reason) => ApiError::Forbidden(reason),
+        // 文件工具不会返回它（带稳定 code 的失败来自 MCP 直接工具）；
+        // 映射必须穷尽，按客户端可纠正的 400 处理并保留 code 前缀。
+        ToolError::Coded { code, message } => ApiError::BadRequest(format!("{code}: {message}")),
     }
 }
 

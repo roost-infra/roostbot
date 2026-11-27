@@ -157,6 +157,26 @@ pub async fn publish_vault_for_run(
     .await
 }
 
+/// 控制面自己要用某几个密钥时（T4 的直接工具面）：**只解封被引用的名字**。
+///
+/// 与 [`publish_vault_for_run`] 的区别：不写沙箱文件、不做指纹收敛（没有落盘，
+/// 不存在"写出去的不是当前库"这个窗口）。返回 `name -> 明文`，库里没有的引用
+/// 跳过（运行期的 MCP 客户端/直接调用会报缺失，而不是把整次装配拖失败）。
+///
+/// # Errors
+/// 读快照失败或密文解不开。
+pub async fn resolve_secret_values(
+    state: &AppState,
+    user_id: &str,
+    names: &[String],
+) -> Result<BTreeMap<String, String>, VaultError> {
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let snapshot = state.stores.mcp.user_vault_snapshot(user_id).await?;
+    referenced_plaintexts(&snapshot, state.secrets.as_ref(), names)
+}
+
 /// [`publish_vault_for_run`] 的可注入版本（测试用假 store / 假 SecretBox）。
 pub async fn publish_vault<S>(
     source: &S,

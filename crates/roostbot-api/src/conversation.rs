@@ -20,7 +20,7 @@ use roostbot_agent::model::Model;
 use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_compaction::{CompressionHook, ModelCompactor, TokenBudget};
-use roostbot_core::{RunId, ThreadId, TurnId, Usage};
+use roostbot_core::{RunId, ThreadId, TurnId, Usage, WorkspaceId};
 use roostbot_protocol::item::Item;
 use roostbot_protocol::{Notification, Turn, TurnStatus};
 use roostbot_store::{
@@ -174,6 +174,11 @@ pub(crate) async fn persist_turn_start(
 /// 也避免"参数多到只能靠位置记"的接线错误）。
 pub(crate) struct RunStart {
     pub thread_id: ThreadId,
+    /// 线程所属工作区（direct 工具面按它读 server / 快照 / vault）。
+    ///
+    /// `None`：这条起跑路径还没有工作区上下文（房间回合；与 T6 的 vault 发布
+    /// 是同一处限制）。此时 direct 工具面不装配，`ptc` / 内置工具不受影响。
+    pub workspace_id: Option<WorkspaceId>,
     pub run_id: RunId,
     pub turn_id: TurnId,
     /// 已投影好的历史（不含本轮的 user 消息，`prompt` 会追加上去）。
@@ -216,6 +221,7 @@ fn log_turn_end(run_id: RunId, status: TurnStatus, usage: &Usage) {
 pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     let RunStart {
         thread_id,
+        workspace_id,
         run_id,
         turn_id,
         history,
@@ -395,6 +401,21 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         let registry = roostbot_tools::with_subagent_tools(registry, subagents);
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);
+        // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，
+        // 之后才是 PTC 二次装配（PTC 的 SDK 只导出本回合真正允许的工具，所以
+        // direct 工具必须先就位）。`mcp_direct` 内部用
+        // `bot_resolver::is_tool_allowed` 对新增的名字再筛一遍：direct 工具在
+        // `narrow_tools` 之后才出现，不复用同一判定就等于绕过了 deny。
+        let toolset = if let Some(workspace_id) = workspace_id {
+            crate::mcp_direct::attach_direct_tools(&state, workspace_id, bot.as_ref(), toolset)
+                .await
+        } else {
+            tracing::debug!(
+                %run_id,
+                "这条起跑路径没有 workspace_id；跳过 MCP direct 工具面"
+            );
+            toolset
+        };
 
         // PTC 的二次装配：只有 `execute_code` 还在工具面里时才重装配（被 deny 就不装）。
         if toolset.get(EXECUTE_CODE_TOOL).is_some()
@@ -743,6 +764,7 @@ mod tests {
             state,
             RunStart {
                 thread_id,
+                workspace_id: None,
                 run_id,
                 turn_id,
                 history,

@@ -103,6 +103,13 @@ pub enum ToolError {
     /// `code=memory_full` 与 **413**，而不是把"空间满了"混进 400 让客户端猜。
     #[error("空间已满: {0}")]
     QuotaExceeded(String),
+    /// 带**稳定机器可读 code** 的失败（MCP 直接工具等外部调用）。
+    ///
+    /// 为什么不复用 [`Self::Failed`] 拼字符串：HTTP 面与模型都要按 code 分支
+    /// （`tool_not_found` 重试无意义、`transport` 可以重试、`server_error` 要看
+    /// 正文），从自由文本里再解析一次等于第二套协议。
+    #[error("{code}: {message}")]
+    Coded { code: String, message: String },
     /// 需要人工审批才能执行；**本次没有执行**。
     ///
     /// 与 [`Self::Refused`] 的区别：`Refused` 是终局（策略禁止、目标不可写），
@@ -113,6 +120,17 @@ pub enum ToolError {
     NeedsApproval(String),
     #[error("超时")]
     Timeout,
+}
+
+impl ToolError {
+    /// 构造一个带稳定 code 的失败（见 [`Self::Coded`]）。
+    #[must_use]
+    pub fn coded(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Coded {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
 }
 
 /// 调用上下文：工具可能需要知道自己在哪个线程/回合里。

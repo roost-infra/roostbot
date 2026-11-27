@@ -318,6 +318,7 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         state,
         RunStart {
             thread_id,
+            workspace_id: Some(workspace.id),
             run_id,
             turn_id,
             history,

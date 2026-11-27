@@ -1074,7 +1074,7 @@ async fn bound_rpc_result(result: Value, result_dir: Option<&Path>) -> Value {
 }
 
 /// 工具错误 → 稳定的 RPC 错误码。
-fn tool_error_code(err: &ToolError) -> &'static str {
+fn tool_error_code(err: &ToolError) -> &str {
     match err {
         ToolError::InvalidArgs(_) => "invalid_args",
         ToolError::Failed(_) => "failed",
@@ -1084,6 +1084,8 @@ fn tool_error_code(err: &ToolError) -> &'static str {
         ToolError::Conflict(_) => "conflict",
         ToolError::QuotaExceeded(_) => "quota_exceeded",
         ToolError::NeedsApproval(_) => "needs_approval",
+        // MCP 直接工具等外部调用自带稳定 code（`tool_not_found` / `transport` …）。
+        ToolError::Coded { code, .. } => code,
         ToolError::Timeout => "timeout",
     }
 }
