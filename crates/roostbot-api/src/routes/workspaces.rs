@@ -308,6 +308,9 @@ pub(crate) fn workspace_composite_fs(
         // 空列表交给 `with_allowed` 归一到 None（= 全部），与 `bots.skills` 的语义一致。
         skill_fs = skill_fs.with_allowed(skills.to_vec());
     }
+    // T7a：磁盘上 agent 自装的技能（`.agents/skills/<name>/`）也投影进同一棵树。
+    // 没有 DB 行、`sourceType: agent`，读得到、写不走这里（挂载点仍只读）。
+    let skill_fs = skill_fs.with_agent_root(state.workspace_root(workspace.id));
 
     let mounts = vec![
         user_mount,
@@ -663,14 +666,10 @@ mod tests {
         state
             .stores
             .skills
-            .create(NewSkill {
-                user_id: USER.to_owned(),
-                workspace_id: None,
-                name: name.to_owned(),
-                description: None,
-                content: format!("# {name}\n"),
-                source_plugin: plugin.map(str::to_owned),
-            })
+            .create(
+                NewSkill::new(USER, None, name, format!("# {name}\n"))
+                    .with_source_plugin(plugin.map(str::to_owned)),
+            )
             .await
             .expect("建技能");
     }

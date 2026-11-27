@@ -1,12 +1,24 @@
-//! 把技能投影成一个**只读文件系统**：`.agents/skills/<name>/SKILL.md`。
+//! 把技能投影成一个**只读文件系统**：`.agents/skills/<name>/...`。
 //!
 //! 为什么需要它：批次 8 的挂载点模型要求 `.agents/skills/` 也是文件系统的一部分，
-//! 模型才能用已经会的 `read_file` / `list_dir` 看到技能。但技能的真相在数据库
+//! 模型才能用已经会的 `read_file` / `list_dir` 看到技能。但技能正文的真相在数据库
 //! （唯一索引、作用域、容量都在那儿），所以这里**不做第二份存储**：每次读都从
 //! [`SkillStore`] 现取。
 //!
+//! T7a 起两种来源合并在这一棵树上：
+//! - **DB 技能**（用户级 / 工作区级）：内容来自 `files`（多文件：`SKILL.md` +
+//!   `references/` + `scripts/`），旧行 `files` 为空时回退到单条 `content`；
+//! - **agent 自装**（`sourceType: agent`，DB 里没有行）：内容来自工作区磁盘上的
+//!   `.agents/skills/<name>/`（物化产物）。`SkillFs::with_agent_root` 打开这一层；
+//!   没有它时行为与批次 8 完全一致（测试与无沙箱部署不受影响）。
+//!
 //! 只读是刻意的：写技能走 `/api/v1/skills`（有参数校验与配额），不走文件工具。
+//! agent 自装的技能是**另一个写者**（agent 在沙箱里用 bash 写），本模块只读它。
+//!
 //! 名称解析与列表都按作用域合并：工作区级覆盖同名（大小写不敏感）用户级。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use roostbot_agent::tool::ToolError;
@@ -18,8 +30,64 @@ use roostbot_tools::{
 };
 use std::sync::Arc;
 
-/// 技能内容在挂载点里的文件名。
+use crate::skills_sync::{AgentSkillMeta, list_agent_skills};
+
+/// 技能内容在挂载点里的默认入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
+
+/// 挂载点里的一项：DB 行或磁盘上的 agent 自装。
+#[derive(Debug, Clone)]
+enum SkillView {
+    Db(Box<SkillRecord>),
+    Agent(Box<AgentSkillMeta>),
+}
+
+impl SkillView {
+    fn name(&self) -> &str {
+        match self {
+            Self::Db(record) => &record.name,
+            Self::Agent(meta) => &meta.name,
+        }
+    }
+
+    fn entry_path(&self) -> &str {
+        match self {
+            Self::Db(record) => &record.entry_path,
+            Self::Agent(meta) => &meta.entry_path,
+        }
+    }
+
+    fn entry_size(&self) -> u64 {
+        match self {
+            Self::Db(record) => record.entry_content().len() as u64,
+            Self::Agent(meta) => meta
+                .sizes
+                .get(&meta.entry_path)
+                .copied()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// 文件路径 → 字节数（列表用）。
+    fn sizes(&self) -> BTreeMap<String, u64> {
+        match self {
+            Self::Db(record) => record
+                .effective_files()
+                .into_iter()
+                .map(|(path, content)| (path, content.len() as u64))
+                .collect(),
+            Self::Agent(meta) => meta.sizes.clone(),
+        }
+    }
+
+    /// 读一个文件；不存在 / 非 UTF-8 → `None`。
+    fn read(&self, rel: &str) -> Option<String> {
+        match self {
+            Self::Db(record) => record.effective_files().get(rel).cloned(),
+            Self::Agent(meta) => meta.read(rel),
+        }
+    }
+}
 
 /// 技能挂载点。**每请求按 principal 构造**（和 `CompositeFs` 同一纪律）。
 #[derive(Debug, Clone)]
@@ -32,6 +100,8 @@ pub struct SkillFs {
     /// 语义与 `bots.skills` 一致：**空 = 不过滤**（向后兼容），非空 = 只留这些名字。
     /// 白名单只收窄投影，不改技能的真相（`/api/v1/skills` 仍然管理全部）。
     allowed: Option<Vec<String>>,
+    /// 工作区根目录；`Some` 时把磁盘上的 agent 自装技能也投影进来。
+    agent_root: Option<PathBuf>,
 }
 
 impl SkillFs {
@@ -46,6 +116,7 @@ impl SkillFs {
             user_id: user_id.into(),
             workspace_id,
             allowed: None,
+            agent_root: None,
         }
     }
 
@@ -53,6 +124,13 @@ impl SkillFs {
     #[must_use]
     pub fn with_allowed(mut self, names: Vec<String>) -> Self {
         self.allowed = (!names.is_empty()).then_some(names);
+        self
+    }
+
+    /// 把这间工作区磁盘上的 agent 自装技能也投影进来（传工作区根目录）。
+    #[must_use]
+    pub fn with_agent_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.agent_root = Some(root.into());
         self
     }
 
@@ -69,8 +147,8 @@ impl SkillFs {
         }
     }
 
-    /// 合并两个作用域：工作区级覆盖同名（大小写不敏感）用户级。
-    async fn skills(&self) -> Result<Vec<SkillRecord>, ToolError> {
+    /// 合并两个作用域的 DB 行：工作区级覆盖同名（大小写不敏感）用户级。
+    async fn db_skills(&self) -> Result<Vec<SkillRecord>, ToolError> {
         let mut records = self
             .store
             .list(&self.user_id, None)
@@ -96,11 +174,69 @@ impl SkillFs {
         Ok(records)
     }
 
-    /// 按名字取：工作区级优先，再用户级。白名单外的名字按"不存在"处理。
-    async fn skill(&self, name: &str) -> Result<Option<SkillRecord>, ToolError> {
+    /// agent 自装（磁盘上有、DB 里没有）。
+    fn agent_skills(&self, managed: &[SkillRecord]) -> Vec<AgentSkillMeta> {
+        let Some(root) = &self.agent_root else {
+            return Vec::new();
+        };
+        let known: std::collections::HashSet<String> = managed
+            .iter()
+            .map(|record| record.name.to_lowercase())
+            .collect();
+        list_agent_skills(root, &known)
+            .into_iter()
+            .filter(|meta| self.permits(&meta.name))
+            .collect()
+    }
+
+    /// 全部可见技能（DB + agent 自装），按名字排序。
+    async fn skills(&self) -> Result<Vec<SkillView>, ToolError> {
+        let records = self.db_skills().await?;
+        let agents = self.agent_skills(&records);
+        let mut views: Vec<SkillView> = records
+            .into_iter()
+            .map(|record| SkillView::Db(Box::new(record)))
+            .collect();
+        views.extend(
+            agents
+                .into_iter()
+                .map(|meta| SkillView::Agent(Box::new(meta))),
+        );
+        views.sort_by_key(|view| view.name().to_lowercase());
+        Ok(views)
+    }
+
+    /// 按名字取：工作区级优先，再用户级，最后 agent 自装。
+    /// 白名单外的名字按"不存在"处理。
+    async fn skill(&self, name: &str) -> Result<Option<SkillView>, ToolError> {
         if !self.permits(name) {
             return Ok(None);
         }
+        let db = self.db_skill(name).await?;
+        if let Some(record) = db {
+            return Ok(Some(SkillView::Db(Box::new(record))));
+        }
+        let Some(root) = &self.agent_root else {
+            return Ok(None);
+        };
+        let records = self
+            .store
+            .list(&self.user_id, None)
+            .await
+            .map_err(store_error)?;
+        // DB 里任何作用域的同名行都算"有人占了名字"，不再回落到磁盘。
+        let known: std::collections::HashSet<String> = records
+            .iter()
+            .map(|record| record.name.to_lowercase())
+            .collect();
+        Ok(list_agent_skills(root, &known)
+            .into_iter()
+            .find(|meta| meta.name.eq_ignore_ascii_case(name))
+            .map(|meta| SkillView::Agent(Box::new(meta))))
+    }
+
+    /// DB 里的按名字取（工作区级优先，再用户级；停用的按不存在）。
+    async fn db_skill(&self, name: &str) -> Result<Option<SkillRecord>, ToolError> {
         if let Some(workspace_id) = self.workspace_id
             && let Some(record) = self
                 .store
@@ -133,21 +269,81 @@ fn store_error(err: SkillStoreError) -> ToolError {
     }
 }
 
-/// 把 `<name>/SKILL.md` 拆成 (name, file)；其它形状一律 404。
-///
-/// 只接受恰好两段：多一层目录、组件的文件名（`meta.json`）都不在投影里。
+/// 把 `<name>[/<文件>]` 拆成 (name, 技能内相对路径)。空文件 = 目录本身。
 fn split_skill_path(rel: &str) -> Result<(&str, &str), ToolError> {
+    let normalized = rel.trim_matches('/');
     let not_found = || ToolError::NotFound(format!("技能文件不存在: {rel}"));
-    let mut parts = rel.split('/');
+    let mut parts = normalized.splitn(2, '/');
     let name = parts
         .next()
         .filter(|part| !part.is_empty())
         .ok_or_else(not_found)?;
-    let file = parts.next().ok_or_else(not_found)?;
-    if parts.next().is_some() || file != SKILL_FILE {
+    let rest = parts.next().unwrap_or_default();
+    if rest.is_empty() {
+        return Ok((name, ""));
+    }
+    if rest.split('/').any(|part| part == ".." || part.is_empty()) {
         return Err(not_found());
     }
-    Ok((name, file))
+    Ok((name, rest))
+}
+
+/// 把读到的全文按行切片（与 `LocalFs` 的 offset/limit 语义一致）。
+fn slice_content(content: &str, offset: usize, limit: Option<usize>) -> ReadFileResult {
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    let start = offset.max(1) - 1;
+    let max_lines = limit.unwrap_or(MAX_READ_LINES).min(MAX_READ_LINES);
+    let selected: Vec<&str> = lines.iter().skip(start).take(max_lines).copied().collect();
+
+    let mut text = selected.join("\n");
+    let reached_end = start + selected.len() >= total_lines;
+    if reached_end && content.ends_with('\n') && !text.is_empty() {
+        text.push('\n');
+    }
+    let truncated = !reached_end || content.len() > MAX_READ_BYTES;
+    ReadFileResult {
+        content: text,
+        total_lines,
+        truncated,
+    }
+}
+
+/// 列一个技能目录（或它下面的子目录）里的直接子项。
+///
+/// `files` 是相对技能根的 path → size；`prefix` 是空（根）或 `references/` 这类带尾斜杠的段。
+fn list_children(files: &BTreeMap<String, u64>, prefix: &str) -> Vec<DirEntry> {
+    let mut dirs = Vec::new();
+    let mut entries = Vec::new();
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    for (path, size) in files {
+        let Some(rest) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        match rest.split_once('/') {
+            Some((head, _)) => {
+                if seen_dirs.insert(head.to_owned()) {
+                    dirs.push(DirEntry {
+                        path: head.to_owned(),
+                        kind: EntryKind::Dir,
+                        size: 0,
+                    });
+                }
+            }
+            None => entries.push(DirEntry {
+                path: rest.to_owned(),
+                kind: EntryKind::File,
+                size: *size,
+            }),
+        }
+    }
+    dirs.sort_by(|left, right| left.path.cmp(&right.path));
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    dirs.extend(entries);
+    dirs
 }
 
 #[async_trait]
@@ -158,30 +354,15 @@ impl FileSystem for SkillFs {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<ReadFileResult, ToolError> {
-        let (name, _) = split_skill_path(rel)?;
-        let record = self
+        let (name, file) = split_skill_path(rel)?;
+        let view = self
             .skill(name)
             .await?
             .ok_or_else(|| ToolError::NotFound(format!("技能不存在: {name}")))?;
-
-        let lines: Vec<&str> = record.content.lines().collect();
-        let total_lines = lines.len();
-        let start = offset.max(1) - 1;
-        let max_lines = limit.unwrap_or(MAX_READ_LINES).min(MAX_READ_LINES);
-        let selected: Vec<&str> = lines.iter().skip(start).take(max_lines).copied().collect();
-
-        // 读取截断沿用 LocalFs 的语义：行数或字节上限。
-        let mut content = selected.join("\n");
-        let reached_end = start + selected.len() >= total_lines;
-        if reached_end && record.content.ends_with('\n') && !content.is_empty() {
-            content.push('\n');
-        }
-        let truncated = !reached_end || record.content.len() > MAX_READ_BYTES;
-        Ok(ReadFileResult {
-            content,
-            total_lines,
-            truncated,
-        })
+        let Some(content) = view.read(file) else {
+            return Err(ToolError::NotFound(format!("技能文件不存在: {rel}")));
+        };
+        Ok(slice_content(&content, offset, limit))
     }
 
     async fn write_file(
@@ -198,21 +379,21 @@ impl FileSystem for SkillFs {
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
         let depth = depth.max(1);
         let normalized = rel.trim_matches('/');
-        let records = self.skills().await?;
+        let views = self.skills().await?;
 
         if normalized.is_empty() || normalized == "." {
-            let mut entries = Vec::with_capacity(records.len() * 2);
-            for record in &records {
+            let mut entries = Vec::with_capacity(views.len() * 2);
+            for view in &views {
                 entries.push(DirEntry {
-                    path: record.name.clone(),
+                    path: view.name().to_owned(),
                     kind: EntryKind::Dir,
                     size: 0,
                 });
                 if depth > 1 {
                     entries.push(DirEntry {
-                        path: format!("{}/{SKILL_FILE}", record.name),
+                        path: format!("{}/{}", view.name(), view.entry_path()),
                         kind: EntryKind::File,
-                        size: record.content.len() as u64,
+                        size: view.entry_size(),
                     });
                 }
             }
@@ -222,17 +403,23 @@ impl FileSystem for SkillFs {
             });
         }
 
-        // 列单个技能目录：里面只有 SKILL.md。
-        let name = normalized.split('/').next().unwrap_or(normalized);
-        let Some(record) = self.skill(name).await? else {
-            return Err(ToolError::NotFound(format!("技能不存在: {name}")));
+        let (name, rest) = split_skill_path(normalized)?;
+        let view = views
+            .iter()
+            .find(|view| view.name().eq_ignore_ascii_case(name))
+            .ok_or_else(|| ToolError::NotFound(format!("技能不存在: {name}")))?;
+        let prefix = if rest.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", rest.trim_end_matches('/'))
         };
+        let sizes = view.sizes();
+        // 子目录不存在（没有任何文件以它开头）→ 404，与真实文件系统同形。
+        if !prefix.is_empty() && !sizes.keys().any(|path| path.starts_with(&prefix)) {
+            return Err(ToolError::NotFound(format!("技能目录不存在: {normalized}")));
+        }
         Ok(ListDirResult {
-            entries: vec![DirEntry {
-                path: SKILL_FILE.to_owned(),
-                kind: EntryKind::File,
-                size: record.content.len() as u64,
-            }],
+            entries: list_children(&sizes, &prefix),
             truncated: false,
         })
     }

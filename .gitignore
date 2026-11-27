@@ -3,3 +3,5 @@
 *.log
 .DS_Store
 *.rs.bk
+# 契约测试的临时数据目录（`apps/server/tests/*` 里用 `./data` 当 data_dir）
+/apps/server/data/

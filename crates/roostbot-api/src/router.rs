@@ -37,6 +37,12 @@ pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// 文件上传的请求体上限：64 MiB。
 pub const UPLOAD_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
+/// 技能上传的请求体上限：4 MiB。
+///
+/// 技能本身 ≤ 1 MiB（`MAX_SKILLS_TOTAL_BYTES`），zip 的线上限 2 MiB
+/// （`MAX_SKILL_UPLOAD_BYTES`）；multipart 的 boundary 与信封字段再占一点。
+pub const SKILL_UPLOAD_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
 /// 插件上传的请求体上限：12 MiB。
 ///
 /// 包本身 ≤ 8 MiB（`MAX_PACKAGE_BYTES`），但传输是 **multipart**：boundary、
@@ -55,6 +61,7 @@ pub fn is_timeout_excluded(path: &str) -> bool {
 ///
 /// 规则（去掉尾斜杠后）：
 /// - 含 `/files/upload` → 64 MiB（工作区文件：单次上传 + 分片 `files/uploads/*`）；
+/// - 以 `/skills` 结尾 → 4 MiB（技能 zip / 多文件 JSON）；
 /// - 以 `/upload` 结尾 → 4 MiB（插件清单上传，base64 信封）；
 /// - 其余 → 2 MiB。
 ///
@@ -66,6 +73,8 @@ pub fn body_limit_for(path: &str) -> usize {
     let path = path.trim_end_matches('/');
     if path.contains("/files/upload") {
         UPLOAD_BODY_LIMIT
+    } else if path.ends_with("/skills") {
+        SKILL_UPLOAD_BODY_LIMIT
     } else if path.ends_with("/upload") {
         PLUGIN_UPLOAD_BODY_LIMIT
     } else {
@@ -191,6 +200,12 @@ mod tests {
             body_limit_for("/api/v1/plugins/{name}/update/upload"),
             PLUGIN_UPLOAD_BODY_LIMIT
         );
+        // 技能上传：zip ≤ 2 MiB + multipart 开销 / 多文件 JSON。
+        assert_eq!(body_limit_for("/api/v1/skills"), SKILL_UPLOAD_BODY_LIMIT);
+        assert_eq!(
+            body_limit_for("/api/v1/workspaces/{workspace_id}/skills"),
+            SKILL_UPLOAD_BODY_LIMIT
+        );
         assert_eq!(
             body_limit_for("/api/v1/threads/{id}/messages"),
             2 * 1024 * 1024
@@ -200,6 +215,8 @@ mod tests {
         for route in all_routes() {
             let expected = if route.path.contains("/files/upload") {
                 UPLOAD_BODY_LIMIT
+            } else if route.path.ends_with("/skills") {
+                SKILL_UPLOAD_BODY_LIMIT
             } else if route.path.ends_with("/upload") {
                 PLUGIN_UPLOAD_BODY_LIMIT
             } else {
