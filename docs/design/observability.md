@@ -150,3 +150,75 @@ ops/grafana/alerts.yml
 ```
 
 **不做**：自己实现主机/容器/PG 指标（node_exporter / cAdvisor / postgres_exporter 已有）。
+
+---
+
+# 附：部署到 47.90 的接入契约（已确认）
+
+roostbot 与 observability 栈**同机部署**（47.90.253.85），因此不需要任何新的基础设施。
+
+## 现有栈（来自 `knowledge/infra/roost-observability-47.90.md`）
+
+```text
+Grafana     127.0.0.1:3300   → https://grafana.roostbots.com
+Loki        127.0.0.1:3101   保留 14 天
+Prometheus  127.0.0.1:9091   保留 30 天（只抓本机 target）
+Tempo       127.0.0.1:3201   OTLP 4317/4318（只绑本机）
+node_exporter 9101 · cadvisor 8081 · Promtail（收所有容器 stdout + nginx 日志）
+```
+
+## 我们的三个出口
+
+| 信号 | 出口 | 配置 |
+|---|---|---|
+| 日志 | **stdout JSON**（已被 Promtail 采集，零配置）| 无需配置 |
+| Trace | OTLP → `127.0.0.1:4317`（gRPC）或 `4318`（HTTP）| `OTEL_EXPORTER_OTLP_ENDPOINT` |
+| 指标 | `GET /metrics` 文本端点，Prometheus 抓 | `ROOSTBOT_METRICS_ADDR=127.0.0.1:9092` |
+
+**端口选择**：避开 9091/9101/8081/3101/3201/3300/4317/4318，用 **9092**（api）、**9093**（worker）。
+
+## 服务身份
+
+```text
+service.name        = roostbot-api / roostbot-worker
+service.instance.id = {hostname}-{pid}
+deployment.environment = ROOSTBOT_ENV（dev/staging/prod）
+service.version     = CARGO_PKG_VERSION
+```
+
+Grafana 里按 `service=~"roostbot.*"` 过滤即可；与 dsalpha 的 `roost-dsalpha` 面板并列。
+
+## Prometheus 抓取片段
+
+```yaml
+# /opt/observability/prometheus.yml 追加
+scrape_configs:
+  - job_name: roostbot-api
+    static_configs: [{ targets: ['127.0.0.1:9092'] }]
+  - job_name: roostbot-worker
+    static_configs: [{ targets: ['127.0.0.1:9093'] }]
+```
+
+## nginx（若走 nginx 反代）
+
+```nginx
+location /api/ { gzip off; proxy_buffering off; }
+```
+
+**两条都要**：`gzip off` 防止压缩缓冲，`proxy_buffering off` 防止 nginx 攒包。
+应用侧已经发了 `Cache-Control: no-cache` + `X-Accel-Buffering: no`（`4e7d1ce`）。
+
+## 已知缺口（沿用现有栈的现实）
+
+- Loki / Prometheus / OTLP **没有 TLS/认证**，只能同机或内网；
+- 现有告警**没有 contact point**（不会真发通知）；
+- 目前只采集 47.90；roostbot 若扩到 47.79/47.82，需各装 exporter + 解决跨机鉴权。
+
+## 交付清单（本仓库）
+
+```text
+crates/roostbot-telemetry/          init + OTLP trace + Prometheus 文本导出
+ops/prometheus/roostbot.yml         抓取片段（给运维合并到 /opt/observability）
+ops/grafana/roostbot-api.json       面板（服务/HTTP/回合/模型/工具）
+ops/grafana/roostbot-alerts.yml     告警规则（6 条）
+```
