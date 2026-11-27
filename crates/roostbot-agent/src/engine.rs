@@ -23,6 +23,7 @@ use crate::event::{AgentEvent, AgentStatus, ToolOutcome};
 use crate::message::{Message, Role, ToolCall};
 use crate::middleware::{Flow, MiddlewareChain, TurnCtx};
 use crate::model::{Model, ModelError, ModelRequest, StreamPiece, Usage};
+use crate::prefix_diag::{FoldSeam, PrefixDiag};
 use crate::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 
 /// 工具闸门的许可：读（可并发）或写（互斥）。
@@ -199,6 +200,10 @@ impl Engine {
         // "回合内为什么掉命中"归因到具体一步。
         let mut series_id: u64 = 1;
         let mut previous_prefix: Option<PrefixState> = None;
+        // 前缀指纹（内容无关）：用来回答"这一步还能不能吃到上一步的缓存"。
+        let mut previous_diag: Option<PrefixDiag> = None;
+        // 折叠（压缩）接缝：折叠轮记下，下一轮比一次就清。
+        let mut fold_seam: Option<FoldSeam> = None;
 
         for step in 0..self.max_steps {
             ctx.step = step;
@@ -226,10 +231,12 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|hook| hook.needs_overflow_compaction(&ctx.messages));
             let mut compressed_mid_turn = false;
+            let mut compression_ran = false;
             if compress_now
                 && let Some(compression) = &self.compression
                 && let Some(report) = compression.compress(&mut ctx.messages).await
             {
+                compression_ran = true;
                 if mid_turn {
                     compressed_mid_turn = true;
                     tracing::warn!(
@@ -276,6 +283,48 @@ impl Engine {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
                 }
             }
+
+            // ---- 前缀诊断（内容无关）：命中/分叉的证据 ----
+            //
+            // 抄 relay-aggregator 的 PrefixDiag / FoldSeam：只记 hash、条数、角色、
+            // 字节数、第一次分叉的位置，**不带 prompt 正文**，因此可以常开。
+            // 判据是"稳定前缀"= system + tools + 第一条临时消息之前的消息；
+            // 临时消息（压缩摘要、技能清单…）必须**追加在稳定内容之后**。
+            let diag = PrefixDiag::of(&request);
+            if let Some(previous) = &previous_diag {
+                let diff = previous.compare(&diag);
+                tracing::debug!(
+                    step,
+                    stable_prefix_equal = diff.stable_prefix_equal,
+                    system_diff = diff.system_diff,
+                    tools_diff = diff.tools_diff,
+                    first_diff_index = diff.first_diff_index,
+                    first_diff_role = diff.first_diff_role,
+                    first_diff_bytes = diff.first_diff_bytes,
+                    second_diff_bytes = diff.second_diff_bytes,
+                    shared_messages = diff.shared_messages,
+                    "步间前缀诊断"
+                );
+            }
+            if let Some(seam) = fold_seam.take() {
+                let diff = seam.compare(&diag);
+                // 折叠会改写历史；这里要看的是"折叠点之前的头有没有被动过"——
+                // 若 first_diff_index 落在 first_ephemeral 之前，说明稳定前缀被重写了。
+                tracing::info!(
+                    step,
+                    seam_step = seam.step,
+                    stable_prefix_equal = diff.stable_prefix_equal,
+                    first_diff_index = diff.first_diff_index,
+                    first_diff_role = diff.first_diff_role,
+                    "折叠接缝对比"
+                );
+            }
+            tracing::debug!(step, "{}", diag.summary());
+            // 本步刚压缩过：把**压缩后**的请求记为接缝，下一步比对一次。
+            if compressed_mid_turn || (step == 0 && compression_ran) {
+                fold_seam = Some(FoldSeam::new(diag.clone(), step));
+            }
+            previous_diag = Some(diag);
 
             // ---- series 判定：这一步的请求还能不能延续上一步的前缀 ----
             //
@@ -868,7 +917,11 @@ impl PrefixState {
             system: request.system.clone(),
             leading_system,
             tools: request.tools.clone(),
-            messages: request.messages.iter().map(canonical_message).collect(),
+            messages: request
+                .messages
+                .iter()
+                .map(|message| crate::prefix_diag::wire_message(message).to_string())
+                .collect(),
         }
     }
 }
