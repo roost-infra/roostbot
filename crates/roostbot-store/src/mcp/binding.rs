@@ -273,8 +273,7 @@ impl BindingSettings {
         }
         self.overrides
             .iter()
-            .filter(|(raw, _)| fold_tool_name(raw) == folded)
-            .next_back()
+            .rfind(|(raw, _)| fold_tool_name(raw) == folded)
             .map(|(_, binding)| *binding)
     }
 
@@ -417,7 +416,10 @@ pub fn split_tools<T: AsRef<str>>(
 mod tests {
     use super::*;
 
-    fn settings(preset: Option<BindingPreset>, overrides: &[(&str, ToolBinding)]) -> BindingSettings {
+    fn settings(
+        preset: Option<BindingPreset>,
+        overrides: &[(&str, ToolBinding)],
+    ) -> BindingSettings {
         BindingSettings {
             preset,
             overrides: overrides
@@ -436,7 +438,7 @@ mod tests {
     fn user_override_wins_over_preset_and_group() {
         let settings = settings(
             Some(BindingPreset::PtcOnly),
-            &[("Get Stock Data", ToolBinding::Direct)],
+            &[("GET-STOCK-DATA", ToolBinding::Direct)],
         );
         let resolved = resolve_tool(
             "get-stock-data",
@@ -451,13 +453,8 @@ mod tests {
     /// 验收 2/6：override 查找按折叠名，原始拼写可以任意。
     #[test]
     fn override_lookup_is_folded() {
-        let settings = settings(None, &[("get_stock_data", ToolBinding::Both)]);
-        let resolved = resolve_tool(
-            "Get Stock Data",
-            &settings,
-            None,
-            ToolKind::Standard,
-        );
+        let settings = settings(None, &[("Get-Stock-Data", ToolBinding::Both)]);
+        let resolved = resolve_tool("GET-STOCK-DATA", &settings, None, ToolKind::Standard);
         assert_eq!(resolved.binding, ToolBinding::Both);
         assert_eq!(resolved.source, BindingSource::User);
     }
@@ -567,7 +564,10 @@ mod tests {
             assert_eq!(ToolBinding::parse(binding.as_str()), Some(binding));
         }
         assert_eq!(ToolBinding::parse("sandbox"), None);
-        assert_eq!(BindingPreset::parse("ptc_only"), Some(BindingPreset::PtcOnly));
+        assert_eq!(
+            BindingPreset::parse("ptc_only"),
+            Some(BindingPreset::PtcOnly)
+        );
         assert_eq!(BindingPreset::parse("direct_only"), None);
     }
 
@@ -576,27 +576,27 @@ mod tests {
         let settings = settings(
             None,
             &[
-                ("Get Stock Data", ToolBinding::Ptc),
+                ("Get-Stock-Data", ToolBinding::Ptc),
                 ("get-stock-data", ToolBinding::Direct),
             ],
         );
         // BTreeMap 按原始键排序，排在后面的（小写）赢。
         assert_eq!(
-            resolve_tool("get_stock_data", &settings, None, ToolKind::Standard).binding,
+            resolve_tool("GET-STOCK-DATA", &settings, None, ToolKind::Standard).binding,
             ToolBinding::Direct
         );
     }
 
     #[test]
     fn set_override_replaces_every_synonym_spelling() {
-        let mut settings = settings(None, &[("Get Stock Data", ToolBinding::Direct)]);
+        let mut settings = settings(None, &[("Get-Stock-Data", ToolBinding::Direct)]);
         settings.set_override("get-stock-data", ToolBinding::Both);
         assert_eq!(settings.overrides.len(), 1);
         assert_eq!(
-            settings.override_for("getstockdata"),
+            settings.override_for("GET-STOCK-DATA"),
             Some(ToolBinding::Both)
         );
-        assert!(settings.remove_override("GET_STOCK_DATA"));
+        assert!(settings.remove_override("get-stock-data"));
         assert!(settings.overrides.is_empty());
     }
 }

@@ -25,12 +25,12 @@ pub use pg::PgMcpSnapshotStore;
 use std::fmt;
 
 use async_trait::async_trait;
-use roostbot_core::mcp::fold_tool_name;
 use roostbot_core::WorkspaceId;
+use roostbot_core::mcp::fold_tool_name;
 use serde_json::Value;
 
-use super::binding::ToolBinding;
 use super::McpStoreError;
+use super::binding::ToolBinding;
 use super::binding::{BindingSettings, classify_tool, resolve_tool};
 
 /// 快照属于哪个 server——与 `mcp_servers` 的两条部分唯一索引一一对应。
@@ -39,8 +39,14 @@ use super::binding::{BindingSettings, classify_tool, resolve_tool};
 /// `(workspace_id, name)` 或 `(user_id, name)`；id 只在存储层内部解析。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum McpServerKey {
-    Workspace { workspace_id: WorkspaceId, name: String },
-    User { user_id: String, name: String },
+    Workspace {
+        workspace_id: WorkspaceId,
+        name: String,
+    },
+    User {
+        user_id: String,
+        name: String,
+    },
 }
 
 impl McpServerKey {
@@ -97,21 +103,17 @@ impl SnapshotToolDraft {
     }
 }
 
-/// 读出快照的一条工具：schema 之外还带**物化的绑定**。
+/// 读出快照的一条工具：名字 + schema + **折叠名** + **物化的绑定**。
+///
+/// `folded_name` 读的是库里的列（唯一键），不在读路径上重算：折叠规则若升级，
+/// 重算的结果与唯一索引约束的键可能不一致，那正是"两条同名工具各有一条绑定"的来源。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapshotTool {
     pub name: String,
+    pub folded_name: String,
     pub description: String,
     pub schema: Value,
     pub binding: ToolBinding,
-}
-
-impl SnapshotTool {
-    /// 折叠名（与库里的 `folded_name` 列、relay/wrapper 的比较口径一致）。
-    #[must_use]
-    pub fn folded_name(&self) -> String {
-        fold_tool_name(&self.name)
-    }
 }
 
 /// 一个 server 的完整快照。
@@ -175,8 +177,9 @@ pub(crate) fn materialized_binding(name: &str, settings: &BindingSettings) -> To
     resolve_tool(name, settings, None, classify_tool(name)).binding
 }
 
-/// 折叠后同名收敛 + 丢弃空折叠名；按折叠名排序（落库/响应顺序确定）。
-pub(crate) fn normalize_drafts(tools: Vec<SnapshotToolDraft>) -> Vec<SnapshotToolDraft> {
+/// 折叠后同名收敛 + 丢弃空折叠名；返回 `(folded_name, draft)`，按折叠名排序
+/// （落库/响应顺序确定）。折叠名随之交给存储层——这是写入时算一次的**唯一**时点。
+pub(crate) fn normalize_drafts(tools: Vec<SnapshotToolDraft>) -> Vec<(String, SnapshotToolDraft)> {
     let mut by_folded = std::collections::BTreeMap::new();
     for tool in tools {
         let folded = fold_tool_name(&tool.name);
@@ -185,5 +188,5 @@ pub(crate) fn normalize_drafts(tools: Vec<SnapshotToolDraft>) -> Vec<SnapshotToo
         }
         by_folded.insert(folded, tool);
     }
-    by_folded.into_values().collect()
+    by_folded.into_iter().collect()
 }

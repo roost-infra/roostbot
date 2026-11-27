@@ -36,7 +36,7 @@ alter table mcp_servers
     add constraint mcp_servers_tool_binding_object
         check (jsonb_typeof(tool_binding) = 'object');
 
--- 工具快照。folded_name 是 tool_name 的折叠结果（NFKC + trim + 小写，不删分隔符），
+-- 工具快照。folded_name 是 tool_name 的折叠结果（NFKC + trim + casefold，不删分隔符），
 -- 由 Rust 侧写入并在写入时去重；唯一键保证一个折叠名只有一条绑定。
 -- binding 是**同步时物化**的解析结果（改绑定设置时在同一事务里重算），
 -- 读路径仍用同一解析函数算 source，两者不会各算一套。
@@ -50,7 +50,7 @@ create table mcp_tool_snapshots (
     binding     text not null default 'ptc'
                 check (binding in ('ptc', 'direct', 'both')),
     synced_at   timestamptz not null default now(),
-    -- 折叠为空的名字没有身份（例如 "---"），写入前会被丢弃；库层再兜一次。
+    -- 折叠为空的名字没有身份（例如只含空白的名字），写入前会被丢弃；库层再兜一次。
     constraint mcp_tool_snapshots_folded_not_empty check (folded_name <> ''),
     primary key (server_id, folded_name)
 );

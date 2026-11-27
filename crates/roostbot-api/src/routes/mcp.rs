@@ -21,7 +21,6 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
-use roostbot_core::mcp::fold_tool_name;
 use roostbot_store::{
     BindingSettings, BindingSource, McpServer, McpServerDraft, McpServerKey, McpTransport,
     ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft, classify_tool,
@@ -273,14 +272,9 @@ fn snapshot_view(snapshot: &ToolSnapshot, settings: &BindingSettings) -> Vec<Too
         .iter()
         .map(|tool| {
             // v1 没有组/vendor 策略：group=None，所有工具都是 Standard。
-            let resolved = resolve_tool(
-                &tool.name,
-                settings,
-                None,
-                classify_tool(&tool.name),
-            );
+            let resolved = resolve_tool(&tool.name, settings, None, classify_tool(&tool.name));
             ToolView {
-                folded_name: fold_tool_name(&tool.name),
+                folded_name: tool.folded_name.clone(),
                 name: tool.name.clone(),
                 description: tool.description.clone(),
                 schema: tool.schema.clone(),
@@ -1377,7 +1371,10 @@ mod tests {
         .expect("tools 端点")
         .0;
 
-        assert_eq!(response.synced_at.as_deref(), Some("2026-11-27T00:00:00.000Z"));
+        assert_eq!(
+            response.synced_at.as_deref(),
+            Some("2026-11-27T00:00:00.000Z")
+        );
         assert_eq!(response.tools.len(), 2);
         // 快照按折叠名排序：read_file < write-file。
         let read = &response.tools[0];
@@ -1494,12 +1491,14 @@ mod tests {
             tools: vec![
                 roostbot_store::SnapshotTool {
                     name: "get_stock_data".to_owned(),
+                    folded_name: "get_stock_data".to_owned(),
                     description: String::new(),
                     schema: json!({}),
                     binding: ToolBinding::Ptc,
                 },
                 roostbot_store::SnapshotTool {
                     name: "get-stock-data".to_owned(),
+                    folded_name: "get-stock-data".to_owned(),
                     description: String::new(),
                     schema: json!({}),
                     binding: ToolBinding::Ptc,

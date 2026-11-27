@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use super::super::McpStoreError;
 use super::super::binding::BindingSettings;
 use super::{
-    McpSnapshotStore, McpServerKey, SnapshotTool, SnapshotToolDraft, ToolSnapshot,
+    McpServerKey, McpSnapshotStore, SnapshotTool, SnapshotToolDraft, ToolSnapshot,
     materialized_binding, normalize_drafts,
 };
 
@@ -65,8 +65,9 @@ impl McpSnapshotStore for MemoryMcpSnapshotStore {
         let settings = inner.settings.get(key).cloned().unwrap_or_default();
         let tools: Vec<SnapshotTool> = normalize_drafts(tools)
             .into_iter()
-            .map(|draft| SnapshotTool {
+            .map(|(folded_name, draft)| SnapshotTool {
                 binding: materialized_binding(&draft.name, &settings),
+                folded_name,
                 name: draft.name,
                 description: draft.description,
                 schema: draft.schema,
@@ -85,12 +86,7 @@ impl McpSnapshotStore for MemoryMcpSnapshotStore {
     }
 
     async fn binding_settings(&self, key: &McpServerKey) -> Result<BindingSettings, McpStoreError> {
-        Ok(self
-            .lock()
-            .settings
-            .get(key)
-            .cloned()
-            .unwrap_or_default())
+        Ok(self.lock().settings.get(key).cloned().unwrap_or_default())
     }
 
     async fn set_binding_settings(
@@ -107,9 +103,9 @@ impl McpSnapshotStore for MemoryMcpSnapshotStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::binding::{BindingPreset, ToolBinding};
     use super::*;
     use roostbot_core::WorkspaceId;
-    use super::super::super::binding::{BindingPreset, ToolBinding};
 
     fn key() -> McpServerKey {
         McpServerKey::workspace(WorkspaceId::now(), "github")
@@ -140,9 +136,12 @@ mod tests {
         let snapshot = store.snapshot(&key).await.unwrap();
         assert!(snapshot.is_synced());
         assert_eq!(snapshot.tools.len(), 2);
-        assert_eq!(snapshot.tools[0].folded_name(), "readfile");
+        assert_eq!(snapshot.tools[0].folded_name, "read_file");
         assert_eq!(snapshot.tools[0].binding, ToolBinding::Ptc);
-        assert_eq!(snapshot.synced_at.as_deref(), Some("2026-11-27T00:00:00.000Z"));
+        assert_eq!(
+            snapshot.synced_at.as_deref(),
+            Some("2026-11-27T00:00:00.000Z")
+        );
     }
 
     #[tokio::test]
@@ -153,9 +152,9 @@ mod tests {
             .replace_snapshot(
                 &key,
                 vec![
-                    tool("Get Stock Data"),
-                    tool("get_stock_data"),
+                    tool("Get-Stock-Data"),
                     tool("get-stock-data"),
+                    tool("GET-STOCK-DATA"),
                 ],
                 "2026-11-27T00:00:00.000Z",
             )
@@ -163,7 +162,7 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.tools.len(), 1);
         // 输入顺序后到的赢（与 override 旧行取舍一致）。
-        assert_eq!(snapshot.tools[0].name, "get-stock-data");
+        assert_eq!(snapshot.tools[0].name, "GET-STOCK-DATA");
     }
 
     #[tokio::test]
@@ -171,7 +170,7 @@ mod tests {
         let store = store();
         let key = key();
         let snapshot = store
-            .replace_snapshot(&key, vec![tool("---"), tool("read")], "t")
+            .replace_snapshot(&key, vec![tool("   "), tool("read")], "t")
             .await
             .unwrap();
         assert_eq!(snapshot.tools.len(), 1);
@@ -192,7 +191,7 @@ mod tests {
             .unwrap();
 
         let mut settings = BindingSettings::new();
-        settings.set_override("READ-FILE", ToolBinding::Direct);
+        settings.set_override("READ_FILE", ToolBinding::Direct);
         settings.preset = Some(BindingPreset::PtcOnly);
         store
             .set_binding_settings(&key, settings.clone())
@@ -202,7 +201,11 @@ mod tests {
         assert_eq!(store.binding_settings(&key).await.unwrap(), settings);
         let snapshot = store.snapshot(&key).await.unwrap();
         // preset=ptc_only 让没有 override 的 write_file 留在 ptc，override 仍在 direct。
-        let read = snapshot.tools.iter().find(|t| t.name == "read_file").unwrap();
+        let read = snapshot
+            .tools
+            .iter()
+            .find(|t| t.name == "read_file")
+            .unwrap();
         let write = snapshot
             .tools
             .iter()

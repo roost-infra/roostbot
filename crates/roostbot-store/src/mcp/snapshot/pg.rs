@@ -18,11 +18,10 @@ use super::super::McpStoreError;
 use super::super::binding::{BindingPreset, BindingSettings};
 use super::super::pg::{RFC3339_SQL, db_error};
 use super::{
-    McpSnapshotStore, McpServerKey, SnapshotTool, SnapshotToolDraft, ToolSnapshot,
+    McpServerKey, McpSnapshotStore, SnapshotTool, SnapshotToolDraft, ToolSnapshot,
     materialized_binding, normalize_drafts,
 };
 use crate::mcp::binding::ToolBinding;
-use roostbot_core::mcp::fold_tool_name;
 
 #[derive(Debug, Clone)]
 pub struct PgMcpSnapshotStore {
@@ -64,27 +63,24 @@ impl PgMcpSnapshotStore {
     }
 
     async fn require_server_id(&self, key: &McpServerKey) -> Result<Uuid, McpStoreError> {
-        self.server_id(key).await?.ok_or_else(|| {
-            McpStoreError::ServerNotFound(key.name().to_owned())
-        })
+        self.server_id(key)
+            .await?
+            .ok_or_else(|| McpStoreError::ServerNotFound(key.name().to_owned()))
     }
 
     /// 读 `binding_preset` / `tool_binding` 两列。非法值按"未设置"处理（旧行/手工数据
     /// 不应该让整个 tools 端点 500）。
     async fn read_settings(&self, server_id: Uuid) -> Result<BindingSettings, McpStoreError> {
-        let row: Option<(Option<String>, serde_json::Value)> = sqlx::query_as(
-            "select binding_preset, tool_binding from mcp_servers where id = $1",
-        )
-        .bind(server_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|err| db_error(&err))?;
+        let row: Option<(Option<String>, serde_json::Value)> =
+            sqlx::query_as("select binding_preset, tool_binding from mcp_servers where id = $1")
+                .bind(server_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|err| db_error(&err))?;
         Ok(row
             .map(|(preset, overrides)| BindingSettings {
                 overrides: serde_json::from_value(overrides).unwrap_or_default(),
-                preset: preset
-                    .as_deref()
-                    .and_then(BindingPreset::parse),
+                preset: preset.as_deref().and_then(BindingPreset::parse),
             })
             .unwrap_or_default())
     }
@@ -96,13 +92,14 @@ impl PgMcpSnapshotStore {
         server_id: Uuid,
         settings: &BindingSettings,
     ) -> Result<(), McpStoreError> {
-        let names: Vec<(String,)> =
-            sqlx::query_as("select tool_name from mcp_tool_snapshots where server_id = $1")
-                .bind(server_id)
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(|err| db_error(&err))?;
-        for (name,) in names {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "select tool_name, folded_name from mcp_tool_snapshots where server_id = $1",
+        )
+        .bind(server_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        for (name, folded_name) in rows {
             let binding = materialized_binding(&name, settings);
             sqlx::query(
                 "update mcp_tool_snapshots set binding = $1 \
@@ -110,7 +107,7 @@ impl PgMcpSnapshotStore {
             )
             .bind(binding.as_str())
             .bind(server_id)
-            .bind(fold_tool_name(&name))
+            .bind(folded_name)
             .execute(&mut **tx)
             .await
             .map_err(|err| db_error(&err))?;
@@ -122,6 +119,7 @@ impl PgMcpSnapshotStore {
 #[derive(Debug, sqlx::FromRow)]
 struct SnapshotRow {
     tool_name: String,
+    folded_name: String,
     description: String,
     schema: serde_json::Value,
     binding: String,
@@ -141,7 +139,8 @@ impl McpSnapshotStore for PgMcpSnapshotStore {
         let drafts = normalize_drafts(tools);
         let rows: Vec<SnapshotTool> = drafts
             .iter()
-            .map(|draft| SnapshotTool {
+            .map(|(folded_name, draft)| SnapshotTool {
+                folded_name: folded_name.clone(),
                 name: draft.name.clone(),
                 description: draft.description.clone(),
                 schema: draft.schema.clone(),
@@ -163,7 +162,7 @@ impl McpSnapshotStore for PgMcpSnapshotStore {
             )
             .bind(server_id)
             .bind(&row.name)
-            .bind(fold_tool_name(&row.name))
+            .bind(&row.folded_name)
             .bind(&row.description)
             .bind(&row.schema)
             .bind(row.binding.as_str())
@@ -185,7 +184,7 @@ impl McpSnapshotStore for PgMcpSnapshotStore {
             return Ok(ToolSnapshot::default());
         };
         let sql = format!(
-            "select tool_name, description, schema, binding, \
+            "select tool_name, folded_name, description, schema, binding, \
              to_char(synced_at at time zone 'UTC', {RFC3339_SQL}) as synced_at \
              from mcp_tool_snapshots where server_id = $1 order by folded_name"
         );
@@ -201,6 +200,7 @@ impl McpSnapshotStore for PgMcpSnapshotStore {
                 let binding = ToolBinding::parse(&row.binding)?;
                 Some(SnapshotTool {
                     name: row.tool_name,
+                    folded_name: row.folded_name,
                     description: row.description,
                     schema: row.schema,
                     binding,
@@ -223,9 +223,8 @@ impl McpSnapshotStore for PgMcpSnapshotStore {
         settings: BindingSettings,
     ) -> Result<BindingSettings, McpStoreError> {
         let server_id = self.require_server_id(key).await?;
-        let overrides = serde_json::to_value(&settings.overrides).map_err(|err| {
-            McpStoreError::Unavailable(format!("序列化 MCP 绑定设置失败: {err}"))
-        })?;
+        let overrides = serde_json::to_value(&settings.overrides)
+            .map_err(|err| McpStoreError::Unavailable(format!("序列化 MCP 绑定设置失败: {err}")))?;
         let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
         sqlx::query(
             "update mcp_servers \
