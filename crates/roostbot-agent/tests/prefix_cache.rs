@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use roostbot_agent::compression::{
-    CompactionStrategy, CompressionReport, ContextCompression, NoCompression,
+    CompactionHeader, CompactionStrategy, CompressionReport, ContextCompression, NoCompression,
 };
 use roostbot_agent::engine::{Engine, EngineOutcome};
 use roostbot_agent::event::{AgentEvent, AgentScope};
@@ -359,7 +359,11 @@ impl ContextCompression for CountingCompression {
         self.overflow
     }
 
-    async fn compress(&self, messages: &mut Vec<Message>) -> Option<CompressionReport> {
+    async fn compress(
+        &self,
+        messages: &mut Vec<Message>,
+        _header: &CompactionHeader,
+    ) -> Option<CompressionReport> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if messages.len() < 2 {
             return None;

@@ -556,6 +556,9 @@ pub async fn get_room_log(
     let entries: Vec<Value> = stored
         .items
         .iter()
+        // T8b：会话级 system / 技能清单是**模型上下文事实**，不是房间日志内容：
+        // 既不回显给用户，也不占用 `limit` 名额。
+        .filter(|item| !matches!(item.kind, ItemKind::SystemMessage { .. }))
         .filter(|item| item.seq.unwrap_or(0) > since)
         .take(limit)
         .map(|item| log_entry(room.id, item, rounds.get(&item.turn_id)))
@@ -573,7 +576,9 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
             round.map_or_else(String::new, |round| round.user_id.clone()),
             "message",
         ),
-        ItemKind::Error { .. } => ("system", "system".to_owned(), "system"),
+        ItemKind::Error { .. } | ItemKind::SystemMessage { .. } => {
+            ("system", "system".to_owned(), "system")
+        }
         _ => (
             "bot",
             round
@@ -596,6 +601,8 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
             .collect::<Vec<_>>()
             .join("; "),
         ItemKind::Error { message } => message.clone(),
+        // 会话级 system 在列表里已被过滤；万一被单独投影，也只留一行占位。
+        ItemKind::SystemMessage { .. } => "（会话系统提示）".to_owned(),
         // 子代理的完成通知：房间消息只回显一行结论。
         ItemKind::SubAgentResult {
             status, summary, ..
@@ -712,6 +719,16 @@ pub async fn post_message(
         return Err(BotError::Api(err.into()));
     }
 
+    // T8b：会话级 system / 技能清单先于本轮 user item 落库（房间也走同一条
+    // 头部不变量：每个房间线程只有一条会话级 system，之后变化才追加）。
+    crate::conversation::sync_session_system(
+        &state,
+        thread_id,
+        turn_id,
+        run_id,
+        responder.as_ref(),
+    )
+    .await;
     let (history, turn_index) = match load_history(&state, thread_id).await {
         Ok(prepared) => prepared,
         Err(err) => {

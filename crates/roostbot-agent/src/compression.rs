@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::message::Message;
+use crate::tool::ToolSpec;
 
 /// 这次压缩用了哪种策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +60,15 @@ pub struct CompressionReport {
 #[async_trait]
 pub trait ContextCompression: Send + Sync + std::fmt::Debug {
     /// 需要压缩时原地替换 `messages` 并返回账本；不需要或压不动时返回 `None`。
-    async fn compress(&self, messages: &mut Vec<Message>) -> Option<CompressionReport>;
+    ///
+    /// `header` 是**本步模型请求的头部**（system 字段 + tools），由引擎在调用前
+    /// 抓取。摘要调用必须原样复用它，才能命中服务端前缀缓存（T8b：只付最后一条
+    /// 指令 + 摘要输出，而不是整段冷启动）。
+    async fn compress(
+        &self,
+        messages: &mut Vec<Message>,
+        header: &CompactionHeader,
+    ) -> Option<CompressionReport>;
 
     /// 回合**中途**是否已经到"不压就会超窗"的紧急程度。
     ///
@@ -74,13 +83,31 @@ pub trait ContextCompression: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// 模型请求里"前缀缓存可以复用"的头部：与当前请求逐字节相同的 system + tools。
+///
+/// DSH 的摘要调用正是靠复用它命中热前缀（`dsh-compaction-basic/README.md`：
+/// "the replayed system prompt, tools … match the conversation's last routed
+/// request byte-for-byte"）。我们把它显式化成一个值，避免实现方各自猜。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompactionHeader {
+    /// 请求的 `system` 字段（本仓库目前恒为 `None`，system 是消息列表第 0 条；
+    /// 字段保留是为了对齐 provider 的 header 形状）。
+    pub system: Option<String>,
+    /// 本步广告给模型的工具表，顺序/字节与请求完全一致。
+    pub tools: Vec<ToolSpec>,
+}
+
 /// 不压缩。引擎的默认值——没有接线时行为与接入前完全一样。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoCompression;
 
 #[async_trait]
 impl ContextCompression for NoCompression {
-    async fn compress(&self, _messages: &mut Vec<Message>) -> Option<CompressionReport> {
+    async fn compress(
+        &self,
+        _messages: &mut Vec<Message>,
+        _header: &CompactionHeader,
+    ) -> Option<CompressionReport> {
         None
     }
 }

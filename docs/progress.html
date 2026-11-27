@@ -57,7 +57,7 @@
   <div class="card"><b>12</b><span>已取代（设计如此）</span></div>
   <div class="card"><b>15</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>3</b><span>待确认（券商/交易域）</span></div>
-  <div class="card"><b>23</b><span>新增接口（总表外）</span></div>
+  <div class="card"><b>25</b><span>新增接口（总表外）</span></div>
 </div>
 
 <table>
@@ -2622,9 +2622,13 @@
     </details>
 
 <details>
-  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(23)</span></summary>
+  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(25)</span></summary>
   <ul class="rows">
     <li class="row done"><span class="ic">✅</span>
+          <code>DELETE</code>
+          <span class="path">/threads/{}/inbox/{}</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/workspaces/{}/mcp/servers/{}</span>
           <span class="b done">已实现</span></li>
@@ -2663,6 +2667,10 @@
 <li class="row done"><span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/threads/{}/events</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/threads/{}/inbox</span>
           <span class="b done">已实现</span></li>
 <li class="row done"><span class="ic">✅</span>
           <code>GET</code>

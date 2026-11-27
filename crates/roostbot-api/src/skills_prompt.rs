@@ -1,22 +1,32 @@
-//! 回合开始时的"可用技能清单"（T7a 第 5 条）。
+//! 技能清单的渲染，以及"清单变了怎么进历史"（T7a 第 5 条 / T8b）。
 //!
 //! 为什么是**清单**而不是正文：技能是"读完才加载"的东西（`docs/design/skills-alignment.md`），
-//! 每回合把所有 SKILL.md 塞进上下文会烧掉整个窗口；注入的只是"有哪些、怎么用"，
+//! 每回合把所有 SKILL.md 塞进上下文会烧掉整个窗口；清单只含"有哪些、怎么用"，
 //! 正文由模型在需要时用 `read_file` 读 `.agents/skills/<name>/SKILL.md`。
 //!
-//! 两条硬要求：
-//! 1. **每回合一次**：`before_turn` 插一条系统消息；引擎一个回合只调一次，后续步骤不会重复追加。
-//! 2. **内容稳定**：清单只含 `name + description`（外加固定的用法说明），排序固定，
-//!    **不带时间戳、不带文件大小、不带 hash**——任何每次都会变的字节都会破坏前缀缓存
-//!    （缓存按 token 前缀命中，一个时间戳就能让整段系统提示失效）。
+//! 三条硬要求：
+//! 1. **纯函数渲染**：清单只含 `name + description`（外加固定的用法说明），排序固定，
+//!    **不带时间戳、不带文件大小、不带 hash**——任何每次都会变的字节都会破坏前缀缓存。
+//! 2. **会话级 + 追加**（T8b）：第一条清单写进线程（`ItemKind::SystemMessage`）作为
+//!    会话级头部；之后只有内容变化才**追加**一条 in-history system/message。
+//!    头部（system + tools + 历史）因此逐字节不变，缓存前缀不会整段失效。
+//! 3. **用 hash 比较**：上次注入内容的 hash 存线程设置（`ThreadSettings.skills_hash`），
+//!    没变就不写库、不追加——"每回合重建清单"不等于"每回合改写头部"。
+//!
+//! 这里不再提供中间件：`insert(0, system)` 会随内容变化改写请求第 0 条，
+//! 正是 T8b 要拆掉的偏差。
 
-use std::sync::Arc;
+use std::fmt::Write as _;
 
-use async_trait::async_trait;
-use roostbot_agent::Flow;
-use roostbot_agent::message::Message;
-use roostbot_agent::middleware::{Middleware, TurnCtx};
 use roostbot_store::SkillRecord;
+use sha2::{Digest, Sha256};
+
+/// 技能清单"从有到无"时追加的清除消息。
+///
+/// 会话级头部一旦写下就不再改写，所以清空也必须走**追加**：一条明确说
+/// "现在没有可用技能"的 system/message 把旧清单覆盖掉（与 DSH 的空提示
+/// 语义一致：后来者生效，但历史仍然可回放）。
+pub const SKILLS_CLEARED: &str = "可用技能（Skills）：当前没有可用技能。\n";
 
 /// 清单里的一项：只有列表需要的信息，没有正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,89 +90,58 @@ pub fn render_skills_prompt(entries: &[SkillPromptEntry]) -> Option<String> {
     Some(text)
 }
 
-/// 把清单插到系统提示最前面的中间件。
+/// 清单内容的稳定 hash（`sha256:<hex>`）：只用于"变了没有"的比较。
 ///
-/// 只做一件事：`before_turn` 时，若消息列表里还没有 system 消息就插一条。
-/// 已有系统提示（将来的平台提示）时**不插入也不改写**——清单进上下文的位置只能有一处，
-/// 两处拼接会让前缀缓存随插入顺序抖动。
-#[derive(Debug, Clone)]
-pub struct SkillPrompt {
-    text: Option<String>,
-}
-
-impl SkillPrompt {
-    #[must_use]
-    pub fn new(entries: &[SkillPromptEntry]) -> Self {
-        Self {
-            text: render_skills_prompt(entries),
-        }
-    }
-
-    /// 直接构造（已经渲染好的文本）。
-    #[must_use]
-    pub fn from_text(text: impl Into<String>) -> Self {
-        let text = text.into();
-        Self {
-            text: (!text.is_empty()).then_some(text),
-        }
-    }
-
-    #[must_use]
-    pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
-    }
-}
-
-#[async_trait]
-impl Middleware for SkillPrompt {
-    fn name(&self) -> &'static str {
-        "skill_prompt"
-    }
-
-    async fn before_turn(&self, ctx: &mut TurnCtx<'_>) -> Flow {
-        let Some(text) = &self.text else {
-            return Flow::Continue;
-        };
-        let has_system = ctx
-            .messages
-            .first()
-            .is_some_and(|message| message.role == roostbot_agent::message::Role::System);
-        if !has_system {
-            ctx.messages.insert(0, Message::system(text.clone()));
-        }
-        Flow::Continue
-    }
-}
-
-/// 供回合装配处使用：内存里包一层 `Arc`（中间件链只收 `Arc<dyn Middleware>`）。
+/// 存进线程设置而不是只比对历史里的文本，是因为历史可能被压缩 shadow，
+/// 而设置是独立的簿记；比较本身仍然是字节级的。
 #[must_use]
-pub fn middleware(entries: &[SkillPromptEntry]) -> Arc<dyn Middleware> {
-    Arc::new(SkillPrompt::new(entries))
+pub fn content_hash(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(7 + digest.len() * 2);
+    out.push_str("sha256:");
+    for byte in digest {
+        // 十六进制固定宽度，直接写进 out，避免一次临时分配。
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 本轮要不要往历史里追加一条 system/message；返回要追加的正文。
+///
+/// - `previous_hash`：线程设置里记录的上次注入内容的 hash（首选依据）；
+/// - `last_injected`：历史里最后一条 system/message 的正文——hash 丢失
+///   （老线程 / 设置被清）时的兜底，避免重复追加同一份清单；
+/// - `rendered`：本轮渲染结果（`None` = 没有可用技能）。
+///
+/// 语义：
+/// - 从未注入过且现在也没有 → `None`（不写空消息）；
+/// - 内容没变 → `None`（没变不追加，这是头部不变量）；
+/// - 内容变了 → 新清单；
+/// - 从"有"变"无" → [`SKILLS_CLEARED`]（清空也走追加）。
+#[must_use]
+pub fn skills_append(
+    previous_hash: Option<&str>,
+    last_injected: Option<&str>,
+    rendered: Option<&str>,
+) -> Option<String> {
+    let cleared_hash = content_hash(SKILLS_CLEARED);
+    if let Some(text) = rendered {
+        let digest = content_hash(text);
+        let unchanged = previous_hash == Some(digest.as_str()) || last_injected == Some(text);
+        (!unchanged).then(|| text.to_owned())
+    } else {
+        let injected = previous_hash.is_some() || last_injected.is_some();
+        let already_cleared =
+            previous_hash == Some(cleared_hash.as_str()) || last_injected == Some(SKILLS_CLEARED);
+        (injected && !already_cleared).then(|| SKILLS_CLEARED.to_owned())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use roostbot_agent::event::AgentScope;
-    use roostbot_agent::sink::AgentSink;
-
     use super::*;
-
-    #[derive(Debug)]
-    struct NullSink;
-
-    impl AgentSink for NullSink {
-        fn emit(&self, _record: roostbot_agent::event::AgentEventRecord) {}
-    }
-
-    fn ctx(messages: Vec<Message>) -> TurnCtx<'static> {
-        // sink 由调用方借用；这里用一个 `static` 引用避免生命周期噪音。
-        static SINK: NullSink = NullSink;
-        TurnCtx::new(
-            AgentScope::root(roostbot_core::ThreadId::now(), roostbot_core::RunId::now()),
-            messages,
-            &SINK,
-        )
-    }
 
     #[test]
     fn rendering_is_stable_and_excludes_bodies() {
@@ -184,9 +163,7 @@ mod tests {
         assert!(first.contains("- review: 代码审查"), "{first}");
         assert!(first.contains("- deploy: 发布流程"), "{first}");
         // 固定用法说明不随内容变化。
-        assert!(
-            first.contains("read `.agents/skills/<name>/SKILL.md`") || first.contains("SKILL.md")
-        );
+        assert!(first.contains("SKILL.md"), "{first}");
         assert!(render_skills_prompt(&[]).is_none());
     }
 
@@ -197,26 +174,74 @@ mod tests {
         assert_eq!(digits, 0, "清单里不该出现数字（时间戳 / 大小）: {text}");
     }
 
-    #[tokio::test]
-    async fn middleware_inserts_one_system_message_per_turn() {
-        let prompt = SkillPrompt::new(&[SkillPromptEntry::new("review", "代码审查")]);
-        let mut turn = ctx(vec![Message::user("帮我看看代码")]);
-        prompt.before_turn(&mut turn).await;
-        assert_eq!(turn.messages.len(), 2);
-        assert_eq!(turn.messages[0].role, roostbot_agent::message::Role::System);
-        let text = turn.messages[0].content.clone();
-
-        // 同一个 ctx 再跑一次不会叠加（已经有 system 消息）。
-        prompt.before_turn(&mut turn).await;
-        assert_eq!(turn.messages.len(), 2);
-        assert_eq!(turn.messages[0].content, text);
+    #[test]
+    fn content_hash_is_stable_and_distinguishes_bytes() {
+        let a = content_hash("清单 A");
+        assert_eq!(a, content_hash("清单 A"), "同输入同 hash（跨进程稳定）");
+        assert!(a.starts_with("sha256:"));
+        assert_eq!(a.len(), "sha256:".len() + 64);
+        assert_ne!(a, content_hash("清单 B"));
+        assert_ne!(a, content_hash("清单 A "), "多一个空格也是不同内容");
     }
 
-    #[tokio::test]
-    async fn empty_list_injects_nothing() {
-        let prompt = SkillPrompt::new(&[]);
-        let mut turn = ctx(vec![Message::user("hi")]);
-        prompt.before_turn(&mut turn).await;
-        assert_eq!(turn.messages.len(), 1);
+    #[test]
+    fn first_rendering_is_appended_as_the_session_head() {
+        let rendered = render_skills_prompt(&[SkillPromptEntry::new("review", "代码审查")]);
+        assert_eq!(
+            skills_append(None, None, rendered.as_deref()).as_deref(),
+            rendered.as_deref(),
+            "第一次必须写入（它会成为会话级头部）"
+        );
+    }
+
+    #[test]
+    fn unchanged_list_is_never_appended_again() {
+        let rendered =
+            render_skills_prompt(&[SkillPromptEntry::new("review", "代码审查")]).unwrap();
+        let digest = content_hash(&rendered);
+        assert_eq!(
+            skills_append(Some(&digest), Some(&rendered), Some(&rendered)),
+            None,
+            "内容没变就不追加（hash 命中）"
+        );
+        // hash 丢了（老线程 / 设置被清）时，文本兜底同样不追加。
+        assert_eq!(skills_append(None, Some(&rendered), Some(&rendered)), None);
+    }
+
+    #[test]
+    fn changed_list_appends_exactly_one_new_message() {
+        let previous =
+            render_skills_prompt(&[SkillPromptEntry::new("review", "代码审查")]).unwrap();
+        let next = render_skills_prompt(&[
+            SkillPromptEntry::new("review", "代码审查"),
+            SkillPromptEntry::new("deploy", "发布"),
+        ])
+        .unwrap();
+        let appended = skills_append(Some(&content_hash(&previous)), Some(&previous), Some(&next));
+        assert_eq!(appended.as_deref(), Some(next.as_str()));
+        // 同一内容再算一次 → 不追加（"恰好一条"，不是每回合一条）。
+        assert_eq!(
+            skills_append(Some(&content_hash(&next)), Some(&next), Some(&next)),
+            None
+        );
+    }
+
+    #[test]
+    fn list_disappearing_appends_a_cleared_marker_once() {
+        let previous =
+            render_skills_prompt(&[SkillPromptEntry::new("review", "代码审查")]).unwrap();
+        let first = skills_append(Some(&content_hash(&previous)), Some(&previous), None);
+        assert_eq!(first.as_deref(), Some(SKILLS_CLEARED));
+        // 清空消息本身是"最后一次注入"，再算一次不能追加第二遍。
+        assert_eq!(
+            skills_append(
+                Some(&content_hash(SKILLS_CLEARED)),
+                Some(SKILLS_CLEARED),
+                None
+            ),
+            None
+        );
+        // 从未注入过、现在也没有 → 什么都不写。
+        assert_eq!(skills_append(None, None, None), None);
     }
 }

@@ -21,7 +21,7 @@ use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_compaction::{CompressionHook, ModelCompactor, TokenBudget};
 use roostbot_core::{RunId, ThreadId, TurnId, Usage, WorkspaceId};
-use roostbot_protocol::item::Item;
+use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_protocol::{Notification, Turn, TurnStatus};
 use roostbot_store::{
     Bot, HistoryProjection, NewThreadEvent, ProjectionPolicy, ThreadEvent, ThreadEventKind,
@@ -120,6 +120,81 @@ pub(crate) async fn record_thread_event(
     };
     if let Err(err) = store.record_thread_event(event).await {
         tracing::warn!(%thread_id, error = %err, "线程事件写入失败（变更流尽力而为）");
+    }
+}
+
+/// 会话级 system / 技能清单的落库（T8b 头部不变量）。
+///
+/// 写点固定在 `persist_turn_start` **之前**：item 的写入顺序就是历史顺序。
+/// - 会话级 system 必须排在第一条 user 之前；
+/// - 技能清单更新必须排在本轮 user 之前，否则下一轮投影会把更新挪到 user
+///   之后，"第二回合以上一回合为前缀"就断了。
+///
+/// 行为：
+/// - 线程里还没有 `system_message` → 写第一条（会话级头部，之后**永不改写**）；
+/// - 已有，且本轮清单与 `ThreadSettings.skills_hash` 不同 → **追加**一条；
+/// - 没变 → 不写（头部逐字节不变的核心）。
+///
+/// 尽力而为：读线程 / 工作区、物化、写库任何一步失败都只记日志，不拦回合。
+pub(crate) async fn sync_session_system(
+    state: &AppState,
+    thread_id: ThreadId,
+    turn_id: TurnId,
+    run_id: RunId,
+    bot: Option<&Bot>,
+) {
+    let stored = match state.stores.thread.load(thread_id).await {
+        Ok(stored) => stored,
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读线程失败，跳过会话 system");
+            return;
+        }
+    };
+    let Some(thread) = stored.thread.as_ref() else {
+        return;
+    };
+    let bot_owner = bot.map(|bot| bot.user_id.clone());
+    let whitelist = bot.map(|bot| bot.skills.clone()).unwrap_or_default();
+    // `None` = 没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
+    let Some(entries) = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await
+    else {
+        return;
+    };
+    let rendered = crate::skills_prompt::render_skills_prompt(&entries);
+    let last_injected = stored.items.iter().rev().find_map(|item| match &item.kind {
+        ItemKind::SystemMessage { text } => Some(text.as_str()),
+        _ => None,
+    });
+    let previous_hash = thread.settings.skills_hash.as_deref();
+    let Some(text) =
+        crate::skills_prompt::skills_append(previous_hash, last_injected, rendered.as_deref())
+    else {
+        return;
+    };
+    let item = Item {
+        seq: None,
+        id: ItemId::now(),
+        turn_id,
+        status: ItemStatus::Completed,
+        kind: ItemKind::SystemMessage { text: text.clone() },
+    };
+    if let Err(err) = state
+        .stores
+        .thread
+        .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
+        .await
+    {
+        tracing::warn!(%thread_id, error = %err, "会话 system 落库失败，本回合不注入");
+        return;
+    }
+    if let Err(err) = state
+        .stores
+        .thread
+        .set_skills_hash(thread_id, &crate::skills_prompt::content_hash(&text))
+        .await
+    {
+        // 失败不致命：下一回合靠"最后一条 system 文本"的兜底比较，不会重复追加。
+        tracing::warn!(%thread_id, error = %err, "技能清单 hash 写入失败（用文本兜底）");
     }
 }
 
@@ -329,14 +404,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
 
         let mut middlewares = MiddlewareChain::new();
         middlewares.push(Arc::new(gate));
-        // T7a：回合开始把技能物化到 `.agents/skills/`，并把清单注入系统提示。
-        // 清单每回合重建一次、内容只依赖 DB（不含时间戳），前缀缓存才不会被破坏。
-        // 物化失败不拦回合：旧目录仍然可用，最坏是这回合少一个刚装的技能。
-        if let Some(entries) =
-            turn_skill_prompt(&state, thread_id, bot_owner.as_deref(), &bot_skills).await
-        {
-            middlewares.push(crate::skills_prompt::middleware(&entries));
-        }
+        // T8b：技能清单不再由中间件每回合 `insert(0, …)`。会话级 system 是线程里
+        // 的一条 item（`ItemKind::SystemMessage`），由 `sync_session_system` 在
+        // **user item 之前**写一次；这里只负责读投影出来的历史（见 `load_history`）。
+        // 物化 / 清单写入都在同步路径上尽力而为，失败不拦回合。
         // 文件面（批次 8 的挂载点模型，批次 6d 接上身份裁剪）：
         // `.agents/user` / `.agents/workspace` / `.agents/skills` 都在这一棵树上，
         // 挂载集合由**这一轮的 bot** 决定（记忆范围 + 技能白名单）。
@@ -550,18 +621,19 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     });
 }
 
-/// 回合开始时的技能准备：物化到磁盘 + 收集注入系统提示的清单（T7a）。
+/// 回合开始时的技能准备：物化到磁盘 + 收集清单（T7a / T8b）。
 ///
-/// 两件事都**尽力而为**：读不到线程 / 工作区、物化失败都只少一份清单，不拦回合。
-/// 返回 `None` = 没有可用技能（不注入空的系统提示，否则每回合白白多一段 token）。
+/// 两件事都**尽力而为**：读不到工作区、物化失败都只少一份清单，不拦回合。
+///
+/// 返回 `None` = **没算出来**（读不到工作区等失败）：调用方不能把失败当成
+/// "没有技能"去追加清除消息；返回 `Some(vec![])` 才是"确实没有可用技能"。
 async fn turn_skill_prompt(
     state: &AppState,
-    thread_id: ThreadId,
+    thread: &roostbot_protocol::Thread,
     bot_owner: Option<&str>,
     whitelist: &[String],
 ) -> Option<Vec<crate::skills_prompt::SkillPromptEntry>> {
-    let stored = state.stores.thread.load(thread_id).await.ok()?;
-    let thread = stored.thread?;
+    let thread_id = thread.id;
     let workspace = match state.stores.workspace.get(thread.workspace_id).await {
         Ok(Some(workspace)) => workspace,
         Ok(None) => return None,
@@ -621,7 +693,7 @@ async fn turn_skill_prompt(
                 )
             }),
     );
-    (!entries.is_empty()).then_some(entries)
+    Some(entries)
 }
 
 /// 回合内的 `.agents/*` 文件系统：按**这一轮的身份**裁剪挂载点（批次 6d）。
@@ -684,9 +756,9 @@ mod tests {
     use async_trait::async_trait;
     use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
     use roostbot_core::{Env, Settings};
-    use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
-    use roostbot_protocol::{Turn, TurnStatus};
-    use roostbot_store::MemoryThreadStore;
+    use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
+    use roostbot_protocol::{Thread, Turn, TurnStatus};
+    use roostbot_store::{MemoryThreadStore, NewSkill};
 
     use super::*;
 
@@ -895,6 +967,216 @@ mod tests {
             serde_json::to_value(&requests[1].tools).unwrap()
         );
         assert_eq!(requests[0].system, requests[1].system);
+    }
+
+    /// 线程里所有 `system_message` 的正文（按写入顺序）。
+    async fn system_items(store: &MemoryThreadStore, thread_id: ThreadId) -> Vec<String> {
+        store
+            .load(thread_id)
+            .await
+            .expect("读线程")
+            .items
+            .into_iter()
+            .filter_map(|item| match item.kind {
+                ItemKind::SystemMessage { text } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// T8b：会话级 system 只写一次；清单没变不追加；变化恰好追加一条。
+    ///
+    /// 这是"头部不变量"在**真实落库/投影链路**上的验收：写入顺序 = 历史顺序，
+    /// 所以第一次的 system 在任何 user 之前，追加的 system 在本轮 user 之前。
+    #[tokio::test]
+    async fn session_system_written_once_then_appended_only_on_change() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+        state
+            .stores
+            .skills
+            .create(NewSkill::new("user-a", None, "review", "正文"))
+            .await
+            .expect("建技能");
+
+        // 第一回合：写会话级头部（一次）。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let first = system_items(&store, thread_id).await;
+        assert_eq!(first.len(), 1, "会话级 system 只写一次");
+        assert!(first[0].contains("- review"), "清单进了系统提示");
+        let stored = store.load(thread_id).await.expect("读线程");
+        assert!(
+            stored
+                .thread
+                .expect("线程存在")
+                .settings
+                .skills_hash
+                .is_some(),
+            "hash 必须回填线程设置"
+        );
+
+        // 第二回合：清单没变 → 不追加、不写库。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        assert_eq!(system_items(&store, thread_id).await, first);
+
+        // 清单变化 → 恰好追加一条；历史里的第一条仍然是会话级头部。
+        state
+            .stores
+            .skills
+            .create(NewSkill::new("user-a", None, "deploy", "发布"))
+            .await
+            .expect("加技能");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let changed = system_items(&store, thread_id).await;
+        assert_eq!(changed.len(), 2, "变化只追加一条");
+        assert_eq!(changed[0], first[0], "会话级头部不能被改写");
+        assert!(changed[1].contains("- deploy"), "追加的是新清单");
+
+        // 第三回合：又没变 → 仍然只有两条。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        assert_eq!(system_items(&store, thread_id).await, changed);
+
+        // 投影：头部在最前、旧清单位于历史中的追加位置。
+        let projected = HistoryProjection::project(
+            &store.load(thread_id).await.expect("读线程").items,
+            &ProjectionPolicy::default(),
+        );
+        assert_eq!(projected[0].role, roostbot_agent::Role::System);
+        assert_eq!(projected[0].content, changed[0]);
+        assert_eq!(
+            projected
+                .iter()
+                .filter(|message| message.role == roostbot_agent::Role::System)
+                .count(),
+            2
+        );
+    }
+
+    /// T8b：同一线程第 2..N 回合的请求前缀（system + tools + 历史）逐字节不变。
+    ///
+    /// 三条会话、每轮一次模型调用；断言：
+    /// 1. 每轮请求的第 0 条都是同一个会话级 system；
+    /// 2. 上一轮的请求消息是下一轮请求消息的前缀（只追加）；
+    /// 3. tools 跨回合逐字节相同。
+    #[tokio::test]
+    async fn later_turns_reuse_the_session_head_byte_for_byte() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+        state
+            .stores
+            .skills
+            .create(NewSkill::new("user-a", None, "review", "正文"))
+            .await
+            .expect("建技能");
+
+        let model = Arc::new(RecordingModel::new(vec![
+            ModelResponse {
+                text: Some("第一轮回复".to_owned()),
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("第二轮回复".to_owned()),
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("第三轮回复".to_owned()),
+                ..ModelResponse::default()
+            },
+        ]));
+        for (index, prompt) in ["第一个问题", "第二个问题", "第三个问题"]
+            .into_iter()
+            .enumerate()
+        {
+            // 与 `start_turn` 同序：先写会话级 system / 清单，再投影历史。
+            sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+            let (history, turn_index) = load_history(&state, thread_id).await.expect("读历史");
+            let expected_turn = u32::try_from(index).unwrap() + 1;
+            assert_eq!(turn_index, expected_turn, "turn 序号");
+            start(
+                &state,
+                thread_id,
+                prompt,
+                turn_index,
+                history,
+                model.clone(),
+            )
+            .await;
+            wait_finished(&store, thread_id).await;
+        }
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3, "三轮各一次模型调用");
+        // 1) 会话级 system 在第 0 条且三轮完全相同。
+        for request in &requests {
+            assert_eq!(request.messages[0].role, roostbot_agent::Role::System);
+            assert_eq!(request.messages[0].content, requests[0].messages[0].content);
+        }
+        // 2) 只追加：上一轮请求是下一轮请求的前缀（wire 形状）。
+        for window in requests.windows(2) {
+            let previous = wire_shape(&window[0]);
+            let current = wire_shape(&window[1]);
+            assert!(
+                current.len() > previous.len() && current[..previous.len()] == previous[..],
+                "第 N+1 回合必须以第 N 回合的请求为前缀"
+            );
+        }
+        // 3) tools 跨回合逐字节相同（空工具面同样要相等）。
+        for request in &requests[1..] {
+            assert_eq!(
+                serde_json::to_value(&request.tools).unwrap(),
+                serde_json::to_value(&requests[0].tools).unwrap()
+            );
+        }
     }
 
     /// tracing 捕获器：把格式化后的日志写进共享缓冲。
