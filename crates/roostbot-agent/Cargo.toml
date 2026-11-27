@@ -23,3 +23,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 sha2 = { workspace = true }
+
+[dev-dependencies]
+# 配对自洽的端到端测试：引擎事件 → 线上 item（wire）→ 下一回合投影（store）。
+# 只在测试目标里引入，不进入 agent 的运行时依赖图。
+roostbot-protocol = { workspace = true }
+roostbot-store = { workspace = true }
+roostbot-wire = { workspace = true }

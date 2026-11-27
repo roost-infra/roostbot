@@ -61,6 +61,30 @@ InboxSpliced · TurnCompleted
 
 选 A：合成逻辑与 `projectFrame` 是同一张映射表，后端保持干净。
 
+#### 历史自洽不变量（恢复 = 重放历史的前提）
+
+**每个 `assistant.tool_calls[*]` 都必须在同一个 assistant 消息之后紧跟一条
+对应 `tool_call_id` 的 `role=tool` 消息。** 取消也要有结果，只是结果是
+`ok=false` + `"已取消（user|timeout|shutdown）"`。
+
+两条落地：
+
+- **引擎**（根因）：取消 / 超时 / 中断收尾时，给"已发 `ToolCallStarted`、还没有
+  结果"的调用补一条 `ToolCallFinished(ok=false, preview="已取消（原因）")`，
+  且必须在回合终态事件（`RunFinished`）**之前**发，保证 items 顺序是
+  `tool_call → tool_result → turn_completed`（`Engine::synthesize_cancelled_result`）；
+- **投影**（兜底）：`HistoryProjection::project` 按 `call_id` 配对，跳过没有结果的
+  `ToolCall`。这只会发生在**旧数据**上（上线前写坏的悬挂调用）；新数据由引擎补齐。
+  变空的 assistant 消息整条不产出。
+
+为什么这是"恢复"的前提：模型上下文每回合都由 items **重放**得到
+（`HistoryProjection::project`），而不是内存里残留的 `Vec<Message>`。历史一旦
+不满足上面的不变量，OpenAI 兼容接口会回 400
+`An assistant message with 'tool_calls' must be followed by tool messages…`——
+用户点过一次"停止"，下一句话就发不出去。dsalpha 的写法是
+"A safe edge has no unanswered assistant tool call crossing it"（`compaction/README.md`），
+我们是同一个约束：**历史里的工具对不许悬挂，也不许被窗口切散**。
+
 ### 3. 同一帧产出多个事件
 
 `ItemCompleted(ToolCall)` 既结束工具行、又要落参数与状态；
