@@ -240,6 +240,42 @@ impl BotStore for MemoryBotStore {
         Ok(bot)
     }
 
+    async fn set_primary_thread(
+        &self,
+        bot_id: Uuid,
+        thread_id: ThreadId,
+    ) -> Result<bool, BotStoreError> {
+        let mut inner = self.lock();
+        if inner.deleted.contains(&bot_id) {
+            return Ok(false);
+        }
+        let now = now_rfc3339();
+        let Some(bot) = inner.bots.get_mut(&bot_id) else {
+            return Ok(false);
+        };
+        // 与 PG 的 `where primary_thread_id is null` 一致：只在为空时写。
+        if bot.primary_thread_id.is_some() {
+            return Ok(false);
+        }
+        bot.primary_thread_id = Some(thread_id.as_uuid());
+        bot.updated_at = now;
+        Ok(true)
+    }
+
+    async fn clear_primary_thread(&self, thread_id: ThreadId) -> Result<u64, BotStoreError> {
+        let mut inner = self.lock();
+        let now = now_rfc3339();
+        let mut cleared = 0_u64;
+        for bot in inner.bots.values_mut() {
+            if bot.primary_thread_id == Some(thread_id.as_uuid()) {
+                bot.primary_thread_id = None;
+                bot.updated_at.clone_from(&now);
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    }
+
     async fn delete_bot(&self, bot_id: Uuid, user_id: &str) -> Result<bool, BotStoreError> {
         let mut inner = self.lock();
         let owned = inner

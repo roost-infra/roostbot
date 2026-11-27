@@ -222,4 +222,42 @@ impl BotRepo {
         .rows_affected();
         Ok(rows > 0)
     }
+
+    /// 主会话线程（批次 6d）：**只在为空时写**，返回是否由本次写入。
+    ///
+    /// `primary_thread_id is null` 是 CAS 条件：同一 bot 并发开两条线程时
+    /// 只有一个能拿到主会话，另一个的写入是 no-op（不会来回改主会话）。
+    pub async fn set_primary_thread(
+        pool: &PgPool,
+        bot_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let rows = sqlx::query(
+            "update bots set primary_thread_id = $2, updated_at = now() \
+             where id = $1 and deleted_at is null and primary_thread_id is null",
+        )
+        .bind(bot_id)
+        .bind(thread_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(rows > 0)
+    }
+
+    /// 线程被删时清空"指向它"的主会话，返回清掉的行数。
+    ///
+    /// 线程删除是**软删**（`threads.deleted_at`），数据库外键的
+    /// `on delete set null` 不会触发，所以必须显式 update——否则
+    /// `primary_thread_id` 会一直指向一条已删线程。
+    pub async fn clear_primary_thread(pool: &PgPool, thread_id: Uuid) -> Result<u64, sqlx::Error> {
+        let rows = sqlx::query(
+            "update bots set primary_thread_id = null, updated_at = now() \
+             where primary_thread_id = $1",
+        )
+        .bind(thread_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(rows)
+    }
 }

@@ -1070,6 +1070,7 @@ fn tool_error_code(err: &ToolError) -> &'static str {
         ToolError::Failed(_) => "failed",
         ToolError::Refused(_) => "refused",
         ToolError::NotFound(_) => "not_found",
+        ToolError::MemoryScopeDenied(_) => "memory_scope_denied",
         ToolError::Conflict(_) => "conflict",
         ToolError::QuotaExceeded(_) => "quota_exceeded",
         ToolError::NeedsApproval(_) => "needs_approval",

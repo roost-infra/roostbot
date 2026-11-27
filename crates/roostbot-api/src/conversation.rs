@@ -28,15 +28,17 @@ use roostbot_store::{
     ThreadStore, UserCenterStore,
 };
 use roostbot_tools::{
-    EXECUTE_CODE_TOOL, ExecuteCode, MAX_TIMEOUT_S as CODE_MAX_TIMEOUT_S, RunCommand,
+    EXECUTE_CODE_TOOL, ExecuteCode, FileSystem, MAX_TIMEOUT_S as CODE_MAX_TIMEOUT_S, RunCommand,
     TOOL_NAME as RUN_COMMAND_TOOL, wait_from_env,
 };
 use roostbot_wire::WireMapper;
 use tokio::sync::mpsc;
 
 use crate::approval_broker::{self, DbApprovalBroker};
+use crate::auth::Principal;
 use crate::bot_resolver;
 use crate::error::ApiError;
+use crate::routes::workspaces::workspace_composite_fs;
 use crate::runs::RunHub;
 use crate::state::AppState;
 
@@ -263,8 +265,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         bot.as_ref(),
         approval_timeout,
     );
-    // 3. 记忆范围：进 `TurnCtx`（v1 只承载，`CompositeFs` 还不按它过滤，见字段文档）。
+    // 3. 记忆范围与技能白名单：**两者都在这里真正生效**（批次 6d）——
+    //    `memory_scopes` 决定 `.agents/user` / `.agents/workspace` 哪几层可见，
+    //    `skills` 决定 `.agents/skills` 投影哪些技能（见 `turn_workspace_fs`）。
+    //    同时仍然进 `TurnCtx`（工具可以读它做自己的判断）。
     let memory_scopes = bot_resolver::memory_scopes(bot.as_ref());
+    // 空 = 全部已启用技能（向后兼容），非空 = 白名单。
+    let bot_skills = bot
+        .as_ref()
+        .map(|bot| bot.skills.clone())
+        .unwrap_or_default();
+    // 用户记忆的根属于 **bot 的主人**（身份的记忆），没有身份时才退回工作区主人。
+    let bot_owner = bot.as_ref().map(|bot| bot.user_id.clone());
 
     tokio::spawn(async move {
         // 回合的 turn id 也进 scope：工具要按回合落库（交棒命令的归属）。
@@ -293,8 +305,25 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
 
         let mut middlewares = MiddlewareChain::new();
         middlewares.push(Arc::new(gate));
+        // 文件面（批次 8 的挂载点模型，批次 6d 接上身份裁剪）：
+        // `.agents/user` / `.agents/workspace` / `.agents/skills` 都在这一棵树上，
+        // 挂载集合由**这一轮的 bot** 决定（记忆范围 + 技能白名单）。
+        //
+        // 装配失败（线程/工作区读不到、目录不可用）只丢文件工具，不拦回合：
+        // 没有文件工具比用错身份（挂到别人的记忆根上）安全得多。
+        let mut registry = ToolRegistry::new();
+        if let Some(fs) = turn_workspace_fs(
+            &state,
+            thread_id,
+            bot_owner.as_deref(),
+            &memory_scopes,
+            &bot_skills,
+        )
+        .await
+        {
+            registry = roostbot_tools::with_fs_tools(registry, fs);
+        }
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
-        let registry = ToolRegistry::new();
         // 交棒等待上限。引擎的工具超时**必须**比它长，否则命令会变成没人收口的孤儿。
         let command_wait = wait_from_env();
         let mut engine_tool_timeout = None;
@@ -453,6 +482,58 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         admission.release_turn(run_id);
         hub.retire_later(run_id);
     });
+}
+
+/// 回合内的 `.agents/*` 文件系统：按**这一轮的身份**裁剪挂载点（批次 6d）。
+///
+/// - `scopes` = `bots.memory_scopes`：空 = 不限制（v1 兼容），非空 = 白名单；
+/// - `skills` = `bots.skills`：空 = 全部已启用技能，非空 = 白名单；
+/// - `bot_owner` = 这一轮身份的主人（`bots.user_id`）：用户记忆的根属于**身份**，
+///   没有身份（legacy 回合）时才退回工作区主人。
+///
+/// **每回合现场构造**，不进 `AppState` 缓存：`CompositeFs` 绑定身份，
+/// 跨回合复用会把一个 bot 的挂载集给另一个（见 `roostbot-tools` 的模块文档）。
+///
+/// 任何一步读不到（线程、工作区）都返回 `None`：本回合**不注册文件工具**。
+/// 这比"挂到猜测的身份上"安全——没有工具只是能力缺失，挂错是越权。
+async fn turn_workspace_fs(
+    state: &AppState,
+    thread_id: ThreadId,
+    bot_owner: Option<&str>,
+    scopes: &[String],
+    skills: &[String],
+) -> Option<Arc<dyn FileSystem>> {
+    let stored = match state.stores.thread.load(thread_id).await {
+        Ok(stored) => stored,
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读线程失败，本回合不注册文件工具");
+            return None;
+        }
+    };
+    let Some(thread) = stored.thread else {
+        tracing::warn!(%thread_id, "线程不存在，本回合不注册文件工具");
+        return None;
+    };
+    let workspace = match state.stores.workspace.get(thread.workspace_id).await {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => {
+            tracing::warn!(%thread_id, workspace = %thread.workspace_id, "工作区不存在，本回合不注册文件工具");
+            return None;
+        }
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读工作区失败，本回合不注册文件工具");
+            return None;
+        }
+    };
+    let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
+    let principal = Principal { user_id };
+    match workspace_composite_fs(state, &principal, &workspace, scopes, Some(skills)) {
+        Ok(fs) => Some(fs),
+        Err(err) => {
+            tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

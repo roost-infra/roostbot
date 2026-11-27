@@ -3,8 +3,10 @@
 //!
 //! **全部复用 `roostbot_tools::FileSystem` / `LocalFs`**：路径越界防护（先拒绝、
 //! 再拼接、最后 canonicalize 校验前缀）与写策略只有一套实现，这里只负责：
-//! 1. 组装每请求的文件系统（`workspaces::workspace_composite_fs`：默认后端 =
-//!    工作区目录，`.agents/user` / `.agents/workspace` / `.agents/skills` 是挂载点）；
+//! 1. 组装每请求的文件系统（`workspaces::workspace_composite_fs_full`：默认后端 =
+//!    工作区目录，`.agents/user` / `.agents/workspace` / `.agents/skills` 是挂载点）。
+//!    用户面**全量挂载**：bot 的 `memory_scopes` 是 agent 面的行为边界，不限制
+//!    用户自己管理记忆（见 `workspaces::workspace_composite_fs` 的文档）；
 //! 2. 把 `ToolError` 映射成契约里的状态码与 `code`（[`map_file_error`]）；
 //! 3. HTTP 形状（JSON / 字节流）。
 //!
@@ -40,7 +42,7 @@ use crate::auth::{OptionalPrincipal, Principal};
 use crate::error::ApiError;
 use crate::routes::workspace_ops::record_event;
 use crate::routes::workspaces::{
-    workspace_backend, workspace_by_id, workspace_composite_fs, workspace_for,
+    workspace_backend, workspace_by_id, workspace_composite_fs_full, workspace_for,
 };
 use crate::signing;
 use crate::state::AppState;
@@ -269,6 +271,12 @@ pub(crate) fn map_file_error(err: ToolError) -> ApiError {
         ToolError::Refused(_) => ApiError::WriteDenied,
         ToolError::Conflict(_) => ApiError::DirectoryNotEmpty,
         ToolError::NotFound(_) => ApiError::NotFound("文件或目录不存在".to_owned()),
+        // 身份未授权的记忆层：403 但要与"工作区只读"区分开（`memory_scope_denied`），
+        // 前端据此提示"这个 bot 没有被授权这一层"，而不是"这里不能写"。
+        ToolError::MemoryScopeDenied(scope) => ApiError::forbidden_with(json!({
+            "code": "memory_scope_denied",
+            "scope": scope,
+        })),
         ToolError::Failed(message) => ApiError::BadRequest(message),
         // 记忆容量超限：413 + `memory_full`（不静默截断，也不当成参数错误）。
         ToolError::QuotaExceeded(message) => ApiError::payload_too_large_with(json!({
@@ -368,7 +376,7 @@ pub async fn list_files(
     Query(query): Query<ListFilesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let fs = workspace_composite_fs_full(&state, &principal, &workspace)?;
 
     let path = normalize_rel(query.path.as_deref());
     let depth = query.depth.unwrap_or(1).clamp(1, MAX_DEPTH);
@@ -411,7 +419,7 @@ pub async fn read_file(
         &query.path,
     )
     .await?;
-    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let fs = workspace_composite_fs_full(&state, &principal, &workspace)?;
     let path = normalize_relative(&query.path)?;
 
     let result = fs
@@ -481,7 +489,7 @@ pub async fn write_file(
     Json(body): Json<WriteBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let fs = workspace_composite_fs_full(&state, &principal, &workspace)?;
     let path = normalize_relative(&body.path)?;
 
     fs.write_file(&path, &body.content, body.create_dirs)
@@ -514,7 +522,7 @@ pub async fn delete_entry(
     reject_root_delete(&query.path)?;
     let path = normalize_relative(&query.path)?;
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let fs = workspace_composite_fs_full(&state, &principal, &workspace)?;
 
     let outcome = fs.remove(&path).await.map_err(map_file_error)?;
     let kind = match outcome {
@@ -542,7 +550,7 @@ pub async fn upload_file(
     Json(body): Json<UploadBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let fs = workspace_composite_fs(&state, &principal, &workspace)?;
+    let fs = workspace_composite_fs_full(&state, &principal, &workspace)?;
     let path = normalize_relative(&body.path)?;
 
     let bytes = base64::engine::general_purpose::STANDARD

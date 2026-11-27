@@ -138,6 +138,14 @@ pub enum CatalogError {
     Locked { tier: u32, plan: u32 },
     #[error("provider 未配置: {0}")]
     ProviderMissing(String),
+    /// bot 身份指定的 provider 与目录里该模型的 provider 不一致（批次 6d）。
+    ///
+    /// 单列一个变体而不是复用 [`Self::ProviderMissing`]：前者是"部署没配这个
+    /// provider"，这里是"**这个 bot 要求跑在别的 provider 上**，而目录里那个模型
+    /// 不在那里"。两者对客户端的意义不同（换模型 vs 找运维配 provider），
+    /// 契约里的 `code` 也不同（`provider_unavailable`）。
+    #[error("provider {provider} 下没有模型: {model}")]
+    ProviderUnavailable { model: String, provider: String },
     #[error("缺少密钥: 环境变量 {0} 未设置")]
     KeyMissing(String),
     /// 清单读不出来或格式不对。文件**不存在**不算错误，见 [`ModelCatalog::load`]。
@@ -153,6 +161,7 @@ impl CatalogError {
             Self::UnknownModel(_) => "unknown",
             Self::Locked { .. } => "locked",
             Self::ProviderMissing(_) => "provider_missing",
+            Self::ProviderUnavailable { .. } => "provider_unavailable",
             Self::KeyMissing(_) => "key_missing",
             Self::Invalid(_) => "invalid_catalog",
         }
@@ -245,11 +254,41 @@ impl ModelCatalog {
 
     /// 解析 + 套餐校验。顺序与契约 §4 一致：**存在 → visible → tier → provider key**。
     pub fn resolve_for(&self, key: &str, plan_tier: u32) -> Result<ResolvedModel, CatalogError> {
+        self.resolve_for_provider(key, plan_tier, None)
+    }
+
+    /// 解析 + 套餐校验 + **bot 的 provider 约束**（批次 6d）。
+    ///
+    /// `provider` 是 `bots.provider`：`None`（或空白）= 不约束，行为与
+    /// [`Self::resolve_for`] 完全一样。
+    ///
+    /// 有值时它是**硬约束**，不是提示：
+    /// - 目录里该模型的 provider 与它不一致 → [`CatalogError::ProviderUnavailable`]
+    ///   （**不静默忽略 bot 的 provider**，也不偷偷用别的 provider 跑）；
+    /// - 一致 → 照常解析（密钥、base_url 都取自该 provider 段）。
+    ///
+    /// 检查放在 tier 之前：provider 是"以谁的身份跑"的一部分，先于套餐可见性
+    /// ——一个跑错 provider 的回合不该先被 402 式的套餐错误挡住。
+    pub fn resolve_for_provider(
+        &self,
+        key: &str,
+        plan_tier: u32,
+        provider: Option<&str>,
+    ) -> Result<ResolvedModel, CatalogError> {
         let entry = self
             .models
             .iter()
             .find(|entry| entry.key == key && entry.visible)
             .ok_or_else(|| CatalogError::UnknownModel(key.to_owned()))?;
+
+        if let Some(requested) = provider.map(str::trim).filter(|name| !name.is_empty())
+            && entry.provider != requested
+        {
+            return Err(CatalogError::ProviderUnavailable {
+                model: key.to_owned(),
+                provider: requested.to_owned(),
+            });
+        }
 
         if entry.tier > plan_tier {
             return Err(CatalogError::Locked {
@@ -497,6 +536,40 @@ mod tests {
             catalog().resolve("needs-key"),
             Err(CatalogError::KeyMissing(env)) if env == "ROOSTBOT_TEST_KEY_DEFINITELY_NOT_SET"
         ));
+    }
+
+    /// 8) bot 的 provider 与目录一致：行为与不带 override 完全一样。
+    #[test]
+    fn provider_override_accepts_the_same_provider() {
+        let resolved = catalog()
+            .resolve_for_provider("echo", 0, Some("local"))
+            .expect("provider 一致应可解析");
+        assert_eq!(resolved.provider, "local");
+        assert_eq!(resolved.key, "echo");
+        // 空白 = 不约束（PATCH 存成 "" 的 old client）。
+        assert!(
+            catalog()
+                .resolve_for_provider("echo", 0, Some("  "))
+                .is_ok()
+        );
+        assert!(catalog().resolve_for_provider("echo", 0, None).is_ok());
+    }
+
+    /// 9) bot.provider 与模型所属 provider 不一致：**明确报错**，不静默换 provider。
+    #[test]
+    fn provider_override_rejects_a_model_from_another_provider() {
+        let err = catalog()
+            .resolve_for_provider("echo", 0, Some("cloud"))
+            .expect_err("echo 属于 local，不能按 cloud 解析");
+        assert!(
+            matches!(
+                err,
+                CatalogError::ProviderUnavailable { ref model, ref provider }
+                    if model == "echo" && provider == "cloud"
+            ),
+            "实际: {err:?}"
+        );
+        assert_eq!(err.reason(), "provider_unavailable");
     }
 
     #[test]

@@ -41,8 +41,10 @@ threads"：bot 是一个身份（name / persona / model / tools / approval / mem
 
 - resolver 是每回合的一次存储读 + 可能的盖章写；线程表多一列与索引。
 - 两套存储（内存 / PG）都要对齐"只盖一次"与"最老 analyst 是默认"的语义。
-- `memory_scopes` 只进了运行时上下文（`TurnCtx`），`CompositeFs` 还不按它过滤——
-  **现在不构成隔离**，不要当作已生效的权限。
+- `memory_scopes` / `skills` / `provider` 在**批次 6d 起已生效**：`workspace_composite_fs`
+  按它们裁剪 `.agents/*` 挂载点（读 404 / 写 403 `memory_scope_denied`，空数组 =
+  不限制，v1 兼容），`SkillFs` 按 `skills` 投影，模型解析按 `provider` 校验。
+  这些只作用于 **agent 面**；HTTP `/memory`、`/workspaces/*/files` 仍按 principal 全量。
 - 非 Home 工作区**不**懒创建 analyst（与 dsalpha 的 `ensure_workspace_bot` 不同）：
   没有 analyst 的工作区继续按 legacy 跑，分支 4 因此可达。
 - 软删的 bot 同时被收成 `paused`；名字唯一性收窄到 `role = 'analyst'`

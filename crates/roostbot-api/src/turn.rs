@@ -143,9 +143,17 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         user_id: user_id.clone(),
     };
     let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    // 身份带 provider（批次 6d）：它是**硬约束**而不是提示——bot 指定了 provider
+    // 时，这一轮必须跑在那个 provider 的模型上；目录里该模型属于别的 provider
+    // 就明确报 400 `provider_unavailable`，不静默换一个 provider 跑。
+    let bot_provider = bot
+        .as_ref()
+        .and_then(|bot| bot.provider.as_deref())
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
     let resolved = state
         .catalog
-        .resolve_for(&selected, plan)
+        .resolve_for_provider(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
     let model: Arc<dyn Model> = state.model_factory.build(&resolved).map_err(|err| {
         tracing::error!(model = %selected, error = %err, "模型构造失败");
@@ -187,6 +195,38 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
             &user_id,
         )
         .await?;
+
+    // 主会话（批次 6d）：bot 第一次被用来开线程时记下来，`GET /bots/{id}` 回显给
+    // UI（"回到这个 bot 的主会话"）。语义是**只在为空时写**（存储层 CAS），
+    // 所以并发两回合、或之后在别的线程里跑，都不会把主会话改来改去。
+    //
+    // 子代理线程**不算**主会话（`parent_thread_id` 非空直接跳过）：子线程继承
+    // 父线程的 bot（`subagent_spawner`），不跳过会让一个 bot 的主会话变成某次
+    // 派活的内部线程——UI 不该"回到"那里。
+    //
+    // 与线程盖章同口径：归属元数据写失败**不拦回合**（never fail a turn over a
+    // provenance write），只记日志。
+    let is_subagent_thread = stored_thread
+        .as_ref()
+        .is_some_and(|thread| thread.parent_thread_id.is_some());
+    if let Some(bot) = &bot
+        && !is_subagent_thread
+    {
+        match state
+            .stores
+            .bots
+            .set_primary_thread(bot.id, thread_id)
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(bot_id = %bot.id, %thread_id, "已记录 bot 的主会话线程");
+            }
+            Ok(false) => tracing::debug!(bot_id = %bot.id, %thread_id, "主会话已存在，保留它"),
+            Err(err) => {
+                tracing::warn!(bot_id = %bot.id, %thread_id, error = %err, "主会话写入失败");
+            }
+        }
+    }
 
     // 变更流："线程创建"（用户级 feed 的另一个写入点）。
     // `create` 是幂等的（已存在只刷新 `updated_at`），所以只在这一回合**真的新建**
@@ -301,6 +341,11 @@ pub(crate) fn thread_not_found(thread_id: ThreadId) -> ApiError {
 }
 
 /// 目录错误 → 契约 §4 的 400 `model_unavailable`。
+///
+/// 例外是 [`CatalogError::ProviderUnavailable`]（批次 6d）：那是**身份与目录的
+/// provider 冲突**，不是"模型不可用"，契约形状是 400 + 对象 detail
+/// `{"code":"provider_unavailable","provider":…,"model":…}`——客户端据此知道
+/// 该换模型还是该改 bot 的 provider。
 pub(crate) fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
     let message = match err {
         CatalogError::UnknownModel(_) => format!("未知模型 {key}"),
@@ -310,15 +355,376 @@ pub(crate) fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
         CatalogError::ProviderMissing(provider) => {
             format!("模型 {key} 的 provider {provider} 未配置")
         }
+        CatalogError::ProviderUnavailable { provider, .. } => {
+            format!("bot 指定的 provider {provider} 下没有模型 {key}")
+        }
         CatalogError::KeyMissing(env) => {
             format!("平台未配置模型 {key} 的密钥（环境变量 {env} 未设置）")
         }
         CatalogError::Invalid(reason) => format!("模型清单无效: {reason}"),
     };
     tracing::warn!(model = %key, reason = err.reason(), error = %err, "模型不可用");
+    if let CatalogError::ProviderUnavailable { provider, model } = err {
+        return ApiError::bad_request_with(serde_json::json!({
+            "code": "provider_unavailable",
+            "model": model,
+            "provider": provider,
+            "reason": err.reason(),
+            "message": message,
+        }));
+    }
     ApiError::ModelUnavailable {
         model: key.to_owned(),
         reason: err.reason(),
         message,
+    }
+}
+
+// ------------------------------------------------- 身份接线（批次 6d）
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use roostbot_agent::model::Model;
+    use roostbot_core::{BotId, Env, Settings, WorkspaceId};
+    use roostbot_protocol::Thread;
+    use roostbot_protocol::item::ThreadSettings;
+    use roostbot_store::{ApprovalMode, BotStatus, NewBot, ROLE_ANALYST, StoreError};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory, ProviderModelFactory};
+    use crate::demo_model::EchoModel;
+
+    const CATALOG: &str = r#"
+    {
+      "default": "echo",
+      "providers": {
+        "local": {"base_url": "", "api_key_env": "UNUSED"},
+        "cloud": {"base_url": "https://example.invalid/v1", "api_key_env": "UNUSED_TOO"}
+      },
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]},
+        {"key":"cloudy","display_name":"Cloudy","provider":"cloud","model_id":"cloudy",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
+      ]
+    }
+    "#;
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-turn-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn state(model: Arc<dyn Model>) -> AppState {
+        AppState::builder(settings(), None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(Arc::new(FixedModelFactory::new(model)))
+            .build()
+    }
+
+    /// 8) provider 冲突的错误形状：400 + 对象 detail（带 provider）。
+    #[test]
+    fn provider_conflict_is_400_provider_unavailable() {
+        let err = model_unavailable(
+            "echo",
+            &CatalogError::ProviderUnavailable {
+                model: "echo".to_owned(),
+                provider: "cloud".to_owned(),
+            },
+        );
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let detail = err.detail_json();
+        assert_eq!(detail["code"], "provider_unavailable");
+        assert_eq!(detail["provider"], "cloud");
+        assert_eq!(detail["model"], "echo");
+        // 其它目录错误仍然是 `model_unavailable`（形状不回退）。
+        let other = model_unavailable("nope", &CatalogError::UnknownModel("nope".to_owned()));
+        assert_eq!(other.detail_json()["code"], "model_unavailable");
+    }
+
+    /// 9) provider 一致时行为不变：用真实工厂跑 `resolve_for_provider` 的等价路径。
+    #[test]
+    fn provider_match_keeps_the_resolved_provider() {
+        let catalog = ModelCatalog::from_json(CATALOG).expect("目录合法");
+        let resolved = catalog
+            .resolve_for_provider("echo", 0, Some("local"))
+            .expect("一致应可解析");
+        assert_eq!(resolved.provider, "local");
+        // 真实工厂能构造它（local = 进程内 echo，不需要密钥）。
+        assert!(ProviderModelFactory.build(&resolved).is_ok());
+    }
+
+    fn new_bot(user_id: &str) -> NewBot {
+        NewBot {
+            id: Uuid::now_v7(),
+            user_id: user_id.to_owned(),
+            workspace_id: None,
+            name: "分析师".to_owned(),
+            role: ROLE_ANALYST.to_owned(),
+            runtime: "harness".to_owned(),
+            persona: String::new(),
+            avatar: serde_json::json!({}),
+            provider: None,
+            model: None,
+            skills: Vec::new(),
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
+            approval: ApprovalMode::Ask,
+            memory_scopes: Vec::new(),
+            status: BotStatus::Active,
+            primary_thread_id: None,
+            created_by: user_id.to_owned(),
+        }
+    }
+
+    /// 10a) 主会话第一次写入、第二次不覆盖（API 回合路径）。
+    #[tokio::test]
+    async fn first_turn_records_the_primary_thread_once() {
+        let state = state(Arc::new(EchoModel));
+        let user = "user-a";
+        let thread_a = ThreadId::now();
+        start_turn(
+            &state,
+            StartTurn {
+                thread_id: thread_a,
+                user_id: user.to_owned(),
+                prompt: "你好".to_owned(),
+                model: None,
+            },
+        )
+        .await
+        .expect("第一回合应被接受");
+
+        // 回合给自己盖上的身份：Home 的 CoS（懒创建）。
+        let stored = state.stores.thread.load(thread_a).await.unwrap();
+        let bot_id = stored
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.bot_id)
+            .expect("线程应带上身份");
+        let bot = state
+            .stores
+            .bots
+            .get_bot(bot_id.as_uuid())
+            .await
+            .unwrap()
+            .expect("bot 应存在");
+        assert_eq!(bot.primary_thread_id, Some(thread_a.as_uuid()));
+
+        // 第二个线程复用同一个 bot：主会话保持第一条，不被覆盖。
+        let thread_b = ThreadId::now();
+        start_turn(
+            &state,
+            StartTurn {
+                thread_id: thread_b,
+                user_id: user.to_owned(),
+                prompt: "再来".to_owned(),
+                model: None,
+            },
+        )
+        .await
+        .expect("第二回合应被接受");
+        let bot = state
+            .stores
+            .bots
+            .get_bot(bot_id.as_uuid())
+            .await
+            .unwrap()
+            .expect("bot 应存在");
+        assert_eq!(
+            bot.primary_thread_id,
+            Some(thread_a.as_uuid()),
+            "主会话只写一次"
+        );
+    }
+
+    /// 10b) 删除线程时把主会话置空（软删不会触发外键 set null）。
+    #[tokio::test]
+    async fn deleting_a_thread_clears_the_primary_thread() {
+        let state = state(Arc::new(EchoModel));
+        let user = "user-a";
+        let bot = state
+            .stores
+            .bots
+            .create_bot(new_bot(user))
+            .await
+            .expect("建 bot");
+
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::now(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: Some(BotId::from_uuid(bot.id)),
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                user,
+            )
+            .await
+            .expect("建线程");
+        assert!(
+            state
+                .stores
+                .bots
+                .set_primary_thread(bot.id, thread_id)
+                .await
+                .expect("写主会话")
+        );
+
+        let response = crate::routes::thread_lifecycle::delete_thread(
+            State(state.clone()),
+            crate::auth::Principal {
+                user_id: user.to_owned(),
+            },
+            Path(thread_id.to_string()),
+        )
+        .await
+        .expect("删除线程");
+        assert_eq!(response, StatusCode::NO_CONTENT);
+
+        let bot = state
+            .stores
+            .bots
+            .get_bot(bot.id)
+            .await
+            .unwrap()
+            .expect("bot 应存在");
+        assert!(
+            bot.primary_thread_id.is_none(),
+            "线程删了，主会话不能指向它"
+        );
+        // 线程确实被软删了（不是硬删）。
+        assert!(matches!(
+            state.stores.thread.load(thread_id).await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    /// 子代理线程不写主会话：它继承父线程的身份，但只是回合内部实现。
+    #[tokio::test]
+    async fn subagent_threads_do_not_become_the_primary_thread() {
+        let state = state(Arc::new(EchoModel));
+        let user = "user-a";
+        let bot = state
+            .stores
+            .bots
+            .create_bot(new_bot(user))
+            .await
+            .expect("建 bot");
+
+        let parent = ThreadId::now();
+        let child = ThreadId::now();
+        for (id, parent_thread_id) in [(parent, None), (child, Some(parent))] {
+            state
+                .stores
+                .thread
+                .create(
+                    Thread {
+                        id,
+                        workspace_id: WorkspaceId::now(),
+                        title: None,
+                        parent_thread_id,
+                        bot_id: Some(BotId::from_uuid(bot.id)),
+                        settings: ThreadSettings::default(),
+                        updated_at: String::new(),
+                    },
+                    user,
+                )
+                .await
+                .expect("建线程");
+        }
+
+        start_turn(
+            &state,
+            StartTurn {
+                thread_id: child,
+                user_id: user.to_owned(),
+                prompt: "派活".to_owned(),
+                model: None,
+            },
+        )
+        .await
+        .expect("子线程回合应被接受");
+
+        let bot = state.stores.bots.get_bot(bot.id).await.unwrap().unwrap();
+        assert!(bot.primary_thread_id.is_none(), "子代理线程不该成为主会话");
+    }
+
+    /// 与 bot 的 provider 不一致时，回合在**写任何东西之前**就被拒（400）。
+    ///
+    /// 目录/身份校验都在建线程、盖章、写主会话之前，被拒的发送不留痕迹。
+    #[tokio::test]
+    async fn provider_conflict_rejects_the_turn_before_writing_anything() {
+        let state = state(Arc::new(EchoModel));
+        let user = "user-a";
+        // 一个 provider 与默认模型（local）不一致的 bot。
+        let mut bot = new_bot(user);
+        bot.provider = Some("cloud".to_owned());
+        let bot = state.stores.bots.create_bot(bot).await.expect("建 bot");
+
+        // 线程已经绑在这个 bot 上（resolver 分支 1），所以这一回合的身份确定是它。
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::now(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: Some(BotId::from_uuid(bot.id)),
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                user,
+            )
+            .await
+            .expect("建线程");
+
+        let err = start_turn(
+            &state,
+            StartTurn {
+                thread_id,
+                user_id: user.to_owned(),
+                prompt: "你好".to_owned(),
+                model: None,
+            },
+        )
+        .await
+        .expect_err("provider 冲突必须拒绝");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.detail_json()["code"], "provider_unavailable");
+        assert_eq!(err.detail_json()["provider"], "cloud");
+
+        // 没有回合落库，也没有主会话写入。
+        let stored = state.stores.thread.load(thread_id).await.expect("线程还在");
+        assert!(stored.turns.is_empty(), "被拒的回合不该落 turn");
+        let bot = state.stores.bots.get_bot(bot.id).await.unwrap().unwrap();
+        assert!(bot.primary_thread_id.is_none());
     }
 }

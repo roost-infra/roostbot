@@ -27,6 +27,11 @@ pub struct SkillFs {
     store: Arc<dyn SkillStore>,
     user_id: String,
     workspace_id: Option<WorkspaceId>,
+    /// 这个身份的技能白名单（`bots.skills`）；`None` = 全部已启用技能。
+    ///
+    /// 语义与 `bots.skills` 一致：**空 = 不过滤**（向后兼容），非空 = 只留这些名字。
+    /// 白名单只收窄投影，不改技能的真相（`/api/v1/skills` 仍然管理全部）。
+    allowed: Option<Vec<String>>,
 }
 
 impl SkillFs {
@@ -40,6 +45,27 @@ impl SkillFs {
             store,
             user_id: user_id.into(),
             workspace_id,
+            allowed: None,
+        }
+    }
+
+    /// 只投影 `names` 里的技能（空列表 = 不过滤，见 [`Self::allowed`]）。
+    #[must_use]
+    pub fn with_allowed(mut self, names: Vec<String>) -> Self {
+        self.allowed = (!names.is_empty()).then_some(names);
+        self
+    }
+
+    /// 一个技能名是否在这个身份的可见范围内。
+    ///
+    /// 名字大小写不敏感：技能的作用域合并（工作区覆盖用户级）本来就按
+    /// `eq_ignore_ascii_case` 判同名，白名单必须用同一把尺子。
+    fn permits(&self, name: &str) -> bool {
+        match &self.allowed {
+            None => true,
+            Some(names) => names
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(name)),
         }
     }
 
@@ -64,12 +90,17 @@ impl SkillFs {
         // 插件级启停（批次 12c）：停用的行仍在库里，但不进挂载点投影。
         // agent 只看见"有哪些技能"，永远不需要知道"插件"这个概念。
         records.retain(|record| record.enabled);
+        // 身份白名单（`bots.skills`）：空 = 全部（见字段文档）。
+        records.retain(|record| self.permits(&record.name));
         records.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
         Ok(records)
     }
 
-    /// 按名字取：工作区级优先，再用户级。
+    /// 按名字取：工作区级优先，再用户级。白名单外的名字按"不存在"处理。
     async fn skill(&self, name: &str) -> Result<Option<SkillRecord>, ToolError> {
+        if !self.permits(name) {
+            return Ok(None);
+        }
         if let Some(workspace_id) = self.workspace_id
             && let Some(record) = self
                 .store

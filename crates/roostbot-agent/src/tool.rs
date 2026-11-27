@@ -86,6 +86,14 @@ pub enum ToolError {
     /// 目标不存在（文件/目录）。
     #[error("不存在: {0}")]
     NotFound(String),
+    /// 目标落在**身份未授权的记忆层**里（`bots.memory_scopes`）。
+    ///
+    /// 与 [`Self::NotFound`] 的分工是刻意的：读被排除的记忆层按"不存在"回
+    /// （不泄露那一层里有什么），**写**要明确告诉调用方这是范围问题，
+    /// HTTP 面翻成 403 `memory_scope_denied`，而不是笼统的 `write_denied`。
+    /// 参数是被拒绝的层名（`user` / `workspace`），不回显宿主路径。
+    #[error("记忆范围未授权: {0}")]
+    MemoryScopeDenied(String),
     /// 状态冲突（例如删除非空目录）。
     #[error("冲突: {0}")]
     Conflict(String),

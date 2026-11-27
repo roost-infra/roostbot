@@ -7,7 +7,9 @@
 //! 1. **哪个模型**（身份带模型，见 [`choose_model`]）；
 //! 2. **工具面**（`tools_allow` / `tools_deny`，见 [`narrow_tools`]）；
 //! 3. **哪些工具要审批**（`approval` 档，见 [`guarded_tools`]）；
-//! 4. **记忆范围**（`memory_scopes`，见 [`memory_scopes`]，v1 只进运行时上下文）。
+//! 4. **记忆范围**（`memory_scopes`，见 [`memory_scopes`]）与**技能白名单**
+//!    （`skills`）：回合内按它们裁剪 `.agents/*` 挂载点（批次 6d，落点在
+//!    `routes::workspaces::workspace_composite_fs` + `conversation::turn_workspace_fs`）。
 //!
 //! ## resolver 的四个分支（顺序是契约）
 //!
@@ -365,10 +367,16 @@ pub fn approval_gate(
 
 /// 本回合的记忆范围（`memory_scopes`）。
 ///
-/// **v1 的实际支持程度**：范围只被放进运行时上下文（`TurnCtx::memory_scopes`），
-/// `CompositeFs` 还没有按它过滤挂载点——所以它现在**不构成隔离**。
-/// 空 = 没有身份（legacy），不限制。批次 5b 接工具面时在构造 `CompositeFs`
-/// 的地方按这个集合挑挂载点，限制才真正生效（见 `TurnCtx` 的字段文档与 TODO）。
+/// 空 = 不限制（没有身份 / legacy 回合，以及 `memory_scopes` 为空的存量 bot）。
+///
+/// 这个集合是**真的生效**的（批次 6d）：`conversation::turn_workspace_fs` 把它交给
+/// `workspace_composite_fs`，不在集合里的层会被标成"身份未授权"——
+/// 读/列按 404，写按 403 `memory_scope_denied`（见 `CompositeFs` 的模块文档）。
+/// 它同时仍被放进 `TurnCtx`，工具可以读它做自己的判断。
+///
+/// 边界：只作用于 **agent 面**（回合内的工具）。用户的 HTTP 面
+/// （`/workspaces/*/files`、`/memory/*`）按 principal 全量构造，不受这个集合影响：
+/// 记忆是用户自己的，bot 的 scope 不该限制用户查看或管理它。
 #[must_use]
 pub fn memory_scopes(bot: Option<&Bot>) -> Vec<String> {
     bot.map(|bot| {
@@ -1259,7 +1267,7 @@ mod tests {
         assert!(memory_scopes(None).is_empty(), "没有身份 = 不限制");
     }
 
-    /// 回合上下文带上记忆范围（v1 只承载；`CompositeFs` 的过滤还没接）。
+    /// 回合上下文带上记忆范围（运行时也按它裁剪挂载点，见 `turn_workspace_fs`）。
     #[test]
     fn turn_ctx_carries_memory_scopes() {
         let sink = MemorySink::default();

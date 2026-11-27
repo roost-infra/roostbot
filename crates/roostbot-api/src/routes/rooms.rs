@@ -274,12 +274,25 @@ fn model_unavailable(key: &str, err: &CatalogError) -> BotError {
         CatalogError::ProviderMissing(provider) => {
             format!("模型 {key} 的 provider {provider} 未配置")
         }
+        CatalogError::ProviderUnavailable { provider, .. } => {
+            format!("bot 指定的 provider {provider} 下没有模型 {key}")
+        }
         CatalogError::KeyMissing(env) => {
             format!("平台未配置模型 {key} 的密钥（环境变量 {env} 未设置）")
         }
         CatalogError::Invalid(reason) => format!("模型清单无效: {reason}"),
     };
     tracing::warn!(model = %key, reason = err.reason(), error = %err, "模型不可用");
+    // provider 冲突是对象 detail 的独立 code（与 `/threads` 的回合路径同形状）。
+    if let CatalogError::ProviderUnavailable { provider, model } = err {
+        return BotError::BadRequest(json!({
+            "code": "provider_unavailable",
+            "model": model,
+            "provider": provider,
+            "reason": err.reason(),
+            "message": message,
+        }));
+    }
     BotError::BadRequest(json!({
         "code": "model_unavailable",
         "model": key,
@@ -301,9 +314,15 @@ async fn resolve_model(
         .or_else(|| bot.model.clone())
         .unwrap_or_else(|| state.catalog.default_key().to_owned());
     let plan = plan_tier(state.stores.user.as_ref(), principal).await;
+    // 房间的回合同样以 member bot 的身份跑：它的 provider 是硬约束（批次 6d）。
+    let bot_provider = bot
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
     let resolved = state
         .catalog
-        .resolve_for(&selected, plan)
+        .resolve_for_provider(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
     let context_window = resolved.context_window;
     let model = state.model_factory.build(&resolved).map_err(|err| {

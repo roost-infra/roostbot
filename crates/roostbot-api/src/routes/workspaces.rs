@@ -232,14 +232,32 @@ pub(crate) fn workspace_backend(
 
 /// 工作区文件系统 = 默认后端（工作区目录）+ `.agents/*` 挂载点。
 ///
-/// **每请求按 principal 现场构造，禁止缓存进 `AppState`。** 这个组合绑定了
+/// **每请求 / 每回合按身份现场构造，禁止缓存进 `AppState`。** 这个组合绑定了
 /// `user_id`（用户记忆的根、技能的作用域），跨请求复用会把一个用户的记忆
 /// 读写给另一个用户——dsalpha 的源码注释专门警告过这一点
 /// （`docs/design/memory.md` §2）。
+///
+/// ## 两个身份参数（批次 6d）
+///
+/// `scopes` = 这一面允许看见的记忆层（`bots.memory_scopes`）：
+/// - `"user"` / `"workspace"` 在列表里 → 该层挂载；不在 → **挂载但标成隐藏**
+///   （读按 404、写按 403 `memory_scope_denied`，见 `CompositeFs` 的模块文档）；
+/// - **空数组 = 不限制**（v1 兼容语义：存量 bot 与测试夹具没有 scopes 字段，
+///   而 HTTP 用户面也传空，见 [`workspace_composite_fs_full`]）。显式收紧必须给出
+///   非空集合；把空集合解释成"什么都看不见"会让所有存量 bot 立刻失去记忆。
+///
+/// `skills` = 技能白名单（`bots.skills`）；`None` 或空 = 全部已启用技能。
+///
+/// **边界：这条裁剪只属于 agent 面。** 用户的 HTTP 面（`/workspaces/*/files`、
+/// `/memory/*`）永远按 principal 全量构造——记忆是用户自己的，bot 的 scope
+/// 不该限制用户查看或管理它。见 [`workspace_composite_fs_full`] 与
+/// `routes::memory` 的实现。
 pub(crate) fn workspace_composite_fs(
     state: &AppState,
     principal: &Principal,
     workspace: &Workspace,
+    scopes: &[String],
+    skills: Option<&[String]>,
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
     let backend = workspace_backend(state, workspace)?;
     // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
@@ -257,36 +275,64 @@ pub(crate) fn workspace_composite_fs(
         max_entry_bytes: limits.max_entry_bytes,
         max_total_bytes: limits.max_total_bytes,
     };
+    // 空 = 不限制（v1 兼容），非空 = 白名单。
+    let allows = |scope: &str| scopes.is_empty() || scopes.iter().any(|item| item == scope);
     // 挂载点后端的写权限不靠各自的 `SandboxPolicy`：它们的根在工作区之外，
     // 由 `CompositeFs::writable`（来自 `access`）统一判，避免两套判定漂移。
+    let mut user_mount = Mount::new(
+        USER_MEMORY_PREFIX,
+        Arc::new(LocalFs::new(user_root, SandboxPolicy::DangerFullAccess)),
+    )
+    .with_limits(fs_limits);
+    if !allows("user") {
+        user_mount = user_mount.deny_scope("user");
+    }
+    let mut workspace_mount = Mount::new(
+        WORKSPACE_MEMORY_PREFIX,
+        Arc::new(LocalFs::new(
+            workspace_memory_root,
+            SandboxPolicy::DangerFullAccess,
+        )),
+    )
+    .with_limits(fs_limits);
+    if !allows("workspace") {
+        workspace_mount = workspace_mount.deny_scope("workspace");
+    }
+
+    let mut skill_fs = SkillFs::new(
+        Arc::clone(&state.stores.skills),
+        principal.user_id.clone(),
+        Some(workspace.id),
+    );
+    if let Some(skills) = skills {
+        // 空列表交给 `with_allowed` 归一到 None（= 全部），与 `bots.skills` 的语义一致。
+        skill_fs = skill_fs.with_allowed(skills.to_vec());
+    }
+
     let mounts = vec![
-        Mount::new(
-            USER_MEMORY_PREFIX,
-            Arc::new(LocalFs::new(user_root, SandboxPolicy::DangerFullAccess)),
-        )
-        .with_limits(fs_limits),
-        Mount::new(
-            WORKSPACE_MEMORY_PREFIX,
-            Arc::new(LocalFs::new(
-                workspace_memory_root,
-                SandboxPolicy::DangerFullAccess,
-            )),
-        )
-        .with_limits(fs_limits),
-        Mount::new(
-            SKILLS_PREFIX,
-            Arc::new(SkillFs::new(
-                Arc::clone(&state.stores.skills),
-                principal.user_id.clone(),
-                Some(workspace.id),
-            )),
-        ),
+        user_mount,
+        workspace_mount,
+        Mount::new(SKILLS_PREFIX, Arc::new(skill_fs)),
     ];
     Ok(Arc::new(CompositeFs::new(
         Arc::new(backend),
         mounts,
         writable,
     )))
+}
+
+/// **用户面**的工作区文件系统：记忆层与技能都按全量挂载（不做身份裁剪）。
+///
+/// 所有 HTTP 文件接口走这里。与 [`workspace_composite_fs`] 的区别只有"谁看得见
+/// 哪些层"：用户的 scope 是授权边界（principal），bot 的 scope 是 agent 的
+/// 行为边界，两者不能混用——否则一个 bot 的 `memory_scopes` 会顺手把用户
+/// 自己管理记忆的接口也关掉。
+pub(crate) fn workspace_composite_fs_full(
+    state: &AppState,
+    principal: &Principal,
+    workspace: &Workspace,
+) -> Result<Arc<dyn FileSystem>, ApiError> {
+    workspace_composite_fs(state, principal, workspace, &[], None)
 }
 
 /// 取（必要时建）当前用户的 home 工作区。
@@ -537,4 +583,443 @@ pub async fn reorder_workspaces(
         .reorder(&principal.user_id, &ids)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- 身份裁剪（批次 6d）
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use roostbot_agent::tool::ToolError;
+    use roostbot_core::{Env, Settings};
+    use roostbot_store::NewSkill;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::skills_fs::SKILL_FILE;
+
+    /// `Principal` 从 token `alice` 派生出来的 user_id。
+    const USER: &str = "user-alice";
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-botfs-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    /// 内存存储 + 独立 data_dir：记忆层是真实磁盘目录，测试之间互不干扰。
+    async fn fixture() -> (AppState, Principal, Workspace) {
+        let state = AppState::builder(settings(), None).build();
+        let principal = Principal {
+            user_id: USER.to_owned(),
+        };
+        let workspace = ensure_home_workspace(&state, &principal)
+            .await
+            .expect("home 工作区应可创建");
+        (state, principal, workspace)
+    }
+
+    fn scopes(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    /// 用**用户面**（全量挂载）种两条记忆：agent 面之后只应看见被授权的那层。
+    async fn seed_memory(state: &AppState, principal: &Principal, workspace: &Workspace) {
+        let full = workspace_composite_fs_full(state, principal, workspace).expect("全量文件系统");
+        full.write_file(".agents/user/prefs.md", "用户记忆", true)
+            .await
+            .expect("写用户层");
+        full.write_file(".agents/workspace/plan.md", "工作区记忆", true)
+            .await
+            .expect("写工作区层");
+    }
+
+    async fn list_names(fs: &Arc<dyn FileSystem>, path: &str) -> Vec<String> {
+        fs.list_dir(path, 1)
+            .await
+            .expect("列目录")
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
+    }
+
+    async fn create_skill(state: &AppState, name: &str, plugin: Option<&str>) {
+        state
+            .stores
+            .skills
+            .create(NewSkill {
+                user_id: USER.to_owned(),
+                workspace_id: None,
+                name: name.to_owned(),
+                description: None,
+                content: format!("# {name}\n"),
+                source_plugin: plugin.map(str::to_owned),
+            })
+            .await
+            .expect("建技能");
+    }
+
+    /// 1) `scopes = ["workspace"]`：用户层读 404、工作区层 200，父目录里不出现 `user`。
+    #[tokio::test]
+    async fn workspace_only_scope_hides_the_user_layer() {
+        let (state, principal, workspace) = fixture().await;
+        seed_memory(&state, &principal, &workspace).await;
+
+        let fs = workspace_composite_fs(
+            &state,
+            &principal,
+            &workspace,
+            &scopes(&["workspace"]),
+            None,
+        )
+        .expect("装配");
+
+        assert_eq!(
+            fs.read_file(".agents/workspace/plan.md", 1, None)
+                .await
+                .expect("工作区层应可读")
+                .content,
+            "工作区记忆"
+        );
+        let err = fs
+            .read_file(".agents/user/prefs.md", 1, None)
+            .await
+            .expect_err("用户层读不到");
+        assert!(
+            matches!(err, ToolError::NotFound(_)),
+            "读按 404（不泄露内容）: {err:?}"
+        );
+        assert_eq!(
+            list_names(&fs, ".agents").await,
+            vec!["skills", "workspace"]
+        );
+    }
+
+    /// 2) `scopes = ["user", "workspace"]`：两层都可读。
+    #[tokio::test]
+    async fn both_scopes_expose_both_layers() {
+        let (state, principal, workspace) = fixture().await;
+        seed_memory(&state, &principal, &workspace).await;
+
+        let fs = workspace_composite_fs(
+            &state,
+            &principal,
+            &workspace,
+            &scopes(&["user", "workspace"]),
+            None,
+        )
+        .expect("装配");
+
+        assert!(fs.read_file(".agents/user/prefs.md", 1, None).await.is_ok());
+        assert!(
+            fs.read_file(".agents/workspace/plan.md", 1, None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            list_names(&fs, ".agents").await,
+            vec!["skills", "user", "workspace"]
+        );
+    }
+
+    /// 3) `scopes = []`：不限制（v1 兼容语义，存量 bot 与测试夹具靠它）。
+    #[tokio::test]
+    async fn empty_scopes_are_unrestricted_for_compatibility() {
+        let (state, principal, workspace) = fixture().await;
+        seed_memory(&state, &principal, &workspace).await;
+
+        let fs = workspace_composite_fs(&state, &principal, &workspace, &[], None).expect("装配");
+        assert!(fs.read_file(".agents/user/prefs.md", 1, None).await.is_ok());
+        assert!(
+            fs.read_file(".agents/workspace/plan.md", 1, None)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// 4) 写被禁的 scope → 403 `memory_scope_denied`（与 `write_denied` 区分开）。
+    #[tokio::test]
+    async fn writing_a_denied_scope_maps_to_403_memory_scope_denied() {
+        let (state, principal, workspace) = fixture().await;
+        let fs = workspace_composite_fs(
+            &state,
+            &principal,
+            &workspace,
+            &scopes(&["workspace"]),
+            None,
+        )
+        .expect("装配");
+
+        let err = fs
+            .write_file(".agents/user/x.md", "x", true)
+            .await
+            .expect_err("被排除的层写不进");
+        assert!(
+            matches!(err, ToolError::MemoryScopeDenied(ref scope) if scope == "user"),
+            "工具层要报范围: {err:?}"
+        );
+
+        let api = crate::routes::files::map_file_error(err);
+        assert_eq!(api.status(), StatusCode::FORBIDDEN);
+        let detail = api.detail_json();
+        assert_eq!(detail["code"], "memory_scope_denied");
+        assert_eq!(detail["scope"], "user");
+    }
+
+    /// 5) **HTTP `/memory/user/read` 不受 bot scopes 影响**：用户仍能读自己的记忆。
+    ///
+    /// 边界：scopes 是 agent 面的行为边界；记忆的授权边界是 principal。
+    #[tokio::test]
+    async fn http_memory_read_is_not_limited_by_bot_scopes() {
+        let (state, principal, workspace) = fixture().await;
+        seed_memory(&state, &principal, &workspace).await;
+
+        let app = crate::router::router(state.clone());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/memory/user/read?path=prefs.md")
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(json["content"], "用户记忆");
+
+        // 边界另一边：同一个用户、只授权 workspace 的 agent 面读不到它。
+        let scoped = workspace_composite_fs(
+            &state,
+            &principal,
+            &workspace,
+            &scopes(&["workspace"]),
+            None,
+        )
+        .expect("装配");
+        assert!(
+            scoped
+                .read_file(".agents/user/prefs.md", 1, None)
+                .await
+                .is_err()
+        );
+    }
+
+    /// 6) `skills = ["a"]`：投影里只有 a（读 b 是 404）。
+    #[tokio::test]
+    async fn skill_whitelist_narrows_the_projection() {
+        let (state, principal, workspace) = fixture().await;
+        create_skill(&state, "a", None).await;
+        create_skill(&state, "b", None).await;
+
+        let allow = scopes(&["a"]);
+        let fs = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&allow))
+            .expect("装配");
+
+        assert_eq!(list_names(&fs, ".agents/skills").await, vec!["a"]);
+        assert!(
+            fs.read_file(&format!(".agents/skills/a/{SKILL_FILE}"), 1, None)
+                .await
+                .is_ok()
+        );
+        let err = fs
+            .read_file(&format!(".agents/skills/b/{SKILL_FILE}"), 1, None)
+            .await
+            .expect_err("白名单外的技能不存在");
+        assert!(matches!(err, ToolError::NotFound(_)), "{err:?}");
+    }
+
+    /// 6b) `skills = []` / `None`：全部**已启用**技能（向后兼容）。
+    #[tokio::test]
+    async fn empty_skill_whitelist_keeps_every_enabled_skill() {
+        let (state, principal, workspace) = fixture().await;
+        create_skill(&state, "a", None).await;
+        create_skill(&state, "b", None).await;
+
+        let empty: Vec<String> = Vec::new();
+        let fs = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&empty))
+            .expect("装配");
+        assert_eq!(list_names(&fs, ".agents/skills").await, vec!["a", "b"]);
+
+        // `with_allowed` 把空列表归一到 None：与显式 None 同一个投影。
+        let fs = workspace_composite_fs(&state, &principal, &workspace, &[], None).expect("装配");
+        assert_eq!(list_names(&fs, ".agents/skills").await, vec!["a", "b"]);
+    }
+
+    /// 6c) 白名单**不能**把停用的技能放出来（启停状态仍然优先）。
+    #[tokio::test]
+    async fn disabled_skill_stays_hidden_even_when_whitelisted() {
+        let (state, principal, workspace) = fixture().await;
+        create_skill(&state, "c", Some("plug")).await;
+        state
+            .stores
+            .skills
+            .set_enabled_by_source_plugin(USER, "plug", false)
+            .await
+            .expect("停用");
+
+        let allow = scopes(&["c"]);
+        let fs = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&allow))
+            .expect("装配");
+        assert!(
+            list_names(&fs, ".agents/skills").await.is_empty(),
+            "停用的技能不该因为白名单出现"
+        );
+    }
+
+    /// 7) 技能不进工具面：收窄投影**不会**改变 PTC SDK 导出的工具名。
+    ///
+    /// 技能是 `.agents/skills` 里的内容，不是工具；PTC 的 `read_file` / `list_dir`
+    /// 经控制面 RPC 打到同一个 `SkillFs`，所以脚本侧"看得见哪些技能"与模型一致，
+    /// 但 SDK 里没有"每个技能一个函数"这种东西。
+    #[tokio::test]
+    async fn skills_do_not_enter_the_tool_surface() {
+        let (state, principal, workspace) = fixture().await;
+        create_skill(&state, "a", None).await;
+        create_skill(&state, "b", None).await;
+
+        let allow = scopes(&["a"]);
+        let narrowed = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&allow))
+            .expect("装配");
+        let full = workspace_composite_fs_full(&state, &principal, &workspace).expect("全量");
+
+        let tool_names = |fs: Arc<dyn FileSystem>| -> Vec<String> {
+            let registry =
+                roostbot_tools::with_fs_tools(roostbot_agent::tool::ToolRegistry::new(), fs);
+            let mut names: Vec<String> =
+                registry.specs().into_iter().map(|spec| spec.name).collect();
+            names.sort();
+            names
+        };
+        // 工具面与技能白名单无关：两棵树导出的都是同一组文件工具。
+        assert_eq!(tool_names(narrowed), tool_names(full.clone()));
+        assert_eq!(
+            tool_names(full),
+            vec!["list_dir", "read_file", "write_file"]
+        );
+        // 而投影确实被收窄了（脚本经控制面读同一个 SkillFs，因此同样看不到 b）。
+        let narrowed = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&allow))
+            .expect("装配");
+        assert_eq!(list_names(&narrowed, ".agents/skills").await, vec!["a"]);
+    }
+
+    /// 11) 两个 bot 交替跑同一工作区：各自看到的挂载点不同（隔离）。
+    #[tokio::test]
+    async fn two_bots_on_the_same_workspace_see_different_mounts() {
+        let (state, principal, workspace) = fixture().await;
+        seed_memory(&state, &principal, &workspace).await;
+
+        let user_bot =
+            workspace_composite_fs(&state, &principal, &workspace, &scopes(&["user"]), None)
+                .expect("装配 A");
+        let workspace_bot = workspace_composite_fs(
+            &state,
+            &principal,
+            &workspace,
+            &scopes(&["workspace"]),
+            None,
+        )
+        .expect("装配 B");
+
+        // A：用户层可见、工作区层不可见。
+        assert!(
+            user_bot
+                .read_file(".agents/user/prefs.md", 1, None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            matches!(
+                user_bot
+                    .read_file(".agents/workspace/plan.md", 1, None)
+                    .await
+                    .expect_err("A 不该看见工作区层"),
+                ToolError::NotFound(_)
+            ),
+            "A 的工作区层应不可见"
+        );
+        // B：反过来。
+        assert!(
+            workspace_bot
+                .read_file(".agents/workspace/plan.md", 1, None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            matches!(
+                workspace_bot
+                    .read_file(".agents/user/prefs.md", 1, None)
+                    .await
+                    .expect_err("B 不该看见用户层"),
+                ToolError::NotFound(_)
+            ),
+            "B 的用户层应不可见"
+        );
+        // 写也各管各的：A 写不进工作区层。
+        assert!(matches!(
+            user_bot
+                .write_file(".agents/workspace/x.md", "x", true)
+                .await
+                .expect_err("A 不该写工作区层"),
+            ToolError::MemoryScopeDenied(ref scope) if scope == "workspace"
+        ));
+    }
+
+    /// 12) 存量字段（空 scopes / 空 skills）行为不变：两层都可见、技能全量。
+    #[tokio::test]
+    async fn legacy_empty_fields_keep_the_previous_behaviour() {
+        let (state, principal, workspace) = fixture().await;
+        seed_memory(&state, &principal, &workspace).await;
+        create_skill(&state, "a", None).await;
+
+        let legacy =
+            workspace_composite_fs(&state, &principal, &workspace, &[], Some(&[])).expect("装配");
+        let full = workspace_composite_fs_full(&state, &principal, &workspace).expect("全量");
+
+        for path in [
+            ".agents/user/prefs.md",
+            ".agents/workspace/plan.md",
+            ".agents/skills/a/SKILL.md",
+        ] {
+            assert_eq!(
+                legacy
+                    .read_file(path, 1, None)
+                    .await
+                    .expect("legacy 可读")
+                    .content,
+                full.read_file(path, 1, None)
+                    .await
+                    .expect("全量可读")
+                    .content,
+                "{path} 的投影应与全量一致"
+            );
+        }
+        assert_eq!(
+            list_names(&legacy, ".agents").await,
+            vec!["skills", "user", "workspace"]
+        );
+    }
 }
