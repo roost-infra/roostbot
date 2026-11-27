@@ -91,6 +91,12 @@ pub const CAPABILITIES_ENV: &str = "ROOSTBOT_CAPABILITIES";
 pub const TURN_CWD_ENV: &str = "ROOSTBOT_TURN_CWD";
 /// SDK 目录环境变量。
 pub const SDK_PATH_ENV: &str = "ROOSTBOT_SDK_PATH";
+/// 工作区 `.agents` 目录环境变量：MCP overlay 的 `tools` 包在这里（T3）。
+///
+/// 由 PTC 的 `sitecustomize` **追加**到 `sys.path` 末尾（不是 `insert(0)`）：
+/// `.agents` 在沙箱里可写，放最前面就等于让 agent 用一个同名文件遮住 stdlib
+/// 模块；追加后 `import tools.<server>` 仍然通，标准库优先。
+pub const AGENTS_PATH_ENV: &str = "ROOSTBOT_AGENTS_PATH";
 /// 控制面 RPC 地址 / bearer token 环境变量。
 pub const RPC_URL_ENV: &str = "ROOSTBOT_RPC_URL";
 pub const RPC_TOKEN_ENV: &str = "ROOSTBOT_RPC_TOKEN";
@@ -806,6 +812,10 @@ pub fn build_env(
         ),
         (TURN_CWD_ENV.to_owned(), sandbox_workspace.to_owned()),
         (SDK_PATH_ENV.to_owned(), sdk_path.to_owned()),
+        (
+            AGENTS_PATH_ENV.to_owned(),
+            format!("{}/.agents", sandbox_workspace.trim_end_matches('/')),
+        ),
         ("PYTHONPATH".to_owned(), sdk_path.to_owned()),
         (CAPABILITIES_ENV.to_owned(), capabilities.to_csv()),
         // 无显示环境下的 matplotlib：画图落文件，不进上下文（契约验收 3）。
@@ -1671,6 +1681,12 @@ _SDK = os.environ.get("ROOSTBOT_SDK_PATH")
 if _SDK and _SDK not in sys.path:
     sys.path.insert(0, _SDK)
 
+# 工作区 MCP overlay：`import tools.<server>`（T3）。追加到末尾而不是插到最前，
+# 因为 `.agents/` 在沙箱里可写——放到 stdlib 前面会被同名文件遮住。
+_AGENTS = os.environ.get("ROOSTBOT_AGENTS_PATH")
+if _AGENTS and os.path.isdir(_AGENTS) and _AGENTS not in sys.path:
+    sys.path.append(_AGENTS)
+
 _CWD = os.environ.get("ROOSTBOT_TURN_CWD")
 if _CWD:
     try:
@@ -1700,7 +1716,12 @@ def _deny(reason):
 
 def _guard(event, args):
     if event == "open" and len(args) >= 2:
-        mode = args[1]
+        target, mode = args[0], args[1]
+        # 只审"按路径打开"：`open(fd: int, "w")` 是把一个已经打开的 fd 包一层，
+        # subprocess 的管道就是这么写的。该 fd 的权限在最初 open(path) 时已经审过；
+        # 按 fd 再审会把所有 stdio 子进程（MCP server 就是）误判成写文件。
+        if isinstance(target, int):
+            return
         if isinstance(mode, str) and any(flag in mode for flag in "wax+"):
             if "fs:write:workspace" not in _CAPABILITIES:
                 _deny("fs:write:workspace 未在 capabilities 中声明（本次运行只读工作区）")
@@ -2118,6 +2139,7 @@ print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
             "LANG",
             TURN_CWD_ENV,
             SDK_PATH_ENV,
+            AGENTS_PATH_ENV,
             CAPABILITIES_ENV,
         ] {
             assert!(keys.contains(&required), "缺 {required}: {keys:?}");
@@ -2653,5 +2675,13 @@ write_file("out.txt", "x")
             "声明了 net:<name> 就要放行出网（否则能力形同虚设）"
         );
         assert!(source.contains("ROOSTBOT_SDK_PATH"));
+        // T3：`tools` 包在 `.agents` 上；追加而不是插到最前（可写目录不能遮 stdlib）。
+        assert!(source.contains("ROOSTBOT_AGENTS_PATH"));
+        assert!(source.contains("sys.path.append(_AGENTS)"));
+        // stdio MCP server 要 spawn 子进程：按 fd 包一层的 open 不能算写文件。
+        assert!(
+            source.contains("isinstance(target, int)"),
+            "把 pipe fd 的 open 当写文件会禁掉所有 stdio MCP 子进程"
+        );
     }
 }

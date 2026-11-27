@@ -22,6 +22,8 @@ roostbot-db = { workspace = true }
 roostbot-providers = { workspace = true }
 # 文件接口复用 LocalFs（路径校验与写策略只有一套实现）；run_command 的接线在工具层。
 roostbot-tools = { workspace = true }
+# MCP overlay 生成（T3）：工作区 wrapper / 配置 / 并集账本。
+roostbot-mcp-overlay = { workspace = true }
 roostbot-policy = { workspace = true }
 # 控制面只认 SandboxProvider，工具层只认 ExecServer（见 docs/design/sandbox-providers.md）。
 roostbot-exec = { workspace = true }

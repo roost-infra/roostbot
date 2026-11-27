@@ -1,0 +1,37 @@
+[package]
+name = "roostbot-mcp-overlay"
+description = "工作区 MCP overlay 生成：机器级 wrapper 并集 + 工作区符号链接 + 沙箱内 flock reconcile。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# 工具名折叠的唯一实现（NFKC + strip + casefold）：wrapper 去重与 T1 快照/绑定共用。
+roostbot-core = { workspace = true }
+# 远端 provider（docker/daytona）的两次往返之一：批量写文件与 exec。
+roostbot-exec = { workspace = true }
+# 写文件的沙箱策略（与 `ExecServer::write_file` 的既有约定一致）。
+roostbot-policy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# 安装器跑本地 reconcile 用（进程 + 文件系统）；库本身不改全局状态。
+tokio = { workspace = true, features = ["process", "fs"] }
+# 幂等：生成输入的指纹（版本没变就跳过上传）。
+sha2 = { workspace = true }
+# 沙箱内 reconcile 脚本走 base64 包进 `python3 -c`，避免 shell 引号。
+base64 = { workspace = true }
+# args 文件的唯一名字（同一次安装重试不会互相覆盖）。
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# PTC 的 bootstrap/sitecustomize：验证 `execute_code` 里也能 `import tools.<server>`。
+roostbot-tools = { workspace = true }

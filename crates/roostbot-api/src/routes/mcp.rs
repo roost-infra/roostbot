@@ -523,6 +523,9 @@ pub async fn create_server(
     ensure_secret_refs(&state, workspace_id, &draft.env_refs, &draft.header_refs).await?;
 
     let server = state.stores.mcp.create_server(workspace_id, draft).await?;
+    // overlay 触发点：配置变更后让沙箱里的 wrapper/config 跟上来（best-effort，
+    // 失败不阻塞配置写入；下一次 trigger 会重试）。
+    crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
     let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers/{name}");
     Ok(created_response(&location, Json(ServerView::of(&server))))
 }
@@ -595,6 +598,7 @@ pub async fn update_server(
         .mcp
         .update_server(workspace_id, &name, draft)
         .await?;
+    crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
     Ok(Json(ServerView::of(&server)))
 }
 
@@ -606,6 +610,8 @@ pub async fn delete_server(
 ) -> Result<StatusCode, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     state.stores.mcp.delete_server(workspace_id, &name).await?;
+    // 删除同样要重建 overlay：反注册后链接/文档/配置条目都必须消失。
+    crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -628,6 +634,7 @@ pub async fn set_server_enabled(
         .mcp
         .set_enabled(workspace_id, &name, enabled)
         .await?;
+    crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
     Ok(Json(ServerView::of(&server)))
 }
 
@@ -693,6 +700,7 @@ pub async fn import_servers(
         .mcp
         .create_servers(workspace_id, drafts)
         .await?;
+    crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
     let views: Vec<ServerView> = created.iter().map(ServerView::of).collect();
     let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers");
     Ok(created_response(&location, Json(views)))
