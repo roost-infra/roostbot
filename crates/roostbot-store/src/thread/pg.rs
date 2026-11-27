@@ -105,6 +105,49 @@ impl ThreadStore for PgThreadStore {
         })
     }
 
+    async fn load_thread(&self, thread_id: ThreadId) -> Result<Option<Thread>, StoreError> {
+        let row = ThreadRepo::get(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(row.as_ref().map(thread_from_row))
+    }
+
+    async fn load_tail(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<StoredThread, StoreError> {
+        let Some(row) = ThreadRepo::get(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        else {
+            return Err(StoreError::NotFound(thread_id));
+        };
+        let mut items = ItemRepo::list_tail(&self.pool, thread_id, limit)
+            .await
+            .map_err(|err| db_error(&err))?;
+        // 会话级 system 可能早于窗口：补在最前（与内存实现的 `tail_window` 一致）。
+        let first_system = ItemRepo::first_system(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        if let Some(system) = first_system
+            && items.first().is_none_or(|item| item.id != system.id)
+        {
+            items.insert(0, system);
+        }
+        Ok(StoredThread {
+            thread: Some(thread_from_row(&row)),
+            turns: Vec::new(),
+            items,
+        })
+    }
+
+    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
+        ItemRepo::last_system_text(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError> {
         match event {
             // turn 没有独立的表：起跑时保证 run 行存在（items.run_id 有外键）。
@@ -116,6 +159,11 @@ impl ThreadStore for PgThreadStore {
             }
             ThreadEvent::ItemUpserted { run_id, item } => {
                 ItemRepo::upsert(&self.pool, thread_id, run_id, &item)
+                    .await
+                    .map_err(|err| db_error(&err))
+            }
+            ThreadEvent::ItemsUpserted { run_id, items } => {
+                ItemRepo::upsert_many(&self.pool, thread_id, run_id, &items)
                     .await
                     .map_err(|err| db_error(&err))
             }

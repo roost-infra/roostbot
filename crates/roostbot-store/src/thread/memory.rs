@@ -16,6 +16,9 @@ use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::{Item, Thread, Turn};
 use uuid::Uuid;
 
+use roostbot_protocol::ItemKind;
+
+use super::tail_window;
 use super::{
     DeleteOutcome, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
 };
@@ -73,6 +76,24 @@ impl MemoryThreadStore {
     }
 }
 
+/// 按 id upsert 一条 item：已存在的只更新内容、**不改 seq**；新的才分配序号。
+fn upsert_item(entry: &mut MemoryThread, item: Item) {
+    if let Some(existing) = entry
+        .items
+        .iter_mut()
+        .find(|existing| existing.id == item.id)
+    {
+        let seq = existing.seq;
+        *existing = item;
+        existing.seq = seq;
+    } else {
+        entry.next_seq += 1;
+        let mut item = item;
+        item.seq = Some(entry.next_seq);
+        entry.items.push(item);
+    }
+}
+
 #[async_trait]
 impl ThreadStore for MemoryThreadStore {
     async fn create(&self, thread: Thread, user_id: &str) -> Result<(), StoreError> {
@@ -118,6 +139,45 @@ impl ThreadStore for MemoryThreadStore {
         })
     }
 
+    async fn load_thread(&self, thread_id: ThreadId) -> Result<Option<Thread>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .and_then(|entry| entry.thread.clone()))
+    }
+
+    async fn load_tail(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<StoredThread, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        let items = tail_window(&entry.items, limit);
+        Ok(StoredThread {
+            thread: entry.thread.clone(),
+            turns: entry.turns.clone(),
+            items,
+        })
+    }
+
+    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .and_then(|entry| {
+                entry.items.iter().rev().find_map(|item| match &item.kind {
+                    ItemKind::SystemMessage { text } => Some(text.clone()),
+                    _ => None,
+                })
+            }))
+    }
+
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads.entry(thread_id).or_default();
@@ -137,23 +197,12 @@ impl ThreadStore for MemoryThreadStore {
                     entry.turns.push(turn);
                 }
             }
-            ThreadEvent::ItemUpserted { item, .. } => {
-                if let Some(existing) = entry
-                    .items
-                    .iter_mut()
-                    .find(|existing| existing.id == item.id)
-                {
-                    // seq 是首次插入时分配的，更新不改它。
-                    let seq = existing.seq;
-                    *existing = item;
-                    existing.seq = seq;
-                } else {
-                    entry.next_seq += 1;
-                    let mut item = item;
-                    item.seq = Some(entry.next_seq);
-                    entry.items.push(item);
+            ThreadEvent::ItemsUpserted { items, .. } => {
+                for item in items {
+                    upsert_item(entry, item);
                 }
             }
+            ThreadEvent::ItemUpserted { item, .. } => upsert_item(entry, item),
             ThreadEvent::TurnFinished {
                 turn_id, status, ..
             } => {

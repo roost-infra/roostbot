@@ -101,9 +101,9 @@ pub use subagent::{
     SubAgentStatus, SubAgentStore, SubAgentStoreError,
 };
 pub use thread::{
-    DeleteOutcome, HistoryProjection, MemoryThreadStore, PgThreadStore, ProjectionPolicy,
-    RetentionPolicy, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
-    TurnView,
+    DeleteOutcome, HistoryProjection, MemoryThreadStore, PROJECTION_WINDOW_ITEMS, PgThreadStore,
+    ProjectionPolicy, RetentionPolicy, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
+    ThreadSummary, TurnRun, TurnView,
 };
 pub use thread_meta::{
     Feedback, MemoryThreadMetaStore, NewFeedback, NewWakeup, PgThreadMetaStore, ThreadMetaStore,

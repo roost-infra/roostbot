@@ -73,6 +73,15 @@ pub enum ThreadEvent {
         run_id: RunId,
         item: Item,
     },
+    /// **同一批** item（一次事务写多条）。
+    ///
+    /// 为什么需要：一个回合会产出几十条 item，逐条 `append` 就是几十个事务
+    /// （每条 0.7ms 实测）。写路径本来就在独立 writer 任务里，天然适合攒批：
+    /// 一次事务里分配连续的 seq、一次多行 insert。
+    ItemsUpserted {
+        run_id: RunId,
+        items: Vec<Item>,
+    },
     TurnFinished {
         run_id: RunId,
         turn_id: roostbot_core::TurnId,
@@ -84,12 +93,40 @@ pub enum ThreadEvent {
         usage: Option<roostbot_core::Usage>,
     },
 }
+/// 投影窗口：`load_tail` 默认读多少条 item。
+///
+/// 与 [`ProjectionPolicy::default`] 的 `max_messages`（2000）对齐并留 200 条余量：
+/// 投影本来就会把更早的回合裁掉，读 5000 条再丢 3000 条是纯浪费（实测 32ms / 1.6MB）。
+pub const PROJECTION_WINDOW_ITEMS: usize = 2_200;
+
 /// 存储接口。实现可以是 Postgres、本地文件，或对另一个服务的 RPC。
 #[async_trait::async_trait]
 pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 幂等创建线程（已存在则保留原 owner，刷新 `updated_at`）。
     async fn create(&self, thread: Thread, user_id: &str) -> Result<(), StoreError>;
+
+    /// 全量读（UI 历史、管理用途）。**不要**在"每回合起跑"路径上用它。
     async fn load(&self, thread_id: ThreadId) -> Result<StoredThread, StoreError>;
+
+    /// 只读线程元数据（不带 items）：起跑前的存在性/设置检查用。
+    async fn load_thread(&self, thread_id: ThreadId) -> Result<Option<Thread>, StoreError>;
+
+    /// **投影窗口**：会话级 system（第一条）+ 最近 `limit` 条 item，按 seq 升序。
+    ///
+    /// 模型每回合要的是"能投影成上下文的那一段"，不是整条线程。长线程上
+    /// `load` 会读满 5000 条（~1.6MB / 32ms），而投影只保留最近 2000 条消息——
+    /// 这个方法是把浪费掉的那部分砍掉。UI 的分页仍走 [`Self::load`]。
+    async fn load_tail(
+        &self,
+        thread_id: ThreadId,
+        limit: usize,
+    ) -> Result<StoredThread, StoreError>;
+
+    /// 最后一条会话级 system 的正文（技能清单去重用，单条查询）。
+    ///
+    /// 单独一个方法而不是 `load`：`sync_session_system` 只要这一个字符串，
+    /// 为它读整条线程不值得。
+    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError>;
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError>;
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError>;
 
@@ -1081,5 +1118,91 @@ mod tests {
             sticky_changes * 4 < legacy_changes,
             "粘性必须显著减少头部变动（{sticky_changes} vs {legacy_changes}）"
         );
+    }
+}
+
+/// 取"会话级 system（第一条）+ 最近 `limit` 条 item"，按 seq 升序。
+///
+/// 两个 store 实现共用：内存直接切数组，PG 用 `order by seq desc limit`，
+/// 但**语义必须一致**（包括那条 system 不能被窗口挤掉）。
+pub(crate) fn tail_window(items: &[Item], limit: usize) -> Vec<Item> {
+    let Some(first_system) = items
+        .iter()
+        .find(|item| matches!(item.kind, ItemKind::SystemMessage { .. }))
+    else {
+        return items[items.len().saturating_sub(limit)..].to_vec();
+    };
+    let start = items.len().saturating_sub(limit);
+    let mut window: Vec<Item> = items[start..].to_vec();
+    // 会话级 system 不在窗口里时补在最前（它是模型上下文的头部，丢了就换身份）。
+    if window.first().is_none_or(|item| item.id != first_system.id) {
+        window.insert(0, first_system.clone());
+    }
+    window
+}
+
+#[cfg(test)]
+mod tail_window_tests {
+    use roostbot_core::{ItemId, TurnId};
+    use roostbot_protocol::{Item, ItemKind, ItemStatus};
+
+    use super::tail_window;
+
+    fn user(text: &str) -> Item {
+        Item {
+            seq: None,
+            id: ItemId::now(),
+            turn_id: TurnId::now(),
+            status: ItemStatus::Completed,
+            kind: ItemKind::UserMessage {
+                text: text.to_owned(),
+            },
+        }
+    }
+
+    fn system(text: &str) -> Item {
+        Item {
+            seq: None,
+            id: ItemId::now(),
+            turn_id: TurnId::now(),
+            status: ItemStatus::Completed,
+            kind: ItemKind::SystemMessage {
+                text: text.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn keeps_the_tail_when_it_fits() {
+        let items: Vec<Item> = (0..10).map(|i| user(&i.to_string())).collect();
+        let window = tail_window(&items, 4);
+        assert_eq!(window.len(), 4);
+        assert_eq!(window.last().unwrap().id, items.last().unwrap().id);
+    }
+
+    #[test]
+    fn always_keeps_the_session_system() {
+        let mut items = vec![system("会话头")];
+        items.extend((0..10).map(|i| user(&i.to_string())));
+        let window = tail_window(&items, 3);
+        // 1 条 system + 3 条尾部
+        assert_eq!(window.len(), 4);
+        assert!(matches!(&window[0].kind, ItemKind::SystemMessage { text } if text == "会话头"));
+        assert_eq!(window.last().unwrap().id, items.last().unwrap().id);
+    }
+
+    #[test]
+    fn system_inside_the_window_is_not_duplicated() {
+        let items = vec![user("旧"), system("头"), user("a"), user("b")];
+        let window = tail_window(&items, 3);
+        assert_eq!(window.len(), 3);
+        assert!(matches!(&window[0].kind, ItemKind::SystemMessage { .. }));
+    }
+
+    #[test]
+    fn no_system_means_plain_tail() {
+        let items: Vec<Item> = (0..5).map(|i| user(&i.to_string())).collect();
+        assert_eq!(tail_window(&items, 2).len(), 2);
+        assert_eq!(tail_window(&[], 2).len(), 0);
     }
 }

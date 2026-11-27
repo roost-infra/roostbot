@@ -77,8 +77,9 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
 
     // 先读线程设置：线程可能还不存在（首次发消息），NotFound 视为新建。
     // 模型校验失败（400）不该建线程，所以 create 放到校验之后。
-    let stored_thread = match state.stores.thread.load(thread_id).await {
-        Ok(stored) => stored.thread,
+    // 起跑前只需要元数据（设置/存在性），不读 items——那会为每回合多读最多 5000 条。
+    let stored_thread = match state.stores.thread.load_thread(thread_id).await {
+        Ok(thread) => thread,
         Err(roostbot_store::StoreError::NotFound(_)) => {
             // 「已软删」不能当成「首次创建」：否则给已删除的线程发消息会复活它。
             if state.stores.thread.deleted(thread_id).await? {
