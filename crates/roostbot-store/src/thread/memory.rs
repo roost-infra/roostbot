@@ -86,7 +86,10 @@ impl ThreadStore for MemoryThreadStore {
         // 已存在时保留原来的 title（POST 只带 id，不带 title）。
         match entry.thread.as_mut() {
             Some(existing) if thread.title.is_none() => {
-                existing.parent_thread_id = thread.parent_thread_id;
+                // 与 PG 的 `on conflict` 一致：`parent_thread_id` 只在首次插入时写入。
+                // 子代理在后续回合会再走一次 `create`（`start_turn` 不带 parent），
+                // 这里若直接覆盖就把父子关联丢了。
+                existing.parent_thread_id = thread.parent_thread_id.or(existing.parent_thread_id);
                 existing.updated_at.clone_from(&entry.updated_at);
             }
             _ => {
@@ -269,6 +272,25 @@ impl ThreadStore for MemoryThreadStore {
         thread.bot_id = Some(roostbot_core::BotId::from_uuid(bot_id));
         entry.thread = Some(thread);
         entry.stamps += 1;
+        Ok(true)
+    }
+
+    async fn detach_parent(&self, thread_id: ThreadId) -> Result<bool, StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let Some(entry) = threads
+            .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+        else {
+            return Ok(false);
+        };
+        let Some(thread) = entry.thread.as_mut() else {
+            return Ok(false);
+        };
+        if thread.parent_thread_id.take().is_none() {
+            return Ok(false);
+        }
+        entry.updated_at = now();
+        thread.updated_at.clone_from(&entry.updated_at);
         Ok(true)
     }
 

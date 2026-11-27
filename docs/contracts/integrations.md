@@ -182,16 +182,22 @@ share_links (
 
 ---
 
-## 5. subagents（引擎子代理，只读）
+## 5. subagents（引擎子代理）
 
 子代理**就是另一个线程**（ADR 0006：`threads.parent_thread_id` 一列就够），
-所以没有新表，也没有写接口：
+另有一张**运行登记表**（迁移 0026）只记短名字 `sa-…`、并发槽位、深度与终态。
+真实 spawner 的接线见 ADR 0016。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/subagents` | 列出 `parent_thread_id` 非空的线程（`?parent_thread_id=`、`?limit=`） |
-| `GET` | `/api/v1/subagents/{name}` | 查一个子代理（`name` = 子代理线程 id） |
+| `GET` | `/api/v1/subagents/{name}` | 查一个子代理 |
 | `GET` | `/api/v1/subagents/{name}/turns` | 该子代理的回合与 items |
+| `PUT` | `/api/v1/subagents/{name}` | 取消（等价 `close`）；已结束 → `200 {status:"finished"}` |
+| `DELETE` | `/api/v1/subagents/{name}` | 移除：取消 + 断开关联（不删子线程），`204` |
+
+`{name}` 接受两种形状：spawn 返回的短名字（`sa-xxxxxxxx`）或子代理**线程 id**
+（批次 9a 的旧形状）。
 
 ```jsonc
 {
@@ -207,13 +213,20 @@ share_links (
 }
 ```
 
+`PUT` 的回答：
+
+```jsonc
+{ "name": "sa-1a2b3c4d", "thread_id": "…", "status": "cancelled", "run_id": "…" }
+// 已结束（幂等）：{ "status": "finished", "run_id": null }
+// 在跑但取消 flag 不在本进程：409 {"detail":{"code":"subagent_busy"}}
+```
+
+`DELETE` 只清 `threads.parent_thread_id` 并删登记行：GET 列表里不再出现，但
+`GET /threads/{子线程 id}` 仍然 200（历史是事实）。
+
 - 归属过滤在存储层（`ThreadStore::list_children` 带 `user_id`）：跨用户列子代理等于
   泄露别人的对话，所以不能靠 handler 事后筛；
-- 不是子代理 / 不是自己的 → 404 `subagent_not_found`（不区分"格式错"与"不存在"）；
-- **契约里的 `PUT` / `DELETE /subagents/{name}` 本批不做**：子代理由引擎按回合临时派生，
-  不是用户可编辑的配置对象，做成可写等于凭空造一套没有数据模型的配置面。
-  路由表只注册 `GET`，写请求自然 405；
-- v1 的 `name` 就是线程 id（没有单独的"名字"列，`role` 也还没落到线程上）。
+- 不是子代理 / 不是自己的 → 404 `subagent_not_found`（不区分"格式错"与"不存在"）。
 
 ---
 

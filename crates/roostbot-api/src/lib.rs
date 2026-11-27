@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod signing;
 pub mod skills_fs;
 pub mod state;
+pub mod subagent_spawner;
 pub mod thread_lifecycle;
 pub mod turn;
 pub mod workspace_copy;

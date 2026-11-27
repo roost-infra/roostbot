@@ -30,6 +30,13 @@ fn to_tool_error(err: SubAgentError) -> ToolError {
         SubAgentError::Spawn(reason) | SubAgentError::Transport(reason) => {
             ToolError::Failed(reason)
         }
+        // 上限是正常拒绝：模型应当缩小任务或等已有子代理结束，而不是让回合失败。
+        SubAgentError::Limit { limit } => {
+            ToolError::Refused(format!("子代理并发已达上限（limit={limit}）"))
+        }
+        SubAgentError::Depth { max_depth } => {
+            ToolError::Refused(format!("子代理递归深度已达上限（max_depth={max_depth}）"))
+        }
     }
 }
 
@@ -327,6 +334,19 @@ mod tests {
         async fn close(&self, _handle: &SubAgentHandle) -> Result<(), SubAgentError> {
             self.closed.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        async fn result(&self, _handle: &SubAgentHandle) -> Result<WaitOutcome, SubAgentError> {
+            Ok(WaitOutcome::Completed {
+                summary: "已找到 3 处调用点".to_owned(),
+            })
+        }
+
+        async fn list(
+            &self,
+            _parent_thread_id: ThreadId,
+        ) -> Result<Vec<SubAgentHandle>, SubAgentError> {
+            Ok(Vec::new())
         }
     }
 

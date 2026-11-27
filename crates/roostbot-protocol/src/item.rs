@@ -52,6 +52,20 @@ pub enum ItemKind {
     Plan { steps: Vec<PlanStep> },
     /// 错误（回合级）。
     Error { message: String },
+    /// 子代理结束的完成通知（写入**父线程**）。
+    ///
+    /// 子代理本身是另一条 thread（ADR 0006）：它有自己的 item 流，父线程只收到
+    /// 这一条"结案摘要"。`serde(default)` 让缺少新字段的旧帧仍然可读
+    /// （加变体是兼容变更：旧前端按未知类型忽略）。
+    SubAgentResult {
+        /// 子代理线程 id（父线程据此跳转 / 关联）。
+        child_thread_id: ThreadId,
+        /// 终态：`completed` / `failed` / `cancelled`。
+        status: String,
+        /// 最后一次 agent_message 的文本（没有正文时为空串）。
+        #[serde(default)]
+        summary: String,
+    },
     /// 交棒（hand-off）出去的命令的输出。
     ///
     /// `run_command` 超过等待上限时**不杀**命令：它写一行 `command_jobs` 并立刻返回
@@ -92,6 +106,7 @@ impl ItemKind {
             Self::ApprovalRequest { .. } => "approval_request",
             Self::Error { .. } => "error",
             Self::CommandOutput { .. } => "command_output",
+            Self::SubAgentResult { .. } => "sub_agent_result",
         }
     }
 
@@ -294,6 +309,33 @@ mod tests {
             "结束帧必须带 exit_code"
         );
         assert_eq!(done.type_name(), "command_output");
+    }
+
+    /// 批次 6c：子代理完成通知。`summary` 可缺省（旧帧 / 只关心终态的来源）。
+    #[test]
+    fn sub_agent_result_round_trips_and_tolerates_missing_summary() {
+        let child = ThreadId::now();
+        let done = ItemKind::SubAgentResult {
+            child_thread_id: child,
+            status: "completed".into(),
+            summary: "PE 24x".into(),
+        };
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["type"], "sub_agent_result");
+        assert_eq!(json["status"], "completed");
+        assert_eq!(serde_json::from_value::<ItemKind>(json).unwrap(), done);
+        assert_eq!(done.type_name(), "sub_agent_result");
+
+        let partial: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "sub_agent_result",
+            "child_thread_id": child,
+            "status": "cancelled",
+        }))
+        .expect("缺少 summary 的帧应可读");
+        assert!(matches!(
+            partial,
+            ItemKind::SubAgentResult { summary, .. } if summary.is_empty()
+        ));
     }
 
     #[test]

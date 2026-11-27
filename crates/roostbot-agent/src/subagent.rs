@@ -88,6 +88,12 @@ pub enum SubAgentError {
     Spawn(String),
     #[error("子代理通信失败: {0}")]
     Transport(String),
+    /// 同一父线程的在跑子代理已达上限（`limit` 同时回给模型和 HTTP 面）。
+    #[error("子代理并发已达上限（limit={limit}）")]
+    Limit { limit: usize },
+    /// 递归深度超限：子代理**不能再派生**超过 `max_depth` 层。
+    #[error("子代理递归深度已达上限（max_depth={max_depth}）")]
+    Depth { max_depth: u32 },
 }
 
 /// 谁来真正跑子代理。由 runtime 实现（引擎 + 数据库 + 事件转发）。
@@ -109,6 +115,15 @@ pub trait SubAgentSpawner: Send + Sync + std::fmt::Debug {
 
     /// 请求停止。已结束视为成功（幂等）。
     async fn close(&self, handle: &SubAgentHandle) -> Result<(), SubAgentError>;
+
+    /// 取最终回复。仍在跑时返回 [`WaitOutcome::TimedOut`]（不阻塞）。
+    ///
+    /// 没有默认实现是刻意的：真实实现必须能回答"现在的结果是什么"，
+    /// 否则 `GET /subagents/{name}` 之类只能编一个答案。
+    async fn result(&self, handle: &SubAgentHandle) -> Result<WaitOutcome, SubAgentError>;
+
+    /// 该父线程派生的全部子代理（按创建时间排序）。
+    async fn list(&self, parent_thread_id: ThreadId) -> Result<Vec<SubAgentHandle>, SubAgentError>;
 }
 
 /// 发起 spawn 的上下文：工具只知道自己所在的线程/回合。
@@ -265,6 +280,19 @@ mod tests {
         async fn close(&self, _handle: &SubAgentHandle) -> Result<(), SubAgentError> {
             self.closed.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        async fn result(&self, _handle: &SubAgentHandle) -> Result<WaitOutcome, SubAgentError> {
+            Ok(WaitOutcome::Completed {
+                summary: "done".to_owned(),
+            })
+        }
+
+        async fn list(
+            &self,
+            _parent_thread_id: ThreadId,
+        ) -> Result<Vec<SubAgentHandle>, SubAgentError> {
+            Ok(Vec::new())
         }
     }
 

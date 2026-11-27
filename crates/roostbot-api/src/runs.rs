@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use roostbot_core::{RunId, ThreadId};
-use roostbot_protocol::Frame;
+use roostbot_protocol::{Frame, Notification};
 use tokio::sync::broadcast;
 
 /// 广播缓冲：够客户端慢一拍而不丢帧；再多说明客户端已经跟不上了。
@@ -69,6 +69,26 @@ impl RunHub {
             // 无人订阅时 send 会失败，忽略即可。
             let _ = entry.sender.send(frame);
         }
+    }
+
+    /// 追加一条**运行期之外**的通知（子代理完成通知写父线程）并广播。
+    ///
+    /// `seq` 由 hub 分配：调用方拿不到 `WireMapper`，但帧的游标必须单调。
+    /// 通道已经退役（回合结束超过保留期）时返回 `None`，调用方只落库即可。
+    pub fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
+        let mut inner = self.inner.lock().expect("run 表锁未被毒化");
+        let entry = inner.get_mut(&run_id)?;
+        let seq = entry
+            .frames
+            .last()
+            .map_or(1, |frame| frame.seq.saturating_add(1));
+        let frame = Frame::new(run_id, entry.thread_id, seq, notification);
+        if entry.frames.len() >= MAX_RETAINED_FRAMES {
+            entry.frames.remove(0);
+        }
+        entry.frames.push(frame.clone());
+        let _ = entry.sender.send(frame.clone());
+        Some(frame)
     }
 
     /// 订阅：先给回放（`seq > after`），再给实时。

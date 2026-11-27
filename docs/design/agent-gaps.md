@@ -11,7 +11,7 @@
 |---|---|---|
 | `Model` | 只有 `ScriptedModel`（背台词） | 接不了真模型 |
 | `Tool` | 只有 `update_plan` + 5 个 subagent 工具 | 不会读文件、不会跑命令、不会产出制品 |
-| `SubAgentSpawner` | 只有测试用 `FakeSpawner` | 4 个 subagent 工具调了没有真执行者 |
+| `SubAgentSpawner` | 真实实现（有数据库时）/ `FakeSubAgentSpawner`（内存模式） | 4 个 subagent 工具接上 `turn::start_turn`（ADR 0016） |
 | `ApprovalBroker` | 只有 `DenyAllBroker` | 所有审批一律拒绝 |
 | `ExecServer` | `LocalExecServer` 明确拒绝执行 | 没有命令执行能力 |
 

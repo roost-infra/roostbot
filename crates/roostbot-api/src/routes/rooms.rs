@@ -573,6 +573,16 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
             .collect::<Vec<_>>()
             .join("; "),
         ItemKind::Error { message } => message.clone(),
+        // 子代理的完成通知：房间消息只回显一行结论。
+        ItemKind::SubAgentResult {
+            status, summary, ..
+        } => {
+            if summary.is_empty() {
+                format!("子代理 {status}")
+            } else {
+                format!("子代理 {status}: {summary}")
+            }
+        }
         // 交棒命令的回写：房间消息是"状态"类，只回显一行摘要。
         ItemKind::CommandOutput {
             status,

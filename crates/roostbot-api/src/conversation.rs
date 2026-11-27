@@ -287,6 +287,17 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             registry.register(Arc::new(tool));
             engine_tool_timeout = Some(crate::sandbox::engine_tool_timeout(command_wait));
         }
+        // 子代理工具（批次 6c）：有数据库才装配真实 spawner——内存存储随进程
+        // 消亡，"后台子回合"没有可恢复的语义，所以保持占位实现。
+        let spawner: Arc<dyn roostbot_agent::SubAgentSpawner> = if state.db.is_some() {
+            Arc::new(crate::subagent_spawner::RealSubAgentSpawner::from_state(
+                state.clone(),
+            ))
+        } else {
+            Arc::new(crate::subagent_spawner::FakeSubAgentSpawner)
+        };
+        let subagents = Arc::new(roostbot_agent::SubAgentHub::new(spawner));
+        let registry = roostbot_tools::with_subagent_tools(registry, subagents);
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, 4);
