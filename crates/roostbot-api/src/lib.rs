@@ -22,6 +22,7 @@ pub mod frame_bus;
 pub mod inbox;
 pub mod integrations;
 pub mod market;
+pub mod market_tools;
 pub mod mcp_direct;
 pub mod mcp_overlay;
 pub mod mcp_surface;
