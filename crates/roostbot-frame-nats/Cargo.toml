@@ -1,0 +1,11 @@
+[package]
+name = "roostbot-frame-nats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roostbot-frame = { workspace = true }
+roostbot-core = { workspace = true }
+roostbot-protocol = { workspace = true }
+tokio = { workspace = true }

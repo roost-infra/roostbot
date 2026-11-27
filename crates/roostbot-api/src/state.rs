@@ -239,6 +239,8 @@ pub struct AppState {
 
 /// [`AppState`] 的构造器：字段都自带默认值，调用方只覆盖关心的那几个。
 pub struct AppStateBuilder {
+    /// 帧总线（按配置构造；`None` = 内存实现）。
+    frames: Option<RunHub>,
     settings: Settings,
     db: Option<PgPool>,
     admission: Admission,
@@ -463,6 +465,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// 注入按配置构造好的帧总线（启动期由 `Runs::from_settings` 产生）。
+    #[must_use]
+    pub fn with_frames(mut self, frames: RunHub) -> Self {
+        self.frames = Some(frames);
+        self
+    }
+
     /// 显式注入 PTC 运行账本（测试用内存实现；生产由 `db` 自动构造）。
     #[must_use]
     pub fn with_ptc_runs(mut self, runs: Arc<dyn PtcRunStore>) -> Self {
@@ -593,7 +602,7 @@ impl AppStateBuilder {
             settings: Arc::new(self.settings),
             db: self.db,
             admission: self.admission,
-            runs: RunHub::new(),
+            runs: self.frames.unwrap_or_default(),
             cancels: Cancels::new(),
             stores,
             integrations: self
@@ -701,6 +710,7 @@ impl AppState {
     #[must_use]
     pub fn builder(settings: Settings, db: Option<PgPool>) -> AppStateBuilder {
         AppStateBuilder {
+            frames: None,
             settings,
             db,
             admission: Admission::from_env(),

@@ -82,6 +82,46 @@ pub struct IntegrationSettings {
     pub calendar: ProviderSettings,
 }
 
+/// 帧总线后端（`ROOSTBOT_FRAMES`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FramesBackend {
+    /// 进程内（默认）：单进程/单 worker 部署。
+    #[default]
+    Memory,
+    /// Redis Streams：多 worker 共享扇出与回放。
+    Redis,
+    /// NATS JetStream：多 worker，服务端分配序号。
+    Nats,
+}
+
+impl FramesBackend {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Redis => "redis",
+            Self::Nats => "nats",
+        }
+    }
+
+    /// 从环境变量取值的解析（`ROOSTBOT_FRAMES`，缺省 memory）。
+    ///
+    /// # Errors
+    /// 取值未知。
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "memory" | "inproc" => Ok(Self::Memory),
+            "redis" => Ok(Self::Redis),
+            "nats" => Ok(Self::Nats),
+            other => Err(CoreError::Config {
+                key: "ROOSTBOT_FRAMES".to_owned(),
+                reason: format!("未知后端 {other:?}（可用：memory / redis / nats）"),
+            }),
+        }
+    }
+}
+
+/// 运行配置（启动时解析一次，之后只读）。
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub env: Env,

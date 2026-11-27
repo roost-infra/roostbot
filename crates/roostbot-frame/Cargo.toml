@@ -1,0 +1,11 @@
+[package]
+name = "roostbot-frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roostbot-core = { workspace = true }
+roostbot-protocol = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }

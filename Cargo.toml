@@ -18,6 +18,9 @@ members = [
     "crates/roostbot-patch",
     "crates/roostbot-code-mode",
     "crates/roostbot-compaction",
+    "crates/roostbot-frame",
+    "crates/roostbot-frame-redis",
+    "crates/roostbot-frame-nats",
     "crates/roostbot-api",
     "apps/server",
     "apps/worker",
@@ -50,6 +53,9 @@ roostbot-sandbox = { path = "crates/roostbot-sandbox" }
 roostbot-patch = { path = "crates/roostbot-patch" }
 roostbot-code-mode = { path = "crates/roostbot-code-mode" }
 roostbot-compaction = { path = "crates/roostbot-compaction" }
+roostbot-frame = { path = "crates/roostbot-frame" }
+roostbot-frame-redis = { path = "crates/roostbot-frame-redis" }
+roostbot-frame-nats = { path = "crates/roostbot-frame-nats" }
 roostbot-api = { path = "crates/roostbot-api" }
 
 # 工具名折叠：完整 case folding（Rust 标准库只有小写，差异表见 roostbot-core）。

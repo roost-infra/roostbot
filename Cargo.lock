@@ -1961,6 +1961,9 @@ dependencies = [
  "roostbot-core",
  "roostbot-db",
  "roostbot-exec",
+ "roostbot-frame",
+ "roostbot-frame-nats",
+ "roostbot-frame-redis",
  "roostbot-mcp-overlay",
  "roostbot-policy",
  "roostbot-protocol",
@@ -2079,6 +2082,36 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "roostbot-frame"
+version = "0.1.0"
+dependencies = [
+ "roostbot-core",
+ "roostbot-protocol",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "roostbot-frame-nats"
+version = "0.1.0"
+dependencies = [
+ "roostbot-core",
+ "roostbot-frame",
+ "roostbot-protocol",
+ "tokio",
+]
+
+[[package]]
+name = "roostbot-frame-redis"
+version = "0.1.0"
+dependencies = [
+ "roostbot-core",
+ "roostbot-frame",
+ "roostbot-protocol",
  "tokio",
 ]
 

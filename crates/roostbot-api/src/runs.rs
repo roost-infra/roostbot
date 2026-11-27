@@ -14,7 +14,7 @@ use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::{Frame, Notification};
 use tokio::sync::broadcast;
 
-use crate::frame_bus::{FrameBus, FrameSubscription};
+use crate::frame_bus::{FrameBus, FrameSubscription, FramesError, FramesSettings};
 
 /// 广播缓冲：够客户端慢一拍而不丢帧；再多说明客户端已经跟不上了。
 const CHANNEL_CAPACITY: usize = 256;
@@ -162,6 +162,30 @@ impl Default for Runs {
 }
 
 impl Runs {
+    /// 按部署配置构造（启动期调用，连不上就快速失败）。
+    ///
+    /// # Errors
+    /// 后端未实现 / 连不上 / 配置缺失。
+    pub async fn from_settings(settings: &FramesSettings) -> Result<Self, FramesError> {
+        use roostbot_core::settings::FramesBackend;
+
+        match settings.backend {
+            FramesBackend::Memory => Ok(Self::new()),
+            FramesBackend::Redis => {
+                let url = settings.url.as_deref().ok_or_else(|| {
+                    FramesError::Config("redis 后端缺少 ROOSTBOT_FRAMES_URL".to_owned())
+                })?;
+                Ok(Self::with_bus(roostbot_frame_redis::connect(url).await?))
+            }
+            FramesBackend::Nats => {
+                let url = settings.url.as_deref().ok_or_else(|| {
+                    FramesError::Config("nats 后端缺少 ROOSTBOT_FRAMES_URL".to_owned())
+                })?;
+                Ok(Self::with_bus(roostbot_frame_nats::connect(url).await?))
+            }
+        }
+    }
+
     /// 进程内实现（默认）。
     #[must_use]
     pub fn new() -> Self {

@@ -62,7 +62,16 @@ async fn main() -> anyhow::Result<()> {
     // 必须快速失败，不能回退到 docker 让第一次开机器才发现（批次 10 的约定）。
     let sandbox = ProviderRegistry::from_settings(&SandboxSettings::from_env())
         .context("构造 sandbox provider 失败")?;
+    // 帧总线：按配置选实现（memory / redis / nats）。连不上就快速失败——
+    // 绝不让第一帧才发现，否则 SSE 会在中途悄悄收不到东西。
+    let frames = roostbot_api::runs::Runs::from_settings(
+        &roostbot_api::frame_bus::FramesSettings::from_env().context("解析帧总线配置失败")?,
+    )
+    .await
+    .context("构造帧总线失败")?;
+    tracing::info!("帧总线就绪");
     let state = AppState::builder(settings.clone(), db.clone())
+        .with_frames(frames)
         .with_secret_box(Arc::new(secrets))
         .with_config_integrations(Arc::new(integrations))
         .with_sandbox_provider(Arc::new(sandbox))

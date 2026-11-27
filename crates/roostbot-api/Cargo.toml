@@ -16,6 +16,9 @@ roostbot-protocol = { workspace = true }
 roostbot-agent = { workspace = true }
 # 上下文压缩：引擎只认 trait，具体策略（摘要/预算）在这个 crate。
 roostbot-compaction = { workspace = true }
+roostbot-frame = { workspace = true }
+roostbot-frame-redis = { workspace = true }
+roostbot-frame-nats = { workspace = true }
 roostbot-store = { workspace = true }
 roostbot-wire = { workspace = true }
 roostbot-db = { workspace = true }
