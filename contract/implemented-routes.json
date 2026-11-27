@@ -997,6 +997,22 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/status"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/history"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/messages"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/tasks/{task_id}/cancel"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/keys"
   },
   {

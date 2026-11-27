@@ -1,6 +1,6 @@
 # 批次 03：线程、回合与审批
 
-> 状态：**已完成** ｜ 契约内路由 32 条：✅ 21 ／ ☐ 2 ／ ⇄ 9 ／ ⊘ 0 ｜
+> 状态：**已完成** ｜ 契约内路由 32 条：✅ 25 ／ ☐ 2 ／ ⇄ 5 ／ ⊘ 0 ｜
 > 依赖：依赖批次 1 的 `workspaces`（线程挂在 home 工作区）
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -43,10 +43,10 @@
 | ✅ | `GET` | `/api/v1/threads/{thread_id}/status` | web/src/pages/ChatAgent/utils/api/messages.ts:356 |
 | ⇄ | `GET` | `/api/v1/threads/{thread_id}/stream` | web/src/pages/ChatAgent/utils/api/messages.ts:710 |
 | ☐ | `POST` | `/api/v1/threads/{thread_id}/summarize` | web/src/pages/ChatAgent/utils/api/threads.ts:288 |
-| ⇄ | `POST` | `/api/v1/threads/{thread_id}/tasks/{task_id}/cancel` | web/src/pages/ChatAgent/utils/api/messages.ts:826 |
-| ⇄ | `GET` | `/api/v1/threads/{thread_id}/tasks/{task_id}/history` | web/src/pages/ChatAgent/utils/api/messages.ts:815 |
-| ⇄ | `POST` | `/api/v1/threads/{thread_id}/tasks/{task_id}/messages` | web/src/pages/ChatAgent/utils/api/messages.ts:767 |
-| ⇄ | `GET` | `/api/v1/threads/{thread_id}/tasks/{task_id}/status` | web/src/pages/ChatAgent/utils/api/messages.ts:797 |
+| ✅ | `POST` | `/api/v1/threads/{thread_id}/tasks/{task_id}/cancel` | web/src/pages/ChatAgent/utils/api/messages.ts:826 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/tasks/{task_id}/history` | web/src/pages/ChatAgent/utils/api/messages.ts:815 |
+| ✅ | `POST` | `/api/v1/threads/{thread_id}/tasks/{task_id}/messages` | web/src/pages/ChatAgent/utils/api/messages.ts:767 |
+| ✅ | `GET` | `/api/v1/threads/{thread_id}/tasks/{task_id}/status` | web/src/pages/ChatAgent/utils/api/messages.ts:797 |
 | ✅ | `GET` | `/api/v1/threads/{thread_id}/turns` | web/src/pages/ChatAgent/utils/api/messages.ts:681 |
 | ✅ | `GET` | `/api/v1/threads/{thread_id}/wakeups` | web/src/pages/ChatAgent/utils/api/threads.ts:104 |
 | ✅ | `POST` | `/api/v1/threads/{thread_id}/wakeups/cancel` | web/src/pages/ChatAgent/utils/api/threads.ts:117 |
