@@ -31,6 +31,32 @@ pub struct ThreadCursor {
     pub id: ThreadId,
 }
 
+/// item 历史游标：`after` / `before` 都是**线程内 `seq`**（不是偏移量），且排他。
+///
+/// - 两个都为 `None` → 最新一页；
+/// - `before = Some(seq)` → 更旧的一页（聊天界面向上加载历史）；
+/// - `after = Some(seq)` → 更新的一页（兼容旧的 `after` 语义）。
+///
+/// 两个同时给是调用方错误：HTTP 层回 400（`cursor_conflict`），存储层不做猜测。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageCursor {
+    pub after: Option<u64>,
+    pub before: Option<u64>,
+}
+
+/// 一页历史：线程元数据 + 本页 item（`seq` 升序）+ 两个方向的相邻游标。
+///
+/// `next_cursor` 用作下一次 `after`，`prev_cursor` 用作下一次 `before`；
+/// 没有更多时是 `None`。游标是**边界 item 的 seq**，下一页从它之后/之前开始
+/// （排他），所以不会重复同一条。
+#[derive(Debug, Clone, Default)]
+pub struct StoredPage {
+    pub thread: Option<Thread>,
+    pub items: Vec<Item>,
+    pub next_cursor: Option<u64>,
+    pub prev_cursor: Option<u64>,
+}
+
 /// 列表行：线程本身 + 生命周期列（协议 `Thread` 不带归档/删除状态）。
 #[derive(Debug, Clone)]
 pub struct ThreadSummary {
@@ -105,7 +131,8 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 幂等创建线程（已存在则保留原 owner，刷新 `updated_at`）。
     async fn create(&self, thread: Thread, user_id: &str) -> Result<(), StoreError>;
 
-    /// 全量读（UI 历史、管理用途）。**不要**在"每回合起跑"路径上用它。
+    /// 全量读（管理 / 导出用途）。**不要**在"每回合起跑"或"打开长线程"路径上用它：
+    /// UI 历史分页走 [`Self::load_page`]，模型上下文走 [`Self::load_tail`]。
     async fn load(&self, thread_id: ThreadId) -> Result<StoredThread, StoreError>;
 
     /// 只读线程元数据（不带 items）：起跑前的存在性/设置检查用。
@@ -115,12 +142,34 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     ///
     /// 模型每回合要的是"能投影成上下文的那一段"，不是整条线程。长线程上
     /// `load` 会读满 5000 条（~1.6MB / 32ms），而投影只保留最近 2000 条消息——
-    /// 这个方法是把浪费掉的那部分砍掉。UI 的分页仍走 [`Self::load`]。
+    /// 这个方法是把浪费掉的那部分砍掉。
     async fn load_tail(
         &self,
         thread_id: ThreadId,
         limit: usize,
     ) -> Result<StoredThread, StoreError>;
+
+    /// **UI 历史分页**：SQL 侧游标分页，只读需要的一页（`limit + 1` 行封顶）。
+    ///
+    /// 这是 `GET /threads/{id}` 的读路径。旧实现先 `load` 整条线程再在内存里
+    /// 切片：5000 条 × 2KB ≈ 1.6MB / 32ms，最后丢掉 98%。这里把切片交给 SQL，
+    /// 长线程打开时间不再随总条数线性增长。
+    ///
+    /// 语义（PG 与内存实现**逐条一致**，由同一组契约测试跑两边）：
+    /// - `after` / `before` 都是排他 seq 游标，HTTP 层不允许同时给（400）；
+    /// - 都不给 → 最新一页（`seq desc limit`，返回时升序）；
+    /// - `before = Some(seq)` → 更旧的一页；
+    /// - `after = Some(seq)` → 更新的一页（与旧的 `after` 切片语义兼容）。
+    ///
+    /// 返回的 `items` **统一按 seq 升序**：`derive_turns` 与前端阅读顺序都依赖它，
+    /// 不因翻页方向而反转。`next_cursor` / `prev_cursor` 指向相邻页的边界 item，
+    /// 没有更多时为 `None`。
+    async fn load_page(
+        &self,
+        thread_id: ThreadId,
+        cursor: PageCursor,
+        limit: usize,
+    ) -> Result<StoredPage, StoreError>;
 
     /// 最后一条会话级 system 的正文（技能清单去重用，单条查询）。
     ///
@@ -236,6 +285,69 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// （两种存储都会在 item 写入时刷新它）。
     async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError>;
 }
+/// 内存实现的分页选择：与 `ItemRepo::list_page` 的 SQL 逐条对应。
+///
+/// 只负责"选哪些行 + 最多 `limit + 1` 行 + 统一升序"；方向标志与游标由
+/// [`finish_page`] 统一收尾，PG / 内存共用同一份逻辑。
+pub(crate) fn select_page_items(items: &[Item], cursor: PageCursor, limit: usize) -> Vec<Item> {
+    let fetch = limit.saturating_add(1);
+    let mut selected: Vec<&Item> = items
+        .iter()
+        .filter(|item| {
+            let seq = item.seq.unwrap_or(0);
+            cursor.after.is_none_or(|after| seq > after)
+                && cursor.before.is_none_or(|before| seq < before)
+        })
+        .collect();
+    if cursor.after.is_some() {
+        // 向后翻（旧 → 新）：取最小的 limit+1 条，多出来的是尾部。
+        selected.sort_by_key(|item| item.seq.unwrap_or(0));
+        selected.truncate(fetch);
+    } else {
+        // 最新一页 / 向前翻（新 → 旧）：取最大的 limit+1 条，再反转成升序。
+        selected.sort_by_key(|item| std::cmp::Reverse(item.seq.unwrap_or(0)));
+        selected.truncate(fetch);
+        selected.reverse();
+    }
+    selected.into_iter().cloned().collect()
+}
+
+/// 把"可能多取一条"的升序行整理成一页：裁掉多取的那条、算相邻游标。
+///
+/// `after` = 本页朝"更新"方向取（即 `cursor.after` 存在）。向后翻时多取的
+/// 一条在升序数组的尾部（更新），否则（无游标 / `before`）在头部（更旧）。
+/// `raw_has_older` / `raw_has_newer` 是相对**裁剪前**页首/页尾算的。
+pub(crate) fn finish_page(
+    mut items: Vec<Item>,
+    raw_has_older: bool,
+    raw_has_newer: bool,
+    after: bool,
+    limit: usize,
+) -> (Vec<Item>, Option<u64>, Option<u64>) {
+    let overfetched = items.len() > limit;
+    if overfetched {
+        if after {
+            items.truncate(limit);
+        } else {
+            items.remove(0);
+        }
+    }
+    // 被裁掉的那条本身就是相邻方向的一行：该方向必然还有更多。
+    let has_older = raw_has_older || (overfetched && !after);
+    let has_newer = raw_has_newer || (overfetched && after);
+    let prev_cursor = if has_older {
+        items.first().and_then(|item| item.seq)
+    } else {
+        None
+    };
+    let next_cursor = if has_newer {
+        items.last().and_then(|item| item.seq)
+    } else {
+        None
+    };
+    (items, next_cursor, prev_cursor)
+}
+
 /// 一个 turn 的视图。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnView {

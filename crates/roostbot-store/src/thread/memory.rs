@@ -20,7 +20,8 @@ use roostbot_protocol::ItemKind;
 
 use super::tail_window;
 use super::{
-    DeleteOutcome, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
+    DeleteOutcome, PageCursor, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
+    ThreadSummary, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -162,6 +163,42 @@ impl ThreadStore for MemoryThreadStore {
             thread: entry.thread.clone(),
             turns: entry.turns.clone(),
             items,
+        })
+    }
+
+    async fn load_page(
+        &self,
+        thread_id: ThreadId,
+        cursor: PageCursor,
+        limit: usize,
+    ) -> Result<StoredPage, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        // 选行与 PG 的 SQL 一一对应：最多 limit+1 条、统一升序。
+        let selected = super::select_page_items(&entry.items, cursor, limit);
+        let lo = selected.first().and_then(|item| item.seq);
+        let hi = selected.last().and_then(|item| item.seq);
+        // 与 SQL 的两个 exists 同义：相对**裁剪前**的页首/页尾判断。
+        let has_older =
+            lo.is_some_and(|lo| entry.items.iter().any(|item| item.seq.unwrap_or(0) < lo));
+        let has_newer =
+            hi.is_some_and(|hi| entry.items.iter().any(|item| item.seq.unwrap_or(0) > hi));
+        // 裁剪与游标计算和 PG 共用同一份收尾逻辑，避免两边漂移。
+        let (items, next_cursor, prev_cursor) = super::finish_page(
+            selected,
+            has_older,
+            has_newer,
+            cursor.after.is_some(),
+            limit,
+        );
+        Ok(StoredPage {
+            thread: entry.thread.clone(),
+            items,
+            next_cursor,
+            prev_cursor,
         })
     }
 

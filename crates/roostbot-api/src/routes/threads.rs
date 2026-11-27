@@ -227,8 +227,9 @@ async fn ensure_existing_thread(
 
 /// `GET /api/v1/threads/{thread_id}`
 ///
-/// 历史即 items：`{ thread, turns, items }`，items 按 `position` 升序。
-/// `turns` 目前只有内存实现会填充（PG 没有 turns 表，见 `docs/contracts/api-v1.md`）。
+/// 历史即 items：`{ thread, turns, items, next_cursor, prev_cursor }`，items 按
+/// `seq` **升序**。默认返回**最新一页**；`before` 往更旧翻、`after` 往更新翻，
+/// 两个游标都是排他 seq。`turns` 由本页 items 派生（PG 没有 turns 表）。
 pub async fn get_thread(
     State(state): State<AppState>,
     principal: Principal,
@@ -236,16 +237,32 @@ pub async fn get_thread(
     Query(query): Query<HistoryQuery>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
+    // `after` / `before` 是同一维度的两个方向，同时给没有确定语义。
+    if query.after.is_some() && query.before.is_some() {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "cursor_conflict",
+            "message": "after 与 before 不能同时使用：一次只朝一个方向翻页",
+        })));
+    }
     // 归属与软删：别人的、已删的、从未存在的都回同一个 404 对象，
     // 不区分「不存在」与「无权查看」（避免被当成存在性探针）。
     match state.stores.thread.owner(thread_id).await? {
         Some(owner) if owner == principal.user_id => {}
         _ => return Err(crate::turn::thread_not_found(thread_id)),
     }
+    // SQL 侧游标分页：只读需要的一页（`limit + 1` 行封顶），不再全量加载后切片。
+    let page_request = roostbot_core::PageRequest::normalized(query.limit, query.after);
     let stored = state
         .stores
         .thread
-        .load(thread_id)
+        .load_page(
+            thread_id,
+            roostbot_store::thread::PageCursor {
+                after: page_request.after,
+                before: query.before,
+            },
+            page_request.limit as usize,
+        )
         .await
         .map_err(|err| match err {
             roostbot_store::StoreError::NotFound(_) => crate::turn::thread_not_found(thread_id),
@@ -254,38 +271,18 @@ pub async fn get_thread(
     let Some(thread) = stored.thread else {
         return Err(crate::turn::thread_not_found(thread_id));
     };
-    // 设置直接从存储读（两种存储都落库，不再需要进程内登记）。
-
-    // 游标分页：`after` 是线程内 seq，不是偏移量。
-    let page = roostbot_core::PageRequest::normalized(query.limit, query.after);
-    let mut items: Vec<_> = stored
-        .items
-        .into_iter()
-        .filter(|item| page.after.is_none_or(|after| item.seq.unwrap_or(0) > after))
-        .collect();
-    // 多取一条判断还有没有下一页。
-    let mut overfetch = items.len() > page.limit as usize;
-    items.truncate(page.limit as usize);
-    let next_cursor = if overfetch {
-        items
-            .last()
-            .and_then(|item| item.seq)
-            .map(roostbot_core::Cursor)
-    } else {
-        overfetch = false;
-        None
-    };
-    let _ = overfetch;
+    let items = stored.items;
 
     // turns 由 items 派生：不建 turns 表（ADR 0013），按 turn_id 分组、
-    // 顺序取组内首条 item 的位置。
-    let turns = derive_turns(&stored.turns, &items);
+    // 顺序取组内首条 item 的位置。分页后只有本页的 turn，不再回读整条线程。
+    let turns = derive_turns(&[], &items);
 
     Ok(Json(json!({
         "thread": thread,
         "turns": turns,
         "items": items,
-        "next_cursor": next_cursor,
+        "next_cursor": stored.next_cursor,
+        "prev_cursor": stored.prev_cursor,
     }))
     .into_response())
 }
@@ -296,9 +293,12 @@ pub struct HistoryQuery {
     /// 每页条数（默认 50，上限 200）。
     #[serde(default)]
     pub limit: Option<u32>,
-    /// 只返回 `seq > after` 的 item。
+    /// 只返回 `seq > after` 的 item（向更新方向翻页）。
     #[serde(default)]
     pub after: Option<u64>,
+    /// 只返回 `seq < before` 的 item（向更旧方向翻页，聊天界面向上加载）。
+    #[serde(default)]
+    pub before: Option<u64>,
 }
 
 /// 由 items 派生出 turn 列表。
