@@ -53,6 +53,28 @@ mod tests {
         assert_eq!(fold_tool_name("ΣΊΣΥΦΟΣ"), "σίσυφοσ");
     }
 
+    /// 向量文件是跨语言契约的一部分：Rust 与沙箱里的 Python 读同一份。
+    #[test]
+    fn matches_shared_fold_vectors() {
+        let raw = include_str!("../../../../assets/mcp/fold_vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).expect("向量文件是 JSON");
+        for v in doc["vectors"].as_array().expect("vectors") {
+            let input = v["input"].as_str().expect("input");
+            let expected = v["folded"].as_str().expect("folded");
+            assert_eq!(fold_tool_name(input), expected, "向量不符: {input:?}");
+        }
+        for pair in doc["equal"].as_array().expect("equal") {
+            let a = pair[0].as_str().unwrap();
+            let b = pair[1].as_str().unwrap();
+            assert_eq!(fold_tool_name(a), fold_tool_name(b), "应相等: {a:?} {b:?}");
+        }
+        for pair in doc["distinct"].as_array().expect("distinct") {
+            let a = pair[0].as_str().unwrap();
+            let b = pair[1].as_str().unwrap();
+            assert_ne!(fold_tool_name(a), fold_tool_name(b), "应不等: {a:?} {b:?}");
+        }
+    }
+
     #[test]
     fn does_not_merge_separators() {
         assert_ne!(
