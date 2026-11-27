@@ -91,6 +91,38 @@ pub enum ItemKind {
         #[serde(default)]
         still_running: bool,
     },
+    /// 上下文压缩留下的摘要（可读的"被压成了什么"）。
+    ///
+    /// 语义是**历史边界**：投影时，这条 item 之前的消息不再进模型上下文，
+    /// 摘要成为新一轮上下文的第一条消息（见 `HistoryProjection::project`）。
+    /// 进 items 而不是只发事件，是因为下一轮 projection 要用它。
+    Summary {
+        /// 摘要正文（不含给模型的包装前缀）。
+        #[serde(default)]
+        text: String,
+    },
+    /// 一次上下文压缩的账本（"上下文被压缩了"）。
+    ///
+    /// 与 [`ItemKind::Summary`] 成对出现：摘要策略下 `summary_item_id` 指向
+    /// 那条 summary item；预算策略下为 `None`（没有摘要，只丢了旧 turn）。
+    ///
+    /// 所有字段都 `#[serde(default)]`：这是新变体，旧帧里根本不存在；将来缩减
+    /// 字段或别的实例写出部分帧时，读路径不能因为缺字段整条失败。
+    Compaction {
+        /// `summary` / `budget`，与 `CompactionStrategy::as_str` 一致。
+        #[serde(default)]
+        strategy: String,
+        #[serde(default)]
+        tokens_before: u32,
+        #[serde(default)]
+        tokens_after: u32,
+        /// 被丢掉的 turn 数。
+        #[serde(default)]
+        dropped_turns: u32,
+        /// 摘要 item 的 id；预算压缩为 `None`。
+        #[serde(default)]
+        summary_item_id: Option<ItemId>,
+    },
 }
 
 impl ItemKind {
@@ -107,6 +139,8 @@ impl ItemKind {
             Self::Error { .. } => "error",
             Self::CommandOutput { .. } => "command_output",
             Self::SubAgentResult { .. } => "sub_agent_result",
+            Self::Summary { .. } => "summary",
+            Self::Compaction { .. } => "compaction",
         }
     }
 

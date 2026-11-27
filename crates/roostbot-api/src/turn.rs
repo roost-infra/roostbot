@@ -278,6 +278,8 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
             history,
             prompt,
             model,
+            // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
+            context_window: resolved.context_window,
             bot,
         },
     );

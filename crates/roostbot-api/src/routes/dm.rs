@@ -362,6 +362,7 @@ async fn release_run(state: &AppState, thread_id: ThreadId, run_id: RunId, turn_
                 run_id,
                 turn_id,
                 status: TurnStatus::Cancelled,
+                usage: None,
             },
         )
         .await

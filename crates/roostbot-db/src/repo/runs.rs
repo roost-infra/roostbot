@@ -5,7 +5,7 @@
 //! - 终结用 CAS：`UPDATE … WHERE id = $1 AND status = 'running'`，只有一次能成功。
 
 use chrono::{DateTime, Utc};
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{RunId, ThreadId, TurnId, Usage};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
@@ -61,6 +61,18 @@ pub struct Run {
     pub error: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// 回合用量对象（`roostbot_core::Usage` 的 JSON 形状，含缓存读/写）。
+    pub usage: Option<serde_json::Value>,
+}
+
+/// 用量 → `runs.usage` 列的 JSON 形状。
+///
+/// 单列一个函数，是为了让"缓存字段一定在里面"这件事可测：
+/// `Usage` 的序列化字段就是线上 `turn_completed.usage` 与 `GET /v1/runs/{id}.usage`
+/// 的字段，两处必须同源。
+#[must_use]
+pub fn usage_json(usage: &Usage) -> serde_json::Value {
+    serde_json::to_value(usage).unwrap_or(serde_json::Value::Null)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -112,14 +124,17 @@ impl RunRepo {
         run_id: RunId,
         status: RunStatusDb,
         error: Option<&str>,
+        usage: Option<&serde_json::Value>,
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
-            "update runs set status = $2, error = $3, finished_at = now() \
+            "update runs set status = $2, error = $3, finished_at = now(), \
+             usage = coalesce($4, usage) \
              where id = $1 and status = 'running'",
         )
         .bind(run_id.as_uuid())
         .bind(status.as_str())
         .bind(error)
+        .bind(usage)
         .execute(pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -127,7 +142,8 @@ impl RunRepo {
 
     pub async fn get(pool: &PgPool, run_id: RunId) -> Result<Option<Run>, sqlx::Error> {
         sqlx::query_as::<_, Run>(
-            "select id, thread_id, status, error, started_at, finished_at from runs where id = $1",
+            "select id, thread_id, status, error, started_at, finished_at, usage \
+             from runs where id = $1",
         )
         .bind(run_id.as_uuid())
         .fetch_optional(pool)
@@ -141,8 +157,8 @@ impl RunRepo {
         turn_id: TurnId,
     ) -> Result<Option<Run>, sqlx::Error> {
         sqlx::query_as::<_, Run>(
-            "select id, thread_id, status, error, started_at, finished_at from runs \
-             where thread_id = $1 and turn_id = $2",
+            "select id, thread_id, status, error, started_at, finished_at, usage \
+             from runs where thread_id = $1 and turn_id = $2",
         )
         .bind(thread_id.as_uuid())
         .bind(turn_id.as_uuid())

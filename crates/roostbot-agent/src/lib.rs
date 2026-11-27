@@ -8,6 +8,7 @@
 pub mod approval;
 pub mod builtin;
 pub mod cancel;
+pub mod compression;
 pub mod engine;
 pub mod event;
 pub mod message;
@@ -22,9 +23,10 @@ pub use approval::{
     ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalId, ApprovalRequest, DenyAllBroker,
 };
 pub use cancel::{CancelFlag, CancelReason, Cancellation, NeverCancel};
+pub use compression::{CompactionStrategy, CompressionReport, ContextCompression, NoCompression};
 pub use engine::{Engine, EngineError, EngineOutcome};
 pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutcome};
-pub use message::{Message, Role, ToolCall};
+pub use message::{Message, Role, SUMMARY_PREFIX, ToolCall, summary_message};
 pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
 pub use model::{
     Model, ModelError, ModelRequest, ModelResponse, PieceSink, ScriptedModel, StreamPiece, Usage,

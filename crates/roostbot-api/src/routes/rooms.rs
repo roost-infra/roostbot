@@ -293,7 +293,7 @@ async fn resolve_model(
     principal: &Principal,
     bot: &Bot,
     requested: Option<&str>,
-) -> Result<Arc<dyn Model>, BotError> {
+) -> Result<(Arc<dyn Model>, u32), BotError> {
     let selected = requested
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -305,14 +305,16 @@ async fn resolve_model(
         .catalog
         .resolve_for(&selected, plan)
         .map_err(|err| model_unavailable(&selected, &err))?;
-    state.model_factory.build(&resolved).map_err(|err| {
+    let context_window = resolved.context_window;
+    let model = state.model_factory.build(&resolved).map_err(|err| {
         tracing::error!(model = %selected, error = %err, "模型构造失败");
         state.mark_model_unavailable(&selected);
         BotError::Api(ApiError::ModelInitFailed {
             model: selected.clone(),
             reason: err.to_string(),
         })
-    })
+    })?;
+    Ok((model, context_window))
 }
 
 /// 起跑失败时把 `begin_run` 占住的槽放掉（否则房间会被永久锁住）。
@@ -326,6 +328,7 @@ async fn release_run(state: &AppState, thread_id: ThreadId, run_id: RunId, turn_
                 run_id,
                 turn_id,
                 status: TurnStatus::Cancelled,
+                usage: None,
             },
         )
         .await
@@ -563,7 +566,8 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
     let content = match &item.kind {
         ItemKind::UserMessage { text }
         | ItemKind::AgentMessage { text }
-        | ItemKind::Reasoning { text } => text.clone(),
+        | ItemKind::Reasoning { text }
+        | ItemKind::Summary { text } => text.clone(),
         ItemKind::ToolCall { name, args, .. } => format!("{name} {args}"),
         ItemKind::ToolResult { preview, .. } => preview.clone(),
         ItemKind::ApprovalRequest { reason, .. } => reason.clone(),
@@ -583,6 +587,16 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
                 format!("子代理 {status}: {summary}")
             }
         }
+        // 压缩账本：房间日志回显一行摘要，用户能看出"上下文被压了、丢了几轮"。
+        ItemKind::Compaction {
+            strategy,
+            tokens_before,
+            tokens_after,
+            dropped_turns,
+            ..
+        } => format!(
+            "上下文已压缩（{strategy}：{tokens_before} → {tokens_after} token，丢弃 {dropped_turns} 轮）"
+        ),
         // 交棒命令的回写：房间消息是"状态"类，只回显一行摘要。
         ItemKind::CommandOutput {
             status,
@@ -721,7 +735,7 @@ pub async fn post_message(
     // 后面还要用 responder 判断这一轮是否有人回答（回显 round_status）。
     let has_responder = responder.is_some();
     match (model, responder) {
-        (Some(model), responder) => spawn_run(
+        (Some((model, context_window)), responder) => spawn_run(
             &state,
             RunStart {
                 thread_id,
@@ -730,6 +744,7 @@ pub async fn post_message(
                 history,
                 prompt: content.to_owned(),
                 model,
+                context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围
                 // 与私聊线程走同一套装配。
                 bot: responder,

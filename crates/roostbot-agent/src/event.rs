@@ -12,6 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::compression::CompactionStrategy;
+use crate::model::Usage;
+
 /// 回合的终态。与数据库 `runs.status` 的取值一一对应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,9 +74,24 @@ pub enum AgentEvent {
         reason: String,
         payload: serde_json::Value,
     },
+    /// 上下文被压缩了一次（本步请求组装前）。
+    ///
+    /// 映射层要产出一条 `ItemKind::Compaction` 的可视记录；`summary` 非空时
+    /// 还要先落一条 `ItemKind::Summary`，并让 compaction 的 `summary_item_id`
+    /// 指过去。用户因此能看到"上下文被压缩了、压成了什么"。
+    ContextCompacted {
+        strategy: CompactionStrategy,
+        tokens_before: u32,
+        tokens_after: u32,
+        dropped_turns: u32,
+        /// 摘要正文（不含包装前缀）；预算压缩为 `None`。
+        summary: Option<String>,
+    },
     RunFinished {
         status: AgentStatus,
         error: Option<String>,
+        /// 本回合累计用量。缓存读/写字段原样带给 `turn_completed` 帧与日志。
+        usage: Usage,
     },
 }
 

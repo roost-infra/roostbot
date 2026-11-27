@@ -226,7 +226,42 @@ impl WireMapper {
                     ),
                 }));
             }
-            AgentEvent::RunFinished { status, error } => {
+            AgentEvent::ContextCompacted {
+                strategy,
+                tokens_before,
+                tokens_after,
+                dropped_turns,
+                summary,
+            } => {
+                // 先落摘要（如果这次是摘要压缩），再落账本并让账本指向它：
+                // 前端按顺序渲染时，"压成了什么"在"压缩了"之前出现。
+                let summary_item_id = summary.as_ref().map(|text| {
+                    let id = ItemId::now();
+                    let kind = ItemKind::Summary { text: text.clone() };
+                    out.push(self.frame(Notification::ItemCompleted {
+                        item: self.item(id, ItemStatus::Completed, kind),
+                    }));
+                    id
+                });
+                out.push(self.frame(Notification::ItemCompleted {
+                    item: self.item(
+                        ItemId::now(),
+                        ItemStatus::Completed,
+                        ItemKind::Compaction {
+                            strategy: strategy.as_str().to_owned(),
+                            tokens_before: *tokens_before,
+                            tokens_after: *tokens_after,
+                            dropped_turns: *dropped_turns,
+                            summary_item_id,
+                        },
+                    ),
+                }));
+            }
+            AgentEvent::RunFinished {
+                status,
+                error,
+                usage,
+            } => {
                 out.extend(self.close_text());
                 if let (AgentStatus::Failed, Some(message)) = (status, error) {
                     let id = ItemId::now();
@@ -249,6 +284,8 @@ impl WireMapper {
                         AgentStatus::Interrupted => TurnStatus::Interrupted,
                     },
                     error: error.clone(),
+                    // 缓存读/写跟着回合结束帧走：前端/计费不必再拉一次 run。
+                    usage: Some(*usage),
                 }));
             }
         }
@@ -293,7 +330,7 @@ mod tests {
 
     use super::*;
 
-    fn mapper() -> WireMapper {
+    pub(super) fn mapper() -> WireMapper {
         WireMapper::new(
             AgentScope::root(ThreadId::now(), RunId::now()),
             TurnId::now(),
@@ -321,6 +358,7 @@ mod tests {
             AgentEvent::RunFinished {
                 status: AgentStatus::Completed,
                 error: None,
+                usage: roostbot_agent::model::Usage::default(),
             },
         )));
 
@@ -479,11 +517,161 @@ mod tests {
             AgentEvent::RunFinished {
                 status: AgentStatus::Failed,
                 error: Some("boom".into()),
+                usage: roostbot_agent::model::Usage::default(),
             },
         )));
         assert_eq!(
             names(&frames),
             ["turn_started", "item_completed", "turn_completed"]
         );
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use roostbot_agent::compression::CompactionStrategy;
+    use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentStatus};
+    use roostbot_agent::model::Usage;
+    use roostbot_protocol::item::{ItemId, ItemKind};
+    use roostbot_protocol::notification::Notification;
+
+    use crate::tests::mapper;
+
+    #[test]
+    fn compaction_with_summary_emits_summary_then_ledger() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ContextCompacted {
+                strategy: CompactionStrategy::Summary,
+                tokens_before: 90_000,
+                tokens_after: 12_000,
+                dropped_turns: 7,
+                summary: Some("用户在做上下文压缩，改了 compaction crate。".into()),
+            },
+        ));
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| f.notification.type_name())
+                .collect::<Vec<_>>(),
+            ["item_completed", "item_completed"]
+        );
+
+        let summary_id = match &frames[0].notification {
+            Notification::ItemCompleted { item } => {
+                assert!(matches!(item.kind, ItemKind::Summary { .. }));
+                item.id
+            }
+            other => panic!("期望摘要 item，得到 {other:?}"),
+        };
+        match &frames[1].notification {
+            Notification::ItemCompleted { item } => match &item.kind {
+                ItemKind::Compaction {
+                    strategy,
+                    tokens_before,
+                    tokens_after,
+                    dropped_turns,
+                    summary_item_id,
+                } => {
+                    assert_eq!(strategy, "summary");
+                    assert_eq!(*tokens_before, 90_000);
+                    assert_eq!(*tokens_after, 12_000);
+                    assert_eq!(*dropped_turns, 7);
+                    assert_eq!(*summary_item_id, Some(summary_id), "账本必须指向摘要 item");
+                }
+                other => panic!("期望 compaction，得到 {other:?}"),
+            },
+            other => panic!("期望 compaction item，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn budget_compaction_has_no_summary_item() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ContextCompacted {
+                strategy: CompactionStrategy::Budget,
+                tokens_before: 50_000,
+                tokens_after: 3_000,
+                dropped_turns: 3,
+                summary: None,
+            },
+        ));
+        assert_eq!(frames.len(), 1);
+        match &frames[0].notification {
+            Notification::ItemCompleted { item } => match &item.kind {
+                ItemKind::Compaction {
+                    strategy,
+                    summary_item_id,
+                    ..
+                } => {
+                    assert_eq!(strategy, "budget");
+                    assert_eq!(*summary_item_id, None);
+                }
+                other => panic!("期望 compaction，得到 {other:?}"),
+            },
+            other => panic!("期望 compaction item，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn turn_completed_reports_cache_usage() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                error: None,
+                usage: Usage {
+                    input_tokens: 1_000,
+                    output_tokens: 200,
+                    cache_read_tokens: 768,
+                    cache_write_tokens: 64,
+                    estimated: false,
+                },
+            },
+        ));
+        let Notification::TurnCompleted { usage, .. } = &frames[0].notification else {
+            panic!("期望 turn_completed，得到 {:?}", frames[0].notification);
+        };
+        let usage = usage.expect("turn_completed 必须带用量");
+        assert_eq!(usage.cache_read_tokens, 768);
+        assert_eq!(usage.cache_write_tokens, 64);
+        let json = serde_json::to_value(&frames[0]).unwrap();
+        assert_eq!(json["usage"]["cache_read_tokens"], 768);
+        assert_eq!(json["usage"]["cache_write_tokens"], 64);
+    }
+
+    #[test]
+    fn compaction_ledger_round_trips_and_tolerates_partial_frames() {
+        let ledger = ItemKind::Compaction {
+            strategy: "summary".into(),
+            tokens_before: 10,
+            tokens_after: 3,
+            dropped_turns: 1,
+            summary_item_id: Some(ItemId::now()),
+        };
+        let json = serde_json::to_value(&ledger).unwrap();
+        assert_eq!(json["type"], "compaction");
+        assert_eq!(serde_json::from_value::<ItemKind>(json).unwrap(), ledger);
+
+        // 只有 type 的最小子集（旧实例 / 将来缩减字段）也要能读。
+        let partial: ItemKind =
+            serde_json::from_value(serde_json::json!({"type": "compaction"})).expect("部分帧可读");
+        assert!(matches!(
+            partial,
+            ItemKind::Compaction {
+                tokens_before: 0,
+                dropped_turns: 0,
+                summary_item_id: None,
+                ..
+            }
+        ));
+
+        let summary: ItemKind =
+            serde_json::from_value(serde_json::json!({"type": "summary"})).expect("部分帧可读");
+        assert!(matches!(summary, ItemKind::Summary { ref text } if text.is_empty()));
     }
 }

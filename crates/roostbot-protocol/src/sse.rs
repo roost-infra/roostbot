@@ -179,6 +179,7 @@ mod tests {
                 turn_id: TurnId::now(),
                 status: crate::item::TurnStatus::Completed,
                 error: None,
+                usage: None,
             },
         );
         let text = format!("{}{}", encode_frame(&a), encode_frame(&b));

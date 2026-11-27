@@ -16,7 +16,7 @@ pub mod pg;
 pub use memory::MemoryThreadStore;
 pub use pg::PgThreadStore;
 
-use roostbot_agent::message::{Message, Role, ToolCall};
+use roostbot_agent::message::{Message, Role, ToolCall, summary_message};
 use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
@@ -77,6 +77,11 @@ pub enum ThreadEvent {
         run_id: RunId,
         turn_id: roostbot_core::TurnId,
         status: TurnStatus,
+        /// 本回合累计用量（含缓存读/写）。
+        ///
+        /// 由起跑方（`roostbot-api::spawn_run`）填；释放槽位等内部收尾传 `None`。
+        /// PG 实现把它写进 `runs.usage`，`GET /v1/runs/{id}` 原样透出。
+        usage: Option<roostbot_core::Usage>,
     },
 }
 /// 存储接口。实现可以是 Postgres、本地文件，或对另一个服务的 RPC。
@@ -208,9 +213,13 @@ pub struct ProjectionPolicy {
 
 impl Default for ProjectionPolicy {
     fn default() -> Self {
+        // 硬截断只是**最后保险**：引擎每步先跑上下文压缩（见
+        // `roostbot-compaction`），正常路径下不会走到这里。上限从 20/100 放到
+        // 200/400，是为了避免压缩开启前"无声丢掉大段历史"；真到 200 turn 还被
+        // 截断，说明压缩完全没生效，那时留 200 轮也比留 20 轮安全。
         Self {
-            max_turns: 20,
-            max_messages: 100,
+            max_turns: 200,
+            max_messages: 400,
         }
     }
 }
@@ -279,6 +288,26 @@ impl HistoryProjection {
                     };
                     messages.push(Message::tool_result(call_id.clone(), content));
                 }
+                // 压缩摘要 = 持久的**历史边界**：它之前的老消息不再回放，摘要
+                // 成为上下文的第一条消息，但**保留摘要所属回合的最后一条
+                // user 消息及其之后的内容**（用户这次问的是什么、已经做到哪一步，
+                // 不能一起被摘要吃掉）。
+                //
+                // 下一轮投影因此与压缩当时的内存状态一致：`[摘要] + 当前回合原文`。
+                // 摘要消息由 `summary_message` 统一包装，包装前缀只有一份实现，
+                // 线上与回放的字节因此相同（前缀缓存的前提）。
+                ItemKind::Summary { text } => {
+                    let keep_from = messages
+                        .iter()
+                        .rposition(|message| message.role == Role::User)
+                        .unwrap_or(0);
+                    let mut next = Vec::with_capacity(messages.len().saturating_sub(keep_from) + 1);
+                    next.push(summary_message(text.clone()));
+                    next.extend(messages.into_iter().skip(keep_from));
+                    messages = next;
+                    // 摘要之后、下一条 user 之前的内容属于被压缩的那个回合。
+                    turn_start = 1;
+                }
                 // 未完成的回复与以下类型都不进模型上下文。
                 ItemKind::AgentMessage { .. }
                 | ItemKind::Reasoning { .. }
@@ -290,6 +319,9 @@ impl HistoryProjection {
                 // 子代理的完成通知是父线程的 UI/审计事实；子代理的结论已经由
                 // `wait_agent` 的 tool 结果进过上下文，再注入一次会重复。
                 | ItemKind::SubAgentResult { .. }
+                // 压缩账本是 UI 事实：tokens 与 dropped_turns 已经在摘要本身里体现，
+                // 模型不需要看到"我被压缩了几次"。
+                | ItemKind::Compaction { .. }
                 | ItemKind::Error { .. } => {}
             }
         }
@@ -581,7 +613,13 @@ mod tests {
     #[test]
     fn projection_cuts_at_user_boundary() {
         // 每轮 4 条消息：user / tool_call(并入 assistant) / tool_result / assistant。
-        // 构造 30 轮，默认策略只应保留最近 20 轮 = 80 条消息。
+        // 构造 30 轮，窄策略（20 轮）只应保留最近 20 轮 = 80 条消息。
+        // 注意：默认策略已经放宽到 200 轮 / 400 条（压缩先跑，硬截断只是保险），
+        // 所以这里显式传一个窄策略，而不是依赖 Default。
+        let twenty_turns = ProjectionPolicy {
+            max_turns: 20,
+            max_messages: 100,
+        };
         let mut items = Vec::new();
         for index in 0..30 {
             let turn_id = TurnId::now();
@@ -592,7 +630,7 @@ mod tests {
             items.push(assistant(turn_id, &format!("答{index}")));
         }
 
-        let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+        let messages = HistoryProjection::project(&items, &twenty_turns);
         assert_eq!(messages.len(), 80, "20 轮 × 4 条");
         assert_eq!(messages[0].role, Role::User);
         assert_eq!(text_of(&messages[0]), "问10", "从第 10 轮开始保留 20 轮");
@@ -624,6 +662,76 @@ mod tests {
         assert_eq!(messages.len(), 8);
         assert_eq!(messages[0].role, Role::User);
         assert_eq!(text_of(&messages[0]), "问28");
+    }
+
+    #[test]
+    fn projection_default_is_a_last_resort_not_a_hard_cut() {
+        let policy = ProjectionPolicy::default();
+        assert_eq!(policy.max_turns, 200);
+        assert_eq!(policy.max_messages, 400);
+        // 30 轮的对话落在默认窗口内，因此一条都不该被硬截断。
+        let items: Vec<Item> = (0..30)
+            .flat_map(|index| {
+                let turn_id = TurnId::now();
+                vec![
+                    user(turn_id, &format!("问{index}")),
+                    assistant(turn_id, &format!("答{index}")),
+                ]
+            })
+            .collect();
+        let messages = HistoryProjection::project(&items, &policy);
+        assert_eq!(messages.len(), 60);
+    }
+
+    #[test]
+    fn projection_summary_replaces_old_history_but_keeps_current_turn() {
+        let old_turn = TurnId::now();
+        let current_turn = TurnId::now();
+        let mut items = vec![
+            user(old_turn, "第一轮的问题"),
+            assistant(old_turn, "第一轮的回答"),
+            user(current_turn, "第二轮的问题"),
+            assistant(current_turn, "第二轮的回答"),
+            item(
+                current_turn,
+                ItemKind::Summary {
+                    text: "第一轮聊了什么".into(),
+                },
+            ),
+            // 压缩之后同一个回合里继续产生的 item。
+            item(
+                current_turn,
+                ItemKind::Reasoning {
+                    text: "压缩后继续思考".into(),
+                },
+            ),
+            assistant(current_turn, "第二轮的最后回答"),
+            user(current_turn, "第三轮的问题"),
+        ];
+        // 给最后一条 user 之后的回答也补上，避免"最后一轮只有 user"。
+        items.push(assistant(current_turn, "第三轮的回答"));
+
+        let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+
+        assert_eq!(messages[0].role, Role::User);
+        assert!(
+            messages[0]
+                .content
+                .starts_with(roostbot_agent::SUMMARY_PREFIX)
+        );
+        assert!(messages[0].content.contains("第一轮聊了什么"));
+        // 摘要之前的整个第一轮被替换掉；摘要所属回合的 user 及其之后原样保留。
+        assert_eq!(text_of(&messages[1]), "第二轮的问题");
+        assert_eq!(text_of(&messages[2]), "第二轮的回答");
+        assert_eq!(text_of(&messages[3]), "第二轮的最后回答");
+        assert_eq!(text_of(&messages[4]), "第三轮的问题");
+        assert_eq!(text_of(&messages[5]), "第三轮的回答");
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content != "第一轮的问题"),
+            "摘要之前的历史不能再次进入上下文"
+        );
     }
 
     #[test]

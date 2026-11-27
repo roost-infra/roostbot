@@ -19,9 +19,13 @@
 
 mod budget_compaction;
 mod estimate;
+mod hook;
+mod model_compactor;
 
 pub use budget_compaction::{BudgetCompaction, compact_to_budget};
 pub use estimate::{estimate_message_tokens, estimate_messages_tokens, estimate_tokens};
+pub use hook::{CompressionHook, DEFAULT_COMPACTION_TIMEOUT};
+pub use model_compactor::{DEFAULT_SUMMARY_TOKENS, ModelCompactor, summary_prompt};
 
 use roostbot_agent::message::Message;
 use thiserror::Error;
@@ -40,6 +44,16 @@ pub struct TokenBudget {
     pub warn_permille: u32,
 }
 
+/// 预留输出（`max_tokens`）的默认值：目录里没有该字段时的兜底。
+pub const DEFAULT_OUTPUT_RESERVE: u32 = 8_192;
+
+/// 安全余量：窗口的 10%。provider 的 tokenizer 与我们的估算有偏差，
+/// 拿满窗口去请求会被上游 400 掉，所以宁可在本地早一点压缩。
+pub const SAFETY_PERMILLE: u32 = 100;
+
+/// 压缩后**保底保留**的最近原文比例：预算压缩保留 `usable / 5`。
+pub const KEEP_RECENT_DIVISOR: u32 = 5;
+
 impl Default for TokenBudget {
     fn default() -> Self {
         // 与 Codex 默认量级一致：120k 窗口、留 20k、低于 15% 就压缩。
@@ -49,6 +63,46 @@ impl Default for TokenBudget {
             keep_recent: 20_000,
             warn_permille: 150,
         }
+    }
+}
+
+impl TokenBudget {
+    /// 从模型目录的 `context_window` 推导预算。
+    ///
+    /// 预留 = `max_tokens`（目录没有就取 [`DEFAULT_OUTPUT_RESERVE`]，并按窗口
+    /// 1/8 收紧）+ 窗口 10% 的安全余量；`keep_recent` = usable 的 1/5。
+    /// 于是触发线大约是窗口的 70% 左右——比"撞到上游 400 再退避"便宜得多。
+    ///
+    /// 目录里的 `context_window` 是该模型**真实**窗口，不含我们的安全余量；
+    /// 安全余量在这里一次性扣掉，`usable()` 不需要再知道它。
+    #[must_use]
+    pub fn from_context_window(context_window: u32) -> Self {
+        let safety = context_window.saturating_mul(SAFETY_PERMILLE) / 1_000;
+        // 输出预留跟着窗口缩放，但不低于一个能让模型正常收尾的量。
+        let output = (context_window / 8).clamp(256, DEFAULT_OUTPUT_RESERVE);
+        let reserve_output = safety.saturating_add(output).min(context_window / 2);
+        let usable = context_window.saturating_sub(reserve_output);
+        Self {
+            context_window,
+            reserve_output,
+            keep_recent: usable / KEEP_RECENT_DIVISOR,
+            warn_permille: 150,
+        }
+    }
+
+    /// 触发压缩的估算 token 线：高于它就走 `plan` 的 `Compact` 分支。
+    ///
+    /// 与 [`TokenBudget::plan`] 同一个口径（`remaining <= keep_recent`），
+    /// 只是把"剩余多少"翻成"已用多少"，方便调用方直接比较。
+    #[must_use]
+    pub const fn trigger_tokens(&self) -> u32 {
+        self.usable().saturating_sub(self.keep_recent)
+    }
+
+    /// 估算 token 是否到了必须压缩的程度。
+    #[must_use]
+    pub const fn needs_compaction(&self, used: u32) -> bool {
+        used >= self.trigger_tokens()
     }
 }
 
@@ -125,11 +179,14 @@ pub struct CompactionRequest {
     pub mode: CompactionMode,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionOutcome {
-    /// 替换掉旧消息的那条摘要（作为一条 system/user 消息插回去）。
-    pub summary: Message,
-    /// 被替换掉的消息数量。
+    /// 摘要**正文**（不含包装前缀）。
+    ///
+    /// 故意只给正文：包装（[`roostbot_agent::summary_message`]）由回放侧统一做，
+    /// 否则线上消息与下一轮投影会各加一次前缀，前缀缓存的字节就不一致了。
+    pub summary: String,
+    /// 被摘要替换掉的消息数量。
     pub replaced: usize,
 }
 

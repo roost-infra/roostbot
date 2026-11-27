@@ -210,6 +210,7 @@ mod tests {
                 turn_id,
                 status: TurnStatus::Completed,
                 error: None,
+                usage: None,
             },
         );
         let text = format!(

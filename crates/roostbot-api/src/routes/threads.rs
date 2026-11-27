@@ -339,6 +339,9 @@ pub async fn get_run(
             "thread_id": run.thread_id,
             "status": run.status,
             "error": run.error,
+            // 回合用量（含 cache_read_tokens / cache_write_tokens）。旧库没有这一列时
+            // 是 null；有就是 `Usage` 的完整形状，与 `turn_completed.usage` 同源。
+            "usage": run.usage,
         }))
         .into_response()),
         None => Err(ApiError::NotFound("run 不存在".to_owned())),

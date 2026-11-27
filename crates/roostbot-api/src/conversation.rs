@@ -19,7 +19,8 @@ use roostbot_agent::middleware::TurnCtx;
 use roostbot_agent::model::Model;
 use roostbot_agent::sink::AgentSink;
 use roostbot_agent::tool::ToolRegistry;
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_compaction::{CompressionHook, ModelCompactor, TokenBudget};
+use roostbot_core::{RunId, ThreadId, TurnId, Usage};
 use roostbot_protocol::item::Item;
 use roostbot_protocol::{Notification, Turn, TurnStatus};
 use roostbot_store::{
@@ -177,8 +178,30 @@ pub(crate) struct RunStart {
     pub history: Vec<Message>,
     pub prompt: String,
     pub model: Arc<dyn Model>,
+    /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
+    ///
+    /// 用来推导压缩预算；不在这里再查目录，避免"起跑时的模型"与"压缩时的窗口"
+    /// 来自两次解析（目录可能刚被改过）。
+    pub context_window: u32,
     /// 这一轮的身份（批次 6b）；`None` = 没有 bot 层（legacy 行为）。
     pub bot: Option<Bot>,
+}
+
+/// 回合结束日志。
+///
+/// 用量逐字段展开而不是 `?usage`：缓存读/写是"前缀缓存有没有命中"的唯一证据，
+/// 必须能直接用 `cache_read_tokens=...` 检索；`?outcome` 会把它们埋进 Debug 树里。
+fn log_turn_end(run_id: RunId, status: TurnStatus, usage: &Usage) {
+    tracing::info!(
+        %run_id,
+        status = ?status,
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        cache_read_tokens = usage.cache_read_tokens,
+        cache_write_tokens = usage.cache_write_tokens,
+        usage_estimated = usage.estimated,
+        "回合结束"
+    );
 }
 
 /// 在后台跑一个回合。
@@ -194,6 +217,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         history,
         prompt,
         model,
+        context_window,
         bot,
     } = start;
     // AppState 是句柄（内部全是 Arc）：克隆一份给后台任务，避免整段 spawn 借用 &AppState。
@@ -343,7 +367,15 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             }
             toolset.register(Arc::new(code));
         }
+        // 上下文压缩：预算从**这一轮选中的模型**的 context_window 推导，
+        // 摘要复用同一个 `Arc<dyn Model>`（就是 model_factory 构造出来的那个），
+        // 不另建 provider、不绕开密钥/base_url 的装配。
+        let compaction = CompressionHook::new(
+            TokenBudget::from_context_window(context_window),
+            ModelCompactor::new(Arc::clone(&model)),
+        );
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, 4);
+        engine = engine.with_compression(Arc::new(compaction));
         // 取消接线：这是「点了停止没反应」的根因——之前这里没有把 flag 交给引擎。
         engine = engine.with_cancellation(cancellation);
         if let Some(timeout) = engine_tool_timeout {
@@ -357,6 +389,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             let mut ctx = TurnCtx::new(scope, messages, &sink).with_memory_scopes(memory_scopes);
             engine.run(&mut ctx).await
         };
+        // 终态落库要带用量：PG 写进 `runs.usage`，`GET /v1/runs/{id}` 原样透出
+        // （含缓存读/写）。失败路径没有可信用量，传 `None`。
+        let usage = result.as_ref().ok().map(|outcome| *outcome.usage());
 
         // 关闭写入端并等写任务排空，再写终态：顺序反过来会让 GET 看到半截历史。
         drop(sink);
@@ -375,6 +410,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     run_id,
                     turn_id,
                     status,
+                    usage,
                 },
             )
             .await
@@ -404,9 +440,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Err(err) => tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流"),
         }
 
-        match &result {
-            Ok(outcome) => tracing::info!(%run_id, ?outcome, "回合结束"),
-            Err(err) => tracing::warn!(%run_id, error = %err, "回合失败"),
+        if let Some(usage) = &usage {
+            log_turn_end(run_id, status, usage);
+        } else {
+            tracing::warn!(%run_id, status = ?status, "回合失败");
         }
 
         // 回合已到终态：取消登记可以摘掉（interrupt 之后再来会查存储回 200 finished）。
@@ -416,4 +453,283 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         admission.release_turn(run_id);
         hub.retire_later(run_id);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
+    use roostbot_core::{Env, Settings};
+    use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
+    use roostbot_protocol::{Turn, TurnStatus};
+    use roostbot_store::MemoryThreadStore;
+
+    use super::*;
+
+    fn test_settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join("roostbot-conversation-tests"),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    /// 记录每次请求的脚本模型。两个回合共用同一个句柄（与 `model_factory`
+    /// 返回同一个 `Arc<dyn Model>` 的行为一致）。
+    #[derive(Debug)]
+    struct RecordingModel {
+        steps: Mutex<VecDeque<ModelResponse>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    impl RecordingModel {
+        fn new(steps: Vec<ModelResponse>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<ModelRequest> {
+            self.requests.lock().expect("锁未被毒化").clone()
+        }
+    }
+
+    #[async_trait]
+    impl Model for RecordingModel {
+        async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.requests
+                .lock()
+                .expect("锁未被毒化")
+                .push(request.clone());
+            self.steps
+                .lock()
+                .expect("锁未被毒化")
+                .pop_front()
+                .ok_or_else(|| ModelError::Upstream("脚本已耗尽".to_owned()))
+        }
+    }
+
+    /// 模型真正会收到的消息形状（`openai::to_sdk_message` 的字段子集）。
+    ///
+    /// `Message.id` / `created_at` 不上线，所以"两轮前缀逐字节相同"比较的是这里
+    /// 的 JSON，而不是带 UUID 的 `Message` 结构体——后者每轮都会重新生成 id。
+    fn wire_shape(request: &ModelRequest) -> Vec<serde_json::Value> {
+        request
+            .messages
+            .iter()
+            .map(|message| {
+                serde_json::json!({
+                    "role": message.role,
+                    "content": message.content,
+                    "tool_calls": message.tool_calls,
+                    "tool_call_id": message.tool_call_id,
+                })
+            })
+            .collect()
+    }
+
+    async fn start(
+        state: &AppState,
+        thread_id: ThreadId,
+        prompt: &str,
+        index: u32,
+        history: Vec<Message>,
+        model: Arc<dyn Model>,
+    ) {
+        let run_id = RunId::now();
+        let turn_id = TurnId::now();
+        let turn = Turn {
+            id: turn_id,
+            thread_id,
+            run_id,
+            index,
+            status: TurnStatus::Running,
+        };
+        let user_item = Item {
+            seq: None,
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            kind: ItemKind::UserMessage {
+                text: prompt.to_owned(),
+            },
+        };
+        persist_turn_start(state, thread_id, run_id, turn, user_item)
+            .await
+            .expect("落 turn 与 user item");
+        spawn_run(
+            state,
+            RunStart {
+                thread_id,
+                run_id,
+                turn_id,
+                history,
+                prompt: prompt.to_owned(),
+                model,
+                context_window: 128_000,
+                bot: None,
+            },
+        );
+    }
+
+    async fn wait_finished(store: &MemoryThreadStore, thread_id: ThreadId) {
+        for _ in 0..600 {
+            if let Ok(stored) = store.load(thread_id).await
+                && stored
+                    .turns
+                    .last()
+                    .is_some_and(|turn| turn.status == TurnStatus::Completed)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("回合 3s 内没有结束（后台任务可能失败了）");
+    }
+
+    #[tokio::test]
+    async fn second_turn_prefix_is_byte_identical_to_the_first() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let thread_id = ThreadId::now();
+        let model = Arc::new(RecordingModel::new(vec![
+            ModelResponse {
+                text: Some("第一轮回复".to_owned()),
+                usage: Usage {
+                    cache_read_tokens: 0,
+                    ..Usage::default()
+                },
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("第二轮回复".to_owned()),
+                usage: Usage {
+                    cache_read_tokens: 1_024,
+                    cache_write_tokens: 128,
+                    ..Usage::default()
+                },
+                ..ModelResponse::default()
+            },
+        ]));
+
+        start(
+            &state,
+            thread_id,
+            "第一个问题",
+            1,
+            Vec::new(),
+            model.clone(),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        // 第二轮的历史必须**从 items 投影**出来，而不是复用上一轮的内存消息。
+        let (history, turn_index) = load_history(&state, thread_id).await.expect("读历史");
+        assert_eq!(history.len(), 2, "第一轮 user + assistant");
+        start(
+            &state,
+            thread_id,
+            "第二个问题",
+            turn_index,
+            history,
+            model.clone(),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2, "两轮各一次模型调用");
+        let first = wire_shape(&requests[0]);
+        assert_eq!(first.len(), 1, "第一轮请求只有当前 user 消息");
+        assert_eq!(requests[1].messages.len(), 3);
+        let prefix_len = first.len();
+        let second_prefix = wire_shape(&ModelRequest {
+            messages: requests[1].messages[..prefix_len].to_vec(),
+            ..requests[1].clone()
+        });
+        assert_eq!(
+            second_prefix, first,
+            "第二轮发给模型的前缀必须与第一轮逐字节相同（缓存命中的前提）"
+        );
+        assert_eq!(requests[1].messages[2].content, "第二个问题");
+        // 同一条链路上 tool specs 也必须稳定（空工具面同样要相等）。
+        assert_eq!(
+            serde_json::to_value(&requests[0].tools).unwrap(),
+            serde_json::to_value(&requests[1].tools).unwrap()
+        );
+        assert_eq!(requests[0].system, requests[1].system);
+    }
+
+    /// tracing 捕获器：把格式化后的日志写进共享缓冲。
+    #[derive(Debug, Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("锁未被毒化").clone()).expect("UTF-8")
+        }
+    }
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("锁未被毒化").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn turn_end_log_exposes_cache_token_fields() {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let usage = Usage {
+            input_tokens: 1_234,
+            output_tokens: 56,
+            cache_read_tokens: 900,
+            cache_write_tokens: 34,
+            estimated: false,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            log_turn_end(RunId::now(), TurnStatus::Completed, &usage);
+        });
+        let log = capture.text();
+        assert!(
+            log.contains("cache_read_tokens=900"),
+            "日志里必须能直接检索缓存命中: {log}"
+        );
+        assert!(
+            log.contains("cache_write_tokens=34"),
+            "日志里必须有缓存写入: {log}"
+        );
+        assert!(log.contains("input_tokens=1234"));
+        assert!(log.contains("回合结束"));
+    }
 }
