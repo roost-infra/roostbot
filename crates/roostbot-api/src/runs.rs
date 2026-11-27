@@ -6,7 +6,7 @@
 //! 这不是持久化——真相在 `items` 表（ADR 0003）。这里是**传输层**。
 //! 多 worker 时换 `NatsFrameBus` / `RedisFrameBus`，契约见 [`crate::frame_bus`]。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use roostbot_protocol::{Frame, Notification};
 use tokio::sync::broadcast;
 
 use crate::frame_bus::{FrameBus, FrameSubscription, FramesError, FramesSettings};
+use crate::stream_metrics::StreamMetrics;
 
 /// 广播缓冲：够客户端慢一拍而不丢帧；再多说明客户端已经跟不上了。
 const CHANNEL_CAPACITY: usize = 256;
@@ -24,6 +25,10 @@ const RETAIN_AFTER_FINISH: Duration = Duration::from_secs(300);
 const MAX_RETAINED_FRAMES: usize = 10_000;
 /// 超过这个时间仍未结束的通道视为泄漏，创建新 run 时顺手清掉。
 const STALE_AFTER: Duration = Duration::from_secs(6 * 3600);
+/// 进程内暂存的回合指标条数上限（指标不是持久化，只有最近这些可读）。
+const MAX_RETAINED_METRICS: usize = 1_024;
+/// 回合指标在内存里保留多久（与帧通道的保留期同量级）。
+const METRICS_RETAIN: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug)]
 struct Entry {
@@ -141,16 +146,29 @@ impl FrameBus for MemoryFrameBus {
 ///
 /// 调用方只认这个名字（`AppState.runs`），**不关心**背后是内存还是 NATS。
 /// `RunHub` 是它的旧名，保留别名让既有 `use crate::runs::RunHub` 不变。
+///
+/// 除广播通道外还暂存**已结束回合的流式指标**（[`StreamMetrics`]）：这批不暴露
+/// HTTP（协议改动留给下一批），但回合结束后要能在进程内读到，测试与后续接口共用
+/// 这一个入口。指标是瞬时数据，条数与时长都有上限，**不是持久化**。
 #[derive(Clone)]
 pub struct Runs {
     bus: Arc<dyn FrameBus>,
+    metrics: Arc<Mutex<MetricsLog>>,
+}
+
+/// 已结束回合的指标环（按写入顺序，超出上限丢最旧的）。
+#[derive(Debug, Default)]
+struct MetricsLog {
+    entries: VecDeque<(Instant, RunId, StreamMetrics)>,
 }
 
 impl std::fmt::Debug for Runs {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let metrics_cached = self.metrics.lock().expect("指标表锁未被毒化").entries.len();
         formatter
             .debug_struct("Runs")
             .field("in_flight", &self.bus.len())
+            .field("metrics_cached", &metrics_cached)
             .finish()
     }
 }
@@ -191,13 +209,17 @@ impl Runs {
     pub fn new() -> Self {
         Self {
             bus: Arc::new(MemoryFrameBus::new()),
+            metrics: Arc::new(Mutex::new(MetricsLog::default())),
         }
     }
 
     /// 注入任意实现（NATS / Redis / 测试替身）。
     #[must_use]
     pub fn with_bus(bus: Arc<dyn FrameBus>) -> Self {
-        Self { bus }
+        Self {
+            bus,
+            metrics: Arc::new(Mutex::new(MetricsLog::default())),
+        }
     }
 
     /// 底层总线（测试替身断言用）。
@@ -244,6 +266,34 @@ impl Runs {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bus.is_empty()
+    }
+
+    /// 暂存一个**已结束**回合的流式指标（回合结束日志之后调用）。
+    ///
+    /// 先按时间淘汰旧条目再压入；条数与保留时长都有上限，所以这不会成为内存泄漏点。
+    pub fn record_stream_metrics(&self, run_id: RunId, metrics: StreamMetrics) {
+        let now = Instant::now();
+        let mut log = self.metrics.lock().expect("指标表锁未被毒化");
+        log.entries.retain(|(recorded_at, _, _)| {
+            now.saturating_duration_since(*recorded_at) < METRICS_RETAIN
+        });
+        log.entries.push_back((now, run_id, metrics));
+        while log.entries.len() > MAX_RETAINED_METRICS {
+            log.entries.pop_front();
+        }
+    }
+
+    /// 读某个回合的流式指标（没有记录过 —— 还在跑 / 已淘汰 —— 返回 `None`）。
+    #[must_use]
+    pub fn stream_metrics(&self, run_id: RunId) -> Option<StreamMetrics> {
+        self.metrics
+            .lock()
+            .expect("指标表锁未被毒化")
+            .entries
+            .iter()
+            .rev()
+            .find(|(_, recorded_run, _)| *recorded_run == run_id)
+            .map(|(_, _, metrics)| metrics.clone())
     }
 }
 
@@ -385,5 +435,24 @@ mod tests {
             bus.published.lock().expect("锁未被毒化").as_slice(),
             &[(run, 7)]
         );
+    }
+
+    /// 指标暂存：按 run 读回，未记录的 run 返回 `None`（不伪造空指标）。
+    #[test]
+    fn stream_metrics_are_only_visible_for_recorded_runs() {
+        let hub = Runs::new();
+        let run = RunId::now();
+        assert!(hub.stream_metrics(run).is_none());
+
+        let metrics = StreamMetrics::from_samples(crate::stream_metrics::TurnSamples {
+            first_frame_ms: Some(2),
+            delta_offsets_ms: vec![10, 30],
+            chars: 6,
+            total_ms: 40,
+            ..crate::stream_metrics::TurnSamples::default()
+        });
+        hub.record_stream_metrics(run, metrics.clone());
+        assert_eq!(hub.stream_metrics(run), Some(metrics));
+        assert!(hub.stream_metrics(RunId::now()).is_none());
     }
 }
