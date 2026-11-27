@@ -224,11 +224,17 @@ REQUIRED_TABLES="artifact_comments artifact_reads artifact_versions artifacts ev
 mcp_servers mcp_vault_secrets runs threads user_api_keys user_preferences user_trading_permission \
 users workspaces approvals approval_rules bots rooms room_members room_rounds dm_contacts \
 dm_invites dm_messages dm_threads automations automation_executions automation_delivery_defaults \
-market_cache skills share_links"
-# 新批次的唯一索引（部分索引最易因条件改写而静默失效，逐条验）
+market_cache skills share_links computers ssh_client_keys ssh_pairings command_jobs \
+file_uploads file_grants chart_annotations workspace_events \
+integration_accounts plugins page_plugins content_desk_state \
+portfolio_holdings watchlists watchlist_items thread_events thread_feedback thread_seen \
+thread_wakeups thread_market_watch"
+# 唯一索引（含 9 个部分索引）：条件被改写会静默失效，逐条验。
 for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user \
-           bots_name_per_user dm_contacts_pair dm_threads_pair \
-           skills_user_scope_name skills_workspace_scope_name; do
+           bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair \
+           skills_user_scope_name skills_workspace_scope_name \
+           computers_kind_provider_ref computers_one_primary_per_user \
+           share_links_one_per_thread approvals_one_pending_per_item; do
     if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='${idx}'")" ]]; then
         pass "索引存在：$idx"
     else
@@ -246,14 +252,6 @@ else
     fail "缺少表：$MISSING_TABLES（实际: $TABLES）"
     fail "表清单不符合预期：$TABLES"
 fi
-
-for index in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user; do
-    if [[ "$(sql "select count(*) from pg_indexes where schemaname='public' and indexname='$index'")" == "1" ]]; then
-        pass "索引存在：$index"
-    else
-        fail "索引缺失：$index"
-    fi
-done
 
 # 跨批次外键：逐条列出实际约束，别只信迁移文件里的注释。
 section "1b. 跨批次外键"
