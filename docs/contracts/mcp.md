@@ -1,6 +1,7 @@
-# MCP：工作区级配置，进程跑在用户沙箱里
+# MCP：工作区级 + 用户级配置，进程跑在用户沙箱里
 
-> 决定（产品口径）：**MCP server 是工作区级的**，且**本质跑在用户的沙箱里**。
+> 决定（产品口径）：**MCP server 本质跑在用户的沙箱里**；配置分两层：
+> **工作区级**（0007，默认）与**用户级**（0027，跨工作区）。
 > 控制面不 spawn 任何 MCP 进程，只存配置、转发调用、缓存工具清单。
 
 ---
@@ -9,7 +10,7 @@
 
 ```text
 控制面（本仓库）
-  ├─ mcp_servers 表：配置（transport / command / url / secret 引用 / enabled）
+  ├─ mcp_servers 表：配置（scope / transport / command / url / secret 引用 / enabled）
   ├─ 工具清单缓存（从沙箱发现来的 name/description/schema）
   └─ 鉴权、配额、审计
         │  runner 协议（ADR 0011）
@@ -27,10 +28,17 @@
 
 ## 2. 数据模型
 
+用户级不新建第二张表：`mcp_servers` 加 `scope` 判别式（迁移 `0027_user_mcp.sql`）。
+这样**工作区级既有行为逐字节不变**——旧查询都带 `workspace_id = $1`，而用户级行的
+`workspace_id` 是 `NULL`，永远匹配不到。
+
 ```sql
 create table mcp_servers (
-    workspace_id uuid not null references workspaces (id) on delete cascade,
-    name         text not null,                    -- 工作区内唯一
+    workspace_id uuid references workspaces (id) on delete cascade,  -- scope=workspace 必填
+    scope        text not null default 'workspace'
+                 check (scope in ('workspace','user')),
+    user_id      text,                    -- scope=user 必填；与 workspace_id 互斥
+    name         text not null,           -- 同一作用域内唯一
     transport    text not null check (transport in ('stdio','sse','http')),
     -- stdio：
     command      text,
@@ -40,12 +48,33 @@ create table mcp_servers (
     url          text,
     header_refs  jsonb not null default '[]'::jsonb,   -- 同样只存引用
     enabled      boolean not null default true,
-    -- 发现结果缓存
+    -- 只对 scope='user' 有意义：之后新建的工作区是否自动带上它
+    new_workspaces boolean not null default false,
+    -- 发现结果缓存（tools_synced_at 超过 10 分钟或配置变更即失效，见 §4）
     tools        jsonb not null default '[]'::jsonb,
     tools_synced_at timestamptz,
     created_at   timestamptz not null default now(),
     updated_at   timestamptz not null default now(),
-    primary key (workspace_id, name)
+    constraint mcp_servers_scope_owner check (
+        (scope = 'workspace' and workspace_id is not null and user_id is null
+            and new_workspaces = false)
+        or (scope = 'user' and workspace_id is null and user_id is not null)
+    )
+);
+
+-- 唯一性：两条部分唯一索引（Postgres 把 NULL 当作互不相等，一条索引管不住两层）。
+create unique index mcp_servers_workspace_scope_name
+    on mcp_servers (workspace_id, name) where scope = 'workspace';
+create unique index mcp_servers_user_scope_name
+    on mcp_servers (user_id, name) where scope = 'user';
+
+-- 内置服务：清单是部署配置（builtin_mcp.json），数据库只存"这个用户关了没有"。
+create table mcp_builtin_enabled (
+    user_id    text not null,
+    name       text not null,
+    enabled    boolean not null,
+    updated_at timestamptz not null default now(),
+    primary key (user_id, name)
 );
 
 create table mcp_vault_secrets (
@@ -61,31 +90,104 @@ create table mcp_vault_secrets (
 **密钥只存引用**：`env_refs` / `header_refs` 里是 secret 名，值在 `mcp_vault_secrets`
 （密文 + 指纹，永不回显）。runner 启动 MCP 时按引用取明文注入环境变量。
 
+**用户级没有独立的 vault**：本仓库的 vault 仍是工作区级（`(workspace_id, name)`）。
+所以用户级 server 的引用只能按"该用户**任一**工作区里存在这个名字"校验
+（`PATCH .../binding` 与创建/导入都走同一条规则）；继承到另一个工作区时，若那边
+没有同名 secret，运行期会解析失败。这是本批次刻意的取舍，不新增用户级 vault。
+
+**"binding" 就是 vault 引用**：没有第二张绑定表，`PATCH .../binding` 改的就是
+`env_refs` / `header_refs` 两列——一份真相。
+
 ---
 
-## 3. v1 的 14 条（28 条里砍 14 条）
+## 3. 接口清单
 
-```
-GET    /v1/workspaces/{id}/mcp/servers                列
+### 3.1 工作区级（8 条，批次 5a，已实现）
+
+```text
+GET    /v1/workspaces/{id}/mcp/servers                列（工作区自有 + 继承，见 §3.5）
 POST   /v1/workspaces/{id}/mcp/servers                建
 PUT    /v1/workspaces/{id}/mcp/servers/{name}         改
 DELETE /v1/workspaces/{id}/mcp/servers/{name}         删
 PATCH  /v1/workspaces/{id}/mcp/servers/{name}/enabled 启停
-POST   /v1/workspaces/{id}/mcp/servers/import         从 JSON 批量导入
+POST   /v1/workspaces/{id}/mcp/servers/import         从 JSON 批量导入（原子）
 POST   /v1/workspaces/{id}/mcp/servers/{name}/discover  触发发现（要求沙箱就绪）
-
 GET    /v1/workspaces/{id}/mcp/servers/{name}/tools   读缓存的工具清单
-GET    /v1/mcp/servers                                跨工作区汇总（当前用户）
-POST   /v1/mcp/servers/probe                          试连（不落库）
-GET    /v1/mcp/vault/secrets                          列（只有名字与指纹）
-POST   /v1/mcp/vault/secrets                          写
-PUT    /v1/mcp/vault/secrets/{name}                   改
-DELETE /v1/mcp/vault/secrets/{name}                   删
 ```
 
-**不做（14 条）**：`brokerages/*`（已划出范围）、`builtin-servers/*`（内置目录，等有目录再说）、
-`oauth/*`（6 条，MCP 的 OAuth 流程独立工程）、`binding`、`new-workspaces`、
-`vault/blueprints`、`vault/secrets/{name}/reveal`（**永不实现回显明文**）。
+另有跨工作区汇总 `GET /v1/mcp/servers`（当前用户的工作区级行）与试连
+`POST /v1/mcp/servers/probe`（503）。
+
+### 3.2 用户级（8 条，批次 5b，已实现）
+
+用户级 server 属于账号，不绑工作区；`enabled` 是账号级开关，`new_workspaces`
+决定它是否进入之后新建的工作区。
+
+```text
+POST   /v1/mcp/servers                               创建（scope=user）
+PUT    /v1/mcp/servers/{name}                        整条替换
+DELETE /v1/mcp/servers/{name}                        删（204）
+PATCH  /v1/mcp/servers/{name}/enabled                启停（{enabled}）
+PATCH  /v1/mcp/servers/{name}/binding                改 vault 引用
+PATCH  /v1/mcp/servers/{name}/new-workspaces         是否自动带入新工作区
+GET    /v1/mcp/servers/{name}/tools                  读缓存的工具清单
+POST   /v1/mcp/servers/import                        批量导入（原子）
+```
+
+响应比工作区级多两个字段：`source: "user"`、`new_workspaces`。
+`PATCH .../new-workspaces` 接受 `{"enabled": bool}`（dsalpha 前端形状）或
+`{"new_workspaces": bool}`，回 `{name, new_workspaces, enabled_in_new_workspaces}`。
+`PATCH .../binding` 接受 `{"env_refs": [...], "header_refs": [...]}`（可只给一组；
+两组都不给 → 400 `binding_required`）；引用的 secret 不存在 → 400 `secret_not_found`。
+
+`POST .../import` 与工作区级同一条原子规则：先整批校验（名字 / transport /
+必填 / 引用 / 批次内重名），任何一条非法返回第一个错误位置且**一条都不落库**。
+存储层同样在一个事务里写入（单用户上限 20）。
+
+### 3.3 内置目录（3 条，批次 5b，已实现）
+
+内置服务清单是**部署配置**，不是数据库行：与 `models.json` 同级的
+`builtin_mcp.json`（可用 `ROOSTBOT_BUILTIN_MCP_PATH` 覆盖）。
+文件不存在 → `GET /v1/mcp/builtin-servers` 返回 **200 空列表**（不是错误）。
+`enabled` 是**每用户状态**，存在 `mcp_builtin_enabled`；没有行 = 启用。
+
+```text
+GET    /v1/mcp/builtin-servers                        名字 / 描述 / transport / enabled
+PATCH  /v1/mcp/builtin-servers/{name}/enabled         幂等开关（未知名字 → 404）
+GET    /v1/mcp/builtin-servers/{name}/tools           工具清单
+```
+
+`.../tools` 需要执行面（runner 真连上才可能有清单）。本批次没有那条链路，
+所以**一律 503 `sandbox_not_ready`**，不返回空数组冒充"查过了"。未知名字 → 404
+`builtin_not_found`。
+
+### 3.4 OAuth（契约共 6 条，只做 `start`，其余 5 条不做）
+
+```text
+POST   /v1/mcp/servers/{name}/oauth/start   返回 {authorize_url, state, expires_in, redirect_uri}
+```
+
+没有部署配置（`ROOSTBOT_MCP_OAUTH_AUTHORIZE_URL` / `_CLIENT_ID` / `_REDIRECT_URI`
+缺一）→ **503 `mcp_oauth_unconfigured`**。配置了 → 拼一个带
+`response_type=code` / `client_id` / `redirect_uri` / `state` 的授权 URL。
+回调、token 交换、刷新都**不做**（见 §3.6）：它们需要三方 OAuth 应用与回调域名。
+
+### 3.5 可见性：工作区列表是并集
+
+`GET /v1/workspaces/{id}/mcp/servers` = 工作区自有 + 用户级且
+`new_workspaces = true` 的行（后者标 `source: "user"`，`workspace_id` 填被查询的
+工作区）。同名时**工作区自有胜出**（更具体的作用域），不会出现两条同名行。
+`new_workspaces = false` 的用户级 server 不进入任何工作区列表。
+
+### 3.6 明确不做（本批次，路由不存在 → 统一 404）
+
+| 路由 | 处理 |
+|---|---|
+| `GET /mcp/brokerages`、`PATCH /mcp/brokerages/{name}/enabled`、`GET /mcp/brokerages/{name}/icon` | **不做**：券商连接不在本项目范围；不注册，响应里不存在 |
+| `GET /mcp/vault/secrets/{name}/reveal` | **永不做**：密钥永不回显 |
+| `POST /mcp/oauth/start-pending`、`POST /mcp/oauth/start-pending/upload`、`GET /mcp/oauth/callback`、`DELETE /mcp/servers/{name}/oauth`、`POST /mcp/servers/{name}/oauth/refresh-schemas` | **本批不做**：需要三方 OAuth 应用与回调域名；`oauth/start` 只做"返回 URL 或 503" |
+
+契约清单（`contract/v1-scope.md`）里这三类已从"保留"改成"暂缓（不做）"。
 
 ---
 
@@ -141,20 +243,22 @@ MCP 工具是**外部能力**，比平台工具更不可控。规则：
 
 ## 7. 沙箱未落地期间怎么办（现在的状态）
 
-批次 5 分两段：
-
 | 段 | 内容 | 依赖 |
 |---|---|---|
-| **5a（现在做）** | 配置 CRUD、启停、import、vault 密钥、工具清单缓存读 | 无 |
-| **5b（等容器）** | `discover` 真连、MCP 工具注入 ToolSurface、runner 的 `/mcp/call` | ADR 0011 阶段 1 |
+| **5a（已完成）** | 工作区级：配置 CRUD、启停、import、vault 密钥、工具清单缓存读 | 无 |
+| **5b（本批次）** | 用户级 CRUD / import / binding / new-workspaces、内置目录、OAuth 最小面 | 无 |
+| **5c（等容器）** | `discover` 真连、MCP 工具注入 ToolSurface、runner 的 `/mcp/call`、内置 tools | ADR 0011 阶段 1 |
 
-5a 里 `discover` 可以返回 503 并明确说明"沙箱未就绪"，**不要伪造工具清单**。
+沙箱未就绪时 `discover` / `probe` / 内置 `tools` 一律 503，**不要伪造工具清单**。
 
 ---
 
 ## 8. 待定
 
-1. `builtin-servers`（内置 MCP 目录）：要不要做、谁维护；
-2. MCP OAuth（6 条）：独立工程，且需要一次性回调页面；
-3. 单个工作区的 MCP server 数量上限（建议 20）；
+1. ~~`builtin-servers`（内置 MCP 目录）：要不要做、谁维护~~ → 做：部署静态清单 +
+   每用户开关（本批次）。
+2. MCP OAuth 的完整流程（回调 / token / 刷新）：独立工程，且需要一次性回调页面；
+   本批次只有 `oauth/start` 的 200/503。
+3. 单个作用区的 MCP server 数量上限（工作区级与用户级都是 20）。
 4. MCP 工具调用的体积上限（结果太大要截断，走工具的通用截断策略即可）。
+5. 用户级 vault：现在没有，用户级 server 的引用按"任一工作区存在"校验（§2）。

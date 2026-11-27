@@ -18,8 +18,8 @@
 |---|---:|
 | 替换 | 14 |
 | 简化 | 2 |
-| 保留 | 320 |
-| 暂缓 | 6 |
+| 保留 | 311 |
+| 暂缓 | 15 |
 | 待定 | 0 |
 | **合计** | **342** |
 
@@ -37,7 +37,7 @@
 |---|---:|---:|---:|---:|---:|---:|
 | workspaces | 55 | 1 | 0 | 49 | 5 | 0 |
 | threads | 32 | 12 | 2 | 18 | 0 | 0 |
-| mcp | 28 | 0 | 0 | 28 | 0 | 0 |
+| mcp | 28 | 0 | 0 | 19 | 9 | 0 |
 | computers | 27 | 0 | 0 | 27 | 0 | 0 |
 | users | 25 | 0 | 0 | 25 | 0 | 0 |
 | artifacts | 19 | 0 | 0 | 19 | 0 | 0 |
@@ -300,34 +300,34 @@
 
 | 方法 | 路径 | 决策 | 说明 | 调用点 |
 |---|---|---|---|---|
-| GET | `/mcp/brokerages` | 保留 | — | `web/src/pages/ChatAgent/utils/api/brokerages.ts:68` |
-| PATCH | `/mcp/brokerages/{name}/enabled` | 保留 | — | `web/src/pages/ChatAgent/utils/api/brokerages.ts:78` |
-| GET | `/mcp/brokerages/{name}/icon` | 保留 | — | `web/src/lib/brandArt.ts:130` |
+| GET | `/mcp/brokerages` | 暂缓 | 不做：券商连接不在本项目范围 | `web/src/pages/ChatAgent/utils/api/brokerages.ts:68` |
+| PATCH | `/mcp/brokerages/{name}/enabled` | 暂缓 | 不做：券商连接不在本项目范围 | `web/src/pages/ChatAgent/utils/api/brokerages.ts:78` |
+| GET | `/mcp/brokerages/{name}/icon` | 暂缓 | 不做：券商连接不在本项目范围 | `web/src/lib/brandArt.ts:130` |
 | GET | `/mcp/builtin-servers` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:24` |
 | PATCH | `/mcp/builtin-servers/{name}/enabled` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:32` |
 | GET | `/mcp/builtin-servers/{name}/tools` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcp.ts:688` |
-| GET | `/mcp/oauth/callback` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:17` |
-| POST | `/mcp/oauth/start-pending` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:392` |
-| POST | `/mcp/oauth/start-pending/upload` | 保留 | — | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:387` |
-| GET | `/mcp/servers` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:641` |
-| POST | `/mcp/servers` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:699` |
-| DELETE | `/mcp/servers/{name}` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:712` |
-| PUT | `/mcp/servers/{name}` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:707` |
-| PATCH | `/mcp/servers/{name}/binding` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:737` |
-| PATCH | `/mcp/servers/{name}/enabled` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:719` |
-| PATCH | `/mcp/servers/{name}/new-workspaces` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:726` |
-| DELETE | `/mcp/servers/{name}/oauth` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:401` |
-| POST | `/mcp/servers/{name}/oauth/refresh-schemas` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:418` |
-| POST | `/mcp/servers/{name}/oauth/start` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:250` |
-| GET | `/mcp/servers/{name}/tools` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:664` |
-| POST | `/mcp/servers/import` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:749` |
-| POST | `/mcp/servers/probe` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:606` |
+| GET | `/mcp/oauth/callback` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:17` |
+| POST | `/mcp/oauth/start-pending` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:392` |
+| POST | `/mcp/oauth/start-pending/upload` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:387` |
+| GET | `/mcp/servers` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:641` |
+| POST | `/mcp/servers` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:699` |
+| DELETE | `/mcp/servers/{name}` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:712` |
+| PUT | `/mcp/servers/{name}` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:707` |
+| PATCH | `/mcp/servers/{name}/binding` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:737` |
+| PATCH | `/mcp/servers/{name}/enabled` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:719` |
+| PATCH | `/mcp/servers/{name}/new-workspaces` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:726` |
+| DELETE | `/mcp/servers/{name}/oauth` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:401` |
+| POST | `/mcp/servers/{name}/oauth/refresh-schemas` | 暂缓 | 不做：需要三方 OAuth 应用与回调域名 | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:418` |
+| POST | `/mcp/servers/{name}/oauth/start` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcpOauth.ts:250` |
+| GET | `/mcp/servers/{name}/tools` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:664` |
+| POST | `/mcp/servers/import` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:749` |
+| POST | `/mcp/servers/probe` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:606` |
 | GET | `/mcp/vault/blueprints` | 保留 | — | `web/src/pages/ChatAgent/utils/api/userVault.ts:46` |
 | GET | `/mcp/vault/secrets` | 保留 | — | `web/src/pages/ChatAgent/utils/api/userVault.ts:22` |
 | POST | `/mcp/vault/secrets` | 保留 | — | `web/src/pages/ChatAgent/utils/api/userVault.ts:56` |
 | DELETE | `/mcp/vault/secrets/{name}` | 保留 | — | `web/src/pages/ChatAgent/utils/api/userVault.ts:76` |
 | PUT | `/mcp/vault/secrets/{name}` | 保留 | — | `web/src/pages/ChatAgent/utils/api/userVault.ts:64` |
-| GET | `/mcp/vault/secrets/{name}/reveal` | 保留 | — | `web/src/pages/ChatAgent/utils/api/userVault.ts:70` |
+| GET | `/mcp/vault/secrets/{name}/reveal` | 暂缓 | 永不做：密钥永不回显 | `web/src/pages/ChatAgent/utils/api/userVault.ts:70` |
 
 ### memo（7）
 
@@ -583,12 +583,12 @@
 | POST | `/workspaces/{workspace_id}/files/uploads/{upload_id}/complete` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:388` |
 | POST | `/workspaces/{workspace_id}/files/uploads/{upload_id}/parts` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:380` |
 | PUT | `/workspaces/{workspace_id}/files/write` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:276` |
-| GET | `/workspaces/{workspace_id}/mcp/servers` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:392` |
-| POST | `/workspaces/{workspace_id}/mcp/servers` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:415` |
-| PUT | `/workspaces/{workspace_id}/mcp/servers/{name}` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:429` |
-| POST | `/workspaces/{workspace_id}/mcp/servers/{name}/discover` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:452` |
-| PATCH | `/workspaces/{workspace_id}/mcp/servers/{name}/enabled` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:441` |
-| POST | `/workspaces/{workspace_id}/mcp/servers/import` | 保留 | 工作区级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:629` |
+| GET | `/workspaces/{workspace_id}/mcp/servers` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:392` |
+| POST | `/workspaces/{workspace_id}/mcp/servers` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:415` |
+| PUT | `/workspaces/{workspace_id}/mcp/servers/{name}` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:429` |
+| POST | `/workspaces/{workspace_id}/mcp/servers/{name}/discover` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:452` |
+| PATCH | `/workspaces/{workspace_id}/mcp/servers/{name}/enabled` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:441` |
+| POST | `/workspaces/{workspace_id}/mcp/servers/import` | 保留 | 工作区级 / 用户级 MCP | `web/src/pages/ChatAgent/utils/api/mcp.ts:629` |
 | GET | `/workspaces/{workspace_id}/move` | 暂缓 | 依赖 computer 迁移，v1 不做 | `web/src/pages/ChatAgent/utils/api/workspaces.ts:138` |
 | POST | `/workspaces/{workspace_id}/move` | 暂缓 | 依赖 computer 迁移，v1 不做 | `web/src/pages/ChatAgent/utils/api/workspaces.ts:128` |
 | POST | `/workspaces/{workspace_id}/move/cancel` | 替换 | → POST /v1/threads/{id}/turns/{tid}/interrupt | `web/src/pages/ChatAgent/utils/api/workspaces.ts:151` |

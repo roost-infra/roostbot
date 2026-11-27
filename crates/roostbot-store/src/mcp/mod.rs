@@ -7,15 +7,19 @@
 //! - 明文只存在于 API 进程里"请求体 → `SecretBox::seal`"之间，存储层拿不到它，
 //!   也没有任何接口能把它读回来。
 //!
-//! 5a 的已知限制：本分支还没有 `workspaces` 存储（批次 1），所以
-//! [`McpStore::list_servers_for_user`] 的内存实现只能返回全部 server；
-//! Postgres 实现按 `workspaces.user_id` 过滤，语义与契约一致。
+//! 已知限制：[`McpStore::list_servers_for_user`] 的内存实现没有 `workspaces` 表可 join，
+//! 只能返回全部工作区级 server；Postgres 实现按 `workspaces.user_id` 过滤，语义与契约一致。
 
 pub mod memory;
 pub mod pg;
+pub mod user;
 
 pub use memory::MemoryMcpStore;
 pub use pg::PgMcpStore;
+pub use user::{
+    MAX_USER_SERVERS, MemoryUserMcpStore, PgUserMcpStore, UserMcpBinding, UserMcpServer,
+    UserMcpServerDraft, UserMcpStore,
+};
 
 use std::fmt;
 

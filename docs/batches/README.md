@@ -19,7 +19,7 @@
 | 02b | 用户中心（进阶） | 已完成 | [batch-02b-user-center.md](./batch-02b-user-center.md) |
 | 03 | 线程、回合与审批 | 已完成 | [batch-03-threads-approvals.md](./batch-03-threads-approvals.md) |
 | 04 | 制品 | 已完成 | [batch-04-artifacts.md](./batch-04-artifacts.md) |
-| 05 | MCP（工作区级配置） | 已完成（配置面） | [batch-05-mcp.md](./batch-05-mcp.md) |
+| 05 | MCP（工作区级 + 用户级 + 内置目录） | 已完成（配置面） | [batch-05-mcp.md](./batch-05-mcp.md) |
 | 06 | 多智能体（bot / room / dm） | 未开始 | [batch-06-multi-agent.md](./batch-06-multi-agent.md) |
 | 06b | bot 身份层（对齐 dsalpha） | 未开始 | [batch-06b-bot-identity.md](./batch-06b-bot-identity.md) |
 | 07 | 自动化 | 未开始 | [batch-07-automations.md](./batch-07-automations.md) |

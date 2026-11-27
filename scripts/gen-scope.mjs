@@ -37,7 +37,13 @@ const RULES = [
   { m: /\/sandbox\/(browser-|preview-|packages|stats)/, d: "保留", n: "沙箱能力探测与浏览器" },
   { m: /\/share-links/, d: "保留", n: "对外分享" },
   { m: /\/skills/, d: "保留", n: "工作区技能开关" },
-  { m: /\/mcp\/servers/, d: "保留", n: "工作区级 MCP" },
+  // ---- MCP：明确不做（响应里不存在，统一 404）----
+  { m: /^\/api\/v1\/mcp\/brokerages(\/|$)/, d: "暂缓", n: "不做：券商连接不在本项目范围" },
+  { m: /^\/api\/v1\/mcp\/vault\/secrets\/\{[a-z_]+\}\/reveal$/, d: "暂缓", n: "永不做：密钥永不回显" },
+  // OAuth 契约 6 条：只做 servers/{name}/oauth/start，其余 5 条不做（三方应用 + 回调域名）。
+  { m: /^\/api\/v1\/mcp\/oauth\//, d: "暂缓", n: "不做：需要三方 OAuth 应用与回调域名" },
+  { m: /^\/api\/v1\/mcp\/servers\/\{[a-z_]+\}\/oauth(\/refresh-schemas)?$/, d: "暂缓", n: "不做：需要三方 OAuth 应用与回调域名" },
+  { m: /\/mcp\/servers/, d: "保留", n: "工作区级 / 用户级 MCP" },
   { m: /^\/api\/v1\/workspaces/, d: "保留", n: "工作区 CRUD / 启停" },
 
   // ---- 机器层：保留（产品含"租用云桌面"），但内部简化 ----

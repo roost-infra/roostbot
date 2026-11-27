@@ -1,0 +1,419 @@
+//! 用户级 MCP 与内置开关的内存实现（契约测试 / 无数据库开发）。
+//!
+//! 语义与 Postgres 实现一致：
+//! - `create_servers` 整体原子，单用户上限 [`MAX_USER_SERVERS`]；
+//! - 配置变更清空工具缓存，只改 `enabled` / `new_workspaces` 不清；
+//! - 内置开关按 `(user_id, name)` 幂等覆盖。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard};
+
+use async_trait::async_trait;
+
+use super::{
+    MAX_USER_SERVERS, UserMcpBinding, UserMcpServer, UserMcpServerDraft, UserMcpStore,
+    user_config_changed,
+};
+use crate::mcp::{McpStoreError, McpTool, now_rfc3339};
+
+#[derive(Debug, Default)]
+pub struct MemoryUserMcpStore {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    servers: HashMap<(String, String), UserMcpServer>,
+    builtins: HashMap<(String, String), bool>,
+}
+
+impl MemoryUserMcpStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().expect("用户级 MCP 存储锁未被毒化")
+    }
+
+    fn server_mut<'a>(
+        inner: &'a mut Inner,
+        user_id: &str,
+        name: &str,
+    ) -> Result<&'a mut UserMcpServer, McpStoreError> {
+        inner
+            .servers
+            .get_mut(&(user_id.to_owned(), name.to_owned()))
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))
+    }
+}
+
+#[async_trait]
+impl UserMcpStore for MemoryUserMcpStore {
+    async fn create_servers(
+        &self,
+        user_id: &str,
+        drafts: Vec<UserMcpServerDraft>,
+    ) -> Result<Vec<UserMcpServer>, McpStoreError> {
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut inner = self.lock();
+
+        let existing = inner
+            .servers
+            .keys()
+            .filter(|(candidate, _)| candidate == user_id)
+            .count();
+        if existing.saturating_add(drafts.len()) > MAX_USER_SERVERS {
+            return Err(McpStoreError::TooManyServers {
+                limit: MAX_USER_SERVERS,
+            });
+        }
+
+        // 先整批检查（含批次内重名），再写入。
+        let mut seen = HashSet::with_capacity(drafts.len());
+        for draft in &drafts {
+            if !seen.insert(draft.name.as_str())
+                || inner
+                    .servers
+                    .contains_key(&(user_id.to_owned(), draft.name.clone()))
+            {
+                return Err(McpStoreError::ServerExists(draft.name.clone()));
+            }
+        }
+
+        let now = now_rfc3339();
+        let mut created = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let server = UserMcpServer {
+                user_id: user_id.to_owned(),
+                name: draft.name,
+                transport: draft.transport,
+                command: draft.command,
+                args: draft.args,
+                env_refs: draft.env_refs,
+                url: draft.url,
+                header_refs: draft.header_refs,
+                enabled: draft.enabled,
+                new_workspaces: draft.new_workspaces,
+                tools: Vec::new(),
+                tools_synced_at: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            inner
+                .servers
+                .insert((user_id.to_owned(), server.name.clone()), server.clone());
+            created.push(server);
+        }
+        Ok(created)
+    }
+
+    async fn list_servers(&self, user_id: &str) -> Result<Vec<UserMcpServer>, McpStoreError> {
+        let inner = self.lock();
+        let mut servers: Vec<UserMcpServer> = inner
+            .servers
+            .values()
+            .filter(|server| server.user_id == user_id)
+            .cloned()
+            .collect();
+        servers.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(servers)
+    }
+
+    async fn list_inherited_servers(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<UserMcpServer>, McpStoreError> {
+        let mut servers: Vec<UserMcpServer> = self
+            .list_servers(user_id)
+            .await?
+            .into_iter()
+            .filter(|server| server.new_workspaces)
+            .collect();
+        servers.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(servers)
+    }
+
+    async fn get_server(&self, user_id: &str, name: &str) -> Result<UserMcpServer, McpStoreError> {
+        let inner = self.lock();
+        inner
+            .servers
+            .get(&(user_id.to_owned(), name.to_owned()))
+            .cloned()
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))
+    }
+
+    async fn update_server(
+        &self,
+        user_id: &str,
+        name: &str,
+        draft: UserMcpServerDraft,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = inner
+            .servers
+            .get(&(user_id.to_owned(), name.to_owned()))
+            .cloned()
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+
+        let invalidate = user_config_changed(&server, &draft);
+        let updated = UserMcpServer {
+            user_id: user_id.to_owned(),
+            // 名字来自路径，PUT 不接受改名。
+            name: name.to_owned(),
+            transport: draft.transport,
+            command: draft.command,
+            args: draft.args,
+            env_refs: draft.env_refs,
+            url: draft.url,
+            header_refs: draft.header_refs,
+            enabled: draft.enabled,
+            new_workspaces: draft.new_workspaces,
+            tools: if invalidate { Vec::new() } else { server.tools },
+            tools_synced_at: if invalidate {
+                None
+            } else {
+                server.tools_synced_at
+            },
+            created_at: server.created_at,
+            updated_at: now_rfc3339(),
+        };
+        inner
+            .servers
+            .insert((user_id.to_owned(), name.to_owned()), updated.clone());
+        Ok(updated)
+    }
+
+    async fn delete_server(&self, user_id: &str, name: &str) -> Result<(), McpStoreError> {
+        let mut inner = self.lock();
+        inner
+            .servers
+            .remove(&(user_id.to_owned(), name.to_owned()))
+            .map(|_| ())
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))
+    }
+
+    async fn set_enabled(
+        &self,
+        user_id: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = Self::server_mut(&mut inner, user_id, name)?;
+        server.enabled = enabled;
+        server.updated_at = now_rfc3339();
+        Ok(server.clone())
+    }
+
+    async fn set_new_workspaces(
+        &self,
+        user_id: &str,
+        name: &str,
+        new_workspaces: bool,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = Self::server_mut(&mut inner, user_id, name)?;
+        server.new_workspaces = new_workspaces;
+        server.updated_at = now_rfc3339();
+        Ok(server.clone())
+    }
+
+    async fn set_binding(
+        &self,
+        user_id: &str,
+        name: &str,
+        binding: UserMcpBinding,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = Self::server_mut(&mut inner, user_id, name)?;
+        if let Some(env_refs) = binding.env_refs {
+            server.env_refs = env_refs;
+        }
+        if let Some(header_refs) = binding.header_refs {
+            server.header_refs = header_refs;
+        }
+        server.updated_at = now_rfc3339();
+        Ok(server.clone())
+    }
+
+    async fn set_tools(
+        &self,
+        user_id: &str,
+        name: &str,
+        tools: Vec<McpTool>,
+        synced_at: &str,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = Self::server_mut(&mut inner, user_id, name)?;
+        server.tools = tools;
+        server.tools_synced_at = Some(synced_at.to_owned());
+        server.updated_at = now_rfc3339();
+        Ok(server.clone())
+    }
+
+    async fn builtin_enabled(
+        &self,
+        user_id: &str,
+    ) -> Result<BTreeMap<String, bool>, McpStoreError> {
+        let inner = self.lock();
+        Ok(inner
+            .builtins
+            .iter()
+            .filter(|((candidate, _), _)| candidate == user_id)
+            .map(|((_, name), enabled)| (name.clone(), *enabled))
+            .collect())
+    }
+
+    async fn set_builtin_enabled(
+        &self,
+        user_id: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<(), McpStoreError> {
+        let mut inner = self.lock();
+        inner
+            .builtins
+            .insert((user_id.to_owned(), name.to_owned()), enabled);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::McpTransport;
+
+    fn draft(name: &str) -> UserMcpServerDraft {
+        UserMcpServerDraft {
+            name: name.to_owned(),
+            transport: McpTransport::Stdio,
+            command: Some("npx".to_owned()),
+            args: Vec::new(),
+            env_refs: Vec::new(),
+            url: None,
+            header_refs: Vec::new(),
+            enabled: true,
+            new_workspaces: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_is_atomic_and_names_are_per_user() {
+        let store = MemoryUserMcpStore::new();
+        let err = store
+            .create_servers("alice", vec![draft("one"), draft("two"), draft("one")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpStoreError::ServerExists(name) if name == "one"));
+        assert!(store.list_servers("alice").await.unwrap().is_empty());
+
+        // 同名可以存在于不同用户下。
+        store
+            .create_servers("bob", vec![draft("one")])
+            .await
+            .unwrap();
+        store
+            .create_servers("alice", vec![draft("one")])
+            .await
+            .unwrap();
+        assert_eq!(store.list_servers("alice").await.unwrap().len(), 1);
+        assert_eq!(store.list_servers("bob").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn inherited_only_when_new_workspaces_is_true() {
+        let store = MemoryUserMcpStore::new();
+        let mut inherits = draft("inherits");
+        inherits.new_workspaces = true;
+        store
+            .create_servers("alice", vec![inherits, draft("private")])
+            .await
+            .unwrap();
+        let inherited = store.list_inherited_servers("alice").await.unwrap();
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].name, "inherits");
+
+        let server = store
+            .set_new_workspaces("alice", "private", true)
+            .await
+            .unwrap();
+        assert!(server.new_workspaces);
+        assert_eq!(
+            store.list_inherited_servers("alice").await.unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn config_change_clears_tools_but_enable_and_binding_do_not() {
+        let store = MemoryUserMcpStore::new();
+        store
+            .create_servers("alice", vec![draft("github")])
+            .await
+            .unwrap();
+        let tool = McpTool {
+            name: "read_csv".to_owned(),
+            description: None,
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        store
+            .set_tools("alice", "github", vec![tool], "2026-11-27T00:00:00.000Z")
+            .await
+            .unwrap();
+
+        let server = store.set_enabled("alice", "github", false).await.unwrap();
+        assert_eq!(server.tools.len(), 1);
+
+        let server = store
+            .set_binding(
+                "alice",
+                "github",
+                UserMcpBinding {
+                    env_refs: Some(vec!["GH_TOKEN".to_owned()]),
+                    header_refs: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(server.env_refs, vec!["GH_TOKEN".to_owned()]);
+        assert_eq!(server.tools.len(), 1, "只换引用不清工具缓存");
+
+        let mut changed = draft("github");
+        changed.command = Some("uvx".to_owned());
+        let server = store
+            .update_server("alice", "github", changed)
+            .await
+            .unwrap();
+        assert!(server.tools.is_empty());
+        assert!(server.tools_synced_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn builtin_toggle_is_idempotent() {
+        let store = MemoryUserMcpStore::new();
+        store
+            .set_builtin_enabled("alice", "browser", false)
+            .await
+            .unwrap();
+        store
+            .set_builtin_enabled("alice", "browser", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.builtin_enabled("alice").await.unwrap().get("browser"),
+            Some(&false)
+        );
+        store
+            .set_builtin_enabled("alice", "browser", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.builtin_enabled("alice").await.unwrap().get("browser"),
+            Some(&true)
+        );
+    }
+}

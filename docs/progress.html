@@ -52,10 +52,10 @@
 重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
-  <div class="card"><b>270 / 342</b><span>契约命中（78.9%）</span></div>
-  <div class="card"><b>48</b><span>待实现</span></div>
+  <div class="card"><b>282 / 342</b><span>契约命中（82.5%）</span></div>
+  <div class="card"><b>30</b><span>待实现</span></div>
   <div class="card"><b>12</b><span>已取代（设计如此）</span></div>
-  <div class="card"><b>9</b><span>暂缓 / 不做</span></div>
+  <div class="card"><b>15</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>3</b><span>待确认（券商/交易域）</span></div>
   <div class="card"><b>21</b><span>新增接口（总表外）</span></div>
 </div>
@@ -112,10 +112,10 @@
       <td><a href="./batches/batch-04-artifacts.md">batch-04</a></td>
     </tr>
 <tr>
-      <td>05 MCP（工作区级配置）</td>
+      <td>05 MCP（工作区级 + 用户级 + 内置目录）</td>
       <td>34</td>
-      <td>12</td>
-      <td><div class="bar"><i style="width:35%"></i></div><span class="pct">35%</span></td>
+      <td>24</td>
+      <td><div class="bar"><i style="width:71%"></i></div><span class="pct">71%</span></td>
       <td><a href="./batches/batch-05-mcp.md">batch-05</a></td>
     </tr>
 <tr>
@@ -1011,7 +1011,7 @@
         </li></ul>
     </details>
 <details >
-      <summary>05 MCP（工作区级配置） <span class="muted">(34)</span></summary>
+      <summary>05 MCP（工作区级 + 用户级 + 内置目录） <span class="muted">(34)</span></summary>
       <ul class="rows"><li class="row excluded">
           <span class="ic">⊖</span>
           <code>GET</code>
@@ -1033,47 +1033,47 @@
           <span class="b excluded">不做/移交</span>
           <span class="note">券商连接不做</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/mcp/builtin-servers</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PATCH</code>
           <span class="path">/mcp/builtin-servers/{name}/enabled</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/mcp/builtin-servers/{name}/tools</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row deferred">
+          <span class="ic">⊘</span>
           <code>GET</code>
           <span class="path">/mcp/oauth/callback</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row deferred">
+          <span class="ic">⊘</span>
           <code>POST</code>
           <span class="path">/mcp/oauth/start-pending</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row deferred">
+          <span class="ic">⊘</span>
           <code>POST</code>
           <span class="path">/mcp/oauth/start-pending/upload</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
         </li>
 <li class="row done">
           <span class="ic">✅</span>
@@ -1082,81 +1082,81 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/mcp/servers</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>DELETE</code>
           <span class="path">/mcp/servers/{name}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PUT</code>
           <span class="path">/mcp/servers/{name}</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PATCH</code>
           <span class="path">/mcp/servers/{name}/binding</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PATCH</code>
           <span class="path">/mcp/servers/{name}/enabled</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>PATCH</code>
           <span class="path">/mcp/servers/{name}/new-workspaces</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row deferred">
+          <span class="ic">⊘</span>
           <code>DELETE</code>
           <span class="path">/mcp/servers/{name}/oauth</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row deferred">
+          <span class="ic">⊘</span>
           <code>POST</code>
           <span class="path">/mcp/servers/{name}/oauth/refresh-schemas</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/mcp/servers/{name}/oauth/start</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>GET</code>
           <span class="path">/mcp/servers/{name}/tools</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/mcp/servers/import</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row done">
@@ -1201,12 +1201,12 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row deferred">
+          <span class="ic">⊘</span>
           <code>GET</code>
           <span class="path">/mcp/vault/secrets/{name}/reveal</span>
-          <span class="b todo">待实现</span>
-          
+          <span class="b deferred">暂缓</span>
+          <span class="note">v1 暂缓</span>
         </li>
 <li class="row done">
           <span class="ic">✅</span>
