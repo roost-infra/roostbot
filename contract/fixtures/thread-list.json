@@ -1,0 +1,36 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 ThreadsResponse / Thread），不是从后端生成。P0.0 只断言当前能诚实给出的必需键：total 需要 count 查询、offset 需要 offset 分页，两者列在 optional 里等 P2.2。",
+  "endpoint": "GET /api/v1/threads",
+  "source": "apps/web/src/types/api.ts::ThreadsResponse, Thread",
+  "required": {
+    "threads": [
+      {
+        "thread_id": "018f0000-0000-7000-8000-000000000001",
+        "workspace_id": "018f0000-0000-7000-8000-000000000002",
+        "title": "第一轮对话"
+      }
+    ]
+  },
+  "optional": {
+    "items": [
+      {
+        "id": "018f0000-0000-7000-8000-000000000001",
+        "thread_id": "018f0000-0000-7000-8000-000000000001",
+        "workspace_id": "018f0000-0000-7000-8000-000000000002",
+        "title": "第一轮对话",
+        "is_pinned": false,
+        "archived_at": null,
+        "latest_run_id": null,
+        "latest_run_seq": 0,
+        "bot_id": null,
+        "fast_mode": null,
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z"
+      }
+    ],
+    "next_cursor": null,
+    "total": 1,
+    "limit": 50,
+    "offset": 0
+  }
+}

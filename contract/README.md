@@ -8,6 +8,11 @@
 | `api-contract.json` | web 实际调用的每一条后端接口（方法 + 路径 + 调用点） | `scripts/sync-contract.mjs`，输入是 dsalpha 的调用点提取 |
 | `implemented-routes.json` | 后端已实现的路由 | `cargo run -p roostbot-server -- --dump-routes` |
 | `coverage-budget.json` | 缺口数与是否强制（`enforced`） | 人工 |
+| `fixtures/*.json` | **前端期望的响应形状**（字段名 + 类型），`required` 段参与 CI | 人工，从 dsalpha 的 TS interface 手写，**不从后端生成** |
+
+`fixtures` 由 `apps/server/tests/shape_contract.rs` 校验：真实响应的 keys 必须
+⊇ `required` 里的 keys（多字段允许），缺一个就红。`optional` 段记录 P2/P3 的
+目标字段，暂不校验。
 
 ## 为什么这样设计
 

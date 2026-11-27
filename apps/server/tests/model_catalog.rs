@@ -12,6 +12,7 @@ use roostbot_agent::model::{Model, ModelError};
 use roostbot_api::{Admission, AppState, EchoModel, ModelCatalog, ModelFactory, ResolvedModel};
 use roostbot_core::{Env, Settings, ThreadId};
 use roostbot_store::MemoryThreadStore;
+use serde_json::json;
 use tower::ServiceExt;
 
 const THREAD: &str = "018f0000-0000-7000-8000-000000000000";
@@ -182,7 +183,20 @@ async fn get_models_returns_contract_shape() {
 
     assert_eq!(json["plan_tier"], 0);
     assert_eq!(json["default"], "echo");
-    let models = json["models"].as_array().expect("models 必须是数组");
+    // P0.4：`models` 改成前端要的分组 map；旧的扁平数组平移到 `catalog`。
+    assert!(
+        json["models"].is_object(),
+        "models 必须是 {{provider: {{models: []}}}}: {json}"
+    );
+    assert_eq!(
+        json["models"]["local"]["models"],
+        json!(["echo", "alpha", "beta", "premium"])
+    );
+    assert_eq!(json["models"]["cloud"]["models"], json!(["cloud"]));
+    assert_eq!(json["model_metadata"]["echo"]["provider"], "local");
+    assert_eq!(json["model_metadata"]["premium"]["tier"], 3);
+    assert_eq!(json["system_defaults"]["default_model"], "echo");
+    let models = json["catalog"].as_array().expect("catalog 必须是数组");
     let keys: Vec<&str> = models
         .iter()
         .map(|model| model["key"].as_str().unwrap())

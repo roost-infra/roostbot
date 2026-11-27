@@ -1,0 +1,26 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 FeatureState 与 apps/web/src/api/features.ts），不是从后端生成。形状契约只校验 required；optional 是记录，不校验。null 表示'字段必须在、类型不限定'（前端类型多为可空）。",
+  "endpoint": "GET /api/v1/features",
+  "source": "apps/web/src/types/api.ts::FeatureState",
+  "required": {
+    "features": [
+      {
+        "key": "artifacts",
+        "label": "Artifacts",
+        "description": "Render artifacts in a thread.",
+        "tradeoffs": null,
+        "enabled": true,
+        "gate": "none",
+        "min_tier": null,
+        "user_override": null
+      }
+    ]
+  },
+  "optional": {
+    "features": [
+      {
+        "home": null
+      }
+    ]
+  }
+}

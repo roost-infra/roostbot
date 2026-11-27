@@ -20,7 +20,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use chrono::{SecondsFormat, Utc};
-use roostbot_core::ThreadId;
+use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::item::ThreadSettings;
 use roostbot_protocol::{Thread, TurnStatus};
 use roostbot_store::{
@@ -60,6 +60,13 @@ pub const ROUTES: &[Route] = &[
         "/api/v1/threads/{thread_id}/turns/{turn_id}/interrupt",
         || post(interrupt_turn),
     ),
+    // P1：dsalpha 对话页的控制面 —— 只读 turn 列表 + 线程级取消。
+    route(Method::GET, "/api/v1/threads/{thread_id}/turns", || {
+        get(list_turns)
+    }),
+    route(Method::POST, "/api/v1/threads/{thread_id}/cancel", || {
+        post(cancel_thread)
+    }),
     route(Method::GET, "/api/v1/threads/{thread_id}/feedback", || {
         get(get_feedback)
     }),
@@ -225,6 +232,10 @@ async fn thread_json(
         .unwrap_or(0);
     let mut value = serde_json::to_value(&summary.thread)
         .map_err(|err| ApiError::Internal(format!("线程序列化失败: {err}")))?;
+    // P0.0 形状契约：dsalpha 的 `Thread` 主键叫 `thread_id`（我们协议里叫
+    // `id`）。`id` 保留（旧消费方），`thread_id` 是别名——P2.2 再决定要不要
+    // 把 `id` 去掉。
+    value["thread_id"] = json!(summary.thread.id.to_string());
     value["archived"] = json!(summary.archived);
     value["last_seen_item_seq"] = json!(seen);
     Ok(value)
@@ -301,7 +312,15 @@ pub async fn list_threads(
     }
     let next_cursor = has_more.then(|| encode_cursor(&page[page.len() - 1]));
 
-    Ok(Json(json!({ "items": items, "next_cursor": next_cursor })))
+    // `threads` 是 dsalpha `ThreadsResponse` 的键（P0.0 形状契约）；`items`
+    // 是既有键，保留给旧消费方。`total` / `offset` 还没有诚实来源（游标分页、
+    // 没有 count 查询），P2.2 再补——现在不填假数字。
+    Ok(Json(json!({
+        "items": &items,
+        "threads": items,
+        "next_cursor": next_cursor,
+        "limit": limit,
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -504,6 +523,134 @@ pub async fn interrupt_turn(
             .into_response()),
         None => Err(turn_not_found(thread_id, &raw_turn)),
     }
+}
+
+// ---------------------------------------------------------------- turns / cancel
+
+/// `GET /api/v1/threads/{id}/turns` —— 前端编辑 / 重生成要的 turn 边界。
+///
+/// 形状按 dsalpha 的 `fetchThreadTurns`（`utils/api/messages.ts`）：
+/// `{thread_id, turns: [{turn_index, edit_checkpoint_id, regenerate_checkpoint_id}]}`。
+///
+/// **诚实子集**：我们还没有 checkpoint 机制（编辑/重生成要 fork 的锚点），
+/// 所以两个 checkpoint id 都给 `null` —— 不编造 id。前端读到 null 会拒绝
+/// 编辑/重生成（`streamEdit` 显式判空），而不是带着假 id 发一个失败请求。
+pub async fn list_turns(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw_thread): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let thread_id = parse_thread_id(&raw_thread)?;
+    owned_thread_id(&state, &principal, &thread_id).await?;
+    let stored = state
+        .stores
+        .thread
+        .load(thread_id)
+        .await
+        .map_err(|err| match err {
+            StoreError::NotFound(_) => thread_not_found(thread_id),
+            other => other.into(),
+        })?;
+    // 分组逻辑与 `GET /threads/{id}` 的 `turns` 同一份（PG 没有 turns 表）。
+    let turns: Vec<Value> = crate::routes::threads::derive_turns(&stored.turns, &stored.items)
+        .into_iter()
+        .map(|turn| {
+            json!({
+                "turn_id": turn.id.to_string(),
+                "turn_index": turn.index,
+                "status": turn.status,
+                "edit_checkpoint_id": Value::Null,
+                "regenerate_checkpoint_id": Value::Null,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "thread_id": thread_id.to_string(),
+        "turns": turns,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CancelQuery {
+    /// 指定要取消的 run（前端 Stop 流程会带上，避免误杀下一回合）。
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+fn cancel_outcome(
+    thread_id: ThreadId,
+    cancelled: bool,
+    no_op: Option<&str>,
+    message: &str,
+) -> Response {
+    let mut body = json!({
+        "cancelled": cancelled,
+        "thread_id": thread_id.to_string(),
+        "message": message,
+    });
+    if let Some(state) = no_op {
+        body["state"] = json!(state);
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// `POST /api/v1/threads/{id}/cancel[?run_id=…]` —— 线程级取消别名。
+///
+/// 语义（对齐 dsalpha 的 `cancelWorkflow` / `CancelOutcome`）：
+/// - 有在跑的 run → 触发现有的协作式取消（`Cancels::cancel_run`），
+///   `200 {cancelled: true}`；
+/// - 没有在跑的 run → **200 幂等**，`{cancelled: false, state: "no_active_run"}`，
+///   绝不 404（前端把 404 当错误弹 toast）；
+/// - 指定了 `run_id` 但线程在跑的是另一个 → `cancelled: false, state:
+///   "another_run_active"`（用户以为停掉的回合可能还在跑，不能假装成功）。
+pub async fn cancel_thread(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw_thread): Path<String>,
+    Query(query): Query<CancelQuery>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_thread_id(&raw_thread)?;
+    owned_thread_id(&state, &principal, &thread_id).await?;
+    let requested = match query.run_id.as_deref() {
+        Some(raw) => Some(
+            raw.parse::<RunId>()
+                .map_err(|_| ApiError::BadRequest("run_id 不是合法 UUID".to_owned()))?,
+        ),
+        None => None,
+    };
+    let active = state.stores.thread.running_run(thread_id).await?;
+
+    let dispatched = |run_id: RunId| -> Response {
+        if state.cancels.cancel_run(run_id) {
+            cancel_outcome(thread_id, true, None, "已请求取消在跑的回合")
+        } else {
+            // 登记表里没有这面 flag：run 可能刚结束，或由别的副本执行。
+            // 不谎报 cancelled=true —— 前端据此决定要不要提示"没停住"。
+            cancel_outcome(
+                thread_id,
+                false,
+                Some("run_not_found"),
+                "该 run 不在本进程的取消登记表里（可能刚结束或由其它副本执行）",
+            )
+        }
+    };
+
+    Ok(match (requested, active) {
+        (Some(requested), Some(active)) if requested == active => dispatched(requested),
+        (Some(_), Some(_)) => cancel_outcome(
+            thread_id,
+            false,
+            Some("another_run_active"),
+            "线程上在跑的是另一个 run，本次未取消",
+        ),
+        (Some(_) | None, None) => cancel_outcome(
+            thread_id,
+            false,
+            Some("no_active_run"),
+            "线程当前没有在跑的回合，无需取消",
+        ),
+        (None, Some(active)) => dispatched(active),
+    })
 }
 
 // ---------------------------------------------------------------- 反馈

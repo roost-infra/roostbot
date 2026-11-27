@@ -9,6 +9,7 @@
 
 pub mod approvals;
 pub mod artifacts;
+pub mod auth_aliases;
 pub mod automations;
 pub mod billing;
 pub mod bots;
@@ -99,6 +100,8 @@ pub fn modules() -> Vec<Module> {
     vec![
         health::module(),
         models::module(),
+        // P0.2：dsalpha 调的 `/api/auth/*` 别名（模型权益 / 邀请码 / 连接应用）。
+        auth_aliases::module(),
         workspaces::module(),
         files::module(),
         users::module(),

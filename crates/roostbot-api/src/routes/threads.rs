@@ -278,6 +278,13 @@ pub async fn get_thread(
     let turns = derive_turns(&[], &items);
 
     Ok(Json(json!({
+        // P0.0 形状契约：dsalpha 的 `getThread` 把响应**本身**当 `Thread`
+        // 读（`data.workspace_id`）。这里在顶层补三个必需键（`thread_id` /
+        // `workspace_id` / `title`），`thread` 包装与 items 原样保留——纯加
+        // 字段，旧消费方不受影响。P2.2 再决定是否整体改成扁平形状。
+        "thread_id": thread.id.to_string(),
+        "workspace_id": thread.workspace_id.to_string(),
+        "title": thread.title,
         "thread": thread,
         "turns": turns,
         "items": items,
@@ -305,7 +312,10 @@ pub struct HistoryQuery {
 ///
 /// 内存实现本来就有 turns；PG 没有表，所以以 items 的 `turn_id` 为准。
 /// 结果按"组内首条 item 的 seq"排序，保证与阅读顺序一致。
-fn derive_turns(existing: &[Turn], items: &[Item]) -> Vec<Turn> {
+///
+/// `pub(crate)`：`GET /threads/{id}/turns`（`routes/thread_lifecycle.rs`）复用
+/// 同一份分组逻辑，不另写一份（两份迟早对不上）。
+pub(crate) fn derive_turns(existing: &[Turn], items: &[Item]) -> Vec<Turn> {
     let mut derived: Vec<Turn> = Vec::new();
     for item in items {
         if derived.iter().any(|turn| turn.id == item.turn_id) {

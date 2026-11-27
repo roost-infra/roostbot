@@ -269,6 +269,20 @@ pub async fn disconnect(
     Ok(json!({ "ok": true }))
 }
 
+/// 断开该用户的**所有**连接账号（`POST …/connected-apps/revoke-all`）。
+///
+/// 逐条走同一个 [`disconnect`]：上游 404 也算达成、别的失败保留本地行。
+/// 一条都没有时是幂等成功（`revoked: 0`），不打上游、也不需要配置。
+pub async fn revoke_all(state: &AppState, user_id: &str) -> Result<Value, IntegrationError> {
+    let accounts = state.stores.integrations.list(user_id, PROVIDER).await?;
+    let mut revoked = 0_u64;
+    for account in &accounts {
+        disconnect(state, user_id, &account.account_ref).await?;
+        revoked += 1;
+    }
+    Ok(json!({ "ok": true, "revoked": revoked }))
+}
+
 /// `PUT /api/v1/connected-apps/key`。
 pub async fn save_key(
     state: &AppState,
