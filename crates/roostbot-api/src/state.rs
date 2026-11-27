@@ -15,10 +15,12 @@ use roostbot_store::{
     MemoryMarketStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore,
     MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore,
     MemoryUserCenterStore, MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore,
+    McpSnapshotStore,
     MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
     PgComputerStore, PgIntegrationStore, PgMarketStore, PgMcpStore, PgPluginStore,
     PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
-    PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
+    PgMcpSnapshotStore, PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore,
+    PgWorkspaceStore, MemoryMcpSnapshotStore,
     PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
     UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
 };
@@ -57,6 +59,11 @@ pub struct Stores {
     /// **只加这一个字段**：用户级 server 与内置开关共享同一套归属校验（`user_id`）
     /// 与同一张表的两半，拆成两个字段只会让 `state.rs` 再次成为合并冲突点。
     pub mcp_user: Arc<dyn UserMcpStore>,
+    /// MCP 工具快照 + server 行上的绑定设置（T1）。
+    ///
+    /// 工作区级与用户级共用同一张 `mcp_tool_snapshots` 表，靠
+    /// [`roostbot_store::McpServerKey`] 区分，所以只加这一个字段。
+    pub mcp_snapshots: Arc<dyn McpSnapshotStore>,
     /// 用户中心（资料 / 偏好 / BYOK key / 交易权限）。
     pub user: Arc<dyn UserStore>,
     /// 用户中心进阶（批次 2b）：持仓、自选股、线程事件流、头像路径。
@@ -117,6 +124,7 @@ impl Stores {
                 artifact: Arc::new(PgArtifactStore::new(pool.clone())),
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
                 mcp_user: Arc::new(PgUserMcpStore::new(pool.clone())),
+                mcp_snapshots: Arc::new(PgMcpSnapshotStore::new(pool.clone())),
                 user: Arc::new(PgUserStore::new(pool.clone())),
                 user_center: Arc::new(PgUserCenterStore::new(pool.clone())),
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
@@ -139,6 +147,7 @@ impl Stores {
                 artifact: Arc::new(MemoryArtifactStore::new()),
                 mcp: Arc::new(MemoryMcpStore::new()),
                 mcp_user: Arc::new(MemoryUserMcpStore::new()),
+                mcp_snapshots: Arc::new(MemoryMcpSnapshotStore::new()),
                 user: Arc::new(MemoryUserStore::new()),
                 user_center: Arc::new(MemoryUserCenterStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),

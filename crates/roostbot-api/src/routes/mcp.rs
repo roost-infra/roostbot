@@ -20,10 +20,12 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use roostbot_core::WorkspaceId;
+use roostbot_core::{WorkspaceId, fold_tool_name};
 use roostbot_store::{
-    McpServer, McpServerDraft, McpTransport, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
-    revokes_approval_rules,
+    BindingPreset, BindingSettings, BindingSource, McpServer, McpServerDraft, McpServerKey,
+    McpTransport,
+    SnapshotToolDraft, ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer,
+    UserMcpServerDraft, classify_tool, resolve_tool, revokes_approval_rules,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -236,11 +238,57 @@ impl ServerSummaryView {
     }
 }
 
-/// `GET .../{name}/tools`：缓存 + 同步时间（`null` 表示从未发现过）。
+/// `GET .../{name}/tools` 的一条工具。
+///
+/// `binding` / `source` 是**当前**解析结果（不是快照写入时的历史值）：
+/// 用户改了 override 或预设，下一次 GET 立刻反映，不需要重新发现。
+#[derive(Debug, Serialize)]
+pub struct ToolView {
+    pub name: String,
+    /// 与绑定/relay/wrapper 比较时用的折叠名（`roostbot_core::mcp::fold_tool_name`）。
+    pub folded_name: String,
+    pub description: String,
+    /// server 给的 input schema（原样透出）。
+    pub schema: serde_json::Value,
+    pub binding: ToolBinding,
+    /// `user|preset|group|default|policy`。
+    pub source: BindingSource,
+}
+
+/// `GET .../{name}/tools`：快照 + 每工具绑定 + 同步时间。
+///
+/// `synced_at == null` 表示这个 server **从未同步过**（快照表里没有行）。
+/// 选择是"200 + 空数组 + null"，与旧契约同形：server 存在但还没有发现结果，
+/// 不是 404——详情页要能打开一个未同步的 server。
 #[derive(Debug, Serialize)]
 pub struct ToolsView {
-    pub tools: Vec<roostbot_store::McpTool>,
+    pub tools: Vec<ToolView>,
     pub synced_at: Option<String>,
+}
+
+/// 快照 + 当前设置 → 端点视图。两条作用域共用，保证同一个工具在两处算出同一个答案。
+fn snapshot_view(snapshot: &ToolSnapshot, settings: &BindingSettings) -> Vec<ToolView> {
+    snapshot
+        .tools
+        .iter()
+        .map(|tool| {
+            // v1 没有组/vendor 策略：group=None，所有工具都是 Standard。
+            let resolved = resolve_tool(
+                &tool.name,
+                settings,
+                None,
+                classify_tool(&tool.name),
+            );
+            ToolView {
+                folded_name: fold_tool_name(&tool.name),
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                schema: tool.schema.clone(),
+                binding: resolved.binding,
+                source: resolved.source,
+            }
+        })
+        .collect()
 }
 
 /// 建 / 改 server 的请求体。`transport` 用字符串接收，非法值才能回 400 对象体
@@ -679,10 +727,14 @@ pub async fn server_tools(
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
 ) -> Result<Json<ToolsView>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
-    let server = state.stores.mcp.get_server(workspace_id, &name).await?;
+    // 先做 404：快照存储不重复判断 server 是否存在。
+    state.stores.mcp.get_server(workspace_id, &name).await?;
+    let key = McpServerKey::workspace(workspace_id, name);
+    let snapshot = state.stores.mcp_snapshots.snapshot(&key).await?;
+    let settings = state.stores.mcp_snapshots.binding_settings(&key).await?;
     Ok(Json(ToolsView {
-        tools: server.tools,
-        synced_at: server.tools_synced_at,
+        tools: snapshot_view(&snapshot, &settings),
+        synced_at: snapshot.synced_at,
     }))
 }
 
@@ -1016,14 +1068,17 @@ pub async fn user_server_tools(
     principal: Principal,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<ToolsView>, McpError> {
-    let server = state
+    state
         .stores
         .mcp_user
         .get_server(&principal.user_id, &name)
         .await?;
+    let key = McpServerKey::user(principal.user_id, name);
+    let snapshot = state.stores.mcp_snapshots.snapshot(&key).await?;
+    let settings = state.stores.mcp_snapshots.binding_settings(&key).await?;
     Ok(Json(ToolsView {
-        tools: server.tools,
-        synced_at: server.tools_synced_at,
+        tools: snapshot_view(&snapshot, &settings),
+        synced_at: snapshot.synced_at,
     }))
 }
 
@@ -1220,4 +1275,241 @@ pub async fn start_user_server_oauth(
         expires_in: MCP_OAUTH_STATE_TTL_SECONDS,
         redirect_uri: config.redirect_uri.clone(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Principal;
+    use serde_json::json;
+
+    fn test_settings() -> roostbot_core::Settings {
+        roostbot_core::Settings {
+            env: roostbot_core::Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join("roostbot-mcp-t1-tests"),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn test_state() -> AppState {
+        AppState::builder(test_settings(), None).build()
+    }
+
+    fn workspace_server(name: &str) -> McpServerDraft {
+        McpServerDraft {
+            name: name.to_owned(),
+            transport: McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            env_refs: Vec::new(),
+            url: Some("https://example.com/mcp".to_owned()),
+            header_refs: Vec::new(),
+            enabled: true,
+            source_plugin: None,
+        }
+    }
+
+    fn user_server(name: &str) -> UserMcpServerDraft {
+        UserMcpServerDraft {
+            name: name.to_owned(),
+            transport: McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            env_refs: Vec::new(),
+            url: Some("https://example.com/mcp".to_owned()),
+            header_refs: Vec::new(),
+            enabled: true,
+            new_workspaces: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_tools_report_current_binding_and_source() {
+        let state = test_state();
+        let workspace_id = WorkspaceId::now();
+        state
+            .stores
+            .mcp
+            .create_server(workspace_id, workspace_server("github"))
+            .await
+            .expect("建 server");
+        let key = McpServerKey::workspace(workspace_id, "github");
+        let mut settings = BindingSettings::new();
+        settings.preset = Some(BindingPreset::PtcOnly);
+        settings.set_override("Write-File", ToolBinding::Direct);
+        state
+            .stores
+            .mcp_snapshots
+            .set_binding_settings(&key, settings)
+            .await
+            .expect("写绑定设置");
+        state
+            .stores
+            .mcp_snapshots
+            .replace_snapshot(
+                &key,
+                vec![
+                    SnapshotToolDraft::new("read_file", "读文件", json!({"type": "object"})),
+                    SnapshotToolDraft::new("Write-File", "写文件", json!({"type": "object"})),
+                ],
+                "2026-11-27T00:00:00.000Z",
+            )
+            .await
+            .expect("写快照");
+
+        let response = server_tools(
+            State(state),
+            Principal {
+                user_id: "alice".to_owned(),
+            },
+            AxumPath((workspace_id.to_string(), "github".to_owned())),
+        )
+        .await
+        .expect("tools 端点")
+        .0;
+
+        assert_eq!(response.synced_at.as_deref(), Some("2026-11-27T00:00:00.000Z"));
+        assert_eq!(response.tools.len(), 2);
+        // 快照按折叠名排序：read_file < write-file。
+        let read = &response.tools[0];
+        assert_eq!(read.name, "read_file");
+        assert_eq!(read.folded_name, "read_file");
+        assert_eq!(read.binding, ToolBinding::Ptc);
+        assert_eq!(read.source, BindingSource::Preset);
+        assert_eq!(read.schema, json!({"type": "object"}));
+
+        let write = &response.tools[1];
+        assert_eq!(write.name, "Write-File");
+        assert_eq!(write.folded_name, "write-file");
+        assert_eq!(write.binding, ToolBinding::Direct);
+        assert_eq!(write.source, BindingSource::User);
+    }
+
+    #[tokio::test]
+    async fn workspace_without_snapshot_returns_empty_and_null_synced_at() {
+        let state = test_state();
+        let workspace_id = WorkspaceId::now();
+        state
+            .stores
+            .mcp
+            .create_server(workspace_id, workspace_server("never-synced"))
+            .await
+            .expect("建 server");
+
+        let response = server_tools(
+            State(state),
+            Principal {
+                user_id: "alice".to_owned(),
+            },
+            AxumPath((workspace_id.to_string(), "never-synced".to_owned())),
+        )
+        .await
+        .expect("server 存在就该 200")
+        .0;
+
+        assert!(response.tools.is_empty());
+        assert_eq!(response.synced_at, None, "从未同步必须能区分于同步了零工具");
+    }
+
+    #[tokio::test]
+    async fn unknown_workspace_server_is_still_404() {
+        let state = test_state();
+        let workspace_id = WorkspaceId::now();
+        let result = server_tools(
+            State(state),
+            Principal {
+                user_id: "alice".to_owned(),
+            },
+            AxumPath((workspace_id.to_string(), "missing".to_owned())),
+        )
+        .await;
+        assert!(result.is_err(), "没有这一行必须 404，不能返回空数组");
+    }
+
+    #[tokio::test]
+    async fn user_tools_use_the_same_snapshot_and_resolver() {
+        let state = test_state();
+        state
+            .stores
+            .mcp_user
+            .create_server("alice", user_server("personal"))
+            .await
+            .expect("建用户级 server");
+        let key = McpServerKey::user("alice", "personal");
+        let mut settings = BindingSettings::new();
+        settings.set_override("search", ToolBinding::Both);
+        state
+            .stores
+            .mcp_snapshots
+            .set_binding_settings(&key, settings)
+            .await
+            .expect("写绑定设置");
+        state
+            .stores
+            .mcp_snapshots
+            .replace_snapshot(
+                &key,
+                vec![
+                    SnapshotToolDraft::new("search", "搜索", json!({})),
+                    SnapshotToolDraft::new("fetch", "抓取", json!({})),
+                ],
+                "2026-11-27T00:00:00.000Z",
+            )
+            .await
+            .expect("写快照");
+
+        let response = user_server_tools(
+            State(state),
+            Principal {
+                user_id: "alice".to_owned(),
+            },
+            AxumPath("personal".to_owned()),
+        )
+        .await
+        .expect("用户级 tools 端点")
+        .0;
+
+        assert_eq!(response.tools.len(), 2);
+        let fetch = response.tools.iter().find(|t| t.name == "fetch").unwrap();
+        let search = response.tools.iter().find(|t| t.name == "search").unwrap();
+        assert_eq!(fetch.binding, ToolBinding::Ptc);
+        assert_eq!(fetch.source, BindingSource::Default);
+        assert_eq!(search.binding, ToolBinding::Both);
+        assert_eq!(search.source, BindingSource::User);
+    }
+
+    #[tokio::test]
+    async fn tools_view_shares_the_folded_name_rule() {
+        // 下划线与连字符是不同工具：快照里两条都要在，不能被折叠合并。
+        let snapshot = ToolSnapshot {
+            tools: vec![
+                roostbot_store::SnapshotTool {
+                    name: "get_stock_data".to_owned(),
+                    description: String::new(),
+                    schema: json!({}),
+                    binding: ToolBinding::Ptc,
+                },
+                roostbot_store::SnapshotTool {
+                    name: "get-stock-data".to_owned(),
+                    description: String::new(),
+                    schema: json!({}),
+                    binding: ToolBinding::Ptc,
+                },
+            ],
+            synced_at: Some("2026-11-27T00:00:00.000Z".to_owned()),
+        };
+        let views = snapshot_view(&snapshot, &BindingSettings::new());
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].folded_name, "get_stock_data");
+        assert_eq!(views[1].folded_name, "get-stock-data");
+        assert_ne!(views[0].folded_name, views[1].folded_name);
+    }
 }
