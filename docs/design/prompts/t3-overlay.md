@@ -25,7 +25,9 @@ export CARGO_TARGET_DIR=/Users/hjx/roostbot-wt/.target-mcp-t3-overlay
 2. `/Users/hjx/dsalpha/src/ptc_agent/core/tool_generator.py`：
    `generate_tool_module`（117）、`generate_tool_documentation`（552）、
    `generate_client_config`（635）、`compose_mcp_client_code`（785）
-   —— **wrapper 里只 `from mcp_client import _call_mcp_tool`**，不信任何其它 import
+   —— **我们与它不同**：wrapper 里用 `from tools.mcp_client import call_tool`
+   （包内绝对导入；dsalpha 用顶层 `from mcp_client import ...`，因为它额外把
+   `_internal/src` 放进了 sys.path，我们不这么做）
 3. `/Users/hjx/dsalpha/src/ptc_agent/core/sandbox/mcp_sanitize.py`（`is_untrusted_server`、`sanitize_tool_name`）
 4. `docs/design/mcp-connectors.md` §4、`docs/design/mcp-implementation-plan.md` 的 T3 小节（**目录形态已裁定**）
 5. 我们现有 PTC：`crates/roostbot-tools/src/code_exec.rs`（`.roostbot/sdk/` + `sitecustomize` 的布置方式）
@@ -62,7 +64,9 @@ export CARGO_TARGET_DIR=/Users/hjx/roostbot-wt/.target-mcp-t3-overlay
 
 2. **wrapper 生成**（每 server 一个 `.py`）：照 `generate_tool_module`——
    docstring 用工具描述（untrusted server 要 sanitize）、参数按 JSON Schema 生成带类型注解的签名、
-   函数体一行 `_call_mcp_tool("<server>", "<tool>", {...})`。
+   函数体一行 `call_tool("<server>", "<tool>", {...})`；**文件头固定**是
+   `from tools.mcp_client import call_tool`（不要 `from mcp_client import`——
+   sys.path 里只有 `<ws>/.agents`）。`tools/__init__.py` 必须保持空（不放任何 import）。
    工具名冲突时按 `sanitize_tool_set` 去重。
 
 3. **文档树**：每个工具一个 `.md`（名字、描述、参数、示例），写在 `<server>/docs/`。
