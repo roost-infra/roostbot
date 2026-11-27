@@ -183,3 +183,39 @@ P0.0 → P0.3/P0.4 → P1（FE 已完成，等 BE 收口）→ P2 → P3 → P4
 第 5 单：P3 面板（按页面，一次一个）
 第 6 单：P4（或标记为 v1.1）
 ```
+
+---
+
+# 7. 前端适配分支（`0bfca49`）暴露的后端缺口
+
+> 来自 `feat/web-adapter` 的实现报告。都是**加字段/加参数**，不改协议语义。
+> 拟放在 **P1.5**（be-compat-p0p1 之后）一批做。
+
+## 必须补的后端字段（按影响排序）
+
+| # | 缺口 | 影响 | 修法 | 落点 |
+|---|---|---|---|---|
+| 1 | `ItemDelta` 不带 `kind` | 前端只能靠流上记住的 `item_started` 猜"思考 vs 正文"；乱序/重连后猜错 | `Notification::ItemDelta` 加 `kind: String`（additive）| `roostbot-protocol` + wire |
+| 2 | `ApprovalRequest` 不带 `action`（工具名） | 前端只能从中文 `reason` 反解工具名，且判据要改 | `ItemKind::ApprovalRequest` 加 `action` | protocol + projection + wire |
+| 3 | `InboxSpliced` 不带 `text` | steer 的乐观行显示不出内容 | `Notification::InboxSpliced` 加 `text`（引擎事件里已有）| wire |
+| 4 | `turn_completed` 无 token 汇总 | 前端 `run_end` 映射不了 → 丢 token 统计与"停止"收敛 | `Notification::TurnCompleted` 已有 `usage`；补 `token_totals` 或让前端读 `usage`（**先确认前端缺哪个字段**）| wire / FE |
+| 5 | `GET /runs/{id}` 不返回 `turn_id` | 取消要先多一次 GET 找最新 turn（有竞态）| `RunView` 加 `turn_id` | routes/threads.rs |
+| 6 | `GET /threads/{id}` 的分页是 `seq`，前端用 `before_turn` | 翻旧页不生效（静默）| 支持 `before_turn=N`（turn_index → 起始 seq），或至少 400 | routes + store |
+
+## 前端还没做（已实现部分是投影与传输）
+
+- [ ] **虚拟化 / 长列表**（对应 `web-frontend-performance.md` 的 DOM 上限）
+- [ ] **揭示策略**（typing/reveal 目前是"到达即显示"，dsalpha 的 0.45s 滞后没有照抄——需确认是否要动画）
+- [ ] **steer 乐观行与作答链路**（依赖后端缺口 3；审批作答 `POST /approvals/{id}/answer` 尚未接）
+- [ ] **retry**（`/retry` 与 hitl_response 仍是旧后端形状）
+- [ ] **`finish` 分支**（`processStreamEvent` 里暂无分支，等渲染层接）
+- [ ] **5 个过期断言测试**：`api.test.ts` 4 个（断言 `/messages/replay`）+ `api.stop.test.ts` 2 个（断言 `/cancel`）——端点是我们有意换的，测试要跟着改
+- [ ] **vitest 基线红**：646 个测试文件因缺少 jsdom 默认环境而红（与本分支无关），需要修 `vitest.config` 的 environment
+
+## 一个实现洞察（值得记住）
+
+帧 id 是 `run:<uuid>#<seq>`，但前端的 `appendTextChunk` 用 `order` 判断"后一块更新"，
+**字符串序会把 `#10` 排在 `#9` 之前**（字典序 `"...#10" < "...#9"`），第 10 个 chunk 起不再合并。
+适配层因此把 `_eventId` 归一成**数字 seq**，游标原文另存 `_cursor`，重连走 `?after=<seq>`。
+
+> 任何"用事件 id 排序"的地方，都要先确认 id 的**数值语义**，不能用字符串比较。
