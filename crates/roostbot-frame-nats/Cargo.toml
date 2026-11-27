@@ -9,3 +9,11 @@ roostbot-frame = { workspace = true }
 roostbot-core = { workspace = true }
 roostbot-protocol = { workspace = true }
 tokio = { workspace = true }
+async-nats = "0.53"
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true
