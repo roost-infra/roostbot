@@ -529,6 +529,21 @@ impl ThreadStore for MemoryThreadStore {
             .and_then(|entry| entry.running))
     }
 
+    async fn workspace_has_running_run(
+        &self,
+        workspace_id: roostbot_core::WorkspaceId,
+    ) -> Result<bool, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.values().any(|entry| {
+            entry.deleted_at.is_none()
+                && entry.running.is_some()
+                && entry
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.workspace_id == workspace_id)
+        }))
+    }
+
     async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError> {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads

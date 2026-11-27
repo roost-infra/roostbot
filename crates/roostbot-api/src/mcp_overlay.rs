@@ -171,14 +171,13 @@ const OVERLAY_TARGET_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// - provider：local 用宿主路径，docker/daytona 用 `ExecServer` + `/workspace`；
 /// - e2b/ssh 未实现 → `None`（不假装装好了）。
 async fn target_for(state: &AppState, workspace_id: WorkspaceId) -> Option<OverlayTarget> {
+    let host_root = state.workspace_root_for_id(workspace_id).await;
     if state.exec.is_some() {
-        return Some(OverlayTarget::local(state.workspace_root(workspace_id)));
+        return Some(OverlayTarget::local(host_root));
     }
     let provider = state.sandbox.as_ref()?;
     match provider.kind() {
-        SandboxProviderKind::Local => {
-            Some(OverlayTarget::local(state.workspace_root(workspace_id)))
-        }
+        SandboxProviderKind::Local => Some(OverlayTarget::local(host_root)),
         SandboxProviderKind::Docker | SandboxProviderKind::Daytona => {
             // **不调 `create`**：配置变更/回合前触发时机器可能没起来，为一个 overlay
             // 顺手把沙箱拉起来是反向的因果；`handle_for + exec_server` 只拿执行器，
@@ -193,8 +192,9 @@ async fn target_for(state: &AppState, workspace_id: WorkspaceId) -> Option<Overl
                     .await
                     .ok()?
                     .ok()?;
-            let cwd =
-                crate::sandbox::default_cwd(provider.kind(), &state.workspace_root(workspace_id));
+            // 路径口径跟 p22 统一：按工作区的 `dir_name`（含用户隔离）算，
+            // 不再直接用 `<data_dir>/workspaces/<id>`。
+            let cwd = crate::sandbox::default_cwd(provider.kind(), &host_root);
             let policy = SandboxPolicy::WorkspaceWrite {
                 writable_roots: vec![cwd.clone()],
                 network_access: false,
@@ -514,7 +514,12 @@ mod tests {
             "{outcome:?}"
         );
 
-        let layout = OverlayLayout::new(state.workspace_root(workspace_id).to_string_lossy());
+        let layout = OverlayLayout::new(
+            state
+                .workspace_root_for_id(workspace_id)
+                .await
+                .to_string_lossy(),
+        );
         let module = std::fs::read_to_string(layout.union_module("demo")).expect("wrapper");
         assert!(module.contains("def echo("), "{module}");
         // direct-only：没有 wrapper（它只进 T4 的工具面）。
@@ -541,7 +546,12 @@ mod tests {
         install_workspace_tools(&state, workspace_id)
             .await
             .expect("第一次安装");
-        let layout = OverlayLayout::new(state.workspace_root(workspace_id).to_string_lossy());
+        let layout = OverlayLayout::new(
+            state
+                .workspace_root_for_id(workspace_id)
+                .await
+                .to_string_lossy(),
+        );
 
         // `both` 两边都有：改绑后重装（指纹变化必须逼出一次真实 reconcile）。
         let key = McpServerKey::workspace(workspace_id, "demo");

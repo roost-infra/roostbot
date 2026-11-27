@@ -28,10 +28,18 @@ fn skill_files() -> Value {
     })
 }
 
-fn skills_dir(harness: &Harness, workspace_id: &str) -> PathBuf {
-    harness
-        .path("workspaces")
-        .join(workspace_id)
+/// 物化目录：P2.2 起工作区按用户隔离，根目录从详情接口拿（不自己拼）。
+async fn skills_dir(harness: &Harness, workspace_id: &str) -> PathBuf {
+    let (status, _, workspace) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{workspace}");
+    PathBuf::from(workspace["root_path"].as_str().expect("root_path"))
         .join(".agents")
         .join("skills")
 }
@@ -70,14 +78,18 @@ async fn sync(harness: &Harness, token: &str, workspace_id: &str) -> (StatusCode
     (status, body)
 }
 
-fn manifest(harness: &Harness, workspace_id: &str) -> Value {
-    let path = skills_dir(harness, workspace_id).join(".skills_manifest.json");
+async fn manifest(harness: &Harness, workspace_id: &str) -> Value {
+    let path = skills_dir(harness, workspace_id)
+        .await
+        .join(".skills_manifest.json");
     let text = read_file(&path).unwrap_or_else(|| panic!("缺 manifest: {}", path.display()));
     serde_json::from_str(&text).expect("manifest 是 JSON")
 }
 
-fn lock(harness: &Harness, workspace_id: &str) -> Value {
-    let path = skills_dir(harness, workspace_id).join("skills-lock.json");
+async fn lock(harness: &Harness, workspace_id: &str) -> Value {
+    let path = skills_dir(harness, workspace_id)
+        .await
+        .join("skills-lock.json");
     let text = read_file(&path).unwrap_or_else(|| panic!("缺 lock: {}", path.display()));
     serde_json::from_str(&text).expect("lock 是 JSON")
 }
@@ -122,7 +134,7 @@ async fn multi_file_skill_is_stored_as_a_tree_and_materialized() {
     let (status, body) = sync(&harness, ALICE, &ws).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["written"], json!(["demo"]));
-    let dir = skills_dir(&harness, &ws).join("demo");
+    let dir = skills_dir(&harness, &ws).await.join("demo");
     for rel in ["SKILL.md", "references/a.md", "scripts/x.py"] {
         let content = read_file(&dir.join(rel));
         assert!(content.is_some(), "沙箱里缺文件: {rel}");
@@ -133,7 +145,7 @@ async fn multi_file_skill_is_stored_as_a_tree_and_materialized() {
     );
 
     // 清单是 name → hash；lock 记所有权与版本。
-    let manifest = manifest(&harness, &ws);
+    let manifest = manifest(&harness, &ws).await;
     assert_eq!(manifest["version"], 1);
     assert_eq!(
         manifest["skills"].as_object().map(serde_json::Map::len),
@@ -141,7 +153,7 @@ async fn multi_file_skill_is_stored_as_a_tree_and_materialized() {
     );
     let hash = manifest["skills"]["demo"].as_str().expect("hash");
     assert!(hash.starts_with("sha256:"), "{hash}");
-    let lock = lock(&harness, &ws);
+    let lock = lock(&harness, &ws).await;
     let entry = &lock["skills"]["demo"];
     assert_eq!(entry["owner"], "user");
     assert_eq!(entry["sourceType"], "langalpha-user");
@@ -162,7 +174,7 @@ async fn the_mount_shows_every_file_and_agent_skills() {
     let ws = id_of(&harness.create_workspace(ALICE, "alice-mount", None).await);
     create_multi(&harness, ALICE, "demo").await;
     // agent 自装：直接写磁盘（等价于沙箱里 bash 写）。
-    let mine = skills_dir(&harness, &ws).join("mine");
+    let mine = skills_dir(&harness, &ws).await.join("mine");
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::write(mine.join("SKILL.md"), "# mine\n\nagent 写的\n").unwrap();
     sync(&harness, ALICE, &ws).await;
@@ -245,7 +257,7 @@ async fn zip_upload_builds_the_same_tree() {
 
     let (status, body) = sync(&harness, ALICE, &ws).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let dir = skills_dir(&harness, &ws).join("zipped");
+    let dir = skills_dir(&harness, &ws).await.join("zipped");
     assert_eq!(
         read_file(&dir.join("references/b.md")).as_deref(),
         Some("b\n"),
@@ -258,7 +270,7 @@ async fn agent_installed_skill_is_discovered_and_never_deleted() {
     let harness = Harness::new();
     let ws = id_of(&harness.create_workspace(ALICE, "alice-agent", None).await);
     // 模拟 agent 在沙箱里用 shell 直接写（工作区真的挂在磁盘上）。
-    let mine = skills_dir(&harness, &ws).join("mine");
+    let mine = skills_dir(&harness, &ws).await.join("mine");
     std::fs::create_dir_all(&mine).expect("建目录");
     std::fs::write(
         mine.join("SKILL.md"),
@@ -316,7 +328,7 @@ async fn agent_installed_skill_is_discovered_and_never_deleted() {
     assert_eq!(agent_sources, vec!["agent"], "{body}");
 
     // lock 里标了 agent：这是"永不删除"的唯一判据。
-    let lock = lock(&harness, &ws);
+    let lock = lock(&harness, &ws).await;
     assert_eq!(lock["skills"]["mine"]["owner"], "user");
     assert_eq!(lock["skills"]["mine"]["sourceType"], "agent");
     assert_eq!(lock["skills"]["mine"]["confirmed"], true);
@@ -329,7 +341,12 @@ async fn agent_installed_skill_is_discovered_and_never_deleted() {
     let (status, body) = create_multi(&harness, ALICE, "demo").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     sync(&harness, ALICE, &ws).await;
-    assert!(skills_dir(&harness, &ws).join("demo/SKILL.md").is_file());
+    assert!(
+        skills_dir(&harness, &ws)
+            .await
+            .join("demo/SKILL.md")
+            .is_file()
+    );
     let (status, _, _) = harness
         .send("DELETE", "/api/v1/skills/demo", ALICE, None)
         .await;
@@ -338,7 +355,7 @@ async fn agent_installed_skill_is_discovered_and_never_deleted() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["pruned"], json!(["demo"]));
     assert!(
-        !skills_dir(&harness, &ws).join("demo").exists(),
+        !skills_dir(&harness, &ws).await.join("demo").exists(),
         "DB 删除后目录应被清理"
     );
     assert!(mine.join("SKILL.md").is_file(), "agent 自装永不删除");
@@ -366,8 +383,13 @@ async fn disabled_skill_keeps_its_dir_but_leaves_the_visible_manifest() {
     let (status, body) = sync(&harness, ALICE, &ws).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["visible"], json!([]));
-    assert!(skills_dir(&harness, &ws).join("demo/SKILL.md").is_file());
-    let manifest = manifest(&harness, &ws);
+    assert!(
+        skills_dir(&harness, &ws)
+            .await
+            .join("demo/SKILL.md")
+            .is_file()
+    );
+    let manifest = manifest(&harness, &ws).await;
     assert!(
         manifest["skills"].get("demo").is_none(),
         "停用的技能不能出现在 manifest 里: {manifest}"
@@ -392,7 +414,12 @@ async fn move_renames_the_materialized_dir_and_prunes_the_old_one() {
     let ws = id_of(&harness.create_workspace(ALICE, "alice-move", None).await);
     create_multi(&harness, ALICE, "demo").await;
     sync(&harness, ALICE, &ws).await;
-    assert!(skills_dir(&harness, &ws).join("demo/SKILL.md").is_file());
+    assert!(
+        skills_dir(&harness, &ws)
+            .await
+            .join("demo/SKILL.md")
+            .is_file()
+    );
 
     let (status, _, body) = harness
         .send(
@@ -407,16 +434,17 @@ async fn move_renames_the_materialized_dir_and_prunes_the_old_one() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["pruned"], json!(["demo"]));
     assert!(
-        !skills_dir(&harness, &ws).join("demo").exists(),
+        !skills_dir(&harness, &ws).await.join("demo").exists(),
         "旧目录应清理"
     );
     assert!(
         skills_dir(&harness, &ws)
+            .await
             .join("renamed/references/a.md")
             .is_file(),
         "新目录应带整棵树"
     );
-    assert!(manifest(&harness, &ws)["skills"]["renamed"].is_string());
+    assert!(manifest(&harness, &ws).await["skills"]["renamed"].is_string());
 }
 
 #[tokio::test]
@@ -514,7 +542,7 @@ async fn workspace_skill_overrides_user_skill_in_the_materialized_tree() {
 
     sync(&harness, ALICE, &ws).await;
     assert_eq!(
-        read_file(&skills_dir(&harness, &ws).join("review/SKILL.md")).as_deref(),
+        read_file(&skills_dir(&harness, &ws).await.join("review/SKILL.md")).as_deref(),
         Some("工作区版\n"),
         "物化按合并规则：工作区级覆盖用户级"
     );

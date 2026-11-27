@@ -74,10 +74,8 @@ impl<T: McpStore + ?Sized> VaultSnapshotSource for T {
 /// 与 `roostbot_tools::code_exec` 的 PTC 目录同根；vault 文件与 `code.py` 并列，
 /// 都随 run 生命周期存在。
 #[must_use]
-pub fn run_dir(state: &AppState, workspace_id: WorkspaceId, run_id: RunId) -> PathBuf {
-    state
-        .workspace_root(workspace_id)
-        .join(roostbot_tools::code_exec::RUNS_DIR)
+pub fn run_dir(root: &std::path::Path, run_id: RunId) -> PathBuf {
+    root.join(roostbot_tools::code_exec::RUNS_DIR)
         .join(run_id.to_string())
 }
 
@@ -115,7 +113,8 @@ pub async fn prepare_vault_for_run(
     if refs.is_empty() {
         return None;
     }
-    let dir = run_dir(state, workspace_id, run_id);
+    let root = state.workspace_root_for_id(workspace_id).await;
+    let dir = run_dir(&root, run_id);
     match publish_vault_for_run(state, user_id, &refs, &dir).await {
         Ok(path) => {
             if path.is_some() {

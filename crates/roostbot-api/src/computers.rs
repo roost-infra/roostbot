@@ -731,6 +731,55 @@ impl<'a> ComputerService<'a> {
         }
     }
 
+    /// 这台机器里的执行器（控制面命令用；迁移的源/目标都走它）。
+    ///
+    /// `provider.create` 是幂等的：机器没起来就顺手拉起来，已起来就复用。
+    pub async fn exec_server_for(
+        &self,
+        computer: &ComputerRecord,
+    ) -> Result<Arc<dyn ExecServer>, ComputerError> {
+        let provider =
+            self.provider_for(computer.kind)
+                .ok_or_else(|| ComputerError::ProviderUnavailable {
+                    computer_id: Some(computer.id.to_string()),
+                })?;
+        let handle = provider
+            .create(Self::spec_for(computer))
+            .await
+            .map_err(|error| self.provider_error(computer.id, computer.resource_tier, &error))?;
+        provider
+            .exec_server(&handle)
+            .await
+            .map_err(|error| self.provider_error(computer.id, computer.resource_tier, &error))
+    }
+
+    /// 确保机器在跑（迁移的目标机）；起不来按 503 `provider_unavailable` 报。
+    pub async fn ensure_running(
+        &self,
+        user_id: &str,
+        computer_id: ComputerId,
+    ) -> Result<ComputerRecord, ComputerError> {
+        let computer = self
+            .store()
+            .get(user_id, computer_id)
+            .await?
+            .ok_or(ComputerError::NotFound)?;
+        if computer.status == ComputerStatus::Running {
+            return Ok(computer);
+        }
+        if !computer.status.can_start() {
+            return Err(ComputerError::InvalidState {
+                current: computer.status.as_str().to_owned(),
+                action: "start",
+            });
+        }
+        self.start(user_id, &computer_id.to_string()).await?;
+        self.store()
+            .get(user_id, computer_id)
+            .await?
+            .ok_or(ComputerError::NotFound)
+    }
+
     // ------------------------------------------------------------ 生命周期
 
     pub async fn start(&self, user_id: &str, raw_id: &str) -> Result<ComputerView, ComputerError> {

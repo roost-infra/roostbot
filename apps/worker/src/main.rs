@@ -9,7 +9,8 @@
 //! - [`AUTOMATION_SWEEP_JOB`]：认领到期的自动化（数据库 `next_run_at` + SKIP LOCKED）；
 //! - [`AUTOMATION_FIRE_JOB`]：消费一次自动化触发，调 API 层的 `start_turn` 起回合；
 //! - [`COMMAND_JOB_WATCH_JOB`]：交棒命令的回写（批次 10，每 5 秒一轮）；
-//! - [`WAKEUP_SWEEP_JOB`]：认领到期的线程定时唤醒（`thread_wakeups.fire_at` + SKIP LOCKED）。
+//! - [`WAKEUP_SWEEP_JOB`]：认领到期的线程定时唤醒（`thread_wakeups.fire_at` + SKIP LOCKED）；
+//! - [`WORKSPACE_MOVE_JOB`]：消费一条工作区跨电脑迁移（P2.2 阶段 2，`workspace_moves`）。
 //!
 //! 两类清扫都**故意不用进程内定时器**：API/worker 一重启定时器就丢，多副本还会重复。
 //! 这里把"下一次"写回 `jobs` 表，数据库是唯一调度器；清扫本身用 SQL 条件做幂等，
@@ -47,6 +48,9 @@ const AUTOMATION_FIRE_JOB: &str = roostbot_db::AUTOMATION_FIRE_JOB;
 const COMMAND_JOB_WATCH_JOB: &str = "command_job_watch";
 /// 5 秒：与自动化清扫同一个粒度；回写晚 5 秒对用户没有感知。
 const COMMAND_JOB_WATCH_INTERVAL: TimeDelta = TimeDelta::seconds(5);
+
+/// P2.2 阶段 2：工作区跨电脑迁移。端点只接单，搬运在这里。
+const WORKSPACE_MOVE_JOB: &str = roostbot_api::workspace_move::JOB_KIND;
 
 /// 线程定时唤醒到期认领：每 5 秒扫一次（与自动化清扫同频）。
 const WAKEUP_SWEEP_JOB: &str = "wakeup_sweep";
@@ -218,6 +222,7 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         AUTOMATION_FIRE_JOB => run_automation_fire(state, &job.payload).await,
         COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
         WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
+        WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
         other => Err(format!("未注册的任务类型: {other}")),
     };
 
@@ -229,6 +234,21 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// 消费一条工作区迁移。
+///
+/// 真正的幂等/租约在 [`roostbot_api::workspace_move::run`] 里（move 行的 CAS）；
+/// 这里只把 payload 解成 id。返回 `Err` = 存储故障，让 job 退避重试。
+async fn run_workspace_move(state: &AppState, payload: &serde_json::Value) -> Result<(), String> {
+    let raw = payload
+        .get("move_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "workspace_move payload 缺 move_id".to_owned())?;
+    let move_id: uuid::Uuid = raw
+        .parse()
+        .map_err(|_| format!("move_id 不是合法 UUID: {raw}"))?;
+    roostbot_api::workspace_move::run(state, move_id).await
 }
 
 /// 清扫过期审批，并把下一次清扫排进 `jobs` 表（30 秒后）。

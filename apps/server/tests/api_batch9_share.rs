@@ -102,6 +102,8 @@ impl Harness {
                 description: None,
                 access: WorkspaceAccess::WorkspaceWrite,
                 status: WorkspaceStatus::Ready,
+                computer_id: None,
+                dir_name: workspace.to_string(),
                 root_path: format!("./data/workspaces/{workspace}"),
                 created_at: String::new(),
                 updated_at: String::new(),

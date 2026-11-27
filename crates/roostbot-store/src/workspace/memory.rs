@@ -9,14 +9,26 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
+use roostbot_core::text::casefold;
 use roostbot_protocol::Workspace;
+use uuid::Uuid;
 
-use super::WorkspaceStore;
+use super::{NewWorkspaceMove, WorkspaceMove, WorkspaceMovePhase, WorkspaceStore};
 use crate::StoreError;
 
 /// 契约要求 RFC 3339（UTC，毫秒）。Postgres 实现由 SQL 产出同样的形状。
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// `Updated_at` 是否早于 `stale_secs` 秒（RFC 3339 解析失败按"不 stale"处理：
+/// 宁可不接管，也不要两个 runner 同时搬同一份目录）。
+fn is_stale(updated_at: &str, stale_secs: i64) -> bool {
+    let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_at) else {
+        return false;
+    };
+    let age = chrono::Utc::now().signed_duration_since(updated.with_timezone(&chrono::Utc));
+    age.num_seconds() >= stale_secs
 }
 
 #[derive(Debug, Default)]
@@ -26,6 +38,8 @@ pub struct MemoryWorkspaceStore {
     ///
     /// 与 Postgres 的 `workspaces.position` 对应，排序规则见 [`Self::sort_owned`]。
     positions: Mutex<HashMap<WorkspaceId, i32>>,
+    /// `workspace_moves` 的内存等价物（P2.2 阶段 2）。
+    moves: Mutex<HashMap<Uuid, WorkspaceMove>>,
 }
 
 impl MemoryWorkspaceStore {
@@ -40,6 +54,24 @@ impl MemoryWorkspaceStore {
             .values()
             .find(|workspace| workspace.owner_id == user_id && workspace.name == "home")
             .cloned()
+    }
+
+    /// 同用户内目录名（casefold 后）是否已被别的工作区占用。
+    ///
+    /// 对应 Postgres 的 `workspaces_user_dir_name` 唯一索引；`exclude` 用于改名时
+    /// 放过自己那行。
+    fn dir_name_taken(
+        workspaces: &HashMap<WorkspaceId, Workspace>,
+        owner_id: &str,
+        dir_name: &str,
+        exclude: Option<WorkspaceId>,
+    ) -> bool {
+        let key = casefold(dir_name);
+        workspaces.values().any(|workspace| {
+            workspace.owner_id == owner_id
+                && Some(workspace.id) != exclude
+                && casefold(&workspace.dir_name) == key
+        })
     }
 
     /// `position nulls last, updated_at desc, id desc` 的内存等价物。
@@ -73,6 +105,12 @@ impl WorkspaceStore for MemoryWorkspaceStore {
                 workspace.owner_id
             )));
         }
+        if Self::dir_name_taken(&workspaces, &workspace.owner_id, &workspace.dir_name, None) {
+            return Err(StoreError::Conflict(format!(
+                "目录名已被占用: {}",
+                workspace.dir_name
+            )));
+        }
         let now = now_rfc3339();
         let stored = Workspace {
             created_at: now.clone(),
@@ -104,17 +142,31 @@ impl WorkspaceStore for MemoryWorkspaceStore {
 
     async fn update(&self, workspace: Workspace) -> Result<Workspace, StoreError> {
         let mut workspaces = self.workspaces.lock().expect("工作区存储锁未被毒化");
+        // 先做归属 + 唯一性检查（只读借用），再拿可变借用：同一把锁里不能同时
+        // 借 &mut map 和 &map。
+        let owner = workspaces
+            .get(&workspace.id)
+            .filter(|existing| existing.owner_id == workspace.owner_id)
+            .map(|existing| existing.owner_id.clone())
+            .ok_or(StoreError::WorkspaceNotFound(workspace.id))?;
+        if Self::dir_name_taken(&workspaces, &owner, &workspace.dir_name, Some(workspace.id)) {
+            return Err(StoreError::Conflict(format!(
+                "目录名已被占用: {}",
+                workspace.dir_name
+            )));
+        }
         let existing = workspaces
             .get_mut(&workspace.id)
             .ok_or(StoreError::WorkspaceNotFound(workspace.id))?;
-        if existing.owner_id != workspace.owner_id {
-            return Err(StoreError::WorkspaceNotFound(workspace.id));
-        }
-        // root_path / created_at 不可改：前者是文件边界，后者是事实。
+        // created_at 是事实，不可改；root_path / dir_name / computer_id 可改：
+        // 改名 = 改目录（`routes::workspaces::update_workspace` 先挪目录再写行）。
         existing.name = workspace.name;
         existing.description = workspace.description;
         existing.access = workspace.access;
         existing.status = workspace.status;
+        existing.dir_name = workspace.dir_name;
+        existing.computer_id = workspace.computer_id;
+        existing.root_path = workspace.root_path;
         existing.updated_at = now_rfc3339();
         Ok(existing.clone())
     }
@@ -149,6 +201,177 @@ impl WorkspaceStore for MemoryWorkspaceStore {
         };
         workspaces.insert(stored.id, stored.clone());
         Ok(stored)
+    }
+
+    async fn create_move(&self, new: NewWorkspaceMove) -> Result<WorkspaceMove, StoreError> {
+        let mut moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        if moves
+            .values()
+            .any(|item| item.workspace_id == new.workspace_id && !item.phase.is_terminal())
+        {
+            return Err(StoreError::Conflict(format!(
+                "工作区 {} 已有未结束的迁移",
+                new.workspace_id
+            )));
+        }
+        let now = now_rfc3339();
+        let stored = WorkspaceMove {
+            id: new.id,
+            workspace_id: new.workspace_id,
+            user_id: new.user_id,
+            source_computer_id: new.source_computer_id,
+            target_computer_id: new.target_computer_id,
+            phase: WorkspaceMovePhase::Claimed,
+            error_code: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        moves.insert(stored.id, stored.clone());
+        Ok(stored)
+    }
+
+    async fn get_move(&self, move_id: Uuid) -> Result<Option<WorkspaceMove>, StoreError> {
+        Ok(self
+            .moves
+            .lock()
+            .expect("迁移存储锁未被毒化")
+            .get(&move_id)
+            .cloned())
+    }
+
+    async fn latest_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        let moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        Ok(moves
+            .values()
+            .filter(|item| item.workspace_id == workspace_id)
+            .max_by(|left, right| {
+                left.created_at
+                    .cmp(&right.created_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            })
+            .cloned())
+    }
+
+    async fn active_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        let moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        Ok(moves
+            .values()
+            .find(|item| item.workspace_id == workspace_id && !item.phase.is_terminal())
+            .cloned())
+    }
+
+    async fn claim_move(
+        &self,
+        move_id: Uuid,
+        stale_secs: i64,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        let mut moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        let Some(item) = moves.get_mut(&move_id) else {
+            return Ok(None);
+        };
+        if !item.phase.is_cancellable() {
+            return Ok(None);
+        }
+        let takeover =
+            item.phase == WorkspaceMovePhase::Claimed || is_stale(&item.updated_at, stale_secs);
+        if !takeover {
+            return Ok(None);
+        }
+        item.phase = WorkspaceMovePhase::Copying;
+        item.updated_at = now_rfc3339();
+        Ok(Some(item.clone()))
+    }
+
+    async fn begin_commit(&self, move_id: Uuid) -> Result<Option<WorkspaceMove>, StoreError> {
+        let mut moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        let Some(item) = moves.get_mut(&move_id) else {
+            return Ok(None);
+        };
+        if item.phase != WorkspaceMovePhase::Copying {
+            return Ok(None);
+        }
+        item.phase = WorkspaceMovePhase::Committing;
+        item.updated_at = now_rfc3339();
+        Ok(Some(item.clone()))
+    }
+
+    async fn finish_commit(
+        &self,
+        move_id: Uuid,
+        workspace_id: WorkspaceId,
+        target_computer_id: roostbot_core::ComputerId,
+    ) -> Result<bool, StoreError> {
+        let mut moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        let Some(item) = moves.get_mut(&move_id) else {
+            return Ok(false);
+        };
+        if item.phase != WorkspaceMovePhase::Committing {
+            return Ok(false);
+        }
+        // 与 Postgres 的事务等价：两处改动要么都成，要么都不成（这里先把工作区
+        // 校验完再一起写）。
+        let mut workspaces = self.workspaces.lock().expect("工作区存储锁未被毒化");
+        let Some(workspace) = workspaces.get_mut(&workspace_id) else {
+            return Ok(false);
+        };
+        workspace.computer_id = Some(target_computer_id);
+        workspace.updated_at = now_rfc3339();
+        item.phase = WorkspaceMovePhase::Done;
+        item.updated_at = now_rfc3339();
+        Ok(true)
+    }
+
+    async fn finish_move(
+        &self,
+        move_id: Uuid,
+        phase: WorkspaceMovePhase,
+        error_code: Option<&str>,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        let mut moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        let Some(item) = moves.get_mut(&move_id) else {
+            return Ok(None);
+        };
+        if item.phase.is_terminal() {
+            return Ok(None);
+        }
+        item.phase = phase;
+        item.error_code = error_code.map(str::to_owned);
+        item.updated_at = now_rfc3339();
+        Ok(Some(item.clone()))
+    }
+
+    async fn cancel_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError> {
+        let mut moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        let Some(item) = moves
+            .values_mut()
+            .find(|item| item.workspace_id == workspace_id && item.phase.is_cancellable())
+        else {
+            return Ok(None);
+        };
+        item.phase = WorkspaceMovePhase::Cancelled;
+        item.updated_at = now_rfc3339();
+        Ok(Some(item.clone()))
+    }
+
+    async fn touch_move(&self, move_id: Uuid) -> Result<bool, StoreError> {
+        let mut moves = self.moves.lock().expect("迁移存储锁未被毒化");
+        let Some(item) = moves.get_mut(&move_id) else {
+            return Ok(false);
+        };
+        if item.phase.is_terminal() {
+            return Ok(false);
+        }
+        item.updated_at = now_rfc3339();
+        Ok(true)
     }
 
     async fn reorder(&self, user_id: &str, ids: &[WorkspaceId]) -> Result<(), StoreError> {

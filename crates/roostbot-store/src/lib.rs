@@ -118,7 +118,10 @@ pub use user_center::{
     PgUserCenterStore, ThreadEventKind, ThreadEventRecord, UserCenterError, UserCenterStore,
     WatchlistItemRecord, WatchlistRecord,
 };
-pub use workspace::{MemoryWorkspaceStore, PgWorkspaceStore, WorkspaceStore};
+pub use workspace::{
+    MemoryWorkspaceStore, NewWorkspaceMove, PgWorkspaceStore, WorkspaceMove, WorkspaceMovePhase,
+    WorkspaceStore,
+};
 pub use workspace_files::{
     ChartAnnotation, FileGrant, FileUpload, MemoryWorkspaceFilesStore, NewWorkspaceEvent,
     PgWorkspaceFilesStore, UploadStatus, WorkspaceEvent, WorkspaceFilesStore,

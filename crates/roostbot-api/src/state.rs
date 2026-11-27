@@ -622,6 +622,25 @@ impl AppStateBuilder {
                 }))
             });
 
+        // 先算制品来源（它需要 stores.workspace 与 data_dir，不能放进结构体字面量
+        // 之后——那时两样都已经被移走了）。
+        let data_dir = self.settings.data_dir.clone();
+        let artifact_source = self.artifact_source.unwrap_or_else(|| {
+            // 显式配置了 `ROOSTBOT_WORKSPACES_DIR`（历史部署）就仍按
+            // `<root>/<id>` 读；否则跟着 workspaces 表解析根目录，与
+            // `AppState::workspace_root` 永远一致（P2.2 的目录名 / 按用户隔离）。
+            if std::env::var(crate::artifacts::WORKSPACES_DIR_ENV)
+                .is_ok_and(|value| !value.trim().is_empty())
+            {
+                Arc::new(DirWorkspaceSource::new(artifact_root))
+            } else {
+                Arc::new(crate::artifacts::StoreWorkspaceSource::new(
+                    Arc::clone(&stores.workspace),
+                    data_dir,
+                ))
+            }
+        });
+
         AppState {
             settings: Arc::new(self.settings),
             db: self.db,
@@ -646,9 +665,7 @@ impl AppStateBuilder {
             model_factory: self
                 .model_factory
                 .unwrap_or_else(|| Arc::new(ProviderModelFactory)),
-            artifact_source: self
-                .artifact_source
-                .unwrap_or_else(|| Arc::new(DirWorkspaceSource::new(artifact_root))),
+            artifact_source,
             artifact_blobs: self
                 .artifact_blobs
                 .unwrap_or_else(|| Arc::new(DirArtifactBlobs::from_env())),
@@ -801,16 +818,61 @@ impl AppState {
             .contains(key)
     }
 
-    /// 工作区根目录：`<data_dir>/workspaces/<workspace_id>`。
+    /// 工作区根目录（控制面看到的路径）。
     ///
     /// **服务端决定**，不接受客户端传——让客户端决定根目录等于让它决定
     /// 要读写宿主机的哪个目录。
+    ///
+    /// - 新行：`<data_dir>/workspaces/<owner>/<dir_name>`。**按用户隔离**：目录名
+    ///   只在同一用户内唯一（`Research` 与 `research` 已经是冲突），不同用户的
+    ///   同名工作区不能共用一个目录，否则一个用户的文件会出现在另一个用户的
+    ///   工作区里。
+    /// - 旧行（`dir_name` 为空或等于 id，`0034_workspace_dir_name.sql` 的回填）：
+    ///   `<data_dir>/workspaces/<id>`，路径**不变**。
+    ///
+    /// `dir_name` 是工作区名字的规范化拼写（[`crate::workspace_names`]）。
     #[must_use]
-    pub fn workspace_root(&self, workspace_id: WorkspaceId) -> PathBuf {
-        self.settings
-            .data_dir
-            .join("workspaces")
-            .join(workspace_id.to_string())
+    pub fn workspace_root(&self, workspace: &roostbot_protocol::Workspace) -> PathBuf {
+        self.workspace_root_parts(workspace.id, &workspace.owner_id, &workspace.dir_name)
+    }
+
+    /// [`Self::workspace_root`] 的零件版：给"还没有 Workspace 对象"的调用点用。
+    #[must_use]
+    pub fn workspace_root_parts(
+        &self,
+        workspace_id: WorkspaceId,
+        owner_id: &str,
+        dir_name: &str,
+    ) -> PathBuf {
+        workspace_root_in(&self.settings.data_dir, workspace_id, owner_id, dir_name)
+    }
+
+    /// 按 id 取工作区根目录（读不到时按旧布局处理）。
+    ///
+    /// 给只有 `workspace_id` 的调用面用（沙箱 / MCP overlay / vault）：它们的
+    /// 主键是工作区 id，路径却需要 owner + 目录名。**不缓存**：改名会换目录名，
+    /// 缓存会让旧路径活过一次请求。
+    pub async fn workspace_root_for_id(&self, workspace_id: WorkspaceId) -> PathBuf {
+        match self.stores.workspace.get(workspace_id).await {
+            Ok(Some(workspace)) => self.workspace_root(&workspace),
+            Ok(None) => self.workspace_root_parts(workspace_id, "", ""),
+            Err(err) => {
+                tracing::warn!(%workspace_id, error = %err, "读工作区失败，路径按 id 处理");
+                self.workspace_root_parts(workspace_id, "", "")
+            }
+        }
+    }
+
+    /// 按 id 取工作区的目录名（读不到时返回空串 = 按 id 处理）。
+    pub async fn workspace_dir_name(&self, workspace_id: WorkspaceId) -> String {
+        match self.stores.workspace.get(workspace_id).await {
+            Ok(Some(workspace)) => workspace.dir_name,
+            Ok(None) => String::new(),
+            Err(err) => {
+                tracing::warn!(%workspace_id, error = %err, "读工作区失败，路径按 id 处理");
+                String::new()
+            }
+        }
     }
 
     /// 分片上传的临时片根目录：`<data_dir>/uploads/<upload_id>/`。
@@ -827,6 +889,57 @@ impl AppState {
             .as_ref()
             .ok_or_else(|| crate::ApiError::ServiceUnavailable("数据库未配置".to_owned()))
     }
+}
+
+/// 工作区根目录的**唯一**计算式（`AppState` 与制品来源共用）。
+///
+/// - 旧布局（`dir_name` 为空或等于 id）：`<data_dir>/workspaces/<id>`；
+/// - 新布局：`<data_dir>/workspaces/<owner>/<dir_name>`（按用户隔离）。
+#[must_use]
+pub fn workspace_root_in(
+    data_dir: &std::path::Path,
+    workspace_id: WorkspaceId,
+    owner_id: &str,
+    dir_name: &str,
+) -> PathBuf {
+    let legacy = dir_name.is_empty() || dir_name == workspace_id.to_string();
+    if legacy {
+        return data_dir.join("workspaces").join(workspace_id.to_string());
+    }
+    data_dir
+        .join("workspaces")
+        .join(owner_component(owner_id))
+        .join(dir_name)
+}
+
+/// 用户目录成分：安全字符原样 + 短哈希。
+///
+/// 哈希保证"两个不同的 owner 不会在替换非法字符后撞到同一个目录"（否则就是
+/// 跨用户读写）；用户 id 来自 token 的 subject，不能假设它只含安全字符。
+fn owner_component(owner_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let safe: String = owner_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe = safe.trim_matches('.').trim_matches('-');
+    let safe = if safe.is_empty() { "user" } else { safe };
+    let digest = Sha256::digest(owner_id.as_bytes());
+    let hex = digest
+        .iter()
+        .take(8)
+        .fold(String::with_capacity(16), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        });
+    format!("{safe}-{hex}")
 }
 
 /// 清单路径：`ROOSTBOT_MODELS_PATH` 优先，否则进程工作目录下的 `models.json`。

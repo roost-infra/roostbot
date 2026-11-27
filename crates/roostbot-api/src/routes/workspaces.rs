@@ -3,8 +3,10 @@
 //! 三条边界：
 //! 1. **归属**：`workspace.owner_id` 必须等于 token 派生的 `user_id`；
 //!    不匹配一律 404（不区分"不存在"与"无权查看"，避免探测）。
-//! 2. **根目录**：`root_path` 由服务端按 `<data_dir>/workspaces/<id>` 算出来，
-//!    请求体里没有这个字段，客户端无从影响。
+//! 2. **根目录**：`root_path` 由服务端算出来（新行
+//!    `<data_dir>/workspaces/<owner>/<dir_name>`，旧行 `<data_dir>/workspaces/<id>`），
+//!    请求体里没有这个字段，客户端无从影响。`dir_name` 是名字的规范化拼写
+//!    （规则见 [`crate::workspace_names`]）；旧工作区等于 id，路径不变。
 //! 3. **权限**：`access` → `SandboxPolicy` 的映射只在 [`workspace_backend`] 一处做，
 //!    文件接口不各自判断（否则迟早有一处漏判）。`.agents/*` 挂载点的写权限
 //!    跟同一个 `access` 走，见 [`workspace_composite_fs`]。
@@ -16,7 +18,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use roostbot_core::WorkspaceId;
+use roostbot_core::{ComputerId, WorkspaceId};
 use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess, WorkspaceQuota, WorkspaceStatus};
 use roostbot_store::ResourceTier;
@@ -28,9 +30,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Principal;
+use crate::computers::{ComputerService, CreateComputer};
 use crate::error::ApiError;
 use crate::skills_fs::SkillFs;
 use crate::state::AppState;
+use crate::workspace_names::{
+    HOME_DIR_NAME, WorkspaceNameError, checked_workspace_name, dir_name_key, workspace_folder_name,
+};
 use axum::http::Method;
 use axum::routing::{delete, get, post, put};
 
@@ -79,9 +85,9 @@ const MAX_OFFSET: usize = 10_000;
 
 /// Home 工作区的名字。存储层用部分唯一索引 `(user_id) where name = 'home'`
 /// 认它，所以 `is_home` 也按这个名字算——两处判定必须是同一个。
-const HOME_WORKSPACE_NAME: &str = "home";
-/// 名字与描述的长度上限：只是防呆，不是业务规则。
-const MAX_NAME_CHARS: usize = 120;
+const HOME_WORKSPACE_NAME: &str = HOME_DIR_NAME;
+/// 描述的长度上限：只是防呆，不是业务规则（名字的上限在
+/// [`crate::workspace_names`]）。
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
 /// 单次重排的 id 数上限（只是防呆）。
 const MAX_REORDER_IDS: usize = 500;
@@ -114,8 +120,8 @@ pub struct WorkspaceView {
     /// 沙箱档位。v1 的档位在**电脑**上（`computers.resource_tier`），工作区行
     /// 没有这一列 → 恒 `null`（前端类型本来就是 `resource_tier?`）。
     pub resource_tier: Option<ResourceTier>,
-    /// 工作区在磁盘上的目录名：`root_path` 的最后一段
-    /// （`<data_dir>/workspaces/<dir_name>`）。前端拿它拼电脑内的相对路径。
+    /// 工作区在磁盘上的目录名：`root_path` 的最后一段。
+    /// 前端拿它拼电脑内的相对路径（`<computer.root_dir>/<dir_name>`）。
     pub dir_name: String,
     /// 工作区跑在哪台电脑上。v1 没有"工作区 → 电脑"的绑定列 → 恒 `null`
     /// （Home 也从不绑电脑，与前端注释 "Absent on Home" 一致）。
@@ -127,13 +133,14 @@ pub struct WorkspaceView {
     pub updated_at: String,
 }
 
-/// `root_path` 的最后一段。布局是 `<data_dir>/workspaces/<workspace_id>`，
-/// 所以正常情况下就是 id；取不到（根路径异常）时退回 id，保持字段非空。
-fn dir_name_of(workspace: &Workspace, root_path: &str) -> String {
-    Path::new(root_path).file_name().map_or_else(
-        || workspace.id.to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
+/// 工作区的目录名。旧行（`dir_name` 为空）按 id 处理，保持字段非空且与
+/// [`AppState::workspace_root`] 的回退一致。
+fn dir_name_of(workspace: &Workspace) -> String {
+    if workspace.dir_name.is_empty() {
+        workspace.id.to_string()
+    } else {
+        workspace.dir_name.clone()
+    }
 }
 
 impl WorkspaceView {
@@ -153,8 +160,8 @@ impl WorkspaceView {
             // P2.1：前端 `Workspace` 的字段（内部没有对应列的给诚实默认值）。
             config: json!({}),
             resource_tier: None,
-            dir_name: dir_name_of(workspace, &workspace.root_path),
-            computer_id: None,
+            dir_name: dir_name_of(workspace),
+            computer_id: workspace.computer_id.map(|id| id.to_string()),
             previous_dir_names: Vec::new(),
             created_at: workspace.created_at.clone(),
             updated_at: workspace.updated_at.clone(),
@@ -169,11 +176,11 @@ impl WorkspaceView {
 pub(crate) fn view(state: &AppState, workspace: &Workspace) -> WorkspaceView {
     let mut view = WorkspaceView::of(workspace);
     view.root_path = state
-        .workspace_root(workspace.id)
+        .workspace_root(workspace)
         .to_string_lossy()
         .into_owned();
-    // `dir_name` 跟着**渲染出来的** root_path 走，否则数据目录搬家后两者会指向不同目录。
-    view.dir_name = dir_name_of(workspace, &view.root_path);
+    // `dir_name` 与 `root_path` 的最后一段必须一致（两者都来自 workspace.dir_name）。
+    view.dir_name = dir_name_of(workspace);
     view
 }
 
@@ -197,6 +204,10 @@ pub struct CreateBody {
     /// 不传就是 `workspace_write`（默认能写自己的目录）。
     #[serde(default)]
     pub access: Option<WorkspaceAccess>,
+    /// 把工作区放到自己的哪台电脑上。不传 = 主电脑（没有电脑时自动建一台）；
+    /// 不是自己的电脑一律 404（不泄露存在性）。
+    #[serde(default)]
+    pub computer_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -364,7 +375,7 @@ pub(crate) fn workspace_composite_fs(
     }
     // T7a：磁盘上 agent 自装的技能（`.agents/skills/<name>/`）也投影进同一棵树。
     // 没有 DB 行、`sourceType: agent`，读得到、写不走这里（挂载点仍只读）。
-    let skill_fs = skill_fs.with_agent_root(state.workspace_root(workspace.id));
+    let skill_fs = skill_fs.with_agent_root(state.workspace_root(workspace));
 
     let mounts = vec![
         user_mount,
@@ -406,15 +417,18 @@ pub(crate) async fn ensure_home_workspace(
         HOME_WORKSPACE_NAME,
         None,
         WorkspaceAccess::WorkspaceWrite,
+        HOME_DIR_NAME.to_owned(),
+        // Home 不绑电脑：它是控制面的"跨工作区"入口，执行面在回合里按线程解析。
+        None,
     );
     let stored = state.stores.workspace.ensure_home(candidate).await?;
-    ensure_dir(&state.workspace_root(stored.id))?;
+    ensure_dir(&state.workspace_root(&stored))?;
     Ok(stored)
 }
 
 pub(crate) fn canonical_root(state: &AppState, workspace: &Workspace) -> Result<PathBuf, ApiError> {
     let root = PathBuf::from(&workspace.root_path);
-    let expected = state.workspace_root(workspace.id);
+    let expected = state.workspace_root(workspace);
     if root != expected {
         // 库里的 root_path 与当前 data_dir 不一致（数据目录搬过家）：
         // 按当前配置重建，不沿用旧路径——否则可能指向别的部署目录。
@@ -430,17 +444,140 @@ pub(crate) fn canonical_root(state: &AppState, workspace: &Workspace) -> Result<
     Ok(std::fs::canonicalize(&expected).unwrap_or(expected))
 }
 
-pub(crate) fn normalize_name(raw: &str) -> Result<String, ApiError> {
-    let name = raw.trim();
-    if name.is_empty() {
-        return Err(ApiError::BadRequest("name 不能为空".to_owned()));
+/// 名字规则错误 → 400 `workspace_name_invalid`。
+///
+/// 形状照 dsalpha `_name_error`：`{code, reason, message}`（`name` 只在保留名时给）。
+pub(crate) fn name_error(error: &WorkspaceNameError) -> ApiError {
+    let reason = match error {
+        WorkspaceNameError::Empty => "empty",
+        WorkspaceNameError::Reserved { .. } => "reserved",
+        WorkspaceNameError::TooLong => "too_long",
+    };
+    let mut detail = json!({
+        "code": error.code(),
+        "reason": reason,
+        "message": error.message(),
+    });
+    if let WorkspaceNameError::Reserved { name } = error {
+        detail["name"] = json!(name);
     }
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Err(ApiError::BadRequest(format!(
-            "name 超过 {MAX_NAME_CHARS} 个字符"
-        )));
+    ApiError::Structured {
+        status: StatusCode::BAD_REQUEST,
+        message: error.message(),
+        detail,
     }
-    Ok(name.to_owned())
+}
+
+/// 同一用户内目录名已存在 → 409 `workspace_name_taken`。
+fn name_taken_error(name: &str) -> ApiError {
+    ApiError::Structured {
+        status: StatusCode::CONFLICT,
+        message: format!("工作区 `{name}` 已存在"),
+        detail: json!({ "code": "workspace_name_taken", "name": name }),
+    }
+}
+
+/// 校验目录名在同用户内没被占用（[`dir_name_key`] casefold 比较）。
+///
+/// 存储层还有一道唯一索引兜并发；这里先查一次是为了给出稳定的
+/// `workspace_name_taken` 形状（存储层冲突只能给通用 409）。
+pub(crate) async fn ensure_dir_name_free(
+    state: &AppState,
+    user_id: &str,
+    dir_name: &str,
+    exclude: Option<WorkspaceId>,
+) -> Result<(), ApiError> {
+    let key = dir_name_key(dir_name);
+    let existing = state
+        .stores
+        .workspace
+        .list(user_id, crate::routes::workspaces::MAX_OFFSET)
+        .await?;
+    if existing
+        .iter()
+        .any(|workspace| Some(workspace.id) != exclude && dir_name_key(&workspace.dir_name) == key)
+    {
+        return Err(name_taken_error(dir_name));
+    }
+    Ok(())
+}
+
+/// 新工作区落在哪台电脑上。
+///
+/// 三种情况（`docs/design/workspace-binding.md`）：
+/// 1. 请求带了 `computer_id`：必须是该用户的机器，否则 404（不泄露存在性）；
+/// 2. 不带：用户的 `is_primary` 电脑；
+/// 3. 一台都没有：自动建一台（`ComputerStore` 让第一台成为主机器）。
+///
+/// **没有执行面的部署**（`state.sandbox` 为空：本地 / 测试）返回 `None`，
+/// 不为了本地模式伪造一台电脑——"有执行面的部署必须有 `computer_id`"。
+async fn pin_computer(
+    state: &AppState,
+    user_id: &str,
+    requested: Option<&str>,
+) -> Result<Option<ComputerId>, ApiError> {
+    if let Some(raw) = requested {
+        let Ok(computer_id) = raw.parse::<ComputerId>() else {
+            return Err(ApiError::not_found_with(
+                json!({ "code": "computer_not_found" }),
+            ));
+        };
+        let Some(computer) = state
+            .stores
+            .computers
+            .get(user_id, computer_id)
+            .await
+            .map_err(|err| computer_error(err.into()))?
+        else {
+            // 不存在与不属于自己同形：不泄露存在性。
+            return Err(ApiError::not_found_with(
+                json!({ "code": "computer_not_found" }),
+            ));
+        };
+        return Ok(Some(computer.id));
+    }
+    // 没有 provider = 没有执行面：不绑定，也不建机器。
+    if state.sandbox.is_none() {
+        return Ok(None);
+    }
+    let computers = state
+        .stores
+        .computers
+        .list(user_id)
+        .await
+        .map_err(|err| computer_error(err.into()))?;
+    if let Some(primary) = computers.iter().find(|computer| computer.is_primary) {
+        return Ok(Some(primary.id));
+    }
+    // 一台都没有（或主机器被删了）：建一台。v1 没有机器数上限，只有 always-on
+    // 配额；这里走 `ComputerService::create` 的同一套校验，不绕过它。
+    let created = ComputerService::new(state)
+        .create(user_id, CreateComputer::default())
+        .await
+        .map_err(computer_error)?;
+    Ok(Some(created.id))
+}
+
+/// `ComputerError` → `ApiError`：跨模块错误沿用统一出口。
+fn computer_error(error: crate::error::ComputerError) -> ApiError {
+    use crate::error::ComputerError;
+    match error {
+        ComputerError::Api(error) => error,
+        other => {
+            let status = other.status();
+            let detail = other.detail_json();
+            let message = detail
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("computer_error")
+                .to_owned();
+            ApiError::Structured {
+                status,
+                message,
+                detail,
+            }
+        }
+    }
 }
 
 fn normalize_description(raw: Option<String>) -> Result<Option<String>, ApiError> {
@@ -468,6 +605,8 @@ pub(crate) fn new_workspace(
     name: &str,
     description: Option<String>,
     access: WorkspaceAccess,
+    dir_name: String,
+    computer_id: Option<ComputerId>,
 ) -> Workspace {
     let id = WorkspaceId::now();
     Workspace {
@@ -477,7 +616,12 @@ pub(crate) fn new_workspace(
         description,
         access,
         status: WorkspaceStatus::Ready,
-        root_path: state.workspace_root(id).to_string_lossy().into_owned(),
+        computer_id,
+        root_path: state
+            .workspace_root_parts(id, owner_id, &dir_name)
+            .to_string_lossy()
+            .into_owned(),
+        dir_name,
         created_at: String::new(),
         updated_at: String::new(),
     }
@@ -536,16 +680,22 @@ pub async fn create_workspace(
     principal: Principal,
     Json(body): Json<CreateBody>,
 ) -> Result<Response, ApiError> {
-    let name = normalize_name(&body.name)?;
+    let name = checked_workspace_name(&body.name).map_err(|error| name_error(&error))?;
+    // 名字规则已经校验过；这里取的是目录拼写（NFC / 替换 / 截断）。
+    let dir_name = workspace_folder_name(&name).map_err(|error| name_error(&error))?;
     let description = normalize_description(body.description)?;
+    let computer_id = pin_computer(&state, &principal.user_id, body.computer_id.as_deref()).await?;
+    ensure_dir_name_free(&state, &principal.user_id, &dir_name, None).await?;
     let workspace = new_workspace(
         &state,
         &principal.user_id,
         &name,
         description,
         body.access.unwrap_or_default(),
+        dir_name,
+        computer_id,
     );
-    let root = state.workspace_root(workspace.id);
+    let root = state.workspace_root(&workspace);
     ensure_dir(&root)?;
 
     let stored = match state.stores.workspace.create(workspace).await {
@@ -553,6 +703,11 @@ pub async fn create_workspace(
         Err(err) => {
             // 元数据没建成，把刚建的空目录清掉（不留孤儿目录）。
             let _ = std::fs::remove_dir(&root);
+            // 并发下两个请求可能同时通过预检：唯一索引拒绝的一方给 409
+            // `workspace_name_taken`，而不是笼统的 "资源已存在"。
+            if matches!(err, roostbot_store::StoreError::Conflict(_)) {
+                return Err(name_taken_error(&root_name(&name)));
+            }
             return Err(err.into());
         }
     };
@@ -577,6 +732,13 @@ pub async fn get_workspace(
 }
 
 /// `PUT /api/v1/workspaces/{workspace_id}`
+///
+/// 改名 = **改目录**（目录名就是名字的规范化拼写）：
+/// 1. 算新 `dir_name`；同用户内 casefold 撞名 → 409 `workspace_name_taken`；
+/// 2. Home 不允许改名 → 409 `home_immutable`；
+/// 3. 有 running 回合 → 409 `workspace_busy`（目录正被读写）；
+/// 4. **先挪目录、再写行**；写行失败把目录挪回去（顺序写在
+///    `docs/design/workspace-binding.md`）。
 pub async fn update_workspace(
     State(state): State<AppState>,
     principal: Principal,
@@ -584,16 +746,131 @@ pub async fn update_workspace(
     Json(body): Json<UpdateBody>,
 ) -> Result<Json<WorkspaceView>, ApiError> {
     let existing = workspace_for(&state, &principal, &workspace_id).await?;
-    let name = normalize_name(&body.name)?;
+    let name = checked_workspace_name(&body.name).map_err(|error| name_error(&error))?;
     let description = normalize_description(body.description)?;
+    let access = body.access.unwrap_or(existing.access);
+
+    // 名字没变：不碰目录，只改描述/权限。
+    if name == existing.name {
+        let updated = Workspace {
+            description,
+            access,
+            ..existing
+        };
+        let stored = state.stores.workspace.update(updated).await?;
+        return Ok(Json(view(&state, &stored)));
+    }
+    if existing.name == HOME_WORKSPACE_NAME {
+        return Err(ApiError::Structured {
+            status: StatusCode::CONFLICT,
+            message: "Home 不允许改名".to_owned(),
+            detail: json!({ "code": "home_immutable" }),
+        });
+    }
+
+    let new_dir_name = workspace_folder_name(&name).map_err(|error| name_error(&error))?;
+    let old_dir_name = dir_name_of(&existing);
+    if new_dir_name == old_dir_name {
+        // 只是大小写/空白/NFC 的拼写变化：目录名不变，不搬目录。
+        let updated = Workspace {
+            name,
+            description,
+            access,
+            ..existing
+        };
+        let stored = state.stores.workspace.update(updated).await?;
+        return Ok(Json(view(&state, &stored)));
+    }
+
+    ensure_dir_name_free(&state, &principal.user_id, &new_dir_name, Some(existing.id)).await?;
+    if state
+        .stores
+        .thread
+        .workspace_has_running_run(existing.id)
+        .await?
+    {
+        return Err(ApiError::Structured {
+            status: StatusCode::CONFLICT,
+            message: "工作区有在跑的回合".to_owned(),
+            detail: json!({ "code": "workspace_busy", "workspace_id": existing.id.to_string() }),
+        });
+    }
+    // 迁移进行中也不改名：迁移按旧 `dir_name` 打包/落盘，改名会让它提交到
+    // 一个已经不存在（或名字不对）的目录。两个目录动作不能交错。
+    if state
+        .stores
+        .workspace
+        .active_move(existing.id)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Structured {
+            status: StatusCode::CONFLICT,
+            message: "工作区正在迁移".to_owned(),
+            detail: json!({ "code": "workspace_busy", "workspace_id": existing.id.to_string() }),
+        });
+    }
+
+    let old_root = state.workspace_root_parts(existing.id, &existing.owner_id, &old_dir_name);
+    let new_root = state.workspace_root_parts(existing.id, &existing.owner_id, &new_dir_name);
+    move_workspace_dir(&old_root, &new_root)?;
+
     let updated = Workspace {
         name,
         description,
-        access: body.access.unwrap_or(existing.access),
+        access,
+        dir_name: new_dir_name,
+        root_path: new_root.to_string_lossy().into_owned(),
         ..existing
     };
-    let stored = state.stores.workspace.update(updated).await?;
-    Ok(Json(view(&state, &stored)))
+    match state.stores.workspace.update(updated).await {
+        Ok(stored) => Ok(Json(view(&state, &stored))),
+        Err(err) => {
+            // 行没写成：把目录挪回旧名，避免"库里的名字与磁盘目录"错位。
+            if let Err(rollback) = std::fs::rename(&new_root, &old_root) {
+                tracing::error!(
+                    workspace = %existing.id,
+                    new = %new_root.display(),
+                    old = %old_root.display(),
+                    error = %rollback,
+                    "改名回滚失败：目录留在新名下"
+                );
+            }
+            Err(err.into())
+        }
+    }
+}
+
+/// 改名时移动目录：同机 `rename`；目标已存在时按撞名处理（不覆盖）。
+///
+/// 旧目录不存在（数据目录被清过）时只建新目录：没有文件要搬，不应该失败。
+fn move_workspace_dir(old_root: &Path, new_root: &Path) -> Result<(), ApiError> {
+    if !old_root.exists() {
+        return ensure_dir(new_root);
+    }
+    if new_root.exists() {
+        return Err(name_taken_error(&new_root_name(new_root)));
+    }
+    std::fs::rename(old_root, new_root).map_err(|error| {
+        tracing::error!(
+            old = %old_root.display(),
+            new = %new_root.display(),
+            %error,
+            "工作区改名时移动目录失败"
+        );
+        ApiError::Internal("工作区目录改名失败".to_owned())
+    })
+}
+
+/// 用于错误体的名字（`<data_dir>/workspaces/<dir_name>` 的最后一段）。
+fn new_root_name(root: &Path) -> String {
+    root.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// 用于错误体的名字：目录名的规范化拼写（与创建时的 `dir_name` 一致）。
+fn root_name(name: &str) -> String {
+    workspace_folder_name(name).unwrap_or_else(|_| name.to_owned())
 }
 
 /// `DELETE /api/v1/workspaces/{workspace_id}`

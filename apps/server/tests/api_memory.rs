@@ -187,7 +187,9 @@ async fn read_only_workspace_blocks_memory_writes() {
 #[tokio::test]
 async fn paths_outside_agents_still_use_the_workspace_backend() {
     let harness = Harness::new();
-    let ws = id_of(&harness.create_workspace(ALICE, "alice-main", None).await);
+    let workspace = harness.create_workspace(ALICE, "alice-main", None).await;
+    let ws = id_of(&workspace);
+    let ws_root = std::path::PathBuf::from(workspace["root_path"].as_str().expect("root_path"));
 
     let (status, body) = harness.write_file(ALICE, &ws, "note.txt", "普通文件").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -202,7 +204,7 @@ async fn paths_outside_agents_still_use_the_workspace_backend() {
         "普通文件不应出现在记忆层: {body}"
     );
     assert!(
-        harness.path(&format!("workspaces/{ws}/note.txt")).exists(),
+        ws_root.join("note.txt").exists(),
         "普通文件应落在工作区根目录"
     );
 
@@ -217,7 +219,9 @@ async fn paths_outside_agents_still_use_the_workspace_backend() {
 #[tokio::test]
 async fn workspace_memory_is_scoped_to_its_workspace() {
     let harness = Harness::new();
-    let ws1 = id_of(&harness.create_workspace(ALICE, "alice-one", None).await);
+    let workspace1 = harness.create_workspace(ALICE, "alice-one", None).await;
+    let ws1 = id_of(&workspace1);
+    let ws1_root = std::path::PathBuf::from(workspace1["root_path"].as_str().expect("root_path"));
     let ws2 = id_of(&harness.create_workspace(ALICE, "alice-two", None).await);
 
     let (status, body) = harness
@@ -248,11 +252,7 @@ async fn workspace_memory_is_scoped_to_its_workspace() {
         memory_list(&harness, BOB, &format!("/api/v1/memory/workspaces/{ws1}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
-    assert!(
-        harness
-            .path(&format!("workspaces/{ws1}/.agents/workspace/m.md"))
-            .exists()
-    );
+    assert!(ws1_root.join(".agents/workspace/m.md").exists());
 }
 
 #[tokio::test]

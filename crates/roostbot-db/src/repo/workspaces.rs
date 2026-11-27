@@ -23,6 +23,10 @@ pub struct WorkspaceRow {
     pub description: Option<String>,
     /// `read_only` / `workspace_write` / `full`（数据库 check 保证取值）。
     pub access: String,
+    /// 工作区跑在哪台电脑上。`None` = 没有执行面的部署（本地 / 测试）。
+    pub computer_id: Option<Uuid>,
+    /// 电脑内目录名（同用户内按 casefold 唯一）。旧行等于 `id::text`。
+    pub dir_name: String,
     pub root_path: String,
     /// `starting` / `ready` / `stopped` / `error`。
     pub status: String,
@@ -40,6 +44,10 @@ pub struct NewWorkspace<'a> {
     pub name: &'a str,
     pub description: Option<&'a str>,
     pub access: &'a str,
+    /// 电脑内目录名；由 API 层按 [`workspace_folder_name`] 规则算好。
+    pub dir_name: &'a str,
+    /// 绑定的电脑；`None` = 没有执行面的部署。
+    pub computer_id: Option<Uuid>,
     pub root_path: &'a str,
 }
 
@@ -53,9 +61,9 @@ impl WorkspaceRepo {
         new: &NewWorkspace<'_>,
     ) -> Result<WorkspaceRow, sqlx::Error> {
         sqlx::query_as::<_, WorkspaceRow>(
-            "insert into workspaces (id, user_id, name, description, access, root_path) \
-             values ($1, $2, $3, $4, $5, $6) \
-             returning id, user_id, name, description, access, root_path, status, \
+            "insert into workspaces (id, user_id, name, description, access, dir_name, computer_id, root_path) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8) \
+             returning id, user_id, name, description, access, computer_id, dir_name, root_path, status, \
                to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at",
         )
@@ -64,6 +72,8 @@ impl WorkspaceRepo {
         .bind(new.name)
         .bind(new.description)
         .bind(new.access)
+        .bind(new.dir_name)
+        .bind(new.computer_id)
         .bind(new.root_path)
         .fetch_one(pool)
         .await
@@ -74,7 +84,7 @@ impl WorkspaceRepo {
         workspace_id: WorkspaceId,
     ) -> Result<Option<WorkspaceRow>, sqlx::Error> {
         sqlx::query_as::<_, WorkspaceRow>(
-            "select id, user_id, name, description, access, root_path, status, \
+            "select id, user_id, name, description, access, computer_id, dir_name, root_path, status, \
                to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at \
              from workspaces where id = $1",
@@ -90,7 +100,7 @@ impl WorkspaceRepo {
         limit: usize,
     ) -> Result<Vec<WorkspaceRow>, sqlx::Error> {
         sqlx::query_as::<_, WorkspaceRow>(
-            "select id, user_id, name, description, access, root_path, status, \
+            "select id, user_id, name, description, access, computer_id, dir_name, root_path, status, \
                to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at \
              from workspaces where user_id = $1 \
@@ -102,7 +112,10 @@ impl WorkspaceRepo {
         .await
     }
 
-    /// 改名字/描述/权限。返回 `None` = 工作区不存在或不属于该用户（统一 404）。
+    /// 改名字/描述/权限/目录名/绑定。返回 `None` = 工作区不存在或不属于该用户（统一 404）。
+    ///
+    /// 字段直传是故意的：这一层就是"把一行写回去"，再包一个结构体只是多一层。
+    #[allow(clippy::too_many_arguments)]
     pub async fn update(
         pool: &PgPool,
         workspace_id: WorkspaceId,
@@ -110,11 +123,15 @@ impl WorkspaceRepo {
         name: &str,
         description: Option<&str>,
         access: &str,
+        dir_name: &str,
+        computer_id: Option<Uuid>,
+        root_path: &str,
     ) -> Result<Option<WorkspaceRow>, sqlx::Error> {
         sqlx::query_as::<_, WorkspaceRow>(
-            "update workspaces set name = $3, description = $4, access = $5, updated_at = now() \
+            "update workspaces set name = $3, description = $4, access = $5, \
+                 dir_name = $6, computer_id = $7, root_path = $8, updated_at = now() \
              where id = $1 and user_id = $2 \
-             returning id, user_id, name, description, access, root_path, status, \
+             returning id, user_id, name, description, access, computer_id, dir_name, root_path, status, \
                to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at",
         )
@@ -123,6 +140,9 @@ impl WorkspaceRepo {
         .bind(name)
         .bind(description)
         .bind(access)
+        .bind(dir_name)
+        .bind(computer_id)
+        .bind(root_path)
         .fetch_optional(pool)
         .await
     }
@@ -173,10 +193,10 @@ impl WorkspaceRepo {
         new: &NewWorkspace<'_>,
     ) -> Result<WorkspaceRow, sqlx::Error> {
         let inserted = sqlx::query_as::<_, WorkspaceRow>(
-            "insert into workspaces (id, user_id, name, description, access, root_path) \
-             values ($1, $2, $3, $4, $5, $6) \
+            "insert into workspaces (id, user_id, name, description, access, dir_name, computer_id, root_path) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8) \
              on conflict (user_id) where name = 'home' do nothing \
-             returning id, user_id, name, description, access, root_path, status, \
+             returning id, user_id, name, description, access, computer_id, dir_name, root_path, status, \
                to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at",
         )
@@ -185,6 +205,8 @@ impl WorkspaceRepo {
         .bind(new.name)
         .bind(new.description)
         .bind(new.access)
+        .bind(new.dir_name)
+        .bind(new.computer_id)
         .bind(new.root_path)
         .fetch_optional(pool)
         .await?;
@@ -195,7 +217,7 @@ impl WorkspaceRepo {
 
         // 冲突分支（另一个请求先建好了）：读回那间。
         sqlx::query_as::<_, WorkspaceRow>(
-            "select id, user_id, name, description, access, root_path, status, \
+            "select id, user_id, name, description, access, computer_id, dir_name, root_path, status, \
                to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at \
              from workspaces where user_id = $1 and name = 'home'",

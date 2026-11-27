@@ -9,7 +9,7 @@
 //!
 //! 新增字段是兼容变更；改已有字段名/含义是破坏性变更。
 
-use roostbot_core::WorkspaceId;
+use roostbot_core::{ComputerId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 /// 工作区访问级别，映射到 `roostbot_policy::SandboxPolicy`：
@@ -124,6 +124,19 @@ pub struct Workspace {
     pub description: Option<String>,
     pub access: WorkspaceAccess,
     pub status: WorkspaceStatus,
+    /// 工作区跑在哪台电脑上（`workspaces.computer_id`）。
+    ///
+    /// `None` = 没有执行面的部署（本地 / 测试）或尚未绑定的旧行。**有执行面的
+    /// 部署创建时必定绑定**（见 `docs/design/workspace-binding.md`）。
+    #[serde(default)]
+    pub computer_id: Option<ComputerId>,
+    /// 电脑内的目录名；实际路径 = `<computer.root_dir>/<dir_name>`
+    /// （控制面本地 = `<data_dir>/workspaces/<dir_name>`）。
+    ///
+    /// 旧行等于工作区 id（`0016_computers.sql` 的回填规则），所以"改名即搬目录"
+    /// 不会意外触发。空串 = 未知（调用方按 id 处理）。
+    #[serde(default)]
+    pub dir_name: String,
     /// `root_path` 下的所有文件都由文件接口按 `access` 访问。
     pub root_path: String,
     /// RFC 3339（UTC，毫秒精度）。

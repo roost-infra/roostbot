@@ -6,10 +6,88 @@ pub mod pg;
 pub use memory::MemoryWorkspaceStore;
 pub use pg::PgWorkspaceStore;
 
-use roostbot_core::WorkspaceId;
+use roostbot_core::{ComputerId, WorkspaceId};
 use roostbot_protocol::Workspace;
+use uuid::Uuid;
 
 use crate::StoreError;
+
+/// 一次迁移的状态机（`workspace_moves.phase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMovePhase {
+    Claimed,
+    Copying,
+    Committing,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl WorkspaceMovePhase {
+    /// 数据库 `check` 的取值。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Copying => "copying",
+            Self::Committing => "committing",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "claimed" => Some(Self::Claimed),
+            "copying" => Some(Self::Copying),
+            "committing" => Some(Self::Committing),
+            "done" => Some(Self::Done),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// 已结束（不会再变）。
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+
+    /// 还能被取消（`committing` 之前）。
+    #[must_use]
+    pub const fn is_cancellable(self) -> bool {
+        matches!(self, Self::Claimed | Self::Copying)
+    }
+}
+
+/// 库里的一行 `workspace_moves`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceMove {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub user_id: String,
+    /// 源电脑；`None` = 控制面本地（没有执行面，不可迁移）。
+    pub source_computer_id: Option<ComputerId>,
+    pub target_computer_id: ComputerId,
+    pub phase: WorkspaceMovePhase,
+    /// `failed` / `cancelled` 的机器可读原因。
+    pub error_code: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 建一次迁移的草稿。`id` 由调用方生成（与 job payload 一致）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWorkspaceMove {
+    pub id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub user_id: String,
+    pub source_computer_id: Option<ComputerId>,
+    pub target_computer_id: ComputerId,
+}
 
 /// 工作区存储接口。形状照 [`crate::ThreadStore`]：只读写事实，不管 HTTP 与文件系统。
 ///
@@ -35,4 +113,51 @@ pub trait WorkspaceStore: Send + Sync + std::fmt::Debug {
     /// 列表排序是 `position nulls last, updated_at desc`：没参与重排的工作区
     /// 仍按"最近修改"排在后面。顺序由存储层决定，不靠调用方回读。
     async fn reorder(&self, user_id: &str, ids: &[WorkspaceId]) -> Result<(), StoreError>;
+
+    // ------------------------------------------------------------ 迁移（P2.2 阶段 2）
+
+    /// 建一行 `workspace_moves`。同一工作区已有未结束的 move → `Conflict`
+    /// （API 翻成 409 `move_in_progress`）。
+    async fn create_move(&self, new: NewWorkspaceMove) -> Result<WorkspaceMove, StoreError>;
+    async fn get_move(&self, move_id: Uuid) -> Result<Option<WorkspaceMove>, StoreError>;
+    /// 最新一次（含已结束的）。
+    async fn latest_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError>;
+    /// 未结束的那一条（claimed / copying / committing）。
+    async fn active_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError>;
+    /// 认领执行：`claimed → copying`；`copying` 超过 `stale_secs` 才允许接管。
+    async fn claim_move(
+        &self,
+        move_id: Uuid,
+        stale_secs: i64,
+    ) -> Result<Option<WorkspaceMove>, StoreError>;
+    /// `copying → committing`（提交窗口开始，之后不可取消）。
+    async fn begin_commit(&self, move_id: Uuid) -> Result<Option<WorkspaceMove>, StoreError>;
+    /// 提交：同一事务里更新工作区的 `computer_id` + move 置 `done`。
+    /// `false` = 已被取消 / 不是 committing（事务回滚）。
+    async fn finish_commit(
+        &self,
+        move_id: Uuid,
+        workspace_id: WorkspaceId,
+        target_computer_id: ComputerId,
+    ) -> Result<bool, StoreError>;
+    /// 置终态（failed / cancelled / done）。只从未结束的 phase 推进。
+    async fn finish_move(
+        &self,
+        move_id: Uuid,
+        phase: WorkspaceMovePhase,
+        error_code: Option<&str>,
+    ) -> Result<Option<WorkspaceMove>, StoreError>;
+    /// 取消：只取消 `committing` 之前的；`None` = 没有可取消的。
+    async fn cancel_move(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<WorkspaceMove>, StoreError>;
+    /// 心跳（并发 runner 的 stale 判定）。
+    async fn touch_move(&self, move_id: Uuid) -> Result<bool, StoreError>;
 }

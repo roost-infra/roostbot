@@ -90,6 +90,8 @@ async fn seed_workspace(state: &AppState, raw: &str) {
             description: None,
             access: WorkspaceAccess::WorkspaceWrite,
             status: WorkspaceStatus::Ready,
+            computer_id: None,
+            dir_name: id.to_string(),
             root_path: format!("./data/workspaces/{id}"),
             created_at: String::new(),
             updated_at: String::new(),

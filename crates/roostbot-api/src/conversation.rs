@@ -92,16 +92,19 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
 /// 构造用户的 home 工作区（`ensure_home` 会按用户去重，幂等）。
 pub(crate) fn home_workspace(state: &AppState, user_id: &str) -> roostbot_protocol::Workspace {
     let workspace_id = roostbot_core::WorkspaceId::now();
+    let dir_name = crate::workspace_names::HOME_DIR_NAME.to_owned();
     roostbot_protocol::Workspace {
         id: workspace_id,
         owner_id: user_id.to_owned(),
         name: "home".to_owned(),
         description: None,
         access: roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite,
+        computer_id: None,
         root_path: state
-            .workspace_root(workspace_id)
+            .workspace_root_parts(workspace_id, user_id, &dir_name)
             .to_string_lossy()
             .into_owned(),
+        dir_name,
         status: roostbot_protocol::workspace::WorkspaceStatus::Ready,
         created_at: String::new(),
         updated_at: String::new(),
@@ -774,7 +777,7 @@ async fn turn_skill_prompt(
         }
     };
     let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
-    let root = state.workspace_root(workspace.id);
+    let root = state.workspace_root(&workspace);
     if let Err(err) = crate::routes::workspaces::ensure_dir(&root) {
         tracing::warn!(workspace = %workspace.id, error = %err, "建工作区目录失败");
     }
@@ -900,7 +903,12 @@ mod tests {
             log_filter: "info".to_owned(),
             database_url: None,
             db_max_connections: 1,
-            data_dir: std::env::temp_dir().join("roostbot-conversation-tests"),
+            // 每个 AppState 一个独立 data_dir：P2.2 起 Home 的目录名固定为
+            // `home`，同一个 data_dir 下两个用户/两个测试会共用同一间目录。
+            data_dir: std::env::temp_dir().join(format!(
+                "roostbot-conversation-tests-{}",
+                uuid::Uuid::now_v7()
+            )),
             market_base_url: None,
             integrations: roostbot_core::IntegrationSettings::default(),
             jwks_url: None,

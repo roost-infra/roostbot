@@ -277,6 +277,11 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
+        // P2.2：带执行面的部署创建第一个工作区时会自动建一台电脑，那也是一次
+        // `provider.create`。本文件断言的是**沙箱接口**的调用次数，所以从这里
+        // 重新计数。
+        self.sandbox.creates.store(0, Ordering::SeqCst);
+        self.sandbox.stops.store(0, Ordering::SeqCst);
         body["id"].as_str().unwrap().to_owned()
     }
 }

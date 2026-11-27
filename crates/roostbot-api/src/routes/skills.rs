@@ -831,7 +831,7 @@ async fn list_for_workspace(
     }
 
     let managed: HashSet<String> = merged.keys().cloned().collect();
-    let agent_skills = list_agent_skills(&state.workspace_root(workspace.id), &managed);
+    let agent_skills = list_agent_skills(&state.workspace_root(workspace), &managed);
     let mut items: Vec<Value> = merged
         .values()
         .map(|(record, scope)| skill_json(record, scope))
@@ -917,7 +917,7 @@ pub async fn content(
             scope = "workspace";
         } else {
             let managed = HashSet::new();
-            let agent = list_agent_skills(&state.workspace_root(workspace.id), &managed)
+            let agent = list_agent_skills(&state.workspace_root(&workspace), &managed)
                 .into_iter()
                 .find(|meta| meta.name.eq_ignore_ascii_case(&name));
             if let Some(meta) = agent {
@@ -1076,7 +1076,7 @@ pub async fn sync_workspace(
     AxumPath(workspace_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let root = state.workspace_root(workspace.id);
+    let root = state.workspace_root(&workspace);
     ensure_dir(&root)?;
     let report = sync_workspace_skills(
         state.stores.skills.as_ref(),

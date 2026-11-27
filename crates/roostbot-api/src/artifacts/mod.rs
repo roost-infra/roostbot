@@ -14,7 +14,7 @@ pub use blobs::{
 pub use share::{SHARE_CODE_LEN, generate_share_code, is_share_code};
 pub use source::{
     ArtifactSource, ArtifactSourceError, DEFAULT_WORKSPACES_DIR, DirWorkspaceSource, FakeSource,
-    WORKSPACES_DIR_ENV,
+    StoreWorkspaceSource, WORKSPACES_DIR_ENV,
 };
 
 use roostbot_store::{LeftOutFile, LeftOutReason};
