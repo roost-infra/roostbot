@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use roostbot_agent::subagent::{ParentScope, SubAgentError, SubAgentHub, SubAgentSpec};
+use roostbot_agent::subagent::{SubAgentError, SubAgentHub, SubAgentSpec};
 use roostbot_agent::tool::{ToolError, ToolRegistry};
 use roostbot_core::{BotId, ItemId, ThreadId, TurnId, WorkspaceId};
 use roostbot_store::{Bot, InboxKind, NewInboxItem, ThreadEventKind};
@@ -101,7 +101,7 @@ fn card_of(bot: &Bot) -> roostbot_tools::BotCard {
 ///
 /// 只按**状态码**分类（与 HTTP 面同一套判据），细节里带稳定的 `code`：
 /// 模型需要区分"名字被占了"（换个名字）与"存储挂了"（别再试）。
-fn map_bot_error(err: crate::error::bot::BotError) -> ToolError {
+fn map_bot_error(err: &crate::error::bot::BotError) -> ToolError {
     use axum::http::StatusCode;
 
     let status = err.status();
@@ -158,7 +158,7 @@ impl roostbot_tools::BotDirectory for AppBotDirectory {
             LIST_LIMIT,
         )
         .await
-        .map_err(map_bot_error)?;
+        .map_err(|err| map_bot_error(&err))?;
         Ok(bots.iter().map(card_of).collect())
     }
 
@@ -172,7 +172,7 @@ impl roostbot_tools::BotDirectory for AppBotDirectory {
         draft.workspace_id = actor.workspace_id.map(|id| id.to_string());
         let bot = bots_service::create(&self.state, &actor.user_id, draft)
             .await
-            .map_err(map_bot_error)?;
+            .map_err(|err| map_bot_error(&err))?;
         record_bot_created(&self.state, actor, &bot).await;
         Ok(card_of(&bot))
     }
@@ -189,7 +189,7 @@ impl roostbot_tools::BotDirectory for AppBotDirectory {
             reference,
         )
         .await
-        .map_err(map_bot_error)?;
+        .map_err(|err| map_bot_error(&err))?;
         Ok(bot.as_ref().map(card_of))
     }
 }
@@ -247,15 +247,11 @@ impl roostbot_tools::BotDelegator for AppBotDelegator {
             // 子线程属于目标 bot：模型、工具面、审批档、记忆范围都按它解析。
             .with_bot_id(BotId::from_uuid(target.bot_id))
             .with_fork_context(fork_context);
+        // 父作用域（线程 + 回合）只从本轮身份来，不猜：工具 crate 的
+        // `parent_scope` 是这一句的唯一实现。
         let handle = self
             .hub
-            .spawn(
-                ParentScope {
-                    thread_id: actor.thread_id,
-                    turn_id: actor.turn_id,
-                },
-                spec,
-            )
+            .spawn(roostbot_tools::parent_scope(actor), spec)
             .await
             .map_err(map_subagent_error)?;
         Ok(roostbot_tools::DelegatedTask {
