@@ -18,6 +18,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 use crate::cancel::{CancelReason, Cancellation};
+use crate::compression::ContextCompression;
 use crate::event::{AgentEvent, AgentStatus, ToolOutcome};
 use crate::message::{Message, ToolCall};
 use crate::middleware::{Flow, MiddlewareChain, TurnCtx};
@@ -93,6 +94,8 @@ pub struct Engine {
     max_model_retries: u32,
     retry_base_delay: Duration,
     cancellation: Option<Arc<dyn Cancellation>>,
+    /// 每步请求组装前的上下文压缩。`None` = 与接入前完全一样（不压缩）。
+    compression: Option<Arc<dyn ContextCompression>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -124,6 +127,7 @@ impl Engine {
             max_model_retries: DEFAULT_MAX_MODEL_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             cancellation: None,
+            compression: None,
         }
     }
 
@@ -150,6 +154,13 @@ impl Engine {
     #[must_use]
     pub fn with_cancellation(mut self, cancellation: Arc<dyn Cancellation>) -> Self {
         self.cancellation = Some(cancellation);
+        self
+    }
+
+    /// 接入上下文压缩。每步**组装请求前**调用一次（见 [`crate::compression`]）。
+    #[must_use]
+    pub fn with_compression(mut self, compression: Arc<dyn ContextCompression>) -> Self {
+        self.compression = Some(compression);
         self
     }
 
@@ -180,6 +191,24 @@ impl Engine {
                 return self
                     .finish_cancelled(ctx, format!("已取消（{}）", reason.as_str()), usage)
                     .await;
+            }
+
+            // ---- 上下文压缩：每步**组装请求前**跑一次 ----
+            //
+            // 位置很关键：必须在 `before_model` 之前，因为之后 `request.messages`
+            // 就被复制进请求了；也必须在工具面快照之前，让本步广告的工具面与压缩
+            // 后的消息来自同一时刻。钩子自己决定"要不要压"（估算 > 预算才动手），
+            // 失败/超时按约定返回 `None`，绝不让回合失败（见 `crate::compression`）。
+            if let Some(compression) = &self.compression
+                && let Some(report) = compression.compress(&mut ctx.messages).await
+            {
+                ctx.emit(AgentEvent::ContextCompacted {
+                    strategy: report.strategy,
+                    tokens_before: report.tokens_before,
+                    tokens_after: report.tokens_after,
+                    dropped_turns: report.dropped_turns,
+                    summary: report.summary,
+                });
             }
 
             // ---- 工具面冻结：每步开始抓一次快照 ----
@@ -219,6 +248,7 @@ impl Engine {
                     ctx.emit(AgentEvent::RunFinished {
                         status: AgentStatus::Failed,
                         error: Some(err.to_string()),
+                        usage,
                     });
                     self.middlewares.after_turn(ctx).await;
                     return Err(EngineError::Model(err));
@@ -263,6 +293,7 @@ impl Engine {
                 ctx.emit(AgentEvent::RunFinished {
                     status: AgentStatus::Completed,
                     error: None,
+                    usage,
                 });
                 self.middlewares.after_turn(ctx).await;
                 return Ok(EngineOutcome::Completed { text, usage });
@@ -442,6 +473,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Failed,
             error: Some("step limit".to_owned()),
+            usage,
         });
         self.middlewares.after_turn(ctx).await;
         Err(EngineError::StepLimit(self.max_steps))
@@ -537,6 +569,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
+            usage,
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Stopped { reason, usage })
@@ -551,6 +584,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
+            usage,
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Stopped { reason, usage })
@@ -570,6 +604,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Interrupted,
             error: None,
+            usage,
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Interrupted {
@@ -1645,6 +1680,168 @@ mod tests {
             EngineError::Model(ModelError::ContextOverflow(_))
         ));
         assert_eq!(model.calls(), 1, "ContextOverflow 重试没有意义");
+    }
+    /// 记录每次请求的假模型：前缀稳定性与工具面顺序都要看"实际发出去的请求"。
+    #[derive(Debug, Default)]
+    struct CapturingModel {
+        steps: Mutex<VecDeque<ModelResponse>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    impl CapturingModel {
+        fn new(steps: Vec<ModelResponse>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn captured(&self) -> Vec<ModelRequest> {
+            self.requests.lock().expect("锁未被毒化").clone()
+        }
+    }
+
+    #[async_trait]
+    impl Model for CapturingModel {
+        async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.requests
+                .lock()
+                .expect("锁未被毒化")
+                .push(request.clone());
+            self.steps
+                .lock()
+                .expect("锁未被毒化")
+                .pop_front()
+                .ok_or_else(|| ModelError::Upstream("脚本已耗尽".to_owned()))
+        }
+    }
+
+    /// 每步都砍掉最旧一条消息的假压缩器（验证引擎的接线与事件）。
+    #[derive(Debug)]
+    struct DropOldestHook;
+
+    #[async_trait]
+    impl crate::compression::ContextCompression for DropOldestHook {
+        async fn compress(
+            &self,
+            messages: &mut Vec<Message>,
+        ) -> Option<crate::compression::CompressionReport> {
+            if messages.len() < 2 {
+                return None;
+            }
+            let before = u32::try_from(messages.len()).unwrap_or(u32::MAX);
+            messages.remove(0);
+            Some(crate::compression::CompressionReport {
+                strategy: crate::compression::CompactionStrategy::Summary,
+                tokens_before: before,
+                tokens_after: before.saturating_sub(1),
+                dropped_turns: 1,
+                summary: Some("旧历史摘要".to_owned()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compression_hook_runs_before_each_request_and_emits_item() {
+        let model = Arc::new(CapturingModel::new(vec![text_response("好了")]));
+        let engine = Engine::new(
+            model.clone(),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_compression(Arc::new(DropOldestHook));
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![Message::user("旧问题"), Message::user("新问题")],
+            &sink,
+        );
+
+        engine.run(&mut ctx).await.expect("压缩不能让回合失败");
+
+        let requests = model.captured();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages.len(), 1, "请求必须是压缩后的消息");
+        assert_eq!(requests[0].messages[0].content, "新问题");
+        let compacted = sink
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                AgentEvent::ContextCompacted {
+                    strategy,
+                    tokens_before,
+                    tokens_after,
+                    dropped_turns,
+                    summary,
+                } => Some((
+                    strategy,
+                    tokens_before,
+                    tokens_after,
+                    dropped_turns,
+                    summary,
+                )),
+                _ => None,
+            })
+            .expect("必须发出 ContextCompacted");
+        assert_eq!(compacted.0, crate::compression::CompactionStrategy::Summary);
+        assert_eq!(compacted.1, 2);
+        assert_eq!(compacted.2, 1);
+        assert_eq!(compacted.3, 1);
+        assert_eq!(compacted.4.as_deref(), Some("旧历史摘要"));
+    }
+
+    #[tokio::test]
+    async fn no_hook_means_no_compaction_event() {
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("好了")])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        engine.run(&mut ctx).await.expect("回合应成功");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ContextCompacted { .. })),
+            "没接线时不应有压缩事件"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_specs_are_byte_stable_across_steps() {
+        // 工具可以并发注册/注销；同一步内广告给模型的 specs 必须来自同一份快照，
+        // 且跨步顺序稳定（否则 system/tools 前缀每步都变，缓存永远不命中）。
+        let registry = Arc::new(registry_with(vec![
+            Arc::new(FixedTool::new("echo", true)),
+            Arc::new(FixedTool::new("write_file", true)),
+        ]));
+        let model = Arc::new(CapturingModel::new(vec![
+            tool_calls_response(&["echo", "write_file"]),
+            text_response("done"),
+        ]));
+        let engine = Engine::new(model.clone(), registry, MiddlewareChain::new(), 4);
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        engine.run(&mut ctx).await.expect("回合应成功");
+
+        let requests = model.captured();
+        assert_eq!(requests.len(), 2, "两步模型调用");
+        let first = serde_json::to_string(&requests[0].tools).expect("specs 可序列化");
+        let second = serde_json::to_string(&requests[1].tools).expect("specs 可序列化");
+        assert_eq!(first, second, "两次 capture 的 tool specs 必须逐字节相同");
+        assert_eq!(
+            requests[0]
+                .tools
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            ["echo", "write_file"],
+            "specs 必须按名字排序"
+        );
     }
 }
 

@@ -30,6 +30,12 @@ pub enum Notification {
         turn_id: TurnId,
         status: TurnStatus,
         error: Option<String>,
+        /// 本回合累计用量（含缓存读/写）。
+        ///
+        /// 旧帧没有这个字段（`serde(default)`）；客户端不能假设它一定存在。
+        /// 缓存字段是前缀缓存是否命中的唯一证据，前端/计费都从这里看。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<roostbot_core::Usage>,
     },
 }
 
@@ -108,14 +114,36 @@ mod tests {
     }
 
     #[test]
-    fn turn_completed_carries_status() {
+    fn turn_completed_carries_status_and_cache_usage() {
         let n = Notification::TurnCompleted {
             turn_id: TurnId::now(),
             status: TurnStatus::Cancelled,
             error: None,
+            usage: Some(roostbot_core::Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 64,
+                cache_write_tokens: 8,
+                estimated: false,
+            }),
         };
         assert_eq!(n.type_name(), "turn_completed");
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(json["status"], "cancelled");
+        assert_eq!(json["usage"]["cache_read_tokens"], 64);
+        assert_eq!(json["usage"]["cache_write_tokens"], 8);
+
+        // 旧帧没有 usage 字段，必须还能反序列化（`serde(default)`）。
+        let old: Notification = serde_json::from_value(serde_json::json!({
+            "type": "turn_completed",
+            "turn_id": TurnId::now(),
+            "status": "completed",
+            "error": null,
+        }))
+        .expect("旧帧应可读");
+        assert!(matches!(
+            old,
+            Notification::TurnCompleted { usage: None, .. }
+        ));
     }
 }

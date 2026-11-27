@@ -539,6 +539,7 @@ mod seq_tests {
                     run_id: RunId::now(),
                     turn_id: TurnId::now(),
                     status: TurnStatus::Completed,
+                    usage: None,
                 },
             )
             .await

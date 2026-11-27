@@ -1956,6 +1956,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roostbot-agent",
+ "roostbot-compaction",
  "roostbot-core",
  "roostbot-db",
  "roostbot-exec",
@@ -1979,6 +1980,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "zip",
 ]
@@ -2019,10 +2021,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "roostbot-agent",
+ "roostbot-core",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

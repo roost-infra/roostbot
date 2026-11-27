@@ -162,7 +162,11 @@ fn anonymous_item(item: &Item) -> Option<Value> {
             "stdout_tail": stdout_tail,
             "still_running": still_running,
         }),
-        ItemKind::ApprovalRequest { .. } => return None,
+        // 压缩的中间产物（摘要 / 账本）属于上下文管理，不是用户可见的对话内容；
+        // 匿名分享里不展示。与审批请求一样返回 `None` 而不是空对象。
+        ItemKind::Summary { .. }
+        | ItemKind::Compaction { .. }
+        | ItemKind::ApprovalRequest { .. } => return None,
     };
     let status = serde_json::to_value(item.status).unwrap_or(Value::Null);
     let mut value = value;

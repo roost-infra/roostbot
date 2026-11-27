@@ -119,8 +119,14 @@ impl ThreadStore for PgThreadStore {
                     .await
                     .map_err(|err| db_error(&err))
             }
-            ThreadEvent::TurnFinished { run_id, status, .. } => {
-                RunRepo::finalize(&self.pool, run_id, run_status(status), None)
+            ThreadEvent::TurnFinished {
+                run_id,
+                status,
+                usage,
+                ..
+            } => {
+                let usage = usage.map(|usage| roostbot_db::repo::runs::usage_json(&usage));
+                RunRepo::finalize(&self.pool, run_id, run_status(status), None, usage.as_ref())
                     .await
                     .map(|_| ())
                     .map_err(|err| db_error(&err))
