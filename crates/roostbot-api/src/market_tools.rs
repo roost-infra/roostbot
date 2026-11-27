@@ -1,0 +1,553 @@
+//! 行情工具的**装配点**（报价 / 日线 / 市场概览）。
+//!
+//! 三件事，都只做在这一层：
+//!
+//! 1. **能力门禁**：[`deps`] 看 `ROOSTBOT_MARKET_BASE_URL` 有没有配置。没配置就
+//!    回 [`MarketToolsDeps::unavailable`]，`roostbot_tools::with_market_tools`
+//!    原样返回 registry —— 模型看不到注定 503 的工具（与 `routes/features.rs`
+//!    的 `market` 能力位同一判定）。
+//! 2. **薄包装**：[`ProxyGateway`] 把 [`MarketRequest`] 翻成上游路径 + query +
+//!    TTL，再走 `market::proxy::forward`。缓存 / 429 退避 / stale 降级全部复用
+//!    代理层，这里**不建 reqwest 客户端**、不算任何指标。
+//! 3. **错误翻译**：代理层的 [`MarketError`] → [`MarketGatewayError`]（工具层再把
+//!    它翻成模型能读懂的 `market_*` 工具错误，见 `roostbot_tools::market`）。
+//!
+//! ## 上游路径
+//!
+//! 只使用 `routes/market_data.rs` 已经转发的路径（不发明）：
+//!
+//! | 工具 | 上游路径 |
+//! |---|---|
+//! | `get_quote` | `GET /api/v1/market-data/snapshots/{stocks\|indexes}?symbols=…` |
+//! | `get_daily_prices` | `GET /api/v1/market-data/daily/{stocks\|indexes}/{symbol}?from=…&to=…` |
+//! | `get_market_overview` | `GET /api/v1/market-data/snapshots/indexes?symbols=…` + `GET /api/v1/market-data/market-status` |
+//!
+//! 上游**没有**涨跌幅榜（movers）与条件筛选（screener）接口，所以那两个工具不做。
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::Bytes;
+use axum::http::Method;
+use roostbot_tools::{
+    MarketGateway, MarketGatewayError, MarketKind, MarketReply, MarketRequest, MarketToolsDeps,
+};
+use serde_json::Value;
+
+use crate::error::market::MarketError;
+use crate::market::{Forward, Shape, encode_segment, proxy, ttl};
+use crate::state::AppState;
+
+/// 报价批量快照的上游路径（与 `routes/market_data.rs` 一致）。
+const SNAPSHOTS_STOCKS: &str = "/api/v1/market-data/snapshots/stocks";
+const SNAPSHOTS_INDEXES: &str = "/api/v1/market-data/snapshots/indexes";
+/// 市场状态的上游路径。
+const MARKET_STATUS: &str = "/api/v1/market-data/market-status";
+/// 日线的上游路径前缀。
+const DAILY: &str = "/api/v1/market-data/daily";
+/// 读代理层回包的字节上限（日线最多约 500 根，4 MiB 绰绰有余）。
+const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// 行情工具的装配依赖。
+///
+/// `market` 能力 = `ROOSTBOT_MARKET_BASE_URL` 已配置。未配置时返回不可用依赖，
+/// [`roostbot_tools::with_market_tools`] 不会注册任何行情工具。
+#[must_use]
+pub fn deps(state: &AppState) -> MarketToolsDeps {
+    if state.settings.market_base_url.is_none() {
+        return MarketToolsDeps::unavailable();
+    }
+    MarketToolsDeps::enabled(Arc::new(ProxyGateway {
+        state: state.clone(),
+    }))
+}
+
+/// 把工具层的"要什么"接到代理层的一次 `forward`。
+#[derive(Debug)]
+struct ProxyGateway {
+    state: AppState,
+}
+
+/// 一次上游调用：路径 + query + TTL。
+#[derive(Debug)]
+struct UpstreamCall {
+    path: String,
+    query: Option<String>,
+    ttl: std::time::Duration,
+}
+
+#[async_trait]
+impl MarketGateway for ProxyGateway {
+    async fn fetch(&self, request: MarketRequest) -> Result<MarketReply, MarketGatewayError> {
+        let call = upstream_call(&request);
+        let response = proxy::forward(
+            &self.state,
+            Forward {
+                method: Method::GET,
+                path: &call.path,
+                query: call.query.as_deref(),
+                body: None,
+                ttl: Some(call.ttl),
+                authorization: None,
+                shape: Shape::Envelope,
+            },
+        )
+        .await
+        .map_err(map_error)?;
+
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_REPLY_BYTES)
+            .await
+            .map_err(|err| MarketGatewayError::Invalid {
+                message: format!("读取代理响应失败：{err}"),
+            })?;
+        if !status.is_success() {
+            // `forward` 只在成功 / 缓存 / 降级时给 200；这里只是防御。
+            return Err(MarketGatewayError::Unavailable {
+                message: format!("代理层返回 {status}"),
+            });
+        }
+        decode_envelope(&bytes)
+    }
+}
+
+/// 请求 → 上游路径 / query / TTL。路径与 query 都必须是 `routes/market_data.rs`
+/// 里真实存在的形状。
+fn upstream_call(request: &MarketRequest) -> UpstreamCall {
+    match request {
+        MarketRequest::Snapshots { kind, symbols } => UpstreamCall {
+            path: match kind {
+                MarketKind::Stocks => SNAPSHOTS_STOCKS.to_owned(),
+                MarketKind::Indexes => SNAPSHOTS_INDEXES.to_owned(),
+            },
+            query: Some(format!(
+                "symbols={}",
+                symbols
+                    .iter()
+                    .map(|symbol| encode_segment(symbol))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )),
+            // 与 `/snapshots/*` 相同的 TTL：5 秒（同一 tick 内的重复调用打一次上游）。
+            ttl: ttl::SNAPSHOT,
+        },
+        MarketRequest::Daily {
+            kind,
+            symbol,
+            from,
+            to,
+        } => {
+            let mut params = Vec::new();
+            if let Some(from) = from {
+                params.push(format!("from={from}"));
+            }
+            if let Some(to) = to {
+                params.push(format!("to={to}"));
+            }
+            UpstreamCall {
+                path: format!("{DAILY}/{}/{}", kind.path_segment(), encode_segment(symbol)),
+                query: (!params.is_empty()).then(|| params.join("&")),
+                ttl: ttl::DAILY,
+            }
+        }
+        MarketRequest::MarketStatus => UpstreamCall {
+            path: MARKET_STATUS.to_owned(),
+            query: None,
+            ttl: ttl::MARKET_STATUS,
+        },
+    }
+}
+
+/// 代理层的 `{data, as_of, stale, source}` 信封 → 工具层的 [`MarketReply`]。
+///
+/// 没有 `as_of` 的响应不算有效数据（`docs/contracts/market-data.md` §2）：
+/// 返回 `Invalid` 而不是把空时间交给模型。
+fn decode_envelope(bytes: &Bytes) -> Result<MarketReply, MarketGatewayError> {
+    let envelope: Value =
+        serde_json::from_slice(bytes).map_err(|err| MarketGatewayError::Invalid {
+            message: format!("代理响应不是 JSON：{err}"),
+        })?;
+    let as_of = envelope
+        .get("as_of")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if as_of.is_empty() {
+        return Err(MarketGatewayError::Invalid {
+            message: "代理响应缺少 as_of".to_owned(),
+        });
+    }
+    Ok(MarketReply {
+        data: envelope.get("data").cloned().unwrap_or(Value::Null),
+        as_of,
+        stale: envelope
+            .get("stale")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        source: envelope
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream")
+            .to_owned(),
+    })
+}
+
+/// 代理层错误 → 工具层错误（保留"能不能重试"的区别）。
+fn map_error(err: MarketError) -> MarketGatewayError {
+    match err {
+        MarketError::Unconfigured => MarketGatewayError::Unconfigured,
+        MarketError::UpstreamUnavailable { message } => MarketGatewayError::Unavailable { message },
+        MarketError::UpstreamInvalid { message } => MarketGatewayError::Invalid { message },
+        MarketError::RateLimited { retry_after_secs } => {
+            MarketGatewayError::RateLimited { retry_after_secs }
+        }
+        MarketError::UpstreamRejected { status } => MarketGatewayError::Rejected {
+            status: status.as_u16(),
+        },
+        // 跨模块错误（鉴权 / 存储）：当作上游暂不可用，别把内部错误原文交给模型。
+        MarketError::Api(err) => MarketGatewayError::Unavailable {
+            message: err.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::Router;
+    use axum::extract::{OriginalUri, State};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use roostbot_agent::tool::{ToolCtx, ToolError, ToolOutput, ToolRegistry};
+    use roostbot_core::{Env, RunId, Settings, ThreadId, TurnId};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::state::AppState;
+
+    fn test_settings(market_base_url: Option<&str>) -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir()
+                .join(format!("roostbot-market-tools-{}", Uuid::now_v7())),
+            market_base_url: market_base_url.map(str::to_owned),
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn test_state(market_base_url: Option<&str>) -> AppState {
+        AppState::builder(test_settings(market_base_url), None).build()
+    }
+
+    fn ctx() -> ToolCtx {
+        ToolCtx {
+            thread_id: ThreadId::now(),
+            run_id: RunId::now(),
+            call_id: "call-1".to_owned(),
+            turn_id: Some(TurnId::now()),
+        }
+    }
+
+    /// 假上游：按路径回固定 JSON，记录命中次数与请求的 `path?query`。
+    #[derive(Clone)]
+    struct Fake {
+        status: StatusCode,
+        bodies: Arc<BTreeMap<String, Value>>,
+        hits: Arc<AtomicUsize>,
+        targets: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct FakeUpstream {
+        base_url: String,
+        fake: Fake,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeUpstream {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn fake_handler(State(fake): State<Fake>, OriginalUri(uri): OriginalUri) -> Response {
+        fake.hits.fetch_add(1, Ordering::SeqCst);
+        let target = uri
+            .path_and_query()
+            .map_or_else(String::new, |target| target.as_str().to_owned());
+        fake.targets.lock().expect("假上游锁未被毒化").push(target);
+        let body = fake
+            .bodies
+            .get(uri.path())
+            .cloned()
+            .unwrap_or_else(|| json!({ "detail": "unknown path" }));
+        (fake.status, Json(body)).into_response()
+    }
+
+    async fn spawn_upstream(status: StatusCode, bodies: Vec<(&str, Value)>) -> FakeUpstream {
+        let fake = Fake {
+            status,
+            bodies: Arc::new(
+                bodies
+                    .into_iter()
+                    .map(|(path, body)| (path.to_owned(), body))
+                    .collect(),
+            ),
+            hits: Arc::new(AtomicUsize::new(0)),
+            targets: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .fallback(fake_handler)
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定假上游端口");
+        let addr = listener.local_addr().expect("读取假上游地址");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("假上游启动");
+        });
+        FakeUpstream {
+            base_url: format!("http://{addr}"),
+            fake,
+            task,
+        }
+    }
+
+    fn registry_for(state: &AppState) -> ToolRegistry {
+        roostbot_tools::with_market_tools(ToolRegistry::new(), deps(state))
+    }
+
+    fn content(output: &ToolOutput) -> Value {
+        serde_json::from_str(&output.content).expect("工具 content 必须是 JSON")
+    }
+
+    fn snapshot_body() -> Value {
+        json!({
+            "as_of": "2026-11-28T02:30:00.000Z",
+            "snapshots": [
+                {
+                    "symbol": "AAPL",
+                    "name": "Apple Inc.",
+                    "currency": "USD",
+                    "price": 245.10,
+                    "change": 1.20,
+                    "change_percent": 0.49,
+                    "previous_close": 243.90,
+                    "volume": 55_000_000,
+                    "as_of": 1_764_300_000_000_i64,
+                }
+            ],
+            "count": 1
+        })
+    }
+
+    fn daily_body() -> Value {
+        json!({
+            "as_of": "2026-11-28T02:30:00.000Z",
+            "symbol": "600519.SH",
+            "currency": "CNY",
+            "timezone": "Asia/Shanghai",
+            "price_treatment": "raw",
+            "count": 2,
+            "data": [
+                { "time": 1_759_276_800_000_i64, "open": 1600.0, "high": 1620.0, "low": 1590.0, "close": 1610.0, "volume": 1_200_000 },
+                { "time": 1_759_363_200_000_i64, "open": 1610.0, "high": 1690.0, "low": 1605.0, "close": 1680.5, "volume": 1_500_000 }
+            ]
+        })
+    }
+
+    /// 能力门禁：没有 `ROOSTBOT_MARKET_BASE_URL` → 一个行情工具都不注册。
+    #[test]
+    fn market_tools_are_absent_without_an_upstream() {
+        let state = test_state(None);
+        assert!(!deps(&state).is_available());
+        let registry = registry_for(&state);
+        assert!(registry.is_empty(), "{:?}", registry.specs());
+        for name in roostbot_tools::MARKET_TOOL_NAMES {
+            assert!(registry.get(name).is_none(), "{name} 不该出现");
+        }
+    }
+
+    /// 配置了上游（假上游）→ `get_quote` 成功，文本含价格与带时区的时间；
+    /// 同一 tick 的两次调用命中代理层缓存，只打一次上游。
+    #[tokio::test]
+    async fn get_quote_reads_through_the_proxy_and_reuses_the_cache() {
+        let upstream =
+            spawn_upstream(StatusCode::OK, vec![(SNAPSHOTS_STOCKS, snapshot_body())]).await;
+        let state = test_state(Some(&upstream.base_url));
+        let registry = registry_for(&state);
+        assert_eq!(registry.len(), 3, "三个行情工具都该注册");
+        let tool = registry
+            .get(roostbot_tools::GET_QUOTE_TOOL)
+            .expect("已注册");
+
+        for _ in 0..2 {
+            let output = tool
+                .call(&ctx(), json!({ "symbols": ["AAPL"] }))
+                .await
+                .expect("报价成功");
+            let content = content(&output);
+            let summary = content["summary"].as_str().expect("summary 是文本");
+            assert!(summary.contains("245.10 USD"), "{summary}");
+            assert!(
+                summary.contains("2026-11-28T02:30:00.000Z"),
+                "数据时间必须带时区: {summary}"
+            );
+            assert_eq!(content["artifact"]["type"], "market_quotes");
+        }
+
+        assert_eq!(
+            upstream.fake.hits.load(Ordering::SeqCst),
+            1,
+            "5 秒 TTL 内第二次调用必须走缓存"
+        );
+        assert_eq!(
+            upstream
+                .fake
+                .targets
+                .lock()
+                .expect("假上游锁未被毒化")
+                .as_slice(),
+            ["/api/v1/market-data/snapshots/stocks?symbols=AAPL"]
+        );
+    }
+
+    /// 上游 503 → 工具错误（`market_upstream_unavailable`），不是 HTTP 500。
+    #[tokio::test]
+    async fn quote_tool_translates_an_upstream_503() {
+        let upstream = spawn_upstream(
+            StatusCode::SERVICE_UNAVAILABLE,
+            vec![(SNAPSHOTS_STOCKS, json!({ "detail": "upstream down" }))],
+        )
+        .await;
+        let state = test_state(Some(&upstream.base_url));
+        let tool = registry_for(&state)
+            .get(roostbot_tools::GET_QUOTE_TOOL)
+            .expect("已注册");
+
+        let err = tool
+            .call(&ctx(), json!({ "symbols": ["AAPL"] }))
+            .await
+            .expect_err("上游 503 必须是工具错误");
+        assert!(
+            !matches!(err, ToolError::InvalidArgs(_)),
+            "不是参数错误: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("market_upstream_unavailable"), "{message}");
+        assert!(message.contains("稍后重试"), "{message}");
+        assert_eq!(upstream.fake.hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// 日线：命中 `/daily/stocks/{symbol}` 并原样带上 from/to。
+    #[tokio::test]
+    async fn daily_tool_uses_the_daily_route_and_range() {
+        let upstream = spawn_upstream(
+            StatusCode::OK,
+            vec![("/api/v1/market-data/daily/stocks/600519.SH", daily_body())],
+        )
+        .await;
+        let state = test_state(Some(&upstream.base_url));
+        let tool = registry_for(&state)
+            .get(roostbot_tools::GET_DAILY_PRICES_TOOL)
+            .expect("已注册");
+
+        let output = tool
+            .call(
+                &ctx(),
+                json!({
+                    "symbol": "600519.SH",
+                    "start_date": "2025-10-01",
+                    "end_date": "2025-10-31",
+                }),
+            )
+            .await
+            .expect("日线成功");
+        let content = content(&output);
+        let summary = content["summary"].as_str().expect("summary 是文本");
+        assert!(summary.contains("收 1680.50"), "{summary}");
+        assert!(summary.contains("2025-10-01"), "{summary}");
+        assert_eq!(
+            content["artifact"]["bars"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            upstream
+                .fake
+                .targets
+                .lock()
+                .expect("假上游锁未被毒化")
+                .as_slice(),
+            ["/api/v1/market-data/daily/stocks/600519.SH?from=2025-10-01&to=2025-10-31"]
+        );
+    }
+
+    /// 概览：读指数快照 + 市场状态两条既有路径，不发明新路径。
+    #[tokio::test]
+    async fn overview_tool_reads_index_snapshots_and_market_status() {
+        let upstream = spawn_upstream(
+            StatusCode::OK,
+            vec![
+                (
+                    SNAPSHOTS_INDEXES,
+                    json!({
+                        "as_of": "2026-11-28T02:30:00.000Z",
+                        "snapshots": [
+                            { "symbol": "GSPC", "name": "S&P 500", "price": 6845.20, "change": -12.40, "change_percent": -0.18 }
+                        ],
+                        "count": 1
+                    }),
+                ),
+                (
+                    MARKET_STATUS,
+                    json!({
+                        "as_of": "2026-11-28T02:30:00.000Z",
+                        "market": "open",
+                        "afterHours": false,
+                        "earlyHours": false,
+                        "serverTime": "2026-11-28T02:30:05.000Z",
+                    }),
+                ),
+            ],
+        )
+        .await;
+        let state = test_state(Some(&upstream.base_url));
+        let tool = registry_for(&state)
+            .get(roostbot_tools::GET_MARKET_OVERVIEW_TOOL)
+            .expect("已注册");
+
+        let output = tool.call(&ctx(), json!({})).await.expect("概览成功");
+        let content = content(&output);
+        let summary = content["summary"].as_str().expect("summary 是文本");
+        assert!(summary.contains("市场状态：open"), "{summary}");
+        assert!(summary.contains("GSPC"), "{summary}");
+        assert_eq!(content["artifact"]["type"], "market_overview");
+
+        let targets = upstream
+            .fake
+            .targets
+            .lock()
+            .expect("假上游锁未被毒化")
+            .clone();
+        assert_eq!(
+            targets,
+            [
+                "/api/v1/market-data/snapshots/indexes?symbols=GSPC,IXIC,DJI,RUT,VIX".to_owned(),
+                "/api/v1/market-data/market-status".to_owned(),
+            ],
+            "只走已实现的两条路径"
+        );
+    }
+}

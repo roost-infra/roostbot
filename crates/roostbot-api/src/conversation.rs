@@ -606,6 +606,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         };
         let subagents = Arc::new(roostbot_agent::SubAgentHub::new(spawner));
         let registry = roostbot_tools::with_subagent_tools(registry, subagents);
+        // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
+        let registry =
+            roostbot_tools::with_market_tools(registry, crate::market_tools::deps(&state));
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);
         // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，
