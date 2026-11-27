@@ -44,8 +44,23 @@ T2 沙箱 MCP 客户端 ─────┴─→ T3
 
 **读**：`ptc_agent/core/sandbox/tool_overlay.py`（两级 + flock + 版本戳）。
 
+### 目录形态（已裁定，与 dsalpha 一致）
+
+```text
+<ws>/.agents/tools/            ← 这个目录**本身就是** Python 包 `tools`
+  __init__.py
+  mcp_client.py                ← T2 的客户端（同目录，wrapper 里 `from mcp_client import call_tool`）
+  mcp_client_config.json       ← 本工作区启用的 server 集合
+  <server>.py                  ← 每个 server 一个 wrapper 模块
+  <server>/docs/…              ← 可选文档树
+```
+
+- `sys.path` 加的是 **`<ws>/.agents`**（不是 `.agents/tools`），因此 `import tools.<server>`；
+- 客户端通过 `tools.__path__[0]` 定位 config（dsalpha 同款），并保留"向上找 `.agents/tools/`"的兜底；
+- 机器级并集放 `<ws>/.agents/.internal/tools/`（agent 够不到，不进 sys.path）。
+
 **做**：
-- 每个工作区生成 `.agents/tools/{tools/,<server>/docs/,mcp_client_config.json}`；
+- 每个工作区生成上面这一层；
 - 机器级 `_internal/tools/` 并集（local 用目录、docker 用 `ExecServer::write`）；
 - 变更走**沙箱内 flock 的脚本**，版本戳在锁内；
 - 禁用 server → 无链接、无文档、无配置条目；
