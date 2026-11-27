@@ -18,6 +18,8 @@ import { homeWorkspaceQuery, resolveChatWorkspace } from '@/hooks/useHomeWorkspa
 import type { Workspace } from '@/types/api';
 import type { StockSearchHit } from '@/lib/marketUtils';
 import type { Freshness } from '@/types/market';
+import { FeatureOff } from '@/components/FeatureOff';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { attachmentsToContexts } from '../ChatAgent/utils/fileUpload';
 import { useThreadModel } from '../ChatAgent/hooks/useThreadModel';
 import { useThreadSubagents } from '../ChatAgent/hooks/useThreadSubagents';
@@ -824,7 +826,21 @@ function MarketViewInner() {
   );
 }
 
+/**
+ * The market center is a **capability-gated** surface: without a configured
+ * market upstream every endpoint answers 503 (`market_unconfigured`), and the
+ * page would draw a chart it cannot fill. Say "not configured" instead of
+ * attempting — the same rule the dashboard's market widgets follow.
+ */
 function MarketView() {
+  const marketEnabled = useFeatureEnabled('market');
+  if (!marketEnabled) {
+    return (
+      <div className="flex h-full w-full items-center justify-center p-6">
+        <FeatureOff />
+      </div>
+    );
+  }
   return (
     <MarketDataWSProvider>
       <MarketViewInner />

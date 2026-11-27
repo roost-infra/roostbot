@@ -112,8 +112,21 @@ export async function fetchStockData(
       return { data: [], error: 'Request cancelled' };
     }
     console.error('Error fetching stock data from backend:', error);
-    const apiError = error as { response?: { data?: { detail?: string } }; message?: string };
-    const errorMsg = apiError?.response?.data?.detail || apiError?.message || 'Failed to fetch stock data';
+    // Our API reports `detail` as an **object** (`{code, message}`), not a string.
+    // Taking it raw put an object into React children and white-screened the page;
+    // prefer the object's `message`, then a string detail, then the axios message.
+    const apiError = error as {
+      response?: { data?: { detail?: unknown } };
+      message?: string;
+    };
+    const detail = apiError?.response?.data?.detail;
+    const detailMessage =
+      typeof detail === 'string'
+        ? detail
+        : detail && typeof detail === 'object' && typeof (detail as { message?: unknown }).message === 'string'
+          ? (detail as { message: string }).message
+          : undefined;
+    const errorMsg = detailMessage || apiError?.message || 'Failed to fetch stock data';
     return { data: [], error: errorMsg };
   }
 }

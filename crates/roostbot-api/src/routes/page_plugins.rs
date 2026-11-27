@@ -89,7 +89,12 @@ pub async fn list_page_plugins(
         .list_page_plugins(&principal.user_id)
         .await?;
     let views: Vec<PagePluginView> = pages.iter().map(PagePluginView::of).collect();
-    Ok(Json(json!({ "page_plugins": views })))
+    // 前端读 `{plugins}`（`src/plugins/api.ts:PagePluginList`）；`page_plugins` 是
+    // 我们自己的旧键，保留给内部 client 与既有测试。
+    Ok(Json(json!({
+        "plugins": views,
+        "page_plugins": views,
+    })))
 }
 
 /// `PATCH /api/v1/page-plugins/{plugin_id}`：upsert，返回收敛后的那一行。
