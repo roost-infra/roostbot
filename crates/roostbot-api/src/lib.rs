@@ -38,6 +38,7 @@ pub mod skills_fs;
 pub mod skills_prompt;
 pub mod skills_sync;
 pub mod state;
+pub mod stream_metrics;
 pub mod subagent_spawner;
 pub mod thread_lifecycle;
 pub mod turn;

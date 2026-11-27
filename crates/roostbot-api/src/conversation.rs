@@ -41,6 +41,7 @@ use crate::error::ApiError;
 use crate::routes::workspaces::workspace_composite_fs;
 use crate::runs::RunHub;
 use crate::state::AppState;
+use crate::stream_metrics::{MetricsRecorder, TimedModel, timed_tools};
 
 /// 把内部事件映射成帧，写进 run 的广播通道；同时把 item 快照送进落库队列。
 ///
@@ -50,12 +51,22 @@ struct HubSink {
     hub: RunHub,
     run_id: RunId,
     persist: mpsc::UnboundedSender<Item>,
+    /// 本回合的流式指标，在**帧真正离开进程之前**打点（见 `stream_metrics` 模块文档）。
+    metrics: std::sync::Arc<MetricsRecorder>,
 }
 
 impl AgentSink for HubSink {
     fn emit(&self, record: AgentEventRecord) {
         let frames = self.mapper.lock().expect("映射器锁未被毒化").push(&record);
+        if !frames.is_empty() {
+            // 只记第一次：第一帧 = 客户端能观察到"回合已开始"的时刻。
+            self.metrics.record_frame();
+        }
         for frame in frames {
+            // 增量是"输出比模型慢"最直接的可观测点：到达偏移进了这里才可能被 SSE 写出。
+            if let Notification::ItemDelta { delta, .. } = &frame.notification {
+                self.metrics.record_delta(delta.chars().count());
+            }
             if let Some(item) = persistable_item(&frame.notification) {
                 // 队列无界且顺序发送；写任务失败只记日志，不影响回合。
                 let _ = self.persist.send(item);
@@ -334,6 +345,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         bot,
         vault_file,
     } = start;
+    // 流式指标：时钟从"起跑"（≈ POST 校验完成）开始。第一帧 / 首 delta / 模型 / 工具 /
+    // 落库的采样都汇到这一个 recorder——`Arc` 是因为 sink、writer、模型与工具装饰器
+    // 会同时持有它（见 `crate::stream_metrics` 的模块文档：哪些是精确计时、哪些是帧时间）。
+    let metrics = std::sync::Arc::new(MetricsRecorder::new());
+    // 模型在这里换一层装饰器：`complete` / `stream` 逐次记墙钟，不需要改 `roostbot-agent`。
+    // 压缩摘要复用同一个句柄，所以摘要的模型时间也计入本回合的 `model_ms`（它确实花了）。
+    let model: Arc<dyn Model> = std::sync::Arc::new(TimedModel::new(model, metrics.clone()));
     // AppState 是句柄（内部全是 Arc）：克隆一份给后台任务，避免整段 spawn 借用 &AppState。
     let state = state.clone();
     // **取消登记**：这是 HTTP 的 `POST …/interrupt` 与后台引擎之间的握手点。
@@ -397,6 +415,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 引擎事件：帧走广播，item 快照走单写队列（保序）。
         let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<Item>();
         let writer_store = store.clone();
+        let writer_metrics = metrics.clone();
         // **攒批写**：一个回合几十条 item，逐条 append 就是几十个事务（实测 0.67ms/条）。
         // 先阻塞等第一条，再尽量排空；一批一个事务（`ItemsUpserted`）。
         // 顺序不变：mpsc 是 FIFO，批内顺序 = emit 顺序，seq 因此仍是历史顺序。
@@ -414,7 +433,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                         Err(_) => break,
                     }
                 }
-                if let Err(err) = writer_store
+                // 落库计时只包住 append：排队 / 组批的时间不算"持久化慢"。
+                let started = std::time::Instant::now();
+                let appended = writer_store
                     .append(
                         thread_id,
                         ThreadEvent::ItemsUpserted {
@@ -422,8 +443,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                             items: batch,
                         },
                     )
-                    .await
-                {
+                    .await;
+                writer_metrics.add_persist_time(started.elapsed());
+                if let Err(err) = appended {
                     tracing::warn!(%run_id, error = %err, "item 批量落库失败");
                 }
             }
@@ -434,6 +456,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             hub: hub.clone(),
             run_id,
             persist: persist_tx,
+            metrics: metrics.clone(),
         };
 
         let mut middlewares = MiddlewareChain::new();
@@ -548,6 +571,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             }
             toolset.register(Arc::new(code));
         }
+        // 流式指标的工具计时：必须在**所有注册之后**（内置 / 窄化 / direct / PTC 二次装配），
+        // 否则后注册的工具不会进 `tool_ms`。只换一层装饰器，工具面签名与语义不变。
+        let toolset = timed_tools(toolset, &metrics);
         // 上下文压缩：预算从**这一轮选中的模型**的 context_window 推导，
         // 摘要复用同一个 `Arc<dyn Model>`（就是 model_factory 构造出来的那个），
         // 不另建 provider、不绕开密钥/base_url 的装配。
@@ -609,6 +635,12 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         {
             tracing::warn!(%run_id, error = %err, "回合终态未落库");
         }
+        // 流式指标：回合在这里"结束"，`total_ms` 的口径截到终态落库，之后变更流 / 日志
+        // 不再算进去。日志一条（字段见 `stream_metrics` 模块文档），同时暂存到 hub
+        // 供进程内读取（本批不暴露 HTTP）。
+        let stream_metrics = metrics.finish_at(metrics.elapsed());
+        stream_metrics.log(run_id);
+        hub.record_stream_metrics(run_id, stream_metrics);
 
         // 变更流："回合结束"（用户级 feed 的写入点之一）。
         // 归属从线程读：`spawn_run` 的调用方（回合 / 房间 / 私信）不一定带着 user_id，
