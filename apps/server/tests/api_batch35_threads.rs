@@ -799,17 +799,32 @@ async fn wakeup_sweep_fires_due_wakeup_into_a_turn() {
 
     let thread_uuid = id.parse::<ThreadId>().unwrap();
     wait_finished_turns(&harness.state, thread_uuid, 1).await;
-    assert_eq!(
-        harness
-            .state
-            .stores
-            .thread
-            .stats(thread_uuid)
-            .await
-            .unwrap()
-            .item_count,
-        2,
-        "user_message + agent_message"
+    // 会话 system（基础提示 + 技能清单）现在也会落一条：计数只数"对话"两条，
+    // 系统提示单独断言存在。这样 base prompt 内容变化不会反复改这条测试。
+    let items = harness
+        .state
+        .stores
+        .thread
+        .load(thread_uuid)
+        .await
+        .unwrap()
+        .items;
+    let conversational = items
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item.kind,
+                roostbot_protocol::item::ItemKind::SystemMessage { .. }
+            )
+        })
+        .count();
+    assert_eq!(conversational, 2, "user_message + agent_message");
+    assert!(
+        items.iter().any(|item| matches!(
+            item.kind,
+            roostbot_protocol::item::ItemKind::SystemMessage { .. }
+        )),
+        "会话 system 必须存在（模型靠它知道自己的能力与记忆）"
     );
 
     let wakeups = harness

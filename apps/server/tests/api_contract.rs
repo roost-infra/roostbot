@@ -560,8 +560,20 @@ async fn get_thread_returns_items_in_order() {
     assert_eq!(json["thread"]["id"], THREAD);
     assert_eq!(json["turns"].as_array().unwrap().len(), 2);
 
-    let items = json["items"].as_array().expect("items 必须是数组");
+    let all_items = json["items"].as_array().expect("items 必须是数组");
+    // 会话 system（基础提示 + 技能清单）在对话 items 之前落一条；只对"对话"做
+    // 精确断言，系统提示单独断言存在。
+    let items: Vec<&serde_json::Value> = all_items
+        .iter()
+        .filter(|item| item["type"].as_str() != Some("system_message"))
+        .collect();
     assert_eq!(items.len(), 4, "两轮各 user + agent_message");
+    assert!(
+        all_items
+            .iter()
+            .any(|item| item["type"].as_str() == Some("system_message")),
+        "会话 system 必须存在"
+    );
     let kinds: Vec<&str> = items
         .iter()
         .map(|item| item["type"].as_str().expect("item 必须有 type"))

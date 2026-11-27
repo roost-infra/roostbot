@@ -174,7 +174,10 @@ pub(crate) async fn sync_session_system(
     else {
         return;
     };
-    let rendered = crate::skills_prompt::render_skills_prompt(&entries);
+    // 会话 system = **基础提示 + 技能清单**（一条）。在这之前只有技能清单，
+    // 模型看不到 `.agents/user` 记忆挂载点，被问"你有记忆吗"只能答没有。
+    let skills = crate::skills_prompt::render_skills_prompt(&entries);
+    let rendered = std::sync::Arc::new(crate::system_prompt::render(skills.as_deref()));
     // 单条查询，不读整条线程：这里只要"上一次注入的清单正文"。
     let last_injected = match state.stores.thread.last_system_message(thread_id).await {
         Ok(text) => text,
@@ -187,7 +190,7 @@ pub(crate) async fn sync_session_system(
     let Some(text) = crate::skills_prompt::skills_append(
         previous_hash,
         last_injected.as_deref(),
-        rendered.as_deref(),
+        Some(rendered.as_str()),
     ) else {
         return;
     };
