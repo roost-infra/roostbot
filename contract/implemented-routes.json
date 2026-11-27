@@ -548,6 +548,26 @@
     "path": "/api/v1/mcp/builtin-servers/{name}/tools"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/mcp/oauth/start-pending"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/mcp/oauth/start-pending/upload"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/oauth/callback"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/mcp/servers/{name}/oauth/refresh-schemas"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/mcp/servers/{name}/oauth"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/automations"
   },

@@ -31,8 +31,8 @@ pub use snapshot::{
     SnapshotToolDraft, ToolSnapshot,
 };
 pub use user::{
-    MAX_USER_SERVERS, MemoryUserMcpStore, PgUserMcpStore, UserMcpBinding, UserMcpServer,
-    UserMcpServerDraft, UserMcpStore,
+    MAX_USER_SERVERS, MemoryUserMcpStore, PendingOAuthState, PgUserMcpStore, UserMcpBinding,
+    UserMcpServer, UserMcpServerDraft, UserMcpStore,
 };
 
 use std::collections::BTreeMap;

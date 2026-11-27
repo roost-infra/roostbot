@@ -224,16 +224,34 @@ GET    /v1/mcp/builtin-servers/{name}/tools           工具清单
 所以**一律 503 `sandbox_not_ready`**，不返回空数组冒充"查过了"。未知名字 → 404
 `builtin_not_found`。
 
-### 3.4 OAuth（契约共 6 条，只做 `start`，其余 5 条不做）
+### 3.4 OAuth（契约 6 条，已全部实现）
 
 ```text
-POST   /v1/mcp/servers/{name}/oauth/start   返回 {authorize_url, state, expires_in, redirect_uri}
+POST   /v1/mcp/servers/{name}/oauth/start        返回 {authorize_url, state, expires_in, redirect_uri}
+POST   /v1/mcp/oauth/start-pending               返回 {authorize_url, state, redirect_uri, expires_in, server, kind}
+POST   /v1/mcp/oauth/start-pending/upload        上传自定义客户端配置（secret 加密）后发起授权
+GET    /v1/mcp/oauth/callback                    授权服务器回跳：单次 state 认领 + token 交换
+DELETE /v1/mcp/servers/{name}/oauth              解绑：删 token 引用 + 清快照/绑定策略
+POST   /v1/mcp/servers/{name}/oauth/refresh-schemas 重新 tools/list + 重写快照 + 刷新 overlay
 ```
 
-没有部署配置（`ROOSTBOT_MCP_OAUTH_AUTHORIZE_URL` / `_CLIENT_ID` / `_REDIRECT_URI`
-缺一）→ **503 `mcp_oauth_unconfigured`**。配置了 → 拼一个带
-`response_type=code` / `client_id` / `redirect_uri` / `state` 的授权 URL。
-回调、token 交换、刷新都**不做**（见 §3.6）：它们需要三方 OAuth 应用与回调域名。
+**state 与 PKCE**：`start-pending*` 生成 32 字节 URL-safe `state` 与 PKCE verifier，
+`state` 连同过期时间（600s）落 `mcp_oauth_pending`；callback 用一条原子 UPDATE
+单次认领（过期 / 未知 / 重放 → 400 `oauth_state_invalid`）。
+
+**token 存哪**：授权码换来的 access/refresh token 与用户上传的 client_secret 都由
+`SecretBox`（AES-256-GCM，`v1:<nonce>:<ct>`）封装后存进
+`mcp_servers.provider_config.oauth`。响应视图没有这个字段，日志不打印请求/响应体，
+错误体不转述上游错误（AS 可能回显 token）。
+
+**错误码**（前端据此区分"去登录"和"配置错"）：`oauth_not_configured`（400/404：
+没有客户端配置或没有连接）、`oauth_state_invalid`（400：state 不可用）、
+`oauth_exchange_failed`（400/409：token 端点拒绝/不可达）、`mcp_server_not_found`
+（404：不存在或不属于当前用户）。
+
+**refresh-schemas** 用已连接的 access token 走 JSON-RPC `initialize` → `tools/list`，
+整批替换 `mcp_tool_snapshots`，再对用户的工作区逐个触发 `mcp_overlay::refresh_best_effort`；
+返回 `{server_name, status, error, tool_count, discovered_at}`。
 
 ### 3.5 可见性：工作区列表是并集
 
@@ -249,9 +267,8 @@ POST   /v1/mcp/servers/{name}/oauth/start   返回 {authorize_url, state, expire
 | `GET /mcp/brokerages` | **诚实空列表** `{brokerages: []}`：v1 不做券商连接，但接口存在，前端据此隐藏券商区块（不是 404） |
 | `PATCH /mcp/brokerages/{name}/enabled`、`GET /mcp/brokerages/{name}/icon` | **不做**：没有券商连接，空目录之外没有可开关/取图标的对象；不注册，响应里不存在 |
 | `GET /mcp/vault/secrets/{name}/reveal` | **永不做**：密钥永不回显 |
-| `POST /mcp/oauth/start-pending`、`POST /mcp/oauth/start-pending/upload`、`GET /mcp/oauth/callback`、`DELETE /mcp/servers/{name}/oauth`、`POST /mcp/servers/{name}/oauth/refresh-schemas` | **本批不做**：需要三方 OAuth 应用与回调域名；`oauth/start` 只做"返回 URL 或 503" |
 
-契约清单（`contract/v1-scope.md`）里这三类已从"保留"改成"暂缓（不做）"。
+契约清单（`contract/v1-scope.md`）里 OAuth 的 5 条已从"暂缓"恢复为"保留"。
 
 ---
 
@@ -340,7 +357,7 @@ MCP 工具是**外部能力**，比平台工具更不可控。规则：
 | 段 | 内容 | 依赖 |
 |---|---|---|
 | **5a（已完成）** | 工作区级：配置 CRUD、启停、import、vault 密钥、工具清单缓存读 | 无 |
-| **5b（本批次）** | 用户级 CRUD / import / binding / new-workspaces、内置目录、OAuth 最小面 | 无 |
+| **5b（已完成）** | 用户级 CRUD / import / binding / new-workspaces、内置目录、OAuth 6 条（含回调 / token / 刷新） | 无 |
 | **5c（等容器）** | `discover` 真连、MCP 工具注入 ToolSurface、runner 的 `/mcp/call`、内置 tools | ADR 0011 阶段 1 |
 
 沙箱未就绪时 `discover` / `probe` / 内置 `tools` 一律 503，**不要伪造工具清单**。
@@ -351,8 +368,8 @@ MCP 工具是**外部能力**，比平台工具更不可控。规则：
 
 1. ~~`builtin-servers`（内置 MCP 目录）：要不要做、谁维护~~ → 做：部署静态清单 +
    每用户开关（本批次）。
-2. MCP OAuth 的完整流程（回调 / token / 刷新）：独立工程，且需要一次性回调页面；
-   本批次只有 `oauth/start` 的 200/503。
+2. ~~MCP OAuth 的完整流程（回调 / token / 刷新）~~ → 已补齐：`mcp_oauth_pending`
+   （0039）+ `provider_config.oauth` 密文 + `routes/mcp_oauth.rs`。
 3. 单个作用区的 MCP server 数量上限（工作区级与用户级都是 20）。
 4. MCP 工具调用的体积上限（结果太大要截断，走工具的通用截断策略即可）。
 5. ~~用户级 vault：现在没有~~ → 0030 起是用户级（`user_vault_secrets`），

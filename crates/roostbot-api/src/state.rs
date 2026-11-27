@@ -33,6 +33,7 @@ use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
     ProviderModelFactory,
 };
+use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
 use crate::secrets::{SecretBox, V2SecretBox, VAULT_KEY_ENV};
@@ -198,6 +199,10 @@ pub struct AppState {
     /// MCP OAuth 的最小部署配置；`None` = 这个部署没有 OAuth，
     /// `oauth/start` 回 503 `mcp_oauth_unconfigured`。批次 5b。
     pub mcp_oauth: Option<Arc<McpOAuthConfig>>,
+    /// MCP 工具发现（`refresh-schemas` 用）。
+    ///
+    /// trait 而非常量：契约测试注入假实现（计数），生产默认 [`HttpMcpDiscovery`]。
+    pub mcp_discovery: Arc<dyn McpToolDiscovery>,
     /// 模型工厂。生产实现走 provider 适配器；测试注入假工厂，避免打网络。
     pub model_factory: Arc<dyn ModelFactory>,
     /// 读工作区文件。批次 1 合并后可换成读 `workspaces.root_path`（见 `artifacts/source.rs`）。
@@ -272,6 +277,7 @@ pub struct AppStateBuilder {
     mcp_oauth: Option<Arc<McpOAuthConfig>>,
     /// 显式关闭 OAuth：测试要确定地命中 503，而不是碰运气看进程环境变量。
     mcp_oauth_disabled: bool,
+    mcp_discovery: Option<Arc<dyn McpToolDiscovery>>,
     model_factory: Option<Arc<dyn ModelFactory>>,
     artifact_source: Option<Arc<dyn ArtifactSource>>,
     artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
@@ -419,6 +425,13 @@ impl AppStateBuilder {
     pub fn without_mcp_oauth(mut self) -> Self {
         self.mcp_oauth = None;
         self.mcp_oauth_disabled = true;
+        self
+    }
+
+    /// 显式注入工具发现（测试用计数假实现，避免打网络）。
+    #[must_use]
+    pub fn with_mcp_discovery(mut self, discovery: Arc<dyn McpToolDiscovery>) -> Self {
+        self.mcp_discovery = Some(discovery);
         self
     }
 
@@ -671,6 +684,9 @@ impl AppStateBuilder {
                     .flatten()
                     .map(Arc::new)
             }),
+            mcp_discovery: self
+                .mcp_discovery
+                .unwrap_or_else(|| Arc::new(HttpMcpDiscovery::new())),
             model_factory: self
                 .model_factory
                 .unwrap_or_else(|| Arc::new(ProviderModelFactory)),
@@ -781,6 +797,7 @@ impl AppState {
             builtin_mcp: None,
             mcp_oauth: None,
             mcp_oauth_disabled: false,
+            mcp_discovery: None,
             model_factory: None,
             artifact_source: None,
             artifact_blobs: None,

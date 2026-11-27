@@ -32,6 +32,10 @@ pub const MCP_OAUTH_CLIENT_ID_ENV: &str = "ROOSTBOT_MCP_OAUTH_CLIENT_ID";
 pub const MCP_OAUTH_REDIRECT_URI_ENV: &str = "ROOSTBOT_MCP_OAUTH_REDIRECT_URI";
 /// 可选的 `scope`。
 pub const MCP_OAUTH_SCOPE_ENV: &str = "ROOSTBOT_MCP_OAUTH_SCOPE";
+/// 可选的 token 端点（授权码换 token 用）。上传的自定义客户端配置优先。
+pub const MCP_OAUTH_TOKEN_URL_ENV: &str = "ROOSTBOT_MCP_OAUTH_TOKEN_URL";
+/// 可选的部署级 `client_secret`（机密客户端；只在内存里用，不进响应/日志）。
+pub const MCP_OAUTH_CLIENT_SECRET_ENV: &str = "ROOSTBOT_MCP_OAUTH_CLIENT_SECRET";
 
 /// 待授权 `state` 的有效期（秒）。回包原样告诉前端，避免它猜。
 pub const MCP_OAUTH_STATE_TTL_SECONDS: u64 = 600;
@@ -237,15 +241,40 @@ pub fn valid_server_name(name: &str) -> bool {
 
 /// MCP OAuth 的最小部署配置。
 ///
-/// 只够拼出一个"去授权"的 URL；回调、token 交换、刷新都不在本批次（见契约
-/// `docs/contracts/mcp.md` §9）。如实地说：这不是可用的 OAuth，只是把
-/// "部署有没有配 OAuth"这件事变成 200/503 两种确定结果。
-#[derive(Debug, Clone)]
+/// 部署级的客户端配置：授权端点 / client_id / 回调地址，外加**可选**的 token
+/// 端点与 client_secret（用来完成授权码交换）。用户上传的自定义客户端配置
+/// （`mcp_servers.provider_config.oauth`）优先于这里。
+#[derive(Clone)]
 pub struct McpOAuthConfig {
     pub authorize_url: String,
     pub client_id: String,
     pub redirect_uri: String,
     pub scope: Option<String>,
+    /// 授权码换 token 的端点。没有它就只能拼授权 URL，回调无法完成
+    /// （上传的自定义客户端配置自带 token 端点，不依赖这里）。
+    pub token_url: Option<String>,
+    /// 机密客户端的 `client_secret`。**只在内存里**用于 token 请求；
+    /// `Debug` 手写，绝不打印。
+    pub client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for McpOAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpOAuthConfig")
+            .field("authorize_url", &self.authorize_url)
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scope", &self.scope)
+            .field("token_url", &self.token_url)
+            .field(
+                "client_secret",
+                &self
+                    .client_secret
+                    .as_ref()
+                    .map_or("<absent>", |_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl McpOAuthConfig {
@@ -261,7 +290,23 @@ impl McpOAuthConfig {
             client_id: client_id.into(),
             redirect_uri: redirect_uri.into(),
             scope: scope.filter(|value| !value.trim().is_empty()),
+            token_url: None,
+            client_secret: None,
         }
+    }
+
+    /// 补上 token 端点（部署级授权码换 token）。
+    #[must_use]
+    pub fn with_token_url(mut self, token_url: impl Into<String>) -> Self {
+        self.token_url = Some(token_url.into());
+        self
+    }
+
+    /// 补上部署级 `client_secret`（机密客户端）。
+    #[must_use]
+    pub fn with_client_secret(mut self, client_secret: impl Into<String>) -> Self {
+        self.client_secret = Some(client_secret.into());
+        self
     }
 
     /// 三项必需配置齐全才返回 `Some`。
@@ -273,15 +318,22 @@ impl McpOAuthConfig {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
-        Some(Self::new(
+        let mut config = Self::new(
             required(MCP_OAUTH_AUTHORIZE_URL_ENV)?,
             required(MCP_OAUTH_CLIENT_ID_ENV)?,
             required(MCP_OAUTH_REDIRECT_URI_ENV)?,
             required(MCP_OAUTH_SCOPE_ENV),
-        ))
+        );
+        if let Some(token_url) = required(MCP_OAUTH_TOKEN_URL_ENV) {
+            config = config.with_token_url(token_url);
+        }
+        if let Some(client_secret) = required(MCP_OAUTH_CLIENT_SECRET_ENV) {
+            config = config.with_client_secret(client_secret);
+        }
+        Some(config)
     }
 
-    /// 拼授权 URL。`state` 是不透明串（本批次不回验，因为没有回调端点）。
+    /// 拼部署级授权 URL（不含 PKCE；回调路径用 `mcp_oauth::build_authorize_url`）。
     #[must_use]
     pub fn authorize_url(&self, state: &str) -> String {
         let mut url = self.authorize_url.clone();
@@ -302,7 +354,7 @@ impl McpOAuthConfig {
 }
 
 /// RFC 3986 unreserved 之外一律百分号编码（query 参数用）。
-fn percent_encode(raw: &str) -> String {
+pub(crate) fn percent_encode(raw: &str) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(raw.len());

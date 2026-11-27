@@ -5,7 +5,9 @@
 //! - `discover` / `probe` / 内置 `tools` 一律 **503 `sandbox_not_ready`**——沙箱没就绪时
 //!   **不伪造**工具清单；
 //! - `GET .../tools` 只回缓存（可能是空数组）+ `synced_at`；
-//! - `oauth/start` 在部署没配 OAuth 时 **503 `mcp_oauth_unconfigured`**。
+//! - `oauth/start` 在部署没配 OAuth 时 **503 `mcp_oauth_unconfigured`**；
+//! - OAuth 的**完整** 5 条（start-pending / upload / callback / refresh-schemas /
+//!   disconnect）在 `routes/mcp_oauth.rs`。
 //!
 //! 两种作用域共用 `mcp_servers` 表（`scope='workspace'|'user'`，迁移 `0027_user_mcp.sql`）：
 //! 工作区级路由只碰 `workspace_id = $1` 的行，用户级只碰 `scope='user' and user_id = $1`，
@@ -124,10 +126,9 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/mcp/servers/{name}/tools", || {
         get(user_server_tools)
     }),
-    // MCP OAuth 只做最小一条：返回待授权 URL，或者 503。
-    // **不做**（需要三方 OAuth 应用与回调域名）：`/mcp/oauth/start-pending`、
-    // `/mcp/oauth/start-pending/upload`、`/mcp/oauth/callback`、
-    // `DELETE /mcp/servers/{name}/oauth`、`/mcp/servers/{name}/oauth/refresh-schemas`。
+    // MCP OAuth 的 `start`（"返回待授权 URL，或者 503"）。另外 5 条在
+    // `routes/mcp_oauth.rs`（start-pending / upload / callback / refresh-schemas /
+    // disconnect），本模块只注册 `start` 以免路径表分裂。
     route(
         Method::POST,
         "/api/v1/mcp/servers/{name}/oauth/start",

@@ -25,9 +25,9 @@ MCP server 进程跑在用户沙箱里；配置分**工作区级**与**用户级
 | ✅ | `GET` | `/api/v1/mcp/builtin-servers` | web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:24 |
 | ✅ | `PATCH` | `/api/v1/mcp/builtin-servers/{name}/enabled` | web/src/pages/ChatAgent/utils/api/mcpBuiltins.ts:32 |
 | ✅ | `GET` | `/api/v1/mcp/builtin-servers/{name}/tools` | web/src/pages/ChatAgent/utils/api/mcp.ts:688 |
-| ⊘ | `GET` | `/api/v1/mcp/oauth/callback` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:17 |
-| ⊘ | `POST` | `/api/v1/mcp/oauth/start-pending` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:392 |
-| ⊘ | `POST` | `/api/v1/mcp/oauth/start-pending/upload` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:387 |
+| ✅ | `GET` | `/api/v1/mcp/oauth/callback` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:17 |
+| ✅ | `POST` | `/api/v1/mcp/oauth/start-pending` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:392 |
+| ✅ | `POST` | `/api/v1/mcp/oauth/start-pending/upload` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:387 |
 | ✅ | `GET` | `/api/v1/mcp/servers` | web/src/pages/ChatAgent/utils/api/mcp.ts:641 |
 | ✅ | `POST` | `/api/v1/mcp/servers` | web/src/pages/ChatAgent/utils/api/mcp.ts:699 |
 | ✅ | `DELETE` | `/api/v1/mcp/servers/{name}` | web/src/pages/ChatAgent/utils/api/mcp.ts:712 |
@@ -35,8 +35,8 @@ MCP server 进程跑在用户沙箱里；配置分**工作区级**与**用户级
 | ✅ | `PATCH` | `/api/v1/mcp/servers/{name}/binding` | web/src/pages/ChatAgent/utils/api/mcp.ts:737 |
 | ✅ | `PATCH` | `/api/v1/mcp/servers/{name}/enabled` | web/src/pages/ChatAgent/utils/api/mcp.ts:719 |
 | ✅ | `PATCH` | `/api/v1/mcp/servers/{name}/new-workspaces` | web/src/pages/ChatAgent/utils/api/mcp.ts:726 |
-| ⊘ | `DELETE` | `/api/v1/mcp/servers/{name}/oauth` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:401 |
-| ⊘ | `POST` | `/api/v1/mcp/servers/{name}/oauth/refresh-schemas` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:418 |
+| ✅ | `DELETE` | `/api/v1/mcp/servers/{name}/oauth` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:401 |
+| ✅ | `POST` | `/api/v1/mcp/servers/{name}/oauth/refresh-schemas` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:418 |
 | ✅ | `POST` | `/api/v1/mcp/servers/{name}/oauth/start` | web/src/pages/ChatAgent/utils/api/mcpOauth.ts:250 |
 | ✅ | `GET` | `/api/v1/mcp/servers/{name}/tools` | web/src/pages/ChatAgent/utils/api/mcp.ts:664 |
 | ✅ | `POST` | `/api/v1/mcp/servers/import` | web/src/pages/ChatAgent/utils/api/mcp.ts:749 |
@@ -87,7 +87,7 @@ MCP server 进程跑在用户沙箱里；配置分**工作区级**与**用户级
 
 - brokerages 3 条（券商连接不在本项目范围；路由不存在 → 404）
 - vault/secrets/{name}/reveal（密钥永不回显）
-- oauth 5 条：start-pending / upload / callback / disconnect / refresh-schemas（需要三方 OAuth 应用与回调域名）
+- ~~oauth 5 条~~（已补齐：`routes/mcp_oauth.rs`，state + PKCE + 加密 token + overlay 刷新）
 
 ## 8. 通用门禁（每批都必须过）
 

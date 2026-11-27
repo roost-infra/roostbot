@@ -10,9 +10,11 @@ use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 
+use serde_json::Value;
+
 use super::{
-    MAX_USER_SERVERS, UserMcpBinding, UserMcpServer, UserMcpServerDraft, UserMcpStore,
-    user_config_changed,
+    MAX_USER_SERVERS, PendingOAuthState, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
+    UserMcpStore, user_config_changed,
 };
 use crate::mcp::{McpStoreError, McpTool, now_rfc3339};
 
@@ -25,6 +27,8 @@ pub struct MemoryUserMcpStore {
 struct Inner {
     servers: HashMap<(String, String), UserMcpServer>,
     builtins: HashMap<(String, String), bool>,
+    /// `state -> (pending, consumed_at)`；未消费且未过期才能被认领。
+    pending_oauth: HashMap<String, (PendingOAuthState, Option<String>)>,
 }
 
 impl MemoryUserMcpStore {
@@ -100,6 +104,7 @@ impl UserMcpStore for MemoryUserMcpStore {
                 new_workspaces: draft.new_workspaces,
                 tools: Vec::new(),
                 tools_synced_at: None,
+                provider_config: Value::Object(serde_json::Map::new()),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             };
@@ -178,6 +183,9 @@ impl UserMcpStore for MemoryUserMcpStore {
             } else {
                 server.tools_synced_at
             },
+            // 换 transport/url 不清 OAuth：连接仍指向同一账号；transport 变了由
+            // refresh-schemas 重新发现。token 的密文不动。
+            provider_config: server.provider_config,
             created_at: server.created_at,
             updated_at: now_rfc3339(),
         };
@@ -278,6 +286,55 @@ impl UserMcpStore for MemoryUserMcpStore {
         inner
             .builtins
             .insert((user_id.to_owned(), name.to_owned()), enabled);
+        Ok(())
+    }
+
+    async fn set_provider_config(
+        &self,
+        user_id: &str,
+        name: &str,
+        provider_config: Value,
+    ) -> Result<UserMcpServer, McpStoreError> {
+        let mut inner = self.lock();
+        let server = Self::server_mut(&mut inner, user_id, name)?;
+        server.provider_config = provider_config;
+        server.updated_at = now_rfc3339();
+        Ok(server.clone())
+    }
+
+    async fn create_pending_oauth(&self, pending: PendingOAuthState) -> Result<(), McpStoreError> {
+        let mut inner = self.lock();
+        if inner.pending_oauth.contains_key(&pending.state) {
+            return Err(McpStoreError::Unavailable(
+                "OAuth state 冲突（几乎不可能：32 字节随机）".to_owned(),
+            ));
+        }
+        inner
+            .pending_oauth
+            .insert(pending.state.clone(), (pending, None));
+        Ok(())
+    }
+
+    async fn claim_pending_oauth(
+        &self,
+        state: &str,
+    ) -> Result<Option<PendingOAuthState>, McpStoreError> {
+        let mut inner = self.lock();
+        let now = now_rfc3339();
+        let Some((pending, consumed)) = inner.pending_oauth.get_mut(state) else {
+            return Ok(None);
+        };
+        // 单次认领：过期 / 已消费都不再返回（与 PG 的 `consumed_at is null and
+        // expires_at > now()` 同一判定，只是这里用同一格式的 RFC 3339 串比较）。
+        if consumed.is_some() || pending.expires_at <= now {
+            return Ok(None);
+        }
+        *consumed = Some(now);
+        Ok(Some(pending.clone()))
+    }
+
+    async fn delete_pending_oauth(&self, state: &str) -> Result<(), McpStoreError> {
+        self.lock().pending_oauth.remove(state);
         Ok(())
     }
 }

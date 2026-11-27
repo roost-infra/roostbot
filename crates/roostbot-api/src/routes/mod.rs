@@ -27,6 +27,7 @@ pub mod market;
 pub mod market_data;
 pub mod marketplace;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod mcp_vault;
 pub mod memo;
 pub mod memory;
@@ -118,6 +119,9 @@ pub fn modules() -> Vec<Module> {
         approvals::module(),
         artifacts::module(),
         mcp::module(),
+        // MCP 第三方 OAuth 的 5 条（start-pending / upload / callback /
+        // refresh-schemas / disconnect）。
+        mcp_oauth::module(),
         automations::module(),
         mcp_vault::module(),
         market_data::module(),
