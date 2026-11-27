@@ -10,8 +10,8 @@ use anyhow::Context;
 use roostbot_api::{AppState, V2SecretBox};
 use roostbot_core::{Integrations, Settings};
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
+use roostbot_telemetry::{TelemetryConfig, TelemetryGuard};
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -35,7 +35,11 @@ async fn main() -> anyhow::Result<()> {
     // 外部集成配置（计费转发地址 / 市场静态清单）单独校验：写错了启动就失败，
     // 而不是等到第一次查计费才 503。
     let integrations = Integrations::from_env().context("读取集成配置失败")?;
-    init_tracing(&settings.log_filter);
+    // telemetry 必须在任何指标打点与 subscribers 之前初始化：
+    // 未配置（两个出口都没设）时是 no-op，不会绑端口、也不会 panic。
+    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-api"))
+        .context("初始化 telemetry 失败")?;
+    init_tracing(&settings.log_filter, &telemetry);
 
     tracing::info!(
         env = settings.env.as_str(),
@@ -71,11 +75,15 @@ async fn main() -> anyhow::Result<()> {
     .context("构造帧总线失败")?;
     tracing::info!("帧总线就绪");
     let state = AppState::builder(settings.clone(), db.clone())
+        .with_telemetry(telemetry.telemetry())
         .with_frames(frames)
         .with_secret_box(Arc::new(secrets))
         .with_config_integrations(Arc::new(integrations))
         .with_sandbox_provider(Arc::new(sandbox))
         .build();
+    // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
+    // 未配置 telemetry 或没有数据库时立即返回。
+    roostbot_api::telemetry_sampler::spawn(&state);
     let app = roostbot_api::router(state);
 
     let addr: SocketAddr = settings
@@ -93,18 +101,19 @@ async fn main() -> anyhow::Result<()> {
     if let Some(pool) = db {
         pool.close().await;
     }
+    // flush 最后一批 span；失败只记日志（退出码不该被可观测性拖成非零）。
+    if let Err(err) = telemetry.shutdown() {
+        tracing::warn!(error = %err, "telemetry 关停失败");
+    }
     tracing::info!("已退出");
     Ok(())
 }
 
-fn init_tracing(filter: &str) {
-    let env_filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .with_level(true)
-        .json()
-        .init();
+/// JSON 日志（stdout，Promtail 采集）+ 可选的 OTel 层。
+///
+/// 实现在 `roostbot-telemetry`：未配置 trace 时与原来的 `fmt().json()` 等价。
+fn init_tracing(filter: &str, telemetry: &TelemetryGuard) {
+    roostbot_telemetry::init_tracing(filter, telemetry);
 }
 
 /// Ctrl-C 或 SIGTERM 时开始优雅关停：停止接受新连接，等在途请求结束。

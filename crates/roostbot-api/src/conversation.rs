@@ -294,6 +294,38 @@ pub(crate) struct RunStart {
     pub bot: Option<Bot>,
     /// 本回合发布过的 vault 文件；run 结束时删除（`None` = 没有发布）。
     pub vault_file: Option<std::path::PathBuf>,
+    /// 本回合来源（`runs_started_total{source}`）：thread / room / dm / automation。
+    pub source: roostbot_telemetry::RunSource,
+    /// 模型身份：provider 与目录 key（**不是**用户输入，基数有限）。
+    ///
+    /// 只用于 `model_*` 指标 label；模型句柄本身仍是 `model`。
+    pub provider: String,
+    pub model_key: String,
+}
+
+/// 起跑用的模型句柄 + 身份：房间与线程两条路径共用。
+pub(crate) struct TurnModel {
+    pub model: Arc<dyn Model>,
+    pub context_window: u32,
+    pub provider: String,
+    pub key: String,
+}
+
+/// 毫秒 → 秒（指标口径）。毫秒值远小于 f64 精度上限，转换无损可忽略。
+#[allow(clippy::cast_precision_loss)]
+fn ms_to_seconds(ms: u64) -> f64 {
+    ms as f64 / 1_000.0
+}
+
+/// `turn_status` 的指标 label（与协议里的 `snake_case` 一致）。
+fn turn_status_label(status: TurnStatus) -> &'static str {
+    match status {
+        TurnStatus::Running => "running",
+        TurnStatus::Completed => "completed",
+        TurnStatus::Failed => "failed",
+        TurnStatus::Cancelled => "cancelled",
+        TurnStatus::Interrupted => "interrupted",
+    }
 }
 
 /// 回合结束日志。
@@ -344,14 +376,26 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         context_window,
         bot,
         vault_file,
+        source,
+        provider,
+        model_key,
     } = start;
+    let telemetry = state.telemetry.clone();
+    telemetry.run_started(source);
+    telemetry.run_running_inc();
     // 流式指标：时钟从"起跑"（≈ POST 校验完成）开始。第一帧 / 首 delta / 模型 / 工具 /
     // 落库的采样都汇到这一个 recorder——`Arc` 是因为 sink、writer、模型与工具装饰器
     // 会同时持有它（见 `crate::stream_metrics` 的模块文档：哪些是精确计时、哪些是帧时间）。
     let metrics = std::sync::Arc::new(MetricsRecorder::new());
     // 模型在这里换一层装饰器：`complete` / `stream` 逐次记墙钟，不需要改 `roostbot-agent`。
     // 压缩摘要复用同一个句柄，所以摘要的模型时间也计入本回合的 `model_ms`（它确实花了）。
-    let model: Arc<dyn Model> = std::sync::Arc::new(TimedModel::new(model, metrics.clone()));
+    let model: Arc<dyn Model> = std::sync::Arc::new(TimedModel::new(
+        model,
+        metrics.clone(),
+        telemetry.clone(),
+        provider,
+        model_key.clone(),
+    ));
     // AppState 是句柄（内部全是 Arc）：克隆一份给后台任务，避免整段 spawn 借用 &AppState。
     let state = state.clone();
     // **取消登记**：这是 HTTP 的 `POST …/interrupt` 与后台引擎之间的握手点。
@@ -416,6 +460,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<Item>();
         let writer_store = store.clone();
         let writer_metrics = metrics.clone();
+        let writer_telemetry = telemetry.clone();
         // **攒批写**：一个回合几十条 item，逐条 append 就是几十个事务（实测 0.67ms/条）。
         // 先阻塞等第一条，再尽量排空；一批一个事务（`ItemsUpserted`）。
         // 顺序不变：mpsc 是 FIFO，批内顺序 = emit 顺序，seq 因此仍是历史顺序。
@@ -434,6 +479,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     }
                 }
                 // 落库计时只包住 append：排队 / 组批的时间不算"持久化慢"。
+                let batch_size = batch.len();
                 let started = std::time::Instant::now();
                 let appended = writer_store
                     .append(
@@ -444,8 +490,12 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                         },
                     )
                     .await;
-                writer_metrics.add_persist_time(started.elapsed());
+                let elapsed = started.elapsed();
+                writer_metrics.add_persist_time(elapsed);
+                writer_telemetry.items_persist_batch_size(batch_size);
+                writer_telemetry.items_persist_duration(elapsed.as_secs_f64());
                 if let Err(err) = appended {
+                    writer_telemetry.items_persist_failure();
                     tracing::warn!(%run_id, error = %err, "item 批量落库失败");
                 }
             }
@@ -640,7 +690,22 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 供进程内读取（本批不暴露 HTTP）。
         let stream_metrics = metrics.finish_at(metrics.elapsed());
         stream_metrics.log(run_id);
-        hub.record_stream_metrics(run_id, stream_metrics);
+        hub.record_stream_metrics(run_id, stream_metrics.clone());
+        telemetry.run_finished(
+            turn_status_label(status),
+            ms_to_seconds(stream_metrics.total_ms),
+        );
+        telemetry.run_running_dec();
+        // 把 stream_metrics 的采样接进直方图（日志保留，指标是同一份数据的另一种出口）。
+        // ttft 只认正文增量，没有就不观测（不伪造 0）。
+        if let Some(ttft_ms) = stream_metrics.ttft_ms {
+            telemetry.model_ttft(&model_key, ms_to_seconds(ttft_ms));
+        }
+        // 每回合记 p50 / p95 两个观测（原始 gap 序列只在进程内，导出会放大内存）。
+        if stream_metrics.chunks > 1 {
+            telemetry.model_chunk_gap(&model_key, ms_to_seconds(stream_metrics.chunk_gap_p50_ms));
+            telemetry.model_chunk_gap(&model_key, ms_to_seconds(stream_metrics.chunk_gap_p95_ms));
+        }
 
         // 变更流："回合结束"（用户级 feed 的写入点之一）。
         // 归属从线程读：`spawn_run` 的调用方（回合 / 房间 / 私信）不一定带着 user_id，
@@ -941,6 +1006,9 @@ mod tests {
                 context_window: 128_000,
                 bot: None,
                 vault_file: None,
+                source: roostbot_telemetry::RunSource::Thread,
+                provider: "test".to_owned(),
+                model_key: "test-model".to_owned(),
             },
         );
     }

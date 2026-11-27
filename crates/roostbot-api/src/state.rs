@@ -235,6 +235,10 @@ pub struct AppState {
     pub integrations: Arc<Integrations>,
     /// 构造失败的模型：下一次 `GET /v1/models` 标 `available: false`。
     failed_models: Arc<Mutex<HashSet<String>>>,
+    /// 指标句柄（未配置 telemetry 时是 no-op）。
+    ///
+    /// 测试默认 `Telemetry::disabled()`，所以任何单测都不需要 collector 或端口。
+    pub telemetry: roostbot_telemetry::Telemetry,
 }
 
 /// [`AppState`] 的构造器：字段都自带默认值，调用方只覆盖关心的那几个。
@@ -275,6 +279,8 @@ pub struct AppStateBuilder {
     thread_meta: Option<Arc<dyn ThreadMetaStore>>,
     files_meta: Option<Arc<dyn WorkspaceFilesStore>>,
     subagent: Option<Arc<dyn SubAgentStore>>,
+    /// 三态：默认 disabled（no-op），server/worker 用 `with_telemetry` 注入。
+    telemetry: roostbot_telemetry::Telemetry,
 }
 
 /// 沙箱 provider 的来源。
@@ -513,6 +519,15 @@ impl AppStateBuilder {
         self
     }
 
+    /// 注入指标句柄（`apps/server` / `apps/worker` 在 `init` 之后调用）。
+    ///
+    /// 不调用 = no-op；测试不需要任何 collector。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: roostbot_telemetry::Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
     #[must_use]
     pub fn build(self) -> AppState {
         // 制品来源与工作区文件同源：`ROOSTBOT_WORKSPACES_DIR` 优先（历史部署），
@@ -633,6 +648,7 @@ impl AppStateBuilder {
             command_jobs,
             ptc_runs,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
+            telemetry: self.telemetry,
         }
     }
 }
@@ -742,6 +758,7 @@ impl AppState {
             computer: None,
             thread_meta: None,
             files_meta: None,
+            telemetry: roostbot_telemetry::Telemetry::disabled(),
         }
     }
 
@@ -846,6 +863,7 @@ impl std::fmt::Debug for AppState {
             .field("sandbox", &self.sandbox.as_ref().map(|p| p.kind()))
             .field("command_jobs", &self.command_jobs.is_some())
             .field("ptc_runs", &self.ptc_runs.is_some())
+            .field("telemetry", &self.telemetry.enabled())
             .finish_non_exhaustive()
     }
 }

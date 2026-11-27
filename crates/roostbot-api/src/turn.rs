@@ -32,6 +32,7 @@ use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
 use roostbot_store::ThreadEventKind;
+use roostbot_telemetry::RunSource;
 
 use crate::auth::{Principal, plan_tier};
 use crate::bot_resolver;
@@ -63,6 +64,18 @@ pub struct StartedTurn {
 /// 失败时**不**留下线程或 run：模型校验、准入、历史读取都在写库之前；
 /// 唯一的例外是 `begin_run` 赢下后存储抖动，此时会归还准入槽位再返回错误。
 pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedTurn, ApiError> {
+    start_turn_with_source(state, request, RunSource::Thread).await
+}
+
+/// 同 [`start_turn`]，但显式指定来源（`runs_started_total{source}`）。
+///
+/// 只有"自动化触发"与"线程/房间"需要区分：其余调用方（定时唤醒、子代理、收件箱
+/// 续跑）都属于线程路径，用默认值即可——默认值集中在 [`start_turn`] 一处。
+pub async fn start_turn_with_source(
+    state: &AppState,
+    request: StartTurn,
+    source: RunSource,
+) -> Result<StartedTurn, ApiError> {
     let StartTurn {
         thread_id,
         user_id,
@@ -338,6 +351,9 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
             context_window: resolved.context_window,
             bot,
             vault_file,
+            source,
+            provider: resolved.provider.clone(),
+            model_key: resolved.key.clone(),
         },
     );
     Ok(StartedTurn { run_id, turn_id })

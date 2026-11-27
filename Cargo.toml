@@ -22,6 +22,7 @@ members = [
     "crates/roostbot-frame-redis",
     "crates/roostbot-frame-nats",
     "crates/roostbot-api",
+    "crates/roostbot-telemetry",
     "apps/server",
     "apps/worker",
 ]
@@ -57,6 +58,7 @@ roostbot-frame = { path = "crates/roostbot-frame" }
 roostbot-frame-redis = { path = "crates/roostbot-frame-redis" }
 roostbot-frame-nats = { path = "crates/roostbot-frame-nats" }
 roostbot-api = { path = "crates/roostbot-api" }
+roostbot-telemetry = { path = "crates/roostbot-telemetry" }
 
 # 工具名折叠：完整 case folding（Rust 标准库只有小写，差异表见 roostbot-core）。
 unicode-normalization = "0.1"

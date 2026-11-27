@@ -40,6 +40,7 @@ pub mod skills_sync;
 pub mod state;
 pub mod stream_metrics;
 pub mod subagent_spawner;
+pub mod telemetry_sampler;
 pub mod thread_lifecycle;
 pub mod turn;
 pub mod vault;

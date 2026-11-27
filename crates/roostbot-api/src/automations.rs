@@ -49,7 +49,7 @@ impl AutomationExecutor for ThreadTurnExecutor {
                 automation.target_kind
             ));
         }
-        let started = crate::turn::start_turn(
+        let started = crate::turn::start_turn_with_source(
             state,
             crate::turn::StartTurn {
                 thread_id: ThreadId::from_uuid(automation.target_id),
@@ -57,6 +57,7 @@ impl AutomationExecutor for ThreadTurnExecutor {
                 prompt: automation.prompt.clone(),
                 model: None,
             },
+            roostbot_telemetry::RunSource::Automation,
         )
         .await
         .map_err(|err| err.to_string())?;

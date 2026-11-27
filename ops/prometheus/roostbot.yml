@@ -1,0 +1,31 @@
+# roostbot 抓取片段（给运维合并，不是整份 prometheus.yml）
+#
+# 目标栈在 47.90.253.85 的 /opt/observability（Prometheus 127.0.0.1:9091，只抓本机）。
+# 把下面两个 job 追加到 prometheus.yml 的 `scrape_configs:` 列表里，然后
+#   docker compose restart prometheus   # 或 POST /-/reload（若开了 --web.enable-lifecycle）
+#
+# 端口约定（避开 9091/9101/8081/3101/3201/3300/4317/4318）：
+#   API    ROOSTBOT_METRICS_ADDR=127.0.0.1:9092
+#   worker ROOSTBOT_METRICS_ADDR=127.0.0.1:9093
+#
+# 只绑 127.0.0.1：与现有栈一致，不需要 TLS/认证。跨机部署前先解决鉴权。
+- job_name: roostbot-api
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  metrics_path: /metrics
+  static_configs:
+    - targets: ['127.0.0.1:9092']
+      labels:
+        # 与 trace 的 service.name 对齐，Grafana 里可以用 service=~"roostbot.*" 过滤。
+        service: roostbot-api
+        env: prod
+
+- job_name: roostbot-worker
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  metrics_path: /metrics
+  static_configs:
+    - targets: ['127.0.0.1:9093']
+      labels:
+        service: roostbot-worker
+        env: prod

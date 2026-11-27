@@ -357,11 +357,49 @@ fn chars_per_sec(chars: u64, offsets_ms: &[u64], total_ms: u64) -> f64 {
 pub(crate) struct TimedModel {
     inner: Arc<dyn Model>,
     recorder: Arc<MetricsRecorder>,
+    /// 指标句柄（未配置时 no-op；`stream_metrics` 的日志不受影响）。
+    telemetry: roostbot_telemetry::Telemetry,
+    /// 模型身份（label）：provider 与目录 key，来自起跑时的目录解析。
+    provider: String,
+    model_key: String,
 }
 
 impl TimedModel {
-    pub(crate) fn new(inner: Arc<dyn Model>, recorder: Arc<MetricsRecorder>) -> Self {
-        Self { inner, recorder }
+    pub(crate) fn new(
+        inner: Arc<dyn Model>,
+        recorder: Arc<MetricsRecorder>,
+        telemetry: roostbot_telemetry::Telemetry,
+        provider: String,
+        model_key: String,
+    ) -> Self {
+        Self {
+            inner,
+            recorder,
+            telemetry,
+            provider,
+            model_key,
+        }
+    }
+
+    /// 一次模型调用的指标：次数 / 耗时 / 用量（日志口径不变，只是多一个出口）。
+    ///
+    /// 重试会多次调用 `complete` / `stream`，所以这里每次调用都计一次——
+    /// `model_calls_total{outcome="error"}` 因此能反映真实的上游失败率。
+    fn record(&self, kind: &str, elapsed: Duration, result: &Result<ModelResponse, ModelError>) {
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        self.telemetry
+            .model_call(&self.provider, &self.model_key, outcome);
+        self.telemetry
+            .model_duration(&self.model_key, kind, elapsed.as_secs_f64());
+        if let Ok(response) = result {
+            let usage = response.usage;
+            self.telemetry
+                .model_tokens(&self.model_key, "input", usage.input_tokens);
+            self.telemetry
+                .model_tokens(&self.model_key, "output", usage.output_tokens);
+            self.telemetry
+                .model_tokens(&self.model_key, "cache_read", usage.cache_read_tokens);
+        }
     }
 }
 
@@ -370,7 +408,9 @@ impl Model for TimedModel {
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let started = Instant::now();
         let result = self.inner.complete(request).await;
-        self.recorder.add_model_time(started.elapsed());
+        let elapsed = started.elapsed();
+        self.recorder.add_model_time(elapsed);
+        self.record("complete", elapsed, &result);
         result
     }
 
@@ -381,7 +421,9 @@ impl Model for TimedModel {
     ) -> Result<ModelResponse, ModelError> {
         let started = Instant::now();
         let result = self.inner.stream(request, sink).await;
-        self.recorder.add_model_time(started.elapsed());
+        let elapsed = started.elapsed();
+        self.recorder.add_model_time(elapsed);
+        self.record("stream", elapsed, &result);
         result
     }
 }
@@ -580,7 +622,13 @@ mod tests {
     #[tokio::test]
     async fn timed_model_accumulates_real_model_time() {
         let recorder = Arc::new(MetricsRecorder::new());
-        let model = TimedModel::new(Arc::new(SlowModel), recorder.clone());
+        let model = TimedModel::new(
+            Arc::new(SlowModel),
+            recorder.clone(),
+            roostbot_telemetry::Telemetry::disabled(),
+            "test".to_owned(),
+            "slow".to_owned(),
+        );
         model.complete(&model_request()).await.expect("模型成功");
         // 默认 `stream` 退化为一次 `complete`：它也应该被计时（只计一次）。
         let mut sink = |_piece: roostbot_agent::model::StreamPiece| {};
