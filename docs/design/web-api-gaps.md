@@ -61,3 +61,37 @@
 
 - `/ws/v1/market-data/status`（404）：我们只有行情 WebSocket 未实现，前端应在 `market` 关闭时不连
 
+
+## 第二轮实测（BE 缺口批次合并后）
+
+- 失败种类：**20 → 15**
+
+### 已消失
+
+- `GET /api/v1/mcp/brokerages -> 404`
+- `GET /api/v1/mcp/vault/secrets -> 400`
+- `GET /api/v1/research/quarter/NVDA -> 404`
+- `GET /api/v1/threads/01a21dba-3a2c-73c2-affa-e136f329e36e/commands -> 404`
+- `GET /api/v1/threads/01a21dba-3a2c-73c2-affa-e136f329e36e/share -> 404`
+- `GET /api/v1/users/me/watchlists/default/items -> 404`
+
+### 仍在（全部是 B/C 类：上游未配置 / 无 WebSocket）
+
+- `GET /api/v1/news -> 503`（8 次）
+- `GET /api/v1/oauth/claude/status -> 503`（3 次）
+- `GET /api/v1/oauth/codex/status -> 503`（3 次）
+- `GET /api/v1/oauth/grok/status -> 503`（3 次）
+- `GET /api/v1/market-data/intraday/indexes/000001.SH -> 503`（2 次）
+- `GET /api/v1/market-data/intraday/indexes/000300.SH -> 503`（2 次）
+- `GET /api/v1/market-data/intraday/indexes/000688.SH -> 503`（2 次）
+- `GET /api/v1/market-data/intraday/indexes/399001.SZ -> 503`（2 次）
+- `GET /api/v1/market-data/intraday/indexes/399006.SZ -> 503`（2 次）
+- `GET /api/v1/market-data/market-status -> 503`（2 次）
+- `GET /api/v1/market-data/snapshots/indexes -> 503`（2 次）
+- `GET /ws/v1/market-data/status -> 404`（2 次）
+- `GET /api/v1/connected-apps -> 503`（2 次）
+- `GET /api/v1/market/bots -> 503`（2 次）
+- `GET /api/v1/research/quarter/NVDA -> 501`（1 次）
+
+A 类处理结果：watchlists items / commands / brokerages / vault secrets / share 全部 200；
+research/quarter 由 404 改为 **501 `research_unavailable`**（页面走错误态，不伪造财报）。
