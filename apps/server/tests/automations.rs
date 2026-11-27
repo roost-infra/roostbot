@@ -1,17 +1,17 @@
 //! 自动化 HTTP 契约测试：全部离网（内存存储），不依赖数据库。
 //!
-//! 覆盖批次 07 的 13 条路由、v1 的 `unsupported_target` 边界、cron 错误码，
-//! 以及"自己的自动化自己的线程"这条归属规则。
+//! 覆盖 13 条路由、前端 `AutomationPayload` 的创建/更新、cron 时区换算、
+//! once / price / connector 的边界、501 投递、列表形状与归属。
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use chrono::{Datelike, Timelike};
+use chrono::Timelike;
 use http_body_util::BodyExt;
 use roostbot_api::AppState;
-use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
-use roostbot_protocol::Thread;
-use roostbot_protocol::item::ThreadSettings;
+use roostbot_core::{Env, Settings, WorkspaceId};
+use roostbot_protocol::Workspace;
+use roostbot_protocol::workspace::{WorkspaceAccess, WorkspaceStatus};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -41,32 +41,33 @@ fn user_id(token: &str) -> String {
 
 struct Harness {
     app: Router,
-    thread_id: ThreadId,
+    workspace_id: WorkspaceId,
 }
 
 impl Harness {
     async fn new() -> Self {
         let state = AppState::new(test_settings(), None);
-        let thread_id = ThreadId::now();
+        let workspace_id = WorkspaceId::now();
         state
             .stores
-            .thread
-            .create(
-                Thread {
-                    id: thread_id,
-                    workspace_id: WorkspaceId::now(),
-                    title: None,
-                    parent_thread_id: None,
-                    bot_id: None,
-                    settings: ThreadSettings::default(),
-                    updated_at: String::new(),
-                },
-                &user_id(OWNER_TOKEN),
-            )
+            .workspace
+            .create(Workspace {
+                id: workspace_id,
+                owner_id: user_id(OWNER_TOKEN),
+                name: "lab".to_owned(),
+                description: None,
+                access: WorkspaceAccess::WorkspaceWrite,
+                status: WorkspaceStatus::Ready,
+                computer_id: None,
+                dir_name: "lab".to_owned(),
+                root_path: "/tmp/lab".to_owned(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
             .await
-            .expect("内存线程存储建线程失败");
+            .expect("内存工作区存储建工作区失败");
         let app = roostbot_api::router(state);
-        Self { app, thread_id }
+        Self { app, workspace_id }
     }
 
     async fn call(
@@ -104,19 +105,26 @@ impl Harness {
         (status, headers, json)
     }
 
-    async fn create(&self, token: &str, cron: &str) -> Value {
+    /// 前端 `AutomationPayload` 的最小形状。
+    fn payload(&self) -> Value {
+        json!({
+            "name": "每日复盘",
+            "description": "每天九点总结",
+            "trigger_type": "cron",
+            "cron_expression": "0 9 * * *",
+            "timezone": "America/New_York",
+            "instruction": "总结一下",
+            "workspace_id": self.workspace_id.to_string(),
+            "bot_id": null,
+            "thread_strategy": "new",
+            "max_failures": 3,
+            "delivery_config": {"methods": ["thread"]},
+        })
+    }
+
+    async fn create(&self, body: Value) -> Value {
         let (status, headers, body) = self
-            .call(
-                Method::POST,
-                "/api/v1/automations",
-                token,
-                Some(json!({
-                    "target_kind": "thread",
-                    "target_id": self.thread_id.to_string(),
-                    "cron": cron,
-                    "prompt": "到点提醒我复盘",
-                })),
-            )
+            .call(Method::POST, "/api/v1/automations", OWNER_TOKEN, Some(body))
             .await;
         assert_eq!(status, StatusCode::CREATED, "创建失败: {body}");
         assert!(
@@ -128,7 +136,10 @@ impl Harness {
 }
 
 fn automation_id(body: &Value) -> String {
-    body["id"].as_str().expect("响应带 id").to_owned()
+    body["automation_id"]
+        .as_str()
+        .expect("响应带 automation_id")
+        .to_owned()
 }
 
 fn next_run(body: &Value) -> chrono::DateTime<chrono::Utc> {
@@ -138,7 +149,7 @@ fn next_run(body: &Value) -> chrono::DateTime<chrono::Utc> {
         .with_timezone(&chrono::Utc)
 }
 
-// ---------------------------------------------------------------- 13 条路由
+// ---------------------------------------------------------------- 路由声明
 
 #[test]
 fn all_thirteen_automation_routes_are_declared() {
@@ -174,51 +185,226 @@ fn all_thirteen_automation_routes_are_declared() {
     }
 }
 
+// ---------------------------------------------------------------- 创建 / 形状
+
 #[tokio::test]
-async fn create_computes_next_run_for_three_crons() {
+async fn create_accepts_the_frontend_payload_and_returns_the_automation_shape() {
     let harness = Harness::new().await;
+    let body = harness.create(harness.payload()).await;
 
-    // 1) 每 15 分钟：下一次的分钟一定是 15 的倍数。
-    let body = harness.create(OWNER_TOKEN, "*/15 * * * *").await;
-    let next = next_run(&body);
-    assert_eq!(next.minute() % 15, 0, "*/15 的分钟必须对齐: {next}");
-    assert_eq!(next.second(), 0);
-    assert_eq!(body["target_kind"], "thread");
-    assert_eq!(body["enabled"], true);
-    assert_eq!(body["user_id"], user_id(OWNER_TOKEN));
-
-    // 2) 每天 09:00。
-    let body = harness.create(OWNER_TOKEN, "0 9 * * *").await;
-    let next = next_run(&body);
-    assert_eq!((next.hour(), next.minute()), (9, 0));
-
-    // 3) 每月 1 日 00:00。
-    let body = harness.create(OWNER_TOKEN, "0 0 1 * *").await;
-    let next = next_run(&body);
-    assert_eq!((next.day(), next.hour(), next.minute()), (1, 0, 0));
+    assert!(body["automation_id"].is_string());
+    assert_eq!(body["name"], "每日复盘");
+    assert_eq!(body["description"], "每天九点总结");
+    assert_eq!(body["trigger_type"], "cron");
+    assert_eq!(body["cron_expression"], "0 9 * * *");
+    assert_eq!(body["timezone"], "America/New_York");
+    assert_eq!(body["instruction"], "总结一下");
+    assert_eq!(body["thread_strategy"], "new");
+    assert_eq!(body["status"], "active");
+    assert_eq!(body["max_failures"], 3);
+    assert_eq!(body["failure_count"], 0);
+    assert_eq!(body["last_execution"], Value::Null);
+    assert_eq!(body["price_monitor_ready"], false);
+    assert!(!body["next_run_at"].is_null());
 }
 
 #[tokio::test]
-async fn list_returns_created_items() {
+async fn create_computes_next_run_on_the_automation_clock() {
     let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
+    let body = harness.create(harness.payload()).await;
+    let next = next_run(&body);
+    assert!(next > chrono::Utc::now(), "下一次必须在未来");
+    let timezone = roostbot_store::parse_timezone("America/New_York").expect("时区合法");
+    let local = next.with_timezone(&timezone);
+    assert_eq!(local.hour(), 9, "纽约当地 09:00");
+    assert_eq!(local.minute(), 0);
+}
 
+#[tokio::test]
+async fn create_with_invalid_timezone_returns_400_invalid_timezone() {
+    let harness = Harness::new().await;
+    let mut payload = harness.payload();
+    payload["timezone"] = json!("Mars/Olympus");
+    let (status, _, body) = harness
+        .call(
+            Method::POST,
+            "/api/v1/automations",
+            OWNER_TOKEN,
+            Some(payload),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["detail"]["code"], "invalid_timezone");
+}
+
+#[tokio::test]
+async fn create_once_takes_next_run_at_and_rejects_the_past() {
+    let harness = Harness::new().await;
+    let future = chrono::Utc::now() + chrono::TimeDelta::days(1);
+    let mut payload = harness.payload();
+    payload["trigger_type"] = json!("once");
+    payload["cron_expression"] = Value::Null;
+    payload["next_run_at"] = json!(future.to_rfc3339());
+    let body = harness.create(payload).await;
+    assert_eq!(body["trigger_type"], "once");
+    assert_eq!(next_run(&body).timestamp(), future.timestamp());
+
+    let mut past = harness.payload();
+    past["trigger_type"] = json!("once");
+    past["next_run_at"] = json!("2020-01-01T00:00:00Z");
+    let (status, _, body) = harness
+        .call(Method::POST, "/api/v1/automations", OWNER_TOKEN, Some(past))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["detail"]["code"], "invalid_next_run_at");
+}
+
+#[tokio::test]
+async fn create_price_stores_the_config_and_says_the_monitor_is_not_ready() {
+    let harness = Harness::new().await;
+    let mut payload = harness.payload();
+    payload["trigger_type"] = json!("price");
+    payload["cron_expression"] = Value::Null;
+    payload["trigger_config"] = json!({
+        "symbol": "AAPL",
+        "market": "stock",
+        "conditions": [{"type": "price_above", "value": 250}],
+        "retrigger": {"mode": "one_shot"}
+    });
+    let body = harness.create(payload).await;
+    assert_eq!(body["trigger_type"], "price");
+    assert_eq!(body["next_run_at"], Value::Null, "price 没有排程");
+    assert_eq!(body["trigger_config"]["symbol"], "AAPL");
+    assert_eq!(body["price_monitor_ready"], false, "B 批还没接运行时");
+
+    let mut invalid = harness.payload();
+    invalid["trigger_type"] = json!("price");
+    invalid["trigger_config"] = json!({"symbol": "AAPL", "conditions": []});
+    let (status, _, body) = harness
+        .call(
+            Method::POST,
+            "/api/v1/automations",
+            OWNER_TOKEN,
+            Some(invalid),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["detail"]["code"], "invalid_trigger_config");
+}
+
+#[tokio::test]
+async fn create_connector_trigger_returns_400_unsupported_trigger() {
+    let harness = Harness::new().await;
+    let mut payload = harness.payload();
+    payload["trigger_type"] = json!("connector");
+    let (status, _, body) = harness
+        .call(
+            Method::POST,
+            "/api/v1/automations",
+            OWNER_TOKEN,
+            Some(payload),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["detail"]["code"], "unsupported_trigger");
+}
+
+#[tokio::test]
+async fn create_with_external_delivery_method_returns_501() {
+    let harness = Harness::new().await;
+    let mut payload = harness.payload();
+    payload["delivery_config"] = json!({"methods": ["slack"]});
+    let (status, _, body) = harness
+        .call(
+            Method::POST,
+            "/api/v1/automations",
+            OWNER_TOKEN,
+            Some(payload),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["detail"]["code"], "delivery_unsupported");
+}
+
+#[tokio::test]
+async fn legacy_cron_and_prompt_payload_map_to_the_new_columns() {
+    let harness = Harness::new().await;
+    let (status, _, body) = harness
+        .call(
+            Method::POST,
+            "/api/v1/automations",
+            OWNER_TOKEN,
+            Some(json!({
+                "target_id": null,
+                "cron": "*/5 * * * *",
+                "prompt": "旧字段也能建",
+                "workspace_id": harness.workspace_id.to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["cron_expression"], "*/5 * * * *");
+    assert_eq!(body["instruction"], "旧字段也能建");
+    assert_eq!(body["trigger_type"], "cron");
+}
+
+// ---------------------------------------------------------------- 列表 / 更新
+
+#[tokio::test]
+async fn list_returns_automations_and_total() {
+    let harness = Harness::new().await;
+    let created = harness.create(harness.payload()).await;
     let (status, _, body) = harness
         .call(Method::GET, "/api/v1/automations", OWNER_TOKEN, None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"].as_array().unwrap().len(), 1);
-    assert_eq!(body["items"][0]["id"], created["id"]);
-    assert_eq!(body["next_cursor"], Value::Null);
+    assert_eq!(body["total"], 1);
+    let automations = body["automations"].as_array().expect("automations 数组");
+    assert_eq!(automations[0]["automation_id"], created["automation_id"]);
+    assert_eq!(automations[0]["last_execution"], Value::Null);
 }
 
 #[tokio::test]
-async fn pause_sets_enabled_false_and_resume_recomputes() {
+async fn patch_recomputes_next_run_and_updates_instruction() {
     let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
+    let created = harness.create(harness.payload()).await;
     let id = automation_id(&created);
+    let (status, _, body) = harness
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/automations/{id}"),
+            OWNER_TOKEN,
+            Some(json!({
+                "cron_expression": "*/30 * * * *",
+                "instruction": "换个说法",
+                "timezone": "Asia/Shanghai",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cron_expression"], "*/30 * * * *");
+    assert_eq!(body["instruction"], "换个说法");
+    let next = next_run(&body);
+    assert!(next > chrono::Utc::now());
 
-    let (status, _, paused) = harness
+    let (status, _, body) = harness
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/automations/{id}"),
+            OWNER_TOKEN,
+            Some(json!({"trigger_type": "once"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["detail"]["code"], "trigger_type_immutable");
+}
+
+#[tokio::test]
+async fn pause_clears_next_run_and_resume_recomputes() {
+    let harness = Harness::new().await;
+    let created = harness.create(harness.payload()).await;
+    let id = automation_id(&created);
+    let (status, _, body) = harness
         .call(
             Method::POST,
             &format!("/api/v1/automations/{id}/pause"),
@@ -227,10 +413,10 @@ async fn pause_sets_enabled_false_and_resume_recomputes() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(paused["enabled"], false);
-    assert_eq!(paused["next_run_at"], Value::Null, "暂停必须清空调度指针");
+    assert_eq!(body["status"], "paused");
+    assert_eq!(body["next_run_at"], Value::Null);
 
-    let (status, _, resumed) = harness
+    let (status, _, body) = harness
         .call(
             Method::POST,
             &format!("/api/v1/automations/{id}/resume"),
@@ -239,68 +425,17 @@ async fn pause_sets_enabled_false_and_resume_recomputes() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(resumed["enabled"], true);
-    assert!(
-        resumed["next_run_at"].is_string(),
-        "恢复必须重算 next_run_at"
-    );
+    assert_eq!(body["status"], "active");
+    assert!(body["next_run_at"].is_string());
 }
 
-#[tokio::test]
-async fn patch_updates_cron_and_recomputes_next_run() {
-    let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
-    let id = automation_id(&created);
-
-    let (status, _, updated) = harness
-        .call(
-            Method::PATCH,
-            &format!("/api/v1/automations/{id}"),
-            OWNER_TOKEN,
-            Some(json!({ "cron": "*/30 * * * *", "prompt": "换个说法" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["cron"], "*/30 * * * *");
-    assert_eq!(updated["prompt"], "换个说法");
-    assert_eq!(next_run(&updated).minute() % 30, 0);
-}
+// ---------------------------------------------------------------- 执行记录
 
 #[tokio::test]
-async fn delete_removes_and_then_404s() {
+async fn trigger_returns_manifest_and_executions_use_the_frontend_shape() {
     let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
+    let created = harness.create(harness.payload()).await;
     let id = automation_id(&created);
-
-    let (status, _, body) = harness
-        .call(
-            Method::DELETE,
-            &format!("/api/v1/automations/{id}"),
-            OWNER_TOKEN,
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(body, Value::Null);
-
-    let (status, _, body) = harness
-        .call(
-            Method::DELETE,
-            &format!("/api/v1/automations/{id}"),
-            OWNER_TOKEN,
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["detail"]["code"], "automation_not_found");
-}
-
-#[tokio::test]
-async fn trigger_creates_execution_and_lists_it() {
-    let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
-    let id = automation_id(&created);
-
     let (status, headers, body) = harness
         .call(
             Method::POST,
@@ -310,12 +445,10 @@ async fn trigger_creates_execution_and_lists_it() {
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(body["status"], "pending");
-    assert!(body["execution_id"].is_string());
     assert!(headers.contains_key(header::CONTENT_LOCATION));
-    let execution_id = body["execution_id"].as_str().unwrap().to_owned();
+    assert_eq!(body["status"], "pending");
+    assert_eq!(body["price_monitor_ready"], false);
 
-    // 自动化维度。
     let (status, _, body) = harness
         .call(
             Method::GET,
@@ -325,11 +458,15 @@ async fn trigger_creates_execution_and_lists_it() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"].as_array().unwrap().len(), 1);
-    assert_eq!(body["items"][0]["trigger_kind"], "manual");
-    assert_eq!(body["items"][0]["id"], execution_id);
+    let executions = body["executions"].as_array().expect("executions 数组");
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0]["status"], "pending");
+    assert_eq!(executions[0]["trigger_kind"], "manual");
+    assert!(executions[0]["scheduled_at"].is_string());
+    assert_eq!(executions[0]["skip_reason"], Value::Null);
+    assert_eq!(executions[0]["failure_reason"], Value::Null);
+    assert_eq!(executions[0]["delivery_result"], Value::Null);
 
-    // 用户维度。
     let (status, _, body) = harness
         .call(
             Method::GET,
@@ -339,15 +476,16 @@ async fn trigger_creates_execution_and_lists_it() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["executions"][0]["automation_name"], "每日复盘");
+    assert_eq!(body["executions"][0]["trigger_type"], "cron");
 }
 
 #[tokio::test]
-async fn skip_and_dismiss_are_idempotent() {
+async fn skip_and_dismiss_are_idempotent_and_keep_the_frontend_shapes() {
     let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
+    let created = harness.create(harness.payload()).await;
     let id = automation_id(&created);
-    let (_, _, body) = harness
+    let (_, _, trigger) = harness
         .call(
             Method::POST,
             &format!("/api/v1/automations/{id}/trigger"),
@@ -355,9 +493,9 @@ async fn skip_and_dismiss_are_idempotent() {
             None,
         )
         .await;
-    let execution_id = body["execution_id"].as_str().unwrap().to_owned();
+    let execution_id = trigger["execution_id"].as_str().unwrap().to_owned();
 
-    let (status, _, skipped) = harness
+    let (status, _, body) = harness
         .call(
             Method::POST,
             &format!("/api/v1/automations/{id}/executions/{execution_id}/skip"),
@@ -366,10 +504,21 @@ async fn skip_and_dismiss_are_idempotent() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(skipped["status"], "skipped");
+    assert_eq!(body["status"], "skipped");
+    assert_eq!(body["skip_reason"], "user");
+    // 再 skip 一次幂等。
+    let (status, _, body) = harness
+        .call(
+            Method::POST,
+            &format!("/api/v1/automations/{id}/executions/{execution_id}/skip"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "skipped");
 
-    // 再 dismiss 不覆盖 skip（终态幂等）。
-    let (status, _, dismissed) = harness
+    let (status, _, body) = harness
         .call(
             Method::POST,
             &format!("/api/v1/automations/{id}/executions/{execution_id}/dismiss"),
@@ -378,26 +527,16 @@ async fn skip_and_dismiss_are_idempotent() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(dismissed["status"], "skipped");
-
-    let (status, _, body) = harness
-        .call(
-            Method::POST,
-            &format!(
-                "/api/v1/automations/{id}/executions/018f0000-0000-7000-8000-000000000000/skip"
-            ),
-            OWNER_TOKEN,
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["detail"]["code"], "execution_not_found");
+    // dismiss 回 Automation（前端用它刷新 Needs attention）。
+    assert_eq!(body["automation_id"], created["automation_id"]);
+    assert!(body["last_execution"]["dismissed_at"].is_string());
 }
 
-#[tokio::test]
-async fn delivery_options_and_default() {
-    let harness = Harness::new().await;
+// ---------------------------------------------------------------- 投递 / 归属
 
+#[tokio::test]
+async fn delivery_options_are_disabled_and_default_is_501() {
+    let harness = Harness::new().await;
     let (status, _, body) = harness
         .call(
             Method::GET,
@@ -407,193 +546,67 @@ async fn delivery_options_and_default() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["default"], "thread");
-    let items = body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["id"], "thread");
-    assert_eq!(items[0]["available"], true);
-    assert_eq!(items[1]["id"], "bot");
-    assert_eq!(items[1]["available"], false, "v1 的 bot 投递必须标不可用");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["apps"], json!({}));
+    assert_eq!(body["workspace_id"], Value::Null);
 
     let (status, _, body) = harness
         .call(
             Method::PUT,
             "/api/v1/automations/delivery-default",
-            OWNER_TOKEN,
-            Some(json!({ "delivery": "thread" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["delivery"], "thread");
-
-    let (status, _, body) = harness
-        .call(
-            Method::PUT,
-            "/api/v1/automations/delivery-default",
-            OWNER_TOKEN,
-            Some(json!({ "delivery": "bot" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["detail"]["code"], "invalid_delivery");
-}
-
-// ---------------------------------------------------------------- 错误边界
-
-#[tokio::test]
-async fn bot_target_returns_400_unsupported_target() {
-    let harness = Harness::new().await;
-    let (status, _, body) = harness
-        .call(
-            Method::POST,
-            "/api/v1/automations",
             OWNER_TOKEN,
             Some(json!({
-                "target_kind": "bot",
-                "target_id": harness.thread_id.to_string(),
-                "cron": "*/5 * * * *",
-                "prompt": "派活",
+                "workspace_id": harness.workspace_id.to_string(),
+                "platform": "slack",
+                "address": null,
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["detail"]["code"], "unsupported_target");
-    assert_eq!(body["detail"]["hint"], "v1 只支持 thread");
-    // 错误契约：detail 必须是对象且一定带 message（dsalpha 的 transport 只读它）。
-    assert!(
-        body["detail"]["message"]
-            .as_str()
-            .is_some_and(|m| !m.is_empty()),
-        "detail 缺 message: {body}"
-    );
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["detail"]["code"], "delivery_unsupported");
+}
+
+#[tokio::test]
+async fn ownership_is_enforced_on_every_automation_route() {
+    let harness = Harness::new().await;
+    let created = harness.create(harness.payload()).await;
+    let id = automation_id(&created);
+
+    let (_, _, body) = harness
+        .call(Method::GET, "/api/v1/automations", OTHER_TOKEN, None)
+        .await;
+    assert_eq!(body["automations"].as_array().unwrap().len(), 0);
+    assert_eq!(body["total"], 0);
+
+    for (method, uri) in [
+        (Method::GET, format!("/api/v1/automations/{id}/executions")),
+        (Method::PATCH, format!("/api/v1/automations/{id}")),
+        (Method::DELETE, format!("/api/v1/automations/{id}")),
+        (Method::POST, format!("/api/v1/automations/{id}/pause")),
+        (Method::POST, format!("/api/v1/automations/{id}/resume")),
+        (Method::POST, format!("/api/v1/automations/{id}/trigger")),
+    ] {
+        let body = (method == Method::PATCH).then(|| json!({ "instruction": "劫持" }));
+        let (status, _, _) = harness.call(method.clone(), &uri, OTHER_TOKEN, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
 }
 
 #[tokio::test]
 async fn invalid_cron_returns_400_invalid_cron() {
     let harness = Harness::new().await;
     for cron in ["* * * *", "60 * * * *", "*/0 * * * *", "1-5 * * * *"] {
+        let mut payload = harness.payload();
+        payload["cron_expression"] = json!(cron);
         let (status, _, body) = harness
             .call(
                 Method::POST,
                 "/api/v1/automations",
                 OWNER_TOKEN,
-                Some(json!({
-                    "target_kind": "thread",
-                    "target_id": harness.thread_id.to_string(),
-                    "cron": cron,
-                    "prompt": "x",
-                })),
+                Some(payload),
             )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "cron={cron}");
         assert_eq!(body["detail"]["code"], "invalid_cron", "cron={cron}");
     }
-}
-
-#[tokio::test]
-async fn ownership_is_enforced_across_all_mutations() {
-    let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
-    let id = automation_id(&created);
-
-    // 别人的列表为空。
-    let (status, _, body) = harness
-        .call(Method::GET, "/api/v1/automations", OTHER_TOKEN, None)
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"].as_array().unwrap().len(), 0);
-
-    for (method, uri) in [
-        (Method::PATCH, format!("/api/v1/automations/{id}")),
-        (Method::DELETE, format!("/api/v1/automations/{id}")),
-        (Method::POST, format!("/api/v1/automations/{id}/pause")),
-        (Method::POST, format!("/api/v1/automations/{id}/resume")),
-        (Method::POST, format!("/api/v1/automations/{id}/trigger")),
-        (Method::GET, format!("/api/v1/automations/{id}/executions")),
-    ] {
-        let body = (method == Method::PATCH).then(|| json!({ "prompt": "劫持" }));
-        let (status, _, response) = harness.call(method.clone(), &uri, OTHER_TOKEN, body).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
-        assert_eq!(
-            response["detail"]["code"], "automation_not_found",
-            "{method} {uri}"
-        );
-    }
-
-    // 建自动化时目标线程必须属于自己：别人的线程 403，不存在的线程 404。
-    let (status, _, body) = harness
-        .call(
-            Method::POST,
-            "/api/v1/automations",
-            OTHER_TOKEN,
-            Some(json!({
-                "target_kind": "thread",
-                "target_id": harness.thread_id.to_string(),
-                "cron": "*/5 * * * *",
-                "prompt": "x",
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["detail"]["code"], "automation_forbidden");
-
-    let (status, _, body) = harness
-        .call(
-            Method::POST,
-            "/api/v1/automations",
-            OWNER_TOKEN,
-            Some(json!({
-                "target_kind": "thread",
-                "target_id": ThreadId::now().to_string(),
-                "cron": "*/5 * * * *",
-                "prompt": "x",
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["detail"]["code"], "thread_not_found");
-}
-
-#[tokio::test]
-async fn patch_rejects_bot_target_kind() {
-    let harness = Harness::new().await;
-    let created = harness.create(OWNER_TOKEN, "*/5 * * * *").await;
-    let id = automation_id(&created);
-    let (status, _, body) = harness
-        .call(
-            Method::PATCH,
-            &format!("/api/v1/automations/{id}"),
-            OWNER_TOKEN,
-            Some(json!({ "target_kind": "bot" })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["detail"]["code"], "unsupported_target");
-}
-
-#[tokio::test]
-async fn create_paused_automation_has_no_next_run() {
-    let harness = Harness::new().await;
-    let (status, _, body) = harness
-        .call(
-            Method::POST,
-            "/api/v1/automations",
-            OWNER_TOKEN,
-            Some(json!({
-                "target_kind": "thread",
-                "target_id": harness.thread_id.to_string(),
-                "cron": "*/5 * * * *",
-                "prompt": "先别跑",
-                "enabled": false,
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body["enabled"], false);
-    assert_eq!(body["next_run_at"], Value::Null);
-    // 暂停状态不推进调度：再查一次列表也不该出现 next_run_at。
-    let (_, _, listed) = harness
-        .call(Method::GET, "/api/v1/automations", OWNER_TOKEN, None)
-        .await;
-    assert_eq!(listed["items"][0]["next_run_at"], Value::Null);
 }

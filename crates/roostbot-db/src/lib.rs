@@ -16,7 +16,7 @@ pub use repo::artifacts::{
 };
 pub use repo::automations::{
     AUTOMATION_FIRE_JOB, AutomationRepo, AutomationRow, AutomationUpdateRow, ExecutionRow,
-    NewAutomationRow, NewExecutionRow, NextRunUpdate,
+    NewAutomationRow, NewExecutionRow,
 };
 pub use repo::bots::{BotRepo, BotRow};
 pub use repo::command_jobs::{CommandJobRepo, CommandJobRow, NewCommandJobRow};

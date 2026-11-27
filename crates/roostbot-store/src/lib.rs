@@ -42,10 +42,11 @@ pub use artifact::{
     NewArtifact, PgArtifactStore,
 };
 pub use automation::{
-    Automation, AutomationExecution, AutomationFireJob, AutomationPatch, AutomationStore,
-    AutomationStoreError, ClaimedAutomation, CronError, CronSchedule, Delivery, ExecutionStatus,
-    ExecutionTrigger, MAX_CONSECUTIVE_FAILURES, MemoryAutomationStore, NewAutomation,
-    PgAutomationStore, TargetKind,
+    ABANDONED_AFTER, Automation, AutomationExecution, AutomationFireJob, AutomationPatch,
+    AutomationStatus, AutomationStore, AutomationStoreError, ClaimedAutomation, CronError,
+    CronSchedule, ExecutionStatus, ExecutionTrigger, MemoryAutomationStore, NewAutomation,
+    NextRunUpdate, PgAutomationStore, ThreadStrategy, TriggerType, WAIT_CAP, local_date,
+    next_run_in_timezone, parse_timezone, timezone_is_valid,
 };
 pub use bot::{
     ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DEFAULT_MEMORY_SCOPES, DmContact,

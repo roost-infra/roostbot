@@ -2,23 +2,24 @@
 //!
 //! CAS、`for update skip locked`、熔断的同一条 update 都在 SQL 里
 //! （见 `AutomationRepo`），这里只负责：
-//! - 在事务里用 Rust 计算下一条 cron 时刻；
+//! - 在事务里用 Rust 计算下一条 cron 时刻（带 IANA 时区）；
 //! - 把行映射成枚举；
 //! - 把错误翻成 [`AutomationStoreError`]。
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use roostbot_db::{
     AutomationRepo, AutomationRow, AutomationUpdateRow, ExecutionRow, NewAutomationRow,
-    NewExecutionRow, NextRunUpdate,
+    NewExecutionRow,
 };
+use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
     Automation, AutomationExecution, AutomationPatch, AutomationStore, AutomationStoreError,
-    ClaimedAutomation, Delivery, ExecutionStatus, ExecutionTrigger, NewAutomation, TargetKind,
-    next_run_for, parse_rfc3339,
+    ClaimedAutomation, ExecutionStatus, ExecutionTrigger, NewAutomation, NextRunUpdate,
+    ThreadStrategy, TriggerType, computed_next_run, next_run_in_timezone, parse_rfc3339,
 };
 
 #[derive(Debug, Clone)]
@@ -41,19 +42,34 @@ fn automation_from_row(row: AutomationRow) -> Result<Automation, AutomationStore
     Ok(Automation {
         id: row.id,
         user_id: row.user_id,
-        target_kind: TargetKind::parse(&row.target_kind).ok_or_else(|| {
-            AutomationStoreError::Unavailable(format!("未知 target_kind: {}", row.target_kind))
+        name: row.name,
+        description: row.description,
+        trigger_type: TriggerType::parse(&row.trigger_type).ok_or_else(|| {
+            AutomationStoreError::Unavailable(format!("未知 trigger_type: {}", row.trigger_type))
         })?,
-        target_id: row.target_id,
-        cron: row.cron,
-        prompt: row.prompt,
-        delivery: Delivery::parse(&row.delivery).ok_or_else(|| {
-            AutomationStoreError::Unavailable(format!("未知 delivery: {}", row.delivery))
-        })?,
-        enabled: row.enabled,
+        cron_expression: row.cron_expression,
+        timezone: row.timezone,
+        trigger_config: row.trigger_config,
         next_run_at: row.next_run_at,
-        last_error: row.last_error,
+        last_run_at: row.last_run_at,
+        instruction: row.instruction,
+        workspace_id: row.workspace_id,
+        llm_model: row.llm_model,
+        bot_id: row.bot_id,
+        thread_strategy: ThreadStrategy::parse(&row.thread_strategy).ok_or_else(|| {
+            AutomationStoreError::Unavailable(format!(
+                "未知 thread_strategy: {}",
+                row.thread_strategy
+            ))
+        })?,
+        conversation_thread_id: row.conversation_thread_id,
+        enabled: row.enabled,
+        max_failures: u32::try_from(row.max_failures).unwrap_or(3),
         consecutive_failures: u32::try_from(row.consecutive_failures).unwrap_or(0),
+        disable_reason: row.disable_reason,
+        delivery_config: row.delivery_config,
+        metadata: row.metadata,
+        last_error: row.last_error,
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
@@ -70,15 +86,68 @@ fn execution_from_row(row: ExecutionRow) -> Result<AutomationExecution, Automati
             AutomationStoreError::Unavailable(format!("未知触发来源: {}", row.trigger_kind))
         })?,
         scheduled_for: row.scheduled_for,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
         run_id: row.run_id,
-        error: row.error,
+        error_message: row.error_message,
+        skip_reason: row.skip_reason,
+        failure_reason: row.failure_reason,
+        delivery_result: row.delivery_result,
+        conversation_thread_id: row.conversation_thread_id,
         created_at: row.created_at,
-        finished_at: row.finished_at,
+        dismissed_at: row.dismissed_at,
     })
 }
 
-fn cron_error(err: &super::CronError) -> AutomationStoreError {
-    AutomationStoreError::InvalidCron(err.to_string())
+fn apply_patch(automation: &mut Automation, patch: &AutomationPatch) {
+    if let Some(name) = &patch.name {
+        automation.name.clone_from(name);
+    }
+    if let Some(description) = &patch.description {
+        automation.description = Some(description.clone());
+    }
+    if let Some(cron) = &patch.cron_expression {
+        automation.cron_expression = Some(cron.clone());
+    }
+    if let Some(timezone) = &patch.timezone {
+        automation.timezone.clone_from(timezone);
+    }
+    if let Some(config) = &patch.trigger_config {
+        automation.trigger_config = Some(config.clone());
+    }
+    if let Some(instruction) = &patch.instruction {
+        automation.instruction.clone_from(instruction);
+    }
+    if let Some(workspace_id) = patch.workspace_id {
+        automation.workspace_id = Some(workspace_id);
+    }
+    if let Some(model) = &patch.llm_model {
+        automation.llm_model = Some(model.clone());
+    }
+    if let Some(bot_id) = patch.bot_id {
+        automation.bot_id = Some(bot_id);
+    }
+    if let Some(strategy) = patch.thread_strategy {
+        automation.thread_strategy = strategy;
+    }
+    if let Some(thread_id) = patch.conversation_thread_id {
+        automation.conversation_thread_id = Some(thread_id);
+    }
+    if let Some(max_failures) = patch.max_failures {
+        automation.max_failures = max_failures;
+    }
+    if let Some(config) = &patch.delivery_config {
+        automation.delivery_config = Some(config.clone());
+    }
+    if let Some(metadata) = &patch.metadata {
+        automation.metadata = Some(metadata.clone());
+    }
+    if let Some(enabled) = patch.enabled {
+        automation.enabled = enabled;
+        if enabled {
+            automation.disable_reason = None;
+        }
+    }
 }
 
 #[async_trait]
@@ -89,13 +158,23 @@ impl AutomationStore for PgAutomationStore {
             &NewAutomationRow {
                 id: new.id,
                 user_id: new.user_id,
-                target_kind: new.target_kind.as_str().to_owned(),
-                target_id: new.target_id,
-                cron: new.cron,
-                prompt: new.prompt,
-                delivery: new.delivery.as_str().to_owned(),
-                enabled: new.enabled,
+                name: new.name,
+                description: new.description,
+                trigger_type: new.trigger_type.as_str().to_owned(),
+                cron_expression: new.cron_expression,
+                timezone: new.timezone,
+                trigger_config: new.trigger_config,
                 next_run_at: new.next_run_at,
+                instruction: new.instruction,
+                workspace_id: new.workspace_id,
+                llm_model: new.llm_model,
+                bot_id: new.bot_id,
+                thread_strategy: new.thread_strategy.as_str().to_owned(),
+                conversation_thread_id: new.conversation_thread_id,
+                enabled: new.enabled,
+                max_failures: i32::try_from(new.max_failures).unwrap_or(3),
+                delivery_config: new.delivery_config,
+                metadata: new.metadata,
             },
         )
         .await
@@ -140,39 +219,56 @@ impl AutomationStore for PgAutomationStore {
         if current.user_id != user_id {
             return Ok(None);
         }
-        let current = automation_from_row(current)?;
-
-        let cron = patch.cron.unwrap_or_else(|| current.cron.clone());
-        let enabled = patch.enabled.unwrap_or(current.enabled);
-        let cron_changed = current.cron != cron;
-        let resumed = enabled && !current.enabled;
-        let missing_next = enabled && current.next_run_at.is_none();
-
-        let next_run = if !enabled {
-            NextRunUpdate::Clear
-        } else if cron_changed || resumed || missing_next {
-            NextRunUpdate::Set(
-                next_run_for(&cron, now)
-                    .map_err(|err| cron_error(&err))?
-                    .ok_or_else(|| {
-                        AutomationStoreError::InvalidCron("cron 永远不会有下一次触发".to_owned())
-                    })?,
-            )
-        } else {
-            NextRunUpdate::Keep
-        };
+        let mut candidate = automation_from_row(current)?;
+        apply_patch(&mut candidate, &patch);
+        let next_run_at =
+            if candidate.enabled {
+                match patch.next_run {
+                    NextRunUpdate::Keep => {
+                        if candidate.next_run_at.is_none()
+                            && candidate.trigger_type == TriggerType::Cron
+                        {
+                            Some(computed_next_run(&candidate, now).map_err(|err| {
+                                AutomationStoreError::InvalidCron(err.to_string())
+                            })?)
+                        } else {
+                            None
+                        }
+                    }
+                    NextRunUpdate::Clear => Some(None),
+                    NextRunUpdate::Set(at) => Some(Some(at)),
+                    NextRunUpdate::Recompute => Some(
+                        computed_next_run(&candidate, now)
+                            .map_err(|err| AutomationStoreError::InvalidCron(err.to_string()))?,
+                    ),
+                }
+            } else {
+                Some(None)
+            };
 
         let row = AutomationRepo::update(
             &self.pool,
             id,
             user_id,
             &AutomationUpdateRow {
-                cron: Some(cron),
-                prompt: patch.prompt,
-                target_id: patch.target_id,
-                delivery: patch.delivery.map(|delivery| delivery.as_str().to_owned()),
-                enabled: Some(enabled),
-                next_run,
+                name: patch.name,
+                description: patch.description,
+                cron_expression: patch.cron_expression,
+                timezone: patch.timezone,
+                trigger_config: patch.trigger_config,
+                instruction: patch.instruction,
+                workspace_id: patch.workspace_id,
+                llm_model: patch.llm_model,
+                bot_id: patch.bot_id,
+                thread_strategy: patch.thread_strategy.map(|value| value.as_str().to_owned()),
+                conversation_thread_id: patch.conversation_thread_id,
+                enabled: patch.enabled,
+                max_failures: patch
+                    .max_failures
+                    .map(|value| i32::try_from(value).unwrap_or(3)),
+                delivery_config: patch.delivery_config,
+                metadata: patch.metadata,
+                next_run_at,
             },
         )
         .await
@@ -198,6 +294,7 @@ impl AutomationStore for PgAutomationStore {
             user_id,
             AutomationPatch {
                 enabled: Some(enabled),
+                next_run: NextRunUpdate::Recompute,
                 ..AutomationPatch::default()
             },
             now,
@@ -222,51 +319,79 @@ impl AutomationStore for PgAutomationStore {
         let mut claimed = Vec::with_capacity(rows.len());
         for row in rows {
             let automation_id = row.id;
-            let cron = row.cron.clone();
+            let trigger_type = TriggerType::parse(&row.trigger_type).unwrap_or(TriggerType::Cron);
             let scheduled_for = row
                 .next_run_at
                 .as_deref()
                 .and_then(parse_rfc3339)
                 .unwrap_or(now);
-            match next_run_for(&cron, now) {
-                Ok(Some(next)) => {
-                    // 认领、推进、执行记录、job 都在同一事务：提交前锁不释放。
-                    AutomationRepo::advance_next_run(&mut tx, automation_id, next)
+            let mut automation = automation_from_row(row)?;
+
+            match trigger_type {
+                TriggerType::Once => {
+                    // 一次性触发：认领即清空。
+                    AutomationRepo::set_next_run(&mut tx, automation_id, None)
                         .await
                         .map_err(|err| AutomationStoreError::unavailable(&err))?;
-                    let new_execution = NewExecutionRow {
-                        id: Uuid::now_v7(),
-                        automation_id,
-                        status: ExecutionStatus::Pending.as_str().to_owned(),
-                        trigger_kind: ExecutionTrigger::Scheduled.as_str().to_owned(),
-                        scheduled_for,
-                    };
-                    let execution = AutomationRepo::insert_execution(&mut tx, &new_execution)
-                        .await
-                        .map_err(|err| AutomationStoreError::unavailable(&err))?;
-                    AutomationRepo::enqueue_fire(&mut tx, automation_id, new_execution.id, false)
-                        .await
-                        .map_err(|err| AutomationStoreError::unavailable(&err))?;
-                    claimed.push(ClaimedAutomation {
-                        automation: automation_from_row(row)?,
-                        execution: execution_from_row(execution)?,
-                    });
+                    automation.next_run_at = None;
                 }
-                Ok(None) => {
-                    AutomationRepo::disable_broken(
-                        &mut tx,
-                        automation_id,
-                        "cron 永远不会有下一次触发",
-                    )
-                    .await
-                    .map_err(|err| AutomationStoreError::unavailable(&err))?;
+                TriggerType::Cron => {
+                    let next = next_run_in_timezone(
+                        automation.cron_expression.as_deref().unwrap_or_default(),
+                        &automation.timezone,
+                        now,
+                    );
+                    match next {
+                        Ok(Some(next)) => {
+                            AutomationRepo::set_next_run(&mut tx, automation_id, Some(next))
+                                .await
+                                .map_err(|err| AutomationStoreError::unavailable(&err))?;
+                            automation.next_run_at = Some(super::rfc3339(next));
+                        }
+                        Ok(None) => {
+                            AutomationRepo::disable_broken(
+                                &mut tx,
+                                automation_id,
+                                "invalid_cron",
+                                "cron 永远不会有下一次触发",
+                            )
+                            .await
+                            .map_err(|err| AutomationStoreError::unavailable(&err))?;
+                            continue;
+                        }
+                        Err(err) => {
+                            AutomationRepo::disable_broken(
+                                &mut tx,
+                                automation_id,
+                                "invalid_cron",
+                                &err.to_string(),
+                            )
+                            .await
+                            .map_err(|err| AutomationStoreError::unavailable(&err))?;
+                            continue;
+                        }
+                    }
                 }
-                Err(err) => {
-                    AutomationRepo::disable_broken(&mut tx, automation_id, &err.to_string())
-                        .await
-                        .map_err(|err| AutomationStoreError::unavailable(&err))?;
-                }
+                TriggerType::Price => continue,
             }
+
+            let new_execution = NewExecutionRow {
+                id: Uuid::now_v7(),
+                automation_id,
+                status: ExecutionStatus::Pending.as_str().to_owned(),
+                trigger_kind: ExecutionTrigger::Scheduled.as_str().to_owned(),
+                scheduled_for,
+            };
+            let execution = AutomationRepo::insert_execution(&mut tx, &new_execution)
+                .await
+                .map_err(|err| AutomationStoreError::unavailable(&err))?;
+            AutomationRepo::enqueue_fire(&mut tx, automation_id, new_execution.id, false)
+                .await
+                .map_err(|err| AutomationStoreError::unavailable(&err))?;
+            claimed.push(ClaimedAutomation {
+                automation,
+                execution: execution_from_row(execution)?,
+            });
         }
         tx.commit()
             .await
@@ -279,7 +404,6 @@ impl AutomationStore for PgAutomationStore {
         automation_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<AutomationExecution, AutomationStoreError> {
-        // 先确认行还在（级联删除后 FK 会报错，给调用方一个明确的 NotFound）。
         if AutomationRepo::get(&self.pool, automation_id)
             .await
             .map_err(|err| AutomationStoreError::unavailable(&err))?
@@ -312,15 +436,83 @@ impl AutomationStore for PgAutomationStore {
         execution_from_row(execution)
     }
 
+    async fn mark_running(
+        &self,
+        automation_id: Uuid,
+        execution_id: Uuid,
+        thread_id: Uuid,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, AutomationStoreError> {
+        AutomationRepo::mark_running(&self.pool, automation_id, execution_id, thread_id)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))
+    }
+
+    async fn mark_waiting(
+        &self,
+        automation_id: Uuid,
+        execution_id: Uuid,
+        thread_id: Uuid,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, AutomationStoreError> {
+        AutomationRepo::mark_waiting(&self.pool, automation_id, execution_id, thread_id)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))
+    }
+
+    async fn touch_execution(
+        &self,
+        execution_id: Uuid,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, AutomationStoreError> {
+        AutomationRepo::touch_execution(&self.pool, execution_id)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))
+    }
+
+    async fn has_earlier_waiting_execution(
+        &self,
+        automation_id: Uuid,
+        execution_id: Uuid,
+    ) -> Result<bool, AutomationStoreError> {
+        AutomationRepo::has_earlier_waiting_execution(&self.pool, automation_id, execution_id)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))
+    }
+
+    async fn settle_skipped(
+        &self,
+        automation_id: Uuid,
+        execution_id: Uuid,
+        skip_reason: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<AutomationExecution>, AutomationStoreError> {
+        AutomationRepo::settle_skipped(&self.pool, automation_id, execution_id, skip_reason)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))?
+            .map(execution_from_row)
+            .transpose()
+    }
+
     async fn record_success(
         &self,
         automation_id: Uuid,
         execution_id: Uuid,
         run_id: Uuid,
+        thread_id: Uuid,
+        delivery_result: Value,
+        _now: DateTime<Utc>,
     ) -> Result<(), AutomationStoreError> {
-        AutomationRepo::record_success(&self.pool, automation_id, execution_id, run_id)
-            .await
-            .map_err(|err| AutomationStoreError::unavailable(&err))
+        AutomationRepo::record_success(
+            &self.pool,
+            automation_id,
+            execution_id,
+            run_id,
+            thread_id,
+            &delivery_result,
+        )
+        .await
+        .map_err(|err| AutomationStoreError::unavailable(&err))
     }
 
     async fn record_failure(
@@ -328,16 +520,30 @@ impl AutomationStore for PgAutomationStore {
         automation_id: Uuid,
         execution_id: Uuid,
         error: &str,
-        max_failures: u32,
+        failure_reason: &str,
         _now: DateTime<Utc>,
-    ) -> Result<Automation, AutomationStoreError> {
-        let max_failures = i32::try_from(max_failures).unwrap_or(i32::MAX);
-        AutomationRepo::record_failure(&self.pool, automation_id, execution_id, error, max_failures)
+    ) -> Result<Option<Automation>, AutomationStoreError> {
+        AutomationRepo::record_failure(
+            &self.pool,
+            automation_id,
+            execution_id,
+            error,
+            failure_reason,
+        )
+        .await
+        .map_err(|err| AutomationStoreError::unavailable(&err))?
+        .map(automation_from_row)
+        .transpose()
+    }
+
+    async fn set_conversation_thread(
+        &self,
+        automation_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<(), AutomationStoreError> {
+        AutomationRepo::set_conversation_thread(&self.pool, automation_id, thread_id)
             .await
-            .map_err(|err| AutomationStoreError::unavailable(&err))?
-            .map(automation_from_row)
-            .transpose()?
-            .ok_or(AutomationStoreError::NotFound(automation_id))
+            .map_err(|err| AutomationStoreError::unavailable(&err))
     }
 
     async fn get_execution(
@@ -378,24 +584,29 @@ impl AutomationStore for PgAutomationStore {
             .collect()
     }
 
-    async fn resolve_execution(
+    async fn last_execution(
+        &self,
+        automation_id: Uuid,
+    ) -> Result<Option<AutomationExecution>, AutomationStoreError> {
+        AutomationRepo::last_execution(&self.pool, automation_id)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))?
+            .map(execution_from_row)
+            .transpose()
+    }
+
+    async fn skip_execution(
         &self,
         automation_id: Uuid,
         execution_id: Uuid,
-        status: ExecutionStatus,
+        _now: DateTime<Utc>,
     ) -> Result<Option<AutomationExecution>, AutomationStoreError> {
-        if let Some(row) = AutomationRepo::resolve_execution(
-            &self.pool,
-            automation_id,
-            execution_id,
-            status.as_str(),
-        )
-        .await
-        .map_err(|err| AutomationStoreError::unavailable(&err))?
+        if let Some(row) = AutomationRepo::skip_execution(&self.pool, automation_id, execution_id)
+            .await
+            .map_err(|err| AutomationStoreError::unavailable(&err))?
         {
             return execution_from_row(row).map(Some);
         }
-        // CAS 没改到行：要么已经 skipped/dismissed（幂等返回），要么不存在。
         AutomationRepo::get_execution(&self.pool, automation_id, execution_id)
             .await
             .map_err(|err| AutomationStoreError::unavailable(&err))?
@@ -403,22 +614,25 @@ impl AutomationStore for PgAutomationStore {
             .transpose()
     }
 
-    async fn delivery_default(&self, user_id: &str) -> Result<Delivery, AutomationStoreError> {
-        let raw = AutomationRepo::delivery_default(&self.pool, user_id)
+    async fn dismiss_execution(
+        &self,
+        automation_id: Uuid,
+        execution_id: Uuid,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<AutomationExecution>, AutomationStoreError> {
+        AutomationRepo::dismiss_execution(&self.pool, automation_id, execution_id)
             .await
-            .map_err(|err| AutomationStoreError::unavailable(&err))?;
-        Ok(raw
-            .as_deref()
-            .and_then(Delivery::parse)
-            .unwrap_or(Delivery::Thread))
+            .map_err(|err| AutomationStoreError::unavailable(&err))?
+            .map(execution_from_row)
+            .transpose()
     }
 
-    async fn set_delivery_default(
+    async fn settle_abandoned(
         &self,
-        user_id: &str,
-        delivery: Delivery,
-    ) -> Result<(), AutomationStoreError> {
-        AutomationRepo::set_delivery_default(&self.pool, user_id, delivery.as_str())
+        now: DateTime<Utc>,
+        idle: TimeDelta,
+    ) -> Result<Vec<(Uuid, Uuid)>, AutomationStoreError> {
+        AutomationRepo::settle_abandoned(&self.pool, now, idle)
             .await
             .map_err(|err| AutomationStoreError::unavailable(&err))
     }
