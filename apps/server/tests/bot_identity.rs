@@ -707,6 +707,7 @@ async fn bot_model_change_takes_effect_next_turn() {
             pinned,
             ThreadSettings {
                 model: Some("m1".to_owned()),
+                ..ThreadSettings::default()
             },
         )
         .await

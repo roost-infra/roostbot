@@ -53,6 +53,6 @@ pub use mcp_surface::{BuiltinMcpCatalog, BuiltinMcpServer, McpOAuthConfig, Vault
 pub use router::router;
 pub use secrets::{SecretBox, SecretError, V1SecretBox, V2SecretBox, VAULT_KEY_ENV};
 pub use skills_fs::SkillFs;
-pub use skills_prompt::SkillPrompt;
+pub use skills_prompt::{content_hash, render_skills_prompt, skills_append};
 pub use skills_sync::{SkillSyncReport, is_agent_installed, sync_workspace_skills};
 pub use state::{AppState, AppStateBuilder, Stores};

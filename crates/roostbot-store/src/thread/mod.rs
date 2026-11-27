@@ -122,6 +122,13 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
         settings: roostbot_protocol::item::ThreadSettings,
     ) -> Result<(), StoreError>;
 
+    /// 记录"最近一次写进历史的技能清单 hash"（T8b 头部不变量）。
+    ///
+    /// 单独一个方法而不是整对象 `set_settings`：这里**只改一个字段**，
+    /// 不能碰到 `model`（或以后新增的其它设置）——否则一次技能清单更新会把
+    /// 线程模型抹掉。线程不存在时返回 `NotFound`。
+    async fn set_skills_hash(&self, thread_id: ThreadId, hash: &str) -> Result<(), StoreError>;
+
     /// 线程所有者（`threads.user_id`）。
     ///
     /// 审批作答要区分"不是线程所有者 → 403 `approval_forbidden`"，
@@ -203,23 +210,37 @@ pub struct TurnView {
 ///
 /// 两个上限**取先到者**，且只允许在 `user_message` 边界切：
 /// 工具调用与它的结果属于同一个 turn，切在中间会让模型看到孤立的 tool 消息。
+///
+/// T8b 起默认是**粘性**的：窗口起点按 `sticky_block_turns` 个 turn 一块量化，
+/// 同一块内起点不变，头每块才动一次（而不是每回合都动）。硬截断只是最后保险，
+/// 长历史应当由上下文压缩处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectionPolicy {
-    /// 最多保留最近多少个 turn。
+    /// 最多保留最近多少个 turn（粘性模式下是"至少保留"，最多多留一块）。
     pub max_turns: usize,
     /// 最多保留最近多少条消息。
     pub max_messages: usize,
+    /// 粘性裁剪：窗口起点按块量化，头每 `sticky_block_turns` 轮才动一次。
+    ///
+    /// `false` = 旧行为（精确保留最近 `max_turns` / `max_messages`，起点每回合
+    /// 都可能前移）。保留这个开关是为了能回退与对拍。
+    pub sticky: bool,
+    /// 粘性模式的块大小（turn 数）。默认 25：300 回合里最多动 12 次头。
+    pub sticky_block_turns: usize,
 }
 
 impl Default for ProjectionPolicy {
     fn default() -> Self {
         // 硬截断只是**最后保险**：引擎每步先跑上下文压缩（见
-        // `roostbot-compaction`），正常路径下不会走到这里。上限从 20/100 放到
-        // 200/400，是为了避免压缩开启前"无声丢掉大段历史"；真到 200 turn 还被
-        // 截断，说明压缩完全没生效，那时留 200 轮也比留 20 轮安全。
+        // `roostbot-compaction`），正常路径下不会走到这里。上限从 200/400 放到
+        // 1000/2000，是为了让长历史**交给压缩**，而不是每回合移动一次头部；
+        // 真到 1000 turn 还被截断，说明压缩完全没生效，那时留 1000 轮也比留
+        // 200 轮安全。
         Self {
-            max_turns: 200,
-            max_messages: 400,
+            max_turns: 1_000,
+            max_messages: 2_000,
+            sticky: true,
+            sticky_block_turns: 25,
         }
     }
 }
@@ -235,14 +256,46 @@ impl HistoryProjection {
     /// position 返回）；投影本身保持输入顺序。
     ///
     /// 丢弃：`reasoning` / `plan` / `approval_request` / `error`（不进入模型上下文）。
+    ///
+    /// T8b 的头部不变量：
+    /// - 线程里**第一条** `system_message` 是会话级头部，投影时**置于最前**，
+    ///   且不受窗口裁剪 / 摘要压缩影响（它永远在请求的第 0 条）；
+    /// - 之后追加的 `system_message`（技能清单变化）留在历史中的原位——这是
+    ///   "追加而不是改写头部"，已经发出的前缀仍然可复用；
+    /// - 旧数据没有 `system_message` → 投影结果与以前逐字节一致（兼容）。
     #[must_use]
     pub fn project(items: &[Item], policy: &ProjectionPolicy) -> Vec<Message> {
+        // 会话级 system：按传入顺序的第一条 `system_message`。它可能写在线程
+        // 中途（老线程第一次装配技能清单），所以不能假设它在数组首位。
+        let session_system = items.iter().find_map(|item| match &item.kind {
+            ItemKind::SystemMessage { text } => Some((item.id, text.clone())),
+            _ => None,
+        });
+
         let mut messages = Vec::with_capacity(items.len());
         // 当前 turn 的第一条消息下标；`tool_call` 只并入**本 turn** 的 assistant。
+        // 前导 system 之后才是第一条 user，所以初值取 system 的数量。
         let mut turn_start = 0;
 
+        if let Some((_, text)) = &session_system {
+            messages.push(Message::system(text.clone()));
+            turn_start = messages.len();
+        }
+
         for item in items {
+            // 会话级头部已经放到最前，这里跳过它，避免出现两次。
+            if session_system
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item.id)
+            {
+                continue;
+            }
             match &item.kind {
+                ItemKind::SystemMessage { text } => {
+                    // 追加到历史里的提示更新：留在它在历史中的位置（in-history
+                    // append）。它不重置 `turn_start`（不是 user 边界）。
+                    messages.push(Message::system(text.clone()));
+                }
                 ItemKind::UserMessage { text } => {
                     messages.push(Message::user(text.clone()));
                     turn_start = messages.len();
@@ -297,16 +350,26 @@ impl HistoryProjection {
                 // 摘要消息由 `summary_message` 统一包装，包装前缀只有一份实现，
                 // 线上与回放的字节因此相同（前缀缓存的前提）。
                 ItemKind::Summary { text } => {
+                    // 会话级 system 在头部、**不是**被压缩的历史，必须原样保留：
+                    // 压缩只替换它之后的历史（与线上 `CompressionHook` 跳过前导
+                    // system 的口径一致）。否则摘要会让请求第 0 条从 system 变成
+                    // 摘要，头部前缀整段失效。
+                    let leading = messages
+                        .iter()
+                        .take_while(|message| message.role == Role::System)
+                        .count();
                     let keep_from = messages
                         .iter()
                         .rposition(|message| message.role == Role::User)
-                        .unwrap_or(0);
-                    let mut next = Vec::with_capacity(messages.len().saturating_sub(keep_from) + 1);
+                        .unwrap_or(leading)
+                        .max(leading);
+                    let mut next = Vec::with_capacity(messages.len().saturating_sub(keep_from) + 2);
+                    next.extend(messages[..leading].iter().cloned());
                     next.push(summary_message(text.clone()));
                     next.extend(messages.into_iter().skip(keep_from));
                     messages = next;
                     // 摘要之后、下一条 user 之前的内容属于被压缩的那个回合。
-                    turn_start = 1;
+                    turn_start = leading + 1;
                 }
                 // 未完成的回复与以下类型都不进模型上下文。
                 ItemKind::AgentMessage { .. }
@@ -360,31 +423,67 @@ impl HistoryProjection {
 /// - 最后一个 turn 永远保留（即使它自己超过 `max_messages`，也不能切碎工具对）；
 /// - 向前扩展时同时检查两个上限，任一超限就停（"取先到者"）；
 /// - 没有 user 消息（理论上不该发生）时不裁，避免切出无主消息。
+/// - 前导 `system` 消息**永远保留**：它是会话级头部，裁剪只能动它之后的尾部。
+///
+/// 粘性（`policy.sticky`）时窗口起点按 `sticky_block_turns` 个 turn 一块量化：
+/// 起点向下取整到块边界，同一块内不变，所以头每块才动一次。代价是窗口最多
+/// 比 `max_turns` 多留一块——这是"用一点窗口换头部稳定"的刻意选择：硬截断
+/// 只是最后保险，长历史应当先被压缩处理。
+///
+/// `sticky = false` 保留旧行为：精确从最后一轮向前扩，两个上限取先到者。
 fn trim_to_window(mut messages: Vec<Message>, policy: &ProjectionPolicy) -> Vec<Message> {
+    // 前导 system 不属于"历史窗口"，永远保留，也不计入 max_messages。
+    let leading_system = messages
+        .iter()
+        .take_while(|message| message.role == Role::System)
+        .count();
     let boundaries: Vec<usize> = messages
         .iter()
         .enumerate()
+        .skip(leading_system)
         .filter(|(_, message)| message.role == Role::User)
         .map(|(index, _)| index)
         .collect();
 
-    let Some((&last, rest)) = boundaries.split_last() else {
+    let Some(&last) = boundaries.last() else {
         return messages;
     };
 
-    let mut start = last;
-    let mut turns = 1usize;
-    for &boundary in rest.iter().rev() {
-        let next_turns = turns + 1;
-        let next_len = messages.len() - boundary;
-        if next_turns > policy.max_turns || next_len > policy.max_messages {
-            break;
+    let start = if policy.sticky {
+        let total = boundaries.len();
+        let keep = total.min(policy.max_turns.max(1));
+        let block = policy.sticky_block_turns.max(1);
+        // 至少保留最近 `max_turns` 轮；起点向下贴到块边界，因此同一块内不动。
+        let mut first = (total - keep) / block * block;
+        // `max_messages` 是硬约束：仍然超限时按**整块**前移（不是逐轮）。
+        while first + 1 < total && messages.len() - boundaries[first] > policy.max_messages {
+            first = (first + block).min(total - 1);
         }
-        start = boundary;
-        turns = next_turns;
-    }
+        boundaries[first]
+    } else {
+        // 旧行为：从最后一轮向前逐轮扩，任一上限超限就停（"取先到者"）。
+        let mut start = last;
+        let mut turns = 1usize;
+        for &boundary in boundaries[..boundaries.len() - 1].iter().rev() {
+            let next_turns = turns + 1;
+            let next_len = messages.len() - boundary;
+            if next_turns > policy.max_turns || next_len > policy.max_messages {
+                break;
+            }
+            start = boundary;
+            turns = next_turns;
+        }
+        start
+    };
 
-    messages.split_off(start)
+    if start <= leading_system {
+        // 没有可裁的历史（窗口从头开始），保持原样。
+        return messages;
+    }
+    let tail = messages.split_off(start);
+    messages.truncate(leading_system);
+    messages.extend(tail);
+    messages
 }
 
 /// 保留策略。骨架：只描述意图，不做清理。
@@ -617,11 +716,14 @@ mod tests {
     fn projection_cuts_at_user_boundary() {
         // 每轮 4 条消息：user / tool_call(并入 assistant) / tool_result / assistant。
         // 构造 30 轮，窄策略（20 轮）只应保留最近 20 轮 = 80 条消息。
-        // 注意：默认策略已经放宽到 200 轮 / 400 条（压缩先跑，硬截断只是保险），
-        // 所以这里显式传一个窄策略，而不是依赖 Default。
+        // 注意：默认策略是粘性 1000 轮 / 2000 条（压缩先跑，硬截断只是保险），
+        // 所以这里显式传一个窄策略，并关掉粘性——这个测试守的是**旧精确行为**
+        // （`sticky = false`），粘性行为另有专门测试。
         let twenty_turns = ProjectionPolicy {
             max_turns: 20,
             max_messages: 100,
+            sticky: false,
+            sticky_block_turns: 25,
         };
         let mut items = Vec::new();
         for index in 0..30 {
@@ -660,6 +762,8 @@ mod tests {
         let narrow = ProjectionPolicy {
             max_turns: 100,
             max_messages: 10,
+            sticky: false,
+            sticky_block_turns: 25,
         };
         let messages = HistoryProjection::project(&items, &narrow);
         assert_eq!(messages.len(), 8);
@@ -670,8 +774,10 @@ mod tests {
     #[test]
     fn projection_default_is_a_last_resort_not_a_hard_cut() {
         let policy = ProjectionPolicy::default();
-        assert_eq!(policy.max_turns, 200);
-        assert_eq!(policy.max_messages, 400);
+        assert_eq!(policy.max_turns, 1_000);
+        assert_eq!(policy.max_messages, 2_000);
+        assert!(policy.sticky, "默认必须粘性：头每块才动一次");
+        assert_eq!(policy.sticky_block_turns, 25);
         // 30 轮的对话落在默认窗口内，因此一条都不该被硬截断。
         let items: Vec<Item> = (0..30)
             .flat_map(|index| {
@@ -751,10 +857,229 @@ mod tests {
         let policy = ProjectionPolicy {
             max_turns: 1,
             max_messages: 100,
+            // 这个测试守的是"只保留最后一轮"的旧精确语义。
+            sticky: false,
+            sticky_block_turns: 25,
         };
         let messages = HistoryProjection::project(&items, &policy);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, Role::User);
         assert_eq!(text_of(&messages[0]), "第二轮");
+    }
+
+    // ------------------------------------------------- T8b：头部不变量
+
+    fn system_message(turn_id: TurnId, text: &str) -> Item {
+        item(turn_id, ItemKind::SystemMessage { text: text.into() })
+    }
+
+    /// 一条 turn 的两个 item（user + assistant），用于 300 回合模拟。
+    fn turn_items(index: u32) -> Vec<Item> {
+        let turn_id = TurnId::now();
+        vec![
+            user(turn_id, &format!("问{index}")),
+            assistant(turn_id, &format!("答{index}")),
+        ]
+    }
+
+    /// 会话级 system 必须置于最前、且只出现一次（即使是写在线程中途的）。
+    #[test]
+    fn session_system_is_hoisted_to_front_and_appears_once() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "第一轮"),
+            assistant(turn_id, "第一轮回答"),
+            // 老线程第一次装配技能清单：写点在线程中途，但它是会话级头部。
+            system_message(turn_id, "会话级系统提示"),
+            user(turn_id, "第二轮"),
+            assistant(turn_id, "第二轮回答"),
+        ];
+
+        let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(text_of(&messages[0]), "会话级系统提示");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::System)
+                .count(),
+            1,
+            "会话级 system 只能出现一次"
+        );
+        // 其它对话顺序不变。
+        assert_eq!(text_of(&messages[1]), "第一轮");
+        assert_eq!(text_of(&messages[2]), "第一轮回答");
+        assert_eq!(text_of(&messages[3]), "第二轮");
+    }
+
+    /// 之后追加的提示更新留在历史原位——这是"追加而不是改写头部"的核心断言：
+    /// 同一线程第 2 回合的 request 前缀 = 第 1 回合 request 的全部消息。
+    #[test]
+    fn appended_system_message_keeps_history_position_and_prefix() {
+        let one = TurnId::now();
+        let two = TurnId::now();
+        let mut items = vec![
+            system_message(one, "会话级系统提示"),
+            user(one, "第一轮"),
+            assistant(one, "第一轮回答"),
+        ];
+        let first_turn: Vec<Message> =
+            HistoryProjection::project(&items, &ProjectionPolicy::default());
+        assert_eq!(first_turn[0].role, Role::System);
+
+        // 技能清单变化：追加一条 in-history system，再继续第二轮。
+        items.push(system_message(two, "更新后的技能清单"));
+        items.push(user(two, "第二轮"));
+        items.push(assistant(two, "第二轮回答"));
+
+        let second_turn = HistoryProjection::project(&items, &ProjectionPolicy::default());
+        assert_eq!(second_turn[0].role, Role::System);
+        assert_eq!(text_of(&second_turn[0]), "会话级系统提示");
+        assert_eq!(
+            second_turn[3].role,
+            Role::System,
+            "追加的提示必须在历史中的原位"
+        );
+        assert_eq!(text_of(&second_turn[3]), "更新后的技能清单");
+        assert!(
+            second_turn.len() > first_turn.len()
+                && first_turn
+                    .iter()
+                    .zip(second_turn.iter())
+                    .all(|(a, b)| a.role == b.role && a.content == b.content),
+            "第二回合的请求必须以第一回合为前缀"
+        );
+    }
+
+    /// 兼容：旧数据（没有 `system_message`）的投影与以前完全一样。
+    #[test]
+    fn legacy_items_without_system_message_project_unchanged() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            user(turn_id, "问"),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+            assistant(turn_id, "答"),
+        ];
+        let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].role, Role::User);
+        assert!(messages.iter().all(|message| message.role != Role::System));
+    }
+
+    /// 裁剪不能把会话级 system 切掉（它是请求第 0 条）。
+    #[test]
+    fn trim_always_keeps_the_leading_system_message() {
+        let mut items = vec![system_message(TurnId::now(), "会话级系统提示")];
+        for index in 0..10 {
+            items.extend(turn_items(index));
+        }
+        for sticky in [true, false] {
+            let policy = ProjectionPolicy {
+                max_turns: 2,
+                max_messages: 4,
+                sticky,
+                sticky_block_turns: 25,
+            };
+            let messages = HistoryProjection::project(&items, &policy);
+            assert_eq!(
+                messages[0].role,
+                Role::System,
+                "sticky={sticky} 时头部 system 不能被裁掉"
+            );
+            assert_eq!(text_of(&messages[0]), "会话级系统提示");
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == Role::System)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    /// 摘要压缩不能把会话级 system 吃掉（压缩只替换它之后的历史）。
+    #[test]
+    fn summary_keeps_the_leading_system_message() {
+        let turn_id = TurnId::now();
+        let items = vec![
+            system_message(turn_id, "会话级系统提示"),
+            user(turn_id, "第一轮"),
+            assistant(turn_id, "第一轮回答"),
+            user(turn_id, "第二轮"),
+            item(
+                turn_id,
+                ItemKind::Summary {
+                    text: "第一轮聊了什么".into(),
+                },
+            ),
+            assistant(turn_id, "第二轮回答"),
+        ];
+        let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(text_of(&messages[0]), "会话级系统提示");
+        assert!(
+            messages[1]
+                .content
+                .starts_with(roostbot_agent::SUMMARY_PREFIX)
+        );
+        // 摘要之前的第一轮被压掉；system 保留，最后一条 user 及其之后保留
+        // （压缩发生时"当前回合"的锚点，与线上 CompressionHook 口径一致）。
+        assert!(messages.iter().all(|m| m.content != "第一轮回答"));
+        assert_eq!(text_of(&messages[2]), "第二轮");
+        assert_eq!(text_of(&messages[3]), "第二轮回答");
+    }
+
+    /// 300 回合模拟：粘性窗口下"头变动次数"≤ 回合数 / 25；旧行为每回合都动。
+    ///
+    /// 这是 T8b 验收 1 的可执行版本：用投影本身（而不是日志）数头部前移次数。
+    /// 逐回合追加（每回合 2 条 item）投影，数"头部（第一条消息）变了多少次"。
+    fn head_changes(items: &[Item], policy: &ProjectionPolicy) -> (u32, usize) {
+        let mut previous: Option<String> = None;
+        let mut changes = 0u32;
+        let mut kept = 0usize;
+        for end in (2..=items.len()).step_by(2) {
+            let messages = HistoryProjection::project(&items[..end], policy);
+            let head = messages[0].content.clone();
+            if previous.as_ref().is_some_and(|last| last != &head) {
+                changes += 1;
+            }
+            previous = Some(head);
+            kept = messages.len();
+        }
+        (changes, kept)
+    }
+
+    #[test]
+    fn sticky_trim_moves_head_at_most_once_per_block() {
+        let items: Vec<Item> = (0..300).flat_map(turn_items).collect();
+        let sticky = ProjectionPolicy {
+            // 故意用一个会触发的窗口：若默认 1000 轮，300 回合根本不会裁。
+            max_turns: 100,
+            max_messages: 1_000,
+            sticky: true,
+            sticky_block_turns: 25,
+        };
+        let legacy = ProjectionPolicy {
+            max_turns: 100,
+            max_messages: 1_000,
+            sticky: false,
+            sticky_block_turns: 25,
+        };
+
+        let (sticky_changes, _) = head_changes(&items, &sticky);
+        let (legacy_changes, _) = head_changes(&items, &legacy);
+        assert!(
+            sticky_changes <= 300 / 25,
+            "粘性窗口 300 回合最多动 12 次头，实际 {sticky_changes}"
+        );
+        assert!(
+            legacy_changes >= 100,
+            "旧行为应当几乎每回合都动（实际 {legacy_changes}）"
+        );
+        assert!(
+            sticky_changes * 4 < legacy_changes,
+            "粘性必须显著减少头部变动（{sticky_changes} vs {legacy_changes}）"
+        );
     }
 }

@@ -209,45 +209,6 @@ impl Engine {
                     .await;
             }
 
-            // ---- 上下文压缩：默认只在回合边界跑，中途仅"不压会超窗"例外 ----
-            //
-            // 位置很关键：必须在 `before_model` 之前，因为之后 `request.messages`
-            // 就被复制进请求了；也必须在工具面快照之前，让本步广告的工具面与压缩
-            // 后的消息来自同一时刻。钩子自己决定"要不要压"，失败/超时按约定返回
-            // `None`，绝不让回合失败（见 `crate::compression`）。
-            //
-            // 为什么回合内不再每步压：中途压缩会把**已经发过的前缀全部改写**，
-            // 本回合后续每一步都按全价重算——比"压完这一轮多花一次"贵得多
-            // （见 `docs/design/prefix-cache.md` C）。
-            let mid_turn = step > 0;
-            let compress_now = !mid_turn
-                || self
-                    .compression
-                    .as_ref()
-                    .is_some_and(|hook| hook.needs_overflow_compaction(&ctx.messages));
-            let mut compressed_mid_turn = false;
-            if compress_now
-                && let Some(compression) = &self.compression
-                && let Some(report) = compression.compress(&mut ctx.messages).await
-            {
-                if mid_turn {
-                    compressed_mid_turn = true;
-                    tracing::warn!(
-                        step,
-                        tokens_before = report.tokens_before,
-                        tokens_after = report.tokens_after,
-                        "回合中途压缩：已发前缀被改写，本步起开新请求序列"
-                    );
-                }
-                ctx.emit(AgentEvent::ContextCompacted {
-                    strategy: report.strategy,
-                    tokens_before: report.tokens_before,
-                    tokens_after: report.tokens_after,
-                    dropped_turns: report.dropped_turns,
-                    summary: report.summary,
-                });
-            }
-
             // ---- 工具面冻结：每步开始抓一次快照 ----
             //
             // 抄 Codex `session/turn.rs` 的 "Capture once so context, advertised tools,
@@ -274,6 +235,53 @@ impl Engine {
                 Flow::Stop { reason } => return self.finish_stopped(ctx, reason, usage).await,
                 Flow::Interrupt { reason, payload } => {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
+                }
+            }
+
+            // ---- 上下文压缩：默认只在回合边界跑，中途仅"不压会超窗"例外 ----
+            //
+            // 位置（T8b）：放在 `before_model` **之后**、请求定稿之前。压缩钩子要
+            // 拿"本步最终请求的头部（system + tools）"去构造摘要请求——只有与真正
+            // 发出去的请求逐字节相同，摘要调用才能命中服务端热前缀（只付指令 +
+            // 输出）。放在中间件之前抓头，中间件一旦改写 system/tools 就会失配。
+            //
+            // 压缩改的是 `ctx.messages`；本步请求的消息必须跟着换（否则压缩白做）。
+            // 钩子自己决定"要不要压"，失败/超时按约定返回 `None`，绝不让回合失败。
+            //
+            // 为什么回合内不再每步压：中途压缩会把**已经发过的前缀全部改写**，
+            // 本回合后续每一步都按全价重算——比"压完这一轮多花一次"贵得多
+            // （见 `docs/design/prefix-cache.md` C）。
+            let mid_turn = step > 0;
+            let compress_now = !mid_turn
+                || self
+                    .compression
+                    .as_ref()
+                    .is_some_and(|hook| hook.needs_overflow_compaction(&ctx.messages));
+            let mut compressed_mid_turn = false;
+            if compress_now && let Some(compression) = &self.compression {
+                let header = crate::compression::CompactionHeader {
+                    system: request.system.clone(),
+                    tools: request.tools.clone(),
+                };
+                if let Some(report) = compression.compress(&mut ctx.messages, &header).await {
+                    // 压缩后的消息才是本步真正发给模型的内容。
+                    request.messages.clone_from(&ctx.messages);
+                    if mid_turn {
+                        compressed_mid_turn = true;
+                        tracing::warn!(
+                            step,
+                            tokens_before = report.tokens_before,
+                            tokens_after = report.tokens_after,
+                            "回合中途压缩：已发前缀被改写，本步起开新请求序列"
+                        );
+                    }
+                    ctx.emit(AgentEvent::ContextCompacted {
+                        strategy: report.strategy,
+                        tokens_before: report.tokens_before,
+                        tokens_after: report.tokens_after,
+                        dropped_turns: report.dropped_turns,
+                        summary: report.summary,
+                    });
                 }
             }
 
@@ -1966,6 +1974,7 @@ mod tests {
         async fn compress(
             &self,
             messages: &mut Vec<Message>,
+            _header: &crate::compression::CompactionHeader,
         ) -> Option<crate::compression::CompressionReport> {
             if messages.len() < 2 {
                 return None;
@@ -2030,6 +2039,75 @@ mod tests {
         assert_eq!(compacted.2, 1);
         assert_eq!(compacted.3, 1);
         assert_eq!(compacted.4.as_deref(), Some("旧历史摘要"));
+    }
+
+    /// T8b：压缩钩子收到的 header 必须与**本步真正发出的请求**逐字节相同。
+    ///
+    /// 摘要调用靠它命中热前缀；若引擎在 `before_model` 之前抓头，中间件改写
+    /// tools/system 后摘要请求就会失配（这是本次改动挪动压缩位置的原因）。
+    #[tokio::test]
+    async fn compression_header_matches_the_dispatched_request() {
+        #[derive(Debug, Default)]
+        struct HeaderCapture {
+            header: Mutex<Option<crate::compression::CompactionHeader>>,
+        }
+
+        #[async_trait]
+        impl crate::compression::ContextCompression for HeaderCapture {
+            async fn compress(
+                &self,
+                _messages: &mut Vec<Message>,
+                header: &crate::compression::CompactionHeader,
+            ) -> Option<crate::compression::CompressionReport> {
+                *self.header.lock().expect("锁未被毒化") = Some(header.clone());
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        struct RewriteHead;
+
+        #[async_trait]
+        impl Middleware for RewriteHead {
+            fn name(&self) -> &'static str {
+                "rewrite_head"
+            }
+
+            async fn before_model(
+                &self,
+                _ctx: &mut TurnCtx<'_>,
+                request: &mut ModelRequest,
+            ) -> Flow {
+                // 模拟"中间件在本步改写头部"：摘要请求必须看到改写后的最终值。
+                request.system = Some("改写后的 system".to_owned());
+                request.tools = vec![ToolSpec {
+                    name: "only".to_owned(),
+                    description: "只此一个".to_owned(),
+                    parameters: json!({ "type": "object" }),
+                }];
+                Flow::Continue
+            }
+        }
+
+        let capture = Arc::new(HeaderCapture::default());
+        let model = Arc::new(CapturingModel::new(vec![text_response("好了")]));
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(RewriteHead));
+        let engine = Engine::new(model.clone(), Arc::new(ToolRegistry::new()), chain, 4)
+            .with_compression(capture.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        engine.run(&mut ctx).await.expect("回合应成功");
+
+        let request = model.captured().pop().expect("一次模型调用");
+        let header = capture
+            .header
+            .lock()
+            .expect("锁未被毒化")
+            .clone()
+            .expect("压缩钩子应被调用");
+        assert_eq!(header.system, request.system, "system 必须与最终请求一致");
+        assert_eq!(header.tools, request.tools, "tools 必须与最终请求一致");
     }
 
     #[tokio::test]

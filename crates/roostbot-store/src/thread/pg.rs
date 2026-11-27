@@ -184,6 +184,25 @@ impl ThreadStore for PgThreadStore {
         Ok(())
     }
 
+    async fn set_skills_hash(&self, thread_id: ThreadId, hash: &str) -> Result<(), StoreError> {
+        // 用 JSONB 合并而不是整对象覆盖：并发读改写不会把 `model` 等其它设置
+        // 抹掉（`set_settings` 是整对象覆盖，不能在这里复用）。
+        let affected = sqlx::query(
+            "update threads set settings = settings || jsonb_build_object('skills_hash', $2::text) \
+             where id = $1",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(hash)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?
+        .rows_affected();
+        if affected == 0 {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        Ok(())
+    }
+
     async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
         Ok(ThreadRepo::get(&self.pool, thread_id)
             .await

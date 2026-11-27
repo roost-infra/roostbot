@@ -355,7 +355,10 @@ pub async fn create_thread(
                 title,
                 parent_thread_id: None,
                 bot_id: None,
-                settings: ThreadSettings { model },
+                settings: ThreadSettings {
+                    model,
+                    ..ThreadSettings::default()
+                },
                 updated_at: String::new(),
             },
             &principal.user_id,

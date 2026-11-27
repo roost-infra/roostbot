@@ -9,7 +9,9 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use roostbot_agent::compression::{CompactionStrategy, CompressionReport, ContextCompression};
+use roostbot_agent::compression::{
+    CompactionHeader, CompactionStrategy, CompressionReport, ContextCompression,
+};
 use roostbot_agent::message::{Message, Role, summary_message};
 
 use crate::{
@@ -74,7 +76,11 @@ impl<C: Compactor + 'static> ContextCompression for CompressionHook<C> {
         window > 0 && used.saturating_mul(100) >= window.saturating_mul(95)
     }
 
-    async fn compress(&self, messages: &mut Vec<Message>) -> Option<CompressionReport> {
+    async fn compress(
+        &self,
+        messages: &mut Vec<Message>,
+        header: &CompactionHeader,
+    ) -> Option<CompressionReport> {
         let tokens_before = estimate_messages_tokens(messages);
         if !self.budget.needs_compaction(tokens_before) {
             return None;
@@ -96,7 +102,16 @@ impl<C: Compactor + 'static> ContextCompression for CompressionHook<C> {
             .count();
         if split > leading_system {
             let old = messages[leading_system..split].to_vec();
+            // T8b：摘要请求复用本步请求的热前缀。
+            // - `system` / `tools` 原样带上（与主请求逐字节相同）；
+            // - 前导 system 消息作为 `system_messages` 重放（对话请求里 system
+            //   就是消息列表第 0 条）；
+            // - 被压缩段原文按原消息重放，最后由 compactor 追加一条指令。
+            // 于是摘要请求 = 主请求的前缀 + 一条冷指令，服务端缓存可命中。
             let request = CompactionRequest {
+                system: header.system.clone(),
+                system_messages: messages[..leading_system].to_vec(),
+                tools: header.tools.clone(),
                 messages: old.clone(),
                 target_tokens: summary_target(&self.budget),
                 mode: CompactionMode::Inline,
@@ -191,13 +206,18 @@ fn u32_from_usize(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use roostbot_agent::message::Message;
     use roostbot_agent::model::{ModelResponse, ScriptedModel};
 
     use super::*;
     use crate::{CompactionError, CompactionOutcome, ModelCompactor, estimate_tokens};
+
+    /// 没有 system/tools 的请求头（大多数预算/替换逻辑的测试不需要它们）。
+    fn header() -> CompactionHeader {
+        CompactionHeader::default()
+    }
 
     /// 恰好 `tokens` 个估算 token 的 ASCII 文本。
     fn padded(tokens: u32) -> String {
@@ -273,7 +293,7 @@ mod tests {
         );
         let mut messages = vec![Message::user(padded(10))];
         let before = messages.clone();
-        assert!(hook.compress(&mut messages).await.is_none());
+        assert!(hook.compress(&mut messages, &header()).await.is_none());
         assert_eq!(messages, before);
     }
 
@@ -287,7 +307,10 @@ mod tests {
         );
         let mut messages = conversation();
         let current = messages.last().cloned().expect("有当前回合");
-        let report = hook.compress(&mut messages).await.expect("应压缩");
+        let report = hook
+            .compress(&mut messages, &header())
+            .await
+            .expect("应压缩");
 
         assert_eq!(report.strategy, CompactionStrategy::Summary);
         assert_eq!(report.dropped_turns, 2);
@@ -318,7 +341,10 @@ mod tests {
             Message::assistant(padded(100), Vec::new()),
             Message::user(padded(50)),
         ];
-        let report = hook.compress(&mut messages).await.expect("应摘要压缩");
+        let report = hook
+            .compress(&mut messages, &header())
+            .await
+            .expect("应摘要压缩");
         assert_eq!(report.strategy, CompactionStrategy::Summary);
         assert_eq!(messages[0].role, Role::System);
         assert_eq!(messages[0].content, "你是研究助理。");
@@ -328,6 +354,85 @@ mod tests {
                 .starts_with(roostbot_agent::SUMMARY_PREFIX)
         );
         assert_eq!(messages[2].content, padded(50));
+    }
+
+    /// 捕获 `CompactionRequest` 的假摘要器（验证热前缀参数）。
+    #[derive(Debug, Clone)]
+    struct RecordingCompactor {
+        requests: Arc<Mutex<Vec<CompactionRequest>>>,
+    }
+
+    #[async_trait]
+    impl Compactor for RecordingCompactor {
+        async fn compact(
+            &self,
+            request: CompactionRequest,
+        ) -> Result<CompactionOutcome, CompactionError> {
+            self.requests.lock().expect("锁未被毒化").push(request);
+            Ok(CompactionOutcome {
+                summary: "旧历史摘要".to_owned(),
+                replaced: 1,
+            })
+        }
+    }
+
+    /// T8b：摘要请求必须带上**本步请求头**（system + tools）和前缀原文。
+    #[tokio::test]
+    async fn summary_request_reuses_the_current_request_header() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hook = CompressionHook::new(
+            budget(),
+            RecordingCompactor {
+                requests: Arc::clone(&seen),
+            },
+        );
+        let tools = vec![roostbot_agent::tool::ToolSpec {
+            name: "read_file".to_owned(),
+            description: "读文件".to_owned(),
+            parameters: serde_json::json!({ "type": "object" }),
+        }];
+        let header = CompactionHeader {
+            system: Some("会话 system 字段".to_owned()),
+            tools: tools.clone(),
+        };
+        let mut messages = vec![
+            Message::system("会话级系统提示"),
+            Message::user(padded(300)),
+            Message::assistant(padded(100), Vec::new()),
+            Message::user(padded(50)),
+        ];
+        let report = hook
+            .compress(&mut messages, &header)
+            .await
+            .expect("应摘要压缩");
+        assert_eq!(report.strategy, CompactionStrategy::Summary);
+        assert_eq!(report.dropped_turns, 1);
+
+        let request = seen
+            .lock()
+            .expect("锁未被毒化")
+            .pop()
+            .expect("一次摘要请求");
+        assert_eq!(
+            request.system.as_deref(),
+            Some("会话 system 字段"),
+            "system 字段必须与主请求逐字节相同"
+        );
+        assert_eq!(request.tools, tools, "tools 必须与主请求逐字节相同");
+        assert_eq!(request.system_messages.len(), 1, "会话级 system 要重放");
+        assert_eq!(request.system_messages[0].content, "会话级系统提示");
+        assert_eq!(
+            request.messages.len(),
+            2,
+            "被压缩段 = system 之后、最后一条 user 之前的历史"
+        );
+        assert_eq!(request.messages[0].content, padded(300));
+        assert_eq!(request.messages[1].content, padded(100));
+        // 当前回合的 user 不在被压缩段里。
+        assert!(
+            request.messages.iter().all(|m| m.content != padded(50)),
+            "当前回合原文不能进摘要段"
+        );
     }
 
     #[tokio::test]
@@ -340,7 +445,10 @@ mod tests {
         );
         let mut messages = conversation();
         let current = messages.last().cloned().expect("有当前回合");
-        let report = hook.compress(&mut messages).await.expect("兜底也应生效");
+        let report = hook
+            .compress(&mut messages, &header())
+            .await
+            .expect("兜底也应生效");
 
         assert_eq!(report.strategy, CompactionStrategy::Budget);
         assert!(report.summary.is_none());
@@ -360,7 +468,10 @@ mod tests {
         )
         .with_timeout(Duration::from_millis(10));
         let mut messages = conversation();
-        let report = hook.compress(&mut messages).await.expect("超时也必须兜底");
+        let report = hook
+            .compress(&mut messages, &header())
+            .await
+            .expect("超时也必须兜底");
 
         assert_eq!(report.strategy, CompactionStrategy::Budget);
         assert_eq!(messages.len(), 1);
@@ -377,7 +488,10 @@ mod tests {
             },
         );
         let mut messages = conversation();
-        let report = hook.compress(&mut messages).await.expect("应兜底");
+        let report = hook
+            .compress(&mut messages, &header())
+            .await
+            .expect("应兜底");
         assert_eq!(report.strategy, CompactionStrategy::Budget);
         assert!(report.tokens_after <= budget().keep_recent);
     }
@@ -393,7 +507,7 @@ mod tests {
         );
         let mut messages = vec![Message::user(padded(600))];
         let before = messages.clone();
-        assert!(hook.compress(&mut messages).await.is_none());
+        assert!(hook.compress(&mut messages, &header()).await.is_none());
         assert_eq!(messages, before);
     }
 
@@ -405,7 +519,10 @@ mod tests {
         }]));
         let hook = CompressionHook::new(budget(), ModelCompactor::new(model));
         let mut messages = conversation();
-        let report = hook.compress(&mut messages).await.expect("应摘要压缩");
+        let report = hook
+            .compress(&mut messages, &header())
+            .await
+            .expect("应摘要压缩");
 
         assert_eq!(report.strategy, CompactionStrategy::Summary);
         assert_eq!(report.summary.as_deref(), Some("模型生成的摘要"));

@@ -170,6 +170,7 @@ impl Harness {
                     bot_id: None,
                     settings: ThreadSettings {
                         model: Some("echo".to_owned()),
+                        ..ThreadSettings::default()
                     },
                     updated_at: "2026-11-27T00:00:00Z".to_owned(),
                 },

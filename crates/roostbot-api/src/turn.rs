@@ -189,6 +189,7 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
                 bot_id: bot.as_ref().map(|bot| BotId::from_uuid(bot.id)),
                 settings: ThreadSettings {
                     model: thread_model.clone(),
+                    ..ThreadSettings::default()
                 },
                 updated_at: String::new(),
             },
@@ -251,16 +252,18 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
     }
     // 赢下并发准入后才落模型：输掉 409 的请求不该改线程的设置。
     // 只有"线程自己的模型"才落库：bot 带的模型属于身份，见上面的 thread_model。
+    //
+    // 整对象覆盖必须**保留已有字段**（T8b 的 `skills_hash`）：一次模型写入
+    // 不能把技能清单簿记抹掉，否则下一回合会重复追加一条 system。
     if thread_model.is_some() && current.as_deref() != Some(selected.as_str()) {
+        let mut settings = stored_thread
+            .as_ref()
+            .map_or_else(ThreadSettings::default, |thread| thread.settings.clone());
+        settings.model.clone_from(&thread_model);
         state
             .stores
             .thread
-            .set_settings(
-                thread_id,
-                ThreadSettings {
-                    model: thread_model.clone(),
-                },
-            )
+            .set_settings(thread_id, settings)
             .await?;
     }
 
@@ -268,6 +271,13 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         // admission 失败：把刚抢到的 run 放掉，否则这个线程会被永久锁住。
         ApiError::from(err)
     })?;
+
+    // T8b：会话级 system / 技能清单必须在**本轮 user item 之前**落库。
+    // item 的写入顺序就是历史顺序：放后面会让下一轮投影把清单更新挪到 user
+    // 之后，"第 N 回合以上一回合为前缀"就断了。turn_id 提前生成（items.turn_id
+    // 没有外键，先写系统 item 合法）。
+    let turn_id = TurnId::now();
+    crate::conversation::sync_session_system(state, thread_id, turn_id, run_id, bot.as_ref()).await;
 
     // 读历史放在准入之后：429 的请求不应该碰存储。
     let (history, turn_index) = match load_history(state, thread_id).await {
@@ -286,7 +296,6 @@ pub async fn start_turn(state: &AppState, request: StartTurn) -> Result<StartedT
         history_messages = history.len(),
         "接受回合"
     );
-    let turn_id = TurnId::now();
     let turn = Turn {
         id: turn_id,
         thread_id,

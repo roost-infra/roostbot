@@ -165,8 +165,10 @@ fn anonymous_item(item: &Item) -> Option<Value> {
         // 以下都是"内部事实"，匿名面不展示（返回 `None` 而不是空对象）：
         // - 审批请求：带 payload 与工具参数；
         // - 子代理完成通知：带线程 id 与协作细节；
-        // - 摘要 / 压缩账本 / series 边界：属于上下文管理，不是用户可见的对话内容。
+        // - 摘要 / 压缩账本 / series 边界：属于上下文管理，不是用户可见的对话内容；
+        // - 会话级 system（T8b）：技能清单等平台提示，匿名分享面同样不展示。
         ItemKind::ApprovalRequest { .. }
+        | ItemKind::SystemMessage { .. }
         | ItemKind::SubAgentResult { .. }
         | ItemKind::Summary { .. }
         | ItemKind::Compaction { .. }

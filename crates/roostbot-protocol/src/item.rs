@@ -19,6 +19,24 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemKind {
+    /// 系统提示：会话级的那一条（surface node 0），或历史中追加的提示更新。
+    ///
+    /// T8b 起系统提示是**线程里的一条普通事实**，不再由中间件每回合
+    /// `insert(0, …)` 到内存消息表头：
+    ///
+    /// - 线程里**第一条** `system_message` 是会话级头部，投影时置于最前，
+    ///   后续回合逐字节不变；
+    /// - 技能清单等内容变化时，在**历史里追加**一条新的 `system_message`
+    ///   （in-history append）：已发出的前缀仍然是新请求的前缀，前缀缓存不失效；
+    /// - 旧数据里没有这个变体 → 投影行为与以前完全一样（兼容）。
+    ///
+    /// 加变体是**兼容**变更（旧前端忽略未知类型）；字段 `serde(default)`，
+    /// 将来写出部分帧时读路径也不会整条失败。
+    SystemMessage {
+        /// 提示正文。
+        #[serde(default)]
+        text: String,
+    },
     /// 用户输入。
     UserMessage { text: String },
     /// 助手可见回复（流式）。
@@ -146,6 +164,7 @@ impl ItemKind {
     #[must_use]
     pub const fn type_name(&self) -> &'static str {
         match self {
+            Self::SystemMessage { .. } => "system_message",
             Self::UserMessage { .. } => "user_message",
             Self::AgentMessage { .. } => "agent_message",
             Self::Reasoning { .. } => "reasoning",
@@ -246,11 +265,19 @@ pub struct Thread {
     pub updated_at: String,
 }
 
-/// 线程级设置。模型是唯一**必须**在线程上确定的项，其余先留空。
+/// 线程级设置。模型是唯一**必须**在线程上确定的项；`skills_hash` 是
+/// 前缀缓存头部不变量的簿记（T8b），两者都只为"下一回合"保留事实。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// 最近一次写进历史的技能清单内容 hash（`sha256:<hex>`）。
+    ///
+    /// **只用于比较**：清单没变就不追加新的 `system_message`（内容本身在
+    /// `items` 里，不重复存）。老线程没有这个字段 → `None`：第一次加载会补写
+    /// 一次并回填，属于一次性头部变化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_hash: Option<String>,
 }
 
 #[cfg(test)]
@@ -417,6 +444,64 @@ mod tests {
             partial,
             ItemKind::SubAgentResult { summary, .. } if summary.is_empty()
         ));
+    }
+
+    /// T8b：会话级 system 提示是一条普通 item。
+    ///
+    /// 往返 + 缺字段的部分帧都必须可读；`type_name` 是线上/落库的稳定字符串。
+    #[test]
+    fn system_message_round_trips_and_tolerates_partial_frames() {
+        let system = ItemKind::SystemMessage {
+            text: "可用技能（Skills）\n- review: 代码审查\n".into(),
+        };
+        assert_eq!(system.type_name(), "system_message");
+        let json = serde_json::to_value(&system).unwrap();
+        assert_eq!(json["type"], "system_message");
+        assert!(json["text"].as_str().unwrap().contains("- review"));
+        assert_eq!(serde_json::from_value::<ItemKind>(json).unwrap(), system);
+
+        let partial: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "system_message"
+        }))
+        .expect("缺 text 的部分帧应可读");
+        assert!(matches!(partial, ItemKind::SystemMessage { text } if text.is_empty()));
+
+        // 旧数据（没有 system_message）不受影响：这是加变体，不是改已有形状。
+        let old: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "user_message",
+            "text": "旧帧"
+        }))
+        .expect("旧帧应可读");
+        assert_eq!(
+            old,
+            ItemKind::UserMessage {
+                text: "旧帧".into()
+            }
+        );
+    }
+
+    /// `skills_hash` 是 T8b 新增的线程设置：缺字段的旧线程设置必须可读，
+    /// 且 `None` 不写进 JSON（不改变旧设置的线上形状）。
+    #[test]
+    fn thread_settings_tolerate_old_frames_and_omit_missing_hash() {
+        let old: ThreadSettings =
+            serde_json::from_value(serde_json::json!({ "model": "m1" })).expect("旧设置应可读");
+        assert_eq!(old.model.as_deref(), Some("m1"));
+        assert!(old.skills_hash.is_none());
+
+        let with_hash = ThreadSettings {
+            model: Some("m1".into()),
+            skills_hash: Some("sha256:abc".into()),
+        };
+        let json = serde_json::to_value(&with_hash).unwrap();
+        assert_eq!(json["skills_hash"], "sha256:abc");
+        assert_eq!(
+            serde_json::from_value::<ThreadSettings>(json).unwrap(),
+            with_hash
+        );
+
+        let empty = serde_json::to_value(ThreadSettings::default()).unwrap();
+        assert!(empty.get("skills_hash").is_none(), "缺省字段不落 JSON");
     }
 
     #[test]

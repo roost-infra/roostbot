@@ -165,3 +165,35 @@
 
 - **换模型**：缓存按模型/部署隔离；
 - **压缩本身**：替换点之后的历史失效——这是压缩的代价，不是 bug，但要能用 `SeriesMarker` 归因。
+
+## T8b 实现落点（本轮）
+
+三件事都落在"事实在 items 里、投影是纯函数"这条既有主线上：
+
+1. **会话级 system** —— 新 item 变体 `ItemKind::SystemMessage { text }`。线程里
+   **第一条**是会话级头部：`HistoryProjection::project` 把它置顶，且窗口裁剪 /
+   `Summary` 压缩都不碰它；之后追加的 `SystemMessage` 留在历史原位（in-history
+   append）。技能清单的**写点**在 `load_history` 之前、本轮 user item 之前
+   （`sync_session_system`）——item 顺序就是历史顺序，放后面会让下一轮投影把
+   更新挪到 user 之后，前缀立刻断掉。没写进 `POST /threads` 的理由：创建端点没有
+   本轮身份（bot）与技能物化结果，写在那里只能冻结一份不完整/空的头；首回合是
+   信息齐全的最早时点，而且仍在任何 user item 之前。"写一次"由线程设置里的
+   `skills_hash` 保证：hash 没变就不追加。
+2. **摘要复用热前缀** —— `CompactionRequest` 携带 `system` / `system_messages` /
+   `tools`，`CompressionHook` 从**本步最终请求**原样拷贝；`ModelCompactor` 按
+   `[会话 system 消息][会话 tools][被压缩段原文…][压缩指令]` 构造请求，不再自造
+   system、不再把历史揉成一段转录。只有最后一条指令是冷 token。
+3. **粘性裁剪** —— `ProjectionPolicy { sticky, sticky_block_turns }`：起点按
+   25 turn 一块向下贴齐，头每块才动一次；默认上限抬到 1000 turn / 2000 条。
+   `sticky = false` 保留旧的精确行为用于回退与对拍。
+
+与 DSH 仍有的差异（诚实记录）：
+
+- DSH 有"新 series 时把 prompt 合并到 head"的规则（incapable route 或新 series
+  会把 head 重写/清空）。我们只实现"head 写一次、后续追加"：会话级头部**永不**
+  改写，因此没有 prompt 合并/清空 head 的路径。
+- 因此，如果技能清单被**全部移除**，我们追加一条"当前没有可用技能"的
+  `system_message`（等价于清空提示，但不是改写 head）；被压缩 shadow 掉的历史
+  提示不会再回来——模型看到的是会话级头部那份旧清单，直到下一次压缩。
+- DSH 的压缩替换点是 surface 事件区间；我们的替换仍是 `Summary` item + 投影
+  边界，但摘要请求的**字节前缀**与主请求一致这一条相同。

@@ -232,6 +232,18 @@ impl ThreadStore for MemoryThreadStore {
         Ok(())
     }
 
+    async fn set_skills_hash(&self, thread_id: ThreadId, hash: &str) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let thread = threads
+            .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .and_then(|entry| entry.thread.as_mut())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        // 只改这一个字段：模型等其它设置原样保留。
+        thread.settings.skills_hash = Some(hash.to_owned());
+        Ok(())
+    }
+
     async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
         Ok(self
             .threads

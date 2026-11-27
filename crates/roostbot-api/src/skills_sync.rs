@@ -494,7 +494,7 @@ async fn merged_records(
 
 /// 把 DB 里的技能同步到 `<root>/.agents/skills/`（幂等）。
 ///
-/// 调用点：每回合开始（`conversation::spawn_run`）与 `POST /workspaces/{id}/skills/sync`。
+/// 调用点：每回合开始（`conversation::sync_session_system`）与 `POST /workspaces/{id}/skills/sync`。
 /// 失败**不清任何目录**：物化是投影，读不到 DB 时最安全的动作是什么都不做。
 pub async fn sync_workspace_skills(
     store: &dyn SkillStore,

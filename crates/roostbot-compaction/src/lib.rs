@@ -25,9 +25,10 @@ mod model_compactor;
 pub use budget_compaction::{BudgetCompaction, compact_to_budget};
 pub use estimate::{estimate_message_tokens, estimate_messages_tokens, estimate_tokens};
 pub use hook::{CompressionHook, DEFAULT_COMPACTION_TIMEOUT};
-pub use model_compactor::{DEFAULT_SUMMARY_TOKENS, ModelCompactor, summary_prompt};
+pub use model_compactor::{DEFAULT_SUMMARY_TOKENS, ModelCompactor, compaction_instruction};
 
 use roostbot_agent::message::Message;
+use roostbot_agent::tool::ToolSpec;
 use thiserror::Error;
 
 /// 上下文预算。
@@ -172,8 +173,22 @@ pub enum CompactionMode {
     Remote { model: String },
 }
 
+/// 一次摘要压缩的输入。
+///
+/// **T8b：摘要请求必须复用对话的热前缀。** `system` / `system_messages` /
+/// `tools` 三个字段由调用方（`CompressionHook`）从**本步模型请求**原样拷来，
+/// `ModelCompactor` 不做任何重排或改写；只有最后追加的压缩指令是冷 token。
+/// 这样摘要调用与主对话请求共享同一段前缀，服务端缓存命中
+/// （DSH `dsh-compaction-basic/README.md:234`）。
 #[derive(Debug, Clone)]
 pub struct CompactionRequest {
+    /// 请求的 `system` 字段（与主请求逐字节相同；本仓库目前恒为 `None`）。
+    pub system: Option<String>,
+    /// 会话级 system 消息（surface node 0，原样重放）。
+    pub system_messages: Vec<Message>,
+    /// 当前请求的 tools（原样重放；顺序/字节决定缓存命中）。
+    pub tools: Vec<ToolSpec>,
+    /// 被压缩段的原文（不渲染成转录，按原消息逐个重放）。
     pub messages: Vec<Message>,
     pub target_tokens: u32,
     pub mode: CompactionMode,
@@ -271,6 +286,9 @@ mod tests {
     async fn skeleton_compactor_is_unavailable() {
         let err = UnavailableCompactor
             .compact(CompactionRequest {
+                system: None,
+                system_messages: Vec::new(),
+                tools: Vec::new(),
                 messages: Vec::new(),
                 target_tokens: 1_000,
                 mode: CompactionMode::Inline,

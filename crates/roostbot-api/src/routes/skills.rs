@@ -10,7 +10,7 @@
 //! - `POST /skills` 接受 **JSON**（`content` 或 `files`）与 **multipart zip**；
 //!   `GET /skills/{name}/content` 返回整棵文件树；`POST /skills/{name}/move` 改名 / 换 scope；
 //! - 物化产物在 `.agents/skills/`：`POST /workspaces/{id}/skills/sync` 显式触发，
-//!   每回合开始也会自动跑一次（见 `conversation::spawn_run`）。agent 在沙箱里
+//!   每回合开始也会自动跑一次（见 `conversation::sync_session_system`）。agent 在沙箱里
 //!   自装的技能在这条路径上**只被发现、永不删除**（`skills_sync::is_agent_installed`）。
 
 use std::collections::{BTreeMap, HashSet};
@@ -1068,7 +1068,7 @@ pub async fn remove_workspace(
 
 /// `POST /api/v1/workspaces/{workspace_id}/skills/sync`：显式物化。
 ///
-/// 幂等：每回合开始也会跑（`conversation::spawn_run`），这个接口是"现在就要看到磁盘
+/// 幂等：每回合开始也会跑（`conversation::sync_session_system`），这个接口是"现在就要看到磁盘
 /// 上的效果"的入口（前端在 agent 装完技能后刷新页面，或运维核查）。
 pub async fn sync_workspace(
     State(state): State<AppState>,
