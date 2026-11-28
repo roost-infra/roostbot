@@ -62,8 +62,7 @@ const WAKEUP_COLUMNS: &str = "id, thread_id, user_id, fire_at::text as fire_at, 
 /// `update ... from due` 里的 `returning`：`due` 也有 `id` 列，不带表别名的
 /// `returning id` 会被 PG 判 `column reference "id" is ambiguous`（worker 每 5 秒
 /// 一条错误日志）。别名必须与 update 的 target 一致。
-const WAKEUP_COLUMNS_QUALIFIED: &str =
-    "w.id, w.thread_id, w.user_id, w.fire_at::text as fire_at, w.prompt, w.status, \
+const WAKEUP_COLUMNS_QUALIFIED: &str = "w.id, w.thread_id, w.user_id, w.fire_at::text as fire_at, w.prompt, w.status, \
      w.created_at::text as created_at, w.fired_at::text as fired_at";
 
 #[derive(Debug, Clone, Default)]
