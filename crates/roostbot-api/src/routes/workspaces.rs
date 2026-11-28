@@ -544,6 +544,11 @@ async fn pin_computer(
     if state.sandbox.is_none() {
         return Ok(None);
     }
+    // 本地面（local）没有可创建的 VM：工作区直接落在宿主目录上，绑定一台机器
+    // 只会得到 provider_unavailable（503）并让"建工作区"整体失败。
+    if crate::sandbox::is_local_exec_surface(state) {
+        return Ok(None);
+    }
     let computers = state
         .stores
         .computers
