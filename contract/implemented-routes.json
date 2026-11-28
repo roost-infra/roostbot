@@ -649,6 +649,14 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/market-data/details/indexes/{symbol}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/details/stocks/{symbol}"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/market-data/daily/stocks/{symbol}"
   },
   {
