@@ -40,15 +40,16 @@ async fn main() -> anyhow::Result<()> {
     roostbot_api::bot_resolver::guarded_actions_from_env()
         .map_err(anyhow::Error::msg)
         .context("解析 ROOSTBOT_GUARDED_ACTIONS 失败")?;
-    // 浏览器能力（browser-p1）：`ROOSTBOT_BROWSER_MCP_URL` 只解析与校验，
-    // 本批不注册 MCP server、不进工具面。写错 = 启动失败（不静默回退成"能力关闭"，
-    // 否则运维会以为浏览器开着，实际每次调用都没有端点）。
+    // 浏览器能力：`ROOSTBOT_BROWSER_MCP_URL` 解析与校验。写错 = 启动失败
+    // （不静默回退成"能力关闭"，否则运维会以为浏览器开着，实际每次调用都没有
+    // 端点）。**注册到工具面是另一个开关**：`features.browser` 或
+    // `ROOSTBOT_BROWSER_ENABLED=1`（见 `browser::browser_mcp_entry`）。
     let browser_mcp = roostbot_api::browser_mcp::browser_mcp_config_from_env()
         .context("解析 ROOSTBOT_BROWSER_MCP_URL 失败")?;
     match &browser_mcp {
         Some(config) => tracing::info!(
             endpoint = config.endpoint(),
-            "浏览器 MCP 端点已校验（本批不注册工具）"
+            "浏览器 MCP 端点已校验；接进工具面还看 features.browser / ROOSTBOT_BROWSER_ENABLED"
         ),
         None => tracing::info!("未配置 ROOSTBOT_BROWSER_MCP_URL：浏览器能力关闭"),
     }
@@ -111,6 +112,10 @@ async fn main() -> anyhow::Result<()> {
         Some(registry) => builder.with_sandbox_provider(Arc::new(registry)),
         None => builder.without_sandbox_provider(),
     };
+    // 把启动时校验过的端点交给状态（避免 `build()` 再读一次环境变量）。
+    if let Some(config) = browser_mcp {
+        builder = builder.with_browser_mcp_config(config);
+    }
     let state = builder.build();
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。

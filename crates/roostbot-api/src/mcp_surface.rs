@@ -85,6 +85,30 @@ const fn default_enabled() -> bool {
     true
 }
 
+impl BuiltinMcpServer {
+    /// 浏览器内置项：`name="browser"`、streamable HTTP、端点是部署配置。
+    ///
+    /// 这是 [`BuiltinMcpServer`] 目前**唯一**在代码里（而非 `builtin_mcp.json`）
+    /// 构造的条目：它跟着 `ROOSTBOT_BROWSER_MCP_URL` 走，不是一个静态清单。
+    /// 是否有资格接进线程的工具面由 [`crate::browser::browser_mcp_entry`] 判定
+    /// （端点 + 能力开关缺一不可）；这里只负责形状。
+    #[must_use]
+    pub fn browser(config: &crate::browser_mcp::BrowserMcpConfig) -> Self {
+        Self {
+            name: crate::browser::BROWSER_MCP_SERVER_NAME.to_owned(),
+            description: "Sandboxed Chromium driven by Playwright MCP (built-in when ROOSTBOT_BROWSER_MCP_URL is set)."
+                .to_owned(),
+            transport: McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some(config.endpoint().to_owned()),
+            enabled: true,
+            // 浏览器端点只绑回环、不带凭据：没有要用户在 vault 里配的东西。
+            vault_blueprints: Vec::new(),
+        }
+    }
+}
+
 /// `builtin_mcp.json` 的根对象。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BuiltinMcpCatalog {

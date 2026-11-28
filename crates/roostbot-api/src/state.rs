@@ -33,6 +33,7 @@ use crate::admission::Admission;
 use crate::artifacts::{ArtifactBlobs, ArtifactSource, DirArtifactBlobs, DirWorkspaceSource};
 use crate::browser::{BrowserRuntime, SandboxBrowserRuntime};
 use crate::browser_lease::ControlLease;
+use crate::browser_mcp::BrowserMcpConfig;
 use crate::cancels::Cancels;
 use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
@@ -249,6 +250,12 @@ pub struct AppState {
     ///
     /// 与桌面接管**共享语义、不共享代码**（设计文档 §3.1）。
     pub browser_lease: Arc<ControlLease>,
+    /// 浏览器 MCP 的 streamable HTTP 端点（`ROOSTBOT_BROWSER_MCP_URL`）。
+    ///
+    /// `None` = 这个部署没配浏览器：不注册 `browser` 内置 MCP server、真实现
+    /// 也构造不出来。**不等于**能力开关 `features.browser`：那个管前端入口与
+    /// "接不接进工具面"（见 `crate::browser::browser_mcp_entry_for`）。
+    pub browser_mcp: Option<Arc<BrowserMcpConfig>>,
     /// 进程级执行器（显式注入 / local 单机）。
     ///
     /// docker / daytona 的回合在 `spawn_run` 里按**线程所属工作区**解析
@@ -324,6 +331,8 @@ pub struct AppStateBuilder {
     desktop: DesktopChoice,
     /// 浏览器运行时：默认从 `ROOSTBOT_BROWSER_MCP_URL` 构造，测试可显式注入 / 关闭。
     browser: BrowserChoice,
+    /// 浏览器 MCP 端点（默认从环境变量读；测试可显式注入）。
+    browser_mcp: Option<Arc<BrowserMcpConfig>>,
     exec: Option<Arc<dyn ExecServer>>,
     command_jobs: Option<Arc<dyn CommandJobStore>>,
     ptc_runs: Option<Arc<dyn PtcRunStore>>,
@@ -576,6 +585,16 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入浏览器 MCP 端点（测试 / 嵌入式构造；生产从环境变量读）。
+    ///
+    /// 只配端点**不会**自动挂运行时：运行时来源仍是 [`BrowserChoice::FromEnv`]
+    /// （生产）或显式注入的假实现（测试）。
+    #[must_use]
+    pub fn with_browser_mcp_config(mut self, config: BrowserMcpConfig) -> Self {
+        self.browser_mcp = Some(Arc::new(config));
+        self
+    }
+
     /// 显式注入执行器（测试的假 `ExecServer`，或 local 单机部署）。
     #[must_use]
     pub fn with_exec(mut self, exec: Arc<dyn ExecServer>) -> Self {
@@ -785,6 +804,21 @@ impl AppStateBuilder {
             .market_provider
             .or_else(|| native_market_provider(self.settings.market_disabled));
 
+        // 浏览器端点：显式注入优先；否则只有"按环境构造运行时"时才读
+        // `ROOSTBOT_BROWSER_MCP_URL`（显式关掉浏览器 / 注入假实现时不该被进程
+        // 环境意外打开）。非法端点在 `apps/server` 已经让启动失败；这里退化成
+        // 能力关闭，测试与嵌入式构造不会 panic。
+        let browser_mcp = self.browser_mcp.or_else(|| match self.browser {
+            BrowserChoice::FromEnv => match crate::browser_mcp::browser_mcp_config_from_env() {
+                Ok(config) => config.map(Arc::new),
+                Err(err) => {
+                    tracing::warn!(error = %err, "浏览器 MCP 端点非法；浏览器能力关闭");
+                    None
+                }
+            },
+            BrowserChoice::Disabled | BrowserChoice::Runtime(_) => None,
+        });
+
         let mut state = AppState {
             settings: Arc::new(self.settings),
             db: self.db,
@@ -821,6 +855,7 @@ impl AppStateBuilder {
             desktop,
             browser: None,
             browser_lease: Arc::new(ControlLease::new()),
+            browser_mcp: browser_mcp.clone(),
             exec: self.exec,
             command_jobs,
             ptc_runs,
@@ -833,24 +868,10 @@ impl AppStateBuilder {
         state.browser = match self.browser {
             BrowserChoice::Disabled => None,
             BrowserChoice::Runtime(runtime) => Some(runtime),
-            BrowserChoice::FromEnv => {
-                match crate::browser_mcp::browser_mcp_config_from_env() {
-                    Ok(Some(config)) => {
-                        let inner = state.clone();
-                        Some(
-                            Arc::new(SandboxBrowserRuntime::new(inner, Arc::new(config)))
-                                as Arc<dyn BrowserRuntime>,
-                        )
-                    }
-                    Ok(None) => None,
-                    Err(err) => {
-                        // 非法端点由 `apps/server` 的启动校验负责让进程退出；
-                        // 这里（测试 / 嵌入式构造）退化成"没有浏览器"，不 panic。
-                        tracing::warn!(error = %err, "浏览器 MCP 端点非法；浏览器能力关闭");
-                        None
-                    }
-                }
-            }
+            BrowserChoice::FromEnv => browser_mcp.map(|config| {
+                let inner = state.clone();
+                Arc::new(SandboxBrowserRuntime::new(inner, config)) as Arc<dyn BrowserRuntime>
+            }),
         };
         state
     }
@@ -959,6 +980,7 @@ impl AppState {
             sandbox: SandboxChoice::FromEnv,
             desktop: DesktopChoice::FollowSandbox,
             browser: BrowserChoice::FromEnv,
+            browser_mcp: None,
             exec: None,
             command_jobs: None,
             ptc_runs: None,
@@ -1164,6 +1186,7 @@ impl std::fmt::Debug for AppState {
             .field("models", &self.catalog.is_empty())
             .field("builtin_mcp", &self.builtin_mcp.servers().len())
             .field("browser", &self.browser.is_some())
+            .field("browser_mcp", &self.browser_mcp.is_some())
             .field("mcp_oauth", &self.mcp_oauth.is_some())
             .field("sandbox", &self.sandbox.as_ref().map(|p| p.kind()))
             .field("desktop", &self.desktop.is_some())

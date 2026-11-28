@@ -408,8 +408,67 @@ fn render_error_text(result: &Value) -> String {
     }
 }
 
+// ------------------------------------------------------------------ 注册判定
+
+/// 浏览器内置 MCP server 应不应该接进线程的工具面。
+///
+/// 两个条件同时成立才注册：
+/// 1. 部署配了 `ROOSTBOT_BROWSER_MCP_URL`（[`BrowserMcpConfig`]）；
+/// 2. 能力开关 `browser` 被打开（静态 `false`；`PUT /features/browser` 的进程内
+///    覆盖），或者运维用 [`BROWSER_ENABLED_ENV`] 强制。
+///
+/// 纯函数：测试不碰进程环境与全局覆盖表。端点存在但开关关着时**不注册**——
+/// 这正是"能力关闭"的默认形态。
+#[must_use]
+pub fn browser_mcp_entry(
+    config: Option<&BrowserMcpConfig>,
+    feature_enabled: bool,
+    env_forced: bool,
+) -> Option<crate::BuiltinMcpServer> {
+    let config = config?;
+    if !(feature_enabled || env_forced) {
+        return None;
+    }
+    Some(crate::mcp_surface::BuiltinMcpServer::browser(config))
+}
+
+/// [`browser_mcp_entry`] 的部署版：读当前状态的端点、能力开关与进程环境。
+///
+/// 每次判定都读一遍开关表（而不是在 `build()` 里算一次）：`PUT /features/browser`
+/// 是进程内覆盖，改了就该影响**下一回合**的工具面，不需要重启。
+#[must_use]
+pub fn browser_mcp_entry_for(state: &AppState) -> Option<crate::BuiltinMcpServer> {
+    browser_mcp_entry(
+        state.browser_mcp.as_deref(),
+        crate::routes::features::effective(BROWSER_FEATURE),
+        browser_force_enabled(),
+    )
+}
+
+/// [`BROWSER_ENABLED_ENV`] 是不是真值（`1` / `true` / `yes` / `on`）。
+#[must_use]
+pub fn browser_force_enabled() -> bool {
+    force_enabled(std::env::var_os(BROWSER_ENABLED_ENV).as_deref())
+}
+
+/// 可注入环境的真值判定。
+///
+/// 不在测试里写进程环境：edition 2024 的 `set_var` 是 `unsafe`，而本仓库
+/// `unsafe_code = "forbid"`（测试并行也会互相踩）。
+fn force_enabled(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .is_some_and(|value| {
+            value.eq_ignore_ascii_case("1")
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes")
+                || value.eq_ignore_ascii_case("on")
+        })
+}
+
 // ------------------------------------------------------------------ 假实现
 
+#[cfg(test)]
 pub(crate) mod test_support {
     //! 路由 / 仲裁测试共用的假浏览器：记录调用、可配置观看答案、可整体不可用。
 
@@ -625,6 +684,43 @@ mod tests {
         assert!(fake.navigations().is_empty());
         assert!(fake.control_calls().is_empty());
         assert_eq!(fake.screenshot_calls(), 0);
+    }
+
+    /// 注册判定：端点 + 开关，缺一不注册。
+    #[test]
+    fn registration_needs_an_endpoint_and_a_switch() {
+        let config = BrowserMcpConfig::parse("http://127.0.0.1:8931/mcp").expect("端点合法");
+        assert!(
+            browser_mcp_entry(None, true, true).is_none(),
+            "没有端点就没有可注册的"
+        );
+        assert!(
+            browser_mcp_entry(Some(&config), false, false).is_none(),
+            "开关关着"
+        );
+        let entry = browser_mcp_entry(Some(&config), true, false).expect("feature 打开");
+        assert_eq!(entry.name, BROWSER_MCP_SERVER_NAME);
+        assert_eq!(entry.url.as_deref(), Some("http://127.0.0.1:8931/mcp"));
+        assert_eq!(entry.transport, roostbot_store::McpTransport::Http);
+        assert!(entry.enabled);
+        // env 强制是独立逃生口：feature 不开也能注册。
+        assert!(browser_mcp_entry(Some(&config), false, true).is_some());
+    }
+
+    /// env 真值只认常见写法；大小写与空白不影响。
+    #[test]
+    fn the_force_flag_accepts_the_usual_spellings() {
+        for value in ["1", "true", "TRUE", "yes", "On", " 1 "] {
+            assert!(force_enabled(Some(std::ffi::OsStr::new(value))), "{value}");
+        }
+        for value in ["", "0", "false", "no", "off", "2"] {
+            assert!(!force_enabled(Some(std::ffi::OsStr::new(value))), "{value}");
+        }
+        assert!(!force_enabled(None));
+        // 本进程没设这个变量：真实读取器也回 false。
+        if std::env::var_os(BROWSER_ENABLED_ENV).is_none() {
+            assert!(!browser_force_enabled());
+        }
     }
 
     /// 截图解析：Playwright 的 image 块 → 字节；没有图就是失败。
