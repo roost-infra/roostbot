@@ -810,6 +810,7 @@ mod tests {
             run_id: RunId::now(),
             call_id: "call-1".to_owned(),
             turn_id: Some(TurnId::now()),
+            preapproved: false,
         }
     }
 

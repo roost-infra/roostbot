@@ -844,6 +844,7 @@ mod tests {
             run_id: RunId::now(),
             call_id: "test-call".to_owned(),
             turn_id: None,
+            preapproved: false,
         }
     }
 

@@ -586,6 +586,7 @@ impl Engine {
                     run_id: ctx.scope.run_id,
                     call_id: call.id.clone(),
                     turn_id: ctx.scope.turn_id,
+                    preapproved: false,
                 };
                 let name = call.name.clone();
                 let args = call.args.clone();
@@ -936,6 +937,7 @@ impl Engine {
                 run_id: ctx.scope.run_id,
                 call_id: call.id.clone(),
                 turn_id: ctx.scope.turn_id,
+                preapproved: true,
             };
             let executing = execute_tool(
                 surface.get(&call.name).cloned(),

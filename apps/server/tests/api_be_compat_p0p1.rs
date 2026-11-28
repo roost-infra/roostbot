@@ -351,12 +351,13 @@ async fn features_mark_unimplemented_modules_disabled() {
         .send("GET", "/api/v1/features", Some(ALICE), None)
         .await;
     let features = body["features"].as_array().unwrap();
+    // `market` 自原生东财源上线后默认可用（不再依赖上游配置），
+    // 其余未实现的模块必须显式关掉，否则前端 fail-open 显示入口。
     for key in [
         "orders",
         "insights",
         "news",
         "calendar",
-        "market",
         "claude_code",
         "claude_code_runtime",
     ] {
@@ -366,6 +367,11 @@ async fn features_mark_unimplemented_modules_disabled() {
             .unwrap_or_else(|| panic!("缺少 {key} 开关，前端会 fail-open 显示入口"));
         assert_eq!(feature["enabled"], false, "{key} 必须关掉");
     }
+    let market = features
+        .iter()
+        .find(|feature| feature["key"] == "market")
+        .expect("缺少 market 开关");
+    assert_eq!(market["enabled"], true, "原生数据源默认可用");
 }
 
 #[tokio::test]

@@ -142,6 +142,12 @@ pub struct ToolCtx {
     /// 所属回合。交棒（`command_jobs`）要按回合归属，watcher 才能把输出
     /// 回写成一个 `command_output` item；没有回合上下文的直接调用为 `None`。
     pub turn_id: Option<roostbot_core::TurnId>,
+    /// 这次调用是否已获人工批准（审批续跑）。
+    ///
+    /// 只对「审批后重放的那次工具执行」为 true：工具据此区分
+    /// "第一次请求 → 发起审批" 与 "批准后执行 → 真的做"。
+    /// 默认 false 是安全的一侧（宁可按未批准处理）。
+    pub preapproved: bool,
 }
 
 #[async_trait]

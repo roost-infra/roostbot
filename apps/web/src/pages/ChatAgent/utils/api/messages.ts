@@ -197,6 +197,7 @@ export async function sendChatMessageStream(
     signal = null,
     steerOnly = false,
     threadSettings = {},
+    additionalContext = null,
   }: SendChatMessageOptions = {},
 ) {
   const targetThread = threadId && threadId !== '__default__'
@@ -206,6 +207,11 @@ export async function sendChatMessageStream(
   const body: Record<string, unknown> = {
     message,
     ...(llmModel ? { model: llmModel } : {}),
+    // 图片/图表上下文：MarketView 截图后经路由 state 传到这里，
+    // 后端只认 `type:"image"`（其余类型忽略）。不传等于把图丢了。
+    ...(Array.isArray(additionalContext) && additionalContext.length > 0
+      ? { additional_context: additionalContext }
+      : {}),
     // Admission's mode, when a run is already going: our route reads it.
     ...(steerOnly ? { mode: 'steer' } : {}),
   };

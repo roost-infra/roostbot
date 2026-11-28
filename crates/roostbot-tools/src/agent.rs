@@ -631,9 +631,12 @@ impl Tool for PublishArtifact {
         }
         // 跨工作区：工具只负责"发起审批"，不发布。审批中间件（守卫名单）通常
         // 会在工具执行前就拦下；这条分支是没有中间件时的安全形状。
-        if escapes_workspace(path) {
+        // 跨出工作区：第一次调用只发起审批（NeedsApproval）；批准后的续跑
+        // `ToolCtx::preapproved = true`，这时才真的发布。否则用户点了批准，
+        // 重放时又被工具自身拒一次，永远发不出去。
+        if escapes_workspace(path) && !ctx.preapproved {
             return Err(ToolError::NeedsApproval(format!(
-                "发布目标 {path:?} 跨出当前工作区，需要人工审批；请改用工作区内相对路径"
+                "发布目标 {path:?} 跨出当前工作区，需要人工审批；批准后将按此路径发布"
             )));
         }
         let value = self
@@ -984,6 +987,7 @@ mod tests {
             run_id: RunId::now(),
             call_id: "c1".to_owned(),
             turn_id: Some(TurnId::now()),
+            preapproved: false,
         }
     }
 

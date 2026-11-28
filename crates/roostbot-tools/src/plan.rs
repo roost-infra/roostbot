@@ -136,6 +136,7 @@ mod tests {
             run_id: roostbot_core::RunId::now(),
             call_id: "c1".to_owned(),
             turn_id: None,
+            preapproved: false,
         }
     }
 

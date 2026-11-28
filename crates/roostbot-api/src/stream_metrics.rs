@@ -688,6 +688,7 @@ mod tests {
             run_id: RunId::now(),
             call_id: "call-1".to_owned(),
             turn_id: None,
+            preapproved: false,
         };
         tool.call(&ctx, serde_json::json!({}))
             .await

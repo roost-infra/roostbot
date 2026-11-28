@@ -731,6 +731,7 @@ mod tests {
             run_id: roostbot_core::RunId::now(),
             call_id: "call-1".to_owned(),
             turn_id: None,
+            preapproved: false,
         };
         let err = down_tool
             .call(&ctx, serde_json::json!({ "command": "ls" }))
