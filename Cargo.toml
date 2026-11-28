@@ -68,7 +68,7 @@ unicode-normalization = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "fs", "io-util"] }
 axum = { version = "0.8", features = ["macros", "multipart"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors", "request-id", "timeout", "compression-gzip", "catch-panic"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "request-id", "timeout", "compression-gzip", "catch-panic"] }
 http = "1"
 futures-util = "0.3"
 async-stream = "0.3"
@@ -86,11 +86,11 @@ schemars = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+hmac = "0.13"
 # 上传接口的 `content_base64`；v1 的 secret 封装占位（不是加密）与指纹。
 # 接 KMS 前见 `roostbot-api/src/secrets.rs`。
-base64 = "0.22"
+base64 = "0.23"
 # 插件包解包：zip 用 `zip` 读（不自己解析 zip），.tar.gz 用 flate2 + tar 读。
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
