@@ -318,10 +318,10 @@ fn parse_periods(raw: Option<&str>) -> Result<Vec<IndicatorKey>, MarketError> {
 }
 
 /// 400 + `code: bad_request`（错误只从 `error.rs` 的出口出，handler 不拼状态码）。
-fn invalid(message: String) -> MarketError {
+fn invalid(message: impl Into<String>) -> MarketError {
     MarketError::Api(ApiError::bad_request_with(json!({
         "code": "bad_request",
-        "message": message,
+        "message": message.into(),
     })))
 }
 
@@ -428,5 +428,10 @@ mod tests {
         let error = invalid("坏了".to_owned());
         assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(error.detail_json()["code"], "bad_request");
+        // 生产路径传的是 `&'static str`（`invalid("symbol 不能为空")`）：
+        // 这个签名必须同时接受借用与拥有，否则 handler 编译不过（回归 #121）。
+        let borrowed = invalid("symbol 不能为空");
+        assert_eq!(borrowed.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(borrowed.detail_json()["message"], "symbol 不能为空");
     }
 }

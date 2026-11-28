@@ -22,7 +22,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta};
 use http_body_util::BodyExt;
 use roostbot_api::AppState;
 use roostbot_core::{Env, Settings};
@@ -307,7 +307,9 @@ async fn native_daily_is_served_with_aligned_indicators() {
     blocks.sort();
     assert_eq!(
         blocks,
-        vec!["ATR", "BOLL", "EMA", "KDJ", "MACD", "MA", "RSI"],
+        // `keys()` 已排序；`serde_json::Map` 默认是 BTreeMap，JSON 对象键序
+        // 本来也不是契约。"MA" 是 "MACD" 的前缀，字典序在前。
+        vec!["ATR", "BOLL", "EMA", "KDJ", "MA", "MACD", "RSI"],
         "默认集合是 ADR 的 7 条，不含 OBV"
     );
 
