@@ -298,3 +298,22 @@ curl -s http://127.0.0.1:50052/tools | python3 -c \
 - 本次只起了一个整跑 sidecar（47 工具），没有测分域 `mcp_domain_server.py`；
 - 只真机调用了 `get_a_realtime`，其余 7 个只验证了注册与 schema；
 - 行情是测试时点的真实快照，隔天复跑价格会变，不要拿本文的数字当断言基线。
+
+## 沙箱 sidecar 启动（issue #87）
+
+a-share 的 `aktools` 是 stdio MCP（`uvx --from aktools==0.1.13 aktools-mcp`），
+控制面只注册 http/sse，所以它由**沙箱 sidecar** 启动：
+`crates/roostbot-api/src/mcp_sidecar.rs` 把包清单解析成 `SidecarPlan`
+（命令/参数/env key/首次启动提示），供桥接层在沙箱里执行。
+
+```text
+launch: 'uvx' '--from' 'aktools==0.1.13' 'aktools-mcp'
+首次启动: uvx 下载 AKShare 依赖（约 150 MB）
+```
+
+环境前置：沙箱有 `uvx` 与外网；首次启动慢是预期行为，preset 的
+`disabled_reason` 已改成这条提示（不再是"控制面不支持"）。
+
+**未完成（本批明确不做）**：MCP stdio ↔ HTTP 的桥接进程/路由还没有实现，
+所以默认部署里 a-share 仍然 `enabled: false`。桥接落地前，`SidecarPlan` 只保证
+"启动什么"可测试、可复用，不假装工具已经能列出来。
