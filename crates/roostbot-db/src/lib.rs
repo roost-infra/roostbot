@@ -56,7 +56,8 @@ pub use repo::users::{
     UserRow,
 };
 pub use repo::workspace_files::{
-    FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow, WorkspaceFilesRepo,
+    FileGrantRow, FileUploadRow, NewFileUploadRow, NewWorkspaceFileRow, WorkspaceBackupStateRow,
+    WorkspaceEventRow, WorkspaceFileRow, WorkspaceFilesRepo,
 };
 pub use repo::workspace_moves::{NewWorkspaceMove, WorkspaceMoveRepo, WorkspaceMoveRow};
 pub use repo::workspaces::{NewWorkspace, WorkspaceRepo, WorkspaceRow};

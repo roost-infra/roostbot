@@ -145,6 +145,18 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/backup"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/backup-status"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/restore-choice"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/users"
   },
   {

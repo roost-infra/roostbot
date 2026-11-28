@@ -21,6 +21,7 @@ use std::path::{Component, Path as StdPath, PathBuf};
 
 use axum::Json;
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -46,6 +47,10 @@ use crate::routes::workspaces::{
 };
 use crate::signing;
 use crate::state::AppState;
+use crate::workspace_backup::{
+    self, BackupLimits, BackupResponse, BackupStatusResponse, RestoreChoice, RestoreChoiceBody,
+    RestoreChoiceResponse, RestoreOutcome,
+};
 use axum::http::Method;
 use axum::routing::{delete, get, post, put};
 
@@ -122,6 +127,22 @@ pub const ROUTES: &[Route] = &[
         Method::POST,
         "/api/v1/workspaces/{workspace_id}/files/resolve",
         || post(resolve_path),
+    ),
+    // 备份 / 状态 / 恢复选择（issue #20）：manifest + 内容寻址 blob。
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/backup",
+        || post(backup_files),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/workspaces/{workspace_id}/files/backup-status",
+        || get(backup_status),
+    ),
+    route(
+        Method::POST,
+        "/api/v1/workspaces/{workspace_id}/files/restore-choice",
+        || post(restore_choice),
     ),
 ];
 
@@ -1201,6 +1222,108 @@ pub async fn resolve_path(
         "is_dir": is_dir,
         "size_bytes": size_bytes,
     })))
+}
+
+// ---------------------------------------------------------------- 备份 / 恢复（#20）
+
+/// `POST /api/v1/workspaces/{workspace_id}/files/backup`
+///
+/// 增量扫描工作区目录，把变化过的文件写进 manifest 与内容寻址 blob。
+/// 同工作区并发扫描返回 409 `backup_in_progress`。
+pub async fn backup_files(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(workspace_id): AxumPath<String>,
+) -> Result<Json<BackupResponse>, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let root = state.workspace_root(&workspace);
+    let outcome = workspace_backup::sync(
+        workspace.id,
+        &root,
+        state.stores.files_meta.as_ref(),
+        state.workspace_blobs.as_ref(),
+        BackupLimits::from_env(),
+    )
+    .await?;
+    Ok(Json(BackupResponse::new(workspace.id, outcome)))
+}
+
+/// `GET /api/v1/workspaces/{workspace_id}/files/backup-status`
+///
+/// 目录文件 vs manifest → `backed_up` / `modified` / `untracked`。
+/// 只比 size + mtime（不读字节）；目录整块不见时按清单回。
+pub async fn backup_status(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(workspace_id): AxumPath<String>,
+) -> Result<Json<BackupStatusResponse>, ApiError> {
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    let root = state.workspace_root(&workspace);
+    let outcome =
+        workspace_backup::status(workspace.id, &root, state.stores.files_meta.as_ref()).await?;
+    Ok(Json(BackupStatusResponse::new(workspace.id, outcome)))
+}
+
+/// `POST /api/v1/workspaces/{workspace_id}/files/restore-choice`
+///
+/// body `{"choice": "snapshot" | "empty_folder"}`。没有待选择的恢复 → 409
+/// `no_restore_offer`：目录已经回来了，或另一个标签页已经选过。
+pub async fn restore_choice(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(workspace_id): AxumPath<String>,
+    body: Result<Json<RestoreChoiceBody>, JsonRejection>,
+) -> Result<Json<RestoreChoiceResponse>, ApiError> {
+    // 非法 body 也走统一错误体 `{"detail": {"code", "message"}}`：axum 默认的
+    // 纯文本 422 前端解析不了（dsalpha 的 transport 只读 `body.detail.message`）。
+    let Json(body) = body.map_err(|err| {
+        ApiError::bad_request_with(json!({
+            "code": "invalid_body",
+            "message": err.body_text(),
+        }))
+    })?;
+    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    // 先消费标记：两个标签页同时点，只有一个能继续（另一个 409）。
+    if !workspace_backup::take_restore_offer(workspace.id, state.stores.files_meta.as_ref()).await?
+    {
+        return Err(ApiError::conflict_with(json!({
+            "code": "no_restore_offer",
+            "message": "这个工作区没有等待选择的恢复",
+        })));
+    }
+    let root = state.workspace_root(&workspace);
+    let store = state.stores.files_meta.as_ref();
+    let attempt = match body.choice {
+        RestoreChoice::EmptyFolder => {
+            workspace_backup::keep_empty_folder(workspace.id, &root, store)
+                .await
+                .map(|()| RestoreOutcome::default())
+        }
+        RestoreChoice::Snapshot => {
+            workspace_backup::restore_snapshot(
+                workspace.id,
+                &root,
+                store,
+                state.workspace_blobs.as_ref(),
+            )
+            .await
+        }
+    };
+    let outcome = match attempt {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // 标记已经消费：失败要把选择放回去，否则重试永远 409。
+            if let Err(mark) = workspace_backup::restore_failed(workspace.id, store).await {
+                tracing::warn!(workspace = %workspace.id, error = %mark, "恢复失败后放回标记失败");
+            }
+            return Err(err);
+        }
+    };
+    Ok(Json(RestoreChoiceResponse::new(
+        workspace.id,
+        body.choice,
+        outcome,
+    )))
 }
 
 // ---------------------------------------------------------------- 分片合并

@@ -10,11 +10,11 @@ use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotMarketStore, BotStore, ChartAnnotationStore,
-    CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore, InboxStore,
-    IntegrationStore, MarketStore, McpSnapshotStore, McpStore, MemoryApprovalStore,
-    MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore, MemoryBotStore,
-    MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,
+    ChartAnnotationStore, CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore,
+    InboxStore, IntegrationStore, LocalBlobStore, MarketStore, McpSnapshotStore, McpStore,
+    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore,
+    MemoryBotStore, MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore,
     MemoryDesktopSessionStore, MemoryInboxStore, MemoryIntegrationStore, MemoryMarketStore,
     MemoryMcpSnapshotStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore,
     MemorySkillStore, MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore,
@@ -109,9 +109,9 @@ pub struct Stores {
     /// **只加这一个字段**：四个功能共用同一个 trait，避免每个批次都往
     /// `Stores` 里塞一行、合并时在同一处冲突。
     pub thread_meta: Arc<dyn ThreadMetaStore>,
-    /// 工作区文件进阶元数据：分片上传 / 文件授权 / 事件流。批次 1b 新增。
-    /// **只加这一个字段**：这四类数据生命周期相同（都跟着工作区走），
-    /// 拆成四个 store 字段会让 `state.rs` 再次成为合并冲突点。
+    /// 工作区文件进阶元数据：分片上传 / 文件授权 / 事件流 / 备份清单（#20）。
+    /// **只加这一个字段**：这几类数据生命周期相同（都跟着工作区走），
+    /// 拆成多个 store 字段会让 `state.rs` 再次成为合并冲突点。
     pub files_meta: Arc<dyn WorkspaceFilesStore>,
     /// 图表标注（每条一行，`chart_id = SYMBOL:timeframe`）。迁移 0040。
     pub chart_annotations: Arc<dyn ChartAnnotationStore>,
@@ -234,6 +234,12 @@ pub struct AppState {
     pub artifact_source: Arc<dyn ArtifactSource>,
     /// 快照落盘目录。
     pub artifact_blobs: Arc<dyn ArtifactBlobs>,
+    /// 工作区备份的内容寻址 blob（`<data_dir>/blobs/<前两位>/<sha256>`）。
+    ///
+    /// 与 [`Self::artifact_blobs`] 分开：制品快照是"按版本整目录"，工作区备份
+    /// 是"按摘要去重单文件"，两者的清理规则与去重方式不同。接 S3 时只换这个
+    /// 字段的类型（见 [`roostbot_store::BlobStore`] 的 trait 缝）。
+    pub workspace_blobs: Arc<dyn BlobStore>,
     /// 线程首次选定的模型。
     ///
     /// v1 的限制：`ThreadStore` 还没有写 `settings` 的接口，所以这里在进程内记录一份
@@ -333,6 +339,7 @@ pub struct AppStateBuilder {
     model_factory: Option<Arc<dyn ModelFactory>>,
     artifact_source: Option<Arc<dyn ArtifactSource>>,
     artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
+    workspace_blobs: Option<Arc<dyn BlobStore>>,
     secrets: Option<Arc<dyn SecretBox>>,
     /// 三态：`FromEnv`（默认）/ 显式关闭 / 显式注入。
     sandbox: SandboxChoice,
@@ -542,6 +549,16 @@ impl AppStateBuilder {
         B: ArtifactBlobs + 'static,
     {
         self.artifact_blobs = Some(blobs);
+        self
+    }
+
+    /// 显式注入工作区备份的 blob 存储（测试指向临时目录，或注入假实现）。
+    #[must_use]
+    pub fn with_workspace_blobs<B>(mut self, blobs: Arc<B>) -> Self
+    where
+        B: BlobStore + 'static,
+    {
+        self.workspace_blobs = Some(blobs);
         self
     }
 
@@ -793,6 +810,7 @@ impl AppStateBuilder {
         // 先算制品来源（它需要 stores.workspace 与 data_dir，不能放进结构体字面量
         // 之后——那时两样都已经被移走了）。
         let data_dir = self.settings.data_dir.clone();
+        let blobs_root = data_dir.join("blobs");
         let artifact_source = self.artifact_source.unwrap_or_else(|| {
             // 显式配置了 `ROOSTBOT_WORKSPACES_DIR`（历史部署）就仍按
             // `<root>/<id>` 读；否则跟着 workspaces 表解析根目录，与
@@ -860,6 +878,9 @@ impl AppStateBuilder {
             artifact_blobs: self
                 .artifact_blobs
                 .unwrap_or_else(|| Arc::new(DirArtifactBlobs::from_env())),
+            workspace_blobs: self
+                .workspace_blobs
+                .unwrap_or_else(|| Arc::new(LocalBlobStore::new(blobs_root))),
             sandbox,
             desktop,
             browser: None,
@@ -984,6 +1005,7 @@ impl AppState {
             model_factory: None,
             artifact_source: None,
             artifact_blobs: None,
+            workspace_blobs: None,
             secrets: None,
             subagent: None,
             sandbox: SandboxChoice::FromEnv,
