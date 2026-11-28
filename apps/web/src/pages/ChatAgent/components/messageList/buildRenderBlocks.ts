@@ -1,5 +1,5 @@
 import { chartInstanceKey, planChartAnnotationCards } from '../chartAnnotationGrouping';
-import { INLINE_ARTIFACT_MAP, INLINE_ARTIFACT_TOOLS, isInlineArtifactReady } from '../charts/InlineArtifactCards';
+import { INLINE_ARTIFACT_MAP, INLINE_ARTIFACT_TOOLS, cardArtifactOf, isInlineArtifactReady } from '../charts/InlineArtifactCards';
 import { isPillArtifactType } from '../charts/pillArtifacts';
 import { normalizeSubagentText } from './normalizeSubagentText';
 import { isUserDataReadmePath } from '../../utils/agentPaths';
@@ -356,8 +356,8 @@ export function buildRenderBlocks(
           const createdAt = proc._createdAt as number | undefined;
           const age = createdAt ? now - createdAt : Infinity;
 
-          const artifactResult = proc.toolCallResult?.artifact;
-          const isArtifactReady = isInlineArtifactReady(proc.toolName, artifactResult);
+          const artifactResult = cardArtifactOf(proc.toolName, proc.toolCallResult, proc.toolCall?.args);
+          const isArtifactReady = artifactResult !== null && isInlineArtifactReady(proc.toolName, artifactResult);
 
           const isAlwaysLive = ALWAYS_LIVE_TOOLS.has(proc.toolName as string);
 
@@ -403,7 +403,8 @@ export function buildRenderBlocks(
               // across draws (no remount).
               const freshestProc = toolCallProcesses[plan.freshestCallId] ?? proc;
               // The plan picked the freshest draw for its artifact.
-              const artifact = freshestProc.toolCallResult?.artifact ?? artifactResult;
+              const artifact = cardArtifactOf(freshestProc.toolName, freshestProc.toolCallResult, freshestProc.toolCall?.args)
+                ?? artifactResult;
               flushActivity();
               blocks.push({
                 type: 'compact_artifact',

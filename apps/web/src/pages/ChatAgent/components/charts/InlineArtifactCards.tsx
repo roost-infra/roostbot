@@ -20,6 +20,12 @@ import { InlineSecFilingCard } from './InlineSecFilingCard';
 import { InlineWebSearchCard } from './InlineWebSearchCard';
 import { OrderReceiptCard } from '../mcp/OrderReceiptCard';
 import { MessageDeliveryCard } from '../messaging/MessageDeliveryCard';
+import {
+  InlineBotCard,
+  InlineKnowledgeNoteCard,
+  InlineKnowledgeNotesCard,
+  InlineRoomCard,
+} from './InlineKnowledgeRoomBotCards';
 
 export const INLINE_ARTIFACT_TOOLS = new Set([
   'get_daily_prices',
@@ -46,7 +52,30 @@ export const INLINE_ARTIFACT_TOOLS = new Set([
   'GetPreviewUrl',
   'WebSearch',
   'draw_chart_annotation',
+  // Knowledge-base / room / bot results, whose cards live below with the data
+  // they read. They draw from their artifact; a result that carried none
+  // falls back to the preview card `cardArtifactOf` builds.
+  'list_knowledge_notes',
+  'read_knowledge_note',
+  'read_room',
+  'post_to_room',
+  'list_bots',
+  'create_bot',
 ]);
+
+/**
+ * The card type a tool's artifact carries, or the preview card a call with no
+ * artifact of its own falls back to. The types are the contract a future
+ * backend artifact follows; the fallback keeps a result readable meanwhile.
+ */
+export const PREVIEW_CARD_TYPES: Readonly<Record<string, string>> = {
+  list_knowledge_notes: 'knowledge_notes',
+  read_knowledge_note: 'knowledge_note',
+  read_room: 'room_messages',
+  post_to_room: 'room_post',
+  list_bots: 'bots',
+  create_bot: 'bot_created',
+};
 
 // ─── Artifact-type dispatch ─────────────────────────────────────────
 
@@ -76,6 +105,12 @@ export const INLINE_ARTIFACT_MAP: Record<string, React.ComponentType<InlineCardP
   chart_annotation: InlineChartAnnotationCard,
   order_receipt: OrderReceiptCard,
   message_delivery: MessageDeliveryCard,
+  knowledge_notes: InlineKnowledgeNotesCard,
+  knowledge_note: InlineKnowledgeNoteCard,
+  room_messages: InlineRoomCard,
+  room_post: InlineRoomCard,
+  bots: InlineBotCard,
+  bot_created: InlineBotCard,
 };
 
 /**
@@ -106,6 +141,66 @@ export function openCardTarget(
   const symbol = chartSymbolOf(artifact);
   if (symbol && onOpenChart) onOpenChart({ symbol });
   else fallback();
+}
+
+/** A tool result as both render sites hold it: the artifact the tool sent,
+ *  and the preview text when it sent none. */
+export interface ToolResultLike {
+  artifact?: unknown;
+  content?: unknown;
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/** A complete JSON object in the preview text; a truncated one is not. */
+function parsedPreview(raw: string): Record<string, unknown> | null {
+  if (!raw.startsWith('{')) return null;
+  try {
+    return asObject(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The object a card draws for a completed call: the tool's own artifact when
+ * it sent one, else the preview fallback the tool's name names — the parsed
+ * preview when it is complete JSON, or the preview text alone. Callers pass
+ * the result through this rather than reading `artifact` directly, so a tool
+ * whose artifact is absent still draws a card instead of a bare row.
+ */
+export function cardArtifactOf(
+  toolName: string | null | undefined,
+  result: ToolResultLike | null | undefined,
+  toolArgs?: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const artifact = asObject(result?.artifact);
+  if (artifact) {
+    // A tool may name its artifact's type itself; otherwise its card's type is
+    // the fallback, added without discarding the data the tool sent.
+    if (typeof artifact.type === 'string' && INLINE_ARTIFACT_MAP[artifact.type]) return artifact;
+    const type = toolName ? PREVIEW_CARD_TYPES[toolName] : undefined;
+    return type ? { ...artifact, type } : artifact;
+  }
+  const type = toolName ? PREVIEW_CARD_TYPES[toolName] : undefined;
+  if (!type) return null;
+  const content = typeof result?.content === 'string' ? result.content.trim() : '';
+  const parsed = content ? parsedPreview(content) : null;
+  if (parsed) return { ...parsed, type };
+  // `create_bot`'s preview names the bot but its id is in no field the card can
+  // read; the name in the call's arguments is the identity it does hold.
+  const fallback: Record<string, unknown> = { type };
+  if (content) fallback.preview = content;
+  if (typeof toolArgs?.path === 'string') fallback.path = toolArgs.path;
+  if (typeof toolArgs?.room_id === 'string') fallback.room_id = toolArgs.room_id;
+  if (toolName === 'create_bot' && typeof toolArgs?.name === 'string') fallback.name = toolArgs.name;
+  // Nothing to draw: the ordinary completed row is the better fallback.
+  if (!content && fallback.name === undefined) return null;
+  return fallback;
 }
 
 /**

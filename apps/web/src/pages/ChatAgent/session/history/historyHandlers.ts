@@ -137,6 +137,13 @@ function refusedBefore(m: MessageRecord, turn: number): boolean {
   return m.role === 'user' && !m.isHistory && !!m.queueError && typeof m.turnIndex === 'number' && m.turnIndex < turn;
 }
 
+/** The attachments a replayed `user_message` carries, never the empty list a
+ *  frame without images writes. */
+function historyAttachments(event: HistoryEvent): unknown[] {
+  const attachments = event.metadata?.attachments;
+  return Array.isArray(attachments) ? attachments : [];
+}
+
 /**
  * The row a replayed turn opens with, or null for empty content and HITL
  * resume pairs. A system query, a report-back's invocation, is written for
@@ -144,6 +151,11 @@ function refusedBefore(m: MessageRecord, turn: number): boolean {
  * hidden when the row names nothing (an older row, or a share's replay). A
  * price alert or a wakeup that woke the agent is written for the model too,
  * and heads its turn as its row, which still draws when it names nothing.
+ *
+ * A screenshot sent with no words is still a turn the user opened, so its row
+ * is drawn for its attachments alone (the caller restores them onto it). Empty
+ * content with nothing attached stays rowless: the hidden-opener and HITL
+ * resume cases.
  */
 function turnOpenerRow(event: HistoryEvent, pairIndex: number, text: string): MessageRecord | null {
   // Deterministic id keyed only on pairIndex (the server-side turn_index,
@@ -182,7 +194,9 @@ function turnOpenerRow(event: HistoryEvent, pairIndex: number, text: string): Me
       ...(event.report_run_id ? { runId: event.report_run_id } : {}),
     }) : null;
   }
-  if (!text) return null;
+  // A turn that opened with a screenshot and no words: the images are the
+  // turn's opening message, so the bubble is drawn even though it has no text.
+  if (!text && historyAttachments(event).length === 0) return null;
   const row: MessageRecord = {
     id, role: 'user', content: event.content, contentType: 'text', timestamp,
     isStreaming: false, isHistory: true, turnIndex: pairIndex,
