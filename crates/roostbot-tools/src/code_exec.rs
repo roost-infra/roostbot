@@ -1633,7 +1633,7 @@ fn python_signature(spec: &ToolSpec) -> (String, String) {
         } else {
             let default = property
                 .get("default")
-                .map_or_else(|| "None".to_owned(), std::string::ToString::to_string);
+                .map_or_else(|| "None".to_owned(), json_default_as_python);
             optional_params.push(format!("{ident}: Optional[{annotation}] = {default}"));
         }
         call.push(format!("{key:?}: {ident}"));
@@ -1643,6 +1643,35 @@ fn python_signature(spec: &ToolSpec) -> (String, String) {
         required_params.join(", "),
         format!("{{{}}}", call.join(", ")),
     )
+}
+
+/// JSON Schema 的 `default` → Python 字面量。
+///
+/// 不能直接 `Value::to_string()`：JSON 的 `false`/`true`/`null` 在 Python 里是
+/// `NameError`（`def f(x: Optional[bool] = false)` 整份 SDK 就 import 不了），
+/// 字符串的引号/转义规则也不同。这里按 JSON 值类型逐层翻成 Python 字面量。
+fn json_default_as_python(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned()),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(json_default_as_python).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Value::Object(map) => {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(key, item)| {
+                    let key = serde_json::to_string(key).unwrap_or_default();
+                    format!("{key}: {}", json_default_as_python(item))
+                })
+                .collect();
+            format!("{{{}}}", inner.join(", "))
+        }
+    }
 }
 
 fn python_annotation(property: &Value) -> String {
@@ -2490,6 +2519,74 @@ print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
             call.contains("\"name\": name") && call.contains("\"model\": model"),
             "调用字典仍按 JSON 键转发表: {call}"
         );
+    }
+
+    /// JSON 的 `default` 必须翻成 Python 字面量：`false` → `False`、
+    /// `null` → `None`、数组/对象递归。直接 `Value::to_string()` 会生成
+    /// `def f(x: Optional[bool] = false)` → 整份 SDK import 失败（Daytona 实测）。
+    #[tokio::test]
+    async fn sdk_defaults_are_python_literals_and_the_module_imports() {
+        let spec = ToolSpec {
+            name: "delegate_to_analyst".to_owned(),
+            description: "委派".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "bot": { "type": "string" },
+                    "task": { "type": "string" },
+                    "fork_context": { "type": "boolean", "default": false },
+                    "mode": { "type": "string", "default": "auto" },
+                    "limits": { "type": "array", "default": [1, 2] },
+                },
+                "required": ["bot", "task"],
+            }),
+        };
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(SpecTool { spec }));
+        let sdk = render_sdk(&registry.surface(), &CapabilitySet::read_only());
+        assert!(sdk.contains("= False"), "bool default 必须是 False: {sdk}");
+        assert!(sdk.contains("= \"auto\""), "string default 要带引号");
+        assert!(sdk.contains("= [1, 2]"), "array default 递归转换");
+        assert!(!sdk.contains("= false"), "不能出现 JSON 的 false");
+
+        if skip_without_python("sdk_defaults_are_python_literals_and_the_module_imports") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("roostbot-sdk-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("roostbot_tools.py"), &sdk).unwrap();
+        let output = tokio::process::Command::new(PYTHON)
+            .arg("-I")
+            .arg("-c")
+            .arg(format!(
+                "import sys; sys.path.insert(0, {:?}); import roostbot_tools; print('ok')",
+                dir.to_string_lossy()
+            ))
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "SDK import 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[derive(Debug)]
+    struct SpecTool {
+        spec: ToolSpec,
+    }
+
+    #[async_trait]
+    impl Tool for SpecTool {
+        fn spec(&self) -> ToolSpec {
+            self.spec.clone()
+        }
+
+        async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text(json!({ "echo": args }).to_string()))
+        }
     }
 
     /// MCP 只留接口 + TODO，不假装支持。
