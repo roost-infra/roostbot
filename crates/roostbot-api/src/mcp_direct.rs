@@ -1175,6 +1175,53 @@ fn write_result_file(
     Ok(name)
 }
 
+// ------------------------------------------------------ 端点直连（浏览器运行时）
+
+/// 直接对一个 streamable HTTP MCP 端点发一次 `tools/call`，返回**原始 `result` 信封**。
+///
+/// 浏览器运行时（`crate::browser`）用：它手里没有 server 行 / 工具快照，只有
+/// `ROOSTBOT_BROWSER_MCP_URL` 这一个端点。这里复用本模块**唯一**的 HTTP 出口
+/// （[`RpcSession`]：`initialize` + `notifications/initialized` + 一次调用），所以
+/// 会话头、SSE 解析、错误分类与 direct 工具面完全一致。**不**做快照复核——那是
+/// direct 工具面的语义，端点直连没有快照。
+pub async fn call_http_tool_raw(
+    url: &str,
+    tool: &str,
+    arguments: Value,
+    timeout: Duration,
+) -> Result<Value, McpDirectError> {
+    let endpoint = RpcEndpoint {
+        url: url.to_owned(),
+        headers: Vec::new(),
+    };
+    let mut session = RpcSession::new(&endpoint);
+    session.initialize().await?;
+    let reply = session
+        .request(
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+            timeout,
+        )
+        .await?;
+    result_of(&reply)
+}
+
+/// 端点是否在应答：`initialize` 成功 = MCP 进程活着。
+///
+/// 这是"浏览器在跑"最便宜的证据（不起 Chrome、不发页面命令）。`timeout` 只包住
+/// 握手：调用方通常给 3 秒，比 [`STARTUP_TIMEOUT`] 短得多。
+pub async fn probe_http_endpoint(url: &str, timeout: Duration) -> Result<(), McpDirectError> {
+    let endpoint = RpcEndpoint {
+        url: url.to_owned(),
+        headers: Vec::new(),
+    };
+    let mut session = RpcSession::new(&endpoint);
+    tokio::time::timeout(timeout, session.initialize())
+        .await
+        .map_err(|_| McpDirectError::Transport("initialize 超时".to_owned()))??;
+    Ok(())
+}
+
 // ------------------------------------------------------------------ 测试
 
 #[cfg(test)]
