@@ -17,7 +17,7 @@
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
@@ -27,11 +27,74 @@ use roostbot_market::{BarsQuery, InstrumentKind, SnapshotKind};
 
 use crate::error::ApiError;
 use crate::error::market::MarketError;
-use crate::market::proxy;
+use crate::market::{Forward, Shape, proxy, ttl};
 use crate::state::AppState;
 
 /// 原生路径的前缀。
 const PREFIX: &str = "/api/v1/market-data/";
+
+/// 代理模式下读上游信封体的上限（日线 1000 根约 150KB，留足余量）。
+const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 日线信封，**与 `/market-data/daily/stocks/{symbol}` 同一条取数链路**。
+///
+/// 给"后端还要再算一层"的路由复用（指标 / 组合风险）：配了
+/// `ROOSTBOT_MARKET_BASE_URL` 就走代理层，没配就走原生 provider——不会出现
+/// "指标端点自己拼一个上游 URL"的第二套客户端。
+///
+/// 返回的就是那个端点的响应体：`data` 是日线行数组
+/// （`{time, open, high, low, close, volume, time_iso}`），另有 `as_of` / `stale` / `source`。
+pub async fn daily_envelope(
+    state: &AppState,
+    symbol: &str,
+    days: u32,
+) -> Result<Value, MarketError> {
+    if state.settings.market_base_url.is_some() {
+        let path = format!(
+            "/api/v1/market-data/daily/stocks/{}",
+            crate::market::encode_segment(symbol)
+        );
+        let query = format!("days={days}");
+        let response = proxy::forward(
+            state,
+            Forward {
+                method: Method::GET,
+                path: &path,
+                query: Some(&query),
+                body: None,
+                ttl: Some(ttl::DAILY),
+                authorization: None,
+                shape: Shape::Envelope,
+            },
+        )
+        .await?;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_ENVELOPE_BYTES)
+            .await
+            .map_err(|err| MarketError::UpstreamInvalid {
+                message: format!("读日线响应失败：{err}"),
+            })?;
+        let envelope: Value =
+            serde_json::from_slice(&bytes).map_err(|err| MarketError::UpstreamInvalid {
+                message: format!("日线响应不是 JSON：{err}"),
+            })?;
+        if !status.is_success() {
+            // 代理层已经把上游错误写成 `{detail: {code, message}}`；这里原样转成
+            // 502，不把"上游拒绝"伪装成"标的不存在"。
+            return Err(MarketError::UpstreamUnavailable {
+                message: format!("日线上游返回 {status}"),
+            });
+        }
+        return Ok(envelope);
+    }
+    let Some(provider) = state.market_provider.as_ref() else {
+        return Err(MarketError::Unconfigured);
+    };
+    provider
+        .daily(InstrumentKind::Stock, symbol, days)
+        .await
+        .map_err(map_error)
+}
 
 /// 一次原生转发。`path` 与 query 的写法必须与 `routes/market_data.rs` 一致。
 pub async fn forward(
