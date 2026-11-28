@@ -1,12 +1,16 @@
-import React, { Suspense, useCallback, useState, useEffect, useRef } from 'react';
+import React, { Suspense, useCallback, useMemo, useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import { SwapCell } from '@/components/ui/crossfade';
+import { Loader } from '@/components/ui/loader';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useIsMobile } from '@/hooks/useIsMobile';
+import { useWorkspace } from '@/hooks/useWorkspace';
+import { apiErrorStatus } from '@/api/errors';
 import { queryKeys } from '../../lib/queryKeys';
 import { threadDetailQuery } from './utils/threadQueries';
 import { threadGalleryQuery } from './utils/threadGalleryQuery';
+import { threadAliasOutcome, threadAliasTarget, type ThreadAliasOutcome } from './utils/threadAlias';
 import { getChatSession } from './hooks/utils/chatSessionRestore';
 import { useChatViewCache } from './hooks/useChatViewCache';
 import { useDeletedThreads } from '@/lib/deletedThreads';
@@ -15,9 +19,10 @@ import { useWarmWorkspaceSandbox } from './hooks/useWarmWorkspaceSandbox';
 import { useComputerStatusFanout } from './hooks/useComputers';
 import { warmWorkspace } from './utils/warmWorkspace';
 import { isValidUuid } from './utils/uuid';
-import { shouldLeaveThreadRoute } from './utils/threadRouteGuard';
+import { threadRouteFailure } from './utils/threadRouteGuard';
 import ChatView from './components/ChatView';
 import ComputersDialogHost from './components/ComputersDialogHost';
+import RouteNotFound from './components/RouteNotFound';
 import { closeComputerSpec, closeComputersPanel } from './hooks/computerPanelStore';
 import './ChatAgent.css';
 
@@ -28,6 +33,19 @@ const ThreadGallery = React.lazy(() => import('./components/ThreadGallery'));
 // Only needed by cache.updateKey() calls; the resolvingRef below is keyed by
 // workspaceId alone (one __default__→real resolution per workspace at a time).
 const resolvingKey = (wsId: string, tid: string) => `${wsId}-${tid}`;
+
+/** The alias probe's query key while no alias is on screen. The query is
+ *  disabled there, so this id is never fetched; it only keeps the hook call
+ *  unconditional. */
+const NO_ALIAS_PROBE = '__no_workspace_alias__';
+
+/** One `/chat/:workspaceId` alias and what was made of it. `corrected` records
+ *  that the URL was already fixed, so returning to it (Back) replaces the entry
+ *  instead of pushing the user forward again. */
+interface AliasRepair {
+  outcome: ThreadAliasOutcome;
+  corrected: boolean;
+}
 
 interface LocationState {
   workspaceId?: string;
@@ -108,18 +126,81 @@ function ChatAgent(): React.ReactElement | null {
   );
   const needsThreadLookup = !!threadId && threadId !== '__default__' && !urlWorkspaceId && !stateWorkspaceId;
 
-  const { data: resolvedThread, error: threadError } = useQuery({
+  const threadLookup = useQuery({
     ...threadDetailQuery(threadId!),
     enabled: needsThreadLookup,
   });
+  const resolvedThread = threadLookup.data;
+  const threadError = threadLookup.error;
 
   const accessDenied = (threadError as ThreadErrorResponse | null)?.response?.status === 403;
 
+  // A dead thread link keeps its URL: the missing-state page explains it, and
+  // Back still reaches the page the user came from. Only the state is derived
+  // here; the redirect-to-gallery effect this replaced is gone (it swallowed
+  // the history entry).
+  const threadFailure = threadRouteFailure(needsThreadLookup, threadError, accessDenied, !!resolvedThread);
+  const threadPending = needsThreadLookup && !resolvedThread && !threadError;
+
+  // ---- `/chat/:workspaceId` alias repair ---------------------------------
+  //
+  // Old and hand-written thread links put the thread id in the workspace slot.
+  // The workspace detail query is what decides a link is stale — not the thread
+  // query, which this route never runs. Once it 404s, ask the threads API
+  // whether the id names a thread: 200 corrects the URL to /chat/t/{id} (with
+  // the workspace in navigation state, so the thread page need not look it up
+  // again); 404 renders the missing-state page instead of silently replacing
+  // the entry with the gallery.
+  const [aliasRepairs, setAliasRepairs] = useState<Record<string, AliasRepair>>({});
+  const settledAlias = urlWorkspaceId ? aliasRepairs[urlWorkspaceId] : undefined;
+  // Once an id has an answer, the workspace query has nothing left to say.
+  // Disabling it is what keeps returning to the alias (Back) from asking
+  // `/workspaces/{thread}` a second time.
+  const { error: workspaceError } = useWorkspace(settledAlias ? null : urlWorkspaceId);
+  const workspaceMissing = !!urlWorkspaceId && (!!settledAlias || apiErrorStatus(workspaceError) === 404);
+
+  const aliasProbeId = workspaceMissing ? urlWorkspaceId! : null;
+  const aliasRepair = aliasProbeId ? aliasRepairs[aliasProbeId] : undefined;
+  const aliasProbe = useQuery({
+    ...threadDetailQuery(aliasProbeId ?? NO_ALIAS_PROBE),
+    // Once an id has an answer it is never probed again: the map is the memory
+    // that keeps a 404 (or a corrected URL) from re-triggering on every render.
+    enabled: !!aliasProbeId && !aliasRepair,
+  });
+  const probeOutcome = useMemo(
+    () => (aliasProbeId ? aliasRepair?.outcome ?? threadAliasOutcome(aliasProbe.data, aliasProbe.error) : null),
+    [aliasProbeId, aliasRepair, aliasProbe.data, aliasProbe.error],
+  );
+
+  // A URL this tab opened on has no in-app page behind it, so its correction
+  // replaces the entry: Back then reaches the referrer instead of reloading the
+  // alias and correcting it again forever. A link followed inside the app is
+  // pushed, so Back returns to the page it was followed from.
+  const aliasIsDocumentEntry = location.key === 'default';
+
   useEffect(() => {
-    if (shouldLeaveThreadRoute(needsThreadLookup, threadError, accessDenied, !!resolvedThread)) {
-      navigate('/chat', { replace: true });
+    if (!aliasProbeId || !probeOutcome) return;
+    const target = threadAliasTarget(probeOutcome);
+    if (!target) {
+      // 'missing' is final; 'unavailable' stays out of the map so its retry
+      // can ask the API again.
+      if (probeOutcome.kind !== 'missing') return;
+      setAliasRepairs(prev =>
+        prev[aliasProbeId] ? prev : { ...prev, [aliasProbeId]: { outcome: probeOutcome, corrected: false } },
+      );
+      return;
     }
-  }, [needsThreadLookup, threadError, accessDenied, resolvedThread, navigate]);
+    const alreadyCorrected = aliasRepair?.corrected ?? false;
+    if (!aliasRepair) {
+      setAliasRepairs(prev =>
+        prev[aliasProbeId] ? prev : { ...prev, [aliasProbeId]: { outcome: probeOutcome, corrected: true } },
+      );
+    }
+    navigate(target.pathname, {
+      state: target.state,
+      replace: alreadyCorrected || aliasIsDocumentEntry,
+    });
+  }, [aliasProbeId, probeOutcome, aliasRepair, aliasIsDocumentEntry, navigate]);
 
   // __default__ with lost state — redirect. The query goes along: a brokerage
   // connect started on this page comes back to it by a full load, which loses
@@ -302,15 +383,41 @@ function ChatAgent(): React.ReactElement | null {
   let galleryContent: React.ReactNode = null;
   if (!threadId) {
     if (urlWorkspaceId) {
-      galleryContent = (
-        <Suspense fallback={null}>
-          <ThreadGallery
-            workspaceId={urlWorkspaceId}
-            onBack={handleBackToWorkspaceGallery}
-            onThreadSelect={handleThreadSelect}
+      if (workspaceMissing) {
+        // The workspace lookup answered 404. Until the thread probe answers, a
+        // loader holds the pane (no white frame); after it, either the
+        // correction is already on its way or the link names nothing.
+        const checkingLink = !probeOutcome || probeOutcome.kind === 'thread';
+        galleryContent = checkingLink ? (
+          <div
+            className="h-full flex items-center justify-center gap-2"
+            style={{ color: 'var(--color-text-tertiary)' }}
+          >
+            <Loader size={14} label={t('chat.routeMissing.checking')} />
+            <span className="text-sm">{t('chat.routeMissing.checking')}</span>
+          </div>
+        ) : (
+          <RouteNotFound
+            descriptionKey={
+              probeOutcome.kind === 'unavailable' ? 'chat.routeMissing.unavailable' : undefined
+            }
+            onRetry={
+              probeOutcome.kind === 'unavailable' ? () => { void aliasProbe.refetch(); } : undefined
+            }
+            retrying={aliasProbe.isFetching}
           />
-        </Suspense>
-      );
+        );
+      } else {
+        galleryContent = (
+          <Suspense fallback={null}>
+            <ThreadGallery
+              workspaceId={urlWorkspaceId}
+              onBack={handleBackToWorkspaceGallery}
+              onThreadSelect={handleThreadSelect}
+            />
+          </Suspense>
+        );
+      }
     } else {
       galleryContent = (
         <Suspense fallback={<div style={{ height: '100%', background: 'var(--color-bg-page, #0a0a0a)' }} />}>
@@ -322,6 +429,35 @@ function ChatAgent(): React.ReactElement | null {
       );
     }
   }
+
+  // A `/chat/t/:threadId` lookup that is still running, or that failed, owns
+  // the pane: without one the route has no workspace to build a view from and
+  // would paint an empty frame. The URL is never rewritten for either.
+  const threadPendingContent = threadId && threadPending ? (
+    <div
+      style={{
+        position: 'absolute', inset: 0, zIndex: 9, display: 'flex', alignItems: 'center',
+        justifyContent: 'center', backgroundColor: 'var(--color-bg-page)',
+      }}
+    >
+      <Loader size={14} label={t('chat.routeMissing.checking')} />
+    </div>
+  ) : null;
+
+  const threadFailureContent = threadId && threadFailure ? (
+    <div style={{ position: 'absolute', inset: 0, zIndex: 10 }}>
+      <RouteNotFound
+        testId="thread-route-missing"
+        descriptionKey={
+          threadFailure === 'not-found'
+            ? 'chat.routeMissing.threadDescription'
+            : 'chat.routeMissing.unavailable'
+        }
+        onRetry={threadFailure === 'unavailable' ? () => { void threadLookup.refetch(); } : undefined}
+        retrying={threadLookup.isFetching}
+      />
+    </div>
+  ) : null;
 
   // Access denied overlay (shown on top of everything)
   const accessDeniedContent = threadId && accessDenied ? (
@@ -395,6 +531,8 @@ function ChatAgent(): React.ReactElement | null {
       <div style={{ height: '100%', position: 'relative' }}>
         {!threadId && galleryContent}
         {chatViews}
+        {threadPendingContent}
+        {threadFailureContent}
         {accessDeniedContent}
         <ComputersDialogHost currentWorkspaceId={shownWorkspaceId} />
       </div>
@@ -430,6 +568,8 @@ function ChatAgent(): React.ReactElement | null {
       </div>
       {/* Cached ChatViews — visibility toggled, never unmounted on thread switch */}
       {chatViews}
+      {threadPendingContent}
+      {threadFailureContent}
       {accessDeniedContent}
       {/* Computer management and change-spec, opened from the gallery, a
           card's machine line, or a disk warning in any chat. */}
