@@ -3262,6 +3262,7 @@ dependencies = [
  "roostbot-core",
  "roostbot-db",
  "roostbot-exec",
+ "roostbot-market",
  "roostbot-market-stream",
  "roostbot-policy",
  "roostbot-protocol",
