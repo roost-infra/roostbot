@@ -9,3 +9,6 @@
 6. **每个新接口至少一个契约测试**（`apps/server/tests/`），断言状态码 + 响应体 + 关键响应头。
 7. **改设计先写 ADR**（`docs/adr/`），一行结论 + 代价 + 何时重估。
 8. 提交前：`just ci`（fmt + clippy -D warnings + test）。
+9. **交付走 PR**：子 agent 只 `git push -u origin <branch>` + `gh pr create`，**不本地 merge main**、
+   不推 main、不删/不动别人的 worktree；CI 绿后由 Lead 或人 squash merge。
+10. 不擅自动其他会话的实验分支/worktree（如 `feat/sqlite-local`、`git-review-*`）。
