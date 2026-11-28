@@ -115,6 +115,13 @@ pub enum BrowserView {
     Unavailable,
 }
 
+impl Default for BrowserView {
+    /// 没有状态就是"没开"（`idle`），不是"不可用"。
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
 // ------------------------------------------------------------------ 角色
 
 /// 这次调用是"看"还是"动"。
