@@ -43,6 +43,7 @@ pub mod oauth;
 pub mod page_plugins;
 pub mod plugins;
 pub mod providers;
+pub mod ptc;
 pub mod public;
 pub mod research;
 pub mod reviews;
@@ -159,6 +160,8 @@ pub fn modules() -> Vec<Module> {
         keys::module(),
         // 批次 10：沙箱控制面（start / stop / stats / packages / preview）。
         sandbox::module(),
+        // PTC 控制面回连（一次性 token）：远端沙箱的 RPC 入口，见 docs/contracts/ptc.md §7。
+        ptc::module(),
         // 浏览器批次 2：3 条 sandbox/browser-*（观看 / 接管 / 导航）。
         browser::module(),
         // 浏览器批次 3：WS 帧流 + 截图兜底（共享帧缓存、输入回传、出口审计）。

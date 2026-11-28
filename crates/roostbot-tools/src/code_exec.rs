@@ -107,6 +107,17 @@ pub const AGENTS_PATH_ENV: &str = "ROOSTBOT_AGENTS_PATH";
 /// 控制面 RPC 地址 / bearer token 环境变量。
 pub const RPC_URL_ENV: &str = "ROOSTBOT_RPC_URL";
 pub const RPC_TOKEN_ENV: &str = "ROOSTBOT_RPC_TOKEN";
+/// 本次运行**有没有**回连通道（`1` / `0`）。
+///
+/// 远端沙箱（daytona）回不到控制面的 `127.0.0.1`，而"连不上"与"没有通道"对脚本
+/// 是两件事：没有通道时 SDK 立刻给一句人话，而不是等一次 `Errno 111`（issue #105）。
+pub const RPC_REACHABLE_ENV: &str = "ROOSTBOT_RPC_REACHABLE";
+/// 控制面回连路由的路径（主 HTTP 服务上，见 `docs/contracts/ptc.md` §7）。
+pub const RPC_PATH: &str = "/api/v1/ptc/call";
+/// 部署对外基址（`ROOSTBOT_PUBLIC_BASE_URL`），远端沙箱靠它回连控制面。
+///
+/// 缺省 = 只用回环桥（本地 / 同宿主执行面的现有行为）。
+pub const PUBLIC_BASE_URL_ENV: &str = "ROOSTBOT_PUBLIC_BASE_URL";
 /// 部署侧"允许联网"的能力名清单（逗号分隔），默认空 = 不联网。
 pub const NET_CAPABILITIES_ENV: &str = "ROOSTBOT_PTC_NET_CAPABILITIES";
 /// 能力被拒时脚本里写出的哨兵；工具据此把退出码翻成 `capability_denied`。
@@ -604,8 +615,12 @@ pub struct ExecuteCode {
     runs: Option<Arc<dyn PtcRunStore>>,
     /// 默认时长（测试可以把默认压小，生产用 [`DEFAULT_TIMEOUT_S`]）。
     default_timeout_s: u64,
-    /// 是否启动控制面 RPC 桥（远端沙箱连不回来，测试可以关掉）。
+    /// 是否启动控制面 RPC 桥（测试可以关掉）。
     rpc: bool,
+    /// 执行面与控制面的网络关系：远端 provider 只能走主 HTTP 路由（issue #105）。
+    rpc_transport: RpcTransport,
+    /// 覆盖 `ROOSTBOT_PUBLIC_BASE_URL`（测试 / 单测注入；`None` = 读环境）。
+    rpc_base_url: Option<String>,
 }
 
 impl ExecuteCode {
@@ -624,6 +639,8 @@ impl ExecuteCode {
             runs: None,
             default_timeout_s: DEFAULT_TIMEOUT_S,
             rpc: true,
+            rpc_transport: RpcTransport::Loopback,
+            rpc_base_url: None,
         }
     }
 
@@ -655,11 +672,77 @@ impl ExecuteCode {
         self
     }
 
-    /// 关闭控制面 RPC 桥（远端 provider 的回连通道还没有，测试也可以关掉）。
+    /// 关闭控制面 RPC 桥（测试用）。
     #[must_use]
     pub const fn without_rpc(mut self) -> Self {
         self.rpc = false;
         self
+    }
+
+    /// 指定执行面与控制面的网络关系（API 层按沙箱 provider 判定）。
+    #[must_use]
+    pub const fn with_rpc_transport(mut self, transport: RpcTransport) -> Self {
+        self.rpc_transport = transport;
+        self
+    }
+
+    /// 覆盖回连基址（缺省读 [`PUBLIC_BASE_URL_ENV`]）。
+    #[must_use]
+    pub fn with_rpc_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.rpc_base_url = Some(base_url.into());
+        self
+    }
+
+    /// 部署对外基址：显式覆盖优先，否则读 [`PUBLIC_BASE_URL_ENV`]。
+    fn public_base_url(&self) -> Option<String> {
+        self.rpc_base_url.clone().or_else(|| {
+            std::env::var(PUBLIC_BASE_URL_ENV)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+    }
+
+    /// 起本回合的回连通道。
+    ///
+    /// - 配了对外基址 → 主 HTTP 路由（远端 provider 的唯一选择；本地同样可用）；
+    /// - 本地 / 同宿主执行面且没配基址 → 回环桥（原行为）；
+    /// - 远端 provider 且没配基址 → **不起通道**，env 标 `ROOSTBOT_RPC_REACHABLE=0`，
+    ///   脚本立刻拿到"本次运行没有回连通道"，而不是 `Errno 111`。
+    async fn start_rpc_channel(&self, ctx: &ToolCtx) -> Option<RpcBridge> {
+        if !self.rpc {
+            return None;
+        }
+        let surface = self.surface.as_ref()?;
+        if let Some(base_url) = self.public_base_url() {
+            return Some(start_remote_bridge(
+                &base_url,
+                surface.clone(),
+                ctx.clone(),
+                Some(self.workspace_root.clone()),
+            ));
+        }
+        if self.rpc_transport == RpcTransport::Remote {
+            tracing::warn!(
+                transport = ?self.rpc_transport,
+                env = PUBLIC_BASE_URL_ENV,
+                "远端沙箱没有配置回连基址：本次运行没有控制面 RPC 通道"
+            );
+            return None;
+        }
+        match start_rpc_bridge(
+            surface.clone(),
+            ctx.clone(),
+            Some(self.workspace_root.clone()),
+        )
+        .await
+        {
+            Ok(bridge) => Some(bridge),
+            Err(err) => {
+                tracing::warn!(error = %err, "PTC 控制面 RPC 桥启动失败");
+                None
+            }
+        }
     }
 
     /// 代码在宿主上的路径。
@@ -846,6 +929,11 @@ pub fn build_env(
     if let Some((url, token)) = rpc {
         env.push((RPC_URL_ENV.to_owned(), url.to_owned()));
         env.push((RPC_TOKEN_ENV.to_owned(), token.to_owned()));
+        env.push((RPC_REACHABLE_ENV.to_owned(), "1".to_owned()));
+    } else {
+        // 明确告诉脚本"这次没有回连通道"：远端沙箱里 `ROOSTBOT_RPC_URL` 本来就
+        // 指向沙箱自己，连它只会得到 Errno 111（issue #105）。
+        env.push((RPC_REACHABLE_ENV.to_owned(), "0".to_owned()));
     }
     if let Some(explicit) = explicit {
         for (key, value) in explicit {
@@ -875,33 +963,60 @@ fn validate_explicit_env(explicit: Option<&BTreeMap<String, String>>) -> Result<
 
 // ---------------------------------------------------------------- 控制面 RPC
 
-/// 控制面 RPC 桥：脚本经回环 HTTP 调 surface 里的工具（**不经过模型**）。
+/// 执行面与控制面的网络关系：决定 RPC 走**回环桥**还是**主 HTTP 路由**。
 ///
-/// v1 只对本机/同网络可见的 provider 有效（local；docker 需要 host-gateway，
-/// 见契约 §7 的 runner 端点）。远端 provider 里脚本会拿到 `ROOSTBOT_RPC_URL=none`，
-/// 调用时抛出明确错误，而不是假装成功。
+/// 由 API 层按沙箱 provider 判定（`crate::sandbox::ptc_rpc_transport`）：
+/// 工具层只认"能不能看见控制面的回环地址"，不认 provider 名字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RpcTransport {
+    /// local / 同宿主 docker：脚本能看见控制面的 `127.0.0.1`。
+    #[default]
+    Loopback,
+    /// daytona 这类远端 provider：回环属于沙箱自己，只能走控制面公网基址。
+    Remote,
+}
+
+/// 控制面 RPC 桥：脚本经 HTTP 调 surface 里的工具（**不经过模型**）。
+///
+/// 两条通道，同一份派发（[`RpcSession::dispatch`]）：
+/// - [`RpcTransport::Loopback`] → 本进程 `127.0.0.1:<port>/call` 的极简 HTTP 桥；
+/// - [`RpcTransport::Remote`] → 主 HTTP 服务的 [`RPC_PATH`]，靠
+///   `ROOSTBOT_PUBLIC_BASE_URL` 拼绝对地址（issue #105）。
+///
+/// 两种都是**一次性 token + 按 run 注销**：`Drop` 一执行，脚本立刻调不动控制面。
 #[derive(Debug)]
 pub struct RpcBridge {
-    /// 脚本用的地址（`http://127.0.0.1:<port>/call`）。
+    /// 脚本用的地址（回环：`http://127.0.0.1:<port>/call`；远端：`<base>/api/v1/ptc/call`）。
     url: String,
     /// 随机 bearer token：控制面之外的本机进程猜不到。
     token: String,
+    /// 本次运行的会话（回环与主路由共用；`Drop` 时从注册表摘掉）。
+    session: Arc<RpcSession>,
+    /// 回环桥独有的监听任务；走主路由时是 `None`。
+    loopback: Option<LoopbackBridge>,
+}
+
+#[derive(Debug)]
+struct LoopbackBridge {
     addr: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for RpcBridge {
     fn drop(&mut self) {
-        // 运行结束就撤桥：token 随进程消失，脚本不能再调控制面。
-        self.task.abort();
+        // 运行结束就撤桥：token 从注册表消失，脚本不能再调控制面。
+        unregister_rpc_session(self.session.token());
+        if let Some(loopback) = &self.loopback {
+            loopback.task.abort();
+        }
     }
 }
 
 impl RpcBridge {
-    /// 测试用：脚本实际要连的地址。
+    /// 测试用：回环桥实际监听的地址（走主路由时是 `None`）。
     #[must_use]
-    pub fn addr(&self) -> std::net::SocketAddr {
-        self.addr
+    pub fn addr(&self) -> Option<std::net::SocketAddr> {
+        self.loopback.as_ref().map(|bridge| bridge.addr)
     }
 
     /// 测试用：bearer token。
@@ -919,49 +1034,166 @@ impl RpcBridge {
 
 /// 请求体。
 #[derive(Debug, Deserialize)]
-struct RpcRequest {
-    token: String,
-    tool: String,
+pub struct RpcRequest {
+    /// 一次性 token（主 HTTP 路由也可以放在 `Authorization: Bearer`）。
+    pub token: String,
+    /// surface 里的工具名。
+    pub tool: String,
     #[serde(default)]
-    args: Value,
+    pub args: Value,
 }
 
-/// 起一个只监听 127.0.0.1 的 RPC 桥。`surface` 是本次运行允许被调用的工具集合。
+/// 一次派发的结局。
+///
+/// `body` 是回给脚本的 JSON（`{ok, result}` / `{ok, error}`，与回环桥逐字节同形）；
+/// `rejection` 非空表示**通道层**拒绝（token / 白名单 / 次数），HTTP 面据此给状态码。
+/// 工具自己失败（`invalid_args`、`failed`…）不是 HTTP 错误，`rejection` 为 `None`。
+#[derive(Debug)]
+pub struct RpcDispatch {
+    pub body: Value,
+    pub rejection: Option<RpcRejection>,
+}
+
+/// 通道层拒绝的原因。**状态码由 API 层决定**（工具层不认 HTTP）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcRejection {
+    /// token 不认识（运行已结束、属于别的进程，或伪造）。
+    Unauthorized,
+    /// 请求不是合法 JSON / 缺字段。
+    BadRequest,
+    /// `execute_code` 递归，或工具不在本次 surface 白名单里。
+    NotAuthorized,
+    /// 本次运行的控制面调用次数超限。
+    CallLimit,
+}
+
+/// 一次运行的 RPC 会话：回环桥与主 HTTP 路由**共用同一份派发逻辑**。
+///
+/// 只在运行期间存在：`execute_code` 开始前注册，结束（[`RpcBridge`] 的 `Drop`）即注销。
+/// token 是 256 bit 随机值，一次运行一个。
+#[derive(Debug)]
+pub struct RpcSession {
+    token: String,
+    surface: ToolSurface,
+    ctx: ToolCtx,
+    calls: AtomicUsize,
+    result_dir: Option<PathBuf>,
+}
+
+impl RpcSession {
+    /// 本次运行的 bearer token。
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 已经用掉的控制面调用次数（审计 / 测试）。
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// 派发一次调用（回环桥与主 HTTP 路由都走这里）。
+    pub async fn dispatch(&self, request: RpcRequest) -> RpcDispatch {
+        dispatch_rpc(
+            request,
+            &self.surface,
+            &self.ctx,
+            &self.token,
+            &self.calls,
+            self.result_dir.as_deref(),
+        )
+        .await
+    }
+}
+
+fn new_rpc_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::now_v7().simple(),
+        uuid::Uuid::now_v7().simple()
+    )
+}
+
+/// 进程内的 RPC 会话表：token → 会话。
+///
+/// 为什么是进程内：会话捏着本次运行的 `ToolSurface` / `ToolCtx`（不可序列化），
+/// 而 PTC 的脚本本来就跑在"发起这次运行的那个进程"旁边。代价见
+/// `docs/adr/0021-ptc-remote-rpc.md`：多实例部署要靠 ingress 粘住同一个 run。
+fn rpc_sessions() -> &'static std::sync::Mutex<HashMap<String, Arc<RpcSession>>> {
+    static SESSIONS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<RpcSession>>>> =
+        std::sync::OnceLock::new();
+    SESSIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 注册一次运行的 RPC 会话。调用方负责用 [`unregister_rpc_session`] 收口
+/// （[`RpcBridge`] 的 `Drop` 就是干这个的）。
+#[must_use]
+pub fn register_rpc_session(
+    surface: ToolSurface,
+    ctx: ToolCtx,
+    result_dir: Option<PathBuf>,
+) -> Arc<RpcSession> {
+    let token = new_rpc_token();
+    let session = Arc::new(RpcSession {
+        token: token.clone(),
+        surface,
+        ctx,
+        calls: AtomicUsize::new(0),
+        result_dir,
+    });
+    rpc_sessions()
+        .lock()
+        .expect("RPC 会话表锁未被毒化")
+        .insert(token, Arc::clone(&session));
+    session
+}
+
+/// 按 token 找会话（主 HTTP 路由用）。`None` = 没有这次运行（已结束/别的进程/伪造）。
+#[must_use]
+pub fn rpc_session(token: &str) -> Option<Arc<RpcSession>> {
+    rpc_sessions()
+        .lock()
+        .expect("RPC 会话表锁未被毒化")
+        .get(token)
+        .map(Arc::clone)
+}
+
+/// 注销会话（运行结束）。
+pub fn unregister_rpc_session(token: &str) {
+    rpc_sessions()
+        .lock()
+        .expect("RPC 会话表锁未被毒化")
+        .remove(token);
+}
+
+/// 当前注册中的会话数（测试 / 诊断用）。
+#[must_use]
+pub fn rpc_session_count() -> usize {
+    rpc_sessions().lock().expect("RPC 会话表锁未被毒化").len()
+}
+
+/// 起一个只监听 127.0.0.1 的 RPC 桥（local / 同宿主执行面）。`surface` 是本次运行
+/// 允许被调用的工具集合。
 pub async fn start_rpc_bridge(
     surface: ToolSurface,
     ctx: ToolCtx,
     result_dir: Option<PathBuf>,
 ) -> std::io::Result<RpcBridge> {
+    // 先 bind 再注册会话：bind 失败就不留下没人收口的 token。
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::now_v7().simple(),
-        uuid::Uuid::now_v7().simple()
-    );
-    let task_token = token.clone();
-    let calls = Arc::new(AtomicUsize::new(0));
+    let session = register_rpc_session(surface, ctx, result_dir);
+    let token = session.token().to_owned();
+    let listener_session = Arc::clone(&session);
     let task = tokio::spawn(async move {
         loop {
             let Ok((stream, _peer)) = listener.accept().await else {
                 break;
             };
-            let surface = surface.clone();
-            let ctx = ctx.clone();
-            let token = task_token.clone();
-            let calls = Arc::clone(&calls);
-            let result_dir = result_dir.clone();
+            let session = Arc::clone(&listener_session);
             tokio::spawn(async move {
-                if let Err(err) = serve_rpc(
-                    stream,
-                    &surface,
-                    &ctx,
-                    &token,
-                    &calls,
-                    result_dir.as_deref(),
-                )
-                .await
-                {
+                if let Err(err) = serve_rpc(stream, session).await {
                     tracing::debug!(error = %err, "PTC 控制面 RPC 连接结束");
                 }
             });
@@ -970,19 +1202,41 @@ pub async fn start_rpc_bridge(
     Ok(RpcBridge {
         url: format!("http://{addr}/call"),
         token,
-        addr,
-        task,
+        session,
+        loopback: Some(LoopbackBridge { addr, task }),
     })
 }
 
-async fn serve_rpc(
-    stream: tokio::net::TcpStream,
-    surface: &ToolSurface,
-    ctx: &ToolCtx,
-    token: &str,
-    calls: &AtomicUsize,
-    result_dir: Option<&Path>,
-) -> std::io::Result<()> {
+/// 起远端回连通道：脚本直接打主 HTTP 服务的 [`RPC_PATH`]。
+///
+/// 不监听任何端口——回连入口就是控制面自己的 HTTP 服务（路由见
+/// `roostbot-api` 的 `routes::ptc`），所以这里没有可失败的点。
+pub fn start_remote_bridge(
+    base_url: &str,
+    surface: ToolSurface,
+    ctx: ToolCtx,
+    result_dir: Option<PathBuf>,
+) -> RpcBridge {
+    let session = register_rpc_session(surface, ctx, result_dir);
+    RpcBridge {
+        url: join_public_url(base_url, RPC_PATH),
+        token: session.token().to_owned(),
+        session,
+        loopback: None,
+    }
+}
+
+/// 把部署基址与路由路径拼成绝对地址（容忍基址带尾斜杠与路径前缀）。
+#[must_use]
+pub fn join_public_url(base_url: &str, path: &str) -> String {
+    format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+async fn serve_rpc(stream: tokio::net::TcpStream, session: Arc<RpcSession>) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half.take(RPC_BODY_LIMIT as u64));
     let mut line = String::new();
@@ -991,7 +1245,7 @@ async fn serve_rpc(
         rpc_error("bad_request", "空请求")
     } else {
         match serde_json::from_str::<RpcRequest>(&line) {
-            Ok(request) => dispatch_rpc(request, surface, ctx, token, calls, result_dir).await,
+            Ok(request) => session.dispatch(request).await.body,
             Err(err) => rpc_error("bad_request", &format!("请求不是合法 JSON: {err}")),
         }
     };
@@ -1009,32 +1263,44 @@ async fn dispatch_rpc(
     token: &str,
     calls: &AtomicUsize,
     result_dir: Option<&Path>,
-) -> Value {
+) -> RpcDispatch {
     if request.token != token {
-        return rpc_error("unauthorized", "token 不匹配");
+        return rejected(
+            RpcRejection::Unauthorized,
+            rpc_error("unauthorized", "token 不匹配"),
+        );
     }
     if request.tool == TOOL_NAME {
-        return rpc_error(
-            "recursive_execute_code",
-            "execute_code 不能从脚本里再调自己（每次运行都是新进程）",
+        return rejected(
+            RpcRejection::NotAuthorized,
+            rpc_error(
+                "recursive_execute_code",
+                "execute_code 不能从脚本里再调自己（每次运行都是新进程）",
+            ),
         );
     }
     if calls.fetch_add(1, Ordering::SeqCst) >= MAX_RPC_CALLS {
-        return rpc_error(
-            "rpc_call_limit",
-            &format!("本次运行的控制面调用超过 {MAX_RPC_CALLS} 次"),
+        return rejected(
+            RpcRejection::CallLimit,
+            rpc_error(
+                "rpc_call_limit",
+                &format!("本次运行的控制面调用超过 {MAX_RPC_CALLS} 次"),
+            ),
         );
     }
     let Some(tool) = surface.get(&request.tool) else {
-        return rpc_error(
-            "tool_not_in_surface",
-            &format!(
-                "{} 不在本回合工具面里（被 tools_deny 过滤或未注册）",
-                request.tool
+        return rejected(
+            RpcRejection::NotAuthorized,
+            rpc_error(
+                "tool_not_in_surface",
+                &format!(
+                    "{} 不在本回合工具面里（被 tools_deny 过滤或未注册）",
+                    request.tool
+                ),
             ),
         );
     };
-    match tool.call(ctx, request.args).await {
+    let body = match tool.call(ctx, request.args).await {
         Ok(output) => {
             let result = serde_json::from_str::<Value>(&output.content)
                 .unwrap_or(Value::String(output.content));
@@ -1042,6 +1308,17 @@ async fn dispatch_rpc(
             json!({ "ok": true, "result": result })
         }
         Err(err) => rpc_error(tool_error_code(&err), &err.to_string()),
+    };
+    RpcDispatch {
+        body,
+        rejection: None,
+    }
+}
+
+fn rejected(reason: RpcRejection, body: Value) -> RpcDispatch {
+    RpcDispatch {
+        body,
+        rejection: Some(reason),
     }
 }
 
@@ -1103,7 +1380,9 @@ fn tool_error_code(err: &ToolError) -> &str {
     }
 }
 
-fn rpc_error(code: &str, message: &str) -> Value {
+/// 回给脚本的错误体。主 HTTP 路由也用同一形（`roostbot-api::routes::ptc`）。
+#[must_use]
+pub fn rpc_error(code: &str, message: &str) -> Value {
     json!({
         "ok": false,
         "error": { "code": code, "message": message },
@@ -1186,27 +1465,8 @@ impl ExecuteCode {
             }
         }
 
-        // 5. 控制面 RPC 桥（脚本里调 surface 工具的唯一通道）。
-        let bridge = if self.rpc {
-            match &self.surface {
-                Some(surface) => match start_rpc_bridge(
-                    surface.clone(),
-                    ctx.clone(),
-                    Some(self.workspace_root.clone()),
-                )
-                .await
-                {
-                    Ok(bridge) => Some(bridge),
-                    Err(err) => {
-                        tracing::warn!(run = %run_id, error = %err, "PTC 控制面 RPC 桥启动失败");
-                        None
-                    }
-                },
-                None => None,
-            }
-        } else {
-            None
-        };
+        // 5. 控制面 RPC 通道（脚本里调 surface 工具的唯一通路）。
+        let bridge = self.start_rpc_channel(ctx).await;
         let rpc = bridge.as_ref().map(|bridge| (bridge.url(), bridge.token()));
 
         // 6. 执行。
@@ -1495,19 +1755,42 @@ def _workspace_path(path):
     return target
 
 
+def _rpc_error_payload(response):
+    try:
+        raw = response.read().decode("utf-8", "replace")
+        payload = json.loads(raw)
+    except Exception:  # 非 JSON 的拒绝体只保留状态码
+        payload = None
+    if not isinstance(payload, dict) or "ok" not in payload:
+        reason = getattr(response, "reason", "") or ""
+        status = getattr(response, "code", 0) or 0
+        payload = {
+            "ok": False,
+            "error": {"code": "rpc_http_error", "message": "HTTP " + str(status) + " " + str(reason)},
+        }
+    return payload
+
+
 def _call_control_plane(tool, args):
     url = os.environ.get("ROOSTBOT_RPC_URL")
     token = os.environ.get("ROOSTBOT_RPC_TOKEN")
-    if not url or not token:
+    if os.environ.get("ROOSTBOT_RPC_REACHABLE") == "0" or not url or not token:
         raise RuntimeError(
             "控制面 RPC 不可用：本次运行没有回连通道"
-            "（远端沙箱 v1 还没有，见 docs/contracts/ptc.md §7）"
+            "（远端沙箱需要部署配置 ROOSTBOT_PUBLIC_BASE_URL，见 docs/contracts/ptc.md §7）"
         )
     body = json.dumps({"token": token, "tool": tool, "args": args or {}}).encode("utf-8")
-    request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
+    )
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
             payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        # 主 HTTP 路由用状态码表达"通道层拒绝"（401/403/429），体与回环桥同形。
+        payload = _rpc_error_payload(error)
     except urllib.error.URLError as error:
         raise RuntimeError("控制面 RPC 失败: " + str(error)) from error
     if not payload.get("ok"):
@@ -2681,7 +2964,7 @@ write_file("out.txt", "x")
             .await
             .unwrap();
         let response = rpc_roundtrip(
-            bridge.addr(),
+            bridge.addr().expect("回环桥有地址"),
             &json!({
                 "token": bridge.token(),
                 "tool": "search_filings",
@@ -2702,7 +2985,7 @@ write_file("out.txt", "x")
             .unwrap();
 
         let bad = rpc_roundtrip(
-            bridge.addr(),
+            bridge.addr().expect("回环桥有地址"),
             &json!({ "token": "nope", "tool": "read_file", "args": {} }),
         )
         .await;
@@ -2710,7 +2993,7 @@ write_file("out.txt", "x")
         assert_eq!(bad["error"]["code"], "unauthorized");
 
         let recursive = rpc_roundtrip(
-            bridge.addr(),
+            bridge.addr().expect("回环桥有地址"),
             &json!({ "token": bridge.token(), "tool": TOOL_NAME, "args": {} }),
         )
         .await;
@@ -2747,7 +3030,7 @@ write_file("out.txt", "x")
             .await
             .unwrap();
         let response = rpc_roundtrip(
-            bridge.addr(),
+            bridge.addr().expect("回环桥有地址"),
             &json!({ "token": bridge.token(), "tool": "big_result", "args": {} }),
         )
         .await;

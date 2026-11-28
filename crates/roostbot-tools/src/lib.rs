@@ -42,10 +42,13 @@ pub use chart::{
 };
 pub use code_exec::{
     Artifact, ArtifactChange, Capability, CapabilitySet, CodeExecError, DEFAULT_TIMEOUT_S,
-    ExecuteCode, ExecuteCodeArgs, LOCAL_FILE_TOOLS, MAX_CODE_BYTES, MAX_TIMEOUT_S,
-    MemoryPtcRunStore, NewPtcRun, OUTPUT_LIMIT as CODE_OUTPUT_LIMIT, PtcRunOutcome, PtcRunStore,
-    PtcStatus, RpcBridge, StoredPtcRun, TOOL_NAME as EXECUTE_CODE_TOOL, build_env, code_argv,
-    render_sdk, sitecustomize_source, start_rpc_bridge, surface_has_execute_code,
+    ExecuteCode, ExecuteCodeArgs, LOCAL_FILE_TOOLS, MAX_CODE_BYTES, MAX_RPC_CALLS, MAX_TIMEOUT_S,
+    MemoryPtcRunStore, NewPtcRun, OUTPUT_LIMIT as CODE_OUTPUT_LIMIT, PUBLIC_BASE_URL_ENV,
+    PtcRunOutcome, PtcRunStore, PtcStatus, RPC_BODY_LIMIT, RPC_PATH, RpcBridge, RpcDispatch,
+    RpcRejection, RpcRequest, RpcSession, RpcTransport, StoredPtcRun,
+    TOOL_NAME as EXECUTE_CODE_TOOL, build_env, code_argv, join_public_url, register_rpc_session,
+    render_sdk, rpc_error, rpc_session, rpc_session_count, sitecustomize_source,
+    start_remote_bridge, start_rpc_bridge, surface_has_execute_code, unregister_rpc_session,
     with_execute_code,
 };
 pub use exec::{

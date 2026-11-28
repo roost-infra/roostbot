@@ -711,7 +711,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
 
             // PTC（批次 13）：先注册"还没接工具面"的实例，等 `narrow_tools` 之后再
             // 用它自己的快照重装配——SDK 只导出**本回合真正允许**的工具。
-            let mut code = ExecuteCode::new(code_server, code_root, code_cwd);
+            let mut code = ExecuteCode::new(code_server, code_root, code_cwd)
+                .with_rpc_transport(crate::sandbox::ptc_rpc_transport(&state));
             if let Some(runs) = state.ptc_runs.clone() {
                 code = code.with_runs(runs);
             }
@@ -774,7 +775,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             && let Some((server, root, cwd)) = ptc_exec
         {
             let surface = toolset.surface();
-            let mut code = ExecuteCode::new(server, root, cwd).with_surface(surface);
+            let mut code = ExecuteCode::new(server, root, cwd)
+                .with_surface(surface)
+                .with_rpc_transport(crate::sandbox::ptc_rpc_transport(&state));
             if let Some(runs) = state.ptc_runs.clone() {
                 code = code.with_runs(runs);
             }
