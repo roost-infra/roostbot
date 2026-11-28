@@ -35,6 +35,7 @@ pub mod market_tools;
 pub mod mcp_direct;
 pub mod mcp_oauth;
 pub mod mcp_overlay;
+pub mod mcp_presets;
 pub mod mcp_surface;
 pub mod plugin_fanout;
 pub mod plugins_package;

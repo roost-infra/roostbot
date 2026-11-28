@@ -506,12 +506,17 @@ pub async fn direct_tools_for(
 /// 顺序（与任务书一致）：基础工具 → 身份窄化 → **direct** → PTC 二次装配。
 /// 已经占用这个名字的工具（内置工具/插件工具）不覆盖：`ToolRegistry::register`
 /// 是同名覆盖语义，而"后者静默覆盖前者"正是工具面最不该发生的事。
+///
+/// **预设 MCP**（`assets/mcp/*.json`，如 astock-data）接在最后：它们的地址来自
+/// 部署环境变量而不是工作区里的一行，所以不走快照/绑定这条路。未配置地址的预设
+/// 零网络、零工具（见 [`crate::mcp_presets`]）。
 pub async fn attach_direct_tools(
     state: &AppState,
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
     registry: ToolRegistry,
 ) -> ToolRegistry {
+    let approval = requires_approval_for_direct(bot);
     let surface = resolve_direct_tools(state, workspace_id, bot).await;
     for tool in surface.tools {
         let name = tool.spec().name;
@@ -524,7 +529,7 @@ pub async fn attach_direct_tools(
         }
         registry.register(tool);
     }
-    registry
+    crate::mcp_presets::attach_configured(registry, approval).await
 }
 
 /// 快照里绑定进 direct 面的工具（`direct` + `both`），保持快照顺序。
@@ -654,7 +659,7 @@ fn description_of(tool: &SnapshotTool) -> String {
 
 /// 参数 schema：只接受 JSON 对象；其它形状（null/字符串）包成空对象 schema，
 /// 避免把一个非法的 `parameters` 原样塞进 provider 请求。
-fn parameters_of(schema: &Value) -> Value {
+pub(crate) fn parameters_of(schema: &Value) -> Value {
     match schema {
         Value::Object(_) => schema.clone(),
         _ => json!({"type": "object", "properties": {}}),
@@ -962,6 +967,37 @@ async fn post_jsonrpc(
     }
     let body = read_capped(response).await?;
     Ok((headers, body))
+}
+
+/// 一次不带凭据的 `initialize` → `tools/call` 往返（预设 MCP 用）。
+///
+/// 与 [`McpDirectTool::call_remote`] 走**同一条** HTTP 出口（[`post_jsonrpc`]）与同
+/// 一套解包（[`result_of`] / [`unwrap_content`] / [`render`]）——预设是"没有入库
+/// 快照"的 MCP server，不是第二种 MCP 客户端。区别只有两处：地址来自预设文件而
+/// 不是工作区里的一行；没有 vault header（预设是公开/内网数据源）。
+///
+/// 大结果**不落盘**（没有工作区上下文）；调用方自己按 [`RESULT_MAX_BYTES`] 截断。
+pub(crate) async fn remote_tool_call(
+    url: &str,
+    tool: &str,
+    args: Value,
+) -> Result<String, McpDirectError> {
+    let endpoint = RpcEndpoint {
+        url: url.to_owned(),
+        headers: Vec::new(),
+    };
+    let mut session = RpcSession::new(&endpoint);
+    session.initialize().await?;
+    let reply = session
+        .request(
+            "tools/call",
+            json!({"name": tool, "arguments": args}),
+            CALL_TIMEOUT,
+        )
+        .await?;
+    let envelope = result_of(&reply)?;
+    let value = unwrap_content(envelope);
+    Ok(render(&value))
 }
 
 /// 进程级 HTTP 客户端（连接池复用；`Streamable HTTP` 每次调用两次 POST）。
