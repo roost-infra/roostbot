@@ -202,13 +202,11 @@ async fn unconfigured_upstream_is_503_not_empty_data() {
         ),
         (Method::GET, "/api/v1/market-data/market-status", None),
         (Method::GET, "/api/v1/news", None),
-        (Method::GET, "/api/v1/market/bots", None),
         (
             Method::POST,
             "/api/v1/market-data/stocks/names",
             Some(json!({ "symbols": ["600519.SH"] })),
         ),
-        (Method::GET, "/api/v1/market/me/installs", None),
     ] {
         let (status, _, body) = json_body(call(&app, method.clone(), uri, body).await).await;
         assert_eq!(
@@ -221,6 +219,13 @@ async fn unconfigured_upstream_is_503_not_empty_data() {
             "{method} {uri}"
         );
         assert!(body.get("data").is_none(), "不能返回伪造数据: {uri}");
+    }
+
+    // Bot 市场是**内置目录**，不依赖行情上游：同样没有上游时必须是 200。
+    for uri in ["/api/v1/market/bots", "/api/v1/market/me/installs"] {
+        let (status, _, body) = json_body(call(&app, Method::GET, uri, None).await).await;
+        assert_eq!(status, StatusCode::OK, "{uri} 内置目录不应依赖上游");
+        assert!(body.get("detail").is_none(), "{uri}: {body}");
     }
 
     let (status, _, body) =
