@@ -44,6 +44,21 @@
 - `entries` 与 `notes` 两个键继续保持同值（既有兼容约定）。
 - 只在 `kind=file` 且扩展名 `.md` 上解析；目录不带 `frontmatter`。
 
+**解析器：手写子集，不引入 YAML 依赖。** Cargo.lock 里没有 `serde_yaml`/`serde_yml`，
+为了一个 frontmatter 加一个 YAML 引擎不值得。支持的语法就是 athena/本 issue 用到的那些：
+
+```yaml
+key: scalar            # 含中文、冒号在值里（取第一个 ": " 切分）
+key: [a, b, "c d"]     # 行内数组
+key:
+  - a                  # 块数组
+  - b
+```
+
+`---` 判定复用 `crates/roostbot-api/src/skills_sync.rs:329` 的既有口径（第一行必须是单独的
+`---`，整行 `---` 才算闭合），但**不复用那个函数**：它只返回 name/description 两个标量。
+新模块 `crates/roostbot-api/src/knowledge_frontmatter.rs`，纯函数 + 单测，不新增 crate。
+
 ### 2. `GET /api/v1/knowledge/related?symbol=600519.SH` 或 `?sector=白酒`
 
 `symbol` / `sector` 二选一，都给 → 400；都不给 → 400。
