@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::config::generate_workspace_config;
 use crate::layout::{
@@ -227,9 +226,12 @@ pub fn digest(workspace_id: &str, servers: &[McpServerSpec], excluded: &Excluded
 }
 
 /// `sha256` 的十六进制串。
+///
+/// sha2 0.11 起 `finalize()` 返回 hybrid-array 的 `Array`（不再实现 `LowerHex`），
+/// 统一走 `roostbot-core` 的十六进制实现，避免各 crate 各写一份。
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    roostbot_core::hash::sha256_hex(bytes)
 }
 
 #[cfg(test)]

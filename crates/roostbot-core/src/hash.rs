@@ -9,9 +9,17 @@ use sha2::{Digest, Sha256};
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+    to_hex(&hasher.finalize())
+}
+
+/// 摘要字节转小写十六进制。
+///
+/// sha2 0.11 起 `finalize()` 返回 hybrid-array 的 `Array`，不再实现 `LowerHex`，
+/// 所以十六进制要自己拼；放在这里，边读边喂（`Digest::update`）的调用方也复用它。
+#[must_use]
+pub fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }

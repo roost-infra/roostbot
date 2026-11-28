@@ -17,7 +17,7 @@
 
 use axum::http::Method;
 use chrono::{DateTime, Duration, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use roostbot_store::{IntegrationAccount, NewIntegrationAccount};
 use serde::Deserialize;
 use serde_json::{Value, json};
