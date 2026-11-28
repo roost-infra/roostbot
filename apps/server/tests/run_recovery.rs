@@ -168,7 +168,8 @@ async fn reaped_thread_accepts_a_real_new_turn_and_explains_the_gap() {
     assert!(body.get("inbox_id").is_none(), "不是进收件箱：{body}");
 
     // 新回合会真的跑完（echo 模型），线程重新空闲。
-    for _ in 0..200 {
+    // 5 秒上限：CI 上引擎装配（工作区 / 技能物化）比本机慢，别让断言跑在装配前面。
+    for _ in 0..500 {
         if store
             .running_run(thread_id)
             .await
