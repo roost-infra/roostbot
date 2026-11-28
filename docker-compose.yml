@@ -18,11 +18,15 @@ services:
       timeout: 3s
       retries: 20
     ports:
-      - "127.0.0.1:5432:5432"
+      # 宿主端口可配：本机已有 brew Postgres 时用 POSTGRES_HOST_PORT=15432。
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
 
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      # 默认 16379（不占宿主 6379）：让宿主原生 server/worker 也能连 compose 的 Redis。
+      - "127.0.0.1:${REDIS_HOST_PORT:-16379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -33,6 +37,10 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile.server
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+        CARGO_PROFILE_RELEASE_LTO: ${CARGO_PROFILE_RELEASE_LTO:-thin}
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
     environment:
       ROOSTBOT_ENV: dev
       ROOSTBOT_ADDR: 0.0.0.0:8000
@@ -67,6 +75,10 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile.server
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+        CARGO_PROFILE_RELEASE_LTO: ${CARGO_PROFILE_RELEASE_LTO:-thin}
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
     entrypoint: ["roostbot-worker"]
     environment:
       ROOSTBOT_ENV: dev
@@ -93,7 +105,8 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.web
     ports:
-      - "127.0.0.1:8080:80"
+      # 宿主 8080 被别的 demo 占用时用 WEB_HOST_PORT=18080。
+      - "127.0.0.1:${WEB_HOST_PORT:-8080}:80"
     depends_on:
       server:
         condition: service_healthy

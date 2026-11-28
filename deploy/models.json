@@ -2,6 +2,16 @@
   "default": "deepseek-chat",
   "models": [
     {
+      "key": "echo",
+      "display_name": "Echo (dev)",
+      "provider": "local",
+      "model_id": "echo",
+      "tier": 0,
+      "visible": true,
+      "context_window": 128000,
+      "reasoning_efforts": []
+    },
+    {
       "key": "deepseek-chat",
       "display_name": "DeepSeek Chat",
       "provider": "deepseek",
@@ -23,6 +33,10 @@
     }
   ],
   "providers": {
+    "local": {
+      "base_url": "http://localhost:0",
+      "api_key_env": "ROOSTBOT_LOCAL_API_KEY"
+    },
     "deepseek": {
       "base_url": "https://api.deepseek.com/v1",
       "api_key_env": "ROOSTBOT_DEEPSEEK_API_KEY"
