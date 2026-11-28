@@ -1,0 +1,22 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/memory.ts 的 MemoryListResponse / MemoryEntry，不是从后端生成）。形状对齐批次：`GET /api/v1/memory/user` 补 `tier`，条目补 `key`/`created_at`/`modified_at`（与 `path` 同值 / 无 mtime 来源给 null）。",
+  "endpoint": "GET /api/v1/memory/user",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/memory.ts::MemoryListResponse, MemoryEntry；消费方 apps/web/src/pages/ChatAgent/components/MemoryPanel.tsx、hooks/useMemory.ts",
+  "required": {
+    "tier": "user",
+    "entries": [
+      {
+        "key": "prefs.md",
+        "size": 6,
+        "created_at": null,
+        "modified_at": null
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "后端仍多给 scope/path/truncated/used_bytes/limits，以及条目的 path/kind；前端不读它们。工作区层同形状，tier 为 \"workspace\"。",
+    "known_gaps": {
+      "backend_only": ["scope", "path", "kind", "truncated", "used_bytes", "limits"]
+    }
+  }
+}

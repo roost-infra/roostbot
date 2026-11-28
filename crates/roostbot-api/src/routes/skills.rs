@@ -205,6 +205,7 @@ fn agent_json(meta: &AgentSkillMeta) -> Value {
         "enabled": true,
         // agent 自装的目录不归 API 管：能列、能读，不能改 / 删。
         "editable": false,
+        "deletable": false,
     })
 }
 
@@ -221,6 +222,10 @@ fn skill_json(record: &SkillRecord, scope: &str) -> Value {
         "allowed_tools": record.allowed_tools,
         "confirmed": record.confirmed,
         "enabled": record.enabled,
+        // 数据库里的行都归 API 管：前端 SkillInfo 读这两个开关来画
+        // 编辑 / 删除按钮（agent 自装行在上面单独给 false）。
+        "editable": true,
+        "deletable": true,
         "created_at": record.created_at,
         "updated_at": record.updated_at,
     })
@@ -792,7 +797,12 @@ pub async fn list(
         .iter()
         .map(|record| skill_json(record, "user"))
         .collect();
-    Ok(Json(json!({ "scope": "user", "items": items })))
+    // 前端（`ChatAgent/utils/api/skills.ts::getSkills`）读 `data.skills`；
+    // `items` 是既有键，保留给旧客户端。两个键同值。
+    let skills = items.clone();
+    Ok(Json(
+        json!({ "scope": "user", "items": items, "skills": skills }),
+    ))
 }
 
 /// `GET /api/v1/workspaces/{workspace_id}/skills`：该工作区的合并视图。
@@ -844,10 +854,13 @@ async fn list_for_workspace(
             .to_lowercase()
             .cmp(&right["name"].as_str().unwrap_or_default().to_lowercase())
     });
+    // 工作区视图与用户视图同一个前端读法：`data.skills`（`items` 保留兼容）。
+    let skills = items.clone();
     Ok(Json(json!({
         "scope": "workspace",
         "workspace_id": workspace.id.to_string(),
         "items": items,
+        "skills": skills,
     })))
 }
 

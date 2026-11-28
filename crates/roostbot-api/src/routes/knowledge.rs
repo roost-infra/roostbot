@@ -137,10 +137,14 @@ pub async fn list_notes(
             json
         })
         .collect();
+    let notes = entries.clone();
     Ok(Json(json!({
         "root": KNOWLEDGE_DIR,
         "path": rel,
         "entries": entries,
+        // 前端（`Dashboard/widgets/definitions/KnowledgeWidget.tsx`）读 `data.notes`；
+        // `entries` 是既有键，保留给旧客户端。两个键同值。
+        "notes": notes,
         "truncated": listing.truncated,
     })))
 }

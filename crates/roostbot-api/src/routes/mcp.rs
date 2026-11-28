@@ -24,12 +24,12 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_store::{
-    BindingSettings, BindingSource, McpServer, McpServerDraft, McpServerKey, McpTransport,
-    ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft, classify_tool,
-    resolve_tool, revokes_approval_rules,
+    BindingSettings, BindingSource, MAX_USER_SERVERS, McpServer, McpServerDraft, McpServerKey,
+    McpTransport, ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
+    classify_tool, resolve_tool, revokes_approval_rules,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::Principal;
@@ -766,16 +766,28 @@ pub async fn server_tools(
 }
 
 /// `GET /api/v1/mcp/servers`：当前用户全部工作区的汇总。
+///
+/// 响应形状是 `{servers, max_servers}`（`ChatAgent/utils/api/mcp.ts` 的
+/// `CatalogServerList`），不是裸数组：前端 `getMcpCatalog` 读 `data.servers`
+/// 与 `data.max_servers`（加号按钮的上限提示）。`max_servers` 取用户级
+/// server 上限 [`MAX_USER_SERVERS`]——这个列表上的"新增"走
+/// `POST /api/v1/mcp/servers`（用户级，`scope='user'`），工作区级行的
+/// 上限另由 `MAX_SERVERS_PER_WORKSPACE` 管。本端点没有其它调用方
+/// （2026-11 审计：只有前端与两条契约测试），所以不保留裸数组兼容。
 pub async fn list_all_servers(
     State(state): State<AppState>,
     principal: Principal,
-) -> Result<Json<Vec<ServerSummaryView>>, McpError> {
+) -> Result<Json<Value>, McpError> {
     let servers = state
         .stores
         .mcp
         .list_servers_for_user(&principal.user_id)
         .await?;
-    Ok(Json(servers.iter().map(ServerSummaryView::of).collect()))
+    let rows: Vec<ServerSummaryView> = servers.iter().map(ServerSummaryView::of).collect();
+    Ok(Json(json!({
+        "servers": rows,
+        "max_servers": MAX_USER_SERVERS,
+    })))
 }
 
 /// `POST /api/v1/mcp/servers/probe`

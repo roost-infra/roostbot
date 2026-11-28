@@ -1,0 +1,13 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/commands.ts 的 CommandsResponse，不是从后端生成）。审计未发现差：`GET /threads/{id}/commands` 回 `{thread_id, commands}`，行 CommandRun 的字段后端也逐个对齐（见 thread_lifecycle.rs 的字段对照表）。",
+  "endpoint": "GET /api/v1/threads/{thread_id}/commands",
+  "source": "apps/web/src/types/commands.ts::CommandsResponse, CommandRun；调用点 apps/web/src/pages/ChatAgent/utils/api/threads.ts::fetchCommands",
+  "required": {
+    "thread_id": "018f0000-0000-7000-8000-000000000001",
+    "commands": []
+  },
+  "optional": {
+    "$comment": "后台命令行只在 Bash/ExecuteCode 交棒后出现；空列表是合法状态。",
+    "known_gaps": {}
+  }
+}

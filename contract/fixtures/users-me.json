@@ -1,0 +1,30 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 User，不是从后端生成）。**未修的重大不一致**：前端 User 必填 user_id/email，后端给 id/display_name，且没有 email；useSetupGate 还要 has_api_key/has_oauth_token、useLocaleChoice 要 locale、OnboardingProvider 要 onboarding_completed，后端都没给。required 只锁当前能保证的字段。",
+  "endpoint": "GET /api/v1/users/me",
+  "source": "apps/web/src/types/api.ts::User；消费方 apps/web/src/hooks/useUser.ts、useSetupGate.ts、useLocaleChoice.ts、OnboardingProvider.tsx",
+  "required": {
+    "access_tier": 0,
+    "deployment_serves": false,
+    "avatar_url": null,
+    "created_at": "2026-01-01T00:00:00.000Z",
+    "updated_at": "2026-01-01T00:00:00.000Z"
+  },
+  "optional": {
+    "$comment": "后端多给 id/display_name/plan_tier。前端 User 的 `[key:string]: unknown` 让这些缺字段不在类型层报错，但运行时会读到 undefined。",
+    "known_gaps": {
+      "missing": [
+        "user_id",
+        "email",
+        "name",
+        "timezone",
+        "locale",
+        "has_api_key",
+        "has_oauth_token",
+        "plan_display_name",
+        "personalization_completed",
+        "onboarding_completed"
+      ],
+      "backend_only": ["id", "display_name", "plan_tier"]
+    }
+  }
+}

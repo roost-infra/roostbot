@@ -21,7 +21,7 @@ use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::{AppState, ModelCatalog, router};
 use roostbot_core::{ComputerId, Env, Settings};
-use roostbot_store::{ComputerKind, NewComputer, ResourceTier};
+use roostbot_store::{ComputerKind, NewComputer, NewPlugin, PluginManifest, ResourceTier};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -181,6 +181,33 @@ impl Harness {
         assert_eq!(status, StatusCode::CREATED, "建线程失败: {body}");
         body
     }
+
+    /// 建（或取）Home 工作区，返回 id：技能 / MCP / bot / automation 都要归属。
+    async fn home_workspace(&self) -> String {
+        let home = self.home().await;
+        home["workspace_id"]
+            .as_str()
+            .or_else(|| home["id"].as_str())
+            .unwrap_or_else(|| panic!("Home 响应缺 workspace_id: {home}"))
+            .to_owned()
+    }
+
+    /// Home 工作区整行：要 `owner_id`（= 令牌派生的 user_id）时用它，
+    /// 避免在测试里手抄 `user-<token 前 12 字节>` 的派生规则。
+    async fn home(&self) -> Value {
+        let (status, home) = self.send("POST", "/api/v1/workspaces/home", None).await;
+        assert_eq!(status, StatusCode::OK, "建 Home 失败: {home}");
+        home
+    }
+
+    /// 当前令牌派生的 user_id（Home 的 owner）。
+    async fn user_id(&self) -> String {
+        let home = self.home().await;
+        home["owner_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("Home 响应缺 owner_id: {home}"))
+            .to_owned()
+    }
 }
 
 fn assert_fixture(name: &str, response: &Value) {
@@ -202,6 +229,17 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "computer-list",
         "room-list",
         "models",
+        "skills",
+        "knowledge-notes",
+        "mcp-servers",
+        "plugins",
+        "memory-user",
+        "memo-user",
+        "bots",
+        "automations",
+        "subagents",
+        "users-me",
+        "commands",
     ] {
         let document = load_fixture(name);
         assert!(document.is_object(), "{name}.json 的 required 必须是对象");
@@ -366,4 +404,269 @@ async fn models_response_matches_fixture() {
     let (status, body) = harness.send("GET", "/api/v1/models", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_fixture("models", &body);
+}
+
+// ---------------------------------------------------------------- 形状对齐批次
+
+/// `GET /skills`：前端读 `data.skills`，后端旧键 `items` 必须保留且同值。
+#[tokio::test]
+async fn skills_response_matches_fixture() {
+    let harness = Harness::new();
+    let (status, created) = harness
+        .send(
+            "POST",
+            "/api/v1/skills",
+            Some(json!({
+                "name": "review",
+                "description": "代码审查",
+                "content": "检查 diff：先看测试。\n",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建技能失败: {created}");
+
+    let (status, body) = harness.send("GET", "/api/v1/skills", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["skills"], body["items"],
+        "`skills` 必须与旧键 `items` 同值: {body}"
+    );
+    assert_eq!(body["skills"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("skills", &body);
+}
+
+/// `GET /knowledge/notes`：前端读 `data.notes`，后端旧键 `entries` 保留且同值。
+#[tokio::test]
+async fn knowledge_notes_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, written) = harness
+        .send(
+            "PUT",
+            &format!("/api/v1/workspaces/{workspace_id}/files/write"),
+            Some(json!({ "path": "knowledge/guide.md", "content": "# 指南\n\n正文\n" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "写 note 失败: {written}");
+
+    let (status, body) = harness.send("GET", "/api/v1/knowledge/notes", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["notes"], body["entries"],
+        "`notes` 必须与旧键 `entries` 同值: {body}"
+    );
+    assert_eq!(body["notes"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("knowledge-notes", &body);
+}
+
+/// `GET /mcp/servers`：从裸数组改成 `{servers, max_servers}`（前端 CatalogServerList）。
+#[tokio::test]
+async fn mcp_servers_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, created) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/workspaces/{workspace_id}/mcp/servers"),
+            Some(json!({ "name": "github", "transport": "stdio", "command": "npx" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建 MCP server 失败: {created}");
+
+    let (status, body) = harness.send("GET", "/api/v1/mcp/servers", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "汇总必须是对象，不再是裸数组: {body}");
+    assert_eq!(
+        body["servers"].as_array().map(Vec::len),
+        Some(1),
+        "必须列出刚建的 server: {body}"
+    );
+    assert_eq!(body["max_servers"], 20, "新增按钮的上限：{body}");
+    assert_fixture("mcp-servers", &body);
+}
+
+/// `GET /plugins`：补 `max_plugins` / `remaining_slots`，旧键 `next_cursor` 不删。
+#[tokio::test]
+async fn plugins_response_matches_fixture() {
+    let harness = Harness::new();
+    let manifest = PluginManifest::parse(&json!({
+        "name": "market-brief",
+        "version": "1.2.0",
+        "description": "每日行情简报",
+    }))
+    .expect("合法 plugin.json");
+    let user_id = harness.user_id().await;
+    harness
+        .state
+        .stores
+        .plugins
+        .create_plugin(NewPlugin {
+            user_id,
+            workspace_id: None,
+            manifest,
+            mcp_document: None,
+            readme: Some("# Market Brief".to_owned()),
+            components: Vec::new(),
+            source_ref: None,
+            enabled: true,
+        })
+        .await
+        .expect("种一个已安装插件");
+
+    let (status, body) = harness.send("GET", "/api/v1/plugins", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["max_plugins"], 64, "{body}");
+    assert_eq!(body["remaining_slots"], 63, "{body}");
+    assert!(
+        body.get("next_cursor").is_some(),
+        "旧键 next_cursor 不能删: {body}"
+    );
+    assert_eq!(body["plugins"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("plugins", &body);
+}
+
+/// `GET /memory/user`：补 `tier`，条目补 `key`/`created_at`/`modified_at`。
+#[tokio::test]
+async fn memory_user_response_matches_fixture() {
+    let harness = Harness::new();
+    let root = harness
+        .state
+        .stores
+        .memory
+        .user_root(&harness.user_id().await);
+    std::fs::create_dir_all(&root).expect("建用户记忆目录");
+    std::fs::write(root.join("prefs.md"), "hello\n").expect("写记忆条目");
+
+    let (status, body) = harness.send("GET", "/api/v1/memory/user", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tier"], "user", "前端 MemoryListResponse.tier: {body}");
+    assert_eq!(
+        body["entries"][0]["key"], "prefs.md",
+        "前端 MemoryEntry.key: {body}"
+    );
+    assert_fixture("memory-user", &body);
+}
+
+/// `GET /memo/user`：顶层 `entries` / `truncated` 对齐（条目语义差记录在 fixture）。
+#[tokio::test]
+async fn memo_user_response_matches_fixture() {
+    let harness = Harness::new();
+    let (status, written) = harness
+        .send(
+            "PUT",
+            "/api/v1/memo/user/write",
+            Some(json!({ "path": "research/report.md", "content": "资料" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "写 memo 失败: {written}");
+
+    let (status, body) = harness.send("GET", "/api/v1/memo/user", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entries"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["truncated"], false, "{body}");
+    assert_fixture("memo-user", &body);
+}
+
+/// `GET /bots`：`{bots, max_bots}` 与 BotInfo 行字段（本批审计未发现差）。
+#[tokio::test]
+async fn bots_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, created) = harness
+        .send(
+            "POST",
+            "/api/v1/bots",
+            Some(json!({ "workspace_id": workspace_id, "name": "分析师" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建 bot 失败: {created}");
+
+    let (status, body) = harness.send("GET", "/api/v1/bots", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bots"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["max_bots"], 20, "{body}");
+    assert_fixture("bots", &body);
+}
+
+/// `GET /automations`：`{automations, total}` 与 Automation 行字段。
+#[tokio::test]
+async fn automations_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, created) = harness
+        .send(
+            "POST",
+            "/api/v1/automations",
+            Some(json!({
+                "name": "每日复盘",
+                "description": "每天九点总结",
+                "trigger_type": "cron",
+                "cron_expression": "0 9 * * *",
+                "timezone": "UTC",
+                "instruction": "总结一下",
+                "workspace_id": workspace_id,
+                "thread_strategy": "new",
+                "max_failures": 3,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建 automation 失败: {created}");
+
+    let (status, body) = harness.send("GET", "/api/v1/automations", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["automations"].as_array().map(Vec::len),
+        Some(1),
+        "{body}"
+    );
+    assert_eq!(body["total"], 1, "{body}");
+    assert_fixture("automations", &body);
+}
+
+/// `GET /subagents`：**只锁能保证的顶层键**。前端要的 main/connectors/limits
+/// 等本批没实现，记录在 fixture 的 known_gaps（这是审计出的重大不一致）。
+#[tokio::test]
+async fn subagents_response_matches_fixture() {
+    let harness = Harness::new();
+    let (status, body) = harness.send("GET", "/api/v1/subagents", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["subagents"].as_array().map(Vec::len),
+        Some(0),
+        "新库里没有子代理: {body}"
+    );
+    assert_fixture("subagents", &body);
+}
+
+/// `GET /users/me`：只锁当前能保证的字段；前端 User 的 user_id/email 等
+/// 已知缺失记录在 fixture 的 known_gaps（本批未修）。
+#[tokio::test]
+async fn users_me_response_matches_fixture() {
+    let harness = Harness::new();
+    let (status, body) = harness.send("GET", "/api/v1/users/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["access_tier"].is_number(), "{body}");
+    assert!(body["deployment_serves"].is_boolean(), "{body}");
+    assert_fixture("users-me", &body);
+}
+
+/// `GET /threads/{id}/commands`：`{thread_id, commands}`（审计未发现差）。
+#[tokio::test]
+async fn commands_response_matches_fixture() {
+    let harness = Harness::new();
+    let created = harness.create_thread().await;
+    let thread_id = created["thread_id"]
+        .as_str()
+        .expect("201 响应必须带 thread_id");
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/threads/{thread_id}/commands"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["thread_id"], thread_id, "{body}");
+    assert_eq!(body["commands"].as_array().map(Vec::len), Some(0), "{body}");
+    assert_fixture("commands", &body);
 }

@@ -24,7 +24,7 @@ use axum::http::header;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use roostbot_store::{MAX_PACKAGE_BYTES, Plugin, is_valid_plugin_name};
+use roostbot_store::{MAX_PACKAGE_BYTES, MAX_PLUGINS_PER_USER, Plugin, is_valid_plugin_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -300,23 +300,33 @@ fn source_url_unsupported(route: &str) -> PluginError {
 // ---------------------------------------------------------------- 列表 / 查询
 
 /// `GET /api/v1/plugins`
+///
+/// 响应形状对准前端 `PluginListResponse`（`ChatAgent/utils/api/plugins.ts`）：
+/// 除 `plugins` 外还要 `max_plugins` 与 `remaining_slots`——插件页用它们判断
+/// "还能装几个"（cap 检测）。上限是存储层的 [`MAX_PLUGINS_PER_USER`]。
+/// `remaining_slots = max_plugins - 已安装数`。已安装数不能用本页条数算：
+/// `limit` 默认 50 < 上限 64，翻页时会把剩余槽位算多；这里按上限一次取全量
+/// （最多 64 行）再切出本页。
 pub async fn list_plugins(
     State(state): State<AppState>,
     principal: Principal,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, PluginError> {
-    let plugins = state
+    let installed = state
         .stores
         .plugins
-        .list_plugins(&principal.user_id, normalize_limit(query.limit))
+        .list_plugins(&principal.user_id, MAX_PLUGINS_PER_USER)
         .await?;
-    let mut views = Vec::with_capacity(plugins.len());
-    for plugin in &plugins {
+    let limit = normalize_limit(query.limit);
+    let mut views = Vec::with_capacity(installed.len().min(limit));
+    for plugin in installed.iter().take(limit) {
         views.push(view_of(&state, &principal, plugin).await?);
     }
     Ok(Json(json!({
         "plugins": views,
         "next_cursor": Value::Null,
+        "max_plugins": MAX_PLUGINS_PER_USER,
+        "remaining_slots": MAX_PLUGINS_PER_USER.saturating_sub(installed.len()),
     })))
 }
 
