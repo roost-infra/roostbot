@@ -1381,6 +1381,18 @@
         "empty": "还没有笔记。让 agent 写一篇。",
         "kindNote": "笔记",
         "kindStock": "标的"
+      },
+      "knowledgeRelatedStock": {
+        "title": "相关笔记",
+        "description": "与自选和持仓相关的知识库笔记。",
+        "all": "全部",
+        "loading": "正在读取相关笔记…",
+        "failed": "读取相关笔记失败",
+        "retry": "重试",
+        "empty": "还没有相关笔记",
+        "emptyHint": "提到你关注标的的笔记会出现在这里。",
+        "noSymbols": "先在自选或持仓中加入标的，就能看到相关笔记。",
+        "kindNote": "笔记"
       }
     },
     "brief": {
@@ -7001,6 +7013,10 @@
       "contentDesk": {
         "name": "内容工作台",
         "description": "灵感、初稿、排期、复盘和写作风格。"
+      },
+      "knowledgeVault": {
+        "name": "知识库",
+        "description": "agent 的笔记本：在仪表盘看最近和相关标的的笔记。"
       }
     },
     "hithink": {

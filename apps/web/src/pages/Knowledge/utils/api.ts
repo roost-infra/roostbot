@@ -99,6 +99,44 @@ export async function searchVault(q: string, limit = 30): Promise<VaultSearchRes
   return data;
 }
 
+/** One note in a `/knowledge/related` answer (ADR 0020 §2). */
+export interface VaultRelatedNote {
+  path: string;
+  title: string;
+  type?: string | null;
+  symbols?: string[];
+  sectors?: string[];
+  updated?: string | null;
+  /** `frontmatter` in P0; `body` is reserved for P1. */
+  reason?: string;
+}
+
+export interface VaultRelatedResult {
+  root: string;
+  query: { symbol?: string; sector?: string };
+  items: VaultRelatedNote[];
+  total?: number;
+  scanned?: number;
+  truncated?: boolean;
+}
+
+/**
+ * `GET /knowledge/related` — notes whose frontmatter names this symbol/sector.
+ *
+ * P0 matches `frontmatter` only (the contract reserves `reason: body` for P1),
+ * and the server answers one selector at a time: the related-stock widget
+ * merges one answer per symbol it asks about.
+ */
+export async function relatedVaultNotes(
+  query: { symbol: string } | { sector: string },
+  limit = 20,
+): Promise<VaultRelatedResult> {
+  const { data } = await api.get<VaultRelatedResult>('/api/v1/knowledge/related', {
+    params: { ...query, limit },
+  });
+  return data;
+}
+
 /**
  * An attachment's bytes as a blob URL.
  *

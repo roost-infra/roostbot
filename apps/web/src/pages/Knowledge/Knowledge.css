@@ -409,6 +409,7 @@
   margin: 0.8em 0;
   border-radius: 8px;
   background-color: var(--color-border-muted);
+  /* motion-exempt: a loading placeholder's breathing period, not an entrance */
   animation: knowledge-pulse 1.6s ease-in-out infinite;
 }
 

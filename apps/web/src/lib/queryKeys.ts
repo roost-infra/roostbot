@@ -412,6 +412,8 @@ export const queryKeys = {
     /** One note's body. */
     note:   (path: string) => [...queryKeys.knowledge.all, 'note', path],
     search: (q: string) => [...queryKeys.knowledge.all, 'search', q],
+    /** Notes the vault relates to one symbol (the related-stock widget). */
+    related: (symbol: string) => [...queryKeys.knowledge.all, 'related', symbol],
   },
 
 };

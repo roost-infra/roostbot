@@ -1333,6 +1333,18 @@
         "empty": "No notes yet. Ask the agent to write one.",
         "kindNote": "note",
         "kindStock": "stock"
+      },
+      "knowledgeRelatedStock": {
+        "title": "Related notes",
+        "description": "Vault notes about your watchlist and holdings.",
+        "all": "All",
+        "loading": "Reading related notes…",
+        "failed": "Could not load related notes",
+        "retry": "Retry",
+        "empty": "No related notes yet",
+        "emptyHint": "Notes that name one of your symbols show up here.",
+        "noSymbols": "Add a symbol to your watchlist or holdings to see related notes.",
+        "kindNote": "note"
       }
     },
     "brief": {
@@ -7086,6 +7098,10 @@
       "contentDesk": {
         "name": "Content Desk",
         "description": "Ideas, drafts, schedule, review and voice."
+      },
+      "knowledgeVault": {
+        "name": "Knowledge Vault",
+        "description": "The agent's notebook: recent and symbol-related notes on the dashboard."
       }
     },
     "hithink": {
