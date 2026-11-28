@@ -238,7 +238,10 @@ fn unpack_zip(bytes: &[u8]) -> Result<PackageFiles, PackageError> {
         let Some(path) = entry.enclosed_name() else {
             return Err(PackageError::InvalidArchive(format!(
                 "zip 条目的路径逃出了包根: {}",
-                entry.name()
+                entry
+                    .name()
+                    .map(|name| name.into_owned())
+                    .unwrap_or_default()
             )));
         };
         let Some(path) = safe_path(&path.to_string_lossy()) else {

@@ -601,7 +601,7 @@ fn draft_from_zip(
         let Some(path) = entry.enclosed_name() else {
             return Err(ApiError::bad_request_with(json!({
                 "code": "skill_file_invalid",
-                "path": entry.name(),
+                "path": entry.name().map(|name| name.into_owned()).unwrap_or_default(),
                 "reason": "zip 里有越界路径",
             })));
         };
