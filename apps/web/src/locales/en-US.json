@@ -2626,6 +2626,15 @@
       "orderHandedOff": "{{order}} left the broker's instruction list"
     },
     "missingWorkspaceOrThread": "Missing workspace or thread information",
+    "routeMissing": {
+      "title": "Chat or workspace not found",
+      "description": "This link may be out of date, or the chat was deleted.",
+      "threadDescription": "This chat may have been deleted, or the link may be wrong.",
+      "unavailable": "We couldn't check this link just now. Check your connection and try again.",
+      "checking": "Checking this link...",
+      "backToWorkspaces": "Back to workspaces",
+      "goHome": "Go to dashboard"
+    },
     "accessDeniedTitle": "You don't have access to this conversation",
     "accessDeniedDesc": "Ask the owner to share the conversation to view it.",
     "goToChats": "Go to Chats",

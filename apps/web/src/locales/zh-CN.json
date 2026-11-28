@@ -2661,6 +2661,15 @@
       "orderHandedOff": "{{order}} 已从券商指令列表移除"
     },
     "missingWorkspaceOrThread": "缺少工作区或对话信息",
+    "routeMissing": {
+      "title": "会话或工作区不存在",
+      "description": "这个链接可能已失效，或者会话已被删除。",
+      "threadDescription": "这个会话可能已被删除，或者链接有误。",
+      "unavailable": "暂时无法确认这个链接，请检查网络后重试。",
+      "checking": "正在确认这个链接...",
+      "backToWorkspaces": "返回工作区列表",
+      "goHome": "回首页"
+    },
     "accessDeniedTitle": "你没有权限查看此对话",
     "accessDeniedDesc": "请联系对话所有者分享此对话。",
     "goToChats": "返回对话列表",

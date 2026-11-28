@@ -270,12 +270,15 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
   const navigate = useNavigate();
   const { threadId: currentThreadId } = useParams();
 
-  // Redirect to workspace gallery when workspace is not found or access is denied
+  // Redirect to workspace gallery when access is denied. A missing workspace
+  // is answered one level up (ChatAgent probes whether the id is a thread and
+  // renders the missing-state page); replacing the entry here is what used to
+  // swallow the history the user arrived through.
   useEffect(() => {
-    if (wsNotFound || accessDenied) {
+    if (accessDenied) {
       navigate('/chat', { replace: true });
     }
-  }, [wsNotFound, accessDenied, navigate]);
+  }, [accessDenied, navigate]);
 
   // Sort helper for file list display
   const sortFiles = useCallback((fileList: string[]) => {
