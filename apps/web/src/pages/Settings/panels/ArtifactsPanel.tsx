@@ -35,7 +35,9 @@ export function ArtifactsPanel() {
         value={destination}
         onChange={(v) => {
           if (v === destination) return;
-          // The server reads the setting into each file's default destination.
+          // Stored only for now: `GET /artifacts/{id}/destinations` is still a
+          // stub, so the viewer's default comes from the server's answer, not
+          // this preference. The row's description says so.
           void write(commentDestinationPatch(v)).then(() =>
             queryClient.invalidateQueries({ queryKey: queryKeys.artifacts.allDestinations }));
         }}
