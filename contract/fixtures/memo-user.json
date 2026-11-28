@@ -1,0 +1,29 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/memos.ts 的 MemoListResponse，不是从后端生成）。列表顶层键已对齐；条目形状是**未修**的语义差：前端 MemoEntry 读 key/original_filename/mime_type/metadata_status/source_* 等，后端回的是文件树条目（path/kind/size）。",
+  "endpoint": "GET /api/v1/memo/user",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/memos.ts::MemoListResponse, MemoEntry",
+  "required": {
+    "entries": [{}],
+    "truncated": false
+  },
+  "optional": {
+    "$comment": "条目 required 只要求是对象，不冒充前端字段；完整的 MemoEntry 形状见 known_gaps。`scope`/`path` 是后端旧键。",
+    "known_gaps": {
+      "missing_on_rows": [
+        "key",
+        "original_filename",
+        "mime_type",
+        "size_bytes",
+        "description",
+        "metadata_status",
+        "created_at",
+        "modified_at",
+        "source_kind",
+        "source_workspace_id",
+        "source_path",
+        "sha256"
+      ],
+      "backend_only": ["path", "kind", "size", "scope"]
+    }
+  }
+}

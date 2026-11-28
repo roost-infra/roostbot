@@ -1,0 +1,37 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/api/bots.ts 的 BotListResponse / BotInfo，不是从后端生成）。这一条本批**只发现一处语义差**：BotInfo.workspace_id 前端是 string，后端是 Option（Home bot 仍有值，普通行不会 null）。",
+  "endpoint": "GET /api/v1/bots",
+  "source": "apps/web/src/api/bots.ts::BotListResponse, BotInfo",
+  "required": {
+    "bots": [
+      {
+        "bot_id": "01900000-0000-7000-8000-000000000001",
+        "user_id": "user-shape-contrac",
+        "workspace_id": "018f0000-0000-7000-8000-000000000002",
+        "name": "分析师",
+        "role": "analyst",
+        "persona": "",
+        "avatar": {},
+        "provider": null,
+        "model": null,
+        "skills": [],
+        "tools_allow": [],
+        "tools_deny": [],
+        "approval": "ask",
+        "memory_scopes": ["workspace"],
+        "status": "active",
+        "primary_thread_id": null,
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z"
+      }
+    ],
+    "max_bots": 20
+  },
+  "optional": {
+    "$comment": "后端多给 runtime / created_by；前端 BotInfo 的 connector_tools 可选、本部署没有。",
+    "known_gaps": {
+      "backend_only": ["runtime", "created_by"],
+      "optional_on_frontend": ["connector_tools"]
+    }
+  }
+}

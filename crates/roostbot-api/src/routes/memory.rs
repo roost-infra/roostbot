@@ -155,17 +155,25 @@ async fn list_tier(
         .iter()
         .map(|entry| {
             json!({
+                // 前端 `MemoryEntry` 读 `key`（`MemoryPanel` 用它做 key/选中项）；
+                // `path` 是既有键，两个键同值。`created_at`/`modified_at` 没有
+                // mtime 来源，诚实给 null（前端类型本来可空），不拿当前时间冒充。
+                "key": entry.path,
                 "path": entry.path,
                 "kind": match entry.kind {
                     roostbot_tools::EntryKind::File => "file",
                     roostbot_tools::EntryKind::Dir => "dir",
                 },
                 "size": entry.size,
+                "created_at": Value::Null,
+                "modified_at": Value::Null,
             })
         })
         .collect();
 
     Ok(Json(json!({
+        // `tier` 是前端 `MemoryListResponse` 的字段；`scope` 保留兼容。
+        "tier": scope,
         "scope": scope,
         "path": path,
         "entries": entries,
@@ -187,6 +195,8 @@ async fn read_tier(
         .await
         .map_err(map_file_error)?;
     Ok(Json(json!({
+        // 前端 `MemoryReadResponse.tier` 与列表同一个读法；`scope` 保留兼容。
+        "tier": scope,
         "scope": scope,
         "path": query.path,
         "content": result.content,

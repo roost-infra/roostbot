@@ -1,0 +1,22 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx 的 NoteRow 与 `api.get<{notes: NoteRow[]}>`，不是从后端生成）。形状对齐批次：`GET /api/v1/knowledge/notes` 现在同时返回 `entries`（旧键）与 `notes`（前端读的键）。",
+  "endpoint": "GET /api/v1/knowledge/notes",
+  "source": "apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx::NoteRow（{path,title,updated?}）",
+  "required": {
+    "notes": [
+      {
+        "path": "guide.md"
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "NoteRow.title 是前端必填，后端目录条目只有 path/kind/size，没有读文件标题、也没有 mtime；`updated` 前端可空。widget 的搜索读 `data.hits`、摘要读 `{configured,count,folders}`，后端仍回 `items`/`note_count`（本批未修）。folder/limit 参数后端也不认识（读 path/depth）。",
+    "known_gaps": {
+      "missing_on_rows": ["title", "updated"],
+      "endpoints": {
+        "GET /api/v1/knowledge/search": "前端读 hits，后端给 items",
+        "GET /api/v1/knowledge/summary": "前端读 configured/count/folders，后端给 root/note_count/markdown_count/total_bytes/truncated/generated_at"
+      }
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/subagents.ts 的 SubagentsResponse，不是从后端生成）。**这是本批发现的重大未修不一致**：前端要 main/connectors/skills/brokerages/limits + 子代理行的一大组字段，后端只有 {subagents,next_cursor}，行里也只有 name/thread_id/title/description/persona/model/version/updated_at。required 只锁住能保证的顶层键，其余进 known_gaps。",
+  "endpoint": "GET /api/v1/subagents",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/subagents.ts::SubagentsResponse, SubagentView",
+  "required": {
+    "subagents": []
+  },
+  "optional": {
+    "$comment": "空列表时只校验顶层；非空行的已知缺字段列在 missing_on_rows。",
+    "known_gaps": {
+      "missing_top_level": ["main", "connectors", "skills", "brokerages", "limits"],
+      "missing_on_rows": [
+        "kind",
+        "edited",
+        "user_fields",
+        "instructions",
+        "enabled",
+        "tools",
+        "search_provider",
+        "search_depth",
+        "connectors",
+        "brokerages",
+        "memory",
+        "preferred_connectors",
+        "preferred_skills",
+        "available_to",
+        "base",
+        "problems",
+        "updated_by",
+        "updated_thread_id",
+        "updated_thread_title",
+        "file"
+      ],
+      "backend_only": ["thread_id", "parent_thread_id", "title", "persona", "next_cursor"]
+    }
+  }
+}

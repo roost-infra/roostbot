@@ -655,13 +655,15 @@ async fn cross_workspace_summary() {
     let (status, _, body) =
         json_body(call(&app, Method::GET, "/api/v1/mcp/servers", None).await).await;
     assert_eq!(status, StatusCode::OK);
-    let rows = body.as_array().expect("汇总必须是数组");
+    // 形状是 `{servers, max_servers}`（前端 CatalogServerList），不是裸数组。
+    let rows = body["servers"].as_array().expect("servers 必须是数组");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["workspace_id"], WORKSPACE);
     assert_eq!(rows[0]["name"], "one");
     assert_eq!(rows[0]["transport"], "stdio");
     assert_eq!(rows[0]["enabled"], true);
     assert_eq!(rows[0]["tools_count"], 0);
+    assert_eq!(body["max_servers"], 20);
     // 汇总不携带 command/args/env_refs 等配置细节。
     assert!(rows[0].get("command").is_none());
     assert!(rows[0].get("env_refs").is_none());

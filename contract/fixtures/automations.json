@@ -1,0 +1,41 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/automation.ts 的 AutomationList / Automation，不是从后端生成）。自动化列表与执行列表本批审计未发现顶层键差；这里锁住 `automations`/`total` 与行字段。",
+  "endpoint": "GET /api/v1/automations",
+  "source": "apps/web/src/pages/Automations/utils/api.ts::AutomationList（{automations,total}）；apps/web/src/types/automation.ts::Automation",
+  "required": {
+    "automations": [
+      {
+        "automation_id": "01900000-0000-7000-8000-000000000003",
+        "user_id": "user-shape-contrac",
+        "name": "每日复盘",
+        "description": "每天九点总结",
+        "trigger_type": "cron",
+        "cron_expression": "0 9 * * *",
+        "timezone": "UTC",
+        "trigger_config": null,
+        "next_run_at": "2026-01-01T00:00:00.000Z",
+        "last_run_at": null,
+        "instruction": "总结一下",
+        "workspace_id": null,
+        "llm_model": null,
+        "thread_strategy": "new",
+        "conversation_thread_id": null,
+        "bot_id": null,
+        "status": "active",
+        "max_failures": 3,
+        "failure_count": 0,
+        "delivery_config": null,
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z",
+        "last_execution": null
+      }
+    ],
+    "total": 1
+  },
+  "optional": {
+    "$comment": "执行列表（GET /automations/{id}/executions 与 GET /automations/executions）是 {executions,has_more}，行形状 AutomationExecution 已对齐；本 fixture 不重复锁它。后端多给 price_monitor_ready。",
+    "known_gaps": {
+      "backend_only": ["price_monitor_ready"]
+    }
+  }
+}

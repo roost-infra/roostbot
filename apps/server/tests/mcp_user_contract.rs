@@ -976,9 +976,10 @@ async fn workspace_level_behavior_is_unchanged() {
     let (status, _, summary) =
         json_body(call(&app, Method::GET, "/api/v1/mcp/servers", None).await).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(summary.as_array().unwrap().len(), 1);
-    assert_eq!(summary[0]["workspace_id"], WORKSPACE);
-    assert_eq!(summary[0]["name"], "github");
+    let rows = summary["servers"].as_array().expect("servers 必须是数组");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["workspace_id"], WORKSPACE);
+    assert_eq!(rows[0]["name"], "github");
 
     // 第二个工作区：不同工作区的同名 server 依然各自独立。
     seed_workspace(&state, WORKSPACE_B).await;

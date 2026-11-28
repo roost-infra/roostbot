@@ -1,0 +1,28 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/plugins.ts 的 PluginListResponse / PluginInfo，不是从后端生成）。形状对齐批次：`GET /api/v1/plugins` 补 `max_plugins` 与 `remaining_slots`（上限/剩余槽位），保留旧键 `next_cursor`。",
+  "endpoint": "GET /api/v1/plugins",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/plugins.ts::PluginListResponse, PluginInfo",
+  "required": {
+    "plugins": [
+      {
+        "name": "market-brief",
+        "version": "1.2.0",
+        "description": "每日行情简报",
+        "author": null,
+        "enabled": true,
+        "installed_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z",
+        "components": []
+      }
+    ],
+    "max_plugins": 64,
+    "remaining_slots": 63
+  },
+  "optional": {
+    "$comment": "PluginInfo 必填但后端没给的：homepage / source_type / source_ref（后端只有 license/keywords/readme_excerpt）。`version` 前端可空、后端恒 string；`description` 前端 string、后端可空。",
+    "known_gaps": {
+      "missing": ["homepage", "source_type", "source_ref"],
+      "backend_only": ["license", "keywords", "readme_excerpt", "next_cursor"]
+    }
+  }
+}
