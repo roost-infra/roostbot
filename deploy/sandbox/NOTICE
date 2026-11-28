@@ -1,0 +1,17 @@
+roostbot-sandbox
+================
+
+本镜像的配方（Python/Node/Playwright/桌面栈的选型与 Chrome 策略思路）参考了
+LangAlpha 公开发布的沙箱镜像：
+
+  LangAlpha (dsalpha)
+  https://github.com/ginlix-ai/langalpha
+  Copyright (c) LangAlpha contributors
+  Licensed under the Apache License, Version 2.0
+  https://www.apache.org/licenses/LICENSE-2.0
+
+该上游镜像以 Apache-2.0 发布；本仓库不包含 LangAlpha 的源代码，Dockerfile 是
+按同等的公开能力清单独立编写的 recipe（并删除了本仓库不需要的 docker engine /
+libreoffice）。此处保留署名与许可证链接，以满足 Apache-2.0 的归属要求。
+
+roostbot 自身代码以本仓库根目录的 LICENSE 为准。

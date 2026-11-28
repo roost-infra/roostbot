@@ -1,0 +1,20 @@
+{
+  "URLBlocklist": [
+    "http://169.254.169.254/*",
+    "http://169.254.170.2/*",
+    "http://metadata.google.internal/*",
+    "http://metadata.goog/*",
+    "http://metadata.azure.com/*",
+    "http://127.0.0.1:9223/*",
+    "http://127.0.0.1:9224/*",
+    "http://127.0.0.1:9225/*",
+    "http://127.0.0.1:2280/*",
+    "http://127.0.0.1:22220/*",
+    "http://127.0.0.1:22222/*",
+    "http://127.0.0.1:49983/*",
+    "http://127.0.0.1:2375/*",
+    "http://127.0.0.1:2376/*"
+  ],
+  "WebRtcIPHandlingPolicy": "disable_non_proxied_udp",
+  "WebRtcUdpPortRange": "0-0"
+}

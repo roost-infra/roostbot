@@ -136,7 +136,7 @@ pub fn spec_for(
     SandboxSpec {
         mounts: vec![(
             root.to_string_lossy().into_owned(),
-            WORKSPACE_MOUNT.to_owned(),
+            roostbot_tools::exec::workspace_mount_from_env(),
         )],
         ..SandboxSpec::new(workspace_id.to_string())
     }
@@ -183,7 +183,7 @@ pub fn default_cwd(provider: SandboxProviderKind, host_root: &Path) -> String {
         ),
         // docker 的 bind mount 与（未实现的）e2b/ssh 都按远端语义用挂载点。
         SandboxProviderKind::Docker | SandboxProviderKind::E2b | SandboxProviderKind::Ssh => {
-            WORKSPACE_MOUNT.to_owned()
+            roostbot_tools::exec::workspace_mount_from_env()
         }
     }
 }
