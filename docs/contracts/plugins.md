@@ -146,17 +146,27 @@ MCP 消费者读 `mcp_servers`——**没有任何 `plugin__` 工具前缀**。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/v1/marketplace` | 读静态清单（`ROOSTBOT_MARKETPLACE_FILE`，默认 `marketplace.json`） |
+| `GET` | `/api/v1/marketplace` | 读**编进二进制**的插件目录（`assets/plugins/<pack>/plugin.json`，issue #34） |
 
 ```jsonc
-{"plugins": [ /* 文件里的条目，原样透传 */ ], "source": "static"}
+{
+  "configured": true,
+  "name": "dsalpha plugin packs",
+  "description": "…",
+  "url": "https://github.com/roost-infra/dsalpha",
+  "source": "bundled",
+  "vocabulary": {"assets": [], "regions": [], "data": []},
+  "entries": [ /* MarketplaceEntry，见 apps/web/src/pages/ChatAgent/utils/api/marketplace.ts */ ]
+}
 ```
 
-- **文件不存在 → 200 + 空列表**：这是"目录为空"，不是"未配置"
-  （与批次 12a 的 503 `integration_unconfigured` 语义不同）；
-- 文件坏了（非 JSON / 形状不对 / 条目不是对象）→ **500 `marketplace_invalid`**：
-  回空列表会把"运维贴错文件"伪装成"目录为空"；
-- 接受裸数组 `[…]` 或 `{"plugins": […]} ` 两种写法。
+- 条目来自 `crates/roostbot-api/src/plugin_catalog.rs` 用 `include_str!` 嵌入的
+  9 个 dsalpha 包；`plugin.json` 是唯一事实，分类 / `icon_url` / `source_url`
+  是展示层派生（详见 `assets/plugins/README.md`）；
+- 前端读 `entries`：旧的 `{"plugins": [], "source": "static"}` 形状**已废弃**；
+  `ROOSTBOT_MARKETPLACE_FILE` / `marketplace.json` 不再参与响应；
+- 目录坏了（资产不是合法 JSON / 含未知字段）→ **500 `marketplace_invalid`**：
+  回空列表会把构建期资产损坏伪装成"目录为空"。
 
 ---
 

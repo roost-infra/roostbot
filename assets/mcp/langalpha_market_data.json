@@ -1,0 +1,43 @@
+{
+  "name": "langalpha-market-data",
+  "description": "Prices, fundamentals, macro and options from dsalpha's data layer; four stdio servers that call data_client and FMP.",
+  "enabled": false,
+  "requires": ["uv", "Python 3.11+", "mcp", "pandas", "FMP_API_KEY", "GINLIX_DATA_URL"],
+  "reason": "Needs uv, Python and data_client's FMP/GINLIX credentials. This repo ships neither the dependencies nor the keys, so the preset stays disabled.",
+  "servers": {
+    "price_data": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/langalpha_market_data/price_data_mcp_server.py"],
+      "env": {
+        "FMP_API_KEY": "${FMP_API_KEY}",
+        "GINLIX_DATA_URL": "${GINLIX_DATA_URL}"
+      }
+    },
+    "fundamentals": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/langalpha_market_data/fundamentals_mcp_server.py"],
+      "env": {
+        "FMP_API_KEY": "${FMP_API_KEY}",
+        "GINLIX_DATA_URL": "${GINLIX_DATA_URL}"
+      }
+    },
+    "macro": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/langalpha_market_data/macro_mcp_server.py"],
+      "env": {
+        "FMP_API_KEY": "${FMP_API_KEY}"
+      }
+    },
+    "options": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/langalpha_market_data/options_mcp_server.py"],
+      "env": {
+        "GINLIX_DATA_URL": "${GINLIX_DATA_URL}"
+      }
+    }
+  }
+}

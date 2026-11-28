@@ -224,6 +224,23 @@ GET    /v1/mcp/builtin-servers/{name}/tools           工具清单
 所以**一律 503 `sandbox_not_ready`**，不返回空数组冒充"查过了"。未知名字 → 404
 `builtin_not_found`。
 
+### 3.3.1 预设目录（1 条，issue #34，已实现）
+
+```text
+GET    /v1/mcp/presets     磁盘预设（assets/mcp/*.json）+ 迁移包清单，带 enabled / requires / disabled_reason
+```
+
+`assets/mcp/<name>.json` 里**有顶层 `transport`** 的是单 server 预设，由控制面
+注册（只接受 http/sse，stdio 直接拒绝）。迁移自 dsalpha 的 5 个包清单
+（`assets/mcp/a-share.json` 等，一个文件挂多个 stdio server）**没有顶层
+`transport`**，由 `include_str!` 编进二进制：它们**不进工具面**，只在本接口里
+可见（见 `docs/design/mcp-connectors.md` §11）。
+
+- `enabled: false` 的预设（5 个迁移包全部如此）**不注册、不拨号**；
+  `disabled_reason` 必须写（缺失 → 解析错误 `DisabledWithoutReason`，不允许静默禁用）；
+- `requires` 是声明性清单（`uv` / `FMP_API_KEY` / `npx`…），服务端**不做自动求值**；
+- 响应里 `servers[].env_keys` **只回 key 名**，永不回 value（value 将来可能带 key）。
+
 ### 3.4 OAuth（契约 6 条，已全部实现）
 
 ```text
