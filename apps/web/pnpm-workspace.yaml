@@ -1,10 +1,15 @@
 overrides:
   minimatch: ^10.2.1
   dompurify: ^3.3.2
-  # rehype-katex 7.0.1 declares katex ^0.16, and 0.18 prefixes KaTeX's internal
-  # classes, so the renderer has to be the version the stylesheet was built for.
-  # Drop this once rehype-katex accepts ^0.18.
+  # Blocked upstream (#89): rehype-katex 7.0.1 (latest) depends on katex
+  # ^0.16.0, and no release accepts 0.19. 0.18 prefixes KaTeX's internal
+  # classes, so the renderer has to be the version the stylesheet was built
+  # for. Revisit when rehype-katex widens its range.
   katex: ^0.18.9
+  # One copy for every mdast reader (remark-parse / gfm / math / mdx):
+  # 2.1 changed its Handles / CompileContext types, and two copies fail tsc
+  # with incompatible duplicate types.
+  mdast-util-from-markdown: ^2.1.0
 
 patchedDependencies:
   exceljs@4.4.0: patches/exceljs@4.4.0.patch
