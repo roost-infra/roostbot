@@ -345,6 +345,21 @@ fn ms_to_seconds(ms: u64) -> f64 {
     ms as f64 / 1_000.0
 }
 
+/// 一回合最多几步模型循环（`ROOSTBOT_MAX_STEPS`，默认 50）。
+///
+/// 以前硬编码为 4：一次「建 5 个 Bot」的请求会在第 5 步直接以
+/// `step limit` 失败，前端只看到一句 "Failed to send message"。
+/// 上限存在的意义是防止模型无限循环，不是限制正常的多工具任务。
+fn max_steps() -> u32 {
+    std::env::var("ROOSTBOT_MAX_STEPS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .map_or(DEFAULT_MAX_STEPS, |steps| steps.clamp(1, 500))
+}
+
+/// 默认步数：足够一个多工具回合（建多个 Bot / 批量取数 / 反复校验）。
+const DEFAULT_MAX_STEPS: u32 = 50;
+
 /// `turn_status` 的指标 label（与协议里的 `snake_case` 一致）。
 fn turn_status_label(status: TurnStatus) -> &'static str {
     match status {
@@ -701,7 +716,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             TokenBudget::from_context_window(context_window),
             ModelCompactor::new(Arc::clone(&model)),
         );
-        let mut engine = Engine::new(model, Arc::new(toolset), middlewares, 4);
+        let mut engine = Engine::new(model, Arc::new(toolset), middlewares, max_steps());
         // 续跑：审批已结算的调用在模型循环**之前**补结果（否则模型看不到这次调用）。
         engine = engine.with_resume_calls(resume);
         engine = engine.with_compression(Arc::new(compaction));
@@ -817,7 +832,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         if let Some(usage) = &usage {
             log_turn_end(run_id, status, usage);
         } else {
-            tracing::warn!(%run_id, status = ?status, "回合失败");
+            let reason = result.as_ref().err().map(ToString::to_string);
+            tracing::warn!(
+                %run_id,
+                status = ?status,
+                error = reason.as_deref().unwrap_or("unknown"),
+                "回合失败"
+            );
         }
 
         // 回合已到终态：取消登记可以摘掉（interrupt 之后再来会查存储回 200 finished）。
