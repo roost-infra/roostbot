@@ -24,7 +24,8 @@
 //! | key | capability | 何时为 true |
 //! |---|---|---|
 //! | `market` | `MarketQuotes` | 配了 `ROOSTBOT_MARKET_BASE_URL`，或原生数据源（东方财富）未禁用 |
-//! | `news` / `marketplace` / `research` | `MarketData` | 配了 `ROOSTBOT_MARKET_BASE_URL`（原生不提供这三块） |
+//! | `news` / `research` | `MarketData` | 配了 `ROOSTBOT_MARKET_BASE_URL`（原生不提供这两块） |
+//! | `marketplace` | 无 | 内置 Bot 目录编在二进制里，不再依赖行情上游 |
 //! | `brokerages` | `Brokerages` | **恒 false**（v1 明确不做券商） |
 //!
 //! `ROOSTBOT_MARKET_DISABLED=1` 是"完全不联网"的部署开关：关掉原生的同时，
@@ -72,8 +73,11 @@ pub fn module() -> Module {
 /// 还要看这台部署有没有对应的上游 / 集成。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Capability {
-    /// 行情 / 新闻 / bot 市场 / 财报研究共用 `ROOSTBOT_MARKET_BASE_URL`：
-    /// 未配置时这些接口一律 503，前端不该显示入口。
+    /// 新闻 / 财报研究共用 `ROOSTBOT_MARKET_BASE_URL`：未配置时这些接口
+    /// 一律 503，前端不该显示入口。
+    ///
+    /// **不含 `marketplace`**：内置 Bot 目录（`/market/bots`）是编进二进制的，
+    /// 没有上游也照常工作。
     MarketData,
     /// **行情读接口**：上游配了，或原生数据源（东方财富）未禁用。
     ///
@@ -191,10 +195,10 @@ const FEATURES: &[FeatureDef] = &[
     FeatureDef {
         key: "marketplace",
         label: "Marketplace",
-        description: "Browse and install plugins from the marketplace.",
-        // `/market/bots` 与行情共用上游转发：没有上游时它只会 503。
+        description: "Browse built-in Bot templates and install one into a workspace.",
+        // `/market/bots` 读的是编进二进制的目录，没有行情上游也能用。
         enabled: true,
-        capability: Some(Capability::MarketData),
+        capability: None,
     },
     FeatureDef {
         key: "page_plugins",
@@ -574,42 +578,53 @@ mod tests {
     #[test]
     fn capability_gates_are_declared() {
         assert_eq!(find("market").capability, Some(Capability::MarketQuotes));
-        for key in ["news", "marketplace", "research"] {
+        for key in ["news", "research"] {
             assert_eq!(find(key).capability, Some(Capability::MarketData), "{key}");
         }
+        assert_eq!(
+            find("marketplace").capability,
+            None,
+            "内置 Bot 目录不依赖行情上游"
+        );
         assert_eq!(find("brokerages").capability, Some(Capability::Brokerages));
         assert_eq!(find("computers").capability, None);
     }
 
     /// 未配置上游、原生未禁用 → `market` 仍然可用（东方财富兜底）；
-    /// 新闻 / 市场 / 研究没有原生实现，仍为 false。
+    /// 新闻 / 研究没有原生实现，仍为 false；`marketplace` 是内置目录，恒为 true。
     #[test]
     fn native_market_keeps_quotes_available_without_an_upstream() {
         let list = features(&test_state(None, false));
         assert!(is_enabled(&list, "market"), "原生数据源默认启用");
-        for key in ["news", "marketplace", "research", "brokerages"] {
+        for key in ["news", "research", "brokerages"] {
             assert!(!is_enabled(&list, key), "{key} 原生不提供，必须为 false");
         }
+        assert!(
+            is_enabled(&list, "marketplace"),
+            "内置 Bot 目录不需要行情上游"
+        );
         // 不依赖行情的开关不受影响。
         assert!(is_enabled(&list, "computers"));
         assert!(is_enabled(&list, "plugins"));
     }
 
-    /// 显式 `ROOSTBOT_MARKET_DISABLED=1` 且没有上游 → 回到"全部 false"。
+    /// 显式 `ROOSTBOT_MARKET_DISABLED=1` 且没有上游 → 行情相关全部 false；
+    /// 内置 Bot 目录不受影响。
     #[test]
     fn explicitly_disabled_native_market_turns_every_market_flag_off() {
         let list = features(&test_state(None, true));
-        for key in ["market", "news", "marketplace", "research", "brokerages"] {
+        for key in ["market", "news", "research", "brokerages"] {
             assert!(
                 !is_enabled(&list, key),
                 "{key} 在禁用原生且无上游时必须是 false"
             );
         }
+        assert!(is_enabled(&list, "marketplace"));
         assert!(is_enabled(&list, "computers"));
     }
 
-    /// 配置了上游（测试 settings）→ market/news/marketplace/research 全 true；
-    /// brokerages 仍然 false（非目标，不是配置问题）。
+    /// 配置了上游（测试 settings）→ market/news/research 全 true；
+    /// marketplace 与上游无关，brokerages 仍然 false（非目标，不是配置问题）。
     #[test]
     fn with_an_upstream_the_market_capabilities_are_on() {
         let list = features(&test_state(Some("http://127.0.0.1:9"), false));
