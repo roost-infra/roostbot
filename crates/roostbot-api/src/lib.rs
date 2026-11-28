@@ -12,6 +12,8 @@ pub mod automations;
 pub mod bot_resolver;
 pub mod bot_tools;
 mod bots_service;
+// 浏览器出口判定：地址 → 允许/拒绝（判定表，不安装拦截；见 docs/design/browser.md）。
+pub mod browser_policy;
 pub mod cancels;
 pub mod catalog;
 pub mod chart_tools;
