@@ -8,6 +8,12 @@
 //! 这里**只做翻译**：路径 → provider 方法、provider 的
 //! [`roostbot_market::MarketError`] → [`MarketError`]、信封 → HTTP 响应
 //! （stale 带 `Warning: 110`，与代理层同一约定）。
+//!
+//! 面板接口（`/stocks/{symbol}/overview`、`/stocks/{symbol}/analyst-data`）也
+//! 走原生：报价来自 push2，资料 / 财务 / 评级来自东财美股 F10（只覆盖美股）。
+//! 数据源没有的接口（例如财报日历）由 provider 返回
+//! [`roostbot_market::MarketError::Unavailable`]，这里翻成 **501 + 稳定 code**，
+//! 不返回空数组（空数组会被前端读成"没有分析师覆盖 / 没有财报"）。
 
 use axum::Json;
 use axum::body::Bytes;
@@ -81,8 +87,24 @@ pub async fn forward(
         provider.search(query, limit).await.map_err(map_error)?
     } else if route == "market-status" {
         provider.market_status().await.map_err(map_error)?
+    } else if let Some(symbol) = route
+        .strip_prefix("stocks/")
+        .and_then(|rest| rest.strip_suffix("/overview"))
+    {
+        provider
+            .overview(InstrumentKind::Stock, &decode(symbol))
+            .await
+            .map_err(map_error)?
+    } else if let Some(symbol) = route
+        .strip_prefix("stocks/")
+        .and_then(|rest| rest.strip_suffix("/analyst-data"))
+    {
+        provider
+            .analyst_data(InstrumentKind::Stock, &decode(symbol))
+            .await
+            .map_err(map_error)?
     } else {
-        // overview / analyst-data 只来自上游：原生数据源不伪造这两块。
+        // 其余路径（新闻 / 市场 / 研究）只来自上游：原生不伪造。
         return Err(MarketError::Unconfigured);
     };
     Ok(respond(envelope))
@@ -192,6 +214,10 @@ pub fn map_error(err: roostbot_market::MarketError) -> MarketError {
         roostbot_market::MarketError::Rejected { status } => MarketError::UpstreamRejected {
             status: StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
         },
+        // 数据源没有这个接口：501 + 稳定 code，不降级成空数组。
+        roostbot_market::MarketError::Unavailable { code, message } => {
+            MarketError::SourceUnavailable { code, message }
+        }
     }
 }
 
@@ -303,5 +329,206 @@ mod tests {
             symbol: "NOPE".to_owned(),
         });
         assert_eq!(error.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ------------------------------------------------------------ 面板路径
+
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use roostbot_core::{Env, Settings};
+    use roostbot_market::{
+        EastmoneyConfig, EastmoneyProvider, HttpResponse, HttpTransport,
+        MarketError as ProviderError,
+    };
+    use uuid::Uuid;
+
+    const QUOTE_GOOGL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/overview_quote_googl.json");
+    const PROFILE_GOOGL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/overview_profile_googl.json");
+    const SECURITY_GOOGL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/overview_security_googl.json");
+    const INDICATORS_GOOGL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/overview_indicators_googl.json");
+    const CASHFLOW_GOOGL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/overview_cashflow_googl.json");
+    const KLINE_GOOGL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/overview_kline_googl.json");
+    const RATINGS_GOOGL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/analyst_googl.json");
+
+    /// 面板测试的假传输：按 URL 片段回放录制的东财响应。
+    #[derive(Debug)]
+    struct FakeTransport {
+        routes: Vec<(&'static str, &'static str)>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for FakeTransport {
+        async fn get(&self, url: &str) -> Result<HttpResponse, ProviderError> {
+            for (needle, body) in &self.routes {
+                if url.contains(needle) {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: body.as_bytes().to_vec(),
+                        retry_after_secs: None,
+                    });
+                }
+            }
+            Ok(HttpResponse {
+                status: 404,
+                body: b"{}".to_vec(),
+                retry_after_secs: None,
+            })
+        }
+    }
+
+    fn test_settings(market_disabled: bool) -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-native-{}", Uuid::now_v7())),
+            market_base_url: None,
+            market_disabled,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn panel_state(routes: Vec<(&'static str, &'static str)>) -> AppState {
+        let provider = EastmoneyProvider::with_transport(
+            Arc::new(FakeTransport { routes }),
+            EastmoneyConfig::default(),
+        );
+        AppState::builder(test_settings(false), None)
+            .with_market_provider(Arc::new(provider))
+            .build()
+    }
+
+    fn googl_routes() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("qt/stock/get?secid=105.GOOGL", QUOTE_GOOGL),
+            ("reportName=RPT_USF10_INFO_ORGPROFILE", PROFILE_GOOGL),
+            ("reportName=RPT_USF10_INFO_SECURITYINFO", SECURITY_GOOGL),
+            ("reportName=RPT_USF10_FN_GMAININDICATOR", INDICATORS_GOOGL),
+            ("reportName=RPT_USSK_FN_CASHFLOW", CASHFLOW_GOOGL),
+            ("kline/get?secid=105.GOOGL", KLINE_GOOGL),
+        ]
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("读响应体");
+        serde_json::from_slice(&bytes).expect("响应体是 JSON")
+    }
+
+    /// `GET /api/v1/market-data/stocks/GOOGL/overview` 现在由原生 provider 提供。
+    #[tokio::test]
+    async fn overview_route_is_served_natively() {
+        let state = panel_state(googl_routes());
+        let response = forward(&state, "/api/v1/market-data/stocks/GOOGL/overview", None)
+            .await
+            .expect("原生概览");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["symbol"], "GOOGL");
+        assert_eq!(body["source"], "upstream");
+        assert_eq!(body["stale"], false);
+        assert_eq!(body["quote"]["price"], 274.96);
+        assert_eq!(body["profile"]["exchange"], "NASDAQ");
+        assert!(
+            body["quarterlyFundamentals"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "季度财务必须有内容：{body}"
+        );
+        let as_of = body["as_of"].as_str().expect("as_of");
+        assert!(
+            as_of.contains("-05:00") || as_of.contains("-04:00"),
+            "信封时间要带交易所时区：{as_of}"
+        );
+    }
+
+    /// `GET .../stocks/GOOGL/analyst-data` 原生成功。
+    #[tokio::test]
+    async fn analyst_route_is_served_natively() {
+        let state = panel_state(vec![
+            ("qt/stock/get?secid=105.GOOGL", QUOTE_GOOGL),
+            ("reportName=RPT_USF10_INFO_ORGRATING", RATINGS_GOOGL),
+        ]);
+        let response = forward(
+            &state,
+            "/api/v1/market-data/stocks/GOOGL/analyst-data",
+            None,
+        )
+        .await
+        .expect("原生分析师数据");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["symbol"], "GOOGL");
+        assert_eq!(body["source"], "upstream");
+        assert!(
+            body["grades"]
+                .as_array()
+                .is_some_and(|grades| grades.len() == 2),
+            "评级变化：{body}"
+        );
+    }
+
+    /// 非美股：provider 报不可用 → API 层 501 + 稳定 code（不是 200 空数组）。
+    #[tokio::test]
+    async fn analyst_route_is_501_for_a_listing_without_a_source() {
+        let state = panel_state(vec![]);
+        let error = forward(
+            &state,
+            "/api/v1/market-data/stocks/600519.SH/analyst-data",
+            None,
+        )
+        .await
+        .expect_err("非美股没有评级数据源");
+        match &error {
+            MarketError::SourceUnavailable { code, .. } => {
+                assert_eq!(*code, "analyst_data_unavailable");
+            }
+            other => panic!("应为 SourceUnavailable，实际 {other:?}"),
+        }
+        assert_eq!(error.status(), StatusCode::NOT_IMPLEMENTED);
+        let detail = error.detail_json();
+        assert_eq!(detail["code"], "analyst_data_unavailable");
+        assert!(detail["message"].is_string());
+    }
+
+    /// 501 的 HTTP 形状：`{detail: {code, message}}`，状态码 501。
+    #[tokio::test]
+    async fn unavailable_response_is_501_with_a_stable_detail_code() {
+        let response = MarketError::SourceUnavailable {
+            code: "earnings_calendar_unavailable",
+            message: "没有数据源".to_owned(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = json_body(response).await;
+        assert_eq!(body["detail"]["code"], "earnings_calendar_unavailable");
+        assert_eq!(body["detail"]["message"], "没有数据源");
+    }
+
+    /// 未配上游、原生禁用 → 仍然 503 `market_unconfigured`（旧语义不变）。
+    #[tokio::test]
+    async fn disabled_native_keeps_the_unconfigured_shape() {
+        let state = AppState::builder(test_settings(true), None).build();
+        assert!(state.market_provider.is_none(), "禁用原生时没有 provider");
+        assert!(!crate::market::native_available(&state));
+        let error = forward(&state, "/api/v1/market-data/stocks/GOOGL/overview", None)
+            .await
+            .expect_err("没有数据源");
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.detail_json()["code"], "market_unconfigured");
     }
 }

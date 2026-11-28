@@ -7,7 +7,8 @@
 //! - 网络 / 超时 / 上游 5xx → [`MarketError::Upstream`]（API 502）；
 //! - 上游 429 → [`MarketError::RateLimited`]（API 429 + `Retry-After`）；
 //! - 上游 4xx → [`MarketError::Rejected`]（原状态码）；
-//! - 解析失败 / 上游给了 `data: null` → [`MarketError::Invalid`] 或 `NotFound`。
+//! - 解析失败 / 上游给了 `data: null` → [`MarketError::Invalid`] 或 `NotFound`；
+//! - 数据源根本没有这个接口 → [`MarketError::Unavailable`]（API 501 + 稳定 `code`）。
 //!
 //! **任何方法都不 panic**：这些错误是模型 / 前端能看到的正常结果。
 
@@ -36,6 +37,13 @@ pub enum MarketError {
     /// 上游 4xx（参数非法 / 标的被拒绝）。
     #[error("行情上游拒绝请求（HTTP {status}）")]
     Rejected { status: u16 },
+    /// **数据源不提供这个接口**（API 层 → 501 + 稳定 `code`）。
+    ///
+    /// 这是"诚实的空"：没有稳定的上游数据源就明说不可用，不用空数组冒充
+    /// "没有数据"（那等于说"该标的没有分析师覆盖 / 这段时间没有财报"）。
+    /// `code` 是对外契约的一部分，改动即破坏性变更。
+    #[error("数据源不提供该接口（{code}）：{message}")]
+    Unavailable { code: &'static str, message: String },
 }
 
 impl MarketError {
@@ -58,6 +66,8 @@ impl MarketError {
     }
 
     /// 这个错误是否值得让调用方稍后重试。
+    ///
+    /// [`MarketError::Unavailable`] 不在其中：重试同一个不存在的接口没有意义。
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
         matches!(

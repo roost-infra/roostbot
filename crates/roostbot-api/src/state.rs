@@ -267,6 +267,8 @@ pub struct AppStateBuilder {
     user_center: Option<Arc<dyn UserCenterStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
+    /// 原生行情 provider（默认按配置构造；测试可注入假传输）。
+    market_provider: Option<Arc<roostbot_market::EastmoneyProvider>>,
     integrations: Option<Arc<dyn IntegrationStore>>,
     /// 部署配置（与上面同名字段的区别见 [`AppState::integrations`]）。
     config_integrations: Option<Arc<Integrations>>,
@@ -359,6 +361,16 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_market_store(mut self, store: Arc<dyn MarketStore>) -> Self {
         self.market = Some(store);
+        self
+    }
+
+    /// 显式注入原生行情 provider（测试用：注入假 HTTP 传输，离网跑面板接口）。
+    #[must_use]
+    pub fn with_market_provider(
+        mut self,
+        provider: Arc<roostbot_market::EastmoneyProvider>,
+    ) -> Self {
+        self.market_provider = Some(provider);
         self
     }
 
@@ -660,7 +672,9 @@ impl AppStateBuilder {
             }
         });
 
-        let market_provider = native_market_provider(self.settings.market_disabled);
+        let market_provider = self
+            .market_provider
+            .or_else(|| native_market_provider(self.settings.market_disabled));
 
         AppState {
             settings: Arc::new(self.settings),
@@ -789,6 +803,7 @@ impl AppState {
             user_center: None,
             approval: None,
             market: None,
+            market_provider: None,
             integrations: None,
             config_integrations: None,
             memory: None,

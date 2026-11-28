@@ -269,13 +269,34 @@ async fn connected_apps_unconfigured_list_is_503() {
     assert_unconfigured(status, &body, "connected-apps");
 }
 
+/// 日历上游与原生行情都关掉 → 旧 503 `integration_unconfigured`。
+///
+/// 原生行情默认是开的，所以"两个数据源都没有"必须显式 `ROOSTBOT_MARKET_DISABLED`
+/// ——否则会走原生分支（它没有财报日历，返回 501，见下一个测试）。
 #[tokio::test]
 async fn calendar_unconfigured_is_503() {
+    let store = Arc::new(MemoryIntegrationStore::new());
+    let mut settings = base_settings();
+    settings.market_disabled = true;
+    let app = app(settings, store);
+
+    let (status, _, body) = call(&app, Method::GET, "/api/v1/calendar/earnings", None).await;
+    assert_unconfigured(status, &body, "calendar");
+}
+
+/// 没配日历上游但原生行情可用 → 501 + 稳定 code（东财没有财报日历）。
+#[tokio::test]
+async fn calendar_without_a_native_source_is_501() {
     let store = Arc::new(MemoryIntegrationStore::new());
     let app = app(base_settings(), store);
 
     let (status, _, body) = call(&app, Method::GET, "/api/v1/calendar/earnings", None).await;
-    assert_unconfigured(status, &body, "calendar");
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["detail"]["code"], "earnings_calendar_unavailable");
+    assert!(
+        body["detail"]["message"].is_string(),
+        "501 必须解释原因：{body}"
+    );
 }
 
 // ------------------------------------------------------------ 2. 微信扫码

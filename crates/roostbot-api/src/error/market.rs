@@ -4,7 +4,9 @@
 //! - 上游未配置 → **503 `market_unconfigured`**（绝不返回空数组或伪造数据）；
 //! - 上游不可达 / 5xx / 返回非 JSON → 502 `upstream_unavailable` / `upstream_invalid`；
 //! - 上游限流 → **429 `upstream_rate_limited`**，带 `Retry-After` 响应头；
-//! - 上游拒绝（4xx）→ 原状态码 + `upstream_rejected`，让客户端能区分"符号不存在"。
+//! - 上游拒绝（4xx）→ 原状态码 + `upstream_rejected`，让客户端能区分"符号不存在"；
+//! - 数据源没有这个接口 → **501** + 稳定 `code`（如 `analyst_data_unavailable`），
+//!   这是"诚实的空"：不用空数组冒充"没有数据"。
 //!
 //! 有可用的过期缓存时，前两类失败**不**走这里：代理层改回 200 + `stale: true`
 //! （见 `crate::market::proxy`）。
@@ -29,6 +31,8 @@ pub enum MarketError {
     RateLimited { retry_after_secs: u64 },
     /// 上游 4xx（原状态码透传）。
     UpstreamRejected { status: StatusCode },
+    /// 数据源不提供这个接口（501 + 稳定 `code`）。
+    SourceUnavailable { code: &'static str, message: String },
     /// 跨模块错误（鉴权 / 存储），沿用 [`ApiError`] 的出口。
     Api(ApiError),
 }
@@ -43,6 +47,7 @@ impl MarketError {
             }
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::UpstreamRejected { status } => *status,
+            Self::SourceUnavailable { .. } => StatusCode::NOT_IMPLEMENTED,
             Self::Api(err) => err.status(),
         }
     }
@@ -69,6 +74,10 @@ impl MarketError {
             Self::UpstreamRejected { status } => json!({
                 "code": "upstream_rejected",
                 "upstream_status": status.as_u16(),
+            }),
+            Self::SourceUnavailable { code, message } => json!({
+                "code": code,
+                "message": message,
             }),
             Self::Api(err) => err.detail_json(),
         }
