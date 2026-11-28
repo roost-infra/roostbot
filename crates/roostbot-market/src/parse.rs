@@ -5,6 +5,12 @@
 //! - 快照 `f43` 等价格是**放大后的整数**，除数由 `f59`（也就是接口里的
 //!   `decimal`）决定：`10^decimal`。AAPL `decimal=3`：`358700 / 1000 = 358.7`；
 //!   沪深 300 `decimal=2`：`406306 / 100 = 4063.06`。
+//! - 五档：`f11`-`f20` 是**买五 → 买一**、`f31`-`f40` 是**卖五 → 卖一**，
+//!   每档「价格,量」成对（`f11` 价格 / `f12` 量）。这些字段只有在快照请求里
+//!   带上组选择子 `f531` 时才会返回（2026-11 实测；只请求 `f11`-`f40` 会得到
+//!   空的 `data: {}`）。价格同样 ÷ `10^f59`，量对 A 股是**手**、对港股是**股**。
+//!   美股 / 指数 / 停牌标的这些字段是 `0`（`fltt=2` 时是 `"-"`），代表**没有盘口**，
+//!   不是"零价零量"的报价。
 //! - 涨跌额 `f169` 用同一个除数；涨跌幅 `f170` 固定 ×100（`88` = `0.88%`）。
 //! - K 线 `klines` 每行是 `日期,开,收,高,低,量`——注意是**开、收、高、低**的顺序，
 //!   不是 OHLC。价格已经是最终值，**不再除 decimal**。
@@ -117,6 +123,58 @@ fn kline_time_ms(raw: &str, venue_tz: Tz) -> Option<i64> {
     venue_midnight_ms(raw, venue_tz)
 }
 
+/// 五档的档位字段：`(价格字段, 量字段)`，从**最近一档**往外排。
+///
+/// 买盘 `f19/f20` 是买一，往外到 `f11/f12` 买五；卖盘 `f39/f40` 是卖一，
+/// 往外到 `f31/f32` 卖五（2026-11 本机 curl 实测，见 `tests/fixtures/` 的
+/// `snapshot_600519_depth.json`）。量对 A 股是手，对港股是股。
+const BID_LEVELS: [(&str, &str); 5] = [
+    ("f19", "f20"),
+    ("f17", "f18"),
+    ("f15", "f16"),
+    ("f13", "f14"),
+    ("f11", "f12"),
+];
+const ASK_LEVELS: [(&str, &str); 5] = [
+    ("f39", "f40"),
+    ("f37", "f38"),
+    ("f35", "f36"),
+    ("f33", "f34"),
+    ("f31", "f32"),
+];
+
+/// 一侧的五档。整侧没有报价（美股 / 指数 / 涨跌停的单边）时返回 `None`。
+///
+/// 单档缺失（例如涨停时卖档全为 0）保留占位 `{price: null, volume: null}`，
+/// 这样数组始终是 5 档，前端按下标对齐不会错位。
+fn depth_side(data: &Value, digits: u32, levels: [(&str, &str); 5]) -> Option<Vec<Value>> {
+    let mut rows = Vec::with_capacity(levels.len());
+    let mut has_any = false;
+    for (price_field, volume_field) in levels {
+        // 上游用 0 表示"这一档没有挂单"，0 元不是价格。
+        let price = scaled(data, price_field, digits).filter(|price| *price > 0.0);
+        let volume = int_field(data, volume_field).filter(|volume| *volume > 0);
+        has_any |= price.is_some();
+        rows.push(json!({
+            "price": price,
+            "volume": if price.is_some() { volume } else { None },
+        }));
+    }
+    has_any.then_some(rows)
+}
+
+/// 盘口五档：`(买盘, 卖盘)`，两侧各自整侧缺失时为 `None`。
+///
+/// 只有个股有盘口：美股 / 指数返回 `(None, None)`，此时调用方整块省略
+/// `bids` / `asks`（不填 0、不填空数组——空数组会被读成"五档都是空的"）。
+#[must_use]
+pub(crate) fn order_book(data: &Value, digits: u32) -> (Option<Vec<Value>>, Option<Vec<Value>>) {
+    (
+        depth_side(data, digits, BID_LEVELS),
+        depth_side(data, digits, ASK_LEVELS),
+    )
+}
+
 /// 一个快照行。`kind` 决定 `asset_class`，`requested` 原样回显给前端做键。
 #[must_use]
 pub(crate) fn snapshot_row(
@@ -145,7 +203,7 @@ pub(crate) fn snapshot_row(
         }
     };
     let name = data.get("f58").and_then(Value::as_str);
-    json!({
+    let mut row = json!({
         "symbol": symbol,
         "requested": [requested],
         "name": name,
@@ -172,7 +230,17 @@ pub(crate) fn snapshot_row(
             .and_then(DateTime::<Utc>::from_timestamp_millis)
             .map(|time| rfc3339_in(time, tz)),
         "eastmoney_code": code,
-    })
+    });
+    let (bids, asks) = order_book(data, digits);
+    if let Some(map) = row.as_object_mut() {
+        if let Some(bids) = bids {
+            map.insert("bids".to_owned(), json!(bids));
+        }
+        if let Some(asks) = asks {
+            map.insert("asks".to_owned(), json!(asks));
+        }
+    }
+    row
 }
 
 /// K 线一行：`时间,开,收,高,低,量`（`Open` 在前、`Close` 在后）。
@@ -365,5 +433,122 @@ mod tests {
         assert_eq!(aggregated[0]["high"], 1.4);
         assert_eq!(aggregated[0]["low"], 0.9);
         assert_eq!(aggregated[0]["volume"], 30);
+    }
+
+    // ------------------------------------------------------------ 五档
+
+    fn snapshot_fixture(name: &str) -> Value {
+        serde_json::from_str(match name {
+            "snapshot_600519_depth.json" => {
+                include_str!("../tests/fixtures/snapshot_600519_depth.json")
+            }
+            "snapshot_aapl_depth.json" => {
+                include_str!("../tests/fixtures/snapshot_aapl_depth.json")
+            }
+            "snapshot_limit_up_depth.json" => {
+                include_str!("../tests/fixtures/snapshot_limit_up_depth.json")
+            }
+            other => panic!("未知 fixture：{other}"),
+        })
+        .expect("fixture 必须是 JSON")
+    }
+
+    fn row_of(name: &str, kind: InstrumentKind) -> Value {
+        let payload = snapshot_fixture(name);
+        let data = &payload["data"];
+        let secid = SecId {
+            market: u32::try_from(int_field(data, "f107").unwrap_or(1)).unwrap_or(1),
+            code: data["f57"].as_str().unwrap_or_default().to_owned(),
+        };
+        snapshot_row(kind, data["f57"].as_str().unwrap_or_default(), &secid, data)
+    }
+
+    /// A 股五档：买一 → 买五、卖一 → 卖五，价格按 `f59` 换算，量按手原样。
+    #[test]
+    fn a_share_order_book_is_scaled_and_nearest_first() {
+        let row = row_of("snapshot_600519_depth.json", InstrumentKind::Stock);
+        let bids = row["bids"].as_array().expect("A 股必须有买盘");
+        let asks = row["asks"].as_array().expect("A 股必须有卖盘");
+        assert_eq!(bids.len(), 5);
+        assert_eq!(asks.len(), 5);
+        // 买一 1472.32 / 1 手，买五 1472.25 / 7 手。
+        assert_eq!(bids[0]["price"], 1472.32);
+        assert_eq!(bids[0]["volume"], 1);
+        assert_eq!(bids[4]["price"], 1472.25);
+        assert_eq!(bids[4]["volume"], 7);
+        // 卖一 1472.36 / 2 手，卖五 1473.68 / 2 手。
+        assert_eq!(asks[0]["price"], 1472.36);
+        assert_eq!(asks[0]["volume"], 2);
+        assert_eq!(asks[4]["price"], 1473.68);
+        // 盘口必须围绕现价：买一 ≤ 现价 < 卖一。
+        let price = row["price"].as_f64().expect("现价");
+        assert!(bids[0]["price"].as_f64().unwrap_or(0.0) <= price);
+        assert!(asks[0]["price"].as_f64().unwrap_or(0.0) >= price);
+        // 卖档价严格递增、买档价严格递减。
+        for pair in asks.windows(2) {
+            assert!(pair[0]["price"].as_f64() < pair[1]["price"].as_f64());
+        }
+        for pair in bids.windows(2) {
+            assert!(pair[0]["price"].as_f64() > pair[1]["price"].as_f64());
+        }
+    }
+
+    /// 美股没有盘口：字段整块省略，不是空数组、不是 0。
+    #[test]
+    fn us_snapshot_omits_the_order_book() {
+        let row = row_of("snapshot_aapl_depth.json", InstrumentKind::Stock);
+        assert!(row.get("bids").is_none(), "{row}");
+        assert!(row.get("asks").is_none(), "{row}");
+        // 旧字段不受影响。
+        assert_eq!(row["price"], 358.54);
+    }
+
+    /// 涨停单边：卖档全 0 → 只省略 `asks`，买盘照旧 5 档。
+    #[test]
+    fn limit_up_keeps_bids_and_omits_asks() {
+        let row = row_of("snapshot_limit_up_depth.json", InstrumentKind::Stock);
+        assert!(row.get("asks").is_none(), "{row}");
+        let bids = row["bids"].as_array().expect("买盘");
+        assert_eq!(bids.len(), 5);
+        assert_eq!(bids[0]["price"], 6.64);
+        assert_eq!(bids[0]["volume"], 49_265);
+    }
+
+    /// 单档缺失：保留 5 个槽位，缺的那档是 `{price: null, volume: null}`。
+    #[test]
+    fn missing_single_level_keeps_the_five_slots() {
+        let data = json!({
+            "f59": 2,
+            "f19": 1000, "f20": 3,
+            // 买二 f17 缺失（上游对无挂单的档位给 0）
+            "f17": 0, "f18": 0,
+            "f15": 998, "f16": 6,
+            "f13": 997, "f14": 7,
+            "f11": 996, "f12": 8,
+            "f39": 1001, "f40": 9,
+            "f37": 1002, "f38": 10,
+            "f35": 1003, "f36": 11,
+            "f33": 1004, "f34": 12,
+            "f31": 1005, "f32": 13,
+        });
+        let (bids, asks) = order_book(&data, 2);
+        let bids = bids.expect("有买盘");
+        assert_eq!(bids.len(), 5);
+        assert_eq!(bids[0], json!({"price": 10.0, "volume": 3}));
+        assert_eq!(bids[1], json!({"price": null, "volume": null}));
+        assert_eq!(bids[4], json!({"price": 9.96, "volume": 8}));
+        assert_eq!(asks.expect("有卖盘").len(), 5);
+    }
+
+    /// 上游给 `"-"`（`fltt=2` 时的美股）也按"没有盘口"处理，不能当成 0。
+    #[test]
+    fn dashed_levels_are_absent_not_zero() {
+        let data = json!({
+            "f59": 3,
+            "f19": "-", "f20": "-",
+            "f39": "-", "f40": "-",
+        });
+        let (bids, asks) = order_book(&data, 3);
+        assert!(bids.is_none() && asks.is_none());
     }
 }

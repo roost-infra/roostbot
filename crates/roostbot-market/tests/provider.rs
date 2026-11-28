@@ -280,6 +280,94 @@ async fn a_share_snapshot_uses_cny_and_shanghai_suffix() {
     );
 }
 
+// ---------------------------------------------------------------- 五档
+
+fn depth_provider() -> (EastmoneyProvider, FakeTransport) {
+    provider(vec![
+        (
+            "qt/stock/get?secid=1.600519".to_owned(),
+            FakeResponse::ok(&fixture("snapshot_600519_depth.json")),
+        ),
+        (
+            "qt/stock/get?secid=105.AAPL".to_owned(),
+            FakeResponse::ok(&fixture("snapshot_aapl_depth.json")),
+        ),
+        (
+            "qt/stock/get?secid=0.300663".to_owned(),
+            FakeResponse::ok(&fixture("snapshot_limit_up_depth.json")),
+        ),
+    ])
+}
+
+/// 快照请求要带上五档的组选择子 `f531`：只请求 `f11`-`f40` 时上游返回空 data。
+#[tokio::test]
+async fn snapshot_request_asks_for_the_order_book_group() {
+    let (provider, transport) = depth_provider();
+    provider
+        .snapshots(SnapshotKind::Stocks, &["600519.SH".to_owned()])
+        .await
+        .expect("快照成功");
+    let url = transport
+        .urls()
+        .into_iter()
+        .find(|url| url.contains("qt/stock/get?secid=1.600519"))
+        .expect("发过快照请求");
+    assert!(url.contains("f531"), "{url}");
+}
+
+/// A 股快照带五档：价格 ÷ `10^f59`，量是手，买一最近。
+#[tokio::test]
+async fn a_share_snapshot_carries_the_order_book() {
+    let (provider, _transport) = depth_provider();
+    let envelope = provider
+        .snapshots(SnapshotKind::Stocks, &["600519.SH".to_owned()])
+        .await
+        .expect("快照成功");
+    let row = row(&envelope);
+    let bids = row["bids"].as_array().expect("bids");
+    let asks = row["asks"].as_array().expect("asks");
+    assert_eq!(bids.len(), 5);
+    assert_eq!(asks.len(), 5);
+    assert_eq!(bids[0]["price"], 1472.32);
+    assert_eq!(bids[0]["volume"], 1);
+    assert_eq!(asks[0]["price"], 1472.36);
+    assert_eq!(asks[4]["price"], 1473.68);
+    // 旧字段一个都不能变。
+    assert_eq!(row["price"], 1472.36);
+    assert_eq!(row["name"], "贵州茅台");
+    assert_eq!(row["volume"], 39_808_i64);
+}
+
+/// 美股没有盘口：`bids` / `asks` 整块省略（不是 `[]`、不是 0）。
+#[tokio::test]
+async fn us_snapshot_has_no_order_book_fields() {
+    let (provider, _transport) = depth_provider();
+    let envelope = provider
+        .snapshots(SnapshotKind::Stocks, &["AAPL".to_owned()])
+        .await
+        .expect("快照成功");
+    let row = row(&envelope);
+    assert!(row.get("bids").is_none(), "{row}");
+    assert!(row.get("asks").is_none(), "{row}");
+    assert_eq!(row["price"], 358.54);
+}
+
+/// 涨停时卖档整侧为 0：只省略 `asks`，买盘 5 档仍在。
+#[tokio::test]
+async fn limit_up_snapshot_omits_the_ask_side_only() {
+    let (provider, _transport) = depth_provider();
+    let envelope = provider
+        .snapshots(SnapshotKind::Stocks, &["300663.SZ".to_owned()])
+        .await
+        .expect("快照成功");
+    let row = row(&envelope);
+    assert!(row.get("asks").is_none(), "{row}");
+    let bids = row["bids"].as_array().expect("买盘");
+    assert_eq!(bids.len(), 5);
+    assert_eq!(bids[0]["price"], 6.64);
+    assert_eq!(bids[0]["volume"], 49_265);
+}
+
 #[tokio::test]
 async fn a_share_sz_stock_maps_to_market_zero() {
     let (provider, transport) = snapshots_provider();
