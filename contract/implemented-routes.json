@@ -1133,6 +1133,14 @@
   },
   {
     "method": "GET",
+    "path": "/ws/v1/sandbox/{workspace_id}/browser"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-screenshot"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/wechat/status"
   },
   {
