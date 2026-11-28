@@ -31,6 +31,7 @@ use roostbot_policy::SandboxPolicy;
 use serde_json::{Map, Value, json};
 
 use crate::DEFAULT_DAYTONA_BASE_URL;
+use crate::snapshot::{SandboxTier, default_snapshot_name};
 
 /// 沙箱里工作区的默认根目录（dsalpha `src/ptc_agent/core/paths.py:16`：
 /// `DEFAULT_SANDBOX_ROOT = "/home/workspace"`）。
@@ -196,6 +197,28 @@ fn existing_sandbox(value: &Value) -> Option<(&str, SandboxState)> {
 #[must_use]
 pub fn sandbox_name(workspace_id: &str) -> String {
     crate::docker::container_name(workspace_id)
+}
+
+/// 把 tier 的默认资源 / 派生 snapshot 名并进 spec（issue #97 P0）。
+///
+/// - 显式 `spec.cpus` / `spec.memory_mb` 优先于 tier 默认值；
+/// - 配置了 `ROOSTBOT_DAYTONA_SNAPSHOT` 时它优先于按 tier+recipe 派生的名字；
+/// - 只填空，不覆盖控制面明确要的资源。
+#[must_use]
+pub fn apply_tier(
+    mut spec: SandboxSpec,
+    tier: Option<SandboxTier>,
+    configured_snapshot: Option<&str>,
+) -> SandboxSpec {
+    if let Some(tier) = tier {
+        let resources = tier.resources();
+        spec.cpus = spec.cpus.or(Some(resources.cpu as f32));
+        spec.memory_mb = spec.memory_mb.or(Some(resources.memory_mb));
+        if spec.image.is_none() && configured_snapshot.is_none() {
+            spec.image = Some(default_snapshot_name(tier));
+        }
+    }
+    spec
 }
 
 /// `POST /sandbox` 的请求体（`CreateSandbox` 模型，字段见
@@ -532,6 +555,8 @@ pub struct DaytonaProvider {
     client: Arc<DaytonaClient>,
     snapshot: Option<String>,
     target: Option<String>,
+    /// 资源档位；`None` = 不按档位派生资源/snapshot。
+    tier: Option<SandboxTier>,
     /// 沙箱里工作区的根（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
     root: String,
     /// 已创建过的工作区映射（按宿主根去重；最长前缀优先）。
@@ -553,6 +578,7 @@ impl DaytonaProvider {
             client: Arc::new(DaytonaClient::new(api_key, base_url)),
             snapshot: None,
             target: None,
+            tier: None,
             root: DEFAULT_SANDBOX_ROOT.to_owned(),
             mappings: Arc::new(Mutex::new(Vec::new())),
             synced: Arc::new(Mutex::new(HashSet::new())),
@@ -566,6 +592,7 @@ impl DaytonaProvider {
             client,
             snapshot: None,
             target: None,
+            tier: None,
             root: DEFAULT_SANDBOX_ROOT.to_owned(),
             mappings: Arc::new(Mutex::new(Vec::new())),
             synced: Arc::new(Mutex::new(HashSet::new())),
@@ -582,6 +609,13 @@ impl DaytonaProvider {
     #[must_use]
     pub fn with_target(mut self, target: Option<String>) -> Self {
         self.target = target;
+        self
+    }
+
+    /// 资源档位（`ROOSTBOT_DAYTONA_TIER`）。
+    #[must_use]
+    pub fn with_tier(mut self, tier: Option<SandboxTier>) -> Self {
+        self.tier = tier;
         self
     }
 
@@ -746,6 +780,7 @@ impl SandboxProvider for DaytonaProvider {
     /// 会走 `POST /sandbox/{id}/start` 把它叫醒（归档的走 restore → restoring）。
     /// trait 里没有单独的 `start`/`resume` 动词，恢复语义由 `create` 承担。
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
+        let spec = apply_tier(spec, self.tier, self.snapshot.as_deref());
         let body = create_body(&spec, self.snapshot.as_deref(), self.target.as_deref())?;
         let name = sandbox_name(&spec.workspace_id);
 
@@ -1952,5 +1987,47 @@ mod tests {
         assert!(server.requests().iter().any(|request| request.path_only()
             == "/toolbox/sb-1/process/execute"
             && request.json()["command"] == "mkdir -p -- /home/workspace/test/dir"));
+    }
+
+    #[test]
+    fn tier_fills_resources_and_derives_snapshot_name() {
+        let applied = apply_tier(
+            SandboxSpec::new("ws-tier"),
+            Some(SandboxTier::Performance),
+            None,
+        );
+        assert_eq!(applied.cpus, Some(4.0));
+        assert_eq!(applied.memory_mb, Some(8192));
+        assert_eq!(
+            applied.image.as_deref(),
+            Some(default_snapshot_name(SandboxTier::Performance).as_str())
+        );
+
+        // 没有 tier：完全不动 spec（保持旧行为）。
+        let untouched = apply_tier(SandboxSpec::new("ws-plain"), None, None);
+        assert_eq!(untouched.cpus, None);
+        assert_eq!(untouched.memory_mb, None);
+        assert_eq!(untouched.image, None);
+    }
+
+    #[test]
+    fn explicit_spec_and_configured_snapshot_win_over_tier() {
+        let mut spec = SandboxSpec::new("ws-override");
+        spec.cpus = Some(1.0);
+        spec.memory_mb = Some(2048);
+        spec.image = Some("my-snap:1".to_owned());
+        let applied = apply_tier(spec, Some(SandboxTier::Max), Some("configured:1"));
+        assert_eq!(applied.cpus, Some(1.0), "显式 CPU 优先");
+        assert_eq!(applied.memory_mb, Some(2048), "显式内存优先");
+        assert_eq!(applied.image.as_deref(), Some("my-snap:1"), "显式镜像优先");
+
+        // 只有配置的 snapshot：tier 填资源，但不覆盖 snapshot。
+        let applied = apply_tier(
+            SandboxSpec::new("ws-config"),
+            Some(SandboxTier::Standard),
+            Some("configured:1"),
+        );
+        assert_eq!(applied.image, None, "create_body 会用 default_snapshot");
+        assert_eq!(applied.cpus, Some(2.0));
     }
 }

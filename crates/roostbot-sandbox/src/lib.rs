@@ -21,6 +21,7 @@ pub mod docker;
 /// 只在测试里用，生产路径不要引用。
 pub mod fake_http;
 pub mod local;
+pub mod snapshot;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -38,6 +39,9 @@ pub use roostbot_exec::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, PreviewProvider, PreviewUrl,
     SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
     SandboxState, classify_exec_error,
+};
+pub use snapshot::{
+    ImageRecipe, SandboxTier, TierResources, V1_RECIPE, default_snapshot_name, image_identity,
 };
 
 /// 默认镜像。真部署要换成带 runner 的工作区镜像（见 `docs/design/sandbox-providers.md`）。
@@ -97,6 +101,9 @@ pub struct DaytonaSettings {
     pub snapshot: Option<String>,
     /// Daytona target（region）。
     pub target: Option<String>,
+    /// `ROOSTBOT_DAYTONA_TIER`：standard / performance / max。
+    /// 一档一份 snapshot；资源只在 snapshot 里定（hosted Daytona 不能 resize）。
+    pub tier: Option<SandboxTier>,
     /// 沙箱里工作区的根目录（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
     ///
     /// 宿主工作区 `…/workspaces/<owner>/<dir>` 会被映射到这里（`<root>/<dir>`）；
@@ -119,6 +126,7 @@ impl Default for SandboxSettings {
                 base_url: DEFAULT_DAYTONA_BASE_URL.to_owned(),
                 snapshot: None,
                 target: None,
+                tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
             },
             allow_local_exec: false,
@@ -169,6 +177,15 @@ impl SandboxSettings {
         }
         if let Some(value) = non_empty("ROOSTBOT_DAYTONA_TARGET") {
             settings.daytona.target = Some(value);
+        }
+        if let Some(value) = non_empty("ROOSTBOT_DAYTONA_TIER") {
+            match value.parse::<SandboxTier>() {
+                Ok(tier) => settings.daytona.tier = Some(tier),
+                Err(()) => tracing::warn!(
+                    value,
+                    "未知的 ROOSTBOT_DAYTONA_TIER（standard/performance/max），忽略"
+                ),
+            }
         }
         if let Some(value) = non_empty(ROOT_ENV) {
             value
@@ -262,6 +279,7 @@ impl ProviderRegistry {
                 )
                 .with_snapshot(settings.daytona.snapshot.clone())
                 .with_target(settings.daytona.target.clone())
+                .with_tier(settings.daytona.tier)
                 .with_root(settings.daytona.root.clone()),
             );
             providers.insert(SandboxProviderKind::Daytona, daytona);
@@ -408,6 +426,7 @@ mod tests {
                 base_url: "http://127.0.0.1:1".to_owned(),
                 snapshot: None,
                 target: None,
+                tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
             },
             ..SandboxSettings::default()
