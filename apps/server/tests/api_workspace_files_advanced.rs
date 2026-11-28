@@ -1000,77 +1000,39 @@ async fn file_grant_cannot_write_and_caps_ttl() {
 // ---------------------------------------------------------------- chart annotations
 
 #[tokio::test]
-async fn chart_annotations_upsert_and_list_by_chart_id() {
+async fn chart_annotations_list_by_symbol_starts_empty() {
+    // 旧契约是 POST 整包 upsert + `{items, by_chart_id}`；现在标注由
+    // `draw_chart_annotation` 工具逐条写入，HTTP 只有列表：
+    // `GET ?symbol=` → `{workspace_id, charts: [...]}`（前端 useChartAnnotationSync 读它）。
     let harness = Harness::new();
     let workspace_id = id_of(&harness.create_workspace(ALICE, "charts", None).await);
-
-    let (status, _, first) = harness
-        .send(
-            "POST",
-            &format!("/api/v1/workspaces/{workspace_id}/chart-annotations"),
-            ALICE,
-            Some(json!({ "chart_id": "btc-1d", "payload": { "note": "v1" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["chart_id"], "btc-1d");
-
-    let (status, _, second) = harness
-        .send(
-            "POST",
-            &format!("/api/v1/workspaces/{workspace_id}/chart-annotations"),
-            ALICE,
-            Some(json!({ "chart_id": "btc-1d", "payload": { "note": "v2" } })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(second["payload"], json!({ "note": "v2" }));
-    assert_eq!(
-        second["id"], first["id"],
-        "同一 chart_id 是整条替换，不新增行"
-    );
-
-    // 另一张图各存一条。
-    harness
-        .send(
-            "POST",
-            &format!("/api/v1/workspaces/{workspace_id}/chart-annotations"),
-            ALICE,
-            Some(json!({ "chart_id": "eth-1d", "annotation": { "note": "alias" } })),
-        )
-        .await;
 
     let (status, _, list) = harness
         .send(
             "GET",
-            &format!("/api/v1/workspaces/{workspace_id}/chart-annotations"),
+            &format!("/api/v1/workspaces/{workspace_id}/chart-annotations?symbol=GOOGL"),
             ALICE,
             None,
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{list}");
-    assert_eq!(list["items"].as_array().map(Vec::len), Some(2));
-    assert_eq!(list["by_chart_id"]["btc-1d"]["note"], "v2");
-    assert_eq!(
-        list["by_chart_id"]["eth-1d"]["note"], "alias",
-        "兼容 annotation 字段名"
-    );
+    assert_eq!(list["workspace_id"], workspace_id.to_string());
+    assert_eq!(list["charts"].as_array().map(Vec::len), Some(0));
 }
 
 #[tokio::test]
-async fn chart_annotations_reject_empty_chart_id() {
+async fn chart_annotations_list_rejects_unknown_workspace() {
     let harness = Harness::new();
-    let workspace_id = id_of(&harness.create_workspace(ALICE, "charts2", None).await);
+    let missing = "01a00000-0000-7000-8000-000000000000";
     let (status, _, body) = harness
         .send(
-            "POST",
-            &format!("/api/v1/workspaces/{workspace_id}/chart-annotations"),
+            "GET",
+            &format!("/api/v1/workspaces/{missing}/chart-annotations"),
             ALICE,
-            Some(json!({ "chart_id": "   ", "payload": {} })),
+            None,
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(code_of(&body), "chart_id_invalid");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 // ---------------------------------------------------------------- workspace artifacts

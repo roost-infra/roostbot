@@ -70,7 +70,35 @@ pub fn approval_timeout_secs() -> u64 {
 /// 显式配置了 env 时以 env 为准（配置即意图，不再自动追加）。
 #[must_use]
 pub fn guarded_tools_from_env(local_exec: bool) -> Vec<String> {
+    if let Some(tools) = guarded_tools_override() {
+        return tools;
+    }
     guarded_tools_from_config(std::env::var(GUARDED_TOOLS_ENV).ok().as_deref(), local_exec)
+}
+
+/// 集成测试用的守卫名单覆盖。
+///
+/// 为什么需要它：默认名单会随产品收敛（现在只剩 `publish_artifact`），
+/// 而审批机制的集成测试要一个"确定会弹卡"的工具；用环境变量在测试进程里
+/// 改 `ROOSTBOT_GUARDED_TOOLS` 要走 `unsafe set_var`，本仓 `unsafe_code=forbid`。
+/// 所以留一个只给测试用的进程级覆盖点，生产路径永远不调用。
+static GUARDED_TOOLS_OVERRIDE: std::sync::RwLock<Option<Vec<String>>> =
+    std::sync::RwLock::new(None);
+
+/// 只给集成测试：把守卫名单固定成给定集合。
+#[doc(hidden)]
+pub fn set_guarded_tools_override(tools: Vec<String>) {
+    let mut slot = GUARDED_TOOLS_OVERRIDE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(tools);
+}
+
+fn guarded_tools_override() -> Option<Vec<String>> {
+    GUARDED_TOOLS_OVERRIDE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// [`guarded_tools_from_env`] 的纯函数核心（配置 → 集合）。

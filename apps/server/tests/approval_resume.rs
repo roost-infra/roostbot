@@ -142,8 +142,22 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+/// 这批测试用 `write_file` 当"需要审批的工具"；而默认守卫名单（沙箱执行面）
+/// 自权限收敛后只剩 `publish_artifact`。用环境变量把 `write_file` 加回，
+/// 保证测试验的是审批机制本身，不是某次名单调整。
+fn ensure_guarded_write_file() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // 本仓 `unsafe_code=forbid`，不能在测试里 `set_var`；用 broker 提供的
+        // 测试覆盖点（生产路径不调用）。
+        roostbot_api::approval_broker::set_guarded_tools_override(vec!["write_file".to_owned()]);
+    });
+}
+
 impl Harness {
     fn new(steps: Vec<ModelResponse>) -> Self {
+        ensure_guarded_write_file();
         let dir = tempfile::tempdir().expect("建临时 data_dir");
         let settings = Settings {
             env: Env::Dev,
@@ -489,9 +503,8 @@ async fn answer_approve_resumes_and_runs_the_tool() {
     assert!(results[0].1, "工具应执行成功: {results:?}");
     assert!(results[0].2.contains("已写入"), "{results:?}");
     assert_eq!(
-        results[0].0,
-        approval.id.to_string(),
-        "tool_result 的 call_id 必须与物化的 tool_call 成对"
+        results[0].0, "c1",
+        "tool_result 必须与模型的真实 tool_call id 成对；审批 id 只是卡片/作答的键"
     );
     assert!(
         agent_texts(&stored.items)

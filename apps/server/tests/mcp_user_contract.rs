@@ -878,20 +878,8 @@ async fn excluded_routes_are_absent() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // 本批次不做的 OAuth 5 条。
-    for (method, uri) in [
-        (Method::POST, "/api/v1/mcp/oauth/start-pending"),
-        (Method::POST, "/api/v1/mcp/oauth/start-pending/upload"),
-        (Method::GET, "/api/v1/mcp/oauth/callback"),
-        (Method::DELETE, "/api/v1/mcp/servers/github/oauth"),
-        (
-            Method::POST,
-            "/api/v1/mcp/servers/github/oauth/refresh-schemas",
-        ),
-    ] {
-        let (status, _, _) = json_body(call(&app, method.clone(), uri, None).await).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} 不该存在");
-    }
+    // OAuth 5 条已经在 `feat/mcp-oauth` 落地（routes/mcp_oauth.rs），
+    // 它们的契约测试在 `mcp_oauth::tests` 里；这里不再断言"不存在"。
 }
 
 // ------------------------------------------------------------ 17. 工作区级行为不变

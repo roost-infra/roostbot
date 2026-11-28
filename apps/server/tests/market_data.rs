@@ -247,13 +247,13 @@ async fn cache_hit_does_not_touch_upstream() {
     assert_eq!(first["source"], "upstream");
     assert_eq!(first["stale"], false);
     assert_eq!(first["as_of"], "2026-11-26T01:02:03.000Z");
-    assert_eq!(first["data"]["stocks"][0]["symbol"], "600519.SH");
+    assert_eq!(first["stocks"][0]["symbol"], "600519.SH");
 
     let (status, _, second) = json_body(call(&app, Method::GET, SNAPSHOTS, None).await).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(second["source"], "cache", "第二次必须命中缓存");
     assert_eq!(second["as_of"], first["as_of"]);
-    assert_eq!(second["data"], first["data"]);
+    assert_eq!(second["stocks"], first["stocks"]);
     assert_eq!(
         upstream.state.hits.load(Ordering::SeqCst),
         1,
@@ -308,7 +308,7 @@ async fn expired_cache_is_returned_with_stale_flag_and_original_as_of() {
     assert_eq!(body["stale"], true);
     assert_eq!(body["source"], "stale_cache");
     assert_eq!(body["as_of"], rfc3339(as_of), "必须保留原始数据时间");
-    assert_eq!(body["data"]["stocks"][0]["symbol"], "000001.SZ");
+    assert_eq!(body["stocks"][0]["symbol"], "000001.SZ");
     assert!(
         headers.contains_key(header::WARNING),
         "stale 响应要带 Warning 头"
