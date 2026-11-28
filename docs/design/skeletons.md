@@ -16,7 +16,7 @@
 | 6 | **exec-server**（执行后端可替换） | `roostbot-exec` | `ExecServer` trait、`ExecRequest/Result`（`ExecResult.denial` 携带结构化拒绝）、`LocalExecServer`（**拒绝执行**） | 本机进程后端（超时/杀进程组）；沙箱后端（UDS/HTTP）；文件系统抽象 | P1 |
 | 7 | **ThreadStore + HistoryProjection** ✅ | `roostbot-store` | `ThreadStore` trait、`ThreadEvent`、`MemoryThreadStore` / `PgThreadStore`（`items` 表 + 仓储）、`HistoryProjection::project(items, policy) -> Vec<Message>`（最近 20 turn / 100 消息，只在 user 边界切；reasoning/plan/approval/error 不进模型上下文） | `turns` 表；增量投影；压缩后的折叠规则；历史分页 | P1 |
 | 8 | **compaction 分层**（预算 ⟂ 摘要） | `roostbot-compaction` | `TokenBudget::plan`（纯函数，含 40k/15% 双阈值）、`Compactor` trait、`CompactionMode` | 摘要提示词与模型选择；失败回退；"压缩后再压缩" | P2 |
-| 9 | **code-mode**（脚本调工具） | `roostbot-code-mode` | `CodeRuntime` trait、`ScriptRequest/Result`、`ToolInvocation` 记录 | V8 运行时 **或** 远端沙箱运行时（选型未定）；工具注入；超时与资源限制 | P2 |
+| 9 | **code-mode**（脚本调工具） | 无独立 crate（实现于 `roostbot-tools::code_exec`） | —（未接线的骨架 crate 已在 #75 删除） | V8 运行时 **或** 远端沙箱运行时（选型未定）；`execute_code` 已是唯一入口 | P2 |
 | 10 | **Guardian**（危险动作二次复核） | `roostbot-policy` | `Guardian` trait、`Action`、`GuardianVerdict`、`PermissiveGuardian` | 由一个 agent 复核（需要 runtime）；与审批流串起来 | P3 |
 | 11 | **schema 导出**（类型不漂移） | — | 未开始 | `roostbot-server --dump-schema`（schemars → JSON Schema） | P0（半天） |
 | 15 | **线程级 goal**（目标 + 预算 + 自动续跑） | — | 未开始 | `Thread.goal` 持久化、get/create/update 三工具、jobs 续跑、预算硬闸 | P1 |
