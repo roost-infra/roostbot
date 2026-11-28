@@ -25,6 +25,12 @@ type LoadState = 'idle' | 'loading' | 'loaded' | 'error';
 interface WorkspaceImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   src?: string;
   alt?: string;
+  /**
+   * A fixed-size thumbnail (a chat attachment card): fill the box it is put
+   * in, and keep the loading/error states the size of that box instead of the
+   * prose image's 480×200 placeholder.
+   */
+  thumbnail?: boolean;
 }
 
 function ImageLoadFailed({ name }: { name: string | undefined }) {
@@ -36,7 +42,7 @@ function ImageLoadFailed({ name }: { name: string | undefined }) {
   );
 }
 
-function WorkspaceImage({ src, alt, ...props }: WorkspaceImageProps) {
+function WorkspaceImage({ src, alt, thumbnail = false, ...props }: WorkspaceImageProps) {
   const { t } = useTranslation();
   const [lightboxOpen, setLightboxOpen] = useState(false);
   // Safari draws a broken image as a small question mark and drops its alt text.
@@ -152,6 +158,19 @@ function WorkspaceImage({ src, alt, ...props }: WorkspaceImageProps) {
   }
 
   if (state === 'loading' || state === 'idle') {
+    if (thumbnail) {
+      return (
+        <span
+          className="animate-pulse"
+          style={{
+            display: 'block',
+            width: '100%',
+            height: '100%',
+            backgroundColor: 'var(--color-border-muted)',
+          }}
+        />
+      );
+    }
     return (
       <span
         className="rounded-lg my-2 animate-pulse"
@@ -167,6 +186,17 @@ function WorkspaceImage({ src, alt, ...props }: WorkspaceImageProps) {
   }
 
   if (state === 'error') {
+    if (thumbnail) {
+      return (
+        <span
+          className="text-[0.625rem] truncate block w-full text-center px-1"
+          style={{ color: 'var(--color-text-tertiary)' }}
+          title={normalizedPath}
+        >
+          {alt || normalizedPath.split('/').pop()}
+        </span>
+      );
+    }
     return <ImageLoadFailed name={normalizedPath.split('/').pop()} />;
   }
 

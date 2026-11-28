@@ -159,8 +159,8 @@ function MarketChartSurfaceInner({
   // Memoized so MarketChart's React.memo holds while the feed is idle: fresh
   // slot JSX each render would re-render the chart on every unrelated state tick.
   const toolbarLead = useMemo(
-    () => (compact ? <LegendLead symbol={symbol} quote={q} onSwitchSymbol={handleSwitchSymbol} /> : undefined),
-    [compact, symbol, q, handleSwitchSymbol],
+    () => (compact ? <LegendLead symbol={symbol} quote={q} wsStatus={wsStatus} onSwitchSymbol={handleSwitchSymbol} /> : undefined),
+    [compact, symbol, q, wsStatus, handleSwitchSymbol],
   );
   // The lead re-renders on every tick; the toolbar only needs to re-measure
   // when its width can have moved.

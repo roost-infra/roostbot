@@ -132,7 +132,7 @@ const StockHeader = ({ symbol, quote: q, chartMeta: _chartMeta, onToggleOverview
             <span className="stock-data-source stock-data-source--inline" tabIndex={0} aria-describedby={sourceDetailId}>
               <span className={`data-source-dot data-source-dot--${quoteDotState(q)}`} />
               <span className="data-source-label">
-                {status === 'live' ? quoteSessionText(t, q) : venueStatusLabel(symbol, quoteSessionText(t, q))}
+                {status === 'live' ? quoteSessionText(t, q, wsStatus) : venueStatusLabel(symbol, quoteSessionText(t, q, wsStatus))}
               </span>
               {status === 'live' && tickTime && <span className="data-source-time">{formatTickTime(tickTime)}</span>}
               <span className="data-source-tooltip" role="tooltip" id={sourceDetailId}>

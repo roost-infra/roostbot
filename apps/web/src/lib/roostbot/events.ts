@@ -29,6 +29,7 @@ export interface FrontendEvent {
 }
 
 const ASSISTANT = 'assistant' as const;
+const USER = 'user' as const;
 
 /** 助手正文增量。`handleTextContent` 只认 `content_type:"text"`。 */
 export function textChunk(content: string): FrontendEvent {
@@ -97,6 +98,71 @@ export function toolResult(item: RoostbotItem): FrontendEvent[] {
     status: item.ok === false ? 'error' : 'success',
     role: 'tool',
   }];
+}
+
+/** 一条用户消息携带的图片，落到用户气泡的 `attachments` 上。 */
+export interface UserImageAttachment {
+  /** 说明（用户/前端给的）优先，回落到文件名。 */
+  name: string;
+  /** `image/png` / `image/jpeg` / `image/webp`。 */
+  type: string;
+  /** 可按 `/api/v1/...` 读回的相对地址（后端给的空串表示没有）。 */
+  url: string;
+  /** 工作区相对路径；气泡用它做带鉴权的读回（`url` 直接进 `<img>` 没有 Bearer）。 */
+  path: string;
+  [field: string]: unknown;
+}
+
+/**
+ * 用户消息 item 里的 `images` → 气泡的 `attachments`。
+ *
+ * 后端只存引用（`{id, media_type, path, url, description, width, height}`），
+ * 前端历史回放处理器（`session/history/historyHandlers.ts`）读
+ * `metadata.attachments`，形状是 `{name, type, url}`。这里把两者接上：
+ * `path` 额外带上，让缩略图走工作区鉴权读回而不是裸 `<img src>`。
+ */
+export function userImageAttachments(item: RoostbotItem): UserImageAttachment[] {
+  const images = item.images;
+  if (!Array.isArray(images)) return [];
+  const out: UserImageAttachment[] = [];
+  for (const raw of images) {
+    const image = asRecord(raw);
+    const path = asString(image.path) ?? '';
+    const url = asString(image.url) ?? '';
+    // 没有读回地址的引用画不出来；宁可少画，也不发一个空附件。
+    if (!path && !url) continue;
+    const id = asString(image.id) ?? '';
+    const description = asString(image.description) ?? '';
+    const mediaType = asString(image.media_type) ?? 'image/png';
+    const name = description || (path || url).split('/').pop() || id || 'image';
+    out.push({
+      name,
+      type: mediaType,
+      url,
+      path,
+      ...(id ? { id } : {}),
+      ...(description ? { description } : {}),
+      ...(image.width !== undefined ? { width: image.width } : {}),
+      ...(image.height !== undefined ? { height: image.height } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * 用户消息 item → `user_message`（实时 steer 落库与历史回放共用）。
+ *
+ * 有图时把引用放进 `metadata.attachments`：历史回放的 `handleHistoryUserMessage`
+ * 就是从这个字段恢复气泡下方的缩略图；无图时保持旧形状（不带 metadata）。
+ */
+export function userMessage(item: RoostbotItem): FrontendEvent {
+  const attachments = userImageAttachments(item);
+  return {
+    event: 'user_message',
+    content: asString(item.text) ?? '',
+    role: USER,
+    ...(attachments.length > 0 ? { metadata: { attachments } } : {}),
+  };
 }
 
 /**

@@ -26,6 +26,7 @@ import {
   todoUpdate,
   toolCalls,
   toolResult,
+  userMessage,
   workflowStatus,
   type FrontendEvent,
 } from './events';
@@ -150,7 +151,9 @@ function projectItem(item: RoostbotItem): FrontendEvent[] {
     case 'tool_result':
       return toolResult(item);
     case 'user_message':
-      return [{ event: 'user_message', content: asString(item.text) ?? '', role: USER, metadata: {} }];
+      // 与实时投影同一形状：`userMessage` 把 item 的 `images` 透传成
+      // `metadata.attachments`，刷新后气泡下方的截图由历史处理器恢复。
+      return [userMessage(item)];
     case 'approval_request': {
       const decision = item.decision;
       // 已作答的审批在历史里不画卡片：答案由紧随的 tool_call_result 落定。

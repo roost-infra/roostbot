@@ -129,3 +129,60 @@ describe('history: shapes the live stream also produces', () => {
     expect(projectHistory([], 'thread-1').map((e) => e.event)).toEqual(['metadata', 'finish']);
   });
 });
+
+describe('history: user screenshots', () => {
+  const image = {
+    id: '019a-image',
+    media_type: 'image/png',
+    path: '.agents/uploads/019a-image.png',
+    url: '/api/v1/workspaces/ws-1/files/download?path=.agents/uploads/019a-image.png',
+    description: 'GOOGL 1D 图表',
+    width: 1280,
+    height: 720,
+  };
+
+  it('passes an image reference through as the bubble attachment', () => {
+    const events = projectHistory([
+      storedItem(1, 'user_message', { text: '看这张图', images: [image] }, { turn_id: 'turn-1' }),
+    ], 'thread-1');
+    const user = events.find((e) => e.event === 'user_message');
+    expect(user).toMatchObject({
+      content: '看这张图',
+      role: 'user',
+      metadata: {
+        attachments: [{
+          name: 'GOOGL 1D 图表',
+          type: 'image/png',
+          path: image.path,
+          url: image.url,
+          id: image.id,
+          description: image.description,
+          width: 1280,
+          height: 720,
+        }],
+      },
+    });
+  });
+
+  it('leaves a text-only message without an attachment list', () => {
+    const events = projectHistory([
+      storedItem(1, 'user_message', { text: 'hi' }, { turn_id: 'turn-1' }),
+    ], 'thread-1');
+    const user = events.find((e) => e.event === 'user_message');
+    expect(user?.metadata).toBeUndefined();
+  });
+
+  it('drops a reference with no readable location, and keeps the rest', () => {
+    const events = projectHistory([
+      storedItem(1, 'user_message', {
+        text: '看图',
+        images: [{ id: 'gone', media_type: 'image/png', path: '', url: '' }, image],
+      }, { turn_id: 'turn-1' }),
+    ], 'thread-1');
+    const attachments = (events.find((e) => e.event === 'user_message')?.metadata as {
+      attachments: Array<Record<string, unknown>>;
+    }).attachments;
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0].id).toBe('019a-image');
+  });
+});
