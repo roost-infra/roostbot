@@ -700,7 +700,7 @@ fn log_entry(room_id: Uuid, item: &Item, round: Option<&RoomRound>) -> Value {
 /// item → 一段可读正文。日志行与房间列表预览共用这一处，避免两边措辞漂移。
 fn item_content(item: &Item) -> String {
     match &item.kind {
-        ItemKind::UserMessage { text }
+        ItemKind::UserMessage { text, .. }
         | ItemKind::AgentMessage { text }
         | ItemKind::Reasoning { text }
         | ItemKind::Summary { text } => text.clone(),
@@ -852,6 +852,7 @@ pub async fn post_message(
         status: roostbot_protocol::item::ItemStatus::Completed,
         kind: ItemKind::UserMessage {
             text: content.to_owned(),
+            images: Vec::new(),
         },
     };
     let user_item_id = user_item.id;
@@ -895,6 +896,7 @@ pub async fn post_message(
                 turn_id,
                 history,
                 prompt: Some(content.to_owned()),
+                prompt_images: Vec::new(),
                 resume: Vec::new(),
                 model,
                 context_window,

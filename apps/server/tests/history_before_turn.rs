@@ -112,6 +112,7 @@ fn message(turn_id: TurnId, text: &str) -> Item {
         seq: None,
         kind: ItemKind::UserMessage {
             text: text.to_owned(),
+            images: Vec::new(),
         },
     }
 }

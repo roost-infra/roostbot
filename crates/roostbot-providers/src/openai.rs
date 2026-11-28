@@ -184,7 +184,9 @@ impl OpenAiCompatModel {
 fn to_sdk_message(message: &Message) -> Value {
     match message.role {
         Role::System => json!({"role": "system", "content": message.content}),
-        Role::User => json!({"role": "user", "content": message.content}),
+        // 无图 → 字符串（与加图片之前逐字节相同）；有图 → content parts。
+        // 形状由 `Message::wire_content` 唯一决定（前缀指纹也用它）。
+        Role::User => json!({"role": "user", "content": message.wire_content()}),
         Role::Tool => json!({
             "role": "tool",
             "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
@@ -518,7 +520,7 @@ pub(crate) fn map_openai_error(error: async_openai::error::OpenAIError) -> Model
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roostbot_agent::message::ToolCall;
+    use roostbot_agent::message::{MessageImage, ToolCall};
     use roostbot_agent::tool::ToolSpec;
 
     fn config() -> OpenAiCompatConfig {
@@ -637,6 +639,91 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["name"], "place_order");
         // provider 专属字段透传
         assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    /// 无图请求体**逐字节不变**：整个对象做快照（多/少一个字段都会失败）。
+    ///
+    /// 这是"图片是加性能力"的硬约束：老的文本请求不能因为 message 上多了
+    /// `images` 字段而出现 `content: []` / 空数组之类的形状漂移。
+    #[test]
+    fn body_without_images_is_byte_identical_to_the_old_shape() {
+        let model = model();
+        let request = ModelRequest {
+            system: Some("你是助理".to_owned()),
+            messages: vec![Message::user("下单")],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+        };
+        assert_eq!(
+            model.body(&request, false),
+            json!({
+                "model": "deepseek-chat",
+                "messages": [
+                    {"role": "system", "content": "你是助理"},
+                    {"role": "user", "content": "下单"},
+                ],
+                "stream": false,
+            })
+        );
+    }
+
+    /// 有图 → OpenAI 兼容 content parts：text + image_url（data URL 原样透传）。
+    #[test]
+    fn body_with_images_uses_content_parts() {
+        let model = model();
+        let request = ModelRequest {
+            system: None,
+            messages: vec![Message::user_with_images(
+                "GOOGL 1D 图表怎么样",
+                vec![MessageImage {
+                    media_type: "image/png".to_owned(),
+                    path: ".agents/uploads/a.png".to_owned(),
+                    description: "GOOGL 1D 图表".to_owned(),
+                    data_url: "data:image/png;base64,AAAA".to_owned(),
+                }],
+            )],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+        };
+        let body = model.body(&request, false);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "GOOGL 1D 图表怎么样"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ])
+        );
+        // 图片消息不改变请求的其它字段。
+        assert_eq!(body["model"], "deepseek-chat");
+        assert_eq!(body["stream"], false);
+    }
+
+    /// 图片 base64 不能经由 `Debug` 进日志（`ModelRequest` 也会被 tracing 打印）。
+    #[test]
+    fn debug_never_leaks_image_bytes() {
+        let request = ModelRequest {
+            system: None,
+            messages: vec![Message::user_with_images(
+                "看图",
+                vec![MessageImage {
+                    media_type: "image/png".to_owned(),
+                    path: ".agents/uploads/a.png".to_owned(),
+                    description: "图".to_owned(),
+                    data_url: "data:image/png;base64,c2VjcmV0".to_owned(),
+                }],
+            )],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+        };
+        let printed = format!("{request:?}");
+        assert!(
+            !printed.contains("c2VjcmV0"),
+            "图片字节进了 Debug: {printed}"
+        );
+        assert!(printed.contains(".agents/uploads/a.png"));
     }
 
     #[test]

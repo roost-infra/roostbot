@@ -147,7 +147,7 @@ async fn shared_thread(
 /// 审批请求不展示：它带工作区路径与待决动作，属于会话内部状态。
 fn anonymous_item(item: &Item) -> Option<Value> {
     let value = match &item.kind {
-        ItemKind::UserMessage { text } => json!({ "type": "user_message", "text": text }),
+        ItemKind::UserMessage { text, .. } => json!({ "type": "user_message", "text": text }),
         ItemKind::AgentMessage { text } => json!({ "type": "agent_message", "text": text }),
         ItemKind::Reasoning { text } => json!({ "type": "reasoning", "text": text }),
         ItemKind::ToolCall { name, args, .. } => {

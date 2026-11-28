@@ -607,6 +607,7 @@ mod seq_tests {
             seq: None,
             kind: ItemKind::UserMessage {
                 text: text.to_owned(),
+                images: Vec::new(),
             },
         }
     }
@@ -647,7 +648,7 @@ mod seq_tests {
 
         // 更新第一条：seq 不变，不会消耗新序号
         let mut updated = first;
-        if let ItemKind::UserMessage { text } = &mut updated.kind {
+        if let ItemKind::UserMessage { text, .. } = &mut updated.kind {
             text.push_str("（改）");
         }
         store

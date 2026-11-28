@@ -345,7 +345,10 @@ impl WireMapper {
                 // steering 已追加进本步上下文：**先落 UserMessage item**（历史真相），
                 // 再发回执。item id 用收件箱行 id，202 的 `inbox_id` 因此能对上。
                 if *disposition == roostbot_agent::inbox::InboxDisposition::Steered {
-                    let kind = ItemKind::UserMessage { text: text.clone() };
+                    let kind = ItemKind::UserMessage {
+                        text: text.clone(),
+                        images: Vec::new(),
+                    };
                     out.push(self.frame(Notification::ItemCompleted {
                         item: self.item(*item_id, ItemStatus::Completed, kind),
                     }));
@@ -855,7 +858,7 @@ mod tests {
         assert_eq!(item.status, ItemStatus::Completed);
         assert!(matches!(
             &item.kind,
-            ItemKind::UserMessage { text } if text == "再去看看资产负债表"
+            ItemKind::UserMessage { text, .. } if text == "再去看看资产负债表"
         ));
         // 落库由 `roostbot-api` 的 HubSink 完成（它对 ItemCompleted 一律入队）；
         // 这里只断言映射层产出的 item 形状正确。

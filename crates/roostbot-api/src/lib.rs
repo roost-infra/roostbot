@@ -21,6 +21,7 @@ mod conversation;
 pub mod demo_model;
 pub mod error;
 pub mod frame_bus;
+mod images;
 pub mod inbox;
 pub mod integrations;
 pub mod market;

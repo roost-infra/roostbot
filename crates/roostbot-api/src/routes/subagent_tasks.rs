@@ -951,6 +951,7 @@ mod tests {
                 fixture.turn,
                 ItemKind::UserMessage {
                     text: "查一下".into(),
+                    images: Vec::new(),
                 },
             ),
             item(
@@ -1035,6 +1036,7 @@ mod tests {
                     fixture.turn,
                     ItemKind::UserMessage {
                         text: format!("m{index}"),
+                        images: Vec::new(),
                     },
                 )
             })

@@ -238,7 +238,12 @@ pub(crate) async fn load_history(
         .thread
         .load_tail(thread_id, roostbot_store::PROJECTION_WINDOW_ITEMS)
         .await?;
-    let history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+    let mut history = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
+    // 图片引用 → data URL：只解析最近 N 张（`images::MAX_CONTEXT_IMAGES`），
+    // 老图只留引用（前端仍可显示）。投影层不读文件，这一层负责 IO。
+    if let Some(thread) = &stored.thread {
+        crate::images::resolve_history_images(state, thread.workspace_id, &mut history).await;
+    }
     // turn_index 只用于展示序号；窗口外的 turn 数不重要，取"至少这么多"即可。
     let turn_index = u32::try_from(stored.turns.len())
         .unwrap_or(u32::MAX)
@@ -295,6 +300,11 @@ pub(crate) struct RunStart {
     pub history: Vec<Message>,
     /// 用户这一轮说的话；`None` = **续跑回合**（不追加 user 消息）。
     pub prompt: Option<String>,
+    /// 随本轮 user 消息进上下文的图片（data URL 已编好）。空 = 纯文本。
+    ///
+    /// 与 `prompt` 同时存在：图片属于**当前回合**，不进 prefix 缓存里的系统消息；
+    /// 下一轮由 `load_history` 从 item 引用重新解析（只带最近 N 张）。
+    pub prompt_images: Vec<roostbot_agent::message::MessageImage>,
     /// 续跑开头要补结果的工具调用（审批作答后）；空 = 普通回合。
     pub resume: Vec<roostbot_agent::engine::ResumeCall>,
     pub model: Arc<dyn Model>,
@@ -385,6 +395,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         turn_id,
         history,
         prompt,
+        prompt_images,
         resume,
         model,
         context_window,
@@ -701,7 +712,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 模型循环前补上这次的 `tool` 结果（见 `Engine::with_resume_calls`）。
         let mut messages = history;
         if let Some(prompt) = prompt {
-            messages.push(Message::user(prompt));
+            messages.push(Message::user_with_images(prompt, prompt_images));
         }
 
         let (result, next_turn) = {
@@ -1053,6 +1064,7 @@ mod tests {
             status: ItemStatus::Completed,
             kind: ItemKind::UserMessage {
                 text: prompt.to_owned(),
+                images: Vec::new(),
             },
         };
         persist_turn_start(state, thread_id, run_id, turn, Some(user_item))
@@ -1067,6 +1079,7 @@ mod tests {
                 turn_id,
                 history,
                 prompt: Some(prompt.to_owned()),
+                prompt_images: Vec::new(),
                 resume: Vec::new(),
                 model,
                 context_window: 128_000,
