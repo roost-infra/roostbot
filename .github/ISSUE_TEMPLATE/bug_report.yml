@@ -1,0 +1,19 @@
+name: Bug
+description: 行为与预期不符
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: {label: 现象, description: 发生了什么，贴日志/截图}
+    validations: {required: true}
+  - type: textarea
+    id: expect
+    attributes: {label: 预期}
+    validations: {required: true}
+  - type: textarea
+    id: repro
+    attributes: {label: 复现步骤, description: 请求路径 / 页面 / 命令}
+    validations: {required: true}
+  - type: input
+    id: env
+    attributes: {label: 环境, description: 分支 + commit + 部署方式}

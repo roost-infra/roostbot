@@ -1,0 +1,7 @@
+# 默认由仓库维护者 review。
+* @JingxuanC
+
+# 契约与迁移是高危区，单独标出。
+/contract/            @JingxuanC
+/crates/roostbot-db/  @JingxuanC
+/docs/adr/            @JingxuanC

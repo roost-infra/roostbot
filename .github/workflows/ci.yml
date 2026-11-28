@@ -4,13 +4,19 @@ on:
   push: { branches: [main] }
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
 jobs:
-  test:
+  rust:
+    name: rust (fmt / clippy / test)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
@@ -22,19 +28,8 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --workspace --release
 
-  pg:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.92.0
-      - uses: Swatinem/rust-cache@v2
-      # 真库冒烟：脚本自己起 postgres:16 容器、跑 0001..N 迁移、
-      # 断言 52 张表 / 13 个唯一索引 / 6 条外键 / 47 条端到端，最后清理容器。
-      # 它覆盖的是"内存模式永远测不出"的那类缺陷（部分唯一索引、seq 起点、跨批次外键）。
-      - run: bash scripts/pg-smoke.sh
-
   contract:
+    name: contract (routes / coverage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,8 +41,46 @@ jobs:
       # 2) 前端契约的缺口必须在预算内
       - run: NODE_NO_WARNINGS=1 node scripts/check-contract.mjs
 
+  pg:
+    name: pg (migrations / smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      # 真库冒烟：脚本自己起 postgres:16 容器、跑 0001..N 迁移，
+      # 断言 52 张表 / 13 个唯一索引 / 6 条外键 / 47 条端到端，最后清理容器。
+      - run: bash scripts/pg-smoke.sh
+
   deny:
+    name: deny (licenses / advisories)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  web:
+    name: web (typecheck / build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.6.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      # 已知：`pnpm test`（vitest 全量）在本仓基线红（jsdom 默认环境缺失，
+      # 见 docs/design/web-adaptation-todo.md）。修好后把这一行取消注释，
+      # 并把 `web` 提升为必需检查。
+      # - run: pnpm test
