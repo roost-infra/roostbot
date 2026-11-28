@@ -1,0 +1,21 @@
+{
+  "name": "alternative-data",
+  "description": "X post search (x_api) and anti-bot web scraping (scrape), both stdio servers that call dsalpha's shared mcp_servers package.",
+  "enabled": false,
+  "requires": ["uv", "Python 3.11+", "mcp", "scrapling", "httpx", "X_BEARER_TOKEN for x_api"],
+  "reason": "Needs uv, Python and scrapling, plus an X bearer token for x_api. Neither the dependencies nor the token ship with this repo, so the preset stays disabled.",
+  "servers": {
+    "x_api": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/alternative_data/x_mcp_server.py"],
+      "env": {}
+    },
+    "scrape": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/alternative_data/scrape_mcp_server.py"],
+      "env": {}
+    }
+  }
+}

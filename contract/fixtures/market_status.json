@@ -1,0 +1,22 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/lib/marketUtils.ts::MarketStatusData / fetchMarketStatus 与 apps/web/src/pages/MarketView/hooks/useStockData.ts，不是从后端生成）。`GET /market-data/market-status` 是数据接口（走代理 / 原生，统一信封摊平），前端读 market / afterHours / earlyHours 决定会话切分。",
+  "endpoint": "GET /api/v1/market-data/market-status",
+  "source": "apps/web/src/lib/marketUtils.ts::MarketStatusData, fetchMarketStatus（读 market/afterHours/earlyHours）；docs/design/market-data.md §3",
+  "required": {
+    "market": "open",
+    "afterHours": false,
+    "earlyHours": false,
+    "serverTime": "2026-01-01T09:30:00-05:00",
+    "timezone": "America/New_York",
+    "exchanges": {
+      "NASDAQ": "open"
+    },
+    "as_of": null,
+    "stale": false,
+    "source": "upstream"
+  },
+  "optional": {
+    "$comment": "MarketStatusData 有 [key: string]: unknown，额外键（cn / currencies / nextChangeAt …）不限制。market 的取值由数据源定义（open / closed / pre / post 等），前端只与 afterHours / earlyHours 组合判断。",
+    "other_fields": ["cn", "currencies", "nextChangeAt"]
+  }
+}

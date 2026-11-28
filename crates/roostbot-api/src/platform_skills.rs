@@ -100,13 +100,49 @@ macro_rules! platform_skill {
 /// 内置技能清单。顺序 = 展示顺序（列表出口会按名字再排一次）。
 pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     platform_skill!("3-statements"),
+    platform_skill!("a-share-dragon-tiger"),
+    platform_skill!("a-share-fundamentals"),
+    platform_skill!("a-share-limit-up"),
+    platform_skill!("a-share-market-review"),
+    platform_skill!("browser"),
+    platform_skill!("catalyst-calendar"),
     platform_skill!("chart-annotation"),
+    platform_skill!("check-deck"),
+    platform_skill!("check-model"),
     platform_skill!("company-profile"),
+    platform_skill!("competitive-analysis"),
+    platform_skill!("comps-analysis"),
+    platform_skill!("dcf-model"),
+    platform_skill!("docx"),
     platform_skill!("earnings-analysis"),
     platform_skill!("earnings-preview"),
+    platform_skill!("html-report"),
+    platform_skill!("idea-generation"),
+    platform_skill!("impact-analysis"),
+    platform_skill!("initiating-coverage"),
+    platform_skill!("inline-widget"),
+    platform_skill!("interactive-dashboard"),
+    platform_skill!("langalpha-doc"),
+    platform_skill!("market-regime"),
     platform_skill!("market-watch"),
+    platform_skill!("model-update"),
     platform_skill!("morning-note"),
+    platform_skill!("onboarding"),
+    platform_skill!("pdf"),
+    platform_skill!("portfolio-diagnosis"),
+    platform_skill!("pptx"),
     platform_skill!("research-conventions"),
+    platform_skill!("run-workflow"),
+    platform_skill!("sec-filing-review"),
+    platform_skill!("sec-ownership"),
+    platform_skill!("sector-overview"),
+    platform_skill!("sepa-trend-template"),
+    platform_skill!("thesis-tracker"),
+    platform_skill!("trade-pitch"),
+    platform_skill!("ui-design"),
+    platform_skill!("web-scraping"),
+    platform_skill!("x-api"),
+    platform_skill!("xlsx"),
 ];
 
 /// 按名字取一份内置技能（大小写不敏感，与技能名的作用域规则一致）。
@@ -131,10 +167,10 @@ pub fn names_lower() -> std::collections::HashSet<String> {
 mod tests {
     use super::*;
 
-    /// 8 个资产都在，名字唯一，frontmatter 与常量表的 `name` 一致。
+    /// 44 个资产都在，名字唯一，frontmatter 与常量表的 `name` 一致。
     #[test]
-    fn eight_assets_are_embedded_and_named_consistently() {
-        assert_eq!(PLATFORM_SKILLS.len(), 8);
+    fn all_assets_are_embedded_and_named_consistently() {
+        assert_eq!(PLATFORM_SKILLS.len(), 44);
         let mut seen = std::collections::HashSet::new();
         for skill in PLATFORM_SKILLS {
             assert!(seen.insert(skill.name), "技能名重复: {}", skill.name);
@@ -149,13 +185,49 @@ mod tests {
         }
         let expected = [
             "3-statements",
+            "a-share-dragon-tiger",
+            "a-share-fundamentals",
+            "a-share-limit-up",
+            "a-share-market-review",
+            "browser",
+            "catalyst-calendar",
             "chart-annotation",
+            "check-deck",
+            "check-model",
             "company-profile",
+            "competitive-analysis",
+            "comps-analysis",
+            "dcf-model",
+            "docx",
             "earnings-analysis",
             "earnings-preview",
+            "html-report",
+            "idea-generation",
+            "impact-analysis",
+            "initiating-coverage",
+            "inline-widget",
+            "interactive-dashboard",
+            "langalpha-doc",
+            "market-regime",
             "market-watch",
+            "model-update",
             "morning-note",
+            "onboarding",
+            "pdf",
+            "portfolio-diagnosis",
+            "pptx",
             "research-conventions",
+            "run-workflow",
+            "sec-filing-review",
+            "sec-ownership",
+            "sector-overview",
+            "sepa-trend-template",
+            "thesis-tracker",
+            "trade-pitch",
+            "ui-design",
+            "web-scraping",
+            "x-api",
+            "xlsx",
         ];
         let actual: Vec<&str> = PLATFORM_SKILLS.iter().map(|skill| skill.name).collect();
         assert_eq!(actual, expected);
@@ -200,9 +272,25 @@ mod tests {
         assert!(skill.content.len() > body.len());
     }
 
-    /// 没有公开的互联网工具名残留：资产里不能出现本部署不存在的工具。
+    /// 把 Availability 段切掉：那一节**就是**用来说"没有这个工具"的，检查要跳过它。
+    fn without_availability(body: &str) -> String {
+        const HEADING: &str = "## Availability in this deployment";
+        let Some(start) = body.find(HEADING) else {
+            return body.to_owned();
+        };
+        let after = &body[start + HEADING.len()..];
+        let end = after
+            .find("\n## ")
+            .map_or(body.len(), |i| start + HEADING.len() + i);
+        format!("{}{}", &body[..start], &body[end..])
+    }
+
+    /// Availability 之外不能出现本部署不存在的工具名：正文只能讲真能调用的东西。
+    ///
+    /// 缺口写进 Availability 是**要求**（取不到就直说），所以检查必须先切掉那一节；
+    /// 切掉之后还出现名字，就是在正文里假装能调用。
     #[test]
-    fn assets_do_not_reference_missing_tools() {
+    fn assets_do_not_claim_missing_tools_outside_availability() {
         const MISSING: &[&str] = &[
             "WebSearch",
             "WebFetch",
@@ -216,13 +304,30 @@ mod tests {
             "spawn_subagent",
         ];
         for skill in PLATFORM_SKILLS {
+            let body = without_availability(skill.body());
             for needle in MISSING {
                 assert!(
-                    !skill.content.contains(needle),
-                    "{} 仍引用不存在的工具 {needle}",
+                    !body.contains(needle),
+                    "{} 在 Availability 之外仍引用不存在的工具 {needle}",
                     skill.name
                 );
             }
+        }
+    }
+
+    /// 迁进来的技能都要说清"本部署没有什么"：没有 Availability 段的资产必须
+    /// 一个不存在的工具都不提（老的 8 个就是这种形态）。
+    #[test]
+    fn every_skill_names_its_gaps_or_claims_nothing() {
+        for skill in PLATFORM_SKILLS {
+            let claims_gaps = skill.content.contains("## Availability in this deployment");
+            let body = without_availability(skill.body());
+            let mentions_pack_files = body.contains("(not shipped here)");
+            assert!(
+                claims_gaps || !mentions_pack_files,
+                "{} 引用了未随二进制发布的附件，却没有 Availability 段",
+                skill.name
+            );
         }
     }
 }

@@ -1017,10 +1017,10 @@ fn component_kinds_are_skill_and_mcp_only() {
 
 // ------------------------------------------------------------ 6. 市场
 
+/// issue #34：目录改为编进二进制的 9 个 dsalpha 包；前端读 `entries`。
 #[tokio::test]
-async fn marketplace_without_file_is_an_empty_catalog() {
+async fn marketplace_lists_the_nine_bundled_packs() {
     let h = Harness::new();
-    assert!(!h.marketplace.exists(), "夹具默认没有清单文件");
     let response = call(
         &h.app,
         Method::GET,
@@ -1029,20 +1029,43 @@ async fn marketplace_without_file_is_an_empty_catalog() {
         Some(ALICE),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK, "空目录不是 503");
+    assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
-    assert_eq!(body["plugins"], json!([]));
-    assert_eq!(body["source"], "static");
+    assert_eq!(body["configured"], json!(true));
+    assert_eq!(body["source"], "bundled", "source 从 static 改为 bundled");
+    assert!(
+        body.get("plugins").is_none(),
+        "前端读 entries；旧 plugins 键已废弃: {body}"
+    );
+    let entries = body["entries"].as_array().expect("entries 必须是数组");
+    assert_eq!(entries.len(), 9, "9 个包必须全部出现: {body}");
+    for entry in entries {
+        assert!(
+            entry["name"].as_str().is_some_and(|name| !name.is_empty()),
+            "缺 name: {entry}"
+        );
+        assert!(
+            entry["description"]
+                .as_str()
+                .is_some_and(|description| !description.is_empty()),
+            "缺 description: {entry}"
+        );
+        assert!(
+            entry["source_url"]
+                .as_str()
+                .is_some_and(|source| source.contains("/plugins/")),
+            "缺 source_url: {entry}"
+        );
+        assert_eq!(entry["installed"], json!(false));
+    }
 }
 
+/// 旧的 `ROOSTBOT_MARKETPLACE_FILE` / `marketplace.json` 不再参与响应：
+/// issue #34 之后目录是编进二进制的，运维放的文件不会改变市场内容。
 #[tokio::test]
-async fn marketplace_reads_the_static_file() {
+async fn legacy_marketplace_file_is_ignored() {
     let h = Harness::new();
-    std::fs::write(
-        &h.marketplace,
-        r#"[{"name":"market-brief","version":"1.0.0","description":"简报"}]"#.as_bytes(),
-    )
-    .expect("写市场清单");
+    std::fs::write(&h.marketplace, br#"[{"name":"legacy","version":"1.0.0"}]"#).expect("写旧清单");
     let body = body_json(
         call(
             &h.app,
@@ -1054,26 +1077,15 @@ async fn marketplace_reads_the_static_file() {
         .await,
     )
     .await;
-    assert_eq!(body["plugins"][0]["name"], "market-brief");
-    assert_eq!(body["plugins"][0]["version"], "1.0.0");
-}
-
-#[tokio::test]
-async fn broken_marketplace_file_is_500_not_an_empty_catalog() {
-    let h = Harness::new();
-    std::fs::write(&h.marketplace, b"{not json").expect("写坏清单");
-    let response = call(
-        &h.app,
-        Method::GET,
-        "/api/v1/marketplace",
-        None,
-        Some(ALICE),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        body_json(response).await["detail"]["code"],
-        "marketplace_invalid"
+    assert_eq!(body["source"], "bundled");
+    assert_eq!(body["entries"].as_array().map(Vec::len), Some(9));
+    assert!(
+        body["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .all(|entry| entry["name"] != "legacy"),
+        "旧文件不应出现在内置目录里: {body}"
     );
 }
 

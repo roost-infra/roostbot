@@ -152,3 +152,18 @@ python3 -c "import sys; sys.path.insert(0,'/tmp/ws/.agents'); from tools.demo im
 | modern `server/discover` 协商 | 不做，直接 legacy `initialize` | demo/绝大多数 server 都支持；可后置 |
 | 机器级 `_internal` 并集 / union ledger | ✅ T3 已做：`.agents/.internal/tools/` + `.union.json` 账本 | 沙箱内 flock reconcile |
 | `${VAR}` 从进程环境解析（builtin） | 不做 | 我们只有用户 server，统一 vault-only |
+
+## 8. 迁移自 dsalpha 的包清单（issue #34）
+
+- `assets/mcp/<pack>.json`（`a-share` / `alternative_data` /
+  `langalpha_market_data` / `sec-filings` / `yfinance`）是**包清单**：一个文件
+  挂该包的全部 stdio server（`transport` / `command` / `args` / `env`），带
+  `enabled` / `requires` / `reason`。它们没有顶层 `transport`，所以
+  `mcp_presets::load_presets` 会把它们跳过，不会误进工具面。
+- `assets/mcp/servers/<pack>/` 是从 dsalpha 拷来的 Python 入口文件，**不能
+  单独运行**（依赖 dsalpha 仓库根的 `mcp_servers/` / `data_client/` 等包），
+  依赖与启动命令见各子目录 README。
+- 5 个包全部 `"enabled": false`：本仓没有这些 Python/Node 依赖与 key。
+  `GET /api/v1/mcp/presets` 会列出它们并带 `disabled_reason`；禁用的预设
+  **不注册、不拨号**。包 / 工具数 / 技能数 / 缺什么的完整表见
+  `docs/design/mcp-connectors.md` §11。

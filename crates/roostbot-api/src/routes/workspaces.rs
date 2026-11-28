@@ -328,6 +328,22 @@ pub(crate) fn workspace_composite_fs(
     scopes: &[String],
     skills: Option<&[String]>,
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
+    workspace_composite_fs_with_default(state, principal, workspace, scopes, skills, None)
+}
+
+/// 同 [`workspace_composite_fs`]，但允许替换**默认后端**（工作区目录本身）。
+///
+/// 远端 provider（daytona）的回合里，工作区文件在沙箱里：默认后端换成
+/// [`roostbot_tools::SandboxFs`]，`.agents/*` 挂载点仍走宿主（记忆/技能不在沙箱里）。
+/// HTTP 用户面永远传 `None`（host 是权威副本，见模块文档的边界）。
+pub(crate) fn workspace_composite_fs_with_default(
+    state: &AppState,
+    principal: &Principal,
+    workspace: &Workspace,
+    scopes: &[String],
+    skills: Option<&[String]>,
+    default_backend: Option<Arc<dyn FileSystem>>,
+) -> Result<Arc<dyn FileSystem>, ApiError> {
     let backend = workspace_backend(state, workspace)?;
     // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
     let writable = !matches!(workspace.access, WorkspaceAccess::ReadOnly);
@@ -386,11 +402,8 @@ pub(crate) fn workspace_composite_fs(
         workspace_mount,
         Mount::new(SKILLS_PREFIX, Arc::new(skill_fs)),
     ];
-    Ok(Arc::new(CompositeFs::new(
-        Arc::new(backend),
-        mounts,
-        writable,
-    )))
+    let default: Arc<dyn FileSystem> = default_backend.unwrap_or_else(|| Arc::new(backend));
+    Ok(Arc::new(CompositeFs::new(default, mounts, writable)))
 }
 
 /// **用户面**的工作区文件系统：记忆层与技能都按全量挂载（不做身份裁剪）。

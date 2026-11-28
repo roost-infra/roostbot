@@ -38,7 +38,7 @@ use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::Principal;
 use crate::bot_resolver;
 use crate::error::ApiError;
-use crate::routes::workspaces::workspace_composite_fs;
+use crate::routes::workspaces::workspace_composite_fs_with_default;
 use crate::runs::RunHub;
 use crate::state::AppState;
 use crate::stream_metrics::{MetricsRecorder, TimedModel, timed_tools};
@@ -976,7 +976,59 @@ async fn turn_workspace_fs(
     };
     let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
     let principal = Principal { user_id };
-    match workspace_composite_fs(state, &principal, &workspace, scopes, Some(skills)) {
+    // daytona 的容器里没有宿主工作区目录（issue #32）：文件工具的默认后端换成
+    // 沙箱执行器，`.agents/*` 仍挂宿主（记忆/技能是控制面的数据，不在沙箱里）。
+    // docker / local 保持 `LocalFs`（bind mount 与同路径语义不变）。
+    let sandbox_backend: Option<Arc<dyn FileSystem>> = match state.sandbox.as_ref() {
+        Some(provider)
+            if state.exec.is_none()
+                && provider.kind() == roostbot_exec::SandboxProviderKind::Daytona =>
+        {
+            let host_root = state.workspace_root(&workspace);
+            let sandbox_root = crate::sandbox::default_cwd(
+                roostbot_exec::SandboxProviderKind::Daytona,
+                &host_root,
+            );
+            let server = crate::sandbox::lazy_exec_server(
+                state,
+                workspace.id,
+                workspace.owner_id.clone(),
+                workspace.dir_name.clone(),
+            );
+            let policy = match workspace.access {
+                roostbot_protocol::workspace::WorkspaceAccess::ReadOnly => {
+                    roostbot_policy::SandboxPolicy::ReadOnly {
+                        network_access: false,
+                    }
+                }
+                roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite => {
+                    roostbot_policy::SandboxPolicy::WorkspaceWrite {
+                        writable_roots: vec![sandbox_root.clone()],
+                        network_access: false,
+                        excluded: Vec::new(),
+                    }
+                }
+                roostbot_protocol::workspace::WorkspaceAccess::Full => {
+                    roostbot_policy::SandboxPolicy::DangerFullAccess
+                }
+            };
+            Some(Arc::new(roostbot_tools::SandboxFs::new(
+                server,
+                host_root,
+                sandbox_root,
+                policy,
+            )) as Arc<dyn FileSystem>)
+        }
+        _ => None,
+    };
+    match workspace_composite_fs_with_default(
+        state,
+        &principal,
+        &workspace,
+        scopes,
+        Some(skills),
+        sandbox_backend,
+    ) {
         Ok(fs) => Some(fs),
         Err(err) => {
             tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");
@@ -1539,6 +1591,73 @@ mod tests {
                 "tool_call_id": null,
             })],
             "没有技能时消息形状必须与改动前完全一致"
+        );
+    }
+
+    /// 新迁进来的技能（dcf-model / sec-filing-review）走同一条注入路径：
+    /// 尾部那条临时消息里带着真实资产正文与它的 Availability 段。
+    #[tokio::test]
+    async fn newly_migrated_skills_inject_their_real_bodies() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let thread_id = ThreadId::now();
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("模型框架搭好了".to_owned()),
+            ..ModelResponse::default()
+        }]));
+        // 空工作区路径 = 直接命中编译期内置资产（与线上第一次发送同一状态）。
+        let skills = crate::message_skills::resolve(
+            std::path::Path::new("/nonexistent-skills-workspace"),
+            &["dcf-model".to_owned(), "sec-filing-review".to_owned()],
+        )
+        .expect("两个内置技能都可解析");
+        assert_eq!(skills.len(), 2);
+
+        start_with_skills(
+            &state,
+            thread_id,
+            "搭一个 DCF 框架",
+            1,
+            Vec::new(),
+            model.clone(),
+            skills,
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        let shape = wire_shape(&requests[0]);
+        assert_eq!(shape.len(), 2, "user 消息 + 技能临时消息: {shape:?}");
+        let injected = shape[1]["content"].as_str().expect("技能正文");
+        assert!(
+            injected.starts_with("<skill name=\"dcf-model\">"),
+            "{injected:.80}"
+        );
+        assert!(
+            injected.contains("# DCF Model Builder"),
+            "dcf-model 正文进来了"
+        );
+        assert!(injected.contains("<skill name=\"sec-filing-review\">"));
+        assert!(
+            injected.contains("# SEC Filing Review"),
+            "sec-filing-review 正文进来了"
+        );
+        assert!(
+            injected.contains("## Availability in this deployment"),
+            "迁移资产必须带着缺口说明进上下文"
+        );
+        assert!(injected.ends_with("</skill>"));
+
+        let stored = store.load(thread_id).await.expect("读线程");
+        assert!(
+            !stored.items.iter().any(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } => text.contains("<skill"),
+                ItemKind::SystemMessage { text } => text.contains("<skill"),
+                _ => false,
+            }),
+            "技能正文不进历史"
         );
     }
 

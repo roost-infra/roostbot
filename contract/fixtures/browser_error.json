@@ -1,0 +1,14 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/api/client.ts 的 ApiError，不是从后端生成）。`POST .../browser-quality` 属于浏览器批次、本批**没做**：501 desktop_unsupported（与 desktop_unavailable 区分：那个是能力按部署/机器不存在，这个是功能整体暂缓）。前端按码隐藏入口，不伪造响应。",
+  "endpoint": "POST /api/v1/computers/{computer_id}/browser-quality",
+  "source": "apps/web/src/api/client.ts::ApiError（detail.message）；错误码见 crates/roostbot-api/src/error/computer.rs 的 desktop_unsupported",
+  "required": {
+    "detail": {
+      "code": "desktop_unsupported",
+      "hint": null
+    }
+  },
+  "optional": {
+    "$comment": "hint 文案会变，不锁字面值。"
+  }
+}

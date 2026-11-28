@@ -413,3 +413,83 @@ provider 层不动，这一节记录**谁在调它、取舍是什么**。代码�
    （`thread.begin_run` 写入，回合结束不回删）。
 3. **`AppState.exec` 是单进程执行器**：`ExecRequest` 没有 workspace 字段，一个全局
    执行器无法在多工作区之间路由，所以 docker/daytona 的回合走"每回合解析"。
+
+---
+
+## 9. 宿主路径与沙箱路径（issue #32）
+
+### 问题
+
+docker 把宿主工作区 **bind mount** 到容器的 `/workspace`：宿主路径与容器路径
+是同一份文件。Daytona 是**远端容器**，里面没有 `/tmp/roostbot-.../workspaces/...`
+这类宿主目录。把宿主路径直接作为 toolbox `process/execute` 的 `cwd` 会得到：
+
+```
+fork/exec /usr/bin/bash: no such file or directory
+```
+
+即使 `uname -a` 本身能跑，因为失败发生在启动 shell 之前的 `chdir`。
+
+### 约定
+
+| provider | 工作区在沙箱里的根 | cwd 口径 |
+|---|---|---|
+| local | 宿主路径 | 宿主路径 |
+| docker | bind mount 的 `/workspace` | `/workspace` |
+| daytona | `ROOSTBOT_DAYTONA_ROOT`（默认 `/home/workspace`）下按工作区目录名分层：`/home/workspace/<dir>` | 映射后的沙箱路径 |
+
+映射是**纯函数**（`roostbot_exec::map_workspace_path`）：宿主根之下 → 沙箱根之下；
+工作区之外的宿主路径（工具临时文件等）不映射。两个 trait 都加了默认方法
+`map_path(host) -> Option<String>`（默认 `None` = 不映射，docker/local 不变），
+daytona 覆盖它。
+
+### 工作区同步（只做上行）
+
+`DaytonaProvider::create` 等待沙箱 Ready 后，把 `SandboxSpec.mounts[0].0`
+（宿主工作区根）的目录树上传到 `/home/workspace/<dir>`：
+
+- 端点：toolbox `POST /files/bulk-upload`（multipart `files[i].path` /
+  `files[i].file`，与 Python SDK `DaytonaSandboxFs.upload_files` 的字段一致；
+  逐文件版本是 `upload-v2`）；
+- 跳过 `.git` / `node_modules` / `target` / `.agents`；
+- 跳过大于 8 MiB 的单个文件，单次同步上限 2000 个文件 / 64 MiB；
+- 二进制按原字节上传；
+- **按沙箱 id 去重**：同一进程里同一沙箱只上传一次；上传失败会把 id 从已同步
+  集合里删掉，下个回合的 `create` 重试。
+
+如果映射后的 `cwd` / 写文件的父目录在沙箱里还不存在，执行器先发一次
+`mkdir -p -- <dir>`（同一目录只发一次），再发真正的命令。
+
+### 文件工具
+
+daytona 回合里，`read_file` / `write_file` / `list_dir` 的默认后端从宿主
+`LocalFs` 换成 `roostbot_tools::SandboxFs`：相对路径先做与 `cwd` **同一个**映射，
+再走 [`ExecServer`] 的 `read_file` / `write_file` / `list`。`.agents/*` 挂载点仍
+指向宿主（记忆/技能是控制面的数据，不进沙箱）。docker / local 不变。
+
+### 已知限制
+
+1. **只做上行，不做回传**：回合结束不把沙箱里的新文件下载回宿主（TODO：
+   `/files/bulk-download` + 冲突策略）。因此 HTTP 文件面 / 制品 / PTC 产物对比
+   暂时看不到 agent 在 daytona 沙箱里新写的文件。
+2. **`execute_code`（PTC）** 仍然把 `code.py` / SDK 写到宿主工作区后按沙箱路径
+   执行；daytona 上这些文件没有被上传，属于后续工作。`run_command` 与文件工具
+   是本 issue 的范围。
+3. 同步是"尽力而为的快照"，不是双向同步：宿主在回合中改文件不会实时进沙箱
+   （下一次 `create` 且进程内未同步过时才会重传）。
+4. 工作区目录名会做安全字符替换（`a b` → `a_b`）；同一沙箱只装一个工作区，
+   不会撞名。
+
+### 配置
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `ROOSTBOT_DAYTONA_ROOT` | `/home/workspace` | 沙箱里工作区的根目录（映射目标与上传落点） |
+
+### 离网验证
+
+`crates/roostbot-sandbox/src/daytona.rs` 的测试用 `fake_http` 起假 toolbox，
+断言 cwd 映射、拒绝工作区外路径、上传文件列表（含二进制与跳过规则）、
+与 `files/download` / `upload-v2` 的路径映射；`roostbot-tools` 的
+`fs::sandbox` 测试断言 `write_file report.md` 实际调用的是
+`/home/workspace/<dir>/report.md`。

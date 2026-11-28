@@ -1,0 +1,17 @@
+{
+  "name": "sec-filings",
+  "description": "SEC EDGAR filings through @cyanheads/secedgar-mcp-server (stdio, launched with npx).",
+  "enabled": false,
+  "requires": ["npx", "Node.js 20+", "outbound network"],
+  "reason": "Needs npx and Node.js to run a third-party package the repo does not vendor, so the preset stays disabled.",
+  "servers": {
+    "secedgar": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@cyanheads/secedgar-mcp-server@0.20.0"],
+      "env": {
+        "EDGAR_USER_AGENT": "dsalpha research (https://dsalpha.roostbots.com; support@dsalpha.roostbots.com)"
+      }
+    }
+  }
+}

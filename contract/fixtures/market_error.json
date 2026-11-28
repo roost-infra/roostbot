@@ -1,0 +1,21 @@
+{
+  "$comment": "前端期望形状（手写自 docs/contracts/market-data.md §1 与 apps/web/src/api/client.ts 的 ApiError，不是从后端生成）。未配置行情上游且原生数据源被关闭：所有 /market-data/* 数据接口 **503 market_unconfigured**，绝不返回空数组 / null（空列表会被前端读成\"今天没有行情\"）。",
+  "endpoint": "GET /api/v1/market-data/snapshots/stocks/{symbol}",
+  "source": "docs/contracts/market-data.md §1；apps/web/src/api/client.ts::ApiError（detail.message）",
+  "required": {
+    "detail": {
+      "code": "market_unconfigured",
+      "message": "未配置行情上游（ROOSTBOT_MARKET_BASE_URL）"
+    }
+  },
+  "optional": {
+    "$comment": "市场状态 / 快照 / 分时 / 日线 / 逐笔 / 搜索在这个部署下都是同一个码；/market/bots 是内置目录，不受影响（仍 200）。",
+    "also_applies_to": [
+      "GET /api/v1/market-data/market-status",
+      "GET /api/v1/market-data/intraday/{market}/{symbol}",
+      "GET /api/v1/market-data/daily/{market}/{symbol}",
+      "GET /api/v1/market-data/details/{market}/{symbol}",
+      "GET /api/v1/market-data/search/stocks"
+    ]
+  }
+}

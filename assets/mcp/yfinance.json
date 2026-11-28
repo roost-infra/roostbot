@@ -1,0 +1,33 @@
+{
+  "name": "yfinance",
+  "description": "Yahoo Finance as four stdio servers: price history, fundamentals, analyst data and the screener.",
+  "enabled": false,
+  "requires": ["uv", "Python 3.11+", "mcp", "yfinance", "pandas", "numpy"],
+  "reason": "Needs uv, Python and the yfinance/pandas packages, none of which ship with this repo. The preset stays disabled until a sandbox sidecar installs them.",
+  "servers": {
+    "yf_price": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_price_mcp_server.py"],
+      "env": {}
+    },
+    "yf_market": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_market_mcp_server.py"],
+      "env": {}
+    },
+    "yf_fundamentals": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_fundamentals_mcp_server.py"],
+      "env": {}
+    },
+    "yf_analysis": {
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_analysis_mcp_server.py"],
+      "env": {}
+    }
+  }
+}

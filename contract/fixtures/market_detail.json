@@ -1,0 +1,31 @@
+{
+  "$comment": "前端期望形状（手写自 docs/design/market-data.md §4.5 的逐笔形状与 apps/web/src/types/market.ts 的钱单位约定，不是从后端生成）。`GET /market-data/details/{market}/{symbol}`：对象摊平 + 信封；前端当前没有直接消费方（给 agent 图表 / 表格），但形状是契约。time 是 Unix 毫秒、time_iso 是交易所时区的 RFC 3339；volume_unit 是 lot / share。",
+  "endpoint": "GET /api/v1/market-data/details/stocks/{symbol}",
+  "source": "docs/design/market-data.md §4.5（逐笔）；apps/web/src/types/market.ts 的时间单位约定（Unix 毫秒）",
+  "required": {
+    "symbol": "AAPL",
+    "count": 1,
+    "volume_unit": "share",
+    "details": [
+      {
+        "time": 1735689600000,
+        "time_iso": "2026-01-01T09:30:00-05:00",
+        "price": 190.5,
+        "volume": 100,
+        "side": "buy"
+      }
+    ],
+    "as_of": null,
+    "stale": false,
+    "source": "upstream"
+  },
+  "optional": {
+    "$comment": "side 只有 sell / buy / neutral；集合竞价等无法判方向的成交省略 side（不是 null）。当日无成交返回 count: 0 + details: []（不是 404）。as_of 是信封的 RFC 3339；行内 time 才是 Unix 毫秒。",
+    "empty_row": {
+      "symbol": "AAPL",
+      "count": 0,
+      "volume_unit": "share",
+      "details": []
+    }
+  }
+}
