@@ -71,8 +71,9 @@ const WAKEUP_SWEEP_BATCH: usize = 50;
 /// 崩溃恢复清扫（issue #55）：把心跳过期的 `running` run 收口成 failed
 /// （`error='interrupted'`）并补一条历史 item。
 ///
-/// 每 60 秒一轮：租约默认 900s，晚 1 分钟收口对用户没有感知；失败交给
-/// `JobRepo::fail` 退避重排（不自排，避免双链）。
+/// 每 60 秒一轮：租约默认 900s，晚 1 分钟收口对用户没有感知。清扫失败也自排
+/// 下一次（只 `error!`，见 [`run_run_reaper`]）：这条 job 是单链，走
+/// `JobRepo::fail` 五次后进 dead，必须重启才重播种（issue #90）。
 const RUN_REAPER_JOB: &str = "run_reaper";
 const RUN_REAPER_INTERVAL: TimeDelta = TimeDelta::seconds(60);
 
@@ -246,7 +247,8 @@ async fn seed_automation_sweep(pool: &sqlx::PgPool) -> anyhow::Result<()> {
 
 /// 启动时播种一次崩溃恢复清扫任务（幂等）。
 ///
-/// 链条中断（比如连续失败进了 dead）后，下一次 worker 重启会重新播种。
+/// 没有 queued/running 的 `run_reaper` 才插入。清扫失败不再把这条链送进 dead
+/// （见 [`run_run_reaper`]）；这里仍覆盖"表是空的 / 自排连续失败进了 dead"的重启。
 /// 主动清扫同时也在 worker 启动时跑一次（见 `main`），这里保证"之后每 60 秒一次"。
 async fn seed_run_reaper(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     let inserted =
@@ -464,24 +466,49 @@ async fn run_wakeup_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(), S
 /// 条件 UPDATE 本身就是幂等 / 多副本安全的（见 `RunRepo::reap_stale`），
 /// 所以这里不需要 `for update skip locked`：多个 worker 同时跑最多是"另一个人
 /// 先扫走了，我拿到 0 行"。
+///
+/// 清扫失败也自排下一次，并且本轮返回 `Ok`：返回 `Err` 会走 `JobRepo::fail`，
+/// 五次后唯一的 `run_reaper` 进 dead，`claim` 不再捡它，必须重启才由
+/// [`seed_run_reaper`] 重播种。自排本身失败才把错误交回去——当前任务按退避重试，
+/// 不另插一条后继，避免双链。
 async fn run_run_reaper(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
     let lease = roostbot_api::run_lease::RunLease::from_env();
-    let reaped = roostbot_api::run_lease::reap_stale(state, Utc::now(), lease.lease())
+    let cleanup = roostbot_api::run_lease::reap_stale(state, Utc::now(), lease.lease())
         .await
-        .map_err(|err| format!("清扫过期的 running run 失败: {err}"))?;
-    if !reaped.is_empty() {
-        tracing::info!(count = reaped.len(), "runs 清扫：已收口过期的 running run");
-    }
-
-    roostbot_db::JobRepo::enqueue(
-        pool,
-        RUN_REAPER_JOB,
-        &serde_json::json!({}),
-        Some(Utc::now() + RUN_REAPER_INTERVAL),
-    )
+        .map(|reaped| reaped.len())
+        .map_err(|err| err.to_string());
+    reap_and_reschedule(cleanup, async {
+        roostbot_db::JobRepo::enqueue(
+            pool,
+            RUN_REAPER_JOB,
+            &serde_json::json!({}),
+            Some(Utc::now() + RUN_REAPER_INTERVAL),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| format!("自排下一次 runs 清扫失败: {err}"))
+    })
     .await
-    .map_err(|err| format!("自排下一次 runs 清扫失败: {err}"))?;
-    Ok(())
+}
+
+/// 记一轮清扫的结果，然后**一定**等 `enqueue` 完成。
+///
+/// 清扫失败只 `error!`，不变成这个函数的 `Err`（见 [`run_run_reaper`]）。
+/// 自排失败才返回 `Err`。
+async fn reap_and_reschedule(
+    cleanup: Result<usize, String>,
+    enqueue: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    match cleanup {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::info!(count, "runs 清扫：已收口过期的 running run");
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "清扫过期的 running run 失败，仍自排下一次");
+        }
+    }
+    enqueue.await
 }
 
 /// 消费一次自动化触发：调 API 层的执行器起回合。
@@ -574,4 +601,51 @@ async fn run_command_job_watch(state: &AppState, pool: &sqlx::PgPool) -> Result<
 /// JSON 日志 + 可选 OTel 层（实现与 API 共用 `roostbot-telemetry`）。
 fn init_tracing(filter: &str, telemetry: &roostbot_telemetry::TelemetryGuard) {
     roostbot_telemetry::init_tracing(filter, telemetry);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::reap_and_reschedule;
+
+    #[tokio::test]
+    async fn cleanup_failure_still_schedules_the_next_run() {
+        let calls = AtomicUsize::new(0);
+        let result = reap_and_reschedule(Err("db down".to_owned()), async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "清扫失败必须仍返回 Ok，否则五次后 run_reaper 进 dead"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "失败也要自排恰好一次");
+    }
+
+    #[tokio::test]
+    async fn successful_cleanup_schedules_one_successor() {
+        let calls = AtomicUsize::new(0);
+        let result = reap_and_reschedule(Ok(2), async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "成功路径只留一条后继");
+    }
+
+    #[tokio::test]
+    async fn enqueue_failure_is_returned_for_the_current_job() {
+        let result = reap_and_reschedule(Err("db down".to_owned()), async {
+            Err("自排下一次 runs 清扫失败: connection refused".to_owned())
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err("自排下一次 runs 清扫失败: connection refused".to_owned()),
+            "自排失败才交给 JobRepo::fail 退避；清扫错误不能盖住它"
+        );
+    }
 }
