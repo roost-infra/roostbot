@@ -228,7 +228,7 @@ fn check_v6(address: Ipv6Addr, port: u16, loopback_ports: &[u16]) -> EgressVerdi
     if let Some(mapped) = as_ipv4(address) {
         return check_v4(mapped, port, loopback_ports);
     }
-    if METADATA_V6.iter().any(|known| *known == address) {
+    if METADATA_V6.contains(&address) {
         return EgressVerdict::Deny("cloud_metadata");
     }
     if is_link_local_v6(address) {
