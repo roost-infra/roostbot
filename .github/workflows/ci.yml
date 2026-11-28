@@ -80,7 +80,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm build
-      # 已知：`pnpm test`（vitest 全量）在本仓基线红（jsdom 默认环境缺失，
-      # 见 docs/design/web-adaptation-todo.md）。修好后把这一行取消注释，
-      # 并把 `web` 提升为必需检查。
+      # `vitest` 配置已在 apps/web/vitest.config.ts 补回（它一直列在
+      # tsconfig.node.json 里，是搬迁时漏掉的），机械类失败也修了；但还有一批
+      # 契约漂移的用例红着（retry / per-turn tuning 这两个协议后端还没有），
+      # 见 docs/test-baseline.md §3/§4。口径定下来、那一批清掉之后，把这一行
+      # 取消注释，并把 `web` 提升为必需检查。
       # - run: pnpm test

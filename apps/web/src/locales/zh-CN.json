@@ -4493,7 +4493,7 @@
       "empty": "没有 Bot",
       "role": {
         "analyst": "分析师",
-        "chief_of_staff": "幕僚长"
+        "chief_of_staff": "Chief of Staff"
       },
       "status": {
         "active": "已启用",

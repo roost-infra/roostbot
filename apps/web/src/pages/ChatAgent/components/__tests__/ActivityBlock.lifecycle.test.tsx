@@ -35,7 +35,10 @@ vi.mock('../Markdown', () => ({
   ),
 }));
 
-vi.mock('../charts/InlineArtifactCards', () => ({
+vi.mock('../charts/InlineArtifactCards', async (importOriginal) => ({
+  // Spread the real module: new exports the component imports would
+  // otherwise be missing from this hand-copied stub.
+  ...(await importOriginal<Record<string, unknown>>()),
   INLINE_ARTIFACT_TOOLS: new Set<string>(),
   isInlineArtifactReady: () => false,
   InlineStockPriceCard: () => null,

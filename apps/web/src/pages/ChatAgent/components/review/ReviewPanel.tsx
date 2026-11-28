@@ -145,9 +145,9 @@ export default function ReviewPanel({ workspaceId, threadId, reviewId, onOpenRev
           <div className="mb-2 text-xs font-medium">新建 review</div>
           <div className="grid gap-2">
             <label className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>Base ref</label>
-            <input className="rounded border px-2 py-1.5 text-sm" style={{ borderColor: 'var(--color-border-subtle)', background: 'var(--color-bg-base)' }} value={baseRef} onChange={(e) => setBaseRef(e.target.value)} />
+            <input className="rounded border px-2 py-1.5 text-sm" style={{ borderColor: 'var(--color-border-subtle)', background: 'var(--color-bg-input)' }} value={baseRef} onChange={(e) => setBaseRef(e.target.value)} />
             <label className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>Head（留空 = HEAD）</label>
-            <input className="rounded border px-2 py-1.5 text-sm" style={{ borderColor: 'var(--color-border-subtle)', background: 'var(--color-bg-base)' }} value={headSha} onChange={(e) => setHeadSha(e.target.value)} />
+            <input className="rounded border px-2 py-1.5 text-sm" style={{ borderColor: 'var(--color-border-subtle)', background: 'var(--color-bg-input)' }} value={headSha} onChange={(e) => setHeadSha(e.target.value)} />
             <button className="mt-1 rounded bg-blue-600 px-2 py-1.5 text-xs font-medium text-white disabled:opacity-50" disabled={creating || !baseRef.trim()} onClick={() => void create()}>{creating ? '创建中…' : '创建 review'}</button>
           </div>
           {error && <p className="mt-2 text-xs" style={{ color: 'var(--color-loss)' }}>{error}</p>}
@@ -224,7 +224,7 @@ export default function ReviewPanel({ workspaceId, threadId, reviewId, onOpenRev
       {composer && !sent && (
         <div className="shrink-0 border-t p-3" style={{ borderColor: 'var(--color-border-subtle)', background: 'var(--color-bg-elevated)' }}>
           <div className="mb-1 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{composer.path}:{composer.line} · {composer.side}</div>
-          <textarea autoFocus className="min-h-16 w-full rounded border p-2 text-xs" style={{ borderColor: 'var(--color-border-subtle)', background: 'var(--color-bg-base)' }} placeholder="写一条行级评论… (Cmd/Ctrl+Enter 提交)" value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void submitComment(); }} />
+          <textarea autoFocus className="min-h-16 w-full rounded border p-2 text-xs" style={{ borderColor: 'var(--color-border-subtle)', background: 'var(--color-bg-input)' }} placeholder="写一条行级评论… (Cmd/Ctrl+Enter 提交)" value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void submitComment(); }} />
           <div className="mt-1 flex justify-end gap-2">
             <button className="text-xs" style={{ color: 'var(--color-text-tertiary)' }} onClick={() => setComposer(null)}>取消</button>
             <button className="rounded bg-blue-600 px-2 py-1 text-xs text-white disabled:opacity-50" disabled={!draft.trim()} onClick={() => void submitComment()}>提交评论</button>
