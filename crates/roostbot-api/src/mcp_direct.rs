@@ -2190,23 +2190,29 @@ mod tests {
         }
     }
 
+    /// 用例结束时清掉 `browser` 的进程内覆盖（断言失败时也执行）。
+    struct BrowserOverrideReset;
+
+    impl Drop for BrowserOverrideReset {
+        fn drop(&mut self) {
+            let _ = crate::routes::features::test_override("browser", None);
+        }
+    }
+
     /// 浏览器内置 server：配了端点、且开关打开，才进**这条线程**的直接工具面。
     ///
     /// 不需要工具快照：这里断言的是 catalog 的 `server` 行（"去哪儿拨"），
     /// 不是 `tools/list` 的结果（浏览器快照的同步在下一批）。
     #[tokio::test]
+    // 覆盖表是进程级的：整段用例（含 await）都要串行。`#[tokio::test]` 默认是
+    // current_thread 运行时，跨 await 持 std Mutex 不会死锁；这里持有的是
+    // **测试串行锁**，不是被保护数据的锁。
+    #[allow(clippy::await_holding_lock)]
     async fn a_configured_browser_joins_the_thread_surface_only_when_enabled() {
-        // 覆盖表是进程级的：与其它改/读它的用例互斥，用 Drop 保证复位。
         let _serial = crate::routes::features::TEST_OVERRIDE_LOCK
             .lock()
             .expect("覆盖表测试锁未被毒化");
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                let _ = crate::routes::features::test_override("browser", None);
-            }
-        }
-        let _reset = Reset;
+        let _reset = BrowserOverrideReset;
         let _ = crate::routes::features::test_override("browser", None);
 
         let dir = std::env::temp_dir().join(format!("roostbot-mcp-browser-{}", Uuid::now_v7()));

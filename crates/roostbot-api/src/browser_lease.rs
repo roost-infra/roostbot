@@ -377,7 +377,10 @@ mod tests {
         // TTL 内还活着。
         assert!(
             lease
-                .holder_at(ws, now + CONTROL_LEASE_TTL - Duration::from_millis(1))
+                .holder_at(
+                    ws,
+                    now + CONTROL_LEASE_TTL.saturating_sub(Duration::from_millis(1)),
+                )
                 .is_some()
         );
         // 到点即无主。

@@ -535,11 +535,6 @@ pub(crate) mod test_support {
             })
         }
 
-        /// 改观看答案（同一台 fake 多轮断言用）。
-        pub fn set_view(&self, view: BrowserView) {
-            *self.view.lock().expect("fake 浏览器锁未被毒化") = view;
-        }
-
         /// 被导航过的地址（按顺序）。
         pub fn navigations(&self) -> Vec<String> {
             self.navigations

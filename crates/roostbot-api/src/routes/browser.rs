@@ -111,7 +111,11 @@ pub async fn browser_view(
     let runtime = runtime(&state)?;
     let start = body.is_some_and(|Json(body)| body.start);
     let ctx = BrowserCtx::new(workspace.id, &principal.user_id, start);
-    runtime.view(&ctx).await.map(Json).map_err(api_error)
+    runtime
+        .view(&ctx)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(&err))
 }
 
 // ------------------------------------------------------------------ control
@@ -145,7 +149,7 @@ pub async fn browser_control(
             runtime
                 .control(&ctx, ControlRole::Control)
                 .await
-                .map_err(api_error)?;
+                .map_err(|err| api_error(&err))?;
             match state
                 .browser_lease
                 .take(workspace.id, holder, ControlKind::Human)
@@ -282,7 +286,7 @@ pub async fn browser_navigate(
             tracing::debug!(workspace_id = %workspace.id, %reason, "导航失败");
             Ok(Json(json!({ "done": false, "reason": "failed" })))
         }
-        Err(err) => Err(api_error(err)),
+        Err(err) => Err(api_error(&err)),
     }
 }
 
@@ -342,7 +346,7 @@ fn validate_open_url(raw: &str) -> Result<String, ApiError> {
 }
 
 /// 运行时的 HTTP 错误映射：没有浏览器 = 501（能力不存在），其余 = 503（这次失败）。
-fn api_error(err: BrowserError) -> ApiError {
+fn api_error(err: &BrowserError) -> ApiError {
     let code = err.code();
     let message = err.to_string();
     if err.is_unavailable() {
@@ -681,15 +685,18 @@ mod tests {
         );
 
         // 换个 holder（或租约已过期）→ not_held，前端据此落回 none。
-        let stale = call(
+        let lapsed = call(
             app.clone(),
             "alice",
             &uri(&id, "browser-navigate"),
             Some(json!({ "holder": "h2", "action": "open", "url": "https://example.com" })),
         )
         .await;
-        assert_eq!(stale.status, StatusCode::OK);
-        assert_eq!(stale.json(), json!({ "done": false, "reason": "not_held" }));
+        assert_eq!(lapsed.status, StatusCode::OK);
+        assert_eq!(
+            lapsed.json(),
+            json!({ "done": false, "reason": "not_held" })
+        );
         assert_eq!(fake.navigations().len(), 1, "not_held 不该调运行时");
     }
 

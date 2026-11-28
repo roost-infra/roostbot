@@ -46,12 +46,13 @@ async fn main() -> anyhow::Result<()> {
     // `ROOSTBOT_BROWSER_ENABLED=1`（见 `browser::browser_mcp_entry`）。
     let browser_mcp = roostbot_api::browser_mcp::browser_mcp_config_from_env()
         .context("解析 ROOSTBOT_BROWSER_MCP_URL 失败")?;
-    match &browser_mcp {
-        Some(config) => tracing::info!(
+    if let Some(config) = &browser_mcp {
+        tracing::info!(
             endpoint = config.endpoint(),
             "浏览器 MCP 端点已校验；接进工具面还看 features.browser / ROOSTBOT_BROWSER_ENABLED"
-        ),
-        None => tracing::info!("未配置 ROOSTBOT_BROWSER_MCP_URL：浏览器能力关闭"),
+        );
+    } else {
+        tracing::info!("未配置 ROOSTBOT_BROWSER_MCP_URL：浏览器能力关闭");
     }
     // telemetry 必须在任何指标打点与 subscribers 之前初始化：
     // 未配置（两个出口都没设）时是 no-op，不会绑端口、也不会 panic。
