@@ -24,7 +24,6 @@ use roostbot_exec::{
 };
 use roostbot_policy::SandboxPolicy;
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
-use roostbot_tools::WORKSPACE_MOUNT;
 use serde_json::json;
 
 use crate::error::ApiError;
@@ -411,6 +410,7 @@ pub fn exec_api_error(err: ExecError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use roostbot_tools::WORKSPACE_MOUNT;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

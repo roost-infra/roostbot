@@ -12,7 +12,7 @@
 | 桌面 | Xvfb / xfce4 / x11vnc / noVNC / websockify / scrot |
 | Node | Node 24 + npm/npx（从官方 `node:24` 镜像复制，不跑 `curl \| bash`） |
 | 其它 | uv/uvx、poppler-utils、pandoc、qpdf |
-| 用户 | `workspace`（uid 1000），`WORKDIR=/home/workspace` |
+| 用户 | `workspace`（非 root），`WORKDIR=/home/workspace` |
 
 **不装**：docker engine、libreoffice（issue #96 的非目标；需要时再加层）。
 

@@ -68,7 +68,7 @@ RUN mkdir -p /etc/chromium/policies/managed /etc/opt/chrome/policies/managed \
  && rm -f /tmp/roostbot-chrome-policy.json
 
 # 非 root 用户：与 dsalpha / Daytona 的默认约定一致。
-RUN useradd --create-home --uid 1000 --shell /bin/bash workspace \
+RUN useradd --create-home --shell /bin/bash workspace \
  && mkdir -p /home/workspace \
  && chown -R workspace:workspace /home/workspace "$VIRTUAL_ENV" /ms-playwright
 
