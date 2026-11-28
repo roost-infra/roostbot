@@ -157,6 +157,18 @@ async fn main() -> anyhow::Result<()> {
         stream.start();
     }
     state.market_stream = market_stream;
+    // 崩溃恢复（issue #55）：进程在回合中途死掉留下的 `running` 行，靠租约判定
+    // 谁有资格收口。启动时先扫一次，让"重启后线程立刻能起回合"；之后由 worker 的
+    // `run_reaper` 每 60 秒扫一次（数据库是唯一调度器，多副本重复扫是幂等的）。
+    // 没有数据库（无库模式）时存储实现直接返回空表。
+    let lease = roostbot_api::run_lease::RunLease::from_env();
+    match roostbot_api::run_lease::reap_stale_now(&state, lease.lease()).await {
+        Ok(reaped) if !reaped.is_empty() => {
+            tracing::warn!(count = reaped.len(), "启动清扫：收口心跳过期的 running run");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::error!(error = %err, "启动清扫 runs 失败（不阻拦启动）"),
+    }
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);

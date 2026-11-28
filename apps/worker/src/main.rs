@@ -11,7 +11,8 @@
 //! - [`PRICE_MONITOR_TICK_JOB`]：价格触发监控的常驻评估器（每 30 秒一轮）；
 //! - [`COMMAND_JOB_WATCH_JOB`]：交棒命令的回写（批次 10，每 5 秒一轮）；
 //! - [`WAKEUP_SWEEP_JOB`]：认领到期的线程定时唤醒（`thread_wakeups.fire_at` + SKIP LOCKED）；
-//! - [`WORKSPACE_MOVE_JOB`]：消费一条工作区跨电脑迁移（P2.2 阶段 2，`workspace_moves`）。
+//! - [`WORKSPACE_MOVE_JOB`]：消费一条工作区跨电脑迁移（P2.2 阶段 2，`workspace_moves`）；
+//! - [`RUN_REAPER_JOB`]：崩溃恢复清扫（issue #55，收口心跳过期的 `running` run）。
 //!
 //! 两类清扫都**故意不用进程内定时器**：API/worker 一重启定时器就丢，多副本还会重复。
 //! 这里把"下一次"写回 `jobs` 表，数据库是唯一调度器；清扫本身用 SQL 条件做幂等，
@@ -67,6 +68,14 @@ const WAKEUP_SWEEP_INTERVAL: TimeDelta = TimeDelta::seconds(5);
 /// 单次最多认领多少条唤醒。
 const WAKEUP_SWEEP_BATCH: usize = 50;
 
+/// 崩溃恢复清扫（issue #55）：把心跳过期的 `running` run 收口成 failed
+/// （`error='interrupted'`）并补一条历史 item。
+///
+/// 每 60 秒一轮：租约默认 900s，晚 1 分钟收口对用户没有感知；失败交给
+/// `JobRepo::fail` 退避重排（不自排，避免双链）。
+const RUN_REAPER_JOB: &str = "run_reaper";
+const RUN_REAPER_INTERVAL: TimeDelta = TimeDelta::seconds(60);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
@@ -89,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
     seed_price_monitor_tick(&pool).await?;
     seed_command_job_watch(&pool).await?;
     seed_wakeup_sweep(&pool).await?;
+    seed_run_reaper(&pool).await?;
 
     // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
@@ -116,6 +126,17 @@ async fn main() -> anyhow::Result<()> {
         }
         Ok(_) => {}
         Err(err) => tracing::error!(error = %err, "启动清扫自动化执行失败"),
+    }
+
+    // 启动清扫：上一个进程崩在回合中途留下的 `running` run（租约已过期）。
+    // 与定时 `run_reaper` 同一份实现，这里只是"重启一次立刻生效"，不必等第一轮。
+    let lease = roostbot_api::run_lease::RunLease::from_env();
+    match roostbot_api::run_lease::reap_stale(&state, Utc::now(), lease.lease()).await {
+        Ok(reaped) if !reaped.is_empty() => {
+            tracing::warn!(count = reaped.len(), "启动清扫：收口心跳过期的 running run");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::error!(error = %err, "启动清扫 runs 失败"),
     }
 
     let worker_id = format!("worker-{}", std::process::id());
@@ -223,6 +244,21 @@ async fn seed_automation_sweep(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 启动时播种一次崩溃恢复清扫任务（幂等）。
+///
+/// 链条中断（比如连续失败进了 dead）后，下一次 worker 重启会重新播种。
+/// 主动清扫同时也在 worker 启动时跑一次（见 `main`），这里保证"之后每 60 秒一次"。
+async fn seed_run_reaper(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted =
+        roostbot_db::JobRepo::ensure_scheduled(pool, RUN_REAPER_JOB, &serde_json::json!({}), None)
+            .await
+            .context("播种 runs 清扫任务失败")?;
+    if inserted {
+        tracing::info!(kind = RUN_REAPER_JOB, "已播种 runs 崩溃恢复清扫任务");
+    }
+    Ok(())
+}
+
 /// 启动时播种一次清扫任务（幂等）：没有 queued/running 的同类任务才插。
 ///
 /// 链条中断（比如清扫任务连续失败进了 dead）后，下一次 worker 重启会重新播种。
@@ -270,6 +306,7 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
         WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
         WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
+        RUN_REAPER_JOB => run_run_reaper(state, pool).await,
         other => Err(format!("未注册的任务类型: {other}")),
     };
 
@@ -419,6 +456,31 @@ async fn run_wakeup_sweep(state: &AppState, pool: &sqlx::PgPool) -> Result<(), S
     )
     .await
     .map_err(|err| format!("自排下一次唤醒清扫失败: {err}"))?;
+    Ok(())
+}
+
+/// 跑一轮崩溃恢复清扫，然后把下一次排进 `jobs` 表（60 秒后）。
+///
+/// 条件 UPDATE 本身就是幂等 / 多副本安全的（见 `RunRepo::reap_stale`），
+/// 所以这里不需要 `for update skip locked`：多个 worker 同时跑最多是"另一个人
+/// 先扫走了，我拿到 0 行"。
+async fn run_run_reaper(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    let lease = roostbot_api::run_lease::RunLease::from_env();
+    let reaped = roostbot_api::run_lease::reap_stale(state, Utc::now(), lease.lease())
+        .await
+        .map_err(|err| format!("清扫过期的 running run 失败: {err}"))?;
+    if !reaped.is_empty() {
+        tracing::info!(count = reaped.len(), "runs 清扫：已收口过期的 running run");
+    }
+
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        RUN_REAPER_JOB,
+        &serde_json::json!({}),
+        Some(Utc::now() + RUN_REAPER_INTERVAL),
+    )
+    .await
+    .map_err(|err| format!("自排下一次 runs 清扫失败: {err}"))?;
     Ok(())
 }
 

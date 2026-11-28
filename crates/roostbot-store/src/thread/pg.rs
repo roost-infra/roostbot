@@ -15,8 +15,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    DeleteOutcome, PageCursor, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
-    ThreadSummary, ThreadUsageFacts, TurnRun,
+    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, PageCursor, ReapedRun, StoredPage, ThreadCursor,
+    ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -278,6 +278,30 @@ impl ThreadStore for PgThreadStore {
             }
             Err(err) => Err(db_error(&err)),
         }
+    }
+    async fn heartbeat_run(&self, run_id: RunId) -> Result<bool, StoreError> {
+        RunRepo::heartbeat(&self.pool, run_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+    async fn reap_stale_runs(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        lease: chrono::TimeDelta,
+    ) -> Result<Vec<ReapedRun>, StoreError> {
+        // 收口 runs + 写历史 item 在同一个事务里（见 `RunRepo::reap_stale` 的文档）：
+        // 多进程同时扫时条件 UPDATE 保证只有一次生效。
+        let reaped = RunRepo::reap_stale(&self.pool, now, lease, INTERRUPTED_ITEM_MESSAGE)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(reaped
+            .into_iter()
+            .map(|run| ReapedRun {
+                run_id: RunId::from_uuid(run.run_id),
+                thread_id: ThreadId::from_uuid(run.thread_id),
+                turn_id: run.turn_id.map(TurnId::from_uuid),
+            })
+            .collect())
     }
     async fn set_settings(
         &self,
