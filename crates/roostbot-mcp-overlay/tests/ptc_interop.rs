@@ -128,16 +128,16 @@ async fn execute_code_bootstrap_can_import_the_overlay_tools_package() {
         for (key, value) in &env {
             probe.env(key, value);
         }
-        let probe_out = probe
-            .output()
-            .map(|out| {
+        let probe_out = probe.output().map_or_else(
+            |err| format!("probe 启动失败: {err}"),
+            |out| {
                 format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 )
-            })
-            .unwrap_or_else(|err| format!("probe 启动失败: {err}"));
+            },
+        );
         panic!(
             "execute_code 形态下 import tools 失败: {}\nagents tree:\n{}\nprobe:\n{}",
             String::from_utf8_lossy(&output.stderr),
