@@ -1,6 +1,6 @@
 # 批次 11：电脑（Computer 产品层）
 
-> 状态：**未开始** ｜ 契约内路由 46 条：✅ 27 ／ ☐ 19 ／ ⇄ 0 ／ ⊘ 0 ｜
+> 状态：**未开始** ｜ 契约内路由 46 条：✅ 30 ／ ☐ 16 ／ ⇄ 0 ／ ⊘ 0 ｜
 > 依赖：批次 10（执行面/Provider） + feat/sandbox-providers
 >
 > 本文件由 `scripts/gen-batch-docs.mjs` 生成，**改需求请改脚本里的 BATCHES**，不要手改。
@@ -59,9 +59,9 @@
 | ✅ | `GET` | `/api/v1/computers/ssh/pairings/{token}` | web/src/pages/ChatAgent/utils/api/computers.ts:364 |
 | ✅ | `POST` | `/api/v1/computers/ssh/pairings/{token}/connect` | web/src/pages/ChatAgent/utils/api/computers.ts:378 |
 | ✅ | `POST` | `/api/v1/computers/ssh/probe` | web/src/pages/ChatAgent/utils/api/computers.ts:341 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-control` | web/src/pages/ChatAgent/utils/api/sandbox.ts:93 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-navigate` | web/src/pages/ChatAgent/utils/api/sandbox.ts:121 |
-| ☐ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-view` | web/src/pages/ChatAgent/utils/api/sandbox.ts:65 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-control` | web/src/pages/ChatAgent/utils/api/sandbox.ts:93 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-navigate` | web/src/pages/ChatAgent/utils/api/sandbox.ts:121 |
+| ✅ | `POST` | `/api/v1/workspaces/{workspace_id}/sandbox/browser-view` | web/src/pages/ChatAgent/utils/api/sandbox.ts:65 |
 | ☐ | `GET` | `/ws/v1/computers/{computer_id}/desktop` | web/src/pages/Computers/useDesktopSession.ts:123 |
 | ☐ | `GET` | `/ws/v1/market-data/aggregates/{market}` | web/src/pages/MarketView/utils/api.ts:29 |
 | ☐ | `GET` | `/ws/v1/market-data/status` | web/src/pages/MarketView/hooks/useMarketDataWS.ts:250 |

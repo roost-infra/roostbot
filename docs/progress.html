@@ -52,12 +52,12 @@
 重新生成：<code>node scripts/gen-progress.mjs</code>；批次规格见 <a href="./batches/README.md">docs/batches</a>。</div>
 
 <div class="cards">
-  <div class="card"><b>304 / 342</b><span>契约命中（88.9%）</span></div>
-  <div class="card"><b>24</b><span>待实现</span></div>
+  <div class="card"><b>307 / 342</b><span>契约命中（89.8%）</span></div>
+  <div class="card"><b>21</b><span>待实现</span></div>
   <div class="card"><b>5</b><span>已取代（设计如此）</span></div>
   <div class="card"><b>6</b><span>暂缓 / 不做</span></div>
   <div class="card"><b>3</b><span>待确认（券商/交易域）</span></div>
-  <div class="card"><b>31</b><span>新增接口（总表外）</span></div>
+  <div class="card"><b>41</b><span>新增接口（总表外）</span></div>
 </div>
 
 <table>
@@ -163,8 +163,8 @@
 <tr>
       <td>11 电脑（Computer 产品层）</td>
       <td>46</td>
-      <td>27</td>
-      <td><div class="bar"><i style="width:59%"></i></div><span class="pct">59%</span></td>
+      <td>30</td>
+      <td><div class="bar"><i style="width:65%"></i></div><span class="pct">65%</span></td>
       <td><a href="./batches/batch-11-computers.md">batch-11</a></td>
     </tr>
 <tr>
@@ -2350,25 +2350,25 @@
           <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/sandbox/browser-control</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/sandbox/browser-navigate</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
-<li class="row todo">
-          <span class="ic">☐</span>
+<li class="row done">
+          <span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/workspaces/{workspace_id}/sandbox/browser-view</span>
-          <span class="b todo">待实现</span>
+          <span class="b done">已实现</span>
           
         </li>
 <li class="row todo">
@@ -2632,7 +2632,7 @@
     </details>
 
 <details>
-  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(31)</span></summary>
+  <summary>新增接口（不在 dsalpha 总表里） <span class="muted">(41)</span></summary>
   <ul class="rows">
     <li class="row done"><span class="ic">✅</span>
           <code>DELETE</code>
@@ -2704,6 +2704,22 @@
           <span class="b done">已实现</span></li>
 <li class="row done"><span class="ic">✅</span>
           <code>GET</code>
+          <span class="path">/workspaces/{}/code-reviews</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{}/code-reviews/{}</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{}/code-reviews/{}/comments</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>GET</code>
+          <span class="path">/workspaces/{}/code-reviews/{}/diff</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>GET</code>
           <span class="path">/workspaces/{}/files/by-token</span>
           <span class="b done">已实现</span></li>
 <li class="row done"><span class="ic">✅</span>
@@ -2731,6 +2747,10 @@
           <span class="path">/v1/models</span>
           <span class="b done">已实现</span></li>
 <li class="row done"><span class="ic">✅</span>
+          <code>PATCH</code>
+          <span class="path">/workspaces/{}/code-reviews/{}/comments/{}</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/api/auth/connected-apps/revoke-all</span>
           <span class="b done">已实现</span></li>
@@ -2753,6 +2773,26 @@
 <li class="row done"><span class="ic">✅</span>
           <code>POST</code>
           <span class="path">/threads/{}/turns/{}/interrupt</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{}/code-reviews</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{}/code-reviews/{}/comments</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{}/code-reviews/{}/comments/{}/messages</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{}/code-reviews/{}/comments/{}/read</span>
+          <span class="b done">已实现</span></li>
+<li class="row done"><span class="ic">✅</span>
+          <code>POST</code>
+          <span class="path">/workspaces/{}/code-reviews/{}/send</span>
           <span class="b done">已实现</span></li>
 <li class="row done"><span class="ic">✅</span>
           <code>POST</code>

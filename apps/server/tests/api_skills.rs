@@ -59,8 +59,15 @@ async fn skill_crud_and_limits() {
 
     let (status, _, body) = harness.send("GET", "/api/v1/skills", ALICE, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["items"].as_array().map(Vec::len), Some(1));
-    assert_eq!(body["items"][0]["name"], "review");
+    // 列表同时带内置 platform 层；这里只数用户自己建的。
+    let user_items: Vec<&serde_json::Value> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["scope"] == "user")
+        .collect();
+    assert_eq!(user_items.len(), 1, "用户技能应只有 review: {body}");
+    assert_eq!(user_items[0]["name"], "review");
     assert!(
         body["items"][0].get("content").is_none(),
         "列表应是瘦视图，内容走 /content: {body}"
@@ -195,9 +202,14 @@ async fn content_over_64_kib_is_413() {
 
     let (_, _, body) = harness.send("GET", "/api/v1/skills", ALICE, None).await;
     assert_eq!(
-        body["items"].as_array().map(Vec::len),
-        Some(0),
-        "列表为空: {body}"
+        body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter(|item| item["scope"] == "user")
+            .count(),
+        0,
+        "用户技能列表为空: {body}"
     );
 }
 
@@ -208,7 +220,16 @@ async fn skills_are_isolated_between_users() {
     assert_eq!(status, StatusCode::CREATED);
 
     let (_, _, body) = harness.send("GET", "/api/v1/skills", BOB, None).await;
-    assert_eq!(body["items"].as_array().map(Vec::len), Some(0), "{body}");
+    assert_eq!(
+        body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter(|item| item["scope"] == "user")
+            .count(),
+        0,
+        "{body}"
+    );
     let (status, _, body) = harness
         .send("GET", "/api/v1/skills/review/content", BOB, None)
         .await;
