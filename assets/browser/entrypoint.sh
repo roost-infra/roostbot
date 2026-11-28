@@ -26,8 +26,17 @@ if [ "${BROWSER_MCP_RELAY:-0}" = "1" ]; then
   socat "TCP-LISTEN:${relay_port},fork,reuseaddr" "TCP:127.0.0.1:${port}" &
 fi
 
+# BROWSER_MCP_PROXY：控制面出口代理的地址（例如 http://host.docker.internal:9225）。
+# 配了它就是**强制路径**——Chromium 的所有 HTTP(S) 都从代理出去，代理按
+# `browser_policy` 逐目标判（见 docs/design/browser.md §4.3/§6）。不配则是本机
+# 直连形态，只在控制面拦导航。
+proxy_args=""
+if [ -n "${BROWSER_MCP_PROXY:-}" ]; then
+  proxy_args="--proxy-server=${BROWSER_MCP_PROXY}"
+fi
+
 # BROWSER_MCP_EXTRA_ARGS 是运维的逃生口（例如容器 seccomp 不允许 user namespace
 # 时追加 `--no-sandbox`）。故意不加引号：按空白拆成多个参数。
 # shellcheck disable=SC2086
 exec "$mcp" --port "$port" --host "$host" --isolated --output-dir "$out" \
-  ${BROWSER_MCP_EXTRA_ARGS:-}
+  $proxy_args ${BROWSER_MCP_EXTRA_ARGS:-}

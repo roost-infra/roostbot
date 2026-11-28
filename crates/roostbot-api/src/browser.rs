@@ -15,12 +15,13 @@
 //! 就有页面。所以 `view` 的 `ctx.start` 承担"允许拉起"的语义，别的方法只要被
 //! 调用就默认可以把浏览器拉起来（调用方已经表达了"我要操作它"）。
 //!
-//! # 本批的观看通道
+//! # 观看通道
 //!
-//! **没有**。前端 `BrowserViewAnswer` 的 `running` 需要一个 WS 帧流地址，而帧流
-//! 是下一批；真实现因此在"浏览器确实在跑"时也回答 [`BrowserView::Unavailable`]，
-//! **不编一个连不上的 URL**（前端据此隐藏观看面板）。`running` 形状由假实现覆盖
-//! 测试，等帧流落地时真实现只改这一处返回值。
+//! `view` 在浏览器确实在跑时回答 [`BrowserView::Running`]，`url` 是**相对路径**
+//! 的 WS 帧流地址（`/ws/v1/sandbox/{workspace_id}/browser?ticket=…`，见
+//! [`crate::browser_stream`]）：票据绑工作区与用户，5 分钟有效，只在内存里签发。
+//! 前端按当前页面的 origin 解析它。帧本身由 [`crate::browser_frames`] 抓取并
+//! 与 REST 截图兜底共享缓存。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -217,8 +218,18 @@ pub trait BrowserRuntime: Send + Sync + std::fmt::Debug {
     /// 把页面导航到一个**已经过出口策略校验**的地址。
     async fn navigate(&self, ctx: &BrowserCtx, url: &str) -> Result<(), BrowserError>;
 
-    /// 抓一帧 PNG/JPEG 字节（帧流下一批消费；本批只给测试与后续接口用）。
+    /// 抓一帧 PNG/JPEG 字节（WS 帧流与 REST 截图兜底共用）。
     async fn screenshot(&self, ctx: &BrowserCtx) -> Result<Vec<u8>, BrowserError>;
+
+    /// 执行帧流上行的一组 `tools/call`（鼠标 / 键盘，见 [`crate::browser_input`]）。
+    ///
+    /// 传的是**已校验过的**调用序列（工具名固定、参数已归一），运行时只负责
+    /// 串行发出并检查 `isError`；空切片是合法的 no-op（例如 `keyUp`）。
+    async fn send_input(
+        &self,
+        ctx: &BrowserCtx,
+        calls: &[(&'static str, Value)],
+    ) -> Result<(), BrowserError>;
 }
 
 // ------------------------------------------------------------------ 真实现
@@ -286,16 +297,23 @@ impl SandboxBrowserRuntime {
         // 后台起、日志落 /tmp：exec 会话结束后进程还得活着，所以 setsid + 重定向。
         let command =
             format!("setsid {BROWSER_ENTRYPOINT} >/tmp/browser-mcp.log 2>&1 </dev/null &");
+        let mut env = vec![
+            (
+                "BROWSER_MCP_PORT".to_owned(),
+                self.config.port().to_string(),
+            ),
+            ("BROWSER_MCP_HOST".to_owned(), "127.0.0.1".to_owned()),
+        ];
+        // 出口代理是**强制路径**：沙箱里的 Chromium 必须以 `--proxy-server` 指向
+        // 它（`assets/browser/entrypoint.sh` 把它翻成 Playwright MCP 的参数）。
+        // 没配代理时是"本机直连"形态：导航仍判策略，页面自发的请求拦不住。
+        if let Some(proxy) = self.state.browser_egress.sandbox_proxy_url() {
+            env.push(("BROWSER_MCP_PROXY".to_owned(), proxy.to_owned()));
+        }
         let request = roostbot_exec::ExecRequest {
             command: vec!["sh".to_owned(), "-c".to_owned(), command],
             cwd: Some(cwd),
-            env: vec![
-                (
-                    "BROWSER_MCP_PORT".to_owned(),
-                    self.config.port().to_string(),
-                ),
-                ("BROWSER_MCP_HOST".to_owned(), "127.0.0.1".to_owned()),
-            ],
+            env,
             timeout_ms: 10_000,
             // 启动脚本要写工作区里的 `.agents/browser`；隔离边界是容器本身。
             policy: roostbot_policy::SandboxPolicy::DangerFullAccess,
@@ -348,12 +366,19 @@ impl BrowserRuntime for SandboxBrowserRuntime {
             }
             self.start_mcp(ctx).await?;
         }
-        // 浏览器在跑，但观看通道（WS 帧流）是下一批：不编 URL。
-        tracing::debug!(
-            workspace_id = %ctx.workspace_id,
-            "浏览器在跑；观看通道（帧流）未落地，本批回答 unavailable"
+        // 浏览器在跑：签一张短期观看票。URL 是**相对路径**（主机由反代 /
+        // 浏览器按当前页面补），令牌里绑定了工作区与用户，URL 本身只有令牌。
+        let expires_at = chrono::Utc::now().timestamp()
+            + i64::try_from(crate::browser_stream::STREAM_TICKET_TTL_SECS).unwrap_or(300);
+        let ticket = crate::browser_stream::encode_ticket(
+            self.state.secrets.as_ref(),
+            ctx.workspace_id,
+            &ctx.user_id,
+            expires_at,
         );
-        Ok(BrowserView::Unavailable)
+        Ok(BrowserView::Running {
+            url: crate::browser_stream::stream_path(ctx.workspace_id, &ticket, None),
+        })
     }
 
     async fn control(&self, ctx: &BrowserCtx, role: ControlRole) -> Result<(), BrowserError> {
@@ -376,9 +401,42 @@ impl BrowserRuntime for SandboxBrowserRuntime {
     }
 
     async fn screenshot(&self, ctx: &BrowserCtx) -> Result<Vec<u8>, BrowserError> {
+        // 轮询兜底不该顺手把浏览器拉起来：`start` 没给时，端点没起就是
+        // "没开"（路由回 idle），而不是一次静默启动。
+        if !ctx.start && !self.endpoint_up().await {
+            return Err(BrowserError::NotRunning);
+        }
         self.ensure_running(ctx).await?;
-        let result = self.call_tool("browser_take_screenshot", json!({})).await?;
+        // JPEG 而不是 MCP 的默认 PNG：帧流按 ≤2fps 推，同样的画质 JPEG 小一个
+        // 量级（前端 `browserStream.ts` 也按 `data:image/jpeg` 画）。MCP 忽略
+        // `type` 时退回 PNG，帧缓存按图片头认 mime，不猜。
+        let result = self
+            .call_tool(
+                "browser_take_screenshot",
+                json!({ "type": "jpeg", "quality": 70 }),
+            )
+            .await?;
         image_bytes(&result)
+    }
+
+    async fn send_input(
+        &self,
+        ctx: &BrowserCtx,
+        calls: &[(&'static str, Value)],
+    ) -> Result<(), BrowserError> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.ensure_running(ctx).await?;
+        // 串行：同一连接同一时刻只有一条 `tools/call` 在路上（见 `browser_input`
+        // 模块文档的映射损失）。慢页面不会因为乱序输入而点错位置。
+        for (tool, arguments) in calls {
+            let result = self.call_tool(tool, arguments.clone()).await?;
+            if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                return Err(BrowserError::Failed(render_error_text(&result)));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -491,6 +549,15 @@ pub(crate) mod test_support {
 
     use super::{BrowserCtx, BrowserError, BrowserRuntime, BrowserView, ControlRole};
 
+    /// 一个 640x480 的 PNG 头（后面没有像素数据：帧缓存只解析尺寸）。
+    pub fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bytes
+    }
+
     /// 不碰网络、不碰沙箱的浏览器。
     #[derive(Debug)]
     pub struct FakeBrowserRuntime {
@@ -500,6 +567,7 @@ pub(crate) mod test_support {
         control_calls: AtomicUsize,
         roles: Mutex<Vec<ControlRole>>,
         navigations: Mutex<Vec<String>>,
+        inputs: Mutex<Vec<(String, serde_json::Value)>>,
         screenshot_calls: AtomicUsize,
         screenshot: Vec<u8>,
     }
@@ -534,8 +602,9 @@ pub(crate) mod test_support {
                 control_calls: AtomicUsize::new(0),
                 roles: Mutex::new(Vec::new()),
                 navigations: Mutex::new(Vec::new()),
+                inputs: Mutex::new(Vec::new()),
                 screenshot_calls: AtomicUsize::new(0),
-                screenshot: b"\x89PNG\r\n\x1a\nfake".to_vec(),
+                screenshot: png_header(640, 480),
             })
         }
 
@@ -545,6 +614,11 @@ pub(crate) mod test_support {
                 .lock()
                 .expect("fake 浏览器锁未被毒化")
                 .clone()
+        }
+
+        /// 被发过的输入 `tools/call`（按顺序）。
+        pub fn inputs(&self) -> Vec<(String, serde_json::Value)> {
+            self.inputs.lock().expect("fake 浏览器锁未被毒化").clone()
         }
 
         /// `control` 被调了几次、分别是什么角色。
@@ -597,6 +671,21 @@ pub(crate) mod test_support {
             }
             self.screenshot_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.screenshot.clone())
+        }
+
+        async fn send_input(
+            &self,
+            _ctx: &BrowserCtx,
+            calls: &[(&'static str, serde_json::Value)],
+        ) -> Result<(), BrowserError> {
+            if self.unavailable {
+                return Err(Self::unavailable_error());
+            }
+            let mut inputs = self.inputs.lock().expect("fake 浏览器锁未被毒化");
+            for (tool, arguments) in calls {
+                inputs.push(((*tool).to_owned(), arguments.clone()));
+            }
+            Ok(())
         }
     }
 }
@@ -665,9 +754,19 @@ mod tests {
         assert_eq!(fake.navigations(), vec!["https://example.com".to_owned()]);
         assert_eq!(
             fake.screenshot(&ctx()).await.expect("screenshot"),
-            b"\x89PNG\r\n\x1a\nfake"
+            super::test_support::png_header(640, 480)
         );
         assert_eq!(fake.screenshot_calls(), 1);
+        fake.send_input(
+            &ctx(),
+            &[("browser_mouse_down", json!({ "button": "left" }))],
+        )
+        .await
+        .expect("send_input");
+        assert_eq!(
+            fake.inputs(),
+            vec![("browser_mouse_down".to_owned(), json!({ "button": "left" }))]
+        );
     }
 
     /// 假浏览器：不可用部署四个方法都回 `Unavailable`，且什么都没做。
@@ -683,6 +782,9 @@ mod tests {
                 .await
                 .expect_err("navigate"),
             fake.screenshot(&ctx()).await.expect_err("screenshot"),
+            fake.send_input(&ctx(), &[("browser_mouse_down", json!({}))])
+                .await
+                .expect_err("send_input"),
         ] {
             assert!(error.is_unavailable(), "{error}");
             assert_eq!(error.code(), "browser_unavailable");

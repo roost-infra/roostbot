@@ -73,6 +73,18 @@ export async function getBrowserView(workspaceId: string, start = false): Promis
   }
 }
 
+/** A frame from the screenshot fallback, for a browser whose stream cannot be
+ *  opened. Shaped like a stream frame; `{state:'idle'}` when nothing is running.
+ *  It never starts the browser: polling must not have side effects. */
+export async function getBrowserScreenshot(workspaceId: string): Promise<unknown> {
+  const { data } = await api.post(
+    `/api/v1/workspaces/${workspaceId}/sandbox/browser-screenshot`,
+    {},
+    { timeout: BROWSER_LOOK_TIMEOUT_MS },
+  );
+  return data;
+}
+
 /**
  * What one viewer does with its hold on the page. Each names its holder, so a
  * renewal only extends a hold that still stands and a release ends only its own.

@@ -25,6 +25,12 @@
   `--isolated` 让 profile 只留在内存里：关掉浏览器，登录态、cookie、local storage
   一起消失。这是安全约定，不是可选项（见设计 §4.1）。
 
+  **出口代理**（browser-p3）：控制面配了 `ROOSTBOT_BROWSER_EGRESS_PROXY_URL` 时，
+  它会通过 exec 的 `BROWSER_MCP_PROXY` 传进来，entrypoint 翻成
+  `--proxy-server=<url>`——Chromium 的所有 HTTP(S) 都从控制面代理出去，代理按
+  `browser_policy` 逐目标判（解析后判，拒绝回 403 并记审计，见设计 §4.3）。
+  没配就还是直连：控制面只拦导航，拦不住页面自己发起的请求。
+
 ## 2. 谁构建
 
 镜像**不在服务端运行时构建**：控制面只认一个已经推到 registry 的 tag。
@@ -65,6 +71,11 @@ docker run --rm -it \
 | 同机 docker | `BROWSER_MCP_RELAY=1`（容器内 `socat 0.0.0.0:8932 → 127.0.0.1:8931`）+ `-p 127.0.0.1:18931:8932` | `http://127.0.0.1:18931/mcp` |
 | daytona | 把 **8932** 做成 preview（平台签发的短期 URL + token），8931 不出容器 | preview 的 URL（**下一批**才接受非回环；见设计 §5） |
 | 本机直接跑（不走容器） | `npx @playwright/mcp --host 127.0.0.1 --port 8931 ...` | `http://127.0.0.1:8931/mcp` |
+
+出口代理（browser-p3，可选）监听在**控制面**（`ROOSTBOT_BROWSER_EGRESS_PROXY_ADDR`，
+建议回环 / 可信网段），沙箱里的 Chromium 通过 `ROOSTBOT_BROWSER_EGRESS_PROXY_URL`
+指过来；docker 场景通常是 `http://host.docker.internal:9225`。代理**不做鉴权**，
+所以别把它绑到公网。
 
 注意 docker 的 `-p 8931:8931` **配不出可用端口**：端口映射连的是容器的 eth0，
 不是容器回环，所以反向绑定的 MCP 在容器外拨不到。这就是 relay（8932）存在的原因。

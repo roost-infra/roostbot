@@ -268,12 +268,15 @@ fn short_digest(server: &str, tool: &str) -> String {
 
 // ------------------------------------------------------------------ 装配
 
-/// 一个可以走 direct 的 server 行（工作区级或继承来的用户级）。
+/// 一个可以走 direct 的 server 行（工作区级或继承来的用户级 / 内置的浏览器）。
 struct DirectServer {
     key: McpServerKey,
     transport: McpTransport,
     url: Option<String>,
     header_refs: Vec<String>,
+    /// 内置 server（当前只有 `browser`）：工具清单来自
+    /// [`crate::browser_snapshot`] 的进程内快照，不是数据库的 `mcp_tool_snapshots`。
+    builtin: bool,
 }
 
 impl DirectServer {
@@ -328,6 +331,7 @@ async fn direct_catalog(
                     transport: row.transport,
                     url: row.url,
                     header_refs: row.header_refs,
+                    builtin: false,
                 });
             }
         }
@@ -347,6 +351,7 @@ async fn direct_catalog(
                         transport: row.transport,
                         url: row.url,
                         header_refs: row.header_refs,
+                        builtin: false,
                     });
                 }
             }
@@ -384,6 +389,7 @@ fn browser_direct_server(
         transport: McpTransport::Http,
         url: server.url.clone(),
         header_refs: Vec::new(),
+        builtin: true,
     }
 }
 
@@ -406,22 +412,31 @@ pub async fn resolve_direct_tools(
 
     for server in &catalog.servers {
         let key = server.key.clone();
-        let snapshot = match state.stores.mcp_snapshots.snapshot(&key).await {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                let error = McpDirectError::Store(err.to_string());
-                tracing::warn!(
-                    server = %server.name(),
-                    code = error.code(),
-                    error = %err,
-                    "读工具快照失败；跳过这个 server 的 direct 工具"
-                );
-                surface.skipped.push(DirectSkip {
-                    server: server.name().to_owned(),
-                    tool: None,
-                    error,
-                });
-                continue;
+        // 内置 server（浏览器）没有 `mcp_servers` 行，工具清单来自端点同步后的
+        // 进程内快照；普通 server 仍然只认库里的 `mcp_tool_snapshots`。
+        let snapshot = if server.builtin {
+            state
+                .browser_snapshots
+                .ensure_synced(state, workspace_id)
+                .await
+        } else {
+            match state.stores.mcp_snapshots.snapshot(&key).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    let error = McpDirectError::Store(err.to_string());
+                    tracing::warn!(
+                        server = %server.name(),
+                        code = error.code(),
+                        error = %err,
+                        "读工具快照失败；跳过这个 server 的 direct 工具"
+                    );
+                    surface.skipped.push(DirectSkip {
+                        server: server.name().to_owned(),
+                        tool: None,
+                        error,
+                    });
+                    continue;
+                }
             }
         };
         let templates = direct_templates(&snapshot.tools);
@@ -2297,6 +2312,87 @@ mod tests {
                 .iter()
                 .all(|server| server.name() != "browser"),
             "没配端点时不该注册"
+        );
+    }
+
+    /// 假发现：固定返回两个浏览器工具，记录拨号次数（离网）。
+    #[derive(Debug, Default)]
+    struct BrowserDiscovery {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::mcp_oauth::McpToolDiscovery for BrowserDiscovery {
+        async fn discover(
+            &self,
+            _server_url: &str,
+            _access_token: &str,
+        ) -> Result<Vec<SnapshotToolDraft>, crate::mcp_oauth::McpDiscoveryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                SnapshotToolDraft::new("browser_navigate", "打开页面", json!({"type": "object"})),
+                SnapshotToolDraft::new(
+                    "browser_take_screenshot",
+                    "截图",
+                    json!({"type": "object"}),
+                ),
+            ])
+        }
+    }
+
+    /// `tools/list` 同步之后，`browser__*` 工具真的出现在 direct 面（P2 的缺口）。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn browser_tools_reach_the_direct_surface_after_a_tools_list_sync() {
+        let _serial = crate::routes::features::TEST_OVERRIDE_LOCK
+            .lock()
+            .expect("覆盖表测试锁未被毒化");
+        let _reset = BrowserOverrideReset;
+        let _ = crate::routes::features::test_override("browser", Some(true));
+        let discovery = Arc::new(BrowserDiscovery::default());
+        let dir =
+            std::env::temp_dir().join(format!("roostbot-mcp-browser-tools-{}", Uuid::now_v7()));
+        let state = AppState::builder(test_settings(dir), None)
+            .without_sandbox()
+            .with_secret_box(Arc::new(V2SecretBox::from_key([7_u8; 32])))
+            .with_browser_mcp_config(
+                crate::browser_mcp::BrowserMcpConfig::parse("http://127.0.0.1:18931/mcp")
+                    .expect("端点合法"),
+            )
+            .with_mcp_discovery(
+                Arc::clone(&discovery) as Arc<dyn crate::mcp_oauth::McpToolDiscovery>
+            )
+            .build();
+        let workspace_id = home(&state, "user-alice").await;
+
+        let names = |specs: Vec<roostbot_agent::tool::ToolSpec>| -> Vec<String> {
+            let mut names: Vec<String> = specs
+                .iter()
+                .map(|spec| spec.name.clone())
+                .filter(|name| name.starts_with("browser__"))
+                .collect();
+            names.sort();
+            names
+        };
+        let first = names(direct_tools_for(&state, workspace_id, None).await);
+        assert_eq!(
+            first,
+            vec![
+                "browser__browser_navigate".to_owned(),
+                "browser__browser_take_screenshot".to_owned()
+            ]
+        );
+        assert_eq!(
+            discovery.calls.load(Ordering::SeqCst),
+            1,
+            "一次同步之后就命中快照"
+        );
+        let second = names(direct_tools_for(&state, workspace_id, None).await);
+        assert_eq!(second, first);
+        assert_eq!(
+            discovery.calls.load(Ordering::SeqCst),
+            1,
+            "快照已同步，第二次装配不该再拨号"
         );
     }
 }

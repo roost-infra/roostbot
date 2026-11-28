@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { isPageUnseen, onPageUnseenChange } from '@/lib/pageVisibility';
-import { getBrowserView, navigateBrowser, setBrowserControl } from '../../utils/api';
+import { getBrowserScreenshot, getBrowserView, navigateBrowser, setBrowserControl } from '../../utils/api';
+import { readStreamMessage } from './browserProtocol';
 import { BrowserViewSession, type BrowserViewState } from './browserStream';
 
 /**
@@ -54,6 +55,11 @@ export function useBrowserView(
       ask: (start) => getBrowserView(workspaceId, start),
       control: (holder, action, releases) => setBrowserControl(workspaceId, holder, action, releases),
       navigate: (holder, navigation) => navigateBrowser(workspaceId, holder, navigation),
+      // 轮询兜底：WS 打不开时用同一份截图缓存，一次一帧（服务端 ≤2fps）。
+      poll: async () => {
+        const event = readStreamMessage(await getBrowserScreenshot(workspaceId));
+        return event?.kind === 'frame' ? event : null;
+      },
     });
   }, [view, watching, workspaceId, computerId]);
 }
