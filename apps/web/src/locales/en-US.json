@@ -4471,6 +4471,48 @@
     "optionsOfType": {
       "call": "Options · Calls",
       "put": "Options · Puts"
+    },
+    "knowledge": {
+      "notes": "Knowledge Base",
+      "note": "Knowledge Note",
+      "count_one": "{{count}} note",
+      "count_other": "{{count}} notes",
+      "nMore_one": "+{{count}} more note",
+      "nMore_other": "+{{count}} more notes",
+      "empty": "The knowledge base is empty",
+      "truncated": "Content truncated"
+    },
+    "room": {
+      "title": "Room",
+      "count_one": "{{count}} message",
+      "count_other": "{{count}} messages",
+      "sent": "Sent",
+      "empty": "No messages yet",
+      "open": "Open room",
+      "sender": {
+        "user": "You",
+        "bot": "Bot",
+        "system": "System"
+      }
+    },
+    "bot": {
+      "list": "Bots",
+      "count_one": "{{count}} bot",
+      "count_other": "{{count}} bots",
+      "nMore_one": "+{{count}} more bot",
+      "nMore_other": "+{{count}} more bots",
+      "created": "Created",
+      "open": "Open",
+      "empty": "No bots",
+      "role": {
+        "analyst": "Analyst",
+        "chief_of_staff": "Chief of Staff"
+      },
+      "status": {
+        "active": "Active",
+        "paused": "Paused",
+        "unknown": "Unknown"
+      }
     }
   },
   "setup": {

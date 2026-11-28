@@ -4463,6 +4463,43 @@
     "optionsOfType": {
       "call": "看涨期权",
       "put": "看跌期权"
+    },
+    "knowledge": {
+      "notes": "知识库",
+      "note": "知识笔记",
+      "count": "{{count}} 篇",
+      "nMore": "还有 {{count}} 篇",
+      "empty": "知识库为空",
+      "truncated": "内容已截断"
+    },
+    "room": {
+      "title": "房间",
+      "count": "{{count}} 条",
+      "sent": "已发送",
+      "empty": "还没有消息",
+      "open": "打开房间",
+      "sender": {
+        "user": "我",
+        "bot": "Bot",
+        "system": "系统"
+      }
+    },
+    "bot": {
+      "list": "Bot",
+      "count": "{{count}} 个",
+      "nMore": "还有 {{count}} 个",
+      "created": "已创建",
+      "open": "打开",
+      "empty": "没有 Bot",
+      "role": {
+        "analyst": "分析师",
+        "chief_of_staff": "幕僚长"
+      },
+      "status": {
+        "active": "已启用",
+        "paused": "已暂停",
+        "unknown": "未知"
+      }
     }
   },
   "setup": {

@@ -4,7 +4,7 @@ import { ChevronDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SPRING_FOLD } from '@/lib/motion';
 import { useTranscriptDisplay } from '@/lib/transcriptDisplay';
-import { INLINE_ARTIFACT_MAP, isInlineArtifactReady, openCardTarget } from './charts/InlineArtifactCards';
+import { INLINE_ARTIFACT_MAP, cardArtifactOf, openCardTarget } from './charts/InlineArtifactCards';
 import { PILL_ROW_CLASS, isPillArtifactType } from './charts/pillArtifacts';
 import { announceAnchoredToggle } from '../utils/anchoredToggle';
 import { summarizeCompletedItems } from './messageList/activitySummary';
@@ -66,8 +66,11 @@ const ActivityBlock = memo(function ActivityBlock({
     // A user-data README read never arrives here: the projection that built
     // these items drops it, under the root it stamped on them.
     for (const item of items) {
+      const artifact = item.type === 'tool_call'
+        ? cardArtifactOf(item.toolName, item.toolCallResult, item.toolCall?.args)
+        : null;
       if (item.type === 'tool_call' && item._liveState === 'completed' && !item._annotationStep
-        && isInlineArtifactReady(item.toolName, item.toolCallResult?.artifact)) {
+        && artifact && INLINE_ARTIFACT_MAP[String(artifact.type)]) {
         charts.push(item);
       } else {
         timeline.push(item);
@@ -144,8 +147,8 @@ const ActivityBlock = memo(function ActivityBlock({
   const chartGroups: Array<{ key: string; pill: boolean; cards: Array<{ key: string; node: React.ReactNode }> }> = [];
   for (const item of charts) {
     if (item.type !== 'tool_call') continue;
-    const artifact = item.toolCallResult?.artifact;
-    const Chart = artifact && INLINE_ARTIFACT_MAP[artifact.type as string];
+    const artifact = cardArtifactOf(item.toolName, item.toolCallResult, item.toolCall?.args);
+    const Chart = artifact && INLINE_ARTIFACT_MAP[String(artifact.type)];
     if (!Chart) continue;
     const pill = isPillArtifactType(artifact.type);
     const node = <Chart artifact={artifact} toolArgs={item.toolCall?.args} onClick={() => openCardTarget(artifact, onOpenChart, () => onToolCallClick?.(item))} />;
