@@ -111,14 +111,42 @@ async fn execute_code_bootstrap_can_import_the_overlay_tools_package() {
         }
         let agents = root.join(".agents");
         walk(&agents, "  ", &mut listing);
+        // 再跑一次解释器，问它自己看到了什么：站点钩子有没有把 .agents 加进
+        // sys.path、环境变量到没到。Linux 上只在 CI 失败，靠这段区分。
+        let probe_code = format!(
+            "import os,sys;sys.path.insert(0,{});import sitecustomize;\
+             print('AGENTS=',os.environ.get('ROOSTBOT_AGENTS_PATH'));\
+             print('ISDIR=',os.path.isdir(os.environ.get('ROOSTBOT_AGENTS_PATH') or ''));\
+             print('PATH=',sys.path);",
+            serde_json::to_string(&sdk_path).expect("sdk path")
+        );
+        let mut probe = std::process::Command::new(&argv[0]);
+        probe
+            .args(["-I", "-B", "-c", &probe_code])
+            .current_dir(root)
+            .env_clear();
+        for (key, value) in &env {
+            probe.env(key, value);
+        }
+        let probe_out = probe
+            .output()
+            .map(|out| {
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            })
+            .unwrap_or_else(|err| format!("probe 启动失败: {err}"));
         panic!(
-            "execute_code 形态下 import tools 失败: {}\nagents tree:\n{}",
+            "execute_code 形态下 import tools 失败: {}\nagents tree:\n{}\nprobe:\n{}",
             String::from_utf8_lossy(&output.stderr),
             if listing.is_empty() {
                 "（.agents 不存在或为空）".to_owned()
             } else {
                 listing
-            }
+            },
+            probe_out
         );
     }
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hi");
