@@ -8,14 +8,16 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
 use roostbot_db::{
-    FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow, WorkspaceFilesRepo,
+    FileGrantRow, FileUploadRow, NewFileUploadRow, NewWorkspaceFileRow, WorkspaceEventRow,
+    WorkspaceFileRow, WorkspaceFilesRepo,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::StoreError;
 use crate::workspace_files::{
-    FileGrant, FileUpload, NewWorkspaceEvent, UploadStatus, WorkspaceEvent, WorkspaceFilesStore,
+    FileGrant, FileUpload, NewWorkspaceEvent, NewWorkspaceFile, UploadStatus, WorkspaceBackupState,
+    WorkspaceEvent, WorkspaceFile, WorkspaceFilesStore,
 };
 
 #[derive(Debug, Clone)]
@@ -79,6 +81,17 @@ fn event_from_row(row: WorkspaceEventRow) -> WorkspaceEvent {
         payload: row.payload.0,
         created_at: row.created_at,
     }
+}
+
+fn file_from_row(row: WorkspaceFileRow) -> Result<WorkspaceFile, StoreError> {
+    Ok(WorkspaceFile {
+        path: row.path,
+        size_bytes: u64::try_from(row.size_bytes)
+            .map_err(|_| StoreError::Unavailable("清单大小不是非负数".to_owned()))?,
+        mtime_ns: row.mtime_ns,
+        sha256: row.sha256,
+        backed_up: row.backed_up,
+    })
 }
 
 fn i64_of(value: u64) -> Result<i64, StoreError> {
@@ -226,5 +239,125 @@ impl WorkspaceFilesStore for PgWorkspaceFilesStore {
                 .await
                 .map_err(|err| db_error(&err))?;
         Ok(rows.into_iter().map(event_from_row).collect())
+    }
+
+    async fn list_files(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<WorkspaceFile>, StoreError> {
+        let rows = WorkspaceFilesRepo::list_files(&self.pool, workspace_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))?;
+        rows.into_iter().map(file_from_row).collect()
+    }
+
+    async fn upsert_files(
+        &self,
+        workspace_id: WorkspaceId,
+        files: &[NewWorkspaceFile],
+    ) -> Result<u64, StoreError> {
+        let rows: Vec<NewWorkspaceFileRow<'_>> = files
+            .iter()
+            .map(|file| NewWorkspaceFileRow {
+                path: &file.path,
+                size_bytes: i64::try_from(file.size_bytes).unwrap_or(i64::MAX),
+                mtime_ns: file.mtime_ns,
+                sha256: &file.sha256,
+                backed_up: file.backed_up,
+            })
+            .collect();
+        WorkspaceFilesRepo::upsert_files(&self.pool, workspace_id.as_uuid(), &rows)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn delete_files(
+        &self,
+        workspace_id: WorkspaceId,
+        paths: &[String],
+    ) -> Result<u64, StoreError> {
+        WorkspaceFilesRepo::delete_files(&self.pool, workspace_id.as_uuid(), paths)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn prune_files(
+        &self,
+        workspace_id: WorkspaceId,
+        keep: &[String],
+    ) -> Result<u64, StoreError> {
+        WorkspaceFilesRepo::prune_files(&self.pool, workspace_id.as_uuid(), keep)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn backup_state(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceBackupState, StoreError> {
+        let row = WorkspaceFilesRepo::get_backup_state(&self.pool, workspace_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(
+            row.map_or_else(WorkspaceBackupState::default, |row| WorkspaceBackupState {
+                last_backed_up_at: row.last_backed_up_at,
+                restore_offered_at: row.restore_offered_at,
+                restore_incomplete: row.restore_incomplete,
+            }),
+        )
+    }
+
+    async fn claim_backup_scan(
+        &self,
+        workspace_id: WorkspaceId,
+        token: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, StoreError> {
+        WorkspaceFilesRepo::claim_backup_scan(
+            &self.pool,
+            workspace_id.as_uuid(),
+            token,
+            i64::try_from(ttl_secs).unwrap_or(i64::MAX),
+        )
+        .await
+        .map_err(|err| db_error(&err))
+    }
+
+    async fn release_backup_scan(
+        &self,
+        workspace_id: WorkspaceId,
+        token: &str,
+    ) -> Result<(), StoreError> {
+        WorkspaceFilesRepo::release_backup_scan(&self.pool, workspace_id.as_uuid(), token)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn offer_restore(&self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        WorkspaceFilesRepo::offer_restore(&self.pool, workspace_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn take_restore_offer(&self, workspace_id: WorkspaceId) -> Result<bool, StoreError> {
+        WorkspaceFilesRepo::take_restore_offer(&self.pool, workspace_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn mark_backed_up(&self, workspace_id: WorkspaceId) -> Result<(), StoreError> {
+        WorkspaceFilesRepo::mark_backed_up(&self.pool, workspace_id.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn set_restore_incomplete(
+        &self,
+        workspace_id: WorkspaceId,
+        incomplete: bool,
+    ) -> Result<(), StoreError> {
+        WorkspaceFilesRepo::set_restore_incomplete(&self.pool, workspace_id.as_uuid(), incomplete)
+            .await
+            .map_err(|err| db_error(&err))
     }
 }
