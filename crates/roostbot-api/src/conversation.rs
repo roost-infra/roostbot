@@ -137,17 +137,26 @@ pub(crate) async fn record_thread_event(
     }
 }
 
-/// 会话级 system / 投资画像 / 技能清单的落库（T8b 头部不变量 + issue #26）。
+/// 会话级 system / Bot 身份 / 投资画像 / 技能清单的落库（T8b 头部不变量 +
+/// issue #26 / #57）。
 ///
 /// 写点固定在 `persist_turn_start` **之前**：item 的写入顺序就是历史顺序。
 /// - 会话级 system 必须排在第一条 user 之前；
-/// - 投资画像与技能清单更新必须排在本轮 user 之前，否则下一轮投影会把更新
-///   挪到 user 之后，"第二回合以上一回合为前缀"就断了。
+/// - Bot 身份、投资画像与技能清单更新必须排在本轮 user 之前，否则下一轮投影会
+///   把更新挪到 user 之后，"第二回合以上一回合为前缀"就断了。
 ///
-/// 行为：
+/// 正文顺序固定为 **基础提示 → Bot 身份 → 投资画像 → 技能清单**（见
+/// [`crate::system_prompt::render_with_profile`]）。身份段来自这一轮命中的
+/// `bot`；`None`（legacy 线程）不注入空段。
+///
+/// 行为（字段语义）：`ThreadSettings.skills_hash` 名字沿用历史，但 hash 的
+/// 其实是**整条会话 system**（基础提示 + 身份 + 画像 + 清单），不是只有清单。
+/// 它是"上一份注入内容"的快速比较；`last_system_message` 的正文是它丢失时的
+/// 字节兜底。因此身份/persona 变化和清单变化走同一条追加路径。
+///
 /// - 线程里还没有 `system_message` → 写第一条（会话级头部，之后**永不改写**）；
-/// - 已有，且本轮"基础提示 + 画像 + 清单"与 `ThreadSettings.skills_hash`
-///   不同 → **追加**一条；
+/// - 已有，且本轮整条 system 与 `skills_hash` / 最后一条 system 文本不同 →
+///   **追加**一条（in-history append，不改头部）；
 /// - 没变 → 不写（头部逐字节不变的核心）。
 ///
 /// 尽力而为：读线程 / 工作区 / 偏好、物化、写库任何一步失败都只记日志，不拦
@@ -185,10 +194,14 @@ pub(crate) async fn sync_session_system(
             return;
         }
     };
-    // 会话 system = **基础提示 + 投资画像 + 技能清单**（一条）。在这之前只有
-    // 技能清单，模型看不到 `.agents/user` 记忆挂载点，也看不到用户设置。
+    // 会话 system = **基础提示 + Bot 身份 + 投资画像 + 技能清单**（一条）。
+    // 身份段让模型知道"这一轮以谁的名义说话"（issue #57）；没有 bot 的 legacy
+    // 线程保持旧字节（不注入空段）。persona 变化走下面的整条 system 比较：
+    // 头部永不改写，只在历史里追加。
+    let identity = bot.map(crate::system_prompt::BotIdentity::from_bot);
     let skills = crate::skills_prompt::render_skills_prompt(&entries);
     let rendered = std::sync::Arc::new(crate::system_prompt::render_with_profile(
+        identity,
         profile.as_deref(),
         skills.as_deref(),
     ));
@@ -1085,7 +1098,7 @@ mod tests {
     use roostbot_core::{Env, Settings};
     use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
     use roostbot_protocol::{Thread, Turn, TurnStatus};
-    use roostbot_store::{MemoryThreadStore, NewSkill};
+    use roostbot_store::{ApprovalMode, BotStatus, MemoryThreadStore, NewSkill};
 
     use super::*;
 
@@ -1337,6 +1350,33 @@ mod tests {
             .collect()
     }
 
+    /// 一条测试用的 bot 身份（`sync_session_system` 只读 name / role / persona 与
+    /// skills，不需要真的落库）。
+    fn test_bot(name: &str, persona: &str) -> Bot {
+        Bot {
+            id: uuid::Uuid::now_v7(),
+            user_id: "user-a".to_owned(),
+            workspace_id: None,
+            name: name.to_owned(),
+            role: roostbot_store::ROLE_ANALYST.to_owned(),
+            runtime: "rust".to_owned(),
+            persona: persona.to_owned(),
+            avatar: serde_json::json!({}),
+            provider: None,
+            model: None,
+            skills: Vec::new(),
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
+            approval: ApprovalMode::Ask,
+            memory_scopes: Vec::new(),
+            status: BotStatus::Active,
+            primary_thread_id: None,
+            created_by: "user-a".to_owned(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
     /// T8b：会话级 system 只写一次；清单没变不追加；变化恰好追加一条。
     ///
     /// 这是"头部不变量"在**真实落库/投影链路**上的验收：写入顺序 = 历史顺序，
@@ -1542,6 +1582,112 @@ mod tests {
                 .iter()
                 .any(|message| message.content.contains("- 风险偏好：激进")),
             "最新偏好必须在投影里"
+        );
+    }
+
+    /// issue #57：bot 身份进会话 system，顺序在基础提示之后、投资画像之前；
+    /// 同一身份重复同步不追加，改 persona 只追加一条（头部永不改写）。
+    #[tokio::test]
+    async fn bot_identity_is_injected_and_only_appended_on_persona_change() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        state
+            .stores
+            .user
+            .get_or_create("user-a")
+            .await
+            .expect("建用户");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        // 1) legacy（无 bot）：字节与旧行为完全一致，不含空的身份段。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let legacy = system_items(&store, thread_id).await;
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0], crate::system_prompt::render(None));
+        assert!(!legacy[0].contains("你的身份"), "无 bot 不注入身份段");
+
+        // 2) 同一线程第一次以 bot 身份跑：追加一条带身份的 system（旧头部不动）。
+        let bot = test_bot("风控分析师", "  你只做风控，先问清仓位。\n");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
+        let with_bot = system_items(&store, thread_id).await;
+        assert_eq!(with_bot.len(), 2, "身份首次生效只追加一条");
+        assert_eq!(with_bot[0], legacy[0], "会话头部不能被改写");
+        assert!(
+            with_bot[1].starts_with(&crate::system_prompt::base()),
+            "身份段必须跟在基础提示之后"
+        );
+        assert!(
+            with_bot[1].contains("你的身份：风控分析师（analyst）"),
+            "{}",
+            with_bot[1]
+        );
+        assert!(with_bot[1].contains("你只做风控，先问清仓位。"));
+        assert!(
+            !with_bot[1].contains("\n\n你只做"),
+            "persona 首尾空白被去掉"
+        );
+
+        // 3) 同一份身份再跑：不追加——两次请求的 system 逐字节相同（前缀稳定）。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
+        assert_eq!(system_items(&store, thread_id).await, with_bot);
+
+        // 4) 改 persona：只追加一条新 system，历史里的两条保持原样。
+        let changed = test_bot("风控分析师", "现在只做执行。");
+        sync_session_system(
+            &state,
+            thread_id,
+            TurnId::now(),
+            RunId::now(),
+            Some(&changed),
+        )
+        .await;
+        let after = system_items(&store, thread_id).await;
+        assert_eq!(after.len(), 3, "persona 变化只追加一条");
+        assert_eq!(&after[..2], &with_bot[..], "历史 system 不能被改写");
+        assert!(
+            after[2].contains("你的身份：风控分析师（analyst）")
+                && after[2].contains("现在只做执行。"),
+            "{}",
+            after[2]
+        );
+        assert!(!after[2].contains("先问清仓位"), "旧 persona 不该再出现");
+
+        // 5) 头部投影仍然是最早那条无身份的 system：身份以 in-history append 生效。
+        let projected = HistoryProjection::project(
+            &store.load(thread_id).await.expect("读线程").items,
+            &ProjectionPolicy::default(),
+        );
+        assert_eq!(projected[0].role, roostbot_agent::Role::System);
+        assert_eq!(projected[0].content, legacy[0]);
+        assert!(
+            projected
+                .iter()
+                .any(|message| message.content.contains("现在只做执行。")),
+            "最新 persona 必须在投影里"
         );
     }
 
