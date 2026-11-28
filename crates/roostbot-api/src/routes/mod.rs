@@ -27,6 +27,9 @@ pub mod keys;
 pub mod knowledge;
 pub mod market;
 pub mod market_data;
+// 行情实时推送（WS）：兴趣集合 + poller + 首帧/增量（见
+// docs/design/market-streaming.md）；未启用时 503 `market_ws_unavailable`。
+pub mod market_ws;
 pub mod marketplace;
 pub mod mcp;
 pub mod mcp_oauth;
@@ -129,6 +132,9 @@ pub fn modules() -> Vec<Module> {
         automations::module(),
         mcp_vault::module(),
         market_data::module(),
+        // 行情实时推送：`/ws/v1/market-data/{market}` + `status`。
+        // `{market}` 与 `status` 是同一前缀下的兄弟路由（静态段优先）。
+        market_ws::module(),
         market::module(),
         news::module(),
         // 财报研究：转发行情上游的同名路径（未配置 → 503，上游 4xx 透传）。

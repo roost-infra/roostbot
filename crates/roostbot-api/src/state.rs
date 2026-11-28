@@ -294,6 +294,16 @@ pub struct AppState {
     /// 用 `dyn MarketProvider` 而不是具体类型：宿主 / 测试可以注入只实现
     /// 接口的 provider，生产是 [`roostbot_market::SourceChain`]。
     pub market_provider: Option<Arc<dyn roostbot_market::MarketProvider>>,
+    /// 行情实时推送（`ROOSTBOT_MARKET_WS=1` + Redis）。
+    ///
+    /// `None` = 这个部署没有推送：`/ws/v1/market-data/*` 返回 503
+    /// `market_ws_unavailable`，前端继续走 HTTP 轮询——**降级不是故障**，
+    /// 行情读接口不受影响（见 `docs/design/market-streaming.md`）。
+    ///
+    /// 为什么不在 `build()` 里按环境变量构造：连 Redis 是异步的，而
+    /// `build()` 是同步的。生产入口（`apps/server`）在 `build()` 之后注入；
+    /// 测试直接赋内存后端（`MarketStream::memory`）。
+    pub market_stream: Option<Arc<roostbot_market_stream::MarketStream>>,
     /// 构造失败的模型：下一次 `GET /v1/models` 标 `available: false`。
     failed_models: Arc<Mutex<HashSet<String>>>,
     /// 指标句柄（未配置 telemetry 时是 no-op）。
@@ -839,6 +849,8 @@ impl AppStateBuilder {
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
             market_provider,
+            // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
+            market_stream: None,
             secrets,
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             builtin_mcp: self
