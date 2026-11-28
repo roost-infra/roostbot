@@ -3,11 +3,23 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
+# 完整版：Postgres + Redis + server + worker + web（需要 .env 里的模型 key）。
 up:
     docker compose up -d --wait
 
+# 只看日志：just logs [service]
+logs service="":
+    docker compose logs -f {{service}}
+
+ps:
+    docker compose ps
+
 down:
     docker compose down
+
+# 连数据卷一起删（下次从空库开始）。
+reset:
+    docker compose down -v
 
 check:
     cargo c

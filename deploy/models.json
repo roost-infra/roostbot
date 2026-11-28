@@ -1,0 +1,31 @@
+{
+  "default": "deepseek-chat",
+  "models": [
+    {
+      "key": "deepseek-chat",
+      "display_name": "DeepSeek Chat",
+      "provider": "deepseek",
+      "model_id": "deepseek-chat",
+      "tier": 0,
+      "visible": true,
+      "context_window": 65536,
+      "reasoning_efforts": []
+    },
+    {
+      "key": "deepseek-reasoner",
+      "display_name": "DeepSeek Reasoner",
+      "provider": "deepseek",
+      "model_id": "deepseek-reasoner",
+      "tier": 0,
+      "visible": true,
+      "context_window": 65536,
+      "reasoning_efforts": []
+    }
+  ],
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "ROOSTBOT_DEEPSEEK_API_KEY"
+    }
+  }
+}

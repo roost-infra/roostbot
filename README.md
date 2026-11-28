@@ -202,8 +202,22 @@ apps/web    ──► the dsalpha web app (unchanged protocol)
 
 ## Get started
 
-Prerequisites: Rust 1.92+, Node 22+, pnpm 12+, and Postgres if you want durable
-state (the demo runs on an in-memory store).
+**Full stack in containers (Postgres + Redis + server + worker + web):**
+
+```bash
+cp .env.example .env        # 填入 ROOSTBOT_DEEPSEEK_API_KEY
+docker compose up -d --wait # 首次构建 Rust 镜像约 5–10 分钟
+# web: http://127.0.0.1:8080   api: http://127.0.0.1:8000
+docker compose logs -f server
+docker compose down         # 加 -v 连数据卷一起删
+```
+
+`deploy/` 下是三个镜像配方：后端（Rust release）、前端（pnpm build + nginx）、
+以及 nginx 的 SSE/WS 反代配置。工作区数据挂 `roostbot-data` 卷，模型清单挂
+`deploy/models.json`（换模型只改这一个文件）。
+
+**Or run it on your host** (Rust 1.92+, Node 22+, pnpm 12+; Postgres optional —
+the demo runs on an in-memory store):
 
 ```bash
 git clone https://github.com/roost-infra/roostbot.git

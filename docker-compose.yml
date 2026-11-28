@@ -1,18 +1,103 @@
-# 本地开发依赖，生产不从这里部署。
+# 完整版（本机）：Postgres + Redis + server + worker + web。
+#   docker compose up -d --wait
+# 需要在仓库根 .env 里提供 ROOSTBOT_DEEPSEEK_API_KEY（或替换成自己的模型）。
+name: roostbot
+
 services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_USER: roostbot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-roostbot}
       POSTGRES_DB: roostbot
-    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d roostbot"]
-      interval: 2s
+      test: ["CMD-SHELL", "pg_isready -U roostbot -d roostbot"]
+      interval: 3s
       timeout: 3s
-      retries: 30
-    volumes: ["pgdata:/var/lib/postgresql/data"]
+      retries: 20
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  server:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.server
+    environment:
+      ROOSTBOT_ENV: dev
+      ROOSTBOT_ADDR: 0.0.0.0:8000
+      ROOSTBOT_LOG: info,tower_http=info
+      DATABASE_URL: postgres://roostbot:${POSTGRES_PASSWORD:-roostbot}@postgres:5432/roostbot
+      ROOSTBOT_DATA_DIR: /data
+      ROOSTBOT_MODELS_PATH: /etc/roostbot/models.json
+      ROOSTBOT_DEEPSEEK_API_KEY: ${ROOSTBOT_DEEPSEEK_API_KEY:-}
+      ROOSTBOT_MARKET_SOURCES: ${ROOSTBOT_MARKET_SOURCES:-eastmoney,tencent,sina}
+      # 容器内就是隔离边界：local 执行面即可（不依赖 Docker socket）。
+      ROOSTBOT_SANDBOX_PROVIDER: local
+      ROOSTBOT_ALLOW_LOCAL_EXEC: "1"
+      ROOSTBOT_FRAMES: redis
+      ROOSTBOT_FRAMES_URL: redis://redis:6379
+      ROOSTBOT_DEV_NO_AUTH: "1"
+      NO_PROXY: 127.0.0.1,localhost,postgres,redis
+    volumes:
+      - roostbot-data:/data
+      - ./deploy/models.json:/etc/roostbot/models.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  worker:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.server
+    entrypoint: ["roostbot-worker"]
+    environment:
+      ROOSTBOT_ENV: dev
+      ROOSTBOT_LOG: info
+      DATABASE_URL: postgres://roostbot:${POSTGRES_PASSWORD:-roostbot}@postgres:5432/roostbot
+      ROOSTBOT_DATA_DIR: /data
+      ROOSTBOT_MODELS_PATH: /etc/roostbot/models.json
+      ROOSTBOT_DEEPSEEK_API_KEY: ${ROOSTBOT_DEEPSEEK_API_KEY:-}
+      ROOSTBOT_MARKET_SOURCES: ${ROOSTBOT_MARKET_SOURCES:-eastmoney,tencent,sina}
+      ROOSTBOT_SANDBOX_PROVIDER: local
+      ROOSTBOT_ALLOW_LOCAL_EXEC: "1"
+      ROOSTBOT_FRAMES: redis
+      ROOSTBOT_FRAMES_URL: redis://redis:6379
+      NO_PROXY: 127.0.0.1,localhost,postgres,redis
+    volumes:
+      - roostbot-data:/data
+      - ./deploy/models.json:/etc/roostbot/models.json:ro
+    depends_on:
+      server:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      server:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  roostbot-data:

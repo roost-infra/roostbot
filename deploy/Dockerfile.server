@@ -1,0 +1,20 @@
+# 后端镜像：一次编译 server 与 worker，运行时用 command 区分。
+FROM rust:1.92-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY apps/server ./apps/server
+COPY apps/worker ./apps/worker
+RUN cargo build --release -p roostbot-server -p roostbot-worker
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=builder /src/target/release/roostbot-server /usr/local/bin/roostbot-server
+COPY --from=builder /src/target/release/roostbot-worker /usr/local/bin/roostbot-worker
+# 模型清单与工作区数据都挂卷（见 docker-compose.yml）。
+ENV ROOSTBOT_ADDR=0.0.0.0:8000
+EXPOSE 8000
+ENTRYPOINT ["roostbot-server"]
