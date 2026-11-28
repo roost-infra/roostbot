@@ -1,0 +1,31 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/memos.ts 的 MemoReadResponse，不是从后端生成）。P2b：read 响应补 key/original_filename/mime_type/encoding/metadata_*/source_* 与时间戳（`/memo/user/read?key=` 与 `?path=` 两种参数都收）。",
+  "endpoint": "GET /api/v1/memo/user/read?path=",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/memos.ts::MemoReadResponse（readUserMemo 传 { key }）",
+  "required": {
+    "key": "report.md",
+    "path": "report.md",
+    "original_filename": "report.md",
+    "mime_type": "text/markdown",
+    "content": "资料",
+    "encoding": "utf-8",
+    "description": null,
+    "summary": null,
+    "metadata_status": null,
+    "metadata_error": null,
+    "size_bytes": 6,
+    "created_at": null,
+    "modified_at": null,
+    "source_kind": null,
+    "source_workspace_id": null,
+    "source_path": null,
+    "truncated": false,
+    "total_lines": 1
+  },
+  "optional": {
+    "$comment": "`scope` 是后端旧键。metadata_status/summary/description/source_* 在 v1 没有来源 → null。",
+    "known_gaps": {
+      "backend_only": ["scope"]
+    }
+  }
+}

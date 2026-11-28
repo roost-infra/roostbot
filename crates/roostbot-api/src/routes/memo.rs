@@ -18,12 +18,14 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use base64::Engine as _;
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use roostbot_policy::SandboxPolicy;
 use roostbot_tools::fs::MAX_WRITE_BYTES;
 use roostbot_tools::{EntryKind, FileSystem, LocalFs};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use std::path::Path;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
@@ -76,6 +78,8 @@ pub struct DownloadQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct ReadQuery {
+    /// 前端 `readUserMemo(key)` 用 `?key=`；`path` 是既有写法，两个都收。
+    #[serde(alias = "key")]
     pub path: String,
     #[serde(default)]
     pub offset: Option<usize>,
@@ -103,7 +107,67 @@ fn memo_fs(state: &AppState, principal: &Principal) -> Result<LocalFs, ApiError>
     Ok(LocalFs::new(root, SandboxPolicy::DangerFullAccess))
 }
 
-fn entry_json(entry: &roostbot_tools::DirEntry) -> Value {
+const MIME_MARKDOWN: &str = "text/markdown";
+
+/// 扩展名 → MIME。只映射我们真认识的类型；未知给 `null`，不编一个
+/// `application/octet-stream` 冒充已知。
+fn mime_type_of(path: &str, kind: EntryKind) -> Option<&'static str> {
+    if kind == EntryKind::Dir {
+        return None;
+    }
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())?;
+    Some(match extension.as_str() {
+        "md" | "markdown" => MIME_MARKDOWN,
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "zip" => "application/zip",
+        _ => return None,
+    })
+}
+
+fn original_filename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn timestamp_json(time: std::io::Result<std::time::SystemTime>) -> Value {
+    match time {
+        Ok(time) => json!(DateTime::<Utc>::from(time).to_rfc3339_opts(SecondsFormat::Millis, true)),
+        Err(_) => Value::Null,
+    }
+}
+
+/// 磁盘时间戳：`created_at` / `modified_at`。没有来源（或平台不支持
+/// birthtime）就是 `null`——不拿 mtime 冒充创建时间。
+fn file_times(root: &Path, path: &str) -> (Value, Value) {
+    let Ok(metadata) = std::fs::metadata(root.join(path)) else {
+        return (Value::Null, Value::Null);
+    };
+    (
+        timestamp_json(metadata.created()),
+        timestamp_json(metadata.modified()),
+    )
+}
+
+/// memo 列表的一行：既有 `path/kind/size`，再补前端 `MemoEntry` 的别名。
+///
+/// - `key` = `path`；`size_bytes` = `size`；
+/// - `original_filename` = 路径最后一段；`mime_type` 由扩展名推导；
+/// - `metadata_status` / `description` / `source_*` / `sha256` 在 v1 没有来源
+///   （memo 不解析、不索引上传物）→ `null`，不编造 `ready` / `upload`。
+fn entry_json(entry: &roostbot_tools::DirEntry, root: &Path) -> Value {
+    let (created_at, modified_at) = file_times(root, &entry.path);
     json!({
         "path": entry.path,
         "kind": match entry.kind {
@@ -111,6 +175,19 @@ fn entry_json(entry: &roostbot_tools::DirEntry) -> Value {
             EntryKind::Dir => "dir",
         },
         "size": entry.size,
+        // P2b：前端 MemoEntry 的键（旧键保留在上面）。
+        "key": entry.path,
+        "original_filename": original_filename(&entry.path),
+        "mime_type": mime_type_of(&entry.path, entry.kind),
+        "size_bytes": entry.size,
+        "description": Value::Null,
+        "metadata_status": Value::Null,
+        "created_at": created_at,
+        "modified_at": modified_at,
+        "source_kind": Value::Null,
+        "source_workspace_id": Value::Null,
+        "source_path": Value::Null,
+        "sha256": Value::Null,
     })
 }
 
@@ -124,7 +201,11 @@ pub async fn list(
     let path = normalize_rel(query.path.as_deref());
     let depth = query.depth.unwrap_or(1).clamp(1, MAX_DEPTH);
     let listing = fs.list_dir(&path, depth).await.map_err(map_file_error)?;
-    let entries: Vec<Value> = listing.entries.iter().map(entry_json).collect();
+    let entries: Vec<Value> = listing
+        .entries
+        .iter()
+        .map(|entry| entry_json(entry, fs.root()))
+        .collect();
     Ok(Json(json!({
         "scope": "memo",
         "path": path,
@@ -144,11 +225,26 @@ pub async fn read(
         .read_file(&query.path, query.offset.unwrap_or(1), query.limit)
         .await
         .map_err(map_file_error)?;
+    let (created_at, modified_at) = file_times(fs.root(), &query.path);
     Ok(Json(json!({
         "scope": "memo",
         "path": query.path,
+        // P2b：前端 MemoReadResponse 的键（旧键 path/scope/truncated/total_lines 保留）。
+        "key": query.path,
+        "original_filename": original_filename(&query.path),
+        "mime_type": mime_type_of(&query.path, EntryKind::File),
         "content": result.content,
+        "encoding": "utf-8",
+        "description": Value::Null,
+        "summary": Value::Null,
+        "metadata_status": Value::Null,
+        "metadata_error": Value::Null,
         "size_bytes": result.content.len(),
+        "created_at": created_at,
+        "modified_at": modified_at,
+        "source_kind": Value::Null,
+        "source_workspace_id": Value::Null,
+        "source_path": Value::Null,
         "truncated": result.truncated,
         "total_lines": result.total_lines,
     })))
@@ -289,7 +385,7 @@ pub async fn regenerate(
         .entries
         .iter()
         .filter(|entry| entry.kind == EntryKind::File)
-        .map(entry_json)
+        .map(|entry| entry_json(entry, fs.root()))
         .collect();
     Ok(Json(json!({
         "scope": "memo",

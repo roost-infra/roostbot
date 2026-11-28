@@ -247,6 +247,7 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "mcp-workspace-servers",
         "mcp-tools",
         "mcp-import",
+        "memo-read",
     ] {
         let document = load_fixture(name);
         assert!(document.is_object(), "{name}.json 的 required 必须是对象");
@@ -554,7 +555,8 @@ async fn memory_user_response_matches_fixture() {
     assert_fixture("memory-user", &body);
 }
 
-/// `GET /memo/user`：顶层 `entries` / `truncated` 对齐（条目语义差记录在 fixture）。
+/// `GET /memo/user`：条目补前端 `MemoEntry` 的别名（key=path、mime 推导等）；
+/// `GET /memo/user/read`：补 `key/original_filename/mime_type/encoding/...`。
 #[tokio::test]
 async fn memo_user_response_matches_fixture() {
     let harness = Harness::new();
@@ -562,7 +564,7 @@ async fn memo_user_response_matches_fixture() {
         .send(
             "PUT",
             "/api/v1/memo/user/write",
-            Some(json!({ "path": "research/report.md", "content": "资料" })),
+            Some(json!({ "path": "report.md", "content": "资料" })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "写 memo 失败: {written}");
@@ -571,7 +573,37 @@ async fn memo_user_response_matches_fixture() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["entries"].as_array().map(Vec::len), Some(1), "{body}");
     assert_eq!(body["truncated"], false, "{body}");
+    let entry = &body["entries"][0];
+    assert_eq!(
+        entry["key"], "report.md",
+        "MemoEntry.key 必须是 path: {body}"
+    );
+    assert_eq!(entry["original_filename"], "report.md", "{body}");
+    assert_eq!(entry["mime_type"], "text/markdown", "{body}");
+    assert_eq!(entry["size_bytes"], 6, "{body}");
     assert_fixture("memo-user", &body);
+
+    let (status, read) = harness
+        .send("GET", "/api/v1/memo/user/read?path=report.md", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["key"], "report.md", "{read}");
+    assert_eq!(read["content"], "资料", "{read}");
+    assert_eq!(read["encoding"], "utf-8", "{read}");
+    assert_fixture("memo-read", &read);
+
+    // `?key=`（前端 readUserMemo 的写法）是 `?path=` 的别名。
+    let (status, by_key) = harness
+        .send("GET", "/api/v1/memo/user/read?key=report.md", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{by_key}");
+    assert_eq!(by_key["content"], "资料", "{by_key}");
+
+    // 空数据路径：空目录列空数组，不编条目。
+    let empty = Harness::new();
+    let (status, body) = empty.send("GET", "/api/v1/memo/user", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entries"], json!([]), "{body}");
 }
 
 /// `GET /bots`：`{bots, max_bots}` 与 BotInfo 行字段（本批审计未发现差）。
