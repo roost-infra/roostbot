@@ -758,11 +758,10 @@ impl Tool for McpDirectTool {
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
-        if !args.is_object() {
-            return Err(ToolError::InvalidArgs(
-                "MCP 工具参数必须是 JSON 对象".to_owned(),
-            ));
-        }
+        // 快照里的 `inputSchema` 在本地先校验；坏参数不发往远端。
+        // 放在 `ensure_still_direct` 之前：参数错是调用方错误，优先于
+        // "工具被重新同步掉了"这类装配状态。
+        crate::mcp_args::validate_mcp_arguments(&self.spec.name, &self.spec.parameters, &args)?;
         // 调用前复核快照：工具可能在回合中途被重新同步掉、或绑定改回了 ptc。
         // 快照是唯一工具清单来源，所以这里不是"额外保险"，是语义的一部分。
         self.ensure_still_direct().await?;
@@ -1503,6 +1502,29 @@ mod tests {
         overrides: &[(&str, ToolBinding)],
         tools: &[(&str, &str)],
     ) {
+        let schemas: Vec<(&str, &str, Value)> = tools
+            .iter()
+            .map(|(name, description)| {
+                (
+                    *name,
+                    *description,
+                    json!({
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                    }),
+                )
+            })
+            .collect();
+        set_tools_with_schemas(state, key, overrides, &schemas).await;
+    }
+
+    /// 同 [`set_tools`]，但每个工具带自己的 `inputSchema`（本地参数校验用例）。
+    async fn set_tools_with_schemas(
+        state: &AppState,
+        key: &McpServerKey,
+        overrides: &[(&str, ToolBinding)],
+        tools: &[(&str, &str, Value)],
+    ) {
         let mut settings = BindingSettings::new();
         for (name, binding) in overrides {
             settings.set_override(name, *binding);
@@ -1520,15 +1542,8 @@ mod tests {
                 key,
                 tools
                     .iter()
-                    .map(|(name, description)| {
-                        SnapshotToolDraft::new(
-                            *name,
-                            *description,
-                            json!({
-                                "type": "object",
-                                "properties": {"text": {"type": "string"}},
-                            }),
-                        )
+                    .map(|(name, description, schema)| {
+                        SnapshotToolDraft::new(*name, *description, schema.clone())
                     })
                     .collect(),
                 TS,
@@ -1780,6 +1795,105 @@ mod tests {
                 .and_then(|args| args.get("text"))
                 .and_then(Value::as_str),
             Some("hi")
+        );
+    }
+
+    /// 5b) 坏参数在本地被拒（`invalid_tool_arguments` + JSON Pointer），
+    /// 不发 `tools/call`；合法参数照常发。快照的 `inputSchema` 是唯一依据。
+    #[tokio::test]
+    async fn bad_arguments_are_rejected_before_the_remote_call() {
+        let (url, fake, _handle) =
+            start_fake(|_body| json!({"structuredContent": {"result": "ok"}})).await;
+        let dir = TempDir::new().expect("临时目录");
+        let state = test_state(dir.path().to_path_buf());
+        let workspace_id = home(&state, "alice").await;
+        let key = add_server(
+            &state,
+            workspace_id,
+            server_draft("demo", McpTransport::Http, Some(&url)),
+        )
+        .await;
+        set_tools_with_schemas(
+            &state,
+            &key,
+            &[("create_issue", ToolBinding::Direct)],
+            &[(
+                "create_issue",
+                "建 issue",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "minLength": 3},
+                        "priority": {"type": "integer", "minimum": 1, "maximum": 5},
+                    },
+                    "required": ["title"],
+                    "additionalProperties": false,
+                }),
+            )],
+        )
+        .await;
+
+        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let tool = tool_named(&surface, "demo__create_issue");
+
+        // required：根级违约（JSON Pointer = ""）
+        let error = tool
+            .call(&tool_ctx(), json!({}))
+            .await
+            .expect_err("缺 title 必须拒绝");
+        match error {
+            ToolError::Coded { code, message } => {
+                assert_eq!(code, "invalid_tool_arguments");
+                assert!(message.contains("required"), "{message}");
+            }
+            other => panic!("应是 Coded，得到 {other:?}"),
+        }
+
+        // minLength：路径精确到 /title
+        let error = tool
+            .call(&tool_ctx(), json!({"title": "ab"}))
+            .await
+            .expect_err("title 太短");
+        match error {
+            ToolError::Coded { message, .. } => {
+                assert!(message.contains("/title"), "{message}");
+                assert!(message.contains("minLength"), "{message}");
+            }
+            other => panic!("应是 Coded，得到 {other:?}"),
+        }
+
+        // maximum：路径精确到 /priority
+        let error = tool
+            .call(&tool_ctx(), json!({"title": "hello", "priority": 9}))
+            .await
+            .expect_err("priority 越界");
+        match error {
+            ToolError::Coded { message, .. } => {
+                assert!(message.contains("/priority"), "{message}");
+                assert!(message.contains("maximum"), "{message}");
+            }
+            other => panic!("应是 Coded，得到 {other:?}"),
+        }
+
+        {
+            let seen = fake.seen.lock().expect("假 server 锁未被毒化");
+            assert!(
+                !seen.methods.iter().any(|method| method == "tools/call"),
+                "本地拒绝后不该发 tools/call: {:?}",
+                seen.methods
+            );
+            assert!(seen.calls.is_empty());
+        }
+
+        // 合法参数照常发；证明严格校验没有误伤。
+        tool.call(&tool_ctx(), json!({"title": "hello", "priority": 3}))
+            .await
+            .expect("合法参数必须通过");
+        let seen = fake.seen.lock().expect("假 server 锁未被毒化");
+        assert_eq!(seen.calls.len(), 1);
+        assert_eq!(
+            seen.calls[0].get("name").and_then(Value::as_str),
+            Some("create_issue")
         );
     }
 

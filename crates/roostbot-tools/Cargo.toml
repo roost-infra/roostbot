@@ -20,6 +20,8 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
+# 工具参数运行时校验 + 编译缓存（见 `src/tool_args.rs`）。
+jsonschema = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # 交棒：命令进独立任务 + 等待上限（time::timeout）。

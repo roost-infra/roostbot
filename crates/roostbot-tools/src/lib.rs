@@ -17,6 +17,7 @@ pub mod fs;
 pub mod market;
 pub mod plan;
 pub mod subagent;
+pub mod tool_args;
 
 pub use agent::{
     AgentToolDeps, AgentToolError, AgentToolFamily, AgentToolGates, ArtifactService, DISABLED_ENV,
@@ -64,6 +65,10 @@ pub use market::{
 };
 pub use plan::{PlanState, UpdatePlan};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
+pub use tool_args::{
+    INVALID_TOOL_ARGUMENTS, SchemaCache, TOOL_SCHEMA_INVALID, ToolArgumentError, global_cache,
+    validate_args,
+};
 
 use std::sync::Arc;
 
