@@ -311,6 +311,10 @@ fn tool_error(err: MarketGatewayError) -> ToolError {
 pub struct GetQuoteArgs {
     /// 标的代码，1–20 个（重复的自动去重）。个股如 `AAPL`、`600519.SH`、`0700.HK`；
     /// 指数如 `GSPC`、`IXIC`（不要带 `^` 前缀）。代码会被转成大写。
+    ///
+    /// `maxItems` 是**真的会生效**的约束（`tool_args::validate_args` 按 schema 校验），
+    /// 不只是给模型看的说明。
+    #[schemars(length(max = 20))]
     pub symbols: Vec<String>,
     /// 标的类型：`stocks` = 个股（默认），`indexes` = 指数。
     #[serde(default)]
@@ -321,6 +325,10 @@ pub struct GetQuoteArgs {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct GetDailyPricesArgs {
     /// 标的代码（单个）。个股如 `AAPL`、`600519.SH`；指数如 `GSPC`。
+    ///
+    /// 长度与字符集来自真实约束：`symbol` 会被转成大写后发给上游，逗号/空格/`&`
+    /// 会破坏 query，所以在参数层就拒绝（JSON Pointer 指到 `/symbol`）。
+    #[schemars(length(min = 1, max = 32), pattern(r"^\s*[A-Za-z0-9._^\-]+\s*$"))]
     pub symbol: String,
     /// 标的类型：`stocks` = 个股（默认），`indexes` = 指数。
     #[serde(default)]
@@ -328,12 +336,15 @@ pub struct GetDailyPricesArgs {
     /// 最近多少个**交易日**（默认 30，最多 500）。给了 `start_date` / `end_date`
     /// 时以日期区间为准，本字段只限制最多返回多少根。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 500))]
     pub days: Option<u32>,
     /// 起始日期 `YYYY-MM-DD`（含）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(r"^\d{4}-\d{2}-\d{2}$"))]
     pub start_date: Option<String>,
     /// 结束日期 `YYYY-MM-DD`（含）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(pattern(r"^\d{4}-\d{2}-\d{2}$"))]
     pub end_date: Option<String>,
 }
 
@@ -371,6 +382,9 @@ impl Tool for GetQuote {
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        // 先按 schema 校验，再 serde 收窄：`maxItems` 这类约束 serde 不看。
+        let spec = <Self as Tool>::spec(self);
+        crate::tool_args::validate_args(&spec.parameters, &args).map_err(ToolError::from)?;
         let parsed: GetQuoteArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
         let symbols = normalize_symbols(&parsed.symbols)?;
@@ -414,6 +428,10 @@ impl Tool for GetDailyPrices {
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        // 先按 schema 校验：`symbol` 的 `pattern` / `length`、`days` 的 `range`、
+        // 日期字段的 `pattern` 都在这里生效（serde 只做类型收窄，不看这些）。
+        let spec = <Self as Tool>::spec(self);
+        crate::tool_args::validate_args(&spec.parameters, &args).map_err(ToolError::from)?;
         let parsed: GetDailyPricesArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
         let symbol = normalize_symbol(&parsed.symbol)?;
@@ -1258,6 +1276,32 @@ mod tests {
         assert!(MarketToolsDeps::enabled(FakeGateway::ok(reply(json!({})))).is_available());
     }
 
+    /// schema 里必须真的写着运行时校验的约束：生成端（schemars）与执行端
+    /// （`tool_args`）看的是同一份 `parameters`，不是两份手写常量。
+    #[test]
+    fn schemas_carry_the_constraints_validation_enforces() {
+        let daily = ToolSpec::from_schema::<GetDailyPricesArgs>(GET_DAILY_PRICES_TOOL, "");
+        let props = &daily.parameters["properties"];
+        assert_eq!(props["days"]["minimum"], 1);
+        assert_eq!(props["days"]["maximum"], 500);
+        assert_eq!(props["symbol"]["maxLength"], 32);
+        assert!(
+            props["symbol"]["pattern"].is_string(),
+            "{}",
+            daily.parameters
+        );
+        assert_eq!(props["start_date"]["pattern"], r"^\d{4}-\d{2}-\d{2}$");
+        assert_eq!(props["end_date"]["pattern"], r"^\d{4}-\d{2}-\d{2}$");
+        assert_eq!(
+            daily.parameters["required"],
+            json!(["symbol"]),
+            "symbol 必须 required"
+        );
+
+        let quote = ToolSpec::from_schema::<GetQuoteArgs>(GET_QUOTE_TOOL, "");
+        assert_eq!(quote.parameters["properties"]["symbols"]["maxItems"], 20);
+    }
+
     /// 2：报价成功——文本含价格、涨跌、带时区的时间；artifact 是结构化的。
     #[tokio::test]
     async fn get_quote_summarises_price_change_and_time() {
@@ -1322,7 +1366,7 @@ mod tests {
         assert_eq!(gateway.calls(), 0, "参数不合法时不该打上游");
     }
 
-    /// 4：超过 20 个 symbol → 参数错误。
+    /// 4：超过 20 个 symbol → 参数错误（schema 的 `maxItems` 在本层生效）。
     #[tokio::test]
     async fn get_quote_rejects_more_than_twenty_symbols() {
         let gateway = FakeGateway::ok(reply(snapshot_payload()));
@@ -1337,9 +1381,16 @@ mod tests {
             .call(&ctx(), json!({ "symbols": symbols }))
             .await
             .expect_err("21 个 symbol 必须报错");
-        assert!(matches!(err, ToolError::InvalidArgs(_)), "{err:?}");
-        assert!(err.to_string().contains("20"), "{err}");
-        assert_eq!(gateway.calls(), 0);
+        match err {
+            ToolError::Coded { code, message } => {
+                assert_eq!(code, "invalid_tool_arguments");
+                assert!(message.contains("/symbols"), "{message}");
+                assert!(message.contains("20"), "{message}");
+                assert!(message.contains("maxItems"), "{message}");
+            }
+            other => panic!("应是 schema 校验错误，得到 {other:?}"),
+        }
+        assert_eq!(gateway.calls(), 0, "本地拒绝后不该打上游");
     }
 
     /// 5：会破坏上游 query 的字符（逗号 / & / 空格）在参数层就被拒绝。
@@ -1406,9 +1457,12 @@ mod tests {
         );
     }
 
-    /// 7：日期格式不对 / 区间倒置 → 参数错误；`days` 越界被夹到上限。
+    /// 7：日期格式 / 区间倒置 / `days` 越界 → 参数错误。
+    ///
+    /// 两条路径都覆盖：`pattern` / `range` 由 schema 校验层拒（`Coded` 且带
+    /// JSON Pointer），"格式对但日期不存在"与"区间倒置"仍由业务逻辑拒。
     #[tokio::test]
-    async fn get_daily_prices_validates_dates_and_clamps_days() {
+    async fn get_daily_prices_validates_dates_and_days() {
         let gateway = FakeGateway::ok(reply(daily_payload()));
         let tool = registry(Arc::clone(&gateway))
             .get(GET_DAILY_PRICES_TOOL)
@@ -1420,7 +1474,24 @@ mod tests {
                 json!({ "symbol": "AAPL", "start_date": "2026/10/01" }),
             )
             .await
-            .expect_err("日期格式错误");
+            .expect_err("斜杠日期应由 schema 拒绝");
+        match err {
+            ToolError::Coded { code, message } => {
+                assert_eq!(code, "invalid_tool_arguments");
+                assert!(message.contains("/start_date"), "{message}");
+                assert!(message.contains("pattern"), "{message}");
+            }
+            other => panic!("应是 schema 校验错误，得到 {other:?}"),
+        }
+
+        // 格式对但日期不存在：schema 过，业务逻辑拒。
+        let err = tool
+            .call(
+                &ctx(),
+                json!({ "symbol": "AAPL", "start_date": "2026-99-99" }),
+            )
+            .await
+            .expect_err("不存在的日期");
         assert!(matches!(err, ToolError::InvalidArgs(_)), "{err:?}");
         assert!(err.to_string().contains("YYYY-MM-DD"), "{err}");
 
@@ -1433,10 +1504,26 @@ mod tests {
             .expect_err("区间倒置");
         assert!(err.to_string().contains("不能晚于"), "{err}");
 
-        // days 超上限 → 请求里的 from 仍是一个合法日期（夹到 500 个交易日）。
-        tool.call(&ctx(), json!({ "symbol": "AAPL", "days": 99_999 }))
+        // days 越界：schema 的 minimum / maximum 生效（不再静默夹取）。
+        for (days, keyword) in [(99_999, "maximum"), (0, "minimum")] {
+            let err = tool
+                .call(&ctx(), json!({ "symbol": "AAPL", "days": days }))
+                .await
+                .expect_err("越界 days 必须拒绝");
+            match err {
+                ToolError::Coded { code, message } => {
+                    assert_eq!(code, "invalid_tool_arguments");
+                    assert!(message.contains("/days"), "{message}");
+                    assert!(message.contains(keyword), "{message}");
+                }
+                other => panic!("应是 schema 校验错误，得到 {other:?}"),
+            }
+        }
+
+        // 边界值 500 仍是合法调用：不该被严格校验误伤。
+        tool.call(&ctx(), json!({ "symbol": "AAPL", "days": 500 }))
             .await
-            .expect("越界 days 应夹到上限而不是报错");
+            .expect("边界值 500 应通过");
         let requests = gateway.requests();
         assert_eq!(requests.len(), 1);
         match &requests[0] {
@@ -1449,6 +1536,58 @@ mod tests {
             }
             other => panic!("应是日线请求: {other:?}"),
         }
+    }
+
+    /// 7b：`symbol` 的 `pattern` / `maxLength` 与 `required` 由 schema 层拒绝，
+    /// 且**一次上游都不打**。
+    #[tokio::test]
+    async fn get_daily_prices_rejects_bad_symbols_before_the_upstream() {
+        let gateway = FakeGateway::ok(reply(daily_payload()));
+        let tool = registry(Arc::clone(&gateway))
+            .get(GET_DAILY_PRICES_TOOL)
+            .expect("已注册");
+
+        for symbol in ["AAPL,MSFT", "AAPL&limit=1", "BRK B"] {
+            let err = tool
+                .call(&ctx(), json!({ "symbol": symbol }))
+                .await
+                .expect_err("会破坏 query 的 symbol 必须拒绝");
+            match err {
+                ToolError::Coded { code, message } => {
+                    assert_eq!(code, "invalid_tool_arguments", "{symbol}");
+                    assert!(message.contains("/symbol"), "{message}");
+                    assert!(message.contains("pattern"), "{message}");
+                }
+                other => panic!("{symbol}: 应是 schema 校验错误，得到 {other:?}"),
+            }
+        }
+
+        let long = "A".repeat(33);
+        let err = tool
+            .call(&ctx(), json!({ "symbol": long }))
+            .await
+            .expect_err("超过 maxLength 必须拒绝");
+        match err {
+            ToolError::Coded { message, .. } => {
+                assert!(message.contains("/symbol"), "{message}");
+                assert!(message.contains("maxLength"), "{message}");
+            }
+            other => panic!("应是 maxLength 错误，得到 {other:?}"),
+        }
+
+        let err = tool
+            .call(&ctx(), json!({}))
+            .await
+            .expect_err("缺 symbol 必须拒绝");
+        match err {
+            ToolError::Coded { code, message } => {
+                assert_eq!(code, "invalid_tool_arguments");
+                assert!(message.contains("required"), "{message}");
+            }
+            other => panic!("应是 required 错误，得到 {other:?}"),
+        }
+
+        assert_eq!(gateway.calls(), 0, "本地校验失败后不该打上游");
     }
 
     /// 8：市场概览成功——市场状态 + 指数行都在，artifact 两块齐全。

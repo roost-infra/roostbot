@@ -982,11 +982,8 @@ impl Tool for PresetMcpTool {
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
-        if !args.is_object() {
-            return Err(ToolError::InvalidArgs(
-                "MCP 工具参数必须是 JSON 对象".to_owned(),
-            ));
-        }
+        // 远端 server 的 `inputSchema` 在本地先校验：坏参数不出门。
+        crate::mcp_args::validate_mcp_arguments(&self.spec.name, &self.spec.parameters, &args)?;
         let text = remote_tool_call(&self.url, &self.remote_name, args)
             .await
             .map_err(ToolError::from)?;
@@ -1408,7 +1405,8 @@ mod tests {
         pub struct FakeMcp {
             seen: Arc<Mutex<Vec<String>>>,
             calls: Arc<Mutex<Vec<Value>>>,
-            tools: Arc<Vec<String>>,
+            /// `(name, inputSchema)`；schema 决定本地校验能不能拦住坏参数。
+            tools: Arc<Vec<(String, Value)>>,
         }
 
         impl FakeMcp {
@@ -1460,14 +1458,11 @@ mod tests {
                     let tools: Vec<Value> = fake
                     .tools
                     .iter()
-                    .map(|name| {
+                    .map(|(name, schema)| {
                         json!({
                             "name": name,
                             "description": format!("{name} 的说明。第二句不该进 summary 模式。"),
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"symbol": {"type": "string"}},
-                            },
+                            "inputSchema": schema,
                         })
                     })
                     .collect();
@@ -1495,10 +1490,32 @@ mod tests {
 
         /// 起服务，返回 `(url, 句柄)`。`tools` 的顺序就是 `tools/list` 的顺序。
         pub async fn start(tools: &[&str]) -> (String, FakeMcp) {
+            let schemas: Vec<(&str, Value)> = tools
+                .iter()
+                .map(|name| {
+                    (
+                        *name,
+                        json!({
+                            "type": "object",
+                            "properties": {"symbol": {"type": "string"}},
+                        }),
+                    )
+                })
+                .collect();
+            start_with_schemas(&schemas).await
+        }
+
+        /// 同 [`start`]，但每个工具带自己的 `inputSchema`（本地校验用例）。
+        pub async fn start_with_schemas(tools: &[(&str, Value)]) -> (String, FakeMcp) {
             let fake = FakeMcp {
                 seen: Arc::new(Mutex::new(Vec::new())),
                 calls: Arc::new(Mutex::new(Vec::new())),
-                tools: Arc::new(tools.iter().map(|tool| (*tool).to_owned()).collect()),
+                tools: Arc::new(
+                    tools
+                        .iter()
+                        .map(|(name, schema)| ((*name).to_owned(), schema.clone()))
+                        .collect(),
+                ),
             };
             let app = Router::new()
                 .route("/mcp", post(handler))
@@ -1697,6 +1714,109 @@ mod tests {
             "发服务端原始名，不发折叠名"
         );
         assert_eq!(calls[0]["arguments"]["symbol"], "600519");
+    }
+
+    /// 14b) 坏参数在**本地**被拒（`invalid_tool_arguments` + JSON Pointer），
+    /// 一次 `tools/call` 都不发；合法参数照常发。
+    #[tokio::test]
+    async fn bad_arguments_are_rejected_locally_without_upstream_call() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "pattern": "^[0-9]{6}$"},
+                "days": {"type": "integer", "minimum": 1, "maximum": 500},
+                "mode": {"type": "string", "enum": ["stocks", "indexes"]},
+            },
+            "required": ["symbol"],
+            "additionalProperties": false,
+        });
+        let (url, fake) = fake_mcp::start_with_schemas(&[("get_a_realtime", schema)]).await;
+        let dir = TempDir::new().expect("临时目录");
+        let body = format!(
+            r#"{{"name":"astock-data","transport":"http","default_url":"{url}","expose":{{"market":["get_a_realtime"]}}}}"#
+        );
+        let preset =
+            load_preset_with(&write(&dir, "bad-args.json", &body), |_| None).expect("合法预设");
+        let registry = attach_presets(ToolRegistry::new(), &[preset], &discovery(), false).await;
+        let tool = registry
+            .get("astock-data__get_a_realtime")
+            .expect("工具已注册");
+
+        // 必填缺失
+        let error = tool
+            .call(&tool_ctx(), serde_json::json!({"days": 3}))
+            .await
+            .expect_err("缺 symbol 必须拒绝");
+        match error {
+            ToolError::Coded { code, message } => {
+                assert_eq!(code, "invalid_tool_arguments");
+                assert!(message.contains("required"), "{message}");
+            }
+            other => panic!("应是 Coded，得到 {other:?}"),
+        }
+
+        // pattern 违约：detail 的 JSON Pointer 指到 /symbol
+        let error = tool
+            .call(&tool_ctx(), serde_json::json!({"symbol": "600519.SH"}))
+            .await
+            .expect_err("symbol 不符合上游格式");
+        match error {
+            ToolError::Coded { code, message } => {
+                assert_eq!(code, "invalid_tool_arguments");
+                assert!(message.contains("/symbol"), "{message}");
+                assert!(message.contains("pattern"), "{message}");
+            }
+            other => panic!("应是 Coded，得到 {other:?}"),
+        }
+
+        // minimum 违约
+        let error = tool
+            .call(
+                &tool_ctx(),
+                serde_json::json!({"symbol": "600519", "days": 0}),
+            )
+            .await
+            .expect_err("days 越界");
+        match error {
+            ToolError::Coded { message, .. } => {
+                assert!(message.contains("/days"), "{message}");
+                assert!(message.contains("minimum"), "{message}");
+            }
+            other => panic!("应是 Coded，得到 {other:?}"),
+        }
+
+        // additionalProperties 违约
+        let error = tool
+            .call(
+                &tool_ctx(),
+                serde_json::json!({"symbol": "600519", "surprise": true}),
+            )
+            .await
+            .expect_err("多余字段");
+        match error {
+            ToolError::Coded { message, .. } => {
+                assert!(message.contains("additionalProperties"), "{message}");
+            }
+            other => panic!("应是 Coded，得到 {other:?}"),
+        }
+
+        // 本地拒绝 = 上游只看到握手，没看到 tools/call。
+        assert!(
+            !fake.methods().iter().any(|method| method == "tools/call"),
+            "本地拒绝后不该发 tools/call: {:?}",
+            fake.methods()
+        );
+        assert!(fake.calls().is_empty());
+
+        // 合法参数照常发；证明校验没有误伤。
+        tool.call(
+            &tool_ctx(),
+            serde_json::json!({"symbol": "600519", "days": 30}),
+        )
+        .await
+        .expect("合法参数必须通过");
+        assert_eq!(fake.calls().len(), 1);
+        assert_eq!(fake.calls()[0]["arguments"]["symbol"], "600519");
     }
 
     /// 15) 真资产 + 假 server 的 47 个工具：过滤后正好是 expose 的 8 个。
