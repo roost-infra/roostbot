@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, ArrowUpRight, Download, FileSpreadsheet } from 'lucide-react';
-import { Link, useParams, useSearchParams } from 'react-router';
+import { Link, Navigate, useParams, useSearchParams } from 'react-router';
 import { useTranslation } from 'react-i18next';
 
 import { apiErrorStatus } from '@/api/errors';
 import { Button } from '@/components/ui/button';
 import { Loader } from '@/components/ui/loader';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { useLocale } from '@/hooks/useLocale';
 import { formatTimestamp } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -61,6 +62,7 @@ function Evidence({ metric, number }: { metric: Metric; number: (value: number) 
 export default function QuarterResearch() {
   const { t } = useTranslation();
   const locale = useLocale();
+  const researchEnabled = useFeatureEnabled('research');
   const { symbol = '' } = useParams();
   const ticker = symbol.toUpperCase();
   const [params, setParams] = useSearchParams();
@@ -72,8 +74,13 @@ export default function QuarterResearch() {
     queryKey: ['research', 'quarter', ticker, period],
     queryFn: ({ signal }) => getQuarter(ticker, period, signal),
     staleTime: ({ state }) => state.data?.stale ? 60_000 : 5 * 60_000,
+    // The quarter route answers 503 while the market upstream (which research
+    // is forwarded from) is not configured. `features.research` says so up
+    // front: no query at all, no retries, and a direct link leaves the page.
+    enabled: researchEnabled,
     retry: false,
   });
+  if (!researchEnabled) return <Navigate to="/dashboard" replace />;
   const quarter = query.data;
   const metric = quarter?.metrics.find((item) => item.key === selectedMetric) ?? quarter?.metrics[0];
   const numbers = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });

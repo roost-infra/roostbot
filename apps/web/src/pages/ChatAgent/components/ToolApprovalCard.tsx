@@ -13,7 +13,9 @@ import { humanizeKey } from '../utils/structuredResult';
 
 interface ToolApprovalCardProps {
   data: ToolApprovalState | null;
-  onApprove?: () => void;
+  /** `always` asks the backend to remember the answer for this thread
+   *  (`approve_always`); a plain click is one approval only. */
+  onApprove?: (always?: boolean) => void;
   onReject?: (message?: string) => void;
   /** The approved call has not answered yet. Only meaningful for an order,
    *  whose card waits for its receipt rather than settling on the click. */
@@ -60,6 +62,9 @@ function ToolApprovalCard({ data, onApprove, onReject, resultPending, resultLost
   const toolLabel = humanizeKey(tool);
   const isApproved = status === 'approved';
   const isRejected = status === 'rejected';
+  // 409 from `/approvals/{id}/answer`: the row was already decided or timed
+  // out. It is a record now, and no click can ever be accepted again.
+  const isExpired = status === 'expired';
 
   const detailBlock = (
     <div className="rounded-lg px-4 py-3" style={{ border: '1px solid var(--color-border-muted)' }}>
@@ -69,20 +74,33 @@ function ToolApprovalCard({ data, onApprove, onReject, resultPending, resultLost
 
   const canAct = !!onApprove || !!onReject;
 
+  const errorLine = data.error ? (
+    <p
+      role="status"
+      className="text-xs pt-2"
+      style={{ color: 'var(--color-warning)' }}
+    >
+      {data.error}
+    </p>
+  ) : null;
+
   return (
     <ResolveSwap
-      resolved={isApproved || isRejected}
+      resolved={isApproved || isRejected || isExpired}
       settled={
         <SettledStep
-          verdict={isApproved ? 'approved' : 'rejected'}
+          verdict={isExpired ? 'none' : isApproved ? 'approved' : 'rejected'}
           reason={isRejected ? data.reason : null}
           label={
-            isApproved
-              ? t('toolArtifact.directTool.approvedAction', { vendor: vendorLabel, tool: toolLabel })
-              : t('toolArtifact.directTool.rejectedAction', { vendor: vendorLabel, tool: toolLabel })
+            isExpired
+              ? t('toolArtifact.directTool.expiredAction', { vendor: vendorLabel, tool: toolLabel })
+              : isApproved
+                ? t('toolArtifact.directTool.approvedAction', { vendor: vendorLabel, tool: toolLabel })
+                : t('toolArtifact.directTool.rejectedAction', { vendor: vendorLabel, tool: toolLabel })
           }
         >
           {detailBlock}
+          {errorLine}
         </SettledStep>
       }
     >
@@ -120,6 +138,16 @@ function ToolApprovalCard({ data, onApprove, onReject, resultPending, resultLost
             </button>
             <button
               type="button"
+              onClick={(e: React.MouseEvent) => { e.stopPropagation(); onApprove?.(true); }}
+              disabled={!onApprove}
+              title={t('toolArtifact.directTool.approveAlwaysHint')}
+              className="press text-sm px-3 py-2 rounded-md font-medium disabled:opacity-50"
+              style={{ backgroundColor: 'var(--color-bg-elevated)', color: 'var(--color-text-secondary)', border: '1px solid var(--color-border-muted)' }}
+            >
+              {t('toolArtifact.directTool.approveAlways')}
+            </button>
+            <button
+              type="button"
               onClick={(e: React.MouseEvent) => { e.stopPropagation(); onReject?.(reason.trim() || undefined); }}
               disabled={!onReject}
               className="press flex items-center gap-1.5 text-sm px-4 py-2 rounded-md font-medium disabled:opacity-50"
@@ -140,6 +168,7 @@ function ToolApprovalCard({ data, onApprove, onReject, resultPending, resultLost
             />
           </div>
         )}
+        {errorLine}
       </div>
     </ResolveSwap>
   );

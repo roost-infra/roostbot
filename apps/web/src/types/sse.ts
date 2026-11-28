@@ -442,6 +442,12 @@ export interface ActionRequest {
   name?: string;
   description?: string;
   args?: Record<string, unknown>;
+  /**
+   * The backend approval row this request is answered by
+   * (`POST /api/v1/approvals/{id}/answer`). roostbot's `approval_request` items
+   * name it on each request; the interrupt id is the same id on the wire today.
+   */
+  approval_id?: string;
   question?: string;
   options?: string[];
   allow_multiple?: boolean;

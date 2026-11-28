@@ -1,3 +1,4 @@
+import { useFeatureEnabled } from './useFeatures';
 import { useEffect, useRef, useState } from 'react';
 import { queryOptions, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
@@ -720,8 +721,18 @@ export const brokeragesQuery = queryOptions({
   staleTime: Infinity,
 });
 
+/**
+ * The shipped brokerage registry, gated by `features.brokerages`.
+ *
+ * The route exists but answers `501 brokerages_unsupported` when v1 defers
+ * brokerages, and the flag is the machine-readable way to know that before
+ * asking. With it off nothing reads the endpoint and every brokerage surface
+ * that consumes this hook hides itself. An unread flag fails closed, like every
+ * other gated surface.
+ */
 export function useBrokerages() {
-  return useQuery(brokeragesQuery);
+  const enabled = useFeatureEnabled('brokerages');
+  return useQuery({ ...brokeragesQuery, enabled });
 }
 
 export function useToggleBrokerage() {

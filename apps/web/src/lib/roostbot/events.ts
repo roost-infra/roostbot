@@ -106,30 +106,39 @@ export function toolResult(item: RoostbotItem): FrontendEvent[] {
  * `interrupt_id` + `action_requests[]`。`action_requests[0].type` 决定卡片分支，
  * 其余走工具审批（`isToolApprovalInterrupt`）。
  *
- * 已知缺口（见汇报 TODO）：我们的 `ApprovalRequest` item 只有 `reason`/`payload`，
- * **没有工具名**（`AgentEvent::ApprovalRequested.action` 被 `WireMapper` 丢了，
- * 只写进中文 reason）。这里按 `reason` 的两种已知写法反解，反解不出来就留空——
- * 空名字在前端落不到卡片分支，需要后端把 action 带进 item（或前端改判据）。
+ * roostbot 的 `approval_request` item 现在带 `kind` / `action` / `tool_call_id`
+ * （`ActionKind` + 工具名），所以工具名直接取 `action`，不再从中文 reason 反解；
+ * item id 就是 approval id，`action_requests[*].approval_id` 也带上它，卡片因此
+ * 能按 `POST /approvals/{id}/answer` 逐张作答。
  */
 export function approvalInterrupt(item: RoostbotItem): FrontendEvent {
   const payload = asRecord(item.payload);
   const reason = asString(item.reason) ?? '';
   const type = asString(payload.type);
+  // `workspace_create` 等动作 kind 不是卡片分支名；只有 payload 里的 `type`
+  // 才是旧前端的分支词汇。新 item 的 `kind` 透传给 `isToolApprovalInterrupt`。
+  const action = asString(item.action);
+  const namedAction = !!action;
   const request = type && QUESTION_TYPES.has(type)
     ? { ...payload, type }
     : {
       type,
-      name: asString(payload.name) ?? toolNameFromReason(reason),
-      args: payload.args !== undefined ? asRecord(payload.args) : payload,
+      name: asString(payload.name) ?? action ?? toolNameFromReason(reason),
+      // A named action means the item is the new shape: `payload` IS the tool
+      // arguments, not a HITL envelope that happens to carry `args`.
+      args: namedAction
+        ? payload
+        : payload.args !== undefined ? asRecord(payload.args) : payload,
       description: reason,
-      tool_call_id: asString(payload.tool_call_id),
+      tool_call_id: asString(payload.tool_call_id) ?? asString(item.tool_call_id),
+      ...(item.id ? { approval_id: item.id } : {}),
     };
   return {
     event: 'interrupt',
     interrupt_id: item.id,
-    // 工具审批的卡片由 name 判据（`isDirectToolName` / `attempt_id` / `order`）
-    // 认领；`kind` 只在后端明确说是订单审批时透传。
-    kind: asString(payload.kind),
+    // 工具审批的卡片由 `kind === 'tool_approval'` 或 name 判据
+    // （`isDirectToolName` / `attempt_id` / `order`）认领。
+    kind: asString(item.kind) ?? asString(payload.kind),
     action_requests: [request],
     role: ASSISTANT,
   };

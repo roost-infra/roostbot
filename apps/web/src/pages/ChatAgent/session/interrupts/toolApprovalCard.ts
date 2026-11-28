@@ -28,7 +28,10 @@ export function isToolApprovalInterrupt(
   kind: string | undefined,
   request: ActionRequest | undefined,
 ): boolean {
-  return kind === 'order_approval' || isToolApprovalRequest(request);
+  // `tool_approval` is roostbot's own action kind on an `approval_request`
+  // item: its tool can be a builtin (`publish_artifact`) rather than a direct
+  // MCP name, so the kind is what claims it, not the name's shape.
+  return kind === 'order_approval' || kind === 'tool_approval' || isToolApprovalRequest(request);
 }
 
 export function buildToolApprovalState(
@@ -45,6 +48,10 @@ export function buildToolApprovalState(
     tool: parsed.tool,
     args: request.args && typeof request.args === 'object' ? request.args : {},
     interruptId,
+    // The answer route is per approval row. roostbot names the row on the
+    // request; when an older producer names none, the interrupt id IS the
+    // approval id (the item's id), so it stays answerable.
+    approvalId: request.approval_id ?? interruptId,
     actionIndex,
     actionCount,
     toolCallId: request.tool_call_id,

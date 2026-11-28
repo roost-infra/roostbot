@@ -92,12 +92,18 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   // no aggregates endpoint to connect to (the preflight status route 404s and
   // the handshake is refused), so the hook never opens a socket.
   const marketEnabled = useFeatureEnabled('market');
+  // `/ws/v1/market-data/*` is a separate capability: a deployment can serve
+  // REST quotes while the realtime proxy is absent (it answers 404 today).
+  // Fail closed, like every flag: absent or false means no preflight and no
+  // handshake, and the surfaces fall back to polling / static refreshes.
+  const marketWsEnabled = useFeatureEnabled('market_ws');
+  const wsEnabled = marketEnabled && marketWsEnabled;
   const [prices, setPrices] = useState<Map<string, PriceUpdate>>(() => new Map());
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [dataLevel, setDataLevel] = useState<DataLevel>(null);
   // Fail closed on the feature flag: with market data off the feed starts
-  // disabled, and the connect effect turns it on only if the flag says so.
-  const [ginlixDataEnabled, setGinlixDataEnabled] = useState(marketEnabled);
+  // disabled, and the connect effect turns it on only if the flags say so.
+  const [ginlixDataEnabled, setGinlixDataEnabled] = useState(wsEnabled);
 
   const wsRef = useRef<WebSocket | null>(null);
   const subscribedRef = useRef<Map<string, number>>(new Map()); // symbol → refCount
@@ -267,7 +273,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   }, []);
 
   const connect = useCallback(async (): Promise<void> => {
-    if (!marketEnabled || disabledRef.current || !mountedRef.current) return;
+    if (!wsEnabled || disabledRef.current || !mountedRef.current) return;
     if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) return;
 
     setGinlixDataEnabled(true);
@@ -376,7 +382,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       // onerror is always followed by onclose — onclose handles reconnect/disable
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [processMessage, resetStaleTimer, checkEndpointAvailable, marketEnabled]);
+  }, [processMessage, resetStaleTimer, checkEndpointAvailable, wsEnabled]);
 
   const scheduleReconnect = useCallback((): void => {
     if (disabledRef.current || !mountedRef.current) return;
@@ -445,11 +451,11 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     }
   }, []);
 
-  // Auto-connect on mount — and only while the market feature is on. Turning
-  // it off tears the socket down; turning it back on connects again.
+  // Auto-connect on mount — and only while both flags are on. Turning either
+  // off tears the socket down; turning them back on connects again.
   useEffect(() => {
     mountedRef.current = true;
-    if (!marketEnabled) {
+    if (!wsEnabled) {
       disabledRef.current = true;
       return () => {
         mountedRef.current = false;
@@ -464,7 +470,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       disconnect();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [marketEnabled]);
+  }, [wsEnabled]);
 
   // Drop prints past TICK_MAX_AGE_MS, so a symbol that stopped trading (the
   // close, a halt, a thin name) falls back to its quote row instead of
@@ -507,13 +513,13 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     };
   }, [connect, disconnect]);
 
-  // With the feature off the surface reads as disabled even before/without the
-  // (stateful) connect path: fail closed on the flag itself.
+  // With either feature off the surface reads as disabled even before/without
+  // the (stateful) connect path: fail closed on the flags themselves.
   return {
-    prices: marketEnabled ? prices : EMPTY_PRICES,
-    connectionStatus: marketEnabled ? connectionStatus : 'disabled',
+    prices: wsEnabled ? prices : EMPTY_PRICES,
+    connectionStatus: wsEnabled ? connectionStatus : 'disabled',
     dataLevel,
-    ginlixDataEnabled: marketEnabled && ginlixDataEnabled,
+    ginlixDataEnabled: wsEnabled && ginlixDataEnabled,
     subscribe,
     unsubscribe,
   };

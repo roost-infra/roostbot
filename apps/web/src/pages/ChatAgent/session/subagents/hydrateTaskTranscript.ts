@@ -11,7 +11,7 @@ import type { SSEEvent } from '../types';
 import type { SubagentRuntime } from '../runtime';
 import { projectSubagentHistory } from './projectHistory';
 import { resolveHistoryAgentId, type SubagentHistoryView } from './historyStore';
-import { isTerminalStatus } from './subagentStatus';
+import { isTerminalStatus, normalizeWireStatus } from './subagentStatus';
 import { deriveChildIdentity, findWorkflowChildOwner } from './workflowRunState';
 
 export interface TaskTranscriptMeta {
@@ -44,14 +44,23 @@ export async function hydrateTaskTranscript(
   const stateRef = rt.subagentStateRefsRef.current[agentId];
   if (stateRef?.messages?.length) return null;
 
-  let status: string | undefined = [meta?.status, prior?.status].find(isTerminalStatus);
+  // The run ledger spells a failed task run `failed`. Normalize the wire word
+  // into the display vocabulary (`error`) BEFORE the terminal test: `failed`
+  // is terminal evidence, and projecting it raw would leave the card on a
+  // status the display layer has never seen.
+  const terminalStatus = (raw: string | undefined | null): string | undefined => {
+    const normalized = normalizeWireStatus(raw);
+    return normalized && isTerminalStatus(normalized) ? normalized : undefined;
+  };
+
+  let status: string | undefined = terminalStatus(meta?.status) ?? terminalStatus(prior?.status);
   // Applies with or without a lane: a deep link to a still-running child has
   // no state ref yet, and hydrating it would freeze a partial transcript
   // instead of attaching to the live stream.
   if (!status) {
     try {
       const res = await getSubagentTaskStatus(threadId, shortId);
-      if (isTerminalStatus(res?.status)) status = res.status as string;
+      status = terminalStatus(res?.status);
     } catch { /* unreachable ledger reads as non-terminal */ }
     if (!status) return null;
   }

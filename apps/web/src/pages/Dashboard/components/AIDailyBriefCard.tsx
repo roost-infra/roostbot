@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { getTodayInsights, getInsightDetail, generatePersonalizedInsight } from '../utils/api';
 import { useLocale } from '@/hooks/useLocale';
 import { useNow } from '@/hooks/useNow';
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { clockTime, relativeTime } from '@/lib/format';
 import { TermChange, TermDivider } from '@/pages/ChatAgent/components/charts/TermCard';
 import { WidgetCardMeta, WidgetCardSub } from '../widgets/framework/widgetCardSlots';
@@ -82,6 +83,10 @@ function AIDailyBriefCard({ onReadFull, instanceId }: AIDailyBriefCardProps) {
   const { t } = useTranslation();
   const locale = useLocale();
   const now = useNow();
+  // The insight endpoints land with the integration; while the flag is off the
+  // card draws nothing and asks for nothing. The widget registration also
+  // declares `requiredFeature: 'insights'`, so this is the direct-use guard.
+  const insightsEnabled = useFeatureEnabled('insights');
   const [insights, setInsights] = useState<Insight[]>(insightsCache || []);
   const [loading, setLoading] = useState(!insightsCache);
   const [expanded, setExpanded] = useState(false);
@@ -99,7 +104,7 @@ function AIDailyBriefCard({ onReadFull, instanceId }: AIDailyBriefCardProps) {
   }, []);
 
   useEffect(() => {
-    if (insightsCache) return;
+    if (!insightsEnabled || insightsCache) return;
     let cancelled = false;
     getTodayInsights().then((data) => {
       if (cancelled) return;
@@ -111,7 +116,7 @@ function AIDailyBriefCard({ onReadFull, instanceId }: AIDailyBriefCardProps) {
       setLoading(false);
     });
     return () => { cancelled = true; };
-  }, []);
+  }, [insightsEnabled]);
 
   const latest: Insight | null = insights[0] || null;
   const older = insights.slice(1);
@@ -187,6 +192,7 @@ function AIDailyBriefCard({ onReadFull, instanceId }: AIDailyBriefCardProps) {
 
   // Each state below is a layer of one cell, so the brief crossfades from its
   // skeleton in place rather than cutting to a card that then rises in.
+  if (!insightsEnabled) return null;
   if (loading) {
     return (
       <SwapCell as="div" swapKey="loading">

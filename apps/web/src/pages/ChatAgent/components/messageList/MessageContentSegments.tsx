@@ -536,6 +536,10 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
           const interruptId = ta.interruptId;
           const position = { index: ta.actionIndex, count: ta.actionCount };
           const attemptId = ta.attemptId;
+          // The row to answer. A batch's cards are keyed by `proposalId#i`,
+          // while the request's own approval id is the row the backend settles.
+          const answerApprovalId = ta.approvalId ?? approvalId;
+          const answerInterruptId = interruptId ?? answerApprovalId;
           // The window between the click and the tool's answer. An order card
           // holds its shape across it rather than settling on a verdict no
           // receipt has confirmed yet, and this is the only place that can
@@ -556,8 +560,8 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
               data={ta}
               resultPending={resultPending}
               resultLost={resultLost}
-              onApprove={!readOnly && onApproveToolCall && interruptId ? () => onApproveToolCall(approvalId, interruptId, position, attemptId) : undefined}
-              onReject={!readOnly && onRejectToolCall && interruptId ? (message?: string) => onRejectToolCall(approvalId, interruptId, position, message, attemptId) : undefined}
+              onApprove={!readOnly && onApproveToolCall ? (always?: boolean) => onApproveToolCall(answerApprovalId, answerInterruptId, position, attemptId, always) : undefined}
+              onReject={!readOnly && onRejectToolCall ? (message?: string) => onRejectToolCall(answerApprovalId, answerInterruptId, position, message, attemptId) : undefined}
             />
           );
         }

@@ -47,4 +47,20 @@ describe('hydrateTaskTranscript', () => {
     expect(ghostEntry.messages).toHaveLength(0);
     expect(published[1].entries['task:ch1']).toBe(landed);
   });
+
+  it('treats the ledger spelling `failed` as terminal and normalizes it to error', async () => {
+    mockTaskHistory.mockResolvedValue({
+      items: [
+        { event: 'message_chunk', data: { agent: 'task:bad', role: 'assistant', content_type: 'text', content: 'partial' } },
+      ],
+    });
+    const subagentHistory = createSubagentHistoryStore(() => {});
+    const rt = { t: (k: string) => k, subagentHistory, subagentStateRefsRef: { current: {} } };
+
+    const view = await hydrateTaskTranscript(rt, 'thread-1', 'task:bad', { status: 'failed' });
+
+    expect(view).not.toBeNull();
+    // The projection only knows the display vocabulary; `failed` is `error`.
+    expect(subagentHistory.get().entries['task:bad'].status).toBe('error');
+  });
 });
