@@ -2282,7 +2282,8 @@ fn parse_du_bytes(stdout: &str) -> Option<u64> {
 
 /// 工作区目录名只允许一段相对路径，避免 `du` 被 `..` 带到机器根之外。
 fn workspace_dir_name(raw: Option<&str>) -> Option<&str> {
-    let dir = raw?.trim().trim_matches('/');
+    let dir = raw?.trim();
+    // 先看原始字符串：`trim_matches('/')` 会把 `/abs` 收成 `abs`，绝对路径就漏过去了。
     if dir.is_empty() || dir.contains("..") || dir.contains('/') || dir.contains('\\') {
         return None;
     }
