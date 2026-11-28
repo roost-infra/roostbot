@@ -240,6 +240,15 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "subagents",
         "users-me",
         "commands",
+        "artifact",
+        "artifact-versions",
+        "artifact-comments",
+        "artifact-workspace-lookup",
+        "mcp-workspace-servers",
+        "mcp-tools",
+        "mcp-import",
+        "memo-read",
+        "room-detail",
     ] {
         let document = load_fixture(name);
         assert!(document.is_object(), "{name}.json 的 required 必须是对象");
@@ -432,7 +441,70 @@ async fn skills_response_matches_fixture() {
         "`skills` 必须与旧键 `items` 同值: {body}"
     );
     assert_eq!(body["skills"].as_array().map(Vec::len), Some(1), "{body}");
+    let row = &body["skills"][0];
+    assert_eq!(row["origin"], "user", "SkillInfo.origin: {body}");
+    assert_eq!(row["tool_count"], 0, "{body}");
+    assert_eq!(row["tools"], json!([]), "{body}");
+    assert_eq!(row["plugin_id"], Value::Null, "{body}");
+    assert_eq!(row["disabled_scope"], Value::Null, "{body}");
+    assert_eq!(row["shadows_inherited"], false, "{body}");
     assert_fixture("skills", &body);
+
+    // `include_disabled`：默认只回启用的行，管理视图传 true 才带停用行。
+    let (status, _) = harness
+        .send(
+            "PATCH",
+            "/api/v1/skills/review",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, visible) = harness.send("GET", "/api/v1/skills", None).await;
+    assert_eq!(
+        visible["skills"].as_array().map(Vec::len),
+        Some(0),
+        "默认视图必须隐藏停用行: {visible}"
+    );
+    let (_, all) = harness
+        .send("GET", "/api/v1/skills?include_disabled=true", None)
+        .await;
+    assert_eq!(all["skills"].as_array().map(Vec::len), Some(1), "{all}");
+
+    // `all_scopes`：用户级行 + 各工作区的行，每行带自己的 workspace_id。
+    let workspace_id = harness.home_workspace().await;
+    let (status, ws_skill) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/workspaces/{workspace_id}/skills"),
+            Some(json!({
+                "name": "ws-review",
+                "description": "工作区审查",
+                "content": "检查 diff\n",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建工作区技能失败: {ws_skill}");
+    let (status, scoped) = harness
+        .send(
+            "GET",
+            "/api/v1/skills?include_disabled=true&all_scopes=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert_eq!(
+        scoped["skills"].as_array().map(Vec::len),
+        Some(2),
+        "{scoped}"
+    );
+    let ws_row = scoped["skills"]
+        .as_array()
+        .expect("skills 是数组")
+        .iter()
+        .find(|row| row["name"] == "ws-review")
+        .unwrap_or_else(|| panic!("all_scopes 必须带上工作区行: {scoped}"));
+    assert_eq!(ws_row["origin"], "workspace", "{scoped}");
+    assert_eq!(ws_row["workspace_id"], workspace_id, "{scoped}");
 }
 
 /// `GET /knowledge/notes`：前端读 `data.notes`，后端旧键 `entries` 保留且同值。
@@ -547,7 +619,8 @@ async fn memory_user_response_matches_fixture() {
     assert_fixture("memory-user", &body);
 }
 
-/// `GET /memo/user`：顶层 `entries` / `truncated` 对齐（条目语义差记录在 fixture）。
+/// `GET /memo/user`：条目补前端 `MemoEntry` 的别名（key=path、mime 推导等）；
+/// `GET /memo/user/read`：补 `key/original_filename/mime_type/encoding/...`。
 #[tokio::test]
 async fn memo_user_response_matches_fixture() {
     let harness = Harness::new();
@@ -555,7 +628,7 @@ async fn memo_user_response_matches_fixture() {
         .send(
             "PUT",
             "/api/v1/memo/user/write",
-            Some(json!({ "path": "research/report.md", "content": "资料" })),
+            Some(json!({ "path": "report.md", "content": "资料" })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "写 memo 失败: {written}");
@@ -564,7 +637,37 @@ async fn memo_user_response_matches_fixture() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["entries"].as_array().map(Vec::len), Some(1), "{body}");
     assert_eq!(body["truncated"], false, "{body}");
+    let entry = &body["entries"][0];
+    assert_eq!(
+        entry["key"], "report.md",
+        "MemoEntry.key 必须是 path: {body}"
+    );
+    assert_eq!(entry["original_filename"], "report.md", "{body}");
+    assert_eq!(entry["mime_type"], "text/markdown", "{body}");
+    assert_eq!(entry["size_bytes"], 6, "{body}");
     assert_fixture("memo-user", &body);
+
+    let (status, read) = harness
+        .send("GET", "/api/v1/memo/user/read?path=report.md", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["key"], "report.md", "{read}");
+    assert_eq!(read["content"], "资料", "{read}");
+    assert_eq!(read["encoding"], "utf-8", "{read}");
+    assert_fixture("memo-read", &read);
+
+    // `?key=`（前端 readUserMemo 的写法）是 `?path=` 的别名。
+    let (status, by_key) = harness
+        .send("GET", "/api/v1/memo/user/read?key=report.md", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{by_key}");
+    assert_eq!(by_key["content"], "资料", "{by_key}");
+
+    // 空数据路径：空目录列空数组，不编条目。
+    let empty = Harness::new();
+    let (status, body) = empty.send("GET", "/api/v1/memo/user", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entries"], json!([]), "{body}");
 }
 
 /// `GET /bots`：`{bots, max_bots}` 与 BotInfo 行字段（本批审计未发现差）。
@@ -669,4 +772,259 @@ async fn commands_response_matches_fixture() {
     assert_eq!(body["thread_id"], thread_id, "{body}");
     assert_eq!(body["commands"].as_array().map(Vec::len), Some(0), "{body}");
     assert_fixture("commands", &body);
+}
+
+// ---------------------------------------------------------------- 形状对齐批次 P2b
+
+/// `GET /artifacts/{id}`：`artifact_id` 别名与 `id` 同值；`code`/`url` 键必须在。
+/// `GET /workspaces/{id}/artifacts?path=`：前端读 `{artifact}`（查不到 = null）。
+/// `GET .../versions` / `.../comments`：裸数组 -> `{versions}` / `{comments}`。
+#[tokio::test]
+async fn artifacts_responses_match_fixtures() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, written) = harness
+        .send(
+            "PUT",
+            &format!("/api/v1/workspaces/{workspace_id}/files/write"),
+            Some(json!({ "path": "reports/a.md", "content": "# hello" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "写制品源文件失败: {written}");
+
+    let (status, published) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/workspaces/{workspace_id}/artifacts"),
+            Some(json!({ "path": "reports/a.md", "title": "报告" })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "发布工作区制品失败: {published}"
+    );
+    let artifact_id = published["artifact_id"]
+        .as_str()
+        .expect("发布响应必须带前端读的 artifact_id");
+    assert_eq!(
+        published["id"], published["artifact_id"],
+        "`artifact_id` 必须与旧键 `id` 同值: {published}"
+    );
+
+    let (status, body) = harness
+        .send("GET", &format!("/api/v1/artifacts/{artifact_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.get("code").is_some(),
+        "code 键必须在（可为 null）: {body}"
+    );
+    assert!(
+        body.get("url").is_some(),
+        "url 键必须在（可为 null）: {body}"
+    );
+    assert_fixture("artifact", &body);
+
+    // 工作区查找：带 path = `{artifact}` 信封；查不到 = artifact: null。
+    let (status, lookup) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/artifacts?path=reports/a.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{lookup}");
+    assert_eq!(lookup["artifact"]["artifact_id"], artifact_id, "{lookup}");
+    assert_fixture("artifact-workspace-lookup", &lookup);
+
+    let (status, missing) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/artifacts?path=reports/missing.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+    assert!(
+        missing["artifact"].is_null(),
+        "没记录的文件必须回 artifact: null: {missing}"
+    );
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/artifacts/{artifact_id}/versions"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "版本列表必须是对象信封: {body}");
+    assert_eq!(body["versions"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("artifact-versions", &body);
+
+    let (status, created) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/artifacts/{artifact_id}/comments"),
+            Some(json!({ "body": "这一段要改" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建评论失败: {created}");
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/artifacts/{artifact_id}/comments"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "评论列表必须是对象信封: {body}");
+    assert_eq!(body["comments"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("artifact-comments", &body);
+}
+
+/// `GET /mcp/servers` 的行补 CatalogServer 字段；`GET /workspaces/{id}/mcp/servers`
+/// 从裸数组改成 `{servers, max_servers}`；`GET .../tools` 补
+/// `server_name`/`order_modes`/`discovered_at`；import 从裸数组改成
+/// `{results, created, secrets_created, config_version}`。
+#[tokio::test]
+async fn mcp_catalog_and_import_shapes_match_fixtures() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, created) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/workspaces/{workspace_id}/mcp/servers"),
+            Some(json!({ "name": "github", "transport": "stdio", "command": "npx" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建 MCP server 失败: {created}");
+
+    // 用户级 catalog：行上有前端 CatalogServer 的字段。
+    let (status, catalog) = harness.send("GET", "/api/v1/mcp/servers", None).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    let row = &catalog["servers"][0];
+    assert_eq!(row["name"], "github", "{catalog}");
+    for key in [
+        "command",
+        "args",
+        "url",
+        "env_refs",
+        "header_refs",
+        "description",
+        "instruction",
+        "tool_exposure_mode",
+        "created_at",
+        "updated_at",
+    ] {
+        assert!(row.get(key).is_some(), "CatalogServer 缺 {key}: {catalog}");
+    }
+    assert_eq!(row["command"], "npx", "{catalog}");
+    assert_eq!(row["args"], json!([]), "{catalog}");
+    assert_fixture("mcp-servers", &catalog);
+
+    // 工作区级列表：对象信封。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/mcp/servers"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "工作区 MCP 列表必须是对象: {body}");
+    assert_eq!(body["servers"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["max_servers"], 20, "{body}");
+    assert_fixture("mcp-workspace-servers", &body);
+
+    // 工具快照：即使没发现过，三个新键也必须在（空值不编）。
+    let (status, tools) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/mcp/servers/github/tools"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{tools}");
+    assert_eq!(tools["server_name"], "github", "{tools}");
+    assert_eq!(tools["order_modes"], json!([]), "{tools}");
+    assert_eq!(tools["discovered_at"], tools["synced_at"], "{tools}");
+    assert_fixture("mcp-tools", &tools);
+
+    // 用户级 import：`{results, created, secrets_created, config_version}`。
+    let (status, imported) = harness
+        .send(
+            "POST",
+            "/api/v1/mcp/servers/import",
+            Some(json!([{ "name": "gamma", "transport": "stdio", "command": "npx" }])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "import 失败: {imported}");
+    assert!(imported.is_object(), "import 响应必须是对象: {imported}");
+    assert_eq!(imported["created"], 1, "{imported}");
+    assert_eq!(imported["secrets_created"], json!([]), "{imported}");
+    assert_eq!(imported["config_version"], 0, "{imported}");
+    assert_eq!(
+        imported["results"].as_array().map(Vec::len),
+        Some(1),
+        "{imported}"
+    );
+    assert_fixture("mcp-import", &imported);
+
+    // 空 import 的空数据路径：计数 0、空数组，不编造结果行。
+    let (status, empty) = harness
+        .send("POST", "/api/v1/mcp/servers/import", Some(json!([])))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{empty}");
+    assert_eq!(empty["results"], json!([]), "{empty}");
+    assert_eq!(empty["created"], 0, "{empty}");
+}
+
+/// `GET /rooms/{id}`：房间补 `responder`，成员补 `room_role` / `avatar`。
+/// 没有数据源的字段是 `null`（avatar 取 `bots.avatar`，新 bot 没配就是 null）。
+#[tokio::test]
+async fn room_detail_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, bot) = harness
+        .send(
+            "POST",
+            "/api/v1/bots",
+            Some(json!({ "workspace_id": workspace_id, "name": "调度" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建 bot 失败: {bot}");
+    let bot_id = bot["bot_id"].as_str().expect("bot 响应必须带 bot_id");
+
+    let (status, room) = harness
+        .send(
+            "POST",
+            "/api/v1/rooms",
+            Some(json!({ "name": "形状契约房间", "member_bot_ids": [bot_id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建房间失败: {room}");
+    let room_id = room["room_id"].as_str().expect("房间响应必须带 room_id");
+
+    let (status, body) = harness
+        .send("GET", &format!("/api/v1/rooms/{room_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.get("responder").is_some(),
+        "房间必须带 responder 键: {body}"
+    );
+    assert!(body["members"].is_array(), "{body}");
+    let member = &body["members"][0];
+    assert!(
+        member.get("room_role").is_some(),
+        "成员必须带 room_role 键: {body}"
+    );
+    assert!(
+        member.get("avatar").is_some(),
+        "成员必须带 avatar 键: {body}"
+    );
+    assert_fixture("room-detail", &body);
 }

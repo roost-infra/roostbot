@@ -1,0 +1,28 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/artifacts.ts 的 Artifact，不是从后端生成）。形状对齐批次 P2b：`GET /api/v1/artifacts/{id}` 补 `artifact_id`（与旧键 `id` 同值）；`code`/`url` 可为 null 但键必须在。",
+  "endpoint": "GET /api/v1/artifacts/{artifact_id}",
+  "source": "apps/web/src/types/artifacts.ts::Artifact, ArtifactLookup；消费方 apps/web/src/hooks/useArtifact.ts、pages/ChatAgent/utils/api/artifacts.ts::getArtifact",
+  "required": {
+    "artifact_id": "01900000-0000-7000-8000-000000000001",
+    "id": "01900000-0000-7000-8000-000000000001",
+    "workspace_id": "01900000-0000-7000-8000-000000000002",
+    "path": "reports/a.md",
+    "name": "a.md",
+    "code": null,
+    "url": null,
+    "shared": true,
+    "shared_at": null,
+    "keep_updated": true,
+    "latest_seq": 1,
+    "bound_thread_id": null,
+    "open_comments": 0,
+    "unread": 0,
+    "created_at": "2026-01-01T00:00:00.000Z"
+  },
+  "optional": {
+    "$comment": "后端仍多给 title/label/updated_at/legacy_refused；前端不读。前端的 anchor/number 等评论字段不在本端点。",
+    "known_gaps": {
+      "backend_only": ["title", "label", "updated_at", "legacy_refused"]
+    }
+  }
+}

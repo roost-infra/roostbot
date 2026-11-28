@@ -1,0 +1,38 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/api/rooms.ts 的 RoomView / RoomMemberInfo，不是从后端生成）。P2b：`GET /rooms/{id}` 的成员补 room_role（v1 无角色列 → null）与 avatar（bots.avatar；没配 → null），房间补 responder（无来源 → null）。",
+  "endpoint": "GET /api/v1/rooms/{room_id}",
+  "source": "apps/web/src/api/rooms.ts::RoomView, RoomInfo, RoomMemberInfo（getRoom / RoomPanel 读 room.responder、member.room_role、member.avatar）",
+  "required": {
+    "room_id": "01900000-0000-7000-8000-000000000001",
+    "workspace_id": null,
+    "owner_id": "user-alice-token",
+    "name": "作战室",
+    "thread_id": "01900000-0000-7000-8000-000000000002",
+    "status": "active",
+    "bulletin": "",
+    "host_bot_id": null,
+    "responder": null,
+    "latest_seq": 0,
+    "preview": null,
+    "round_id": null,
+    "round_status": null,
+    "created_at": "2026-01-01T00:00:00.000Z",
+    "updated_at": "2026-01-01T00:00:00.000Z",
+    "members": [
+      {
+        "bot_id": "01900000-0000-7000-8000-000000000003",
+        "name": "调度",
+        "role": "assistant",
+        "status": "active",
+        "room_role": null,
+        "avatar": null
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "`workspace_id` 在 v1 是从房间线程反查的（可能为 null）。`host_bot_id`/`responder`/`room_role` 都没有存储列 → null；avatar 来自 bots.avatar，测试里新建的 bot 没配头像 → null。",
+    "known_gaps": {
+      "backend_only": []
+    }
+  }
+}

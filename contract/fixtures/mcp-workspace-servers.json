@@ -1,0 +1,24 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/mcp.ts 的 EffectiveServerList，不是从后端生成）。P2b：`GET /workspaces/{id}/mcp/servers` 从裸数组改成 `{servers, max_servers}`（与用户级列表一致）。行只锁后端当前能保证的键；EffectiveServer 的 origin/status/tool_count/tools 等仍是未修的语义差。",
+  "endpoint": "GET /api/v1/workspaces/{workspace_id}/mcp/servers",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/mcp.ts::EffectiveServerList, EffectiveServer（getWorkspaceMcpServers 读 data.servers）",
+  "required": {
+    "servers": [
+      {
+        "name": "github",
+        "transport": "stdio",
+        "enabled": true,
+        "tools_count": 0
+      }
+    ],
+    "max_servers": 20
+  },
+  "optional": {
+    "$comment": "缺少的顶层键：sandbox_running / config_version（v1 没有沙箱配置版本可报）；行上的 origin/editable/status/error/tool_count/tools/missing_secrets 属于 P2.2+。",
+    "known_gaps": {
+      "missing_top_level": ["sandbox_running", "config_version"],
+      "missing_on_rows": ["origin", "editable", "status", "error", "tool_count", "tools", "missing_secrets"],
+      "backend_only": ["workspace_id", "source", "tools_count", "tools_synced_at", "created_at", "updated_at"]
+    }
+  }
+}

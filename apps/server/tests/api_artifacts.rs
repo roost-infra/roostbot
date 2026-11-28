@@ -234,7 +234,11 @@ async fn publish_creates_version_and_share_code() {
         .await;
     assert_eq!(versions.status(), StatusCode::OK);
     let versions = body_json(versions).await;
-    assert_eq!(versions.as_array().expect("版本列表是数组").len(), 1);
+    // 前端读 `{versions}` 信封（P2b 形状对齐），旧裸数组不再返回。
+    let versions = versions["versions"]
+        .as_array()
+        .expect("版本列表在 versions 信封里");
+    assert_eq!(versions.len(), 1);
     assert_eq!(versions[0]["seq"], 1);
     assert_eq!(versions[0]["entry_path"], "光模块.md");
     assert_eq!(versions[0]["origin"], "owner");
@@ -268,7 +272,13 @@ async fn publish_same_content_is_idempotent() {
             .await,
     )
     .await;
-    assert_eq!(versions.as_array().expect("版本列表是数组").len(), 1);
+    assert_eq!(
+        versions["versions"]
+            .as_array()
+            .expect("版本列表在 versions 信封里")
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -374,6 +384,7 @@ async fn publish_directory_snapshots_entry_and_siblings() {
             .await,
     )
     .await;
+    let versions = &versions["versions"];
     assert_eq!(versions[0]["entry_path"], "index.md");
     assert_eq!(versions[0]["byte_len"], 10, "字节量是所有文件之和");
 }
@@ -488,7 +499,10 @@ async fn comment_create_update_delete_soft() {
     )
     .await;
     assert!(
-        listed.as_array().expect("评论列表是数组").is_empty(),
+        listed["comments"]
+            .as_array()
+            .expect("评论列表在 comments 信封里")
+            .is_empty(),
         "软删的评论不出现在列表里"
     );
 }
@@ -603,7 +617,9 @@ async fn versions_list_is_ordered_and_immutable() {
             .await,
     )
     .await;
-    let versions = versions.as_array().expect("版本列表是数组");
+    let versions = versions["versions"]
+        .as_array()
+        .expect("版本列表在 versions 信封里");
     assert_eq!(versions.len(), 2, "两次发布 = 两个版本");
     assert_eq!(versions[0]["seq"], 1);
     assert_eq!(versions[1]["seq"], 2);
@@ -633,9 +649,15 @@ async fn versions_list_is_ordered_and_immutable() {
             .await,
     )
     .await;
-    assert_eq!(again.as_array().expect("版本列表是数组").len(), 2);
-    assert_eq!(again[0]["sha256"], first_sha);
-    assert_eq!(again[0]["byte_len"], 11);
+    assert_eq!(
+        again["versions"]
+            .as_array()
+            .expect("版本列表在 versions 信封里")
+            .len(),
+        2
+    );
+    assert_eq!(again["versions"][0]["sha256"], first_sha);
+    assert_eq!(again["versions"][0]["byte_len"], 11);
     assert_eq!(harness.blobs.written(artifact_id), vec![1, 2]);
 }
 
@@ -713,7 +735,10 @@ async fn comment_message_appends_and_is_listed_with_comment() {
             .await,
     )
     .await;
-    assert_eq!(listed.as_array().expect("评论是数组").len(), 1);
+    let listed = listed["comments"]
+        .as_array()
+        .expect("评论列表在 comments 信封里");
+    assert_eq!(listed.len(), 1);
     assert_eq!(
         listed[0]["messages"].as_array().expect("消息是数组").len(),
         2

@@ -1,0 +1,24 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/artifacts.ts 的 ArtifactVersion，不是从后端生成）。P2b：`GET /artifacts/{id}/versions` 从裸数组改成 `{versions}` 对象信封（前端 listArtifactVersions 读 data.versions）。",
+  "endpoint": "GET /api/v1/artifacts/{artifact_id}/versions",
+  "source": "apps/web/src/types/artifacts.ts::ArtifactVersion；消费方 pages/ChatAgent/utils/api/artifacts.ts::listArtifactVersions",
+  "required": {
+    "versions": [
+      {
+        "artifact_id": "01900000-0000-7000-8000-000000000001",
+        "seq": 1,
+        "entry_path": "reports/a.md",
+        "origin": "owner",
+        "byte_len": 7,
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "title": null,
+        "label": null,
+        "published_at": "2026-01-01T00:00:00.000Z"
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "版本行的键与前端一致；没有额外差异。",
+    "known_gaps": {}
+  }
+}

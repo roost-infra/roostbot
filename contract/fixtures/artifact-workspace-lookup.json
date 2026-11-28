@@ -1,0 +1,18 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/artifacts.ts 的 ArtifactLookup，不是从后端生成）。P2b：`GET /workspaces/{id}/artifacts?path=` 以前返回全量数组，前端 findArtifact 读 `{artifact}`（没有记录时 artifact: null）；现在带 path 走信封。",
+  "endpoint": "GET /api/v1/workspaces/{workspace_id}/artifacts?path=",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/artifacts.ts::findArtifact（GET 时带 { path }，读 data.artifact）",
+  "required": {
+    "artifact": {
+      "artifact_id": "01900000-0000-7000-8000-000000000001",
+      "id": "01900000-0000-7000-8000-000000000001",
+      "workspace_id": "01900000-0000-7000-8000-000000000002",
+      "path": "reports/a.md",
+      "latest_seq": 1
+    }
+  },
+  "optional": {
+    "$comment": "`path` 查不到时返回 `{\"artifact\": null}`（空数据路径）；不带 `path` 时仍是旧的全量数组，未列入本 fixture。",
+    "known_gaps": {}
+  }
+}
