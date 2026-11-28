@@ -101,6 +101,17 @@ pub enum AgentEvent {
         /// 触发边界的那一步（0 起）。
         step: u32,
     },
+    /// 工具产出的一条**制品事件**（与 dsalpha 的 SSE `artifact` 同形）。
+    ///
+    /// 工具在 [`ToolOutput::events`](crate::tool::ToolOutput::events) 里捎带它；
+    /// 映射层落成 `ItemKind::Artifact`，前端投影成 `event: artifact`。
+    /// `artifact_type` 决定前端分支（`chart_annotation` / `preview_url` / …），
+    /// `artifact_id` 是同一逻辑制品的 upsert 基名。
+    Artifact {
+        artifact_type: String,
+        artifact_id: String,
+        payload: serde_json::Value,
+    },
     /// 收件箱的消息被取走（T9）。
     ///
     /// 两种用途：

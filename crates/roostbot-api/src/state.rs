@@ -9,15 +9,16 @@ use roostbot_core::{Integrations, Settings, WorkspaceId};
 use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotStore, ComputerStore, DiskMemoryStore,
-    InboxStore, IntegrationStore, MarketStore, McpSnapshotStore, McpStore, MemoryApprovalStore,
-    MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore, MemoryComputerStore,
-    MemoryInboxStore, MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore,
-    MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
-    MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore,
-    MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore,
-    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgComputerStore, PgInboxStore,
-    PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotStore, ChartAnnotationStore, ComputerStore,
+    DiskMemoryStore, InboxStore, IntegrationStore, MarketStore, McpSnapshotStore, McpStore,
+    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
+    MemoryChartAnnotationStore, MemoryComputerStore, MemoryInboxStore, MemoryIntegrationStore,
+    MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryPluginStore,
+    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore,
+    MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore,
+    MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore,
+    PgArtifactStore, PgAutomationStore, PgBotStore, PgChartAnnotationStore, PgComputerStore,
+    PgInboxStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
     PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
     PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
     PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
@@ -98,10 +99,12 @@ pub struct Stores {
     /// **只加这一个字段**：四个功能共用同一个 trait，避免每个批次都往
     /// `Stores` 里塞一行、合并时在同一处冲突。
     pub thread_meta: Arc<dyn ThreadMetaStore>,
-    /// 工作区文件进阶元数据：分片上传 / 文件授权 / 图表批注 / 事件流。批次 1b 新增。
+    /// 工作区文件进阶元数据：分片上传 / 文件授权 / 事件流。批次 1b 新增。
     /// **只加这一个字段**：这四类数据生命周期相同（都跟着工作区走），
     /// 拆成四个 store 字段会让 `state.rs` 再次成为合并冲突点。
     pub files_meta: Arc<dyn WorkspaceFilesStore>,
+    /// 图表标注（每条一行，`chart_id = SYMBOL:timeframe`）。迁移 0040。
+    pub chart_annotations: Arc<dyn ChartAnnotationStore>,
     /// 子代理登记表（短名字 / 并发槽位 / 深度）。批次 6c 新增。
     ///
     /// 子代理线程本身仍在 `thread` 里；这里只是运行层的登记与并发不变量。
@@ -144,6 +147,7 @@ impl Stores {
                 computers: Arc::new(PgComputerStore::new(pool.clone())),
                 thread_meta: Arc::new(PgThreadMetaStore::new(pool.clone())),
                 files_meta: Arc::new(PgWorkspaceFilesStore::new(pool.clone())),
+                chart_annotations: Arc::new(PgChartAnnotationStore::new(pool.clone())),
                 subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
             },
@@ -168,6 +172,7 @@ impl Stores {
                 computers: Arc::new(MemoryComputerStore::new()),
                 thread_meta: Arc::new(MemoryThreadMetaStore::new()),
                 files_meta: Arc::new(MemoryWorkspaceFilesStore::new()),
+                chart_annotations: Arc::new(MemoryChartAnnotationStore::new()),
                 subagent: Arc::new(MemorySubAgentStore::new()),
                 inbox: Arc::new(MemoryInboxStore::new()),
             },
@@ -290,6 +295,7 @@ pub struct AppStateBuilder {
     computer: Option<Arc<dyn ComputerStore>>,
     thread_meta: Option<Arc<dyn ThreadMetaStore>>,
     files_meta: Option<Arc<dyn WorkspaceFilesStore>>,
+    chart_annotations: Option<Arc<dyn ChartAnnotationStore>>,
     subagent: Option<Arc<dyn SubAgentStore>>,
     /// 三态：默认 disabled（no-op），server/worker 用 `with_telemetry` 注入。
     telemetry: roostbot_telemetry::Telemetry,
@@ -540,6 +546,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入图表标注存储（测试隔离 / 跨工作区断言）。
+    #[must_use]
+    pub fn with_chart_annotation_store(mut self, store: Arc<dyn ChartAnnotationStore>) -> Self {
+        self.chart_annotations = Some(store);
+        self
+    }
+
     /// 显式注入子代理登记表（测试隔离并发槽位时用）。
     #[must_use]
     pub fn with_subagent_store(mut self, store: Arc<dyn SubAgentStore>) -> Self {
@@ -607,6 +620,9 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.files_meta {
             stores.files_meta = store;
+        }
+        if let Some(store) = self.chart_annotations {
+            stores.chart_annotations = store;
         }
         if let Some(store) = self.subagent {
             stores.subagent = store;
@@ -810,6 +826,7 @@ impl AppState {
             computer: None,
             thread_meta: None,
             files_meta: None,
+            chart_annotations: None,
             telemetry: roostbot_telemetry::Telemetry::disabled(),
         }
     }

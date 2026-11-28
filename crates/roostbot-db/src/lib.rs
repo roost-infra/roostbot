@@ -19,6 +19,7 @@ pub use repo::automations::{
     NewAutomationRow, NewExecutionRow,
 };
 pub use repo::bots::{BotRepo, BotRow};
+pub use repo::chart_annotations::{ChartAnnotationRepo, ChartAnnotationRow, NewChartAnnotationRow};
 pub use repo::command_jobs::{CommandJobRepo, CommandJobRow, NewCommandJobRow};
 pub use repo::computers::{
     ComputerRepo, ComputerRow, NewComputerRow, PrimaryOutcome, SshKeyRow, SshPairingRow,
@@ -49,8 +50,7 @@ pub use repo::users::{
     UserRow,
 };
 pub use repo::workspace_files::{
-    ChartAnnotationRow, FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow,
-    WorkspaceFilesRepo,
+    FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow, WorkspaceFilesRepo,
 };
 pub use repo::workspace_moves::{NewWorkspaceMove, WorkspaceMoveRepo, WorkspaceMoveRow};
 pub use repo::workspaces::{NewWorkspace, WorkspaceRepo, WorkspaceRow};

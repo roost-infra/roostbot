@@ -599,6 +599,9 @@ impl HistoryProjection {
                 // 交棒命令的输出是 UI 事实（`command_output`）；工具结果已经以
                 // `tool_result` 进过上下文，再注入一次会让同一条命令出现两遍。
                 | ItemKind::CommandOutput { .. }
+                // 制品事件（图表标注等）是 UI 事实；数据本身已在专用表里，
+                // 模型上下文不需要再看到一份。
+                | ItemKind::Artifact { .. }
                 // 子代理的完成通知是父线程的 UI/审计事实；子代理的结论已经由
                 // `wait_agent` 的 tool 结果进过上下文，再注入一次会重复。
                 | ItemKind::SubAgentResult { .. }

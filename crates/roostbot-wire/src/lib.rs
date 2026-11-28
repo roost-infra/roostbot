@@ -210,6 +210,25 @@ impl WireMapper {
                     item: self.item(item_id, ItemStatus::Started, ItemKind::Plan { steps }),
                 }));
             }
+            AgentEvent::Artifact {
+                artifact_type,
+                artifact_id,
+                payload,
+            } => {
+                // 一条 artifact 是独立 item（同一次工具调用可能产出多条），
+                // 形状与前端 `events.ts` 的 artifact 事件逐字段一致。
+                out.push(self.frame(Notification::ItemCompleted {
+                    item: self.item(
+                        ItemId::now(),
+                        ItemStatus::Completed,
+                        ItemKind::Artifact {
+                            artifact_type: artifact_type.clone(),
+                            artifact_id: artifact_id.clone(),
+                            payload: payload.clone(),
+                        },
+                    ),
+                }));
+            }
             AgentEvent::ApprovalRequested {
                 approval_id,
                 kind,
@@ -512,6 +531,50 @@ mod tests {
                 step: 3,
             } if reason == "tools_changed"
         ));
+    }
+
+    /// 图表标注等制品：工具捎带的 `Artifact` 事件落成 `artifact` item，
+    /// 前端 `projectFrame` 据此投影成 `event: artifact`（字段名保持不变）。
+    #[test]
+    fn artifact_event_becomes_an_artifact_item() {
+        let mut m = mapper();
+        let payload = serde_json::json!({
+            "op": "add",
+            "workspace_id": "ws-1",
+            "chart_id": "GOOGL:1day",
+            "symbol": "GOOGL",
+            "timeframe": "1day",
+            "annotation_id": "ann-1",
+            "annotation": {"annotation_id": "ann-1", "symbol": "GOOGL", "type": "price_line", "price": 205.0},
+        });
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::Artifact {
+                artifact_type: "chart_annotation".to_owned(),
+                artifact_id: "ann-1".to_owned(),
+                payload: payload.clone(),
+            },
+        ));
+        assert_eq!(names(&frames), ["item_completed"]);
+        let Notification::ItemCompleted { item } = &frames[0].notification else {
+            panic!("期望 item_completed");
+        };
+        let ItemKind::Artifact {
+            artifact_type,
+            artifact_id,
+            payload: got,
+        } = &item.kind
+        else {
+            panic!("期望 ItemKind::Artifact，得到 {:?}", item.kind);
+        };
+        assert_eq!(artifact_type, "chart_annotation");
+        assert_eq!(artifact_id, "ann-1");
+        assert_eq!(got, &payload);
+        assert_eq!(item.kind.type_name(), "artifact");
+        assert_eq!(
+            serde_json::to_value(&item.kind).unwrap()["type"],
+            "artifact"
+        );
     }
 
     #[test]

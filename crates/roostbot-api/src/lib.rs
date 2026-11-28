@@ -14,6 +14,7 @@ pub mod bot_tools;
 mod bots_service;
 pub mod cancels;
 pub mod catalog;
+pub mod chart_tools;
 pub mod command_jobs;
 pub mod computers;
 pub mod contract;

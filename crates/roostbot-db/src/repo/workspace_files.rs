@@ -1,9 +1,8 @@
-//! 工作区文件进阶能力的仓储：分片上传、文件授权、图表批注、工作区事件。
+//! 工作区文件进阶能力的仓储：分片上传、文件授权、工作区事件。
 //!
 //! 对应迁移 `0020_workspace_files.sql`。三条并发不变量写在 SQL 里：
 //! - `claim_complete` / `finish_upload` 用 `status` 做 CAS，`complete` 只会有一个赢家；
 //! - `set_part` 用 `parts || jsonb_build_object(...)` 一次原子完成"按 part 号覆盖"；
-//! - `chart_annotations` 走 `on conflict (workspace_id, chart_id)`，唯一索引是权威。
 //!
 //! 时间列与其它仓储一致，统一由 SQL 产出 RFC 3339（UTC，毫秒）字符串。
 
@@ -42,16 +41,6 @@ pub struct FileGrantRow {
     pub path: String,
     pub expires_at: String,
     pub created_at: String,
-}
-
-#[derive(Debug, Clone, FromRow)]
-pub struct ChartAnnotationRow {
-    pub id: Uuid,
-    pub workspace_id: Uuid,
-    pub chart_id: String,
-    pub payload: Json<serde_json::Value>,
-    pub created_at: String,
-    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -238,42 +227,6 @@ impl WorkspaceFilesRepo {
         )
         .bind(token)
         .fetch_optional(pool)
-        .await
-    }
-
-    pub async fn list_annotations(
-        pool: &PgPool,
-        workspace_id: Uuid,
-    ) -> Result<Vec<ChartAnnotationRow>, sqlx::Error> {
-        sqlx::query_as::<_, ChartAnnotationRow>(&format!(
-            "select id, workspace_id, chart_id, payload, {TIMESTAMP}, {TIMESTAMP_UPDATED} \
-             from chart_annotations where workspace_id = $1 order by chart_id asc"
-        ))
-        .bind(workspace_id)
-        .fetch_all(pool)
-        .await
-    }
-
-    /// `POST` 是整条替换：唯一约束保证每个 (workspace, chart) 只有一行。
-    pub async fn upsert_annotation(
-        pool: &PgPool,
-        id: Uuid,
-        workspace_id: Uuid,
-        chart_id: &str,
-        payload: &serde_json::Value,
-    ) -> Result<ChartAnnotationRow, sqlx::Error> {
-        sqlx::query_as::<_, ChartAnnotationRow>(&format!(
-            "insert into chart_annotations (id, workspace_id, chart_id, payload) \
-             values ($1, $2, $3, $4) \
-             on conflict (workspace_id, chart_id) do update \
-               set payload = excluded.payload, updated_at = now() \
-             returning id, workspace_id, chart_id, payload, {TIMESTAMP}, {TIMESTAMP_UPDATED}"
-        ))
-        .bind(id)
-        .bind(workspace_id)
-        .bind(chart_id)
-        .bind(Json(payload.clone()))
-        .fetch_one(pool)
         .await
     }
 

@@ -1,4 +1,4 @@
-//! 工作区文件进阶能力的元数据存储：分片上传、只读文件授权、图表批注、工作区事件。
+//! 工作区文件进阶能力的元数据存储：分片上传、只读文件授权、工作区事件。
 //!
 //! 文件内容仍然在磁盘上（`<data_dir>/uploads/<upload_id>/` 是临时片，
 //! 工作区根目录是最终文件）；这里只回答"进程重启后还得记住什么"。
@@ -10,7 +10,7 @@
 //! 1. `complete` 是 CAS（`receiving → completing → completed`），重复 complete 幂等返回
 //!    已记录的 `sha256` / `completed_bytes`；
 //! 2. 分片按 part 号幂等覆盖（`parts` 是一次原子 map 更新）；
-//! 3. 图表批注对 `(workspace_id, chart_id)` 唯一，`POST` 是整条替换。
+//! 3. 图表批注已迁到 [`crate::chart_annotation`]（`0040` 起逐条存储）。
 
 pub mod memory;
 pub mod pg;
@@ -114,17 +114,6 @@ pub struct FileGrant {
     pub created_at: String,
 }
 
-/// 一条图表批注。`payload` 是前端自定义 JSON（整条替换）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChartAnnotation {
-    pub id: Uuid,
-    pub workspace_id: WorkspaceId,
-    pub chart_id: String,
-    pub payload: serde_json::Value,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
 /// 工作区变更事件。`id` 自增，分页游标就是它。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceEvent {
@@ -194,21 +183,6 @@ pub trait WorkspaceFilesStore: Send + Sync + std::fmt::Debug {
 
     async fn create_grant(&self, grant: FileGrant) -> Result<FileGrant, StoreError>;
     async fn get_grant(&self, token: &str) -> Result<Option<FileGrant>, StoreError>;
-
-    // ------------------------------------------------------------ 图表批注
-
-    async fn list_annotations(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<ChartAnnotation>, StoreError>;
-    /// 按 `(workspace_id, chart_id)` upsert；返回值带原始 `created_at`。
-    async fn upsert_annotation(
-        &self,
-        id: Uuid,
-        workspace_id: WorkspaceId,
-        chart_id: &str,
-        payload: serde_json::Value,
-    ) -> Result<ChartAnnotation, StoreError>;
 
     // ------------------------------------------------------------ 事件流
 

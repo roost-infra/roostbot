@@ -1,6 +1,6 @@
 //! 工作区文件元数据的 Postgres 实现：薄薄一层把 `roostbot-db` 的行映射成领域类型。
 //!
-//! CAS（complete）、按 part 号覆盖、批注唯一性、事件 id 都由 SQL 保证，
+//! CAS（complete）、按 part 号覆盖、事件 id 都由 SQL 保证，
 //! 这里不重复实现并发规则。
 
 use std::collections::BTreeMap;
@@ -8,16 +8,14 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
 use roostbot_db::{
-    ChartAnnotationRow, FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow,
-    WorkspaceFilesRepo,
+    FileGrantRow, FileUploadRow, NewFileUploadRow, WorkspaceEventRow, WorkspaceFilesRepo,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::StoreError;
 use crate::workspace_files::{
-    ChartAnnotation, FileGrant, FileUpload, NewWorkspaceEvent, UploadStatus, WorkspaceEvent,
-    WorkspaceFilesStore,
+    FileGrant, FileUpload, NewWorkspaceEvent, UploadStatus, WorkspaceEvent, WorkspaceFilesStore,
 };
 
 #[derive(Debug, Clone)]
@@ -70,17 +68,6 @@ fn grant_from_row(row: FileGrantRow) -> FileGrant {
         path: row.path,
         expires_at: row.expires_at,
         created_at: row.created_at,
-    }
-}
-
-fn annotation_from_row(row: ChartAnnotationRow) -> ChartAnnotation {
-    ChartAnnotation {
-        id: row.id,
-        workspace_id: WorkspaceId::from_uuid(row.workspace_id),
-        chart_id: row.chart_id,
-        payload: row.payload.0,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
     }
 }
 
@@ -214,35 +201,6 @@ impl WorkspaceFilesStore for PgWorkspaceFilesStore {
             .await
             .map_err(|err| db_error(&err))?;
         Ok(row.map(grant_from_row))
-    }
-
-    async fn list_annotations(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<ChartAnnotation>, StoreError> {
-        let rows = WorkspaceFilesRepo::list_annotations(&self.pool, workspace_id.as_uuid())
-            .await
-            .map_err(|err| db_error(&err))?;
-        Ok(rows.into_iter().map(annotation_from_row).collect())
-    }
-
-    async fn upsert_annotation(
-        &self,
-        id: Uuid,
-        workspace_id: WorkspaceId,
-        chart_id: &str,
-        payload: serde_json::Value,
-    ) -> Result<ChartAnnotation, StoreError> {
-        let row = WorkspaceFilesRepo::upsert_annotation(
-            &self.pool,
-            id,
-            workspace_id.as_uuid(),
-            chart_id,
-            &payload,
-        )
-        .await
-        .map_err(|err| db_error(&err))?;
-        Ok(annotation_from_row(row))
     }
 
     async fn append_event(&self, event: NewWorkspaceEvent) -> Result<WorkspaceEvent, StoreError> {

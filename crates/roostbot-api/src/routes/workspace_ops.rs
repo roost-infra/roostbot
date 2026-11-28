@@ -1,7 +1,7 @@
-//! 工作区管理：复制、刷新体积、变更流、只读文件授权、图表批注。
+//! 工作区管理：复制、刷新体积、变更流、只读文件授权。
 //!
 //! 这些接口都挂在 `workspaces/{id}` 下，但生命周期与文件元数据一致：
-//! 事件、授权、批注都跟着工作区走，存储统一在 [`crate::state::Stores::files_meta`]。
+//! 事件、授权都跟着工作区走，存储统一在 [`crate::state::Stores::files_meta`]。
 //!
 //! 两条边界：
 //! 1. `duplicate` 复制的是**工作区目录树**，不复制 `.agents/`（记忆是用户的，
@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_store::{FileGrant, NewWorkspaceEvent};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::Principal;
@@ -60,16 +60,6 @@ pub const ROUTES: &[Route] = &[
         "/api/v1/workspaces/{workspace_id}/file-grant",
         || post(create_file_grant),
     ),
-    route(
-        Method::GET,
-        "/api/v1/workspaces/{workspace_id}/chart-annotations",
-        || get(list_chart_annotations),
-    ),
-    route(
-        Method::POST,
-        "/api/v1/workspaces/{workspace_id}/chart-annotations",
-        || post(upsert_chart_annotation),
-    ),
 ];
 
 /// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
@@ -84,7 +74,6 @@ pub const MAX_GRANT_TTL_SECS: u64 = 3_600;
 
 const DEFAULT_EVENTS_LIMIT: usize = 50;
 const MAX_EVENTS_LIMIT: usize = 200;
-const MAX_CHART_ID_CHARS: usize = 200;
 
 #[derive(Debug, Deserialize)]
 pub struct DuplicateBody {
@@ -106,14 +95,6 @@ pub struct FileGrantBody {
     /// 有效期（秒）。默认 900，上限 3600。
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChartAnnotationBody {
-    pub chart_id: String,
-    /// 整条替换的 JSON。兼容 `annotation` 字段名（前端历史命名）。
-    #[serde(default, alias = "annotation")]
-    pub payload: Option<Value>,
 }
 
 /// 写一条工作区变更事件；失败只记日志，**不让主操作跟着失败**。
@@ -355,76 +336,5 @@ pub async fn create_file_grant(
     Ok(Json(json!({
         "token": token,
         "expires_at": expires_at,
-    })))
-}
-
-// ---------------------------------------------------------------- chart annotations
-
-/// `GET /api/v1/workspaces/{workspace_id}/chart-annotations`
-///
-/// `items` 是扁平列表；`by_chart_id` 是按 `chart_id` 分组的视图（前端两处都在用）。
-pub async fn list_chart_annotations(
-    State(state): State<AppState>,
-    principal: Principal,
-    AxumPath(workspace_id): AxumPath<String>,
-) -> Result<Json<Value>, ApiError> {
-    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let annotations = state
-        .stores
-        .files_meta
-        .list_annotations(workspace.id)
-        .await?;
-
-    let items: Vec<Value> = annotations
-        .iter()
-        .map(|annotation| {
-            json!({
-                "id": annotation.id,
-                "chart_id": annotation.chart_id,
-                "payload": annotation.payload,
-                "created_at": annotation.created_at,
-                "updated_at": annotation.updated_at,
-            })
-        })
-        .collect();
-    let by_chart: Map<String, Value> = annotations
-        .iter()
-        .map(|annotation| (annotation.chart_id.clone(), annotation.payload.clone()))
-        .collect();
-    Ok(Json(json!({
-        "items": items,
-        "by_chart_id": by_chart,
-    })))
-}
-
-/// `POST /api/v1/workspaces/{workspace_id}/chart-annotations`
-///
-/// 整条替换（PATCH 语义）：同一 `chart_id` 只有一条，后写覆盖前写。
-pub async fn upsert_chart_annotation(
-    State(state): State<AppState>,
-    principal: Principal,
-    AxumPath(workspace_id): AxumPath<String>,
-    Json(body): Json<ChartAnnotationBody>,
-) -> Result<Json<Value>, ApiError> {
-    let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    let chart_id = body.chart_id.trim();
-    if chart_id.is_empty() || chart_id.chars().count() > MAX_CHART_ID_CHARS {
-        return Err(ApiError::bad_request_with(json!({
-            "code": "chart_id_invalid",
-            "max_chars": MAX_CHART_ID_CHARS,
-        })));
-    }
-    let payload = body.payload.unwrap_or(Value::Null);
-    let annotation = state
-        .stores
-        .files_meta
-        .upsert_annotation(Uuid::now_v7(), workspace.id, chart_id, payload)
-        .await?;
-    Ok(Json(json!({
-        "id": annotation.id,
-        "chart_id": annotation.chart_id,
-        "payload": annotation.payload,
-        "created_at": annotation.created_at,
-        "updated_at": annotation.updated_at,
     })))
 }
