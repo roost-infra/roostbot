@@ -533,6 +533,20 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 回合的 turn id 也进 scope：工具要按回合落库（交棒命令的归属）。
         let scope = AgentScope::root(thread_id, run_id).with_turn_id(turn_id);
 
+        // **崩溃恢复的租约**（issue #55）：回合运行期间定期写 `runs.heartbeat_at`，
+        // 让清扫能把"进程已经死了"和"回合只是很长"区分开。心跳在独立 task 里
+        // 与引擎并发跑，所以 `code_exec`（300s）/ 审批等待（300s）这类长工具
+        // 不会把租约耗光。
+        //
+        // 拿不到租约（`heartbeat_run` 返回 false）= 清扫已经把这行收口；心跳任务
+        // 会撤销在飞引擎（fencing），避免"行已 failed、引擎还在写"的两个写手。
+        let heartbeat = crate::run_lease::RunHeartbeat::spawn(
+            store.clone(),
+            run_id,
+            crate::run_lease::RunLease::from_env().heartbeat(),
+            cancellation.clone(),
+        );
+
         // 引擎事件：帧走广播，item 快照走单写队列（保序）。
         let (persist_tx, mut persist_rx) = mpsc::unbounded_channel::<Item>();
         let writer_store = store.clone();
@@ -828,6 +842,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         drop(sink);
         let _ = writer.await;
 
+        // 引擎已经结束：从这一刻起，心跳拿不到租约只可能是"我们自己刚写完终态"，
+        // 不该再触发 fencing（见 `RunHeartbeat::finish`）。
+        heartbeat.finish();
+
         let status = match &result {
             Ok(EngineOutcome::Completed { .. }) => TurnStatus::Completed,
             Ok(EngineOutcome::Stopped { .. }) => TurnStatus::Cancelled,
@@ -848,6 +866,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         {
             tracing::warn!(%run_id, error = %err, "回合终态未落库");
         }
+        // 终态已经落库：租约不再需要。心跳的 `stop()` **刻意放到收尾的最后**：
+        // 等一个 JoinHandle 会让出执行权，而 `interrupt` 的幂等语义要求
+        // "存储已 cancelled → 下一次 interrupt 立刻回 200 finished"，
+        // 这个窗口里不能插入新的 await 点（否则同一次点击的第二次请求会看到
+        // 还挂着的取消登记，回 202 cancelling）。
+        //
+        // 中间这段时间心跳即使再拍一次也没关系：`finish()` 已经置位，
+        // 拿到 `false` 只会安静退出，不会触发 fencing。
         // 流式指标：回合在这里"结束"，`total_ms` 的口径截到终态落库，之后变更流 / 日志
         // 不再算进去。日志一条（字段见 `stream_metrics` 模块文档），同时暂存到 hub
         // 供进程内读取（本批不暴露 HTTP）。
@@ -909,6 +935,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
 
         // 归还准入槽位，并给在途订阅者一点时间收完尾巴。
         admission.release_turn(run_id);
+
+        // 取消登记已摘：现在等心跳退出不会再让 interrupt 的第二次请求变回 202。
+        heartbeat.stop().await;
 
         // 回合边界：引擎已原子取走一条 queued prompt；旧 run 已落库（`begin_run`
         // 的唯一索引要求这一点）、准入槽位也已归还，现在才开它的新回合。

@@ -26,6 +26,13 @@ use uuid::Uuid;
 
 use crate::{StoreError, StoredThread};
 
+/// 崩溃恢复清扫写进历史那条 item 的正文（issue #55）。
+///
+/// 用户能看到它，但**模型看不到**：投影把 `error` item 丢掉，下一回合的
+/// prompt 不受影响。措辞要能自解释"为什么这里断了"，不要只写 `interrupted`。
+pub const INTERRUPTED_ITEM_MESSAGE: &str =
+    "回合被中断：执行进程已退出（服务重启 / 崩溃），这个回合没有正常收尾。可以直接重发消息重试。";
+
 /// 线程列表游标：上一页最后一条的 `(updated_at, id)`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadCursor {
@@ -86,6 +93,18 @@ pub enum DeleteOutcome {
 pub struct TurnRun {
     pub run_id: RunId,
     pub status: TurnStatus,
+}
+
+/// 被崩溃恢复清扫收口的一条 run（issue #55）。
+///
+/// 清扫的调用方拿它做日志 / 计数；历史里那条解释用的 `error` item 已由存储
+/// 在同一个事务（PG）或同一把锁（内存）里写好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReapedRun {
+    pub run_id: RunId,
+    pub thread_id: ThreadId,
+    /// `None` = 进程死在 `TurnStarted` 落库**之前**：这个 run 没有历史可补。
+    pub turn_id: Option<roostbot_core::TurnId>,
 }
 
 /// 线程统计（`GET /threads/{id}/status` 用）。
@@ -241,6 +260,29 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 已被占用时返回 [`StoreError::Conflict`]，API 据此回 409 `turn_in_progress`。
     /// 必须先于 admission 槽位调用——否则会"占了槽再失败"，白占一个名额。
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError>;
+
+    /// 续租（心跳）：回合运行期间定期调用，写 `runs.heartbeat_at = now()`。
+    ///
+    /// 返回 `false` = 这个 run **已经不是 running**（被清扫收口 / 已终结）。
+    /// 这是** fencing 信号**：在飞的引擎收到 `false` 必须主动停下，否则会出现
+    /// "行已经 failed、引擎还在写同一个回合"的两个写手。写不进去不重试、不
+    /// 重新建行——心跳只是"我还活着"的证词。
+    async fn heartbeat_run(&self, run_id: RunId) -> Result<bool, StoreError>;
+
+    /// 崩溃恢复清扫：把**心跳过期**的 running run 收口成 `failed`
+    /// （`error = 'interrupted'`），并写一条 `error` item 解释为什么断了。
+    ///
+    /// 判据是 `coalesce(heartbeat_at, started_at) < now - lease`：
+    /// - 未过期的 run **不能动**（可能是别的副本上还活着的长回合）；
+    /// - 没有心跳的新 run 退回 `started_at`，所以崩溃孤儿第一次扫就能收口。
+    ///
+    /// 并发安全：条件 update（`where status = 'running'`）做 CAS，多进程同时扫
+    /// 同一条只有一次能拿到行；因此重复调用幂等，返回空表 = 没有可收口的行。
+    async fn reap_stale_runs(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        lease: chrono::TimeDelta,
+    ) -> Result<Vec<ReapedRun>, StoreError>;
 
     /// 覆写线程设置（目前只有 `model`）。
     ///
@@ -1446,5 +1488,199 @@ mod tail_window_tests {
         let items: Vec<Item> = (0..5).map(|i| user(&i.to_string())).collect();
         assert_eq!(tail_window(&items, 2).len(), 2);
         assert_eq!(tail_window(&[], 2).len(), 0);
+    }
+}
+
+/// 崩溃恢复（issue #55）的**存储契约**：内存与 PG 跑同一组断言。
+///
+/// 断言的是行为而不是 SQL：
+/// - 未过租约 → 不能被清扫，线程仍 409（`begin_run` 的 `Conflict`）；
+/// - 过租约 → 收口一次，`runs` 失败、历史里多一条 `error` item、线程可以再起回合；
+/// - 心跳把租约续上；清扫之后再心跳拿不到租约（fencing）。
+///
+/// PG 路径没有 `DATABASE_URL` 时**跳过而不是假过**；CI 的真库路径由
+/// `scripts/pg-smoke.sh` 覆盖同一组语义。手工跑请用独立空库 +
+/// `--test-threads=1`（清扫是全局 SQL，并行测试会互相扫到对方留下的行）。
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use chrono::{TimeDelta, Utc};
+    use roostbot_core::{TurnId, WorkspaceId};
+    use roostbot_protocol::TurnStatus;
+    use roostbot_protocol::item::ThreadSettings;
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            // nil = 不指定工作区（PG 落 NULL）：契约测试不依赖 workspaces 表。
+            workspace_id: WorkspaceId::default(),
+            title: Some("崩溃恢复".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    async fn seed(store: &dyn ThreadStore, thread_id: ThreadId) {
+        store
+            .create(thread(thread_id), "user-recovery")
+            .await
+            .expect("建线程");
+    }
+
+    async fn start_turn(store: &dyn ThreadStore, thread_id: ThreadId, run_id: RunId) -> TurnId {
+        let turn_id = TurnId::now();
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        turn_id
+    }
+
+    async fn assert_recovery_contract(store: &dyn ThreadStore) {
+        let lease = TimeDelta::minutes(15);
+        let thread_id = ThreadId::now();
+        seed(store, thread_id).await;
+
+        // 1. 准入 + 心跳：running 的 run 能续租。
+        let run_id = RunId::now();
+        store.begin_run(thread_id, run_id).await.expect("占住线程");
+        let turn_id = start_turn(store, thread_id, run_id).await;
+        assert!(
+            store.heartbeat_run(run_id).await.expect("心跳"),
+            "running 的 run 必须能续租"
+        );
+
+        // 2. 租约未过期：清扫不动它，线程仍然"忙"（HTTP 层的 409 来源）。
+        //    清扫是全局的：断言只看**这条线程**，同一张库里可能有别的行。
+        let reaped = store
+            .reap_stale_runs(Utc::now() + TimeDelta::minutes(14), lease)
+            .await
+            .expect("清扫");
+        assert!(
+            !reaped.iter().any(|run| run.thread_id == thread_id),
+            "未过租约的 run 不能被误杀"
+        );
+        assert_eq!(
+            store.running_run(thread_id).await.expect("读 running"),
+            Some(run_id)
+        );
+        assert!(
+            matches!(
+                store.begin_run(thread_id, RunId::now()).await,
+                Err(StoreError::Conflict(_))
+            ),
+            "线程仍忙时第二个回合必须是 Conflict（409 turn_in_progress）"
+        );
+
+        // 3. 租约过期：收口一次，写一条解释用的 error item。
+        let reaped = store
+            .reap_stale_runs(Utc::now() + TimeDelta::minutes(16), lease)
+            .await
+            .expect("清扫");
+        let mine = reaped
+            .iter()
+            .find(|run| run.run_id == run_id)
+            .expect("过期的那一条必须被收口");
+        assert_eq!(mine.thread_id, thread_id);
+        assert_eq!(mine.turn_id, Some(turn_id));
+        assert_eq!(
+            store.running_run(thread_id).await.expect("读 running"),
+            None
+        );
+        let stored = store.load(thread_id).await.expect("读历史");
+        assert!(
+            stored
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::Error { .. }) && item.turn_id == turn_id),
+            "清扫必须在历史里补一条 error item 解释为什么断了：{:?}",
+            stored.items.len()
+        );
+
+        // 4. 幂等：同一行只能被收口一次（多进程同时扫也只有一个赢家）。
+        let again = store
+            .reap_stale_runs(Utc::now() + TimeDelta::minutes(16), lease)
+            .await
+            .expect("再扫");
+        assert!(
+            !again.iter().any(|run| run.run_id == run_id),
+            "重复清扫不能再收口同一行"
+        );
+
+        // 5. fencing：已经被收口的 run 拿不到租约。
+        assert!(
+            !store.heartbeat_run(run_id).await.expect("心跳"),
+            "收口之后的 run 不能再续租（否则两个写手）"
+        );
+
+        // 6. 过期之后线程能再起回合（新回合成功）。
+        let next = RunId::now();
+        store
+            .begin_run(thread_id, next)
+            .await
+            .expect("收口后必须能再起回合");
+
+        // 7. 死在 `TurnStarted` 之前的 run：只收口账本，没有历史可补。
+        let orphan_thread = ThreadId::now();
+        seed(store, orphan_thread).await;
+        let orphan_run = RunId::now();
+        store
+            .begin_run(orphan_thread, orphan_run)
+            .await
+            .expect("占住线程");
+        let reaped = store
+            .reap_stale_runs(Utc::now() + TimeDelta::minutes(16), lease)
+            .await
+            .expect("清扫");
+        let orphan = reaped
+            .iter()
+            .find(|run| run.run_id == orphan_run)
+            .expect("孤儿 run 也要被收口");
+        assert!(orphan.turn_id.is_none(), "没有 turn 时没有挂 item 的位置");
+        assert_eq!(
+            store.running_run(orphan_thread).await.expect("读 running"),
+            None
+        );
+        assert!(
+            store
+                .load(orphan_thread)
+                .await
+                .expect("读历史")
+                .items
+                .is_empty(),
+            "没有 turn 的 run 不写历史"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_contract_memory() {
+        let store = MemoryThreadStore::new();
+        assert_recovery_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_contract_postgres() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!(
+                "skip recovery_contract_postgres: DATABASE_URL 未设置（真库语义由 pg-smoke 覆盖）"
+            );
+            return;
+        }
+        let pool = sqlx::PgPool::connect(&url).await.expect("连接数据库失败");
+        roostbot_db::migrate(&pool).await.expect("迁移失败");
+        let store = PgThreadStore::new(pool);
+        assert_recovery_contract(&store).await;
     }
 }
