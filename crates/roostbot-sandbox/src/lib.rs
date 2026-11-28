@@ -187,6 +187,19 @@ pub enum RegistryError {
     NotImplemented(SandboxProviderKind),
 }
 
+/// PATH 里能否找到这个可执行文件（绝对路径就直接看文件）。
+fn binary_on_path(binary: &str) -> bool {
+    if binary.contains('/') {
+        return std::path::Path::new(binary).is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            let candidate = dir.join(binary);
+            candidate.is_file()
+        })
+    })
+}
+
 /// 按配置构造好的 provider 集合。
 ///
 /// 控制面从 `default_provider()` 拿机器生命周期；工具层永远只拿到 `ExecServer`。
@@ -208,12 +221,17 @@ impl ProviderRegistry {
         let mut providers: BTreeMap<SandboxProviderKind, Arc<dyn SandboxProvider>> =
             BTreeMap::new();
 
-        let docker: Arc<dyn SandboxProvider> = Arc::new(
-            docker::DockerProvider::new(&settings.docker.image)
-                .with_binary(&settings.docker.binary)
-                .with_resources(settings.docker.cpus, settings.docker.memory_mb),
-        );
-        providers.insert(SandboxProviderKind::Docker, docker);
+        // 机器规格页会把 `providers()` 里列出的 kind 当成"可用"；docker CLI 不在
+        // PATH 时把它列出去，用户点"创建"只会拿到 503 provider_unavailable。
+        // 构造期就按 PATH 探测，缺了就不注册（选中 docker 时下面会报清晰的启动错误）。
+        if binary_on_path(&settings.docker.binary) {
+            let docker: Arc<dyn SandboxProvider> = Arc::new(
+                docker::DockerProvider::new(&settings.docker.image)
+                    .with_binary(&settings.docker.binary)
+                    .with_resources(settings.docker.cpus, settings.docker.memory_mb),
+            );
+            providers.insert(SandboxProviderKind::Docker, docker);
+        }
 
         if !settings.daytona.api_key.trim().is_empty() {
             let daytona: Arc<dyn SandboxProvider> = Arc::new(
@@ -246,6 +264,14 @@ impl ProviderRegistry {
                 return Err(RegistryError::MissingConfig {
                     provider: "local",
                     missing: "ROOSTBOT_ALLOW_LOCAL_EXEC=1",
+                });
+            }
+            SandboxProviderKind::Docker
+                if !providers.contains_key(&SandboxProviderKind::Docker) =>
+            {
+                return Err(RegistryError::MissingConfig {
+                    provider: "docker",
+                    missing: "docker CLI 不在 PATH（或 ROOSTBOT_DOCKER_BIN 指向的文件不存在）",
                 });
             }
             SandboxProviderKind::E2b | SandboxProviderKind::Ssh => {
@@ -428,5 +454,35 @@ mod tests {
             registry.default_provider().kind(),
             SandboxProviderKind::Docker
         );
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn docker_with_missing_binary_is_not_registered() {
+        let mut settings = SandboxSettings::from_env();
+        settings.provider = "local".to_owned();
+        settings.allow_local_exec = true;
+        settings.docker.binary = "/nonexistent/docker-binary-for-test".to_owned();
+        let registry = ProviderRegistry::from_settings(&settings).expect("local 仍应可用");
+        assert_eq!(registry.supported_kinds(), vec![SandboxProviderKind::Local]);
+    }
+
+    #[test]
+    fn requesting_missing_docker_is_a_clear_startup_error() {
+        let mut settings = SandboxSettings::from_env();
+        settings.provider = "docker".to_owned();
+        settings.docker.binary = "/nonexistent/docker-binary-for-test".to_owned();
+        let err = ProviderRegistry::from_settings(&settings).expect_err("应当报错");
+        assert!(matches!(
+            err,
+            RegistryError::MissingConfig {
+                provider: "docker",
+                ..
+            }
+        ));
     }
 }

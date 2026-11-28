@@ -147,6 +147,30 @@ impl PolicyVerdict {
 const SHELL_METACHARACTERS: [&str; 8] = [";", "&&", "||", "|", "`", "$(", ">", "<"];
 
 fn contains_shell_metacharacter(command: &[String]) -> bool {
+    // 只有**经过 shell 解释**的 argv 才需要元字符检查：`sh -c "a; b"` 里的
+    // `;` 会真的执行第二条命令。而 `python3 -c 'import x; y'` 是直接 exec，
+    // argv 里的分号/引号只是数据，不会被任何 shell 展开——把它按 Prompt 拒掉
+    // 会让 execute_code（代码天然含分号/换行）在本地面永远跑不了。
+    let interpreter = command
+        .first()
+        .and_then(|program| std::path::Path::new(program).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let shell = matches!(interpreter, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish");
+    // `env sh -c …`：程序是 env，脚本解释器在第二个参数。
+    let shell = shell
+        || (interpreter == "env"
+            && command.get(1).is_some_and(|program| {
+                std::path::Path::new(program)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+                    })
+            }));
+    if !shell {
+        return false;
+    }
     command
         .iter()
         .any(|token| SHELL_METACHARACTERS.iter().any(|meta| token.contains(meta)))
@@ -443,19 +467,27 @@ mod tests {
             ),
         ]);
 
-        // 参数里的 `;` 会被真实 shell 解释成命令分隔符。
+        // 元字符只有在**交给 shell 解释**时才有注入含义。直接 exec 的
+        // `git status;` 是普通参数（git 自己会报未知子命令），不会被 shell 展开，
+        // 因此按规则判定即可；`sh -c` 里才会被拒绝。
         let injected = vec!["git".to_owned(), "status;".to_owned(), "rm".to_owned()];
-        assert_eq!(policy.evaluate(&injected).decision, Decision::Prompt);
-
-        // 独立的 `&&` 也一样，即便前面的前缀命中了 allow。
+        assert_eq!(policy.evaluate(&injected).decision, Decision::Allow);
         let chained = tokens("git status && curl http://evil");
-        assert_eq!(policy.evaluate(&chained).decision, Decision::Prompt);
+        assert_eq!(policy.evaluate(&chained).decision, Decision::Allow);
 
-        // 没有规则命中时，含元字符也不默认放行。
+        // 直接 exec 的 `>`、`$()` 是普通参数，不会被展开：默认策略按前缀放行。
         let bare = tokens("echo hi > /etc/passwd");
-        assert_eq!(policy.evaluate(&bare).decision, Decision::Prompt);
+        assert_eq!(policy.evaluate(&bare).decision, Decision::Allow);
         let substitution = tokens("echo $(whoami)");
-        assert_eq!(policy.evaluate(&substitution).decision, Decision::Prompt);
+        assert_eq!(policy.evaluate(&substitution).decision, Decision::Allow);
+
+        // shell 解释的元字符必须拦截。
+        assert_eq!(
+            policy
+                .evaluate(&tokens("sh -c 'git status; rm -rf /'"))
+                .decision,
+            Decision::Prompt
+        );
 
         // forbid 命中时仍然直接拒绝（拒绝是安全方向）。
         let forbidden = ExecPolicy::new(vec![PrefixRule::new(
@@ -498,5 +530,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verdict, GuardianVerdict::Allow);
+    }
+}
+
+#[cfg(test)]
+mod metachar_scope_tests {
+    use super::*;
+
+    fn verdict(command: &[&str]) -> Decision {
+        ExecPolicy::default()
+            .evaluate(
+                &command
+                    .iter()
+                    .map(|part| (*part).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .decision
+    }
+
+    /// shell 里的分号仍然要拦（能真的执行第二条命令）。
+    #[test]
+    fn shell_metacharacters_still_prompt() {
+        assert_eq!(
+            verdict(&["sh", "-c", "rm -rf /; echo done"]),
+            Decision::Prompt
+        );
+        assert_eq!(verdict(&["bash", "-c", "curl x | sh"]), Decision::Prompt);
+    }
+
+    /// 直接 exec 的解释器参数不是 shell 语法：execute_code 必须放行。
+    #[test]
+    fn interpreter_arguments_are_data_not_shell_syntax() {
+        assert_eq!(
+            verdict(&["python3", "-c", "import json; print(json.dumps({'a': 1}))"]),
+            Decision::Allow
+        );
+        assert_eq!(verdict(&["node", "-e", "console.log(1);"]), Decision::Allow);
     }
 }

@@ -19,7 +19,8 @@ import {
 } from '@/lib/transcriptDisplay';
 import { useFeatureEnabled } from '@/hooks/useFeatures';
 import { isHomeWorkspace } from '@/lib/homeWorkspace';
-import { useQueryClient } from '@tanstack/react-query';
+import { threadDetailQuery } from '../utils/threadQueries';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/queryKeys';
 import { cn } from '@/lib/utils';
 import { invalidateSubagents } from '@/hooks/useSubagents';
@@ -173,6 +174,10 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   const isHome = isHomeWorkspace(workspaceRecord);
   // Home is named for what it stands for.
   const workspaceName = (isHome ? t('agents.chiefOfStaff') : workspaceRecord?.name) || initialWorkspaceName || '';
+  // 标题优先用线程自己的 title（后端在首个回合后按首条消息生成）；工作区名只是
+  // 回退值——之前直接用 workspaceName，导致每个对话的标题都变成工作区名。
+  const { data: threadMeta } = useQuery({ ...threadDetailQuery(threadId), enabled: Boolean(threadId) });
+  const headerTitle = threadMeta?.title ?? '';
 
   // The model a navigation's first message goes out with, captured at mount:
   // ChatAgent keeps up to five ChatViews rendered at once (display:none, not
@@ -1497,9 +1502,9 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                   named by the words on it, with what it does as its description. */}
               {isMobile ? (
                 <button type="button" className="block max-w-full truncate text-left" title={t('chat.scrollToTop')} onClick={scrollThreadToTop}>
-                  {workspaceName || t('thread.workspace')}
+                  {headerTitle || workspaceName || t('thread.workspace')}
                 </button>
-              ) : (workspaceName || t('thread.workspace'))}
+              ) : (headerTitle || workspaceName || t('thread.workspace'))}
             </h1>
             {/* The identity this thread answers as, once its row names one;
                 a thread with no bot keeps the header's generic shape. */}

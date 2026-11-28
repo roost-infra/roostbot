@@ -411,12 +411,20 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
 
-        // 含 shell 元字符 → Prompt → 也拒绝（没有审批通道就不冒险）。
+        // 经 shell 解释的元字符 → Prompt → 也拒绝（没有审批通道就不冒险）。
         let err = server
-            .exec(request(&["/bin/echo", "hi; rm -rf /"]))
+            .exec(request(&["/bin/sh", "-c", "echo hi; rm -rf /tmp/x"]))
             .await
             .unwrap_err();
         assert!(matches!(err, ExecError::Denied(_)), "err = {err:?}");
+
+        // 直接 exec 的参数不是 shell 语法：`execute_code` 的 python -c 必须放行。
+        let result = server
+            .exec(request(&["/bin/echo", "hi; rm -rf /tmp/x"]))
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout.trim(), "hi; rm -rf /tmp/x");
     }
 
     #[tokio::test]
