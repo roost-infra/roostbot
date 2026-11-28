@@ -135,7 +135,7 @@ async fn create_and_list_server() {
     let (status, _, body) =
         json_body(call(&app, Method::GET, &servers_uri(WORKSPACE), None).await).await;
     assert_eq!(status, StatusCode::OK);
-    let servers = body.as_array().expect("列表是数组");
+    let servers = body["servers"].as_array().expect("servers 必须是数组");
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0]["name"], "github");
     assert_eq!(servers[0]["args"][0], "-y");
@@ -267,7 +267,16 @@ async fn discover_returns_503_sandbox_not_ready() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "tools": [], "synced_at": null }));
+    assert_eq!(
+        body,
+        json!({
+            "server_name": "github",
+            "order_modes": [],
+            "tools": [],
+            "discovered_at": null,
+            "synced_at": null,
+        })
+    );
 }
 
 // ------------------------------------------------------------ 5. 读工具快照 + 绑定
@@ -524,7 +533,7 @@ async fn import_is_atomic() {
 
     let (_, _, list) =
         json_body(call(&app, Method::GET, &servers_uri(WORKSPACE), None).await).await;
-    assert_eq!(list, json!([]), "任一条非法，整批都不能落库");
+    assert_eq!(list["servers"], json!([]), "任一条非法，整批都不能落库");
 
     // 合法批次：整体写入，且支持 {"servers": [...]} 包装。
     let (status, _, created) = json_body(
@@ -538,10 +547,11 @@ async fn import_is_atomic() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(created.as_array().unwrap().len(), 2);
+    assert_eq!(created["results"].as_array().unwrap().len(), 2);
+    assert_eq!(created["created"], 2);
     let (_, _, list) =
         json_body(call(&app, Method::GET, &servers_uri(WORKSPACE), None).await).await;
-    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list["servers"].as_array().unwrap().len(), 2);
 }
 
 // ------------------------------------------------------------ 9. 上限 20
@@ -630,7 +640,7 @@ async fn enable_and_delete_server() {
 
     let (_, _, list) =
         json_body(call(&app, Method::GET, &servers_uri(WORKSPACE), None).await).await;
-    assert_eq!(list, json!([]));
+    assert_eq!(list["servers"], json!([]));
 }
 
 // ------------------------------------------------------------ 11. 跨工作区汇总
@@ -664,9 +674,14 @@ async fn cross_workspace_summary() {
     assert_eq!(rows[0]["enabled"], true);
     assert_eq!(rows[0]["tools_count"], 0);
     assert_eq!(body["max_servers"], 20);
-    // 汇总不携带 command/args/env_refs 等配置细节。
-    assert!(rows[0].get("command").is_none());
-    assert!(rows[0].get("env_refs").is_none());
+    // P2b：汇总行按前端 CatalogServer 带上了配置细节（与行一起回给编辑弹窗），
+    // 同时保留 workspace_id 作为跨工作区的唯一身份。
+    assert_eq!(rows[0]["command"], "npx");
+    assert_eq!(rows[0]["args"][0], "-y");
+    assert_eq!(rows[0]["env_refs"], json!([]));
+    assert_eq!(rows[0]["header_refs"], json!([]));
+    assert!(rows[0]["created_at"].is_string());
+    assert!(rows[0]["updated_at"].is_string());
 }
 
 // ------------------------------------------------------------ 12. probe 503

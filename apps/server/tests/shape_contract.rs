@@ -244,6 +244,9 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "artifact-versions",
         "artifact-comments",
         "artifact-workspace-lookup",
+        "mcp-workspace-servers",
+        "mcp-tools",
+        "mcp-import",
     ] {
         let document = load_fixture(name);
         assert!(document.is_object(), "{name}.json 的 required 必须是对象");
@@ -784,5 +787,102 @@ async fn artifacts_responses_match_fixtures() {
     assert!(body.is_object(), "评论列表必须是对象信封: {body}");
     assert_eq!(body["comments"].as_array().map(Vec::len), Some(1), "{body}");
     assert_fixture("artifact-comments", &body);
+}
+
+/// `GET /mcp/servers` 的行补 CatalogServer 字段；`GET /workspaces/{id}/mcp/servers`
+/// 从裸数组改成 `{servers, max_servers}`；`GET .../tools` 补
+/// `server_name`/`order_modes`/`discovered_at`；import 从裸数组改成
+/// `{results, created, secrets_created, config_version}`。
+#[tokio::test]
+async fn mcp_catalog_and_import_shapes_match_fixtures() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, created) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/workspaces/{workspace_id}/mcp/servers"),
+            Some(json!({ "name": "github", "transport": "stdio", "command": "npx" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建 MCP server 失败: {created}");
+
+    // 用户级 catalog：行上有前端 CatalogServer 的字段。
+    let (status, catalog) = harness.send("GET", "/api/v1/mcp/servers", None).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    let row = &catalog["servers"][0];
+    assert_eq!(row["name"], "github", "{catalog}");
+    for key in [
+        "command",
+        "args",
+        "url",
+        "env_refs",
+        "header_refs",
+        "description",
+        "instruction",
+        "tool_exposure_mode",
+        "created_at",
+        "updated_at",
+    ] {
+        assert!(row.get(key).is_some(), "CatalogServer 缺 {key}: {catalog}");
+    }
+    assert_eq!(row["command"], "npx", "{catalog}");
+    assert_eq!(row["args"], json!([]), "{catalog}");
+    assert_fixture("mcp-servers", &catalog);
+
+    // 工作区级列表：对象信封。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/mcp/servers"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "工作区 MCP 列表必须是对象: {body}");
+    assert_eq!(body["servers"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["max_servers"], 20, "{body}");
+    assert_fixture("mcp-workspace-servers", &body);
+
+    // 工具快照：即使没发现过，三个新键也必须在（空值不编）。
+    let (status, tools) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/mcp/servers/github/tools"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{tools}");
+    assert_eq!(tools["server_name"], "github", "{tools}");
+    assert_eq!(tools["order_modes"], json!([]), "{tools}");
+    assert_eq!(tools["discovered_at"], tools["synced_at"], "{tools}");
+    assert_fixture("mcp-tools", &tools);
+
+    // 用户级 import：`{results, created, secrets_created, config_version}`。
+    let (status, imported) = harness
+        .send(
+            "POST",
+            "/api/v1/mcp/servers/import",
+            Some(json!([{ "name": "gamma", "transport": "stdio", "command": "npx" }])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "import 失败: {imported}");
+    assert!(imported.is_object(), "import 响应必须是对象: {imported}");
+    assert_eq!(imported["created"], 1, "{imported}");
+    assert_eq!(imported["secrets_created"], json!([]), "{imported}");
+    assert_eq!(imported["config_version"], 0, "{imported}");
+    assert_eq!(
+        imported["results"].as_array().map(Vec::len),
+        Some(1),
+        "{imported}"
+    );
+    assert_fixture("mcp-import", &imported);
+
+    // 空 import 的空数据路径：计数 0、空数组，不编造结果行。
+    let (status, empty) = harness
+        .send("POST", "/api/v1/mcp/servers/import", Some(json!([])))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{empty}");
+    assert_eq!(empty["results"], json!([]), "{empty}");
+    assert_eq!(empty["created"], 0, "{empty}");
 }
 

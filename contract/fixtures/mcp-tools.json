@@ -1,0 +1,16 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/mcp.ts 的 getMcpCatalogServerTools 返回值，不是从后端生成）。P2b：`GET /mcp/servers/{name}/tools` 补 server_name / order_modes / discovered_at（= synced_at 的改名别名，旧键保留）。",
+  "endpoint": "GET /api/v1/mcp/servers/{name}/tools",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/mcp.ts::getMcpCatalogServerTools",
+  "required": {
+    "server_name": "github",
+    "order_modes": [],
+    "tools": [],
+    "discovered_at": null,
+    "synced_at": null
+  },
+  "optional": {
+    "$comment": "从未发现过的 server：空数组 + 两个时间键都为 null。发现过的快照行形状（McpToolSummary）本批不锁。",
+    "known_gaps": {}
+  }
+}

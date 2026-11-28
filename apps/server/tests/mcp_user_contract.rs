@@ -255,7 +255,16 @@ async fn user_server_crud_uniqueness_and_tools_cache() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "tools": [], "synced_at": null }));
+    assert_eq!(
+        body,
+        json!({
+            "server_name": "github",
+            "order_modes": [],
+            "tools": [],
+            "discovered_at": null,
+            "synced_at": null,
+        })
+    );
 
     // T1 起 tools 端点读工具快照（不是 mcp_servers.tools 缓存）。
     state
@@ -339,7 +348,11 @@ async fn new_workspaces_false_is_absent_from_workspace_list() {
     let (status, _, body) =
         json_body(call(&app, Method::GET, &workspace_servers_uri(WORKSPACE), None).await).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!([]), "new_workspaces=false 不能出现在工作区列表");
+    assert_eq!(
+        body["servers"],
+        json!([]),
+        "new_workspaces=false 不能出现在工作区列表"
+    );
 }
 
 // ------------------------------------------------------------ 3. 自动带入 + source
@@ -354,7 +367,7 @@ async fn new_workspaces_true_is_inherited_with_source_user() {
     let (status, _, body) =
         json_body(call(&app, Method::GET, &workspace_servers_uri(WORKSPACE), None).await).await;
     assert_eq!(status, StatusCode::OK);
-    let rows = body.as_array().expect("工作区列表是数组");
+    let rows = body["servers"].as_array().expect("servers 必须是数组");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "github");
     assert_eq!(rows[0]["source"], "user");
@@ -389,7 +402,7 @@ async fn workspace_and_user_scopes_are_independent_and_deduped() {
     let (status, _, body) =
         json_body(call(&app, Method::GET, &workspace_servers_uri(WORKSPACE), None).await).await;
     assert_eq!(status, StatusCode::OK);
-    let rows = body.as_array().expect("工作区列表是数组");
+    let rows = body["servers"].as_array().expect("servers 必须是数组");
     assert_eq!(rows.len(), 1, "同名只保留作用域更具体的一条: {body}");
     assert_eq!(rows[0]["source"], "workspace");
 
@@ -548,7 +561,8 @@ async fn import_is_atomic_and_rejects_batch_duplicates() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(created.as_array().unwrap().len(), 2);
+    assert_eq!(created["results"].as_array().unwrap().len(), 2);
+    assert_eq!(created["created"], 2);
     assert_eq!(
         state
             .stores
@@ -910,6 +924,7 @@ async fn workspace_level_behavior_is_unchanged() {
     // 新增字段是增量：工作区级行标 source=workspace，不会多出用户级字段。
     let (_, _, list) =
         json_body(call(&app, Method::GET, &workspace_servers_uri(WORKSPACE), None).await).await;
+    let list = &list["servers"];
     assert_eq!(list[0]["source"], "workspace");
     assert_eq!(list[0]["name"], "github");
     assert!(list[0].get("new_workspaces").is_none());

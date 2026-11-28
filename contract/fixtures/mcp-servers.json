@@ -1,34 +1,33 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/mcp.ts 的 CatalogServerList，不是从后端生成）。形状对齐批次：`GET /api/v1/mcp/servers` 从裸数组改成 `{servers, max_servers}`。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/mcp.ts 的 CatalogServer / CatalogServerList，不是从后端生成）。P2b：行补 command/args/url/env_refs/header_refs/description/instruction/tool_exposure_mode/created_at/updated_at；列表是 {servers, max_servers}。",
   "endpoint": "GET /api/v1/mcp/servers",
-  "source": "apps/web/src/pages/ChatAgent/utils/api/mcp.ts::CatalogServerList（getMcpCatalog 读 data.servers / data.max_servers）",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/mcp.ts::CatalogServer, CatalogServerList（getMcpCatalog 读 data.servers / data.max_servers）",
   "required": {
     "servers": [
       {
         "name": "github",
         "transport": "stdio",
+        "command": null,
+        "args": [],
+        "url": null,
+        "env_refs": [],
+        "header_refs": [],
+        "description": "",
+        "instruction": "",
+        "tool_exposure_mode": "",
         "enabled": true,
-        "tools_count": 0
+        "tools_count": 0,
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z"
       }
     ],
     "max_servers": 20
   },
   "optional": {
-    "$comment": "后端这一行是 ServerSummaryView（跨工作区汇总），不是前端的 CatalogServer：前端 CatalogServer 必填的 command/args/url/env_refs/header_refs/description/instruction/tool_exposure_mode/created_at/updated_at 都没有；后端多给 workspace_id。这是本批未修的语义差（catalog 页拿它渲染编辑弹窗会缺字段）。",
+    "$comment": "`description`/`instruction`/`tool_exposure_mode` 在 v1 没有存储列 → 空串（不编值）。后端多给 workspace_id/transport/source；前端 CatalogServer 还有 env/headers/tool_count/oauth_status/probe 等，本批没有数据源，按 optional 记录。",
     "known_gaps": {
-      "missing_on_rows": [
-        "command",
-        "args",
-        "url",
-        "env_refs",
-        "header_refs",
-        "description",
-        "instruction",
-        "tool_exposure_mode",
-        "created_at",
-        "updated_at"
-      ],
-      "backend_only": ["workspace_id"]
+      "backend_only": ["workspace_id"],
+      "missing": ["env", "headers", "tool_count", "oauth_status", "probe", "probe_kicked_at", "binding_preset", "order_approval", "trading_permission", "icon_url", "plugin_name"]
     }
   }
 }

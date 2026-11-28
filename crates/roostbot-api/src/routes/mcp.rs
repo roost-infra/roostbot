@@ -24,9 +24,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_store::{
-    BindingSettings, BindingSource, MAX_USER_SERVERS, McpServer, McpServerDraft, McpServerKey,
-    McpTransport, ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
-    classify_tool, resolve_tool, revokes_approval_rules,
+    BindingSettings, BindingSource, MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer,
+    McpServerDraft, McpServerKey, McpTransport, ToolBinding, ToolSnapshot, UserMcpBinding,
+    UserMcpServer, UserMcpServerDraft, classify_tool, resolve_tool, revokes_approval_rules,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -223,13 +223,29 @@ impl ServerView {
 }
 
 /// `GET /api/v1/mcp/servers` 的跨工作区汇总行。
+///
+/// 除汇总用的 `workspace_id` 外，其余键按前端 `CatalogServer`
+///（`ChatAgent/utils/api/mcp.ts`）补齐：`command/args/url/env_refs/header_refs/
+/// created_at/updated_at` 直接来自 server 行。`description`/`instruction`/
+/// `tool_exposure_mode` 在 v1 没有存储列（也没有解析 `mcpServers` JSON 的字段），
+/// 给空串而不是编一个值；前端这三项是非空 string，空串表示"未配置"。
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerSummaryView {
     pub workspace_id: WorkspaceId,
     pub name: String,
     pub transport: McpTransport,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub env_refs: Vec<String>,
+    pub header_refs: Vec<String>,
+    pub description: String,
+    pub instruction: String,
+    pub tool_exposure_mode: String,
     pub enabled: bool,
     pub tools_count: usize,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 impl ServerSummaryView {
@@ -238,8 +254,18 @@ impl ServerSummaryView {
             workspace_id: server.workspace_id,
             name: server.name.clone(),
             transport: server.transport,
+            command: server.command.clone(),
+            args: server.args.clone(),
+            url: server.url.clone(),
+            env_refs: server.env_refs.clone(),
+            header_refs: server.header_refs.clone(),
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: String::new(),
             enabled: server.enabled,
             tools_count: server.tools.len(),
+            created_at: server.created_at.clone(),
+            updated_at: server.updated_at.clone(),
         }
     }
 }
@@ -268,7 +294,15 @@ pub struct ToolView {
 /// 不是 404——详情页要能打开一个未同步的 server。
 #[derive(Debug, Serialize)]
 pub struct ToolsView {
+    /// 前端 `getMcpCatalogServerTools` 读 `server_name`（旧响应没有这个键）。
+    pub server_name: String,
     pub tools: Vec<ToolView>,
+    /// 前端 `order_modes`（该 vendor 支持的订单类型）。v1 不接券商 →
+    /// 空数组，不是编造的订单模式。
+    pub order_modes: Vec<&'static str>,
+    /// 快照时间：`synced_at` 的改名别名，两个键同值；从未同步过都是 null。
+    pub discovered_at: Option<String>,
+    /// 旧键，保留。
     pub synced_at: Option<String>,
 }
 
@@ -546,11 +580,14 @@ pub async fn create_server(
 }
 
 /// `GET /api/v1/workspaces/{workspace_id}/mcp/servers`
+///
+/// 前端 `EffectiveServerList` 读 `{servers, max_servers}`；旧响应是裸数组
+/// （P2b 形状对齐改成对象信封，与用户级列表一致）。
 pub async fn list_workspace_servers(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
-) -> Result<Json<Vec<ServerView>>, McpError> {
+) -> Result<Json<Value>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
     let servers = state.stores.mcp.list_servers(workspace_id).await?;
     // 用户级 server 只继承 `new_workspaces=true` 的那些；同名的以工作区自有为准
@@ -568,7 +605,10 @@ pub async fn list_workspace_servers(
         }
         views.push(ServerView::inherited(server, workspace_id));
     }
-    Ok(Json(views))
+    Ok(Json(json!({
+        "servers": views,
+        "max_servers": MAX_SERVERS_PER_WORKSPACE,
+    })))
 }
 
 /// `PUT /api/v1/workspaces/{workspace_id}/mcp/servers/{name}`
@@ -673,7 +713,10 @@ pub async fn import_servers(
     let entries = body.into_entries();
     if entries.is_empty() {
         let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers");
-        return Ok(created_response(&location, Json(Vec::<ServerView>::new())));
+        return Ok(created_response(
+            &location,
+            Json(import_result::<ServerView>(&[])),
+        ));
     }
 
     let mut drafts = Vec::with_capacity(entries.len());
@@ -728,7 +771,35 @@ pub async fn import_servers(
     crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
     let views: Vec<ServerView> = created.iter().map(ServerView::of).collect();
     let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers");
-    Ok(created_response(&location, Json(views)))
+    Ok(created_response(&location, Json(import_result(&views))))
+}
+
+/// 导入响应（前端 `McpImportResult`）：`{results, created, secrets_created,
+/// config_version}`，不是裸数组。
+///
+/// 本端点只收结构化 `ServerBody`，不做内联密钥抽取（`secrets_created` 恒空）；
+/// 每条成功写入的行映射成一行 `status: "created"` 的 `results`。v1 没有对外
+/// 暴露 MCP 配置版本（`config_version` 只有 overlay 内部使用）→ 0。
+fn import_result<T: Serialize>(rows: &[T]) -> Value {
+    let results: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let value = serde_json::to_value(row).unwrap_or(Value::Null);
+            let name = value.get("name").cloned().unwrap_or(Value::Null);
+            json!({
+                "name": name,
+                "original_name": name,
+                "renamed": false,
+                "status": "created",
+            })
+        })
+        .collect();
+    json!({
+        "results": results,
+        "created": rows.len(),
+        "secrets_created": Vec::<String>::new(),
+        "config_version": 0,
+    })
 }
 
 /// `POST /api/v1/workspaces/{workspace_id}/mcp/servers/{name}/discover`
@@ -756,11 +827,14 @@ pub async fn server_tools(
     let workspace_id = parse_workspace(&workspace_id)?;
     // 先做 404：快照存储不重复判断 server 是否存在。
     state.stores.mcp.get_server(workspace_id, &name).await?;
-    let key = McpServerKey::workspace(workspace_id, name);
+    let key = McpServerKey::workspace(workspace_id, name.clone());
     let snapshot = state.stores.mcp_snapshots.snapshot(&key).await?;
     let settings = state.stores.mcp_snapshots.binding_settings(&key).await?;
     Ok(Json(ToolsView {
+        server_name: name,
         tools: snapshot_view(&snapshot, &settings),
+        order_modes: Vec::new(),
+        discovered_at: snapshot.synced_at.clone(),
         synced_at: snapshot.synced_at,
     }))
 }
@@ -1105,11 +1179,14 @@ pub async fn user_server_tools(
         .mcp_user
         .get_server(&principal.user_id, &name)
         .await?;
-    let key = McpServerKey::user(principal.user_id, name);
+    let key = McpServerKey::user(principal.user_id, name.clone());
     let snapshot = state.stores.mcp_snapshots.snapshot(&key).await?;
     let settings = state.stores.mcp_snapshots.binding_settings(&key).await?;
     Ok(Json(ToolsView {
+        server_name: name,
         tools: snapshot_view(&snapshot, &settings),
+        order_modes: Vec::new(),
+        discovered_at: snapshot.synced_at.clone(),
         synced_at: snapshot.synced_at,
     }))
 }
@@ -1124,7 +1201,12 @@ pub async fn import_user_servers(
     if entries.is_empty() {
         return Ok(created_response(
             "/api/v1/mcp/servers",
-            Json(Vec::<UserServerView>::new()),
+            Json(json!({
+                "results": [],
+                "created": 0,
+                "secrets_created": Vec::<String>::new(),
+                "config_version": 0,
+            })),
         ));
     }
 
@@ -1172,7 +1254,10 @@ pub async fn import_user_servers(
         .create_servers(&principal.user_id, drafts)
         .await?;
     let views: Vec<UserServerView> = created.iter().map(UserServerView::of).collect();
-    Ok(created_response("/api/v1/mcp/servers", Json(views)))
+    Ok(created_response(
+        "/api/v1/mcp/servers",
+        Json(import_result(&views)),
+    ))
 }
 
 // ===========================================================================

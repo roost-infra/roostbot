@@ -1,0 +1,22 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/mcp.ts 的 McpImportResult，不是从后端生成）。P2b：`POST /mcp/servers/import`（用户级与工作区级）从裸数组改成 {results, created, secrets_created, config_version}。",
+  "endpoint": "POST /api/v1/mcp/servers/import",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/mcp.ts::McpImportResult, McpImportResultRow",
+  "required": {
+    "results": [
+      {
+        "name": "github",
+        "original_name": "github",
+        "renamed": false,
+        "status": "created"
+      }
+    ],
+    "created": 1,
+    "secrets_created": [],
+    "config_version": 0
+  },
+  "optional": {
+    "$comment": "后端不做内联密钥抽取 → secrets_created 恒空；v1 没有暴露 MCP 配置版本 → config_version 恒 0（诚实默认，不是编造）。results 行只锁基础四键，reason/error/verdict 等只在失败时才有。",
+    "known_gaps": {}
+  }
+}
