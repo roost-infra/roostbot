@@ -20,10 +20,22 @@
 //! 解析失败 / 未知 `transport` / 未知 `tool_exposure_mode` / 空 `expose` /
 //! 非法地址一律 `Err`（[`PresetError`]）：坏预设不该被"尽力而为"地猜成某个
 //! 默认值——那会让"配置写错了"表现成"工具面里少了几个工具"，而没人知道为什么。
+//!
+//! # `enabled` / `requires` / `reason`（issue #34）
+//!
+//! - `enabled`（默认 `true`）：`false` 的预设**不注册**，只在
+//!   `GET /api/v1/mcp/presets` 里列出来；
+//! - `requires`：跑起来缺什么（`uv`、Python 包、env key、`npx`…），声明性，
+//!   不做自动求值；
+//! - `reason`：为什么禁用（`enabled: false` 时必填，不允许静默禁用）。
+//!
+//! 迁移自 dsalpha 的包用 `assets/mcp/<pack>.json`（一个文件挂多个 stdio server，
+//! 见 [`McpPackPreset`]）：默认 `enabled: false`，列在同一个
+//! `GET /api/v1/mcp/presets` 里，但永远不会被控制面注册——stdio 要 sidecar。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -148,6 +160,16 @@ pub enum PresetError {
     /// 地址未配置（调用方应当跳过，而不是硬连 `default_url`）。
     #[error("preset {name} 没有配置地址（能力关闭）")]
     Unconfigured { name: String },
+    /// `enabled: false` 却没写 `reason`：禁用了却不解释，等于让工具面静默少东西。
+    #[error("preset {name} 是 disabled，但没有写 reason（禁用必须说明缺什么）")]
+    DisabledWithoutReason { name: String },
+    /// 包清单（`assets/mcp/<pack>.json`）里的 server 形状不对。
+    #[error("pack {pack} 的 server {server} 不合法: {message}")]
+    InvalidPackServer {
+        pack: String,
+        server: String,
+        message: String,
+    },
     /// 拉 `tools/list` 失败（连不上 / 协议不符 / 上游 5xx）。
     #[error("发现 {name} 的工具失败: {message}")]
     Discovery { name: String, message: String },
@@ -163,6 +185,14 @@ pub enum PresetError {
 pub struct McpPreset {
     /// server 名（`<name>__<tool>` 的前缀）。
     pub name: String,
+    /// 人话描述（列表页/诊断用）。
+    pub description: Option<String>,
+    /// 运维开关；`false` = 不注册，只在 `GET /api/v1/mcp/presets` 里展示。
+    pub enabled: bool,
+    /// 跑起来缺什么（uv / Python 包 / env key / npx …）。声明性，不自动求值。
+    pub requires: Vec<String>,
+    /// 为什么默认关闭（`enabled: false` 时必填；也是列表里的 `disabled_reason`）。
+    pub reason: Option<String>,
     /// 传输方式（只会是 `http` / `sse`）。
     pub transport: McpTransport,
     /// 生效地址；`None` = 未配置（能力关闭）。
@@ -182,6 +212,26 @@ impl McpPreset {
     #[must_use]
     pub fn is_configured(&self) -> bool {
         self.url.is_some()
+    }
+
+    /// 为什么这个预设当前不进工具面；`None` = 它会注册。
+    ///
+    /// 两种关闭：运维显式 `enabled: false`（带 `reason`），或地址没配
+    /// （`url_env` 未设置）。列表接口把答案放进 `disabled_reason`，
+    /// [`register_preset`] 据此**不注册**。
+    #[must_use]
+    pub fn disabled_reason(&self) -> Option<String> {
+        if !self.enabled {
+            return Some(
+                self.reason
+                    .clone()
+                    .unwrap_or_else(|| "disabled by preset".to_owned()),
+            );
+        }
+        self.url.is_none().then(|| match &self.url_env {
+            Some(env) => format!("address not configured ({env} is unset)"),
+            None => "address not configured".to_owned(),
+        })
     }
 
     /// 某工具是否在 `expose` 里（跨域查）。
@@ -227,6 +277,14 @@ impl McpPreset {
 #[serde(deny_unknown_fields)]
 struct RawPreset {
     name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    reason: Option<String>,
     transport: String,
     #[serde(default)]
     url_env: Option<String>,
@@ -236,6 +294,11 @@ struct RawPreset {
     expose: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     tool_exposure_mode: Option<String>,
+}
+
+/// 预设在没写 `enabled` 时是启用的（向后兼容既有的 `astock-data.json`）。
+const fn default_enabled() -> bool {
+    true
 }
 
 /// 读文件并校验（地址用真实环境变量解析）。
@@ -345,6 +408,29 @@ fn validate(
     if !valid_server_name(&name) {
         return Err(PresetError::InvalidName { name });
     }
+    let description = raw
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .map(str::to_owned);
+    let requires: Vec<String> = raw
+        .requires
+        .iter()
+        .map(|need| need.trim())
+        .filter(|need| !need.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let reason = raw
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned);
+    // 禁用却不写理由 = 工具面静默少东西；配置错，不是"默认值"。
+    if !raw.enabled && reason.is_none() {
+        return Err(PresetError::DisabledWithoutReason { name });
+    }
     let transport_raw = raw.transport.trim().to_owned();
     if transport_raw.is_empty() {
         return Err(PresetError::MissingField { field: "transport" });
@@ -427,6 +513,10 @@ fn validate(
     };
     Ok(McpPreset {
         name,
+        description,
+        enabled: raw.enabled,
+        requires,
+        reason,
         transport,
         url,
         url_env,
@@ -461,6 +551,287 @@ pub fn filter_tools(preset: &McpPreset, tools: &[String]) -> Vec<String> {
         .filter(|tool| seen.insert(tool.as_str()))
         .cloned()
         .collect()
+}
+
+// ------------------------------------------------------------------ 包清单（迁移自 dsalpha）
+
+/// 一个迁移包的 MCP 清单：一个文件描述多个 stdio server。
+///
+/// 与单 server 的 [`McpPreset`] 分开：
+/// - 控制面只注册 http/sse 的**单 server** 预设，包里的 stdio server 注册不了；
+/// - 包清单是**只读目录**（`GET /api/v1/mcp/presets`），默认 `enabled: false`；
+/// - 保留 `transport` / `command` / `args` / `env` 原样，启动命令与依赖见
+///   `assets/mcp/servers/<pack>/README.md`。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPackPreset {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub servers: BTreeMap<String, PackServer>,
+}
+
+/// 包清单里的一个 stdio / http server。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackServer {
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// 原样的 env 表。列表接口**只回 key 名**，不回 value（value 将来可能带 key）。
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub url_env: Option<String>,
+    #[serde(default)]
+    pub default_url: Option<String>,
+}
+
+macro_rules! pack_manifest {
+    ($pack:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/mcp/",
+            $pack,
+            ".json"
+        ))
+    };
+}
+
+/// 5 个带 `mcp.json` 的迁移包；另外 4 个（deliverables / research / service /
+/// trading-desk）是纯技能包，没有 MCP server。
+pub const PACK_MANIFEST_SOURCES: &[(&str, &str)] = &[
+    ("a-share", pack_manifest!("a-share")),
+    ("alternative_data", pack_manifest!("alternative_data")),
+    (
+        "langalpha_market_data",
+        pack_manifest!("langalpha_market_data"),
+    ),
+    ("sec-filings", pack_manifest!("sec-filings")),
+    ("yfinance", pack_manifest!("yfinance")),
+];
+
+static PACKS: OnceLock<Result<Vec<McpPackPreset>, String>> = OnceLock::new();
+
+/// 解析后的 5 个包清单（只解析一次）。坏资产回错误，不静默跳过。
+///
+/// # Errors
+///
+/// `assets/mcp/<pack>.json` 不是合法 JSON、含未知字段或 server 形状不对。
+pub fn bundled_packs() -> Result<&'static [McpPackPreset], String> {
+    match PACKS.get_or_init(|| {
+        PACK_MANIFEST_SOURCES
+            .iter()
+            .map(|(pack, raw)| {
+                let manifest: McpPackPreset = serde_json::from_str(raw)
+                    .map_err(|err| format!("assets/mcp/{pack}.json 不合法: {err}"))?;
+                validate_pack(manifest)
+                    .map_err(|err| format!("assets/mcp/{pack}.json 不合法: {err}"))
+            })
+            .collect()
+    }) {
+        Ok(packs) => Ok(packs.as_slice()),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// 按规范名查一个包清单（`plugin_catalog` 用它翻译 `requires`）。
+#[must_use]
+pub fn bundled_pack(name: &str) -> Option<&'static McpPackPreset> {
+    bundled_packs().ok()?.iter().find(|pack| pack.name == name)
+}
+
+fn validate_pack(raw: McpPackPreset) -> Result<McpPackPreset, PresetError> {
+    let name = raw.name.trim().to_owned();
+    if name.is_empty() {
+        return Err(PresetError::MissingField { field: "name" });
+    }
+    if !valid_server_name(&name) {
+        return Err(PresetError::InvalidName { name });
+    }
+    if raw.servers.is_empty() {
+        return Err(PresetError::MissingField { field: "servers" });
+    }
+    let reason = raw
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned);
+    if !raw.enabled && reason.is_none() {
+        return Err(PresetError::DisabledWithoutReason { name });
+    }
+    let requires: Vec<String> = raw
+        .requires
+        .iter()
+        .map(|need| need.trim())
+        .filter(|need| !need.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for (server, spec) in &raw.servers {
+        let invalid = |message: &str| PresetError::InvalidPackServer {
+            pack: name.clone(),
+            server: server.clone(),
+            message: message.to_owned(),
+        };
+        if server.trim().is_empty() {
+            return Err(invalid("server 名为空"));
+        }
+        match spec.transport.as_str() {
+            // 控制面不 spawn stdio：这里只校验"启动它需要 command"。
+            "stdio" if spec.command.is_none() => return Err(invalid("stdio 需要 command")),
+            "http" | "sse"
+                if spec.url.is_none() && spec.url_env.is_none() && spec.default_url.is_none() =>
+            {
+                return Err(invalid("http/sse 需要 url / url_env / default_url"));
+            }
+            "stdio" | "http" | "sse" => {}
+            other => return Err(invalid(&format!("未知 transport: {other}"))),
+        }
+    }
+    Ok(McpPackPreset {
+        name,
+        description: raw
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .map(str::to_owned),
+        enabled: raw.enabled,
+        requires,
+        reason,
+        servers: raw.servers,
+    })
+}
+
+// ------------------------------------------------------------------ 列表视图
+
+/// `GET /api/v1/mcp/presets` 的一行：单 server 预设与包清单统一成这个形状。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresetView {
+    pub name: String,
+    pub description: Option<String>,
+    pub enabled: bool,
+    /// `http` / `sse` / `stdio`；多个 server 的包混用传输时是 `mixed`。
+    pub transport: String,
+    pub requires: Vec<String>,
+    /// 为什么它当前不进工具面；`None` = 会注册。
+    pub disabled_reason: Option<String>,
+    pub servers: Vec<PresetServerView>,
+}
+
+/// 列表里公开的 server 字段：**不回 env 的 value，也不回解析后的 url**。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresetServerView {
+    pub name: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    /// env 的 key 名（值可能含 key，永不外传）。
+    pub env_keys: Vec<String>,
+    pub url_env: Option<String>,
+    pub default_url: Option<String>,
+}
+
+/// 单 server 预设 → 列表行。
+#[must_use]
+pub fn preset_view(preset: &McpPreset) -> PresetView {
+    PresetView {
+        name: preset.name.clone(),
+        description: preset.description.clone(),
+        enabled: preset.enabled,
+        transport: preset.transport.as_str().to_owned(),
+        requires: preset.requires.clone(),
+        disabled_reason: preset.disabled_reason(),
+        servers: vec![PresetServerView {
+            name: preset.name.clone(),
+            transport: preset.transport.as_str().to_owned(),
+            command: None,
+            args: Vec::new(),
+            env_keys: Vec::new(),
+            url_env: preset.url_env.clone(),
+            default_url: preset.default_url.clone(),
+        }],
+    }
+}
+
+/// 包清单 → 列表行。
+#[must_use]
+pub fn pack_view(pack: &McpPackPreset) -> PresetView {
+    let mut transports: Vec<&str> = pack
+        .servers
+        .values()
+        .map(|server| server.transport.as_str())
+        .collect();
+    transports.sort_unstable();
+    transports.dedup();
+    PresetView {
+        name: pack.name.clone(),
+        description: pack.description.clone(),
+        enabled: pack.enabled,
+        transport: if transports.len() == 1 {
+            transports[0].to_owned()
+        } else {
+            "mixed".to_owned()
+        },
+        requires: pack.requires.clone(),
+        disabled_reason: (!pack.enabled).then(|| {
+            pack.reason
+                .clone()
+                .unwrap_or_else(|| "disabled by preset".to_owned())
+        }),
+        servers: pack
+            .servers
+            .iter()
+            .map(|(name, server)| PresetServerView {
+                name: name.clone(),
+                transport: server.transport.clone(),
+                command: server.command.clone(),
+                args: server.args.clone(),
+                env_keys: server.env.keys().cloned().collect(),
+                url_env: server.url_env.clone(),
+                default_url: server.default_url.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// 目录里的单 server 预设 + 编进二进制的包清单，按名字排序（幂等）。
+///
+/// 包清单文件没有顶层 `transport`，[`load_presets`] 会把它们跳过；两边不会撞名，
+/// 万一同名以磁盘预设为准（运维显式覆盖）。
+///
+/// # Errors
+///
+/// 包清单解析失败（`assets/mcp/<pack>.json` 是构建期资产，坏了是 bug）。
+pub fn list_views() -> Result<Vec<PresetView>, String> {
+    let dir = presets_dir();
+    let (presets, errors) = load_presets(&dir);
+    for error in &errors {
+        tracing::error!(
+            dir = %dir.display(),
+            error = %error,
+            "预设 MCP 配置错误；该预设不出现在列表/工具面"
+        );
+    }
+    let mut views: Vec<PresetView> = presets.iter().map(preset_view).collect();
+    for pack in bundled_packs()? {
+        if !views.iter().any(|view| view.name == pack.name) {
+            views.push(pack_view(pack));
+        }
+    }
+    views.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(views)
 }
 
 // ------------------------------------------------------------------ 发现与注册
@@ -535,6 +906,9 @@ pub async fn register_preset(
     preset: &McpPreset,
     discovery: &dyn McpToolDiscovery,
 ) -> Result<Option<PresetRegistration>, PresetError> {
+    if !preset.enabled {
+        return Ok(None);
+    }
     if !preset.is_configured() {
         return Ok(None);
     }
@@ -670,7 +1044,8 @@ pub async fn attach_presets(
             Ok(None) => {
                 tracing::debug!(
                     preset = %preset.name,
-                    "预设没有配置地址；不注册（能力关闭）"
+                    disabled_reason = preset.disabled_reason().unwrap_or_default(),
+                    "预设不注册（能力关闭）"
                 );
                 continue;
             }
@@ -1353,6 +1728,140 @@ mod tests {
             !names
                 .iter()
                 .any(|name| name.contains("get_a_limit_up_pool"))
+        );
+    }
+
+    /// 16) disabled 预设：解析成功、带 disabled_reason，但**不注册、不拨号**。
+    #[tokio::test]
+    async fn disabled_preset_is_listed_but_not_registered() {
+        let dir = TempDir::new().expect("临时目录");
+        let body = r#"{
+          "name": "pack-yfinance",
+          "description": "yfinance 四个 stdio server",
+          "enabled": false,
+          "requires": ["uv", "python 3.11+", "yfinance"],
+          "reason": "本仓没有 yfinance 依赖",
+          "transport": "http",
+          "default_url": "http://127.0.0.1:9/mcp",
+          "expose": {"market": ["a"]}
+        }"#;
+        let preset = load_preset_with(&write(&dir, "disabled.json", body), |_| None)
+            .expect("disabled 预设本身合法");
+        assert!(!preset.enabled);
+        assert_eq!(preset.requires, vec!["uv", "python 3.11+", "yfinance"]);
+        assert_eq!(
+            preset.disabled_reason().as_deref(),
+            Some("本仓没有 yfinance 依赖")
+        );
+
+        let discovery = CountingDiscovery::default();
+        assert!(
+            register_preset(&preset, &discovery)
+                .await
+                .expect("disabled 不是错误")
+                .is_none(),
+            "disabled 预设不能注册"
+        );
+        let registry = attach_presets(
+            ToolRegistry::new(),
+            std::slice::from_ref(&preset),
+            &discovery,
+            false,
+        )
+        .await;
+        assert!(registry.surface().specs().is_empty());
+        assert_eq!(
+            discovery.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "disabled 不该拨号"
+        );
+    }
+
+    /// 17) `enabled: false` 必须写 `reason`：禁用了不解释 = 配置错。
+    #[test]
+    fn disabled_preset_without_reason_is_rejected() {
+        let dir = TempDir::new().expect("临时目录");
+        let body = r#"{
+          "name": "x",
+          "enabled": false,
+          "transport": "http",
+          "default_url": "http://127.0.0.1:9/mcp",
+          "expose": {"market": ["a"]}
+        }"#;
+        let err = load_preset_with(&write(&dir, "no-reason.json", body), |_| None)
+            .expect_err("disabled 缺 reason 必须报错");
+        assert!(
+            matches!(err, PresetError::DisabledWithoutReason { .. }),
+            "{err}"
+        );
+    }
+
+    /// 18) 包清单：5 个带 mcp.json 的包，默认全 disabled，各带 reason/requires/server。
+    ///
+    /// 列表视图只回 env 的 key 名，不回 value。
+    #[test]
+    fn bundled_pack_manifests_are_disabled_and_complete() {
+        let packs = bundled_packs().expect("assets/mcp/<pack>.json 必须合法");
+        assert_eq!(packs.len(), 5, "只有 5 个包带 mcp.json");
+        assert_eq!(
+            packs
+                .iter()
+                .map(|pack| pack.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "a-share",
+                "alternative-data",
+                "langalpha-market-data",
+                "sec-filings",
+                "yfinance",
+            ]
+        );
+        for pack in packs {
+            assert!(!pack.enabled, "{} 默认必须 disabled", pack.name);
+            assert!(
+                pack.reason
+                    .as_deref()
+                    .is_some_and(|reason| !reason.is_empty()),
+                "{} 缺 reason",
+                pack.name
+            );
+            assert!(!pack.requires.is_empty(), "{} 缺 requires", pack.name);
+            assert!(!pack.servers.is_empty(), "{} 缺 servers", pack.name);
+            for (server, spec) in &pack.servers {
+                assert_eq!(spec.transport, "stdio", "{} 的 {server}", pack.name);
+                assert!(
+                    spec.command
+                        .as_deref()
+                        .is_some_and(|command| !command.is_empty()),
+                    "{} 的 {server} 缺 command",
+                    pack.name
+                );
+            }
+
+            let view = pack_view(pack);
+            assert_eq!(view.transport, "stdio");
+            assert!(view.disabled_reason.is_some());
+            assert_eq!(view.servers.len(), pack.servers.len());
+            for server in &view.servers {
+                assert!(
+                    !server.env_keys.iter().any(|key| key.contains('=')),
+                    "env_keys 只能是名字: {server:?}"
+                );
+            }
+        }
+    }
+
+    /// 19) 包清单不是单 server 预设：加载 `assets/mcp` 时只得到 astock-data。
+    #[test]
+    fn pack_manifests_are_not_single_server_presets() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/mcp");
+        let (presets, errors) = load_presets(&dir);
+        assert!(errors.is_empty(), "{errors:?}");
+        let names: Vec<&str> = presets.iter().map(|preset| preset.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["astock-data"],
+            "包清单没有顶层 transport，应被 load_presets 跳过"
         );
     }
 }

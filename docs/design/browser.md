@@ -6,10 +6,12 @@
 >
 > **browser-p1** 落了基础件：镜像配方、出口黑名单（判定）、能力开关、
 > MCP 端点配置解析。
-> **browser-p2（本批）** 落了运行时 trait + 假实现、3 条 HTTP 路由、
+> **browser-p2** 落了运行时 trait + 假实现、3 条 HTTP 路由、
 > `ControlLease`（浏览器侧）、以及把端点注册进线程 MCP 工具面的判定。
-> **仍未做**：WS 帧流与输入回传、`tools/list` 快照同步、真正的出口代理强制、
-> `back/forward/reload`。见 §7。
+> **browser-p3（本批）** 落了 WS 帧流 + 输入回传、截图轮询兜底、
+> `tools/list` 快照同步（`browser__*` 进 direct 面）、以及**真实的出口代理强制**
+> （沙箱 Chromium 的 `--proxy-server` 指向控制面代理，解析后再判、拒绝进审计）。
+> **仍未做**：`back/forward/reload` 的 MCP 动作、daytona preview relay 验证。见 §7。
 
 ---
 
@@ -32,7 +34,7 @@ MCP 协议而不是直接说 CDP；用户通过**截图 / 帧流**看同一个�
                     │        │ CDP 127.0.0.1（进程内）                     │  │
                     │        ▼                                             │  │
                     │ Chromium（临时 profile，关闭即丢）                    │  │
-                    │        │ 出口：--proxy-server（下一批）               │  │
+                    │        │ 出口：--proxy-server → 控制面出口代理          │  │
                     └────────┼─────────────────────────────────────────────┘  │
                              ▼                                                │
                        目标站点 / 用户自己的 localhost 应用 ────────────────────┘
@@ -50,12 +52,16 @@ MCP 协议而不是直接说 CDP；用户通过**截图 / 帧流**看同一个�
 | 控制面 MCP 客户端 | `crates/roostbot-api/src/mcp_direct.rs` | http MCP 直连：`initialize` + `tools/call`；p2 新增 `call_http_tool_raw` / `probe_http_endpoint` 供运行时复用同一个 HTTP 出口 | ✅ 复用 |
 | 浏览器运行时 | `crates/roostbot-api/src/browser.rs` | `BrowserRuntime` trait；真实现探活端点 / 沙箱 exec 起 MCP / `tools/call`；假实现供测试 | ✅ p2 |
 | MCP 端点配置 | `crates/roostbot-api/src/browser_mcp.rs` | 读 `ROOSTBOT_BROWSER_MCP_URL` 并校验；p2 起端点进 `AppState.browser_mcp` | ✅ p1 校验 / p2 接线 |
-| 出口策略 | `crates/roostbot-api/src/browser_policy.rs` | 地址 → 允许/拒绝（含稳定理由）；p2 由 `browser-navigate` 调用 | ✅ 判定（强制仍缺，见 §7） |
+| 出口策略 | `crates/roostbot-api/src/browser_policy.rs` | 地址 → 允许/拒绝（含稳定理由）；控制面导航、WS 输入、出口代理共用一张判定表 | ✅ 判定 + p3 强制（§4.3） |
+| 出口代理 | `crates/roostbot-api/src/browser_egress.rs` | 控制面 HTTP 代理：`CONNECT` / 绝对形式转发；解析后按地址判、拒绝进审计 | ✅ p3（配两个环境变量才起） |
+| 帧抓取 / 合流 | `crates/roostbot-api/src/browser_frames.rs` | 每工作区一帧缓存（WS 与 REST 共用）+ `LatestFrame`（latest-wins） | ✅ p3 |
+| 帧流协议 | `crates/roostbot-api/src/browser_stream.rs` | 5 分钟签名票据、`maxFps ≤ 2` 钳制、下行帧 / tabs / error 消息 | ✅ p3 |
+| 上行输入 | `crates/roostbot-api/src/browser_input.rs` | 线上形状 → 校验 → MCP `tools/call`；租约与限流由路由层把关 | ✅ p3 |
 | 能力开关 | `routes/features.rs` 的 `browser` | 前端入口 + MCP 注册；**与路由是否存在无关** | ✅ p2（仍为 false，见 §5.1） |
 | 3 条 HTTP 路由 | `crates/roostbot-api/src/routes/browser.rs` | 观看 / 接管 / 导航（形状照前端 `sandbox.ts`） | ✅ p2 |
 | 接管租约 | `crates/roostbot-api/src/browser_lease.rs` | `ControlLease`：人 / agent 谁在动页面 | ✅ p2（浏览器侧） |
-| 观看 | 前端 `BrowserViewer` | 截图 / WS 帧流 | **未做**：本批 `browser-view` 只回答 `idle` / `unavailable` |
-| MCP 工具清单 | 快照（`mcp_tool_snapshots`） | 注册了 server 行，但 `tools/list` 的浏览器同步在下一批 | **未做** |
+| 观看 | 前端 `BrowserViewer` | WS 帧流（`/ws/v1/sandbox/{id}/browser`）+ REST 截图兜底 | ✅ p3（`browser-view` 在跑时回 `running{url}`） |
+| MCP 工具清单 | `crates/roostbot-api/src/browser_snapshot.rs` | 内置 `browser` server 的进程内快照：`tools/list` 同步后 direct 面才有 `browser__*` | ✅ p3 |
 
 **为什么用 MCP 而不是自己讲 CDP**：Chrome DevTools Protocol 的版本耦合、多 tab 的
 会话管理、可访问性树快照都是 Playwright 已经解决的事；而控制面**已经有**一条
@@ -74,7 +80,7 @@ wait → get text → screenshot`，一次只做一步、参考号会随页面�
 
 | 方法 + 路径 | 请求体 | 成功响应 | 说明 |
 |---|---|---|---|
-| `POST /api/v1/workspaces/{id}/sandbox/browser-view` | `{start?}`（没 body 也行） | `{state}` 或 `{state:"running", url}` | `start:true` 才允许顺手把浏览器拉起来；真实现本批不返回 `running`（没有帧流，不编 URL） |
+| `POST /api/v1/workspaces/{id}/sandbox/browser-view` | `{start?}`（没 body 也行） | `{state}` 或 `{state:"running", url}` | `start:true` 才允许顺手把浏览器拉起来；`url` 是**相对路径**的 WS 帧流地址（带 5 分钟票据，见 §7.1） |
 | `POST .../sandbox/browser-control` | `{holder, action: take\|renew\|release, releases?}` | `{held}` | `take` 会把浏览器拉起来再拿租约；`release` 恒回 `held:false`；`releases` 只接住（输入回传下一批） |
 | `POST .../sandbox/browser-navigate` | `{holder?, action: open\|back\|forward\|reload, url?}` | `{done, reason?}` | `reason ∈ not_held\|not_running\|bad_address\|failed`；缺 `action` 按 `open` 处理（兼容只传 `{url}` 的调用） |
 
@@ -217,9 +223,15 @@ cookie / localStorage / 缓存全部丢失。这直接对应 SKILL.md 的"它是
 | 其余 | 允许 | |
 
 判定只看**地址**，不看 URL 文本：同一条规则对 `::ffff:127.0.0.1`、带方括号的
-`[::1]`、带尾点的 `metadata.google.internal.` 都成立。**本批只做判定**：
-真正的拦截要等 §7 的 `--proxy-server` 与解析后再判（名字可以解析到被拒的地址，
-这正是 dsalpha 用代理而不是 Chrome blocklist 的原因）。
+`[::1]`、带尾点的 `metadata.google.internal.` 都成立。
+
+**p3 起这条判定装进了一条真实网络路径**：配了
+`ROOSTBOT_BROWSER_EGRESS_PROXY_ADDR` + `ROOSTBOT_BROWSER_EGRESS_PROXY_URL`
+就起一个控制面代理，沙箱 Chromium 以 `--proxy-server` 指向它（`BROWSER_MCP_PROXY`
+→ `entrypoint.sh`）。代理对每条连接**先解析、再逐个地址判**（任一被拒就整名拒绝），
+然后用**已判过的地址**连接（防 DNS rebinding）；拒绝回 403 并记入 `EgressAudit`
+（结构化 WARN + 有界内存环形表，与导航拒绝同一张表）。没配代理时是"本机直连"形态：
+导航仍判策略，但拦不住页面自己发起的请求——这条差别是刻意的，不声称"已经强制"。
 
 ### 4.4 页面内容是数据，不是指令
 
@@ -245,6 +257,11 @@ SKILL.md 的硬约束，落到这里就是三条：
 # 未配置 → 能力关闭（features.browser = false，不注册工具）。
 # 非法 → 启动失败（不带半初始化状态对外服务）。
 ROOSTBOT_BROWSER_MCP_URL=http://127.0.0.1:8931/mcp
+
+# 控制面出口代理（browser-p3）：两个变量要么都配、要么都不配（只配一个 = 启动失败）。
+# ADDR 是控制面监听地址，URL 是沙箱里的 Chromium 能拨到的同一代理地址。
+ROOSTBOT_BROWSER_EGRESS_PROXY_ADDR=127.0.0.1:9225
+ROOSTBOT_BROWSER_EGRESS_PROXY_URL=http://host.docker.internal:9225
 ```
 
 校验（`browser_mcp.rs`）：
@@ -289,9 +306,12 @@ curl -X PUT -H 'authorization: Bearer …' -H 'content-type: application/json' \
 `/sandbox/browser-*` 存在；501 只表示"这个部署没有浏览器运行时"。前端入口照
 旧看 `features.browser`，所以默认隐藏、需要时显式打开。
 
-已有缺口（下一批补）：注册的是 **server 行**（"去哪儿拨"），工具的 `tools/list`
-快照还没有浏览器同步入口，所以 direct 面此刻还列不出 `browser__*` 工具。接快照
-之后调用路径不变（`mcp_direct` 的 `RpcSession`）。
+`tools/list` 同步（browser-p3，`browser_snapshot.rs`）：`browser` 是**内置**
+server，没有 `mcp_servers` 行，所以工具清单落在进程内快照
+（`MemoryMcpSnapshotStore`），由 `resolve_direct_tools` 在装配 direct 面时按需同步
+（5 秒超时；失败 60 秒负缓存，不每个回合都等端点）。绑定固定为 `direct`——浏览器
+工具是有状态、按步执行的页面动作，包进 PTC 沙箱没有意义。同步成功后模型在回合
+边界就能看到 `browser__*`。
 
 ## 6. 端口方案
 
@@ -300,39 +320,56 @@ curl -X PUT -H 'authorization: Bearer …' -H 'content-type: application/json' \
 | 8931 | Playwright MCP | 容器内 `127.0.0.1` | 不直接暴露；`BROWSER_MCP_URL` 指向 relay 或 preview |
 | 8932 | relay（可选，`BROWSER_MCP_RELAY=1`） | 容器内 `0.0.0.0` | docker `-p 127.0.0.1:18931:8932`；daytona preview |
 | 18931 | 宿主侧映射 | 宿主 `127.0.0.1` | 同机控制面直连 |
-| 9225 | 出口代理（下一批） | 容器内 `127.0.0.1` | 不暴露，Chrome 用 `--proxy-server` 指过来 |
+| 9225 | 出口代理（browser-p3） | **控制面**（`ROOSTBOT_BROWSER_EGRESS_PROXY_ADDR`，建议回环 / 可信网段） | 代理不做鉴权：只绑可信网段；沙箱 Chromium 用 `--proxy-server` 指过来（docker 里是 `host.docker.internal:9225`） |
 
 `--output-dir /workspace/.agents/browser`：截图与下载落**工作区**里，agent 用文件
 工具就能读到（`.agents/` 是既有约定），不需要第二条取图通道。
 
-## 7. 下一批（browser-p3）
+## 7. browser-p3：帧流、输入回传、快照同步、出口强制
 
-按依赖顺序，**前两项是"能看、能操作"的最小闭环**：
+本批已落地：
 
-1. **帧流 + 输入回传**（`/ws/v1/workspaces/{id}/browser`）：JPEG 帧按 `pacing`/`maxFps`
-   推送；鼠标/键盘事件走同一条 WS 回传（前端 `browserStream.ts` 已就绪，协议见
-   `browserProtocol.ts`）。这一步会改 `BrowserRuntime::view` 的返回值：从
-   `Unavailable` 变成 `Running { url }`（短时签名地址，只在内存里）。`browser-control`
-   的 `releases` 届时真正消费。
-2. **`tools/list` 快照同步**：注册的 `browser` server 行还缺工具清单。加一个
-   "浏览器端点 → 快照"的同步（复用 `mcp_discovery` 的 `initialize` + `tools/list`），
-   direct 面才会出现 `browser__*` 工具；快照仍是唯一工具清单来源（不绕开 T1）。
-3. **真正的网络强制**：`browser_policy` 现在只是判定表。要真正拦住：
-   （a）沙箱里跑出口代理、Chrome 以 `--proxy-server` 指向它；
-   （b）代理**解析后**按地址判（一个名字解析出多个地址，任一被拒就整名拒绝），
-   而不是按 URL 文本判。
-4. **`back` / `forward` / `reload`**：需要 `browser_navigate_back` /
-   `browser_press_key` 一类 MCP 工具；运行时 trait 扩一个 `press` 或把动作做成枚举。
-   本批明确 400 `browser_action_unsupported`，不假装做过。
-5. **桌面接管的实现**：`ControlLease` 目前只有浏览器侧。桌面接管（
-   `POST /computers/{id}/desktop/takeover`）已有自己的会话表；合并时按 §3.1 的
-   同一张表对齐（桌面独占总能压过浏览器）。
-6. **daytona preview relay**：v1 的 `ROOSTBOT_BROWSER_MCP_URL` 只收回环；跨机部署
-   要签发的短期 URL + token relay。
-7. **截图轮询兜底**：没有 WS 的客户端（或 WS 首帧超时）走 `browser-take-screenshot`
-   之类的最小接口；运行时 `screenshot()` 已经在（本批只有测试覆盖）。
+1. **帧流 + 输入回传**（`GET /ws/v1/sandbox/{workspace_id}/browser`）：
+   `browser-view` 签 5 分钟票据（绑 workspace + user，只在内存里），前端把它拼成
+   `wss://…?ticket=…&holder=…&pacing=ack&maxFps=2`。服务端把 `maxFps` **钳到 ≤2**，
+   `LatestFrame` 做 latest-wins；上行 `input_mouse` / `input_keyboard` / `ack`（前端
+   线上形状）与 `{type:"input",kind:mouse|keyboard|scroll|navigate|text}`（对外
+   口径）都归一成同一种输入。输入必须由**当前 `ControlLease` 持有者**发出。
+2. **`tools/list` 快照同步**（`browser_snapshot.rs`）：见 §5.1。
+3. **真正的网络强制**（`browser_egress.rs`）：见 §4.3。
+4. **截图轮询兜底**（`POST .../sandbox/browser-screenshot`）：与 WS 共用帧缓存，
+   响应与 WS 帧同形，前端 `readStreamMessage` 直接复用；浏览器没开回
+   `{"state":"idle"}`（轮询不拉起浏览器）。
 
-## 8. 验收清单（browser-p2）
+剩余：
+
+- **`back` / `forward` / `reload`**：仍回 400 `browser_action_unsupported`——
+  Playwright MCP 没有对应的稳定动作，不在这一批编造；
+- **daytona preview relay**：v1 的 `ROOSTBOT_BROWSER_MCP_URL` 只收回环，跨机部署
+  仍需签发的短期 URL + token relay（未验证）；
+- **桌面接管的实现**：`ControlLease` 目前只有浏览器侧（桌面有自己那张表，见 §3.1）。
+
+### 7.1 帧流线上协议
+
+```text
+浏览器 --frame(seq,data,metadata)--> 前端画布
+      <--ack(seq)------------------  前端画完才要下一帧（pacing=ack）
+      <--input_mouse/input_keyboard-- 校验 → ControlLease(必须持票) → MCP tools/call
+      <--tabs(url)------------------ 导航成功后的页面地址（前端据此标 live）
+      <--error(code,message)-------- 拒绝 / 失败（前端忽略，日志与抓包能看）
+REST POST .../sandbox/browser-screenshot --> 同一缓存的一帧（轮询兜底）
+```
+
+每次连接的抓帧任务按 ≤2fps 往 `LatestFrame` 放；发送任务按自己的速度取。客户端
+慢时槽里只留最新一帧（旧帧被覆盖，`skipped` 记账）——宁可丢中间帧，也不积压内存、
+不让画面越跑越旧。连接结束时释放它持有的租约（不等 60 秒超时），但**不清缓存**
+（REST 兜底与下一个观众还能用最近一帧）。
+
+票据 vs 租约是两条轴：票据回答"能不能看这个工作区的浏览器"（观看永远只读），
+`ControlLease` 回答"这个人现在能不能动页面"。JS 不能给 WebSocket 设
+`Authorization` 头，所以票据走 URL，且**只授权观看**。
+
+## 8. 验收清单
 
 - [x] `browser.rs`：`BrowserRuntime` trait（view / control / navigate / screenshot）+
       假实现（四个方法成功与 `Unavailable`）；
@@ -347,4 +384,20 @@ curl -X PUT -H 'authorization: Bearer …' -H 'content-type: application/json' \
 - [x] 出口黑名单（p1 的用例继续跑）；
 - [x] `apps/server/tests/api_browser.rs`：三条路由的契约测试（状态码 + 响应体 +
       错误码，离网 / 假运行时）；
-- [ ] 帧流 / 输入回传 / 快照同步 / 代理强制 / back-forward-reload —— p3。
+
+**browser-p3：**
+
+- [x] `browser_frames.rs`：PNG/JPEG 尺寸解析、每工作区缓存、并发抓帧只抓一次、
+      `LatestFrame` 的 latest-wins；
+- [x] `browser_stream.rs`：票据 round-trip / 篡改 / 过期 / 用途隔离、`maxFps` 钳到
+      ≤2、下行消息与前端 `readStreamMessage` 逐字段一致；
+- [x] `browser_input.rs`：前端与归一两种形状、坐标/长度/枚举校验、键位与修饰键映射、
+      固定窗口限流；
+- [x] `browser_egress.rs`：真实 TCP 代理拒绝 metadata / 私网 / 非白名单回环端口、
+      解析后再判、绝对形式转发、隧道转发、审计有界；
+- [x] `browser_snapshot.rs`：同步后绑定为 `direct`、失败 60 秒负缓存；
+- [x] `mcp_direct`：同步之后 `browser__*` 真的出现在 direct 面；
+- [x] `apps/server/tests/api_browser_stream.rs`：WS 握手 + 帧形状 + ack、
+      租约拒绝 / 别人持票 / 交还、坏票据 401、截图缓存复用与 idle、
+      断开释放租约；
+- [ ] `back` / `forward` / `reload`、daytona preview relay —— 见 §7。

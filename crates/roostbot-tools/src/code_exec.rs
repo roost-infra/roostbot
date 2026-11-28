@@ -22,9 +22,16 @@
 //! CPython 的 `-I` 隐含 `-E -P -s`：**`PYTHONPATH` 被忽略**，脚本目录也不在 `sys.path`。
 //! 契约要求的"`python -I -B code.py` + `PYTHONPATH` 注入 `sitecustomize`"两条同时做
 //! 不到。这里保留 `-I -B`（隔离更重要），用一个**不修改用户代码的引导串**把 SDK 目录
-//! 放进 `sys.path` 并显式 import `sitecustomize`，再用 `runpy.run_path` 执行 code.py：
-//! 行号、`__future__`、traceback 都还是用户文件自己的。`sitecustomize.py` 仍然会写进
-//! `.roostbot/sdk/`——非 `-I` 的 runner（以及未来的 provider）靠 `PYTHONPATH` 就能拿到它。
+//! 放进 `sys.path`，按**文件路径**执行 SDK 的 `sitecustomize.py`（chdir + 能力守卫），
+//! 再用 `runpy.run_path` 执行 code.py：行号、`__future__`、traceback 都还是用户文件
+//! 自己的。`sitecustomize.py` 仍然会写进 `.roostbot/sdk/`——非 `-I` 的 runner
+//! （以及未来的 provider）靠 `PYTHONPATH` 就能拿到它。
+//!
+//! 为什么按路径而不是 `import sitecustomize`：发行版会在 site-packages 里放一个
+//! `sitecustomize.py`（Ubuntu 的 `python3-apt` 等），CPython 启动时已经把它 import
+//! 进 `sys.modules`；此时再 `import sitecustomize` 是 **no-op**，SDK 的钩子不执行，
+//! `.agents` 也不会进 `sys.path`（CI 的 Python 3.14 就踩到这个，见 issue #32 的
+//! `ptc_interop` 失败）。按文件路径执行不受已加载模块影响。
 //!
 //! ## 工具面（`roostbot_tools`）
 //!
@@ -767,14 +774,20 @@ fn tail_output(raw: &str, limit: usize) -> String {
 
 /// 沙箱里的 `python3 -I -B -c <bootstrap> <code.py>`。
 ///
-/// 引导串不碰用户代码：只把 SDK 目录放进 `sys.path`、import `sitecustomize`
-/// （chdir + 能力守卫），再 `runpy.run_path` 跑用户文件（见模块文档）。
+/// 引导串不碰用户代码：只把 SDK 目录放进 `sys.path`、按路径执行 SDK 的
+/// `sitecustomize.py`（chdir + 能力守卫），再 `runpy.run_path` 跑用户文件。
+///
+/// 按路径执行的原因见模块文档：发行版预加载的 `sitecustomize` 会让
+/// `import sitecustomize` 变成 no-op。
 #[must_use]
 pub fn code_argv(code_path: &str, sdk_path: &str) -> Vec<String> {
+    let sitecustomize = format!("{}/sitecustomize.py", sdk_path.trim_end_matches('/'));
     let bootstrap = format!(
-        "import sys; sys.path.insert(0, {sdk}); import sitecustomize; import runpy; \
+        "import sys, runpy; sys.path.insert(0, {sdk}); \
+         runpy.run_path({sitecustomize}, run_name='__roostbot_sitecustomize__'); \
          runpy.run_path(sys.argv[1], run_name='__main__')",
-        sdk = python_literal(sdk_path)
+        sdk = python_literal(sdk_path),
+        sitecustomize = python_literal(&sitecustomize),
     );
     vec![
         PYTHON.to_owned(),
@@ -2639,6 +2652,28 @@ write_file("out.txt", "x")
         assert_eq!(python_ident("1weird-name"), "_1weird_name");
         assert_eq!(tail_output("abc", 10), "abc");
         assert!(tail_output(&"a".repeat(100), 10).contains("已截断 90 字节"));
+    }
+
+    /// `-I` 下发行版会在启动时预加载它自己的 `sitecustomize`；再 `import
+    /// sitecustomize` 是 no-op，SDK 的钩子不执行。引导串必须按**文件路径**执行。
+    #[test]
+    fn code_argv_loads_the_sdk_sitecustomize_by_path() {
+        let argv = code_argv("/w/code.py", "/w/.roostbot/sdk");
+        assert_eq!(&argv[..4], ["python3", "-I", "-B", "-c"]);
+        assert_eq!(argv[5], "/w/code.py", "用户代码作为 argv[1] 交给 runpy");
+        let bootstrap = &argv[4];
+        assert!(
+            bootstrap.contains(
+                "runpy.run_path(\"/w/.roostbot/sdk/sitecustomize.py\", \
+                 run_name='__roostbot_sitecustomize__')"
+            ),
+            "bootstrap = {bootstrap}"
+        );
+        assert!(
+            !bootstrap.contains("import sitecustomize"),
+            "按名字 import 会被发行版预加载的同名模块吞掉: {bootstrap}"
+        );
+        assert!(bootstrap.contains("runpy.run_path(sys.argv[1], run_name='__main__')"));
     }
 
     #[test]

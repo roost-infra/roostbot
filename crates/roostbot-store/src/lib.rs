@@ -14,6 +14,7 @@
 pub mod approval;
 pub mod artifact;
 pub mod automation;
+pub mod blobs;
 pub mod bot;
 pub mod bot_market;
 pub mod chart_annotation;
@@ -52,6 +53,7 @@ pub use automation::{
     NextRunUpdate, PgAutomationStore, ThreadStrategy, TriggerType, WAIT_CAP, local_date,
     next_run_in_timezone, parse_timezone, timezone_is_valid,
 };
+pub use blobs::{BlobError, BlobStore, LocalBlobStore};
 pub use bot::{
     ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DEFAULT_MEMORY_SCOPES, DmContact,
     DmContactStatus, DmInvite, DmInviteStatus, DmMessage, DmThread, MemoryBotStore, NewBot,
@@ -142,8 +144,9 @@ pub use workspace::{
     WorkspaceStore,
 };
 pub use workspace_files::{
-    FileGrant, FileUpload, MemoryWorkspaceFilesStore, NewWorkspaceEvent, PgWorkspaceFilesStore,
-    UploadStatus, WorkspaceEvent, WorkspaceFilesStore,
+    FileGrant, FileUpload, MemoryWorkspaceFilesStore, NewWorkspaceEvent, NewWorkspaceFile,
+    PgWorkspaceFilesStore, UploadStatus, WorkspaceBackupState, WorkspaceEvent, WorkspaceFile,
+    WorkspaceFilesStore,
 };
 
 use roostbot_core::{ThreadId, WorkspaceId};

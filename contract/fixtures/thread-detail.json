@@ -14,7 +14,31 @@
       "title": "第一轮对话"
     },
     "turns": [],
-    "items": [],
+    "$comment": "tool_result 的 artifact 是前端卡片的数据源（P0.0 之后的漂移）：新 item 带 artifact，旧 item 不补 null。仅记录，不校验。",
+    "items": [
+      {
+        "id": "01900000-0000-7000-8000-000000000010",
+        "turn_id": "01900000-0000-7000-8000-000000000011",
+        "status": "completed",
+        "seq": 1,
+        "type": "tool_result",
+        "call_id": "c1",
+        "ok": true,
+        "preview": "已画 1 条",
+        "artifact": {
+          "type": "chart_annotation",
+          "op": "add",
+          "chart_id": "GOOGL:1day",
+          "annotations": [
+            {
+              "annotation_id": "ann-1",
+              "type": "price_line",
+              "price": 205.0
+            }
+          ]
+        }
+      }
+    ],
     "next_cursor": null,
     "prev_cursor": null
   }

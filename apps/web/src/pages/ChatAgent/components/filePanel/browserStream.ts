@@ -91,6 +91,10 @@ const FIRST_MESSAGE_MS = 15000;
 /** How long a visit waits for someone to watch: a panel opening for it watches
  *  within a moment, and one remounting watches again as fast. */
 const WATCH_WAIT_MS = 10000;
+/** How often the REST screenshot fallback asks for a frame when a stream cannot
+ *  open at all. The server caps captures at 2fps and shares the cache, so one a
+ *  second costs no more than the stream it replaces. */
+const POLL_INTERVAL_MS = 1000;
 
 /** What the panel shows of the browser. It outlives a watch, as what was on screen does. */
 export interface BrowserViewState {
@@ -112,6 +116,10 @@ export interface BrowserServer {
   control: (holder: string, action: BrowserControlAction, releases?: BrowserRelease[]) => Promise<boolean>;
   /** Take the page somewhere for `holder`; resolves to why nothing was done, or null. */
   navigate: (holder: string, navigation: BrowserNavigation) => Promise<BrowserNavigateRefusal | null>;
+  /** A frame from the REST fallback, for a stream that cannot open at all: a
+   *  deployment that serves frames only by polling, or a socket the network drops.
+   *  Null once there is nothing to show (or the browser closed). */
+  poll?: () => Promise<FrameEvent | null>;
 }
 
 /** Why a visit opened nothing: the browser could not be opened, or someone else
@@ -147,6 +155,9 @@ export class BrowserViewSession {
   private socket: WebSocket | null = null;
   private asksWithoutStream = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** The REST fallback's interval, live only while no socket can carry frames. */
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private polling = false;
   private askSeq = 0;
   private redial: Redial | null = null;
   private controlTimer: ReturnType<typeof setTimeout> | null = null;
@@ -588,6 +599,7 @@ export class BrowserViewSession {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
     this.endSilence();
+    this.stopPolling();
     const socket = this.socket;
     this.socket = null;
     if (socket) {
@@ -595,6 +607,42 @@ export class BrowserViewSession {
       socket.onclose = null;
       socket.close();
     }
+  }
+
+  /** Stop the REST fallback (a socket is being tried, or nobody is watching). */
+  private stopPolling(): void {
+    if (this.pollTimer !== null) clearInterval(this.pollTimer);
+    this.pollTimer = null;
+    this.polling = false;
+  }
+
+  /** Fall back to polling frames when no socket will carry them. False when the
+   *  host gave us no poller, in which case the view fails as it always did. */
+  private startPolling(): boolean {
+    const poll = this.server?.poll;
+    if (!poll) return false;
+    this.stopPolling();
+    this.polling = true;
+    this.update({ phase: 'connecting' });
+    const tick = (): void => { void this.pollOnce(poll); };
+    this.pollTimer = setInterval(tick, POLL_INTERVAL_MS);
+    tick();
+    return true;
+  }
+
+  private async pollOnce(poll: () => Promise<FrameEvent | null>): Promise<void> {
+    if (!this.polling) return;
+    const frame = await poll().catch(() => null);
+    // A reply that lands after its polling stopped belongs to another attempt.
+    if (!this.polling) return;
+    if (frame === null) {
+      // The browser closed (or the answer was one we cannot paint): stop asking
+      // and show it as closed, which is what the view's own button acts on.
+      this.stopPolling();
+      this.update({ phase: 'idle', frame: null, pageUrl: null, control: 'none' });
+      return;
+    }
+    this.show(frame, null);
   }
 
   private land(answer: BrowserViewAnswer): void {
@@ -623,7 +671,7 @@ export class BrowserViewSession {
     // A reconnect keeps saying so, and behind a closed answer the phase stays
     // until the stream says otherwise.
     if (this.redial === null && this.state.phase !== 'reconnecting') this.update({ phase: 'connecting' });
-    const socket = new WebSocket(streamSocketUrl(url));
+    const socket = new WebSocket(streamSocketUrl(url, this.holder));
     this.socket = socket;
     this.endSilence();
     this.silence = setTimeout(() => {
@@ -657,10 +705,11 @@ export class BrowserViewSession {
   }
 
   /** A frame decodes after its socket may have closed, so it paints, and is
-   * acknowledged, only on the connection it came on. */
-  private show(frame: FrameEvent, socket: WebSocket): void {
+   * acknowledged, only on the connection it came on. `null` is the REST
+   * fallback's frame: there is no connection to acknowledge it on. */
+  private show(frame: FrameEvent, socket: WebSocket | null): void {
     const ack = () => {
-      if (frame.ack !== null && socket.readyState === WebSocket.OPEN) socket.send(frame.ack);
+      if (frame.ack !== null && socket !== null && socket.readyState === WebSocket.OPEN) socket.send(frame.ack);
     };
     const image = new Image();
     image.onload = () => {
@@ -730,6 +779,9 @@ export class BrowserViewSession {
 
   private askAgain(dropped: string): void {
     if (this.asksWithoutStream >= MAX_ASKS_WITHOUT_STREAM) {
+      // The stream cannot be had. If the host can poll frames, that still puts
+      // the page on screen; otherwise the view fails as before.
+      if (this.startPolling()) return;
       this.fail();
       return;
     }

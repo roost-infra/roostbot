@@ -117,6 +117,20 @@ async fn main() -> anyhow::Result<()> {
     if let Some(config) = browser_mcp {
         builder = builder.with_browser_mcp_config(config);
     }
+    // 浏览器出口代理：配了两个 `ROOSTBOT_BROWSER_EGRESS_PROXY_*` 才起；只配一个
+    // = 启动失败（不静默降级成"没有代理"）。起来之后沙箱 Chromium 的
+    // `--proxy-server` 指向它（见 `browser.rs` 的 `start_mcp`），拒绝进同一张
+    // 审计表。
+    if let Some(started) = roostbot_api::browser_egress::start_from_env()
+        .await
+        .context("启动浏览器出口代理失败")?
+    {
+        tracing::info!(
+            addr = %started.local_addr,
+            "浏览器出口代理已启动（沙箱 Chromium 的 --proxy-server 指向它）"
+        );
+        builder = builder.with_browser_egress(Arc::new(started.egress));
+    }
     let mut state = builder.build();
     // 行情实时推送（`ROOSTBOT_MARKET_WS=1`）：连 Redis 是异步的，所以在 `build()`
     // 之后注入。**连不上只降级**（`None` → `/ws/...` 回 503，HTTP 轮询照常），

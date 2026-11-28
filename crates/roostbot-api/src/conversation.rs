@@ -38,7 +38,7 @@ use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::Principal;
 use crate::bot_resolver;
 use crate::error::ApiError;
-use crate::routes::workspaces::workspace_composite_fs;
+use crate::routes::workspaces::workspace_composite_fs_with_default;
 use crate::runs::RunHub;
 use crate::state::AppState;
 use crate::stream_metrics::{MetricsRecorder, TimedModel, timed_tools};
@@ -137,19 +137,21 @@ pub(crate) async fn record_thread_event(
     }
 }
 
-/// 会话级 system / 技能清单的落库（T8b 头部不变量）。
+/// 会话级 system / 投资画像 / 技能清单的落库（T8b 头部不变量 + issue #26）。
 ///
 /// 写点固定在 `persist_turn_start` **之前**：item 的写入顺序就是历史顺序。
 /// - 会话级 system 必须排在第一条 user 之前；
-/// - 技能清单更新必须排在本轮 user 之前，否则下一轮投影会把更新挪到 user
-///   之后，"第二回合以上一回合为前缀"就断了。
+/// - 投资画像与技能清单更新必须排在本轮 user 之前，否则下一轮投影会把更新
+///   挪到 user 之后，"第二回合以上一回合为前缀"就断了。
 ///
 /// 行为：
 /// - 线程里还没有 `system_message` → 写第一条（会话级头部，之后**永不改写**）；
-/// - 已有，且本轮清单与 `ThreadSettings.skills_hash` 不同 → **追加**一条；
+/// - 已有，且本轮"基础提示 + 画像 + 清单"与 `ThreadSettings.skills_hash`
+///   不同 → **追加**一条；
 /// - 没变 → 不写（头部逐字节不变的核心）。
 ///
-/// 尽力而为：读线程 / 工作区、物化、写库任何一步失败都只记日志，不拦回合。
+/// 尽力而为：读线程 / 工作区 / 偏好、物化、写库任何一步失败都只记日志，不拦
+/// 回合；偏好读失败时**整轮跳过**，不能把"读不到"当成"用户没有设置"写进历史。
 pub(crate) async fn sync_session_system(
     state: &AppState,
     thread_id: ThreadId,
@@ -174,15 +176,27 @@ pub(crate) async fn sync_session_system(
     else {
         return;
     };
-    // 会话 system = **基础提示 + 技能清单**（一条）。在这之前只有技能清单，
-    // 模型看不到 `.agents/user` 记忆挂载点，被问"你有记忆吗"只能答没有。
+    // 用户投资画像：线程 owner 的偏好。没设置 → `None`，不注入空小节；
+    // 读失败 → 本轮不写 system（避免把存储抖动变成一条"没有画像"的头部）。
+    let profile = match session_profile(state, thread_id).await {
+        Ok(profile) => profile,
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读用户偏好失败，本回合跳过会话 system");
+            return;
+        }
+    };
+    // 会话 system = **基础提示 + 投资画像 + 技能清单**（一条）。在这之前只有
+    // 技能清单，模型看不到 `.agents/user` 记忆挂载点，也看不到用户设置。
     let skills = crate::skills_prompt::render_skills_prompt(&entries);
-    let rendered = std::sync::Arc::new(crate::system_prompt::render(skills.as_deref()));
-    // 单条查询，不读整条线程：这里只要"上一次注入的清单正文"。
+    let rendered = std::sync::Arc::new(crate::system_prompt::render_with_profile(
+        profile.as_deref(),
+        skills.as_deref(),
+    ));
+    // 单条查询，不读整条线程：这里只要"上一次注入的 system 正文"。
     let last_injected = match state.stores.thread.last_system_message(thread_id).await {
         Ok(text) => text,
         Err(err) => {
-            tracing::warn!(%thread_id, error = %err, "读上次技能清单失败，按 hash 判断");
+            tracing::warn!(%thread_id, error = %err, "读上次会话 system 失败，按 hash 判断");
             None
         }
     };
@@ -217,8 +231,23 @@ pub(crate) async fn sync_session_system(
         .await
     {
         // 失败不致命：下一回合靠"最后一条 system 文本"的兜底比较，不会重复追加。
-        tracing::warn!(%thread_id, error = %err, "技能清单 hash 写入失败（用文本兜底）");
+        tracing::warn!(%thread_id, error = %err, "会话 system hash 写入失败（用文本兜底）");
     }
+}
+
+/// 线程 owner 的投资画像小节；没设置 / 没有 owner 返回 `None`。
+///
+/// 读偏好失败向上抛：调用方要区分"用户没设置"（正常，`None`）与"存储读不到"
+/// （异常，整轮跳过），否则一次抖动会追加一条错误的"无画像"头部。
+async fn session_profile(
+    state: &AppState,
+    thread_id: ThreadId,
+) -> Result<Option<String>, roostbot_store::StoreError> {
+    let Some(user_id) = state.stores.thread.owner(thread_id).await? else {
+        return Ok(None);
+    };
+    let payload = state.stores.user.get_preferences(&user_id).await?;
+    Ok(crate::investing_profile::render(&payload))
 }
 
 /// 读历史：读 items → 投影成模型消息。
@@ -976,7 +1005,59 @@ async fn turn_workspace_fs(
     };
     let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
     let principal = Principal { user_id };
-    match workspace_composite_fs(state, &principal, &workspace, scopes, Some(skills)) {
+    // daytona 的容器里没有宿主工作区目录（issue #32）：文件工具的默认后端换成
+    // 沙箱执行器，`.agents/*` 仍挂宿主（记忆/技能是控制面的数据，不在沙箱里）。
+    // docker / local 保持 `LocalFs`（bind mount 与同路径语义不变）。
+    let sandbox_backend: Option<Arc<dyn FileSystem>> = match state.sandbox.as_ref() {
+        Some(provider)
+            if state.exec.is_none()
+                && provider.kind() == roostbot_exec::SandboxProviderKind::Daytona =>
+        {
+            let host_root = state.workspace_root(&workspace);
+            let sandbox_root = crate::sandbox::default_cwd(
+                roostbot_exec::SandboxProviderKind::Daytona,
+                &host_root,
+            );
+            let server = crate::sandbox::lazy_exec_server(
+                state,
+                workspace.id,
+                workspace.owner_id.clone(),
+                workspace.dir_name.clone(),
+            );
+            let policy = match workspace.access {
+                roostbot_protocol::workspace::WorkspaceAccess::ReadOnly => {
+                    roostbot_policy::SandboxPolicy::ReadOnly {
+                        network_access: false,
+                    }
+                }
+                roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite => {
+                    roostbot_policy::SandboxPolicy::WorkspaceWrite {
+                        writable_roots: vec![sandbox_root.clone()],
+                        network_access: false,
+                        excluded: Vec::new(),
+                    }
+                }
+                roostbot_protocol::workspace::WorkspaceAccess::Full => {
+                    roostbot_policy::SandboxPolicy::DangerFullAccess
+                }
+            };
+            Some(Arc::new(roostbot_tools::SandboxFs::new(
+                server,
+                host_root,
+                sandbox_root,
+                policy,
+            )) as Arc<dyn FileSystem>)
+        }
+        _ => None,
+    };
+    match workspace_composite_fs_with_default(
+        state,
+        &principal,
+        &workspace,
+        scopes,
+        Some(skills),
+        sandbox_backend,
+    ) {
         Ok(fs) => Some(fs),
         Err(err) => {
             tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");
@@ -1340,6 +1421,121 @@ mod tests {
         );
     }
 
+    /// issue #26 ①：投资画像进会话级 system，且只在内容变化时追加。
+    ///
+    /// 验收三点：
+    /// 1. 没设置 → 不注入空小节（会话头部与旧行为逐字节相同）；
+    /// 2. 设置后 → 画像进 system；同一份偏好再次同步**不追加**（两次请求前缀一致）；
+    /// 3. 改偏好 → 追加一条新 system，旧头部逐字节不动。
+    #[tokio::test]
+    async fn investing_profile_is_injected_and_only_appended_on_change() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        state
+            .stores
+            .user
+            .get_or_create("user-a")
+            .await
+            .expect("建用户");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        // 没设置：头部就是基础提示，没有空小节。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let first = system_items(&store, thread_id).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0], crate::system_prompt::render(None));
+        assert!(!first[0].contains("用户投资画像"));
+
+        // 设置画像：第二条 system 带上画像，第一条头部不改。
+        state
+            .stores
+            .user
+            .put_preferences(
+                "user-a",
+                &serde_json::json!({
+                    "risk_preference": { "risk_level": "moderate" },
+                    "investment_preference": {
+                        "markets": ["us", "hk"],
+                        "styles": ["value"],
+                        "sectors": ["semiconductors"]
+                    },
+                    "agent_preference": {
+                        "research_depth": "adaptive",
+                        "output_format": ["markdown", "text", "visual"]
+                    }
+                }),
+            )
+            .await
+            .expect("写偏好");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let injected = system_items(&store, thread_id).await;
+        assert_eq!(injected.len(), 2, "画像变化只追加一条");
+        assert_eq!(injected[0], first[0], "会话头部不能被改写");
+        assert!(injected[1].contains("- 风险偏好：稳健"), "{}", injected[1]);
+        assert!(injected[1].contains("- 关注市场：美股、港股"));
+        assert!(injected[1].contains("- 回答形式：Markdown 报告"));
+
+        // 同一份偏好：不追加——两次请求的 system 逐字节相同。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        assert_eq!(system_items(&store, thread_id).await, injected);
+
+        // 改风险偏好：追加第三条，旧的两条保持原样。
+        state
+            .stores
+            .user
+            .put_preferences(
+                "user-a",
+                &serde_json::json!({
+                    "risk_preference": { "risk_level": "aggressive" }
+                }),
+            )
+            .await
+            .expect("改偏好");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let changed = system_items(&store, thread_id).await;
+        assert_eq!(changed.len(), 3, "改偏好只追加一条");
+        assert_eq!(&changed[..2], &injected[..], "历史 system 不能被改写");
+        assert!(changed[2].contains("- 风险偏好：激进"), "{}", changed[2]);
+
+        // 投影顺序：第一条 system 仍然在最前，模型看到的是追加后的最新偏好。
+        let projected = HistoryProjection::project(
+            &store.load(thread_id).await.expect("读线程").items,
+            &ProjectionPolicy::default(),
+        );
+        assert_eq!(projected[0].role, roostbot_agent::Role::System);
+        assert_eq!(projected[0].content, changed[0]);
+        assert!(
+            projected
+                .iter()
+                .any(|message| message.content.contains("- 风险偏好：激进")),
+            "最新偏好必须在投影里"
+        );
+    }
+
     /// T8b：同一线程第 2..N 回合的请求前缀（system + tools + 历史）逐字节不变。
     ///
     /// 三条会话、每轮一次模型调用；断言：
@@ -1539,6 +1735,73 @@ mod tests {
                 "tool_call_id": null,
             })],
             "没有技能时消息形状必须与改动前完全一致"
+        );
+    }
+
+    /// 新迁进来的技能（dcf-model / sec-filing-review）走同一条注入路径：
+    /// 尾部那条临时消息里带着真实资产正文与它的 Availability 段。
+    #[tokio::test]
+    async fn newly_migrated_skills_inject_their_real_bodies() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let thread_id = ThreadId::now();
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("模型框架搭好了".to_owned()),
+            ..ModelResponse::default()
+        }]));
+        // 空工作区路径 = 直接命中编译期内置资产（与线上第一次发送同一状态）。
+        let skills = crate::message_skills::resolve(
+            std::path::Path::new("/nonexistent-skills-workspace"),
+            &["dcf-model".to_owned(), "sec-filing-review".to_owned()],
+        )
+        .expect("两个内置技能都可解析");
+        assert_eq!(skills.len(), 2);
+
+        start_with_skills(
+            &state,
+            thread_id,
+            "搭一个 DCF 框架",
+            1,
+            Vec::new(),
+            model.clone(),
+            skills,
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        let shape = wire_shape(&requests[0]);
+        assert_eq!(shape.len(), 2, "user 消息 + 技能临时消息: {shape:?}");
+        let injected = shape[1]["content"].as_str().expect("技能正文");
+        assert!(
+            injected.starts_with("<skill name=\"dcf-model\">"),
+            "{injected:.80}"
+        );
+        assert!(
+            injected.contains("# DCF Model Builder"),
+            "dcf-model 正文进来了"
+        );
+        assert!(injected.contains("<skill name=\"sec-filing-review\">"));
+        assert!(
+            injected.contains("# SEC Filing Review"),
+            "sec-filing-review 正文进来了"
+        );
+        assert!(
+            injected.contains("## Availability in this deployment"),
+            "迁移资产必须带着缺口说明进上下文"
+        );
+        assert!(injected.ends_with("</skill>"));
+
+        let stored = store.load(thread_id).await.expect("读线程");
+        assert!(
+            !stored.items.iter().any(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } => text.contains("<skill"),
+                ItemKind::SystemMessage { text } => text.contains("<skill"),
+                _ => false,
+            }),
+            "技能正文不进历史"
         );
     }
 

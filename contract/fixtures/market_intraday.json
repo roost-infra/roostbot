@@ -1,0 +1,35 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/lib/bars/legacyBars.ts::fetchStockData 与 barsClient.ts 的 rowsToChartBars / parseLoaderMeta，不是从后端生成）。`GET /market-data/intraday/{market}/{symbol}` 在对象上游上摊平并补信封；前端读 data.data（K 线数组）、data.currency / data.cache 元数据。",
+  "endpoint": "GET /api/v1/market-data/intraday/stocks/{symbol}",
+  "source": "apps/web/src/lib/bars/legacyBars.ts::fetchStockData；apps/web/src/lib/bars/barsClient.ts::rowsToChartBars, parseLoaderMeta；类型 apps/web/src/types/market.ts::ChartDataPoint",
+  "required": {
+    "symbol": "AAPL",
+    "name": "Apple Inc.",
+    "currency": "USD",
+    "timezone": "America/New_York",
+    "price_treatment": "raw",
+    "count": 1,
+    "data": [
+      {
+        "time": 1735689600000,
+        "open": 189.8,
+        "high": 191,
+        "low": 189,
+        "close": 190.5,
+        "volume": 12345678
+      }
+    ],
+    "cache": {
+      "watermark": 1735689600000,
+      "complete": true,
+      "market_phase": "regular"
+    },
+    "as_of": null,
+    "stale": false,
+    "source": "upstream"
+  },
+  "optional": {
+    "$comment": "rowsToChartBars 只读 time/open/high/low/close/volume；cache 里的 watermark / complete / market_phase / truncated / cached / revision 与 body 上的 currency / freshness / price_treatment 都是可选的展示元数据（parseLoaderMeta）。as_of 的类型同 market_snapshot（信封是 RFC 3339字符串），required 只锁键存在。",
+    "empty_data_path": "data: [] 是合法回答（不是错误），前端按空图处理。"
+  }
+}

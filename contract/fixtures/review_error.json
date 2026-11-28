@@ -1,0 +1,13 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/reviews.ts::getReview 与 apps/web/src/api/client.ts 的 ApiError，不是从后端生成）。review 不存在 / 不是自己的：404，detail 只有 message（这个模块没有机器可读码）。",
+  "endpoint": "GET /api/v1/workspaces/{workspace_id}/code-reviews/{review_id}",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/reviews.ts::getReview；apps/web/src/api/client.ts::ApiError 读 detail.message",
+  "required": {
+    "detail": {
+      "message": "review 不存在"
+    }
+  },
+  "optional": {
+    "$comment": "不存在与不是本人同形（不泄露存在性）。workspace 不存在 / 不是本人的 workspace 也是同一个 404 形状。"
+  }
+}

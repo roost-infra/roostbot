@@ -121,7 +121,11 @@ pub fn require(state: &AppState) -> Result<&Arc<dyn SandboxProvider>, ApiError> 
 /// 工作区 → 建机器用的 spec。
 ///
 /// 工作区根目录挂到容器里的 [`WORKSPACE_MOUNT`]：命令默认在那里跑，
-/// `cd x && npm test` 才有意义。远端 provider 忽略 mounts（文件在远端机器上）。
+/// `cd x && npm test` 才有意义。
+///
+/// 远端 provider（daytona）不用这个挂载点做执行，而是把 `mounts[0].0`
+/// （宿主工作区根）当作**路径映射与上传的来源**，映射到
+/// `<ROOSTBOT_DAYTONA_ROOT>/<dir>`，见 `docs/design/sandbox-providers.md` §9。
 pub fn spec_for(
     state: &AppState,
     workspace_id: WorkspaceId,
@@ -165,17 +169,22 @@ pub fn handle_for(state: &AppState, workspace_id: WorkspaceId) -> Result<Sandbox
 
 /// 命令的默认工作目录。
 ///
-/// local provider 直接在宿主上跑：宿主看到的是真实路径；容器/远端看到的是挂载点。
+/// local provider 直接在宿主上跑：宿主看到的是真实路径；docker 看到的是 bind mount
+/// 的挂载点；daytona 容器里**没有**宿主路径，工作区被同步到
+/// `<ROOSTBOT_DAYTONA_ROOT>/<工作区目录名>`（issue #32）。
 #[must_use]
 pub fn default_cwd(provider: SandboxProviderKind, host_root: &Path) -> String {
     match provider {
         // 宿主路径：local 直接在宿主上跑。
         SandboxProviderKind::Local => host_root.to_string_lossy().into_owned(),
-        // 容器与远端机器（含未实现的 e2b/ssh —— 真要起来也是远端语义）看到的是挂载点。
-        SandboxProviderKind::Docker
-        | SandboxProviderKind::Daytona
-        | SandboxProviderKind::E2b
-        | SandboxProviderKind::Ssh => WORKSPACE_MOUNT.to_owned(),
+        SandboxProviderKind::Daytona => roostbot_sandbox::sandbox_workspace_path(
+            &roostbot_sandbox::daytona_root_from_env(),
+            host_root,
+        ),
+        // docker 的 bind mount 与（未实现的）e2b/ssh 都按远端语义用挂载点。
+        SandboxProviderKind::Docker | SandboxProviderKind::E2b | SandboxProviderKind::Ssh => {
+            WORKSPACE_MOUNT.to_owned()
+        }
     }
 }
 
@@ -271,14 +280,28 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
     let cwd = default_cwd(provider.kind(), &host_root);
     crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
     Some(TurnExec {
-        server: Arc::new(LazySandboxExec {
-            state: state.clone(),
-            workspace_id,
-            owner_id,
-            dir_name,
-        }),
+        server: lazy_exec_server(state, workspace_id, owner_id, dir_name),
         cwd,
         workspace_root: host_root,
+    })
+}
+
+/// 惰性执行器：机器在**第一次真正执行**时才起（注册期只绑定工作区）。
+///
+/// 回合内的 `run_command` / 文件工具共用它：文件工具需要把相对路径映射到沙箱，
+/// 但不能在装配工具表时就把机器拉起来。
+#[must_use]
+pub fn lazy_exec_server(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+    owner_id: String,
+    dir_name: String,
+) -> Arc<dyn ExecServer> {
+    Arc::new(LazySandboxExec {
+        state: state.clone(),
+        workspace_id,
+        owner_id,
+        dir_name,
     })
 }
 
@@ -740,6 +763,28 @@ mod tests {
         assert!(
             err.to_string().contains("sandbox_not_ready"),
             "错误里要有稳定 code，实际: {err}"
+        );
+    }
+
+    /// issue #32：daytona 的默认 cwd 必须是沙箱内路径，不能是宿主路径。
+    #[test]
+    fn daytona_default_cwd_is_a_sandbox_path() {
+        let host = Path::new("/tmp/roostbot-daytona-data/workspaces/user-dev-x/test");
+        let cwd = super::default_cwd(SandboxProviderKind::Daytona, host);
+        assert_eq!(cwd, "/home/workspace/test");
+        assert!(
+            !cwd.contains("roostbot-daytona-data"),
+            "不能回宿主路径: {cwd}"
+        );
+
+        // docker 仍然用 bind mount 的挂载点；local 仍然用宿主路径。
+        assert_eq!(
+            super::default_cwd(SandboxProviderKind::Docker, host),
+            WORKSPACE_MOUNT
+        );
+        assert_eq!(
+            super::default_cwd(SandboxProviderKind::Local, host),
+            host.to_string_lossy()
         );
     }
 

@@ -145,6 +145,18 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/backup"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/backup-status"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/restore-choice"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/users"
   },
   {
@@ -586,6 +598,10 @@
   {
     "method": "GET",
     "path": "/api/v1/mcp/builtin-servers/{name}/tools"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/presets"
   },
   {
     "method": "POST",
@@ -1126,6 +1142,14 @@
   {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-navigate"
+  },
+  {
+    "method": "GET",
+    "path": "/ws/v1/sandbox/{workspace_id}/browser"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-screenshot"
   },
   {
     "method": "GET",

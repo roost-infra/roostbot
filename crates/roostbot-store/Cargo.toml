@@ -24,8 +24,11 @@ serde_json = { workspace = true }
 # 技能整棵树的内容地址（`tree_hash`），同步与测试共用一个实现。
 sha2 = { workspace = true }
 sqlx = { workspace = true }
+# 本地 blob 的原子写走 tokio::fs（与 sqlx 的 runtime-tokio 同一个运行时）。
+tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+tempfile = { workspace = true }

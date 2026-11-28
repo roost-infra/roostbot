@@ -1122,6 +1122,26 @@ mod message_skill_tests {
         assert_eq!(err.detail_json()["limit"], 3);
     }
 
+    /// 新迁进来的两个技能名（`dcf-model` / `sec-filing-review`）在 `SendBody.skills`
+    /// 里被接受：路由层只校验可解析，正文注入由 `conversation` 的尾部消息负责。
+    #[tokio::test]
+    async fn newly_migrated_skills_are_accepted_by_send() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let response = post(
+            &state,
+            thread_id,
+            body(Some(vec!["dcf-model", "sec-filing-review"])),
+        )
+        .await
+        .expect("新技能应被接受");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(
+            state.stores.thread.load(thread_id).await.is_ok(),
+            "合法发送要建线程"
+        );
+    }
+
     /// 合法技能：202、线程建起来，item 里只有用户这句话（技能正文不落 items）。
     #[tokio::test]
     async fn known_skill_is_accepted_and_not_persisted() {

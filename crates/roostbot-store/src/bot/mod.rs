@@ -74,12 +74,16 @@ pub struct Bot {
 
 /// 审批档位（`bots.approval`，数据库 check 保证取值）。
 ///
-/// 语义见 `roostbot-api/src/bot_resolver.rs::guarded_tools`：
-/// - `ask`：guarded 面（`ROOSTBOT_GUARDED_TOOLS` ∪ 默认集合）都要批；
+/// 语义见 `roostbot-api/src/bot_resolver.rs` 的 `guarded_tools` 与
+/// `guarded_actions`（两者都按这一档覆盖部署默认）：
+/// - `ask`：部署 guarded 面（`ROOSTBOT_GUARDED_TOOLS` ∪ 默认集合）都要批；
 /// - `edits`：默认集合（P1 收敛为 `publish_artifact`；本地执行面再加
 ///   `run_command` / `execute_code`）；
-/// - `auto` / `full`：不批（v1 两者等价；审批关掉**不等于**策略关掉，
-///   `ExecPolicy` / `SandboxPolicy` 仍在工具内部生效）。
+/// - `auto`：工具级不再批；结构性动作（建/删工作区、删会话、交棒）仍要批；
+/// - `full`：工具与动作都不批。
+///
+/// 审批关掉**不等于**策略关掉：`ExecPolicy` / `SandboxPolicy` 仍在工具内部
+/// 生效，`full` 只表示"不再问人"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApprovalMode {
     Ask,

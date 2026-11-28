@@ -114,11 +114,17 @@ async fn execute_code_bootstrap_can_import_the_overlay_tools_package() {
         // 再跑一次解释器，问它自己看到了什么：站点钩子有没有把 .agents 加进
         // sys.path、环境变量到没到。Linux 上只在 CI 失败，靠这段区分。
         let probe_code = format!(
-            "import os,sys;sys.path.insert(0,{});import sitecustomize;\
+            "import os,sys,runpy;sys.path.insert(0,{});\
+             runpy.run_path({},run_name='__roostbot_sitecustomize__');\
              print('AGENTS=',os.environ.get('ROOSTBOT_AGENTS_PATH'));\
              print('ISDIR=',os.path.isdir(os.environ.get('ROOSTBOT_AGENTS_PATH') or ''));\
              print('PATH=',sys.path);",
-            serde_json::to_string(&sdk_path).expect("sdk path")
+            serde_json::to_string(&sdk_path).expect("sdk path"),
+            serde_json::to_string(&format!(
+                "{}/sitecustomize.py",
+                sdk_path.trim_end_matches('/')
+            ))
+            .expect("sitecustomize path")
         );
         let mut probe = std::process::Command::new(&argv[0]);
         probe
@@ -128,16 +134,16 @@ async fn execute_code_bootstrap_can_import_the_overlay_tools_package() {
         for (key, value) in &env {
             probe.env(key, value);
         }
-        let probe_out = probe
-            .output()
-            .map(|out| {
+        let probe_out = probe.output().map_or_else(
+            |err| format!("probe 启动失败: {err}"),
+            |out| {
                 format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 )
-            })
-            .unwrap_or_else(|err| format!("probe 启动失败: {err}"));
+            },
+        );
         panic!(
             "execute_code 形态下 import tools 失败: {}\nagents tree:\n{}\nprobe:\n{}",
             String::from_utf8_lossy(&output.stderr),

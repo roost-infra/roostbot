@@ -330,6 +330,9 @@ pub fn is_tool_allowed(bot: Option<&Bot>, name: &str) -> bool {
 /// | `edits` | 只写类：默认集合 + 本地执行面附加 |
 /// | `auto` / `full` | 空集合：不产生审批 item |
 ///
+/// 动作级（建/删工作区、删会话、交棒）另见 [`guarded_actions`]：`auto` 仍问，
+/// `full` 不问。
+///
 /// **P1 收敛**：默认集合只剩 `publish_artifact`；`run_command` / `execute_code`
 /// 只在 `local_exec = true`（执行面直接落在宿主上，`ROOSTBOT_ALLOW_LOCAL_EXEC=1`
 /// 生效）时加回。沙箱里命令的边界由 sandbox policy 兜底，不是审批。
@@ -377,13 +380,24 @@ fn default_guarded_tools(local_exec: bool) -> Vec<String> {
     tools
 }
 
-/// 本回合**哪些动作分类需要人工批准**（`ROOSTBOT_GUARDED_ACTIONS`）。
+/// 本回合**哪些动作分类需要人工批准**。
+///
+/// 与工具级名单（[`guarded_tools`]）同一条原则：**bot 的审批档覆盖部署默认**。
+/// - `ask` / `edits` / `auto`：沿用 `ROOSTBOT_GUARDED_ACTIONS`（缺省 = 五类全问）；
+/// - `full`：空集合——"完全自主"意味着连删工作区 / 删会话 / 交棒也不再问。
+///
+/// 为什么 `auto` 不一起清空：`auto` 的语义是"自动批准更多**工具**"，结构性、
+/// 不可逆的动作仍留给用户点头；要全部不问请选 `full`。没有 bot（legacy 回合）
+/// 时按部署默认，不因缺少身份而放宽。
 ///
 /// 解析失败在启动路径（`apps/server`）已经快速失败；这里回退默认并记 error，
 /// 只是防御性兜底（库里直接装配的入口不会带着坏配置静默放行）。
 #[must_use]
-pub fn guarded_actions() -> Vec<ActionKind> {
-    approval_broker::guarded_actions()
+pub fn guarded_actions(bot: Option<&Bot>) -> Vec<ActionKind> {
+    match bot.map(|bot| bot.approval) {
+        Some(ApprovalMode::Full) => Vec::new(),
+        _ => approval_broker::guarded_actions(),
+    }
 }
 
 /// 配置解析的启动校验入口（`apps/server` 用；非法值 = 启动失败）。
@@ -412,7 +426,7 @@ pub fn approval_gate(
 ) -> ApprovalGate {
     let mut gate = ApprovalGate::new(broker, guarded_tools(context.bot, context.local_exec))
         .with_timeout_secs(timeout.as_secs())
-        .with_guarded_actions(guarded_actions());
+        .with_guarded_actions(guarded_actions(context.bot));
     if let Some(root) = context.workspace_root {
         gate = gate.with_exemption(Arc::new(approval_broker::PublishArtifactBoundary::new(
             root,
@@ -1106,6 +1120,32 @@ mod tests {
             guarded_tools(None, false),
             approval_broker::guarded_tools_from_env(false)
         );
+    }
+
+    /// 审批档也决定**动作级**守卫（issue #26 ②）：`full` 全部放行，其余沿用
+    /// 部署配置；没有 bot 时不放宽。
+    #[test]
+    fn approval_mode_decides_the_guarded_actions() {
+        let mut bot = new_bot(USER, "审批", ROLE_ANALYST, None)
+            .into_bot("2026-11-27T00:00:00.000Z".to_owned());
+        let deployment = approval_broker::guarded_actions();
+        assert!(!deployment.is_empty(), "默认至少要问不可逆动作");
+
+        for mode in [ApprovalMode::Ask, ApprovalMode::Edits, ApprovalMode::Auto] {
+            bot.approval = mode;
+            assert_eq!(
+                guarded_actions(Some(&bot)),
+                deployment,
+                "{mode} 沿用部署的动作级守卫"
+            );
+        }
+        bot.approval = ApprovalMode::Full;
+        assert!(
+            guarded_actions(Some(&bot)).is_empty(),
+            "full 不再问任何动作"
+        );
+        // legacy（没有 bot）按部署默认，不因缺少身份而放宽。
+        assert_eq!(guarded_actions(None), deployment);
     }
 
     /// 记录"问过几次审批"的 broker（一律放行）。

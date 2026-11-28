@@ -55,3 +55,6 @@ hmac = { workspace = true }
 # 工作区文件测试要用真实目录；TempDir 负责清理。
 tempfile = { workspace = true }
 uuid = { workspace = true }
+# WS 帧流的契约测试：真的做一次升级握手并按帧收发（回环，不碰外网 / 沙箱）。
+tokio-tungstenite = "0.29"
+futures-util = { workspace = true }

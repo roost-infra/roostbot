@@ -14,6 +14,7 @@ pub mod automations;
 pub mod billing;
 pub mod bots;
 pub mod browser;
+pub mod browser_stream;
 pub mod calendar;
 pub mod chart_annotations;
 pub mod computers;
@@ -160,6 +161,8 @@ pub fn modules() -> Vec<Module> {
         sandbox::module(),
         // 浏览器批次 2：3 条 sandbox/browser-*（观看 / 接管 / 导航）。
         browser::module(),
+        // 浏览器批次 3：WS 帧流 + 截图兜底（共享帧缓存、输入回传、出口审计）。
+        browser_stream::module(),
         // 批次 12a：外部账号集成。
         wechat::module(),
         oauth::module(),

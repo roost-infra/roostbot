@@ -35,12 +35,23 @@ pub mod bot_tools;
 mod bots_service;
 // 浏览器运行时：trait + 沙箱真实现 + 测试假实现（见 docs/design/browser.md）。
 pub mod browser;
+// 浏览器出口代理：把 `browser_policy` 的判定装进一条**真实网络路径**
+// （沙箱 Chromium 的 `--proxy-server`），拒绝进审计（见文档 §4.3/§6）。
+pub mod browser_egress;
+// 浏览器帧的抓取 / 缓存 / latest-wins 合流：WS 帧流与 REST 截图共用一份缓存。
+pub mod browser_frames;
+// 浏览器帧流的上行输入：线上形状 → 校验 → MCP 工具调用（限流在这里）。
+pub mod browser_input;
 // 浏览器接管仲裁：ControlLease（人 / agent 谁在动页面）。
 pub mod browser_lease;
-// 浏览器出口判定：地址 → 允许/拒绝（判定表，不安装拦截；见 docs/design/browser.md）。
+// 浏览器出口判定：地址 → 允许/拒绝（判定表；强制走 `browser_egress`）。
 pub mod browser_policy;
-// 浏览器 MCP 端点配置：只解析与校验，本批不注册（见 docs/design/browser.md §5/§7）。
+// 浏览器 MCP 端点配置：解析与校验（见 docs/design/browser.md §5）。
 pub mod browser_mcp;
+// 浏览器帧流的短期签名票据与线上消息（WS 路由用）。
+pub mod browser_stream;
+// 浏览器 MCP 的 `tools/list` 快照同步（注册后工具才会出现在 direct 面）。
+pub mod browser_snapshot;
 pub mod cancels;
 pub mod catalog;
 pub mod chart_tools;
@@ -55,6 +66,7 @@ pub mod frame_bus;
 mod images;
 pub mod inbox;
 pub mod integrations;
+pub mod investing_profile;
 pub mod market;
 pub mod market_tools;
 pub mod mcp_direct;
@@ -64,6 +76,7 @@ pub mod mcp_presets;
 pub mod mcp_surface;
 pub mod message_skills;
 pub mod platform_skills;
+pub mod plugin_catalog;
 pub mod plugin_fanout;
 pub mod plugins_package;
 pub mod price_monitor;
@@ -86,6 +99,7 @@ pub mod telemetry_sampler;
 pub mod thread_lifecycle;
 pub mod turn;
 pub mod vault;
+pub mod workspace_backup;
 pub mod workspace_copy;
 pub mod workspace_move;
 pub mod workspace_names;
