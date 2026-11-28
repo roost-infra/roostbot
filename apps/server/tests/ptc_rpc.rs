@@ -13,9 +13,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
-use roostbot_agent::tool::{
-    Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface,
-};
+use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 use roostbot_api::AppState;
 use roostbot_core::{Env, RunId, Settings, ThreadId, TurnId};
 use roostbot_tools::{MAX_RPC_CALLS, RpcRequest, register_rpc_session, unregister_rpc_session};
