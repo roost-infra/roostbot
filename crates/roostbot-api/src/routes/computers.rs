@@ -1,4 +1,4 @@
-//! 电脑（Computer）：契约路由 + 桌面 5 条真实现（第一批：会话 / 截图）。
+//! 电脑（Computer）：契约路由 + 桌面 6 条真实现（5 条 REST + 1 条 WS）。
 //!
 //! 契约 `docs/contracts/computers.md` §3。这里只做 HTTP 形状：
 //! - 取 `Principal` → 调 [`ComputerService`] / [`DesktopService`]；
@@ -12,8 +12,9 @@
 use std::time::Duration;
 
 use axum::Json;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, State};
-use axum::http::{Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -25,7 +26,8 @@ use crate::computers::{
     ProbeHost, SpecBody, event_stream, subscribe_events,
 };
 use crate::desktop::{
-    CreateSessionBody, DesktopService, DesktopSessionSummary, DesktopSessionView,
+    CreateSessionBody, DESKTOP_PROTOCOL, DESKTOP_WS_PATH, DesktopService, DesktopSessionSummary,
+    DesktopSessionView, ticket_from_protocol_header,
 };
 use crate::error::ComputerError;
 use crate::routes::{Module, Route, route};
@@ -113,7 +115,8 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/computers/{computer_id}/ssh", || {
         get(computer_ssh)
     }),
-    // ---------------------------------------------------------- 桌面（第一批：会话 / 截图）
+    // ---------------------------------------------------------- 桌面（会话 / 截图 / WS 帧流）
+    route(Method::GET, DESKTOP_WS_PATH, || get(desktop_socket)),
     route(
         Method::GET,
         "/api/v1/computers/{computer_id}/desktop/sessions",
@@ -425,6 +428,36 @@ pub async fn computer_ssh(
     Ok(Json(result))
 }
 
+/// `GET /ws/v1/computers/{computer_id}/desktop`：桌面帧流 + 键鼠回传。
+///
+/// 握手凭据是 REST `POST .../desktop/session` 发的 ticket，放在
+/// `Sec-WebSocket-Protocol` 的第二个值（浏览器 WebSocket 不能设置
+/// `Authorization`；query token 会进代理日志，所以不支持）。升级成功后服务端
+/// 回选 `dsalpha.desktop`，下行 `ready` / `frame` / `ping`，上行
+/// `mouse` / `keyboard` / `pong`。
+pub async fn desktop_socket(
+    State(state): State<AppState>,
+    Path(computer_id): Path<String>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ComputerError> {
+    let header = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok());
+    let ticket = ticket_from_protocol_header(header).ok_or(ComputerError::DesktopTicketInvalid)?;
+    let session = DesktopService::new(&state)
+        .authorize_socket(&computer_id, &ticket)
+        .await?;
+    let upgrade = ws
+        .protocols([DESKTOP_PROTOCOL])
+        .on_upgrade(move |socket| async move {
+            DesktopService::new(&state)
+                .serve_socket(session, socket)
+                .await;
+        });
+    Ok(upgrade.into_response())
+}
+
 /// `GET .../desktop/sessions`：最近 50 条会话（含已结束），对齐前端
 /// `DesktopSessionSummary[]`。
 pub async fn list_desktop_sessions(
@@ -528,6 +561,8 @@ fn created(computer: &ComputerView) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use axum::body::Body;
     use axum::http::{HeaderMap, Method, Request, StatusCode, header};
     use base64::Engine as _;
@@ -643,7 +678,11 @@ mod tests {
         );
         assert_eq!(body["role"], json!("view"));
         assert_eq!(body["transport"], json!("screenshot"), "本批只有截图");
-        assert_eq!(body["ws_url"], json!(""), "WS 未做，不编地址");
+        assert_eq!(
+            body["ws_url"],
+            json!(format!("/ws/v1/computers/{computer_id}/desktop")),
+            "WS 地址是相对路径"
+        );
         assert!(
             body["session_id"]
                 .as_str()
@@ -924,5 +963,291 @@ mod tests {
         .await;
         assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(reply.json()["detail"]["code"], json!("desktop_unsupported"));
+    }
+
+    // ---------------------------------------------------------- WS 集成
+
+    type ClientSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn ws_server(state: crate::state::AppState) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定随机端口");
+        let addr = listener.local_addr().expect("取端口");
+        let app = crate::router::router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("ws://{addr}"), server)
+    }
+
+    async fn ws_connect(
+        base: &str,
+        computer_id: &str,
+        ticket: &str,
+    ) -> Result<ClientSocket, tokio_tungstenite::tungstenite::Error> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let url = format!("{base}/ws/v1/computers/{computer_id}/desktop");
+        let mut request = url.into_client_request().expect("WS URL");
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("dsalpha.desktop, {ticket}")
+                .parse()
+                .expect("协议头"),
+        );
+        let (socket, response) = tokio_tungstenite::connect_async(request).await?;
+        assert_eq!(
+            response
+                .headers()
+                .get("sec-websocket-protocol")
+                .and_then(|value| value.to_str().ok()),
+            Some("dsalpha.desktop"),
+            "服务端必须回选协议名，而不是回显 ticket"
+        );
+        Ok(socket)
+    }
+
+    async fn next_json(socket: &mut ClientSocket) -> Option<Value> {
+        use futures_util::StreamExt;
+        let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .ok()??
+            .ok()?;
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+            serde_json::from_str(text.as_str()).ok()
+        } else {
+            None
+        }
+    }
+
+    async fn next_type(socket: &mut ClientSocket, expected: &str) -> Value {
+        for _ in 0..20 {
+            let value = next_json(socket).await.expect("WS 消息");
+            if value["type"] == json!(expected) {
+                return value;
+            }
+        }
+        panic!("没有等到 {expected} 帧");
+    }
+
+    async fn send_json(socket: &mut ClientSocket, value: Value) {
+        use futures_util::SinkExt;
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await
+            .expect("发送 WS 帧");
+    }
+
+    /// WS 集成 1：握手 → ready → 首帧 PNG；与 REST 截图共享 2fps 缓存。
+    #[tokio::test]
+    async fn ws_streams_png_frames_from_the_shared_screenshot_cache() {
+        let runtime = FakeDesktopRuntime::new();
+        let (state, computer_id) = fixture(Some(runtime.clone())).await;
+        let session = crate::desktop::DesktopService::new(&state)
+            .request_session(
+                "user-alice",
+                &computer_id.to_string(),
+                roostbot_store::DesktopRole::View,
+            )
+            .await
+            .unwrap();
+        let (base, server) = ws_server(state.clone()).await;
+        let mut socket = ws_connect(&base, &computer_id.to_string(), &session.ticket)
+            .await
+            .expect("握手");
+
+        let ready = next_type(&mut socket, "ready").await;
+        assert_eq!(ready["role"], json!("view"));
+        assert_eq!(ready["fps"], json!(2));
+
+        let frame = next_type(&mut socket, "frame").await;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(frame["png_b64"].as_str().expect("png_b64"))
+            .expect("base64");
+        assert_eq!(png, crate::desktop::test_support::TINY_PNG);
+        assert_eq!(frame["width"], json!(1));
+        assert_eq!(frame["height"], json!(1));
+        assert_eq!(runtime.screenshot_calls(), 1, "首帧只打一次 provider");
+
+        // REST 截图立刻命中同一份进程内缓存。
+        let rest = crate::desktop::DesktopService::new(&state)
+            .screenshot("user-alice", &computer_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(rest, crate::desktop::test_support::TINY_PNG);
+        assert_eq!(
+            runtime.screenshot_calls(),
+            1,
+            "WS 与 REST 必须共享截图缓存（500ms 内）"
+        );
+
+        drop(socket);
+        server.abort();
+    }
+
+    /// WS 集成 2：view 的 ticket 只能看；输入回 `desktop_read_only`，provider 不被调用。
+    #[tokio::test]
+    async fn a_view_ticket_cannot_inject_input() {
+        let runtime = FakeDesktopRuntime::new();
+        let (state, computer_id) = fixture(Some(runtime.clone())).await;
+        let view = crate::desktop::DesktopService::new(&state)
+            .request_session(
+                "user-alice",
+                &computer_id.to_string(),
+                roostbot_store::DesktopRole::View,
+            )
+            .await
+            .unwrap();
+        let (base, server) = ws_server(state).await;
+        let mut socket = ws_connect(&base, &computer_id.to_string(), &view.ticket)
+            .await
+            .expect("握手");
+        let _ = next_type(&mut socket, "ready").await;
+        let _ = next_type(&mut socket, "frame").await;
+
+        send_json(
+            &mut socket,
+            json!({ "type": "mouse", "action": "move", "x": 12, "y": 34 }),
+        )
+        .await;
+        let error = next_type(&mut socket, "error").await;
+        assert_eq!(error["code"], json!("desktop_read_only"));
+        assert_eq!(runtime.input_calls(), 0, "view 不能碰 provider");
+
+        drop(socket);
+        server.abort();
+    }
+
+    /// WS 集成 3：control ticket 能注入键鼠；断开后会话结束、控制权恢复。
+    #[tokio::test]
+    async fn a_control_ticket_injects_input_and_releases_on_disconnect() {
+        let runtime = FakeDesktopRuntime::new();
+        let (state, computer_id) = fixture(Some(runtime.clone())).await;
+        let control = crate::desktop::DesktopService::new(&state)
+            .request_session(
+                "user-alice",
+                &computer_id.to_string(),
+                roostbot_store::DesktopRole::Control,
+            )
+            .await
+            .unwrap();
+        let (base, server) = ws_server(state.clone()).await;
+        let mut socket = ws_connect(&base, &computer_id.to_string(), &control.ticket)
+            .await
+            .expect("握手");
+        let _ = next_type(&mut socket, "ready").await;
+        let _ = next_type(&mut socket, "frame").await;
+
+        send_json(
+            &mut socket,
+            json!({ "type": "mouse", "action": "click", "x": 5, "y": 6, "button": "right", "double": true }),
+        )
+        .await;
+        send_json(&mut socket, json!({ "type": "ping" })).await;
+        let _ = next_type(&mut socket, "pong").await;
+        assert_eq!(runtime.input_calls(), 1);
+        assert_eq!(
+            runtime.inputs(),
+            vec![roostbot_sandbox::DesktopInput::MouseClick {
+                x: 5,
+                y: 6,
+                button: roostbot_sandbox::MouseButton::Right,
+                double: true,
+            }]
+        );
+
+        drop(socket);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let active = state.stores.desktop.active(computer_id).await.unwrap();
+            if active.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "断开后 WS 必须结束会话: {active:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server.abort();
+    }
+
+    /// WS 集成 5：每条连接每秒最多 [`crate::desktop::DESKTOP_INPUT_PER_SECOND`]
+    /// 条输入；超出的被**丢弃**并回错误码，不会打到 provider。
+    ///
+    /// 这一条锁住门禁方向：曾经把 `if !rate_limited() { return }` 写反，
+    /// 结果放行的输入全被丢掉、被限流的输入反而注入了。
+    #[tokio::test]
+    async fn inputs_are_rate_limited_per_connection() {
+        let runtime = FakeDesktopRuntime::new();
+        let (state, computer_id) = fixture(Some(runtime.clone())).await;
+        let control = crate::desktop::DesktopService::new(&state)
+            .request_session(
+                "user-alice",
+                &computer_id.to_string(),
+                roostbot_store::DesktopRole::Control,
+            )
+            .await
+            .unwrap();
+        let (base, server) = ws_server(state).await;
+        let mut socket = ws_connect(&base, &computer_id.to_string(), &control.ticket)
+            .await
+            .expect("握手");
+        let _ = next_type(&mut socket, "ready").await;
+        let _ = next_type(&mut socket, "frame").await;
+
+        let limit = crate::desktop::DESKTOP_INPUT_PER_SECOND;
+        for index in 0..limit + 3 {
+            send_json(
+                &mut socket,
+                json!({ "type": "mouse", "action": "move", "x": index, "y": index }),
+            )
+            .await;
+        }
+        send_json(&mut socket, json!({ "type": "ping" })).await;
+
+        // 读消息直到 pong；把中间的限流错误收集起来（顺序与 frame 交错）。
+        let mut rate_limited = 0;
+        loop {
+            let value = next_json(&mut socket).await.expect("WS 消息");
+            match value["type"].as_str() {
+                Some("pong") => break,
+                Some("error") if value["code"] == json!("desktop_input_rate_limited") => {
+                    rate_limited += 1;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            runtime.input_calls(),
+            limit as usize,
+            "窗口内只放行 {limit} 条"
+        );
+        assert_eq!(rate_limited, 3, "超出的 3 条各回一次错误帧");
+
+        drop(socket);
+        server.abort();
+    }
+
+    /// WS 集成 4：没有 / 错误 ticket 的握手在升级前就 401，不建连接。
+    #[tokio::test]
+    async fn a_bad_ticket_is_rejected_before_upgrade() {
+        let (state, computer_id) = fixture(Some(FakeDesktopRuntime::new())).await;
+        let (base, server) = ws_server(state).await;
+        let error = ws_connect(&base, &computer_id.to_string(), &"A".repeat(43))
+            .await
+            .unwrap_err();
+        match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            }
+            other => panic!("必须是 401，实际 {other:?}"),
+        }
+        server.abort();
     }
 }

@@ -30,7 +30,8 @@ use thiserror::Error;
 
 pub use daytona::{DEFAULT_SANDBOX_ROOT, ROOT_ENV, sandbox_workspace_path};
 pub use desktop::{
-    DesktopError, DesktopRegistry, DesktopRuntime, DesktopStatus, desktop_runtime_from_env,
+    DesktopError, DesktopInput, DesktopRegistry, DesktopRuntime, DesktopStatus, MouseButton,
+    desktop_runtime_from_env,
 };
 pub use local::allow_local_exec_from_env;
 pub use roostbot_exec::{
