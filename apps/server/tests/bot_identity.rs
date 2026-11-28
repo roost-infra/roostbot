@@ -718,7 +718,7 @@ async fn thread_system_message_exposes_the_bot_identity() {
     assert!(!changed[1].contains("先问清仓位"));
 }
 
-/// 无 bot 的 legacy 线程：不注入身份段，system 字节与旧行为完全一致。
+/// 无 bot 的 legacy 线程：不注入身份段（issue #68 起技能清单照常出现）。
 #[tokio::test]
 async fn legacy_thread_system_has_no_identity_section() {
     let harness = Harness::new();
@@ -734,10 +734,9 @@ async fn legacy_thread_system_has_no_identity_section() {
     assert_eq!(status, StatusCode::OK);
     let system = system_messages(&view);
     assert_eq!(system.len(), 1);
-    assert_eq!(
-        system[0],
-        roostbot_api::system_prompt::render(None),
-        "legacy 线程的 system 与引入身份之前的字节一致"
+    assert!(
+        system[0].starts_with(&roostbot_api::system_prompt::base()),
+        "基础提示必须在头部"
     );
     assert!(!system[0].contains("你的身份"));
 }

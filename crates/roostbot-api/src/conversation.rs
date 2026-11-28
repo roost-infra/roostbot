@@ -1818,11 +1818,15 @@ mod tests {
             .await
             .expect("建线程");
 
-        // 1) legacy（无 bot）：字节与旧行为完全一致，不含空的身份段。
+        // 1) legacy（无 bot）：不注入身份段（issue #68 起技能清单仍会出现在
+        //    基础提示之后，所以这里只比头部 / 身份段，不比整段字节）。
         sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let legacy = system_items(&store, thread_id).await;
         assert_eq!(legacy.len(), 1);
-        assert_eq!(legacy[0], crate::system_prompt::render(None));
+        assert!(
+            legacy[0].starts_with(&crate::system_prompt::base()),
+            "基础提示必须在头部"
+        );
         assert!(!legacy[0].contains("你的身份"), "无 bot 不注入身份段");
 
         // 2) 同一线程第一次以 bot 身份跑：追加一条带身份的 system（旧头部不动）。
