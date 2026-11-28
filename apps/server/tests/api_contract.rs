@@ -215,10 +215,14 @@ async fn ready_in_memory_mode_is_ready() {
     );
 }
 
-/// 请求体超过 2 MiB 时由 DefaultBodyLimit 直接 413，不进 handler。
+/// 请求体超过消息路由的 32 MiB 上限时由 DefaultBodyLimit 直接 413，不进 handler。
+///
+/// 上限在 `roostbot-api::router::MESSAGE_BODY_LIMIT`（图片上下文把整条消息
+/// 放宽到 32 MiB）；这里用「上限 + 1」而不是固定 2 MiB，避免两处数字漂移。
 #[tokio::test]
 async fn oversized_json_body_is_413() {
-    let payload = format!(r#"{{"message":"{}"}}"#, "a".repeat(2 * 1024 * 1024 + 1));
+    let over = roostbot_api::router::MESSAGE_BODY_LIMIT + 1;
+    let payload = format!(r#"{{"message":"{}"}}"#, "a".repeat(over));
     let response = app()
         .oneshot(
             Request::builder()
