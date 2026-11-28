@@ -29,11 +29,13 @@ use serde_json::{Map, Value, json};
 
 use crate::cache::TtlCache;
 use crate::error::MarketError;
+use crate::multisource::SourceHealth;
 use crate::panels;
 use crate::parse::{
     CN_TZ, US_TZ, aggregate_trends, currency_for_market, int_field, parse_kline_line,
     parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row, tz_for_market,
 };
+use crate::quote::QuoteBatch;
 use crate::secid::{
     SecId, SecIdCache, builtin_secid, normalize_symbol, secid_from_numeric, secid_from_suffix,
 };
@@ -192,15 +194,22 @@ pub struct ProviderHealth {
     pub last_success_at: Option<DateTime<Utc>>,
     /// 最近一次失败时间。
     pub last_failure_at: Option<DateTime<Utc>>,
+    /// 多源链里每一源的熔断 / 指标快照（直接使用东财 provider 时为空）。
+    pub sources: Vec<SourceHealth>,
 }
 
 impl ProviderHealth {
     /// `ok` / `degraded` / `down`，与代理层同一套阈值（连续 3 次失败 = down）。
+    ///
+    /// 多源链还会看每一源的熔断状态：只要有源打开（但整条链还能出数），
+    /// 就报 `degraded`——"在用备源"是运维需要看见的事实。
     #[must_use]
-    pub const fn upstream(&self) -> &'static str {
+    pub fn upstream(&self) -> &'static str {
         if self.consecutive_failures >= 3 {
             "down"
-        } else if self.consecutive_failures > 0 {
+        } else if self.consecutive_failures > 0
+            || self.sources.iter().any(|source| source.state != "closed")
+        {
             "degraded"
         } else {
             "ok"
@@ -487,6 +496,37 @@ impl EastmoneyProvider {
             }),
             as_of,
         ))
+    }
+
+    /// 批量快照的**无缓存**版本：多源链自己负责缓存 / stale / 熔断。
+    ///
+    /// 为什么不复用 [`MarketProvider::snapshots`]：那个方法命中东财自己的 TTL
+    /// 缓存（包括过期条目的 stale 降级），链就永远看不到"东财失败了"，也就
+    /// 不会切到腾讯 / 新浪。
+    pub(crate) async fn quotes_uncached(
+        &self,
+        kind: SnapshotKind,
+        symbols: &[String],
+    ) -> Result<QuoteBatch, MarketError> {
+        let instrument = kind.instrument();
+        let tz = self.envelope_tz(instrument, symbols).await;
+        let (data, as_of) = self.snapshots_inner(kind, symbols).await?;
+        let rows = data
+            .get("snapshots")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(QuoteBatch { rows, as_of, tz })
+    }
+
+    /// 信封 `as_of` 用哪个交易所时区：取第一个能解析标的的市场。
+    async fn envelope_tz(&self, instrument: InstrumentKind, symbols: &[String]) -> Tz {
+        for symbol in symbols {
+            if let Ok(secid) = self.resolve_secid(instrument, symbol).await {
+                return tz_for_market(secid.market);
+            }
+        }
+        chrono_tz::UTC
     }
 
     async fn intraday_inner(
@@ -1124,15 +1164,8 @@ impl MarketProvider for EastmoneyProvider {
                 message: "symbols 不能为空".to_owned(),
             });
         }
-        let instrument = kind.instrument();
         // 信封时间取第一个能解析标的的交易所时区；行情页的批量请求通常是同一市场。
-        let mut tz = chrono_tz::UTC;
-        for symbol in &symbols {
-            if let Ok(secid) = self.resolve_secid(instrument, symbol).await {
-                tz = tz_for_market(secid.market);
-                break;
-            }
-        }
+        let tz = self.envelope_tz(kind.instrument(), &symbols).await;
         let key = format!(
             "native:snapshots:{}:{}",
             kind.as_str(),
@@ -1288,6 +1321,25 @@ impl MarketProvider for EastmoneyProvider {
                 .to_owned(),
         })
     }
+
+    async fn daily_range(
+        &self,
+        kind: InstrumentKind,
+        symbol: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, MarketError> {
+        // 同名 inherent 方法（带日期范围的日线），这里转给 trait 的调用方。
+        EastmoneyProvider::daily_range(self, kind, symbol, from, to).await
+    }
+
+    async fn names(&self, symbols: &[String]) -> Result<Value, MarketError> {
+        EastmoneyProvider::names(self, symbols).await
+    }
+
+    fn health(&self) -> ProviderHealth {
+        EastmoneyProvider::health(self)
+    }
 }
 
 /// 一次成功取数的统一信封。
@@ -1305,7 +1357,7 @@ fn envelope(data: Value, as_of: DateTime<Utc>, tz: Tz) -> Value {
     };
     body.insert("as_of".to_owned(), Value::String(rfc3339_in(as_of, tz)));
     body.insert("stale".to_owned(), Value::Bool(false));
-    body.insert("source".to_owned(), Value::String("upstream".to_owned()));
+    body.insert("source".to_owned(), Value::String("eastmoney".to_owned()));
     Value::Object(body)
 }
 

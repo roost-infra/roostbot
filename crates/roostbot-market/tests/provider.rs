@@ -200,7 +200,7 @@ async fn snapshot_divides_by_decimal_and_keeps_ms_time() {
         .await
         .expect("快照成功");
     assert_envelope(&envelope);
-    assert_eq!(envelope["source"], "upstream");
+    assert_eq!(envelope["source"], "eastmoney");
     assert_eq!(envelope["count"], 1);
 
     let row = row(&envelope);
@@ -615,7 +615,7 @@ async fn second_call_hits_the_cache_and_not_upstream() {
         .snapshots(SnapshotKind::Stocks, &["AAPL".to_owned()])
         .await
         .expect("第二次命中缓存");
-    assert_eq!(first["source"], "upstream");
+    assert_eq!(first["source"], "eastmoney");
     assert_eq!(second["source"], "cache");
     assert_eq!(first["as_of"], second["as_of"]);
     assert_eq!(first["data"], second["data"]);

@@ -15,8 +15,6 @@ use chrono::{Days, NaiveDate, SecondsFormat, Utc};
 use roostbot_store::MarketCacheEntry;
 use serde_json::{Value, json};
 
-use roostbot_market::MarketProvider;
-
 use crate::error::integration::IntegrationError;
 use crate::integrations::{UpstreamRequest, call, require_configured, upstream_url};
 use crate::market::encode_segment;

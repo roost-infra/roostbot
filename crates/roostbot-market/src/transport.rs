@@ -50,6 +50,20 @@ pub struct HttpResponse {
 pub trait HttpTransport: Send + Sync + std::fmt::Debug {
     /// GET `url`。网络错误 / 超时返回 [`MarketError::Upstream`]。
     async fn get(&self, url: &str) -> Result<HttpResponse, MarketError>;
+
+    /// 带请求头的 GET。
+    ///
+    /// 新浪行情**必须**带 `Referer: https://finance.sina.com.cn`，否则 403。
+    /// 默认实现忽略请求头、退化成 [`Self::get`]：注入的假传输只需要实现
+    /// `get` 也能跑（测试不关心请求头时）。
+    async fn get_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, MarketError> {
+        let _ = headers;
+        self.get(url).await
+    }
 }
 
 /// reqwest 实现（生产用）。
@@ -81,18 +95,12 @@ impl ReqwestTransport {
     }
 }
 
-#[async_trait]
-impl HttpTransport for ReqwestTransport {
-    async fn get(&self, url: &str) -> Result<HttpResponse, MarketError> {
-        let client = self
-            .client
-            .as_ref()
-            .map_err(|err| MarketError::upstream(format!("构造行情 HTTP 客户端失败：{err}")))?;
-        let response = client
-            .get(url)
+impl ReqwestTransport {
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<HttpResponse, MarketError> {
+        let response = request
             .send()
             .await
-            .map_err(|err| MarketError::upstream(format!("请求东方财富失败：{err}")))?;
+            .map_err(|err| MarketError::upstream(format!("请求行情上游失败：{err}")))?;
         let status = response.status().as_u16();
         let retry_after_secs = response
             .headers()
@@ -102,7 +110,7 @@ impl HttpTransport for ReqwestTransport {
         let body = response
             .bytes()
             .await
-            .map_err(|err| MarketError::upstream(format!("读取东方财富响应失败：{err}")))?
+            .map_err(|err| MarketError::upstream(format!("读取行情上游响应失败：{err}")))?
             .to_vec();
         Ok(HttpResponse {
             status,
@@ -110,6 +118,65 @@ impl HttpTransport for ReqwestTransport {
             retry_after_secs,
         })
     }
+}
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn get(&self, url: &str) -> Result<HttpResponse, MarketError> {
+        let client = self.http_client()?;
+        self.send(client.get(url)).await
+    }
+
+    async fn get_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, MarketError> {
+        let client = self.http_client()?;
+        let mut request = client.get(url);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        self.send(request).await
+    }
+}
+
+impl ReqwestTransport {
+    fn http_client(&self) -> Result<&reqwest::Client, MarketError> {
+        self.client
+            .as_ref()
+            .map_err(|err| MarketError::upstream(format!("构造行情 HTTP 客户端失败：{err}")))
+    }
+}
+
+/// 拉一次 GBK 正文（腾讯 / 新浪的行情接口都是 GBK，不是 UTF-8）。
+///
+/// 状态码分类与东财 provider 一致：429 → [`MarketError::RateLimited`]，其余
+/// 4xx → [`MarketError::Rejected`]，非 2xx → [`MarketError::Upstream`]。
+/// `label` 只出现在错误文案里，方便定位是哪个源。
+pub(crate) async fn fetch_gbk(
+    transport: &dyn HttpTransport,
+    url: &str,
+    headers: &[(&str, &str)],
+    label: &str,
+) -> Result<String, MarketError> {
+    let response = transport.get_with_headers(url, headers).await?;
+    let status = response.status;
+    if status == 429 {
+        return Err(MarketError::RateLimited {
+            retry_after_secs: response
+                .retry_after_secs
+                .unwrap_or(crate::eastmoney::DEFAULT_RETRY_AFTER_SECS),
+        });
+    }
+    if (400..500).contains(&status) {
+        return Err(MarketError::Rejected { status });
+    }
+    if !(200..300).contains(&status) {
+        return Err(MarketError::status(status, format!("{label}返回 {status}")));
+    }
+    let (text, _, _) = encoding_rs::GBK.decode(&response.body);
+    Ok(text.into_owned())
 }
 
 #[cfg(test)]

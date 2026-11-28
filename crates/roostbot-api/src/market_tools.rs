@@ -32,7 +32,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::Method;
-use roostbot_market::{InstrumentKind, MarketProvider, SnapshotKind};
+use roostbot_market::{InstrumentKind, SnapshotKind};
 use roostbot_tools::{
     MarketGateway, MarketGatewayError, MarketKind, MarketReply, MarketRequest, MarketToolsDeps,
 };
@@ -126,7 +126,7 @@ impl MarketGateway for ProxyGateway {
 /// 直接调 `roostbot_market`。缓存 / stale / 错误分类由 provider 负责。
 #[derive(Debug)]
 struct NativeGateway {
-    provider: Arc<roostbot_market::EastmoneyProvider>,
+    provider: Arc<dyn roostbot_market::MarketProvider>,
 }
 
 #[async_trait]

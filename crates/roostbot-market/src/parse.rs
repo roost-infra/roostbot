@@ -78,7 +78,7 @@ fn divide(value: f64, digits: u32) -> f64 {
     round_to(value / factor, digits.min(6))
 }
 
-fn round_to(value: f64, digits: u32) -> f64 {
+pub(crate) fn round_to(value: f64, digits: u32) -> f64 {
     let factor = 10f64.powi(i32::try_from(digits).unwrap_or(0));
     (value * factor).round() / factor
 }

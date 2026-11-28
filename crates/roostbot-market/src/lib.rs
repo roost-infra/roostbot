@@ -1,40 +1,63 @@
-//! 原生行情数据源（东方财富）。
+//! 原生行情数据源：东方财富为主，腾讯 / 新浪为备源。
 //!
 //! 这个 crate 是**数据源**，不是行情库：每次调用都去上游取当前值，最多在
 //! 进程内留一个很短的 TTL 缓存（见 [`EastmoneyProvider`]）。它存在的原因：
-//! `ROOSTBOT_MARKET_BASE_URL` 未配置时，行情页 / 行情工具不该整块 503——
-//! 东方财富的公开接口从本机直连可用，不需要 key、不需要代理、不依赖 dsalpha。
+//! `ROOSTBOT_MARKET_BASE_URL` 未配置时，行情页 / 行情工具不该整块 503。
+//!
+//! ## 多源与熔断
+//!
+//! 报价走 [`SourceChain`]：默认 `eastmoney → tencent → sina`，任一源成功即
+//! 返回，响应里的 `source` 是实际来源；每源一个 [`CircuitBreaker`]，429 / 403
+//! 立即打开，连续 3 次失败也打开，冷却 30s 后放一个探测请求。面板因单一源被
+//! 限流而空白是这个链要解决的问题。
+//!
+//! 分时 / 日线 / K 线 / 搜索 / 面板 F10 仍只有东财（腾讯 / 新浪的等价接口
+//! 口径不同，见 [`multisource`] 的模块文档）：那些能力在源链里是单源，失败时
+//! 由东财自己的 TTL 缓存降级为 `stale`。
 //!
 //! ## 形状
 //!
 //! 所有方法返回与代理层 `Shape::Envelope` 完全一致的信封：
-//! `{ data, as_of, stale, source }`。`data` 里是**前端 / 工具已经按代理层写好的
+//! `{ data, as_of, stale, source }`。`source` 取 `eastmoney` / `tencent` /
+//! `sina` / `cache` / `stale_cache`。`data` 里是**前端 / 工具已经按代理层写好的
 //! 内层形状**（见 `docs/design/market-data.md` 的对照表）。
 //!
 //! ## 时间
 //!
 //! 信封 `as_of` 与行内 `*_iso` 一律 RFC 3339 且带交易所时区
-//! （美股 `America/New_York`、A 股 `Asia/Shanghai`）。图表的 `time` / 快照行的
-//! `as_of` 保留 Unix 毫秒：那是前端协议（`utcMsToChartSec`）定义的单位，换成字符串
-//! 会让 `lib/bars/*` 直接算错。
+//! （美股 `America/New_York`、A 股 `Asia/Shanghai`、港股 `Asia/Hong_Kong`）。
+//! 图表的 `time` / 快照行的 `as_of` 保留 Unix 毫秒：那是前端协议
+//! （`utcMsToChartSec`）定义的单位，换成字符串会让 `lib/bars/*` 直接算错。
 //!
 //! ## 开关
 //!
+//! - `ROOSTBOT_MARKET_SOURCES=tencent,sina,eastmoney`：覆盖报价源顺序；
+//!   取值只有 `eastmoney` / `tencent` / `sina`，非法值在启动时报错。
 //! - `ROOSTBOT_MARKET_NO_PROXY=1`：让 reqwest 忽略环境里的 `HTTPS_PROXY` 等，
-//!   直连东方财富（默认跟随环境）。
+//!   直连上游（默认跟随环境）。
 //! - `ROOSTBOT_MARKET_DISABLED=1` 在 API 层判定（能力位），见
 //!   `roostbot-api::routes::features`。
 
 pub mod cache;
 pub mod eastmoney;
 pub mod error;
+pub mod multisource;
 pub mod panels;
 pub mod parse;
+pub mod quote;
 pub mod secid;
+pub mod sina;
+pub(crate) mod symbols;
+pub mod tencent;
 pub mod transport;
 
 pub use eastmoney::{EastmoneyConfig, EastmoneyProvider, ProviderHealth};
 pub use error::MarketError;
+pub use multisource::{
+    BreakerConfig, ChainConfig, CircuitBreaker, QuoteAdapter, QuoteSourceKind, SOURCES_ENV,
+    SourceChain, SourceHealth, default_source_order, parse_source_order,
+};
+pub use quote::{Quote, QuoteBatch};
 pub use secid::SecId;
 pub use transport::{HttpResponse, HttpTransport, ReqwestTransport, no_proxy_enabled};
 
@@ -161,6 +184,24 @@ pub trait MarketProvider: Send + Sync + std::fmt::Debug {
 
     /// 标的搜索。`data = {query, results: [...], count}`。
     async fn search(&self, query: &str, limit: usize) -> Result<Value, MarketError>;
+
+    /// 带日期范围的日线（`from` / `to` 是 `YYYY-MM-DD`，含首尾）。
+    ///
+    /// `/daily/*?from=&to=` 与行情工具的 `get_daily_prices` 用它；只要最近 N 根
+    /// 时用 [`MarketProvider::daily`]。
+    async fn daily_range(
+        &self,
+        kind: InstrumentKind,
+        symbol: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, MarketError>;
+
+    /// 一批标的的名称（`POST /stocks/names`）。查不到的标的静默跳过。
+    async fn names(&self, symbols: &[String]) -> Result<Value, MarketError>;
+
+    /// 本实例观察到的数据源健康度（多源链会带上每源的熔断 / 指标）。
+    fn health(&self) -> ProviderHealth;
 
     /// 公司概览：报价 + 公司资料 + 关键财务字段。
     ///

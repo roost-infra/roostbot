@@ -243,12 +243,15 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
-    /// 原生行情数据源（东方财富）。
+    /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
     /// `ROOSTBOT_MARKET_BASE_URL` 时，`/api/v1/market-data/*` 与行情工具走它，
     /// 不再整块 503；配了上游时仍优先走代理层。
-    pub market_provider: Option<Arc<roostbot_market::EastmoneyProvider>>,
+    ///
+    /// 用 `dyn MarketProvider` 而不是具体类型：宿主 / 测试可以注入只实现
+    /// 接口的 provider，生产是 [`roostbot_market::SourceChain`]。
+    pub market_provider: Option<Arc<dyn roostbot_market::MarketProvider>>,
     /// 构造失败的模型：下一次 `GET /v1/models` 标 `available: false`。
     failed_models: Arc<Mutex<HashSet<String>>>,
     /// 指标句柄（未配置 telemetry 时是 no-op）。
@@ -273,7 +276,7 @@ pub struct AppStateBuilder {
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
     /// 原生行情 provider（默认按配置构造；测试可注入假传输）。
-    market_provider: Option<Arc<roostbot_market::EastmoneyProvider>>,
+    market_provider: Option<Arc<dyn roostbot_market::MarketProvider>>,
     integrations: Option<Arc<dyn IntegrationStore>>,
     /// 部署配置（与上面同名字段的区别见 [`AppState::integrations`]）。
     config_integrations: Option<Arc<Integrations>>,
@@ -374,7 +377,7 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_market_provider(
         mut self,
-        provider: Arc<roostbot_market::EastmoneyProvider>,
+        provider: Arc<dyn roostbot_market::MarketProvider>,
     ) -> Self {
         self.market_provider = Some(provider);
         self
@@ -1048,19 +1051,20 @@ impl std::fmt::Debug for AppState {
     }
 }
 
-/// 进程内共享的原生行情 provider。
+/// 进程内共享的原生行情 provider（默认是东财 + 腾讯 / 新浪的源链）。
 ///
-/// 共享的原因：reqwest 连接池只建一次，报价缓存也能跨请求复用；provider 的
-/// 构造不触网，所以任何 `AppState`（包括单测）都可以安全地拿到它。
+/// 共享的原因：reqwest 连接池只建一次，报价缓存 / 熔断状态也能跨请求复用；
+/// provider 的构造不触网（只在 `ROOSTBOT_MARKET_SOURCES` 非法时启动报错），
+/// 所以任何 `AppState`（包括单测）都可以安全地拿到它。
 /// `ROOSTBOT_MARKET_DISABLED=1` 时返回 `None`，能力位回到"只有上游可用"。
-fn native_market_provider(disabled: bool) -> Option<Arc<roostbot_market::EastmoneyProvider>> {
+fn native_market_provider(disabled: bool) -> Option<Arc<dyn roostbot_market::MarketProvider>> {
     if disabled {
         return None;
     }
-    static PROVIDER: OnceLock<Arc<roostbot_market::EastmoneyProvider>> = OnceLock::new();
+    static PROVIDER: OnceLock<Arc<dyn roostbot_market::MarketProvider>> = OnceLock::new();
     Some(
         PROVIDER
-            .get_or_init(|| Arc::new(roostbot_market::EastmoneyProvider::from_env()))
+            .get_or_init(|| Arc::new(roostbot_market::SourceChain::from_env()))
             .clone(),
     )
 }
