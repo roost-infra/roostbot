@@ -8,6 +8,12 @@
 //! 1. **短**：它每个请求都在前缀里，越长越贵，也更难保持前缀缓存命中；
 //! 2. **只写事实**：能力、路径、边界。不写"你很聪明"这类激励语，也不写具体
 //!    业务知识（那些属于技能与记忆文件本身）。
+//!
+//! 渲染顺序是契约（issue #57）：**基础提示 → Bot 身份 → 投资画像 → 技能清单**。
+//! 拼成一条 system（前缀缓存的前提），身份来自这一轮命中的 `Bot`；没有 bot 的
+//! legacy 线程**不写空段**，字节与引入身份之前完全一致。
+
+use roostbot_store::Bot;
 
 /// 记忆的两个挂载点（与 `roostbot_tools::fs::composite` 的常量保持一致）。
 pub const USER_MEMORY: &str = ".agents/user";
@@ -51,17 +57,79 @@ pub fn base() -> String {
         .replace("%SKILLS%", SKILLS)
 }
 
-/// 会话 system 正文 = 基础提示 + 可选的投资画像 + 可选的技能清单。
+/// 会话 system 里的 Bot 身份段（issue #57）：名字 + role + persona。
 ///
-/// 拼成**一条** system：头部只有一条 system 是前缀缓存的前提（见
-/// `docs/design/prefix-cache.md`）；拆成多条会让"画像或技能清单变了就整段
-/// 前缀失效"变成多处失效点。
+/// 只借用 [`Bot`] 的三个字段，不把整个存储模型带进渲染：渲染是纯函数，
+/// 单元测试不需要构造一条完整的 bot 行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotIdentity<'a> {
+    pub name: &'a str,
+    pub role: &'a str,
+    pub persona: &'a str,
+}
+
+impl<'a> BotIdentity<'a> {
+    /// 取这一轮身份的三个字段。`persona` 可以为空：那就只留名字与 role。
+    #[must_use]
+    pub fn from_bot(bot: &'a Bot) -> Self {
+        Self {
+            name: &bot.name,
+            role: &bot.role,
+            persona: &bot.persona,
+        }
+    }
+}
+
+/// 渲染身份段：`你的身份：<name>（<role>）` + 可选的一行 persona 正文。
 ///
-/// `profile` 是 [`crate::investing_profile::render`] 的输出：一段以 `##` 开头、
-/// 以换行结尾的纯函数文本。`None` = 用户没有设置，不注入空小节。
+/// - 名字为空 = 没有可注入的身份（不写空段；HTTP 与 resolver 都会保证非空）；
+/// - role 为空时退化成 `你的身份：<name>`，不生成空括号；
+/// - persona 去首尾空白后为空 → 只留名字那一行。
+///
+/// 纯函数：同样的输入永远同样的字节（前缀缓存的前提）。
 #[must_use]
-pub fn render_with_profile(profile: Option<&str>, skills: Option<&str>) -> String {
+pub fn render_identity(identity: BotIdentity<'_>) -> Option<String> {
+    let name = identity.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let role = identity.role.trim();
+    let persona = identity.persona.trim();
+    let mut text = String::from("你的身份：");
+    text.push_str(name);
+    if !role.is_empty() {
+        text.push('（');
+        text.push_str(role);
+        text.push('）');
+    }
+    text.push('\n');
+    if !persona.is_empty() {
+        text.push_str(persona);
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// 会话 system 正文 = 基础提示 + 可选的 Bot 身份 + 可选的投资画像 + 可选的技能清单。
+///
+/// 顺序是契约（issue #57）：身份紧跟基础提示，画像与技能清单在后。拼成**一条**
+/// system：头部只有一条 system 是前缀缓存的前提（见 `docs/design/prefix-cache.md`）；
+/// 拆成多条会让"身份、画像或技能清单变了就整段前缀失效"变成多处失效点。
+///
+/// `identity` = 这一轮命中的 bot（`None` = legacy 线程，不注入身份段，字节与旧
+/// 行为一致）；`profile` 是 [`crate::investing_profile::render`] 的输出。任一段
+/// 缺席都不注入空小节。
+#[must_use]
+pub fn render_with_profile(
+    identity: Option<BotIdentity<'_>>,
+    profile: Option<&str>,
+    skills: Option<&str>,
+) -> String {
     let mut text = base();
+    if let Some(section) = identity.and_then(render_identity) {
+        text.push('\n');
+        text.push_str(&section);
+    }
     if let Some(profile) = profile.map(str::trim).filter(|text| !text.is_empty()) {
         text.push('\n');
         text.push_str(profile);
@@ -77,15 +145,23 @@ pub fn render_with_profile(profile: Option<&str>, skills: Option<&str>) -> Strin
     text
 }
 
-/// 没有投资画像时的旧入口（测试与只关心技能清单的调用方）。
+/// 没有 bot 身份时的旧入口（测试与只关心技能清单的调用方）。
 #[must_use]
 pub fn render(skills: Option<&str>) -> String {
-    render_with_profile(None, skills)
+    render_with_profile(None, None, skills)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity<'a>(name: &'a str, role: &'a str, persona: &'a str) -> BotIdentity<'a> {
+        BotIdentity {
+            name,
+            role,
+            persona,
+        }
+    }
 
     #[test]
     fn base_mentions_memory_paths() {
@@ -116,7 +192,7 @@ mod tests {
     #[test]
     fn profile_sits_between_base_and_skills() {
         let profile = "## 用户投资画像\n- 风险偏好：稳健\n";
-        let text = render_with_profile(Some(profile), Some("- review: 审代码"));
+        let text = render_with_profile(None, Some(profile), Some("- review: 审代码"));
         assert!(text.starts_with(&base()));
         let profile_at = text.find("## 用户投资画像").expect("画像在");
         let skills_at = text.find("## 已装配的技能").expect("技能在");
@@ -126,11 +202,74 @@ mod tests {
 
     #[test]
     fn empty_profile_does_not_change_the_render() {
-        assert_eq!(render_with_profile(None, None), base());
-        assert_eq!(render_with_profile(Some("   "), None), base());
+        assert_eq!(render_with_profile(None, None, None), base());
+        assert_eq!(render_with_profile(None, Some("   "), None), base());
         assert_eq!(
-            render_with_profile(None, Some("- review: 审代码")),
+            render_with_profile(None, None, Some("- review: 审代码")),
             render(Some("- review: 审代码"))
         );
+    }
+
+    #[test]
+    fn identity_section_is_name_role_then_persona() {
+        let section = render_identity(identity(
+            "风控分析师",
+            "analyst",
+            "  你只做风控，先问清仓位。\n",
+        ))
+        .expect("有名字就该有身份段");
+        assert_eq!(
+            section,
+            "你的身份：风控分析师（analyst）\n你只做风控，先问清仓位。\n"
+        );
+    }
+
+    #[test]
+    fn empty_persona_keeps_only_the_name_line() {
+        let section = render_identity(identity("值班助手", "chief_of_staff", "  \n"))
+            .expect("persona 为空仍然注入名字");
+        assert_eq!(section, "你的身份：值班助手（chief_of_staff）\n");
+        assert!(!section.contains("\n\n"), "不产生空段落");
+    }
+
+    #[test]
+    fn missing_name_means_no_identity_section() {
+        assert!(render_identity(identity("  ", "analyst", "语气")).is_none());
+    }
+
+    #[test]
+    fn identity_sits_between_base_and_profile() {
+        let profile = "## 用户投资画像\n- 风险偏好：稳健\n";
+        let text = render_with_profile(
+            Some(identity("风控分析师", "analyst", "先问仓位")),
+            Some(profile),
+            Some("- review: 审代码"),
+        );
+        assert!(text.starts_with(&base()));
+        let identity_at = text
+            .find("你的身份：风控分析师（analyst）")
+            .expect("身份在");
+        let persona_at = text.find("先问仓位").expect("persona 在");
+        let profile_at = text.find("## 用户投资画像").expect("画像在");
+        let skills_at = text.find("## 已装配的技能").expect("技能在");
+        assert!(
+            identity_at < persona_at && persona_at < profile_at && profile_at < skills_at,
+            "顺序必须是 基础提示 → 身份 → 画像 → 技能清单"
+        );
+    }
+
+    #[test]
+    fn no_identity_keeps_the_legacy_bytes() {
+        let legacy = render_with_profile(None, None, Some("- review: 审代码"));
+        assert_eq!(legacy, render(Some("- review: 审代码")));
+        assert!(!legacy.contains("你的身份"));
+    }
+
+    #[test]
+    fn rendering_is_a_pure_function() {
+        let identity = identity("风控分析师", "analyst", "先问仓位");
+        let first = render_with_profile(Some(identity), Some("## 画像\n"), Some("- a: b"));
+        let second = render_with_profile(Some(identity), Some("## 画像\n"), Some("- a: b"));
+        assert_eq!(first, second, "同输入必须同字节（前缀缓存前提）");
     }
 }

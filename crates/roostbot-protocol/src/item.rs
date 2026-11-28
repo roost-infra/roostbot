@@ -369,12 +369,14 @@ pub struct ThreadSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// 最近一次写进历史的会话 system 内容 hash（`sha256:<hex>`；
-    /// 基础提示 + 投资画像 + 技能清单）。
+    /// **基础提示 + Bot 身份 + 投资画像 + 技能清单**）。
     ///
     /// **只用于比较**：内容没变就不追加新的 `system_message`（内容本身在
-    /// `items` 里，不重复存）。老线程没有这个字段 → `None`：第一次加载会补写
-    /// 一次并回填，属于一次性头部变化。字段名沿用历史的 `skills_hash`，
-    /// 不改列名以免迁移。
+    /// `items` 里，不重复存）。Bot 的 name/role/persona、画像或清单变化都走
+    /// 同一条路径：头部不改写，只在历史里追加一条（issue #57 / T8b）。
+    /// 老线程没有这个字段 → `None`：第一次加载会补写一次并回填，属于一次性
+    /// 头部变化。字段名沿用历史的 `skills_hash`，不改列名以免迁移——它记的
+    /// 从来是整条会话 system，不只是技能清单。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_hash: Option<String>,
     /// 线程来源元数据（自动化触发的线程带 `origin`）。
