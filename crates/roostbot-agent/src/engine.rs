@@ -55,6 +55,39 @@ pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 /// 取消轮询间隔。`Cancellation` 只有同步查询，引擎在等工具时按这个间隔轮询。
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// `max_steps` 的硬上限。超过按上限归一（防止配置手滑把回合拖到不可控）。
+pub const MAX_STEPS_CAP: u32 = 10_000;
+
+/// 步数预算的软着陆触发点：80%（向上取整）。`max_steps < 2` 时不注入。
+#[must_use]
+#[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
+pub const fn handoff_step(max_steps: u32) -> u32 {
+    if max_steps < 2 {
+        return 0;
+    }
+    ((max_steps as u64 * 4).div_ceil(5)) as u32
+}
+
+/// 归一化 `max_steps`：0 → 1，超过 [`MAX_STEPS_CAP`] → 上限；非法值告警。
+#[must_use]
+pub fn normalize_max_steps(raw: u32) -> u32 {
+    match raw {
+        0 => {
+            tracing::warn!("ROOSTBOT_MAX_STEPS=0 没有意义，按 1 处理");
+            1
+        }
+        steps if steps > MAX_STEPS_CAP => {
+            tracing::warn!(
+                steps,
+                cap = MAX_STEPS_CAP,
+                "ROOSTBOT_MAX_STEPS 过大，按上限处理"
+            );
+            MAX_STEPS_CAP
+        }
+        steps => steps,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error(transparent)]
@@ -197,6 +230,8 @@ pub struct Engine {
     tools: Arc<ToolRegistry>,
     middlewares: MiddlewareChain,
     max_steps: u32,
+    /// 回合墙钟上限；只在**回合边界**检查（工具执行中不打断）。
+    max_wall_clock: Option<Duration>,
     tool_timeout: Duration,
     max_model_retries: u32,
     retry_base_delay: Duration,
@@ -215,6 +250,7 @@ impl std::fmt::Debug for Engine {
             .field("tools", &self.tools)
             .field("middlewares", &self.middlewares.names())
             .field("max_steps", &self.max_steps)
+            .field("max_wall_clock", &self.max_wall_clock)
             .field("tool_timeout", &self.tool_timeout)
             .field("max_model_retries", &self.max_model_retries)
             .field("retry_base_delay", &self.retry_base_delay)
@@ -233,7 +269,8 @@ impl Engine {
             model,
             tools,
             middlewares,
-            max_steps,
+            max_steps: normalize_max_steps(max_steps),
+            max_wall_clock: None,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             max_model_retries: DEFAULT_MAX_MODEL_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
@@ -247,6 +284,16 @@ impl Engine {
     #[must_use]
     pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
         self.tool_timeout = timeout;
+        self
+    }
+
+    /// 回合墙钟上限。`Duration::ZERO` = 关闭（与不设置等价）。
+    ///
+    /// 只在**回合边界**（每步开始、上一批工具已结束）检查；工具执行中不打断，
+    /// 避免把一个已经产生副作用的命令杀掉。超限返回结构化 `Stopped`。
+    #[must_use]
+    pub fn with_max_wall_clock(mut self, limit: Duration) -> Self {
+        self.max_wall_clock = (!limit.is_zero()).then_some(limit);
         self
     }
 
@@ -336,6 +383,10 @@ impl Engine {
         }
 
         let mut usage = Usage::default();
+        // 墙钟从回合开始计时；只在回合边界检查（见 with_max_wall_clock）。
+        let turn_started = Instant::now();
+        let handoff_at = handoff_step(self.max_steps);
+        let mut handoff_sent = false;
 
         // ---- 续跑：审批已结算的调用先补结果（不经过审批钩子）----
         //
@@ -366,6 +417,28 @@ impl Engine {
                     .await;
             }
 
+            // ---- 墙钟：只在回合边界检查 ----
+            //
+            // 位置在工具批次结束、下一步模型调用之前：工具执行中绝不打断。
+            // 超限是**结构化 stopped**，不是错误；下一回合可以继续。
+            if let Some(limit) = self.max_wall_clock {
+                let elapsed = turn_started.elapsed();
+                if elapsed >= limit {
+                    let reason = format!(
+                        "wall_clock_limit: 已用 {}ms，回合上限 {}ms（在回合边界停止）",
+                        elapsed.as_millis(),
+                        limit.as_millis()
+                    );
+                    tracing::info!(
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        limit_ms = limit.as_millis() as u64,
+                        step,
+                        "turn wall clock budget exhausted"
+                    );
+                    return self.finish_stopped(ctx, reason, usage).await;
+                }
+            }
+
             // ---- 收件箱：每步组装请求前取走 steering ----
             //
             // 位置在压缩之后、工具面/请求之前：
@@ -386,6 +459,26 @@ impl Engine {
                         text: message.text,
                     });
                 }
+            }
+
+            // ---- 步数预算软着陆：80% 时注入一次收尾提示 ----
+            //
+            // 只加一条 system 消息，不动工具面；模型有收尾机会，但硬上限仍然
+            // 存在（到顶还是 StepLimit）。只触发一次，避免每步重复提醒。
+            if !handoff_sent && handoff_at > 0 && step + 1 == handoff_at {
+                handoff_sent = true;
+                let text = format!(
+                    "预算提醒：本回合最多 {} 步，已用 {} 步（约 80%）。请尽快收尾：\
+                     优先完成当前目标、给出结论；不要开启新的长任务。",
+                    self.max_steps, step
+                );
+                ctx.messages.push(Message::system(text));
+                tracing::info!(
+                    step,
+                    max_steps = self.max_steps,
+                    handoff_at,
+                    "step budget 80% handoff injected"
+                );
             }
 
             // ---- 工具面冻结：每步开始抓一次快照 ----
@@ -3259,6 +3352,168 @@ mod tests {
             .expect("必须有 ToolCallFinished");
         assert!(finished.ok);
         assert_eq!(finished.preview, "子代理完成");
+    }
+
+    /// 记录每次请求消息的模型：验证 80% handoff 注入。
+    #[derive(Debug)]
+    struct HandoffRecordingModel {
+        responses: Mutex<VecDeque<ModelResponse>>,
+        requests: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl HandoffRecordingModel {
+        fn new(responses: Vec<ModelResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn next(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.requests
+                .lock()
+                .expect("锁未被毒化")
+                .push(request.messages.clone());
+            self.responses
+                .lock()
+                .expect("锁未被毒化")
+                .pop_front()
+                .ok_or_else(|| ModelError::Upstream("脚本已耗尽".to_owned()))
+        }
+
+        fn requests(&self) -> Vec<Vec<Message>> {
+            self.requests.lock().expect("锁未被毒化").clone()
+        }
+    }
+
+    #[async_trait]
+    impl Model for HandoffRecordingModel {
+        async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.next(request)
+        }
+
+        async fn stream(
+            &self,
+            request: &ModelRequest,
+            _sink: PieceSink<'_>,
+        ) -> Result<ModelResponse, ModelError> {
+            self.next(request)
+        }
+    }
+
+    /// 慢工具：验证墙钟只在一批工具结束后检查，执行中不打断。
+    #[derive(Debug)]
+    struct WallClockSlowTool {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl crate::tool::Tool for WallClockSlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>("slow", "慢工具")
+        }
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(ToolOutput::text("slow done"))
+        }
+    }
+
+    #[test]
+    fn step_budget_normalization_and_handoff_point() {
+        assert_eq!(normalize_max_steps(0), 1);
+        assert_eq!(normalize_max_steps(7), 7);
+        assert_eq!(normalize_max_steps(MAX_STEPS_CAP + 1), MAX_STEPS_CAP);
+        assert_eq!(handoff_step(10), 8);
+        assert_eq!(handoff_step(50), 40);
+        assert_eq!(handoff_step(1), 0);
+        assert_eq!(handoff_step(2), 2);
+    }
+
+    /// issue #79：80% 注入一次 handoff；到顶仍然是 StepLimit。
+    #[tokio::test]
+    async fn step_budget_handoff_is_injected_once_and_step_limit_still_applies() {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(FixedTool::new("echo", true)));
+        let responses = (0..10).map(|_| tool_call_response("echo")).collect();
+        let model = Arc::new(HandoffRecordingModel::new(responses));
+        let engine = Engine::new(
+            model.clone(),
+            Arc::new(registry),
+            MiddlewareChain::new(),
+            10,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let err = engine.run(&mut ctx).await.unwrap_err();
+        assert!(matches!(err, EngineError::StepLimit(10)));
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 10, "10 步都应请求模型");
+        let counts: Vec<usize> = requests
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| {
+                        message.role == Role::System && message.content.contains("预算提醒")
+                    })
+                    .count()
+            })
+            .collect();
+        assert_eq!(counts[6], 0, "第 7 次请求还没到 80%: {counts:?}");
+        assert_eq!(counts[7], 1, "第 8 次请求（80%）注入一次: {counts:?}");
+        assert!(
+            counts[7..].iter().all(|count| *count == 1),
+            "注入一次后只应保留一条，不重复: {counts:?}"
+        );
+        assert_eq!(
+            counts.iter().sum::<usize>(),
+            3,
+            "只有第 8/9/10 次请求各带一条"
+        );
+    }
+
+    /// issue #79：墙钟只在回合边界检查；工具执行中不打断，超限给结构化 stopped。
+    #[tokio::test]
+    async fn wall_clock_stops_at_a_turn_boundary_not_mid_tool() {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(WallClockSlowTool {
+            delay: Duration::from_millis(120),
+        }));
+        let model = Arc::new(HandoffRecordingModel::new(vec![
+            tool_call_response("slow"),
+            text_response("不应该走到这一步"),
+        ]));
+        let engine = Engine::new(model.clone(), Arc::new(registry), MiddlewareChain::new(), 5)
+            .with_max_wall_clock(Duration::from_millis(50));
+
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("墙钟停止不是错误");
+
+        match outcome {
+            EngineOutcome::Stopped { reason, .. } => {
+                assert!(reason.contains("wall_clock_limit"), "reason={reason}");
+            }
+            other => panic!("期望结构化 Stopped，得到 {other:?}"),
+        }
+        assert_eq!(
+            model.requests().len(),
+            1,
+            "第二步边界就应停止，不再请求模型"
+        );
+        assert!(
+            sink.events().iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolCallFinished(ToolOutcome { ok: true, .. })
+            )),
+            "工具必须完整跑完再在边界停下"
+        );
     }
 }
 
