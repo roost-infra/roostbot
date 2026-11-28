@@ -65,6 +65,12 @@ pub struct StartTurn {
     /// 落盘要等工作区解析出来（见 [`start_turn_with_source`]）：文件名是服务端
     /// uuid，写到 `<workspace>/.agents/uploads/`。空 = 纯文本消息。
     pub(crate) images: Vec<crate::images::NewImage>,
+    /// 本条消息点名使用的技能**名字**（已归一化：去重、≤3）。
+    ///
+    /// 加性字段：默认空 = 不带技能，历史与请求体形状不变。名字在
+    /// [`start_turn_with_source`] 里解析成正文（工作区磁盘 → 内置资产），解析
+    /// 失败是 400 `unknown_skill`，发生在建线程之前。
+    pub skills: Vec<String>,
 }
 
 impl StartTurn {
@@ -82,6 +88,7 @@ impl StartTurn {
             model: None,
             resume: Vec::new(),
             images: Vec::new(),
+            skills: Vec::new(),
         }
     }
 
@@ -99,6 +106,7 @@ impl StartTurn {
             model: None,
             resume: vec![call],
             images: Vec::new(),
+            skills: Vec::new(),
         }
     }
 
@@ -113,6 +121,13 @@ impl StartTurn {
     #[must_use]
     pub(crate) fn with_images(mut self, images: Vec<crate::images::NewImage>) -> Self {
         self.images = images;
+        self
+    }
+
+    /// 带上本条消息点名使用的技能名（已归一化）。续跑回合不用它。
+    #[must_use]
+    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
+        self.skills = skills;
         self
     }
 }
@@ -148,6 +163,7 @@ pub async fn start_turn_with_source(
         model,
         resume,
         images,
+        skills,
     } = request;
     let run_id = RunId::now();
     let requested = model.and_then(|model| {
@@ -207,6 +223,10 @@ pub async fn start_turn_with_source(
             .unwrap_or_else(|| home.clone()),
         _ => home.clone(),
     };
+
+    // 消息级技能：工作区定了才能读 `.agents/skills/`，所以解析放在这里——**建线程
+    // 之前**。未知技能在这里 400 `unknown_skill`，被拒的发送不留任何写入。
+    let skills = crate::message_skills::resolve(&state.workspace_root(&workspace), &skills)?;
 
     // 这一轮以谁的身份跑（批次 6b）。`paused` 的 bot 在这里就 409，
     // 且发生在盖章 / 建线程之前：被拒的发送不留任何写入。
@@ -443,6 +463,7 @@ pub async fn start_turn_with_source(
             prompt,
             prompt_images,
             resume,
+            skills,
             model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
             context_window: resolved.context_window,

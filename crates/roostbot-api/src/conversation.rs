@@ -307,6 +307,11 @@ pub(crate) struct RunStart {
     pub prompt_images: Vec<roostbot_agent::message::MessageImage>,
     /// 续跑开头要补结果的工具调用（审批作答后）；空 = 普通回合。
     pub resume: Vec<roostbot_agent::engine::ResumeCall>,
+    /// 本轮点名使用的技能正文（已解析、已剥 frontmatter）；空 = 不带技能。
+    ///
+    /// 注入落点见 `message_skills` 的模块文档：历史**尾部**追加一条临时消息，
+    /// 不落 items、不是 system、不进 prefix 缓存。
+    pub skills: Vec<crate::message_skills::InjectedSkill>,
     pub model: Arc<dyn Model>,
     /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
     ///
@@ -397,6 +402,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         prompt,
         prompt_images,
         resume,
+        skills,
         model,
         context_window,
         bot,
@@ -716,6 +722,12 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         let mut messages = history;
         if let Some(prompt) = prompt {
             messages.push(Message::user_with_images(prompt, prompt_images));
+        }
+        // 消息级技能：**本轮历史尾部**追加一条临时消息。不落 items（下一轮投影
+        // 里没有它）、不是 system（不动第 0 条前缀）、`<skill name=` 开头让前缀
+        // 诊断把它算成 ephemeral。没有技能时这里什么都不做，请求体逐字节不变。
+        if !skills.is_empty() {
+            messages.push(Message::user(crate::message_skills::render(&skills)));
         }
 
         let (result, next_turn) = {
@@ -1051,6 +1063,19 @@ mod tests {
         history: Vec<Message>,
         model: Arc<dyn Model>,
     ) {
+        start_with_skills(state, thread_id, prompt, index, history, model, Vec::new()).await;
+    }
+
+    /// 带消息级技能的起跑（正文已解析好的形态，见 `message_skills::resolve`）。
+    async fn start_with_skills(
+        state: &AppState,
+        thread_id: ThreadId,
+        prompt: &str,
+        index: u32,
+        history: Vec<Message>,
+        model: Arc<dyn Model>,
+        skills: Vec<crate::message_skills::InjectedSkill>,
+    ) {
         let run_id = RunId::now();
         let turn_id = TurnId::now();
         let turn = Turn {
@@ -1084,6 +1109,7 @@ mod tests {
                 prompt: Some(prompt.to_owned()),
                 prompt_images: Vec::new(),
                 resume: Vec::new(),
+                skills,
                 model,
                 context_window: 128_000,
                 bot: None,
@@ -1452,5 +1478,172 @@ mod tests {
         );
         assert!(log.contains("input_tokens=1234"));
         assert!(log.contains("回合结束"));
+    }
+
+    /// 不带技能时发送的请求体**逐字节不变**（快照）：一条 user 消息，没有额外块。
+    ///
+    /// 这是加性改动的护栏：`skills` 缺省不能顺手改动消息形状，否则所有既有会话
+    /// 的前缀缓存都会在升级后失效一次。
+    #[tokio::test]
+    async fn a_turn_without_skills_keeps_the_request_shape() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let thread_id = ThreadId::now();
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("收到".to_owned()),
+            ..ModelResponse::default()
+        }]));
+
+        start(
+            &state,
+            thread_id,
+            "早报看一下",
+            1,
+            Vec::new(),
+            model.clone(),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            wire_shape(&requests[0]),
+            vec![serde_json::json!({
+                "role": "user",
+                "content": "早报看一下",
+                "tool_calls": [],
+                "tool_call_id": null,
+            })],
+            "没有技能时消息形状必须与改动前完全一致"
+        );
+    }
+
+    /// 技能正文只在本轮请求里：历史尾部追加一条临时消息，items 里没有它。
+    #[tokio::test]
+    async fn skill_text_rides_only_the_current_turn() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let thread_id = ThreadId::now();
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("画好了".to_owned()),
+            ..ModelResponse::default()
+        }]));
+        let skills = vec![crate::message_skills::InjectedSkill {
+            name: "chart-annotation".to_owned(),
+            body: "# Chart Annotation Skill\n\n用 draw_chart_annotation 标注。\n".to_owned(),
+        }];
+
+        start_with_skills(
+            &state,
+            thread_id,
+            "标一下 205 这条线",
+            1,
+            Vec::new(),
+            model.clone(),
+            skills,
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        let shape = wire_shape(&requests[0]);
+        assert_eq!(shape.len(), 2, "user 消息 + 技能临时消息: {shape:?}");
+        assert_eq!(shape[0]["content"], "标一下 205 这条线");
+        assert_eq!(shape[1]["role"], "user", "不是 system：不动第 0 条前缀");
+        let injected = shape[1]["content"].as_str().expect("技能正文");
+        assert!(injected.starts_with("<skill name=\"chart-annotation\">"));
+        assert!(injected.contains("# Chart Annotation Skill"), "正文进来了");
+        assert!(injected.contains("draw_chart_annotation"));
+        assert!(injected.ends_with("</skill>"));
+        // 前缀诊断认它是临时消息（不进稳定前缀 hash）。
+        assert!(
+            roostbot_agent::prefix_diag::is_ephemeral(&requests[0].messages[1]),
+            "技能注入必须被识别为 ephemeral"
+        );
+        assert!(
+            !roostbot_agent::prefix_diag::is_ephemeral(&requests[0].messages[0]),
+            "用户自己的话不是临时消息"
+        );
+
+        // 历史里没有技能正文：items 只有 user + assistant，且 user 文本原样。
+        let stored = store.load(thread_id).await.expect("读线程");
+        assert!(
+            !stored.items.iter().any(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } => text.contains("<skill"),
+                ItemKind::SystemMessage { text } => text.contains("<skill"),
+                _ => false,
+            }),
+            "技能正文不能落 items（历史投影不带它）: {:?}",
+            stored.items
+        );
+        let user_text = stored
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("user item");
+        assert_eq!(user_text, "标一下 205 这条线", "用户消息一个字都不改");
+
+        // 下一轮的历史投影里也没有技能正文：请求复跑时它只属于发生的那一轮。
+        let (history, _) = load_history(&state, thread_id).await.expect("读历史");
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("<skill name=")),
+            "历史投影不能带技能正文"
+        );
+    }
+
+    /// 多个技能按顺序拼在**同一条**临时消息里（不是多条）。
+    #[tokio::test]
+    async fn several_skills_share_one_ephemeral_message() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let thread_id = ThreadId::now();
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("好".to_owned()),
+            ..ModelResponse::default()
+        }]));
+        let skills = vec![
+            crate::message_skills::InjectedSkill {
+                name: "research-conventions".to_owned(),
+                body: "# Research Conventions\n".to_owned(),
+            },
+            crate::message_skills::InjectedSkill {
+                name: "morning-note".to_owned(),
+                body: "# Morning Note\n".to_owned(),
+            },
+        ];
+
+        start_with_skills(
+            &state,
+            thread_id,
+            "写一张早报",
+            1,
+            Vec::new(),
+            model.clone(),
+            skills,
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        assert_eq!(requests[0].messages.len(), 2, "两个技能合成一条消息");
+        let content = &requests[0].messages[1].content;
+        assert!(content.contains("<skill name=\"research-conventions\">"));
+        assert!(content.contains("<skill name=\"morning-note\">"));
+        assert_eq!(content.matches("<skill name=").count(), 2);
+        let first = content.find("research-conventions").expect("第一个");
+        let second = content.find("morning-note").expect("第二个");
+        assert!(first < second, "顺序 = 请求里的顺序");
     }
 }

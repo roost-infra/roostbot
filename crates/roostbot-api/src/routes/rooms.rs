@@ -920,6 +920,8 @@ pub async fn post_message(
                 prompt: Some(content.to_owned()),
                 prompt_images: Vec::new(),
                 resume: Vec::new(),
+                // 房间回合没有消息级技能：技能注入只在线程发送（`POST /messages`）接线。
+                skills: Vec::new(),
                 model,
                 context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围

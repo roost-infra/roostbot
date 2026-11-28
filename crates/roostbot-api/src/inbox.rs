@@ -92,6 +92,7 @@ pub(crate) async fn accept(
     mode: MessageMode,
     idempotency_key: Option<&str>,
     images: Vec<crate::images::NewImage>,
+    skills: Vec<String>,
 ) -> Result<AcceptOutcome, ApiError> {
     ensure_thread_owned(state, thread_id, &principal.user_id).await?;
 
@@ -105,17 +106,20 @@ pub(crate) async fn accept(
             mode,
             idempotency_key,
             images,
+            skills,
         )
         .await;
     }
 
     // 空闲：与现在完全一样，直接开回合。`mode=queue` 也走这里（空闲时排队没有意义）。
     // 图片随回合一起走；只有并发抢跑（下面的 TurnInProgress 分支）才需要克隆一份。
+    // 技能名同样随回合下去，正文在 `turn::start_turn` 里解析（工作区已确定）。
     match crate::turn::start_turn(
         state,
         StartTurn::user(thread_id, principal.user_id.clone(), prompt.clone())
             .with_model(model.clone())
-            .with_images(images.clone()),
+            .with_images(images.clone())
+            .with_skills(skills.clone()),
     )
     .await
     {
@@ -134,6 +138,7 @@ pub(crate) async fn accept(
                         mode,
                         idempotency_key,
                         images,
+                        skills,
                     )
                     .await
                 }
@@ -144,6 +149,7 @@ pub(crate) async fn accept(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // 收件箱路径把一整个发送请求拆开传，与 accept 同形
 async fn accept_into_running(
     state: &AppState,
     principal: &Principal,
@@ -153,6 +159,7 @@ async fn accept_into_running(
     mode: MessageMode,
     idempotency_key: Option<&str>,
     images: Vec<crate::images::NewImage>,
+    skills: Vec<String>,
 ) -> Result<AcceptOutcome, ApiError> {
     // 收件箱只存文本（steer 是把一句话插进正在跑的步骤，queue 在回合边界
     // 才变成新回合）。图片**不能**在这里静默丢掉：宁可 409 让用户等回合结束，
@@ -161,6 +168,15 @@ async fn accept_into_running(
         return Err(ApiError::conflict_with(serde_json::json!({
             "code": "images_unsupported_while_running",
             "message": "线程正在跑：图片只能随新回合发送，请等当前回合结束后重发",
+            "thread_id": thread_id.to_string(),
+        })));
+    }
+    // 技能与图片同理：收件箱只存文本，正文注入是**回合级**的（在上下文尾部追加
+    // 一条临时消息）。静默丢掉等于用户点了技能却没生效，所以宁可 409 让他重发。
+    if !skills.is_empty() {
+        return Err(ApiError::conflict_with(serde_json::json!({
+            "code": "skills_unsupported_while_running",
+            "message": "线程正在跑：技能只能随新回合发送，请等当前回合结束后重发",
             "thread_id": thread_id.to_string(),
         })));
     }
@@ -473,6 +489,7 @@ mod tests {
             mode: mode.map(str::to_owned),
             attachments: None,
             additional_context: None,
+            skills: None,
         })
     }
 
@@ -818,6 +835,7 @@ mod tests {
                 mode: None,
                 attachments: Some(vec![serde_json::json!({"name": "a.png"})]),
                 additional_context: None,
+                skills: None,
             })),
         )
         .await
@@ -832,6 +850,45 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// 在跑线程 + 消息级技能：409（技能正文是回合级的，收件箱只存文本）。
+    #[tokio::test]
+    async fn skills_while_running_are_rejected_instead_of_silently_dropped() {
+        let state = state(Arc::new(EchoModel));
+        let (thread, _run, _flag) = running_thread(&state, "user-a").await;
+
+        let err = crate::routes::threads::post_message(
+            State(state.clone()),
+            principal("user-a"),
+            Path(thread.to_string()),
+            HeaderMap::new(),
+            Some(Json(crate::routes::threads::SendBody {
+                message: Some("再画一条".to_owned()),
+                model: None,
+                mode: None,
+                attachments: None,
+                additional_context: None,
+                skills: Some(vec!["chart-annotation".to_owned()]),
+            })),
+        )
+        .await
+        .expect_err("在跑线程带技能应 409");
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            err.detail_json()["code"],
+            "skills_unsupported_while_running"
+        );
+        assert!(
+            state
+                .stores
+                .inbox
+                .list_pending(thread)
+                .await
+                .unwrap()
+                .is_empty(),
+            "被拒的发送不落收件箱"
         );
     }
 

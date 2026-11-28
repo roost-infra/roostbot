@@ -79,10 +79,22 @@ pub struct SendBody {
     /// 发送方随消息附带的上下文（前端契约）。
     ///
     /// 认识的只有 `{"type":"image","data":"data:<mime>;base64,…","description":…}`；
-    /// `skills` / `chart_selection` / 未知类型整项忽略（本批不处理，也不能因为
-    /// 多了一个类型就拒掉整条消息）。**未知字段容忍**：结构体只取自己认识的键。
+    /// `chart_selection` / 未知类型整项忽略（不能因为多了一个类型就拒掉整条消息）。
+    /// **未知字段容忍**：结构体只取自己认识的键。
+    ///
+    /// 注意 `{"type":"skills","name":…}` 这个上下文类型仍然**不处理**：消息级技能
+    /// 走下面独立的 `skills` 字段（带解析、校验与 400），不走上下文数组。
     #[serde(default)]
     pub additional_context: Option<Vec<serde_json::Value>>,
+    /// 本条消息要点名使用的技能（最多 3 个，见 [`crate::message_skills`]）。
+    ///
+    /// 解析顺序：工作区 `.agents/skills/<name>/SKILL.md` → 内置资产；两个地方都
+    /// 没有 → 400 `unknown_skill`。存在的技能正文会以一条**临时消息**追加在本轮
+    /// 历史尾部（不进 items、不进 prefix 缓存）。
+    ///
+    /// 缺省 / 空数组 = 不带技能：请求体与历史形状与从前完全一致。
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
 }
 
 /// `Idempotency-Key` 头的长度上限（防止一个头把唯一索引撑爆）。
@@ -110,7 +122,11 @@ pub async fn post_message(
         mode,
         attachments,
         additional_context,
+        skills,
     } = body.map_or_else(SendBody::default, |Json(body)| body);
+
+    // 技能名在**准入之前**归一化：4 个技能 / 非法名字直接 400，不建线程、不占槽位。
+    let skills = crate::message_skills::normalize_names(skills.as_deref())?;
 
     // 图片在**准入之前**解析/校验：坏图片直接 400，不建线程、不占回合槽位。
     // 字节先留在内存，真正落盘要等工作区解析出来（在 `turn::start_turn` 里）。
@@ -157,6 +173,7 @@ pub async fn post_message(
         mode,
         idempotency_key.as_deref(),
         images,
+        skills,
     )
     .await?;
 
@@ -802,6 +819,7 @@ mod image_tests {
             mode: None,
             attachments: None,
             additional_context,
+            skills: None,
         })
     }
 
@@ -941,5 +959,205 @@ mod image_tests {
         ));
         // 线程表本身没问题（首次发消息即创建）。
         assert!(stored.thread.is_some());
+    }
+}
+
+/// 消息级技能（`SendBody.skills`）的路由级验收：解析、400、以及"没有技能时不多一块"。
+#[cfg(test)]
+mod message_skill_tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use roostbot_core::{Env, Settings};
+    use roostbot_protocol::item::ItemKind;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::catalog::{FixedModelFactory, ModelCatalog};
+    use crate::demo_model::EchoModel;
+
+    const CATALOG: &str = r#"
+    {
+      "default": "echo",
+      "providers": {
+        "local": {"base_url": "", "api_key_env": "UNUSED"}
+      },
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
+      ]
+    }
+    "#;
+
+    fn state() -> AppState {
+        let settings = Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-skills-{}", Uuid::now_v7())),
+            market_base_url: None,
+            market_disabled: false,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        };
+        AppState::builder(settings, None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(Arc::new(FixedModelFactory::new(Arc::new(EchoModel))))
+            .build()
+    }
+
+    fn principal() -> Principal {
+        Principal {
+            user_id: "user-a".to_owned(),
+        }
+    }
+
+    fn body(skills: Option<Vec<&str>>) -> Json<SendBody> {
+        Json(SendBody {
+            message: Some("标一下 205".to_owned()),
+            model: None,
+            mode: None,
+            attachments: None,
+            additional_context: None,
+            skills: skills.map(|names| names.into_iter().map(str::to_owned).collect()),
+        })
+    }
+
+    async fn post(
+        state: &AppState,
+        thread_id: ThreadId,
+        body: Json<SendBody>,
+    ) -> Result<Response, ApiError> {
+        post_message(
+            State(state.clone()),
+            principal(),
+            Path(thread_id.to_string()),
+            HeaderMap::new(),
+            Some(body),
+        )
+        .await
+    }
+
+    /// 线上形状：`skills: ["chart-annotation"]` 被解析，缺省是 `None`（加性）。
+    #[test]
+    fn send_body_parses_the_skills_field() {
+        let parsed: SendBody = serde_json::from_value(json!({
+            "message": "hi",
+            "skills": ["chart-annotation", "morning-note"],
+        }))
+        .expect("解析请求体");
+        assert_eq!(
+            parsed.skills.as_deref(),
+            Some(&["chart-annotation".to_owned(), "morning-note".to_owned()][..])
+        );
+
+        let parsed: SendBody = serde_json::from_value(json!({ "message": "hi" })).expect("解析");
+        assert_eq!(parsed.skills, None, "缺省 = 不带技能");
+
+        // 未知字段仍然容忍：多一个键不能拒掉整条消息。
+        let parsed: SendBody = serde_json::from_value(json!({
+            "message": "hi",
+            "future_field": { "x": 1 },
+        }))
+        .expect("未知字段容忍");
+        assert_eq!(parsed.skills, None);
+    }
+
+    /// 未知技能：400 `unknown_skill`，且**不建线程**（被拒的发送不留写入）。
+    #[tokio::test]
+    async fn unknown_skill_is_400_and_leaves_no_thread() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let err = post(&state, thread_id, body(Some(vec!["no-such-skill"])))
+            .await
+            .expect_err("未知技能应 400");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.detail_json()["code"], "unknown_skill");
+        assert_eq!(err.detail_json()["skill"], "no-such-skill");
+        assert!(
+            matches!(
+                state.stores.thread.load(thread_id).await,
+                Err(roostbot_store::StoreError::NotFound(_))
+            ),
+            "被拒的请求不应留下线程"
+        );
+    }
+
+    /// 超过 3 个技能：400 `too_many_skills`。
+    #[tokio::test]
+    async fn more_than_three_skills_is_400() {
+        let state = state();
+        let err = post(
+            &state,
+            ThreadId::now(),
+            body(Some(vec![
+                "chart-annotation",
+                "morning-note",
+                "market-watch",
+                "company-profile",
+            ])),
+        )
+        .await
+        .expect_err("4 个技能应 400");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.detail_json()["code"], "too_many_skills");
+        assert_eq!(err.detail_json()["limit"], 3);
+    }
+
+    /// 合法技能：202、线程建起来，item 里只有用户这句话（技能正文不落 items）。
+    #[tokio::test]
+    async fn known_skill_is_accepted_and_not_persisted() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let response = post(
+            &state,
+            thread_id,
+            // 重复名字（大小写不同）去重后只剩一个，不触发 400。
+            body(Some(vec!["chart-annotation", "CHART-ANNOTATION"])),
+        )
+        .await
+        .expect("合法技能应被接受");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let stored = state.stores.thread.load(thread_id).await.expect("线程");
+        let user_text = stored
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("user item");
+        assert_eq!(user_text, "标一下 205");
+        assert!(
+            !stored.items.iter().any(|item| match &item.kind {
+                ItemKind::SystemMessage { text } => text.contains("<skill"),
+                ItemKind::UserMessage { text, .. } => text.contains("<skill"),
+                _ => false,
+            }),
+            "技能正文不进历史"
+        );
+    }
+
+    /// 不带技能：接受，历史里也没有技能块（与改动前一致）。
+    #[tokio::test]
+    async fn a_message_without_skills_is_unchanged() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let response = post(&state, thread_id, body(None))
+            .await
+            .expect("无技能消息应被接受");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let stored = state.stores.thread.load(thread_id).await.expect("线程");
+        assert!(stored.items.iter().any(
+            |item| matches!(&item.kind, ItemKind::UserMessage { text, .. } if text == "标一下 205")
+        ));
     }
 }
