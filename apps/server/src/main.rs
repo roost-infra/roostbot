@@ -39,13 +39,12 @@ async fn main() -> anyhow::Result<()> {
     let mut local_web_dir = None;
     if web_mode {
         let data_dir = std::env::var_os("ROOSTBOT_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("data"));
+            .map_or_else(|| PathBuf::from("data"), PathBuf::from);
         std::fs::create_dir_all(&data_dir).context("创建本地数据目录失败")?;
         settings.env = roostbot_core::Env::Dev;
-        settings.addr = "127.0.0.1:0".to_owned();
+        "127.0.0.1:0".clone_into(&mut settings.addr);
         settings.database_url = None;
-        settings.data_dir = data_dir.clone();
+        settings.data_dir.clone_from(&data_dir);
         roostbot_api::state::set_sqlite_path(Some(data_dir.join("roostbot.sqlite")));
         roostbot_api::auth::enable_local_anonymous();
         local_web_dir = Some(default_web_dir());
