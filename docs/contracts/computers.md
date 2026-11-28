@@ -141,7 +141,7 @@ name 合法（1..255，用户内唯一） → kind 在可用列表 → tier 被�
 
 **建行先落库**：`provider_ref` 还没有，但行必须有——否则起沙箱失败就没有账可查。
 
-### 3.3 桌面与浏览器（第一批：会话 / 截图；WS 下一批）
+### 3.3 桌面与浏览器（会话 / 截图 / WS 帧流 / 键鼠）
 
 ```
 GET  /computers/{id}/desktop/sessions        会话历史（最近 50 条，含已结束）
@@ -149,6 +149,7 @@ POST /computers/{id}/desktop/session         开会话 {role} → {session_id, t
 DELETE /computers/{id}/desktop/session/{sid} 关会话（end_reason="released"）
 POST /computers/{id}/desktop/takeover        接管（旧 control end_reason="taken_over"）
 POST /computers/{id}/desktop/screenshot      image/png（服务端 ≤2fps 缓存）
+GET  /ws/v1/computers/{id}/desktop           桌面帧流 + 键鼠回传（WS，ticket 鉴权）
 POST /computers/{id}/browser-quality         浏览器画质档位（仍 501 desktop_unsupported）
 ```
 
@@ -158,9 +159,54 @@ POST /computers/{id}/browser-quality         浏览器画质档位（仍 501 des
 是 `{session_id, ticket, ws_url, transport, role}`，`DesktopSessionSummary` 是
 `{session_id, role, started_at, ended_at, end_reason}`。
 
-本批 `transport="screenshot"`、`ws_url=""`（noVNC / WS 在下一批；**不编一个连不上的地址**）。
-没有桌面能力的部署 / 机器（docker、local、ssh，或未配置桌面运行时）返回
-**501 `desktop_unavailable`**，前端据此隐藏入口；不伪造截图 / 空 base64。
+`transport="screenshot"`、`ws_url="/ws/v1/computers/{id}/desktop"`（相对路径；
+浏览器按当前 origin 换 `ws` / `wss`）。没有桌面能力的部署 / 机器（docker、local、
+ssh，或未配置桌面运行时）返回 **501 `desktop_unavailable`**，前端据此隐藏入口；
+不伪造截图 / 空 base64。
+
+#### WS 协议
+
+握手凭据是 `POST .../desktop/session` 返回的 ticket，放在
+`Sec-WebSocket-Protocol: dsalpha.desktop, <ticket>`。**不接受 query token**：
+URL 会进代理 / Referer / 访问日志，而 subprotocol 只回选协议名。浏览器
+`WebSocket` 不能设置 `Authorization`，所以这是浏览器可用的唯一干净通道。
+服务端回选 `dsalpha.desktop`；ticket 缺失 / 过期 / 不匹配 → 升级前 **401
+`desktop_ticket_invalid`**。
+
+下行（JSON 文本帧）：
+
+```
+{type:"ready", session_id, role:"view|control", transport:"screenshot", fps:2}
+{type:"frame", png_b64, ts, width, height}   ≤2fps，latest-wins；与 REST 截图共享缓存
+{type:"ping", ts}                            15 秒一次；客户端回 pong
+{type:"pong", ts}
+{type:"error", code, message?}
+```
+
+上行（JSON 文本帧）：
+
+```
+{type:"mouse", action:"move|click|down|up", x, y, button?:"left|right|middle", double?}
+{type:"keyboard", action:"type|key|combo", text?|key?|keys?, modifiers?:["ctrl","alt","shift","cmd"]}
+{type:"pong"}
+```
+
+只有**活跃 control** 会话能注入输入；view 回 `desktop_read_only`，会话被释放 /
+接管后回 `desktop_session_ended` 并关闭。输入按每条连接 30 条/秒限流，坐标
+≤32767，文本 ≤2048 字符。Daytona computer_use 没有单独的 mouse-down/up 端点，
+`down` 记录位置、`up` 折叠成一次 click（不假装支持长按拖拽）。
+
+首帧到达即 `connected`；2fps 采集任务只覆盖一条待发帧，慢连接不会积压。
+WS 断开 → 会话以 `end_reason="disconnected"` 结束，control 立刻恢复给 agent。
+WS 连不上时前端回退到 `POST .../desktop/screenshot` 5 秒轮询（只读）。
+
+#### agent gate
+
+线程工作区绑定电脑时，agent 的 `run_command` / `execute_code` 在装配时套一层
+gate：这台电脑存在活跃 control 会话（人正在看/操作）时返回稳定 code
+`desktop_controlled_by_human`，工具**不执行**；用户释放、WS 断开或 control 空置
+10 分钟（`idle_timeout`）后自动恢复。拒绝与放行都写结构化审计日志
+（`target=roostbot::audit`，`event=desktop_agent_blocked|desktop_control_released`）。
 
 ### 3.4 SSH 自带机（`kind=ssh`）
 
@@ -199,6 +245,7 @@ GET  /computers/{id}/ssh                       该机器的连接信息（**不�
 | 桌面能力未实现（浏览器批次） | 501 | `desktop_unsupported` |
 | 没有桌面运行时 / 机器不支持桌面 | 501 | `desktop_unavailable` |
 | 已有 control 会话，需 takeover | 409 | `desktop_control_busy` |
+| WS ticket 缺失 / 过期 / 不匹配 | 401 | `desktop_ticket_invalid` |
 | host key 不一致 | 409 | `host_key_mismatch` |
 
 **所有 404 不区分"不存在"与"不是你的"**（不泄露存在性）。

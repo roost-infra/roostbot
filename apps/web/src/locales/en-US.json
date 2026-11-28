@@ -1610,7 +1610,9 @@
       "sleep": "Sleep",
       "wake": "Wake",
       "controlBusy": "Another browser has control of this desktop.",
-      "takeover": "Take over from other browser"
+      "takeover": "Take over from other browser",
+      "restFallback": "REST screenshot fallback",
+      "inputSurface": "Desktop input"
     },
     "computersDesc": "Your workspaces are folders on these machines. Starting or stopping one affects every workspace it holds.",
     "loading": "Loading computers",

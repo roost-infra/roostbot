@@ -631,6 +631,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             crate::agent_tools::deps(&state, thread_id).await,
         );
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
+        // 桌面 gate：用户正握着这台电脑的 control 时，agent 的写工具要拒绝。
+        // 工作区没绑电脑（本地 / 测试）时 gate 是透传，不改变既有行为。
+        let desktop_gate =
+            crate::desktop::DesktopAgentGate::for_workspace(&state, workspace_id).await;
         // 交棒等待上限。引擎的工具超时**必须**比它长，否则命令会变成没人收口的孤儿。
         let command_wait = wait_from_env();
         let mut engine_tool_timeout = None;
@@ -663,7 +667,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             if run_command_preapproved {
                 tool = tool.with_prompt_preapproved();
             }
-            registry.register(Arc::new(tool));
+            let tool: Arc<dyn roostbot_agent::tool::Tool> = Arc::new(tool);
+            registry.register(desktop_gate.wrap(tool));
 
             // PTC（批次 13）：先注册"还没接工具面"的实例，等 `narrow_tools` 之后再
             // 用它自己的快照重装配——SDK 只导出**本回合真正允许**的工具。
@@ -671,7 +676,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             if let Some(runs) = state.ptc_runs.clone() {
                 code = code.with_runs(runs);
             }
-            registry.register(Arc::new(code));
+            let code: Arc<dyn roostbot_agent::tool::Tool> = Arc::new(code);
+            registry.register(desktop_gate.wrap(code));
 
             // 引擎的工具超时必须同时覆盖交棒等待与 PTC 的最大时长（900s），
             // 否则一段 10 分钟的脚本会先被引擎的 timeout 带走（没人收口账本）。
@@ -733,7 +739,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             if let Some(runs) = state.ptc_runs.clone() {
                 code = code.with_runs(runs);
             }
-            toolset.register(Arc::new(code));
+            // 二次装配会覆盖第一次注册的实例（同名）；gate 必须一起重套，
+            // 否则 PTC 的 SDK 路径就绕过了人持有 control 时的拒绝。
+            let code: Arc<dyn roostbot_agent::tool::Tool> = Arc::new(code);
+            toolset.register(desktop_gate.wrap(code));
         }
         // 流式指标的工具计时：必须在**所有注册之后**（内置 / 窄化 / direct / PTC 二次装配），
         // 否则后注册的工具不会进 `tool_ms`。只换一层装饰器，工具面签名与语义不变。

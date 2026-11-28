@@ -1,11 +1,11 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/Computers/desktopApi.ts 的 DesktopSession，不是从后端生成）。`POST .../desktop/session` 与 `POST .../desktop/takeover` 共用这一形状；前端 requestDesktop 直接读 data。本批 transport 只有 screenshot、ws_url 是空串（WS 下一批做，后端不编连不上的地址）。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Computers/desktopApi.ts 的 DesktopSession，不是从后端生成）。`POST .../desktop/session` 与 `POST .../desktop/takeover` 共用这一形状；前端 requestDesktop 直接读 data。transport 仍只有 screenshot（WS 帧流也是截图，不是 noVNC）；ws_url 是**相对路径**模板，前端 desktopSocketAddress 按当前 origin 换 ws/wss。",
   "endpoint": "POST /api/v1/computers/{computer_id}/desktop/session",
   "source": "apps/web/src/pages/Computers/desktopApi.ts::DesktopSession（requestDesktop）",
   "required": {
     "session_id": "01900000-0000-7000-8000-000000000001",
     "ticket": null,
-    "ws_url": "",
+    "ws_url": "/ws/v1/computers/{computer_id}/desktop",
     "transport": "screenshot",
     "role": "view"
   },

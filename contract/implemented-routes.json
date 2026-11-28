@@ -1377,6 +1377,10 @@
   },
   {
     "method": "GET",
+    "path": "/ws/v1/computers/{computer_id}/desktop"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/computers/{computer_id}/desktop/sessions"
   },
   {

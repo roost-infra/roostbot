@@ -13,6 +13,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Json;
@@ -20,19 +21,22 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use roostbot_api::{AppState, ModelCatalog, router};
 use roostbot_core::{ComputerId, Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
 use roostbot_exec::SandboxHandle;
 use roostbot_protocol::Thread;
 use roostbot_protocol::item::ThreadSettings;
-use roostbot_sandbox::{DesktopError, DesktopRuntime, DesktopStatus};
+use roostbot_sandbox::{DesktopError, DesktopInput, DesktopRuntime, DesktopStatus};
 use roostbot_store::{
     ChartAnnotation, CommentSide, ComputerKind, ComputerStatus, DesktopRole, NewCodeReview,
     NewCodeReviewComment, NewComputer, NewDesktopSession, NewPlugin, NewSubAgent, PluginManifest,
     ResourceTier, SubAgentStatus,
 };
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -1851,7 +1855,17 @@ impl DesktopRuntime for FakeDesktop {
         if self.screenshot_fails {
             return Err(DesktopError::Failed("fake: 截图失败".to_owned()));
         }
-        Ok(b"\x89PNG\r\n\x1a\n".to_vec())
+        // 合法 PNG 头（WS 帧流要从 IHDR 读宽高才发帧；纯 8 字节魔数会被丢弃）。
+        Ok(tiny_png(640, 480))
+    }
+
+    /// 契约测试不断言注入内容；WS 输入有独立的集成测试。
+    async fn input(
+        &self,
+        _handle: &SandboxHandle,
+        _input: &DesktopInput,
+    ) -> Result<(), DesktopError> {
+        Ok(())
     }
 }
 
@@ -1878,7 +1892,7 @@ async fn desktop_sessions_response_matches_fixture() {
 }
 
 /// `POST .../desktop/session`：`DesktopSession` 的 5 个键（transport=screenshot、
-/// ws_url 为空串，WS 下一批才做）。
+/// ws_url 是相对路径，前端自己换 ws/wss）。
 #[tokio::test]
 async fn desktop_session_response_matches_fixture() {
     let harness = Harness::with_desktop_runtime(Arc::new(FakeDesktop {
@@ -1901,7 +1915,11 @@ async fn desktop_session_response_matches_fixture() {
         json!("screenshot"),
         "本批只有截图: {body}"
     );
-    assert_eq!(body["ws_url"], json!(""), "WS 未做，不编地址: {body}");
+    assert_eq!(
+        body["ws_url"],
+        json!(format!("/ws/v1/computers/{computer_id}/desktop")),
+        "ws_url 是相对路径，前端自己换 ws/wss: {body}"
+    );
     assert!(
         body["ticket"]
             .as_str()
@@ -1909,6 +1927,134 @@ async fn desktop_session_response_matches_fixture() {
         "ticket 是 base64url 原文: {body}"
     );
     assert_fixture("desktop_session", &body);
+}
+
+/// 640x480 的 PNG 头（只写到 IHDR；帧流只解析尺寸，像素不是契约测试关心的事）。
+fn tiny_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+    bytes
+}
+
+/// 从 WS 里读一条指定 `type` 的 JSON 文本帧（跳过交错到达的其他帧）。
+async fn next_ws_json(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    expected: &str,
+) -> Value {
+    for _ in 0..20 {
+        let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .expect("WS 读超时")
+            .expect("WS 已关闭")
+            .expect("WS 读错误");
+        if let Message::Text(text) = message {
+            let value: Value = serde_json::from_str(text.as_str()).expect("WS JSON");
+            if value["type"] == json!(expected) {
+                return value;
+            }
+        }
+    }
+    panic!("没有等到 {expected} 帧");
+}
+
+/// `GET /ws/v1/computers/{id}/desktop`：WS 握手**不带** `Authorization`
+/// （浏览器的 `WebSocket` 不能设请求头），ticket 走 `Sec-WebSocket-Protocol`。
+///
+/// 契约：坏 ticket 在**升级前** 401；有效 ticket 先 `ready` 再首帧（宽高来自
+/// PNG 的 IHDR）；断开后会话以 `end_reason="disconnected"` 结束，control 恢复。
+#[tokio::test]
+async fn desktop_ws_handshake_uses_the_ticket_and_cleans_up_on_close() {
+    let harness = Harness::with_desktop_runtime(Arc::new(FakeDesktop {
+        screenshot_fails: false,
+    }));
+    let owner = harness.user_id().await;
+    let computer_id = harness.seed_desktop_computer(&owner).await;
+
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{computer_id}/desktop/session"),
+            Some(json!({ "role": "control" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ticket = body["ticket"].as_str().expect("ticket").to_owned();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定回环端口");
+    let addr = listener.local_addr().expect("取端口");
+    let app = harness.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("ws://{addr}/ws/v1/computers/{computer_id}/desktop");
+
+    // 1) 没有 ticket：升级前 401（不是 101 之后再关）。
+    let error = tokio_tungstenite::connect_async(&url).await.unwrap_err();
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("缺 ticket 必须是 401，实际 {other:?}"),
+    }
+
+    // 2) 有效 ticket：服务端回选协议名；不带 Authorization 也能升级。
+    let mut request = url.as_str().into_client_request().expect("WS URL");
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("dsalpha.desktop, {ticket}")
+            .parse()
+            .expect("协议头"),
+    );
+    let (mut socket, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("握手");
+    assert_eq!(
+        response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok()),
+        Some("dsalpha.desktop"),
+        "只回选协议名，不回显 ticket"
+    );
+    let ready = next_ws_json(&mut socket, "ready").await;
+    assert_eq!(ready["role"], json!("control"), "{ready}");
+    assert_eq!(ready["fps"], json!(2), "{ready}");
+    let frame = next_ws_json(&mut socket, "frame").await;
+    assert_eq!(frame["width"], json!(640), "{frame}");
+    assert_eq!(frame["height"], json!(480), "{frame}");
+    assert!(
+        frame["png_b64"].as_str().is_some_and(|raw| !raw.is_empty()),
+        "首帧必须带 PNG: {frame}"
+    );
+
+    // 3) 断开 → 会话落 disconnected。
+    drop(socket);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (status, sessions) = harness
+            .send(
+                "GET",
+                &format!("/api/v1/computers/{computer_id}/desktop/sessions"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sessions}");
+        if sessions[0]["end_reason"] == json!("disconnected") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "WS 断开后没有落 disconnected: {sessions}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.abort();
 }
 
 /// 没有桌面运行时：会话 / takeover / 截图一律 501 `desktop_unavailable`。

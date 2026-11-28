@@ -1658,7 +1658,9 @@
       "sleep": "休眠",
       "wake": "唤醒",
       "controlBusy": "另一个浏览器正在控制这个桌面。",
-      "takeover": "从另一个浏览器接管"
+      "takeover": "从另一个浏览器接管",
+      "restFallback": "REST 截图回退",
+      "inputSurface": "桌面输入"
     },
     "computersDesc": "工作区是这些计算机上的文件夹。启动或停止一台计算机，它上面的所有工作区都会跟着变。",
     "loading": "正在加载计算机",

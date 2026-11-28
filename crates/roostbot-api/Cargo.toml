@@ -70,3 +70,6 @@ thiserror = { workspace = true }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# WS 集成测试的客户端：与服务端共用 tungstenite 的帧类型，但只在本 crate 的
+# dev-dependencies 里出现（生产不依赖客户端）。
+tokio-tungstenite = "0.29"
