@@ -21,7 +21,8 @@ const BASE: &str = r#"你是 roostbot 的智能体，在一个工作区里替用
 ## 你能做什么
 - 读写工作区里的文件：`read_file` / `write_file` / `list_dir`（路径都相对工作区根目录）。
 - 执行命令或代码（当这个部署配置了执行面时）：`run_command` / `execute_code`。
-- 使用已装配的技能：它们是 `.agents/skills` 下的说明文件，按需读。
+- 使用已装配的技能：清单里标「内置」的没有工作区文件，用 `load_skill` 取正文；
+  其余技能是 `.agents/skills` 下的说明文件，按需读。
 - 与用户对话；用户可能在任何一轮插话或打断你。
 
 ## 你**有**记忆
@@ -96,6 +97,15 @@ mod tests {
             "必须告诉模型工作区记忆在哪"
         );
         assert!(!text.contains('%'), "占位符必须全部替换");
+    }
+
+    /// 内置技能没有工作区文件：基础提示必须给出 `load_skill` 这一条取正文的路。
+    #[test]
+    fn base_tells_the_model_to_load_builtin_skills() {
+        let text = base();
+        assert!(text.contains("load_skill"), "{text}");
+        assert!(text.contains("内置"), "{text}");
+        assert!(text.contains(SKILLS), "工作区技能的路径不能丢");
     }
 
     #[test]

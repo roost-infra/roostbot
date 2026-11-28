@@ -1,8 +1,11 @@
 //! 技能清单的渲染，以及"清单变了怎么进历史"（T7a 第 5 条 / T8b）。
 //!
 //! 为什么是**清单**而不是正文：技能是"读完才加载"的东西（`docs/design/skills-alignment.md`），
-//! 每回合把所有 SKILL.md 塞进上下文会烧掉整个窗口；清单只含"有哪些、怎么用"，
-//! 正文由模型在需要时用 `read_file` 读 `.agents/skills/<name>/SKILL.md`。
+//! 每回合把所有 SKILL.md 塞进上下文会烧掉整个窗口；清单只含"有哪些、怎么用"。
+//! 正文的取法按来源分两条：用户/工作区/agent 自装的技能在
+//! `.agents/skills/<name>/SKILL.md`，用 `read_file` 读；平台内置技能**没有工作区
+//! 文件**（见 `platform_skills`），只能用 `load_skill` 取。清单因此要给内置项
+//! 一个可识别的标记（[`SkillPromptSource`]），否则模型会去一个空目录里找正文。
 //!
 //! 三条硬要求：
 //! 1. **纯函数渲染**：清单只含 `name + description`（外加固定的用法说明），排序固定，
@@ -28,11 +31,27 @@ use sha2::{Digest, Sha256};
 /// 语义一致：后来者生效，但历史仍然可回放）。
 pub const SKILLS_CLEARED: &str = "可用技能（Skills）：当前没有可用技能。\n";
 
+/// 技能正文从哪一层来。
+///
+/// 清单里只区分两类，因为这是模型**取正文的方式**的差异：工作区技能有文件，
+/// 内置技能没有（只能 `load_skill`）。用户级与工作区级 DB 行、agent 自装都落在
+/// 工作区文件里，对模型来说是同一种拿法，不需要再细分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillPromptSource {
+    /// 用户/工作区 DB 技能或 agent 自装：正文在 `.agents/skills` 下。
+    #[default]
+    Workspace,
+    /// 平台内置：正文编在二进制里，用 `load_skill` 取。
+    Platform,
+}
+
 /// 清单里的一项：只有列表需要的信息，没有正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillPromptEntry {
     pub name: String,
     pub description: String,
+    /// 正文来源（决定模型该读文件还是调 `load_skill`）。
+    pub source: SkillPromptSource,
 }
 
 impl SkillPromptEntry {
@@ -42,14 +61,27 @@ impl SkillPromptEntry {
         Self {
             name: record.name.clone(),
             description: record.description.clone().unwrap_or_default(),
+            source: SkillPromptSource::Workspace,
         }
     }
 
+    /// 工作区里的技能（用户/工作区 DB、agent 自装）。
     #[must_use]
     pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
+            source: SkillPromptSource::Workspace,
+        }
+    }
+
+    /// 平台内置技能：没有工作区文件，正文用 `load_skill` 取。
+    #[must_use]
+    pub fn platform(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            source: SkillPromptSource::Platform,
         }
     }
 }
@@ -73,12 +105,16 @@ pub fn render_skills_prompt(entries: &[SkillPromptEntry]) -> Option<String> {
 
     let mut text = String::from(
         "可用技能（Skills）\n\
-         下列技能以文件形式在工作区里。需要时先读 `.agents/skills/<name>/SKILL.md`，\n\
+         下列技能里标「内置」的没有工作区文件：需要时用 `load_skill` 取正文。\n\
+         其余技能以文件形式在工作区里：先读 `.agents/skills/<name>/SKILL.md`，\n\
          再按其中说明操作（脚本与参考资料在同目录下）。\n",
     );
     for entry in sorted {
         text.push_str("- ");
         text.push_str(&entry.name);
+        if entry.source == SkillPromptSource::Platform {
+            text.push_str("（内置）");
+        }
         if entry.description.is_empty() {
             text.push('\n');
         } else {
@@ -165,6 +201,41 @@ mod tests {
         // 固定用法说明不随内容变化。
         assert!(first.contains("SKILL.md"), "{first}");
         assert!(render_skills_prompt(&[]).is_none());
+    }
+
+    #[test]
+    fn platform_entries_are_marked_and_point_at_load_skill() {
+        let entries = vec![
+            SkillPromptEntry::new("review", "代码审查"),
+            SkillPromptEntry::platform("market-watch", "盯盘"),
+        ];
+        let text = render_skills_prompt(&entries).expect("有技能就有清单");
+        assert!(text.contains("- market-watch（内置）: 盯盘"), "{text}");
+        assert!(
+            text.contains("- review: 代码审查"),
+            "工作区技能不带内置标记: {text}"
+        );
+        assert!(
+            text.contains("load_skill"),
+            "清单必须告诉模型内置技能怎么取正文: {text}"
+        );
+    }
+
+    /// 渲染层的兜底：同名两项同时进来时只保留先到的那条（内置项不多出一行）。
+    ///
+    /// 正常路径在 `turn_skill_prompt` 里就去掉了被遮住的内置项；这里钉住的是
+    /// "去重规则与来源标记不打架"——否则模型会同时看到"[内置] 用 load_skill"
+    /// 与"读工作区文件"两条相反指令。
+    #[test]
+    fn workspace_entry_wins_when_same_name_reaches_the_renderer() {
+        let entries = vec![
+            SkillPromptEntry::new("market-watch", "用户版"),
+            SkillPromptEntry::platform("market-watch", "内置版"),
+        ];
+        let text = render_skills_prompt(&entries).expect("有技能就有清单");
+        assert_eq!(text.matches("- market-watch").count(), 1, "{text}");
+        assert!(text.contains("- market-watch: 用户版"), "{text}");
+        assert!(!text.contains("market-watch（内置）"), "{text}");
     }
 
     #[test]

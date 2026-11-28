@@ -625,6 +625,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         {
             registry = roostbot_tools::with_fs_tools(registry, fs);
         }
+        // 技能正文（issue #56）：清单只列名字，标「内置」的技能没有工作区文件，
+        // 只能按名字取正文。解析器绑定这一轮的身份与白名单；线程/工作区读不到
+        // 时不注册（没有解析能力比读到别人的技能安全）。
+        if let Some(catalog) =
+            crate::skill_catalog::for_thread(&state, thread_id, bot_owner.as_deref(), &bot_skills)
+                .await
+        {
+            registry = roostbot_tools::with_skill_tools(
+                registry,
+                roostbot_tools::SkillToolsDeps::enabled(catalog),
+            );
+        }
         // 核心工具（自唤醒 / 状态 / 知识 / 房间 / 制品）：能力缺失的一族不注册。
         let registry = roostbot_tools::with_agent_tools(
             registry,
@@ -896,7 +908,12 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     });
 }
 
-/// 回合开始时的技能准备：物化到磁盘 + 收集清单（T7a / T8b）。
+/// 回合开始时的技能准备：物化到磁盘 + 收集清单（T7a / T8b / issue #56）。
+///
+/// 清单三层合并：用户 DB → 工作区 DB → agent 自装（物化目录），最后补**平台内置**。
+/// 平台技能不物化（见 `platform_skills` 的模块文档），只以 `name + description`
+/// 出现在清单里并标「内置」；正文由模型用 `load_skill` 取。同名时上层遮住内置
+/// （与 `GET /skills` 同一条 shadow 语义，停用行也遮）。
 ///
 /// 两件事都**尽力而为**：读不到工作区、物化失败都只少一份清单，不拦回合。
 ///
@@ -957,8 +974,13 @@ async fn turn_skill_prompt(
         .map(crate::skills_prompt::SkillPromptEntry::from_record)
         .collect();
     // agent 自装：没有 DB 行，从物化目录里发现（描述来自 SKILL.md frontmatter）。
+    let agent_skills = crate::skills_sync::list_agent_skills(&root, &managed);
+    // 遮住内置技能的名字：DB 行（**含停用的**）与 agent 自装目录。与 `GET /skills`
+    // 同一条规则——停用不是不存在，只是没启用；它下面那一层仍然不能漏出来。
+    let mut shadowed = managed;
+    shadowed.extend(agent_skills.iter().map(|meta| meta.name.to_lowercase()));
     entries.extend(
-        crate::skills_sync::list_agent_skills(&root, &managed)
+        agent_skills
             .into_iter()
             .filter(|meta| permits(&meta.name))
             .map(|meta| {
@@ -966,6 +988,18 @@ async fn turn_skill_prompt(
                     meta.name,
                     meta.description.unwrap_or_default(),
                 )
+            }),
+    );
+    // 平台内置：没有工作区文件，只能 `load_skill` 取正文。同名时用户/工作区/agent
+    // 优先（`shadowed`），行为与 `platform_skills::json` 的 shadow 语义一致；
+    // `bots.skills` 白名单同样收窄这一层。
+    entries.extend(
+        crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .filter(|skill| !shadowed.contains(&skill.name.to_lowercase()))
+            .filter(|skill| permits(skill.name))
+            .map(|skill| {
+                crate::skills_prompt::SkillPromptEntry::platform(skill.name, skill.description())
             }),
     );
     Some(entries)
@@ -1430,6 +1464,134 @@ mod tests {
         );
     }
 
+    /// issue #56：会话 system 的技能清单必须包含平台内置技能，并说清「内置」的
+    /// 正文没有工作区文件、要用 `load_skill` 取。
+    ///
+    /// 这是 bug 的直接验收：之前清单只合 DB + agent 自装，模型看到的是空目录。
+    #[tokio::test]
+    async fn session_system_lists_platform_skills_as_builtin() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let items = system_items(&store, thread_id).await;
+        assert_eq!(items.len(), 1, "会话级 system 只写一次");
+        let text = &items[0];
+        assert!(
+            text.contains("- market-watch（内置）:"),
+            "内置技能必须在清单里: {text}"
+        );
+        assert!(
+            text.contains("- morning-note（内置）:"),
+            "清单要覆盖全部内置技能: {text}"
+        );
+        assert!(
+            text.contains("load_skill"),
+            "内置技能没有工作区文件，清单必须给出取正文的工具: {text}"
+        );
+        // 数量 = 资产数：没有 DB / agent 技能时，44 个内置项全部出现。
+        let builtin = text
+            .lines()
+            .filter(|line| line.starts_with("- ") && line.contains("（内置）"))
+            .count();
+        assert_eq!(
+            builtin,
+            crate::platform_skills::PLATFORM_SKILLS.len(),
+            "内置项一个都不能少: {text}"
+        );
+    }
+
+    /// issue #56：同名用户技能遮住内置项（与 `GET /skills` 的 shadow 语义一致）。
+    #[tokio::test]
+    async fn user_skill_shadows_the_platform_entry() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+        state
+            .stores
+            .skills
+            .create(
+                NewSkill::new("user-a", None, "market-watch", "正文")
+                    .with_description(Some("用户自己的盘面监视".to_owned())),
+            )
+            .await
+            .expect("建同名用户技能");
+
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let items = system_items(&store, thread_id).await;
+        let text = &items[0];
+        assert!(
+            text.contains("- market-watch: 用户自己的盘面监视"),
+            "用户技能顶替内置项: {text}"
+        );
+        assert!(
+            !text.contains("market-watch（内置）"),
+            "被遮住的内置项不能再出现: {text}"
+        );
+        assert!(
+            text.contains("- morning-note（内置）:"),
+            "其它内置项不受影响: {text}"
+        );
+        let builtin = text
+            .lines()
+            .filter(|line| line.starts_with("- ") && line.contains("（内置）"))
+            .count();
+        assert_eq!(
+            builtin,
+            crate::platform_skills::PLATFORM_SKILLS.len() - 1,
+            "恰好少一个内置项: {text}"
+        );
+    }
+
     /// issue #26 ①：投资画像进会话级 system，且只在内容变化时追加。
     ///
     /// 验收三点：
@@ -1472,11 +1634,15 @@ mod tests {
             .await
             .expect("建线程");
 
-        // 没设置：头部就是基础提示，没有空小节。
+        // 没设置：头部是基础提示 + 技能清单（平台内置恒在），没有空画像小节。
         sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let first = system_items(&store, thread_id).await;
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0], crate::system_prompt::render(None));
+        assert!(first[0].starts_with(&crate::system_prompt::base()));
+        assert!(
+            first[0].contains("- market-watch（内置）:"),
+            "平台技能清单在头部里: {first:?}"
+        );
         assert!(!first[0].contains("用户投资画像"));
 
         // 设置画像：第二条 system 带上画像，第一条头部不改。
@@ -1745,6 +1911,119 @@ mod tests {
                 "tool_call_id": null,
             })],
             "没有技能时消息形状必须与改动前完全一致"
+        );
+    }
+
+    /// issue #56：工作区可读的回合真的把 `load_skill` 广告给模型。
+    ///
+    /// 装配点在 `spawn_run`（不是 `skill_catalog` 的单测里）：这里跑一次真实回合，
+    /// 直接看模型请求里的工具签名，避免"解析器写好了但没接线"。
+    #[tokio::test]
+    async fn load_skill_is_registered_for_a_workspace_turn() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("好".to_owned()),
+            ..ModelResponse::default()
+        }]));
+
+        start(&state, thread_id, "看看盘", 1, Vec::new(), model.clone()).await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        let names: Vec<&str> = requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"load_skill"),
+            "工作区回合必须注册 load_skill: {names:?}"
+        );
+        let spec = requests[0]
+            .tools
+            .iter()
+            .find(|tool| tool.name == "load_skill")
+            .expect("工具签名");
+        assert!(
+            spec.parameters
+                .get("properties")
+                .and_then(|properties| properties.get("name"))
+                .is_some(),
+            "参数必须是 name: {}",
+            spec.parameters
+        );
+    }
+
+    /// 能力缺失（工作区读不到）时**不**广告 `load_skill`：与文件工具同一条纪律——
+    /// 没有解析能力比拿错身份去读技能安全。
+    #[tokio::test]
+    async fn load_skill_is_not_registered_without_a_workspace() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        // 线程指向一个没有登记的工作区：`for_thread` 与 `turn_workspace_fs` 都会失败。
+        let workspace = home_workspace(&state, "user-a");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("好".to_owned()),
+            ..ModelResponse::default()
+        }]));
+
+        start(&state, thread_id, "看看盘", 1, Vec::new(), model.clone()).await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        let names: Vec<&str> = requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert!(
+            !names.contains(&"load_skill"),
+            "没有工作区时不该注册 load_skill: {names:?}"
         );
     }
 

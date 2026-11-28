@@ -5,8 +5,9 @@
 //! 增减工具不应该触碰调度代码。
 //!
 //! 目前有：多 agent 协作四件套（见 `subagent`）、回合计划（见 `plan`）、
-//! 文件读写三件套（见 `fs`）、bot 与交棒四件套（见 `bots`），以及把多个后端
-//! 挂成一棵树的 [`CompositeFs`]（记忆 = 文件系统挂载点）。
+//! 文件读写三件套（见 `fs`）、bot 与交棒四件套（见 `bots`）、按名字取技能正文
+//! （见 `skills`），以及把多个后端挂成一棵树的 [`CompositeFs`]
+//! （记忆 = 文件系统挂载点）。
 
 pub mod agent;
 pub mod bots;
@@ -16,6 +17,7 @@ pub mod exec;
 pub mod fs;
 pub mod market;
 pub mod plan;
+pub mod skills;
 pub mod subagent;
 
 pub use agent::{
@@ -63,6 +65,10 @@ pub use market::{
     MarketToolsDeps, market_tools, with_market_tools,
 };
 pub use plan::{PlanState, UpdatePlan};
+pub use skills::{
+    LOAD_SKILL_TOOL, LoadSkill, LoadSkillArgs, SkillCatalog, SkillDocument, SkillSource,
+    SkillToolsDeps, with_skill_tools,
+};
 pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
 
 use std::sync::Arc;

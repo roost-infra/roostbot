@@ -88,6 +88,7 @@ pub mod runs;
 pub mod sandbox;
 pub mod secrets;
 pub mod signing;
+mod skill_catalog;
 pub mod skills_fs;
 pub mod skills_prompt;
 pub mod skills_sync;
