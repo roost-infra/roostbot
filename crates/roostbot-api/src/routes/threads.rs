@@ -35,6 +35,10 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
         post(post_message)
     }),
+    // retry（issue #122，ADR 0023）：新 turn 从失败 turn 的历史继续跑。
+    route(Method::POST, "/api/v1/threads/{thread_id}/retry", || {
+        post(post_retry)
+    }),
     route(Method::GET, "/api/v1/threads/{thread_id}", || {
         get(get_thread)
     }),
@@ -191,6 +195,172 @@ pub async fn post_message(
                 .expect("location 是合法头值"),
         );
     }
+    Ok(response)
+}
+
+/// `POST /api/v1/threads/{thread_id}/retry` 的请求体（issue #122，ADR 0023）。
+///
+/// `run_id` 可选：给了就必须是线程**最新**一次 run（过期的点击回 409
+/// `retry_stale`）；省略时用最新一次。前端旧 body 里的 `workspace_id` /
+/// `llm_model` / `additional_context` 等字段不认识就忽略（serde 默认行为），
+/// 其中附件 / widget 上下文 P0 不收（ADR 0023「代价」）。
+#[derive(Debug, Default, Deserialize)]
+pub struct RetryBody {
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+/// retry 的 409：稳定 code + 定位信息。
+fn retry_conflict(thread_id: ThreadId, code: &str, extra: serde_json::Value) -> ApiError {
+    let mut detail = json!({
+        "code": code,
+        "thread_id": thread_id.to_string(),
+    });
+    if let (Some(detail), Some(extra)) = (detail.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            detail.insert(key.clone(), value.clone());
+        }
+    }
+    ApiError::conflict_with(detail)
+}
+
+/// `POST /api/v1/threads/{thread_id}/retry`
+///
+/// 202 + `Content-Location: /api/v1/runs/{run_id}`。新 turn **不写** user item：
+/// 模型从失败 turn 已落库的历史继续跑（ADR 0023）。
+pub async fn post_retry(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(thread_id): Path<String>,
+    body: Option<Json<RetryBody>>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    let requested_run = body
+        .and_then(|Json(body)| body.run_id)
+        .map(|raw| {
+            raw.trim()
+                .parse::<RunId>()
+                .map_err(|_| ApiError::BadRequest(format!("run_id 不是合法 UUID: {raw}")))
+        })
+        .transpose()?;
+
+    // 归属 / 存在性：与 messages 一致，别人的线程与已删线程一律 404。
+    let stored = state.stores.thread.load_thread(thread_id).await?;
+    if stored.is_none() || state.stores.thread.deleted(thread_id).await? {
+        return Err(crate::turn::thread_not_found(thread_id));
+    }
+    if state.stores.thread.owner(thread_id).await?.as_deref() != Some(principal.user_id.as_str()) {
+        return Err(crate::turn::thread_not_found(thread_id));
+    }
+
+    // 线程正忙：retry 不和正在跑的回合抢（也不进收件箱——它是失败之后的动作）。
+    if state.stores.thread.running_run(thread_id).await?.is_some() {
+        return Err(ApiError::TurnInProgress { thread_id });
+    }
+
+    let latest = state
+        .stores
+        .thread
+        .latest_run(thread_id)
+        .await?
+        .ok_or_else(|| retry_conflict(thread_id, "retry_no_run", json!({})))?;
+    if let Some(requested) = requested_run
+        && requested != latest.run_id
+    {
+        return Err(retry_conflict(
+            thread_id,
+            "retry_stale",
+            json!({
+                "run_id": requested.to_string(),
+                "latest_run_id": latest.run_id.to_string(),
+            }),
+        ));
+    }
+    if latest.status != TurnStatus::Failed {
+        return Err(retry_conflict(
+            thread_id,
+            "retry_not_failed",
+            json!({
+                "run_id": latest.run_id.to_string(),
+                "status": match latest.status {
+                    TurnStatus::Running => "running",
+                    TurnStatus::Completed => "completed",
+                    TurnStatus::Failed => "failed",
+                    TurnStatus::Cancelled => "cancelled",
+                    TurnStatus::Interrupted => "interrupted",
+                },
+            }),
+        ));
+    }
+    let retried_turn = latest.turn_id.ok_or_else(|| {
+        retry_conflict(
+            thread_id,
+            "retry_no_turn",
+            json!({ "run_id": latest.run_id.to_string() }),
+        )
+    })?;
+    // 失败 turn 必须有一条可回放的 user 输入；retry 自己的 turn 没有 user item，
+    // 由 `retry_of_turn_id` 放行（否则一条重试链只能重试一次）。
+    let has_prompt = state
+        .stores
+        .thread
+        .turn_prompt(thread_id, retried_turn)
+        .await?
+        .is_some();
+    if !has_prompt && latest.retry_of_turn_id.is_none() {
+        return Err(retry_conflict(
+            thread_id,
+            "retry_no_prompt",
+            json!({
+                "run_id": latest.run_id.to_string(),
+                "turn_id": retried_turn.to_string(),
+            }),
+        ));
+    }
+
+    let started = crate::turn::start_turn(
+        &state,
+        crate::turn::StartTurn::retry(thread_id, principal.user_id.clone(), retried_turn),
+    )
+    .await;
+    let started = match started {
+        Ok(started) => started,
+        Err(ApiError::TurnInProgress { thread_id: tid }) => {
+            // 并发区分：撞 `runs_retry_of_turn` = 同一个 turn 已经被另一个请求
+            // 重试（回已存在的 run_id）；否则就是线程忙。
+            match state
+                .stores
+                .thread
+                .retry_run_for_turn(thread_id, retried_turn)
+                .await?
+            {
+                Some(existing) => {
+                    return Err(retry_conflict(
+                        thread_id,
+                        "retry_already_started",
+                        json!({
+                            "run_id": existing.to_string(),
+                            "retry_of": retried_turn.to_string(),
+                        }),
+                    ));
+                }
+                None => return Err(ApiError::TurnInProgress { thread_id: tid }),
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    let body = json!({
+        "run_id": started.run_id.to_string(),
+        "turn_id": started.turn_id.to_string(),
+        "retry_of": retried_turn.to_string(),
+    });
+    let mut response = (StatusCode::ACCEPTED, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_LOCATION,
+        HeaderValue::from_str(&format!("/api/v1/runs/{}", started.run_id))
+            .expect("location 是合法头值"),
+    );
     Ok(response)
 }
 
@@ -771,6 +941,7 @@ mod seq_tests {
             started_at: chrono::Utc::now(),
             finished_at: None,
             usage: None,
+            retry_of_turn_id: None,
         };
         let view = run_view(&run);
         assert_eq!(
@@ -814,6 +985,7 @@ mod seq_tests {
             started_at: chrono::Utc::now(),
             finished_at: None,
             usage: Some(roostbot_db::repo::runs::usage_json(&usage)),
+            retry_of_turn_id: None,
         };
         let view = run_view(&run);
         assert_eq!(view["usage"]["steps"], 7);

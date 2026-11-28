@@ -20,7 +20,7 @@ use roostbot_protocol::ItemKind;
 
 use super::tail_window;
 use super::{
-    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, NewRunWait, PageCursor, ReapedRun, RunWait,
+    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, LatestRun, NewRunWait, PageCursor, ReapedRun, RunWait,
     RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary,
     ThreadUsageFacts, TurnRun,
 };
@@ -71,6 +71,20 @@ struct MemoryThread {
     /// 否则重放会把 token 加两遍。`None` 也保留：它让「有回合但没有用量」
     /// 的失败路径在聚合里仍占一个位置（turns 与 run 数对得上）。
     usages: Vec<(RunId, Option<roostbot_core::Usage>)>,
+    /// run 账本（对应 PG 的 `runs` 行）。按开始顺序保存，`latest_run` 取最后一条。
+    ///
+    /// 只记 retry 需要的最小字段：没有它，内存实现无法回答「最新一次尝试是
+    /// 哪个、失没失败、重试的是哪个 turn」（issue #122）。
+    runs: Vec<MemoryRun>,
+}
+
+/// 内存里的 run 账本行（PG `runs` 的投影）。
+#[derive(Debug, Clone)]
+struct MemoryRun {
+    run_id: RunId,
+    turn_id: Option<TurnId>,
+    status: roostbot_protocol::TurnStatus,
+    retry_of_turn_id: Option<TurnId>,
 }
 
 impl MemoryThreadStore {
@@ -266,6 +280,9 @@ impl ThreadStore for MemoryThreadStore {
         }
         match event {
             ThreadEvent::TurnStarted(turn) => {
+                if let Some(run) = entry.runs.iter_mut().find(|run| run.run_id == turn.run_id) {
+                    run.turn_id = Some(turn.id);
+                }
                 if let Some(existing) = entry
                     .turns
                     .iter_mut()
@@ -290,6 +307,9 @@ impl ThreadStore for MemoryThreadStore {
             } => {
                 if let Some(turn) = entry.turns.iter_mut().find(|turn| turn.id == turn_id) {
                     turn.status = status;
+                }
+                if let Some(run) = entry.runs.iter_mut().find(|run| run.run_id == run_id) {
+                    run.status = status;
                 }
                 entry.running = None;
                 entry.heartbeat_at = None;
@@ -371,7 +391,91 @@ impl ThreadStore for MemoryThreadStore {
         entry.running = Some(run_id);
         // `begin_run` 就是租约的起点（PG 侧用 `coalesce(heartbeat_at, started_at)`）。
         entry.heartbeat_at = Some(Utc::now());
+        entry.runs.push(MemoryRun {
+            run_id,
+            turn_id: None,
+            status: roostbot_protocol::TurnStatus::Running,
+            retry_of_turn_id: None,
+        });
         Ok(())
+    }
+
+    async fn begin_retry_run(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        retried_turn_id: TurnId,
+    ) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads.entry(thread_id).or_default();
+        if entry.deleted_at.is_some() {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        // 与 PG 的 `runs_retry_of_turn` 部分唯一索引同义：一个 turn 最多一个 retry。
+        if entry
+            .runs
+            .iter()
+            .any(|run| run.retry_of_turn_id == Some(retried_turn_id))
+        {
+            return Err(StoreError::Conflict(format!(
+                "turn 已经重试过: {retried_turn_id}"
+            )));
+        }
+        if let Some(running) = entry.running {
+            return Err(StoreError::Conflict(format!(
+                "线程已有在跑的回合: {running}"
+            )));
+        }
+        entry.running = Some(run_id);
+        entry.heartbeat_at = Some(Utc::now());
+        entry.runs.push(MemoryRun {
+            run_id,
+            turn_id: None,
+            status: roostbot_protocol::TurnStatus::Running,
+            retry_of_turn_id: Some(retried_turn_id),
+        });
+        Ok(())
+    }
+
+    async fn latest_run(&self, thread_id: ThreadId) -> Result<Option<LatestRun>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.get(&thread_id).and_then(|entry| {
+            entry.runs.last().map(|run| LatestRun {
+                run_id: run.run_id,
+                turn_id: run.turn_id,
+                status: run.status,
+                retry_of_turn_id: run.retry_of_turn_id,
+            })
+        }))
+    }
+
+    async fn retry_run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<Option<RunId>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.get(&thread_id).and_then(|entry| {
+            entry
+                .runs
+                .iter()
+                .find(|run| run.retry_of_turn_id == Some(retried_turn_id))
+                .map(|run| run.run_id)
+        }))
+    }
+
+    async fn turn_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<String>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.get(&thread_id).and_then(|entry| {
+            entry.items.iter().find_map(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } if item.turn_id == turn_id => Some(text.clone()),
+                _ => None,
+            })
+        }))
     }
 
     async fn heartbeat_run(&self, run_id: RunId) -> Result<bool, StoreError> {
@@ -415,6 +519,9 @@ impl ThreadStore for MemoryThreadStore {
                 }
                 None => None,
             };
+            if let Some(run) = entry.runs.iter_mut().find(|run| run.run_id == run_id) {
+                run.status = roostbot_protocol::TurnStatus::Failed;
+            }
             // 历史里补一条解释（形状与 PG 侧同源：`roostbot_db` 的
             // `interrupted_item`），否则用户只看到一个没有结尾的回合。
             if let Some(turn_id) = turn_id {

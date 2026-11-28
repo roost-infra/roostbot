@@ -234,7 +234,8 @@ thread_wakeups thread_market_watch ptc_runs artifact_comment_messages artifact_c
 thread_inbox"
 # 唯一索引（含 9 个部分索引）：条件被改写会静默失效，逐条验。
 for idx in runs_one_running_per_thread items_thread_seq workspaces_one_home_per_user             bots_name_per_user bots_one_chief_of_staff dm_contacts_pair dm_threads_pair             skills_user_scope_name skills_workspace_scope_name             mcp_servers_workspace_scope_name mcp_servers_user_scope_name             computers_kind_provider_ref computers_one_primary_per_user             share_links_one_per_thread approvals_one_pending_per_item             subagents_running_slot artifact_grants_by_target skills_user_scope_command skills_workspace_scope_command \
-            thread_inbox_pending thread_inbox_claim_once thread_inbox_idempotency thread_inbox_steer_by_run ; do
+            thread_inbox_pending thread_inbox_claim_once thread_inbox_idempotency thread_inbox_steer_by_run \
+            runs_retry_of_turn ; do
     if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='${idx}'")" ]]; then
         pass "索引存在：$idx"
     else
@@ -291,6 +292,13 @@ if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexnam
     pass "索引存在：runs_stale_running（where status='running' 的清扫索引）"
 else
     fail "索引缺失：runs_stale_running"
+fi
+
+# issue #122 / ADR 0023：retry 依赖 runs.retry_of_turn_id 的部分唯一索引。
+if [[ "$(sql "select count(*) from information_schema.columns where table_name='runs' and column_name='retry_of_turn_id'")" == "1" ]]; then
+    pass "runs.retry_of_turn_id 列存在（迁移 0048_run_retry）"
+else
+    fail "runs 缺少 retry_of_turn_id 列（retry 无法幂等）"
 fi
 
 # ---------------------------------------------------------------- 2. 只读接口
