@@ -180,7 +180,8 @@ pub fn tree_hash(files: &BTreeMap<String, String>) -> String {
         hasher.update(content.as_bytes());
         hasher.update(b"\n");
     }
-    format!("sha256:{:x}", hasher.finalize())
+    // sha2 0.11 的 `finalize()` 返回 hybrid-array 的 `Array`，不实现 `LowerHex`。
+    format!("sha256:{}", roostbot_core::hash::to_hex(&hasher.finalize()))
 }
 
 /// 创建技能。`id` 由存储生成（UUIDv7）。
