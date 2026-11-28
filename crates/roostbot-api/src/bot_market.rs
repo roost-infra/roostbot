@@ -6,6 +6,10 @@
 //! - 加载时校验（slug 唯一、category 必须在 categories 里、persona 非空），坏目录
 //!   在启动 / 第一次读取时炸，而不是等第一次安装；
 //! - 安装 = 复制 persona / tools / skills 到**新 bot**，目录之后再改也不回写副本；
+//! - **工具名映射**（issue #60）：目录里的 `tools` 是 dsalpha 旧名，安装时经
+//!   [`crate::bot_tool_names::map_catalog_tools`] 映射成本部署 registry 的名字；
+//!   映射不上的进 `dropped_tools`，全空则写空 allow（= 全部工具）。存量 Bot 行由
+//!   启动时的一次性修复（[`crate::bot_tool_names::repair_installed_bots`]）处理；
 //! - 工作区自己的规则不变：20 个 bot 上限、名字冲突加 ` 2`/` 3`… 后缀、Home 不可装。
 //!
 //! 列表只读卡片文本（name / summary / tags），不把 20 KB 的 persona 塞进网格；
@@ -266,7 +270,9 @@ impl Catalog {
             version: bot.version.clone(),
             featured: bot.featured,
             persona: bot.template.persona.clone(),
-            tools: bot.template.tools_allow.clone(),
+            // 详情页展示的是**安装后会得到的**工具面：目录里保留 dsalpha 旧名
+            // （见 `bot_tool_names` 的模块文档），这里映射成本部署的名字。
+            tools: crate::bot_tool_names::map_catalog_tools(&bot.template.tools_allow).tools,
             skills: bot.template.skills.clone(),
             installs,
         })
@@ -402,10 +408,20 @@ pub struct MarketInstalledBot {
 }
 
 /// `POST /api/v1/market/bots/{slug}/install` 的 201 响应。
+///
+/// `dropped_tools` / `warnings` 是 issue #60 的观察面：目录里的 dsalpha 旧名
+/// 无法映射时，安装**不会**把它们写进 Bot 行，而是在这里报出来。两个字段都
+/// `skip_serializing_if`，旧的消费方看到的形状不变。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MarketInstallResult {
     pub install_id: Uuid,
     pub bot: MarketInstalledBot,
+    /// 目录里有、但本部署 registry 没有（且没有映射）的工具名。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_tools: Vec<String>,
+    /// 需要人注意的兜底（目前只有"映射后为空 → 全量工具"）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// `GET /api/v1/market/me/installs` 的一行（前端 `MarketInstall`）。
@@ -472,8 +488,10 @@ async fn bots_in_workspace(
 /// 2. 工作区存在且属于该用户（404）；
 /// 3. Home（400 `market_home_workspace`）；
 /// 4. 工作区已有 20 个 bot（409 `market_workspace_full`）；
-/// 5. 依次尝试 `name`、`name 2`…`name 6`，都用现有 `BotStore` 建（校验不绕过）；
-/// 6. 建成功后写 journal（append-only；失败只留 bot，不留安装历史）。
+/// 5. 把模板的 dsalpha 旧工具名映射成本部署 registry 名；映射不上的进响应
+///    的 `dropped_tools`，映射后为空则写空 allow（= 全部工具）并告警；
+/// 6. 依次尝试 `name`、`name 2`…`name 6`，都用现有 `BotStore` 建（校验不绕过）；
+/// 7. 建成功后写 journal（append-only；失败只留 bot，不留安装历史）。
 pub async fn install(
     state: &AppState,
     user_id: &str,
@@ -506,6 +524,27 @@ pub async fn install(
         .filter(|value| !value.is_empty())
         .unwrap_or(template.name.as_str());
 
+    // 目录里的 `tools` 是 dsalpha 旧名；安装时统一映射到当前 registry，并把
+    // 映射不上的名字报给调用方（issue #60）。映射后为空 = 全量工具，绝不写
+    // 一个"一个工具都不许"的白名单。
+    let mapped = crate::bot_tool_names::map_catalog_tools(&template.template.tools_allow);
+    if !mapped.dropped.is_empty() {
+        tracing::warn!(
+            slug = %template.slug,
+            dropped = ?mapped.dropped,
+            "Bot 模板里有本部署没有的工具名，安装时丢弃"
+        );
+    }
+    let mut warnings = Vec::new();
+    if mapped.fallback_all {
+        warnings.push("模板里的工具名全部无法映射，已写空白名单（= 全部工具）".to_owned());
+        tracing::warn!(
+            slug = %template.slug,
+            old = ?template.template.tools_allow,
+            "映射后没有可用工具名，回退为全量工具"
+        );
+    }
+
     for attempt in 1..=MAX_NAME_ATTEMPTS {
         let draft = BotDraft {
             name: name_candidate(requested, attempt),
@@ -518,7 +557,7 @@ pub async fn install(
             avatar: Some(json!({ "kind": "emoji", "emoji": template.icon })),
             provider: None,
             skills: Some(template.template.skills.clone()),
-            tools_allow: Some(template.template.tools_allow.clone()),
+            tools_allow: Some(mapped.tools.clone()),
             tools_deny: Some(template.template.tools_deny.clone()),
             approval: Some(template.template.approval.clone()),
             memory_scopes: Some(template.template.memory_scopes.clone()),
@@ -550,6 +589,8 @@ pub async fn install(
                 name: bot.name,
                 workspace_id,
             },
+            dropped_tools: mapped.dropped.clone(),
+            warnings: warnings.clone(),
         });
     }
     Err(BotMarketError::NameTaken {
@@ -808,7 +849,11 @@ mod tests {
             .detail("a-share-researcher", Vec::new())
             .expect("详情");
         assert_eq!(detail.persona, template.template.persona);
-        assert_eq!(detail.tools, template.template.tools_allow);
+        assert_eq!(
+            detail.tools,
+            crate::bot_tool_names::map_catalog_tools(&template.template.tools_allow).tools,
+            "详情展示的是映射后的工具面（不是 dsalpha 旧名）"
+        );
         assert_eq!(detail.skills, template.template.skills);
         assert!(detail.installs.is_empty());
         assert!(catalog.detail("no-such-bot", Vec::new()).is_none());
@@ -857,7 +902,20 @@ mod tests {
         assert_eq!(bot.workspace_id, Some(ws.id.as_uuid()));
         assert_eq!(bot.persona, template.template.persona);
         assert_eq!(bot.skills, template.template.skills);
-        assert_eq!(bot.tools_allow, template.template.tools_allow);
+        let expected_tools =
+            crate::bot_tool_names::map_catalog_tools(&template.template.tools_allow);
+        assert_eq!(bot.tools_allow, expected_tools.tools);
+        assert!(
+            bot.tools_allow
+                .iter()
+                .all(|name| crate::bot_tool_names::KNOWN_TOOL_NAMES.contains(&name.as_str())),
+            "安装后的白名单必须是 registry 的名字"
+        );
+        assert!(
+            !bot.tools_allow.is_empty(),
+            "a-share-researcher 映射后仍有可用工具"
+        );
+        assert_eq!(result.dropped_tools, expected_tools.dropped);
         assert_eq!(bot.tools_deny, template.template.tools_deny);
         assert_eq!(bot.approval.as_str(), template.template.approval);
         assert_eq!(bot.avatar["emoji"], template.icon);

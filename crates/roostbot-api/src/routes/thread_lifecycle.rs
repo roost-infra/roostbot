@@ -390,9 +390,21 @@ pub struct CreateThreadBody {
     /// 创建时的初始模型；之后可以通过 PATCH 或带 `model` 的发送切换（issue #30）。
     #[serde(default)]
     pub model: Option<String>,
+    /// **显式**绑定的 Bot（issue #61，方案 A）。
+    ///
+    /// 只有从 Bot 卡片 / `/chat?bot=` 这类入口新建线程时才传：它让线程第一次
+    /// 发送就以该身份跑（模型 / 工具面 / 审批档）。省略 = generic roostbot，
+    /// 不再落到"工作区里最新的 analyst"。
+    #[serde(default)]
+    pub bot_id: Option<String>,
 }
 
 /// `POST /api/v1/threads` → 201 + `Content-Location`。
+///
+/// `bot_id` 是**显式**绑定（issue #61）：省略时线程不带身份，后面的回合是
+/// generic roostbot（工具全量）；传了则必须是当前用户自己的、属于该工作区的
+/// Bot。不存在 / 别人的 → 404 `bot_not_found`，跨工作区 → 400
+/// `bot_workspace_mismatch`。
 pub async fn create_thread(
     State(state): State<AppState>,
     principal: Principal,
@@ -403,6 +415,45 @@ pub async fn create_thread(
     let workspace = match body.workspace_id.as_deref() {
         Some(raw) => workspace_for(&state, &principal, raw).await?,
         None => ensure_home_workspace(&state, &principal).await?,
+    };
+    // 显式 Bot 入口（issue #61）：只接受当前用户自己的、属于这个工作区的 Bot。
+    // 不传 = 不绑身份，不能落到地方默认。
+    let bot = match body
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => {
+            let bot_id = raw.parse::<Uuid>().map_err(|_| {
+                ApiError::bad_request_with(json!({
+                    "code": "invalid_bot_id",
+                    "bot_id": raw,
+                    "message": "bot_id 不是合法 UUID",
+                }))
+            })?;
+            let bot = state
+                .stores
+                .bots
+                .bot_for_user(&principal.user_id, bot_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found_with(json!({
+                        "code": "bot_not_found",
+                        "bot_id": bot_id,
+                    }))
+                })?;
+            if bot.workspace_id != Some(workspace.id.as_uuid()) {
+                return Err(ApiError::bad_request_with(json!({
+                    "code": "bot_workspace_mismatch",
+                    "bot_id": bot_id,
+                    "workspace_id": workspace.id,
+                    "message": "这个 Bot 属于别的工作区，不能绑在这条线程上",
+                })));
+            }
+            Some(bot)
+        }
+        None => None,
     };
     let title = body
         .title
@@ -431,7 +482,9 @@ pub async fn create_thread(
                 workspace_id: workspace.id,
                 title,
                 parent_thread_id: None,
-                bot_id: None,
+                bot_id: bot
+                    .as_ref()
+                    .map(|bot| roostbot_core::BotId::from_uuid(bot.id)),
                 settings: ThreadSettings {
                     model,
                     ..ThreadSettings::default()

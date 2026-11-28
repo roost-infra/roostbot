@@ -245,6 +245,13 @@ impl BotStore for PgBotStore {
             .map(|rows| rows.into_iter().map(bot_from_row).collect())
     }
 
+    async fn list_all_bots(&self, limit: usize) -> Result<Vec<Bot>, BotStoreError> {
+        BotRepo::list_all(&self.pool, limit)
+            .await
+            .map_err(|err| db_error(&err))
+            .map(|rows| rows.into_iter().map(bot_from_row).collect())
+    }
+
     async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError> {
         let id = bot.id;
         let mut row = bot_to_row(bot);
