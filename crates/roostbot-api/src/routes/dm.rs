@@ -741,6 +741,7 @@ pub async fn send_message(
         status: ItemStatus::Completed,
         kind: ItemKind::UserMessage {
             text: content.to_owned(),
+            images: Vec::new(),
         },
     };
     if let Err(err) = persist_turn_start(&state, thread_id, run_id, turn, Some(item)).await {

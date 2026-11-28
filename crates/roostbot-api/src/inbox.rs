@@ -91,6 +91,7 @@ pub(crate) async fn accept(
     model: Option<String>,
     mode: MessageMode,
     idempotency_key: Option<&str>,
+    images: Vec<crate::images::NewImage>,
 ) -> Result<AcceptOutcome, ApiError> {
     ensure_thread_owned(state, thread_id, &principal.user_id).await?;
 
@@ -103,15 +104,18 @@ pub(crate) async fn accept(
             prompt,
             mode,
             idempotency_key,
+            images,
         )
         .await;
     }
 
     // 空闲：与现在完全一样，直接开回合。`mode=queue` 也走这里（空闲时排队没有意义）。
+    // 图片随回合一起走；只有并发抢跑（下面的 TurnInProgress 分支）才需要克隆一份。
     match crate::turn::start_turn(
         state,
         StartTurn::user(thread_id, principal.user_id.clone(), prompt.clone())
-            .with_model(model.clone()),
+            .with_model(model.clone())
+            .with_images(images.clone()),
     )
     .await
     {
@@ -129,6 +133,7 @@ pub(crate) async fn accept(
                         prompt,
                         mode,
                         idempotency_key,
+                        images,
                     )
                     .await
                 }
@@ -147,7 +152,18 @@ async fn accept_into_running(
     prompt: String,
     mode: MessageMode,
     idempotency_key: Option<&str>,
+    images: Vec<crate::images::NewImage>,
 ) -> Result<AcceptOutcome, ApiError> {
+    // 收件箱只存文本（steer 是把一句话插进正在跑的步骤，queue 在回合边界
+    // 才变成新回合）。图片**不能**在这里静默丢掉：宁可 409 让用户等回合结束，
+    // 也不要发出去一张模型根本没看到的图。
+    if !images.is_empty() {
+        return Err(ApiError::conflict_with(serde_json::json!({
+            "code": "images_unsupported_while_running",
+            "message": "线程正在跑：图片只能随新回合发送，请等当前回合结束后重发",
+            "thread_id": thread_id.to_string(),
+        })));
+    }
     let kind = match mode {
         MessageMode::Auto | MessageMode::Steer => InboxKind::Steer,
         MessageMode::Queue => InboxKind::Queue,
@@ -456,6 +472,7 @@ mod tests {
             model: None,
             mode: mode.map(str::to_owned),
             attachments: None,
+            additional_context: None,
         })
     }
 
@@ -522,7 +539,7 @@ mod tests {
         items
             .iter()
             .filter_map(|item| match &item.kind {
-                ItemKind::UserMessage { text } => Some((item.id, text.clone())),
+                ItemKind::UserMessage { text, .. } => Some((item.id, text.clone())),
                 _ => None,
             })
             .collect()
@@ -800,6 +817,7 @@ mod tests {
                 model: None,
                 mode: None,
                 attachments: Some(vec![serde_json::json!({"name": "a.png"})]),
+                additional_context: None,
             })),
         )
         .await
@@ -915,7 +933,7 @@ mod tests {
         );
         assert!(
             stored.items.iter().any(
-                |item| matches!(&item.kind, ItemKind::UserMessage { text } if text == "查一下")
+                |item| matches!(&item.kind, ItemKind::UserMessage { text, .. } if text == "查一下")
             ),
             "原来的 user 消息也在"
         );
@@ -974,7 +992,7 @@ mod tests {
             .iter()
             .filter(|item| item.turn_id == turns[1].id)
             .filter_map(|item| match &item.kind {
-                ItemKind::UserMessage { text } => Some(text.clone()),
+                ItemKind::UserMessage { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect();
@@ -1125,7 +1143,7 @@ mod tests {
                 .iter()
                 .filter(|item| item.turn_id == turn.id)
                 .filter_map(|item| match &item.kind {
-                    ItemKind::UserMessage { text } => Some(text.clone()),
+                    ItemKind::UserMessage { text, .. } => Some(text.clone()),
                     _ => None,
                 })
                 .collect()

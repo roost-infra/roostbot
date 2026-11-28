@@ -33,6 +33,12 @@ pub fn wire_message(message: &Message) -> Value {
         .iter()
         .map(|call| serde_json::json!({ "id": call.id, "name": call.name, "args": call.args }))
         .collect();
+    // 用户消息的 content 可能是 content parts（带图片时）：与 provider 的
+    // `Message::wire_content` 同源，前缀指纹才不会对图片消息说谎。
+    let content = match message.role {
+        Role::User => message.wire_content(),
+        _ => serde_json::Value::String(message.content.clone()),
+    };
     serde_json::json!({
         "role": match message.role {
             Role::System => "system",
@@ -40,7 +46,7 @@ pub fn wire_message(message: &Message) -> Value {
             Role::Assistant => "assistant",
             Role::Tool => "tool",
         },
-        "content": message.content,
+        "content": content,
         "reasoning": message.reasoning,
         "tool_calls": tool_calls,
         "tool_call_id": message.tool_call_id,

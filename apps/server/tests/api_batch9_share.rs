@@ -192,6 +192,7 @@ impl Harness {
             (
                 ItemKind::UserMessage {
                     text: question.to_owned(),
+                    images: Vec::new(),
                 },
                 ItemStatus::Completed,
             ),

@@ -218,7 +218,10 @@ fn user_item(turn: TurnId, text: &str) -> Item {
     item(
         turn,
         ItemStatus::Completed,
-        ItemKind::UserMessage { text: text.into() },
+        ItemKind::UserMessage {
+            text: text.into(),
+            images: Vec::new(),
+        },
     )
 }
 

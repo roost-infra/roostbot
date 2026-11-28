@@ -53,6 +53,13 @@ pub const SKILL_UPLOAD_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// 头部、`subdir` 字段都要占几 KiB，按 8 MiB 卡会把恰好 8 MiB 的合法包挡在门口。
 pub const PLUGIN_UPLOAD_BODY_LIMIT: usize = 12 * 1024 * 1024;
 
+/// 发消息的请求体上限：32 MiB。
+///
+/// 图片随 `additional_context` 走 **base64 data URL**（前端契约），单张 5 MiB
+/// 编码后约 6.7 MiB；一条消息最多 4 张（`images::MAX_IMAGES_PER_MESSAGE`），
+/// 再加文本 / 信封开销。按默认 2 MiB 会在 handler 之前直接 413，图片永远到不了。
+pub const MESSAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 /// 路径是否排除在 [`TimeoutLayer`] 之外。
 ///
 /// 规则：去掉尾斜杠后以 `/events` 结尾的路径是 SSE 长连接，不能有总超时。
@@ -67,6 +74,7 @@ pub fn is_timeout_excluded(path: &str) -> bool {
 /// - 含 `/files/upload` → 64 MiB（工作区文件：单次上传 + 分片 `files/uploads/*`）；
 /// - 以 `/skills` 结尾 → 4 MiB（技能 zip / 多文件 JSON）；
 /// - 以 `/upload` 结尾 → 4 MiB（插件清单上传，base64 信封）；
+/// - 以 `/messages` 结尾 → 32 MiB（图片走 base64 data URL）；
 /// - 其余 → 2 MiB。
 ///
 /// 分片路径是 `/files/uploads/{upload_id}/parts` 这类**不以 `/files/upload`
@@ -81,6 +89,8 @@ pub fn body_limit_for(path: &str) -> usize {
         SKILL_UPLOAD_BODY_LIMIT
     } else if path.ends_with("/upload") {
         PLUGIN_UPLOAD_BODY_LIMIT
+    } else if path.ends_with("/messages") {
+        MESSAGE_BODY_LIMIT
     } else {
         DEFAULT_BODY_LIMIT
     }
@@ -233,9 +243,14 @@ mod tests {
             body_limit_for("/api/v1/workspaces/{workspace_id}/skills"),
             SKILL_UPLOAD_BODY_LIMIT
         );
+        // 发消息要装下 4 张 5 MiB 图片的 base64 信封。
         assert_eq!(
             body_limit_for("/api/v1/threads/{id}/messages"),
-            2 * 1024 * 1024
+            MESSAGE_BODY_LIMIT
+        );
+        assert_eq!(
+            body_limit_for("/api/v1/rooms/{room_id}/messages"),
+            MESSAGE_BODY_LIMIT
         );
         assert_eq!(body_limit_for("/health"), 2 * 1024 * 1024);
         // 已注册的路由：上传放宽，其余一律默认。
@@ -246,6 +261,8 @@ mod tests {
                 SKILL_UPLOAD_BODY_LIMIT
             } else if route.path.ends_with("/upload") {
                 PLUGIN_UPLOAD_BODY_LIMIT
+            } else if route.path.ends_with("/messages") {
+                MESSAGE_BODY_LIMIT
             } else {
                 DEFAULT_BODY_LIMIT
             };

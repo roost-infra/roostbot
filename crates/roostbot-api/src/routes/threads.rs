@@ -76,6 +76,13 @@ pub struct SendBody {
     /// 附件。v1 只接受空数组：真实上传走 artifact 链（见设计文档"不做"）。
     #[serde(default)]
     pub attachments: Option<Vec<serde_json::Value>>,
+    /// 发送方随消息附带的上下文（前端契约）。
+    ///
+    /// 认识的只有 `{"type":"image","data":"data:<mime>;base64,…","description":…}`；
+    /// `skills` / `chart_selection` / 未知类型整项忽略（本批不处理，也不能因为
+    /// 多了一个类型就拒掉整条消息）。**未知字段容忍**：结构体只取自己认识的键。
+    #[serde(default)]
+    pub additional_context: Option<Vec<serde_json::Value>>,
 }
 
 /// `Idempotency-Key` 头的长度上限（防止一个头把唯一索引撑爆）。
@@ -102,10 +109,24 @@ pub async fn post_message(
         model,
         mode,
         attachments,
+        additional_context,
     } = body.map_or_else(SendBody::default, |Json(body)| body);
+
+    // 图片在**准入之前**解析/校验：坏图片直接 400，不建线程、不占回合槽位。
+    // 字节先留在内存，真正落盘要等工作区解析出来（在 `turn::start_turn` 里）。
+    let images = crate::images::parse_additional_context(additional_context.as_deref())?;
+
+    // 纯文本没写正文 = 老的 "hello" 占位；**只带图片**的消息不能塞 "hello"
+    // （模型会把占位当用户说的话），留空正文，图片就是这条消息的内容。
     let prompt = message
         .filter(|message| !message.trim().is_empty())
-        .unwrap_or_else(|| "hello".to_owned());
+        .unwrap_or_else(|| {
+            if images.is_empty() {
+                "hello".to_owned()
+            } else {
+                String::new()
+            }
+        });
 
     let mode = match mode.as_deref() {
         Some(raw) => crate::inbox::MessageMode::parse(raw).ok_or_else(|| {
@@ -135,6 +156,7 @@ pub async fn post_message(
         model,
         mode,
         idempotency_key.as_deref(),
+        images,
     )
     .await?;
 
@@ -598,6 +620,7 @@ mod seq_tests {
             seq,
             kind: ItemKind::UserMessage {
                 text: "x".to_owned(),
+                images: Vec::new(),
             },
         }
     }
@@ -693,5 +716,230 @@ mod seq_tests {
         };
         let view = run_view(&pending);
         assert_eq!(view["turn_id"], serde_json::Value::Null);
+    }
+}
+
+/// 图片入口的路由级验收：`POST /messages` 的 `additional_context` 真的进 item，
+/// 历史回放（`GET /threads/{id}`）原样带回引用；坏图片 400 且不留下线程。
+#[cfg(test)]
+mod image_tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Path, Query, State};
+    use axum::http::StatusCode;
+    use roostbot_core::{Env, Settings};
+    use roostbot_protocol::item::ItemKind;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::catalog::{FixedModelFactory, ModelCatalog};
+    use crate::demo_model::EchoModel;
+
+    const CATALOG: &str = r#"
+    {
+      "default": "echo",
+      "providers": {
+        "local": {"base_url": "", "api_key_env": "UNUSED"}
+      },
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
+      ]
+    }
+    "#;
+
+    fn state() -> AppState {
+        let settings = Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-images-{}", Uuid::now_v7())),
+            market_base_url: None,
+            market_disabled: false,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        };
+        AppState::builder(settings, None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(Arc::new(FixedModelFactory::new(Arc::new(EchoModel))))
+            .build()
+    }
+
+    fn principal() -> Principal {
+        Principal {
+            user_id: "user-a".to_owned(),
+        }
+    }
+
+    /// 最小 PNG 头（签名 + IHDR + 宽高）。
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    fn png_data_url() -> String {
+        use base64::Engine as _;
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png_bytes(800, 600))
+        )
+    }
+
+    fn body(additional_context: Option<Vec<serde_json::Value>>) -> Json<SendBody> {
+        Json(SendBody {
+            message: Some("看这张图".to_owned()),
+            model: None,
+            mode: None,
+            attachments: None,
+            additional_context,
+        })
+    }
+
+    async fn post(
+        state: &AppState,
+        thread_id: ThreadId,
+        body: Json<SendBody>,
+    ) -> Result<Response, ApiError> {
+        post_message(
+            State(state.clone()),
+            principal(),
+            Path(thread_id.to_string()),
+            HeaderMap::new(),
+            Some(body),
+        )
+        .await
+    }
+
+    /// 202 + item 里是 `ImageRef`（不是 base64）；GET 历史能原样回放；文件真的落了盘。
+    #[tokio::test]
+    async fn post_message_with_image_persists_and_replays_an_image_ref() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let response = post(
+            &state,
+            thread_id,
+            body(Some(vec![json!({
+                "type": "image",
+                "data": png_data_url(),
+                "description": "GOOGL 1D 图表",
+            })])),
+        )
+        .await
+        .expect("带图片的消息应被接受");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(response.headers().contains_key(header::CONTENT_LOCATION));
+
+        let page = get_thread(
+            State(state.clone()),
+            principal(),
+            Path(thread_id.to_string()),
+            Query(HistoryQuery::default()),
+        )
+        .await
+        .expect("读历史");
+        let bytes = axum::body::to_bytes(page.into_body(), 1 << 20)
+            .await
+            .expect("读响应体");
+        let history: serde_json::Value = serde_json::from_slice(&bytes).expect("历史是 JSON");
+        let user_item = history["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["type"] == "user_message")
+            .expect("有 user_message item");
+        assert_eq!(user_item["text"], "看这张图");
+        assert_eq!(user_item["images"][0]["media_type"], "image/png");
+        assert_eq!(user_item["images"][0]["description"], "GOOGL 1D 图表");
+        assert_eq!(user_item["images"][0]["width"], 800);
+        assert_eq!(user_item["images"][0]["height"], 600);
+        let path = user_item["images"][0]["path"].as_str().expect("图片路径");
+        assert!(path.starts_with(".agents/uploads/"), "{path}");
+        assert!(path.ends_with(".png"), "{path}");
+        assert!(
+            user_item["images"][0].get("data").is_none(),
+            "item 里不能存 base64: {user_item}"
+        );
+        assert!(
+            !user_item.to_string().contains("base64"),
+            "历史响应里不能出现 base64"
+        );
+
+        // 引用对应的文件真的在工作区里。
+        let stored = state.stores.thread.load(thread_id).await.expect("线程");
+        let workspace_id = stored.thread.expect("线程存在").workspace_id;
+        let root = state.workspace_root_for_id(workspace_id).await;
+        assert!(
+            root.join(path).is_file(),
+            "{} 应存在于工作区",
+            root.join(path).display()
+        );
+    }
+
+    /// 坏图片在**写任何东西之前** 400：不建线程、不落文件。
+    #[tokio::test]
+    async fn invalid_image_is_400_and_leaves_no_thread() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let err = post(
+            &state,
+            thread_id,
+            body(Some(vec![json!({
+                "type": "image",
+                "data": "data:image/png;base64,!!!not-base64!!!",
+            })])),
+        )
+        .await
+        .expect_err("坏 base64 应 400");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.detail_json()["code"], "invalid_image");
+        assert_eq!(err.detail_json()["reason"], "invalid_base64");
+        assert!(
+            matches!(
+                state.stores.thread.load(thread_id).await,
+                Err(roostbot_store::StoreError::NotFound(_))
+            ),
+            "被拒的请求不应留下线程"
+        );
+    }
+
+    /// `skills` 等其它上下文类型整项忽略：消息照常接受，item 上没有图片。
+    #[tokio::test]
+    async fn non_image_context_is_ignored_not_rejected() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let response = post(
+            &state,
+            thread_id,
+            body(Some(vec![
+                json!({ "type": "skills", "name": "chart-annotation", "instruction": "…" }),
+                json!({ "type": "chart_selection", "symbol": "GOOGL" }),
+            ])),
+        )
+        .await
+        .expect("非图片上下文不应导致失败");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let stored = state.stores.thread.load(thread_id).await.expect("线程");
+        let user_item = stored
+            .items
+            .iter()
+            .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+            .expect("有 user item");
+        assert!(matches!(
+            &user_item.kind,
+            ItemKind::UserMessage { images, .. } if images.is_empty()
+        ));
+        // 线程表本身没问题（首次发消息即创建）。
+        assert!(stored.thread.is_some());
     }
 }

@@ -60,6 +60,11 @@ pub struct StartTurn {
     ///
     /// 空 = 普通回合；非空 = 续跑。`prompt` 与它互斥（续跑不写 user item）。
     pub resume: Vec<roostbot_agent::engine::ResumeCall>,
+    /// 用户随这条消息发的图片（已解码校验，尚未落盘）。
+    ///
+    /// 落盘要等工作区解析出来（见 [`start_turn_with_source`]）：文件名是服务端
+    /// uuid，写到 `<workspace>/.agents/uploads/`。空 = 纯文本消息。
+    pub(crate) images: Vec<crate::images::NewImage>,
 }
 
 impl StartTurn {
@@ -76,6 +81,7 @@ impl StartTurn {
             prompt: Some(prompt.into()),
             model: None,
             resume: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -92,6 +98,7 @@ impl StartTurn {
             prompt: None,
             model: None,
             resume: vec![call],
+            images: Vec::new(),
         }
     }
 
@@ -99,6 +106,13 @@ impl StartTurn {
     #[must_use]
     pub fn with_model(mut self, model: Option<String>) -> Self {
         self.model = model;
+        self
+    }
+
+    /// 带上随消息发送的图片（已解析/校验）。续跑回合不用它。
+    #[must_use]
+    pub(crate) fn with_images(mut self, images: Vec<crate::images::NewImage>) -> Self {
+        self.images = images;
         self
     }
 }
@@ -133,6 +147,7 @@ pub async fn start_turn_with_source(
         prompt,
         model,
         resume,
+        images,
     } = request;
     let run_id = RunId::now();
     let requested = model.and_then(|model| {
@@ -309,6 +324,31 @@ pub async fn start_turn_with_source(
         .await;
     }
 
+    // 图片落盘放在 `begin_run` **之前**：一旦占住了线程的 running 槽位，
+    // 后续任何失败（包括写图片）都必须走完整的回合收尾；写文件这种可重试的
+    // 前置步骤失败时，宁可在磁盘上留个孤儿文件，也不要留下一个永远 running
+    // 的 run 把线程锁死。
+    //
+    // 只读工作区连 `.agents/*` 都不该写（与文件工具的策略一致）：图片请求
+    // 在这里明拒，不偷偷绕过 access。
+    if !images.is_empty()
+        && matches!(
+            workspace.access,
+            roostbot_protocol::workspace::WorkspaceAccess::ReadOnly
+        )
+    {
+        return Err(ApiError::WriteDenied);
+    }
+    // 文件名是服务端 uuid；字节留在 `stored_images` 里给当前回合直接编 data URL，
+    // 不必回读（历史回放才需要读文件，见 `images::resolve_history_images`）。
+    let stored_images =
+        crate::images::persist_all(&state.workspace_root(&workspace), workspace.id, images).await?;
+    let prompt_images = crate::images::to_message_images(&stored_images);
+    let image_refs: Vec<roostbot_protocol::item::ImageRef> = stored_images
+        .iter()
+        .map(|stored| stored.image.clone())
+        .collect();
+
     match state.stores.thread.begin_run(thread_id, run_id).await {
         Ok(()) => {}
         Err(roostbot_store::StoreError::Conflict(_)) => {
@@ -378,6 +418,7 @@ pub async fn start_turn_with_source(
         status: ItemStatus::Completed,
         kind: ItemKind::UserMessage {
             text: prompt.clone(),
+            images: image_refs,
         },
     });
     if let Err(err) = persist_turn_start(state, thread_id, run_id, turn, user_item).await {
@@ -400,6 +441,7 @@ pub async fn start_turn_with_source(
             turn_id,
             history,
             prompt,
+            prompt_images,
             resume,
             model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
@@ -472,11 +514,12 @@ pub(crate) fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use async_trait::async_trait;
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
-    use roostbot_agent::model::Model;
+    use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse};
     use roostbot_core::{BotId, Env, Settings, WorkspaceId};
     use roostbot_protocol::Thread;
     use roostbot_protocol::item::ThreadSettings;
@@ -746,6 +789,106 @@ mod tests {
 
         let bot = state.stores.bots.get_bot(bot.id).await.unwrap().unwrap();
         assert!(bot.primary_thread_id.is_none(), "子代理线程不该成为主会话");
+    }
+
+    /// 端到端：图片随回合进 `ModelRequest`，provider 拿到的 content 是
+    /// parts 形状且带 data URL；item 里只有引用（没有 base64）。
+    #[tokio::test]
+    async fn image_reaches_the_model_request_as_a_data_url() {
+        #[derive(Debug, Default)]
+        struct RecordingModel {
+            requests: Mutex<Vec<ModelRequest>>,
+        }
+
+        #[async_trait]
+        impl Model for RecordingModel {
+            async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+                self.requests
+                    .lock()
+                    .expect("锁未被毒化")
+                    .push(request.clone());
+                Ok(ModelResponse {
+                    text: Some("看到了".to_owned()),
+                    ..ModelResponse::default()
+                })
+            }
+        }
+
+        let model = Arc::new(RecordingModel::default());
+        let state = AppState::builder(settings(), None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(Arc::new(FixedModelFactory::new(model.clone())))
+            .build();
+        let thread_id = ThreadId::now();
+        // 最小 PNG（签名 + IHDR + 宽高）：入口只做结构校验。
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+
+        start_turn(
+            &state,
+            StartTurn::user(thread_id, "user-a".to_owned(), "看这张图").with_images(vec![
+                crate::images::NewImage {
+                    media_type: "image/png",
+                    bytes: png,
+                    description: "GOOGL 1D 图表".to_owned(),
+                    width: Some(640),
+                    height: Some(480),
+                },
+            ]),
+        )
+        .await
+        .expect("带图片的回合应被接受");
+
+        for _ in 0..600 {
+            if !model.requests.lock().expect("锁未被毒化").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let requests = model.requests.lock().expect("锁未被毒化").clone();
+        let request = requests.first().expect("3s 内应有模型调用");
+        let user_message = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == roostbot_agent::Role::User)
+            .expect("有 user 消息");
+        let parts = user_message.wire_content();
+        let parts = parts.as_array().expect("有图时 content 必须是 parts");
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "看这张图");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(
+            parts[1]["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+            "provider 必须收到 data URL: {}",
+            parts[1]
+        );
+
+        // item 里是引用（路径 + 尺寸），没有 base64。
+        let stored = state.stores.thread.load(thread_id).await.expect("线程");
+        let item = stored
+            .items
+            .iter()
+            .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+            .expect("有 user item");
+        let ItemKind::UserMessage { images, .. } = &item.kind else {
+            unreachable!()
+        };
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].media_type, "image/png");
+        assert_eq!(images[0].width, Some(640));
+        assert!(images[0].path.starts_with(".agents/uploads/"));
+        assert!(
+            !serde_json::to_string(item).unwrap().contains("base64"),
+            "item 不能带 base64"
+        );
     }
 
     /// 与 bot 的 provider 不一致时，回合在**写任何东西之前**就被拒（400）。

@@ -44,10 +44,18 @@ pub fn replay_events(items: &[Item]) -> Vec<ReplayEvent> {
 /// 一条 item → 0..n 条回放事件。
 fn project_item(item: &Item) -> Vec<ReplayEvent> {
     match &item.kind {
-        ItemKind::UserMessage { text } => vec![ReplayEvent {
-            event: "user_message",
-            data: json!({ "content": text, "role": "user", "metadata": {} }),
-        }],
+        ItemKind::UserMessage { text, images } => {
+            let mut data = json!({ "content": text, "role": "user", "metadata": {} });
+            // 历史回放也要能重新显示图片：`images` 是引用（不含 base64），
+            // 前端按 `images[].url` 拉原图。没有图片时不写这个键（旧形状不变）。
+            if !images.is_empty() {
+                data["images"] = json!(images);
+            }
+            vec![ReplayEvent {
+                event: "user_message",
+                data,
+            }]
+        }
         ItemKind::AgentMessage { text } => {
             if text.is_empty() {
                 return Vec::new();
@@ -142,7 +150,7 @@ fn project_item(item: &Item) -> Vec<ReplayEvent> {
 #[cfg(test)]
 mod tests {
     use roostbot_core::TurnId;
-    use roostbot_protocol::item::{ItemId, ItemStatus};
+    use roostbot_protocol::item::{ImageRef, ItemId, ItemStatus};
 
     use super::*;
 
@@ -169,6 +177,7 @@ mod tests {
                 1,
                 ItemKind::UserMessage {
                     text: "查一下".into(),
+                    images: Vec::new(),
                 },
             ),
             item(3, ItemKind::AgentMessage { text: "好".into() }),
@@ -196,6 +205,50 @@ mod tests {
         assert_eq!(events[3].data["content"], "complete");
         assert_eq!(events[4].data["content_type"], "text");
         assert_eq!(events[4].data["content"], "好");
+    }
+
+    /// 历史回放带图片**引用**（不是 base64）：前端据此重新显示原图。
+    #[test]
+    fn user_message_replay_carries_image_refs() {
+        let image = ImageRef {
+            id: "019a-image".into(),
+            media_type: "image/png".into(),
+            path: ".agents/uploads/019a-image.png".into(),
+            url: "/api/v1/workspaces/ws/files/download?path=.agents/uploads/019a-image.png".into(),
+            description: "GOOGL 1D 图表".into(),
+            width: Some(1280),
+            height: Some(720),
+        };
+        let events = replay_events(&[item(
+            1,
+            ItemKind::UserMessage {
+                text: "看这张图".into(),
+                images: vec![image],
+            },
+        )]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "user_message");
+        assert_eq!(events[0].data["content"], "看这张图");
+        assert_eq!(events[0].data["images"][0]["media_type"], "image/png");
+        assert_eq!(
+            events[0].data["images"][0]["path"],
+            ".agents/uploads/019a-image.png"
+        );
+        assert_eq!(events[0].data["images"][0]["description"], "GOOGL 1D 图表");
+        assert!(
+            events[0].data["images"][0].get("data").is_none(),
+            "回放里不能出现 base64 / data URL"
+        );
+
+        // 没有图片时 JSON 形状与以前一致（不出现 `images: []`）。
+        let plain = replay_events(&[item(
+            2,
+            ItemKind::UserMessage {
+                text: "纯文本".into(),
+                images: Vec::new(),
+            },
+        )]);
+        assert!(plain[0].data.get("images").is_none(), "旧形状不变");
     }
 
     #[test]

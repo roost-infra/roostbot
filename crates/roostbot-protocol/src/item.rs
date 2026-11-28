@@ -39,7 +39,18 @@ pub enum ItemKind {
         text: String,
     },
     /// 用户输入。
-    UserMessage { text: String },
+    ///
+    /// `images` 是**引用**而不是内联字节：item 要落库、要回放、要进
+    /// `GET /threads/{id}`，塞 base64 会让历史体积按图片大小膨胀（每次读历史
+    /// 都要搬几 MB）。字节落在工作区文件里，见 [`ImageRef`]。
+    ///
+    /// `serde(default)` + 空数组不写 JSON：**旧 item 没有这个字段**，读路径与
+    /// 线上形状都必须不受影响（加性变更）。
+    UserMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
+    },
     /// 助手可见回复（流式）。
     AgentMessage { text: String },
     /// 推理/思考摘要（不保证完整）。
@@ -214,6 +225,36 @@ impl ItemKind {
     pub const fn is_streamable(&self) -> bool {
         matches!(self, Self::AgentMessage { .. } | Self::Reasoning { .. })
     }
+}
+
+/// 一条用户消息附带的图片**引用**。
+///
+/// **字节不在 item 里**：图片写到工作区文件（`.agents/uploads/<uuid>.<ext>`），
+/// item 只记引用。`path` 是工作区相对路径（服务端生成、不含用户输入的文件名），
+/// `url` 是客户端可按 `/api/v1/...` 读回的相对地址。
+///
+/// 为什么不让客户端传文件名：路径穿越只需要一个 `../`。落盘文件名一律由服务端
+/// 用 uuid 生成，`path` 只用于读回，读回前仍要做根目录内校验。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// 稳定 id（落盘文件名去掉扩展名，即服务端生成的 uuid）。
+    pub id: String,
+    /// `image/png` / `image/jpeg` / `image/webp`（入口已校验，这里只记录）。
+    pub media_type: String,
+    /// 工作区相对路径，例如 `.agents/uploads/019a…png`。
+    pub path: String,
+    /// 可按 `/api/v1/...` 读回的相对地址（便于前端回放时重新显示）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// 用户/前端给的说明（"GOOGL 1D 图表"）；只用于展示，不进模型 prompt 的
+    /// 文本部分（图片本身才是给模型的上下文）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// 像素宽高：能识别就填，识别不了是 `None`（不阻塞消息）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 /// 计划里的一步。对齐 Codex 的 `plan_tool.rs`：只有三态，没有优先级/负责人。
@@ -664,7 +705,8 @@ mod tests {
         assert_eq!(
             old,
             ItemKind::UserMessage {
-                text: "旧帧".into()
+                text: "旧帧".into(),
+                images: Vec::new(),
             }
         );
     }
@@ -694,6 +736,86 @@ mod tests {
         assert!(empty.get("skills_hash").is_none(), "缺省字段不落 JSON");
     }
 
+    /// 图片引用是 `UserMessage` 的**加性**字段。
+    ///
+    /// 三条断言：
+    /// 1. 旧 item（没有 `images`）可读，反序列化为空数组；
+    /// 2. 空数组不写进 JSON（旧线上形状逐字节不变）；
+    /// 3. 带图片的 item 往返一致，且 `images` 在 **item 顶层**（`#[serde(flatten)]`
+    ///    的 kind 字段与它平铺），前端按 `item.images` 读。
+    #[test]
+    fn user_message_images_round_trip_and_stay_backward_compatible() {
+        let old: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "user_message",
+            "text": "看这张图"
+        }))
+        .expect("旧 item 应可读");
+        assert!(matches!(
+            old,
+            ItemKind::UserMessage { ref text, ref images }
+                if text == "看这张图" && images.is_empty()
+        ));
+
+        let lean = serde_json::to_value(ItemKind::UserMessage {
+            text: "看这张图".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+        assert!(
+            lean.get("images").is_none(),
+            "没有图片时不能写出空数组（旧形状不变）: {lean}"
+        );
+
+        let image = ImageRef {
+            id: "019a-image".into(),
+            media_type: "image/png".into(),
+            path: ".agents/uploads/019a-image.png".into(),
+            url: "/api/v1/workspaces/ws/files/download?path=.agents/uploads/019a-image.png".into(),
+            description: "GOOGL 1D 图表".into(),
+            width: Some(1280),
+            height: Some(720),
+        };
+        let with_image = Item {
+            id: ItemId::now(),
+            turn_id: TurnId::now(),
+            status: ItemStatus::Completed,
+            seq: Some(1),
+            kind: ItemKind::UserMessage {
+                text: "看这张图".into(),
+                images: vec![image.clone()],
+            },
+        };
+        let json = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(json["type"], "user_message");
+        assert_eq!(json["images"][0]["media_type"], "image/png");
+        assert_eq!(json["images"][0]["path"], ".agents/uploads/019a-image.png");
+        assert_eq!(json["images"][0]["width"], 1280);
+        assert!(json["images"][0].get("height").is_some(), "有值就写出来");
+        let back: Item = serde_json::from_value(json).expect("新 item 应可读");
+        assert_eq!(
+            back.kind,
+            ItemKind::UserMessage {
+                text: "看这张图".into(),
+                images: vec![image],
+            }
+        );
+
+        // 可选字段缺省时不写 JSON（引用形状稳定，前端不用处理 null）。
+        let lean_image = ImageRef {
+            id: "x".into(),
+            media_type: "image/webp".into(),
+            path: ".agents/uploads/x.webp".into(),
+            url: String::new(),
+            description: String::new(),
+            width: None,
+            height: None,
+        };
+        let json = serde_json::to_value(&lean_image).unwrap();
+        for absent in ["url", "description", "width", "height"] {
+            assert!(json.get(absent).is_none(), "{absent} 缺省时不应出现");
+        }
+    }
+
     #[test]
     fn only_text_items_are_streamable() {
         assert!(
@@ -710,7 +832,8 @@ mod tests {
         );
         assert!(
             !ItemKind::UserMessage {
-                text: String::new()
+                text: String::new(),
+                images: Vec::new(),
             }
             .is_streamable()
         );

@@ -511,8 +511,21 @@ impl HistoryProjection {
                     // append）。它不重置 `turn_start`（不是 user 边界）。
                     messages.push(Message::system(text.clone()));
                 }
-                ItemKind::UserMessage { text } => {
-                    messages.push(Message::user(text.clone()));
+                // 图片只带**引用**进消息（path/description）；data URL 由 API 在
+                // 真正发请求前解析，并且只解析最近 N 张（见 api 的 `images` 模块）。
+                // 投影层不做 IO：这里是纯函数，读文件失败不该让历史投影失败。
+                ItemKind::UserMessage { text, images } => {
+                    let images = images
+                        .iter()
+                        .map(|image| {
+                            roostbot_agent::message::MessageImage::unresolved(
+                                image.media_type.clone(),
+                                image.path.clone(),
+                                image.description.clone(),
+                            )
+                        })
+                        .collect();
+                    messages.push(Message::user_with_images(text.clone(), images));
                     turn_start = messages.len();
                 }
                 // 只有完成的回复进上下文：started 的快照是空串（正文还在流）。
@@ -758,7 +771,13 @@ mod tests {
     }
 
     fn user(turn_id: TurnId, text: &str) -> Item {
-        item(turn_id, ItemKind::UserMessage { text: text.into() })
+        item(
+            turn_id,
+            ItemKind::UserMessage {
+                text: text.into(),
+                images: Vec::new(),
+            },
+        )
     }
 
     fn assistant(turn_id: TurnId, text: &str) -> Item {
@@ -1343,6 +1362,7 @@ mod tail_window_tests {
             status: ItemStatus::Completed,
             kind: ItemKind::UserMessage {
                 text: text.to_owned(),
+                images: Vec::new(),
             },
         }
     }

@@ -488,7 +488,10 @@ mod tests {
             id: ItemId::now(),
             turn_id,
             status: ItemStatus::Completed,
-            kind: ItemKind::UserMessage { text: text.into() },
+            kind: ItemKind::UserMessage {
+                text: text.into(),
+                images: Vec::new(),
+            },
         }
     }
 
@@ -539,11 +542,11 @@ mod tests {
         // 顺序必须与写入顺序一致（position 单调）。
         assert!(matches!(
             &stored.items[0].kind,
-            ItemKind::UserMessage { text } if text == "第一句"
+            ItemKind::UserMessage { text, .. } if text == "第一句"
         ));
         assert!(matches!(
             &stored.items[1].kind,
-            ItemKind::UserMessage { text } if text == "第二句"
+            ItemKind::UserMessage { text, .. } if text == "第二句"
         ));
         let messages = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
         assert_eq!(messages.len(), 2);

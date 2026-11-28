@@ -119,6 +119,7 @@ fn message(turn_id: TurnId, index: usize) -> Item {
         seq: None,
         kind: ItemKind::UserMessage {
             text: format!("消息{index}"),
+            images: Vec::new(),
         },
     }
 }

@@ -168,7 +168,10 @@ fn user_item(turn: TurnId, text: &str) -> Item {
         id: ItemId::now(),
         turn_id: turn,
         status: ItemStatus::Completed,
-        kind: ItemKind::UserMessage { text: text.into() },
+        kind: ItemKind::UserMessage {
+            text: text.into(),
+            images: Vec::new(),
+        },
     }
 }
 
