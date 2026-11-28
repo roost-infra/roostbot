@@ -1,0 +1,30 @@
+[package]
+name = "roostbot-vault"
+description = "密钥封装与 vault 文件：封装/解封、按引用发布、0600 落盘。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+roostbot-core = { workspace = true }
+# vault 快照来自 MCP 存储（`user_vault_snapshot` / `user_vault_fingerprint`）。
+roostbot-store = { workspace = true }
+# run 目录与 PTC 目录同根（`roostbot_tools::code_exec::RUNS_DIR`）。
+roostbot-tools = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+hmac = { workspace = true }
+ring = "0.17"
+
+[dev-dependencies]
+tokio = { workspace = true }
+uuid = { workspace = true }

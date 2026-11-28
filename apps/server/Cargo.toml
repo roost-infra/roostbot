@@ -47,6 +47,8 @@ roostbot-protocol = { workspace = true }
 roostbot-store = { workspace = true }
 # 指标端点的契约测试要注入"按片回放录制响应"的原生 provider（不碰外网）。
 roostbot-market = { workspace = true }
+# 网关接线的契约测试直接断言 grant 声明（ADR 0023）。
+roostbot-grant = { workspace = true }
 # 批次 10 的沙箱接口契约测试：假 provider / 假执行器直接实现 provider 层的 trait。
 roostbot-exec = { workspace = true }
 roostbot-policy = { workspace = true }

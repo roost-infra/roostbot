@@ -64,6 +64,7 @@ pub mod demo_model;
 pub mod desktop;
 pub mod error;
 pub mod frame_bus;
+pub mod gateway;
 mod images;
 pub mod inbox;
 pub mod integrations;

@@ -368,6 +368,18 @@ pub async fn start_turn_with_source(
         .await;
     }
 
+    // 授权在网关（ADR 0023）：起回合时**只调一次**，且在占线程槽位之前——
+    // 网关不可用要 503，不能留下一个永远 `running` 的 run。写出来的 vault 文件
+    // 是明文，所以这一回合真的起跑前任何失败都由 `PendingVault` 的 Drop 删掉。
+    let pending_vault = crate::vault::prepare_vault_for_run(
+        state,
+        &user_id,
+        workspace.id,
+        run_id,
+        bot.as_ref().map(|bot| bot.id),
+    )
+    .await?;
+
     // 图片落盘放在 `begin_run` **之前**：一旦占住了线程的 running 槽位，
     // 后续任何失败（包括写图片）都必须走完整的回合收尾；写文件这种可重试的
     // 前置步骤失败时，宁可在磁盘上留个孤儿文件，也不要留下一个永远 running
@@ -488,10 +500,8 @@ pub async fn start_turn_with_source(
         tracing::warn!(%thread_id, error = %err, "首回合写线程标题失败（不拦回合）");
     }
 
-    // 本回合的 vault：只写该工作区**启用 server 实际引用**的密钥；引用为空不写。
-    // 发布失败只 WARN——vault 不可用不该让回合失败（受影响的只是 MCP 凭据）。
-    let vault_file =
-        crate::vault::prepare_vault_for_run(state, &user_id, workspace.id, run_id).await;
+    // 走到这里才提交 vault 文件：上面的每一步都可能失败，失败时 Drop 已删文件。
+    let vault_file = pending_vault.commit();
 
     spawn_run(
         state,

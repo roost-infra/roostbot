@@ -1,4 +1,4 @@
-# 完整版（本机）：Postgres + Redis + server + worker + web。
+# 完整版（本机）：Postgres + Redis + gateway + server + worker + web。
 #   docker compose up -d --wait
 # 需要在仓库根 .env 里提供 ROOSTBOT_DEEPSEEK_API_KEY（或替换成自己的模型）。
 name: roostbot
@@ -33,6 +33,41 @@ services:
       timeout: 3s
       retries: 20
 
+  # 授权 / 权限快照 / vault 签发的权威（ADR 0023）。**不是反代**：
+  # 只有健康检查与 /internal/v1/grants*，不转发 SSE / 模型流 / 工具调用。
+  # 不映射宿主端口：只在 compose 网络内可达（信任边界）。
+  gateway:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.server
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+        CARGO_PROFILE_RELEASE_LTO: ${CARGO_PROFILE_RELEASE_LTO:-thin}
+        APT_MIRROR: ${APT_MIRROR:-deb.debian.org}
+    entrypoint: ["roostbot-gateway"]
+    environment:
+      ROOSTBOT_ENV: dev
+      ROOSTBOT_LOG: info
+      ROOSTBOT_GATEWAY_ADDR: 0.0.0.0:8001
+      DATABASE_URL: postgres://roostbot:${POSTGRES_PASSWORD:-roostbot}@postgres:5432/roostbot
+      ROOSTBOT_SERVICE_TOKEN: ${ROOSTBOT_SERVICE_TOKEN:-dev-service-token}
+      # 同一把 vault 密钥（api 封装 / gateway 解密）；dev 缺省两边都用固定 dev 密钥。
+      ROOSTBOT_VAULT_KEY: ${ROOSTBOT_VAULT_KEY:-}
+      # grant 签名密钥：非 dev 必须配 32 字节 base64，缺了网关直接启动失败。
+      ROOSTBOT_GRANT_KEY: ${ROOSTBOT_GRANT_KEY:-}
+      ROOSTBOT_ALLOW_LOCAL_EXEC: "1"
+      NO_PROXY: 127.0.0.1,localhost,postgres,redis
+    expose:
+      - "8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   server:
     build:
       context: .
@@ -56,7 +91,12 @@ services:
       ROOSTBOT_FRAMES: redis
       ROOSTBOT_FRAMES_URL: redis://redis:6379
       ROOSTBOT_DEV_NO_AUTH: "1"
-      NO_PROXY: 127.0.0.1,localhost,postgres,redis
+      # 网关（ADR 0023）：起回合时申请一次 grant；网关没起来就不接受新回合。
+      ROOSTBOT_GATEWAY_URL: http://gateway:8001
+      ROOSTBOT_SERVICE_TOKEN: ${ROOSTBOT_SERVICE_TOKEN:-dev-service-token}
+      # api 只做封装、gateway 做解密，两边必须是同一把 vault 密钥（dev 缺省为固定值）。
+      ROOSTBOT_VAULT_KEY: ${ROOSTBOT_VAULT_KEY:-}
+      NO_PROXY: 127.0.0.1,localhost,postgres,redis,gateway
     volumes:
       - roostbot-data:/data
       - ./deploy/models.json:/etc/roostbot/models.json:ro
@@ -64,6 +104,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      gateway:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
@@ -92,7 +134,11 @@ services:
       ROOSTBOT_ALLOW_LOCAL_EXEC: "1"
       ROOSTBOT_FRAMES: redis
       ROOSTBOT_FRAMES_URL: redis://redis:6379
-      NO_PROXY: 127.0.0.1,localhost,postgres,redis
+      # 自动化触发与线程唤醒也走 start_turn，所以同样要申请 grant。
+      ROOSTBOT_GATEWAY_URL: http://gateway:8001
+      ROOSTBOT_SERVICE_TOKEN: ${ROOSTBOT_SERVICE_TOKEN:-dev-service-token}
+      ROOSTBOT_VAULT_KEY: ${ROOSTBOT_VAULT_KEY:-}
+      NO_PROXY: 127.0.0.1,localhost,postgres,redis,gateway
     volumes:
       - roostbot-data:/data
       - ./deploy/models.json:/etc/roostbot/models.json:ro
