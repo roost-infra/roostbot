@@ -149,14 +149,38 @@ P0 只加 **6 个后端端点**、**10 个 widget**、**1 个预设**。端点�
 - 每个 widget 必须实现 loading / 空态 / 错误态 / `stale` 四态（#104 §6 验收）。
 - 单位与格式统一：涨跌幅 `+2.31%`；成交额自动缩写（`12.3亿`）；时间用 `as_of` 的本地时区。
 
+## 上游事实核对（2026-11-29，必须按这个来）
+
+#104 §2 说 P0「现有数据即可（无新上游）」，这句话**只在"上游域"层面成立，在"调用形态"层面不成立**：
+
+- `crates/roostbot-market/src/eastmoney.rs` 现在只有逐标的接口：
+  `push2 /api/qt/stock/get`（报价/快照）、`push2his …/kline/get`（日线）、`trends2`、`fflow`、`details`。
+- 全仓库 grep `clist` 为 **0**。没有任何「一次拿全市场」的调用。
+- 因此 `breadth` / `rank` / `sectors` / `volume-surge` 都**必须新增 clist 客户端**：
+  `https://push2.eastmoney.com/api/qt/clist/get`，`fields=f2,f3,f5,f6,f7,f8,f10,f12,f13,f14,f20,f62`，
+  `fltt=2&invt=2&np=1`。
+  - 全市场股票：`fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23`（深主板/创业板/沪主板/科创板），
+    `pn=1&pz=6000`（一次拿完；拿不全再按 pn 分页补齐，单次不超过 2 页）。
+  - 板块：`fs=m:90+t:2`（行业）、`m:90+t:3`（概念），`pz=500`。
+- 这仍然是**同一个上游域**（push2.eastmoney.com）、同一套熔断与缓存，所以 #104「不接 P1 新上游
+  datacenter/push2ex」的前提不变。但工时上它是新增调用，不是"复用现成快照"。
+
+结论：Vale 的 P0 第一步在 `roostbot-market` 里补一个 `clist` 解析 + 取数（纯解析放
+`parse.rs`/新 `clist.rs`，请求放 `eastmoney.rs`），并把「一次 clist 拿全市场」当成端点聚合的唯一数据源。
+**不要为 breadth 逐个标的发 5000 次 `stock/get`** —— 那会立刻被限流。
+
+其余端点不新增上游：`combo-risk` 用现有 kline；`indicators` 用现有 kline；`watchlistBoard`/`indices`/
+`health` 全用现有接口。
+
 ## 为什么
 
 - **`comboRisk` 放后端**：前端要算相关系数就得为 N 个标的分发 N 次日线请求，既是 N+1，
   又把口径散落到前端。指标库是后端「统一算」，风险统计同理。
 - **`stale` 进每个响应**：上游失败时缓存回填是必需的，但不告知用户就成了静默错误。
 - **`indicators` 不挂 `ashare/`**：它对任何市场都成立，挂进 A 股路径等于把通用能力锁死在一个市场下。
-- **P0 不引入新上游**：只复用 Eastmoney → Tencent → Sina 链路和现有 clist 字段（f3/f7/f8/f10/f62），
-  P1 的 datacenter/push2ex 一律不碰。
+- **P0 不引入新的上游域**：仍是 push2.eastmoney.com + 现有熔断/缓存，P1 的 datacenter/push2ex
+  一律不碰；但调用形态要从「逐标的 `stock/get`」扩到「一次 `clist` 拿全市场」——这是新增工作量，
+  不是复用现成快照（#104 §2 的措辞在这点上不准，以本文「上游事实核对」为准）。
 
 ## 分工（P0）
 
@@ -167,7 +191,7 @@ P0 只加 **6 个后端端点**、**10 个 widget**、**1 个预设**。端点�
 
 ## 代价
 
-- 全市场 clist 聚合在冷缓存时是重请求，必须 Redis 30–60s + 单飞，否则东财限流。
+- 新增 clist 客户端与解析（含分页、字段缺失、部分失败），且冷缓存时是重请求：必须 Redis 30–60s + 单飞，否则东财限流。
 - 多一个 `combo-risk` 端点，Vale 的 P0 从 5 个变 6 个。
 - `stale` 要求缓存层保留上一份值和时间戳，缓存实现比纯 TTL 复杂一点。
 - 前端必须先按契约搭 mock，真端点形状若变，改动集中在 adapter 一处。
