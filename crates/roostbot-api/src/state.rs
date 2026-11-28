@@ -8,21 +8,23 @@ use roostbot_agent::model::Model;
 use roostbot_core::{Integrations, Settings, WorkspaceId};
 use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
+use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BotStore, ChartAnnotationStore, ComputerStore,
-    DiskMemoryStore, InboxStore, IntegrationStore, MarketStore, McpSnapshotStore, McpStore,
-    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
-    MemoryChartAnnotationStore, MemoryComputerStore, MemoryInboxStore, MemoryIntegrationStore,
-    MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryPluginStore,
-    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore,
-    MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore,
-    MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgAutomationStore, PgBotStore, PgChartAnnotationStore, PgComputerStore,
-    PgInboxStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
-    PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
-    PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
-    PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
-    UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
+    DesktopSessionStore, DiskMemoryStore, InboxStore, IntegrationStore, MarketStore,
+    McpSnapshotStore, McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
+    MemoryBotStore, MemoryChartAnnotationStore, MemoryComputerStore, MemoryDesktopSessionStore,
+    MemoryInboxStore, MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore,
+    MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
+    MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore,
+    MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore,
+    PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore, PgChartAnnotationStore,
+    PgComputerStore, PgDesktopSessionStore, PgInboxStore, PgIntegrationStore, PgMarketStore,
+    PgMcpSnapshotStore, PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore, PgSubAgentStore,
+    PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore, PgUserStore,
+    PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
+    SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserMcpStore, UserStore,
+    WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
@@ -109,6 +111,10 @@ pub struct Stores {
     ///
     /// 子代理线程本身仍在 `thread` 里；这里只是运行层的登记与并发不变量。
     pub subagent: Arc<dyn SubAgentStore>,
+    /// 桌面会话（view / control 仲裁 + ticket）。迁移 0041。
+    ///
+    /// **只加这一个字段**：会话、ticket、历史都在同一张表 / 同一个生命周期里。
+    pub desktop: Arc<dyn DesktopSessionStore>,
     /// 线程收件箱（T9：steering / queue / interrupt）。
     ///
     /// 与 `thread` 分开放：历史真相在 items，收件箱只是"还没进入历史"的暂存，
@@ -145,6 +151,7 @@ impl Stores {
                 skills: Arc::new(PgSkillStore::new(pool.clone())),
                 plugins: Arc::new(PgPluginStore::new(pool.clone())),
                 computers: Arc::new(PgComputerStore::new(pool.clone())),
+                desktop: Arc::new(PgDesktopSessionStore::new(pool.clone())),
                 thread_meta: Arc::new(PgThreadMetaStore::new(pool.clone())),
                 files_meta: Arc::new(PgWorkspaceFilesStore::new(pool.clone())),
                 chart_annotations: Arc::new(PgChartAnnotationStore::new(pool.clone())),
@@ -170,6 +177,7 @@ impl Stores {
                 skills: Arc::new(MemorySkillStore::new()),
                 plugins: Arc::new(MemoryPluginStore::new()),
                 computers: Arc::new(MemoryComputerStore::new()),
+                desktop: Arc::new(MemoryDesktopSessionStore::new()),
                 thread_meta: Arc::new(MemoryThreadMetaStore::new()),
                 files_meta: Arc::new(MemoryWorkspaceFilesStore::new()),
                 chart_annotations: Arc::new(MemoryChartAnnotationStore::new()),
@@ -223,6 +231,11 @@ pub struct AppState {
     /// `None` = 这个部署**没有配置执行面**（`ROOSTBOT_SANDBOX_PROVIDER` 空白）：
     /// 6 条 `sandbox/*` 接口返回 503，`run_command` 不注册。
     pub sandbox: Option<Arc<dyn SandboxProvider>>,
+    /// 桌面能力（Daytona 真实现 / docker·local 诚实不可用）。
+    ///
+    /// `None` = 这个部署没有桌面能力：6 条桌面接口回 501 `desktop_unavailable`
+    /// （与"机器没起来"的 409 分开，前端据此隐藏入口）。
+    pub desktop: Option<Arc<dyn DesktopRuntime>>,
     /// 进程级执行器（显式注入 / local 单机）。
     ///
     /// docker / daytona 的回合在 `spawn_run` 里按**线程所属工作区**解析
@@ -294,6 +307,8 @@ pub struct AppStateBuilder {
     secrets: Option<Arc<dyn SecretBox>>,
     /// 三态：`FromEnv`（默认）/ 显式关闭 / 显式注入。
     sandbox: SandboxChoice,
+    /// 桌面运行时：默认跟随沙箱来源（环境变量），测试可显式注入 / 关闭。
+    desktop: DesktopChoice,
     exec: Option<Arc<dyn ExecServer>>,
     command_jobs: Option<Arc<dyn CommandJobStore>>,
     ptc_runs: Option<Arc<dyn PtcRunStore>>,
@@ -314,6 +329,17 @@ enum SandboxChoice {
     FromEnv,
     Disabled,
     Provider(Arc<dyn SandboxProvider>),
+}
+
+/// 桌面运行时的来源。
+///
+/// `FollowSandbox`：沙箱是环境变量构造的（生产）就按同一份 `sandbox:` 配置造桌面；
+/// 沙箱是显式注入的（测试 / 单机）就**没有桌面**——测试要 501 就必须确定命中，
+/// 不能碰运气看进程环境变量。
+enum DesktopChoice {
+    FollowSandbox,
+    Disabled,
+    Runtime(Arc<dyn DesktopRuntime>),
 }
 
 impl AppStateBuilder {
@@ -497,6 +523,20 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入桌面运行时（测试的假实现；生产默认按沙箱配置构造）。
+    #[must_use]
+    pub fn with_desktop_runtime(mut self, runtime: Arc<dyn DesktopRuntime>) -> Self {
+        self.desktop = DesktopChoice::Runtime(runtime);
+        self
+    }
+
+    /// 显式声明这个部署没有桌面能力（6 条桌面接口回 501）。
+    #[must_use]
+    pub fn without_desktop_runtime(mut self) -> Self {
+        self.desktop = DesktopChoice::Disabled;
+        self
+    }
+
     /// 显式注入执行器（测试的假 `ExecServer`，或 local 单机部署）。
     #[must_use]
     pub fn with_exec(mut self, exec: Arc<dyn ExecServer>) -> Self {
@@ -643,10 +683,21 @@ impl AppStateBuilder {
             stores.subagent = store;
         }
 
+        // 桌面跟随沙箱来源：生产（FromEnv）按同一份配置构造，测试注入的 provider
+        // 不会偷偷读环境变量。判定要在 `self.sandbox` 被移走之前做。
+        let sandbox_from_env = matches!(self.sandbox, SandboxChoice::FromEnv);
         let sandbox = match self.sandbox {
             SandboxChoice::Provider(provider) => Some(provider),
             SandboxChoice::Disabled => None,
             SandboxChoice::FromEnv => crate::sandbox::provider_from_env(),
+        };
+        let desktop = match self.desktop {
+            DesktopChoice::Runtime(runtime) => Some(runtime),
+            DesktopChoice::Disabled => None,
+            DesktopChoice::FollowSandbox if sandbox_from_env => {
+                roostbot_sandbox::desktop_runtime_from_env()
+            }
+            DesktopChoice::FollowSandbox => None,
         };
         // 交棒账本只在有数据库时存在（内存模式没有"另一个进程"来收命令）。
         let command_jobs = self.command_jobs.or_else(|| {
@@ -728,6 +779,7 @@ impl AppStateBuilder {
                 .artifact_blobs
                 .unwrap_or_else(|| Arc::new(DirArtifactBlobs::from_env())),
             sandbox,
+            desktop,
             exec: self.exec,
             command_jobs,
             ptc_runs,
@@ -838,6 +890,7 @@ impl AppState {
             secrets: None,
             subagent: None,
             sandbox: SandboxChoice::FromEnv,
+            desktop: DesktopChoice::FollowSandbox,
             exec: None,
             command_jobs: None,
             ptc_runs: None,
@@ -1044,6 +1097,7 @@ impl std::fmt::Debug for AppState {
             .field("builtin_mcp", &self.builtin_mcp.servers().len())
             .field("mcp_oauth", &self.mcp_oauth.is_some())
             .field("sandbox", &self.sandbox.as_ref().map(|p| p.kind()))
+            .field("desktop", &self.desktop.is_some())
             .field("command_jobs", &self.command_jobs.is_some())
             .field("ptc_runs", &self.ptc_runs.is_some())
             .field("telemetry", &self.telemetry.enabled())

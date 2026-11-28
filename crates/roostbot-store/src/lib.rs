@@ -17,6 +17,7 @@ pub mod automation;
 pub mod bot;
 pub mod chart_annotation;
 pub mod computer;
+pub mod desktop;
 pub mod inbox;
 pub mod integration;
 pub mod market;
@@ -61,6 +62,10 @@ pub use computer::{
     BoundWorkspace, ComputerKind, ComputerRecord, ComputerStatus, ComputerStore,
     ComputerStoreError, MemoryComputerStore, NewComputer, NewSshPairing, PgComputerStore,
     PrimaryOutcome, ResourceTier, SshClientKey, SshPairing, SshPairingStatus, StoredSshKey,
+};
+pub use desktop::{
+    CONTROL_IDLE_TIMEOUT, DESKTOP_HISTORY_LIMIT, DesktopRole, DesktopSession, DesktopSessionStore,
+    MemoryDesktopSessionStore, NewDesktopSession, PgDesktopSessionStore, TICKET_BYTES, TICKET_TTL,
 };
 pub use inbox::{
     InboxItem, InboxKind, InboxStatus, InboxStore, MemoryInboxStore, NewInboxItem, PgInboxStore,

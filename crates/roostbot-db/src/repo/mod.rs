@@ -5,6 +5,7 @@ pub mod bots;
 pub mod chart_annotations;
 pub mod command_jobs;
 pub mod computers;
+pub mod desktop_sessions;
 pub mod dm;
 pub mod inbox;
 pub mod integrations;

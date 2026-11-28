@@ -24,6 +24,7 @@ pub use repo::command_jobs::{CommandJobRepo, CommandJobRow, NewCommandJobRow};
 pub use repo::computers::{
     ComputerRepo, ComputerRow, NewComputerRow, PrimaryOutcome, SshKeyRow, SshPairingRow,
 };
+pub use repo::desktop_sessions::{DesktopSessionRepo, DesktopSessionRow, NewDesktopSessionRow};
 pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::inbox::{InboxRepo, InboxRow, NewInboxRow};
 pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrationAccountRow};

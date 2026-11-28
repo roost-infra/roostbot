@@ -50,6 +50,13 @@ pub enum ComputerError {
     ProviderUnavailable { computer_id: Option<String> },
     /// 501 `desktop_unsupported`：路由在、能力按规格暂缓（契约 §3.3）。
     DesktopUnsupported,
+    /// 501 `desktop_unavailable`：这个部署没有桌面运行时（或 docker/local 没有桌面）。
+    ///
+    /// 与 [`Self::DesktopUnsupported`] 的区别：那个是"功能还没做"，这个是
+    /// "功能在、这台机器/这个部署没有桌面能力"——前端同样隐藏入口。
+    DesktopUnavailable,
+    /// 409 `desktop_control_busy`：这台机器已经有 control 会话，要先 takeover。
+    DesktopControlBusy,
     /// 409 `host_key_mismatch`：与首次信任的 host key 不一致。
     HostKeyMismatch {
         expected: Option<String>,
@@ -89,10 +96,11 @@ impl ComputerError {
             | Self::PairingExpired
             | Self::ProviderRefTaken
             | Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::InsufficientCapacity
+            Self::DesktopControlBusy
+            | Self::InsufficientCapacity
             | Self::ProviderUnavailable { .. }
             | Self::StoreUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::DesktopUnsupported => StatusCode::NOT_IMPLEMENTED,
+            Self::DesktopUnsupported | Self::DesktopUnavailable => StatusCode::NOT_IMPLEMENTED,
             Self::Api(err) => err.status(),
         }
     }
@@ -151,6 +159,14 @@ impl ComputerError {
                 "code": "desktop_unsupported",
                 "hint": "桌面会话 / 截图在 v1 暂缓，入口请按本错误码隐藏",
             }),
+            Self::DesktopUnavailable => json!({
+                "code": "desktop_unavailable",
+                "hint": "这个部署 / 这台机器没有桌面能力（docker、local、ssh 都没有）",
+            }),
+            Self::DesktopControlBusy => json!({
+                "code": "desktop_control_busy",
+                "hint": "已经有一条 control 会话；接管请走 POST .../desktop/takeover",
+            }),
             Self::HostKeyMismatch { expected, actual } => json!({
                 "code": "host_key_mismatch",
                 "expected_fingerprint": expected,
@@ -188,6 +204,22 @@ impl IntoResponse for ComputerError {
 impl From<ApiError> for ComputerError {
     fn from(err: ApiError) -> Self {
         Self::Api(err)
+    }
+}
+
+impl From<roostbot_store::StoreError> for ComputerError {
+    fn from(err: roostbot_store::StoreError) -> Self {
+        use roostbot_store::StoreError;
+        match err {
+            StoreError::Conflict(message) => Self::Conflict(message),
+            StoreError::Unavailable(message) => {
+                tracing::error!(error = %message, "桌面会话存储不可用");
+                Self::StoreUnavailable(message)
+            }
+            // 桌面会话的存储不会产生这些变体；保底翻成存储故障（503），
+            // 不要用 404 掩盖掉一次真实的存储异常。
+            other => Self::StoreUnavailable(other.to_string()),
+        }
     }
 }
 
