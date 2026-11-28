@@ -1,0 +1,18 @@
+{
+  "name": "astock-data",
+  "transport": "http",
+  "url_env": "ROOSTBOT_ASTOCK_MCP_URL",
+  "default_url": "http://127.0.0.1:50052/mcp",
+  "expose": {
+    "market": [
+      "get_a_realtime",
+      "get_a_hist",
+      "get_a_intraday",
+      "get_a_indices",
+      "get_a_search",
+      "get_a_stock_info"
+    ],
+    "fundamental": ["get_a_financials", "get_a_financial_statements"]
+  },
+  "tool_exposure_mode": "summary"
+}
