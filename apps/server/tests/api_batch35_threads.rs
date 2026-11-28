@@ -956,3 +956,62 @@ async fn cross_user_access_is_404_everywhere() {
         assert_eq!(code_of(&body), "thread_not_found", "{method} {uri}");
     }
 }
+
+/// 侧栏按工作区分组：`?workspace_id=` 必须真的过滤，否则每个工作区下面都会
+/// 列出全部对话（用户可见的 bug）。
+#[tokio::test]
+async fn list_threads_filters_by_workspace() {
+    let harness = Harness::new();
+
+    let (status, _, ws) = harness
+        .send("POST", "/api/v1/workspaces", ALICE, Some(json!({ "name": "分组A" })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建工作区失败: {ws}");
+    let ws_id = ws["id"].as_str().expect("工作区 id").to_owned();
+
+    let (status, _, thread) = harness
+        .send(
+            "POST",
+            "/api/v1/threads",
+            ALICE,
+            Some(json!({ "title": "A 的对话", "workspace_id": ws_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建线程失败: {thread}");
+    let thread_id = thread_id_of(&thread);
+    assert_eq!(thread["workspace_id"], ws_id, "{thread}");
+
+    // 另一个线程落在 home（没带 workspace_id）。
+    let home_thread = harness.create_thread(ALICE, "home 的对话").await;
+    assert_ne!(thread_id_of(&home_thread), thread_id);
+
+    let (status, _, list) = harness
+        .send("GET", &format!("/api/v1/threads?workspace_id={ws_id}"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "只应列出该工作区的线程: {list}");
+    assert_eq!(items[0]["id"], thread_id);
+
+    // 空工作区 → 空列表，而不是全量。
+    let (_, _, other_ws) = harness
+        .send("POST", "/api/v1/workspaces", ALICE, Some(json!({ "name": "分组B" })))
+        .await;
+    let other_id = other_ws["id"].as_str().expect("工作区 id");
+    let (_, _, empty) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/threads?workspace_id={other_id}"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(empty["items"].as_array().map(Vec::len), Some(0), "{empty}");
+
+    // 非法 uuid → 400，不静默退化成全量。
+    let (status, _, bad) = harness
+        .send("GET", "/api/v1/threads?workspace_id=not-a-uuid", ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    assert_eq!(bad["detail"]["code"], "invalid_workspace_id", "{bad}");
+}

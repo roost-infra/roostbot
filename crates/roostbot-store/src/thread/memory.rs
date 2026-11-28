@@ -422,6 +422,7 @@ impl ThreadStore for MemoryThreadStore {
         limit: usize,
         cursor: Option<ThreadCursor>,
         archived: bool,
+        workspace_id: Option<Uuid>,
     ) -> Result<Vec<ThreadSummary>, StoreError> {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         let mut rows: Vec<ThreadSummary> = threads
@@ -429,6 +430,11 @@ impl ThreadStore for MemoryThreadStore {
             .filter(|entry| entry.deleted_at.is_none())
             .filter(|entry| entry.owner.as_deref() == Some(user_id))
             .filter(|entry| entry.archived == archived)
+            .filter(|entry| {
+                workspace_id.is_none_or(|workspace| {
+                    entry.thread.as_ref().is_some_and(|thread| thread.workspace_id.as_uuid() == workspace)
+                })
+            })
             .filter_map(|entry| {
                 entry.thread.clone().map(|thread| ThreadSummary {
                     thread,

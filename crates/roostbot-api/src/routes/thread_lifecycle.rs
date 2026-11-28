@@ -324,6 +324,9 @@ pub struct ListThreadsQuery {
     /// 默认只列未归档。
     #[serde(default)]
     pub archived: Option<bool>,
+    /// 只列该工作区的线程；缺省 = 全部（前端侧栏按工作区分组时会带上它）。
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 /// `GET /api/v1/threads?limit=&cursor=&archived=`
@@ -334,6 +337,18 @@ pub async fn list_threads(
 ) -> Result<Json<Value>, ApiError> {
     let limit = normalize_limit(query.limit);
     let cursor = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let workspace = query
+        .workspace_id
+        .as_deref()
+        .map(|raw| {
+            Uuid::parse_str(raw).map_err(|_| {
+                ApiError::bad_request_with(json!({
+                    "code": "invalid_workspace_id",
+                    "workspace_id": raw,
+                }))
+            })
+        })
+        .transpose()?;
     // 多取一条判断还有没有下一页。
     let summaries = state
         .stores
@@ -343,6 +358,7 @@ pub async fn list_threads(
             limit + 1,
             cursor,
             query.archived.unwrap_or(false),
+            workspace,
         )
         .await?;
     let has_more = summaries.len() > limit;

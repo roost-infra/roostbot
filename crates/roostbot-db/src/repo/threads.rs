@@ -177,12 +177,14 @@ impl ThreadRepo {
         limit: usize,
         cursor: Option<ThreadCursor>,
         archived: bool,
+        workspace_id: Option<Uuid>,
     ) -> Result<Vec<ThreadRow>, sqlx::Error> {
         let cursor_id = cursor.as_ref().map(|cursor| cursor.id);
         sqlx::query_as::<_, ThreadRow>(&format!(
             "select {columns} from threads t \
              where t.user_id = $1 and t.deleted_at is null \
                and (t.archived_at is not null) = $2 \
+               and ($5::uuid is null or t.workspace_id = $5) \
                and ($3::uuid is null or (t.updated_at, t.id) < ( \
                      select c.updated_at, c.id from threads c \
                      where c.id = $3 and c.user_id = $1)) \
@@ -193,6 +195,7 @@ impl ThreadRepo {
         .bind(archived)
         .bind(cursor_id)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(workspace_id)
         .fetch_all(pool)
         .await
     }

@@ -42,6 +42,24 @@ use crate::catalog::CatalogError;
 use crate::error::ApiError;
 use crate::state::AppState;
 
+/// 从首条消息取一个标题：第一行、去掉列表/引用前缀、最多 60 个字符。
+fn derive_thread_title(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .trim_start_matches(['#', '>', '-', '*', ' ', '\t'])
+        .trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    Some(title)
+}
+
 /// 起回合的输入。`model` 是"这一轮用哪个模型"：显式给出时以它为准并写回线程
 /// 设置（issue #30，线程模型可切换）；没给时沿用线程设置。
 ///
@@ -441,6 +459,23 @@ pub async fn start_turn_with_source(
         // 存储失败时不接受这个回合：没落库的历史不可重放。
         state.admission.release_turn(run_id);
         return Err(err);
+    }
+
+    // 首个回合给线程起个标题：前端标题栏读 `thread.title`，为空时只能回退成
+    // 工作区名（所有对话看起来同名）。只写一次；已经给过标题就不动。
+    if stored_thread
+        .as_ref()
+        .and_then(|thread| thread.title.as_deref())
+        .is_none_or(str::is_empty)
+        && let Some(text) = prompt.as_deref()
+        && let Some(title) = derive_thread_title(text)
+        && let Err(err) = state
+            .stores
+            .thread
+            .update_thread(thread_id, Some(Some(title)), None, None)
+            .await
+    {
+        tracing::warn!(%thread_id, error = %err, "首回合写线程标题失败（不拦回合）");
     }
 
     // 本回合的 vault：只写该工作区**启用 server 实际引用**的密钥；引用为空不写。

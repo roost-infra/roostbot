@@ -280,6 +280,7 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
         limit: usize,
         cursor: Option<ThreadCursor>,
         archived: bool,
+        workspace_id: Option<Uuid>,
     ) -> Result<Vec<ThreadSummary>, StoreError>;
 
     /// 改标题 / 归档 / 置顶。`title` 三态：`None` 不改、`Some(None)` 清空、`Some(Some)` 写入；

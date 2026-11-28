@@ -341,6 +341,7 @@ impl ThreadStore for PgThreadStore {
         limit: usize,
         cursor: Option<ThreadCursor>,
         archived: bool,
+        workspace_id: Option<Uuid>,
     ) -> Result<Vec<ThreadSummary>, StoreError> {
         let rows = ThreadRepo::list_page(
             &self.pool,
@@ -351,6 +352,7 @@ impl ThreadStore for PgThreadStore {
                 id: cursor.id.as_uuid(),
             }),
             archived,
+            workspace_id,
         )
         .await
         .map_err(|err| db_error(&err))?;
