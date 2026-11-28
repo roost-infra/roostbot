@@ -6,6 +6,8 @@
 #   ASTOCK_MCP_PORT=50056 scripts/run-astock-mcp.sh   # 换端口
 #   ASTOCK_MCP_DIR=~/src/astock-data-mcp scripts/run-astock-mcp.sh
 #   ASTOCK_MCP_HOST=0.0.0.0 scripts/run-astock-mcp.sh # 故意暴露到局域网
+#   ASTOCK_MCP_PYTHON=/tmp/astock-venv/bin/python scripts/run-astock-mcp.sh
+#       # 用临时 venv 的解释器（依赖装在那里，不污染系统 python）
 #
 # 起来之后，在**另一个** shell 里让 roostbot 接上它（预设见
 # assets/mcp/astock-data.json，说明见 docs/integrations/astock-data-mcp.md）:
@@ -21,20 +23,21 @@ set -euo pipefail
 DIR="${ASTOCK_MCP_DIR:-/Users/hjx/project/astock-data-mcp}"
 PORT="${ASTOCK_MCP_PORT:-50052}"
 HOST="${ASTOCK_MCP_HOST:-127.0.0.1}"
+PYTHON="${ASTOCK_MCP_PYTHON:-python3}"
 
 if [ ! -f "$DIR/server.py" ]; then
   echo "找不到 $DIR/server.py；用 ASTOCK_MCP_DIR 指向 astock-data-mcp 仓库" >&2
   exit 1
 fi
 
-command -v python3 >/dev/null 2>&1 || {
-  echo "需要 python3（astock-data-mcp 是 Python 服务）" >&2
+command -v "$PYTHON" >/dev/null 2>&1 || {
+  echo "找不到 Python 解释器: $PYTHON（用 ASTOCK_MCP_PYTHON 指定）" >&2
   exit 1
 }
 
 if [ "${ASTOCK_MCP_SKIP_DEPS:-0}" != "1" ]; then
   # 只做 import 探测，不 import 本体（import server.py 会拉网络/落缓存）。
-  if ! python3 - "$DIR" <<'PY'
+  if ! "$PYTHON" - "$DIR" <<'PY'
 import importlib.util
 import sys
 
@@ -58,4 +61,5 @@ fi
 
 cd "$DIR"
 echo "astock-data-mcp → http://$HOST:$PORT/mcp  （/health /tools /metrics 同端口）"
-exec python3 server.py --host "$HOST" --port "$PORT"
+echo "解释器: $PYTHON"
+exec "$PYTHON" server.py --host "$HOST" --port "$PORT"
