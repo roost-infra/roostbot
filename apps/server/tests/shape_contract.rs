@@ -272,6 +272,19 @@ impl Harness {
             .expect("写终态");
         (parent, child, name)
     }
+
+    /// 往工作区写一个文件（`PUT .../files/write`），返回 200 的响应体。
+    async fn write_workspace_file(&self, workspace_id: &str, path: &str, content: &str) -> Value {
+        let (status, body) = self
+            .send(
+                "PUT",
+                &format!("/api/v1/workspaces/{workspace_id}/files/write"),
+                Some(json!({ "path": path, "content": content })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "写 {path} 失败: {body}");
+        body
+    }
 }
 
 fn assert_fixture(name: &str, response: &Value) {
@@ -303,6 +316,8 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "automations",
         "subagents",
         "users-me",
+        "workspace-files",
+        "workspace-file-read",
         "commands",
     ] {
         let document = load_fixture(name);
@@ -823,6 +838,139 @@ async fn users_me_derives_dsalpha_fields() {
     );
     // 整个响应仍满足前端 User 形状。
     assert_fixture("users-me", &body);
+}
+
+// ---------------------------------------------------------------- files
+
+/// `GET /workspaces/{id}/files`：前端要的 `files: string[]` 是**工作区相对的扁平
+/// 文件路径**，与 `entries` 同源（只取文件）；列子目录时要补上目录前缀。
+#[tokio::test]
+async fn workspace_files_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    harness
+        .write_workspace_file(&workspace_id, "report.md", "# 报告\n正文\n")
+        .await;
+    harness
+        .write_workspace_file(&workspace_id, "docs/notes.md", "notes\n")
+        .await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files?path=.&depth=2"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace_id"], json!(workspace_id));
+    let files = body["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("files 必须是数组: {body}"));
+    assert!(
+        files.contains(&json!("report.md")),
+        "根目录文件要在 files 里: {body}"
+    );
+    assert!(
+        files.contains(&json!("docs/notes.md")),
+        "递归文件要用工作区相对路径: {body}"
+    );
+    assert!(
+        !files.contains(&json!("docs")),
+        "目录不能进 files（前端 buildFileTree 只吃文件路径）: {body}"
+    );
+    assert_eq!(
+        files.len(),
+        body["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter(|entry| entry["kind"] == json!("file"))
+            .count(),
+        "files 与 entries 的文件条目同源: {body}"
+    );
+    assert_fixture("workspace-files", &body);
+
+    // 列子目录：entries 相对该目录，files 仍相对工作区根（可直接喂文件树）。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files?path=docs"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["files"],
+        json!(["docs/notes.md"]),
+        "列 docs 时 files 要带 docs/ 前缀: {body}"
+    );
+
+    // 空数据路径：新工作区没有文件，键都在且是空数组（`.agents` 挂载目录是
+    // dir，不会进 files）。
+    let empty = Harness::new();
+    let empty_workspace = empty.home_workspace().await;
+    let (status, body) = empty
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{empty_workspace}/files"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"], json!([]), "{body}");
+    assert_fixture("workspace-files", &body);
+}
+
+/// `GET /workspaces/{id}/files/read`：补 `workspace_id` 与按扩展名推导的 `mime`。
+#[tokio::test]
+async fn workspace_file_read_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    harness
+        .write_workspace_file(&workspace_id, "report.md", "# 报告\n正文\n")
+        .await;
+    harness
+        .write_workspace_file(&workspace_id, "data/blob.zzz", "不是已知扩展名\n")
+        .await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files/read?path=report.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace_id"], json!(workspace_id));
+    assert_eq!(body["content"], json!("# 报告\n正文\n"));
+    assert_eq!(
+        body["mime"],
+        json!("text/markdown; charset=utf-8"),
+        "按扩展名推导: {body}"
+    );
+    assert_fixture("workspace-file-read", &body);
+
+    // 未知扩展名：诚实 application/octet-stream，不嗅探、不猜。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files/read?path=data/blob.zzz"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mime"], json!("application/octet-stream"), "{body}");
+
+    // 归属/404 语义不变：不存在的文件仍是 404。
+    let (status, _) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files/read?path=missing.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// `GET /threads/{id}/commands`：`{thread_id, commands}`（审计未发现差）。

@@ -397,12 +397,68 @@ pub async fn list_files(
             size: entry.size,
         })
         .collect();
+    // 前端（`useWorkspaceFiles` → `buildFileTree`）读 `files: string[]`，且要的是
+    // **工作区相对**的扁平文件路径（`entries[].path` 相对被列举目录）。
+    // 目录不进这个列表：`buildFileTree` 只接受文件路径。
+    let files: Vec<String> = listing
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == roostbot_tools::fs::EntryKind::File)
+        .map(|entry| workspace_relative_path(&path, &entry.path))
+        .collect();
 
     Ok(Json(json!({
+        "workspace_id": workspace.id.to_string(),
         "path": path,
         "entries": entries,
+        "files": files,
         "truncated": listing.truncated,
     })))
+}
+
+/// 把"相对被列举目录"的 entry 路径拼成**相对工作区根**的路径。
+///
+/// 前端文件树以工作区根为根（`listWorkspaceFiles(ws, '.')`）；列子目录时
+/// `entries[].path` 不带列目录前缀，`files` 必须带上，否则点开的是别的路径。
+fn workspace_relative_path(base: &str, entry_path: &str) -> String {
+    let base = base.trim().trim_matches('/');
+    if base.is_empty() || base == "." {
+        entry_path.to_owned()
+    } else {
+        format!("{base}/{entry_path}")
+    }
+}
+
+/// 按扩展名推导 MIME（`GET .../files/read` 的 `mime` 字段，前端据此选查看器）。
+///
+/// 只做扩展名映射，**不嗅探内容**；不认识的扩展名一律
+/// `application/octet-stream`（诚实：不猜它是文本）。
+fn mime_for_path(path: &str) -> &'static str {
+    let Some((_, extension)) = path.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    // `a.b/file` 的扩展名是整段路径 → 不认；真正的扩展名不会带分隔符。
+    if extension.contains('/') || extension.contains('\\') {
+        return "application/octet-stream";
+    }
+    match extension.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "yml" | "yaml" => "application/yaml; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
 }
 
 /// `GET /api/v1/workspaces/{workspace_id}/files/read?path=&offset=&limit=`
@@ -430,9 +486,13 @@ pub async fn read_file(
         .await
         .map_err(map_file_error)?;
 
+    let mime = mime_for_path(&path);
     Ok(Json(json!({
+        // 前端 `readWorkspaceFile` 的注释形状：{ workspace_id, path, content, mime, truncated }。
+        "workspace_id": workspace.id.to_string(),
         "path": path,
         "content": result.content,
+        "mime": mime,
         "truncated": result.truncated,
         "total_lines": result.total_lines,
     })))

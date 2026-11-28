@@ -1,0 +1,16 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/files.ts 的 readWorkspaceFile，以及 apps/web/src/pages/ChatAgent/hooks/useWorkspaceFiles.ts 读 `data.files`，不是从后端生成）。形状对齐批次 P2a：dev 读完回 `{workspace_id, path, content, mime, truncated}`；列表补 `files: string[]`（工作区相对的扁平文件路径，与 entries 同源）与 `workspace_id`。",
+  "endpoint": "GET /api/v1/workspaces/{workspace_id}/files/read",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/files.ts::readWorkspaceFile（{workspace_id,path,content,mime,truncated}）",
+  "required": {
+    "workspace_id": "00000000-0000-0000-0000-000000000000",
+    "path": "report.md",
+    "content": "报告正文",
+    "mime": "text/markdown; charset=utf-8",
+    "truncated": false
+  },
+  "optional": {
+    "$comment": "mime 只按扩展名推导，不嗅探内容；未知扩展名固定 application/octet-stream（见 files::mime_for_path）。total_lines 是 v1 旧键。",
+    "backend_only": ["total_lines"]
+  }
+}
