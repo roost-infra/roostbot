@@ -5,7 +5,9 @@
 //! （`ROOSTBOT_MARKET_DISABLED` 不是 `1`）就走 `roostbot-market`（东方财富）；
 //! 两者都没有才统一 503 `market_unconfigured`，绝不返回空数组或伪造数据。
 //!
-//! overview / analyst-data 没有原生实现，仍只来自上游。
+//! 面板接口（`overview` / `analyst-data`）也有原生实现：报价来自 push2，
+//! 公司资料 / 关键财务 / 机构评级来自东财美股 F10（只覆盖美股）；数据源没有
+//! 的接口返回 501 + 稳定 code（见 `crate::market::native`）。
 //!
 //! 形状与语义见 `docs/contracts/market-data.md` 与 `docs/design/market-data.md`：
 //! - 数据响应统一信封 `{data, as_of, stale, source}`；

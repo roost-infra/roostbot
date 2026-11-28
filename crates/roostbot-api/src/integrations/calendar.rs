@@ -1,8 +1,11 @@
-//! 财报日历代理：`GET /api/v1/calendar/earnings`。
+//! 财报日历：`GET /api/v1/calendar/earnings`。
 //!
-//! 本模块**不拥有财报数据**：请求转发给 `ROOSTBOT_CALENDAR_BASE_URL`，
-//! 成功响应写入 `market_cache`（与行情代理共用同一张缓存表，`TTL = 5min`），
-//! 未配置上游时 503 `integration_unconfigured`，绝不返回空数组。
+//! 三条分支：
+//! 1. 配了 `ROOSTBOT_CALENDAR_BASE_URL` → 转发并缓存 5 分钟（历史行为不变）；
+//! 2. 没配上游但原生行情可用（东财）→ 走原生 provider。**当前东财没有财报
+//!    日历数据源**，所以原生分支如实返回 501 `earnings_calendar_unavailable`
+//!    （不用空数组冒充"这段时间没有财报"）；
+//! 3. 两者都没有 → 503 `integration_unconfigured`。
 //!
 //! 日期参数与 Python 版一致：`from` 默认今天，`to` 默认 `from + 7 天`；
 //! 日期格式非法 / `from > to` → 400 `invalid_date_range`。
@@ -11,6 +14,8 @@ use axum::http::Method;
 use chrono::{Days, NaiveDate, SecondsFormat, Utc};
 use roostbot_store::MarketCacheEntry;
 use serde_json::{Value, json};
+
+use roostbot_market::MarketProvider;
 
 use crate::error::integration::IntegrationError;
 use crate::integrations::{UpstreamRequest, call, require_configured, upstream_url};
@@ -22,6 +27,75 @@ const TTL_SECS: i64 = 300;
 
 /// `GET /api/v1/calendar/earnings?from=YYYY-MM-DD&to=YYYY-MM-DD`。
 pub async fn earnings(
+    state: &AppState,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<Value, IntegrationError> {
+    // 配了日历上游：转发 + 缓存，行为不变。
+    if state.settings.integrations.calendar.base_url.is_some() {
+        return upstream(state, from, to).await;
+    }
+    // 没配上游但原生行情可用：交给 provider（它知道东财有没有这个数据源）。
+    if crate::market::native_available(state) {
+        return native(state, from, to).await;
+    }
+    // 两条路都没有：保持旧 503。
+    Err(IntegrationError::Unconfigured {
+        provider: "calendar",
+    })
+}
+
+/// 原生分支：先校验日期（400），再由 provider 决定有没有数据。
+async fn native(
+    state: &AppState,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<Value, IntegrationError> {
+    let (from, to) = date_range(from, to)?;
+    let Some(provider) = state.market_provider.as_ref() else {
+        return Err(IntegrationError::Unconfigured {
+            provider: "calendar",
+        });
+    };
+    let from = from.to_string();
+    let to = to.to_string();
+    provider
+        .earnings_calendar(Some(&from), Some(&to))
+        .await
+        .map_err(native_error)
+}
+
+/// 原生 provider 的错误 → 集成层错误（状态码语义与 `MarketError` 相同）。
+fn native_error(err: roostbot_market::MarketError) -> IntegrationError {
+    use roostbot_market::MarketError as Native;
+    match err {
+        Native::Unavailable { code, message } => {
+            IntegrationError::SourceNotAvailable { code, message }
+        }
+        Native::RateLimited { retry_after_secs } => {
+            IntegrationError::RateLimited { retry_after_secs }
+        }
+        Native::Upstream { message, .. } => IntegrationError::UpstreamUnavailable {
+            provider: "calendar",
+            message,
+        },
+        Native::Invalid { message } => IntegrationError::UpstreamInvalid {
+            provider: "calendar",
+            message,
+        },
+        Native::Rejected { status } => IntegrationError::UpstreamUnavailable {
+            provider: "calendar",
+            message: format!("东方财富拒绝财报日历查询（HTTP {status}）"),
+        },
+        Native::NotFound { symbol } => IntegrationError::NotFound {
+            code: "earnings_calendar_unavailable",
+            message: format!("未知标的：{symbol}"),
+        },
+    }
+}
+
+/// 已配置上游的转发分支（原 `earnings` 的主体）。
+async fn upstream(
     state: &AppState,
     from: Option<&str>,
     to: Option<&str>,
@@ -168,5 +242,110 @@ mod tests {
         let normalized = normalize(json!([{ "symbol": "AAPL" }]));
         assert_eq!(normalized["count"], 1);
         assert_eq!(normalized["data"][0]["symbol"], "AAPL");
+    }
+
+    // ------------------------------------------------------------ 原生分支
+
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use roostbot_core::{Env, Settings};
+    use roostbot_market::{
+        EastmoneyConfig, EastmoneyProvider, HttpResponse, HttpTransport,
+        MarketError as ProviderError,
+    };
+    use uuid::Uuid;
+
+    #[derive(Debug)]
+    struct NoUpstream;
+
+    #[async_trait]
+    impl HttpTransport for NoUpstream {
+        async fn get(&self, _url: &str) -> Result<HttpResponse, ProviderError> {
+            Ok(HttpResponse {
+                status: 404,
+                body: b"{}".to_vec(),
+                retry_after_secs: None,
+            })
+        }
+    }
+
+    fn settings(market_disabled: bool) -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-calendar-{}", Uuid::now_v7())),
+            market_base_url: None,
+            market_disabled,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn native_state() -> AppState {
+        let provider =
+            EastmoneyProvider::with_transport(Arc::new(NoUpstream), EastmoneyConfig::default());
+        AppState::builder(settings(false), None)
+            .with_market_provider(Arc::new(provider))
+            .build()
+    }
+
+    /// 没配日历上游、原生可用 → 501 + 稳定 code（不是空数组，也不是 503）。
+    #[tokio::test]
+    async fn native_calendar_is_501_with_the_stable_code() {
+        let state = native_state();
+        let error = earnings(&state, None, None)
+            .await
+            .expect_err("东财没有财报日历");
+        assert_eq!(error.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        let detail = error.detail_json();
+        assert_eq!(detail["code"], "earnings_calendar_unavailable");
+        assert!(detail["message"].is_string());
+    }
+
+    /// 原生分支也要先校验日期：非法区间仍然 400。
+    #[tokio::test]
+    async fn native_calendar_keeps_date_validation() {
+        let state = native_state();
+        let error = earnings(&state, Some("2026-13-01"), None)
+            .await
+            .expect_err("非法日期");
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.detail_json()["code"], "invalid_date_range");
+        let error = earnings(&state, Some("2026-11-27"), Some("2026-11-20"))
+            .await
+            .expect_err("from > to");
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    /// 日历上游与原生都关掉 → 旧 503 `integration_unconfigured`。
+    #[tokio::test]
+    async fn without_any_source_the_calendar_is_503() {
+        let state = AppState::builder(settings(true), None).build();
+        let error = earnings(&state, None, None).await.expect_err("没有数据源");
+        assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.detail_json()["code"], "integration_unconfigured");
+    }
+
+    /// provider 的错误映射不会把"数据源没有"混成 502。
+    #[test]
+    fn provider_errors_map_to_integration_errors() {
+        let error = native_error(roostbot_market::MarketError::Unavailable {
+            code: "earnings_calendar_unavailable",
+            message: "没有数据源".to_owned(),
+        });
+        assert_eq!(error.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(error.detail_json()["code"], "earnings_calendar_unavailable");
+        let error = native_error(roostbot_market::MarketError::status(503, "boom"));
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let error = native_error(roostbot_market::MarketError::RateLimited {
+            retry_after_secs: 9,
+        });
+        assert_eq!(error.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
     }
 }

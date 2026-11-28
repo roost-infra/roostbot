@@ -30,6 +30,9 @@
 //! `ROOSTBOT_MARKET_DISABLED=1` 是"完全不联网"的部署开关：关掉原生的同时，
 //! 没有上游的 `market` 也会回到 false。
 //!
+//! `market_ws` 是**诚实的能力声明**：`/ws/v1/market-data/*` 没有实现（404），
+//! 所以它恒为 `false`，前端据此不建立 WebSocket、继续轮询。等 WS 落地时再开。
+//!
 //! 这样同一份代码在有上游的部署里显示行情 / 新闻 / 市场 / 研究入口，在没有
 //! 上游的部署里全部隐藏——不用改代码，也不用让用户点进一个必然 503 的页面。
 
@@ -254,14 +257,24 @@ const FEATURES: &[FeatureDef] = &[
         enabled: false,
         capability: None,
     },
-    // 行情 / 新闻 / 市场 / 财报研究：代码都在（转发层）。`market` 有原生
-    // 数据源兜底（`MarketQuotes`），新闻 / 市场 / 研究仍只认上游（`MarketData`）。
+    // 行情 / 新闻 / 市场 / 财报研究：代码都在（转发层）。`market` 现在默认
+    // 走原生（东方财富），上游只是可选项；新闻 / 市场 / 研究仍只认上游
+    // （`MarketData`）。
     FeatureDef {
         key: "market",
         label: "Market data",
         description: "Live quotes, intraday charts and market status, from the configured upstream or the built-in source.",
         enabled: true,
         capability: Some(Capability::MarketQuotes),
+    },
+    // WS 行情流（`/ws/v1/market-data/*`）**没有实现**：路由 404，前端不该连。
+    // 列出来是机器可读的"没做"，而不是让前端 404 才知道。
+    FeatureDef {
+        key: "market_ws",
+        label: "Live market stream",
+        description: "Push real-time quotes and aggregates over /ws/v1/market-data/*. Not implemented: the endpoint returns 404, so clients keep polling.",
+        enabled: false,
+        capability: None,
     },
     FeatureDef {
         key: "news",
@@ -436,6 +449,7 @@ mod tests {
             "orders",
             "insights",
             "calendar",
+            "market_ws",
         ] {
             assert!(!find(deferred).enabled, "{deferred} 应作为 false 列出");
         }
@@ -453,6 +467,32 @@ mod tests {
             "brokerages",
         ] {
             assert!(find(implemented).enabled, "{implemented} 应作为 true 列出");
+        }
+    }
+
+    /// `market_ws` 必须出现在清单里且为 false：WS 没实现，前端据此不连。
+    /// 原生行情可用（默认）也不改变这个结论——WS 不是数据源问题。
+    #[test]
+    fn market_ws_is_listed_off() {
+        for state in [
+            test_state(None, false),
+            test_state(Some("http://127.0.0.1:9"), false),
+        ] {
+            let list = features(&state);
+            let feature = list
+                .iter()
+                .find(|feature| feature["key"] == "market_ws")
+                .unwrap_or_else(|| panic!("清单里缺少 market_ws：{list:?}"));
+            assert_eq!(feature["enabled"], false, "WS 未实现，必须为 false");
+            assert_eq!(feature["gate"], "none");
+            assert!(feature["user_override"].is_null());
+            assert!(
+                feature["description"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("404")),
+                "描述要说明端点 404：{}",
+                feature["description"]
+            );
         }
     }
 

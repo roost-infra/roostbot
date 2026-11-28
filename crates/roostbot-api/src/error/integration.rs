@@ -6,7 +6,9 @@
 //! - 缺签名 / 验签失败 → **401 `invalid_signature`**；
 //! - 签名有效但 `state` 不是本次待处理的流程 → **400 `invalid_state`**；
 //! - 上游 429 → **429 `upstream_rate_limited`** + `Retry-After`；
-//! - 上游不可达 / 5xx / 返回非 JSON → **502**。
+//! - 上游不可达 / 5xx / 返回非 JSON → **502**；
+//! - 数据源根本没有这个接口 → **501** + 稳定 `code`（如
+//!   `earnings_calendar_unavailable`）。
 //!
 //! 所有 detail 都是对象（与 `MarketError` 一致），前端按 `detail.code` 分支。
 
@@ -42,6 +44,8 @@ pub enum IntegrationError {
         provider: &'static str,
         message: String,
     },
+    /// 数据源不提供这个接口（501 + 稳定 `code`）。
+    SourceNotAvailable { code: &'static str, message: String },
     /// 跨模块错误（鉴权 / 存储），沿用 [`ApiError`] 的出口。
     Api(ApiError),
 }
@@ -58,6 +62,7 @@ impl IntegrationError {
             Self::UpstreamUnavailable { .. } | Self::UpstreamInvalid { .. } => {
                 StatusCode::BAD_GATEWAY
             }
+            Self::SourceNotAvailable { .. } => StatusCode::NOT_IMPLEMENTED,
             Self::Api(err) => err.status(),
         }
     }
@@ -94,6 +99,10 @@ impl IntegrationError {
             Self::UpstreamInvalid { provider, message } => json!({
                 "code": "upstream_invalid",
                 "provider": provider,
+                "message": message,
+            }),
+            Self::SourceNotAvailable { code, message } => json!({
+                "code": code,
                 "message": message,
             }),
             Self::Api(err) => err.detail_json(),

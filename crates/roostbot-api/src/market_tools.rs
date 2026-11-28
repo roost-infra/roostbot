@@ -271,6 +271,13 @@ fn map_native_error(err: roostbot_market::MarketError) -> MarketGatewayError {
         roostbot_market::MarketError::Rejected { status } => {
             MarketGatewayError::Rejected { status }
         }
+        // 面板接口（overview / analyst-data）没有对应工具，这个分支只是防御：
+        // 工具层没有"数据源不提供该接口"的错误位，用消息把 code 说清楚。
+        roostbot_market::MarketError::Unavailable { code, message } => {
+            MarketGatewayError::Invalid {
+                message: format!("数据源不提供该接口（{code}）：{message}"),
+            }
+        }
     }
 }
 
@@ -285,6 +292,11 @@ fn map_error(err: MarketError) -> MarketGatewayError {
         }
         MarketError::UpstreamRejected { status } => MarketGatewayError::Rejected {
             status: status.as_u16(),
+        },
+        // 数据源没有这个接口（501）：没有可重试语义，按"不可用的响应"上报，
+        // 并把稳定 code 留在消息里。工具层目前不会请求这些面板接口。
+        MarketError::SourceUnavailable { code, message } => MarketGatewayError::Invalid {
+            message: format!("数据源不提供该接口（{code}）：{message}"),
         },
         // 跨模块错误（鉴权 / 存储）：当作上游暂不可用，别把内部错误原文交给模型。
         MarketError::Api(err) => MarketGatewayError::Unavailable {

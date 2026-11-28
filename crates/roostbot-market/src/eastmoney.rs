@@ -1,15 +1,20 @@
 //! 东方财富实现。
 //!
-//! 三个上游域名：
+//! 四个上游域名：
 //!
 //! | 用途 | 地址 |
 //! |---|---|
-//! | 快照 | `https://push2.eastmoney.com/api/qt/stock/get` |
+//! | 快照 / 报价 | `https://push2.eastmoney.com/api/qt/stock/get` |
 //! | K 线 / 分时 | `https://push2his.eastmoney.com/api/qt/stock/{kline,trends2}/get` |
 //! | 搜索 | `https://searchapi.eastmoney.com/api/suggest/get` |
+//! | 美股 F10（资料 / 财务 / 评级） | `https://datacenter.eastmoney.com/securities/api/data/v1/get` |
 //!
 //! 缓存 / 降级 / 错误分类都在这一层收口（见 [`crate::cache`]），
 //! 上层（API 路由、行情工具）只看到 `{data, as_of, stale, source}` 信封。
+//!
+//! 面板接口（`/stocks/{symbol}/overview`、`/analyst-data`）的数据源是东财的
+//! 美股 F10 数据集，只覆盖 NASDAQ / NYSE / AMEX；其它市场在 provider 层就返回
+//! [`MarketError::Unavailable`]，由 API 翻成 501（不拿空数组冒充"没有数据"）。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,11 +24,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
-use futures_util::future::join_all;
-use serde_json::{Value, json};
+use futures_util::future::{BoxFuture, join_all};
+use serde_json::{Map, Value, json};
 
 use crate::cache::TtlCache;
 use crate::error::MarketError;
+use crate::panels;
 use crate::parse::{
     CN_TZ, US_TZ, aggregate_trends, currency_for_market, int_field, parse_kline_line,
     parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row, tz_for_market,
@@ -60,6 +66,12 @@ pub const MAX_BARS_LIMIT: u32 = 1500;
 pub const DEFAULT_DAILY_DAYS: u32 = 250;
 /// 日线上限。
 pub const MAX_DAILY_DAYS: u32 = 1000;
+/// 公司概览 TTL：报价跟着日线走，财报 / 资料一天内不会变。
+pub const OVERVIEW_TTL: Duration = Duration::from_secs(60);
+/// 分析师评级 TTL。
+pub const ANALYST_TTL: Duration = Duration::from_secs(300);
+/// 财报日历 TTL（与代理层同一取值；当前没有数据源，见 [`MarketProvider::earnings_calendar`]）。
+pub const EARNINGS_TTL: Duration = Duration::from_secs(300);
 
 /// 快照请求的字段。
 ///
@@ -68,6 +80,38 @@ pub const MAX_DAILY_DAYS: u32 = 1000;
 /// `f107` 市场 / `f116` 总市值 / `f162` 市盈率 / `f167` 市净率 /
 /// `f169` 涨跌额 / `f170` 涨跌幅。
 pub const SNAPSHOT_FIELDS: &str = "f43,f44,f45,f46,f47,f48,f50,f51,f52,f57,f58,f59,f60,f86,f107,f116,f117,f162,f167,f169,f170,f171";
+
+/// 概览报价的字段（比快照多 52 周区间、币种与美股静态市盈率）。
+///
+/// `f163` 是美股市盈率（静，×100；美股 `f162` 恒为 0）、`f172` 币种、
+/// `f174` / `f175` 52 周最高 / 最低（按 `f59` 放大，与价格同一套换算）。
+pub const OVERVIEW_FIELDS: &str =
+    "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f116,f163,f167,f169,f170,f172,f174,f175";
+
+/// 美股 F10：公司资料。
+const PROFILE_REPORT: &str = "RPT_USF10_INFO_ORGPROFILE";
+const PROFILE_COLUMNS: &str = "SECUCODE,SECURITY_CODE,ORG_CODE,ORG_NAME,ORG_EN_ABBR,BELONG_INDUSTRY,FOUND_DATE,CHAIRMAN,REG_PLACE,ADDRESS,EMP_NUM,ORG_TEL,ORG_WEB,COUNTRY,ORG_PROFILE";
+/// 美股 F10：证券资料（交易所 / ISIN / 上市日）。
+const SECURITY_REPORT: &str = "RPT_USF10_INFO_SECURITYINFO";
+const SECURITY_COLUMNS: &str = "SECUCODE,SECURITY_CODE,SECURITY_TYPE,LISTING_DATE,ISIN_CODE,TRADE_MARKET,YEAR_SETTLE_DAY,PAR_VALUE,ISSUE_PRICE,ISSUE_NUM";
+/// 美股 F10：主要财务指标（单季 / 累计 / 年报混排，按 `DATE_TYPE_CODE` 过滤）。
+const INDICATOR_REPORT: &str = "RPT_USF10_FN_GMAININDICATOR";
+const INDICATOR_COLUMNS: &str = "SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,REPORT_DATE,REPORT_TYPE,DATE_TYPE_CODE,CURRENCY_ABBR,CURRENCY,OPERATE_INCOME,PARENT_HOLDER_NETPROFIT,GROSS_PROFIT,BASIC_EPS,DILUTED_EPS,GROSS_PROFIT_RATIO,NET_PROFIT_RATIO,ROE_AVG,ROA";
+/// 美股 F10：现金流（一行一个科目，`STD_ITEM_CODE` 003999 / 005002）。
+const CASHFLOW_REPORT: &str = "RPT_USSK_FN_CASHFLOW";
+const CASHFLOW_COLUMNS: &str = "SECUCODE,SECURITY_CODE,REPORT_DATE,REPORT,REPORT_TYPE,STD_ITEM_CODE,ITEM_NAME,AMOUNT,CURRENCY_ABBR";
+/// 美股 F10：机构评级（目标价 / 评级 / 发布日期）。
+const RATING_REPORT: &str = "RPT_USF10_INFO_ORGRATING";
+const RATING_COLUMNS: &str =
+    "SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,ORG_NAME,RATING_NAME,TARGET_PRICE,PUBLISH_DATE";
+/// 概览的日线根数：一年 260 根，够算 1Y / YTD。
+const OVERVIEW_KLINES: u32 = 260;
+/// 财务指标页大小：混排下 40 行大约 3 年的单季报。
+const INDICATOR_PAGE_SIZE: u32 = 40;
+/// 现金流页大小：300 行约 8 个季度的全部科目。
+const CASHFLOW_PAGE_SIZE: u32 = 300;
+/// 机构评级页大小。
+const RATING_PAGE_SIZE: u32 = 50;
 
 /// 上游基地址与各接口 TTL。测试直接改这个结构体（例如 TTL 0 验证 stale）。
 #[derive(Debug, Clone)]
@@ -78,6 +122,8 @@ pub struct EastmoneyConfig {
     pub push_his_url: String,
     /// 搜索域名。
     pub search_url: String,
+    /// 美股 F10 数据域名（不带尾部 `/`）。
+    pub datacenter_url: String,
     /// 快照缓存 TTL。
     pub snapshot_ttl: Duration,
     /// 市场状态缓存 TTL。
@@ -94,6 +140,12 @@ pub struct EastmoneyConfig {
     pub search_ttl: Duration,
     /// 名称缓存 TTL。
     pub names_ttl: Duration,
+    /// 公司概览缓存 TTL。
+    pub overview_ttl: Duration,
+    /// 分析师评级缓存 TTL。
+    pub analyst_ttl: Duration,
+    /// 财报日历缓存 TTL（保留给将来的真实日历；当前接口恒 501，不写缓存）。
+    pub earnings_ttl: Duration,
     /// secid 正缓存 TTL。
     pub secid_ttl: Duration,
     /// secid 负缓存 TTL（未知标的不要每次都打搜索）。
@@ -108,6 +160,7 @@ impl Default for EastmoneyConfig {
             push_url: "https://push2.eastmoney.com".to_owned(),
             push_his_url: "https://push2his.eastmoney.com".to_owned(),
             search_url: "https://searchapi.eastmoney.com".to_owned(),
+            datacenter_url: "https://datacenter.eastmoney.com".to_owned(),
             snapshot_ttl: SNAPSHOT_TTL,
             status_ttl: STATUS_TTL,
             intraday_ttl: INTRADAY_TTL,
@@ -116,6 +169,9 @@ impl Default for EastmoneyConfig {
             bars_daily_ttl: BARS_DAILY_TTL,
             search_ttl: SEARCH_TTL,
             names_ttl: NAMES_TTL,
+            overview_ttl: OVERVIEW_TTL,
+            analyst_ttl: ANALYST_TTL,
+            earnings_ttl: EARNINGS_TTL,
             secid_ttl: Duration::from_secs(3600),
             secid_negative_ttl: Duration::from_secs(300),
             cache_capacity: 2048,
@@ -784,6 +840,260 @@ impl EastmoneyProvider {
         })
         .await
     }
+
+    // ---------------------------------------------------------------- 面板
+
+    /// push2 报价 URL（快照与概览共用同一端点，字段不同）。
+    fn quote_url(&self, secid: &SecId, fields: &str) -> String {
+        format!(
+            "{}/api/qt/stock/get?secid={}&fields={fields}",
+            self.config.push_url,
+            secid.as_id()
+        )
+    }
+
+    /// datacenter 查询 URL。
+    ///
+    /// `filter` / `columns` 都做百分号编码：`(SECUCODE="GOOGL.O")` 里的引号、
+    /// 括号、等号不编码会被个别中间层改写；东财接受编码后的形式（实测）。
+    fn datacenter_url(
+        &self,
+        report: &str,
+        columns: &str,
+        filter: &str,
+        page_size: u32,
+        sort: Option<(&str, &str)>,
+    ) -> String {
+        let mut url = format!(
+            "{}/securities/api/data/v1/get?reportName={report}&columns={}&filter={}&pageNumber=1&pageSize={page_size}&source=SECURITIES&client=PC",
+            self.config.datacenter_url,
+            encode_query(columns),
+            encode_query(filter),
+        );
+        if let Some((column, order)) = sort {
+            let _ = write!(
+                url,
+                "&sortColumns={}&sortTypes={order}",
+                encode_query(column)
+            );
+        }
+        url
+    }
+
+    async fn datacenter(
+        &self,
+        report: &str,
+        columns: &str,
+        filter: &str,
+        page_size: u32,
+        sort: Option<(&str, &str)>,
+    ) -> Result<Value, MarketError> {
+        let url = self.datacenter_url(report, columns, filter, page_size, sort);
+        self.fetch_json(&url).await
+    }
+
+    /// 公司概览：报价（失败即整体失败）+ 美股 F10 资料 / 财务（缺失就省略）。
+    async fn overview_inner(
+        &self,
+        secid: &SecId,
+        symbol: &str,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let payload = self
+            .fetch_json(&self.quote_url(secid, OVERVIEW_FIELDS))
+            .await?;
+        if payload.get("rc").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            return Err(MarketError::NotFound {
+                symbol: symbol.to_owned(),
+            });
+        }
+        let Some(data) = payload.get("data").filter(|value| !value.is_null()) else {
+            return Err(MarketError::NotFound {
+                symbol: symbol.to_owned(),
+            });
+        };
+        let market = int_field(data, "f107").map_or(secid.market, |value| {
+            u32::try_from(value).unwrap_or(secid.market)
+        });
+        let tz = tz_for_market(market);
+        let as_of = panels::quote_as_of(data).unwrap_or_else(Utc::now);
+
+        let mut body = Map::new();
+        body.insert("type".to_owned(), json!("company_overview"));
+        body.insert("symbol".to_owned(), json!(symbol));
+        if let Some(name) = data.get("f58").and_then(Value::as_str) {
+            body.insert("name".to_owned(), json!(name));
+            body.insert("nameLocal".to_owned(), json!(name));
+        }
+        body.insert(
+            "currency".to_owned(),
+            json!(panels::quote_currency(data, market)),
+        );
+        body.insert(
+            "assetClass".to_owned(),
+            json!(
+                if market == 100 || infer_kind(symbol) == InstrumentKind::Index {
+                    "index"
+                } else {
+                    "equity"
+                }
+            ),
+        );
+        body.insert("quote".to_owned(), panels::quote(data, market));
+
+        if let Some(secucode) = panels::us_secucode(secid) {
+            let filter = format!("(SECUCODE=\"{secucode}\")");
+            let cashflow_filter = format!("(SECUCODE=\"{secucode}\")(REPORT_TYPE=\"单季报\")");
+            let secid_id = secid.as_id();
+            let futures: Vec<BoxFuture<'_, Result<Value, MarketError>>> = vec![
+                Box::pin(self.datacenter(PROFILE_REPORT, PROFILE_COLUMNS, &filter, 1, None)),
+                Box::pin(self.datacenter(SECURITY_REPORT, SECURITY_COLUMNS, &filter, 1, None)),
+                Box::pin(self.datacenter(
+                    INDICATOR_REPORT,
+                    INDICATOR_COLUMNS,
+                    &filter,
+                    INDICATOR_PAGE_SIZE,
+                    Some(("REPORT_DATE", "-1")),
+                )),
+                Box::pin(self.datacenter(
+                    CASHFLOW_REPORT,
+                    CASHFLOW_COLUMNS,
+                    &cashflow_filter,
+                    CASHFLOW_PAGE_SIZE,
+                    Some(("REPORT_DATE", "-1")),
+                )),
+                Box::pin(self.daily_klines(&secid_id, OVERVIEW_KLINES)),
+            ];
+            let mut results = join_all(futures).await.into_iter();
+            let profile = optional_block("company_profile", results.next());
+            let security = optional_block("security_info", results.next());
+            let indicators = optional_block("financial_indicators", results.next());
+            let cashflow = optional_block("cash_flow", results.next());
+            let klines = optional_block("quotations", results.next());
+
+            let profile_row = first_row(profile.as_ref());
+            let security_row = first_row(security.as_ref());
+            let indicator_rows = rows_of(indicators.as_ref());
+            let cashflow_rows = rows_of(cashflow.as_ref());
+            let kline_rows = klines
+                .as_ref()
+                .map(|payload| kline_rows(payload, tz))
+                .unwrap_or_default();
+
+            if let Some(name_en) = profile_row
+                .as_ref()
+                .and_then(|row| row.get("ORG_EN_ABBR"))
+                .and_then(Value::as_str)
+            {
+                body.insert("nameEn".to_owned(), json!(name_en));
+            }
+            if let Some(currency) = indicator_rows
+                .first()
+                .and_then(|row| row.get("CURRENCY_ABBR"))
+                .and_then(Value::as_str)
+            {
+                body.insert("reportedCurrency".to_owned(), json!(currency));
+            }
+            let performance = panels::performance(&kline_rows);
+            if !performance.is_null() {
+                body.insert("performance".to_owned(), performance);
+            }
+            let quarters = panels::quarterly_fundamentals(&indicator_rows);
+            if !quarters.is_empty() {
+                body.insert("quarterlyFundamentals".to_owned(), json!(quarters));
+            }
+            let cash = panels::cash_flow(&cashflow_rows);
+            if !cash.is_empty() {
+                body.insert("cashFlow".to_owned(), json!(cash));
+            }
+            let profile = panels::company_profile(profile_row.as_ref(), security_row.as_ref());
+            if !profile.is_null() {
+                body.insert("profile".to_owned(), profile);
+            }
+        }
+        Ok((Value::Object(body), as_of))
+    }
+
+    /// 分析师评级：只覆盖美股 F10（其它市场 501）。
+    async fn analyst_inner(
+        &self,
+        secid: &SecId,
+        symbol: &str,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let Some(secucode) = panels::us_secucode(secid) else {
+            return Err(MarketError::Unavailable {
+                code: "analyst_data_unavailable",
+                message: format!(
+                    "东方财富机构评级只覆盖美股（当前 secid {} 不是 105/106/107），没有 A 股 / 港股评级数据集",
+                    secid.as_id()
+                ),
+            });
+        };
+        let filter = format!("(SECUCODE=\"{secucode}\")");
+        let payload = self
+            .datacenter(
+                RATING_REPORT,
+                RATING_COLUMNS,
+                &filter,
+                RATING_PAGE_SIZE,
+                Some(("PUBLISH_DATE", "-1")),
+            )
+            .await?;
+        let rows = panels::datacenter_rows(&payload)?;
+        let now = Utc::now();
+        let parsed = panels::analyst(&rows, now);
+        let mut body = parsed.as_object().cloned().unwrap_or_default();
+        body.insert("symbol".to_owned(), json!(normalize_symbol(symbol)));
+        body.insert(
+            "currency".to_owned(),
+            json!(currency_for_market(secid.market)),
+        );
+        Ok((Value::Object(body), now))
+    }
+
+    /// 概览用的日线（`klt=101` / 前复权），只取 `lmt` 根。
+    async fn daily_klines(&self, secid: &str, limit: u32) -> Result<Value, MarketError> {
+        let url = format!(
+            "{}/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=1&lmt={limit}&end=20500101",
+            self.config.push_his_url
+        );
+        self.fetch_json(&url).await
+    }
+}
+
+/// 面板里的可选块：失败只记一条 warn，然后省略——不拖垮整份概览。
+fn optional_block(label: &str, result: Option<Result<Value, MarketError>>) -> Option<Value> {
+    match result {
+        Some(Ok(payload)) => Some(payload),
+        Some(Err(err)) => {
+            tracing::warn!(error = %err, block = label, "东方财富面板数据缺失，省略该块");
+            None
+        }
+        None => None,
+    }
+}
+
+fn rows_of(payload: Option<&Value>) -> Vec<Value> {
+    payload
+        .and_then(|payload| panels::datacenter_rows(payload).ok())
+        .unwrap_or_default()
+}
+
+fn first_row(payload: Option<&Value>) -> Option<Value> {
+    rows_of(payload).into_iter().next()
+}
+
+fn kline_rows(payload: &Value, tz: Tz) -> Vec<Value> {
+    payload
+        .get("data")
+        .and_then(|data| data.get("klines"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|line| parse_kline_line(line, tz))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[async_trait]
@@ -933,6 +1243,50 @@ impl MarketProvider for EastmoneyProvider {
             self.search_inner(&query_owned, limit).await
         })
         .await
+    }
+
+    async fn overview(&self, kind: InstrumentKind, symbol: &str) -> Result<Value, MarketError> {
+        let secid = self.resolve_secid(kind, symbol).await?;
+        let tz = tz_for_market(secid.market);
+        let key = format!("native:overview:{}", secid.as_id());
+        let secid_owned = secid;
+        let symbol_owned = normalize_symbol(symbol);
+        self.cached(&key, self.config.overview_ttl, tz, || async {
+            self.overview_inner(&secid_owned, &symbol_owned).await
+        })
+        .await
+    }
+
+    async fn analyst_data(&self, kind: InstrumentKind, symbol: &str) -> Result<Value, MarketError> {
+        let secid = self.resolve_secid(kind, symbol).await?;
+        let tz = tz_for_market(secid.market);
+        let key = format!("native:analyst:{}", secid.as_id());
+        let secid_owned = secid;
+        let symbol_owned = normalize_symbol(symbol);
+        self.cached(&key, self.config.analyst_ttl, tz, || async {
+            self.analyst_inner(&secid_owned, &symbol_owned).await
+        })
+        .await
+    }
+
+    async fn earnings_calendar(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, MarketError> {
+        // 验证记录（2026-11，本机直连东财）：
+        // - 美股：东财没有财报日历 / 一致预期 EPS 接口（`RPT_USF10_*` 里没有
+        //   日历数据集，F10 页面也没有日历入口）；
+        // - A 股：只有"预约披露时间表"（`RPT_PUBLIC_BS_APPOIN`），它是
+        //   "哪一天披露定期报告"，没有 EPS 预期，也不能按美股 ticker 查。
+        // 把它冒充成财报日历会让前端把披露日期当成财报事件，并把 A 股代码
+        // 填进按 USD 显示 EPS 的卡片——所以这里如实报不可用。
+        let _window = (from, to);
+        Err(MarketError::Unavailable {
+            code: "earnings_calendar_unavailable",
+            message: "东方财富没有财报日历数据源（美股无日历接口；A 股只有定期报告预约披露表，不含 EPS 预期）"
+                .to_owned(),
+        })
     }
 }
 

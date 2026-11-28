@@ -28,6 +28,7 @@
 pub mod cache;
 pub mod eastmoney;
 pub mod error;
+pub mod panels;
 pub mod parse;
 pub mod secid;
 pub mod transport;
@@ -160,4 +161,27 @@ pub trait MarketProvider: Send + Sync + std::fmt::Debug {
 
     /// 标的搜索。`data = {query, results: [...], count}`。
     async fn search(&self, query: &str, limit: usize) -> Result<Value, MarketError>;
+
+    /// 公司概览：报价 + 公司资料 + 关键财务字段。
+    ///
+    /// 形状按前端 `CompanyOverviewArtifact`：顶层 `{type, symbol, name, nameEn,
+    /// nameLocal, currency, reportedCurrency, assetClass, quote, performance,
+    /// quarterlyFundamentals, cashFlow, profile}`。拿不到的块直接省略。
+    async fn overview(&self, kind: InstrumentKind, symbol: &str) -> Result<Value, MarketError>;
+
+    /// 分析师评级与目标价：`{priceTargets, grades, count}`。
+    ///
+    /// 数据源不覆盖的标的返回 [`MarketError::Unavailable`]（API 501），
+    /// 而不是 `{grades: []}`——空数组会被读成"没有分析师覆盖"。
+    async fn analyst_data(&self, kind: InstrumentKind, symbol: &str) -> Result<Value, MarketError>;
+
+    /// 财报日历：`{data: [{symbol, date, ...}], count}`。
+    ///
+    /// 没有稳定数据源时返回 [`MarketError::Unavailable`]（API 501），
+    /// **不返回空数组**（那等于说"这段时间没有财报"）。
+    async fn earnings_calendar(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Value, MarketError>;
 }
