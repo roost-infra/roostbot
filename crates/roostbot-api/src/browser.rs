@@ -202,6 +202,10 @@ fn mcp_error(err: &crate::mcp_direct::McpDirectError) -> BrowserError {
 /// 驱动一台工作区里的浏览器。
 ///
 /// 实现必须是 `Send + Sync`：一个 `Arc<dyn BrowserRuntime>` 会被多个请求克隆。
+///
+/// 用 [`async_trait`] 而不是原生 `async fn`：`AppState` 里存的是
+/// `Arc<dyn BrowserRuntime>`，而原生 `async fn` 的 trait 不是 dyn-compatible
+/// （对象安全要求返回装箱 future）。
 #[async_trait]
 pub trait BrowserRuntime: Send + Sync + std::fmt::Debug {
     /// 启动（`ctx.start`）并返回观看信息；不支持观看时返回 [`BrowserView::Unavailable`]。
