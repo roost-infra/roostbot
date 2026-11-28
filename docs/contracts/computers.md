@@ -111,7 +111,7 @@ creating ──→ starting ──→ running ──→ stopping ──→ stopp
 | `POST` | `/api/v1/computers/{id}/always-on` | `{enabled: bool}`；受配额限制 |
 | `POST` | `/api/v1/computers/{id}/make-primary` | CAS 切换主机器 |
 | `GET` | `/api/v1/computers/{id}/events` | SSE：状态迁移与生命周期事件 |
-| `GET` | `/api/v1/computers/{id}/storage` | `{used_bytes, quota_bytes, breakdown?}` |
+| `GET` | `/api/v1/computers/{id}/storage` | `{disk, workspaces, other_bytes, live, stale}`，并保留 `{used_bytes, quota_bytes}`。`live=false` 时前端不把读数当成刚量的 |
 | `POST` | `/api/v1/computers/{id}/files-backup` | 立刻备份工作区文件；`{backup_id}` |
 | `GET` | `/api/v1/computers/providers` | 本部署可用的 `kind` 列表（含能力位） |
 

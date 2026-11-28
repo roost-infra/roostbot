@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, Suspense } from 'react';
-import { BookMarked, CandlestickChart, FolderTree, GitPullRequest, Globe, LayoutDashboard, ScrollText, Upload } from 'lucide-react';
+import { BookMarked, CandlestickChart, FolderTree, GitPullRequest, Globe, LayoutDashboard, Monitor, ScrollText, Upload } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   memoMimeForName,
@@ -69,6 +69,7 @@ import { useBrowserView } from './filePanel/useBrowserView';
 import { useBrowserGone, useBrowserHere } from '../hooks/useBrowserHere';
 import type { BrowserViewSession } from './filePanel/browserStream';
 import { useComputer } from '../hooks/useComputers';
+import { computerTabPhase } from './filePanel/ComputerTab';
 import { usePreviews } from './filePanel/usePreviews';
 import { usePanelTarget } from './filePanel/usePanelTarget';
 import { useCommentUi } from './viewers/html/comments/useCommentUi';
@@ -269,7 +270,8 @@ function FilePanel({
   const selectedFile = activeTab.kind === 'file' ? activeTab.path : null;
 
   const previews = usePreviews(workspaceId);
-  const { data: computer } = useComputer(wsData?.computer_id ?? null);
+  const computerQuery = useComputer(wsData?.computer_id ?? null);
+  const computer = computerQuery.data;
   // Our fork has no shared-workspace mode yet: every panel that reads a
   // workspace's computer is its owner, so the computer alone decides whether a
   // browser is on offer.
@@ -284,6 +286,14 @@ function FilePanel({
   useEffect(() => {
     if (browserGone && browserTabId) closeBrowserTab(browserTabId);
   }, [browserGone, browserTabId, closeBrowserTab]);
+  // The Computer tab is the desktop, not the browser. Once the computer is
+  // known and it has no desktop lifecycle, a tab kept from before closes.
+  const computerKnown = computerQuery.isSuccess || computerQuery.isError;
+  const computerOffered = !readOnly && computerTabPhase(computer) !== null;
+  const computerTabId = tabs.tabs.find((t) => t.kind === 'computer')?.id ?? null;
+  useEffect(() => {
+    if (computerKnown && !computerOffered && computerTabId) closeBrowserTab(computerTabId);
+  }, [computerKnown, computerOffered, computerTabId, closeBrowserTab]);
   // Publishing, comments, versions and a file's record are the owner's: a
   // read-only panel, or a share's, shows a file alone. Decided here once, and
   // what acts on it reads this rather than deciding again.
@@ -756,6 +766,7 @@ function FilePanel({
       open: () => { cancelPending(); tabs.openChart({ symbol: lastChartSymbol(workspaceId, { persist: persistStrip }) }); },
     },
     ...(browserView && workspaceId && browserHere ? [{ key: 'browser', label: t('filePanel.browserTab'), icon: Globe, open: () => { cancelPending(); tabs.openBrowser(); } }] : []),
+    ...(computerOffered ? [{ key: 'computer', label: t('filePanel.computerTab'), icon: Monitor, open: () => { cancelPending(); tabs.openComputer(); } }] : []),
     ...(threadId ? [{ key: 'review', label: 'Code review', icon: GitPullRequest, open: () => { cancelPending(); tabs.openReview(null); } }] : []),
   ];
 
@@ -961,6 +972,7 @@ function FilePanel({
               <ActiveTabBody
                 activeTab={activeTab}
                 browser={browserView}
+                computer={computer ?? null}
                 tabs={tabs}
                 workspaceId={workspaceId}
                 apiAdapter={apiAdapter}

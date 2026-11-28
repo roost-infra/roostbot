@@ -45,6 +45,7 @@ type TabBody =
   | { kind: 'memo' }
   | { kind: 'status' }
   | { kind: 'browser' }
+  | { kind: 'computer' }
   | {
     kind: 'preview';
     /** The sandbox port the dev server listens on. Identifies the tab. */
@@ -86,7 +87,7 @@ type EphemeralKind = (typeof EPHEMERAL_KINDS)[number];
 type PersistableTab = Exclude<FileTab, { kind: 'empty' | EphemeralKind }>;
 
 /** The kinds with one tab each, reopened by focusing it. */
-type SingletonKind = 'settings' | 'memory' | 'memo' | 'status' | 'browser';
+type SingletonKind = 'settings' | 'memory' | 'memo' | 'status' | 'browser' | 'computer';
 
 /** A tab the file tree can sit beside: the listing belongs to files and the empty tab, not to a chart, a tool result or an app. */
 export function isListingTab(tab: FileTab): boolean {
@@ -146,6 +147,7 @@ const persistedTabSchemas = {
   memory: z.object({ kind: z.literal('memory') }),
   memo: z.object({ kind: z.literal('memo') }),
   browser: z.object({ kind: z.literal('browser') }),
+  computer: z.object({ kind: z.literal('computer') }),
   review: z.object({ kind: z.literal('review'), reviewId: z.catch(z.string(), '') }),
   preview: z.object({
     kind: z.literal('preview'),
@@ -613,6 +615,7 @@ export function useFileTabs(
   const openMemo = useCallback(() => openSingleton('memo'), [openSingleton]);
   const openStatus = useCallback((options?: { focus?: boolean }) => openSingleton('status', options), [openSingleton]);
   const openBrowser = useCallback((options?: { focus?: boolean }) => openSingleton('browser', options), [openSingleton]);
+  const openComputer = useCallback((options?: { focus?: boolean }) => openSingleton('computer', options), [openSingleton]);
 
   /**
    * One tab per port: a second open of a running app comes back to the tab it
@@ -762,6 +765,7 @@ export function useFileTabs(
     openMemo,
     openStatus,
     openBrowser,
+    openComputer,
     openPreview,
     openChart,
     retargetChart,
@@ -775,7 +779,7 @@ export function useFileTabs(
     forgetPaths,
   }), [
     state.tabs, activeTab, openPaths,
-    activate, openFile, pinTab, closeTab, closeOut, newTab, showListing, openSettings, openMemory, openMemo, openStatus, openBrowser,
+    activate, openFile, pinTab, closeTab, closeOut, newTab, showListing, openSettings, openMemory, openMemo, openStatus, openBrowser, openComputer,
     openPreview, openChart, retargetChart, openTool, openSources, openReview, patchTab, clearLocation, historyTarget, stepHistory, forgetPaths,
   ]);
 }

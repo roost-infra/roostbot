@@ -25,10 +25,10 @@
 //!   传输层实现（不引入 ssh 客户端 crate），**不读取真实 host key、不执行任何命令**；
 //! - events 是**进程内**广播：多副本部署时 SSE 需要外部总线（v1 单副本）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::ToSocketAddrs;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -40,6 +40,7 @@ use roostbot_exec::{
 };
 use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::FIXED_STORAGE_BYTES;
+use roostbot_sandbox::{DesktopError, DesktopRuntime};
 use roostbot_store::{
     ComputerKind, ComputerRecord, ComputerStatus, ComputerStore, NewComputer, NewSshPairing,
     PrimaryOutcome, ResourceTier, SshClientKey, SshPairing, SshPairingStatus,
@@ -195,9 +196,10 @@ pub struct ComputerView {
     /// 客户端可见的配置。`provider_config` 含凭据引用，**永不出响应**，
     /// 所以这里给空对象（= "没有可公开的配置"），不编内容。
     pub config: Value,
-    /// 桌面状态。v1 的桌面 6 条路由一律 501（`desktop_unsupported`，没有会话），
-    /// 所以恒 `"off"`——这是事实，不是猜测。
-    pub desktop_state: &'static str,
+    /// 桌面状态。没有桌面能力（ssh / docker / 没有 computeruse 的 snapshot）是
+    /// `null`，不是假的 `"off"`：前端只在 `off|starting|ready` 时给出电脑 tab。
+    /// `off` = 有桌面但还没起来，`starting` = 机器或桌面在启动，`ready` = 可以接管。
+    pub desktop_state: Option<&'static str>,
     /// 桌面传输方式。同上：没有桌面就没有传输方式 → `null`。
     pub desktop_transport: Option<String>,
     /// 机器架构（`uname -m`）。来自 provider 的 `metadata()`；拿不到 → `null`。
@@ -224,6 +226,9 @@ pub struct ComputerDiskView {
     pub free_bytes: u64,
     pub measured_at: String,
     pub level: String,
+    /// 这次刷新失败，数字是上一份成功的读数。前端仍显示已用/总量。
+    #[serde(skip_serializing_if = "is_false")]
+    pub stale: bool,
 }
 
 impl ComputerDiskView {
@@ -237,7 +242,24 @@ impl ComputerDiskView {
             free_bytes: bytes("free_bytes")?,
             measured_at: string("measured_at")?.to_owned(),
             level: string("level")?.to_owned(),
+            stale: disk.get("stale").and_then(Value::as_bool).unwrap_or(false),
         })
+    }
+
+    fn measured(used_bytes: u64, total_bytes: u64, free_bytes: u64) -> Self {
+        Self {
+            used_bytes,
+            total_bytes,
+            free_bytes,
+            measured_at: now_rfc3339(),
+            level: disk_level(free_bytes, total_bytes).to_owned(),
+            stale: false,
+        }
+    }
+
+    fn stale(mut self) -> Self {
+        self.stale = true;
+        self
     }
 }
 
@@ -296,7 +318,7 @@ impl ComputerView {
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),
             config: json!({}),
-            desktop_state: "off",
+            desktop_state: None,
             desktop_transport: None,
             arch: None,
             distro: None,
@@ -313,6 +335,13 @@ impl ComputerView {
         self.distro = facts.distro;
         self.disk = facts.disk;
         self.disk_free_bytes = facts.disk_free_bytes;
+        self
+    }
+
+    #[must_use]
+    fn with_desktop(mut self, facts: DesktopFacts) -> Self {
+        self.desktop_state = facts.state;
+        self.desktop_transport = facts.transport;
         self
     }
 }
@@ -500,8 +529,19 @@ impl<'a> ComputerService<'a> {
     /// 往返（docker 是本地 CLI、daytona 是一次 HTTP），塞进每个 mutation 响应会
     /// 让"改个名字"也去问供应商；前端在这两处读它，mutation 之后本来就会重新拉列表。
     async fn view(&self, computer: &ComputerRecord) -> ComputerView {
-        let facts = self.runtime_facts(computer).await;
-        ComputerView::of(computer).with_runtime(facts)
+        let mut facts = self.runtime_facts(computer).await;
+        // metadata 里没有磁盘时，对正在跑的机器读一次 `df`。读数有 30 秒缓存，
+        // 失败留上一份并标 stale，不让列表因为一次 `df` 失败而空掉。
+        if facts.disk.is_none()
+            && let Some(disk) = self.disk_reading(computer).await
+        {
+            facts.disk_free_bytes = Some(disk.free_bytes);
+            facts.disk = Some(disk);
+        }
+        let desktop = self.desktop_facts(computer).await;
+        ComputerView::of(computer)
+            .with_runtime(facts)
+            .with_desktop(desktop)
     }
 
     /// 运行时事实。**问不到就是空**（`null`），绝不编：
@@ -1048,7 +1088,7 @@ impl<'a> ComputerService<'a> {
             json!({
                 "kind": kind.as_str(),
                 "available": true,
-                "supports_desktop": false,
+                "supports_desktop": kind == ComputerKind::Daytona && self.state.desktop.is_some(),
                 "tiers": tiers_for(kind).iter().map(|tier| tier.as_str()).collect::<Vec<_>>(),
             })
         })
@@ -1059,15 +1099,41 @@ impl<'a> ComputerService<'a> {
         })
     }
 
-    /// `{used_bytes, quota_bytes}`。`used_bytes` 拿不到就是 `null`（不是 0）。
+    /// 磁盘读数 + 按工作区分摊。
+    ///
+    /// 形状对齐前端 `ComputerStorage`（`disk` / `workspaces` / `other_bytes` /
+    /// `live`），并保留旧的 `used_bytes` / `quota_bytes`。`live: false` 表示
+    /// 机器没在跑，或这次测量失败、返回的是上一份读数（`disk.stale`）。
     pub async fn storage(&self, user_id: &str, raw_id: &str) -> Result<Value, ComputerError> {
         let computer = self.require(user_id, raw_id).await?;
         let used_bytes = self.used_bytes(&computer).await;
-        Ok(json!({
-            "used_bytes": used_bytes,
-            "quota_bytes": FIXED_STORAGE_BYTES,
-            "breakdown": Value::Null,
-        }))
+        let running =
+            computer.status == ComputerStatus::Running && computer.kind != ComputerKind::Ssh;
+        if !running {
+            let disk = match recall_disk(computer.id, Instant::now()) {
+                DiskRecall::Fresh(disk) | DiskRecall::Expired(disk) => Some(disk),
+                DiskRecall::Miss => None,
+            };
+            return Ok(storage_body(used_bytes, disk, Vec::new(), 0, false));
+        }
+
+        let disk = match self.probe_df(&computer).await {
+            Some(disk) => {
+                store_disk(computer.id, disk.clone());
+                Some(disk)
+            }
+            None => match recall_disk(computer.id, Instant::now()) {
+                DiskRecall::Fresh(disk) | DiskRecall::Expired(disk) => Some(disk.stale()),
+                DiskRecall::Miss => None,
+            },
+        };
+
+        let (workspaces, summed, failed) = self.workspace_usage(&computer).await;
+        let other = disk
+            .as_ref()
+            .map_or(0, |disk| disk.used_bytes.saturating_sub(summed));
+        let live = disk.as_ref().is_some_and(|disk| !disk.stale) && !failed;
+        Ok(storage_body(used_bytes, disk, workspaces, other, live))
     }
 
     /// 立刻备份工作区文件，返回 `{backup_id, path, bytes}`。
@@ -1543,6 +1609,177 @@ impl<'a> ComputerService<'a> {
         }
     }
 
+    /// 列表上的磁盘读数。缓存 30 秒；过期了先交旧值（标 stale）并在后台刷新，
+    /// 不让 `df` 拖住整页。第一次没有缓存时最多等 [`DISK_PROBE_TIMEOUT`]。
+    async fn disk_reading(&self, computer: &ComputerRecord) -> Option<ComputerDiskView> {
+        if !measures_disk(computer) {
+            return None;
+        }
+        match recall_disk(computer.id, Instant::now()) {
+            DiskRecall::Fresh(disk) => Some(disk),
+            DiskRecall::Expired(disk) => {
+                self.spawn_disk_refresh(computer.clone());
+                Some(disk.stale())
+            }
+            DiskRecall::Miss => {
+                match tokio::time::timeout(DISK_PROBE_TIMEOUT, self.probe_df(computer)).await {
+                    Ok(Some(disk)) => {
+                        store_disk(computer.id, disk.clone());
+                        Some(disk)
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn spawn_disk_refresh(&self, computer: ComputerRecord) {
+        let id = computer.id;
+        {
+            let Ok(mut inflight) = DISK_REFRESHING.lock() else {
+                return;
+            };
+            if !inflight.insert(id) {
+                return;
+            }
+        }
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let service = ComputerService::new(&state);
+            if let Some(disk) = service.probe_df(&computer).await {
+                store_disk(id, disk);
+            }
+            if let Ok(mut inflight) = DISK_REFRESHING.lock() {
+                inflight.remove(&id);
+            }
+        });
+    }
+
+    async fn probe_df(&self, computer: &ComputerRecord) -> Option<ComputerDiskView> {
+        let stdout = self
+            .exec_stdout(computer, vec!["df".into(), "-kP".into(), "/".into()], 5_000)
+            .await?;
+        let (used, total, free) = parse_df_k(&stdout)?;
+        Some(ComputerDiskView::measured(used, total, free))
+    }
+
+    /// 每个工作区目录的 `du -sb`。某个目录读失败不编 0，整次标失败，调用方保留磁盘读数。
+    async fn workspace_usage(&self, computer: &ComputerRecord) -> (Vec<Value>, u64, bool) {
+        let Ok(bound) = self.store().bound_workspaces(computer.id).await else {
+            return (Vec::new(), 0, true);
+        };
+        let mut rows = Vec::new();
+        let mut summed = 0u64;
+        let mut failed = false;
+        for workspace in bound {
+            let Some(dir) = workspace_dir_name(workspace.dir_name.as_deref()) else {
+                continue;
+            };
+            let path = format!(
+                "{}/{}",
+                computer.root_dir.trim_end_matches('/'),
+                dir.trim_start_matches('/')
+            );
+            match self
+                .exec_stdout(computer, vec!["du".into(), "-sb".into(), path], 10_000)
+                .await
+                .as_deref()
+                .and_then(parse_du_bytes)
+            {
+                Some(bytes) => {
+                    summed = summed.saturating_add(bytes);
+                    rows.push(json!({
+                        "workspace_id": workspace.id,
+                        "name": dir,
+                        "dir_name": dir,
+                        "bytes": bytes,
+                    }));
+                }
+                None => failed = true,
+            }
+        }
+        (rows, summed, failed)
+    }
+
+    async fn exec_stdout(
+        &self,
+        computer: &ComputerRecord,
+        command: Vec<String>,
+        timeout_ms: u64,
+    ) -> Option<String> {
+        let handle = Self::handle_of(computer)?;
+        let provider = self.provider_for(computer.kind)?;
+        let exec = provider.exec_server(&handle).await.ok()?;
+        let result = exec
+            .exec(ExecRequest {
+                command,
+                cwd: None,
+                env: Vec::new(),
+                timeout_ms,
+                policy: SandboxPolicy::ReadOnly {
+                    network_access: false,
+                },
+            })
+            .await
+            .ok()?;
+        (result.exit_code == 0).then_some(result.stdout)
+    }
+
+    /// 桌面是否可接管。只对 Daytona 问运行时：docker/local 的实现恒不可用，
+    /// ssh 没有服务端桌面。问不到就不填 transport，页面不放可点的死按钮。
+    async fn desktop_facts(&self, computer: &ComputerRecord) -> DesktopFacts {
+        if computer.kind != ComputerKind::Daytona {
+            return DesktopFacts::none();
+        }
+        let Some(runtime) = self.state.desktop.clone() else {
+            return DesktopFacts::none();
+        };
+        match computer.status {
+            ComputerStatus::Starting | ComputerStatus::Creating => DesktopFacts::known("starting"),
+            ComputerStatus::Running => self.probe_desktop(computer, runtime.as_ref()).await,
+            _ => match recall_desktop(computer.id, Instant::now()) {
+                DesktopRecall::Unsupported => DesktopFacts::none(),
+                DesktopRecall::Unknown
+                | DesktopRecall::Fresh { .. }
+                | DesktopRecall::Expired { .. } => DesktopFacts::known("off"),
+            },
+        }
+    }
+
+    async fn probe_desktop(
+        &self,
+        computer: &ComputerRecord,
+        runtime: &dyn DesktopRuntime,
+    ) -> DesktopFacts {
+        let Some(handle) = Self::handle_of(computer) else {
+            return DesktopFacts::none();
+        };
+        let recalled = recall_desktop(computer.id, Instant::now());
+        if let DesktopRecall::Fresh { active } = recalled {
+            return DesktopFacts::known(if active { "ready" } else { "off" });
+        }
+        match tokio::time::timeout(DISK_PROBE_TIMEOUT, runtime.status(&handle)).await {
+            Ok(Ok(status)) => {
+                store_desktop(computer.id, true, status.active);
+                DesktopFacts::known(if status.active { "ready" } else { "off" })
+            }
+            Ok(Err(DesktopError::Unavailable(_))) => {
+                store_desktop(computer.id, false, false);
+                DesktopFacts::none()
+            }
+            _ => match recalled {
+                DesktopRecall::Expired {
+                    supported: true,
+                    active,
+                }
+                | DesktopRecall::Fresh { active } => {
+                    DesktopFacts::known(if active { "ready" } else { "off" })
+                }
+                _ => DesktopFacts::none(),
+            },
+        }
+    }
+
     async fn used_bytes(&self, computer: &ComputerRecord) -> Option<u64> {
         let handle = Self::handle_of(computer)?;
         let provider = self.provider_for(computer.kind)?;
@@ -1852,6 +2089,228 @@ async fn copy_tree(
     }
 }
 
+/// 列表/详情上的一次 `df` 最长等多久。超时按没量到处理，不拖住整页。
+const DISK_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// 磁盘读数的新鲜期。过期后列表先交旧值，刷新放到后台。
+const DISK_TTL: Duration = Duration::from_secs(30);
+
+struct CachedDisk {
+    at: Instant,
+    disk: ComputerDiskView,
+}
+
+struct CachedDesktop {
+    at: Instant,
+    supported: bool,
+    active: bool,
+}
+
+static DISK_CACHE: LazyLock<Mutex<HashMap<ComputerId, CachedDisk>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DISK_REFRESHING: LazyLock<Mutex<HashSet<ComputerId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static DESKTOP_CACHE: LazyLock<Mutex<HashMap<ComputerId, CachedDesktop>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+enum DiskRecall {
+    Fresh(ComputerDiskView),
+    Expired(ComputerDiskView),
+    Miss,
+}
+
+enum DesktopRecall {
+    Fresh { active: bool },
+    Expired { supported: bool, active: bool },
+    Unsupported,
+    Unknown,
+}
+
+struct DesktopFacts {
+    state: Option<&'static str>,
+    transport: Option<String>,
+}
+
+impl DesktopFacts {
+    fn none() -> Self {
+        Self {
+            state: None,
+            transport: None,
+        }
+    }
+
+    /// 有桌面能力。transport 用本仓库已经接通的截图 WS（`screenshot`），
+    /// 不是 noVNC。前端 `DesktopTransport` 认这个名字。
+    fn known(state: &'static str) -> Self {
+        Self {
+            state: Some(state),
+            transport: Some(crate::desktop::DESKTOP_TRANSPORT.to_owned()),
+        }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if 要 `&bool`
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn measures_disk(computer: &ComputerRecord) -> bool {
+    computer.kind != ComputerKind::Ssh && computer.status == ComputerStatus::Running
+}
+
+fn recall_disk(id: ComputerId, now: Instant) -> DiskRecall {
+    let Ok(guard) = DISK_CACHE.lock() else {
+        return DiskRecall::Miss;
+    };
+    let Some(hit) = guard.get(&id) else {
+        return DiskRecall::Miss;
+    };
+    let disk = hit.disk.clone();
+    if now.saturating_duration_since(hit.at) < DISK_TTL {
+        DiskRecall::Fresh(disk)
+    } else {
+        DiskRecall::Expired(disk)
+    }
+}
+
+fn store_disk(id: ComputerId, disk: ComputerDiskView) {
+    if let Ok(mut guard) = DISK_CACHE.lock() {
+        guard.insert(
+            id,
+            CachedDisk {
+                at: Instant::now(),
+                disk,
+            },
+        );
+    }
+}
+
+fn recall_desktop(id: ComputerId, now: Instant) -> DesktopRecall {
+    let Ok(guard) = DESKTOP_CACHE.lock() else {
+        return DesktopRecall::Unknown;
+    };
+    let Some(hit) = guard.get(&id) else {
+        return DesktopRecall::Unknown;
+    };
+    let fresh = now.saturating_duration_since(hit.at) < DISK_TTL;
+    if !hit.supported {
+        return if fresh {
+            DesktopRecall::Unsupported
+        } else {
+            DesktopRecall::Expired {
+                supported: false,
+                active: false,
+            }
+        };
+    }
+    if fresh {
+        DesktopRecall::Fresh { active: hit.active }
+    } else {
+        DesktopRecall::Expired {
+            supported: true,
+            active: hit.active,
+        }
+    }
+}
+
+fn store_desktop(id: ComputerId, supported: bool, active: bool) {
+    if let Ok(mut guard) = DESKTOP_CACHE.lock() {
+        guard.insert(
+            id,
+            CachedDesktop {
+                at: Instant::now(),
+                supported,
+                active,
+            },
+        );
+    }
+}
+
+fn storage_body(
+    used_bytes: Option<u64>,
+    disk: Option<ComputerDiskView>,
+    workspaces: Vec<Value>,
+    other_bytes: u64,
+    live: bool,
+) -> Value {
+    let stale = disk.as_ref().is_some_and(|disk| disk.stale);
+    json!({
+        "used_bytes": used_bytes,
+        "quota_bytes": FIXED_STORAGE_BYTES,
+        "breakdown": Value::Null,
+        "disk": disk,
+        "workspaces": workspaces,
+        "other_bytes": other_bytes,
+        "live": live,
+        "stale": stale,
+    })
+}
+
+/// `df -kP` 的数据行 → `(used, total, free)` 字节。
+///
+/// POSIX 列是 `Filesystem 1024-blocks Used Available Capacity Mounted`。
+/// `du` 的 `4096\t/path` 对不上这四列，返回 `None`（不把 du 的字节数当成磁盘总量）。
+fn parse_df_k(stdout: &str) -> Option<(u64, u64, u64)> {
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let (Ok(blocks), Ok(used), Ok(free)) = (
+            cols[1].parse::<u64>(),
+            cols[2].parse::<u64>(),
+            cols[3].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if blocks == 0 {
+            continue;
+        }
+        return Some((
+            used.saturating_mul(1024),
+            blocks.saturating_mul(1024),
+            free.saturating_mul(1024),
+        ));
+    }
+    None
+}
+
+/// `du -sb` 第一列是字节。
+fn parse_du_bytes(stdout: &str) -> Option<u64> {
+    stdout.split_whitespace().next()?.parse().ok()
+}
+
+/// 工作区目录名只允许一段相对路径，避免 `du` 被 `..` 带到机器根之外。
+fn workspace_dir_name(raw: Option<&str>) -> Option<&str> {
+    let dir = raw?.trim().trim_matches('/');
+    if dir.is_empty() || dir.contains("..") || dir.contains('/') || dir.contains('\\') {
+        return None;
+    }
+    Some(dir)
+}
+
+/// 剩余空间分档。前端只映射颜色，不再自己算。
+///
+/// 绝对值与占比取更严重的一档：512MiB / 5% 几乎写不进去（critical），
+/// 2GiB / 10% 该提醒换规格（warning），5GiB / 20% 只在进度条上标一下（notice）。
+fn disk_level(free_bytes: u64, total_bytes: u64) -> &'static str {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    // 用整数比较，避免 u64→f64 丢掉精度。free/total < percent/100。
+    let below = |percent: u128| {
+        total_bytes > 0 && u128::from(free_bytes) * 100 < percent * u128::from(total_bytes)
+    };
+    if free_bytes < 512 * MIB || below(5) {
+        "critical"
+    } else if free_bytes < 2 * GIB || below(10) {
+        "warning"
+    } else if free_bytes < 5 * GIB || below(20) {
+        "notice"
+    } else {
+        "healthy"
+    }
+}
+
 fn relative_to(path: &str, root: &str) -> String {
     path.strip_prefix(root).map_or_else(
         || path.trim_start_matches('/').to_owned(),
@@ -1937,5 +2396,38 @@ mod tests {
         let facts = RuntimeFacts::from_metadata(&json!({ "arch": "", "distro": "" }));
         assert!(facts.arch.is_none());
         assert!(facts.distro.is_none());
+    }
+
+    #[test]
+    fn df_posix_line_becomes_bytes_and_du_output_does_not() {
+        let stdout = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                      overlay 102400 20480 81920 20% /\n";
+        let (used, total, free) = parse_df_k(stdout).expect("df 行");
+        assert_eq!(used, 20_480 * 1024);
+        assert_eq!(total, 102_400 * 1024);
+        assert_eq!(free, 81_920 * 1024);
+        assert!(parse_df_k("4096\t/home/agent\n").is_none());
+        assert_eq!(parse_du_bytes("4096\t/home/agent\n"), Some(4096));
+    }
+
+    #[test]
+    fn disk_level_uses_the_tighter_of_free_bytes_and_ratio() {
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(disk_level(100 * gib, 200 * gib), "healthy");
+        // 4GiB / 30GiB ≈ 13%：绝对剩余进 notice，占比还没到 warning。
+        assert_eq!(disk_level(4 * gib, 30 * gib), "notice");
+        // 1.5GiB / 20GiB = 7.5%：字节和占比都是 warning，还没到 critical。
+        assert_eq!(disk_level(3 * gib / 2, 20 * gib), "warning");
+        assert_eq!(disk_level(100 * 1024 * 1024, 100 * gib), "critical");
+        // 占比低于 5% 直接 critical，即使绝对剩余看起来还有一点。
+        assert_eq!(disk_level(10 * 1024 * 1024, 100 * 1024 * 1024), "critical");
+    }
+
+    #[test]
+    fn workspace_dir_name_rejects_traversal() {
+        assert_eq!(workspace_dir_name(Some("research")), Some("research"));
+        assert!(workspace_dir_name(Some("../etc")).is_none());
+        assert!(workspace_dir_name(Some("/abs")).is_none());
+        assert!(workspace_dir_name(Some("a/b")).is_none());
     }
 }

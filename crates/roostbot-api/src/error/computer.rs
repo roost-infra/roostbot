@@ -50,11 +50,12 @@ pub enum ComputerError {
     ProviderUnavailable { computer_id: Option<String> },
     /// 501 `desktop_unsupported`：路由在、能力按规格暂缓（契约 §3.3）。
     DesktopUnsupported,
-    /// 501 `desktop_unavailable`：这个部署没有桌面运行时（或 docker/local 没有桌面）。
+    /// 501 `desktop_unavailable`：这个部署没有桌面运行时，或这台机器的 snapshot 没有桌面。
     ///
     /// 与 [`Self::DesktopUnsupported`] 的区别：那个是"功能还没做"，这个是
-    /// "功能在、这台机器/这个部署没有桌面能力"——前端同样隐藏入口。
-    DesktopUnavailable,
+    /// "功能在、这台机器/这个部署没有桌面能力"。`reason` 写明缺什么
+    /// （响应里同时放在 `message`，前端 `formatApiErrorDetail` 读的是它）。
+    DesktopUnavailable { reason: String },
     /// 409 `desktop_control_busy`：这台机器已经有 control 会话，要先 takeover。
     DesktopControlBusy,
     /// 401 `desktop_ticket_invalid`：WS 握手里的 ticket 缺失 / 过期 / 不匹配。
@@ -84,6 +85,14 @@ pub enum ComputerError {
 }
 
 impl ComputerError {
+    /// 501，并带上前端能直接显示的原因。
+    #[must_use]
+    pub fn desktop_unavailable(reason: impl Into<String>) -> Self {
+        Self::DesktopUnavailable {
+            reason: reason.into(),
+        }
+    }
+
     #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
@@ -106,7 +115,9 @@ impl ComputerError {
             Self::InsufficientCapacity
             | Self::ProviderUnavailable { .. }
             | Self::StoreUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::DesktopUnsupported | Self::DesktopUnavailable => StatusCode::NOT_IMPLEMENTED,
+            Self::DesktopUnsupported | Self::DesktopUnavailable { .. } => {
+                StatusCode::NOT_IMPLEMENTED
+            }
             Self::Api(err) => err.status(),
         }
     }
@@ -169,9 +180,11 @@ impl ComputerError {
                 "code": "desktop_unsupported",
                 "hint": "浏览器画质档位还没实现；桌面会话 / 截图 / WS 帧流已可用（仍按本错误码隐藏浏览器入口）",
             }),
-            Self::DesktopUnavailable => json!({
+            Self::DesktopUnavailable { reason } => json!({
                 "code": "desktop_unavailable",
-                "hint": "这个部署 / 这台机器没有桌面能力（docker、local、ssh 都没有）",
+                "reason": reason,
+                "message": reason,
+                "hint": reason,
             }),
             Self::DesktopControlBusy => json!({
                 "code": "desktop_control_busy",

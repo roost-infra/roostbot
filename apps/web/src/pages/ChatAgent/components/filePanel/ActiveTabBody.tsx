@@ -9,6 +9,8 @@ import type { ApiAdapter, ChartTabSpec, PanelTarget } from './types';
 import type { BrowserViewSession } from './browserStream';
 import type { FileTab, FileTabsApi } from './useFileTabs';
 import { BrowserViewer } from '../viewers/BrowserViewer';
+import { ComputerTab } from './ComputerTab';
+import type { Computer } from '@/types/api';
 import { ChartTab } from './ChartTab';
 import { StoreTab } from './StoreTab';
 import { FileViewer, type FileViewerProps } from './FileViewer';
@@ -44,19 +46,23 @@ interface ActiveTabBodyProps {
   canUpload: boolean;
   /** Null where the panel has no browser to show, as a share's does not. */
   browser: BrowserViewSession | null;
+  /** The workspace's computer, when the Computer tab is in front. */
+  computer: Computer | null;
 }
 
 /** What fills the viewer slot for the active tab. Preview panes are rendered beside this, kept mounted. */
 export function ActiveTabBody({
   activeTab, tabs, workspaceId, apiAdapter, target, onTargetMemoryHandled, onTargetMemoHandled, marketWatch,
   threadId, isActive, onOpenFile, onOpenSubagentTask, transcript, onAddContext,
-  onOpenInMarketView, file, onPageCount, canUpload, browser,
+  onOpenInMarketView, file, onPageCount, canUpload, browser, computer,
 }: ActiveTabBodyProps): React.ReactNode {
   switch (activeTab.kind) {
     case 'preview':
       return null;
     case 'browser':
       return browser && <BrowserViewer view={browser} />;
+    case 'computer':
+      return computer ? <ComputerTab computer={computer} /> : null;
     case 'chart':
       return (
         <ChartTab

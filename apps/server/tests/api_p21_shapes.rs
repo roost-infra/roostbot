@@ -377,7 +377,8 @@ async fn computers_list_runtime_fields_are_null_without_metadata() {
     }
 }
 
-/// 4) 详情：P2.1 字段齐全；`desktop_state` 是诚实常量（v1 桌面 501 → "off"）。
+/// 4) 详情：P2.1 字段齐全。没有桌面运行时 `desktop_state` / `desktop_transport` 是 null
+/// （不编一个假的 `off`，否则前端会画出接管按钮）。
 #[tokio::test]
 async fn computer_detail_has_p21_fields() {
     let harness = Harness::new(json!({ "arch": "arm64", "distro": "macOS 15.4" }));
@@ -419,8 +420,9 @@ async fn computer_detail_has_p21_fields() {
         "provider_config 不外泄 → 空对象"
     );
     assert_eq!(
-        detail["desktop_state"], "off",
-        "v1 桌面 6 条路由一律 501，没有会话"
+        detail["desktop_state"],
+        Value::Null,
+        "没有桌面运行时不编 desktop_state"
     );
     assert_eq!(detail["desktop_transport"], Value::Null);
     assert!(

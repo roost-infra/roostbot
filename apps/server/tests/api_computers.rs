@@ -20,6 +20,7 @@ use roostbot_exec::{
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
 };
 use roostbot_policy::SandboxPolicy;
+use roostbot_sandbox::{DesktopError, DesktopInput, DesktopRuntime, DesktopStatus};
 use roostbot_store::{ComputerKind, ComputerStatus, ComputerStore, MemoryComputerStore};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -30,11 +31,26 @@ const ALICE_ID: &str = "user-alice-token";
 
 // ---------------------------------------------------------------- 假 provider
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FakeInner {
     created: u32,
     states: HashMap<String, SandboxState>,
     removed: Vec<String>,
+    kind: SandboxProviderKind,
+    /// 回答 `df -kP /` 和按目录的 `du -sb`（Daytona 磁盘读数测试）。
+    measure: bool,
+}
+
+impl Default for FakeInner {
+    fn default() -> Self {
+        Self {
+            created: 0,
+            states: HashMap::new(),
+            removed: Vec::new(),
+            kind: SandboxProviderKind::Docker,
+            measure: false,
+        }
+    }
 }
 
 /// 假的生命周期后端：`create` 幂等（同一 workspace_id 同一 handle），状态存在内存里。
@@ -56,6 +72,16 @@ impl FakeProvider {
         self.inner.lock().unwrap().removed.clone()
     }
 
+    /// Daytona：`df` / `du` 有读数，kind 允许创建 daytona 机器。
+    fn daytona_measuring() -> Self {
+        let provider = Self::new();
+        let mut inner = provider.inner.lock().unwrap();
+        inner.kind = SandboxProviderKind::Daytona;
+        inner.measure = true;
+        drop(inner);
+        provider
+    }
+
     /// 模拟供应商侧把沙箱回收（drift）。
     fn mark_gone(&self, handle: &str) {
         self.inner
@@ -69,7 +95,7 @@ impl FakeProvider {
 #[async_trait]
 impl SandboxProvider for FakeProvider {
     fn kind(&self) -> SandboxProviderKind {
-        SandboxProviderKind::Docker
+        self.inner.lock().unwrap().kind
     }
 
     fn handle_for(&self, workspace_id: &str) -> SandboxHandle {
@@ -128,7 +154,11 @@ impl SandboxProvider for FakeProvider {
     }
 
     async fn exec_server(&self, _handle: &SandboxHandle) -> Result<Arc<dyn ExecServer>, ExecError> {
-        Ok(Arc::new(FakeExecServer))
+        if self.inner.lock().unwrap().measure {
+            Ok(Arc::new(MeasuringExec))
+        } else {
+            Ok(Arc::new(FakeExecServer))
+        }
     }
 }
 
@@ -176,6 +206,55 @@ impl ExecServer for FakeExecServer {
     }
 }
 
+/// `df -kP /` 给 100MiB 盘（已用 30MiB），根目录 `du` 仍是 4096，`research` 是 2048。
+#[derive(Debug)]
+struct MeasuringExec;
+
+#[async_trait]
+impl ExecServer for MeasuringExec {
+    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+        let program = request.command.first().map(String::as_str);
+        let stdout = match program {
+            Some("df") => "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                           overlay 102400 30720 71680 30% /\n"
+                .to_owned(),
+            Some("du") => {
+                let path = request.command.last().map_or("", String::as_str);
+                if path.ends_with("/research") {
+                    "2048\t/home/daytona/research\n".to_owned()
+                } else {
+                    "4096\t/home/daytona\n".to_owned()
+                }
+            }
+            _ => return Err(ExecError::Unavailable("measuring exec".to_owned())),
+        };
+        Ok(ExecResult {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+            duration_ms: 1,
+            denial: None,
+        })
+    }
+
+    async fn read_file(&self, path: &str, _policy: &SandboxPolicy) -> Result<String, ExecError> {
+        Ok(format!("hello from {path}"))
+    }
+
+    async fn write_file(
+        &self,
+        _path: &str,
+        _contents: &str,
+        _policy: &SandboxPolicy,
+    ) -> Result<(), ExecError> {
+        Ok(())
+    }
+
+    async fn list(&self, _path: &str) -> Result<Vec<FileInfo>, ExecError> {
+        Ok(Vec::new())
+    }
+}
+
 // ---------------------------------------------------------------- Harness
 
 struct Harness {
@@ -212,6 +291,28 @@ impl Harness {
             .with_computer_store(store.clone())
             .with_sandbox_provider(provider.clone())
             .build();
+        Self {
+            app: roostbot_api::router(state.clone()),
+            state,
+            store,
+            provider,
+            data_dir,
+        }
+    }
+
+    /// Daytona 假机 + 可选桌面运行时。没有运行时则桌面接口 501。
+    fn daytona(desktop: Option<Arc<dyn DesktopRuntime>>) -> Self {
+        let data_dir = tempfile::tempdir().expect("建临时 data_dir");
+        let store = Arc::new(MemoryComputerStore::new());
+        let provider = Arc::new(FakeProvider::daytona_measuring());
+        let mut builder = AppState::builder(test_settings(data_dir.path().to_path_buf()), None)
+            .with_computer_store(store.clone())
+            .with_sandbox_provider(provider.clone());
+        builder = match desktop {
+            Some(runtime) => builder.with_desktop_runtime(runtime),
+            None => builder.without_desktop_runtime(),
+        };
+        let state = builder.build();
         Self {
             app: roostbot_api::router(state.clone()),
             state,
@@ -1148,4 +1249,136 @@ async fn create_assigns_default_name_and_tier() {
     assert_eq!(first["resource_tier"], "standard");
     let second = harness.create_ok(ALICE, json!({ "kind": "docker" })).await;
     assert_eq!(second["name"], "我的机器 2", "默认名要避免撞名");
+}
+
+/// 脚本化桌面：`active` 报 ready；`unavailable` 把原因原样交给 501。
+struct FlagDesktop {
+    active: bool,
+    unavailable: Option<String>,
+}
+
+impl FlagDesktop {
+    fn ready() -> Arc<Self> {
+        Arc::new(Self {
+            active: true,
+            unavailable: None,
+        })
+    }
+
+    fn unavailable(reason: &str) -> Arc<Self> {
+        Arc::new(Self {
+            active: false,
+            unavailable: Some(reason.to_owned()),
+        })
+    }
+}
+
+#[async_trait]
+impl DesktopRuntime for FlagDesktop {
+    async fn start(&self, _handle: &SandboxHandle) -> Result<(), DesktopError> {
+        match &self.unavailable {
+            Some(reason) => Err(DesktopError::Unavailable(reason.clone())),
+            None => Ok(()),
+        }
+    }
+
+    async fn status(&self, _handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        match &self.unavailable {
+            Some(reason) => Err(DesktopError::Unavailable(reason.clone())),
+            None if self.active => Ok(DesktopStatus::active()),
+            None => Ok(DesktopStatus::inactive()),
+        }
+    }
+
+    async fn screenshot(&self, _handle: &SandboxHandle) -> Result<Vec<u8>, DesktopError> {
+        match &self.unavailable {
+            Some(reason) => Err(DesktopError::Unavailable(reason.clone())),
+            None => Ok(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        }
+    }
+
+    async fn input(
+        &self,
+        _handle: &SandboxHandle,
+        _input: &DesktopInput,
+    ) -> Result<(), DesktopError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn daytona_list_includes_disk_and_a_ready_desktop() {
+    let harness = Harness::daytona(Some(FlagDesktop::ready()));
+    let computer = harness
+        .create_ok(ALICE, json!({ "name": "我的机器", "kind": "daytona" }))
+        .await;
+    let id = computer["id"].as_str().unwrap();
+
+    let (status, list) = harness.send("GET", "/api/v1/computers", ALICE, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = &list["computers"][0];
+    let used = 30_720_u64 * 1024;
+    let total = 102_400_u64 * 1024;
+    let free = 71_680_u64 * 1024;
+    assert_eq!(row["disk"]["used_bytes"], used, "{row}");
+    assert_eq!(row["disk"]["total_bytes"], total);
+    assert_eq!(row["disk"]["free_bytes"], free);
+    assert_eq!(row["disk_free_bytes"], free);
+    assert!(row["disk"]["level"].as_str().is_some());
+    assert!(row["disk"]["measured_at"].as_str().is_some());
+    assert_eq!(row["desktop_state"], "ready");
+    assert_eq!(row["desktop_transport"], "screenshot");
+
+    harness
+        .store
+        .bind_workspace(id.parse().unwrap(), WorkspaceId::now(), "research");
+    let (status, storage) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/computers/{id}/storage"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{storage}");
+    assert_eq!(storage["live"], true, "{storage}");
+    assert_eq!(storage["disk"]["used_bytes"], used);
+    assert_eq!(storage["disk"]["free_bytes"], free);
+    assert_eq!(storage["used_bytes"], 4096, "根目录 du 仍在");
+    let workspaces = storage["workspaces"].as_array().unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0]["name"], "research");
+    assert_eq!(workspaces[0]["bytes"], 2048);
+    assert_eq!(storage["other_bytes"], used - 2048);
+}
+
+#[tokio::test]
+async fn daytona_without_a_desktop_hides_transport_and_takeover_says_why() {
+    let reason = "Daytona snapshot 没有 computeruse 桌面。daytonaio/sandbox:0.9.0 没有 X/VNC。";
+    let harness = Harness::daytona(Some(FlagDesktop::unavailable(reason)));
+    let computer = harness
+        .create_ok(ALICE, json!({ "name": "无桌面", "kind": "daytona" }))
+        .await;
+    let id = computer["id"].as_str().unwrap();
+
+    let (status, detail) = harness
+        .send("GET", &format!("/api/v1/computers/{id}"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail["disk"]["used_bytes"].as_u64().is_some(), "{detail}");
+    assert_eq!(detail["desktop_state"], Value::Null, "{detail}");
+    assert_eq!(detail["desktop_transport"], Value::Null);
+
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{id}/desktop/takeover"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["detail"]["code"], "desktop_unavailable");
+    assert_eq!(body["detail"]["message"], reason);
+    assert_eq!(body["detail"]["reason"], reason);
 }

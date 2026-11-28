@@ -570,10 +570,11 @@ impl<'a> DesktopService<'a> {
 
     /// 桌面运行时；`None` → 501 `desktop_unavailable`（能力不存在，不是一次失败）。
     fn runtime(&self) -> Result<std::sync::Arc<dyn DesktopRuntime>, ComputerError> {
-        self.state
-            .desktop
-            .clone()
-            .ok_or(ComputerError::DesktopUnavailable)
+        self.state.desktop.clone().ok_or_else(|| {
+            ComputerError::desktop_unavailable(
+                "这个部署没有桌面运行时。Daytona 接管需要带 computeruse（X/VNC）的 snapshot；daytonaio/sandbox:0.9.0 没有桌面。",
+            )
+        })
     }
 
     /// 校验归属：不存在与不是本人都是 404（契约 §4）。
@@ -591,7 +592,9 @@ impl<'a> DesktopService<'a> {
     fn handle(&self, computer: &ComputerRecord) -> Result<SandboxHandle, ComputerError> {
         if computer.kind == roostbot_store::ComputerKind::Ssh {
             // 自带机没有服务端桌面（用户自己连 SSH）。
-            return Err(ComputerError::DesktopUnavailable);
+            return Err(ComputerError::desktop_unavailable(
+                "kind=ssh 是用户自己的机器，服务端没有它的桌面。",
+            ));
         }
         if computer.status != ComputerStatus::Running {
             return Err(ComputerError::InvalidState {
@@ -1451,7 +1454,7 @@ fn sandbox_kind(kind: roostbot_store::ComputerKind) -> roostbot_exec::SandboxPro
 /// `DesktopError` → API 错误。能力不存在是 501，其余按供应商不可用（503）报。
 fn desktop_error(err: DesktopError) -> ComputerError {
     match err {
-        DesktopError::Unavailable(_) => ComputerError::DesktopUnavailable,
+        DesktopError::Unavailable(reason) => ComputerError::desktop_unavailable(reason),
         DesktopError::Gone(message) => {
             tracing::warn!(error = %message, "桌面会话的沙箱已不存在");
             ComputerError::ProviderUnavailable { computer_id: None }
@@ -1897,11 +1900,11 @@ mod tests {
             service
                 .request_session("user-alice", &id, DesktopRole::View)
                 .await,
-            Err(ComputerError::DesktopUnavailable)
+            Err(ComputerError::DesktopUnavailable { .. })
         ));
         assert!(matches!(
             service.screenshot("user-alice", &id).await,
-            Err(ComputerError::DesktopUnavailable)
+            Err(ComputerError::DesktopUnavailable { .. })
         ));
         // 历史是纯存储：没有桌面运行时也能看（用于前端展示"曾经连过"）。
         assert!(
@@ -1923,7 +1926,7 @@ mod tests {
             service
                 .request_session("user-alice", &id, DesktopRole::View)
                 .await,
-            Err(ComputerError::DesktopUnavailable)
+            Err(ComputerError::DesktopUnavailable { .. })
         ));
     }
 

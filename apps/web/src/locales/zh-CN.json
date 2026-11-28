@@ -1607,7 +1607,7 @@
       "defaultRegion": "默认区域",
       "image": "系统镜像",
       "defaultImage": "默认镜像",
-      "noDesktop": "此计算机不提供浏览器桌面",
+      "noDesktop": "这台机器没有桌面。",
       "previewUnavailable": "暂无实时预览",
       "previewAlt": "{{name}} 的桌面",
       "spec": "规格",
@@ -3111,6 +3111,12 @@
     "runningApps": "运行中的应用",
     "reloadApp": "重新加载应用",
     "browserTab": "浏览器",
+    "computerTab": "电脑",
+    "computer": {
+      "starting": "桌面启动中",
+      "desktopOff": "这台机器有桌面，但还没启动。",
+      "startDesktop": "启动桌面"
+    },
     "browser": {
       "label": "这台电脑浏览器的实时画面",
       "takeControl": "接管",
