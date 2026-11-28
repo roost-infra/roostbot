@@ -137,6 +137,40 @@ UI 和智能体不会对"这个文件是什么"产生分歧。
 任何 OpenAI 兼容端点。开发用 DeepSeek：`ROOSTBOT_MODELS_PATH` + `ROOSTBOT_DEEPSEEK_API_KEY`，
 演示接受 `deepseek-chat` 与 `deepseek-reasoner`。
 
+### 确定性回放
+
+三条关键链路——普通回合、工具调用、审批中断——在 `Model` trait 边界录制到
+`contract/transcripts/*.json`（请求、流式片段、响应、usage）。CI 离网回放，
+不需要 API key：
+
+```bash
+just replay
+# = cargo test -p roostbot-providers --test transcript_replay
+```
+
+transcript 缺失、或 prompt / 工具 schema / 采样参数在录制后变了，测试直接失败；
+回放**绝不回退到网络**。`ROOSTBOT_MODEL_MODE=replay` 让模型工厂只读 transcript、
+不构造 provider client；`ROOSTBOT_TRANSCRIPT_DIR` 覆盖目录（默认
+`contract/transcripts`）。录制一条真实链路：
+
+```bash
+ROOSTBOT_MODEL_MODE=record \
+ROOSTBOT_TRANSCRIPT=my-flow \
+cargo run -p roostbot-server
+```
+
+每次模型调用都会追加到 `contract/transcripts/my-flow.json`；提交后用
+`ROOSTBOT_MODEL_MODE=replay ROOSTBOT_TRANSCRIPT=my-flow` 回放。三份引擎行为
+fixture 可以离网重新生成：
+
+```bash
+just record-transcripts
+# = cargo test -p roostbot-providers --test transcript_replay \
+#     regenerate_transcripts -- --ignored
+```
+
+详见 `docs/adr/0021-transcript-replay.md`。
+
 ## 架构
 
 ```

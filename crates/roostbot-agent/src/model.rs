@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use roostbot_core::CoreError;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::message::{Message, ToolCall};
@@ -16,7 +17,11 @@ use crate::tool::ToolSpec;
 /// agent 层不要再定义平行的用量类型（两份类型会让计费口径分叉）。
 pub use roostbot_core::Usage;
 
-#[derive(Debug, Clone)]
+/// 一次模型调用的输入。
+///
+/// `Serialize`/`Deserialize` 只服务于 transcript 录制回放（`roostbot-providers`
+/// 的 `transcript` 模块）：形状就是引擎发给适配器的东西，不含任何厂商字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRequest {
     pub system: Option<String>,
     pub messages: Vec<Message>,
@@ -26,7 +31,8 @@ pub struct ModelRequest {
     pub max_output_tokens: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+/// 一次模型调用的输出（完整响应，不是增量）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub text: Option<String>,
     pub reasoning: Option<String>,
@@ -62,7 +68,10 @@ impl ModelError {
 }
 
 /// 流式片段。适配器按到达顺序回调；`Text`/`Reasoning` 会被原样变成增量事件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 带 `type` 标签是为了 transcript 可读：`{"type":"text","text":"你好"}`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "text", rename_all = "snake_case")]
 pub enum StreamPiece {
     Text(String),
     Reasoning(String),

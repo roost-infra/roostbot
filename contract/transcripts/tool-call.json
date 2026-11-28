@@ -1,0 +1,172 @@
+{
+  "version": 1,
+  "name": "tool-call",
+  "records": [
+    {
+      "request_digest": "a53c82bb1257cb4e05eb122d84e353a6f6da7cef44f799791ce28eb591c3c937",
+      "request": {
+        "system": null,
+        "messages": [
+          {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "role": "user",
+            "content": "读一下 notes.txt",
+            "reasoning": null,
+            "tool_calls": [],
+            "tool_call_id": null,
+            "created_at": "1970-01-01T00:00:00Z"
+          }
+        ],
+        "tools": [
+          {
+            "name": "read_file",
+            "description": "读取工作区文件（回放测试用）",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "temperature": null,
+        "max_output_tokens": null
+      },
+      "response": {
+        "text": null,
+        "reasoning": null,
+        "tool_calls": [
+          {
+            "id": "call_read_1",
+            "name": "read_file",
+            "args": {
+              "path": "notes.txt"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 200,
+          "output_tokens": 24,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "estimated": false,
+          "steps": 0,
+          "model_ms": 0
+        },
+        "finish_reason": "tool_calls"
+      }
+    },
+    {
+      "request_digest": "488b84500f033adb14146c6edb2aad4661796268c1e28d16eb0c6e114cdab3d7",
+      "request": {
+        "system": null,
+        "messages": [
+          {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "role": "user",
+            "content": "读一下 notes.txt",
+            "reasoning": null,
+            "tool_calls": [],
+            "tool_call_id": null,
+            "created_at": "1970-01-01T00:00:00Z"
+          },
+          {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "role": "assistant",
+            "content": "",
+            "reasoning": null,
+            "tool_calls": [
+              {
+                "id": "call_read_1",
+                "name": "read_file",
+                "args": {
+                  "path": "notes.txt"
+                }
+              }
+            ],
+            "tool_call_id": null,
+            "created_at": "1970-01-01T00:00:00Z"
+          },
+          {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "role": "tool",
+            "content": "第一行：hello transcript",
+            "reasoning": null,
+            "tool_calls": [],
+            "tool_call_id": "call_read_1",
+            "created_at": "1970-01-01T00:00:00Z"
+          }
+        ],
+        "tools": [
+          {
+            "name": "read_file",
+            "description": "读取工作区文件（回放测试用）",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "temperature": null,
+        "max_output_tokens": null
+      },
+      "pieces": [
+        {
+          "type": "text",
+          "text": "文件里只"
+        },
+        {
+          "type": "text",
+          "text": "有一行："
+        },
+        {
+          "type": "text",
+          "text": "hell"
+        },
+        {
+          "type": "text",
+          "text": "o tr"
+        },
+        {
+          "type": "text",
+          "text": "ansc"
+        },
+        {
+          "type": "text",
+          "text": "ript"
+        },
+        {
+          "type": "text",
+          "text": "。"
+        }
+      ],
+      "response": {
+        "text": "文件里只有一行：hello transcript。",
+        "reasoning": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 260,
+          "output_tokens": 12,
+          "cache_read_tokens": 128,
+          "cache_write_tokens": 0,
+          "estimated": false,
+          "steps": 0,
+          "model_ms": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

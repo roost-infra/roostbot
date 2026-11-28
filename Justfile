@@ -54,6 +54,14 @@ contract:
 contract-check:
     NODE_NO_WARNINGS=1 node scripts/check-contract.mjs
 
+# 离网回放三条关键链路（普通回合 / 工具调用 / 审批中断），不需要 API key。
+replay:
+    cargo test -p roostbot-providers --test transcript_replay
+
+# 重新录制 contract/transcripts（引擎行为 fixture，不联网）。
+record-transcripts:
+    cargo test -p roostbot-providers --test transcript_replay regenerate_transcripts -- --ignored
+
 serve:
     cargo run -p roostbot-server
 

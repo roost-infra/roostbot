@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "name": "approval-interrupt",
+  "records": [
+    {
+      "request_digest": "59d413b2c9f3f9cc094b7e309a8359e181b6319567fb22917d79e5a523713ce9",
+      "request": {
+        "system": null,
+        "messages": [
+          {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "role": "user",
+            "content": "帮我改 a.txt",
+            "reasoning": null,
+            "tool_calls": [],
+            "tool_call_id": null,
+            "created_at": "1970-01-01T00:00:00Z"
+          }
+        ],
+        "tools": [
+          {
+            "name": "write_file",
+            "description": "写工作区文件（回放测试用）",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "temperature": null,
+        "max_output_tokens": null
+      },
+      "response": {
+        "text": null,
+        "reasoning": null,
+        "tool_calls": [
+          {
+            "id": "call_write_1",
+            "name": "write_file",
+            "args": {
+              "content": "hi",
+              "path": "a.txt"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 180,
+          "output_tokens": 20,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "estimated": false,
+          "steps": 0,
+          "model_ms": 0
+        },
+        "finish_reason": "tool_calls"
+      }
+    }
+  ]
+}

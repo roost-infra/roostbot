@@ -18,7 +18,14 @@ async-openai = { version = "0.43", default-features = false, features = ["rustls
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+tempfile = { workspace = true }
+roostbot-core = { workspace = true }
+roostbot-protocol = { workspace = true }
+roostbot-wire = { workspace = true }
