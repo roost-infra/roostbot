@@ -14,6 +14,8 @@ pub mod bot_tools;
 mod bots_service;
 // 浏览器运行时：trait + 沙箱真实现 + 测试假实现（见 docs/design/browser.md）。
 pub mod browser;
+// 浏览器接管仲裁：ControlLease（人 / agent 谁在动页面）。
+pub mod browser_lease;
 // 浏览器出口判定：地址 → 允许/拒绝（判定表，不安装拦截；见 docs/design/browser.md）。
 pub mod browser_policy;
 // 浏览器 MCP 端点配置：只解析与校验，本批不注册（见 docs/design/browser.md §5/§7）。
@@ -67,6 +69,7 @@ pub mod workspace_names;
 pub use admission::Admission;
 pub use bot_resolver::{ModelChoice, choose_model, guarded_tools, memory_scopes, narrow_tools};
 pub use browser::{BrowserCtx, BrowserError, BrowserRuntime, BrowserView, ControlRole};
+pub use browser_lease::{ControlKind, ControlLease, ControlState, TakeOutcome};
 pub use catalog::{
     CatalogError, ModelCatalog, ModelEntry, ModelFactory, ModelView, ProviderEntry, ResolvedModel,
 };

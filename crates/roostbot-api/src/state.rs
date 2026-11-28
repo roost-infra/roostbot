@@ -31,6 +31,8 @@ use sqlx::PgPool;
 
 use crate::admission::Admission;
 use crate::artifacts::{ArtifactBlobs, ArtifactSource, DirArtifactBlobs, DirWorkspaceSource};
+use crate::browser::{BrowserRuntime, SandboxBrowserRuntime};
+use crate::browser_lease::ControlLease;
 use crate::cancels::Cancels;
 use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
@@ -236,6 +238,17 @@ pub struct AppState {
     /// `None` = 这个部署没有桌面能力：6 条桌面接口回 501 `desktop_unavailable`
     /// （与"机器没起来"的 409 分开，前端据此隐藏入口）。
     pub desktop: Option<Arc<dyn DesktopRuntime>>,
+    /// 浏览器运行时（沙箱里的 Playwright MCP）。
+    ///
+    /// `None` = 这个部署没有浏览器能力：3 条 `sandbox/browser-*` 回 501
+    /// `browser_unavailable`（与"机器没起来"的 503 分开，前端据此隐藏入口）。
+    /// 能力开关 `features.browser` 是**另一条轴**：它管前端入口与 MCP 注册，
+    /// 路由是否存在只看这里有没有运行时（见 `docs/design/browser.md` §5）。
+    pub browser: Option<Arc<dyn BrowserRuntime>>,
+    /// 浏览器页面接管的租约表（进程内，见 [`ControlLease`]）。
+    ///
+    /// 与桌面接管**共享语义、不共享代码**（设计文档 §3.1）。
+    pub browser_lease: Arc<ControlLease>,
     /// 进程级执行器（显式注入 / local 单机）。
     ///
     /// docker / daytona 的回合在 `spawn_run` 里按**线程所属工作区**解析
@@ -309,6 +322,8 @@ pub struct AppStateBuilder {
     sandbox: SandboxChoice,
     /// 桌面运行时：默认跟随沙箱来源（环境变量），测试可显式注入 / 关闭。
     desktop: DesktopChoice,
+    /// 浏览器运行时：默认从 `ROOSTBOT_BROWSER_MCP_URL` 构造，测试可显式注入 / 关闭。
+    browser: BrowserChoice,
     exec: Option<Arc<dyn ExecServer>>,
     command_jobs: Option<Arc<dyn CommandJobStore>>,
     ptc_runs: Option<Arc<dyn PtcRunStore>>,
@@ -340,6 +355,16 @@ enum DesktopChoice {
     FollowSandbox,
     Disabled,
     Runtime(Arc<dyn DesktopRuntime>),
+}
+
+/// 浏览器运行时的来源。
+///
+/// `FromEnv`：配了 `ROOSTBOT_BROWSER_MCP_URL` 就构造真实现（生产）。
+/// `Disabled`：显式声明没有浏览器——测试要确定命中 501，不能碰运气看进程环境。
+enum BrowserChoice {
+    FromEnv,
+    Disabled,
+    Runtime(Arc<dyn BrowserRuntime>),
 }
 
 impl AppStateBuilder {
@@ -534,6 +559,20 @@ impl AppStateBuilder {
     #[must_use]
     pub fn without_desktop_runtime(mut self) -> Self {
         self.desktop = DesktopChoice::Disabled;
+        self
+    }
+
+    /// 显式注入浏览器运行时（测试的假实现，或宿主自定义实现）。
+    #[must_use]
+    pub fn with_browser_runtime(mut self, runtime: Arc<dyn BrowserRuntime>) -> Self {
+        self.browser = BrowserChoice::Runtime(runtime);
+        self
+    }
+
+    /// 显式声明这个部署没有浏览器能力（3 条 `sandbox/browser-*` 回 501）。
+    #[must_use]
+    pub fn without_browser_runtime(mut self) -> Self {
+        self.browser = BrowserChoice::Disabled;
         self
     }
 
@@ -746,7 +785,7 @@ impl AppStateBuilder {
             .market_provider
             .or_else(|| native_market_provider(self.settings.market_disabled));
 
-        AppState {
+        let mut state = AppState {
             settings: Arc::new(self.settings),
             db: self.db,
             admission: self.admission,
@@ -780,12 +819,40 @@ impl AppStateBuilder {
                 .unwrap_or_else(|| Arc::new(DirArtifactBlobs::from_env())),
             sandbox,
             desktop,
+            browser: None,
+            browser_lease: Arc::new(ControlLease::new()),
             exec: self.exec,
             command_jobs,
             ptc_runs,
             failed_models: Arc::new(Mutex::new(HashSet::new())),
             telemetry: self.telemetry,
-        }
+        };
+        // 浏览器运行时最后挂：先用 `browser: None` 的状态 clone 一份交给运行时的
+        // 内层快照，再把运行时挂到外层。反过来会形成 `AppState → runtime → AppState`
+        // 的 Arc 环，整份状态永远不释放（见 `SandboxBrowserRuntime` 的文档）。
+        state.browser = match self.browser {
+            BrowserChoice::Disabled => None,
+            BrowserChoice::Runtime(runtime) => Some(runtime),
+            BrowserChoice::FromEnv => {
+                match crate::browser_mcp::browser_mcp_config_from_env() {
+                    Ok(Some(config)) => {
+                        let inner = state.clone();
+                        Some(
+                            Arc::new(SandboxBrowserRuntime::new(inner, Arc::new(config)))
+                                as Arc<dyn BrowserRuntime>,
+                        )
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        // 非法端点由 `apps/server` 的启动校验负责让进程退出；
+                        // 这里（测试 / 嵌入式构造）退化成"没有浏览器"，不 panic。
+                        tracing::warn!(error = %err, "浏览器 MCP 端点非法；浏览器能力关闭");
+                        None
+                    }
+                }
+            }
+        };
+        state
     }
 }
 
@@ -891,6 +958,7 @@ impl AppState {
             subagent: None,
             sandbox: SandboxChoice::FromEnv,
             desktop: DesktopChoice::FollowSandbox,
+            browser: BrowserChoice::FromEnv,
             exec: None,
             command_jobs: None,
             ptc_runs: None,
@@ -1095,6 +1163,7 @@ impl std::fmt::Debug for AppState {
             .field("active_runs", &self.runs.len())
             .field("models", &self.catalog.is_empty())
             .field("builtin_mcp", &self.builtin_mcp.servers().len())
+            .field("browser", &self.browser.is_some())
             .field("mcp_oauth", &self.mcp_oauth.is_some())
             .field("sandbox", &self.sandbox.as_ref().map(|p| p.kind()))
             .field("desktop", &self.desktop.is_some())

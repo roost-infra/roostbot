@@ -13,6 +13,7 @@ pub mod auth_aliases;
 pub mod automations;
 pub mod billing;
 pub mod bots;
+pub mod browser;
 pub mod calendar;
 pub mod chart_annotations;
 pub mod computers;
@@ -149,6 +150,8 @@ pub fn modules() -> Vec<Module> {
         keys::module(),
         // 批次 10：沙箱控制面（start / stop / stats / packages / preview）。
         sandbox::module(),
+        // 浏览器批次 2：3 条 sandbox/browser-*（观看 / 接管 / 导航）。
+        browser::module(),
         // 批次 12a：外部账号集成。
         wechat::module(),
         oauth::module(),
