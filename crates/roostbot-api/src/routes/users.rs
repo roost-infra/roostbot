@@ -73,19 +73,127 @@ pub fn module() -> Module {
 }
 
 /// 资料回显。`plan_tier` 是**其它接口的输入**（模型 locked），一并回显方便前端解释。
-fn user_json(user: &UserRecord, deployment_serves: bool) -> Value {
-    json!({
+///
+/// # 对齐 dsalpha 的 `User`（`apps/web/src/types/api.ts`）
+///
+/// 前端 `User.user_id` / `name` 是必填，后端旧键是 `id` / `display_name`；这里
+/// **加别名而不删旧键**（旧客户端仍读 `id`）。其余字段：
+///
+/// - `email`：v1 没有存过邮箱（认证层不发），诚实 `null`；
+/// - `locale`：preferences `other_preference.locale`（兼容顶层同名键），
+///   没有就是 `"en"`；
+/// - `timezone`：同一来源，没有就是 `null`；
+/// - `has_api_key`：`user_api_keys` 非空；
+/// - `has_oauth_token`：订阅 OAuth（`oauth:codex|grok|claude` 的 connected /
+///   needs_reauth）或 MCP 第三方 OAuth 有 token；
+/// - `onboarding_completed`：preferences `other_preference.onboarding` 里的
+///   dsalpha 完成标记（v1 没有自己的 onboarding 流程，缺省 false）；
+/// - `personalization_completed`：前端定义为"有自己的 key"，即 `has_api_key`。
+async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiError> {
+    let preferences = state.stores.user.get_preferences(&user.id).await?;
+    let has_api_key = !state.stores.user.list_api_keys(&user.id).await?.is_empty();
+    let has_oauth_token = has_oauth_connection(state, &user.id).await?;
+    Ok(json!({
         "id": user.id,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
         "plan_tier": user.plan_tier,
         // 前端 Setup 门禁读这两个字段：本部署自带密钥 → 不需要用户再配 key；
         // `access_tier` 是我们单一档位（plan_tier）对外的等价表示。
-        "deployment_serves": deployment_serves,
+        "deployment_serves": state.catalog.deployment_serves(),
         "access_tier": user.plan_tier,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
+        // dsalpha `User` 的必填标识与别名。
+        "user_id": user.id,
+        "name": user.display_name,
+        // 没有数据来源的字段：诚实 null，不是编一个值。
+        "email": Value::Null,
+        "timezone": preference_text(&preferences, "timezone"),
+        "locale": preference_text(&preferences, "locale").unwrap_or("en"),
+        "has_api_key": has_api_key,
+        "has_oauth_token": has_oauth_token,
+        "personalization_completed": has_api_key,
+        "onboarding_completed": onboarding_completed(&preferences),
+    }))
+}
+
+/// preferences 里的一个文本设置：`other_preference.<key>` 优先，顶层同名键兜底
+/// （P1 早期的落库形状）。空白串当没有。
+fn preference_text<'a>(preferences: &'a Value, key: &str) -> Option<&'a str> {
+    let nested = preferences
+        .get("other_preference")
+        .and_then(|other| other.get(key));
+    nested
+        .or_else(|| preferences.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// dsalpha 的 onboarding 完成标记。v1 没有自己的 onboarding 流程，这里只认
+/// preferences 里已有的标记：`other_preference.onboarding` 是 `true`，或它的
+/// `gettingStartedDoneAt` / `completedAt` 有非空值。**缺省 = false**（没走过就是没走过）。
+fn onboarding_completed(preferences: &Value) -> bool {
+    let Some(onboarding) = preferences
+        .get("other_preference")
+        .and_then(|other| other.get("onboarding"))
+    else {
+        return false;
+    };
+    if onboarding.as_bool() == Some(true) {
+        return true;
+    }
+    let Some(fields) = onboarding.as_object() else {
+        return false;
+    };
+    ["gettingStartedDoneAt", "completedAt"].iter().any(|key| {
+        fields.get(*key).is_some_and(|value| match value {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(text) => !text.trim().is_empty(),
+            _ => true,
+        })
     })
+}
+
+/// 有没有一条 OAuth 连接：订阅账号（provider oauth）或 MCP 第三方 OAuth。
+///
+/// 只看"有 token / 已连接"，不解密、不回显任何凭据。
+async fn has_oauth_connection(state: &AppState, user_id: &str) -> Result<bool, ApiError> {
+    use crate::integrations::oauth::{KEYS, store_provider};
+
+    for key in KEYS {
+        let provider = store_provider(key);
+        let accounts = state
+            .stores
+            .integrations
+            .list(user_id, &provider)
+            .await
+            .map_err(|err| {
+                tracing::error!(provider = %provider, error = %err, "读取 OAuth 账号失败");
+                ApiError::Internal("读取 OAuth 连接失败".to_owned())
+            })?;
+        if accounts
+            .iter()
+            .any(|account| matches!(account.status.as_str(), "connected" | "needs_reauth"))
+        {
+            return Ok(true);
+        }
+    }
+
+    let servers = state
+        .stores
+        .mcp_user
+        .list_servers(user_id)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "读取用户 MCP server 失败");
+            ApiError::Internal("读取 MCP 连接失败".to_owned())
+        })?;
+    Ok(servers.iter().any(|server| {
+        crate::mcp_oauth::read_oauth(&server.provider_config)
+            .is_some_and(|oauth| oauth.access_token.is_some() || oauth.refresh_token.is_some())
+    }))
 }
 
 /// 公开的 key 元数据：**没有明文，也没有密文**。
@@ -112,7 +220,7 @@ pub async fn get_me(
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
     let user = state.stores.user.get_or_create(&principal.user_id).await?;
-    Ok(Json(user_json(&user, state.catalog.deployment_serves())))
+    Ok(Json(user_json(&state, &user).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -180,7 +288,7 @@ pub async fn put_me(
             avatar_url.as_deref(),
         )
         .await?;
-    Ok(Json(user_json(&user, state.catalog.deployment_serves())))
+    Ok(Json(user_json(&state, &user).await?))
 }
 
 // ---------------------------------------------------------------- 身份自举
@@ -240,11 +348,7 @@ pub async fn ensure_user(
         } else {
             existing
         };
-        return Ok((
-            StatusCode::OK,
-            Json(user_json(&user, state.catalog.deployment_serves())),
-        )
-            .into_response());
+        return Ok((StatusCode::OK, Json(user_json(&state, &user).await?)).into_response());
     }
 
     state.stores.user.get_or_create(&principal.user_id).await?;
@@ -260,7 +364,7 @@ pub async fn ensure_user(
     // `users/me` 是这条 ensure 之后的稳定读取位置。
     Ok(crate::routes::user_center::created(
         "/api/v1/users/me",
-        user_json(&user, state.catalog.deployment_serves()),
+        user_json(&state, &user).await?,
     ))
 }
 
@@ -297,7 +401,7 @@ pub async fn auth_sync(
         created,
         "auth/sync 完成"
     );
-    Ok(Json(user_json(&user, state.catalog.deployment_serves())))
+    Ok(Json(user_json(&state, &user).await?))
 }
 
 // ---------------------------------------------------------------- 偏好

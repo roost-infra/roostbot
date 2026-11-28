@@ -745,8 +745,8 @@ async fn subagents_response_matches_fixture() {
     assert_fixture("subagents", &body);
 }
 
-/// `GET /users/me`：只锁当前能保证的字段；前端 User 的 user_id/email 等
-/// 已知缺失记录在 fixture 的 known_gaps（本批未修）。
+/// `GET /users/me` 的**空数据路径**：新用户没有 key / OAuth / 偏好，
+/// 派生的布尔与 locale 都要落在诚实默认值上。
 #[tokio::test]
 async fn users_me_response_matches_fixture() {
     let harness = Harness::new();
@@ -754,6 +754,74 @@ async fn users_me_response_matches_fixture() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["access_tier"].is_number(), "{body}");
     assert!(body["deployment_serves"].is_boolean(), "{body}");
+    assert_eq!(body["email"], Value::Null, "没有邮箱来源就是 null: {body}");
+    assert_eq!(body["locale"], json!("en"), "缺省语言: {body}");
+    assert_eq!(body["has_api_key"], json!(false), "{body}");
+    assert_eq!(body["has_oauth_token"], json!(false), "{body}");
+    assert_eq!(body["onboarding_completed"], json!(false), "{body}");
+    assert_fixture("users-me", &body);
+}
+
+/// `GET /users/me` 的派生字段：别名、locale/timezone、key 与 onboarding 的判定。
+///
+/// 三条写入路径各来一次：资料（display_name）、偏好（locale/timezone/onboarding）、
+/// BYOK key。然后一次读取就看到它们对 User 的影响。
+#[tokio::test]
+async fn users_me_derives_dsalpha_fields() {
+    let harness = Harness::new();
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/api/v1/users/me",
+            Some(json!({ "display_name": "形状契约用户" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/api/v1/users/me/preferences",
+            Some(json!({
+                "other_preference": {
+                    "locale": "zh-CN",
+                    "timezone": "Asia/Shanghai",
+                    "onboarding": { "gettingStartedDoneAt": { "welcome": "2026-01-01T00:00:00Z" } }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/api/v1/users/me/api-keys",
+            Some(json!({ "provider": "openai", "key": "sk-shape-contract" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = harness.send("GET", "/api/v1/users/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user_id"], body["id"], "user_id 是 id 的别名: {body}");
+    assert_eq!(
+        body["name"], body["display_name"],
+        "name 是 display_name 的别名: {body}"
+    );
+    assert_eq!(body["name"], json!("形状契约用户"));
+    assert_eq!(body["locale"], json!("zh-CN"), "{body}");
+    assert_eq!(body["timezone"], json!("Asia/Shanghai"), "{body}");
+    assert_eq!(body["has_api_key"], json!(true), "{body}");
+    assert_eq!(body["personalization_completed"], json!(true), "{body}");
+    assert_eq!(body["onboarding_completed"], json!(true), "{body}");
+    assert_eq!(
+        body["email"],
+        Value::Null,
+        "email 仍然没有来源（不编造）: {body}"
+    );
+    // 整个响应仍满足前端 User 形状。
     assert_fixture("users-me", &body);
 }
 
