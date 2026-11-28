@@ -11,8 +11,9 @@
 //!
 //! fixture 的 `optional` 段只是记录（P2/P3 的目标字段），本测试不校验。
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,6 +24,8 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
+use roostbot_agent::ToolRegistry;
+use roostbot_agent::tool::ToolCtx;
 use roostbot_api::{AppState, ModelCatalog, router};
 use roostbot_core::{ComputerId, Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
 use roostbot_exec::SandboxHandle;
@@ -33,6 +36,10 @@ use roostbot_store::{
     ChartAnnotation, CommentSide, ComputerKind, ComputerStatus, DesktopRole, NewCodeReview,
     NewCodeReviewComment, NewComputer, NewDesktopSession, NewPlugin, NewSubAgent, PluginManifest,
     ResourceTier, SubAgentStatus,
+};
+use roostbot_tools::{
+    GET_DAILY_PRICES_TOOL, GET_MARKET_OVERVIEW_TOOL, GET_QUOTE_TOOL, MarketGateway,
+    MarketGatewayError, MarketReply, MarketRequest, MarketToolsDeps, with_market_tools,
 };
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -515,6 +522,9 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "market_fund_flow",
         "market_status",
         "market_error",
+        "market_quote_artifact",
+        "market_stock_prices_artifact",
+        "market_overview_artifact",
         "chart_annotations",
         "review_list",
         "review_comment",
@@ -2362,6 +2372,137 @@ async fn market_status_response_matches_fixture() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["market"], json!("open"), "{body}");
     assert_fixture("market_status", &body);
+}
+
+// ---------------------------------------------------------------- 行情工具 artifact
+
+/// 离线的行情网关：按顺序回放预置回包（不碰 HTTP / 缓存）。
+#[derive(Debug)]
+struct FixtureMarketGateway {
+    replies: Mutex<VecDeque<Result<MarketReply, MarketGatewayError>>>,
+}
+
+impl FixtureMarketGateway {
+    fn new(replies: Vec<Result<MarketReply, MarketGatewayError>>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+        })
+    }
+}
+
+#[async_trait]
+impl MarketGateway for FixtureMarketGateway {
+    async fn fetch(&self, _request: MarketRequest) -> Result<MarketReply, MarketGatewayError> {
+        self.replies
+            .lock()
+            .expect("行情回包锁未被毒化")
+            .pop_front()
+            .unwrap_or(Err(MarketGatewayError::Unavailable {
+                message: "fixture 没有更多预置回包".to_owned(),
+            }))
+    }
+}
+
+fn market_reply(data: Value) -> MarketReply {
+    MarketReply {
+        data,
+        as_of: "2026-11-28T02:30:00.000Z".to_owned(),
+        stale: false,
+        source: "upstream".to_owned(),
+    }
+}
+
+/// 调一次行情工具，取 `content.artifact`。
+async fn market_tool_artifact(registry: &ToolRegistry, name: &str, args: Value) -> Value {
+    let tool = registry.get(name).expect("行情工具已注册");
+    let ctx = ToolCtx {
+        thread_id: ThreadId::now(),
+        run_id: RunId::now(),
+        call_id: "call-shape".to_owned(),
+        turn_id: Some(TurnId::now()),
+        preapproved: false,
+    };
+    let output = tool.call(&ctx, args).await.expect("行情工具调用成功");
+    let content: Value = serde_json::from_str(&output.content).expect("工具 content 是 JSON");
+    content["artifact"].clone()
+}
+
+/// 三个行情工具的 artifact 是前端卡片的契约：`quote` / `stock_prices` /
+/// `market_overview`，直接拿 fixture 的 `required` 段校验（与 HTTP 响应同一套
+/// `check_shape`）。
+#[tokio::test]
+async fn market_tool_artifacts_match_their_fixtures() {
+    let gateway = FixtureMarketGateway::new(vec![
+        Ok(market_reply(json!({
+            "snapshots": [{
+                "symbol": "AAPL",
+                "name": "Apple Inc.",
+                "price": 245.10,
+                "change": 1.20,
+                "change_percent": 0.49,
+                "previous_close": 243.90,
+                "open": 244.00,
+                "high": 246.00,
+                "low": 243.50,
+                "volume": 55_000_000_i64,
+                "currency": "USD",
+                "asset_class": "equity",
+                "tier": "realtime",
+                "freshness": { "label": "live", "measured": true, "lag_s": 2, "source": "fixture" },
+                "as_of": 1_764_300_000_000_i64,
+            }],
+            "count": 1,
+        }))),
+        Ok(market_reply(json!({
+            "symbol": "600519.SH",
+            "currency": "CNY",
+            "timezone": "Asia/Shanghai",
+            "price_treatment": "raw",
+            "count": 2,
+            "data": [
+                { "time": 1_759_276_800_000_i64, "open": 1600.0, "high": 1620.0, "low": 1590.0, "close": 1610.0, "volume": 1_200_000 },
+                { "time": 1_759_363_200_000_i64, "open": 1610.0, "high": 1690.0, "low": 1605.0, "close": 1680.5, "volume": 1_500_000 },
+            ],
+        }))),
+        Ok(market_reply(json!({
+            "snapshots": [{
+                "symbol": "GSPC",
+                "name": "S&P 500",
+                "asset_class": "index",
+                "price": 6845.20,
+                "change": -12.40,
+                "change_percent": -0.18,
+                "open": 6850.0,
+                "high": 6860.0,
+                "low": 6830.0,
+                "volume": 1000,
+            }],
+            "count": 1,
+        }))),
+        Ok(market_reply(json!({
+            "market": "open",
+            "afterHours": false,
+            "earlyHours": false,
+            "serverTime": "2026-11-28T02:30:05.000Z",
+            "providers": ["polygon"],
+        }))),
+    ]);
+    let registry = with_market_tools(ToolRegistry::new(), MarketToolsDeps::enabled(gateway));
+
+    let quote =
+        market_tool_artifact(&registry, GET_QUOTE_TOOL, json!({ "symbols": ["AAPL"] })).await;
+    assert_fixture("market_quote_artifact", &quote);
+
+    let daily = market_tool_artifact(
+        &registry,
+        GET_DAILY_PRICES_TOOL,
+        json!({ "symbol": "600519.SH", "start_date": "2025-10-01", "end_date": "2025-10-31" }),
+    )
+    .await;
+    assert_fixture("market_stock_prices_artifact", &daily);
+
+    let overview = market_tool_artifact(&registry, GET_MARKET_OVERVIEW_TOOL, json!({})).await;
+    assert_fixture("market_overview_artifact", &overview);
 }
 
 /// 未配置上游（且原生关闭）：503 `market_unconfigured`，不是空数组。

@@ -1,0 +1,46 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::readQuotes / quoteDisplay 与 InlineQuoteCard.tsx，不是从后端生成）。`get_quote` 的 tool artifact：`type:\"quote\"`，每行是上游 SnapshotData 原样（snake_case）放在 `quotes[]`；卡片逐行读 symbol/name/name_local/price/change/change_percent/previous_close/open/high/low/volume/currency/asset_class/market_status/as_of/as_of_local/tier/freshness。",
+  "endpoint": "tool get_quote · content.artifact",
+  "source": "apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::readQuotes / quoteDisplay",
+  "required": {
+    "type": "quote",
+    "as_of": "2026-11-28T02:30:00.000Z",
+    "as_of_ts": 1764297000000,
+    "stale": false,
+    "source": "upstream",
+    "quotes": [
+      {
+        "symbol": "AAPL",
+        "name": "Apple Inc.",
+        "price": 245.1,
+        "change": 1.2,
+        "change_percent": 0.49,
+        "previous_close": 243.9,
+        "open": 244.0,
+        "high": 246.0,
+        "low": 243.5,
+        "volume": 55000000,
+        "currency": "USD",
+        "asset_class": "equity",
+        "tier": "realtime",
+        "freshness": {
+          "label": "live",
+          "measured": true,
+          "lag_s": 2,
+          "source": "fixture"
+        },
+        "as_of": 1764300000000
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "`all_realtime` 只在每一行都带 freshness/tier 时给出（真值 = 每行都 live）；`missing` 是请求了但上游没回的 symbol。",
+    "all_realtime": true,
+    "missing": [],
+    "market": "stocks",
+    "known_gaps": {
+      "market_status": "行里的 market_status / last_trade_price / regular_close / regular_trading_change* / as_of_local 由上游给；原生（东财）源没有这些字段，卡片按常规时段读 price/change/change_percent。",
+      "native_rows": "原生源的行还有 as_of_iso / requested / amount / market_cap / pe_ratio / pb_ratio 等，卡片不读，多字段允许。"
+    }
+  }
+}

@@ -24,7 +24,9 @@
 //! `{"summary": "…文本摘要…", "artifact": {…结构化数据…}}`：
 //!
 //! - `summary`：金额、涨跌、数据时间（RFC 3339，带 `Z`，**不给裸 epoch**）；
-//! - `artifact`：上游原始行 + `as_of` / `stale` / `source`，留给前端渲染；
+//! - `artifact`：前端卡片的契约形状（`quote` / `stock_prices` /
+//!   `market_overview`，见 `docs/design/market-data.md` 的"artifact 形状 =
+//!   前端卡片契约"），保留上游原始行与 `as_of` / `stale` / `source`；
 //! - `preview`：摘要里的第一条数据行（前端一行预览）。
 //!
 //! 这是 dsalpha `response_format="content_and_artifact"` 在只认
@@ -114,6 +116,16 @@ impl MarketKind {
         match self {
             Self::Stocks => "个股",
             Self::Indexes => "指数",
+        }
+    }
+
+    /// 快照行 / artifact 里的 `asset_class`：前端用它区分"价格"与"点位"
+    /// （指数的数字按点打印，不带货币符号）。
+    #[must_use]
+    pub const fn asset_class(self) -> &'static str {
+        match self {
+            Self::Stocks => "equity",
+            Self::Indexes => "index",
         }
     }
 }
@@ -829,6 +841,47 @@ fn missing_symbols(requested: &[String], rows: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// RFC 3339 时间 → Unix 毫秒（前端 `as_of_ts` 的口径）。
+///
+/// 解析不了就不给：裸 epoch 不猜，时间串原样留在 `as_of` 里。
+fn rfc3339_ms(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|time| time.timestamp_millis())
+}
+
+/// 一行是否"诚实地实时"：与前端 `lib/freshness::isLiveRow` 同一条判定
+/// （测到 `live`，或没有测量但声明 `realtime`）。
+///
+/// 行里既没有 `tier` 也没有 `freshness` → `None`（老形状，前端按"旧标题"处理）。
+fn row_is_live(row: &Value) -> Option<bool> {
+    let freshness = row.get("freshness").filter(|value| value.is_object());
+    let tier = row.get("tier").and_then(Value::as_str);
+    if freshness.is_none() && tier.is_none() {
+        return None;
+    }
+    let measured = freshness
+        .and_then(|value| value.get("measured"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let label = freshness
+        .and_then(|value| value.get("label"))
+        .and_then(Value::as_str);
+    Some((measured && label == Some("live")) || (!measured && tier == Some("realtime")))
+}
+
+/// 整块报价是否全为实时：只有**每一行都带** freshness/tier 时才下结论，
+/// 否则不给这个键（前端 `readQuotes` 自己会按行判断）。
+fn all_realtime(rows: &[Value]) -> Option<bool> {
+    if rows.is_empty() {
+        return None;
+    }
+    rows.iter()
+        .map(row_is_live)
+        .collect::<Option<Vec<bool>>>()
+        .map(|lives| lives.iter().all(|live| *live))
+}
+
 /// `get_quote` 的文本摘要 + artifact。
 fn quote_summary(reply: &MarketReply, kind: MarketKind, requested: &[String]) -> (String, Value) {
     let rows = snapshot_rows(&reply.data);
@@ -849,15 +902,24 @@ fn quote_summary(reply: &MarketReply, kind: MarketKind, requested: &[String]) ->
             missing.join(", ")
         ));
     }
-    let artifact = json!({
-        "type": "market_quotes",
+    // 形状是前端 `cardReaders.ts::readQuotes` 的契约：`type: "quote"` +
+    // `quotes[]`（每行是上游 `SnapshotData` 原样，snake_case）；`as_of_ts`
+    // 是块时间戳的另一个口径。额外保留 `market` / `missing` 供摘要复用。
+    let mut artifact = json!({
+        "type": "quote",
         "market": kind.path_segment(),
         "as_of": reply.as_of,
         "stale": reply.stale,
         "source": reply.source,
-        "snapshots": rows,
+        "quotes": rows,
         "missing": missing,
     });
+    if let Some(as_of_ts) = rfc3339_ms(&reply.as_of) {
+        artifact["as_of_ts"] = json!(as_of_ts);
+    }
+    if let Some(all_realtime) = all_realtime(rows) {
+        artifact["all_realtime"] = json!(all_realtime);
+    }
     (lines.join("\n"), artifact)
 }
 
@@ -897,6 +959,58 @@ fn bar_line(row: &Value, tz: Option<chrono_tz::Tz>) -> String {
     parts.push(format!("量 {}", fmt_volume(row)));
     line.push_str(&parts.join("  "));
     line
+}
+
+/// 日线 artifact 的 `stats`：前端 `readStockPrices` 读的键，全部由**这几根
+/// bar 自己**算出来（没有的窗口就不给，不拿 0 冒充）。
+fn bar_stats(bars: &[Value]) -> Value {
+    let closes: Vec<f64> = bars.iter().filter_map(|bar| number(bar, "close")).collect();
+    let first = closes.first().copied();
+    let last = closes.last().copied();
+    let mut stats = serde_json::Map::new();
+    if let (Some(first), Some(last)) = (first, last)
+        && first != 0.0
+    {
+        let percent = (last - first) / first * 100.0;
+        stats.insert(
+            "period_change_pct".to_owned(),
+            json!((percent * 100.0).round() / 100.0),
+        );
+    }
+    if let Some(high) = bars
+        .iter()
+        .filter_map(|bar| number(bar, "high"))
+        .reduce(f64::max)
+    {
+        stats.insert("period_high".to_owned(), json!(high));
+    }
+    if let Some(low) = bars
+        .iter()
+        .filter_map(|bar| number(bar, "low"))
+        .reduce(f64::min)
+    {
+        stats.insert("period_low".to_owned(), json!(low));
+    }
+    let volumes: Vec<f64> = bars
+        .iter()
+        .filter_map(|bar| number(bar, "volume"))
+        .collect();
+    if !volumes.is_empty() {
+        #[allow(clippy::cast_precision_loss)]
+        let average = volumes.iter().sum::<f64>() / volumes.len() as f64;
+        stats.insert("avg_volume".to_owned(), json!(average));
+    }
+    // 简单移动平均：只在这段 bar 真的够长时给（默认 30 天 → 有 MA20、没有 MA50）。
+    for (key, window) in [("ma_20", 20usize), ("ma_50", 50)] {
+        if closes.len() < window {
+            continue;
+        }
+        let slice = &closes[closes.len() - window..];
+        #[allow(clippy::cast_precision_loss)]
+        let average = slice.iter().sum::<f64>() / window as f64;
+        stats.insert(key.to_owned(), json!(average));
+    }
+    Value::Object(stats)
 }
 
 /// `get_daily_prices` 的文本摘要 + artifact。`limit` 是**最多返回多少根**。
@@ -959,8 +1073,12 @@ fn daily_summary(
         }
         _ => {}
     }
+    // 形状是前端 `cardReaders.ts::readStockPrices` 的契约：`type:
+    // "stock_prices"`、bars 在 `ohlcv`、货币在 `price_currency`、周期统计在
+    // `stats`。`currency` / `market` / `timezone` 等旧键保留（reader 容忍
+    // 额外字段），摘要文本不受影响。
     let artifact = json!({
-        "type": "daily_prices",
+        "type": "stock_prices",
         "market": kind.path_segment(),
         "symbol": symbol,
         "as_of": reply.as_of,
@@ -968,10 +1086,14 @@ fn daily_summary(
         "source": reply.source,
         "timezone": tz_label,
         "currency": currency,
+        "price_currency": currency,
+        "asset_class": kind.asset_class(),
         "price_treatment": text(&reply.data, "price_treatment"),
+        "chart_interval": "daily",
         "count": kept.len(),
         "total": rows.len(),
-        "bars": kept,
+        "stats": bar_stats(kept),
+        "ohlcv": kept,
     });
     (lines.join("\n"), artifact)
 }
@@ -1001,6 +1123,117 @@ fn market_status_line(status: &Value) -> String {
         }
     }
     parts.join(" · ")
+}
+
+/// 快照行自带的交易日（`as_of_iso`，退而求其次字符串 `as_of`）：前端
+/// `indexRows` 用 `date` 给每根 bar 定日，卡片用它标"这一行是哪天"。
+fn row_day(row: &Value) -> Option<String> {
+    let raw = match row.get("as_of_iso") {
+        Some(Value::String(raw)) => raw.as_str(),
+        _ => match row.get("as_of") {
+            Some(Value::String(raw)) => raw.as_str(),
+            _ => return None,
+        },
+    };
+    let day = raw.get(..10)?;
+    NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .map(|_| day.to_owned())
+}
+
+/// 信封 `as_of` 的日历日（venue 时区；代理层 / 原生都把 `as_of` 渲染在
+/// 交易所时区，所以前 10 个字符就是当天）。
+fn reply_day(raw: &str) -> Option<String> {
+    let day = raw.get(..10)?;
+    NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .map(|_| day.to_owned())
+}
+
+/// 一条指数快照 → 一根 bar。
+///
+/// 概览只取快照、不取历史序列（`OVERVIEW_INDEX_SYMBOLS` 一次批量），所以这
+/// 根 bar 是**当天 session 的那一根**：开高低收 + 成交量都来自快照，日期来
+/// 自行上的行情时间。前端 `indexRows` 用 `ohlcv[-1].close` 当最新点位，所以
+/// 一行就够；这不是编出来的历史。
+fn snapshot_bar(row: &Value, fallback_day: Option<&str>) -> Option<Value> {
+    let close = number(row, "price")?;
+    let mut bar = serde_json::Map::new();
+    if let Some(day) = row_day(row).or_else(|| fallback_day.map(str::to_owned)) {
+        bar.insert("date".to_owned(), json!(day));
+    } else if let Some(ms) = integer(row, "as_of") {
+        bar.insert("time".to_owned(), json!(ms));
+    }
+    for key in ["open", "high", "low"] {
+        if let Some(value) = number(row, key) {
+            bar.insert(key.to_owned(), json!(value));
+        }
+    }
+    bar.insert("close".to_owned(), json!(close));
+    if let Some(volume) = row.get("volume").filter(|value| value.is_number()) {
+        bar.insert("volume".to_owned(), volume.clone());
+    }
+    Some(Value::Object(bar))
+}
+
+/// 一条指数快照 → 前端 `stats` 读的周期统计（这里"周期"就是这一场）。
+fn snapshot_stats(row: &Value) -> Value {
+    let mut stats = serde_json::Map::new();
+    for (source, target) in [
+        ("change_percent", "period_change_pct"),
+        ("high", "period_high"),
+        ("low", "period_low"),
+        ("volume", "avg_volume"),
+    ] {
+        if let Some(value) = number(row, source) {
+            stats.insert(target.to_owned(), json!(value));
+        }
+    }
+    Value::Object(stats)
+}
+
+/// 一条指数快照 → 前端 `market_indices` artifact 里的一行
+/// （`indexRows` 读 `name` / `ohlcv` / `stats` / `tier` / `freshness` / `source`）。
+fn index_entry(row: &Value, fallback_day: Option<&str>) -> Value {
+    let mut entry = serde_json::Map::new();
+    if let Some(name) = text(row, "name")
+        .or_else(|| text(row, "name_local"))
+        .or_else(|| text(row, "name_en"))
+    {
+        entry.insert("name".to_owned(), json!(name));
+    }
+    if let Some(bar) = snapshot_bar(row, fallback_day) {
+        entry.insert("ohlcv".to_owned(), Value::Array(vec![bar]));
+    }
+    let stats = snapshot_stats(row);
+    if stats.as_object().is_some_and(|stats| !stats.is_empty()) {
+        entry.insert("stats".to_owned(), stats);
+    }
+    for key in ["tier", "freshness", "source"] {
+        if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
+            entry.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(entry)
+}
+
+/// 指数快照 → 前端 `market_indices` artifact（嵌套在 `market_overview` 的
+/// `indices` 下，由 `unwrapMarketOverview` / `indexRows` 读取）。
+fn indices_artifact(reply: &MarketReply, day: Option<&str>) -> Value {
+    let mut indices = serde_json::Map::new();
+    for row in snapshot_rows(&reply.data) {
+        let Some(symbol) = text(row, "symbol") else {
+            continue;
+        };
+        indices.insert(symbol.to_owned(), index_entry(row, day));
+    }
+    json!({
+        "type": "market_indices",
+        "as_of": reply.as_of,
+        "stale": reply.stale,
+        "source": reply.source,
+        "indices": indices,
+    })
 }
 
 /// `get_market_overview` 的文本摘要 + artifact。
@@ -1075,19 +1308,33 @@ fn overview_summary(
                 .map_or_else(|| "上游失败".to_owned(), ToString::to_string)
         )),
     }
-    let artifact = json!({
-        "type": "market_overview",
+    // 形状是前端 `cardReaders.ts::unwrapMarketOverview` / `indexRows` /
+    // `sectorRows` 的契约：`indices` / `sectors` 各是一个完整的旧 artifact
+    // （`market_indices` / `sector_performance`），卡片把它们原样嵌套进来。
+    // 指数只来自快照，所以每行一根"当天 session"的 bar（见 `snapshot_bar`）；
+    // 板块没有上游接口，`sectors` 恒为空数组（前端 hasSectors=false，不画）。
+    let day = indexes
+        .as_ref()
+        .and_then(|reply| snapshot_rows(&reply.data).iter().filter_map(row_day).max())
+        .or_else(|| reply_day(&as_of));
+    let sectors = json!({
+        "type": "sector_performance",
         "as_of": as_of,
         "stale": stale,
         "source": source,
-        "indexes": indexes.as_ref().map(|reply| {
-            json!({
-                "as_of": reply.as_of,
-                "stale": reply.stale,
-                "source": reply.source,
-                "snapshots": snapshot_rows(&reply.data),
-            })
-        }),
+        "sectors": [],
+    });
+    let artifact = json!({
+        "type": "market_overview",
+        "region": "us",
+        "date": day,
+        "as_of": as_of,
+        "stale": stale,
+        "source": source,
+        "indices": indexes
+            .as_ref()
+            .map(|reply| indices_artifact(reply, day.as_deref())),
+        "sectors": sectors,
         "status": status.as_ref().map(|reply| {
             json!({
                 "as_of": reply.as_of,
@@ -1333,9 +1580,22 @@ mod tests {
         );
 
         let artifact = &content["artifact"];
-        assert_eq!(artifact["type"], "market_quotes");
+        assert_eq!(artifact["type"], "quote");
         assert_eq!(artifact["as_of"], "2026-11-28T02:30:00.000Z");
-        assert_eq!(artifact["snapshots"][0]["symbol"], "AAPL");
+        assert_eq!(
+            artifact["as_of_ts"],
+            json!(
+                DateTime::parse_from_rfc3339("2026-11-28T02:30:00.000Z")
+                    .expect("测试时间合法")
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(artifact["quotes"][0]["symbol"], "AAPL");
+        assert_eq!(artifact["quotes"][0]["change_percent"], 0.49);
+        assert!(
+            artifact.get("all_realtime").is_none(),
+            "没有 freshness 的行不该被声明成全实时: {artifact}"
+        );
         assert!(output.preview.contains("AAPL"), "{}", output.preview);
 
         assert_eq!(
@@ -1345,6 +1605,72 @@ mod tests {
                 symbols: vec!["AAPL".to_owned()],
             }]
         );
+    }
+
+    /// 2b：`all_realtime` 只在每行都带 freshness/tier 时给，且与前端
+    /// `isLiveRow` 同一判定（测到 live，或声明 realtime）。
+    #[tokio::test]
+    async fn get_quote_only_claims_all_realtime_when_every_row_is_live() {
+        let live = |symbol: &str, tier: &str, label: &str| {
+            json!({
+                "symbol": symbol,
+                "name": symbol,
+                "price": 100.0,
+                "change_percent": 0.5,
+                "currency": "USD",
+                "tier": tier,
+                "freshness": { "label": label, "measured": label == "live" },
+            })
+        };
+        let payload = |rows: Vec<Value>| reply(json!({ "snapshots": rows }));
+
+        let all_live = FakeGateway::ok(payload(vec![
+            live("AAPL", "realtime", "live"),
+            live("MSFT", "realtime", "live"),
+        ]));
+        let artifact = content(
+            &registry(Arc::clone(&all_live))
+                .get(GET_QUOTE_TOOL)
+                .expect("已注册")
+                .call(&ctx(), json!({ "symbols": ["AAPL", "MSFT"] }))
+                .await
+                .expect("报价成功"),
+        )["artifact"]
+            .clone();
+        assert_eq!(artifact["all_realtime"], true, "{artifact}");
+
+        let mixed = FakeGateway::ok(payload(vec![
+            live("AAPL", "realtime", "live"),
+            live("MSFT", "delayed_15m", "delayed"),
+        ]));
+        let artifact = content(
+            &registry(Arc::clone(&mixed))
+                .get(GET_QUOTE_TOOL)
+                .expect("已注册")
+                .call(&ctx(), json!({ "symbols": ["AAPL", "MSFT"] }))
+                .await
+                .expect("报价成功"),
+        )["artifact"]
+            .clone();
+        assert_eq!(artifact["all_realtime"], false, "{artifact}");
+
+        // 有一行完全没带 freshness/tier → 不给这个键（前端按行自己判断）。
+        let partial = FakeGateway::ok(reply(json!({
+            "snapshots": [
+                live("AAPL", "realtime", "live"),
+                { "symbol": "MSFT", "price": 100.0 },
+            ]
+        })));
+        let artifact = content(
+            &registry(Arc::clone(&partial))
+                .get(GET_QUOTE_TOOL)
+                .expect("已注册")
+                .call(&ctx(), json!({ "symbols": ["AAPL", "MSFT"] }))
+                .await
+                .expect("报价成功"),
+        )["artifact"]
+            .clone();
+        assert!(artifact.get("all_realtime").is_none(), "{artifact}");
     }
 
     /// 3：空 symbol 列表 → 参数错误，且**不访问**上游。
@@ -1441,10 +1767,22 @@ mod tests {
         assert!(summary.contains("+4.38%"), "{summary}");
 
         let artifact = &content["artifact"];
-        assert_eq!(artifact["type"], "daily_prices");
+        assert_eq!(artifact["type"], "stock_prices");
         assert_eq!(artifact["timezone"], "Asia/Shanghai");
         assert_eq!(artifact["currency"], "CNY");
-        assert_eq!(artifact["bars"].as_array().map(Vec::len), Some(2));
+        assert_eq!(artifact["price_currency"], "CNY");
+        assert_eq!(artifact["asset_class"], "equity");
+        assert_eq!(artifact["chart_interval"], "daily");
+        assert_eq!(artifact["ohlcv"].as_array().map(Vec::len), Some(2));
+        // stats 由这 2 根 bar 算出来：1610 → 1680.5 = +4.38%。
+        assert_eq!(artifact["stats"]["period_change_pct"], 4.38);
+        assert_eq!(artifact["stats"]["period_high"], 1690.0);
+        assert_eq!(artifact["stats"]["period_low"], 1590.0);
+        assert_eq!(artifact["stats"]["avg_volume"], 1_350_000.0);
+        assert!(
+            artifact["stats"].get("ma_20").is_none(),
+            "2 根 bar 不够 MA20，不能编: {artifact}"
+        );
 
         assert_eq!(
             gateway.requests(),
@@ -1624,8 +1962,21 @@ mod tests {
 
         let artifact = &content["artifact"];
         assert_eq!(artifact["type"], "market_overview");
+        assert_eq!(artifact["region"], "us");
+        assert_eq!(artifact["date"], "2026-11-28");
+        assert_eq!(artifact["indices"]["type"], "market_indices");
+        let gspc = &artifact["indices"]["indices"]["GSPC"];
+        assert_eq!(gspc["name"], "S&P 500");
+        assert_eq!(gspc["ohlcv"][0]["close"], 6845.2);
+        assert_eq!(gspc["ohlcv"][0]["date"], "2026-11-28");
+        assert_eq!(gspc["stats"]["period_change_pct"], -0.18);
+        // 板块没有上游接口：形状在，行数为 0（前端 hasSectors=false）。
+        assert_eq!(artifact["sectors"]["type"], "sector_performance");
+        assert_eq!(
+            artifact["sectors"]["sectors"].as_array().map(Vec::len),
+            Some(0)
+        );
         assert_eq!(artifact["status"]["data"]["market"], "open");
-        assert_eq!(artifact["indexes"]["snapshots"][0]["symbol"], "GSPC");
 
         assert_eq!(
             gateway.requests(),
