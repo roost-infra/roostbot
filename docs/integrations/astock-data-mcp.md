@@ -314,6 +314,23 @@ launch: 'uvx' '--from' 'aktools==0.1.13' 'aktools-mcp'
 环境前置：沙箱有 `uvx` 与外网；首次启动慢是预期行为，preset 的
 `disabled_reason` 已改成这条提示（不再是"控制面不支持"）。
 
-**未完成（本批明确不做）**：MCP stdio ↔ HTTP 的桥接进程/路由还没有实现，
-所以默认部署里 a-share 仍然 `enabled: false`。桥接落地前，`SidecarPlan` 只保证
-"启动什么"可测试、可复用，不假装工具已经能列出来。
+**已实现（本 PR）**：`crates/roostbot-api/src/mcp_stdio_bridge.rs` 起一个
+stdio MCP 子进程，在 `127.0.0.1:<随机端口>/mcp` 提供 streamable HTTP；
+`mcp_presets::attach_sidecar_packs` 在 `ROOSTBOT_MCP_SIDECAR=1` 时把
+`ROOSTBOT_MCP_SIDECAR_PACKS`（默认 `a-share`）里的 stdio server 桥接进工具面。
+
+启用前置（明确的环境条件）：
+
+```bash
+ROOSTBOT_MCP_SIDECAR=1
+# 可选：ROOSTBOT_MCP_SIDECAR_PACKS=a-share（默认就是 a-share）
+# 控制面宿主有 uvx + 外网
+```
+
+然后 `tools/list` 会出现 `a-share__get_quote`，`tools/call` 经桥转发到
+`uvx --from aktools==0.1.13 aktools-mcp`。离线端到端测试用假 aktools 覆盖
+`tools/list` + `get_quote`（不下载 uvx）。
+
+**限制**：v1 的桥跑在**控制面宿主**，不是沙箱容器；沙箱 sidecar 需要
+docker publish / daytona preview 的传输层（#85/#94），本桥实现可直接复用。
+控制面没有 `uvx` 时不要打开 `ROOSTBOT_MCP_SIDECAR`。
