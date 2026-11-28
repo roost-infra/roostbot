@@ -630,6 +630,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
 
         let mut middlewares = MiddlewareChain::new();
         middlewares.push(Arc::new(gate));
+        // issue #81：`wait_agent` 等子代理终态时 **park** 本回合，而不是在进程内
+        // 阻塞。决策必须在 `before_tool`（`ToolCallStarted` 之前）做，park 掉的
+        // 调用才不会在历史里留下一条没有结果的 tool_call。
+        middlewares.push(Arc::new(crate::run_waits::ParkGate::new(
+            state.stores.thread.clone(),
+            state.stores.subagent.clone(),
+        )));
         // T8b：技能清单不再由中间件每回合 `insert(0, …)`。会话级 system 是线程里
         // 的一条 item（`ItemKind::SystemMessage`），由 `sync_session_system` 在
         // **user item 之前**写一次；这里只负责读投影出来的历史（见 `load_history`）。
@@ -830,6 +837,22 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             // 引擎在发 `RunFinished` 之前取走的排队消息；起跑方负责开新回合。
             (result, ctx.take_next_turn())
         };
+        // issue #81：park 的回合已经落好 `run_waits` 行。这里只起一个**加速**
+        // 定时器（等待超时也要唤醒）；即使它随进程消失，worker 的 `run_waker`
+        // 仍会按 DB 里的 `deadline_at` 认领。
+        if let Ok(EngineOutcome::Parked {
+            reason, payload, ..
+        }) = &result
+        {
+            tracing::info!(%run_id, reason = %reason, "回合 park，等待外部条件后续跑");
+            if let Some(deadline_at) = payload
+                .get("deadline_ms")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(chrono::DateTime::from_timestamp_millis)
+            {
+                crate::run_waits::spawn_timeout_wake(state.clone(), deadline_at);
+            }
+        }
         // 明文 vault 文件只在 run 期间存在：引擎一结束就删（成功 / 失败 / 取消都一样）。
         if let Some(path) = vault_file.as_deref() {
             crate::vault::remove_vault_file(path);
@@ -850,6 +873,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Ok(EngineOutcome::Completed { .. }) => TurnStatus::Completed,
             Ok(EngineOutcome::Stopped { .. }) => TurnStatus::Cancelled,
             Ok(EngineOutcome::Interrupted { .. }) => TurnStatus::Interrupted,
+            // park 沿用 `interrupted` 终态（协议 / 前端不新增状态）；"在等谁"
+            // 在 `run_waits` 行里，续跑由 waker 负责。
+            Ok(EngineOutcome::Parked { .. }) => TurnStatus::Interrupted,
             Err(_) => TurnStatus::Failed,
         };
         if let Err(err) = store

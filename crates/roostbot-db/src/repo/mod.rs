@@ -17,6 +17,7 @@ pub mod plugins;
 pub mod ptc_runs;
 pub mod reviews;
 pub mod rooms;
+pub mod run_waits;
 pub mod runs;
 pub mod share_links;
 pub mod skills;

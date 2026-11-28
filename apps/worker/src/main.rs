@@ -12,7 +12,8 @@
 //! - [`COMMAND_JOB_WATCH_JOB`]：交棒命令的回写（批次 10，每 5 秒一轮）；
 //! - [`WAKEUP_SWEEP_JOB`]：认领到期的线程定时唤醒（`thread_wakeups.fire_at` + SKIP LOCKED）；
 //! - [`WORKSPACE_MOVE_JOB`]：消费一条工作区跨电脑迁移（P2.2 阶段 2，`workspace_moves`）；
-//! - [`RUN_REAPER_JOB`]：崩溃恢复清扫（issue #55，收口心跳过期的 `running` run）。
+//! - [`RUN_REAPER_JOB`]：崩溃恢复清扫（issue #55，收口心跳过期的 `running` run）；
+//! - [`RUN_WAKER_JOB`]：唤醒等待子代理终态的父回合（issue #81，续跑 park 的 run）。
 //!
 //! 两类清扫都**故意不用进程内定时器**：API/worker 一重启定时器就丢，多副本还会重复。
 //! 这里把"下一次"写回 `jobs` 表，数据库是唯一调度器；清扫本身用 SQL 条件做幂等，
@@ -77,6 +78,14 @@ const WAKEUP_SWEEP_BATCH: usize = 50;
 const RUN_REAPER_JOB: &str = "run_reaper";
 const RUN_REAPER_INTERVAL: TimeDelta = TimeDelta::seconds(60);
 
+/// issue #81：park 的父回合等待子代理终态，子 run 收口后由这里唤醒（起续跑回合）。
+///
+/// 与 `run_reaper` 同一条链路分开：清扫负责"子 run 死了"，waker 负责"父 run
+/// 该醒了"；同进程的 watcher / park 定时器会先尽力唤醒，这一条是多进程与崩溃
+/// 恢复的兜底。5 秒一拍：唤醒延迟对用户是一个"思考中"的停顿，不是交互卡顿。
+const RUN_WAKER_JOB: &str = "run_waker";
+const RUN_WAKER_INTERVAL: TimeDelta = TimeDelta::seconds(5);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
@@ -100,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
     seed_command_job_watch(&pool).await?;
     seed_wakeup_sweep(&pool).await?;
     seed_run_reaper(&pool).await?;
+    seed_run_waker(&pool).await?;
 
     // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
@@ -138,6 +148,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Ok(_) => {}
         Err(err) => tracing::error!(error = %err, "启动清扫 runs 失败"),
+    }
+    // issue #81：清扫可能刚把某个子 run 收口成 failed，等待它的父回合因此
+    // 变成可唤醒。启动时立刻唤醒一次，不必等第一轮 `run_waker`。
+    match roostbot_api::run_waits::wake_ready_waits(&state, Utc::now(), "worker-startup").await {
+        Ok(0) => {}
+        Ok(woken) => tracing::info!(woken, "启动唤醒：已续跑等待子代理的父回合"),
+        Err(err) => tracing::error!(error = %err, "启动唤醒 run_waits 失败（run_waker 会重试）"),
     }
 
     let worker_id = format!("worker-{}", std::process::id());
@@ -261,6 +278,18 @@ async fn seed_run_reaper(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 启动时播种一次 `run_waker`（issue #81）：没有 queued/running 的同类任务才插。
+async fn seed_run_waker(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted =
+        roostbot_db::JobRepo::ensure_scheduled(pool, RUN_WAKER_JOB, &serde_json::json!({}), None)
+            .await
+            .context("播种 run_waker 任务失败")?;
+    if inserted {
+        tracing::info!(kind = RUN_WAKER_JOB, "已播种 run_waker 任务");
+    }
+    Ok(())
+}
+
 /// 启动时播种一次清扫任务（幂等）：没有 queued/running 的同类任务才插。
 ///
 /// 链条中断（比如清扫任务连续失败进了 dead）后，下一次 worker 重启会重新播种。
@@ -309,6 +338,7 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
         WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
         RUN_REAPER_JOB => run_run_reaper(state, pool).await,
+        RUN_WAKER_JOB => run_run_waker(state, pool, worker_id).await,
         other => Err(format!("未注册的任务类型: {other}")),
     };
 
@@ -489,6 +519,35 @@ async fn run_run_reaper(state: &AppState, pool: &sqlx::PgPool) -> Result<(), Str
         .map_err(|err| format!("自排下一次 runs 清扫失败: {err}"))
     })
     .await
+}
+
+/// 唤醒等待子代理终态的父回合（issue #81），然后自排下一次（5 秒后）。
+///
+/// 认领是数据库里的条件 UPDATE，多 worker 并发跑不会重复起回合。唤醒失败
+/// （线程忙 / 数据库抖动）只 `error!` 并照常自排：`run_wait` 行仍在 `ready`，
+/// 下一轮会再试。自排本身失败才把错误交回去（与 `run_reaper` 同一约定）。
+async fn run_run_waker(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    worker_id: &str,
+) -> Result<(), String> {
+    let result = roostbot_api::run_waits::wake_ready_waits(state, Utc::now(), worker_id)
+        .await
+        .map_err(|err| err.to_string());
+    match result {
+        Ok(0) => {}
+        Ok(woken) => tracing::info!(woken, "run_waker：已续跑等待子代理的父回合"),
+        Err(err) => tracing::error!(error = %err, "run_waker 唤醒失败，仍自排下一次"),
+    }
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        RUN_WAKER_JOB,
+        &serde_json::json!({}),
+        Some(Utc::now() + RUN_WAKER_INTERVAL),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| format!("自排下一次 run_waker 失败: {err}"))
 }
 
 /// 记一轮清扫的结果，然后**一定**等 `enqueue` 完成。

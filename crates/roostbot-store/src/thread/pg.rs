@@ -9,14 +9,17 @@
 
 use async_trait::async_trait;
 use roostbot_core::{RunId, ThreadId, TurnId};
-use roostbot_db::{ItemRepo, RunRepo, RunStatusDb, ThreadRepo};
+use roostbot_db::{
+    ItemRepo, NewRunWaitRow, RunRepo, RunStatusDb, RunWaitRepo, RunWaitRow, ThreadRepo,
+};
 use roostbot_protocol::{Thread, TurnStatus};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, PageCursor, ReapedRun, StoredPage, ThreadCursor,
-    ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, ThreadUsageFacts, TurnRun,
+    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, NewRunWait, PageCursor, ReapedRun, RunWait,
+    RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary,
+    ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -62,6 +65,32 @@ const fn turn_status(status: RunStatusDb) -> TurnStatus {
         RunStatusDb::Failed => TurnStatus::Failed,
         RunStatusDb::Cancelled => TurnStatus::Cancelled,
         RunStatusDb::Interrupted => TurnStatus::Interrupted,
+    }
+}
+
+/// `run_waits` 行 → 领域类型（issue #81）。
+fn run_wait_from_row(row: RunWaitRow) -> RunWait {
+    RunWait {
+        id: row.id,
+        parent_run_id: RunId::from_uuid(row.parent_run_id),
+        parent_thread_id: ThreadId::from_uuid(row.parent_thread_id),
+        parent_turn_id: TurnId::from_uuid(row.parent_turn_id),
+        child_run_id: RunId::from_uuid(row.child_run_id),
+        child_thread_id: ThreadId::from_uuid(row.child_thread_id),
+        agent_name: row.agent_name,
+        tool_call_id: row.tool_call_id,
+        tool_name: row.tool_name,
+        tool_args: row.tool_args,
+        deadline_at: row.deadline_at,
+        // 未知状态按 waiting 处理：读路径把坏数据当成"还需要被唤醒"，
+        // 比当成 done 安全（最坏多等一轮超时，不会丢等待）。
+        status: RunWaitStatus::parse(&row.status).unwrap_or(RunWaitStatus::Waiting),
+        outcome: row.outcome,
+        summary: row.summary,
+        available_at: row.available_at,
+        claimed_at: row.claimed_at,
+        claimed_by: row.claimed_by,
+        resumed_run_id: row.resumed_run_id.map(RunId::from_uuid),
     }
 }
 
@@ -302,6 +331,93 @@ impl ThreadStore for PgThreadStore {
                 turn_id: run.turn_id.map(TurnId::from_uuid),
             })
             .collect())
+    }
+
+    async fn record_run_wait(&self, wait: NewRunWait) -> Result<RunWait, StoreError> {
+        let new = NewRunWaitRow {
+            parent_run_id: wait.parent_run_id.as_uuid(),
+            parent_thread_id: wait.parent_thread_id.as_uuid(),
+            parent_turn_id: wait.parent_turn_id.as_uuid(),
+            child_run_id: wait.child_run_id.as_uuid(),
+            child_thread_id: wait.child_thread_id.as_uuid(),
+            agent_name: wait.agent_name,
+            tool_call_id: wait.tool_call_id,
+            tool_name: wait.tool_name,
+            tool_args: wait.tool_args,
+            deadline_at: wait.deadline_at,
+        };
+        RunWaitRepo::record(&self.pool, &new, chrono::Utc::now())
+            .await
+            .map(run_wait_from_row)
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn ready_run_wait(
+        &self,
+        child_run_id: RunId,
+        outcome: &str,
+        summary: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StoreError> {
+        RunWaitRepo::ready_by_child_run(&self.pool, child_run_id.as_uuid(), outcome, summary, now)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn claim_run_wait(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        stale_before: chrono::DateTime<chrono::Utc>,
+        worker: &str,
+    ) -> Result<Option<RunWait>, StoreError> {
+        RunWaitRepo::claim(&self.pool, now, stale_before, worker)
+            .await
+            .map(|row| row.map(run_wait_from_row))
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn finish_run_wait(
+        &self,
+        id: Uuid,
+        resumed_run_id: Option<RunId>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StoreError> {
+        RunWaitRepo::finish(
+            &self.pool,
+            id,
+            resumed_run_id.map(|run_id| run_id.as_uuid()),
+            now,
+        )
+        .await
+        .map_err(|err| db_error(&err))
+    }
+
+    async fn release_run_wait(
+        &self,
+        id: Uuid,
+        available_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StoreError> {
+        RunWaitRepo::release(&self.pool, id, available_at, now)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn run_wait_for_parent_run(
+        &self,
+        parent_run_id: RunId,
+    ) -> Result<Option<RunWait>, StoreError> {
+        RunWaitRepo::by_parent_run(&self.pool, parent_run_id)
+            .await
+            .map(|row| row.map(run_wait_from_row))
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn run_status(&self, run_id: RunId) -> Result<Option<TurnStatus>, StoreError> {
+        let run = RunRepo::get(&self.pool, run_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(run.map(|run| turn_status(RunStatusDb::parse(&run.status))))
     }
     async fn set_settings(
         &self,

@@ -414,6 +414,24 @@ impl RealSubAgentSpawner {
             {
                 tracing::warn!(name = %handle.id, error = %err, "写子代理终态失败");
             }
+            // issue #81：等这个子 run 的父回合已经 park，把等待置 ready 并尽力
+            // 立刻唤醒（跨进程 / 父进程已死的情况由 worker 的 run_waker 兜底）。
+            let wait_outcome = match status {
+                SubAgentStatus::Completed => crate::run_waits::OUTCOME_COMPLETED,
+                SubAgentStatus::Failed => crate::run_waits::OUTCOME_FAILED,
+                SubAgentStatus::Cancelled => crate::run_waits::OUTCOME_CANCELLED,
+                SubAgentStatus::Running => return,
+            };
+            if let Err(err) = crate::run_waits::child_finished(
+                &spawner.state,
+                run_id,
+                wait_outcome,
+                text.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(name = %handle.id, error = %err, "唤醒等待中的父回合失败");
+            }
             // `DELETE /subagents/{name}` 已经在父线程里移除了它：不再补一条通知。
             match spawner.state.stores.subagent.get(&handle.id).await {
                 Ok(None) => return,
@@ -421,7 +439,12 @@ impl RealSubAgentSpawner {
                 Err(err) => tracing::warn!(name = %handle.id, error = %err, "回查子代理登记失败"),
             }
             spawner
-                .notify_parent(&handle, status, text.unwrap_or_default(), parent_run)
+                .notify_parent(
+                    &handle,
+                    status,
+                    text.clone().unwrap_or_default(),
+                    parent_run,
+                )
                 .await;
         });
     }

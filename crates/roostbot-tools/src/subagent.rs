@@ -171,7 +171,11 @@ pub struct WaitAgentArgs {
     pub timeout_ms: Option<u64>,
 }
 
-const DEFAULT_WAIT_MS: u64 = 120_000;
+/// `wait_agent` 的工具名（park 中间件与工具实现共用同一个字面量）。
+pub const WAIT_AGENT_TOOL: &str = "wait_agent";
+
+/// 默认等待上限（毫秒）。工具省略 `timeout_ms` 时用它；park 的 deadline 同源。
+pub const DEFAULT_WAIT_MS: u64 = 120_000;
 
 #[derive(Debug)]
 pub struct WaitAgent {

@@ -20,6 +20,13 @@ use crate::repo::items::ItemRepo;
 /// 告警按这个值筛"被清扫的回合"，用户读的解释在历史里的 `error` item。
 pub const INTERRUPTED_ERROR: &str = "interrupted";
 
+/// 子代理 run 被清扫后，唤醒父回合时回给模型的摘要（issue #81）。
+///
+/// 与 [`crate::repo::runs`] 的 `INTERRUPTED_ERROR` 一样是**机器可读**原因的
+/// 伴随文案：`run_waits.outcome = 'interrupted'`，`wait_agent` 的结果形状里
+/// `message` 就是这句。刻意与 `SubAgentSpawner` 的 `"子代理被中断"` 同字面量。
+pub const WAIT_CHILD_INTERRUPTED_SUMMARY: &str = "子代理被中断";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatusDb {
@@ -254,6 +261,23 @@ impl RunRepo {
                 RunId::from_uuid(run.run_id),
                 &item,
             )
+            .await?;
+        }
+
+        // issue #81：被收口的是子代理 run 时，等它的父回合必须在**同一个事务**里
+        // 被置为可唤醒——否则父回合会等到下一个租约窗口，或者永远等下去
+        // （watcher 与子 run 一起死在崩掉的进程里）。
+        if !reaped.is_empty() {
+            let ids: Vec<uuid::Uuid> = reaped.iter().map(|run| run.run_id).collect();
+            sqlx::query(
+                "update run_waits set status = 'ready', outcome = 'interrupted', \
+                 summary = $2, available_at = $1, updated_at = $1 \
+                 where child_run_id = any($3) and status = 'waiting'",
+            )
+            .bind(now)
+            .bind(WAIT_CHILD_INTERRUPTED_SUMMARY)
+            .bind(&ids)
+            .execute(&mut *tx)
             .await?;
         }
 

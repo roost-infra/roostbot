@@ -42,6 +42,7 @@ pub use repo::reviews::{
     ReviewRow,
 };
 pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
+pub use repo::run_waits::{CLAIM_STALE_AFTER, NewRunWaitRow, RunWaitRepo, RunWaitRow};
 pub use repo::runs::{
     INTERRUPTED_ERROR, ReapedRun, Run, RunRepo, RunStatusDb, interrupted_item, usage_json,
 };

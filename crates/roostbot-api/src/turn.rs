@@ -120,12 +120,22 @@ impl StartTurn {
         user_id: impl Into<String>,
         call: roostbot_agent::engine::ResumeCall,
     ) -> Self {
+        Self::resume_with(thread_id, user_id, vec![call])
+    }
+
+    /// 同 [`Self::resume`]，但一次补多个调用（park 唤醒的调用列表也是这个形状）。
+    #[must_use]
+    pub fn resume_with(
+        thread_id: ThreadId,
+        user_id: impl Into<String>,
+        calls: Vec<roostbot_agent::engine::ResumeCall>,
+    ) -> Self {
         Self {
             thread_id,
             user_id: user_id.into(),
             prompt: None,
             model: None,
-            resume: vec![call],
+            resume: calls,
             images: Vec::new(),
             skills: Vec::new(),
         }

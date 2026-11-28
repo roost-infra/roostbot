@@ -19,10 +19,10 @@ use roostbot_agent::approval::{
     ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalRequest, DenyAllBroker,
 };
 use roostbot_agent::builtin::ApprovalGate;
-use roostbot_agent::engine::{Engine, EngineOutcome, ResumeCall};
+use roostbot_agent::engine::{CompletedCall, Engine, EngineOutcome, ResumeCall};
 use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentScope};
 use roostbot_agent::message::{Message, Role, ToolCall};
-use roostbot_agent::middleware::{MiddlewareChain, TurnCtx};
+use roostbot_agent::middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
 use roostbot_agent::model::{ModelResponse, ScriptedModel, Usage};
 use roostbot_agent::sink::MemorySink;
 use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
@@ -632,4 +632,147 @@ async fn deny_all_broker_still_interrupts_without_a_pending_row() {
     );
     let (outcome, _, _) = run_engine(&engine, vec![Message::user("改文件")]).await;
     assert!(matches!(outcome, EngineOutcome::Interrupted { .. }));
+}
+
+// ------------------------------------------------- 7. park（issue #81）
+
+/// 遇到 `wait_agent` 就 park 的中间件（与 `roostbot-api::run_waits::ParkGate`
+/// 同一个位置：`before_tool`，在任何 `ToolCallStarted` 之前）。
+#[derive(Debug)]
+struct ParkOnWait;
+
+#[async_trait]
+impl Middleware for ParkOnWait {
+    fn name(&self) -> &'static str {
+        "park_on_wait"
+    }
+
+    async fn before_tool(
+        &self,
+        _ctx: &mut TurnCtx<'_>,
+        call: &ToolCall,
+        _surface: &roostbot_agent::tool::ToolSurface,
+    ) -> Flow {
+        if call.name == "wait_agent" {
+            Flow::Park {
+                reason: "等待子代理 sa-00000001 结束".to_owned(),
+                payload: json!({"child_run_id": "child-run"}),
+            }
+        } else {
+            Flow::Continue
+        }
+    }
+}
+
+/// park：回合以 `Parked` 收尾，**不执行**工具、**不落** tool_call item
+/// （否则下一回合投影会得到悬挂的工具调用，OpenAI 兼容接口直接 400）。
+#[tokio::test]
+async fn park_is_terminal_and_executes_nothing() {
+    let tool = Arc::new(CountingTool::default());
+    let mut chain = MiddlewareChain::new();
+    chain.push(Arc::new(ParkOnWait));
+    let engine = Engine::new(
+        Arc::new(ScriptedModel::new(vec![calls(vec![call(
+            "wait-1",
+            "wait_agent",
+        )])])),
+        registry(tool.clone()),
+        chain,
+        4,
+    );
+
+    let (outcome, events, _messages) = run_engine(&engine, vec![Message::user("等子代理")]).await;
+    let EngineOutcome::Parked {
+        reason, payload, ..
+    } = outcome
+    else {
+        panic!("应 park，得到 {outcome:?}");
+    };
+    assert!(reason.contains("sa-00000001"), "{reason}");
+    assert_eq!(payload["child_run_id"], "child-run");
+    assert!(!tool.used.load(Ordering::SeqCst), "park 不能执行工具");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolCallStarted { .. })),
+        "park 发生在派发之前，不能有 ToolCallStarted: {events:?}"
+    );
+    // 终态仍是 interrupted（协议不新增状态），但**不发** Interrupted 事件
+    // （那会在前端渲染成一张没人能答的审批卡片）。
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Interrupted { .. })),
+        "park 不是审批中断，不能落打断卡片"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::RunFinished {
+            status: roostbot_agent::event::AgentStatus::Interrupted,
+            ..
+        }
+    )));
+
+    let turn = TurnId::now();
+    let mut items = vec![user_item(turn, "等子代理")];
+    items.extend(items_from_events(&events, turn));
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(&item.kind, ItemKind::ToolCall { .. })),
+        "park 前没有 ToolCallStarted，历史里不能有 tool_call"
+    );
+    let projected = HistoryProjection::project(&items, &ProjectionPolicy::default());
+    assert_history_is_self_consistent(&projected);
+}
+
+/// park 的续跑：结果已经由唤醒方确定，**不执行** `wait_agent`；
+/// 续跑回合物化 `tool_call + tool_result` 成对，模型看到注入的结论。
+#[tokio::test]
+async fn completed_resume_injects_the_result_without_executing_the_tool() {
+    let tool = Arc::new(CountingTool::default());
+    let engine = Engine::new(
+        Arc::new(ScriptedModel::new(vec![text("收到子代理结论")])),
+        registry(tool.clone()),
+        MiddlewareChain::new(),
+        4,
+    )
+    .with_resume_calls(vec![ResumeCall::completed(
+        call("wait-1", "wait_agent"),
+        CompletedCall::ok(
+            json!({"message": "子代理找到了 3 处调用点", "timed_out": false}).to_string(),
+            "子代理找到了 3 处调用点",
+        ),
+    )]);
+
+    let history = vec![Message::user("等子代理")];
+    let (outcome, events, messages) = run_engine(&engine, history).await;
+    let EngineOutcome::Completed { text: answer, .. } = outcome else {
+        panic!("续跑应正常完成，得到 {outcome:?}");
+    };
+    assert_eq!(answer, "收到子代理结论");
+    assert!(
+        !tool.used.load(Ordering::SeqCst),
+        "completed 的结果是注入的，不得重新执行工具"
+    );
+    let tool_message = messages
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("续跑必须落一条 tool 结果");
+    assert!(
+        tool_message.content.contains("3 处调用点"),
+        "{tool_message:?}"
+    );
+
+    let turn = TurnId::now();
+    let mut items = items_from_events(&events, turn);
+    let mut all = vec![user_item(turn, "等子代理")];
+    all.append(&mut items);
+    let projected = HistoryProjection::project(&all, &ProjectionPolicy::default());
+    assert_history_is_self_consistent(&projected);
+    assert!(
+        projected.iter().any(|message| message.role == Role::Tool
+            && message.tool_call_id.as_deref() == Some("wait-1")),
+        "注入的结果要挂在原 call_id 上: {projected:?}"
+    );
 }
