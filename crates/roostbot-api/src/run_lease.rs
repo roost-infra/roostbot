@@ -26,11 +26,14 @@
 //!
 //! | 环境变量 | 默认 | 语义 |
 //! |---|---|---|
-//! | `ROOSTBOT_RUN_LEASE_SECS` | 900（15 分钟） | 多久没有心跳算死了 |
+//! | `ROOSTBOT_RUN_LEASE_SECS` | 900（15 分钟） | 多久没有心跳算死了；上限 7 天 |
 //! | `ROOSTBOT_RUN_HEARTBEAT_SECS` | 30 | 心跳间隔；自动夹到租约的 1/3 以内 |
 //!
-//! 租约下限 60s、心跳下限 5s：配置写错（0 / 非数字 / 过短）退回默认或抬到下限，
-//! 不让一个手滑把整批长回合误杀。语义与误杀风险见 `docs/design/run-recovery.md`。
+//! 租约下限 60s、上限 7 天、心跳下限 5s：配置写错（0 / 非数字 / 过短 / 超大）
+//! 退回默认或夹进区间。下限避免手滑误杀长回合；上限避免
+//! `ROOSTBOT_RUN_LEASE_SECS=u64::MAX` 在 `TimeDelta::seconds` 里把进程打崩
+//! （chrono 0.4 的上限是 `i64::MAX / 1000` 秒，`i64::MAX` 会 panic）。
+//! 语义与误杀风险见 `docs/design/run-recovery.md`。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +53,11 @@ pub const LEASE_ENV_KEY: &str = "ROOSTBOT_RUN_LEASE_SECS";
 pub const DEFAULT_LEASE_SECS: u64 = 900;
 /// 租约下限：再短就会误杀正常的慢工具（`code_exec` 单次上限 300s）。
 pub const MIN_LEASE_SECS: u64 = 60;
+/// 租约上限：7 天。再长只是让崩溃的线程多卡着；更关键的是
+/// `u64::MAX` 经 `i64::try_from(...).unwrap_or(i64::MAX)` 会喂给
+/// `TimeDelta::seconds`，chrono 在超过 `i64::MAX / 1000` 秒时 panic，
+/// server / worker 启动读配置就会死。
+pub const MAX_LEASE_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// 心跳间隔（秒）。
 pub const HEARTBEAT_ENV_KEY: &str = "ROOSTBOT_RUN_HEARTBEAT_SECS";
@@ -75,17 +83,18 @@ impl Default for RunLease {
 }
 
 impl RunLease {
-    /// 显式指定（测试 / 将来接配置中心）。**不做夹取**：调用方明确知道自己要什么。
+    /// 显式指定（测试 / 将来接配置中心）。下限不夹：调用方明确知道自己要多短。
+    /// 上限夹到 [`MAX_LEASE_SECS`]，避免 [`Self::lease`] 在 chrono 里 panic。
     #[must_use]
     pub const fn new(lease_secs: u64, heartbeat_secs: u64) -> Self {
         Self {
-            lease_secs,
+            lease_secs: clamp_lease_secs(lease_secs),
             heartbeat_secs,
         }
     }
 
-    /// 从进程环境读取。非法值退回默认或抬到下限（配置错误不该让进程起不来，
-    /// 也不该让整批长回合被误杀）。
+    /// 从进程环境读取。非法值退回默认，过短抬到下限，超大夹到 7 天
+    /// （配置错误不该让进程起不来，也不该让整批长回合被误杀）。
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_lookup(|key| std::env::var(key).ok())
@@ -94,11 +103,11 @@ impl RunLease {
     /// 从任意取值函数读取（测试注入用，不污染真实环境变量）。
     #[must_use]
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let lease_secs = parse_secs(
+        let lease_secs = clamp_lease_secs(parse_secs(
             lookup(LEASE_ENV_KEY).as_deref(),
             DEFAULT_LEASE_SECS,
             MIN_LEASE_SECS,
-        );
+        ));
         // 心跳必须明显短于租约：否则"还活着"的回合会在两次心跳之间被判死。
         // 1/3 是经验值：允许连续丢两拍而不影响租约。
         let heartbeat_ceiling = (lease_secs / 3).max(MIN_HEARTBEAT_SECS);
@@ -115,9 +124,15 @@ impl RunLease {
     }
 
     /// 租约时长。
+    ///
+    /// 先夹到 [`MAX_LEASE_SECS`] 再用 `try_seconds`：直接 `TimeDelta::seconds(i64::MAX)`
+    /// 会 panic，启动期读到 `u64::MAX` 不能把进程打死。7 天也远小于
+    /// `DateTime - TimeDelta` 会溢出的范围，[`Self::cutoff_at`] 因此安全。
     #[must_use]
     pub fn lease(&self) -> TimeDelta {
-        TimeDelta::seconds(i64::try_from(self.lease_secs).unwrap_or(i64::MAX))
+        let secs =
+            i64::try_from(clamp_lease_secs(self.lease_secs)).expect("MAX_LEASE_SECS 放得进 i64");
+        TimeDelta::try_seconds(secs).expect("MAX_LEASE_SECS 在 TimeDelta 范围内")
     }
 
     /// 心跳间隔（tokio 定时器用）。
@@ -133,10 +148,20 @@ impl RunLease {
     }
 }
 
-/// `"900"` → 900；缺失 / 非法 → `default`；比下限小 → `min`。
+/// `"900"` → 900；缺失 / 非法 → `default`；比下限小 → `min`。上限由 [`clamp_lease_secs`] 另做。
 fn parse_secs(raw: Option<&str>, default: u64, min: u64) -> u64 {
     raw.and_then(|raw| raw.trim().parse::<u64>().ok())
         .map_or(default, |secs| secs.max(min))
+}
+
+/// 超过 7 天的租约夹回 [`MAX_LEASE_SECS`]。短于下限的值留给调用方处理
+/// （环境解析先抬到 [`MIN_LEASE_SECS`]；[`RunLease::new`] 保留显式的短租约）。
+const fn clamp_lease_secs(secs: u64) -> u64 {
+    if secs > MAX_LEASE_SECS {
+        MAX_LEASE_SECS
+    } else {
+        secs
+    }
 }
 
 /// 清扫一次：收口心跳过期的 running run，并在日志里留一条（谁、哪条线程、哪个回合）。
@@ -328,6 +353,15 @@ mod tests {
         let missing = RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "abc")]));
         assert_eq!(missing.lease_secs, DEFAULT_LEASE_SECS, "非数字退回默认");
 
+        let negative = RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "-1")]));
+        assert_eq!(
+            negative.lease_secs, DEFAULT_LEASE_SECS,
+            "负数不是 u64，退回默认"
+        );
+
+        let blank = RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "  ")]));
+        assert_eq!(blank.lease_secs, DEFAULT_LEASE_SECS, "空白退回默认");
+
         let too_short =
             RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "1"), (HEARTBEAT_ENV_KEY, "0")]));
         assert_eq!(too_short.lease_secs, MIN_LEASE_SECS, "过短的租约抬到下限");
@@ -335,6 +369,46 @@ mod tests {
             too_short.heartbeat_secs, MIN_HEARTBEAT_SECS,
             "0/过短的心跳抬到下限"
         );
+        // 非法配置也必须能算出租约，不能在 TimeDelta 里 panic。
+        let _ = too_short.lease();
+        let _ = too_short.cutoff_at(Utc::now());
+    }
+
+    #[test]
+    fn oversized_lease_is_clamped_to_seven_days() {
+        let max = RunLease::from_lookup(|key| (key == LEASE_ENV_KEY).then(|| u64::MAX.to_string()));
+        assert_eq!(max.lease_secs, MAX_LEASE_SECS);
+        assert_eq!(max.lease(), TimeDelta::days(7));
+        let now = Utc::now();
+        assert_eq!(
+            max.cutoff_at(now),
+            now - TimeDelta::days(7),
+            "夹过的租约从 now 减去不能溢出"
+        );
+
+        let padded = RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "  604801  ")]));
+        assert_eq!(padded.lease_secs, MAX_LEASE_SECS, "刚超过 7 天也夹住");
+
+        let exact = RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "604800")]));
+        assert_eq!(exact.lease_secs, MAX_LEASE_SECS, "正好 7 天保留");
+
+        let under = RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "604799")]));
+        assert_eq!(under.lease_secs, 604_799, "上限之内不夹");
+
+        let both = RunLease::from_lookup(|key| {
+            (key == LEASE_ENV_KEY || key == HEARTBEAT_ENV_KEY).then(|| u64::MAX.to_string())
+        });
+        assert_eq!(both.lease_secs, MAX_LEASE_SECS);
+        assert_eq!(
+            both.heartbeat_secs,
+            MAX_LEASE_SECS / 3,
+            "心跳跟着夹过的租约，不能留在 u64::MAX"
+        );
+
+        let constructed = RunLease::new(u64::MAX, 30);
+        assert_eq!(constructed.lease_secs, MAX_LEASE_SECS);
+        assert_eq!(constructed.lease(), TimeDelta::days(7));
+        assert_eq!(constructed.heartbeat(), Duration::from_secs(30));
     }
 
     #[test]

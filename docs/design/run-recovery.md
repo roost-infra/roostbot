@@ -106,18 +106,20 @@ returning id, thread_id, turn_id
 |---|---|---|
 | `roostbot-server` 启动 | 迁移之后、开始监听之前 | 重启后线程立刻能起回合 |
 | `roostbot-worker` 启动 | 播种 `run_reaper` job 前 | 与上面同一份实现 |
-| worker 的 `run_reaper` job | 每 60 秒自排下一次 | 数据库是唯一调度器（仓库约定，不用进程内定时器） |
+| worker 的 `run_reaper` job | 每 60 秒自排下一次 | 数据库是唯一调度器。清扫失败也自排（只 `error!`），不让这条单链五次后进 dead |
 
 `GET /health/ready` 能应答时，启动清扫已经跑完。
 
 ## 6. 配置
 
-| 环境变量 | 默认 | 下限 | 语义 |
-|---|---|---|---|
-| `ROOSTBOT_RUN_LEASE_SECS` | `900`（15 分钟） | `60` | 多久没有心跳算死了 |
-| `ROOSTBOT_RUN_HEARTBEAT_SECS` | `30` | `5` | 心跳间隔；自动夹到租约的 1/3 |
+| 环境变量 | 默认 | 下限 | 上限 | 语义 |
+|---|---|---|---|---|
+| `ROOSTBOT_RUN_LEASE_SECS` | `900`（15 分钟） | `60` | `604800`（7 天） | 多久没有心跳算死了 |
+| `ROOSTBOT_RUN_HEARTBEAT_SECS` | `30` | `5` | 租约的 1/3 | 心跳间隔 |
 
-非法值（非数字 / 0）→ 退回默认或抬到下限，**不让进程起不来**：
+非法值（非数字 / 负数 / 空白）→ 退回默认；比下限小 → 抬到下限；超过 7 天 → 夹到上限。
+**不让进程起不来**：`u64::MAX` 若不夹，`chrono::TimeDelta::seconds` 会在启动期 panic
+（chrono 0.4 接受的上限是 `i64::MAX / 1000` 秒）。
 这是"防误杀"的配置，不是启动不变量。
 
 ## 7. 误杀风险与边界
@@ -128,6 +130,7 @@ returning id, thread_id, turn_id
 | 数据库抖动导致心跳连续失败 | 允许连续丢 2 拍（1/3 规则），单拍失败只 `WARN` |
 | 连接池耗尽导致心跳拿不到连接 | 15 分钟窗口；真耗尽了回合本身也写不进历史（先解决连接池） |
 | 租约配成 1s | 抬到下限 60s |
+| 租约配成 `u64::MAX` | 夹到 7 天；启动期不再在 `TimeDelta::seconds` 里 panic |
 | 长 GC / 宿主机挂起 > 租约 | 无法完全避免；清扫后引擎下一次心跳拿到 `false` → fencing 自停，不会双写 |
 | 多进程同时扫 | 条件 UPDATE 只让一个赢家写历史 |
 | 收口后旧进程继续写 item | fencing 取消在飞引擎；即便晚几拍，item 写在已 failed 的 run 上并不破坏不变量（终态 CAS 会拒绝二次终结） |
@@ -140,10 +143,10 @@ returning id, thread_id, turn_id
 - 不在优雅关停时立刻收口本进程的 run：多副本下无法区分"我要退了"与"别人还活着"，
   统一交给租约；代价是关停后最多等一个租约才解开线程（可以 `SIGTERM` 后手工把
   这些行标 failed，属于运维操作，不在代码里做）；
-- 不自动投递"绑定到被收口 run 的收件箱消息"（T9 的 `steer` 消费点是活着的 run）：
-  线程卡住期间用户发的消息会以 `thread_inbox.run_id = 已收口 run` 的 pending 行留下。
-  本轮不动 inbox 语义（"只追加当前回合"是 T9 的边界，改成"下个回合补投"是另一件
-  设计），运维/前端可以把这些行当作诊断线索；清扫不会删除用户消息。
+- 不在清扫事务里改 inbox 语义（`claim_steering` 仍只认还活着的 `run_id`）。
+  绑定到已收口 run 的 steer 会以 pending 留下；下一次回合边界，
+  `claim_next_queued` 不看 kind、也不看 `run_id`，会把它当成 queued prompt
+  再开一个回合（可能晚一拍；用户重发同一句会重复）。清扫不删除这些行。
 
 ## 8. 观测
 
@@ -163,5 +166,6 @@ returning id, thread_id, turn_id
 |---|---|---|
 | 单元（DB SQL） | `crates/roostbot-db/src/repo/runs.rs` | 心跳只续 running；租约边界；条件 UPDATE 幂等；`heartbeat_at is null` 退回 `started_at`；无 turn 不写 item；收口释放唯一索引槽位 |
 | 存储契约（内存 + PG） | `crates/roostbot-store/src/thread/mod.rs` | 未过期 → 不清扫且 `begin_run` 仍 `Conflict`；过期 → 收口一次 + 写 `error` item + 能再起回合；清扫后续租拿到 `false` |
-| API 单元 | `crates/roostbot-api/src/run_lease.rs` | 默认 900s / 心跳夹取 / 非法配置；心跳推进时间；fencing 取消；正常收尾不 cancel |
+| API 单元 | `crates/roostbot-api/src/run_lease.rs` | 默认 900s / 心跳夹取 / 非法配置；`u64::MAX` 夹到 7 天且 `lease()` / `cutoff_at` 不 panic；心跳推进时间；fencing 取消；正常收尾不 cancel |
+| worker | `apps/worker/src/main.rs` | 清扫失败仍自排一次且返回 `Ok`；成功只一条后继；自排失败才返回 `Err` |
 | 真库冒烟 | `scripts/pg-smoke.sh` §4b/§5b | 造过期 running 行 → 重启服务（启动清扫）→ 行变 failed + 历史多一条 error item + `POST …/messages` 回 202 `run_id`（真的开回合）；未过期的行**不被**误杀 |
