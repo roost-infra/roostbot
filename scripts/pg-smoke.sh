@@ -141,6 +141,7 @@ start_server() { # start_server <logfile>
     DATABASE_URL="$DATABASE_URL" \
         ROOSTBOT_ADDR="127.0.0.1:${API_PORT}" \
         ROOSTBOT_DATA_DIR="$DATA_DIR" \
+        ROOSTBOT_SANDBOX_PROVIDER=none \
         ROOSTBOT_LOG=info \
         "$SERVER" >>"$logfile" 2>&1 &
     SERVER_PID=$!

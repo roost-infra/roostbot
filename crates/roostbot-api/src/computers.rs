@@ -605,6 +605,15 @@ impl<'a> ComputerService<'a> {
         user_id: &str,
         body: CreateComputer,
     ) -> Result<ComputerView, ComputerError> {
+        // `computers.user_id` 有外键指向 `users(id)`；开发态的 token 用户
+        // （`user-<token>`）第一次请求时还不存在，先确保用户行，否则建机器
+        // 会因外键失败变成 503 store_unavailable，连带建工作区也失败。
+        self.state
+            .stores
+            .user
+            .get_or_create(user_id)
+            .await
+            .map_err(|error| ComputerError::StoreUnavailable(error.to_string()))?;
         // 1) name（缺省给默认名；用户内唯一）
         let explicit_name = match body.name {
             Some(raw) => {
