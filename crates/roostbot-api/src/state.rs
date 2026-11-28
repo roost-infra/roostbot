@@ -169,7 +169,16 @@ impl Stores {
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
             },
             _ => Self {
-                thread: Arc::new(MemoryThreadStore::new()),
+                thread: match std::env::var("ROOSTBOT_SQLITE_PATH") {
+                    Ok(path) => match MemoryThreadStore::with_sqlite(path) {
+                        Ok(store) => Arc::new(store),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "SQLite 线程库打开失败，回退到内存");
+                            Arc::new(MemoryThreadStore::new())
+                        }
+                    },
+                    Err(_) => Arc::new(MemoryThreadStore::new()),
+                },
                 workspace: Arc::new(MemoryWorkspaceStore::new()),
                 artifact: Arc::new(MemoryArtifactStore::new()),
                 review: Arc::new(MemoryCodeReviewStore::new()),

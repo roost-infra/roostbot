@@ -248,6 +248,7 @@ Optional keys and what they unlock:
 | Setting | Unlocks |
 | --- | --- |
 | `DATABASE_URL` | Durable threads, approvals, workspaces, desktop sessions |
+| `ROOSTBOT_SQLITE_PATH` | Without `DATABASE_URL`, persist the thread snapshot to SQLite (local mode) |
 | `ROOSTBOT_SANDBOX_PROVIDER=docker` | Container execution (needs a working Docker daemon) |
 | `ROOSTBOT_SANDBOX_PROVIDER=daytona` + `DAYTONA_API_KEY` | Cloud sandboxes and desktop takeover |
 | `ROOSTBOT_ASTOCK_MCP_URL` | Deep A-share data via [astock-data-mcp](docs/integrations/astock-data-mcp.md) (8 tools exposed) |

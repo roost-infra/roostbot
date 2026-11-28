@@ -23,6 +23,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # 技能整棵树的内容地址（`tree_hash`），同步与测试共用一个实现。
 sha2 = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled"] }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

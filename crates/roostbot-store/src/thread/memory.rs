@@ -8,12 +8,15 @@
 //! - `begin_run` 用每线程的"在跑集合"挡并发，对应数据库的部分唯一索引。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::{Item, Thread, Turn};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use roostbot_protocol::ItemKind;
@@ -34,9 +37,11 @@ fn now() -> String {
 #[derive(Debug, Default)]
 pub struct MemoryThreadStore {
     threads: Mutex<HashMap<ThreadId, MemoryThread>>,
+    /// 可选：整个线程快照写入 SQLite。`None` = 纯内存（测试/演示）。
+    sqlite: Option<Mutex<Connection>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct MemoryThread {
     thread: Option<Thread>,
     /// 线程所有者；`create` 首次写入后不再改变（对应 PG 的 `on conflict` 只刷新时间）。
@@ -61,6 +66,56 @@ impl MemoryThreadStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 打开（或创建）一个 SQLite 快照文件，并把上次的线程恢复进内存。
+    ///
+    /// 这是桌面本地模式的第一个持久化实现：写操作仍走内存逻辑，成功后把
+    /// 整个线程表序列化到 SQLite。它不追求多进程并发，只保证单进程重启不丢历史。
+    pub fn with_sqlite(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn =
+            Connection::open(path).map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        conn.execute_batch(
+            "create table if not exists thread_store_snapshot (
+                 id integer primary key check (id = 1),
+                 json text not null
+             )",
+        )
+        .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        let snapshot: Option<String> = conn
+            .query_row(
+                "select json from thread_store_snapshot where id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        let threads = match snapshot {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|err| StoreError::Unavailable(format!("sqlite thread snapshot: {err}")))?,
+            None => HashMap::new(),
+        };
+        Ok(Self {
+            threads: Mutex::new(threads),
+            sqlite: Some(Mutex::new(conn)),
+        })
+    }
+
+    fn persist(&self, threads: &HashMap<ThreadId, MemoryThread>) -> Result<(), StoreError> {
+        let Some(db) = &self.sqlite else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(threads)
+            .map_err(|err| StoreError::Unavailable(format!("serialize threads: {err}")))?;
+        db.lock()
+            .expect("sqlite 锁未被毒化")
+            .execute(
+                "insert into thread_store_snapshot (id, json) values (1, ?1)
+                 on conflict(id) do update set json = excluded.json",
+                params![json],
+            )
+            .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        Ok(())
     }
 
     /// 测试用：这条线程被盖过几次身份（对应 SQL 的 `rows_affected` 累计）。
@@ -124,6 +179,7 @@ impl ThreadStore for MemoryThreadStore {
                 entry.thread = Some(thread);
             }
         }
+        self.persist(&threads)?;
         Ok(())
     }
 
@@ -261,6 +317,7 @@ impl ThreadStore for MemoryThreadStore {
                 entry.running = None;
             }
         }
+        self.persist(&threads)?;
         Ok(())
     }
 
@@ -312,6 +369,7 @@ impl ThreadStore for MemoryThreadStore {
             )));
         }
         entry.running = Some(run_id);
+        self.persist(&threads)?;
         Ok(())
     }
     async fn set_settings(
@@ -327,6 +385,7 @@ impl ThreadStore for MemoryThreadStore {
         if let Some(thread) = entry.thread.as_mut() {
             thread.settings = settings;
         }
+        self.persist(&threads)?;
         Ok(())
     }
 
@@ -339,6 +398,7 @@ impl ThreadStore for MemoryThreadStore {
             .ok_or(StoreError::NotFound(thread_id))?;
         // 只改这一个字段：模型等其它设置原样保留。
         thread.settings.skills_hash = Some(hash.to_owned());
+        self.persist(&threads)?;
         Ok(())
     }
 
@@ -382,6 +442,7 @@ impl ThreadStore for MemoryThreadStore {
         thread.bot_id = Some(roostbot_core::BotId::from_uuid(bot_id));
         entry.thread = Some(thread);
         entry.stamps += 1;
+        self.persist(&threads)?;
         Ok(true)
     }
 
@@ -401,6 +462,7 @@ impl ThreadStore for MemoryThreadStore {
         }
         entry.updated_at = now();
         thread.updated_at.clone_from(&entry.updated_at);
+        self.persist(&threads)?;
         Ok(true)
     }
 
@@ -480,10 +542,9 @@ impl ThreadStore for MemoryThreadStore {
             .thread
             .clone()
             .ok_or(StoreError::NotFound(thread_id))?;
-        Ok(ThreadSummary {
-            thread,
-            archived: entry.archived,
-        })
+        let archived = entry.archived;
+        self.persist(&threads)?;
+        Ok(ThreadSummary { thread, archived })
     }
 
     async fn soft_delete(&self, thread_id: ThreadId) -> Result<DeleteOutcome, StoreError> {
@@ -498,6 +559,7 @@ impl ThreadStore for MemoryThreadStore {
             return Ok(DeleteOutcome::Busy);
         }
         entry.deleted_at = Some(now());
+        self.persist(&threads)?;
         Ok(DeleteOutcome::Deleted)
     }
 
@@ -693,5 +755,68 @@ mod seq_tests {
             .await
             .unwrap();
         assert!(store.begin_run(thread_id, RunId::now()).await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod sqlite_tests {
+    use super::*;
+    use crate::thread::{ThreadEvent, ThreadStore};
+    use roostbot_protocol::item::ItemStatus;
+    use roostbot_protocol::{Item, ItemKind, Thread, ThreadSettings};
+
+    fn db_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("roostbot-sqlite-{}.sqlite", Uuid::now_v7()))
+    }
+
+    fn thread() -> Thread {
+        Thread {
+            id: ThreadId::now(),
+            workspace_id: roostbot_core::WorkspaceId::now(),
+            title: Some("sqlite".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_survives_reopen() {
+        let path = db_path();
+        let thread = thread();
+        let thread_id = thread.id;
+        let turn_id = TurnId::now();
+        let run_id = RunId::now();
+        {
+            let store = MemoryThreadStore::with_sqlite(&path).expect("open");
+            store.create(thread, "user").await.unwrap();
+            store
+                .append(
+                    thread_id,
+                    ThreadEvent::ItemUpserted {
+                        run_id,
+                        item: Item {
+                            id: roostbot_core::ItemId::now(),
+                            seq: None,
+                            turn_id,
+                            status: ItemStatus::Completed,
+                            kind: ItemKind::AgentMessage {
+                                text: "hello".to_owned(),
+                            },
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        {
+            let reopened = MemoryThreadStore::with_sqlite(&path).expect("reopen");
+            let stored = reopened.load(thread_id).await.unwrap();
+            assert_eq!(stored.thread.unwrap().title.as_deref(), Some("sqlite"));
+            assert_eq!(stored.items.len(), 1);
+            assert_eq!(stored.items[0].seq, Some(1));
+        }
+        let _ = std::fs::remove_file(path);
     }
 }
