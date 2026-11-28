@@ -92,7 +92,7 @@ hmac = "0.12"
 # 接 KMS 前见 `roostbot-api/src/secrets.rs`。
 base64 = "0.22"
 # 插件包解包：zip 用 `zip` 读（不自己解析 zip），.tar.gz 用 flate2 + tar 读。
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
 
