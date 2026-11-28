@@ -12,6 +12,8 @@ import { useTranslation } from 'react-i18next';
 
 type Status = {
   enabled: boolean;
+  /** Whether this deployment has an upstream (ROOSTBOT_WECHAT_BASE_URL). */
+  configured?: boolean;
   bound: boolean;
   account_id?: string;
   agent_mode?: string;
@@ -138,6 +140,10 @@ export function WeChatTab() {
     }
   }, [loadStatus, t]);
 
+  // `enabled` was the old name for the same fact; keep both readable while
+  // every server sends `configured`.
+  const configured = status ? (status.configured ?? status.enabled) : null;
+
   const qrHint =
     qrState === 'scaned'
       ? t('wechat.scanned')
@@ -170,13 +176,21 @@ export function WeChatTab() {
         </div>
       )}
 
-      {!status?.enabled && (
-        <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>
-          {t('wechat.notEnabled')}
-        </p>
+      {status && configured === false && (
+        <div
+          className="rounded-lg p-4 mb-6"
+          style={{ background: 'var(--color-bg-card)', border: '1px solid var(--color-border-muted)' }}
+        >
+          <p className="text-sm font-medium" style={{ color: 'var(--color-text-primary)' }}>
+            {t('wechat.notConfigured')}
+          </p>
+          <p className="text-xs mt-1" style={{ color: 'var(--color-text-tertiary)' }}>
+            {t('wechat.notConfiguredHint')}
+          </p>
+        </div>
       )}
 
-      {status?.enabled && status.bound && (
+      {status && configured === true && status.bound && (
         <div
           className="rounded-lg p-4 mb-6"
           style={{ background: 'var(--color-bg-card)', border: '1px solid var(--color-border-muted)' }}
@@ -237,7 +251,7 @@ export function WeChatTab() {
         </div>
       )}
 
-      {status?.enabled && !status.bound && (
+      {configured === true && status && !status.bound && (
         <div
           className="rounded-lg p-5 flex flex-col items-center"
           style={{ background: 'var(--color-bg-card)', border: '1px solid var(--color-border-muted)' }}

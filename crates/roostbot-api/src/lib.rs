@@ -55,6 +55,7 @@ pub mod frame_bus;
 mod images;
 pub mod inbox;
 pub mod integrations;
+pub mod investing_profile;
 pub mod market;
 pub mod market_tools;
 pub mod mcp_direct;

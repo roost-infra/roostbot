@@ -51,18 +51,36 @@ pub fn base() -> String {
         .replace("%SKILLS%", SKILLS)
 }
 
-/// 会话 system 正文 = 基础提示 + 可选的技能清单。
+/// 会话 system 正文 = 基础提示 + 可选的投资画像 + 可选的技能清单。
 ///
 /// 拼成**一条** system：头部只有一条 system 是前缀缓存的前提（见
-/// `docs/design/prefix-cache.md`）；拆成两条会让"技能清单变了就整段前缀失效"
-/// 变成两处失效点。
+/// `docs/design/prefix-cache.md`）；拆成多条会让"画像或技能清单变了就整段
+/// 前缀失效"变成多处失效点。
+///
+/// `profile` 是 [`crate::investing_profile::render`] 的输出：一段以 `##` 开头、
+/// 以换行结尾的纯函数文本。`None` = 用户没有设置，不注入空小节。
+#[must_use]
+pub fn render_with_profile(profile: Option<&str>, skills: Option<&str>) -> String {
+    let mut text = base();
+    if let Some(profile) = profile.map(str::trim).filter(|text| !text.is_empty()) {
+        text.push('\n');
+        text.push_str(profile);
+        if !profile.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if let Some(skills) = skills.map(str::trim).filter(|text| !text.is_empty()) {
+        text.push_str("\n## 已装配的技能\n\n");
+        text.push_str(skills);
+        text.push('\n');
+    }
+    text
+}
+
+/// 没有投资画像时的旧入口（测试与只关心技能清单的调用方）。
 #[must_use]
 pub fn render(skills: Option<&str>) -> String {
-    let base = base();
-    match skills.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(skills) => format!("{base}\n## 已装配的技能\n\n{skills}\n"),
-        None => base,
-    }
+    render_with_profile(None, skills)
 }
 
 #[cfg(test)]
@@ -93,5 +111,26 @@ mod tests {
         assert!(text.starts_with(&base()));
         assert!(text.contains("## 已装配的技能"));
         assert!(text.contains("- review: 审代码"));
+    }
+
+    #[test]
+    fn profile_sits_between_base_and_skills() {
+        let profile = "## 用户投资画像\n- 风险偏好：稳健\n";
+        let text = render_with_profile(Some(profile), Some("- review: 审代码"));
+        assert!(text.starts_with(&base()));
+        let profile_at = text.find("## 用户投资画像").expect("画像在");
+        let skills_at = text.find("## 已装配的技能").expect("技能在");
+        assert!(profile_at < skills_at, "画像在基础提示之后、技能之前");
+        assert!(text.ends_with("- review: 审代码\n"));
+    }
+
+    #[test]
+    fn empty_profile_does_not_change_the_render() {
+        assert_eq!(render_with_profile(None, None), base());
+        assert_eq!(render_with_profile(Some("   "), None), base());
+        assert_eq!(
+            render_with_profile(None, Some("- review: 审代码")),
+            render(Some("- review: 审代码"))
+        );
     }
 }
