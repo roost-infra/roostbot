@@ -393,8 +393,11 @@ impl<'a> DesktopService<'a> {
         role: DesktopRole,
     ) -> Result<DesktopSessionView, ComputerError> {
         let (ticket, ticket_hash) = mint_ticket()?;
-        let started_at = now_rfc3339();
-        let ticket_expires_at = (Utc::now()
+        // 同一个 `now` 派生 started_at 与 ticket 过期时间：分两次取时钟会让
+        // "TTL 恰好 60 秒"在毫秒边界上抖动（测试与审计都靠这个等式）。
+        let started = Utc::now();
+        let started_at = started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ticket_expires_at = (started
             + chrono::Duration::from_std(TICKET_TTL).unwrap_or_default())
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let session = self
@@ -457,14 +460,85 @@ fn store_error(err: StoreError) -> ComputerError {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! 路由测试与仲裁测试共用的假桌面：记录调用次数，截图返回一张 1x1 PNG。
+    //! 路由测试与仲裁测试共用的夹具：假桌面（记录调用次数）+ 一台在跑的机器。
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
+    use roostbot_core::{ComputerId, Env, Settings};
     use roostbot_exec::SandboxHandle;
     use roostbot_sandbox::{DesktopError, DesktopRuntime, DesktopStatus};
+    use roostbot_store::{
+        ComputerKind, ComputerStatus, ComputerStore, MemoryComputerStore, NewComputer, ResourceTier,
+    };
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use crate::state::AppState;
+
+    /// 不碰数据库、不碰网络的最小配置。
+    pub fn test_settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-desktop-{}", Uuid::now_v7())),
+            market_base_url: None,
+            market_disabled: false,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    /// 内存电脑存储 + 内存会话存储 + 指定桌面运行时，并种一台 running 的 Daytona 机器。
+    pub async fn fixture(desktop: Option<Arc<dyn DesktopRuntime>>) -> (AppState, ComputerId) {
+        let computers: Arc<dyn ComputerStore> = Arc::new(MemoryComputerStore::new());
+        let mut builder = AppState::builder(test_settings(), None).with_computer_store(computers);
+        builder = match desktop {
+            Some(runtime) => builder.with_desktop_runtime(runtime),
+            None => builder.without_desktop_runtime(),
+        };
+        let state = builder.build();
+        let computer_id = seed_running_computer(&state, "user-alice").await;
+        (state, computer_id)
+    }
+
+    /// 直接落一行 `running` + 有 `provider_ref` 的机器（跳过状态机）。
+    pub async fn seed_running_computer(state: &AppState, owner: &str) -> ComputerId {
+        let mut computer = state
+            .stores
+            .computers
+            .create(NewComputer {
+                id: ComputerId::now(),
+                user_id: owner.to_owned(),
+                kind: ComputerKind::Daytona,
+                name: format!("pc-{}", Uuid::now_v7()),
+                description: None,
+                resource_tier: ResourceTier::Standard,
+                is_always_on: false,
+                os_platform: None,
+                os_image: None,
+                region: None,
+                root_dir: "/home/agent".to_owned(),
+                provider_config: json!({}),
+            })
+            .await
+            .expect("建机器");
+        computer.status = ComputerStatus::Running;
+        computer.provider_ref = Some(format!("sb-{}", Uuid::now_v7()));
+        state
+            .stores
+            .computers
+            .update(&computer)
+            .await
+            .expect("机器在跑");
+        computer.id
+    }
 
     /// 一张 1x1 PNG。
     pub const TINY_PNG: &[u8] = &[
@@ -537,77 +611,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::test_support::FakeDesktopRuntime;
-    use crate::state::AppState;
-    use roostbot_core::{Env, Settings};
-    use roostbot_store::{
-        ComputerKind, ComputerStore, MemoryComputerStore, NewComputer, ResourceTier,
-    };
-    use serde_json::json;
-
-    fn settings() -> Settings {
-        Settings {
-            env: Env::Dev,
-            addr: "127.0.0.1:0".to_owned(),
-            log_filter: "info".to_owned(),
-            database_url: None,
-            db_max_connections: 1,
-            data_dir: std::env::temp_dir().join(format!("roostbot-desktop-{}", Uuid::now_v7())),
-            market_base_url: None,
-            market_disabled: false,
-            integrations: roostbot_core::IntegrationSettings::default(),
-            jwks_url: None,
-            jwt_audience: "authenticated".to_owned(),
-            service_token: None,
-        }
-    }
-
-    /// 内存电脑存储 + 假桌面 + 内存会话存储。
-    async fn fixture(
-        desktop: Option<std::sync::Arc<dyn DesktopRuntime>>,
-    ) -> (AppState, ComputerId) {
-        let computers: std::sync::Arc<dyn ComputerStore> =
-            std::sync::Arc::new(MemoryComputerStore::new());
-        let mut builder = AppState::builder(settings(), None).with_computer_store(computers);
-        builder = match desktop {
-            Some(runtime) => builder.with_desktop_runtime(runtime),
-            None => builder.without_desktop_runtime(),
-        };
-        let state = builder.build();
-        let id = seed_running_computer(&state, "alice").await;
-        (state, id)
-    }
-
-    async fn seed_running_computer(state: &AppState, owner: &str) -> ComputerId {
-        let mut computer = state
-            .stores
-            .computers
-            .create(NewComputer {
-                id: ComputerId::now(),
-                user_id: owner.to_owned(),
-                kind: ComputerKind::Daytona,
-                name: format!("pc-{}", Uuid::now_v7()),
-                description: None,
-                resource_tier: ResourceTier::Standard,
-                is_always_on: false,
-                os_platform: None,
-                os_image: None,
-                region: None,
-                root_dir: "/home/agent".to_owned(),
-                provider_config: json!({}),
-            })
-            .await
-            .expect("建机器");
-        computer.status = ComputerStatus::Running;
-        computer.provider_ref = Some(format!("sb-{}", Uuid::now_v7()));
-        state
-            .stores
-            .computers
-            .update(&computer)
-            .await
-            .expect("机器在跑");
-        computer.id
-    }
+    use crate::desktop::test_support::{FakeDesktopRuntime, fixture, seed_running_computer};
 
     /// 1) view 可多条；control 独占（第二条 409）。
     #[tokio::test]
@@ -617,16 +621,16 @@ mod tests {
         let id = computer_id.to_string();
 
         service
-            .request_session("alice", &id, DesktopRole::View)
+            .request_session("user-alice", &id, DesktopRole::View)
             .await
             .expect("view 1");
         service
-            .request_session("alice", &id, DesktopRole::View)
+            .request_session("user-alice", &id, DesktopRole::View)
             .await
             .expect("view 2");
 
         let control = service
-            .request_session("alice", &id, DesktopRole::Control)
+            .request_session("user-alice", &id, DesktopRole::Control)
             .await
             .expect("control");
         assert_eq!(control.role, DesktopRole::Control);
@@ -634,7 +638,7 @@ mod tests {
         assert_eq!(control.ws_url, "", "本批不编 ws 地址");
 
         let err = service
-            .request_session("alice", &id, DesktopRole::Control)
+            .request_session("user-alice", &id, DesktopRole::Control)
             .await
             .unwrap_err();
         assert!(
@@ -642,7 +646,7 @@ mod tests {
             "第二条 control 必须 409: {err:?}"
         );
 
-        let history = service.list_sessions("alice", &id).await.unwrap();
+        let history = service.list_sessions("user-alice", &id).await.unwrap();
         assert_eq!(history.len(), 3, "两条 view + 一条 control");
         assert_eq!(history.iter().filter(|s| s.ended_at.is_none()).count(), 3);
     }
@@ -654,14 +658,14 @@ mod tests {
         let service = DesktopService::new(&state);
         let id = computer_id.to_string();
         let old = service
-            .request_session("alice", &id, DesktopRole::Control)
+            .request_session("user-alice", &id, DesktopRole::Control)
             .await
             .unwrap();
 
-        let new = service.takeover("alice", &id).await.unwrap();
+        let new = service.takeover("user-alice", &id).await.unwrap();
         assert_ne!(old.session_id, new.session_id);
 
-        let history = service.list_sessions("alice", &id).await.unwrap();
+        let history = service.list_sessions("user-alice", &id).await.unwrap();
         let old_view = history
             .iter()
             .find(|session| session.session_id == old.session_id)
@@ -683,30 +687,30 @@ mod tests {
         let service = DesktopService::new(&state);
         let id = computer_id.to_string();
         let session = service
-            .request_session("alice", &id, DesktopRole::View)
+            .request_session("user-alice", &id, DesktopRole::View)
             .await
             .unwrap();
 
         service
-            .release("alice", &id, &session.session_id)
+            .release("user-alice", &id, &session.session_id)
             .await
             .unwrap();
         // 重复释放：行还在（幂等），不会 404。
         service
-            .release("alice", &id, &session.session_id)
+            .release("user-alice", &id, &session.session_id)
             .await
             .unwrap();
-        let history = service.list_sessions("alice", &id).await.unwrap();
+        let history = service.list_sessions("user-alice", &id).await.unwrap();
         assert_eq!(history[0].end_reason.as_deref(), Some("released"));
 
         assert!(matches!(
             service
-                .release("alice", &id, &Uuid::now_v7().to_string())
+                .release("user-alice", &id, &Uuid::now_v7().to_string())
                 .await,
             Err(ComputerError::NotFound)
         ));
         assert!(matches!(
-            service.release("alice", &id, "not-a-uuid").await,
+            service.release("user-alice", &id, "not-a-uuid").await,
             Err(ComputerError::NotFound)
         ));
     }
@@ -727,7 +731,7 @@ mod tests {
             .create(NewDesktopSession {
                 session_id: Uuid::now_v7(),
                 computer_id,
-                user_id: "alice".to_owned(),
+                user_id: "user-alice".to_owned(),
                 role: DesktopRole::Control,
                 started_at: stale_activity.clone(),
                 last_activity_at: stale_activity,
@@ -739,10 +743,10 @@ mod tests {
 
         // 新 control 请求：先惰性结束旧 control，再成功。
         let new = service
-            .request_session("alice", &id, DesktopRole::Control)
+            .request_session("user-alice", &id, DesktopRole::Control)
             .await
             .expect("空置的 control 不该挡住新会话");
-        let history = service.list_sessions("alice", &id).await.unwrap();
+        let history = service.list_sessions("user-alice", &id).await.unwrap();
         let ended = history
             .iter()
             .find(|session| session.session_id == stale.session_id.to_string())
@@ -771,7 +775,7 @@ mod tests {
         let service = DesktopService::new(&state);
         let id = computer_id.to_string();
         let view = service
-            .request_session("alice", &id, DesktopRole::View)
+            .request_session("user-alice", &id, DesktopRole::View)
             .await
             .unwrap();
 
@@ -845,18 +849,18 @@ mod tests {
         let id = computer_id.to_string();
         assert!(matches!(
             service
-                .request_session("alice", &id, DesktopRole::View)
+                .request_session("user-alice", &id, DesktopRole::View)
                 .await,
             Err(ComputerError::DesktopUnavailable)
         ));
         assert!(matches!(
-            service.screenshot("alice", &id).await,
+            service.screenshot("user-alice", &id).await,
             Err(ComputerError::DesktopUnavailable)
         ));
         // 历史是纯存储：没有桌面运行时也能看（用于前端展示"曾经连过"）。
         assert!(
             service
-                .list_sessions("alice", &id)
+                .list_sessions("user-alice", &id)
                 .await
                 .unwrap()
                 .is_empty()
@@ -871,7 +875,7 @@ mod tests {
         let id = computer_id.to_string();
         assert!(matches!(
             service
-                .request_session("alice", &id, DesktopRole::View)
+                .request_session("user-alice", &id, DesktopRole::View)
                 .await,
             Err(ComputerError::DesktopUnavailable)
         ));
@@ -885,8 +889,8 @@ mod tests {
         let service = DesktopService::new(&state);
         let id = computer_id.to_string();
 
-        let first = service.screenshot("alice", &id).await.unwrap();
-        let second = service.screenshot("alice", &id).await.unwrap();
+        let first = service.screenshot("user-alice", &id).await.unwrap();
+        let second = service.screenshot("user-alice", &id).await.unwrap();
         assert_eq!(first, second);
         assert_eq!(
             runtime.screenshot_calls(),
@@ -896,9 +900,9 @@ mod tests {
         assert_eq!(runtime.start_calls(), 1, "缓存命中时不该再 ensure_started");
 
         // 另一台机器的缓存互不影响。
-        let other = seed_running_computer(&state, "alice").await;
+        let other = seed_running_computer(&state, "user-alice").await;
         service
-            .screenshot("alice", &other.to_string())
+            .screenshot("user-alice", &other.to_string())
             .await
             .unwrap();
         assert_eq!(runtime.screenshot_calls(), 2);
@@ -920,7 +924,7 @@ mod tests {
         let mut computer = state
             .stores
             .computers
-            .get("alice", computer_id)
+            .get("user-alice", computer_id)
             .await
             .unwrap()
             .unwrap();
@@ -928,7 +932,7 @@ mod tests {
         state.stores.computers.update(&computer).await.unwrap();
 
         let err = DesktopService::new(&state)
-            .request_session("alice", &computer_id.to_string(), DesktopRole::View)
+            .request_session("user-alice", &computer_id.to_string(), DesktopRole::View)
             .await
             .unwrap_err();
         assert!(matches!(err, ComputerError::InvalidState { .. }), "{err:?}");
@@ -940,7 +944,7 @@ mod tests {
         let base = DesktopSession {
             session_id: Uuid::now_v7(),
             computer_id: ComputerId::now(),
-            user_id: "alice".to_owned(),
+            user_id: "user-alice".to_owned(),
             role: DesktopRole::Control,
             started_at: "2026-01-01T00:00:00.000Z".to_owned(),
             last_activity_at: "2026-01-01T00:00:00.000Z".to_owned(),

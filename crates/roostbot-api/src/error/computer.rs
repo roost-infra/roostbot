@@ -95,9 +95,9 @@ impl ComputerError {
             | Self::HostKeyMismatch { .. }
             | Self::PairingExpired
             | Self::ProviderRefTaken
+            | Self::DesktopControlBusy
             | Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::DesktopControlBusy
-            | Self::InsufficientCapacity
+            Self::InsufficientCapacity
             | Self::ProviderUnavailable { .. }
             | Self::StoreUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::DesktopUnsupported | Self::DesktopUnavailable => StatusCode::NOT_IMPLEMENTED,
