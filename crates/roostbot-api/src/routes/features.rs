@@ -33,6 +33,9 @@
 //! `market_ws` 是**诚实的能力声明**：`/ws/v1/market-data/*` 没有实现（404），
 //! 所以它恒为 `false`，前端据此不建立 WebSocket、继续轮询。等 WS 落地时再开。
 //!
+//! `browser` 同理：`browser-p1` 只落了基础件（出口判定 / 镜像配方 / 端点配置），
+//! 三条 `/sandbox/browser-*` 路由与 MCP 注册在下一批，所以现在恒为 `false`。
+//!
 //! 这样同一份代码在有上游的部署里显示行情 / 新闻 / 市场 / 研究入口，在没有
 //! 上游的部署里全部隐藏——不用改代码，也不用让用户点进一个必然 503 的页面。
 
@@ -218,6 +221,15 @@ const FEATURES: &[FeatureDef] = &[
         key: "billing",
         label: "Billing",
         description: "Plans, invoices and usage-based charges.",
+        enabled: false,
+        capability: None,
+    },
+    // 浏览器（browser-p1）：基础件已落地（出口判定 / 镜像配方 / 端点配置），但
+    // 三条 `/sandbox/browser-*` 路由与 MCP 注册还没有，前端先不显示入口。
+    FeatureDef {
+        key: "browser",
+        label: "Browser",
+        description: "Drive a sandboxed Chrome through Playwright MCP, with screenshots for the user. Not implemented yet: the sandbox/browser-* routes return 404, so clients keep the entry hidden.",
         enabled: false,
         capability: None,
     },
@@ -450,6 +462,7 @@ mod tests {
             "insights",
             "calendar",
             "market_ws",
+            "browser",
         ] {
             assert!(!find(deferred).enabled, "{deferred} 应作为 false 列出");
         }
@@ -494,6 +507,28 @@ mod tests {
                 feature["description"]
             );
         }
+    }
+
+    /// `browser` 必须出现在清单里且为 false：基础件到了，路由与 MCP 注册没到，
+    /// 前端据此不显示浏览器入口（而不是点进去 404 才知道）。
+    #[test]
+    fn browser_is_listed_off() {
+        let list = features(&test_state(None, false));
+        let feature = list
+            .iter()
+            .find(|feature| feature["key"] == "browser")
+            .unwrap_or_else(|| panic!("清单里缺少 browser：{list:?}"));
+        assert_eq!(feature["enabled"], false);
+        assert_eq!(feature["gate"], "none");
+        assert!(feature["user_override"].is_null());
+        assert!(
+            feature["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("404")),
+            "描述要说明路由 404：{}",
+            feature["description"]
+        );
+        assert_eq!(find("browser").capability, None, "browser 不靠部署能力位");
     }
 
     /// 能力位声明：`market` 单独用 `MarketQuotes`（原生兜底），
