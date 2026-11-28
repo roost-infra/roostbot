@@ -564,6 +564,7 @@ impl HistoryProjection {
                     call_id,
                     ok,
                     preview,
+                    ..
                 } => {
                     // 协议里只保存 preview（完整内容在 transcript）；失败保留 ERROR 前缀，
                     // 与引擎回给模型的形状一致。
@@ -805,6 +806,7 @@ mod tests {
                 call_id: call_id.into(),
                 ok,
                 preview: "3 条".into(),
+                artifact: None,
             },
         )
     }

@@ -980,6 +980,7 @@ mod tests {
                     call_id: "c1".into(),
                     ok: true,
                     preview: "3 条".into(),
+                    artifact: None,
                 },
             ),
         ];

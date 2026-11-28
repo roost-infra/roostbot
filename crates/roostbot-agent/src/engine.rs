@@ -691,6 +691,7 @@ impl Engine {
                             call_id: call.id.clone(),
                             ok: true,
                             preview: output.preview.clone(),
+                            artifact: output.artifact.clone(),
                         }));
                         ctx.messages.push(Message::tool_result(
                             call.id.clone(),
@@ -708,6 +709,7 @@ impl Engine {
                             call_id: call.id.clone(),
                             ok: false,
                             preview: err.to_string(),
+                            artifact: None,
                         }));
                         // 工具失败不终止回合：作为结果回给模型。
                         ctx.messages.push(Message::tool_result(
@@ -924,6 +926,7 @@ impl Engine {
                     call_id: call.id.clone(),
                     ok: false,
                     preview: reason.clone(),
+                    artifact: None,
                 }));
                 ctx.messages.push(Message::tool_result(
                     call.id.clone(),
@@ -973,6 +976,7 @@ impl Engine {
                         call_id: call.id.clone(),
                         ok: true,
                         preview: output.preview.clone(),
+                        artifact: output.artifact.clone(),
                     }));
                     ctx.messages.push(Message::tool_result(
                         call.id.clone(),
@@ -985,6 +989,7 @@ impl Engine {
                         call_id: call.id.clone(),
                         ok: false,
                         preview: err.to_string(),
+                        artifact: None,
                     }));
                     ctx.messages.push(Message::tool_result(
                         call.id.clone(),
@@ -1010,6 +1015,7 @@ impl Engine {
             call_id: call.id.clone(),
             ok: false,
             preview: reason.to_owned(),
+            artifact: None,
         }));
         // 同步本轮内存上下文，形状与正常失败路径一致（`ERROR:` 前缀由投影/
         // provider 层统一加）。跨回合的真相仍是 items。
@@ -1078,9 +1084,32 @@ async fn execute_tool(
         return Err(ToolError::Failed(format!("工具不在本步工具面内: {name}")));
     };
     match tokio::time::timeout(timeout, tool.call(ctx, args)).await {
-        Ok(outcome) => outcome,
+        // 引擎调工具的**唯一出口**：在这里把 `content = {summary, artifact}`
+        // 里的制品提升到 `ToolOutput.artifact`。chart / market 等工具不必各自
+        // 改实现，`ToolCallFinished` 与 `tool_result` item 就都有数据了。
+        // 显式 `with_artifact` 优先，不被覆盖。
+        Ok(outcome) => outcome.map(promote_content_artifact),
         Err(_) => Err(ToolError::Timeout),
     }
+}
+
+/// 从工具 JSON content 里自动提升 `artifact` 对象（见 [`execute_tool`]）。
+///
+/// 只认「顶层是对象且 `artifact` 也是对象」：其它形状（数组、纯文本、
+/// `artifact: null`）保持原样，避免把模型文本误当成卡片数据。
+fn promote_content_artifact(mut output: ToolOutput) -> ToolOutput {
+    if output.artifact.is_some() {
+        return output;
+    }
+    let Ok(serde_json::Value::Object(object)) =
+        serde_json::from_str::<serde_json::Value>(&output.content)
+    else {
+        return output;
+    };
+    if let Some(artifact) = object.get("artifact").filter(|value| value.is_object()) {
+        output.artifact = Some(artifact.clone());
+    }
+    output
 }
 
 /// 第 `attempt` 次重试前的等待：`base * 2^attempt`（attempt 从 0 开始）。
@@ -1305,6 +1334,28 @@ mod tests {
             } else {
                 Err(ToolError::Failed("boom".to_owned()))
             }
+        }
+    }
+
+    /// 返回预置 `ToolOutput` 的工具：验证引擎在工具出口的 artifact 提升。
+    #[derive(Debug)]
+    struct OutputTool {
+        name: &'static str,
+        output: ToolOutput,
+    }
+
+    #[async_trait]
+    impl crate::tool::Tool for OutputTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>(self.name, "测试工具")
+        }
+
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(self.output.clone())
         }
     }
 
@@ -1562,6 +1613,115 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, AgentEvent::ToolCallFinished(outcome) if outcome.ok))
         );
+    }
+
+    fn registry_with_output(output: ToolOutput, name: &'static str) -> ToolRegistry {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(OutputTool { name, output }));
+        registry
+    }
+
+    /// chart / market 的 `content` 是 `{"summary":…,"artifact":{…}}`：引擎在
+    /// 调用工具的唯一出口把 artifact 提上来，`ToolCallFinished` 因此带数据。
+    #[tokio::test]
+    async fn tool_content_artifact_is_promoted_to_the_finished_event() {
+        let artifact = json!({
+            "type": "chart_annotation",
+            "chart_id": "GOOGL:1day",
+            "annotations": [{"annotation_id": "ann-1", "type": "price_line", "price": 205.0}],
+        });
+        let output =
+            ToolOutput::text(json!({"summary": "已画 1 条", "artifact": artifact}).to_string());
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                tool_call_response("draw_chart_annotation"),
+                text_response("done"),
+            ])),
+            Arc::new(registry_with_output(output, "draw_chart_annotation")),
+            MiddlewareChain::new(),
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        engine.run(&mut ctx).await.unwrap();
+
+        let finished = sink
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolCallFinished(outcome) => Some(outcome),
+                _ => None,
+            })
+            .expect("应有 ToolCallFinished");
+        assert_eq!(
+            finished.artifact,
+            Some(artifact),
+            "content 里的 artifact 要被提升"
+        );
+    }
+
+    /// 普通文本 / 没有 artifact 键的 JSON：保持 None，不凭空造卡片数据。
+    #[tokio::test]
+    async fn tool_content_without_artifact_leaves_the_field_empty() {
+        for content in [
+            "plain text".to_owned(),
+            json!({"summary": "没有制品"}).to_string(),
+            json!({"summary": "artifact 不是对象", "artifact": null}).to_string(),
+        ] {
+            let engine = Engine::new(
+                Arc::new(ScriptedModel::new(vec![
+                    tool_call_response("noop"),
+                    text_response("done"),
+                ])),
+                Arc::new(registry_with_output(ToolOutput::text(content), "noop")),
+                MiddlewareChain::new(),
+                4,
+            );
+            let sink = MemorySink::default();
+            let mut ctx = ctx(&sink);
+            engine.run(&mut ctx).await.unwrap();
+            let finished = sink
+                .events()
+                .into_iter()
+                .find_map(|event| match event {
+                    AgentEvent::ToolCallFinished(outcome) => Some(outcome),
+                    _ => None,
+                })
+                .expect("应有 ToolCallFinished");
+            assert_eq!(finished.artifact, None);
+        }
+    }
+
+    /// 工具显式 `with_artifact` 时，引擎不得用 content 里的那一份覆盖。
+    #[tokio::test]
+    async fn explicit_artifact_wins_over_the_content_one() {
+        let explicit = json!({"type": "market_card", "symbol": "AAPL"});
+        let output = ToolOutput::text(
+            json!({"summary": "x", "artifact": {"type": "from_content"}}).to_string(),
+        )
+        .with_artifact(explicit.clone());
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                tool_call_response("quote"),
+                text_response("done"),
+            ])),
+            Arc::new(registry_with_output(output, "quote")),
+            MiddlewareChain::new(),
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        engine.run(&mut ctx).await.unwrap();
+
+        let finished = sink
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolCallFinished(outcome) => Some(outcome),
+                _ => None,
+            })
+            .expect("应有 ToolCallFinished");
+        assert_eq!(finished.artifact, Some(explicit));
     }
 
     #[tokio::test]

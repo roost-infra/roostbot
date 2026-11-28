@@ -213,6 +213,7 @@ impl Tool for ListBots {
             content: json!({ "bots": cards, "count": cards.len() }).to_string(),
             preview,
             events: Vec::new(),
+            artifact: None,
         })
     }
 }
@@ -286,6 +287,7 @@ impl Tool for CreateBot {
             .to_string(),
             preview: format!("已创建 {}（{}）", bot.name, bot.bot_id),
             events: Vec::new(),
+            artifact: None,
         })
     }
 }
@@ -359,6 +361,7 @@ impl Tool for DelegateToAnalyst {
             .to_string(),
             preview: format!("已交给 {}（{}）", task_id.bot, task_id.task_id),
             events: Vec::new(),
+            artifact: None,
         })
     }
 }
@@ -404,6 +407,7 @@ impl Tool for ReportTo {
             content: json!({ "reported_to": parent.to_string() }).to_string(),
             preview: "已汇报给父线程".to_owned(),
             events: Vec::new(),
+            artifact: None,
         })
     }
 }

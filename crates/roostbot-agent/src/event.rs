@@ -27,11 +27,15 @@ pub enum AgentStatus {
 }
 
 /// 一次工具调用的结果摘要（完整结果在 transcript 里）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutcome {
     pub call_id: String,
     pub ok: bool,
     pub preview: String,
+    /// 可渲染制品（`chart_annotation` / 行情卡…），落到 `tool_result` item 的
+    /// `artifact` 字段。旧事件没有它 → `None`（加性字段，向后兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<serde_json::Value>,
 }
 
 /// 内部事件。**没有**心跳、没有游标、没有 lane —— 那些是传输层的事。

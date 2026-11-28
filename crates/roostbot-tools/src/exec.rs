@@ -553,6 +553,7 @@ fn finished_output(result: &ExecResult) -> ToolOutput {
         content,
         preview,
         events: Vec::new(),
+        artifact: None,
     }
 }
 
@@ -705,6 +706,7 @@ impl RunCommand {
             content,
             preview: format!("running · job {id}"),
             events: Vec::new(),
+            artifact: None,
         })
     }
 }

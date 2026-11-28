@@ -66,6 +66,13 @@ pub enum ItemKind {
         call_id: String,
         ok: bool,
         preview: String,
+        /// 可渲染制品（图表标注 / 行情卡…），与工具 content 里的 `artifact` 同源。
+        ///
+        /// `serde(default)` + 不写 null：旧 item / 旧帧没有这个字段，读路径与
+        /// 线上形状都不受影响（加性变更）；新前端按 `item.artifact` 透传到
+        /// `tool_call_result.artifact`，卡片才有数据可渲染。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<serde_json::Value>,
     },
     /// 需要人工确认。
     ApprovalRequest {
@@ -837,6 +844,52 @@ mod tests {
         }
     }
 
+    /// 工具制品的 item 形状：新 payload 带 `artifact`，旧 payload 没有也能读，
+    /// 缺省时不写 JSON（旧前端 / 旧库的形状逐字节不变）。
+    #[test]
+    fn tool_result_artifact_round_trips_and_old_payload_still_deserializes() {
+        let artifact = serde_json::json!({
+            "type": "chart_annotation",
+            "op": "add",
+            "chart_id": "GOOGL:1day",
+            "annotations": [{"annotation_id": "ann-1", "type": "price_line", "price": 205.0}],
+        });
+        let kind = ItemKind::ToolResult {
+            call_id: "c1".into(),
+            ok: true,
+            preview: "已画 1 条".into(),
+            artifact: Some(artifact.clone()),
+        };
+        let json = serde_json::to_value(&kind).unwrap();
+        assert_eq!(json["type"], "tool_result");
+        assert_eq!(json["artifact"], artifact);
+        assert_eq!(
+            serde_json::from_value::<ItemKind>(json).unwrap(),
+            kind,
+            "带 artifact 的新 payload 必须往返一致"
+        );
+
+        // 旧 item（字段是在这次修复里加的）没有 `artifact`：读路径不能整条失败。
+        let old: ItemKind = serde_json::from_value(serde_json::json!({
+            "type": "tool_result",
+            "call_id": "c1",
+            "ok": true,
+            "preview": "3 条",
+        }))
+        .expect("缺 artifact 的旧 payload 应可读");
+        assert!(matches!(old, ItemKind::ToolResult { artifact: None, .. }));
+
+        // 显式 None 不落 JSON：旧前端忽略未知字段，但空壳也没必要写。
+        let lean = serde_json::to_value(ItemKind::ToolResult {
+            call_id: "c1".into(),
+            ok: true,
+            preview: "3 条".into(),
+            artifact: None,
+        })
+        .unwrap();
+        assert!(lean.get("artifact").is_none(), "None 不应写 artifact 键");
+    }
+
     #[test]
     fn only_text_items_are_streamable() {
         assert!(
@@ -862,7 +915,8 @@ mod tests {
             !ItemKind::ToolResult {
                 call_id: String::new(),
                 ok: true,
-                preview: String::new()
+                preview: String::new(),
+                artifact: None,
             }
             .is_streamable()
         );
