@@ -319,11 +319,13 @@ async fn agent_installed_skill_is_discovered_and_never_deleted() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["scope"], "workspace");
+    // 列表现在同时带内置 platform 技能；只看 agent 来源的行。
     let agent_sources: Vec<&str> = body["items"]
         .as_array()
         .expect("items")
         .iter()
         .filter_map(|item| item["source"].as_str())
+        .filter(|source| *source == "agent")
         .collect();
     assert_eq!(agent_sources, vec!["agent"], "{body}");
 
