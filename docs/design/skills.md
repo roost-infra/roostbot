@@ -295,28 +295,29 @@ POST 最后一条 user 消息"），所以"retry 也接受 skills"是可选项�
 
 ## 4. 内置技能的发现与加载
 
-### 发现：清单里标「内置」
+### 发现：物化后的文件 + 清单
 
 会话 system 里的技能清单由 `conversation::turn_skill_prompt` 合并（T8b 的
-`sync_session_system` 每回合算一次）：
+`sync_session_system` 每回合算一次）。issue #91 起平台技能也物化：
 
 ```
 用户 DB（user 级） → 工作区 DB（workspace 级） → agent 自装（物化目录）
         ↓ 同名遮住
-平台内置（PLATFORM_SKILLS，44 个）
+平台内置（PLATFORM_SKILLS，44 个）→ `.agents/skills/<name>/SKILL.md`
 ```
 
-- 平台内置项只贡献 `name + description`（description 来自资产 frontmatter），
-  模型因此至少**知道**有这些技能；
+- 平台内置写进工作区，内容按 sha256 比对，变才写；目录清单在
+  `.roostbot/skills-manifest.json`。GC 只删这份清单里登记过、且不再启用的目录；
 - 同名时上层遮住内置项——与 `GET /skills` 的 shadow 语义完全一致：
-  工作区 > 用户 > platform，**停用的 DB 行也遮住**（"停用不是不存在"）；
+  工作区 > 用户 > platform，**停用的 DB 行也遮住**（"停用不是不存在"），
+  文件与清单都以用户版本为准；
 - `bots.skills` 非空时，清单与 `load_skill` 都按同一张白名单收窄；
-- 渲染时内置项带 `（内置）` 标记，清单头写明「内置技能没有工作区文件，用
-  `load_skill` 取正文；其余技能读 `.agents/skills/<name>/SKILL.md`」。
+- 清单头是 dsalpha 的 `## Available Skills`，激活方式是读
+  `.agents/skills/{name}/SKILL.md`。用户/工作区/agent 自装在 `### Your skills`。
+  `load_skill` 仍可按名字取正文，但不再是内置技能的唯一入口。
 
-内置技能**不物化**到 `.agents/skills`（见 `platform_skills` 的模块文档：进了
-物化目录会被清理逻辑当成"没有 DB 来源的目录"），所以清单是这个 bug 的
-唯一发现入口；正文只能走下面这条工具。
+平台目录对文件工具只读（`write_file` / `remove` 拒绝）。用户技能与 agent 自装
+不在平台清单里，GC 不会删它们。
 
 ### 加载：`load_skill(name)`
 
@@ -353,10 +354,10 @@ assets/skills/<name>/SKILL.md                ← 平台内置（编译进二进�
 
 ### 测试
 
-- `skills_prompt::tests::platform_entries_are_marked_and_point_at_load_skill`：
-  清单里内置项带标记、头里有 `load_skill`；
-- `conversation::tests::session_system_lists_platform_skills_as_builtin`：
-  空工作区的新线程，system 里 44 个内置项一个不少；
+- `skills_prompt::tests::platform_entries_tell_the_model_to_read_skill_md`：
+  清单头是 Available Skills，激活方式是读 SKILL.md；
+- `conversation::tests::session_system_lists_platform_skills_as_files`：
+  空工作区的新线程，system 里 44 个内置项一个不少，磁盘上的文件也可读；
 - `conversation::tests::user_skill_shadows_the_platform_entry`：同名用户技能遮住
   内置项，其它内置项不受影响；
 - `skill_catalog::tests`：工作区文件 / DB / 平台三层各命中一次，未知名字返回

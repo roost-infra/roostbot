@@ -8,8 +8,9 @@
 //! 2. **怎么展示**：`description` 从 SKILL.md 的 frontmatter 解析（与用户技能的读法
 //!    同一套 [`crate::skills_sync::parse_frontmatter`]），不另写一份容易漂移的摘要。
 //! 3. **怎么解析**：消息级技能先看工作区 `.agents/skills/<name>/SKILL.md`，再退回这里
-//!    （见 [`crate::message_skills`]）。内置技能**不物化**到工作区：它们是只读资产，
-//!    进了 `.agents/skills/` 就会被物化的清理逻辑当成"没有 DB 来源的目录"。
+//!    （见 [`crate::message_skills`]）。内置技能由 `skills_sync` **物化**到工作区，
+//!    目录只读（文件工具拒绝 write/remove）；用户同名技能覆盖这一层。
+//!    二进制里的正文仍是没有磁盘文件时的兜底。
 //!
 //! 只读语义的落点：`GET /skills` 里 `origin = "platform"`、`editable = false`、
 //! `deletable = false`、`enabled` 恒为 true；用户新建同名技能时**遮住**内置项
