@@ -82,6 +82,9 @@ pub const EPHEMERAL_MARKERS: &[&str] = &[
     "可用技能（Skills）",
     "[System context update]",
     "上下文压缩",
+    // 消息级技能：`<skill name="…">…</skill>`，由 API 追加在本轮历史尾部
+    // （见 `roostbot_api::message_skills`）。它只在这一轮存在，不是对话内容。
+    "<skill name=",
 ];
 
 fn short_hash(bytes: &[u8]) -> String {
@@ -421,6 +424,12 @@ mod tests {
 
     #[test]
     fn summary_message_is_ephemeral() {
+        assert!(
+            is_ephemeral(&Message::user(
+                "<skill name=\"chart-annotation\">\n# Chart\n</skill>"
+            )),
+            "消息级技能注入是临时消息，不能算进稳定前缀"
+        );
         assert!(is_ephemeral(&summary_message("x")));
         assert!(is_ephemeral(&Message::system("可用技能（Skills）\n- a")));
         assert!(!is_ephemeral(&Message::user("普通问题")));

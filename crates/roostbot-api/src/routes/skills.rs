@@ -201,18 +201,18 @@ where
 
 // ---------------------------------------------------------------- 形状与校验
 
-fn agent_json(meta: &AgentSkillMeta) -> Value {
+fn agent_json(meta: &AgentSkillMeta, shadows_inherited: bool) -> Value {
     json!({
         "name": meta.name,
         "scope": "workspace",
-        // 前端 SkillInfo.origin 的词表是 platform|user|workspace；
-        // v1 没有 platform（内置）层，agent 自装归 workspace。
+        // 前端 SkillInfo.origin 的词表是 platform|user|workspace；agent 自装归
+        // workspace（它确实只存在于这间工作区的磁盘上）。
         "origin": "workspace",
         "tool_count": 0,
         "tools": Vec::<String>::new(),
         "plugin_id": Value::Null,
         "disabled_scope": Value::Null,
-        "shadows_inherited": false,
+        "shadows_inherited": shadows_inherited,
         "source": "agent",
         "description": meta.description,
         "size_bytes": meta.total_bytes(),
@@ -228,12 +228,17 @@ fn agent_json(meta: &AgentSkillMeta) -> Value {
     })
 }
 
-fn skill_json(record: &SkillRecord, scope: &str) -> Value {
+/// 一行 DB 技能的列表形状（前端 `SkillInfo`）。
+///
+/// `shadows_inherited` = 这一行**遮住了下一层**的同名技能：用户级遮住内置
+/// （platform），工作区级遮住用户级或内置。被遮住的那一行不出现在列表里——
+/// 与工作区覆盖用户级是同一条规则，只是内置层永远在最下面。
+fn skill_json(record: &SkillRecord, scope: &str, shadows_inherited: bool) -> Value {
     json!({
         "name": record.name,
         "scope": scope,
-        // 前端 SkillInfo.origin（platform|user|workspace）。v1 只有 DB 两层，
-        // agent 自装行在 agent_json 里归 workspace。
+        // 前端 SkillInfo.origin（platform|user|workspace）。DB 的两层归 user /
+        // workspace；内置层在 `platform_skills::PlatformSkill::json`。
         "origin": scope,
         // v1 的技能不打包/暴露可调工具（`allowed_tools` 是工具白名单，不是
         // 技能自带的工具）→ 空数组 + 0，不把白名单冒充成 tools。
@@ -241,7 +246,7 @@ fn skill_json(record: &SkillRecord, scope: &str) -> Value {
         "tools": Vec::<String>::new(),
         "plugin_id": Value::Null,
         "disabled_scope": Value::Null,
-        "shadows_inherited": false,
+        "shadows_inherited": shadows_inherited,
         "source": record.source(),
         "description": record.description,
         "size_bytes": record.total_bytes(),
@@ -804,6 +809,26 @@ fn apply_zip_field(overrides: &mut ZipOverrides, field: &str, text: &str) -> Res
     Ok(())
 }
 
+/// 内置（platform）技能的行：跳过被任何一层遮住的名字。
+fn platform_rows(shadowed: &HashSet<String>) -> Vec<Value> {
+    crate::platform_skills::PLATFORM_SKILLS
+        .iter()
+        .filter(|skill| !shadowed.contains(&skill.name.to_lowercase()))
+        .map(crate::platform_skills::PlatformSkill::json)
+        .collect()
+}
+
+/// 列表统一按名字排序（大小写不敏感）：三层合并后顺序不能取决于存储返回的顺序。
+fn sort_by_name(items: &mut [Value]) {
+    items.sort_by(|left, right| {
+        left["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase()
+            .cmp(&right["name"].as_str().unwrap_or_default().to_lowercase())
+    });
+}
+
 // ---------------------------------------------------------------- 用户级
 
 /// `GET /api/v1/skills`（可选 `?workspace_id=` 取合并视图 + agent 自装）。
@@ -822,12 +847,19 @@ pub async fn list(
         .list(&principal.user_id, None)
         .await
         .map_err(map_skill_error)?;
+    let platform_names = crate::platform_skills::names_lower();
     let mut items: Vec<Value> = Vec::new();
+    // 用户级行遮住同名的内置技能（与工作区遮住用户级同一条规则）。
+    let mut shadowed: HashSet<String> = HashSet::new();
     for record in &records {
+        let key = record.name.to_lowercase();
+        let shadows = platform_names.contains(&key);
+        // 停用的行仍然遮住内置项：它只是被停用，不是不存在。
+        shadowed.insert(key);
         if !query.include_disabled && !record.enabled {
             continue;
         }
-        let mut item = skill_json(record, "user");
+        let mut item = skill_json(record, "user", shadows);
         if query.all_scopes {
             item["workspace_id"] = Value::Null;
         }
@@ -849,28 +881,31 @@ pub async fn list(
                 .await
                 .map_err(map_skill_error)?;
             for record in &rows {
+                let key = record.name.to_lowercase();
+                let shadows = platform_names.contains(&key);
+                shadowed.insert(key);
                 if !query.include_disabled && !record.enabled {
                     continue;
                 }
-                let mut item = skill_json(record, "workspace");
+                let mut item = skill_json(record, "workspace", shadows);
                 item["workspace_id"] = json!(workspace.id.to_string());
                 items.push(item);
             }
         }
-        items.sort_by(|left, right| {
-            left["name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_lowercase()
-                .cmp(&right["name"].as_str().unwrap_or_default().to_lowercase())
-        });
     }
+    // 内置层永远在最后合并：**任何**一层同名行（含停用的、all_scopes 里的）
+    // 都遮住它，所以先收集所有已出现的小写名字，再补没被遮住的。
+    items.extend(platform_rows(&shadowed));
+    sort_by_name(&mut items);
     // 前端（`ChatAgent/utils/api/skills.ts::getSkills`）读 `data.skills`；
     // `items` 是既有键，保留给旧客户端。两个键同值。
     let skills = items.clone();
-    Ok(Json(
-        json!({ "scope": "user", "items": items, "skills": skills }),
-    ))
+    Ok(Json(json!({
+        "scope": "user",
+        // 内置技能不占配额：它们是只读资产，不经过 `ensure_capacity`。
+        "items": items,
+        "skills": skills,
+    })))
 }
 
 /// `GET /api/v1/workspaces/{workspace_id}/skills`：该工作区的合并视图。
@@ -902,31 +937,42 @@ async fn list_for_workspace(
         .list(&principal.user_id, Some(workspace.id))
         .await
         .map_err(map_skill_error)?;
-    let mut merged: BTreeMap<String, (SkillRecord, &'static str)> = BTreeMap::new();
+    let platform_names = crate::platform_skills::names_lower();
+    // 每个键记 (行, 作用域, 是否遮住了下一层)。三层合并：工作区级 > 用户级 >
+    // 内置（platform）。
+    let mut merged: BTreeMap<String, (SkillRecord, &'static str, bool)> = BTreeMap::new();
     // 先合并（工作区级覆盖用户级），再按 enabled 过滤：停用的工作区级技能
     // 仍然**遮住**同名的用户级技能，而不是把它漏出来。
     for record in user_rows {
-        merged.insert(record.name.to_lowercase(), (record, "user"));
+        let key = record.name.to_lowercase();
+        let shadows = platform_names.contains(&key);
+        merged.insert(key, (record, "user", shadows));
     }
     for record in workspace_rows {
-        merged.insert(record.name.to_lowercase(), (record, "workspace"));
+        let key = record.name.to_lowercase();
+        // 工作区级遮住用户级（已在表里）**或**内置技能。
+        let shadows = platform_names.contains(&key) || merged.contains_key(&key);
+        merged.insert(key, (record, "workspace", shadows));
     }
 
     let managed: HashSet<String> = merged.keys().cloned().collect();
     let agent_skills = list_agent_skills(&state.workspace_root(workspace), &managed);
+    let mut shadowed: HashSet<String> = managed.clone();
+    // agent 自装（磁盘上的目录）同样遮住同名内置技能：消息级解析先读工作区
+    // 磁盘，所以列表里的可见性必须与解析顺序一致。
     let mut items: Vec<Value> = merged
         .values()
-        .filter(|(record, _)| include_disabled || record.enabled)
-        .map(|(record, scope)| skill_json(record, scope))
+        .filter(|(record, _, _)| include_disabled || record.enabled)
+        .map(|(record, scope, shadows)| skill_json(record, scope, *shadows))
         .collect();
-    items.extend(agent_skills.iter().map(agent_json));
-    items.sort_by(|left, right| {
-        left["name"]
-            .as_str()
-            .unwrap_or_default()
-            .to_lowercase()
-            .cmp(&right["name"].as_str().unwrap_or_default().to_lowercase())
-    });
+    for meta in &agent_skills {
+        let key = meta.name.to_lowercase();
+        let shadows = platform_names.contains(&key);
+        shadowed.insert(key);
+        items.push(agent_json(meta, shadows));
+    }
+    items.extend(platform_rows(&shadowed));
+    sort_by_name(&mut items);
     // 工作区视图与用户视图同一个前端读法：`data.skills`（`items` 保留兼容）。
     let skills = items.clone();
     Ok(Json(json!({
@@ -1022,9 +1068,31 @@ pub async fn content(
             }
         }
     }
-    let record = record.ok_or_else(|| {
-        ApiError::not_found_with(json!({ "code": "skill_not_found", "name": name }))
-    })?;
+    let Some(record) = record else {
+        // 内置（platform）技能没有 DB 行，正文在二进制里：列表能展示，详情也得能
+        // 打开，否则前端点开内置技能只有一张空面板。
+        let Some(skill) = crate::platform_skills::get(&name) else {
+            return Err(ApiError::not_found_with(json!({
+                "code": "skill_not_found",
+                "name": name,
+            })));
+        };
+        let files = BTreeMap::from([(skill.entry.to_owned(), skill.content.to_owned())]);
+        return Ok(Json(json!({
+            "name": skill.name,
+            "scope": "platform",
+            "source": "platform",
+            "entry": skill.entry,
+            "files": files,
+            "content": skill.content,
+            "file_count": 1,
+            "size_bytes": skill.size_bytes(),
+            "command": Value::Null,
+            "allowed_tools": [],
+            "confirmed": true,
+            "updated_at": Value::Null,
+        })));
+    };
     let files = record.effective_files();
     Ok(Json(json!({
         "name": record.name,
@@ -1113,7 +1181,11 @@ pub async fn move_skill(
         .move_scope(&principal.user_id, from, &name, to, new_name.as_deref())
         .await
         .map_err(map_skill_error)?;
-    Ok(Json(skill_json(&record, scope_name(record.workspace_id))))
+    Ok(Json(skill_json(
+        &record,
+        scope_name(record.workspace_id),
+        crate::platform_skills::get(&record.name).is_some(),
+    )))
 }
 
 // ---------------------------------------------------------------- 工作区级
@@ -1286,7 +1358,11 @@ async fn create_in_scope(
     let location = format!("{location_prefix}/{}", record.name);
     let mut response = (
         StatusCode::CREATED,
-        Json(skill_json(&record, scope_name(workspace_id))),
+        Json(skill_json(
+            &record,
+            scope_name(workspace_id),
+            crate::platform_skills::get(&record.name).is_some(),
+        )),
     )
         .into_response();
     if let Ok(value) = HeaderValue::from_str(&location) {
@@ -1375,7 +1451,11 @@ async fn update_in_scope(
         )
         .await
         .map_err(map_skill_error)?;
-    Ok(Json(skill_json(&record, scope_name(workspace_id))))
+    Ok(Json(skill_json(
+        &record,
+        scope_name(workspace_id),
+        crate::platform_skills::get(&record.name).is_some(),
+    )))
 }
 
 async fn remove_in_scope(
@@ -1397,4 +1477,376 @@ async fn remove_in_scope(
         })));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 内置（platform）技能的列表合并：三层可见性、遮蔽、配额。
+///
+/// 被测的是"`GET /skills` 到底返回什么"，不是内部实现：每条断言都对着响应 JSON。
+#[cfg(test)]
+mod platform_tests {
+    use std::sync::Arc;
+
+    use roostbot_core::{Env, Settings};
+    use roostbot_protocol::Workspace;
+    use roostbot_store::NewSkill;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::catalog::{FixedModelFactory, ModelCatalog};
+    use crate::demo_model::EchoModel;
+    use crate::routes::workspaces::ensure_home_workspace;
+
+    const CATALOG: &str = r#"
+    {
+      "default": "echo",
+      "providers": {
+        "local": {"base_url": "", "api_key_env": "UNUSED"}
+      },
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
+      ]
+    }
+    "#;
+
+    const USER: &str = "user-alice";
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-skills-{}", Uuid::now_v7())),
+            market_base_url: None,
+            market_disabled: false,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    async fn fixture() -> (AppState, Principal, Workspace) {
+        let state = AppState::builder(settings(), None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(Arc::new(FixedModelFactory::new(Arc::new(EchoModel))))
+            .build();
+        let principal = Principal {
+            user_id: USER.to_owned(),
+        };
+        let workspace = ensure_home_workspace(&state, &principal)
+            .await
+            .expect("home 工作区应可创建");
+        (state, principal, workspace)
+    }
+
+    async fn create_skill(
+        state: &AppState,
+        workspace: Option<WorkspaceId>,
+        name: &str,
+        enabled: bool,
+    ) {
+        let record = state
+            .stores
+            .skills
+            .create(NewSkill::new(USER, workspace, name, format!("# {name}\n")))
+            .await
+            .expect("建技能");
+        if !enabled {
+            state
+                .stores
+                .skills
+                .update(
+                    USER,
+                    workspace,
+                    name,
+                    roostbot_store::SkillPatch {
+                        enabled: Some(false),
+                        ..roostbot_store::SkillPatch::default()
+                    },
+                )
+                .await
+                .expect("停用技能");
+        }
+        let _ = record;
+    }
+
+    async fn user_listing(
+        state: &AppState,
+        principal: &Principal,
+        include_disabled: bool,
+        all_scopes: bool,
+    ) -> Vec<Value> {
+        let Json(body) = list(
+            State(state.clone()),
+            principal.clone(),
+            Query(ListQuery {
+                workspace_id: None,
+                include_disabled,
+                all_scopes,
+            }),
+        )
+        .await
+        .expect("列技能");
+        let items = body["items"].as_array().expect("items 是数组").clone();
+        // 前端读 `skills`：两个键必须同值（这里顺手锁住契约）。
+        assert_eq!(body["skills"], body["items"]);
+        items
+    }
+
+    async fn workspace_listing(
+        state: &AppState,
+        principal: &Principal,
+        workspace: &Workspace,
+        include_disabled: bool,
+    ) -> Vec<Value> {
+        let Json(body) = list_workspace(
+            State(state.clone()),
+            principal.clone(),
+            AxumPath(workspace.id.to_string()),
+            Query(ListQuery {
+                workspace_id: None,
+                include_disabled,
+                all_scopes: false,
+            }),
+        )
+        .await
+        .expect("列工作区技能");
+        body["items"].as_array().expect("items").clone()
+    }
+
+    fn names(items: &[Value]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| item["name"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn find<'a>(items: &'a [Value], name: &str) -> Option<&'a Value> {
+        items.iter().find(|item| item["name"] == name)
+    }
+
+    /// 空列表也返回 8 个内置技能，形状是只读 platform。
+    #[tokio::test]
+    async fn platform_skills_are_listed_by_default() {
+        let (state, principal, _workspace) = fixture().await;
+        let items = user_listing(&state, &principal, false, false).await;
+
+        assert_eq!(
+            names(&items),
+            [
+                "3-statements",
+                "chart-annotation",
+                "company-profile",
+                "earnings-analysis",
+                "earnings-preview",
+                "market-watch",
+                "morning-note",
+                "research-conventions",
+            ],
+            "8 个内置技能都要出现，并按名字排序"
+        );
+        for item in &items {
+            assert_eq!(item["origin"], "platform", "{item}");
+            assert_eq!(item["scope"], "platform");
+            assert_eq!(item["enabled"], true, "内置不可停用");
+            assert_eq!(item["editable"], false);
+            assert_eq!(item["deletable"], false);
+            assert_eq!(item["shadows_inherited"], false);
+            assert_eq!(item["plugin_id"], Value::Null);
+            assert_eq!(item["disabled_scope"], Value::Null);
+            assert_eq!(item["tool_count"], 0, "不把工具面冒充成技能工具");
+            assert_eq!(item["tools"], json!([]));
+            assert!(
+                item["description"].as_str().is_some_and(|d| !d.is_empty()),
+                "描述来自 SKILL.md frontmatter: {item}"
+            );
+            assert!(item["size_bytes"].as_u64().unwrap_or(0) > 0);
+        }
+    }
+
+    /// 用户级同名技能遮住内置项：内置行消失，用户行标 `shadows_inherited`。
+    #[tokio::test]
+    async fn user_skill_shadows_the_platform_skill() {
+        let (state, principal, _workspace) = fixture().await;
+        create_skill(&state, None, "morning-note", true).await;
+
+        let items = user_listing(&state, &principal, false, false).await;
+        let morning = find(&items, "morning-note").expect("用户行仍在");
+        assert_eq!(morning["origin"], "user");
+        assert_eq!(morning["shadows_inherited"], true);
+        assert_eq!(items.len(), 8, "一个内置被遮住，用户行补位");
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item["name"] == "morning-note")
+                .count(),
+            1,
+            "同名只能有一行"
+        );
+    }
+
+    /// 工作区级同名技能遮住用户级**与**内置：三层只留最上面一行。
+    #[tokio::test]
+    async fn workspace_skill_shadows_both_lower_tiers() {
+        let (state, principal, workspace) = fixture().await;
+        create_skill(&state, None, "market-watch", true).await;
+        create_skill(&state, Some(workspace.id), "market-watch", true).await;
+
+        let items = workspace_listing(&state, &principal, &workspace, false).await;
+        let row = find(&items, "market-watch").expect("工作区行");
+        assert_eq!(row["origin"], "workspace");
+        assert_eq!(row["shadows_inherited"], true, "遮住了 user + platform");
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item["name"] == "market-watch")
+                .count(),
+            1
+        );
+
+        // 用户视图（不带 workspace_id）里工作区行不该出现：内置被用户级遮住。
+        let user_items = user_listing(&state, &principal, false, false).await;
+        // 用户视图看不到工作区级行，市场观察这条由用户级行占据。
+        assert_eq!(
+            find(&user_items, "market-watch").map(|row| row["origin"].clone()),
+            Some(json!("user"))
+        );
+    }
+
+    /// 停用的用户级技能仍然遮住内置项；`include_disabled` 时内置仍返回（别的名字）。
+    #[tokio::test]
+    async fn disabled_shadow_keeps_the_platform_row_hidden_and_include_disabled_returns_rows() {
+        let (state, principal, _workspace) = fixture().await;
+        create_skill(&state, None, "chart-annotation", false).await;
+
+        let enabled_only = user_listing(&state, &principal, false, false).await;
+        assert!(
+            !names(&enabled_only).contains(&"chart-annotation".to_owned()),
+            "停用的用户行不出现，但它仍遮住内置项：{enabled_only:?}"
+        );
+        assert_eq!(enabled_only.len(), 7);
+
+        let with_disabled = user_listing(&state, &principal, true, false).await;
+        let row = find(&with_disabled, "chart-annotation").expect("停用行回来了");
+        assert_eq!(row["origin"], "user");
+        assert_eq!(row["enabled"], false);
+        assert_eq!(row["shadows_inherited"], true);
+        assert_eq!(with_disabled.len(), 8);
+        // 其余 7 个内置仍然按 platform 出现。
+        assert_eq!(
+            with_disabled
+                .iter()
+                .filter(|item| item["origin"] == "platform")
+                .count(),
+            7
+        );
+    }
+
+    /// 内置技能不占配额：`used.skills` 只数 DB 行。
+    #[tokio::test]
+    async fn platform_skills_do_not_count_toward_the_quota() {
+        let (state, principal, _workspace) = fixture().await;
+        let Json(body) = limits(State(state.clone()), principal.clone())
+            .await
+            .expect("读上限");
+        assert_eq!(body["used"]["skills"], 0, "内置不占已用名额");
+        assert_eq!(body["used"]["bytes"], 0);
+
+        create_skill(&state, None, "my-own-note", true).await;
+        let Json(body) = limits(State(state.clone()), principal.clone())
+            .await
+            .expect("读上限");
+        assert_eq!(body["used"]["skills"], 1, "只有 DB 行计数");
+        assert_eq!(
+            user_listing(&state, &principal, false, false).await.len(),
+            9,
+            "8 内置 + 1 用户行"
+        );
+    }
+
+    /// `GET /skills/{name}/content` 对内置技能可用：详情页能打开，不用 DB 行。
+    #[tokio::test]
+    async fn platform_skill_content_is_readable() {
+        let (state, principal, _workspace) = fixture().await;
+        let Json(body) = content(
+            State(state.clone()),
+            principal.clone(),
+            AxumPath("morning-note".to_owned()),
+            Query(ContentQuery::default()),
+        )
+        .await
+        .expect("读内置技能正文");
+        assert_eq!(body["scope"], "platform");
+        assert_eq!(body["source"], "platform");
+        assert_eq!(body["entry"], "SKILL.md");
+        assert_eq!(body["file_count"], 1);
+        let text = body["content"].as_str().expect("正文");
+        assert!(text.contains("# Morning Note"), "{text:.80}");
+        assert!(text.starts_with("---"), "详情给的是整份 SKILL.md");
+
+        // 真正不存在的名字仍然 404（内置兜底不能把 404 全吞掉）。
+        let err = content(
+            State(state.clone()),
+            principal,
+            AxumPath("no-such-skill".to_owned()),
+            Query(ContentQuery::default()),
+        )
+        .await
+        .expect_err("未知技能 404");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert_eq!(err.detail_json()["code"], "skill_not_found");
+    }
+
+    /// 工作区磁盘上 agent 自装的同名目录也遮住内置项：列表可见性 = 消息级解析顺序。
+    #[tokio::test]
+    async fn agent_installed_directory_shadows_the_platform_skill() {
+        let (state, principal, workspace) = fixture().await;
+        let root = state.workspace_root(&workspace);
+        let dir = root.join(".agents/skills/morning-note");
+        std::fs::create_dir_all(&dir).expect("建目录");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: morning-note\ndescription: 工作区自己的版本\n---\n\n# 本地版\n",
+        )
+        .expect("写 SKILL.md");
+
+        let items = workspace_listing(&state, &principal, &workspace, false).await;
+        let row = find(&items, "morning-note").expect("agent 行");
+        assert_eq!(row["source"], "agent");
+        assert_eq!(row["origin"], "workspace");
+        assert_eq!(row["shadows_inherited"], true);
+        assert_eq!(row["description"], "工作区自己的版本");
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item["name"] == "morning-note")
+                .count(),
+            1
+        );
+    }
+
+    /// all_scopes 视图也合并内置层，并且工作区级同名行遮住它。
+    #[tokio::test]
+    async fn all_scopes_listing_merges_the_platform_tier() {
+        let (state, principal, workspace) = fixture().await;
+        create_skill(&state, Some(workspace.id), "earnings-preview", true).await;
+
+        let items = user_listing(&state, &principal, false, true).await;
+        let row = find(&items, "earnings-preview").expect("工作区行");
+        assert_eq!(row["origin"], "workspace");
+        assert_eq!(row["shadows_inherited"], true);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item["origin"] == "platform")
+                .count(),
+            7,
+            "被工作区行遮住的那一个内置项不再出现"
+        );
+    }
 }
