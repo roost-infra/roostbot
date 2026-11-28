@@ -70,7 +70,7 @@
 
 ### P4 垂直（先 flag 关掉）
 
-- [ ] 行情中心：`/market-data/*` 细接口（14 条已实现，前端要 25+ 形状）+ `/ws/v1/market-data/aggregates`（我们**没有 WS**）
+- [ ] 行情中心：`/market-data/*` 细接口（14 条已实现，前端要 25+ 形状）；WS 已落地为 `/ws/v1/market-data/{market}`（**不是**旧的 `/aggregates/{market}`），由 `features.market_ws` 门禁，见 `docs/design/market-streaming.md`
 - [ ] news / calendar / insights：缺模块，flag 关
 
 ## 3. 契约差异（小但会到处踩）
@@ -83,7 +83,7 @@
 | **ID 命名** | `workspace_id` / `thread_id` … | `id` | BE rename（见 compat matrix）|
 | **时间** | ISO 字符串 | ✅ ISO | — |
 | **409 code** | `turn_in_progress` / `model_immutable` | ✅ 同名 | — |
-| **WS** | 仅行情 `/ws/v1/market-data/*` | 无 WS | P4：要么加 WS，要么前端轮询 |
+| **WS** | 仅行情 `/ws/v1/market-data/*` | `/ws/v1/market-data/{market}`（首帧 snapshot + tick，`features.market_ws` 门禁；未启用 503，前端轮询兜底） | 已实现，见 `docs/design/market-streaming.md` |
 
 ## 4. 状态映射（事件 → 前端状态）
 

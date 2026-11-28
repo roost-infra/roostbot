@@ -131,7 +131,18 @@ async fn main() -> anyhow::Result<()> {
         );
         builder = builder.with_browser_egress(Arc::new(started.egress));
     }
-    let state = builder.build();
+    let mut state = builder.build();
+    // 行情实时推送（`ROOSTBOT_MARKET_WS=1`）：连 Redis 是异步的，所以在 `build()`
+    // 之后注入。**连不上只降级**（`None` → `/ws/...` 回 503，HTTP 轮询照常），
+    // 不像帧总线那样启动失败——推送是可选加速，不是行情读接口的一部分。
+    let market_stream =
+        roostbot_market_stream::MarketStream::from_env(state.market_provider.clone())
+            .await
+            .context("初始化行情实时推送失败（ROOSTBOT_MARKET_WS_* 配置非法）")?;
+    if let Some(stream) = &market_stream {
+        stream.start();
+    }
+    state.market_stream = market_stream;
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);

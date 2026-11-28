@@ -765,6 +765,14 @@
   },
   {
     "method": "GET",
+    "path": "/ws/v1/market-data/status"
+  },
+  {
+    "method": "GET",
+    "path": "/ws/v1/market-data/{market}"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/market/bots"
   },
   {

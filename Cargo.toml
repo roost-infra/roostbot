@@ -7,6 +7,7 @@ members = [
     "crates/roostbot-agent",
     "crates/roostbot-providers",
     "crates/roostbot-market",
+    "crates/roostbot-market-stream",
     "crates/roostbot-tools",
     "crates/roostbot-mcp-overlay",
     "crates/roostbot-wire",
@@ -44,6 +45,7 @@ roostbot-db = { path = "crates/roostbot-db" }
 roostbot-agent = { path = "crates/roostbot-agent" }
 roostbot-providers = { path = "crates/roostbot-providers" }
 roostbot-market = { path = "crates/roostbot-market" }
+roostbot-market-stream = { path = "crates/roostbot-market-stream" }
 roostbot-tools = { path = "crates/roostbot-tools" }
 roostbot-mcp-overlay = { path = "crates/roostbot-mcp-overlay" }
 roostbot-wire = { path = "crates/roostbot-wire" }

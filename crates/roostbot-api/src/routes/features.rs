@@ -26,13 +26,17 @@
 //! | `market` | `MarketQuotes` | 配了 `ROOSTBOT_MARKET_BASE_URL`，或原生数据源（东方财富）未禁用 |
 //! | `news` / `research` | `MarketData` | 配了 `ROOSTBOT_MARKET_BASE_URL`（原生不提供这两块） |
 //! | `marketplace` | 无 | 内置 Bot 目录编在二进制里，不再依赖行情上游 |
+//! | `market_ws` | `MarketWs` | `ROOSTBOT_MARKET_WS=1` 且启动时 Redis 可达 |
 //! | `brokerages` | `Brokerages` | **恒 false**（v1 明确不做券商） |
 //!
 //! `ROOSTBOT_MARKET_DISABLED=1` 是"完全不联网"的部署开关：关掉原生的同时，
 //! 没有上游的 `market` 也会回到 false。
 //!
-//! `market_ws` 是**诚实的能力声明**：`/ws/v1/market-data/*` 没有实现（404），
-//! 所以它恒为 `false`，前端据此不建立 WebSocket、继续轮询。等 WS 落地时再开。
+//! `market_ws` 是另一条**部署能力**：代码都在（`/ws/v1/market-data/{market}`），
+//! 但只有 `ROOSTBOT_MARKET_WS=1` 且 Redis 可达（`AppState::market_stream`
+//! 非 `None`）才为 `true`。`false` 时前端不建 WebSocket、继续轮询；端点本身
+//! 返回 503 `market_ws_unavailable`（刻意不是 404：路由存在，只是这台部署没有
+//! 推送）。见 `docs/design/market-streaming.md`。
 //!
 //! `browser` 相反：三条 `/sandbox/browser-*` 路由与 MCP 注册已经有了，但静态值
 //! 仍为 `false`——**能力开关决定前端入口与 MCP 注册，不决定路由是否存在**。配好
@@ -100,6 +104,10 @@ enum Capability {
     /// （那几条仍只来自上游）。把 `market` 和它们绑在同一个能力位上，会让
     /// 没有上游的部署显示"新闻 / 市场 / 研究"入口，点进去却 503。
     MarketQuotes,
+    /// 行情实时推送：`AppState::market_stream` 已构造（`ROOSTBOT_MARKET_WS=1`
+    /// 且启动时 Redis 可达）。与 `MarketQuotes` 独立：推送坏了只影响 WS，
+    /// HTTP 行情照常。
+    MarketWs,
     /// 券商连接：v1 **明确非目标**（不下单、不接券商账号）。与配置无关，恒 false。
     Brokerages,
 }
@@ -112,6 +120,7 @@ impl Capability {
             Self::MarketQuotes => {
                 state.settings.market_base_url.is_some() || !state.settings.market_disabled
             }
+            Self::MarketWs => crate::routes::market_ws::available(state),
             Self::Brokerages => false,
         }
     }
@@ -304,14 +313,15 @@ const FEATURES: &[FeatureDef] = &[
         enabled: true,
         capability: Some(Capability::MarketQuotes),
     },
-    // WS 行情流（`/ws/v1/market-data/*`）**没有实现**：路由 404，前端不该连。
-    // 列出来是机器可读的"没做"，而不是让前端 404 才知道。
+    // WS 行情流（`/ws/v1/market-data/{market}`）：代码已落地，能不能开由
+    // 部署能力位决定（`ROOSTBOT_MARKET_WS=1` + Redis）。关掉时端点回 503
+    // `market_ws_unavailable`，前端继续 HTTP 轮询——降级不是故障。
     FeatureDef {
         key: "market_ws",
         label: "Live market stream",
-        description: "Push real-time quotes and aggregates over /ws/v1/market-data/*. Not implemented: the endpoint returns 404, so clients keep polling.",
-        enabled: false,
-        capability: None,
+        description: "Push quotes over /ws/v1/market-data/{market} with a snapshot first frame, then incremental ticks. Requires ROOSTBOT_MARKET_WS=1 and Redis; off means clients keep polling over HTTP.",
+        enabled: true,
+        capability: Some(Capability::MarketWs),
     },
     FeatureDef {
         key: "news",
@@ -547,7 +557,6 @@ mod tests {
             "orders",
             "insights",
             "calendar",
-            "market_ws",
             "browser",
         ] {
             assert!(!find(deferred).enabled, "{deferred} 应作为 false 列出");
@@ -561,6 +570,7 @@ mod tests {
             "content_desk",
             "computers",
             "market",
+            "market_ws",
             "news",
             "research",
             "brokerages",
@@ -571,10 +581,11 @@ mod tests {
         }
     }
 
-    /// `market_ws` 必须出现在清单里且为 false：WS 没实现，前端据此不连。
-    /// 原生行情可用（默认）也不改变这个结论——WS 不是数据源问题。
+    /// `market_ws` 是**部署能力**：没注入推送服务（开关没开 / Redis 连不上）时
+    /// 恒 false，前端据此不连、继续轮询；注入内存后端后为 true。
     #[test]
-    fn market_ws_is_listed_off() {
+    fn market_ws_tracks_the_push_service_not_the_quote_source() {
+        // 原生行情可用（默认）也没用：WS 不是数据源问题。
         for state in [
             test_state(None, false),
             test_state(Some("http://127.0.0.1:9"), false),
@@ -584,17 +595,29 @@ mod tests {
                 .iter()
                 .find(|feature| feature["key"] == "market_ws")
                 .unwrap_or_else(|| panic!("清单里缺少 market_ws：{list:?}"));
-            assert_eq!(feature["enabled"], false, "WS 未实现，必须为 false");
+            assert_eq!(feature["enabled"], false, "没有推送服务时必须为 false");
             assert_eq!(feature["gate"], "none");
             assert!(feature["user_override"].is_null());
             assert!(
                 feature["description"]
                     .as_str()
-                    .is_some_and(|text| text.contains("404")),
-                "描述要说明端点 404：{}",
+                    .is_some_and(|text| text.contains("ROOSTBOT_MARKET_WS")),
+                "描述要说明开关：{}",
                 feature["description"]
             );
         }
+
+        // 注入推送服务（测试用内存后端）→ 能力位满足。
+        let mut state = test_state(None, false);
+        state.market_stream = Some(roostbot_market_stream::MarketStream::memory(
+            roostbot_market_stream::StreamConfig::default(),
+        ));
+        assert!(is_enabled(&features(&state), "market_ws"));
+        assert_eq!(
+            find("market_ws").capability,
+            Some(Capability::MarketWs),
+            "market_ws 必须挂能力位，不能被用户覆盖硬开"
+        );
     }
 
     /// `browser` 必须出现在清单里且为 false：基础件到了，路由与 MCP 注册没到，

@@ -1,0 +1,30 @@
+[package]
+name = "roostbot-market-stream"
+description = "行情实时推送：Redis 兴趣集合 + 单写者 poller + WebSocket 扇出。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+redis = { version = "1.8", default-features = false, features = [
+    "tokio-comp",
+    "connection-manager",
+    "script",
+] }
+roostbot-market = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

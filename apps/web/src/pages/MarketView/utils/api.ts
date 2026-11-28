@@ -16,17 +16,23 @@ export type { StockDataResult } from '@/lib/bars/legacyBars';
 const baseURL = api.defaults.baseURL;
 
 /**
- * Build the WebSocket URL for the market data aggregate stream.
+ * Build the WebSocket URL for the market data stream.
  * Converts the HTTP baseURL (e.g. http://localhost:8000) to ws:// scheme.
- * @param {string} [market='stock'] - Market type (stock, index, crypto, forex)
- * @param {string} [interval='second'] - Aggregate interval (second, minute)
- * @returns {string} Full WS URL with path
+ *
+ * The subscription set travels in `?symbols=a,b`: the server registers those
+ * with its interest set and answers a full `snapshot` first frame, then `tick`
+ * increments. See docs/design/market-streaming.md.
+ * @param {string} [market='stock'] - Market segment; the push API v1 serves `stock`
+ * @param {string[]} [symbols=[]] - Initial interest set (comma-joined, URL-encoded)
+ * @returns {string} Full WS URL with path and query
  */
-export function getMarketDataWSUrl(market: string = 'stock', interval: string = 'second'): string {
+export function getMarketDataWSUrl(market: string = 'stock', symbols: string[] = []): string {
   const wsBase = baseURL
     ? (baseURL as string).replace(/^http/, 'ws')
     : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
-  return `${wsBase}/ws/v1/market-data/aggregates/${market}?interval=${interval}`;
+  const base = `${wsBase}/ws/v1/market-data/${encodeURIComponent(market)}`;
+  if (symbols.length === 0) return base;
+  return `${base}?symbols=${encodeURIComponent(symbols.join(','))}`;
 }
 
 /**

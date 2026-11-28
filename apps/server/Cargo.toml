@@ -22,6 +22,8 @@ roostbot-db = { workspace = true }
 roostbot-telemetry = { workspace = true }
 # 启动时构造 sandbox provider 注册表（配置错就快速失败，不静默回退）。
 roostbot-sandbox = { workspace = true }
+# 行情实时推送（WS）：开关开着就构造并启动 poller；连不上 Redis 只降级。
+roostbot-market-stream = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

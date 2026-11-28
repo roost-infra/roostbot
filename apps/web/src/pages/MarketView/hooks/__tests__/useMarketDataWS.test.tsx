@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import '@/test/domEnv';
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
@@ -9,31 +11,54 @@ import type { QuoteRow } from '@/lib/quotes/quoteBatcher';
 class FakeWebSocket {
   static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
   static last: FakeWebSocket | null = null;
+  static constructed = 0;
   readyState = 0;
+  sent: string[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((e: MessageEvent) => void) | null = null;
   onclose: ((e: { code: number; reason: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   constructor(public url: string) {
     FakeWebSocket.last = this;
+    FakeWebSocket.constructed += 1;
     setTimeout(() => { this.readyState = 1; this.onopen?.(); }, 0);
   }
-  send() {}
-  close() { this.readyState = 3; this.onclose?.({ code: 1006, reason: '' }); }
+  send(data: string) { this.sent.push(data); }
+  close() { this.readyState = 3; this.onclose?.({ code: 1000, reason: '' }); }
   push(obj: unknown) { this.onmessage?.({ data: JSON.stringify(obj) } as MessageEvent); }
 }
 
 vi.mock('@/lib/authToken', async (orig) => ({ ...(await orig<object>()), getAccessToken: async () => null }));
-// The socket is gated on the `market` flag; this file pins the day figures.
+// The socket is gated on the flags; this file pins the quote/frame mapping.
 vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
 
 import useMarketDataWS from '../useMarketDataWS';
 
 // 2026-11-03 is Eastern Standard Time, so ET is UTC-5.
 const et = (h: number, m: number): number => Date.UTC(2026, 10, 3, h + 5, m);
-const tick = (close: number, high: number, low: number, time: number) => ({
-  type: 'aggregate',
-  data: { symbol: 'AAPL', time, open: close, high, low, close, volume: 100 },
+
+const snapshotFrame = (row: Record<string, unknown> = {}) => ({
+  type: 'snapshot',
+  market: 'stock',
+  as_of: et(12, 0),
+  symbols: [{
+    symbol: 'AAPL', market: 'us', price: 100, change: 0, change_pct: 0,
+    previous_close: 100, open: 99, high: 105, low: 98, volume: 1234,
+    as_of: et(11, 30), ...row,
+  }],
+});
+
+const tickFrame = (fields: Record<string, unknown> = {}) => ({
+  type: 'tick',
+  symbol: 'AAPL',
+  market: 'us',
+  price: 110,
+  change: 10,
+  change_pct: 10,
+  previous_close: 100,
+  ts: et(12, 0),
+  seq: 2,
+  ...fields,
 });
 
 const ROW = {
@@ -42,7 +67,7 @@ const ROW = {
 } as unknown as QuoteRow;
 
 let qc: QueryClient;
-const cachedRow = () => qc.getQueryData<QuoteRow>(queryKeys.quote.detail('AAPL')) as unknown as Record<string, number>;
+const cachedRow = () => qc.getQueryData(queryKeys.quote.detail('AAPL')) as unknown as Record<string, number>;
 
 async function mountHook() {
   const wrapper = ({ children }: { children: React.ReactNode }) => (
@@ -53,14 +78,116 @@ async function mountHook() {
   expect(FakeWebSocket.last?.readyState).toBe(1);
   return hook;
 }
+
 const push = (frame: unknown) => act(() => { FakeWebSocket.last!.push(frame); });
 
-describe('useMarketDataWS day figures', () => {
+describe('useMarketDataWS quotes', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(et(12, 0));
+    FakeWebSocket.constructed = 0;
+    FakeWebSocket.last = null;
     vi.stubGlobal('WebSocket', FakeWebSocket);
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ enabled: true }) })));
+    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(queryKeys.quote.detail('AAPL'), ROW);
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('takes the first frame as a full snapshot and writes it through', async () => {
+    const { result } = await mountHook();
+    push(snapshotFrame());
+
+    expect(result.current.prices.get('AAPL')).toMatchObject({
+      price: 100, open: 99, high: 105, low: 98, volume: 1234, changePercent: 0,
+    });
+    expect(cachedRow()).toMatchObject({
+      price: 100, last_minute_close: 100, change: 0, change_percent: 0, previous_close: 100, open: 99,
+    });
+  });
+
+  it('applies ticks on top of the snapshot day figures', async () => {
+    const { result } = await mountHook();
+    push(snapshotFrame());
+    push(tickFrame({ price: 112, change: 12, change_pct: 12 }));
+
+    expect(result.current.prices.get('AAPL')).toMatchObject({
+      price: 112, change: 12, changePercent: 12, open: 99, high: 105, low: 98,
+    });
+    expect(cachedRow()).toMatchObject({
+      price: 112, last_minute_close: 112, change: 12, change_percent: expect.closeTo(12), previous_close: 100,
+    });
+  });
+
+  it('derives the change from previous_close when a tick omits it', async () => {
+    const { result } = await mountHook();
+    push(tickFrame({ price: 102, change: null, change_pct: null, previous_close: 100 }));
+    expect(result.current.prices.get('AAPL')).toMatchObject({
+      price: 102, change: 2, changePercent: 2,
+    });
+  });
+
+  it('places a class-share print under each subscribed spelling', async () => {
+    qc.setQueryData(queryKeys.quote.detail('BRK-B'), { ...ROW, symbol: 'BRK-B', previous_close: 490 });
+    qc.setQueryData(queryKeys.quote.detail('BRK.B'), { ...ROW, symbol: 'BRK.B', previous_close: 490 });
+    const { result } = await mountHook();
+    act(() => { result.current.subscribe(['BRK-B', 'BRK.B']); });
+
+    push(tickFrame({ symbol: 'BRK.B', price: 500, change: 10, change_pct: 2, previous_close: 490 }));
+    for (const spelling of ['BRK-B', 'BRK.B']) {
+      expect(result.current.prices.get(spelling)).toMatchObject({ symbol: spelling, price: 500, change: 10 });
+    }
+  });
+
+  it('sends subscribe/unsubscribe over the open socket, ref-counted', async () => {
+    const { result } = await mountHook();
+    act(() => { result.current.subscribe(['aapl']); });
+    expect(FakeWebSocket.last!.sent).toEqual([
+      JSON.stringify({ action: 'subscribe', symbols: ['AAPL'] }),
+    ]);
+
+    // A second consumer of the same symbol does not re-send; the first release
+    // does not unsubscribe it either.
+    act(() => { result.current.subscribe(['AAPL']); });
+    act(() => { result.current.unsubscribe(['AAPL']); });
+    expect(FakeWebSocket.last!.sent).toHaveLength(1);
+    act(() => { result.current.unsubscribe(['AAPL']); });
+    expect(FakeWebSocket.last!.sent[1]).toBe(
+      JSON.stringify({ action: 'unsubscribe', symbols: ['AAPL'] }),
+    );
+  });
+
+  it('answers heartbeats so an idle tab is not dropped', async () => {
+    await mountHook();
+    push({ type: 'ping', ts: et(12, 0) });
+    expect(FakeWebSocket.last!.sent).toEqual([JSON.stringify({ type: 'pong' })]);
+  });
+
+  it('drops prints older than five minutes while keepalives keep the socket up', async () => {
+    const { result } = await mountHook();
+    push(tickFrame());
+    expect(result.current.prices.size).toBe(1);
+    for (let i = 0; i < 18; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+      push({ type: 'ping', ts: Date.now() });
+    }
+    expect(FakeWebSocket.last!.readyState).toBe(1);
+    expect(result.current.prices.size).toBe(0);
+  });
+});
+
+describe('useMarketDataWS reconnect', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(et(12, 0));
+    FakeWebSocket.constructed = 0;
+    FakeWebSocket.last = null;
+    vi.stubGlobal('WebSocket', FakeWebSocket);
     qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     qc.setQueryData(queryKeys.quote.detail('AAPL'), ROW);
     vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -71,89 +198,37 @@ describe('useMarketDataWS day figures', () => {
     vi.restoreAllMocks();
   });
 
-  it('measures the change against the quote row previous close and writes it through', async () => {
+  it('clears stale prints on close, then reconnects with the interest set in the URL', async () => {
     const { result } = await mountHook();
-    push(tick(110, 110, 110, et(12, 0)));
-    expect(result.current.prices.get('AAPL')).toMatchObject({ change: 10, changePercent: 10 });
-    push(tick(112, 112, 112, et(12, 1)));
-    expect(result.current.prices.get('AAPL')?.changePercent).toBeCloseTo(12);
-    expect(cachedRow()).toMatchObject({ change_percent: expect.closeTo(12), last_minute_close: 112, previous_close: 100 });
-  });
-
-  it('starts high and low from the row and lets only regular-hours prints move them', async () => {
-    const { result } = await mountHook();
-    push(tick(104, 104, 103, et(12, 0)));
-    expect(result.current.prices.get('AAPL')).toMatchObject({ open: 99, high: 105, low: 98 });
-    push(tick(120, 121, 119, et(16, 45)));
-    expect(result.current.prices.get('AAPL')).toMatchObject({ price: 120, high: 105, low: 98 });
-    push(tick(107, 107, 106, et(15, 59)));
-    expect(result.current.prices.get('AAPL')).toMatchObject({ high: 107, low: 98 });
-  });
-
-  it('takes the day open, high and low from a row that lands after the first print', async () => {
-    qc.removeQueries({ queryKey: queryKeys.quote.detail('AAPL') });
-    const { result } = await mountHook();
-    push(tick(104, 104, 103, et(12, 0)));
-    expect(result.current.prices.get('AAPL')).toMatchObject({ open: 104, high: 104, low: 103 });
-    act(() => { qc.setQueryData(queryKeys.quote.detail('AAPL'), ROW); });
-    push(tick(104, 104, 103, et(12, 1)));
-    expect(result.current.prices.get('AAPL')).toMatchObject({ open: 99, high: 105, low: 98 });
-  });
-
-  it('drops a print older than five minutes while keepalives keep the socket up, and clears on close', async () => {
-    const { result } = await mountHook();
-    push(tick(104, 104, 103, et(12, 0)));
+    act(() => { result.current.subscribe(['AAPL']); });
+    push(snapshotFrame());
     expect(result.current.prices.size).toBe(1);
-    for (let i = 0; i < 18; i++) {
-      await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
-      push({ type: 'keepalive' });
-    }
-    expect(FakeWebSocket.last!.readyState).toBe(1);
-    expect(result.current.prices.size).toBe(0);
 
-    push(tick(105, 105, 104, et(12, 10)));
-    expect(result.current.prices.size).toBe(1);
     act(() => { FakeWebSocket.last!.close(); });
+    expect(result.current.connectionStatus).toBe('reconnecting');
+    // 旧连接的打印不能当作新连接的数据。
     expect(result.current.prices.size).toBe(0);
-  });
-});
 
-describe('useMarketDataWS class shares', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(et(12, 0));
-    vi.stubGlobal('WebSocket', FakeWebSocket);
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ enabled: true }) })));
-    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    vi.spyOn(console, 'info').mockImplementation(() => {});
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(FakeWebSocket.constructed).toBe(2);
+    expect(FakeWebSocket.last!.url).toContain('/ws/v1/market-data/stock?symbols=AAPL');
+    expect(result.current.connectionStatus).toBe('connected');
+    // The URL already carries the set; the onopen subscribe keeps it exact.
+    expect(FakeWebSocket.last!.sent[0]).toBe(
+      JSON.stringify({ action: 'subscribe', symbols: ['AAPL'] }),
+    );
   });
 
-  it('files a print the feed spells BRK.B under each spelling that subscribed', async () => {
-    qc.setQueryData(queryKeys.quote.detail('BRK-B'), { ...ROW, symbol: 'BRK-B', previous_close: 490 });
+  it('stops reconnecting once the server says the push is unavailable', async () => {
     const { result } = await mountHook();
-    act(() => { result.current.subscribe(['BRK-B']); });
-    push({ ev: 'AM', sym: 'BRK.B', o: 500, h: 501, l: 499, c: 500, v: 10, s: et(12, 0) });
-    expect(result.current.prices.get('BRK-B')).toMatchObject({ symbol: 'BRK-B', price: 500 });
-    expect(result.current.prices.has('BRK.B')).toBe(false);
+    push({ type: 'error', code: 'market_ws_unavailable', message: 'no redis' });
+    expect(result.current.connectionStatus).toBe('disabled');
+    expect(result.current.ginlixDataEnabled).toBe(false);
 
-    act(() => { result.current.subscribe(['BRK.B']); });
-    push({ ev: 'AM', sym: 'BRK.B', o: 502, h: 502, l: 502, c: 502, v: 10, s: et(12, 1) });
-    for (const spelling of ['BRK-B', 'BRK.B']) {
-      expect(result.current.prices.get(spelling)).toMatchObject({ price: 502, change: 12, volume: 20 });
-    }
-  });
-
-  it("takes the day's figures from the spelling whose quote row is from the print's day", async () => {
-    qc.setQueryData(queryKeys.quote.detail('BRK-B'), { ...ROW, symbol: 'BRK-B', open: 470, as_of: et(11, 30) - 86400000 });
-    qc.setQueryData(queryKeys.quote.detail('BRK.B'), { ...ROW, symbol: 'BRK.B', open: 495, high: 510, low: 490 });
-    const { result } = await mountHook();
-    act(() => { result.current.subscribe(['BRK-B', 'BRK.B']); });
-    push({ ev: 'AM', sym: 'BRK.B', o: 500, h: 501, l: 499, c: 500, v: 10, s: et(12, 0) });
-    expect(result.current.prices.get('BRK-B')).toMatchObject({ open: 495, high: 510, low: 490 });
+    act(() => { FakeWebSocket.last!.close(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+    // 禁用后不应再重连。
+    expect(FakeWebSocket.constructed).toBe(1);
+    expect(result.current.connectionStatus).toBe('disabled');
   });
 });
