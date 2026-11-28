@@ -17,7 +17,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 const THREAD_COLUMNS: &str = "id, user_id, title, workspace_id, parent_thread_id, bot_id, settings, \
-     archived_at::text as archived_at, deleted_at::text as deleted_at, \
+     pinned, archived_at::text as archived_at, deleted_at::text as deleted_at, \
      updated_at::text as updated_at";
 
 #[derive(Debug, Clone, FromRow)]
@@ -31,6 +31,8 @@ pub struct ThreadRow {
     /// 非空 = 这条线程属于哪个 bot 身份（批次 6b，见迁移 `0021_bot_identity.sql`）。
     pub bot_id: Option<Uuid>,
     pub settings: serde_json::Value,
+    /// 置顶（issue #30，迁移 `0044_thread_tuning.sql`）。列表按它排在最前。
+    pub pinned: bool,
     /// 非空 = 已归档。
     pub archived_at: Option<String>,
     /// 非空 = 已软删（历史行仍保留）。
@@ -217,7 +219,7 @@ impl ThreadRepo {
         .await
     }
 
-    /// 改标题 / 归档状态。不存在的线程返回 `None`。
+    /// 改标题 / 归档 / 置顶。不存在的线程返回 `None`。
     ///
     /// `title` 的三态：`None` = 不改，`Some(None)` = 清空，`Some(Some(v))` = 写入。
     pub async fn update(
@@ -225,6 +227,7 @@ impl ThreadRepo {
         thread_id: ThreadId,
         title: Option<Option<String>>,
         archived: Option<bool>,
+        pinned: Option<bool>,
     ) -> Result<Option<ThreadRow>, sqlx::Error> {
         let (set_title, new_title) = match &title {
             Some(value) => (true, value.clone()),
@@ -235,6 +238,7 @@ impl ThreadRepo {
                  title = case when $2 then $3 else title end, \
                  archived_at = case when $4::boolean is null then archived_at \
                                     when $4 then now() else null end, \
+                 pinned = coalesce($5::boolean, pinned), \
                  updated_at = now() \
              where id = $1 and deleted_at is null",
         )
@@ -242,6 +246,7 @@ impl ThreadRepo {
         .bind(set_title)
         .bind(new_title)
         .bind(archived)
+        .bind(pinned)
         .execute(pool)
         .await?
         .rows_affected();

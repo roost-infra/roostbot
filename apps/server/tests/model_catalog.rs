@@ -297,8 +297,9 @@ async fn post_uses_catalog_default_and_runs_a_turn() {
     assert!(text.contains("收到：你好"), "正文没进 item：{text}");
 }
 
+/// issue #30：已存在的线程可以在发送时换模型（不再 409），下一回合用新模型。
 #[tokio::test]
-async fn changing_model_on_existing_thread_is_409_model_immutable() {
+async fn switching_model_on_existing_thread_is_accepted_and_persisted() {
     let state = state_with_catalog(catalog_json());
     let app = roostbot_api::router(state.clone());
 
@@ -307,13 +308,10 @@ async fn changing_model_on_existing_thread_is_409_model_immutable() {
     wait_for_finished_turns(&state, thread_id(), 1).await;
 
     let second = post_message(&app, THREAD, "再说一次", Some("beta")).await;
-    assert_eq!(second.status(), StatusCode::CONFLICT);
-    let json = body_json(second).await;
-    assert_eq!(json["detail"]["code"], "model_immutable");
-    assert_eq!(json["detail"]["current"], "alpha");
-    assert_eq!(json["detail"]["requested"], "beta");
+    assert_eq!(second.status(), StatusCode::ACCEPTED, "切换模型不再是冲突");
+    wait_for_finished_turns(&state, thread_id(), 2).await;
 
-    // 读接口要能看到线程首次选定的模型。
+    // 读接口要能看到线程当前（切换后）的模型，顶层与 settings 两个视图都在。
     let response = app
         .oneshot(
             Request::builder()
@@ -326,5 +324,6 @@ async fn changing_model_on_existing_thread_is_409_model_immutable() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let json = body_json(response).await;
-    assert_eq!(json["thread"]["settings"]["model"], "alpha");
+    assert_eq!(json["thread"]["settings"]["model"], "beta");
+    assert_eq!(json["llm_model"], "beta");
 }

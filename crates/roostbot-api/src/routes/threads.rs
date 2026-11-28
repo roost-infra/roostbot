@@ -64,7 +64,8 @@ pub struct SendBody {
     /// 骨架阶段：直接当成用户消息。真实实现里这是一个请求 DTO（附件、设置、幂等键…）。
     #[serde(default)]
     pub message: Option<String>,
-    /// 可选模型 key。只在**首次**发消息时生效；线程选定后不可更改（409）。
+    /// 可选模型 key。显式给出且与线程当前不同时 = 切换线程模型（issue #30）；
+    /// 重复发送相同模型保持原行为。bot 身份带模型时仍以身份为准。
     #[serde(default)]
     pub model: Option<String>,
     /// 投递方式（T9）：`auto`（默认）/ `steer` / `queue` / `interrupt`。
@@ -330,6 +331,9 @@ pub async fn get_thread(
     // turns 由 items 派生：不建 turns 表（ADR 0013），按 turn_id 分组、
     // 顺序取组内首条 item 的位置。分页后只有本页的 turn，不再回读整条线程。
     let turns = derive_turns(&[], &items);
+    // 前端 `getThread` 把响应**本身**当 `Thread` 读，所以调优字段也要在顶层
+    // （`thread.settings` 里那份保留给旧消费方，见 issue #30）。
+    let settings = thread.settings.clone();
 
     Ok(Json(json!({
         // P0.0 形状契约：dsalpha 的 `getThread` 把响应**本身**当 `Thread`
@@ -339,6 +343,13 @@ pub async fn get_thread(
         "thread_id": thread.id.to_string(),
         "workspace_id": thread.workspace_id.to_string(),
         "title": thread.title,
+        "llm_model": settings.model,
+        "subagents_allowed": settings.subagents_allowed,
+        "reasoning_effort": settings.reasoning_effort,
+        "fast_mode": settings.fast_mode,
+        "is_pinned": stored.pinned,
+        // 与 `thread_json()` 同口径：没有跨 provider 的加密摘要交棒。
+        "summary_handoff": false,
         "thread": thread,
         "turns": turns,
         "items": items,

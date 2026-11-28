@@ -49,6 +49,8 @@ struct MemoryThread {
     running: Option<RunId>,
     /// 已归档（对应 PG 的 `archived_at is not null`）。
     archived: bool,
+    /// 置顶（对应 PG 的 `threads.pinned`，迁移 `0044`）。
+    pinned: bool,
     /// 软删时间；非空 = 不可见。
     deleted_at: Option<String>,
     /// 最后活动时间（对应 PG 的 `threads.updated_at`）。
@@ -196,6 +198,7 @@ impl ThreadStore for MemoryThreadStore {
         );
         Ok(StoredPage {
             thread: entry.thread.clone(),
+            pinned: entry.pinned,
             items,
             next_cursor,
             prev_cursor,
@@ -430,6 +433,7 @@ impl ThreadStore for MemoryThreadStore {
                 entry.thread.clone().map(|thread| ThreadSummary {
                     thread,
                     archived: entry.archived,
+                    pinned: entry.pinned,
                 })
             })
             .collect();
@@ -458,6 +462,7 @@ impl ThreadStore for MemoryThreadStore {
         thread_id: ThreadId,
         title: Option<Option<String>>,
         archived: Option<bool>,
+        pinned: Option<bool>,
     ) -> Result<ThreadSummary, StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads
@@ -472,6 +477,9 @@ impl ThreadStore for MemoryThreadStore {
         if let Some(archived) = archived {
             entry.archived = archived;
         }
+        if let Some(pinned) = pinned {
+            entry.pinned = pinned;
+        }
         entry.updated_at = now();
         if let Some(thread) = entry.thread.as_mut() {
             thread.updated_at.clone_from(&entry.updated_at);
@@ -483,6 +491,7 @@ impl ThreadStore for MemoryThreadStore {
         Ok(ThreadSummary {
             thread,
             archived: entry.archived,
+            pinned: entry.pinned,
         })
     }
 

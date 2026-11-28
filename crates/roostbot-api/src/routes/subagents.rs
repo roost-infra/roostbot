@@ -443,7 +443,7 @@ pub async fn update_subagent(
         state
             .stores
             .thread
-            .update_thread(thread_id, Some(next_title), None)
+            .update_thread(thread_id, Some(next_title), None, None)
             .await?;
     }
 

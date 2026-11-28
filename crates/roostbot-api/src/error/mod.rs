@@ -57,12 +57,6 @@ pub enum ApiError {
         reason: &'static str,
         message: String,
     },
-    /// 线程已选过别的模型（409 + 对象 form 的 detail）。换模型 = 新线程。
-    ModelImmutable {
-        thread_id: roostbot_core::ThreadId,
-        current: String,
-        requested: String,
-    },
     /// 模型校验通过但构造失败（500 + 对象 form 的 detail）。
     ModelInitFailed {
         model: String,
@@ -91,10 +85,9 @@ impl ApiError {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::WriteDenied => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_)
-            | Self::TurnInProgress { .. }
-            | Self::DirectoryNotEmpty
-            | Self::ModelImmutable { .. } => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::TurnInProgress { .. } | Self::DirectoryNotEmpty => {
+                StatusCode::CONFLICT
+            }
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
@@ -118,7 +111,6 @@ impl ApiError {
             Self::TurnInProgress { .. } => "该线程已有在跑的回合",
             Self::PathInvalid { .. } => "路径非法",
             Self::ModelUnavailable { message, .. } | Self::Structured { message, .. } => message,
-            Self::ModelImmutable { .. } => "线程的模型不可更改",
             Self::ModelInitFailed { .. } => "模型初始化失败",
             Self::WriteDenied => "写入被策略禁止",
             Self::DirectoryNotEmpty => "目录非空",
@@ -149,17 +141,6 @@ impl ApiError {
                 "model": model,
                 "reason": reason,
                 "message": message,
-            }),
-            Self::ModelImmutable {
-                thread_id,
-                current,
-                requested,
-            } => serde_json::json!({
-                "code": "model_immutable",
-                "message": "线程的模型不可更改",
-                "thread_id": thread_id.to_string(),
-                "current": current,
-                "requested": requested,
             }),
             Self::ModelInitFailed { model, reason } => serde_json::json!({
                 "code": "model_init_failed",
@@ -512,11 +493,6 @@ mod tests {
                 reason: "locked",
                 message: "该模型需要 tier 3".to_owned(),
             },
-            ApiError::ModelImmutable {
-                thread_id,
-                current: "a".to_owned(),
-                requested: "b".to_owned(),
-            },
             ApiError::ModelInitFailed {
                 model: "broken".to_owned(),
                 reason: "bad url".to_owned(),
@@ -547,7 +523,6 @@ mod tests {
                 | ApiError::WriteDenied
                 | ApiError::DirectoryNotEmpty
                 | ApiError::ModelUnavailable { .. }
-                | ApiError::ModelImmutable { .. }
                 | ApiError::ModelInitFailed { .. }
                 | ApiError::Structured { .. } => {}
             }

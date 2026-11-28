@@ -375,6 +375,20 @@ pub struct ThreadSettings {
     /// `metadata.origin` 同义。老线程没有这个字段 → `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ThreadMetadata>,
+    /// 线程自己的子代理开关（issue #30）。
+    ///
+    /// `None` = 跟随用户默认；`Some` = 这条线程显式选择。与 `model` 一样存在
+    /// `settings` JSONB 里，不单开列：它只是"下一回合读一次的偏好"，
+    /// 没有独立查询 / 索引需求。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents_allowed: Option<bool>,
+    /// 线程自己的推理档位（原样保存，由前端按模型的 `reasoning_efforts` 渲染）。
+    /// `None` = 跟随 Settings。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// 线程自己的快速模式。`None` = 跟随 Settings。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
 }
 
 /// 线程来源：`{"type":"automation","id":"<uuid>","name":"复盘"}`。
