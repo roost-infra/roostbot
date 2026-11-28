@@ -240,6 +240,10 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "subagents",
         "users-me",
         "commands",
+        "artifact",
+        "artifact-versions",
+        "artifact-comments",
+        "artifact-workspace-lookup",
     ] {
         let document = load_fixture(name);
         assert!(document.is_object(), "{name}.json 的 required 必须是对象");
@@ -670,3 +674,115 @@ async fn commands_response_matches_fixture() {
     assert_eq!(body["commands"].as_array().map(Vec::len), Some(0), "{body}");
     assert_fixture("commands", &body);
 }
+
+// ---------------------------------------------------------------- 形状对齐批次 P2b
+
+/// `GET /artifacts/{id}`：`artifact_id` 别名与 `id` 同值；`code`/`url` 键必须在。
+/// `GET /workspaces/{id}/artifacts?path=`：前端读 `{artifact}`（查不到 = null）。
+/// `GET .../versions` / `.../comments`：裸数组 -> `{versions}` / `{comments}`。
+#[tokio::test]
+async fn artifacts_responses_match_fixtures() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, written) = harness
+        .send(
+            "PUT",
+            &format!("/api/v1/workspaces/{workspace_id}/files/write"),
+            Some(json!({ "path": "reports/a.md", "content": "# hello" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "写制品源文件失败: {written}");
+
+    let (status, published) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/workspaces/{workspace_id}/artifacts"),
+            Some(json!({ "path": "reports/a.md", "title": "报告" })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "发布工作区制品失败: {published}"
+    );
+    let artifact_id = published["artifact_id"]
+        .as_str()
+        .expect("发布响应必须带前端读的 artifact_id");
+    assert_eq!(
+        published["id"], published["artifact_id"],
+        "`artifact_id` 必须与旧键 `id` 同值: {published}"
+    );
+
+    let (status, body) = harness
+        .send("GET", &format!("/api/v1/artifacts/{artifact_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.get("code").is_some(),
+        "code 键必须在（可为 null）: {body}"
+    );
+    assert!(
+        body.get("url").is_some(),
+        "url 键必须在（可为 null）: {body}"
+    );
+    assert_fixture("artifact", &body);
+
+    // 工作区查找：带 path = `{artifact}` 信封；查不到 = artifact: null。
+    let (status, lookup) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/artifacts?path=reports/a.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{lookup}");
+    assert_eq!(lookup["artifact"]["artifact_id"], artifact_id, "{lookup}");
+    assert_fixture("artifact-workspace-lookup", &lookup);
+
+    let (status, missing) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/artifacts?path=reports/missing.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+    assert!(
+        missing["artifact"].is_null(),
+        "没记录的文件必须回 artifact: null: {missing}"
+    );
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/artifacts/{artifact_id}/versions"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "版本列表必须是对象信封: {body}");
+    assert_eq!(body["versions"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("artifact-versions", &body);
+
+    let (status, created) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/artifacts/{artifact_id}/comments"),
+            Some(json!({ "body": "这一段要改" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建评论失败: {created}");
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/artifacts/{artifact_id}/comments"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "评论列表必须是对象信封: {body}");
+    assert_eq!(body["comments"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("artifact-comments", &body);
+}
+

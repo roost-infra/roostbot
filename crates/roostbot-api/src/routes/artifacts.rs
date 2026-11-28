@@ -154,6 +154,9 @@ const MAX_COMMENT_CHARS: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ArtifactView {
+    /// 前端 `Artifact.artifact_id`（dsalpha `types/artifacts.ts`）。
+    /// [`Self::id`] 是既有键，保留给旧调用方；两个键同值。
+    pub artifact_id: Uuid,
     pub id: Uuid,
     pub workspace_id: Uuid,
     pub path: String,
@@ -179,6 +182,7 @@ pub struct ArtifactView {
 impl ArtifactView {
     fn of(artifact: &Artifact, open_comments: u32, unread: u32) -> Self {
         Self {
+            artifact_id: artifact.id,
             id: artifact.id,
             workspace_id: artifact.workspace_id,
             path: artifact.path.clone(),
@@ -455,6 +459,14 @@ pub struct BindingBody {
     pub thread_id: Option<String>,
 }
 
+/// `GET /workspaces/{id}/artifacts` 的查询：带 `path` = 按工作区相对路径查找
+/// 单个制品（前端 `findArtifact` 的 `{artifact}` 信封）；不带 = 旧的全量列表。
+#[derive(Debug, Deserialize, Default)]
+pub struct WorkspaceArtifactsQuery {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
 /// 从工作区路径发布：`path` 相对工作区根（文件或目录）。
 #[derive(Debug, Deserialize, Default)]
 pub struct WorkspacePublishBody {
@@ -540,15 +552,17 @@ pub async fn patch_artifact(
     Ok(Json(view(&state, &principal, artifact).await?))
 }
 
+/// 前端 `listArtifactVersions` 读 `data.versions`（对象信封），不是裸数组。
 pub async fn list_versions(
     State(state): State<AppState>,
     _principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<Vec<VersionView>>, ArtifactError> {
+) -> Result<Json<serde_json::Value>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let versions = state.stores.artifact.versions(artifact_id).await?;
-    Ok(Json(versions.iter().map(VersionView::of).collect()))
+    let versions: Vec<VersionView> = versions.iter().map(VersionView::of).collect();
+    Ok(Json(json!({ "versions": versions })))
 }
 
 // ---------------------------------------------------------------- 绑定
@@ -696,28 +710,28 @@ fn snapshot_error(err: SnapshotError, path: &str) -> ArtifactError {
 
 // ---------------------------------------------------------------- 评论
 
+/// 前端 `listArtifactComments` 读 `data.comments`（对象信封），不是裸数组。
 pub async fn list_comments(
     State(state): State<AppState>,
     _principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<Vec<CommentView>>, ArtifactError> {
+) -> Result<Json<serde_json::Value>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     load_artifact(&state, artifact_id).await?;
     let comments = state.stores.artifact.comments(artifact_id).await?;
     let messages = state.stores.artifact.comment_messages(artifact_id).await?;
-    Ok(Json(
-        comments
-            .iter()
-            .map(|comment| {
-                CommentView::with_messages(
-                    comment,
-                    messages
-                        .iter()
-                        .filter(|message| message.comment_id == comment.id),
-                )
-            })
-            .collect(),
-    ))
+    let comments: Vec<CommentView> = comments
+        .iter()
+        .map(|comment| {
+            CommentView::with_messages(
+                comment,
+                messages
+                    .iter()
+                    .filter(|message| message.comment_id == comment.id),
+            )
+        })
+        .collect();
+    Ok(Json(json!({ "comments": comments })))
 }
 
 pub async fn create_comment(
@@ -1144,26 +1158,42 @@ fn comment_text(raw: Option<&str>) -> Result<String, ArtifactError> {
 
 // ---------------------------------------------------------------- 工作区级制品（批次 1b）
 
-/// `GET /api/v1/workspaces/{workspace_id}/artifacts`
+/// `GET /api/v1/workspaces/{workspace_id}/artifacts[?path=]`
 ///
-/// 该工作区下的全部制品（含未发布版本的），按最近修改排序。
-/// 归属校验走 `workspace_for`：别人的工作区一律 404。
+/// 前端 `findArtifact` 读 `{artifact}`（没有记录时 `artifact: null`），所以
+/// 带 `?path=` 时返回这个信封；不带 `?path=` 时保留旧的全量列表（数组），
+/// 供已有的工作区面板 / 测试继续使用。两条分支的归属校验都走 `workspace_for`：
+/// 别人的工作区一律 404。
 pub async fn list_workspace_artifacts(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(raw): AxumPath<String>,
-) -> Result<Json<Vec<ArtifactView>>, ArtifactError> {
+    Query(query): Query<WorkspaceArtifactsQuery>,
+) -> Result<Json<serde_json::Value>, ArtifactError> {
     let workspace = workspace_for(&state, &principal, &raw).await?;
     let artifacts = state
         .stores
         .artifact
         .list_by_workspace(workspace.id.as_uuid())
         .await?;
+    if let Some(raw_path) = query.path {
+        let path = normalize_relative(&raw_path)?;
+        let found = artifacts
+            .iter()
+            .find(|artifact| artifact.path == path)
+            .cloned();
+        let artifact = match found {
+            Some(artifact) => serde_json::to_value(view(&state, &principal, artifact).await?)
+                .map_err(|err| ArtifactError::Internal(err.to_string()))?,
+            None => serde_json::Value::Null,
+        };
+        return Ok(Json(json!({ "artifact": artifact })));
+    }
     let mut views = Vec::with_capacity(artifacts.len());
     for artifact in artifacts {
         views.push(view(&state, &principal, artifact).await?);
     }
-    Ok(Json(views))
+    Ok(Json(json!(views)))
 }
 
 /// `POST /api/v1/workspaces/{workspace_id}/artifacts`
