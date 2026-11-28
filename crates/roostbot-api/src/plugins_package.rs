@@ -240,7 +240,7 @@ fn unpack_zip(bytes: &[u8]) -> Result<PackageFiles, PackageError> {
                 "zip 条目的路径逃出了包根: {}",
                 entry
                     .name()
-                    .map(|name| name.into_owned())
+                    .map(std::borrow::Cow::into_owned)
                     .unwrap_or_default()
             )));
         };
