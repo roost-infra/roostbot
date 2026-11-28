@@ -106,7 +106,7 @@ function renderRow(a: Automation) {
   return { row, buttons, links };
 }
 
-const label = (key: string, options?: Record<string, unknown>) => i18n.t(key, options);
+const label = (key: string, options?: Record<string, unknown>) => i18n.t(key, options ?? {});
 
 describe('FeedRail attention row', () => {
   it('quotes a usage limit and offers another try, a pause, and the plan', async () => {

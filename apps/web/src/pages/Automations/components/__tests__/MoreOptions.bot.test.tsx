@@ -15,7 +15,7 @@ import AutomationInlineForm from '../AutomationInlineForm';
 import MoreOptions from '../MoreOptions';
 import { ALL_WORKSPACES, INITIAL_FORM, type FormState } from '../../utils/form';
 
-const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts);
+const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts ?? {});
 
 const h = vi.hoisted(() => ({
   bots: [] as unknown[],

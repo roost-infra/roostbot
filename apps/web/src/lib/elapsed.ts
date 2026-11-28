@@ -3,14 +3,22 @@
  * automation run took, and how long a subagent or an analyst's run took, so
  * each reads a duration in the same words.
  *
- * Import-free on purpose, like `liveZoneTiming`: the header's duration is the
- * kind of thing a Node-side spec wants to assert, and the render-block module
- * graph (i18n JSON, framer) cannot load there. The translator arrives as an
- * argument for the same reason, the way `activitySummary` takes it.
+ * Runtime-import-free on purpose, like `liveZoneTiming`: the header's duration
+ * is the kind of thing a Node-side spec wants to assert, and the render-block
+ * module graph (i18n JSON, framer) cannot load there. The translator arrives as
+ * an argument for the same reason, the way `activitySummary` takes it. The one
+ * import is type-only, so it is erased from the bundle.
  */
 
-/** Translation function signature compatible with i18next's t(). */
-export type TFn = (key: string, opts?: Record<string, unknown>) => string;
+import type { TFunction } from 'i18next';
+
+/**
+ * The translator the callers pass in. It is i18next's own `TFunction` rather
+ * than a hand-written shape: v27 requires options for a message with
+ * interpolation variables (and never accepts `undefined` in their place), so a
+ * lookalike signature no longer accepts a real `t`.
+ */
+export type TFn = TFunction;
 
 /**
  * Each scale is one key rather than an interpolated unit, because a language

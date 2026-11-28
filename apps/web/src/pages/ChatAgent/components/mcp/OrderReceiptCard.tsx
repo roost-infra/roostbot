@@ -299,7 +299,7 @@ function ReceiptOutcome({ receipt }: { receipt: OrderReceiptView }): React.React
   const fillSentence = fill.filter((part) => part.field === 'fill');
   const word = t(orderStatusShortLabel(status, mode, vendorNamedEnd));
   const { key, params } = orderStatusLabel(status, mode, vendorLabel, vendorNamedEnd);
-  const sentence = t(key, params);
+  const sentence = params === undefined ? t(key) : t(key, params);
   // The edge names the state in a word. The sentence is said here when it
   // says more than that word, and not beside a fill, which says it with its
   // figures.

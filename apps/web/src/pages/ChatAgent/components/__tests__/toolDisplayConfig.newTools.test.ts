@@ -6,6 +6,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { Wrench } from 'lucide-react';
+import type { TFn } from '@/lib/elapsed';
 import enUS from '@/locales/en-US.json';
 import zhCN from '@/locales/zh-CN.json';
 import {
@@ -38,7 +39,7 @@ const TOOLS = [
   'manage_chart_annotations',
 ] as const;
 
-const tIdentity = (key: string) => key;
+const tIdentity = ((key: string) => key) as unknown as TFn;
 
 const catalog = (catalogs: unknown, key: string): unknown => {
   const tool = (catalogs as { toolArtifact: { tool: Record<string, unknown> } }).toolArtifact.tool;

@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next';
 import { isUpstreamHint, RECONNECT_ACCOUNT_LINK, type StructuredError } from '@/utils/rateLimitError';
 import { claudeCodeRefusal } from '@/lib/claudeCode';
 import type { SSEEvent } from '../types';
@@ -11,11 +12,13 @@ import type { SSEEvent } from '../types';
  * and a reload both read it, so a failed turn shows the same card either way.
  */
 export function readStreamFailure(
-  event: SSEEvent, message: string, workspaceId: string, t: (key: string, opts?: Record<string, unknown>) => string,
+  event: SSEEvent, message: string, workspaceId: string, t: TFunction,
 ): StructuredError | undefined {
   if (event.type === 'claude_code_off') {
     const { link, messageKey, messageValues } = claudeCodeRefusal(event.reason, workspaceId, event.limit);
-    const worded = messageKey ? t(messageKey, messageValues) : message;
+    const worded = messageKey
+      ? messageValues === undefined ? t(messageKey) : t(messageKey, messageValues)
+      : message;
     if (link) return { message: worded, links: [link] };
     if (messageKey) return { message: worded };
   }

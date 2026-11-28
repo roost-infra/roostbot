@@ -1,3 +1,4 @@
+/* global process, console -- Node globals; this root scratch script is outside the node-globals block for scripts/ */
 import { chromium } from '@playwright/test';
 const url = process.argv[2]; const out = process.argv[3];
 const b = await chromium.launch({ channel: 'chrome', headless: true });

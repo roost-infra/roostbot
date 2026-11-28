@@ -1,4 +1,5 @@
 import type React from 'react';
+import type { TFunction } from 'i18next';
 import { AlertCircle, CheckCircle2, KeyRound, ShieldCheck } from 'lucide-react';
 import type { McpCheckVerdict, McpProbeResult, ProbeVerdict } from '../../utils/api';
 
@@ -173,7 +174,7 @@ export function verdictWireLabelKey(result: McpProbeResult): string {
  */
 export function verdictDetail(
   result: McpProbeResult,
-  t: (key: string, opts?: Record<string, unknown>) => string,
+  t: TFunction,
 ): string {
   const { detail } = VERDICT_UI[result.verdict] ?? VERDICT_UI.unreachable;
   if (detail === 'tools') {

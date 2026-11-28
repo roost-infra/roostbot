@@ -9,6 +9,7 @@ import { filePathOf } from './groupFileToolRuns';
 import { classifyAgentPath } from '../../utils/agentPaths';
 import { RunningTitle, RowIcon, FailedIconBadge } from './ActivityRowParts';
 import { SwapCell } from '@/components/ui/crossfade';
+import type { TFn } from '@/lib/elapsed';
 import type { ToolActivityItem, PreparingCall } from './activityTypes';
 import { ToolCallCommandState } from '../commands/CommandState';
 import { isCommandTool } from '../commands/commandWords';
@@ -19,7 +20,7 @@ const RUNNING_VERB_KEY: Record<string, string> = { Read: 'read', Edit: 'edit', W
  *  present-tense verb beside the same pill its settled row will keep, so the
  *  settle changes one word and nothing moves. Anything else shows the full
  *  running phrase the live zone uses. */
-function runningLine(item: ToolActivityItem, t: (key: string) => string): { verb: string; pill: string | null } {
+function runningLine(item: ToolActivityItem, t: TFn): { verb: string; pill: string | null } {
   const verbKey = RUNNING_VERB_KEY[item.toolName || ''];
   const filePath = verbKey ? filePathOf(item) : null;
   if (verbKey && filePath && classifyAgentPath(filePath, item.root).kind === 'file') {

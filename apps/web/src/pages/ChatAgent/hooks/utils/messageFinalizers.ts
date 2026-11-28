@@ -4,6 +4,7 @@
  * module scope (W1).
  */
 
+import type { TFunction } from 'i18next';
 import type { ChatMessage, AssistantMessage, ModelFallbackNotice, NotificationSegment } from '@/types/chat';
 import type { TodoItem } from '@/types/sse';
 import { INTERRUPT_CARD_BUCKETS } from '../../session/interrupts/buckets';
@@ -33,7 +34,7 @@ function collectRenderedInterruptIds(messages: ChatMessage[]): Set<string> {
  */
 function buildModelFallbackSegment(
   event: Record<string, unknown>,
-  t: (key: string, opts?: Record<string, unknown>) => string,
+  t: TFunction,
   order: number,
 ): NotificationSegment {
   const errText = typeof event.error === 'string' ? event.error.trim() : '';

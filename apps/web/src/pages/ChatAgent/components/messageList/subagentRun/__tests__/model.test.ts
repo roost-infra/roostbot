@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SubagentTaskRecord } from '@/types/chat';
+import type { TFn } from '@/lib/elapsed';
 import type { SubagentTelemetry } from '../../../../session/subagents/resolveSubagentTelemetry';
 import {
   describeMember,
@@ -21,7 +22,7 @@ const view = (over: Partial<SubagentRowView>): SubagentRowView => ({
   id: 'a', type: 'research', kind: 'done', rawStatus: 'completed', title: '', fullTitle: '', detail: '',
   live: LIVE_KINDS.has(over.kind ?? 'done'), ...over,
 });
-const t = (key: string) => key;
+const t = ((key: string) => key) as unknown as TFn;
 
 describe('describeMember', () => {
   it('reads a running task as working where telemetry does not follow runs', () => {

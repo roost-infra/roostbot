@@ -8,6 +8,7 @@
  * and otherwise on the deployment, which bills credits on a hosted account
  * and spends its own key on a self-hosted one.
  */
+import type { TFunction } from 'i18next';
 import { isPlatformMode } from '@/config/hostMode';
 import { CLAUDE_CODE } from '@/lib/claudeCode';
 import type { ConfiguredProvider } from '@/hooks/useConfiguredProviders';
@@ -63,7 +64,7 @@ const PAYER_LABEL_KEYS = {
  *  Claude Code is named alone: it runs on the setup token kept for it on the
  *  server, not on a plan the user connects in Settings. */
 export function payerLabel(
-  t: (key: string, opts?: Record<string, unknown>) => string,
+  t: TFunction,
   payer: Payer,
   planName?: (provider: string) => string | undefined,
 ): string {

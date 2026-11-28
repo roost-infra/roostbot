@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Mock } from 'vitest';
+import type { TFunction } from 'i18next';
 
 vi.mock('../../../utils/api', () => ({
   getSubagentTaskHistory: vi.fn(),
@@ -33,7 +34,7 @@ describe('hydrateTaskTranscript', () => {
     });
     const ghost = subagentHistory.get();
     const ghostEntry = ghost.entries['task:ch1'];
-    const rt = { t: (k: string) => k, subagentHistory, subagentStateRefsRef: { current: {} } };
+    const rt = { t: ((k: string) => k) as unknown as TFunction, subagentHistory, subagentStateRefsRef: { current: {} } };
 
     const view = await hydrateTaskTranscript(rt, 'thread-1', 'task:ch1');
 
@@ -55,7 +56,7 @@ describe('hydrateTaskTranscript', () => {
       ],
     });
     const subagentHistory = createSubagentHistoryStore(() => {});
-    const rt = { t: (k: string) => k, subagentHistory, subagentStateRefsRef: { current: {} } };
+    const rt = { t: ((k: string) => k) as unknown as TFunction, subagentHistory, subagentStateRefsRef: { current: {} } };
 
     const view = await hydrateTaskTranscript(rt, 'thread-1', 'task:bad', { status: 'failed' });
 

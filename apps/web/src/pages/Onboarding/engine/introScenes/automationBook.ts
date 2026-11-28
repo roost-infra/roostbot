@@ -115,7 +115,7 @@ export function useBook(now = NOW) {
     ago: (d: Date) => relativeTime(d, locale, now),
     upcoming: (d: Date) => formatUpcoming(d, locale, now),
     moment: (d: Date) => formatDateTimeShort(d, locale),
-    took: (ms: number) => formatTook(ms, (key, opts) => t(key, opts)),
+    took: (ms: number) => formatTook(ms, t),
     deliverTo: t('automation.deliverToDm', { app: t('automation.deliverToSlack') }),
   };
 }

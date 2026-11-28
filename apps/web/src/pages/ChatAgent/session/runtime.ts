@@ -29,6 +29,7 @@
  */
 
 import type React from 'react';
+import type { TFunction } from 'i18next';
 import type { BrowserUse } from './stream/browserUse';
 import type {
   SetMessages, TokenUsage, PendingInterrupt, OffloadBatch, SSEEvent,
@@ -47,7 +48,9 @@ import type { ChatMessage } from '@/types/chat';
 /** Mutable ref container (matches both useRef cells and hand-built refs). */
 type Ref<T> = { current: T };
 
-type Translate = (key: string, opts?: Record<string, unknown>) => string;
+// i18next's own type: v27 rejects `undefined` where a lookalike signature
+// allowed it, and a real `t` is no longer assignable to that lookalike.
+type Translate = TFunction;
 
 /**
  * Subagent lane (carve A): history projection, mux sink/settlement, terminal

@@ -15,9 +15,6 @@ updates:
     # 已知 breaking、需要专门适配的包：不让 dependabot 每周重开注定红的 PR。
     # 专项 issue 修完后从这里删掉。
     ignore:
-      # TFunction 签名收紧，约 30 处 TFn 需要集中改
-      - dependency-name: i18next
-      - dependency-name: react-i18next
       # 动画 API + 视觉回归
       - dependency-name: framer-motion
       # 这三个一起升级，正好配合修 vitest 基线红
