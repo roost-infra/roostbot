@@ -4,6 +4,8 @@ import { FileText, ImageIcon, Ruler, SquareDashedMousePointer } from 'lucide-rea
 import type { WidgetContextPreviewShape } from '@/pages/Dashboard/widgets/framework/WidgetContextPreview';
 import { WidgetContextDeck } from '@/pages/Dashboard/widgets/framework/WidgetContextDeck';
 import { SelectionContextPreview, type SelectionPreviewShape } from '../SelectionContextPreview';
+import WorkspaceImage from '../WorkspaceImage';
+import ImageLightbox from '../ImageLightbox';
 import { selectionPriceBounds } from '../../utils/selectionBounds';
 
 /* --- Attachment helpers --- */
@@ -24,6 +26,12 @@ export interface AttachmentData {
   preview?: string;
   dataUrl?: string;
   url?: string;
+  /**
+   * Workspace-relative path of a replayed upload (`.agents/uploads/<uuid>.png`).
+   * A raw `<img src="/api/v1/...">` sends no Bearer, so this is what the card
+   * reads back through the authenticated workspace file route.
+   */
+  path?: string;
   [key: string]: unknown;
 }
 
@@ -138,24 +146,57 @@ export function InlineSelectionCards({ selections }: { selections: SelectionPrev
 /**
  * AttachmentCard -- 96x96 preview card matching FilePreviewCard styling.
  * Handles both live attachments (with preview/dataUrl) and history
- * attachments (name/type/size only).
+ * attachments (a workspace path, or name/type/size only).
+ *
+ * A replayed screenshot carries only a reference: its bytes are read back
+ * through the authenticated workspace route, so `<img src>` alone (no Bearer)
+ * would leave the card empty. Clicking an image opens it full size.
  */
 export function AttachmentCard({ attachment }: AttachmentCardProps): React.ReactElement {
   const att = attachment;
   const isImage = att.type?.startsWith('image/') || att.type === 'image';
-  const hasPreview = att.dataUrl || att.url || att.preview;
+  const previewSrc = att.dataUrl || att.url || att.preview;
   const ext = att.name?.split('.').pop() || '';
+  const [zoomed, setZoomed] = useState(false);
 
-  if (isImage && hasPreview) {
+  if (isImage && (att.path || previewSrc)) {
+    const boxStyle = { border: '1px solid var(--color-border-muted)', background: 'var(--color-bg-input)' };
     return (
-      <div className="relative group shrink-0 w-24 h-24 rounded-xl overflow-hidden" style={{ border: '1px solid var(--color-border-muted)', background: 'var(--color-bg-input)' }}>
-        <img src={att.dataUrl || att.url || att.preview} alt={att.name} className="w-full h-full object-cover" />
-        <div className="absolute inset-0 bg-black/20" />
-      </div>
+      <>
+        <div
+          className="relative group shrink-0 w-24 h-24 rounded-xl overflow-hidden"
+          style={boxStyle}
+        >
+          {att.path ? (
+            <WorkspaceImage
+              src={att.path}
+              alt={att.name}
+              thumbnail
+              className="w-full h-full object-cover cursor-pointer"
+              style={{ margin: 0, maxWidth: '100%', height: '100%' }}
+            />
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setZoomed(true)}
+                className="w-full h-full"
+                title={att.name}
+              >
+                <img src={previewSrc} alt={att.name} className="w-full h-full object-cover" />
+              </button>
+              <div className="absolute inset-0 bg-black/20 pointer-events-none" />
+            </>
+          )}
+        </div>
+        {!att.path && previewSrc && (
+          <ImageLightbox src={previewSrc} alt={att.name} open={zoomed} onClose={() => setZoomed(false)} />
+        )}
+      </>
     );
   }
 
-  if (isImage && !hasPreview) {
+  if (isImage && !(att.path || previewSrc)) {
     // History image -- no thumbnail available, show placeholder
     return (
       <div className="relative shrink-0 w-24 h-24 rounded-xl overflow-hidden" style={{ border: '1px solid var(--color-border-muted)', background: 'var(--color-bg-input)' }}>

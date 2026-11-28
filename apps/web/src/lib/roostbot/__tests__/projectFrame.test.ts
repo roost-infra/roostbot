@@ -259,3 +259,37 @@ describe('forward compatibility', () => {
     expect(everything).not.toContain('thread_created');
   });
 });
+
+describe('user message images', () => {
+  const image = {
+    id: '019a-image',
+    media_type: 'image/jpeg',
+    path: '.agents/uploads/019a-image.jpg',
+    url: '/api/v1/workspaces/ws-1/files/download?path=.agents/uploads/019a-image.jpg',
+    description: '',
+  };
+
+  it('carries the image reference on the live event too', () => {
+    const [event] = projectFrame(frame(21, 'item_completed', {
+      item: item('user_message', { text: '看这张图', images: [image] }),
+    }));
+    expect(event).toMatchObject({
+      event: 'user_message',
+      content: '看这张图',
+      metadata: {
+        attachments: [{
+          name: '019a-image.jpg',
+          type: 'image/jpeg',
+          path: image.path,
+          url: image.url,
+        }],
+      },
+    });
+  });
+
+  it('stays silent for the empty image list the wire omits', () => {
+    const [event] = projectFrame(frame(22, 'item_completed', { item: item('user_message', { text: 'hi' }) }));
+    expect(event).toMatchObject({ event: 'user_message', content: 'hi' });
+    expect(event.metadata).toBeUndefined();
+  });
+});

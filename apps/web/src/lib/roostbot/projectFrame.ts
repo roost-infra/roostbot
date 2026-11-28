@@ -23,6 +23,7 @@ import {
   todoUpdate,
   toolCalls,
   toolResult,
+  userMessage,
   workflowStatus,
   type FrontendEvent,
 } from './events';
@@ -201,7 +202,9 @@ function projectItem(frame: RoostbotFrameWithEvent, notification: string): Front
       return typeof decision === 'string' && decision.length > 0 ? [] : [approvalInterrupt(item)];
     }
     case 'user_message':
-      return open ? [] : [{ event: 'user_message', content: asString(item.text) ?? '', role: 'user' }];
+      // 图片引用随事件走：`metadata.attachments` 是历史回放处理器恢复缩略图的
+      // 字段，实时 steer 落库后刷新也要靠同一条形状（见 `events.userMessage`）。
+      return open ? [] : [userMessage(item)];
     case 'error':
       return open ? [] : [errorEvent(asString(item.message) ?? '')];
     case 'plan':
