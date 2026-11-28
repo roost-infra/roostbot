@@ -565,43 +565,25 @@ async fn always_on_respects_plan_quota() {
 // ---------------------------------------------------------------- 2. 桌面 / SSH 校验
 
 #[tokio::test]
-async fn desktop_endpoints_are_501() {
+async fn browser_quality_is_still_unsupported() {
+    // 桌面 5 条已在 `feat/desktop-p1` 落地真实现（会话/抢占/截图），
+    // 不再断言 501；只有 browser-quality 仍按"不建伪实现"返回 501。
     let harness = Harness::new();
-    let computer = harness
-        .create_ok(ALICE, json!({ "name": "桌面", "kind": "docker" }))
+    let (created, body) = harness
+        .create(ALICE, json!({ "name": "browser", "kind": "docker" }))
         .await;
-    let id = computer["id"].as_str().unwrap();
-    let cases = [
-        (
-            Method::GET,
-            format!("/api/v1/computers/{id}/desktop/sessions"),
-        ),
-        (
-            Method::POST,
-            format!("/api/v1/computers/{id}/desktop/session"),
-        ),
-        (
-            Method::DELETE,
-            format!("/api/v1/computers/{id}/desktop/session/sess-1"),
-        ),
-        (
-            Method::POST,
-            format!("/api/v1/computers/{id}/desktop/takeover"),
-        ),
-        (
-            Method::POST,
-            format!("/api/v1/computers/{id}/desktop/screenshot"),
-        ),
-        (
-            Method::POST,
-            format!("/api/v1/computers/{id}/browser-quality"),
-        ),
-    ];
-    for (method, uri) in cases {
-        let (status, body) = harness.send(method.as_str(), &uri, ALICE, None).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri} 必须 501");
-        assert_eq!(code(&body), "desktop_unsupported");
-    }
+    assert_eq!(created, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().expect("创建应回 id").to_owned();
+    let (status, body) = harness
+        .send(
+            Method::POST.as_str(),
+            &format!("/api/v1/computers/{id}/browser-quality"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(code(&body), "desktop_unsupported");
 }
 
 #[tokio::test]
