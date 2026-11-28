@@ -54,16 +54,21 @@ pub struct PageCursor {
 #[derive(Debug, Clone, Default)]
 pub struct StoredPage {
     pub thread: Option<Thread>,
+    /// 置顶（`threads.pinned`）。`GET /threads/{id}` 的顶层 `is_pinned` 用它。
+    pub pinned: bool,
     pub items: Vec<Item>,
     pub next_cursor: Option<u64>,
     pub prev_cursor: Option<u64>,
 }
 
-/// 列表行：线程本身 + 生命周期列（协议 `Thread` 不带归档/删除状态）。
+/// 列表行：线程本身 + 生命周期列（协议 `Thread` 不带归档/删除/置顶状态）。
 #[derive(Debug, Clone)]
 pub struct ThreadSummary {
     pub thread: Thread,
     pub archived: bool,
+    /// 置顶（`threads.pinned`，迁移 `0044`）。协议 `Thread` 不带它，由
+    /// `thread_json()` 补到顶层 `is_pinned`。
+    pub pinned: bool,
 }
 
 /// 软删的三种结果。调用方据此决定 204 / 409 / 404。
@@ -277,12 +282,14 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
         archived: bool,
     ) -> Result<Vec<ThreadSummary>, StoreError>;
 
-    /// 改标题 / 归档。`title` 三态：`None` 不改、`Some(None)` 清空、`Some(Some)` 写入。
+    /// 改标题 / 归档 / 置顶。`title` 三态：`None` 不改、`Some(None)` 清空、`Some(Some)` 写入；
+    /// `archived` / `pinned` 为 `None` 时保持原值。
     async fn update_thread(
         &self,
         thread_id: ThreadId,
         title: Option<Option<String>>,
         archived: Option<bool>,
+        pinned: Option<bool>,
     ) -> Result<ThreadSummary, StoreError>;
 
     /// 软删；有 running 回合时返回 [`DeleteOutcome::Busy`]。

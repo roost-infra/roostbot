@@ -227,16 +227,15 @@ pub struct ModelChoice {
     pub from_bot: bool,
 }
 
-/// 模型优先级：**bot 的 model > 线程设置 > 请求 > 目录默认**。
+/// 模型优先级：**bot 的 model > 请求 > 线程设置 > 目录默认**。
 ///
 /// 语义是"以谁的身份跑"：身份带模型，所以 bot 定了模型时，线程设置与请求里的
-/// model 都被它盖过（请求被忽略，记一条 debug 日志——那不是线程设置，谈不上
-/// "线程模型不可变"）。
+/// model 都被它盖过（请求被忽略，记一条 debug 日志）。
 ///
-/// 反过来，`from_bot = false` 时调用方要把 `selected` 落进线程设置：线程级 model
-/// 仍然**不可改**（`ApiError::ModelImmutable` 管的是这一层）。这就是两类模型的
-/// 区别：换掉 bot 的 model（`PATCH /bots/{id}`）下一回合就生效，不算"改线程"；
-/// 给线程换模型仍然只有"新线程"这一条路。
+/// 反过来，`from_bot = false` 时调用方要把 `selected` 落进线程设置；请求里显式
+/// 给了 model 就是"切换线程模型"（issue #30），下一次发送没给请求就以线程设置为准。
+/// 两类模型的区别：换掉 bot 的 model（`PATCH /bots/{id}`）下一回合就生效，不算
+/// "改线程"；线程自己的 model 只能通过请求或 `PATCH /threads/{id}` 改。
 #[must_use]
 pub fn choose_model(
     bot: Option<&Bot>,

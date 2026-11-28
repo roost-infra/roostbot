@@ -254,6 +254,19 @@ async fn thread_json(
     value["thread_id"] = json!(summary.thread.id.to_string());
     value["archived"] = json!(summary.archived);
     value["last_seen_item_seq"] = json!(seen);
+    // 前端 `Thread` 的顶层字段（apps/web/src/types/api.ts，issue #30）：
+    // 协议对象把它们放在 `settings` 里，这里再补一份顶层视图；**不删**
+    // `settings`，旧消费方仍然读那一份。
+    let settings = &summary.thread.settings;
+    value["llm_model"] = json!(settings.model);
+    value["subagents_allowed"] = json!(settings.subagents_allowed);
+    value["reasoning_effort"] = json!(settings.reasoning_effort);
+    value["fast_mode"] = json!(settings.fast_mode);
+    value["is_pinned"] = json!(summary.pinned);
+    // 明确 `false`：我们没有 dsalpha 的"跨 provider 把上下文加密成只有对方能读
+    // 的摘要"这一步（summary_handoff），换模型不需要前端等一个交棒回合。
+    // 不写这个键会让前端在部分模型切换上等一个永远不会来的完成帧。
+    value["summary_handoff"] = json!(false);
     Ok(value)
 }
 
@@ -358,7 +371,7 @@ pub struct CreateThreadBody {
     pub workspace_id: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    /// 只在创建时选定；之后不可改（与 `start_turn` 的不可变语义一致）。
+    /// 创建时的初始模型；之后可以通过 PATCH 或带 `model` 的发送切换（issue #30）。
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -417,6 +430,7 @@ pub async fn create_thread(
     let summary = ThreadSummary {
         thread,
         archived: false,
+        pinned: false,
     };
     let mut response = (
         StatusCode::CREATED,
@@ -436,23 +450,78 @@ pub async fn create_thread(
 /// 三态必须用 `Option<Option<T>>` 表达（serde 没有别的形状能区分「字段缺失」
 /// 与「显式 null」），clippy 的 `option_option` 在此是误报。
 #[allow(clippy::option_option)]
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<String>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// `PATCH /api/v1/threads/{id}` 的可编辑字段（issue #30）。
+///
+/// **三态**：键缺失 = 不改；显式 `null` = 回到默认（`settings` 里删掉该键）；
+/// 值 = 写入。`title` 的 `null` 是清空标题（与 dsalpha 一致），不是"回默认"。
+///
+/// 布尔字段（`archived` / `is_pinned`）没有"回默认"语义，所以用普通
+/// `Option<bool>`：缺失与 `null` 都是不改。
 #[derive(Debug, Default, Deserialize)]
 pub struct PatchThreadBody {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub title: Option<Option<String>>,
     #[serde(default)]
     pub archived: Option<bool>,
-    // 模型刻意不在字段里：换模型 = 新线程（与 start_turn 的 409 语义一致）。
+    #[serde(default)]
+    pub is_pinned: Option<bool>,
+    /// 线程模型。`null` = 回到目录默认；非 null 必须在模型目录里可解析。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub llm_model: Option<Option<String>>,
+    /// `llm_model` 的别名（dsalpha 的请求体叫 `llm_model`，旧前端可能叫 `model`）。
+    /// 两个都给时以 `llm_model` 为准。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub subagents_allowed: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub fast_mode: Option<Option<bool>>,
 }
 
-/// `PATCH /api/v1/threads/{id}`：改标题 / 归档。
+impl PatchThreadBody {
+    fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.archived.is_none()
+            && self.is_pinned.is_none()
+            && self.llm_model.is_none()
+            && self.model.is_none()
+            && self.subagents_allowed.is_none()
+            && self.reasoning_effort.is_none()
+            && self.fast_mode.is_none()
+    }
+}
+
+/// 校验 PATCH 里的模型 key：与起回合同一套目录解析（含套餐 / provider / 密钥），
+/// 失败映射成 400 `model_unavailable`。返回 trim 过的 key。
+async fn validated_model(
+    state: &AppState,
+    principal: &Principal,
+    raw: &str,
+) -> Result<String, ApiError> {
+    let key = raw.trim();
+    let plan = plan_tier(state.stores.user.as_ref(), principal).await;
+    state
+        .catalog
+        .resolve_for_provider(key, plan, None)
+        .map_err(|err| crate::turn::model_unavailable(key, &err))?;
+    Ok(key.to_owned())
+}
+
+/// `PATCH /api/v1/threads/{id}`：改标题 / 归档 / 置顶 / 模型 / 调优字段。
+///
+/// 只有**显式出现**的键才写；`null` 对 `settings` 里的字段表示回到默认。
+/// 全空 body 是 400：一个什么都没改的 PATCH 通常是客户端 bug，静默 200 会让它
+/// 更难发现（dsalpha 也回 400）。
 pub async fn patch_thread(
     State(state): State<AppState>,
     principal: Principal,
@@ -461,21 +530,71 @@ pub async fn patch_thread(
 ) -> Result<Json<Value>, ApiError> {
     let thread_id = parse_thread_id(&raw_thread)?;
     owned_thread_id(&state, &principal, &thread_id).await?;
+    if body.is_empty() {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "empty_patch",
+            "message": "PATCH 至少要带一个可编辑字段",
+        })));
+    }
 
     let title = body.title.map(|title| {
         title
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     });
+    // `llm_model` 优先；显式 null 也算"出现"（回默认），不能被别名盖掉。
+    let model_update = if body.llm_model.is_some() {
+        body.llm_model
+    } else {
+        body.model
+    };
+    let model_update = match model_update {
+        Some(Some(raw)) => Some(Some(validated_model(&state, &principal, &raw).await?)),
+        Some(None) => Some(None),
+        None => None,
+    };
+    let reasoning_effort = body.reasoning_effort.map(|value| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    });
+
     let summary = state
         .stores
         .thread
-        .update_thread(thread_id, title, body.archived)
+        .update_thread(thread_id, title, body.archived, body.is_pinned)
         .await
         .map_err(|err| match err {
             StoreError::NotFound(_) => thread_not_found(thread_id),
             other => other.into(),
         })?;
+
+    let mut settings = summary.thread.settings.clone();
+    if let Some(model) = model_update {
+        settings.model = model;
+    }
+    if let Some(allowed) = body.subagents_allowed {
+        settings.subagents_allowed = allowed;
+    }
+    if let Some(effort) = reasoning_effort {
+        settings.reasoning_effort = effort;
+    }
+    if let Some(fast) = body.fast_mode {
+        settings.fast_mode = fast;
+    }
+    if settings != summary.thread.settings {
+        state
+            .stores
+            .thread
+            .set_settings(thread_id, settings.clone())
+            .await
+            .map_err(|err| match err {
+                StoreError::NotFound(_) => thread_not_found(thread_id),
+                other => other.into(),
+            })?;
+    }
+    let mut summary = summary;
+    summary.thread.settings = settings;
     Ok(Json(thread_json(&state, &principal, &summary).await?))
 }
 
@@ -1921,5 +2040,307 @@ mod tests {
         assert!(body["share_token"].as_str().is_some_and(|t| !t.is_empty()));
         // v1 不落地按链接的文件权限：请求里的 true 不会回显成已生效。
         assert_eq!(body["permissions"]["allow_files"], false);
+    }
+
+    // ------------------------------------------------------- issue #30：可编辑字段
+
+    const TUNING_CATALOG: &str = r#"
+    {
+      "default": "echo",
+      "providers": {
+        "local": {"base_url": "", "api_key_env": "UNUSED"}
+      },
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]},
+        {"key":"reasoner","display_name":"Reasoner","provider":"local","model_id":"reasoner",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":["high"]}
+      ]
+    }
+    "#;
+
+    fn state_with_catalog() -> AppState {
+        AppState::builder(settings(), None)
+            .with_catalog(Arc::new(
+                crate::catalog::ModelCatalog::from_json(TUNING_CATALOG).expect("测试目录合法"),
+            ))
+            .build()
+    }
+
+    async fn fixture_with_catalog() -> (AppState, Principal, ThreadId) {
+        let state = state_with_catalog();
+        let principal = Principal {
+            user_id: USER.to_owned(),
+        };
+        let workspace = ensure_home_workspace(&state, &principal)
+            .await
+            .expect("home 工作区");
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: Some("原标题".to_owned()),
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                &principal.user_id,
+            )
+            .await
+            .expect("建线程");
+        (state, principal, thread_id)
+    }
+
+    async fn patch_json(state: &AppState, uri: &str, body: &str) -> axum::response::Response {
+        crate::router::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(uri)
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .expect("请求")
+    }
+
+    async fn stored_settings(state: &AppState, thread_id: ThreadId) -> ThreadSettings {
+        state
+            .stores
+            .thread
+            .load(thread_id)
+            .await
+            .expect("读线程")
+            .thread
+            .expect("线程存在")
+            .settings
+    }
+
+    #[tokio::test]
+    async fn patch_only_llm_model_changes_only_the_model() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let response = patch_json(
+            &state,
+            &format!("/api/v1/threads/{thread_id}"),
+            r#"{"llm_model":"reasoner"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["llm_model"], "reasoner");
+        assert_eq!(body["settings"]["model"], "reasoner");
+        assert_eq!(body["title"], "原标题", "没出现的键不能改");
+        assert_eq!(body["archived"], false);
+        assert_eq!(body["is_pinned"], false);
+        assert_eq!(
+            stored_settings(&state, thread_id).await.model.as_deref(),
+            Some("reasoner")
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_only_title_keeps_the_model() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let first = patch_json(
+            &state,
+            &format!("/api/v1/threads/{thread_id}"),
+            r#"{"llm_model":"reasoner"}"#,
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let response = patch_json(
+            &state,
+            &format!("/api/v1/threads/{thread_id}"),
+            r#"{"title":"新标题"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["title"], "新标题");
+        assert_eq!(body["llm_model"], "reasoner", "只改标题不能动模型");
+        assert_eq!(body["settings"]["model"], "reasoner");
+    }
+
+    #[tokio::test]
+    async fn patch_null_llm_model_returns_to_default() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let uri = format!("/api/v1/threads/{thread_id}");
+        assert_eq!(
+            patch_json(&state, &uri, r#"{"llm_model":"reasoner"}"#)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let response = patch_json(&state, &uri, r#"{"llm_model":null}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["llm_model"], Value::Null);
+        assert!(
+            body["settings"].get("model").is_none(),
+            "null = 从 settings 里删掉该键: {body}"
+        );
+        assert_eq!(
+            stored_settings(&state, thread_id).await.model,
+            None,
+            "存储里也回到默认"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_unknown_model_is_400_model_unavailable() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let response = patch_json(
+            &state,
+            &format!("/api/v1/threads/{thread_id}"),
+            r#"{"llm_model":"nope"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["detail"]["code"], "model_unavailable");
+        assert_eq!(body["detail"]["model"], "nope");
+        assert_eq!(
+            stored_settings(&state, thread_id).await.model,
+            None,
+            "被拒的 PATCH 不留写入"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_empty_body_is_400() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let response = patch_json(&state, &format!("/api/v1/threads/{thread_id}"), "{}").await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["detail"]["code"], "empty_patch");
+    }
+
+    #[tokio::test]
+    async fn patch_accepts_model_as_an_alias() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let uri = format!("/api/v1/threads/{thread_id}");
+        let response = patch_json(&state, &uri, r#"{"model":"reasoner"}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["llm_model"], "reasoner");
+
+        // 两个都给时 `llm_model` 优先（别名的值是误导）。
+        let response = patch_json(&state, &uri, r#"{"llm_model":"echo","model":"reasoner"}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["llm_model"], "echo");
+    }
+
+    #[tokio::test]
+    async fn patch_tuning_fields_roundtrip_and_null_clears_them() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let uri = format!("/api/v1/threads/{thread_id}");
+        let response = patch_json(
+            &state,
+            &uri,
+            r#"{"subagents_allowed":true,"reasoning_effort":"high","fast_mode":false}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["subagents_allowed"], true);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["fast_mode"], false);
+        assert_eq!(body["settings"]["subagents_allowed"], true);
+        assert_eq!(body["settings"]["reasoning_effort"], "high");
+        assert_eq!(body["settings"]["fast_mode"], false);
+
+        let response = patch_json(
+            &state,
+            &uri,
+            r#"{"subagents_allowed":null,"reasoning_effort":null,"fast_mode":null}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["subagents_allowed"], Value::Null);
+        assert_eq!(body["reasoning_effort"], Value::Null);
+        assert_eq!(body["fast_mode"], Value::Null);
+        let stored = stored_settings(&state, thread_id).await;
+        assert_eq!(stored.subagents_allowed, None);
+        assert_eq!(stored.reasoning_effort, None);
+        assert_eq!(stored.fast_mode, None);
+    }
+
+    #[tokio::test]
+    async fn patch_is_pinned_roundtrips_through_the_list() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let uri = format!("/api/v1/threads/{thread_id}");
+        let response = patch_json(&state, &uri, r#"{"is_pinned":true}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["is_pinned"], true);
+
+        let list = get(&state, "/api/v1/threads").await;
+        assert_eq!(list.status(), StatusCode::OK);
+        let body = body_json(list).await;
+        let row = body["threads"]
+            .as_array()
+            .expect("threads 是数组")
+            .iter()
+            .find(|row| row["thread_id"] == thread_id.to_string())
+            .expect("列表里应有这条线程");
+        assert_eq!(row["is_pinned"], true);
+        assert_eq!(row["llm_model"], Value::Null);
+
+        let response = patch_json(&state, &uri, r#"{"is_pinned":false}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["is_pinned"], false);
+    }
+
+    #[tokio::test]
+    async fn thread_json_exposes_the_frontend_top_level_fields() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let response = get(&state, "/api/v1/threads").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let row = body["threads"]
+            .as_array()
+            .expect("threads 是数组")
+            .iter()
+            .find(|row| row["thread_id"] == thread_id.to_string())
+            .expect("列表里应有这条线程");
+        assert_eq!(row["llm_model"], Value::Null, "没有模型时显式 null");
+        assert_eq!(row["subagents_allowed"], Value::Null);
+        assert_eq!(row["reasoning_effort"], Value::Null);
+        assert_eq!(row["fast_mode"], Value::Null);
+        assert_eq!(row["is_pinned"], false);
+        assert_eq!(row["summary_handoff"], false);
+        assert!(row["settings"].is_object(), "旧消费方仍读 settings");
+        assert_eq!(row["id"], thread_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn thread_detail_exposes_the_same_top_level_fields() {
+        let (state, _, thread_id) = fixture_with_catalog().await;
+        let uri = format!("/api/v1/threads/{thread_id}");
+        assert_eq!(
+            patch_json(
+                &state,
+                &uri,
+                r#"{"llm_model":"reasoner","reasoning_effort":"high"}"#
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let response = get(&state, &uri).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["llm_model"], "reasoner");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["is_pinned"], false);
+        assert_eq!(body["summary_handoff"], false);
+        assert_eq!(body["thread"]["settings"]["model"], "reasoner");
     }
 }

@@ -69,6 +69,7 @@ fn summary_from_row(row: &roostbot_db::repo::threads::ThreadRow) -> ThreadSummar
     ThreadSummary {
         thread: thread_from_row(row),
         archived: row.archived_at.is_some(),
+        pinned: row.pinned,
     }
 }
 
@@ -177,6 +178,7 @@ impl ThreadStore for PgThreadStore {
         );
         Ok(StoredPage {
             thread: Some(thread_from_row(&row)),
+            pinned: row.pinned,
             items,
             next_cursor,
             prev_cursor,
@@ -360,8 +362,9 @@ impl ThreadStore for PgThreadStore {
         thread_id: ThreadId,
         title: Option<Option<String>>,
         archived: Option<bool>,
+        pinned: Option<bool>,
     ) -> Result<ThreadSummary, StoreError> {
-        let row = ThreadRepo::update(&self.pool, thread_id, title, archived)
+        let row = ThreadRepo::update(&self.pool, thread_id, title, archived, pinned)
             .await
             .map_err(|err| db_error(&err))?
             .ok_or(StoreError::NotFound(thread_id))?;

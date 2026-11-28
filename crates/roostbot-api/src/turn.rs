@@ -11,16 +11,18 @@
 //! analyst → Home 的 CoS（懒创建）→ 没有（legacy，照旧跑）。答案决定模型、工具面、
 //! 审批档与记忆范围；`paused` 的 bot 在这一步就 409，不写任何东西。
 //!
-//! ## 模型优先级（与 dsalpha 对齐）
+//! ## 模型优先级（issue #30 起可切换）
 //!
-//! `bot.model` > **线程设置** > 请求里的 `model` > 目录默认。
+//! `bot.model` > 请求里的 `model` > 线程设置 > 目录默认。
 //!
 //! - bot 带模型时：它**就是**这一轮的模型。线程设置与请求里的 model 都被盖过
 //!   （记一条 debug 日志），因为"以谁的身份跑"本来就包含模型；
-//! - bot 不带模型时：与批次 6 之前完全一样——首轮把请求（或默认）写进线程设置；
-//! - **线程级 model 仍然不可改**（[`ApiError::ModelImmutable`]）：换模型 = 新线程，
-//!   上下文语义不同。bot 的 model 不属于这条约束：`PATCH /bots/{id}` 改了它，
-//!   **下一回合就生效**，因为身份不写回线程设置（见 [`crate::bot_resolver::choose_model`]）。
+//! - bot 不带模型时：请求里显式给了 `model` 就以它为准，并写回线程设置
+//!   （换模型不再需要新线程）；没给就沿用线程设置；都没有用目录默认。
+//!   校验与写入都在本函数内完成（目录解析失败 = 400 `model_unavailable`，
+//!   赢下并发准入后才落 `settings`）；
+//! - bot 的 model 不属于线程设置：`PATCH /bots/{id}` 改了它，**下一回合就生效**
+//!   （见 [`crate::bot_resolver::choose_model`]）。
 //!
 //! 边界：本函数只负责**接受**回合（202 / job 成功），引擎在后台跑；
 //! 调用方拿到的 `run_id` 可以用来查状态或订阅 SSE。
@@ -40,7 +42,8 @@ use crate::catalog::CatalogError;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// 起回合的输入。`model` 只在**首次**发消息时生效；线程选定后不可更改。
+/// 起回合的输入。`model` 是"这一轮用哪个模型"：显式给出时以它为准并写回线程
+/// 设置（issue #30，线程模型可切换）；没给时沿用线程设置。
 ///
 /// 例外：这一轮命中的 bot **带了模型**（批次 6b）时，请求里的 `model` 会被身份盖过
 /// （见模块文档的模型优先级）。
@@ -110,7 +113,7 @@ impl StartTurn {
         }
     }
 
-    /// 指定模型（只在首次发消息时生效；续跑沿用线程设置）。
+    /// 指定模型（显式给出时以它为准并写回线程设置；续跑沿用线程设置）。
     #[must_use]
     pub fn with_model(mut self, model: Option<String>) -> Self {
         self.model = model;
@@ -195,17 +198,10 @@ pub async fn start_turn_with_source(
         .as_ref()
         .and_then(|thread| thread.settings.model.clone());
 
-    // 线程级模型一旦选定就不可改：换模型 = 新线程（上下文语义不同）。
-    // bot 的 model 不在这一层：它是身份参数，见模块文档的优先级表。
-    if let (Some(current), Some(requested)) = (&current, &requested)
-        && current != requested
-    {
-        return Err(ApiError::ModelImmutable {
-            thread_id,
-            current: current.clone(),
-            requested: requested.clone(),
-        });
-    }
+    // issue #30：线程模型**可切换**。请求里的 `model` 与当前不同时以请求为准，
+    // 下面选中的模型会写回线程设置（借同一套目录解析 / 准入后再落库的路径，
+    // 被拒的请求不留写入）。bot 身份优先的规则不变：`choose_model` 在 bot 带
+    // 模型时忽略请求，此时 `from_bot = true`，模型仍不写进线程设置。
 
     // 这一轮**在哪个地方**跑：已存在的线程以自己的工作区为准（房间 / DM 线程挂在
     // home），新线程落在用户的 home。先定地方，再问身份——"地方的默认 bot"要它。
@@ -560,6 +556,8 @@ mod tests {
       },
       "models": [
         {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]},
+        {"key":"echo2","display_name":"Echo 2","provider":"local","model_id":"echo",
          "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]},
         {"key":"cloudy","display_name":"Cloudy","provider":"cloud","model_id":"cloudy",
          "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
@@ -956,5 +954,173 @@ mod tests {
         assert!(stored.turns.is_empty(), "被拒的回合不该落 turn");
         let bot = state.stores.bots.get_bot(bot.id).await.unwrap().unwrap();
         assert!(bot.primary_thread_id.is_none());
+    }
+
+    // ---------------------------------------------------- issue #30：发送时切换模型
+
+    #[derive(Debug, Default)]
+    struct RecordingFactory {
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl RecordingFactory {
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().expect("锁未被毒化").clone()
+        }
+    }
+
+    impl ModelFactory for RecordingFactory {
+        fn build(
+            &self,
+            resolved: &crate::catalog::ResolvedModel,
+        ) -> Result<Arc<dyn Model>, ModelError> {
+            self.seen
+                .lock()
+                .expect("锁未被毒化")
+                .push(resolved.key.clone());
+            Ok(Arc::new(EchoModel))
+        }
+    }
+
+    fn state_with_recording() -> (AppState, Arc<RecordingFactory>) {
+        let factory = Arc::new(RecordingFactory::default());
+        let state = AppState::builder(settings(), None)
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录合法"),
+            ))
+            .with_model_factory(factory.clone())
+            .build();
+        (state, factory)
+    }
+
+    async fn seed_thread_with_model(
+        state: &AppState,
+        user: &str,
+        model: Option<&str>,
+        bot_id: Option<BotId>,
+    ) -> ThreadId {
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::default(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id,
+                    settings: ThreadSettings {
+                        model: model.map(str::to_owned),
+                        ..ThreadSettings::default()
+                    },
+                    updated_at: String::new(),
+                },
+                user,
+            )
+            .await
+            .expect("建线程");
+        thread_id
+    }
+
+    /// 第二次发送带不同 model：以请求为准，写回线程设置，并且这一轮真的用它。
+    #[tokio::test]
+    async fn requested_model_switches_the_thread_and_runs_on_it() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        let thread_id = seed_thread_with_model(&state, user, Some("echo"), None).await;
+
+        start_turn(
+            &state,
+            StartTurn::user(thread_id, user.to_owned(), "换模型")
+                .with_model(Some("echo2".to_owned())),
+        )
+        .await
+        .expect("切换模型应被接受");
+
+        assert_eq!(factory.seen(), vec!["echo2".to_owned()], "这一轮用新模型");
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        assert_eq!(
+            stored.thread.unwrap().settings.model.as_deref(),
+            Some("echo2"),
+            "新模型写回线程设置"
+        );
+    }
+
+    /// 重复发送相同模型：行为不变（不额外掉模型、不报错）。
+    #[tokio::test]
+    async fn resending_the_same_model_keeps_the_thread_setting() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        let thread_id = seed_thread_with_model(&state, user, Some("echo"), None).await;
+
+        start_turn(
+            &state,
+            StartTurn::user(thread_id, user.to_owned(), "再说一次")
+                .with_model(Some("echo".to_owned())),
+        )
+        .await
+        .expect("相同模型应被接受");
+
+        assert_eq!(factory.seen(), vec!["echo".to_owned()]);
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        assert_eq!(
+            stored.thread.unwrap().settings.model.as_deref(),
+            Some("echo")
+        );
+    }
+
+    /// 请求里的模型不可解析：400 `model_unavailable`，且线程设置保持原模型。
+    #[tokio::test]
+    async fn unknown_requested_model_is_400_and_keeps_the_thread_setting() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        let thread_id = seed_thread_with_model(&state, user, Some("echo"), None).await;
+
+        let err = start_turn(
+            &state,
+            StartTurn::user(thread_id, user.to_owned(), "换到不存在的模型")
+                .with_model(Some("missing".to_owned())),
+        )
+        .await
+        .expect_err("未知模型必须拒绝");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.detail_json()["code"], "model_unavailable");
+        assert!(factory.seen().is_empty(), "校验失败前不构造模型");
+
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        assert_eq!(
+            stored.thread.unwrap().settings.model.as_deref(),
+            Some("echo")
+        );
+        assert!(stored.turns.is_empty(), "被拒的发送不落回合");
+    }
+
+    /// bot 身份带模型时，请求里的 model 不覆盖它，也不写进线程设置。
+    #[tokio::test]
+    async fn bot_identity_model_still_wins_over_the_requested_model() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        let mut bot = new_bot(user);
+        bot.model = Some("echo".to_owned());
+        let bot = state.stores.bots.create_bot(bot).await.expect("建 bot");
+        let thread_id =
+            seed_thread_with_model(&state, user, None, Some(BotId::from_uuid(bot.id))).await;
+
+        start_turn(
+            &state,
+            StartTurn::user(thread_id, user.to_owned(), "以 bot 的身份跑")
+                .with_model(Some("echo2".to_owned())),
+        )
+        .await
+        .expect("bot 线程应被接受");
+
+        assert_eq!(factory.seen(), vec!["echo".to_owned()], "身份模型优先");
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        assert_eq!(
+            stored.thread.unwrap().settings.model,
+            None,
+            "bot 的模型不属于线程设置"
+        );
     }
 }
