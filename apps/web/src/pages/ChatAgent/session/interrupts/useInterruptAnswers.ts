@@ -3,9 +3,14 @@
  * their own interrupt id and answer through the board, because parallel
  * interrupts must resume together in one batch. The workspace, start-question
  * and secretary cards still answer the single pending slot directly.
+ *
+ * Tool approvals are the exception: roostbot answers each approval row on its
+ * own (`POST /api/v1/approvals/{id}/answer`), so one click is one request and
+ * the rest of a batch stays clickable. The board is not involved.
  */
 
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
 import type { HitlDecisionBody, HitlResponseBody, HitlResumeEntry } from '@/types/api';
 import type { AssistantMessage, PTCAgentProposalState, ToolApprovalPosition } from '@/types/chat';
 import type { ReportBackWatch } from '../../hooks/useReportBackWatch';
@@ -13,12 +18,22 @@ import type { PendingInterrupt, SetMessages } from '../types';
 import type { AnswerBoard } from './answerBoard';
 import { PROPOSAL_DATA_KEY_MAP, setCardFields, setCardStatus } from './buckets';
 
+/** The stable answer vocabulary of `POST /approvals/{id}/answer`. */
+export type ApprovalDecision = 'approve' | 'approve_always' | 'deny';
+
 type ProposalBucket = keyof AssistantMessage & ('workspaceProposals' | 'questionProposals' | 'secretaryActionProposals');
 
 interface InterruptAnswerDeps {
   pendingInterrupt: PendingInterrupt | null;
   setMessages: SetMessages;
   resumeWithHitlResponse: (hitlResponse: HitlResponseBody) => unknown;
+  /** Answer one approval row and stream the run it resumes. Rejects with the
+   *  transport's `{status, errorInfo}` shape when the row cannot be answered. */
+  answerToolApproval: (
+    approvalId: string,
+    decision: ApprovalDecision,
+    message?: string,
+  ) => Promise<unknown>;
   answerBoard: AnswerBoard;
   /** tool_call_id to proposal id, read by the resumed stream to backfill the
    *  dispatched thread onto the approved PTC card. */
@@ -31,11 +46,17 @@ export function useInterruptAnswers({
   pendingInterrupt,
   setMessages,
   resumeWithHitlResponse,
+  answerToolApproval,
   answerBoard,
   pendingPTCBackfillRef,
   armReportBackWatch,
   threadIdRef,
 }: InterruptAnswerDeps) {
+  const { t } = useTranslation();
+  // One POST per approval row. A double click before React commits the settled
+  // card would otherwise send the same row twice, and the second answer's 409
+  // would mark a card the first click just settled as expired.
+  const inFlight = useRef(new Set<string>());
   // Each handler records its own interrupt's decision on the board, and the
   // resume goes out only once every armed interrupt has one. Reading
   // pendingInterrupt instead (a single slot that N dispatches overwrite) would
@@ -141,29 +162,105 @@ export function useInterruptAnswers({
     if (!resumed) answerBoard.restoreCreditPause();
   }, [collectHitlResponseAndMaybeResume, answerBoard]);
 
-  const settleToolApproval = useCallback((
+  /**
+   * Settle one approval card from the server's answer, not from a batch.
+   *
+   * The click moves the card at once (a second click would otherwise send the
+   * same row twice), and the request is the card's own: 409 puts it on
+   * `expired` because nothing can answer that row again, while 403 and network
+   * failures put it back to `pending` with the reason on the card so the user
+   * can retry. The continuation's events stream into a new bubble; this card
+   * keeps the verdict it was given.
+   */
+  const answerApproval = useCallback(async (
+    approvalId: string,
+    decision: ApprovalDecision,
+    fields: Record<string, unknown>,
+    message?: string,
+  ) => {
+    if (!approvalId) return;
+    if (inFlight.current.has(approvalId)) return;
+    inFlight.current.add(approvalId);
+    setMessages((prev) => setCardFields(prev, 'toolApprovals', approvalId, fields));
+    try {
+      await answerToolApproval(approvalId, decision, message);
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      const info = (err as { errorInfo?: Record<string, unknown> })?.errorInfo;
+      const code = typeof info?.code === 'string' ? info.code : '';
+      if (status === 409) {
+        // `turn_in_progress`: the previous answer's continuation is still
+        // running, so this row is untouched and can be answered again once the
+        // thread is free. Only the approval's own conflicts are terminal.
+        if (code === 'turn_in_progress') {
+          setMessages((prev) => setCardFields(prev, 'toolApprovals', approvalId, {
+            status: 'pending',
+            error: t('toolArtifact.directTool.approvalBusy'),
+          }));
+          return;
+        }
+        setMessages((prev) => setCardFields(prev, 'toolApprovals', approvalId, {
+          status: 'expired',
+          error: code === 'approval_expired'
+            ? t('toolArtifact.directTool.approvalExpired')
+            : t('toolArtifact.directTool.alreadyDecided'),
+        }));
+        return;
+      }
+      if (status === 404) {
+        setMessages((prev) => setCardFields(prev, 'toolApprovals', approvalId, {
+          status: 'expired',
+          error: t('toolArtifact.directTool.approvalNotFound'),
+        }));
+        return;
+      }
+      setMessages((prev) => setCardFields(prev, 'toolApprovals', approvalId, {
+        status: 'pending',
+        error: status === 403
+          ? t('toolArtifact.directTool.approvalForbidden')
+          : t('toolArtifact.directTool.answerFailed'),
+      }));
+    } finally {
+      inFlight.current.delete(approvalId);
+    }
+  }, [answerToolApproval, setMessages, t]);
+
+  const handleApproveToolCall = useCallback((
     approvalId: string,
     interruptId: string,
     position: ToolApprovalPosition,
-    click: { approved: boolean; message?: string },
     attemptId?: string,
+    always?: boolean,
   ) => {
-    if (!approvalId || !interruptId) return;
-    const entry = answerBoard.decideToolCall(approvalId, interruptId, position, click, attemptId);
-    if (entry) collectHitlResponseAndMaybeResume(interruptId, entry);
-  }, [collectHitlResponseAndMaybeResume, answerBoard]);
-
-  const handleApproveToolCall = useCallback((
-    approvalId: string, interruptId: string, position: ToolApprovalPosition, attemptId?: string,
-  ) => {
-    settleToolApproval(approvalId, interruptId, position, { approved: true }, attemptId);
-  }, [settleToolApproval]);
+    // The row is the approval id; the interrupt id is only the legacy fallback.
+    void position;
+    void attemptId;
+    void interruptId;
+    void answerApproval(
+      approvalId,
+      always ? 'approve_always' : 'approve',
+      { status: 'approved', reason: null, error: null },
+    );
+  }, [answerApproval]);
 
   const handleRejectToolCall = useCallback((
-    approvalId: string, interruptId: string, position: ToolApprovalPosition, message?: string, attemptId?: string,
+    approvalId: string,
+    interruptId: string,
+    position: ToolApprovalPosition,
+    message?: string,
+    attemptId?: string,
   ) => {
-    settleToolApproval(approvalId, interruptId, position, { approved: false, message }, attemptId);
-  }, [settleToolApproval]);
+    void position;
+    void attemptId;
+    void interruptId;
+    const reason = message?.trim() || null;
+    void answerApproval(
+      approvalId,
+      'deny',
+      { status: 'rejected', reason, error: null },
+      reason ?? undefined,
+    );
+  }, [answerApproval]);
 
   return {
     handleAnswerQuestion,

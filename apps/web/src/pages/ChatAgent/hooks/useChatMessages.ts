@@ -16,7 +16,7 @@ import { holdReload } from '@/lib/reloadHolds';
 import { useHomeTimezone } from '@/hooks/useHomeTimezone';
 import { useStableHandler } from '@/hooks/useStableHandler';
 import { useUser } from '@/hooks/useUser';
-import { sendChatMessageStream, sendRetryStream, getWorkflowStatus, sendHitlResponse, fetchThreadTurns, cancelWorkflow } from '../utils/api';
+import { sendChatMessageStream, sendRetryStream, getWorkflowStatus, sendHitlResponse, sendApprovalAnswer, fetchThreadTurns, cancelWorkflow } from '../utils/api';
 import { useLocalRunPublisher } from '@/lib/threadLifecycle/useLocalRunPublisher';
 import { peekThreadMux } from '../session/stream/threadStreamMux';
 import type { NextSummary, WorkflowStatusResponse } from '../utils/api';
@@ -72,7 +72,7 @@ import type {
   ModelStatus, FallbackSuggestion,
 } from '../session/types';
 import { createAnswerBoard, type AnswerBoard } from '../session/interrupts/answerBoard';
-import { useInterruptAnswers } from '../session/interrupts/useInterruptAnswers';
+import { useInterruptAnswers, type ApprovalDecision } from '../session/interrupts/useInterruptAnswers';
 export type { ModelStatus, FallbackSuggestion } from '../session/types';
 import type { ChatSessionRuntime } from '../session/runtime';
 import { noteLiveRun } from '../session/latestRun';
@@ -3067,10 +3067,111 @@ export function useChatMessages(
     }
   });
 
+  /**
+   * Answer one approval row and stream the continuation it starts.
+   *
+   * Unlike the legacy HITL resume, this is per approval: `POST
+   * /approvals/{id}/answer` settles one row and returns a **new** run, so the
+   * caller's card settles alone and every other card in the batch stays
+   * clickable. The visible transcript gets a fresh assistant bubble only once
+   * the 202 is in hand — a refused answer (409 expired, 403 forbidden) never
+   * leaves an empty bubble behind, and its card reports the failure itself.
+   *
+   * An `interrupt` arriving on this continuation (another call stopped) ends
+   * the turn as `paused`, and the stream closes without reconnecting: the
+   * server's `turn_completed{status:"interrupted"}` is a terminal frame.
+   */
+  const answerToolApproval = useStableHandler(async (
+    approvalId: string,
+    decision: ApprovalDecision,
+    message?: string,
+  ): Promise<void> => {
+    const abortController = new AbortController();
+    let assistantMessageId: string | null = null;
+    let processor: ReturnType<typeof createStreamEventProcessor> | null = null;
+    const wasInterruptedRef = { current: false };
+    let wasDisconnected = false;
+
+    const openContinuation = (runId: string) => {
+      // A 202 means a run exists: from here the transcript owes it a bubble.
+      setPendingInterrupt((prev) => (prev?.type === 'tool_approval' ? null : prev));
+      beginRun(runId);
+      const id = `assistant-hitl-${Date.now()}`;
+      assistantMessageId = id;
+      const assistantMessage = createAssistantMessage(id, newestKnownTurn() + 1);
+      setMessages((prev) => appendMessage(prev, assistantMessage));
+      currentMessageRef.current = id;
+      setIsLoading(true);
+      setMessageError(null);
+      // A pre-approval fallback suggestion would be stale: the resumed calls
+      // start from the primary model again.
+      setFallbackSuggestion(null);
+      wasStoppedRef.current = false;
+      backgroundReconnectRef.current = false;
+      acquireStreamOwnership(threadId);
+      mainStreamAbortRef.current = abortController;
+      const refs = buildStreamRefs();
+      processor = createStreamEventProcessor(
+        runtime, streamRouterDeps, id, refs, getTaskIdFromEvent, wasInterruptedRef,
+      );
+    };
+
+    try {
+      const result = await sendApprovalAnswer(approvalId, decision, message, threadId, {
+        onEvent: (event) => processor?.(event as SSEEvent),
+        onRunIdResolved: (runId) => {
+          // Latch before the first frame so an early drop reconnects to THIS
+          // run rather than the interrupted one that raised the card.
+          currentRunIdRef.current = runId;
+          openContinuation(runId);
+        },
+        signal: abortController.signal,
+      });
+      // Aborted before the 202: no run, no bubble, no reconnect.
+      if (!processor) return;
+      const finalId = currentMessageRef.current || assistantMessageId!;
+      if (result?.aborted || wasStoppedRef.current) return;
+      if (result?.disconnected) {
+        wasDisconnected = true;
+        attemptReconnectAfterDisconnect(finalId);
+        return;
+      }
+      setMessages((prev) =>
+        updateMessage(prev, finalId, (msg) =>
+          finalizeAssistantMessage(msg, wasInterruptedRef.current ? 'paused' : 'completed')),
+      );
+      markTranscriptPersisted();
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || wasStoppedRef.current) return;
+      // The click's failure is the card's to report (useInterruptAnswers marks
+      // it expired/forbidden and rethrows nothing further). Only a failure
+      // after the 202 has a bubble to settle. Once the 202 landed the row IS
+      // settled: the card keeps its verdict, so this must not rethrow into the
+      // click handler (which would put an answered card back to pending and
+      // invite a 409 on the retry).
+      if (assistantMessageId) {
+        const finalId = currentMessageRef.current || assistantMessageId;
+        setMessages((prev) =>
+          updateMessage(prev, finalId, (msg) =>
+            failAssistantMessage(msg, { message: t('toolArtifact.directTool.continuationFailed') })),
+        );
+        markTranscriptPersisted();
+        return;
+      }
+      throw err;
+    } finally {
+      if (mainStreamAbortRef.current === abortController) mainStreamAbortRef.current = null;
+      if (assistantMessageId && !wasDisconnected && !wasInterruptedRef.current && !wasStoppedRef.current) {
+        cleanupAfterStreamEnd(currentMessageRef.current || assistantMessageId);
+      }
+    }
+  });
+
   const interruptAnswers = useInterruptAnswers({
     pendingInterrupt,
     setMessages,
     resumeWithHitlResponse,
+    answerToolApproval,
     answerBoard,
     pendingPTCBackfillRef,
     armReportBackWatch,

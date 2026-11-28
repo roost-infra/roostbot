@@ -322,6 +322,72 @@ async function httpFailure(response: Response, method: string, url: string) {
 }
 
 /**
+ * Answer one approval row and stream the run it resumes.
+ *
+ * `POST /api/v1/approvals/{approval_id}/answer` settles the row, materializes
+ * the stopped call (`approve` / `approve_always`) or its `ok:false` refusal
+ * (`deny`), then starts a **new** run. The 202's `Content-Location` names that
+ * run: subscribing to the thread's events for it is how the continuation (the
+ * tool call, its result, the model's follow-up) reaches the transcript.
+ *
+ * The card click settles independently of every other card: each row has its
+ * own id, and no batched `hitl_response` is sent. Errors are left as the
+ * `{status, errorInfo}` shape the callers branch on: 409 means the row was
+ * already decided or timed out, 403 is someone else's thread.
+ */
+export async function sendApprovalAnswer(
+  approvalId: string,
+  decision: 'approve' | 'approve_always' | 'deny',
+  message: string | null | undefined,
+  threadId: string,
+  {
+    onEvent = () => {},
+    onRunIdResolved = null,
+    signal = null,
+  }: {
+    onEvent?: (event: Record<string, unknown>) => void;
+    /** Fired once the 202 is in hand, before the first event: the caller can
+     *  draw its continuation bubble knowing a run really started. */
+    onRunIdResolved?: ((runId: string, threadId: string | null) => void) | null;
+    signal?: AbortSignal | null;
+  } = {},
+): Promise<StreamResult> {
+  const authHeaders = await getAuthHeaders();
+  const reason = typeof message === 'string' ? message.trim() : '';
+  let response: Response;
+  try {
+    response = await fetch(`${baseURL}${paths.approvalAnswer(approvalId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ decision, ...(reason ? { message: reason } : {}) }),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    if ((error as { name?: string })?.name === 'AbortError') {
+      return { disconnected: false, aborted: true, contentLocation: null };
+    }
+    throw error;
+  }
+  if (!response.ok) throw await httpFailure(response, 'POST', paths.approvalAnswer(approvalId));
+
+  const contentLocation = response.headers.get('Content-Location');
+  const runId = parseRunIdFromContentLocation(contentLocation);
+  // The contract pins the header; a 202 without it cannot be followed.
+  if (!runId) throw new Error('approval answer answered no run');
+  onRunIdResolved?.(runId, threadId);
+  // The body is the settled approval view; not needed here, but draining it
+  // releases the connection before the SSE subscription opens.
+  await response.text().catch(() => '');
+
+  const url = `${paths.events(threadId)}?run_id=${encodeURIComponent(runId)}`;
+  return await streamRoostbot(
+    url,
+    { method: 'GET', headers: authHeaders, ...(signal ? { signal } : {}) },
+    onEvent,
+  );
+}
+
+/**
  * Retry the thread's latest failed run as a new attempt on the same turn
  * (v4 attempt chain). The backend validates the target is still the latest
  * attempt and resolves the retry checkpoint itself — no client-side

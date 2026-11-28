@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 import { queryKeys } from '@/lib/queryKeys';
 import { needsOauthConnect } from '@/pages/ChatAgent/components/mcp/mcpState';
 import { brokerageForUrl } from '@/pages/Plugins/brokerages';
+import { useFeatureEnabled } from './useFeatures';
 
 // The nav asks this on every page, so it loads with the app shell, and the
 // fetchers are imported only when a query runs: `useBrokerages` and
@@ -23,10 +24,14 @@ const brokerageApi = () => import('@/pages/ChatAgent/utils/api/brokerages');
  * another address has stopped being the broker, here as everywhere else.
  */
 export function useHasConnectedBrokerage(): boolean | undefined {
+  const brokeragesEnabled = useFeatureEnabled('brokerages');
   const { data: brokerages } = useQuery({
     queryKey: queryKeys.brokerages.list(),
     queryFn: () => brokerageApi().then((api) => api.getBrokerages()),
     staleTime: Infinity,
+    // With brokerages deferred the route 501s; asking it would only draw an
+    // error for a feature this deployment does not offer.
+    enabled: brokeragesEnabled,
   });
   const { data: catalog } = useQuery({
     queryKey: queryKeys.mcp.catalog(),
@@ -34,9 +39,10 @@ export function useHasConnectedBrokerage(): boolean | undefined {
     staleTime: 60_000,
   });
   return useMemo(() => {
+    if (!brokeragesEnabled) return false;
     if (!brokerages || !catalog) return undefined;
     return catalog.servers.some(
       (row) => !needsOauthConnect(row.oauth_status) && !!brokerageForUrl(row.url, brokerages),
     );
-  }, [brokerages, catalog]);
+  }, [brokeragesEnabled, brokerages, catalog]);
 }

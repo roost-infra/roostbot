@@ -166,6 +166,10 @@ function EarningsCalendarWidget({ instance }: WidgetRenderProps<EarningsConfig>)
         (e) => e.symbol && !e.symbol.includes('.')
       );
     },
+    // The route answers 501/503 while the calendar integration is deferred; a
+    // retry would only repeat the same answer. The widget itself is gated on
+    // `features.calendar`, so this is the second line of defence.
+    retry: false,
     staleTime: 5 * 60_000,
   });
 
@@ -350,6 +354,10 @@ registerWidget<EarningsConfig>({
   category: 'intel',
   icon: CalendarDays,
   component: EarningsCalendarWidget,
+  // `features.calendar` is false until the calendar integration lands (the
+  // route answers 501/503). Not mounting the widget at all is what keeps the
+  // dashboard from asking.
+  requiredFeature: 'calendar',
   defaultConfig: { window: '2w', tickers: 'all' },
   configSchema: EarningsConfigSchema,
   defaultSize: { w: 4, h: 16 },

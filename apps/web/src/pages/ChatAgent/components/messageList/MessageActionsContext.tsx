@@ -70,8 +70,9 @@ export interface MessageActions {
    *  resume must answer all of them in order, and only the card knows where it
    *  sits, so it says rather than the hook looking it up. */
   /** `attemptId` rides along for a call the order gate keyed: the resume names
-   *  it rather than trusting the slot, so a batch cannot misassign a verdict. */
-  onApproveToolCall?: (approvalId: string, interruptId: string, position: ToolApprovalPosition, attemptId?: string) => void;
+   *  it rather than trusting the slot, so a batch cannot misassign a verdict.
+   *  `always` asks the backend to remember the answer (`approve_always`). */
+  onApproveToolCall?: (approvalId: string, interruptId: string, position: ToolApprovalPosition, attemptId?: string, always?: boolean) => void;
   onRejectToolCall?: (approvalId: string, interruptId: string, position: ToolApprovalPosition, message?: string, attemptId?: string) => void;
   onEditMessage?: (messageId: string, content: string) => void;
   /** The session's open edit boxes, which outlive the bubbles a reload

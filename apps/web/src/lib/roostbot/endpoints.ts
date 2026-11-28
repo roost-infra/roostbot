@@ -24,4 +24,7 @@ export const paths = {
   run: (runId: string) => `/api/v1/runs/${runId}`,
   /** POST：回合内追加消息（steer / queue / interrupt）。 */
   inbox: (threadId: string) => `/api/v1/threads/${threadId}/inbox`,
+  /** POST：审批作答（approve / approve_always / deny）；202 + `Content-Location: /api/v1/runs/{续跑 run}`。 */
+  approvalAnswer: (approvalId: string) =>
+    `/api/v1/approvals/${encodeURIComponent(approvalId)}/answer`,
 } as const;

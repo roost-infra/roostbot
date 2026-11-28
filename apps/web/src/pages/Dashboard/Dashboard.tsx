@@ -21,7 +21,7 @@ import { AddWidgetDialog } from './widgets/framework/AddWidgetDialog';
 import { PresetsDialog } from './widgets/framework/PresetsDialog';
 import { getWidget } from './widgets/framework/WidgetRegistry';
 import { filterVisibleWidgets } from './widgets/framework/visibility';
-import { useFeatures } from '@/hooks/useFeatures';
+import { isFeatureEnabled, useFeatures } from '@/hooks/useFeatures';
 import { defaultLayout } from './widgets/presets';
 import { placeAtBottom } from './widgets/framework/reconcile';
 import { newWidgetId } from './widgets/framework/ids';
@@ -62,6 +62,9 @@ function DashboardPage({ marketEnabled, enabledPlugins, dashboardPrefs }: Dashbo
   // is not mounted at all while the flag is off, so its data hooks (and the
   // request to an unconfigured upstream) never run.
   const { data: features } = useFeatures();
+  // Research is forwarded from the market upstream; without one (or with the
+  // feature deferred) the dashboard must not offer a search that can only 503.
+  const researchEnabled = isFeatureEnabled(features, 'research');
   const visiblePrefs = (() => {
     const widgets = filterVisibleWidgets(prefs.widgets, { enabledPlugins, features });
     if (widgets.length === prefs.widgets.length) return prefs;
@@ -201,7 +204,7 @@ function DashboardPage({ marketEnabled, enabledPlugins, dashboardPrefs }: Dashbo
           edit={canEdit ? { editMode, onEditModeChange: setEditMode } : undefined}
         />
         <div className="mx-auto max-w-[1920px] w-full p-3 sm:p-6 pb-6">
-          {!editMode && (
+          {!editMode && researchEnabled && (
             <div className="mb-4 border-b pb-4">
               <ResearchSearch />
             </div>

@@ -101,6 +101,9 @@ registerWidget<InsightBriefConfig>({
   category: 'intel',
   icon: Sparkles,
   component: InsightBriefWidget,
+  // No insights endpoint (404 today) while `features.insights` is false: not
+  // mounting the widget is what keeps `/insights/today` off the network.
+  requiredFeature: 'insights',
   defaultConfig: { variant: 'latest' },
   configSchema: InsightBriefConfigSchema,
   defaultSize: { w: 8, h: 12 },

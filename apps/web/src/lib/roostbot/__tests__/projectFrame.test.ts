@@ -134,6 +134,32 @@ describe('approval: item → interrupt', () => {
     decision: null,
   }, { id: 'ap-1', status: 'started' });
 
+  it('carries the action kind, tool name and approval id of a roostbot item', () => {
+    // The wire item now names the tool and the action kind; both are what let a
+    // builtin tool (no `mcp__` name) reach a card court, and the item id is the
+    // row `POST /approvals/{id}/answer` settles.
+    const shaped = item('approval_request', {
+      kind: 'tool_approval',
+      reason: '需要确认 publish_artifact',
+      action: 'publish_artifact',
+      payload: { path: '/tmp/report.md' },
+      tool_call_id: 'call_00_1',
+      decision: null,
+    }, { id: '3f0a6a2e-0000-4000-8000-000000000001', status: 'started' });
+    const [event] = projectFrame(frame(101, 'item_started', { item: shaped }));
+    expect(event).toMatchObject({
+      event: 'interrupt',
+      interrupt_id: '3f0a6a2e-0000-4000-8000-000000000001',
+      kind: 'tool_approval',
+      action_requests: [{
+        name: 'publish_artifact',
+        args: { path: '/tmp/report.md' },
+        tool_call_id: 'call_00_1',
+        approval_id: '3f0a6a2e-0000-4000-8000-000000000001',
+      }],
+    });
+  });
+
   it('is an interrupt keyed by the item id, with one action request', () => {
     const events = projectFrame(frame(10, 'item_completed', { item: approval }));
     expect(events).toHaveLength(1);

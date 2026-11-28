@@ -338,13 +338,25 @@ export interface ToolApprovalPosition {
 }
 
 export interface ToolApprovalState {
-  status: 'pending' | 'approved' | 'rejected';
+  /** `expired` is the server's 409: the row was already decided or timed out,
+   *  so no click on it can ever be accepted again. */
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
   /** The full `mcp__<server>__<tool>` name the interrupt named. */
   toolName: string;
   server: string;
   tool: string;
   args: Record<string, unknown>;
   interruptId?: string;
+  /**
+   * The backend approval row this card answers (`POST /approvals/{id}/answer`).
+   * It is the interrupt id on the wire today (the approval item's id), but it
+   * is carried separately because a batch's cards are keyed by proposal id and
+   * the request is what names the approval that must be settled.
+   */
+  approvalId?: string;
+  /** A failure the card reports in place (expired, forbidden, network), so a
+   *  click that could not be sent never looks like one that did. */
+  error?: string | null;
   /**
    * Where this call sits in its interrupt's action requests. One interrupt can
    * stop several calls at once, and the resume has to answer them in the order

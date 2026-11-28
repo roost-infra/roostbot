@@ -263,6 +263,11 @@ export function projectLiveInterrupt(
           }; })
     );
 
+    // The board is armed as before (the legacy batch resume still collects
+    // these ids). A tool approval's own click no longer goes through it —
+    // roostbot answers each row with `POST /approvals/{id}/answer` — but an
+    // armed id nobody answers through the board only matters to a legacy batch
+    // interrupt, which this backend never raises.
     rt.pendingInterruptIdsRef.current.add(event.interrupt_id!);
     rt.setPendingInterrupt({
       type: 'tool_approval',

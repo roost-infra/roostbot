@@ -74,12 +74,28 @@ describe('useMarketDataWS feature gate', () => {
     vi.stubGlobal('fetch', fetchSpy);
     vi.spyOn(console, 'info').mockImplementation(() => {});
 
-    renderWs(['market']);
+    renderWs(['market', 'market_ws']);
 
     await waitFor(() => expect(FakeWebSocket.constructed).toBe(1));
     expect(fetchSpy).toHaveBeenCalledWith(
       expect.stringContaining('/ws/v1/market-data/status'),
       expect.anything(),
     );
+  });
+
+  it('market_ws off: the REST market flag alone does not open the socket', async () => {
+    FakeWebSocket.constructed = 0;
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+
+    const { result } = renderWs(['market']);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(FakeWebSocket.constructed).toBe(0);
+    expect(result.current.connectionStatus).toBe('disabled');
+    expect(result.current.ginlixDataEnabled).toBe(false);
   });
 });
