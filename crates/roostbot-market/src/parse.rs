@@ -305,6 +305,47 @@ pub(crate) fn parse_detail_line(line: &str, anchor: DateTime<Utc>, venue_tz: Tz)
     }))
 }
 
+/// 资金流一行（`fflow/daykline/get` 的 `klines`）：
+/// `日期,主力净额,小单净额,中单净额,大单净额,超大单净额,主力净占比,...`。
+///
+/// 净额单位是**元**（美股 / 港股没有核实口径，见 [`crate::eastmoney`] 的
+/// `fund_flow`），占比是百分数（`-1.70` = 净流出 1.70%）。
+///
+/// 六个值全 0 时返回 `None`：全 0 是"没有资金流数据"（美股指数等），不是
+/// "净流入 0 元"——对外必须整块省略，不能填 0。
+#[must_use]
+pub(crate) fn fund_flow_row(line: &str) -> Option<Value> {
+    let mut parts = line.split(',');
+    let _date = parts.next()?;
+    let main_net = parts.next()?.trim().parse::<f64>().ok()?;
+    let small = parts.next()?.trim().parse::<f64>().ok()?;
+    let medium = parts.next()?.trim().parse::<f64>().ok()?;
+    let large = parts.next()?.trim().parse::<f64>().ok()?;
+    let super_large = parts.next()?.trim().parse::<f64>().ok()?;
+    let main_net_percent = parts.next()?.trim().parse::<f64>().ok()?;
+    if [
+        main_net,
+        small,
+        medium,
+        large,
+        super_large,
+        main_net_percent,
+    ]
+    .iter()
+    .all(|value| *value == 0.0)
+    {
+        return None;
+    }
+    Some(json!({
+        "main_net": main_net,
+        "super_large": super_large,
+        "large": large,
+        "medium": medium,
+        "small": small,
+        "main_net_percent": main_net_percent,
+    }))
+}
+
 /// K 线一行：`时间,开,收,高,低,量`（`Open` 在前、`Close` 在后）。
 ///
 /// 日线的时间是 `YYYY-MM-DD`；分钟线的第一列是 `YYYY-MM-DD HH:MM`，且和
@@ -661,6 +702,51 @@ mod tests {
         }
         let row = parse_detail_line("09:30:03,10.0,1,1,9", anchor, CN_TZ).expect("行可解析");
         assert!(row["side"].is_null(), "{row}");
+    }
+
+    // ------------------------------------------------------------ 资金流
+
+    /// A 股资金流：净额单位元、占比是百分数，且 `主力 = 大单 + 超大单` 闭合。
+    #[test]
+    fn fund_flow_row_maps_the_a_share_columns() {
+        let line = "2026-11-27,-99238944.0,-393239.0,99632176.0,-22303072.0,-76935872.0,-1.70,-0.01,1.70,-0.38,-1.32";
+        let flow = fund_flow_row(line).expect("有资金流");
+        assert_eq!(flow["main_net"], -99_238_944.0);
+        assert_eq!(flow["small"], -393_239.0);
+        assert_eq!(flow["medium"], 99_632_176.0);
+        assert_eq!(flow["large"], -22_303_072.0);
+        assert_eq!(flow["super_large"], -76_935_872.0);
+        assert_eq!(flow["main_net_percent"], -1.70);
+        // 主力 = 大单 + 超大单（上游自己的口径，用来防止列错位）。
+        let main = flow["main_net"].as_f64().expect("main_net");
+        let sum = flow["large"].as_f64().expect("large") + flow["super_large"].as_f64().unwrap();
+        assert!((main - sum).abs() < 1.0, "main={main} sum={sum}");
+        // 四类净额（小 / 中 / 大 / 超大）闭合到 0。
+        let total = ["small", "medium", "large", "super_large"]
+            .iter()
+            .map(|key| flow[key].as_f64().unwrap_or(0.0))
+            .sum::<f64>();
+        assert!(total.abs() < 10.0, "四类净额应闭合：{total}");
+    }
+
+    /// 全 0（美股指数 / 没有数据）→ `None`：整块省略，不填 0。
+    #[test]
+    fn fund_flow_all_zero_is_absent() {
+        // 真实响应：`100.SPX` 的日资金流整行是 0（指数没有个股口径的资金流）。
+        let payload: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/fundflow_spx.json"))
+                .expect("fixture 必须是 JSON");
+        let line = payload["data"]["klines"][0]
+            .as_str()
+            .expect("klines 是 CSV 字符串");
+        assert!(fund_flow_row(line).is_none(), "{line}");
+    }
+
+    /// 缺列 / 半截行不 panic，按"没有数据"处理。
+    #[test]
+    fn fund_flow_truncated_row_is_absent() {
+        assert!(fund_flow_row("").is_none());
+        assert!(fund_flow_row("2026-11-27,-99238944.0").is_none());
     }
 
     /// 坏行（缺列 / 时间格式不对）直接丢弃，不 panic。

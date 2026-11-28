@@ -280,6 +280,115 @@ async fn a_share_snapshot_uses_cny_and_shanghai_suffix() {
     );
 }
 
+// ---------------------------------------------------------------- 资金流
+
+fn fund_flow_provider() -> (EastmoneyProvider, FakeTransport) {
+    provider(vec![
+        (
+            "qt/stock/get?secid=1.600519".to_owned(),
+            fixture_row_body("snapshot_600519_depth.json"),
+        ),
+        (
+            "qt/stock/get?secid=105.AAPL".to_owned(),
+            fixture_row_body("snapshot_aapl_depth.json"),
+        ),
+        (
+            "qt/stock/get?secid=100.SPX".to_owned(),
+            fixture_row_body("snapshot_spx.json"),
+        ),
+        (
+            "fflow/daykline/get".to_owned(),
+            fixture_row_body("fundflow_600519.json"),
+        ),
+    ])
+}
+
+/// A 股快照带资金流：净额单位元、占比百分数、主力 = 大单 + 超大单。
+#[tokio::test]
+async fn a_share_snapshot_carries_fund_flow() {
+    let (provider, transport) = fund_flow_provider();
+    let envelope = provider
+        .snapshots(SnapshotKind::Stocks, &["600519.SH".to_owned()])
+        .await
+        .expect("快照成功");
+    let row = row(&envelope);
+    let flow = &row["fund_flow"];
+    assert_eq!(flow["main_net"], -99_238_944.0);
+    assert_eq!(flow["super_large"], -76_935_872.0);
+    assert_eq!(flow["large"], -22_303_072.0);
+    assert_eq!(flow["medium"], 99_632_176.0);
+    assert_eq!(flow["small"], -393_239.0);
+    assert_eq!(flow["main_net_percent"], -1.70);
+    // 旧字段 / 新盘口字段都不受影响。
+    assert_eq!(row["price"], 1472.36);
+    assert_eq!(row["change_percent"], 0.23);
+    assert_eq!(row["bids"][0]["price"], 1472.32);
+    let url = transport
+        .urls()
+        .into_iter()
+        .find(|url| url.contains("fflow/daykline/get"))
+        .expect("取过资金流");
+    assert!(url.contains("lmt=1"), "{url}");
+    assert!(url.contains("secid=1.600519"), "{url}");
+}
+
+/// 美股不给资金流：字段省略，而且**不去打**资金流端点（省一次请求）。
+#[tokio::test]
+async fn us_snapshot_omits_fund_flow_and_skips_the_request() {
+    let (provider, transport) = fund_flow_provider();
+    let envelope = provider
+        .snapshots(SnapshotKind::Stocks, &["AAPL".to_owned()])
+        .await
+        .expect("快照成功");
+    let row = row(&envelope);
+    assert!(row.get("fund_flow").is_none(), "{row}");
+    assert_eq!(row["price"], 358.54);
+    assert_eq!(transport.count("fflow/daykline/get"), 0);
+}
+
+/// 指数也不给资金流（个股口径的字段不该套到指数上）。
+#[tokio::test]
+async fn index_snapshot_omits_fund_flow_and_skips_the_request() {
+    let (provider, transport) = fund_flow_provider();
+    let envelope = provider
+        .snapshots(SnapshotKind::Indexes, &["GSPC".to_owned()])
+        .await
+        .expect("指数快照成功");
+    let row = row(&envelope);
+    assert!(row.get("fund_flow").is_none(), "{row}");
+    assert_eq!(row["asset_class"], "index");
+    assert_eq!(transport.count("fflow/daykline/get"), 0);
+}
+
+/// 资金流端点挂了（404 / 非 JSON）不能拖垮快照：字段省略，快照照旧成功。
+#[tokio::test]
+async fn broken_fund_flow_does_not_break_the_snapshot() {
+    let (provider, _transport) = provider(vec![
+        (
+            "qt/stock/get?secid=1.600519".to_owned(),
+            fixture_row_body("snapshot_600519_depth.json"),
+        ),
+        (
+            "fflow/daykline/get".to_owned(),
+            FakeResponse {
+                status: 500,
+                body: "not json".to_owned(),
+                retry_after_secs: None,
+            },
+        ),
+    ]);
+    let envelope = provider
+        .snapshots(SnapshotKind::Stocks, &["600519.SH".to_owned()])
+        .await
+        .expect("资金流是可选块");
+    assert_envelope(&envelope);
+    let row = row(&envelope);
+    assert!(row.get("fund_flow").is_none(), "{row}");
+    assert_eq!(row["price"], 1472.36);
+    // 可选块的失败不进健康度：上游仍然 ok。
+    assert_eq!(provider.health().upstream(), "ok");
+}
+
 // ---------------------------------------------------------------- 逐笔
 
 fn fixture_row_body(name: &str) -> FakeResponse {

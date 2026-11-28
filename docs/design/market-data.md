@@ -53,7 +53,8 @@
 
 内层形状：
 
-- 快照批量：`{as_of, snapshots: [SnapshotData], count}`
+- 快照批量：`{as_of, snapshots: [SnapshotData], count}`（`SnapshotData` 里新增
+  `bids` / `asks` / `fund_flow` 三个可选块，见 §4.4 / §4.6；旧字段不变）
 - 快照单条：`SnapshotData` 本身
 - 分时 / 日线：`{symbol, name, currency, timezone, price_treatment, count, data: [Bar], cache?}`
 - K 线协议：`{series: {header, records}, page, cache}`
@@ -115,6 +116,7 @@
 | `currency` | `f107` | 0/1 → CNY，100/105/106/107 → USD，116 → HKD |
 | `asset_class` | 接口 kind | `equity` / `index` |
 | `bids` / `asks` | `f11`-`f20` / `f31`-`f40`（需 `f531` 组选择子） | 见 §4.4 |
+| `fund_flow` | `fflow/daykline/get` 的 `klines`（另一个端点） | 见 §4.6 |
 
 例：AAPL `f43=358700, f59=3` → `358.700`；沪深 300 `f43=406306, f59=2` → `4063.06`。
 
@@ -173,6 +175,34 @@
   在"锚点当天 ±1 天"里取不晚于锚点（+2 分钟容差）的那一天。这样周末（锚点仍是
   上一个交易日）与美股跨零点（北京 22:30 → 次日 05:00）都能落到正确的交易日。
 - 当日没有成交（停牌 / 非交易日）返回 `count: 0` 的空数组，不是 404。
+
+### 4.6 资金流（`fflow/daykline/get`）
+
+`GET https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?lmt=1&klt=101&fields1=f1,f2,f3,f7&fields2=f51,...,f61&ut=<公开 token>&secid=<secid>`
+
+这是**快照之外的第二条请求**（`snapshots` 与单标的快照才会取；`/stocks/names`
+不取）。取最近一个交易日的一行：
+
+| 响应字段 | 上游列 | 含义 / 单位 |
+|---|---|---|
+| `main_net` | `f52` | 主力净流入净额，**元**（可为负） |
+| `small` | `f53` | 小单净流入净额，元 |
+| `medium` | `f54` | 中单净流入净额，元 |
+| `large` | `f55` | 大单净流入净额，元 |
+| `super_large` | `f56` | 超大单净流入净额，元 |
+| `main_net_percent` | `f57` | 主力净流入净占比，**百分数**（`-1.70` = -1.70%） |
+
+- 口径自洽：A 股 `main_net == large + super_large`，四类净额（小 / 中 / 大 / 超大）
+  闭合到 0（本机实测 `600519` / `000001.SZ` 均成立）。
+- **只对 A 股取**：东财对美股 / 港股也返回数字，但四类净额**不闭合**、占比与成交额
+  也对不上（口径未核实），指数则是成分股聚合——这些情况一律整块省略，不拿可疑
+  数字冒充资金流，也不填 0。
+- 六个值全 0（例如 `100.SPX`）按"没有数据"处理 → 省略 `fund_flow`。
+- 证据：`tests/fixtures/fundflow_600519.json`（A 股）与 `fundflow_aapl.json`
+  （美股）对比——A 股 `f53 + f54 == -f52`（四类净额闭合），美股 / 港股的
+  `f53` / `f54` 是**毛额**（与净额口径不同），所以不取。
+- 资金流请求失败（404 / 500 / 非 JSON）**不影响快照**：整块省略，且不记入上游
+  健康度（可选块不该把数据源判成 down）。
 
 ## 5. 缓存 / TTL / 降级
 

@@ -34,9 +34,9 @@ use crate::error::MarketError;
 use crate::multisource::SourceHealth;
 use crate::panels;
 use crate::parse::{
-    CN_TZ, US_TZ, aggregate_trends, currency_for_market, int_field, parse_detail_line,
-    parse_kline_line, parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row, tz_for_market,
-    volume_unit_for_market,
+    CN_TZ, US_TZ, aggregate_trends, currency_for_market, fund_flow_row, int_field,
+    parse_detail_line, parse_kline_line, parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row,
+    tz_for_market, volume_unit_for_market,
 };
 use crate::quote::QuoteBatch;
 use crate::secid::{
@@ -85,6 +85,9 @@ pub const DEFAULT_DETAILS_LIMIT: u32 = 20;
 pub const MAX_DETAILS_LIMIT: u32 = 100;
 /// 逐笔 / 资金流的公开 `ut`（2026-11 本机 curl 实测可用）。
 pub const GUEST_UT: &str = "bd1d9ddb04089700cf9c27f6f7426281";
+/// 资金流日线的字段：`f51` 日期，`f52`-`f56` 主力 / 小 / 中 / 大 / 超大单净额，
+/// `f57`-`f61` 主力 / 小 / 中 / 大 / 超大单净占比。
+const FUND_FLOW_FIELDS: &str = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61";
 
 /// 快照请求的字段。
 ///
@@ -237,6 +240,16 @@ impl ProviderHealth {
             "ok"
         }
     }
+}
+
+/// 快照行要不要多拉一块"资金流"。
+///
+/// 资金流是**另一个端点**（`fflow/daykline/get`），每个标的会多一次请求；批量
+/// 快照 / 单标的快照要，`POST /stocks/names` 只要名称，不要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extras {
+    None,
+    FundFlow,
 }
 
 /// 东方财富原生行情数据源。
@@ -415,10 +428,14 @@ impl EastmoneyProvider {
     }
 
     /// 单个标的的快照行（没有 `snapshots` 包装）。
+    ///
+    /// `extras` 决定要不要顺带取资金流：它是另一个端点，失败**不影响**快照本身
+    /// （整块省略，不填 0）。
     async fn fetch_snapshot_row(
         &self,
         kind: InstrumentKind,
         requested: &str,
+        extras: Extras,
     ) -> Result<Value, MarketError> {
         let secid = self.resolve_secid(kind, requested).await?;
         let payload = self.fetch_json(&self.snapshot_url(&secid)).await?;
@@ -432,7 +449,64 @@ impl EastmoneyProvider {
                 symbol: requested.to_owned(),
             });
         };
-        Ok(snapshot_row(kind, requested, &secid, data))
+        let mut row = snapshot_row(kind, requested, &secid, data);
+        if extras == Extras::FundFlow
+            && let Some(flow) = self.fund_flow(&secid).await
+            && let Some(map) = row.as_object_mut()
+        {
+            map.insert("fund_flow".to_owned(), flow);
+        }
+        Ok(row)
+    }
+
+    /// 一次"可选"取数：失败只记 debug，不进健康度、不影响主响应。
+    async fn fetch_json_optional(&self, url: &str) -> Option<Value> {
+        match self.transport.get(url).await {
+            Ok(response) if (200..300).contains(&response.status) => {
+                serde_json::from_slice::<Value>(&response.body).ok()
+            }
+            Ok(response) => {
+                tracing::debug!(
+                    status = response.status,
+                    url,
+                    "可选行情数据不可用，省略该块"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, url, "可选行情数据请求失败，省略该块");
+                None
+            }
+        }
+    }
+
+    /// 个股资金流（最近一个交易日）。
+    ///
+    /// 端点：`push2his .../api/qt/stock/fflow/daykline/get`（2026-11 本机 curl
+    /// 实测）。**只取 A 股**（market 0 / 1）：
+    ///
+    /// - A 股：`f52` = `f55+f56`（主力 = 大单 + 超大单）、四类净额闭合，
+    ///   占比 = 净额 ÷ 成交额，口径自洽；
+    /// - 美股 / 港股：端点也返回数字，但四类净额**不闭合**、占比与成交额也对不上，
+    ///   口径无法核实——按"诚实"原则整块省略，不拿可疑数字冒充资金流；
+    /// - 指数：没有个股口径的资金流，同样省略。
+    async fn fund_flow(&self, secid: &SecId) -> Option<Value> {
+        if !matches!(secid.market, 0 | 1) {
+            return None;
+        }
+        let url = format!(
+            "{}/api/qt/stock/fflow/daykline/get?lmt=1&klt=101&fields1=f1,f2,f3,f7&fields2={FUND_FLOW_FIELDS}&ut={GUEST_UT}&secid={}",
+            self.config.push_his_url,
+            secid.as_id()
+        );
+        let payload = self.fetch_json_optional(&url).await?;
+        let line = payload
+            .get("data")?
+            .get("klines")?
+            .as_array()?
+            .last()?
+            .as_str()?;
+        fund_flow_row(line)
     }
 
     /// 逐笔成交 URL。`po=1` = 最新在前（我们自己在解析后按时间升序排）。
@@ -556,7 +630,7 @@ impl EastmoneyProvider {
         let results = join_all(
             symbols
                 .iter()
-                .map(|symbol| self.fetch_snapshot_row(instrument, symbol)),
+                .map(|symbol| self.fetch_snapshot_row(instrument, symbol, Extras::FundFlow)),
         )
         .await;
         let mut rows = Vec::new();
@@ -886,12 +960,11 @@ impl EastmoneyProvider {
     }
 
     async fn names_inner(&self, symbols: &[String]) -> Result<(Value, DateTime<Utc>), MarketError> {
-        let results = join_all(
-            symbols
-                .iter()
-                .map(|symbol| self.fetch_snapshot_row(InstrumentKind::Stock, symbol)),
-        )
-        .await;
+        let results =
+            join_all(symbols.iter().map(|symbol| {
+                self.fetch_snapshot_row(InstrumentKind::Stock, symbol, Extras::None)
+            }))
+            .await;
         let mut names = BTreeMap::new();
         let mut as_of = Utc::now();
         for (symbol, result) in symbols.iter().zip(results) {
