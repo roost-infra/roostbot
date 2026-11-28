@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::{Item, Thread, Turn};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -62,60 +62,216 @@ struct MemoryThread {
     stamps: usize,
 }
 
+fn parse_thread_id(raw: &str) -> Result<ThreadId, StoreError> {
+    Uuid::parse_str(raw)
+        .map(ThreadId::from_uuid)
+        .map_err(|err| StoreError::Unavailable(format!("thread id {raw}: {err}")))
+}
+
+fn parse_run_id(raw: &str) -> Result<RunId, StoreError> {
+    Uuid::parse_str(raw)
+        .map(RunId::from_uuid)
+        .map_err(|err| StoreError::Unavailable(format!("run id {raw}: {err}")))
+}
+
 impl MemoryThreadStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 打开（或创建）一个 SQLite 快照文件，并把上次的线程恢复进内存。
+    /// 打开（或创建）SQLite 线程库，并把全部线程恢复进内存。
     ///
-    /// 这是桌面本地模式的第一个持久化实现：写操作仍走内存逻辑，成功后把
-    /// 整个线程表序列化到 SQLite。它不追求多进程并发，只保证单进程重启不丢历史。
+    /// 表结构是 normalized 的：线程元数据、turns、items 分表存；内存逻辑仍是
+    /// 单一实现，写操作成功后只 upsert 当前线程，避免全量快照互相覆盖。
     pub fn with_sqlite(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let conn =
             Connection::open(path).map_err(|err| StoreError::Unavailable(err.to_string()))?;
         conn.execute_batch(
-            "create table if not exists thread_store_snapshot (
-                 id integer primary key check (id = 1),
-                 json text not null
-             )",
+            "create table if not exists threads (
+                 id text primary key,
+                 owner text,
+                 thread_json text,
+                 updated_at text not null,
+                 next_seq integer not null,
+                 running text,
+                 archived integer not null,
+                 deleted_at text,
+                 stamps integer not null
+             );
+             create table if not exists turns (
+                 thread_id text not null,
+                 turn_id text not null,
+                 data_json text not null,
+                 primary key (thread_id, turn_id)
+             );
+             create table if not exists items (
+                 thread_id text not null,
+                 item_id text not null,
+                 seq integer not null,
+                 data_json text not null,
+                 primary key (thread_id, item_id)
+             );
+             create index if not exists items_thread_seq on items(thread_id, seq);",
         )
         .map_err(|err| StoreError::Unavailable(err.to_string()))?;
-        let snapshot: Option<String> = conn
-            .query_row(
-                "select json from thread_store_snapshot where id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
+        let mut threads = HashMap::new();
+        let mut stmt = conn
+            .prepare("select id, owner, thread_json, updated_at, next_seq, running, archived, deleted_at, stamps from threads")
             .map_err(|err| StoreError::Unavailable(err.to_string()))?;
-        let threads = match snapshot {
-            Some(json) => serde_json::from_str(&json)
-                .map_err(|err| StoreError::Unavailable(format!("sqlite thread snapshot: {err}")))?,
-            None => HashMap::new(),
-        };
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        for row in rows {
+            let (
+                id,
+                owner,
+                thread_json,
+                updated_at,
+                next_seq,
+                running,
+                archived,
+                deleted_at,
+                stamps,
+            ) = row.map_err(|err| StoreError::Unavailable(err.to_string()))?;
+            let thread_id = parse_thread_id(&id)?;
+            let mut entry = MemoryThread {
+                owner,
+                thread: thread_json
+                    .map(|json| serde_json::from_str(&json))
+                    .transpose()
+                    .map_err(|err| StoreError::Unavailable(format!("thread json: {err}")))?,
+                updated_at,
+                next_seq: next_seq.max(0) as u64,
+                running: running.as_deref().map(parse_run_id).transpose()?,
+                archived: archived != 0,
+                deleted_at,
+                stamps: stamps.max(0) as usize,
+                ..MemoryThread::default()
+            };
+            let mut stmt = conn
+                .prepare("select data_json from turns where thread_id = ?1 order by turn_id")
+                .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+            entry.turns = stmt
+                .query_map(params![thread_id.to_string()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| StoreError::Unavailable(err.to_string()))?
+                .map(|json| {
+                    let json = json.map_err(|err| StoreError::Unavailable(err.to_string()))?;
+                    serde_json::from_str(&json)
+                        .map_err(|err| StoreError::Unavailable(format!("turn json: {err}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut stmt = conn
+                .prepare("select data_json from items where thread_id = ?1 order by seq")
+                .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+            entry.items = stmt
+                .query_map(params![thread_id.to_string()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| StoreError::Unavailable(err.to_string()))?
+                .map(|json| {
+                    let json = json.map_err(|err| StoreError::Unavailable(err.to_string()))?;
+                    serde_json::from_str(&json)
+                        .map_err(|err| StoreError::Unavailable(format!("item json: {err}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            threads.insert(thread_id, entry);
+        }
+        drop(stmt);
         Ok(Self {
             threads: Mutex::new(threads),
             sqlite: Some(Mutex::new(conn)),
         })
     }
 
-    fn persist(&self, threads: &HashMap<ThreadId, MemoryThread>) -> Result<(), StoreError> {
+    fn persist_thread(&self, thread_id: ThreadId, entry: &MemoryThread) -> Result<(), StoreError> {
         let Some(db) = &self.sqlite else {
             return Ok(());
         };
-        let json = serde_json::to_string(threads)
-            .map_err(|err| StoreError::Unavailable(format!("serialize threads: {err}")))?;
-        db.lock()
-            .expect("sqlite 锁未被毒化")
-            .execute(
-                "insert into thread_store_snapshot (id, json) values (1, ?1)
-                 on conflict(id) do update set json = excluded.json",
-                params![json],
+        let thread_json = entry
+            .thread
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| StoreError::Unavailable(format!("serialize thread: {err}")))?;
+        let mut conn = db.lock().expect("sqlite 锁未被毒化");
+        let tx = conn
+            .transaction()
+            .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        tx.execute(
+            "insert into threads (id, owner, thread_json, updated_at, next_seq, running, archived, deleted_at, stamps)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             on conflict(id) do update set
+               owner = excluded.owner,
+               thread_json = excluded.thread_json,
+               updated_at = excluded.updated_at,
+               next_seq = excluded.next_seq,
+               running = excluded.running,
+               archived = excluded.archived,
+               deleted_at = excluded.deleted_at,
+               stamps = excluded.stamps",
+            params![
+                thread_id.to_string(),
+                entry.owner,
+                thread_json,
+                entry.updated_at,
+                entry.next_seq as i64,
+                entry.running.map(|run| run.to_string()),
+                i64::from(entry.archived),
+                entry.deleted_at,
+                entry.stamps as i64,
+            ],
+        )
+        .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        tx.execute(
+            "delete from turns where thread_id = ?1",
+            params![thread_id.to_string()],
+        )
+        .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        for turn in &entry.turns {
+            let json = serde_json::to_string(turn)
+                .map_err(|err| StoreError::Unavailable(format!("serialize turn: {err}")))?;
+            tx.execute(
+                "insert into turns (thread_id, turn_id, data_json) values (?1, ?2, ?3)",
+                params![thread_id.to_string(), turn.id.to_string(), json],
             )
             .map_err(|err| StoreError::Unavailable(err.to_string()))?;
-        Ok(())
+        }
+        tx.execute(
+            "delete from items where thread_id = ?1",
+            params![thread_id.to_string()],
+        )
+        .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        for item in &entry.items {
+            let json = serde_json::to_string(item)
+                .map_err(|err| StoreError::Unavailable(format!("serialize item: {err}")))?;
+            tx.execute(
+                "insert into items (thread_id, item_id, seq, data_json) values (?1, ?2, ?3, ?4)",
+                params![
+                    thread_id.to_string(),
+                    item.id.to_string(),
+                    item.seq.unwrap_or(0) as i64,
+                    json
+                ],
+            )
+            .map_err(|err| StoreError::Unavailable(err.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|err| StoreError::Unavailable(err.to_string()))
     }
 
     /// 测试用：这条线程被盖过几次身份（对应 SQL 的 `rows_affected` 累计）。
@@ -153,6 +309,7 @@ fn upsert_item(entry: &mut MemoryThread, item: Item) {
 #[async_trait]
 impl ThreadStore for MemoryThreadStore {
     async fn create(&self, thread: Thread, user_id: &str) -> Result<(), StoreError> {
+        let thread_id = thread.id;
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
         let entry = threads.entry(thread.id).or_default();
         // 已存在时保留原来的 owner（与 PG 的 `on conflict … do update` 一致）。
@@ -179,7 +336,7 @@ impl ThreadStore for MemoryThreadStore {
                 entry.thread = Some(thread);
             }
         }
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(())
     }
 
@@ -317,7 +474,7 @@ impl ThreadStore for MemoryThreadStore {
                 entry.running = None;
             }
         }
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(())
     }
 
@@ -369,7 +526,7 @@ impl ThreadStore for MemoryThreadStore {
             )));
         }
         entry.running = Some(run_id);
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(())
     }
     async fn set_settings(
@@ -385,20 +542,24 @@ impl ThreadStore for MemoryThreadStore {
         if let Some(thread) = entry.thread.as_mut() {
             thread.settings = settings;
         }
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(())
     }
 
     async fn set_skills_hash(&self, thread_id: ThreadId, hash: &str) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
-        let thread = threads
+        let entry = threads
             .get_mut(&thread_id)
             .filter(|entry| entry.deleted_at.is_none())
-            .and_then(|entry| entry.thread.as_mut())
             .ok_or(StoreError::NotFound(thread_id))?;
         // 只改这一个字段：模型等其它设置原样保留。
-        thread.settings.skills_hash = Some(hash.to_owned());
-        self.persist(&threads)?;
+        entry
+            .thread
+            .as_mut()
+            .ok_or(StoreError::NotFound(thread_id))?
+            .settings
+            .skills_hash = Some(hash.to_owned());
+        self.persist_thread(thread_id, entry)?;
         Ok(())
     }
 
@@ -442,7 +603,7 @@ impl ThreadStore for MemoryThreadStore {
         thread.bot_id = Some(roostbot_core::BotId::from_uuid(bot_id));
         entry.thread = Some(thread);
         entry.stamps += 1;
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(true)
     }
 
@@ -462,7 +623,7 @@ impl ThreadStore for MemoryThreadStore {
         }
         entry.updated_at = now();
         thread.updated_at.clone_from(&entry.updated_at);
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(true)
     }
 
@@ -543,7 +704,7 @@ impl ThreadStore for MemoryThreadStore {
             .clone()
             .ok_or(StoreError::NotFound(thread_id))?;
         let archived = entry.archived;
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(ThreadSummary { thread, archived })
     }
 
@@ -559,7 +720,7 @@ impl ThreadStore for MemoryThreadStore {
             return Ok(DeleteOutcome::Busy);
         }
         entry.deleted_at = Some(now());
-        self.persist(&threads)?;
+        self.persist_thread(thread_id, entry)?;
         Ok(DeleteOutcome::Deleted)
     }
 
