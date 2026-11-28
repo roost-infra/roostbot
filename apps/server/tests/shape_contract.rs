@@ -315,6 +315,8 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "memory-user",
         "memo-user",
         "bots",
+        "market-bots",
+        "market-bot-detail",
         "automations",
         "subagents",
         "users-me",
@@ -913,6 +915,90 @@ async fn bots_response_matches_fixture() {
     assert_eq!(body["bots"].as_array().map(Vec::len), Some(1), "{body}");
     assert_eq!(body["max_bots"], 20, "{body}");
     assert_fixture("bots", &body);
+}
+
+/// `GET /market/bots`：内置目录的网格卡片 + 分类 chip。
+///
+/// 这是**离网**的：目录用 `include_str!` 编进二进制，没有
+/// `ROOSTBOT_MARKET_BASE_URL` 也返回 200（不再 503）。
+#[tokio::test]
+async fn market_bots_response_matches_fixture() {
+    let harness = Harness::new();
+    let (status, body) = harness.send("GET", "/api/v1/market/bots", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bots"].as_array().map(Vec::len), Some(71), "{body}");
+    assert_eq!(
+        body["categories"].as_array().map(Vec::len),
+        Some(6),
+        "{body}"
+    );
+    let card = &body["bots"][0];
+    assert!(card.get("persona").is_none(), "列表不能带 persona: {body}");
+    assert_fixture("market-bots", &body);
+
+    // 过滤走同一份目录：q 命中 name/summary/tags，category 精确匹配。
+    let (status, filtered) = harness
+        .send(
+            "GET",
+            "/api/v1/market/bots?q=A%E8%82%A1&category=research",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert!(
+        filtered["bots"]
+            .as_array()
+            .is_some_and(|bots| !bots.is_empty()),
+        "{filtered}"
+    );
+    assert!(
+        filtered["bots"]
+            .as_array()
+            .expect("bots")
+            .iter()
+            .all(|bot| bot["category"] == "research")
+    );
+}
+
+/// `GET /market/bots/{slug}`：persona / tools / skills 与当前用户的安装位置。
+#[tokio::test]
+async fn market_bot_detail_response_matches_fixture() {
+    let harness = Harness::new();
+    // Home 不能装：先建一间普通工作区。
+    let (status, workspace) = harness
+        .send(
+            "POST",
+            "/api/v1/workspaces",
+            Some(json!({ "name": "研究" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建工作区失败: {workspace}");
+    let workspace_id = workspace["workspace_id"]
+        .as_str()
+        .expect("工作区响应必须带 workspace_id");
+    let (status, installed) = harness
+        .send(
+            "POST",
+            "/api/v1/market/bots/a-share-researcher/install",
+            Some(json!({ "workspace_id": workspace_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "安装失败: {installed}");
+
+    let (status, body) = harness
+        .send("GET", "/api/v1/market/bots/a-share-researcher", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body["persona"].as_str().expect("persona").is_empty());
+    assert_eq!(body["installs"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["installs"][0]["workspace_id"], workspace_id);
+    assert_fixture("market-bot-detail", &body);
+
+    // 未知 slug 是 404，不是空详情。
+    let (status, missing) = harness
+        .send("GET", "/api/v1/market/bots/no-such-bot", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
 }
 
 /// `GET /automations`：`{automations, total}` 与 Automation 行字段。

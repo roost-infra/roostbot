@@ -1,0 +1,33 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Store/api.ts 的 MarketBotListResponse / MarketBotCard / MarketCategory，不是从后端生成）。市场已改为内置目录：列表只含卡片文本，persona / tools 属于详情。",
+  "endpoint": "GET /api/v1/market/bots",
+  "source": "apps/web/src/pages/Store/api.ts::MarketBotListResponse, MarketBotCard, MarketCategory",
+  "required": {
+    "bots": [
+      {
+        "slug": "a-share-researcher",
+        "name": "A股研究员",
+        "icon": "🔎",
+        "summary": "从行情、公司与行业数据出发做 A 股基本面研究，结论带口径、asof 与不确定性。",
+        "category": "research",
+        "tags": ["A股", "基本面", "公司研究"],
+        "version": "1.0.0",
+        "featured": true,
+        "installed": false
+      }
+    ],
+    "categories": [
+      {
+        "id": "research",
+        "label": "研究"
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "label 由请求的 Accept-Language 选 zh/en；缺省 en。installed 是按当前用户 journal 算的。",
+    "known_gaps": {
+      "backend_only": [],
+      "optional_on_frontend": ["icon"]
+    }
+  }
+}
