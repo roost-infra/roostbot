@@ -1,23 +1,74 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/subagents.ts 的 SubagentsResponse，不是从后端生成）。**这是本批发现的重大未修不一致**：前端要 main/connectors/skills/brokerages/limits + 子代理行的一大组字段，后端只有 {subagents,next_cursor}，行里也只有 name/thread_id/title/description/persona/model/version/updated_at。required 只锁住能保证的顶层键，其余进 known_gaps。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/subagents.ts 的 SubagentsResponse / SubagentView，不是从后端生成）。形状对齐批次 P2a 已补齐顶层 main/connectors/skills/brokerages/limits 与行上的 SubagentView 字段；required 现在锁整行。没有数据来源的字段见 optional 的 honest_nulls。",
   "endpoint": "GET /api/v1/subagents",
-  "source": "apps/web/src/pages/ChatAgent/utils/api/subagents.ts::SubagentsResponse, SubagentView",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/subagents.ts::SubagentsResponse, SubagentView, SubagentBaseValues, SubagentConnector",
   "required": {
-    "subagents": []
+    "main": {
+      "model": "echo",
+      "effort": null,
+      "search_provider": null,
+      "search_depth": null
+    },
+    "subagents": [
+      {
+        "name": "sa-shapecontract",
+        "thread_id": "00000000-0000-0000-0000-000000000000",
+        "parent_thread_id": "00000000-0000-0000-0000-000000000000",
+        "title": "子代理",
+        "description": null,
+        "persona": null,
+        "model": null,
+        "version": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z",
+        "source": "custom",
+        "plugin": null,
+        "kind": "custom",
+        "edited": false,
+        "user_fields": [],
+        "instructions": "",
+        "enabled": true,
+        "effort": null,
+        "tools": [],
+        "search_provider": null,
+        "search_depth": null,
+        "connectors": false,
+        "brokerages": "off",
+        "memory": false,
+        "preferred_connectors": [],
+        "preferred_skills": [],
+        "available_to": [],
+        "base": null,
+        "problems": [],
+        "updated_by": null,
+        "updated_thread_id": null,
+        "updated_thread_title": null,
+        "file": null,
+        "role": "research",
+        "status": "completed",
+        "depth": 1,
+        "summary": "结论",
+        "created_at": "2026-01-01T00:00:00.000Z"
+      }
+    ],
+    "connectors": [],
+    "skills": [],
+    "brokerages": {
+      "connected": false
+    },
+    "limits": {
+      "max_custom": 0,
+      "description_max": 400,
+      "instructions_max_bytes": 4000
+    },
+    "next_cursor": null
   },
   "optional": {
-    "$comment": "空列表时只校验顶层；非空行的已知缺字段列在 missing_on_rows。",
-    "known_gaps": {
-      "missing_top_level": ["main", "connectors", "skills", "brokerages", "limits"],
-      "missing_on_rows": [
-        "kind",
-        "edited",
-        "user_fields",
+    "$comment": "已无 missing_on_rows。honest_nulls 是没有数据来源、按空值返回的字段（后端不编造）。行上的 role/status/depth/summary/created_at 是登记表额外提供的事实，前端 SubagentView 里没有，属向后兼容的多字段。",
+    "honest_nulls": {
+      "top_level": ["connectors", "skills"],
+      "rows": [
         "instructions",
-        "enabled",
         "tools",
-        "search_provider",
-        "search_depth",
         "connectors",
         "brokerages",
         "memory",
@@ -31,7 +82,22 @@
         "updated_thread_title",
         "file"
       ],
-      "backend_only": ["thread_id", "parent_thread_id", "title", "persona", "next_cursor"]
-    }
+      "limits": {
+        "max_custom": "0 = v1 没有 POST /subagents（子代理只由引擎派生）",
+        "instructions_max_bytes": "4000 = PERSONA_MAX（v1 没有 instructions 列，用 persona 的上限）"
+      }
+    },
+    "backend_only": [
+      "thread_id",
+      "parent_thread_id",
+      "title",
+      "persona",
+      "role",
+      "status",
+      "depth",
+      "summary",
+      "created_at",
+      "next_cursor"
+    ]
   }
 }

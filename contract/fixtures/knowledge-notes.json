@@ -1,22 +1,25 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx 的 NoteRow 与 `api.get<{notes: NoteRow[]}>`，不是从后端生成）。形状对齐批次：`GET /api/v1/knowledge/notes` 现在同时返回 `entries`（旧键）与 `notes`（前端读的键）。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx 的 NoteRow 与 `api.get<{notes: NoteRow[]}>`，不是从后端生成）。形状对齐批次 P2a：`GET /api/v1/knowledge/notes` 同时返回 `entries`（旧键）与 `notes`（前端读的键），行补 title/updated，并支持 folder/limit 参数。",
   "endpoint": "GET /api/v1/knowledge/notes",
-  "source": "apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx::NoteRow（{path,title,updated?}）",
+  "source": "apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx::NoteRow（{path,title,updated?}）与 loadList 的 params {folder, limit}",
   "required": {
     "notes": [
       {
-        "path": "guide.md"
+        "path": "guide.md",
+        "title": "指南",
+        "updated": null
+      }
+    ],
+    "entries": [
+      {
+        "path": "guide.md",
+        "title": "指南",
+        "updated": null
       }
     ]
   },
   "optional": {
-    "$comment": "NoteRow.title 是前端必填，后端目录条目只有 path/kind/size，没有读文件标题、也没有 mtime；`updated` 前端可空。widget 的搜索读 `data.hits`、摘要读 `{configured,count,folders}`，后端仍回 `items`/`note_count`（本批未修）。folder/limit 参数后端也不认识（读 path/depth）。",
-    "known_gaps": {
-      "missing_on_rows": ["title", "updated"],
-      "endpoints": {
-        "GET /api/v1/knowledge/search": "前端读 hits，后端给 items",
-        "GET /api/v1/knowledge/summary": "前端读 configured/count/folders，后端给 root/note_count/markdown_count/total_bytes/truncated/generated_at"
-      }
-    }
+    "$comment": "title = 第一篇 `# ` 标题，没有就用文件名；updated = 文件 mtime（读不到就 null，不拿当前时间冒充——所以 fixture 只锁键存在）。folder 是前缀过滤、limit 截断，两者都会让 truncated=true。清单里的 entries 与 notes 同值（既有不变量）。搜索/摘要的别名见 knowledge-search.json / knowledge-summary.json。",
+    "legacy_keys": ["root", "path", "truncated", "kind", "size"]
   }
 }

@@ -59,6 +59,12 @@ pub struct ListQuery {
     pub path: Option<String>,
     #[serde(default)]
     pub depth: Option<u32>,
+    /// 只看某个子目录（相对知识库根的前缀过滤；前端 Dashboard 的文件夹 chip）。
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// 最多返回多少条（前端默认 60）；不传 = 不截断（保持旧行为）。
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +74,9 @@ pub struct SearchQuery {
     #[serde(default)]
     pub limit: Option<usize>,
 }
+
+/// 列表 `limit` 的上限：防呆，不是配额。
+const MAX_LIST_LIMIT: usize = 200;
 
 /// 把相对知识库的路径拼成工作区内的路径，并拦掉空段 / 前缀重复。
 pub(crate) fn knowledge_path(rel: &str) -> String {
@@ -90,6 +99,31 @@ fn shown_path(prefix: &str, entry_path: &str) -> String {
     }
 }
 
+/// `base` + `child`（两者都相对知识库根）；`base` 是根时直接返回 child。
+fn join_under(base: &str, child: &str) -> String {
+    let base = base.trim().trim_matches('/');
+    if base.is_empty() || base == "." {
+        child.to_owned()
+    } else {
+        format!("{base}/{child}")
+    }
+}
+
+/// `folder` 参数 → 相对知识库根的目录前缀。空 / 根 = 不过滤；越界路径 400。
+fn normalize_folder(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let rel = normalize_relative(raw)?;
+    let rel = rel.strip_prefix(KNOWLEDGE_DIR).unwrap_or(&rel);
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() || rel == "." {
+        Ok(None)
+    } else {
+        Ok(Some(rel.to_owned()))
+    }
+}
+
 fn entry_json(entry: &roostbot_tools::DirEntry) -> Value {
     json!({
         "path": entry.path,
@@ -101,7 +135,24 @@ fn entry_json(entry: &roostbot_tools::DirEntry) -> Value {
     })
 }
 
-/// `GET /api/v1/knowledge/notes?path=&depth=`
+/// 文件修改时间（RFC 3339）。读不到就是 `None`（**不拿当前时间冒充**）。
+async fn file_updated(root: &std::path::Path, workspace_rel: &str) -> Option<String> {
+    let modified = tokio::fs::metadata(root.join(workspace_rel))
+        .await
+        .ok()?
+        .modified()
+        .ok()?;
+    Some(chrono::DateTime::<Utc>::from(modified).to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+/// `GET /api/v1/knowledge/notes?path=&depth=&folder=&limit=`
+///
+/// 行形状对齐前端 `NoteRow`（`{path, title, updated?}`）：
+/// - `title`：第一篇 `# ` 标题，没有就用文件名（与详情接口同一套 [`note_title`]）；
+/// - `updated`：文件 mtime；读不到就是 `null`。
+///
+/// `folder` 是前缀过滤（`research` → `research/…`，主动过滤不算"还有更多"）；
+/// `limit` 截断才把 `truncated` 置为 `true`。
 pub async fn list_notes(
     State(state): State<AppState>,
     principal: Principal,
@@ -112,6 +163,8 @@ pub async fn list_notes(
 
     let rel = normalize_rel(query.path.as_deref());
     let depth = query.depth.unwrap_or(2).clamp(1, MAX_DEPTH);
+    let folder = normalize_folder(query.folder.as_deref())?;
+    let limit = query.limit.map(|limit| limit.clamp(1, MAX_LIST_LIMIT));
     let listing = match fs.list_dir(&knowledge_path(&rel), depth).await {
         Ok(listing) => listing,
         // 还没建知识库 = 空列表，不是 404。
@@ -128,24 +181,58 @@ pub async fn list_notes(
     } else {
         rel.as_str()
     };
-    let entries: Vec<Value> = listing
-        .entries
-        .iter()
-        .map(|entry| {
-            let mut json = entry_json(entry);
-            json["path"] = json!(shown_path(prefix, &entry.path));
-            json
-        })
-        .collect();
-    let notes = entries.clone();
+
+    // folder 过滤与 limit 截断都在读文件**之前**做：没返回的行不花读取成本。
+    let folder_prefix = folder.as_ref().map(|folder| format!("{folder}/"));
+    let mut candidates = Vec::new();
+    for entry in &listing.entries {
+        let shown = shown_path(prefix, &entry.path);
+        if folder_prefix
+            .as_ref()
+            .is_some_and(|prefix| !shown.starts_with(prefix.as_str()))
+        {
+            continue;
+        }
+        candidates.push((shown, entry));
+    }
+    let mut truncated = listing.truncated;
+    if let Some(limit) = limit
+        && candidates.len() > limit
+    {
+        candidates.truncate(limit);
+        truncated = true;
+    }
+
+    let mut rows = Vec::with_capacity(candidates.len());
+    for (shown, entry) in candidates {
+        let mut row = entry_json(entry);
+        row["path"] = json!(shown);
+        if entry.kind == EntryKind::File {
+            let workspace_rel = knowledge_path(&join_under(&rel, &entry.path));
+            // 标题要读正文；读失败（编码/临时 I/O）就退回文件名，不整列报错。
+            let content = fs
+                .read_file(&workspace_rel, 1, None)
+                .await
+                .ok()
+                .map(|result| result.content);
+            row["title"] = json!(note_title(content.as_deref().unwrap_or(""), &shown));
+            row["updated"] = json!(file_updated(fs.root(), &workspace_rel).await);
+        } else {
+            row["title"] = json!(shown.rsplit('/').next().unwrap_or(shown.as_str()));
+            row["updated"] = Value::Null;
+        }
+        rows.push(row);
+    }
+
+    let notes = rows.clone();
     Ok(Json(json!({
         "root": KNOWLEDGE_DIR,
         "path": rel,
-        "entries": entries,
+        "entries": rows,
         // 前端（`Dashboard/widgets/definitions/KnowledgeWidget.tsx`）读 `data.notes`；
         // `entries` 是既有键，保留给旧客户端。两个键同值。
         "notes": notes,
-        "truncated": listing.truncated,
+        "truncated": truncated,
     })))
 }
 
@@ -342,17 +429,55 @@ pub async fn search(
         }
     }
 
+    let total = items.len();
     Ok(Json(json!({
         "root": KNOWLEDGE_DIR,
         "query": query.q,
-        "items": items,
-        "total": items.len(),
+        "items": items.clone(),
+        // 前端（`KnowledgeWidget.tsx` 的搜索）读 `data.hits`；`items` 是既有键，
+        // 保留给旧客户端。两个键同值。
+        "hits": items,
+        "total": total,
         "scanned": scanned,
         "truncated": truncated,
     })))
 }
 
+/// 顶层文件夹的笔记数（前端 `FolderRow {name, count}`）。
+///
+/// 根目录笔记记作 `(根目录)`（半角括号）：前端 chip 用它表示"不按文件夹过滤"。
+/// 只统计文件；子文件夹归到它的一级目录名下。
+fn folder_rows(files: &[&roostbot_tools::DirEntry]) -> Vec<Value> {
+    let mut folders: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for entry in files {
+        match entry.path.split_once('/') {
+            Some((folder, _)) => *folders.entry(folder).or_default() += 1,
+            None => *folders.entry(ROOT_FOLDER_LABEL).or_default() += 1,
+        }
+    }
+    let mut rows: Vec<Value> = folders
+        .into_iter()
+        .map(|(name, count)| json!({ "name": name, "count": count }))
+        .collect();
+    // 根目录排第一（BTreeMap 已按名字排好），再是各文件夹。
+    if let Some(index) = rows.iter().position(|row| row["name"] == ROOT_FOLDER_LABEL) {
+        let root = rows.remove(index);
+        rows.insert(0, root);
+    }
+    rows
+}
+
+/// 根目录笔记在 `folders` 里的展示名（与前端 `KnowledgeWidget.tsx` 的特判一致）。
+const ROOT_FOLDER_LABEL: &str = "(根目录)";
+
 /// `GET /api/v1/knowledge/summary`
+///
+/// 旧键（note_count / markdown_count / total_bytes）保留；前端 Dashboard 读
+/// `{configured, count, folders}`，这里加别名：
+/// - `configured`：知识库根目录存在（空目录也算"已配置"，只是没笔记）；
+/// - `count`：`note_count` 的同值别名；
+/// - `folders`：顶层文件夹与笔记数（根目录笔记记作 `(根目录)`，与前端 chip 的
+///   特判字符串一致）。
 pub async fn summary(
     State(state): State<AppState>,
     principal: Principal,
@@ -360,17 +485,14 @@ pub async fn summary(
     let workspace = ensure_home_workspace(&state, &principal).await?;
     let fs = workspace_backend(&state, &workspace)?;
 
-    let listing = match fs.list_dir(KNOWLEDGE_DIR, MAX_DEPTH).await {
-        Ok(listing) => listing,
-        Err(roostbot_agent::tool::ToolError::NotFound(_)) => roostbot_tools::ListDirResult {
-            entries: Vec::new(),
-            truncated: false,
-        },
+    let (entries, truncated, configured) = match fs.list_dir(KNOWLEDGE_DIR, MAX_DEPTH).await {
+        Ok(listing) => (listing.entries, listing.truncated, true),
+        // 还没建 knowledge/ → 诚实 configured=false，不是 404。
+        Err(roostbot_agent::tool::ToolError::NotFound(_)) => (Vec::new(), false, false),
         Err(err) => return Err(map_file_error(err)),
     };
 
-    let files: Vec<&roostbot_tools::DirEntry> = listing
-        .entries
+    let files: Vec<&roostbot_tools::DirEntry> = entries
         .iter()
         .filter(|entry| entry.kind == EntryKind::File)
         .collect();
@@ -380,13 +502,17 @@ pub async fn summary(
         .filter(|entry| entry.path.to_lowercase().ends_with(".md"))
         .count();
     let total_bytes: u64 = files.iter().map(|entry| entry.size).sum();
+    let folders = folder_rows(&files);
 
     Ok(Json(json!({
         "root": KNOWLEDGE_DIR,
+        "configured": configured,
+        "count": note_count,
+        "folders": folders,
         "note_count": note_count,
         "markdown_count": markdown_count,
         "total_bytes": total_bytes,
-        "truncated": listing.truncated,
+        "truncated": truncated,
         "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     })))
 }

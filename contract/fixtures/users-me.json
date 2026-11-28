@@ -1,8 +1,17 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 User，不是从后端生成）。**未修的重大不一致**：前端 User 必填 user_id/email，后端给 id/display_name，且没有 email；useSetupGate 还要 has_api_key/has_oauth_token、useLocaleChoice 要 locale、OnboardingProvider 要 onboarding_completed，后端都没给。required 只锁当前能保证的字段。",
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 User，不是从后端生成）。形状对齐批次 P2a 已补齐 user_id/email/name/timezone/locale/has_api_key/has_oauth_token/personalization_completed/onboarding_completed；required 现在锁整组字段。",
   "endpoint": "GET /api/v1/users/me",
-  "source": "apps/web/src/types/api.ts::User；消费方 apps/web/src/hooks/useUser.ts、useSetupGate.ts、useLocaleChoice.ts、OnboardingProvider.tsx",
+  "source": "apps/web/src/types/api.ts::User；消费方 apps/web/src/hooks/useUser.ts、useSetupGate.ts、useLocaleChoice.ts、apps/web/src/pages/Onboarding/OnboardingProvider.tsx",
   "required": {
+    "user_id": "user-shape",
+    "email": null,
+    "name": null,
+    "timezone": null,
+    "locale": "en",
+    "has_api_key": false,
+    "has_oauth_token": false,
+    "personalization_completed": false,
+    "onboarding_completed": false,
     "access_tier": 0,
     "deployment_serves": false,
     "avatar_url": null,
@@ -10,20 +19,14 @@
     "updated_at": "2026-01-01T00:00:00.000Z"
   },
   "optional": {
-    "$comment": "后端多给 id/display_name/plan_tier。前端 User 的 `[key:string]: unknown` 让这些缺字段不在类型层报错，但运行时会读到 undefined。",
+    "$comment": "只剩 plan_display_name（我们没有套餐展示名，只有数字 plan_tier，不编造）；后端多给 id/display_name/plan_tier 旧键。email 是诚实 null：认证层从未给我们邮箱。",
+    "honest_nulls": {
+      "email": "认证层不发邮箱，v1 没有存过",
+      "timezone": "preferences 里没有就是 null",
+      "name": "display_name 没设置时是 null（fixture 只要求键存在）"
+    },
     "known_gaps": {
-      "missing": [
-        "user_id",
-        "email",
-        "name",
-        "timezone",
-        "locale",
-        "has_api_key",
-        "has_oauth_token",
-        "plan_display_name",
-        "personalization_completed",
-        "onboarding_completed"
-      ],
+      "missing": ["plan_display_name"],
       "backend_only": ["id", "display_name", "plan_tier"]
     }
   }

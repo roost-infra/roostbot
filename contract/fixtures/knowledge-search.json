@@ -1,0 +1,18 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx 的 `api.get<{hits: SearchHit[]}>('/api/v1/knowledge/search')`，不是从后端生成）。形状对齐批次 P2a：加 `hits`（与旧键 `items` 同值）。",
+  "endpoint": "GET /api/v1/knowledge/search",
+  "source": "apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx::SearchHit 与搜索请求 params {q, limit, folder}",
+  "required": {
+    "hits": [
+      {
+        "path": "guide.md",
+        "snippet": "正文"
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "SearchHit.title / tags / score 前端只用于展示与排序；v1 的搜索是子串扫描，没有 rank 分数，也不从 frontmatter 取 tags 进命中行（诚实缺失，不编造分数）。`items` 是既有键，与 hits 同值。",
+    "missing_on_rows": ["title", "tags", "score"],
+    "legacy_keys": ["root", "query", "items", "total", "scanned", "truncated"]
+  }
+}

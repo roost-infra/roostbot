@@ -1,0 +1,22 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/messages.ts 的 listWorkspaceFiles 与 hooks/useWorkspaceFiles.ts，不是从后端生成）。形状对齐批次 P2a：列表补 `files: string[]`（前端 `buildFileTree` 直接消费）与 `workspace_id`；`entries` 是 v1 旧键、保留。",
+  "endpoint": "GET /api/v1/workspaces/{workspace_id}/files",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/messages.ts::listWorkspaceFiles（注释形状 {workspace_id, path, files}）",
+  "required": {
+    "workspace_id": "00000000-0000-0000-0000-000000000000",
+    "path": ".",
+    "entries": [
+      {
+        "path": "report.md",
+        "kind": "file",
+        "size": 1
+      }
+    ],
+    "files": ["report.md"],
+    "truncated": false
+  },
+  "optional": {
+    "$comment": "files 只含 kind=file 的条目，且是工作区相对路径（列子目录时补上 `path/` 前缀）；目录不进 files，因为前端 buildFileTree 只吃文件路径。entries / truncated 是 v1 旧键，保留给旧客户端。",
+    "legacy_keys": ["entries", "truncated"]
+  }
+}

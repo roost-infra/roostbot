@@ -20,8 +20,12 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::{AppState, ModelCatalog, router};
-use roostbot_core::{ComputerId, Env, Settings};
-use roostbot_store::{ComputerKind, NewComputer, NewPlugin, PluginManifest, ResourceTier};
+use roostbot_core::{ComputerId, Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
+use roostbot_protocol::Thread;
+use roostbot_protocol::item::ThreadSettings;
+use roostbot_store::{
+    ComputerKind, NewComputer, NewPlugin, NewSubAgent, PluginManifest, ResourceTier, SubAgentStatus,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -208,6 +212,79 @@ impl Harness {
             .unwrap_or_else(|| panic!("Home 响应缺 owner_id: {home}"))
             .to_owned()
     }
+
+    /// 直接种一条线程（带/不带父线程）。子代理是"父线程 + 登记行"，
+    /// 列表要非空行只能这么造（没有 `POST /subagents`）。
+    async fn seed_thread(&self, owner: &str, parent: Option<ThreadId>) -> ThreadId {
+        let id = ThreadId::now();
+        self.state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id,
+                    workspace_id: WorkspaceId::now(),
+                    title: Some("子代理".to_owned()),
+                    parent_thread_id: parent,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                owner,
+            )
+            .await
+            .expect("种线程");
+        id
+    }
+
+    /// 种一个**已结束**的子代理（父线程 + 子线程 + 登记行），返回子线程 id。
+    ///
+    /// `role` / `status` / `created_at` / `summary` 只有登记行有，所以行级形状
+    /// 必须靠它；不走引擎 spawner（这里只测 GET 的形状，不测运行行为）。
+    async fn seed_subagent(&self, owner: &str) -> (ThreadId, ThreadId, &'static str) {
+        let parent = self.seed_thread(owner, None).await;
+        let child = self.seed_thread(owner, Some(parent)).await;
+        let name = "sa-shapecontract";
+        self.state
+            .stores
+            .subagent
+            .register(
+                NewSubAgent {
+                    name,
+                    thread_id: child,
+                    parent_thread_id: parent,
+                    user_id: owner,
+                    parent_turn_id: TurnId::now(),
+                    depth: 1,
+                    role: Some("research"),
+                    run_id: RunId::now(),
+                    turn_id: TurnId::now(),
+                },
+                3,
+            )
+            .await
+            .expect("登记子代理");
+        self.state
+            .stores
+            .subagent
+            .finish(name, SubAgentStatus::Completed, Some("结论"))
+            .await
+            .expect("写终态");
+        (parent, child, name)
+    }
+
+    /// 往工作区写一个文件（`PUT .../files/write`），返回 200 的响应体。
+    async fn write_workspace_file(&self, workspace_id: &str, path: &str, content: &str) -> Value {
+        let (status, body) = self
+            .send(
+                "PUT",
+                &format!("/api/v1/workspaces/{workspace_id}/files/write"),
+                Some(json!({ "path": path, "content": content })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "写 {path} 失败: {body}");
+        body
+    }
 }
 
 fn assert_fixture(name: &str, response: &Value) {
@@ -231,6 +308,8 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "models",
         "skills",
         "knowledge-notes",
+        "knowledge-search",
+        "knowledge-summary",
         "mcp-servers",
         "plugins",
         "memory-user",
@@ -239,6 +318,8 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "automations",
         "subagents",
         "users-me",
+        "workspace-files",
+        "workspace-file-read",
         "commands",
         "artifact",
         "artifact-versions",
@@ -507,19 +588,15 @@ async fn skills_response_matches_fixture() {
     assert_eq!(ws_row["workspace_id"], workspace_id, "{scoped}");
 }
 
-/// `GET /knowledge/notes`：前端读 `data.notes`，后端旧键 `entries` 保留且同值。
+/// `GET /knowledge/notes`：前端读 `data.notes`，后端旧键 `entries` 保留且同值；
+/// 行补 `title` / `updated`（前端 `NoteRow`）。
 #[tokio::test]
 async fn knowledge_notes_response_matches_fixture() {
     let harness = Harness::new();
     let workspace_id = harness.home_workspace().await;
-    let (status, written) = harness
-        .send(
-            "PUT",
-            &format!("/api/v1/workspaces/{workspace_id}/files/write"),
-            Some(json!({ "path": "knowledge/guide.md", "content": "# 指南\n\n正文\n" })),
-        )
+    harness
+        .write_workspace_file(&workspace_id, "knowledge/guide.md", "# 指南\n\n正文\n")
         .await;
-    assert_eq!(status, StatusCode::OK, "写 note 失败: {written}");
 
     let (status, body) = harness.send("GET", "/api/v1/knowledge/notes", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -528,7 +605,154 @@ async fn knowledge_notes_response_matches_fixture() {
         "`notes` 必须与旧键 `entries` 同值: {body}"
     );
     assert_eq!(body["notes"].as_array().map(Vec::len), Some(1), "{body}");
+    let row = &body["notes"][0];
+    assert_eq!(row["title"], json!("指南"), "取第一篇 # 标题: {body}");
+    assert!(
+        row["updated"]
+            .as_str()
+            .is_some_and(|time| time.contains('T')),
+        "有 mtime 就是 RFC 3339，读不到才是 null: {body}"
+    );
     assert_fixture("knowledge-notes", &body);
+}
+
+/// `GET /knowledge/notes?folder=&limit=`：前缀过滤 + 截断（都记进 truncated），
+/// 以及没有标题的 note 用文件名、空知识库的空数据路径。
+#[tokio::test]
+async fn knowledge_notes_filter_limit_and_titles() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    for (path, content) in [
+        ("knowledge/guide.md", "# 指南\n正文\n"),
+        ("knowledge/research/a.md", "没有标题的笔记\n"),
+        ("knowledge/research/b.md", "# B 笔记\n正文\n"),
+    ] {
+        harness
+            .write_workspace_file(&workspace_id, path, content)
+            .await;
+    }
+
+    // 不过滤：三篇笔记都在（目录行也随 entries 保留，与旧键同值），
+    // 没有标题的那篇退回文件名（去掉 .md）。
+    let (status, body) = harness
+        .send("GET", "/api/v1/knowledge/notes?depth=3", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["notes"].as_array().expect("notes");
+    assert_eq!(rows.len(), 4, "3 篇笔记 + 1 个目录行: {body}");
+    let untitled = rows
+        .iter()
+        .find(|row| row["path"] == json!("research/a.md"))
+        .unwrap_or_else(|| panic!("缺 research/a.md: {body}"));
+    assert_eq!(untitled["title"], json!("a"), "没有标题用文件名: {body}");
+    assert_eq!(body["truncated"], json!(false), "{body}");
+
+    // folder 前缀过滤：只留 research/ 下的两篇。
+    let (status, body) = harness
+        .send(
+            "GET",
+            "/api/v1/knowledge/notes?depth=3&folder=research",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let paths: Vec<&str> = body["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .filter_map(|row| row["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["research/a.md", "research/b.md"], "{body}");
+    assert_eq!(body["truncated"], json!(false), "过滤不是截断: {body}");
+
+    // limit 截断：剩一行，truncated=true。
+    let (status, body) = harness
+        .send("GET", "/api/v1/knowledge/notes?depth=3&limit=1", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["notes"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["truncated"], json!(true), "{body}");
+
+    // folder 越界（`..`）与文件接口同一个 400。
+    let (status, _) = harness
+        .send("GET", "/api/v1/knowledge/notes?folder=..%2Fetc", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 空数据路径：新用户还没有 knowledge/ 目录。
+    let empty = Harness::new();
+    let (status, body) = empty.send("GET", "/api/v1/knowledge/notes", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["notes"], json!([]), "{body}");
+    assert_fixture("knowledge-notes", &body);
+}
+
+/// `GET /knowledge/search`：前端读 `hits`，旧键 `items` 同值；空知识库为空数组。
+#[tokio::test]
+async fn knowledge_search_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    harness
+        .write_workspace_file(&workspace_id, "knowledge/guide.md", "# 指南\n正文\n")
+        .await;
+
+    let (status, body) = harness
+        .send("GET", "/api/v1/knowledge/search?q=%E6%AD%A3%E6%96%87", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["hits"], body["items"],
+        "`hits` 必须与旧键 `items` 同值: {body}"
+    );
+    assert_eq!(body["hits"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("knowledge-search", &body);
+
+    let empty = Harness::new();
+    let (status, body) = empty
+        .send("GET", "/api/v1/knowledge/search?q=guide", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hits"], json!([]), "{body}");
+    assert_fixture("knowledge-search", &body);
+}
+
+/// `GET /knowledge/summary`：前端读 `{configured,count,folders}`，旧键保留。
+#[tokio::test]
+async fn knowledge_summary_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    for (path, content) in [
+        ("knowledge/guide.md", "# 指南\n正文\n"),
+        ("knowledge/research/a.md", "a\n"),
+        ("knowledge/research/b.md", "b\n"),
+    ] {
+        harness
+            .write_workspace_file(&workspace_id, path, content)
+            .await;
+    }
+
+    let (status, body) = harness.send("GET", "/api/v1/knowledge/summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], json!(true), "{body}");
+    assert_eq!(body["count"], body["note_count"], "count 是别名: {body}");
+    assert_eq!(body["count"], json!(3), "{body}");
+    assert_eq!(
+        body["folders"],
+        json!([
+            { "name": "(根目录)", "count": 1 },
+            { "name": "research", "count": 2 },
+        ]),
+        "顶层文件夹 + 根目录桶: {body}"
+    );
+    assert_fixture("knowledge-summary", &body);
+
+    // 空数据路径：没有 knowledge/ 目录 → configured=false，不是 404。
+    let empty = Harness::new();
+    let (status, body) = empty.send("GET", "/api/v1/knowledge/summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], json!(false), "{body}");
+    assert_eq!(body["count"], json!(0), "{body}");
+    assert_eq!(body["folders"], json!([]), "{body}");
 }
 
 /// `GET /mcp/servers`：从裸数组改成 `{servers, max_servers}`（前端 CatalogServerList）。
@@ -726,10 +950,9 @@ async fn automations_response_matches_fixture() {
     assert_fixture("automations", &body);
 }
 
-/// `GET /subagents`：**只锁能保证的顶层键**。前端要的 main/connectors/limits
-/// 等本批没实现，记录在 fixture 的 known_gaps（这是审计出的重大不一致）。
+/// `GET /subagents` 的**空数据路径**：新库没有子代理，数组为空但外壳键都在。
 #[tokio::test]
-async fn subagents_response_matches_fixture() {
+async fn subagents_empty_list_matches_fixture() {
     let harness = Harness::new();
     let (status, body) = harness.send("GET", "/api/v1/subagents", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -741,8 +964,52 @@ async fn subagents_response_matches_fixture() {
     assert_fixture("subagents", &body);
 }
 
-/// `GET /users/me`：只锁当前能保证的字段；前端 User 的 user_id/email 等
-/// 已知缺失记录在 fixture 的 known_gaps（本批未修）。
+/// `GET /subagents` 的**非空行**：前端 `SubagentView` 的字段逐项断言。
+///
+/// 空数组会让 fixture 的行断言空转，所以必须真种一行；`role` / `status` /
+/// `created_at` / `summary` 来自登记表，`instructions` 来自 `persona`。
+#[tokio::test]
+async fn subagents_response_matches_fixture() {
+    let harness = Harness::new();
+    let owner = harness.user_id().await;
+    let (parent, child, name) = harness.seed_subagent(&owner).await;
+
+    let (status, body) = harness.send("GET", "/api/v1/subagents", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["subagents"].as_array().map(Vec::len),
+        Some(1),
+        "种了一个子代理就必须列出一个: {body}"
+    );
+    let row = &body["subagents"][0];
+    assert_eq!(row["name"], json!(child.to_string()));
+    assert_eq!(row["thread_id"], json!(child.to_string()));
+    assert_eq!(row["parent_thread_id"], json!(parent.to_string()));
+    // 登记表事实：终态 / 角色 / 摘要 / 深度（线程列里没有这几项）。
+    assert_eq!(row["status"], json!("completed"));
+    assert_eq!(row["role"], json!("research"));
+    assert_eq!(row["depth"], json!(1));
+    assert_eq!(row["summary"], json!("结论"));
+    // dsalpha 的行字段：没有数据来源的按空值返回，不是 undefined。
+    assert_eq!(row["kind"], json!("custom"));
+    assert_eq!(row["edited"], json!(false));
+    assert_eq!(row["enabled"], json!(true));
+    assert_eq!(row["brokerages"], json!("off"));
+    assert_eq!(row["base"], Value::Null);
+    assert_eq!(row["tools"], json!([]));
+    assert_eq!(row["available_to"], json!([]));
+    assert_eq!(row["problems"], json!([]));
+    assert_eq!(row["file"], Value::Null);
+    // 服务端仍然能用线程 id 或短名字定位这一行。
+    let (status, _) = harness
+        .send("GET", &format!("/api/v1/subagents/{name}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "短名字仍可寻址");
+    assert_fixture("subagents", &body);
+}
+
+/// `GET /users/me` 的**空数据路径**：新用户没有 key / OAuth / 偏好，
+/// 派生的布尔与 locale 都要落在诚实默认值上。
 #[tokio::test]
 async fn users_me_response_matches_fixture() {
     let harness = Harness::new();
@@ -750,7 +1017,208 @@ async fn users_me_response_matches_fixture() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["access_tier"].is_number(), "{body}");
     assert!(body["deployment_serves"].is_boolean(), "{body}");
+    assert_eq!(body["email"], Value::Null, "没有邮箱来源就是 null: {body}");
+    assert_eq!(body["locale"], json!("en"), "缺省语言: {body}");
+    assert_eq!(body["has_api_key"], json!(false), "{body}");
+    assert_eq!(body["has_oauth_token"], json!(false), "{body}");
+    assert_eq!(body["onboarding_completed"], json!(false), "{body}");
     assert_fixture("users-me", &body);
+}
+
+/// `GET /users/me` 的派生字段：别名、locale/timezone、key 与 onboarding 的判定。
+///
+/// 三条写入路径各来一次：资料（display_name）、偏好（locale/timezone/onboarding）、
+/// BYOK key。然后一次读取就看到它们对 User 的影响。
+#[tokio::test]
+async fn users_me_derives_dsalpha_fields() {
+    let harness = Harness::new();
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/api/v1/users/me",
+            Some(json!({ "display_name": "形状契约用户" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/api/v1/users/me/preferences",
+            Some(json!({
+                "other_preference": {
+                    "locale": "zh-CN",
+                    "timezone": "Asia/Shanghai",
+                    "onboarding": { "gettingStartedDoneAt": { "welcome": "2026-01-01T00:00:00Z" } }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/api/v1/users/me/api-keys",
+            Some(json!({ "provider": "openai", "key": "sk-shape-contract" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = harness.send("GET", "/api/v1/users/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user_id"], body["id"], "user_id 是 id 的别名: {body}");
+    assert_eq!(
+        body["name"], body["display_name"],
+        "name 是 display_name 的别名: {body}"
+    );
+    assert_eq!(body["name"], json!("形状契约用户"));
+    assert_eq!(body["locale"], json!("zh-CN"), "{body}");
+    assert_eq!(body["timezone"], json!("Asia/Shanghai"), "{body}");
+    assert_eq!(body["has_api_key"], json!(true), "{body}");
+    assert_eq!(body["personalization_completed"], json!(true), "{body}");
+    assert_eq!(body["onboarding_completed"], json!(true), "{body}");
+    assert_eq!(
+        body["email"],
+        Value::Null,
+        "email 仍然没有来源（不编造）: {body}"
+    );
+    // 整个响应仍满足前端 User 形状。
+    assert_fixture("users-me", &body);
+}
+
+// ---------------------------------------------------------------- files
+
+/// `GET /workspaces/{id}/files`：前端要的 `files: string[]` 是**工作区相对的扁平
+/// 文件路径**，与 `entries` 同源（只取文件）；列子目录时要补上目录前缀。
+#[tokio::test]
+async fn workspace_files_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    harness
+        .write_workspace_file(&workspace_id, "report.md", "# 报告\n正文\n")
+        .await;
+    harness
+        .write_workspace_file(&workspace_id, "docs/notes.md", "notes\n")
+        .await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files?path=.&depth=2"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace_id"], json!(workspace_id));
+    let files = body["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("files 必须是数组: {body}"));
+    assert!(
+        files.contains(&json!("report.md")),
+        "根目录文件要在 files 里: {body}"
+    );
+    assert!(
+        files.contains(&json!("docs/notes.md")),
+        "递归文件要用工作区相对路径: {body}"
+    );
+    assert!(
+        !files.contains(&json!("docs")),
+        "目录不能进 files（前端 buildFileTree 只吃文件路径）: {body}"
+    );
+    assert_eq!(
+        files.len(),
+        body["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter(|entry| entry["kind"] == json!("file"))
+            .count(),
+        "files 与 entries 的文件条目同源: {body}"
+    );
+    assert_fixture("workspace-files", &body);
+
+    // 列子目录：entries 相对该目录，files 仍相对工作区根（可直接喂文件树）。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files?path=docs"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["files"],
+        json!(["docs/notes.md"]),
+        "列 docs 时 files 要带 docs/ 前缀: {body}"
+    );
+
+    // 空数据路径：新工作区没有文件，键都在且是空数组（`.agents` 挂载目录是
+    // dir，不会进 files）。
+    let empty = Harness::new();
+    let empty_workspace = empty.home_workspace().await;
+    let (status, body) = empty
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{empty_workspace}/files"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"], json!([]), "{body}");
+    assert_fixture("workspace-files", &body);
+}
+
+/// `GET /workspaces/{id}/files/read`：补 `workspace_id` 与按扩展名推导的 `mime`。
+#[tokio::test]
+async fn workspace_file_read_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    harness
+        .write_workspace_file(&workspace_id, "report.md", "# 报告\n正文\n")
+        .await;
+    harness
+        .write_workspace_file(&workspace_id, "data/blob.zzz", "不是已知扩展名\n")
+        .await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files/read?path=report.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace_id"], json!(workspace_id));
+    assert_eq!(body["content"], json!("# 报告\n正文\n"));
+    assert_eq!(
+        body["mime"],
+        json!("text/markdown; charset=utf-8"),
+        "按扩展名推导: {body}"
+    );
+    assert_fixture("workspace-file-read", &body);
+
+    // 未知扩展名：诚实 application/octet-stream，不嗅探、不猜。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files/read?path=data/blob.zzz"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mime"], json!("application/octet-stream"), "{body}");
+
+    // 归属/404 语义不变：不存在的文件仍是 404。
+    let (status, _) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/files/read?path=missing.md"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// `GET /threads/{id}/commands`：`{thread_id, commands}`（审计未发现差）。
