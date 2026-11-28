@@ -326,6 +326,9 @@ impl KnowledgeService for ApiKnowledge {
             Query(crate::routes::knowledge::ListQuery {
                 path: path.map(str::to_owned),
                 depth: Some(depth),
+                // agent 工具没有"文件夹/分页"概念：不过滤、不截断。
+                folder: None,
+                limit: None,
             }),
         )
         .await

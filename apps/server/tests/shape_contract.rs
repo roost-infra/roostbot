@@ -308,6 +308,8 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "models",
         "skills",
         "knowledge-notes",
+        "knowledge-search",
+        "knowledge-summary",
         "mcp-servers",
         "plugins",
         "memory-user",
@@ -514,19 +516,15 @@ async fn skills_response_matches_fixture() {
     assert_fixture("skills", &body);
 }
 
-/// `GET /knowledge/notes`：前端读 `data.notes`，后端旧键 `entries` 保留且同值。
+/// `GET /knowledge/notes`：前端读 `data.notes`，后端旧键 `entries` 保留且同值；
+/// 行补 `title` / `updated`（前端 `NoteRow`）。
 #[tokio::test]
 async fn knowledge_notes_response_matches_fixture() {
     let harness = Harness::new();
     let workspace_id = harness.home_workspace().await;
-    let (status, written) = harness
-        .send(
-            "PUT",
-            &format!("/api/v1/workspaces/{workspace_id}/files/write"),
-            Some(json!({ "path": "knowledge/guide.md", "content": "# 指南\n\n正文\n" })),
-        )
+    harness
+        .write_workspace_file(&workspace_id, "knowledge/guide.md", "# 指南\n\n正文\n")
         .await;
-    assert_eq!(status, StatusCode::OK, "写 note 失败: {written}");
 
     let (status, body) = harness.send("GET", "/api/v1/knowledge/notes", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -535,7 +533,154 @@ async fn knowledge_notes_response_matches_fixture() {
         "`notes` 必须与旧键 `entries` 同值: {body}"
     );
     assert_eq!(body["notes"].as_array().map(Vec::len), Some(1), "{body}");
+    let row = &body["notes"][0];
+    assert_eq!(row["title"], json!("指南"), "取第一篇 # 标题: {body}");
+    assert!(
+        row["updated"]
+            .as_str()
+            .is_some_and(|time| time.contains('T')),
+        "有 mtime 就是 RFC 3339，读不到才是 null: {body}"
+    );
     assert_fixture("knowledge-notes", &body);
+}
+
+/// `GET /knowledge/notes?folder=&limit=`：前缀过滤 + 截断（都记进 truncated），
+/// 以及没有标题的 note 用文件名、空知识库的空数据路径。
+#[tokio::test]
+async fn knowledge_notes_filter_limit_and_titles() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    for (path, content) in [
+        ("knowledge/guide.md", "# 指南\n正文\n"),
+        ("knowledge/research/a.md", "没有标题的笔记\n"),
+        ("knowledge/research/b.md", "# B 笔记\n正文\n"),
+    ] {
+        harness
+            .write_workspace_file(&workspace_id, path, content)
+            .await;
+    }
+
+    // 不过滤：三篇笔记都在（目录行也随 entries 保留，与旧键同值），
+    // 没有标题的那篇退回文件名（去掉 .md）。
+    let (status, body) = harness
+        .send("GET", "/api/v1/knowledge/notes?depth=3", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["notes"].as_array().expect("notes");
+    assert_eq!(rows.len(), 4, "3 篇笔记 + 1 个目录行: {body}");
+    let untitled = rows
+        .iter()
+        .find(|row| row["path"] == json!("research/a.md"))
+        .unwrap_or_else(|| panic!("缺 research/a.md: {body}"));
+    assert_eq!(untitled["title"], json!("a"), "没有标题用文件名: {body}");
+    assert_eq!(body["truncated"], json!(false), "{body}");
+
+    // folder 前缀过滤：只留 research/ 下的两篇。
+    let (status, body) = harness
+        .send(
+            "GET",
+            "/api/v1/knowledge/notes?depth=3&folder=research",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let paths: Vec<&str> = body["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .filter_map(|row| row["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["research/a.md", "research/b.md"], "{body}");
+    assert_eq!(body["truncated"], json!(false), "过滤不是截断: {body}");
+
+    // limit 截断：剩一行，truncated=true。
+    let (status, body) = harness
+        .send("GET", "/api/v1/knowledge/notes?depth=3&limit=1", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["notes"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["truncated"], json!(true), "{body}");
+
+    // folder 越界（`..`）与文件接口同一个 400。
+    let (status, _) = harness
+        .send("GET", "/api/v1/knowledge/notes?folder=..%2Fetc", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 空数据路径：新用户还没有 knowledge/ 目录。
+    let empty = Harness::new();
+    let (status, body) = empty.send("GET", "/api/v1/knowledge/notes", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["notes"], json!([]), "{body}");
+    assert_fixture("knowledge-notes", &body);
+}
+
+/// `GET /knowledge/search`：前端读 `hits`，旧键 `items` 同值；空知识库为空数组。
+#[tokio::test]
+async fn knowledge_search_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    harness
+        .write_workspace_file(&workspace_id, "knowledge/guide.md", "# 指南\n正文\n")
+        .await;
+
+    let (status, body) = harness
+        .send("GET", "/api/v1/knowledge/search?q=%E6%AD%A3%E6%96%87", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["hits"], body["items"],
+        "`hits` 必须与旧键 `items` 同值: {body}"
+    );
+    assert_eq!(body["hits"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("knowledge-search", &body);
+
+    let empty = Harness::new();
+    let (status, body) = empty
+        .send("GET", "/api/v1/knowledge/search?q=guide", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hits"], json!([]), "{body}");
+    assert_fixture("knowledge-search", &body);
+}
+
+/// `GET /knowledge/summary`：前端读 `{configured,count,folders}`，旧键保留。
+#[tokio::test]
+async fn knowledge_summary_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    for (path, content) in [
+        ("knowledge/guide.md", "# 指南\n正文\n"),
+        ("knowledge/research/a.md", "a\n"),
+        ("knowledge/research/b.md", "b\n"),
+    ] {
+        harness
+            .write_workspace_file(&workspace_id, path, content)
+            .await;
+    }
+
+    let (status, body) = harness.send("GET", "/api/v1/knowledge/summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], json!(true), "{body}");
+    assert_eq!(body["count"], body["note_count"], "count 是别名: {body}");
+    assert_eq!(body["count"], json!(3), "{body}");
+    assert_eq!(
+        body["folders"],
+        json!([
+            { "name": "(根目录)", "count": 1 },
+            { "name": "research", "count": 2 },
+        ]),
+        "顶层文件夹 + 根目录桶: {body}"
+    );
+    assert_fixture("knowledge-summary", &body);
+
+    // 空数据路径：没有 knowledge/ 目录 → configured=false，不是 404。
+    let empty = Harness::new();
+    let (status, body) = empty.send("GET", "/api/v1/knowledge/summary", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], json!(false), "{body}");
+    assert_eq!(body["count"], json!(0), "{body}");
+    assert_eq!(body["folders"], json!([]), "{body}");
 }
 
 /// `GET /mcp/servers`：从裸数组改成 `{servers, max_servers}`（前端 CatalogServerList）。

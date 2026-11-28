@@ -1,0 +1,19 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx 的 `api.get<Summary>('/api/v1/knowledge/summary')`，不是从后端生成）。形状对齐批次 P2a：加 `configured` / `count` / `folders`（旧键 note_count 等保留）。",
+  "endpoint": "GET /api/v1/knowledge/summary",
+  "source": "apps/web/src/pages/Dashboard/widgets/definitions/KnowledgeWidget.tsx::Summary {configured, count, folders: FolderRow[]}",
+  "required": {
+    "configured": true,
+    "count": 1,
+    "folders": [
+      {
+        "name": "(根目录)",
+        "count": 1
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "configured = knowledge/ 根目录存在（空目录也算已配置）；count = note_count 同值；folders 只列顶层文件夹 + 根目录笔记桶，名字 `(根目录)` 是前端 chip 的约定（点它 = 不按文件夹过滤）。",
+    "legacy_keys": ["root", "note_count", "markdown_count", "total_bytes", "truncated", "generated_at"]
+  }
+}
