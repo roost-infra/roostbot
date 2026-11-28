@@ -47,7 +47,9 @@ pub const MANIFEST_VERSION: u32 = 1;
 /// 用 dsalpa 的字面值而不是改叫 `roostbot-user`：`skills-lock.json` 是沙箱里
 /// 跨实现共享的格式，名字一改，同一台机器上两个实现就会互相把对方的内容当自装。
 pub const SOURCE_TYPE_MANAGED: &str = "langalpha-user";
-/// 平台技能（预置）。本批还没有平台技能来源，但 lock 里读到时要保留语义。
+/// 平台技能（预置）。内置技能**不物化**到工作区（见 `docs/design/skills.md`）：
+/// 它们是只读资产，进了 `.agents/skills/` 会被本文件的清理逻辑当成无来源目录。
+/// 这个常量只用于读到别人的 lock 时保留语义（`is_agent_installed` 的判据）。
 pub const SOURCE_TYPE_PLATFORM: &str = "platform";
 /// agent 在沙箱里自己装的技能：没有服务端来源，**同步永不替换、永不删除**。
 pub const SOURCE_TYPE_AGENT: &str = "agent";

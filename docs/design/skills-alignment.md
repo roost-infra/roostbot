@@ -38,7 +38,7 @@ a skill in the manifest that can never be materialized"**——行存在但字�
 
 | 来源 | lock 标记 | 同步行为 |
 |---|---|---|
-| 平台 skill | `owner=platform` | 可替换/裁剪 |
+| 平台 skill | `owner=platform` | 可替换/裁剪（本仓库的 8 个内置技能**不物化**，见 `skills.md`） |
 | 服务端管理的用户 skill | `owner=user, sourceType=langalpha-user` | 可替换/裁剪（DB 是真相） |
 | **agent 自己装的** | `owner=user, sourceType≠langalpha-user` | **永不替换、永不删除** |
 | 双向同步（linked） | `sync.linkedSkillId` 有值 | 只有 reconciler 能写 |
