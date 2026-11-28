@@ -19,6 +19,7 @@ import { useTranscriptRead, type TranscriptReader } from './useTranscript';
 // like the chart tab they load when looked at rather than with the panel.
 const DetailPanel = React.lazy(() => import('../DetailPanel'));
 const SourcesPanel = React.lazy(() => import('../SourcesPanel'));
+const ReviewPanel = React.lazy(() => import('../review/ReviewPanel'));
 
 interface ActiveTabBodyProps {
   activeTab: FileTab;
@@ -99,6 +100,17 @@ export function ActiveTabBody({
       );
     case 'sources':
       return <SourcesTabBody transcript={transcript} messageId={activeTab.messageId} onOpenFile={onOpenFile} />;
+    case 'review':
+      return (
+        <Suspense fallback={null}>
+          <ReviewPanel
+            workspaceId={workspaceId}
+            threadId={threadId}
+            reviewId={activeTab.reviewId}
+            onOpenReview={tabs.openReview}
+          />
+        </Suspense>
+      );
     case 'file': {
       const path = activeTab.path;
       return (

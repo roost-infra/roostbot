@@ -24,6 +24,7 @@ pub mod market;
 pub mod mcp;
 pub mod memory;
 pub mod plugin;
+pub mod review;
 pub mod share_link;
 pub mod skill;
 pub mod subagent;
@@ -95,6 +96,10 @@ pub use plugin::{
     NewPlugin, PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore, Plugin,
     PluginComponent, PluginManifest, PluginStore, PluginStoreError, is_valid_plugin_name,
     is_valid_version,
+};
+pub use review::{
+    CodeReview, CodeReviewComment, CodeReviewCommentMessage, CodeReviewStore, CommentSide,
+    MemoryCodeReviewStore, NewCodeReview, NewCodeReviewComment, PgCodeReviewStore, ReviewStatus,
 };
 pub use share_link::{
     MemoryShareLinkStore, NewShareLink, PgShareLinkStore, SHARE_PERMISSION_READ, ShareLink,

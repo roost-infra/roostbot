@@ -27,4 +27,22 @@ export const paths = {
   /** POST：审批作答（approve / approve_always / deny）；202 + `Content-Location: /api/v1/runs/{续跑 run}`。 */
   approvalAnswer: (approvalId: string) =>
     `/api/v1/approvals/${encodeURIComponent(approvalId)}/answer`,
+
+  /** GET list / POST create: Git review，workspace 是授权边界。 */
+  codeReviews: (workspaceId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews`,
+  codeReview: (workspaceId: string, reviewId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews/${encodeURIComponent(reviewId)}`,
+  codeReviewDiff: (workspaceId: string, reviewId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews/${encodeURIComponent(reviewId)}/diff`,
+  codeReviewComments: (workspaceId: string, reviewId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews/${encodeURIComponent(reviewId)}/comments`,
+  codeReviewComment: (workspaceId: string, reviewId: string, commentId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews/${encodeURIComponent(reviewId)}/comments/${encodeURIComponent(commentId)}`,
+  codeReviewCommentMessages: (workspaceId: string, reviewId: string, commentId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews/${encodeURIComponent(reviewId)}/comments/${encodeURIComponent(commentId)}/messages`,
+  codeReviewCommentRead: (workspaceId: string, reviewId: string, commentId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews/${encodeURIComponent(reviewId)}/comments/${encodeURIComponent(commentId)}/read`,
+  codeReviewSend: (workspaceId: string, reviewId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/code-reviews/${encodeURIComponent(reviewId)}/send`,
 } as const;

@@ -53,7 +53,6 @@ async fn main() -> anyhow::Result<()> {
         );
     } else {
         tracing::info!("未配置 ROOSTBOT_BROWSER_MCP_URL：浏览器能力关闭");
-
     }
     // telemetry 必须在任何指标打点与 subscribers 之前初始化：
     // 未配置（两个出口都没设）时是 no-op，不会绑端口、也不会 panic。

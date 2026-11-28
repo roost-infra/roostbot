@@ -153,7 +153,7 @@ CodeReview {
 
 ### 6. “发送 review”就是把人的意见变成 bot 的下一轮输入
 
-`POST /v1/code-reviews/{id}/send` 的语义：
+`POST /v1/workspaces/{workspace_id}/code-reviews/{review_id}/send` 的语义：
 
 ```text
 冻结当前未发送的 review comments
@@ -269,15 +269,15 @@ create table code_review_comment_reads (
 
 ```text
 POST   /v1/workspaces/{workspace_id}/code-reviews
-GET    /v1/code-reviews/{review_id}
-GET    /v1/code-reviews/{review_id}/diff?path=&unified=
-GET    /v1/code-reviews/{review_id}/comments
-POST   /v1/code-reviews/{review_id}/comments
-PATCH  /v1/code-reviews/{review_id}/comments/{comment_id}
-POST   /v1/code-reviews/{review_id}/comments/{comment_id}/messages
-POST   /v1/code-reviews/{review_id}/comments/{comment_id}/read
-POST   /v1/code-reviews/{review_id}/send
-GET    /v1/code-reviews?thread_id=
+GET    /v1/workspaces/{workspace_id}/code-reviews?thread_id=
+GET    /v1/workspaces/{workspace_id}/code-reviews/{review_id}
+GET    /v1/workspaces/{workspace_id}/code-reviews/{review_id}/diff?path=&unified=
+GET    /v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments
+POST   /v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments
+PATCH  /v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments/{comment_id}
+POST   /v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments/{comment_id}/messages
+POST   /v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments/{comment_id}/read
+POST   /v1/workspaces/{workspace_id}/code-reviews/{review_id}/send
 ```
 
 创建请求示意：

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Activity, ArrowLeft, BookMarked, BookOpen, CandlestickChart, ChevronLeft, ChevronRight, FolderOpen, FolderTree, Globe, LayoutDashboard, Maximize2, Minimize2, PanelRight, Plus, ScrollText, Settings, X, XCircle, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeft, BookMarked, BookOpen, CandlestickChart, ChevronLeft, ChevronRight, FolderOpen, FolderTree, Globe, LayoutDashboard, Maximize2, Minimize2, PanelRight, Plus, ScrollText, Settings, X, XCircle, GitPullRequest, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -153,6 +153,8 @@ function describe(tab: FileTab, t: TFunction, source: TabSource, root: string | 
       toolReadings.set(proc, { t, root, reading });
       return reading;
     }
+    case 'review':
+      return { name: 'Review', Glyph: GitPullRequest, detail: null };
     case 'sources':
       return { name: t('filePanel.sourcesTab', { count: countDedupedSources(source as Record<string, ProvenanceRecord> | undefined) }), Glyph: BookOpen, detail: null };
   }

@@ -456,6 +456,46 @@
     "path": "/api/v1/workspaces/{workspace_id}/artifacts"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/diff"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments/{comment_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments/{comment_id}/messages"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments/{comment_id}/read"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/send"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/mcp/servers"
   },

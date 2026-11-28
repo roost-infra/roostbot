@@ -19,7 +19,8 @@
     clippy::format_push_string,
     clippy::ref_option,
     clippy::case_sensitive_file_extension_comparisons,
-    clippy::used_underscore_binding
+    clippy::used_underscore_binding,
+    clippy::many_single_char_names
 )]
 
 pub mod admission;

@@ -41,6 +41,7 @@ pub mod plugins;
 pub mod providers;
 pub mod public;
 pub mod research;
+pub mod reviews;
 pub mod rooms;
 pub mod sandbox;
 pub mod share_links;
@@ -120,6 +121,7 @@ pub fn modules() -> Vec<Module> {
         thread_lifecycle::module(),
         approvals::module(),
         artifacts::module(),
+        reviews::module(),
         mcp::module(),
         // MCP 第三方 OAuth 的 5 条（start-pending / upload / callback /
         // refresh-schemas / disconnect）。
