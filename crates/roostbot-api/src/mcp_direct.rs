@@ -355,9 +355,35 @@ async fn direct_catalog(
             }
         }
     }
+    // 浏览器内置 MCP server：部署配了端点、且能力开关打开时，接进**这条线程**
+    // 的工具面（不是某个用户存的 server 行）。它走同一套 direct 装配与同一个
+    // HTTP 出口；工具清单仍来自快照（`tools/list` 的浏览器同步在下一批），所以
+    // 本批只登记"去哪儿拨"。
+    if let Some(builtin) = crate::browser::browser_mcp_entry_for(state)
+        && !servers.iter().any(|server| server.name() == builtin.name)
+    {
+        servers.push(browser_direct_server(workspace_id, &builtin));
+    }
     DirectCatalog {
         servers,
         credential_user,
+    }
+}
+
+/// `mcp_surface` 的内置项 → direct 面的 server 行。
+///
+/// 浏览器端点只绑回环、不带凭据，所以 `header_refs` 为空（没有 vault 解引用）。
+/// 快照键按**工作区**存：浏览器是"这台机器上的浏览器"，同一部署的不同工作区各
+/// 有一台（沙箱按工作区隔离）。
+fn browser_direct_server(
+    workspace_id: WorkspaceId,
+    server: &crate::BuiltinMcpServer,
+) -> DirectServer {
+    DirectServer {
+        key: McpServerKey::workspace(workspace_id, server.name.clone()),
+        transport: McpTransport::Http,
+        url: server.url.clone(),
+        header_refs: Vec::new(),
     }
 }
 
@@ -1211,6 +1237,53 @@ fn write_result_file(
     Ok(name)
 }
 
+// ------------------------------------------------------ 端点直连（浏览器运行时）
+
+/// 直接对一个 streamable HTTP MCP 端点发一次 `tools/call`，返回**原始 `result` 信封**。
+///
+/// 浏览器运行时（`crate::browser`）用：它手里没有 server 行 / 工具快照，只有
+/// `ROOSTBOT_BROWSER_MCP_URL` 这一个端点。这里复用本模块**唯一**的 HTTP 出口
+/// （[`RpcSession`]：`initialize` + `notifications/initialized` + 一次调用），所以
+/// 会话头、SSE 解析、错误分类与 direct 工具面完全一致。**不**做快照复核——那是
+/// direct 工具面的语义，端点直连没有快照。
+pub async fn call_http_tool_raw(
+    url: &str,
+    tool: &str,
+    arguments: Value,
+    timeout: Duration,
+) -> Result<Value, McpDirectError> {
+    let endpoint = RpcEndpoint {
+        url: url.to_owned(),
+        headers: Vec::new(),
+    };
+    let mut session = RpcSession::new(&endpoint);
+    session.initialize().await?;
+    let reply = session
+        .request(
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+            timeout,
+        )
+        .await?;
+    result_of(&reply)
+}
+
+/// 端点是否在应答：`initialize` 成功 = MCP 进程活着。
+///
+/// 这是"浏览器在跑"最便宜的证据（不起 Chrome、不发页面命令）。`timeout` 只包住
+/// 握手：调用方通常给 3 秒，比 [`STARTUP_TIMEOUT`] 短得多。
+pub async fn probe_http_endpoint(url: &str, timeout: Duration) -> Result<(), McpDirectError> {
+    let endpoint = RpcEndpoint {
+        url: url.to_owned(),
+        headers: Vec::new(),
+    };
+    let mut session = RpcSession::new(&endpoint);
+    tokio::time::timeout(timeout, session.initialize())
+        .await
+        .map_err(|_| McpDirectError::Transport("initialize 超时".to_owned()))??;
+    Ok(())
+}
+
 // ------------------------------------------------------------------ 测试
 
 #[cfg(test)]
@@ -1232,7 +1305,7 @@ mod tests {
     use roostbot_agent::message::ToolCall;
     use roostbot_agent::middleware::TurnCtx;
     use roostbot_agent::{AgentEvent, Flow, MemorySink, Middleware};
-    use roostbot_core::{Env, RunId, Settings, ThreadId};
+    use roostbot_core::{Env, RunId, Settings, ThreadId, WorkspaceId};
     use roostbot_exec::ExecServer;
     use roostbot_mcp_overlay::layout::OverlayLayout;
     use roostbot_policy::ExecPolicy;
@@ -2151,5 +2224,79 @@ mod tests {
             self.asked.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    /// 用例结束时清掉 `browser` 的进程内覆盖（断言失败时也执行）。
+    struct BrowserOverrideReset;
+
+    impl Drop for BrowserOverrideReset {
+        fn drop(&mut self) {
+            let _ = crate::routes::features::test_override("browser", None);
+        }
+    }
+
+    /// 浏览器内置 server：配了端点、且开关打开，才进**这条线程**的直接工具面。
+    ///
+    /// 不需要工具快照：这里断言的是 catalog 的 `server` 行（"去哪儿拨"），
+    /// 不是 `tools/list` 的结果（浏览器快照的同步在下一批）。
+    #[tokio::test]
+    // 覆盖表是进程级的：整段用例（含 await）都要串行。`#[tokio::test]` 默认是
+    // current_thread 运行时，跨 await 持 std Mutex 不会死锁；这里持有的是
+    // **测试串行锁**，不是被保护数据的锁。
+    #[allow(clippy::await_holding_lock)]
+    async fn a_configured_browser_joins_the_thread_surface_only_when_enabled() {
+        let _serial = crate::routes::features::TEST_OVERRIDE_LOCK
+            .lock()
+            .expect("覆盖表测试锁未被毒化");
+        let _reset = BrowserOverrideReset;
+        let _ = crate::routes::features::test_override("browser", None);
+
+        let dir = std::env::temp_dir().join(format!("roostbot-mcp-browser-{}", Uuid::now_v7()));
+        let state = AppState::builder(test_settings(dir.clone()), None)
+            .without_sandbox()
+            .with_secret_box(Arc::new(V2SecretBox::from_key([7_u8; 32])))
+            .with_browser_mcp_config(
+                crate::browser_mcp::BrowserMcpConfig::parse("http://127.0.0.1:18931/mcp")
+                    .expect("端点合法"),
+            )
+            .build();
+        let workspace_id = home(&state, "user-alice").await;
+
+        // 默认关闭：端点配了也不进工具面。
+        let catalog = direct_catalog(&state, workspace_id, None).await;
+        assert!(
+            catalog
+                .servers
+                .iter()
+                .all(|server| server.name() != "browser"),
+            "feature.browser 默认 false，不该注册"
+        );
+
+        // 打开开关：注册成 http server，端点是配置值，没有 vault header。
+        let _ = crate::routes::features::test_override("browser", Some(true));
+        let catalog = direct_catalog(&state, workspace_id, None).await;
+        let browser = catalog
+            .servers
+            .iter()
+            .find(|server| server.name() == crate::browser::BROWSER_MCP_SERVER_NAME)
+            .expect("开关打开后应有 browser server");
+        assert_eq!(browser.transport, McpTransport::Http);
+        assert_eq!(browser.url.as_deref(), Some("http://127.0.0.1:18931/mcp"));
+        assert!(browser.header_refs.is_empty(), "浏览器端点不带凭据");
+
+        // 没有端点：开关打开也不注册（能力关闭）。
+        let no_config = AppState::builder(test_settings(dir.join("no-config")), None)
+            .without_sandbox()
+            .with_secret_box(Arc::new(V2SecretBox::from_key([7_u8; 32])))
+            .build();
+        let workspace_id = home(&no_config, "user-alice").await;
+        let catalog = direct_catalog(&no_config, workspace_id, None).await;
+        assert!(
+            catalog
+                .servers
+                .iter()
+                .all(|server| server.name() != "browser"),
+            "没配端点时不该注册"
+        );
     }
 }

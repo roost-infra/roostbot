@@ -1076,6 +1076,18 @@
     "path": "/api/v1/workspaces/{workspace_id}/sandbox/preview-health"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-view"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-control"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-navigate"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/wechat/status"
   },

@@ -33,8 +33,11 @@
 //! `market_ws` 是**诚实的能力声明**：`/ws/v1/market-data/*` 没有实现（404），
 //! 所以它恒为 `false`，前端据此不建立 WebSocket、继续轮询。等 WS 落地时再开。
 //!
-//! `browser` 同理：`browser-p1` 只落了基础件（出口判定 / 镜像配方 / 端点配置），
-//! 三条 `/sandbox/browser-*` 路由与 MCP 注册在下一批，所以现在恒为 `false`。
+//! `browser` 相反：三条 `/sandbox/browser-*` 路由与 MCP 注册已经有了，但静态值
+//! 仍为 `false`——**能力开关决定前端入口与 MCP 注册，不决定路由是否存在**。配好
+//! `ROOSTBOT_BROWSER_MCP_URL` 后，用户用 `PUT /api/v1/features/browser`（或运维用
+//! `ROOSTBOT_BROWSER_ENABLED=1` 强制）打开；未打开时路由仍可调，`browser-*` 的
+//! 501 只表示"这个部署没有浏览器运行时"。
 //!
 //! 这样同一份代码在有上游的部署里显示行情 / 新闻 / 市场 / 研究入口，在没有
 //! 上游的部署里全部隐藏——不用改代码，也不用让用户点进一个必然 503 的页面。
@@ -224,12 +227,13 @@ const FEATURES: &[FeatureDef] = &[
         enabled: false,
         capability: None,
     },
-    // 浏览器（browser-p1）：基础件已落地（出口判定 / 镜像配方 / 端点配置），但
-    // 三条 `/sandbox/browser-*` 路由与 MCP 注册还没有，前端先不显示入口。
+    // 浏览器：三条 `/sandbox/browser-*` 路由与 MCP 注册已落地，但**默认关闭**。
+    // 打开方式：配 `ROOSTBOT_BROWSER_MCP_URL` 后 `PUT /features/browser`，或
+    // `ROOSTBOT_BROWSER_ENABLED=1` 强制（见 docs/design/browser.md §5）。
     FeatureDef {
         key: "browser",
         label: "Browser",
-        description: "Drive a sandboxed Chrome through Playwright MCP, with screenshots for the user. Not implemented yet: the sandbox/browser-* routes return 404, so clients keep the entry hidden.",
+        description: "Drive a sandboxed Chrome through Playwright MCP, with screenshots for the user. Off by default: set ROOSTBOT_BROWSER_MCP_URL, then enable via PUT /api/v1/features/browser or ROOSTBOT_BROWSER_ENABLED=1.",
         enabled: false,
         capability: None,
     },
@@ -340,6 +344,34 @@ static OVERRIDES: LazyLock<Mutex<BTreeMap<String, bool>>> =
 
 fn is_known(key: &str) -> bool {
     FEATURES.iter().any(|feature| feature.key == key)
+}
+
+/// 某个开关的**当前请求值**（静态默认 || 进程内覆盖），**不含部署能力位**。
+///
+/// 给"运行时要不要把某块能力接进工具面"这类判定用（目前只有 `browser` 的 MCP
+/// 注册）。HTTP 响应的 `enabled` 仍由 [`features`] 计算——那里还要乘上能力位。
+#[must_use]
+pub fn effective(key: &str) -> bool {
+    let overrides = OVERRIDES.lock().expect("能力开关锁未被毒化");
+    let fallback = FEATURES
+        .iter()
+        .find(|feature| feature.key == key)
+        .is_some_and(|feature| feature.enabled);
+    overrides.get(key).copied().unwrap_or(fallback)
+}
+
+/// 测试用：串行化"改全局覆盖表"的用例（其它读 `effective` 的用例也要拿它）。
+#[cfg(test)]
+pub(crate) static TEST_OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 测试用：写入 / 清除一条覆盖，返回旧值。
+#[cfg(test)]
+pub(crate) fn test_override(key: &str, enabled: Option<bool>) -> Option<bool> {
+    let mut overrides = OVERRIDES.lock().expect("能力开关锁未被毒化");
+    match enabled {
+        Some(value) => overrides.insert(key.to_owned(), value),
+        None => overrides.remove(key),
+    }
 }
 
 /// 当前生效的开关列表：静态清单 + 进程内覆盖 + **部署能力**。
@@ -513,6 +545,12 @@ mod tests {
     /// 前端据此不显示浏览器入口（而不是点进去 404 才知道）。
     #[test]
     fn browser_is_listed_off() {
+        // 与"改 browser 覆盖"的注册用例互斥（同一张全局覆盖表）。
+        let _serial = TEST_OVERRIDE_LOCK.lock().expect("覆盖表测试锁未被毒化");
+        assert!(
+            test_override("browser", None).is_none(),
+            "用例开始时应无覆盖"
+        );
         let list = features(&test_state(None, false));
         let feature = list
             .iter()
@@ -524,8 +562,8 @@ mod tests {
         assert!(
             feature["description"]
                 .as_str()
-                .is_some_and(|text| text.contains("404")),
-            "描述要说明路由 404：{}",
+                .is_some_and(|text| text.contains("PUT /api/v1/features/browser")),
+            "描述要说明怎么打开：{}",
             feature["description"]
         );
         assert_eq!(find("browser").capability, None, "browser 不靠部署能力位");
