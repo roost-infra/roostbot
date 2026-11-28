@@ -1,14 +1,31 @@
 # 后端镜像：一次编译 server 与 worker，运行时用 command 区分。
 FROM rust:1.92-bookworm AS builder
+# 国内网络访问 deb.debian.org 被拦（403/握手失败）时换镜像；默认官方源不变。
+ARG APT_MIRROR=deb.debian.org
+# aws-lc-rs（rustls 的密码学后端）要 cmake + clang 编译 C 依赖。
+RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+# 8G 宿主机上默认并行会把 Docker VM 打爆：限制并行度，可按机器覆盖。
+# release 的 thin LTO + codegen-units=1 很吃内存；LTO=false 是 8G 下的逃生口。
+ARG CARGO_BUILD_JOBS=2
+ARG CARGO_PROFILE_RELEASE_LTO=thin
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
+    CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY apps/server ./apps/server
 COPY apps/worker ./apps/worker
+# 编译期 include_str! 会读 assets/（MCP 客户端、平台技能、bot 目录），少了会编译失败。
+COPY assets ./assets
 RUN cargo build --release -p roostbot-server -p roostbot-worker
 
 FROM debian:bookworm-slim
-RUN apt-get update \
+ARG APT_MIRROR=deb.debian.org
+RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

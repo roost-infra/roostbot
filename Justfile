@@ -4,8 +4,17 @@ default:
     @just --list
 
 # 完整版：Postgres + Redis + server + worker + web（需要 .env 里的模型 key）。
+# 宿主已占用 5432/8080 时：POSTGRES_HOST_PORT=15432 WEB_HOST_PORT=18080 just up
 up:
     docker compose up -d --wait
+
+# 只校验 compose 展开（端口变量、健康检查、build args）。
+config:
+    docker compose config
+
+# 只起数据面（宿主原生 server/web 连它联调）。
+up-data:
+    docker compose up -d --wait postgres redis
 
 # 只看日志：just logs [service]
 logs service="":
