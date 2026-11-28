@@ -4,14 +4,18 @@
 //! 任何一步失败都必须**快速失败**，不要带着半初始化状态对外服务。
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
+use roostbot_api::frame_bus::FramesSettings;
 use roostbot_api::{AppState, V2SecretBox};
+use roostbot_core::settings::FramesBackend;
 use roostbot_core::{Integrations, Settings};
 use roostbot_sandbox::{ProviderRegistry, SandboxSettings};
 use roostbot_telemetry::{TelemetryConfig, TelemetryGuard};
 use tokio::net::TcpListener;
+use tower_http::services::{ServeDir, ServeFile};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,7 +31,24 @@ async fn main() -> anyhow::Result<()> {
 
     let _ = dotenvy::dotenv();
 
-    let settings = Settings::from_env().context("读取配置失败")?;
+    // `roostbot web` = 桌面/本地单用户模式：只依赖 SQLite（线程历史）+ 内存
+    // frame bus，不要求 Postgres/Redis，也不默认启动 sandbox。
+    // 不修改进程环境（crate 禁止 unsafe），改为覆盖 Settings 与显式传 store 路径。
+    let web_mode = std::env::args().nth(1).as_deref() == Some("web");
+    let mut settings = Settings::from_env().context("读取配置失败")?;
+    let mut local_web_dir = None;
+    if web_mode {
+        let data_dir = std::env::var_os("ROOSTBOT_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("data"));
+        std::fs::create_dir_all(&data_dir).context("创建本地数据目录失败")?;
+        settings.env = roostbot_core::Env::Dev;
+        settings.addr = "127.0.0.1:0".to_owned();
+        settings.database_url = None;
+        settings.data_dir = data_dir.clone();
+        roostbot_api::state::set_sqlite_path(Some(data_dir.join("roostbot.sqlite")));
+        local_web_dir = Some(default_web_dir());
+    }
     // vault 加密：非 dev 环境没有 `ROOSTBOT_VAULT_KEY` 就**启动失败**（fail closed），
     // dev 缺省时用固定 dev 密钥 + WARN（见 `roostbot_api::secrets`）。
     let secrets = V2SecretBox::from_env(settings.env)
@@ -98,11 +119,17 @@ async fn main() -> anyhow::Result<()> {
     };
     // 帧总线：按配置选实现（memory / redis / nats）。连不上就快速失败——
     // 绝不让第一帧才发现，否则 SSE 会在中途悄悄收不到东西。
-    let frames = roostbot_api::runs::Runs::from_settings(
-        &roostbot_api::frame_bus::FramesSettings::from_env().context("解析帧总线配置失败")?,
-    )
-    .await
-    .context("构造帧总线失败")?;
+    let frames_settings = if web_mode {
+        FramesSettings {
+            backend: FramesBackend::Memory,
+            url: None,
+        }
+    } else {
+        FramesSettings::from_env().context("解析帧总线配置失败")?
+    };
+    let frames = roostbot_api::runs::Runs::from_settings(&frames_settings)
+        .await
+        .context("构造帧总线失败")?;
     tracing::info!("帧总线就绪");
     let mut builder = AppState::builder(settings.clone(), db.clone())
         .with_telemetry(telemetry.telemetry())
@@ -122,13 +149,30 @@ async fn main() -> anyhow::Result<()> {
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);
     let app = roostbot_api::router(state);
+    let web_dir = local_web_dir.or_else(|| std::env::var_os("ROOSTBOT_WEB_DIR").map(PathBuf::from));
+    let app = if let Some(dir) = web_dir {
+        let index = dir.join("index.html");
+        if index.exists() {
+            tracing::info!(dir = %dir.display(), "提供本地 Web UI");
+            app.fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index)))
+        } else {
+            tracing::warn!(dir = %dir.display(), "Web 目录不存在，仅提供 API");
+            app
+        }
+    } else {
+        app
+    };
 
     let addr: SocketAddr = settings
         .addr
         .parse()
         .context("ROOSTBOT_ADDR 不是合法地址")?;
     let listener = TcpListener::bind(addr).await.context("绑定端口失败")?;
-    tracing::info!(%addr, "开始监听");
+    let bound = listener.local_addr().context("读取监听地址失败")?;
+    tracing::info!(addr = %bound, "开始监听");
+    if web_mode {
+        open_browser(&format!("http://{bound}"));
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -144,6 +188,45 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!("已退出");
     Ok(())
+}
+
+/// 开发时从仓库根启动，打包后可以从可执行文件旁边找 `web/`。
+fn default_web_dir() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("ROOSTBOT_WEB_DIR") {
+        return PathBuf::from(explicit);
+    }
+    let cwd = Path::new("apps/web/dist");
+    if cwd.exists() {
+        return cwd.to_path_buf();
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("web")))
+        .unwrap_or_else(|| PathBuf::from("web"))
+}
+
+/// 本地模式启动后打开默认浏览器；失败只记日志，不阻断服务。
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let command = "open";
+    #[cfg(target_os = "windows")]
+    let command = "cmd";
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let command = "xdg-open";
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new(command);
+    #[cfg(target_os = "windows")]
+    cmd.args(["/C", "start", "", url]);
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = std::process::Command::new(command);
+    #[cfg(not(target_os = "windows"))]
+    cmd.arg(url);
+
+    match cmd.spawn() {
+        Ok(_) => tracing::info!(%url, "已打开浏览器"),
+        Err(err) => tracing::warn!(%url, error = %err, "打开浏览器失败，请手动访问"),
+    }
 }
 
 /// JSON 日志（stdout，Promtail 采集）+ 可选的 OTel 层。

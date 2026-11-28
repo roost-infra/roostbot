@@ -2,8 +2,9 @@
 
 ## Status
 
-First slice: thread history only. It is intentionally a **local, single-process**
-store, not a replacement for Postgres.
+Implemented: local `roostbot web` entry point plus thread-history persistence.
+It is intentionally a **local, single-process** store, not a replacement for
+Postgres.
 
 ## What it does
 
@@ -40,6 +41,21 @@ without requiring a local Postgres.
 - **No migrations.** The snapshot format is the serialized memory model; changing
   that model needs a version field or an explicit migration.
 - **No worker.** Background jobs/automations still need Postgres and the worker.
+
+## Local web entry point
+
+```bash
+cargo run -p roostbot-server --bin roostbot -- web
+```
+
+It binds `127.0.0.1:0`, serves `apps/web/dist` (or `ROOSTBOT_WEB_DIR`), opens
+the browser, and defaults to:
+
+```text
+ROOSTBOT_FRAMES=memory
+ROOSTBOT_DATA_DIR=./data
+ROOSTBOT_SQLITE_PATH=<data>/roostbot.sqlite
+```
 
 ## Next steps
 

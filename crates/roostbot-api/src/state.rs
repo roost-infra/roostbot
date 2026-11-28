@@ -130,6 +130,21 @@ pub struct Stores {
     pub inbox: Arc<dyn InboxStore>,
 }
 
+static SQLITE_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// `roostbot web` 在启动时注入本地 SQLite 路径；测试/服务端仍默认走环境变量。
+pub fn set_sqlite_path(path: Option<std::path::PathBuf>) {
+    let _ = SQLITE_PATH.set(path);
+}
+
+fn sqlite_path() -> Option<std::path::PathBuf> {
+    SQLITE_PATH
+        .get()
+        .cloned()
+        .flatten()
+        .or_else(|| std::env::var_os("ROOSTBOT_SQLITE_PATH").map(std::path::PathBuf::from))
+}
+
 impl Stores {
     /// 默认存储：**唯一的"Pg 还是内存"判定点**。
     ///
@@ -169,15 +184,15 @@ impl Stores {
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
             },
             _ => Self {
-                thread: match std::env::var("ROOSTBOT_SQLITE_PATH") {
-                    Ok(path) => match MemoryThreadStore::with_sqlite(path) {
+                thread: match sqlite_path() {
+                    Some(path) => match MemoryThreadStore::with_sqlite(path) {
                         Ok(store) => Arc::new(store),
                         Err(err) => {
                             tracing::warn!(error = %err, "SQLite 线程库打开失败，回退到内存");
                             Arc::new(MemoryThreadStore::new())
                         }
                     },
-                    Err(_) => Arc::new(MemoryThreadStore::new()),
+                    None => Arc::new(MemoryThreadStore::new()),
                 },
                 workspace: Arc::new(MemoryWorkspaceStore::new()),
                 artifact: Arc::new(MemoryArtifactStore::new()),

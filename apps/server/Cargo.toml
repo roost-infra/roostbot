@@ -14,6 +14,10 @@ workspace = true
 name = "roostbot-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "roostbot"
+path = "src/main.rs"
+
 [dependencies]
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
@@ -29,6 +33,7 @@ tracing-subscriber = { workspace = true }
 dotenvy = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
+tower-http = { workspace = true }
 
 [dev-dependencies]
 # 插件上传契约测试要现场打 zip / 读 export 回来的 zip。
