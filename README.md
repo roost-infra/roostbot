@@ -44,10 +44,10 @@ Three convictions shape it:
 - **Items are the truth.** Every turn is a stream of items — user message,
   reasoning, tool call, tool result, artifact — and the transcript is a
   projection of them, not a second log kept alongside. Reload, replay and
-  resume all read the same rows. ([ADR 0013](docs/adr/0013-items-as-truth.md))
+  resume all read the same rows. ([ADR 0013](docs/adr/0013-items-as-history.md))
 - **One loop, every surface.** Chat, the market panel, rooms, automations and
   subagents all enter the same single agent loop; there is no second engine.
-  ([ADR 0010](docs/adr/0010-single-agent-loop.md))
+  ([ADR 0010](docs/adr/0010-single-harness.md))
 - **Autonomy needs a boundary you set.** Only actions that are irreversible or
   expensive ask for approval, and asking *ends the turn* instead of parking a
   thread in a hidden wait. Approve, and the run resumes where it stopped.
