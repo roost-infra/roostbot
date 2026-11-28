@@ -59,6 +59,13 @@ const FEEDBACK_COLUMNS: &str = "thread_id, user_id, rating, comment, item_id, \
 const WAKEUP_COLUMNS: &str = "id, thread_id, user_id, fire_at::text as fire_at, prompt, status, \
      created_at::text as created_at, fired_at::text as fired_at";
 
+/// `update ... from due` 里的 `returning`：`due` 也有 `id` 列，不带表别名的
+/// `returning id` 会被 PG 判 `column reference "id" is ambiguous`（worker 每 5 秒
+/// 一条错误日志）。别名必须与 update 的 target 一致。
+const WAKEUP_COLUMNS_QUALIFIED: &str =
+    "w.id, w.thread_id, w.user_id, w.fire_at::text as fire_at, w.prompt, w.status, \
+     w.created_at::text as created_at, w.fired_at::text as fired_at";
+
 #[derive(Debug, Clone, Default)]
 pub struct ThreadMetaRepo;
 
@@ -231,7 +238,7 @@ impl ThreadMetaRepo {
              ) \
              update thread_wakeups w set status = 'fired', fired_at = now() \
              from due where w.id = due.id \
-             returning {WAKEUP_COLUMNS}"
+             returning {WAKEUP_COLUMNS_QUALIFIED}"
         ))
         .bind(now)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
