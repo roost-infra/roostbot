@@ -90,7 +90,7 @@ sha2 = "0.10"
 hmac = "0.12"
 # 上传接口的 `content_base64`；v1 的 secret 封装占位（不是加密）与指纹。
 # 接 KMS 前见 `roostbot-api/src/secrets.rs`。
-base64 = "0.22"
+base64 = "0.23"
 # 插件包解包：zip 用 `zip` 读（不自己解析 zip），.tar.gz 用 flate2 + tar 读。
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
