@@ -739,6 +739,8 @@ fn item_content(item: &Item) -> String {
         ItemKind::SeriesMarker { reason, step, .. } => {
             format!("请求序列边界（第 {step} 步：{reason}）")
         }
+        // 制品事件（图表标注等）：房间日志只回显类型，不展开 payload。
+        ItemKind::Artifact { artifact_type, .. } => format!("制品（{artifact_type}）"),
         // 交棒命令的回写：房间消息是"状态"类，只回显一行摘要。
         ItemKind::CommandOutput {
             status,

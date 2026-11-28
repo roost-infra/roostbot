@@ -1,7 +1,6 @@
 //! 工作区文件元数据的内存实现：契约测试与无数据库模式。
 //!
-//! 语义与 Postgres 实现一致：complete 是 CAS；分片按号覆盖；批注按
-//! `(workspace_id, chart_id)` 唯一；事件 id 单调递增。
+//! 语义与 Postgres 实现一致：complete 是 CAS；分片按号覆盖；事件 id 单调递增。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -13,8 +12,7 @@ use uuid::Uuid;
 
 use crate::StoreError;
 use crate::workspace_files::{
-    ChartAnnotation, FileGrant, FileUpload, NewWorkspaceEvent, UploadStatus, WorkspaceEvent,
-    WorkspaceFilesStore,
+    FileGrant, FileUpload, NewWorkspaceEvent, UploadStatus, WorkspaceEvent, WorkspaceFilesStore,
 };
 
 fn now() -> String {
@@ -25,7 +23,6 @@ fn now() -> String {
 struct Inner {
     uploads: HashMap<Uuid, FileUpload>,
     grants: HashMap<String, FileGrant>,
-    annotations: HashMap<(WorkspaceId, String), ChartAnnotation>,
     events: Vec<WorkspaceEvent>,
     next_event_id: i64,
 }
@@ -206,48 +203,6 @@ impl WorkspaceFilesStore for MemoryWorkspaceFilesStore {
             .grants
             .get(token)
             .cloned())
-    }
-
-    async fn list_annotations(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<ChartAnnotation>, StoreError> {
-        let inner = self.inner.lock().expect("工作区文件存储锁未被毒化");
-        let mut found: Vec<ChartAnnotation> = inner
-            .annotations
-            .values()
-            .filter(|annotation| annotation.workspace_id == workspace_id)
-            .cloned()
-            .collect();
-        found.sort_by(|left, right| left.chart_id.cmp(&right.chart_id));
-        Ok(found)
-    }
-
-    async fn upsert_annotation(
-        &self,
-        id: Uuid,
-        workspace_id: WorkspaceId,
-        chart_id: &str,
-        payload: serde_json::Value,
-    ) -> Result<ChartAnnotation, StoreError> {
-        let mut inner = self.inner.lock().expect("工作区文件存储锁未被毒化");
-        let key = (workspace_id, chart_id.to_owned());
-        let timestamp = now();
-        if let Some(existing) = inner.annotations.get_mut(&key) {
-            existing.payload = payload;
-            existing.updated_at = timestamp;
-            return Ok(existing.clone());
-        }
-        let stored = ChartAnnotation {
-            id,
-            workspace_id,
-            chart_id: chart_id.to_owned(),
-            payload,
-            created_at: timestamp.clone(),
-            updated_at: timestamp,
-        };
-        inner.annotations.insert(key, stored.clone());
-        Ok(stored)
     }
 
     async fn append_event(&self, event: NewWorkspaceEvent) -> Result<WorkspaceEvent, StoreError> {

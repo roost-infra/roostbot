@@ -181,7 +181,8 @@ fn anonymous_item(item: &Item) -> Option<Value> {
         | ItemKind::SubAgentResult { .. }
         | ItemKind::Summary { .. }
         | ItemKind::Compaction { .. }
-        | ItemKind::SeriesMarker { .. } => return None,
+        | ItemKind::SeriesMarker { .. }
+        | ItemKind::Artifact { .. } => return None,
     };
     let status = serde_json::to_value(item.status).unwrap_or(Value::Null);
     let mut value = value;

@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod bots;
+pub mod chart;
 pub mod code_exec;
 pub mod exec;
 pub mod fs;
@@ -27,6 +28,14 @@ pub use bots::{
     BotActor, BotCard, BotDelegator, BotDirectory, BotToolsDeps, CREATE_BOT_TOOL, CreateBot,
     DELEGATE_ACTION_KIND, DELEGATE_TOOL, DelegateToAnalyst, DelegatedTask, LIST_BOTS_TOOL,
     ListBots, NewAnalyst, REPORT_TO_TOOL, ReportTo, ThreadReporter, parent_scope, with_bot_tools,
+};
+pub use chart::{
+    Annotation, CHART_ANNOTATION_TOOL_NAMES, ChartAnnotationError, ChartAnnotationService,
+    ChartMutation, ChartSnapshot, DEFAULT_TIMEFRAME, DRAW_CHART_ANNOTATION_TOOL,
+    DrawChartAnnotation, DrawChartAnnotationArgs, LineStyle, MANAGE_CHART_ANNOTATIONS_TOOL,
+    ManageAction, ManageChartAnnotations, ManageChartAnnotationsArgs, MarkerPosition, MarkerShape,
+    NewChartAnnotation, TIMEFRAMES, TimePricePoint, chart_annotation_tools, make_chart_id,
+    with_chart_annotation_tools,
 };
 pub use code_exec::{
     Artifact, ArtifactChange, Capability, CapabilitySet, CodeExecError, DEFAULT_TIMEOUT_S,

@@ -148,6 +148,26 @@ pub enum ItemKind {
         #[serde(default)]
         still_running: bool,
     },
+    /// 前端 **artifact 事件**（制品的通用载体）。
+    ///
+    /// 一个工具可以产出对前端有意义的"制品"（图表标注、图片、报告…），
+    /// 形状与 dsalpha 的 SSE `artifact` 事件逐字段一致：
+    /// `{artifact_type, artifact_id, payload}`。落成 item 而不是单独的 SSE
+    /// 协议，是为了复用同一条 item → 通知通道（与 `plan` / `command_output`
+    /// 一样由前端投影成 `artifact` 事件），历史回放也能看到它。
+    ///
+    /// 加变体是**兼容**变更：旧帧里没有这个类型，前端按未知类型忽略。
+    Artifact {
+        /// `chart_annotation` / `preview_url` / …（前端 `artifact_type`）。
+        #[serde(default)]
+        artifact_type: String,
+        /// 卡片基名：同一个 id 反复更新时前端按它 upsert。
+        #[serde(default)]
+        artifact_id: String,
+        /// 制品数据，形状由 `artifact_type` 决定。
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
     /// 上下文压缩留下的摘要（可读的"被压成了什么"）。
     ///
     /// 语义是**历史边界**：投影时，这条 item 之前的消息不再进模型上下文，
@@ -213,6 +233,7 @@ impl ItemKind {
             Self::ApprovalRequest { .. } => "approval_request",
             Self::Error { .. } => "error",
             Self::CommandOutput { .. } => "command_output",
+            Self::Artifact { .. } => "artifact",
             Self::SubAgentResult { .. } => "sub_agent_result",
             Self::Summary { .. } => "summary",
             Self::Compaction { .. } => "compaction",

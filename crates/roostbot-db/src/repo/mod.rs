@@ -2,6 +2,7 @@ pub mod approvals;
 pub mod artifacts;
 pub mod automations;
 pub mod bots;
+pub mod chart_annotations;
 pub mod command_jobs;
 pub mod computers;
 pub mod dm;

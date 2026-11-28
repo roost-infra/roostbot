@@ -653,6 +653,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
         let registry =
             roostbot_tools::with_market_tools(registry, crate::market_tools::deps(&state));
+        // 图表标注：工具自己从 thread 解析工作区；存储恒在（PG / 内存），不做能力门禁。
+        let registry =
+            roostbot_tools::with_chart_annotation_tools(registry, crate::chart_tools::deps(&state));
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);
         // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，

@@ -15,6 +15,7 @@ pub mod approval;
 pub mod artifact;
 pub mod automation;
 pub mod bot;
+pub mod chart_annotation;
 pub mod computer;
 pub mod inbox;
 pub mod integration;
@@ -52,6 +53,9 @@ pub use bot::{
     ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DEFAULT_MEMORY_SCOPES, DmContact,
     DmContactStatus, DmInvite, DmInviteStatus, DmMessage, DmThread, MemoryBotStore, NewBot,
     PgBotStore, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, json_list, string_list,
+};
+pub use chart_annotation::{
+    ChartAnnotation, ChartAnnotationStore, MemoryChartAnnotationStore, PgChartAnnotationStore,
 };
 pub use computer::{
     BoundWorkspace, ComputerKind, ComputerRecord, ComputerStatus, ComputerStore,
@@ -124,8 +128,8 @@ pub use workspace::{
     WorkspaceStore,
 };
 pub use workspace_files::{
-    ChartAnnotation, FileGrant, FileUpload, MemoryWorkspaceFilesStore, NewWorkspaceEvent,
-    PgWorkspaceFilesStore, UploadStatus, WorkspaceEvent, WorkspaceFilesStore,
+    FileGrant, FileUpload, MemoryWorkspaceFilesStore, NewWorkspaceEvent, PgWorkspaceFilesStore,
+    UploadStatus, WorkspaceEvent, WorkspaceFilesStore,
 };
 
 use roostbot_core::{ThreadId, WorkspaceId};
