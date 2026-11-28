@@ -1,0 +1,43 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::readStockPrices 与 InlineStockPriceCard.tsx / StockPricePanel.tsx，不是从后端生成）。`get_daily_prices` 的 tool artifact：`type:\"stock_prices\"`；日线在 `ohlcv`（`{time|date, open, high, low, close, volume}`），货币在 `price_currency`，周期统计在 `stats`。",
+  "endpoint": "tool get_daily_prices · content.artifact",
+  "source": "apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::readStockPrices",
+  "required": {
+    "type": "stock_prices",
+    "symbol": "600519.SH",
+    "price_currency": "CNY",
+    "asset_class": "equity",
+    "chart_interval": "daily",
+    "timezone": "Asia/Shanghai",
+    "as_of": "2026-11-28T02:30:00.000Z",
+    "stale": false,
+    "source": "upstream",
+    "count": 2,
+    "total": 2,
+    "ohlcv": [
+      {
+        "time": 1759276800000,
+        "open": 1600.0,
+        "high": 1620.0,
+        "low": 1590.0,
+        "close": 1610.0,
+        "volume": 1200000
+      }
+    ],
+    "stats": {
+      "period_change_pct": 4.38,
+      "period_high": 1690.0,
+      "period_low": 1590.0,
+      "avg_volume": 1350000.0
+    }
+  },
+  "optional": {
+    "$comment": "`ma_20` / `ma_50` 只在 bar 数够窗口时给；`volatility` 是 reader 可选键，本工具不算（没有独立序列口径，不猜）。`chart_ohlcv` / `chart_interval` / `chart_freshness` / `chart_source` 留给上游另外填充的图表序列；日线工具用 `chart_interval:\"daily\"`，reader 退回 `ohlcv` 画图。",
+    "ma_20": 1650.0,
+    "ma_50": 1600.0,
+    "known_gaps": {
+      "currency": "旧键 `currency` 仍保留（reader 读 `price_currency`，容忍额外字段）。",
+      "freshness": "行情源没有测量 freshness 时不给；卡片不画 badge。"
+    }
+  }
+}

@@ -64,6 +64,73 @@
 - 逐笔：`{symbol, as_of, count, volume_unit, details: [{time, time_iso, price, volume, side}]}`
   （与快照同一套"对象摊平"信封，直接放在顶层）
 
+### 3.1 行情工具的 artifact：形状 = 前端卡片契约
+
+三个行情工具的 `content` 是 `{summary, artifact}`。`artifact` 不是"上游原样"，
+而是**前端行情卡片的 reader 读什么就给什么**（`apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts`）：
+`type` 必须命中 `INLINE_ARTIFACT_MAP`，否则前端拿到 artifact 也不画卡片。
+
+| 工具 | `artifact.type` | 顶层键（卡片读的） | 前端 reader |
+|---|---|---|---|
+| `get_quote` | `quote` | `quotes[]`（上游 `SnapshotData` 原样，snake_case）、`as_of`、`as_of_ts`、`all_realtime?`、`stale`、`source`、`market`、`missing` | `readQuotes` / `quoteDisplay` |
+| `get_daily_prices` | `stock_prices` | `symbol`、`ohlcv[]`、`price_currency`、`asset_class`、`chart_interval`、`stats`、`timezone`、`price_treatment`、`as_of`、`stale`、`source` | `readStockPrices` |
+| `get_market_overview` | `market_overview` | `region`、`date`、`indices`、`sectors`、`status`、`as_of`、`stale`、`source` | `unwrapMarketOverview` / `indexRows` / `sectorRows` |
+
+`get_quote` 的每一行（`quotes[i]`）就是上游 `SnapshotData`，卡片逐键读：
+
+| 卡片读的键 | 来源 | 说明 |
+|---|---|---|
+| `symbol` / `name` / `name_local` / `name_en` | 快照行原样 | `resolveDualName` 选主名 |
+| `price` / `change` / `change_percent` | 快照行原样 | 常规时段的价格与涨跌 |
+| `previous_close` / `open` / `high` / `low` / `volume` | 快照行原样 | 日区间与量 |
+| `currency` / `asset_class` | 快照行原样 | 指数按点位打印、不带货币 |
+| `market_status` / `last_trade_price` / `regular_close` / `regular_trading_change*` / `early|late_trading_change*` | 上游给了就透传 | 盘前/盘后把常规收盘与扩展时段拆开显示 |
+| `as_of`（Unix 毫秒）/ `as_of_local` | 上游给了就透传 | `printed` 与 venue 时间戳 |
+| `tier` / `freshness` | 上游给了就透传 | 卡片据此画实时/延迟 badge |
+
+artifact 级字段：
+
+- `as_of`：信封的数据时间（RFC 3339，带时区），卡片直接显示；
+- `as_of_ts`：同一时刻的 Unix 毫秒，卡片 tooltip 用；解析不了就不给（不编 epoch）；
+- `all_realtime`：**只有每一行都带 `tier`/`freshness` 时**才给，值 = 每行都"诚实实时"
+  （与前端 `lib/freshness::isLiveRow` 同一判定）；否则不给，前端按行自己判断；
+- `stale` / `source`：降级语义（`upstream` / `cache` / `stale_cache`），卡片如实标注。
+
+`stock_prices` 的 `stats` 全部由同一段 `ohlcv` 算出（没有的窗口不给）：
+`period_change_pct`、`period_high`、`period_low`、`avg_volume`；bar 数 ≥ 20 / 50
+时再给 `ma_20` / `ma_50`。
+
+`market_overview` 的 `indices` / `sectors` 是两个**完整的旧 artifact**
+（`market_indices` / `sector_performance`）原样嵌套：
+
+```json
+{
+  "type": "market_overview", "region": "us", "date": "2026-11-28",
+  "indices": {
+    "type": "market_indices",
+    "indices": {
+      "GSPC": {
+        "name": "S&P 500",
+        "ohlcv": [{ "date": "2026-11-28", "open": 6850.0, "high": 6860.0, "low": 6830.0, "close": 6845.2, "volume": 1000 }],
+        "stats": { "period_change_pct": -0.18, "period_high": 6860.0, "period_low": 6830.0 }
+      }
+    }
+  },
+  "sectors": { "type": "sector_performance", "sectors": [] },
+  "status": { "data": { "market": "open" } }
+}
+```
+
+- 概览只取批量快照（不取历史序列），所以每个指数是**当天 session 的一根 bar**
+  （开高低收 + 量来自快照，日期来自行内 `as_of_iso`，没有就退回信封 `as_of` 的当地日），
+  `stats.period_change_pct` 就是快照的当日涨跌幅 —— 不是编出来的历史。
+- 行情上游没有板块接口，`sectors` 形状在、行数为 0；前端 `hasSectors=false`，
+  只画指数块。
+- fixture 在 `contract/fixtures/market_quote_artifact.json` /
+  `market_stock_prices_artifact.json` / `market_overview_artifact.json`，
+  由 `apps/server/tests/shape_contract.rs::market_tool_artifacts_match_their_fixtures`
+  用同一套 `check_shape` 校验。
+
 ### 时间字段
 
 - 信封 `as_of`、行内 `*_iso`、`market-status.serverTime`：**RFC 3339 带交易所时区**
