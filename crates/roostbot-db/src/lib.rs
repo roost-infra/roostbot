@@ -42,7 +42,9 @@ pub use repo::reviews::{
     ReviewRow,
 };
 pub use repo::rooms::{RoomRepo, RoomRoundRow, RoomRow};
-pub use repo::runs::{Run, RunRepo, RunStatusDb};
+pub use repo::runs::{
+    INTERRUPTED_ERROR, ReapedRun, Run, RunRepo, RunStatusDb, interrupted_item, usage_json,
+};
 pub use repo::share_links::{NewShareLinkRow, ShareLinkRepo, ShareLinkRow, ShareLinkUpdateRow};
 pub use repo::skills::{SkillRepo, SkillRow, SkillWrite};
 pub use repo::thread_meta::{FeedbackRow, NewFeedbackRow, NewWakeupRow, ThreadMetaRepo, WakeupRow};

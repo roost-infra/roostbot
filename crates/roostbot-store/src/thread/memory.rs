@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_protocol::{Item, Thread, Turn};
 use uuid::Uuid;
@@ -20,8 +20,8 @@ use roostbot_protocol::ItemKind;
 
 use super::tail_window;
 use super::{
-    DeleteOutcome, PageCursor, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
-    ThreadSummary, ThreadUsageFacts, TurnRun,
+    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, PageCursor, ReapedRun, StoredPage, ThreadCursor,
+    ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -47,6 +47,11 @@ struct MemoryThread {
     next_seq: u64,
     /// 在跑的 run（同一线程只允许一个）。
     running: Option<RunId>,
+    /// 最后一次续租的时间（对应 PG 的 `runs.heartbeat_at`）。
+    ///
+    /// `begin_run` 时就写一次 = PG 的 `started_at` 兜底：刚准入还没有心跳的 run
+    /// 也从"开始的那一刻"起算租约，不会因为心跳列是空的而永远不被清扫。
+    heartbeat_at: Option<DateTime<Utc>>,
     /// 已归档（对应 PG 的 `archived_at is not null`）。
     archived: bool,
     /// 置顶（对应 PG 的 `threads.pinned`，迁移 `0044`）。
@@ -82,6 +87,19 @@ impl MemoryThreadStore {
             .expect("线程存储锁未被毒化")
             .get(&thread_id)
             .map_or(0, |entry| entry.stamps)
+    }
+
+    /// 测试用：这条线程最近一次心跳的时间（对应 PG 的 `runs.heartbeat_at`）。
+    ///
+    /// 心跳本身没有 HTTP 出口；单元测试要断言"真的把时间往前推了"，而不是只信
+    /// `heartbeat_run` 返回了 `true`。
+    #[must_use]
+    pub fn last_heartbeat(&self, thread_id: ThreadId) -> Option<DateTime<Utc>> {
+        self.threads
+            .lock()
+            .expect("线程存储锁未被毒化")
+            .get(&thread_id)
+            .and_then(|entry| entry.heartbeat_at)
     }
 }
 
@@ -271,6 +289,7 @@ impl ThreadStore for MemoryThreadStore {
                     turn.status = status;
                 }
                 entry.running = None;
+                entry.heartbeat_at = None;
                 if let Some(existing) = entry
                     .usages
                     .iter_mut()
@@ -347,7 +366,73 @@ impl ThreadStore for MemoryThreadStore {
             )));
         }
         entry.running = Some(run_id);
+        // `begin_run` 就是租约的起点（PG 侧用 `coalesce(heartbeat_at, started_at)`）。
+        entry.heartbeat_at = Some(Utc::now());
         Ok(())
+    }
+
+    async fn heartbeat_run(&self, run_id: RunId) -> Result<bool, StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        for entry in threads.values_mut() {
+            if entry.deleted_at.is_none() && entry.running == Some(run_id) {
+                entry.heartbeat_at = Some(Utc::now());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn reap_stale_runs(
+        &self,
+        now: DateTime<Utc>,
+        lease: TimeDelta,
+    ) -> Result<Vec<ReapedRun>, StoreError> {
+        let cutoff = now - lease;
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let mut reaped = Vec::new();
+        for (thread_id, entry) in &mut *threads {
+            if entry.deleted_at.is_some() {
+                continue;
+            }
+            let Some(run_id) = entry.running else {
+                continue;
+            };
+            // 与 PG 的 `coalesce(heartbeat_at, started_at)` 对齐：内存里
+            // `begin_run` 一定写了 heartbeat_at，缺省兜底取 now（不误杀）。
+            let last_seen = entry.heartbeat_at.unwrap_or(now);
+            if last_seen >= cutoff {
+                continue;
+            }
+            // 回合状态跟着收口：`GET /threads/{id}/turns` 与 run 终态必须一致。
+            let turn = entry.turns.iter_mut().find(|turn| turn.run_id == run_id);
+            let turn_id = match turn {
+                Some(turn) => {
+                    turn.status = roostbot_protocol::TurnStatus::Failed;
+                    Some(turn.id)
+                }
+                None => None,
+            };
+            // 历史里补一条解释（形状与 PG 侧同源：`roostbot_db` 的
+            // `interrupted_item`），否则用户只看到一个没有结尾的回合。
+            if let Some(turn_id) = turn_id {
+                upsert_item(
+                    entry,
+                    roostbot_db::repo::runs::interrupted_item(turn_id, INTERRUPTED_ITEM_MESSAGE),
+                );
+            }
+            entry.running = None;
+            entry.heartbeat_at = None;
+            entry.updated_at = now.to_rfc3339_opts(SecondsFormat::Micros, true);
+            if let Some(thread) = entry.thread.as_mut() {
+                thread.updated_at.clone_from(&entry.updated_at);
+            }
+            reaped.push(ReapedRun {
+                run_id,
+                thread_id: *thread_id,
+                turn_id,
+            });
+        }
+        Ok(reaped)
     }
     async fn set_settings(
         &self,

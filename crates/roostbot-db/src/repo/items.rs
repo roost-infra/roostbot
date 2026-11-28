@@ -107,10 +107,26 @@ impl ItemRepo {
         run_id: RunId,
         item: &Item,
     ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        Self::upsert_tx(&mut tx, thread_id, run_id, item).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// [`Self::upsert`] 的事务内版本：`begin` / `commit` 由调用方负责。
+    ///
+    /// 单独拆出来，是为了让"改多张表但必须一起成立"的路径（崩溃恢复的清扫：
+    /// 收口 `runs` + 写一条解释断了的原因的 item）共用一个事务——要么都成立，
+    /// 要么都不成立，不会留下"行已 failed、历史里却没有解释"的半成品。
+    pub async fn upsert_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        thread_id: ThreadId,
+        run_id: RunId,
+        item: &Item,
+    ) -> Result<(), sqlx::Error> {
         let payload =
             serde_json::to_value(&item.kind).map_err(|err| sqlx::Error::Encode(Box::new(err)))?;
 
-        let mut tx = pool.begin().await?;
         // 已存在 → 直接更新，不碰 next_seq。
         let updated = sqlx::query(
             "update items set status = $3, kind = $4, payload = $5, updated_at = now() \
@@ -121,12 +137,12 @@ impl ItemRepo {
         .bind(status_str(item.status))
         .bind(item.kind.type_name())
         .bind(&payload)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
 
         if updated == 0 {
-            let seq = Self::next_seq(&mut tx, thread_id).await?;
+            let seq = Self::next_seq(tx, thread_id).await?;
             sqlx::query(
                 "insert into items (thread_id, item_id, run_id, turn_id, seq, status, kind, payload) \
                  values ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -144,11 +160,10 @@ impl ItemRepo {
             .bind(status_str(item.status))
             .bind(item.kind.type_name())
             .bind(&payload)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
-        tx.commit().await?;
         Ok(())
     }
 

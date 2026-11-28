@@ -7,8 +7,9 @@
 #   3. 启动 roostbot-server 触发 sqlx migrate（不另写迁移逻辑，测的就是线上路径）；
 #   4. 断言迁移清单 / 索引 / 跨批次外键；
 #   5. 连库打端到端：health、workspace、users、models、两个回合、SSE、runs 终态、
-#      收件箱（steering / queue / interrupt / 幂等 / 撤销）；
-#   6. 重启一次服务验证迁移幂等；
+#      收件箱（steering / queue / interrupt / 幂等 / 撤销）、
+#      runs 崩溃恢复（造过期/新鲜 running 行 → 启动清扫 → 线程可再起回合）；
+#   6. 重启一次服务验证迁移幂等 + 崩溃恢复的启动清扫；
 #   7. 无论成功失败都删容器、停服务、清临时目录。
 #
 # 退出码：0 = 全部断言通过；1 = 至少一条失败；2 = 环境/工具缺失。
@@ -278,6 +279,18 @@ else
 fi
 if [[ "$(sql "select count(*) from pg_tables where schemaname='public' and tablename='approval_rules'")" == "0" ]]; then
     info "approval_rules 不在主干（0008 在 feat/batch3-approvals 分支），本次无法验证其 thread_id 外键"
+fi
+
+# issue #55：崩溃恢复依赖 `runs.heartbeat_at` 与部分索引（迁移 0046）。
+if [[ "$(sql "select count(*) from information_schema.columns where table_name='runs' and column_name='heartbeat_at'")" == "1" ]]; then
+    pass "runs.heartbeat_at 列存在（迁移 0046_run_heartbeat）"
+else
+    fail "runs 缺少 heartbeat_at 列（崩溃恢复没有租约可判）"
+fi
+if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='runs_stale_running'")" ]]; then
+    pass "索引存在：runs_stale_running（where status='running' 的清扫索引）"
+else
+    fail "索引缺失：runs_stale_running"
 fi
 
 # ---------------------------------------------------------------- 2. 只读接口
@@ -612,6 +625,53 @@ else
 fi
 sql "delete from runs where id='$HOLD2'" >/dev/null
 
+# ---------------------------------------------------------------- 5. 崩溃恢复
+section "4c. runs 崩溃恢复（issue #55）：造过期 running 行"
+# 两条行，重启后由启动清扫判定：
+#   - STALE_RUN：心跳是 2 小时前 → 必须收口成 failed/interrupted 并补一条历史 item；
+#   - FRESH_RUN：心跳是现在 → **不能**误杀，线程仍忙（POST 只能进收件箱）。
+# 线程 2 先正常跑一轮，这样它有一个可复用的 turn。
+THREAD2=$(new_uuid)
+MSG3_CODE=$(curl -s -o "$TMP_DIR/msg3.json" -w '%{http_code}' \
+    -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD2}/messages" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"心跳新鲜"}')
+RUN3=$(jget "$TMP_DIR/msg3.json" run_id 2>/dev/null || true)
+if [[ "$MSG3_CODE" == "202" && -n "$RUN3" ]]; then
+    pass "建第二个线程 → 202 run_id=${RUN3}（用于放一条心跳新鲜的 running 行）"
+else
+    fail "建第二个线程 → ${MSG3_CODE}：$(cat "$TMP_DIR/msg3.json" 2>/dev/null)"
+fi
+for _ in $(seq 1 40); do
+    curl -s -o "$TMP_DIR/run3.json" "http://127.0.0.1:${API_PORT}/api/v1/runs/${RUN3}" -H "$AUTH"
+    if [[ "$(jget "$TMP_DIR/run3.json" status 2>/dev/null || echo running)" == "completed" ]]; then break; fi
+    sleep 0.25
+done
+TURN1=$(sql "select turn_id from runs where thread_id='$THREAD' and turn_id is not null order by started_at desc limit 1")
+TURN2=$(sql "select turn_id from runs where thread_id='$THREAD2' and turn_id is not null order by started_at desc limit 1")
+STALE_RUN=$(new_uuid)
+FRESH_RUN=$(new_uuid)
+if [[ -n "$TURN1" && -n "$TURN2" ]] \
+    && sql "insert into runs (id, thread_id, turn_id, status, heartbeat_at) \
+            values ('$STALE_RUN', '$THREAD', '$TURN1', 'running', now() - interval '2 hours')" >/dev/null \
+    && sql "insert into runs (id, thread_id, turn_id, status, heartbeat_at) \
+            values ('$FRESH_RUN', '$THREAD2', '$TURN2', 'running', now())" >/dev/null; then
+    pass "造出过期（heartbeat_at=-2h）与新鲜（heartbeat_at=now）两条 running 行"
+else
+    fail "无法造 running 行（turn1=${TURN1:-无} turn2=${TURN2:-无}）"
+fi
+
+# 清扫跑之前（只有重启/定时任务会扫）：线程仍然被占着。T9 之后这个形状是
+# 「202 steered 进没人消费的收件箱」而不是 409，两者都是"回合起不来"。
+BUSY_CODE=$(curl -s -o "$TMP_DIR/busy.json" -w '%{http_code}' \
+    -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"清扫前"}')
+if [[ "$BUSY_CODE" == "202" && "$(jget "$TMP_DIR/busy.json" disposition 2>/dev/null || true)" == "steered" ]]; then
+    pass "清扫前：running 行仍占着槽位（POST → 202 steered，收件箱没有消费者）"
+else
+    fail "清扫前的忙线程语义变了：${BUSY_CODE} $(cat "$TMP_DIR/busy.json" 2>/dev/null)"
+fi
+sql "delete from thread_inbox where thread_id='$THREAD'" >/dev/null
+
 # ---------------------------------------------------------------- 5. 幂等
 section "5. 迁移幂等：重启服务"
 stop_server
@@ -629,6 +689,57 @@ if start_server "$LOG_DIR/server-2.log"; then
 else
     fail "重启后 30s 内未就绪（看 server-2.log）"
 fi
+
+# ---------------------------------------------------------------- 5b. 崩溃恢复验证
+section "5b. 崩溃恢复：启动清扫收口过期行、放行线程"
+STALE_STATE=$(sql "select status || '/' || coalesce(error, '') || '/' || (finished_at is not null)::text from runs where id='$STALE_RUN'")
+if [[ "$STALE_STATE" == "failed/interrupted/true" ]]; then
+    pass "过期 running 行被收口：status=failed，error=interrupted，finished_at 非空"
+else
+    fail "过期 running 行没有被收口（实际 ${STALE_STATE:-行不存在}）"
+fi
+STALE_ITEMS=$(sql "select count(*) || '/' || coalesce(min(kind), '') from items where thread_id='$THREAD' and run_id='$STALE_RUN'")
+if [[ "$STALE_ITEMS" == "1/error" ]]; then
+    pass "历史里补了且只补了一条 error item（线程历史自解释）"
+else
+    fail "清扫写的历史 item 不符合预期（count/kind = ${STALE_ITEMS}）：expected 1/error"
+fi
+if [[ "$(sql "select error from runs where id='$STALE_RUN'")" == "interrupted" ]]; then
+    pass "runs.error=interrupted（与自动化执行的 failure_reason 同口径）"
+else
+    fail "runs.error 不是 interrupted"
+fi
+
+# 清扫之后同一线程必须能真的开新回合：202 + run_id（而不是进收件箱）。
+NEW_CODE=$(curl -s -o "$TMP_DIR/after-reap.json" -w '%{http_code}' \
+    -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"清扫之后重试"}')
+NEW_RUN=$(jget "$TMP_DIR/after-reap.json" run_id 2>/dev/null || true)
+if [[ "$NEW_CODE" == "202" && -n "$NEW_RUN" ]]; then
+    pass "清扫后线程可再起回合：POST → 202 run_id=$NEW_RUN"
+else
+    fail "清扫后线程仍起不了回合：${NEW_CODE} $(cat "$TMP_DIR/after-reap.json" 2>/dev/null)"
+fi
+
+# 心跳新鲜的行不能被误杀：仍是 running，线程仍忙（POST 只能 steered）。
+FRESH_STATE=$(sql "select status from runs where id='$FRESH_RUN'")
+if [[ "$FRESH_STATE" == "running" ]]; then
+    pass "心跳新鲜的 running 行没有被误杀（租约保护生效）"
+else
+    fail "心跳新鲜的 running 行被误杀了（实际 ${FRESH_STATE:-行不存在}）"
+fi
+FRESH_CODE=$(curl -s -o "$TMP_DIR/fresh-busy.json" -w '%{http_code}' \
+    -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD2}/messages" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"线程仍忙"}')
+if [[ "$FRESH_CODE" == "202" && "$(jget "$TMP_DIR/fresh-busy.json" disposition 2>/dev/null || true)" == "steered" ]]; then
+    pass "未过租约的线程仍忙：POST → 202 steered（没有误开第二个 run）"
+else
+    fail "未过租约的线程被放行了：${FRESH_CODE} $(cat "$TMP_DIR/fresh-busy.json" 2>/dev/null)"
+fi
+
+# 清掉手工造的行，避免污染后续（收件箱同理）。
+sql "delete from thread_inbox where thread_id in ('$THREAD', '$THREAD2')" >/dev/null
+sql "delete from runs where id='$FRESH_RUN'" >/dev/null
 
 # ---------------------------------------------------------------- 6. 结论
 section "结论"

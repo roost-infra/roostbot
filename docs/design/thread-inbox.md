@@ -78,6 +78,9 @@ create unique index thread_inbox_claim_once on thread_inbox (id) where status <>
 
 - `runs_one_running_per_thread` 部分唯一索引**保留**：它保护"一次只有一个 run"，收件箱不是绕过它，是排在它前面；
 - `Cancels` 注册表不变，interrupt 复用；
+- **崩溃恢复**：进程死在回合中途时，收件箱里的 steer 会永远没人消费。收口这行
+  `running` 的租约 / 心跳 / 清扫见 [`run-recovery.md`](run-recovery.md)——清扫之后
+  线程重新可起回合，收件箱里的消息才能被"回合边界"取走；
 - 事件：新增 `AgentEvent::InboxSpliced { item_id, kind, disposition }`，让 UI 立刻看到"消息已收下"。
 
 ## 验收

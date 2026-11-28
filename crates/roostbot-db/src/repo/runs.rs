@@ -2,12 +2,23 @@
 //!
 //! 并发原语：
 //! - 创建时依赖部分唯一索引 `runs_one_running_per_thread`（同线程唯一 running）；
-//! - 终结用 CAS：`UPDATE … WHERE id = $1 AND status = 'running'`，只有一次能成功。
+//! - 终结用 CAS：`UPDATE … WHERE id = $1 AND status = 'running'`，只有一次能成功；
+//! - 崩溃恢复的清扫也是条件 UPDATE（`where status = 'running' and 心跳已过期`），
+//!   多进程同时扫只有一次拿到行（issue #55，语义见 `docs/design/run-recovery.md`）。
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use roostbot_core::{RunId, ThreadId, TurnId, Usage};
+use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
+
+use crate::repo::items::ItemRepo;
+
+/// 崩溃恢复收口时写进 `runs.error` 的机器可读原因（不是给用户看的文案）。
+///
+/// 与 `automation_executions.failure_reason = 'interrupted'` 同一口径：查询 /
+/// 告警按这个值筛"被清扫的回合"，用户读的解释在历史里的 `error` item。
+pub const INTERRUPTED_ERROR: &str = "interrupted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +81,37 @@ pub struct Run {
     pub finished_at: Option<DateTime<Utc>>,
     /// 回合用量对象（`roostbot_core::Usage` 的 JSON 形状，含缓存读/写）。
     pub usage: Option<serde_json::Value>,
+}
+
+/// 被清扫收口的一条 run（崩溃恢复用）。
+///
+/// 返回它而不是只返回行数，是因为调用方要写一条**历史 item**解释"为什么断了"：
+/// item 挂在 `turn_id` 上，而 `turn_id` 可能为 `NULL`（进程死在 `TurnStarted`
+/// 落库之前：这个 run 连回合都没开始，没有历史可补）。
+#[derive(Debug, Clone, Copy, FromRow)]
+pub struct ReapedRun {
+    pub run_id: uuid::Uuid,
+    pub thread_id: uuid::Uuid,
+    pub turn_id: Option<uuid::Uuid>,
+}
+
+/// 清扫时写进历史的那条 item（`ItemKind::Error`，状态 `failed`）。
+///
+/// 公开给**两个存储实现**共用（PG 在这里同事务写入，内存实现自己 push）：
+/// 历史形状只有一份定义，否则"崩溃后用户看到什么"会随部署的存储而变。
+///
+/// `message` 是用户可读正文，由 store 层提供；本函数只管形状。
+#[must_use]
+pub fn interrupted_item(turn_id: TurnId, message: &str) -> Item {
+    Item {
+        seq: None,
+        id: ItemId::now(),
+        turn_id,
+        status: ItemStatus::Failed,
+        kind: ItemKind::Error {
+            message: message.to_owned(),
+        },
+    }
 }
 
 /// 用量 → `runs.usage` 列的 JSON 形状。
@@ -147,6 +189,78 @@ impl RunRepo {
         Ok(result.rows_affected() == 1)
     }
 
+    /// 续租：回合运行期间定期把 `heartbeat_at` 推到 `now()`。
+    ///
+    /// 条件 `status = 'running'` 是关键的 fencing 信号：返回 `false` 表示这个 run
+    /// **已经不在 running**（被清扫收口 / 已终结 / 行不存在）。在飞的引擎收到
+    /// `false` 后应主动停下——否则它会继续写一个"已经收口"的回合，出现两个写手。
+    ///
+    /// 不做 CAS 重试、不建新行：心跳只是"我还活着"的证词，写不进去说明租约已经
+    /// 不属于自己。
+    pub async fn heartbeat(pool: &PgPool, run_id: RunId) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "update runs set heartbeat_at = now() where id = $1 and status = 'running'",
+        )
+        .bind(run_id.as_uuid())
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// 崩溃恢复清扫：把**心跳过期**的 running run 收口成 `failed`
+    /// （`error = 'interrupted'`），并在同一事务里写一条 `error` item 解释原因。
+    ///
+    /// 并发安全靠条件 UPDATE：`where status = 'running' and coalesce(heartbeat_at,
+    /// started_at) < cutoff`。多进程同时扫时，先提交的那个把行改走，后一个在
+    /// READ COMMITTED 下重判条件后命中 0 行——同一条 run **只会被收口一次**，
+    /// 不会写两条历史（也不会与 `finalize` 的 CAS 打架）。
+    ///
+    /// `coalesce(heartbeat_at, started_at)` 是租约的起点：刚准入、还没有第一次心跳
+    /// 的 run 用 `started_at` 兜底（迁移 `0046` 故意不回填旧行，崩溃留下的孤儿
+    /// 因此第一次清扫就能收口）。
+    ///
+    /// `message` 是写进历史那条 item 的用户可读正文（由 store 层决定文案，
+    /// 本函数只管"形状"）。
+    pub async fn reap_stale(
+        pool: &PgPool,
+        now: DateTime<Utc>,
+        lease: TimeDelta,
+        message: &str,
+    ) -> Result<Vec<ReapedRun>, sqlx::Error> {
+        let cutoff = now - lease;
+        let mut tx = pool.begin().await?;
+        let reaped = sqlx::query_as::<_, ReapedRun>(
+            "update runs \
+             set status = 'failed', error = $3, finished_at = $1 \
+             where status = 'running' and coalesce(heartbeat_at, started_at) < $2 \
+             returning id as run_id, thread_id, turn_id",
+        )
+        .bind(now)
+        .bind(cutoff)
+        .bind(INTERRUPTED_ERROR)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for run in &reaped {
+            // `turn_id` 为空 = 进程死在 `TurnStarted` 落库之前。这个 run 没有历史
+            // 可补（items.turn_id 非空），只能收口账本本身。
+            let Some(turn_id) = run.turn_id else {
+                continue;
+            };
+            let item = interrupted_item(TurnId::from_uuid(turn_id), message);
+            ItemRepo::upsert_tx(
+                &mut tx,
+                ThreadId::from_uuid(run.thread_id),
+                RunId::from_uuid(run.run_id),
+                &item,
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(reaped)
+    }
+
     pub async fn get(pool: &PgPool, run_id: RunId) -> Result<Option<Run>, sqlx::Error> {
         sqlx::query_as::<_, Run>(
             "select id, thread_id, turn_id, status, error, started_at, finished_at, usage \
@@ -212,5 +326,257 @@ impl RunRepo {
         .fetch_all(pool)
         .await?;
         Ok((turns, usages))
+    }
+}
+
+/// 崩溃恢复的 SQL 语义需要真库才测得出来（条件 UPDATE / coalesce / 事务）。
+///
+/// 没设 `DATABASE_URL` 时**跳过而不是假过**（与 `apps/server/tests` 的约定一致）；
+/// 真库路径在 CI 里由 `scripts/pg-smoke.sh` 覆盖。
+///
+/// 手工跑时请用**独立空库** + `--test-threads=1`：清扫是一条**全局** SQL
+/// （扫整张 `runs` 表），并行跑时别的测试留下的 running 行也会被扫到。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roostbot_protocol::item::{ItemKind, ItemStatus};
+
+    async fn pool_or_skip(case: &str) -> Option<PgPool> {
+        let url = match std::env::var("DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => url,
+            _ => {
+                eprintln!(
+                    "skip {case}: DATABASE_URL 未设置（真库断言由 scripts/pg-smoke.sh 覆盖）"
+                );
+                return None;
+            }
+        };
+        let pool = PgPool::connect(&url).await.expect("连接数据库失败");
+        crate::migrate(&pool).await.expect("迁移失败");
+        Some(pool)
+    }
+
+    async fn seed_running_run(
+        pool: &PgPool,
+        heartbeat: Option<DateTime<Utc>>,
+    ) -> (ThreadId, RunId, TurnId) {
+        let thread_id = ThreadId::now();
+        crate::ThreadRepo::upsert(pool, thread_id, "user-run-recovery", None, None, None, None)
+            .await
+            .expect("建线程");
+        let run_id = RunId::now();
+        let turn_id = TurnId::now();
+        RunRepo::start_with_id(pool, run_id, thread_id, Some(turn_id))
+            .await
+            .expect("写 run");
+        if let Some(heartbeat) = heartbeat {
+            sqlx::query("update runs set heartbeat_at = $2 where id = $1")
+                .bind(run_id.as_uuid())
+                .bind(heartbeat)
+                .execute(pool)
+                .await
+                .expect("写心跳");
+        }
+        (thread_id, run_id, turn_id)
+    }
+
+    /// 心跳只在 `running` 时写：终结之后返回 `false`（fencing 信号）。
+    #[tokio::test]
+    async fn heartbeat_only_extends_a_running_run() {
+        let Some(pool) = pool_or_skip("heartbeat_only_extends_a_running_run").await else {
+            return;
+        };
+        let (_, run_id, _) = seed_running_run(&pool, None).await;
+
+        assert!(RunRepo::heartbeat(&pool, run_id).await.expect("心跳"));
+        let heartbeat: Option<DateTime<Utc>> =
+            sqlx::query_scalar("select heartbeat_at from runs where id = $1")
+                .bind(run_id.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("读心跳");
+        assert!(heartbeat.is_some(), "running 的 run 心跳必须落库");
+
+        assert!(
+            RunRepo::finalize(&pool, run_id, RunStatusDb::Completed, None, None)
+                .await
+                .expect("终结")
+        );
+        assert!(
+            !RunRepo::heartbeat(&pool, run_id).await.expect("心跳"),
+            "已终结的 run 不能再续租（否则清扫永远收不了尾）"
+        );
+    }
+
+    /// 租约边界：未过期的不动；过期的收口一次；再扫一次 0 行（条件 UPDATE 幂等）。
+    #[tokio::test]
+    async fn reaping_is_bounded_by_the_lease_and_idempotent() {
+        let Some(pool) = pool_or_skip("reaping_is_bounded_by_the_lease_and_idempotent").await
+        else {
+            return;
+        };
+        let lease = TimeDelta::minutes(15);
+        let now = Utc::now();
+        let (_, fresh_run, _) = seed_running_run(&pool, Some(now)).await;
+        let (stale_thread, stale_run, stale_turn) =
+            seed_running_run(&pool, Some(now - TimeDelta::minutes(16))).await;
+
+        let reaped = RunRepo::reap_stale(&pool, now, lease, "被中断")
+            .await
+            .expect("清扫");
+        // 清扫是**全局**的：同一张库里可能还有别的测试留下的 running 行，
+        // 所以断言按 run_id 取自己那一条，而不是数总数。
+        let mine = reaped
+            .iter()
+            .find(|run| run.run_id == stale_run.as_uuid())
+            .expect("过期的那一条必须被收口");
+        assert_eq!(mine.thread_id, stale_thread.as_uuid());
+        assert_eq!(mine.turn_id, Some(stale_turn.as_uuid()));
+        assert!(
+            !reaped.iter().any(|run| run.run_id == fresh_run.as_uuid()),
+            "未过期的 run 不能被误杀"
+        );
+
+        let fresh: Run = RunRepo::get(&pool, fresh_run)
+            .await
+            .expect("读 run")
+            .expect("fresh run 存在");
+        assert_eq!(fresh.status, "running", "未过期的 run 不能被误杀");
+
+        let reaped_again = RunRepo::reap_stale(&pool, now, lease, "被中断")
+            .await
+            .expect("再扫");
+        assert!(
+            !reaped_again
+                .iter()
+                .any(|run| run.run_id == stale_run.as_uuid()),
+            "同一行只能被收口一次"
+        );
+
+        let stale: Run = RunRepo::get(&pool, stale_run)
+            .await
+            .expect("读 run")
+            .expect("stale run 存在");
+        assert_eq!(stale.status, "failed");
+        assert_eq!(stale.error.as_deref(), Some(INTERRUPTED_ERROR));
+        assert!(stale.finished_at.is_some());
+
+        // 同一事务里写的解释性 item：形状是 `error`，挂在被中断的 turn 上。
+        let (kind, status, payload): (String, String, serde_json::Value) = sqlx::query_as(
+            "select kind, status, payload from items where thread_id = $1 and run_id = $2",
+        )
+        .bind(stale_thread.as_uuid())
+        .bind(stale_run.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("清扫必须写一条历史 item");
+        assert_eq!(kind, "error");
+        assert_eq!(status, "failed");
+        let kind: ItemKind = serde_json::from_value(payload).expect("payload 是 ItemKind");
+        assert!(matches!(kind, ItemKind::Error { .. }));
+    }
+
+    /// 没有心跳的崩溃孤儿（`heartbeat_at is null`）退回 `started_at` 判定：
+    /// 迁移 0046 故意不回填旧行，就是为了让它们第一次清扫就能被收口。
+    #[tokio::test]
+    async fn null_heartbeat_falls_back_to_started_at() {
+        let Some(pool) = pool_or_skip("null_heartbeat_falls_back_to_started_at").await else {
+            return;
+        };
+        let (_, run_id, _) = seed_running_run(&pool, None).await;
+        sqlx::query("update runs set started_at = now() - interval '2 hours' where id = $1")
+            .bind(run_id.as_uuid())
+            .execute(&pool)
+            .await
+            .expect("把 started_at 推老");
+
+        let reaped = RunRepo::reap_stale(&pool, Utc::now(), TimeDelta::minutes(15), "被中断")
+            .await
+            .expect("清扫");
+        assert!(
+            reaped.iter().any(|run| run.run_id == run_id.as_uuid()),
+            "heartbeat_at 为空时必须用 started_at 兜底"
+        );
+    }
+
+    /// 没有 turn 的 run（死在 `TurnStarted` 之前）只收口账本，不写 item
+    /// （items.turn_id 非空，没有挂点）。
+    #[tokio::test]
+    async fn run_without_turn_is_reaped_without_an_item() {
+        let Some(pool) = pool_or_skip("run_without_turn_is_reaped_without_an_item").await else {
+            return;
+        };
+        let thread_id = ThreadId::now();
+        crate::ThreadRepo::upsert(
+            &pool,
+            thread_id,
+            "user-run-recovery",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("建线程");
+        let run_id = RunId::now();
+        RunRepo::start_with_id(&pool, run_id, thread_id, None)
+            .await
+            .expect("写 run");
+
+        let reaped = RunRepo::reap_stale(&pool, Utc::now(), TimeDelta::zero(), "被中断")
+            .await
+            .expect("清扫");
+        let mine = reaped
+            .iter()
+            .find(|run| run.run_id == run_id.as_uuid())
+            .expect("刚写的 running 行必须被收口");
+        assert!(mine.turn_id.is_none());
+        let items: i64 = sqlx::query_scalar("select count(*) from items where thread_id = $1")
+            .bind(thread_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("数 item");
+        assert_eq!(items, 0, "没有 turn 的 run 没有可写历史的位置");
+        assert_eq!(
+            RunRepo::get(&pool, run_id)
+                .await
+                .expect("读 run")
+                .expect("存在")
+                .status,
+            "failed"
+        );
+    }
+
+    /// 被清扫之后同一线程可以再起一个 run（部分唯一索引的槽位被释放）。
+    #[tokio::test]
+    async fn reaping_frees_the_one_running_slot() {
+        let Some(pool) = pool_or_skip("reaping_frees_the_one_running_slot").await else {
+            return;
+        };
+        let (thread_id, _, _) =
+            seed_running_run(&pool, Some(Utc::now() - TimeDelta::hours(1))).await;
+        assert!(
+            RunRepo::start_with_id(&pool, RunId::now(), thread_id, None)
+                .await
+                .is_err(),
+            "收口前第二个 running 应被部分唯一索引拒绝"
+        );
+        RunRepo::reap_stale(&pool, Utc::now(), TimeDelta::minutes(15), "被中断")
+            .await
+            .expect("清扫");
+        RunRepo::start_with_id(&pool, RunId::now(), thread_id, None)
+            .await
+            .expect("收口后线程必须能再起回合");
+    }
+
+    /// 清扫写出的 item 不影响投影：`error` 是给用户看的，不进下一轮 prompt。
+    #[test]
+    fn interrupted_item_shape_is_a_failed_error() {
+        let turn_id = TurnId::now();
+        let item = interrupted_item(turn_id, "被中断");
+        assert_eq!(item.status, ItemStatus::Failed);
+        assert_eq!(item.turn_id, turn_id);
+        assert!(matches!(item.kind, ItemKind::Error { .. }));
+        assert!(item.seq.is_none(), "序号由存储分配");
     }
 }

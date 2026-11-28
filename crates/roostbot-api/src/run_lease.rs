@@ -1,0 +1,471 @@
+//! 回合租约与崩溃恢复（issue #55）。
+//!
+//! ## 问题
+//!
+//! 进程在回合中途死掉（OOM / 部署 / panic / 机器重启）时，`runs` 行永远停在
+//! `running`。部分唯一索引 `runs_one_running_per_thread` 于是让这条线程再也
+//! 起不了新回合：T9 之前是永久 `409 turn_in_progress`，T9 之后消息会被 steer 进
+//! 一个**没有消费者**的收件箱——形状不同，出口一样。
+//!
+//! ## 机制（与 pi 的"开库翻状态"刻意不同）
+//!
+//! 我们多进程共享 PG，同一行可能属于**另一个还活着的进程**，不能一启动就翻。
+//! 所以用**租约**决定谁有资格收口：
+//!
+//! 1. **心跳**：回合运行期间 [`RunHeartbeat`] 每 [`RunLease::heartbeat`] 秒写一次
+//!    `runs.heartbeat_at`。心跳跑在独立 task 里，与引擎并发，所以
+//!    `code_exec`（上限 300s）、审批等待（300s）这类长时间工具**不会**被误杀；
+//! 2. **清扫**（[`reap_stale`]）：把 `coalesce(heartbeat_at, started_at) < now - lease`
+//!    的 running 行收口成 `failed`（`error='interrupted'`），并在同一事务里写一条
+//!    `error` item 让线程历史能解释"为什么断了"；
+//! 3. **fencing**：心跳的 SQL 带 `where status = 'running'`。返回 `false` 说明这行
+//!    已经被收口，[`RunHeartbeat`] 会**取消在飞的引擎**——否则会出现"行已 failed、
+//!    引擎还在写同一个回合"的两个写手。
+//!
+//! ## 配置
+//!
+//! | 环境变量 | 默认 | 语义 |
+//! |---|---|---|
+//! | `ROOSTBOT_RUN_LEASE_SECS` | 900（15 分钟） | 多久没有心跳算死了 |
+//! | `ROOSTBOT_RUN_HEARTBEAT_SECS` | 30 | 心跳间隔；自动夹到租约的 1/3 以内 |
+//!
+//! 租约下限 60s、心跳下限 5s：配置写错（0 / 非数字 / 过短）退回默认或抬到下限，
+//! 不让一个手滑把整批长回合误杀。语义与误杀风险见 `docs/design/run-recovery.md`。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use roostbot_agent::cancel::{CancelFlag, CancelReason};
+use roostbot_core::RunId;
+use roostbot_store::{ReapedRun, StoreError, ThreadStore};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::state::AppState;
+
+/// 租约时长（秒）：多久没有心跳就把 running 行判死。
+pub const LEASE_ENV_KEY: &str = "ROOSTBOT_RUN_LEASE_SECS";
+/// 默认租约：15 分钟（issue #55 要求 ≥ 900s）。
+pub const DEFAULT_LEASE_SECS: u64 = 900;
+/// 租约下限：再短就会误杀正常的慢工具（`code_exec` 单次上限 300s）。
+pub const MIN_LEASE_SECS: u64 = 60;
+
+/// 心跳间隔（秒）。
+pub const HEARTBEAT_ENV_KEY: &str = "ROOSTBOT_RUN_HEARTBEAT_SECS";
+/// 默认心跳：30 秒（最坏情况一个租约窗口写 30 次，成本可忽略）。
+pub const DEFAULT_HEARTBEAT_SECS: u64 = 30;
+/// 心跳下限：再密只是白打数据库。
+pub const MIN_HEARTBEAT_SECS: u64 = 5;
+
+/// 一次解析好的租约参数。两个进程（server / worker）各自从环境读一次就够。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunLease {
+    lease_secs: u64,
+    heartbeat_secs: u64,
+}
+
+impl Default for RunLease {
+    fn default() -> Self {
+        Self {
+            lease_secs: DEFAULT_LEASE_SECS,
+            heartbeat_secs: DEFAULT_HEARTBEAT_SECS,
+        }
+    }
+}
+
+impl RunLease {
+    /// 显式指定（测试 / 将来接配置中心）。**不做夹取**：调用方明确知道自己要什么。
+    #[must_use]
+    pub const fn new(lease_secs: u64, heartbeat_secs: u64) -> Self {
+        Self {
+            lease_secs,
+            heartbeat_secs,
+        }
+    }
+
+    /// 从进程环境读取。非法值退回默认或抬到下限（配置错误不该让进程起不来，
+    /// 也不该让整批长回合被误杀）。
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// 从任意取值函数读取（测试注入用，不污染真实环境变量）。
+    #[must_use]
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let lease_secs = parse_secs(
+            lookup(LEASE_ENV_KEY).as_deref(),
+            DEFAULT_LEASE_SECS,
+            MIN_LEASE_SECS,
+        );
+        // 心跳必须明显短于租约：否则"还活着"的回合会在两次心跳之间被判死。
+        // 1/3 是经验值：允许连续丢两拍而不影响租约。
+        let heartbeat_ceiling = (lease_secs / 3).max(MIN_HEARTBEAT_SECS);
+        let heartbeat_secs = parse_secs(
+            lookup(HEARTBEAT_ENV_KEY).as_deref(),
+            DEFAULT_HEARTBEAT_SECS,
+            MIN_HEARTBEAT_SECS,
+        )
+        .min(heartbeat_ceiling);
+        Self {
+            lease_secs,
+            heartbeat_secs,
+        }
+    }
+
+    /// 租约时长。
+    #[must_use]
+    pub fn lease(&self) -> TimeDelta {
+        TimeDelta::seconds(i64::try_from(self.lease_secs).unwrap_or(i64::MAX))
+    }
+
+    /// 心跳间隔（tokio 定时器用）。
+    #[must_use]
+    pub fn heartbeat(&self) -> Duration {
+        Duration::from_secs(self.heartbeat_secs)
+    }
+
+    /// 清扫的判定点：`心跳 / started_at < 这个时间` 的 running 行算死了。
+    #[must_use]
+    pub fn cutoff_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now - self.lease()
+    }
+}
+
+/// `"900"` → 900；缺失 / 非法 → `default`；比下限小 → `min`。
+fn parse_secs(raw: Option<&str>, default: u64, min: u64) -> u64 {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(default, |secs| secs.max(min))
+}
+
+/// 清扫一次：收口心跳过期的 running run，并在日志里留一条（谁、哪条线程、哪个回合）。
+///
+/// `now` 显式传入而不是内部取 `Utc::now()`：后台任务与测试要对同一个时刻判定，
+/// 否则"边界"只能靠 sleep 去猜。
+///
+/// 返回被收口的 run；空表 = 没有可收口的行（正常情况）。
+pub async fn reap_stale(
+    state: &AppState,
+    now: DateTime<Utc>,
+    lease: TimeDelta,
+) -> Result<Vec<ReapedRun>, StoreError> {
+    let reaped = state.stores.thread.reap_stale_runs(now, lease).await?;
+    for run in &reaped {
+        tracing::warn!(
+            run_id = %run.run_id,
+            thread_id = %run.thread_id,
+            turn_id = ?run.turn_id,
+            "崩溃恢复：收口心跳过期的 running run（线程已可再起回合）"
+        );
+    }
+    Ok(reaped)
+}
+
+/// [`reap_stale`] 的便捷形式：判定点取当前时刻。
+///
+/// 启动清扫 / 定时任务用它；测试用 [`reap_stale`] 传显式的 `now`。
+pub async fn reap_stale_now(
+    state: &AppState,
+    lease: TimeDelta,
+) -> Result<Vec<ReapedRun>, StoreError> {
+    reap_stale(state, Utc::now(), lease).await
+}
+
+/// 一个回合的心跳任务。随 `spawn_run` 起、在终态落库前 [`Self::finish`]、
+/// 落库后 [`Self::stop`]。
+///
+/// 只做一件事：定期续租；拿不到租约时**取消在飞的引擎**（fencing）。它不写
+/// 历史、不改状态——终态仍然只有 `TurnFinished` 一个写手（除非被清扫抢先）。
+#[derive(Debug)]
+pub struct RunHeartbeat {
+    stop: Option<oneshot::Sender<()>>,
+    /// 引擎已经跑完、正在收尾。此后心跳拿到的 `false` 是"自己刚写完终态"，
+    /// 不是被人收口，不能反过来取消（那会在每个正常回合末尾打一条假 fencing 日志）。
+    ending: Arc<std::sync::atomic::AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl RunHeartbeat {
+    /// 起一个心跳任务。`every` 会被抬到至少 1 毫秒（`tokio::time::interval`
+    /// 不接受 0；正常配置由 [`RunLease::from_env`] 保证 ≥ 5 秒）。
+    #[must_use]
+    pub fn spawn(
+        store: Arc<dyn ThreadStore>,
+        run_id: RunId,
+        every: Duration,
+        fencing: Arc<CancelFlag>,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let every = every.max(Duration::from_millis(1));
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let ending = Arc::new(AtomicBool::new(false));
+        let task_ending = ending.clone();
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(every);
+            // 某一拍慢了（数据库抖动 / 调度延迟）不要补发一串，直接从现在重新计时。
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // 第一拍是立即返回的：跳过它。租约起点由 `started_at` 兜底（迁移 0046），
+            // 立刻写一次心跳只是多一次无意义的往返。
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = ticker.tick() => match store.heartbeat_run(run_id).await {
+                        Ok(true) => {}
+                        Ok(false) if task_ending.load(Ordering::Relaxed) => {
+                            // 刚写完终态：租约已经不需要了，正常退出。
+                            tracing::debug!(%run_id, "回合已收尾，心跳退出");
+                            break;
+                        }
+                        Ok(false) => {
+                            // 这一行已经不是 running，而且不是我们自己收的尾：
+                            // 清扫抢先收口了。继续写就是在写一个已经结束的回合。
+                            tracing::warn!(
+                                %run_id,
+                                "run 已不在 running：撤销租约并停止在飞引擎（fencing）"
+                            );
+                            fencing.cancel_with(CancelReason::Timeout);
+                            break;
+                        }
+                        Err(err) => tracing::warn!(
+                            %run_id,
+                            error = %err,
+                            "回合心跳写入失败（租约仍按上一次心跳计时）"
+                        ),
+                    },
+                }
+            }
+        });
+        Self {
+            stop: Some(stop_tx),
+            ending,
+            task,
+        }
+    }
+
+    /// 引擎已结束、开始收尾。此后心跳写不进去只表示"回合已经结束"，不再触发取消。
+    pub fn finish(&self) {
+        self.ending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 停心跳并等它退出。
+    ///
+    /// 心跳卡在数据库上时最多等 5 秒就放弃这一拍：终态已经落库，收尾不该被
+    /// 可观测性拖住。
+    pub async fn stop(self) {
+        let Self { stop, mut task, .. } = self;
+        if let Some(stop) = stop {
+            let _ = stop.send(());
+        }
+        if tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chrono::Utc;
+    use roostbot_agent::cancel::{CancelFlag, Cancellation};
+    use roostbot_core::{RunId, ThreadId, WorkspaceId};
+    use roostbot_protocol::Thread;
+    use roostbot_protocol::item::ThreadSettings;
+    use roostbot_store::MemoryThreadStore;
+
+    use super::*;
+
+    fn lookup(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    #[test]
+    fn defaults_are_long_enough_for_long_tools() {
+        let lease = RunLease::from_lookup(|_| None);
+        assert_eq!(lease.lease_secs, 900, "默认租约必须 ≥ 900s");
+        assert_eq!(lease.heartbeat_secs, 30);
+        assert_eq!(lease.lease(), TimeDelta::minutes(15));
+        assert_eq!(lease.heartbeat(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn env_values_are_honoured() {
+        let lease = RunLease::from_lookup(lookup(&[
+            (LEASE_ENV_KEY, "1800"),
+            (HEARTBEAT_ENV_KEY, "60"),
+        ]));
+        assert_eq!(lease.lease_secs, 1_800);
+        assert_eq!(lease.heartbeat_secs, 60);
+    }
+
+    #[test]
+    fn heartbeat_is_clamped_to_a_third_of_the_lease() {
+        let lease = RunLease::from_lookup(lookup(&[
+            (LEASE_ENV_KEY, "300"),
+            (HEARTBEAT_ENV_KEY, "600"),
+        ]));
+        assert_eq!(lease.lease_secs, 300);
+        assert_eq!(
+            lease.heartbeat_secs, 100,
+            "心跳必须明显短于租约，否则活着的回合会在两拍之间被判死"
+        );
+    }
+
+    #[test]
+    fn misconfiguration_falls_back_or_clamps() {
+        let missing = RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "abc")]));
+        assert_eq!(missing.lease_secs, DEFAULT_LEASE_SECS, "非数字退回默认");
+
+        let too_short =
+            RunLease::from_lookup(lookup(&[(LEASE_ENV_KEY, "1"), (HEARTBEAT_ENV_KEY, "0")]));
+        assert_eq!(too_short.lease_secs, MIN_LEASE_SECS, "过短的租约抬到下限");
+        assert_eq!(
+            too_short.heartbeat_secs, MIN_HEARTBEAT_SECS,
+            "0/过短的心跳抬到下限"
+        );
+    }
+
+    #[test]
+    fn cutoff_is_now_minus_lease() {
+        let now = Utc::now();
+        let lease = RunLease::new(900, 30);
+        assert_eq!(lease.cutoff_at(now), now - TimeDelta::minutes(15));
+    }
+
+    async fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        condition()
+    }
+
+    /// 心跳真的把时间往前推了，且租约被收口之后会 fencing 取消在飞回合。
+    #[tokio::test]
+    async fn heartbeat_extends_the_lease_and_fences_after_reaping() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::now(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-heartbeat",
+            )
+            .await
+            .expect("建线程");
+        let run_id = RunId::now();
+        store.begin_run(thread_id, run_id).await.expect("占住线程");
+        let started = CancelFlag::new();
+        let fencing = Arc::new(started.clone());
+
+        let heartbeat =
+            RunHeartbeat::spawn(store.clone(), run_id, Duration::from_millis(10), fencing);
+        let first = store
+            .last_heartbeat(thread_id)
+            .expect("begin_run 写了租约起点");
+        assert!(
+            wait_for(|| store.last_heartbeat(thread_id).is_some_and(|at| at > first)).await,
+            "心跳必须把 heartbeat_at 往前推"
+        );
+
+        // 清扫收口这一行：心跳下一拍就会拿到 `false` → fencing 取消引擎。
+        let reaped = store
+            .reap_stale_runs(Utc::now() + TimeDelta::minutes(16), TimeDelta::minutes(15))
+            .await
+            .expect("清扫");
+        assert_eq!(reaped.len(), 1);
+        assert!(
+            wait_for(|| started.is_cancelled()).await,
+            "被清扫的 run 必须取消在飞引擎（否则两个写手）"
+        );
+        heartbeat.stop().await;
+    }
+
+    /// 终态落库之后心跳自行退出，且**不**取消一个正常结束的回合
+    /// （否则每个成功回合末尾都会有一条假 fencing）。
+    #[tokio::test]
+    async fn finished_heartbeat_does_not_fence_the_completed_run() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::now(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-heartbeat",
+            )
+            .await
+            .expect("建线程");
+        let run_id = RunId::now();
+        let turn_id = roostbot_core::TurnId::now();
+        store.begin_run(thread_id, run_id).await.expect("占住线程");
+        store
+            .append(
+                thread_id,
+                roostbot_store::ThreadEvent::TurnStarted(roostbot_protocol::Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: roostbot_protocol::TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+
+        let flag = CancelFlag::new();
+        let heartbeat = RunHeartbeat::spawn(
+            store.clone(),
+            run_id,
+            Duration::from_millis(10),
+            Arc::new(flag.clone()),
+        );
+        // 引擎跑完 → 先标记收尾 → 写终态。心跳即使随后拿到 `false` 也不该取消。
+        heartbeat.finish();
+        store
+            .append(
+                thread_id,
+                roostbot_store::ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status: roostbot_protocol::TurnStatus::Completed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("写终态");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        heartbeat.stop().await;
+        assert!(
+            !flag.is_cancelled(),
+            "自己收的尾不能触发 fencing（那是每个正常回合都会踩的假告警）"
+        );
+    }
+}
