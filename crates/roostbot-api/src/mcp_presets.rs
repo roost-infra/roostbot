@@ -293,12 +293,39 @@ pub fn load_presets_with(
     let mut presets = Vec::with_capacity(paths.len());
     let mut errors = Vec::new();
     for path in paths {
+        // `assets/mcp/` 下还躺着非 MCP 预设的 JSON（例如 fold_vectors.json 是
+        // 折叠函数的一致性向量）。没有 `transport` 键的文件不是预设，跳过；
+        // 有 transport 但解析失败才算配置错误。
+        if !looks_like_preset(&path) {
+            continue;
+        }
         match load_preset_with(&path, lookup) {
             Ok(preset) => presets.push(preset),
             Err(err) => errors.push(err),
         }
     }
     (presets, errors)
+}
+
+/// 这个文件是不是 MCP 预设：顶层对象且有 `transport`。
+///
+/// 目录里混放其它 JSON（一致性向量、示例数据）是常态；按"有没有 transport"
+/// 区分，比按文件名约定更不容易在新增文件时误报。
+fn looks_like_preset(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        // 坏 JSON：文件名带 mcp/preset 线索时按错误处理，否则当普通文件跳过。
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        return name.contains("mcp") || name.contains("preset");
+    };
+    value
+        .as_object()
+        .is_some_and(|object| object.contains_key("transport"))
 }
 
 /// [`load_presets_with`] 的生产入口（地址用真实环境变量）。
@@ -899,12 +926,15 @@ mod tests {
     fn directory_load_isolates_bad_files() {
         let dir = TempDir::new().expect("临时目录");
         write(&dir, "good.json", VALID);
-        write(&dir, "bad.json", r#"{"name":"x"}"#);
+        // 没有 transport 的 JSON 不是预设（例如目录里的一致性向量），跳过不报错。
+        write(&dir, "notes.json", r#"{"name":"x"}"#);
+        // 有 transport 但缺字段才是配置错误。
+        write(&dir, "bad.json", r#"{"transport":"http"}"#);
         write(&dir, "notes.txt", "不是预设");
         let (presets, errors) = load_presets_with(dir.path(), |_| None);
         assert_eq!(presets.len(), 1);
         assert_eq!(presets[0].name, "astock-data");
-        assert_eq!(errors.len(), 1);
+        assert_eq!(errors.len(), 1, "只有 bad.json 应报错: {errors:?}");
         // 目录不存在 = 空，不是错误。
         let missing = dir.path().join("nope");
         let (presets, errors) = load_presets_with(&missing, |_| None);
@@ -1324,5 +1354,52 @@ mod tests {
                 .iter()
                 .any(|name| name.contains("get_a_limit_up_pool"))
         );
+    }
+}
+
+#[cfg(test)]
+mod preset_dir_tests {
+    use std::path::PathBuf;
+
+    use super::load_presets;
+
+    fn write(dir: &std::path::Path, name: &str, text: &str) {
+        std::fs::write(dir.join(name), text).expect("写文件");
+    }
+
+    /// 目录里混着非预设 JSON（一致性向量）时，只加载真正的预设。
+    #[test]
+    fn non_preset_json_is_skipped_not_an_error() {
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("rb-presets-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        write(
+            &dir,
+            "fold_vectors.json",
+            r#"{"description":"x","vectors":[]}"#,
+        );
+        write(
+            &dir,
+            "demo.json",
+            r#"{"name":"demo","transport":"http","default_url":"http://127.0.0.1:9/mcp",
+                "expose":{"market":["a"]},"tool_exposure_mode":"summary"}"#,
+        );
+        let (presets, errors) = load_presets(&dir);
+        assert_eq!(presets.len(), 1, "只应加载 demo");
+        assert!(errors.is_empty(), "非预设文件不应报错: {errors:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 有 transport 但坏掉的预设仍然报错（配置错误不能被静默吞掉）。
+    #[test]
+    fn broken_preset_with_transport_still_errors() {
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("rb-presets-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("建目录");
+        write(&dir, "bad.mcp.json", r#"{"transport":"http"}"#);
+        let (presets, errors) = load_presets(&dir);
+        assert!(presets.is_empty());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

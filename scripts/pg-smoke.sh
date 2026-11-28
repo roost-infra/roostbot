@@ -315,7 +315,7 @@ curl -s -o "$TMP_DIR/models.json" "http://127.0.0.1:${API_PORT}/api/v1/models" -
 if python3 - "$TMP_DIR/models.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-echo = next(m for m in data["models"] if m["key"] == "echo")
+echo = next(m for m in data["catalog"] if m["key"] == "echo")
 sys.exit(0 if data["default"] == "echo" and echo["available"] else 1)
 PY
 then pass "GET /models → default=echo，echo available=true（离线可跑）"; else fail "GET /models 不符合预期"; fi
@@ -406,8 +406,8 @@ else
 fi
 
 DB_ITEMS=$(sql "select count(*) || '/' || min(seq) || '/' || max(seq) from items where thread_id='${THREAD}'")
-if [[ "$DB_ITEMS" == "4/1/4" ]]; then
-    pass "items 表实际落了 4 条、seq 1..4 无空洞"
+if [[ "$DB_ITEMS" == "5/1/5" ]]; then
+    pass "items 表实际落了 5 条（会话 system + 2 轮 user/agent）、seq 1..5 无空洞"
 else
     fail "items 表落库不符合预期（count/min/max = $DB_ITEMS）"
 fi
@@ -448,8 +448,8 @@ fi
 # automations：建一条 cron，next_run_at 必须被算出来
 AUTO_CODE=$(curl -s -o "$TMP_DIR/auto.json" -w '%{http_code}' -X POST "$API/automations" \
     -H "$AUTH" -H 'Content-Type: application/json' \
-    -d "{\"name\":\"nightly\",\"cron\":\"0 3 * * *\",\"target_kind\":\"thread\",\"target_id\":\"${THREAD}\",\"prompt\":\"check\"}")
-AUTO_ID=$(jget "$TMP_DIR/auto.json" id 2>/dev/null || true)
+    -d "{\"name\":\"nightly\",\"trigger_type\":\"cron\",\"cron_expression\":\"0 3 * * *\",\"timezone\":\"UTC\",\"instruction\":\"check\",\"thread_strategy\":\"continue\"}")
+AUTO_ID=$(jget "$TMP_DIR/auto.json" automation_id 2>/dev/null || true)
 NEXT_RUN=$(sql "select next_run_at from automations where id='${AUTO_ID:-00000000-0000-0000-0000-000000000000}'")
 if [[ "$AUTO_CODE" == "201" && -n "$NEXT_RUN" ]]; then
     pass "POST /automations → 201，next_run_at=$NEXT_RUN（cron 已算出下次时间）"
@@ -493,10 +493,11 @@ else
     fail "撤销后仍返回 $REVOKED_CODE"
 fi
 
-# market-data：没配上游时必须 503，而不是空数组
+# market-data：原生源默认可用（多源链），状态里必须带 sources
 MARKET_CODE=$(curl -s -o "$TMP_DIR/market.json" -w '%{http_code}' "$API/market-data/status")
-if [[ "$MARKET_CODE" == "200" && "$(jget "$TMP_DIR/market.json" configured)" == "False" ]]; then
-    pass "GET /market-data/status → configured=false（未配上游）"
+if [[ "$MARKET_CODE" == "200" && "$(jget "$TMP_DIR/market.json" configured)" == "True" ]] \
+    && python3 -c 'import json,sys; sys.exit(0 if len(json.load(open(sys.argv[1]))["sources"])>=1 else 1)' "$TMP_DIR/market.json"; then
+    pass "GET /market-data/status → configured=true，sources=$(jget "$TMP_DIR/market.json" sources.0.source)"
 else
     fail "GET /market-data/status → $MARKET_CODE：$(cat "$TMP_DIR/market.json")"
 fi

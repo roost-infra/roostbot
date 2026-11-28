@@ -82,10 +82,43 @@ async fn execute_code_bootstrap_can_import_the_overlay_tools_package() {
         command.env(key, value);
     }
     let output = command.output().expect("运行 PTC 引导串");
-    assert!(
-        output.status.success(),
-        "execute_code 形态下 import tools 失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() {
+        // CI（Linux）曾报 ModuleNotFoundError: tools；把 overlay 的实际产物列出来，
+        // 才能区分"没写出来"与"路径没进 sys.path"。
+        let mut listing = String::new();
+        fn walk(dir: &std::path::Path, prefix: &str, out: &mut String) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut items: Vec<_> = entries.filter_map(Result::ok).collect();
+            items.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in items.iter().take(40) {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let kind = if path.is_symlink() {
+                    "link".to_owned()
+                } else if path.is_dir() {
+                    "dir".to_owned()
+                } else {
+                    "file".to_owned()
+                };
+                out.push_str(&format!("{prefix}{name} [{kind}]\n"));
+                if kind == "dir" {
+                    walk(&path, &format!("{prefix}  "), out);
+                }
+            }
+        }
+        let agents = root.join(".agents");
+        walk(&agents, "  ", &mut listing);
+        panic!(
+            "execute_code 形态下 import tools 失败: {}\nagents tree:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            if listing.is_empty() {
+                "（.agents 不存在或为空）".to_owned()
+            } else {
+                listing
+            }
+        );
+    }
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hi");
 }
