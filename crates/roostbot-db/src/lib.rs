@@ -18,6 +18,7 @@ pub use repo::automations::{
     AUTOMATION_FIRE_JOB, AutomationRepo, AutomationRow, AutomationUpdateRow, ExecutionRow,
     NewAutomationRow, NewExecutionRow,
 };
+pub use repo::bot_market::{BotMarketInstallRow, BotMarketRepo, NewBotMarketInstallRow};
 pub use repo::bots::{BotRepo, BotRow};
 pub use repo::chart_annotations::{ChartAnnotationRepo, ChartAnnotationRow, NewChartAnnotationRow};
 pub use repo::command_jobs::{CommandJobRepo, CommandJobRow, NewCommandJobRow};

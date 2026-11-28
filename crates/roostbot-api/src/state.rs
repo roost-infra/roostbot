@@ -10,16 +10,17 @@ use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotStore, ChartAnnotationStore, CodeReviewStore,
-    ComputerStore, DesktopSessionStore, DiskMemoryStore, InboxStore, IntegrationStore, MarketStore,
-    McpSnapshotStore, McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
-    MemoryBotStore, MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotMarketStore, BotStore, ChartAnnotationStore,
+    CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore, InboxStore,
+    IntegrationStore, MarketStore, McpSnapshotStore, McpStore, MemoryApprovalStore,
+    MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore, MemoryBotStore,
+    MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore,
     MemoryDesktopSessionStore, MemoryInboxStore, MemoryIntegrationStore, MemoryMarketStore,
     MemoryMcpSnapshotStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore,
     MemorySkillStore, MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore,
     MemoryUserCenterStore, MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore,
-    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotStore,
-    PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore,
+    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotMarketStore,
+    PgBotStore, PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore,
     PgInboxStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
     PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
     PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
@@ -86,6 +87,8 @@ pub struct Stores {
     pub automations: Arc<dyn AutomationStore>,
     /// 多智能体：bot 身份、房间、私信。
     pub bots: Arc<dyn BotStore>,
+    /// 内置 Bot 市场的安装 journal（迁移 0043）。目录本身编在二进制里。
+    pub bot_market: Arc<dyn BotMarketStore>,
     /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
     pub market: Arc<dyn MarketStore>,
     /// 记忆（挂载点后端；DiskMemoryStore，两种模式同一个实现）。
@@ -150,6 +153,7 @@ impl Stores {
                 approval: Arc::new(PgApprovalStore::new(pool.clone())),
                 automations: Arc::new(PgAutomationStore::new(pool.clone())),
                 bots: Arc::new(PgBotStore::new(pool.clone())),
+                bot_market: Arc::new(PgBotMarketStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
                 share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
                 integrations: Arc::new(PgIntegrationStore::new(pool.clone())),
@@ -177,6 +181,7 @@ impl Stores {
                 approval: Arc::new(MemoryApprovalStore::new()),
                 automations: Arc::new(MemoryAutomationStore::new()),
                 bots: Arc::new(MemoryBotStore::new()),
+                bot_market: Arc::new(MemoryBotMarketStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
                 share_links: Arc::new(MemoryShareLinkStore::new()),
                 integrations: Arc::new(MemoryIntegrationStore::new()),

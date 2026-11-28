@@ -1,6 +1,7 @@
 pub mod approvals;
 pub mod artifacts;
 pub mod automations;
+pub mod bot_market;
 pub mod bots;
 pub mod chart_annotations;
 pub mod command_jobs;
