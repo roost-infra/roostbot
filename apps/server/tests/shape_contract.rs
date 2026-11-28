@@ -478,6 +478,7 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "knowledge-summary",
         "mcp-servers",
         "plugins",
+        "marketplace",
         "memory-user",
         "memo-user",
         "bots",
@@ -1025,6 +1026,47 @@ async fn plugins_response_matches_fixture() {
     );
     assert_eq!(body["plugins"].as_array().map(Vec::len), Some(1), "{body}");
     assert_fixture("plugins", &body);
+}
+
+/// `GET /marketplace`：issue #34 改为编进二进制的 9 个插件包。
+///
+/// 前端读 `entries`（旧 `plugins` 键已废弃）；`source` 从 static 改为 bundled。
+#[tokio::test]
+async fn marketplace_response_matches_fixture() {
+    let harness = Harness::new();
+    let (status, body) = harness.send("GET", "/api/v1/marketplace", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], true, "{body}");
+    assert_eq!(body["source"], "bundled", "{body}");
+    assert!(
+        body.get("plugins").is_none(),
+        "前端读 entries；旧 plugins 键已废弃: {body}"
+    );
+    assert_eq!(
+        body["entries"].as_array().map(Vec::len),
+        Some(9),
+        "9 个包必须全部出现: {body}"
+    );
+    let names: Vec<&str> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    for expected in [
+        "a-share",
+        "alternative-data",
+        "langalpha-deliverables",
+        "langalpha-market-data",
+        "langalpha-research",
+        "langalpha-service",
+        "sec-filings",
+        "trading-desk",
+        "yfinance",
+    ] {
+        assert!(names.contains(&expected), "缺 {expected}: {names:?}");
+    }
+    assert_fixture("marketplace", &body);
 }
 
 /// `GET /memory/user`：补 `tier`，条目补 `key`/`created_at`/`modified_at`。

@@ -1,0 +1,48 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/marketplace.ts 的 MarketplaceResponse / MarketplaceEntry，不从后端生成）。issue #34：目录改为编进二进制的 9 个 dsalpha 包，`source` 从 static 改为 bundled；前端读 `entries`（旧 `plugins` 键已废弃）。category / auth / contents / coverage / icon_url 允许为 null（技能包没有 connector，服务包没有覆盖矩阵）。",
+  "endpoint": "GET /api/v1/marketplace",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/marketplace.ts::MarketplaceResponse, MarketplaceEntry",
+  "required": {
+    "configured": true,
+    "name": "dsalpha plugin packs",
+    "description": "The nine plugin packs migrated from dsalpha.",
+    "url": "https://github.com/roost-infra/dsalpha",
+    "source": "bundled",
+    "vocabulary": {
+      "assets": [],
+      "regions": [],
+      "data": []
+    },
+    "entries": [
+      {
+        "name": "a-share",
+        "description": "China A-share market data",
+        "category": null,
+        "license": "Apache-2.0",
+        "publisher": {
+          "name": "dsalpha",
+          "url": "https://dsalpha.roostbots.com",
+          "official": true
+        },
+        "homepage": "https://dsalpha.roostbots.com",
+        "icon_url": null,
+        "keywords": ["a-share"],
+        "auth": null,
+        "requires": "uvx, outbound network",
+        "coverage": null,
+        "contents": null,
+        "source_url": "https://github.com/roost-infra/dsalpha/tree/main/plugins/a-share",
+        "installed": false,
+        "plugin": null,
+        "update_available": false
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "前端 `MarketplaceEntry.contents?` 是可选的：本迁移只带 plugin.json + README，技能资产在另一条线，所以部分条目的 contents 为 null。",
+    "known_gaps": {
+      "missing": [],
+      "backend_only": ["source"]
+    }
+  }
+}

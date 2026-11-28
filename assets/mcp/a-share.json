@@ -1,0 +1,15 @@
+{
+  "name": "a-share",
+  "description": "China A-share market data through AKTools, AKShare's MCP server (stdio, launched with uvx).",
+  "enabled": false,
+  "requires": ["uvx", "outbound network", "~150 MB on first launch"],
+  "reason": "The control plane registers http/sse presets only, and this pack needs uvx plus AKShare's ~150 MB first launch. Enable it inside a sandbox sidecar, not here.",
+  "servers": {
+    "aktools": {
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["--from", "aktools==0.1.13", "aktools-mcp"],
+      "env": {}
+    }
+  }
+}

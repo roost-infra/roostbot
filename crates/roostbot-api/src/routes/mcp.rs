@@ -148,6 +148,9 @@ pub const ROUTES: &[Route] = &[
         "/api/v1/mcp/builtin-servers/{name}/tools",
         || get(builtin_server_tools),
     ),
+    // 预设目录：随仓库走的 `assets/mcp/*.json` + 编进二进制的迁移包清单。
+    // 默认 disabled 的预设也列出来（带 `disabled_reason`），但不进工具面。
+    route(Method::GET, "/api/v1/mcp/presets", || get(list_presets)),
 ];
 
 /// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
@@ -1281,6 +1284,22 @@ pub struct BuiltinServerView {
 #[derive(Debug, Clone, Serialize)]
 pub struct BuiltinServerList {
     pub servers: Vec<BuiltinServerView>,
+}
+
+/// `GET /api/v1/mcp/presets`
+///
+/// 把 `assets/mcp/*.json`（单 server 预设）与编进二进制的迁移包清单统一成
+/// `{presets: [...]}`。每行带 `enabled` / `requires` / `disabled_reason`；
+/// disabled 的预设**不进工具面**，但必须在这里可见——否则"配置了却没生效"
+/// 只能靠翻日志，用户只会看到工具面凭空少东西。
+pub async fn list_presets(_principal: Principal) -> Result<Json<Value>, McpError> {
+    let views = crate::mcp_presets::list_views().map_err(|reason| {
+        McpError::service_unavailable(json!({
+            "code": "presets_unavailable",
+            "reason": reason,
+        }))
+    })?;
+    Ok(Json(json!({ "presets": views })))
 }
 
 /// `GET /api/v1/mcp/builtin-servers`
