@@ -4,7 +4,7 @@ import {
   FilePlus, FileText, FilePen, FolderSearch, SquareChevronRight, Wrench,
   Newspaper, Brain, User, FileBarChart, Clock, ClipboardList, Zap, Settings, Terminal,
   Sparkles, BookText, BookMarked, BookPlus, PenLine, Eye, Plug, Send, Contact, AlarmClock, Activity,
-  Layers, ArrowUpDown, Reply,
+  Layers, ArrowUpDown, Reply, Bot, UserPlus, Waypoints, Share2, Library, NotebookText, MessagesSquare,
 } from 'lucide-react';
 import {
   classifyAgentPath, topicFromMemoryKey, type AgentPathInfo, type UserDataEntity,
@@ -32,6 +32,18 @@ interface ToolCallArgs {
   description?: string;
   name?: string;
   action?: string;
+  /** Workspace-relative file path (`publish_artifact`, knowledge notes). */
+  path?: string;
+  /** Bot id or exact name (`delegate_to_analyst`). */
+  bot?: string;
+  /** The delegated task text. */
+  task?: string;
+  /** `schedule_wakeup` fire time, as the model wrote it. */
+  when?: string;
+  /** Room message body (`post_to_room`). */
+  content?: string;
+  /** Room id (`read_room`). */
+  room_id?: string;
   [key: string]: unknown;
 }
 
@@ -119,6 +131,26 @@ export const TOOL_DISPLAY_CONFIG: Record<string, ToolDisplayEntry> = {
   // workspace, and closing an assignment it was given.
   send_bot_message:         { displayName: 'Message Bot',          i18nKey: 'sendBotMessage',      icon: Send },
   report_to:                { displayName: 'Report Back',          i18nKey: 'reportTo',            icon: Reply },
+  // Bot directory + delegation: the hand-off tools a bot uses to staff its
+  // own workspace and give an analyst the work.
+  list_bots:                { displayName: 'Bots',                 i18nKey: 'listBots',            icon: Bot },
+  create_bot:               { displayName: 'Create Bot',           i18nKey: 'createBot',           icon: UserPlus },
+  delegate_to_analyst:      { displayName: 'Delegate',             i18nKey: 'delegateToAnalyst',   icon: Waypoints },
+  // The thread's own state and the turn's plan; `thread_status` is the snake_case
+  // tool name (the capital-T `ThreadStatus` above is the legacy row spelling).
+  thread_status:            { displayName: 'Thread Status',        i18nKey: 'threadStatus',        icon: Activity },
+  update_plan:              { displayName: 'Plan',                 i18nKey: 'updatePlan',          icon: ClipboardList },
+  // Publishing a workspace file as a shareable artifact.
+  publish_artifact:         { displayName: 'Publish Artifact',     i18nKey: 'publishArtifact',     icon: Share2 },
+  // Long-term notes (the knowledge base).
+  list_knowledge_notes:     { displayName: 'Knowledge Notes',      i18nKey: 'listKnowledgeNotes',  icon: Library },
+  read_knowledge_note:      { displayName: 'Read Note',            i18nKey: 'readKnowledgeNote',   icon: NotebookText },
+  write_knowledge_note:     { displayName: 'Write Note',           i18nKey: 'writeKnowledgeNote',  icon: NotebookText },
+  search_knowledge_base:    { displayName: 'Search Notes',         i18nKey: 'searchKnowledgeBase', icon: Search },
+  // Shared rooms: the group conversation the thread's bot reads and posts to.
+  list_rooms:               { displayName: 'Rooms',                i18nKey: 'listRooms',           icon: MessagesSquare },
+  read_room:                { displayName: 'Read Room',            i18nKey: 'readRoom',            icon: MessagesSquare },
+  post_to_room:             { displayName: 'Post to Room',         i18nKey: 'postToRoom',          icon: Send },
 };
 
 // Single source of truth for "what tool name indicates a file
@@ -460,6 +492,36 @@ export function getInProgressText(rawToolName: string, toolCall: ToolCall | unde
       if (wakeupArgListed(args, 'cancel')) return tw('cancellingWakeups', 'cancelling wakeups...');
       return tw('checkingWakeups', 'checking wakeups...');
     }
+    case 'list_bots':
+      return tr?.('listingBots') ?? 'listing bots...';
+    case 'create_bot':
+      return args?.name
+        ? (tr?.('creatingName', { name: args.name }) ?? `creating ${args.name}...`)
+        : (tr?.('creatingBot') ?? 'creating bot...');
+    case 'delegate_to_analyst':
+      return args?.bot
+        ? (tr?.('delegatingTo', { bot: args.bot }) ?? `delegating to ${args.bot}...`)
+        : (tr?.('delegating') ?? 'delegating...');
+    case 'thread_status':
+      return tr?.('checkingThreadStatus') ?? 'checking what is running...';
+    case 'update_plan':
+      return tr?.('updatingPlan') ?? 'updating plan...';
+    case 'publish_artifact':
+      return tr?.('publishingArtifact') ?? 'publishing artifact...';
+    case 'list_knowledge_notes':
+      return tr?.('listingKnowledgeNotes') ?? 'listing knowledge notes...';
+    case 'read_knowledge_note':
+      return tr?.('readingKnowledgeNote') ?? 'reading knowledge note...';
+    case 'write_knowledge_note':
+      return tr?.('writingKnowledgeNote') ?? 'writing knowledge note...';
+    case 'search_knowledge_base':
+      return tr?.('searchingKnowledgeBase') ?? 'searching knowledge base...';
+    case 'list_rooms':
+      return tr?.('listingRooms') ?? 'listing rooms...';
+    case 'read_room':
+      return tr?.('readingRoom') ?? 'reading room...';
+    case 'post_to_room':
+      return tr?.('postingToRoom') ?? 'posting to room...';
     case 'get_sec_filing':
       return args?.symbol
         ? (tr?.('fetchingSymbolFiling', { symbol: args.symbol }) ?? `fetching ${args.symbol} filing...`)
@@ -550,6 +612,59 @@ export function getInProgressText(rawToolName: string, toolCall: ToolCall | unde
   }
 }
 
+/** One readable line of a tool result, capped so a pill stays a pill. */
+function firstResultLine(text: string): string | null {
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // The market tools' summary opens with a markdown header block; the data
+    // line is what a one-line preview should name.
+    if (trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('数据时间') || trimmed.startsWith('时间轴') || trimmed.startsWith('区间：')) continue;
+    return trimmed.length > 160 ? `${trimmed.slice(0, 157)}…` : trimmed;
+  }
+  return null;
+}
+
+/**
+ * A market tool's answer as one line.
+ *
+ * The tools return `{"summary": "…", "artifact": {…}}`; the wire preview is
+ * normally the summary's first data line already, but a full JSON body (or one
+ * that survived a round-trip) should still render its summary rather than the
+ * raw envelope. A preview cut mid-JSON falls back to its own first line.
+ */
+function marketResultSummary(toolName: string, result: unknown): string | null {
+  if (!MARKET_SUMMARY_TOOLS.has(toolName)) return null;
+  const text = toolResultText(result).trim();
+  if (!text) return null;
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text) as { summary?: unknown };
+      if (typeof parsed.summary === 'string') return firstResultLine(parsed.summary);
+    } catch {
+      // A preview may stop before the JSON closes; read it as text below.
+    }
+  }
+  return firstResultLine(text);
+}
+
+/** The tools whose `preview` is the answer's own prose, usable as a pill. */
+const PROSE_RESULT_TOOLS = new Set([
+  'list_bots', 'create_bot', 'delegate_to_analyst', 'update_plan',
+]);
+
+/** The market tools whose result is a summary line, not an object to name. */
+const MARKET_SUMMARY_TOOLS = new Set([
+  'get_quote', 'get_daily_prices', 'get_stock_daily_prices', 'get_market_overview',
+]);
+
+/** The file name a path ends in, for a pill. */
+function lastSegment(path: unknown): string | null {
+  if (typeof path !== 'string' || !path.trim()) return null;
+  return path.trim().split('/').filter(Boolean).pop() || null;
+}
+
 /**
  * The meaningful object a settled row names as its pill (a topic, slug, skill
  * name, or what became of a bot message). `result` is the call's own answer,
@@ -566,6 +681,15 @@ export function getCompletedSummary(
   const args = toolCall?.args;
   const botTalk = botMessageLabels(toolName, args, t, result);
   if (botTalk) return botTalk.summary;
+  // Market tools answer with a text summary beside the machine-readable
+  // artifact; the summary is the line a reader wants, not the envelope.
+  const market = marketResultSummary(toolName, result);
+  if (market) return market;
+  // Bot-directory / plan tools answer in prose ("3 个 Bot：…", "计划已更新…").
+  if (PROSE_RESULT_TOOLS.has(toolName)) {
+    const prose = firstResultLine(toolResultText(result));
+    if (prose) return prose;
+  }
   if (!args) return null;
   // Path-aware summaries: emit just the meaningful object (skill name, topic,
   // memo slug). The verb is carried by getDisplayName / row label.
@@ -597,6 +721,13 @@ export function getCompletedSummary(
     const tf = (args.timeframe as string) || '1day';
     return `${String(args.symbol).toUpperCase()} · ${INTERVAL_LABEL[tf] ?? tf}`;
   }
+  // The workspace file an artifact or note call names, and the room a post
+  // went to: the object the row is about, not the tool's verb.
+  if (toolName === 'publish_artifact') return args.name || lastSegment(args.path);
+  if (toolName === 'read_knowledge_note' || toolName === 'write_knowledge_note') return lastSegment(args.path);
+  if (toolName === 'read_room') return args.room_id ?? null;
+  if (toolName === 'post_to_room') return firstResultLine(args.content ?? '');
+  if (toolName === 'schedule_wakeup') return args.when ?? null;
   // Direct MCP tools: the collapsed line masks account ids; the detail view does not.
   if (parseDirectToolName(toolName)) return summarizeDirectToolArgs(args);
   // The app a send was addressed to. With no target it went to the turn's own
@@ -617,6 +748,7 @@ export function getCompletedSummary(
     const fp = args.file_path || args.filePath;
     return fp!.split('/').pop() || null;
   }
+  if (args.path) return lastSegment(args.path);
   return null;
 }
 

@@ -4030,7 +4030,19 @@
       "reportTo": "汇报任务",
       "scheduleWakeup": "唤醒",
       "optionsChain": "期权链",
-      "marketMovers": "市场异动"
+      "marketMovers": "市场异动",
+      "listBots": "Bot 列表",
+      "createBot": "新建 Bot",
+      "delegateToAnalyst": "交棒分析师",
+      "updatePlan": "计划",
+      "publishArtifact": "发布制品",
+      "listKnowledgeNotes": "知识库笔记",
+      "readKnowledgeNote": "读取笔记",
+      "writeKnowledgeNote": "写笔记",
+      "searchKnowledgeBase": "搜索知识库",
+      "listRooms": "房间",
+      "readRoom": "读房间",
+      "postToRoom": "房间发言"
     },
     "completed": {
       "activatedSkill": "已激活技能",
@@ -4154,7 +4166,20 @@
       "fetchingSymbolOptions": "获取 {{symbol}} 期权...",
       "fetchingOptions": "获取期权...",
       "fetchingGainers": "获取涨幅榜...",
-      "fetchingLosers": "获取跌幅榜..."
+      "fetchingLosers": "获取跌幅榜...",
+      "listingBots": "获取 Bot 列表...",
+      "creatingBot": "创建 Bot...",
+      "delegating": "交棒中...",
+      "delegatingTo": "交给 {{bot}}...",
+      "updatingPlan": "更新计划...",
+      "publishingArtifact": "发布制品...",
+      "listingKnowledgeNotes": "获取知识库笔记...",
+      "readingKnowledgeNote": "读取知识库笔记...",
+      "writingKnowledgeNote": "写知识库笔记...",
+      "searchingKnowledgeBase": "搜索知识库...",
+      "listingRooms": "获取房间列表...",
+      "readingRoom": "读取房间...",
+      "postingToRoom": "发送房间消息..."
     },
     "preparing": {
       "writingCode": "编写代码{{size}}...",

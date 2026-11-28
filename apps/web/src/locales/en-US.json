@@ -4023,7 +4023,19 @@
       "reportTo": "Report Back",
       "scheduleWakeup": "Wakeups",
       "optionsChain": "Options Chain",
-      "marketMovers": "Market Movers"
+      "marketMovers": "Market Movers",
+      "listBots": "Bots",
+      "createBot": "Create Bot",
+      "delegateToAnalyst": "Delegate",
+      "updatePlan": "Plan",
+      "publishArtifact": "Publish Artifact",
+      "listKnowledgeNotes": "Knowledge Notes",
+      "readKnowledgeNote": "Read Note",
+      "writeKnowledgeNote": "Write Note",
+      "searchKnowledgeBase": "Search Notes",
+      "listRooms": "Rooms",
+      "readRoom": "Read Room",
+      "postToRoom": "Post to Room"
     },
     "completed": {
       "activatedSkill": "Activated skill",
@@ -4147,7 +4159,20 @@
       "fetchingSymbolOptions": "fetching {{symbol}} options...",
       "fetchingOptions": "fetching options...",
       "fetchingGainers": "fetching top gainers...",
-      "fetchingLosers": "fetching top losers..."
+      "fetchingLosers": "fetching top losers...",
+      "listingBots": "listing bots...",
+      "creatingBot": "creating bot...",
+      "delegating": "delegating...",
+      "delegatingTo": "delegating to {{bot}}...",
+      "updatingPlan": "updating plan...",
+      "publishingArtifact": "publishing artifact...",
+      "listingKnowledgeNotes": "listing knowledge notes...",
+      "readingKnowledgeNote": "reading knowledge note...",
+      "writingKnowledgeNote": "writing knowledge note...",
+      "searchingKnowledgeBase": "searching knowledge base...",
+      "listingRooms": "listing rooms...",
+      "readingRoom": "reading room...",
+      "postingToRoom": "posting to room..."
     },
     "preparing": {
       "writingCode": "writing code{{size}}...",
