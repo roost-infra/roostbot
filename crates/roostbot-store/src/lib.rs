@@ -15,6 +15,7 @@ pub mod approval;
 pub mod artifact;
 pub mod automation;
 pub mod bot;
+pub mod bot_market;
 pub mod chart_annotation;
 pub mod computer;
 pub mod desktop;
@@ -55,6 +56,9 @@ pub use bot::{
     ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DEFAULT_MEMORY_SCOPES, DmContact,
     DmContactStatus, DmInvite, DmInviteStatus, DmMessage, DmThread, MemoryBotStore, NewBot,
     PgBotStore, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, json_list, string_list,
+};
+pub use bot_market::{
+    BotMarketInstall, BotMarketStore, MemoryBotMarketStore, NewBotMarketInstall, PgBotMarketStore,
 };
 pub use chart_annotation::{
     ChartAnnotation, ChartAnnotationStore, MemoryChartAnnotationStore, PgChartAnnotationStore,

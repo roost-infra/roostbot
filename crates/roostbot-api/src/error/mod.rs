@@ -11,6 +11,7 @@
 pub mod artifact;
 pub mod billing;
 pub mod bot;
+pub mod bot_market;
 pub mod computer;
 pub mod integration;
 

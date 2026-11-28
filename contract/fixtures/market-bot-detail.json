@@ -1,0 +1,33 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Store/api.ts 的 MarketBotDetail / MarketBotInstallRef，不是从后端生成）。persona 是公开的（市场免费）；installs 只含当前用户的位置，且没有 install_id / bot_name（前端 Ref 只要这三个字段）。",
+  "endpoint": "GET /api/v1/market/bots/{slug}",
+  "source": "apps/web/src/pages/Store/api.ts::MarketBotDetail, MarketBotInstallRef",
+  "required": {
+    "slug": "a-share-researcher",
+    "name": "A股研究员",
+    "icon": "🔎",
+    "summary": "从行情、公司与行业数据出发做 A 股基本面研究，结论带口径、asof 与不确定性。",
+    "description": "适合研究单只 A 股或一个行业：先取行情与公司概览，再拆业务、财务和估值。它只做研究与数据整理，不输出买卖建议或目标价。",
+    "category": "research",
+    "tags": ["A股", "基本面", "公司研究"],
+    "version": "1.0.0",
+    "featured": true,
+    "persona": "你是一名 A 股研究员，服务对象是专业读者。",
+    "tools": ["get_quote", "get_daily_prices", "get_company_overview"],
+    "skills": ["company-profile", "competitive-analysis"],
+    "installs": [
+      {
+        "workspace_id": "018f0000-0000-7000-8000-000000000002",
+        "workspace_name": "研究",
+        "bot_id": "01900000-0000-7000-8000-000000000001"
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "installs 为空数组时前端显示'装到工作区'；已软删的 bot 不出现在这里。",
+    "known_gaps": {
+      "backend_only": [],
+      "optional_on_frontend": ["icon"]
+    }
+  }
+}
