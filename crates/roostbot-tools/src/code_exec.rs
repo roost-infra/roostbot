@@ -1617,22 +1617,32 @@ fn python_signature(spec: &ToolSpec) -> (String, String) {
                 .collect()
         })
         .unwrap_or_default();
-    let mut params = Vec::new();
+    // Python 不允许「有默认值的参数」出现在「没有默认值的参数」前面。JSON
+    // Schema 的 `properties` 是字母序，`required` 与可选参数会交错——按原序
+    // 生成会得到 `def create_bot(model=None, name: str)` 这种 SyntaxError，
+    // 整个 SDK 都 import 不了。所以先排 required，再排可选（两者内部保持
+    // 字母序，输出仍然确定）。
+    let mut required_params = Vec::new();
+    let mut optional_params = Vec::new();
     let mut call = Vec::new();
     for (key, property) in &properties {
         let ident = python_ident(key);
         let annotation = python_annotation(property);
         if required.contains(key) {
-            params.push(format!("{ident}: {annotation}"));
+            required_params.push(format!("{ident}: {annotation}"));
         } else {
             let default = property
                 .get("default")
                 .map_or_else(|| "None".to_owned(), std::string::ToString::to_string);
-            params.push(format!("{ident}: Optional[{annotation}] = {default}"));
+            optional_params.push(format!("{ident}: Optional[{annotation}] = {default}"));
         }
         call.push(format!("{key:?}: {ident}"));
     }
-    (params.join(", "), format!("{{{}}}", call.join(", ")))
+    required_params.extend(optional_params);
+    (
+        required_params.join(", "),
+        format!("{{{}}}", call.join(", ")),
+    )
 }
 
 fn python_annotation(property: &Value) -> String {
@@ -2449,6 +2459,37 @@ print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
         };
         assert!(!sdk.contains("search_filings"), "surface 外的工具不能出现");
         assert!(sdk.contains("write_file"), "缺省文件原语仍然可用");
+    }
+
+    /// JSON Schema 的 `properties` 是字母序，required 与可选参数会交错；
+    /// Python 不允许默认值参数排在无默认值参数前面。生成器必须把 required
+    /// 全部排前面（`create_bot(model=None, name: str)` 是 SyntaxError）。
+    #[test]
+    fn sdk_signature_puts_required_parameters_before_optional_ones() {
+        let spec = ToolSpec {
+            name: "create_bot".to_owned(),
+            description: "建一个 bot".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "model": { "type": "string" },
+                    "name": { "type": "string" },
+                    "persona": { "type": "string" },
+                },
+                "required": ["name"],
+            }),
+        };
+        let (params, call) = python_signature(&spec);
+        let name_at = params.find("name: str").expect("required 参数在签名里");
+        let model_at = params.find("model:").expect("optional 参数在签名里");
+        assert!(
+            name_at < model_at,
+            "required 必须排在 optional 前面: {params}"
+        );
+        assert!(
+            call.contains("\"name\": name") && call.contains("\"model\": model"),
+            "调用字典仍按 JSON 键转发表: {call}"
+        );
     }
 
     /// MCP 只留接口 + TODO，不假装支持。
