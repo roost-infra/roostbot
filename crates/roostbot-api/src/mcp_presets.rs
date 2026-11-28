@@ -46,7 +46,9 @@ use serde_json::Value;
 
 use crate::mcp_direct::{RESULT_MAX_BYTES, direct_tool_name, parameters_of, remote_tool_call};
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
-use crate::mcp_stdio_bridge::{StdioBridgeManager, global_bridge_manager};
+use crate::mcp_stdio_bridge::{
+    SandboxMcpTool, SidecarSandbox, StdioBridgeManager, global_bridge_manager,
+};
 use crate::mcp_surface::valid_server_name;
 
 /// 预设目录的环境变量。
@@ -1056,7 +1058,11 @@ fn bound_result(text: String) -> String {
 /// - 地址未配置 → 零网络、零工具（连 `default_url` 都不拨）；
 /// - 地址配了 → 拉一次 `tools/list`（[`PRESET_DISCOVERY_TIMEOUT`]）。
 #[must_use]
-pub async fn attach_configured(registry: ToolRegistry, requires_approval: bool) -> ToolRegistry {
+pub async fn attach_configured(
+    registry: ToolRegistry,
+    requires_approval: bool,
+    sandbox: Option<&SidecarSandbox>,
+) -> ToolRegistry {
     let dir = presets_dir();
     let (presets, errors) = load_presets(&dir);
     for error in errors {
@@ -1068,23 +1074,35 @@ pub async fn attach_configured(registry: ToolRegistry, requires_approval: bool) 
     }
     let discovery = HttpMcpDiscovery::with_timeout(PRESET_DISCOVERY_TIMEOUT);
     let registry = attach_presets(registry, &presets, &discovery, requires_approval).await;
-    attach_sidecar_packs(registry, requires_approval).await
+    attach_sidecar_packs(registry, requires_approval, sandbox).await
 }
 
-/// 把选中的包清单 stdio server 通过 [`crate::mcp_stdio_bridge`] 接进工具面。
+/// 把选中的包清单 stdio server 通过**沙箱内** daemon 接进工具面。
 ///
-/// 生产入口：只有 `ROOSTBOT_MCP_SIDECAR=1` 才动作；否则原样返回 registry。
+/// 生产入口：只有 `ROOSTBOT_MCP_SIDECAR=1` 且本回合有沙箱 `ExecServer` 才动作。
+/// 没有执行面时不启动任何进程（控制面不会 spawn MCP 子进程）。
 #[must_use]
-pub async fn attach_sidecar_packs(registry: ToolRegistry, requires_approval: bool) -> ToolRegistry {
+pub async fn attach_sidecar_packs(
+    registry: ToolRegistry,
+    requires_approval: bool,
+    sandbox: Option<&SidecarSandbox>,
+) -> ToolRegistry {
     if !sidecar_gate_on() {
         return registry;
     }
+    let Some(sandbox) = sandbox else {
+        tracing::warn!(
+            "ROOSTBOT_MCP_SIDECAR=1，但本回合没有沙箱执行面（ExecServer）；不启动 sidecar"
+        );
+        return registry;
+    };
     let Ok(packs) = bundled_packs() else {
         return registry;
     };
     attach_sidecar_packs_with(
         registry,
         packs,
+        sandbox,
         global_bridge_manager(),
         None,
         requires_approval,
@@ -1093,17 +1111,17 @@ pub async fn attach_sidecar_packs(registry: ToolRegistry, requires_approval: boo
     .await
 }
 
-/// 测试/嵌入用：指定包、manager 与命令覆盖（E2E 用假 server，不拉 uvx）。
+/// 测试/嵌入用：指定沙箱执行面、manager 与命令覆盖（E2E 用假 server，不拉 uvx）。
 #[must_use]
 pub async fn attach_sidecar_packs_with(
     registry: ToolRegistry,
     packs: &[McpPackPreset],
+    sandbox: &SidecarSandbox,
     manager: &StdioBridgeManager,
     command_override: Option<(&str, &[String])>,
     requires_approval: bool,
     discovery_timeout: Duration,
 ) -> ToolRegistry {
-    let discovery = HttpMcpDiscovery::with_timeout(discovery_timeout);
     for pack in packs {
         if command_override.is_none() && !sidecar_pack_selected(pack) {
             continue;
@@ -1120,38 +1138,29 @@ pub async fn attach_sidecar_packs_with(
                 },
             };
             let key = format!("{}/{}", pack.name, server_name);
-            let bridge = match manager.get_or_start(&key, &command, &args, &spec.env).await {
+            let bridge = match manager
+                .get_or_start(sandbox, &key, &command, &args, &spec.env)
+                .await
+            {
                 Ok(bridge) => bridge,
                 Err(error) => {
                     tracing::error!(
                         pack = %pack.name,
                         server = %server_name,
                         error = %error,
-                        "stdio sidecar 启动失败；跳过"
+                        "沙箱 stdio sidecar 启动失败；跳过"
                     );
                     continue;
                 }
             };
-            let drafts = match discovery.discover(bridge.endpoint(), "").await {
-                Ok(drafts) => {
-                    eprintln!(
-                        "[debug] sidecar {key} drafts={:?}",
-                        drafts.iter().map(|d| &d.name).collect::<Vec<_>>()
-                    );
-                    drafts
-                }
+            let drafts = match bridge.tools_list(discovery_timeout).await {
+                Ok(drafts) => drafts,
                 Err(error) => {
-                    eprintln!(
-                        "[debug] sidecar {key} discover failed: {error}; stderr={}",
-                        bridge.stderr_text()
-                    );
                     tracing::error!(
                         pack = %pack.name,
                         server = %server_name,
-                        endpoint = bridge.endpoint(),
                         error = %error,
-                        "sidecar tools/list 失败；跳过（stderr: {}）",
-                        bridge.stderr_text()
+                        "沙箱 sidecar tools/list 失败；跳过（首次 uvx 下载可能还没完成）"
                     );
                     continue;
                 }
@@ -1162,16 +1171,14 @@ pub async fn attach_sidecar_packs_with(
                 if registry.get(&name).is_some() {
                     continue;
                 }
-                let tool = PresetMcpTool::new(
-                    bridge.endpoint(),
-                    &PresetToolDraft {
-                        spec: ToolSpec {
-                            name,
-                            description: draft.description.clone(),
-                            parameters: parameters_of(&draft.schema),
-                        },
-                        remote_name: draft.name,
+                let tool = SandboxMcpTool::new(
+                    ToolSpec {
+                        name,
+                        description: draft.description.clone(),
+                        parameters: parameters_of(&draft.schema),
                     },
+                    Arc::clone(&bridge),
+                    draft.name,
                     requires_approval,
                 );
                 registry.register(Arc::new(tool));
@@ -1180,9 +1187,8 @@ pub async fn attach_sidecar_packs_with(
             tracing::info!(
                 pack = %pack.name,
                 server = %server_name,
-                endpoint = bridge.endpoint(),
                 registered,
-                "stdio sidecar 已接入工具面"
+                "沙箱 stdio sidecar 已接入工具面"
             );
         }
     }

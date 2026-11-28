@@ -1,335 +1,519 @@
-//! MCP **stdio ↔ HTTP** 桥（issue #87）。
+//! **沙箱内** stdio MCP ↔ 控制面 exec/file 桥（issue #87）。
 //!
-//! 控制面的 MCP direct 面只会拨 streamable HTTP；uvx / Python 的 stdio server
-//! 没有地址。这个模块把一个 stdio MCP 子进程拉起来，在 `127.0.0.1:<随机端口>`
-//! 上开一个**回环 HTTP** 端点（`POST /mcp`），把 JSON-RPC 逐条转发到子进程的
-//! stdin，并把 stdout 的回复按 `id` 送回去。
+//! # 为什么不是控制面 spawn
 //!
-//! 为什么桥在控制面而不是沙箱里（v1 取舍，见 docs）：
-//! - 控制面已经有成熟的 HTTP MCP 客户端（`mcp_presets` / `mcp_direct`）；
-//! - 沙箱内起桥还需要把端口从容器/远端映射回来（docker publish / daytona preview），
-//!   那是 #85/#94 的传输层，不在本 issue 的最小闭环里；
-//! - 因此 v1 的 a-share 桥跑在**控制面宿主**上，前置条件是宿主有 `uvx` 与外网。
-//!   沙箱 sidecar 版本保留同一个 [`StdioBridge`]（把 command 换成沙箱 exec 即可）。
+//! issue 要求 `uvx aktools-mcp` 跑在**沙箱里**，控制面只做 exec 桥。控制面
+//! **不** `Command::new` 任何 MCP 进程；所有进程都由 `ExecServer` 在沙箱执行面
+//! 启动。
 //!
-//! 约束：
-//! - 只绑 `127.0.0.1`，没有鉴权（回环 + 进程内工具面是边界）；
-//! - 子进程 stderr 只留尾部用于诊断，stdout 只当协议；
-//! - 子进程退出后所有在途请求明确失败（不挂到超时）。
+//! # 现有能力与卡点
+//!
+//! `ExecServer` 只有**一次性** `exec`（`ExecRequest → ExecResult`，stdin 是
+//! `/dev/null`，没有持久 stdio / session）。所以不能直接对着沙箱里的子进程写
+//! stdin。这里的 v1 方案：
+//!
+//! 1. 控制面把 `daemon.py` + `server.json` 用 `write_file` 写进沙箱；
+//! 2. `exec(["python3", daemon.py, "start"])` 在沙箱里拉起**常驻 daemon**，
+//!    daemon 再 spawn `uvx …` 并持有它的 stdin/stdout；
+//! 3. 控制面把 JSON-RPC 请求写到沙箱 `in/<id>.json`，daemon 转发给 MCP 子进程，
+//!    把回复写到 `out/<id>.json`；控制面轮询 `read_file` 取回复。
+//!
+//! 这是 exec/file 桥，不是真正的 stdio 流：**卡点是 `ExecServer` 没有持久
+//! stdin/stdout 会话**。要做成流式需要给 provider 加 `open_session` 一类能力
+//! （docker `exec -i` / daytona 的流式 process API），不在本 issue 的现有面里。
+//! 该限制写进 PR，不假装已经完成。
+//!
+//! 桥要求沙箱镜像里有 `python3`（roostbot-sandbox 镜像有；debian:bookworm-slim
+//! 默认镜像没有）。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
-use serde_json::{Value, json};
+use async_trait::async_trait;
+use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
+use roostbot_exec::{ExecError, ExecRequest, ExecServer};
+use roostbot_policy::SandboxPolicy;
+use roostbot_store::SnapshotToolDraft;
+use serde_json::{Map, Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
-/// 单条 JSON-RPC 回复的等待上限（工具调用可能很慢；客户端有自己的更短超时）。
+/// 一次请求写文件 + 轮询回复的总超时（工具调用；发现用更短的）。
 pub const BRIDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// stderr 保留行数。
-const STDERR_TAIL_LINES: usize = 40;
+/// 轮询回复的间隔。
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// 沙箱里的 spool 根（相对工作区）。
+const SPOOL_REL: &str = ".roostbot/mcp-sidecar";
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
-    #[error("无法启动 stdio MCP: {0}")]
-    Spawn(String),
-    #[error("stdio MCP 通道已关闭: {0}")]
-    Closed(String),
-    #[error("stdio MCP 在回复前退出")]
-    Exited,
+    #[error("沙箱执行失败: {0}")]
+    Exec(String),
+    #[error("写沙箱文件失败: {0}")]
+    Write(String),
+    #[error("读沙箱文件失败: {0}")]
+    Read(String),
     #[error("stdio MCP 回复超时")]
     Timeout,
+    #[error("stdio MCP 返回了非法 JSON: {0}")]
+    Json(String),
+    #[error("stdio MCP 错误: {0}")]
+    Rpc(String),
 }
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
-
-struct BridgeRequest {
-    message: Value,
-    /// 有 id 的请求要等回复；notification 为 `None`。
-    id: Option<String>,
-}
-
-/// HTTP 侧调用柄。
+/// 控制面拿到的沙箱执行面（进程只能从这里起）。
 #[derive(Clone)]
-struct BridgeRpc {
-    tx: mpsc::Sender<BridgeRequest>,
-    pending: Pending,
+pub struct SidecarSandbox {
+    pub exec: Arc<dyn ExecServer>,
+    /// 沙箱里的工作区 cwd（spool 落在这里）。
+    pub cwd: String,
 }
 
-impl BridgeRpc {
-    async fn call(&self, message: Value, id: Option<String>) -> Result<Option<Value>, BridgeError> {
-        let Some(id) = id else {
-            self.tx
-                .send(BridgeRequest { message, id: None })
-                .await
-                .map_err(|_| BridgeError::Closed("写通道已关闭".to_owned()))?;
-            return Ok(None);
-        };
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .map_err(|_| BridgeError::Closed("pending 锁中毒".to_owned()))?
-            .insert(id.clone(), reply_tx);
-        if self
-            .tx
-            .send(BridgeRequest {
-                message,
-                id: Some(id.clone()),
-            })
-            .await
-            .is_err()
-        {
-            self.pending
-                .lock()
-                .map(|mut pending| pending.remove(&id))
-                .ok();
-            return Err(BridgeError::Closed("写通道已关闭".to_owned()));
-        }
-        match tokio::time::timeout(BRIDGE_REQUEST_TIMEOUT, reply_rx).await {
-            Ok(Ok(reply)) => Ok(Some(reply)),
-            Ok(Err(_)) => Err(BridgeError::Exited),
-            Err(_) => {
-                self.pending
-                    .lock()
-                    .map(|mut pending| pending.remove(&id))
-                    .ok();
-                Err(BridgeError::Timeout)
-            }
-        }
-    }
-}
-
-/// 一个活着的 stdio MCP 桥。
-pub struct StdioBridge {
-    endpoint: String,
-    child: Arc<Mutex<Option<Child>>>,
-    shutdown: Option<oneshot::Sender<()>>,
-    tasks: Vec<JoinHandle<()>>,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
-}
-
-impl std::fmt::Debug for StdioBridge {
+impl std::fmt::Debug for SidecarSandbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StdioBridge")
-            .field("endpoint", &self.endpoint)
-            .field("stderr_tail", &self.stderr_text())
+        f.debug_struct("SidecarSandbox")
+            .field("cwd", &self.cwd)
             .finish_non_exhaustive()
     }
 }
 
-impl StdioBridge {
-    /// 拉起 `command args…`（继承宿主环境，再叠加 `env`），返回回环端点。
+/// 沙箱内 daemon：持有 MCP 子进程的 stdin/stdout，轮询 spool 目录。
+const DAEMON_PY: &str = r#"import json, os, subprocess, sys, time
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+IN = os.path.join(BASE, "in")
+OUT = os.path.join(BASE, "out")
+SERVER = os.path.join(BASE, "server.json")
+LOG = os.path.join(BASE, "daemon.log")
+
+def write_json(path, value):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(value, handle)
+    os.replace(tmp, path)
+
+def error_reply(request_id, message):
+    return {"jsonrpc": "2.0", "id": request_id,
+            "error": {"code": -32603, "message": message}}
+
+def start():
+    os.makedirs(IN, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True)
+    log = open(LOG, "ab", buffering=0)
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "run"],
+        stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        cwd=BASE, start_new_session=True)
+    print(proc.pid)
+
+def run():
+    with open(SERVER, "r", encoding="utf-8") as handle:
+        cfg = json.load(handle)
+    env = os.environ.copy()
+    env.update(cfg.get("env") or {})
+    env.setdefault("HOME", cfg.get("cwd") or BASE)
+    stderr = open(os.path.join(BASE, "server.log"), "ab", buffering=0)
+    proc = subprocess.Popen(
+        [cfg["command"]] + list(cfg.get("args") or []),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+        text=True, bufsize=1, cwd=cfg.get("cwd") or BASE, env=env)
+    os.makedirs(IN, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True)
+    while True:
+        try:
+            names = sorted(n for n in os.listdir(IN) if n.endswith(".json"))
+        except OSError:
+            names = []
+        for name in names:
+            path = os.path.join(IN, name)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    message = json.load(handle)
+            except (OSError, ValueError):
+                try: os.unlink(path)
+                except OSError: pass
+                continue
+            request_id = message.get("id")
+            try:
+                proc.stdin.write(json.dumps(message) + "\n")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                if request_id is not None:
+                    write_json(os.path.join(OUT, name), error_reply(request_id, str(exc)))
+                try: os.unlink(path)
+                except OSError: pass
+                continue
+            if request_id is None:
+                try: os.unlink(path)
+                except OSError: pass
+                continue
+            reply = None
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    reply = error_reply(request_id, "stdio server exited")
+                    break
+                try:
+                    candidate = json.loads(line)
+                except ValueError:
+                    continue
+                if candidate.get("method") is not None:
+                    continue  # server-initiated request/notification: 本桥不支持
+                if candidate.get("id") == request_id:
+                    reply = candidate
+                    break
+            if reply is None:
+                reply = error_reply(request_id, "stdio server reply timeout")
+            write_json(os.path.join(OUT, name), reply)
+            try: os.unlink(path)
+            except OSError: pass
+        if proc.poll() is not None:
+            # 子进程退出：把剩余请求统一回错，然后退出（控制面下一回合会重启）。
+            for name in os.listdir(IN) if os.path.isdir(IN) else []:
+                if not name.endswith(".json"):
+                    continue
+                path = os.path.join(IN, name)
+                try:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        message = json.load(handle)
+                except (OSError, ValueError):
+                    continue
+                if message.get("id") is not None:
+                    write_json(os.path.join(OUT, name),
+                               error_reply(message.get("id"), "stdio server exited"))
+                try: os.unlink(path)
+                except OSError: pass
+            return
+        time.sleep(0.02)
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "start":
+        start()
+    elif len(sys.argv) > 1 and sys.argv[1] == "run":
+        run()
+    else:
+        raise SystemExit("usage: daemon.py start|run")
+"#;
+
+/// 一个跑在沙箱里的 stdio MCP 桥。
+pub struct SandboxStdioBridge {
+    exec: Arc<dyn ExecServer>,
+    base: String,
+    seq: AtomicU64,
+    init_sent: AtomicBool,
+}
+
+impl std::fmt::Debug for SandboxStdioBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxStdioBridge")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SandboxStdioBridge {
+    /// 把 daemon 与 server 配置写进沙箱，并 `exec` 拉起 daemon。
+    ///
+    /// `command`/`args`/`env` 来自包清单；进程由 `exec` 在沙箱里 spawn。
     pub async fn start(
+        sandbox: &SidecarSandbox,
+        key: &str,
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<Self, BridgeError> {
-        if command.trim().is_empty() {
-            return Err(BridgeError::Spawn("command 为空".to_owned()));
-        }
-        let mut child = Command::new(command)
-            .args(args)
-            .envs(env)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| BridgeError::Spawn(format!("{command}: {err}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| BridgeError::Spawn("stdin 不可用".to_owned()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| BridgeError::Spawn("stdout 不可用".to_owned()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| BridgeError::Spawn("stderr 不可用".to_owned()))?;
-
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
-        let (tx, rx) = mpsc::channel::<BridgeRequest>(64);
-
-        // stdout → 按 id 唤醒等待者。
-        let reader_pending = Arc::clone(&pending);
-        let reader = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(message) = serde_json::from_str::<Value>(line) else {
-                    tracing::debug!(line = %line.chars().take(200).collect::<String>(), "stdio MCP 非 JSON 输出");
-                    continue;
-                };
-                // 服务端发来的 request/notification（有 method）：本桥不实现 sampling，
-                // 直接忽略；控制面不依赖服务端主动请求。
-                if message.get("method").is_some() {
-                    continue;
-                }
-                let Some(id) = message.get("id") else {
-                    continue;
-                };
-                let key = id.to_string();
-                if let Some(sender) = reader_pending
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.remove(&key))
-                {
-                    let _ = sender.send(message);
-                }
-            }
-            // EOF：让所有在途请求立即失败。
-            if let Ok(mut pending) = reader_pending.lock() {
-                pending.clear();
-            }
-        });
-
-        // stderr → 有界尾部（诊断）。
-        let err_tail = Arc::clone(&stderr_tail);
-        let stderr_reader = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(mut tail) = err_tail.lock() {
-                    tail.push_back(line.chars().take(500).collect());
-                    while tail.len() > STDERR_TAIL_LINES {
-                        tail.pop_front();
-                    }
-                }
-            }
-        });
-
-        // 写通道 → child stdin。
-        let writer_pending = Arc::clone(&pending);
-        let writer = tokio::spawn(async move {
-            let mut stdin = stdin;
-            let mut rx = rx;
-            while let Some(request) = rx.recv().await {
-                let line = match serde_json::to_string(&request.message) {
-                    Ok(line) => line,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "stdio MCP 请求无法序列化");
-                        continue;
-                    }
-                };
-                if let Err(err) = stdin.write_all(format!("{line}\n").as_bytes()).await {
-                    if let Some(id) = &request.id {
-                        writer_pending.lock().ok().map(|mut p| p.remove(id));
-                    }
-                    tracing::warn!(error = %err, "写 stdio MCP stdin 失败");
-                    break;
-                }
-                let _ = stdin.flush().await;
-            }
-        });
-
-        // 回环 HTTP。
-        let rpc = BridgeRpc {
-            tx,
-            pending: Arc::clone(&pending),
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let base = format!(
+            "{}/{}/{}",
+            sandbox.cwd.trim_end_matches('/'),
+            SPOOL_REL,
+            sanitize(key)
+        );
+        let policy = SandboxPolicy::DangerFullAccess;
+        sandbox
+            .exec
+            .write_file(&format!("{base}/daemon.py"), DAEMON_PY, &policy)
             .await
-            .map_err(|err| BridgeError::Spawn(format!("绑定回环端口失败: {err}")))?;
-        let port = listener
-            .local_addr()
-            .map_err(|err| BridgeError::Spawn(format!("读取端口失败: {err}")))?
-            .port();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let app = Router::new()
-            .route("/mcp", post(handle_mcp))
-            .with_state(rpc.clone());
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            .map_err(|err| BridgeError::Write(err.to_string()))?;
+        let mut env_obj = Map::new();
+        for (key, value) in env {
+            env_obj.insert(key.clone(), Value::String(value.clone()));
+        }
+        let config = json!({
+            "command": command,
+            "args": args,
+            "env": env_obj,
+            "cwd": sandbox.cwd,
         });
-
+        sandbox
+            .exec
+            .write_file(
+                &format!("{base}/server.json"),
+                &serde_json::to_string(&config).unwrap_or_default(),
+                &policy,
+            )
+            .await
+            .map_err(|err| BridgeError::Write(err.to_string()))?;
+        let result = sandbox
+            .exec
+            .exec(ExecRequest {
+                command: vec![
+                    "python3".to_owned(),
+                    format!("{base}/daemon.py"),
+                    "start".to_owned(),
+                ],
+                cwd: Some(sandbox.cwd.clone()),
+                env: Vec::new(),
+                timeout_ms: 15_000,
+                policy: SandboxPolicy::DangerFullAccess,
+            })
+            .await
+            .map_err(|err| BridgeError::Exec(err.to_string()))?;
+        if result.exit_code != 0 {
+            return Err(BridgeError::Exec(format!(
+                "daemon start exit {}: {}",
+                result.exit_code,
+                result.stderr.trim()
+            )));
+        }
         Ok(Self {
-            endpoint: format!("http://127.0.0.1:{port}/mcp"),
-            child: Arc::new(Mutex::new(Some(child))),
-            shutdown: Some(shutdown_tx),
-            tasks: vec![reader, stderr_reader, writer, server],
-            stderr_tail,
+            exec: Arc::clone(&sandbox.exec),
+            base,
+            seq: AtomicU64::new(0),
+            init_sent: AtomicBool::new(false),
         })
     }
 
-    /// 控制面要拨的地址（`http://127.0.0.1:<port>/mcp`）。
-    #[must_use]
-    pub fn endpoint(&self) -> &str {
-        &self.endpoint
+    fn next_name(&self) -> String {
+        let n = self.seq.fetch_add(1, Ordering::SeqCst);
+        format!("q-{n:08}-{}", std::process::id())
     }
 
-    /// stderr 尾部（诊断用）。
-    #[must_use]
-    pub fn stderr_text(&self) -> String {
-        self.stderr_tail
-            .lock()
-            .map(|tail| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
+    async fn write_request(&self, name: &str, message: &Value) -> Result<(), BridgeError> {
+        self.exec
+            .write_file(
+                &format!("{}/in/{name}.json", self.base),
+                &serde_json::to_string(message)
+                    .map_err(|err| BridgeError::Json(err.to_string()))?,
+                &SandboxPolicy::DangerFullAccess,
+            )
+            .await
+            .map_err(|err| BridgeError::Write(err.to_string()))
+    }
+
+    async fn await_reply(&self, name: &str, timeout: Duration) -> Result<Value, BridgeError> {
+        let path = format!("{}/out/{name}.json", self.base);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .exec
+                .read_file(&path, &SandboxPolicy::DangerFullAccess)
+                .await
+            {
+                Ok(text) => {
+                    return serde_json::from_str(&text)
+                        .map_err(|err| BridgeError::Json(err.to_string()));
+                }
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+                Err(err) => {
+                    return Err(match err {
+                        ExecError::Timeout(_) => BridgeError::Timeout,
+                        other => BridgeError::Read(other.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    /// 发一条带 id 的 JSON-RPC 并等回复。
+    pub async fn request(&self, message: Value, timeout: Duration) -> Result<Value, BridgeError> {
+        let name = self.next_name();
+        self.write_request(&name, &message).await?;
+        self.await_reply(&name, timeout).await
+    }
+
+    /// 发一条 notification（不等回复）。
+    pub async fn notify(&self, message: Value) -> Result<(), BridgeError> {
+        let name = self.next_name();
+        self.write_request(&name, &message).await
+    }
+
+    /// `initialize` + `notifications/initialized` + `tools/list`。
+    ///
+    /// 只初始化一次（同一沙箱进程内）；后续回合直接 `tools/list`。
+    pub async fn tools_list(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<SnapshotToolDraft>, BridgeError> {
+        if !self.init_sent.swap(true, Ordering::SeqCst) {
+            let init = self
+                .request(
+                    json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "roostbot-sidecar", "version": "1.0.0"}
+                        }
+                    }),
+                    timeout,
+                )
+                .await?;
+            if init.get("error").is_some() {
+                return Err(BridgeError::Rpc(init.to_string()));
+            }
+            self.notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await?;
+        }
+        let reply = self
+            .request(
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                timeout,
+            )
+            .await?;
+        if let Some(error) = reply.get("error") {
+            return Err(BridgeError::Rpc(error.to_string()));
+        }
+        let tools = reply
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut drafts = Vec::new();
+        for tool in tools {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            drafts.push(SnapshotToolDraft {
+                name: name.to_owned(),
+                description: tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                schema: tool
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object"})),
+            });
+        }
+        Ok(drafts)
+    }
+
+    /// 调一个远端工具，返回文本（与 `PresetMcpTool` 同一解包口径）。
+    pub async fn call_tool(
+        &self,
+        remote_name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<String, BridgeError> {
+        let reply = self
+            .request(
+                json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": remote_name, "arguments": arguments}
+                }),
+                timeout,
+            )
+            .await?;
+        if let Some(error) = reply.get("error") {
+            return Err(BridgeError::Rpc(error.to_string()));
+        }
+        let result = reply
+            .get("result")
+            .cloned()
+            .ok_or_else(|| BridgeError::Rpc("tools/call 回复缺 result".to_owned()))?;
+        Ok(unwrap_content(&result))
+    }
+}
+
+fn sanitize(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 与 `assets/mcp/mcp_client.py` / `PresetMcpTool` 同口径：structuredContent →
+/// 单个 text 块 → 原样 JSON。
+fn unwrap_content(result: &Value) -> String {
+    if let Some(structured) = result.get("structuredContent") {
+        return structured.to_string();
+    }
+    if let Some(content) = result.get("content").and_then(Value::as_array)
+        && content.len() == 1
+        && content[0].get("type").and_then(Value::as_str) == Some("text")
+    {
+        return content[0]
+            .get("text")
+            .and_then(Value::as_str)
             .unwrap_or_default()
+            .to_owned();
     }
+    result.to_string()
+}
 
-    /// 主动停止：关 HTTP、杀子进程。
-    pub fn stop(mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        if let Ok(mut child) = self.child.lock()
-            && let Some(child) = child.as_mut()
-        {
-            let _ = child.start_kill();
-        }
-        for task in self.tasks.drain(..) {
-            task.abort();
+/// 工具执行体：工具面在控制面，执行经 sandbox bridge。
+#[derive(Debug)]
+pub struct SandboxMcpTool {
+    spec: ToolSpec,
+    bridge: Arc<SandboxStdioBridge>,
+    remote_name: String,
+    requires_approval: bool,
+}
+
+impl SandboxMcpTool {
+    #[must_use]
+    pub fn new(
+        spec: ToolSpec,
+        bridge: Arc<SandboxStdioBridge>,
+        remote_name: impl Into<String>,
+        requires_approval: bool,
+    ) -> Self {
+        Self {
+            spec,
+            bridge,
+            remote_name: remote_name.into(),
+            requires_approval,
         }
     }
 }
 
-impl Drop for StdioBridge {
-    fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock()
-            && let Some(child) = child.as_mut()
-        {
-            let _ = child.start_kill();
-        }
-        for task in &self.tasks {
-            task.abort();
-        }
+#[async_trait]
+impl Tool for SandboxMcpTool {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn requires_approval(&self) -> bool {
+        self.requires_approval
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        crate::mcp_args::validate_mcp_arguments(&self.spec.name, &self.spec.parameters, &args)?;
+        let text = self
+            .bridge
+            .call_tool(&self.remote_name, args, BRIDGE_REQUEST_TIMEOUT)
+            .await
+            .map_err(|err| ToolError::Failed(format!("sandbox MCP: {err}")))?;
+        Ok(ToolOutput::text(text))
     }
 }
 
-async fn handle_mcp(State(rpc): State<BridgeRpc>, Json(body): Json<Value>) -> Response {
-    let id = body.get("id").map(Value::to_string);
-    match rpc.call(body, id).await {
-        Ok(Some(reply)) => (StatusCode::OK, Json(reply)).into_response(),
-        Ok(None) => StatusCode::ACCEPTED.into_response(),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-/// 按 key 复用桥（同一 pack/server 只起一个子进程）。
+/// 按（工作区 cwd + pack/server）复用桥；同一沙箱进程只起一个 daemon。
 #[derive(Debug, Default)]
 pub struct StdioBridgeManager {
-    bridges: Mutex<BTreeMap<String, Arc<StdioBridge>>>,
+    bridges: Mutex<BTreeMap<String, Arc<SandboxStdioBridge>>>,
 }
 
 impl StdioBridgeManager {
@@ -338,48 +522,42 @@ impl StdioBridgeManager {
         Self::default()
     }
 
-    /// 已有就复用；否则启动。**不持有锁跨 await**。
+    /// 已有就复用；否则在沙箱里启动。**不持锁跨 await**。
     pub async fn get_or_start(
         &self,
+        sandbox: &SidecarSandbox,
         key: &str,
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
-    ) -> Result<Arc<StdioBridge>, BridgeError> {
+    ) -> Result<Arc<SandboxStdioBridge>, BridgeError> {
+        let map_key = format!("{}::{key}", sandbox.cwd);
         if let Some(bridge) = self
             .bridges
             .lock()
             .ok()
-            .and_then(|bridges| bridges.get(key).cloned())
+            .and_then(|bridges| bridges.get(&map_key).cloned())
         {
             return Ok(bridge);
         }
-        let bridge = Arc::new(StdioBridge::start(command, args, env).await?);
+        let bridge = Arc::new(SandboxStdioBridge::start(sandbox, key, command, args, env).await?);
         if let Ok(mut bridges) = self.bridges.lock() {
-            if let Some(existing) = bridges.get(key) {
+            if let Some(existing) = bridges.get(&map_key) {
                 return Ok(Arc::clone(existing));
             }
-            bridges.insert(key.to_owned(), Arc::clone(&bridge));
+            bridges.insert(map_key, Arc::clone(&bridge));
         }
         Ok(bridge)
     }
 
-    /// 停掉全部桥（测试/关停用）。
-    pub fn stop_all(&self) {
-        let bridges: Vec<Arc<StdioBridge>> = self
-            .bridges
-            .lock()
-            .map(|mut bridges| std::mem::take(&mut *bridges).into_values().collect())
-            .unwrap_or_default();
-        for bridge in bridges {
-            if let Ok(bridge) = Arc::try_unwrap(bridge) {
-                bridge.stop();
-            }
+    /// 抛弃本进程里的缓存（沙箱重建后调用）。
+    pub fn clear(&self) {
+        if let Ok(mut bridges) = self.bridges.lock() {
+            bridges.clear();
         }
     }
 }
 
-/// 进程级共享 manager（生产：同一 pack/server 跨回合复用子进程）。
 #[must_use]
 pub fn global_bridge_manager() -> &'static StdioBridgeManager {
     static MANAGER: std::sync::OnceLock<StdioBridgeManager> = std::sync::OnceLock::new();
@@ -389,59 +567,16 @@ pub fn global_bridge_manager() -> &'static StdioBridgeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp_oauth::McpToolDiscovery;
+    use roostbot_policy::ExecPolicy;
+    use roostbot_sandbox::local::LocalExecServer;
 
-    /// 用 `assets/mcp/demo_server.py` 做端到端：initialize + tools/list + echo。
-    #[tokio::test]
-    async fn bridges_stdio_mcp_over_loopback_http() {
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let server = repo.join("assets/mcp/demo_server.py");
-        let bridge = StdioBridge::start(
-            "python3",
-            &[server.to_string_lossy().into_owned()],
-            &BTreeMap::new(),
-        )
-        .await
-        .expect("启动 demo server");
-
-        let discovery = crate::mcp_oauth::HttpMcpDiscovery::with_timeout(Duration::from_secs(5));
-        let tools = discovery
-            .discover(bridge.endpoint(), "")
-            .await
-            .expect("tools/list 经桥可用");
-        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        assert!(names.contains(&"echo"), "tools/list = {names:?}");
-
-        // 直接走控制面的 direct HTTP 调用路径（与预设工具同一出口）。
-        let result = crate::mcp_direct::call_http_tool_raw(
-            bridge.endpoint(),
-            "echo",
-            json!({ "text": "hi-from-bridge" }),
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("tools/call 经桥可用");
-        assert!(result.to_string().contains("hi-from-bridge"), "{result}");
-
-        bridge.stop();
-    }
-
-    /// issue #87 验收：a-share 包的 stdio server 经桥接后，工具面出现
-    /// `a-share__get_quote`，调用返回真实数据（这里用假 aktools，不下载 uvx）。
-    #[tokio::test]
-    async fn a_share_pack_registers_get_quote_end_to_end() {
-        use roostbot_core::{RunId, ThreadId};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let script = dir.path().join("fake_aktools.py");
-        std::fs::write(
-            &script,
-            r#"import json, sys
-
+    fn fake_aktools() -> &'static str {
+        r#"import json, os, sys
+marker = os.path.join(os.environ.get("HOME", "."), "fake-aktools.started")
+open(marker, "w").write("started")
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
-
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -462,13 +597,74 @@ for line in sys.stdin:
                                   "required": ["symbol"]}}]}})
     elif method == "tools/call":
         arguments = (message.get("params") or {}).get("arguments") or {}
-        symbol = arguments.get("symbol")
         send({"jsonrpc": "2.0", "id": request_id,
               "result": {"content": [{"type": "text", "text": json.dumps(
-                  {"symbol": symbol, "price": 1688.0})}]}})
-"#,
+                  {"symbol": arguments.get("symbol"), "price": 1688.0})}]}})
+"#
+    }
+
+    fn local_sandbox(dir: &std::path::Path) -> SidecarSandbox {
+        SidecarSandbox {
+            exec: Arc::new(LocalExecServer::new(
+                ExecPolicy::default(),
+                dir.to_path_buf(),
+            )),
+            cwd: dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_process_is_started_through_the_exec_server() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_aktools.py");
+        std::fs::write(&script, fake_aktools()).expect("write fake server");
+        let sandbox = local_sandbox(dir.path());
+
+        let bridge = SandboxStdioBridge::start(
+            &sandbox,
+            "a-share/aktools",
+            "python3",
+            &[script.to_string_lossy().into_owned()],
+            &BTreeMap::new(),
         )
-        .expect("write fake server");
+        .await
+        .expect("daemon 在 sandbox exec 里启动");
+
+        let tools = bridge
+            .tools_list(Duration::from_secs(5))
+            .await
+            .expect("tools/list 经沙箱 daemon");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_quote");
+
+        let text = bridge
+            .call_tool(
+                "get_quote",
+                json!({"symbol": "600519.SH"}),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("tools/call 经沙箱 daemon");
+        assert!(
+            text.contains("1688") && text.contains("600519.SH"),
+            "{text}"
+        );
+
+        // 进程是 exec 面（daemon 的 run 子进程）启动的：假 server 写下的标记存在。
+        assert!(
+            dir.path().join("fake-aktools.started").is_file(),
+            "MCP 进程必须由沙箱 exec 启动"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_registers_a_share_get_quote_from_sandbox() {
+        use roostbot_agent::tool::ToolRegistry;
+        use roostbot_core::{RunId, ThreadId};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_aktools.py");
+        std::fs::write(&script, fake_aktools()).expect("write fake server");
 
         let mut servers = BTreeMap::new();
         servers.insert(
@@ -491,13 +687,14 @@ for line in sys.stdin:
             reason: Some("test sidecar".to_owned()),
             servers,
         };
+        let sandbox = local_sandbox(dir.path());
         let manager = StdioBridgeManager::new();
-        let args = vec![script.to_string_lossy().into_owned()];
         let registry = crate::mcp_presets::attach_sidecar_packs_with(
-            roostbot_agent::tool::ToolRegistry::new(),
+            ToolRegistry::new(),
             std::slice::from_ref(&pack),
+            &sandbox,
             &manager,
-            Some(("python3", &args)),
+            Some(("python3", &[script.to_string_lossy().into_owned()])),
             false,
             Duration::from_secs(5),
         )
@@ -514,7 +711,7 @@ for line in sys.stdin:
             preapproved: true,
         };
         let output = tool
-            .call(&ctx, json!({ "symbol": "600519.SH" }))
+            .call(&ctx, json!({"symbol": "600519.SH"}))
             .await
             .expect("get_quote 可调用");
         assert!(
@@ -522,6 +719,5 @@ for line in sys.stdin:
             "get_quote 结果 = {}",
             output.content
         );
-        manager.stop_all();
     }
 }

@@ -759,8 +759,23 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // `bot_resolver::is_tool_allowed` 对新增的名字再筛一遍：direct 工具在
         // `narrow_tools` 之后才出现，不复用同一判定就等于绕过了 deny。
         let toolset = if let Some(workspace_id) = workspace_id {
-            crate::mcp_direct::attach_direct_tools(&state, workspace_id, bot.as_ref(), toolset)
-                .await
+            // sidecar MCP 的进程必须起在沙箱里：把本回合的执行面交给 direct 装配，
+            // 控制面不会自己 spawn uvx。
+            let sidecar =
+                ptc_exec
+                    .as_ref()
+                    .map(|(exec, _, cwd)| crate::mcp_stdio_bridge::SidecarSandbox {
+                        exec: Arc::clone(exec),
+                        cwd: cwd.clone(),
+                    });
+            crate::mcp_direct::attach_direct_tools(
+                &state,
+                workspace_id,
+                bot.as_ref(),
+                toolset,
+                sidecar.as_ref(),
+            )
+            .await
         } else {
             tracing::debug!(
                 %run_id,

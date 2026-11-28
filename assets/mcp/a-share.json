@@ -2,8 +2,8 @@
   "name": "a-share",
   "description": "China A-share market data through AKTools, AKShare's MCP server (stdio, launched with uvx).",
   "enabled": false,
-  "requires": ["ROOSTBOT_MCP_SIDECAR=1", "uvx on the control-plane host", "outbound network", "~150 MB on first launch"],
-  "reason": "设置 ROOSTBOT_MCP_SIDECAR=1 且控制面宿主有 uvx 后启用（stdio↔HTTP 桥接）；首次启动由 uvx 下载 AKShare 依赖（约 150 MB）。",
+  "requires": ["ROOSTBOT_MCP_SIDECAR=1", "python3 + uvx in the sandbox image", "outbound network", "~150 MB on first launch"],
+  "reason": "设置 ROOSTBOT_MCP_SIDECAR=1，且沙箱镜像含 python3 + uvx 后启用；进程在沙箱内启动，首次运行由 uvx 下载 AKShare 依赖（约 150 MB）。",
   "servers": {
     "aktools": {
       "transport": "stdio",
