@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+# 上传测试需要一棵真实的临时目录树（含二进制与应跳过的目录）。
+tempfile = { workspace = true }
+
 [dependencies]
 roostbot-exec = { workspace = true }
 roostbot-policy = { workspace = true }
