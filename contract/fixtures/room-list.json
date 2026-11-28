@@ -1,5 +1,5 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/api/rooms.ts 的 RoomListResponse / RoomInfo、RoomView，不是从后端生成）。P2.1：bulletin/host_bot_id/latest_seq/preview/round_id/round_status 已实现——其中 bulletin/host_bot_id 是诚实默认值（v1 没有这两列），latest_seq/preview/round_* 是从房间线程现算的。",
+  "$comment": "前端期望形状（手写自 apps/web/src/api/rooms.ts 的 RoomListResponse / RoomInfo、RoomView，不是从后端生成）。P2b：bulletin/host_bot_id/latest_seq/preview/round_* 之外补 responder（v1 无来源 → null）；成员详情（room_role/avatar）见 room-detail.json。",
   "endpoint": "GET /api/v1/rooms",
   "source": "apps/web/src/api/rooms.ts::RoomListResponse, RoomInfo, RoomView",
   "required": {
@@ -19,13 +19,14 @@
         "round_status": null,
         "created_at": "2026-01-01T00:00:00.000Z",
         "updated_at": "2026-01-01T00:00:00.000Z",
-        "members": []
+        "members": [],
+        "responder": null
       }
     ],
     "max_bots": 20
   },
   "optional": {
-    "$comment": "以下形状已实现但没有进 required（P2.1 只保证键存在；值随房间内容变化）。members 的元素形状：{bot_id,name,role,status}，前端的 room_role/avatar 还缺。",
+    "$comment": "以下形状已实现但没有进 required（P2.1 只保证键存在；值随房间内容变化）。members 的元素形状见 room-detail.json（列表测试的房间没有成员，避免空数组空转）。",
     "rooms": [
       {
         "bulletin": "今天的重点是 X",
@@ -45,8 +46,8 @@
       }
     ],
     "known_gaps": {
-      "$comment": "前端 RoomInfo/RoomView 里我们**故意**不实现的字段（P2.2+）：responder 需要产品口径（'谁回答这一轮'：v1 是按请求指定的 bot 或第一个成员，还不落库）；members[].room_role / avatar 需要 bot 的房间内角色与头像。bulletin/host_bot_id 的**写入**（PATCH /rooms/{id}）也没有做：现在只返回空串/null，用户改了公告不会保存。",
-      "missing": ["responder", "members[].room_role", "members[].avatar"]
+      "$comment": "responder 需要产品口径（'谁回答这一轮'：v1 是按请求指定的 bot 或第一个成员，还不落库）→ 现在恒 null。members[].room_role 同理（room_members 没有角色列）；avatar 直接从 bots.avatar 取，没配就是 null。bulletin/host_bot_id 的写入（PATCH /rooms/{id}）也没有做。",
+      "missing": []
     }
   }
 }

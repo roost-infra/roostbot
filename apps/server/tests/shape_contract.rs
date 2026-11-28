@@ -982,3 +982,49 @@ async fn mcp_catalog_and_import_shapes_match_fixtures() {
     assert_eq!(empty["created"], 0, "{empty}");
 }
 
+/// `GET /rooms/{id}`：房间补 `responder`，成员补 `room_role` / `avatar`。
+/// 没有数据源的字段是 `null`（avatar 取 `bots.avatar`，新 bot 没配就是 null）。
+#[tokio::test]
+async fn room_detail_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let (status, bot) = harness
+        .send(
+            "POST",
+            "/api/v1/bots",
+            Some(json!({ "workspace_id": workspace_id, "name": "调度" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建 bot 失败: {bot}");
+    let bot_id = bot["bot_id"].as_str().expect("bot 响应必须带 bot_id");
+
+    let (status, room) = harness
+        .send(
+            "POST",
+            "/api/v1/rooms",
+            Some(json!({ "name": "形状契约房间", "member_bot_ids": [bot_id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建房间失败: {room}");
+    let room_id = room["room_id"].as_str().expect("房间响应必须带 room_id");
+
+    let (status, body) = harness
+        .send("GET", &format!("/api/v1/rooms/{room_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.get("responder").is_some(),
+        "房间必须带 responder 键: {body}"
+    );
+    assert!(body["members"].is_array(), "{body}");
+    let member = &body["members"][0];
+    assert!(
+        member.get("room_role").is_some(),
+        "成员必须带 room_role 键: {body}"
+    );
+    assert!(
+        member.get("avatar").is_some(),
+        "成员必须带 avatar 键: {body}"
+    );
+    assert_fixture("room-detail", &body);
+}

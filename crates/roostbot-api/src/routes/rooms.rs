@@ -104,6 +104,12 @@ pub struct RoomMemberView {
     pub name: String,
     pub role: String,
     pub status: &'static str,
+    /// 房间内角色（host/member）。v1 的 `room_members` 没有这一列，
+    /// 主持人也恒 null → 没有来源，给 null（前端的类型允许缺失/可空）。
+    pub room_role: Option<&'static str>,
+    /// bot 的头像元数据（`bots.avatar`，形状由前端决定）。
+    /// 空对象 / null = 没配头像 → null。
+    pub avatar: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +128,10 @@ pub struct RoomView {
     /// 主持人 bot。v1 没有"主持人"这个角色（`room_members` 没有 role 列；
     /// 每轮由请求里指定的 bot 或第一个成员回答）→ `null`。
     pub host_bot_id: Option<Uuid>,
+    /// 谁回答一轮（前端 `RoomResponder`: everyone|mentions|member:<id>）。
+    /// v1 的 `rooms` 没有这一列，`POST /rooms` 也忽略 `responder`
+    /// → 没有来源，给 `null`（不冒充 "everyone"）。
+    pub responder: Option<&'static str>,
     /// 最高日志 seq，与 `GET /rooms/{id}/log` 的 `latest_seq` 同口径。
     pub latest_seq: u64,
     /// 最新一条消息的预览（截断到 [`PREVIEW_CHARS`] 个字符）；没有消息 → `null`。
@@ -207,11 +217,20 @@ async fn member_views(state: &AppState, room_id: Uuid) -> Result<Vec<RoomMemberV
     for bot_id in ids {
         // 软删的 bot 不再出现（成员行保留，视图跳过）。
         if let Some(bot) = state.stores.bots.get_bot(bot_id).await? {
+            let avatar = if bot.avatar.is_null()
+                || bot.avatar.as_object().is_some_and(|map| map.is_empty())
+            {
+                serde_json::Value::Null
+            } else {
+                bot.avatar.clone()
+            };
             views.push(RoomMemberView {
                 bot_id: bot.id,
                 name: bot.name,
                 role: bot.role,
                 status: "active",
+                room_role: None,
+                avatar,
             });
         }
     }
@@ -230,6 +249,7 @@ async fn room_view(state: &AppState, room: &Room) -> Result<RoomView, BotError> 
         members: member_views(state, room.id).await?,
         bulletin: String::new(),
         host_bot_id: None,
+        responder: None,
         latest_seq: facts.latest_seq,
         preview: facts.preview,
         round_id: facts.round_id,
