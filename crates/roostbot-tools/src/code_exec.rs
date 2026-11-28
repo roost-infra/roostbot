@@ -1315,6 +1315,7 @@ impl ExecuteCode {
             content,
             preview,
             events: Vec::new(),
+            artifact: None,
         })
     }
 }

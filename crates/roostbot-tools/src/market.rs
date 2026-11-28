@@ -599,6 +599,7 @@ fn output(summary: &str, artifact: &Value) -> ToolOutput {
         content: json!({ "summary": summary, "artifact": artifact }).to_string(),
         preview,
         events: Vec::new(),
+        artifact: None,
     }
 }
 

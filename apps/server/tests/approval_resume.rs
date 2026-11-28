@@ -341,6 +341,7 @@ fn tool_results(items: &[Item]) -> Vec<(String, bool, String)> {
                 call_id,
                 ok,
                 preview,
+                ..
             } => Some((call_id.clone(), *ok, preview.clone())),
             _ => None,
         })

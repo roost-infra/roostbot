@@ -47,6 +47,13 @@ pub struct ToolOutput {
     /// 所以走"返回值捎带"这条路，而不是给工具注入事件通道。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<crate::event::AgentEvent>,
+    /// 可渲染的制品（图表标注、行情卡片…），原样进 `tool_result` item 与
+    /// SSE `tool_call_result`，前端卡片据此渲染。
+    ///
+    /// 大多数工具把制品放在 `content = {summary, artifact}` 里；引擎会在
+    /// 工具出口自动提升，工具实现不必逐个填这里。显式设置优先。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<serde_json::Value>,
 }
 
 impl ToolOutput {
@@ -58,6 +65,7 @@ impl ToolOutput {
             content,
             preview,
             events: Vec::new(),
+            artifact: None,
         }
     }
 
@@ -65,6 +73,13 @@ impl ToolOutput {
     #[must_use]
     pub fn with_event(mut self, event: crate::event::AgentEvent) -> Self {
         self.events.push(event);
+        self
+    }
+
+    /// 显式带上可渲染制品（覆盖引擎从 `content.artifact` 的自动提升）。
+    #[must_use]
+    pub fn with_artifact(mut self, artifact: serde_json::Value) -> Self {
+        self.artifact = Some(artifact);
         self
     }
 }

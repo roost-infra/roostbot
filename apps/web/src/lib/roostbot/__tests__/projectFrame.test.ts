@@ -113,6 +113,19 @@ describe('tools: call and result pair up', () => {
     expect(projectFrame(frame(8, 'item_started', { item: result }))).toEqual([]);
   });
 
+  it('passes the tool_result artifact through to the result event', () => {
+    const artifact = {
+      type: 'chart_annotation',
+      op: 'add',
+      chart_id: 'GOOGL:1day',
+      annotations: [{ annotation_id: 'ann-1', type: 'price_line', price: 205 }],
+    };
+    const result = item('tool_result', { call_id: 'call-1', ok: true, preview: '已画 1 条', artifact });
+    const [event] = projectFrame(frame(10, 'item_completed', { item: result }));
+
+    expect(event).toMatchObject({ event: 'tool_call_result', tool_call_id: 'call-1', artifact });
+  });
+
   it('marks a cancelled result as a failure carrying the preview', () => {
     // The engine synthesizes `ToolResult{ok:false, preview:"已取消（user）"}` for
     // a call the stop swallowed (the "no dangling tool call" invariant).

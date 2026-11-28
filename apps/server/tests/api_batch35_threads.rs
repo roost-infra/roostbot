@@ -964,7 +964,12 @@ async fn list_threads_filters_by_workspace() {
     let harness = Harness::new();
 
     let (status, _, ws) = harness
-        .send("POST", "/api/v1/workspaces", ALICE, Some(json!({ "name": "分组A" })))
+        .send(
+            "POST",
+            "/api/v1/workspaces",
+            ALICE,
+            Some(json!({ "name": "分组A" })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "建工作区失败: {ws}");
     let ws_id = ws["id"].as_str().expect("工作区 id").to_owned();
@@ -986,7 +991,12 @@ async fn list_threads_filters_by_workspace() {
     assert_ne!(thread_id_of(&home_thread), thread_id);
 
     let (status, _, list) = harness
-        .send("GET", &format!("/api/v1/threads?workspace_id={ws_id}"), ALICE, None)
+        .send(
+            "GET",
+            &format!("/api/v1/threads?workspace_id={ws_id}"),
+            ALICE,
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{list}");
     let items = list["items"].as_array().expect("items");
@@ -995,7 +1005,12 @@ async fn list_threads_filters_by_workspace() {
 
     // 空工作区 → 空列表，而不是全量。
     let (_, _, other_ws) = harness
-        .send("POST", "/api/v1/workspaces", ALICE, Some(json!({ "name": "分组B" })))
+        .send(
+            "POST",
+            "/api/v1/workspaces",
+            ALICE,
+            Some(json!({ "name": "分组B" })),
+        )
         .await;
     let other_id = other_ws["id"].as_str().expect("工作区 id");
     let (_, _, empty) = harness
@@ -1010,7 +1025,12 @@ async fn list_threads_filters_by_workspace() {
 
     // 非法 uuid → 400，不静默退化成全量。
     let (status, _, bad) = harness
-        .send("GET", "/api/v1/threads?workspace_id=not-a-uuid", ALICE, None)
+        .send(
+            "GET",
+            "/api/v1/threads?workspace_id=not-a-uuid",
+            ALICE,
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
     assert_eq!(bad["detail"]["code"], "invalid_workspace_id", "{bad}");

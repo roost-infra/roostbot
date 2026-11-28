@@ -106,6 +106,24 @@ describe('history: shapes the live stream also produces', () => {
     expect(interrupts[0]).toMatchObject({ interrupt_id: 'ap-1', turn_index: 1 });
   });
 
+  it('replays a tool result artifact for the inline chart card', () => {
+    const artifact = {
+      type: 'chart_annotation',
+      op: 'add',
+      chart_id: 'GOOGL:1day',
+      annotations: [{ annotation_id: 'ann-1', type: 'price_line', price: 205 }],
+    };
+    const events = projectHistory([
+      storedItem(1, 'user_message', { text: '标一下 205' }),
+      storedItem(2, 'tool_call', { call_id: 'c1', name: 'draw_chart_annotation', args: {} }),
+      storedItem(3, 'tool_result', { call_id: 'c1', ok: true, preview: '已画 1 条', artifact }),
+    ], 'thread-1');
+
+    expect(events.find((e) => e.event === 'tool_call_result')).toMatchObject({
+      tool_call_id: 'c1', artifact,
+    });
+  });
+
   it('keeps a cancelled call visible as a failed result', () => {
     const events = projectHistory([
       storedItem(1, 'user_message', { text: 'go' }),

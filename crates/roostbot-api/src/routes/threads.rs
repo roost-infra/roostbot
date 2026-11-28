@@ -1157,6 +1157,125 @@ mod message_skill_tests {
         );
     }
 
+    /// `GET /threads/{id}` 是历史真相：`tool_result` item 带 `artifact`（前端
+    /// 卡片靠它渲染）；没有 artifact 的旧 item 不凭空多出字段。
+    #[tokio::test]
+    async fn history_returns_tool_result_artifact_and_keeps_old_items_lean() {
+        use roostbot_protocol::item::{ItemStatus, Thread, ThreadSettings};
+        use roostbot_store::ThreadEvent;
+
+        let state = state();
+        let owner = principal();
+        let thread_id = ThreadId::now();
+        let workspace_id = roostbot_core::WorkspaceId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id,
+                    title: Some("标一下 205".to_owned()),
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                &owner.user_id,
+            )
+            .await
+            .expect("建线程");
+
+        let turn = TurnId::now();
+        let artifact = serde_json::json!({
+            "type": "chart_annotation",
+            "op": "add",
+            "chart_id": "GOOGL:1day",
+            "annotations": [{"annotation_id": "ann-1", "type": "price_line", "price": 205.0}],
+        });
+        let artifact_item = Item {
+            id: ItemId::now(),
+            turn_id: turn,
+            status: ItemStatus::Completed,
+            seq: Some(1),
+            kind: ItemKind::ToolResult {
+                call_id: "c1".into(),
+                ok: true,
+                preview: "已画 1 条".into(),
+                artifact: Some(artifact.clone()),
+            },
+        };
+        // 第二条是修复前落库的旧形状（没有 artifact 字段）。
+        let old_item = Item {
+            id: ItemId::now(),
+            turn_id: turn,
+            status: ItemStatus::Completed,
+            seq: Some(2),
+            kind: ItemKind::ToolResult {
+                call_id: "c2".into(),
+                ok: true,
+                preview: "3 条".into(),
+                artifact: None,
+            },
+        };
+        // 模拟旧库读出的 JSON：字段真的不存在，而不是反序列化出的 None。
+        let mut legacy_json = serde_json::to_value(&old_item).expect("序列化");
+        legacy_json
+            .as_object_mut()
+            .expect("对象")
+            .remove("artifact");
+        let legacy_item: Item = serde_json::from_value(legacy_json).expect("旧 item 可读");
+
+        state
+            .stores
+            .thread
+            .append(
+                thread_id,
+                ThreadEvent::ItemsUpserted {
+                    run_id: RunId::now(),
+                    items: vec![artifact_item, legacy_item],
+                },
+            )
+            .await
+            .expect("写 items");
+
+        let page = get_thread(
+            State(state.clone()),
+            owner,
+            Path(thread_id.to_string()),
+            Query(HistoryQuery::default()),
+        )
+        .await
+        .expect("读历史");
+        let bytes = axum::body::to_bytes(page.into_body(), 1 << 20)
+            .await
+            .expect("读响应体");
+        let history: serde_json::Value = serde_json::from_slice(&bytes).expect("历史是 JSON");
+        let items = history["items"].as_array().expect("items");
+
+        let with_artifact = items
+            .iter()
+            .find(|item| item["call_id"] == "c1")
+            .expect("新 item");
+        assert_eq!(with_artifact["type"], "tool_result");
+        assert_eq!(with_artifact["artifact"], artifact);
+        assert_eq!(
+            with_artifact["artifact"]["annotations"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let old = items
+            .iter()
+            .find(|item| item["call_id"] == "c2")
+            .expect("旧 item");
+        assert!(
+            old.get("artifact").is_none(),
+            "旧数据无字段时响应不能补 null: {old}"
+        );
+    }
+
     /// 不带技能：接受，历史里也没有技能块（与改动前一致）。
     #[tokio::test]
     async fn a_message_without_skills_is_unchanged() {

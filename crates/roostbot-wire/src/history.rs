@@ -121,21 +121,27 @@ fn project_item(item: &Item) -> Vec<ReplayEvent> {
             call_id,
             ok,
             preview,
+            artifact,
         } => {
             if call_id.is_empty() {
                 return Vec::new();
             }
+            let mut data = json!({
+                "tool_call_id": call_id,
+                "content": preview,
+                "content_type": "text",
+                // 前端 `isToolResultFailure` 先看 `status`：`ok=false` 一律
+                // 失败（取消 / 超时合成的结果也走这条）。
+                "status": if *ok { "success" } else { "error" },
+                "role": "tool",
+            });
+            // 只在新 item 有制品时写这个键：旧数据的回放形状逐字节不变。
+            if let Some(artifact) = artifact {
+                data["artifact"] = artifact.clone();
+            }
             vec![ReplayEvent {
                 event: "tool_call_result",
-                data: json!({
-                    "tool_call_id": call_id,
-                    "content": preview,
-                    "content_type": "text",
-                    // 前端 `isToolResultFailure` 先看 `status`：`ok=false` 一律
-                    // 失败（取消 / 超时合成的结果也走这条）。
-                    "status": if *ok { "success" } else { "error" },
-                    "role": "tool",
-                }),
+                data,
             }]
         }
         // 以下都不是子代理详情里的对话内容：
@@ -268,6 +274,7 @@ mod tests {
                     call_id: "c1".into(),
                     ok: false,
                     preview: "boom".into(),
+                    artifact: None,
                 },
             ),
         ];
@@ -279,6 +286,44 @@ mod tests {
         assert_eq!(events[1].data["tool_call_id"], "c1");
         assert_eq!(events[1].data["status"], "error");
         assert_eq!(events[1].data["content"], "boom");
+    }
+
+    /// 历史回放的 `tool_call_result` 与实时 item 同源：有 artifact 就带上，
+    /// 旧 item（没有字段）的事件形状逐字节不变。
+    #[test]
+    fn tool_call_result_replays_the_artifact_when_present() {
+        let artifact = json!({
+            "type": "chart_annotation",
+            "op": "add",
+            "chart_id": "GOOGL:1day",
+            "annotations": [{"annotation_id": "ann-1", "type": "price_line", "price": 205.0}],
+        });
+        let events = replay_events(&[item(
+            1,
+            ItemKind::ToolResult {
+                call_id: "c1".into(),
+                ok: true,
+                preview: "已画 1 条".into(),
+                artifact: Some(artifact.clone()),
+            },
+        )]);
+        assert_eq!(events[0].event, "tool_call_result");
+        assert_eq!(events[0].data["artifact"], artifact);
+        assert_eq!(events[0].data["content"], "已画 1 条");
+
+        let old = replay_events(&[item(
+            1,
+            ItemKind::ToolResult {
+                call_id: "c1".into(),
+                ok: true,
+                preview: "3 条".into(),
+                artifact: None,
+            },
+        )]);
+        assert!(
+            old[0].data.get("artifact").is_none(),
+            "旧数据的回放不能凭空多出 artifact 键"
+        );
     }
 
     #[test]

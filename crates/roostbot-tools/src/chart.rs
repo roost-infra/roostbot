@@ -748,7 +748,9 @@ impl Tool for DrawChartAnnotation {
             "annotations": snapshot.annotations,
             "read_at_us": read_at_us(),
         });
-        let content = json!({ "summary": summary, "artifact": artifact });
+        // 制品的**同一份数据**同时给模型（content）和前端（artifact 字段）：
+        // 前端卡片不需要再从 content 里解析 JSON，`tool_result.artifact` 直接可渲染。
+        let content = json!({ "summary": summary, "artifact": artifact.clone() });
         Ok(ToolOutput {
             content: content.to_string(),
             preview: summary,
@@ -757,6 +759,7 @@ impl Tool for DrawChartAnnotation {
                 artifact_id: annotation_id.to_string(),
                 payload: event_payload,
             }],
+            artifact: Some(artifact),
         })
     }
 }
@@ -874,6 +877,7 @@ impl Tool for ManageChartAnnotations {
                         artifact_id: format!("remove:{chart_id}"),
                         payload: event_payload,
                     }],
+                    artifact: None,
                 })
             }
             ManageAction::ClearAll => {
@@ -915,6 +919,7 @@ impl Tool for ManageChartAnnotations {
                         artifact_id: format!("clear:{chart_id}"),
                         payload: event_payload,
                     }],
+                    artifact: None,
                 })
             }
         }
@@ -1269,6 +1274,11 @@ mod tests {
         assert_eq!(artifact["timeframe"], "1hour");
         assert_eq!(artifact["annotations"].as_array().map(Vec::len), Some(1));
         assert_eq!(artifact["type"], "chart_annotation");
+        // 同一份制品也放在 `ToolOutput.artifact`：引擎不必再解析 content，
+        // `tool_result.artifact` 直接有数据可渲染。
+        let direct = output.artifact.as_ref().expect("draw 应显式带 artifact");
+        assert_eq!(direct, artifact);
+        assert_eq!(direct["annotations"].as_array().map(Vec::len), Some(1));
     }
 
     #[tokio::test]

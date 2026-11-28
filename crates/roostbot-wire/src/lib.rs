@@ -167,6 +167,7 @@ impl WireMapper {
                             call_id: outcome.call_id.clone(),
                             ok: outcome.ok,
                             preview: outcome.preview.clone(),
+                            artifact: outcome.artifact.clone(),
                         },
                     ),
                 }));
@@ -580,6 +581,60 @@ mod tests {
         );
     }
 
+    /// 工具制品的**同一条数据**落到 `tool_result` item 的 `artifact` 字段；
+    /// 前端 `projectFrame` 的 `tool_call_result.artifact` 就是从这条 item 读的。
+    #[test]
+    fn tool_call_finished_carries_artifact_on_the_result_item() {
+        let artifact = serde_json::json!({
+            "type": "quote",
+            "symbol": "AAPL",
+            "price": 205.5,
+        });
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ToolCallFinished(ToolOutcome {
+                call_id: "c1".into(),
+                ok: true,
+                preview: "AAPL 205.5".into(),
+                artifact: Some(artifact.clone()),
+            }),
+        ));
+        assert_eq!(names(&frames), ["item_completed"]);
+        let Notification::ItemCompleted { item } = &frames[0].notification else {
+            panic!("期望 item_completed");
+        };
+        let ItemKind::ToolResult { artifact: got, .. } = &item.kind else {
+            panic!("期望 ToolResult，得到 {:?}", item.kind);
+        };
+        assert_eq!(got.as_ref(), Some(&artifact));
+
+        // 线上 JSON 与 item 同源（不存在第二份 artifact 编码）。
+        let json = serde_json::to_value(&item.kind).unwrap();
+        assert_eq!(json["type"], "tool_result");
+        assert_eq!(json["artifact"], artifact);
+    }
+
+    /// 没有制品的普通工具不写这个键：旧形状保持不变。
+    #[test]
+    fn tool_call_finished_without_artifact_keeps_the_old_shape() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ToolCallFinished(ToolOutcome {
+                call_id: "c1".into(),
+                ok: true,
+                preview: "ok".into(),
+                artifact: None,
+            }),
+        ));
+        let Notification::ItemCompleted { item } = &frames[0].notification else {
+            panic!("期望 item_completed");
+        };
+        let json = serde_json::to_value(&item.kind).unwrap();
+        assert!(json.get("artifact").is_none(), "None 不应写 artifact 键");
+    }
+
     #[test]
     fn text_turn_becomes_one_streaming_item() {
         let mut m = mapper();
@@ -659,6 +714,7 @@ mod tests {
                 call_id: "c1".into(),
                 ok: true,
                 preview: "3 条".into(),
+                artifact: None,
             }),
         )));
 

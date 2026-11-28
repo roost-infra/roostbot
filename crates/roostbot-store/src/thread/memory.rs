@@ -432,7 +432,10 @@ impl ThreadStore for MemoryThreadStore {
             .filter(|entry| entry.archived == archived)
             .filter(|entry| {
                 workspace_id.is_none_or(|workspace| {
-                    entry.thread.as_ref().is_some_and(|thread| thread.workspace_id.as_uuid() == workspace)
+                    entry
+                        .thread
+                        .as_ref()
+                        .is_some_and(|thread| thread.workspace_id.as_uuid() == workspace)
                 })
             })
             .filter_map(|entry| {

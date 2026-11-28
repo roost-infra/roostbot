@@ -255,6 +255,7 @@ fn tool_result_item(turn: TurnId, call_id: &str, ok: bool, preview: &str) -> Ite
             call_id: call_id.into(),
             ok,
             preview: preview.into(),
+            artifact: None,
         },
     )
 }
@@ -589,6 +590,7 @@ async fn cancelling_one_parallel_tool_keeps_the_other_result() {
                 call_id,
                 ok,
                 preview,
+                ..
             } => Some((call_id.as_str(), *ok, preview.as_str())),
             _ => None,
         })

@@ -90,6 +90,10 @@ export function toolCalls(item: RoostbotItem): FrontendEvent[] {
 export function toolResult(item: RoostbotItem): FrontendEvent[] {
   const callId = asString(item.call_id);
   if (!callId) return [];
+  // 制品（图表标注 / 行情卡）随结果透传：`buildRenderBlocks` 读
+  // `proc.toolCallResult.artifact`，历史回放与实时流共用这一条形状。
+  // 旧 item 没有这个字段时**不写键**，事件形状与修复前逐字节一致。
+  const artifact = item.artifact;
   return [{
     event: 'tool_call_result',
     tool_call_id: callId,
@@ -97,6 +101,7 @@ export function toolResult(item: RoostbotItem): FrontendEvent[] {
     content_type: 'text',
     status: item.ok === false ? 'error' : 'success',
     role: 'tool',
+    ...(artifact !== undefined ? { artifact } : {}),
   }];
 }
 

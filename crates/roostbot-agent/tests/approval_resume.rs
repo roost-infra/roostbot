@@ -529,6 +529,7 @@ async fn denied_call_resumes_with_a_failure_result_and_no_execution() {
                 call_id,
                 ok,
                 preview,
+                ..
             } if call_id == &approval.id.to_string() => Some((*ok, preview.clone())),
             _ => None,
         })
