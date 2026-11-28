@@ -156,6 +156,24 @@ impl BotStore for MemoryBotStore {
         Ok(bots)
     }
 
+    async fn list_all_bots(&self, limit: usize) -> Result<Vec<Bot>, BotStoreError> {
+        let inner = self.lock();
+        let mut bots: Vec<Bot> = inner
+            .bots
+            .values()
+            .filter(|bot| !inner.deleted.contains(&bot.id))
+            .cloned()
+            .collect();
+        // 与 PG 的 `order by created_at, id` 一致：修复顺序确定，日志可复现。
+        bots.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then(left.id.cmp(&right.id))
+        });
+        bots.truncate(limit);
+        Ok(bots)
+    }
+
     async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError> {
         let mut inner = self.lock();
         if inner.deleted.contains(&bot.id) || !inner.bots.contains_key(&bot.id) {

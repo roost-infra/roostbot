@@ -427,6 +427,11 @@ pub trait BotStore: Send + Sync + std::fmt::Debug {
     async fn bot_for_user(&self, user_id: &str, bot_id: Uuid)
     -> Result<Option<Bot>, BotStoreError>;
     async fn list_bots(&self, user_id: &str, limit: usize) -> Result<Vec<Bot>, BotStoreError>;
+    /// **修复任务用**：跨用户列出活 bot，按 `created_at, id` 排序（确定性）。
+    ///
+    /// 一般读写不该走这条：它绕过用户归属过滤，只给启动时的一次性数据修复
+    /// （`bot_tool_names::repair_installed_bots`）用。`limit` 是扫描上限。
+    async fn list_all_bots(&self, limit: usize) -> Result<Vec<Bot>, BotStoreError>;
     /// 整体覆写可编辑字段（身份层的全部列，`id` / `user_id` / `created_by` 除外），
     /// 刷新 `updated_at`。
     async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError>;

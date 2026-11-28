@@ -31,6 +31,7 @@ pub mod auth;
 pub mod automations;
 pub mod bot_market;
 pub mod bot_resolver;
+pub mod bot_tool_names;
 pub mod bot_tools;
 mod bots_service;
 // 浏览器运行时：trait + 沙箱真实现 + 测试假实现（见 docs/design/browser.md）。

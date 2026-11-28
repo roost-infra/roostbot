@@ -110,6 +110,17 @@ impl BotRepo {
         .await
     }
 
+    /// 跨用户列出活 bot（按 `created_at, id`）。只给一次性数据修复用。
+    pub async fn list_all(pool: &PgPool, limit: usize) -> Result<Vec<BotRow>, sqlx::Error> {
+        sqlx::query_as::<_, BotRow>(&format!(
+            "select {BOT_COLUMNS} from bots where deleted_at is null \
+             order by created_at, id limit $1"
+        ))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await
+    }
+
     /// 一个工作区的默认 bot（`role` 通常是 `analyst`）：最老的那个是默认。
     ///
     /// `order by created_at, id` 而不是不带序的 `limit 1`：默认身份必须**确定**，

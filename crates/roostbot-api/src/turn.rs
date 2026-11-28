@@ -682,11 +682,43 @@ mod tests {
     }
 
     /// 10a) 主会话第一次写入、第二次不覆盖（API 回合路径）。
+    ///
+    /// issue #61 起普通新建对话不再自动绑 Bot；这里走**显式身份**路径：
+    /// 线程行先带上 `bot_id`，回合才会记录 bot 的主会话。
     #[tokio::test]
     async fn first_turn_records_the_primary_thread_once() {
         let state = state(Arc::new(EchoModel));
         let user = "user-a";
+        let bot = state
+            .stores
+            .bots
+            .create_bot(new_bot(user))
+            .await
+            .expect("建 bot");
+        let home = state
+            .stores
+            .workspace
+            .ensure_home(crate::conversation::home_workspace(&state, user))
+            .await
+            .unwrap();
         let thread_a = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_a,
+                    workspace_id: home.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: Some(BotId::from_uuid(bot.id)),
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                user,
+            )
+            .await
+            .unwrap();
         start_turn(
             &state,
             StartTurn::user(thread_a, user.to_owned(), "你好".to_owned()),
@@ -694,17 +726,10 @@ mod tests {
         .await
         .expect("第一回合应被接受");
 
-        // 回合给自己盖上的身份：Home 的 CoS（懒创建）。
-        let stored = state.stores.thread.load(thread_a).await.unwrap();
-        let bot_id = stored
-            .thread
-            .as_ref()
-            .and_then(|thread| thread.bot_id)
-            .expect("线程应带上身份");
         let bot = state
             .stores
             .bots
-            .get_bot(bot_id.as_uuid())
+            .get_bot(bot.id)
             .await
             .unwrap()
             .expect("bot 应存在");
@@ -712,6 +737,23 @@ mod tests {
 
         // 第二个线程复用同一个 bot：主会话保持第一条，不被覆盖。
         let thread_b = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_b,
+                    workspace_id: home.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: Some(BotId::from_uuid(bot.id)),
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                user,
+            )
+            .await
+            .unwrap();
         start_turn(
             &state,
             StartTurn::user(thread_b, user.to_owned(), "再来".to_owned()),
@@ -721,7 +763,7 @@ mod tests {
         let bot = state
             .stores
             .bots
-            .get_bot(bot_id.as_uuid())
+            .get_bot(bot.id)
             .await
             .unwrap()
             .expect("bot 应存在");

@@ -11,24 +11,28 @@
 //!    （`skills`）：回合内按它们裁剪 `.agents/*` 挂载点（批次 6d，落点在
 //!    `routes::workspaces::workspace_composite_fs` + `conversation::turn_workspace_fs`）。
 //!
-//! ## resolver 的四个分支（顺序是契约）
+//! ## resolver 的分支（顺序是契约；issue #61 起默认身份只用于改绑）
 //!
 //! 1. 线程自己带 `bot_id` → 用它（bot 已删或不属于这个用户 → 落到地方默认，并改绑；
 //!    被暂停 → 409，见任务 D 的 [`ApiError::bot_paused`]）；
-//! 2. 否则该**工作区**的默认 analyst（最老的那一个，见
-//!    [`roostbot_store::BotStore::default_bot_for_workspace`]）；
-//! 3. 否则是 Home → **懒创建** `chief_of_staff`（`created_by = "system"`），之后直接复用；
-//! 4. 都没有 → `None`：**不报错**。legacy 线程（bot 层之前的行）照旧跑，
-//!    只是没有身份可言。
+//! 2. 线程**没有** `bot_id` → `None`：**不自动绑 bot**。普通新建对话是 generic
+//!    roostbot，工具全量、system 没有身份段。显式入口（Bot 卡片 / `/chat?bot=`）
+//!    在建线程时就把 `bot_id` 写进线程，因此走分支 1；
+//! 3. 分支 1 的 bot 不解析时才找"地方的默认身份"：Home 懒创建 `chief_of_staff`
+//!    （`created_by = "system"`），其它工作区取最老的 analyst
+//!    （[`roostbot_store::BotStore::default_bot_for_workspace`]），并**强制改绑**；
+//! 4. 都没有 → `None`：不报错，legacy 线程照旧跑。
 //!
-//! 命中后，若线程还没有 `bot_id`，**盖一次**
+//! 分支 1 命中且线程还没有 `bot_id` 时**盖一次**
 //! （`update threads set bot_id = $1 where id = $2 and bot_id is null`），
 //! 之后不再写：`stamp_bot(..., force = false)` 的 SQL 在数据库里保证这一点。
 //!
-//! 与 dsalpha 的两处**有意差异**（都需要 Lead 拍板，见 PR 说明）：
+//! 与 dsalpha 的**有意差异**：
+//! - 没有显式 `bot_id` 的线程不自动绑工作区 analyst / Home CoS（issue #61，
+//!   方案 A）。dsalpha 的 resolver 会落到地方默认；静默绑定会把用户的普通对话
+//!   窄化成某个 Analyst 的工具面，用户并没有选择它。
 //! - 非 Home 工作区**不**懒创建 analyst（dsalpha 的 `ensure_workspace_bot` 会建）。
-//!   我们的分析师由迁移回填、或用户显式 `POST /bots` 建；一个没有 analyst 的工作区
-//!   继续按 legacy 跑（分支 4 才可达，且不会偷偷多出一行身份）。
+//!   我们的分析师由迁移回填、或用户显式 `POST /bots` 建。
 //! - bot 行对**存量** 0010 行允许 `workspace_id` 为空（迁移里只能回填到 Home）；
 //!   所以"bot 属于别的地方"这条只在 bot 有 workspace 时才判。
 //!
@@ -111,10 +115,14 @@ pub async fn resolve_turn_bot(
         }
     }
 
-    if bot.is_none() {
+    if bot.is_none() && carried.is_some() {
+        // 只有**改绑**才找地方默认：原 bot 已删 / 不属于该用户时，线程不能留在
+        // 指向空的状态。没有显式 `bot_id` 的新线程**不绑任何 bot**（issue #61）：
+        // 普通新建对话是 generic roostbot，工具全量，不能被工作区里"最新的
+        // analyst"静默窄化。显式入口（Bot 卡片 / `POST /threads` 带 `bot_id`）
+        // 在建线程时就把 `bot_id` 写进线程，走上面的分支。
         bot = default_bot(state, user_id, workspace).await?;
-        // 原身份不解析时才需要覆盖；legacy（从来没盖过）只盖一次。
-        rebind |= carried.is_some();
+        rebind = true;
     }
 
     let Some(bot) = bot else {
@@ -150,7 +158,9 @@ pub async fn resolve_turn_bot(
     Ok(Some(bot))
 }
 
-/// 地方的默认身份：Home 是 CoS（懒创建），其它工作区是它的 analyst。
+/// 改绑时用的"地方默认身份"：Home 是 CoS（懒创建），其它工作区是它的 analyst。
+///
+/// **只在原 `bot_id` 不解析时调用**（issue #61 之后不再给新线程兜默认）。
 async fn default_bot(
     state: &AppState,
     user_id: &str,
@@ -277,6 +287,11 @@ pub fn choose_model(
 ///
 /// `allow` 为空 = 全集；`deny` 永远压过 `allow`；两个都空 = 原样返回。
 /// 注册表里没有的名字（插件卸了、批次 5b 还没接上的工具）自然被忽略。
+///
+/// **空交集兜底**（issue #60）：`allow` 非空但与**实际注册表**一个都不相交时，
+/// 原样返回全集并记 `WARN`。安装路径已经用 `KNOWN_TOOL_NAMES` 做过一次准入，
+/// 但某个部署可能把整族能力都关掉（无常量里的名字被注册）——不能让"一个都没
+/// 命中"变成"一个工具都不用"。这与安装时"交集为空 → 写空 allow"是同一语义。
 #[must_use]
 pub fn narrow_tools(bot: Option<&Bot>, registry: ToolRegistry) -> ToolRegistry {
     let Some(bot) = bot else {
@@ -285,7 +300,23 @@ pub fn narrow_tools(bot: Option<&Bot>, registry: ToolRegistry) -> ToolRegistry {
     if bot.tools_allow.is_empty() && bot.tools_deny.is_empty() {
         return registry;
     }
-    for spec in registry.specs() {
+    let specs = registry.specs();
+    let allow_empty = bot.tools_allow.iter().all(String::is_empty);
+    if !allow_empty
+        && !specs.iter().any(|spec| {
+            bot.tools_allow
+                .iter()
+                .any(|allowed| !allowed.is_empty() && allowed == &spec.name)
+        })
+    {
+        tracing::warn!(
+            allow = ?bot.tools_allow,
+            tools = specs.len(),
+            "Bot 的 tools_allow 与实际注册表零交集，回退为全量工具"
+        );
+        return registry;
+    }
+    for spec in specs {
         if !is_tool_allowed(Some(bot), &spec.name) {
             registry.unregister(&spec.name);
         }
@@ -641,9 +672,9 @@ mod tests {
         assert_eq!(stamps(&threads, thread.id), 0, "已经带身份的线程不该再写");
     }
 
-    /// 分支 3 + 幂等：Home 线程 → 懒创建 CoS；第二次不建第二行、也不再盖章。
+    /// issue #61：Home 的新线程（没有显式 bot_id）→ **不绑** CoS，也不懒创建。
     #[tokio::test]
-    async fn home_thread_creates_chief_of_staff_once() {
+    async fn home_thread_without_a_carried_bot_stays_generic() {
         let (state, threads) = state_with_threads();
         let home = state
             .stores
@@ -659,39 +690,24 @@ mod tests {
             .await
             .unwrap();
 
-        let first = resolve_turn_bot(&state, USER, thread.id, Some(&home))
+        let resolved = resolve_turn_bot(&state, USER, thread.id, Some(&home))
             .await
-            .unwrap()
-            .expect("Home 应该有默认身份");
-        assert_eq!(first.role, ROLE_CHIEF_OF_STAFF);
-        assert_eq!(first.created_by, SYSTEM_CREATOR);
-        assert_eq!(first.workspace_id, Some(home.id.as_uuid()));
-        assert_eq!(stamps(&threads, thread.id), 1, "legacy 线程首次使用盖一次");
-        assert_eq!(stored_bot_id(&state, thread.id).await, Some(first.id));
-
-        let second = resolve_turn_bot(&state, USER, thread.id, Some(&home))
-            .await
-            .unwrap()
             .unwrap();
-        assert_eq!(second.id, first.id, "第二次拿到同一个 CoS");
-        assert_eq!(
-            stamps(&threads, thread.id),
-            1,
-            "第二次不该再写（bot_id is null 不再命中）"
-        );
+        assert!(resolved.is_none(), "普通新建对话不自动绑 CoS");
+        assert_eq!(stamps(&threads, thread.id), 0, "不能静默盖章");
+        assert_eq!(stored_bot_id(&state, thread.id).await, None);
 
         let all = state.stores.bots.list_bots(USER, 50).await.unwrap();
-        let home_bots: Vec<&Bot> = all
-            .iter()
-            .filter(|bot| bot.role == ROLE_CHIEF_OF_STAFF)
-            .collect();
-        assert_eq!(home_bots.len(), 1, "一个用户只有一个活的 CoS");
+        assert!(
+            all.iter().all(|bot| bot.role != ROLE_CHIEF_OF_STAFF),
+            "不绑身份也不该懒创建 CoS"
+        );
     }
 
-    /// 分支 2：非 Home 工作区 → 该工作区最老的 analyst，并盖到线程上。
+    /// issue #61：非 Home 工作区有 analyst，新线程仍然不自动绑它。
     #[tokio::test]
-    async fn workspace_analyst_is_the_place_default() {
-        let state = state();
+    async fn workspace_analyst_is_not_auto_bound_to_a_new_thread() {
+        let (state, threads) = state_with_threads();
         let scene = workspace(USER, "项目甲");
         let scene = state.stores.workspace.create(scene).await.unwrap();
         let analyst = state
@@ -715,11 +731,24 @@ mod tests {
 
         let resolved = resolve_turn_bot(&state, USER, thread.id, Some(&scene))
             .await
+            .unwrap();
+        assert!(resolved.is_none(), "最新创建的 analyst 不会被静默选中");
+        assert_eq!(stored_bot_id(&state, thread.id).await, None);
+        assert_eq!(stamps(&threads, thread.id), 0);
+
+        // 显式带 bot_id 的线程仍然解析到它（Bot 卡片 / `/chat?bot=` 的路径）。
+        let explicit = thread_in(scene.id, Some(analyst.id));
+        state
+            .stores
+            .thread
+            .create(explicit.clone(), USER)
+            .await
+            .unwrap();
+        let resolved = resolve_turn_bot(&state, USER, explicit.id, Some(&scene))
+            .await
             .unwrap()
-            .expect("工作区有 analyst");
+            .expect("显式 bot_id 必须生效");
         assert_eq!(resolved.id, analyst.id);
-        assert_eq!(resolved.role, ROLE_ANALYST);
-        assert_eq!(stored_bot_id(&state, thread.id).await, Some(analyst.id));
     }
 
     /// 分支 4：非 Home 工作区没有 analyst → `None`，**不报错**（legacy 照旧跑）。
@@ -858,7 +887,7 @@ mod tests {
         );
     }
 
-    /// 线程不存在（首次发消息）：resolver 不报错，只回答"没有线程行"。
+    /// 线程不存在（首次发消息）：resolver 不报错，回答 `None`（新线程不绑 bot）。
     #[tokio::test]
     async fn missing_thread_is_not_an_error() {
         let state = state();
@@ -870,9 +899,8 @@ mod tests {
             .unwrap();
         let resolved = resolve_turn_bot(&state, USER, ThreadId::now(), Some(&home))
             .await
-            .unwrap()
-            .expect("Home 仍然有默认身份");
-        assert_eq!(resolved.role, ROLE_CHIEF_OF_STAFF);
+            .unwrap();
+        assert!(resolved.is_none(), "没有线程行时也没有默认身份");
     }
 
     /// 盖章是"只盖一次"：store 层第二次返回 `false`（`where bot_id is null` 不命中）。
@@ -1043,6 +1071,32 @@ mod tests {
             )),
             vec!["read_file"]
         );
+    }
+
+    /// issue #60 的兜底：`allow` 与**实际注册表**零交集时回到全集，而不是清空。
+    #[test]
+    fn unknown_only_allow_falls_back_to_the_whole_registry() {
+        let toolset = narrow_tools(
+            Some(&bot_with_tools(&["get_quote", "WebSearch"], &[])),
+            registry(),
+        );
+        assert_eq!(
+            names(&toolset),
+            vec!["read_file", "run_command", "write_file"],
+            "一个都没命中 = 全量（安装时也会把这种 allow 写成空）"
+        );
+    }
+
+    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 29 个），一个都不少。
+    #[test]
+    fn generic_turn_keeps_the_full_tool_surface() {
+        let registry = ToolRegistry::new();
+        for name in crate::bot_tool_names::KNOWN_TOOL_NAMES {
+            registry.register(Arc::new(NamedTool { name }));
+        }
+        assert_eq!(registry.specs().len(), 29, "全量工具面是 29 个");
+        let toolset = narrow_tools(None, registry);
+        assert_eq!(toolset.surface().specs().len(), 29, "没有身份不窄化");
     }
 
     /// PTC（批次 13）：生成的 SDK 只导出 `narrow_tools` 之后还在工具面里的工具。

@@ -3,8 +3,10 @@
 //! 覆盖的验收路径：
 //! - `POST/PATCH/GET /bots` 的新字段与 PATCH 的三重语义
 //!   （缺省 = 不改，`null` = 清空/恢复默认，值 = 改）；
-//! - 线程的 `bot_id`：新线程第一次发送后就带上身份（Home → CoS，其它工作区 → 它的
-//!   analyst）；CoS 懒创建且幂等；legacy 线程只被盖一次；
+//! - 线程的 `bot_id`（issue #61）：**只有** `POST /threads` 显式带 `bot_id`
+//!   （Bot 卡片 / `/chat?bot=`）才绑定；普通新建对话保持 generic，不落到工作区
+//!   默认 analyst，也不懒创建 Home CoS。已带身份的线程在 bot 被删后仍按地方默认
+//!   改绑；legacy 线程不会被"首次使用"静默盖章；
 //! - `paused` 的 bot：发送 409 `bot_paused`，但线程/历史仍然 200；
 //! - 模型优先级：`PATCH /bots` 改的 model **下一回合生效**（用假工厂断言拿到的是
 //!   哪个 key），且不写回线程设置。
@@ -25,7 +27,6 @@ use roostbot_api::demo_model::EchoModel;
 use roostbot_api::{AppState, ModelCatalog, ModelFactory};
 use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
 use roostbot_protocol::TurnStatus;
-use roostbot_protocol::Workspace;
 use roostbot_protocol::item::ThreadSettings;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -199,8 +200,18 @@ impl Harness {
         json["bots"].as_array().cloned().expect("bots 是数组")
     }
 
-    /// 直接落一条线程（HTTP 没有"在指定工作区建线程"的接口）。
+    /// 直接落一条**不带身份**的线程（用于 legacy / generic 路径）。
     async fn seed_thread(&self, user: &str, workspace_id: WorkspaceId) -> ThreadId {
+        self.seed_thread_with_bot(user, workspace_id, None).await
+    }
+
+    /// 直接落一条线程；`bot_id` 是显式身份（模拟 Bot 卡片入口建出来的行）。
+    async fn seed_thread_with_bot(
+        &self,
+        user: &str,
+        workspace_id: WorkspaceId,
+        bot_id: Option<Uuid>,
+    ) -> ThreadId {
         let thread_id = ThreadId::now();
         self.state
             .stores
@@ -211,7 +222,7 @@ impl Harness {
                     workspace_id,
                     title: None,
                     parent_thread_id: None,
-                    bot_id: None,
+                    bot_id: bot_id.map(roostbot_core::BotId::from_uuid),
                     settings: ThreadSettings::default(),
                     updated_at: String::new(),
                 },
@@ -221,6 +232,27 @@ impl Harness {
             .await
             .expect("落线程");
         thread_id
+    }
+
+    /// `POST /threads`（HTTP 面），返回 201 响应体。
+    async fn create_thread(
+        &self,
+        user: &str,
+        workspace_id: WorkspaceId,
+        bot_id: Option<Uuid>,
+    ) -> Value {
+        let mut body = json!({
+            "workspace_id": workspace_id.to_string(),
+            "title": "新对话",
+        });
+        if let Some(bot_id) = bot_id {
+            body["bot_id"] = json!(bot_id.to_string());
+        }
+        let response = self
+            .send(Method::POST, "/api/v1/threads", user, Some(body))
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED, "建线程应 201");
+        body_json(response).await
     }
 
     /// 线程行上的身份（存储是真相；HTTP 面也会回显，见 `get_thread`）。
@@ -235,16 +267,6 @@ impl Harness {
             .expect("线程行应存在")
             .bot_id
             .map(|bot_id| bot_id.as_uuid())
-    }
-
-    async fn stored_workspace(&self, workspace_id: WorkspaceId) -> Workspace {
-        self.state
-            .stores
-            .workspace
-            .get(workspace_id)
-            .await
-            .expect("读工作区")
-            .expect("工作区应存在")
     }
 
     /// 用户的 Home 工作区 id（`GET /workspaces/home` 幂等）。
@@ -497,52 +519,80 @@ async fn bots_are_owner_scoped() {
 
 // ------------------------------------------------------------------ 线程身份
 
-/// 新线程第一次发送后就有身份：Home → 懒创建 CoS（幂等，两条线程共用一个）。
+/// issue #61：Home 的普通新建对话（不带 `bot_id`）→ 线程无身份，不懒创建 CoS。
 #[tokio::test]
-async fn home_threads_share_one_chief_of_staff() {
+async fn home_thread_without_a_bot_id_stays_generic() {
     let harness = Harness::new();
-    let first_thread = ThreadId::now();
-    let (status, body) = harness.send_message(ALICE, first_thread).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "发送应 202：{body:?}");
+    let home = harness.home_workspace_id(ALICE).await;
+    let created = harness.create_thread(ALICE, home, None).await;
+    assert!(
+        created["bot_id"].is_null(),
+        "不带 bot_id 的新线程没有身份：{created}"
+    );
+    let thread_id: ThreadId = created["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .parse()
+        .expect("UUID");
 
-    let chief = harness
-        .thread_bot(first_thread)
-        .await
-        .expect("新线程应带身份");
-    let bots = harness.list_bots(ALICE).await;
-    let chief_of_staff: Vec<&Value> = bots
-        .iter()
-        .filter(|bot| bot["role"] == "chief_of_staff")
-        .collect();
-    assert_eq!(chief_of_staff.len(), 1, "一个用户只有一个 CoS");
-    assert_eq!(bot_id_of(chief_of_staff[0]), chief);
-    assert_eq!(chief_of_staff[0]["created_by"], "system");
-    assert_eq!(chief_of_staff[0]["status"], "active");
-
-    // 第二条线程：同一个 CoS，不新建。
-    let second_thread = ThreadId::now();
-    let (status, _) = harness.send_message(ALICE, second_thread).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(harness.thread_bot(second_thread).await, Some(chief));
-    assert_eq!(
+    // 不预创建、也不因为普通新建对话懒创建 CoS。
+    assert!(
         harness
             .list_bots(ALICE)
             .await
             .iter()
-            .filter(|bot| bot["role"] == "chief_of_staff")
-            .count(),
-        1,
-        "CoS 只能有一行（幂等）"
+            .all(|bot| bot["role"] != "chief_of_staff"),
+        "新建普通对话不该创建 CoS"
     );
-    // HTTP 面也回显身份（`GET /threads/{id}` 的 thread）。
-    let (status, view) = harness.get_thread(ALICE, first_thread).await;
+
+    let (status, body) = harness.send_message(ALICE, thread_id).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    assert_eq!(
+        harness.thread_bot(thread_id).await,
+        None,
+        "第一回合也不能静默盖章"
+    );
+    let (status, view) = harness.get_thread(ALICE, thread_id).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["thread"]["bot_id"], chief.to_string());
+    assert!(view["thread"]["bot_id"].is_null(), "HTTP 面同样无身份");
 }
 
-/// 其它工作区的线程：默认身份是那间工作区的 analyst（回填/手建的那一个）。
+/// issue #61：显式 `bot_id`（Bot 卡片 / `/chat?bot=`）保持绑定，首回合就用它的模型。
 #[tokio::test]
-async fn workspace_thread_uses_its_analyst() {
+async fn explicit_bot_id_on_create_is_bound() {
+    let harness = Harness::new();
+    let workspace_id = harness.create_workspace(ALICE, "显式入口").await;
+    let analyst = harness
+        .create_bot(
+            ALICE,
+            json!({
+                "name": "显式分析师",
+                "workspace_id": workspace_id.to_string(),
+                "model": "m2",
+            }),
+        )
+        .await;
+    let bot_id = bot_id_of(&analyst);
+
+    let created = harness
+        .create_thread(ALICE, workspace_id, Some(bot_id))
+        .await;
+    assert_eq!(created["bot_id"], bot_id.to_string(), "201 回显身份");
+    let thread_id: ThreadId = created["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .parse()
+        .expect("UUID");
+
+    let (status, body) = harness.send_message(ALICE, thread_id).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    assert_eq!(harness.thread_bot(thread_id).await, Some(bot_id));
+    assert_eq!(harness.taken_models(), vec!["m2"], "身份带的模型生效");
+}
+
+/// issue #61：非 Home 工作区有 analyst，普通新建对话仍然不自动绑它。
+#[tokio::test]
+async fn workspace_thread_without_a_bot_id_stays_generic() {
     let harness = Harness::new();
     let workspace_id = harness.create_workspace(ALICE, "项目甲").await;
     let analyst = harness
@@ -551,28 +601,42 @@ async fn workspace_thread_uses_its_analyst() {
             json!({
                 "name": "项目甲分析师",
                 "workspace_id": workspace_id.to_string(),
+                "model": "m2",
             }),
         )
         .await;
     let analyst_id = bot_id_of(&analyst);
-    assert_eq!(analyst["workspace_id"], workspace_id.to_string());
 
-    let thread = harness.seed_thread(ALICE, workspace_id).await;
-    let (status, body) = harness.send_message(ALICE, thread).await;
+    let created = harness.create_thread(ALICE, workspace_id, None).await;
+    assert!(
+        created["bot_id"].is_null(),
+        "普通新建对话不带身份：{created}"
+    );
+    let thread_id: ThreadId = created["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .parse()
+        .expect("UUID");
+
+    let (status, body) = harness.send_message(ALICE, thread_id).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
     assert_eq!(
-        harness.thread_bot(thread).await,
-        Some(analyst_id),
-        "线程指向该工作区的 analyst"
+        harness.thread_bot(thread_id).await,
+        None,
+        "工作区有 analyst 也不能静默绑定"
     );
-    // 没有因为 Home 规则退化成 CoS。
+    assert_eq!(
+        harness.taken_models(),
+        vec!["m1"],
+        "走目录默认模型，不是 analyst 的 m2"
+    );
     assert!(
         harness
             .list_bots(ALICE)
             .await
             .iter()
-            .all(|bot| bot["role"] != "chief_of_staff"),
-        "非 Home 的工作区不该懒创建 CoS"
+            .any(|bot| bot_id_of(bot) == analyst_id),
+        "analyst 仍然存在，只是没被选中"
     );
 }
 
@@ -597,7 +661,10 @@ async fn thread_system_message_exposes_the_bot_identity() {
         )
         .await;
     let bot_id = bot_id_of(&analyst);
-    let thread = harness.seed_thread(ALICE, workspace_id).await;
+    // issue #61：普通新建对话不再自动绑 Bot；身份测试走**显式 bot_id** 入口。
+    let thread = harness
+        .seed_thread_with_bot(ALICE, workspace_id, Some(bot_id))
+        .await;
 
     let (status, body) = harness.send_message(ALICE, thread).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
@@ -651,7 +718,7 @@ async fn thread_system_message_exposes_the_bot_identity() {
     assert!(!changed[1].contains("先问清仓位"));
 }
 
-/// 无 bot 的 legacy 线程：不注入身份段，system 字节与旧行为完全一致。
+/// 无 bot 的 legacy 线程：不注入身份段（issue #68 起技能清单照常出现）。
 #[tokio::test]
 async fn legacy_thread_system_has_no_identity_section() {
     let harness = Harness::new();
@@ -667,71 +734,50 @@ async fn legacy_thread_system_has_no_identity_section() {
     assert_eq!(status, StatusCode::OK);
     let system = system_messages(&view);
     assert_eq!(system.len(), 1);
-    assert_eq!(
-        system[0],
-        roostbot_api::system_prompt::render(None),
-        "legacy 线程的 system 与引入身份之前的字节一致"
+    assert!(
+        system[0].starts_with(&roostbot_api::system_prompt::base()),
+        "基础提示必须在头部"
     );
     assert!(!system[0].contains("你的身份"));
 }
 
-/// legacy 线程（手动 `bot_id = null`）首次使用后被盖一次；第二次不再写。
+/// issue #61：legacy 线程（`bot_id = null`）首次使用后仍然无身份，不盖章。
 #[tokio::test]
-async fn legacy_thread_is_stamped_once() {
+async fn legacy_thread_without_a_bot_stays_unbound() {
     let harness = Harness::new();
     let thread = ThreadId::now();
     let (status, _) = harness.send_message(ALICE, thread).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let first_bot = harness.thread_bot(thread).await.expect("首次使用应盖章");
+    assert_eq!(harness.thread_bot(thread).await, None, "首次使用也不盖章");
 
-    // 模拟"迁移前就存在"的线程：把身份清掉（等价于 0021 回填前的 Home 线程）。
-    let home = harness
-        .stored_workspace(
-            harness
-                .state
-                .stores
-                .thread
-                .load(thread)
-                .await
-                .unwrap()
-                .thread
-                .unwrap()
-                .workspace_id,
-        )
-        .await;
-    assert_eq!(home.name, "home");
-    let reset = harness.seed_thread(ALICE, home.id).await;
-    assert_eq!(harness.thread_bot(reset).await, None);
-
-    let (status, _) = harness.send_message(ALICE, reset).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(
-        harness.thread_bot(reset).await,
-        Some(first_bot),
-        "legacy 线程被盖上同一个 CoS"
-    );
-
-    harness.wait_idle(reset).await;
-    let (status, body) = harness.send_message(ALICE, reset).await;
+    harness.wait_idle(thread).await;
+    let (status, body) = harness.send_message(ALICE, thread).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
-    assert_eq!(
-        harness.thread_bot(reset).await,
-        Some(first_bot),
-        "第二次仍然指向同一个身份"
-    );
+    assert_eq!(harness.thread_bot(thread).await, None, "第二次仍然无身份");
 }
 
 /// paused：发送 409 `bot_paused`，GET 线程与历史仍 200（threads stay readable）。
 #[tokio::test]
 async fn paused_bot_refuses_sends_but_thread_stays_readable() {
     let harness = Harness::new();
-    let thread = ThreadId::now();
+    let home = harness.home_workspace_id(ALICE).await;
+    let paused = harness
+        .create_bot(ALICE, json!({ "name": "打烊分析师" }))
+        .await;
+    let bot_id = bot_id_of(&paused);
+    let created = harness.create_thread(ALICE, home, Some(bot_id)).await;
+    let thread: ThreadId = created["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .parse()
+        .expect("UUID");
+
     let (status, _) = harness.send_message(ALICE, thread).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let chief = harness.thread_bot(thread).await.expect("应有身份");
+    assert_eq!(harness.thread_bot(thread).await, Some(bot_id));
 
     let (status, updated) = harness
-        .patch_bot(ALICE, &chief.to_string(), json!({ "status": "paused" }))
+        .patch_bot(ALICE, &bot_id.to_string(), json!({ "status": "paused" }))
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["status"], "paused");
@@ -740,12 +786,12 @@ async fn paused_bot_refuses_sends_but_thread_stays_readable() {
     let (status, body) = harness.send_message(ALICE, thread).await;
     assert_eq!(status, StatusCode::CONFLICT, "paused 的 bot 不回答");
     assert_eq!(body["detail"]["code"], "bot_paused");
-    assert_eq!(body["detail"]["bot_id"], chief.to_string());
+    assert_eq!(body["detail"]["bot_id"], bot_id.to_string());
 
     // 读路径不受影响。
     let (status, view) = harness.get_thread(ALICE, thread).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["thread"]["bot_id"], chief.to_string());
+    assert_eq!(view["thread"]["bot_id"], bot_id.to_string());
     assert!(
         view["items"]
             .as_array()
@@ -755,7 +801,7 @@ async fn paused_bot_refuses_sends_but_thread_stays_readable() {
 
     // 恢复后又能发。
     let (status, updated) = harness
-        .patch_bot(ALICE, &chief.to_string(), json!({ "status": "active" }))
+        .patch_bot(ALICE, &bot_id.to_string(), json!({ "status": "active" }))
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["status"], "active");
@@ -782,7 +828,9 @@ async fn bot_model_change_takes_effect_next_turn() {
         )
         .await;
     let bot_id = bot_id_of(&analyst);
-    let thread = harness.seed_thread(ALICE, workspace_id).await;
+    let thread = harness
+        .seed_thread_with_bot(ALICE, workspace_id, Some(bot_id))
+        .await;
 
     let (status, body) = harness.send_message(ALICE, thread).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
@@ -812,7 +860,9 @@ async fn bot_model_change_takes_effect_next_turn() {
     );
 
     // 身份带模型时，请求里的 model 不覆盖它（issue #30：也不再 409）。
-    let pinned = harness.seed_thread(ALICE, workspace_id).await;
+    let pinned = harness
+        .seed_thread_with_bot(ALICE, workspace_id, Some(bot_id))
+        .await;
     harness
         .state
         .stores

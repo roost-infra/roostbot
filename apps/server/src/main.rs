@@ -132,6 +132,20 @@ async fn main() -> anyhow::Result<()> {
         builder = builder.with_browser_egress(Arc::new(started.egress));
     }
     let mut state = builder.build();
+    // issue #60 的一次性数据修复（幂等）：早于本轮修复安装的 Bot 行里可能还是
+    // dsalpha 旧工具名。修失败只告警——旧名最多让那个 Bot 的工具面偏窄，
+    // 不该让整个服务起不来。
+    match roostbot_api::bot_tool_names::repair_installed_bots(&state).await {
+        Ok(report) if report.updated > 0 => tracing::info!(
+            scanned = report.scanned,
+            updated = report.updated,
+            dropped = report.dropped,
+            fallback_all = report.fallback_all,
+            "已修复 Bot 的旧工具名"
+        ),
+        Ok(_) => tracing::debug!("没有需要修复的 Bot 工具名"),
+        Err(err) => tracing::warn!(error = %err, "修复 Bot 旧工具名失败（不拦启动）"),
+    }
     // 行情实时推送（`ROOSTBOT_MARKET_WS=1`）：连 Redis 是异步的，所以在 `build()`
     // 之后注入。**连不上只降级**（`None` → `/ws/...` 回 503，HTTP 轮询照常），
     // 不像帧总线那样启动失败——推送是可选加速，不是行情读接口的一部分。
