@@ -154,11 +154,11 @@ impl MemoryThreadStore {
                     .transpose()
                     .map_err(|err| StoreError::Unavailable(format!("thread json: {err}")))?,
                 updated_at,
-                next_seq: next_seq.max(0) as u64,
+                next_seq: next_seq.max(0).cast_unsigned(),
                 running: running.as_deref().map(parse_run_id).transpose()?,
                 archived: archived != 0,
                 deleted_at,
-                stamps: stamps.max(0) as usize,
+                stamps: usize::try_from(stamps.max(0)).unwrap_or(usize::MAX),
                 ..MemoryThread::default()
             };
             let mut stmt = conn
@@ -229,11 +229,11 @@ impl MemoryThreadStore {
                 entry.owner,
                 thread_json,
                 entry.updated_at,
-                entry.next_seq as i64,
+                entry.next_seq.cast_signed(),
                 entry.running.map(|run| run.to_string()),
                 i64::from(entry.archived),
                 entry.deleted_at,
-                entry.stamps as i64,
+                i64::try_from(entry.stamps).unwrap_or(i64::MAX),
             ],
         )
         .map_err(|err| StoreError::Unavailable(err.to_string()))?;
@@ -264,7 +264,7 @@ impl MemoryThreadStore {
                 params![
                     thread_id.to_string(),
                     item.id.to_string(),
-                    item.seq.unwrap_or(0) as i64,
+                    item.seq.unwrap_or(0).cast_signed(),
                     json
                 ],
             )
