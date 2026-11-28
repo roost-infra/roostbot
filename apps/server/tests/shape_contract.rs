@@ -248,6 +248,7 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "mcp-tools",
         "mcp-import",
         "memo-read",
+        "room-detail",
     ] {
         let document = load_fixture(name);
         assert!(document.is_object(), "{name}.json 的 required 必须是对象");
@@ -440,7 +441,70 @@ async fn skills_response_matches_fixture() {
         "`skills` 必须与旧键 `items` 同值: {body}"
     );
     assert_eq!(body["skills"].as_array().map(Vec::len), Some(1), "{body}");
+    let row = &body["skills"][0];
+    assert_eq!(row["origin"], "user", "SkillInfo.origin: {body}");
+    assert_eq!(row["tool_count"], 0, "{body}");
+    assert_eq!(row["tools"], json!([]), "{body}");
+    assert_eq!(row["plugin_id"], Value::Null, "{body}");
+    assert_eq!(row["disabled_scope"], Value::Null, "{body}");
+    assert_eq!(row["shadows_inherited"], false, "{body}");
     assert_fixture("skills", &body);
+
+    // `include_disabled`：默认只回启用的行，管理视图传 true 才带停用行。
+    let (status, _) = harness
+        .send(
+            "PATCH",
+            "/api/v1/skills/review",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, visible) = harness.send("GET", "/api/v1/skills", None).await;
+    assert_eq!(
+        visible["skills"].as_array().map(Vec::len),
+        Some(0),
+        "默认视图必须隐藏停用行: {visible}"
+    );
+    let (_, all) = harness
+        .send("GET", "/api/v1/skills?include_disabled=true", None)
+        .await;
+    assert_eq!(all["skills"].as_array().map(Vec::len), Some(1), "{all}");
+
+    // `all_scopes`：用户级行 + 各工作区的行，每行带自己的 workspace_id。
+    let workspace_id = harness.home_workspace().await;
+    let (status, ws_skill) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/workspaces/{workspace_id}/skills"),
+            Some(json!({
+                "name": "ws-review",
+                "description": "工作区审查",
+                "content": "检查 diff\n",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "建工作区技能失败: {ws_skill}");
+    let (status, scoped) = harness
+        .send(
+            "GET",
+            "/api/v1/skills?include_disabled=true&all_scopes=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert_eq!(
+        scoped["skills"].as_array().map(Vec::len),
+        Some(2),
+        "{scoped}"
+    );
+    let ws_row = scoped["skills"]
+        .as_array()
+        .expect("skills 是数组")
+        .iter()
+        .find(|row| row["name"] == "ws-review")
+        .unwrap_or_else(|| panic!("all_scopes 必须带上工作区行: {scoped}"));
+    assert_eq!(ws_row["origin"], "workspace", "{scoped}");
+    assert_eq!(ws_row["workspace_id"], workspace_id, "{scoped}");
 }
 
 /// `GET /knowledge/notes`：前端读 `data.notes`，后端旧键 `entries` 保留且同值。

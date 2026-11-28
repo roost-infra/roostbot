@@ -43,6 +43,9 @@ use crate::skills_sync::{
 };
 use crate::state::AppState;
 
+/// `all_scopes` 一次可枚举的工作区上限（只做防呆，不翻页）。
+const ALL_SCOPES_WORKSPACE_LIMIT: usize = 10_000;
+
 pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/skills", || get(list)),
     route(Method::POST, "/api/v1/skills", || post(create)),
@@ -157,6 +160,14 @@ pub struct ListQuery {
     /// 并附上 agent 自装的技能（`source: "agent"`）。
     #[serde(default)]
     pub workspace_id: Option<String>,
+    /// 前端 `useSkills({ includeDisabled })`：默认只回启用的行（斜杠菜单），
+    /// 管理视图传 `true` 连停用的一起回。
+    #[serde(default)]
+    pub include_disabled: bool,
+    /// 前端 `useSkills({ allScopes })`：不带 `workspace_id` 时，除用户级行
+    /// 再附上该用户所有工作区的行（行上带 `workspace_id`）。Plugins 页用。
+    #[serde(default)]
+    pub all_scopes: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -194,6 +205,14 @@ fn agent_json(meta: &AgentSkillMeta) -> Value {
     json!({
         "name": meta.name,
         "scope": "workspace",
+        // 前端 SkillInfo.origin 的词表是 platform|user|workspace；
+        // v1 没有 platform（内置）层，agent 自装归 workspace。
+        "origin": "workspace",
+        "tool_count": 0,
+        "tools": Vec::<String>::new(),
+        "plugin_id": Value::Null,
+        "disabled_scope": Value::Null,
+        "shadows_inherited": false,
         "source": "agent",
         "description": meta.description,
         "size_bytes": meta.total_bytes(),
@@ -213,6 +232,16 @@ fn skill_json(record: &SkillRecord, scope: &str) -> Value {
     json!({
         "name": record.name,
         "scope": scope,
+        // 前端 SkillInfo.origin（platform|user|workspace）。v1 只有 DB 两层，
+        // agent 自装行在 agent_json 里归 workspace。
+        "origin": scope,
+        // v1 的技能不打包/暴露可调工具（`allowed_tools` 是工具白名单，不是
+        // 技能自带的工具）→ 空数组 + 0，不把白名单冒充成 tools。
+        "tool_count": 0,
+        "tools": Vec::<String>::new(),
+        "plugin_id": Value::Null,
+        "disabled_scope": Value::Null,
+        "shadows_inherited": false,
         "source": record.source(),
         "description": record.description,
         "size_bytes": record.total_bytes(),
@@ -785,7 +814,7 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     if let Some(workspace_id) = query.workspace_id {
         let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-        return list_for_workspace(&state, &principal, &workspace).await;
+        return list_for_workspace(&state, &principal, &workspace, query.include_disabled).await;
     }
     let records = state
         .stores
@@ -793,10 +822,49 @@ pub async fn list(
         .list(&principal.user_id, None)
         .await
         .map_err(map_skill_error)?;
-    let items: Vec<Value> = records
-        .iter()
-        .map(|record| skill_json(record, "user"))
-        .collect();
+    let mut items: Vec<Value> = Vec::new();
+    for record in &records {
+        if !query.include_disabled && !record.enabled {
+            continue;
+        }
+        let mut item = skill_json(record, "user");
+        if query.all_scopes {
+            item["workspace_id"] = Value::Null;
+        }
+        items.push(item);
+    }
+    // all_scopes：再加上该用户每间工作区的行（用户级同名不被覆盖——
+    // 这里不是合并视图，每一项都带着自己的 workspace_id）。
+    if query.all_scopes {
+        let workspaces = state
+            .stores
+            .workspace
+            .list(&principal.user_id, ALL_SCOPES_WORKSPACE_LIMIT)
+            .await?;
+        for workspace in workspaces {
+            let rows = state
+                .stores
+                .skills
+                .list(&principal.user_id, Some(workspace.id))
+                .await
+                .map_err(map_skill_error)?;
+            for record in &rows {
+                if !query.include_disabled && !record.enabled {
+                    continue;
+                }
+                let mut item = skill_json(record, "workspace");
+                item["workspace_id"] = json!(workspace.id.to_string());
+                items.push(item);
+            }
+        }
+        items.sort_by(|left, right| {
+            left["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .cmp(&right["name"].as_str().unwrap_or_default().to_lowercase())
+        });
+    }
     // 前端（`ChatAgent/utils/api/skills.ts::getSkills`）读 `data.skills`；
     // `items` 是既有键，保留给旧客户端。两个键同值。
     let skills = items.clone();
@@ -810,15 +878,17 @@ pub async fn list_workspace(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
-    list_for_workspace(&state, &principal, &workspace).await
+    list_for_workspace(&state, &principal, &workspace, query.include_disabled).await
 }
 
 async fn list_for_workspace(
     state: &AppState,
     principal: &Principal,
     workspace: &roostbot_protocol::Workspace,
+    include_disabled: bool,
 ) -> Result<Json<Value>, ApiError> {
     let user_rows = state
         .stores
@@ -833,6 +903,8 @@ async fn list_for_workspace(
         .await
         .map_err(map_skill_error)?;
     let mut merged: BTreeMap<String, (SkillRecord, &'static str)> = BTreeMap::new();
+    // 先合并（工作区级覆盖用户级），再按 enabled 过滤：停用的工作区级技能
+    // 仍然**遮住**同名的用户级技能，而不是把它漏出来。
     for record in user_rows {
         merged.insert(record.name.to_lowercase(), (record, "user"));
     }
@@ -844,6 +916,7 @@ async fn list_for_workspace(
     let agent_skills = list_agent_skills(&state.workspace_root(workspace), &managed);
     let mut items: Vec<Value> = merged
         .values()
+        .filter(|(record, _)| include_disabled || record.enabled)
         .map(|(record, scope)| skill_json(record, scope))
         .collect();
     items.extend(agent_skills.iter().map(agent_json));

@@ -1,5 +1,5 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/skills.ts 的 SkillInfo + getSkills 的读法，不是从后端生成）。P0.x 形状对齐批次：`GET /api/v1/skills` 现在同时返回 `items`（旧键）与 `skills`（前端读的键）。required 只列当前能保证的键；SkillInfo 里还没有数据源的字段见 optional.known_gaps。`editable`/`deletable` 已在行上给出：数据库行 true、agent 自装行 false。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/skills.ts 的 SkillInfo，不是从后端生成）。P2b：行补 origin/tool_count/tools/plugin_id/disabled_scope/shadows_inherited；列表支持 include_disabled / all_scopes。`GET /skills` 同时返回 `items`（旧键）与 `skills`（前端读的键）。",
   "endpoint": "GET /api/v1/skills",
   "source": "apps/web/src/pages/ChatAgent/utils/api/skills.ts::SkillInfo, getSkills（读 data.skills）；消费方 apps/web/src/hooks/useSkills.ts",
   "required": {
@@ -7,27 +7,25 @@
       {
         "name": "review",
         "description": "代码审查",
+        "origin": "user",
+        "tool_count": 0,
+        "tools": [],
         "command": null,
         "enabled": true,
         "editable": true,
         "confirmed": true,
         "size_bytes": 0,
         "updated_at": "2026-01-01T00:00:00.000Z",
-        "deletable": true
+        "deletable": true,
+        "plugin_id": null,
+        "disabled_scope": null,
+        "shadows_inherited": false
       }
     ]
   },
   "optional": {
-    "$comment": "`origin`/`tool_count`/`tools`/`plugin_id`/`disabled_scope`/`shadows_inherited` 前端 SkillInfo 必填、后端还没给（后端多给 `scope`/`source`/`file_count`/`allowed_tools`/`entry`）。`description` 在前端是非空 string，后端可空（无描述的技能会给 null）。",
+    "$comment": "`origin` 取前端词表 platform|user|workspace；v1 没有 platform（内置）层，所以只会出现 user/workspace（agent 自装归 workspace）。`tools` 恒空：v1 的技能不打包可调工具，`allowed_tools` 是工具白名单，不冒充 skills 的 tools。plugin_id/disabled_scope/shadows_inherited 在 v1 没有来源 → null/false。",
     "known_gaps": {
-      "missing": [
-        "origin",
-        "tool_count",
-        "tools",
-        "plugin_id",
-        "disabled_scope",
-        "shadows_inherited"
-      ],
       "backend_only": [
         "scope",
         "source",
