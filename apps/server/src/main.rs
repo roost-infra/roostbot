@@ -40,6 +40,18 @@ async fn main() -> anyhow::Result<()> {
     roostbot_api::bot_resolver::guarded_actions_from_env()
         .map_err(anyhow::Error::msg)
         .context("解析 ROOSTBOT_GUARDED_ACTIONS 失败")?;
+    // 浏览器能力（browser-p1）：`ROOSTBOT_BROWSER_MCP_URL` 只解析与校验，
+    // 本批不注册 MCP server、不进工具面。写错 = 启动失败（不静默回退成"能力关闭"，
+    // 否则运维会以为浏览器开着，实际每次调用都没有端点）。
+    let browser_mcp = roostbot_api::browser_mcp::browser_mcp_config_from_env()
+        .context("解析 ROOSTBOT_BROWSER_MCP_URL 失败")?;
+    match &browser_mcp {
+        Some(config) => tracing::info!(
+            endpoint = config.endpoint(),
+            "浏览器 MCP 端点已校验（本批不注册工具）"
+        ),
+        None => tracing::info!("未配置 ROOSTBOT_BROWSER_MCP_URL：浏览器能力关闭"),
+    }
     // telemetry 必须在任何指标打点与 subscribers 之前初始化：
     // 未配置（两个出口都没设）时是 no-op，不会绑端口、也不会 panic。
     let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-api"))

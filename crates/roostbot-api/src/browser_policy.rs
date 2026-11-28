@@ -162,6 +162,30 @@ pub fn is_service_port(port: u16) -> bool {
     SERVICE_PORTS.contains(&port)
 }
 
+/// 这个 host 是不是**这台机器**：回环的保留名，或解析成回环 / 未指定地址的字面量
+/// （`127/8`、`0.0.0.0`、`::1`、`::`，含 IPv4-mapped 写法）。
+///
+/// 与 [`check_browser_egress`] 共用同一套归一化：方括号、zone id、尾点、大小写都
+/// 不影响结论。名字（`example.com`）一律 **false**：不解析就不知道它指向哪。
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return false;
+    }
+    if is_loopback_name(&host) {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => address.is_loopback() || address.is_unspecified(),
+        Ok(IpAddr::V6(address)) => match as_ipv4(address) {
+            Some(mapped) => mapped.is_loopback() || mapped.is_unspecified(),
+            None => address.is_loopback() || address.is_unspecified(),
+        },
+        Err(_) => false,
+    }
+}
+
 /// 归一化：去空白、去方括号、去 IPv6 zone id、去尾点、转小写。
 fn normalize_host(host: &str) -> String {
     let trimmed = host.trim();
@@ -506,5 +530,36 @@ mod tests {
         }
         assert!(EgressVerdict::Allow.is_allowed(), "Allow 就是放行");
         assert_eq!(EgressVerdict::Deny("x").to_string(), "deny(x)");
+    }
+
+    /// "这台机器"的判定与出口规则同一口径：回环名/地址是，metadata/私网/公网不是。
+    #[test]
+    fn the_loopback_classification_matches_the_egress_rule() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "app.localhost",
+            "127.0.0.1",
+            "127.9.9.9",
+            "[::1]",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_loopback_host(host), "{host} 应是这台机器");
+        }
+        for host in [
+            "169.254.169.254",
+            "10.0.0.1",
+            "192.168.1.1",
+            "example.com",
+            "host.docker.internal",
+            "",
+            "[]",
+            "fd00::1",
+        ] {
+            assert!(!is_loopback_host(host), "{host} 不该是这台机器");
+        }
     }
 }

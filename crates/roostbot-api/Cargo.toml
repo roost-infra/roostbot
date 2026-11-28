@@ -61,6 +61,9 @@ hmac = { workspace = true }
 tracing = { workspace = true }
 sqlx = { workspace = true }
 reqwest = { workspace = true }
+# 浏览器 MCP 端点的解析/校验（`BrowserMcpConfig.url`）；url 已在 reqwest 的依赖树里，
+# 不新增编译单元。
+url = "2"
 thiserror = { workspace = true }
 
 [dev-dependencies]
