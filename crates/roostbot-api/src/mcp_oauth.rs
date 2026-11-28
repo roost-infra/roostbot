@@ -408,9 +408,16 @@ impl Default for HttpMcpDiscovery {
 impl HttpMcpDiscovery {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_timeout(DISCOVERY_TIMEOUT)
+    }
+
+    /// 自定义超时：预设 MCP（`crate::mcp_presets`）在装配工具面时会拉一次
+    /// `tools/list`，那里的等待是**回合内**的成本，比 OAuth 的 20s 更该保守。
+    #[must_use]
+    pub fn with_timeout(timeout: Duration) -> Self {
         Self {
             client: reqwest::Client::builder()
-                .timeout(DISCOVERY_TIMEOUT)
+                .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("构造 MCP 发现 HTTP 客户端失败"),
@@ -429,8 +436,12 @@ impl HttpMcpDiscovery {
             .post(url)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .header("authorization", format!("Bearer {token}"))
             .json(body);
+        // 空 token = 这个 server 不要鉴权（本地/内网预设），不发 `authorization: Bearer `
+        // 这种半截头：有的网关会因此回 400，而"没有凭据"本来就不该伪造凭据。
+        if !token.is_empty() {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
         if let Some(session) = session {
             request = request.header("mcp-session-id", session);
         }

@@ -23,10 +23,17 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use roostbot_store::McpTransport;
+use async_trait::async_trait;
+use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
+use roostbot_store::{McpTransport, SnapshotToolDraft};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::mcp_direct::{RESULT_MAX_BYTES, direct_tool_name, parameters_of, remote_tool_call};
+use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::valid_server_name;
 
 /// 预设目录的环境变量。
@@ -138,6 +145,12 @@ pub enum PresetError {
     /// 地址不是 http(s) 绝对地址。
     #[error("preset 地址不是 http(s) 绝对地址: {url}")]
     InvalidUrl { url: String },
+    /// 地址未配置（调用方应当跳过，而不是硬连 `default_url`）。
+    #[error("preset {name} 没有配置地址（能力关闭）")]
+    Unconfigured { name: String },
+    /// 拉 `tools/list` 失败（连不上 / 协议不符 / 上游 5xx）。
+    #[error("发现 {name} 的工具失败: {message}")]
+    Discovery { name: String, message: String },
 }
 
 // ------------------------------------------------------------------ 预设
@@ -423,6 +436,255 @@ pub fn filter_tools(preset: &McpPreset, tools: &[String]) -> Vec<String> {
         .collect()
 }
 
+// ------------------------------------------------------------------ 发现与注册
+
+/// 预设工具发现的超时。
+///
+/// 比 OAuth 的 20s 保守：装配工具面发生在**回合内**，而 sidecar 是本机/内网进程，
+/// 5s 还连不上就是没起——把回合拖 20s 换不来任何东西。
+pub const PRESET_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 一个准备注册的工具：模型看到的名字 vs 服务端认的名字。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresetToolDraft {
+    /// 工具面上的签名；名字是 `<preset>__<tool>`。
+    pub spec: ToolSpec,
+    /// 服务端 `tools/call` 认的原始工具名（不发折叠名/前缀名）。
+    pub remote_name: String,
+}
+
+/// 一次成功注册的结果（日志与诊断用）。
+#[derive(Debug, Clone)]
+pub struct PresetRegistration {
+    /// 预设名（工具名前缀）。
+    pub preset: String,
+    /// 实际连的地址。
+    pub url: String,
+    /// 过滤后的工具。
+    pub tools: Vec<PresetToolDraft>,
+    /// `tools/list` 里有、但不在 `expose` 里被过滤掉的工具名（诊断：是"没暴露"还是
+    /// "上游改名了"）。
+    pub filtered_out: Vec<String>,
+}
+
+impl PresetRegistration {
+    /// 进工具面的名字（`<preset>__<tool>`，服务端顺序）。
+    #[must_use]
+    pub fn tool_names(&self) -> Vec<&str> {
+        self.tools
+            .iter()
+            .map(|tool| tool.spec.name.as_str())
+            .collect()
+    }
+}
+
+/// 拉一轮 `tools/list`（复用 OAuth 的 [`McpToolDiscovery`] 边界，不另写第二套握手）。
+///
+/// 地址未配置 → [`PresetError::Unconfigured`]：调用方应当**不注册**，不要硬连
+/// `default_url`。
+pub async fn discover_tools(
+    preset: &McpPreset,
+    discovery: &dyn McpToolDiscovery,
+) -> Result<Vec<SnapshotToolDraft>, PresetError> {
+    let Some(url) = preset.url.as_deref() else {
+        return Err(PresetError::Unconfigured {
+            name: preset.name.clone(),
+        });
+    };
+    // 空 token：预设是公开/内网数据源，`HttpMcpDiscovery` 不会发半截 Bearer 头。
+    discovery
+        .discover(url, "")
+        .await
+        .map_err(|err| PresetError::Discovery {
+            name: preset.name.clone(),
+            message: err.to_string(),
+        })
+}
+
+/// 注册一个预设：`tools/list` → [`filter_tools`] → 工具签名。
+///
+/// `Ok(None)` = **地址未配置，不注册**（能力关闭，不是错误）。
+pub async fn register_preset(
+    preset: &McpPreset,
+    discovery: &dyn McpToolDiscovery,
+) -> Result<Option<PresetRegistration>, PresetError> {
+    if !preset.is_configured() {
+        return Ok(None);
+    }
+    let drafts = discover_tools(preset, discovery).await?;
+    let names: Vec<String> = drafts.iter().map(|draft| draft.name.clone()).collect();
+    let kept = filter_tools(preset, &names);
+    let filtered_out = names
+        .iter()
+        .filter(|name| !kept.contains(name))
+        .cloned()
+        .collect();
+    let by_name: BTreeMap<&str, &SnapshotToolDraft> = drafts
+        .iter()
+        .map(|draft| (draft.name.as_str(), draft))
+        .collect();
+    let mut tools = Vec::with_capacity(kept.len());
+    for name in kept {
+        let Some(draft) = by_name.get(name.as_str()) else {
+            continue;
+        };
+        tools.push(PresetToolDraft {
+            spec: ToolSpec {
+                name: direct_tool_name(&preset.name, &name),
+                description: preset.tool_exposure_mode.describe(&draft.description),
+                parameters: parameters_of(&draft.schema),
+            },
+            remote_name: name,
+        });
+    }
+    Ok(Some(PresetRegistration {
+        preset: preset.name.clone(),
+        url: preset.url.clone().unwrap_or_default(),
+        tools,
+        filtered_out,
+    }))
+}
+
+/// 预设工具的执行体：`call()` = 一次 `initialize` → `tools/call`。
+///
+/// 与 [`crate::mcp_direct::McpDirectTool`] 的唯一区别是"地址从哪来"（预设文件 /
+/// 工作区快照）与"没有 vault header"；HTTP 出口与解包复用同一条实现。
+#[derive(Debug)]
+pub struct PresetMcpTool {
+    spec: ToolSpec,
+    url: String,
+    remote_name: String,
+    requires_approval: bool,
+}
+
+impl PresetMcpTool {
+    /// 从注册结果造一个工具。
+    #[must_use]
+    pub fn new(url: &str, draft: &PresetToolDraft, requires_approval: bool) -> Self {
+        Self {
+            spec: draft.spec.clone(),
+            url: url.to_owned(),
+            remote_name: draft.remote_name.clone(),
+            requires_approval,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for PresetMcpTool {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn requires_approval(&self) -> bool {
+        self.requires_approval
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        if !args.is_object() {
+            return Err(ToolError::InvalidArgs(
+                "MCP 工具参数必须是 JSON 对象".to_owned(),
+            ));
+        }
+        let text = remote_tool_call(&self.url, &self.remote_name, args)
+            .await
+            .map_err(ToolError::from)?;
+        Ok(ToolOutput::text(bound_result(text)))
+    }
+}
+
+/// 预设结果没有工作区可落盘，超上限就截断并说明（不假装完整）。
+fn bound_result(text: String) -> String {
+    if text.len() <= RESULT_MAX_BYTES {
+        return text;
+    }
+    let mut cut = RESULT_MAX_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n…（结果 {} 字节，超过 {} 字节上限已截断；预设 MCP 暂不落盘）",
+        &text[..cut],
+        text.len(),
+        RESULT_MAX_BYTES
+    )
+}
+
+/// 把目录里的预设接进工具面（生产入口，`attach_direct_tools` 尾部调用）。
+///
+/// - 预设目录 = [`presets_dir`]；坏预设记 `error` 后**只跳过它自己**；
+/// - 地址未配置 → 零网络、零工具（连 `default_url` 都不拨）；
+/// - 地址配了 → 拉一次 `tools/list`（[`PRESET_DISCOVERY_TIMEOUT`]）。
+#[must_use]
+pub async fn attach_configured(registry: ToolRegistry, requires_approval: bool) -> ToolRegistry {
+    let dir = presets_dir();
+    let (presets, errors) = load_presets(&dir);
+    for error in errors {
+        tracing::error!(
+            dir = %dir.display(),
+            error = %error,
+            "预设 MCP 配置错误；该预设不注册"
+        );
+    }
+    let discovery = HttpMcpDiscovery::with_timeout(PRESET_DISCOVERY_TIMEOUT);
+    attach_presets(registry, &presets, &discovery, requires_approval).await
+}
+
+/// 把一组已解析的预设接进工具面（测试/自定义目录用）。
+pub async fn attach_presets(
+    registry: ToolRegistry,
+    presets: &[McpPreset],
+    discovery: &dyn McpToolDiscovery,
+    requires_approval: bool,
+) -> ToolRegistry {
+    for preset in presets {
+        let registration = match register_preset(preset, discovery).await {
+            Ok(Some(registration)) => registration,
+            Ok(None) => {
+                tracing::debug!(
+                    preset = %preset.name,
+                    "预设没有配置地址；不注册（能力关闭）"
+                );
+                continue;
+            }
+            Err(error) => {
+                tracing::error!(
+                    preset = %preset.name,
+                    error = %error,
+                    "预设 MCP 不可用；跳过这个 server"
+                );
+                continue;
+            }
+        };
+        let mut registered = 0_usize;
+        for draft in &registration.tools {
+            let name = draft.spec.name.clone();
+            if registry.get(&name).is_some() {
+                tracing::warn!(
+                    tool = %name,
+                    preset = %preset.name,
+                    "预设工具与已有工具同名；跳过（不覆盖）"
+                );
+                continue;
+            }
+            registry.register(Arc::new(PresetMcpTool::new(
+                &registration.url,
+                draft,
+                requires_approval,
+            )));
+            registered += 1;
+        }
+        tracing::info!(
+            preset = %preset.name,
+            url = %registration.url,
+            registered,
+            filtered_out = registration.filtered_out.len(),
+            "预设 MCP 已注册"
+        );
+    }
+    registry
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -688,4 +950,368 @@ mod tests {
         "get_a_market_snapshot",
         "get_a_trade_universe",
     ];
+
+    // ------------------------------------------------------------------ ④ 注册路径（假 MCP HTTP server）
+
+    /// 假 server 的 tools/list 顺序：8 个工具，其中 6 个在 `MARKET_SIX` 里，
+    /// `get_a_trade_universe` / `get_a_market_snapshot` 不在 → 过滤后剩 6。
+    const FAKE_EIGHT: &[&str] = &[
+        "get_a_realtime",
+        "get_a_hist",
+        "get_a_intraday",
+        "get_a_indices",
+        "get_a_trade_universe",
+        "get_a_market_snapshot",
+        "get_a_search",
+        "get_a_stock_info",
+    ];
+
+    /// 假 server 的 8 个工具里我们只暴露这 6 个。
+    const MARKET_SIX: &str = r#"{"market":[
+    "get_a_realtime","get_a_hist","get_a_intraday",
+    "get_a_indices","get_a_search","get_a_stock_info"
+]}"#;
+
+    /// 一个最小的 streamable-HTTP MCP server（axum，127.0.0.1:0，**离网**）。
+    ///
+    /// 行为对齐 astock-data-mcp 的实测形状：`initialize` 回 `Mcp-Session-Id`、
+    /// `notifications/initialized` 回 202、`tools/list` 回 `result.tools`、
+    /// `tools/call` 回单个 `text` 块。
+    mod fake_mcp {
+        use std::sync::{Arc, Mutex};
+
+        use axum::Json;
+        use axum::Router;
+        use axum::extract::State as AxumState;
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use serde_json::{Value, json};
+
+        #[derive(Clone)]
+        pub struct FakeMcp {
+            seen: Arc<Mutex<Vec<String>>>,
+            calls: Arc<Mutex<Vec<Value>>>,
+            tools: Arc<Vec<String>>,
+        }
+
+        impl FakeMcp {
+            /// 收到的 JSON-RPC 方法序列。
+            pub fn methods(&self) -> Vec<String> {
+                self.seen.lock().expect("假 server 锁未被毒化").clone()
+            }
+
+            /// `tools/call` 的 params 序列。
+            pub fn calls(&self) -> Vec<Value> {
+                self.calls.lock().expect("假 server 锁未被毒化").clone()
+            }
+        }
+
+        async fn handler(
+            AxumState(fake): AxumState<FakeMcp>,
+            _headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Response {
+            let method = body
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            fake.seen
+                .lock()
+                .expect("假 server 锁未被毒化")
+                .push(method.clone());
+            match method.as_str() {
+                "initialize" => {
+                    let mut response = Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "fake-astock", "version": "1.0.0"},
+                        },
+                    }))
+                    .into_response();
+                    response
+                        .headers_mut()
+                        .insert("mcp-session-id", HeaderValue::from_static("fake-session"));
+                    response
+                }
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => {
+                    let tools: Vec<Value> = fake
+                    .tools
+                    .iter()
+                    .map(|name| {
+                        json!({
+                            "name": name,
+                            "description": format!("{name} 的说明。第二句不该进 summary 模式。"),
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"symbol": {"type": "string"}},
+                            },
+                        })
+                    })
+                    .collect();
+                    Json(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}}))
+                        .into_response()
+                }
+                "tools/call" => {
+                    fake.calls
+                        .lock()
+                        .expect("假 server 锁未被毒化")
+                        .push(body.get("params").cloned().unwrap_or(Value::Null));
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": "{\"echo\":\"600519\"}"}],
+                            "isError": false,
+                        },
+                    }))
+                    .into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        /// 起服务，返回 `(url, 句柄)`。`tools` 的顺序就是 `tools/list` 的顺序。
+        pub async fn start(tools: &[&str]) -> (String, FakeMcp) {
+            let fake = FakeMcp {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                calls: Arc::new(Mutex::new(Vec::new())),
+                tools: Arc::new(tools.iter().map(|tool| (*tool).to_owned()).collect()),
+            };
+            let app = Router::new()
+                .route("/mcp", post(handler))
+                .with_state(fake.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("绑定假 server");
+            let addr = listener.local_addr().expect("本地地址");
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("假 server 运行");
+            });
+            (format!("http://{addr}/mcp"), fake)
+        }
+    }
+
+    fn discovery() -> HttpMcpDiscovery {
+        HttpMcpDiscovery::with_timeout(Duration::from_secs(5))
+    }
+
+    fn tool_ctx() -> ToolCtx {
+        ToolCtx {
+            thread_id: roostbot_core::ThreadId::now(),
+            run_id: roostbot_core::RunId::now(),
+            call_id: "call-1".to_owned(),
+            turn_id: None,
+            preapproved: false,
+        }
+    }
+
+    /// 11) 假 MCP server：`tools/list` 8 个 → 过滤后只剩 expose 的 6 个。
+    ///
+    /// 同时钉住握手形状（initialize → notifications/initialized → tools/list）与
+    /// `summary` 的描述压缩。
+    #[tokio::test]
+    async fn fake_server_filters_eight_tools_to_six() {
+        let (url, fake) = fake_mcp::start(FAKE_EIGHT).await;
+        let dir = TempDir::new().expect("临时目录");
+        let body = format!(
+            r#"{{"name":"astock-data","transport":"http","default_url":"{url}","expose":{MARKET_SIX}}}"#
+        );
+        let preset =
+            load_preset_with(&write(&dir, "fake.json", &body), |_| None).expect("合法预设");
+
+        let registration = register_preset(&preset, &discovery())
+            .await
+            .expect("注册成功")
+            .expect("地址已配置 → 有注册结果");
+        assert_eq!(
+            registration.tools.len(),
+            6,
+            "8 个工具里只有 6 个在 expose 里：{:?}",
+            registration.tool_names()
+        );
+        assert_eq!(
+            registration.filtered_out,
+            vec!["get_a_trade_universe", "get_a_market_snapshot"],
+            "被过滤掉的要留下名字（诊断：是没暴露还是上游改名）"
+        );
+        let names = registration.tool_names();
+        assert_eq!(names[0], "astock-data__get_a_realtime");
+        assert!(names.contains(&"astock-data__get_a_stock_info"));
+        assert!(!names.iter().any(|name| name.contains("trade_universe")));
+
+        assert_eq!(
+            fake.methods(),
+            vec!["initialize", "notifications/initialized", "tools/list"],
+            "握手顺序：initialize → initialized → tools/list"
+        );
+        // summary：只留第一句（`。` 之后不进工具面）。
+        assert_eq!(
+            registration.tools[0].spec.description,
+            "get_a_realtime 的说明"
+        );
+        // schema 原样保留（模型要它才能传参）。
+        assert_eq!(
+            registration.tools[0].spec.parameters["properties"]["symbol"]["type"],
+            "string"
+        );
+    }
+
+    /// 12) `tool_exposure_mode: full` 原样透传描述。
+    #[tokio::test]
+    async fn full_exposure_mode_keeps_full_description() {
+        let (url, _fake) = fake_mcp::start(FAKE_EIGHT).await;
+        let dir = TempDir::new().expect("临时目录");
+        let body = format!(
+            r#"{{"name":"astock-data","transport":"http","default_url":"{url}","expose":{MARKET_SIX}}}"#
+        );
+        let mut preset =
+            load_preset_with(&write(&dir, "full.json", &body), |_| None).expect("合法预设");
+        preset.tool_exposure_mode = ToolExposureMode::Full;
+        let registration = register_preset(&preset, &discovery())
+            .await
+            .expect("注册成功")
+            .expect("地址已配置");
+        assert_eq!(
+            registration.tools[0].spec.description,
+            "get_a_realtime 的说明。第二句不该进 summary 模式。"
+        );
+    }
+
+    /// 13) URL 未配置 → 不注册，而且**一次都不拨号**。
+    #[derive(Debug, Default)]
+    struct CountingDiscovery {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl McpToolDiscovery for CountingDiscovery {
+        async fn discover(
+            &self,
+            _server_url: &str,
+            _access_token: &str,
+        ) -> Result<Vec<SnapshotToolDraft>, crate::mcp_oauth::McpDiscoveryError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfigured_preset_is_not_registered_and_never_dials() {
+        let dir = TempDir::new().expect("临时目录");
+        let body = r#"{
+      "name": "astock-data",
+      "transport": "http",
+      "url_env": "ROOSTBOT_ASTOCK_MCP_URL",
+      "default_url": "http://127.0.0.1:9/mcp",
+      "expose": {"market": ["get_a_realtime"]}
+    }"#;
+        let preset = load_preset_with(&write(&dir, "off.json", body), |_| None).expect("合法预设");
+        assert!(!preset.is_configured());
+
+        let discovery = CountingDiscovery::default();
+        assert!(
+            register_preset(&preset, &discovery)
+                .await
+                .expect("未配置不是错误")
+                .is_none(),
+            "未配置 URL 不能注册"
+        );
+        let registry = attach_presets(
+            ToolRegistry::new(),
+            std::slice::from_ref(&preset),
+            &discovery,
+            false,
+        )
+        .await;
+        assert!(
+            registry.surface().specs().is_empty(),
+            "未配置 URL → 工具面里不能有预设工具"
+        );
+        assert_eq!(
+            discovery.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "未配置就不该拨号"
+        );
+    }
+
+    /// 14) 注册进工具面后可以真的调用：`tools/call` 发的是服务端原始工具名。
+    #[tokio::test]
+    async fn attached_tools_are_callable() {
+        let (url, fake) = fake_mcp::start(FAKE_EIGHT).await;
+        let dir = TempDir::new().expect("临时目录");
+        let body = format!(
+            r#"{{"name":"astock-data","transport":"http","default_url":"{url}","expose":{MARKET_SIX}}}"#
+        );
+        let preset =
+            load_preset_with(&write(&dir, "call.json", &body), |_| None).expect("合法预设");
+
+        let registry = attach_presets(ToolRegistry::new(), &[preset], &discovery(), true).await;
+        let surface = registry.surface();
+        let names: Vec<&str> = surface
+            .specs()
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect();
+        assert_eq!(names.len(), 6, "{names:?}");
+
+        let tool = registry
+            .get("astock-data__get_a_realtime")
+            .expect("工具已注册");
+        assert!(
+            tool.requires_approval(),
+            "MCP 工具是不透明外部动作，审批跟着走"
+        );
+        let output = tool
+            .call(&tool_ctx(), serde_json::json!({"symbol": "600519"}))
+            .await
+            .expect("调用成功");
+        assert!(output.content.contains("600519"), "{}", output.content);
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "一次调用 = 一次 tools/call");
+        assert_eq!(
+            calls[0]["name"], "get_a_realtime",
+            "发服务端原始名，不发折叠名"
+        );
+        assert_eq!(calls[0]["arguments"]["symbol"], "600519");
+    }
+
+    /// 15) 真资产 + 假 server 的 47 个工具：过滤后正好是 expose 的 8 个。
+    #[tokio::test]
+    async fn repo_asset_registers_eight_of_forty_seven() {
+        let (url, _fake) = fake_mcp::start(ALL_TOOLS).await;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/mcp/astock-data.json");
+        let preset = load_preset_with(&path, |name| {
+            (name == "ROOSTBOT_ASTOCK_MCP_URL").then(|| url.clone())
+        })
+        .expect("assets/mcp/astock-data.json 必须合法");
+        assert!(preset.is_configured(), "url_env 给了值 → 已配置");
+
+        let registration = register_preset(&preset, &discovery())
+            .await
+            .expect("注册成功")
+            .expect("已配置");
+        assert_eq!(
+            registration.tools.len(),
+            8,
+            "{:?}",
+            registration.tool_names()
+        );
+        assert_eq!(registration.filtered_out.len(), 47 - 8);
+        let names = registration.tool_names();
+        assert!(names.contains(&"astock-data__get_a_financials"));
+        assert!(names.contains(&"astock-data__get_a_financial_statements"));
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains("get_a_limit_up_pool"))
+        );
+    }
 }

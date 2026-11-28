@@ -190,6 +190,6 @@ ROOSTBOT_ASTOCK_MCP_URL=http://127.0.0.1:50052/mcp cargo test -p roostbot-api mc
 - **没有启动真实 Python sidecar 做端到端验证**（要求"不装依赖、不跑 e2e"）：
   `initialize` 的 `Mcp-Session-Id`、`isError` 形状都是读源码 + 假 server 覆盖的；
 - 没有给预设加健康检查 / 结果缓存：URL 配了但 sidecar 没起，每次装配工具面会等
-  一次 20s 超时（`HttpMcpDiscovery` 的 `DISCOVERY_TIMEOUT`）后降级；
+  一次 5s 超时（`PRESET_DISCOVERY_TIMEOUT`）后降级；
 - 没有把预设接进 `builtin_mcp.json` 的前端列表（预设不是"内置服务"，不做开关）；
 - 没有 MCP 结果的落盘（`> 256 KiB` 截断，`mcp_direct` 的 spill 路径尚未共用）。
