@@ -305,13 +305,13 @@ impl StreamBackend for RedisBackend {
     async fn refresh_lease(&self, shard: u32, owner: &str) -> Result<bool, StreamError> {
         let ttl_ms = i64::try_from(self.lease_ttl.as_millis()).unwrap_or(i64::MAX);
         let mut connection = self.connection();
-        let owned: i64 = redis::Script::new(LEASE_SCRIPT)
+        let won: i64 = redis::Script::new(LEASE_SCRIPT)
             .key(lease_key(shard))
             .arg(owner)
             .arg(ttl_ms)
             .invoke_async(&mut connection)
             .await?;
-        Ok(owned == 1)
+        Ok(won == 1)
     }
 
     async fn release_lease(&self, shard: u32, owner: &str) -> Result<(), StreamError> {

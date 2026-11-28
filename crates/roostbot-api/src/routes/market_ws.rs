@@ -43,8 +43,8 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::Method;
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -126,14 +126,20 @@ async fn stream_market_data(
     State(state): State<AppState>,
     Path(market): Path<String>,
     Query(query): Query<StreamQuery>,
-    upgrade: WebSocketUpgrade,
+    request: Request,
 ) -> Result<Response, ApiError> {
+    // 先校验部署能力与参数，**再**做 WebSocket 握手提取。
+    //
+    // 不把 `WebSocketUpgrade` 放进签名，是因为提取器在 handler 之前运行：
+    // 一个普通 GET 会先拿到提取器的 426，永远看不到这里更准确的 503
+    // `market_ws_unavailable` / 400 `symbols_required`。降级路径必须是
+    // "路由存在、部署没有推送"，而不是一个握手错误的泛化回应。
     let Some(service) = state.market_stream.clone() else {
         return Err(unavailable());
     };
     let market = normalize_market(&market)?;
     let max = service.config().max_symbols;
-    let symbols = parse_symbol_list(query.symbols.as_deref(), max).map_err(|()| {
+    let symbols = parse_symbol_list(query.symbols.as_deref(), max).map_err(|_| {
         ApiError::bad_request_with(json!({
             "code": "too_many_symbols",
             "message": format!("单条连接最多订阅 {max} 个 symbol"),
@@ -146,6 +152,18 @@ async fn stream_market_data(
             "message": "缺少 ?symbols=a,b（首帧订阅集合不能为空）",
         })));
     }
+    let (mut parts, _body) = request.into_parts();
+    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &state)
+        .await
+        .map_err(|rejection| ApiError::Structured {
+            status: StatusCode::UPGRADE_REQUIRED,
+            message: "WebSocket 握手无效".to_owned(),
+            detail: json!({
+                "code": "upgrade_required",
+                "message": "需要 WebSocket Upgrade 握手（Connection: Upgrade / Upgrade: websocket）",
+                "reason": rejection.to_string(),
+            }),
+        })?;
     Ok(upgrade.on_upgrade(move |socket| run_session(socket, service, market, symbols)))
 }
 
@@ -500,6 +518,25 @@ mod tests {
         }
     }
 
+    /// 与 `run_session` 一样在断开时释放兴趣（生产路径：会话返回 held →
+    /// unsubscribe → connection_closed）。用于连接生命周期用例。
+    fn start_managed_session(service: Arc<MarketStream>, symbols: Vec<String>) -> SessionHandle {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut sink = ChannelSink(out_tx);
+            let mut stream = ChannelStream(in_rx);
+            let held = session(&mut sink, &mut stream, &service, "stock", symbols).await;
+            service.unsubscribe_symbols(&held).await.unwrap();
+            Vec::new()
+        });
+        SessionHandle {
+            frames: out_rx,
+            input: in_tx,
+            task,
+        }
+    }
+
     async fn next_frame(handle: &mut SessionHandle) -> Value {
         let message = tokio::time::timeout(std::time::Duration::from_secs(1), handle.frames.recv())
             .await
@@ -596,7 +633,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut first = start_session(service.clone(), vec!["AAPL".to_owned()]);
+        let mut first = start_managed_session(service.clone(), vec!["AAPL".to_owned()]);
         assert_eq!(next_frame(&mut first).await["symbols"][0]["price"], 100.0);
         drop(first.input);
         first.task.await.unwrap();
@@ -607,13 +644,14 @@ mod tests {
             .store_snapshot(&snapshot("AAPL", 120.0))
             .await
             .unwrap();
-        let mut second = start_session(service.clone(), vec!["AAPL".to_owned()]);
+        let mut second = start_managed_session(service.clone(), vec!["AAPL".to_owned()]);
         let frame = next_frame(&mut second).await;
         assert_eq!(frame["type"], "snapshot");
         assert_eq!(frame["symbols"][0]["price"], 120.0);
         assert_eq!(service.watchers("AAPL").await.unwrap(), 1);
         drop(second.input);
         second.task.await.unwrap();
+        assert_eq!(service.watchers("AAPL").await.unwrap(), 0, "再次断开也释放");
     }
 
     #[tokio::test]

@@ -31,7 +31,8 @@ pub use config::StreamConfig;
 pub use error::StreamError;
 pub use service::MarketStream;
 pub use session::{
-    ClientMessage, PendingTicks, normalize_symbol, normalize_symbols, parse_symbol_list,
+    ClientMessage, PendingTicks, TooManySymbols, normalize_symbol, normalize_symbols,
+    parse_symbol_list,
 };
 pub use shard::{market_of, shard_of};
 pub use tick::{

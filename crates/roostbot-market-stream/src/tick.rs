@@ -73,8 +73,7 @@ impl MarketSnapshot {
         let market = row
             .get("market")
             .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| market_of(&symbol).to_owned());
+            .map_or_else(|| market_of(&symbol).to_owned(), str::to_owned);
         Self {
             symbol,
             market,
@@ -218,7 +217,7 @@ pub fn parse_snapshots(value: &Value, market: &str) -> Vec<MarketSnapshot> {
             continue;
         }
         if snapshot.market.is_empty() {
-            snapshot.market = market.to_owned();
+            market.clone_into(&mut snapshot.market);
         }
         out.push(snapshot);
     }

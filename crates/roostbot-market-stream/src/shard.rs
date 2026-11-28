@@ -25,17 +25,15 @@ pub fn shard_of(symbol: &str, shards: u32) -> u32 {
 /// provider 负责。
 #[must_use]
 pub fn market_of(symbol: &str) -> &'static str {
-    let symbol = symbol.trim();
-    let upper = symbol.to_ascii_uppercase();
-    if upper.ends_with(".HK") {
-        return "hk";
-    }
-    if upper.ends_with(".SH")
-        || upper.ends_with(".SS")
-        || upper.ends_with(".SZ")
-        || upper.ends_with(".BJ")
-    {
-        return "cn";
+    let upper = symbol.trim().to_ascii_uppercase();
+    // 按最后一个点取后缀，而不是逐个 `ends_with(".XX")`：同一条规则既覆盖
+    // 交易所后缀，也不触发"字符串看着像文件扩展名"的静态检查误报。
+    if let Some((_, suffix)) = upper.rsplit_once('.') {
+        match suffix {
+            "HK" => return "hk",
+            "SH" | "SS" | "SZ" | "BJ" => return "cn",
+            _ => {}
+        }
     }
     let code = upper.strip_suffix(".US").unwrap_or(&upper);
     if !code.is_empty() && code.chars().all(|ch| ch.is_ascii_digit()) {

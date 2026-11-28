@@ -81,11 +81,16 @@ pub fn normalize_symbols(symbols: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// `?symbols=` 超过单连接上限。一个具名错误而不是 `()`：调用方要把它翻译成
+/// 400 `too_many_symbols`，`Result<_, ()>` 会丢掉"为什么失败"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManySymbols;
+
 /// 解析 `?symbols=a,b,c`。
 ///
 /// # Errors
-/// 超过单连接上限时返回 `Err(())`；调用方翻译成 400。
-pub fn parse_symbol_list(raw: Option<&str>, max: usize) -> Result<Vec<String>, ()> {
+/// 超过单连接上限时返回 [`TooManySymbols`]；调用方翻译成 400。
+pub fn parse_symbol_list(raw: Option<&str>, max: usize) -> Result<Vec<String>, TooManySymbols> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
@@ -96,7 +101,7 @@ pub fn parse_symbol_list(raw: Option<&str>, max: usize) -> Result<Vec<String>, (
         .map(str::to_owned)
         .collect();
     if symbols.len() > max {
-        return Err(());
+        return Err(TooManySymbols);
     }
     Ok(normalize_symbols(&symbols))
 }
@@ -129,7 +134,10 @@ mod tests {
         assert_eq!(pending.len(), 2);
         let mut drained = pending.drain();
         drained.sort_by(|left, right| left.symbol.cmp(&right.symbol));
-        assert_eq!(drained[0].price, 2.0, "AAPL 只保留最新一条");
+        assert!(
+            (drained[0].price - 2.0).abs() < f64::EPSILON,
+            "AAPL 只保留最新一条"
+        );
         assert_eq!(drained[1].symbol, "MSFT");
         assert!(pending.is_empty());
     }

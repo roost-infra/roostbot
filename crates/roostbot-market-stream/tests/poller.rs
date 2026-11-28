@@ -218,11 +218,11 @@ async fn tick_prices_follow_the_upstream_snapshot() {
 
     provider.set_price(190.0);
     let first = service.poll_shard(0).await.unwrap();
-    assert_eq!(first[0].price, 190.0);
+    assert!((first[0].price - 190.0).abs() < f64::EPSILON);
 
     provider.set_price(191.5);
     let second = service.poll_shard(0).await.unwrap();
-    assert_eq!(second[0].price, 191.5);
+    assert!((second[0].price - 191.5).abs() < f64::EPSILON);
     assert!(second[0].seq > first[0].seq, "seq 单调");
     assert_eq!(second[0].previous_close, Some(191.0));
 }
