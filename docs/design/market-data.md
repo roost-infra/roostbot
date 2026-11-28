@@ -26,6 +26,7 @@
 | `GET /snapshots/stocks`、`/snapshots/indexes` | ✅ `stock/get` 批量（并发逐 symbol） |
 | `GET /snapshots/stocks/{symbol}` | ✅ 单行（契约要求直接回一行，不包 `snapshots`） |
 | `GET /intraday/{stocks\|indexes}/{symbol}` | ✅ `trends2/get`（1 分钟，按 `interval` 聚合） |
+| `GET /details/{stocks\|indexes}/{symbol}?limit=` | ✅ `details/get`（pushguest，逐笔成交；`limit` 默认 20、上限 100） |
 | `GET /daily/{stocks\|indexes}/{symbol}` | ✅ `kline/get`（`klt=101`，按 `from`/`to` 过滤） |
 | `GET /bars/{instrument}` | ✅ `kline/get`（schema → `klt`；4h 由 60m 聚合） |
 | `GET /search/stocks` | ✅ `suggest/get` |
@@ -52,13 +53,16 @@
 
 内层形状：
 
-- 快照批量：`{as_of, snapshots: [SnapshotData], count}`
+- 快照批量：`{as_of, snapshots: [SnapshotData], count}`（`SnapshotData` 里新增
+  `bids` / `asks` / `fund_flow` 三个可选块，见 §4.4 / §4.6；旧字段不变）
 - 快照单条：`SnapshotData` 本身
 - 分时 / 日线：`{symbol, name, currency, timezone, price_treatment, count, data: [Bar], cache?}`
 - K 线协议：`{series: {header, records}, page, cache}`
 - 搜索：`{query, results, count}`
 - 市场状态：`{market, afterHours, earlyHours, serverTime, timezone, exchanges, cn}`
 - 名称：`{names: {SYM: 名称}, count}`
+- 逐笔：`{symbol, as_of, count, volume_unit, details: [{time, time_iso, price, volume, side}]}`
+  （与快照同一套"对象摊平"信封，直接放在顶层）
 
 ### 时间字段
 
@@ -111,8 +115,37 @@
 | `as_of` | `f86` | × 1000（秒 → 毫秒） |
 | `currency` | `f107` | 0/1 → CNY，100/105/106/107 → USD，116 → HKD |
 | `asset_class` | 接口 kind | `equity` / `index` |
+| `bids` / `asks` | `f11`-`f20` / `f31`-`f40`（需 `f531` 组选择子） | 见 §4.4 |
+| `fund_flow` | `fflow/daykline/get` 的 `klines`（另一个端点） | 见 §4.6 |
 
 例：AAPL `f43=358700, f59=3` → `358.700`；沪深 300 `f43=406306, f59=2` → `4063.06`。
+
+### 4.4 盘口五档（`f531` + `f11`-`f40`）
+
+快照请求（`SNAPSHOT_FIELDS`）末尾带**组选择子 `f531`**：2026-11 本机 curl 实测，
+只请求 `f11`-`f40` 时 push2 返回空的 `data: {}`；带上 `f531` 才会把盘口一并
+返回（`f531` 本身没有值）。字段编号（同样本机实测，见
+`crates/roostbot-market/tests/fixtures/snapshot_600519_depth.json`）：
+
+| 档位 | 价格 | 量 | 档位 | 价格 | 量 |
+|---|---|---|---|---|---|
+| 买一 | `f19` | `f20` | 卖一 | `f39` | `f40` |
+| 买二 | `f17` | `f18` | 卖二 | `f37` | `f38` |
+| 买三 | `f15` | `f16` | 卖三 | `f35` | `f36` |
+| 买四 | `f13` | `f14` | 卖四 | `f33` | `f34` |
+| 买五 | `f11` | `f12` | 卖五 | `f31` | `f32` |
+
+- 响应字段：`bids: [{price, volume}]`、`asks: [{price, volume}]`，**数组下标 0 是
+  最近一档**（买一 / 卖一），各 5 档。
+- 单位：**价格 ÷ `10^f59`**（与现价同一套换算）；**量对 A 股是手、对港股是股**，
+  美股 / 指数没有盘口。
+  - 例：`1.600519` 买一 `f19=147232, f59=2` → `1472.32`，`f20=1` → 1 手。
+  - 例：`0.300663` 涨停：卖档全 0 → 只有 `bids`。
+- **整侧缺失就整块省略**：美股 / 指数（`f11`-`f40` 全 0 或 `"-"`）不返回
+  `bids` / `asks`，不填空数组（空数组会被读成"五档都是空的"）。
+- **单档缺失保留槽位**：某一档没有挂单（上游给 0）时该档是
+  `{price: null, volume: null}`，数组长度始终是 5，前端按下标对齐不会错位。
+
 
 ### 4.3 K 线 / 分时
 
@@ -123,6 +156,53 @@
   分钟 K 线（`klt=1/5/15/30/60`）的第一列同样带北京时间。
 - 按 `interval` 聚合：每个交易日从开盘起每 N 根合并（5m/15m/30m/1h/4h）。
   按交易日计数而不是按整点对齐，避免美股 09:30 开盘时第一根只剩半小时。
+
+### 4.5 逐笔成交（`details/get`）
+
+`GET https://pushguest.eastmoney.com/api/qt/stock/details/get?timil=1&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&fltt=2&ut=<公开 token>&pn=1&pz=<limit>&po=1&secid=<secid>`
+
+- `timil=1` 必传：不带它（或改用 `push2his`）时收盘后 `details` 是空数组。
+- `po=1` 是**最新在前**；本服务解析后按 `time` **升序**返回（图表 / 表格按正序读）。
+- `pz` 实测上限 100（150 起返回 0 条），所以 `limit` 夹在 `1..=100`，默认 20。
+- 每行是 `时间,价格,成交量,笔数,方向`：
+  - `时间` 只有 `HH:MM:SS`，**永远是北京时间**（美股 `22:30` = 美东开盘）；
+  - `价格` 已经按 `decimal` 格式化（`fltt=2`），**不再除 `10^f59`**；
+  - `成交量`：A 股是**手**，美股 / 港股是**股** → 响应里的 `volume_unit` 是
+    `lot` / `share`；
+  - `方向`：`1` 卖盘（`side: "sell"`）、`2` 买盘（`"buy"`）、`4` 中性（集合竞价，
+    `"neutral"`），其它值省略 `side`。
+- `time` 是 Unix 毫秒；**日期锚点**是同一标的快照的 `f86`（行情时间）：
+  在"锚点当天 ±1 天"里取不晚于锚点（+2 分钟容差）的那一天。这样周末（锚点仍是
+  上一个交易日）与美股跨零点（北京 22:30 → 次日 05:00）都能落到正确的交易日。
+- 当日没有成交（停牌 / 非交易日）返回 `count: 0` 的空数组，不是 404。
+
+### 4.6 资金流（`fflow/daykline/get`）
+
+`GET https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?lmt=1&klt=101&fields1=f1,f2,f3,f7&fields2=f51,...,f61&ut=<公开 token>&secid=<secid>`
+
+这是**快照之外的第二条请求**（`snapshots` 与单标的快照才会取；`/stocks/names`
+不取）。取最近一个交易日的一行：
+
+| 响应字段 | 上游列 | 含义 / 单位 |
+|---|---|---|
+| `main_net` | `f52` | 主力净流入净额，**元**（可为负） |
+| `small` | `f53` | 小单净流入净额，元 |
+| `medium` | `f54` | 中单净流入净额，元 |
+| `large` | `f55` | 大单净流入净额，元 |
+| `super_large` | `f56` | 超大单净流入净额，元 |
+| `main_net_percent` | `f57` | 主力净流入净占比，**百分数**（`-1.70` = -1.70%） |
+
+- 口径自洽：A 股 `main_net == large + super_large`，四类净额（小 / 中 / 大 / 超大）
+  闭合到 0（本机实测 `600519` / `000001.SZ` 均成立）。
+- **只对 A 股取**：东财对美股 / 港股也返回数字，但四类净额**不闭合**、占比与成交额
+  也对不上（口径未核实），指数则是成分股聚合——这些情况一律整块省略，不拿可疑
+  数字冒充资金流，也不填 0。
+- 六个值全 0（例如 `100.SPX`）按"没有数据"处理 → 省略 `fund_flow`。
+- 证据：`tests/fixtures/fundflow_600519.json`（A 股）与 `fundflow_aapl.json`
+  （美股）对比——A 股 `f53 + f54 == -f52`（四类净额闭合），美股 / 港股的
+  `f53` / `f54` 是**毛额**（与净额口径不同），所以不取。
+- 资金流请求失败（404 / 500 / 非 JSON）**不影响快照**：整块省略，且不记入上游
+  健康度（可选块不该把数据源判成 down）。
 
 ## 5. 缓存 / TTL / 降级
 
@@ -138,6 +218,7 @@
 | 快照 / 实时报价 | 5s |
 | 市场状态 | 15s |
 | 分时 / 盘中 K 线 | 30s |
+| 逐笔成交 | 10s |
 | 日线 / 日线 K 线 | 60s |
 | 搜索 | 30s |
 | 名称 | 1h |

@@ -38,6 +38,16 @@ pub const ROUTES: &[Route] = &[
     ),
     route(
         Method::GET,
+        "/api/v1/market-data/details/indexes/{symbol}",
+        || get(details_index),
+    ),
+    route(
+        Method::GET,
+        "/api/v1/market-data/details/stocks/{symbol}",
+        || get(details_stock),
+    ),
+    route(
+        Method::GET,
         "/api/v1/market-data/daily/stocks/{symbol}",
         || get(daily_stock),
     ),
@@ -147,6 +157,30 @@ async fn daily_stock(
         encode_segment(&symbol)
     );
     get_data(&state, path, query, Some(ttl::DAILY)).await
+}
+
+async fn details_index(
+    State(state): State<AppState>,
+    AxumPath(symbol): AxumPath<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, MarketError> {
+    let path = format!(
+        "/api/v1/market-data/details/indexes/{}",
+        encode_segment(&symbol)
+    );
+    get_data(&state, path, query, Some(ttl::SNAPSHOT)).await
+}
+
+async fn details_stock(
+    State(state): State<AppState>,
+    AxumPath(symbol): AxumPath<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, MarketError> {
+    let path = format!(
+        "/api/v1/market-data/details/stocks/{}",
+        encode_segment(&symbol)
+    );
+    get_data(&state, path, query, Some(ttl::SNAPSHOT)).await
 }
 
 async fn intraday_index(

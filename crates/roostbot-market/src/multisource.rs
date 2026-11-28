@@ -743,6 +743,16 @@ impl MarketProvider for SourceChain {
         self.primary.bars(instrument, query).await
     }
 
+    async fn details(
+        &self,
+        kind: InstrumentKind,
+        symbol: &str,
+        limit: u32,
+    ) -> Result<Value, MarketError> {
+        // 逐笔只有东财有（腾讯 / 新浪没有等价接口），和分时 / 日线一样走单源。
+        self.primary.details(kind, symbol, limit).await
+    }
+
     async fn search(&self, query: &str, limit: usize) -> Result<Value, MarketError> {
         self.primary.search(query, limit).await
     }

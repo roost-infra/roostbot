@@ -182,6 +182,22 @@ pub trait MarketProvider: Send + Sync + std::fmt::Debug {
     /// CMDP 渐进式 K 线。`data = {series: {header, records}, page, cache}`。
     async fn bars(&self, instrument: &str, query: &BarsQuery) -> Result<Value, MarketError>;
 
+    /// 逐笔成交。`data = {symbol, as_of, count, volume_unit, details: [{time,
+    /// price, volume, side?}]}`。
+    ///
+    /// `time` 是 Unix 毫秒（与 K 线的 `time` 同一单位），`side` 取
+    /// `sell` / `buy` / `neutral`，拿不到方向时省略。`volume_unit` 说明量的单位：
+    /// A 股是 `lot`（手），美股 / 港股是 `share`（股）。
+    ///
+    /// 当日没有成交（停牌 / 非交易日）时返回 `count: 0` 的空数组，**不是错误**；
+    /// 未知标的仍然是 [`MarketError::NotFound`]。
+    async fn details(
+        &self,
+        kind: InstrumentKind,
+        symbol: &str,
+        limit: u32,
+    ) -> Result<Value, MarketError>;
+
     /// 标的搜索。`data = {query, results: [...], count}`。
     async fn search(&self, query: &str, limit: usize) -> Result<Value, MarketError>;
 
