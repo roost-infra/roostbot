@@ -405,7 +405,7 @@ async fn wake_one(state: &AppState, wait: &RunWait) -> Result<WakeOutcome, ApiEr
     .await;
     match started {
         Ok(started) => Ok(WakeOutcome::Started(started.run_id)),
-        Err(ApiError::TurnInProgress { .. }) | Err(ApiError::TooManyRequests(_)) => {
+        Err(ApiError::TurnInProgress { .. } | ApiError::TooManyRequests(_)) => {
             Ok(WakeOutcome::Busy)
         }
         Err(err) => Err(err),

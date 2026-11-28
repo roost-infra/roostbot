@@ -194,7 +194,7 @@ pub async fn reap_stale(
             }
             Ok(_) => {}
             Err(err) => {
-                tracing::warn!(error = %err, "崩溃恢复唤醒 run_waits 失败（worker 会重试）")
+                tracing::warn!(error = %err, "崩溃恢复唤醒 run_waits 失败（worker 会重试）");
             }
         }
     }
