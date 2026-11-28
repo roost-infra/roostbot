@@ -158,7 +158,7 @@ function EarningsCalendarWidget({ instance }: WidgetRenderProps<EarningsConfig>)
   const todayStr = localDateStr(now);
   const toStr = localDateStr(now + windowDays * 86_400_000);
 
-  const { data: earnings = [], isLoading: loading } = useQuery<EarningsEntry[]>({
+  const { data: earnings = [], isLoading: loading, isError: calendarUnavailable } = useQuery<EarningsEntry[]>({
     queryKey: ['earnings-calendar', todayStr, toStr],
     queryFn: async () => {
       const result = await getEarningsCalendar({ from: todayStr, to: toStr });
@@ -314,6 +314,12 @@ function EarningsCalendarWidget({ instance }: WidgetRenderProps<EarningsConfig>)
                 ))}
               </tbody>
             </table>
+          ) : calendarUnavailable ? (
+            // 501/503：没有财报数据源。说"不可用"，不要说"最近没有财报"。
+            <div className="dash-empty">
+              <span>{t('common.featureOff.title')}</span>
+              <span>{t('dashboard.widgets.earningsCalendar.emptyHint', { days: windowDays })}</span>
+            </div>
           ) : upcoming.length === 0 ? (
             <div className="dash-empty">
               <span>{t('dashboard.widgets.earningsCalendar.empty')}</span>

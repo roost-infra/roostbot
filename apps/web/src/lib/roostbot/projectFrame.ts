@@ -212,6 +212,21 @@ function projectItem(frame: RoostbotFrameWithEvent, notification: string): Front
       return open ? [] : [commandOutput(item)];
     case 'sub_agent_result':
       return open ? [] : [workflowStatus(item)];
+    case 'artifact': {
+      // 图表标注（`chart_annotation`）靠这条实时事件增删：列表接口只负责
+      // 打开页面时的全量对齐。`todo_update` / `command_output` 已有自己的通道，
+      // 这里不重发（重复会把卡片画两遍）。
+      if (open) return [];
+      const artifactType = asString(item.artifact_type) ?? '';
+      if (artifactType === 'todo_update' || artifactType === 'command_output') return [];
+      if (!artifactType) return [];
+      return [{
+        event: 'artifact',
+        artifact_type: artifactType,
+        artifact_id: asString(item.artifact_id) ?? '',
+        payload: asRecord(item.payload),
+      } as unknown as FrontendEvent];
+    }
     default:
       // system_message / summary / compaction / series_marker 不进对话渲染
       // （内部归因事实）；未知类型同样静默（后端加变体是兼容变更）。

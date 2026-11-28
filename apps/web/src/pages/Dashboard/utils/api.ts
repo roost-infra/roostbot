@@ -504,7 +504,14 @@ export async function getEarningsCalendar({ from, to }: EarningsParams = {}): Pr
     const { data } = await api.get('/api/v1/calendar/earnings', { params });
     return data || { data: [], count: 0 };
   } catch (e: unknown) {
-    const err = e as { message?: string };
+    const err = e as {
+      message?: string;
+      response?: { status?: number; data?: { detail?: { code?: string } | string } };
+    };
+    // 501/503 是"这个能力没有数据源"，不是"最近没有财报"：空数组会让用户
+    // 以为财报日历正常但恰好没安排。抛出去，让调用方显式显示不可用。
+    const status = err.response?.status;
+    if (status === 501 || status === 503) throw e;
     console.error('[API] getEarningsCalendar failed:', err?.message);
     return { data: [], count: 0 };
   }
