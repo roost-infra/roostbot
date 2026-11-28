@@ -106,13 +106,13 @@ mod tests {
         }
     }
 
-    async fn store() -> MemoryChartAnnotationStore {
+    fn store() -> MemoryChartAnnotationStore {
         MemoryChartAnnotationStore::new()
     }
 
     #[tokio::test]
     async fn upsert_then_list_for_chart_round_trips_the_payload() {
-        let store = store().await;
+        let store = store();
         let ws = workspace();
         let saved = store
             .upsert(annotation(
@@ -134,7 +134,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_with_same_id_overwrites_instead_of_duplicating() {
-        let store = store().await;
+        let store = store();
         let ws = workspace();
         let mut row = annotation(ws, "GOOGL:1day", "GOOGL", "1day", json!({"v": 1}));
         let id = row.annotation_id;
@@ -150,7 +150,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_for_workspace_filters_by_symbol_and_sorts_by_chart() {
-        let store = store().await;
+        let store = store();
         let ws = workspace();
         store
             .upsert(annotation(ws, "NVDA:1day", "NVDA", "1day", json!({})))
@@ -179,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_only_touches_the_named_chart_and_workspace() {
-        let store = store().await;
+        let store = store();
         let mine = workspace();
         let other = workspace();
         let keep = annotation(mine, "GOOGL:1day", "GOOGL", "1day", json!({}));
@@ -211,7 +211,7 @@ mod tests {
 
     #[tokio::test]
     async fn clear_empties_only_one_chart() {
-        let store = store().await;
+        let store = store();
         let ws = workspace();
         store
             .upsert(annotation(ws, "GOOGL:1day", "GOOGL", "1day", json!({})))

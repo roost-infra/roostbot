@@ -723,9 +723,9 @@ mod tests {
         let id = computer_id.to_string();
 
         // 直接落一条 11 分钟前活动的 control（模拟前端一直没动）。
-        let stale_activity = (Utc::now() - chrono::Duration::minutes(11))
+        let activity_at = (Utc::now() - chrono::Duration::minutes(11))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let stale = state
+        let stale_session = state
             .stores
             .desktop
             .create(NewDesktopSession {
@@ -733,8 +733,8 @@ mod tests {
                 computer_id,
                 user_id: "user-alice".to_owned(),
                 role: DesktopRole::Control,
-                started_at: stale_activity.clone(),
-                last_activity_at: stale_activity,
+                started_at: activity_at.clone(),
+                last_activity_at: activity_at,
                 ticket_hash: "stale".to_owned(),
                 ticket_expires_at: now_rfc3339(),
             })
@@ -749,10 +749,10 @@ mod tests {
         let history = service.list_sessions("user-alice", &id).await.unwrap();
         let ended = history
             .iter()
-            .find(|session| session.session_id == stale.session_id.to_string())
+            .find(|session| session.session_id == stale_session.session_id.to_string())
             .unwrap();
         assert_eq!(ended.end_reason.as_deref(), Some("idle_timeout"));
-        assert_eq!(ended.ended_at.is_some(), true);
+        assert!(ended.ended_at.is_some());
         let active = history
             .iter()
             .filter(|session| session.ended_at.is_none())

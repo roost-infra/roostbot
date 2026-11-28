@@ -315,15 +315,12 @@ fn decode(raw: &str) -> String {
         match bytes[index] {
             b'%' if index + 2 < bytes.len() => {
                 let hex = &raw[index + 1..index + 3];
-                match u8::from_str_radix(hex, 16) {
-                    Ok(byte) => {
-                        out.push(byte);
-                        index += 3;
-                    }
-                    Err(_) => {
-                        out.push(bytes[index]);
-                        index += 1;
-                    }
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
                 }
             }
             b'+' => {

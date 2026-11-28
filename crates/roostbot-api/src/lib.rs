@@ -3,6 +3,25 @@
 //! 契约提醒：前端未动，所以**错误体必须是 `{"detail": …}`**，SSE 帧必须带 `id`，
 //! 新建类接口在响应头回 `Content-Location`。这些都在 `error.rs` 与 `routes/` 里。
 
+#![allow(
+    // 这一层大量函数是 HTTP 协议/请求形状的直译（参数多、分支同形、按值收再转手），
+    // pedantic 的"更函数式写法"提醒会把对照关系打散；逻辑类 lint 仍然生效。
+    clippy::too_many_arguments,
+    clippy::items_after_statements,
+    clippy::similar_names,
+    clippy::option_option,
+    clippy::cast_possible_wrap,
+    clippy::needless_pass_by_value,
+    clippy::match_same_arms,
+    clippy::wildcard_enum_match_arm,
+    clippy::map_clone,
+    clippy::unused_self,
+    clippy::format_push_string,
+    clippy::ref_option,
+    clippy::case_sensitive_file_extension_comparisons,
+    clippy::used_underscore_binding
+)]
+
 pub mod admission;
 pub mod agent_tools;
 pub mod approval_broker;

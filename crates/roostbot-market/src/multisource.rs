@@ -544,6 +544,7 @@ impl SourceChain {
 
     /// 东财 provider 由调用方注入（复用它的配置 / 缓存）。
     #[must_use]
+    #[allow(clippy::needless_pass_by_value)] // config 按值收下并整体存入 Self
     pub fn with_primary(
         primary: Arc<EastmoneyProvider>,
         transport: Arc<dyn HttpTransport>,

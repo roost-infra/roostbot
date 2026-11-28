@@ -218,7 +218,10 @@ async fn member_views(state: &AppState, room_id: Uuid) -> Result<Vec<RoomMemberV
         // 软删的 bot 不再出现（成员行保留，视图跳过）。
         if let Some(bot) = state.stores.bots.get_bot(bot_id).await? {
             let avatar = if bot.avatar.is_null()
-                || bot.avatar.as_object().is_some_and(|map| map.is_empty())
+                || bot
+                    .avatar
+                    .as_object()
+                    .is_some_and(serde_json::Map::is_empty)
             {
                 serde_json::Value::Null
             } else {

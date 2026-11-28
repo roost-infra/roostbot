@@ -227,15 +227,14 @@ impl AgentToolGates {
         let mut disabled = BTreeSet::new();
         if let Some(raw) = configured {
             for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                match AgentToolFamily::parse(token) {
-                    Some(family) => {
-                        disabled.insert(family);
-                    }
-                    None => tracing::warn!(
+                if let Some(family) = AgentToolFamily::parse(token) {
+                    disabled.insert(family);
+                } else {
+                    tracing::warn!(
                         token,
                         env = DISABLED_ENV,
                         "未知的能力族，忽略（可用：knowledge / rooms / artifacts）"
-                    ),
+                    );
                 }
             }
         }
@@ -1170,9 +1169,7 @@ mod tests {
         ) -> Result<Value, AgentToolError> {
             self.calls.lock().expect("锁未被毒化").push(format!(
                 "post_to_room:{user_id}:{thread_id}:{run_id}:{}:{}:{content}",
-                turn_id
-                    .map(|turn| turn.to_string())
-                    .unwrap_or_else(|| "-".to_owned()),
+                turn_id.map_or_else(|| "-".to_owned(), |turn| turn.to_string()),
                 room_id.unwrap_or("")
             ));
             self.take_error()?;

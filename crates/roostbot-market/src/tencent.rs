@@ -197,10 +197,8 @@ fn market_of_key(key: &str) -> u32 {
         105
     } else if key.starts_with("hk") {
         116
-    } else if key.starts_with("sz") {
-        0
     } else {
-        1
+        u32::from(!key.starts_with("sz"))
     }
 }
 

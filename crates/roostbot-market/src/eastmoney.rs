@@ -372,7 +372,7 @@ impl EastmoneyProvider {
         }
         let resolved = self.search_secid(&symbol).await?;
         self.secids.insert(key, resolved.clone());
-        resolved.ok_or_else(|| MarketError::NotFound { symbol })
+        resolved.ok_or(MarketError::NotFound { symbol })
     }
 
     /// 搜索接口反查 secid；没有命中返回 `Ok(None)`（由调用方转成 NotFound）。
@@ -825,6 +825,8 @@ impl EastmoneyProvider {
         ))
     }
 
+    // 参数是上游协议的直译（secid/instrument/query/…），拆结构体反而更难对照。
+    #[allow(clippy::too_many_arguments)]
     async fn bars_inner(
         &self,
         secid: &SecId,
@@ -1007,19 +1009,14 @@ impl EastmoneyProvider {
         let today = Utc::now().with_timezone(&tz).date_naive();
         let days = from
             .and_then(|raw| NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok())
-            .map(|date| {
+            .map_or(DEFAULT_DAILY_DAYS, |date| {
                 u32::try_from((today - date).num_days().max(0))
                     .unwrap_or(MAX_DAILY_DAYS)
                     .saturating_add(2)
             })
-            .unwrap_or(DEFAULT_DAILY_DAYS)
             .clamp(1, MAX_DAILY_DAYS);
-        let key = format!(
-            "native:daily:{}:{}:{}",
-            secid.as_id(),
-            days,
-            format!("{}-{}", from.unwrap_or(""), to.unwrap_or(""))
-        );
+        let range = format!("{}-{}", from.unwrap_or(""), to.unwrap_or(""));
+        let key = format!("native:daily:{}:{}:{}", secid.as_id(), days, range);
         let secid_owned = secid.clone();
         let symbol_owned = normalize_symbol(symbol);
         self.cached(&key, self.config.daily_ttl, tz, || async {
@@ -1674,10 +1671,10 @@ fn infer_kind(raw: &str) -> InstrumentKind {
             _ => InstrumentKind::Stock,
         };
     }
-    if symbol.chars().all(|ch| ch.is_ascii_digit()) {
-        if symbol.starts_with("399") || symbol.starts_with("899") || symbol.starts_with("000") {
-            return InstrumentKind::Index;
-        }
+    if symbol.chars().all(|ch| ch.is_ascii_digit())
+        && (symbol.starts_with("399") || symbol.starts_with("899") || symbol.starts_with("000"))
+    {
+        return InstrumentKind::Index;
     }
     InstrumentKind::Stock
 }

@@ -1253,8 +1253,10 @@ pub(crate) async fn publish_workspace_path(
         let name = name
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path.as_str()).to_owned());
+            .map_or_else(
+                || path.rsplit('/').next().unwrap_or(path.as_str()).to_owned(),
+                str::to_owned,
+            );
         let artifact = NewArtifact {
             id: Uuid::now_v7(),
             workspace_id: workspace.id.as_uuid(),

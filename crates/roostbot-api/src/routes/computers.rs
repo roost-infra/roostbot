@@ -918,7 +918,7 @@ mod tests {
             app,
             "alice",
             Method::POST,
-            &format!("/api/v1/computers/{}/browser-quality", computer_id),
+            &format!("/api/v1/computers/{computer_id}/browser-quality"),
             None,
         )
         .await;

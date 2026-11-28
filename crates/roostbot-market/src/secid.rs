@@ -116,7 +116,6 @@ pub fn secid_from_suffix(raw: &str) -> Option<SecId> {
         "SH" | "SS" => 1,
         "SZ" | "BJ" => 0,
         "HK" => 116,
-        "US" => return None,
         _ => return None,
     };
     Some(SecId {
@@ -134,19 +133,9 @@ pub fn secid_from_numeric(kind: InstrumentKind, raw: &str) -> Option<SecId> {
     }
     let market = match kind {
         InstrumentKind::Index => {
-            if symbol.starts_with("399") || symbol.starts_with("899") {
-                0
-            } else {
-                1
-            }
+            u32::from(!(symbol.starts_with("399") || symbol.starts_with("899")))
         }
-        InstrumentKind::Stock => {
-            if symbol.starts_with(['6', '9', '5']) {
-                1
-            } else {
-                0
-            }
-        }
+        InstrumentKind::Stock => u32::from(symbol.starts_with(['6', '9', '5'])),
     };
     Some(SecId {
         market,
@@ -186,6 +175,8 @@ impl SecIdCache {
     }
 
     /// `Some(Some(secid))` = 命中；`Some(None)` = 负缓存命中；`None` = 未命中。
+    // 三态是刻意的：负缓存命中（确认不存在）必须与"未查过"区分开。
+    #[allow(clippy::option_option)]
     pub(crate) fn get(&self, key: &str) -> Option<Option<SecId>> {
         let mut entries = self.entries.lock().ok()?;
         match entries.get(key) {

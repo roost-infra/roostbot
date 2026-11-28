@@ -1334,9 +1334,7 @@ mod tests {
         )
         .await
         .expect("add");
-        let AgentEvent::Artifact { payload, .. } = &add.events[0] else {
-            panic!("add 应发 Artifact 事件");
-        };
+        #[allow(clippy::items_after_statements)] // 只服务本用例的 payload 键集合断言
         fn keys(value: &Value) -> Vec<&str> {
             let mut keys: Vec<&str> = value
                 .as_object()
@@ -1347,6 +1345,9 @@ mod tests {
             keys.sort_unstable();
             keys
         }
+        let AgentEvent::Artifact { payload, .. } = &add.events[0] else {
+            panic!("add 应发 Artifact 事件");
+        };
         assert_eq!(
             keys(payload),
             [

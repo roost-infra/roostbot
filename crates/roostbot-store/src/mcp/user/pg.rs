@@ -497,6 +497,7 @@ impl UserMcpStore for PgUserMcpStore {
                to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
                to_char(expires_at at time zone 'UTC', {RFC3339_SQL}) as expires_at"
         );
+        #[allow(clippy::items_after_statements)] // 行类型只服务这一条查询，就地声明更好读
         #[derive(sqlx::FromRow)]
         struct PendingRow {
             state: String,

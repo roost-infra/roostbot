@@ -382,7 +382,7 @@ impl Tool for GetQuote {
             })
             .await?;
         let (summary, artifact) = quote_summary(&reply, parsed.market, &symbols);
-        Ok(output(summary, artifact))
+        Ok(output(&summary, &artifact))
     }
 }
 
@@ -455,7 +455,7 @@ impl Tool for GetDailyPrices {
             })
             .await?;
         let (summary, artifact) = daily_summary(&reply, parsed.market, &symbol, days as usize);
-        Ok(output(summary, artifact))
+        Ok(output(&summary, &artifact))
     }
 }
 
@@ -501,7 +501,7 @@ impl Tool for GetMarketOverview {
             .await;
         let status = self.rpc.fetch(MarketRequest::MarketStatus).await;
         let (summary, artifact) = overview_summary(indexes, status)?;
-        Ok(output(summary, artifact))
+        Ok(output(&summary, &artifact))
     }
 }
 
@@ -580,7 +580,7 @@ fn days_back(days: u32) -> Option<String> {
 // ---------------------------------------------------------------- 摘要 / artifact
 
 /// `content = {summary, artifact}`，`preview` = 摘要的第一条数据行。
-fn output(summary: String, artifact: Value) -> ToolOutput {
+fn output(summary: &str, artifact: &Value) -> ToolOutput {
     let preview = summary
         .lines()
         .map(str::trim)

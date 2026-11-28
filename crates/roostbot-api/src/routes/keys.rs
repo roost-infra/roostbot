@@ -313,28 +313,27 @@ pub async fn test_key(
         })));
     }
 
-    let base_url = match body
+    let base_url = if let Some(url) = body
         .base_url
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
     {
-        Some(url) => validate_base_url(url)?,
-        None => {
-            let configured = state
-                .catalog
-                .provider_base_url(&provider)
-                .map(str::trim)
-                .filter(|url| !url.is_empty());
-            let Some(url) = configured else {
-                // 已知 provider 但部署没配地址：这是部署状态，不是用户的错。
-                return Err(ApiError::service_unavailable_with(json!({
-                    "code": "provider_unconfigured",
-                    "provider": provider,
-                })));
-            };
-            validate_base_url(url)?
-        }
+        validate_base_url(url)?
+    } else {
+        let configured = state
+            .catalog
+            .provider_base_url(&provider)
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        let Some(url) = configured else {
+            // 已知 provider 但部署没配地址：这是部署状态，不是用户的错。
+            return Err(ApiError::service_unavailable_with(json!({
+                "code": "provider_unconfigured",
+                "provider": provider,
+            })));
+        };
+        validate_base_url(url)?
     };
 
     let model = state

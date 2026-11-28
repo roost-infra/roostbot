@@ -550,7 +550,7 @@ pub async fn oauth_callback(
         .mcp_user
         .claim_pending_oauth(oauth_state)
         .await
-        .map_err(|err| McpError::from(err))?
+        .map_err(McpError::from)?
     else {
         return Err(state_invalid());
     };
@@ -635,7 +635,7 @@ pub async fn oauth_callback(
     oauth.token_type = Some(bundle.token_type.clone());
     oauth.scope = bundle.scope.clone().or_else(|| client.scope.clone());
     oauth.connected_at = Some(now_rfc3339());
-    oauth.expires_at = bundle.expires_in.map(|seconds| expiry_rfc3339(seconds));
+    oauth.expires_at = bundle.expires_in.map(expiry_rfc3339);
     let provider_config = write_oauth(&server.provider_config, &oauth);
     state
         .stores
@@ -714,7 +714,7 @@ pub async fn refresh_schemas(
         )
         .await
         .map_err(exchange_failed)?;
-        access_token = bundle.access_token.clone();
+        access_token.clone_from(&bundle.access_token);
         oauth.access_token = Some(seal_secret(&state, &bundle.access_token)?);
         if let Some(new_refresh) = bundle.refresh_token.as_deref() {
             oauth.refresh_token = Some(seal_secret(&state, new_refresh)?);

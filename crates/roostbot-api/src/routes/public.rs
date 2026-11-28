@@ -97,8 +97,7 @@ async fn active_link(state: &AppState, token: &str) -> Result<ShareLink, ApiErro
     // 其它权限位，写权限绝不会因为漏判而被匿名面接受。
     if !link
         .permissions()
-        .iter()
-        .any(|permission| *permission == roostbot_store::SHARE_PERMISSION_READ)
+        .contains(&roostbot_store::SHARE_PERMISSION_READ)
     {
         return Err(not_found());
     }

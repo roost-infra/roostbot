@@ -1016,7 +1016,7 @@ async fn chart_annotations_list_by_symbol_starts_empty() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{list}");
-    assert_eq!(list["workspace_id"], workspace_id.to_string());
+    assert_eq!(list["workspace_id"], workspace_id.clone());
     assert_eq!(list["charts"].as_array().map(Vec::len), Some(0));
 }
 

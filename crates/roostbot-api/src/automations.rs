@@ -147,7 +147,7 @@ impl AutomationExecutor for ThreadTurnExecutor {
                     automation.user_id.clone(),
                     automation.instruction.clone(),
                 );
-                start.model = automation.llm_model.clone();
+                start.model.clone_from(&automation.llm_model);
                 start
             },
             roostbot_telemetry::RunSource::Automation,

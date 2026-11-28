@@ -130,15 +130,15 @@ fn principal(user_id: &str) -> Principal {
 /// **先看状态码**：路由层对"不存在 / 不属于当前用户"用的是两种形状（`NotFound`
 /// 与 `Structured{404}`，后者带对象 detail），按变体匹配会漏掉一半。状态码是
 /// HTTP 面已经收敛好的唯一分类，工具直接沿用。
-fn map_api(err: ApiError) -> AgentToolError {
+fn map_api(err: &ApiError) -> AgentToolError {
     let message = err.to_string();
     match err.status().as_u16() {
         // 不区分"不存在"与"无权"：不泄露存在性。
         404 => AgentToolError::NotOwned("线程 / 工作区不存在或不属于当前用户".to_owned()),
         401 | 403 => AgentToolError::Forbidden(message),
         400 | 422 => AgentToolError::InvalidArgs(message),
-        409 => AgentToolError::Failed(message),
         429 | 500..=599 => AgentToolError::Unavailable(message),
+        // 409（冲突）以及其余状态码：按"失败"回给模型，附原文。
         _ => AgentToolError::Failed(message),
     }
 }
@@ -149,7 +149,10 @@ fn map_bot_store(err: roostbot_store::BotStoreError) -> AgentToolError {
             AgentToolError::NotFound("房间资源不存在".to_owned())
         }
         roostbot_store::BotStoreError::Conflict(message) => AgentToolError::Failed(message),
-        other => AgentToolError::Unavailable(other.to_string()),
+        // 其余变体（当前只有 Unavailable）一律按"服务不可用"回给模型。
+        other @ roostbot_store::BotStoreError::Unavailable(_) => {
+            AgentToolError::Unavailable(other.to_string())
+        }
     }
 }
 
@@ -160,7 +163,7 @@ fn map_bot(err: BotError) -> AgentToolError {
         BotError::BadRequest(_) => AgentToolError::InvalidArgs("房间参数非法".to_owned()),
         BotError::Conflict(_) => AgentToolError::Failed("房间状态冲突".to_owned()),
         BotError::Unavailable(_) => AgentToolError::Unavailable("房间服务暂不可用".to_owned()),
-        BotError::Api(err) => map_api(err),
+        BotError::Api(err) => map_api(&err),
     }
 }
 
@@ -179,7 +182,7 @@ fn map_artifact(err: ArtifactError) -> AgentToolError {
         | ArtifactError::GrantReadOnly
         | ArtifactError::GrantExpiry
         | ArtifactError::InvalidAfter => AgentToolError::Failed("制品请求非法".to_owned()),
-        ArtifactError::Api(err) => map_api(err),
+        ArtifactError::Api(err) => map_api(&err),
     }
 }
 
@@ -216,7 +219,7 @@ impl ThreadStatusService for ApiThreadStatus {
             AxumPath(thread_id.to_string()),
         )
         .await
-        .map_err(map_api)?;
+        .map_err(|err| map_api(&err))?;
 
         // 当前模型：线程设置是唯一事实（POST 起跑时写入）。
         let thread = state
@@ -259,7 +262,7 @@ impl ThreadStatusService for ApiThreadStatus {
         // 上下文 token 估算：与压缩钩子同一套估算函数（不是计费口径）。
         let (history, turn_index) = crate::conversation::load_history(state, thread_id)
             .await
-            .map_err(map_api)?;
+            .map_err(|err| map_api(&err))?;
         status["current_model"] = json!(model);
         status["context_tokens_estimated"] =
             json!(roostbot_compaction::estimate_messages_tokens(&history));
@@ -279,7 +282,7 @@ impl ThreadStatusService for ApiThreadStatus {
         let principal = principal(user_id);
         crate::routes::thread_lifecycle::owned_thread_id(&self.state, &principal, &thread_id)
             .await
-            .map_err(map_api)?;
+            .map_err(|err| map_api(&err))?;
 
         let wakeup = self
             .state
@@ -332,7 +335,7 @@ impl KnowledgeService for ApiKnowledge {
             }),
         )
         .await
-        .map_err(map_api)?;
+        .map_err(|err| map_api(&err))?;
         Ok(value)
     }
 
@@ -343,7 +346,7 @@ impl KnowledgeService for ApiKnowledge {
             AxumPath(path.to_owned()),
         )
         .await
-        .map_err(map_api)?;
+        .map_err(|err| map_api(&err))?;
         Ok(value)
     }
 
@@ -356,7 +359,7 @@ impl KnowledgeService for ApiKnowledge {
         let principal = principal(user_id);
         let workspace = ensure_home_workspace(&self.state, &principal)
             .await
-            .map_err(map_api)?;
+            .map_err(|err| map_api(&err))?;
         let target = knowledge_path(path);
         // 复用文件写入接口：同一套路径校验 + 工作区变更事件（UI 能刷新）。
         let Json(written) = crate::routes::files::write_file(
@@ -370,7 +373,7 @@ impl KnowledgeService for ApiKnowledge {
             }),
         )
         .await
-        .map_err(map_api)?;
+        .map_err(|err| map_api(&err))?;
         Ok(json!({
             "root": "knowledge",
             "path": path.trim().trim_matches('/'),
@@ -393,7 +396,7 @@ impl KnowledgeService for ApiKnowledge {
             }),
         )
         .await
-        .map_err(map_api)?;
+        .map_err(|err| map_api(&err))?;
         Ok(value)
     }
 }
@@ -599,7 +602,7 @@ impl ApiArtifacts {
     ) -> Result<(roostbot_core::WorkspaceId, Workspace), AgentToolError> {
         crate::routes::thread_lifecycle::owned_thread_id(&self.state, principal, &thread_id)
             .await
-            .map_err(map_api)?;
+            .map_err(|err| map_api(&err))?;
         let thread = self
             .state
             .stores
@@ -610,7 +613,7 @@ impl ApiArtifacts {
             .ok_or_else(|| AgentToolError::NotOwned("线程不存在或不属于当前用户".to_owned()))?;
         let workspace = workspace_for(&self.state, principal, &thread.workspace_id.to_string())
             .await
-            .map_err(map_api)?;
+            .map_err(|err| map_api(&err))?;
         Ok((thread.workspace_id, workspace))
     }
 }

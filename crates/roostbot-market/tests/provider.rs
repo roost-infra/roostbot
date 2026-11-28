@@ -523,8 +523,7 @@ async fn details_limit_is_clamped_and_forwarded() {
         let url = transport
             .urls()
             .into_iter()
-            .filter(|url| url.contains("details/get"))
-            .next_back()
+            .rfind(|url| url.contains("details/get"))
             .expect("发过逐笔请求");
         assert!(url.contains(expected), "limit={limit} url={url}");
     }
