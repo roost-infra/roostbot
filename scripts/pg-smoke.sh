@@ -215,7 +215,7 @@ done
 if [[ -z "$MISSING" ]]; then
     pass "$MIG_COUNT 个迁移全部 apply（基线 1..7 齐全）：$MIG_DETAIL"
 else
-    fail "迁移清单缺少版本:$MISSING（实际 count=$MIG_COUNT versions=$MIG_VERSIONS）"
+    fail "迁移清单缺少版本:${MISSING}（实际 count=$MIG_COUNT versions=${MIG_VERSIONS}）"
 fi
 
 TABLES=$(sql "select string_agg(tablename, ',' order by tablename) from pg_tables where schemaname='public' and tablename <> '_sqlx_migrations'")
@@ -248,7 +248,7 @@ done
 if [[ -z "$MISSING_TABLES" ]]; then
     pass "业务表齐全（$(echo $REQUIRED_TABLES | wc -w | tr -d ' ') 张）"
 else
-    fail "缺少表：$MISSING_TABLES（实际: $TABLES）"
+    fail "缺少表：${MISSING_TABLES}（实际: ${TABLES}）"
     fail "表清单不符合预期：$TABLES"
 fi
 
@@ -292,9 +292,9 @@ WS_CODE=$(curl -s -o "$TMP_DIR/ws.json" -w '%{http_code}' -X POST "http://127.0.
     -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"smoke"}')
 WS_ID=$(jget "$TMP_DIR/ws.json" id 2>/dev/null || true)
 if [[ "$WS_CODE" == "201" && -n "$WS_ID" && "$(jget "$TMP_DIR/ws.json" name)" == "smoke" ]]; then
-    pass "POST /workspaces → $WS_CODE，id=$WS_ID，root_path=$(jget "$TMP_DIR/ws.json" root_path)"
+    pass "POST /workspaces → ${WS_CODE}，id=${WS_ID}，root_path=$(jget "$TMP_DIR/ws.json" root_path)"
 else
-    fail "POST /workspaces → $WS_CODE：$(cat "$TMP_DIR/ws.json")"
+    fail "POST /workspaces → ${WS_CODE}：$(cat "$TMP_DIR/ws.json")"
 fi
 
 curl -s -o "$TMP_DIR/wslist.json" "http://127.0.0.1:${API_PORT}/api/v1/workspaces" -H "$AUTH"
@@ -338,9 +338,9 @@ MSG_CODE=$(curl -s -o "$TMP_DIR/msg1.json" -D "$TMP_DIR/msg1.hdr" -w '%{http_cod
     -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"你好"}')
 RUN1=$(jget "$TMP_DIR/msg1.json" run_id 2>/dev/null || true)
 if [[ "$MSG_CODE" == "202" && -n "$RUN1" ]] && grep -qi "^content-location: /api/v1/runs/${RUN1}" "$TMP_DIR/msg1.hdr"; then
-    pass "POST messages（第一轮）→ 202，run_id=$RUN1，Content-Location 正确"
+    pass "POST messages（第一轮）→ 202，run_id=${RUN1}，Content-Location 正确"
 else
-    fail "POST messages（第一轮）→ $MSG_CODE，body=$(cat "$TMP_DIR/msg1.json")"
+    fail "POST messages（第一轮）→ ${MSG_CODE}，body=$(cat "$TMP_DIR/msg1.json")"
 fi
 
 for _ in $(seq 1 40); do
@@ -371,9 +371,9 @@ MSG2_CODE=$(curl -s -o "$TMP_DIR/msg2.json" -w '%{http_code}' \
     -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"第二轮"}')
 RUN2=$(jget "$TMP_DIR/msg2.json" run_id 2>/dev/null || true)
 if [[ "$MSG2_CODE" == "202" && -n "$RUN2" ]]; then
-    pass "POST messages（第二轮）→ 202，run_id=$RUN2（线程已存在，复用）"
+    pass "POST messages（第二轮）→ 202，run_id=${RUN2}（线程已存在，复用）"
 else
-    fail "POST messages（第二轮）→ $MSG2_CODE：$(cat "$TMP_DIR/msg2.json")"
+    fail "POST messages（第二轮）→ ${MSG2_CODE}：$(cat "$TMP_DIR/msg2.json")"
 fi
 for _ in $(seq 1 40); do
     curl -s -o "$TMP_DIR/run2.json" "http://127.0.0.1:${API_PORT}/api/v1/runs/${RUN2}" -H "$AUTH"
@@ -410,7 +410,7 @@ DB_ITEMS=$(sql "select count(*) || '/' || min(seq) || '/' || max(seq) from items
 if [[ "$DB_ITEMS" == "5/1/5" ]]; then
     pass "items 表实际落了 5 条（会话 system + 2 轮 user/agent）、seq 1..5 无空洞"
 else
-    fail "items 表落库不符合预期（count/min/max = $DB_ITEMS）"
+    fail "items 表落库不符合预期（count/min/max = ${DB_ITEMS}）"
 fi
 
 THREAD_WS1=$(jget "$TMP_DIR/thread.json" thread.workspace_id)
@@ -419,7 +419,7 @@ THREAD_WS2=$(jget "$TMP_DIR/thread2.json" thread.workspace_id)
 if [[ "$THREAD_WS1" == "$THREAD_WS2" ]]; then
     pass "thread.workspace_id 两次读取稳定：$THREAD_WS1"
 else
-    warn "thread.workspace_id 每次读取都变（$THREAD_WS1 → $THREAD_WS2）：列是 NULL，读侧用 WorkspaceId::now() 兜底"
+    warn "thread.workspace_id 每次读取都变（$THREAD_WS1 → ${THREAD_WS2}）：列是 NULL，读侧用 WorkspaceId::now() 兜底"
 fi
 if [[ "$(sql "select count(*) from threads where id='${THREAD}' and workspace_id is null")" == "1" ]]; then
     warn "threads.workspace_id 落库为 NULL（POST /threads 接口还没做，ThreadRepo::upsert 不写该列）"
@@ -437,7 +437,7 @@ BOT_ID=$(jget "$TMP_DIR/bot.json" bot_id 2>/dev/null || true)
 if [[ "$BOT_CODE" == "201" && -n "$BOT_ID" ]]; then
     pass "POST /bots → 201，id=$BOT_ID"
 else
-    fail "POST /bots → $BOT_CODE：$(cat "$TMP_DIR/bot.json")"
+    fail "POST /bots → ${BOT_CODE}：$(cat "$TMP_DIR/bot.json")"
 fi
 curl -s -o "$TMP_DIR/bots.json" "$API/bots" -H "$AUTH"
 if [[ -n "$(sql "select 1 from bots where name='smoke-bot' and deleted_at is null")" ]]; then
@@ -453,9 +453,9 @@ AUTO_CODE=$(curl -s -o "$TMP_DIR/auto.json" -w '%{http_code}' -X POST "$API/auto
 AUTO_ID=$(jget "$TMP_DIR/auto.json" automation_id 2>/dev/null || true)
 NEXT_RUN=$(sql "select next_run_at from automations where id='${AUTO_ID:-00000000-0000-0000-0000-000000000000}'")
 if [[ "$AUTO_CODE" == "201" && -n "$NEXT_RUN" ]]; then
-    pass "POST /automations → 201，next_run_at=$NEXT_RUN（cron 已算出下次时间）"
+    pass "POST /automations → 201，next_run_at=${NEXT_RUN}（cron 已算出下次时间）"
 else
-    fail "POST /automations → $AUTO_CODE：$(cat "$TMP_DIR/auto.json")"
+    fail "POST /automations → ${AUTO_CODE}：$(cat "$TMP_DIR/auto.json")"
 fi
 
 # skills：用户级技能落库（部分唯一索引 user+scope+name）
@@ -465,7 +465,7 @@ SKILL_CODE=$(curl -s -o "$TMP_DIR/skill.json" -w '%{http_code}' -X POST "$API/sk
 if [[ "$SKILL_CODE" == "201" ]] && [[ -n "$(sql "select 1 from skills where name='smoke-skill'")" ]]; then
     pass "POST /skills → 201 且落库"
 else
-    fail "POST /skills → $SKILL_CODE：$(cat "$TMP_DIR/skill.json")"
+    fail "POST /skills → ${SKILL_CODE}：$(cat "$TMP_DIR/skill.json")"
 fi
 
 # share-links：建分享 → 匿名可读 → 撤销后 404
@@ -477,13 +477,13 @@ PUB_CODE=$(curl -s -o /dev/null -w '%{http_code}' "$API/../public/shared/${CODE:
 if [[ "$LINK_CODE" == "201" && -n "$(sql "select 1 from share_links where code='${CODE:-none}'")" ]]; then
     pass "POST /workspaces/{id}/share-links → 201，code=$CODE 落库"
 else
-    fail "POST share-links → $LINK_CODE：$(cat "$TMP_DIR/link.json")"
+    fail "POST share-links → ${LINK_CODE}：$(cat "$TMP_DIR/link.json")"
 fi
 PUB_CODE=$(curl -s -o "$TMP_DIR/pub.json" -w '%{http_code}' "$API/public/shared/${CODE:-none}")
 if [[ "$PUB_CODE" == "200" ]]; then
     pass "匿名 GET /public/shared/{code} → 200（分享码可用）"
 else
-    fail "匿名访问分享 → $PUB_CODE：$(cat "$TMP_DIR/pub.json" 2>/dev/null)"
+    fail "匿名访问分享 → ${PUB_CODE}：$(cat "$TMP_DIR/pub.json" 2>/dev/null)"
 fi
 curl -s -o /dev/null -X PATCH "$API/workspaces/${HOME_ID}/share-links/${CODE}" \
     -H "$AUTH" -H 'Content-Type: application/json' -d '{"revoked":true}'
@@ -500,7 +500,7 @@ if [[ "$MARKET_CODE" == "200" && "$(jget "$TMP_DIR/market.json" configured)" == 
     && python3 -c 'import json,sys; sys.exit(0 if len(json.load(open(sys.argv[1]))["sources"])>=1 else 1)' "$TMP_DIR/market.json"; then
     pass "GET /market-data/status → configured=true，sources=$(jget "$TMP_DIR/market.json" sources.0.source)"
 else
-    fail "GET /market-data/status → $MARKET_CODE：$(cat "$TMP_DIR/market.json")"
+    fail "GET /market-data/status → ${MARKET_CODE}：$(cat "$TMP_DIR/market.json")"
 fi
 
 section "4. 收件箱：同线程第二个回合（T9，不再 409）"
@@ -515,7 +515,7 @@ if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD',
     if [[ "$STEER_CODE" == "202" && "$STEER_DISP" == "steered" && -n "$STEER_ID" ]]; then
         pass "running 时 POST → 202 steered，inbox_id=$STEER_ID"
     else
-        fail "running 时 POST → $STEER_CODE（期望 202 steered）：$(cat "$TMP_DIR/steer.json")"
+        fail "running 时 POST → ${STEER_CODE}（期望 202 steered）：$(cat "$TMP_DIR/steer.json")"
     fi
     if [[ "$(sql "select count(*) from thread_inbox where id='${STEER_ID:-00000000-0000-0000-0000-000000000000}' and thread_id='${THREAD}' and kind='steer' and status='pending' and run_id='${HELD_RUN}'")" == "1" ]]; then
         pass "steer 落库（thread_inbox pending，绑定 run_id=${HELD_RUN}）"
@@ -530,7 +530,7 @@ if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD',
     if [[ "$QUEUE_CODE" == "202" && "$(jget "$TMP_DIR/queue.json" disposition 2>/dev/null || true)" == "queued" ]]; then
         pass "mode=queue → 202 queued"
     else
-        fail "mode=queue → $QUEUE_CODE：$(cat "$TMP_DIR/queue.json")"
+        fail "mode=queue → ${QUEUE_CODE}：$(cat "$TMP_DIR/queue.json")"
     fi
 
     # 幂等：同一 Idempotency-Key 重放返回同一 inbox_id，不产生第二条。
@@ -547,7 +547,7 @@ if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD',
     if [[ "$IDEM_A" == "202" && "$IDEM_B" == "202" && -n "$IDEM_A_ID" && "$IDEM_A_ID" == "$IDEM_B_ID" ]]; then
         pass "Idempotency-Key 重放 → 同一 inbox_id=$IDEM_A_ID"
     else
-        fail "幂等重放 → $IDEM_A/$IDEM_B（inbox_id=$IDEM_A_ID/$IDEM_B_ID）"
+        fail "幂等重放 → $IDEM_A/${IDEM_B}（inbox_id=$IDEM_A_ID/${IDEM_B_ID}）"
     fi
     if [[ "$(sql "select count(*) from thread_inbox where thread_id='${THREAD}' and idempotency_key='smoke-key-1'")" == "1" ]]; then
         pass "幂等键在库里只有一行"
@@ -562,7 +562,7 @@ if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD',
     if [[ "$INBOX_CODE" == "200" && "$INBOX_COUNT" == "3" ]]; then
         pass "GET /threads/{id}/inbox → 200，3 条 pending"
     else
-        fail "GET inbox → $INBOX_CODE count=$INBOX_COUNT：$(cat "$TMP_DIR/inbox.json" 2>/dev/null)"
+        fail "GET inbox → $INBOX_CODE count=${INBOX_COUNT}：$(cat "$TMP_DIR/inbox.json" 2>/dev/null)"
     fi
 
     # 撤销一条 pending：DELETE 204，之后列表只剩 2 条。
@@ -587,7 +587,7 @@ if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD',
     if [[ "$INT_CODE" == "202" && "$(jget "$TMP_DIR/interrupt.json" disposition 2>/dev/null || true)" == "interrupted" ]]; then
         pass "mode=interrupt → 202 interrupted"
     else
-        fail "mode=interrupt → $INT_CODE：$(cat "$TMP_DIR/interrupt.json" 2>/dev/null)"
+        fail "mode=interrupt → ${INT_CODE}：$(cat "$TMP_DIR/interrupt.json" 2>/dev/null)"
     fi
     if [[ "$(sql "select count(*) from thread_inbox where thread_id='${THREAD}' and status='pending'")" == "3" ]]; then
         pass "收件箱 pending=3（steer + queue + interrupt）"
@@ -598,7 +598,7 @@ if sql "insert into runs (id, thread_id, status) values ('$HELD_RUN', '$THREAD',
     sql "delete from thread_inbox where thread_id='$THREAD'" >/dev/null
     sql "delete from runs where id='$HELD_RUN'" >/dev/null
 else
-    fail "无法造 running run（$HELD_RUN），跳过收件箱检查"
+    fail "无法造 running run（${HELD_RUN}），跳过收件箱检查"
 fi
 
 # 契约级：部分唯一索引本身必须在库里生效（应用层吞掉是另一回事）。
