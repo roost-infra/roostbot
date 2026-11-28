@@ -1,9 +1,10 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::readQuotes / quoteDisplay 与 InlineQuoteCard.tsx，不是从后端生成）。`get_quote` 的 tool artifact：`type:\"quote\"`，每行是上游 SnapshotData 原样（snake_case）放在 `quotes[]`；卡片逐行读 symbol/name/name_local/price/change/change_percent/previous_close/open/high/low/volume/currency/asset_class/market_status/as_of/as_of_local/tier/freshness。",
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::readQuotes / quoteDisplay 与 InlineQuoteCard.tsx，不是从后端生成）。`get_quote` 的 tool artifact：`type:\"quote\"`，每行是上游 SnapshotData 原样（snake_case）放在 `quotes[]`；卡片逐行读 symbol/name/name_local/price/change/change_percent/previous_close/open/high/low/volume/currency/asset_class/market_status/as_of/as_of_local/tier/freshness。单标的报价另给顶层 `symbol`，前端 chartSymbolOf 用它把卡片点击接到该标的的 ChartTab（多标的不给，点击看详情）。",
   "endpoint": "tool get_quote · content.artifact",
   "source": "apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::readQuotes / quoteDisplay",
   "required": {
     "type": "quote",
+    "symbol": "AAPL",
     "as_of": "2026-11-28T02:30:00.000Z",
     "as_of_ts": 1764297000000,
     "stale": false,
