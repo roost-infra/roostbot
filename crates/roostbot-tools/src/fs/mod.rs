@@ -11,11 +11,13 @@
 //!   其中 `.agents/*` 由 [`CompositeFs`] 前缀路由到别的后端；模型不需要新工具。
 
 pub mod composite;
+pub mod sandbox;
 
 pub use composite::{
     AGENTS_ROOT, CompositeFs, FsLimits, Mount, SKILLS_PREFIX, USER_MEMORY_PREFIX,
     WORKSPACE_MEMORY_PREFIX,
 };
+pub use sandbox::SandboxFs;
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -39,7 +41,7 @@ pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
 pub const MAX_LIST_ENTRIES: usize = 500;
 
 /// 列目录时跳过的目录名。
-const NOISE_DIRS: [&str; 3] = [".git", "node_modules", "target"];
+pub(crate) const NOISE_DIRS: [&str; 3] = [".git", "node_modules", "target"];
 /// 递归遍历的硬上限：防止在超大目录树里先把内存吃光。
 const MAX_SCAN_ENTRIES: usize = 10_000;
 

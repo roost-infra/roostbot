@@ -16,6 +16,8 @@
 //!
 //! 拆两层的理由见 [`sandbox`] 模块文档与 `docs/design/sandbox-providers.md`。
 
+use std::path::Path;
+
 use roostbot_policy::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -24,7 +26,8 @@ pub mod sandbox;
 
 pub use sandbox::{
     PreviewProvider, PreviewUrl, SandboxFailureKind, SandboxHandle, SandboxProvider,
-    SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
+    SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error, map_workspace_path,
+    sandbox_join,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +91,16 @@ pub enum ExecError {
 /// 执行后端。实现可以是本机、容器、或远端的 exec-server。
 #[async_trait::async_trait]
 pub trait ExecServer: Send + Sync + std::fmt::Debug {
+    /// 宿主路径 → 这个执行器看到的路径。
+    ///
+    /// 默认 `None` = **不做映射**：宿主路径原样交给后端（local / docker 的语义，
+    /// 容器靠 bind mount 让同一个路径可用）。远端 provider（daytona）覆盖它，
+    /// 把宿主工作区根映射到沙箱内的路径；映射不了时仍返回 `None`，由调用方决定
+    /// 拒绝还是告警（见 `roostbot-sandbox` 的 daytona 实现）。
+    fn map_path(&self, _host: &Path) -> Option<String> {
+        None
+    }
+
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError>;
 
     async fn read_file(&self, path: &str, policy: &SandboxPolicy) -> Result<String, ExecError>;

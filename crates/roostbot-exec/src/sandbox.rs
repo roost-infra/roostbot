@@ -17,11 +17,41 @@
 //! 后台会话（session）。这些在 dsalpha 里各有几十行，且只有部分 provider 支持；
 //! 需要时按"能力 trait"另加（`desktop::DesktopProvider` 之类），不要把主接口撑大。
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{ExecError, ExecServer};
+
+/// 宿主路径 → 沙箱路径：`host_root` 之下的相对部分拼到 `sandbox_root`。
+///
+/// 只做纯字符串拼接，不碰文件系统：映射必须可测、可解释。`host` 不在
+/// `host_root` 之下（或含非 UTF-8 分量）时返回 `None`，由调用方决定拒绝还是告警。
+#[must_use]
+pub fn map_workspace_path(host_root: &Path, sandbox_root: &str, host: &Path) -> Option<String> {
+    let relative = host.strip_prefix(host_root).ok()?;
+    let relative = relative.to_str()?;
+    Some(sandbox_join(sandbox_root, relative))
+}
+
+/// 沙箱路径拼接（沙箱一律 POSIX；不走 `std::path::Path` 以免在 Windows 控制面上拼出 `\`）。
+#[must_use]
+pub fn sandbox_join(base: &str, relative: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let relative = relative.trim_start_matches('/');
+    if relative.is_empty() {
+        return if base.is_empty() {
+            "/".to_owned()
+        } else {
+            base.to_owned()
+        };
+    }
+    if base.is_empty() {
+        return format!("/{relative}");
+    }
+    format!("{base}/{relative}")
+}
 
 /// 提供沙箱的后端。新增一个 provider = 新增一个枚举值 + 一个实现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -219,6 +249,15 @@ pub trait SandboxProvider: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// 宿主工作区路径 → 这台 provider 里的路径。
+    ///
+    /// 与 [`crate::ExecServer::map_path`] 同一语义：默认 `None` = 不做映射
+    /// （docker 用同路径 bind mount，local 直接跑在宿主上）。远端 provider 覆盖
+    /// 它；映射不了（宿主临时文件、工作区之外的路径）时返回 `None`。
+    fn map_path(&self, _host: &Path) -> Option<String> {
+        None
+    }
+
     /// 创建机器。**幂等**：同一 `spec.workspace_id` 重复调用复用同一台机器
     /// （docker 靠固定容器名，daytona 由实现决定）。
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError>;
@@ -322,6 +361,38 @@ mod tests {
         assert_eq!(parsed.image, None);
         assert!(parsed.mounts.is_empty());
         assert_eq!(parsed.ready_timeout_ms, 1000);
+    }
+
+    #[test]
+    fn workspace_paths_map_by_prefix_without_touching_the_filesystem() {
+        let host = Path::new("/data/workspaces/user/report");
+        assert_eq!(
+            map_workspace_path(host, "/home/workspace/report", &host.join("src/a.rs")),
+            Some("/home/workspace/report/src/a.rs".to_owned())
+        );
+        // 工作区根本身 → 沙箱根。
+        assert_eq!(
+            map_workspace_path(host, "/home/workspace/report", host),
+            Some("/home/workspace/report".to_owned())
+        );
+        // 前缀必须按路径分量判断：`/report2` 不是 `/report` 的子路径。
+        assert_eq!(
+            map_workspace_path(
+                host,
+                "/home/workspace/report",
+                Path::new("/data/workspaces/user/report2/x")
+            ),
+            None
+        );
+        assert_eq!(
+            map_workspace_path(host, "/home/workspace/report", Path::new("/tmp/x")),
+            None
+        );
+        assert_eq!(
+            sandbox_join("/home/workspace/", "a/b"),
+            "/home/workspace/a/b"
+        );
+        assert_eq!(sandbox_join("/home/workspace", ""), "/home/workspace");
     }
 
     #[test]

@@ -38,7 +38,7 @@ use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::Principal;
 use crate::bot_resolver;
 use crate::error::ApiError;
-use crate::routes::workspaces::workspace_composite_fs;
+use crate::routes::workspaces::workspace_composite_fs_with_default;
 use crate::runs::RunHub;
 use crate::state::AppState;
 use crate::stream_metrics::{MetricsRecorder, TimedModel, timed_tools};
@@ -976,7 +976,59 @@ async fn turn_workspace_fs(
     };
     let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
     let principal = Principal { user_id };
-    match workspace_composite_fs(state, &principal, &workspace, scopes, Some(skills)) {
+    // daytona 的容器里没有宿主工作区目录（issue #32）：文件工具的默认后端换成
+    // 沙箱执行器，`.agents/*` 仍挂宿主（记忆/技能是控制面的数据，不在沙箱里）。
+    // docker / local 保持 `LocalFs`（bind mount 与同路径语义不变）。
+    let sandbox_backend: Option<Arc<dyn FileSystem>> = match state.sandbox.as_ref() {
+        Some(provider)
+            if state.exec.is_none()
+                && provider.kind() == roostbot_exec::SandboxProviderKind::Daytona =>
+        {
+            let host_root = state.workspace_root(&workspace);
+            let sandbox_root = crate::sandbox::default_cwd(
+                roostbot_exec::SandboxProviderKind::Daytona,
+                &host_root,
+            );
+            let server = crate::sandbox::lazy_exec_server(
+                state,
+                workspace.id,
+                workspace.owner_id.clone(),
+                workspace.dir_name.clone(),
+            );
+            let policy = match workspace.access {
+                roostbot_protocol::workspace::WorkspaceAccess::ReadOnly => {
+                    roostbot_policy::SandboxPolicy::ReadOnly {
+                        network_access: false,
+                    }
+                }
+                roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite => {
+                    roostbot_policy::SandboxPolicy::WorkspaceWrite {
+                        writable_roots: vec![sandbox_root.clone()],
+                        network_access: false,
+                        excluded: Vec::new(),
+                    }
+                }
+                roostbot_protocol::workspace::WorkspaceAccess::Full => {
+                    roostbot_policy::SandboxPolicy::DangerFullAccess
+                }
+            };
+            Some(Arc::new(roostbot_tools::SandboxFs::new(
+                server,
+                host_root,
+                sandbox_root,
+                policy,
+            )) as Arc<dyn FileSystem>)
+        }
+        _ => None,
+    };
+    match workspace_composite_fs_with_default(
+        state,
+        &principal,
+        &workspace,
+        scopes,
+        Some(skills),
+        sandbox_backend,
+    ) {
         Ok(fs) => Some(fs),
         Err(err) => {
             tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");
