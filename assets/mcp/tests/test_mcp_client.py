@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -32,6 +33,34 @@ ENV_KEYS = (
     mcp_client.ALLOWED_SERVERS_ENV,
     mcp_client.TURN_CWD_ENV,
 )
+
+# 高负载（并行 cargo test / 共享 CI runner）下，Python 子进程从 fork 到回复
+# initialize 可能远超生产默认的 30s（#83：压测下 demo server 的 initialize
+# 实测 30s+）。这条测试关心的是协议正确性，不是“多快算超时”，所以在测试
+# 进程里放宽启动预算；生产默认值保持不变。
+TEST_STARTUP_TIMEOUT_S = 180.0
+mcp_client.STARTUP_TIMEOUT_S = TEST_STARTUP_TIMEOUT_S
+# 外层 subprocess 的墙钟必须比内层启动预算更长，否则会先被外层 kill 掉，
+# 看不到真正的 MCPTimeoutError / 子进程输出。
+SUBPROCESS_TIMEOUT_S = TEST_STARTUP_TIMEOUT_S + 60.0
+# HTTP 测试 server 的 listen socket 就绪等待上限（正常第一次 connect 就成功）。
+SERVER_READY_TIMEOUT_S = 30.0
+
+
+def wait_for_port(host: str, port: int, timeout: float) -> None:
+    """显式等 TCP server 可连（不用固定 sleep）。
+
+    每次 connect 自带短超时，失败立即重试直到 deadline；`create_connection`
+    会释放 GIL，不会饿死正在启动的 server 线程。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
 
 
 class WorkspaceCase(unittest.TestCase):
@@ -367,7 +396,7 @@ class NoGenericVaultModuleTests(WorkspaceCase):
             cwd=self.ws,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=SUBPROCESS_TIMEOUT_S,
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("ModuleNotFoundError", proc.stderr)
@@ -458,9 +487,12 @@ class HttpTransportTests(WorkspaceCase):
         self.httpd.daemon_threads = True
         self.httpd.seen = []
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self.thread.start()
         self.addCleanup(self.httpd.server_close)
+        self.thread.start()
+        # shutdown() 等的是 serve_forever 置位的内部事件；线程没起来就登记
+        # 会让清理阶段永远阻塞，所以放在 start() 成功之后。
         self.addCleanup(self.httpd.shutdown)
+        wait_for_port("127.0.0.1", self.httpd.server_address[1], SERVER_READY_TIMEOUT_S)
         self.write_vault({"HTTP_TOKEN": "s3cret"})
         self.write_config(
             {
@@ -520,9 +552,13 @@ class OverlayAcceptanceTests(WorkspaceCase):
         with open(os.path.join(self.tools, "demo.py"), "w", encoding="utf-8") as handle:
             handle.write(WRAPPER)
         # 3) 验收命令（与 Lead 给的完全一致：sys.path 只加 <ws>/.agents）。
+        # 子进程是新解释器，测试模块里放宽的 STARTUP_TIMEOUT_S 不会自动传过去，
+        # 所以在 import wrapper 之前显式覆盖（call_tool 运行时读模块全局）。
         code = (
             "import sys; "
             f"sys.path.insert(0, {self.agents!r}); "
+            "import tools.mcp_client as client; "
+            f"client.STARTUP_TIMEOUT_S = {TEST_STARTUP_TIMEOUT_S!r}; "
             "from tools.demo import echo; print(echo('hi'))"
         )
         env = {k: v for k, v in os.environ.items() if k not in ENV_KEYS}
@@ -533,7 +569,7 @@ class OverlayAcceptanceTests(WorkspaceCase):
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=SUBPROCESS_TIMEOUT_S,
         )
         self.assertEqual(
             result.stdout.strip(),
