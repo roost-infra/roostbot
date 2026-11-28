@@ -674,6 +674,17 @@ pub async fn attach_presets(
             )));
             registered += 1;
         }
+        if registration.tools.is_empty() {
+            // `expose` 与上游 `tools/list` 一个都对不上：最可能是工具名写错了
+            // （上游改名 / 抄了别的集成）。不静默——工具面里凭空少一批工具最难查。
+            tracing::warn!(
+                preset = %preset.name,
+                url = %registration.url,
+                exposed = preset.exposed_count(),
+                upstream = registration.filtered_out.len(),
+                "预设 expose 与上游 tools/list 对不上：一个工具都没注册（名字改过？）"
+            );
+        }
         tracing::info!(
             preset = %preset.name,
             url = %registration.url,

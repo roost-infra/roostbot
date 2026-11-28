@@ -152,8 +152,10 @@ export ROOSTBOT_ASTOCK_MCP_URL=http://127.0.0.1:50052/mcp
 ```bash
 # 上游活不活（不经过 roostbot）
 curl -s http://127.0.0.1:50052/health
-# 看我们的过滤结果：启动日志里的 astock-data 计数，或
-ROOSTBOT_ASTOCK_MCP_URL=http://127.0.0.1:50052/mcp cargo test -p roostbot-api mcp_presets
+# 上游工具名是否与我们 expose 的一致（对不上 = 注册了 0 个工具，日志里 filtered_out 会很大）
+curl -s http://127.0.0.1:50052/tools | python3 -c \
+  'import json,sys; print("\n".join(t["name"] for t in json.load(sys.stdin)["tools"]))'
+# 我们的注册结果看日志：`预设 MCP 已注册 preset=astock-data registered=8 filtered_out=39`
 ```
 
 ## 6. 上下文成本
