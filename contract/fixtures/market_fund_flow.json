@@ -1,0 +1,30 @@
+{
+  "$comment": "前端期望形状（手写自 docs/design/market-data.md §4.6 的资金流块，不是从后端生成）。资金流是**快照行里的可选块**（同一请求的第二条上游），只对 A 股取；六个值全 0 或口径不闭合时整块省略，不填 0。单位：净额是元（可为负），占比是百分数。",
+  "endpoint": "GET /api/v1/market-data/snapshots/stocks/{symbol}",
+  "source": "docs/design/market-data.md §4.6（fund_flow）；crates/roostbot-market/src/parse.rs::fund_flow_row 的列口径",
+  "required": {
+    "symbol": "600519.SH",
+    "price": 1500,
+    "currency": "CNY",
+    "asset_class": "equity",
+    "fund_flow": {
+      "main_net": -99238944,
+      "small": 31637952,
+      "medium": 67600992,
+      "large": -31073024,
+      "super_large": -68165920,
+      "main_net_percent": -1.7
+    },
+    "as_of": null,
+    "stale": false,
+    "source": "upstream"
+  },
+  "optional": {
+    "$comment": "口径：main_net == large + super_large，且 small + medium + large + super_large == 0（四类闭合）。美股 / 港股 / 指数不返回 fund_flow（required 里没有它，前端按缺失处理）。",
+    "omitted_when": [
+      "六个值全 0",
+      "四类净额不闭合（美股 / 港股口径未核实）",
+      "指数（成分股聚合）"
+    ]
+  }
+}

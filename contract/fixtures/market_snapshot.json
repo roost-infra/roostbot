@@ -1,0 +1,34 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/market.ts 的 SnapshotData 与 apps/web/src/pages/MarketView/utils/api.ts::fetchSnapshot，不是从后端生成）。`GET /market-data/snapshots/stocks/{symbol}` 单标的：前端把响应**本身**当 SnapshotData 读（snap.price），不读 data 信封；代理层把上游对象摊平到顶层并补 as_of / stale / source。",
+  "endpoint": "GET /api/v1/market-data/snapshots/stocks/{symbol}",
+  "source": "apps/web/src/types/market.ts::SnapshotData；apps/web/src/pages/MarketView/utils/api.ts::fetchSnapshot / fetchStockQuote",
+  "required": {
+    "symbol": "AAPL",
+    "name": "Apple Inc.",
+    "price": 190.5,
+    "change": 1.2,
+    "change_percent": 0.63,
+    "previous_close": 189.3,
+    "open": 189.8,
+    "high": 191,
+    "low": 189,
+    "volume": 12345678,
+    "currency": "USD",
+    "asset_class": "equity",
+    "as_of": null,
+    "stale": false,
+    "source": "upstream"
+  },
+  "optional": {
+    "$comment": "`as_of` 在 SnapshotData 里是**行内行情时间（Unix 毫秒）**，但代理信封的同名键会覆盖成 RFC 3339 字符串；两者类型冲突，前端行情路径目前不读它，所以 required 只锁键存在，真实值记在 known_gaps。source 取值 upstream / cache / stale_cache。",
+    "envelope_example": {
+      "as_of": "2026-11-27T21:30:00.000Z",
+      "stale": false,
+      "source": "upstream"
+    },
+    "known_gaps": {
+      "as_of_type": "前端 SnapshotData.as_of?: number（Unix ms）；信封覆盖后是 RFC 3339 string。",
+      "batch_shape": "批量快照是 {snapshots, count}（+ 信封 as_of/stale/source），本 fixture 只锁单条。"
+    }
+  }
+}

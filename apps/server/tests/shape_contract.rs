@@ -14,6 +14,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -21,13 +23,18 @@ use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::{AppState, ModelCatalog, router};
 use roostbot_core::{ComputerId, Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
+use roostbot_exec::SandboxHandle;
 use roostbot_protocol::Thread;
 use roostbot_protocol::item::ThreadSettings;
+use roostbot_sandbox::{DesktopError, DesktopRuntime, DesktopStatus};
 use roostbot_store::{
-    ComputerKind, NewComputer, NewPlugin, NewSubAgent, PluginManifest, ResourceTier, SubAgentStatus,
+    ChartAnnotation, CommentSide, ComputerKind, ComputerStatus, DesktopRole, NewCodeReview,
+    NewCodeReviewComment, NewComputer, NewDesktopSession, NewPlugin, NewSubAgent, PluginManifest,
+    ResourceTier, SubAgentStatus,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const TOKEN: &str = "Bearer shape-contract";
 
@@ -109,6 +116,22 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::build(None, None)
+    }
+
+    /// 配一个假行情上游：`/market-data/*` 走代理层。`market_disabled` 恒为
+    /// true，保证没有上游配置时也**不会**去打真实的东方财富。
+    fn with_market_base_url(base_url: &str) -> Self {
+        Self::build(Some(base_url), None)
+    }
+
+    /// 注入桌面运行时。默认 `without_desktop_runtime()`：501 路径不依赖宿主
+    /// 环境（CI 上没有 desktop runtime）。
+    fn with_desktop_runtime(runtime: Arc<dyn DesktopRuntime>) -> Self {
+        Self::build(None, Some(runtime))
+    }
+
+    fn build(market_base_url: Option<&str>, desktop: Option<Arc<dyn DesktopRuntime>>) -> Self {
         let dir = tempfile::tempdir().expect("建临时 data_dir");
         let settings = Settings {
             env: Env::Dev,
@@ -116,17 +139,23 @@ impl Harness {
             log_filter: "info".to_owned(),
             database_url: None,
             db_max_connections: 1,
-            market_base_url: None,
-            market_disabled: false,
+            market_base_url: market_base_url.map(str::to_owned),
+            // 契约测试离网：没配上游时 503 market_unconfigured 是确定的，
+            // 不能因为宿主能连东方财富就变成 200。
+            market_disabled: true,
             data_dir: dir.path().to_path_buf(),
             jwks_url: None,
             jwt_audience: "authenticated".to_owned(),
             service_token: None,
             integrations: roostbot_core::IntegrationSettings::default(),
         };
-        let state = AppState::builder(settings, None)
-            .with_catalog(Arc::new(ModelCatalog::dev_echo()))
-            .build();
+        let mut builder =
+            AppState::builder(settings, None).with_catalog(Arc::new(ModelCatalog::dev_echo()));
+        builder = match desktop {
+            Some(runtime) => builder.with_desktop_runtime(runtime),
+            None => builder.without_desktop_runtime(),
+        };
+        let state = builder.build();
         Self {
             app: router(state.clone()),
             state,
@@ -211,6 +240,143 @@ impl Harness {
             .as_str()
             .unwrap_or_else(|| panic!("Home 响应缺 owner_id: {home}"))
             .to_owned()
+    }
+
+    /// 种一台 `running` 且有 `provider_ref` 的 Daytona 机器（跳过状态机）。
+    ///
+    /// 桌面会话 / 截图都要求"在跑 + 有 provider_ref"，否则是 409 invalid_state；
+    /// 这里只要形状，不需要真的 provider。
+    async fn seed_desktop_computer(&self, owner: &str) -> ComputerId {
+        let mut computer = self
+            .state
+            .stores
+            .computers
+            .create(NewComputer {
+                id: ComputerId::now(),
+                user_id: owner.to_owned(),
+                kind: ComputerKind::Daytona,
+                name: "形状契约桌面".to_owned(),
+                description: None,
+                resource_tier: ResourceTier::Standard,
+                is_always_on: false,
+                os_platform: None,
+                os_image: None,
+                region: None,
+                root_dir: "/home/agent".to_owned(),
+                provider_config: json!({}),
+            })
+            .await
+            .expect("种桌面机器");
+        computer.status = ComputerStatus::Running;
+        computer.provider_ref = Some("sb-shape-contract".to_owned());
+        self.state
+            .stores
+            .computers
+            .update(&computer)
+            .await
+            .expect("把机器置为 running");
+        computer.id
+    }
+
+    /// 种一条桌面会话（直接落库）：历史列表读存储，不需要桌面运行时。
+    async fn seed_desktop_session(&self, computer_id: ComputerId, owner: &str) -> Uuid {
+        self.state
+            .stores
+            .desktop
+            .create(NewDesktopSession {
+                session_id: Uuid::now_v7(),
+                computer_id,
+                user_id: owner.to_owned(),
+                role: DesktopRole::View,
+                started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                last_activity_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                ticket_hash: "0".repeat(64),
+                ticket_expires_at: "2026-01-01T00:01:00.000Z".to_owned(),
+            })
+            .await
+            .expect("种桌面会话")
+            .session_id
+    }
+
+    /// 种一条 git review + 一条带回复的评论，返回 `(review_id, comment_id)`。
+    ///
+    /// 不走 `POST /code-reviews`：那条路要求真实 git 仓库、干净 worktree 和
+    /// 不同的 base/head；这里只验 GET 的形状。
+    async fn seed_review(&self, workspace_id: &str, thread_id: &str, owner: &str) -> (Uuid, Uuid) {
+        let workspace_id: WorkspaceId = workspace_id.parse().expect("workspace_id 是 UUID");
+        let thread_id: ThreadId = thread_id.parse().expect("thread_id 是 UUID");
+        let review = self
+            .state
+            .stores
+            .review
+            .create(NewCodeReview {
+                id: Uuid::now_v7(),
+                workspace_id,
+                thread_id,
+                bot_id: None,
+                repo_path: ".".to_owned(),
+                base_ref: "main".to_owned(),
+                base_sha: "a".repeat(40),
+                head_sha: "b".repeat(40),
+                created_by: owner.to_owned(),
+            })
+            .await
+            .expect("种 review");
+        let comment = self
+            .state
+            .stores
+            .review
+            .add_comment(NewCodeReviewComment {
+                id: Uuid::now_v7(),
+                review_id: review.id,
+                path: "crates/roostbot-api/src/main.rs".to_owned(),
+                side: Some(CommentSide::New),
+                line: Some(12),
+                blob_sha: None,
+                body: "这一行有问题".to_owned(),
+                author: owner.to_owned(),
+            })
+            .await
+            .expect("种 review 评论");
+        self.state
+            .stores
+            .review
+            .add_message(review.id, comment.id, Uuid::now_v7(), owner, "同意")
+            .await
+            .expect("种 review 回复")
+            .expect("评论存在才写回复");
+        (review.id, comment.id)
+    }
+
+    /// 种一条 `price_line` 图表标注。
+    async fn seed_chart_annotation(&self, workspace_id: &str, annotation_id: Uuid) {
+        let workspace_id: WorkspaceId = workspace_id.parse().expect("workspace_id 是 UUID");
+        let payload_id = annotation_id.to_string();
+        self.state
+            .stores
+            .chart_annotations
+            .upsert(ChartAnnotation {
+                annotation_id,
+                workspace_id,
+                chart_id: "GOOGL:1day".to_owned(),
+                symbol: "GOOGL".to_owned(),
+                timeframe: "1day".to_owned(),
+                payload: json!({
+                    "annotation_id": payload_id,
+                    "symbol": "GOOGL",
+                    "timeframe": "1day",
+                    "chart_id": "GOOGL:1day",
+                    "type": "price_line",
+                    "price": 190.5,
+                    "label": "支撑",
+                    "color": null,
+                    "style": "solid",
+                }),
+                created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            })
+            .await
+            .expect("种图表标注");
     }
 
     /// 直接种一条线程（带/不带父线程）。子代理是"父线程 + 登记行"，
@@ -332,9 +498,29 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "mcp-import",
         "memo-read",
         "room-detail",
+        "desktop_sessions",
+        "desktop_session",
+        "desktop_error",
+        "desktop_provider_error",
+        "browser_error",
+        "market_snapshot",
+        "market_intraday",
+        "market_daily",
+        "market_detail",
+        "market_fund_flow",
+        "market_status",
+        "market_error",
+        "chart_annotations",
+        "review_list",
+        "review_comment",
+        "review_error",
+        "mcp_oauth_error",
     ] {
         let document = load_fixture(name);
-        assert!(document.is_object(), "{name}.json 的 required 必须是对象");
+        assert!(
+            document.is_object() || document.is_array(),
+            "{name}.json 的 required 必须是对象或数组（裸数组响应就是数组）"
+        );
         let raw = std::fs::read_to_string(fixture_path(name)).expect("读 fixture");
         let parsed: Value = serde_json::from_str(&raw).expect("fixture 是 JSON");
         assert!(
@@ -1599,4 +1785,545 @@ async fn room_detail_response_matches_fixture() {
         "成员必须带 avatar 键: {body}"
     );
     assert_fixture("room-detail", &body);
+}
+
+// ---------------------------------------------------------------- 桌面 / 浏览器
+
+/// 假桌面运行时：会话成功路径要 `start` 成功；`screenshot_fails` 时截图回
+/// `Failed`，控制面翻成 503 `provider_unavailable`。
+struct FakeDesktop {
+    screenshot_fails: bool,
+}
+
+#[async_trait]
+impl DesktopRuntime for FakeDesktop {
+    async fn start(&self, _handle: &SandboxHandle) -> Result<(), DesktopError> {
+        Ok(())
+    }
+
+    async fn status(&self, _handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        Ok(DesktopStatus::inactive())
+    }
+
+    async fn screenshot(&self, _handle: &SandboxHandle) -> Result<Vec<u8>, DesktopError> {
+        if self.screenshot_fails {
+            return Err(DesktopError::Failed("fake: 截图失败".to_owned()));
+        }
+        Ok(b"\x89PNG\r\n\x1a\n".to_vec())
+    }
+}
+
+/// `GET .../desktop/sessions`：裸数组 + `DesktopSessionSummary` 行。
+#[tokio::test]
+async fn desktop_sessions_response_matches_fixture() {
+    let harness = Harness::new();
+    let owner = harness.user_id().await;
+    let computer_id = harness.seed_desktop_computer(&owner).await;
+    harness.seed_desktop_session(computer_id, &owner).await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/computers/{computer_id}/desktop/sessions"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body[0]["role"], json!("view"), "{body}");
+    assert_eq!(body[0]["ended_at"], Value::Null, "{body}");
+    assert_fixture("desktop_sessions", &body);
+}
+
+/// `POST .../desktop/session`：`DesktopSession` 的 5 个键（transport=screenshot、
+/// ws_url 为空串，WS 下一批才做）。
+#[tokio::test]
+async fn desktop_session_response_matches_fixture() {
+    let harness = Harness::with_desktop_runtime(Arc::new(FakeDesktop {
+        screenshot_fails: false,
+    }));
+    let owner = harness.user_id().await;
+    let computer_id = harness.seed_desktop_computer(&owner).await;
+
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{computer_id}/desktop/session"),
+            Some(json!({ "role": "view" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["role"], json!("view"), "{body}");
+    assert_eq!(
+        body["transport"],
+        json!("screenshot"),
+        "本批只有截图: {body}"
+    );
+    assert_eq!(body["ws_url"], json!(""), "WS 未做，不编地址: {body}");
+    assert!(
+        body["ticket"]
+            .as_str()
+            .is_some_and(|ticket| !ticket.is_empty()),
+        "ticket 是 base64url 原文: {body}"
+    );
+    assert_fixture("desktop_session", &body);
+}
+
+/// 没有桌面运行时：会话 / takeover / 截图一律 501 `desktop_unavailable`。
+#[tokio::test]
+async fn desktop_without_runtime_is_501_with_fixture() {
+    let harness = Harness::new();
+    let owner = harness.user_id().await;
+    let computer_id = harness.seed_desktop_computer(&owner).await;
+    let base = format!("/api/v1/computers/{computer_id}/desktop");
+
+    for (method, uri, request) in [
+        (
+            "POST",
+            format!("{base}/session"),
+            Some(json!({ "role": "view" })),
+        ),
+        ("POST", format!("{base}/takeover"), None),
+        ("POST", format!("{base}/screenshot"), None),
+    ] {
+        let (status, body) = harness.send(method, &uri, request).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
+        assert_eq!(
+            body["detail"]["code"],
+            json!("desktop_unavailable"),
+            "{uri}: {body}"
+        );
+        assert_fixture("desktop_error", &body);
+    }
+}
+
+/// 运行时在、provider 失败：503 `provider_unavailable`（不是 501，也不是假图片）。
+#[tokio::test]
+async fn desktop_screenshot_provider_failure_is_503_with_fixture() {
+    let harness = Harness::with_desktop_runtime(Arc::new(FakeDesktop {
+        screenshot_fails: true,
+    }));
+    let owner = harness.user_id().await;
+    let computer_id = harness.seed_desktop_computer(&owner).await;
+
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{computer_id}/desktop/screenshot"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["detail"]["code"],
+        json!("provider_unavailable"),
+        "{body}"
+    );
+    // `DesktopError::Failed` 走通用映射，不带 computer_id（只有空帧 / 拿到机器 id
+    // 的路径才带）；前端只读 code，这里不锁 computer_id，避免把可选字段变成硬契约。
+    assert_fixture("desktop_provider_error", &body);
+}
+
+/// `POST .../browser-quality` 仍是浏览器批次的 501 `desktop_unsupported`。
+#[tokio::test]
+async fn browser_quality_is_501_with_fixture() {
+    let harness = Harness::new();
+    let computer_id = ComputerId::now();
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{computer_id}/browser-quality"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(
+        body["detail"]["code"],
+        json!("desktop_unsupported"),
+        "{body}"
+    );
+    assert_fixture("browser_error", &body);
+}
+
+// ---------------------------------------------------------------- 行情
+
+/// 假行情上游：所有路径都回同一个 JSON（每个测试只验一个端点）。
+struct FakeMarketUpstream {
+    base_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeMarketUpstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn spawn_market_upstream(payload: Value) -> FakeMarketUpstream {
+    let app = Router::new().fallback(move || {
+        let payload = payload.clone();
+        async move { Json(payload) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定假行情上游");
+    let addr = listener.local_addr().expect("读假行情上游地址");
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("假行情上游启动");
+    });
+    FakeMarketUpstream {
+        base_url: format!("http://{addr}"),
+        task,
+    }
+}
+
+/// 单标的快照：对象摊平 + 信封。
+#[tokio::test]
+async fn market_snapshot_response_matches_fixture() {
+    let upstream = spawn_market_upstream(json!({
+        "symbol": "AAPL",
+        "name": "Apple Inc.",
+        "price": 190.5,
+        "change": 1.2,
+        "change_percent": 0.63,
+        "previous_close": 189.3,
+        "open": 189.8,
+        "high": 191.0,
+        "low": 189.0,
+        "volume": 12_345_678,
+        "currency": "USD",
+        "asset_class": "equity",
+    }))
+    .await;
+    let harness = Harness::with_market_base_url(&upstream.base_url);
+
+    let (status, body) = harness
+        .send("GET", "/api/v1/market-data/snapshots/stocks/AAPL", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], json!("upstream"), "{body}");
+    assert_eq!(body["stale"], json!(false), "{body}");
+    assert_fixture("market_snapshot", &body);
+}
+
+/// 分时：`data` 是 K 线数组，前端 rowsToChartBars 读 time/open/high/low/close/volume。
+#[tokio::test]
+async fn market_intraday_response_matches_fixture() {
+    let upstream = spawn_market_upstream(json!({
+        "symbol": "AAPL",
+        "name": "Apple Inc.",
+        "currency": "USD",
+        "timezone": "America/New_York",
+        "price_treatment": "raw",
+        "count": 1,
+        "data": [{
+            "time": 1_735_689_600_000_i64,
+            "open": 189.8,
+            "high": 191.0,
+            "low": 189.0,
+            "close": 190.5,
+            "volume": 12_345_678,
+        }],
+        "cache": {
+            "watermark": 1_735_689_600_000_i64,
+            "complete": true,
+            "market_phase": "regular",
+        },
+    }))
+    .await;
+    let harness = Harness::with_market_base_url(&upstream.base_url);
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            "/api/v1/market-data/intraday/stocks/AAPL?interval=1min",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["source"], json!("upstream"), "{body}");
+    assert_fixture("market_intraday", &body);
+}
+
+/// 日线：与分时同一信封 / 行形状（1day 走这条路径）。
+#[tokio::test]
+async fn market_daily_response_matches_fixture() {
+    let upstream = spawn_market_upstream(json!({
+        "symbol": "AAPL",
+        "name": "Apple Inc.",
+        "currency": "USD",
+        "timezone": "America/New_York",
+        "price_treatment": "raw",
+        "count": 1,
+        "data": [{
+            "time": 1_735_689_600_000_i64,
+            "open": 189.8,
+            "high": 191.0,
+            "low": 189.0,
+            "close": 190.5,
+            "volume": 12_345_678,
+        }],
+        "cache": {
+            "watermark": 1_735_689_600_000_i64,
+            "complete": true,
+            "market_phase": "closed",
+        },
+    }))
+    .await;
+    let harness = Harness::with_market_base_url(&upstream.base_url);
+
+    let (status, body) = harness
+        .send("GET", "/api/v1/market-data/daily/stocks/AAPL", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_fixture("market_daily", &body);
+}
+
+/// 逐笔：`details` 行的 time（Unix ms）/ time_iso / volume_unit。
+#[tokio::test]
+async fn market_detail_response_matches_fixture() {
+    let upstream = spawn_market_upstream(json!({
+        "symbol": "AAPL",
+        "as_of": "2026-01-01T09:30:00-05:00",
+        "count": 1,
+        "volume_unit": "share",
+        "details": [{
+            "time": 1_735_689_600_000_i64,
+            "time_iso": "2026-01-01T09:30:00-05:00",
+            "price": 190.5,
+            "volume": 100,
+            "side": "buy",
+        }],
+    }))
+    .await;
+    let harness = Harness::with_market_base_url(&upstream.base_url);
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            "/api/v1/market-data/details/stocks/AAPL?limit=20",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], json!(1), "{body}");
+    assert_fixture("market_detail", &body);
+}
+
+/// 资金流：快照行里的可选块（只对 A 股；四类净额闭合）。
+#[tokio::test]
+async fn market_fund_flow_response_matches_fixture() {
+    let upstream = spawn_market_upstream(json!({
+        "symbol": "600519.SH",
+        "price": 1500.0,
+        "currency": "CNY",
+        "asset_class": "equity",
+        "fund_flow": {
+            "main_net": -99_238_944.0,
+            "small": 31_637_952.0,
+            "medium": 67_600_992.0,
+            "large": -31_073_024.0,
+            "super_large": -68_165_920.0,
+            "main_net_percent": -1.7,
+        },
+    }))
+    .await;
+    let harness = Harness::with_market_base_url(&upstream.base_url);
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            "/api/v1/market-data/snapshots/stocks/600519.SH",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let flow = &body["fund_flow"];
+    assert_eq!(
+        flow["main_net"],
+        json!(-99_238_944.0),
+        "main_net 是元、可为负: {body}"
+    );
+    assert_eq!(
+        flow["main_net_percent"],
+        json!(-1.7),
+        "占比是百分数: {body}"
+    );
+    assert_fixture("market_fund_flow", &body);
+}
+
+/// 市场状态：前端读 market / afterHours / earlyHours 决定会话切分。
+#[tokio::test]
+async fn market_status_response_matches_fixture() {
+    let upstream = spawn_market_upstream(json!({
+        "market": "open",
+        "afterHours": false,
+        "earlyHours": false,
+        "serverTime": "2026-01-01T09:30:00-05:00",
+        "timezone": "America/New_York",
+        "exchanges": { "NASDAQ": "open" },
+    }))
+    .await;
+    let harness = Harness::with_market_base_url(&upstream.base_url);
+
+    let (status, body) = harness
+        .send("GET", "/api/v1/market-data/market-status", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["market"], json!("open"), "{body}");
+    assert_fixture("market_status", &body);
+}
+
+/// 未配置上游（且原生关闭）：503 `market_unconfigured`，不是空数组。
+#[tokio::test]
+async fn market_unconfigured_is_503_with_fixture() {
+    let harness = Harness::new();
+    let (status, body) = harness
+        .send("GET", "/api/v1/market-data/snapshots/stocks/AAPL", None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["detail"]["code"],
+        json!("market_unconfigured"),
+        "{body}"
+    );
+    assert!(
+        body.get("data").is_none() && body.get("snapshots").is_none(),
+        "不能返回伪造数据: {body}"
+    );
+    assert_fixture("market_error", &body);
+}
+
+// ---------------------------------------------------------------- 图表标注
+
+/// `GET .../chart-annotations?symbol=`：按 chart_id 分组（该标的全部 timeframe）。
+#[tokio::test]
+async fn chart_annotations_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let annotation_id = Uuid::now_v7();
+    harness
+        .seed_chart_annotation(&workspace_id, annotation_id)
+        .await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/chart-annotations?symbol=GOOGL"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace_id"], json!(workspace_id), "{body}");
+    assert_eq!(body["charts"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["charts"][0]["chart_id"], json!("GOOGL:1day"), "{body}");
+    assert_eq!(
+        body["charts"][0]["annotations"][0]["annotation_id"],
+        json!(annotation_id.to_string()),
+        "{body}"
+    );
+    assert_fixture("chart_annotations", &body);
+}
+
+// ---------------------------------------------------------------- reviews
+
+/// `GET .../code-reviews?thread_id=`：裸数组，行是前端 ReviewView。
+#[tokio::test]
+async fn review_list_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let created = harness.create_thread().await;
+    let thread_id = created["thread_id"]
+        .as_str()
+        .expect("201 响应必须带 thread_id")
+        .to_owned();
+    let owner = harness.user_id().await;
+    let (review_id, _) = harness.seed_review(&workspace_id, &thread_id, &owner).await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/code-reviews?thread_id={thread_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body[0]["id"], json!(review_id.to_string()), "{body}");
+    assert_eq!(body[0]["comment_count"], json!(1), "{body}");
+    assert_eq!(body[0]["unread"], json!(1), "{body}");
+    assert_fixture("review_list", &body);
+}
+
+/// `GET .../code-reviews/{id}/comments`：裸数组，行是 ReviewComment（含 messages）。
+#[tokio::test]
+async fn review_comment_response_matches_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let created = harness.create_thread().await;
+    let thread_id = created["thread_id"]
+        .as_str()
+        .expect("201 响应必须带 thread_id")
+        .to_owned();
+    let owner = harness.user_id().await;
+    let (review_id, comment_id) = harness.seed_review(&workspace_id, &thread_id, &owner).await;
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body[0]["id"], json!(comment_id.to_string()), "{body}");
+    assert_eq!(
+        body[0]["messages"].as_array().map(Vec::len),
+        Some(1),
+        "{body}"
+    );
+    assert_eq!(body[0]["messages"][0]["seq"], json!(1), "{body}");
+    assert_eq!(body[0]["unread"], json!(true), "{body}");
+    assert_fixture("review_comment", &body);
+}
+
+/// 不存在的 review：404 + `detail.message`（这个模块没有机器可读码）。
+#[tokio::test]
+async fn review_missing_is_404_with_fixture() {
+    let harness = Harness::new();
+    let workspace_id = harness.home_workspace().await;
+    let missing = Uuid::now_v7();
+
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/workspaces/{workspace_id}/code-reviews/{missing}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["detail"]["message"], json!("review 不存在"), "{body}");
+    assert_fixture("review_error", &body);
+}
+
+// ---------------------------------------------------------------- MCP OAuth
+
+/// `GET /mcp/oauth/callback` 没有 state：400 `oauth_state_invalid`（不带 Bearer
+/// 也一样；这里只验错误形状）。
+#[tokio::test]
+async fn mcp_oauth_callback_without_state_matches_fixture() {
+    let harness = Harness::new();
+    let (status, body) = harness
+        .send("GET", "/api/v1/mcp/oauth/callback", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["detail"]["code"],
+        json!("oauth_state_invalid"),
+        "{body}"
+    );
+    assert_fixture("mcp_oauth_error", &body);
 }

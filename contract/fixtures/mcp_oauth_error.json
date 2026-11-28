@@ -1,0 +1,15 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Plugins/connectOutcome.ts 与 apps/web/src/api/client.ts 的 ApiError，不是从后端生成）。`GET /api/v1/mcp/oauth/callback` 是授权服务器回跳（不带 Bearer）：state 缺失 / 未知 / 过期 / 已用 → **400 oauth_state_invalid**，不泄露是哪一种；前端提示重新发起授权。",
+  "endpoint": "GET /api/v1/mcp/oauth/callback",
+  "source": "apps/web/src/pages/Plugins/connectOutcome.ts（按 detail.code 分支）；apps/web/src/pages/ChatAgent/utils/api/mcpOauth.ts::OAUTH_CALLBACK_PATH",
+  "required": {
+    "detail": {
+      "code": "oauth_state_invalid",
+      "hint": null
+    }
+  },
+  "optional": {
+    "$comment": "hint 文案会变，不锁字面值。供应商拒绝授权（?error=access_denied）是 400 oauth_exchange_failed + reason；token 交换失败同理，且不回显上游响应体。",
+    "other_codes": ["oauth_exchange_failed", "oauth_not_configured", "oauth_client_invalid"]
+  }
+}
