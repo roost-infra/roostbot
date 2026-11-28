@@ -524,3 +524,54 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 | Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 |
 
 本机没有 docker daemon / Daytona 凭据，以上三项**未实测**。
+
+## 12. SSH / 自有机器 provider（issue #76）
+
+`crates/roostbot-sandbox/src/ssh.rs`。最小闭环：不抄 pi 的守护进程，直接用
+OpenSSH 客户端在远端跑 shell（与 docker provider 的 create/exec/文件语义对齐）。
+
+### 配置
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `ROOSTBOT_SSH_HOST` | 空（未配置） | 远端主机；空白 = 不注册 SSH provider |
+| `ROOSTBOT_SSH_PORT` | `22` | 端口 |
+| `ROOSTBOT_SSH_USER` | 空 | 登录用户 |
+| `ROOSTBOT_SSH_KEY_PATH` | 空（ssh-agent/默认密钥） | 私钥路径 |
+| `ROOSTBOT_SSH_KNOWN_HOSTS` | OpenSSH 默认 | known_hosts 文件 |
+| `ROOSTBOT_SSH_ROOT` | `/home/<user>/roostbot-workspaces`（无 user 时 `/tmp/...`） | 远端工作区根 |
+| `ROOSTBOT_SSH_INSECURE` | 关 | **仅测试**：关闭 host key 校验 |
+
+### 路径与文件
+
+- `create` 把 `SandboxSpec.mounts[0].0` 的目录名映射到
+  `<ROOSTBOT_SSH_ROOT>/<dir>`，只在远端 `mkdir -p`；重复 create 幂等。
+- **不做文件同步**：宿主已有文件不会自动上传，也不会自动下载。远端新写的文件
+  控制面读不到（除非走 SSH 的 `read_file`/`list`）。需要同步时显式用文件工具。
+- `read_file` / `write_file` / `list` 都走 ssh；`list` 依赖远端 GNU `find`
+  （`-printf`），BusyBox 环境需自行提供。
+
+### 能力边界（不假装）
+
+| 能力 | 行为 |
+|---|---|
+| create / state / exec / read / write / list | ✅ |
+| stop / archive / remove | ❌ 返回明确错误：机器归用户所有，不关不删 |
+| set_auto_stop | ❌ `Fatal`（不要让控制面以为有空闲兜底） |
+| desktop / preview / ssh_command | ❌ `DesktopRuntime` 不注册 SSH；`preview()` 为 `None` → 501 |
+| 文件同步 / 增量同步 | ❌ 见上 |
+
+### 安全
+
+- 默认 `BatchMode=yes`（不弹密码、不挂起）、`ConnectTimeout=15`、
+  `StrictHostKeyChecking=accept-new`；known_hosts 可指向受控文件。
+- 只有 `ROOSTBOT_SSH_INSECURE=1` 才用 `StrictHostKeyChecking=no` +
+  `UserKnownHostsFile=/dev/null`（专用测试机；生产禁止）。
+- 远端命令逐项 POSIX 引用（argv / env / cwd），不做字符串拼接。
+- 私钥路径只进 argv，不读内容、不落日志。
+
+### 测试
+
+`ssh.rs` 的单测用假 `ssh` 脚本覆盖 create/state/exec（stdout/exit code）/
+read/write/list 与生命周期拒绝；真实 `ssh localhost` 的端到端在 #74 的
+conformance suite 里用 `ROOSTBOT_TEST_SSH=1` 门控。
