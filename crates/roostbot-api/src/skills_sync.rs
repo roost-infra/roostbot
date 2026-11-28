@@ -349,6 +349,34 @@ pub fn parse_frontmatter(content: &str) -> (Option<String>, Option<String>) {
     (name, description)
 }
 
+/// 去掉 SKILL.md 顶部的 frontmatter，返回**正文**（注入上下文时只带正文）。
+///
+/// 与 [`parse_frontmatter`] 同一个判据（第一行必须是单独的 `---`），所以"解析得出
+/// name/description"与"剥得掉头部"不会一个成一个败。没有 frontmatter 时原样返回，
+/// 闭合标记缺失时也原样返回（宁可多带几行头部，也不要把正文弄空）。
+#[must_use]
+pub fn strip_frontmatter(content: &str) -> &str {
+    let Some(rest) = content.strip_prefix("---") else {
+        return content;
+    };
+    let Some(open) = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+    else {
+        return content;
+    };
+    // 找闭合的 `---` 行：必须整行，避免把正文里的分隔线当成结尾。
+    let mut offset = 0usize;
+    for line in open.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']).trim() == "---" {
+            let after = &open[offset + line.len()..];
+            return after.trim_start_matches(['\r', '\n']);
+        }
+        offset += line.len();
+    }
+    content
+}
+
 // ---------------------------------------------------------------- 单棵目录的读写
 
 /// 读一棵技能目录的全部文件（有界：≤ 64 个、合计 ≤ 1 MiB）。
@@ -841,6 +869,30 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> Option<String> {
         fs::read_to_string(skills_dir(root).join(rel)).ok()
+    }
+
+    /// frontmatter 剥离：整行 `---` 才算闭合，正文原样保留（含其后的空行）。
+    #[test]
+    fn strip_frontmatter_keeps_the_body_only() {
+        let with = "---\nname: demo\ndescription: 说明\n---\n\n# 正文\n\n内容\n";
+        assert_eq!(strip_frontmatter(with), "# 正文\n\n内容\n");
+        // CRLF 与末尾没有换行同样成立。
+        assert_eq!(
+            strip_frontmatter("---\r\nname: demo\r\n---\r\n# 正文"),
+            "# 正文"
+        );
+        // 没有 frontmatter / 没有闭合：原样返回，不能把正文吃掉。
+        assert_eq!(strip_frontmatter("# 只有正文\n"), "# 只有正文\n");
+        assert_eq!(strip_frontmatter(""), "");
+        assert_eq!(
+            strip_frontmatter("---\nname: demo\n# 正文\n"),
+            "---\nname: demo\n# 正文\n"
+        );
+        // 正文里的分隔线不是闭合标记的替身：第一段 `---` 之后才是头部。
+        assert_eq!(
+            strip_frontmatter("---\nname: demo\n---\n# 正文\n\n---\n\n尾\n"),
+            "# 正文\n\n---\n\n尾\n"
+        );
     }
 
     async fn store_with(files: BTreeMap<String, String>, name: &str) -> Arc<MemorySkillStore> {
