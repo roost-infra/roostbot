@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, Suspense } from 'react';
-import { BookMarked, CandlestickChart, FolderTree, Globe, LayoutDashboard, ScrollText, Upload } from 'lucide-react';
+import { BookMarked, CandlestickChart, FolderTree, GitPullRequest, Globe, LayoutDashboard, ScrollText, Upload } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   memoMimeForName,
@@ -756,6 +756,7 @@ function FilePanel({
       open: () => { cancelPending(); tabs.openChart({ symbol: lastChartSymbol(workspaceId, { persist: persistStrip }) }); },
     },
     ...(browserView && workspaceId && browserHere ? [{ key: 'browser', label: t('filePanel.browserTab'), icon: Globe, open: () => { cancelPending(); tabs.openBrowser(); } }] : []),
+    ...(threadId ? [{ key: 'review', label: 'Code review', icon: GitPullRequest, open: () => { cancelPending(); tabs.openReview(null); } }] : []),
   ];
 
   // Pinned above the tree's listing: the reader's stores, then the live views.

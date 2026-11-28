@@ -9,20 +9,20 @@ use roostbot_core::{Integrations, Settings, WorkspaceId};
 use roostbot_exec::ExecServer;
 use roostbot_exec::sandbox::SandboxProvider;
 use roostbot_store::{
-    ApprovalStore, ArtifactStore, AutomationStore, BotStore, ChartAnnotationStore, ComputerStore,
-    DiskMemoryStore, InboxStore, IntegrationStore, MarketStore, McpSnapshotStore, McpStore,
-    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
-    MemoryChartAnnotationStore, MemoryComputerStore, MemoryInboxStore, MemoryIntegrationStore,
-    MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryPluginStore,
-    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore,
+    ApprovalStore, ArtifactStore, AutomationStore, BotStore, ChartAnnotationStore, CodeReviewStore,
+    ComputerStore, DiskMemoryStore, InboxStore, IntegrationStore, MarketStore, McpSnapshotStore,
+    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotStore,
+    MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore, MemoryInboxStore,
+    MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore,
+    MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore,
     MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore,
     MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgAutomationStore, PgBotStore, PgChartAnnotationStore, PgComputerStore,
-    PgInboxStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
-    PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
-    PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
-    PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
-    UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
+    PgArtifactStore, PgAutomationStore, PgBotStore, PgChartAnnotationStore, PgCodeReviewStore,
+    PgComputerStore, PgInboxStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore,
+    PgMcpStore, PgPluginStore, PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore,
+    PgThreadStore, PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore,
+    PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore,
+    ThreadStore, UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
@@ -53,6 +53,8 @@ pub struct Stores {
     pub workspace: Arc<dyn WorkspaceStore>,
     /// 制品元数据（分享码、版本、评论）。
     pub artifact: Arc<dyn ArtifactStore>,
+    /// Git review 与行级评论。
+    pub review: Arc<dyn CodeReviewStore>,
     /// MCP 配置与 vault 密钥（工作区级，批次 5a）。
     pub mcp: Arc<dyn McpStore>,
     /// 用户级 MCP（跨工作区）与内置服务的每用户开关。批次 5b 新增。
@@ -130,6 +132,7 @@ impl Stores {
                 thread: Arc::new(PgThreadStore::new(pool.clone())),
                 workspace: Arc::new(PgWorkspaceStore::new(pool.clone())),
                 artifact: Arc::new(PgArtifactStore::new(pool.clone())),
+                review: Arc::new(PgCodeReviewStore::new(pool.clone())),
                 mcp: Arc::new(PgMcpStore::new(pool.clone())),
                 mcp_user: Arc::new(PgUserMcpStore::new(pool.clone())),
                 mcp_snapshots: Arc::new(PgMcpSnapshotStore::new(pool.clone())),
@@ -155,6 +158,7 @@ impl Stores {
                 thread: Arc::new(MemoryThreadStore::new()),
                 workspace: Arc::new(MemoryWorkspaceStore::new()),
                 artifact: Arc::new(MemoryArtifactStore::new()),
+                review: Arc::new(MemoryCodeReviewStore::new()),
                 mcp: Arc::new(MemoryMcpStore::new()),
                 mcp_user: Arc::new(MemoryUserMcpStore::new()),
                 mcp_snapshots: Arc::new(MemoryMcpSnapshotStore::new()),

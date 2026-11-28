@@ -58,7 +58,8 @@ type TabBody =
   }
   | { kind: 'chart'; symbol: string; timeframe: string; workspaceId?: string }
   | ({ kind: 'tool'; preview: boolean } & ToolTabSpec)
-  | { kind: 'sources'; preview: boolean; messageId: string };
+  | { kind: 'sources'; preview: boolean; messageId: string }
+  | { kind: 'review'; reviewId: string | null };
 
 export type FileTab = { id: string } & TabBody;
 
@@ -145,6 +146,7 @@ const persistedTabSchemas = {
   memory: z.object({ kind: z.literal('memory') }),
   memo: z.object({ kind: z.literal('memo') }),
   browser: z.object({ kind: z.literal('browser') }),
+  review: z.object({ kind: z.literal('review'), reviewId: z.catch(z.string(), '') }),
   preview: z.object({
     kind: z.literal('preview'),
     // Outside the served range the tab would restore as a permanent error
@@ -265,6 +267,7 @@ function revive(t: PersistedTab): FileTab {
 }
 
 function toPersisted({ id: _id, ...body }: PersistableTab): PersistedTab {
+  if (body.kind === 'review') return { kind: 'review', reviewId: body.reviewId ?? '' };
   if (body.kind !== 'file') return body;
   const { location: _location, locationSeq: _seq, ...file } = body;
   return file;
@@ -701,6 +704,11 @@ export function useFileTabs(
     }), { loan: true }));
   }, []);
 
+  /** One review tab, pointed at the selected review (null = the review list/create surface). */
+  const openReview = useCallback((reviewId: string | null) => {
+    setState((prev) => place(prev, (t) => t.kind === 'review', () => ({ kind: 'review', reviewId })));
+  }, []);
+
   const pinTab = useCallback((id: string) => {
     patchTab(id, (t) => (isOnLoan(t) ? { ...t, preview: false } : t));
   }, [patchTab]);
@@ -759,6 +767,7 @@ export function useFileTabs(
     retargetChart,
     openTool,
     openSources,
+    openReview,
     patchTab,
     clearLocation,
     historyTarget,
@@ -767,7 +776,7 @@ export function useFileTabs(
   }), [
     state.tabs, activeTab, openPaths,
     activate, openFile, pinTab, closeTab, closeOut, newTab, showListing, openSettings, openMemory, openMemo, openStatus, openBrowser,
-    openPreview, openChart, retargetChart, openTool, openSources, patchTab, clearLocation, historyTarget, stepHistory, forgetPaths,
+    openPreview, openChart, retargetChart, openTool, openSources, openReview, patchTab, clearLocation, historyTarget, stepHistory, forgetPaths,
   ]);
 }
 
