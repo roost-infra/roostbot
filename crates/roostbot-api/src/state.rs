@@ -33,6 +33,8 @@ use sqlx::PgPool;
 use crate::admission::Admission;
 use crate::artifacts::{ArtifactBlobs, ArtifactSource, DirArtifactBlobs, DirWorkspaceSource};
 use crate::browser::{BrowserRuntime, SandboxBrowserRuntime};
+use crate::browser_egress::BrowserEgress;
+use crate::browser_frames::{FrameCache, FrameSource};
 use crate::browser_lease::ControlLease;
 use crate::browser_mcp::BrowserMcpConfig;
 use crate::cancels::Cancels;
@@ -265,6 +267,21 @@ pub struct AppState {
     /// 也构造不出来。**不等于**能力开关 `features.browser`：那个管前端入口与
     /// "接不接进工具面"（见 `crate::browser::browser_mcp_entry_for`）。
     pub browser_mcp: Option<Arc<BrowserMcpConfig>>,
+    /// 浏览器帧的抓取入口（`browser` 就绪时才有）。
+    ///
+    /// WS 帧流与 REST 截图兜底**共用**这里的缓存：同一工作区同一时刻只有
+    /// 一个连接真的去抓帧（见 [`FrameSource`]）。
+    pub browser_frames: Option<Arc<FrameSource>>,
+    /// 浏览器出口：拒绝审计 + 沙箱 Chromium 该用的代理 URL。
+    ///
+    /// 由 `apps/server` 在启动时构造（配了 `ROOSTBOT_BROWSER_EGRESS_PROXY_*`
+    /// 就同时起代理）；测试用默认值（没代理、空审计表）。
+    pub browser_egress: Arc<BrowserEgress>,
+    /// 浏览器工具清单的进程内快照（内置 server 没有 `mcp_servers` 行）。
+    ///
+    /// 见 [`crate::browser_snapshot`]：同步之后 `resolve_direct_tools` 才能列出
+    /// `browser__*`。失败有 60 秒负缓存，不会每个回合都等端点。
+    pub browser_snapshots: Arc<crate::browser_snapshot::BrowserSnapshots>,
     /// 进程级执行器（显式注入 / local 单机）。
     ///
     /// docker / daytona 的回合在 `spawn_run` 里按**线程所属工作区**解析
@@ -342,6 +359,8 @@ pub struct AppStateBuilder {
     browser: BrowserChoice,
     /// 浏览器 MCP 端点（默认从环境变量读；测试可显式注入）。
     browser_mcp: Option<Arc<BrowserMcpConfig>>,
+    /// 浏览器出口（默认空审计、无代理；`apps/server` 注入已启动的代理）。
+    browser_egress: Option<Arc<BrowserEgress>>,
     exec: Option<Arc<dyn ExecServer>>,
     command_jobs: Option<Arc<dyn CommandJobStore>>,
     ptc_runs: Option<Arc<dyn PtcRunStore>>,
@@ -601,6 +620,16 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_browser_mcp_config(mut self, config: BrowserMcpConfig) -> Self {
         self.browser_mcp = Some(Arc::new(config));
+        self
+    }
+
+    /// 注入浏览器出口（`apps/server` 起了代理就把同一份审计表交进来）。
+    ///
+    /// 不注入时是"没代理 + 空审计表"的本机直连形态：导航仍判策略，但页面自己
+    /// 发起的请求拦不住（见 [`BrowserEgress`] 的模块文档）。
+    #[must_use]
+    pub fn with_browser_egress(mut self, egress: Arc<BrowserEgress>) -> Self {
+        self.browser_egress = Some(egress);
         self
     }
 
@@ -865,6 +894,11 @@ impl AppStateBuilder {
             browser: None,
             browser_lease: Arc::new(ControlLease::new()),
             browser_mcp: browser_mcp.clone(),
+            browser_frames: None,
+            browser_egress: self
+                .browser_egress
+                .unwrap_or_else(|| Arc::new(BrowserEgress::default())),
+            browser_snapshots: Arc::new(crate::browser_snapshot::BrowserSnapshots::new()),
             exec: self.exec,
             command_jobs,
             ptc_runs,
@@ -882,6 +916,11 @@ impl AppStateBuilder {
                 Arc::new(SandboxBrowserRuntime::new(inner, config)) as Arc<dyn BrowserRuntime>
             }),
         };
+        // 帧抓取入口跟着运行时走：没有运行时的部署没有帧可抓（WS / 截图回 501）。
+        state.browser_frames = state
+            .browser
+            .clone()
+            .map(|runtime| Arc::new(FrameSource::new(runtime, Arc::new(FrameCache::new()))));
         state
     }
 }
@@ -990,6 +1029,7 @@ impl AppState {
             desktop: DesktopChoice::FollowSandbox,
             browser: BrowserChoice::FromEnv,
             browser_mcp: None,
+            browser_egress: None,
             exec: None,
             command_jobs: None,
             ptc_runs: None,

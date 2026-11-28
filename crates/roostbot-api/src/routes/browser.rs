@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 
 use crate::auth::Principal;
 use crate::browser::{BrowserCtx, BrowserError, BrowserRuntime, BrowserView, ControlRole};
+use crate::browser_egress::EgressSource;
 use crate::browser_lease::{ControlKind, TakeOutcome};
-use crate::browser_policy::{EgressVerdict, check_browser_egress};
 use crate::error::ApiError;
 use crate::routes::workspaces::workspace_for;
 use crate::routes::{Module, Route, route};
@@ -227,7 +227,10 @@ pub async fn browser_navigate(
         .filter(|action| !action.is_empty())
         .unwrap_or_else(|| "open".to_owned());
     let url = match action.as_str() {
-        "open" => Some(validate_open_url(body.url.as_deref().unwrap_or_default())?),
+        "open" => Some(validate_open_url(
+            &state,
+            body.url.as_deref().unwrap_or_default(),
+        )?),
         "back" | "forward" | "reload" => None,
         other => {
             return Err(ApiError::bad_request_with(json!({
@@ -294,7 +297,7 @@ pub async fn browser_navigate(
 ///
 /// 判定顺序：解析 → scheme → 凭据 → host/port → 出口黑名单。**拒绝理由用稳定
 /// 字符串**（`browser_policy::DENY_REASONS`），地址本身不回显（它可能带 token）。
-fn validate_open_url(raw: &str) -> Result<String, ApiError> {
+fn validate_open_url(state: &AppState, raw: &str) -> Result<String, ApiError> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(ApiError::bad_request_with(json!({
@@ -335,7 +338,11 @@ fn validate_open_url(raw: &str) -> Result<String, ApiError> {
             "message": "URL 缺少端口",
         }))
     })?;
-    if let EgressVerdict::Deny(reason) = check_browser_egress(host, port) {
+    // 出口判定 + 审计：拒绝记录进同一张表（与 WS 输入、出口代理共用）。
+    if let Some(reason) = state
+        .browser_egress
+        .deny_navigation(EgressSource::Navigate, host, port)
+    {
         return Err(ApiError::bad_request_with(json!({
             "code": "browser_egress_denied",
             "message": "浏览器出口策略拒绝了这个地址",
@@ -346,7 +353,7 @@ fn validate_open_url(raw: &str) -> Result<String, ApiError> {
 }
 
 /// 运行时的 HTTP 错误映射：没有浏览器 = 501（能力不存在），其余 = 503（这次失败）。
-fn api_error(err: &BrowserError) -> ApiError {
+pub(crate) fn api_error(err: &BrowserError) -> ApiError {
     let code = err.code();
     let message = err.to_string();
     if err.is_unavailable() {
