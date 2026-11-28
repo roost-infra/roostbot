@@ -17,6 +17,11 @@ scripts/run-astock-mcp.sh
 cd /Users/hjx/project/astock-data-mcp
 python3 -m pip install -r requirements.txt     # requests pandas numpy lxml mootdx
 python3 server.py --port 50052
+
+# 临时 venv（依赖不污染系统 python；按 requirements.txt 装，numpy 会落到 1.26.x）
+python3 -m venv /tmp/astock-venv-clean
+/tmp/astock-venv-clean/bin/python -m pip install -r requirements.txt
+ASTOCK_MCP_PYTHON=/tmp/astock-venv-clean/bin/python scripts/run-astock-mcp.sh
 ```
 
 自检（三个端点都不需要鉴权）：
@@ -185,13 +190,111 @@ curl -s http://127.0.0.1:50052/tools | python3 -c \
   （解析、校验、`filter_tools`、注册、`PresetMcpTool`）；
 - 单测全离线：预设 6 条以上 + 过滤 3 条 + 本地假 MCP HTTP server（axum）跑
   `initialize`/`tools/list`/`tools/call`，验证 8→6 与未配置→不注册；
-- `scripts/run-astock-mcp.sh`（依赖探测，不替用户装依赖）。
+- `scripts/run-astock-mcp.sh`（依赖探测，不替用户装依赖；支持 `ASTOCK_MCP_PYTHON`
+  指向临时 venv）；
+- **真机端到端**（2026-11-28）：真实 Python sidecar 47 工具 → 本仓只注册 `expose`
+  的 8 个；agent 通过预设调 `get_a_realtime` 拿到真实行情；sidecar 挂起时 5s
+  超时降级、回合继续。
 
 没做（明确的边界，不是遗漏）：
 
-- **没有启动真实 Python sidecar 做端到端验证**（要求"不装依赖、不跑 e2e"）：
-  `initialize` 的 `Mcp-Session-Id`、`isError` 形状都是读源码 + 假 server 覆盖的；
-- 没有给预设加健康检查 / 结果缓存：URL 配了但 sidecar 没起，每次装配工具面会等
-  一次 5s 超时（`PRESET_DISCOVERY_TIMEOUT`）后降级；
+- **另外 39 个工具没有 expose**（涨停池、龙虎榜、资金流、研报、期权、F10…），
+  要加就逐个进 `expose`；
+- 没有给预设加健康检查 / 结果缓存 / 落盘：URL 配了但 sidecar 没起，每次装配工具面
+  会等一次 5s 超时（`PRESET_DISCOVERY_TIMEOUT`）后降级；
 - 没有把预设接进 `builtin_mcp.json` 的前端列表（预设不是"内置服务"，不做开关）；
-- 没有 MCP 结果的落盘（`> 256 KiB` 截断，`mcp_direct` 的 spill 路径尚未共用）。
+- 没有做 47 工具全量 e2e / 压测：本次只真机调用了 `get_a_realtime` 一条（其余 7 条
+  的 `tools/list` 注册已覆盖），也没有测上游数据源故障时的具体错误文案。
+
+## 8. 真机端到端验证（2026-11-28）
+
+### 环境
+
+| 项 | 值 |
+|---|---|
+| sidecar | `/Users/hjx/project/astock-data-mcp`（`server.py`，47 工具） |
+| Python | 3.9.6；干净 venv `/tmp/astock-venv-clean`（按 `requirements.txt` 安装） |
+| 已装依赖 | requests 2.32.5 / pandas 2.3.3 / numpy **1.26.4** / lxml 6.2.0 / mootdx 0.11.7 |
+| sidecar 端口 | `127.0.0.1:50052`（`/health`：`{"status":"ok","version":"1.0.0","tools":47,"auth":false}`） |
+| 本仓二进制 | `cargo build -p roostbot-server`（分支 `feat/integration-verify`） |
+| 本仓端口 | `127.0.0.1:8100`（临时实例，**没有碰 8099**） |
+| 预设开关 | `ROOSTBOT_ASTOCK_MCP_URL=http://127.0.0.1:50052/mcp` |
+| 模型 | 本地 OpenAI 兼容假模型（`:18082`）：第一轮返回 `astock-data__get_a_realtime` 的 `tool_call`，第二轮把工具结果原样带回 |
+
+> 依赖说明（如实记录）：干净 venv 按 `requirements.txt` 装到了 `numpy 1.26.4`，
+> 满足 `numpy>=1.26,<2`；系统 Python 里另外装的 `numpy 2.0.2` 本次**没有使用**。
+> 临时 venv 里还带了 mootdx 依赖的 `py_mini_racer`，Python 3.9 下可正常安装。
+
+### 实测摘要
+
+1. **sidecar 直连**（绕开本仓，先确认上游真的活着）：
+
+   ```bash
+   curl -s http://127.0.0.1:50052/health
+   # {"status":"ok","version":"1.0.0","tools":47,"auth":false}
+   curl -s -X POST http://127.0.0.1:50052/mcp -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":3,"method":"tools/call",
+          "params":{"name":"get_a_realtime","arguments":{"symbol":"600519"}}}'
+   # result.content[0].text:
+   # [{"symbol":"600519","name":"贵州茅台","price":1472.36,"change":3.36,
+   #   "pct_change":0.23,"prev_close":1469.0,"pe":22.4,"pb":6.79}]
+   ```
+
+2. **只注册 expose 的 8 个**。服务端启动后第一次装配工具面（首条消息）日志：
+
+   ```text
+   预设 MCP 已注册 preset=astock-data url=http://127.0.0.1:50052/mcp registered=8 filtered_out=39
+   ```
+
+   同一次回合发给模型的 `tools` 数组共 34 个（26 个非 astock + 8 个 astock），
+   `astock-data__*` 恰好是预设里的 8 个：`get_a_realtime` `get_a_hist`
+   `get_a_intraday` `get_a_indices` `get_a_search` `get_a_stock_info`
+   `get_a_financials` `get_a_financial_statements`。
+
+3. **`tools/call get_a_realtime` 真实返回**。第一次调用被线程默认 bot 的审批门拦下
+   （bot `Chief of Staff`，`approval=ask`；`item_started` 的 `type=approval_request`、
+   `reason=需要确认 astock-data__get_a_realtime`——这是审批策略，不是 sidecar 故障）；
+   `POST /api/v1/approvals/{id}/answer {"decision":"approve_always"}` 续跑回合产生：
+
+   ```text
+   event: item_completed  type=tool_result  ok=true
+   preview: [{"amount":5849110000.0,"change":3.36,"high":1481.41,...,"name":"贵州茅台",
+              "price":1472.36,"symbol":"600519","turnover":0.32,"volume":3980800}]
+   ```
+
+   随后的 assistant message 是 `TOOL_RESULT_RECEIVED: [...同一份行情...]`，
+   证明结果是从本仓的 MCP 客户端 → sidecar → 腾讯行情一路拿回来的，不是假模型编的。
+
+4. **sidecar 不在时 5s 超时降级**。用 `SIGSTOP` 让 sidecar 还能被 connect、但不回
+   HTTP（比直接 kill 更接近"卡住"）：
+
+   ```text
+   POST message 立即返回（run 异步起跑）
+   模型第一次收到请求: 5.19s（装配工具面等满 PRESET_DISCOVERY_TIMEOUT=5s）
+   该请求 tools: 26 个，astock-data__* = 0
+   回合: status=completed（没有因为 sidecar 不在而失败）
+   服务端日志: ERROR 预设 MCP 不可用；跳过这个 server
+              error=发现 astock-data 的工具失败: 连接 MCP server 失败:
+                    error sending request for url (http://127.0.0.1:50052/mcp)
+   ```
+
+   恢复 `SIGCONT` 后 `/health` 立即返回 200。发现发生在**每次装配工具面**（本次第
+   1、2 个回合的日志都各出现一次 `registered=8`，第 3 个回合是 `不可用`），所以
+   sidecar 恢复后下一个回合应重新注册；本次没有再发第 4 个回合复测这一点。
+
+### 失败模式 / 排查
+
+| 现象 | 含义 | 处理 |
+|---|---|---|
+| 日志 `预设 MCP 已注册 ... registered=0` | URL 通了，但 `expose` 的名字一个都对不上（上游改名/写错） | 用 `curl :50052/tools` 对真实名字 |
+| 日志 `预设 MCP 不可用；跳过这个 server` | sidecar 没起 / 卡住 / 端口不通 | 先 `curl :50052/health`；回合会降级继续，但工具面没有 astock |
+| 首条工具调用返回 `approval_request` | 审批门要求确认，不是 sidecar 报错 | `approve` / `approve_always`（后者本线程不再问同名工具） |
+| `tools/call` 返回 `isError: true` | 上游数据源/参数错误，走"成功的 JSON-RPC + isError 正文" | 看正文；不要把它当成传输失败重试 |
+| 行情为空/字段缺 | 上游源（腾讯/新浪/东财…）盘后/停牌/限流 | 如实告诉用户，不要补造数字；换交易时段重试 |
+| 工具面突然少了 astock | `ROOSTBOT_ASTOCK_MCP_URL` 没配 / 配在别的进程 | 这是部署开关；未配置 = 能力关闭，不是故障 |
+
+### 复现边界
+
+- 本次只起了一个整跑 sidecar（47 工具），没有测分域 `mcp_domain_server.py`；
+- 只真机调用了 `get_a_realtime`，其余 7 个只验证了注册与 schema；
+- 行情是测试时点的真实快照，隔天复跑价格会变，不要拿本文的数字当断言基线。
