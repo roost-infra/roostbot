@@ -45,6 +45,6 @@ if (typeof window === 'undefined') {
   await i18n.changeLanguage('en-US');
   installBrowserTraps();
 } else {
-  void initI18n(catalogs);
+  await initI18n(catalogs);
   installJsdomShims();
 }

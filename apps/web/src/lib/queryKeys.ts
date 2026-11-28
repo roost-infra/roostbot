@@ -392,6 +392,17 @@ export const queryKeys = {
     // Today's market-wide brief, as markdown for the agent.
     marketBrief: () => [...queryKeys.insights.all, 'market-brief'],
   },
+  // The A-share dashboard contribution. Its own root: the reads are this
+  // instance's own view of its upstreams, so nothing else invalidates them and
+  // a plugin switch leaves every other page's cache alone.
+  ashare: {
+    all:     ['ashare'],
+    // The index strip. The symbol row is in the key because the entry holds
+    // exactly that row, so a region switch reads its own entry.
+    indices: (symbols: readonly string[]) => [...queryKeys.ashare.all, 'indices', [...symbols]],
+    // Provider health — an instance-local read with its own cadence.
+    health:  () => [...queryKeys.ashare.all, 'health'],
+  },
 
 };
 

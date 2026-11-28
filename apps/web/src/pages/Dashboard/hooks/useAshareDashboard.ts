@@ -1,0 +1,280 @@
+/**
+ * Server state for the A-share P0 widgets (ADR 0019, batch 1).
+ *
+ * Batch 1 draws only on endpoints that already exist, so each read is either a
+ * page-local call (indices, health) or a hook the dashboard already owns
+ * (watchlist, threads, automations). Every hook reports what its widget needs
+ * to draw four states — first-load `loading`, `error`, `empty` (an empty list),
+ * and `stale` (a refresh failed after data landed, or the provider declared its
+ * own row stale) — plus the `asOf` the stale banner prints.
+ *
+ * @module pages/Dashboard/hooks/useAshareDashboard
+ */
+import { useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import type { QuoteRow } from '@/lib/quotes';
+import { queryKeys } from '@/lib/queryKeys';
+import { useLocale } from '@/hooks/useLocale';
+import { useQuotes } from '@/lib/quotes';
+import { getRecentThreads } from '@/pages/ChatAgent/utils/api';
+import { useAutomations } from '@/pages/Automations/hooks/useAutomations';
+import { automationCensus } from '@/pages/Automations/utils/status';
+
+import type { ThreadsResponse } from '@/types/api';
+import { useDashboardContext } from '../widgets/framework/DashboardDataContext';
+import type { WatchlistRow } from './useWatchlistData';
+import { getAshareHealth, getAshareIndexSnapshot } from '../utils/ashare';
+import type { AshareHealth } from '../utils/ashare';
+import { marketIndexName, marketIndexSymbols } from '../utils/markets';
+
+/** One tile of the index strip: the region's name for the index plus its print. */
+export interface AshareIndexTile {
+  symbol: string;
+  name: string;
+  price: number | null;
+  change: number | null;
+  changePercent: number | null;
+}
+
+export interface AshareIndicesResult {
+  tiles: AshareIndexTile[];
+  asOf: number | null;
+  /** A refresh that failed while tiles are still on screen, or a row the
+   *  provider declared stale. The tiles stay up either way. */
+  stale: boolean;
+  loading: boolean;
+  error: Error | null;
+  refetch: () => void;
+}
+
+const INDEX_REFETCH_MS = 30_000;
+
+/**
+ * The A-share index strip, from the existing batch snapshot endpoint.
+ *
+ * Pinned to the CN catalog rather than to the dashboard's current region: an
+ * A-share preset's tape says A-share even when the reader has switched the rest
+ * of the page to US.
+ */
+export function useAshareIndices(): AshareIndicesResult {
+  const locale = useLocale();
+  const symbols = useMemo(() => marketIndexSymbols('cn'), []);
+  const query = useQuery({
+    queryKey: queryKeys.ashare.indices(symbols),
+    queryFn: ({ signal }) => getAshareIndexSnapshot(symbols, { signal }),
+    staleTime: 10_000,
+    refetchInterval: INDEX_REFETCH_MS,
+    refetchIntervalInBackground: false,
+  });
+
+  const tiles = useMemo<AshareIndexTile[]>(
+    () =>
+      symbols.map((symbol, i) => {
+        const quote = query.data?.quotes[i];
+        return {
+          symbol,
+          name: marketIndexName(symbol, locale) ?? symbol,
+          price: quote?.price ?? null,
+          change: quote?.change ?? null,
+          changePercent: quote?.changePercent ?? null,
+        };
+      }),
+    [symbols, query.data, locale],
+  );
+
+  return {
+    tiles,
+    asOf: query.data?.asOf ?? null,
+    // A failed refetch turns the query `error` but keeps its last `data`; that
+    // is precisely the case the stale banner exists for.
+    stale: query.data?.stale === true || (query.isError && query.data !== undefined),
+    loading: query.isLoading,
+    error: query.error,
+    refetch: () => { void query.refetch(); },
+  };
+}
+
+/** Where a quote row states its print time: the row's own, else the measured one. */
+function quoteTime(row: QuoteRow | undefined): number | null {
+  if (!row) return null;
+  if (typeof row.as_of === 'number' && Number.isFinite(row.as_of)) return row.as_of;
+  const measured = row.freshness?.actual_latest;
+  return typeof measured === 'number' && Number.isFinite(measured) ? measured : null;
+}
+
+export interface AshareWatchlistResult {
+  rows: WatchlistRow[];
+  asOf: number | null;
+  /** Every listed symbol is missing its quote, or the provider declared one
+   *  stale. The symbols stay listed: an unpriced board is not an empty one. */
+  stale: boolean;
+  loading: boolean;
+  error: Error | null;
+  refetch: () => void;
+}
+
+/**
+ * The watchlist board: membership from the dashboard's watchlist, prices from
+ * the shared quote layer.
+ *
+ * The quote layer is keyed per symbol, so observing the same symbols here
+ * shares the dashboard's one batch read — and the market WebSocket's
+ * write-through — instead of asking the upstream for them a second time. The
+ * observer repeats the watchlist hook's own options so it cannot change the
+ * shared entries' freshness policy; it reads their timestamps and nothing else.
+ */
+export function useAshareWatchlistBoard(): AshareWatchlistResult {
+  const { watchlist } = useDashboardContext();
+  const symbols = useMemo(
+    () => watchlist.rows.map((row) => String(row.symbol).trim().toUpperCase()).filter(Boolean),
+    [watchlist.rows],
+  );
+  const { quotes } = useQuotes(symbols, { staleTime: 30_000, refetchInterval: 60_000 });
+
+  const asOf = useMemo(() => {
+    let newest: number | null = null;
+    for (const symbol of symbols) {
+      const t = quoteTime(quotes[symbol]);
+      if (t !== null && (newest === null || t > newest)) newest = t;
+    }
+    return newest;
+  }, [symbols, quotes]);
+
+  const unpriced =
+    watchlist.rows.length > 0 && watchlist.rows.every((row) => row.quoteAvailable === false);
+  const declaredStale = symbols.some((symbol) => quotes[symbol]?.freshness?.label === 'stale');
+  // A settled membership read that did not arrive is an error; a settled
+  // membership whose prices are missing is the stale case (the list itself is
+  // content the reader can still act on).
+  const membershipFailed = !watchlist.loading && !watchlist.loaded;
+
+  return {
+    rows: watchlist.rows,
+    asOf,
+    stale: unpriced || declaredStale,
+    loading: watchlist.loading,
+    error: membershipFailed ? new Error('watchlist unavailable') : null,
+    refetch: () => { void watchlist.fetchWatchlist(); },
+  };
+}
+
+/** One thread as the desk lists it. */
+export interface AshareDeskThread {
+  id: string;
+  title: string;
+  updatedAt: string | null;
+}
+
+/** The automations census the desk prints beside the thread list. */
+export interface AshareDeskCensus {
+  total: number;
+  attention: number;
+  running: number;
+  scheduled: number;
+}
+
+export interface AshareAgentDeskResult {
+  threads: AshareDeskThread[];
+  census: AshareDeskCensus;
+  asOf: number | null;
+  /** One of the two reads failed while the other still shows content. */
+  stale: boolean;
+  loading: boolean;
+  error: Error | null;
+  refetch: () => void;
+}
+
+const DESK_THREAD_LIMIT = 6;
+
+/** The agents' desk: what is open, what is running, what needs a decision. */
+export function useAshareAgentDesk(): AshareAgentDeskResult {
+  const threadsQuery = useQuery({
+    queryKey: queryKeys.threads.recent(DESK_THREAD_LIMIT),
+    queryFn: () => getRecentThreads(DESK_THREAD_LIMIT, 0) as Promise<ThreadsResponse>,
+    staleTime: 30_000,
+  });
+  const automations = useAutomations();
+
+  const threads = useMemo<AshareDeskThread[]>(
+    () =>
+      (threadsQuery.data?.threads ?? []).slice(0, DESK_THREAD_LIMIT).map((thread) => ({
+        id: thread.thread_id,
+        title: thread.title ?? '',
+        updatedAt: thread.updated_at ?? null,
+      })),
+    [threadsQuery.data],
+  );
+
+  const census = useMemo<AshareDeskCensus>(() => {
+    const counts = automationCensus(automations.automations);
+    return {
+      total: automations.automations.length,
+      attention: counts.attention,
+      running: counts.running,
+      scheduled: counts.scheduled,
+    };
+  }, [automations.automations]);
+
+  const hasThreads = threads.length > 0;
+  const hasAutomations = census.total > 0;
+  const threadsFailed = threadsQuery.isError && !hasThreads;
+  const automationsFailed = !!automations.error && !hasAutomations;
+
+  return {
+    threads,
+    census,
+    // The read time is the honest "as of" here: neither endpoint stamps a data
+    // time, and the desk's content is whatever the two lists last answered.
+    asOf: threadsQuery.dataUpdatedAt > 0 ? threadsQuery.dataUpdatedAt : null,
+    stale: (threadsQuery.isError && hasThreads) || (!!automations.error && hasAutomations),
+    loading: (threadsQuery.isLoading && !hasThreads) || (automations.loading && !hasAutomations),
+    error: threadsFailed && automationsFailed ? (threadsQuery.error ?? automations.error) : null,
+    refetch: () => { void threadsQuery.refetch(); },
+  };
+}
+
+export interface AshareHealthResult {
+  health: AshareHealth | null;
+  asOf: string | null;
+  /** The upstream feeding the data is not `ok`, or a refresh failed after the
+   *  last answer landed. */
+  stale: boolean;
+  loading: boolean;
+  error: Error | null;
+  refetch: () => void;
+}
+
+const HEALTH_REFETCH_MS = 30_000;
+
+/** Upstream health: which provider answers, its breaker state, the last error. */
+export function useAshareHealth(): AshareHealthResult {
+  const query = useQuery({
+    queryKey: queryKeys.ashare.health(),
+    queryFn: ({ signal }) => getAshareHealth({ signal }),
+    staleTime: 15_000,
+    refetchInterval: HEALTH_REFETCH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const health = query.data ?? null;
+  const degraded = health !== null && health.upstream !== 'ok';
+  return {
+    health,
+    asOf: health?.asOf ?? null,
+    stale: degraded || (query.isError && health !== null),
+    loading: query.isLoading,
+    error: query.error,
+    refetch: () => { void query.refetch(); },
+  };
+}
+
+/** What every A-share widget view needs to draw its four states, whichever
+ *  hook fills it. Kept here so the views can be rendered in a test with plain
+ *  props instead of a QueryClient and a dashboard around them. */
+export interface AshareViewState {
+  loading: boolean;
+  error: Error | null;
+  stale: boolean;
+  /** Print time of the content on screen (Unix ms), null when unknown. */
+  asOf: number | null;
+  refetch: () => void;
+}
