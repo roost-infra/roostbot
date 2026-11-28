@@ -51,14 +51,14 @@ pnpm test -- --testTimeout=60000   # 机器上有别的重活时，用它区分�
 
 ### A 类：契约漂移——测试按 dsalpha 的 Python 后端写的，roostbot 的 Rust API 没有这些形状
 
-| 用例 | 数量 | 依据 |
+| 用例 | 数量 | 现状（2026-11-29 定口径后） |
 |---|---|---|
-| `useChatMessages.autoRetry.test.ts` | 21 | 客户端打 `POST /threads/{id}/retry` 并等 `event: retry` + `recovery` 字段；**Rust 端既无 `/retry` 路由，也无 `retry` 帧**（`grep -rn '"retry"' crates/` 只命中无关的备份扫描），测试里真实 transport 收到 404 |
-| `sendChatMessageStream: per-turn tuning / subagents / steer_only`（`api.test.ts`） | 5 | Rust 的 `SendBody` 只有 `message/model/mode/attachments`；客户端有意不发 `fast_mode` / `subagents_allowed` / `reasoning_effort`（`utils/api/messages.ts` 有注释），`steer_only` 已改名 `mode: "steer"` |
-| `replayThreadHistory: the page request`（`api.test.ts`） | 3 | 客户端改走 `GET /threads/{id}/messages?limit&before`，测试还断言旧的 `/messages/replay?before_turn` |
+| `useChatMessages.autoRetry.test.ts` | 21 | **仍红**。Rust 端既无 `POST /threads/{id}/retry` 也无 `event: retry` 帧，真实 transport 收到 404。口径：删前端死路径（Arch 决定），但该路径与 `useChatMessages.ts` 的 113 处引用、以及失败回复上的手动 Retry 共用代码，不是一次可安全摘除的孤立模块 → 交给前端在 #122 里做，做完一并删这 21 个用例 |
+| `sendChatMessageStream: per-turn tuning / subagents`（`api.test.ts`） | 4 | **已改为断言「请求体没有这些字段」**，并在旁注指向 #122（后端补字段时这条会提醒一起改）。`steer_only` 改断言 `mode: "steer"` |
+| `replayThreadHistory: the page request`（`api.test.ts`） | 3 | **已按新契约改**：`GET /threads/{id}?limit&before`（`beforeTurn` 保留在签名里但不上线，因客户端改为 seq 分页） |
+| `artifact_comment_ids / reading / request_key / workspace_id`（`api.test.ts`） | 2 | **同上改为断言不存在**（`SendBody` 没有这些字段） |
 
-> 这三组都是**产品口径**问题：是补后端（retry + tuning 字段），还是删掉前端死路径和它们的测试。
-> 见 §4 的待决项。
+> 结论：`api.test.ts` 89/89 已绿；**只剩 retry 那 21 个**等前端删死路径。
 
 ### B 类：断言 / mock 过期（已在本次修复）
 
@@ -73,18 +73,20 @@ pnpm test -- --testTimeout=60000   # 机器上有别的重活时，用它区分�
 ### C 类：待复验（在负载机器上观察到，尚未在安静环境逐个定性）
 
 `replayHistory.leftOnScreen` 5 · `FilePanel.emptyTab` 3 · `ComputersDialog.remoteControl` 1 ·
-`Orders.page` 1 · `BotsPanel` 1。多数像超时（`userEvent` + 默认 5s），但没有复验前不要当结论。
+`Orders.page` 1 · `BotsPanel` 1 · `useChatMessages.forkRefusal` 3。多数像超时（`userEvent` + 默认 5s），
+`forkRefusal` 那 3 个和 retry 是一套数据流，等 #122 一起处理。复验前不要当结论。
 
-## 4. 待决（挡住把 `pnpm test` 提成必需检查）
+## 4. 已定的口径（2026-11-29，Arch）
 
-1. **retry 协议**：后端补 `/retry` + `retry` 帧，还是删掉前端 `session/stream/autoRetry.ts` 与它的 24 个用例？
-2. **per-turn tuning**：发送体的 `fast_mode` / `subagents_allowed` / `reasoning_effort` 后端要不要实现？
-   现在 UI 上有开关、发送时被丢掉（`utils/api/messages.ts` 注释：*"they are the old backend's.
-   Dropped until ours has them"*）——用户翻开关没有效果，这是产品缺口，不是测试问题。
-3. `docs/design/web-adaptation-todo.md` §7 的「5 个过期断言测试」里，`api.stop.test.ts` 已随实现收敛；
-   `api.test.ts` 的 4 个 replay 断言与 3 个 tuning 断言仍在此列。
+1. **retry：删前端，不补后端。** `/retry` 与 `retry` 帧不存在；roostbot 的 turn/item 是历史真相（ADR 0013），
+   「重跑」要新增 turn，先定语义 → **#122**（4 个待定设计点）。删代码这件事交给前端做（见上表：不是孤立模块）。
+2. **per-turn tuning：不删客户端，只改断言。** 客户端本来就不发这几个字段；测试改成断言「不发」并指向 #122，
+   后端哪天加了字段，这几条会立刻提醒要一起改。
+3. `replayThreadHistory` 断言按新契约走（端点是有意换的）。
+4. e2e：`pnpm test:e2e` 跑不了任何用例（没有 `playwright.config.js`、没有功能 spec）→ **#123**，不归本基线管。
 
-这三项定了，基线的 A 类一次清掉，`ci.yml` 的 `web` job 才能把 `pnpm test` 取消注释并设为必需。
+**因此 `ci.yml` 的 `pnpm test` 暂时仍不打开**：等 #122 把 retry 死路径（含那 21 个用例）删掉，
+再一次性打开并设为必需检查。
 
 ## 5. 复跑与判红
 
