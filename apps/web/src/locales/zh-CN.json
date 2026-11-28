@@ -7756,7 +7756,7 @@
     "authorizeTitle": "授权 {{name}}",
     "authorizeNote": "在浏览器里完成授权，然后回来刷新。",
     "footnote": "上游 token 留在 Composio；dsalpha 只在你的 vault 里保存项目 Key。工具通过 composio 连接器提供给 Bot。",
-    "notEnabled": "服务端未配置连接应用。"
+    "notEnabled": "当前部署未配置 Composio 上游（ROOSTBOT_CONNECTED_APPS_BASE_URL），托管应用暂不可用。"
   },
   "linkMenu": {
     "openInBrowser": "在 Agent 浏览器中打开",

@@ -192,6 +192,8 @@ export function AppsList() {
   const showSetup = !configured || editingKey;
   const busy = saveKey.isPending || connect.isPending || disconnect.isPending;
 
+  // Off means this deployment has no Composio upstream: say that (with the
+  // variable an operator has to set) instead of leaving a bare "not enabled".
   if (!connectedAppsEnabled) {
     return <FeatureOff hint={t('apps.notEnabled')} />;
   }

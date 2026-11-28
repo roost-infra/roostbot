@@ -7838,7 +7838,7 @@
     "authorizeTitle": "Authorize {{name}}",
     "authorizeNote": "Finish in the browser, then come back and refresh.",
     "footnote": "Provider tokens stay with Composio; dsalpha only keeps the project key in your vault. Tools appear to your bots through the composio connector.",
-    "notEnabled": "Connected apps are not configured on this server."
+    "notEnabled": "This deployment has no Composio upstream configured (ROOSTBOT_CONNECTED_APPS_BASE_URL), so managed apps are unavailable."
   },
   "linkMenu": {
     "openInBrowser": "Open in agent browser",
