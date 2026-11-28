@@ -752,7 +752,7 @@ mod tests {
 
         let by_tag = catalog.list("基本面", None, &HashSet::new());
         assert!(by_tag.iter().any(|card| card.slug == "a-share-researcher"));
-        assert!(by_tag.len() >= 1);
+        assert!(!by_tag.is_empty());
 
         let by_summary = catalog.list("行情", None, &HashSet::new());
         assert!(!by_summary.is_empty());
