@@ -82,6 +82,17 @@ impl BrowserRuntime for FakeBrowser {
         }
         Ok(b"\x89PNG".to_vec())
     }
+
+    async fn send_input(
+        &self,
+        _ctx: &BrowserCtx,
+        _calls: &[(&'static str, Value)],
+    ) -> Result<(), BrowserError> {
+        if self.unavailable {
+            return Err(BrowserError::Unavailable("fake: 没有浏览器".to_owned()));
+        }
+        Ok(())
+    }
 }
 
 struct Harness {

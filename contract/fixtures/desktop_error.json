@@ -1,0 +1,18 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Computers/desktopApi.ts 的调用点与 apps/web/src/api/client.ts 的 ApiError，不是从后端生成）。没有桌面能力的部署：会话 / takeover / 截图一律 **501 desktop_unavailable**（前端按码隐藏入口，不伪造 URL / 空 base64）。错误体统一 {detail: {...}}。",
+  "endpoint": "POST /api/v1/computers/{computer_id}/desktop/session",
+  "source": "apps/web/src/pages/Computers/desktopApi.ts（requestDesktop / getDesktopPreview）；apps/web/src/api/client.ts::ApiError 读 detail.message；错误码见 docs/contracts/computers.md §4",
+  "required": {
+    "detail": {
+      "code": "desktop_unavailable",
+      "hint": null
+    }
+  },
+  "optional": {
+    "$comment": "hint 是给人看的说明，文案会变，不锁字面值。GET .../desktop/sessions 在没有运行时时仍是 200 + []（历史是存储事实，不依赖运行时）。",
+    "also_applies_to": [
+      "POST /api/v1/computers/{computer_id}/desktop/takeover",
+      "POST /api/v1/computers/{computer_id}/desktop/screenshot"
+    ]
+  }
+}

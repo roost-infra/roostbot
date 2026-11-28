@@ -70,51 +70,146 @@ workspace  >  user  >  platform
 `GET /skills/{name}/content` 对内置技能同样可用（整份 SKILL.md，`scope: "platform"`），
 详情面板不会空。
 
-## 2. 迁入了哪 8 个，改了什么
+## 2. 迁移全景：dsalpha 44 个 → 本仓 44 个
 
-来源：dsalpha `/Users/hjx/dsalpha/plugins/*/skills/*/SKILL.md`（共 44 个），
-本批只迁与现有工具配套的 8 个：
+### 计数口径（44 = 原有 8 + 本批 36）
 
-| 资产 | 来源 | 用到的真实工具 |
+issue #21 的盘点：dsalpha 共 44 个 SKILL.md，已迁 8 个，剩余 36 个。按仓库复核
+（2026-11-28）：
+
+```bash
+find /Users/hjx/dsalpha/plugins -name SKILL.md | wc -l    # 44
+```
+
+44 个，分布在 9 个插件包中的 7 个（`a-share` 4、`alternative_data` 3、
+`langalpha_deliverables` 9、`langalpha_research` 21、`langalpha_service` 3、
+`sec-filings` 2、`trading-desk` 2；`langalpha_market_data` / `yfinance` 只有 MCP
+server、没有技能）。**本仓现在 44 个平台技能 = 原有 8 个 + 本批 36 个。**
+
+### 去重与冲突
+
+- **同名的 8 个跳过**，保留本仓已按真实工具改写过的版本：
+  `3-statements`、`chart-annotation`、`company-profile`、`earnings-analysis`、
+  `earnings-preview`、`market-watch`、`morning-note`、`research-conventions`。
+- **跨包同名冲突本批没有触发**：44 个名字在 dsalpha 里唯一，一个名字只在一个包里。
+  `langalpha_research > langalpha_service > 其它` 的取用顺序因此没有实际用到，
+  但口径留在这一节，后续真的撞名时按它取。
+- 目录名 = frontmatter `name`，全部小写 kebab-case、全局唯一（测试
+  `all_assets_are_embedded_and_named_consistently` 钉住）。
+
+### 本批迁入的 36 个
+
+"真实工具"列只列本部署**确实存在**的工具（前三四个；完整清单见
+`crates/roostbot-tools/src/*.rs`）；"缺口"列就是资产正文开头
+`## Availability in this deployment` 那一段要说的东西。
+
+| 资产 | dsalpha 包 | 用到的真实工具 | 缺口（Availability 里写明） |
+|---|---|---|---|
+| `a-share-dragon-tiger` | `a-share` | `get_quote`, `get_daily_prices`, `get_market_overview` | 龙虎榜 / 席位 / 资金流（无 aktools；可选 astock 只覆盖行情） |
+| `a-share-fundamentals` | `a-share` | `get_quote`, `get_daily_prices`, `get_market_overview` | 财报比率 / 研报 / 公告（无 aktools；可选 astock 覆盖三大表） |
+| `a-share-limit-up` | `a-share` | `get_quote`, `get_daily_prices`, `get_market_overview` | 涨停 / 跌停 / 炸板池（无） |
+| `a-share-market-review` | `a-share` | `get_quote`, `get_daily_prices`, `get_market_overview` | 涨跌家数 / 板块轮动 / 北向资金（无） |
+| `browser` | `alternative_data` | `run_command` | 浏览器工具 / `agent-browser` CLI（无，能力开关默认关） |
+| `catalyst-calendar` | `langalpha_research` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | 财报与宏观日历、`WebSearch`/`WebFetch`（无） |
+| `check-deck` | `langalpha_research` | `execute_code`, `publish_artifact` | pptx 抽取 / 渲染脚本、issue 分类参考文件（未随二进制） |
+| `check-model` | `langalpha_research` | `execute_code` | xlsx `recalc.py` / `audit.py`、参考文件（未随二进制） |
+| `competitive-analysis` | `langalpha_research` | `execute_code` | 无数据工具；框架 / 单元经济参考文件未随二进制 |
+| `comps-analysis` | `langalpha_research` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | fundamentals / 共识 / 10-K（无） |
+| `dcf-model` | `langalpha_research` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | fundamentals / 宏观 / beta / ERP（无） |
+| `docx` | `langalpha_deliverables` | `write_file`, `run_command`, `execute_code`, `publish_artifact` | python-docx、pandoc、redline 脚本（未随二进制，需自写） |
+| `html-report` | `langalpha_deliverables` | `run_command`, `execute_code`, `publish_artifact` | `ShowWidget`（无）→ 交付 HTML 文件 |
+| `idea-generation` | `langalpha_research` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | `screen_stocks`、float / 空头 / 新闻（无） |
+| `impact-analysis` | `langalpha_research` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | 财报 / 宏观序列 / 评级变动 / screener（无） |
+| `initiating-coverage` | `langalpha_research` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | filings / 共识 / peer 数据（无）、`Task`（改 spawn_agent） |
+| `inline-widget` | `langalpha_deliverables` | `execute_code`, `publish_artifact` | `ShowWidget`（无） |
+| `interactive-dashboard` | `langalpha_deliverables` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | `GetPreviewUrl` / Playwright / Docker / YF MCP（无） |
+| `langalpha-doc` | `langalpha_service` | `read_file`, `write_file`, `list_dir`, `run_command` | 上游平台文档差异（记忆挂载、聊天 App、workflow 目录） |
+| `market-regime` | `trading-desk` | `get_quote`, `get_daily_prices`, `get_market_overview`, `execute_code` | movers / screener / 经济日历 / `WebSearch`（无） |
+| `model-update` | `langalpha_research` | `execute_code` | xlsx `insert.py` / `recalc.py`（未随二进制） |
+| `onboarding` | `langalpha_service` | `get_quote`, `get_daily_prices`, `get_market_overview`, `read_file` | 券商连接器（可选、未配置就没有）、Market brief、`WebSearch`、问题卡与建工作区工具（无） |
+| `pdf` | `langalpha_deliverables` | `write_file`, `run_command`, `execute_code`, `publish_artifact` | pdfplumber / poppler / pypdf / reportlab / qpdf 与脚本（未随二进制） |
+| `portfolio-diagnosis` | `langalpha_research` | `get_quote`, `get_daily_prices`, `read_file`, `list_dir` | yfinance 价格 / 公司信息 MCP（无） |
+| `pptx` | `langalpha_deliverables` | `write_file`, `run_command`, `execute_code`, `publish_artifact` | pptxgenjs / python-pptx 与脚本（未随二进制） |
+| `run-workflow` | `langalpha_service` | `read_file`, `write_file`, `execute_code`, `spawn_agent` | `RunWorkflow` / `TaskOutput`（无）→ `spawn_agent` 手工扇出 |
+| `sec-filing-review` | `sec-filings` | `get_daily_prices`, `read_file`, `execute_code` | `secedgar` MCP（无） |
+| `sec-ownership` | `sec-filings` | `get_daily_prices` | `secedgar` MCP（无） |
+| `sector-overview` | `langalpha_research` | `execute_code` | 无数据工具；分行业参考文件未随二进制 |
+| `sepa-trend-template` | `trading-desk` | `get_quote`, `get_daily_prices`, `get_market_overview`, `execute_code` | `screen_stocks` / `get_company_overview`（无） |
+| `thesis-tracker` | `langalpha_research` | `get_quote`, `get_daily_prices` | 无数据工具；sector-signals 参考文件未随二进制 |
+| `trade-pitch` | `langalpha_research` | `get_quote`, `get_daily_prices` | 无数据工具；expression / judgment 参考文件未随二进制 |
+| `ui-design` | `langalpha_deliverables` | — | 无（纯设计口径） |
+| `web-scraping` | `alternative_data` | `run_command`, `execute_code` | `scrape_page` / `scrape_pages`、Scrapling（无） |
+| `x-api` | `alternative_data` | `get_daily_prices` | X 五个 MCP 工具 + vault token（无） |
+| `xlsx` | `langalpha_deliverables` | `write_file`, `run_command`, `execute_code`, `publish_artifact` | openpyxl / LibreOffice 脚本（未随二进制） |
+
+跳过的 8 个是本仓既有资产：它们不引用任何不存在的工具，因此没有 Availability 段；
+用到的工具直接看资产正文（口径见 `docs/design/skills.md` 的历史版本）。
+
+### 不可用能力清单（Availability 段逐个点名）
+
+| 能力 | 本部署状态 | 影响的资产 |
 |---|---|---|
-| `chart-annotation` | `langalpha_deliverables` | `draw_chart_annotation`、`manage_chart_annotations`、`get_daily_prices`、`get_quote`、`execute_code` |
-| `morning-note` | `langalpha_research` | `get_quote`、`get_daily_prices`、`get_market_overview`、`search_knowledge_base`、`read_knowledge_note`、`write_file`、`publish_artifact` |
-| `market-watch` | `langalpha_research` | `get_quote`、`get_daily_prices`、`get_market_overview`、`schedule_wakeup` |
-| `earnings-analysis` | `langalpha_research` | `get_daily_prices`、`read_file` / `write_file` / `list_dir`、`search_knowledge_base`、`execute_code`、`publish_artifact` |
-| `earnings-preview` | `langalpha_research` | 同上 |
-| `company-profile` | `langalpha_research` | `get_quote`、`get_daily_prices`、`get_market_overview`、`execute_code`、`write_file`、`publish_artifact` |
-| `3-statements` | `langalpha_research` | `execute_code`、`read_file` / `write_file` / `list_dir`、`publish_artifact` |
-| `research-conventions` | `langalpha_research` | 无（纯规则层，被其它技能引用） |
+| `WebSearch` / `WebFetch` | 没有联网工具 | 几乎全部研究类、`catalyst-calendar`、`market-regime`、`onboarding` |
+| `get_company_overview` / `screen_stocks` | 没有基本面 / 筛选工具 | `comps-analysis`、`dcf-model`、`idea-generation`、`impact-analysis`、`sepa-trend-template`、`market-regime` |
+| yfinance 系 MCP（`yf_price` / `yf_fundamentals` / `yf_analysis` / `yf_market` / `search_tickers`） | 未随仓库发布 | `portfolio-diagnosis`、`interactive-dashboard`、`dcf-model`、`onboarding` |
+| `get_sec_filing` / `secedgar` MCP | 没有 filings 工具 | `sec-filing-review`、`sec-ownership`、`comps-analysis`、`impact-analysis` |
+| `get_earnings_calendar` / 经济日历 | 没有日历工具 | `catalyst-calendar`、`onboarding`、`interactive-dashboard` |
+| `get_options_chain` / 空头 / float / 内部人 | 没有对应数据面 | `trade-pitch`、`idea-generation`、`impact-analysis` |
+| AKShare `aktools` MCP（涨停池 / 龙虎榜 / 资金流 / 研报 / 公告） | 没有；可选 `astock-data` 连接器只覆盖行情与三大表 | `a-share-*` 四个 |
+| `scrape_page` / `scrape_pages` / Scrapling | 没有 | `web-scraping` |
+| X 五个 MCP 工具 + vault token | 没有 | `x-api` |
+| `agent-browser` / 浏览器工具 | 能力开关默认关，工具面里没有 | `browser`、`interactive-dashboard` |
+| `ShowWidget` | 没有内联渲染面 | `inline-widget`、`html-report`、`interactive-dashboard` |
+| `GetPreviewUrl` | 没有预览 URL | `interactive-dashboard` |
+| `RunWorkflow` / `TaskOutput` / `.agents/workflows/` | 没有工作流执行器 | `run-workflow` |
+| `Task` / `agentType` | 子代理用 `spawn_agent` / `wait_agent` / `send_message` / `close_agent` | `initiating-coverage`、`run-workflow` |
+| `AskUserQuestion` / `manage_workspaces` | 没有问题卡、也没有建工作区的工具：问题写在回复里，工作区由用户在 App 里建 | `onboarding` |
+| dsalpha 的 `references/` / `scripts/` / `assets/` 附件 | 只随二进制发布 SKILL.md 一份文件 | 全部带参考文件的资产 |
+| 券商连接器 | 可选，未配置就没有 | `onboarding`、`portfolio-diagnosis` |
 
-改写口径（每条都落进了资产正文）：
+### 工具名改写规则
 
-- **工具名换成本仓库真实存在的**：`get_quote` / `get_daily_prices` /
-  `get_market_overview`、`draw_chart_annotation` / `manage_chart_annotations`、
-  `read_file` / `write_file` / `list_dir`、`run_command`、`execute_code`、
-  `list_knowledge_notes` / `read_knowledge_note` / `write_knowledge_note` /
-  `search_knowledge_base`、`list_rooms` / `read_room` / `post_to_room`、
-  `spawn_agent` / `send_message` / `wait_agent` / `close_agent`、`update_plan`、
-  `list_bots` / `create_bot` / `delegate_to_analyst` / `report_to`、
-  `thread_status`、`schedule_wakeup`、`publish_artifact`。
-- **删掉本部署没有的能力**：`WebSearch` / `WebFetch`、`get_company_overview`、
-  `yf_analysis`（共识 / 评级 / 机构持股）、`get_earnings_calendar`、
-  `get_economic_*`、`get_sec_filing`、`get_shares_float`、`get_short_data`、
-  `get_options_chain` / `get_options_snapshot`、`watch_market`（没有订阅式行情
-  推送）、`run_workflow`、`delegate_to_analyst` 的旧语义。
-  这些位置改成两件事：**能做的**（行情、工作区、知识库、Python）与
-  **明确的缺口**（`not provided` + "什么输入能补上"）。
-- **数据路径统一 `/api/v1/market-data/*` 口径**：工具封装的就是它，资产里写的是
-  工具名，服务端出处只在"数据从哪来"一句里出现一次。
-- **跨技能引用改为可解析的名字**：不再指向
-  `.agents/skills/<other>/references/*.md`（那些文件没有迁、内置技能也不物化到
-  工作区），改成"读 `research-conventions` 这个技能"——用户在消息里一并点名即可。
-  `research-conventions` 因此是**自包含**的：证据分层、标签集、判据、市场数据口径、
-  readiness ladder 都在正文里。
-- **frontmatter 只留 `name` / `description`**：列表与注入都读这两个字段。
+逐条按 `crates/roostbot-tools/src/*.rs` 的 `*_TOOL` 常量与注册表改：
 
-有三条判据把"能不能迁"钉死，也都写进了测试
-（`platform_skills::tests::assets_do_not_reference_missing_tools`）：资产里出现
-不存在的工具名，测试就红。
+| dsalpha 写法 | 本仓写法 | 说明 |
+|---|---|---|
+| `Read` / `Write` | `read_file` / `write_file` | 文件三件套之三还有 `list_dir` |
+| `Bash` | `run_command` | 有执行面才注册；沙箱里没有时不要假装跑过 |
+| `ExecuteCode` | `execute_code` | 沙箱 Python；`from roostbot_tools import <tool>` 可反调工具 |
+| `Edit` | 无独立编辑工具 | 用 `execute_code` 改脚本再重跑，或 `write_file` 整份重写 |
+| `Grep` / `Glob` / `LS` | `run_command` / `list_dir` | 递归搜索走命令，列目录走 `list_dir` |
+| `Task` / `agentType` | `spawn_agent` / `wait_agent` / `send_message` / `close_agent` | 子代理是后台回合，不是脚本里的 `agent()` |
+| `ShowWidget` / `GetPreviewUrl` | 无 | 产物落文件 + `publish_artifact` |
+| `get_quote` / `get_daily_prices` / `get_market_overview` | 同名保留 | 本仓真有 |
+| `draw_chart_annotation` / `manage_chart_annotations` | 同名保留 | 本仓真有 |
+| `get_company_overview` / `screen_stocks` / `get_sec_filing` / `get_options_chain` / `get_earnings_calendar` / `yf_*` / `scrape_page*` / `search_posts` / `search_interfaces` / `get_data` / `RunWorkflow` | **删除调用，写进 Availability** | 不编造替代工具名 |
+
+另外两条口径：
+
+- **证据标签统一到 `research-conventions` 的闭集**：dsalpha 的 `fact` 改成
+  `reported`，`assumption` 改成 `model-derived`（`research-conventions` 的
+  §1 那张表是唯一来源）。
+- **附件指针改成"未随二进制发布"**：`.agents/skills/<x>/SKILL.md` 改成
+  "`<x>` 这个技能"，`references/` / `scripts/` / `assets/` 改成
+  `(a reference file not shipped here)` 一类说法；`scripts/<name>.py` 改成
+  `<task>/scripts/<name>.py`（自己写、自己重跑）。
+
+### 测试口径
+
+- `platform_skills::tests::all_assets_are_embedded_and_named_consistently`：
+  44 个资产、名字唯一、frontmatter `name` == 目录名、`description` 非空、
+  排序固定。
+- `platform_skills::tests::assets_do_not_claim_missing_tools_outside_availability`：
+  **先切掉 Availability 段**再查不存在的工具名——缺口写进 Availability 是要求，
+  切掉之后还出现就是"假装能调用"。
+- `platform_skills::tests::every_skill_names_its_gaps_or_claims_nothing`：
+  正文引用了未随二进制发布的附件，就必须有 Availability 段。
+- `routes::skills::platform_tests`：列表默认返回 44 行、遮住一层后仍是 44 行
+  （用户行补位）、停用后 43 行。
+- `conversation::tests::newly_migrated_skills_inject_their_real_bodies` 与
+  `routes::threads::message_skill_tests::newly_migrated_skills_are_accepted_by_send`：
+  `SendBody.skills: ["dcf-model", "sec-filing-review"]` 能过路由，且尾部那条
+  临时消息里是这两份真实正文（含 Availability 段）。
 
 ## 3. 消息级技能：`skills: [...]`
 
@@ -203,13 +298,13 @@ POST 最后一条 user 消息"），所以"retry 也接受 skills"是可选项�
 2. 在 `crates/roostbot-api/src/platform_skills.rs` 的 `PLATFORM_SKILLS` 里加一行
    `platform_skill!("<name>")`。**顺序 = 列表顺序**，出口仍会按名字排。
 3. `cargo test -p roostbot-api --lib platform`：现有测试会检查
-   "8 个资产齐全"（数字要一起改）、名字唯一、frontmatter 与常量表一致、
-   资产里不含不存在的工具名。
+   "44 个资产齐全"（数字与名字清单要一起改）、名字唯一、frontmatter 与常量表
+   一致、Availability 之外不含不存在的工具名。
 4. 只改正文不改名字时，不需要动代码（`include_str!` 会重编）。
 
 新增**用户级**技能不需要改代码：`POST /api/v1/skills`（JSON 或 zip），
 物化后落在 `.agents/skills/<name>/`，同名时自动遮住内置技能。
 
-其它 36 个 dsalpha 技能没有迁：它们依赖本部署没有的数据面（ filings、共识、
-期权、新闻搜索、pptx/xlsx 脚本），迁过来只能是一堆 `not provided`。等对应能力
-落地再逐个迁（同一套资产目录与测试口径）。
+dsalpha 的 44 个技能现在都在本仓（见 §2）。后续 dsalpha 再加技能时，按同一条路径
+迁：改名 → 把不存在的工具写进 Availability → 加进 `PLATFORM_SKILLS` → 数字与清单
+一起改 → 跑门禁。

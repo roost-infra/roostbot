@@ -160,11 +160,24 @@ export function describeBrowserCommand(command: string): BrowserDoing | null {
   return { key, detail: null };
 }
 
-export function streamSocketUrl(viewUrl: string): string {
-  const url = new URL(viewUrl);
+/** A server answers with the stream path, not a host: it does not know the origin
+ *  the app was reached on. Resolve it against the API base (cross-origin
+ *  deployments), or the page itself when the API is same-origin. */
+function absoluteStreamUrl(viewUrl: string): string {
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(viewUrl)) return viewUrl;
+  const apiBase = import.meta.env.VITE_API_BASE_URL;
+  const base = apiBase || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+  return new URL(viewUrl, base).toString();
+}
+
+/** The stream URL from a view answer: paced, at the server's capped rate, and
+ *  naming the holder whose control lease makes its input count. */
+export function streamSocketUrl(viewUrl: string, holder?: string): string {
+  const url = new URL(absoluteStreamUrl(viewUrl));
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('pacing', 'ack');
   url.searchParams.set('maxFps', String(MAX_FPS));
+  if (holder) url.searchParams.set('holder', holder);
   return url.toString();
 }
 
@@ -178,9 +191,15 @@ function activeTabUrl(tabs: unknown): string | null {
 /** A message off the stream, or null for one the viewer has no use for. */
 export function readStreamMessage(raw: unknown): StreamEvent | null {
   let message: { type?: unknown; seq?: unknown; data?: unknown; metadata?: { deviceWidth?: unknown } | null; tabs?: unknown };
-  try {
-    message = JSON.parse(String(raw));
-  } catch {
+  if (typeof raw === 'string') {
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  } else if (raw !== null && typeof raw === 'object') {
+    message = raw as typeof message;
+  } else {
     return null;
   }
   if (message.type === 'tabs') return { kind: 'page', url: activeTabUrl(message.tabs) };

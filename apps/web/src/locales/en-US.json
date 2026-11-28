@@ -529,7 +529,7 @@
     "composerGroup": "Composer",
     "artifacts": {
       "destination": "Send comments to",
-      "destinationDesc": "Each comment's default. Pick another thread in the comment box for any one comment, or bind a file to a thread to send all its comments there.",
+      "destinationDesc": "Each comment's default. Stored only for now: the server's destinations endpoint is still a stub, so a file's actual default still comes from the server. Pick another thread in the comment box for any one comment, or bind a file to a thread to send all its comments there.",
       "destinationBeside": "The chat beside the file",
       "destinationCreator": "The thread that made it",
       "destinationNew": "A new thread",
@@ -1610,7 +1610,9 @@
       "sleep": "Sleep",
       "wake": "Wake",
       "controlBusy": "Another browser has control of this desktop.",
-      "takeover": "Take over from other browser"
+      "takeover": "Take over from other browser",
+      "restFallback": "REST screenshot fallback",
+      "inputSurface": "Desktop input"
     },
     "computersDesc": "Your workspaces are folders on these machines. Starting or stopping one affects every workspace it holds.",
     "loading": "Loading computers",
@@ -2164,6 +2166,25 @@
     "changeFailed": "Couldn't change sharing. Please try again."
   },
   "chat": {
+    "usageBar": {
+      "title": "Thread usage",
+      "turns": "{{turns}} turns",
+      "steps": "{{steps}} steps",
+      "tokens": "{{tokens}} tok",
+      "tokPerSec": "{{tps}} tok/s",
+      "cacheHit": "cache hit {{hit}}%",
+      "context": "{{pct}}%",
+      "details": {
+        "model": "Model",
+        "input": "Input",
+        "output": "Output",
+        "cacheRead": "Cache read",
+        "cacheWrite": "Cache write",
+        "cacheHit": "Cache hit",
+        "tokensPerSec": "Speed",
+        "context": "Context"
+      }
+    },
     "artifactComments": {
       "sendFailed": "These did not send, so they are still queued.",
       "message": {
@@ -7040,7 +7061,12 @@
       "auto": "Auto-approve more",
       "full": "Full autonomy"
     },
-    "approvalDeferredNote": "Stored and shown only: v1 does not auto-approve risky actions.",
+    "approvalNote": {
+      "ask": "Every turn asks before guarded tools and structural actions (create/delete a workspace, delete a chat, handoffs).",
+      "edits": "Guarded tools still ask; everyday edits and commands do not. Structural actions still ask.",
+      "auto": "Tool approvals are skipped. Creating/deleting workspaces, deleting chats and handoffs still ask.",
+      "full": "Nothing asks. Sandbox and execution policy still apply."
+    },
     "avatar": {
       "label": "Avatar",
       "auto": "Use automatic mark",
@@ -7088,13 +7114,13 @@
     "summary_other": "{{count}} bots · {{workspaces}}",
     "workspaceCount_one": "{{count}} workspace",
     "workspaceCount_other": "{{count}} workspaces",
-    "memoryScopesDeferredNote": "Stored and shown only: v1 does not enforce memory scopes yet.",
+    "memoryScopesNote": "Only the checked memory layers are mounted for this bot's turns; none checked means no restriction.",
     "loadFailed": "Couldn't load your bots.",
     "chat": "Chat",
     "chatNamed": "Chat with {{name}}",
     "chatPaused": "Resume this bot before chatting",
     "chatFailed": "That conversation could not be opened. Try again.",
-    "skillsStoredNote": "Stored for v2: the bot does not yet restrict the skills a turn may load.",
+    "skillsNote": "Only these skills are offered to this bot's turns; empty means every enabled skill.",
     "connectedApps": "Connected apps",
     "connectedAppsHint": "Choose which connected apps this bot may use. All checked means every app; once any app is unchecked, an app it does not list gives this bot no tools.",
     "connectedAppsAll": "Allow all apps",
@@ -7767,7 +7793,8 @@
     "mode": "Agent mode",
     "peers": "WeChat contacts",
     "recent": "Recent messages",
-    "notEnabled": "The WeChat channel is not enabled (WECHAT_ENABLED unset on the server).",
+    "notConfigured": "Not configured on this server",
+    "notConfiguredHint": "The WeChat channel needs an upstream base URL (ROOSTBOT_WECHAT_BASE_URL) before it can be enabled. There is nothing to switch on here yet.",
     "errors": {
       "status": "Could not read the WeChat channel status",
       "qrcode": "Could not fetch a QR code",
@@ -7880,7 +7907,7 @@
     "authorizeTitle": "Authorize {{name}}",
     "authorizeNote": "Finish in the browser, then come back and refresh.",
     "footnote": "Provider tokens stay with Composio; dsalpha only keeps the project key in your vault. Tools appear to your bots through the composio connector.",
-    "notEnabled": "Connected apps are not configured on this server."
+    "notEnabled": "This deployment has no Composio upstream configured (ROOSTBOT_CONNECTED_APPS_BASE_URL), so managed apps are unavailable."
   },
   "linkMenu": {
     "openInBrowser": "Open in agent browser",

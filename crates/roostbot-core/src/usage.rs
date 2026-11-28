@@ -15,6 +15,20 @@ pub struct Usage {
     pub cache_write_tokens: u64,
     /// 是否来自估算而非 provider 上报。估算值不能用于计费。
     pub estimated: bool,
+    /// 这个回合里模型循环跑了多少步（= 多少次模型调用）。
+    ///
+    /// 由 `roostbot-agent::Engine` 在回合内累计。provider 上报的单次响应用量
+    /// 恒为 0（模型不知道自己在循环里的第几步），只有回合汇总有值。
+    /// `serde(default)`：旧库 / 旧客户端没有这个字段也能读。
+    #[serde(default)]
+    pub steps: u32,
+    /// 这个回合花在模型调用上的总耗时（毫秒）。
+    ///
+    /// 由引擎用 `Instant` 计量（含可重试错误的退避），**不是** API 层的流式
+    /// metrics：`GET /runs/{id}` 与 `GET /threads/{id}/usage` 读的是持久化后的
+    /// 这份值，进程重启也不会丢。`serde(default)`：旧数据可读。
+    #[serde(default)]
+    pub model_ms: u64,
 }
 
 impl Usage {
@@ -45,6 +59,13 @@ impl Usage {
         (self.input_tokens > 0).then(|| self.cache_read_tokens as f64 / self.input_tokens as f64)
     }
 
+    /// 输出 token 速率（tok/s）。`model_ms = 0`（没有计时 / 旧数据）时无速率可言。
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)] // 观察值，f64 精度足够
+    pub fn tokens_per_sec(&self) -> Option<f64> {
+        (self.model_ms > 0).then(|| self.output_tokens as f64 / (self.model_ms as f64 / 1_000.0))
+    }
+
     pub fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
@@ -56,6 +77,8 @@ impl Usage {
             .saturating_add(other.cache_write_tokens);
         // 只要有一项是估算，整条用量就不能算精确。
         self.estimated = self.estimated || other.estimated;
+        self.steps = self.steps.saturating_add(other.steps);
+        self.model_ms = self.model_ms.saturating_add(other.model_ms);
     }
 }
 
@@ -111,5 +134,65 @@ mod tests {
         });
         assert_eq!(total.total(), 15);
         assert!(total.estimated, "混入估算值后整体不再精确");
+    }
+
+    #[test]
+    fn add_sums_steps_and_model_ms() {
+        let mut total = Usage {
+            steps: 2,
+            model_ms: 1_500,
+            ..Usage::default()
+        };
+        total.add(Usage {
+            steps: 3,
+            model_ms: 2_500,
+            ..Usage::default()
+        });
+        assert_eq!(total.steps, 5);
+        assert_eq!(total.model_ms, 4_000);
+    }
+
+    #[test]
+    fn tokens_per_sec_needs_elapsed_time() {
+        let usage = Usage {
+            output_tokens: 300,
+            model_ms: 1_500,
+            ..Usage::default()
+        };
+        assert_eq!(usage.tokens_per_sec(), Some(200.0));
+        assert_eq!(
+            Usage {
+                output_tokens: 300,
+                ..Usage::default()
+            }
+            .tokens_per_sec(),
+            None,
+            "旧数据没有 model_ms：速率未知，不是 0"
+        );
+    }
+
+    /// issue #39：加上 `steps` / `model_ms` 之前写进 `runs.usage` 的 JSON 必须可读。
+    #[test]
+    fn new_fields_default_when_absent_from_old_json() {
+        let legacy = serde_json::json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "estimated": false
+        });
+        let usage: Usage = serde_json::from_value(legacy).expect("旧 JSON 可读");
+        assert_eq!(usage.steps, 0);
+        assert_eq!(usage.model_ms, 0);
+        assert_eq!(usage.total(), 15);
+
+        let fresh = serde_json::to_value(Usage {
+            steps: 4,
+            model_ms: 900,
+            ..Usage::default()
+        })
+        .expect("序列化");
+        assert_eq!(fresh["steps"], 4);
+        assert_eq!(fresh["model_ms"], 900);
     }
 }

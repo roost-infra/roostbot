@@ -145,6 +145,18 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/backup"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/files/backup-status"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/files/restore-choice"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/users"
   },
   {
@@ -270,6 +282,10 @@
   {
     "method": "GET",
     "path": "/api/v1/threads/{thread_id}/events"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/usage"
   },
   {
     "method": "GET",
@@ -588,6 +604,10 @@
     "path": "/api/v1/mcp/builtin-servers/{name}/tools"
   },
   {
+    "method": "GET",
+    "path": "/api/v1/mcp/presets"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/mcp/oauth/start-pending"
   },
@@ -742,6 +762,14 @@
   {
     "method": "GET",
     "path": "/api/v1/market-data/status"
+  },
+  {
+    "method": "GET",
+    "path": "/ws/v1/market-data/status"
+  },
+  {
+    "method": "GET",
+    "path": "/ws/v1/market-data/{market}"
   },
   {
     "method": "GET",
@@ -1129,6 +1157,14 @@
   },
   {
     "method": "GET",
+    "path": "/ws/v1/sandbox/{workspace_id}/browser"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-screenshot"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/wechat/status"
   },
   {
@@ -1346,6 +1382,10 @@
   {
     "method": "GET",
     "path": "/api/v1/computers/{computer_id}/ssh"
+  },
+  {
+    "method": "GET",
+    "path": "/ws/v1/computers/{computer_id}/desktop"
   },
   {
     "method": "GET",

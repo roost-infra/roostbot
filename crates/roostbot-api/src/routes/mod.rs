@@ -14,6 +14,7 @@ pub mod automations;
 pub mod billing;
 pub mod bots;
 pub mod browser;
+pub mod browser_stream;
 pub mod calendar;
 pub mod chart_annotations;
 pub mod computers;
@@ -27,6 +28,9 @@ pub mod keys;
 pub mod knowledge;
 pub mod market;
 pub mod market_data;
+// 行情实时推送（WS）：兴趣集合 + poller + 首帧/增量（见
+// docs/design/market-streaming.md）；未启用时 503 `market_ws_unavailable`。
+pub mod market_ws;
 pub mod marketplace;
 pub mod mcp;
 pub mod mcp_oauth;
@@ -129,6 +133,9 @@ pub fn modules() -> Vec<Module> {
         automations::module(),
         mcp_vault::module(),
         market_data::module(),
+        // 行情实时推送：`/ws/v1/market-data/{market}` + `status`。
+        // `{market}` 与 `status` 是同一前缀下的兄弟路由（静态段优先）。
+        market_ws::module(),
         market::module(),
         news::module(),
         // 财报研究：转发行情上游的同名路径（未配置 → 503，上游 4xx 透传）。
@@ -154,6 +161,8 @@ pub fn modules() -> Vec<Module> {
         sandbox::module(),
         // 浏览器批次 2：3 条 sandbox/browser-*（观看 / 接管 / 导航）。
         browser::module(),
+        // 浏览器批次 3：WS 帧流 + 截图兜底（共享帧缓存、输入回传、出口审计）。
+        browser_stream::module(),
         // 批次 12a：外部账号集成。
         wechat::module(),
         oauth::module(),

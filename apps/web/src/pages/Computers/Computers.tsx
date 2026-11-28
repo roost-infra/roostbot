@@ -226,6 +226,7 @@ function Desktop({ computer, provider, workspaces, selectedId, power }: {
           <ComputerStatusIndicator status={computer.status} preparing={isComputerPreparing(computer)} className="text-xs text-muted-foreground" />
           {connected && <p role="status" className="text-xs text-muted-foreground">
             {t(state.role === 'control' ? 'computer.cloud.controlling' : 'computer.cloud.viewing')}
+            {state.fallback ? ` · ${t('computer.cloud.restFallback')}` : ''}
           </p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -248,9 +249,11 @@ function Desktop({ computer, provider, workspaces, selectedId, power }: {
         <p role="alert" className="text-sm text-destructive">{formatApiErrorDetail(power.error)}</p>
       )}
       <div className="relative grid min-h-[360px] grow place-items-center overflow-hidden rounded-lg border bg-card">
-        <div ref={vnc} className={cn('absolute inset-0', connected && state.role === 'control' ? 'visible' : 'invisible')} />
-        <img ref={picture} className={cn('absolute inset-0 h-full w-full object-contain', connected && state.role === 'view' ? 'visible' : 'invisible')}
+        <img ref={picture} className={cn('absolute inset-0 h-full w-full object-contain', connected ? 'visible' : 'invisible')}
           alt={t('computer.cloud.previewAlt', { name: computer.name })} />
+        {/* 控制层在图片之上、透明：指针 / 键盘事件都落在这里，画面仍由 <img> 呈现。 */}
+        <div ref={vnc} tabIndex={0} aria-label={t('computer.cloud.inputSurface')}
+          className={cn('absolute inset-0 z-10 outline-none', connected && state.role === 'control' ? 'visible cursor-crosshair' : 'invisible')} />
         {connecting && (
           <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader size={14} /> {t(state.status === 'reconnecting' ? 'computer.cloud.reconnecting' : 'computer.cloud.connecting')}

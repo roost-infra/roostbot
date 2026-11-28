@@ -62,10 +62,16 @@ pub const MESSAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 /// 路径是否排除在 [`TimeoutLayer`] 之外。
 ///
-/// 规则：去掉尾斜杠后以 `/events` 结尾的路径是 SSE 长连接，不能有总超时。
+/// 规则：
+/// - 去掉尾斜杠后以 `/events` 结尾的路径是 SSE 长连接；
+/// - `/ws/` 下的路径是 WebSocket 升级后的长连接（帧流可以开几十分钟）。
+///
+/// 两种都不能有总超时：1 小时的 `TimeoutLayer` 会把长连接掐成误导性的 504，
+/// 而在 WS 上连 504 都发不出去（只剩一次无声断开）。
 #[must_use]
 pub fn is_timeout_excluded(path: &str) -> bool {
-    path.trim_end_matches('/').ends_with("/events")
+    let path = path.trim_end_matches('/');
+    path.ends_with("/events") || path.starts_with("/ws/")
 }
 
 /// 路径对应的请求体上限。
@@ -185,11 +191,11 @@ mod tests {
         assert!(!is_timeout_excluded("/api/v1/threads/{id}"));
         assert!(!is_timeout_excluded("/api/v1/threads/{id}/messages"));
         assert!(!is_timeout_excluded("/health"));
-        // 真实路由表：excluded 的恰好是 SSE 那一条。
+        // 真实路由表：excluded 的恰好是两条长连接 —— SSE 与 WS。
         for route in all_routes() {
             assert_eq!(
                 is_timeout_excluded(route.path),
-                route.path.ends_with("/events"),
+                route.path.ends_with("/events") || route.path.starts_with("/ws/"),
                 "超时判定与路由表不一致: {}",
                 route.path
             );
@@ -201,6 +207,17 @@ mod tests {
     #[test]
     fn telemetry_sse_detection_matches_the_router_rule() {
         for route in all_routes() {
+            // WS 也是长连接（排除了总超时），但它不是 SSE：指标层按普通请求记
+            // 握手耗时，不是把整条连接的寿命画进直方图。
+            if route.path.starts_with("/ws/") {
+                assert!(is_timeout_excluded(route.path), "{}", route.path);
+                assert!(
+                    !roostbot_telemetry::http::is_sse_route(route.path),
+                    "WS 不是 SSE: {}",
+                    route.path
+                );
+                continue;
+            }
             assert_eq!(
                 roostbot_telemetry::http::is_sse_route(route.path),
                 is_timeout_excluded(route.path),

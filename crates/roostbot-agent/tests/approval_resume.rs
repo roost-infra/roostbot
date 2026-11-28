@@ -326,9 +326,11 @@ async fn approval_interrupt_returns_immediately() {
     let (outcome, _, _) = run_engine(&engine, vec![Message::user("改文件")]).await;
     let elapsed = started.elapsed();
     assert!(matches!(outcome, EngineOutcome::Interrupted { .. }));
+    // 旧实现会等满 300s；这里只证明「不阻塞」。CI 共享 runner 上单次调度
+    // 抖动能到 ~200ms，100ms 阈值会误报——留 1s 仍然离 300s 三个数量级。
     assert!(
-        elapsed < Duration::from_millis(100),
-        "中断必须立刻返回，实测 {elapsed:?}"
+        elapsed < Duration::from_secs(1),
+        "中断必须立刻返回（不能等满 300s），实测 {elapsed:?}"
     );
 }
 

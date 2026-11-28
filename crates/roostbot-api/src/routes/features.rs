@@ -26,13 +26,17 @@
 //! | `market` | `MarketQuotes` | 配了 `ROOSTBOT_MARKET_BASE_URL`，或原生数据源（东方财富）未禁用 |
 //! | `news` / `research` | `MarketData` | 配了 `ROOSTBOT_MARKET_BASE_URL`（原生不提供这两块） |
 //! | `marketplace` | 无 | 内置 Bot 目录编在二进制里，不再依赖行情上游 |
+//! | `market_ws` | `MarketWs` | `ROOSTBOT_MARKET_WS=1` 且启动时 Redis 可达 |
 //! | `brokerages` | `Brokerages` | **恒 false**（v1 明确不做券商） |
 //!
 //! `ROOSTBOT_MARKET_DISABLED=1` 是"完全不联网"的部署开关：关掉原生的同时，
 //! 没有上游的 `market` 也会回到 false。
 //!
-//! `market_ws` 是**诚实的能力声明**：`/ws/v1/market-data/*` 没有实现（404），
-//! 所以它恒为 `false`，前端据此不建立 WebSocket、继续轮询。等 WS 落地时再开。
+//! `market_ws` 是另一条**部署能力**：代码都在（`/ws/v1/market-data/{market}`），
+//! 但只有 `ROOSTBOT_MARKET_WS=1` 且 Redis 可达（`AppState::market_stream`
+//! 非 `None`）才为 `true`。`false` 时前端不建 WebSocket、继续轮询；端点本身
+//! 返回 503 `market_ws_unavailable`（刻意不是 404：路由存在，只是这台部署没有
+//! 推送）。见 `docs/design/market-streaming.md`。
 //!
 //! `browser` 相反：三条 `/sandbox/browser-*` 路由与 MCP 注册已经有了，但静态值
 //! 仍为 `false`——**能力开关决定前端入口与 MCP 注册，不决定路由是否存在**。配好
@@ -42,6 +46,20 @@
 //!
 //! 这样同一份代码在有上游的部署里显示行情 / 新闻 / 市场 / 研究入口，在没有
 //! 上游的部署里全部隐藏——不用改代码，也不用让用户点进一个必然 503 的页面。
+//!
+//! ## 配置驱动的默认值（issue #37）
+//!
+//! `connected_apps` 的接口与前端都已落地，默认值取决于这台部署有没有配
+//! `ROOSTBOT_CONNECTED_APPS_BASE_URL`：
+//!
+//! ```text
+//! enabled = PUT 覆盖 ?? (base_url.is_some())
+//! ```
+//!
+//! 它**不是** [`Capability`]：能力位是硬门禁，用户覆盖打不开；这里算出的是
+//! "没写过覆盖时的默认值"，覆盖仍然优先——没配上游的部署也能用
+//! `PUT /api/v1/features/connected_apps` 先把入口打开做调试（路由本身仍会
+//! 503 `integration_unconfigured`，不会假装成功）。
 
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
@@ -86,6 +104,10 @@ enum Capability {
     /// （那几条仍只来自上游）。把 `market` 和它们绑在同一个能力位上，会让
     /// 没有上游的部署显示"新闻 / 市场 / 研究"入口，点进去却 503。
     MarketQuotes,
+    /// 行情实时推送：`AppState::market_stream` 已构造（`ROOSTBOT_MARKET_WS=1`
+    /// 且启动时 Redis 可达）。与 `MarketQuotes` 独立：推送坏了只影响 WS，
+    /// HTTP 行情照常。
+    MarketWs,
     /// 券商连接：v1 **明确非目标**（不下单、不接券商账号）。与配置无关，恒 false。
     Brokerages,
 }
@@ -98,6 +120,7 @@ impl Capability {
             Self::MarketQuotes => {
                 state.settings.market_base_url.is_some() || !state.settings.market_disabled
             }
+            Self::MarketWs => crate::routes::market_ws::available(state),
             Self::Brokerages => false,
         }
     }
@@ -263,11 +286,14 @@ const FEATURES: &[FeatureDef] = &[
         enabled: false,
         capability: None,
     },
+    // 代码已实现（`routes/connected_apps.rs` + 前端 `/apps`）。默认值由
+    // [`default_enabled`] 按部署配置算：配了上游才默认开；`PUT` 覆盖仍可
+    // 强制开 / 关（调试用）。
     FeatureDef {
         key: "connected_apps",
         label: "Connected apps",
         description: "Connect third-party SaaS accounts through the integrations proxy.",
-        enabled: false,
+        enabled: true,
         capability: None,
     },
     FeatureDef {
@@ -287,14 +313,15 @@ const FEATURES: &[FeatureDef] = &[
         enabled: true,
         capability: Some(Capability::MarketQuotes),
     },
-    // WS 行情流（`/ws/v1/market-data/*`）**没有实现**：路由 404，前端不该连。
-    // 列出来是机器可读的"没做"，而不是让前端 404 才知道。
+    // WS 行情流（`/ws/v1/market-data/{market}`）：代码已落地，能不能开由
+    // 部署能力位决定（`ROOSTBOT_MARKET_WS=1` + Redis）。关掉时端点回 503
+    // `market_ws_unavailable`，前端继续 HTTP 轮询——降级不是故障。
     FeatureDef {
         key: "market_ws",
         label: "Live market stream",
-        description: "Push real-time quotes and aggregates over /ws/v1/market-data/*. Not implemented: the endpoint returns 404, so clients keep polling.",
-        enabled: false,
-        capability: None,
+        description: "Push quotes over /ws/v1/market-data/{market} with a snapshot first frame, then incremental ticks. Requires ROOSTBOT_MARKET_WS=1 and Redis; off means clients keep polling over HTTP.",
+        enabled: true,
+        capability: Some(Capability::MarketWs),
     },
     FeatureDef {
         key: "news",
@@ -350,7 +377,8 @@ fn is_known(key: &str) -> bool {
     FEATURES.iter().any(|feature| feature.key == key)
 }
 
-/// 某个开关的**当前请求值**（静态默认 || 进程内覆盖），**不含部署能力位**。
+/// 某个开关的**当前请求值**（静态默认 || 进程内覆盖），**不含部署能力位**，
+/// 也不含 [`default_enabled`] 里按配置算出的默认值（那需要 `AppState`）。
 ///
 /// 给"运行时要不要把某块能力接进工具面"这类判定用（目前只有 `browser` 的 MCP
 /// 注册）。HTTP 响应的 `enabled` 仍由 [`features`] 计算——那里还要乘上能力位。
@@ -378,12 +406,34 @@ pub(crate) fn test_override(key: &str, enabled: Option<bool>) -> Option<bool> {
     }
 }
 
+/// 没写过用户覆盖时，这条开关默认开不开。
+///
+/// 清单里的 `enabled` 是编译期常量（"代码已实现"），但有的开关还取决于这台
+/// 部署的配置：`connected_apps` 的入口只在配了
+/// `ROOSTBOT_CONNECTED_APPS_BASE_URL` 后才有意义（否则点进去必然 503）。
+/// 所以默认值在这里按 `state` 算。
+///
+/// 与 [`Capability`] 的区别：能力位是硬门禁，用户覆盖打不开；这里算出的只是
+/// 默认值，`PUT` 写的覆盖仍然优先（issue #37：没配上游时也能先打开做调试）。
+fn default_enabled(feature: &FeatureDef, state: &AppState) -> bool {
+    match feature.key {
+        "connected_apps" => state
+            .settings
+            .integrations
+            .connected_apps
+            .base_url
+            .is_some(),
+        _ => feature.enabled,
+    }
+}
+
 /// 当前生效的开关列表：静态清单 + 进程内覆盖 + **部署能力**。
 ///
-/// `enabled = (覆盖 ?? 静态) && capability_ok`：上游没配时，用户把 `market`
-/// 打开也没用——打开只会让前端发起必然 503 的调用，所以能力位是硬门禁，
-/// 覆盖不能把它掰开。`user_override` 仍如实回显写过的值（那是"用户想要什么"，
-/// 与"这台部署给不给"是两件事）。
+/// `enabled = (覆盖 ?? 默认) && capability_ok`：默认值一般是静态 `enabled`，
+/// `connected_apps` 例外（见 [`default_enabled`]）。上游没配时，用户把
+/// `market` 打开也没用——打开只会让前端发起必然 503 的调用，所以能力位是
+/// 硬门禁，覆盖不能把它掰开。`user_override` 仍如实回显写过的值（那是
+/// "用户想要什么"，与"这台部署给不给"是两件事）。
 ///
 /// `gate` / `min_tier` / `tradeoffs` 没有对应概念，按诚实子集给出
 /// `"none"` / `null` / `null`；`user_override` 只反映真的写过的覆盖。
@@ -393,7 +443,7 @@ fn features(state: &AppState) -> Vec<Value> {
         .iter()
         .map(|feature| {
             let override_value = overrides.get(feature.key).copied();
-            let requested = override_value.unwrap_or(feature.enabled);
+            let requested = override_value.unwrap_or_else(|| default_enabled(feature, state));
             let capability_ok = feature.capability.is_none_or(|cap| cap.available(state));
             json!({
                 "key": feature.key,
@@ -475,10 +525,21 @@ mod tests {
         AppState::builder(test_settings(market_base_url, market_disabled), None).build()
     }
 
-    fn is_enabled(list: &[Value], key: &str) -> bool {
+    /// 只配了连接应用上游（其余集成保持默认）的部署。
+    fn connected_apps_state(base_url: Option<&str>) -> AppState {
+        let mut settings = test_settings(None, false);
+        settings.integrations.connected_apps.base_url = base_url.map(str::to_owned);
+        AppState::builder(settings, None).build()
+    }
+
+    fn entry<'a>(list: &'a [Value], key: &str) -> &'a Value {
         list.iter()
             .find(|feature| feature["key"] == key)
-            .unwrap_or_else(|| panic!("清单里缺少 {key}"))["enabled"]
+            .unwrap_or_else(|| panic!("清单里缺少 {key}"))
+    }
+
+    fn is_enabled(list: &[Value], key: &str) -> bool {
+        entry(list, key)["enabled"]
             .as_bool()
             .expect("enabled 必须是布尔")
     }
@@ -493,11 +554,9 @@ mod tests {
             "oauth",
             "claude_code",
             "claude_code_runtime",
-            "connected_apps",
             "orders",
             "insights",
             "calendar",
-            "market_ws",
             "browser",
         ] {
             assert!(!find(deferred).enabled, "{deferred} 应作为 false 列出");
@@ -511,18 +570,22 @@ mod tests {
             "content_desk",
             "computers",
             "market",
+            "market_ws",
             "news",
             "research",
             "brokerages",
+            // 代码已实现；默认值由部署是否配了上游决定（见 connected_apps 用例）。
+            "connected_apps",
         ] {
             assert!(find(implemented).enabled, "{implemented} 应作为 true 列出");
         }
     }
 
-    /// `market_ws` 必须出现在清单里且为 false：WS 没实现，前端据此不连。
-    /// 原生行情可用（默认）也不改变这个结论——WS 不是数据源问题。
+    /// `market_ws` 是**部署能力**：没注入推送服务（开关没开 / Redis 连不上）时
+    /// 恒 false，前端据此不连、继续轮询；注入内存后端后为 true。
     #[test]
-    fn market_ws_is_listed_off() {
+    fn market_ws_tracks_the_push_service_not_the_quote_source() {
+        // 原生行情可用（默认）也没用：WS 不是数据源问题。
         for state in [
             test_state(None, false),
             test_state(Some("http://127.0.0.1:9"), false),
@@ -532,17 +595,29 @@ mod tests {
                 .iter()
                 .find(|feature| feature["key"] == "market_ws")
                 .unwrap_or_else(|| panic!("清单里缺少 market_ws：{list:?}"));
-            assert_eq!(feature["enabled"], false, "WS 未实现，必须为 false");
+            assert_eq!(feature["enabled"], false, "没有推送服务时必须为 false");
             assert_eq!(feature["gate"], "none");
             assert!(feature["user_override"].is_null());
             assert!(
                 feature["description"]
                     .as_str()
-                    .is_some_and(|text| text.contains("404")),
-                "描述要说明端点 404：{}",
+                    .is_some_and(|text| text.contains("ROOSTBOT_MARKET_WS")),
+                "描述要说明开关：{}",
                 feature["description"]
             );
         }
+
+        // 注入推送服务（测试用内存后端）→ 能力位满足。
+        let mut state = test_state(None, false);
+        state.market_stream = Some(roostbot_market_stream::MarketStream::memory(
+            roostbot_market_stream::StreamConfig::default(),
+        ));
+        assert!(is_enabled(&features(&state), "market_ws"));
+        assert_eq!(
+            find("market_ws").capability,
+            Some(Capability::MarketWs),
+            "market_ws 必须挂能力位，不能被用户覆盖硬开"
+        );
     }
 
     /// `browser` 必须出现在清单里且为 false：基础件到了，路由与 MCP 注册没到，
@@ -655,6 +730,46 @@ mod tests {
             .lock()
             .expect("能力开关锁未被毒化")
             .remove("market");
+    }
+
+    /// issue #37：`connected_apps` 的默认值 = 这台部署配了上游；
+    /// 覆盖仍然双向优先（调试时可以强行打开 / 关闭）。
+    #[test]
+    fn connected_apps_defaults_to_whether_the_upstream_is_configured() {
+        let _serial = TEST_OVERRIDE_LOCK.lock().expect("覆盖表测试锁未被毒化");
+        assert!(
+            test_override("connected_apps", None).is_none(),
+            "用例开始时应无覆盖"
+        );
+        assert_eq!(
+            find("connected_apps").capability,
+            None,
+            "配置默认值不是硬门禁：覆盖仍优先"
+        );
+
+        // 没配上游：默认关。
+        let off = features(&connected_apps_state(None));
+        assert!(!is_enabled(&off, "connected_apps"), "未配置上游应为 false");
+        assert!(entry(&off, "connected_apps")["user_override"].is_null());
+
+        // 配了上游：默认开。
+        let on = features(&connected_apps_state(Some("https://composio.test")));
+        assert!(is_enabled(&on, "connected_apps"), "配置上游后应为 true");
+        assert!(entry(&on, "connected_apps")["user_override"].is_null());
+
+        // 覆盖可以关掉（即使配了上游）。
+        test_override("connected_apps", Some(false));
+        let forced_off = features(&connected_apps_state(Some("https://composio.test")));
+        assert!(!is_enabled(&forced_off, "connected_apps"), "覆盖可强制关闭");
+        assert_eq!(entry(&forced_off, "connected_apps")["user_override"], false);
+
+        // 覆盖也可以强行打开（没配上游的调试路径）。
+        test_override("connected_apps", Some(true));
+        let forced_on = features(&connected_apps_state(None));
+        assert!(is_enabled(&forced_on, "connected_apps"), "覆盖可强制打开");
+        assert_eq!(entry(&forced_on, "connected_apps")["user_override"], true);
+
+        test_override("connected_apps", None);
     }
 
     #[test]

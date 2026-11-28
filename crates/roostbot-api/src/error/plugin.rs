@@ -13,7 +13,7 @@
 //!   `multiple_plugins`（带 `candidates`）
 //! - 501 `source_url_unsupported` / `upgrade_stream_unsupported`
 //! - 503 `plugin_store_unavailable`
-//! - 500 `marketplace_invalid` / `marketplace_unreadable`
+//! - 500 `marketplace_invalid`（issue #34 起目录编进二进制，不再有"文件读不了"）
 
 use axum::Json;
 use axum::http::StatusCode;

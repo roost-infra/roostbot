@@ -95,6 +95,21 @@ pub struct ThreadStats {
     pub last_activity_at: Option<String>,
 }
 
+/// 线程用量聚合的原始事实（`GET /threads/{id}/usage` 的输入）。
+///
+/// 只搬运事实，不做除法 / 舍入：命中率、tok/s、上下文占比是 API 层的一件
+/// 纯函数，两种存储实现（内存 / PG）因此不可能算出不同的数。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThreadUsageFacts {
+    /// 已开始的回合数，与历史页 `turns` 同口径。
+    pub turns: u32,
+    /// 每个 run 的用量，按 run 开始时间升序（最后一项 = 最近一次回合）。
+    ///
+    /// `None` = 这个 run 没有可信用量（起跑前失败 / 旧行 / 终态未落库）；
+    /// 同一个 run 重复写入只保留最后一次（重放不重复计数）。
+    pub usages: Vec<Option<roostbot_core::Usage>>,
+}
+
 /// 新产生的事实（写入用）。
 ///
 /// `ItemUpserted` 带 `run_id`：`items.run_id` 有外键，而协议里的 `Item` 不携带
@@ -200,6 +215,13 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
 
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError>;
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError>;
+
+    /// 用量聚合的原始事实（`GET /threads/{id}/usage`）。
+    ///
+    /// 线程不存在（或已软删）时返回空事实而不是 `NotFound`：调用方在调用前
+    /// 已经用 [`Self::owner`] 做了归属校验，这里再把「别人的线程」变成 404
+    /// 只会多一次查询；空事实让路由保持一条直线。
+    async fn usage_facts(&self, thread_id: ThreadId) -> Result<ThreadUsageFacts, StoreError>;
 
     /// 子代理线程（`parent_thread_id` 非空），按 `updated_at` 倒序。
     ///

@@ -1,0 +1,33 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/utils/api/reviews.ts::ReviewComment / ReviewMessage，不是从后端生成）。`GET /workspaces/{id}/code-reviews/{review_id}/comments` 是**裸数组**（前端 listReviewComments 直接读 data）。side / line / blob_sha / resolved_at 可空；messages 是行内回复。",
+  "endpoint": "GET /api/v1/workspaces/{workspace_id}/code-reviews/{review_id}/comments",
+  "source": "apps/web/src/pages/ChatAgent/utils/api/reviews.ts::ReviewComment, ReviewMessage, listReviewComments",
+  "required": [
+    {
+      "id": "01900000-0000-7000-8000-000000000005",
+      "review_id": "01900000-0000-7000-8000-000000000004",
+      "path": "crates/roostbot-api/src/main.rs",
+      "side": "new",
+      "line": 12,
+      "blob_sha": null,
+      "body": "这一行有问题",
+      "author": "user-shape-contrac",
+      "resolved_at": null,
+      "created_at": "2026-01-01T00:00:00.000Z",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "unread": true,
+      "messages": [
+        {
+          "id": "01900000-0000-7000-8000-000000000006",
+          "seq": 1,
+          "author": "user-shape-contrac",
+          "body": "同意",
+          "created_at": "2026-01-01T00:01:00.000Z"
+        }
+      ]
+    }
+  ],
+  "optional": {
+    "$comment": "side 是 old / new（可为 null）；line 是行号（可为 null，文件级评论）；unread 由后端按当前用户的已读集合算。PATCH 解决后 resolved_at 是 RFC 3339。"
+  }
+}

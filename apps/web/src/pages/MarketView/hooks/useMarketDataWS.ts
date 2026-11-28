@@ -1,12 +1,23 @@
 /**
- * useMarketDataWS — WebSocket hook for real-time market data from ginlix-data
- * via the langalpha proxy endpoint.
+ * useMarketDataWS — real-time quotes from the backend WebSocket
+ * (`GET /ws/v1/market-data/{market}?symbols=a,b`).
+ *
+ * Protocol (v1, see docs/design/market-streaming.md):
+ *   - server → client: `snapshot` first frame (full quote rows), then `tick`
+ *     increments, `ping` heartbeats, and `error` before closing;
+ *   - client → server: `{action:'subscribe'|'unsubscribe', symbols}` to change
+ *     the interest set, `{type:'pong'}` to answer a heartbeat.
+ *
+ * The socket is an overlay, not the only source: the quote layer keeps polling
+ * HTTP (`useQuotes` / `useStockQuoteModel`), so a socket that is off, refused or
+ * disconnected falls back to the polled values without any extra switch. Live
+ * prints are written through into the shared quote cache so REST and WS agree.
  *
  * Returns:
- *   prices          Map<symbol, PriceUpdate>
+ *   prices            Map<symbol, PriceUpdate>
  *   connectionStatus  'connecting' | 'connected' | 'disconnected' | 'reconnecting' | 'disabled'
- *   subscribe(symbols)    subscribe to symbol aggregates
- *   unsubscribe(symbols)  unsubscribe from symbol aggregates
+ *   subscribe(symbols)    subscribe to symbols (ref-counted)
+ *   unsubscribe(symbols)  release them
  */
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { useFeatureEnabled } from '@/hooks/useFeatures';
@@ -14,31 +25,30 @@ import { useQueryClient } from '@tanstack/react-query';
 import { getMarketDataWSUrl } from '../utils/api';
 import { getAccessToken } from '@/lib/authToken';
 import { writeQuoteFromWs } from '@/lib/quotes';
-import { stockKey, type QuoteRow } from '@/lib/quotes/quoteBatcher';
-import { queryKeys } from '@/lib/queryKeys';
 import { timezoneForSymbol, usClassShare } from '@/lib/bars/exchanges';
-import { getExtendedHoursType } from '@/lib/bars/marketSession';
-import { dateStrInTz, utcMsToChartSec } from '@/lib/utils';
+import { utcMsToChartSec } from '@/lib/utils';
+
 // Reconnect parameters
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30000;
 const BACKOFF_MULTIPLIER = 2;
-const STALE_TIMEOUT_MS = 45000; // close if no message in 45s
+const STALE_TIMEOUT_MS = 45000; // close if no message in 45s (server pings every 20s)
 const HIDDEN_CLOSE_DELAY_MS = 60000; // close 60s after page hidden
+
 // A print older than this is no longer live: the socket stays up on
 // keepalives after the close, so its being connected says nothing about data.
 const TICK_MAX_AGE_MS = 5 * 60000;
 const TICK_SWEEP_MS = 30000;
+
 /** What a feature-off hook exposes: no prints, whatever an old socket buffered. */
 const EMPTY_PRICES: Map<string, PriceUpdate> = new Map();
 
-// The feed spells a US class share as Massive does (BRK.B) whichever spelling
-// subscribed to it (BRK-B), so a print belongs to each subscribed spelling.
-function subscribedSpellings(subscribed: Map<string, number>, symbol: string): string[] {
-  const share = usClassShare(symbol);
-  if (!share) return [symbol];
-  const spellings = [share.join('.'), share.join('-')].filter((s) => subscribed.has(s));
-  return spellings.length > 0 ? spellings : [symbol];
+/** The day's figures a quote row carries; ticks do not repeat them. */
+interface SessionFigures {
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volume: number | null;
 }
 
 export interface BarData {
@@ -59,7 +69,7 @@ export interface PriceUpdate {
   low: number | null;
   close: number;
   volume: number;
-  /** Against the previous close; null when the symbol's quote row states none. */
+  /** Against the previous close; null when the quote row states none. */
   change: number | null;
   changePercent: number | null;
   timestamp: number;
@@ -78,31 +88,61 @@ export interface UseMarketDataWSReturn {
   unsubscribe: (symbols: string[]) => void;
 }
 
-interface SessionData {
-  date: string;
-  open: number | null;
-  high: number | null;
-  low: number | null;
-  volume: number;
+/** The subset of a `snapshot` row this hook consumes. */
+interface SnapshotRow {
+  symbol?: string;
+  price?: number | null;
+  change?: number | null;
+  change_pct?: number | null;
+  previous_close?: number | null;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  volume?: number | null;
+  as_of?: number | null;
+}
+
+/** A server frame, narrowed per `type`. */
+interface WsFrame {
+  type?: string;
+  as_of?: number;
+  symbols?: SnapshotRow[];
+  symbol?: string;
+  price?: number | null;
+  change?: number | null;
+  change_pct?: number | null;
+  previous_close?: number | null;
+  ts?: number;
+  code?: string;
+  message?: string;
+}
+
+// The backend spells a US class share as subscribed (BRK-B), but a feed that
+// normalizes it may print BRK.B; a print belongs to each subscribed spelling.
+function subscribedSpellings(subscribed: Map<string, number>, symbol: string): string[] {
+  const share = usClassShare(symbol);
+  if (!share) return [symbol];
+  const spellings = [share.join('.'), share.join('-')].filter((s) => subscribed.has(s));
+  return spellings.length > 0 ? spellings : [symbol];
+}
+
+function num(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 export default function useMarketDataWS(): UseMarketDataWSReturn {
   const queryClient = useQueryClient();
-  // The realtime feed is the `market` feature's upstream. With it off there is
-  // no aggregates endpoint to connect to (the preflight status route 404s and
-  // the handshake is refused), so the hook never opens a socket.
+  // The realtime feed extends the `market` capability: no quotes at all means
+  // nothing to stream.
   const marketEnabled = useFeatureEnabled('market');
-  // `/ws/v1/market-data/*` is a separate capability: a deployment can serve
-  // REST quotes while the realtime proxy is absent (it answers 404 today).
-  // Fail closed, like every flag: absent or false means no preflight and no
-  // handshake, and the surfaces fall back to polling / static refreshes.
+  // `/ws/v1/market-data/*` is a separate capability: the deployment can serve
+  // REST quotes while push is off (no Redis / ROOSTBOT_MARKET_WS unset), and
+  // then the endpoint answers 503 `market_ws_unavailable`.
   const marketWsEnabled = useFeatureEnabled('market_ws');
   const wsEnabled = marketEnabled && marketWsEnabled;
   const [prices, setPrices] = useState<Map<string, PriceUpdate>>(() => new Map());
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [dataLevel, setDataLevel] = useState<DataLevel>(null);
-  // Fail closed on the feature flag: with market data off the feed starts
-  // disabled, and the connect effect turns it on only if the flags say so.
   const [ginlixDataEnabled, setGinlixDataEnabled] = useState(wsEnabled);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -115,8 +155,8 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   const disabledRef = useRef(false);
   const mountedRef = useRef(true);
 
-  // Session OHLCV tracking per symbol (reset on new trading day)
-  const sessionDataRef = useRef<Map<string, SessionData>>(new Map());
+  // Day figures per symbol (from the snapshot frame; ticks only move the price).
+  const sessionDataRef = useRef<Map<string, SessionFigures>>(new Map());
   // When each symbol's last print arrived, by this clock: the sweep below
   // ages prints out on it, so a skewed client clock cannot.
   const receivedAtRef = useRef<Map<string, number>>(new Map());
@@ -124,153 +164,155 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   const resetStaleTimer = useCallback((): void => {
     if (staleTimerRef.current) clearTimeout(staleTimerRef.current);
     staleTimerRef.current = setTimeout(() => {
-      // No message received in STALE_TIMEOUT_MS — connection likely dead
-      console.warn('[WS] stale timer fired — no message in', STALE_TIMEOUT_MS, 'ms');
+      // No message received in STALE_TIMEOUT_MS — connection likely dead.
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.close(4000, 'Stale connection');
       }
     }, STALE_TIMEOUT_MS);
   }, []);
 
-  const processMessage = useCallback((event: MessageEvent) => {
-    resetStaleTimer();
+  /** Build the quote update for one symbol from a snapshot row or a tick. */
+  const priceUpdateOf = useCallback(
+    (
+      symbol: string,
+      price: number,
+      change: number | null,
+      changePercent: number | null,
+      figures: SessionFigures,
+      timestamp: number,
+    ): PriceUpdate => {
+      const venueTz = timezoneForSymbol(symbol);
+      const barTime = utcMsToChartSec(timestamp, venueTz);
+      const open = figures.open ?? price;
+      const high = figures.high ?? price;
+      const low = figures.low ?? price;
+      return {
+        symbol,
+        price,
+        open: figures.open,
+        high: figures.high,
+        low: figures.low,
+        close: price,
+        volume: figures.volume ?? 0,
+        change,
+        changePercent,
+        timestamp,
+        // v1 ticks carry no per-print volume: the forming bar keeps a zero
+        // volume so the chart's fold cannot inflate the day's total.
+        barData: { time: barTime, open, high, low, close: price, volume: 0 },
+      };
+    },
+    [],
+  );
 
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch {
-      return; // keepalive or unparseable
-    }
+  const applySnapshot = useCallback(
+    (frame: WsFrame): void => {
+      const rows = Array.isArray(frame.symbols) ? frame.symbols : [];
+      if (rows.length === 0) return;
+      const now = Date.now();
+      setPrices((prev) => {
+        const next = new Map(prev);
+        for (const row of rows) {
+          if (!row?.symbol) continue;
+          const price = num(row.price);
+          if (price == null) continue; // placeholder row: no quote yet
+          const figures: SessionFigures = {
+            open: num(row.open),
+            high: num(row.high),
+            low: num(row.low),
+            volume: num(row.volume),
+          };
+          sessionDataRef.current.set(row.symbol, figures);
+          const previousClose = num(row.previous_close);
+          const change = num(row.change) ?? (previousClose == null ? null : price - previousClose);
+          const changePercent =
+            num(row.change_pct) ?? (previousClose ? ((change ?? 0) / previousClose) * 100 : null);
+          const timestamp = num(row.as_of) ?? frame.as_of ?? now;
+          for (const spelling of subscribedSpellings(subscribedRef.current, row.symbol)) {
+            receivedAtRef.current.set(spelling, now);
+            next.set(spelling, priceUpdateOf(spelling, price, change, changePercent, figures, timestamp));
+            writeQuoteFromWs(queryClient, spelling, { price, change, changePercent });
+          }
+        }
+        return next;
+      });
+    },
+    [priceUpdateOf, queryClient],
+  );
 
-    // ginlix-data sends aggregate bars with shape:
-    // { ev: "AM", sym: "AAPL", o, h, l, c, v, s, e, ... }
-    // or wrapped: { type: "aggregate", symbol, data: { ... } }
-    let symbol: string | undefined, open: number, high: number, low: number, close: number, volume: number, timestamp: number;
+  const applyTick = useCallback(
+    (frame: WsFrame): void => {
+      if (!frame.symbol) return;
+      const price = num(frame.price);
+      if (price == null) return;
+      const now = Date.now();
+      const previousClose = num(frame.previous_close);
+      const change = num(frame.change) ?? (previousClose == null ? null : price - previousClose);
+      const changePercent =
+        num(frame.change_pct) ?? (previousClose ? ((change ?? 0) / previousClose) * 100 : null);
+      const timestamp = num(frame.ts) ?? now;
+      const figures = sessionDataRef.current.get(frame.symbol) ?? {
+        open: null,
+        high: null,
+        low: null,
+        volume: null,
+      };
+      const spellings = subscribedSpellings(subscribedRef.current, frame.symbol);
+      setPrices((prev) => {
+        const next = new Map(prev);
+        for (const spelling of spellings) {
+          receivedAtRef.current.set(spelling, now);
+          next.set(spelling, priceUpdateOf(spelling, price, change, changePercent, figures, timestamp));
+        }
+        return next;
+      });
+      for (const spelling of spellings) {
+        writeQuoteFromWs(queryClient, spelling, { price, change, changePercent });
+      }
+    },
+    [priceUpdateOf, queryClient],
+  );
 
-    if (msg.ev === 'AM' || msg.ev === 'A') {
-      // Raw aggregate
-      symbol = msg.sym;
-      open = msg.o;
-      high = msg.h;
-      low = msg.l;
-      close = msg.c;
-      volume = msg.v;
-      timestamp = msg.s || msg.e || Date.now();
-    } else if (msg.type === 'aggregate' && msg.data) {
-      symbol = msg.symbol || msg.data.sym || msg.data.symbol;
-      const d = msg.data;
-      open = d.open ?? d.o;
-      high = d.high ?? d.h;
-      low = d.low ?? d.l;
-      close = d.close ?? d.c;
-      volume = d.volume ?? d.v;
-      timestamp = d.time ?? d.timestamp ?? d.s ?? d.e ?? Date.now();
-    } else {
-      // Unrecognised message (status, keepalive, etc.) — ignore
-      // Unrecognised — silently drop
-      return;
-    }
+  const processMessage = useCallback(
+    (event: MessageEvent): void => {
+      resetStaleTimer();
 
-    if (!symbol || close == null) {
-      console.warn('[WS] aggregate missing symbol/close:', { symbol, close });
-      return;
-    }
-    const spellings = subscribedSpellings(subscribedRef.current, symbol);
+      let msg: WsFrame;
+      try {
+        msg = JSON.parse(event.data as string) as WsFrame;
+      } catch {
+        return; // keepalive or unparseable
+      }
 
-    // Session OHLCV tracking
-    // Timestamp is Unix ms from ginlix-data; convert to chart seconds in the
-    // symbol's venue wall clock — MUST match how REST bars are encoded or the
-    // chart's merge-by-time breaks. (WS feeds are US-only today, so this is
-    // ET in practice.)
-    const tsMs = typeof timestamp === 'number' ? timestamp : Date.now();
-    const venueTz = timezoneForSymbol(symbol);
-    const barTime = utcMsToChartSec(tsMs, venueTz);
-    const barDate = dateStrInTz(tsMs, venueTz);
-    // The symbol's quote row (REST, kept live by the write-through below) holds
-    // the day's figures the socket cannot: the previous close every change is
-    // measured against, and the regular session's open, high and low before
-    // the first tick. Only a row printed on the tick's venue day speaks for it.
-    const rows = spellings
-      .map((s) => queryClient.getQueryData<QuoteRow | null>(queryKeys.quote.detail(stockKey(s))))
-      .filter((r): r is QuoteRow => r != null);
-    const rowToday = rows.find((r) => r.as_of != null && dateStrInTz(r.as_of, venueTz) === barDate) ?? null;
-    const row = rowToday ?? rows[0];
-    let session = sessionDataRef.current.get(symbol);
-    if (!session || session.date !== barDate) {
-      session = { date: barDate, open: null, high: null, low: null, volume: 0 };
-      sessionDataRef.current.set(symbol, session);
-    }
-    // Folded in on every print, since the row may land after the first one;
-    // its open is the official one, so it replaces a first print's. A zero is
-    // a row with no figure yet, not a price.
-    if (rowToday) {
-      if (rowToday.open) session.open = rowToday.open;
-      if (rowToday.high && (session.high == null || rowToday.high > session.high)) session.high = rowToday.high;
-      if (rowToday.low && (session.low == null || rowToday.low < session.low)) session.low = rowToday.low;
-    }
-    // Pre- and after-hours prints move the price but not the day's range.
-    if (getExtendedHoursType(barTime) == null) {
-      session.open ??= open;
-      if (session.high == null || high > session.high) session.high = high;
-      if (session.low == null || low < session.low) session.low = low;
-    }
-    session.volume += volume || 0;
-
-    // A row from an earlier day (a tab left open overnight stops polling the
-    // symbol it streams) closed that day at its regular close. Truthiness (not
-    // != null): a 0 prevClose would divide to Infinity and poison the shared
-    // quote cache via the write-through.
-    const prevClose = rowToday ? rowToday.previous_close : row?.regular_close;
-    const change = prevClose ? close - prevClose : null;
-    const changePercent = prevClose && change != null ? (change / prevClose) * 100 : null;
-
-    const priceUpdate: PriceUpdate = {
-      symbol: symbol!,
-      price: close,
-      open: session.open,
-      high: session.high,
-      low: session.low,
-      close,
-      volume: session.volume,
-      change,
-      changePercent,
-      timestamp,
-      barData: { time: barTime, open, high, low, close, volume },
-    };
-
-    spellings.forEach((s) => receivedAtRef.current.set(s, Date.now()));
-    setPrices((prev) => {
-      const next = new Map(prev);
-      spellings.forEach((s) => next.set(s, { ...priceUpdate, symbol: s }));
-      return next;
-    });
-
-    // Write-through into the shared quote cache so REST and WS agree. Only the
-    // live fields (price/change) are merged; name/previous_close/day-OHLC from
-    // the REST snapshot are preserved, and an unwatched symbol is never seeded.
-    spellings.forEach((s) => writeQuoteFromWs(queryClient, s, { price: close, change, changePercent }));
-  }, [resetStaleTimer, queryClient]);
-
-  /**
-   * Preflight check: hit the dedicated HTTP status endpoint to see if the
-   * WS proxy feature is enabled on the server.  This avoids the noisy
-   * browser console error from a failed WebSocket handshake when the
-   * backend has the feature disabled.
-   */
-  const checkEndpointAvailable = useCallback(async (): Promise<boolean> => {
-    try {
-      const wsUrl = getMarketDataWSUrl('stock');
-      // /ws/v1/market-data/aggregates/stock → /ws/v1/market-data/status
-      const statusUrl = wsUrl.replace(/^ws/, 'http').replace(/\/aggregates\/.*$/, '/status');
-      const res = await fetch(statusUrl, { method: 'GET', signal: AbortSignal.timeout(5000) });
-      if (!res.ok) return false;
-      const data = await res.json();
-      return data.enabled !== false;
-    } catch {
-      // Network error / timeout = server down or unreachable
-      return false;
-    }
-  }, []);
+      if (msg.type === 'ping') {
+        // Server heartbeat: answer so it does not time us out as idle.
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'pong' }));
+        }
+        return;
+      }
+      if (msg.type === 'error') {
+        // Fatal: the server is about to close. Stop reconnecting and let the
+        // polled quotes take over — the UI shows `disabled` instead of
+        // spinning on a socket that cannot serve this deployment.
+        console.warn('[WS] server error frame:', msg.code, msg.message);
+        disabledRef.current = true;
+        setConnectionStatus('disabled');
+        setGinlixDataEnabled(false);
+        return;
+      }
+      if (msg.type === 'snapshot') {
+        applySnapshot(msg);
+        return;
+      }
+      if (msg.type === 'tick') {
+        applyTick(msg);
+        return;
+      }
+      // Unrecognised (status, keepalive, etc.) — drop.
+    },
+    [applySnapshot, applyTick, resetStaleTimer],
+  );
 
   const connect = useCallback(async (): Promise<void> => {
     if (!wsEnabled || disabledRef.current || !mountedRef.current) return;
@@ -280,29 +322,17 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     setConnectionStatus('connecting');
     intentionalCloseRef.current = false;
 
-    // On first attempt, probe via HTTP to avoid noisy browser console errors
-    if (backoffRef.current === INITIAL_BACKOFF_MS) {
-      const available = await checkEndpointAvailable();
-      console.info('[WS] preflight check:', available ? 'available' : 'NOT available');
-      if (!mountedRef.current) return;
-      if (!available) {
-        disabledRef.current = true;
-        setGinlixDataEnabled(false);
-        setConnectionStatus('disabled');
-        return;
-      }
-    }
-
-    // From the shared cache, so this inherits the pre-expiry margin it never had
-    // on its own. Without it a tab resuming past expiry presented the same dead
-    // token on every reconnect, for as long as the hook lived.
+    // From the shared cache, so a tab resuming past expiry does not present the
+    // same dead token on every reconnect.
     const token = await getAccessToken();
     if (!mountedRef.current) return;
-    const base = getMarketDataWSUrl('stock');
+    // The interest set travels in the query string: a reconnect re-subscribes
+    // exactly what this tab watches, and the first frame is a full snapshot.
+    const base = getMarketDataWSUrl('stock', [...subscribedRef.current.keys()]);
     const sep = base.includes('?') ? '&' : '?';
-    const url = token ? `${base}${sep}token=${token}` : base;
+    const url = token ? `${base}${sep}token=${encodeURIComponent(token)}` : base;
 
-    let ws;
+    let ws: WebSocket;
     try {
       ws = new WebSocket(url);
     } catch {
@@ -312,59 +342,34 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     wsRef.current = ws;
 
     ws.onopen = () => {
-      if (!mountedRef.current) { ws.close(); return; }
-      console.info('[WS] connected to', url.replace(/token=[^&]+/, 'token=***'));
+      if (!mountedRef.current) {
+        ws.close();
+        return;
+      }
       setConnectionStatus('connected');
-      // Derive data level from the WS URL interval param
-      const wsInterval = new URL(base, location.origin).searchParams.get('interval') || 'second';
-      setDataLevel(wsInterval === 'second' ? 'second' : 'minute');
+      setDataLevel('second');
       backoffRef.current = INITIAL_BACKOFF_MS;
       resetStaleTimer();
-
-      // Re-subscribe any symbols that were subscribed before reconnect
+      // Symbols added while the socket was still connecting are not in the URL.
       if (subscribedRef.current.size > 0) {
-        const msg = JSON.stringify({
-          action: 'subscribe',
-          symbols: [...subscribedRef.current.keys()],
-        });
-        console.info('[WS] re-subscribing on open:', msg);
-        ws.send(msg);
-      } else {
-        console.info('[WS] no symbols to re-subscribe on open');
+        ws.send(JSON.stringify({ action: 'subscribe', symbols: [...subscribedRef.current.keys()] }));
       }
     };
 
     ws.onmessage = processMessage;
 
     ws.onclose = (event) => {
-      console.info('[WS] closed: code=%d reason=%s', event.code, event.reason);
       if (staleTimerRef.current) clearTimeout(staleTimerRef.current);
       wsRef.current = null;
+      setDataLevel(null);
       // A tick from a closed socket is history: the next connection is live
       // only once it delivers one of its own.
       setPrices((prev) => (prev.size ? new Map() : prev));
 
       if (!mountedRef.current) return;
 
-      // Already marked disabled (e.g. by onerror) — don't override
+      // Already disabled (error frame) — don't override.
       if (disabledRef.current) {
-        setConnectionStatus('disabled');
-        return;
-      }
-
-      // Auth failure (1008) -- mark as disabled, don't reconnect.
-      //
-      // Unreachable against this backend, and left as it was rather than built
-      // on: `authenticate_websocket` closes 1008 *before* `accept()`, which
-      // uvicorn turns into an HTTP 403 rejection of the upgrade, and a rejected
-      // handshake reaches the browser as 1006 with no code of its own. A
-      // refused credential therefore lands on the ordinary reconnect path
-      // below and backs off to 30s, which is also the only thing it can do:
-      // the browser deliberately does not tell a page why a handshake failed,
-      // so an auth failure here is indistinguishable from the server being
-      // down. Recovery is the cached token above renewing itself.
-      if (event.code === 1008) {
-        disabledRef.current = true;
         setConnectionStatus('disabled');
         return;
       }
@@ -374,15 +379,16 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
         return;
       }
 
+      console.info('[WS] closed: code=%d reason=%s — falling back to polled quotes', event.code, event.reason);
       setConnectionStatus('reconnecting');
       scheduleReconnect();
     };
 
     ws.onerror = () => {
-      // onerror is always followed by onclose — onclose handles reconnect/disable
+      // onerror is always followed by onclose — onclose handles reconnect/disable.
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [processMessage, resetStaleTimer, checkEndpointAvailable, wsEnabled]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [processMessage, resetStaleTimer, wsEnabled]);
 
   const scheduleReconnect = useCallback((): void => {
     if (disabledRef.current || !mountedRef.current) return;
@@ -424,12 +430,10 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     });
 
     if (newSymbols.length > 0 && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      const msg = JSON.stringify({ action: 'subscribe', symbols: newSymbols });
-      console.info('[WS] subscribe sent:', msg);
-      wsRef.current.send(msg);
-    } else if (newSymbols.length > 0) {
-      console.warn('[WS] subscribe deferred (ws not open), symbols:', newSymbols, 'readyState:', wsRef.current?.readyState);
+      wsRef.current.send(JSON.stringify({ action: 'subscribe', symbols: newSymbols }));
     }
+    // Not open (connecting / reconnecting) is fine: `onopen` sends the whole set.
+    // Off / disabled is fine too: the polled quotes keep the surface filled.
   }, []);
 
   const unsubscribe = useCallback((symbols: string[]): void => {
@@ -446,8 +450,11 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       }
     });
 
-    if (removedSymbols.length > 0 && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ action: 'unsubscribe', symbols: removedSymbols }));
+    if (removedSymbols.length > 0) {
+      for (const symbol of removedSymbols) sessionDataRef.current.delete(symbol);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ action: 'unsubscribe', symbols: removedSymbols }));
+      }
     }
   }, []);
 
@@ -462,8 +469,6 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       };
     }
     disabledRef.current = false;
-    // `connect` is the stateful half; kept out of the effect body so this
-    // branch does no synchronous setState (the off state is derived below).
     connect();
     return () => {
       mountedRef.current = false;
@@ -473,7 +478,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   }, [wsEnabled]);
 
   // Drop prints past TICK_MAX_AGE_MS, so a symbol that stopped trading (the
-  // close, a halt, a thin name) falls back to its quote row instead of
+  // close, a halt, a thin name) falls back to its polled quote instead of
   // reading Live with its last print.
   useEffect(() => {
     const sweep = setInterval(() => {
@@ -486,7 +491,7 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     return () => clearInterval(sweep);
   }, []);
 
-  // Page visibility: close after 60s hidden, reconnect on visible
+  // Page visibility: close after 60s hidden, reconnect on visible.
   useEffect(() => {
     const handleVisibility = (): void => {
       if (document.hidden) {
@@ -498,9 +503,8 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
           clearTimeout(hiddenTimerRef.current);
           hiddenTimerRef.current = null;
         }
-        // Reconnect if not connected and not disabled
+        // Reconnect if not connected and not disabled.
         if (!disabledRef.current && (!wsRef.current || wsRef.current.readyState > WebSocket.OPEN)) {
-          backoffRef.current = INITIAL_BACKOFF_MS * 2;  // skip preflight on visibility reconnect
           connect();
         }
       }

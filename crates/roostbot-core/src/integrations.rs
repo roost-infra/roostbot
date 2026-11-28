@@ -1,4 +1,4 @@
-//! 外部集成配置（批次 12b）：`roost-console` 转发地址与市场静态清单路径。
+//! 外部集成配置（批次 12b）：`roost-console` 转发地址，以及已废弃的市场清单路径。
 //!
 //! 为什么不放进 [`crate::Settings`]：`Settings` 是每个批次都要加字段的中心结构
 //! （教训见 `docs/design/api-modularization.md`）。集成相关的地址单独一个结构，
@@ -17,10 +17,14 @@ use crate::error::CoreResult;
 /// 计费转发目标（`roost-console`）。未配置 → `GET /api/v1/billing/roost` 回 503。
 pub const CONSOLE_BASE_URL_ENV: &str = "ROOSTBOT_CONSOLE_BASE_URL";
 
-/// 市场静态清单路径（默认进程工作目录下的 `marketplace.json`）。
+/// 市场静态清单路径（已废弃：`GET /api/v1/marketplace` 自 issue #34 起读编进
+/// 二进制的 `assets/plugins/`，不再读这个文件）。
+///
+/// 字段保留是为了不改 `Settings { … }` 的构造点与既有部署配置；解析逻辑与测试
+/// 仍在，但**对响应没有任何影响**。
 pub const MARKETPLACE_FILE_ENV: &str = "ROOSTBOT_MARKETPLACE_FILE";
 
-/// 默认市场清单文件名。**文件不存在不是错误**：那是"目录为空"（200 + 空列表）。
+/// 默认市场清单文件名。**文件不存在不是错误**（保留常量以兼容旧配置）。
 pub const DEFAULT_MARKETPLACE_FILE: &str = "marketplace.json";
 
 /// 外部集成配置。构造后只读。
@@ -28,7 +32,7 @@ pub const DEFAULT_MARKETPLACE_FILE: &str = "marketplace.json";
 pub struct Integrations {
     /// `roost-console` 基地址（去掉尾部 `/`）。`None` = 未配置。
     pub console_base_url: Option<String>,
-    /// 市场静态清单。缺文件 → 空目录（200），不是 503。
+    /// 旧市场清单路径。issue #34 之后路由不再读它，仅保留配置形状兼容。
     pub marketplace_file: PathBuf,
 }
 

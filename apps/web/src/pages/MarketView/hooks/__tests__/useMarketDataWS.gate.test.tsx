@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 /**
- * The realtime feed is part of the `market` capability. With it off, the
- * dashboard must not even probe `/ws/v1/market-data/status` (404 today) or open
- * the handshake — the probe counted both.
+ * The realtime feed is a capability of its own (`market_ws`), layered on
+ * `market`. With either off, the dashboard must not open a WebSocket — the
+ * quote layer keeps polling HTTP, which is the whole fallback story.
+ *
+ * A `market_ws` deployment answers `GET /ws/v1/market-data/status`
+ * (`{enabled}`) for ops, but the hook no longer preflights it: a refused
+ * handshake is handled by the reconnect/back-off path, so no HTTP probe is
+ * expected here.
  */
 import '@/test/domEnv';
 import React from 'react';
@@ -23,6 +28,7 @@ class FakeWebSocket {
   static CLOSING = 2;
   static CLOSED = 3;
   static constructed = 0;
+  static last: FakeWebSocket | null = null;
   readyState = 0;
   onopen: (() => void) | null = null;
   onmessage: ((e: MessageEvent) => void) | null = null;
@@ -30,6 +36,7 @@ class FakeWebSocket {
   onerror: (() => void) | null = null;
   constructor(public url: string) {
     FakeWebSocket.constructed += 1;
+    FakeWebSocket.last = this;
   }
   send() {}
   close() {
@@ -47,12 +54,13 @@ function renderWs(enabledFlags: string[]) {
 
 describe('useMarketDataWS feature gate', () => {
   afterEach(() => {
+    FakeWebSocket.constructed = 0;
+    FakeWebSocket.last = null;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it('market off: no preflight request and no WebSocket are made', async () => {
-    FakeWebSocket.constructed = 0;
+  it('market off: no socket and no HTTP probe are made', async () => {
     vi.stubGlobal('WebSocket', FakeWebSocket);
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
@@ -67,24 +75,7 @@ describe('useMarketDataWS feature gate', () => {
     expect(result.current.ginlixDataEnabled).toBe(false);
   });
 
-  it('market on: the preflight and the socket still happen', async () => {
-    FakeWebSocket.constructed = 0;
-    vi.stubGlobal('WebSocket', FakeWebSocket);
-    const fetchSpy = vi.fn(async () => ({ ok: true, json: async () => ({ enabled: true }) }));
-    vi.stubGlobal('fetch', fetchSpy);
-    vi.spyOn(console, 'info').mockImplementation(() => {});
-
-    renderWs(['market', 'market_ws']);
-
-    await waitFor(() => expect(FakeWebSocket.constructed).toBe(1));
-    expect(fetchSpy).toHaveBeenCalledWith(
-      expect.stringContaining('/ws/v1/market-data/status'),
-      expect.anything(),
-    );
-  });
-
   it('market_ws off: the REST market flag alone does not open the socket', async () => {
-    FakeWebSocket.constructed = 0;
     vi.stubGlobal('WebSocket', FakeWebSocket);
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
@@ -96,6 +87,18 @@ describe('useMarketDataWS feature gate', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(FakeWebSocket.constructed).toBe(0);
     expect(result.current.connectionStatus).toBe('disabled');
-    expect(result.current.ginlixDataEnabled).toBe(false);
+  });
+
+  it('both flags on: the socket opens on the push endpoint without a preflight', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+
+    renderWs(['market', 'market_ws']);
+
+    await waitFor(() => expect(FakeWebSocket.constructed).toBe(1));
+    expect(FakeWebSocket.last!.url).toContain('/ws/v1/market-data/stock');
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

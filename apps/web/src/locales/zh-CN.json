@@ -577,7 +577,7 @@
     "composerGroup": "输入框",
     "artifacts": {
       "destination": "评论发送到",
-      "destinationDesc": "每条评论的默认去向。可在评论框里为单条评论另选对话；把文件绑定到对话后，它的评论都会发到那里。",
+      "destinationDesc": "每条评论的默认去向。当前仅保存：服务端的默认去向接口尚未实现，评论实际去向仍由文件自身的目的地决定。可在评论框里为单条评论另选对话；把文件绑定到对话后，它的评论都会发到那里。",
       "destinationBeside": "文件旁的对话",
       "destinationCreator": "生成它的对话",
       "destinationNew": "新对话",
@@ -1658,7 +1658,9 @@
       "sleep": "休眠",
       "wake": "唤醒",
       "controlBusy": "另一个浏览器正在控制这个桌面。",
-      "takeover": "从另一个浏览器接管"
+      "takeover": "从另一个浏览器接管",
+      "restFallback": "REST 截图回退",
+      "inputSurface": "桌面输入"
     },
     "computersDesc": "工作区是这些计算机上的文件夹。启动或停止一台计算机，它上面的所有工作区都会跟着变。",
     "loading": "正在加载计算机",
@@ -2208,6 +2210,25 @@
     "changeFailed": "无法更改分享设置，请重试。"
   },
   "chat": {
+    "usageBar": {
+      "title": "对话用量",
+      "turns": "{{turns}} 轮",
+      "steps": "{{steps}} 步",
+      "tokens": "{{tokens}} tok",
+      "tokPerSec": "{{tps}} tok/s",
+      "cacheHit": "缓存命中 {{hit}}%",
+      "context": "{{pct}}%",
+      "details": {
+        "model": "模型",
+        "input": "输入",
+        "output": "输出",
+        "cacheRead": "缓存读",
+        "cacheWrite": "缓存写",
+        "cacheHit": "缓存命中",
+        "tokensPerSec": "速率",
+        "context": "上下文"
+      }
+    },
     "artifactComments": {
       "sendFailed": "这些评论未能发送，仍在待发送中。",
       "message": {
@@ -6955,7 +6976,12 @@
       "auto": "自动批准更多操作",
       "full": "完全自主"
     },
-    "approvalDeferredNote": "仅保存并展示：v1 不会自动批准高风险操作。",
+    "approvalNote": {
+      "ask": "本 Bot 的回合里，守卫工具与结构性动作（建/删工作区、删会话、交棒）都会先询问。",
+      "edits": "仍会询问守卫工具；日常编辑与命令不询问。结构性动作照旧先问。",
+      "auto": "不再询问工具审批；建/删工作区、删会话、交棒仍会先问。",
+      "full": "不再询问任何审批。沙箱与执行策略仍然生效。"
+    },
     "avatar": {
       "label": "头像",
       "auto": "使用自动头像",
@@ -7001,13 +7027,13 @@
     "failed": "没有保存成功，请重试。",
     "summary_other": "{{count}} 个 Bot · {{workspaces}}",
     "workspaceCount_other": "{{count}} 个工作区",
-    "memoryScopesDeferredNote": "仅保存并展示：v1 尚未按记忆范围限制访问。",
+    "memoryScopesNote": "勾选的记忆层才会挂给该 Bot 的回合；全不勾表示不限制。",
     "loadFailed": "无法加载 Bot。",
     "chat": "对话",
     "chatNamed": "与 {{name}} 对话",
     "chatPaused": "恢复该 Bot 后才能对话",
     "chatFailed": "无法打开该对话，请重试。",
-    "skillsStoredNote": "v2 才生效：当前不会按此限制该 Bot 可加载的技能。",
+    "skillsNote": "只有列出的技能会提供给该 Bot 的回合；留空表示全部已启用技能。",
     "connectedApps": "应用连接",
     "connectedAppsHint": "选择这个 Bot 可以使用哪些已连接应用。全部勾选表示不限制；一旦取消某个应用，未列出的应用不会给它任何工具。",
     "connectedAppsAll": "允许全部应用",
@@ -7680,7 +7706,8 @@
     "mode": "对话模式",
     "peers": "微信联系人",
     "recent": "最近消息",
-    "notEnabled": "微信通道未启用（服务端未设置 WECHAT_ENABLED）。",
+    "notConfigured": "本服务器尚未配置微信通道",
+    "notConfiguredHint": "需要运维先配置上游地址（ROOSTBOT_WECHAT_BASE_URL），这里才有可绑定的通道；现在没有可打开的开关。",
     "errors": {
       "status": "无法获取微信通道状态",
       "qrcode": "获取二维码失败",
@@ -7793,7 +7820,7 @@
     "authorizeTitle": "授权 {{name}}",
     "authorizeNote": "在浏览器里完成授权，然后回来刷新。",
     "footnote": "上游 token 留在 Composio；dsalpha 只在你的 vault 里保存项目 Key。工具通过 composio 连接器提供给 Bot。",
-    "notEnabled": "服务端未配置连接应用。"
+    "notEnabled": "当前部署未配置 Composio 上游（ROOSTBOT_CONNECTED_APPS_BASE_URL），托管应用暂不可用。"
   },
   "linkMenu": {
     "openInBrowser": "在 Agent 浏览器中打开",

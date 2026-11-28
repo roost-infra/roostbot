@@ -1152,6 +1152,7 @@ mod compaction_tests {
                     cache_read_tokens: 768,
                     cache_write_tokens: 64,
                     estimated: false,
+                    ..Usage::default()
                 },
             },
         ));
@@ -1329,6 +1330,7 @@ mod compaction_tests {
             cache_read_tokens: 768,
             cache_write_tokens: 64,
             estimated: false,
+            ..Usage::default()
         };
         let mut m = mapper();
         let frames = m.push(&AgentEventRecord::new(

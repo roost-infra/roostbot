@@ -22,6 +22,8 @@ roostbot-db = { workspace = true }
 roostbot-telemetry = { workspace = true }
 # 启动时构造 sandbox provider 注册表（配置错就快速失败，不静默回退）。
 roostbot-sandbox = { workspace = true }
+# 行情实时推送（WS）：开关开着就构造并启动 poller；连不上 Redis 只降级。
+roostbot-market-stream = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -53,3 +55,6 @@ hmac = { workspace = true }
 # 工作区文件测试要用真实目录；TempDir 负责清理。
 tempfile = { workspace = true }
 uuid = { workspace = true }
+# WS 帧流的契约测试：真的做一次升级握手并按帧收发（回环，不碰外网 / 沙箱）。
+tokio-tungstenite = "0.29"
+futures-util = { workspace = true }

@@ -64,6 +64,61 @@ impl DesktopStatus {
     }
 }
 
+/// 鼠标键。Daytona 的 `mouse/click` 只认这三个字符串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    /// Daytona 的 `MouseClickRequest.button` 取值。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+
+    /// 严格解析；未知字符串返回 `None`（由调用方翻成 400，不静默按 left 处理）。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "middle" => Some(Self::Middle),
+            _ => None,
+        }
+    }
+}
+
+/// 一条要注入到远程桌面的输入。
+///
+/// 协议层的 `mouse down/up` 由 API 层折叠成 [`Self::MouseClick`]：Daytona 的
+/// computer_use 只有 `mouse/click`，没有单独的 button-down/up 端点；这里不
+/// 发明一个供应商不支持的形状。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopInput {
+    /// 把光标移动到 `(x, y)`。
+    MouseMove { x: u32, y: u32 },
+    /// 在 `(x, y)` 点一下（`double` 只对 click 有意义）。
+    MouseClick {
+        x: u32,
+        y: u32,
+        button: MouseButton,
+        double: bool,
+    },
+    /// 逐字输入。`delay_ms` 是 Daytona 的 `delay`（毫秒 / 键）。
+    Type { text: String, delay_ms: Option<u32> },
+    /// 按一个键（可带修饰键）。
+    KeyPress { key: String, modifiers: Vec<String> },
+    /// 一个原子热键组合，例如 `ctrl+c`。
+    KeyCombo { keys: String },
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DesktopError {
     /// 这个 provider 没有桌面能力（docker / local）。
@@ -98,6 +153,12 @@ pub trait DesktopRuntime: Send + Sync {
     async fn status(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError>;
     /// 取一张截图。返回**PNG 字节**（不是 base64 字符串）。
     async fn screenshot(&self, handle: &SandboxHandle) -> Result<Vec<u8>, DesktopError>;
+    /// 注入一条键鼠输入。
+    ///
+    /// 只有持有 control 会话的连接才会调用；权限判定在 API 层，provider 只负责
+    /// 把输入送到正确的端点。
+    async fn input(&self, handle: &SandboxHandle, input: &DesktopInput)
+    -> Result<(), DesktopError>;
 }
 
 /// PNG 魔数：Daytona 的截图解码后必须是它，否则按失败报（不把 JSON / HTML 当图片）。
@@ -244,6 +305,55 @@ impl DesktopRuntime for DaytonaDesktopRuntime {
             .map_err(map_exec_error)?;
         decode_screenshot(&value)
     }
+
+    async fn input(
+        &self,
+        handle: &SandboxHandle,
+        input: &DesktopInput,
+    ) -> Result<(), DesktopError> {
+        let (path, body) = match input {
+            DesktopInput::MouseMove { x, y } => (
+                "/computeruse/mouse/move",
+                serde_json::json!({ "x": x, "y": y }),
+            ),
+            DesktopInput::MouseClick {
+                x,
+                y,
+                button,
+                double,
+            } => (
+                "/computeruse/mouse/click",
+                serde_json::json!({
+                    "x": x,
+                    "y": y,
+                    "button": button.as_str(),
+                    "double": double,
+                }),
+            ),
+            DesktopInput::Type { text, delay_ms } => {
+                let mut body = serde_json::json!({ "text": text });
+                if let Some(delay) = delay_ms {
+                    body["delay"] = serde_json::json!(delay);
+                }
+                ("/computeruse/keyboard/type", body)
+            }
+            DesktopInput::KeyPress { key, modifiers } => (
+                "/computeruse/keyboard/key",
+                serde_json::json!({ "key": key, "modifiers": modifiers }),
+            ),
+            DesktopInput::KeyCombo { keys } => (
+                "/computeruse/keyboard/hotkey",
+                serde_json::json!({ "keys": keys }),
+            ),
+        };
+        let base = self.toolbox_base(&handle.id).await?;
+        let url = Self::toolbox_url(&base, &handle.id, path);
+        self.client
+            .send(self.client.request(reqwest::Method::POST, &url).json(&body))
+            .await
+            .map_err(map_exec_error)?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- 不可用的 provider
@@ -275,6 +385,14 @@ impl DesktopRuntime for DockerDesktopRuntime {
     async fn screenshot(&self, _handle: &SandboxHandle) -> Result<Vec<u8>, DesktopError> {
         Err(DesktopError::Unavailable(Self::REASON.to_owned()))
     }
+
+    async fn input(
+        &self,
+        _handle: &SandboxHandle,
+        _input: &DesktopInput,
+    ) -> Result<(), DesktopError> {
+        Err(DesktopError::Unavailable(Self::REASON.to_owned()))
+    }
 }
 
 #[async_trait]
@@ -286,6 +404,14 @@ impl DesktopRuntime for LocalDesktopRuntime {
         Err(DesktopError::Unavailable(Self::REASON.to_owned()))
     }
     async fn screenshot(&self, _handle: &SandboxHandle) -> Result<Vec<u8>, DesktopError> {
+        Err(DesktopError::Unavailable(Self::REASON.to_owned()))
+    }
+
+    async fn input(
+        &self,
+        _handle: &SandboxHandle,
+        _input: &DesktopInput,
+    ) -> Result<(), DesktopError> {
         Err(DesktopError::Unavailable(Self::REASON.to_owned()))
     }
 }
@@ -371,6 +497,14 @@ impl DesktopRuntime for DesktopRegistry {
 
     async fn screenshot(&self, handle: &SandboxHandle) -> Result<Vec<u8>, DesktopError> {
         self.runtime_for(handle)?.screenshot(handle).await
+    }
+
+    async fn input(
+        &self,
+        handle: &SandboxHandle,
+        input: &DesktopInput,
+    ) -> Result<(), DesktopError> {
+        self.runtime_for(handle)?.input(handle, input).await
     }
 }
 

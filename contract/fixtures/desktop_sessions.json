@@ -1,0 +1,24 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/Computers/desktopApi.ts 的 DesktopSessionSummary，不是从后端生成）。`GET .../desktop/sessions` 是**裸数组**（前端 getDesktopHistory 直接把 data 当 DesktopSessionSummary[] 读），不是 {sessions} 信封。ended_at / end_reason 可为 null（会话进行中）。",
+  "endpoint": "GET /api/v1/computers/{computer_id}/desktop/sessions",
+  "source": "apps/web/src/pages/Computers/desktopApi.ts::DesktopSessionSummary（getDesktopHistory）",
+  "required": [
+    {
+      "session_id": "01900000-0000-7000-8000-000000000001",
+      "role": "view",
+      "started_at": "2026-01-01T00:00:00.000Z",
+      "ended_at": null,
+      "end_reason": null
+    }
+  ],
+  "optional": {
+    "$comment": "role 是 DesktopRole（view / control）。已结束的会话 ended_at 是 RFC 3339，end_reason 是 released / taken_over / idle_timeout / disconnected 之一（disconnected 由 WS 断开清理写入）。",
+    "ended_example": {
+      "session_id": "01900000-0000-7000-8000-000000000002",
+      "role": "control",
+      "started_at": "2026-01-01T00:00:00.000Z",
+      "ended_at": "2026-01-01T00:01:00.000Z",
+      "end_reason": "released"
+    }
+  }
+}

@@ -315,6 +315,9 @@ fn usage_from(dto: Option<&UsageDto>) -> Usage {
                 .map_or(0, |details| details.cached_tokens),
             cache_write_tokens: 0,
             estimated: false,
+            // 单次 provider 响应不知道自己在回合里第几步、也不带计时；
+            // 这两个字段只有引擎的回合汇总有值。
+            ..Usage::default()
         },
     )
 }

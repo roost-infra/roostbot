@@ -28,8 +28,10 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+pub use daytona::{DEFAULT_SANDBOX_ROOT, ROOT_ENV, sandbox_workspace_path};
 pub use desktop::{
-    DesktopError, DesktopRegistry, DesktopRuntime, DesktopStatus, desktop_runtime_from_env,
+    DesktopError, DesktopInput, DesktopRegistry, DesktopRuntime, DesktopStatus, MouseButton,
+    desktop_runtime_from_env,
 };
 pub use local::allow_local_exec_from_env;
 pub use roostbot_exec::{
@@ -40,6 +42,14 @@ pub use roostbot_exec::{
 
 /// 默认镜像。真部署要换成带 runner 的工作区镜像（见 `docs/design/sandbox-providers.md`）。
 pub const DEFAULT_IMAGE: &str = "debian:bookworm-slim";
+
+/// 当前配置的 Daytona 沙箱工作区根（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
+///
+/// 控制面算 `default_cwd` 时用它；与 [`SandboxSettings::from_env`] 读同一个变量。
+#[must_use]
+pub fn daytona_root_from_env() -> String {
+    non_empty(ROOT_ENV).unwrap_or_else(|| DEFAULT_SANDBOX_ROOT.to_owned())
+}
 
 /// Daytona 控制面默认地址（`daytona/_sync/daytona.py:142`，`DAYTONA_API_URL` 的默认值）。
 pub const DEFAULT_DAYTONA_BASE_URL: &str = "https://app.daytona.io/api";
@@ -52,7 +62,7 @@ pub const DEFAULT_DAYTONA_BASE_URL: &str = "https://app.daytona.io/api";
 /// sandbox:
 ///   provider: daytona      # docker | daytona | local
 ///   docker: { image: ..., cpus: 1.0, memory_mb: 1024 }
-///   daytona: { api_key: ..., base_url: ..., snapshot: ... }
+///   daytona: { api_key: ..., base_url: ..., snapshot: ..., root: /home/workspace }
 ///   allow_local_exec: false
 /// ```
 ///
@@ -87,6 +97,11 @@ pub struct DaytonaSettings {
     pub snapshot: Option<String>,
     /// Daytona target（region）。
     pub target: Option<String>,
+    /// 沙箱里工作区的根目录（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
+    ///
+    /// 宿主工作区 `…/workspaces/<owner>/<dir>` 会被映射到这里（`<root>/<dir>`）；
+    /// 容器里没有宿主路径，见 `docs/design/sandbox-providers.md` §9。
+    pub root: String,
 }
 
 impl Default for SandboxSettings {
@@ -104,6 +119,7 @@ impl Default for SandboxSettings {
                 base_url: DEFAULT_DAYTONA_BASE_URL.to_owned(),
                 snapshot: None,
                 target: None,
+                root: DEFAULT_SANDBOX_ROOT.to_owned(),
             },
             allow_local_exec: false,
         }
@@ -153,6 +169,11 @@ impl SandboxSettings {
         }
         if let Some(value) = non_empty("ROOSTBOT_DAYTONA_TARGET") {
             settings.daytona.target = Some(value);
+        }
+        if let Some(value) = non_empty(ROOT_ENV) {
+            value
+                .trim_end_matches('/')
+                .clone_into(&mut settings.daytona.root);
         }
         settings.allow_local_exec = matches!(
             non_empty("ROOSTBOT_ALLOW_LOCAL_EXEC").as_deref(),
@@ -240,7 +261,8 @@ impl ProviderRegistry {
                     settings.daytona.base_url.clone(),
                 )
                 .with_snapshot(settings.daytona.snapshot.clone())
-                .with_target(settings.daytona.target.clone()),
+                .with_target(settings.daytona.target.clone())
+                .with_root(settings.daytona.root.clone()),
             );
             providers.insert(SandboxProviderKind::Daytona, daytona);
         }
@@ -325,6 +347,10 @@ impl SandboxProvider for ProviderRegistry {
         self.default.preview()
     }
 
+    fn map_path(&self, host: &std::path::Path) -> Option<String> {
+        self.default.map_path(host)
+    }
+
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
         self.default.create(spec).await
     }
@@ -382,6 +408,7 @@ mod tests {
                 base_url: "http://127.0.0.1:1".to_owned(),
                 snapshot: None,
                 target: None,
+                root: DEFAULT_SANDBOX_ROOT.to_owned(),
             },
             ..SandboxSettings::default()
         }

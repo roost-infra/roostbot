@@ -101,6 +101,7 @@ impl Model for FakeCacheModel {
             output_tokens: 2,
             cache_write_tokens: 0,
             estimated: false,
+            ..Usage::default()
         };
         self.usages.lock().expect("锁未被毒化").push(usage);
 

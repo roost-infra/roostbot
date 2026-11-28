@@ -46,6 +46,15 @@ const APPROVAL_KEY: Record<BotApproval, string> = {
   full: 'bots.approval.full',
 };
 
+/** What each level really does on this bot's turns (issue #26 ②): the gate
+ *  reads the bot's approval to override the deployment's guarded lists. */
+const APPROVAL_NOTE_KEY: Record<BotApproval, string> = {
+  ask: 'bots.approvalNote.ask',
+  edits: 'bots.approvalNote.edits',
+  auto: 'bots.approvalNote.auto',
+  full: 'bots.approvalNote.full',
+};
+
 /** The memory tiers this form offers. A scope the server adds later is kept in
  *  the bot's list untouched, just not toggled here. */
 const MEMORY_SCOPES = ['workspace', 'user', 'room'] as const;
@@ -357,7 +366,7 @@ function BotEditor({ bot, workspaces, maxBots, initialWorkspaceId, onClose }: Bo
               ))}
             </Select>
             <p className="text-[0.6875rem] leading-snug" style={{ color: 'var(--color-text-tertiary)' }}>
-              {t('bots.approvalDeferredNote')}
+              {t(APPROVAL_NOTE_KEY[approval])}
             </p>
           </FormField>
 
@@ -394,7 +403,7 @@ function BotEditor({ bot, workspaces, maxBots, initialWorkspaceId, onClose }: Bo
                 />
               </FormField>
               <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-                {t('bots.skillsStoredNote')}
+                {t('bots.skillsNote')}
               </p>
               <FormField label={t('bots.toolsAllow')}>
                 <Input
@@ -506,7 +515,7 @@ function BotEditor({ bot, workspaces, maxBots, initialWorkspaceId, onClose }: Bo
                   ))}
                 </div>
                 <p className="text-[0.6875rem] leading-snug" style={{ color: 'var(--color-text-tertiary)' }}>
-                  {t('bots.memoryScopesDeferredNote')}
+                  {t('bots.memoryScopesNote')}
                 </p>
               </FormField>
             </>

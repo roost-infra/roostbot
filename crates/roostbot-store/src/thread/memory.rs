@@ -21,7 +21,7 @@ use roostbot_protocol::ItemKind;
 use super::tail_window;
 use super::{
     DeleteOutcome, PageCursor, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
-    ThreadSummary, TurnRun,
+    ThreadSummary, ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -57,6 +57,12 @@ struct MemoryThread {
     updated_at: String,
     /// `stamp_bot` 真正写到的次数（测试用：`Once` 的第二次不该再写）。
     stamps: usize,
+    /// 每个 run 的终态用量，按落库顺序（对应 PG 的 `runs.usage`）。
+    ///
+    /// 按 `run_id` 幂等：同一 run 重复 `TurnFinished` 只更新、不追加，
+    /// 否则重放会把 token 加两遍。`None` 也保留：它让「有回合但没有用量」
+    /// 的失败路径在聚合里仍占一个位置（turns 与 run 数对得上）。
+    usages: Vec<(RunId, Option<roostbot_core::Usage>)>,
 }
 
 impl MemoryThreadStore {
@@ -256,15 +262,41 @@ impl ThreadStore for MemoryThreadStore {
             }
             ThreadEvent::ItemUpserted { item, .. } => upsert_item(entry, item),
             ThreadEvent::TurnFinished {
-                turn_id, status, ..
+                run_id,
+                turn_id,
+                status,
+                usage,
             } => {
                 if let Some(turn) = entry.turns.iter_mut().find(|turn| turn.id == turn_id) {
                     turn.status = status;
                 }
                 entry.running = None;
+                if let Some(existing) = entry
+                    .usages
+                    .iter_mut()
+                    .find(|(existing, _)| *existing == run_id)
+                {
+                    existing.1 = usage;
+                } else {
+                    entry.usages.push((run_id, usage));
+                }
             }
         }
         Ok(())
+    }
+
+    async fn usage_facts(&self, thread_id: ThreadId) -> Result<ThreadUsageFacts, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let Some(entry) = threads
+            .get(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+        else {
+            return Ok(ThreadUsageFacts::default());
+        };
+        Ok(ThreadUsageFacts {
+            turns: u32::try_from(entry.turns.len()).unwrap_or(u32::MAX),
+            usages: entry.usages.iter().map(|(_, usage)| *usage).collect(),
+        })
     }
 
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError> {

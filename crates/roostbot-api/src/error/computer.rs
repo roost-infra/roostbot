@@ -57,6 +57,11 @@ pub enum ComputerError {
     DesktopUnavailable,
     /// 409 `desktop_control_busy`：这台机器已经有 control 会话，要先 takeover。
     DesktopControlBusy,
+    /// 401 `desktop_ticket_invalid`：WS 握手里的 ticket 缺失 / 过期 / 不匹配。
+    ///
+    /// 单独一个码（而不是复用 `Unauthorized` 的字符串 detail），因为 WS 握手失败
+    /// 时前端只能看到 HTTP 状态；诊断需要稳定 code。
+    DesktopTicketInvalid,
     /// 409 `host_key_mismatch`：与首次信任的 host key 不一致。
     HostKeyMismatch {
         expected: Option<String>,
@@ -83,6 +88,7 @@ impl ComputerError {
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::NotFound | Self::PairingNotFound => StatusCode::NOT_FOUND,
+            Self::DesktopTicketInvalid => StatusCode::UNAUTHORIZED,
             Self::InvalidKind(_)
             | Self::InvalidTier { .. }
             | Self::InvalidSshSpec(_)
@@ -109,6 +115,10 @@ impl ComputerError {
     pub fn detail_json(&self) -> Value {
         match self {
             Self::NotFound => json!({ "code": "computer_not_found" }),
+            Self::DesktopTicketInvalid => json!({
+                "code": "desktop_ticket_invalid",
+                "hint": "用 POST .../desktop/session 的 ticket 作为 Sec-WebSocket-Protocol 的第二个值",
+            }),
             Self::InvalidKind(kind) => json!({ "code": "invalid_kind", "kind": kind }),
             Self::InvalidTier {
                 tier,
@@ -157,7 +167,7 @@ impl ComputerError {
             }
             Self::DesktopUnsupported => json!({
                 "code": "desktop_unsupported",
-                "hint": "桌面会话 / 截图在 v1 暂缓，入口请按本错误码隐藏",
+                "hint": "浏览器画质档位还没实现；桌面会话 / 截图 / WS 帧流已可用（仍按本错误码隐藏浏览器入口）",
             }),
             Self::DesktopUnavailable => json!({
                 "code": "desktop_unavailable",
@@ -184,6 +194,14 @@ impl ComputerError {
         }
     }
 }
+
+impl std::fmt::Display for ComputerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.status(), self.detail_json())
+    }
+}
+
+impl std::error::Error for ComputerError {}
 
 impl IntoResponse for ComputerError {
     fn into_response(self) -> Response {

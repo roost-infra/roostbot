@@ -653,6 +653,63 @@ async fn builtin_catalog_missing_returns_empty_200() {
     assert_eq!(body, json!({ "servers": [] }));
 }
 
+// ------------------------------------------------------------ 10b. 预设目录（issue #34）
+
+/// 迁移自 dsalpha 的 5 个带 `mcp.json` 的包：默认 disabled，但必须列出来，
+/// 且带 `disabled_reason` / `requires` / server 清单；env 只回 key 名。
+#[tokio::test]
+async fn preset_catalog_lists_migrated_packs_as_disabled() {
+    let state = plain_state();
+    let app = roostbot_api::router(state);
+    let (status, _, body) =
+        json_body(call(&app, Method::GET, "/api/v1/mcp/presets", None).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let presets = body["presets"].as_array().expect("presets 是数组");
+
+    for expected in [
+        "a-share",
+        "alternative-data",
+        "langalpha-market-data",
+        "sec-filings",
+        "yfinance",
+    ] {
+        let preset = presets
+            .iter()
+            .find(|preset| preset["name"] == expected)
+            .unwrap_or_else(|| panic!("预设列表缺 {expected}: {body}"));
+        assert_eq!(preset["enabled"], false, "{expected} 默认必须 disabled");
+        assert!(
+            preset["disabled_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "{expected} 缺 disabled_reason: {preset}"
+        );
+        assert!(
+            !preset["requires"]
+                .as_array()
+                .expect("requires 数组")
+                .is_empty(),
+            "{expected} 缺 requires: {preset}"
+        );
+        let servers = preset["servers"].as_array().expect("servers 数组");
+        assert!(!servers.is_empty(), "{expected} 缺 servers: {preset}");
+        for server in servers {
+            assert_eq!(server["transport"], "stdio", "{expected}: {server}");
+            assert!(
+                server["command"].as_str().is_some_and(|c| !c.is_empty()),
+                "{expected} 的 server 缺 command: {server}"
+            );
+            // env 只回 key 名，永不回 value（value 将来可能带 key）。
+            for key in server["env_keys"].as_array().expect("env_keys 数组") {
+                assert!(
+                    key.as_str().is_some_and(|key| !key.contains('=')),
+                    "env_keys 只能是名字: {server}"
+                );
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------ 11. 内置清单 + 用户状态
 
 #[tokio::test]

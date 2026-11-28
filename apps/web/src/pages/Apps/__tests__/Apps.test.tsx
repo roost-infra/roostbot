@@ -3,8 +3,9 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 
 import { renderWithProviders } from '@/test/utils';
 
-// The managed-apps section is feature-gated; this file renders it as configured.
-vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+// The managed-apps section is feature-gated; this file renders it as configured
+// by default, and turns the flag off to cover the "no upstream" copy.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: vi.fn(() => true) }));
 
 vi.mock('../hooks', () => ({
   useConnectedApps: vi.fn(),
@@ -12,6 +13,8 @@ vi.mock('../hooks', () => ({
   useConnectConnectedApp: vi.fn(),
   useDisconnectConnectedAccount: vi.fn(),
 }));
+
+import { useFeatureEnabled } from '@/hooks/useFeatures';
 
 import {
   useConnectedApps,
@@ -63,6 +66,7 @@ beforeEach(() => {
   saveMutate.mockReset();
   connectMutate.mockReset();
   disconnectMutate.mockReset();
+  vi.mocked(useFeatureEnabled).mockReturnValue(true);
   vi.mocked(useConnectedApps).mockReturnValue(asQuery(status()));
   vi.mocked(useSaveComposioKey).mockReturnValue(
     asQuery({ mutateAsync: saveMutate, isPending: false }),
@@ -110,5 +114,17 @@ describe('/apps managed apps section', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save key' }));
     await waitFor(() => expect(saveMutate).toHaveBeenCalledWith('ak_live'));
+  });
+
+  // Issue #37: with no upstream the flag is off, and the section must name the
+  // variable an operator has to set rather than settle for a bare "not enabled".
+  it('names the missing upstream when the deployment has none', () => {
+    vi.mocked(useFeatureEnabled).mockReturnValue(false);
+    renderWithProviders(<AppsList />);
+
+    expect(screen.getByTestId('feature-off')).toBeInTheDocument();
+    expect(screen.getByText(/ROOSTBOT_CONNECTED_APPS_BASE_URL/)).toBeInTheDocument();
+    expect(screen.queryByText('GitHub')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('ak_...')).not.toBeInTheDocument();
   });
 });

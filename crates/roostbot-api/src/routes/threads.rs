@@ -50,6 +50,10 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/threads/{thread_id}/events", || {
         get(stream_events)
     }),
+    // 输入框上方的用量状态栏（issue #39）：轮 / 步 / tok·s / 缓存命中 / 上下文占用。
+    route(Method::GET, "/api/v1/threads/{thread_id}/usage", || {
+        get(get_thread_usage)
+    }),
     route(Method::GET, "/api/v1/runs/{run_id}", || get(get_run)),
 ];
 
@@ -357,6 +361,45 @@ pub async fn get_thread(
         "prev_cursor": stored.prev_cursor,
     }))
     .into_response())
+}
+
+/// `GET /api/v1/threads/{thread_id}/usage`
+///
+/// 输入框上方状态栏的数据源（issue #39）：轮数 / 步数 / token 汇总 / 缓存命中率 /
+/// 模型耗时（tok/s）/ 上下文占用。只读一次存储，不做任何流式 / metrics 查询。
+///
+/// 归属：别人的、已删的、从未存在的线程一律 404（`thread_not_found`），
+/// 与 `GET /threads/{id}` 同一个对象，不区分"不存在"与"无权查看"。
+///
+/// `model` 取线程设置，缺省跟随目录默认模型；`context_window` 查目录。
+/// 目录里没有这个 key（旧线程 / 模型已下架）时窗口为 0、占比为 `null`，
+/// 但历史 token 汇总照常返回——状态栏显示的是事实，不因为模型下架而清空。
+pub async fn get_thread_usage(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(thread_id): Path<String>,
+) -> Result<Json<crate::thread_usage::ThreadUsageView>, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    ensure_existing_thread(&state, thread_id, &principal.user_id).await?;
+
+    let thread = state.stores.thread.load_thread(thread_id).await?;
+    let facts = state.stores.thread.usage_facts(thread_id).await?;
+    let model = thread
+        .as_ref()
+        .and_then(|thread| thread.settings.model.clone())
+        .or_else(|| {
+            let default = state.catalog.default_key().trim();
+            (!default.is_empty()).then(|| default.to_owned())
+        });
+    let context_window = model
+        .as_deref()
+        .and_then(|model| state.catalog.context_window(model))
+        .unwrap_or(0);
+    Ok(Json(crate::thread_usage::aggregate(
+        &facts,
+        model,
+        context_window,
+    )))
 }
 
 /// `GET /v1/threads/{id}` 的查询参数。
@@ -745,6 +788,40 @@ mod seq_tests {
         let view = run_view(&pending);
         assert_eq!(view["turn_id"], serde_json::Value::Null);
     }
+
+    /// issue #39：`GET /runs/{id}.usage` 原样透出 `steps` / `model_ms`。
+    ///
+    /// `run_view` 直接把 `runs.usage` 的 JSON 放进响应，所以这里断言的是
+    /// "新增字段不会被响应构造函数吃掉"——持久化 → 读取 → 透出这条链的形状。
+    /// 真实 SQL 往返另由 `DATABASE_URL` 存在时的集成测试守（本机默认跳过）。
+    #[test]
+    fn run_view_exposes_steps_and_model_ms() {
+        let usage = roostbot_core::Usage {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cache_read_tokens: 768,
+            cache_write_tokens: 64,
+            steps: 7,
+            model_ms: 2_500,
+            ..roostbot_core::Usage::default()
+        };
+        let run = roostbot_db::Run {
+            id: uuid::Uuid::now_v7(),
+            thread_id: uuid::Uuid::now_v7(),
+            turn_id: None,
+            status: "completed".to_owned(),
+            error: None,
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+            usage: Some(roostbot_db::repo::runs::usage_json(&usage)),
+        };
+        let view = run_view(&run);
+        assert_eq!(view["usage"]["steps"], 7);
+        assert_eq!(view["usage"]["model_ms"], 2_500);
+        assert_eq!(view["usage"]["input_tokens"], 1_000);
+        // 命中率只认 JSON 原值，新字段不影响它。
+        assert!((view["cache_hit_ratio"].as_f64().unwrap() - 0.768).abs() < 1e-9);
+    }
 }
 
 /// 图片入口的路由级验收：`POST /messages` 的 `additional_context` 真的进 item，
@@ -1122,6 +1199,26 @@ mod message_skill_tests {
         assert_eq!(err.detail_json()["limit"], 3);
     }
 
+    /// 新迁进来的两个技能名（`dcf-model` / `sec-filing-review`）在 `SendBody.skills`
+    /// 里被接受：路由层只校验可解析，正文注入由 `conversation` 的尾部消息负责。
+    #[tokio::test]
+    async fn newly_migrated_skills_are_accepted_by_send() {
+        let state = state();
+        let thread_id = ThreadId::now();
+        let response = post(
+            &state,
+            thread_id,
+            body(Some(vec!["dcf-model", "sec-filing-review"])),
+        )
+        .await
+        .expect("新技能应被接受");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(
+            state.stores.thread.load(thread_id).await.is_ok(),
+            "合法发送要建线程"
+        );
+    }
+
     /// 合法技能：202、线程建起来，item 里只有用户这句话（技能正文不落 items）。
     #[tokio::test]
     async fn known_skill_is_accepted_and_not_persisted() {
@@ -1289,5 +1386,266 @@ mod message_skill_tests {
         assert!(stored.items.iter().any(
             |item| matches!(&item.kind, ItemKind::UserMessage { text, .. } if text == "标一下 205")
         ));
+    }
+}
+
+/// `GET /threads/{id}/usage` 的路由级验收（issue #39）。
+///
+/// 用内存线程存储（与生产同一套 `ThreadStore` 语义），不碰数据库：
+/// - 多回合聚合 + 缓存命中率 + tok/s + 上下文占比；
+/// - 最近一次 input_tokens 取最后一个**有用量**的 run；
+/// - 无 run：全 0 / 比率 null；
+/// - 旧 run（没有 `steps` / `model_ms`）：可读、它们按 0 参与；
+/// - 非 owner / 不存在：同一个 404。
+#[cfg(test)]
+mod usage_route_tests {
+    use std::sync::Arc;
+
+    use roostbot_core::{Env, RunId, Settings, TurnId, Usage, WorkspaceId};
+    use roostbot_protocol::item::ThreadSettings;
+    use roostbot_protocol::{Thread, Turn, TurnStatus};
+    use roostbot_store::{MemoryThreadStore, ThreadEvent, ThreadStore};
+
+    use super::*;
+    use crate::catalog::ModelCatalog;
+
+    const OWNER: &str = "user-alice";
+    const CATALOG: &str = r#"
+    {
+      "default": "deepseek-chat",
+      "providers": {
+        "local": {"base_url": "", "api_key_env": "UNUSED"}
+      },
+      "models": [
+        {"key":"deepseek-chat","display_name":"DeepSeek Chat","provider":"local",
+         "model_id":"deepseek-chat","tier":0,"visible":true,
+         "context_window":65536,"reasoning_efforts":[]}
+      ]
+    }
+    "#;
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir()
+                .join(format!("roostbot-thread-usage-{}", ThreadId::now())),
+            market_base_url: None,
+            market_disabled: false,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+        }
+    }
+
+    fn state() -> (AppState, Arc<MemoryThreadStore>) {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(settings(), None)
+            .with_thread_store(store.clone())
+            .with_catalog(Arc::new(
+                ModelCatalog::from_json(CATALOG).expect("测试目录"),
+            ))
+            .build();
+        (state, store)
+    }
+
+    async fn create_thread(store: &MemoryThreadStore, thread_id: ThreadId) {
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::now(),
+                    title: Some("用量状态栏".to_owned()),
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings {
+                        model: Some("deepseek-chat".to_owned()),
+                        ..ThreadSettings::default()
+                    },
+                    updated_at: String::new(),
+                },
+                OWNER,
+            )
+            .await
+            .expect("建线程");
+    }
+
+    async fn append_turn(
+        store: &MemoryThreadStore,
+        thread_id: ThreadId,
+        index: u32,
+        usage: Option<Usage>,
+    ) {
+        let run_id = RunId::now();
+        let turn_id = TurnId::now();
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("落回合");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    usage,
+                },
+            )
+            .await
+            .expect("落回合终态");
+    }
+
+    fn usage(input: u64, output: u64, cache_read: u64, steps: u32, model_ms: u64) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            steps,
+            model_ms,
+            ..Usage::default()
+        }
+    }
+
+    async fn get(
+        state: &AppState,
+        thread_id: ThreadId,
+        user_id: &str,
+    ) -> Result<crate::thread_usage::ThreadUsageView, ApiError> {
+        get_thread_usage(
+            State(state.clone()),
+            Principal {
+                user_id: user_id.to_owned(),
+            },
+            Path(thread_id.to_string()),
+        )
+        .await
+        .map(|Json(view)| view)
+    }
+
+    #[tokio::test]
+    async fn aggregates_turns_steps_cache_and_context() {
+        let (state, store) = state();
+        let thread_id = ThreadId::now();
+        create_thread(&store, thread_id).await;
+        append_turn(&store, thread_id, 1, Some(usage(1_000, 100, 900, 2, 500))).await;
+        append_turn(
+            &store,
+            thread_id,
+            2,
+            Some(usage(2_000, 200, 1_500, 3, 1_000)),
+        )
+        .await;
+
+        let view = get(&state, thread_id, OWNER).await.expect("owner 可读");
+        assert_eq!(view.turns, 2);
+        assert_eq!(view.steps, 5);
+        assert_eq!(view.input_tokens, 3_000);
+        assert_eq!(view.output_tokens, 300);
+        assert_eq!(view.cache_read_tokens, 2_400);
+        assert_eq!(view.cache_write_tokens, 0);
+        // 2400 / 3000
+        assert!((view.cache_hit_ratio.expect("命中率") - 0.8).abs() < 1e-9);
+        // 300 output / 1.5s
+        assert!((view.tokens_per_sec.expect("tok/s") - 200.0).abs() < 1e-9);
+        // 目录里的窗口 + 最后一个 run 的 input。
+        assert_eq!(view.context_window, 65_536);
+        assert_eq!(view.context_used_tokens, 2_000);
+        assert!((view.context_used_pct.expect("占比") - 2_000.0 / 65_536.0).abs() < 1e-12);
+        assert_eq!(view.model.as_deref(), Some("deepseek-chat"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_keeps_its_place_but_contributes_no_usage() {
+        let (state, store) = state();
+        let thread_id = ThreadId::now();
+        create_thread(&store, thread_id).await;
+        append_turn(&store, thread_id, 1, Some(usage(1_000, 100, 800, 2, 500))).await;
+        append_turn(&store, thread_id, 2, None).await;
+
+        let view = get(&state, thread_id, OWNER).await.expect("owner 可读");
+        assert_eq!(view.turns, 2, "失败回合也是一轮");
+        assert_eq!(view.steps, 2);
+        assert_eq!(view.input_tokens, 1_000);
+        // 最近一次**有用量**的 run 仍是第一轮：失败回合不把上下文清零。
+        assert_eq!(view.context_used_tokens, 1_000);
+    }
+
+    #[tokio::test]
+    async fn no_runs_is_all_zero_and_null() {
+        let (state, store) = state();
+        let thread_id = ThreadId::now();
+        create_thread(&store, thread_id).await;
+
+        let view = get(&state, thread_id, OWNER).await.expect("owner 可读");
+        assert_eq!(view.turns, 0);
+        assert_eq!(view.steps, 0);
+        assert_eq!(view.input_tokens, 0);
+        assert_eq!(view.cache_hit_ratio, None);
+        assert_eq!(view.tokens_per_sec, None);
+        assert_eq!(view.context_used_tokens, 0);
+        assert_eq!(view.context_used_pct, None);
+        // 窗口仍来自目录：它是模型属性，不是 run 的统计。
+        assert_eq!(view.context_window, 65_536);
+    }
+
+    #[tokio::test]
+    async fn other_users_and_missing_threads_are_404() {
+        let (state, store) = state();
+        let thread_id = ThreadId::now();
+        create_thread(&store, thread_id).await;
+
+        // `thread_not_found` is the same structured 404 object the history
+        // route returns; the handler never leaks whether the thread exists.
+        let other = get(&state, thread_id, "user-bob").await;
+        assert_eq!(
+            other.expect_err("别人的线程必须 404").status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let missing = get(&state, ThreadId::now(), OWNER).await;
+        assert_eq!(
+            missing.expect_err("不存在的线程必须 404").status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// 旧 run 的 `runs.usage` 没有 `steps` / `model_ms`：读成 0，接口不报错。
+    #[tokio::test]
+    async fn legacy_usage_without_new_fields_still_aggregates() {
+        let (state, store) = state();
+        let thread_id = ThreadId::now();
+        create_thread(&store, thread_id).await;
+        let legacy: Usage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 1_200,
+            "output_tokens": 340,
+            "cache_read_tokens": 900,
+            "cache_write_tokens": 50,
+            "estimated": false,
+        }))
+        .expect("旧 usage 可读");
+        append_turn(&store, thread_id, 1, Some(legacy)).await;
+
+        let view = get(&state, thread_id, OWNER).await.expect("旧数据不 500");
+        assert_eq!(view.turns, 1);
+        assert_eq!(view.steps, 0);
+        assert_eq!(view.input_tokens, 1_200);
+        assert_eq!(view.output_tokens, 340);
+        assert_eq!(view.tokens_per_sec, None, "没有计时就没有速率");
+        assert!((view.cache_hit_ratio.expect("命中率") - 0.75).abs() < 1e-9);
+        assert_eq!(view.context_used_tokens, 1_200);
     }
 }

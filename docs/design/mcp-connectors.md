@@ -247,3 +247,57 @@ base + "/v1/egress/" + grant_id, {"Authorization": "Bearer " + token}
 正确的切法是按上面 1→5 的顺序，第 3 步（沙箱客户端）单独一个批次，
 并且它的验收必须是：**在 docker 沙箱里 `from tools.demo import echo` 能真的调到
 一个 stdio MCP server**，而不是"接口返回 200"。
+
+---
+
+## 11. 迁移自 dsalpha 的 9 个插件包（issue #34）
+
+这一节只讲**目录与预设资产**，不改上面的分层结论：stdio server 仍然要 sidecar
+才能跑，控制面只注册 http/sse 的单 server 预设。
+
+### 11.1 落点
+
+| 资产 | 路径 | 谁读 |
+|---|---|---|
+| 插件目录（展示层事实） | `assets/plugins/<pack>/plugin.json` + `README.md` | `GET /api/v1/marketplace`（`plugin_catalog.rs`，`include_str!` 编进二进制） |
+| MCP 预设（5 个带 `mcp.json` 的包） | `assets/mcp/<pack>.json` | `GET /api/v1/mcp/presets` + 工具面门禁（`mcp_presets.rs`） |
+| stdio server 参考资产 | `assets/mcp/servers/<pack>/*.py` | 只给人看/给 sidecar 用，**控制面不 spawn** |
+
+`assets/mcp/<pack>.json` 是**包清单**，不是单 server 预设：一个文件下挂该包的
+全部 stdio server（`transport` / `command` / `args` / `env`），并带
+`enabled` / `requires` / `reason`。`load_presets` 按"顶层有没有 `transport`"
+区分两者，所以包清单不会误进工具面。
+
+### 11.2 包 / 工具数 / 技能数 / 缺什么 / 默认状态
+
+| 包 | MCP server（工具数） | 技能数 | 缺什么 | 默认状态 |
+|---|---|---|---|---|
+| `a-share` | `aktools`（4，uvx 外部包） | 4 | `uvx`、AKShare（首次约 150 MB）、出网 | preset disabled（`a-share.json`） |
+| `alternative_data` | `x_api`（5）+ `scrape`（2） | 3 | `uv`/Python、`mcp`、`scrapling`、`httpx`、`X_BEARER_TOKEN` | preset disabled（`alternative_data.json`） |
+| `langalpha_deliverables` | —（纯技能） | 9 | 无 MCP 依赖；技能资产在另一条迁移线 | 无 preset |
+| `langalpha_market_data` | `price_data`（3）+ `fundamentals`（9）+ `macro`（5）+ `options`（3） | 0 | `uv`/Python、`data_client`、`FMP_API_KEY`、`GINLIX_DATA_URL` | preset disabled（`langalpha_market_data.json`） |
+| `langalpha_research` | —（纯技能） | 21 | 无 MCP 依赖；技能资产在另一条迁移线 | 无 preset |
+| `langalpha_service` | —（纯技能） | 3 | 无 MCP 依赖；技能资产在另一条迁移线 | 无 preset |
+| `sec-filings` | `secedgar`（npx 外部包，数量随版本） | 2 | `npx`、Node.js 20+、出网；无 key | preset disabled（`sec-filings.json`） |
+| `trading-desk` | —（纯技能） | 2 | 无 MCP 依赖；技能资产在另一条迁移线 | 无 preset |
+| `yfinance` | `yf_price`（4）+ `yf_market`（7）+ `yf_fundamentals`（9）+ `yf_analysis`（14） | 0 | `uv`/Python、`yfinance`、`pandas`、`numpy` | preset disabled（`yfinance.json`） |
+
+### 11.3 disabled 的策略
+
+- `enabled: false` + `reason` 是**配置的显式状态**：`GET /api/v1/mcp/presets`
+  会带 `disabled_reason` 列出来，`register_preset` / `attach_presets` 则直接
+  `Ok(None)`，**不拨号、不进工具面**；
+- `enabled: false` 但没写 `reason` 是配置错误（`PresetError::DisabledWithoutReason`），
+  不允许"静默禁用"；
+- `requires` 是声明性的人话/机器可读清单（`uv`、`FMP_API_KEY`、`npx`…），
+  不做自动求值：控制面没有 Python/Node 依赖解析，假装能判断"满足"只会更糟；
+- `enabled` 的 flat 预设（目前只有 `astock-data`）仍按原逻辑：地址配了才注册，
+  `url_env` 没配 = 能力关闭。包清单因为是 stdio，即使有人把 `enabled` 改成
+  `true` 也不会被注册——只有 sidecar 能启动它。
+
+### 11.4 为什么 marketplace 用 `include_str!`
+
+9 个 `plugin.json` 在编译期嵌入（`PACK_SOURCES`），和内置 Bot 市场同一策略：
+不依赖进程 cwd / 部署是否带 `assets/`，同一 build 的部署看到同一份目录。
+`catalog_covers_every_directory` 断言嵌入列表与 `assets/plugins/` 的目录逐项一致，
+新增包忘接线会红。

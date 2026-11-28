@@ -17,17 +17,70 @@
 //! 与 dsalpha 的差别：dsalpha 走 SDK 的 `sandbox.process.exec` 等对象方法；
 //! 这里直接发 HTTP，因此**响应解析也归我们**（[`parse_exec_result`]、[`state_from_value`]）。
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use roostbot_exec::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
     SandboxProvider, SandboxProviderKind, SandboxSpec, SandboxState, classify_exec_error,
+    map_workspace_path, sandbox_join,
 };
 use roostbot_policy::SandboxPolicy;
 use serde_json::{Map, Value, json};
 
 use crate::DEFAULT_DAYTONA_BASE_URL;
+
+/// 沙箱里工作区的默认根目录（dsalpha `src/ptc_agent/core/paths.py:16`：
+/// `DEFAULT_SANDBOX_ROOT = "/home/workspace"`）。
+pub const DEFAULT_SANDBOX_ROOT: &str = "/home/workspace";
+
+/// 覆盖沙箱根目录的环境变量名。
+pub const ROOT_ENV: &str = "ROOSTBOT_DAYTONA_ROOT";
+
+/// 上传宿主工作区时跳过的目录名：版本库 / 依赖 / 构建产物 / 记忆挂载点。
+///
+/// `.agents` 也跳过：它是控制面的挂载点（`CompositeFs` 路由到别处），
+/// 沙箱里没有它的宿主路径；上传只会多传一份看不见的副本。
+const UPLOAD_SKIP_DIRS: [&str; 4] = [".git", "node_modules", "target", ".agents"];
+
+/// 单个文件上传上限（超过就跳过并告警）。工作区是代码仓库，不是数据集仓库。
+const UPLOAD_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// 一次同步的总字节上限。
+const UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// 一次同步的文件数上限（超出部分不再收集，避免把回合拖死）。
+const UPLOAD_MAX_FILES: usize = 2_000;
+/// 批量上传每个 multipart 请求装多少个文件（toolbox `/files/bulk-upload`）。
+const UPLOAD_BATCH_FILES: usize = 16;
+
+/// 宿主工作区根在沙箱里的路径：`<root>/<目录名>`。
+///
+/// 一个工作区一台沙箱（`roostbot-ws-<id>`），所以目录名不会在沙箱里撞车。
+/// 目录名只保留可安全放进路径的字符，其余替换成 `_`。
+#[must_use]
+pub fn sandbox_workspace_path(root: &str, host_root: &Path) -> String {
+    let raw = host_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = if dir.is_empty() || dir == "." || dir == ".." {
+        "workspace".to_owned()
+    } else {
+        dir
+    };
+    sandbox_join(root, &dir)
+}
 
 /// toolbox exec 的默认超时是 10 秒（`ExecuteRequest.timeout` 的说明，见
 /// `daytona_toolbox_api_client/models/execute_request.py:35`），我们自己按请求给。
@@ -463,12 +516,28 @@ fn tolerate_gone(result: Result<(), ExecError>) -> Result<(), ExecError> {
 
 // ---------------------------------------------------------------- provider
 
+/// 一个工作区的宿主根 ↔ 沙箱根。
+///
+/// 由 `create` 从 `SandboxSpec.mounts` 记录，`exec_server` / `map_path` 用同一份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceMapping {
+    sandbox_id: String,
+    host_root: PathBuf,
+    sandbox_root: String,
+}
+
 /// Daytona 托管的远端沙箱。
 #[derive(Debug, Clone)]
 pub struct DaytonaProvider {
     client: Arc<DaytonaClient>,
     snapshot: Option<String>,
     target: Option<String>,
+    /// 沙箱里工作区的根（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
+    root: String,
+    /// 已创建过的工作区映射（按宿主根去重；最长前缀优先）。
+    mappings: Arc<Mutex<Vec<WorkspaceMapping>>>,
+    /// 本进程里已经同步过工作区文件的沙箱 id（`create` 幂等，重复回合不重复上传）。
+    synced: Arc<Mutex<HashSet<String>>>,
 }
 
 impl DaytonaProvider {
@@ -484,6 +553,9 @@ impl DaytonaProvider {
             client: Arc::new(DaytonaClient::new(api_key, base_url)),
             snapshot: None,
             target: None,
+            root: DEFAULT_SANDBOX_ROOT.to_owned(),
+            mappings: Arc::new(Mutex::new(Vec::new())),
+            synced: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -494,6 +566,9 @@ impl DaytonaProvider {
             client,
             snapshot: None,
             target: None,
+            root: DEFAULT_SANDBOX_ROOT.to_owned(),
+            mappings: Arc::new(Mutex::new(Vec::new())),
+            synced: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -508,6 +583,95 @@ impl DaytonaProvider {
     pub fn with_target(mut self, target: Option<String>) -> Self {
         self.target = target;
         self
+    }
+
+    /// 沙箱里工作区的根目录（`ROOSTBOT_DAYTONA_ROOT`）。
+    #[must_use]
+    pub fn with_root(mut self, root: impl Into<String>) -> Self {
+        let root = root.into();
+        if !root.trim().is_empty() {
+            root.trim().trim_end_matches('/').clone_into(&mut self.root);
+        }
+        self
+    }
+
+    /// 宿主工作区根 → 沙箱路径（不要求先 `create`）。
+    #[must_use]
+    pub fn workspace_path(&self, host_root: &Path) -> String {
+        sandbox_workspace_path(&self.root, host_root)
+    }
+
+    fn remember_workspace(&self, sandbox_id: &str, host_root: &Path, sandbox_root: &str) {
+        let Ok(mut mappings) = self.mappings.lock() else {
+            return;
+        };
+        if let Some(existing) = mappings.iter_mut().find(|m| m.sandbox_id == sandbox_id) {
+            existing.host_root = host_root.to_path_buf();
+            sandbox_root.clone_into(&mut existing.sandbox_root);
+        } else {
+            mappings.push(WorkspaceMapping {
+                sandbox_id: sandbox_id.to_owned(),
+                host_root: host_root.to_path_buf(),
+                sandbox_root: sandbox_root.to_owned(),
+            });
+        }
+    }
+
+    /// 沙箱 id → 已记录的工作区映射。
+    fn mapping_for(&self, sandbox_id: &str) -> Option<WorkspaceMapping> {
+        self.mappings
+            .lock()
+            .ok()?
+            .iter()
+            .find(|mapping| mapping.sandbox_id == sandbox_id)
+            .cloned()
+    }
+
+    /// 记录映射并且**按需**把宿主工作区上传到沙箱。
+    ///
+    /// 上传按沙箱 id 去重：第一次 `create` 后同步一次；同一进程内后续回合复用
+    /// 沙箱，不再重复上传（回合内的写入留在沙箱里）。上传失败会把 id 从
+    /// `synced` 里删掉，下一次 `create` 重试。
+    async fn attach_workspace(
+        &self,
+        handle: &SandboxHandle,
+        spec: &SandboxSpec,
+    ) -> Result<(), ExecError> {
+        let Some((host_root, _)) = spec.mounts.first() else {
+            return Ok(());
+        };
+        let host_root = PathBuf::from(host_root);
+        let sandbox_root = self.workspace_path(&host_root);
+        self.remember_workspace(&handle.id, &host_root, &sandbox_root);
+
+        let first_sync = self
+            .synced
+            .lock()
+            .map(|mut synced| synced.insert(handle.id.clone()))
+            .unwrap_or(false);
+        if !first_sync {
+            return Ok(());
+        }
+
+        let exec = DaytonaExecServer::new(Arc::clone(&self.client), handle.id.clone())
+            .with_workspace(host_root.clone(), sandbox_root);
+        match exec.upload_tree(&host_root).await {
+            Ok(uploaded) => {
+                tracing::info!(
+                    sandbox = %handle.id,
+                    host = %host_root.display(),
+                    files = uploaded,
+                    "daytona 沙箱已同步宿主工作区"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                if let Ok(mut synced) = self.synced.lock() {
+                    synced.remove(&handle.id);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// 轮询到 `Ready`。`Gone` 立刻失败；超时按 `Transient`（机器可能还在起）。
@@ -560,6 +724,22 @@ impl SandboxProvider for DaytonaProvider {
         None
     }
 
+    /// 宿主工作区根 → 沙箱路径。
+    ///
+    /// 用 `create` 记录下来的映射做**最长宿主前缀**匹配：工作区之外的宿主路径
+    /// （工具临时文件、`/tmp/...`）返回 `None`，由调用方拒绝或告警。
+    ///
+    /// 注意：provider 级方法没有 `handle` 参数，多工作区下只做最长前缀消歧；
+    /// 真正执行用的 [`DaytonaExecServer::map_path`] 绑定单一沙箱，语义更严格。
+    fn map_path(&self, host: &Path) -> Option<String> {
+        let mappings = self.mappings.lock().ok()?;
+        mappings
+            .iter()
+            .filter(|mapping| host.starts_with(&mapping.host_root))
+            .max_by_key(|mapping| mapping.host_root.as_os_str().len())
+            .and_then(|mapping| map_workspace_path(&mapping.host_root, &mapping.sandbox_root, host))
+    }
+
     /// 幂等：同名沙箱已存在就复用/唤醒，不再开第二台（与 docker 的固定容器名一致）。
     ///
     /// 这也是 `stop` 的"可恢复"落地的地方：`stop` 之后同一个 workspace 再 `create`，
@@ -582,16 +762,23 @@ impl SandboxProvider for DaytonaProvider {
         if let Some((id, state)) = existing.as_ref().and_then(existing_sandbox) {
             let handle = SandboxHandle::new(id.to_owned(), SandboxProviderKind::Daytona);
             match state {
-                SandboxState::Ready => return Ok(handle),
+                SandboxState::Ready => {
+                    // 复用的沙箱也要保证宿主工作区在沙箱里存在（进程重启后的
+                    // 第一次 create 会重新上传；同一进程内按 id 去重）。
+                    self.attach_workspace(&handle, &spec).await?;
+                    return Ok(handle);
+                }
                 // 睡着/归档：叫醒它，文件还在。
                 SandboxState::Stopped | SandboxState::Archived => {
                     self.client.start_sandbox(id).await?;
                     self.wait_ready(id, spec.ready_timeout_ms).await?;
+                    self.attach_workspace(&handle, &spec).await?;
                     return Ok(handle);
                 }
                 // 正在起（可能是上一次 create 的余波）：等它。
                 SandboxState::Starting => {
                     self.wait_ready(id, spec.ready_timeout_ms).await?;
+                    self.attach_workspace(&handle, &spec).await?;
                     return Ok(handle);
                 }
                 // 已经销毁：名字可以复用，继续新建。
@@ -610,10 +797,10 @@ impl SandboxProvider for DaytonaProvider {
             .to_owned();
         let handle = SandboxHandle::new(id.clone(), SandboxProviderKind::Daytona);
         // create 返回 `starting` 是常态：等它真的能跑工具再交出去。
-        if state_from_value(&value) == SandboxState::Ready {
-            return Ok(handle);
+        if state_from_value(&value) != SandboxState::Ready {
+            self.wait_ready(&id, spec.ready_timeout_ms).await?;
         }
-        self.wait_ready(&id, spec.ready_timeout_ms).await?;
+        self.attach_workspace(&handle, &spec).await?;
         Ok(handle)
     }
 
@@ -662,11 +849,11 @@ impl SandboxProvider for DaytonaProvider {
     }
 
     async fn exec_server(&self, handle: &SandboxHandle) -> Result<Arc<dyn ExecServer>, ExecError> {
-        Ok(Arc::new(DaytonaExecServer {
-            client: Arc::clone(&self.client),
-            sandbox_id: handle.id.clone(),
-            toolbox: Mutex::new(None),
-        }))
+        let mut server = DaytonaExecServer::new(Arc::clone(&self.client), handle.id.clone());
+        if let Some(mapping) = self.mapping_for(&handle.id) {
+            server = server.with_workspace(mapping.host_root, mapping.sandbox_root);
+        }
+        Ok(Arc::new(server))
     }
 }
 
@@ -674,11 +861,26 @@ impl SandboxProvider for DaytonaProvider {
 ///
 /// toolbox 的 base URL 每个沙箱不同，第一次用的时候取一次并缓存
 /// （dsalpha 也是在 `Sandbox.__init__` 里取一次，见 `daytona/_sync/sandbox.py:213-215`）。
+///
+/// ## 路径映射（issue #32）
+///
+/// Daytona 容器里**没有**宿主工作区目录。所以执行器记住一对映射
+/// （`host_root` → `sandbox_root`，见 [`DaytonaProvider::attach_workspace`]）：
+///
+/// - `cwd` / 文件路径在宿主工作区之内 → 换成沙箱内路径；
+/// - 已经是沙箱内路径 → 原样使用；
+/// - 其余宿主路径（工具临时文件等）→ `PathEscapes`，**不**把宿主路径塞给 toolbox
+///   （那正是 `fork/exec /usr/bin/bash: no such file or directory` 的根因）；
+/// - 没有配置映射（旧测试 / 直接构造）→ 原样透传，保持 docker 之前的语义。
 #[derive(Debug)]
 pub struct DaytonaExecServer {
     client: Arc<DaytonaClient>,
     sandbox_id: String,
     toolbox: Mutex<Option<String>>,
+    host_root: Option<PathBuf>,
+    sandbox_root: String,
+    /// 已经 `mkdir -p` 过的目录：同一沙箱里每个目录只建一次。
+    prepared_dirs: Mutex<HashSet<String>>,
 }
 
 impl DaytonaExecServer {
@@ -688,7 +890,22 @@ impl DaytonaExecServer {
             client,
             sandbox_id: sandbox_id.into(),
             toolbox: Mutex::new(None),
+            host_root: None,
+            sandbox_root: DEFAULT_SANDBOX_ROOT.to_owned(),
+            prepared_dirs: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// 绑定宿主工作区根 → 沙箱工作区根。
+    #[must_use]
+    pub fn with_workspace(
+        mut self,
+        host_root: impl Into<PathBuf>,
+        sandbox_root: impl Into<String>,
+    ) -> Self {
+        self.host_root = Some(host_root.into());
+        self.sandbox_root = sandbox_root.into();
+        self
     }
 
     /// `{toolboxProxyUrl}/{sandboxId}`。
@@ -709,29 +926,91 @@ impl DaytonaExecServer {
     fn toolbox_url(&self, base: &str, path: &str) -> String {
         format!("{base}/{}{path}", self.sandbox_id)
     }
-}
 
-#[async_trait::async_trait]
-impl ExecServer for DaytonaExecServer {
-    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+    /// 宿主路径 → 沙箱路径。没有映射时原样返回（与旧行为一致）。
+    fn resolve_path(&self, raw: &str) -> Result<String, ExecError> {
+        if raw.is_empty() {
+            return Err(fatal("路径为空"));
+        }
+        let Some(host_root) = self.host_root.as_deref() else {
+            return Ok(raw.to_owned());
+        };
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            // 相对路径按沙箱工作区根解析（`run_command` 的 cwd 可能是 `src`）。
+            return Ok(sandbox_join(&self.sandbox_root, raw));
+        }
+        if is_under(&self.sandbox_root, raw) {
+            return Ok(raw.to_owned());
+        }
+        map_workspace_path(host_root, &self.sandbox_root, path).ok_or_else(|| {
+            ExecError::PathEscapes(format!(
+                "路径 {raw} 不在宿主工作区 {} 内，daytona 沙箱看不到它",
+                host_root.display()
+            ))
+        })
+    }
+
+    /// 建目录（`mkdir -p`，每个目录只发一次）。映射后的 cwd 在沙箱里可能还不存在。
+    async fn ensure_dir(&self, dir: &str) -> Result<(), ExecError> {
+        let first = self
+            .prepared_dirs
+            .lock()
+            .map(|mut dirs| dirs.insert(dir.to_owned()))
+            .unwrap_or(false);
+        if !first {
+            return Ok(());
+        }
+        let argv = vec![
+            "mkdir".to_owned(),
+            "-p".to_owned(),
+            "--".to_owned(),
+            dir.to_owned(),
+        ];
+        let command = shell_join(&argv)?;
+        let result = self.execute(command, None, &[], 30_000).await;
+        match result {
+            Ok(result) if result.exit_code == 0 => Ok(()),
+            Ok(result) => {
+                if let Ok(mut dirs) = self.prepared_dirs.lock() {
+                    dirs.remove(dir);
+                }
+                Err(fatal(format!(
+                    "创建沙箱目录 {dir} 失败（exit {}）: {}",
+                    result.exit_code,
+                    result.stdout.trim()
+                )))
+            }
+            Err(err) => {
+                if let Ok(mut dirs) = self.prepared_dirs.lock() {
+                    dirs.remove(dir);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 真正发 `/process/execute`：不做路径映射、不建目录（`exec` / `ensure_dir` 的共同底层）。
+    async fn execute(
+        &self,
+        command: String,
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        timeout_ms: u64,
+    ) -> Result<ExecResult, ExecError> {
         let base = self.toolbox_base().await?;
-        let command = shell_join(&request.command)?;
-
         let mut body = Map::new();
         body.insert("command".to_owned(), Value::String(command));
         body.insert(
             "timeout".to_owned(),
-            json!(request.timeout_ms.div_ceil(1000).max(1)),
+            json!(timeout_ms.div_ceil(1000).max(1)),
         );
-        if let Some(cwd) = request.cwd.as_deref() {
-            if cwd.is_empty() {
-                return Err(fatal("cwd 为空"));
-            }
+        if let Some(cwd) = cwd {
             body.insert("cwd".to_owned(), json!(cwd));
         }
-        if !request.env.is_empty() {
+        if !env.is_empty() {
             let mut envs = Map::new();
-            for (key, value) in &request.env {
+            for (key, value) in env {
                 if key.is_empty() || key.contains('\0') {
                     return Err(fatal(format!("环境变量名非法: {key:?}")));
                 }
@@ -749,11 +1028,11 @@ impl ExecServer for DaytonaExecServer {
             .json(&body)
             .send();
         // 比服务端的 timeout 多留一点：先让 Daytona 自己判 408，我们只兜底。
-        let budget = Duration::from_millis(request.timeout_ms + TOOLBOX_EXEC_GRACE_MS);
+        let budget = Duration::from_millis(timeout_ms + TOOLBOX_EXEC_GRACE_MS);
         let response = match tokio::time::timeout(budget, response).await {
             Ok(Ok(response)) => response,
             Ok(Err(err)) => return Err(transport_error(&err)),
-            Err(_) => return Err(ExecError::Timeout(request.timeout_ms)),
+            Err(_) => return Err(ExecError::Timeout(timeout_ms)),
         };
         let duration_ms = started.elapsed().as_millis() as u64;
         let status = response.status();
@@ -770,7 +1049,153 @@ impl ExecServer for DaytonaExecServer {
         Ok(parse_exec_result(&value, duration_ms))
     }
 
+    /// 把宿主工作区目录树批量上传到沙箱工作区根（`/files/bulk-upload`）。
+    ///
+    /// 跳过 [`UPLOAD_SKIP_DIRS`]（`.git` / `node_modules` / `target` / `.agents`）
+    /// 与超大文件；返回上传的文件数。二进制文件按原字节上传。
+    pub(crate) async fn upload_tree(&self, host_root: &Path) -> Result<usize, ExecError> {
+        let mut files = Vec::new();
+        let mut scanner = UploadScanner {
+            files: &mut files,
+            total_bytes: 0,
+        };
+        scanner.walk(host_root, "")?;
+        let files = files;
+
+        self.ensure_dir(&self.sandbox_root).await?;
+        let base = self.toolbox_base().await?;
+        let url = self.toolbox_url(&base, "/files/bulk-upload");
+        for chunk in files.chunks(UPLOAD_BATCH_FILES) {
+            let mut form = reqwest::multipart::Form::new();
+            for (index, file) in chunk.iter().enumerate() {
+                form = form.text(
+                    format!("files[{index}].path"),
+                    sandbox_join(&self.sandbox_root, &file.relative),
+                );
+                form = form.part(
+                    format!("files[{index}].file"),
+                    reqwest::multipart::Part::bytes(std::fs::read(&file.host_path).map_err(
+                        |err| fatal(format!("读取 {} 失败: {err}", file.host_path.display())),
+                    )?)
+                    .file_name(file.relative.clone()),
+                );
+            }
+            self.client
+                .send(
+                    self.client
+                        .request(reqwest::Method::POST, &url)
+                        .multipart(form),
+                )
+                .await?;
+        }
+        Ok(files.len())
+    }
+}
+
+/// 收集要上传的文件（相对路径 + 宿主绝对路径）。
+struct UploadFile {
+    relative: String,
+    host_path: PathBuf,
+}
+
+struct UploadScanner<'a> {
+    files: &'a mut Vec<UploadFile>,
+    total_bytes: u64,
+}
+
+impl UploadScanner<'_> {
+    fn walk(&mut self, dir: &Path, relative: &str) -> Result<(), ExecError> {
+        let Some(read_dir) = std::fs::read_dir(dir).ok() else {
+            // 读不到的目录（权限、竞态删除）跳过：上传是尽力而为。
+            return Ok(());
+        };
+        let mut entries: Vec<_> = read_dir.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            if self.files.len() >= UPLOAD_MAX_FILES {
+                tracing::warn!("daytona 工作区文件超过 {UPLOAD_MAX_FILES} 个，剩余文件不再上传");
+                return Ok(());
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if UPLOAD_SKIP_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let rel = if relative.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{relative}/{name}")
+            };
+            if file_type.is_dir() {
+                self.walk(&entry.path(), &rel)?;
+                continue;
+            }
+            if !file_type.is_file() {
+                // 符号链接等一律跳过：不让上传把宿主工作区之外的路径带进沙箱。
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > UPLOAD_MAX_FILE_BYTES {
+                tracing::warn!(path = %entry.path().display(), "文件超过上传上限，跳过");
+                continue;
+            }
+            if self.total_bytes.saturating_add(meta.len()) > UPLOAD_MAX_TOTAL_BYTES {
+                tracing::warn!("daytona 工作区超过上传总字节上限，剩余文件不再上传");
+                return Ok(());
+            }
+            self.total_bytes = self.total_bytes.saturating_add(meta.len());
+            self.files.push(UploadFile {
+                relative: rel,
+                host_path: entry.path(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn is_under(root: &str, path: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[async_trait::async_trait]
+impl ExecServer for DaytonaExecServer {
+    fn map_path(&self, host: &Path) -> Option<String> {
+        self.host_root
+            .as_deref()
+            .and_then(|root| map_workspace_path(root, &self.sandbox_root, host))
+    }
+
+    async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+        let cwd = match request.cwd.as_deref() {
+            None => None,
+            Some("") => return Err(fatal("cwd 为空")),
+            Some(raw) => {
+                let mapped = self.resolve_path(raw)?;
+                // 映射后的目录在沙箱里可能还不存在（宿主上新建的工作区 / 子目录）：
+                // 每个目录先 `mkdir -p` 一次。没有映射时保持旧行为（docker 的挂载点
+                // 由控制面创建）。
+                if self.host_root.is_some() {
+                    self.ensure_dir(&mapped).await?;
+                }
+                Some(mapped)
+            }
+        };
+        let command = shell_join(&request.command)?;
+        self.execute(command, cwd.as_deref(), &request.env, request.timeout_ms)
+            .await
+    }
+
     async fn read_file(&self, path: &str, _policy: &SandboxPolicy) -> Result<String, ExecError> {
+        let path = self.resolve_path(path)?;
         let base = self.toolbox_base().await?;
         // 见 `daytona_toolbox_api_client/api/file_system_api.py:871-872`（GET /files/download）。
         let url = self.toolbox_url(&base, "/files/download");
@@ -779,7 +1204,7 @@ impl ExecServer for DaytonaExecServer {
             .send(
                 self.client
                     .request(reqwest::Method::GET, &url)
-                    .query(&[("path", path)]),
+                    .query(&[("path", path.as_str())]),
             )
             .await?;
         response.text().await.map_err(|err| transport_error(&err))
@@ -791,8 +1216,15 @@ impl ExecServer for DaytonaExecServer {
         contents: &str,
         policy: &SandboxPolicy,
     ) -> Result<(), ExecError> {
-        if !policy.allows_write(path) {
+        let path = self.resolve_path(path)?;
+        if !policy.allows_write(&path) {
             return Err(ExecError::Denied(format!("当前沙箱策略不允许写 {path}")));
+        }
+        if self.host_root.is_some()
+            && let Some(parent) = path.rsplit_once('/').map(|(parent, _)| parent)
+            && !parent.is_empty()
+        {
+            self.ensure_dir(parent).await?;
         }
         let base = self.toolbox_base().await?;
         // 见 `daytona_toolbox_api_client/api/file_system_api.py:3461-3462`
@@ -806,7 +1238,7 @@ impl ExecServer for DaytonaExecServer {
             .send(
                 self.client
                     .request(reqwest::Method::POST, &url)
-                    .query(&[("path", path)])
+                    .query(&[("path", path.as_str())])
                     .multipart(form),
             )
             .await
@@ -814,6 +1246,7 @@ impl ExecServer for DaytonaExecServer {
     }
 
     async fn list(&self, path: &str) -> Result<Vec<FileInfo>, ExecError> {
+        let path = self.resolve_path(path)?;
         let base = self.toolbox_base().await?;
         // 见 `daytona_toolbox_api_client/api/file_system_api.py:1997-1998`（GET /files）。
         let url = self.toolbox_url(&base, "/files");
@@ -822,7 +1255,7 @@ impl ExecServer for DaytonaExecServer {
             .send_json(
                 self.client
                     .request(reqwest::Method::GET, &url)
-                    .query(&[("path", path), ("depth", "1")]),
+                    .query(&[("path", path.as_str()), ("depth", "1")]),
             )
             .await?;
         Ok(parse_file_infos(&value))
@@ -1247,5 +1680,277 @@ mod tests {
                 .any(|request| request.path_only() == "/sandbox/sb-2"),
             "create 必须轮询 GET /sandbox/{{id}} 直到 started"
         );
+    }
+
+    /// 工作区 spec：把宿主根挂进容器（daytona 用 mounts[0].0 做映射源）。
+    fn spec_with_workspace(workspace_id: &str, host_root: &Path) -> SandboxSpec {
+        SandboxSpec {
+            workspace_id: workspace_id.to_owned(),
+            mounts: vec![(
+                host_root.to_string_lossy().into_owned(),
+                "/workspace".to_owned(),
+            )],
+            ready_timeout_ms: 5_000,
+            ..spec()
+        }
+    }
+
+    fn daytona_client(server: &FakeHttpServer) -> Arc<DaytonaClient> {
+        Arc::new(DaytonaClient::new("secret-key", server.base_url()))
+    }
+
+    #[test]
+    fn workspace_path_uses_the_configured_root_and_the_workspace_dir_name() {
+        assert_eq!(
+            sandbox_workspace_path("/home/workspace", Path::new("/data/ws/user/report")),
+            "/home/workspace/report"
+        );
+        assert_eq!(
+            sandbox_workspace_path("/opt/roots/", Path::new("/data/ws/user/report")),
+            "/opt/roots/report"
+        );
+        // 目录名里的奇怪字符不会拼出子路径（注入/意外都不要）。
+        assert_eq!(
+            sandbox_workspace_path("/home/workspace", Path::new("/data/ws/user/a b")),
+            "/home/workspace/a_b"
+        );
+    }
+
+    /// issue #32 的核心：宿主 cwd 必须映射成沙箱 cwd 再发出去。
+    #[tokio::test]
+    async fn exec_maps_the_host_cwd_to_the_sandbox_and_creates_the_dir_once() {
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let host_root = Path::new("/data/workspaces/user-dev-x/test");
+        let exec = DaytonaExecServer::new(daytona_client(&server), "sb-1")
+            .with_workspace(host_root, "/home/workspace/test");
+        let request = ExecRequest {
+            command: vec!["uname".to_owned(), "-a".to_owned()],
+            cwd: Some(host_root.join("src").to_string_lossy().into_owned()),
+            env: Vec::new(),
+            timeout_ms: 1_000,
+            policy: SandboxPolicy::DangerFullAccess,
+        };
+        exec.exec(request.clone()).await.unwrap();
+        // 同一个 cwd 第二次执行不再 mkdir。
+        exec.exec(request).await.unwrap();
+
+        let bodies: Vec<serde_json::Value> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path_only() == "/toolbox/sb-1/process/execute")
+            .map(|request| request.json())
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "第一次 exec: mkdir + uname；第二次 exec: 只 uname（mkdir 已缓存）"
+        );
+        assert_eq!(
+            bodies[0]["command"], "mkdir -p -- /home/workspace/test/src",
+            "映射后的目录必须先建出来"
+        );
+        assert_eq!(bodies[1]["cwd"], "/home/workspace/test/src");
+        assert_eq!(bodies[2]["cwd"], "/home/workspace/test/src");
+        for body in &bodies {
+            let raw = body.to_string();
+            assert!(
+                !raw.contains("/data/workspaces"),
+                "请求体里不能出现宿主路径: {raw}"
+            );
+        }
+    }
+
+    /// 工作区之外的宿主路径：拒绝，而不是把宿主路径塞给 toolbox。
+    #[tokio::test]
+    async fn exec_refuses_host_paths_outside_the_workspace() {
+        let server = FakeHttpServer::start(|_| FakeResponse::json(500, "{}"))
+            .await
+            .unwrap();
+        let exec = DaytonaExecServer::new(daytona_client(&server), "sb-1")
+            .with_workspace("/data/workspaces/user/test", "/home/workspace/test");
+        let err = exec
+            .exec(ExecRequest {
+                command: vec!["true".to_owned()],
+                cwd: Some("/tmp/other".to_owned()),
+                env: Vec::new(),
+                timeout_ms: 1_000,
+                policy: SandboxPolicy::DangerFullAccess,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathEscapes(_)), "{err:?}");
+        assert!(server.requests().is_empty(), "拒绝发生在任何请求之前");
+    }
+
+    #[test]
+    fn exec_server_map_path_maps_the_workspace_and_rejects_everything_else() {
+        let client = Arc::new(DaytonaClient::new("key", "http://127.0.0.1:1"));
+        let exec = DaytonaExecServer::new(client, "sb-1")
+            .with_workspace("/data/workspaces/user/test", "/home/workspace/test");
+        assert_eq!(
+            exec.map_path(Path::new("/data/workspaces/user/test/src/a.rs")),
+            Some("/home/workspace/test/src/a.rs".to_owned())
+        );
+        assert_eq!(exec.map_path(Path::new("/tmp/tool-cache/x")), None);
+        // 没有映射的旧执行器：原样透传（docker / 旧测试的语义）。
+        let bare = DaytonaExecServer::new(
+            Arc::new(DaytonaClient::new("key", "http://127.0.0.1:1")),
+            "sb-1",
+        );
+        assert_eq!(bare.map_path(Path::new("/workspace/a")), None);
+    }
+
+    /// 创建后把宿主工作区目录树批量上传；跳过 `.git` / `node_modules` / `target` /
+    /// `.agents`，二进制按原字节上传；同一沙箱只同步一次。
+    #[tokio::test]
+    async fn create_uploads_the_workspace_tree_and_skips_noise_dirs() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join(".agents/workspace")).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "noise").unwrap();
+        std::fs::write(root.join(".git/config"), "secret").unwrap();
+        std::fs::write(root.join("target/debug/bin"), "noise").unwrap();
+        std::fs::write(root.join(".agents/workspace/memory.md"), "local").unwrap();
+        std::fs::write(root.join("blob.bin"), [0_u8, 1, 2, 0xFF, 0x00]).unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("POST", "/sandbox") => {
+                        FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") => FakeResponse::json(200, "{}"),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        let handle = provider.create(spec.clone()).await.unwrap();
+        assert_eq!(handle.id, "sb-1");
+        // 幂等：第二次 create 不再上传。
+        provider.create(spec).await.unwrap();
+
+        let uploads: Vec<RecordedRequest> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path_only() == "/toolbox/sb-1/files/bulk-upload")
+            .collect();
+        assert_eq!(uploads.len(), 1, "同一沙箱只同步一次");
+
+        let body = uploads[0].body_text();
+        let dest = "/home/workspace/test";
+        assert!(body.contains(&format!("{dest}/report.md")), "body = {body}");
+        assert!(body.contains(&format!("{dest}/src/main.rs")));
+        assert!(body.contains(&format!("{dest}/blob.bin")));
+        assert!(!body.contains("node_modules"), "跳过大目录");
+        assert!(!body.contains(".git/config"));
+        assert!(!body.contains("target/debug"));
+        assert!(!body.contains(".agents"), "记忆挂载点不在沙箱里上传");
+        assert!(
+            uploads[0]
+                .body
+                .windows(5)
+                .any(|window| window == [0_u8, 1, 2, 0xFF, 0x00]),
+            "二进制按原字节上传"
+        );
+
+        // provider 的映射与 exec_server 共用同一份记录。
+        assert_eq!(
+            provider.map_path(&root.join("src/main.rs")),
+            Some(format!("{dest}/src/main.rs"))
+        );
+        assert_eq!(provider.map_path(Path::new("/tmp/x")), None);
+    }
+
+    /// `read_file` / `write_file` / `list` 也走同一映射。
+    #[tokio::test]
+    async fn file_operations_map_host_paths_to_the_sandbox() {
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("GET", "/toolbox/sb-1/files/download") => FakeResponse::text(200, "contents"),
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                    ("GET", "/toolbox/sb-1/files") => FakeResponse::json(
+                        200,
+                        r#"[{"path":"/home/workspace/test/a.txt","size":1,"isDir":false}]"#,
+                    ),
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    _ => FakeResponse::json(404, "{}"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let exec = DaytonaExecServer::new(daytona_client(&server), "sb-1")
+            .with_workspace("/data/workspaces/user/test", "/home/workspace/test");
+        let policy = SandboxPolicy::DangerFullAccess;
+        assert_eq!(
+            exec.read_file("/data/workspaces/user/test/a.txt", &policy)
+                .await
+                .unwrap(),
+            "contents"
+        );
+        exec.write_file("/data/workspaces/user/test/dir/new.txt", "x", &policy)
+            .await
+            .unwrap();
+        let listed = exec.list("/data/workspaces/user/test").await.unwrap();
+        assert_eq!(listed.len(), 1);
+
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .filter_map(|request| request.query().map(str::to_owned))
+            .collect();
+        assert!(
+            paths
+                .iter()
+                .any(|q| q == "path=%2Fhome%2Fworkspace%2Ftest%2Fa.txt")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|q| q == "path=%2Fhome%2Fworkspace%2Ftest%2Fdir%2Fnew.txt")
+        );
+        // 写文件前先建父目录。
+        assert!(server.requests().iter().any(|request| request.path_only()
+            == "/toolbox/sb-1/process/execute"
+            && request.json()["command"] == "mkdir -p -- /home/workspace/test/dir"));
     }
 }

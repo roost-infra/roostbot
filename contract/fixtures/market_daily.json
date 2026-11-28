@@ -1,0 +1,34 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/lib/bars/legacyBars.ts::fetchStockData，不是从后端生成）。`GET /market-data/daily/{market}/{symbol}` 与 intraday 同一信封 / 行形状（1day 走这里）；前端只按 interval 换路径，字段读法完全相同。",
+  "endpoint": "GET /api/v1/market-data/daily/stocks/{symbol}",
+  "source": "apps/web/src/lib/bars/legacyBars.ts::fetchStockData（interval === '1day'）；apps/web/src/lib/bars/barsClient.ts::rowsToChartBars, parseLoaderMeta",
+  "required": {
+    "symbol": "AAPL",
+    "name": "Apple Inc.",
+    "currency": "USD",
+    "timezone": "America/New_York",
+    "price_treatment": "raw",
+    "count": 1,
+    "data": [
+      {
+        "time": 1735689600000,
+        "open": 189.8,
+        "high": 191,
+        "low": 189,
+        "close": 190.5,
+        "volume": 12345678
+      }
+    ],
+    "cache": {
+      "watermark": 1735689600000,
+      "complete": true,
+      "market_phase": "closed"
+    },
+    "as_of": null,
+    "stale": false,
+    "source": "upstream"
+  },
+  "optional": {
+    "$comment": "与 intraday 同形；日线的 cache.market_phase 常是 closed。"
+  }
+}
