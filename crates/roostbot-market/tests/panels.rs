@@ -157,7 +157,7 @@ fn googl_analyst_provider() -> (EastmoneyProvider, FakeTransport) {
 
 fn assert_envelope(envelope: &Value) {
     assert_eq!(envelope["stale"], false, "{envelope}");
-    assert_eq!(envelope["source"], "upstream", "{envelope}");
+    assert_eq!(envelope["source"], "eastmoney", "{envelope}");
     let as_of = envelope["as_of"].as_str().expect("as_of 是字符串");
     DateTime::parse_from_rfc3339(as_of)
         .unwrap_or_else(|err| panic!("as_of 不是 RFC 3339：{as_of} {err}"));
@@ -417,7 +417,7 @@ async fn overview_second_call_hits_the_cache_and_not_upstream() {
         .overview(InstrumentKind::Stock, "GOOGL")
         .await
         .expect("第二次");
-    assert_eq!(first["source"], "upstream");
+    assert_eq!(first["source"], "eastmoney");
     assert_eq!(second["source"], "cache");
     assert_eq!(first["quote"], second["quote"]);
     assert_eq!(
@@ -514,7 +514,7 @@ async fn analyst_data_second_call_hits_the_cache() {
         .analyst_data(InstrumentKind::Stock, "GOOGL")
         .await
         .expect("第二次");
-    assert_eq!(first["source"], "upstream");
+    assert_eq!(first["source"], "eastmoney");
     assert_eq!(second["source"], "cache");
     assert_eq!(
         transport.count("reportName=RPT_USF10_INFO_ORGRATING"),

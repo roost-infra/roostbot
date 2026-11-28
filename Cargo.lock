@@ -2841,6 +2841,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "chrono-tz",
+ "encoding_rs",
  "futures-util",
  "reqwest",
  "serde_json",

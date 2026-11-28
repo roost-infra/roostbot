@@ -14,6 +14,8 @@ workspace = true
 async-trait = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = "0.10"
+# 腾讯 / 新浪行情响应是 GBK（中文名），不是 UTF-8。
+encoding_rs = "0.8"
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }

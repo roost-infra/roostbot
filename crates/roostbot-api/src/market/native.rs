@@ -23,7 +23,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use roostbot_market::{BarsQuery, InstrumentKind, MarketProvider, SnapshotKind};
+use roostbot_market::{BarsQuery, InstrumentKind, SnapshotKind};
 
 use crate::error::ApiError;
 use crate::error::market::MarketError;
@@ -65,10 +65,24 @@ pub async fn forward(
             .map_err(map_error)?
     } else if let Some(rest) = route.strip_prefix("daily/") {
         let (kind, symbol) = split_kind_symbol(rest)?;
-        provider
-            .daily_range(kind, &symbol, param(&params, "from"), param(&params, "to"))
-            .await
-            .map_err(map_error)?
+        let from = param(&params, "from");
+        let to = param(&params, "to");
+        if from.is_some() || to.is_some() {
+            provider
+                .daily_range(kind, &symbol, from, to)
+                .await
+                .map_err(map_error)?
+        } else {
+            // `/daily/*?days=N`：之前这里忽略 days、固定 250 根。现在按契约
+            // 把 days 交给 provider 的 `daily(kind, symbol, days)`。
+            let days = param(&params, "days")
+                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                .unwrap_or(roostbot_market::eastmoney::DEFAULT_DAILY_DAYS);
+            provider
+                .daily(kind, &symbol, days)
+                .await
+                .map_err(map_error)?
+        }
     } else if let Some(instrument) = route.strip_prefix("bars/") {
         let bars_query = BarsQuery {
             schema: param(&params, "schema").unwrap_or("ohlcv-1m").to_owned(),
@@ -143,6 +157,26 @@ pub async fn status(state: &AppState) -> Response {
     };
     let health = provider.health();
     let now = Utc::now();
+    // 每源的熔断 / 指标：面板侧据此看到"正在用哪个源、哪个源被熔断了"。
+    let sources: Vec<Value> = health
+        .sources
+        .iter()
+        .map(|source| {
+            json!({
+                "source": source.source,
+                "state": source.state,
+                "requests": source.requests,
+                "failures": source.failures,
+                "opens": source.opens,
+                "skips": source.skips,
+                "consecutive_failures": source.consecutive_failures,
+                "cooldown_secs": source.cooldown_secs,
+                "last_status": source.last_status,
+                "last_error": source.last_error,
+                "last_success_at": source.last_success_at.map(format_as_of),
+            })
+        })
+        .collect();
     let body = json!({
         "configured": true,
         "upstream": health.upstream(),
@@ -153,6 +187,8 @@ pub async fn status(state: &AppState) -> Response {
         "cooldown_until": Value::Null,
         "last_success_at": health.last_success_at.map(format_as_of),
         "last_failure_at": health.last_failure_at.map(format_as_of),
+        // 单源部署（测试 / 注入 EastmoneyProvider）时为空数组。
+        "sources": sources,
         "source": "eastmoney",
         "as_of": format_as_of(now),
     });
@@ -333,13 +369,13 @@ mod tests {
 
     // ------------------------------------------------------------ 面板路径
 
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use roostbot_core::{Env, Settings};
     use roostbot_market::{
-        EastmoneyConfig, EastmoneyProvider, HttpResponse, HttpTransport,
-        MarketError as ProviderError,
+        ChainConfig, EastmoneyConfig, EastmoneyProvider, HttpResponse, HttpTransport,
+        MarketError as ProviderError, SourceChain,
     };
     use uuid::Uuid;
 
@@ -439,7 +475,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
         assert_eq!(body["symbol"], "GOOGL");
-        assert_eq!(body["source"], "upstream");
+        assert_eq!(body["source"], "eastmoney");
         assert_eq!(body["stale"], false);
         assert_eq!(body["quote"]["price"], 274.96);
         assert_eq!(body["profile"]["exchange"], "NASDAQ");
@@ -473,7 +509,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
         assert_eq!(body["symbol"], "GOOGL");
-        assert_eq!(body["source"], "upstream");
+        assert_eq!(body["source"], "eastmoney");
         assert!(
             body["grades"]
                 .as_array()
@@ -530,5 +566,90 @@ mod tests {
             .expect_err("没有数据源");
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.detail_json()["code"], "market_unconfigured");
+    }
+
+    // ------------------------------------------------------------ 日线 days
+
+    /// 记录请求 URL、固定回一份 K 线 fixture 的假传输。
+    #[derive(Debug)]
+    struct RecordingTransport {
+        body: &'static str,
+        urls: Mutex<Vec<String>>,
+    }
+
+    impl RecordingTransport {
+        fn new(body: &'static str) -> Self {
+            Self {
+                body,
+                urls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().expect("urls 锁").clone()
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for RecordingTransport {
+        async fn get(&self, url: &str) -> Result<HttpResponse, ProviderError> {
+            self.urls.lock().expect("urls 锁").push(url.to_owned());
+            Ok(HttpResponse {
+                status: 200,
+                body: self.body.as_bytes().to_vec(),
+                retry_after_secs: None,
+            })
+        }
+    }
+
+    const KLINE_AAPL: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/kline_aapl_daily.json");
+
+    /// `/daily/stocks/{symbol}?days=N` 必须把 `days` 传给 provider（此前被忽略、
+    /// 永远 `lmt=250`）。不带 `days` 时保持默认 250 根。
+    #[tokio::test]
+    async fn daily_days_parameter_is_forwarded_to_the_provider() {
+        let transport = Arc::new(RecordingTransport::new(KLINE_AAPL));
+        let provider =
+            EastmoneyProvider::with_transport(transport.clone(), EastmoneyConfig::default());
+        let state = AppState::builder(test_settings(false), None)
+            .with_market_provider(Arc::new(provider))
+            .build();
+
+        for (query, expected) in [
+            (Some("days=5"), "lmt=5"),
+            (Some("days=120"), "lmt=120"),
+            (None, "lmt=250"),
+        ] {
+            let response = forward(&state, "/api/v1/market-data/daily/stocks/AAPL", query)
+                .await
+                .expect("日线成功");
+            assert_eq!(response.status(), StatusCode::OK, "query={query:?}");
+            let urls = transport.urls();
+            let url = urls
+                .last()
+                .unwrap_or_else(|| panic!("没有发出请求：{query:?}"));
+            assert!(url.contains(expected), "query={query:?} url={url}");
+        }
+    }
+
+    /// `/market-data/status` 带上每源的熔断 / 指标快照。
+    #[tokio::test]
+    async fn status_reports_each_source_in_the_chain() {
+        let transport = Arc::new(RecordingTransport::new("{}"));
+        let chain = SourceChain::with_transport(transport, ChainConfig::default());
+        let state = AppState::builder(test_settings(false), None)
+            .with_market_provider(Arc::new(chain))
+            .build();
+        let body = json_body(status(&state).await).await;
+        assert_eq!(body["source"], "eastmoney");
+        assert_eq!(body["upstream"], "ok");
+        let sources = body["sources"].as_array().expect("sources 是数组");
+        assert_eq!(sources.len(), 3, "默认链是 eastmoney → tencent → sina");
+        assert_eq!(sources[0]["source"], "eastmoney");
+        assert_eq!(sources[0]["state"], "closed");
+        assert_eq!(sources[0]["requests"], 0);
+        assert_eq!(sources[1]["source"], "tencent");
+        assert_eq!(sources[2]["source"], "sina");
     }
 }
