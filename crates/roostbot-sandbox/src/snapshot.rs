@@ -35,7 +35,7 @@ pub enum SandboxTier {
 /// disk（Daytona hosted 的 create body 没有这个字段，见 `create_body`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierResources {
-    pub cpu: u32,
+    pub cpu: u16,
     pub memory_mb: u32,
     pub disk_gb: u32,
 }

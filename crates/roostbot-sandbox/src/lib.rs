@@ -179,12 +179,13 @@ impl SandboxSettings {
             settings.daytona.target = Some(value);
         }
         if let Some(value) = non_empty("ROOSTBOT_DAYTONA_TIER") {
-            match value.parse::<SandboxTier>() {
-                Ok(tier) => settings.daytona.tier = Some(tier),
-                Err(()) => tracing::warn!(
+            if let Ok(tier) = value.parse::<SandboxTier>() {
+                settings.daytona.tier = Some(tier);
+            } else {
+                tracing::warn!(
                     value,
                     "未知的 ROOSTBOT_DAYTONA_TIER（standard/performance/max），忽略"
-                ),
+                );
             }
         }
         if let Some(value) = non_empty(ROOT_ENV) {

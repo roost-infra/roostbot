@@ -212,7 +212,7 @@ pub fn apply_tier(
 ) -> SandboxSpec {
     if let Some(tier) = tier {
         let resources = tier.resources();
-        spec.cpus = spec.cpus.or(Some(resources.cpu as f32));
+        spec.cpus = spec.cpus.or(Some(f32::from(resources.cpu)));
         spec.memory_mb = spec.memory_mb.or(Some(resources.memory_mb));
         if spec.image.is_none() && configured_snapshot.is_none() {
             spec.image = Some(default_snapshot_name(tier));
