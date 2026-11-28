@@ -4617,7 +4617,8 @@
       "prevClose": "Prev",
       "range52w": "52W",
       "change": "Chg",
-      "changeExt": "Chg incl. ext"
+      "changeExt": "Chg incl. ext",
+      "snapshotRefresh": "5s refresh"
     },
     "header": {
       "watchlist": "Watchlist",

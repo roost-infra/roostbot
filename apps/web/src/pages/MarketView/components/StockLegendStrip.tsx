@@ -16,16 +16,19 @@ import { headlineChange } from './legendLeadShape';
 import { DASH, compactNumberFixed2, signedFixed2 } from '@/lib/format';
 import { useLocale } from '@/hooks/useLocale';
 import type { StockSearchHit } from '@/lib/marketUtils';
+import type { ConnectionStatus } from '../hooks/useMarketDataWS';
 import './StockLegendStrip.css';
 
 export interface LegendLeadProps {
   symbol: string;
   quote: StockQuoteModel;
+  /** The transport, for the session word's honest fallback (see `quoteSessionText`). */
+  wsStatus?: ConnectionStatus;
   /** Makes the ticker a control: a pick lands here. */
   onSwitchSymbol?: (symbol: string, hit?: StockSearchHit) => void;
 }
 
-export function LegendLead({ symbol, quote: q, onSwitchSymbol }: LegendLeadProps): React.ReactElement {
+export function LegendLead({ symbol, quote: q, wsStatus, onSwitchSymbol }: LegendLeadProps): React.ReactElement {
   const { t } = useTranslation();
   const locale = useLocale();
   const { headline, places } = q;
@@ -45,7 +48,7 @@ export function LegendLead({ symbol, quote: q, onSwitchSymbol }: LegendLeadProps
       {q.ext && <ExtendedHoursPair ext={q.ext} places={places} iconSize={11} className="legend-lead-ext" />}
       <span className={`legend-lead-status legend-lead-status--${quoteDotState(q)}`} title={t('marketView.quote.source', { label: quoteSourceText(t, q) })}>
         <span className="legend-lead-dot" />
-        {quoteSessionText(t, q)}
+        {quoteSessionText(t, q, wsStatus)}
       </span>
     </span>
   );

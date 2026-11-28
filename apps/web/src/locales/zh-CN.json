@@ -4608,7 +4608,8 @@
       "prevClose": "昨收",
       "range52w": "52 周",
       "change": "涨跌",
-      "changeExt": "涨跌（含盘前盘后）"
+      "changeExt": "涨跌（含盘前盘后）",
+      "snapshotRefresh": "5s 刷新"
     },
     "header": {
       "watchlist": "自选股",

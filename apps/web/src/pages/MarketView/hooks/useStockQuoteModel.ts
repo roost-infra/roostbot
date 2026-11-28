@@ -171,13 +171,23 @@ export function deriveStockQuote({
  * feed is; in the regular session, or with no phase known, the feed and then
  * the quote row's own freshness decide, so a delayed price never reads live,
  * and with nothing stated it reads delayed, never realtime.
+ *
+ * `wsStatus` lets the fallback be honest about the transport: with the
+ * realtime socket `disabled` (market_ws off), the quote is a snapshot the
+ * server caches for 5 s and the page re-reads, so "5s refresh" says what
+ * happens instead of a delay the page cannot measure.
  */
-export function quoteSessionText(t: TFunction, q: StockQuoteModel): string {
+export function quoteSessionText(
+  t: TFunction,
+  q: StockQuoteModel,
+  wsStatus?: ConnectionStatus,
+): string {
   if (q.status === 'closed') return t('marketView.quote.closed');
   if (q.phase === 'pre') return t('marketView.quote.preMarket');
   if (q.phase === 'post') return t('marketView.quote.afterHours');
   if (q.status === 'live') return t('marketView.quote.live');
-  return freshnessSpecText(t, q.quoteBadge) ?? t('marketView.quote.delayed');
+  return freshnessSpecText(t, q.quoteBadge)
+    ?? t(wsStatus === 'disabled' ? 'marketView.quote.snapshotRefresh' : 'marketView.quote.delayed');
 }
 
 /** Where the quote comes from, in the app's language; "REST" when no provider is named. */

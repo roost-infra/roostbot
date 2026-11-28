@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { deriveStockQuote, quoteDotState, type StockQuoteInputs } from '../useStockQuoteModel';
+import type { TFunction } from 'i18next';
+import {
+  deriveStockQuote, quoteDotState, quoteSessionText, type StockQuoteInputs,
+} from '../useStockQuoteModel';
 
 const base: StockQuoteInputs = {
   symbol: 'AMD',
@@ -76,5 +79,32 @@ describe('quoteDotState', () => {
   it('reads a current REST print as realtime and leaves the venue states alone', () => {
     expect(dot({ symbol: 'AMD', freshness: { label: 'live', measured: true } })).toBe('realtime');
     expect(quoteDotState(deriveStockQuote({ ...base, marketPhase: 'closed', snapshot: { symbol: 'AMD', freshness: { label: 'stale', measured: true } } }))).toBe('closed');
+  });
+});
+
+describe('quoteSessionText — the fallback is honest about the transport', () => {
+  // Identity translator: returns the key, which is what the mapping test reads.
+  const tKey = ((key: string) => key) as unknown as TFunction;
+
+  it('reads the snapshot refresh cadence when the realtime feed is disabled', () => {
+    const q = deriveStockQuote({ ...base });
+    expect(q.status).toBe('delayed');
+    expect(quoteSessionText(tKey, q, 'disabled')).toBe('marketView.quote.snapshotRefresh');
+  });
+
+  it('keeps the delayed word for a transport that just is not connected', () => {
+    const q = deriveStockQuote({ ...base, wsStatus: 'disconnected' });
+    expect(quoteSessionText(tKey, q, 'disconnected')).toBe('marketView.quote.delayed');
+    // No transport passed (the legend strip before this change): unchanged.
+    expect(quoteSessionText(tKey, q)).toBe('marketView.quote.delayed');
+  });
+
+  it('lets a declared freshness tier win over the transport fallback', () => {
+    const q = deriveStockQuote({
+      ...base,
+      wsStatus: 'disabled',
+      snapshot: { symbol: 'AMD', source: 'fmp', tier: 'delayed_15m' },
+    });
+    expect(quoteSessionText(tKey, q, 'disabled')).toBe('marketView.header.statusDelayed15m');
   });
 });
