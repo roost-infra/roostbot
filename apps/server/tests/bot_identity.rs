@@ -698,7 +698,7 @@ async fn bot_model_change_takes_effect_next_turn() {
         "bot 的模型不属于线程设置"
     );
 
-    // 线程级 model 仍然不可改：先给一条线程定模型，再用请求换 → 409。
+    // 身份带模型时，请求里的 model 不覆盖它（issue #30：也不再 409）。
     let pinned = harness.seed_thread(ALICE, workspace_id).await;
     harness
         .state
@@ -718,12 +718,59 @@ async fn bot_model_change_takes_effect_next_turn() {
             Method::POST,
             &format!("/api/v1/threads/{pinned}/messages"),
             ALICE,
+            Some(json!({ "message": "换模型", "model": "m1" })),
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "请求不再被 409 拒掉"
+    );
+    harness.wait_idle(pinned).await;
+    assert_eq!(
+        harness.taken_models().last().map(String::as_str),
+        Some("m2"),
+        "bot 身份模型仍然优先"
+    );
+    let stored = harness.state.stores.thread.load(pinned).await.unwrap();
+    assert_eq!(
+        stored.thread.unwrap().settings.model.as_deref(),
+        Some("m1"),
+        "bot 的模型不写回线程设置"
+    );
+
+    // 没有 bot 身份的地方：请求里的 model 就是线程切换（issue #30）。
+    let bare = harness.create_workspace(ALICE, "没有分析师的地方").await;
+    let switchable = harness.seed_thread(ALICE, bare).await;
+    harness
+        .state
+        .stores
+        .thread
+        .set_settings(
+            switchable,
+            ThreadSettings {
+                model: Some("m1".to_owned()),
+                ..ThreadSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+    let response = harness
+        .send(
+            Method::POST,
+            &format!("/api/v1/threads/{switchable}/messages"),
+            ALICE,
             Some(json!({ "message": "换模型", "model": "m2" })),
         )
         .await;
-    assert_eq!(response.status(), StatusCode::CONFLICT, "线程级模型不可改");
-    let detail = body_json(response).await;
-    assert_eq!(detail["detail"]["code"], "model_immutable");
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    harness.wait_idle(switchable).await;
+    let stored = harness.state.stores.thread.load(switchable).await.unwrap();
+    assert_eq!(
+        stored.thread.unwrap().settings.model.as_deref(),
+        Some("m2"),
+        "请求切换后写回线程设置"
+    );
 }
 
 /// 没有 bot 身份的工作区：线程照旧能发（legacy 行为），模型走目录默认。
