@@ -195,6 +195,22 @@ export function apiMock(original: unknown) {
     getWorkspace: vi.fn().mockResolvedValue({ workspace_id: WORKSPACE_ID, name: 'Harness WS', status: 'active' }),
     getThreadShareStatus: vi.fn().mockResolvedValue({ is_shared: false }),
     getSubagentTaskStatus: vi.fn().mockResolvedValue({}),
+    // The composer's usage line reads this on open; no data hides the line, so
+    // the harness needs no network and these tests see the unchanged shell.
+    getThreadUsage: vi.fn().mockResolvedValue({
+      turns: 0,
+      steps: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      cache_hit_ratio: null,
+      tokens_per_sec: null,
+      context_window: 0,
+      context_used_tokens: 0,
+      context_used_pct: null,
+      model: null,
+    }),
   };
 }
 

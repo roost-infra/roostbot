@@ -2164,6 +2164,25 @@
     "changeFailed": "Couldn't change sharing. Please try again."
   },
   "chat": {
+    "usageBar": {
+      "title": "Thread usage",
+      "turns": "{{turns}} turns",
+      "steps": "{{steps}} steps",
+      "tokens": "{{tokens}} tok",
+      "tokPerSec": "{{tps}} tok/s",
+      "cacheHit": "cache hit {{hit}}%",
+      "context": "{{pct}}%",
+      "details": {
+        "model": "Model",
+        "input": "Input",
+        "output": "Output",
+        "cacheRead": "Cache read",
+        "cacheWrite": "Cache write",
+        "cacheHit": "Cache hit",
+        "tokensPerSec": "Speed",
+        "context": "Context"
+      }
+    },
     "artifactComments": {
       "sendFailed": "These did not send, so they are still queued.",
       "message": {

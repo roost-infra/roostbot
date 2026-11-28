@@ -195,6 +195,7 @@ mod tests {
             cache_read_tokens: 64,
             cache_write_tokens: 8,
             estimated: false,
+            ..roostbot_core::Usage::default()
         };
         let n = Notification::TurnCompleted {
             turn_id: TurnId::now(),
@@ -325,6 +326,7 @@ mod tests {
             cache_read_tokens: 900,
             cache_write_tokens: 50,
             estimated: false,
+            ..roostbot_core::Usage::default()
         };
         let totals = TokenTotals::from_usage(&usage);
         assert_eq!(totals.input_tokens, usage.input_tokens);

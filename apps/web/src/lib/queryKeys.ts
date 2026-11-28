@@ -186,6 +186,9 @@ export const queryKeys = {
     // entry holds exactly that many rows, so a new size must miss the cache.
     page:        (wsId: string, limit: number) => [...queryKeys.threads.byWorkspace(wsId), limit, 0],
     detail:      (threadId: string) => [...queryKeys.threads.all, 'detail', threadId],
+    // The thread's aggregate usage (composer status line). Fresh per turn, not
+    // polled: the bar refetches when its own turn settles.
+    usage:       (threadId: string) => [...queryKeys.threads.all, 'usage', threadId],
     // Base for every recent-list variant — invalidation targets this prefix.
     recentAll:   () => [...queryKeys.threads.all, 'recent'],
     recent:      (limit: number) => [...queryKeys.threads.recentAll(), limit],

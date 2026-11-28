@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -463,10 +463,17 @@ impl Engine {
 
             // 流式调用：增量在回调里立刻变成事件，最终的 `response.text` 只作兜底。
             // 可重试错误在 `stream_with_retry` 里退避重试；已发增量则不再重试。
+            //
+            // 计时在引擎里做（不用 API 层的 stream metrics）：`model_ms` 会随
+            // `usage` 持久化进 `runs.usage`，`GET /threads/{id}/usage` 的 tok/s
+            // 读的就是这一份。口径是「模型调用的墙钟时间」，含重试与退避——
+            // 退避也是这个回合为了等到模型响应实际花掉的时间。
+            let model_started = Instant::now();
             let streamed = match self.stream_with_retry(ctx, &request).await {
                 Ok(streamed) => streamed,
                 Err(err) => {
                     tracing::warn!(step, error = %err, "模型调用失败，回合终止");
+                    usage.model_ms = usage.model_ms.saturating_add(elapsed_ms(model_started));
                     log_turn_usage(&usage);
                     ctx.emit(AgentEvent::RunFinished {
                         status: AgentStatus::Failed,
@@ -477,6 +484,7 @@ impl Engine {
                     return Err(EngineError::Model(err));
                 }
             };
+            usage.model_ms = usage.model_ms.saturating_add(elapsed_ms(model_started));
             let StreamedResponse {
                 response,
                 text: streamed_text,
@@ -496,6 +504,8 @@ impl Engine {
                 request.messages.len(),
             );
             usage.add(response.usage);
+            // 一次成功响应 = 模型循环走了一步。重试不另计步：那还是同一「步」。
+            usage.steps = usage.steps.saturating_add(1);
             let had_streamed_reasoning = !streamed_reasoning.is_empty();
             if response.text.is_none() && !streamed_text.is_empty() {
                 response.text = Some(streamed_text);
@@ -1120,6 +1130,11 @@ fn retry_delay(base: Duration, attempt: u32) -> Duration {
     base.saturating_mul(1u32 << attempt.min(16))
 }
 
+/// `Instant` 走过的毫秒数（饱和到 `u64`，不会因为超长回合溢出）。
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// 一步模型调用的缓存指标。
 ///
 /// `hit_ratio` 用 [`Usage::cache_hit_ratio`]（与回合汇总同一口径）。`input_tokens`
@@ -1154,9 +1169,12 @@ fn log_turn_usage(usage: &Usage) {
     let ratio = usage.cache_hit_ratio();
     tracing::info!(
         input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
         cache_read_tokens = usage.cache_read_tokens,
         hit_ratio = ratio.unwrap_or(1.0),
         hit_ratio_known = ratio.is_some(),
+        steps = usage.steps,
+        model_ms = usage.model_ms,
         estimated = usage.estimated,
         "回合缓存汇总"
     );
@@ -1559,6 +1577,13 @@ mod tests {
             EngineOutcome::Completed { text, usage } => {
                 assert_eq!(text, "你好世界");
                 assert_eq!(usage.total(), 15);
+                // issue #39：步数与模型耗时随 usage 一起回给起跑方（落 runs.usage）。
+                assert_eq!(usage.steps, 1, "一次成功响应 = 一步");
+                assert!(
+                    usage.model_ms < 60_000,
+                    "模型耗时应该是个正常的墙钟值: {}",
+                    usage.model_ms
+                );
             }
             other => panic!("期望完成，得到 {other:?}"),
         }
@@ -1598,8 +1623,11 @@ mod tests {
         let sink = MemorySink::default();
         let mut ctx = ctx(&sink);
 
-        let outcome = engine.run(&mut ctx).await.unwrap();
-        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        let usage = match engine.run(&mut ctx).await.unwrap() {
+            EngineOutcome::Completed { usage, .. } => usage,
+            other => panic!("期望完成，得到 {other:?}"),
+        };
+        assert_eq!(usage.steps, 2, "工具调用后继续采样 = 第二步");
         assert!(tool.used(), "工具应被执行");
 
         let events = sink.events();

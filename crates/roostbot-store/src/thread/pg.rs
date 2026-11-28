@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{
     DeleteOutcome, PageCursor, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
-    ThreadSummary, TurnRun,
+    ThreadSummary, ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -240,6 +240,21 @@ impl ThreadStore for PgThreadStore {
             .await
             .map_err(|err| db_error(&err))?;
         Ok(rows.into_iter().map(|row| thread_from_row(&row)).collect())
+    }
+
+    async fn usage_facts(&self, thread_id: ThreadId) -> Result<ThreadUsageFacts, StoreError> {
+        let (turns, usages) = RunRepo::thread_usage_rows(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(ThreadUsageFacts {
+            turns: u32::try_from(turns).unwrap_or(u32::MAX),
+            // 解析失败（半个 JSON / 未知形状）按"这个 run 没有用量"处理：
+            // 一个观察用的状态栏不该因为一条旧行 500。
+            usages: usages
+                .into_iter()
+                .map(|usage| usage.and_then(|value| serde_json::from_value(value).ok()))
+                .collect(),
+        })
     }
 
     async fn list_children(

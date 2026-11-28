@@ -97,6 +97,7 @@ pub mod subagent_spawner;
 pub mod system_prompt;
 pub mod telemetry_sampler;
 pub mod thread_lifecycle;
+pub mod thread_usage;
 pub mod turn;
 pub mod vault;
 pub mod workspace_backup;

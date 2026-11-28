@@ -2208,6 +2208,25 @@
     "changeFailed": "无法更改分享设置，请重试。"
   },
   "chat": {
+    "usageBar": {
+      "title": "对话用量",
+      "turns": "{{turns}} 轮",
+      "steps": "{{steps}} 步",
+      "tokens": "{{tokens}} tok",
+      "tokPerSec": "{{tps}} tok/s",
+      "cacheHit": "缓存命中 {{hit}}%",
+      "context": "{{pct}}%",
+      "details": {
+        "model": "模型",
+        "input": "输入",
+        "output": "输出",
+        "cacheRead": "缓存读",
+        "cacheWrite": "缓存写",
+        "cacheHit": "缓存命中",
+        "tokensPerSec": "速率",
+        "context": "上下文"
+      }
+    },
     "artifactComments": {
       "sendFailed": "这些评论未能发送，仍在待发送中。",
       "message": {

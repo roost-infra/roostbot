@@ -359,6 +359,19 @@ impl ModelCatalog {
             .map(|entry| entry.model_id.as_str())
     }
 
+    /// 某个模型 key 的上下文窗口（`GET /threads/{id}/usage` 的分母）。
+    ///
+    /// 只回答"目录里这个模型有多大"，**不校验套餐 / 不要求 provider 密钥**：
+    /// 用量状态栏对一条历史线程也要能显示占比，不能因为用户当前套餐不够
+    /// 或密钥临时没配就变成未知。未知 key 返回 `None`（不是 0）。
+    #[must_use]
+    pub fn context_window(&self, key: &str) -> Option<u32> {
+        self.models
+            .iter()
+            .find(|entry| entry.key == key && entry.visible)
+            .map(|entry| entry.context_window)
+    }
+
     /// 清单里有没有这个模型 key（不看套餐 / 不要求 provider 密钥）。
     ///
     /// 子代理编辑用它校验 `model` 字段：这里只回答"这个 key 存在吗"，
