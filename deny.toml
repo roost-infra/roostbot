@@ -16,6 +16,9 @@ ignore = [
 version = 2
 allow = [
   "MIT",
+  # `borrow-or-share`（jsonschema → referencing 的依赖）用 MIT-0：
+  # 比 MIT 更宽松（去掉署名要求），OSI 认可，可商用/闭源分发。
+  "MIT-0",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "BSD-3-Clause",

@@ -12,3 +12,19 @@ updates:
     open-pull-requests-limit: 2
     groups:
       all: { patterns: ["*"] }
+    # 已知 breaking、需要专门适配的包：不让 dependabot 每周重开注定红的 PR。
+    # 专项 issue 修完后从这里删掉。
+    ignore:
+      # TFunction 签名收紧，约 30 处 TFn 需要集中改
+      - dependency-name: i18next
+      - dependency-name: react-i18next
+      # 动画 API + 视觉回归
+      - dependency-name: framer-motion
+      # 这三个一起升级，正好配合修 vitest 基线红
+      - dependency-name: jsdom
+      - dependency-name: "@testing-library/jest-dom"
+      - dependency-name: "@types/node"
+      # 阻塞在 rehype-katex peer 范围 / pnpm-workspace override
+      - dependency-name: katex
+      # 阻塞在重复类型副本（先统一 override 再升）
+      - dependency-name: mdast-util-from-markdown

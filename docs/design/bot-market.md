@@ -128,6 +128,9 @@ persona / skills / tools 复制成用户工作区里的一条 bot，目录之后
 `bot_id` 必须是当前用户自己的、且属于该工作区的 Bot：不存在 / 别人的 → 404
 `bot_not_found`，跨工作区 → 400 `bot_workspace_mismatch`。
 
+显式绑定的线程由 issue #57 的会话 system 注入身份段（name / role / persona，
+位于基础提示之后）；generic 线程没有身份段，system 与引入身份之前逐字节一致。
+
 ## 5. 测试
 
 - `bot_tool_names`：映射表、未知丢弃、全空兜底、修复幂等、每个模板映射后

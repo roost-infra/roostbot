@@ -517,7 +517,7 @@ mod tests {
                 summary.contains("2026-11-28T02:30:00.000Z"),
                 "数据时间必须带时区: {summary}"
             );
-            assert_eq!(content["artifact"]["type"], "market_quotes");
+            assert_eq!(content["artifact"]["type"], "quote");
         }
 
         assert_eq!(
@@ -592,7 +592,7 @@ mod tests {
         assert!(summary.contains("收 1680.50"), "{summary}");
         assert!(summary.contains("2025-10-01"), "{summary}");
         assert_eq!(
-            content["artifact"]["bars"].as_array().map(Vec::len),
+            content["artifact"]["ohlcv"].as_array().map(Vec::len),
             Some(2)
         );
         assert_eq!(

@@ -1,0 +1,60 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::unwrapMarketOverview / indexRows / sectorRows 与 InlineMarketCards.tsx，不是从后端生成）。`get_market_overview` 的 tool artifact：`type:\"market_overview\"`，旧的 `market_indices` / `sector_performance` artifact 原样嵌在 `indices` / `sectors` 下，卡片按 reader 的键读。",
+  "endpoint": "tool get_market_overview · content.artifact",
+  "source": "apps/web/src/pages/ChatAgent/components/charts/cardReaders.ts::unwrapMarketOverview / indexRows / sectorRows",
+  "required": {
+    "type": "market_overview",
+    "region": "us",
+    "date": "2026-11-28",
+    "as_of": "2026-11-28T02:30:00.000Z",
+    "stale": false,
+    "source": "upstream",
+    "indices": {
+      "type": "market_indices",
+      "indices": {
+        "GSPC": {
+          "name": "S&P 500",
+          "ohlcv": [
+            {
+              "date": "2026-11-28",
+              "open": 6850.0,
+              "high": 6860.0,
+              "low": 6830.0,
+              "close": 6845.2,
+              "volume": 1000
+            }
+          ],
+          "stats": {
+            "period_change_pct": -0.18,
+            "period_high": 6860.0,
+            "period_low": 6830.0
+          }
+        }
+      }
+    },
+    "sectors": {
+      "type": "sector_performance",
+      "sectors": []
+    },
+    "status": {
+      "data": {
+        "market": "open"
+      }
+    }
+  },
+  "optional": {
+    "$comment": "`indices.indices.*.tier` / `.freshness` / `.source` 由上游给就透传（reader 画 freshness badge）；`sectors.*` 没有上游接口，恒为空数组（reader hasSectors=false，不画板块块）。`date` 是卡片显示的那一场（优先取指数行自带的交易日，否则取信封 as_of 的当地日）；`requested_date` 只在请求的日期没有 session 时才有。",
+    "index_freshness": {
+      "tier": "realtime",
+      "freshness": {
+        "label": "live",
+        "measured": true,
+        "source": "fixture"
+      }
+    },
+    "known_gaps": {
+      "sectors": "行情工具读取的上游只有快照 / 日线 / market-status，没有板块接口：`sectors` 形状在、行数为 0。",
+      "index_ohlcv": "概览只取批量快照，所以每行是一根“当天 session”的 bar（开高低收 + 量来自快照），不是历史序列；`stats.period_change_pct` 就是快照的当日涨跌幅。"
+    }
+  }
+}

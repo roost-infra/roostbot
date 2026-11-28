@@ -325,6 +325,20 @@ fn bot_id_of(view: &Value) -> Uuid {
         .expect("bot_id 是 UUID")
 }
 
+/// `GET /threads/{id}` 里所有 `system_message` 的正文（按 seq 顺序）。
+fn system_messages(view: &Value) -> Vec<String> {
+    view["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["type"].as_str() == Some("system_message"))
+                .filter_map(|item| item["text"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ------------------------------------------------------------------ 表与视图
 
 /// 建 bot 时的新字段全部落库、全部回显；响应里没有内部列。
@@ -624,6 +638,108 @@ async fn workspace_thread_without_a_bot_id_stays_generic() {
             .any(|bot| bot_id_of(bot) == analyst_id),
         "analyst 仍然存在，只是没被选中"
     );
+}
+
+/// issue #57：Bot 身份进会话 system，且 `GET /threads/{id}` 能读到这条 system。
+///
+/// 验收：
+/// 1. 身份段含 name / role / persona，位置在基础提示之后；
+/// 2. 同一身份第二回合**不追加**——两次请求的 system 逐字节一致；
+/// 3. `PATCH /bots` 改 persona 只追加一条新 system，旧头部不变。
+#[tokio::test]
+async fn thread_system_message_exposes_the_bot_identity() {
+    let harness = Harness::new();
+    let workspace_id = harness.create_workspace(ALICE, "身份项目").await;
+    let analyst = harness
+        .create_bot(
+            ALICE,
+            json!({
+                "name": "风控分析师",
+                "persona": "你只做风控，先问清仓位。",
+                "workspace_id": workspace_id.to_string(),
+            }),
+        )
+        .await;
+    let bot_id = bot_id_of(&analyst);
+    // issue #61：普通新建对话不再自动绑 Bot；身份测试走**显式 bot_id** 入口。
+    let thread = harness
+        .seed_thread_with_bot(ALICE, workspace_id, Some(bot_id))
+        .await;
+
+    let (status, body) = harness.send_message(ALICE, thread).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    harness.wait_idle(thread).await;
+
+    let (status, view) = harness.get_thread(ALICE, thread).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["thread"]["bot_id"], bot_id.to_string(), "线程带身份");
+    let first = system_messages(&view);
+    assert_eq!(first.len(), 1, "同一身份只写一条会话 system");
+    assert!(
+        first[0].starts_with(&roostbot_api::system_prompt::base()),
+        "身份段在基础提示之后"
+    );
+    assert!(
+        first[0].contains("你的身份：风控分析师（analyst）"),
+        "{}",
+        first[0]
+    );
+    assert!(first[0].contains("你只做风控，先问清仓位。"));
+
+    // 第二回合：同一身份 → system 不追加、字节不变（前缀稳定）。
+    let (status, body) = harness.send_message(ALICE, thread).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    harness.wait_idle(thread).await;
+    let (_, view) = harness.get_thread(ALICE, thread).await;
+    assert_eq!(
+        system_messages(&view),
+        first,
+        "两次请求的会话 system 必须逐字节相同"
+    );
+
+    // 改 persona：下一回合只追加一条，旧头部逐字节不动（T8b）。
+    let (status, updated) = harness
+        .patch_bot(
+            ALICE,
+            &bot_id.to_string(),
+            json!({ "persona": "现在只做执行。" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["persona"], "现在只做执行。");
+    let (status, body) = harness.send_message(ALICE, thread).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    harness.wait_idle(thread).await;
+    let (_, view) = harness.get_thread(ALICE, thread).await;
+    let changed = system_messages(&view);
+    assert_eq!(changed.len(), 2, "persona 变化只追加一条");
+    assert_eq!(changed[0], first[0], "会话头部不能被改写");
+    assert!(changed[1].contains("现在只做执行。"), "{}", changed[1]);
+    assert!(!changed[1].contains("先问清仓位"));
+}
+
+/// 无 bot 的 legacy 线程：不注入身份段，system 字节与旧行为完全一致。
+#[tokio::test]
+async fn legacy_thread_system_has_no_identity_section() {
+    let harness = Harness::new();
+    let workspace_id = harness.create_workspace(ALICE, "没有分析师的地方").await;
+    let thread = harness.seed_thread(ALICE, workspace_id).await;
+
+    let (status, body) = harness.send_message(ALICE, thread).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
+    harness.wait_idle(thread).await;
+    assert_eq!(harness.thread_bot(thread).await, None, "没有身份");
+
+    let (status, view) = harness.get_thread(ALICE, thread).await;
+    assert_eq!(status, StatusCode::OK);
+    let system = system_messages(&view);
+    assert_eq!(system.len(), 1);
+    assert_eq!(
+        system[0],
+        roostbot_api::system_prompt::render(None),
+        "legacy 线程的 system 与引入身份之前的字节一致"
+    );
+    assert!(!system[0].contains("你的身份"));
 }
 
 /// issue #61：legacy 线程（`bot_id = null`）首次使用后仍然无身份，不盖章。
