@@ -1594,6 +1594,73 @@ mod tests {
         );
     }
 
+    /// 新迁进来的技能（dcf-model / sec-filing-review）走同一条注入路径：
+    /// 尾部那条临时消息里带着真实资产正文与它的 Availability 段。
+    #[tokio::test]
+    async fn newly_migrated_skills_inject_their_real_bodies() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let thread_id = ThreadId::now();
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("模型框架搭好了".to_owned()),
+            ..ModelResponse::default()
+        }]));
+        // 空工作区路径 = 直接命中编译期内置资产（与线上第一次发送同一状态）。
+        let skills = crate::message_skills::resolve(
+            std::path::Path::new("/nonexistent-skills-workspace"),
+            &["dcf-model".to_owned(), "sec-filing-review".to_owned()],
+        )
+        .expect("两个内置技能都可解析");
+        assert_eq!(skills.len(), 2);
+
+        start_with_skills(
+            &state,
+            thread_id,
+            "搭一个 DCF 框架",
+            1,
+            Vec::new(),
+            model.clone(),
+            skills,
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        let shape = wire_shape(&requests[0]);
+        assert_eq!(shape.len(), 2, "user 消息 + 技能临时消息: {shape:?}");
+        let injected = shape[1]["content"].as_str().expect("技能正文");
+        assert!(
+            injected.starts_with("<skill name=\"dcf-model\">"),
+            "{injected:.80}"
+        );
+        assert!(
+            injected.contains("# DCF Model Builder"),
+            "dcf-model 正文进来了"
+        );
+        assert!(injected.contains("<skill name=\"sec-filing-review\">"));
+        assert!(
+            injected.contains("# SEC Filing Review"),
+            "sec-filing-review 正文进来了"
+        );
+        assert!(
+            injected.contains("## Availability in this deployment"),
+            "迁移资产必须带着缺口说明进上下文"
+        );
+        assert!(injected.ends_with("</skill>"));
+
+        let stored = store.load(thread_id).await.expect("读线程");
+        assert!(
+            !stored.items.iter().any(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } => text.contains("<skill"),
+                ItemKind::SystemMessage { text } => text.contains("<skill"),
+                _ => false,
+            }),
+            "技能正文不进历史"
+        );
+    }
+
     /// 技能正文只在本轮请求里：历史尾部追加一条临时消息，items 里没有它。
     #[tokio::test]
     async fn skill_text_rides_only_the_current_turn() {
