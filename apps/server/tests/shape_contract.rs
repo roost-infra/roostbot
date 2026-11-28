@@ -20,8 +20,12 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::{AppState, ModelCatalog, router};
-use roostbot_core::{ComputerId, Env, Settings};
-use roostbot_store::{ComputerKind, NewComputer, NewPlugin, PluginManifest, ResourceTier};
+use roostbot_core::{ComputerId, Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
+use roostbot_protocol::Thread;
+use roostbot_protocol::item::ThreadSettings;
+use roostbot_store::{
+    ComputerKind, NewComputer, NewPlugin, NewSubAgent, PluginManifest, ResourceTier, SubAgentStatus,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -207,6 +211,66 @@ impl Harness {
             .as_str()
             .unwrap_or_else(|| panic!("Home 响应缺 owner_id: {home}"))
             .to_owned()
+    }
+
+    /// 直接种一条线程（带/不带父线程）。子代理是"父线程 + 登记行"，
+    /// 列表要非空行只能这么造（没有 `POST /subagents`）。
+    async fn seed_thread(&self, owner: &str, parent: Option<ThreadId>) -> ThreadId {
+        let id = ThreadId::now();
+        self.state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id,
+                    workspace_id: WorkspaceId::now(),
+                    title: Some("子代理".to_owned()),
+                    parent_thread_id: parent,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                owner,
+            )
+            .await
+            .expect("种线程");
+        id
+    }
+
+    /// 种一个**已结束**的子代理（父线程 + 子线程 + 登记行），返回子线程 id。
+    ///
+    /// `role` / `status` / `created_at` / `summary` 只有登记行有，所以行级形状
+    /// 必须靠它；不走引擎 spawner（这里只测 GET 的形状，不测运行行为）。
+    async fn seed_subagent(&self, owner: &str) -> (ThreadId, ThreadId, &'static str) {
+        let parent = self.seed_thread(owner, None).await;
+        let child = self.seed_thread(owner, Some(parent)).await;
+        let name = "sa-shapecontract";
+        self.state
+            .stores
+            .subagent
+            .register(
+                NewSubAgent {
+                    name,
+                    thread_id: child,
+                    parent_thread_id: parent,
+                    user_id: owner,
+                    parent_turn_id: TurnId::now(),
+                    depth: 1,
+                    role: Some("research"),
+                    run_id: RunId::now(),
+                    turn_id: TurnId::now(),
+                },
+                3,
+            )
+            .await
+            .expect("登记子代理");
+        self.state
+            .stores
+            .subagent
+            .finish(name, SubAgentStatus::Completed, Some("结论"))
+            .await
+            .expect("写终态");
+        (parent, child, name)
     }
 }
 
@@ -623,10 +687,9 @@ async fn automations_response_matches_fixture() {
     assert_fixture("automations", &body);
 }
 
-/// `GET /subagents`：**只锁能保证的顶层键**。前端要的 main/connectors/limits
-/// 等本批没实现，记录在 fixture 的 known_gaps（这是审计出的重大不一致）。
+/// `GET /subagents` 的**空数据路径**：新库没有子代理，数组为空但外壳键都在。
 #[tokio::test]
-async fn subagents_response_matches_fixture() {
+async fn subagents_empty_list_matches_fixture() {
     let harness = Harness::new();
     let (status, body) = harness.send("GET", "/api/v1/subagents", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -635,6 +698,50 @@ async fn subagents_response_matches_fixture() {
         Some(0),
         "新库里没有子代理: {body}"
     );
+    assert_fixture("subagents", &body);
+}
+
+/// `GET /subagents` 的**非空行**：前端 `SubagentView` 的字段逐项断言。
+///
+/// 空数组会让 fixture 的行断言空转，所以必须真种一行；`role` / `status` /
+/// `created_at` / `summary` 来自登记表，`instructions` 来自 `persona`。
+#[tokio::test]
+async fn subagents_response_matches_fixture() {
+    let harness = Harness::new();
+    let owner = harness.user_id().await;
+    let (parent, child, name) = harness.seed_subagent(&owner).await;
+
+    let (status, body) = harness.send("GET", "/api/v1/subagents", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["subagents"].as_array().map(Vec::len),
+        Some(1),
+        "种了一个子代理就必须列出一个: {body}"
+    );
+    let row = &body["subagents"][0];
+    assert_eq!(row["name"], json!(child.to_string()));
+    assert_eq!(row["thread_id"], json!(child.to_string()));
+    assert_eq!(row["parent_thread_id"], json!(parent.to_string()));
+    // 登记表事实：终态 / 角色 / 摘要 / 深度（线程列里没有这几项）。
+    assert_eq!(row["status"], json!("completed"));
+    assert_eq!(row["role"], json!("research"));
+    assert_eq!(row["depth"], json!(1));
+    assert_eq!(row["summary"], json!("结论"));
+    // dsalpha 的行字段：没有数据来源的按空值返回，不是 undefined。
+    assert_eq!(row["kind"], json!("custom"));
+    assert_eq!(row["edited"], json!(false));
+    assert_eq!(row["enabled"], json!(true));
+    assert_eq!(row["brokerages"], json!("off"));
+    assert_eq!(row["base"], Value::Null);
+    assert_eq!(row["tools"], json!([]));
+    assert_eq!(row["available_to"], json!([]));
+    assert_eq!(row["problems"], json!([]));
+    assert_eq!(row["file"], Value::Null);
+    // 服务端仍然能用线程 id 或短名字定位这一行。
+    let (status, _) = harness
+        .send("GET", &format!("/api/v1/subagents/{name}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "短名字仍可寻址");
     assert_fixture("subagents", &body);
 }
 

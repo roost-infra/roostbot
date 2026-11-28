@@ -83,18 +83,101 @@ fn normalize_limit(raw: Option<u32>) -> usize {
 /// `version` 是乐观并发的令牌：v1 的线程没有独立的版本列，用 `updated_at`
 /// 充当（PUT/DELETE 原样回传）。`description` / `persona` 存在
 /// `settings.metadata` 里（见 [`ThreadMetadata`]），没设置就是 `null`。
-fn subagent_view(thread: &Thread) -> Value {
+///
+/// # 对齐 dsalpha 的 `SubagentView`（`apps/web/.../api/subagents.ts`）
+///
+/// v1 的子代理是引擎派生的**线程**，没有 dsalpha 的 base/override 两层。这里
+/// 逐字段给出**能由现有数据推导**的值，其余保持空/null（不编造）：
+///
+/// - `kind = custom`、`base = null`：没有 base 定义可继承，`custom` 是前端词汇里
+///   唯一自洽的取值；
+/// - `edited = false` / `user_fields = []`：没有 override 行；
+/// - `instructions` 用 `persona`（v1 唯一可写的人格文本），没有就是空串；
+/// - `tools` / `preferred_*` / `available_to` 都是 `[]`：没有 per-subagent 配置列；
+/// - `connectors = false` / `brokerages = "off"` / `memory = false`：同上，且 v1
+///   明确不做券商；
+/// - `updated_by` / `updated_thread_*` / `file` = `null`：没有审计与文件背书；
+/// - `role` / `status` / `created_at` / `summary` 来自登记表（`subagents` 表），
+///   老线程（批次 9a 种下、没有登记行）为 `null`。
+fn subagent_view(thread: &Thread, record: Option<&SubAgentRecord>) -> Value {
     let metadata = thread.settings.metadata.as_ref();
+    let persona = metadata.and_then(|meta| meta.persona.clone());
     json!({
         "name": thread.id.to_string(),
         "thread_id": thread.id.to_string(),
         "parent_thread_id": thread.parent_thread_id.map(|parent| parent.to_string()),
         "title": thread.title,
         "description": metadata.and_then(|meta| meta.description.clone()),
-        "persona": metadata.and_then(|meta| meta.persona.clone()),
+        "persona": persona,
         "model": thread.settings.model,
         "version": thread.updated_at,
         "updated_at": thread.updated_at,
+        // 登记表才有的事实（深度 / 终态 / 角色 / 摘要 / 创建时间）。
+        "role": record.and_then(|record| record.role.clone()),
+        "status": record.map(|record| record.status.as_str()),
+        "depth": record.map(|record| record.depth),
+        "summary": record.and_then(|record| record.summary.clone()),
+        "created_at": record.map(|record| record.created_at.clone()),
+        // dsalpha `SubagentOrigin` / `SubagentView` 的目标形状。
+        "source": "custom",
+        "plugin": Value::Null,
+        "kind": "custom",
+        "edited": false,
+        "user_fields": [],
+        // v1 没有 instructions 列：persona 是子代理唯一的人格文本。
+        "instructions": persona.unwrap_or_default(),
+        "enabled": true,
+        "effort": Value::Null,
+        "tools": [],
+        "search_provider": Value::Null,
+        "search_depth": Value::Null,
+        "connectors": false,
+        "brokerages": "off",
+        "memory": false,
+        "preferred_connectors": [],
+        "preferred_skills": [],
+        "available_to": [],
+        "base": Value::Null,
+        "problems": [],
+        "updated_by": Value::Null,
+        "updated_thread_id": Value::Null,
+        "updated_thread_title": Value::Null,
+        "file": Value::Null,
+    })
+}
+
+/// `limits.max_custom`：v1 **没有**创建自定义子代理的接口（没有 `POST /subagents`，
+/// 子代理只由引擎派生），所以可以新建的自定义子代理上限是 0。前端据此禁用
+/// "新建"入口，而不是让用户点进去撞 404。
+const MAX_CUSTOM_SUBAGENTS: usize = 0;
+
+/// 顶层外壳的静态部分：`main` / `connectors` / `skills` / `brokerages` / `limits`。
+///
+/// 后端**没有** dsalpha 的 base/connector/skill/brokerage 目录，所以三个集合都
+/// 是空数组 / `connected: false`（诚实：不是"还没连"，是 v1 没有这个概念）；
+/// `limits` 复用本模块已有的上限常量。
+fn subagents_shell(state: &AppState) -> Value {
+    let default_model = state.catalog.default_key();
+    json!({
+        // 引擎自身跑的模型 = 模型目录的默认项；没有默认（空目录）就是 null。
+        "main": {
+            "model": (!default_model.is_empty()).then_some(default_model),
+            "effort": Value::Null,
+            "search_provider": Value::Null,
+            "search_depth": Value::Null,
+        },
+        // v1 的子代理不接受 preferred_connectors / preferred_skills：
+        // 给出候选名只会让前端以为可以选，实际 PUT 会 400 `unsupported_field`。
+        "connectors": [],
+        "skills": [],
+        // v1 明确不做券商（`features.brokerages = false`）。
+        "brokerages": { "connected": false },
+        "limits": {
+            "max_custom": MAX_CUSTOM_SUBAGENTS,
+            "description_max": DESCRIPTION_MAX,
+            // v1 没有 instructions 列：用 persona 的上限（同一段可写人格文本）。
+            "instructions_max_bytes": PERSONA_MAX,
+        },
     })
 }
 
@@ -162,11 +245,18 @@ pub async fn list_subagents(
         .thread
         .list_children(&principal.user_id, parent, normalize_limit(query.limit))
         .await?;
-    let subagents: Vec<Value> = children.iter().map(subagent_view).collect();
-    Ok(Json(json!({
-        "subagents": subagents,
-        "next_cursor": Value::Null,
-    })))
+    // 行里的 role/status/created_at 只有登记表有（线程没有这几列）：每行补一次
+    // `by_thread`。列表上限 50，且没有"按线程 id 批量取登记行"的存储接口；
+    // 老线程（批次 9a 没有登记行）会拿到 None，那几个字段就是 null。
+    let mut subagents = Vec::with_capacity(children.len());
+    for thread in &children {
+        let record = state.stores.subagent.by_thread(thread.id).await?;
+        subagents.push(subagent_view(thread, record.as_ref()));
+    }
+    let mut body = subagents_shell(&state);
+    body["subagents"] = Value::Array(subagents);
+    body["next_cursor"] = Value::Null;
+    Ok(Json(body))
 }
 
 /// `GET /api/v1/subagents/{name}`
@@ -175,11 +265,11 @@ pub async fn get_subagent(
     principal: Principal,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, stored, _) = owned_child(&state, &principal, &name).await?;
+    let (_, stored, record) = owned_child(&state, &principal, &name).await?;
     let thread = stored.thread.as_ref().ok_or_else(subagent_not_found)?;
     let model_messages = HistoryProjection::project(&stored.items, &ProjectionPolicy::default());
     Ok(Json(json!({
-        "subagent": subagent_view(thread),
+        "subagent": subagent_view(thread, record.as_ref()),
         "turns": turns_of(&stored).len(),
         "items": stored.items.len(),
         "context_messages": model_messages.len(),
@@ -195,10 +285,10 @@ pub async fn list_turns(
     principal: Principal,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, stored, _) = owned_child(&state, &principal, &name).await?;
+    let (_, stored, record) = owned_child(&state, &principal, &name).await?;
     let thread = stored.thread.as_ref().ok_or_else(subagent_not_found)?;
     Ok(Json(json!({
-        "subagent": subagent_view(thread),
+        "subagent": subagent_view(thread, record.as_ref()),
         "turns": turns_of(&stored),
     })))
 }
@@ -363,7 +453,11 @@ pub async fn update_subagent(
         .load_thread(thread_id)
         .await?
         .ok_or_else(subagent_not_found)?;
-    Ok((StatusCode::OK, Json(subagent_view(&updated))).into_response())
+    Ok((
+        StatusCode::OK,
+        Json(subagent_view(&updated, record.as_ref())),
+    )
+        .into_response())
 }
 
 /// 把 JSON 值解析成"可清除的文本"：`null` 或空白 → `None`；非字符串 → 400。
