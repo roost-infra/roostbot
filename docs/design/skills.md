@@ -1,7 +1,8 @@
 # 技能（Skills）：资产、列表合并、消息级注入
 
-本文回答四件事：内置技能**从哪来**、`GET /skills` **返回什么**、消息里的
-`skills: [...]` **怎么进上下文**、以及**新增一个技能要改哪里**。
+本文回答五件事：内置技能**从哪来**、`GET /skills` **返回什么**、消息里的
+`skills: [...]` **怎么进上下文**、模型**怎么按需取内置技能的正文**，以及
+**新增一个技能要改哪里**。
 
 配套阅读：`docs/design/skills-alignment.md`（用户级 / 工作区级技能与物化，T7a）、
 `docs/design/prefix-cache.md`（前缀缓存的不变量）、
@@ -276,7 +277,8 @@ user    <skill name="chart-annotation">        ← 本模块注入，只在这�
   尾部一条消息。下一轮这条消息不在历史里，所以下一轮的前缀 = 上一轮去掉技能尾部
   之后的部分 + assistant 回复，缓存仍然能命中到"用户那句话"为止。
 - 会话级技能**清单**（`skills_prompt`，每回合一条 system）不受本特性影响：
-  清单仍然只说"有哪些技能、正文用 read_file 读"，正文的按需注入由本特性承担。
+  清单仍然只说"有哪些技能、正文怎么取"（内置用 `load_skill`、工作区文件用
+  `read_file`，见 §4），正文的按需注入由本特性承担。
 
 ### 在跑线程
 
@@ -291,7 +293,82 @@ user    <skill name="chart-annotation">        ← 本模块注入，只在这�
 POST 最后一条 user 消息"），所以"retry 也接受 skills"是可选项，等这条路由落地时
 把 `skills` 一起带下去即可。
 
-## 4. 怎么新增一个内置技能
+## 4. 内置技能的发现与加载
+
+### 发现：清单里标「内置」
+
+会话 system 里的技能清单由 `conversation::turn_skill_prompt` 合并（T8b 的
+`sync_session_system` 每回合算一次）：
+
+```
+用户 DB（user 级） → 工作区 DB（workspace 级） → agent 自装（物化目录）
+        ↓ 同名遮住
+平台内置（PLATFORM_SKILLS，44 个）
+```
+
+- 平台内置项只贡献 `name + description`（description 来自资产 frontmatter），
+  模型因此至少**知道**有这些技能；
+- 同名时上层遮住内置项——与 `GET /skills` 的 shadow 语义完全一致：
+  工作区 > 用户 > platform，**停用的 DB 行也遮住**（"停用不是不存在"）；
+- `bots.skills` 非空时，清单与 `load_skill` 都按同一张白名单收窄；
+- 渲染时内置项带 `（内置）` 标记，清单头写明「内置技能没有工作区文件，用
+  `load_skill` 取正文；其余技能读 `.agents/skills/<name>/SKILL.md`」。
+
+内置技能**不物化**到 `.agents/skills`（见 `platform_skills` 的模块文档：进了
+物化目录会被清理逻辑当成"没有 DB 来源的目录"），所以清单是这个 bug 的
+唯一发现入口；正文只能走下面这条工具。
+
+### 加载：`load_skill(name)`
+
+实现：`crates/roostbot-tools/src/skills.rs`（工具与 `SkillCatalog` 窄接口）+
+`crates/roostbot-api/src/skill_catalog.rs`（三层解析）。
+
+```json
+{ "name": "market-watch" }
+```
+
+解析顺序（`ApiSkillCatalog::load`）：
+
+```
+<workspace>/.agents/skills/<name>/SKILL.md   ← 用户/工作区 DB 的物化产物 + agent 自装
+        ↓ 没有
+工作区 DB 行 → 用户 DB 行                     ← 回源 SkillStore（物化缺失时兜底）
+        ↓ 没有
+assets/skills/<name>/SKILL.md                ← 平台内置（编译进二进制）
+```
+
+- **返回正文**：磁盘/DB 用 `skills_sync::strip_frontmatter`，内置用
+  `PlatformSkill::body()`。frontmatter 是清单的元数据，不是给模型执行的指令；
+  工具输出就是模型读到的正文（与消息级注入同形）。
+- **未知名字明确报错**：`ToolError::NotFound` 的消息是
+  `unknown skill: <name>`，不静默返回空正文。
+- **停用行遮住内置**：命中停用 DB 行时返回 `skill disabled: <name>`，
+  **不回退**到内置版本（否则用户以为关掉了，模型还在按内置技能办事）。
+- **名字 = 路径段**：只允许字母、数字与 `. - _`（与 `routes::skills` 同一字符集），
+  非法名字是参数错误，不查磁盘。
+- **能力门禁**：`SkillToolsDeps::unavailable()` 时 `with_skill_tools` 原样返回
+  registry——没有技能解析能力的宿主（headless / 未装配技能存储）不会广告一条
+  必然失败的工具。`roostbot-api` 在线程/工作区读不到时也不注册。
+- 名字大小写不敏感；返回的 `name` 是规范名（磁盘目录名 / DB 行名 / 资产名）。
+
+### 测试
+
+- `skills_prompt::tests::platform_entries_are_marked_and_point_at_load_skill`：
+  清单里内置项带标记、头里有 `load_skill`；
+- `conversation::tests::session_system_lists_platform_skills_as_builtin`：
+  空工作区的新线程，system 里 44 个内置项一个不少；
+- `conversation::tests::user_skill_shadows_the_platform_entry`：同名用户技能遮住
+  内置项，其它内置项不受影响；
+- `skill_catalog::tests`：工作区文件 / DB / 平台三层各命中一次，未知名字返回
+  `None`（工具层翻成 `unknown skill`），停用遮住内置，白名单外不可加载，
+  非法名字拒绝；
+- `conversation::tests::load_skill_is_registered_for_a_workspace_turn` /
+  `load_skill_is_not_registered_without_a_workspace`：装配层真的把工具广告给模型，
+  工作区读不到时不广告；
+- `roostbot_tools::skills::tests`：工具返回正文原文、未知名字报
+  `unknown skill: <name>`、无技能服务时**不注册**。
+
+## 5. 怎么新增一个内置技能
 
 1. 写 `assets/skills/<name>/SKILL.md`：frontmatter 只有
    `name`（= 目录名）与 `description`（列表里显示，一行）。

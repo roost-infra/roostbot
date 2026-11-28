@@ -95,7 +95,7 @@ pub fn normalize_names(raw: Option<&[String]>) -> Result<Vec<String>, ApiError> 
 ///
 /// 与 `routes::skills::normalize_name` 同一套字符集，但这里**不**规范化大小写：
 /// 大小写不敏感是解析时的匹配规则，不是存储规则。
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= roostbot_store::MAX_SKILL_NAME_CHARS
         && name != "."
@@ -138,7 +138,7 @@ pub fn resolve(root: &Path, names: &[String]) -> Result<Vec<InjectedSkill>, ApiE
 /// 拼路径会把用户写的 `MORNING-NOTE` 当成规范名。目录数有上限（每个作用域 ≤ 100），
 /// 一次 `read_dir` 比"拼路径 + 再校正"更不容易出错；排序保证同名不同大小写的
 /// 目录（理论上不该有）也有确定答案。
-fn read_from_workspace(root: &Path, name: &str) -> Option<(String, String)> {
+pub(crate) fn read_from_workspace(root: &Path, name: &str) -> Option<(String, String)> {
     let dir = root.join(SKILLS_DIR);
     let mut candidates: Vec<String> = std::fs::read_dir(&dir)
         .ok()?
