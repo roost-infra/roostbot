@@ -15,6 +15,7 @@
 //! preview URL、磁盘/CPU 指标、后台会话、snapshot 编排、平台密钥。
 
 pub mod daytona;
+pub mod desktop;
 pub mod docker;
 /// 测试支撑：起在本机端口的假 Daytona 服务（回放响应 + 记录请求）。
 /// 只在测试里用，生产路径不要引用。
@@ -27,6 +28,9 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+pub use desktop::{
+    DesktopError, DesktopRegistry, DesktopRuntime, DesktopStatus, desktop_runtime_from_env,
+};
 pub use local::allow_local_exec_from_env;
 pub use roostbot_exec::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, PreviewProvider, PreviewUrl,

@@ -24,6 +24,7 @@ pub mod computers;
 pub mod contract;
 mod conversation;
 pub mod demo_model;
+pub mod desktop;
 pub mod error;
 pub mod frame_bus;
 mod images;

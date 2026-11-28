@@ -327,14 +327,17 @@ impl DaytonaClient {
         format!("{}{path}", self.base_url)
     }
 
-    fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
         self.http
             .request(method, url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Accept", "application/json")
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, ExecError> {
+    pub(crate) async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ExecError> {
         let response = request.send().await.map_err(|err| transport_error(&err))?;
         let status = response.status();
         if status.is_success() {
@@ -345,7 +348,10 @@ impl DaytonaClient {
         Err(http_error(code, &body))
     }
 
-    async fn send_json(&self, request: reqwest::RequestBuilder) -> Result<Value, ExecError> {
+    pub(crate) async fn send_json(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Value, ExecError> {
         let response = self.send(request).await?;
         if response.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(Value::Null);
@@ -426,7 +432,7 @@ impl DaytonaClient {
     }
 
     // 见 `daytona_api_client/api/sandbox_api.py:7442-7443`（GET /sandbox/{id}/toolbox-proxy-url）。
-    async fn toolbox_proxy_url(&self, id: &str) -> Result<String, ExecError> {
+    pub(crate) async fn toolbox_proxy_url(&self, id: &str) -> Result<String, ExecError> {
         let value = self
             .send_json(self.request(
                 reqwest::Method::GET,

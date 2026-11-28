@@ -141,19 +141,26 @@ name 合法（1..255，用户内唯一） → kind 在可用列表 → tier 被�
 
 **建行先落库**：`provider_ref` 还没有，但行必须有——否则起沙箱失败就没有账可查。
 
-### 3.3 桌面与浏览器（**v1 暂缓**）
+### 3.3 桌面与浏览器（第一批：会话 / 截图；WS 下一批）
 
 ```
-GET  /computers/{id}/desktop/sessions        桌面会话列表
-POST /computers/{id}/desktop/session         开会话 → {transport: "novnc"|"vnc-ws"|"screenshot", url, token}
-DELETE /computers/{id}/desktop/session/{sid} 关会话
-POST /computers/{id}/desktop/takeover        接管（踢掉旧会话）
-POST /computers/{id}/desktop/screenshot      截图
-POST /computers/{id}/browser-quality         浏览器画质档位
+GET  /computers/{id}/desktop/sessions        会话历史（最近 50 条，含已结束）
+POST /computers/{id}/desktop/session         开会话 {role} → {session_id, ticket, ws_url, transport, role}
+DELETE /computers/{id}/desktop/session/{sid} 关会话（end_reason="released"）
+POST /computers/{id}/desktop/takeover        接管（旧 control end_reason="taken_over"）
+POST /computers/{id}/desktop/screenshot      image/png（服务端 ≤2fps 缓存）
+POST /computers/{id}/browser-quality         浏览器画质档位（仍 501 desktop_unsupported）
 ```
 
-v1 一律返回 **501 `desktop_unsupported`**（不伪造 URL / 不返回空 base64），
-等 noVNC 与端口代理到位再做。这样前端可以据此隐藏入口。
+仲裁规则：`view` 可多条并存；`control` 每台机器同时至多一条（已有 → 409
+`desktop_control_busy`）；control 空置 10 分钟惰性结束（`idle_timeout`）。
+响应字段以 `apps/web/src/pages/Computers/desktopApi.ts` 为准：`DesktopSession`
+是 `{session_id, ticket, ws_url, transport, role}`，`DesktopSessionSummary` 是
+`{session_id, role, started_at, ended_at, end_reason}`。
+
+本批 `transport="screenshot"`、`ws_url=""`（noVNC / WS 在下一批；**不编一个连不上的地址**）。
+没有桌面能力的部署 / 机器（docker、local、ssh，或未配置桌面运行时）返回
+**501 `desktop_unavailable`**，前端据此隐藏入口；不伪造截图 / 空 base64。
 
 ### 3.4 SSH 自带机（`kind=ssh`）
 
@@ -189,7 +196,9 @@ GET  /computers/{id}/ssh                       该机器的连接信息（**不�
 | 删除时仍有工作区绑定 | 409 | `computer_has_workspaces`（带 `workspace_ids`） |
 | 容量不足（高档位扩不出来） | 503 | `insufficient_capacity` |
 | 供应商暂时不可用 | 503 | `provider_unavailable` |
-| 桌面能力未实现 | 501 | `desktop_unsupported` |
+| 桌面能力未实现（浏览器批次） | 501 | `desktop_unsupported` |
+| 没有桌面运行时 / 机器不支持桌面 | 501 | `desktop_unavailable` |
+| 已有 control 会话，需 takeover | 409 | `desktop_control_busy` |
 | host key 不一致 | 409 | `host_key_mismatch` |
 
 **所有 404 不区分"不存在"与"不是你的"**（不泄露存在性）。
@@ -279,7 +288,7 @@ alter table workspaces add column computer_id uuid references computers (compute
 4. `DELETE` 有工作区的机器 → 409 `computer_has_workspaces`
 5. `stop` 后 `start`：工作区文件仍在（挂卷未丢）
 6. `resource_tier=xlarge` + `kind=docker` → 400 `invalid_tier`
-7. `desktop/sessions` → 501 `desktop_unsupported`
+7. 无桌面运行时：`desktop/sessions` 回 200 空历史，`desktop/session` 回 501 `desktop_unavailable`
 8. `kind=ssh` 缺 `ssh` 字段 → 400；带 `ssh` 但 kind=docker → 400
 9. `always-on` 超过配额 → 409 `always_on_quota`
 10. `GET /computers/{id}` 响应里不含 `provider_ref` / `provider_config`
