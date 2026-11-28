@@ -86,6 +86,7 @@ async fn execute_code_bootstrap_can_import_the_overlay_tools_package() {
         // CI（Linux）曾报 ModuleNotFoundError: tools；把 overlay 的实际产物列出来，
         // 才能区分"没写出来"与"路径没进 sys.path"。
         let mut listing = String::new();
+        #[allow(clippy::format_push_string, clippy::items_after_statements)]
         fn walk(dir: &std::path::Path, prefix: &str, out: &mut String) {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return;
