@@ -11,6 +11,136 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// 工具的效果位集（issue #78）：并行 / 审批 / 审计 / 沙箱策略的**唯一来源**。
+///
+/// 为什么不再用两个独立布尔：新增工具时很容易只改一个、漏掉另一个。这里把
+/// "这个工具会做什么"标出来，三个派生结果由同一组位算出；未知/缺失按最保守
+/// （不可并行 + 需审批 + 全审计）处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolEffects(u16);
+
+impl ToolEffects {
+    /// 只读、无副作用（默认；并发安全）。
+    pub const READ_ONLY: Self = Self(1 << 0);
+    /// 写工作区（仍可能是并发的；是否审批看其它位）。
+    pub const WRITES_WORKSPACE: Self = Self(1 << 1);
+    /// 写宿主 / 工作区之外的机器状态。
+    pub const WRITES_HOST: Self = Self(1 << 2);
+    /// 访问网络。
+    pub const NETWORK: Self = Self(1 << 3);
+    /// 不可逆（发布、删除、对外发送…）。
+    pub const IRREVERSIBLE: Self = Self(1 << 4);
+    /// 需要与人/外部状态交互（有状态、不能与同回合其它调用并发）。
+    pub const INTERACTIVE: Self = Self(1 << 5);
+
+    /// 未知/未标注：最保守。不可并行、要审批、全审计。
+    pub const UNKNOWN: Self =
+        Self(Self::WRITES_HOST.0 | Self::IRREVERSIBLE.0 | Self::INTERACTIVE.0 | Self::NETWORK.0);
+
+    /// 空集（没有任何声明）。与 [`Self::READ_ONLY`] 不同：空集也按保守处理。
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// 能否与同回合其它调用并发。
+    ///
+    /// 交互型与不可逆动作一律串行；空集按保守处理（不可并行）。
+    #[must_use]
+    pub const fn supports_parallel(self) -> bool {
+        self.0 != 0 && !self.intersects(Self::INTERACTIVE) && !self.intersects(Self::IRREVERSIBLE)
+    }
+
+    /// 是否必须人工审批。写宿主 / 不可逆 / 交互型都要问；空集按保守处理。
+    #[must_use]
+    pub const fn requires_approval(self) -> bool {
+        self.0 == 0
+            || self.intersects(Self::WRITES_HOST)
+            || self.intersects(Self::IRREVERSIBLE)
+            || self.intersects(Self::INTERACTIVE)
+    }
+
+    /// 审计级别：危险动作全量，工作区写记录元数据，只读不额外记。
+    #[must_use]
+    pub const fn audit_level(self) -> AuditLevel {
+        if self.0 == 0
+            || self.intersects(Self::WRITES_HOST)
+            || self.intersects(Self::IRREVERSIBLE)
+            || self.intersects(Self::INTERACTIVE)
+        {
+            AuditLevel::Full
+        } else if self.intersects(Self::WRITES_WORKSPACE) {
+            AuditLevel::Metadata
+        } else {
+            AuditLevel::None
+        }
+    }
+
+    /// 对沙箱策略的要求。
+    #[must_use]
+    pub const fn sandbox_requirement(self) -> SandboxRequirement {
+        if self.0 == 0 || self.intersects(Self::WRITES_HOST) || self.intersects(Self::IRREVERSIBLE)
+        {
+            SandboxRequirement::DangerFullAccess
+        } else if self.intersects(Self::WRITES_WORKSPACE) || self.intersects(Self::NETWORK) {
+            SandboxRequirement::WorkspaceWrite
+        } else {
+            SandboxRequirement::None
+        }
+    }
+
+    /// 兼容旧工具：从两个布尔 + action kind 推一个位集。
+    #[must_use]
+    pub const fn from_legacy(parallel: bool, approval: bool) -> Self {
+        let mut bits = Self::READ_ONLY.0;
+        if approval {
+            bits |= Self::WRITES_HOST.0 | Self::IRREVERSIBLE.0;
+        }
+        if !parallel {
+            bits |= Self::INTERACTIVE.0;
+        }
+        Self(bits)
+    }
+}
+
+/// 审计级别（由 [`ToolEffects`] 派生）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditLevel {
+    None,
+    Metadata,
+    Full,
+}
+
+/// 沙箱策略要求（由 [`ToolEffects`] 派生）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxRequirement {
+    None,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
 /// 工具对模型暴露的签名。`parameters` 是 JSON Schema。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -175,7 +305,7 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
     /// 有共享可变状态、或要求"同回合按调用顺序执行"的工具必须返回 `false`——
     /// 引擎会把它放进写锁，既串行、又与并发批互斥。
     fn supports_parallel(&self) -> bool {
-        true
+        self.effects().supports_parallel()
     }
 
     /// 工具调用是否**必须**经过人工审批。
@@ -184,7 +314,7 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
     /// 插件工具按清单里的高危权限（`fs:write` / `exec` …）返回 `true`——
     /// 让"权限 → 审批"的判定跟着工具自己走，中间件不必背下插件名清单。
     fn requires_approval(&self) -> bool {
-        false
+        self.effects().requires_approval()
     }
 
     /// 这个工具产生的审批属于哪一类动作（[`roostbot_core::ActionKind`]）。
@@ -195,6 +325,14 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
     /// 而不是把工具名硬编码进名单。
     fn action_kind(&self) -> roostbot_core::ActionKind {
         roostbot_core::ActionKind::ToolApproval
+    }
+
+    /// 这个工具会做什么（issue #78）。默认只读；有副作用的工具覆盖它。
+    ///
+    /// 旧工具仍可覆盖 `supports_parallel` / `requires_approval`：快照会把
+    /// 位集与旧覆盖取并/与，保证行为矩阵不变（见 [`ToolSurface`]）。
+    fn effects(&self) -> ToolEffects {
+        ToolEffects::READ_ONLY
     }
 
     async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError>;
@@ -295,6 +433,7 @@ pub struct ToolSurface {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     parallel: BTreeMap<String, bool>,
     approval: BTreeMap<String, bool>,
+    effects: BTreeMap<String, ToolEffects>,
     action_kind: BTreeMap<String, roostbot_core::ActionKind>,
 }
 
@@ -319,6 +458,17 @@ impl ToolSurface {
             .iter()
             .map(|(name, tool)| (name.clone(), tool.requires_approval()))
             .collect();
+        let effects = tools
+            .iter()
+            .map(|(name, tool)| {
+                // 位集是唯一声明；旧覆盖（若有）折进来，保持现有行为矩阵。
+                let effects = tool.effects().union(ToolEffects::from_legacy(
+                    tool.supports_parallel(),
+                    tool.requires_approval(),
+                ));
+                (name.clone(), effects)
+            })
+            .collect();
         let action_kind = tools
             .iter()
             .map(|(name, tool)| (name.clone(), tool.action_kind()))
@@ -328,6 +478,7 @@ impl ToolSurface {
             tools,
             parallel,
             approval,
+            effects,
             action_kind,
         }
     }
@@ -347,7 +498,12 @@ impl ToolSurface {
     /// 本步的并行性判定。未知工具（不该出现）按串行处理，保证安全顺序。
     #[must_use]
     pub fn supports_parallel(&self, name: &str) -> bool {
-        self.parallel.get(name).copied().unwrap_or(false)
+        // 位集与旧覆盖取与：任一要求串行就串行。
+        self.effects
+            .get(name)
+            .copied()
+            .is_some_and(ToolEffects::supports_parallel)
+            && self.parallel.get(name).copied().unwrap_or(false)
     }
 
     /// 本步该工具是否**必须**审批（工具自己声明的，见 [`Tool::requires_approval`]）。
@@ -356,7 +512,33 @@ impl ToolSurface {
     /// 真正执行前会先因"不在工具面"报错。`ApprovalGate` 把它与守卫前缀**取或**。
     #[must_use]
     pub fn requires_approval(&self, name: &str) -> bool {
-        self.approval.get(name).copied().unwrap_or(false)
+        // 位集与旧覆盖取或：任一要求审批就问。
+        self.effects
+            .get(name)
+            .copied()
+            .is_some_and(ToolEffects::requires_approval)
+            || self.approval.get(name).copied().unwrap_or(false)
+    }
+
+    /// 本步工具的效果位集；未知工具按最保守处理。
+    #[must_use]
+    pub fn effects(&self, name: &str) -> ToolEffects {
+        self.effects
+            .get(name)
+            .copied()
+            .unwrap_or(ToolEffects::UNKNOWN)
+    }
+
+    /// 本步工具的审计级别（由位集派生）。
+    #[must_use]
+    pub fn audit_level(&self, name: &str) -> AuditLevel {
+        self.effects(name).audit_level()
+    }
+
+    /// 本步工具对沙箱策略的要求（由位集派生）。
+    #[must_use]
+    pub fn sandbox_requirement(&self, name: &str) -> SandboxRequirement {
+        self.effects(name).sandbox_requirement()
     }
 
     /// 本步该工具的动作分类（[`Tool::action_kind`]）；未知工具按 `tool_approval`。
@@ -457,5 +639,115 @@ mod tests {
         assert!(!surface.requires_approval("echo"));
         // 不在工具面里的名字不吓人：按"不需要"处理。
         assert!(!surface.requires_approval("nope"));
+    }
+
+    /// issue #78：位集 → 并行 / 审批 / 审计 / 沙箱策略 的表驱动测试。
+    #[test]
+    fn effects_drive_parallel_approval_audit_and_sandbox() {
+        for (effects, parallel, approval, audit, sandbox) in [
+            (
+                ToolEffects::READ_ONLY,
+                true,
+                false,
+                AuditLevel::None,
+                SandboxRequirement::None,
+            ),
+            (
+                ToolEffects::WRITES_WORKSPACE,
+                true,
+                false,
+                AuditLevel::Metadata,
+                SandboxRequirement::WorkspaceWrite,
+            ),
+            (
+                ToolEffects::WRITES_HOST,
+                true,
+                true,
+                AuditLevel::Full,
+                SandboxRequirement::DangerFullAccess,
+            ),
+            (
+                ToolEffects::IRREVERSIBLE,
+                false,
+                true,
+                AuditLevel::Full,
+                SandboxRequirement::DangerFullAccess,
+            ),
+            (
+                ToolEffects::INTERACTIVE,
+                false,
+                true,
+                AuditLevel::Full,
+                SandboxRequirement::None,
+            ),
+            (
+                ToolEffects::NETWORK.union(ToolEffects::READ_ONLY),
+                true,
+                false,
+                AuditLevel::None,
+                SandboxRequirement::WorkspaceWrite,
+            ),
+        ] {
+            assert_eq!(effects.supports_parallel(), parallel, "{effects:?}");
+            assert_eq!(effects.requires_approval(), approval, "{effects:?}");
+            assert_eq!(effects.audit_level(), audit, "{effects:?}");
+            assert_eq!(effects.sandbox_requirement(), sandbox, "{effects:?}");
+        }
+        // 未知/空集：最保守。
+        for effects in [ToolEffects::UNKNOWN, ToolEffects::empty()] {
+            assert!(!effects.supports_parallel());
+            assert!(effects.requires_approval());
+            assert_eq!(effects.audit_level(), AuditLevel::Full);
+        }
+    }
+
+    /// 未知工具（不在快照里）：`effects()` 回最保守；审批判定仍按旧约定
+    /// （不在工具面 → 不审批，执行前会先报"不在本步工具面"）。
+    #[test]
+    fn unknown_surface_tool_is_conservative() {
+        let surface = ToolSurface::default();
+        assert!(!surface.supports_parallel("missing"));
+        assert_eq!(surface.effects("missing"), ToolEffects::UNKNOWN);
+        assert!(!surface.requires_approval("missing"));
+        assert_eq!(surface.audit_level("missing"), AuditLevel::Full);
+        assert_eq!(
+            surface.sandbox_requirement("missing"),
+            SandboxRequirement::DangerFullAccess
+        );
+    }
+
+    /// 旧覆盖（supports_parallel=false / requires_approval=true）必须折进位集，
+    /// 行为矩阵不变。
+    #[test]
+    fn legacy_overrides_still_win() {
+        #[derive(Debug)]
+        struct Legacy;
+
+        #[async_trait]
+        impl Tool for Legacy {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::from_schema::<EchoArgs>("legacy", "旧覆盖")
+            }
+            fn supports_parallel(&self) -> bool {
+                false
+            }
+            fn requires_approval(&self) -> bool {
+                true
+            }
+            async fn call(
+                &self,
+                _ctx: &ToolCtx,
+                _args: serde_json::Value,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::text("ok"))
+            }
+        }
+
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(Legacy));
+        let surface = registry.surface();
+        assert!(!surface.supports_parallel("legacy"));
+        assert!(surface.requires_approval("legacy"));
+        assert_eq!(surface.audit_level("legacy"), AuditLevel::Full);
     }
 }
