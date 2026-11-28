@@ -273,6 +273,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/usage"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/runs/{run_id}"
   },
   {

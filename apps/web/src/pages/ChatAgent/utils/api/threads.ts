@@ -3,7 +3,7 @@
  */
 import { api, type RequestConfig } from '@/api/client';
 import { authSessionCheck } from '@/lib/authResets';
-import type { Thread, ThreadShareStatus } from '@/types/api';
+import type { Thread, ThreadShareStatus, ThreadUsage } from '@/types/api';
 import type { WakeupCancelResponse, WakeupsResponse } from '@/types/wakeups';
 import type { CommandStopResponse, CommandsResponse } from '@/types/commands';
 
@@ -77,6 +77,17 @@ export async function createThreadWithTitle(opts: {
 export async function getThread(threadId: string): Promise<Thread> {
   if (!threadId) throw new Error('Thread ID is required');
   const { data } = await api.get<Thread>(`/api/v1/threads/${threadId}`);
+  return data;
+}
+
+/**
+ * The thread's aggregate usage: turns / steps / token totals / cache hit /
+ * tok-s / context occupancy. Read once when a thread opens and again when a
+ * turn ends; the status line above the composer renders it.
+ */
+export async function getThreadUsage(threadId: string): Promise<ThreadUsage> {
+  if (!threadId) throw new Error('Thread ID is required');
+  const { data } = await api.get<ThreadUsage>(`/api/v1/threads/${threadId}/usage`);
   return data;
 }
 

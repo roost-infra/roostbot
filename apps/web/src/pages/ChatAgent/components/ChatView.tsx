@@ -76,6 +76,7 @@ import { LinkActionsContext } from '../contexts/LinkActionsContext';
 import type { BrowserUse } from '../session/stream/browserUse';
 import { RouteLeaveGuardContext } from '../contexts/RouteLeaveGuardContext';
 import SubagentStatusBar from './SubagentStatusBar';
+import { ThreadUsageBar } from './ThreadUsageBar';
 import TodoDrawer from './TodoDrawer';
 import { ComposerTray, ReconnectingChip, TrayDock } from './chatView/ComposerTray';
 import { ThreadBotChip } from './chatView/ThreadBotChip';
@@ -1800,6 +1801,14 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
                     {/* At a file's foot the transcript is out of view, so the
                         turn's progress comes along with the composer. */}
                     {composerDock.docked && <DockTurnStatus running={isLoading} messages={messages} />}
+                    {/* Thread usage line: turns / steps / tok-s / cache / context,
+                        above the composer. Reads once on open, refreshes when the
+                        turn settles — never polls, and hides itself with no data. */}
+                    <ThreadUsageBar
+                      threadId={panelThreadId ?? null}
+                      isRunning={isLoading}
+                      isActive={isActive ?? true}
+                    />
                     {/* One row: the drawer is a tab tucked under the composer's top
                         edge, so no status row may come between them, and the
                         parent's sibling gap must not either. */}

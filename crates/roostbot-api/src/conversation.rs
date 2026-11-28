@@ -1536,6 +1536,7 @@ mod tests {
             cache_read_tokens: 900,
             cache_write_tokens: 34,
             estimated: false,
+            ..Usage::default()
         };
         tracing::subscriber::with_default(subscriber, || {
             log_turn_end(RunId::now(), TurnStatus::Completed, &usage);

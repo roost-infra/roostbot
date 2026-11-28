@@ -5,7 +5,7 @@
 import { queryOptions } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/queryKeys';
 import type { ThreadsResponse } from '@/types/api';
-import { getThread, getThreadShareStatus, getWorkspaceThreads } from './api';
+import { getThread, getThreadShareStatus, getThreadUsage, getWorkspaceThreads } from './api';
 
 /**
  * One thread, read to learn its workspace on a direct link. No retry: the chat
@@ -16,6 +16,21 @@ export function threadDetailQuery(threadId: string) {
   return queryOptions({
     queryKey: queryKeys.threads.detail(threadId),
     queryFn: () => getThread(threadId),
+    retry: false,
+  });
+}
+
+/**
+ * A thread's aggregate usage for the composer status line. `staleTime: 0` so a
+ * mounted view reads it again when it remounts (a thread switch back), and the
+ * bar itself refetches when a turn settles; there is no interval.
+ */
+export function threadUsageQuery(threadId: string | null | undefined) {
+  return queryOptions({
+    queryKey: queryKeys.threads.usage(threadId ?? ''),
+    queryFn: () => getThreadUsage(threadId ?? ''),
+    enabled: !!threadId && threadId !== '__default__',
+    staleTime: 0,
     retry: false,
   });
 }

@@ -186,4 +186,31 @@ impl RunRepo {
         .await?;
         Ok(row.map(|(id,)| RunId::from_uuid(id)))
     }
+
+    /// 线程用量聚合的输入：回合数 + 每个 run 的 `usage`（按开始时间升序）。
+    ///
+    /// 回合数只数 `turn_id is not null` 的行：`begin_run` 先落一行 running，
+    /// 准入失败（429）留下的行没有 `TurnStarted`，不是回合；把它们算进去
+    /// 会让 UI 的"轮数"比历史里的 turns 多。
+    ///
+    /// 用量列按**原值**返回，不在这里解析：旧行可能没有 `steps` / `model_ms`，
+    /// 解析与缺省交给 [`roostbot_core::Usage`] 的 `serde(default)`。
+    pub async fn thread_usage_rows(
+        pool: &PgPool,
+        thread_id: ThreadId,
+    ) -> Result<(i64, Vec<Option<serde_json::Value>>), sqlx::Error> {
+        let turns: i64 = sqlx::query_scalar(
+            "select count(*) from runs where thread_id = $1 and turn_id is not null",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_one(pool)
+        .await?;
+        let usages: Vec<Option<serde_json::Value>> = sqlx::query_scalar(
+            "select usage from runs where thread_id = $1 order by started_at asc, id asc",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_all(pool)
+        .await?;
+        Ok((turns, usages))
+    }
 }

@@ -781,6 +781,28 @@ export interface ThreadsResponse {
   offset: number;
 }
 
+/**
+ * `GET /api/v1/threads/{id}/usage` — the composer's usage status line.
+ *
+ * A ratio is null when its denominator is unknown (no runs yet, an old run
+ * with no timing, or a model whose context window the catalog doesn't know),
+ * never 0 — the line hides itself rather than claim "0% cache hit".
+ */
+export interface ThreadUsage {
+  turns: number;
+  steps: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cache_hit_ratio: number | null;
+  tokens_per_sec: number | null;
+  context_window: number;
+  context_used_tokens: number;
+  context_used_pct: number | null;
+  model: string | null;
+}
+
 export interface DeleteThreadResponse {
   success: boolean;
   thread_id: string;
