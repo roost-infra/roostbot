@@ -42,6 +42,20 @@
 //!
 //! 这样同一份代码在有上游的部署里显示行情 / 新闻 / 市场 / 研究入口，在没有
 //! 上游的部署里全部隐藏——不用改代码，也不用让用户点进一个必然 503 的页面。
+//!
+//! ## 配置驱动的默认值（issue #37）
+//!
+//! `connected_apps` 的接口与前端都已落地，默认值取决于这台部署有没有配
+//! `ROOSTBOT_CONNECTED_APPS_BASE_URL`：
+//!
+//! ```text
+//! enabled = PUT 覆盖 ?? (base_url.is_some())
+//! ```
+//!
+//! 它**不是** [`Capability`]：能力位是硬门禁，用户覆盖打不开；这里算出的是
+//! "没写过覆盖时的默认值"，覆盖仍然优先——没配上游的部署也能用
+//! `PUT /api/v1/features/connected_apps` 先把入口打开做调试（路由本身仍会
+//! 503 `integration_unconfigured`，不会假装成功）。
 
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
@@ -263,11 +277,14 @@ const FEATURES: &[FeatureDef] = &[
         enabled: false,
         capability: None,
     },
+    // 代码已实现（`routes/connected_apps.rs` + 前端 `/apps`）。默认值由
+    // [`default_enabled`] 按部署配置算：配了上游才默认开；`PUT` 覆盖仍可
+    // 强制开 / 关（调试用）。
     FeatureDef {
         key: "connected_apps",
         label: "Connected apps",
         description: "Connect third-party SaaS accounts through the integrations proxy.",
-        enabled: false,
+        enabled: true,
         capability: None,
     },
     FeatureDef {
@@ -350,7 +367,8 @@ fn is_known(key: &str) -> bool {
     FEATURES.iter().any(|feature| feature.key == key)
 }
 
-/// 某个开关的**当前请求值**（静态默认 || 进程内覆盖），**不含部署能力位**。
+/// 某个开关的**当前请求值**（静态默认 || 进程内覆盖），**不含部署能力位**，
+/// 也不含 [`default_enabled`] 里按配置算出的默认值（那需要 `AppState`）。
 ///
 /// 给"运行时要不要把某块能力接进工具面"这类判定用（目前只有 `browser` 的 MCP
 /// 注册）。HTTP 响应的 `enabled` 仍由 [`features`] 计算——那里还要乘上能力位。
@@ -378,12 +396,34 @@ pub(crate) fn test_override(key: &str, enabled: Option<bool>) -> Option<bool> {
     }
 }
 
+/// 没写过用户覆盖时，这条开关默认开不开。
+///
+/// 清单里的 `enabled` 是编译期常量（"代码已实现"），但有的开关还取决于这台
+/// 部署的配置：`connected_apps` 的入口只在配了
+/// `ROOSTBOT_CONNECTED_APPS_BASE_URL` 后才有意义（否则点进去必然 503）。
+/// 所以默认值在这里按 `state` 算。
+///
+/// 与 [`Capability`] 的区别：能力位是硬门禁，用户覆盖打不开；这里算出的只是
+/// 默认值，`PUT` 写的覆盖仍然优先（issue #37：没配上游时也能先打开做调试）。
+fn default_enabled(feature: &FeatureDef, state: &AppState) -> bool {
+    match feature.key {
+        "connected_apps" => state
+            .settings
+            .integrations
+            .connected_apps
+            .base_url
+            .is_some(),
+        _ => feature.enabled,
+    }
+}
+
 /// 当前生效的开关列表：静态清单 + 进程内覆盖 + **部署能力**。
 ///
-/// `enabled = (覆盖 ?? 静态) && capability_ok`：上游没配时，用户把 `market`
-/// 打开也没用——打开只会让前端发起必然 503 的调用，所以能力位是硬门禁，
-/// 覆盖不能把它掰开。`user_override` 仍如实回显写过的值（那是"用户想要什么"，
-/// 与"这台部署给不给"是两件事）。
+/// `enabled = (覆盖 ?? 默认) && capability_ok`：默认值一般是静态 `enabled`，
+/// `connected_apps` 例外（见 [`default_enabled`]）。上游没配时，用户把
+/// `market` 打开也没用——打开只会让前端发起必然 503 的调用，所以能力位是
+/// 硬门禁，覆盖不能把它掰开。`user_override` 仍如实回显写过的值（那是
+/// "用户想要什么"，与"这台部署给不给"是两件事）。
 ///
 /// `gate` / `min_tier` / `tradeoffs` 没有对应概念，按诚实子集给出
 /// `"none"` / `null` / `null`；`user_override` 只反映真的写过的覆盖。
@@ -393,7 +433,7 @@ fn features(state: &AppState) -> Vec<Value> {
         .iter()
         .map(|feature| {
             let override_value = overrides.get(feature.key).copied();
-            let requested = override_value.unwrap_or(feature.enabled);
+            let requested = override_value.unwrap_or_else(|| default_enabled(feature, state));
             let capability_ok = feature.capability.is_none_or(|cap| cap.available(state));
             json!({
                 "key": feature.key,
@@ -475,10 +515,21 @@ mod tests {
         AppState::builder(test_settings(market_base_url, market_disabled), None).build()
     }
 
-    fn is_enabled(list: &[Value], key: &str) -> bool {
+    /// 只配了连接应用上游（其余集成保持默认）的部署。
+    fn connected_apps_state(base_url: Option<&str>) -> AppState {
+        let mut settings = test_settings(None, false);
+        settings.integrations.connected_apps.base_url = base_url.map(str::to_owned);
+        AppState::builder(settings, None).build()
+    }
+
+    fn entry<'a>(list: &'a [Value], key: &str) -> &'a Value {
         list.iter()
             .find(|feature| feature["key"] == key)
-            .unwrap_or_else(|| panic!("清单里缺少 {key}"))["enabled"]
+            .unwrap_or_else(|| panic!("清单里缺少 {key}"))
+    }
+
+    fn is_enabled(list: &[Value], key: &str) -> bool {
+        entry(list, key)["enabled"]
             .as_bool()
             .expect("enabled 必须是布尔")
     }
@@ -493,7 +544,6 @@ mod tests {
             "oauth",
             "claude_code",
             "claude_code_runtime",
-            "connected_apps",
             "orders",
             "insights",
             "calendar",
@@ -514,6 +564,8 @@ mod tests {
             "news",
             "research",
             "brokerages",
+            // 代码已实现；默认值由部署是否配了上游决定（见 connected_apps 用例）。
+            "connected_apps",
         ] {
             assert!(find(implemented).enabled, "{implemented} 应作为 true 列出");
         }
@@ -655,6 +707,46 @@ mod tests {
             .lock()
             .expect("能力开关锁未被毒化")
             .remove("market");
+    }
+
+    /// issue #37：`connected_apps` 的默认值 = 这台部署配了上游；
+    /// 覆盖仍然双向优先（调试时可以强行打开 / 关闭）。
+    #[test]
+    fn connected_apps_defaults_to_whether_the_upstream_is_configured() {
+        let _serial = TEST_OVERRIDE_LOCK.lock().expect("覆盖表测试锁未被毒化");
+        assert!(
+            test_override("connected_apps", None).is_none(),
+            "用例开始时应无覆盖"
+        );
+        assert_eq!(
+            find("connected_apps").capability,
+            None,
+            "配置默认值不是硬门禁：覆盖仍优先"
+        );
+
+        // 没配上游：默认关。
+        let off = features(&connected_apps_state(None));
+        assert!(!is_enabled(&off, "connected_apps"), "未配置上游应为 false");
+        assert!(entry(&off, "connected_apps")["user_override"].is_null());
+
+        // 配了上游：默认开。
+        let on = features(&connected_apps_state(Some("https://composio.test")));
+        assert!(is_enabled(&on, "connected_apps"), "配置上游后应为 true");
+        assert!(entry(&on, "connected_apps")["user_override"].is_null());
+
+        // 覆盖可以关掉（即使配了上游）。
+        test_override("connected_apps", Some(false));
+        let forced_off = features(&connected_apps_state(Some("https://composio.test")));
+        assert!(!is_enabled(&forced_off, "connected_apps"), "覆盖可强制关闭");
+        assert_eq!(entry(&forced_off, "connected_apps")["user_override"], false);
+
+        // 覆盖也可以强行打开（没配上游的调试路径）。
+        test_override("connected_apps", Some(true));
+        let forced_on = features(&connected_apps_state(None));
+        assert!(is_enabled(&forced_on, "connected_apps"), "覆盖可强制打开");
+        assert_eq!(entry(&forced_on, "connected_apps")["user_override"], true);
+
+        test_override("connected_apps", None);
     }
 
     #[test]
