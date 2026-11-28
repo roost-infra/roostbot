@@ -6,6 +6,8 @@
 
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::http::request::Parts;
 
 use crate::ApiError;
@@ -30,7 +32,21 @@ fn bearer_token(parts: &Parts) -> Option<&str> {
 /// 为什么不是一个"dev 模式自动放行"：`ROOSTBOT_ENV` 的默认值就是 dev，自动放行会让
 /// 所有既有的 401 断言与真实部署的边界一起失效。显式开关意味着**只有你主动打开它**
 /// 才有匿名入口，而且它在生产环境仍可用（运维不该靠 env 名字保护鉴权）。
+static LOCAL_ANONYMOUS: AtomicBool = AtomicBool::new(false);
+
+/// `roostbot web` 只有一个本机用户；显式打开匿名主体，避免本地 UI 还要登录。
+///
+/// 只应在绑定 `127.0.0.1` 的本地模式下调用；它不会改变正式服务的行为。
+pub fn enable_local_anonymous() {
+    LOCAL_ANONYMOUS.store(true, Ordering::Relaxed);
+}
+
 fn dev_anonymous() -> Option<Principal> {
+    if LOCAL_ANONYMOUS.load(Ordering::Relaxed) {
+        return Some(Principal {
+            user_id: "user-local".to_owned(),
+        });
+    }
     let enabled = std::env::var("ROOSTBOT_DEV_NO_AUTH")
         .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);

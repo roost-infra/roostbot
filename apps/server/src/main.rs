@@ -47,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
         settings.database_url = None;
         settings.data_dir = data_dir.clone();
         roostbot_api::state::set_sqlite_path(Some(data_dir.join("roostbot.sqlite")));
+        roostbot_api::auth::enable_local_anonymous();
         local_web_dir = Some(default_web_dir());
     }
     // vault 加密：非 dev 环境没有 `ROOSTBOT_VAULT_KEY` 就**启动失败**（fail closed），
