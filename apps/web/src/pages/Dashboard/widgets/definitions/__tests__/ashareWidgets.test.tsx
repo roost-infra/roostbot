@@ -1,13 +1,19 @@
+// @vitest-environment jsdom
 /**
  * The A-share widgets' four states, asserted on the pure views (ADR 0019 §6):
  * a widget must render its content, say "empty" without drawing blanks, say
  * "error" with a way to retry, and keep its content up with the print time when
  * the data is stale — never a blank card.
  */
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { cleanup, render, screen, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import type { ReactElement } from 'react';
+
+import '@/test/domEnv';
+import i18n, { initI18n } from '@/i18n';
+import enUS from '@/locales/en-US.json';
+import zhCN from '@/locales/zh-CN.json';
 
 import { AshareIndicesView } from '../AshareIndicesWidget';
 import type { AshareIndicesViewProps } from '../AshareIndicesWidget';
@@ -19,6 +25,15 @@ import { AshareHealthView } from '../AshareHealthWidget';
 import type { AshareHealthViewProps } from '../AshareHealthWidget';
 import type { AshareHealth } from '../../../utils/ashare';
 import type { WatchlistRow } from '../../../hooks/useWatchlistData';
+
+beforeAll(async () => {
+  // The repo's vitest setup is not wired into a config yet; hand this file both
+  // catalogs so `t()` returns real strings (same pattern as the Knowledge tests).
+  await initI18n({ 'en-US': { translation: enUS }, 'zh-CN': { translation: zhCN } });
+  await i18n.changeLanguage('en-US');
+});
+
+afterEach(cleanup);
 
 function renderView(ui: ReactElement) {
   return render(<MemoryRouter>{ui}</MemoryRouter>);

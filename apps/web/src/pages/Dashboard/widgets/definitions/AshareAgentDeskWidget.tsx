@@ -12,7 +12,7 @@
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
 import { ArrowUpRight, LayoutDashboard } from 'lucide-react';
-import { relativeTime, shortMonthDay } from '@/lib/format';
+import { relativeTime } from '@/lib/format';
 import { useLocale } from '@/hooks/useLocale';
 import { useNow } from '@/hooks/useNow';
 import { registerWidget } from '../framework/WidgetRegistry';
