@@ -524,3 +524,31 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 | Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 |
 
 本机没有 docker daemon / Daytona 凭据，以上三项**未实测**。
+## 13. Provider conformance suite（issue #74）
+
+`crates/roostbot-sandbox/tests/conformance.rs`：同一套断言语义跑所有 provider。
+
+| 用例 | 断言 |
+|---|---|
+| create 幂等 | 重复 create 返回同一 handle |
+| state | Ready |
+| exec | stdout / 非零 exit / cwd / 显式 env |
+| 超时 | `sleep 5` + 200ms → `ExecError::Timeout` |
+| 文件 | write → read → list |
+| 路径逃逸 | 策略型 provider 对工作区外写入返回 `Denied` |
+| 能力探测 | `supported_kinds` 含自身；无 preview 就是 `None`（不伪造 URL） |
+
+运行：
+
+```bash
+cargo test -p roostbot-sandbox --test conformance                 # CI：fake 必跑
+ROOSTBOT_TEST_LOCAL=1 cargo test -p roostbot-sandbox --test conformance -- --ignored local
+ROOSTBOT_TEST_DOCKER=1 ROOSTBOT_TEST_DOCKER_IMAGE=alpine:3.20 \
+  cargo test -p roostbot-sandbox --test conformance -- --ignored docker
+ROOSTBOT_TEST_DAYTONA=1 ROOSTBOT_DAYTONA_API_KEY=... \
+  cargo test -p roostbot-sandbox --test conformance -- --ignored daytona
+```
+
+SSH provider 的 conformance 用例在 #76 合并后补（#74 分支基于 main，不能引用
+未合并的 `ssh` 模块）；届时复用同一套 `run_case`，gate 用
+`ROOSTBOT_TEST_SSH=1`。
