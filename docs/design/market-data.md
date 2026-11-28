@@ -26,6 +26,7 @@
 | `GET /snapshots/stocks`、`/snapshots/indexes` | ✅ `stock/get` 批量（并发逐 symbol） |
 | `GET /snapshots/stocks/{symbol}` | ✅ 单行（契约要求直接回一行，不包 `snapshots`） |
 | `GET /intraday/{stocks\|indexes}/{symbol}` | ✅ `trends2/get`（1 分钟，按 `interval` 聚合） |
+| `GET /details/{stocks\|indexes}/{symbol}?limit=` | ✅ `details/get`（pushguest，逐笔成交；`limit` 默认 20、上限 100） |
 | `GET /daily/{stocks\|indexes}/{symbol}` | ✅ `kline/get`（`klt=101`，按 `from`/`to` 过滤） |
 | `GET /bars/{instrument}` | ✅ `kline/get`（schema → `klt`；4h 由 60m 聚合） |
 | `GET /search/stocks` | ✅ `suggest/get` |
@@ -59,6 +60,8 @@
 - 搜索：`{query, results, count}`
 - 市场状态：`{market, afterHours, earlyHours, serverTime, timezone, exchanges, cn}`
 - 名称：`{names: {SYM: 名称}, count}`
+- 逐笔：`{symbol, as_of, count, volume_unit, details: [{time, time_iso, price, volume, side}]}`
+  （与快照同一套"对象摊平"信封，直接放在顶层）
 
 ### 时间字段
 
@@ -152,6 +155,25 @@
 - 按 `interval` 聚合：每个交易日从开盘起每 N 根合并（5m/15m/30m/1h/4h）。
   按交易日计数而不是按整点对齐，避免美股 09:30 开盘时第一根只剩半小时。
 
+### 4.5 逐笔成交（`details/get`）
+
+`GET https://pushguest.eastmoney.com/api/qt/stock/details/get?timil=1&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&fltt=2&ut=<公开 token>&pn=1&pz=<limit>&po=1&secid=<secid>`
+
+- `timil=1` 必传：不带它（或改用 `push2his`）时收盘后 `details` 是空数组。
+- `po=1` 是**最新在前**；本服务解析后按 `time` **升序**返回（图表 / 表格按正序读）。
+- `pz` 实测上限 100（150 起返回 0 条），所以 `limit` 夹在 `1..=100`，默认 20。
+- 每行是 `时间,价格,成交量,笔数,方向`：
+  - `时间` 只有 `HH:MM:SS`，**永远是北京时间**（美股 `22:30` = 美东开盘）；
+  - `价格` 已经按 `decimal` 格式化（`fltt=2`），**不再除 `10^f59`**；
+  - `成交量`：A 股是**手**，美股 / 港股是**股** → 响应里的 `volume_unit` 是
+    `lot` / `share`；
+  - `方向`：`1` 卖盘（`side: "sell"`）、`2` 买盘（`"buy"`）、`4` 中性（集合竞价，
+    `"neutral"`），其它值省略 `side`。
+- `time` 是 Unix 毫秒；**日期锚点**是同一标的快照的 `f86`（行情时间）：
+  在"锚点当天 ±1 天"里取不晚于锚点（+2 分钟容差）的那一天。这样周末（锚点仍是
+  上一个交易日）与美股跨零点（北京 22:30 → 次日 05:00）都能落到正确的交易日。
+- 当日没有成交（停牌 / 非交易日）返回 `count: 0` 的空数组，不是 404。
+
 ## 5. 缓存 / TTL / 降级
 
 选**crate 内 TTL 缓存**（`roostbot_market::cache`），不复用 `roostbot-store`
@@ -166,6 +188,7 @@
 | 快照 / 实时报价 | 5s |
 | 市场状态 | 15s |
 | 分时 / 盘中 K 线 | 30s |
+| 逐笔成交 | 10s |
 | 日线 / 日线 K 线 | 60s |
 | 搜索 | 30s |
 | 名称 | 1h |

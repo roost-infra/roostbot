@@ -6,6 +6,8 @@
 //! |---|---|
 //! | 快照 / 报价 | `https://push2.eastmoney.com/api/qt/stock/get` |
 //! | K 线 / 分时 | `https://push2his.eastmoney.com/api/qt/stock/{kline,trends2}/get` |
+//! | 资金流（日线） | `https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get` |
+//! | 逐笔成交 | `https://pushguest.eastmoney.com/api/qt/stock/details/get` |
 //! | 搜索 | `https://searchapi.eastmoney.com/api/suggest/get` |
 //! | 美股 F10（资料 / 财务 / 评级） | `https://datacenter.eastmoney.com/securities/api/data/v1/get` |
 //!
@@ -32,8 +34,9 @@ use crate::error::MarketError;
 use crate::multisource::SourceHealth;
 use crate::panels;
 use crate::parse::{
-    CN_TZ, US_TZ, aggregate_trends, currency_for_market, int_field, parse_kline_line,
-    parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row, tz_for_market,
+    CN_TZ, US_TZ, aggregate_trends, currency_for_market, int_field, parse_detail_line,
+    parse_kline_line, parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row, tz_for_market,
+    volume_unit_for_market,
 };
 use crate::quote::QuoteBatch;
 use crate::secid::{
@@ -74,6 +77,14 @@ pub const OVERVIEW_TTL: Duration = Duration::from_secs(60);
 pub const ANALYST_TTL: Duration = Duration::from_secs(300);
 /// 财报日历 TTL（与代理层同一取值；当前没有数据源，见 [`MarketProvider::earnings_calendar`]）。
 pub const EARNINGS_TTL: Duration = Duration::from_secs(300);
+/// 逐笔成交 TTL：明细一直在动，但只要 10s 内的快照。
+pub const DETAILS_TTL: Duration = Duration::from_secs(10);
+/// 逐笔默认条数。
+pub const DEFAULT_DETAILS_LIMIT: u32 = 20;
+/// 逐笔上限：上游 `pz`（页大小）实测最大 100，150 起返回空数组。
+pub const MAX_DETAILS_LIMIT: u32 = 100;
+/// 逐笔 / 资金流的公开 `ut`（2026-11 本机 curl 实测可用）。
+pub const GUEST_UT: &str = "bd1d9ddb04089700cf9c27f6f7426281";
 
 /// 快照请求的字段。
 ///
@@ -129,6 +140,8 @@ pub struct EastmoneyConfig {
     pub push_his_url: String,
     /// 搜索域名。
     pub search_url: String,
+    /// 逐笔成交域名（pushguest；带 `timil=1` 才会回已收盘当天的明细）。
+    pub push_guest_url: String,
     /// 美股 F10 数据域名（不带尾部 `/`）。
     pub datacenter_url: String,
     /// 快照缓存 TTL。
@@ -153,6 +166,8 @@ pub struct EastmoneyConfig {
     pub analyst_ttl: Duration,
     /// 财报日历缓存 TTL（保留给将来的真实日历；当前接口恒 501，不写缓存）。
     pub earnings_ttl: Duration,
+    /// 逐笔成交缓存 TTL。
+    pub details_ttl: Duration,
     /// secid 正缓存 TTL。
     pub secid_ttl: Duration,
     /// secid 负缓存 TTL（未知标的不要每次都打搜索）。
@@ -167,6 +182,7 @@ impl Default for EastmoneyConfig {
             push_url: "https://push2.eastmoney.com".to_owned(),
             push_his_url: "https://push2his.eastmoney.com".to_owned(),
             search_url: "https://searchapi.eastmoney.com".to_owned(),
+            push_guest_url: "https://pushguest.eastmoney.com".to_owned(),
             datacenter_url: "https://datacenter.eastmoney.com".to_owned(),
             snapshot_ttl: SNAPSHOT_TTL,
             status_ttl: STATUS_TTL,
@@ -179,6 +195,7 @@ impl Default for EastmoneyConfig {
             overview_ttl: OVERVIEW_TTL,
             analyst_ttl: ANALYST_TTL,
             earnings_ttl: EARNINGS_TTL,
+            details_ttl: DETAILS_TTL,
             secid_ttl: Duration::from_secs(3600),
             secid_negative_ttl: Duration::from_secs(300),
             cache_capacity: 2048,
@@ -416,6 +433,87 @@ impl EastmoneyProvider {
             });
         };
         Ok(snapshot_row(kind, requested, &secid, data))
+    }
+
+    /// 逐笔成交 URL。`po=1` = 最新在前（我们自己在解析后按时间升序排）。
+    fn details_url(&self, secid: &SecId, limit: u32) -> String {
+        format!(
+            "{}/api/qt/stock/details/get?timil=1&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&fltt=2&ut={GUEST_UT}&pn=1&pz={limit}&po=1&secid={}",
+            self.config.push_guest_url,
+            secid.as_id()
+        )
+    }
+
+    /// 逐笔的日期锚点：快照的 `f86`（行情时间，epoch 秒 → 毫秒）。
+    ///
+    /// 逐笔明细只有 `HH:MM:SS`，没有日期；周末 / 节假日锚点仍是**上一个交易日**，
+    /// 所以不能拿"现在"当日期。
+    async fn quote_time(&self, secid: &SecId, symbol: &str) -> Result<i64, MarketError> {
+        let url = format!(
+            "{}/api/qt/stock/get?secid={}&fields=f86,f107",
+            self.config.push_url,
+            secid.as_id()
+        );
+        let payload = self.fetch_json(&url).await?;
+        let data = payload
+            .get("data")
+            .filter(|value| !value.is_null())
+            .ok_or_else(|| MarketError::NotFound {
+                symbol: symbol.to_owned(),
+            })?;
+        let seconds = int_field(data, "f86").ok_or_else(|| MarketError::Invalid {
+            message: "东方财富快照缺 f86，逐笔没有日期锚点".to_owned(),
+        })?;
+        Ok(seconds.saturating_mul(1000))
+    }
+
+    async fn details_inner(
+        &self,
+        secid: &SecId,
+        symbol: &str,
+        limit: u32,
+        tz: Tz,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let payload = self.fetch_json(&self.details_url(secid, limit)).await?;
+        if payload.get("rc").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            return Err(MarketError::NotFound {
+                symbol: symbol.to_owned(),
+            });
+        }
+        let Some(data) = payload.get("data").filter(|value| !value.is_null()) else {
+            return Err(MarketError::NotFound {
+                symbol: symbol.to_owned(),
+            });
+        };
+        let anchor_ms = self.quote_time(secid, symbol).await?;
+        let anchor = DateTime::<Utc>::from_timestamp_millis(anchor_ms).unwrap_or_else(Utc::now);
+        let mut details: Vec<Value> = data
+            .get("details")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|line| parse_detail_line(line, anchor, tz))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 上游是最新在前；对外按时间升序（图表 / 表格都按正序读）。
+        details.sort_by_key(|row| row.get("time").and_then(Value::as_i64).unwrap_or(0));
+        let as_of = details
+            .last()
+            .and_then(|row| row.get("time").and_then(Value::as_i64))
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .unwrap_or(anchor);
+        Ok((
+            json!({
+                "symbol": normalize_symbol(symbol),
+                "as_of": rfc3339_in(as_of, tz),
+                "count": details.len(),
+                "volume_unit": volume_unit_for_market(secid.market),
+                "details": details,
+            }),
+            as_of,
+        ))
     }
 
     /// 缓存壳：新鲜命中 → 直接回；成功 → 写缓存；失败 → 有过期条目就降级。
@@ -1261,6 +1359,25 @@ impl MarketProvider for EastmoneyProvider {
                 tz,
             )
             .await
+        })
+        .await
+    }
+
+    async fn details(
+        &self,
+        kind: InstrumentKind,
+        symbol: &str,
+        limit: u32,
+    ) -> Result<Value, MarketError> {
+        let secid = self.resolve_secid(kind, symbol).await?;
+        let limit = limit.clamp(1, MAX_DETAILS_LIMIT);
+        let tz = tz_for_market(secid.market);
+        let key = format!("native:details:{}:{limit}", secid.as_id());
+        let secid_owned = secid;
+        let symbol_owned = normalize_symbol(symbol);
+        self.cached(&key, self.config.details_ttl, tz, || async {
+            self.details_inner(&secid_owned, &symbol_owned, limit, tz)
+                .await
         })
         .await
     }

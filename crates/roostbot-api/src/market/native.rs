@@ -63,6 +63,15 @@ pub async fn forward(
             .intraday(kind, &symbol, interval)
             .await
             .map_err(map_error)?
+    } else if let Some(rest) = route.strip_prefix("details/") {
+        let (kind, symbol) = split_kind_symbol(rest)?;
+        let limit = param(&params, "limit")
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .unwrap_or(roostbot_market::eastmoney::DEFAULT_DETAILS_LIMIT);
+        provider
+            .details(kind, &symbol, limit)
+            .await
+            .map_err(map_error)?
     } else if let Some(rest) = route.strip_prefix("daily/") {
         let (kind, symbol) = split_kind_symbol(rest)?;
         let from = param(&params, "from");
@@ -604,6 +613,10 @@ mod tests {
 
     const KLINE_AAPL: &str =
         include_str!("../../../roostbot-market/tests/fixtures/kline_aapl_daily.json");
+    const DEPTH_600519: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/snapshot_600519_depth.json");
+    const DETAILS_600519: &str =
+        include_str!("../../../roostbot-market/tests/fixtures/details_600519.json");
 
     /// `/daily/stocks/{symbol}?days=N` 必须把 `days` 传给 provider（此前被忽略、
     /// 永远 `lmt=250`）。不带 `days` 时保持默认 250 根。
@@ -631,6 +644,47 @@ mod tests {
                 .unwrap_or_else(|| panic!("没有发出请求：{query:?}"));
             assert!(url.contains(expected), "query={query:?} url={url}");
         }
+    }
+
+    // ------------------------------------------------------------ 逐笔
+
+    /// `GET /api/v1/market-data/details/stocks/{symbol}?limit=` 由原生 provider 提供：
+    /// 形状是扁平信封（`symbol` / `as_of` / `count` / `details` 在顶层）。
+    #[tokio::test]
+    async fn details_route_is_served_natively() {
+        let state = panel_state(vec![
+            ("qt/stock/get?secid=1.600519", DEPTH_600519),
+            ("qt/stock/details/get", DETAILS_600519),
+        ]);
+        let response = forward(
+            &state,
+            "/api/v1/market-data/details/stocks/600519.SH",
+            Some("limit=5"),
+        )
+        .await
+        .expect("原生逐笔");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["symbol"], "600519.SH");
+        assert_eq!(body["count"], 10);
+        assert_eq!(body["volume_unit"], "lot");
+        assert_eq!(body["source"], "eastmoney");
+        assert_eq!(body["stale"], false);
+        let details = body["details"].as_array().expect("details 是数组");
+        assert_eq!(details.len(), 10);
+        assert_eq!(details[0]["side"], "sell");
+        assert!(body["as_of"].is_string(), "{}", body["as_of"]);
+    }
+
+    /// 逐笔也要按 `stocks` / `indexes` 分段；段名不合法时走未配置分支（503），
+    /// 与快照 / 日线的路径语义一致。
+    #[tokio::test]
+    async fn details_route_rejects_unknown_kind_segments() {
+        let state = panel_state(vec![]);
+        let error = forward(&state, "/api/v1/market-data/details/funds/600519.SH", None)
+            .await
+            .expect_err("funds 不是合法段");
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// `/market-data/status` 带上每源的熔断 / 指标快照。

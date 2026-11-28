@@ -18,7 +18,7 @@
 //!   （美股也一样：`22:30` = 美东 09:30），要按 `Asia/Shanghai` 解析再转 epoch。
 //! - `f86` 是行情时间（epoch 秒）；`f107` 是市场号，用来决定时区与币种。
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
@@ -52,6 +52,15 @@ pub(crate) fn currency_for_market(market: u32) -> &'static str {
         0 | 1 => "CNY",
         116 => "HKD",
         _ => "USD",
+    }
+}
+
+/// 成交量的单位：A 股（0 / 1）报"手"，其它市场（美股 / 港股）报"股"。
+#[must_use]
+pub(crate) fn volume_unit_for_market(market: u32) -> &'static str {
+    match market {
+        0 | 1 => "lot",
+        _ => "share",
     }
 }
 
@@ -243,6 +252,59 @@ pub(crate) fn snapshot_row(
     row
 }
 
+/// 逐笔成交一行：`时间,价格,成交量,笔数,方向`。
+///
+/// 时间列只有 `HH:MM:SS`（**没有日期**）且**永远是北京时间**（与 `trends` 一致：
+/// 美股 `22:30` = 美东 `09:30`）。日期由调用方用快照的 `f86`（行情时间）当锚点
+/// 反推：在"锚点当天 ±1 天"里取**不晚于锚点**的那一个，这样周末（锚点是上一个
+/// 交易日）与美股跨零点（北京 22:30 → 次日 05:00）都能落到正确的交易日。
+///
+/// 方向列：`1` = 卖盘、`2` = 买盘、`4` = 中性（集合竞价）；其它值不给 `side`。
+/// 价格是已经按 `decimal` 格式化过的浮点（`fltt=2`），**不再除 `10^f59`**；
+/// 量对 A 股是手、对美股 / 港股是股（上游原值）。
+#[must_use]
+pub(crate) fn parse_detail_line(line: &str, anchor: DateTime<Utc>, venue_tz: Tz) -> Option<Value> {
+    let mut parts = line.split(',');
+    let raw_time = parts.next()?.trim();
+    let price = parts.next()?.trim().parse::<f64>().ok()?;
+    let volume = parts
+        .next()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let _trades = parts.next();
+    let side = match parts.next().map(str::trim) {
+        Some("1") => Some("sell"),
+        Some("2") => Some("buy"),
+        Some("4") => Some("neutral"),
+        _ => None,
+    };
+    let wall_time = NaiveTime::parse_from_str(raw_time, "%H:%M:%S").ok()?;
+    let anchor_day = anchor.with_timezone(&CN_TZ).date_naive();
+    let mut best: Option<DateTime<Utc>> = None;
+    for offset in [-1_i64, 0, 1] {
+        let date = anchor_day.checked_add_signed(chrono::Duration::days(offset))?;
+        let naive = date.and_time(wall_time);
+        let Some(local) = CN_TZ.from_local_datetime(&naive).earliest() else {
+            continue;
+        };
+        let instant = local.with_timezone(&Utc);
+        // 允许 2 分钟误差：`f86` 是最近报价时间，可能略早于最后一笔明细。
+        if instant <= anchor + chrono::Duration::minutes(2)
+            && best.is_none_or(|best| instant > best)
+        {
+            best = Some(instant);
+        }
+    }
+    let time = best?;
+    Some(json!({
+        "time": time.timestamp_millis(),
+        "time_iso": rfc3339_in(time, venue_tz),
+        "price": price,
+        "volume": volume,
+        "side": side,
+    }))
+}
+
 /// K 线一行：`时间,开,收,高,低,量`（`Open` 在前、`Close` 在后）。
 ///
 /// 日线的时间是 `YYYY-MM-DD`；分钟线的第一列是 `YYYY-MM-DD HH:MM`，且和
@@ -372,6 +434,7 @@ fn merge_extreme(aggregated: &mut Value, key: &str, row: &Value, take_max: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     fn aapl_snapshot() -> Value {
         serde_json::from_str(include_str!("../tests/fixtures/snapshot_aapl.json"))
@@ -550,5 +613,62 @@ mod tests {
         });
         let (bids, asks) = order_book(&data, 3);
         assert!(bids.is_none() && asks.is_none());
+    }
+
+    // ------------------------------------------------------------ 逐笔成交
+
+    fn anchor(y: i32, mo: u32, d: u32, h: u32, mi: u32, sec: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, sec)
+            .single()
+            .expect("合法时间")
+    }
+
+    /// A 股：`HH:MM:SS` 落在锚点当天（锚点可以是收盘后的 16:11）。
+    #[test]
+    fn detail_row_uses_the_anchor_day() {
+        let anchor = anchor(2026, 11, 27, 8, 11, 54); // 北京 16:11:54
+        let row = parse_detail_line("15:00:00,1472.36,446,219,1", anchor, CN_TZ).expect("行可解析");
+        assert_eq!(row["time_iso"], "2026-11-27T15:00:00.000+08:00");
+        assert_eq!(row["price"], 1472.36);
+        assert_eq!(row["volume"], 446);
+        assert_eq!(row["side"], "sell");
+        assert_eq!(row["time"], 1_795_762_800_000_i64);
+    }
+
+    /// 美股跨零点：北京 22:30（开盘）属于锚点的**前一天**，02:00（收盘）属于锚点当天。
+    #[test]
+    fn detail_row_handles_the_us_overnight_session() {
+        let anchor = anchor(2026, 11, 27, 18, 0, 0); // 北京 11-28 02:00
+        let open = parse_detail_line("22:30:00,358.440,60,4,1", anchor, US_TZ).expect("行可解析");
+        assert_eq!(open["time_iso"], "2026-11-27T09:30:00.000-05:00");
+        let close =
+            parse_detail_line("02:00:01,358.540,3568485,12,1", anchor, US_TZ).expect("行可解析");
+        assert_eq!(close["time_iso"], "2026-11-27T13:00:01.000-05:00");
+        assert_eq!(close["volume"], 3_568_485_i64);
+    }
+
+    /// 方向列：1 卖 / 2 买 / 4 中性，其它值不给 side。
+    #[test]
+    fn detail_row_maps_the_side_column() {
+        let anchor = anchor(2026, 11, 27, 8, 0, 0);
+        for (line, side) in [
+            ("09:30:00,10.0,1,1,1", "sell"),
+            ("09:30:01,10.0,1,1,2", "buy"),
+            ("09:30:02,10.0,1,0,4", "neutral"),
+        ] {
+            let row = parse_detail_line(line, anchor, CN_TZ).expect("行可解析");
+            assert_eq!(row["side"], side, "{line}");
+        }
+        let row = parse_detail_line("09:30:03,10.0,1,1,9", anchor, CN_TZ).expect("行可解析");
+        assert!(row["side"].is_null(), "{row}");
+    }
+
+    /// 坏行（缺列 / 时间格式不对）直接丢弃，不 panic。
+    #[test]
+    fn malformed_detail_rows_are_dropped() {
+        let anchor = anchor(2026, 11, 27, 8, 0, 0);
+        assert!(parse_detail_line("", anchor, CN_TZ).is_none());
+        assert!(parse_detail_line("09:30:00,not-a-price,1,1,1", anchor, CN_TZ).is_none());
+        assert!(parse_detail_line("25:99:99,10.0,1,1,1", anchor, CN_TZ).is_none());
     }
 }
