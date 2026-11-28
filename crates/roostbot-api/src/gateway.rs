@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use roostbot_grant::{GrantRequest, GrantResponse};
+use roostbot_grant::{GrantClaims, GrantRequest, GrantResponse};
 use thiserror::Error;
 
 /// 网关基地址（`http(s)://host:port`，不带尾斜杠）。
@@ -37,6 +37,18 @@ pub enum GrantClientError {
     Status { status: u16, body: String },
     #[error("网关响应不是合法 grant: {0}")]
     Decode(String),
+}
+
+/// 本回合的授权快照：网关签发的 token 与声明（claims）。
+///
+/// **不含 vault 明文**——明文只写进 run 目录的文件，随 run 结束删除（见
+/// `crate::vault::PreparedRun`）。`claims.tools` 是本回合工具权限快照的来源
+/// （`bot_resolver::TurnTools::from_claims`）；token 是后续切片里"工具调用向网关
+/// 出示凭据"（egress relay / MCP）要用的那张票，本切片保证它在 `RunStart` 有落脚点。
+#[derive(Debug, Clone)]
+pub struct RunGrant {
+    pub token: String,
+    pub claims: GrantClaims,
 }
 
 /// 起回合时的签发入口。trait 而非常量：契约测试注入假实现，确定地数调用次数

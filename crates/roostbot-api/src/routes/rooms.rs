@@ -932,6 +932,8 @@ pub async fn post_message(
                 bot: responder,
                 // vault 发布只在 turn.rs 的线程回合路径接线；房间这一轮不写。
                 vault_file: None,
+                // 房间回合同样不问网关：没有 grant，工具权限用 responder 的 bot 行。
+                grant: None,
                 source: roostbot_telemetry::RunSource::Room,
                 provider,
                 model_key: key,

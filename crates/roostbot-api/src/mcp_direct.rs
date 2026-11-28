@@ -49,11 +49,12 @@ use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, T
 use roostbot_core::WorkspaceId;
 use roostbot_core::mcp::fold_tool_name;
 use roostbot_store::{
-    ApprovalMode, Bot, McpServerKey, McpSnapshotStore, McpTransport, SnapshotTool, split_tools,
+    Bot, McpServerKey, McpSnapshotStore, McpTransport, SnapshotTool, split_tools,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::bot_resolver::TurnTools;
 use crate::state::AppState;
 
 /// 工具名里 server 与 tool 的分隔符（与契约 `/` 的命名一致：`<server>__<tool>`）。
@@ -402,9 +403,10 @@ pub async fn resolve_direct_tools(
     state: &AppState,
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
+    tools: &TurnTools,
 ) -> DirectSurface {
     let catalog = direct_catalog(state, workspace_id, bot).await;
-    let approval = requires_approval_for_direct(bot);
+    let approval = requires_approval_for_direct(tools);
     let workspace_root = state.workspace_root_for_id(workspace_id).await;
     let mut surface = DirectSurface::default();
     // 全局折叠判重：两个 server 的工具规范化后可能同名，模型面只能有一个。
@@ -485,7 +487,7 @@ pub async fn resolve_direct_tools(
             let full_name = direct_tool_name(server.name(), &tool.name);
             // 身份窄化：direct 工具在 `narrow_tools` 之后才并入，所以这里
             // 必须用同一套 allow/deny 判定自己筛一遍。
-            if !crate::bot_resolver::is_tool_allowed(bot, &full_name) {
+            if !tools.allows(&full_name) {
                 tracing::debug!(
                     tool = %full_name,
                     "direct 工具被身份的工具面 deny 掉"
@@ -538,8 +540,11 @@ pub async fn direct_tools_for(
     state: &AppState,
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
+    tools: &TurnTools,
 ) -> Vec<ToolSpec> {
-    resolve_direct_tools(state, workspace_id, bot).await.specs()
+    resolve_direct_tools(state, workspace_id, bot, tools)
+        .await
+        .specs()
 }
 
 /// 在 `narrow_tools` **之后**把 direct 工具并入工具集。
@@ -555,11 +560,12 @@ pub async fn attach_direct_tools(
     state: &AppState,
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
+    tools: &TurnTools,
     registry: ToolRegistry,
     sidecar: Option<&crate::mcp_stdio_bridge::SidecarSandbox>,
 ) -> ToolRegistry {
-    let approval = requires_approval_for_direct(bot);
-    let surface = resolve_direct_tools(state, workspace_id, bot).await;
+    let approval = requires_approval_for_direct(tools);
+    let surface = resolve_direct_tools(state, workspace_id, bot, tools).await;
     for tool in surface.tools {
         let name = tool.spec().name;
         if registry.get(&name).is_some() {
@@ -599,8 +605,8 @@ fn direct_templates(tools: &[SnapshotTool]) -> Vec<&SnapshotTool> {
 /// 的外部动作，v1 没有 vendor 能力表能区分读写（T1 的 `classify_tool` 在 v1 一律
 /// 返回 `Standard`），所以 fail closed——问一次比默默改数据好。
 #[must_use]
-pub fn requires_approval_for_direct(bot: Option<&Bot>) -> bool {
-    bot.is_some_and(|bot| matches!(bot.approval, ApprovalMode::Ask | ApprovalMode::Edits))
+pub fn requires_approval_for_direct(tools: &TurnTools) -> bool {
+    tools.approval_requires_gate()
 }
 
 /// 解析 remote endpoint（URL + 解好的 header）。stdio / 缺地址在这里被拒。
@@ -1627,7 +1633,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let names: Vec<String> = surface.specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(names, vec!["gh__both_tool", "gh__create_issue"]);
         assert!(
@@ -1639,12 +1645,19 @@ mod tests {
         );
 
         // `direct_tools_for` 是同一份答案的签名版本。
-        let specs = direct_tools_for(&state, workspace_id, None).await;
+        let specs = direct_tools_for(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(specs.len(), 2);
 
         // 装配进 registry 后，工具面的签名与执行体来自同一次抓取。
-        let registry =
-            attach_direct_tools(&state, workspace_id, None, ToolRegistry::new(), None).await;
+        let registry = attach_direct_tools(
+            &state,
+            workspace_id,
+            None,
+            &TurnTools::default(),
+            ToolRegistry::new(),
+            None,
+        )
+        .await;
         let advertised = registry.surface();
         assert_eq!(
             advertised
@@ -1681,13 +1694,25 @@ mod tests {
 
         let mut deny = bot_with(roostbot_store::ApprovalMode::Auto);
         deny.tools_deny = vec!["gh__create_issue".to_owned()];
-        let surface = resolve_direct_tools(&state, workspace_id, Some(&deny)).await;
+        let surface = resolve_direct_tools(
+            &state,
+            workspace_id,
+            Some(&deny),
+            &TurnTools::from_bot(Some(&deny), false),
+        )
+        .await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "gh__list_issues");
 
         let mut allow = bot_with(roostbot_store::ApprovalMode::Auto);
         allow.tools_allow = vec!["gh__create_issue".to_owned()];
-        let surface = resolve_direct_tools(&state, workspace_id, Some(&allow)).await;
+        let surface = resolve_direct_tools(
+            &state,
+            workspace_id,
+            Some(&allow),
+            &TurnTools::from_bot(Some(&allow), false),
+        )
+        .await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "gh__create_issue");
     }
@@ -1714,7 +1739,7 @@ mod tests {
             .await;
         }
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1, "折叠后同名只能注册一个");
         assert_eq!(surface.specs()[0].name, "a_b__x");
         assert!(
@@ -1776,7 +1801,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__echo");
         let output = tool
             .call(&tool_ctx(), json!({"text": "hi"}))
@@ -1835,7 +1860,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__create_issue");
 
         // required：根级违约（JSON Pointer = ""）
@@ -1918,7 +1943,7 @@ mod tests {
             &[("echo", "回显")],
         )
         .await;
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__echo");
 
         // 快照整批换掉：echo 没了。
@@ -1967,7 +1992,13 @@ mod tests {
             (roostbot_store::ApprovalMode::Full, false),
         ] {
             let bot = bot_with(mode);
-            let surface = resolve_direct_tools(&state, workspace_id, Some(&bot)).await;
+            let surface = resolve_direct_tools(
+                &state,
+                workspace_id,
+                Some(&bot),
+                &TurnTools::from_bot(Some(&bot), false),
+            )
+            .await;
             let registry = ToolRegistry::new();
             for tool in surface.tools {
                 registry.register(tool);
@@ -2043,7 +2074,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert!(surface.tools.is_empty(), "stdio 不能 direct");
         let skip = surface
             .skipped
@@ -2081,7 +2112,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert!(surface.tools.is_empty());
         let skip = surface
             .skipped
@@ -2116,7 +2147,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__big");
         let output = tool.call(&tool_ctx(), json!({})).await.expect("调用成功");
         let rendered: Value = serde_json::from_str(&output.content).expect("落盘摘要 JSON");
@@ -2167,7 +2198,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__whoami");
         tool.call(&tool_ctx(), json!({})).await.expect("调用成功");
 
@@ -2239,7 +2270,7 @@ mod tests {
         }
 
         // JSON 面：同一个工具也在直接工具面上，并且能真的调用。
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "demo__Echo");
         let tool = tool_named(&surface, "demo__Echo");
@@ -2288,7 +2319,7 @@ mod tests {
         .await;
 
         // 只有用户级 server 时：它进直接工具面。
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "shared__ping");
 
@@ -2306,7 +2337,7 @@ mod tests {
             &[("pong", "工作区级")],
         )
         .await;
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let names: Vec<String> = surface.specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(names, vec!["shared__pong"]);
     }
@@ -2490,7 +2521,8 @@ mod tests {
             names.sort();
             names
         };
-        let first = names(direct_tools_for(&state, workspace_id, None).await);
+        let first =
+            names(direct_tools_for(&state, workspace_id, None, &TurnTools::default()).await);
         assert_eq!(
             first,
             vec![
@@ -2503,7 +2535,8 @@ mod tests {
             1,
             "一次同步之后就命中快照"
         );
-        let second = names(direct_tools_for(&state, workspace_id, None).await);
+        let second =
+            names(direct_tools_for(&state, workspace_id, None, &TurnTools::default()).await);
         assert_eq!(second, first);
         assert_eq!(
             discovery.calls.load(Ordering::SeqCst),

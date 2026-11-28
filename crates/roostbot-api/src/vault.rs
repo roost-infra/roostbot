@@ -25,6 +25,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::gateway::RunGrant;
 use crate::state::AppState;
 
 /// 与 `roostbot-vault` 保持同一份常量 / 函数（旧调用点路径不变）。
@@ -66,6 +67,18 @@ impl Drop for PendingVault {
     }
 }
 
+/// `prepare_vault_for_run` 的结果：待提交的 vault 文件 + 本回合的授权快照。
+///
+/// 两者**故意分开**：文件里是明文，按 run 生命周期落盘 / 删除；`grant` 只有
+/// 签名过的 token 与 claims（不含明文），要跟着回合进入 `RunStart`。
+#[derive(Debug)]
+pub struct PreparedRun {
+    /// 待提交的 vault 文件（没有引用 / 写失败时是空的，`Drop` 保证不落明文）。
+    pub vault: PendingVault,
+    /// 网关签发的授权快照；`None` = dev 的进程内发布路径（没问网关）。
+    pub grant: Option<RunGrant>,
+}
+
 /// 起回合时的接线：申请一次 grant → 写本回合的 vault 文件 → 返回待提交的句柄。
 ///
 /// 与旧实现的语义差异：**网关不可用时回合失败**（503），而不是降级成"没有
@@ -80,7 +93,7 @@ pub async fn prepare_vault_for_run(
     workspace_id: WorkspaceId,
     run_id: RunId,
     bot_id: Option<Uuid>,
-) -> Result<PendingVault, ApiError> {
+) -> Result<PreparedRun, ApiError> {
     let Some(issuer) = state.grants.as_deref() else {
         if !state.settings.env.is_dev() {
             tracing::error!(
@@ -96,9 +109,13 @@ pub async fn prepare_vault_for_run(
             %run_id,
             "未配置网关（dev）：用进程内 vault 发布，不签发 grant"
         );
-        return Ok(publish_in_process(state, user_id, workspace_id, run_id)
-            .await
-            .map_or_else(PendingVault::none, PendingVault::some));
+        return Ok(PreparedRun {
+            vault: publish_in_process(state, user_id, workspace_id, run_id)
+                .await
+                .map_or_else(PendingVault::none, PendingVault::some),
+            // 没问网关就没有 token / claims：工具权限回退到起跑前的 bot 行。
+            grant: None,
+        });
     };
 
     let request = GrantRequest {
@@ -123,11 +140,21 @@ pub async fn prepare_vault_for_run(
         "已取得本回合的 grant"
     );
 
+    // token + claims 先摘出来（不含明文），vault 明文留在 `issued.vault` 里，
+    // 只用于写文件——它不随回合进入 `RunStart`。
+    let grant = Some(RunGrant {
+        token: issued.token.clone(),
+        claims: issued.claims.clone(),
+    });
+
     if issued.vault.secrets.is_empty() {
         if issued.vault.status == VaultStatus::Unavailable {
             tracing::warn!(%run_id, "网关未能签发 vault；本回合 MCP 凭据不可用");
         }
-        return Ok(PendingVault::none());
+        return Ok(PreparedRun {
+            vault: PendingVault::none(),
+            grant,
+        });
     }
     let root = state.workspace_root_for_id(workspace_id).await;
     let dir = run_dir(&root, run_id);
@@ -139,13 +166,19 @@ pub async fn prepare_vault_for_run(
                 dir = %dir.display(),
                 "已写入本回合的 vault 文件（只含被引用的密钥）"
             );
-            Ok(PendingVault::some(path))
+            Ok(PreparedRun {
+                vault: PendingVault::some(path),
+                grant,
+            })
         }
         Err(err) => {
             // 落盘失败与旧语义一致：只 WARN（受影响的只是 MCP 凭据），
             // 明文不留在内存里——`issued` 随本函数结束丢弃。
             tracing::warn!(%run_id, error = %err, "写入 vault 文件失败，本回合 MCP 凭据不可用");
-            Ok(PendingVault::none())
+            Ok(PreparedRun {
+                vault: PendingVault::none(),
+                grant,
+            })
         }
     }
 }

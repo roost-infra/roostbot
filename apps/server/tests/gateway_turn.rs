@@ -310,7 +310,7 @@ async fn vault_file_is_0600_and_removed_unless_committed() {
     let workspace_id = harness.create_workspace().await;
     let run_id = RunId::now();
 
-    let pending = roostbot_api::vault::prepare_vault_for_run(
+    let prepared = roostbot_api::vault::prepare_vault_for_run(
         &harness.state,
         &user_id(),
         workspace_id,
@@ -343,7 +343,7 @@ async fn vault_file_is_0600_and_removed_unless_committed() {
     );
 
     // 没起跑就丢弃 → 明文文件必须消失。
-    drop(pending);
+    drop(prepared.vault);
     assert!(!expected.exists(), "未提交的 vault 文件必须被删掉");
 }
 
@@ -355,7 +355,7 @@ async fn committed_vault_file_survives_until_run_cleanup() {
     let workspace_id = harness.create_workspace().await;
     let run_id = RunId::now();
 
-    let pending = roostbot_api::vault::prepare_vault_for_run(
+    let prepared = roostbot_api::vault::prepare_vault_for_run(
         &harness.state,
         &user_id(),
         workspace_id,
@@ -364,8 +364,42 @@ async fn committed_vault_file_survives_until_run_cleanup() {
     )
     .await
     .expect("签发");
-    let path = pending.commit().expect("有引用就应有文件");
+    let path = prepared.vault.commit().expect("有引用就应有文件");
     assert!(path.exists(), "commit 之后文件留给 run 收尾删除");
     roostbot_api::vault::remove_vault_file(&path);
     assert!(!path.exists());
+}
+
+/// 5) token + claims 跟着回合走，**明文不跟**（明文只留在 run 目录的文件里）。
+#[tokio::test]
+async fn grant_snapshot_leaves_the_vault_layer_without_plaintext() {
+    let issuer = FakeIssuer::ok(referenced());
+    let harness = Harness::with_issuer(issuer);
+    let workspace_id = harness.create_workspace().await;
+    let run_id = RunId::now();
+
+    let prepared = roostbot_api::vault::prepare_vault_for_run(
+        &harness.state,
+        &user_id(),
+        workspace_id,
+        run_id,
+        None,
+    )
+    .await
+    .expect("网关可用时签发");
+    let grant = prepared.grant.expect("配置了网关就必须带 grant");
+    assert_eq!(grant.token, "fake-grant-token", "token 要跟着回合走");
+    assert_eq!(
+        grant.claims.vault.refs,
+        vec!["GH_TOKEN".to_owned()],
+        "claims 里只有被引用的名字"
+    );
+    // `RunStart` / 日志都可能 `{:?}` 这个值：明文一个字节都不能出现。
+    let debug = format!("{grant:?}");
+    assert!(
+        !debug.contains("gh-secret-value"),
+        "grant 不能携带 vault 明文：{debug}"
+    );
+
+    drop(prepared.vault);
 }

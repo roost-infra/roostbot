@@ -371,7 +371,7 @@ pub async fn start_turn_with_source(
     // 授权在网关（ADR 0023）：起回合时**只调一次**，且在占线程槽位之前——
     // 网关不可用要 503，不能留下一个永远 `running` 的 run。写出来的 vault 文件
     // 是明文，所以这一回合真的起跑前任何失败都由 `PendingVault` 的 Drop 删掉。
-    let pending_vault = crate::vault::prepare_vault_for_run(
+    let prepared = crate::vault::prepare_vault_for_run(
         state,
         &user_id,
         workspace.id,
@@ -501,7 +501,9 @@ pub async fn start_turn_with_source(
     }
 
     // 走到这里才提交 vault 文件：上面的每一步都可能失败，失败时 Drop 已删文件。
-    let vault_file = pending_vault.commit();
+    // grant（token + claims）跟着回合进 `RunStart`：工具面按 claims 的权限快照装配。
+    let grant = prepared.grant;
+    let vault_file = prepared.vault.commit();
 
     spawn_run(
         state,
@@ -520,6 +522,7 @@ pub async fn start_turn_with_source(
             context_window: resolved.context_window,
             bot,
             vault_file,
+            grant,
             source,
             provider: resolved.provider.clone(),
             model_key: resolved.key.clone(),
