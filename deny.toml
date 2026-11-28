@@ -10,6 +10,9 @@ ignore = [
   "RUSTSEC-2026-0545",
   "RUSTSEC-2026-0548",
   "RUSTSEC-2026-0555",
+  # 桌面本地 SQLite 链接系统 libsqlite3（未启用 bundled），数据库由本进程创建、
+  # 不打开不可信路径；advisory 只影响 bundled 的旧 SQLite。保留到 rusqlite 升级。
+  "RUSTSEC-2026-0459",
 ]
 
 [licenses]

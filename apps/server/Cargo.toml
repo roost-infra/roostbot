@@ -1,4 +1,5 @@
 [package]
+default-run = "roostbot-server"
 name = "roostbot-server"
 description = "HTTP 服务入口：装配配置、连接池、路由与优雅关停。"
 version.workspace = true
