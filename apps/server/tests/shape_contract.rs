@@ -523,8 +523,16 @@ async fn skills_response_matches_fixture() {
         body["skills"], body["items"],
         "`skills` 必须与旧键 `items` 同值: {body}"
     );
-    assert_eq!(body["skills"].as_array().map(Vec::len), Some(1), "{body}");
-    let row = &body["skills"][0];
+    // `/skills` 默认还会带上只读的 platform 行（内置技能）；这里只数用户层，
+    // 内置层的数量与形状由 `routes::skills::platform_tests` 覆盖。
+    let user_rows: Vec<&Value> = body["skills"]
+        .as_array()
+        .expect("skills 是数组")
+        .iter()
+        .filter(|row| row["origin"] == "user")
+        .collect();
+    assert_eq!(user_rows.len(), 1, "{body}");
+    let row = user_rows[0];
     assert_eq!(row["origin"], "user", "SkillInfo.origin: {body}");
     assert_eq!(row["tool_count"], 0, "{body}");
     assert_eq!(row["tools"], json!([]), "{body}");
@@ -543,15 +551,23 @@ async fn skills_response_matches_fixture() {
         .await;
     assert_eq!(status, StatusCode::OK);
     let (_, visible) = harness.send("GET", "/api/v1/skills", None).await;
-    assert_eq!(
-        visible["skills"].as_array().map(Vec::len),
-        Some(0),
-        "默认视图必须隐藏停用行: {visible}"
-    );
+    let visible_user = visible["skills"]
+        .as_array()
+        .expect("skills 是数组")
+        .iter()
+        .filter(|row| row["origin"] == "user")
+        .count();
+    assert_eq!(visible_user, 0, "默认视图必须隐藏停用行: {visible}");
     let (_, all) = harness
         .send("GET", "/api/v1/skills?include_disabled=true", None)
         .await;
-    assert_eq!(all["skills"].as_array().map(Vec::len), Some(1), "{all}");
+    let all_user = all["skills"]
+        .as_array()
+        .expect("skills 是数组")
+        .iter()
+        .filter(|row| row["origin"] == "user")
+        .count();
+    assert_eq!(all_user, 1, "{all}");
 
     // `all_scopes`：用户级行 + 各工作区的行，每行带自己的 workspace_id。
     let workspace_id = harness.home_workspace().await;
@@ -575,11 +591,13 @@ async fn skills_response_matches_fixture() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{scoped}");
-    assert_eq!(
-        scoped["skills"].as_array().map(Vec::len),
-        Some(2),
-        "{scoped}"
-    );
+    let scoped_rows = scoped["skills"]
+        .as_array()
+        .expect("skills 是数组")
+        .iter()
+        .filter(|row| row["origin"] != "platform")
+        .count();
+    assert_eq!(scoped_rows, 2, "{scoped}");
     let ws_row = scoped["skills"]
         .as_array()
         .expect("skills 是数组")

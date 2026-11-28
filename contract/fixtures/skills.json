@@ -15,7 +15,7 @@
         "editable": true,
         "confirmed": true,
         "size_bytes": 0,
-        "updated_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": null,
         "deletable": true,
         "plugin_id": null,
         "disabled_scope": null,
@@ -24,7 +24,7 @@
     ]
   },
   "optional": {
-    "$comment": "`origin` 取前端词表 platform|user|workspace；v1 没有 platform（内置）层，所以只会出现 user/workspace（agent 自装归 workspace）。`tools` 恒空：v1 的技能不打包可调工具，`allowed_tools` 是工具白名单，不冒充 skills 的 tools。plugin_id/disabled_scope/shadows_inherited 在 v1 没有来源 → null/false。",
+    "$comment": "`origin` 取前端词表 platform|user|workspace；/skills 默认会带上只读的 platform（内置）层，`updated_at` 对内置行是 null（前端类型 `string | null`）。`tools` 恒空：v1 的技能不打包可调工具，`allowed_tools` 是工具白名单，不冒充 skills 的 tools。plugin_id/disabled_scope/shadows_inherited 在 v1 没有来源 → null/false。",
     "known_gaps": {
       "backend_only": [
         "scope",
