@@ -1,0 +1,35 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/pages/MarketView/hooks/useChartAnnotationSync.ts 的 ChartsResponse 与 stores/chartAnnotationStore.ts 的 ChartInstance / StoredAnnotation，不是从后端生成）。`GET /workspaces/{id}/chart-annotations?symbol=` 回**该标的的全部 timeframe**（切换周期不用重拉）；没有 symbol 时回整个工作区；空结果是 {charts: []}，不是 404。",
+  "endpoint": "GET /api/v1/workspaces/{workspace_id}/chart-annotations?symbol={SYMBOL}",
+  "source": "apps/web/src/pages/MarketView/hooks/useChartAnnotationSync.ts::ChartsResponse；apps/web/src/pages/MarketView/stores/chartAnnotationStore.ts::ChartInstance, PriceLineAnnotation",
+  "required": {
+    "workspace_id": "01900000-0000-7000-8000-000000000002",
+    "charts": [
+      {
+        "chart_id": "GOOGL:1day",
+        "symbol": "GOOGL",
+        "timeframe": "1day",
+        "annotations": [
+          {
+            "annotation_id": "01900000-0000-7000-8000-000000000003",
+            "symbol": "GOOGL",
+            "timeframe": "1day",
+            "chart_id": "GOOGL:1day",
+            "type": "price_line",
+            "price": 190.5,
+            "label": "支撑",
+            "color": null,
+            "style": "solid"
+          }
+        ]
+      }
+    ]
+  },
+  "optional": {
+    "$comment": "StoredAnnotation 是 8 种 type 的联合（price_line / trendline / marker / vertical_line / rectangle / text / event / fib_retracement）；本 fixture 只锁最常见的 price_line，其它 type 的必填字段随联合类型走（例如 trendline 的 point1/point2）。空结果：{workspace_id, charts: []}。",
+    "empty_result": {
+      "workspace_id": "01900000-0000-7000-8000-000000000002",
+      "charts": []
+    }
+  }
+}

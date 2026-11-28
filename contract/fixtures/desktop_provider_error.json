@@ -1,0 +1,15 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/api/client.ts 的 ApiError 与 desktopApi.ts 的调用点，不是从后端生成）。桌面运行时在、但 provider 失败（截图 / 启动失败、沙箱没了）是 **503 provider_unavailable**，与 501 desktop_unavailable（能力不存在）分开。前端只读 detail.code（不读 computer_id，顶多功能定位）；目前并非所有 provider 失败都带 computer_id，所以 required 只锁 code。",
+  "endpoint": "POST /api/v1/computers/{computer_id}/desktop/screenshot",
+  "source": "apps/web/src/pages/Computers/desktopApi.ts::getDesktopPreview；apps/web/src/api/client.ts::ApiError；错误码见 docs/contracts/computers.md §4",
+  "required": {
+    "detail": {
+      "code": "provider_unavailable"
+    }
+  },
+  "optional": {
+    "$comment": "computer_id 只在部分路径带（空帧 / provider 侧失败且 handler 拿到机器 id）；DesktopError::Failed / Gone 走通用的 provider_unavailable，不带它。detail.message 也只在有用户可读文案时出现（ApiError 读它，缺了回退 HTTP 文案）。",
+    "computer_id": "01900000-0000-7000-8000-000000000001",
+    "hint": "screenshot 返回空帧也算这一类（前端会画出坏图）。"
+  }
+}
