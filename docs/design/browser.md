@@ -84,7 +84,7 @@ wait → get text → screenshot`，一次只做一步、参考号会随页面�
 |---|---|---|---|
 | `POST /api/v1/workspaces/{id}/sandbox/browser-view` | `{start?}`（没 body 也行） | `{state}` 或 `{state:"running", url}` | `start:true` 才允许顺手把浏览器拉起来；`url` 是**相对路径**的 WS 帧流地址（带 5 分钟票据，见 §7.1） |
 | `POST .../sandbox/browser-control` | `{holder, action: take\|renew\|release, releases?}` | `{held}` | `take` 会把浏览器拉起来再拿租约；`release` 恒回 `held:false`；`releases` 只接住（输入回传下一批） |
-| `POST .../sandbox/browser-navigate` | `{holder?, action: open\|back\|forward\|reload, url?}` | `{done, reason?, form_state?}` | `reason ∈ not_held\|not_running\|bad_address\|failed`；`reload` 成功带 `form_state:"reset"`（前端当前忽略，见 §7.2）；缺 `action` 按 `open` 处理 |
+| `POST .../sandbox/browser-navigate` | `{holder?, action: open\|back\|forward\|reload, url?}` | `{done, reason?, history?}` | `reason ∈ not_held\|not_running\|bad_address\|failed`；成功与页面层拒绝都带 `history:{index,length,url,can_go_back,can_go_forward}`；缺 `action` 按 `open` 处理 |
 
 错误码（稳定、机器可读）：
 
@@ -95,6 +95,8 @@ wait → get text → screenshot`，一次只做一步、参考号会随页面�
 | 400 | `browser_egress_denied` | 过 `browser_policy::check_browser_egress` 被拒（`detail.reason` 是稳定理由，如 `cloud_metadata` / `private_network` / `service_port`） |
 | 400 | `browser_invalid_action` / `browser_invalid_holder` | 未知 action / 空 holder |
 | 409 | `browser_held_by_human` | 人持有页面时 **agent** 的导航（请求不带 `holder`）；什么都不做 |
+| 409 | `browser_no_history` | `back`/`forward`/`reload` 时控制面还没有任何导航记录（`detail.action` + `detail.history`） |
+| 409 | `browser_history_boundary` | `back` 已在栈底 / `forward` 已在栈顶（`detail.action` + `detail.history`） |
 | 501 | `browser_unavailable` | 这个部署没有浏览器（没配端点 / 没挂运行时 / 起不来） |
 | 503 | `browser_transport` / `browser_server_error` / `browser_failed` | 端点连不上、JSON-RPC 报错、页面层面失败（`failed` / `bad_address` 走 200 正文，见上表） |
 
@@ -351,18 +353,27 @@ server，没有 `mcp_servers` 行，所以工具清单落在进程内快照
 ### 7.2 back / forward / reload（issue #84，方案 A）
 
 选 A 而不是 B：Playwright MCP 0.0.86 没有历史动作；升级 MCP 需要重验契约并重建
-浏览器镜像，而 A 只在控制面维护一个按工作区的导航栈，离网可测。
+浏览器镜像，而 A 只在控制面维护一个按工作区的 URL 栈（`crate::browser_history`，
+挂在 `AppState` 上），离网可测。
 
-- `open`（HTTP 或 WS `navigate`）成功后记录 URL；back/forward 取栈目标再
-  `browser_navigate(target)`，成功后移动栈指针。
-- 栈底 back / 栈顶 forward 是 **no-op**（`{done:true}`，不发导航），与浏览器
-  按钮不可用一致。
-- `reload` = `browser_navigate(当前 URL)`；**表单状态不保留**。HTTP 200 带增量字段
-  `form_state:"reset"`（前端当前忽略，前端契约见 #110），文档明确不保留。
-  没有记录过当前 URL 时返回 `{done:false, reason:"failed"}`，不猜地址。
-- **边界**：历史只记录控制面发起且成功的导航；页面内链接、`history.pushState`、
-  重定向不会进栈，因此它是近似栈。进程重启清零，每工作区最多 50 条。
-- WS 帧流的 `navigate` 输入复用同一套历史；到边界回 `browser_no_history`。
+- **写入**：只有**成功**的 `open`（HTTP 或 WS `navigate`）才入栈；同一 URL 不
+  重复入栈；`open` 新地址会截断前向分支；每工作区最多 64 条。
+- **back / forward**：从栈里取相邻项作为目标，再走同一个 `browser_navigate`；
+  成功后才移动游标（并发时慢请求不会把游标拽回去）。空历史 →
+  **409 `browser_no_history`**；栈底 back / 栈顶 forward →
+  **409 `browser_history_boundary`**。`detail.action` 与 `detail.history` 一并
+  返回，前端据此提示并刷新按钮。
+- **reload**：重新导航当前项，不移动游标、不新增条目。**表单状态与 POST 重放
+  不保留**（文档即明确告知；前端当前没有额外字段可展示）。空历史 →
+  **409 `browser_no_history`**，不猜地址。
+- **响应**：成功和页面层拒绝（`not_running` / `bad_address` / `failed`）都带
+  `history` 快照，前端可以同步按钮可用状态。
+- **边界（诚实说明）**：历史是控制面的导航日志——只记录经过 `browser-navigate`
+  或 WS `navigate` 的导航；页面里点的链接、`history.pushState`、重定向、以及
+  agent 直接调 MCP `browser__browser_navigate` 都不会进栈。进程重启清零；同一
+  工作区同一时刻只有一台浏览器，因此不做持久化。
+- WS 帧流的 `navigate` 输入复用同一份栈，成功回 `tabs` 新地址；空历史/边界回
+  `browser_no_history` / `browser_history_boundary`。
 
 ### 7.3 noVNC 直连：仍不支持（明确原因）
 
