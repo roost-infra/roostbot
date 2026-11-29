@@ -1042,18 +1042,25 @@ impl Engine {
     ) -> Result<StreamedResponse, ModelError> {
         // 候选表按"主模型在前、降级链按清单顺序"展开。key 用目录 key（观测口径），
         // span / 指标 label 仍用 `Model::label()` 的 provider model_id。
-        let mut candidates: Vec<(&Arc<dyn Model>, String, Option<&str>)> =
-            Vec::with_capacity(1 + self.fallbacks.len());
-        candidates.push((&self.model, self.primary_key(), None));
+        let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(1 + self.fallbacks.len());
+        candidates.push(Candidate {
+            model: &self.model,
+            key: self.primary_key(),
+            provider: None,
+        });
         for fallback in &self.fallbacks {
-            candidates.push((
-                &fallback.model,
-                fallback.key.clone(),
-                Some(fallback.provider.as_str()),
-            ));
+            candidates.push(Candidate {
+                model: &fallback.model,
+                key: fallback.key.clone(),
+                provider: Some(fallback.provider.as_str()),
+            });
         }
-        for (index, (model, key, _provider)) in candidates.iter().enumerate() {
-            match self.stream_model_with_retry(ctx, request, model).await {
+        for (index, candidate) in candidates.iter().enumerate() {
+            let key = &candidate.key;
+            match self
+                .stream_model_with_retry(ctx, request, candidate.model)
+                .await
+            {
                 Ok(streamed) => {
                     // 观测（issue #187）：本回合实际服务的模型 = 最后一步接住的那个。
                     usage.model = Some(key.clone());
@@ -1062,7 +1069,9 @@ impl Engine {
                 Err(failure) => {
                     let degradable = failure.error.is_retryable() && !failure.emitted_delta;
                     match candidates.get(index + 1).filter(|_| degradable) {
-                        Some((_, next_key, next_provider)) => {
+                        Some(next) => {
+                            let next_key = &next.key;
+                            let next_provider = &next.provider;
                             usage.fallbacks = usage.fallbacks.saturating_add(1);
                             self.telemetry.model_fallback(key, next_key);
                             tracing::warn!(
@@ -1485,6 +1494,15 @@ pub struct FallbackModel {
     pub key: String,
     /// provider 名（`model_fallback.to_provider`，前端据此显示"谁付钱"）。
     pub provider: String,
+}
+
+/// `stream_with_retry` 内部展开的候选表的一行（主模型 or 降级链的一跳）。
+struct Candidate<'a> {
+    model: &'a Arc<dyn Model>,
+    /// 目录 key（`model_fallback` / `Usage.model` 的取值）。
+    key: String,
+    /// 这一跳的 provider（只有降级候选有；`model_fallback.to_provider` 用）。
+    provider: Option<&'a str>,
 }
 
 /// 一跳候选的失败：错误本身 + "能不能换下一个模型" 需要的两项事实。

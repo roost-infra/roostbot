@@ -1286,7 +1286,7 @@ mod compaction_tests {
         let Notification::TurnCompleted { usage, .. } = &frames[0].notification else {
             panic!("期望 turn_completed，得到 {:?}", frames[0].notification);
         };
-        let usage = usage.expect("turn_completed 必须带用量");
+        let usage = usage.clone().expect("turn_completed 必须带用量");
         assert_eq!(usage.cache_read_tokens, 768);
         assert_eq!(usage.cache_write_tokens, 64);
         let json = serde_json::to_value(&frames[0]).unwrap();
@@ -1518,7 +1518,7 @@ mod compaction_tests {
         else {
             panic!("期望 turn_completed，得到 {:?}", frames[0].notification);
         };
-        let reported = reported.expect("turn_completed 必须带用量");
+        let reported = reported.clone().expect("turn_completed 必须带用量");
         let totals = token_totals.expect("turn_completed 必须带 token 汇总");
         assert_eq!(
             totals.input_tokens, reported.input_tokens,

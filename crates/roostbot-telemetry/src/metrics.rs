@@ -1123,6 +1123,8 @@ pub(crate) mod tests {
         // 模型细节
         telemetry.model_chars("gpt-5", 480);
         telemetry.model_retry("gpt-5", "rate_limit");
+        // issue #187：降级次数（from/to 都是目录 key，低基数）。
+        telemetry.model_fallback("deepseek-chat", "deepseek-reasoner");
         // 工具 / 沙箱 / MCP
         telemetry.tool_call("bash", true);
         telemetry.tool_call("bash", false);
@@ -1161,6 +1163,12 @@ pub(crate) mod tests {
         );
         assert!(
             text.contains("compactions_total{strategy=\"summarize\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "model_fallbacks_total{from=\"deepseek-chat\",to=\"deepseek-reasoner\"} 1"
+            ),
             "{text}"
         );
         // token 桶是 TOKEN_BUCKETS：12345 落在 le=16000。
