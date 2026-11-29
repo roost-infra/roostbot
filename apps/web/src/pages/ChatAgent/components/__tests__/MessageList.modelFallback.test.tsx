@@ -64,9 +64,13 @@ vi.mock('../Markdown', () => ({
   ),
 }));
 
-vi.mock('../charts/InlineArtifactCards', async () => {
+vi.mock('../charts/InlineArtifactCards', async (importOriginal) => {
   const React = await vi.importActual<typeof import('react')>('react');
   return {
+    // Spread the real module: new exports the component imports would
+    // otherwise be missing from this hand-copied stub.
+    ...(await importOriginal<Record<string, unknown>>()),
+
     INLINE_ARTIFACT_TOOLS: new Set<string>(['fetch_sample_chart']),
     isInlineArtifactReady: (name: string, artifact: unknown) =>
       !!artifact && name === 'fetch_sample_chart',

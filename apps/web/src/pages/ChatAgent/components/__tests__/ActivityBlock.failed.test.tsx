@@ -48,7 +48,11 @@ vi.mock('../Markdown', () => ({
 
 // Inline artifact cards aren't used by these test items but are imported by
 // ActivityBlock, stub them so the module graph stays light.
-vi.mock('../charts/InlineArtifactCards', () => ({
+vi.mock('../charts/InlineArtifactCards', async (importOriginal) => ({
+  // ActivityBlock imports helpers this stub used to omit (`cardArtifactOf`,
+  // `openCardTarget`, `INLINE_ARTIFACT_MAP`); spread the real module so a new
+  // export cannot silently break every row here.
+  ...(await importOriginal<Record<string, unknown>>()),
   INLINE_ARTIFACT_TOOLS: new Set<string>(),
   isInlineArtifactReady: () => false,
   InlineStockPriceCard: () => null,

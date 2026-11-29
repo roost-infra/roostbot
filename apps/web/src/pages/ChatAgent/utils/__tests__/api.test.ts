@@ -933,31 +933,28 @@ describe('ChatAgent API utilities', () => {
       expect(item!.instruction).toBe(skillItem.instruction);
     });
 
-    // The workspace names where the turn runs; no agent mode rides along.
-    it('names the workspace and no agent mode', async () => {
+    // Our send names the thread, and the thread names the workspace, so neither
+    // `workspace_id` nor `agent_mode` rides the body (the Rust route has neither).
+    it('sends no workspace_id or agent_mode: the thread names the workspace', async () => {
       await sendChatMessageStream('hi', 'ws-1', 't-1', { onEvent: () => {} });
 
       const body = bodyOfLastSend();
-      expect(body.workspace_id).toBe('ws-1');
+      expect(body).not.toHaveProperty('workspace_id');
       expect(body).not.toHaveProperty('agent_mode');
+      expect(body.message).toBe('hi');
     });
 
-    // A send of file comments names them by id, with where the person reads;
-    // the server claims them under the request key, so a retransmit carries
-    // the same ids.
-    it('carries file comment ids and where the person reads, and none when the send has none', async () => {
+    // `artifact_comment_ids` / `reading` / `request_key` are dsalpha send-body
+    // fields the Rust route does not have (same class as the tuning gap tracked
+    // in issue #122), so a send carries none of them.
+    it('carries no file-comment ids or request key, which the send body dropped', async () => {
       await sendChatMessageStream('', 'ws-1', 't-1', {
         onEvent: () => {}, artifactComments: { ids: ['c-2', 'c-1'], reading: 'file' }, requestKey: 'rk-1',
       });
       const body = bodyOfLastSend();
-      expect(body.artifact_comment_ids).toEqual(['c-2', 'c-1']);
-      expect(body.reading).toBe('file');
-      expect(body.request_key).toBe('rk-1');
-
-      (global.fetch as Mock).mockClear();
-      await sendChatMessageStream('hi', 'ws-1', 't-1', { onEvent: () => {}, artifactComments: { ids: [], reading: 'chat' } });
-      expect(bodyOfLastSend()).not.toHaveProperty('artifact_comment_ids');
-      expect(bodyOfLastSend()).not.toHaveProperty('reading');
+      for (const key of ['artifact_comment_ids', 'reading', 'request_key']) {
+        expect(body).not.toHaveProperty(key);
+      }
     });
 
     // Watch OFF: no skills item, no market_watch key.
@@ -1192,12 +1189,18 @@ describe('sendChatMessageStream — per-turn tuning is explicit', () => {
     return JSON.parse(opts.body) as Record<string, unknown>;
   };
 
-  it('sends an explicit fast_mode false rather than dropping it', async () => {
-    expect(await send('low', false)).toMatchObject({ fast_mode: false, reasoning_effort: 'low' });
+  // The Rust send body has no per-turn tuning fields yet (issue #122 records the
+  // gap), so the client deliberately drops them instead of sending keys the
+  // route would ignore. When the backend grows them, this is what says to send.
+  it('sends no fast_mode or reasoning_effort, even when the turn names them', async () => {
+    const body = await send('low', false);
+    expect('fast_mode' in body).toBe(false);
+    expect('reasoning_effort' in body).toBe(false);
+    expect(body.message).toBe('hi');
   });
 
-  it('still sends fast_mode true', async () => {
-    expect(await send(null, true)).toMatchObject({ fast_mode: true });
+  it('still sends none when the turn picks fast_mode true', async () => {
+    expect('fast_mode' in (await send(null, true))).toBe(false);
   });
 
   it('omits both only when the turn names neither', async () => {
@@ -1224,6 +1227,9 @@ describe('sendChatMessageStream: the subagents setting', () => {
           read: vi.fn().mockResolvedValue({ done: true, value: undefined }),
         }),
       },
+      // A send with no thread first creates one, and reads its id back.
+      json: vi.fn().mockResolvedValue({ thread_id: 't-new' }),
+      text: vi.fn().mockResolvedValue(''),
     });
   });
 
@@ -1239,14 +1245,19 @@ describe('sendChatMessageStream: the subagents setting', () => {
     return { url: url as string, body: JSON.parse(opts.body) as Record<string, unknown> };
   };
 
-  it('sends an explicit false', async () => {
-    expect((await send('t-1', { subagentsAllowed: false })).body).toMatchObject({ subagents_allowed: false });
+  // Same gap as the tuning block (issue #122): the Rust send body has no
+  // `subagents_allowed`, so the composer's pick does not ride the send.
+  it('sends no subagents_allowed, even when the composer names one', async () => {
+    expect('subagents_allowed' in (await send('t-1', { subagentsAllowed: false })).body).toBe(false);
   });
 
-  it('sends it on the send that creates the thread', async () => {
-    const { url, body } = await send(null, { subagentsAllowed: true });
-    expect(url).toMatch(/\/threads\/messages$/);
-    expect(body).toMatchObject({ subagents_allowed: true });
+  it('sends no subagents_allowed on the send that creates the thread', async () => {
+    await send(null, { subagentsAllowed: true });
+    // The first call is the create; the send is the one after it.
+    const calls = (global.fetch as Mock).mock.calls;
+    const [url, opts] = calls[calls.length - 1];
+    expect(url as string).toMatch(/\/threads\/[^/]+\/messages$/);
+    expect('subagents_allowed' in (JSON.parse(opts.body) as Record<string, unknown>)).toBe(false);
   });
 
   it('omits it when the composer names no value', async () => {
@@ -1288,8 +1299,13 @@ describe('sendChatMessageStream: steer_only', () => {
     return JSON.parse(opts.body) as Record<string, unknown>;
   };
 
-  it('sends steer_only with the request key on a steer', async () => {
-    expect(await send(true)).toMatchObject({ steer_only: true, request_key: 'rk-1' });
+  // Our route reads admission's `mode: "steer"`; dsalpha's `steer_only` and
+  // `request_key` fields are not on it.
+  it('names the steer through mode, and sends no steer_only', async () => {
+    const body = await send(true);
+    expect(body).toMatchObject({ mode: 'steer' });
+    expect('steer_only' in body).toBe(false);
+    expect('request_key' in body).toBe(false);
   });
 
   it('omits it on a plain send', async () => {
@@ -1331,7 +1347,7 @@ describe('replayThreadHistory: the page request', () => {
   it('asks for the whole thread when no page is named', async () => {
     await replayThreadHistory('t-1');
     const { url } = requested();
-    expect(url.pathname).toBe('/api/v1/threads/t-1/messages/replay');
+    expect(url.pathname).toBe('/api/v1/threads/t-1');
     expect(url.search).toBe('');
   });
 
@@ -1342,18 +1358,20 @@ describe('replayThreadHistory: the page request', () => {
     expect(url.searchParams.has('before_turn')).toBe(false);
   });
 
-  it('asks for the page before a turn with limit and before_turn', async () => {
-    await replayThreadHistory('t-1', () => {}, { limit: 20, beforeTurn: 75 });
+  it('pages by seq, with limit and before', async () => {
+    await replayThreadHistory('t-1', () => {}, { limit: 20, beforeSeq: 75 });
     const { url } = requested();
     expect(url.searchParams.get('limit')).toBe('20');
-    expect(url.searchParams.get('before_turn')).toBe('75');
+    expect(url.searchParams.get('before')).toBe('75');
   });
 
-  it('sends before_turn 0 rather than dropping it as falsy', async () => {
+  // dsalpha's cursor was a turn number; ours pages by seq, so the old argument
+  // stays in the signature for callers but must not reach the wire.
+  it('drops the old beforeTurn cursor rather than sending it', async () => {
     await replayThreadHistory('t-1', () => {}, { beforeTurn: 0 });
     const { url } = requested();
-    expect(url.searchParams.get('before_turn')).toBe('0');
-    expect(url.searchParams.has('limit')).toBe(false);
+    expect(url.searchParams.has('before')).toBe(false);
+    expect(url.searchParams.has('before_turn')).toBe(false);
   });
 
   it('passes the abort signal through to the fetch', async () => {

@@ -65,7 +65,7 @@ vi.mock('../Markdown', () => ({
 // from this module, so `chart_annotation` is routed here (surfacing the
 // annotation count so the test can confirm the pinned card is fed the LATEST
 // cumulative artifact, not the first draw's).
-vi.mock('../charts/InlineArtifactCards', () => {
+vi.mock('../charts/InlineArtifactCards', async (importOriginal) => {
   const InlineChartAnnotationCard = ({ artifact }: { artifact: Record<string, unknown> }) => (
     <div
       data-testid="annotation-card"
@@ -74,6 +74,10 @@ vi.mock('../charts/InlineArtifactCards', () => {
   );
   const NullCard = () => null;
   return {
+    // Spread the real module: new exports the component imports would
+    // otherwise be missing from this hand-copied stub.
+    ...(await importOriginal<Record<string, unknown>>()),
+
     chartSymbolOf: () => null,
     INLINE_ARTIFACT_TOOLS: new Set<string>(['draw_chart_annotation']),
     isInlineArtifactReady: (name: string, artifact: unknown) =>

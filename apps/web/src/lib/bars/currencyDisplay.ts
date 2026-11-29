@@ -59,7 +59,10 @@ export function chartPriceFormat(display: {
 }): PriceFormatCustom {
   return {
     type: 'custom',
-    minMove: 10 ** -chartPlaces(display.current.decimals),
+    // `10 ** -n` is not the double nearest 10^-n (10 ** -4 is
+    // 0.00009999999999999999); parse the decimal literal so the step is the
+    // one the places name.
+    minMove: Number(`1e-${chartPlaces(display.current.decimals)}`),
     formatter: (price: number) => formatPrice(price, display.current.code, display.current.decimals),
   };
 }

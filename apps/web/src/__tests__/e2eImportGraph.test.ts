@@ -44,9 +44,17 @@ function importsOf(file: string): string[] {
 
 describe('what an e2e spec drags in when it imports app source', () => {
   it('never reaches a stylesheet', () => {
-    const specs = readdirSync(path.join(WEB, 'e2e'))
-      .filter((f) => f.endsWith('.spec.js'))
-      .map((f) => path.join(WEB, 'e2e', f));
+    // Specs are nested (`e2e/perf/*.spec.js` is the whole tree today), so the
+    // scan walks: a top-level filter would only pass by finding no specs at all.
+    const specs: string[] = [];
+    const collect = (dir: string) => {
+      for (const entry of readdirSync(dir)) {
+        const full = path.join(dir, entry);
+        if (statSync(full).isDirectory()) collect(full);
+        else if (entry.endsWith('.spec.js')) specs.push(full);
+      }
+    };
+    collect(path.join(WEB, 'e2e'));
 
     const offenders: string[] = [];
     const seen = new Set<string>();

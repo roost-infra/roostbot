@@ -93,11 +93,15 @@ vi.mock('../Markdown', () => ({
 // Control the inline-artifact tool set so the no-flash test doesn't depend on
 // production tool names. `stock_prices` is a key of INLINE_ARTIFACT_MAP in
 // MessageList, so the mocked card below is what a ready artifact renders as.
-vi.mock('../charts/InlineArtifactCards', async () => {
+vi.mock('../charts/InlineArtifactCards', async (importOriginal) => {
   const React = await vi.importActual<typeof import('react')>('react');
   const InlineStockPriceCard = () => React.createElement('div', { 'data-testid': 'inline-chart' });
   const NullCard = () => null;
   return {
+    // Spread the real module: new exports the component imports would
+    // otherwise be missing from this hand-copied stub.
+    ...(await importOriginal<Record<string, unknown>>()),
+
     chartSymbolOf: () => null,
     INLINE_ARTIFACT_TOOLS: new Set<string>(['fetch_sample_chart']),
     isInlineArtifactReady: (name: string, artifact: unknown) =>
