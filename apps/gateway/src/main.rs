@@ -1,6 +1,6 @@
 //! 网关进程入口（ADR 0023）。
 //!
-//! 启动顺序与 api 一致：配置 → 日志 → 数据库（可缺省）→ 状态 → 路由 → 监听。
+//! 启动顺序与 api 一致：配置 → 日志 + telemetry → 数据库（可缺省）→ 状态 → 路由 → 监听。
 //! 任何一步失败都**快速失败**：网关是权威，半个配置的网关比没有网关更危险。
 //!
 //! **不跑迁移**：`migrations/` 的所有权在 api 的发布流程（ADR 0012）。网关只读
@@ -16,6 +16,7 @@ use roostbot_store::{
     BotStore, McpStore, MemoryBotStore, MemoryMcpStore, MemoryWorkspaceStore, PgBotStore,
     PgMcpStore, PgWorkspaceStore, WorkspaceStore,
 };
+use roostbot_telemetry::TelemetryConfig;
 use roostbot_vault::V2SecretBox;
 use tokio::net::TcpListener;
 
@@ -26,7 +27,12 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
 
     let settings = Settings::from_env().context("读取配置失败")?;
-    init_tracing();
+    // telemetry 必须在任何打点之前初始化；两个出口（OTLP /metrics）都没配时是
+    // no-op，不会绑端口，也不会 panic。service.name = roostbot-gateway，默认
+    // 指标端口 9094（见 docs/design/observability.md）。
+    let telemetry = roostbot_telemetry::init(&TelemetryConfig::from_env("roostbot-gateway"))
+        .context("初始化 telemetry 失败")?;
+    roostbot_telemetry::init_tracing(&settings.log_filter, &telemetry);
     tracing::info!(
         env = settings.env.as_str(),
         version = env!("CARGO_PKG_VERSION"),
@@ -77,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         secrets: Arc::new(secrets),
         signer,
         config: Arc::new(config),
+        telemetry: telemetry.telemetry(),
     };
     let app = roostbot_gateway::routes::router(state);
 
@@ -96,19 +103,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(pool) = db {
         pool.close().await;
     }
+    // flush 最后一批 span / 指标；失败只说明"最后一批可能没送出去"，不影响退出码。
+    if let Err(err) = telemetry.shutdown() {
+        tracing::warn!(error = %err, "telemetry 关停失败");
+    }
     tracing::info!("已退出");
     Ok(())
-}
-
-fn init_tracing() {
-    let filter = std::env::var("ROOSTBOT_LOG")
-        .unwrap_or_else(|_| "info".to_owned())
-        .parse()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .json()
-        .init();
 }
 
 async fn shutdown_signal() {

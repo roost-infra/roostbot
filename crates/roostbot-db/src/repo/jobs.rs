@@ -13,6 +13,11 @@ pub struct Job {
     pub kind: String,
     pub payload: Value,
     pub attempts: i32,
+    /// 到期时刻（落库时间，或被 `fail` 退避重排后的新到期时刻）。
+    ///
+    /// 队列指标 `job_claim_latency_seconds` 用它算"落库 → 被认领"的延迟；
+    /// 只是被认领这一行的元数据，不改变队列语义。
+    pub run_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,7 +90,7 @@ impl JobRepo {
                  for update skip locked \
                  limit 1 \
              ) \
-             returning id, kind, payload, attempts",
+             returning id, kind, payload, attempts, run_at",
         )
         .bind(worker_id)
         .bind(f64::from(i32::try_from(lease_secs).unwrap_or(i32::MAX)))

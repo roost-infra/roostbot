@@ -156,6 +156,24 @@ fn invalid_decision() -> ApiError {
     ApiError::bad_request_with(json!({ "code": "invalid_decision" }))
 }
 
+/// 两条 RFC3339 时间戳之间的秒数（`to - from`）。任一解析失败 / 负数 → `None`。
+///
+/// 审批的 `created_at` / `decided_at` / `expires_at` 都是 `rfc3339(Utc)`（毫秒、
+/// 固定形状），直接相减是安全的；不用 `Utc::now()` 是为了让口径落在数据库事实
+/// 上（HTTP 路径里的 now 会多算 handler 执行时间）。
+#[allow(clippy::cast_precision_loss)] // 毫秒数在 f64 精确范围内（时长远小于 2^53）
+fn elapsed_seconds(from: &str, to: &str) -> Option<f64> {
+    let from = chrono::DateTime::parse_from_rfc3339(from).ok()?;
+    let to = chrono::DateTime::parse_from_rfc3339(to).ok()?;
+    let ms = (to - from).num_milliseconds();
+    (ms >= 0).then_some(ms as f64 / 1_000.0)
+}
+
+/// 已作答审批的等待时长：`decided_at - created_at`。
+fn approval_wait_seconds(approval: &Approval) -> Option<f64> {
+    elapsed_seconds(&approval.created_at, approval.decided_at.as_deref()?)
+}
+
 /// 已作答：409 + 上一次的结论（幂等的关键，前端据此同步 UI）。
 fn already_decided(approval: &Approval) -> ApiError {
     ApiError::conflict_with(json!({
@@ -383,6 +401,14 @@ pub async fn get_approval(
 /// `POST /api/v1/approvals/{approval_id}/answer`
 ///
 /// 202 + `Content-Location: /api/v1/runs/{run_id}`（续跑回合的 run）。
+///
+/// span：`approval.answer`（`http.request` 的子 span）带 `approval_id`；审批作答
+/// 会串起"结算审批 → 起续跑回合"两次落库，按 id 查 trace 比按请求时间猜快。
+#[tracing::instrument(
+    name = "approval.answer",
+    skip(state, principal, body, raw),
+    fields(approval_id = tracing::field::Empty)
+)]
 pub async fn answer_approval(
     State(state): State<AppState>,
     principal: Principal,
@@ -390,6 +416,7 @@ pub async fn answer_approval(
     body: Option<Json<AnswerBody>>,
 ) -> Result<Response, ApiError> {
     let id = parse_approval_id(&raw)?;
+    tracing::Span::current().record("approval_id", tracing::field::display(id));
     let approval = state
         .stores
         .approval
@@ -437,6 +464,12 @@ pub async fn answer_approval(
         // 顺手把过期的落库，让紧接着的 GET 也能读到 expired。
         let _ = state.stores.approval.expire_overdue(Utc::now()).await;
         let refreshed = state.stores.approval.get(id).await?.unwrap_or(approval);
+        // 超时等待（`approval_wait_seconds{decision="timeout"}`）：`expires_at - created_at`
+        // 是"问出去多久后作废"的精确值；`decided_at` 是清扫/发现时间（最多多一轮
+        // 30s sweep 的延迟），不拿它当时长。
+        if let Some(seconds) = elapsed_seconds(&refreshed.created_at, &refreshed.expires_at) {
+            state.telemetry.approval_wait("timeout", seconds);
+        }
         return Err(expired(&refreshed));
     }
 
@@ -470,6 +503,18 @@ pub async fn answer_approval(
         .get(id)
         .await?
         .ok_or_else(approval_not_found)?;
+
+    // 审批等待时长（§3 `approval_wait_seconds{decision}`）：`decided_at - created_at`
+    // 是两条数据库时间戳，与"用户从看到审批到点击"的墙钟一致。`approve_always`
+    // 与 `approve` 同档（对用户都是"同意"）。`timeout` 只在超时分支记（见上）。
+    if let Some(seconds) = approval_wait_seconds(&updated) {
+        let decision_label = if decision == ApprovalDecision::Deny {
+            "deny"
+        } else {
+            "approve"
+        };
+        state.telemetry.approval_wait(decision_label, seconds);
+    }
 
     // 历史真相：先把审批 item 同步成终态，再起续跑回合。
     sync_decision_item(&state, &updated, decision, message.as_deref()).await?;
@@ -869,6 +914,56 @@ mod tests {
         let json: Value = serde_json::from_slice(&body).expect("JSON body");
         assert_eq!(json["cancelled"], false);
         assert_eq!(json["state"], "no_active_run");
+    }
+
+    /// `approval_wait_seconds` 的口径：`decided_at - created_at`，负数/坏时间 → `None`。
+    ///
+    /// 指标是直方图，不是账本：这里只验证"能从两条 DB 时间戳算出秒数"，且
+    /// 解析失败不 panic（不把坏数据变成 500）。
+    #[test]
+    fn wait_seconds_come_from_db_timestamps() {
+        assert_eq!(
+            elapsed_seconds("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:12.500Z"),
+            Some(12.5)
+        );
+        assert_eq!(
+            elapsed_seconds("2026-01-01T00:00:12.000Z", "2026-01-01T00:00:00.000Z"),
+            None,
+            "负等待不观测"
+        );
+        assert_eq!(
+            elapsed_seconds("not-a-time", "2026-01-01T00:00:01.000Z"),
+            None
+        );
+        assert_eq!(elapsed_seconds("2026-01-01T00:00:00.000Z", "bad"), None);
+
+        let mut approval = Approval {
+            id: Uuid::now_v7(),
+            thread_id: ThreadId::now(),
+            run_id: RunId::now(),
+            turn_id: TurnId::now(),
+            item_id: ItemId::now(),
+            tool: "run_command".to_owned(),
+            action_kind: ActionKind::ToolApproval,
+            tool_call_id: None,
+            arguments: Value::Null,
+            risk: None,
+            status: ApprovalStatus::Pending,
+            decision: None,
+            decision_message: None,
+            decided_by: None,
+            decided_at: None,
+            expires_at: "2026-01-01T00:05:00.000Z".to_owned(),
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            attempt_id: None,
+        };
+        assert_eq!(
+            approval_wait_seconds(&approval),
+            None,
+            "还没作答 = 没有等待时长"
+        );
+        approval.decided_at = Some("2026-01-01T00:00:42.000Z".to_owned());
+        assert_eq!(approval_wait_seconds(&approval), Some(42.0));
     }
 
     /// 退出：`/answer` 起跑失败不该留下"审批已结算但工具没结果"的悬挂。

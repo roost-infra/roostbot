@@ -116,6 +116,8 @@ pub struct GatewayState {
     pub secrets: Arc<dyn SecretBox>,
     pub signer: GrantSigner,
     pub config: Arc<GatewayConfig>,
+    /// 指标句柄（未配置 telemetry 时是 no-op）。RED 中间件与内部 span 共用。
+    pub telemetry: roostbot_telemetry::Telemetry,
 }
 
 impl std::fmt::Debug for GatewayState {
@@ -123,6 +125,7 @@ impl std::fmt::Debug for GatewayState {
         f.debug_struct("GatewayState")
             .field("signer", &self.signer)
             .field("config", &self.config)
+            .field("telemetry", &self.telemetry.enabled())
             .finish_non_exhaustive()
     }
 }
