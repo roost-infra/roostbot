@@ -179,7 +179,72 @@ GET    /v1/artifacts/threads/{thread_id}/queued-comments           线程待处�
 - `queued-comments` → `{comments: [QueuedCommentView], next_after}`，按创建时间升序；
   `QueuedCommentView` = `CommentView` + `workspace_id / artifact_path / artifact_name`。
   `?after=` 接收上一页的 `next_after`（RFC 3339 严格大于），`?limit=` 默认 20 / 上限 200。
-  只返回"绑定了该线程的制品"上当前用户未读的评论；线程不存在或不属于调用方一律 404。
+  返回该线程排队中、当前用户未读的评论（`delivery = queued`，线程是评论自己
+  排的那个，或没排线程而制品绑在这个线程上——见 §3.2）；线程不存在或不属于
+  调用方一律 404。
+
+---
+
+### 3.2 评论锚点（issue #198，迁移 `0050_artifact_comment_anchor.sql`）
+
+一条评论可以钉在文件里的某个位置。锚点的形状是前端
+`apps/web/src/types/artifacts.ts` 的 `ArtifactCommentAnchor`（dsalpha PR #91），
+后端在 `roostbot_store::CommentAnchor` 里逐字段定义并 `deny_unknown_fields`：
+**别的 kind 的字段出现就是错误**，不静默忽略（`lines` 落进 `element` 会让 pin
+指到别的地方）。
+
+```jsonc
+{ "kind": "element", "path": "div#root > p:nth-child(2)", "label": "第三段",
+  "quote": "这一段要改", "prefix": "前面的话", "suffix": "后面的话",
+  "detail": "高亮：这一段要改", "point": { "x": 0.25, "y": 0.75 } }
+{ "kind": "text",   "quote": "选中的文字", "lines": "14-15" }      // 或 "page": 3
+{ "kind": "named",  "label": "光模块出货量", "quote": "图 3" }
+{ "kind": "area",   "elements": [{ "lines": "7" }, { "path": "p:nth-child(4)" }],
+  "count": 4, "rect": { "x": 0.05, "y": 0.1, "w": 0.9, "h": 0.3 } }
+{ "kind": "block",  "lines": "14-15", "label": "需求", "quote": "光模块需求翻倍" }
+{ "kind": "cells",  "sheet": "Model", "ranges": [{ "range": "D3:D6", "values": "…" }] }
+{ "kind": "region", "label": "出货量图", "boxes": [{ "page": 2, "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4 }] }
+```
+
+`CommentView` 因此多四个键（老行 `anchor` 为 `null`）：
+
+| 键 | 说明 |
+|---|---|
+| `anchor` | 上面那个 JSON，**原样**回（服务端不重写、不补字段）；`null` = 没有位置 |
+| `delivery` | `note`（留在文件）/ `queued`（等下一次 send）/ `sent`（已带进对话） |
+| `thread_id` | 排队的目标线程，只有 `queued` 时非空 |
+| `file_sha256` / `title` | 评论时那版文件的内容地址与标题（前端原样上传） |
+
+**校验边界**（与前端 `pageProtocol.ts` 的 `ANCHOR_LIMITS` 逐项对齐，失败一律
+400 `{code: "invalid_anchor", reason: "…"}`，`reason` 指出是哪个字段）：
+
+| 规则 | 上限 / 条件 |
+|---|---|
+| 文本长度 | `path` ≤ 1000、`label`/`sheet` ≤ 300、`quote`/`values` ≤ 2000、`prefix`/`suffix` ≤ 200、`detail` ≤ 1000（**字符**数） |
+| kind 必填 | `element` 需 `path` 或 `quote`；`text` 需 `quote`；`block` 需 `lines`；`cells` 需非空 `ranges`；`region` 需非空 `boxes`；`area` 需 ≥ 2 个 `elements` 且 `count` 在 2..=500 之间、`count ≥ elements.length` |
+| 列表上限 | `ranges` / `boxes` / `elements` 各 ≤ 64 |
+| 几何 | `point`/`rect`/`box` 的坐标是 0..=1 的分数；`box` 的 `x+w` / `y+h` ≤ 1.001（四舍五入余量）；点 = 两条边都为 0 的框 |
+| 页 | `page` 1..=100000；一个 `region` 里的框**全带页或全不带页**（PDF vs 图片） |
+| 行号 | `"7"` 或 `"14-15"`，1 起、跨度向前 |
+| 单元格 | `"D3"` 或 `"D3:D6"`，列 1–3 个字母、行 1 起、跨度向前 |
+
+**投递**：`POST /comments` 的 `delivery` 缺省是 `queued`（迁移前的评论也是这个口径：
+未读即在队列里），`note` 表示留在文件上；`delivery = queued` 可以给 `thread_id`
+把评论排到**指定线程**（不给就用"绑定了这个线程的制品"这一旧口径）。
+`PATCH /comments/{id}` 与 `POST /comments/{id}/messages` 也接受
+`delivery` + `thread_id`（前端"留在文件上"就是 PATCH `{delivery: "note"}`）。
+客户端不能给 `delivery = sent`（400 `invalid_delivery`）：那是服务端注入后置的状态。
+
+**队列进 chat**：线程下一次 `POST /threads/{id}/messages`（真正的用户消息，不含
+续跑/重试）会领走该线程排队中的评论——一次最多 50 条——在**本轮历史尾部**追加一条
+临时消息交给模型，并把它们置成 `sent` + 该用户已读（一个存储动作里完成，并发两次
+send 不会重复带）。临时消息不是 system（不动前缀缓存）、不落 items（下一轮历史里
+没有它），开头是 `[File comments]`（已进 `prefix_diag::EPHEMERAL_MARKERS`）。
+每题带 `comment_id`、文件路径、锚点的 `label`/`quote` 与位置（行/页/单元格/框）、
+以及用户原话；原话截 500 字符、锚点引用截 200 字符。
+
+`GET /artifacts/threads/{thread_id}/queued-comments` 与起跑时的领取用**同一个口径**
+（`delivery = queued` 且该用户未读），所以前端队列里看到的，就是下一次 send 带走的。
 
 ---
 

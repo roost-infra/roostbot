@@ -19,7 +19,8 @@ use roostbot_core::ThreadId;
 use roostbot_protocol::Workspace;
 use roostbot_store::{
     Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
-    ArtifactPatch, ArtifactVersion, LeftOutFile, NewArtifact,
+    ArtifactPatch, ArtifactVersion, CommentAnchor, CommentDelivery, LeftOutFile, NewArtifact,
+    NewArtifactComment,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -269,6 +270,17 @@ pub struct CommentView {
     pub version_seq: Option<i32>,
     pub author: String,
     pub body: String,
+    /// 钉在文件哪儿（issue #198）；`null` = 迁移前的评论没有位置。
+    /// 原样回给前端（根评论是 `anchor` 这个键），不做二次解释。
+    pub anchor: Option<serde_json::Value>,
+    /// `note` / `queued` / `sent`（前端 `ArtifactCommentDelivery`）。
+    pub delivery: &'static str,
+    /// 排队的目标线程；只有 `queued` 时有值。
+    pub thread_id: Option<Uuid>,
+    /// 评论时那版文件的内容地址。
+    pub file_sha256: Option<String>,
+    /// 评论时文件的标题。
+    pub title: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
@@ -291,6 +303,11 @@ impl CommentView {
             version_seq: comment.version_seq,
             author: comment.author.clone(),
             body: comment.body.clone(),
+            anchor: comment.anchor.as_ref().map(CommentAnchor::to_json),
+            delivery: comment.delivery.as_str(),
+            thread_id: comment.thread_id.map(|thread_id| thread_id.as_uuid()),
+            file_sha256: comment.file_sha256.clone(),
+            title: comment.title.clone(),
             created_at: comment.created_at.clone(),
             updated_at: comment.updated_at.clone(),
             deleted_at: comment.deleted_at.clone(),
@@ -478,6 +495,11 @@ pub struct WorkspacePublishBody {
     pub label: Option<String>,
 }
 
+/// `POST /artifacts/{id}/comments`（issue #198）。
+///
+/// 前端的 `CreateArtifactCommentRequest`：`anchor` 是必填的，但老调用方只有
+/// `body`，所以这里仍然是 `Option`——缺省 = 一条没有位置的评论（`anchor: null`），
+/// 与迁移前的行同形。
 #[derive(Debug, Deserialize, Default)]
 pub struct CommentBody {
     /// 兼容两种字段名：契约没写死，前端用的是 `body`。
@@ -485,12 +507,35 @@ pub struct CommentBody {
     pub body: Option<String>,
     #[serde(default)]
     pub version_seq: Option<i32>,
+    /// 钉在文件哪儿（7 种 kind，见 [`crate::routes::artifacts::parse_anchor`]）。
+    #[serde(default)]
+    pub anchor: Option<serde_json::Value>,
+    /// `note`（留在文件）/ `queued`（等 `thread_id` 的下一次 send）；缺省 `queued`，
+    /// 与迁移前的行为一致（未读评论都在队列里）。
+    #[serde(default)]
+    pub delivery: Option<String>,
+    /// 排队的目标线程；`delivery = queued` 时可以不给（沿用"绑在这个线程上的
+    /// 制品"这一旧口径），给了就必须是调用方自己的线程。
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// 评论时那版文件的内容地址（前端 `ArtifactStatus.live_sha256`）。
+    #[serde(default)]
+    pub file_sha256: Option<String>,
+    /// 评论时文件的标题。
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct UpdateCommentBody {
     #[serde(default, alias = "content")]
     pub body: Option<String>,
+    /// 改投递去向：`note` / `queued`。省略 = 不动。
+    #[serde(default)]
+    pub delivery: Option<String>,
+    /// 与 `delivery` 一起给：排到哪个线程。
+    #[serde(default)]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -498,6 +543,11 @@ pub struct CommentMessageBody {
     /// 与评论正文同一套字段名：`body`，兼容 `content`。
     #[serde(default, alias = "content")]
     pub body: Option<String>,
+    /// 回复时改整条评论的投递去向（前端 `AddArtifactCommentMessageRequest`）。
+    #[serde(default)]
+    pub delivery: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
 }
 
 /// 授权请求（批次 4b）。
@@ -751,16 +801,32 @@ pub async fn create_comment(
             artifact.latest_seq
         )));
     }
+    // 锚点在**落库之前**校验：坏锚点不能留下半条评论（400 `invalid_anchor`）。
+    let anchor = parse_anchor(body.anchor.as_ref())?;
+    let (delivery, thread_id) = parse_delivery(
+        &state,
+        &principal,
+        body.delivery.as_deref(),
+        body.thread_id.as_deref(),
+    )
+    .await?;
 
     let comment = state
         .stores
         .artifact
         .add_comment(
             artifact_id,
-            Uuid::now_v7(),
-            body.version_seq,
-            &principal.user_id,
-            &text,
+            NewArtifactComment {
+                id: Uuid::now_v7(),
+                version_seq: body.version_seq,
+                author: principal.user_id.clone(),
+                body: text,
+                anchor,
+                delivery,
+                thread_id,
+                file_sha256: body.file_sha256.filter(|sha| !sha.trim().is_empty()),
+                title: body.title.filter(|title| !title.trim().is_empty()),
+            },
         )
         .await?;
     let location = format!("/api/v1/artifacts/{artifact_id}/comments/{}", comment.id);
@@ -783,13 +849,33 @@ pub async fn update_comment(
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let comment_id = parse_uuid(&raw_comment, "comment_id")?;
     let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
-    let text = comment_text(body.body.as_deref())?;
-    let updated = state
-        .stores
-        .artifact
-        .update_comment(comment.artifact_id, comment_id, &text)
-        .await?
-        .ok_or(ArtifactError::CommentNotFound)?;
+    // 只有正文没有投递字段 = 老调用方改正文，行为不变；带了投递字段就先改正文
+    // （若给了）再改去向，两个动作都返回"整条评论"。
+    let mut updated = comment.clone();
+    if body.body.is_some() {
+        let text = comment_text(body.body.as_deref())?;
+        updated = state
+            .stores
+            .artifact
+            .update_comment(comment.artifact_id, comment_id, &text)
+            .await?
+            .ok_or(ArtifactError::CommentNotFound)?;
+    }
+    if body.delivery.is_some() || body.thread_id.is_some() {
+        let (delivery, thread_id) = parse_delivery(
+            &state,
+            &principal,
+            body.delivery.as_deref(),
+            body.thread_id.as_deref(),
+        )
+        .await?;
+        updated = state
+            .stores
+            .artifact
+            .set_comment_delivery(comment.artifact_id, comment_id, delivery, thread_id)
+            .await?
+            .ok_or(ArtifactError::CommentNotFound)?;
+    }
     Ok(Json(comment_view(&state, &updated).await?))
 }
 
@@ -855,6 +941,25 @@ pub async fn add_comment_message(
         )
         .await?
         .ok_or(ArtifactError::CommentNotFound)?;
+    // 回复也可以把整条评论换个去向（前端 `AddArtifactCommentMessageRequest`）：
+    // 只给 `thread_id` 等于"排到这个线程"，只给 `delivery` 就是留在文件上。
+    let comment = if body.delivery.is_some() || body.thread_id.is_some() {
+        let (delivery, thread_id) = parse_delivery(
+            &state,
+            &principal,
+            body.delivery.as_deref(),
+            body.thread_id.as_deref(),
+        )
+        .await?;
+        state
+            .stores
+            .artifact
+            .set_comment_delivery(artifact_id, comment_id, delivery, thread_id)
+            .await?
+            .ok_or(ArtifactError::CommentNotFound)?
+    } else {
+        comment
+    };
     let view = comment_view(&state, &comment).await?;
     let location = format!(
         "/api/v1/artifacts/{artifact_id}/comments/{comment_id}/messages/{}",
@@ -1054,25 +1159,39 @@ pub async fn list_queued_comments(
         _ => None,
     };
 
-    let artifacts = state.stores.artifact.list_by_thread(thread_id).await?;
-    let mut items: Vec<(ArtifactComment, Artifact)> = Vec::new();
-    let mut messages: Vec<ArtifactCommentMessage> = Vec::new();
-    for artifact in artifacts {
-        let comments = state
-            .stores
-            .artifact
-            .unread_comments(artifact.id, &principal.user_id, after.as_deref(), limit)
-            .await?;
-        if comments.is_empty() {
-            continue;
-        }
-        messages.extend(state.stores.artifact.comment_messages(artifact.id).await?);
-        items.extend(
-            comments
-                .into_iter()
-                .map(|comment| (comment, artifact.clone())),
-        );
+    // 队列口径只有一个：`delivery = queued` 且没读过（见 `ArtifactStore::queued_comments`）。
+    // 起跑时领评论走的是同一个口径（`deliver_queued_comments`），所以"这里看到的"
+    // 与"下一次 send 真带走的"是同一批。
+    let comments = state
+        .stores
+        .artifact
+        .queued_comments(thread_id, &principal.user_id, after.as_deref(), limit)
+        .await?;
+    let mut items: Vec<(ArtifactComment, Artifact)> = Vec::with_capacity(comments.len());
+    let mut seen: std::collections::HashMap<Uuid, Artifact> = std::collections::HashMap::new();
+    for comment in comments {
+        let artifact = match seen.get(&comment.artifact_id) {
+            Some(artifact) => artifact.clone(),
+            None => {
+                // 制品可能已删除：那条评论不出现（不编造路径）。
+                let Ok(artifact) = state.stores.artifact.get(comment.artifact_id).await else {
+                    continue;
+                };
+                seen.insert(comment.artifact_id, artifact.clone());
+                artifact
+            }
+        };
+        items.push((comment, artifact));
     }
+    let messages: Vec<ArtifactCommentMessage> = if items.is_empty() {
+        Vec::new()
+    } else {
+        let mut messages = Vec::new();
+        for artifact_id in seen.keys() {
+            messages.extend(state.stores.artifact.comment_messages(*artifact_id).await?);
+        }
+        messages
+    };
     items.sort_by(|(left, _), (right, _)| {
         left.created_at
             .cmp(&right.created_at)
@@ -1103,6 +1222,57 @@ pub async fn list_queued_comments(
         comments,
         next_after,
     }))
+}
+
+/// 解析请求里的 `anchor`：7 种 kind 的形状 + 校验都在
+/// [`roostbot_store::CommentAnchor`]，这里只负责把失败转成 400 `invalid_anchor`。
+fn parse_anchor(raw: Option<&serde_json::Value>) -> Result<Option<CommentAnchor>, ArtifactError> {
+    raw.map(|value| CommentAnchor::from_json(value).map_err(ArtifactError::InvalidAnchor))
+        .transpose()
+}
+
+/// 解析 `delivery` / `thread_id`（issue #198 的投递去向）。
+///
+/// 规则（对齐前端 `holdFields` 与 `UpdateArtifactCommentRequest`）：
+/// - 省略 `delivery` 且省略 `thread_id` = `queued`（**旧行为**：未读评论都在队列里，
+///   具体线程沿用制品的绑定）；
+/// - 给了 `thread_id` = 排到那个线程（`queued`），线程必须是调用方自己的，
+///   否则 404 `thread_not_found`（不泄露存在性）；
+/// - `delivery = note` = 留在文件上，`thread_id` 一并清空；
+/// - `delivery = sent` 只有服务端能置，客户端给了就是 400 `invalid_delivery`。
+async fn parse_delivery(
+    state: &AppState,
+    principal: &Principal,
+    delivery: Option<&str>,
+    thread_id: Option<&str>,
+) -> Result<(CommentDelivery, Option<ThreadId>), ArtifactError> {
+    let delivery = match delivery.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some("note") => CommentDelivery::Note,
+        // `sent` 是服务端注入后置的状态，客户端不能自己宣布"已经送过了"。
+        Some("sent") => return Err(ArtifactError::InvalidDelivery),
+        Some("queued") | None => CommentDelivery::Queued,
+        Some(_) => return Err(ArtifactError::InvalidDelivery),
+    };
+    let thread_id = match thread_id.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => Some(
+            raw.parse::<ThreadId>()
+                .map_err(|_| ArtifactError::ThreadNotFound)?,
+        ),
+        None => None,
+    };
+    if delivery == CommentDelivery::Note {
+        if thread_id.is_some() {
+            return Err(ArtifactError::InvalidDelivery);
+        }
+        return Ok((delivery, None));
+    }
+    let Some(thread_id) = thread_id else {
+        return Ok((delivery, None));
+    };
+    if state.stores.thread.owner(thread_id).await?.as_deref() != Some(principal.user_id.as_str()) {
+        return Err(ArtifactError::ThreadNotFound);
+    }
+    Ok((delivery, Some(thread_id)))
 }
 
 /// 读一条评论的全部消息（更新/删除/回复都返回"整条评论"）。

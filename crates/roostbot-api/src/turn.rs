@@ -550,6 +550,15 @@ pub async fn start_turn_with_source(
         tracing::warn!(%thread_id, error = %err, "首回合写线程标题失败（不拦回合）");
     }
 
+    // 排队的文件评论（issue #198）：领走的动作把它们置成 `sent` + 已读，所以放在
+    // **所有会失败的前置步骤之后**——回合起不来就不该消费掉用户的评论。续跑/重试
+    // 回合（`prompt = None`）不领：它们不是"下一次 send"。
+    let comments = if prompt.is_some() {
+        deliver_queued_comments(state, thread_id, &user_id).await
+    } else {
+        Vec::new()
+    };
+
     // 走到这里才提交 vault 文件：上面的每一步都可能失败，失败时 Drop 已删文件。
     // grant（token + claims）跟着回合进 `RunStart`：工具面按 claims 的权限快照装配。
     let grant = prepared.grant;
@@ -568,6 +577,7 @@ pub async fn start_turn_with_source(
             resume,
             skills,
             known_skills,
+            comments,
             model: turn_model.model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
             context_window: turn_model.context_window,
@@ -588,6 +598,51 @@ pub async fn start_turn_with_source(
 use crate::conversation::{
     RunStart, home_workspace, load_history, persist_turn_start, record_thread_event, spawn_run,
 };
+
+/// 领走该线程排队的文件评论，并补上各自的文件路径（模型要 `read_file` 它）。
+///
+/// 存储层的错误在这里降级成空列表 + warn：评论是**附加上下文**，取不到不该让
+/// 用户这一句话发不出去（与 `sync_session_system` 的"簿记失败不拦回合"同一条）。
+async fn deliver_queued_comments(
+    state: &AppState,
+    thread_id: ThreadId,
+    user_id: &str,
+) -> Vec<crate::message_comments::InjectedComment> {
+    let comments = match state
+        .stores
+        .artifact
+        .deliver_queued_comments(
+            thread_id,
+            user_id,
+            crate::message_comments::MAX_COMMENTS_PER_SEND,
+        )
+        .await
+    {
+        Ok(comments) => comments,
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "领取排队评论失败，本轮不带评论");
+            return Vec::new();
+        }
+    };
+    let mut injected = Vec::with_capacity(comments.len());
+    for comment in comments {
+        // 路径查不到（制品刚被删）就跳过这一条：没有路径的评论模型没法用。
+        match state.stores.artifact.get(comment.artifact_id).await {
+            Ok(artifact) => injected.push(crate::message_comments::InjectedComment::new(
+                &comment,
+                artifact.path,
+            )),
+            Err(err) => {
+                tracing::warn!(
+                    comment_id = %comment.id,
+                    error = %err,
+                    "排队评论的制品取不到，跳过这一条"
+                );
+            }
+        }
+    }
+    injected
+}
 
 /// 线程不存在 / 不属于当前用户 / 已软删：统一 404，对象 detail（批次 3.5）。
 pub(crate) fn thread_not_found(thread_id: ThreadId) -> ApiError {

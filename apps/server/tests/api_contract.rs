@@ -679,3 +679,152 @@ async fn second_post_on_busy_thread_is_steered_into_the_inbox() {
     assert_eq!(pending.len(), 1, "消息必须进了收件箱");
     assert_eq!(pending[0].content, "再来一条");
 }
+
+// ------------------------------------------------- 排队的文件评论进 chat（#198）
+
+/// 排在该线程上的文件评论，会在该线程**下一次** send 的模型请求里出现；
+/// 送过一次就不再出现（`delivery = sent`），而且它只在这一轮（不落 items）。
+#[tokio::test]
+async fn a_queued_comment_rides_the_next_send() {
+    let store = Arc::new(MemoryThreadStore::new());
+    let model = Arc::new(RecordingModel::default());
+    let state = AppState::with_components(
+        test_settings(),
+        None,
+        Admission::with_limit(4),
+        store,
+        model.clone(),
+    );
+    let app = roostbot_api::router(state.clone());
+
+    // 先把线程建出来（评论要排到它上面，线程归属要能查到）。
+    assert_eq!(
+        post_message(&app, THREAD, "你好").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait_for_finished_turns(&state, thread_id(), 1).await;
+
+    // 一个制品 + 一条排到这个线程的评论（带锚点：位置与引用都要进上下文）。
+    let artifact_id = uuid::Uuid::now_v7();
+    state
+        .stores
+        .artifact
+        .create(roostbot_store::NewArtifact {
+            id: artifact_id,
+            workspace_id: uuid::Uuid::now_v7(),
+            path: "reports/光模块.md".to_owned(),
+            name: "光模块.md".to_owned(),
+            title: Some("光模块".to_owned()),
+            label: None,
+            keep_updated: false,
+        })
+        .await
+        .expect("内存制品存储建种子失败");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/comments"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "body": "这一行改成 2027",
+                        "anchor": {
+                            "kind": "block",
+                            "lines": "14-15",
+                            "label": "需求",
+                            "quote": "光模块需求翻倍"
+                        },
+                        "delivery": "queued",
+                        "thread_id": THREAD,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    // 下一次 send：模型请求里要带这条评论。
+    assert_eq!(
+        post_message(&app, THREAD, "按评论改").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait_for_finished_turns(&state, thread_id(), 2).await;
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "两个回合各一次模型调用");
+    let second = requests[1]
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n----\n");
+    assert!(
+        second.contains("[File comments]"),
+        "第二轮请求里没有评论块：{second}"
+    );
+    for expected in [
+        "reports/光模块.md",
+        "源码第 14-15 行",
+        "锚点: 需求",
+        "引用: 光模块需求翻倍",
+        "用户原话: 这一行改成 2027",
+    ] {
+        assert!(second.contains(expected), "评论块缺少 {expected}：{second}");
+    }
+    let first = requests[0]
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n----\n");
+    assert!(
+        !first.contains("[File comments]"),
+        "评论是之后才排上的，第一轮不该有：{first}"
+    );
+
+    // 评论已经送过：队列清空、状态是 sent。
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/artifacts/threads/{THREAD}/queued-comments"
+                ))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["comments"].as_array().map(Vec::len),
+        Some(0),
+        "送过的评论还在队列里：{json}"
+    );
+
+    // 再发一次：不该重复带同一批评论（也不该落在历史里）。
+    assert_eq!(
+        post_message(&app, THREAD, "再问一句").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait_for_finished_turns(&state, thread_id(), 3).await;
+    let requests = model.requests();
+    let third = requests[2]
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n----\n");
+    assert!(
+        !third.contains("[File comments]"),
+        "同一条评论被带了第二次：{third}"
+    );
+}

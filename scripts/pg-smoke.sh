@@ -294,6 +294,24 @@ else
     fail "索引缺失：runs_stale_running"
 fi
 
+# issue #198 / ADR 0031：评论锚点与投递（迁移 0050）。
+# 三件都要验：锚点列在、投递状态的 check 约束在（三态之外写不进去）、队列索引在。
+if [[ "$(sql "select count(*) from information_schema.columns where table_name='artifact_comments' and column_name='anchor'")" == "1" ]]; then
+    pass "artifact_comments.anchor 列存在（迁移 0050_artifact_comment_anchor）"
+else
+    fail "artifact_comments 缺少 anchor 列（评论位置存不下来）"
+fi
+if [[ "$(sql "select count(*) from pg_constraint where conname='artifact_comments_delivery_check' and contype='c'")" == "1" ]]; then
+    pass "约束存在：artifact_comments_delivery_check（只允许 note/queued/sent）"
+else
+    fail "artifact_comments 缺少 delivery 的 check 约束（投递状态可以写成任意值）"
+fi
+if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='artifact_comments_queued'")" ]]; then
+    pass "索引存在：artifact_comments_queued（下一次 send 取队列）"
+else
+    fail "索引缺失：artifact_comments_queued"
+fi
+
 # issue #122 / ADR 0023：retry 依赖 runs.retry_of_turn_id 的部分唯一索引。
 if [[ "$(sql "select count(*) from information_schema.columns where table_name='runs' and column_name='retry_of_turn_id'")" == "1" ]]; then
     pass "runs.retry_of_turn_id 列存在（迁移 0048_run_retry）"

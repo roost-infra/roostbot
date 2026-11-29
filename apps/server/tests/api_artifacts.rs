@@ -1330,3 +1330,334 @@ async fn queued_comments_cross_user_and_bad_cursor_are_404_or_400() {
         "invalid_after"
     );
 }
+
+// ---------------------------------------------------------- 评论锚点（issue #198）
+
+/// 7 种 anchor：各自创建，读回来逐字段相同（round-trip 的"字段不丢"）。
+#[tokio::test]
+async fn every_anchor_kind_round_trips_through_the_api() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/光模块.md").await;
+    let anchors = [
+        json!({
+            "kind": "element",
+            "path": "div#root > p:nth-child(2)",
+            "label": "第三段",
+            "quote": "这一段要改",
+            "prefix": "前面的话",
+            "suffix": "后面的话",
+            "detail": "高亮：这一段要改",
+            "point": { "x": 0.25, "y": 0.75 }
+        }),
+        json!({
+            "kind": "text",
+            "quote": "选中的文字",
+            "label": "光模块",
+            "lines": "14-15",
+            "prefix": "之前的字",
+            "suffix": "之后的字"
+        }),
+        json!({ "kind": "named", "label": "光模块出货量", "quote": "图 3" }),
+        json!({
+            "kind": "area",
+            "elements": [
+                { "lines": "7", "label": "标题", "quote": "光模块" },
+                { "path": "p:nth-child(4)", "quote": "出货量" }
+            ],
+            "count": 4,
+            "label": "标题, 出货量",
+            "rect": { "x": 0.05, "y": 0.1, "w": 0.9, "h": 0.3 }
+        }),
+        json!({ "kind": "block", "lines": "14-15", "label": "需求", "quote": "光模块需求翻倍" }),
+        json!({
+            "kind": "cells",
+            "sheet": "Model",
+            "ranges": [{ "range": "D3:D6", "values": "1\n2\n3\n4" }],
+            "point": { "x": 0.4, "y": 0.2 }
+        }),
+        json!({
+            "kind": "region",
+            "label": "出货量图",
+            "boxes": [
+                { "page": 2, "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4 },
+                { "page": 2, "x": 0.5, "y": 0.5, "w": 0.2, "h": 0.2 }
+            ]
+        }),
+    ];
+    for anchor in anchors {
+        let kind = anchor["kind"].as_str().expect("kind 是字符串").to_owned();
+        let response = harness
+            .call(
+                Method::POST,
+                format!("/api/v1/artifacts/{artifact_id}/comments"),
+                OWNER_TOKEN,
+                Some(json!({ "body": format!("{kind} 的评论"), "anchor": anchor.clone() })),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED, "{kind} 建评论失败");
+        let created = body_json(response).await;
+        assert_eq!(
+            created["anchor"], anchor,
+            "{kind}: 建评论的响应里锚点必须逐字段相同"
+        );
+
+        // 列表读回来也一样（走的是落库 → 读回的那条路）。
+        let response = harness
+            .call(
+                Method::GET,
+                format!("/api/v1/artifacts/{artifact_id}/comments"),
+                OWNER_TOKEN,
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let stored = body["comments"]
+            .as_array()
+            .expect("评论是数组")
+            .iter()
+            .find(|comment| comment["id"] == created["id"])
+            .expect("刚建的评论在列表里");
+        assert_eq!(stored["anchor"], anchor, "{kind}: 读回来锚点必须一致");
+        assert_eq!(stored["delivery"], "queued", "{kind}: 缺省投递方式是队列");
+        assert!(stored["thread_id"].is_null(), "{kind}: 没指定线程");
+    }
+}
+
+/// 迁移前的评论没有锚点：`anchor: null`，投递方式是队列（旧行为）。
+#[tokio::test]
+async fn a_comment_without_an_anchor_reads_back_null() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let response = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            Some(json!({ "body": "只有正文" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert!(created["anchor"].is_null(), "{created}");
+    assert_eq!(created["delivery"], "queued");
+    assert!(created["file_sha256"].is_null());
+    assert!(created["title"].is_null());
+}
+
+/// 非法锚点一律 400 `invalid_anchor`，且 reason 指出是哪儿不对。
+#[tokio::test]
+async fn invalid_anchors_are_rejected_with_a_code() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let cases = [
+        // area 只有一个元素。
+        json!({ "kind": "area", "elements": [{ "quote": "只有一个" }], "count": 1 }),
+        // cells 的 ranges 为空。
+        json!({ "kind": "cells", "ranges": [] }),
+        // point 越界。
+        json!({ "kind": "element", "quote": "q", "point": { "x": 1.5, "y": 0.5 } }),
+        // 文本超长（quote 上限 2000）。
+        json!({ "kind": "text", "quote": "字".repeat(2001) }),
+        // block 少了 lines。
+        json!({ "kind": "block", "label": "没有行号" }),
+        // region 的框越出自己的面。
+        json!({ "kind": "region", "boxes": [{ "x": 0.8, "y": 0.1, "w": 0.5, "h": 0.1 }] }),
+        // 别的 kind 的字段。
+        json!({ "kind": "element", "quote": "q", "lines": "7" }),
+    ];
+    for anchor in cases {
+        let response = harness
+            .call(
+                Method::POST,
+                format!("/api/v1/artifacts/{artifact_id}/comments"),
+                OWNER_TOKEN,
+                Some(json!({ "body": "坏的锚点", "anchor": anchor.clone() })),
+            )
+            .await;
+        let status = response.status();
+        let body = body_json(response).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "非法 anchor 应该 400：{anchor} → {body}"
+        );
+        assert_eq!(
+            body["detail"]["code"], "invalid_anchor",
+            "{anchor} → {body}"
+        );
+        assert!(
+            body["detail"]["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "reason 要指出哪儿不对：{anchor} → {body}"
+        );
+    }
+    // 被拒的请求不留评论。
+    let response = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    let body = body_json(response).await;
+    assert_eq!(body["comments"].as_array().map(Vec::len), Some(0), "{body}");
+}
+
+/// 投递去向：`note` 不进队列，`queued` + 线程进该线程的队列，`sent` 客户端不能给。
+#[tokio::test]
+async fn comment_delivery_controls_the_queue() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
+
+    let note = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            Some(json!({ "body": "留在文件上", "delivery": "note" })),
+        )
+        .await;
+    assert_eq!(note.status(), StatusCode::CREATED);
+    assert_eq!(body_json(note).await["delivery"], "note");
+
+    let queued = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            Some(json!({
+                "body": "排到线程",
+                "delivery": "queued",
+                "thread_id": thread_id.to_string()
+            })),
+        )
+        .await;
+    assert_eq!(queued.status(), StatusCode::CREATED);
+    let queued_body = body_json(queued).await;
+    assert_eq!(queued_body["delivery"], "queued");
+    assert_eq!(queued_body["thread_id"], thread_id.to_string());
+
+    // 队列里只有排队的那条：`note` 不进任何队列。
+    let response = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/threads/{thread_id}/queued-comments"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let comments = body["comments"].as_array().expect("评论是数组");
+    assert_eq!(comments.len(), 1, "{body}");
+    assert_eq!(comments[0]["body"], "排到线程");
+    assert_eq!(comments[0]["delivery"], "queued");
+
+    // 客户端不能自己说"已经送过了"。
+    let sent = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            Some(json!({ "body": "我说送过了", "delivery": "sent" })),
+        )
+        .await;
+    assert_eq!(sent.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(sent).await["detail"]["code"], "invalid_delivery");
+
+    // 排到别人的线程 = 404（不泄露存在性）。
+    let cross = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OTHER_TOKEN,
+            Some(json!({
+                "body": "别人的线程",
+                "delivery": "queued",
+                "thread_id": thread_id.to_string()
+            })),
+        )
+        .await;
+    assert_eq!(cross.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(cross).await["detail"]["code"], "thread_not_found");
+}
+
+/// PATCH 改投递去向（前端"留在文件上"就是这个请求）；PATCH 只改正文的行为不变。
+#[tokio::test]
+async fn patch_moves_a_comment_out_of_the_queue() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
+    let comment_id = harness
+        .seed_comment(&artifact_id, OWNER_TOKEN, "排队中")
+        .await;
+
+    // 未读 + 绑定了线程 = 在队列里。
+    harness
+        .call(
+            Method::PUT,
+            format!("/api/v1/artifacts/{artifact_id}/binding"),
+            OWNER_TOKEN,
+            Some(json!({ "thread_id": thread_id.to_string() })),
+        )
+        .await;
+    let response = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/threads/{thread_id}/queued-comments"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(
+        body_json(response).await["comments"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 改正文（老行为）。
+    let response = harness
+        .call(
+            Method::PATCH,
+            format!("/api/v1/artifacts/{artifact_id}/comments/{comment_id}"),
+            OWNER_TOKEN,
+            Some(json!({ "body": "改过的正文" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["body"], "改过的正文");
+
+    // 留在文件上 = 退出队列。
+    let response = harness
+        .call(
+            Method::PATCH,
+            format!("/api/v1/artifacts/{artifact_id}/comments/{comment_id}"),
+            OWNER_TOKEN,
+            Some(json!({ "delivery": "note" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["delivery"], "note");
+    assert!(body["thread_id"].is_null(), "{body}");
+    let response = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/threads/{thread_id}/queued-comments"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(
+        body_json(response).await["comments"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "留在文件上的评论不该还在队列里"
+    );
+}
