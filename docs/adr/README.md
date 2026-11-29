@@ -30,6 +30,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0026 | 运行中的机器现场读磁盘，桌面状态跟 computeruse 走（#100） | — / #100 | 已合入（原 0019） |
 | 0027 | 平台技能物化到工作区，清单记在 `.roostbot/skills-manifest.json`（#91） | — / #108 | 已合入（原 0019） |
 | 0028 | 在 `Model` trait 边界录制 transcript 做确定性回放（#80） | — / #125 | 已合入（原 0021） |
+| 0029 | harness 与 domain pack 的边界（先拆契约，不拆进程） | `docs/adr-harness-domain` | 待合入 |
 
 ### 2026-11-29 撞号清理
 
