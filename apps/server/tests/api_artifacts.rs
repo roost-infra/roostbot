@@ -1593,7 +1593,7 @@ async fn patch_moves_a_comment_out_of_the_queue() {
     let artifact_id = harness.seed("reports/a.md").await;
     let thread_id = harness.seed_thread(OWNER_TOKEN).await;
     let comment_id = harness
-        .seed_comment(&artifact_id, OWNER_TOKEN, "排队中")
+        .seed_comment(artifact_id, OWNER_TOKEN, "排队中")
         .await;
 
     // 未读 + 绑定了线程 = 在队列里。
