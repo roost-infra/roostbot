@@ -38,8 +38,6 @@
 use chrono::{DateTime, Datelike, Offset, Utc, Weekday};
 use chrono_tz::Tz;
 
-use crate::system_prompt::{USER_MEMORY, WORKSPACE_MEMORY};
-
 /// 记忆索引的文件名：**只注入它，不注入它指向的文件**。
 pub const MEMORY_INDEX_FILE: &str = "memory.md";
 
@@ -373,12 +371,6 @@ pub fn read_index(path: &std::path::Path) -> std::io::Result<Option<String>> {
     }
 }
 
-/// 记忆索引的两个**挂载点**（模型视角），给调用方拼前缀用。
-#[must_use]
-pub fn memory_mounts() -> (&'static str, &'static str) {
-    (USER_MEMORY, WORKSPACE_MEMORY)
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
@@ -429,8 +421,9 @@ mod tests {
             !text.contains("当前时间："),
             "绝对时间只能放在时间戳里: {text}"
         );
-        // 具体的日期也不许出现：跨零点就换 hash，等于每天白追加一次头部。
-        assert!(!text.contains("周"), "稳定段不能出现星期/日期: {text}");
+        // 时间戳里的星期是「（周日）」那样带括号的：稳定段不许出现它，否则跨零点
+        // 就换 hash，等于每天白追加一次头部。
+        assert!(!text.contains("（周"), "稳定段不能出现星期/日期: {text}");
     }
 
     #[test]
@@ -598,13 +591,14 @@ mod tests {
         );
     }
 
-    /// 记忆索引的挂载点常量必须与 `system_prompt` 的同一份（两处写死会漂）。
+    /// 索引路径必须挂在 `system_prompt` 的那两个挂载点下面（两处写死会漂）。
     #[test]
-    fn memory_mounts_match_the_prompt_constants() {
-        let (user, workspace) = memory_mounts();
-        assert_eq!(user, crate::system_prompt::USER_MEMORY);
-        assert_eq!(workspace, crate::system_prompt::WORKSPACE_MEMORY);
-        assert!(USER_MEMORY_INDEX.starts_with(user));
-        assert!(WORKSPACE_MEMORY_INDEX.starts_with(workspace));
+    fn index_paths_hang_under_the_prompt_mounts() {
+        assert!(USER_MEMORY_INDEX.starts_with(crate::system_prompt::USER_MEMORY));
+        assert!(USER_MEMORY_INDEX_NESTED.starts_with(crate::system_prompt::USER_MEMORY));
+        assert!(WORKSPACE_MEMORY_INDEX.starts_with(crate::system_prompt::WORKSPACE_MEMORY));
+        assert!(WORKSPACE_MEMORY_INDEX_NESTED.starts_with(crate::system_prompt::WORKSPACE_MEMORY));
+        assert!(USER_MEMORY_INDEX.ends_with(MEMORY_INDEX_FILE));
+        assert!(WORKSPACE_MEMORY_INDEX.ends_with(MEMORY_INDEX_FILE));
     }
 }

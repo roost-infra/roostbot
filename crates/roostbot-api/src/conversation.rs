@@ -380,11 +380,14 @@ async fn session_runtime_context(
             &[
                 (
                     crate::runtime_context::USER_MEMORY_INDEX,
-                    tier.join("memory.md"),
+                    tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
                 ),
                 (
                     crate::runtime_context::USER_MEMORY_INDEX_NESTED,
-                    tier.join("memory/memory.md"),
+                    tier.join(format!(
+                        "memory/{}",
+                        crate::runtime_context::MEMORY_INDEX_FILE
+                    )),
                 ),
             ],
             "跨工作区的用户级",
@@ -399,15 +402,21 @@ async fn session_runtime_context(
             &[
                 (
                     crate::runtime_context::WORKSPACE_MEMORY_INDEX,
-                    tier.join("memory.md"),
+                    tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
                 ),
                 (
                     crate::runtime_context::WORKSPACE_MEMORY_INDEX_NESTED,
-                    tier.join("memory/memory.md"),
+                    tier.join(format!(
+                        "memory/{}",
+                        crate::runtime_context::MEMORY_INDEX_FILE
+                    )),
                 ),
                 (
                     crate::runtime_context::WORKSPACE_MEMORY_INDEX_DSALPHA,
-                    root.join(".agents/memory/memory.md"),
+                    root.join(format!(
+                        ".agents/memory/{}",
+                        crate::runtime_context::MEMORY_INDEX_FILE
+                    )),
                 ),
             ],
             "当前工作区",
@@ -1940,12 +1949,23 @@ mod tests {
         );
         assert_eq!(projected[0].role, roostbot_agent::Role::System);
         assert_eq!(projected[0].content, changed[0]);
+        // 只数**会话级** system：每回合的 `[System context update]` 时间戳不是头部。
         assert_eq!(
             projected
                 .iter()
                 .filter(|message| message.role == roostbot_agent::Role::System)
+                .filter(|message| !message
+                    .content
+                    .starts_with(crate::runtime_context::STAMP_MARKER))
                 .count(),
             2
+        );
+        // 时间戳确实进了请求上下文（每回合一条，或同一分钟内的重试合并）。
+        assert!(
+            projected.iter().any(|message| message
+                .content
+                .starts_with(crate::runtime_context::STAMP_MARKER)),
+            "回合 system 里必须有当前时间: {projected:?}"
         );
     }
 
@@ -2435,7 +2455,7 @@ mod tests {
         let user_root = state.stores.memory.user_root("user-a");
         std::fs::create_dir_all(&user_root).expect("建用户记忆根");
         std::fs::write(
-            user_root.join("memory.md"),
+            user_root.join(crate::runtime_context::MEMORY_INDEX_FILE),
             "- 长期偏好 → details/pref.md\n",
         )
         .expect("写用户索引");
@@ -2445,7 +2465,7 @@ mod tests {
             .workspace_root(&state.workspace_root(&workspace));
         std::fs::create_dir_all(&ws_tier).expect("建工作区记忆根");
         std::fs::write(
-            ws_tier.join("memory.md"),
+            ws_tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
             "- 本工作区结论 → details/ws.md\n",
         )
         .expect("写工作区索引");
@@ -2481,7 +2501,7 @@ mod tests {
         assert!(head.contains("- 本工作区结论 → details/ws.md"), "{head}");
         assert!(head.contains("## 任务目录"), "{head}");
         assert!(
-            !head.contains(crate::runtime_context::STAMP_MARKER),
+            !head.contains("当前时间："),
             "绝对时间不能进稳定段（否则 hash 每回合都变）: {head}"
         );
 
@@ -2513,8 +2533,10 @@ mod tests {
         assert!(changed[1].contains("- 描述：只看港股"), "{}", changed[1]);
 
         // 记忆索引清空：整段消失（不留空标题）。
-        std::fs::remove_file(user_root.join("memory.md")).expect("删用户索引");
-        std::fs::remove_file(ws_tier.join("memory.md")).expect("删工作区索引");
+        std::fs::remove_file(user_root.join(crate::runtime_context::MEMORY_INDEX_FILE))
+            .expect("删用户索引");
+        std::fs::remove_file(ws_tier.join(crate::runtime_context::MEMORY_INDEX_FILE))
+            .expect("删工作区索引");
         sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let cleared = session_items(&store, thread_id).await;
         assert_eq!(cleared.len(), 3, "索引变化只追加一条");

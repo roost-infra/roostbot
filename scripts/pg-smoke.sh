@@ -427,11 +427,19 @@ else
     fail "GET /threads/{id} 历史不完整：$ITEM_REPORT"
 fi
 
+# 条数**不写死**：除了「会话 system + 2 轮 user/agent」，每个回合还会追加一条
+# `[System context update]` 时间戳（issue #188，同一分钟内的两轮会合并成一条）。
+# 这里钉的是不变量：seq 从 1 连续无空洞 + 对话 item 恰好 4 条。
 DB_ITEMS=$(sql "select count(*) || '/' || min(seq) || '/' || max(seq) from items where thread_id='${THREAD}'")
-if [[ "$DB_ITEMS" == "5/1/5" ]]; then
-    pass "items 表实际落了 5 条（会话 system + 2 轮 user/agent）、seq 1..5 无空洞"
+DB_CONV=$(sql "select count(*) from items where thread_id='${THREAD}' and kind <> 'system_message'")
+DB_COUNT=${DB_ITEMS%%/*}
+DB_REST=${DB_ITEMS#*/}
+DB_MIN=${DB_REST%%/*}
+DB_MAX=${DB_REST##*/}
+if [[ "$DB_MIN" == "1" && "$DB_COUNT" == "$DB_MAX" && "$DB_CONV" == "4" ]]; then
+    pass "items 表 seq 1..${DB_MAX} 无空洞；对话 item 4 条，其余是会话 system / 每回合时间戳"
 else
-    fail "items 表落库不符合预期（count/min/max = ${DB_ITEMS}）"
+    fail "items 表落库不符合预期（count/min/max = ${DB_ITEMS}，对话 item = ${DB_CONV}）"
 fi
 
 THREAD_WS1=$(jget "$TMP_DIR/thread.json" thread.workspace_id)
