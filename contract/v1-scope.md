@@ -569,13 +569,13 @@
 | POST | `/workspaces/{workspace_id}/file-grant` | 保留 | 工作区 CRUD / 启停 | `web/src/pages/ChatAgent/utils/api/shareLinks.ts:44` |
 | DELETE | `/workspaces/{workspace_id}/files` | 保留 | 工作区 CRUD / 启停 | `web/src/pages/ChatAgent/utils/api/files.ts:297` |
 | GET | `/workspaces/{workspace_id}/files` | 保留 | 工作区 CRUD / 启停 | `web/src/pages/ChatAgent/utils/api/messages.ts:841` |
-| POST | `/workspaces/{workspace_id}/files/backup` | 暂缓 | 文件备份/恢复，v1 不做 | `web/src/pages/ChatAgent/utils/api/files.ts:258` |
-| GET | `/workspaces/{workspace_id}/files/backup-status` | 暂缓 | 文件备份/恢复，v1 不做 | `web/src/pages/ChatAgent/utils/api/files.ts:264` |
+| POST | `/workspaces/{workspace_id}/files/backup` | 暂缓 | 文件备份/恢复，v1 不做；远端 provider 返回 501 `workspace_backup_unsupported`（#174 沙箱权威） | `web/src/pages/ChatAgent/utils/api/files.ts:258` |
+| GET | `/workspaces/{workspace_id}/files/backup-status` | 暂缓 | 文件备份/恢复，v1 不做；远端 provider 返回 501 `workspace_backup_unsupported` | `web/src/pages/ChatAgent/utils/api/files.ts:264` |
 | GET | `/workspaces/{workspace_id}/files/download` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:51` |
 | GET | `/workspaces/{workspace_id}/files/download-url` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:228` |
 | GET | `/workspaces/{workspace_id}/files/read` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:34` |
 | POST | `/workspaces/{workspace_id}/files/resolve` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:21` |
-| POST | `/workspaces/{workspace_id}/files/restore-choice` | 暂缓 | 文件备份/恢复，v1 不做 | `web/src/pages/ChatAgent/utils/api/workspaces.ts:182` |
+| POST | `/workspaces/{workspace_id}/files/restore-choice` | 暂缓 | 文件备份/恢复，v1 不做；远端 provider 返回 501 `workspace_backup_unsupported` | `web/src/pages/ChatAgent/utils/api/workspaces.ts:182` |
 | POST | `/workspaces/{workspace_id}/files/upload` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:317` |
 | POST | `/workspaces/{workspace_id}/files/uploads` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:372` |
 | DELETE | `/workspaces/{workspace_id}/files/uploads/{upload_id}` | 保留 | 文件读写与分片上传 | `web/src/pages/ChatAgent/utils/api/files.ts:403` |

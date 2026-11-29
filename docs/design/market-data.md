@@ -332,6 +332,7 @@ artifact 级字段：
 | 名称 | 1h |
 | secid 解析 | 1h（负缓存 5min） |
 | A 股聚合（breadth/rank/sectors/volume-surge） | 45s |
+| A 股池子 / 盘口异动（limit-pools/unusual，push2ex） | 30s（盘中）/ 300s（非交易时段，provider 内） |
 
 语义与代理层一致：
 
@@ -342,8 +343,8 @@ artifact 级字段：
 
 ### 5.1 A 股聚合端点（#157）
 
-全部前缀 `/api/v1/market-data/ashare`，响应外壳与其它行情端点一致
-（`{data, as_of, stale, source}`，`stale: true` 带 `Warning: 110`）：
+全部前缀 `/api/v1/market-data/ashare`，响应是**扁平对象**（不套 `{data, …}` 信封，
+与 `docs/contracts/market-data.md` §2.2 一致）；`stale: true` 带 `Warning: 110`：
 
 - `breadth`：`{total, up, down, flat, limit_up, limit_down, temperature,
   distribution: [{bucket, count}], as_of, stale, source}`；13 个涨跌幅桶
@@ -362,6 +363,52 @@ artifact 级字段：
 兼容说明：`rank` 同时给 `turnover` 与 `turnover_rate`、`sectors` 同时给
 `leading` 与 `lead_name` / `lead_symbol`，旧前端字段暂不删除（下一版再议）。
 上游失败：有 45s 过期缓存 → `200 + stale`；没有缓存 → 502（未配置 503）。
+
+### 5.2 A 股 P1-A：push2ex 池子 / 盘口异动 / 情绪（#173）
+
+契约与实测事实全部钉在 `docs/adr/0030-ashare-limit-pools-p1a.md`，这里只记实现取舍。
+
+**数据源**：东财 `push2ex`（未文档化私有接口），客户端在
+`crates/roostbot-market/src/push2ex.rs`（`Push2exClient`），复用既有
+`HttpTransport` / `CircuitBreaker` / `TtlCache`：
+
+| 上游接口 | 用途 | 备注 |
+|---|---|---|
+| `getTopicZTPool` / `getTopicDTPool` / `getTopicZBPool` | 涨停 / 跌停 / 炸板池 | `date=YYYYMMDD` 必填；`pagesize=1000` 按 `tc` 翻页（≤20 页） |
+| `getYesterdayZTPool` | 昨日涨停池（含今日表现） | 只给情绪指标用，**不是**对外端点 |
+| `getAllStockChanges` | 盘口异动 | `type=` 逗号分隔类型码；按 `tm` 倒序取一页 |
+
+**三个硬事实**（决定实现形状）：
+
+1. **上游只给当天**。显式请求过去日期时 `tc>0` 但 `pool=[]`（或错乱数据），
+   所以历史池子只能来自我们自己的 PG（迁移 `0049_market_limit_pools.sql`）。
+   `limit-pools?date=` 因此是"只读本地"模式，无行 → 404 `pool_history_unavailable`。
+2. **`qdate` 是实际数据日**。非交易日 / 盘前请求"当天"时上游回退最近交易日
+   （2026-11-29 周日 → `qdate=20261127`）；响应 `date` 取 `qdate`，
+   `requested_date` 取我们请求的那天，两者可能不同。
+3. **盘中池子成员会跨池迁移**。10:00 在炸板池、14:00 回封进涨停池的股票，
+   若只 upsert 会同时留在两个池子，封板率自相矛盾；所以同 `(pool_date, kind)`
+   **整组替换**（单事务先删后写，`MarketStore::replace_limit_pool_rows`）。
+   情绪行按 `pool_date` upsert（当日盘中可刷新，历史行不再改）。
+
+**端点**（`crates/roostbot-api/src/routes/market_ashare.rs`）：
+
+- `limit-pools`：实时模式 = provider 取数 → 按响应 `date`+`kind` 写穿 PG → 返回
+  上游形状；history 模式 `source: "history"`、`as_of` = 数据日 15:00+08:00。
+  写穿失败只 `warn` 不影响读（历史是增量资产，读可用性优先）。
+- `unusual`：直接透传，`type` 空 = 全部 22 类；`limit` 默认 50 / 上限 200。
+  `info` 原样透传（格式按类型而异，不猜语义）。
+- `sentiment`：`tokio::join!` 取四个池子，按 ADR 口径折成一天：
+  `touched = up + broken`、`seal_rate = up / touched`、
+  `promotion_rate = 今日 boards>=2 家数 / 昨日池家数`、
+  `premium = 昨日池今日 zdp 均值 / 100`、`losing_effect = 昨日池今日 zdp<0 占比`。
+  任一池子失败不返回半套数字；`as_of` 取四份里**最早**的，`stale` 取并集，
+  `source` 不一致标 `mixed`。先 upsert 当日行，再读回最近 20 个交易日作为 `trend`。
+
+存储：`roostbot-store::MarketStore` 新增四个方法 + `LimitPoolRow` / `SentimentRow`
+（`MemoryMarketStore` / `PgMarketStore` 两实现，测试用内存实现，不新增 `Stores`
+字段）；SQL 在 `roostbot-db/src/repo/market.rs`（numeric 读写显式 `::numeric` /
+`::float8` cast）。金额单位 = 元；`change_pct` 等 = 百分数；比率字段 = 小数。
 
 ## 6. 错误分类
 

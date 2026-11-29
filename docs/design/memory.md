@@ -148,7 +148,16 @@ CompositeFilesystemBackend（按路径前缀路由）
 | 写权限检查 | `CompositeFs.writable`（来自 `workspace.access`）；`read_only` 时挂载点写入 → 403 `write_denied` |
 
 四个挂载点：`.agents/user`（带容量）、`.agents/workspace`（带容量）、`.agents/skills`（只读，
-从 `SkillStore` 投影为 `<name>/SKILL.md`）；其余路径走默认后端（工作区目录）。
+从 `SkillStore` 投影为 `<name>/SKILL.md`）；其余路径走默认后端（工作区目录——远端
+provider 下这个默认后端是沙箱里的 `SandboxFs`，见
+`docs/design/sandbox-providers.md` §15）。
+
+**`.agents` 永远是宿主挂载点**：远端 provider（daytona）下记忆/技能不进沙箱。
+`run_command` 的 mount_guard 会拒绝 `.agents` 的引用——带分隔符的 `.agents/**`
+和裸引用（`ls .agents`、`cd .agents`）都拒——并提示"记忆在宿主挂载点，请改用
+read_file / write_file / list_dir"，所以模型不会在沙箱里得到误导性的"目录不存在"
+（这是设计如此，不是路径拼接 bug）。要读记忆用文件工具或 HTTP 文件面（都走
+`CompositeFs` 挂载点）。
 
 前缀匹配规则：路径**等于**挂载点或以「挂载点 + `/`」开头才算命中（`.agents/user2` 不命中），
 多个命中时**最长前缀优先**；`.agents` 这类挂载点祖先目录由 `CompositeFs` 合成（默认后端的

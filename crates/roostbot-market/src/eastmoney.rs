@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -40,6 +40,7 @@ use crate::parse::{
     parse_detail_line, parse_kline_line, parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row,
     tz_for_market, volume_unit_for_market,
 };
+use crate::push2ex::{LimitPoolKind, Push2exClient, Push2exConfig, UnusualKind};
 use crate::quote::QuoteBatch;
 use crate::secid::{
     SecId, SecIdCache, builtin_secid, normalize_symbol, secid_from_numeric, secid_from_suffix,
@@ -290,6 +291,8 @@ pub struct EastmoneyProvider {
     config: EastmoneyConfig,
     cache: TtlCache,
     secids: SecIdCache,
+    /// push2ex（池子 / 盘口异动）客户端：懒构造，复用同一个传输层与连接池。
+    push2ex: OnceLock<Push2exClient>,
     health: Mutex<ProviderHealth>,
 }
 
@@ -313,9 +316,18 @@ impl EastmoneyProvider {
             transport,
             cache: TtlCache::new(config.cache_capacity),
             secids: SecIdCache::new(config.secid_ttl, config.secid_negative_ttl),
+            push2ex: OnceLock::new(),
             config,
             health: Mutex::new(ProviderHealth::default()),
         }
+    }
+
+    /// push2ex 客户端（懒构造）：只有池子 / 盘口异动端点会用到，复用同一个
+    /// [`HttpTransport`]，测试注入的假传输因此能直接回放 push2ex fixture。
+    fn push2ex(&self) -> &Push2exClient {
+        self.push2ex.get_or_init(|| {
+            Push2exClient::new(Arc::clone(&self.transport), Push2exConfig::default())
+        })
     }
 
     /// 本实例观察到的上游健康度。
@@ -1938,6 +1950,33 @@ impl MarketProvider for EastmoneyProvider {
             self.ashare_volume_surge_inner(days, limit).await
         })
         .await
+    }
+
+    // ------------------------------------------------------------ A 股 push2ex
+
+    async fn ashare_limit_pools(&self, kind: LimitPoolKind) -> Result<Value, MarketError> {
+        // `previous` 是情绪指标的内部值，外部端点传进来按参数非法处理（诚实报错）。
+        if !kind.is_external() {
+            return Err(MarketError::Invalid {
+                message: format!(
+                    "ashare_limit_pools 只接受 up/down/broken，收到 {}",
+                    kind.as_str()
+                ),
+            });
+        }
+        self.push2ex().limit_pool(kind).await
+    }
+
+    async fn ashare_yesterday_limit_up_pool(&self) -> Result<Value, MarketError> {
+        self.push2ex().yesterday_limit_up_pool().await
+    }
+
+    async fn ashare_unusual(
+        &self,
+        kinds: &[UnusualKind],
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        self.push2ex().unusual(kinds, limit).await
     }
 }
 

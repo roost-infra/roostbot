@@ -19,8 +19,17 @@ const drawn: {
   grid: DashboardPrefs | null;
   stack: DashboardPrefs | null;
   headerEdit: { editMode: boolean; onEditModeChange: (v: boolean) => void } | undefined | 'unrendered';
+  headerMarket: 'cn' | 'us' | undefined;
+  onMarketChange: ((market: 'cn' | 'us') => void) | undefined;
   addOpen: boolean;
-} = { grid: null, stack: null, headerEdit: 'unrendered', addOpen: false };
+} = {
+  grid: null,
+  stack: null,
+  headerEdit: 'unrendered',
+  headerMarket: undefined,
+  onMarketChange: undefined,
+  addOpen: false,
+};
 
 vi.mock('@/hooks/useIsMobile', () => ({
   useIsMobile: () =>
@@ -78,8 +87,18 @@ vi.mock('../hooks/useOnboarding', () => ({
   snoozePersonalization: vi.fn(),
 }));
 vi.mock('../components/DashboardHeader', () => ({
-  default: ({ edit }: { edit?: { editMode: boolean; onEditModeChange: (v: boolean) => void } }) => {
+  default: ({
+    edit,
+    market,
+    onMarketChange,
+  }: {
+    edit?: { editMode: boolean; onEditModeChange: (v: boolean) => void };
+    market?: 'cn' | 'us';
+    onMarketChange?: (market: 'cn' | 'us') => void;
+  }) => {
     drawn.headerEdit = edit;
+    drawn.headerMarket = market;
+    drawn.onMarketChange = onMarketChange;
     return <div data-testid="dashboard-header" />;
   },
 }));
@@ -109,7 +128,7 @@ vi.mock('../widgets/framework/DashboardStack', () => ({
 }));
 
 import Dashboard from '../Dashboard';
-import { defaultLayout } from '../widgets/presets';
+import { defaultLayout, getPreset } from '../widgets/presets';
 import { DASHBOARD_PREFS_VERSION } from '../widgets/types';
 
 function renderDashboard(queryClient: QueryClient) {
@@ -141,6 +160,8 @@ describe('Dashboard', () => {
     drawn.grid = null;
     drawn.stack = null;
     drawn.headerEdit = 'unrendered';
+    drawn.headerMarket = undefined;
+    drawn.onMarketChange = undefined;
     drawn.addOpen = false;
     prefsState.current = { other_preference: { theme: 'dark' } };
   });
@@ -150,7 +171,7 @@ describe('Dashboard', () => {
     const { getByTestId, queryByTestId } = renderDashboard(makeClient());
     expect(getByTestId('dashboard-grid')).toBeInTheDocument();
     expect(queryByTestId('dashboard-stack')).toBeNull();
-    expect(drawn.grid?.widgets.map((w) => w.id)).toEqual(defaultLayout().widgets.map((w) => w.id));
+    expect(drawn.grid?.widgets.map((w) => w.id)).toEqual(defaultLayout('ashare').widgets.map((w) => w.id));
     expect(drawn.headerEdit).toEqual(expect.objectContaining({ editMode: false }));
     expect(mockMutate).not.toHaveBeenCalled();
   });
@@ -174,7 +195,7 @@ describe('Dashboard', () => {
     const { getByTestId, queryByTestId } = renderDashboard(makeClient());
     expect(getByTestId('dashboard-stack')).toBeInTheDocument();
     expect(queryByTestId('dashboard-grid')).toBeNull();
-    expect(drawn.stack?.widgets.map((w) => w.id)).toEqual(defaultLayout().widgets.map((w) => w.id));
+    expect(drawn.stack?.widgets.map((w) => w.id)).toEqual(defaultLayout('ashare').widgets.map((w) => w.id));
     expect(drawn.headerEdit).toBeUndefined();
   });
 
@@ -197,7 +218,7 @@ describe('Dashboard', () => {
     prefsState.current = null;
     const { getByTestId } = renderDashboard(makeClient({ primed: false }));
     expect(getByTestId('dashboard-grid')).toBeInTheDocument();
-    expect(drawn.grid?.widgets.map((w) => w.id)).toEqual(defaultLayout().widgets.map((w) => w.id));
+    expect(drawn.grid?.widgets.map((w) => w.id)).toEqual(defaultLayout('ashare').widgets.map((w) => w.id));
     expect(drawn.headerEdit).toBeUndefined();
   });
 
@@ -215,5 +236,61 @@ describe('Dashboard', () => {
     expect(queryByTestId('dashboard-stack')).toBeNull();
     expect(drawn.headerEdit).toBe('unrendered');
     expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it('seeds the A-share board on the first A-share switch from an untouched shipped layout', () => {
+    const old = getPreset('morning-brief');
+    prefsState.current = { other_preference: { dashboard: { ...old, market: 'us' } } };
+    renderDashboard(makeClient());
+    expect(drawn.headerMarket).toBe('us');
+
+    act(() => drawn.onMarketChange?.('cn'));
+
+    expect(drawn.headerMarket).toBe('cn');
+    expect(drawn.grid?.widgets.map((w) => w.type).sort()).toEqual(
+      getPreset('ashare').widgets.map((w) => w.type).sort(),
+    );
+  });
+
+  it('keeps a reader-arranged layout, cells included, on the first A-share switch', () => {
+    // The assistant canvas is core widgets, so the drawn grid is the saved
+    // layout itself rather than the visibility fallback — the snapshot below is
+    // the reader's arrangement, cell positions included.
+    const base = getPreset('assistant');
+    prefsState.current = {
+      other_preference: {
+        dashboard: {
+          ...base,
+          market: 'us',
+          layouts: {
+            ...base.layouts,
+            lg: (base.layouts.lg ?? []).map((cell, index) =>
+              index === 0 ? { ...cell, x: cell.x + 1 } : cell,
+            ),
+          },
+        },
+      },
+    };
+    renderDashboard(makeClient());
+    const beforeTypes = drawn.grid?.widgets.map((w) => w.type).sort();
+    const beforeLayouts = JSON.parse(JSON.stringify(drawn.grid?.layouts ?? {})) as unknown;
+
+    act(() => drawn.onMarketChange?.('cn'));
+
+    expect(drawn.headerMarket).toBe('cn');
+    expect(drawn.grid?.widgets.map((w) => w.type).sort()).toEqual(beforeTypes);
+    expect(JSON.parse(JSON.stringify(drawn.grid?.layouts ?? {}))).toEqual(beforeLayouts);
+  });
+
+  it('never applies a preset when switching back to US', () => {
+    const saved = { ...getPreset('ashare'), market: 'cn' as const, marketSeeded: { cn: true as const } };
+    prefsState.current = { other_preference: { dashboard: saved } };
+    renderDashboard(makeClient());
+    const before = drawn.grid?.widgets.map((w) => w.type);
+
+    act(() => drawn.onMarketChange?.('us'));
+
+    expect(drawn.headerMarket).toBe('us');
+    expect(drawn.grid?.widgets.map((w) => w.type)).toEqual(before);
   });
 });

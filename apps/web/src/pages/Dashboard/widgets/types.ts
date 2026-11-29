@@ -117,6 +117,15 @@ export interface DashboardPrefs {
    * field is additive and needs no version bump.
    */
   market?: DashboardMarket;
+  /**
+   * The markets whose first-visit layout has already been applied by the
+   * dashboard itself (issue #171): the reader clicked A-shares for the first
+   * time and the A-share board took the place of an untouched shipped layout.
+   * A set market is never seeded again — a later switch only changes the data
+   * region. Additive like `market`, so a record saved before this flag existed
+   * reads as "never seeded" and needs no version bump.
+   */
+  marketSeeded?: Partial<Record<DashboardMarket, true>>;
   widgets: WidgetInstance[];
   layouts: Partial<Record<BreakpointKey, RGLItem[]>>;
   lastBreakpoint?: BreakpointKey;
