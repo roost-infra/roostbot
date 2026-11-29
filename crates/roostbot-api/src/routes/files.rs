@@ -3,8 +3,10 @@
 //!
 //! **全部复用 `roostbot_tools::FileSystem` / `LocalFs`**：路径越界防护（先拒绝、
 //! 再拼接、最后 canonicalize 校验前缀）与写策略只有一套实现，这里只负责：
-//! 1. 组装每请求的文件系统（`workspaces::workspace_composite_fs_full`：默认后端 =
-//!    工作区目录，`.agents/user` / `.agents/workspace` / `.agents/skills` 是挂载点）。
+//! 1. 组装每请求的文件系统（`workspaces::workspace_composite_fs_full`：默认后端
+//!    按 provider 选——远端 provider（daytona）是沙箱 `SandboxFs`，local / docker
+//!    是工作区宿主目录；`.agents/user` / `.agents/workspace` / `.agents/skills`
+//!    永远是宿主挂载点）。见 `docs/design/sandbox-providers.md` §15。
 //!    用户面**全量挂载**：bot 的 `memory_scopes` 是 agent 面的行为边界，不限制
 //!    用户自己管理记忆（见 `workspaces::workspace_composite_fs` 的文档）；
 //! 2. 把 `ToolError` 映射成契约里的状态码与 `code`（[`map_file_error`]）；
@@ -12,6 +14,11 @@
 //!
 //! **大文件不整块进内存**：下载走 `tokio::fs::File` + `ReaderStream`；分片上传的
 //! 合并逐片流式读写并边算 sha256，全部校验通过后 rename 到目标路径。
+//!
+//! 注意：下载 / 签名下载 / 路径解析 / 分片上传**仍直接操作宿主目录**
+//! （[`workspace_backend`]）。`ExecServer` 还没有二进制流式接口，这些端点在
+//! 远端 provider 下看不到沙箱独有/更新过的文件，见 `sandbox-providers.md` §15
+//! 的已知限制；迁移它们不在 issue #174 的范围。
 //!
 //! 分片上传的临时片在 `<data_dir>/uploads/<upload_id>/`（[`AppState::uploads_root`]），
 //! 与工作区目录分开：未完成的上传不是工作区文件，取消时整目录删掉即可。

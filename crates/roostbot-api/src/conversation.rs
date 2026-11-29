@@ -38,7 +38,7 @@ use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::Principal;
 use crate::bot_resolver;
 use crate::error::ApiError;
-use crate::routes::workspaces::workspace_composite_fs_with_default;
+use crate::routes::workspaces::workspace_composite_fs;
 use crate::runs::RunHub;
 use crate::state::AppState;
 use crate::stream_metrics::{MetricsRecorder, TimedModel, timed_tools};
@@ -1187,59 +1187,11 @@ async fn turn_workspace_fs(
     };
     let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
     let principal = Principal { user_id };
-    // daytona 的容器里没有宿主工作区目录（issue #32）：文件工具的默认后端换成
-    // 沙箱执行器，`.agents/*` 仍挂宿主（记忆/技能是控制面的数据，不在沙箱里）。
-    // docker / local 保持 `LocalFs`（bind mount 与同路径语义不变）。
-    let sandbox_backend: Option<Arc<dyn FileSystem>> = match state.sandbox.as_ref() {
-        Some(provider)
-            if state.exec.is_none()
-                && provider.kind() == roostbot_exec::SandboxProviderKind::Daytona =>
-        {
-            let host_root = state.workspace_root(&workspace);
-            let sandbox_root = crate::sandbox::default_cwd(
-                roostbot_exec::SandboxProviderKind::Daytona,
-                &host_root,
-            );
-            let server = crate::sandbox::lazy_exec_server(
-                state,
-                workspace.id,
-                workspace.owner_id.clone(),
-                workspace.dir_name.clone(),
-            );
-            let policy = match workspace.access {
-                roostbot_protocol::workspace::WorkspaceAccess::ReadOnly => {
-                    roostbot_policy::SandboxPolicy::ReadOnly {
-                        network_access: false,
-                    }
-                }
-                roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite => {
-                    roostbot_policy::SandboxPolicy::WorkspaceWrite {
-                        writable_roots: vec![sandbox_root.clone()],
-                        network_access: false,
-                        excluded: Vec::new(),
-                    }
-                }
-                roostbot_protocol::workspace::WorkspaceAccess::Full => {
-                    roostbot_policy::SandboxPolicy::DangerFullAccess
-                }
-            };
-            Some(Arc::new(roostbot_tools::SandboxFs::new(
-                server,
-                host_root,
-                sandbox_root,
-                policy,
-            )) as Arc<dyn FileSystem>)
-        }
-        _ => None,
-    };
-    match workspace_composite_fs_with_default(
-        state,
-        &principal,
-        &workspace,
-        scopes,
-        Some(skills),
-        sandbox_backend,
-    ) {
+    // 默认后端（工作区目录本身）由 `workspace_composite_fs` 按 provider 统一选：
+    // daytona 等远端 provider 换成沙箱执行器，local / docker 保持宿主 `LocalFs`。
+    // 与 HTTP 文件面共用同一个构造——两套视角各自造后端就会再次漂移（issue #174）。
+    // `.agents/*` 挂载点仍挂宿主（记忆/技能是控制面的数据，不在沙箱里）。
+    match workspace_composite_fs(state, &principal, &workspace, scopes, Some(skills)) {
         Ok(fs) => Some(fs),
         Err(err) => {
             tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");
@@ -2539,5 +2491,280 @@ mod tests {
         let first = content.find("research-conventions").expect("第一个");
         let second = content.find("morning-note").expect("第二个");
         assert!(first < second, "顺序 = 请求里的顺序");
+    }
+
+    // ------------------------------------------------------------ issue #174
+
+    /// 假沙箱执行器：内存文件表，记录每次写入的**沙箱路径**。
+    #[derive(Debug, Default)]
+    struct RecordingSandboxExec {
+        files: Mutex<std::collections::BTreeMap<String, String>>,
+        writes: Mutex<Vec<(String, String)>>,
+    }
+
+    impl RecordingSandboxExec {
+        fn writes(&self) -> Vec<(String, String)> {
+            self.writes.lock().expect("锁未被毒化").clone()
+        }
+
+        fn children(&self, dir: &str) -> Vec<roostbot_exec::FileInfo> {
+            let prefix = format!("{}/", dir.trim_end_matches('/'));
+            self.files
+                .lock()
+                .expect("锁未被毒化")
+                .keys()
+                .filter_map(|path| {
+                    let rest = path.strip_prefix(&prefix)?;
+                    if rest.contains('/') {
+                        return None;
+                    }
+                    Some(roostbot_exec::FileInfo {
+                        path: path.clone(),
+                        size: 0,
+                        is_dir: false,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl roostbot_exec::ExecServer for RecordingSandboxExec {
+        async fn exec(
+            &self,
+            _request: roostbot_exec::ExecRequest,
+        ) -> Result<roostbot_exec::ExecResult, roostbot_exec::ExecError> {
+            Err(roostbot_exec::ExecError::Unavailable(
+                "测试不执行命令".to_owned(),
+            ))
+        }
+
+        async fn read_file(
+            &self,
+            path: &str,
+            _policy: &roostbot_policy::SandboxPolicy,
+        ) -> Result<String, roostbot_exec::ExecError> {
+            self.files
+                .lock()
+                .expect("锁未被毒化")
+                .get(path)
+                .cloned()
+                .ok_or_else(|| roostbot_exec::ExecError::Unavailable(format!("沙箱里没有 {path}")))
+        }
+
+        async fn write_file(
+            &self,
+            path: &str,
+            contents: &str,
+            _policy: &roostbot_policy::SandboxPolicy,
+        ) -> Result<(), roostbot_exec::ExecError> {
+            self.writes
+                .lock()
+                .expect("锁未被毒化")
+                .push((path.to_owned(), contents.to_owned()));
+            self.files
+                .lock()
+                .expect("锁未被毒化")
+                .insert(path.to_owned(), contents.to_owned());
+            Ok(())
+        }
+
+        async fn list(
+            &self,
+            path: &str,
+        ) -> Result<Vec<roostbot_exec::FileInfo>, roostbot_exec::ExecError> {
+            Ok(self.children(path))
+        }
+    }
+
+    /// `kind = daytona` 的假 provider：执行器是上面那个内存沙箱。
+    #[derive(Debug)]
+    struct DaytonaTestProvider {
+        exec: Arc<RecordingSandboxExec>,
+    }
+
+    #[async_trait]
+    impl roostbot_exec::SandboxProvider for DaytonaTestProvider {
+        fn kind(&self) -> roostbot_exec::SandboxProviderKind {
+            roostbot_exec::SandboxProviderKind::Daytona
+        }
+
+        fn handle_for(&self, workspace_id: &str) -> roostbot_exec::SandboxHandle {
+            roostbot_exec::SandboxHandle::new(format!("fake-daytona-{workspace_id}"), self.kind())
+        }
+
+        async fn create(
+            &self,
+            spec: roostbot_exec::SandboxSpec,
+        ) -> Result<roostbot_exec::SandboxHandle, roostbot_exec::ExecError> {
+            Ok(self.handle_for(&spec.workspace_id))
+        }
+
+        async fn state(
+            &self,
+            _handle: &roostbot_exec::SandboxHandle,
+        ) -> Result<roostbot_exec::SandboxState, roostbot_exec::ExecError> {
+            Ok(roostbot_exec::SandboxState::Ready)
+        }
+
+        async fn stop(
+            &self,
+            _handle: &roostbot_exec::SandboxHandle,
+        ) -> Result<(), roostbot_exec::ExecError> {
+            Ok(())
+        }
+
+        async fn archive(
+            &self,
+            _handle: &roostbot_exec::SandboxHandle,
+        ) -> Result<(), roostbot_exec::ExecError> {
+            Err(roostbot_exec::ExecError::Unavailable(
+                "测试不归档".to_owned(),
+            ))
+        }
+
+        async fn remove(
+            &self,
+            _handle: &roostbot_exec::SandboxHandle,
+        ) -> Result<(), roostbot_exec::ExecError> {
+            Ok(())
+        }
+
+        async fn set_auto_stop(
+            &self,
+            _handle: &roostbot_exec::SandboxHandle,
+            _minutes: u32,
+        ) -> Result<(), roostbot_exec::ExecError> {
+            Err(roostbot_exec::ExecError::Unavailable(
+                "测试不设 idle".to_owned(),
+            ))
+        }
+
+        async fn metadata(
+            &self,
+            _handle: &roostbot_exec::SandboxHandle,
+        ) -> Result<serde_json::Value, roostbot_exec::ExecError> {
+            Ok(serde_json::json!({ "provider": "fake-daytona" }))
+        }
+
+        fn classify_error(
+            &self,
+            err: &roostbot_exec::ExecError,
+        ) -> roostbot_exec::SandboxFailureKind {
+            roostbot_exec::classify_exec_error(err)
+        }
+
+        async fn exec_server(
+            &self,
+            _handle: &roostbot_exec::SandboxHandle,
+        ) -> Result<Arc<dyn roostbot_exec::ExecServer>, roostbot_exec::ExecError> {
+            Ok(Arc::clone(&self.exec) as Arc<dyn roostbot_exec::ExecServer>)
+        }
+    }
+
+    /// issue #174：回合文件工具写进沙箱的文件，HTTP 文件面立刻能在同一棵树里看到。
+    ///
+    /// 这是"三套视图"收敛的核心断言：`turn_workspace_fs` 与
+    /// `workspace_composite_fs_full` 必须选同一个默认后端；宿主工作区目录里
+    /// 不能出现回合写的文件。
+    #[tokio::test]
+    async fn turn_file_tools_and_http_file_surface_share_the_sandbox_tree() {
+        let exec = Arc::new(RecordingSandboxExec::default());
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .with_sandbox(Arc::new(DaytonaTestProvider {
+                exec: Arc::clone(&exec),
+            }))
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        let turn_fs = turn_workspace_fs(&state, thread_id, None, &[], &[])
+            .await
+            .expect("远端 provider 下回合应有文件系统");
+        turn_fs
+            .write_file("probe-turn.txt", "hi-turn", true)
+            .await
+            .expect("回合文件工具写");
+
+        let writes = exec.writes();
+        assert_eq!(writes.len(), 1, "回合写应只发生一次: {writes:?}");
+        assert!(
+            writes[0].0.ends_with("/probe-turn.txt"),
+            "回合文件工具应写映射后的沙箱路径: {writes:?}"
+        );
+        assert!(
+            !state
+                .workspace_root(&workspace)
+                .join("probe-turn.txt")
+                .exists(),
+            "宿主工作区不应该有回合写的文件（沙箱是权威）"
+        );
+
+        // HTTP 文件面：同一棵沙箱树里必须看见刚写的文件。
+        let principal = Principal {
+            user_id: "user-a".to_owned(),
+        };
+        let http_fs =
+            crate::routes::workspaces::workspace_composite_fs_full(&state, &principal, &workspace)
+                .expect("HTTP 文件系统");
+        let listing = http_fs.list_dir(".", 1).await.expect("列目录");
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|entry| entry.path == "probe-turn.txt"),
+            "HTTP 文件面板应看到回合写的文件: {:?}",
+            listing.entries
+        );
+        assert_eq!(
+            http_fs
+                .read_file("probe-turn.txt", 1, None)
+                .await
+                .expect("HTTP 读")
+                .content,
+            "hi-turn"
+        );
+
+        // `.agents/*` 仍然走宿主：写记忆不会出现在沙箱执行器里。
+        http_fs
+            .write_file(".agents/workspace/plan.md", "工作区计划", true)
+            .await
+            .expect("写工作区记忆");
+        assert!(
+            state
+                .workspace_root(&workspace)
+                .join(".agents/workspace/plan.md")
+                .is_file(),
+            "记忆应落在宿主工作区"
+        );
+        assert_eq!(
+            exec.writes().len(),
+            1,
+            "`.agents` 写入不能进沙箱: {:?}",
+            exec.writes()
+        );
     }
 }

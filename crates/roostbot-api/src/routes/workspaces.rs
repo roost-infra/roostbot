@@ -7,9 +7,17 @@
 //!    `<data_dir>/workspaces/<owner>/<dir_name>`，旧行 `<data_dir>/workspaces/<id>`），
 //!    请求体里没有这个字段，客户端无从影响。`dir_name` 是名字的规范化拼写
 //!    （规则见 [`crate::workspace_names`]）；旧工作区等于 id，路径不变。
-//! 3. **权限**：`access` → `SandboxPolicy` 的映射只在 [`workspace_backend`] 一处做，
+//! 3. **权限**：`access` → `SandboxPolicy` 的映射只在 [`access_policy`] 一处做，
 //!    文件接口不各自判断（否则迟早有一处漏判）。`.agents/*` 挂载点的写权限
 //!    跟同一个 `access` 走，见 [`workspace_composite_fs`]。
+//! 4. **工作区权威**（issue #174）：远端 provider（daytona）下工作区内容在沙箱里，
+//!    HTTP 文件面与回合内文件工具共用 [`workspace_default_backend`] 选出的
+//!    `SandboxFs`；local / docker 仍以宿主目录为默认后端。`.agents/*` 永远走宿主。
+//!
+//! 仍**直接操作宿主目录**的路径（流式下载、签名下载、分片上传、备份、路径解析）
+//! 继续用 [`workspace_backend`]：`ExecServer` 目前只有文本 read/write，没有二进制
+//! 流式接口，这些端点迁移到沙箱是后续工作（见 `docs/design/sandbox-providers.md`
+//! §15 的已知限制）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,8 +31,8 @@ use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess, WorkspaceQuota, WorkspaceStatus};
 use roostbot_store::ResourceTier;
 use roostbot_tools::{
-    CompositeFs, FileSystem, FsLimits, LocalFs, Mount, SKILLS_PREFIX, USER_MEMORY_PREFIX,
-    WORKSPACE_MEMORY_PREFIX,
+    CompositeFs, FileSystem, FsLimits, LocalFs, Mount, SKILLS_PREFIX, SandboxFs,
+    USER_MEMORY_PREFIX, WORKSPACE_MEMORY_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -273,7 +281,32 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), ApiError> {
     std::fs::create_dir_all(path).map_err(|_| ApiError::Internal("工作区根目录不可用".to_owned()))
 }
 
-/// 按 `access` 造**默认后端**；权限映射只有这一处。
+/// `access` → `SandboxPolicy` 的唯一映射。
+///
+/// `writable_root` 是**后端看到的绝对根**：local / docker 是宿主工作区目录，
+/// 远端 provider 是沙箱里的映射路径（`/home/workspace/<dir>`）。两套根共用
+/// 这一份权限语义，避免"宿主能写、沙箱不能写"的漂移。
+fn access_policy(access: WorkspaceAccess, writable_root: String) -> SandboxPolicy {
+    match access {
+        WorkspaceAccess::ReadOnly => SandboxPolicy::ReadOnly {
+            network_access: false,
+        },
+        // writable_roots 用 canonicalize 后的绝对路径：macOS 上 /var 会被解析成
+        // /private/var，目标路径经 resolve() 后也是 canonical 形状。
+        WorkspaceAccess::WorkspaceWrite => SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![writable_root],
+            network_access: false,
+            excluded: Vec::new(),
+        },
+        WorkspaceAccess::Full => SandboxPolicy::DangerFullAccess,
+    }
+}
+
+/// 按 `access` 造**宿主默认后端**（LocalFs）；权限映射只有 [`access_policy`] 一处。
+///
+/// 远端 provider 下文件面板/文件工具不用它当默认后端（见
+/// [`workspace_default_backend`]），但下载、分片上传、备份这类**仍直接操作
+/// 宿主目录**的路径继续用它（见模块文档的边界）。
 pub(crate) fn workspace_backend(
     state: &AppState,
     workspace: &Workspace,
@@ -282,21 +315,44 @@ pub(crate) fn workspace_backend(
     // root_path 前缀必须就是 `<data_dir>/workspaces/`。
     let root = canonical_root(state, workspace)?;
     ensure_dir(&root)?;
-
-    let policy = match workspace.access {
-        WorkspaceAccess::ReadOnly => SandboxPolicy::ReadOnly {
-            network_access: false,
-        },
-        // writable_roots 用 canonicalize 后的绝对路径：macOS 上 /var 会被解析成
-        // /private/var，目标路径经 resolve() 后也是 canonical 形状。
-        WorkspaceAccess::WorkspaceWrite => SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![root.to_string_lossy().into_owned()],
-            network_access: false,
-            excluded: Vec::new(),
-        },
-        WorkspaceAccess::Full => SandboxPolicy::DangerFullAccess,
-    };
+    let policy = access_policy(workspace.access, root.to_string_lossy().into_owned());
     Ok(LocalFs::new(root, policy))
+}
+
+/// 工作区**默认后端**：远端 provider 是沙箱（工作区唯一权威），否则宿主目录。
+///
+/// 这是 HTTP 文件面与回合内文件工具**共用的唯一入口**（issue #174）：
+/// - 远端 provider（daytona）→ [`roostbot_tools::SandboxFs`]，相对路径先做与
+///   `cwd` 同一套映射，再经 [`roostbot_exec::ExecServer`] 读写。`create` 时的
+///   上行同步只是冷启动种子，之后沙箱才是真相；
+/// - local / docker / 注入执行器 → `host`（宿主目录；docker 是 bind mount，
+///   两者本来就是同一份文件）。
+///
+/// `.agents/*` 不在这里：它们由 [`workspace_composite_fs`] 的挂载点路由到宿主，
+/// 记忆/技能永远不进沙箱（见模块文档）。
+fn workspace_default_backend(
+    state: &AppState,
+    workspace: &Workspace,
+    host: LocalFs,
+) -> Result<Arc<dyn FileSystem>, ApiError> {
+    let Some(kind) = crate::sandbox::remote_workspace_authority(state) else {
+        return Ok(Arc::new(host));
+    };
+    let host_root = host.root().to_path_buf();
+    let sandbox_root = crate::sandbox::default_cwd(kind, &host_root);
+    let server = crate::sandbox::lazy_exec_server(
+        state,
+        workspace.id,
+        workspace.owner_id.clone(),
+        workspace.dir_name.clone(),
+    );
+    let policy = access_policy(workspace.access, sandbox_root.clone());
+    Ok(Arc::new(SandboxFs::new(
+        server,
+        host_root,
+        sandbox_root,
+        policy,
+    )))
 }
 
 /// 工作区文件系统 = 默认后端（工作区目录）+ `.agents/*` 挂载点。
@@ -321,28 +377,16 @@ pub(crate) fn workspace_backend(
 /// `/memory/*`）永远按 principal 全量构造——记忆是用户自己的，bot 的 scope
 /// 不该限制用户查看或管理它。见 [`workspace_composite_fs_full`] 与
 /// `routes::memory` 的实现。
+///
+/// **默认后端按 provider 选**（[`workspace_default_backend`]）：远端 provider
+/// （daytona）下工作区内容在沙箱里，HTTP 文件面与回合内文件工具用**同一个**
+/// `SandboxFs` 后端，不再各看一眼（issue #174）；local / docker 仍是宿主目录。
 pub(crate) fn workspace_composite_fs(
     state: &AppState,
     principal: &Principal,
     workspace: &Workspace,
     scopes: &[String],
     skills: Option<&[String]>,
-) -> Result<Arc<dyn FileSystem>, ApiError> {
-    workspace_composite_fs_with_default(state, principal, workspace, scopes, skills, None)
-}
-
-/// 同 [`workspace_composite_fs`]，但允许替换**默认后端**（工作区目录本身）。
-///
-/// 远端 provider（daytona）的回合里，工作区文件在沙箱里：默认后端换成
-/// [`roostbot_tools::SandboxFs`]，`.agents/*` 挂载点仍走宿主（记忆/技能不在沙箱里）。
-/// HTTP 用户面永远传 `None`（host 是权威副本，见模块文档的边界）。
-pub(crate) fn workspace_composite_fs_with_default(
-    state: &AppState,
-    principal: &Principal,
-    workspace: &Workspace,
-    scopes: &[String],
-    skills: Option<&[String]>,
-    default_backend: Option<Arc<dyn FileSystem>>,
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
     let backend = workspace_backend(state, workspace)?;
     // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
@@ -402,7 +446,7 @@ pub(crate) fn workspace_composite_fs_with_default(
         workspace_mount,
         Mount::new(SKILLS_PREFIX, Arc::new(skill_fs)),
     ];
-    let default: Arc<dyn FileSystem> = default_backend.unwrap_or_else(|| Arc::new(backend));
+    let default = workspace_default_backend(state, workspace, backend)?;
     Ok(Arc::new(CompositeFs::new(default, mounts, writable)))
 }
 

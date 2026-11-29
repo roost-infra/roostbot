@@ -475,14 +475,20 @@ daytona 回合里，`read_file` / `write_file` / `edit_file` / `grep` / `list_di
 `docs/design/file-tools.md`）。`.agents/*` 挂载点仍指向宿主（记忆/技能是控制面的
 数据，不进沙箱）。docker / local 不变。
 
+**HTTP 文件面用同一个默认后端**（issue #174，见 §15）：文件面板的列表 / 读 /
+写 / 删 / 单次上传与回合文件工具共用 `workspace_composite_fs` 选出的
+`SandboxFs`，所以"agent 刚写的文件"在面板里立刻可见，用户通过 HTTP 上传的文件
+下一回合也读得到。
+
 ### 已知限制
 
-1. **只做上行，不做回传**：回合结束不把沙箱里的新文件下载回宿主（TODO：
-   `/files/bulk-download` + 冲突策略）。因此 HTTP 文件面 / 制品 / PTC 产物对比
-   暂时看不到 agent 在 daytona 沙箱里新写的文件。
+1. **只做上行，不做回传**：`create` 时的上行同步只是冷启动种子；之后回合与
+   HTTP 文件面都以沙箱为准，宿主不再保留工作区副本。仍然**直接操作宿主目录**的
+   端点（流式/签名下载、分片上传、路径解析、制品快照、PTC 产物对比）看不到沙箱
+   里的新文件，详见 §15「已知限制」。
 2. **`execute_code`（PTC）** 仍然把 `code.py` / SDK 写到宿主工作区后按沙箱路径
-   执行；daytona 上这些文件没有被上传，属于后续工作。`run_command` 与文件工具
-   是本 issue 的范围。
+   执行；daytona 上这些文件没有被上传，属于后续工作（#158）。`run_command` 与
+   文件工具是本 issue 的范围。
 3. 同步是"尽力而为的快照"，不是双向同步：宿主在回合中改文件不会实时进沙箱
    （下一次 `create` 且进程内未同步过时才会重传）。
 4. 工作区目录名会做安全字符替换（`a b` → `a_b`）；同一沙箱只装一个工作区，
@@ -723,3 +729,66 @@ export ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST=ptc-xxxx.trycloudflare.com
 代码与测试：`crates/roostbot-sandbox/src/daytona.rs` 的 `create_body` /
 `NetworkAllowlist`（带/不带字段、400 原文上报）、`crates/roostbot-tools/src/code_exec.rs`
 的 `_call_control_plane`（`URLError` 提示文案 + 环境变量导出）。
+
+## 15. 工作区权威与 `.agents` 边界（issue #174）
+
+### 结论
+
+远端 provider（当前只有 daytona 有"上行同步 + 路径映射"，见 §9）下，
+**沙箱是工作区的唯一权威**：
+
+| 面 | 默认后端 | 说明 |
+|---|---|---|
+| 回合内文件工具（`read_file` / `write_file` / `edit_file` / `grep` / `list_dir`） | `SandboxFs` | 路径经与 `cwd` 同一套映射 |
+| HTTP 文件面：列表 / 读 / 写 / 删 / 单次上传（`/workspaces/{id}/files...`） | `SandboxFs` | 与回合共用同一个 `workspace_composite_fs` 默认后端 |
+| `.agents/user`、`.agents/workspace`、`.agents/skills` | 宿主 `CompositeFs` 挂载点 | 记忆/技能是控制面数据，**永不进沙箱** |
+| local / docker / 注入执行器（测试、单机） | 宿主 `LocalFs` | 行为不变 |
+
+选择逻辑收敛到两处：`crates/roostbot-api/src/sandbox.rs` 的
+`remote_workspace_authority` 判定"沙箱是否持有工作区内容"，
+`crates/roostbot-api/src/routes/workspaces.rs` 的 `workspace_default_backend`
+据此造默认后端。HTTP 面与回合都调用同一个 `workspace_composite_fs`，不再各自
+拼后端——否则又回到"三套视图"（回合写沙箱 / HTTP 读写宿主 / `.agents` 在宿主）。
+`attach_workspace` 的 `create` 上行同步仍然保留，但只是**冷启动种子**：之后以
+沙箱为准，宿主目录不再有回合/HTTP 写入的副本。决策记录见
+`docs/adr/0030-sandbox-workspace-authority.md`。
+
+### `.agents` 边界（不是路径 bug）
+
+`.agents/*` 一直由宿主 `CompositeFs` 挂载，`attach_workspace` 上传时也跳过
+（`UPLOAD_SKIP_DIRS`，`crates/roostbot-sandbox/src/daytona.rs`）。因此在远端
+沙箱的 **shell** 里：
+
+```sh
+ls .agents          # 404 / No such file —— 设计如此
+```
+
+记忆/技能不在沙箱文件系统里：要读它们用**文件工具**（`read_file` /
+`list_dir`，走 CompositeFs 挂载点）或 HTTP 文件面，不要用 `run_command` 去沙箱
+里找。这不是把 `/home/daytona/workspace/home` 多拼了一层——那个映射是对的
+（§9）；如果误判成路径拼接 bug 去"修"成同步，会把用户记忆复制进沙箱。
+
+### 已知限制（本 issue 范围之外）
+
+`ExecServer` 目前只有文本 `read_file` / `write_file` / `list`，没有二进制读取、
+stat 或流式传输。因此 HTTP 面里**仍直接操作宿主目录**的端点在远端 provider 下
+仍以宿主（冷启动种子）为准，沙箱独有/更新过的文件会看不到或看到旧副本：
+
+- `GET /files/download`、`/files/download-url`、`/files/by-token`
+  （流式下载 / 签名下载）；
+- `POST /files/resolve`（路径解析）；
+- `POST /files/uploads/*` 分片上传（大文件）；
+- 备份 / 恢复（`/files/backup*`）。
+
+路线：给 `ExecServer` 增加二进制 / 元数据接口后把这些端点也迁到沙箱。
+issue #158（PTC `code.py`）是同一类问题的另一个特例，单独处理。
+
+### 验收方式
+
+- 单测：`crates/roostbot-api/src/conversation.rs` 的
+  `turn_file_tools_and_http_file_surface_share_the_sandbox_tree`
+  （回合写 → HTTP 面读到；宿主没有；`.agents` 不进沙箱）。
+- 契约测试：`apps/server/tests/api_workspace_authority.rs`（假 Daytona
+  provider + 内存执行器：HTTP 写/列/读/删/上传都落在沙箱；local 不变）。
+- 真机：daytona 下回合写 `probe.txt` → `GET /files` 立即包含；
+  `PUT /files/write` → 下一回合 `read_file` 读到；`.agents` 仍走宿主。
