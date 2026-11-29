@@ -1,0 +1,50 @@
+# CodeRabbit 配置（#144）。
+# 字段以官方 schema 为准：https://docs.coderabbit.ai/reference/configuration
+# 改完后在 PR 里用 `@coderabbitai configuration` 确认渲染结果。
+
+language: zh-CN
+early_access: false
+
+reviews:
+  # chill（默认档）：只报真实缺陷 + 仓库规则，不做风格挑刺。
+  # 选它而不是 assertive：本仓已有 clippy all+pedantic -D warnings 和 CI 把关，
+  # CodeRabbit 的价值在契约/集成/无障碍类问题；assertive 的 nitpick 只会重演
+  # “评论没人看”。若后续 major 漏报，再按仓库单独调成 assertive。
+  profile: chill
+  # 不让 CodeRabbit 的 review 状态卡合并：门禁由 CI + reviewer 的同意构成。
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+
+  # 降噪：生成/手写 fixture、静态资源、锁文件、纯数据 locale 不逐行评审。
+  path_filters:
+    - "!contract/fixtures/**"
+    - "!assets/**"
+    - "!**/*.lock"
+    - "!**/pnpm-lock.yaml"
+    - "!apps/web/src/locales/**"
+
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: |
+        - Rust edition 2024；workspace 级 `unsafe_code = "forbid"`，clippy `all + pedantic` 且 CI `-D warnings`；不要建议与这些冲突的写法。
+        - 不要建议引入新依赖（含 dev-dependency）；确有必要时，先在评论里说明理由、维护成本与替代方案。
+        - 契约/错误码变化必须同步 `contract/` 与 `docs/design/`；只改实现不改契约的要指出来。
+        - 错误只从 `roostbot-api/src/error.rs` 出口，不要建议在 handler 里拼状态码。
+        - 并发不变量优先落在数据库（唯一索引 / CAS），不要只写在应用层。
+    - path: "apps/web/**/*.{ts,tsx}"
+      instructions: |
+        - TypeScript strict；禁止 `any`（除非就地注释说明为什么无法避免）。
+        - 组件测试用 vitest + @testing-library；新增测试必须能在 `pnpm --dir apps/web test` 下跑，不要写依赖网络的测试。
+        - 复用 `components/ui/` 原语（如 ModalShell / useDialogA11y）；不要另造 dialog、focus trap。
+        - 小控件（小于手指）要带 `tap-target`。
+    - path: ".github/**"
+      instructions: |
+        - 只做最小改动；不要建议放宽、跳过或删除现有 CI 检查。
+        - 新增 job 必须说明 runner 需求、超时与失败时的行为。
+
+chat:
+  # PR 里允许追问；triage 时用 @coderabbitai 让它解释或生成修复。
+  auto_reply: true
