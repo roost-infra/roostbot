@@ -143,7 +143,7 @@ fn weekend_clock() -> ClockFn {
     clock_at("2026-11-29T12:00:00")
 }
 
-fn pool_page(rows: Vec<Value>, qdate: i64, tc: usize) -> Value {
+fn pool_page(rows: &[Value], qdate: i64, tc: usize) -> Value {
     json!({
         "rc": 0,
         "rt": 110,
@@ -352,7 +352,7 @@ async fn an_empty_pool_is_an_empty_snapshot_not_an_error() {
 #[tokio::test]
 async fn pools_page_until_tc_is_covered() {
     let payload_page0 = pool_page(
-        vec![
+        &[
             pool_row("000001", 0, "平安银行", 10_000, 1),
             pool_row("600519", 1, "贵州茅台", 1_500_000, 2),
         ],
@@ -360,7 +360,7 @@ async fn pools_page_until_tc_is_covered() {
         3,
     );
     let payload_page1 = pool_page(
-        vec![pool_row("920001", 0, "北交所股", 20_000, 1)],
+        &[pool_row("920001", 0, "北交所股", 20_000, 1)],
         20_261_127,
         3,
     );
@@ -396,7 +396,7 @@ async fn pools_page_until_tc_is_covered() {
 #[tokio::test]
 async fn pools_stop_at_the_page_cap() {
     let payload = pool_page(
-        vec![pool_row("000001", 0, "平安银行", 10_000, 1)],
+        &[pool_row("000001", 0, "平安银行", 10_000, 1)],
         20_261_127,
         100,
     );
@@ -425,7 +425,7 @@ async fn pools_stop_at_the_page_cap() {
 async fn as_of_keeps_the_data_day_close_unless_the_data_day_is_today_before_close() {
     // 数据日 = 今天（周五）且未到 15:00 → 用抓取时刻。
     let payload = pool_page(
-        vec![pool_row("000001", 0, "平安银行", 10_000, 1)],
+        &[pool_row("000001", 0, "平安银行", 10_000, 1)],
         20_261_127,
         1,
     );
@@ -772,7 +772,7 @@ async fn unusual_without_kinds_requests_all_twenty_two_types() {
 #[tokio::test]
 async fn yesterday_pool_maps_previous_fields() {
     let payload = pool_page(
-        vec![
+        &[
             yesterday_row("000158", "常山北明"),
             yesterday_row("002197", "证通电子"),
         ],
@@ -847,7 +847,7 @@ async fn unknown_response_shapes_are_classified_as_invalid() {
 
 #[tokio::test]
 async fn eastmoney_provider_delegates_to_push2ex_with_the_injected_transport() {
-    let yesterday = pool_page(vec![yesterday_row("000158", "常山北明")], 20_261_127, 1);
+    let yesterday = pool_page(&[yesterday_row("000158", "常山北明")], 20_261_127, 1);
     let transport = FakeTransport::new(vec![
         (
             "getTopicZTPool".to_owned(),
@@ -898,7 +898,7 @@ async fn eastmoney_provider_delegates_to_push2ex_with_the_injected_transport() {
 
 #[tokio::test]
 async fn source_chain_delegates_the_push2ex_methods_to_the_primary() {
-    let yesterday = pool_page(vec![yesterday_row("000158", "常山北明")], 20_261_127, 1);
+    let yesterday = pool_page(&[yesterday_row("000158", "常山北明")], 20_261_127, 1);
     let transport: Arc<dyn HttpTransport> = Arc::new(FakeTransport::new(vec![
         (
             "getTopicZBPool".to_owned(),

@@ -458,6 +458,9 @@ async fn sentiment(State(state): State<AppState>) -> Result<Response, MarketErro
 /// - `promotion_rate = 今日涨停池 boards>=2 家数 / 昨日涨停池家数`（无昨日池 → null）；
 /// - `yesterday_limit_up_premium = 昨日池今日 zdp 均值 / 100`（无昨日池 → null）；
 /// - `losing_effect = 昨日池今日 zdp<0 家数 / 昨日池家数`（无昨日池 → null）。
+// 池子家数 / 连板家数都是小整数，转 f64 只用于比率；f64 精度足够（与仓库其它
+// 观察值口径一致）。
+#[allow(clippy::cast_precision_loss)]
 fn sentiment_row(
     up: &Value,
     down: &Value,

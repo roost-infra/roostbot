@@ -426,7 +426,7 @@ impl Push2exClient {
     /// 直接复用同一连接池）。
     #[must_use]
     pub fn new(transport: Arc<dyn HttpTransport>, config: Push2exConfig) -> Self {
-        let clock: ClockFn = Arc::new(|| Utc::now());
+        let clock: ClockFn = Arc::new(Utc::now);
         Self::with_clock(transport, config, clock)
     }
 
