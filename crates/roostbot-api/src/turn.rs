@@ -491,6 +491,11 @@ pub async fn start_turn_with_source(
         crate::conversation::sync_session_system(state, thread_id, turn_id, run_id, bot.as_ref())
             .await;
 
+    // issue #190 第 4 条：子代理的角色预设。线程设置里存的只是角色名，正文在
+    // 编进二进制的角色目录里（`subagent_roles`）。普通线程没有这一段 → `None`，
+    // 工具面与提示词与引入之前完全一致。
+    let role = crate::subagent_roles::for_thread(stored_thread.as_ref());
+
     // 读历史放在准入之后：429 的请求不应该碰存储。
     let (history, turn_index) = match load_history(state, thread_id).await {
         Ok(prepared) => prepared,
@@ -588,6 +593,7 @@ pub async fn start_turn_with_source(
             provider: turn_model.provider,
             model_key: turn_model.key,
             fallbacks,
+            role,
         },
     );
     Ok(StartedTurn { run_id, turn_id })

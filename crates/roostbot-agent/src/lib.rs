@@ -45,7 +45,7 @@ pub use skills_read::{
     READ_FILE_TOOL, SkillLoadedRecorder, SkillsReadMiddleware, skill_name_from_read_path,
 };
 pub use subagent::{
-    ParentScope, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner, SubAgentSpec,
-    WaitOutcome,
+    ParentScope, SubAgentDirective, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner,
+    SubAgentSpec, WaitOutcome,
 };
 pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface};

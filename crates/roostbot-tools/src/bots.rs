@@ -120,10 +120,17 @@ pub trait BotDelegator: Send + Sync + std::fmt::Debug {
     ) -> Result<DelegatedTask, ToolError>;
 }
 
-/// 汇报端口：把一段结果投回父线程（收件箱），返回父线程 id。
+/// 汇报端口：把一份**结构化**结案报告投回父线程（收件箱 + 落库），返回父线程 id。
+///
+/// 参数是报告而不是一句字符串（issue #190 第 3 条）：父代理要的是
+/// `{summary, artifacts, findings, status}` 四个字段，不是一整段 transcript。
 #[async_trait]
 pub trait ThreadReporter: Send + Sync + std::fmt::Debug {
-    async fn report(&self, actor: &BotActor, summary: &str) -> Result<ThreadId, ToolError>;
+    async fn report(
+        &self,
+        actor: &BotActor,
+        report: &roostbot_core::SubAgentReport,
+    ) -> Result<ThreadId, ToolError>;
 }
 
 /// 注册所需的全部依赖。
@@ -372,9 +379,19 @@ impl Tool for DelegateToAnalyst {
 pub struct ReportToArgs {
     /// 要汇报的结果（父线程会把它当新输入读到）。
     pub summary: String,
+    /// 产物路径（相对工作区根）。子代理写出的文件放这里，父代理据此去取。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+    /// 关键发现（一行一条）。父代理据此决定要不要自己复核。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
 }
 
-/// `report_to`：把结果投回父线程的收件箱。
+/// `report_to`：把**结构化**结案报告投回父线程。
+///
+/// 报告落两处：父线程收件箱（父回合的下一条输入）+ 子代理断点（`report` 列，
+/// 父代理可以随时用 `read_agent_report` 再读一次）。形状是 issue #190 第 3 条
+/// 的 `{summary, artifacts, findings, status}`。
 #[derive(Debug)]
 pub struct ReportTo {
     reporter: Arc<dyn ThreadReporter>,
@@ -386,7 +403,7 @@ impl Tool for ReportTo {
     fn spec(&self) -> ToolSpec {
         ToolSpec::from_schema::<ReportToArgs>(
             REPORT_TO_TOOL,
-            "把一段结果汇报给派你干活的父线程（投到它的收件箱）。这是交给你的任务的收口动作；根会话没有父线程，直接在回复里说。",
+            "把结案报告结构化地汇报给派你干活的父线程（投到它的收件箱）。summary 是结论正文，artifacts 是你写出的文件路径，findings 是关键发现。这是交给你的任务的收口动作；根会话没有父线程，直接在回复里说。",
         )
     }
 
@@ -402,9 +419,31 @@ impl Tool for ReportTo {
         if summary.is_empty() {
             return Err(ToolError::InvalidArgs("summary 不能为空".to_owned()));
         }
-        let parent = self.reporter.report(&self.actor, summary).await?;
+        let report = roostbot_core::SubAgentReport {
+            summary: summary.to_owned(),
+            artifacts: parsed
+                .artifacts
+                .into_iter()
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty())
+                .collect(),
+            findings: parsed
+                .findings
+                .into_iter()
+                .map(|line| line.trim().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect(),
+            // 状态由运行层在收口时覆盖（它知道真实终态），这里是子代理自愿声明的。
+            status: "completed".to_owned(),
+        };
+        let parent = self.reporter.report(&self.actor, &report).await?;
         Ok(ToolOutput {
-            content: json!({ "reported_to": parent.to_string() }).to_string(),
+            content: json!({
+                "reported_to": parent.to_string(),
+                "artifacts": report.artifacts.len(),
+                "findings": report.findings.len(),
+            })
+            .to_string(),
             preview: "已汇报给父线程".to_owned(),
             events: Vec::new(),
             artifact: None,
@@ -542,20 +581,24 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct FakeReporter {
-        summaries: Mutex<Vec<String>>,
+        summaries: Mutex<Vec<roostbot_core::SubAgentReport>>,
         parent: Option<ThreadId>,
     }
 
     #[async_trait]
     impl ThreadReporter for FakeReporter {
-        async fn report(&self, _actor: &BotActor, summary: &str) -> Result<ThreadId, ToolError> {
+        async fn report(
+            &self,
+            _actor: &BotActor,
+            report: &roostbot_core::SubAgentReport,
+        ) -> Result<ThreadId, ToolError> {
             let Some(parent) = self.parent else {
                 return Err(ToolError::Refused("当前线程没有父线程".to_owned()));
             };
             self.summaries
                 .lock()
                 .expect("记录锁未被毒化")
-                .push(summary.to_owned());
+                .push(report.clone());
             Ok(parent)
         }
     }
@@ -723,7 +766,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_to_writes_the_summary_to_the_parent() {
+    async fn report_to_writes_the_structured_report_to_the_parent() {
         let parent = ThreadId::now();
         let reporter = Arc::new(FakeReporter {
             summaries: Mutex::new(Vec::new()),
@@ -734,19 +777,27 @@ mod tests {
             actor: actor(),
         };
         let out = tool
-            .call(&ctx(), json!({"summary": "三年现金流 CAGR 18%"}))
+            .call(
+                &ctx(),
+                json!({
+                    "summary": "三年现金流 CAGR 18%",
+                    "artifacts": ["reports/600519.md", "  "],
+                    "findings": ["毛利率下滑", ""],
+                }),
+            )
             .await
             .expect("汇报应成功");
         let body: Value = serde_json::from_str(&out.content).expect("JSON");
         assert_eq!(body["reported_to"], json!(parent.to_string()));
-        assert_eq!(
-            reporter
-                .summaries
-                .lock()
-                .expect("记录锁未被毒化")
-                .as_slice(),
-            ["三年现金流 CAGR 18%"]
-        );
+        assert_eq!(body["artifacts"], json!(1));
+        assert_eq!(body["findings"], json!(1));
+        let reports = reporter.summaries.lock().expect("记录锁未被毒化").clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].summary, "三年现金流 CAGR 18%");
+        // 空白项在工具里就被丢掉：父代理不该拿到一条空路径。
+        assert_eq!(reports[0].artifacts, ["reports/600519.md"]);
+        assert_eq!(reports[0].findings, ["毛利率下滑"]);
+        assert_eq!(reports[0].status, "completed");
     }
 
     #[tokio::test]
