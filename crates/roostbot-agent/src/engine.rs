@@ -733,7 +733,7 @@ impl Engine {
                     ctx.emit(AgentEvent::RunFinished {
                         status: AgentStatus::Failed,
                         error: Some(err.to_string()),
-                        usage,
+                        usage: usage.clone(),
                     });
                     self.middlewares.after_turn(ctx).await;
                     return Err(EngineError::Model(err));
@@ -801,7 +801,7 @@ impl Engine {
                 ctx.emit(AgentEvent::RunFinished {
                     status: AgentStatus::Completed,
                     error: None,
-                    usage,
+                    usage: usage.clone(),
                 });
                 self.middlewares.after_turn(ctx).await;
                 return Ok(EngineOutcome::Completed { text, usage });
@@ -1016,7 +1016,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Failed,
             error: Some("step limit".to_owned()),
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Err(EngineError::StepLimit(self.max_steps))
@@ -1052,7 +1052,7 @@ impl Engine {
                 Some(fallback.provider.as_str()),
             ));
         }
-        for (index, (model, key, provider)) in candidates.iter().enumerate() {
+        for (index, (model, key, _provider)) in candidates.iter().enumerate() {
             match self.stream_model_with_retry(ctx, request, model).await {
                 Ok(streamed) => {
                     // 观测（issue #187）：本回合实际服务的模型 = 最后一步接住的那个。
@@ -1196,7 +1196,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Stopped { reason, usage })
@@ -1216,7 +1216,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Stopped { reason, usage })
@@ -1237,7 +1237,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Interrupted,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Interrupted {
@@ -1264,7 +1264,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Interrupted,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Parked {
