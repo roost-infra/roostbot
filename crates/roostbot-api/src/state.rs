@@ -35,9 +35,9 @@ use crate::artifacts::{ArtifactBlobs, ArtifactSource, DirArtifactBlobs, DirWorks
 use crate::browser::{BrowserRuntime, SandboxBrowserRuntime};
 use crate::browser_egress::BrowserEgress;
 use crate::browser_frames::{FrameCache, FrameSource};
+use crate::browser_history::BrowserHistory;
 use crate::browser_lease::ControlLease;
 use crate::browser_mcp::BrowserMcpConfig;
-use crate::browser_history::BrowserHistory;
 use crate::cancels::Cancels;
 use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,

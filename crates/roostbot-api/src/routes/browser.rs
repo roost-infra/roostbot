@@ -287,9 +287,12 @@ pub async fn browser_navigate(
     let (url, target): (String, Option<NavigationTarget>) = match resolved {
         ResolvedAction::Open(url) => (url, None),
         ResolvedAction::History(action) => {
-            let target = state.browser_history.begin(workspace.id, action).map_err(
-                |err| history_error(err, action, &state.browser_history.state(workspace.id)),
-            )?;
+            let target = state
+                .browser_history
+                .begin(workspace.id, action)
+                .map_err(|err| {
+                    history_error(err, action, &state.browser_history.state(workspace.id))
+                })?;
             // 历史里只会有当初通过校验的地址；再判一次（出口策略可能已经变了）。
             let url = validate_open_url(&state, &target.url)?;
             (url, Some(target))
@@ -310,14 +313,14 @@ pub async fn browser_navigate(
         }
         // 这三个是**页面层面**的"没做成"，照前端 `BrowserNavigateRefusal` 用 200
         // 正文回答（vs 501/503 的"这个部署没有浏览器 / 传输炸了"）。
-        Err(BrowserError::NotRunning) => page_refusal("not_running", &state, workspace.id),
+        Err(BrowserError::NotRunning) => Ok(page_refusal("not_running", &state, workspace.id)),
         Err(BrowserError::BadAddress(reason)) => {
             tracing::debug!(workspace_id = %workspace.id, %reason, "运行时不接受这个地址");
-            page_refusal("bad_address", &state, workspace.id)
+            Ok(page_refusal("bad_address", &state, workspace.id))
         }
         Err(BrowserError::Failed(reason)) => {
             tracing::debug!(workspace_id = %workspace.id, %reason, "导航失败");
-            page_refusal("failed", &state, workspace.id)
+            Ok(page_refusal("failed", &state, workspace.id))
         }
         Err(err) => Err(api_error(&err)),
     }
@@ -331,16 +334,12 @@ enum ResolvedAction {
 }
 
 /// 页面层面的"没做成"：200 正文 + `done:false`，并带上当前历史（前端据此更新按钮）。
-fn page_refusal(
-    reason: &str,
-    state: &AppState,
-    workspace_id: WorkspaceId,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!({
+fn page_refusal(reason: &str, state: &AppState, workspace_id: WorkspaceId) -> Json<Value> {
+    Json(json!({
         "done": false,
         "reason": reason,
         "history": state.browser_history.state(workspace_id),
-    })))
+    }))
 }
 
 /// 空历史 / 边界的 409：码 + 动作 + 当前历史，前端能直接显示并刷新按钮状态。
@@ -934,7 +933,10 @@ mod tests {
         }
         assert_eq!(
             fake.navigations(),
-            vec!["https://a.example/".to_owned(), "https://b.example/".to_owned()]
+            vec![
+                "https://a.example/".to_owned(),
+                "https://b.example/".to_owned()
+            ]
         );
 
         let back = navigate(

@@ -46,7 +46,10 @@ impl std::fmt::Debug for MarketStream {
             .field("config", &self.config)
             .field("owner", &self.owner)
             .field("connections", &self.connections.load(Ordering::Relaxed))
-            .field("dropped_frames", &self.dropped_frames.load(Ordering::Relaxed))
+            .field(
+                "dropped_frames",
+                &self.dropped_frames.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }

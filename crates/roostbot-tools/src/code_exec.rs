@@ -3034,6 +3034,10 @@ else:
             ),
             (RPC_TOKEN_ENV.to_owned(), "token".to_owned()),
             (RPC_REACHABLE_ENV.to_owned(), "1".to_owned()),
+            // macOS 的 urllib 会读系统代理（_scproxy），把 127.0.0.1:1 也代理走；
+            // env_clear 之后显式 no_proxy，保证这里测的是"连接被拒"的 URLError。
+            ("no_proxy".to_owned(), "*".to_owned()),
+            ("NO_PROXY".to_owned(), "*".to_owned()),
         ];
 
         // 没配对外基址：只有原来的失败信息。
