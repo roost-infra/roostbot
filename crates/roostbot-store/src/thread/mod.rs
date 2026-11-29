@@ -1898,6 +1898,8 @@ mod recovery_tests {
     /// 重复追加一次。
     #[tokio::test]
     async fn last_system_message_skips_the_turn_stamp() {
+        use roostbot_core::ItemId;
+
         let store = MemoryThreadStore::new();
         let thread_id = ThreadId::now();
         store

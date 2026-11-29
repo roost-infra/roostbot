@@ -403,6 +403,7 @@ async fn session_runtime_context(
         let tier = state.stores.memory.user_root(&owner);
         if let Some(index) = read_memory_index(
             thread_id,
+            &tier,
             &[
                 (
                     crate::runtime_context::USER_MEMORY_INDEX,
@@ -425,6 +426,7 @@ async fn session_runtime_context(
         let tier = state.stores.memory.workspace_root(&root);
         if let Some(index) = read_memory_index(
             thread_id,
+            &tier,
             &[
                 (
                     crate::runtime_context::WORKSPACE_MEMORY_INDEX,
@@ -434,13 +436,6 @@ async fn session_runtime_context(
                     crate::runtime_context::WORKSPACE_MEMORY_INDEX_NESTED,
                     tier.join(format!(
                         "memory/{}",
-                        crate::runtime_context::MEMORY_INDEX_FILE
-                    )),
-                ),
-                (
-                    crate::runtime_context::WORKSPACE_MEMORY_INDEX_DSALPHA,
-                    root.join(format!(
-                        ".agents/memory/{}",
                         crate::runtime_context::MEMORY_INDEX_FILE
                     )),
                 ),
@@ -470,11 +465,12 @@ async fn session_runtime_context(
 /// "没有记忆"——`unavailable` 与 `empty` 不能折成同一个值。
 fn read_memory_index(
     thread_id: ThreadId,
+    tier_root: &std::path::Path,
     candidates: &[(&'static str, std::path::PathBuf)],
     label: &'static str,
 ) -> Option<crate::runtime_context::MemoryIndex> {
     for (display, path) in candidates {
-        match crate::runtime_context::read_index(path) {
+        match crate::runtime_context::read_index(tier_root, path) {
             Ok(Some(content)) => {
                 return Some(crate::runtime_context::MemoryIndex::at(
                     display, label, content,

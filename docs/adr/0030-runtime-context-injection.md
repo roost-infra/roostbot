@@ -46,6 +46,11 @@ durable 行（`middleware/runtime_context/turn.py`：「every line is a fact rat
 than a countdown」）。追加在历史尾部不会让已缓存的前缀失效，这正是 T8b 追加语义
 的用途。
 
+一个配套细节：`skills_hash` 丢失时的**文本兜底比较**必须跳过时间戳
+（`last_system_message(thread_id, Some(STAMP_MARKER))`）。时间戳同样是
+`system_message`，把它当成"上一份注入正文"会让下一回合以为头部变了，把整条稳定
+system 重复追加一次。存储层不认识 prompt 标记——前缀由调用方传进去。
+
 配套的两条纪律：
 
 - **只注入索引**：`memory.md` 的正文进提示词，它指向的细节文件永不自动读——读文件
@@ -61,7 +66,12 @@ than a countdown」）。追加在历史尾部不会让已缓存的前缀失效�
   变化各追加一条，与技能清单变化同一路径。
 - 记忆索引有两种拼写（`.agents/user/memory.md` 与 dsalpha 的
   `.agents/user/memory/memory.md`）。读取时按候选列表逐个试，注入时用**真正读到
-  的那一条**路径，不猜、不重写用户文件。
+  的那一条**路径，不猜、不重写用户文件。只认**挂载点根目录下**的文件：先
+  `canonicalize` 再要求仍在根内，符号链接逃出挂载点一律当"这一层读不到"——注入器
+  的边界不许比文件工具更宽。
+- **已经注入的文本不会因为后来收窄 `bots.memory_scopes` 而消失**：它已经在那条
+  永不改写的头部里（与 persona / 画像同一条既有性质）。收窄只影响**之后**注入的
+  内容；要彻底收回必须换线程。
 
 ## 何时重估
 
