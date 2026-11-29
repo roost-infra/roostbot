@@ -932,6 +932,8 @@ pub async fn post_message(
                 // 房间也跑 `sync_session_system`（有会话级 system / 技能清单），
                 // 所以读触发同样按清单校验（issue #92）。
                 known_skills,
+                // 排队的文件评论只在线程发送时领走并注入。
+                comments: Vec::new(),
                 model,
                 context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围

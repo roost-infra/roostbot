@@ -860,13 +860,18 @@ mod tests {
             Some(identity("风控分析师", "analyst", "先问仓位")),
             Some("## 用户投资画像\n- 风险偏好：稳健\n"),
             Some(runtime),
-            Some("- review: 审代码"),
+            // 技能段只把清单原样前置一行：清单**自带** `## Available Skills` 标题
+            // （见 `SegmentRenderer::Skills` 与 `skills_prompt::render`），所以这里
+            // 的输入必须带上它，否则断言找的是一个渲染器从不产生的字符串。
+            Some("## Available Skills\n- review: 审代码"),
         );
         assert!(text.starts_with(&base()));
         let runtime_at = text.find("## 当前工作区").expect("运行时上下文在");
         let identity_at = text.find("你的身份：").expect("身份在");
         let profile_at = text.find("## 用户投资画像").expect("画像在");
-        let skills_at = text.find("## Available Skills").expect("清单在");
+        // 技能段只把清单正文拼进来（`## Available Skills` 标题由
+        // `render_skills_prompt` 自己带），所以这里认传给它的正文。
+        let skills_at = text.find("- review: 审代码").expect("清单在");
         assert!(
             runtime_at < identity_at && identity_at < profile_at && profile_at < skills_at,
             "顺序必须是 运行时上下文 → 身份 → 画像 → 技能清单"

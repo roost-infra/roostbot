@@ -259,6 +259,7 @@ export function asharePreset(): Pick<DashboardPrefs, 'widgets' | 'layouts' | 've
   const board = { id: newId('aw'), type: 'ashare.watchlistBoard', config: {} };
   const desk = { id: newId('ad'), type: 'ashare.agentDesk', config: {} };
   const health = { id: newId('ah'), type: 'ashare.health', config: {} };
+  const combo = { id: newId('ac'), type: 'ashare.comboRisk', config: {} };
 
   const widgets = [
     indices,
@@ -273,6 +274,7 @@ export function asharePreset(): Pick<DashboardPrefs, 'widgets' | 'layouts' | 've
     board,
     desk,
     health,
+    combo,
   ];
   const layouts: RGLItem[] = [
     { i: indices.id, x: 0, y: 0, w: 12, h: 5 },
@@ -291,6 +293,8 @@ export function asharePreset(): Pick<DashboardPrefs, 'widgets' | 'layouts' | 've
     { i: board.id, x: 0, y: 67, w: 7, h: 18 },
     { i: desk.id, x: 7, y: 67, w: 5, h: 18 },
     { i: health.id, x: 0, y: 85, w: 12, h: 8 },
+    // The whole watchlist read as one book closes the board (#172).
+    { i: combo.id, x: 0, y: 93, w: 12, h: 20 },
   ];
   return makePrefs(widgets, layouts);
 }
@@ -347,6 +351,7 @@ export const PRESETS_META: readonly PresetMeta[] = [
       'dashboard.widgets.presets.ashare.pills.watchlist',
       'dashboard.widgets.presets.ashare.pills.agentDesk',
       'dashboard.widgets.presets.ashare.pills.health',
+      'dashboard.widgets.presets.ashare.pills.comboRisk',
     ],
   },
   {
