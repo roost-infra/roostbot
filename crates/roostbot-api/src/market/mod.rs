@@ -60,6 +60,8 @@ pub mod ttl {
     pub const ASHARE: Duration = Duration::from_secs(45);
     /// A 股盘中池子 / 盘口异动（push2ex，ADR 0030）：30s 级数据，前端也按 30s 轮询。
     pub const ASHARE_INTRADAY: Duration = Duration::from_secs(30);
+    /// 组合风险：日线一天最多变一次，5 分钟内共享同一份结果（#172）。
+    pub const COMBO_RISK: Duration = Duration::from_secs(300);
     /// 股票名称映射（几乎不变）。
     pub const NAMES: Duration = Duration::from_secs(3600);
     /// 新闻列表 / 详情。

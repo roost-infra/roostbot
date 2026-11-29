@@ -2,7 +2,8 @@
 
 use async_trait::async_trait;
 use roostbot_core::{ComputerId, WorkspaceId};
-use roostbot_db::{NewWorkspace, WorkspaceMoveRepo, WorkspaceRepo};
+use roostbot_db::{NewWorkspace, WorkspaceMoveRepo, WorkspaceRepo, WorkspaceToolSettingsRepo};
+use roostbot_protocol::tool_surface::WorkspaceToolSettings;
 use roostbot_protocol::{Workspace, WorkspaceAccess, WorkspaceStatus};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -69,6 +70,24 @@ fn move_from_row(row: roostbot_db::WorkspaceMoveRow) -> Result<WorkspaceMove, St
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
+}
+
+/// jsonb → 领域类型。
+///
+/// **解析失败按默认处理并 WARN**，不让一次写坏的行把回合打挂：读路径的可用性
+/// 优先于"配置严格性"，而写入侧的强校验（API 层）已经挡住了绝大多数坏值。
+fn settings_from_json(workspace_id: WorkspaceId, raw: &serde_json::Value) -> WorkspaceToolSettings {
+    match serde_json::from_value::<WorkspaceToolSettings>(raw.clone()) {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!(
+                %workspace_id,
+                error = %err,
+                "工作区工具面配置解析失败；按默认（不裁剪 + detailed）处理"
+            );
+            WorkspaceToolSettings::default()
+        }
+    }
 }
 
 #[async_trait]
@@ -260,5 +279,35 @@ impl WorkspaceStore for PgWorkspaceStore {
         WorkspaceMoveRepo::touch(&self.pool, move_id)
             .await
             .map_err(|err| db_error(&err))
+    }
+
+    // ---------------------------------------------------------------- 工具面（ADR 0032）
+
+    async fn tool_settings(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceToolSettings, StoreError> {
+        let row = WorkspaceToolSettingsRepo::get(&self.pool, workspace_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        // 没有行 = 默认（ADR 0032 §2.1：不写默认行，"没配过"不产生读放大）。
+        Ok(row
+            .map(|row| settings_from_json(workspace_id, &row.settings))
+            .unwrap_or_default())
+    }
+
+    async fn set_tool_settings(
+        &self,
+        workspace_id: WorkspaceId,
+        settings: WorkspaceToolSettings,
+    ) -> Result<WorkspaceToolSettings, StoreError> {
+        let json = serde_json::to_value(&settings)
+            .map_err(|err| StoreError::Unavailable(format!("序列化工具面配置失败: {err}")))?;
+        let row = WorkspaceToolSettingsRepo::put(&self.pool, workspace_id, &json)
+            .await
+            .map_err(|err| db_error(&err))?
+            // 外键拒绝：查完工作区到写之间被删了。翻成 404 比 500 诚实。
+            .ok_or(StoreError::WorkspaceNotFound(workspace_id))?;
+        Ok(settings_from_json(workspace_id, &row.settings))
     }
 }

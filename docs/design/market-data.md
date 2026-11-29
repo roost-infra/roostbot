@@ -39,6 +39,7 @@
 | `GET /ashare/rank?field=&order=&limit=` | ✅ clist 排序（change / volume_ratio / turnover / amplitude） |
 | `GET /ashare/sectors?kind=industry\|concept` | ✅ 板块 clist（板块涨跌 + 领涨股） |
 | `GET /ashare/volume-surge?days=&limit=` | ✅ 快照 + 日线均量（放量倍数 / 连续放量） |
+| `GET /ashare/combo-risk?symbols=&days=&weights=&benchmark=` | ✅ 逐只 + 基准日线，本地算组合风险（波动 / 回撤 / Sharpe / Beta / 集中度 / 相关矩阵；#172） |
 | `GET /indicators/{symbol}?periods=&days=` | ✅ 本地计算（MA / MACD / RSI / KDJ / BOLL；#121） |
 
 行情工具（`get_quote` / `get_daily_prices` / `get_market_overview`）的注册门禁
@@ -333,6 +334,7 @@ artifact 级字段：
 | secid 解析 | 1h（负缓存 5min） |
 | A 股聚合（breadth/rank/sectors/volume-surge） | 45s |
 | A 股池子 / 盘口异动（limit-pools/unusual，push2ex） | 30s（盘中）/ 300s（非交易时段，provider 内） |
+| 组合风险（combo-risk） | 5min |
 
 语义与代理层一致：
 
@@ -359,6 +361,18 @@ artifact 级字段：
 - `volume-surge`：`{days, items: [{symbol, name, price, change_pct, ratio,
   volume_ratio, amount, days, surge_days, amount_ratio}], as_of, stale, source}`；
   `days` 默认 5、上限 30。
+- `combo-risk`：`{window, benchmark, aligned_days, weights, items: [{symbol,
+  name, weight, volatility, max_drawdown, sharpe, beta}], portfolio: {volatility,
+  max_drawdown, sharpe, beta}, concentration: {top1, top3, hhi}, matrix:
+  {symbols, corr}, as_of, stale, source}`；`symbols` 必填（最多 10 只），
+  `days` 默认 120、范围 60–250（别名 `window`），`weights` 可选（数量与
+  `symbols` 一致、非负、总和必须有限、自动归一化），`symbols` / `benchmark`
+  只接受字母、数字与 `. _ - ^`（会拼进转发给上游的 query），`benchmark` 默认
+  `000300.SH`。基准是**单独追加**的一次日线请求，组合里恰好也有同代码的标的
+  时仍按 `symbols` 顺序计入组合；`as_of` 取对齐后的最后一个交易日（停牌导致
+  个别序列提前结束时不会提前或滞后）。收益为简单日收益，年化波动 / Sharpe 用
+  √252，最大回撤是负数；对齐后不足 60 个交易日 → 422 `insufficient_history`
+  （参数非法仍是 400）。缓存 5 分钟。
 
 兼容说明：`rank` 同时给 `turnover` 与 `turnover_rate`、`sectors` 同时给
 `leading` 与 `lead_name` / `lead_symbol`，旧前端字段暂不删除（下一版再议）。

@@ -41,6 +41,9 @@
 pub mod cache;
 // 东财 clist（全市场 / 板块列表）的纯解析与聚合（ADR 0019 的 A 股聚合端点）。
 pub mod clist;
+// 组合风险（年化波动 / 最大回撤 / Sharpe / Beta / 集中度 / 相关矩阵）：
+// 纯函数、无 IO（ADR 0019 §5 / #172）。
+pub mod combo_risk;
 pub mod eastmoney;
 pub mod error;
 // 技术指标（纯函数、无 IO）：MA/EMA/MACD/KDJ/RSI/BOLL/ATR/OBV + 量比 / 换手率 /
@@ -317,6 +320,22 @@ pub trait MarketProvider: Send + Sync + std::fmt::Debug {
         &self,
         _kinds: &[UnusualKind],
         _limit: usize,
+    ) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 组合风险：`{window, benchmark, weights, items, portfolio, concentration,
+    /// matrix, as_of, stale, source}`（ADR 0019 §5）。
+    ///
+    /// `weights` 是调用方校验并归一化后的权重；对齐后历史不足
+    /// [`combo_risk::MIN_HISTORY_DAYS`] 时返回
+    /// [`MarketError::InsufficientHistory`]（API 层 → 422）。
+    async fn ashare_combo_risk(
+        &self,
+        _symbols: &[String],
+        _weights: &[f64],
+        _days: u32,
+        _benchmark: &str,
     ) -> Result<Value, MarketError> {
         Err(ashare_unavailable())
     }

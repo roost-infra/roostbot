@@ -86,10 +86,19 @@ pub enum ToolExposureMode {
 pub const SUMMARY_DESCRIPTION_CHARS: usize = 160;
 
 impl ToolExposureMode {
+    /// 两个层面共用一套词表（ADR 0032 §2.5）：
+    ///
+    /// | 拼写 | 语义 |
+    /// |---|---|
+    /// | `summary` / `compact` | 压成摘要 |
+    /// | `full` / `detailed` | 原样 |
+    ///
+    /// `detailed` 是**插件清单与前端表单里的拼写**（`assets/plugins/*/plugin.json`
+    /// 一直在写它），接受它是为了不让同一份配置在两个层面得到相反的结果。
     fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "summary" => Some(Self::Summary),
-            "full" => Some(Self::Full),
+        match raw.trim() {
+            "summary" | "compact" => Some(Self::Summary),
+            "full" | "detailed" => Some(Self::Full),
             _ => None,
         }
     }
@@ -146,7 +155,9 @@ pub enum PresetError {
     #[error("preset {name} 的 transport 不支持: {transport}（预设只接受 http / sse）")]
     UnknownTransport { name: String, transport: String },
     /// 未知的暴露策略。
-    #[error("preset {name} 的 tool_exposure_mode 未知: {mode}（只支持 summary / full）")]
+    #[error(
+        "preset {name} 的 tool_exposure_mode 未知: {mode}（只支持 summary / compact / full / detailed）"
+    )]
     UnknownExposureMode { name: String, mode: String },
     /// `expose` 没列任何工具 = 这个预设接进来也等于没接。
     #[error("preset {name} 的 expose 为空（至少列一个工具）")]
@@ -996,6 +1007,7 @@ pub async fn register_preset(
 /// 工作区快照）与"没有 vault header"；HTTP 出口与解包复用同一条实现。
 #[derive(Debug)]
 pub struct PresetMcpTool {
+    server: String,
     spec: ToolSpec,
     url: String,
     remote_name: String,
@@ -1005,8 +1017,9 @@ pub struct PresetMcpTool {
 impl PresetMcpTool {
     /// 从注册结果造一个工具。
     #[must_use]
-    pub fn new(url: &str, draft: &PresetToolDraft, requires_approval: bool) -> Self {
+    pub fn new(server: &str, url: &str, draft: &PresetToolDraft, requires_approval: bool) -> Self {
         Self {
+            server: server.to_owned(),
             spec: draft.spec.clone(),
             url: url.to_owned(),
             remote_name: draft.remote_name.clone(),
@@ -1017,6 +1030,10 @@ impl PresetMcpTool {
 
 #[async_trait]
 impl Tool for PresetMcpTool {
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.server)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
@@ -1174,6 +1191,7 @@ pub async fn attach_sidecar_packs_with(
                     continue;
                 }
                 let tool = SandboxMcpTool::new(
+                    &pack.name,
                     ToolSpec {
                         name,
                         description: draft.description.clone(),
@@ -1243,6 +1261,7 @@ pub async fn attach_presets(
                 continue;
             }
             registry.register(Arc::new(PresetMcpTool::new(
+                &registration.preset,
                 &registration.url,
                 draft,
                 requires_approval,
