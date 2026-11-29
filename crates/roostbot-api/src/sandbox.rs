@@ -393,6 +393,15 @@ impl LazySandboxExec {
 
 #[async_trait]
 impl ExecServer for LazySandboxExec {
+    /// 同步委托给 provider 的映射表。
+    ///
+    /// 映射由 `create` 记录（daytona / ssh），所以**机器没起来之前返回 `None`**；
+    /// 工具层第一次写文件/执行把机器拉起来之后就能拿到映射（PTC 用它判断
+    /// "宿主工作区是不是沙箱视角"，issue #158）。
+    fn map_path(&self, host: &Path) -> Option<String> {
+        self.state.sandbox.as_ref()?.map_path(host)
+    }
+
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
         let (server, _) = self.resolve().await?;
         server.exec(request).await
