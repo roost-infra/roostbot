@@ -25,3 +25,8 @@
     `cargo test --workspace`、`pnpm test`、`pnpm build` 一律在 PR 的 CI 里跑。
     8 核 / 8GB 开发机跑全量 workspace 会把机器打挂（已发生两次重启）；也不要在本地起
     8099/8001/worker/5273 服务栈，验收由 Lead 统一起。
+13. **单点任务优先远程 coder**：如果 `~/.roostbot/remote-coder/cli.mjs` 存在，边界清晰的
+    单点任务（单 crate/少量文件、补端点、加校验）先派发，不在本地跑重活：
+    `node ~/.roostbot/remote-coder/cli.mjs start --issue <N> --instructions "..."`
+    然后 `status --job <id>` 轮询；跨 crate/架构/交付链路类任务仍本地做。
+    remote-coder 的产出照常过 CI + review，不自动 merge。

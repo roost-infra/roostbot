@@ -106,6 +106,7 @@ ${job.instructions ? `额外要求：\n${job.instructions}\n` : ''}
 - 改完运行 cargo fmt，并对受影响 crate 运行 cargo check -p <crate>（能更小就只 check 相关 crate）。
 - 代码写完后 git add -A && git commit，commit message 用 conventional 格式并引用 #${job.issue}。
 - 不要 push、不要开 PR、不要 merge；工作目录 /opt/work/repo。
+- 不要反复探索：读完必要文件就开始改，优先最小实现；不要运行全量 workspace 构建。
 - 最后用中文给出 3-5 行摘要：改了哪些文件、验证了什么、遗留风险。
 `
   const b64 = Buffer.from(prompt).toString('base64')
@@ -120,7 +121,7 @@ export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
 export ANTHROPIC_AUTH_TOKEN=${KEY}
 export ANTHROPIC_MODEL=deepseek-chat
 cd /opt/work/repo
-cat /opt/work/prompt.md | timeout 2400 claude -p --output-format text --max-turns 40 --allowedTools Read,Write,Edit,Bash,Grep,Glob --dangerously-skip-permissions
+cat /opt/work/prompt.md | timeout 2400 claude -p --output-format text --max-turns 120 --allowedTools Read,Write,Edit,Bash,Grep,Glob --dangerously-skip-permissions
 EOS
 chmod +x /opt/work/run.sh; chown coder:coder /opt/work/run.sh
 rm -f /opt/work/exit
@@ -138,11 +139,13 @@ echo started`
 
   // Commit anything Claude left uncommitted, then push the branch.
   const finish = `set -e
+su coder -c 'set -e
 cd /opt/work/repo
 git add -A
-git diff --cached --quiet || git commit -m 'feat: implement #${job.issue} (remote coder)'
+git diff --cached --quiet || git commit -m "feat: implement #${job.issue} (remote coder)"
 git push origin HEAD:${BRANCH}
-git rev-parse HEAD`
+git rev-parse HEAD
+'`
   const f = await exec(finish, 300)
   log(`push exit=${f.code}\n${f.text.slice(-800)}`)
   if (f.code !== 0) throw new Error('push failed')
@@ -155,6 +158,11 @@ git rev-parse HEAD`
   })
   job.prUrl = pr.html_url; job.sha = sha; job.status = 'done'; job.finishedAt = new Date().toISOString(); save()
   log(`PR ${pr.html_url}`)
+  // Wake the superagent ticket that dispatched this job: a comment on the
+  // issue reaches its subscribed Executor.
+  await github('POST', `/repos/${job.repo}/issues/${job.issue}/comments`, {
+    body: `@JingXuanCoder remote-coder 已完成：#${job.issue} → ${pr.html_url}\n\n分支 \`${BRANCH}\`，请按正常 PR 流程看 CI/review。`,
+  }).catch((e) => log(`issue comment failed: ${e.message}`))
 }
 
 main().catch(async (err) => {
