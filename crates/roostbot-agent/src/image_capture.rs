@@ -227,11 +227,7 @@ impl Middleware for ImageCapture {
         let mut images = Vec::new();
         let mut state = self.state();
 
-        if !self.supports_images {
-            for image in &pending {
-                notes.push(image.degraded_line("当前模型不支持图片输入，已忽略"));
-            }
-        } else {
+        if self.supports_images {
             for image in &pending {
                 if state.used_images >= self.budget.max_images {
                     notes.push(image.degraded_line("本回合图片数量已达上限"));
@@ -272,6 +268,10 @@ impl Middleware for ImageCapture {
                 state.in_flight_images = state.in_flight_images.saturating_add(1);
                 state.in_flight_bytes = state.in_flight_bytes.saturating_add(image.bytes as u64);
                 images.push(image.message_image(&image.media_type, &image.data_url));
+            }
+        } else {
+            for image in &pending {
+                notes.push(image.degraded_line("当前模型不支持图片输入，已忽略"));
             }
         }
         drop(state);
