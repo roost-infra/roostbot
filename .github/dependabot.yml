@@ -21,7 +21,5 @@ updates:
       - dependency-name: jsdom
       - dependency-name: "@testing-library/jest-dom"
       - dependency-name: "@types/node"
-      # 阻塞在 rehype-katex peer 范围 / pnpm-workspace override
+      # 阻塞：rehype-katex 7.0.1（latest）依赖 katex ^0.16，0.19 无上游支持（#89）
       - dependency-name: katex
-      # 阻塞在重复类型副本（先统一 override 再升）
-      - dependency-name: mdast-util-from-markdown
