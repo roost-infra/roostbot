@@ -1161,16 +1161,29 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             telemetry.turn_steps(u64::from(usage.steps));
         }
         telemetry.turn_tool_calls(metrics.tool_calls());
-        telemetry.model_chars(&model_key, stream_metrics.chars);
+        // 回合级的流式指标用**实际服务**的模型当 label（issue #187）：
+        // 降级之后 `model_key`（起跑时的主模型）已经不是这一轮真正出活的模型了，
+        // 继续用它会把候选的 ttft / chars 记到主模型头上。
+        let served_model_key = usage
+            .as_ref()
+            .and_then(|usage| usage.model.clone())
+            .unwrap_or_else(|| model_key.clone());
+        telemetry.model_chars(&served_model_key, stream_metrics.chars);
         // 把 stream_metrics 的采样接进直方图（日志保留，指标是同一份数据的另一种出口）。
         // ttft 只认正文增量，没有就不观测（不伪造 0）。
         if let Some(ttft_ms) = stream_metrics.ttft_ms {
-            telemetry.model_ttft(&model_key, ms_to_seconds(ttft_ms));
+            telemetry.model_ttft(&served_model_key, ms_to_seconds(ttft_ms));
         }
         // 每回合记 p50 / p95 两个观测（原始 gap 序列只在进程内，导出会放大内存）。
         if stream_metrics.chunks > 1 {
-            telemetry.model_chunk_gap(&model_key, ms_to_seconds(stream_metrics.chunk_gap_p50_ms));
-            telemetry.model_chunk_gap(&model_key, ms_to_seconds(stream_metrics.chunk_gap_p95_ms));
+            telemetry.model_chunk_gap(
+                &served_model_key,
+                ms_to_seconds(stream_metrics.chunk_gap_p50_ms),
+            );
+            telemetry.model_chunk_gap(
+                &served_model_key,
+                ms_to_seconds(stream_metrics.chunk_gap_p95_ms),
+            );
         }
 
         // 变更流："回合结束"（用户级 feed 的写入点之一）。

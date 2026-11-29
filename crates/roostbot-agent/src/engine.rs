@@ -335,7 +335,10 @@ impl Engine {
         self
     }
 
-    /// 接线降级链（issue #187）：主模型**不可重试地**失败后按顺序尝试。
+    /// 接线降级链（issue #187）：主模型**重试也救不回来**时按顺序尝试下一个。
+    ///
+    /// 两个触发条件缺一不可：错误是**可重试**类（429 / 5xx / 网络 / 超时），
+    /// 且本步**还没吐过任何增量**（吐过再换模型会把两段半句话拼在一起）。
     ///
     /// 每个候选自带 `Arc<dyn Model>`：API 层给每个候选分别包了流式指标装饰器，
     /// 所以 `model_calls_total` / `model_duration` 记的是**真正被调用的**那个，
@@ -1067,7 +1070,11 @@ impl Engine {
                     return Ok(streamed);
                 }
                 Err(failure) => {
-                    let degradable = failure.error.is_retryable() && !failure.emitted_delta;
+                    // 用户已经点了停止：不要再向上游发下一个请求（那只会白烧一次调用，
+                    // 而且降级帧会让前端以为回合还在推进）。
+                    let degradable = failure.error.is_retryable()
+                        && !failure.emitted_delta
+                        && self.cancelled_reason().is_none();
                     match candidates.get(index + 1).filter(|_| degradable) {
                         Some(next) => {
                             let next_key = &next.key;

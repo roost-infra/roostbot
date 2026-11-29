@@ -77,14 +77,61 @@ pub fn no_proxy_enabled(raw: Option<&str>) -> bool {
     )
 }
 
+/// 连接超时的默认值（秒）。`0` = 不设（退回 reqwest 默认的"永不超时"）。
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// 空闲读超时的默认值（秒）：**多久没收到任何字节**算超时。
+///
+/// 这是流式请求唯一安全的超时口径：总超时会把"正常但很长的流"杀掉，而空闲读
+/// 超时只在网关卡住时触发——那样才能产生 `RetryReason::Timeout`，进而让引擎的
+/// 重试与降级真正生效。`0` = 不设。
+pub const DEFAULT_READ_TIMEOUT_SECS: u64 = 300;
+
+/// 连接超时（秒）：`ROOSTBOT_PROVIDER_CONNECT_TIMEOUT_SECS`。
+pub const CONNECT_TIMEOUT_ENV: &str = "ROOSTBOT_PROVIDER_CONNECT_TIMEOUT_SECS";
+
+/// 空闲读超时（秒）：`ROOSTBOT_PROVIDER_READ_TIMEOUT_SECS`。
+pub const READ_TIMEOUT_ENV: &str = "ROOSTBOT_PROVIDER_READ_TIMEOUT_SECS";
+
+/// 解析超时（秒）；空白 / 非法值退回默认，`0` = 关闭。
+fn timeout_secs(raw: Option<&str>, default: u64) -> Option<std::time::Duration> {
+    let secs = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(default);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
 /// 模型请求共用的 HTTP client。
 ///
-/// 只在确实需要时改变行为：默认与 `reqwest::Client::new()` 等价，
-/// 打开 `ROOSTBOT_PROVIDER_NO_PROXY` 时加 `.no_proxy()`。
+/// 行为：
+/// - `ROOSTBOT_PROVIDER_NO_PROXY=1` → `.no_proxy()`；
+/// - 连接超时（默认 [`DEFAULT_CONNECT_TIMEOUT_SECS`] 秒）与**空闲读超时**
+///   （默认 [`DEFAULT_READ_TIMEOUT_SECS`] 秒）默认开启，可用
+///   `ROOSTBOT_PROVIDER_CONNECT_TIMEOUT_SECS` / `ROOSTBOT_PROVIDER_READ_TIMEOUT_SECS`
+///   覆盖，`0` 关闭。
+///
+/// 为什么要默认超时：没有任何超时的时候，"网关接受连接但不回响应头"会让
+/// `send()` 永远挂着——既没有错误、也就没有 `Timeout` 分类，引擎的重试与降级
+/// 永远不会触发（issue #187 的降级语义依赖这里能返回错误）。空闲读超时对长流是
+/// 安全的：它只看"多久没收到字节"，不看总时长。
 pub fn http_client() -> Result<reqwest::Client, ModelError> {
     let mut builder = reqwest::Client::builder();
     if no_proxy_enabled(std::env::var(NO_PROXY_ENV).ok().as_deref()) {
         builder = builder.no_proxy();
+    }
+    if let Some(timeout) = timeout_secs(
+        std::env::var(CONNECT_TIMEOUT_ENV).ok().as_deref(),
+        DEFAULT_CONNECT_TIMEOUT_SECS,
+    ) {
+        builder = builder.connect_timeout(timeout);
+    }
+    if let Some(timeout) = timeout_secs(
+        std::env::var(READ_TIMEOUT_ENV).ok().as_deref(),
+        DEFAULT_READ_TIMEOUT_SECS,
+    ) {
+        builder = builder.read_timeout(timeout);
     }
     builder
         .build()

@@ -187,7 +187,15 @@ impl AnthropicCompatModel {
     /// 让 `Message` 带上 opaque 字段，跨 crate 改动），所以"思考 + 工具循环"的第二轮
     /// 一定缺签名、一定被上游 400 拒。明确报 `Config` 比让用户看到一次莫名失败好。
     fn reject_thinking_tool_loop(&self, request: &ModelRequest) -> Result<(), ModelError> {
-        if self.extra.get("thinking").is_none() {
+        // 只有**真的开启**思考才拦：`{"type": "disabled"}` 是显式关闭，
+        // 那种请求本来就不需要回传签名块，工具循环可以照常跑。
+        let thinking_enabled = self
+            .extra
+            .get("thinking")
+            .and_then(|value| value.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind == "enabled");
+        if !thinking_enabled {
             return Ok(());
         }
         let resumes_a_tool_loop = request
@@ -281,7 +289,7 @@ impl AnthropicCompatModel {
         //
         // 只读前 [`MAX_ERROR_BODY_BYTES`]：分类只看标记词与状态码，不需要整段正文，
         // 而"provider 返回一个巨大的错误正文"是现成的内存放大面。
-        let detail = truncated_error_body(response).await;
+        let (detail, _) = read_capped_body(response, MAX_ERROR_BODY_BYTES).await;
         Err(classify(status.as_u16(), &detail))
     }
 }
@@ -487,6 +495,17 @@ fn parse_completion(body: &str) -> Result<ModelResponse, ModelError> {
         }
     }
 
+    // `stop_reason: "max_tokens"` 时最后一条 `tool_use` 的 `input` 可能是半截的：
+    // 引擎只看 `tool_calls`、不看 `finish_reason`，交给它就会拿残缺参数去执行。
+    // 这里直接丢掉这些调用（正文仍保留），让回合以"输出被截断"结束而不是跑坏工具。
+    if parsed.stop_reason.as_deref() == Some("max_tokens") && !tool_calls.is_empty() {
+        tracing::warn!(
+            dropped = tool_calls.len(),
+            "输出被 max_tokens 截断，工具调用参数可能不完整，已丢弃"
+        );
+        tool_calls.clear();
+    }
+
     // `stop_reason: "refusal"` 是 HTTP 200 的正常结束：内容被拒。它不是"成功但空回复"，
     // 必须变成**不可重试**的 `Refused`，否则这一轮会拿半句话当真答案继续跑
     // （引擎也不会为 `Refused` 降级，那是对的：换模型也是同一段上下文）。
@@ -567,7 +586,12 @@ impl ToolUseBuilder {
         // 有增量就以**增量**为准。拼接失败时不要回落到 `initial_input`：那会把
         // "参数解析失败"伪装成"无参调用"，让工具拿错参数继续跑（比失败更危险）。
         serde_json::from_str(&self.arguments).unwrap_or_else(|err| {
-            tracing::warn!(error = %err, arguments = %self.arguments, "工具参数不是合法 JSON，按空对象处理");
+            // 只记长度与错误：参数原文可能带用户数据 / 路径，不该进日志。
+            tracing::warn!(
+                error = %err,
+                bytes = self.arguments.len(),
+                "工具参数不是合法 JSON，按空对象处理"
+            );
             json!({})
         })
     }
@@ -589,6 +613,11 @@ struct StreamAccumulator {
     /// 只要收到过 usage 字段，用量就是 provider 上报的、可以计费。
     usage_seen: bool,
     finish_reason: Option<String>,
+    /// 已累计的字节数（正文 + 思考 + 全部工具参数）。
+    ///
+    /// 用累加计数器而不是每次重算：`push_sse` 每个事件都会查上限，
+    /// 重算就是 O(事件数 × 已收字节) = 平方级（CodeRabbit round 2）。
+    buffered: usize,
     /// 收到过 `message_stop` = 这次流**正常结束**。
     ///
     /// 没有它就是被截断（网关提前关连接 / 反代超时）：已经吐出去的增量收不回来，
@@ -603,18 +632,10 @@ struct StreamAccumulator {
 /// 超过就按**可重试**的传输错误结束，让引擎的重试/降级去处理，而不是 OOM。
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
-impl StreamAccumulator {
-    /// 已累计的字节数（正文 + 思考 + 全部工具参数）。
-    fn buffered_bytes(&self) -> usize {
-        self.text.len()
-            + self.reasoning.len()
-            + self
-                .tool_calls
-                .values()
-                .map(|builder| builder.arguments.len())
-                .sum::<usize>()
-    }
+/// 非流式响应正文的读取上限（防"provider 返回超大 JSON"吃内存）。
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
+impl StreamAccumulator {
     /// 吃一个 SSE 事件，返回本次应该回调出去的增量。
     ///
     /// `event_name` 只在 data 里没有 `type` 时兜底：官方两种都给，但有的网关
@@ -678,7 +699,7 @@ impl StreamAccumulator {
                 tracing::debug!(event = other, "忽略未知 Anthropic SSE 事件");
             }
         }
-        if self.buffered_bytes() > MAX_STREAM_BYTES {
+        if self.buffered > MAX_STREAM_BYTES {
             return Err(ModelError::upstream(
                 RetryReason::Network,
                 format!("流式响应超过 {MAX_STREAM_BYTES} 字节上限，已中止"),
@@ -702,6 +723,7 @@ impl StreamAccumulator {
                     && !text.is_empty()
                 {
                     self.text.push_str(text);
+                    self.buffered = self.buffered.saturating_add(text.len());
                     pieces.push(StreamPiece::Text(text.clone()));
                 }
             }
@@ -710,6 +732,7 @@ impl StreamAccumulator {
                     && !thinking.is_empty()
                 {
                     self.reasoning.push_str(thinking);
+                    self.buffered = self.buffered.saturating_add(thinking.len());
                     pieces.push(StreamPiece::Reasoning(thinking.clone()));
                 }
             }
@@ -724,6 +747,7 @@ impl StreamAccumulator {
                     && !text.is_empty()
                 {
                     self.text.push_str(text);
+                    self.buffered = self.buffered.saturating_add(text.len());
                     pieces.push(StreamPiece::Text(text.clone()));
                 }
             }
@@ -732,11 +756,13 @@ impl StreamAccumulator {
                     && !thinking.is_empty()
                 {
                     self.reasoning.push_str(thinking);
+                    self.buffered = self.buffered.saturating_add(thinking.len());
                     pieces.push(StreamPiece::Reasoning(thinking.clone()));
                 }
             }
             "input_json_delta" => {
                 if let Some(fragment) = &delta.partial_json {
+                    self.buffered = self.buffered.saturating_add(fragment.len());
                     self.tool_calls
                         .entry(index)
                         .or_default()
@@ -812,10 +838,14 @@ impl Model for AnthropicCompatModel {
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         self.reject_thinking_tool_loop(request)?;
         let response = self.send(self.body(request, false)).await?;
-        let body = response
-            .text()
-            .await
-            .map_err(|error| map_reqwest_error(&error))?;
+        let (body, truncated) = read_capped_body(response, MAX_RESPONSE_BYTES).await;
+        if truncated {
+            // 超大正文宁可当传输故障（可重试），也不要拼出半截 JSON 再猜。
+            return Err(ModelError::upstream(
+                RetryReason::Network,
+                format!("响应正文超过 {MAX_RESPONSE_BYTES} 字节上限"),
+            ));
+        }
         parse_completion(&body)
     }
 
@@ -846,7 +876,17 @@ impl Model for AnthropicCompatModel {
                 "SSE 流在 message_stop 之前结束（上游或反代提前关闭）".to_owned(),
             ));
         }
-        let response = acc.finish();
+        let mut response = acc.finish();
+        // 截断的工具调用与拒绝一样，都在 HTTP 200 里报告。
+        if response.finish_reason.as_deref() == Some("max_tokens")
+            && !response.tool_calls.is_empty()
+        {
+            tracing::warn!(
+                dropped = response.tool_calls.len(),
+                "输出被 max_tokens 截断，工具调用参数可能不完整，已丢弃"
+            );
+            response.tool_calls.clear();
+        }
         // 流式路径的拒绝也落在 `stop_reason` 上（HTTP 已经 200）。
         if response.finish_reason.as_deref() == Some("refusal") {
             return Err(ModelError::Refused(format!(
@@ -941,26 +981,36 @@ fn classify_stream_error(kind: &str, message: &str) -> ModelError {
 /// 非 2xx 正文的读取上限：分类只看标记词，8 KiB 足够（且挡住内存放大）。
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
-/// 读错误正文，超过 [`MAX_ERROR_BODY_BYTES`] 就截断（不报错：分类仍可用）。
-async fn truncated_error_body(response: reqwest::Response) -> String {
+/// 读响应正文，最多 `limit` 字节。返回 `(正文, 是否被截断)`。
+///
+/// 一满就**立刻**退出循环：原来的写法在"某一块正好填满上限"时要等下一块才醒，
+/// 网关不结束正文的话连限流分类都会跟着卡住（CodeRabbit round 2）。
+async fn read_capped_body(response: reqwest::Response, limit: usize) -> (String, bool) {
     let mut body = Vec::new();
+    let mut truncated = false;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else {
             // 连接中途断：保留已经读到的部分（至少能保住状态码分类）。
             break;
         };
-        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
+        let remaining = limit.saturating_sub(body.len());
         if remaining == 0 {
+            truncated = true;
             break;
         }
-        let take = remaining.min(chunk.len());
-        body.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+        if body.len() >= limit {
+            truncated = true;
             break;
         }
     }
-    String::from_utf8_lossy(&body).into_owned()
+    (String::from_utf8_lossy(&body).into_owned(), truncated)
 }
 
 fn map_reqwest_error(error: &reqwest::Error) -> ModelError {

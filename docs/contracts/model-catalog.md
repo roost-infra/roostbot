@@ -66,9 +66,10 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
       "context_window": 65536,
       "reasoning_efforts": [],
       // 降级链（issue #187 / ADR 0031）：主模型**可重试地**失败时按顺序尝试。
-      // 候选必须是清单里存在且可见的 key；同 provider 排前面、窗口不小于主模型
-      // 是配置者的责任——清单顺序就是尝试顺序。
-      "fallbacks": ["deepseek-v4.1-flash"]
+      // 候选必须是清单里存在且可见的 key，而且要指向**另一个上游模型**
+      // （同一个 model_id 互备等于再打一次限流）；同 provider 排前面、窗口不小于
+      // 主模型是配置者的责任——清单顺序就是尝试顺序。
+      "fallbacks": ["claude-opus-5-5"]
     }
   ],
   "providers": {
