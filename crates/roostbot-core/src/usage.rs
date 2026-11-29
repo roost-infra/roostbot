@@ -48,19 +48,17 @@ pub struct Usage {
     ///
     /// 只统计 `ImageCapture` 注入的多模态内容；零值不序列化，旧客户端 / 旧库
     /// 看到的 JSON 形状逐字节不变。用户上传的图片走消息本身，不在这里重复计数。
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub image_count: u32,
     /// 本回合附进模型请求的图片字节数（解码后大小，不是 base64 长度）。
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub image_bytes: u64,
 }
 
-const fn is_zero_u32(value: &u32) -> bool {
-    *value == 0
-}
-
-const fn is_zero_u64(value: &u64) -> bool {
-    *value == 0
+/// serde 的 `skip_serializing_if` 固定以 `&T` 调用，签名写不成按值。
+/// 这里用泛型避开 `clippy::trivially_copy_pass_by_ref`（它只盯具体 Copy 类型）。
+fn is_zero<T: PartialEq + Default>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Usage {
