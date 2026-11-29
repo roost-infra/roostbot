@@ -22,6 +22,7 @@ pub mod docker;
 pub mod fake_http;
 pub mod local;
 pub mod snapshot;
+pub mod ssh;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -43,6 +44,7 @@ pub use roostbot_exec::{
 pub use snapshot::{
     ImageRecipe, SandboxTier, TierResources, V1_RECIPE, default_snapshot_name, image_identity,
 };
+pub use ssh::{SshProvider, SshSettings};
 
 /// 默认镜像。真部署要换成带 runner 的工作区镜像（见 `docs/design/sandbox-providers.md`）。
 pub const DEFAULT_IMAGE: &str = "debian:bookworm-slim";
@@ -78,6 +80,8 @@ pub struct SandboxSettings {
     pub provider: String,
     pub docker: DockerSettings,
     pub daytona: DaytonaSettings,
+    /// 用户自己的机器（issue #76）。host 为空 = 未配置。
+    pub ssh: SshSettings,
     /// 本机执行的**总开关**，默认关。只给自托管/开发用。
     pub allow_local_exec: bool,
 }
@@ -121,6 +125,7 @@ impl Default for SandboxSettings {
                 cpus: None,
                 memory_mb: None,
             },
+            ssh: SshSettings::default(),
             daytona: DaytonaSettings {
                 api_key: String::new(),
                 base_url: DEFAULT_DAYTONA_BASE_URL.to_owned(),
@@ -193,6 +198,7 @@ impl SandboxSettings {
                 .trim_end_matches('/')
                 .clone_into(&mut settings.daytona.root);
         }
+        settings.ssh = SshSettings::from_env();
         settings.allow_local_exec = matches!(
             non_empty("ROOSTBOT_ALLOW_LOCAL_EXEC").as_deref(),
             Some("1" | "true" | "TRUE" | "yes")
@@ -291,6 +297,12 @@ impl ProviderRegistry {
             providers.insert(SandboxProviderKind::Local, local);
         }
 
+        if settings.ssh.configured() {
+            let ssh: Arc<dyn SandboxProvider> =
+                Arc::new(ssh::SshProvider::new(settings.ssh.clone()));
+            providers.insert(SandboxProviderKind::Ssh, ssh);
+        }
+
         // 被选中的那个必须真的能构造：缺配置就在启动时报错。
         match requested {
             SandboxProviderKind::Daytona
@@ -315,7 +327,13 @@ impl ProviderRegistry {
                     missing: "docker CLI 不在 PATH（或 ROOSTBOT_DOCKER_BIN 指向的文件不存在）",
                 });
             }
-            SandboxProviderKind::E2b | SandboxProviderKind::Ssh => {
+            SandboxProviderKind::Ssh if !providers.contains_key(&SandboxProviderKind::Ssh) => {
+                return Err(RegistryError::MissingConfig {
+                    provider: "ssh",
+                    missing: "ROOSTBOT_SSH_HOST",
+                });
+            }
+            SandboxProviderKind::E2b => {
                 return Err(RegistryError::NotImplemented(requested));
             }
             _ => {}
@@ -449,6 +467,27 @@ mod tests {
             registry.kinds(),
             vec![SandboxProviderKind::Docker, SandboxProviderKind::Daytona]
         );
+    }
+
+    #[test]
+    fn registry_registers_ssh_only_when_host_is_configured() {
+        let mut settings = SandboxSettings {
+            provider: "ssh".to_owned(),
+            ..SandboxSettings::default()
+        };
+        assert_eq!(
+            ProviderRegistry::from_settings(&settings).unwrap_err(),
+            RegistryError::MissingConfig {
+                provider: "ssh",
+                missing: "ROOSTBOT_SSH_HOST",
+            }
+        );
+
+        settings.ssh.host = "example.com".to_owned();
+        settings.ssh.user = "alice".to_owned();
+        let registry = ProviderRegistry::from_settings(&settings).unwrap();
+        assert_eq!(registry.default_provider().kind(), SandboxProviderKind::Ssh);
+        assert!(registry.get(SandboxProviderKind::Ssh).is_some());
     }
 
     #[test]
