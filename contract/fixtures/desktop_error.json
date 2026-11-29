@@ -5,6 +5,7 @@
   "required": {
     "detail": {
       "code": "desktop_unavailable",
+      "message": "why",
       "hint": null
     }
   },

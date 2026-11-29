@@ -1628,7 +1628,7 @@
       "defaultRegion": "Default region",
       "image": "System image",
       "defaultImage": "Default image",
-      "noDesktop": "Browser desktop unavailable",
+      "noDesktop": "This computer has no desktop.",
       "previewUnavailable": "No live preview",
       "previewAlt": "Desktop of {{name}}",
       "spec": "Spec",
@@ -3150,6 +3150,12 @@
     "runningApps": "Running apps",
     "reloadApp": "Reload app",
     "browserTab": "Browser",
+    "computerTab": "Computer",
+    "computer": {
+      "starting": "Starting the desktop",
+      "desktopOff": "The desktop is installed but not started.",
+      "startDesktop": "Start desktop"
+    },
     "browser": {
       "label": "Live view of this computer's browser",
       "takeControl": "Take control",

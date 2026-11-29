@@ -15,6 +15,7 @@ import { useWorkspaceLabel } from '@/hooks/useWorkspaceLabel';
 import { formatClock } from '@/lib/elapsed';
 import { createFormatter, formatTimestamp } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { DiskBar, DiskUsageText } from '@/pages/ChatAgent/components/computerDiskUi';
 import { PowerButton } from '@/pages/ChatAgent/components/computerParts';
 import { ComputerStatusIndicator } from '@/pages/ChatAgent/components/computerStatusUi';
 import { computerSourceLabel, providerManagesSpec } from '@/pages/ChatAgent/components/providerUi';
@@ -152,6 +153,11 @@ function ComputerTile({ computer, provider, workspaces, now, power, onSsh }: {
         {computer.reservation_expires_at && (
           <div><dt className="text-xs text-muted-foreground">{t('computer.cloud.reservationExpires')}</dt><dd>{formatTimestamp(computer.reservation_expires_at, locale)}</dd></div>
         )}
+        <div className="col-span-2">
+          <dt className="text-xs text-muted-foreground">{t('computer.disk.label', 'Storage')}</dt>
+          <dd className="mt-1"><DiskUsageText disk={computer.disk ?? null} /></dd>
+          {computer.disk && <DiskBar disk={computer.disk} className="mt-1.5" />}
+        </div>
       </dl>
       <div className="flex flex-wrap items-center gap-2">
         {computer.desktop_transport && (

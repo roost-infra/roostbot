@@ -209,13 +209,42 @@ impl DaytonaDesktopRuntime {
     async fn fetch_status(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
         let base = self.toolbox_base(&handle.id).await?;
         let url = Self::toolbox_url(&base, &handle.id, "/computeruse/status");
-        let value = self
+        match self
             .client
             .send_json(self.client.request(reqwest::Method::GET, &url))
             .await
-            .map_err(map_exec_error)?;
-        Ok(status_from_value(&value))
+        {
+            Ok(value) => Ok(status_from_value(&value)),
+            // toolbox 对「沙箱没了」和「这条 computeruse 路由不存在」都回 404。
+            // 控制面还能读到沙箱 → snapshot 没有桌面，不是机器丢了。
+            Err(err) if is_gone_error(&err) => self.gone_or_no_desktop(handle, err).await,
+            Err(err) => Err(map_exec_error(err)),
+        }
     }
+
+    async fn gone_or_no_desktop(
+        &self,
+        handle: &SandboxHandle,
+        err: ExecError,
+    ) -> Result<DesktopStatus, DesktopError> {
+        match self.client.get_sandbox(&handle.id).await {
+            Ok(_) => Err(DesktopError::Unavailable(MISSING_COMPUTERUSE.to_owned())),
+            Err(_) => Err(map_exec_error(err)),
+        }
+    }
+}
+
+/// `daytonaio/sandbox:0.9.0` 这类纯执行镜像没有 X/VNC，computeruse 路由 404。
+const MISSING_COMPUTERUSE: &str = "Daytona snapshot 没有 computeruse 桌面（GET /computeruse/status 返回 404，沙箱本身还在）。接管需要带 X/VNC 的 desktop snapshot；daytonaio/sandbox:0.9.0 这类纯执行镜像没有桌面。";
+
+fn is_gone_error(err: &ExecError) -> bool {
+    matches!(
+        err,
+        ExecError::Sandbox {
+            kind: SandboxFailureKind::Gone,
+            ..
+        }
+    )
 }
 
 /// `GET /computeruse/status` 的响应 → [`DesktopStatus`]。
@@ -608,6 +637,42 @@ mod tests {
             Some("Bearer secret-key")
         );
         assert_eq!(requests[2].method, "POST");
+    }
+
+    /// computeruse 404 但沙箱还在：这是 snapshot 没有桌面，不是机器丢了。
+    #[tokio::test]
+    async fn missing_computeruse_is_unavailable_when_the_sandbox_still_exists() {
+        let server = FakeHttpServer::start(|request| match request.path_only() {
+            "/sandbox/sb-1/toolbox-proxy-url" => {
+                FakeResponse::json(200, json!({ "url": toolbox_url(request) }).to_string())
+            }
+            "/sandbox/sb-1" => FakeResponse::json(200, r#"{"id":"sb-1","state":"started"}"#),
+            "/toolbox/sb-1/computeruse/status" => {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+            other => FakeResponse::json(
+                404,
+                json!({ "message": format!("unexpected {other}") }).to_string(),
+            ),
+        })
+        .await
+        .unwrap();
+
+        let err = runtime(&server)
+            .status(&handle("sb-1"))
+            .await
+            .expect_err("没有 computeruse 不能报成在跑");
+        assert!(
+            matches!(err, DesktopError::Unavailable(ref reason) if reason.contains("computeruse")),
+            "{err}"
+        );
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.path_only() == "/sandbox/sb-1"),
+            "必须先确认沙箱还在，才把 404 归成没有桌面"
+        );
     }
 
     /// start 幂等：桌面已经在跑就不 POST start。

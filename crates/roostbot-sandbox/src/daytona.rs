@@ -429,7 +429,7 @@ impl DaytonaClient {
     }
 
     // 见 `daytona_api_client/api/sandbox_api.py:4056-4057`（GET /sandbox/{sandboxIdOrName}）。
-    async fn get_sandbox(&self, id: &str) -> Result<Value, ExecError> {
+    pub(crate) async fn get_sandbox(&self, id: &str) -> Result<Value, ExecError> {
         self.send_json(self.request(reqwest::Method::GET, &self.api(&format!("/sandbox/{id}"))))
             .await
     }
