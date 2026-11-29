@@ -64,6 +64,14 @@ use crate::state::AppState;
 pub const ROUTES: &[Route] = &[
     // 静态段优先于 `{market}`（matchit 的静态优先）。
     route(Method::GET, "/ws/v1/market-data/status", || get(status)),
+    // 旧前端的行情聚合入口（issue #203）：与 `/{market}` 是**同一条流**，
+    // 复用同一份分片 / 兴趣集合 / 首帧快照与 tick 协议，只是路径多一段
+    // `aggregates`（`apps/web/.../MarketView/utils/api.ts`）。
+    route(
+        Method::GET,
+        "/ws/v1/market-data/aggregates/{market}",
+        || get(stream_market_data),
+    ),
     route(Method::GET, "/ws/v1/market-data/{market}", || {
         get(stream_market_data)
     }),
@@ -992,6 +1000,37 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["detail"]["code"], "too_many_symbols");
         assert_eq!(body["detail"]["max_symbols"], 2);
+    }
+
+    /// issue #203：旧前端的 `/aggregates/{market}` 是同一条流，不是另一个协议。
+    #[tokio::test]
+    async fn aggregates_path_is_an_alias_of_the_market_stream() {
+        // 能力关闭：同样 503（证明路由存在并走进同一个 handler，而不是 404）。
+        let app = crate::router::router(state_with_stream(None));
+        let response = app
+            .oneshot(upgrade_request(
+                "/ws/v1/market-data/aggregates/stock?symbols=AAPL",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body_json(response).await["detail"]["code"],
+            "market_ws_unavailable"
+        );
+
+        // 能力开启：参数校验与 `/{market}` 完全一致。
+        let service = MarketStream::memory(config());
+        let app = crate::router::router(state_with_stream(Some(service)));
+        let response = app
+            .oneshot(upgrade_request("/ws/v1/market-data/aggregates/stock"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(response).await["detail"]["code"],
+            "symbols_required"
+        );
     }
 
     #[tokio::test]
