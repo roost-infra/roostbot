@@ -809,6 +809,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/market-data/ashare/combo-risk"
+  },
+  {
+    "method": "GET",
     "path": "/ws/v1/market-data/status"
   },
   {
