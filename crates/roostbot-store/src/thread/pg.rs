@@ -340,7 +340,11 @@ impl ThreadStore for PgThreadStore {
             return Err(StoreError::NotFound(thread_id));
         }
         match RunRepo::start_retry_with_id_tx(&mut tx, run_id, thread_id, retried_turn_id).await {
-            Ok(()) => tx.commit().await.map_err(|err| db_error(&err)),
+            Ok(true) => tx.commit().await.map_err(|err| db_error(&err)),
+            // 锁内复核失败：路由层检查之后、拿到线程锁之前，rewind 把这个 turn
+            // 截掉了（截断会清空对应 run 的 `turn_id`）。不能落一条引用已截掉
+            // turn 的 retry run。
+            Ok(false) => Err(StoreError::Conflict("重试的回合已被回溯截掉".to_owned())),
             Err(err) if is_unique_violation(&err) => {
                 Err(StoreError::Conflict("重试回合冲突".to_owned()))
             }
@@ -715,19 +719,16 @@ impl ThreadStore for PgThreadStore {
         .map_err(|err| db_error(&err))?
         {
             ForkResult::Forked {
+                thread,
                 from_seq,
                 item_count,
-            } => {
-                let row = ThreadRepo::get(&self.pool, new_thread_id)
-                    .await
-                    .map_err(|err| db_error(&err))?
-                    .ok_or(StoreError::NotFound(new_thread_id))?;
-                Ok(ForkOutcome::Forked {
-                    thread: Box::new(thread_from_row(&row)),
-                    from_seq: u64::try_from(from_seq).unwrap_or(0),
-                    item_count: u64::try_from(item_count).unwrap_or(0),
-                })
-            }
+            } => Ok(ForkOutcome::Forked {
+                // 线程行来自 fork 事务里的 `insert … returning`：提交后不再读库，
+                // 避免"分叉已提交、返回路径却读失败"让调用方以为没分叉。
+                thread: Box::new(thread_from_row(&thread)),
+                from_seq: u64::try_from(from_seq).unwrap_or(0),
+                item_count: u64::try_from(item_count).unwrap_or(0),
+            }),
             ForkResult::Busy => Ok(ForkOutcome::Busy),
             ForkResult::ItemNotFound => Ok(ForkOutcome::ItemNotFound),
             ForkResult::ThreadNotFound => Err(StoreError::NotFound(source_thread_id)),

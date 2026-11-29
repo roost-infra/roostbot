@@ -391,22 +391,31 @@ impl RunRepo {
     }
 
     /// [`RunRepo::start_retry_with_id`] 的事务内版本（锁线程行后再插入）。
+    ///
+    /// 插入是**有条件的**：只有这个 turn 仍有一条 `failed` 的 run（`turn_id`
+    /// 尚未被 `rewind` 清空）时才落行。路由层在事务外已经校验过 `latest_run`，
+    /// 但 `rewind` 可能在"校验"与"拿到线程锁"之间提交；锁内复核关掉这段窗口，
+    /// 避免 retry run 引用一个已被截掉的 turn。
+    ///
+    /// 返回 `false` = 复核未通过、没有写入，由调用方翻成 409 冲突。
     pub async fn start_retry_with_id_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         run_id: RunId,
         thread_id: ThreadId,
         retried_turn_id: TurnId,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    ) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
             "insert into runs (id, thread_id, status, retry_of_turn_id) \
-             values ($1, $2, 'running', $3)",
+             select $1, $2, 'running', $3 \
+             where exists (select 1 from runs r \
+                           where r.thread_id = $2 and r.turn_id = $3 and r.status = 'failed')",
         )
         .bind(run_id.as_uuid())
         .bind(thread_id.as_uuid())
         .bind(retried_turn_id.as_uuid())
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        Ok(inserted.rows_affected() == 1)
     }
 
     /// 该线程当前 running 的 run（部分唯一索引保证最多一条）。

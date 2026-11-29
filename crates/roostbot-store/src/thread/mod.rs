@@ -416,6 +416,11 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// `runs_retry_of_turn` 部分唯一索引保证**同一个失败 turn 最多被重试一次**：
     /// 重复请求返回 [`StoreError::Conflict`]（调用方可用
     /// [`Self::retry_run_for_turn`] 区分「已重试」与「线程忙」）。
+    ///
+    /// 持有线程锁时还会**复核** `retried_turn_id` 仍有一条 `failed` 的 run：
+    /// `rewind` 会把被截掉 turn 的 run `turn_id` 置空，而路由层的资格检查在
+    /// 事务外；锁内复核挡住「检查之后、准入之前发生 rewind」的窗口。被截掉的
+    /// turn 返回 [`StoreError::Conflict`] 且不写 run。
     async fn begin_retry_run(
         &self,
         thread_id: ThreadId,
@@ -2403,6 +2408,19 @@ mod retry_tests {
             .expect("收口 run");
     }
 
+    fn user_item(turn_id: TurnId, text: &str) -> roostbot_protocol::Item {
+        roostbot_protocol::Item {
+            seq: None,
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            kind: ItemKind::UserMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+        }
+    }
+
     async fn assert_retry_contract(store: &dyn ThreadStore) {
         let thread_id = ThreadId::now();
         store
@@ -2540,6 +2558,72 @@ mod retry_tests {
             .expect("有 run");
         assert_eq!(latest.run_id, run3);
         assert_eq!(latest.retry_of_turn_id, Some(turn2));
+
+        // 5b. rewind 截掉失败 turn 后，retry 准入必须在锁内复核并拒绝：
+        //     否则 retry run 会引用一个已经被删掉历史、不能再回放的 turn。
+        let rewound = ThreadId::now();
+        store
+            .create(thread(rewound), "user-retry")
+            .await
+            .expect("建线程");
+        let kept_turn = TurnId::now();
+        let kept_run = RunId::now();
+        seed_run(store, rewound, kept_run, kept_turn, TurnStatus::Completed).await;
+        let keep = user_item(kept_turn, "保留");
+        store
+            .append(
+                rewound,
+                ThreadEvent::ItemUpserted {
+                    run_id: kept_run,
+                    item: keep.clone(),
+                },
+            )
+            .await
+            .expect("写保留 item");
+
+        let lost_turn = TurnId::now();
+        let lost_run = RunId::now();
+        seed_run(store, rewound, lost_run, lost_turn, TurnStatus::Failed).await;
+        let lost = user_item(lost_turn, "会被截掉");
+        store
+            .append(
+                rewound,
+                ThreadEvent::ItemUpserted {
+                    run_id: lost_run,
+                    item: lost,
+                },
+            )
+            .await
+            .expect("写失败 item");
+
+        let outcome = store
+            .rewind_thread(rewound, keep.id)
+            .await
+            .expect("rewind 截掉失败 turn");
+        assert_eq!(
+            outcome,
+            RewindOutcome::Rewound {
+                to_seq: 1,
+                removed_items: 1
+            }
+        );
+        assert!(
+            matches!(
+                store
+                    .begin_retry_run(rewound, RunId::now(), lost_turn)
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "被回溯截掉的 turn 不能重试"
+        );
+        assert_eq!(
+            store
+                .retry_run_for_turn(rewound, lost_turn)
+                .await
+                .expect("读 retry"),
+            None,
+            "被拒的 retry 不能写 run"
+        );
 
         // 6. 没有 run 的线程：latest_run 为 None。
         let empty = ThreadId::now();

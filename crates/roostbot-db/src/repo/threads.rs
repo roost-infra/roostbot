@@ -28,9 +28,15 @@ pub struct ForkSourceRow {
 }
 
 /// [`ThreadRepo::fork`] 的结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Forked` 直接携带 `insert … returning` 出来的行：新线程在事务内就构造好了
+/// 返回值，提交后不再查库。否则"提交成功、随后的读失败"会让调用方以为分叉没
+/// 发生（分叉实际已落库，换新 id 重试还会再建一条线程）。
+#[derive(Debug, Clone)]
 pub enum ForkResult {
     Forked {
+        /// `insert … returning` 的新线程行（同事务、提交前的快照）。
+        thread: Box<ThreadRow>,
         from_seq: i64,
         item_count: i64,
     },
@@ -359,7 +365,8 @@ impl ThreadRepo {
     /// 源线程逐条一致；artifact / transcript 引用不会复制大文件。
     ///
     /// `threads` 的主键冲突（目标 id 已存在）以 `23505` 原样返回，由 store
-    /// 翻成 `Conflict`。
+    /// 翻成 `Conflict`。新线程行由事务内的 `insert … returning` 取出并随结果
+    /// 返回，调用方不需要（也不应该）在提交后再读一次。
     pub async fn fork(
         pool: &PgPool,
         source_thread_id: ThreadId,
@@ -398,11 +405,14 @@ impl ThreadRepo {
             return Ok(ForkResult::ItemNotFound);
         };
 
-        sqlx::query(
+        // 返回新行而不是提交后再 `get`：分叉事务提交成功但随后读失败时，
+        // 调用方会拿到错误却留下一条已分叉的线程（以新 id 重试会再建一条）。
+        let thread = sqlx::query_as::<_, ThreadRow>(&format!(
             "insert into threads \
                  (id, user_id, title, workspace_id, parent_thread_id, bot_id, settings, next_seq) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
+             values ($1, $2, $3, $4, $5, $6, $7, $8) \
+             returning {THREAD_COLUMNS}"
+        ))
         .bind(new_thread_id.as_uuid())
         .bind(&source.user_id)
         .bind(&source.title)
@@ -411,7 +421,7 @@ impl ThreadRepo {
         .bind(source.bot_id)
         .bind(&source.settings)
         .bind(from_seq)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
 
         // 复制引用，不复制任何工作区文件：payload 里的 path / artifact 仍指向
@@ -430,6 +440,7 @@ impl ThreadRepo {
 
         tx.commit().await?;
         Ok(ForkResult::Forked {
+            thread: Box::new(thread),
             from_seq,
             item_count: i64::try_from(copied.rows_affected()).unwrap_or(i64::MAX),
         })

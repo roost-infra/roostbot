@@ -463,6 +463,18 @@ impl ThreadStore for MemoryThreadStore {
         if entry.deleted_at.is_some() {
             return Err(StoreError::NotFound(thread_id));
         }
+        // 与 PG `start_retry_with_id_tx` 的锁内复核同义：rewind 会把被截掉 turn
+        // 在 run 上的 `turn_id` 置空，这样的 turn 不能再起 retry（否则会引用
+        // 已经被删掉的历史）。路由层事务外的检查与这里之间可能插入一次 rewind。
+        let retryable = entry
+            .runs
+            .iter()
+            .any(|run| run.turn_id == Some(retried_turn_id) && run.status == TurnStatus::Failed);
+        if !retryable {
+            return Err(StoreError::Conflict(format!(
+                "重试的回合已被截掉: {retried_turn_id}"
+            )));
+        }
         // 与 PG 的 `runs_retry_of_turn` 部分唯一索引同义：一个 turn 最多一个 retry。
         if entry
             .runs
