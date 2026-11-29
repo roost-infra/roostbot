@@ -521,10 +521,14 @@ fn write_skill_dir(
 ///
 /// 两种冲突：目标本身是目录（整棵删掉——里面的文件本来也在 prune 范围里），以及
 /// 中间某一层是文件（先删那个文件，`create_dir_all` 才建得出目录）。
+///
+/// **不跟随符号链接**。`normalize_skill_path` 只做词法检查，管不了"某一层是个指向
+/// 包外的链接"：`path.is_dir()` / `is_file()` 会跟随它，`remove_dir_all` 也只保证
+/// 末组件不是链接，于是"包内的 `scripts` → 包外目录"会让清理删掉包外的真实目录，
+/// 而 `fs::write` 也会写穿链接。所以这里用 [`fs::symlink_metadata`]（不跟随）逐层
+/// 看，遇到链接只 **unlink 链接本身**：它是我们拥有的目录里的一条陈旧条目，删掉它
+/// 既不会碰到链接目标，又能让后面的 `create_dir_all` 建出真目录。
 fn clear_type_conflict(root: &Path, path: &Path) -> Result<(), SkillSyncError> {
-    if path.is_dir() {
-        fs::remove_dir_all(path)?;
-    }
     let Ok(rel) = path.strip_prefix(root) else {
         return Ok(());
     };
@@ -532,13 +536,28 @@ fn clear_type_conflict(root: &Path, path: &Path) -> Result<(), SkillSyncError> {
     let mut components = rel.components().peekable();
     while let Some(component) = components.next() {
         current.push(component);
-        // 最后一个 component 是目标文件本身，上面已单独处理。
-        if components.peek().is_none() {
-            break;
+        let is_target = components.peek().is_none();
+        // 不存在 = 没有冲突；`symlink_metadata` 不会因为目标是链接就报错。
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return Ok(());
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            // 只摘链接，绝不进到目标里去。
+            fs::remove_file(&current)?;
+            // 链接没了，这条路径（以及它下面）现在什么都不存在：交给写入方新建。
+            return Ok(());
         }
-        if current.is_file() {
+        if is_target {
+            if file_type.is_dir() {
+                fs::remove_dir_all(&current)?;
+            }
+            return Ok(());
+        }
+        if file_type.is_file() {
             fs::remove_file(&current)?;
         }
+        // 真实目录：继续往下走。
     }
     Ok(())
 }
@@ -1868,6 +1887,71 @@ mod tests {
         assert_eq!(
             lock.skills["morning-note"].source_type,
             SOURCE_TYPE_PLATFORM
+        );
+    }
+
+    /// 包内指向包外的符号链接**不能被跟随**：清理只能摘链接，不能删到外面去。
+    ///
+    /// `normalize_skill_path` 是词法检查，管不了"`scripts` 是一条指向包外目录的
+    /// 链接"。跟随它的清理会 `remove_dir_all` 掉包外的真实目录，写入也会写穿链接。
+    /// 这条在临时目录里构造这种链接，断言包外的东西一个字节都没动。
+    #[tokio::test]
+    async fn symlinks_inside_a_pack_are_unlinked_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+
+        let packed = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .find(|skill| {
+                skill
+                    .files
+                    .iter()
+                    .any(|(path, _)| path.starts_with("scripts/"))
+            })
+            .expect("要有带 scripts/ 的平台技能");
+        let target = skills_dir(&root(&temp)).join(packed.name);
+
+        // 这个包实际带的一个脚本，用它构造"包外同名目录"的形状冲突。
+        let shipped = packed
+            .files
+            .iter()
+            .find(|(path, _)| path.starts_with("scripts/"))
+            .expect("scripts/ 下有随包文件");
+        let file_name = shipped.0.rsplit('/').next().unwrap();
+
+        // 包外的一棵真实目录，里面放一个与随包脚本同名的**目录**（形状恰好冲突）。
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join(file_name);
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), b"do not delete").unwrap();
+
+        fs::remove_dir_all(target.join("scripts")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), target.join("scripts")).unwrap();
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+
+        assert!(
+            victim.join("keep.txt").is_file(),
+            "包外的目录/文件不能被删掉"
+        );
+        assert!(
+            !fs::symlink_metadata(target.join("scripts"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "包内的链接应当被摘掉，换回真实目录"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join(shipped.0)).unwrap(),
+            shipped.1,
+            "{} 必须作为真实文件写回",
+            shipped.0
         );
     }
 
