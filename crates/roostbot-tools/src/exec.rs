@@ -62,6 +62,41 @@ pub const TAIL_LIMIT: usize = 8 * 1024;
 /// 命令默认在它里面跑，`cd x && npm test` 才有意义。
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 
+/// 覆盖工作区挂载点（issue #96：roostbot-sandbox 镜像用 `/home/workspace`）。
+///
+/// 默认仍是 [`WORKSPACE_MOUNT`]（`/workspace`），既有部署不受影响。
+pub const WORKSPACE_MOUNT_ENV: &str = "ROOSTBOT_DOCKER_WORKSPACE_MOUNT";
+
+/// 解析挂载点覆盖值：空白/非法值回退默认并告警。
+///
+/// 只接受绝对 POSIX 路径：`:` 会破坏 `docker -v host:container` 的分隔，
+/// NUL 无法进入 argv。
+#[must_use]
+pub fn workspace_mount(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return WORKSPACE_MOUNT.to_owned();
+    };
+    if !raw.starts_with('/') || raw.contains('\0') || raw.contains(':') {
+        tracing::warn!(
+            value = raw,
+            "ROOSTBOT_DOCKER_WORKSPACE_MOUNT 必须是绝对 POSIX 路径（不含 ':'），回退 {WORKSPACE_MOUNT}"
+        );
+        return WORKSPACE_MOUNT.to_owned();
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 当前配置的工作区挂载点（读 [`WORKSPACE_MOUNT_ENV`]）。
+#[must_use]
+pub fn workspace_mount_from_env() -> String {
+    workspace_mount(std::env::var(WORKSPACE_MOUNT_ENV).ok().as_deref())
+}
+
 /// 交棒等待上限：默认 300 秒；非法值回退默认（一个手滑的环境变量不该让工具立刻交棒）。
 #[must_use]
 pub fn wait_from_env() -> Duration {
@@ -448,7 +483,7 @@ impl RunCommand {
             server,
             policy,
             wait,
-            default_cwd: Some(WORKSPACE_MOUNT.to_owned()),
+            default_cwd: Some(workspace_mount_from_env()),
             jobs: None,
             prompt_preapproved: false,
         }
@@ -1151,5 +1186,21 @@ mod tests {
         // 不打环境变量（测试并行时改 env 会互相踩），只钉常量与解析兜底。
         assert_eq!(DEFAULT_WAIT_SECS, 300);
         assert!(wait_from_env().as_secs() >= 1);
+    }
+
+    #[test]
+    fn workspace_mount_defaults_and_overrides() {
+        // 未配置 / 空白：保持旧默认，部署不用改。
+        assert_eq!(workspace_mount(None), "/workspace");
+        assert_eq!(workspace_mount(Some("   ")), "/workspace");
+        // roostbot-sandbox 镜像。
+        assert_eq!(workspace_mount(Some("/home/workspace")), "/home/workspace");
+        // 尾斜杠归一；根保留。
+        assert_eq!(workspace_mount(Some("/home/workspace/")), "/home/workspace");
+        assert_eq!(workspace_mount(Some("/")), "/");
+        // 非法值回退默认（`: ` 会破坏 docker -v，相对路径会挂错机器目录）。
+        assert_eq!(workspace_mount(Some("relative/path")), "/workspace");
+        assert_eq!(workspace_mount(Some("/bad:path")), "/workspace");
+        assert_eq!(workspace_mount(Some("/bad\0path")), "/workspace");
     }
 }

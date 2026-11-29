@@ -1,0 +1,77 @@
+name: sandbox-image
+
+# 沙箱镜像（issue #96）：PR 只构建+冒烟，main/手动才推 ghcr.io。
+on:
+  push:
+    branches: [main]
+    paths:
+      - deploy/sandbox/**
+      - .github/workflows/sandbox-image.yml
+  pull_request:
+    paths:
+      - deploy/sandbox/**
+      - .github/workflows/sandbox-image.yml
+  workflow_dispatch:
+
+concurrency:
+  group: sandbox-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/roost-infra/roostbot-sandbox
+
+jobs:
+  image:
+    name: build (linux/amd64) + smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # PR：构建到本机 docker，跑冒烟，不 push。
+      - name: Build (PR)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/sandbox
+          platforms: linux/amd64
+          load: true
+          tags: roostbot-sandbox:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke (PR)
+        if: github.event_name == 'pull_request'
+        run: docker run --rm roostbot-sandbox:ci /usr/local/bin/roostbot-sandbox-smoke
+
+      # main / 手动：push sha + latest，再对推上去的镜像跑一次冒烟。
+      - name: Build and push (main)
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/sandbox
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke (pushed image)
+        if: github.event_name != 'pull_request'
+        run: docker run --rm "$IMAGE:${{ github.sha }}" /usr/local/bin/roostbot-sandbox-smoke

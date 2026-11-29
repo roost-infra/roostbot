@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# roostbot-sandbox 的镜像内冒烟：CI 与人工都用这一份（issue #96 验收）。
+set -euo pipefail
+
+say() { printf '[sandbox-smoke] %s\n' "$*"; }
+fail() { printf '[sandbox-smoke] FAIL: %s\n' "$*" >&2; exit 1; }
+
+[[ "$(id -un)" == "workspace" ]] || fail "默认用户应是 workspace，实际 $(id -un)"
+[[ "$PWD" == "/home/workspace" ]] || fail "WORKDIR 应是 /home/workspace，实际 $PWD"
+
+say "python: $(python3 --version)"
+python3 - <<'PY'
+import bs4, docx, lxml, matplotlib, numpy, openpyxl, pandas, pypdf, plotly, scipy, sklearn, yfinance
+print("[sandbox-smoke] python data stack ok")
+PY
+
+say "node: $(node --version)"
+node --version | grep -q '^v24\.' || fail "Node 版本不是 24.x"
+command -v npm >/dev/null || fail "缺 npm"
+command -v npx >/dev/null || fail "缺 npx"
+command -v uv >/dev/null || fail "缺 uv"
+command -v uvx >/dev/null || fail "缺 uvx"
+
+command -v x11vnc >/dev/null || fail "缺 x11vnc"
+command -v websockify >/dev/null || fail "缺 websockify"
+[[ -s /usr/share/novnc/vnc.html ]] || fail "缺 noVNC 的 vnc.html"
+command -v Xvfb >/dev/null || fail "缺 Xvfb"
+command -v scrot >/dev/null || fail "缺 scrot"
+
+say "chromium: $(python3 - <<'PY'
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    print(p.chromium.executable_path)
+PY
+)"
+xvfb-run -a python3 - <<'PY'
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    browser = p.chromium.launch()
+    page = browser.new_page()
+    page.set_content("<h1>roostbot sandbox ok</h1>")
+    png = page.screenshot()
+    assert png.startswith(b"\x89PNG\r\n\x1a\n"), "screenshot 不是 PNG"
+    browser.close()
+print("[sandbox-smoke] playwright chromium screenshot ok")
+PY
+
+say "all checks passed"

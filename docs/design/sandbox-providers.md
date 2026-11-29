@@ -493,3 +493,34 @@ daytona 回合里，`read_file` / `write_file` / `list_dir` 的默认后端从�
 与 `files/download` / `upload-v2` 的路径映射；`roostbot-tools` 的
 `fs::sandbox` 测试断言 `write_file report.md` 实际调用的是
 `/home/workspace/<dir>/report.md`。
+
+## 10. 沙箱镜像（issue #96）
+
+镜像定义在 `deploy/sandbox/Dockerfile`，Docker provider 与 Daytona snapshot 共用：
+
+- `ubuntu:24.04` + Python 3.12 venv（pandas/numpy/scipy/sklearn/matplotlib/plotly/
+  yfinance/openpyxl/python-docx/pypdf/bs4/lxml）+ Node 24 + Playwright 1.64/Chromium。
+- 桌面栈：Xvfb / xfce4 / x11vnc / noVNC / websockify / scrot（供 #94）。
+- 用户 `workspace`，`WORKDIR=/home/workspace`；不装 docker engine / libreoffice。
+- Chrome 策略屏蔽云 metadata 与本机 agent 端口，禁用 WebRTC 非代理 UDP。
+- 归属声明见 `deploy/sandbox/NOTICE`（LangAlpha / Apache-2.0）。
+
+CI：`.github/workflows/sandbox-image.yml`。PR 构建 amd64 并跑镜像内冒烟；
+main/手动 push `ghcr.io/roost-infra/roostbot-sandbox:{sha,latest}` 后再冒烟一次。
+Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘要命名）。
+
+### 挂载点
+
+新镜像工作区在 `/home/workspace`；`ROOSTBOT_DOCKER_WORKSPACE_MOUNT` 可覆盖，
+默认 `/workspace`（兼容旧部署）。控制面建 spec 与 `run_command` 的默认 cwd
+读同一个变量（`roostbot_tools::workspace_mount_from_env`）。
+
+### 镜像大小与冷启动（待 CI 首次构建后填）
+
+| 指标 | v0（公共镜像） | v1（本 recipe） |
+|---|---|---|
+| 压缩大小 | 未测 | 待 CI 构建后记录 |
+| 冷启动（docker run → ready） | 未测 | 待 CI 构建后记录 |
+| Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 |
+
+本机没有 docker daemon / Daytona 凭据，以上三项**未实测**。
