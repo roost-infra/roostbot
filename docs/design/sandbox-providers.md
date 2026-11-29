@@ -201,6 +201,8 @@ trait 里没有单独的 `start`/`resume` 动词（签名是任务书钉死的�
   `snapshot`、`env`、`name`、`labels`、`cpu`（**整数核**）、`memory`（**GB 整数**）、
   `autoStopInterval`（分钟）。
   → `cpus: 1.5` 走 `ceil()` 成 2；`memory_mb: 1536` 走 `div_ceil(1024)` 成 2 GB。
+- 网络白名单：`domainAllowList` / `networkAllowList`（**逗号分隔字符串**），只有部分
+  Daytona 计划允许，见 §14（issue #156）。
 - 状态：`SandboxState` 有 25 个值（`models/sandbox_state.py:29-52`），
   我们映射到 5 个；没见过的值按 `Gone`（宁可重建）。
 - 执行响应：`ExecuteResponse{exitCode?, result}`（`daytona_toolbox_api_client/models/execute_response.py:32-33`）。
@@ -623,3 +625,94 @@ ROOSTBOT_TEST_DAYTONA=1 ROOSTBOT_DAYTONA_API_KEY=... \
 
 SSH provider 已合并（#76），conformance 用例待补；届时复用同一套 `run_case`，
 gate 用 `ROOSTBOT_TEST_SSH=1`。
+
+## 14. Daytona 网络策略（issue #156）
+
+Daytona 托管的沙箱**默认只放行白名单域名出网**（组织级 "limited network egress"）。
+PTC 的远端回连（`ROOSTBOT_PUBLIC_BASE_URL` → `POST /api/v1/ptc/call`）如果部署在
+`*.trycloudflare.com` 这类临时隧道上，第一次 `urlopen` 就会得到
+`Connection reset by peer` / `URLError`——而这个域名不在 Daytona 的白名单里。
+调用 `POST /api/sandbox/{id}/network-settings` 去补白名单，在受限 tier 上会直接
+`400 Network access is restricted…`。
+
+### tier 限制
+
+| 计划 / tier | 能否自定义白名单 | 表现 |
+|---|---|---|
+| 受限 tier（组织默认 limited egress） | ❌ | 创建时 `POST /sandbox` 带 `domainAllowList` / `networkAllowList` → **400**；`POST /sandbox/{id}/network-settings` 同样 400 |
+| 允许自定义出网的计划 | ✅ | `POST /sandbox` 接受两个字段；沙箱按清单放行 |
+
+判断依据是组织计划，不是代码能预判的。因此 provider **不探测、不降级重试**：请求里
+配了就发，被拒时把 Daytona 的 400 响应体**原文**写进 `ExecError`
+（`daytona HTTP 400: {"message":"Network access is restricted..."}`），让部署方看到
+Daytona 自己的措辞。
+
+### allowlist 配置
+
+两个环境变量，逗号分隔，**空白 = 不发送字段**（旧行为：走 Daytona 默认网络策略）：
+
+| 变量 | 请求字段 | 内容 |
+|---|---|---|
+| `ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST` | `domainAllowList` | 域名，例如 `ptc.example.com,api.example.com` |
+| `ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST` | `networkAllowList` | CIDR，例如 `203.0.113.0/24` |
+
+- 值会在读环境变量时归一化（去空白、丢空项，`a.com, b.com` → `a.com,b.com`）；
+- 两个字段都是 `Option<String>`（`DaytonaSettings`），最终映射到
+  `CreateSandbox.domainAllowList` / `networkAllowList`
+  （`daytona_api_client/models/create_sandbox.py:44-45`，两者都是**逗号分隔字符串**，
+  不是数组）；
+- 白名单只在 `POST /sandbox`（创建）时生效；已经建好的沙箱改不了，改动后要
+  `POST /sandbox/{id}/delete` 重建（或等 `create` 复用/重建的既有语义）。
+
+示例（把 trycloudflare 隧道与它的出口网段都放进来）：
+
+```bash
+export ROOSTBOT_SANDBOX_PROVIDER=daytona
+export ROOSTBOT_DAYTONA_API_KEY=...
+export ROOSTBOT_PUBLIC_BASE_URL=https://ptc-xxxx.trycloudflare.com
+# 只有计划允许时才配；受限 tier 会在 create 时 400
+export ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST=ptc-xxxx.trycloudflare.com
+# 可选：域名解析到的出口网段
+# export ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST=203.0.113.0/24
+```
+
+安全边界：白名单是**部署级**开关，配什么就放什么。只放 PTC 回连域名，不要为了省事
+配成整个公网；临时隧道域名每次重建都会变，重建沙箱后要同步更新。
+
+### 本地开发：用 local / docker，不要开公网回连
+
+本地不需要（也不应该）配 Daytona 白名单：
+
+- `ROOSTBOT_SANDBOX_PROVIDER=local`（`ROOSTBOT_ALLOW_LOCAL_EXEC=1`）或 `docker`：
+  执行面与控制面同宿主，PTC 回连走**回环桥**（`http://127.0.0.1:<port>/call`），
+  不经公网、不受 Daytona 网络策略影响；
+- 不要设 `ROOSTBOT_PUBLIC_BASE_URL`：设了就会切到主 HTTP 路由（远端语义），
+  本地还多绕一圈公网；反过来，远端 provider（daytona）必须设它，否则本次运行
+  直接标记「没有回连通道」（`ROOSTBOT_RPC_REACHABLE=0`，见 `docs/contracts/ptc.md` §7）；
+- 需要复现远端问题时再用 `ROOSTBOT_SANDBOX_PROVIDER=daytona` + 白名单，
+  或直接用 `fake_http` 的单测（不联网）。
+
+### 错误排查
+
+1. **脚本里 `控制面 RPC 失败: <urlopen error ...>`，后面跟着**
+   「远端沙箱可能受 Daytona 网络白名单限制，见 docs/design/sandbox-providers.md」：
+   部署配了 `ROOSTBOT_PUBLIC_BASE_URL`，说明这是远端沙箱；`URLError` 十有八九是
+   出网被挡。检查隧道域名是否在组织白名单里，以及域名的 TLS/HTTP 是否可达。
+   没有这句提示 = 本地 / 同宿主执行面，按普通网络问题查。
+2. **`create` 报 `daytona HTTP 400: ...Network access is restricted...`**：
+   当前计划不支持自定义白名单。要么换成允许自定义出网的计划，要么改用
+   `local` / `docker`（本地开发），或把 PTC 回连地址换成 Daytona 白名单里已有的域名
+   （例如自建反向代理到固定域名）。
+3. **`Connection reset by peer` / `URLError: [Errno 104]`**：白名单缺域名（DNS 能解析
+   但连接被 RST）。注意 `networkAllowList` 是 **CIDR**，写域名不会生效；
+   `domainAllowList` 也不做后缀通配，`example.com` 不等于 `*.example.com`（按 Daytona
+   文档语义填具体主机名）。
+4. **隧道域名变了**：cloudflared quick tunnel 每次重启都换域名。重建沙箱不会更新
+   创建时的 allowlist，改 env 后要删掉旧沙箱（`remove`）再 `create`。
+5. **验证放行**：在沙箱里跑
+   `python3 -c "import urllib.request;print(urllib.request.urlopen('https://<域名>/').status)"`；
+   仍然 RST 就是白名单 / 计划问题，不是 PTC 代码问题。
+
+代码与测试：`crates/roostbot-sandbox/src/daytona.rs` 的 `create_body` /
+`NetworkAllowlist`（带/不带字段、400 原文上报）、`crates/roostbot-tools/src/code_exec.rs`
+的 `_call_control_plane`（`URLError` 提示文案 + 环境变量导出）。
