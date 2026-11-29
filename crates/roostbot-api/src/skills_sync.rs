@@ -501,6 +501,12 @@ fn write_skill_dir(
             });
         };
         let path = target.join(&rel);
+        // 目录归服务端所有，所以"上一版在这里留了另一种类型"可以直接清掉：包换了
+        // 形状（比如 `scripts` 曾是文件、现在是目录）时，`create_dir_all` 会 EISDIR、
+        // 往一个目录上 `write` 也会失败。不清就没有自愈路径——这个包每次同步都写
+        // 失败，只能人工删目录。路径已过 `normalize_skill_path`（无绝对路径 / `..`），
+        // 所以这里动不到目录之外。
+        clear_type_conflict(target, &path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -508,6 +514,32 @@ fn write_skill_dir(
     }
     // 旧版本留下的多余文件：目录归我们所有，删掉是"内容替换"的一部分。
     prune_extra_files(target, target, files)?;
+    Ok(())
+}
+
+/// 把阻碍"在 `path` 写一个文件"的旧条目清掉（`root` 之内，调用方保证归属）。
+///
+/// 两种冲突：目标本身是目录（整棵删掉——里面的文件本来也在 prune 范围里），以及
+/// 中间某一层是文件（先删那个文件，`create_dir_all` 才建得出目录）。
+fn clear_type_conflict(root: &Path, path: &Path) -> Result<(), SkillSyncError> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)?;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut current = root.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component);
+        // 最后一个 component 是目标文件本身，上面已单独处理。
+        if components.peek().is_none() {
+            break;
+        }
+        if current.is_file() {
+            fs::remove_file(&current)?;
+        }
+    }
     Ok(())
 }
 
@@ -1836,6 +1868,63 @@ mod tests {
         assert_eq!(
             lock.skills["morning-note"].source_type,
             SOURCE_TYPE_PLATFORM
+        );
+    }
+
+    /// 包换了形状时能自愈：旧版把 `scripts` 留成文件、新版要写成目录。
+    ///
+    /// 不清类型冲突的话，`create_dir_all` 每次 EISDIR、这个包永远写不出来，只能
+    /// 人工删目录——多文件物化把这种"上一版留下的另一种类型"变成了可能的形状。
+    #[tokio::test]
+    async fn stale_type_conflicts_are_cleared_before_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+
+        let packed = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .find(|skill| {
+                skill
+                    .files
+                    .iter()
+                    .any(|(path, _)| path.starts_with("scripts/"))
+            })
+            .expect("要有带 scripts/ 的平台技能");
+        let target = skills_dir(&root(&temp)).join(packed.name);
+
+        // 把 `scripts` 目录换成一个同名**文件**，模拟上一版的形状。
+        fs::remove_dir_all(target.join("scripts")).unwrap();
+        fs::write(target.join("scripts"), b"stale").unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(
+            report
+                .platform_written
+                .iter()
+                .any(|name| name == packed.name),
+            "形状冲突的包必须被重写: {report:?}"
+        );
+        assert!(target.join("scripts").is_dir(), "scripts 必须被写回目录");
+        let shipped = packed
+            .files
+            .iter()
+            .find(|(path, _)| path.starts_with("scripts/"))
+            .map(|(path, _)| *path)
+            .expect("scripts/ 下有随包文件");
+        assert_eq!(
+            fs::read_to_string(target.join(shipped)).unwrap(),
+            packed
+                .files
+                .iter()
+                .find(|(path, _)| *path == shipped)
+                .map(|(_, body)| *body)
+                .unwrap(),
+            "{shipped} 必须写回来"
         );
     }
 
