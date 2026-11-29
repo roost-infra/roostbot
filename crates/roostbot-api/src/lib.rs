@@ -34,6 +34,7 @@ pub mod bot_resolver;
 pub mod bot_tool_names;
 pub mod bot_tools;
 mod bots_service;
+pub mod brokerages;
 // 浏览器运行时：trait + 沙箱真实现 + 测试假实现（见 docs/design/browser.md）。
 pub mod browser;
 // 浏览器出口代理：把 `browser_policy` 的判定装进一条**真实网络路径**
@@ -96,6 +97,7 @@ pub mod run_lease;
 pub mod run_waits;
 pub mod runs;
 pub mod sandbox;
+pub mod sec_fetch;
 pub mod secrets;
 pub mod signing;
 mod skill_catalog;
@@ -131,6 +133,7 @@ pub use demo_model::EchoModel;
 pub use error::ApiError;
 pub use mcp_surface::{BuiltinMcpCatalog, BuiltinMcpServer, McpOAuthConfig, VaultBlueprint};
 pub use router::router;
+pub use sec_fetch::{FetchedDocument, HttpSecFetcher, SecFetchError, SecFetcher};
 pub use secrets::{SecretBox, SecretError, V1SecretBox, V2SecretBox, VAULT_KEY_ENV};
 pub use skills_fs::SkillFs;
 pub use skills_prompt::{content_hash, render_skills_prompt, skills_append};

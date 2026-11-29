@@ -32,6 +32,7 @@ pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrat
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::market::{LimitPoolDbRow, MarketCacheRow, MarketRepo, SentimentDbRow};
+pub use repo::orders::{NewOrderAttemptRow, OrderAttemptRow, OrderListFilter, OrderRepo};
 pub use repo::plugins::{
     ContentDeskRepo, ContentDeskRow, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo,
     PluginRow, PluginUpdateRow,
