@@ -21,7 +21,8 @@
       —— 依赖：无。量：2–3 天。规格见 `docs/contracts/model-layer.md`
 - [ ] **模型适配的五件苦活**：usage 归一化 / reasoning 统一 / `cache_control` 透传 /
       错误映射 / provider 专属字段 `extra` 透传 —— 依赖：上一个。量：含在上面
-- [ ] **文件工具三件套**：`read_file` / `write_file` / `list_dir`，走 `SandboxPolicy` 判定
+- [ ] **文件工具五件套**：`read_file` / `write_file` / `edit_file` / `grep` / `list_dir`，
+      走 `SandboxPolicy` 判定（issue #153 补齐 `edit_file` / `grep`，见 `docs/design/file-tools.md`）
       —— 依赖：无。量：1–2 天
 - [ ] **执行工具**：`run_command`，接 `ExecServer` + `ExecPolicy` + **denial→审批**
       —— 依赖：`roostbot-exec` 实现 + policy 的 `Escalation`。量：2 天

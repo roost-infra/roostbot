@@ -174,11 +174,11 @@ server、没有技能）。**本仓现在 44 个平台技能 = 原有 8 个 + �
 
 | dsalpha 写法 | 本仓写法 | 说明 |
 |---|---|---|
-| `Read` / `Write` | `read_file` / `write_file` | 文件三件套之三还有 `list_dir` |
+| `Read` / `Write` | `read_file` / `write_file` | 文件工具还有 `edit_file` / `grep` / `list_dir`（见 `docs/design/file-tools.md`） |
 | `Bash` | `run_command` | 有执行面才注册；沙箱里没有时不要假装跑过 |
 | `ExecuteCode` | `execute_code` | 沙箱 Python；`from roostbot_tools import <tool>` 可反调工具 |
-| `Edit` | 无独立编辑工具 | 用 `execute_code` 改脚本再重跑，或 `write_file` 整份重写 |
-| `Grep` / `Glob` / `LS` | `run_command` / `list_dir` | 递归搜索走命令，列目录走 `list_dir` |
+| `Edit` | `edit_file` | 精确替换一段文本；默认要求恰好匹配一次，`replace_all` 改全部 |
+| `Grep` / `Glob` / `LS` | `grep` / `list_dir` | 内容搜索走 `grep`（无需拼 bash），文件名模式用 `list_dir` + `glob` 参数 |
 | `Task` / `agentType` | `spawn_agent` / `wait_agent` / `send_message` / `close_agent` | 子代理是后台回合，不是脚本里的 `agent()` |
 | `ShowWidget` / `GetPreviewUrl` | 无 | 产物落文件 + `publish_artifact` |
 | `get_quote` / `get_daily_prices` / `get_market_overview` | 同名保留 | 本仓真有 |

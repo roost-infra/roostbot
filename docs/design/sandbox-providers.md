@@ -462,10 +462,13 @@ daytona 覆盖它。
 
 ### 文件工具
 
-daytona 回合里，`read_file` / `write_file` / `list_dir` 的默认后端从宿主
-`LocalFs` 换成 `roostbot_tools::SandboxFs`：相对路径先做与 `cwd` **同一个**映射，
-再走 [`ExecServer`] 的 `read_file` / `write_file` / `list`。`.agents/*` 挂载点仍
-指向宿主（记忆/技能是控制面的数据，不进沙箱）。docker / local 不变。
+daytona 回合里，`read_file` / `write_file` / `edit_file` / `grep` / `list_dir` 的
+默认后端从宿主 `LocalFs` 换成 `roostbot_tools::SandboxFs`：相对路径先做与 `cwd`
+**同一个**映射，再走 [`ExecServer`] 的 `read_file` / `write_file` / `list`。
+`edit_file` / `grep` 的算法是 `FileSystem` trait 的默认方法，`SandboxFs` 只覆盖
+`read_whole_file`，所以匹配、glob、截断规则与本地完全一致（见
+`docs/design/file-tools.md`）。`.agents/*` 挂载点仍指向宿主（记忆/技能是控制面的
+数据，不进沙箱）。docker / local 不变。
 
 ### 已知限制
 

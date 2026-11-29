@@ -24,7 +24,7 @@ use roostbot_store::BotStoreError;
 
 use crate::state::AppState;
 
-/// 当前部署可能注册的全部工具名（29 个）。
+/// 当前部署可能注册的全部工具名（31 个）。
 ///
 /// 这是**安装 / 修复时的准入集合**，不是某个部署的实际 registry：执行面
 /// （`run_command` / `execute_code`）或行情上游（`get_*`）关掉时，这些名字
@@ -34,6 +34,8 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     // 文件面
     "read_file",
     "write_file",
+    "edit_file",
+    "grep",
     "list_dir",
     // 执行面
     "run_command",
@@ -241,7 +243,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 29, "全量工具面是 29 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 31, "全量工具面是 31 个");
     }
 
     #[test]
