@@ -21,6 +21,7 @@ import time
 import urllib.request
 
 REPO = os.environ.get("REPO", "roost-infra/roostbot")
+REPO_DIR = os.environ.get("REPO_DIR", "/opt/roostbot")
 GH = os.environ.get("GH_BIN", "gh")
 API = "https://proxy.app.daytona.io/toolbox"
 TOKEN = os.environ["DAYTONA_TOKEN"]
@@ -74,7 +75,7 @@ export ANTHROPIC_BASE_URL="{BASE}"
 export ANTHROPIC_AUTH_TOKEN="{KEY}"
 export ANTHROPIC_MODEL="{MODEL}"
 export HOME=/home/ubuntu
-cd /workspace/roostbot
+cd {REPO_DIR}
 cat /home/ubuntu/chunk.md | timeout 240 claude -p --output-format text --max-turns 2 \
   --disallowedTools Bash,Read,Grep,Glob,Edit,Write --dangerously-skip-permissions \
   > /home/ubuntu/chunk-out.md 2>/home/ubuntu/chunk.err
