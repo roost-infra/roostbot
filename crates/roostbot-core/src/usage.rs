@@ -44,6 +44,21 @@ pub struct Usage {
     /// 本回合发生了几次模型降级（`model_fallback` 事件的次数，issue #187）。
     #[serde(default)]
     pub fallbacks: u32,
+    /// 本回合真正附进模型请求的图片数量（issue #191）。
+    ///
+    /// 只统计 `ImageCapture` 注入的多模态内容；零值不序列化，旧客户端 / 旧库
+    /// 看到的 JSON 形状逐字节不变。用户上传的图片走消息本身，不在这里重复计数。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image_count: u32,
+    /// 本回合附进模型请求的图片字节数（解码后大小，不是 base64 长度）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image_bytes: u64,
+}
+
+/// serde 的 `skip_serializing_if` 固定以 `&T` 调用，签名写不成按值。
+/// 这里用泛型避开 `clippy::trivially_copy_pass_by_ref`（它只盯具体 Copy 类型）。
+fn is_zero<T: PartialEq + Default>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Usage {
@@ -101,6 +116,8 @@ impl Usage {
         if other.model.is_some() {
             self.model = other.model;
         }
+        self.image_count = self.image_count.saturating_add(other.image_count);
+        self.image_bytes = self.image_bytes.saturating_add(other.image_bytes);
     }
 }
 
