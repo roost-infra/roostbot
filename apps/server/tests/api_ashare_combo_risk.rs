@@ -90,7 +90,7 @@ impl HttpTransport for FakeTransport {
         if let Ok(mut urls) = self.urls.lock() {
             urls.push(url.to_owned());
         }
-        let failing = self.failing.lock().map(|state| *state).unwrap_or_default();
+        let failing = self.failing.lock().is_ok_and(|state| *state);
         if failing {
             return Err(ProviderError::upstream("假上游故障"));
         }
@@ -473,7 +473,7 @@ async fn bad_parameters_are_400_bad_request() {
     ]
     .join(",");
     let uris = [
-        format!("{PATH}"),
+        PATH.to_string(),
         format!("{PATH}?symbols=600519.SH,600519.SH"),
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=1"),
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=1,-1"),
@@ -579,12 +579,10 @@ async fn proxy_mode_forwards_the_path_query_and_caches() {
     assert!(is_rfc3339(&body["as_of"]));
     assert_eq!(upstream.state.hits.load(Ordering::SeqCst), 1);
 
-    let forwarded = upstream
-        .state
-        .uris
-        .lock()
-        .map(|uris| uris.clone())
-        .unwrap_or_default();
+    let forwarded = match upstream.state.uris.lock() {
+        Ok(uris) => uris.clone(),
+        Err(_) => Vec::new(),
+    };
     assert_eq!(forwarded.len(), 1);
     assert!(
         forwarded[0].contains(PATH),
