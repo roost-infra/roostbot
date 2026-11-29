@@ -76,6 +76,9 @@ impl AgentSink for HubSink {
                 // 队列无界且顺序发送；写任务失败只记日志，不影响回合。
                 let _ = self.persist.send(item);
             }
+            if matches!(frame.notification, Notification::TurnCompleted { .. }) {
+                self.activity.close();
+            }
             self.hub.emit(self.run_id, frame);
         }
     }

@@ -74,15 +74,7 @@ impl FrameBus for MemoryFrameBus {
     }
 
     fn emit(&self, run_id: RunId, frame: Frame) {
-        let mut inner = self.inner.lock().expect("run 表锁未被毒化");
-        if let Some(entry) = inner.get_mut(&run_id) {
-            if entry.frames.len() >= MAX_RETAINED_FRAMES {
-                entry.frames.remove(0);
-            }
-            entry.frames.push(frame.clone());
-            // 无人订阅时 send 会失败，忽略即可。
-            let _ = entry.sender.send(frame);
-        }
+        self.emit_live(run_id, frame.notification);
     }
 
     fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
@@ -370,6 +362,10 @@ mod tests {
             )
             .expect("通道在，应分配序号");
         assert_eq!(live.seq, 2);
+        hub.emit(run, frame(run, thread, 2));
+        let replay = hub.subscribe(run, Some(2)).unwrap().replay;
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].seq, 3);
     }
 
     #[test]

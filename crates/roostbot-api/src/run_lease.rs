@@ -148,6 +148,8 @@ impl SseHeartbeat {
 pub struct StreamActivity {
     started: Instant,
     last_ms: AtomicU64,
+    // 与心跳广播互斥：终态帧不能被已经开始检查的心跳超车。
+    closed: std::sync::Mutex<bool>,
 }
 
 impl StreamActivity {
@@ -156,7 +158,12 @@ impl StreamActivity {
         Self {
             started: Instant::now(),
             last_ms: AtomicU64::new(0),
+            closed: std::sync::Mutex::new(false),
         }
+    }
+
+    pub(crate) fn close(&self) {
+        *self.closed.lock().expect("活动锁未被毒化") = true;
     }
 
     fn now_ms(&self) -> u64 {
@@ -398,6 +405,10 @@ impl RunHeartbeat {
         fencing: Arc<CancelFlag>,
         content: Option<ContentHeartbeat>,
     ) -> Self {
+        use futures_util::{
+            FutureExt,
+            future::{Fuse, FusedFuture},
+        };
         use std::sync::atomic::{AtomicBool, Ordering};
         let every = every.max(Duration::from_millis(1));
         // 内容心跳比续租更密时，ticker 跟着更密；续租按 `every` 自己节流。
@@ -419,43 +430,52 @@ impl RunHeartbeat {
             ticker.tick().await;
             // 续租的节流点：ticker 可能比 `every` 更密（内容心跳需要）。
             let mut last_db = started;
+            let mut last_content = started;
+            let mut renewal = Fuse::terminated();
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
-                    _ = ticker.tick() => {
-                        // 续租：ticker 可能每 10s 一拍，但数据库仍按 `every` 写。
-                        if last_db.elapsed() >= every {
-                            last_db = Instant::now();
-                            match store.heartbeat_run(run_id).await {
-                                Ok(true) => {}
-                                Ok(false) if task_ending.load(Ordering::Relaxed) => {
-                                    // 刚写完终态：租约已经不需要了，正常退出。
-                                    tracing::debug!(%run_id, "回合已收尾，心跳退出");
-                                    break;
-                                }
-                                Ok(false) => {
-                                    // 这一行已经不是 running，而且不是我们自己收的尾：
-                                    // 清扫抢先收口了。继续写就是在写一个已经结束的回合。
-                                    tracing::warn!(
-                                        %run_id,
-                                        "run 已不在 running：撤销租约并停止在飞引擎（fencing）"
-                                    );
-                                    fencing.cancel_with(CancelReason::Timeout);
-                                    break;
-                                }
-                                Err(err) => tracing::warn!(
-                                    %run_id,
-                                    error = %err,
-                                    "回合心跳写入失败（租约仍按上一次心跳计时）"
-                                ),
+                    result = &mut renewal, if !renewal.is_terminated() => {
+                        match result {
+                            Ok(true) => {}
+                            Ok(false) if task_ending.load(Ordering::Relaxed) => {
+                                // 刚写完终态：租约已经不需要了，正常退出。
+                                tracing::debug!(%run_id, "回合已收尾，心跳退出");
+                                break;
                             }
+                            Ok(false) => {
+                                // 这一行已经不是 running，而且不是我们自己收的尾：
+                                // 清扫抢先收口了。继续写就是在写一个已经结束的回合。
+                                tracing::warn!(
+                                    %run_id,
+                                    "run 已不在 running：撤销租约并停止在飞引擎（fencing）"
+                                );
+                                fencing.cancel_with(CancelReason::Timeout);
+                                break;
+                            }
+                            Err(err) => tracing::warn!(
+                                %run_id,
+                                error = %err,
+                                "回合心跳写入失败（租约仍按上一次心跳计时）"
+                            ),
+                        }
+                    },
+                    _ = ticker.tick() => {
+                        if last_db.elapsed() >= every && renewal.is_terminated() {
+                            last_db = Instant::now();
+                            renewal = store.heartbeat_run(run_id).fuse();
                         }
                         // 内容心跳：只在模型/工具静默够久、且回合还在收尾前才发。
                         // 引擎已经结束时不再往流里加帧（终态帧才是流的最后一条）。
                         if let Some(content) = content.as_ref()
                             && !task_ending.load(Ordering::Relaxed)
+                            && last_content.elapsed() >= content.every
                             && content.activity.idle() >= content.every
                         {
+                            let closed = content.activity.closed.lock().expect("活动锁未被毒化");
+                            if *closed {
+                                continue;
+                            }
                             content.hub.emit_live(
                                 run_id,
                                 Notification::Heartbeat {
@@ -463,6 +483,7 @@ impl RunHeartbeat {
                                     ts: Utc::now().timestamp_millis(),
                                 },
                             );
+                            last_content = Instant::now();
                         }
                     },
                 }
@@ -657,29 +678,23 @@ mod tests {
     /// issue #196：静默够久才发内容心跳；持续有帧时一拍都不发。
     ///
     /// 用真实的 tokio 定时器与内存帧总线，覆盖"同一条 ticker 里续租 + 内容心跳"
-    /// 的接线；续租间隔故意设得很长，避免测试被数据库心跳干扰。
+    /// 的接线；续租间隔更短，用来验证内容心跳不会随每一拍重复。
     #[tokio::test]
     async fn content_heartbeat_fires_after_silence_and_not_while_frames_flow() {
-        let store = Arc::new(MemoryThreadStore::new());
-        let thread_id = ThreadId::now();
-        store
-            .create(
-                Thread {
-                    id: thread_id,
-                    workspace_id: WorkspaceId::now(),
-                    title: None,
-                    parent_thread_id: None,
-                    bot_id: None,
-                    settings: ThreadSettings::default(),
-                    updated_at: String::new(),
-                },
-                "user-heartbeat",
-            )
+        // TCP 已监听但不响应 PG 握手：续租会一直等待，SSE 仍须按自己的节奏发帧。
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
-            .expect("建线程");
+            .unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(
+                sqlx::postgres::PgConnectOptions::new_without_pgpass()
+                    .host("127.0.0.1")
+                    .port(listener.local_addr().unwrap().port()),
+            );
+        let store = Arc::new(roostbot_store::PgThreadStore::new(pool));
+        let thread_id = ThreadId::now();
         let run_id = RunId::now();
-        store.begin_run(thread_id, run_id).await.expect("占住线程");
-
         let hub = crate::runs::Runs::new();
         hub.open(thread_id, run_id);
         let mut rx = hub
@@ -690,7 +705,7 @@ mod tests {
         let heartbeat = RunHeartbeat::spawn_with_content(
             store,
             run_id,
-            Duration::from_secs(30),
+            Duration::from_millis(10),
             Arc::new(CancelFlag::new()),
             Some(ContentHeartbeat::new(
                 hub.clone(),
@@ -700,6 +715,10 @@ mod tests {
             )),
         );
 
+        let (_pending_db, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("续租应已开始连接")
+            .unwrap();
         // 持续有帧（每 5ms touch 一次）→ 不应出现心跳。
         let active_until = Instant::now() + Duration::from_millis(350);
         while Instant::now() < active_until {
@@ -730,6 +749,17 @@ mod tests {
         assert_eq!(frame.run_id, run_id);
         assert_eq!(frame.thread_id, thread_id);
         assert!(frame.seq > 0, "心跳也走同一条 seq 游标");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err()
+        );
+        activity.close();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err()
+        );
         heartbeat.stop().await;
     }
 
