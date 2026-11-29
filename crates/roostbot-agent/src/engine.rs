@@ -862,10 +862,13 @@ impl Engine {
                     acquire.await
                 };
 
-                let handle = tokio::spawn(async move {
-                    let _permit = permit;
-                    execute_tool(tool, name, &tool_ctx, args, timeout, &telemetry).await
-                });
+                let handle = tokio::spawn(
+                    async move {
+                        let _permit = permit;
+                        execute_tool(tool, name, &tool_ctx, args, timeout, &telemetry).await
+                    }
+                    .in_current_span(),
+                );
                 dispatched.push_back(DispatchedTool { call, handle });
             }
 

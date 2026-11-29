@@ -267,7 +267,7 @@ pub fn init_tracing(filter: &str, guard: &TelemetryGuard) {
         let result = tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
-            .with(TraceIdLayer)
+            .with(TraceIdLayer::Otel(std::sync::OnceLock::new()))
             .with(tracing_opentelemetry::layer().with_tracer(tracer))
             .try_init();
         if let Err(err) = result {
@@ -276,7 +276,7 @@ pub fn init_tracing(filter: &str, guard: &TelemetryGuard) {
     } else if let Err(err) = tracing_subscriber::registry()
         .with(env_filter)
         .with(fmt_layer)
-        .with(TraceIdLayer)
+        .with(TraceIdLayer::Local)
         .try_init()
     {
         eprintln!("初始化 tracing 失败: {err}");

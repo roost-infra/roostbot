@@ -182,10 +182,7 @@ async fn main() -> anyhow::Result<()> {
                 match result {
                     Ok(true) => {}
                     Ok(false) => tokio::time::sleep(Duration::from_millis(500)).await,
-                    Err(err) => {
-                        tracing::error!(error = %err, "认领失败");
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
             }
         }));
@@ -368,10 +365,12 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
     let pool = state
         .db
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("worker 需要 DATABASE_URL"))?;
+        .ok_or_else(|| anyhow::anyhow!("worker 需要 DATABASE_URL"))
+        .inspect_err(|err| tracing::error!(error = %err, "认领失败"))?;
     let Some(job) = roostbot_db::JobRepo::claim(pool, worker_id, LEASE)
         .await
-        .context("认领任务失败")?
+        .context("认领任务失败")
+        .inspect_err(|err| tracing::error!(error = %err, "认领失败"))?
     else {
         return Ok(false);
     };
@@ -394,18 +393,20 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         kind = %job.kind,
         attempt = job.attempts,
     );
-    let outcome = process_job(state, pool, worker_id, &job)
-        .instrument(job_span)
-        .await;
-
-    match outcome {
-        Ok(()) => roostbot_db::JobRepo::complete(pool, job.id).await?,
-        Err(err) => {
-            roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS).await?;
-            tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排");
-        }
+    async {
+        let result = match process_job(state, pool, worker_id, &job).await {
+            Ok(()) => roostbot_db::JobRepo::complete(pool, job.id)
+                .await
+                .map(|()| tracing::debug!("任务已完成")),
+            Err(err) => roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS)
+                .await
+                .map(|()| tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排")),
+        };
+        result.inspect_err(|err| tracing::error!(error = %err, "写入任务结果失败"))?;
+        Ok(true)
     }
-    Ok(true)
+    .instrument(job_span)
+    .await
 }
 
 /// 按 `kind` 分派一条已认领的任务（在 `job` span 里跑）。

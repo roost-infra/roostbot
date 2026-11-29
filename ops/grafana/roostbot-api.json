@@ -3265,7 +3265,7 @@
           "expr": "sum by (provider, kind) (rate(sandbox_errors_total{job=~\"$job\"}[10m]))",
           "legendFormat": "{{provider}} {{kind}} 错误/s",
           "range": true,
-          "refId": "A"
+          "refId": "B"
         }
       ],
       "title": "沙箱活跃租约 / 错误速率",
@@ -3460,7 +3460,7 @@
           "expr": "sum by (server) (rate(mcp_discovery_failures_total{job=~\"$job\"}[10m]))",
           "legendFormat": "discovery {{server}}/s",
           "range": true,
-          "refId": "A"
+          "refId": "B"
         }
       ],
       "title": "MCP overlay 安装 / discovery 失败",
@@ -3760,7 +3760,7 @@
           "expr": "histogram_quantile(0.95, sum by (le) (rate(context_tokens_after_compaction_bucket{job=~\"$job\"}[10m])))",
           "legendFormat": "压缩后 token p95",
           "range": true,
-          "refId": "A"
+          "refId": "B"
         }
       ],
       "title": "压缩次数 / 压缩后上下文 token p95",
@@ -3863,7 +3863,7 @@
           "expr": "histogram_quantile(0.95, sum by (le) (rate(turn_tool_calls_bucket{job=~\"$job\"}[10m])))",
           "legendFormat": "工具调用数 p95",
           "range": true,
-          "refId": "A"
+          "refId": "B"
         }
       ],
       "title": "回合步数 / 工具调用数 p95",
@@ -4163,7 +4163,7 @@
           "expr": "histogram_quantile(0.50, sum by (le) (rate(job_claim_latency_seconds_bucket{job=~\"$job\"}[10m])))",
           "legendFormat": "p50",
           "range": true,
-          "refId": "A"
+          "refId": "B"
         }
       ],
       "title": "job 认领延迟 p95",
@@ -4538,7 +4538,7 @@
             "axisCenteredZero": false,
             "axisColorMode": "text",
             "axisLabel": "",
-            "axisPlacement": "auto",
+            "axisPlacement": "left",
             "barAlignment": 0,
             "drawStyle": "line",
             "fillOpacity": 10,
@@ -4577,7 +4577,24 @@
           "unit": "percentunit",
           "description": "5xx 让 api 侧起回合直接失败；401/403 激增通常是服务令牌配置漂移。"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "reqps"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 8,
@@ -4621,7 +4638,7 @@
           "expr": "sum(rate(http_requests_total{job=\"roostbot-gateway\",status=~\"401|403\"}[5m]))",
           "legendFormat": "401/403 次/s",
           "range": true,
-          "refId": "A"
+          "refId": "B"
         }
       ],
       "title": "网关 5xx 比例 / 鉴权失败",
@@ -4816,7 +4833,7 @@
           "expr": "max(rate(process_cpu_seconds_total{job=\"roostbot-gateway\"}[5m]))",
           "legendFormat": "CPU cores",
           "range": true,
-          "refId": "A"
+          "refId": "B"
         }
       ],
       "title": "网关进程 RSS / CPU",

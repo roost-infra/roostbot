@@ -16,23 +16,15 @@
 //! # id 从哪来（两条路径）
 //!
 //! 1. **装了 OTel 层**（`OTEL_EXPORTER_OTLP_ENDPOINT` 配置了）：
-//!    读 `opentelemetry::Context::current()` 里的 `SpanContext`——它是
-//!    `tracing-opentelemetry` 在 span `enter` 时挂到线程上的（默认
-//!    `context_activation = true`）。这个 span 就是 exporter 交给 Tempo 的那一个，
-//!    所以日志里的 32 位 `trace_id` / 16 位 `span_id` 与导出 trace **逐字对得上**。
-//!
-//!    > 为什么不用 `tracing::Span::current()`：`FormatEvent` 是在 tracing 宏的
-//!    > `dispatcher::get_default` 闭包里跑的；再嵌套一次 `get_default` 只会拿到
-//!    > `Dispatch::none()`（见 tracing-core 文档）。而 OpenTelemetry 的
-//!    > `Context::current()` 是它自己的线程局部状态，不受这层嵌套影响。
+//!    按事件的父 span 读取它的 OpenTelemetry `SpanContext`，即使该 span 从未
+//!    被 enter。日志里的 32 位 `trace_id` / 16 位 `span_id` 与导出 trace 一致。
 //! 2. **没装 OTel 层**：由 [`TraceIdLayer`] 在 `on_new_span` 时给每个 span 生成
 //!    后备 id 并写进 span extensions。子 span 继承父 span 的 `trace_id`，
 //!    `span_id` 各自独立——所以同一请求里的日志仍然能按 trace 串起来。
 //!    后备 id 用 `RandomState` 的随机 hash 生成（不引入 `rand`），只用于日志，
 //!    不参与导出。
 //!
-//! 通知 `init_tracing` 用哪个分支的是 [`json_fmt_layer`] 的 `otel_spans` 参数；
-//! 没装 OTel 层时不会去碰 `Span::current()`（少一次 dispatch 克隆）。
+//! `init_tracing` 通过 [`json_fmt_layer`] 的 `otel_spans` 参数选择对应分支。
 //!
 //! # 性能
 //!
@@ -42,16 +34,18 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tracing::{Event, Subscriber};
+use tracing::dispatcher::WeakDispatch;
+use tracing::{Dispatch, Event, Subscriber};
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, JsonFields, Writer};
 use tracing_subscriber::fmt::{FmtContext, Layer as FmtLayer, MakeWriter};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
-/// OTel 层产出的 span context 优先；没有（或非法）时读这个后备 id。
+/// 未配置 OTel 时使用的日志关联 id。
 #[derive(Debug, Clone, Copy)]
 struct SpanIds {
     /// 32 位 hex 的 trace id（u128）。
@@ -63,41 +57,57 @@ struct SpanIds {
 /// 后备 id 的进程内计数器：同一纳秒内的多个 span 也不会撞。
 static SPAN_NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// 给每个 tracing span 生成后备 `trace_id` / `span_id` 的 layer。
-///
-/// 只在**没有** OpenTelemetry 层时真正被日志格式化读取（`otel_spans == false`），
-/// 但总是安装：这样 `try_init` 的两个分支（有无 OTel）行为一致，也不依赖初始化顺序。
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct TraceIdLayer;
+/// 给日志 formatter 提供后备 id，或提供查找 OTel span 的 dispatch。
+pub(crate) enum TraceIdLayer {
+    Local,
+    Otel(OnceLock<WeakDispatch>),
+}
 
 impl<S> Layer<S> for TraceIdLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
+    fn on_register_dispatch(&self, dispatch: &Dispatch) {
+        if let Self::Otel(slot) = self {
+            slot.get_or_init(|| dispatch.downgrade());
+        }
+    }
+
     fn on_new_span(
         &self,
         attrs: &tracing::span::Attributes<'_>,
         id: &tracing::span::Id,
         ctx: Context<'_, S>,
     ) {
-        let trace_id = parent_trace_id(attrs, &ctx).unwrap_or_else(new_trace_id);
-        let span_id = new_span_id();
         if let Some(span) = ctx.span(id) {
-            span.extensions_mut().insert(SpanIds { trace_id, span_id });
+            match self {
+                Self::Local => {
+                    let trace_id = parent_trace_id(attrs, &ctx).unwrap_or_else(new_trace_id);
+                    let span_id = new_span_id();
+                    span.extensions_mut().insert(SpanIds { trace_id, span_id });
+                }
+                Self::Otel(dispatch) => {
+                    if let Some(dispatch) = dispatch.get() {
+                        span.extensions_mut().insert(dispatch.clone());
+                    }
+                }
+            }
         }
     }
 }
 
-/// 子 span 继承父 span 的 trace id（显式父 span 优先，其次当前 span）。
+/// 子 span 继承父 span 的 trace id；显式根 span 没有父 span。
 fn parent_trace_id<S>(attrs: &tracing::span::Attributes<'_>, ctx: &Context<'_, S>) -> Option<u128>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let parent_id = attrs
-        .parent()
-        .cloned()
-        .or_else(|| ctx.current_span().id().cloned())?;
-    let parent = ctx.span(&parent_id)?;
+    let parent = if let Some(id) = attrs.parent() {
+        ctx.span(id)
+    } else if attrs.is_contextual() {
+        ctx.lookup_current()
+    } else {
+        None
+    }?;
     let extensions = parent.extensions();
     extensions.get::<SpanIds>().map(|ids| ids.trace_id)
 }
@@ -194,8 +204,10 @@ where
 {
     // 没有 span 上下文（含"span 已关闭"）就不注 id。
     let span = ctx.parent_span()?;
-    if otel_spans && let Some(ids) = otel_span_ids() {
-        return Some(ids);
+    if otel_spans {
+        // Use the registered dispatch: formatting runs inside tracing's dispatch callback.
+        let dispatch = span.extensions().get::<WeakDispatch>()?.upgrade()?;
+        return otel_span_ids(&span.id(), &dispatch);
     }
     let extensions = span.extensions();
     let ids = extensions.get::<SpanIds>()?;
@@ -205,15 +217,13 @@ where
     })
 }
 
-/// 从当前 tracing span 的 OpenTelemetry 上下文取 id。
-///
-/// 没装 `tracing-opentelemetry` 层时 `context()` 返回空 context（span context 非法），
-/// 这里静默返回 `None`，不会 panic。
-fn otel_span_ids() -> Option<CorrelationIds> {
+/// 从事件父 span 的 OpenTelemetry 上下文取 id。
+fn otel_span_ids(id: &tracing::span::Id, dispatch: &Dispatch) -> Option<CorrelationIds> {
     use opentelemetry::trace::TraceContextExt as _;
 
-    let context = opentelemetry::Context::current();
-    let span_context = context.span().span_context().clone();
+    let context = tracing_opentelemetry::get_otel_context(id, dispatch)?;
+    let span = context.span();
+    let span_context = span.span_context();
     if span_context.is_valid() {
         Some(CorrelationIds {
             trace_id: span_context.trace_id().to_string(),
@@ -299,7 +309,7 @@ mod tests {
     fn plain_subscriber(capture: Capture) -> impl Subscriber + Send + Sync {
         tracing_subscriber::registry()
             .with(json_fmt_layer(capture, false))
-            .with(TraceIdLayer)
+            .with(TraceIdLayer::Local)
     }
 
     #[test]
@@ -360,6 +370,23 @@ mod tests {
         assert!(events[1]["spans"].is_array(), "{}", events[1]);
     }
 
+    #[test]
+    fn explicit_root_does_not_inherit_the_current_trace() {
+        let capture = Capture::default();
+        tracing::subscriber::with_default(plain_subscriber(capture.clone()), || {
+            let outer = tracing::info_span!("outer");
+            let _guard = outer.enter();
+            tracing::info!("outer event");
+            let root = tracing::info_span!(parent: None, "root");
+            tracing::info!(parent: &root, "root event");
+        });
+
+        let events = lines(&capture);
+        assert_eq!(events.len(), 2);
+        assert!(events[1]["trace_id"].is_string());
+        assert_ne!(events[0]["trace_id"], events[1]["trace_id"]);
+    }
+
     /// 配置了 OTel 层时，日志里的 id 必须等于这个 span 的 OpenTelemetry span context——
     /// 也就是 exporter 会送去 Tempo 的那一份，所以两边能对上。
     #[test]
@@ -376,42 +403,36 @@ mod tests {
         let capture = Capture::default();
         let subscriber = tracing_subscriber::registry()
             .with(json_fmt_layer(capture.clone(), true))
-            .with(TraceIdLayer)
+            .with(TraceIdLayer::Otel(OnceLock::new()))
             .with(tracing_opentelemetry::layer().with_tracer(tracer));
 
-        let expected = Arc::new(Mutex::new(None));
-        let expected_writer = Arc::clone(&expected);
-        tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("otel_span");
-            let _guard = span.enter();
-            tracing::info!("带 OTel 上下文的日志");
-            let context = span.context();
-            let span_context = context.span().span_context().clone();
-            assert!(
-                span_context.is_valid(),
-                "AlwaysOn 采样下 span context 应有效"
-            );
-            *expected_writer.lock().expect("锁") = Some((
-                span_context.trace_id().to_string(),
-                span_context.span_id().to_string(),
-            ));
+        let expected = tracing::subscriber::with_default(subscriber, || {
+            let explicit_parent = tracing::info_span!("explicit_parent");
+            tracing::info!(parent: &explicit_parent, "没有当前 span");
+            let current = tracing::info_span!("current");
+            let _guard = current.enter();
+            tracing::info!(parent: &explicit_parent, "当前 span 不是事件父 span");
+            tracing::info!("事件继承当前 span");
+
+            [explicit_parent, current.clone()].map(|span| {
+                let context = span.context();
+                let span = context.span();
+                let ids = span.span_context();
+                assert!(ids.is_valid());
+                (ids.trace_id().to_string(), ids.span_id().to_string())
+            })
         });
 
         let events = lines(&capture);
-        assert_eq!(events.len(), 1, "{events:?}");
-        let (trace_id, span_id) = expected
-            .lock()
-            .expect("锁")
-            .clone()
-            .expect("测试里应已取到 span context");
-        assert_eq!(
-            events[0]["trace_id"], trace_id,
-            "日志 trace_id 必须与导出 trace 一致"
-        );
-        assert_eq!(
-            events[0]["span_id"], span_id,
-            "日志 span_id 必须与导出 span 一致"
-        );
+        assert_eq!(events.len(), 3, "{events:?}");
+        for (event, (trace_id, span_id)) in
+            events
+                .iter()
+                .zip([&expected[0], &expected[0], &expected[1]])
+        {
+            assert_eq!(&event["trace_id"], trace_id, "{event}");
+            assert_eq!(&event["span_id"], span_id, "{event}");
+        }
     }
 
     /// `inject_ids` 只在以 `{` 开头时动行；异常输入原样放弃（不丢日志）。

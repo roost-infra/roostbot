@@ -174,6 +174,7 @@ pub async fn sync(
     })?;
     if tools.is_empty() {
         // 一个工具都没有：不写"已同步"的空快照（否则下次不再重试）。
+        state.telemetry.mcp_discovery_failure("browser");
         return Err(BrowserSnapshotError::Discovery(
             "端点返回了空工具清单".to_owned(),
         ));
