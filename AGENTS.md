@@ -12,3 +12,7 @@
 9. **交付走 PR**：子 agent 只 `git push -u origin <branch>` + `gh pr create`，**不本地 merge main**、
    不推 main、不删/不动别人的 worktree；CI 绿后由 Lead 或人 squash merge。
 10. 不擅自动其他会话的实验分支/worktree（如 `feat/sqlite-local`、`git-review-*`）。
+11. **CodeRabbit 评论未 triage 完不算交付**（与第 9 条 PR-only 并列）：major 必须修，或在对应
+    thread 里给出代码/契约证据并由 reviewer 明确同意；amber 必须逐条回复（修/解释/拒绝），不留
+    未读。合 PR 前检查 unresolved threads；不替作者 resolve，也不在别人正在 rebase 的分支上跑
+    `fix comments`。细则见 `CONTRIBUTING.md#coderabbit`。

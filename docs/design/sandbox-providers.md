@@ -524,6 +524,78 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 | Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 |
 
 本机没有 docker daemon / Daytona 凭据，以上三项**未实测**。
+
+## 11. dsalpha provider 能力对照（issue #97）
+
+| 能力 | dsalpha | roostbot 现状 | 状态 |
+|---|---|---|---|
+| snapshot 构建/版本化 | `build_snapshot` + `image_identity` hash + 自动建 | `roostbot-sandbox/src/snapshot.rs`：recipe 规范 JSON 的 SHA-256、`roostbot-<tier>-<hash12>`；REST 建快照脚本在 `deploy/sandbox/daytona-snapshot.sh`（#96） | ✅ P0 |
+| tier 资源（cpu/mem/disk） | `resolve_tier` + 一档一 snapshot | `SandboxTier::{standard,performance,max}` + `TierResources`；`ROOSTBOT_DAYTONA_TIER`，显式 spec 优先；disk 只用于 snapshot recipe | ✅ P0 |
+| 桌面预览/传输/心跳 | `desktop_transports=("novnc",)`、`desktop_preview`、`desktop_heartbeat` | `DesktopRuntime::{transports,preview,heartbeat}`：Daytona 声明 `novnc`、`GET {toolbox}/{id}/computeruse/preview`、心跳=status；HTTP 暴露留给 #94 | ✅ P0（provider 层） |
+| SSH | `supports_ssh` + `ssh_command` | `roostbot-sandbox/src/ssh.rs`：create/exec/read/write/list；stop/archive/remove/set_auto_stop 明确拒绝 | ✅ 最小闭环（#76） |
+| 长命令会话/日志流 | `create_session/session_execute/open_stream` | 单次 exec；长命令由 API 层 `command_jobs` 交棒 | ❌ 501（provider 会话未实现） |
+| 二进制下载/流式上传 | `download_file_stream` / `upload_files` | `read_file` 文本；上传在 create 时全量 | ❌ 501（未暴露二进制流） |
+| 运行时 env/secrets 更新 | `update_env` / `update_secrets` | env 只在 create 传；密钥走控制面 vault（ADR 0011） | ❌ 501（env 更新未实现） |
+| 指标 | `metrics_since`（cpu/mem/disk） | 无 provider 指标；计费在控制面按回合记账（ADR 0010） | ❌ 501（未实现） |
+| 错误恢复编排 | `recover_from_error` / host rebuild | 只做失败分类（Gone/Transient/HostUnavailable/HostLost） | 部分：分类 ✅，自动重建 ❌（备份见 #43） |
+| 工作区同步 | 增量/按需 | create 时全量 `upload_tree`，进程内只传一次 | 部分：全量 ✅，增量 ❌ |
+| proxy_domain / image_prebuilt / fetch_working_dir | runtime 元信息 | metadata 只保留原始 JSON | ❌ 未暴露 |
+| reqwest 连接复用 | SDK 连接池 | 共享 `reqwest::Client` + 300s 超时 | ✅ |
+
+配置：`ROOSTBOT_DAYTONA_TIER=standard|performance|max`。未知值告警后忽略；
+`ROOSTBOT_DAYTONA_SNAPSHOT` 仍可显式覆盖 tier 派生的 snapshot 名。
+
+## 12. SSH / 自有机器 provider（issue #76）
+
+`crates/roostbot-sandbox/src/ssh.rs`。最小闭环：不抄 pi 的守护进程，直接用
+OpenSSH 客户端在远端跑 shell（与 docker provider 的 create/exec/文件语义对齐）。
+
+### 配置
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `ROOSTBOT_SSH_HOST` | 空（未配置） | 远端主机；空白 = 不注册 SSH provider |
+| `ROOSTBOT_SSH_PORT` | `22` | 端口 |
+| `ROOSTBOT_SSH_USER` | 空 | 登录用户 |
+| `ROOSTBOT_SSH_KEY_PATH` | 空（ssh-agent/默认密钥） | 私钥路径 |
+| `ROOSTBOT_SSH_KNOWN_HOSTS` | OpenSSH 默认 | known_hosts 文件 |
+| `ROOSTBOT_SSH_ROOT` | `/home/<user>/roostbot-workspaces`（无 user 时 `/tmp/...`） | 远端工作区根 |
+| `ROOSTBOT_SSH_INSECURE` | 关 | **仅测试**：关闭 host key 校验 |
+
+### 路径与文件
+
+- `create` 把 `SandboxSpec.mounts[0].0` 的目录名映射到
+  `<ROOSTBOT_SSH_ROOT>/<dir>`，只在远端 `mkdir -p`；重复 create 幂等。
+- **不做文件同步**：宿主已有文件不会自动上传，也不会自动下载。远端新写的文件
+  控制面读不到（除非走 SSH 的 `read_file`/`list`）。需要同步时显式用文件工具。
+- `read_file` / `write_file` / `list` 都走 ssh；`list` 依赖远端 GNU `find`
+  （`-printf`），BusyBox 环境需自行提供。
+
+### 能力边界（不假装）
+
+| 能力 | 行为 |
+|---|---|
+| create / state / exec / read / write / list | ✅ |
+| stop / archive / remove | ❌ 返回明确错误：机器归用户所有，不关不删 |
+| set_auto_stop | ❌ `Fatal`（不要让控制面以为有空闲兜底） |
+| desktop / preview / ssh_command | ❌ `DesktopRuntime` 不注册 SSH；`preview()` 为 `None` → 501 |
+| 文件同步 / 增量同步 | ❌ 见上 |
+
+### 安全
+
+- 默认 `BatchMode=yes`（不弹密码、不挂起）、`ConnectTimeout=15`、
+  `StrictHostKeyChecking=accept-new`；known_hosts 可指向受控文件。
+- 只有 `ROOSTBOT_SSH_INSECURE=1` 才用 `StrictHostKeyChecking=no` +
+  `UserKnownHostsFile=/dev/null`（专用测试机；生产禁止）。
+- 远端命令逐项 POSIX 引用（argv / env / cwd），不做字符串拼接。
+- 私钥路径只进 argv，不读内容、不落日志。
+
+### 测试
+
+`ssh.rs` 的单测用假 `ssh` 脚本覆盖 create/state/exec（stdout/exit code）/
+read/write/list 与生命周期拒绝；真实 `ssh localhost` 的端到端在 #74 的
+conformance suite 里用 `ROOSTBOT_TEST_SSH=1` 门控。
+
 ## 13. Provider conformance suite（issue #74）
 
 `crates/roostbot-sandbox/tests/conformance.rs`：同一套断言语义跑所有 provider。
@@ -549,6 +621,5 @@ ROOSTBOT_TEST_DAYTONA=1 ROOSTBOT_DAYTONA_API_KEY=... \
   cargo test -p roostbot-sandbox --test conformance -- --ignored daytona
 ```
 
-SSH provider 的 conformance 用例在 #76 合并后补（#74 分支基于 main，不能引用
-未合并的 `ssh` 模块）；届时复用同一套 `run_case`，gate 用
-`ROOSTBOT_TEST_SSH=1`。
+SSH provider 已合并（#76），conformance 用例待补；届时复用同一套 `run_case`，
+gate 用 `ROOSTBOT_TEST_SSH=1`。

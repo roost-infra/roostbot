@@ -138,6 +138,7 @@ fn persistable(notification: &Notification) -> Option<Item> {
         Notification::ItemDelta { .. }
         | Notification::TurnStarted { .. }
         | Notification::InboxSpliced { .. }
+        | Notification::Retry { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act } from '@testing-library/react';
+import i18n from '@/i18n';
 import { TradingViewEmbed } from '../TradingViewEmbed';
 
 // ThemeContext is consumed via useTheme() — stub it so the component mounts
@@ -51,13 +52,16 @@ describe('TradingViewEmbed', () => {
     expect(host.contains(widget)).toBe(true);
   });
 
+  // EmbedFallback renders through i18next, so expected copy comes from the
+  // catalog (setup.ts pins en-US) instead of a frozen literal — a translation
+  // edit shouldn't turn this into a false failure.
   it('shows the fallback state when no iframe materialises within 10s', () => {
     render(<TradingViewEmbed scriptKey="ticker-tape" config={{}} />);
     // No iframe — the timeout should trip and the fallback appears.
     act(() => {
       vi.advanceTimersByTime(10_050);
     });
-    expect(screen.getByText(/widget unavailable/i)).toBeInTheDocument();
+    expect(screen.getByText(i18n.t('dashboard.widgets.embedFallback.title'))).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
   });
 
@@ -66,7 +70,7 @@ describe('TradingViewEmbed', () => {
     render(<TradingViewEmbed scriptKey="not-a-real-widget" config={{}} />);
     // The component setState's to error synchronously via the try/catch
     // inside the effect; the fallback UI confirms the caught error.
-    expect(screen.getByText(/widget unavailable/i)).toBeInTheDocument();
+    expect(screen.getByText(i18n.t('dashboard.widgets.embedFallback.title'))).toBeInTheDocument();
     expect(consoleSpy).toHaveBeenCalled();
   });
 
@@ -78,7 +82,7 @@ describe('TradingViewEmbed', () => {
     act(() => {
       vi.advanceTimersByTime(10_050);
     });
-    expect(screen.getByText(/widget unavailable/i)).toBeInTheDocument();
+    expect(screen.getByText(i18n.t('dashboard.widgets.embedFallback.title'))).toBeInTheDocument();
 
     // Config change (e.g., user swaps symbol in settings) should reset the
     // error overlay back to loading on the next rebuild — without waiting
@@ -88,6 +92,6 @@ describe('TradingViewEmbed', () => {
         <TradingViewEmbed scriptKey="ticker-tape" config={{ symbols: [{ proName: 'AAPL' }] }} />,
       );
     });
-    expect(screen.queryByText(/widget unavailable/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(i18n.t('dashboard.widgets.embedFallback.title'))).not.toBeInTheDocument();
   });
 });

@@ -59,8 +59,9 @@ pub use exec::{
 };
 pub use fs::{
     AGENTS_ROOT, CompositeFs, DirEntry, EntryKind, FileSystem, FsLimits, ListDir, ListDirResult,
-    LocalFs, Mount, ReadFile, ReadFileResult, RemoveOutcome, SKILLS_PREFIX, SandboxFs,
-    USER_MEMORY_PREFIX, Usage, WORKSPACE_MEMORY_PREFIX, WriteFile, fs_tools, is_within_workspace,
+    LocalFs, Mount, PLATFORM_SKILLS_MANIFEST, ReadFile, ReadFileResult, RemoveOutcome,
+    SKILLS_PREFIX, SandboxFs, USER_MEMORY_PREFIX, Usage, WORKSPACE_MEMORY_PREFIX, WriteFile,
+    fs_tools, is_platform_skill_locked, is_within_workspace,
 };
 pub use market::{
     DEFAULT_DAILY_DAYS, GET_DAILY_PRICES_TOOL, GET_MARKET_OVERVIEW_TOOL, GET_QUOTE_TOOL,

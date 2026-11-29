@@ -27,8 +27,8 @@ const BASE: &str = r#"你是 roostbot 的智能体，在一个工作区里替用
 ## 你能做什么
 - 读写工作区里的文件：`read_file` / `write_file` / `list_dir`（路径都相对工作区根目录）。
 - 执行命令或代码（当这个部署配置了执行面时）：`run_command` / `execute_code`。
-- 使用已装配的技能：清单里标「内置」的没有工作区文件，用 `load_skill` 取正文；
-  其余技能是 `.agents/skills` 下的说明文件，按需读。
+- 使用已装配的技能：读 `.agents/skills/<name>/SKILL.md` 激活；
+  需要按名字取正文时也可以用 `load_skill`。
 - 与用户对话；用户可能在任何一轮插话或打断你。
 
 ## 你**有**记忆
@@ -139,9 +139,12 @@ pub fn render_with_profile(
         }
     }
     if let Some(skills) = skills.map(str::trim).filter(|text| !text.is_empty()) {
-        text.push_str("\n## 已装配的技能\n\n");
-        text.push_str(skills);
+        // 清单自己带 `## Available Skills` 标题（dsalpha 的分节），这里不再套一层。
         text.push('\n');
+        text.push_str(skills);
+        if !skills.ends_with('\n') {
+            text.push('\n');
+        }
     }
     text
 }
@@ -175,13 +178,20 @@ mod tests {
         assert!(!text.contains('%'), "占位符必须全部替换");
     }
 
-    /// 内置技能没有工作区文件：基础提示必须给出 `load_skill` 这一条取正文的路。
+    /// 激活方式是读 SKILL.md；`load_skill` 仍是按名字取正文的另一条路。
     #[test]
-    fn base_tells_the_model_to_load_builtin_skills() {
+    fn base_tells_the_model_to_read_skill_files() {
         let text = base();
-        assert!(text.contains("load_skill"), "{text}");
-        assert!(text.contains("内置"), "{text}");
+        assert!(text.contains("SKILL.md"), "{text}");
         assert!(text.contains(SKILLS), "工作区技能的路径不能丢");
+        assert!(
+            text.contains("load_skill"),
+            "按名字取正文的工具还在: {text}"
+        );
+        assert!(
+            !text.contains("没有工作区文件"),
+            "物化之后基础提示不能再说内置技能没有文件: {text}"
+        );
     }
 
     #[test]
@@ -195,7 +205,7 @@ mod tests {
     fn render_appends_skills_section() {
         let text = render(Some("- review: 审代码"));
         assert!(text.starts_with(&base()));
-        assert!(text.contains("## 已装配的技能"));
+        assert!(!text.contains("## 已装配的技能"));
         assert!(text.contains("- review: 审代码"));
     }
 
@@ -205,7 +215,7 @@ mod tests {
         let text = render_with_profile(None, Some(profile), Some("- review: 审代码"));
         assert!(text.starts_with(&base()));
         let profile_at = text.find("## 用户投资画像").expect("画像在");
-        let skills_at = text.find("## 已装配的技能").expect("技能在");
+        let skills_at = text.find("- review: 审代码").expect("技能在");
         assert!(profile_at < skills_at, "画像在基础提示之后、技能之前");
         assert!(text.ends_with("- review: 审代码\n"));
     }
@@ -261,7 +271,7 @@ mod tests {
             .expect("身份在");
         let persona_at = text.find("先问仓位").expect("persona 在");
         let profile_at = text.find("## 用户投资画像").expect("画像在");
-        let skills_at = text.find("## 已装配的技能").expect("技能在");
+        let skills_at = text.find("- review: 审代码").expect("技能在");
         assert!(
             identity_at < persona_at && persona_at < profile_at && profile_at < skills_at,
             "顺序必须是 基础提示 → 身份 → 画像 → 技能清单"

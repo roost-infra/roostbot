@@ -122,6 +122,7 @@
   "sidebar": {
     "dashboard": "仪表盘",
     "chatAgent": "智能对话",
+    "knowledge": "知识库",
     "marketView": "行情中心",
     "automations": "自动化",
     "settings": "设置",
@@ -1370,6 +1371,28 @@
         "noResults": "没有匹配的笔记。",
         "searchPlaceholder": "搜索笔记…",
         "unavailable": "知识库未配置"
+      },
+      "knowledgeRecent": {
+        "title": "最近的笔记",
+        "description": "agent 最近写进 vault 的笔记，点开即读。",
+        "all": "全部",
+        "loading": "加载中…",
+        "failed": "读取失败",
+        "empty": "还没有笔记。让 agent 写一篇。",
+        "kindNote": "笔记",
+        "kindStock": "标的"
+      },
+      "knowledgeRelatedStock": {
+        "title": "相关笔记",
+        "description": "与自选和持仓相关的知识库笔记。",
+        "all": "全部",
+        "loading": "正在读取相关笔记…",
+        "failed": "读取相关笔记失败",
+        "retry": "重试",
+        "empty": "还没有相关笔记",
+        "emptyHint": "提到你关注标的的笔记会出现在这里。",
+        "noSymbols": "先在自选或持仓中加入标的，就能看到相关笔记。",
+        "kindNote": "笔记"
       }
     },
     "brief": {
@@ -6990,6 +7013,10 @@
       "contentDesk": {
         "name": "内容工作台",
         "description": "灵感、初稿、排期、复盘和写作风格。"
+      },
+      "knowledgeVault": {
+        "name": "知识库",
+        "description": "agent 的笔记本：在仪表盘看最近和相关标的的笔记。"
       }
     },
     "hithink": {
@@ -7905,5 +7932,39 @@
     "openInBrowser": "在 Agent 浏览器中打开",
     "openInNewTab": "在新标签页中打开",
     "copyLink": "复制链接"
+  },
+  "knowledge": {
+    "title": "知识库",
+    "loading": "正在读取 vault…",
+    "failed": "读不到知识库",
+    "retry": "重试",
+    "welcome": "从左边挑一篇笔记开始读。",
+    "welcomeHint": "⌘K 可以按关键词搜索整个 vault。",
+    "empty": {
+      "hint": "vault 还是空的。让 agent 写第一篇：在对话里说「把这件事记到知识库」。"
+    },
+    "tree": {
+      "label": "vault 目录"
+    },
+    "note": {
+      "back": "返回",
+      "loading": "正在读取笔记…",
+      "failed": "这篇笔记打不开",
+      "updated": "更新于 {{time}}",
+      "truncated": "内容较长，只显示前一部分",
+      "copyCode": "复制代码",
+      "imageMissing": "图片 {{name}} 打不开"
+    },
+    "search": {
+      "open": "搜索 vault",
+      "trigger": "搜索笔记",
+      "title": "搜索 vault",
+      "placeholder": "搜索 vault…",
+      "hint": "输入关键词，例如 茅台、白酒 或 600519。",
+      "searching": "搜索中…",
+      "noResults": "没有匹配的笔记",
+      "failed": "搜索失败，稍后再试",
+      "close": "关闭"
+    }
   }
 }
