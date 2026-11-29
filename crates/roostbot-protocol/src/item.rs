@@ -379,6 +379,19 @@ pub struct ThreadSettings {
     /// 从来是整条会话 system，不只是技能清单。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_hash: Option<String>,
+    /// 已加载技能（线程级，issue #92）：规范化后的技能名（小写目录名）。
+    ///
+    /// 触发点是回合内 `read_file` 读到 `.agents/skills/<name>/SKILL.md`：工具成功
+    /// 之后由 API 把名字合并进来（`ThreadStore::add_skills_loaded`，JSONB 合并、
+    /// 去重，不影响 `model` 等其它字段）。线程级而不是回合级：冷启动 / 重连 /
+    /// 后续回合都从这条设置读回。
+    ///
+    /// 落库顺序是"读到了才记"：首次记录发生在工具返回之后，因此**本回合**的
+    /// system 已经写完（头部不改写）；下一回合渲染清单时才标「已加载」，内容
+    /// 变化走既有的 in-history 追加路径。老线程没有这个字段 → 空集合：清单
+    /// 不标任何「已加载」，与 S1 的行为逐字节一致。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_loaded: Vec<String>,
     /// 线程来源元数据（自动化触发的线程带 `origin`）。
     ///
     /// 放在 `settings` 里是因为协议 `Thread` 还没有独立的 `metadata` 列；
@@ -780,6 +793,33 @@ mod tests {
 
         let empty = serde_json::to_value(ThreadSettings::default()).unwrap();
         assert!(empty.get("skills_hash").is_none(), "缺省字段不落 JSON");
+    }
+
+    /// `skills_loaded` 是 issue #92 新增的线程设置：旧线程缺字段 → 空集合，
+    /// 空集合不写进 JSON（旧线上形状逐字节不变），有值时往返一致。
+    #[test]
+    fn thread_settings_skills_loaded_round_trip_and_omit_empty() {
+        let old: ThreadSettings =
+            serde_json::from_value(serde_json::json!({ "model": "m1" })).expect("旧设置应可读");
+        assert!(old.skills_loaded.is_empty(), "老线程默认没有已加载技能");
+
+        let with_loaded = ThreadSettings {
+            model: Some("m1".into()),
+            skills_loaded: vec!["market-watch".into(), "review".into()],
+            ..ThreadSettings::default()
+        };
+        let json = serde_json::to_value(&with_loaded).unwrap();
+        assert_eq!(json["skills_loaded"][0], "market-watch");
+        assert_eq!(
+            serde_json::from_value::<ThreadSettings>(json).unwrap(),
+            with_loaded
+        );
+
+        let empty = serde_json::to_value(ThreadSettings::default()).unwrap();
+        assert!(
+            empty.get("skills_loaded").is_none(),
+            "空集合不落 JSON（S1 线程的设置形状不变）"
+        );
     }
 
     /// 图片引用是 `UserMessage` 的**加性**字段。

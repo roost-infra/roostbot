@@ -733,6 +733,35 @@ impl ThreadStore for MemoryThreadStore {
         Ok(())
     }
 
+    async fn add_skills_loaded(
+        &self,
+        thread_id: ThreadId,
+        names: &[String],
+    ) -> Result<(), StoreError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let thread = threads
+            .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .and_then(|entry| entry.thread.as_mut())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        // 只合并 `skills_loaded`：与 PG 的 JSONB 合并同一语义（并集 + 去重），
+        // 大小写不敏感地判重，避免 "review" / "Review" 各记一条。
+        for name in names {
+            let duplicate = thread
+                .settings
+                .skills_loaded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name));
+            if !duplicate {
+                thread.settings.skills_loaded.push(name.clone());
+            }
+        }
+        Ok(())
+    }
+
     async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
         Ok(self
             .threads
@@ -1099,5 +1128,58 @@ mod seq_tests {
             .await
             .unwrap();
         assert!(store.begin_run(thread_id, RunId::now()).await.is_ok());
+    }
+
+    /// issue #92：`add_skills_loaded` 是**合并**写——只动 `skills_loaded`，
+    /// 其它设置原样保留；重复读去重（大小写不敏感）。
+    #[tokio::test]
+    async fn add_skills_loaded_merges_and_keeps_other_settings() {
+        let store = MemoryThreadStore::new();
+        let thread_id = ThreadId::now();
+        let settings = ThreadSettings {
+            model: Some("m1".to_owned()),
+            skills_hash: Some("sha256:abc".to_owned()),
+            subagents_allowed: Some(true),
+            ..ThreadSettings::default()
+        };
+        store
+            .create(
+                Thread {
+                    settings,
+                    ..thread(thread_id)
+                },
+                "u1",
+            )
+            .await
+            .unwrap();
+
+        store
+            .add_skills_loaded(thread_id, &["Market-Watch".to_owned()])
+            .await
+            .unwrap();
+        // 同一个技能换大小写再读一次：不重复记录；新技能追加。
+        store
+            .add_skills_loaded(thread_id, &["market-watch".to_owned(), "review".to_owned()])
+            .await
+            .unwrap();
+        // 空列表 = 无操作。
+        store.add_skills_loaded(thread_id, &[]).await.unwrap();
+
+        let stored = store.load(thread_id).await.unwrap().thread.unwrap();
+        assert_eq!(
+            stored.settings.skills_loaded,
+            vec!["Market-Watch".to_owned(), "review".to_owned()],
+            "重复读去重、首次记录的写法保留"
+        );
+        assert_eq!(stored.settings.model.as_deref(), Some("m1"));
+        assert_eq!(stored.settings.skills_hash.as_deref(), Some("sha256:abc"));
+        assert_eq!(stored.settings.subagents_allowed, Some(true));
+
+        // 线程不存在：非空写入返回 NotFound（调用方只记日志）。
+        let err = store
+            .add_skills_loaded(ThreadId::now(), &["review".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound(_)));
     }
 }

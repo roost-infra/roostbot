@@ -19,6 +19,11 @@
 //!    技能清单，见 `system_prompt`）；`skills_append` 只是按字节判断"变了没有"，
 //!    所以 persona 等身份字段变化也复用同一套追加语义。
 //!
+//! issue #92 的读触发加载只改**清单里的标注**：线程设置（`skills_loaded`）记录
+//! 过被读过的技能，条目名字后标「已加载」；正文不重复注入——它已经在读过那次
+//! `read_file` 的 tool result 里。标注本身改变渲染字节，因此沿用上面的
+//! hash/追加语义（下一回合恰好追加一条，头部不改写）。
+//!
 //! 这里不再提供中间件：`insert(0, system)` 会随内容变化改写请求第 0 条，
 //! 正是 T8b 要拆掉的偏差。
 
@@ -58,6 +63,11 @@ pub struct SkillPromptEntry {
     /// 非空时在条目末尾标注 `(tools: a, b)`。S1 只透传已有的 `allowed_tools`，
     /// 不实现工具门控（那是 S3）。
     pub tools: Vec<String>,
+    /// 线程设置里记录过这个技能已被读过（issue #92）。
+    ///
+    /// 只影响清单里的「已加载」标注——正文**不重复注入**：它已经在读过它的
+    /// 那次 `read_file` 的 tool result 里（与 `load_skill` 的行为一致）。
+    pub loaded: bool,
 }
 
 impl SkillPromptEntry {
@@ -69,6 +79,7 @@ impl SkillPromptEntry {
             description: record.description.clone().unwrap_or_default(),
             source: SkillPromptSource::Workspace,
             tools: record.allowed_tools.clone(),
+            loaded: false,
         }
     }
 
@@ -80,6 +91,7 @@ impl SkillPromptEntry {
             description: description.into(),
             source: SkillPromptSource::Workspace,
             tools: Vec::new(),
+            loaded: false,
         }
     }
 
@@ -91,6 +103,7 @@ impl SkillPromptEntry {
             description: description.into(),
             source: SkillPromptSource::Platform,
             tools: Vec::new(),
+            loaded: false,
         }
     }
 
@@ -98,6 +111,13 @@ impl SkillPromptEntry {
     #[must_use]
     pub fn with_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// 标记这个技能已在**线程级**设置里记录为已加载（issue #92）。
+    #[must_use]
+    pub fn with_loaded(mut self, loaded: bool) -> Self {
+        self.loaded = loaded;
         self
     }
 }
@@ -152,13 +172,19 @@ pub fn render_skills_prompt(entries: &[SkillPromptEntry]) -> Option<String> {
     Some(text)
 }
 
-/// 一条技能：`- **name**: desc`，有工具白名单时再接 ` (tools: a, b)`。
+/// 一条技能：`- **name**[: desc]`（已加载时在名字后标「（已加载）」），
+/// 有工具白名单时再接 ` (tools: a, b)`。
 ///
 /// 描述里的换行压成空格，保证一项一行——清单进系统提示，多行会把后面的条目拆碎。
 fn push_skill_bullet(text: &mut String, entry: &SkillPromptEntry) {
     text.push_str("- **");
     text.push_str(&entry.name);
     text.push_str("**");
+    if entry.loaded {
+        // issue #92：线程设置记录过"读过这个 SKILL.md"。只是一个状态标注——
+        // 正文不在这里重复注入（正文在读过它那次 `read_file` 的结果里）。
+        text.push_str("（已加载）");
+    }
     let description = entry.description.replace(['\r', '\n'], " ");
     if !description.is_empty() {
         text.push_str(": ");
@@ -323,6 +349,42 @@ mod tests {
         let text = render_skills_prompt(&[SkillPromptEntry::new("a", "b")]).unwrap();
         let digits = text.matches(|ch: char| ch.is_ascii_digit()).count();
         assert_eq!(digits, 0, "清单里不该出现数字（时间戳 / 大小）: {text}");
+    }
+
+    /// issue #92：线程设置里记录过的技能标「已加载」，且**只标在名字后面**，
+    /// 正文不进来；未加载的条目逐字节不变（S1 的清单形状不变）。
+    #[test]
+    fn loaded_skill_is_marked_without_injecting_the_body() {
+        let unloaded = vec![
+            SkillPromptEntry::new("review", "代码审查"),
+            SkillPromptEntry::new("deploy", "发布流程"),
+        ];
+        let before = render_skills_prompt(&unloaded).expect("有技能就有清单");
+        assert!(!before.contains("已加载"), "没有记录时不标注: {before}");
+
+        let mut loaded = unloaded.clone();
+        loaded[0].loaded = true;
+        let after = render_skills_prompt(&loaded).expect("有技能就有清单");
+        assert!(
+            after.contains("- **review**（已加载）: 代码审查"),
+            "条目要标注已加载: {after}"
+        );
+        assert!(
+            after.contains("- **deploy**: 发布流程"),
+            "未加载的条目保持原样: {after}"
+        );
+        assert_eq!(
+            after.matches("已加载").count(),
+            1,
+            "只有被记录的那一项有标注: {after}"
+        );
+        // 标注改变渲染字节 → 走既有的 content_hash/skills_append 追加路径。
+        assert_ne!(content_hash(&before), content_hash(&after));
+        // 排序仍然稳定：标注不影响顺序。
+        assert!(
+            after.find("deploy").unwrap() < after.find("review").unwrap(),
+            "顺序仍按名字排: {after}"
+        );
     }
 
     #[test]

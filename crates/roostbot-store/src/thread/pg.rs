@@ -506,6 +506,42 @@ impl ThreadStore for PgThreadStore {
         Ok(())
     }
 
+    async fn add_skills_loaded(
+        &self,
+        thread_id: ThreadId,
+        names: &[String],
+    ) -> Result<(), StoreError> {
+        // 空列表不写库：没读到新技能时不该制造一次 UPDATE（也不该刷新 updated_at）。
+        if names.is_empty() {
+            return Ok(());
+        }
+        // 一条原子 UPDATE 完成"读旧数组 → 并上新名字 → 去重 → 写回"：
+        // 并发写同一线程不会互相覆盖（整对象 `set_settings` 做不到这一点）。
+        let added = serde_json::to_value(names)
+            .map_err(|err| StoreError::Unavailable(format!("已加载技能序列化失败: {err}")))?;
+        let affected = sqlx::query(
+            "update threads set settings = settings || jsonb_build_object(
+                 'skills_loaded',
+                 coalesce((
+                     select jsonb_agg(distinct elem.value order by elem.value)
+                     from jsonb_array_elements_text(
+                         coalesce(settings->'skills_loaded', '[]'::jsonb) || $2::jsonb
+                     ) as elem(value)
+                 ), '[]'::jsonb)
+             ) where id = $1",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(added)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?
+        .rows_affected();
+        if affected == 0 {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        Ok(())
+    }
+
     async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
         Ok(ThreadRepo::get(&self.pool, thread_id)
             .await
