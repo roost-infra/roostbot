@@ -82,6 +82,28 @@ pub fn ptc_rpc_transport(state: &AppState) -> roostbot_tools::RpcTransport {
     }
 }
 
+/// 远端 provider 是否**持有工作区内容**：真时宿主目录只是冷启动种子。
+///
+/// 目前只有 daytona 同时具备「`create` 时宿主 → 沙箱上行同步 + 路径映射」
+/// （`docs/design/sandbox-providers.md` §9）：它一旦起来，用户在文件面板写、
+/// 回合里的文件工具写、`run_command` 看到的必须是**同一棵沙箱里的树**
+/// （issue #174 的"三套视图"）。因此 HTTP 文件面与回合内文件工具必须用
+/// 这里返回的 kind 去构造同一个 `SandboxFs` 默认后端，不能各写各的。
+///
+/// 排除项都是有意的：
+/// - `state.exec`（测试 / local 单机）= 执行器就在控制面宿主上，宿主就是权威；
+/// - docker 用 bind mount，宿主与容器是同一份文件；
+/// - local 直接在宿主上跑；
+/// - e2b 未实现；ssh 的远端工作区同步另算（§12），不在本判定里冒充。
+#[must_use]
+pub fn remote_workspace_authority(state: &AppState) -> Option<SandboxProviderKind> {
+    if state.exec.is_some() {
+        return None;
+    }
+    let kind = state.sandbox.as_ref()?.kind();
+    (kind == SandboxProviderKind::Daytona).then_some(kind)
+}
+
 /// 工作区在**宿主上**的根目录（local 的 cwd / PTC 产物对比 / publish 边界都用它）。
 ///
 /// 读不到工作区（`Err`）返回 `None`；`Ok(None)` 按旧布局回退到"只有 id"的路径，

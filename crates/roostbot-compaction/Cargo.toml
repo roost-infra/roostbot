@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 roostbot-agent = { workspace = true }
 roostbot-core = { workspace = true }
+# 压缩指标 / span：未配置时 no-op（见 crates/roostbot-telemetry）。
+roostbot-telemetry = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

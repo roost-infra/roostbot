@@ -112,7 +112,10 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(
             ProviderRegistry::from_settings(&sandbox_settings)
-                .context("构造 sandbox provider 失败")?,
+                .context("构造 sandbox provider 失败")?
+                // 沙箱侧 span / 指标（`sandbox.exec`、acquire/leases/errors）：
+                // registry 是生产执行面的门面，instrument 只包这一层。
+                .with_telemetry(telemetry.telemetry()),
         )
     };
     // 帧总线：按配置选实现（memory / redis / nats）。连不上就快速失败——

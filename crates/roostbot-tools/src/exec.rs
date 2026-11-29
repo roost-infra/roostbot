@@ -21,12 +21,14 @@
 //!
 //! ## mount_guard 的边界（`docs/design/sandbox-providers.md` §8）
 //!
-//! 命令字符串里出现 `.agents/`（或 `.agents\`）一律拒绝：记忆与技能是
-//! [`crate::CompositeFs`] 的挂载点，沙箱里的一次 `printf >>` 会绕过容量检查与
-//! 越权检查，写出一份 UI 看不见的"假记忆"。
+//! 命令字符串里出现 `.agents/` / `.agents\`，或把 `.agents` 当作独立词
+//! （`ls .agents`）一律拒绝：记忆与技能是 [`crate::CompositeFs`] 的挂载点，
+//! 沙箱里的一次 `printf >>` 会绕过容量检查与越权检查，写出一份 UI 看不见的
+//! "假记忆"；远端 provider 的沙箱里也根本没有 `.agents`，放行只会让模型看到
+//! 误导性的"目录不存在"（issue #174）。
 //!
-//! 这是**防误写，不是安全边界**：`base64 -d | sh`、`cd .agents && …`、变量拼路径
-//! 都能绕过字符串检查。真正的边界是"容器里没有 `.agents` 的宿主路径"与审批。
+//! 这是**防误写，不是安全边界**：`base64 -d | sh`、变量拼路径都能绕过字符串
+//! 检查。真正的边界是"容器里没有 `.agents` 的宿主路径"与审批。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +39,7 @@ use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolSpec};
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_exec::{ExecError, ExecRequest, ExecResult, ExecServer};
 use roostbot_policy::{Decision, ExecPolicy, SandboxPolicy};
+use roostbot_telemetry::Telemetry;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -474,6 +477,8 @@ pub struct RunCommand {
     /// `ls -la | head` 这种正常命令永远跑不了。默认 `false`：没有审批接线时
     /// 返回 [`ToolError::NeedsApproval`]，**不会静默执行**。
     prompt_preapproved: bool,
+    /// 指标句柄（默认 disabled）：交棒后的长命令用 `command_jobs_running` 计数。
+    telemetry: Telemetry,
 }
 
 impl RunCommand {
@@ -486,7 +491,18 @@ impl RunCommand {
             default_cwd: Some(workspace_mount_from_env()),
             jobs: None,
             prompt_preapproved: false,
+            telemetry: Telemetry::disabled(),
         }
+    }
+
+    /// 接入指标句柄（默认 disabled，不影响现有构造与行为）。
+    ///
+    /// 生产接线点：`roostbot-api` 构造 `run_command` 的地方
+    /// （`.with_telemetry(state.telemetry.clone())`）。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     /// 默认工作目录（local provider 传宿主上的工作区根目录）。
@@ -525,21 +541,59 @@ pub fn shell_argv(command: &str) -> Vec<String> {
     vec!["/bin/bash".to_owned(), "-lc".to_owned(), command.to_owned()]
 }
 
-/// mount_guard：命令触达 `.agents/**` 就拒绝。
+/// mount_guard：命令触达 `.agents` / `.agents/**` 就拒绝。
 ///
 /// 只说事实与出口（用文件工具），不说"安全"——它挡不住有意绕过。
+///
+/// 除了带分隔符的路径（`.agents/user`、`.agents\user`），**裸引用**
+/// （`ls .agents`、`cd .agents`）也算触达：远端 provider 的沙箱里没有
+/// `.agents`（上传时跳过，见 `docs/design/sandbox-providers.md` §15），
+/// 放行只会得到一句"目录不存在"，模型会误以为没有记忆。这里统一改成
+/// "记忆在宿主挂载点，请用文件工具"的说明。
 fn guard_agents_mount(command: &str) -> Result<(), ToolError> {
-    // 两种分隔符都查：容器是 Linux，但模型常把 Windows 路径写法带进来。
-    let touches = command.contains(&format!("{AGENTS_MOUNT}/"))
-        || command.contains(&format!("{AGENTS_MOUNT}\\"));
-    if !touches {
+    if !touches_agents_mount(command) {
         return Ok(());
     }
     Err(ToolError::Refused(format!(
         "命令触达 {AGENTS_MOUNT}/（记忆 / 技能挂载点）：这些路径必须用文件工具读写，\
-         否则会绕过 CompositeFs 的容量与越权检查，写出一份 UI 看不见的副本。\
+         否则会绕过 CompositeFs 的容量与越权检查，写出一份 UI 看不见的副本；\
+         远端 provider 的沙箱里也没有 {AGENTS_MOUNT}。\
          请改用 read_file / write_file / list_dir。"
     )))
+}
+
+/// 命令里是否出现 `.agents`（带分隔符的路径、独立词，或任意绝对路径里的
+/// `.agents` 目录）。
+///
+/// 词法按 shell 常见分隔符切分，避免把 `.agents.md`、`x.agents` 这类普通
+/// 文件名误判成挂载点。
+fn touches_agents_mount(command: &str) -> bool {
+    // 两种分隔符都查：容器是 Linux，但模型常把 Windows 路径写法带进来。
+    if command.contains(&format!("{AGENTS_MOUNT}/"))
+        || command.contains(&format!("{AGENTS_MOUNT}\\"))
+    {
+        return true;
+    }
+    command
+        .split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`' | '=' | ','
+                )
+        })
+        .any(|token| {
+            let token = token.strip_prefix("./").unwrap_or(token);
+            let token = token.trim_end_matches(['/', '*']);
+            if token == AGENTS_MOUNT {
+                return true;
+            }
+            // 绝对/多级路径里的 `.agents` 目录：`/home/workspace/.agents`、
+            // `$PWD/.agents`。只看**完整路径段**，`.agents.md` 不算。
+            token
+                .split(['/', '\\'])
+                .any(|segment| segment == AGENTS_MOUNT)
+        })
 }
 
 /// 上限裁剪：超长输出只留尾部，并明确标注截断了多少。
@@ -715,8 +769,16 @@ impl RunCommand {
         })
         .await?;
 
+        // 账本行已落库：从这一刻起这是一条"正在跑的长命令"。
+        // 守卫跟着 waiter 任务走，任务结束（成功 / 失败 / panic unwind）一定 Drop；
+        // 进程被 kill 时 gauge 随进程消失，重启从 0 计（没有 DB 对账，见
+        // `docs/design/observability.md` §口径与近似）。
+        let gauge = CommandJobGauge::started(self.telemetry.clone());
+
         let waiter = Arc::clone(&jobs);
         tokio::spawn(async move {
+            // 先绑定再跑：任何退出路径（含 `?` / panic）都会 drop 它。
+            let _gauge = gauge;
             let outcome = match handle.await {
                 Ok(Ok(result)) => CommandOutcome::from_result(&result),
                 Ok(Err(err)) => CommandOutcome::failed(err.to_string()),
@@ -743,6 +805,32 @@ impl RunCommand {
             events: Vec::new(),
             artifact: None,
         })
+    }
+}
+
+/// `command_jobs_running` 的生命周期守卫：交棒落账后 +1，Drop 时 -1。
+///
+/// 为什么用 RAII 而不是在 waiter 里手写 dec：waiter 有成功 / 失败 / panic unwind
+/// 三条退出路径，手写 dec 迟早漏一条；guard 被 move 进任务，任务 future 一被丢弃
+/// （包括运行时关停）就减。绝不泄漏。
+///
+/// 口径：这是**交棒后仍在跑**的长命令数，不是"所有 run_command 调用数"；
+/// 进程重启时从 0 重新计（in-process gauge，无 DB 对账）。
+#[derive(Debug)]
+struct CommandJobGauge {
+    telemetry: Telemetry,
+}
+
+impl CommandJobGauge {
+    fn started(telemetry: Telemetry) -> Self {
+        telemetry.command_job_inc();
+        Self { telemetry }
+    }
+}
+
+impl Drop for CommandJobGauge {
+    fn drop(&mut self) {
+        self.telemetry.command_job_dec();
     }
 }
 
@@ -910,7 +998,8 @@ mod tests {
         assert_eq!(body["stderr"], "no such file\n");
     }
 
-    /// 3：`.agents/` 直接拒绝，**连 ExecServer 都不碰**。
+    /// 3：`.agents/` 直接拒绝，**连 ExecServer 都不碰**；裸 `.agents` 也一样
+    /// （issue #174：沙箱里没有这个目录，放行只会得到误导性的"目录不存在"）。
     #[tokio::test]
     async fn agents_mount_is_refused_before_exec() {
         let fake = FakeExec::completing(result(0, "", ""));
@@ -920,6 +1009,13 @@ mod tests {
             "echo x >> .agents/user/memory.md",
             "cat .agents\\skills\\a.md",
             "printf hi > .agents/workspace/notes.md",
+            "ls .agents",
+            "ls -la ./.agents",
+            "cd .agents && pwd",
+            "ls '.agents'",
+            "ls /home/workspace/.agents",
+            "ls $PWD/.agents",
+            "cat /workspace/home/.agents",
         ] {
             let err = tool
                 .call(&ctx(), json!({ "command": command }))
@@ -936,6 +1032,24 @@ mod tests {
             fake.requests().is_empty(),
             "被 mount_guard 拒绝的命令不能进入执行后端"
         );
+    }
+
+    /// 普通文件名里出现 `agents`（`.agents.md` / `x.agents`）不算触达挂载点。
+    #[tokio::test]
+    async fn agents_named_regular_files_are_not_refused() {
+        let fake = FakeExec::completing(result(0, "", ""));
+        let tool = tool(fake.clone(), Duration::from_secs(5));
+
+        for command in [
+            ".agents.md",
+            "cat notes/.agents.md",
+            "echo x.agents",
+            "ls /home/workspace/.agents.md",
+        ] {
+            tool.call(&ctx(), json!({ "command": command }))
+                .await
+                .unwrap_or_else(|err| panic!("{command} 不应被 mount_guard 拒绝: {err:?}"));
+        }
     }
 
     /// 4：策略 Forbidden → 不执行。
@@ -1086,7 +1200,9 @@ mod tests {
             ExecPolicy::default(),
             Duration::from_millis(20),
         )
-        .with_jobs(jobs.clone());
+        .with_jobs(jobs.clone())
+        // 观测层接线不改变交棒/收口行为（disabled = 全 no-op）。
+        .with_telemetry(Telemetry::disabled());
 
         let body = parse(
             &tool
@@ -1166,6 +1282,15 @@ mod tests {
         let cut = tail(&raw, 4);
         assert!(cut.contains("已截断 6 字节"), "{cut}");
         assert!(cut.ends_with("aaaa"));
+    }
+
+    /// `command_jobs_running` 的 RAII 守卫：构造/释放不 panic，且不会因为提前 Drop 泄漏。
+    #[test]
+    fn command_job_gauge_is_released_on_drop() {
+        let gauge = CommandJobGauge::started(Telemetry::disabled());
+        drop(gauge);
+        // 重复构造/释放（不同 job）自然支持。
+        drop(CommandJobGauge::started(Telemetry::disabled()));
     }
 
     #[test]

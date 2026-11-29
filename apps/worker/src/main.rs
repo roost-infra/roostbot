@@ -30,6 +30,7 @@ use roostbot_api::{AppState, AppStateBuilder};
 use roostbot_core::{Env, Settings};
 use roostbot_store::ApprovalStore;
 use roostbot_telemetry::TelemetryConfig;
+use tracing::Instrument;
 
 const LEASE: TimeDelta = TimeDelta::seconds(60);
 const MAX_ATTEMPTS: i32 = 5;
@@ -181,10 +182,7 @@ async fn main() -> anyhow::Result<()> {
                 match result {
                     Ok(true) => {}
                     Ok(false) => tokio::time::sleep(Duration::from_millis(500)).await,
-                    Err(err) => {
-                        tracing::error!(error = %err, "认领失败");
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
             }
         }));
@@ -367,24 +365,66 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
     let pool = state
         .db
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("worker 需要 DATABASE_URL"))?;
+        .ok_or_else(|| anyhow::anyhow!("worker 需要 DATABASE_URL"))
+        .inspect_err(|err| tracing::error!(error = %err, "认领失败"))?;
     let Some(job) = roostbot_db::JobRepo::claim(pool, worker_id, LEASE)
         .await
-        .context("认领任务失败")?
+        .context("认领任务失败")
+        .inspect_err(|err| tracing::error!(error = %err, "认领失败"))?
     else {
         return Ok(false);
     };
 
-    tracing::info!(job_id = %job.id, kind = %job.kind, attempts = job.attempts, "处理任务");
+    // 队列指标（§7）——**job id 绝不进 metric label**（基数红线）：
+    // - `job_claim_latency_seconds`：`run_at`（落库 / 退避重排的到期时刻）→ 认领时刻；
+    // - `job_attempts_total`：每次认领 +1（数据库在同一 CAS 里 `attempts + 1`，
+    //   所以 `job.attempts` 就是这次是第几次尝试，含重试）。
+    let claimed_at = Utc::now();
+    state
+        .telemetry
+        .job_claim_latency(claim_latency_seconds(job.run_at, claimed_at));
+    state.telemetry.job_attempt();
 
-    let outcome = match job.kind.as_str() {
+    tracing::info!(job_id = %job.id, kind = %job.kind, attempts = job.attempts, "处理任务");
+    // 任务处理的业务 span：`job_id` 只进 span 字段（查 trace / 日志用），不进指标。
+    let job_span = tracing::info_span!(
+        "job",
+        job_id = %job.id,
+        kind = %job.kind,
+        attempt = job.attempts,
+    );
+    // 处理、结果落库与日志共享 span，便于关联到同一次任务尝试。
+    async {
+        let result = match process_job(state, pool, worker_id, &job).await {
+            Ok(()) => roostbot_db::JobRepo::complete(pool, job.id)
+                .await
+                .map(|()| tracing::debug!("任务已完成")),
+            Err(err) => roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS)
+                .await
+                .map(|()| tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排")),
+        };
+        result.inspect_err(|err| tracing::error!(error = %err, "写入任务结果失败"))?;
+        Ok(true)
+    }
+    .instrument(job_span)
+    .await
+}
+
+/// 按 `kind` 分派一条已认领的任务（在 `job` span 里跑）。
+async fn process_job(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    worker_id: &str,
+    job: &roostbot_db::Job,
+) -> Result<(), String> {
+    match job.kind.as_str() {
         "noop" => {
             tracing::info!(payload = %job.payload, "noop 任务");
             Ok(())
         }
         APPROVAL_SWEEP_JOB => run_approval_sweep(pool).await,
         AUTOMATION_SWEEP_JOB => run_automation_sweep(state, pool).await,
-        // A 批给 run_automation_fire 加了 pool（结算/重排要用），B 批加了价格 tick：
+        // A 批给 run_automation_fire 加了 pool（结算/重排要用），B 批加了 tick：
         // 两侧都保留（冲突只因同一行被两边改）。
         AUTOMATION_FIRE_JOB => run_automation_fire(state, pool, &job.payload).await,
         PRICE_MONITOR_TICK_JOB => run_price_monitor_tick(state, pool).await,
@@ -394,16 +434,15 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         RUN_REAPER_JOB => run_run_reaper(state, pool).await,
         RUN_WAKER_JOB => run_run_waker(state, pool, worker_id).await,
         other => Err(format!("未注册的任务类型: {other}")),
-    };
-
-    match outcome {
-        Ok(()) => roostbot_db::JobRepo::complete(pool, job.id).await?,
-        Err(err) => {
-            roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS).await?;
-            tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排");
-        }
     }
-    Ok(true)
+}
+
+/// `run_at` → 认领时刻的延迟（秒）。时钟回拨 / 负数（`run_at` 在未来，理论上不该
+/// 发生：`claim` 只取 `run_at <= now()`）→ 0，不记负延迟。
+#[allow(clippy::cast_precision_loss)] // 毫秒数在 f64 精确范围内
+fn claim_latency_seconds(run_at: chrono::DateTime<Utc>, claimed_at: chrono::DateTime<Utc>) -> f64 {
+    let ms = (claimed_at - run_at).num_milliseconds().max(0);
+    ms as f64 / 1_000.0
 }
 
 /// 消费一条工作区迁移。
@@ -723,6 +762,28 @@ mod tests {
     use roostbot_core::{Env, IntegrationSettings, Settings};
 
     use super::{AppState, gateway_config, reap_and_reschedule, with_gateway};
+
+    /// claim latency 口径：`run_at → 认领时刻` 的秒数；时钟回拨不记负值。
+    #[test]
+    fn claim_latency_is_seconds_since_run_at_and_never_negative() {
+        let run_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("合法时间");
+        let claimed = run_at + chrono::TimeDelta::milliseconds(1_500);
+        // 浮点比较按容差（clippy::float_cmp 不接受 assert_eq!(f64, …)）。
+        let seconds = super::claim_latency_seconds(run_at, claimed);
+        assert!((seconds - 1.5).abs() < 1e-9, "期望 1.5s，实际 {seconds}");
+        // 认领早于 run_at（时钟回拨 / 理论边界）：记 0，直方图不出现负值。
+        let negative = super::claim_latency_seconds(claimed, run_at);
+        assert!(
+            negative.abs() < f64::EPSILON,
+            "负延迟必须夹到 0，实际 {negative}"
+        );
+        // 立刻认领：0 秒（不是 NaN / 负）。
+        let immediate = super::claim_latency_seconds(run_at, run_at);
+        assert!(
+            immediate.abs() < f64::EPSILON,
+            "立刻认领必须是 0，实际 {immediate}"
+        );
+    }
 
     #[tokio::test]
     async fn cleanup_failure_still_schedules_the_next_run() {

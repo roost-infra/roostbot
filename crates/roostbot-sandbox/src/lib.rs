@@ -24,11 +24,16 @@ pub mod local;
 pub mod snapshot;
 pub mod ssh;
 
+mod observability;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::sync::Arc;
 
+use roostbot_telemetry::Telemetry;
 use thiserror::Error;
+
+use crate::observability::{Observation, ObservedProvider};
 
 pub use daytona::{DEFAULT_SANDBOX_ROOT, ROOT_ENV, sandbox_workspace_path};
 pub use desktop::{
@@ -298,6 +303,8 @@ fn binary_on_path(binary: &str) -> bool {
 pub struct ProviderRegistry {
     default: Arc<dyn SandboxProvider>,
     providers: BTreeMap<SandboxProviderKind, Arc<dyn SandboxProvider>>,
+    /// `with_telemetry` 之后各 provider 外面包的观测层状态；`None` = 未接入（全 no-op）。
+    observation: Option<Arc<Observation>>,
 }
 
 impl ProviderRegistry {
@@ -391,7 +398,44 @@ impl ProviderRegistry {
             .get(&requested)
             .cloned()
             .ok_or(RegistryError::NotImplemented(requested))?;
-        Ok(Self { default, providers })
+        Ok(Self {
+            default,
+            providers,
+            observation: None,
+        })
+    }
+
+    /// 接入指标句柄：给注册表里每个 provider 包一层可观测装饰器。
+    ///
+    /// 打点内容见 [`crate::observability`]：`sandbox_acquire_seconds`、
+    /// `sandbox_leases_active`、`sandbox_errors_total`，以及执行面的
+    /// `sandbox.exec` span。默认（不调用本方法 / [`Telemetry::disabled`]）全部 no-op。
+    ///
+    /// 生产接线点：`apps/server` 的 `ProviderRegistry::from_settings(..)?.with_telemetry(..)`。
+    /// 幂等：重复调用返回已装饰的注册表，不会套两层 span/指标。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        if self.observation.is_some() {
+            return self;
+        }
+        let observation = Arc::new(Observation::new(telemetry));
+        // 注意：`default` 与 `providers` 里的同一个 provider 是两个 Arc（from_settings
+        // 先 insert 再 clone），所以先包 map、再从 map 取包装后的 default。
+        self.providers = self
+            .providers
+            .into_iter()
+            .map(|(kind, provider)| {
+                let observed: Arc<dyn SandboxProvider> =
+                    Arc::new(ObservedProvider::new(provider, Arc::clone(&observation)));
+                (kind, observed)
+            })
+            .collect();
+        let default_kind = self.default.kind();
+        if let Some(default) = self.providers.get(&default_kind).cloned() {
+            self.default = default;
+        }
+        self.observation = Some(observation);
+        self
     }
 
     /// 配置里选中的那个 provider。控制面只调它。

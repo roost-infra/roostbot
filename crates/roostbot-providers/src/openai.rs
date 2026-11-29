@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use roostbot_agent::message::{Message, Role};
 use roostbot_agent::model::{
-    Model, ModelError, ModelRequest, ModelResponse, PieceSink, StreamPiece, Usage,
+    Model, ModelError, ModelRequest, ModelResponse, PieceSink, RetryReason, StreamPiece, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -413,6 +413,11 @@ impl Accumulator {
 
 #[async_trait]
 impl Model for OpenAiCompatModel {
+    fn label(&self) -> Option<&str> {
+        // 只暴露 model_id：base_url / key 可能是高基数值或敏感值。
+        Some(&self.model)
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let body = self.body(request, false);
         let response: ChatResponse = self
@@ -504,8 +509,11 @@ fn classify(status: u16, body: &str) -> ModelError {
     if has_any(&lower, FILTER_MARKERS) {
         return ModelError::Refused(format!("{status}: {body}"));
     }
-    if status == 429 || status >= 500 {
-        return ModelError::Upstream(format!("{status}: {body}"));
+    if status == 429 {
+        return ModelError::upstream(RetryReason::RateLimit, format!("{status}: {body}"));
+    }
+    if status >= 500 {
+        return ModelError::upstream(RetryReason::Server, format!("{status}: {body}"));
     }
     ModelError::Config(format!("{status}: {body}"))
 }
@@ -517,8 +525,17 @@ pub(crate) fn map_openai_error(error: async_openai::error::OpenAIError) -> Model
             response.status_code.as_u16(),
             &response.api_error.to_string(),
         ),
-        OpenAIError::Reqwest(err) => ModelError::Upstream(format!("网络错误: {err}")),
-        OpenAIError::StreamError(err) => ModelError::Upstream(format!("流中断: {err}")),
+        OpenAIError::Reqwest(err) => {
+            let reason = if err.is_timeout() {
+                RetryReason::Timeout
+            } else {
+                RetryReason::Network
+            };
+            ModelError::upstream(reason, format!("网络错误: {err}"))
+        }
+        OpenAIError::StreamError(err) => {
+            ModelError::upstream(RetryReason::Network, format!("流中断: {err}"))
+        }
         OpenAIError::InvalidArgument(message) => ModelError::Config(message),
         other => ModelError::Config(other.to_string()),
     }
@@ -785,13 +802,24 @@ mod tests {
 
     #[test]
     fn error_classification_matches_retryability() {
+        // 429 / 5xx → 可重试，且带**有限分类**的重试原因（指标 label 用）。
+        let rate_limited = classify(429, "rate limited");
+        assert_eq!(rate_limited.retry_reason(), "rate_limit");
         assert!(matches!(
-            classify(429, "rate limited"),
-            ModelError::Upstream(_)
+            rate_limited,
+            ModelError::UpstreamClassified {
+                reason: RetryReason::RateLimit,
+                ..
+            }
         ));
+        let server_error = classify(503, "upstream down");
+        assert_eq!(server_error.retry_reason(), "server");
         assert!(matches!(
-            classify(503, "upstream down"),
-            ModelError::Upstream(_)
+            server_error,
+            ModelError::UpstreamClassified {
+                reason: RetryReason::Server,
+                ..
+            }
         ));
         assert!(classify(429, "rate limited").is_retryable());
 

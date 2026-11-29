@@ -55,7 +55,7 @@ function DashboardPage({ marketEnabled, enabledPlugins, dashboardPrefs }: Dashbo
   const { t } = useTranslation();
   const isMobile = useIsMobile();
   const { showPersonalizationBanner, setShowPersonalizationBanner } = useOnboarding();
-  const { prefs, update, applyPreset, resetToDefault, editable } = dashboardPrefs;
+  const { prefs, update, applyPreset, resetToDefault, editable, switchMarket } = dashboardPrefs;
   // A user who turned a plugin or feature off still has its widgets in saved
   // preferences. Hide those cells without rewriting the saved layout, so
   // turning the switch back on restores them. A widget with a `requiredFeature`
@@ -165,12 +165,14 @@ function DashboardPage({ marketEnabled, enabledPlugins, dashboardPrefs }: Dashbo
 
   // The region is a dashboard preference, not a widget config: the index row,
   // the seeded symbols and every market card read the same value, and it
-  // survives a preset swap (applyPreset spreads the saved prefs).
+  // survives a preset swap (applyPreset spreads the saved prefs). The first
+  // A-share visit also takes the A-share board when the saved layout is still
+  // an untouched shipped preset — see `withMarketPreset`.
   const handleMarketChange = useCallback(
     (market: DashboardMarket) => {
-      update((prev) => ({ ...prev, market }));
+      switchMarket(market, { asharePresetAvailable: enabledPlugins.has('ashare-dashboard') });
     },
-    [update]
+    [switchMarket, enabledPlugins]
   );
 
   // Hide the floating chat input if the user has placed the agent widget on the canvas,
@@ -513,7 +515,14 @@ export default function Dashboard() {
   }
   const marketEnabled = enabled.has('market-center');
   const dashboardPlugin = PAGE_PLUGINS.find((plugin) => plugin.dashboard && enabled.has(plugin.id));
-  const dashboardPreset = (dashboardPlugin?.dashboard?.presetId ?? 'assistant') as PresetId;
+  // A plugin that names a layout (market-center → Morning brief) decides the
+  // first screen. Otherwise the default market is A-shares, so a reader with
+  // no saved layout opens on the A-share board — the same board the region
+  // switch seeds for a reader coming from an old layout (issue #171). Without
+  // the A-share plugin its widgets would all be filtered out, so the generic
+  // assistant canvas stays the fallback.
+  const dashboardPreset = (dashboardPlugin?.dashboard?.presetId
+    ?? (enabled.has('ashare-dashboard') ? 'ashare' : 'assistant')) as PresetId;
   const dashboardPrefs = useDashboardPrefs(dashboardPreset);
   return (
     <DashboardDataProvider market={dashboardPrefs.prefs.market ?? DEFAULT_DASHBOARD_MARKET}>
