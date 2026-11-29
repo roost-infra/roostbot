@@ -1,38 +1,18 @@
 ---
 name: interactive-dashboard
-description: "Interactive web dashboards, trackers and monitors built as files in the workspace and published as documents; no preview URL in this deployment. Triggers on dashboard, tracker, monitor, heatmap, live visualization, web app."
+description: "Interactive web dashboards: stock trackers, sector heatmaps, portfolio monitors, served via preview URL"
 ---
 
 # Interactive Dashboard
 
+Build interactive web dashboards inside the sandbox and expose them to the user via `get_preview_url`. Use this skill for any request involving dashboards, trackers, monitors, live visualizations, or interactive web apps.
+
 ## Availability in this deployment
 
-**No preview URL, no browser, no Docker guarantee.** This deployment has no
-`GetPreviewUrl`, no browser tool and no long-lived preview server, so there is no URL
-to hand the user and no Playwright pass to verify a page. Build a self-contained
-HTML/JS dashboard (or a small static app) and publish the entry file with
-`publish_artifact`. `run_command` can start a local server inside the workspace if the
-user needs one on their own machine, but the agent cannot open a page to check it:
-verify by reading the generated HTML and say plainly that the page was not visually
-verified.
-**The sandbox is not the one this skill was written against** — no Docker-in-sandbox
-guarantee, no preinstalled `yfinance`, pandas or FastAPI. Probe what is installed and
-stay with a static page plus embedded JSON when in doubt.
-**No `screen_stocks` / `get_earnings_calendar`.** Build the dataset from user-supplied
-files, or from `get_quote` / `get_daily_prices` for a small symbol list.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
-Build interactive web dashboards as files in the workspace and publish the entry file
-with `publish_artifact`. This deployment has no `GetPreviewUrl` and no browser tool (see
-Availability), so the dashboard is a page the user opens rather than a URL the agent
-serves. Use this skill for any request involving dashboards, trackers, monitors, live
-visualizations, or interactive web apps.
+- **No YF MCP servers.** There is no `tools.yf_price` / `yf_fundamentals` / `yf_analysis` / `yf_market` module and no `screen_stocks`, `get_predefined_screen`, `get_earnings_calendar` or `get_sector_info`. Use `yfinance` (installed) plus the platform's `get_quote` / `get_daily_prices` / `get_market_overview` tools.
+- **No Docker.** There is no engine and no image cache, so nothing in this skill builds or runs a container. FastAPI and Vite/React dashboards run as plain processes started with `run_command`.
+- **`get_preview_url` depends on the deployment.** It exists only where the sandbox provider supports port preview (docker/daytona). Without it there is no way to show the user a served app: build the same content as a self-contained `html-report` file instead, and say the preview is unavailable rather than leaving them with an unreachable server.
+- **Playwright + Chromium are installed**, so the browser verification tier below is available, not optional hardware you have to probe for.
 
 ## When to Use
 
@@ -47,8 +27,7 @@ Use this skill for a **live, served web app** — one that needs a running serve
 **Do NOT use if:**
 - User wants a **self-contained HTML report** — even an *interactive* one (sortable tables, tabs, hover/zoom charts) over a **data snapshot**. That's the `html-report` skill: one file in the task directory, keepable, printable, PDF-exportable, share-linkable. Interactivity by itself does **not** require a dashboard.
 - User wants a **static chart image** → matplotlib/plotly `savefig`.
-- User wants an **in-chat figure** → not possible here; a published `.html` file is the
-  nearest thing, and `inline-widget` covers that page.
+- User wants an **in-chat figure** → `inline-widget` (`show_widget`).
 
 ### Dashboard vs. HTML Report
 
@@ -56,10 +35,10 @@ Both can be interactive, so the divide is **live served app vs. self-contained s
 
 | | interactive-dashboard (this skill) | html-report |
 |---|---|---|
-| Delivery | files in the workspace, published with `publish_artifact` | One **`.html` file** in `<task_name>/` |
+| Delivery | A **running server**, exposed via `get_preview_url` | One **`.html` file** in `<task_name>/` |
 | Data | **Live / refreshing**, fetched from a backend; large datasets OK | A **snapshot** embedded in the file |
 | Interactivity | Full app — routing, server-side filtering, live updates | Client-side over the snapshot — sort, filter, tabs, chart hover/zoom |
-| Keep / print / share | files the user opens locally; no hosted URL | Downloadable, PDF-exportable, share-linkable as one artifact |
+| Keep / print / share | A URL, live only while the workspace runs | Downloadable, PDF-exportable, share-linkable as one artifact |
 | Pick when | Data must be live, or compute/scale needs a server | The answer is a deliverable the user keeps |
 
 ## Architecture
@@ -73,6 +52,8 @@ Choose the tier based on complexity:
 | **Complex** | Filtering, routing, component interactivity, multi-page | FastAPI backend + Vite/React frontend | `bash start.sh` |
 
 **Decision rule:** Start with Simple. Escalate to FastAPI + HTML when user needs live data refresh or server-side logic. Escalate to Complex only when user needs React-level component interactivity, client-side routing, or a multi-page SPA.
+
+**No containers.** Everything runs directly on the sandbox machine; there is no Docker engine and no `docker build`. The FastAPI and Complex tiers are a `uvicorn` process and, for Complex, an `npm run build` — `start.sh` does exactly that, and every tier binds `0.0.0.0` on the port the preview uses. This is also why the tiers are ordered by what they cost to get running: Simple needs nothing installed, FastAPI needs the two packages the image already has, and Complex additionally needs the npm registry.
 
 **Port convention:** Use port **8050** (default). Range 8050-8059 for dashboards.
 
@@ -116,69 +97,61 @@ const el = `<div style="color:${positive ? 'green' : 'red'};font-weight:600">`;
 
 Rule: **never put a CSS semicolon inside `${}`** — always close `}` before the semicolon.
 
-### Serving in this deployment
+### How Preview Serving Works
 
-There is no preview tool, no signed URL and no restart recovery. What works:
+`get_preview_url(port, command, title?, path?)` is a **platform tool**, not a Python function — do not `import` it or call it from `execute_code`. The agent invokes it as a tool call.
 
-1. Build the dashboard files in the task directory.
-2. Publish the entry HTML file with `publish_artifact` (a multi-file app ships as a
-   folder the user keeps, with a README naming the file to open).
-3. If the app genuinely needs a server, give the user the `run_command` line to run on
-   their own machine (`python -m http.server 8050`, or their app's start command) — and
-   say that the agent cannot open the page to check it.
-4. No Playwright pass exists here: read the generated HTML and the console output you
-   can produce, and say plainly that the page was not visually verified.
+**The tool does not start your server.** It asks the sandbox provider for a signed URL pointing at `port`, records `command` so the user and the card can see how the app is run, and returns. Nothing executes `command`, and nothing restarts it for you. Your order of operations is therefore:
 
-**All tiers:** if you start a server at all, start it from `run_command` with `&` and its output sent to a file, so the call returns at once:
+1. Start the server yourself with `run_command`, backgrounded and with its output going to a file, so the call returns and the process survives.
+2. Poll the port in a separate foreground call until it answers.
+3. Call `get_preview_url(port=…, command=…, title=…)` and the URL will resolve to the server you already have running.
+
+If the port is not listening when you call it, the preview is simply blank — there is no retry loop behind the tool. And after a workspace restart only files survive, not processes, so if the user comes back later, re-run the same start command and the URL works again: write it idempotently for exactly that reason.
+
+**Sub-agent fallback:** `get_preview_url` is not available to sub-agents. A sub-agent builds the dashboard files, starts the server to verify them, then returns the serve details to the orchestrating agent, which makes the call.
+
+**All tiers:** start the server from `run_command` with `&` and its output sent to a file, so the call returns at once and the server keeps running:
 
 ```bash
 # Simple tier
 cd <task> && nohup python -m http.server 8050 --bind 0.0.0.0 > server.log 2>&1 &
 
-# Docker tiers
+# FastAPI + HTML tier / Complex tier
 cd <task> && nohup bash start.sh > server.log 2>&1 &
 ```
 
-Then verify it's up in a separate (foreground) Bash call:
+Then verify it's up in a separate (foreground) `run_command` call:
 
 ```bash
-for i in $(seq 1 15); do curl -sf http://127.0.0.1:8050/ > /dev/null && echo "Server ready" && exit 0 || sleep 1; done; echo "FAIL"; exit 1
+for i in $(seq 1 15); do curl -sf http://127.0.0.1:8050/ > /dev/null && echo "Server ready" && exit 0 || sleep 1; done; echo "FAIL"; cat server.log; exit 1
 ```
 
-Then return **all three fields** to the orchestrating agent (it needs the command for DB persistence / restart recovery):
+Then call the tool with **all three fields**:
 
 ```
-port: 8050
-command: "cd <task> && python -m http.server 8050 --bind 0.0.0.0"  # or "bash <task>/start.sh"
-title: "AAPL Stock Dashboard"
+get_preview_url(
+    port=8050,
+    command="cd <task> && python -m http.server 8050 --bind 0.0.0.0",   # or "bash <task>/start.sh"
+    title="AAPL Stock Dashboard",
+)
 ```
 
-Report the port, the start command and a title to the user: there is no preview tool
-here, so nothing persists the command and no URL recovers after a restart. A start
-command that works on the user's machine, written down next to the files, is the whole
-delivery.
+The skill pack ships the FastAPI skeleton and `start.sh` templates under `references/`; copy them into `<task>/` and adjust. `.agents/` is a read-only mount, so `read_file` the template and `write_file` it where you need it — a shell cannot read that path.
 
-**Implication:** write commands that are **idempotent** — they must work on the first
-run and on a re-run — because the user, not the platform, will run them.
+**If `get_preview_url` is not in your tool list**, this deployment has no preview-capable sandbox (see Availability above) and there is nothing to serve the app to — deliver a self-contained `html-report` file instead and say why.
 
-### Sandbox capabilities
+### Sandbox Capabilities
 
-The sandbox image here is **not** the one this skill was written against: there is no
-Docker-in-sandbox guarantee, no preinstalled `yfinance`, and no browser for
-verification. Probe before depending on anything:
+Installed in this sandbox, no `pip install` or `apt-get` needed:
 
-```python
-# execute_code
-for mod in ("pandas", "numpy", "plotly", "matplotlib", "fastapi", "uvicorn"):
-    try:
-        __import__(mod)
-        print(mod, "ok")
-    except Exception as exc:
-        print(mod, "missing", exc)
-```
+- **Python 3.12** + pandas, numpy, scipy, scikit-learn, matplotlib, plotly, pillow, requests, httpx, yfinance
+- **FastAPI + uvicorn** — both in the venv, so the FastAPI tier runs with no install step
+- **Node.js 24 + npm** — `pptxgenjs` and `docx` are installed globally with `NODE_PATH` set
+- **Playwright + Chromium** — installed, with browsers, for the verification tier below
+- **LibreOffice, pandoc, poppler-utils, qpdf** — for converting or rendering whatever the dashboard exports
 
-Prefer a **static page with embedded JSON** (optionally plus a small chart library)
-over a served app: it is the only shape you can deliver without a preview surface.
+**Not installed:** Docker (there is no engine and no image cache — run everything directly), and any MCP data server. `pip install` and `npm install` of a fresh package need network egress and may be blocked on a limited-egress sandbox; prefer what is already here.
 
 ## Workflow
 
@@ -192,18 +165,19 @@ Before writing any code:
 
 ### Step 2: Fetch Data
 
-There is no YF MCP server in this deployment. The market tools that do exist are
-`get_quote`, `get_daily_prices` and `get_market_overview`, importable inside
-`execute_code`:
+`yfinance` is installed in the sandbox venv, so fetch directly in `execute_code` — there is no `tools.yf_*` MCP module in this deployment:
 
 ```python
-from roostbot_tools import get_quote, get_daily_prices, get_market_overview, write_file
+import yfinance as yf
+
+ticker = yf.Ticker("AAPL")
+hist = ticker.history(period="1y", interval="1d")   # price history
+info = ticker.info                                  # profile, multiples, marketCap
 ```
 
-Anything beyond quotes and bars — company facts, analyst targets, news, a screener —
-comes from files the user supplies (a CSV, a JSON export) read with `read_file`, or the
-dashboard runs on the quotes it can fetch. Always fetch and validate data **before**
-writing any HTML/React code, and check for empty responses.
+For a single quote or a headline number the platform's own market tools are cheaper than a library call — `get_quote`, `get_daily_prices`, `get_market_overview` are agent tools, not Python functions. Anything they do not cover comes from `yfinance`.
+
+Always fetch and validate data **before** writing any HTML/React code. Check for empty responses, and check that egress worked at all: if `yfinance` raises or returns an empty frame, the sandbox is probably blocked from Yahoo. In that case do not retry in a loop — say the data source was unreachable, and either build the dashboard over data the user provides or over a snapshot you state the as-of date for.
 
 ### Step 3: Process Data
 
@@ -212,14 +186,16 @@ Use pandas to clean, aggregate, and compute derived metrics:
 ```python
 import pandas as pd
 import json
+import yfinance as yf
 
 # Fetch
-history = get_stock_history("AAPL", period="1y", interval="1d")
-info = get_company_info("AAPL")
+ticker = yf.Ticker("AAPL")
+history = ticker.history(period="1y", interval="1d").reset_index()
+info = ticker.info
 
 # Process
 df = pd.DataFrame(history)
-df['change_pct'] = df['close'].pct_change() * 100
+df['change_pct'] = df['Close'].pct_change() * 100
 
 # Prepare for frontend
 chart_data = json.dumps({
@@ -291,10 +267,7 @@ Also run the CSP self-check grep from the CSP section above.
 
 Run when the dashboard has buttons, filters, or tabs. Skip for static data displays.
 
-There is no browser tool and no preview URL here, so this Playwright pass cannot run.
-If the sandbox happens to have Playwright installed, you can drive it yourself with
-`run_command`; otherwise read the HTML and say the page was not runtime-checked. For
-reference, the check would look like:
+After `get_preview_url` starts the server, run a Playwright check to catch runtime errors:
 
 ```python
 from playwright.sync_api import sync_playwright
@@ -312,69 +285,50 @@ with sync_playwright() as p:
 print("Browser verification passed")
 ```
 
-There is no browser here to run a click-through or API check: verify what you can
-from the generated HTML and your own data, and say the page was not visually verified.
+See [references/verification.md](references/verification.md) for extended templates with button-click testing and API response validation.
 
-### Step 6: Publish
+### Step 6: Serve & Expose
 
 ```python
-# In execute_code / write_file: the page is a file
-write_file("<task>/dashboard/index.html", html)
+# Simple tier
+get_preview_url(port=8050, command="cd dashboard && python -m http.server 8050 --bind 0.0.0.0", title="AAPL Dashboard")
 
-# Then publish it as an artifact
-publish_artifact(path="<task>/dashboard/index.html", title="AAPL Dashboard")
+# FastAPI + HTML tier / Complex tier
+get_preview_url(port=8050, command="bash dashboard/start.sh", title="Stock Dashboard")
 ```
 
-For a multi-file app, publish the entry file and include a README naming the file the
-user opens. If the app genuinely needs a server, write the start command into that
-README instead of serving it yourself.
-
-**Local verification** — start a server only if it helps you debug: `run_command` with
-`&` and output to a file (see above). Do NOT use `subprocess.Popen` from `execute_code`
-— the process becomes a zombie when the tool-call shell exits. There is no browser to
-verify the page either way.
+**Local verification before `get_preview_url`** — the Playwright tier needs the server already running, so start it from `run_command` with `&` and its output sent to a file (see above). Do NOT use `subprocess.Popen` from `execute_code` — the process becomes a zombie when the tool-call shell exits.
 
 ### Step 7: Iterate
 
-After the user opens the page, adjust layout, data, or charts based on feedback.
+After the user sees the preview, adjust layout, data, or charts based on feedback.
 
-## Data integration (no YF MCP servers here)
+## Data Integration
 
-The table below is the upstream data map — no `yf_*` MCP server exists in this
-deployment (see Availability). What you can actually call is `get_quote`,
-`get_daily_prices` and `get_market_overview`; every other row is a file the user
-supplies, or a field you compute from the bars you can fetch. The "Need" column is
-still the right checklist of what a dashboard wants.
+Default data sources for common dashboard needs, all with `yfinance` (installed) unless noted:
 
-| Need | MCP Server | Function | Key params |
-|------|------------|----------|------------|
-| Price history | `YF price` | `get_stock_history` | `ticker, period="1y", interval="1d"` |
-| Multi-stock prices | `YF price` | `get_multiple_stocks_history` | `tickers=["AAPL","MSFT"]` |
-| Dividends & splits | `YF price` | `get_dividends_and_splits` | `ticker` |
-| Company profile | `YF fundamentals` | `get_company_info` | `ticker` |
-| Income statement | `YF fundamentals` | `get_income_statement` | `ticker, quarterly=True` |
-| Balance sheet | `YF fundamentals` | `get_balance_sheet` | `ticker, quarterly=True` |
-| Cash flow | `YF fundamentals` | `get_cash_flow` | `ticker, quarterly=True` |
-| Valuation comps | `YF fundamentals` | `compare_valuations` | `tickers=["AAPL","MSFT","GOOGL"]` |
-| Financial comps | `YF fundamentals` | `compare_financials` | `tickers, statement_type="income"` |
-| Earnings data | `YF fundamentals` | `get_earnings_data` | `ticker` |
-| Analyst targets | `YF analysis` | `get_analyst_price_targets` | `ticker` |
-| Recommendations | `YF analysis` | `get_analyst_recommendations` | `ticker` |
-| Upgrades/downgrades | `YF analysis` | `get_upgrades_downgrades` | `ticker` |
-| Earnings estimates | `YF analysis` | `get_earnings_estimates` | `ticker` |
-| Revenue estimates | `YF analysis` | `get_revenue_estimates` | `ticker` |
-| Growth estimates | `YF analysis` | `get_growth_estimates` | `ticker` |
-| Institutional holders | `YF analysis` | `get_institutional_holders` | `ticker` |
-| Insider transactions | `YF analysis` | `get_insider_transactions` | `ticker` |
-| ESG data | `YF analysis` | `get_sustainability_data` | `ticker` |
-| News | `YF analysis` | `get_news` | `ticker, count=10` |
-| Ticker search | `YF market` | `search_tickers` | `query, max_results=8` |
-| Market status | `YF market` | `get_market_status` | `market="US"` |
-| Stock screener | `YF market` | a screener tool (not in this deployment) | `filters, sort_field, count` |
-| Predefined screens | `YF market` | `get_predefined_screen` | `screen_name` (day_gainers, most_actives, etc.) |
-| Earnings calendar | `YF market` | a calendar tool (not in this deployment) | `start, end` (YYYY-MM-DD) |
-| Sector info | `YF market` | `get_sector_info` | `sector_key` (technology, healthcare, etc.) |
-| Industry info | `YF market` | `get_industry_info` | `industry_key` |
+| Need | Call | Key params |
+|------|------|------------|
+| Price history | `yf.Ticker(t).history` | `period="1y", interval="1d"` |
+| Multi-stock prices | `yf.download([...])` | `tickers, period, interval` |
+| Dividends & splits | `yf.Ticker(t).dividends` / `.splits` | ticker |
+| Company profile | `yf.Ticker(t).info` | ticker |
+| Income statement | `yf.Ticker(t).income_stmt` / `.quarterly_income_stmt` | `quarterly=True` selects the second |
+| Balance sheet | `yf.Ticker(t).balance_sheet` / `.quarterly_balance_sheet` | as above |
+| Cash flow | `yf.Ticker(t).cashflow` / `.quarterly_cashflow` | as above |
+| Valuation & financial comps | build from `info` plus the statements above | one row per ticker |
+| Earnings data | `yf.Ticker(t).earnings_dates` | ticker |
+| Analyst targets / recommendations | `yf.Ticker(t).analyst_price_targets` / `.recommendations` | ticker |
+| Upgrades/downgrades | `yf.Ticker(t).upgrades_downgrades` | ticker |
+| Estimates | `yf.Ticker(t).earnings_estimate` / `.revenue_estimate` / `.growth_estimates` | ticker |
+| Holders / insider transactions | `yf.Ticker(t).institutional_holders` / `.insider_transactions` | ticker |
+| ESG | `yf.Ticker(t).sustainability` | ticker |
+| News | `yf.Ticker(t).news` | ticker |
+| Ticker search | `yf.Search(query)` | `query, max_results=8` |
+| Market-level view | the platform's `get_market_overview` tool | — |
+| Sector / industry breakdown | **not available** — neither the library nor the platform exposes it. Build it from the constituents the user names and say the universe is limited to those | — |
+| Screener / predefined screens | `yf.screen("day_gainers", count=5)` — present in recent yfinance, but it calls a Yahoo endpoint that may be blocked. Catch the failure instead of assuming it works | `count` |
+| Earnings calendar | **not available** — build the view from `earnings_dates` for tickers the user named, and say the calendar covers only those tickers | — |
 
 ### Yahoo Finance Field Conventions
 
@@ -387,32 +341,21 @@ Many fields are already in display units — do NOT multiply by 100:
 | `marketCap` | Absolute USD | `3.71e12` | Divide by 1e9 for $B display |
 | `trailingPE` | Ratio | `31.98` | Display directly |
 
-### `get_predefined_screen` Response Structure
+`history()` returns a `DatetimeIndex` and capitalized columns (`Open`, `High`, `Low`, `Close`, `Volume`): call `reset_index()` before building JSON, and use those exact names. `info` is a raw Yahoo dict and is often missing keys — `.get()` with a fallback, never `info["trailingPE"]`.
 
-Quotes are nested — not at the top level:
+### `yf.screen` Response Structure
+
+Quotes sit at the top level of the returned dict:
 
 ```python
-result = get_predefined_screen("day_gainers")
-quotes = result["data"]["quotes"]  # nested at result["data"]["quotes"], NOT result["quotes"]
+result = yf.screen("day_gainers", count=5)
+quotes = result["quotes"]
 # Each quote: symbol, regularMarketPrice, regularMarketChangePercent, marketCap, ...
 ```
 
-### Direct yfinance Usage (Docker / without MCP)
+### Server-side data fetching
 
-Inside Docker containers, MCP tool modules are unavailable. Use `yfinance` directly:
-
-```python
-import yfinance as yf
-
-# Stock screener (yfinance 1.2.0+)
-result = yf.screen("day_gainers", count=5)
-quotes = result.get("quotes", [])
-
-# Stock data
-ticker = yf.Ticker("AAPL")
-info = ticker.info
-hist = ticker.history(period="1y")
-```
+The FastAPI tier runs in the same venv, so `server/main.py` can `import yfinance` directly — there is no MCP hop and nothing to copy into an image. List `yfinance` in `server/requirements.txt` only so the dependency documents itself; it is already installed.
 
 ## UI Design Rules
 
@@ -425,7 +368,7 @@ A dashboard must **follow the theme it is viewed in** — never ship a fixed pal
 - **In the app**, the viewer injects theme tokens (`--color-bg-page`, `--color-text-primary`, …) that flip with the user's light/dark setting.
 - **Standalone** (downloaded and opened directly) no tokens exist, so the dashboard follows the OS via `prefers-color-scheme`.
 
-The **Theme Foundation block** in `ui-components.md` (a reference file not shipped here) §1 implements both: each bridge variable reads the app token first and falls back to an OS-adaptive value. Include that block **verbatim** in every dashboard, then style only with the bridge variables. Canvas/SVG chart code can't read `var()` — read the resolved value with the `pick()` helper (see `chart-patterns.md` (a reference file not shipped here)). **Never hardcode a palette hex in styles.**
+The **Theme Foundation block** in [references/ui-components.md](references/ui-components.md) §1 implements both: each bridge variable reads the app token first and falls back to an OS-adaptive value. Include that block **verbatim** in every dashboard, then style only with the bridge variables. Canvas/SVG chart code can't read `var()` — read the resolved value with the `pick()` helper (see [references/chart-patterns.md](references/chart-patterns.md)). **Never hardcode a palette hex in styles.**
 
 | Bridge variable | App token | Role |
 |---|---|---|
@@ -475,106 +418,94 @@ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 - **Volumes**: Comma-separated (`12,345,678`) or abbreviated (`12.3M`)
 - **Dates**: `MMM DD, YYYY` format (`Mar 15, 2026`)
 
-See `ui-components.md` (a reference file not shipped here) for complete CSS and component code.
+See [references/ui-components.md](references/ui-components.md) for complete CSS and component code.
 
 ## FastAPI + HTML Tier — Project Structure
 
-For live-data dashboards without React. FastAPI serves API endpoints and static HTML directly — no npm, no build step. Use the **copy-ready template files** with `.fastapi-html` suffix in `references/`:
+For live-data dashboards without React. FastAPI serves API endpoints and static HTML directly — no npm, no build step. The template files live in this pack's `references/`; `.agents/` is a read-only mount a shell cannot read, so `read_file` each one and `write_file` it into place rather than `cp`.
 
 ```
 <task>/
-├── Dockerfile           # cp references/Dockerfile.fastapi-html Dockerfile
-├── start.sh             # cp references/start.sh start.sh
+├── start.sh             # read references/start.sh, write here
 ├── server/
-│   ├── main.py          # cp references/server-main.fastapi-html.py server/main.py
-│   └── requirements.txt # cp references/requirements.txt server/requirements.txt
+│   ├── main.py          # read references/server-main.fastapi-html.py, write here
+│   └── requirements.txt # read references/requirements.txt, write here
 └── static/
-    └── index.html       # Single HTML file with fetch() polling
+    └── index.html       # single HTML file with fetch() polling
 ```
 
 ### Setup Workflow
 
-1. **Copy template files** — all four `cp` commands above, then add your API routes to `server/main.py`
-2. **Add your Python deps** to `server/requirements.txt` (append pandas, yfinance, etc.)
+1. **Copy the template files** out of `references/` into `<task>/`, then add your API routes to `server/main.py`
+2. **Add your Python deps** to `server/requirements.txt` — `fastapi` and `uvicorn` are already installed, and pandas/yfinance are too, so this file is documentation unless you add something new
 3. **Write `static/index.html`** with `fetch()` calls to your API routes for live data
-4. **Publish**: `publish_artifact(path="<task>/static/index.html", title="Dashboard")`
+4. **Start it**: `cd <task> && nohup bash start.sh > server.log 2>&1 &`, poll port 8050, then `get_preview_url(port=8050, command="bash <task>/start.sh", title="Dashboard")`
 
 ### Template Files
 
-**`Dockerfile`** (`Dockerfile.fastapi-html` (a reference file not shipped here)) — Python 3.12-slim only (no Node/npm). Uses `uv pip install` for fast deps.
+**`server/main.py`** (`references/server-main.fastapi-html.py`) — FastAPI skeleton with CORS, `HEAD /`, `/healthz`, and a `StaticFiles` mount for `static/`. `StaticFiles` is the last mount, so it catches every unmatched route.
 
-**`server/main.py`** (`server-main.fastapi-html.py` (a reference file not shipped here)) — FastAPI skeleton with CORS, `HEAD /`, `/healthz`, and `StaticFiles` mount for `static/` directory. `StaticFiles` is the last mount (catches all unmatched routes).
-
-**`start.sh`** — same `start.sh` (a reference file not shipped here) template (works unchanged for all Docker tiers).
+**`start.sh`** (`references/start.sh`) — the same script for every tier: frees a stale port, builds `frontend/` if there is one, then execs uvicorn. `PORT` overrides the default 8050.
 
 ### Key Differences from Complex Tier
 
 - **No `frontend/` directory** — HTML lives in `static/`
-- **No npm/Node** — Dockerfile uses `python:3.12-slim` only
-- **`StaticFiles` mount** — serves `static/` directory with `html=True` (auto-serves `index.html`)
-- **`fetch()` for live data** — HTML uses `setInterval(() => fetch('/api/data').then(...), 30000)` for auto-refresh
-- **No SPA routing** — single `index.html`, no client-side router needed
+- **No npm, no build step** — `start.sh` finds no `frontend/package.json` and goes straight to uvicorn
+- **`StaticFiles` mount** — serves `static/` with `html=True`, so `/` resolves to `index.html`
+- **`fetch()` for live data** — `setInterval(() => fetch('/api/data').then(...), 30000)`
+- **No SPA routing** — a single `index.html`, no client-side router
 
 ## Complex Tier — Project Structure
 
-When using FastAPI + Vite/React, scaffold this structure using the **copy-ready template files** in `references/`:
+When using FastAPI + Vite/React, scaffold this structure from the templates in `references/`:
 
 ```
 <task>/
-├── Dockerfile           # Copy from references/Dockerfile
-├── start.sh             # Copy from references/start.sh
+├── start.sh             # read references/start.sh, write here
 ├── server/
-│   ├── main.py          # Copy from references/server-main.py, add your API routes
-│   ├── requirements.txt # Copy from references/requirements.txt, add your deps
+│   ├── main.py          # read references/server-main.py, then add your API routes
+│   ├── requirements.txt # read references/requirements.txt, then add your deps
 │   ├── routes/          # API route modules (stocks.py, sectors.py)
 │   └── models.py        # Pydantic response models
 ├── frontend/
 │   ├── package.json     # Vite + React + chart libraries
-│   ├── vite.config.js   # Copy from references/vite.config.js
+│   ├── vite.config.js   # read references/vite.config.js, write here
 │   ├── index.html
 │   └── src/
 │       ├── App.jsx      # Main app with routing/tabs
 │       ├── components/  # Chart, KPI, Table components
 │       ├── hooks/       # useStockData, useSectorData, etc.
 │       └── utils/       # formatters, color helpers
-└── verify.py            # Copy from references/verification.md (optional)
+└── verify.py            # from references/verification.md (optional)
 ```
 
 ### Setup Workflow
 
-1. **Copy template files** from `references/` into `<task>/` — they work with zero modifications for port 8050
-2. **Add your API routes** to `server/main.py` (the template includes CORS, `HEAD /`, `/healthz`, and static file serving)
-3. **Add your Python deps** to `server/requirements.txt` (template includes fastapi + uvicorn)
-4. **Write frontend code** in `frontend/src/` (vite.config.js template proxies `/api` to backend on port 8051)
-5. **Publish**: `publish_artifact(path="<task>/static/index.html", title="Dashboard")`
+1. **Copy the template files** out of `references/` into `<task>/` — they work unmodified for port 8050
+2. **Add your API routes** to `server/main.py` (the template already has CORS, `HEAD /`, `/healthz` and the static mount)
+3. **Add your Python deps** to `server/requirements.txt` (the template lists fastapi + uvicorn, both installed)
+4. **Write the frontend** in `frontend/src/` (`vite.config.js` proxies `/api` to a backend on 8051 — that is the dev arrangement, `npm run dev` on 8050 in front of uvicorn on 8051; in the built app `start.sh` puts everything on one port)
+5. **Start it**: `cd <task> && nohup bash start.sh > server.log 2>&1 &`, poll port 8050, then `get_preview_url(port=8050, command="bash <task>/start.sh", title="Dashboard")`
 
 ### Template Files
 
-**`Dockerfile`** (`Dockerfile` (a reference file not shipped here)) — Python 3.12 + Node + uv + tzdata. Builds frontend at image time, serves static files from FastAPI. Uses `uv pip install` for fast dependency installation.
+**`start.sh`** (`references/start.sh`) — frees a stale listener on `PORT`, runs `npm install && npm run build` in `frontend/` when there is no `frontend/dist` yet, then execs `uvicorn server.main:app` on `0.0.0.0`. Env var overrides: `PORT` (default 8050). Re-running it is safe: an already-answering port is left alone.
 
-**`start.sh`** (`start.sh` (a reference file not shipped here)) — Cold-boot safe Docker wrapper. Starts dockerd if needed, builds image (uses layer cache on re-runs), removes old container, starts new one, health-checks with log dump on failure. Env var overrides: `PORT` (default 8050), `NAME` (default "dashboard").
+**`server/main.py`** (`references/server-main.py`) — FastAPI skeleton with CORS, `HEAD /` (liveness for the platform proxy), `/healthz`, an SPA catch-all for client-side routing (`/tab/news`, `/stocks/AAPL` → `index.html`), and a 503 fallback if the frontend build is missing.
 
-**`server/main.py`** (`server-main.py` (a reference file not shipped here)) — FastAPI skeleton with CORS, `HEAD /` (liveness for platform proxy), `/healthz`, SPA catch-all route for client-side routing (`/tab/news`, `/stocks/AAPL` → `index.html`), and a 503 fallback if the frontend build is missing.
+**`server/requirements.txt`** (`references/requirements.txt`) — minimal: fastapi + uvicorn. Append project-specific packages, though pandas, numpy, scipy, matplotlib, plotly and yfinance are already installed.
 
-**`server/requirements.txt`** (`requirements.txt` (a reference file not shipped here)) — Minimal: fastapi + uvicorn. Append project-specific packages (pandas, yfinance, etc.).
+**`frontend/vite.config.js`** (`references/vite.config.js`) — Vite + React, `host: '0.0.0.0'`, dev server on 8050 with an `/api` proxy to `127.0.0.1:8051`.
 
-**`frontend/vite.config.js`** (`vite.config.js` (a reference file not shipped here)) — Vite + React with `/api` proxy to backend on port 8051.
+> **Critical: the Vite proxy is dev-only.** The `proxy` setting in `vite.config.js` applies only during `npm run dev`; the production build emits plain static files with no proxy. FastAPI must serve both `frontend/dist/` and all `/api/*` routes from the **same port** — the `server-main.py` template already does. Do not run a two-process architecture with a separate static server and API server.
 
-> **Critical: Vite proxy is dev-only.** The `proxy` setting in `vite.config.js` only applies during `npm run dev`. The production build outputs plain static files with no proxy. In the Docker image, FastAPI serves both the built SPA from `frontend/dist/` and all `/api/*` routes from the **same port**. The reference `server-main.py` template already does this correctly — do NOT use a two-process architecture with separate static file server and API server.
+### Complex Tier Gotchas
 
-### Docker Gotchas
-
-- **No host `tools/` modules**: the upstream SDK modules are not installed anywhere here. Inside `execute_code` the tools of this turn are importable as `from roostbot_tools import <name>`; server code that runs later must fetch for itself or read a data file
-- **`--network host`**: Required for the container to reach external APIs (yfinance, MCP servers). Already set in `start.sh` template
-- **`tzdata`**: Required for yfinance timezone handling. Already in `Dockerfile` template
-- **Image cache**: Persists across workspace restarts. First build: 30-60s. Subsequent builds: ~2-5s (cached layers)
-- **Logs**: Use `docker logs dashboard` to debug startup failures
-- **Fallback without Docker**: If Docker is unavailable, build the frontend and run FastAPI directly:
-  ```bash
-  fuser -k 8050/tcp 2>/dev/null || true
-  cd frontend && npm install --prefer-offline && npm run build && cd ..
-  cd server && uvicorn main:app --host 0.0.0.0 --port 8050
-  ```
+- **`npm install` needs the registry.** It has to work at build time; if egress is blocked the build fails and Complex tier is not available for this task — fall back to FastAPI + HTML and say so instead of shipping an unbuilt SPA.
+- **`frontend/dist` caches across restarts** because files survive and processes do not: `start.sh` skips the rebuild when the directory is already there. Delete it after changing frontend source, or the preview serves the old bundle.
+- **Bind `0.0.0.0`**, not `127.0.0.1` or `localhost` — the preview proxy reaches the sandbox from outside the process.
+- **Logs**: `server.log`, plus uvicorn's own stderr, which `nohup` also sends there. Read it before guessing why the page is blank.
+- **No containers**: there is no Docker engine, no `docker build`, no `--network host` flag and no image cache. Everything above is a plain process on the sandbox machine.
 
 ## Chart Libraries
 
@@ -598,13 +529,13 @@ Default to **Chart.js**. Use Plotly for candlesticks/heatmaps. Lightweight Chart
 
 Default to **Recharts**. Use Plotly for advanced financial charts.
 
-See `chart-patterns.md` (a reference file not shipped here) for ready-to-use code snippets.
+See [references/chart-patterns.md](references/chart-patterns.md) for ready-to-use code snippets.
 
 ## Common Dashboard Patterns
 
 ### 1. Single Stock Dashboard
 
-**Data**: `get_stock_history`, `get_company_info`, `get_analyst_price_targets`, `get_news`
+**Data**: `yf.Ticker(t).history`, `.info`, `.analyst_price_targets`, `.news`
 
 Layout:
 - KPI row: current price, day change %, 52-week range, market cap, P/E
@@ -614,7 +545,7 @@ Layout:
 
 ### 2. Multi-Stock Comparison
 
-**Data**: `get_daily_prices` per symbol; valuations and financials from a supplied export
+**Data**: `yf.download([...])` for the prices, `.info` + the statements for the valuation table
 
 Layout:
 - Normalized price overlay chart (base 100)
@@ -624,7 +555,7 @@ Layout:
 
 ### 3. Sector Heatmap
 
-**Data**: no sector or screen tool here — a supplied sector/constituent file, or `get_quote` on a symbol list the user names
+**Data**: `yf.Ticker(t).info` for each constituent the user names — there is no screener endpoint and no sector feed here, so a heatmap has to be built over an explicit list
 
 Layout:
 - Treemap colored by daily/weekly performance
@@ -634,7 +565,7 @@ Layout:
 
 ### 4. Earnings Tracker
 
-**Data**: no earnings tool here — a supplied earnings calendar and estimates file, or the tracker is scoped to prices only
+**Data**: `yf.Ticker(t).earnings_dates`, `.earnings_estimate`, `.revenue_estimate` — there is no earnings calendar here, so the tracker covers the tickers the user named
 
 Layout:
 - Calendar view with upcoming earnings dates
@@ -644,7 +575,7 @@ Layout:
 
 ### 5. Portfolio Monitor
 
-**Data**: `get_multiple_stocks_history`, `compare_valuations`, `get_company_info` for each holding
+**Data**: `yf.download([...])` for prices, `yf.Ticker(t).info` per holding
 
 Layout:
 - Holdings table (ticker, shares, price, value, weight, day P&L)
@@ -658,7 +589,7 @@ Layout:
 
 - **Data-first**: Fetch and validate ALL data before writing any HTML/React code
 - **Fail gracefully**: If a ticker is invalid or API returns empty, show "No data available" — don't crash
-- **No console errors**: Read the generated JS once before publishing; there is no browser to surface runtime errors for you
+- **No console errors**: Verify chart rendering works before calling `get_preview_url`
 - **Responsive**: CSS Grid `auto-fit` for layouts. No horizontal scroll at any width
 - **Performance**: Resample data if > 1000 rows. Don't load unused chart libraries
 
@@ -676,16 +607,17 @@ Layout:
 - **Component per widget**: One React component per chart/card/table
 - **Shared hooks**: `useStockData(ticker)`, `useSectorData(key)` for data fetching
 - **Error boundaries**: Wrap chart components so one failure doesn't crash the whole page
-- **Single-port production**: Vite proxy is dev-only. In production Docker builds, FastAPI serves both `/api/*` and the SPA from one port
+- **Single-port production**: the Vite proxy is dev-only. In the built app FastAPI serves both `/api/*` and the SPA from one port
 - **`host: '0.0.0.0'`**: Both FastAPI and Vite must bind to `0.0.0.0`, not `127.0.0.1` or `localhost`
 
 ## Error Handling & Debugging
 
 | Problem | Solution |
 |---------|----------|
-| A serving error from the user's own run | Port already in use — suggest a different port (8051, 8052, ...) |
-| Page is blank | Check for JS errors — ensure all `getElementById` targets exist |
-| Data is empty | Validate MCP tool response before embedding — check for `None` or empty lists |
+| `get_preview_url` returns error | Port already in use, or nothing listening yet. Try 8051, 8052, … and confirm the poll loop answered first |
+| Page is blank | Check for JS errors — ensure all `getElementById` targets exist, and read `server.log` |
+| Preview URL loads nothing | `get_preview_url` does not start the server. Start it with `run_command` first, poll the port, then call the tool |
+| Data is empty | Validate the data source before embedding — check for `None`, empty frames, or a blocked fetch |
 | Buttons/inputs do nothing | CSP blocking inline handlers — replace `onclick=` etc. with `addEventListener`. Run CSP self-check |
 | FastAPI won't start | Ensure `host='0.0.0.0'` in `uvicorn.run()` |
 | Vite won't start | Ensure `--host 0.0.0.0` flag and check if port is free |
@@ -694,17 +626,16 @@ Layout:
 | Iframe shows "refused to connect" | Server not ready yet — add a small delay or retry logic |
 | HEAD / returns 404 or 405 | Add `@app.head("/")` as its own function — don't stack with `/healthz` (use `server-main.py` template) |
 | SPA deep route returns 404 | Add catch-all `@app.get("/{full_path:path}")` that serves `index.html` for non-file paths (use `server-main.py` template) |
-| `start.sh` fails on restart | Ensure idempotent: dockerd startup check, `docker rm -f` before `docker run` (use `start.sh` template) |
-| Docker: yfinance timezone error | Add `tzdata` package to Dockerfile (included in template) |
-| Docker: can't reach external APIs | Use `--network host` flag (included in `start.sh` template) |
-| No preview URL appears | There is no preview surface here: publish the entry file with `publish_artifact` and tell the user how to open it |
-| Page not verified | No browser tool here — read the generated HTML and your own console output, and say the page was not visually verified |
-| Background server died / `<defunct>` | Start the server from Bash with `&` and its output sent to a file — do NOT use `subprocess.Popen` from `execute_code` (process becomes zombie when tool-call shell exits) |
-| `ModuleNotFoundError: tools.*` | The upstream SDK modules are not installed; inside `execute_code` the tools of this turn are importable as `from roostbot_tools import <name>` |
+| `start.sh` fails on restart | It is idempotent by design: an answering port is left alone, a stale one is freed with `fuser -k`. Read `server.log` for what actually failed |
+| `ModuleNotFoundError: tools.*` | There are no `tools.*` MCP modules here — `import yfinance` directly |
+| `npm install` fails while building the frontend | Registry egress is blocked. Complex tier is unavailable for this task; fall back to FastAPI + HTML |
+| `get_preview_url` not in the tool list | The deployment has no preview-capable sandbox (see Availability). Deliver `html-report` instead and say so |
+| Playwright `ERR_CONNECTION_REFUSED` | Use `127.0.0.1:PORT` not `localhost` — the sandbox resolves `localhost` to IPv6 (`::1`) first |
+| Background server died / `<defunct>` | Start it from `run_command` with `&` and its output sent to a file — do NOT use `subprocess.Popen` from `execute_code` (the process becomes a zombie when the tool-call shell exits) |
 
 ## Quality Checklist
 
-Before publishing:
+Before calling `get_preview_url`:
 
 **Data & Code**
 - [ ] All data fetched and validated (no empty dataframes or None values)
@@ -720,17 +651,18 @@ Before publishing:
 
 **Verification**
 - [ ] Tier 1: JS syntax check passed (`node --check` on extracted script blocks)
-- [ ] Tier 2: runtime not verified (no browser here) and the delivery message says so
+- [ ] Tier 2: Playwright verification passed (for interactive dashboards with buttons/filters/tabs)
 
-**Serving** (only when the deliverable needs a server at all)
-- [ ] The README names the exact start command and port (default 8050)
-- [ ] That command is idempotent — it works on a first run and on a re-run
-- [ ] Complex tier: the `start.sh` and `Dockerfile` are authored here, not copied
-- [ ] Complex tier: FastAPI includes a `HEAD /` endpoint
+**Serving**
+- [ ] Server binds to `0.0.0.0` (not `127.0.0.1` or `localhost`)
+- [ ] Correct port used (default 8050)
+- [ ] `get_preview_url` records a command that is idempotent, so re-running it after a restart brings the same URL back
+- [ ] Complex tier: `start.sh` copied out of `references/`, and `frontend/dist` rebuilt after any frontend change
+- [ ] Complex tier: FastAPI includes `HEAD /` endpoint (use `server-main.py` template)
 
 **UI Quality**
 - [ ] Theme foundation block included verbatim; only bridge variables (and `pick()` for canvas colors) used — no palette hexes in styles
 - [ ] Renders correctly in **both** light and dark
 - [ ] Responsive layout — no horizontal scroll
 - [ ] Financial numbers properly formatted (currency, %, abbreviations)
-- [ ] The artifact title is descriptive (e.g., "AAPL Stock Dashboard", not "Preview")
+- [ ] Title passed to `get_preview_url` is descriptive (e.g., "AAPL Stock Dashboard", not "Preview")
