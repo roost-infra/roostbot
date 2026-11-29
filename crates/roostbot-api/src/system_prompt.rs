@@ -712,7 +712,10 @@ mod tests {
             Some(identity("风控分析师", "analyst", "先问仓位")),
             Some("## 用户投资画像\n- 风险偏好：稳健\n"),
             Some(runtime),
-            Some("- review: 审代码"),
+            // 技能段只把清单原样前置一行：清单**自带** `## Available Skills` 标题
+            // （见 `SegmentRenderer::Skills` 与 `skills_prompt::render`），所以这里
+            // 的输入必须带上它，否则断言找的是一个渲染器从不产生的字符串。
+            Some("## Available Skills\n- review: 审代码"),
         );
         assert!(text.starts_with(&base()));
         let runtime_at = text.find("## 当前工作区").expect("运行时上下文在");
