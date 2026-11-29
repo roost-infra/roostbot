@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use roostbot_grant::{GrantRequest, GrantResponse, IntrospectRequest, IntrospectResponse};
 use serde_json::json;
+use tracing::Instrument;
 
 use crate::error::GatewayError;
 use crate::grants;
@@ -16,11 +17,19 @@ use crate::state::GatewayState;
 
 /// 组装路由。健康检查不鉴权（compose 的健康检查用它）；内部路由要服务令牌。
 pub fn router(state: GatewayState) -> Router {
+    // RED 中间件：与 api 同一个实现（`MatchedPath` 模板做 route label，真实 id 不进
+    // label）。网关只有三条路由，仍值得有请求量 / 延迟 / 状态码，否则网关出问题时
+    // 只能从 api 的日志反推。
+    let telemetry = state.telemetry.clone();
     Router::new()
         .route("/health", get(health))
         .route("/internal/v1/grants", post(issue_grant))
         .route("/internal/v1/grants/introspect", post(introspect))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            telemetry,
+            roostbot_telemetry::http::track,
+        ))
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -33,9 +42,24 @@ async fn issue_grant(
     Json(request): Json<GrantRequest>,
 ) -> Result<Json<GrantResponse>, GatewayError> {
     authorize(&state, &headers)?;
-    Ok(Json(grants::issue(&state, request).await?))
+    // 业务 span：`http.request → gateway.issue_grant → gateway.vault → db.query`
+    // （见 docs/design/observability.md §8）。真实 id 只进 span 字段，不进 metric label。
+    let span = tracing::info_span!(
+        "gateway.issue_grant",
+        user_id = %request.user_id,
+        bot_id = request.bot_id.as_deref().unwrap_or(""),
+        workspace_id = request.workspace_id.as_deref().unwrap_or(""),
+        run_id = request.run_id.as_deref().unwrap_or(""),
+        computer_id = request.computer_id.as_deref().unwrap_or(""),
+    );
+    let response = grants::issue(&state, request).instrument(span).await?;
+    Ok(Json(response))
 }
 
+/// 校验 grant（`POST /internal/v1/grants/introspect`）。
+///
+/// 服务令牌已经过了 [`authorize`]；token 本身是凭据，**不进 span 字段**。
+#[tracing::instrument(name = "gateway.introspect", skip_all)]
 async fn introspect(
     State(state): State<GatewayState>,
     headers: HeaderMap,

@@ -202,6 +202,11 @@ struct Raw {
     /// 正文 delta 的到达偏移（毫秒）。逐帧记录，量级是"一回合的增量数"。
     delta_offsets_ms: Vec<u64>,
     chars: u64,
+    /// 真正执行过的工具调用次数（`TimedTool` 每包一次 `Tool::call` 记一次）。
+    ///
+    /// 口径：**进过工具实现**的调用；引擎找不到工具 / 审批拒绝等没走到
+    /// `Tool::call` 的不会计入。与 `tool_ms` 同源，所以"有耗时没次数"不可能出现。
+    tool_calls: u64,
     model: Duration,
     tool: Duration,
     persist: Duration,
@@ -223,6 +228,7 @@ impl MetricsRecorder {
                 first_frame: None,
                 delta_offsets_ms: Vec::new(),
                 chars: 0,
+                tool_calls: 0,
                 model: Duration::ZERO,
                 tool: Duration::ZERO,
                 persist: Duration::ZERO,
@@ -257,6 +263,18 @@ impl MetricsRecorder {
     pub fn add_tool_time(&self, elapsed: Duration) {
         let mut raw = self.raw.lock().expect("指标锁未被毒化");
         raw.tool = raw.tool.saturating_add(elapsed);
+    }
+
+    /// 记一次工具调用（`TimedTool` 用）：`Tool::call` 进一次就记一次，失败也算。
+    pub fn record_tool_call(&self) {
+        let mut raw = self.raw.lock().expect("指标锁未被毒化");
+        raw.tool_calls = raw.tool_calls.saturating_add(1);
+    }
+
+    /// 本回合已执行的工具调用次数（`turn_tool_calls` 的数据源）。
+    #[must_use]
+    pub fn tool_calls(&self) -> u64 {
+        self.raw.lock().expect("指标锁未被毒化").tool_calls
     }
 
     /// 累加一次批量落库的墙钟（writer 用）。
@@ -456,6 +474,7 @@ impl Tool for TimedTool {
         let started = Instant::now();
         let result = self.inner.call(ctx, args).await;
         self.recorder.add_tool_time(started.elapsed());
+        self.recorder.record_tool_call();
         result
     }
 }
@@ -699,6 +718,12 @@ mod tests {
             metrics.tool_ms >= 15,
             "20ms 的工具调用必须被记进 tool_ms: {metrics:?}"
         );
+        // 失败/成功都算一次；这里只验证装饰器确实在 `Tool::call` 入口记了数。
+        assert_eq!(recorder.tool_calls(), 1, "一次调用只记一次");
+        tool.call(&ctx, serde_json::json!({}))
+            .await
+            .expect("工具成功");
+        assert_eq!(recorder.tool_calls(), 2, "两次调用累计两次");
     }
 
     /// tracing 捕获器：把格式化后的日志写进共享缓冲。

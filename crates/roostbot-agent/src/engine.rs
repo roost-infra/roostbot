@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
+use tracing::Instrument;
+
+use roostbot_telemetry::Telemetry;
 
 use crate::cancel::{CancelReason, Cancellation};
 use crate::compression::ContextCompression;
@@ -249,6 +252,8 @@ pub struct Engine {
     inbox: Option<Arc<dyn AgentInbox>>,
     /// 续跑开头要补结果的工具调用（审批作答后）。空 = 与接入前完全一样。
     resume_calls: Vec<ResumeCall>,
+    /// 指标句柄。默认 [`Telemetry::disabled`]：未接入时所有打点都是 no-op。
+    telemetry: Telemetry,
 }
 
 impl std::fmt::Debug for Engine {
@@ -261,6 +266,7 @@ impl std::fmt::Debug for Engine {
             .field("tool_timeout", &self.tool_timeout)
             .field("max_model_retries", &self.max_model_retries)
             .field("retry_base_delay", &self.retry_base_delay)
+            .field("telemetry_enabled", &self.telemetry.enabled())
             .finish_non_exhaustive()
     }
 }
@@ -285,7 +291,25 @@ impl Engine {
             compression: None,
             inbox: None,
             resume_calls: Vec::new(),
+            telemetry: Telemetry::disabled(),
         }
+    }
+
+    /// 接入指标句柄（`AppState::telemetry`）。
+    ///
+    /// 默认 [`Telemetry::disabled`]：**不接也能跑**，所有打点退化成一次
+    /// `Option` 判断。只加观测，不改循环语义。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// 模型标签：provider 的 `model_id`，未知时退化成 `"unknown"`。
+    ///
+    /// 只用于 span 字段与指标 label，**不进请求**。
+    fn model_label(&self) -> &str {
+        self.model.label().unwrap_or("unknown")
     }
 
     #[must_use]
@@ -808,6 +832,7 @@ impl Engine {
                 let name = call.name.clone();
                 let args = call.args.clone();
                 let timeout = self.tool_timeout;
+                let telemetry = self.telemetry.clone();
 
                 // 关键：permit 在**调度侧**按调用顺序获取，再移进 task。
                 // 这样串行工具的先后由本循环决定，而不是由 tokio 的任务调度决定。
@@ -839,7 +864,7 @@ impl Engine {
 
                 let handle = tokio::spawn(async move {
                     let _permit = permit;
-                    execute_tool(tool, name, &tool_ctx, args, timeout).await
+                    execute_tool(tool, name, &tool_ctx, args, timeout, &telemetry).await
                 });
                 dispatched.push_back(DispatchedTool { call, handle });
             }
@@ -973,7 +998,12 @@ impl Engine {
             let mut streamed_reasoning = String::new();
             let mut emitted_delta = false;
 
+            // `model.call` span：一次**尝试**一个 span（重试是新的上游请求），
+            // 与 `run`（API 层）/ `tool.call` 嵌套。字段只有有限取值：
+            // `model` 是 provider 的 model_id，`attempt` 是递增序号。
             let result = {
+                let model = self.model_label();
+                let span = tracing::info_span!("model.call", model = %model, attempt = attempt);
                 let mut sink = |piece: StreamPiece| {
                     emitted_delta = true;
                     match piece {
@@ -987,7 +1017,7 @@ impl Engine {
                         }
                     }
                 };
-                self.model.stream(request, &mut sink).await
+                self.model.stream(request, &mut sink).instrument(span).await
             };
 
             match result {
@@ -1012,6 +1042,10 @@ impl Engine {
                     }
 
                     let delay = retry_delay(self.retry_base_delay, attempt);
+                    // `reason` 只取 [`ModelError::retry_reason`] 的有限集合，
+                    // 不是错误原文（后者是上游自由文本，不能当 label）。
+                    self.telemetry
+                        .model_retry(self.model_label(), err.retry_reason());
                     tracing::warn!(
                         attempts = attempt.saturating_add(1),
                         error = %err,
@@ -1223,6 +1257,7 @@ impl Engine {
                 &tool_ctx,
                 call.args.clone(),
                 self.tool_timeout,
+                &self.telemetry,
             );
             let joined = if self.cancellation.is_some() {
                 tokio::select! {
@@ -1346,11 +1381,38 @@ fn abort_all(dispatched: &VecDeque<DispatchedTool>) {
 
 /// 在闸门内真正跑一个工具：工具面外的调用与超时都在这里收口。
 ///
-/// "不在本步工具面内"是**工具结果**而不是回合错误：模型可能保留着上一步的工具名，
-/// 让它看到错误并自己纠正，比直接中断回合更有用（不变量 2）。
+/// 这里是引擎调工具的**唯一出口**，也是 `tool.call` span 与工具指标的**唯一**
+/// 打点处：每次调用都落 `tool_calls_total{tool,ok}` 与 `tool_duration_seconds{tool}`；
+/// `ToolError::Timeout` 额外落 `tool_timeouts_total{tool}`。`tool` label 取
+/// **注册名**（工具面外的调用记 `unknown`），因为指标 label 不能来自模型自由文本。
 async fn execute_tool(
     tool: Option<Arc<dyn Tool>>,
     name: String,
+    ctx: &ToolCtx,
+    args: serde_json::Value,
+    timeout: Duration,
+    telemetry: &Telemetry,
+) -> Result<ToolOutput, ToolError> {
+    // 真工具走注册名（低基数）；工具面外的调用记 `unknown`，不把模型给的
+    // 任意字符串写进 span/metric label。
+    let label = tool.as_ref().map_or("unknown", |_| name.as_str());
+    let span = tracing::info_span!("tool.call", tool = %label);
+    let started = Instant::now();
+    let result = execute_tool_inner(tool, &name, ctx, args, timeout)
+        .instrument(span)
+        .await;
+    telemetry.tool_call(label, result.is_ok());
+    telemetry.tool_duration(label, started.elapsed().as_secs_f64());
+    if matches!(&result, Err(ToolError::Timeout)) {
+        telemetry.tool_timeout(label);
+    }
+    result
+}
+
+/// [`execute_tool`] 的主体：只管工具面与超时，不带观测。
+async fn execute_tool_inner(
+    tool: Option<Arc<dyn Tool>>,
+    name: &str,
     ctx: &ToolCtx,
     args: serde_json::Value,
     timeout: Duration,

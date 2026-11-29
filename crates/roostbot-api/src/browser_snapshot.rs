@@ -163,8 +163,15 @@ pub async fn sync(
         state.mcp_discovery.discover(&endpoint, ""),
     )
     .await
-    .map_err(|_| BrowserSnapshotError::Timeout)?;
-    let tools = discovery.map_err(|err| BrowserSnapshotError::Discovery(err.to_string()))?;
+    .map_err(|_| {
+        // 内置浏览器 MCP 的发现失败：`mcp_discovery_failures_total{server="browser"}`。
+        state.telemetry.mcp_discovery_failure("browser");
+        BrowserSnapshotError::Timeout
+    })?;
+    let tools = discovery.map_err(|err| {
+        state.telemetry.mcp_discovery_failure("browser");
+        BrowserSnapshotError::Discovery(err.to_string())
+    })?;
     if tools.is_empty() {
         // 一个工具都没有：不写"已同步"的空快照（否则下次不再重试）。
         return Err(BrowserSnapshotError::Discovery(

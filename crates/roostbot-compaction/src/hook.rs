@@ -13,6 +13,8 @@ use roostbot_agent::compression::{
     CompactionHeader, CompactionStrategy, CompressionReport, ContextCompression,
 };
 use roostbot_agent::message::{Message, Role, summary_message};
+use roostbot_telemetry::Telemetry;
+use tracing::Instrument;
 
 use crate::{
     CompactionMode, CompactionRequest, Compactor, TokenBudget, compact_to_budget,
@@ -38,6 +40,8 @@ pub struct CompressionHook<C: Compactor> {
     budget: TokenBudget,
     compactor: C,
     timeout: Duration,
+    /// 压缩指标 / span 的出口；默认 disabled（测试零依赖）。
+    telemetry: Telemetry,
 }
 
 impl<C: Compactor> CompressionHook<C> {
@@ -47,6 +51,7 @@ impl<C: Compactor> CompressionHook<C> {
             budget,
             compactor,
             timeout: DEFAULT_COMPACTION_TIMEOUT,
+            telemetry: Telemetry::disabled(),
         }
     }
 
@@ -54,6 +59,13 @@ impl<C: Compactor> CompressionHook<C> {
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// 接上指标句柄（`spawn_run` 的构造点用；`disabled` 时全部 no-op）。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = telemetry;
         self
     }
 
@@ -77,6 +89,40 @@ impl<C: Compactor + 'static> ContextCompression for CompressionHook<C> {
     }
 
     async fn compress(
+        &self,
+        messages: &mut Vec<Message>,
+        header: &CompactionHeader,
+    ) -> Option<CompressionReport> {
+        // `compaction` span 覆盖"估算 → 摘要模型调用（可能 60s）→ 预算兜底"整段，
+        // 是 `run` span 的子 span（`model.call` 由 agent 层在摘要调用上再套一层）。
+        // 字段在拿到账本后回填；耗时就是 span 的时长。
+        let span = tracing::info_span!(
+            "compaction",
+            strategy = tracing::field::Empty,
+            tokens_before = tracing::field::Empty,
+            tokens_after = tracing::field::Empty,
+        );
+        let report = self
+            .compress_inner(messages, header)
+            .instrument(span.clone())
+            .await;
+        if let Some(report) = &report {
+            span.record("strategy", report.strategy.as_str());
+            span.record("tokens_before", report.tokens_before);
+            span.record("tokens_after", report.tokens_after);
+            // 指标：每发生一次真压缩记一次；`context_tokens_after_compaction`
+            // 与账本里的 `tokens_after` 同源（估算 token，不是 provider 计量）。
+            self.telemetry.compaction(report.strategy.as_str());
+            self.telemetry
+                .context_tokens_after_compaction(u64::from(report.tokens_after));
+        }
+        report
+    }
+}
+
+impl<C: Compactor> CompressionHook<C> {
+    /// `compress` 的本体（span / 指标由上面的 trait 实现统一包住）。
+    async fn compress_inner(
         &self,
         messages: &mut Vec<Message>,
         header: &CompactionHeader,
