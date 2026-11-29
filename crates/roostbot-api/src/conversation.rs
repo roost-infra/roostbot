@@ -1130,11 +1130,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 核心工具（自唤醒 / 状态 / 知识 / 房间 / 制品 / 交付）：能力缺失的一族不注册。
         let agent_deps = crate::agent_tools::deps(&state, thread_id).await;
         // 交付工具的后端：工作区文件面（`data_files`）与端口预览（`get_preview_url`）。
-        // 文件面装配失败时 `show_widget` 仍可用（只给内联 HTML 一条路），
-        // 预览能力缺失时 `get_preview_url` 整个不注册——两者都由 `with_widget_tools`
-        // 按 `Option` 决定，这里只负责如实传入。
-        let mut widget = roostbot_tools::WidgetToolDeps::new(agent_deps.user_id.clone())
-            .with_preview(Arc::new(crate::agent_tools::ApiPreview::new(state.clone())));
+        // 文件面装配失败时 `show_widget` 仍可用（只给内联 HTML 一条路）；
+        // 预览能力缺失时 `get_preview_url` **整个不注册**——注册一个必然失败的工具
+        // 只会让模型反复重试。能力判定按 provider 是否声明 `preview()`：本地 / daytona
+        // 都是 `None`，所以那些部署里模型看不到这个工具。
+        let mut widget = roostbot_tools::WidgetToolDeps::new(agent_deps.user_id.clone());
+        if let Some(preview) = crate::agent_tools::preview_service(&state) {
+            widget = widget.with_preview(preview);
+        }
         if let Some(fs) = turn_fs {
             widget = widget.with_fs(fs);
         }

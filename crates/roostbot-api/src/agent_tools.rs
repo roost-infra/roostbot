@@ -682,6 +682,17 @@ impl ApiPreview {
     }
 }
 
+/// 本部署的预览能力；不支持时返回 `None`，调用方据此**不注册** `get_preview_url`。
+///
+/// 判据是 provider 是否声明了 `preview()`（docker 有、daytona / local 当前都是
+/// `None`），而不是"这个端口有没有映射"——后者是调用时的事实，前者是部署的能力。
+/// 注册一个必然失败的工具只会让模型反复重试，所以这里就把能力问清楚。
+pub(crate) fn preview_service(state: &AppState) -> Option<Arc<dyn roostbot_tools::PreviewService>> {
+    let provider = crate::sandbox::require(state).ok()?;
+    provider.preview()?;
+    Some(Arc::new(ApiPreview::new(state.clone())))
+}
+
 #[async_trait::async_trait]
 impl roostbot_tools::PreviewService for ApiPreview {
     async fn preview_url(

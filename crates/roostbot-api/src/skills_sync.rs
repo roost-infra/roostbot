@@ -549,8 +549,61 @@ fn prune_extra_files(
 ///
 /// [`read_dir_files`] 有上界（≤ `MAX_SKILL_FILES` 个文件 / 合计 ≤ `MAX_SKILL_BYTES`），
 /// 超限时返回空 map —— 那一定与期望不等，于是按需要重写，正好把多余的东西 prune 掉。
+///
+/// 两个判据缺一不可：`read_dir_files` **故意**跳过 `__pycache__` / `.git*`（发现在跑
+/// 解释器的工作区里，编译缓存不是技能内容），所以它单独回答不了"这棵目录干净吗"——
+/// 一个只多了 `scripts/__pycache__/x.pyc` 的目录会与期望相等，同步于是报 unchanged，
+/// [`prune_extra_files`] 永远不会被调用。`has_unexpected_entries` 用**不过滤**的遍历
+/// 补上另一半：被过滤掉的东西也算多余。
 fn skill_dir_matches(target: &Path, files: &BTreeMap<String, String>) -> bool {
-    target.is_dir() && read_dir_files(target).is_ok_and(|actual| actual == *files)
+    target.is_dir()
+        && read_dir_files(target).is_ok_and(|actual| actual == *files)
+        && !has_unexpected_entries(target, files)
+}
+
+/// 目录里有没有**期望之外**的条目（含 `read_dir_files_into` 会跳过的那些）。
+///
+/// 只回答"干净 / 不干净"，不读内容：命中第一条多余项就返回。与
+/// `read_dir_files_into` 的唯一区别是**不过滤**——过滤是发现语义，判干净时它会给
+/// 出错误的乐观答案。
+fn has_unexpected_entries(dir: &Path, expected: &BTreeMap<String, String>) -> bool {
+    // 期望文件数 + 一个宽裕的余量：走到这个数说明"多得多"，不必走完。
+    let budget = expected.len() + usize::try_from(MAX_SKILL_FILES).unwrap_or(usize::MAX);
+    let mut visited = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            visited += 1;
+            if visited > budget {
+                return true;
+            }
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                return true;
+            };
+            if kind.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(dir) else {
+                return true;
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !expected.contains_key(&rel) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// lock 条目是不是平台内置（物化写进去的）。
@@ -1762,6 +1815,65 @@ mod tests {
             lock.skills["morning-note"].source_type,
             SOURCE_TYPE_PLATFORM
         );
+    }
+
+    /// 被 `read_dir_files` 过滤掉的东西也算"目录不干净"。
+    ///
+    /// 发现流程故意跳过 `__pycache__` / `.git*`（在跑解释器的工作区里，编译缓存不是
+    /// 技能内容）。但判"与期望一致"时如果也跳过它们，一个只多了
+    /// `scripts/__pycache__/x.pyc` 的平台目录就会与期望相等，同步报 unchanged，
+    /// `prune_extra_files` 永远不跑——垃圾永久留在 `.agents/skills/<pack>/` 里。
+    #[tokio::test]
+    async fn filtered_extra_entries_still_count_as_dirty() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+
+        // 干净目录：二次同步是 no-op（这条同时钉住上面那条判据没有把大家都变成脏的）。
+        let second = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(second.platform_written.is_empty(), "{second:?}");
+
+        // 只在随包脚本旁边塞一个字节码缓存，期望文件一个都没动。
+        let packed = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .find(|skill| {
+                skill
+                    .files
+                    .iter()
+                    .any(|(path, _)| path.starts_with("scripts/"))
+            })
+            .expect("要有带 scripts/ 的平台技能");
+        let cache = skills_dir(&root(&temp))
+            .join(packed.name)
+            .join("scripts/__pycache__");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("stale.pyc"), b"not a skill").unwrap();
+
+        let third = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(
+            third
+                .platform_written
+                .iter()
+                .any(|name| name == packed.name),
+            "多了 __pycache__ 也要重写并 prune: {third:?}"
+        );
+        assert!(
+            !cache.exists(),
+            "__pycache__ 应当被 prune 掉: {}",
+            cache.display()
+        );
+        // prune 之后回到干净状态，再同步一次又是 no-op。
+        let fourth = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(fourth.platform_written.is_empty(), "{fourth:?}");
     }
 
     /// 文件工具层：清单里的平台目录拒绝 write / remove；用户目录不受这条拒绝影响。

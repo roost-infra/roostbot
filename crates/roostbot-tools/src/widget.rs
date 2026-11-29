@@ -230,7 +230,13 @@ impl Tool for ShowWidget {
             .map(str::to_owned);
         // `widget_` 前缀是前端建 id 的依据（`widgetId = "widget-" + artifactId` 的
         // 历史形状保持一致：前端会把下划线换成连字符再拼，见 `handleHtmlWidget`）。
-        let artifact_id = format!("widget_{}", &Uuid::now_v7().simple().to_string()[..8]);
+        //
+        // 取 simple 串的**后** 8 位：UUIDv7 的前 48 位是毫秒时间戳，只留前 8 位等于
+        // 把时间戳截到 65.536 秒一格——同一分钟里生成的两个 widget 会拿到同一个 id，
+        // 前端把第二个判成重复事件**直接丢掉**。后 62 位才是随机的，取尾巴 8 位
+        // （32 bit）在同一回合的十几个 widget 之间足够，也不必给 `uuid` 加 `v4` 特性。
+        let uuid = Uuid::now_v7().simple().to_string();
+        let artifact_id = format!("widget_{}", &uuid[uuid.len() - 8..]);
 
         let mut payload = json!({
             "type": HTML_WIDGET_ARTIFACT,
@@ -665,9 +671,15 @@ impl Tool for GetPreviewUrl {
     }
 }
 
-/// 把应用内路径规范化成以 `/` 开头、没有 `..`、没有查询串以外的花样的相对路径。
+/// 把应用内路径规范化成以 `/` 开头、没有 `..` 的相对路径。
 ///
 /// 只做**词法**规范化，不请求这个地址：工具不验证路径是否存在，那是服务端的事。
+///
+/// 路径段与查询串分开处理。**查询串与片段原样保留**（不做百分号解码）：那里
+/// `%26` 与 `&` 是两种不同的东西，整体解码会把 `/dash?label=A%26B` 变成
+/// `label=A&B`——一个用户没写的双参数查询；`%23` 解码成 `#` 更会把后半段变成
+/// 片段。路径段本身也原样保留转义，只有**判断是不是 `.` / `..` / 空段**时才解码，
+/// 所以 `%2E%2E` 这种写法同样收敛得住，输出仍是用户写的那份转义。
 fn normalize_app_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -677,17 +689,21 @@ fn normalize_app_path(raw: &str) -> Option<String> {
     if trimmed.contains("://") {
         return None;
     }
-    let decoded = percent_decode(trimmed);
-    // 去掉查询串之前先把路径段规整：`..` 弹掉上一段（标准路径语义），空段与 `.`
-    // 丢弃。输出的路径因此总是从根重新拼出来的，带不出应用的根。
-    let (path_part, query) = match decoded.split_once('?') {
+    // 先按 `?` / `#` 切开，只规范化路径部分；其余原样拼回去。
+    let (before_fragment, fragment) = match trimmed.split_once('#') {
+        Some((head, fragment)) => (head, Some(fragment)),
+        None => (trimmed, None),
+    };
+    let (path_part, query) = match before_fragment.split_once('?') {
         Some((path, query)) => (path, Some(query)),
-        None => (decoded.as_str(), None),
+        None => (before_fragment, None),
     };
     let mut segments: Vec<&str> = Vec::new();
     for segment in path_part.split('/') {
         let segment = segment.trim();
-        match segment {
+        // 判定用解码后的值（`%2E%2E` 也是 `..`），输出用原文。
+        let decoded = percent_decode(segment);
+        match decoded.as_str() {
             "" | "." => {}
             ".." => {
                 segments.pop();
@@ -699,6 +715,10 @@ fn normalize_app_path(raw: &str) -> Option<String> {
     if let Some(query) = query {
         path.push('?');
         path.push_str(query);
+    }
+    if let Some(fragment) = fragment {
+        path.push('#');
+        path.push_str(fragment);
     }
     Some(path)
 }
@@ -751,10 +771,47 @@ mod tests {
             Some("/board?x=1")
         );
         assert_eq!(normalize_app_path("board").as_deref(), Some("/board"));
-        assert_eq!(normalize_app_path("%2Fboard").as_deref(), Some("/board"));
+        // `%2F` 是**编码过的**斜杠，解码它会凭空多出一级路径，所以原样保留。
+        assert_eq!(normalize_app_path("%2Fboard").as_deref(), Some("/%2Fboard"));
+        // 转义过的 `..` 同样收敛得住。
+        assert_eq!(normalize_app_path("/a/%2E%2E/b").as_deref(), Some("/b"));
         // 绝对 URL 不是"应用内路径"。
         assert_eq!(normalize_app_path("https://example.com/app"), None);
         assert_eq!(normalize_app_path("   "), None);
+    }
+
+    /// 查询串与片段不做解码：`%26` 是值里的字面 `&`，解码它就变成了两个参数；
+    /// `%23` 解码成 `#` 会把后半段变成片段。
+    #[test]
+    fn query_and_fragment_keep_their_escaping() {
+        assert_eq!(
+            normalize_app_path("/dashboard?label=A%26B").as_deref(),
+            Some("/dashboard?label=A%26B")
+        );
+        assert_eq!(
+            normalize_app_path("/dashboard?q=a%23b").as_deref(),
+            Some("/dashboard?q=a%23b")
+        );
+        // 片段也原样保留。
+        assert_eq!(
+            normalize_app_path("/report#section%202").as_deref(),
+            Some("/report#section%202")
+        );
+    }
+
+    /// widget 的 artifact id 必须真的互不相同：取 UUIDv7 前 8 位等于把毫秒时间戳
+    /// 截到 65.536 秒一格，同一分钟的两个 widget 会撞成同一个 id，前端把第二个
+    /// 当重复事件丢掉。这条钉住"连续生成也各不相同"。
+    #[test]
+    fn widget_artifact_ids_do_not_collide() {
+        // 同一毫秒内连续生成，模拟一个回合里连着画好几张图。
+        let ids: std::collections::BTreeSet<String> = (0..256)
+            .map(|_| {
+                let uuid = Uuid::now_v7().simple().to_string();
+                format!("widget_{}", &uuid[uuid.len() - 8..])
+            })
+            .collect();
+        assert_eq!(ids.len(), 256, "256 个 id 必须互不相同");
     }
 
     #[test]
