@@ -23,7 +23,7 @@ pi-mono 和我们是**同一个问题的两个答案**：它把"agent 会话"做
 |---|---|---|---|---|---|
 | 1 | **durable** | 提交先于展示；任务 = 每 phase 一 checkpoint 的持久状态机；open 时把 `running` 翻回 `pending` 并计重启次数 | items 是真相 + FrameBus 可丢弃；**run 无恢复语义**，崩溃即永久 409 | 🔴 **必须学**（只学恢复与任务记录，不学它的 Session 内核） | 中：迁移 + 一个 worker 侧 reaper + 任务表 |
 | 2 | **env** | 一个 4.4k 行 Rust 守护进程 + 173 行帧协议，SSH 部署，一份语义覆盖 Linux/macOS/Windows/Termux | 4 个 provider 共 4.6k 行，语义各自漂移；**没有 SSH/自有机器 provider** | 🔴 **值得学**（分两步：先 conformance，再 daemon） | 中高：协议 + 部署；可先只抄测试 |
-| 3 | **codemode** | QuickJS-WASM，能力上限 = 只能调注入工具；声明渲染成 TS 塞进**一个**工具描述 | `roostbot-code-mode` 是 105 行死代码；真实现是 `code_exec.rs` 2727 行 | 🟡 **部分学**：删死抽象、抄 `store/load` 与声明渲染 | 低 |
+| 3 | **codemode** | QuickJS-WASM，能力上限 = 只能调注入工具；声明渲染成 TS 塞进**一个**工具描述 | 曾有一个 105 行的 code-mode 骨架 crate（无依赖，已删除）；真实现是 `code_exec.rs` 2727 行 | 🟡 **部分学**：删死抽象、抄 `store/load` 与声明渲染 | 低 |
 | 4 | **chord** | 7.1 万行跨进程对象运行时（contracts/documents/derives/jobs/links/reload） | 无对应物；FrameBus 是单向帧总线 | 🟢 **不学运行时**，只抄 2 个工具函数 | 低 |
 | 5 | **agent** | AgentMessage/LlmMessage 分离；transcript 拥有 system prompt 与工具声明，差异写回 system message | 6 钩子中间件 + `TurnCtx`；前缀指纹做得比它好 | 🟡 **抄 2 条**：`prepareRequest` 与工具声明 diff | 低中 |
 | 6 | **ai** | provider（目录+鉴权+流）= 运行时单位；API 实现（wire）分离；43 个 provider 目录 | `models.json` + 1 个 OpenAI 兼容适配器 | 🟡 **抄 schema 不抄规模** | 低（现在），高（若真接 43 家） |
@@ -290,13 +290,13 @@ docker/daytona 都答不了"用户自己的 GPU 机器"这一题，pi-env 恰好
 
 ### 4.2 我们的现状
 
-**我们有两套，其中一套是死的。**
+**曾经有两套，其中一套是死的（已在 issue #75 删除）。**
 
-**死的那套：`crates/roostbot-code-mode`（105 行）。** 它定义：
+**死的那套：一个 105 行的 code-mode 骨架 crate。** 它定义：
 `CodeRuntime` trait、`ScriptRequest`、`ScriptResult`、`ScriptLanguage{JavaScript,Python}`，
 以及一个永远返回 `Unavailable` 的 `UnavailableRuntime`，注释写着
 "等确定 V8 还是远端沙箱之后再填"。**全仓没有任何 crate 依赖它**——
-它只是 `Cargo.toml` 里的 workspace 成员和 `[workspace.dependencies]` 的一行。
+它当时只是 `Cargo.toml` 里的 workspace 成员和 `[workspace.dependencies]` 的一行。
 
 **活的那套：`crates/roostbot-tools/src/code_exec.rs`（2727 行）+ `docs/contracts/ptc.md`。**
 它是真的（Python 在沙箱里跑、capabilities 前置审批、产物回传）：
@@ -329,8 +329,8 @@ docker/daytona 都答不了"用户自己的 GPU 机器"这一题，pi-env 恰好
 ### 4.3 值不值得学
 
 **部分值得。** 最该做的其实不是"学 pi"，而是**处理我们自己的死代码**：
-`roostbot-code-mode` 要么删掉，要么让它成为 `code_exec.rs` 的真实 seam。
-现状是最坏的：一个 trait 声明了 `CodeRuntime`，真实现却绕过它直接长在 tools 里，
+那套骨架要么删掉，要么让它成为 `code_exec.rs` 的真实 seam；#75 选择了删除。
+删除前是最坏的：一个 trait 声明了 `CodeRuntime`，真实现却绕过它直接长在 tools 里，
 下一个人会以为"改运行时只要实现这个 trait"——然后发现没有任何人调用它。
 
 ### 4.4 issue 草案
@@ -839,13 +839,13 @@ list → stop → resume → exec 失败语义），断言**结果等价**；把
 
 ---
 
-### #6 `chore(code-mode): 删除或接线 roostbot-code-mode`
+### #6 `chore(code-mode): 删除或接线 code-mode 骨架`（已删除，见 #75）
 
-**问题**：`crates/roostbot-code-mode` 105 行，定义 `CodeRuntime` trait + 永远返回
+**问题**：一个 105 行的 code-mode 骨架 crate（已删除，见 #75），定义 `CodeRuntime` trait + 永远返回
 `Unavailable` 的 `UnavailableRuntime`，**全仓无任何 crate 依赖**（只是 workspace 成员）；
 真实现是 `crates/roostbot-tools/src/code_exec.rs` 2727 行，完全绕过这个 trait。
 
-**方案（二选一，倾向 A）**：
+**方案（二选一，倾向 A；已按 A 完成，见 #75）**：
 A. **删除** crate，在 `code_exec.rs` 顶部写一段注释说明"为什么没有 trait 抽象"
    （因为 Python-in-sandbox 的重心在 capabilities 与产物回传，不在运行时切换）。
 B. 让 `code_exec` 实现 `CodeRuntime`，并让 `ScriptRequest.tools` 真正驱动
@@ -1026,7 +1026,7 @@ grep -n "pub async fn finalize" crates/roostbot-db/src/repo/runs.rs        # 129
 grep -rn "RunRepo::finalize" crates/                                      # 唯一调用点在 pg.rs:230
 grep -n "locked_at < now()" crates/roostbot-db/src/repo/jobs.rs            # 已有的租约模式
 grep -n "if !args.is_object" crates/roostbot-api/src/mcp_presets.rs        # MCP 只查对象
-grep -rn "roostbot-code-mode" --include=Cargo.toml .                       # 无人依赖
+grep -n "pub struct ExecuteCode" crates/roostbot-tools/src/code_exec.rs    # 唯一入口（#75）
 wc -l crates/roostbot-sandbox/src/*.rs                                     # 4615 行 / 4 个 provider
 ```
 
