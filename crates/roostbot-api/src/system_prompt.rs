@@ -672,10 +672,7 @@ mod tests {
         assert!(first.starts_with("sha256:"));
         assert_eq!(first.len(), "sha256:".len() + 64);
         // 段内容 / 适用角色 / 顺序都在指纹里：任一处改动都会换 hash。
-        let fingerprints: Vec<&str> = SEGMENTS
-            .iter()
-            .map(|segment| segment.fingerprint())
-            .collect();
+        let fingerprints: Vec<&str> = SEGMENTS.iter().map(PromptSegment::fingerprint).collect();
         assert!(fingerprints.iter().all(|text| !text.is_empty()));
         assert!(
             SEGMENTS
