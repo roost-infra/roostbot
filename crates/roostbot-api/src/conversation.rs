@@ -158,7 +158,7 @@ pub(crate) async fn record_thread_event(
 ///
 /// 角色名存在 `settings.metadata.subagent.role`（spawn 时写入），正文来自
 /// 编在二进制里的角色目录；两者分开是为了"改角色目录不需要改线程数据"。
-fn subagent_role_prompt(thread: &Thread) -> Option<&'static str> {
+fn subagent_role_prompt(thread: &roostbot_protocol::Thread) -> Option<&'static str> {
     let role = thread
         .settings
         .metadata
@@ -172,7 +172,7 @@ fn subagent_role_prompt(thread: &Thread) -> Option<&'static str> {
 }
 
 /// 这条线程的**独立工作目录**（issue #190 第 5 条）。空 / 非子代理 → `None`。
-fn subagent_work_dir(thread: &Thread) -> Option<String> {
+fn subagent_work_dir(thread: &roostbot_protocol::Thread) -> Option<String> {
     let dir = thread
         .settings
         .metadata
@@ -934,9 +934,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     );
     // issue #190 第 4 条：角色预设只在**更窄**的方向上生效（白名单相交、黑名单并集，
     // 见 `TurnTools::with_role`）。角色什么都没写时返回原快照，一个字节都不改。
-    let turn_tools = match role {
-        Some(role) => turn_tools.with_role(role),
-        None => turn_tools,
+    let turn_tools = if let Some(role) = role {
+        turn_tools.with_role(role)
+    } else {
+        turn_tools
     };
     if let Some(grant) = &grant {
         tracing::info!(
@@ -975,12 +976,12 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // 角色预载技能（issue #190 第 4 条）：并进这一回合的技能白名单，技能清单与
     // `.agents/skills` 因此都包含它们。空白名单 = 全部技能（v1 兼容语义），此时
     // 预载是 no-op —— 往里塞名字会把"全部"意外收窄成"只有这几个"。
-    if let Some(role) = role {
-        if !bot_skills.is_empty() {
-            for skill in &role.skills {
-                if !bot_skills.iter().any(|existing| existing == skill) {
-                    bot_skills.push(skill.clone());
-                }
+    if let Some(role) = role
+        && !bot_skills.is_empty()
+    {
+        for skill in &role.skills {
+            if !bot_skills.iter().any(|existing| existing == skill) {
+                bot_skills.push(skill.clone());
             }
         }
     }
@@ -1762,7 +1763,7 @@ async fn turn_workspace_fs(
     // `.agents/*` 挂载点仍挂宿主（记忆/技能是控制面的数据，不在沙箱里）。
     // issue #190 第 5 条：子代理的默认后端下移到它自己的目录（`.subagents/<name>`），
     // 父线程的目录因此不会被混写；`.agents/*` 三个挂载点仍然挂工作区级。
-    let sub_dir = subagent_work_dir(thread);
+    let sub_dir = subagent_work_dir(&thread);
     match workspace_composite_fs_in(
         state,
         &principal,
@@ -2052,6 +2053,8 @@ mod tests {
                 provider: "test".to_owned(),
                 model_key: "test-model".to_owned(),
                 fallbacks: Vec::new(),
+                // 这条测试路径是普通线程（不是子代理）：没有角色预设。
+                role: None,
             },
         );
     }

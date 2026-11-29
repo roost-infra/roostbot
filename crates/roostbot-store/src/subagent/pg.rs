@@ -370,7 +370,7 @@ impl SubAgentStore for PgSubAgentStore {
         let constraints = write.constraints.map(json_strings);
         let report = write
             .report
-            .map(|report| serde_json::to_value(report).unwrap_or_else(|_| serde_json::Value::Null));
+            .map(|report| serde_json::to_value(report).unwrap_or(serde_json::Value::Null));
         sqlx::query(
             "insert into subagent_checkpoints \
              (name, turn_id, item_seq, artifacts, report, goal, constraints) \

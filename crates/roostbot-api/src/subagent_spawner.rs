@@ -443,7 +443,7 @@ impl RealSubAgentSpawner {
         if existing.is_some() {
             return;
         }
-        let report = roostbot_core::SubAgentReport::new(text.unwrap_or("（没有结论）").to_owned())
+        let report = roostbot_core::SubAgentReport::new(text.unwrap_or("（没有结论）"))
             .with_status(
                 self.state
                     .stores
@@ -500,18 +500,19 @@ impl RealSubAgentSpawner {
         }
         // 目录先建出来：文件工具的默认后端就挂在它上面，不存在会让首回合的
         // 读写全部失败。建不出来只记日志（同一条线程仍跑在工作区根上）。
-        if !work_dir.is_empty() {
-            if let Ok(Some(workspace)) = self.state.stores.workspace.get(*workspace_id).await {
-                let root = self.state.workspace_root(&workspace);
-                let dir = root.join(work_dir);
-                if let Err(err) = crate::routes::workspaces::ensure_dir(&dir) {
-                    tracing::warn!(
-                        %thread_id,
-                        dir = %dir.display(),
-                        error = %err,
-                        "建子代理工作目录失败"
-                    );
-                }
+        if work_dir.is_empty() {
+            return;
+        }
+        if let Ok(Some(workspace)) = self.state.stores.workspace.get(*workspace_id).await {
+            let root = self.state.workspace_root(&workspace);
+            let dir = root.join(work_dir);
+            if let Err(err) = crate::routes::workspaces::ensure_dir(&dir) {
+                tracing::warn!(
+                    %thread_id,
+                    dir = %dir.display(),
+                    error = %err,
+                    "建子代理工作目录失败"
+                );
             }
         }
     }
@@ -677,12 +678,12 @@ fn resume_prompt(checkpoint: &SubAgentCheckpoint) -> String {
     } else {
         text.push_str("历史里已有上次的全部内容，不要重做。\n");
     }
-    if let Some(goal) = checkpoint.goal.as_deref().map(str::trim) {
-        if !goal.is_empty() {
-            text.push_str("当前目标：");
-            text.push_str(goal);
-            text.push('\n');
-        }
+    if let Some(goal) = checkpoint.goal.as_deref().map(str::trim)
+        && !goal.is_empty()
+    {
+        text.push_str("当前目标：");
+        text.push_str(goal);
+        text.push('\n');
     }
     if !checkpoint.constraints.is_empty() {
         text.push_str("必须遵守的约束：");

@@ -156,12 +156,12 @@ impl SubAgentDirective {
     #[must_use]
     pub fn render(&self) -> String {
         let mut text = String::new();
-        if let Some(goal) = self.goal.as_deref().map(str::trim) {
-            if !goal.is_empty() {
-                text.push_str("目标：");
-                text.push_str(goal);
-                text.push('\n');
-            }
+        if let Some(goal) = self.goal.as_deref().map(str::trim)
+            && !goal.is_empty()
+        {
+            text.push_str("目标：");
+            text.push_str(goal);
+            text.push('\n');
         }
         if !self.constraints.is_empty() {
             text.push_str("约束：");

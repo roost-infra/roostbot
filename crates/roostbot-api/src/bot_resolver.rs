@@ -431,7 +431,7 @@ impl TurnTools {
                     allow = ?current,
                     "角色工具白名单与身份的工具面零交集，按角色的白名单收窄"
                 );
-                self.allow = role.tools.clone();
+                self.allow.clone_from(&role.tools);
             } else {
                 self.allow = narrowed;
             }
@@ -671,7 +671,7 @@ mod tests {
             guarded: Vec::new(),
             approval: None,
         };
-        let narrowed = identity.with_role(&role);
+        let narrowed = identity.clone().with_role(&role);
         assert!(narrowed.allows("read_file"));
         assert!(
             !narrowed.allows("run_command"),

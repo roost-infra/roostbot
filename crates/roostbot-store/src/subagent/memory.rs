@@ -211,12 +211,11 @@ impl SubAgentStore for MemorySubAgentStore {
         write: CheckpointWrite<'_>,
     ) -> Result<SubAgentCheckpoint, StoreError> {
         let mut checkpoints = self.checkpoints.lock().expect("断点表的锁未被毒化");
-        let index = match checkpoints.iter().position(|item| item.name == name) {
-            Some(index) => index,
-            None => {
-                checkpoints.push(SubAgentCheckpoint::empty(name));
-                checkpoints.len() - 1
-            }
+        let index = if let Some(index) = checkpoints.iter().position(|item| item.name == name) {
+            index
+        } else {
+            checkpoints.push(SubAgentCheckpoint::empty(name));
+            checkpoints.len() - 1
         };
         let checkpoint = &mut checkpoints[index];
         // 列级 patch：与 PG 的 `coalesce($n, 列)` 逐字段一致。

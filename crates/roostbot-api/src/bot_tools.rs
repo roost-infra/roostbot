@@ -125,6 +125,7 @@ fn map_subagent_error(err: SubAgentError) -> ToolError {
     match err {
         SubAgentError::Unknown(id) => ToolError::InvalidArgs(format!("未知的子代理: {id}")),
         SubAgentError::Finished(id) => ToolError::Refused(format!("子代理已结束: {id}")),
+        SubAgentError::Running(id) => ToolError::Refused(format!("子代理仍在运行: {id}")),
         SubAgentError::Spawn(reason) | SubAgentError::Transport(reason) => {
             ToolError::Failed(reason)
         }
