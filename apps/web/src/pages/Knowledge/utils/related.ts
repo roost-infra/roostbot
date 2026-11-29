@@ -25,6 +25,41 @@ export interface RelatedGroup {
   items: readonly VaultRelatedNote[];
 }
 
+/** The pieces of a React Query result the board needs to summarise a read. */
+export interface RelatedQuerySnapshot {
+  isPending: boolean;
+  isError: boolean;
+  isSuccess: boolean;
+  error: unknown;
+}
+
+export interface RelatedQuerySummary {
+  loading: boolean;
+  error: Error | null;
+  /** At least one query failed while another one answered. */
+  partialError: boolean;
+}
+
+/**
+ * What a set of per-symbol queries currently says.
+ *
+ * `every(isError)` hid the useful half of a partial answer: one symbol failing
+ * made the failed query contribute `[]`, so the card showed "nothing related"
+ * with no way to retry while the other symbol's notes were already on screen.
+ * The load state wins while any query is still pending, and a failure is
+ * reported alongside whatever succeeded.
+ */
+export function summarizeRelatedQueries(
+  results: readonly RelatedQuerySnapshot[],
+): RelatedQuerySummary {
+  const failed = results.filter((result) => result.isError);
+  return {
+    loading: results.some((result) => result.isPending),
+    error: failed.length > 0 ? ((failed[0]?.error as Error | undefined) ?? null) : null,
+    partialError: failed.length > 0 && results.some((result) => result.isSuccess),
+  };
+}
+
 function updatedMs(updated: string | null): number {
   if (!updated) return 0;
   const ms = Date.parse(updated);

@@ -837,14 +837,86 @@
         "notConfiguredHint": "服务器没有配置行情数据源。"
       },
 
+      "ashareBreadth": {
+        "title": "涨跌分布",
+        "description": "涨跌家数、涨停跌停与 13 档分布。",
+        "temperature": "市场温度",
+        "up": "上涨",
+        "down": "下跌",
+        "flat": "平盘",
+        "limitUp": "涨停",
+        "limitDown": "跌停",
+        "empty": "暂无涨跌数据",
+        "emptyHint": "全市场列表没有返回任何报价。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareMoversBoard": {
+        "title": "涨跌排行",
+        "description": "按涨跌幅、量比、换手率或振幅排出的市场领先者。",
+        "fields": {
+          "change": "涨跌幅",
+          "volumeRatio": "量比",
+          "turnover": "换手",
+          "amplitude": "振幅"
+        },
+        "columns": {
+          "name": "名称",
+          "price": "现价",
+          "change": "涨跌",
+          "figure": "指标"
+        },
+        "summary": "{{stocks}} 只 · 成交 {{amount}}",
+        "empty": "暂无排行",
+        "emptyHint": "这个排序字段返回了空列表。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareSectorHeat": {
+        "title": "板块热力",
+        "description": "行业与概念板块的红绿热力图。",
+        "kind": {
+          "industry": "行业",
+          "concept": "概念"
+        },
+        "empty": "暂无板块数据",
+        "emptyHint": "板块列表返回了空结果。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareVolumeSurge": {
+        "title": "放量榜",
+        "description": "成交高于自身近期均量的标的。",
+        "days": "{{days}} 日",
+        "columns": {
+          "name": "名称",
+          "ratio": "量比",
+          "amount": "成交额",
+          "change": "涨跌"
+        },
+        "empty": "暂无放量标的",
+        "emptyHint": "当前没有标的成交高于近期均量。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareTechnicals": {
+        "title": "技术指标",
+        "description": "由服务端计算的单只 A 股 MA / MACD / RSI。",
+        "symbol": "标的",
+        "waiting": "等待足够的 K 线来预热指标。",
+        "empty": "暂无指标数据",
+        "emptyHint": "这只标的的日线读取失败。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
       "presets": {
         "ashare": {
           "name": "A 股看盘",
           "tag": "盘口优先",
-          "description": "A 股指数、自选盘口、Agent 工作台与数据健康，一屏读完。",
+          "description": "整个 A 股市场一屏读完：涨跌分布与板块热力、涨跌排行与放量榜、选中标的的技术指标、自选盘口、Agent 工作台与数据健康。",
           "bestFor": "边看 A 股盘面，边让 Agent 干活",
           "pills": {
             "indices": "指数条",
+            "breadth": "涨跌分布",
+            "sectorHeat": "板块热力",
+            "volumeSurge": "放量榜",
+            "movers": "涨跌排行",
+            "technicals": "技术指标",
             "watchlist": "自选盘口",
             "agentDesk": "Agent 工作台",
             "health": "数据健康"
@@ -1388,6 +1460,7 @@
         "all": "全部",
         "loading": "正在读取相关笔记…",
         "failed": "读取相关笔记失败",
+        "partialFailed": "部分标的读取失败",
         "retry": "重试",
         "empty": "还没有相关笔记",
         "emptyHint": "提到你关注标的的笔记会出现在这里。",

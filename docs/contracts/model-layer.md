@@ -78,7 +78,7 @@ SDK 让"调真模型"变容易，但 CI 不能依赖网络与配额。做法：
 `contract/transcripts/<name>.json` 在 `Model` trait 边界录制（请求、流式片段、
 `ModelResponse`、usage），由 `ROOSTBOT_MODEL_MODE=replay` 选择 `TranscriptModel`。
 transcript 缺失或请求指纹（system / messages / tools / 采样参数）不匹配时直接失败，
-**不回退到网络**；录制用 `ROOSTBOT_MODEL_MODE=record`（见 ADR 0021 与 README
+**不回退到网络**；录制用 `ROOSTBOT_MODEL_MODE=record`（见 ADR 0028 与 README
 「Deterministic replay」）。
 
 ## 5.5 TLS 后端与容器要求（reqwest 0.13）

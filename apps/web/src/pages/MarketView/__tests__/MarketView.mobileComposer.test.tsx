@@ -27,6 +27,16 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+// The market page is capability-gated: without a configured market upstream
+// every request answers 503, so the page draws "not enabled". These tests are
+// about the composer, so the flag is on.
+vi.mock('@/hooks/useFeatures', () => ({
+  useFeatures: () => ({ data: [], isLoading: false }),
+  useFeatureEnabled: () => true,
+  isFeatureEnabled: () => true,
+  useSetFeatureOverride: () => ({ mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false }),
+}));
+
 vi.mock('@/hooks/useIsMobile', () => ({
   useIsMobile: () => true,
   getIsMobileSnapshot: () => true,

@@ -789,14 +789,86 @@
         "notConfiguredHint": "This server has no market data provider configured."
       },
 
+      "ashareBreadth": {
+        "title": "Market Breadth",
+        "description": "Advance / decline, limit-up and limit-down, and the 13-bucket distribution.",
+        "temperature": "Temperature",
+        "up": "Up",
+        "down": "Down",
+        "flat": "Flat",
+        "limitUp": "Limit up",
+        "limitDown": "Limit down",
+        "empty": "No breadth data",
+        "emptyHint": "The market list came back without a single quote.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareMoversBoard": {
+        "title": "Movers Board",
+        "description": "The market's leaders by change, volume ratio, turnover or amplitude.",
+        "fields": {
+          "change": "Change",
+          "volumeRatio": "Vol ratio",
+          "turnover": "Turnover",
+          "amplitude": "Amplitude"
+        },
+        "columns": {
+          "name": "Name",
+          "price": "Price",
+          "change": "Change",
+          "figure": "Figure"
+        },
+        "summary": "{{stocks}} stocks · {{amount}} traded",
+        "empty": "No movers",
+        "emptyHint": "The ranking came back empty for this field.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareSectorHeat": {
+        "title": "Sector Heat",
+        "description": "Industry and concept sectors as a red-green heat map.",
+        "kind": {
+          "industry": "Industry",
+          "concept": "Concept"
+        },
+        "empty": "No sector data",
+        "emptyHint": "The sector list came back empty.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareVolumeSurge": {
+        "title": "Volume Surge",
+        "description": "Stocks trading above their own recent average volume.",
+        "days": "{{days}}d",
+        "columns": {
+          "name": "Name",
+          "ratio": "Ratio",
+          "amount": "Amount",
+          "change": "Change"
+        },
+        "empty": "No surge candidates",
+        "emptyHint": "No stock is trading above its recent average right now.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareTechnicals": {
+        "title": "Technicals",
+        "description": "MA / MACD / RSI for one A-share symbol, computed by the server.",
+        "symbol": "Symbol",
+        "waiting": "Waiting for enough bars to warm the indicators.",
+        "empty": "No indicator data",
+        "emptyHint": "The daily bars for this symbol could not be read.",
+        "notEnabled": "Market data is not configured on this server."
+      },
       "presets": {
         "ashare": {
           "name": "A-Share Board",
           "tag": "tape-first",
-          "description": "The A-share tape, your watchlist, the agent desk and the data's health on one screen.",
+          "description": "The whole A-share market on one screen: breadth and sector heat, the movers and volume-surge boards, the selected symbol's technicals, your watchlist, the agent desk and the data's health.",
           "bestFor": "reading the A-share session alongside the agents that work it",
           "pills": {
             "indices": "Index strip",
+            "breadth": "Market breadth",
+            "sectorHeat": "Sector heat",
+            "volumeSurge": "Volume surge",
+            "movers": "Movers board",
+            "technicals": "Technicals",
             "watchlist": "Watchlist board",
             "agentDesk": "Agent desk",
             "health": "Data health"
@@ -1340,6 +1412,7 @@
         "all": "All",
         "loading": "Reading related notes…",
         "failed": "Could not load related notes",
+        "partialFailed": "Some symbols could not be read",
         "retry": "Retry",
         "empty": "No related notes yet",
         "emptyHint": "Notes that name one of your symbols show up here.",

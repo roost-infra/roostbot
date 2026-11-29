@@ -33,7 +33,7 @@ import {
   replayThreadHistory,
   fetchThreadTurns,
   sendChatMessageStream,
-  sendHitlResponse,
+  sendApprovalAnswer,
 } from '../../utils/api';
 import { useChatMessages } from '../useChatMessages';
 import type { AssistantMessage } from '@/types/chat';
@@ -41,7 +41,7 @@ import type { AssistantMessage } from '@/types/chat';
 const mockStatus = getWorkflowStatus as Mock;
 const mockReplay = replayThreadHistory as Mock;
 const mockSend = sendChatMessageStream as Mock;
-const mockSendHitl = sendHitlResponse as Mock;
+const mockAnswer = sendApprovalAnswer as Mock;
 const mockTurns = fetchThreadTurns as Mock;
 
 const INTERRUPT_ID = 'int-order-1';
@@ -83,7 +83,7 @@ describe('useChatMessages: a refused resume of a tool approval', () => {
     mockReplay.mockReset();
     mockReplay.mockResolvedValue(undefined);
     mockSend.mockReset();
-    mockSendHitl.mockReset();
+    mockAnswer.mockReset();
     mockTurns.mockReset();
     mockTurns.mockResolvedValue({ turns: [], retry_checkpoint_id: null });
     mockStatus.mockReset();
@@ -106,77 +106,60 @@ describe('useChatMessages: a refused resume of a tool approval', () => {
     return result;
   }
 
-  it('puts the card back to pending so the stopped call can still be answered', async () => {
-    const result = await raiseApproval();
-    mockSendHitl.mockRejectedValue({ status: 429, rateLimitInfo: { message: 'Out of credits' } });
-
+  const clickApprove = async (result: Awaited<ReturnType<typeof raiseApproval>>) => {
     await act(async () => {
       result.current.handleApproveToolCall(INTERRUPT_ID, INTERRUPT_ID, { index: 0, count: 1 });
       await new Promise((r) => setTimeout(r, 0));
     });
-    await waitFor(() => expect(mockSendHitl).toHaveBeenCalledTimes(1));
+  };
+
+  it('puts the card back to pending so the stopped call can still be answered', async () => {
+    const result = await raiseApproval();
+    mockAnswer.mockRejectedValue({ status: 429, rateLimitInfo: { message: 'Out of credits' } });
+
+    await clickApprove(result);
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(1));
     await settleMountEffect();
 
     expect(approvalCard(result.current.messages)?.status).toBe('pending');
+    // The row is the approval id; the whole set is one call on our route.
+    expect(mockAnswer.mock.calls[0].slice(0, 2)).toEqual([INTERRUPT_ID, 'approve']);
   });
 
   it('accepts the retried decision instead of half-filling the batch', async () => {
     const result = await raiseApproval();
-    mockSendHitl.mockRejectedValueOnce({ status: 503, errorInfo: { message: 'Service unavailable' } });
-    mockSendHitl.mockResolvedValue({ disconnected: false, aborted: false });
+    mockAnswer.mockRejectedValueOnce({ status: 503, errorInfo: { message: 'Service unavailable' } });
+    mockAnswer.mockResolvedValue({ disconnected: false, aborted: false });
 
-    await act(async () => {
-      result.current.handleApproveToolCall(INTERRUPT_ID, INTERRUPT_ID, { index: 0, count: 1 });
-      await new Promise((r) => setTimeout(r, 0));
-    });
-    await waitFor(() => expect(mockSendHitl).toHaveBeenCalledTimes(1));
+    await clickApprove(result);
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(1));
     await settleMountEffect();
 
-    // The retry has to reach the wire with the full decision set: a slot left
-    // filled from the refused attempt would keep the batch gate from firing,
-    // and a card left settled would offer nothing to click in the first place.
+    // The retry has to reach the wire as a fresh answer: a card settled by the
+    // refused attempt would offer nothing to click, and a stale slot would keep
+    // the row from being answered at all.
     expect(approvalCard(result.current.messages)?.status).toBe('pending');
-    await act(async () => {
-      result.current.handleApproveToolCall(INTERRUPT_ID, INTERRUPT_ID, { index: 0, count: 1 });
-      await new Promise((r) => setTimeout(r, 0));
-    });
-    await waitFor(() => expect(mockSendHitl).toHaveBeenCalledTimes(2));
-    expect(mockSendHitl.mock.calls[1][0]).toEqual({
-      [INTERRUPT_ID]: { decisions: [{ type: 'approve' }] },
-    });
+    await clickApprove(result);
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(2));
+    expect(mockAnswer.mock.calls[1].slice(0, 2)).toEqual([INTERRUPT_ID, 'approve']);
   });
 
-  // A resume the server never started ends with a `resend` notice and a clean
-  // close, not a drop. Settling the turn there would leave the stopped call
-  // unanswered behind a card that reads answered; the reconnect finds no run
-  // and reloads the thread, whose pause still waits.
-  it('looks for the run when the server started none, instead of settling the turn', async () => {
+  it('leaves no continuation bubble when admission refuses the answer', async () => {
     const result = await raiseApproval();
-    mockSendHitl.mockImplementation(async (...args: unknown[]) => {
-      const opts = args[3] as {
-        onEvent: (e: Record<string, unknown>) => void;
-        onRunIdResolved?: (runId: string) => void;
-      };
-      opts.onRunIdResolved?.('run-unstarted');
-      opts.onEvent({
-        event: 'retry',
-        thread_id: 'th-x',
-        auto_retry: true,
-        retry_count: 1,
-        max_retries: 3,
-        recovery: 'resend',
-      });
-      return { disconnected: false, aborted: false };
+    mockAnswer.mockRejectedValueOnce({
+      status: 409,
+      errorInfo: { code: 'turn_in_progress', message: 'a turn is still running' },
     });
-    const statusCalls = mockStatus.mock.calls.length;
+    const before = result.current.messages.filter((m) => m.role === 'assistant' && m.id.startsWith('assistant-hitl-'));
 
-    await act(async () => {
-      result.current.handleApproveToolCall(INTERRUPT_ID, INTERRUPT_ID, { index: 0, count: 1 });
-      await new Promise((r) => setTimeout(r, 0));
-    });
-    await waitFor(() => expect(mockSendHitl).toHaveBeenCalledTimes(1));
+    await clickApprove(result);
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(1));
+    await settleMountEffect();
 
-    await waitFor(() => expect(mockStatus.mock.calls.length).toBeGreaterThan(statusCalls));
+    // A refusal before the 202 opens no run, so the transcript grows none.
+    expect(result.current.messages.filter((m) => m.role === 'assistant' && m.id.startsWith('assistant-hitl-'))).toHaveLength(before.length);
+    // The row is untouched and can be answered again.
+    expect(approvalCard(result.current.messages)).toMatchObject({ status: 'pending' });
   });
 });
 
@@ -186,8 +169,8 @@ describe('useChatMessages: an interrupt that stopped two calls', () => {
     mockReplay.mockReset();
     mockReplay.mockResolvedValue(undefined);
     mockSend.mockReset();
-    mockSendHitl.mockReset();
-    mockSendHitl.mockResolvedValue({ disconnected: false, aborted: false });
+    mockAnswer.mockReset();
+    mockAnswer.mockResolvedValue({ disconnected: false, aborted: false });
     mockTurns.mockReset();
     mockTurns.mockResolvedValue({ turns: [], retry_checkpoint_id: null });
     mockStatus.mockReset();
@@ -199,11 +182,10 @@ describe('useChatMessages: an interrupt that stopped two calls', () => {
     });
   });
 
-  // The server errors unless the resume carries one decision per stopped call,
-  // in the order the interrupt raised them. The slot each answer fills comes
-  // from the card that was clicked, so a deferred render cannot file the
-  // second answer into the first one's slot.
-  it('sends both decisions, in order, only once both cards are answered', async () => {
+  // The route answers one approval row per request, so each click goes out on
+  // its own: a batch that waited for every card would leave a settled card
+  // unanswerable if the other was never clicked.
+  it('answers each card on its own, in the order they were clicked', async () => {
     const { result } = renderHookWithProviders(() => useChatMessages('ws-x', 'th-x'));
     await waitFor(() => expect(mockReplay).toHaveBeenCalled());
     await settleMountEffect();
@@ -223,8 +205,8 @@ describe('useChatMessages: an interrupt that stopped two calls', () => {
       );
       await new Promise((r) => setTimeout(r, 0));
     });
-    // One card still unanswered, so nothing may go out yet.
-    expect(mockSendHitl).not.toHaveBeenCalled();
+    expect(mockAnswer).toHaveBeenCalledTimes(1);
+    expect(mockAnswer.mock.calls[0].slice(0, 3)).toEqual([second[0], 'deny', 'not this one']);
 
     await act(async () => {
       result.current.handleApproveToolCall(
@@ -232,11 +214,7 @@ describe('useChatMessages: an interrupt that stopped two calls', () => {
       );
       await new Promise((r) => setTimeout(r, 0));
     });
-    await waitFor(() => expect(mockSendHitl).toHaveBeenCalledTimes(1));
-    expect(mockSendHitl.mock.calls[0][0]).toEqual({
-      [BATCH_ID]: {
-        decisions: [{ type: 'approve' }, { type: 'reject', message: 'not this one' }],
-      },
-    });
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(2));
+    expect(mockAnswer.mock.calls[1].slice(0, 2)).toEqual([first[0], 'approve']);
   });
 });

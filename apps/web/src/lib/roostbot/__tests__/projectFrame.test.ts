@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { projectFrame } from '../projectFrame';
-import { frame, item } from './fixtures';
+import { RUN_ID, frame, item } from './fixtures';
 
 const names = (frames: Parameters<typeof projectFrame>[0][]) => frames.flatMap((f) => projectFrame(f)).map((e) => e.event);
 
@@ -228,6 +228,41 @@ describe('user message and turn end', () => {
     const events = projectFrame(frame(16, 'turn_completed', { status: 'failed', error: 'upstream 500' }));
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ event: 'error', error: 'upstream 500' });
+  });
+});
+
+describe('retry: recovery advice for a failed attempt', () => {
+  const retryFrame = () => frame(17, 'retry', {
+    error_type: 'upstream_error',
+    message: 'temporary upstream failure',
+    auto_retry: true,
+    retry_count: 1,
+    max_retries: 3,
+    recovery: 'retry',
+  });
+
+  it('projects the advice with the fields the stream handler reads', () => {
+    const [event] = projectFrame(retryFrame());
+    expect(event).toMatchObject({
+      event: 'retry',
+      run_id: RUN_ID,
+      error_type: 'upstream_error',
+      message: 'temporary upstream failure',
+      auto_retry: true,
+      retry_count: 1,
+      max_retries: 3,
+      recovery: 'retry',
+    });
+    // The run a retry is pinned to comes from the frame, and the event is
+    // ordered by the run's seq like every other frame.
+    expect(typeof event._eventId).toBe('number');
+  });
+
+  it('reads a frame that names no auto retry as advice only the user can take', () => {
+    const [event] = projectFrame(frame(18, 'retry', {
+      message: 'failed', auto_retry: false, recovery: 'retry',
+    }));
+    expect(event).toMatchObject({ event: 'retry', auto_retry: false, recovery: 'retry' });
   });
 });
 

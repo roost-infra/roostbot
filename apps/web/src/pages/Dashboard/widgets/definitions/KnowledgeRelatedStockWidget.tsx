@@ -24,7 +24,12 @@ import { relativeTime } from '@/lib/format';
 import { useLocale } from '@/hooks/useLocale';
 import { useNow } from '@/hooks/useNow';
 import { relatedVaultNotes } from '@/pages/Knowledge/utils/api';
-import { mergeRelatedNotes, type RelatedGroup, type RelatedNote } from '@/pages/Knowledge/utils/related';
+import {
+  mergeRelatedNotes,
+  summarizeRelatedQueries,
+  type RelatedGroup,
+  type RelatedNote,
+} from '@/pages/Knowledge/utils/related';
 import { useDashboardContext } from '../framework/DashboardDataContext';
 import { registerWidget } from '../framework/WidgetRegistry';
 import type { WidgetRenderProps } from '../types';
@@ -42,6 +47,8 @@ export interface KnowledgeRelatedStockViewProps {
   notes: readonly RelatedNote[];
   loading: boolean;
   error: Error | null;
+  /** Some symbols failed while others were read; keep the rows and offer retry. */
+  partialError?: boolean;
   hasSymbols: boolean;
   refetch: () => void;
 }
@@ -51,6 +58,7 @@ export function KnowledgeRelatedStockView({
   notes,
   loading,
   error,
+  partialError = false,
   hasSymbols,
   refetch,
 }: KnowledgeRelatedStockViewProps) {
@@ -67,7 +75,7 @@ export function KnowledgeRelatedStockView({
         <button
           type="button"
           onClick={() => navigate('/knowledge')}
-          className="ml-auto rounded px-1 text-[11px] clips-focus-ring"
+          className="ml-auto rounded px-1 text-[11px] clips-focus-ring tap-target"
           style={{ color: 'var(--color-text-tertiary)' }}
         >
           {t('dashboard.widgets.knowledgeRelatedStock.all')}
@@ -75,58 +83,69 @@ export function KnowledgeRelatedStockView({
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto">
-        {error ? (
-          <p className="px-3 text-xs" style={{ color: 'var(--color-text-tertiary)' }} data-testid="knowledge-related-error">
-            {t('dashboard.widgets.knowledgeRelatedStock.failed')}{' '}
-            <button type="button" className="knowledge-link-button" onClick={refetch}>
-              {t('dashboard.widgets.knowledgeRelatedStock.retry')}
-            </button>
-          </p>
-        ) : loading ? (
+        {loading ? (
           <p className="px-3 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
             {t('dashboard.widgets.knowledgeRelatedStock.loading')}
           </p>
-        ) : !hasSymbols ? (
-          <p className="px-3 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-            {t('dashboard.widgets.knowledgeRelatedStock.noSymbols')}
-          </p>
-        ) : notes.length === 0 ? (
-          <div className="px-3">
-            <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
-              {t('dashboard.widgets.knowledgeRelatedStock.empty')}
-            </p>
-            <p className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-              {t('dashboard.widgets.knowledgeRelatedStock.emptyHint')}
-            </p>
-          </div>
         ) : (
-          notes.map((note) => (
-            <button
-              key={note.path}
-              type="button"
-              onClick={() => navigate(`/knowledge?note=${encodeURIComponent(note.path)}`)}
-              className="block w-full clips-focus-ring px-3 py-1.5 text-left hover:bg-[var(--color-bg-hover)]"
-            >
-              <div className="flex items-center gap-1.5">
-                <span
-                  className="rounded px-1 text-[10px] uppercase tracking-wide"
-                  style={{ color: 'var(--color-text-tertiary)', border: '1px solid var(--color-border-muted)' }}
-                >
-                  {note.type ?? t('dashboard.widgets.knowledgeRelatedStock.kindNote')}
-                </span>
-                <span className="truncate text-xs">{note.title}</span>
-              </div>
-              <div
-                className="flex items-baseline gap-2 text-[11px]"
+          <>
+            {error ? (
+              <p
+                className="px-3 text-xs"
                 style={{ color: 'var(--color-text-tertiary)' }}
+                data-testid={partialError ? 'knowledge-related-partial-error' : 'knowledge-related-error'}
               >
-                <span className="truncate">{note.symbols.join(' · ')}</span>
-                {note.updated ? (
-                  <span className="ml-auto shrink-0">{relativeTime(note.updated, locale, now)}</span>
-                ) : null}
+                {partialError
+                  ? t('dashboard.widgets.knowledgeRelatedStock.partialFailed')
+                  : t('dashboard.widgets.knowledgeRelatedStock.failed')}{' '}
+                <button type="button" className="knowledge-link-button tap-target" onClick={refetch}>
+                  {t('dashboard.widgets.knowledgeRelatedStock.retry')}
+                </button>
+              </p>
+            ) : null}
+            {!hasSymbols ? (
+              <p className="px-3 text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                {t('dashboard.widgets.knowledgeRelatedStock.noSymbols')}
+              </p>
+            ) : notes.length > 0 ? (
+              notes.map((note) => (
+                <button
+                  key={note.path}
+                  type="button"
+                  onClick={() => navigate(`/knowledge?note=${encodeURIComponent(note.path)}`)}
+                  className="block w-full clips-focus-ring px-3 py-1.5 text-left hover:bg-[var(--color-bg-hover)]"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className="rounded px-1 text-[10px] uppercase tracking-wide"
+                      style={{ color: 'var(--color-text-tertiary)', border: '1px solid var(--color-border-muted)' }}
+                    >
+                      {note.type ?? t('dashboard.widgets.knowledgeRelatedStock.kindNote')}
+                    </span>
+                    <span className="truncate text-xs">{note.title}</span>
+                  </div>
+                  <div
+                    className="flex items-baseline gap-2 text-[11px]"
+                    style={{ color: 'var(--color-text-tertiary)' }}
+                  >
+                    <span className="truncate">{note.symbols.join(' · ')}</span>
+                    {note.updated ? (
+                      <span className="ml-auto shrink-0">{relativeTime(note.updated, locale, now)}</span>
+                    ) : null}
+                  </div>
+                </button>
+              ))
+            ) : error ? null : (
+              <div className="px-3">
+                <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+                  {t('dashboard.widgets.knowledgeRelatedStock.empty')}
+                </p>
+                <p className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                  {t('dashboard.widgets.knowledgeRelatedStock.emptyHint')}
+                </p>
               </div>
-            </button>
-          ))
+            )}
+          </>
         )}
       </div>
     </div>
@@ -164,19 +183,17 @@ function useKnowledgeRelatedStock(limit: number) {
   // The lists that name the symbols are still arriving: an empty board now is
   // not "nothing related", it is "not known yet".
   const listsLoading = symbols.length === 0 && (watchlist.loading || portfolio.loading);
-  const loading = listsLoading || results.some((result) => result.isPending);
-  const error =
-    results.length > 0 && results.every((result) => result.isError)
-      ? (results[0]?.error as Error | null)
-      : null;
+  const summary = summarizeRelatedQueries(results);
 
   return {
     notes,
-    loading,
-    error,
+    loading: listsLoading || summary.loading,
+    error: summary.error,
+    partialError: summary.partialError,
     hasSymbols: symbols.length > 0,
     refetch: () => {
-      for (const result of results) void result.refetch();
+      // Retry the failed symbols; the successful rows stay readable meanwhile.
+      for (const result of results) if (result.isError) void result.refetch();
     },
   };
 }

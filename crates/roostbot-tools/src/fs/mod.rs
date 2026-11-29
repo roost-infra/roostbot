@@ -1,4 +1,5 @@
-//! 文件工具：`read_file` / `write_file` / `list_dir`，以及给 HTTP 面复用的 `remove`。
+//! 文件工具：`read_file` / `write_file` / `edit_file` / `grep` / `list_dir`，
+//! 以及给 HTTP 面复用的 `remove`。
 //!
 //! 设计要点：
 //! - 文件系统走自己定义的 [`FileSystem`] trait，[`LocalFs`] 只是本地实现；
@@ -9,6 +10,10 @@
 //! - 工具只负责读写，**不做审批**：审批由 `ApprovalGate` 按工具名拦截。
 //! - 记忆是**文件系统的挂载点**（见 [`composite`]）：一个工作区对外只暴露一棵树，
 //!   其中 `.agents/*` 由 [`CompositeFs`] 前缀路由到别的后端；模型不需要新工具。
+//! - `edit_file` / `grep` 写成 trait 的默认方法（[`FileSystem::edit_file`] /
+//!   [`FileSystem::grep`]）：local / sandbox 走**同一份实现**，后端只需提供
+//!   [`FileSystem::read_whole_file`]。edit 仍是"读 → 替换 → 原子写回"，
+//!   不是就地打补丁；两者与 `read_file` 共用同一套路径校验。
 
 pub mod composite;
 pub mod sandbox;
@@ -39,6 +44,12 @@ pub const MAX_READ_BYTES: usize = 256 * 1024;
 pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
 /// 单次列目录返回的条目上限。
 pub const MAX_LIST_ENTRIES: usize = 500;
+/// 单次 `grep` 返回的命中行上限。
+pub const MAX_GREP_MATCHES: usize = 200;
+/// `grep` 跳过的单文件大小上限（与 [`MAX_WRITE_BYTES`] 一致）。
+pub const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
+/// 单次 `grep` 扫描的文件数上限：超大目录树里先停下来，不把内存/时间吃光。
+const MAX_GREP_SCAN_ENTRIES: usize = 10_000;
 /// 平台技能目录清单（相对工作区根）。
 ///
 /// `roostbot-api` 的 `skills_sync` 写入 `name → sha256`。文件工具只读这份清单：
@@ -95,6 +106,34 @@ pub struct ListDirResult {
     pub truncated: bool,
 }
 
+/// 一次精确替换的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditResult {
+    /// 实际替换的处数（`replace_all=false` 时恒为 1）。
+    pub replacements: usize,
+    /// 写完之后的文件行数。
+    pub total_lines: usize,
+}
+
+/// 一条 `grep` 命中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepMatch {
+    /// 相对工作区根的路径（`/` 分隔）。
+    pub path: String,
+    /// 1 基行号。
+    pub line: usize,
+    /// 命中行正文（不含换行符）。
+    pub text: String,
+}
+
+/// 一次 `grep` 的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrepResult {
+    pub matches: Vec<GrepMatch>,
+    /// 是否因命中数 / 扫描数上限提前停止。
+    pub truncated: bool,
+}
+
 /// 后端的容量视图，供 [`CompositeFs`] 判容量挂载点的配额。
 ///
 /// 默认实现返回 `None`（"这个后端不参与计量"），所以容器 / 远端实现不必关心；
@@ -132,6 +171,52 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
         content: &str,
         create_dirs: bool,
     ) -> Result<(), ToolError>;
+
+    /// 整份读取文本（`edit_file` / `grep` 用）。
+    ///
+    /// 默认实现复用 [`Self::read_file`]，但后者有 2000 行 / 256 KiB 的分页上限，
+    /// 所以真正的后端应覆盖它（读满 [`MAX_WRITE_BYTES`]）；默认实现对截断、二进制
+    /// 或非 UTF-8 内容明确报错，而不是拿半份文件去替换/搜索。
+    async fn read_whole_file(&self, rel: &str) -> Result<String, ToolError> {
+        let content = self.read_file(rel, 1, None).await?;
+        if content.truncated {
+            return Err(ToolError::InvalidArgs(format!(
+                "文件超过读取上限，无法整份读取: {rel}"
+            )));
+        }
+        refuse_binary(rel, &content.content)?;
+        Ok(content.content)
+    }
+
+    /// 精确字符串替换。默认实现在 [`Self::read_whole_file`] + [`Self::write_file`]
+    /// 之上完成，**local / sandbox 共用**；写回仍走后端的原子写。
+    ///
+    /// `replace_all=false` 时 `old_string` 必须恰好匹配 1 次；0 次或多次都报
+    /// [`ToolError::InvalidArgs`] 并提示先用 `read_file` 确认。
+    async fn edit_file(
+        &self,
+        rel: &str,
+        old_string: &str,
+        new_string: &str,
+        replace_all: bool,
+    ) -> Result<EditResult, ToolError> {
+        edit_via(self, rel, old_string, new_string, replace_all).await
+    }
+
+    /// 按**字面子串**搜索文本内容（区分大小写）。默认实现走
+    /// [`Self::list_dir`] + [`Self::read_whole_file`]，**local / sandbox 共用**。
+    ///
+    /// `rel` 可以是文件或目录；`glob` 按文件路径过滤（`*` / `**` / `?`）。
+    /// 最多返回 [`MAX_GREP_MATCHES`] 条；跳过二进制与大文件；不跟随符号链接。
+    /// 无匹配返回空结果，不是错误。
+    async fn grep(
+        &self,
+        rel: &str,
+        pattern: &str,
+        glob: Option<&str>,
+    ) -> Result<GrepResult, ToolError> {
+        grep_via(self, rel, pattern, glob).await
+    }
 
     /// 列举目录。`depth` 为 1 时只看当前目录。
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError>;
@@ -499,6 +584,30 @@ impl FileSystem for LocalFs {
         Ok(())
     }
 
+    async fn read_whole_file(&self, rel: &str) -> Result<String, ToolError> {
+        let path = self.resolve(rel)?;
+        // `read_file` 可以穿过根内的符号链接；整份读取（edit / grep）不跟随。
+        let original = self.root.join(rel);
+        if std::fs::symlink_metadata(&original).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(ToolError::InvalidArgs(format!("不跟随符号链接: {rel}")));
+        }
+        let metadata =
+            std::fs::metadata(&path).map_err(|err| Self::io_error("读取", rel, &err))?;
+        if metadata.len() > MAX_WRITE_BYTES as u64 {
+            return Err(ToolError::InvalidArgs(format!(
+                "文件超过 1 MiB 上限，无法整份读取/编辑: {rel}"
+            )));
+        }
+        let bytes = std::fs::read(&path).map_err(|err| Self::io_error("读取", rel, &err))?;
+        if bytes.contains(&0) {
+            return Err(ToolError::InvalidArgs(format!(
+                "二进制文件不支持文本编辑/搜索: {rel}"
+            )));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| ToolError::InvalidArgs(format!("文件不是有效的 UTF-8 文本: {rel}")))
+    }
+
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
         let path = self.resolve(rel)?;
         let metadata =
@@ -665,6 +774,287 @@ fn unique_suffix() -> String {
     format!("{nanos}-{sequence}")
 }
 
+// ------------------------------------------------- 编辑 / 搜索（默认实现共用）
+
+/// 拒绝把二进制内容当文本编辑/搜索。
+fn refuse_binary(rel: &str, content: &str) -> Result<(), ToolError> {
+    if content.contains('\0') {
+        return Err(ToolError::InvalidArgs(format!(
+            "二进制文件不支持文本编辑/搜索: {rel}"
+        )));
+    }
+    Ok(())
+}
+
+/// 按 `\n` 数行（与 `read_file` 的 `total_lines` 口径一致）。
+fn count_text_lines(content: &str) -> usize {
+    if content.is_empty() {
+        return 0;
+    }
+    let newlines = content.bytes().filter(|byte| *byte == b'\n').count();
+    if content.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+/// `edit_file` 的共用实现（local / sandbox / composite 都走这里）。
+async fn edit_via<F: FileSystem + ?Sized>(
+    fs: &F,
+    rel: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Result<EditResult, ToolError> {
+    if old_string.is_empty() {
+        return Err(ToolError::InvalidArgs(
+            "old_string 不能为空（它必须在文件里恰好出现一次）".to_owned(),
+        ));
+    }
+    if old_string == new_string {
+        return Err(ToolError::InvalidArgs(
+            "old_string 与 new_string 相同，文件不需要修改".to_owned(),
+        ));
+    }
+
+    let content = fs.read_whole_file(rel).await?;
+    let occurrences = content.matches(old_string).count();
+    if occurrences == 0 {
+        return Err(ToolError::InvalidArgs(format!(
+            "old_string 在 {rel} 中未找到；请先用 read_file 确认原文（注意空格、缩进与换行）"
+        )));
+    }
+    if occurrences > 1 && !replace_all {
+        return Err(ToolError::InvalidArgs(format!(
+            "old_string 在 {rel} 中匹配了 {occurrences} 次（需要恰好 1 次）；\
+             请先用 read_file 确认，并给出更长的唯一片段，或设置 replace_all=true"
+        )));
+    }
+
+    let updated = if replace_all {
+        content.replace(old_string, new_string)
+    } else {
+        content.replacen(old_string, new_string, 1)
+    };
+    let total_lines = count_text_lines(&updated);
+    fs.write_file(rel, &updated, false).await?;
+    Ok(EditResult {
+        replacements: occurrences,
+        total_lines,
+    })
+}
+
+/// `grep` 的搜索起点：文件还是目录。
+enum GrepTarget {
+    Dir { actual: String, display: String },
+    File { actual: String, display: String },
+}
+
+/// `grep` 的共用实现（local / sandbox / composite 都走这里）。
+async fn grep_via<F: FileSystem + ?Sized>(
+    fs: &F,
+    rel: &str,
+    pattern: &str,
+    glob: Option<&str>,
+) -> Result<GrepResult, ToolError> {
+    if pattern.is_empty() {
+        return Err(ToolError::InvalidArgs(
+            "pattern 不能为空（grep 按字面子串匹配）".to_owned(),
+        ));
+    }
+    validate_search_path(rel)?;
+
+    let normalized = normalize_search_path(rel);
+    let mut result = GrepResult::default();
+    if normalized.is_empty() || normalized == "." {
+        grep_tree(fs, ".", "", pattern, glob, &mut result).await?;
+        return Ok(result);
+    }
+
+    match locate_target(fs, rel, normalized).await? {
+        GrepTarget::Dir { actual, display } => {
+            grep_tree(fs, &actual, &display, pattern, glob, &mut result).await?;
+        }
+        GrepTarget::File { actual, display } => {
+            if glob.is_some_and(|filter| !filter.is_empty() && !glob_match(filter, &display)) {
+                return Ok(result);
+            }
+            let content = fs.read_whole_file(&actual).await?;
+            scan_text(&display, &content, pattern, &mut result);
+        }
+    }
+    Ok(result)
+}
+
+/// 路径必须是相对根目录的路径：与 `read_file` 的 `resolve` 同一组拒绝规则。
+fn validate_search_path(raw: &str) -> Result<(), ToolError> {
+    let out_of_bounds = raw.is_empty()
+        || raw.contains('\0')
+        || looks_absolute(raw)
+        || Path::new(raw).components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        });
+    if out_of_bounds {
+        return Err(ToolError::InvalidArgs(format!("路径越界: {raw}")));
+    }
+    Ok(())
+}
+
+/// 去掉 `./` 前缀与结尾 `/`；`.` / 空串都表示根。
+fn normalize_search_path(raw: &str) -> &str {
+    raw.trim().trim_start_matches("./").trim_end_matches('/')
+}
+
+/// 通过父目录列表判断 `rel` 是文件还是目录（不额外假设后端能否 stat）。
+async fn locate_target<F: FileSystem + ?Sized>(
+    fs: &F,
+    raw: &str,
+    normalized: &str,
+) -> Result<GrepTarget, ToolError> {
+    let (parent, name) = normalized
+        .rsplit_once('/')
+        .unwrap_or((".", normalized));
+    let listing = fs.list_dir(parent, 1).await.map_err(|err| match err {
+        ToolError::NotFound(_) => ToolError::NotFound(format!("grep 路径不存在: {raw}")),
+        other => other,
+    })?;
+    let Some(entry) = listing.entries.into_iter().find(|entry| entry.path == name) else {
+        return Err(ToolError::NotFound(format!("grep 路径不存在: {raw}")));
+    };
+    let display = normalized.to_owned();
+    Ok(match entry.kind {
+        EntryKind::Dir => GrepTarget::Dir { actual: display.clone(), display },
+        EntryKind::File => GrepTarget::File { actual: display.clone(), display },
+    })
+}
+
+/// 广度优先遍历目录；每个目录单独 `list_dir(.., 1)`，避免盘根 > 500 项时整棵树被截断。
+async fn grep_tree<F: FileSystem + ?Sized>(
+    fs: &F,
+    start_actual: &str,
+    start_display: &str,
+    pattern: &str,
+    glob: Option<&str>,
+    result: &mut GrepResult,
+) -> Result<(), ToolError> {
+    let filter = glob.filter(|value| !value.is_empty());
+    let mut queue = vec![(start_actual.to_owned(), start_display.to_owned())];
+    let mut scanned = 0usize;
+
+    while let Some((dir, prefix)) = queue.pop() {
+        if result.truncated {
+            break;
+        }
+        let listing = match fs.list_dir(&dir, 1).await {
+            Ok(listing) => listing,
+            Err(ToolError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in listing.entries {
+            let actual = join_rel_path(&dir, &entry.path);
+            let display = join_rel_path(&prefix, &entry.path);
+            match entry.kind {
+                EntryKind::Dir => queue.push((actual, display)),
+                EntryKind::File => {
+                    if scanned >= MAX_GREP_SCAN_ENTRIES {
+                        result.truncated = true;
+                        break;
+                    }
+                    scanned += 1;
+                    if entry.size > MAX_GREP_FILE_BYTES {
+                        continue;
+                    }
+                    if let Some(filter) = filter {
+                        if !glob_match(filter, &display) {
+                            continue;
+                        }
+                    }
+                    // 单个文件读不了（二进制 / 超大 / 权限）只跳过它，不拖死整次搜索。
+                    let Ok(content) = fs.read_whole_file(&actual).await else {
+                        continue;
+                    };
+                    scan_text(&display, &content, pattern, result);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 在一份文本里找命中行，达到上限就置 `truncated`。
+fn scan_text(display: &str, content: &str, pattern: &str, result: &mut GrepResult) {
+    for (index, line) in content.lines().enumerate() {
+        if !line.contains(pattern) {
+            continue;
+        }
+        if result.matches.len() >= MAX_GREP_MATCHES {
+            result.truncated = true;
+            return;
+        }
+        result.matches.push(GrepMatch {
+            path: display.to_owned(),
+            line: index + 1,
+            text: line.to_owned(),
+        });
+    }
+}
+
+fn join_rel_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() || prefix == "." {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+/// 极简 glob：`*`（不含 `/`）、`?`（单个非 `/`）、`**`（跨目录）。
+///
+/// 模式不含 `/` 时匹配文件名，例如 `*.rs`；含 `/` 时匹配整条相对路径，
+/// 例如 `src/**/*.rs`。
+fn glob_match(pattern: &str, path: &str) -> bool {
+    if pattern.contains('/') {
+        glob_match_bytes(pattern.as_bytes(), path.as_bytes())
+    } else {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        glob_match_bytes(pattern.as_bytes(), name.as_bytes())
+    }
+}
+
+fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
+    let Some(first) = pattern.first() else {
+        return text.is_empty();
+    };
+    match first {
+        b'*' => {
+            if pattern.get(1) == Some(&b'*') {
+                // `**` 跨目录；`**/` 还允许匹配零层目录。
+                let rest = &pattern[2..];
+                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+                (0..=text.len()).any(|index| glob_match_bytes(rest, &text[index..]))
+            } else {
+                let rest = &pattern[1..];
+                if glob_match_bytes(rest, text) {
+                    return true;
+                }
+                text.iter()
+                    .take_while(|byte| **byte != b'/')
+                    .enumerate()
+                    .any(|(index, _)| glob_match_bytes(rest, &text[index + 1..]))
+            }
+        }
+        b'?' => !text.is_empty() && text[0] != b'/' && glob_match_bytes(&pattern[1..], &text[1..]),
+        literal => {
+            !text.is_empty()
+                && text[0] == *literal
+                && glob_match_bytes(&pattern[1..], &text[1..])
+        }
+    }
+}
+
 // ---------------------------------------------------------------- read_file
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -761,7 +1151,8 @@ impl Tool for WriteFile {
         ToolSpec::from_schema::<WriteFileArgs>(
             "write_file",
             "在根目录内原子写文件（同目录临时文件 + rename）。内容上限 1 MiB；\
-             默认自动创建父目录。是否允许写入由沙箱策略判定。",
+             默认自动创建父目录。**只改文件里的一小段请优先用 `edit_file`**，\
+             不要为了改一行整份重写。是否允许写入由沙箱策略判定。",
         )
     }
 
@@ -777,6 +1168,138 @@ impl Tool for WriteFile {
             .write_file(&parsed.path, &parsed.content, parsed.create_dirs)
             .await?;
         Ok(ToolOutput::text(format!("已写入 {}", parsed.path)))
+    }
+}
+
+// ---------------------------------------------------------------- edit_file
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EditFileArgs {
+    /// 相对根目录的文件路径。
+    pub path: String,
+    /// 要被替换的原文片段；默认必须恰好出现一次。
+    pub old_string: String,
+    /// 替换后的文本（可以为空字符串 = 删除这段原文）。
+    pub new_string: String,
+    /// 为 true 时替换所有匹配；默认 false（必须恰好 1 次）。
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Debug)]
+pub struct EditFile {
+    fs: Arc<dyn FileSystem>,
+}
+
+impl EditFile {
+    #[must_use]
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self { fs }
+    }
+}
+
+#[async_trait]
+impl Tool for EditFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<EditFileArgs>(
+            "edit_file",
+            "精确替换文件里的一段文本：`old_string` → `new_string`。\
+             **只是改文件中的一处/几处时用它，不要用 write_file 整份重写**。\
+             默认要求 `old_string` 在文件里恰好出现一次（含空格/缩进/换行）；\
+             0 次或多次会报错，请先用 read_file 确认原文，或给更长的唯一片段。\
+             `replace_all=true` 时替换全部匹配。文件上限 1 MiB，二进制文件拒绝。\
+             写回是原子的。",
+        )
+    }
+
+    /// 读-改-写不是幂等的：同批编辑同一文件必须串行。
+    fn supports_parallel(&self) -> bool {
+        false
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: EditFileArgs =
+            serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+        let result = self
+            .fs
+            .edit_file(
+                &parsed.path,
+                &parsed.old_string,
+                &parsed.new_string,
+                parsed.replace_all,
+            )
+            .await?;
+        Ok(ToolOutput::text(format!(
+            "已替换 {} 处；文件共 {} 行: {}",
+            result.replacements, result.total_lines, parsed.path
+        )))
+    }
+}
+
+// ---------------------------------------------------------------- grep
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GrepArgs {
+    /// 要搜索的字面量子串（区分大小写）。
+    pub pattern: String,
+    /// 相对根目录的起始路径（文件或目录），默认 `.`。
+    #[serde(default = "default_list_path")]
+    pub path: String,
+    /// 只搜索路径匹配该 glob 的文件，例如 `*.rs` 或 `src/**/*.rs`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Grep {
+    fs: Arc<dyn FileSystem>,
+}
+
+impl Grep {
+    #[must_use]
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self { fs }
+    }
+}
+
+#[async_trait]
+impl Tool for Grep {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::from_schema::<GrepArgs>(
+            "grep",
+            "在根目录内按**字面子串**搜索文件内容（区分大小写），输出 `path:line: text`。\
+             **找代码/引用/配置时优先用它，而不是 run_command grep**。\
+             `path` 可以是文件或目录（默认根目录）；`glob` 按路径过滤文件\
+             （`*.rs` / `src/**/*.rs`）。最多 200 条；跳过二进制、大于 1 MiB 的文件与\
+             符号链接。无匹配返回空结果（不是错误）。",
+        )
+    }
+
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        let parsed: GrepArgs =
+            serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+        let result = self
+            .fs
+            .grep(&parsed.path, &parsed.pattern, parsed.glob.as_deref())
+            .await?;
+        if result.matches.is_empty() {
+            return Ok(ToolOutput::text(String::new()));
+        }
+        let mut lines: Vec<String> = result
+            .matches
+            .into_iter()
+            .map(|hit| format!("{}:{}: {}", hit.path, hit.line, hit.text))
+            .collect();
+        if result.truncated {
+            lines.push(format!(
+                "…（已截断，仅显示前 {MAX_GREP_MATCHES} 条）"
+            ));
+        }
+        Ok(ToolOutput::text(lines.join("\n")))
     }
 }
 
@@ -845,12 +1368,14 @@ impl Tool for ListDir {
     }
 }
 
-/// 三个文件工具；顺序即暴露给模型的顺序。
+/// 五个文件工具；顺序即暴露给模型的顺序。
 #[must_use]
 pub fn fs_tools(fs: Arc<dyn FileSystem>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ReadFile::new(Arc::clone(&fs))),
         Arc::new(WriteFile::new(Arc::clone(&fs))),
+        Arc::new(EditFile::new(Arc::clone(&fs))),
+        Arc::new(Grep::new(Arc::clone(&fs))),
         Arc::new(ListDir::new(fs)),
     ]
 }
@@ -1309,5 +1834,358 @@ mod tests {
             std::fs::read_to_string(root.path.join(".agents/skills/notes/SKILL.md")).unwrap(),
             "用户自己的\n"
         );
+    }
+
+    // ------------------------------------------------------------ edit_file
+
+    #[tokio::test]
+    async fn edit_file_replaces_exactly_one_match_and_reports_lines() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("main.rs"), "fn main() {\n    old();\n}\n")
+            .expect("写夹具");
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+        let tool = EditFile::new(Arc::clone(&fs));
+
+        let output = tool
+            .call(
+                &ctx(),
+                json!({ "path": "main.rs", "old_string": "old()", "new_string": "new()" }),
+            )
+            .await
+            .expect("应替换成功");
+        assert!(output.content.contains("已替换 1 处"), "{}", output.content);
+        assert!(output.content.contains("文件共 3 行"), "{}", output.content);
+        assert_eq!(
+            std::fs::read_to_string(root.path.join("main.rs")).unwrap(),
+            "fn main() {\n    new();\n}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_zero_match_points_at_read_file() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("a.txt"), "hello\n").expect("写夹具");
+        let tool = EditFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let err = tool
+            .call(
+                &ctx(),
+                json!({ "path": "a.txt", "old_string": "missing", "new_string": "x" }),
+            )
+            .await
+            .expect_err("0 次匹配必须报错");
+        assert!(
+            matches!(err, ToolError::InvalidArgs(ref message) if message.contains("read_file")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_multiple_match_refused_unless_replace_all() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("a.txt"), "x\nx\nx\n").expect("写夹具");
+        let tool = EditFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let err = tool
+            .call(
+                &ctx(),
+                json!({ "path": "a.txt", "old_string": "x", "new_string": "y" }),
+            )
+            .await
+            .expect_err("多次匹配默认必须报错");
+        assert!(
+            matches!(err, ToolError::InvalidArgs(ref message) if message.contains("3 次")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path.join("a.txt")).unwrap(),
+            "x\nx\nx\n",
+            "报错时文件不能变"
+        );
+
+        let output = tool
+            .call(
+                &ctx(),
+                json!({
+                    "path": "a.txt",
+                    "old_string": "x",
+                    "new_string": "y",
+                    "replace_all": true
+                }),
+            )
+            .await
+            .expect("replace_all 应全部替换");
+        assert!(output.content.contains("已替换 3 处"), "{}", output.content);
+        assert_eq!(
+            std::fs::read_to_string(root.path.join("a.txt")).unwrap(),
+            "y\ny\ny\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_binary_file() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("bin.dat"), [0x00, 0x01, 0x02]).expect("写二进制夹具");
+        let tool = EditFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let err = tool
+            .call(
+                &ctx(),
+                json!({ "path": "bin.dat", "old_string": "a", "new_string": "b" }),
+            )
+            .await
+            .expect_err("二进制文件必须拒绝");
+        assert!(
+            matches!(err, ToolError::InvalidArgs(ref message) if message.contains("二进制")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_path_outside_root() {
+        let root = TempRoot::create();
+        let tool = EditFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        for path in ["../etc/passwd", "/etc/passwd", ""] {
+            let err = tool
+                .call(
+                    &ctx(),
+                    json!({ "path": path, "old_string": "a", "new_string": "b" }),
+                )
+                .await
+                .expect_err("越界路径必须拒绝");
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "{path} 实际: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_file_empty_old_string_is_invalid() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("a.txt"), "hello\n").expect("写夹具");
+        let tool = EditFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let err = tool
+            .call(
+                &ctx(),
+                json!({ "path": "a.txt", "old_string": "", "new_string": "x" }),
+            )
+            .await
+            .expect_err("空 old_string 必须拒绝");
+        assert!(matches!(err, ToolError::InvalidArgs(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_file_does_not_follow_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempRoot::create();
+        let outside = TempRoot::create();
+        std::fs::write(outside.path.join("target.txt"), "old\n").expect("写外部夹具");
+        symlink(outside.path.join("target.txt"), root.path.join("link.txt")).expect("建符号链接");
+        let tool = EditFile::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let err = tool
+            .call(
+                &ctx(),
+                json!({ "path": "link.txt", "old_string": "old", "new_string": "new" }),
+            )
+            .await
+            .expect_err("不跟随符号链接");
+        assert!(
+            matches!(err, ToolError::InvalidArgs(ref message) if message.contains("符号链接")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path.join("target.txt")).unwrap(),
+            "old\n",
+            "链接目标不能被改"
+        );
+    }
+
+    // ------------------------------------------------------------ grep
+
+    #[tokio::test]
+    async fn grep_reports_file_and_line() {
+        let root = TempRoot::create();
+        std::fs::create_dir_all(root.path.join("src")).expect("建 src");
+        std::fs::write(
+            root.path.join("src").join("main.rs"),
+            "fn main() {\n    let needle = 1;\n}\n",
+        )
+        .expect("写夹具");
+        std::fs::write(root.path.join("notes.txt"), "needle\n").expect("写夹具");
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "needle" }))
+            .await
+            .expect("应能搜索");
+        assert!(
+            output.content.contains("src/main.rs:2:     let needle = 1;"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("notes.txt:1: needle"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_no_match_is_empty_not_error() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("a.txt"), "hello\n").expect("写夹具");
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "zzz" }))
+            .await
+            .expect("无匹配不是错误");
+        assert_eq!(output.content, "");
+    }
+
+    #[tokio::test]
+    async fn grep_glob_filters_files() {
+        let root = TempRoot::create();
+        std::fs::create_dir_all(root.path.join("src")).expect("建 src");
+        std::fs::write(root.path.join("a.rs"), "needle\n").expect("写夹具");
+        std::fs::write(root.path.join("b.txt"), "needle\n").expect("写夹具");
+        std::fs::write(root.path.join("src").join("c.rs"), "needle\n").expect("写夹具");
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "needle", "glob": "*.rs" }))
+            .await
+            .expect("应能按 glob 过滤");
+        assert!(output.content.contains("a.rs:1: needle"), "{}", output.content);
+        assert!(
+            output.content.contains("src/c.rs:1: needle"),
+            "{}",
+            output.content
+        );
+        assert!(!output.content.contains("b.txt"), "{}", output.content);
+
+        let nested = tool
+            .call(
+                &ctx(),
+                json!({ "pattern": "needle", "glob": "src/**/*.rs" }),
+            )
+            .await
+            .expect("应能按带目录的 glob 过滤");
+        assert!(
+            nested.content.contains("src/c.rs:1: needle"),
+            "{}",
+            nested.content
+        );
+        assert!(!nested.content.contains("a.rs"), "{}", nested.content);
+    }
+
+    #[tokio::test]
+    async fn grep_single_file_path_works() {
+        let root = TempRoot::create();
+        std::fs::create_dir_all(root.path.join("src")).expect("建 src");
+        std::fs::write(
+            root.path.join("src").join("main.rs"),
+            "needle one\nneedle two\n",
+        )
+        .expect("写夹具");
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(
+                &ctx(),
+                json!({ "pattern": "needle", "path": "src/main.rs" }),
+            )
+            .await
+            .expect("文件路径也应能搜索");
+        assert!(
+            output.content.contains("src/main.rs:1: needle one"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("src/main.rs:2: needle two"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_skips_binary_files() {
+        let root = TempRoot::create();
+        std::fs::write(root.path.join("bin.dat"), b"needle\x00binary").expect("写二进制夹具");
+        std::fs::write(root.path.join("text.txt"), "needle\n").expect("写文本夹具");
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "needle" }))
+            .await
+            .expect("应跳过二进制");
+        assert!(
+            output.content.contains("text.txt:1: needle"),
+            "{}",
+            output.content
+        );
+        assert!(!output.content.contains("bin.dat"), "{}", output.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempRoot::create();
+        let outside = TempRoot::create();
+        std::fs::write(outside.path.join("secret.txt"), "needle\n").expect("写外部夹具");
+        symlink(outside.path.join("secret.txt"), root.path.join("link.txt")).expect("建符号链接");
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "needle" }))
+            .await
+            .expect("应能搜索");
+        assert_eq!(output.content, "", "不应读出链接目标");
+    }
+
+    #[tokio::test]
+    async fn grep_caps_matches_at_the_limit() {
+        let root = TempRoot::create();
+        let body: String = (0..250).map(|_| "needle\n").collect();
+        std::fs::write(root.path.join("many.txt"), body).expect("写夹具");
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        let output = tool
+            .call(&ctx(), json!({ "pattern": "needle" }))
+            .await
+            .expect("应能搜索");
+        let lines: Vec<&str> = output.content.lines().collect();
+        assert_eq!(lines.len(), MAX_GREP_MATCHES + 1, "200 条命中 + 截断提示");
+        assert!(
+            lines.last().is_some_and(|line| line.contains("已截断")),
+            "{}",
+            output.content
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_rejects_path_outside_root() {
+        let root = TempRoot::create();
+        let tool = Grep::new(root.fs(SandboxPolicy::DangerFullAccess));
+
+        for path in ["../etc", "/etc", ""] {
+            let err = tool
+                .call(&ctx(), json!({ "pattern": "x", "path": path }))
+                .await
+                .expect_err("越界路径必须拒绝");
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "{path} 实际: {err:?}"
+            );
+        }
     }
 }

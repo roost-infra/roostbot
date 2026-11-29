@@ -13,7 +13,7 @@
 //! 一个 poller 在拉）。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use roostbot_market::{MarketProvider, SnapshotKind};
@@ -34,6 +34,8 @@ pub struct MarketStream {
     config: StreamConfig,
     owner: String,
     connections: AtomicUsize,
+    /// 写缓冲满而被丢掉的帧数（本节点累计；latest-wins 的代价，不是错误）。
+    dropped_frames: AtomicU64,
     started: AtomicBool,
 }
 
@@ -44,6 +46,7 @@ impl std::fmt::Debug for MarketStream {
             .field("config", &self.config)
             .field("owner", &self.owner)
             .field("connections", &self.connections.load(Ordering::Relaxed))
+            .field("dropped_frames", &self.dropped_frames.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -60,6 +63,7 @@ impl MarketStream {
             config,
             owner: format!("api-{}", Uuid::now_v7()),
             connections: AtomicUsize::new(0),
+            dropped_frames: AtomicU64::new(0),
             started: AtomicBool::new(false),
         }
     }
@@ -154,6 +158,22 @@ impl MarketStream {
     /// 连接关闭。
     pub fn connection_closed(&self) {
         self.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// 记一笔"写缓冲满、这一帧被丢掉"（`/status` 的 `dropped_frames`）。
+    ///
+    /// 丢的是**旧的最新值**：下一轮 poll 会带来更新的值，所以这是 latest-wins
+    /// 的正常代价，不是背压失败。计数只用于观测（压测 / 慢客户端定位）。
+    pub fn frame_dropped(&self, count: u64) {
+        if count > 0 {
+            self.dropped_frames.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// 本节点累计丢掉的帧数。
+    #[must_use]
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
 
     /// 订阅一组 symbol（每个 +1 watcher）。**幂等性由调用方保证**：同一条连接

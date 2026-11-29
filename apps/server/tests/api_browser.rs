@@ -269,7 +269,17 @@ async fn control_and_navigate_follow_the_hold() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({ "done": true }));
+    assert_eq!(body["done"], json!(true));
+    assert_eq!(
+        body["history"],
+        json!({
+            "index": 0,
+            "length": 1,
+            "url": "https://example.com/x",
+            "can_go_back": false,
+            "can_go_forward": false,
+        })
+    );
     assert_eq!(harness.fake.navigations(), vec!["https://example.com/x"]);
 
     let (status, body) = harness
@@ -291,6 +301,90 @@ async fn control_and_navigate_follow_the_hold() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({ "done": false, "reason": "not_held" }));
     assert_eq!(harness.fake.navigations().len(), 1);
+}
+
+/// back / forward / reload：走控制面的历史栈，边界是 409，响应带 `history`。
+#[tokio::test]
+async fn history_actions_follow_the_recorded_navigation() {
+    let harness = Harness::configured();
+    let workspace = harness.workspace().await;
+
+    // agent 身份（不带 holder）打开两页：没有人的租约也可以导航。
+    for url in ["https://example.com/a", "https://example.com/b"] {
+        let (status, body) = harness
+            .send(
+                &uri(&workspace, "browser-navigate"),
+                Some(json!({ "action": "open", "url": url })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["done"], json!(true));
+    }
+
+    let (status, body) = harness
+        .send(
+            &uri(&workspace, "browser-navigate"),
+            Some(json!({ "action": "back" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["done"], json!(true));
+    assert_eq!(body["history"]["index"], json!(0));
+    assert_eq!(body["history"]["url"], json!("https://example.com/a"));
+    assert_eq!(body["history"]["can_go_back"], json!(false));
+    assert_eq!(body["history"]["can_go_forward"], json!(true));
+
+    let (status, body) = harness
+        .send(
+            &uri(&workspace, "browser-navigate"),
+            Some(json!({ "action": "reload" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["history"]["index"], json!(0));
+
+    let (status, body) = harness
+        .send(
+            &uri(&workspace, "browser-navigate"),
+            Some(json!({ "action": "forward" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["history"]["url"], json!("https://example.com/b"));
+
+    let (status, body) = harness
+        .send(
+            &uri(&workspace, "browser-navigate"),
+            Some(json!({ "action": "back" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["history"]["url"], json!("https://example.com/a"));
+
+    // 到边界：409 + 稳定码 + 当前历史，且不再调运行时。
+    let before = harness.fake.navigations().len();
+    let (status, body) = harness
+        .send(
+            &uri(&workspace, "browser-navigate"),
+            Some(json!({ "action": "back" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code_of(&body), "browser_history_boundary");
+    assert_eq!(body["detail"]["history"]["index"], json!(0));
+    assert_eq!(harness.fake.navigations().len(), before);
+
+    assert_eq!(
+        harness.fake.navigations(),
+        vec![
+            "https://example.com/a",
+            "https://example.com/b",
+            "https://example.com/a",
+            "https://example.com/a",
+            "https://example.com/b",
+            "https://example.com/a",
+        ]
+    );
 }
 
 /// 人持有页面时 agent（不带 holder）的导航：409 `browser_held_by_human`。

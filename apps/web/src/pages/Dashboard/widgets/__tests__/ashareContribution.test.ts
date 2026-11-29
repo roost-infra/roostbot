@@ -19,6 +19,11 @@ describe('ashare-dashboard contribution', () => {
       'ashare.watchlistBoard',
       'ashare.agentDesk',
       'ashare.health',
+      'ashare.breadth',
+      'ashare.moversBoard',
+      'ashare.sectorHeat',
+      'ashare.volumeSurge',
+      'ashare.technicals',
     ]);
   });
 
@@ -37,8 +42,14 @@ describe('ashare-dashboard contribution', () => {
     expect(PRESETS_META.find((preset) => preset.id === 'ashare')?.pluginId).toBe('ashare-dashboard');
   });
 
-  it('the ashare preset is the four batch-1 widgets on one screen', () => {
+  it('the ashare preset is the A-share contribution on one screen', () => {
     const preset = getPreset('ashare');
     expect(preset.widgets.map((widget) => widget.type).sort()).toEqual([...ASHARE_WIDGET_TYPES].sort());
+  });
+
+  it('the ashare preset carries no TradingView (US) embeds', () => {
+    const preset = getPreset('ashare');
+    expect(preset.widgets.some((widget) => widget.type.startsWith('tv.'))).toBe(false);
+    expect(preset.widgets.some((widget) => widget.type === 'tv.stock-heatmap')).toBe(false);
   });
 });

@@ -40,6 +40,12 @@ pub const DEFAULT_SANDBOX_ROOT: &str = "/home/workspace";
 /// 覆盖沙箱根目录的环境变量名。
 pub const ROOT_ENV: &str = "ROOSTBOT_DAYTONA_ROOT";
 
+/// 创建沙箱时放行的域名清单（逗号分隔 → `domainAllowList`，issue #156）。
+pub const DOMAIN_ALLOWLIST_ENV: &str = "ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST";
+
+/// 创建沙箱时放行的 CIDR 清单（逗号分隔 → `networkAllowList`，issue #156）。
+pub const NETWORK_ALLOWLIST_ENV: &str = "ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST";
+
 /// 上传宿主工作区时跳过的目录名：版本库 / 依赖 / 构建产物 / 记忆挂载点。
 ///
 /// `.agents` 也跳过：它是控制面的挂载点（`CompositeFs` 路由到别处），
@@ -227,6 +233,59 @@ pub fn apply_tier(
     spec
 }
 
+/// `POST /sandbox` 的网络放行清单（`CreateSandbox.domainAllowList` /
+/// `networkAllowList`，都是**逗号分隔的字符串**：
+/// `daytona_api_client/models/create_sandbox.py:44-45`）。
+///
+/// **只有部分 Daytona 计划允许**在创建时指定白名单；受限 tier（组织默认
+/// 「limited network egress」，只放行 Daytona 自带的白名单域名）会直接给
+/// `400 Network access is restricted…`。这里**既不预判计划能力、也不吞错误**：
+/// 响应体原文由 [`http_error`] 原样写进 `ExecError`，让调用方看到 Daytona 的措辞。
+///
+/// 两个字段都是 `None` = 请求体里不出现该键（旧行为：走 Daytona 默认网络策略）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkAllowlist {
+    /// `domainAllowList`：逗号分隔域名（`ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST`）。
+    pub domains: Option<String>,
+    /// `networkAllowList`：逗号分隔 CIDR（`ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST`）。
+    pub networks: Option<String>,
+}
+
+impl NetworkAllowlist {
+    /// 直接从两个原始 env 值构造（各自归一化；空白/空项 → `None`）。
+    #[must_use]
+    pub fn from_raw(domains: Option<&str>, networks: Option<&str>) -> Self {
+        Self {
+            domains: normalize_allowlist(domains),
+            networks: normalize_allowlist(networks),
+        }
+    }
+
+    /// 两个清单都没有：请求体不带白名单字段。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_none() && self.networks.is_none()
+    }
+}
+
+/// 归一化逗号清单：去空白、丢空项，全空 → `None`。
+///
+/// 写成 `a.com, b.com` 也照收：Daytona 只认逗号分隔字符串，多余空格会被它当成
+/// 域名/网段的一部分（然后 400），所以在这里先收干净。
+#[must_use]
+pub fn normalize_allowlist(raw: Option<&str>) -> Option<String> {
+    let entries: Vec<&str> = raw?
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.join(","))
+    }
+}
+
 /// `POST /sandbox` 的请求体（`CreateSandbox` 模型，字段见
 /// `daytona_api_client/models/create_sandbox.py:37-54`）。
 ///
@@ -237,10 +296,14 @@ pub fn apply_tier(
 /// `sandbox.controller.ts:281-291` 在没有 `buildInfo` 时拒绝任何
 /// cpu/gpu/memory/disk；资源必须烘进 snapshot。只有最终 snapshot 为空时才把
 /// spec 的资源放进 body。
+/// `allowlist` 非空时带上 `domainAllowList` / `networkAllowList`（issue #156）。
+/// 只有部分 Daytona 计划允许；受限 tier 会在 `POST /sandbox` 回 400，响应体原文
+/// 经 [`http_error`] 上报，不做任何改写或降级重试。
 pub fn create_body(
     spec: &SandboxSpec,
     default_snapshot: Option<&str>,
     target: Option<&str>,
+    allowlist: Option<&NetworkAllowlist>,
 ) -> Result<Value, ExecError> {
     if spec.workspace_id.trim().is_empty() {
         return Err(fatal("workspace_id 为空"));
@@ -294,6 +357,15 @@ pub fn create_body(
     }
     if let Some(target) = target {
         body.insert("target".to_owned(), json!(target));
+    }
+    // 空清单 → 不发送字段（旧行为：Daytona 默认网络策略）。
+    if let Some(allowlist) = allowlist {
+        if let Some(domains) = allowlist.domains.as_deref() {
+            body.insert("domainAllowList".to_owned(), json!(domains));
+        }
+        if let Some(networks) = allowlist.networks.as_deref() {
+            body.insert("networkAllowList".to_owned(), json!(networks));
+        }
     }
     Ok(Value::Object(body))
 }
@@ -622,6 +694,8 @@ pub struct DaytonaProvider {
     tier: Option<SandboxTier>,
     /// 沙箱里工作区的根（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
     root: String,
+    /// 创建时带上的网络白名单（空 = 不发送，走 Daytona 默认策略）。
+    allowlist: NetworkAllowlist,
     /// 已创建过的工作区映射（按宿主根去重；最长前缀优先）。
     mappings: Arc<Mutex<Vec<WorkspaceMapping>>>,
     /// 本进程里已经同步过工作区文件的沙箱 id（`create` 幂等，重复回合不重复上传）。
@@ -643,6 +717,7 @@ impl DaytonaProvider {
             target: None,
             tier: None,
             root: DEFAULT_SANDBOX_ROOT.to_owned(),
+            allowlist: NetworkAllowlist::default(),
             mappings: Arc::new(Mutex::new(Vec::new())),
             synced: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -657,6 +732,7 @@ impl DaytonaProvider {
             target: None,
             tier: None,
             root: DEFAULT_SANDBOX_ROOT.to_owned(),
+            allowlist: NetworkAllowlist::default(),
             mappings: Arc::new(Mutex::new(Vec::new())),
             synced: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -679,6 +755,14 @@ impl DaytonaProvider {
     #[must_use]
     pub fn with_tier(mut self, tier: Option<SandboxTier>) -> Self {
         self.tier = tier;
+        self
+    }
+
+    /// 创建时带上的网络白名单（`ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST` /
+    /// `ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST`；空 = 不发送，旧行为）。
+    #[must_use]
+    pub fn with_allowlist(mut self, allowlist: NetworkAllowlist) -> Self {
+        self.allowlist = allowlist;
         self
     }
 
@@ -844,7 +928,14 @@ impl SandboxProvider for DaytonaProvider {
     /// trait 里没有单独的 `start`/`resume` 动词，恢复语义由 `create` 承担。
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
         let spec = apply_tier(spec, self.tier, self.snapshot.as_deref());
-        let body = create_body(&spec, self.snapshot.as_deref(), self.target.as_deref())?;
+        // 空清单 = 不发送白名单字段（旧行为：Daytona 默认网络策略）。
+        let allowlist = (!self.allowlist.is_empty()).then_some(&self.allowlist);
+        let body = create_body(
+            &spec,
+            self.snapshot.as_deref(),
+            self.target.as_deref(),
+            allowlist,
+        )?;
         let name = sandbox_name(&spec.workspace_id);
 
         // 先按名字查（API 的 `sandboxIdOrName` 两用，见 sandbox_api.py:4056）。
@@ -1390,7 +1481,7 @@ mod tests {
 
     #[test]
     fn create_body_uses_documented_field_names_and_units() {
-        let body = create_body(&spec(), None, Some("us-east-1")).unwrap();
+        let body = create_body(&spec(), None, Some("us-east-1"), None).unwrap();
         assert_eq!(body["name"], "roostbot-ws-ws-012345678");
         assert_eq!(body["snapshot"], "roostbot/snap:1");
         assert_eq!(body["env"]["A"], "1");
@@ -1414,7 +1505,7 @@ mod tests {
     fn create_body_sends_resources_only_without_a_snapshot() {
         let mut spec = spec();
         spec.image = None;
-        let body = create_body(&spec, None, None).unwrap();
+        let body = create_body(&spec, None, None, None).unwrap();
         assert!(body.get("snapshot").is_none());
         // cpu 只收整数核：1.5 → 2。
         assert_eq!(body["cpu"], 2);
@@ -1424,22 +1515,117 @@ mod tests {
         // 非法资源仍然在真正要发的时候校验。
         let mut bad = spec;
         bad.cpus = Some(0.0);
-        assert!(create_body(&bad, None, None).is_err());
+        assert!(create_body(&bad, None, None, None).is_err());
         let mut bad = spec;
         bad.memory_mb = Some(0);
-        assert!(create_body(&bad, None, None).is_err());
+        assert!(create_body(&bad, None, None, None).is_err());
     }
 
     #[test]
     fn create_body_prefers_spec_image_and_rejects_bad_env() {
         let mut spec = spec();
         spec.image = None;
-        let body = create_body(&spec, Some("default-snap"), None).unwrap();
+        let body = create_body(&spec, Some("default-snap"), None, None).unwrap();
         assert_eq!(body["snapshot"], "default-snap");
 
-        let mut bad = spec;
+        let mut bad = spec.clone();
         bad.env = vec![(String::new(), "x".to_owned())];
-        assert!(create_body(&bad, None, None).is_err());
+        assert!(create_body(&bad, None, None, None).is_err());
+    }
+
+    /// issue #156：不带白名单 = 旧行为（两个键都不出现）；带上就是逗号分隔字符串。
+    #[test]
+    fn create_body_sends_allowlists_only_when_configured() {
+        let body = create_body(&spec(), None, None, None).unwrap();
+        assert!(body.get("domainAllowList").is_none(), "{body}");
+        assert!(body.get("networkAllowList").is_none(), "{body}");
+
+        let empty = NetworkAllowlist::default();
+        let body = create_body(&spec(), None, None, Some(&empty)).unwrap();
+        assert!(body.get("domainAllowList").is_none(), "{body}");
+        assert!(body.get("networkAllowList").is_none(), "{body}");
+
+        let allowlist = NetworkAllowlist::from_raw(
+            Some(" ptc.example.test , api.example.com "),
+            Some("203.0.113.0/24, 10.0.0.0/8"),
+        );
+        let body = create_body(&spec(), None, None, Some(&allowlist)).unwrap();
+        assert_eq!(body["domainAllowList"], "ptc.example.test,api.example.com");
+        assert_eq!(body["networkAllowList"], "203.0.113.0/24,10.0.0.0/8");
+    }
+
+    /// env 解析：逗号清单归一化（去空白 / 丢空项），全空 → 不发送。
+    #[test]
+    fn allowlist_env_values_are_normalized_and_blank_means_absent() {
+        assert_eq!(normalize_allowlist(None), None);
+        assert_eq!(normalize_allowlist(Some("")), None);
+        assert_eq!(normalize_allowlist(Some("  , ,  ")), None);
+        assert_eq!(
+            normalize_allowlist(Some("a.com,, b.com,")),
+            Some("a.com,b.com".to_owned())
+        );
+
+        assert!(NetworkAllowlist::from_raw(None, Some(" ")).is_empty());
+        let allowlist = NetworkAllowlist::from_raw(Some(" ptc.example.test "), None);
+        assert_eq!(allowlist.domains.as_deref(), Some("ptc.example.test"));
+        assert_eq!(allowlist.networks, None);
+        assert!(!allowlist.is_empty());
+    }
+
+    /// 端到端（离网）：provider 配了白名单时，`POST /sandbox` 请求体带字段。
+    #[tokio::test]
+    async fn create_sends_the_network_allowlist_when_configured() {
+        let server = FakeHttpServer::start(|request| {
+            if request.method == "POST" && request.path_only() == "/sandbox" {
+                FakeResponse::json(201, r#"{"id":"sb-net","state":"started"}"#)
+            } else {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let provider = provider(&server).with_allowlist(NetworkAllowlist::from_raw(
+            Some("ptc.example.test"),
+            Some("192.0.2.0/24"),
+        ));
+        let handle = provider.create(spec()).await.unwrap();
+        assert_eq!(handle.id, "sb-net");
+
+        let request = server.last_request().unwrap();
+        assert_eq!(request.path_only(), "/sandbox");
+        let body = request.json();
+        assert_eq!(body["domainAllowList"], "ptc.example.test");
+        assert_eq!(body["networkAllowList"], "192.0.2.0/24");
+    }
+
+    /// issue #156：受限 tier 拒绝白名单时，Daytona 的 400 原文必须**原样**上报。
+    #[tokio::test]
+    async fn create_surfaces_the_daytona_400_body_verbatim() {
+        let server = FakeHttpServer::start(|request| {
+            if request.method == "POST" && request.path_only() == "/sandbox" {
+                FakeResponse::json(
+                    400,
+                    r#"{"message":"Network access is restricted for this organization"}"#,
+                )
+            } else {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let err = provider(&server)
+            .with_allowlist(NetworkAllowlist::from_raw(Some("ptc.example.test"), None))
+            .create(spec())
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("400"), "{message}");
+        assert!(
+            message.contains("Network access is restricted for this organization"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -2092,7 +2278,7 @@ mod tests {
             applied.image.as_deref(),
             Some(default_snapshot_name(SandboxTier::Performance).as_str())
         );
-        let body = create_body(&applied, None, None).unwrap();
+        let body = create_body(&applied, None, None, None).unwrap();
         assert_eq!(
             body["snapshot"],
             json!(default_snapshot_name(SandboxTier::Performance))
@@ -2131,7 +2317,7 @@ mod tests {
         assert_eq!(applied.image, None, "create_body 会用 default_snapshot");
         assert_eq!(applied.cpus, None, "#145：带 snapshot 不填资源");
         assert_eq!(applied.memory_mb, None);
-        let body = create_body(&applied, Some("configured:1"), None).unwrap();
+        let body = create_body(&applied, Some("configured:1"), None, None).unwrap();
         assert_eq!(body["snapshot"], "configured:1");
         assert!(body.get("cpu").is_none(), "{body}");
         assert!(body.get("memory").is_none(), "{body}");

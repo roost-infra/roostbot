@@ -58,8 +58,9 @@ pub use exec::{
     wait_from_env,
 };
 pub use fs::{
-    AGENTS_ROOT, CompositeFs, DirEntry, EntryKind, FileSystem, FsLimits, ListDir, ListDirResult,
-    LocalFs, Mount, PLATFORM_SKILLS_MANIFEST, ReadFile, ReadFileResult, RemoveOutcome,
+    AGENTS_ROOT, CompositeFs, DirEntry, EditFile, EditFileArgs, EditResult, EntryKind, FileSystem,
+    FsLimits, Grep, GrepArgs, GrepMatch, GrepResult, ListDir, ListDirResult, LocalFs,
+    MAX_GREP_MATCHES, Mount, PLATFORM_SKILLS_MANIFEST, ReadFile, ReadFileResult, RemoveOutcome,
     SKILLS_PREFIX, SandboxFs, USER_MEMORY_PREFIX, Usage, WORKSPACE_MEMORY_PREFIX, WriteFile,
     fs_tools, is_platform_skill_locked, is_within_workspace,
 };

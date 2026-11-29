@@ -315,6 +315,15 @@ impl FileSystem for CompositeFs {
         }
     }
 
+    /// 整份读取：按挂载点路由到后端自己的实现（默认后端因此能读满 1 MiB）。
+    async fn read_whole_file(&self, rel: &str) -> Result<String, ToolError> {
+        match self.route(rel)? {
+            Route::Mount { mount, rel: inner } => mount.backend.read_whole_file(&inner).await,
+            Route::Denied { .. } => Err(denied_not_found(rel)),
+            Route::Default(inner) => self.default.read_whole_file(&inner).await,
+        }
+    }
+
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
         let normalized = normalize_rel(rel)?;
         let depth = depth.max(1);

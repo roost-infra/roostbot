@@ -1,4 +1,4 @@
-# ADR 0021：在 `Model` trait 边界录制 transcript 做确定性回放
+# ADR 0028：在 `Model` trait 边界录制 transcript 做确定性回放
 
 - 状态：接受
 - 日期：2026-11-29

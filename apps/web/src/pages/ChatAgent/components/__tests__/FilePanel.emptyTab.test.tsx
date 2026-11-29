@@ -104,7 +104,8 @@ describe('FilePanel new tab menu', () => {
 
     fireEvent.contextMenu(screen.getByRole('button', { name: 'New tab' }));
     const menu = await screen.findByRole('menu');
-    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Files', 'Chart', 'Browser']);
+    // A review tab is offered whenever the panel has a thread to review.
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Files', 'Chart', 'Browser', 'Code review']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Chart' }));
 
     await screen.findByTestId('chart-surface');
@@ -120,7 +121,7 @@ describe('FilePanel new tab menu', () => {
 
     fireEvent.contextMenu(screen.getByRole('button', { name: 'New tab' }));
     const menu = await screen.findByRole('menu');
-    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Files', 'Chart']);
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Files', 'Chart', 'Code review']);
   });
 
   it('pins the Browser beside the listing on a computer with one', () => {

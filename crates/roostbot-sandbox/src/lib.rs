@@ -118,6 +118,25 @@ pub struct DaytonaSettings {
     /// `None` = 不声明桌面能力。预览走 Daytona 控制面的端口预览端点；
     /// toolbox 没有 `/computeruse/preview` 路由（#146）。
     pub desktop_port: Option<u16>,
+    /// `ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST`：创建时放行的域名（逗号分隔 →
+    /// `domainAllowList`，issue #156）。`None` = 不发送字段（旧行为）。
+    ///
+    /// 只有部分 Daytona 计划允许；受限 tier 会 400，原文上报不吞。
+    pub domain_allowlist: Option<String>,
+    /// `ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST`：创建时放行的 CIDR（逗号分隔 →
+    /// `networkAllowList`，issue #156）。`None` = 不发送字段（旧行为）。
+    pub network_allowlist: Option<String>,
+}
+
+impl DaytonaSettings {
+    /// 把两个原始 env 值并进设置（`from_env` 与单测共用，避免测试里改进程环境：
+    /// edition 2024 的 `set_var` 是 `unsafe`，本 crate `unsafe_code = "forbid"`）。
+    ///
+    /// 空白 / 只有逗号 → `None`，即**不发送**白名单字段（旧行为）。
+    fn apply_allowlist_env(&mut self, domain: Option<&str>, network: Option<&str>) {
+        self.domain_allowlist = daytona::normalize_allowlist(domain);
+        self.network_allowlist = daytona::normalize_allowlist(network);
+    }
 }
 
 impl Default for SandboxSettings {
@@ -139,6 +158,8 @@ impl Default for SandboxSettings {
                 tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
                 desktop_port: Some(desktop::DEFAULT_DESKTOP_PORT),
+                domain_allowlist: None,
+                network_allowlist: None,
             },
             allow_local_exec: false,
         }
@@ -216,6 +237,11 @@ impl SandboxSettings {
             },
             Err(_) => {}
         }
+        // 网络白名单（issue #156）：空白 / 只有逗号 = 不发送，保持旧行为。
+        settings.daytona.apply_allowlist_env(
+            non_empty(daytona::DOMAIN_ALLOWLIST_ENV).as_deref(),
+            non_empty(daytona::NETWORK_ALLOWLIST_ENV).as_deref(),
+        );
         settings.ssh = SshSettings::from_env();
         settings.allow_local_exec = matches!(
             non_empty("ROOSTBOT_ALLOW_LOCAL_EXEC").as_deref(),
@@ -305,7 +331,11 @@ impl ProviderRegistry {
                 .with_snapshot(settings.daytona.snapshot.clone())
                 .with_target(settings.daytona.target.clone())
                 .with_tier(settings.daytona.tier)
-                .with_root(settings.daytona.root.clone()),
+                .with_root(settings.daytona.root.clone())
+                .with_allowlist(daytona::NetworkAllowlist::from_raw(
+                    settings.daytona.domain_allowlist.as_deref(),
+                    settings.daytona.network_allowlist.as_deref(),
+                )),
             );
             providers.insert(SandboxProviderKind::Daytona, daytona);
         }
@@ -466,9 +496,66 @@ mod tests {
                 tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
                 desktop_port: Some(DEFAULT_DESKTOP_PORT),
+                domain_allowlist: None,
+                network_allowlist: None,
             },
             ..SandboxSettings::default()
         }
+    }
+
+    /// issue #156：两个 env 值 → `DaytonaSettings`（逗号归一化；空白 = 不发送）。
+    #[test]
+    fn daytona_allowlist_env_parses_into_settings() {
+        let mut daytona = SandboxSettings::default().daytona;
+        daytona.apply_allowlist_env(
+            Some(" ptc.example.test , api.example.com "),
+            Some("203.0.113.0/24, 10.0.0.0/8"),
+        );
+        assert_eq!(
+            daytona.domain_allowlist.as_deref(),
+            Some("ptc.example.test,api.example.com")
+        );
+        assert_eq!(
+            daytona.network_allowlist.as_deref(),
+            Some("203.0.113.0/24,10.0.0.0/8")
+        );
+
+        // 空白 / 只有逗号 = 不发送（旧行为）。
+        daytona.apply_allowlist_env(Some(" , "), Some(""));
+        assert_eq!(daytona.domain_allowlist, None);
+        assert_eq!(daytona.network_allowlist, None);
+    }
+
+    /// issue #156：settings → registry → provider → `POST /sandbox` 请求体。
+    #[tokio::test]
+    async fn registry_forwards_the_allowlist_into_the_create_body() {
+        use crate::fake_http::{FakeHttpServer, FakeResponse};
+
+        let server = FakeHttpServer::start(|request| {
+            if request.method == "POST" && request.path_only() == "/sandbox" {
+                FakeResponse::json(201, r#"{"id":"sb-net","state":"started"}"#)
+            } else {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut settings = daytona_settings();
+        settings.daytona.base_url = server.base_url();
+        settings
+            .daytona
+            .apply_allowlist_env(Some("ptc.example.test"), Some("203.0.113.0/24"));
+        let registry = ProviderRegistry::from_settings(&settings).unwrap();
+        registry
+            .default_provider()
+            .create(SandboxSpec::new("ws-allowlist"))
+            .await
+            .unwrap();
+
+        let body = server.last_request().unwrap().json();
+        assert_eq!(body["domainAllowList"], "ptc.example.test");
+        assert_eq!(body["networkAllowList"], "203.0.113.0/24");
     }
 
     #[test]

@@ -16,7 +16,7 @@ import { useTranslation } from 'react-i18next';
 import { authSessionCheck, registerAuthReset } from '@/lib/authResets';
 import { useHomeWorkspaceId } from '@/hooks/useHomeWorkspace';
 import { downloadVaultFile } from '../utils/api';
-import { resolveAttachmentCandidates } from '../utils/vaultTree';
+import { attachmentCacheKey, resolveAttachmentCandidates } from '../utils/vaultTree';
 
 /** `{workspace id}:{vault path}` → object URL. */
 const blobCache = new Map<string, string>();
@@ -41,7 +41,9 @@ export default function NoteImage({
   const { t } = useTranslation();
   const workspaceId = useHomeWorkspaceId();
   const candidates = resolveAttachmentCandidates(notePath, src);
-  const key = workspaceId ? `${workspaceId}:${candidates[0] ?? src}` : '';
+  // The key is the whole resolution request, not its first candidate: two
+  // spellings can start at the same path while only one may fall back to root.
+  const key = attachmentCacheKey(workspaceId, candidates);
   const [state, setState] = useState<LoadState>(() =>
     key && blobCache.has(key) ? 'loaded' : 'loading',
   );
