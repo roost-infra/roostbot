@@ -46,21 +46,39 @@ const RETAINED_TYPES = new Set<RenderBlock['type']>([
   'delete_workspace', 'stop_workspace', 'delete_thread', 'credit_pause', 'tool_approval', 'past_plan',
 ]);
 
+/** The market cards: the tape a turn looked at, kept after it ends. Exported
+ *  because a run of them also draws as one card (MessageContentSegments'
+ *  `lookupType`), and that must not depend on the retention list being
+ *  duplicated there. */
+export const MARKET_ARTIFACT_TYPES: ReadonlySet<string> = new Set([
+  'quote', 'stock_prices', 'market_overview', 'market_indices', 'sector_performance',
+]);
+
 /** Outcomes stay; lookups fold. A collapsed turn shows the answer and what the
  *  turn produced, and an inline card the answer restates in a sentence is part
  *  of the working, not part of the result: a research turn that consulted a
  *  dozen tools would otherwise collapse to a stack of a dozen cards and the
- *  fold would buy nothing. These five are not lookups. A preview is a
+ *  fold would buy nothing. These are not lookups. A preview is a
  *  deliverable, an annotated chart is a thing the reader works with, the approval only records consent while the receipt owns the
  *  order outcome and the link to its ledger entry, and a sent message has
  *  already left for another app, where the turn cannot take it back. An
  *  answer to a file comment has left for the file in the same way, and its
  *  line is the chat's only way there.
  *
+ *  The market cards are the result too, not a record of finding it. A quote,
+ *  a price series, an index board and a sector tape are what the reader asked
+ *  to see and keeps reading after the turn ends — hiding them behind the fold
+ *  loses the answer's evidence while the prose still refers to it. They are
+ *  small, bounded cards; a screener result or a filing is a long table and
+ *  stays a lookup, folded.
+ *
  *  Every other entry in `INLINE_ARTIFACT_MAP` is a lookup and folds. Adding a
  *  card type here is a product decision, so `contentProjection.foldRole.test.ts`
  *  pins the split rather than letting it drift with the map. */
-const RETAINED_ARTIFACTS = new Set(['preview_url', 'chart_annotation', 'order_receipt', 'message_delivery', 'artifact_comment']);
+const RETAINED_ARTIFACTS = new Set([
+  'preview_url', 'chart_annotation', 'order_receipt', 'message_delivery', 'artifact_comment',
+  ...MARKET_ARTIFACT_TYPES,
+]);
 
 function foldRole(block: RenderBlock): FoldRole {
   if (block.type === 'text') return 'text';
