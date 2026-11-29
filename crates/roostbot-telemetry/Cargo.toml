@@ -37,3 +37,5 @@ thiserror = "2"
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
+# 日志格式测试要解析 JSON 行；生产代码不用它（注入 id 是纯字符串插入）。
+serde_json = { workspace = true }

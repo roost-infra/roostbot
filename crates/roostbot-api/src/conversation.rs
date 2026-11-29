@@ -33,6 +33,7 @@ use roostbot_tools::{
 };
 use roostbot_wire::WireMapper;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 
 use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::Principal;
@@ -578,7 +579,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // 用户记忆的根属于 **bot 的主人**（身份的记忆），没有身份时才退回工作区主人。
     let bot_owner = bot.as_ref().map(|bot| bot.user_id.clone());
 
-    tokio::spawn(async move {
+    // 业务 span 的根：`http.request → run → model.call → tool.call → sandbox.exec`
+    // （见 `docs/design/observability.md` §8）。**不是**请求 span（那是 tower-http 的
+    // `http.request`），这里是回合级的：从起跑到终态落库，跨整个后台 task 持有。
+    // `run_id` / `thread_id` 只进 span 字段，绝不进 metric label（§0 基数红线）。
+    let run_span = tracing::info_span!(
+        "run",
+        run_id = %run_id,
+        thread_id = %thread_id,
+        source = source.as_str(),
+    );
+
+    let run = async move {
         // 回合的 turn id 也进 scope：工具要按回合落库（交棒命令的归属）。
         let scope = AgentScope::root(thread_id, run_id).with_turn_id(turn_id);
 
@@ -751,11 +763,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             ));
 
             let mut tool = RunCommand::new(
-                exec.server,
-                roostbot_policy::ExecPolicy::default(),
-                command_wait,
-            )
-            .with_default_cwd(exec.cwd);
+            exec.server,
+            roostbot_policy::ExecPolicy::default(),
+            command_wait,
+        )
+        .with_default_cwd(exec.cwd)
+        // `command_jobs_running` 的生命周期在工具层（交棒后后台 waiter 收口），
+        // 所以指标句柄从这里交给 `RunCommand`；disabled 时全部 no-op。
+        .with_telemetry(state.telemetry.clone());
             if let Some(jobs) = state.command_jobs.clone() {
                 tool = tool.with_jobs(jobs);
             }
@@ -865,10 +880,16 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 摘要复用同一个 `Arc<dyn Model>`（就是 model_factory 构造出来的那个），
         // 不另建 provider、不绕开密钥/base_url 的装配。
         let compaction = CompressionHook::new(
-            TokenBudget::from_context_window(context_window),
-            ModelCompactor::new(Arc::clone(&model)),
-        );
+        TokenBudget::from_context_window(context_window),
+        ModelCompactor::new(Arc::clone(&model)),
+    )
+    // `compaction` span + `compactions_total{strategy}` /
+    // `context_tokens_after_compaction` 的出口（见 `roostbot-compaction`）。
+    .with_telemetry(state.telemetry.clone());
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, max_steps());
+        // 引擎侧 span / 指标（`model.call`、`tool.call`、`model_retries_total`…）：
+        // 句柄从这里交给引擎，默认 disabled 时全部 no-op。
+        engine = engine.with_telemetry(state.telemetry.clone());
         // 回合墙钟：只在回合边界检查；0/缺省 = 关闭。
         if let Some(limit) = turn_wall_clock() {
             engine = engine.with_max_wall_clock(limit);
@@ -883,9 +904,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         }
         // 收件箱（T9）：引擎每步组装请求前 claim steering、回合边界 claim 一条
         // queued prompt。适配器把存储错误降级为空结果（见 `crate::inbox`）。
-        engine = engine.with_inbox(Arc::new(crate::inbox::ApiInbox::new(
-            state.stores.inbox.clone(),
-        )));
+        engine = engine.with_inbox(Arc::new(
+            crate::inbox::ApiInbox::new(state.stores.inbox.clone())
+                .with_telemetry(state.telemetry.clone()),
+        ));
 
         // 普通回合把用户这句话追加成最后一条消息；**续跑回合不追加**
         // （`prompt == None`）：历史里已经有 `assistant(tool_calls)`，引擎会在
@@ -983,6 +1005,16 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             ms_to_seconds(stream_metrics.total_ms),
         );
         telemetry.run_running_dec();
+        // 回合细节（第二批）：步数 / 工具调用数 / 模型输出字符数。
+        // - `steps` 来自引擎汇总的 `Usage.steps`；失败回合没有可信用量，**不观测**
+        //   （不把"读不到"伪造成 0 步）；
+        // - `tool_calls` 由 `TimedTool` 在 `Tool::call` 入口累计（失败调用也算）；
+        // - `chars` 是流式正文增量累计（`stream_metrics.chars`，按 `char` 计）。
+        if let Some(usage) = &usage {
+            telemetry.turn_steps(u64::from(usage.steps));
+        }
+        telemetry.turn_tool_calls(metrics.tool_calls());
+        telemetry.model_chars(&model_key, stream_metrics.chars);
         // 把 stream_metrics 的采样接进直方图（日志保留，指标是同一份数据的另一种出口）。
         // ttft 只认正文增量，没有就不观测（不伪造 0）。
         if let Some(ttft_ms) = stream_metrics.ttft_ms {
@@ -1045,7 +1077,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         }
 
         hub.retire_later(run_id);
-    });
+    };
+    tokio::spawn(run.instrument(run_span));
 }
 
 /// 回合开始时的技能准备：物化到磁盘 + 收集清单（T7a / T8b / issue #56 / #91）。

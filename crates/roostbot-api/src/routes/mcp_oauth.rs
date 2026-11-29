@@ -747,6 +747,9 @@ pub async fn refresh_schemas(
         .await
         .map_err(|err| {
             tracing::warn!(server = %name, error = %err, "MCP 工具发现失败");
+            // 用户显式刷新工具清单失败：`mcp_discovery_failures_total{server}`。
+            // 这是可重试的配置/网络问题，和"服务不可用"分开计数。
+            state.telemetry.mcp_discovery_failure(&name);
             McpError::service_unavailable(json!({
                 "code": "mcp_discovery_failed",
                 "server": name,

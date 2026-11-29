@@ -529,6 +529,8 @@ pub async fn resolve_direct_tools(
                 key: key.clone(),
                 workspace_root: workspace_root.clone(),
                 requires_approval: approval,
+                binding: tool.binding.as_str(),
+                telemetry: state.telemetry.clone(),
             }));
         }
     }
@@ -577,7 +579,7 @@ pub async fn attach_direct_tools(
         }
         registry.register(tool);
     }
-    crate::mcp_presets::attach_configured(registry, approval, sidecar).await
+    crate::mcp_presets::attach_configured(registry, approval, sidecar, &state.telemetry).await
 }
 
 /// 快照里绑定进 direct 面的工具（`direct` + `both`），保持快照顺序。
@@ -732,6 +734,13 @@ pub struct McpDirectTool {
     key: McpServerKey,
     workspace_root: PathBuf,
     requires_approval: bool,
+    /// 工具在快照里的绑定（`direct` / `both`），只用于指标 label。
+    binding: &'static str,
+    /// `mcp_tool_calls_total{server,binding,ok}` 的出口（默认 disabled）。
+    /// **只进指标 label 的三个有限值**：server 名（配置 key）、binding、ok；
+    /// 工具名／参数／结果不进 label（与通用 `tool_calls_total{tool,ok}` 是两个
+    /// 诊断面，不重复计数）。
+    telemetry: roostbot_telemetry::Telemetry,
 }
 
 impl std::fmt::Debug for McpDirectTool {
@@ -765,6 +774,18 @@ impl Tool for McpDirectTool {
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let result = self.call_and_report(args).await;
+        // 指标口径是"进过这个工具实现、且尝试了远端 call"：参数校验失败 /
+        // 快照复核失败也算一次（`ok=false`），与 tool_calls_total 的 ok 口径一致。
+        self.telemetry
+            .mcp_tool_call(&self.server, self.binding, result.is_ok());
+        result
+    }
+}
+
+impl McpDirectTool {
+    /// `Tool::call` 的本体（`ok` 指标在 `call` 里统一打，失败也算一次尝试）。
+    async fn call_and_report(&self, args: Value) -> Result<ToolOutput, ToolError> {
         // 快照里的 `inputSchema` 在本地先校验；坏参数不发往远端。
         // 放在 `ensure_still_direct` 之前：参数错是调用方错误，优先于
         // "工具被重新同步掉了"这类装配状态。
@@ -775,9 +796,7 @@ impl Tool for McpDirectTool {
         let result = self.call_remote(args).await?;
         Ok(ToolOutput::text(result))
     }
-}
 
-impl McpDirectTool {
     /// 复核快照里仍然存在这个工具，且绑定仍然是 direct/both。
     async fn ensure_still_direct(&self) -> Result<(), McpDirectError> {
         let snapshot = self

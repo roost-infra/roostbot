@@ -31,7 +31,8 @@ pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutco
 pub use message::{Message, Role, SUMMARY_PREFIX, ToolCall, summary_message};
 pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
 pub use model::{
-    Model, ModelError, ModelRequest, ModelResponse, PieceSink, ScriptedModel, StreamPiece, Usage,
+    Model, ModelError, ModelRequest, ModelResponse, PieceSink, RetryReason, ScriptedModel,
+    StreamPiece, Usage,
 };
 pub use sink::{AgentSink, FanoutSink, MemorySink, NullSink};
 pub use subagent::{
