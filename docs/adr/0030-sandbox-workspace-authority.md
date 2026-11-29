@@ -8,10 +8,10 @@
 远端 provider（当前是 daytona，见 `docs/design/sandbox-providers.md` §9）下，
 **沙箱是工作区内容的唯一权威**：回合内文件工具与 HTTP 文件面（`/workspaces/{id}/files`
 的列表 / 读 / 写 / 删 / 单次上传）共用 `workspace_composite_fs` 选出的同一个
-`SandboxFs` 默认后端；宿主 → 沙箱的上行同步只保留为**新沙箱的冷启动种子**
-（复用/唤醒已有沙箱、包括控制面重启后的第一次 `create` 都不再上传，否则会用
-宿主旧副本覆盖沙箱里的新内容）。local / docker / 注入执行器仍以宿主目录为默认
-后端，行为不变。
+`SandboxFs` 默认后端；宿主 → 沙箱的上行同步只保留为**冷启动种子**：
+已初始化的沙箱在复用/唤醒（包括控制面重启后的第一次 `create`）时不重传宿主副本，
+否则会用旧内容覆盖沙箱里的新内容；只有未完成初始化的沙箱（`seed-pending` 标记 /
+空工作区）才补种。local / docker / 注入执行器仍以宿主目录为默认后端，行为不变。
 
 `.agents/*`（用户记忆、工作区记忆、技能）**永远**是宿主 `CompositeFs` 挂载点，
 不进沙箱；`run_command` 会拒绝 `.agents` 的引用（含裸 `ls .agents`），提示改用
