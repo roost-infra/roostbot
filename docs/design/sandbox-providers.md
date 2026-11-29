@@ -563,18 +563,24 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 默认 `/workspace`（兼容旧部署）。控制面建 spec 与 `run_command` 的默认 cwd
 读同一个变量（`roostbot_tools::workspace_mount_from_env`）。
 
-### 镜像大小与冷启动（待 CI 首次构建后填）
+### 镜像大小与冷启动
 
 | 指标 | v0（公共镜像） | v1（#96 recipe） | v2（#184 + Office） |
 |---|---|---|---|
-| 压缩大小 | 未测 | 待 CI 构建后记录 | 待 CI 构建后记录（`sandbox-image.yml` 已打印 `docker image inspect` 的字节数） |
-| 冷启动（docker run → ready） | 未测 | 待 CI 构建后记录 | 同 v1（`CMD` 仍是 `sleep infinity`，Office 不常驻）；首次 `soffice` 调用多 1–3 s |
+| 镜像体积（未压缩） | 未测 | 未测 | **1834 MiB**（1923565136 B，`docker image inspect`，CI 实测） |
+| 冷启动（docker run → ready） | 未测 | 待 CI 首次构建后记录 | 同 v1（`CMD` 仍是 `sleep infinity`，Office 不常驻）；首次 `soffice` 调用多 1–3 s |
 | Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 | 随体积线性增加，待有账号环境记录 |
 
-本机没有 docker daemon / Daytona 凭据，以上三项**未实测**；体积数字由 CI 的
-`sandbox-image` job 打出，落回这张表。预估增量：Office 那一层 400–700 MB
-（仅装 `-core/-writer/-calc/-impress/-draw`，不装元包与 Java 依赖），
-npm 全局两个包 + `ironcalc` 约 10–40 MB，详见 ADR 0033。
+v2 的 1834 MiB 是 `sandbox-image` job 在 PR #227 上打出来的实测值
+（`.github/workflows/sandbox-image.yml` 的 "Image size" 步骤写进 step summary）。
+v1（#96）当初没有记录体积，所以**增量只能从构建日志反推**：加进来的 apt 层
+（LibreOffice core/common/writer/calc/impress/draw + 四种字体）在安装时声明
+"After this operation, 1785 MB of additional disk space will be used"，venv 那一层
+多 72.4 MB，npm 两个全局包是十几 MB 量级——都是**安装体积**，落到镜像里会更小
+（共享依赖去重 + 压缩）。要拿到精确增量，需要在 v1 上再跑一次同样的 job。
+
+本机没有 docker daemon / Daytona 凭据，冷启动与 snapshot 耗时**仍未实测**。
+详见 ADR 0033。
 
 ## 11. dsalpha provider 能力对照（issue #97）
 

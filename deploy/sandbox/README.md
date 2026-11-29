@@ -115,5 +115,10 @@ daemon，构建不了镜像，未填实测值）。`sandbox-image` job 的 "Imag
 | Node 全局包（pptxgenjs ~5 MiB + docx ~20 MiB + 依赖） | ~30 MiB |
 
 合计约 **+400 MiB 未压缩**（推送的压缩层小于此值）。构建时间主要花在 apt 装
-LibreOffice 与 `playwright install --with-deps`，预计比上一版多 1–2 分钟；
-两个数字都以 CI 日志为准，不在本机估算。
+LibreOffice 与 `playwright install --with-deps`，预计比上一版多 1–2 分钟。
+
+**实测（CI，PR #227）**：整个镜像是 **1834 MiB**（未压缩，`docker image inspect`
+= 1923565136 B），PR 构建 7 分 23 秒（含冒烟）。构建日志里 apt 那一层声明
+"1785 MB of additional disk space"、venv 那层 72.4 MB——那是**安装体积**，
+含临时文件与未去重的依赖，落到最终镜像里更小。v1（#96）当初没记录体积，
+所以精确增量还需要在 v1 上跑一次同样的 job 才能给出。
