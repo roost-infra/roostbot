@@ -1,12 +1,13 @@
 # roostbot 抓取片段（给运维合并，不是整份 prometheus.yml）
 #
 # 目标栈在 47.90.253.85 的 /opt/observability（Prometheus 127.0.0.1:9091，只抓本机）。
-# 把下面两个 job 追加到 prometheus.yml 的 `scrape_configs:` 列表里，然后
+# 把下面三个 job 追加到 prometheus.yml 的 `scrape_configs:` 列表里，然后
 #   docker compose restart prometheus   # 或 POST /-/reload（若开了 --web.enable-lifecycle）
 #
 # 端口约定（避开 9091/9101/8081/3101/3201/3300/4317/4318）：
-#   API    ROOSTBOT_METRICS_ADDR=127.0.0.1:9092
-#   worker ROOSTBOT_METRICS_ADDR=127.0.0.1:9093
+#   API     ROOSTBOT_METRICS_ADDR=127.0.0.1:9092
+#   worker  ROOSTBOT_METRICS_ADDR=127.0.0.1:9093
+#   gateway ROOSTBOT_METRICS_ADDR=127.0.0.1:9094
 #
 # 只绑 127.0.0.1：与现有栈一致，不需要 TLS/认证。跨机部署前先解决鉴权。
 - job_name: roostbot-api
@@ -28,4 +29,16 @@
     - targets: ['127.0.0.1:9093']
       labels:
         service: roostbot-worker
+        env: prod
+
+# 网关：短请求、低流量，但它是"起回合 / 拉起 computer"的权威；5xx 或延迟异常
+# 会让 api 侧表现为 grant 失败，必须能单独看到（看板见 roostbot-api.json 的网关行）。
+- job_name: roostbot-gateway
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  metrics_path: /metrics
+  static_configs:
+    - targets: ['127.0.0.1:9094']
+      labels:
+        service: roostbot-gateway
         env: prod
