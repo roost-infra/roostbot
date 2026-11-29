@@ -628,6 +628,11 @@ pub(crate) struct RunStart {
     /// `None` = 没算出来 / 这条起跑路径没有技能清单（测试装配）：**不记录**
     /// 读触发，避免把装配失败或身份缺失当成本回合"没有任何技能可用"。
     pub known_skills: Option<Vec<String>>,
+    /// 本轮带进来的排队文件评论（issue #198）；空 = 没有。
+    ///
+    /// 与技能同一落点：历史尾部一条临时消息（见 `message_comments` 的模块文档）。
+    /// 评论在起跑前已被领走（`delivery = sent`），这里只负责渲染。
+    pub comments: Vec<crate::message_comments::InjectedComment>,
     pub model: Arc<dyn Model>,
     /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
     ///
@@ -822,6 +827,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         resume,
         skills,
         known_skills,
+        comments,
         model,
         context_window,
         bot,
@@ -1363,6 +1369,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 诊断把它算成 ephemeral。没有技能时这里什么都不做，请求体逐字节不变。
         if !skills.is_empty() {
             messages.push(Message::user(crate::message_skills::render(&skills)));
+        }
+        // 排队的文件评论（issue #198）：同样追加在尾部，不进 items。放在技能
+        // **之后**——评论是这一轮具体要改的地方，离模型最近。
+        if !comments.is_empty() {
+            messages.push(Message::user(crate::message_comments::render(&comments)));
         }
 
         let (result, next_turn) = {
@@ -1966,6 +1977,7 @@ mod tests {
                 resume: Vec::new(),
                 skills,
                 known_skills,
+                comments: Vec::new(),
                 model,
                 context_window: 128_000,
                 bot: None,

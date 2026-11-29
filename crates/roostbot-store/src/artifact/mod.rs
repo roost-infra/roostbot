@@ -8,9 +8,11 @@
 //!
 //! 时间戳统一是 RFC 3339 字符串（PG 实现直接 `::text`）；内存实现只在
 //! 同一进程内比较，格式一致即可。
+pub mod anchor;
 pub mod memory;
 pub mod pg;
 
+pub use anchor::{AnchorError, CommentAnchor};
 pub use memory::MemoryArtifactStore;
 pub use pg::PgArtifactStore;
 
@@ -99,16 +101,74 @@ pub struct ArtifactVersion {
     pub published_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 评论怎么送到 agent 那里（issue #198，对齐前端 `ArtifactCommentDelivery`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentDelivery {
+    /// 留在文件上：只是给人看的注记，不进任何对话。
+    Note,
+    /// 等 `thread_id` 那个线程的下一次 send 带给 agent。
+    #[default]
+    Queued,
+    /// 已经进过一轮对话（注入后置位，避免重复注入）。
+    Sent,
+}
+
+impl CommentDelivery {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Queued => "queued",
+            Self::Sent => "sent",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "note" => Some(Self::Note),
+            "queued" => Some(Self::Queued),
+            "sent" => Some(Self::Sent),
+            _ => None,
+        }
+    }
+}
+
+// 锚点带 `f64`（归一化坐标），所以这条只有 `PartialEq`：不存在"逐字节相等"的
+// 语义，比较几何位置本来就是浮点比较。
+#[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactComment {
     pub id: Uuid,
     pub artifact_id: Uuid,
     pub version_seq: Option<i32>,
     pub author: String,
     pub body: String,
+    /// 这条评论钉在文件哪儿；`None` = 迁移前的评论没有位置。
+    pub anchor: Option<CommentAnchor>,
+    pub delivery: CommentDelivery,
+    /// 排队的目标线程（`delivery = Queued` 时有值）。
+    pub thread_id: Option<ThreadId>,
+    /// 评论时那版文件的内容地址（前端 `file_sha256`）。
+    pub file_sha256: Option<String>,
+    /// 评论时文件的标题，供队列/气泡显示。
+    pub title: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
+}
+
+/// 新建一条评论要落库的东西（issue #198 的 `CreateCommentRequest`）。
+#[derive(Debug, Clone)]
+pub struct NewArtifactComment {
+    pub id: Uuid,
+    pub version_seq: Option<i32>,
+    pub author: String,
+    pub body: String,
+    pub anchor: Option<CommentAnchor>,
+    pub delivery: CommentDelivery,
+    pub thread_id: Option<ThreadId>,
+    pub file_sha256: Option<String>,
+    pub title: Option<String>,
 }
 
 /// 评论线程里的一条消息（批次 4b）。
@@ -239,10 +299,7 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
     async fn add_comment(
         &self,
         artifact_id: Uuid,
-        comment_id: Uuid,
-        version_seq: Option<i32>,
-        author: &str,
-        body: &str,
+        comment: NewArtifactComment,
     ) -> Result<ArtifactComment, StoreError>;
     async fn update_comment(
         &self,
@@ -256,6 +313,45 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
         comment_id: Uuid,
     ) -> Result<Option<ArtifactComment>, StoreError>;
     async fn mark_read(&self, artifact_id: Uuid, user_id: &str) -> Result<(), StoreError>;
+
+    /// 改一条评论的投递去向：留在文件上（`note`）或排到某个线程（`queued`）。
+    ///
+    /// 已软删的评论返回 `None`；`thread_id` 只在 `Queued` 时有意义，
+    /// 其余状态存储实现会一起清空（delivery 与 thread_id 必须自洽）。
+    async fn set_comment_delivery(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        delivery: CommentDelivery,
+        thread_id: Option<ThreadId>,
+    ) -> Result<Option<ArtifactComment>, StoreError>;
+
+    /// 某线程排队中、该用户还没读的评论（issue #198），按创建时间升序，最多 `limit` 条。
+    ///
+    /// 队列口径（[`docs/contracts/artifacts.md`] 的 queued-comments）：
+    /// `delivery = Queued`，且线程是它自己排的那个线程、或者没指定线程而制品
+    /// 绑在这个线程上（迁移前的评论没有 `thread_id`）。只读，不动状态。
+    async fn queued_comments(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactComment>, StoreError>;
+
+    /// 领走某线程下一批排队中的评论（issue #198）：按创建时间升序取最多 `limit` 条，
+    /// **同一个存储动作里**把它们置成 `Sent` 并给 `user_id` 记已读，所以并发两次
+    /// send 不会重复带同一批。
+    ///
+    /// 返回 `(评论, 制品路径, 追问正文)`：路径与追问都在领取时一次取好——否则
+    /// "已经置 sent、却查不到路径/追问"会让评论被静默吞掉，或让模型只看到
+    /// 已经被追问撤销的旧要求。
+    async fn deliver_queued_comments(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError>;
 
     // ------------------------------------------------------------ 批次 4b
 

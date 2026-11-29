@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use roostbot_core::ThreadId;
 use roostbot_db::{
     AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentMessageRow, CommentRow,
-    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, VersionRow,
+    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, QueuedCommentRow,
+    VersionRow,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -15,7 +16,8 @@ use uuid::Uuid;
 use crate::StoreError;
 use crate::artifact::{
     Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
-    ArtifactPatch, ArtifactStore, ArtifactVersion, LeftOutFile, LeftOutReason, NewArtifact,
+    ArtifactPatch, ArtifactStore, ArtifactVersion, CommentAnchor, CommentDelivery, LeftOutFile,
+    LeftOutReason, NewArtifact, NewArtifactComment,
 };
 
 #[derive(Debug, Clone)]
@@ -80,16 +82,41 @@ fn version_from_row(row: VersionRow) -> ArtifactVersion {
 }
 
 fn comment_from_row(row: CommentRow) -> ArtifactComment {
+    // 落库的锚点一定是校验过的（API 入口把关）；这里读到坏形状不该整页 500，
+    // 也不该把评论藏起来：记一条 warn，当成"没有锚点"返回。
+    let anchor = row.anchor.as_ref().and_then(|value| {
+        CommentAnchor::from_json(value)
+            .inspect_err(|err| {
+                tracing::warn!(comment_id = %row.id, error = %err, "落库的评论锚点无法解析，按无锚点返回");
+            })
+            .ok()
+    });
     ArtifactComment {
         id: row.id,
         artifact_id: row.artifact_id,
         version_seq: row.version_seq,
         author: row.author,
         body: row.body,
+        anchor,
+        delivery: CommentDelivery::parse(&row.delivery).unwrap_or_default(),
+        thread_id: row.thread_id.map(ThreadId::from_uuid),
+        file_sha256: row.file_sha256,
+        title: row.title,
         created_at: row.created_at,
         updated_at: row.updated_at,
         deleted_at: row.deleted_at,
     }
+}
+
+fn queued_from_row(row: QueuedCommentRow) -> (ArtifactComment, String, Vec<String>) {
+    let replies = match row.replies.as_array() {
+        Some(replies) => replies
+            .iter()
+            .filter_map(|reply| reply.as_str().map(str::to_owned))
+            .collect(),
+        None => Vec::new(),
+    };
+    (comment_from_row(row.comment), row.artifact_path, replies)
 }
 
 fn message_from_row(row: CommentMessageRow) -> ArtifactCommentMessage {
@@ -278,17 +305,23 @@ impl ArtifactStore for PgArtifactStore {
     async fn add_comment(
         &self,
         artifact_id: Uuid,
-        comment_id: Uuid,
-        version_seq: Option<i32>,
-        author: &str,
-        body: &str,
+        comment: NewArtifactComment,
     ) -> Result<ArtifactComment, StoreError> {
+        let comment_id = comment.id;
         let row = NewCommentRow {
-            id: comment_id,
+            id: comment.id,
             artifact_id,
-            version_seq,
-            author: author.to_owned(),
-            body: body.to_owned(),
+            version_seq: comment.version_seq,
+            author: comment.author,
+            body: comment.body,
+            anchor: comment.anchor.as_ref().map(CommentAnchor::to_json),
+            delivery: comment.delivery.as_str().to_owned(),
+            thread_id: comment
+                .thread_id
+                .filter(|_| comment.delivery == CommentDelivery::Queued)
+                .map(|thread_id| thread_id.as_uuid()),
+            file_sha256: comment.file_sha256,
+            title: comment.title,
         };
         ArtifactRepo::insert_comment(&self.pool, &row)
             .await
@@ -298,6 +331,60 @@ impl ArtifactStore for PgArtifactStore {
             .map_err(|err| db_error(&err))?
             .map(comment_from_row)
             .ok_or(StoreError::ArtifactNotFound(artifact_id))
+    }
+
+    async fn set_comment_delivery(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        delivery: CommentDelivery,
+        thread_id: Option<ThreadId>,
+    ) -> Result<Option<ArtifactComment>, StoreError> {
+        Ok(ArtifactRepo::set_comment_delivery(
+            &self.pool,
+            artifact_id,
+            comment_id,
+            delivery.as_str(),
+            thread_id.map(|thread_id| thread_id.as_uuid()),
+        )
+        .await
+        .map_err(|err| db_error(&err))?
+        .map(comment_from_row))
+    }
+
+    async fn queued_comments(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactComment>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        Ok(
+            ArtifactRepo::queued_comments(&self.pool, thread_id.as_uuid(), user_id, after, limit)
+                .await
+                .map_err(|err| db_error(&err))?
+                .into_iter()
+                .map(comment_from_row)
+                .collect(),
+        )
+    }
+
+    async fn deliver_queued_comments(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        Ok(
+            ArtifactRepo::deliver_queued_comments(&self.pool, thread_id.as_uuid(), user_id, limit)
+                .await
+                .map_err(|err| db_error(&err))?
+                .into_iter()
+                .map(queued_from_row)
+                .collect(),
+        )
     }
 
     async fn update_comment(
