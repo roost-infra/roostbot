@@ -395,10 +395,37 @@ fn ms_to_seconds(ms: u64) -> f64 {
 /// `step limit` 失败，前端只看到一句 "Failed to send message"。
 /// 上限存在的意义是防止模型无限循环，不是限制正常的多工具任务。
 fn max_steps() -> u32 {
-    std::env::var("ROOSTBOT_MAX_STEPS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .map_or(DEFAULT_MAX_STEPS, |steps| steps.clamp(1, 500))
+    let Some(raw) = std::env::var("ROOSTBOT_MAX_STEPS").ok() else {
+        return DEFAULT_MAX_STEPS;
+    };
+    let Some(steps) = raw.trim().parse::<u32>().ok() else {
+        tracing::warn!(value = %raw, "ROOSTBOT_MAX_STEPS 不是合法整数，用默认 {DEFAULT_MAX_STEPS}");
+        return DEFAULT_MAX_STEPS;
+    };
+    let clamped = steps.clamp(1, 500);
+    if clamped != steps {
+        tracing::warn!(
+            value = steps,
+            clamped,
+            "ROOSTBOT_MAX_STEPS 超出 1..=500，已归一"
+        );
+    }
+    clamped
+}
+
+/// 回合墙钟上限（`ROOSTBOT_TURN_WALL_CLOCK_SECS`，0/缺省 = 关闭）。
+///
+/// 只在回合边界检查（工具执行中不打断），超限给结构化 stopped。
+fn turn_wall_clock() -> Option<Duration> {
+    let raw = std::env::var("ROOSTBOT_TURN_WALL_CLOCK_SECS").ok()?;
+    let Ok(secs) = raw.trim().parse::<u64>() else {
+        tracing::warn!(value = %raw, "ROOSTBOT_TURN_WALL_CLOCK_SECS 不是合法秒数，忽略");
+        return None;
+    };
+    if secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(secs))
 }
 
 /// 默认步数：足够一个多工具回合（建多个 Bot / 批量取数 / 反复校验）。
@@ -822,6 +849,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             ModelCompactor::new(Arc::clone(&model)),
         );
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, max_steps());
+        // 回合墙钟：只在回合边界检查；0/缺省 = 关闭。
+        if let Some(limit) = turn_wall_clock() {
+            engine = engine.with_max_wall_clock(limit);
+        }
         // 续跑：审批已结算的调用在模型循环**之前**补结果（否则模型看不到这次调用）。
         engine = engine.with_resume_calls(resume);
         engine = engine.with_compression(Arc::new(compaction));
