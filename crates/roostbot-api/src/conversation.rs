@@ -178,6 +178,9 @@ pub(crate) async fn record_thread_event(
 /// 尽力而为：读线程 / 工作区 / 偏好、物化、写库任何一步失败都只记日志，不拦
 /// 回合；偏好读失败时**整轮跳过**，不能把"读不到"当成"用户没有设置"写进历史。
 ///
+/// 技能清单算不出来时（没有工作区 / 工作区读不到）**不写稳定段**，但每回合的
+/// 时间戳照写——它独立于清单，也不声称任何关于技能的事实。
+///
 /// 返回值是**本回合可用技能名**（小写规范名，去重排序），给读触发中间件当
 /// "已知技能"集合用（issue #92）：读到不在清单里的名字不记录。只有"确实算出了
 /// 清单"才返回 `Some`——线程/工作区读不到时返回 `None`，调用方因此不会在装配
@@ -199,31 +202,45 @@ pub(crate) async fn sync_session_system(
     let thread = thread.as_ref()?;
     let bot_owner = bot.map(|bot| bot.user_id.clone());
     let whitelist = bot.map(|bot| bot.skills.clone()).unwrap_or_default();
-    // `None` = 没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
-    let entries = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await?;
+    // 技能清单与偏好互不依赖：各算一次，缺哪个就跳过哪一部分。
+    // `None` = 清单没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
+    let entries = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await;
+    // 用户偏好读**一次**：投资画像（issue #26）与时区（issue #188）都从这里来。
+    // 没设置 → 空对象；读失败 → 本轮不写稳定段（避免把存储抖动变成一条
+    // "没有画像 / 没有时区"的头部）。
+    let preferences = match session_preferences(state, thread_id).await {
+        Ok(preferences) => Some(preferences),
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读用户偏好失败，本回合跳过会话 system");
+            None
+        }
+    };
+    // 时区在头部与时间戳里必须一致，所以只在这里校验一次（非法值当作没设置）。
+    let timezone = preferences.as_ref().and_then(|payload| {
+        crate::runtime_context::normalize_timezone(crate::routes::users::preference_text(
+            payload, "timezone",
+        ))
+    });
+    let Some(entries) = entries else {
+        // 清单算不出来：稳定段与技能名都不写（不把"读不到"写成"没有技能"），
+        // 但**每回合的时间戳照写**——它是独立于技能清单的时间事实。
+        if preferences.is_some() {
+            append_turn_stamp(state, thread_id, turn_id, run_id, timezone.as_deref()).await;
+        }
+        return None;
+    };
     // 读触发校验集合：清单里有的名字才允许记录（未知 / 停用 / 被白名单排除的不记）。
-    // 先算出来再读画像：画像读失败只是不写 system，不影响这一轮"哪些技能可用"。
     let mut known: Vec<String> = entries
         .iter()
         .map(|entry| entry.name.to_lowercase())
         .collect();
     known.sort();
     known.dedup();
-    // 用户偏好读**一次**：投资画像（issue #26）与时区（issue #188）都从这里来。
-    // 没设置 → 空对象；读失败 → 本轮不写 system（避免把存储抖动变成一条
-    // "没有画像 / 没有时区"的头部）。
-    let preferences = match session_preferences(state, thread_id).await {
-        Ok(preferences) => preferences,
-        Err(err) => {
-            tracing::warn!(%thread_id, error = %err, "读用户偏好失败，本回合跳过会话 system");
-            return Some(known);
-        }
+    let Some(preferences) = preferences else {
+        // 偏好读失败：连画像/时区都不写，但"这一轮哪些技能可用"仍然可信。
+        return Some(known);
     };
     let profile = crate::investing_profile::render(&preferences);
-    // 时区在头部与时间戳里必须一致，所以只在这里校验一次（非法值当作没设置）。
-    let timezone = crate::runtime_context::normalize_timezone(
-        crate::routes::users::preference_text(&preferences, "timezone"),
-    );
     // 运行时上下文稳定段（issue #188）：工作区 / 时区与相对日期规则 / 记忆索引 /
     // 任务目录。**绝对时间不在这一段**（见 `crate::runtime_context` 的模块文档）。
     let runtime = match session_runtime_context(state, thread, bot, timezone.as_deref()).await {
@@ -264,7 +281,6 @@ pub(crate) async fn sync_session_system(
     };
     let previous_hash = thread.settings.skills_hash.as_deref();
     // 稳定段没变时**不能提前 return**：本回合的时间戳还要写（它不受 hash 门控）。
-    let mut head_appended = false;
     let stable = crate::skills_prompt::skills_append(
         previous_hash,
         last_injected.as_deref(),
@@ -287,7 +303,6 @@ pub(crate) async fn sync_session_system(
             tracing::warn!(%thread_id, error = %err, "会话 system 落库失败，本回合不注入");
             return Some(known);
         }
-        head_appended = true;
         if let Err(err) = state
             .stores
             .thread
@@ -298,52 +313,63 @@ pub(crate) async fn sync_session_system(
             tracing::warn!(%thread_id, error = %err, "会话 system hash 写入失败（用文本兜底）");
         }
     }
-    // 每回合的**绝对时间戳**（issue #188：回合 system 里要有当前时间/时区）。
-    //
-    // 为什么单独一条、而不是并进上面的稳定段：稳定段被 `skills_hash` 门控，把
-    // "22:18" 放进去就等于每回合把整条 system 重新追加一遍。单独追加一条小的
-    // `[System context update]` 既满足"每回合都有当前时间"，也保住"内容没变就
-    // 一个字节都不追加"（前缀缓存）。标记已在 `prefix_diag::EPHEMERAL_MARKERS`
-    // 里，前缀诊断不会把它算进稳定前缀。
-    //
-    // 同一分钟内的重试（同一时刻的时间戳）不重复写：与**含时间戳**的最后一条
-    // system 逐字节比较。稳定段这一回合刚追加过时不必再查——那它一定不等于时间戳。
-    let (zone, local) = crate::runtime_context::localize(chrono::Utc::now(), timezone.as_deref());
+    append_turn_stamp(state, thread_id, turn_id, run_id, timezone.as_deref()).await;
+    Some(known)
+}
+
+/// 每回合的**绝对时间戳**（issue #188：回合 system 里要有当前时间/时区）。
+///
+/// 为什么单独一条、而不是并进稳定段：稳定段被 `skills_hash` 门控，把"22:18"
+/// 放进去就等于每回合把整条 system 重新追加一遍。单独追加一条小的
+/// `[System context update]` 既满足"每回合都有当前时间"，也保住"内容没变就一个
+/// 字节都不追加"（前缀缓存）。标记已在 `prefix_diag::EPHEMERAL_MARKERS` 里，
+/// 前缀诊断不会把它算进稳定前缀。
+///
+/// 同一分钟内的重试（同一时刻的时间戳）不重复写：与**含时间戳**的最后一条
+/// system 逐字节比较。它也因此与"本回合是否追加了稳定段"无关——刚追加的稳定段
+/// 一定不等于时间戳。
+///
+/// 单独一个函数还有一个原因：技能清单算不出来时（没有工作区 / 工作区读不到）
+/// 稳定段跳过，但**时间戳照写**——它不依赖清单，也不声称任何关于技能的事实。
+async fn append_turn_stamp(
+    state: &AppState,
+    thread_id: ThreadId,
+    turn_id: TurnId,
+    run_id: RunId,
+    timezone: Option<&str>,
+) {
+    let (zone, local) = crate::runtime_context::localize(chrono::Utc::now(), timezone);
     let stamp = crate::runtime_context::render_turn_stamp(local, &zone);
-    let same_as_last = if head_appended {
-        false
-    } else {
-        match state
-            .stores
-            .thread
-            .last_system_message(thread_id, None)
-            .await
-        {
-            Ok(text) => text.as_deref() == Some(stamp.as_str()),
-            Err(err) => {
-                tracing::warn!(%thread_id, error = %err, "读最后一条 system 失败，按需写入时间戳");
-                false
-            }
+    let same_as_last = match state
+        .stores
+        .thread
+        .last_system_message(thread_id, None)
+        .await
+    {
+        Ok(text) => text.as_deref() == Some(stamp.as_str()),
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读最后一条 system 失败，按需写入时间戳");
+            false
         }
     };
-    if !same_as_last {
-        let item = Item {
-            seq: None,
-            id: ItemId::now(),
-            turn_id,
-            status: ItemStatus::Completed,
-            kind: ItemKind::SystemMessage { text: stamp },
-        };
-        if let Err(err) = state
-            .stores
-            .thread
-            .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
-            .await
-        {
-            tracing::warn!(%thread_id, error = %err, "本回合时间戳落库失败（本回合没有当前时间）");
-        }
+    if same_as_last {
+        return;
     }
-    Some(known)
+    let item = Item {
+        seq: None,
+        id: ItemId::now(),
+        turn_id,
+        status: ItemStatus::Completed,
+        kind: ItemKind::SystemMessage { text: stamp },
+    };
+    if let Err(err) = state
+        .stores
+        .thread
+        .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
+        .await
+    {
+        tracing::warn!(%thread_id, error = %err, "本回合时间戳落库失败（本回合没有当前时间）");
+    }
 }
 
 /// 线程 owner 的偏好原文（投资画像 + 时区都从这里渲染）。
@@ -2567,6 +2593,48 @@ mod tests {
             "没有索引时整段不写: {}",
             cleared[2]
         );
+    }
+
+    /// issue #188：没有工作区（房间回合等）时稳定段写不了，但每回合的时间戳照写。
+    #[tokio::test]
+    async fn turn_stamp_is_written_even_without_a_workspace() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        state
+            .stores
+            .user
+            .get_or_create("user-a")
+            .await
+            .expect("建用户");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    // 指向一个不存在的工作区：`turn_skill_prompt` 因此算不出清单。
+                    workspace_id: roostbot_core::WorkspaceId::now(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        let known = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        assert!(known.is_none(), "清单算不出来 → 技能名未知");
+        assert!(
+            session_items(&store, thread_id).await.is_empty(),
+            "工作区读不到时不写稳定段（不把读不到写成没有技能）"
+        );
+        let stamps = turn_stamps(&store, thread_id).await;
+        assert_eq!(stamps.len(), 1, "时间戳仍然要写");
+        assert!(stamps[0].contains("当前时间："), "{}", stamps[0]);
     }
 
     /// issue #57：bot 身份进会话 system，顺序在基础提示之后、投资画像之前；
