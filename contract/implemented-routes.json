@@ -765,6 +765,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/market-data/indicators/{symbol}"
+  },
+  {
+    "method": "GET",
     "path": "/ws/v1/market-data/status"
   },
   {

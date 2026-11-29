@@ -45,6 +45,8 @@ roostbot-agent = { workspace = true }
 roostbot-tools = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-store = { workspace = true }
+# 指标端点的契约测试要注入"按片回放录制响应"的原生 provider（不碰外网）。
+roostbot-market = { workspace = true }
 # 批次 10 的沙箱接口契约测试：假 provider / 假执行器直接实现 provider 层的 trait。
 roostbot-exec = { workspace = true }
 roostbot-policy = { workspace = true }
