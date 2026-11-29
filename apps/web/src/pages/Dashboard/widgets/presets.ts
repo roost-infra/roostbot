@@ -236,24 +236,36 @@ export function agentDeskPreset(): Pick<DashboardPrefs, 'widgets' | 'layouts' | 
 
 /**
  * A-SHARE BOARD — the P0 A-share working screen (issue #104, ADR 0019).
- * The index strip opens the tape; the reader's own watchlist takes the wide
- * column with the agent desk beside it, and the data-health strip closes the
- * page. It is deliberately its own preset rather than a rewrite of the
- * trader layouts: the widgets it names are the A-share contribution, and one
- * of them says when the figures on screen were last true.
+ * The index strip opens the tape, then the breadth gauge, sector heat and
+ * volume-surge rail read the whole market at once. The movers board and the
+ * selected symbol's technicals take the middle, and the reader's own watchlist
+ * with the agent desk closes the canvas above the data-health strip. No
+ * TradingView embed: the US heatmap belongs to the US presets, and this board
+ * only names the A-share contribution (its widgets also print when their
+ * figures were last true).
  */
 export function asharePreset(): Pick<DashboardPrefs, 'widgets' | 'layouts' | 'version'> {
   const indices = { id: newId('ai'), type: 'ashare.indices', config: {} };
-  const board = { id: newId('ab'), type: 'ashare.watchlistBoard', config: {} };
+  const breadth = { id: newId('ab'), type: 'ashare.breadth', config: {} };
+  const sectors = { id: newId('as'), type: 'ashare.sectorHeat', config: {} };
+  const surge = { id: newId('av'), type: 'ashare.volumeSurge', config: { days: 5 } };
+  const movers = { id: newId('am'), type: 'ashare.moversBoard', config: {} };
+  const technicals = { id: newId('at'), type: 'ashare.technicals', config: { symbol: '600519.SH' } };
+  const board = { id: newId('aw'), type: 'ashare.watchlistBoard', config: {} };
   const desk = { id: newId('ad'), type: 'ashare.agentDesk', config: {} };
   const health = { id: newId('ah'), type: 'ashare.health', config: {} };
 
-  const widgets = [indices, board, desk, health];
+  const widgets = [indices, breadth, sectors, surge, movers, technicals, board, desk, health];
   const layouts: RGLItem[] = [
     { i: indices.id, x: 0, y: 0, w: 12, h: 5 },
-    { i: board.id, x: 0, y: 5, w: 7, h: 20 },
-    { i: desk.id, x: 7, y: 5, w: 5, h: 20 },
-    { i: health.id, x: 0, y: 25, w: 12, h: 7 },
+    { i: breadth.id, x: 0, y: 5, w: 4, h: 10 },
+    { i: sectors.id, x: 4, y: 5, w: 4, h: 13 },
+    { i: surge.id, x: 8, y: 5, w: 4, h: 13 },
+    { i: movers.id, x: 0, y: 18, w: 6, h: 16 },
+    { i: technicals.id, x: 6, y: 18, w: 6, h: 22 },
+    { i: board.id, x: 0, y: 40, w: 7, h: 18 },
+    { i: desk.id, x: 7, y: 40, w: 5, h: 18 },
+    { i: health.id, x: 0, y: 58, w: 12, h: 8 },
   ];
   return makePrefs(widgets, layouts);
 }
@@ -299,6 +311,11 @@ export const PRESETS_META: readonly PresetMeta[] = [
     bestForKey: 'dashboard.widgets.presets.ashare.bestFor',
     pillKeys: [
       'dashboard.widgets.presets.ashare.pills.indices',
+      'dashboard.widgets.presets.ashare.pills.breadth',
+      'dashboard.widgets.presets.ashare.pills.sectorHeat',
+      'dashboard.widgets.presets.ashare.pills.volumeSurge',
+      'dashboard.widgets.presets.ashare.pills.movers',
+      'dashboard.widgets.presets.ashare.pills.technicals',
       'dashboard.widgets.presets.ashare.pills.watchlist',
       'dashboard.widgets.presets.ashare.pills.agentDesk',
       'dashboard.widgets.presets.ashare.pills.health',

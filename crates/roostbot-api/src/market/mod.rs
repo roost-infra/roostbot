@@ -56,6 +56,8 @@ pub mod ttl {
     pub const MARKET_STATUS: Duration = Duration::from_secs(15);
     /// 概览 / 分析师数据这类低频数据。
     pub const FUNDAMENTAL: Duration = Duration::from_secs(300);
+    /// A 股聚合（`/ashare/*`）：全市场 clist 翻页重，45s 内共享同一份结果。
+    pub const ASHARE: Duration = Duration::from_secs(45);
     /// 股票名称映射（几乎不变）。
     pub const NAMES: Duration = Duration::from_secs(3600);
     /// 新闻列表 / 详情。

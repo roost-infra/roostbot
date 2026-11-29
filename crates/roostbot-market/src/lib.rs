@@ -39,6 +39,8 @@
 //!   `roostbot-api::routes::features`。
 
 pub mod cache;
+// 东财 clist（全市场 / 板块列表）的纯解析与聚合（ADR 0019 的 A 股聚合端点）。
+pub mod clist;
 pub mod eastmoney;
 pub mod error;
 // 技术指标（纯函数、无 IO）：MA/EMA/MACD/KDJ/RSI/BOLL/ATR/OBV + 量比 / 换手率 /
@@ -54,6 +56,7 @@ pub(crate) mod symbols;
 pub mod tencent;
 pub mod transport;
 
+pub use clist::{RankField, RankOrder, SectorKind};
 pub use eastmoney::{EastmoneyConfig, EastmoneyProvider, ProviderHealth};
 pub use error::MarketError;
 pub use multisource::{
@@ -244,4 +247,48 @@ pub trait MarketProvider: Send + Sync + std::fmt::Debug {
         from: Option<&str>,
         to: Option<&str>,
     ) -> Result<Value, MarketError>;
+
+    // -------------------------------------------------------------- A 股聚合
+    //
+    // ADR 0019 的四个 `/market-data/ashare/*` 端点。默认实现是"该数据源
+    // 不提供此能力"（API 501），只有东财（及其源链的 primary）实现真正的
+    // 聚合；测试注入的假 provider 可以只实现 MarketProvider 的其它方法。
+    //
+    // 返回值就是端点响应体（`{as_of, stale, source, ...}`），不走代理层的
+    // `{data, …}` 信封：聚合结果本身就是前端读的对象。
+
+    /// 全市场涨跌分布：`{total, up, down, flat, limit_up, limit_down,
+    /// temperature, distribution, as_of, stale, source}`。
+    async fn ashare_breadth(&self) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 全市场排行：`{field, order, items, as_of, stale, source}`。
+    async fn ashare_rank(
+        &self,
+        _field: RankField,
+        _order: RankOrder,
+        _limit: usize,
+    ) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 行业 / 概念板块：`{kind, items, as_of, stale, source}`。
+    async fn ashare_sectors(&self, _kind: SectorKind, _limit: usize) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 放量榜：`{days, items, as_of, stale, source}`。
+    async fn ashare_volume_surge(&self, _days: u32, _limit: usize) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+}
+
+/// 数据源没有 A 股聚合能力时的稳定错误（API → 501 + `ashare_unavailable`）。
+#[must_use]
+pub fn ashare_unavailable() -> MarketError {
+    MarketError::Unavailable {
+        code: "ashare_unavailable",
+        message: "该数据源不提供 A 股全市场聚合数据".to_owned(),
+    }
 }
