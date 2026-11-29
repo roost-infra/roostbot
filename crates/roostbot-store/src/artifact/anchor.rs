@@ -651,7 +651,7 @@ mod tests {
     /// 每种 kind 都能从 JSON 读进来、原样写回去（round-trip 的字段不丢）。
     #[test]
     fn every_kind_round_trips_verbatim() {
-        let cases: Vec<(&str, Value)> = vec![
+        let cases: [(&str, Value); 7] = [
             (
                 "element",
                 json!({

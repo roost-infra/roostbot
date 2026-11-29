@@ -1338,7 +1338,7 @@ async fn queued_comments_cross_user_and_bad_cursor_are_404_or_400() {
 async fn every_anchor_kind_round_trips_through_the_api() {
     let harness = Harness::new();
     let artifact_id = harness.seed("reports/光模块.md").await;
-    let anchors = [
+    let cases = [
         json!({
             "kind": "element",
             "path": "div#root > p:nth-child(2)",
@@ -1384,7 +1384,7 @@ async fn every_anchor_kind_round_trips_through_the_api() {
             ]
         }),
     ];
-    for anchor in anchors {
+    for anchor in cases {
         let kind = anchor["kind"].as_str().expect("kind 是字符串").to_owned();
         let response = harness
             .call(
