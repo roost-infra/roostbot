@@ -1,0 +1,9 @@
+{
+  "name": "@roostbot/remote-coder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server that implements GitHub issues in a Daytona sandbox with Claude Code (DeepSeek) and opens a PR",
+  "bin": { "remote-coder": "./server.mjs" },
+  "scripts": { "start": "node server.mjs" }
+}
