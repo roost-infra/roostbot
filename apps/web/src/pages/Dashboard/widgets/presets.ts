@@ -9,13 +9,14 @@ export type PresetId =
   | 'trader'
   | 'trader-tv'
   | 'portfolio-steward'
-  | 'agent-desk';
+  | 'agent-desk'
+  | 'ashare';
 
 export interface PresetMeta {
   id: PresetId;
   popular?: boolean;
   /** Built-in page plugin that contributes this preset; absent means core. */
-  pluginId?: 'market-center';
+  pluginId?: 'market-center' | 'ashare-dashboard';
   /** i18n keys for the user-facing chrome. Required — render sites resolve
    *  via `t(key)`. Use a `dashboard.widgets.presets.<id>.<field>` shape so
    *  `keys.test.ts` picks them up automatically. */
@@ -233,6 +234,30 @@ export function agentDeskPreset(): Pick<DashboardPrefs, 'widgets' | 'layouts' | 
   return makePrefs(widgets, layouts);
 }
 
+/**
+ * A-SHARE BOARD — the P0 A-share working screen (issue #104, ADR 0019).
+ * The index strip opens the tape; the reader's own watchlist takes the wide
+ * column with the agent desk beside it, and the data-health strip closes the
+ * page. It is deliberately its own preset rather than a rewrite of the
+ * trader layouts: the widgets it names are the A-share contribution, and one
+ * of them says when the figures on screen were last true.
+ */
+export function asharePreset(): Pick<DashboardPrefs, 'widgets' | 'layouts' | 'version'> {
+  const indices = { id: newId('ai'), type: 'ashare.indices', config: {} };
+  const board = { id: newId('ab'), type: 'ashare.watchlistBoard', config: {} };
+  const desk = { id: newId('ad'), type: 'ashare.agentDesk', config: {} };
+  const health = { id: newId('ah'), type: 'ashare.health', config: {} };
+
+  const widgets = [indices, board, desk, health];
+  const layouts: RGLItem[] = [
+    { i: indices.id, x: 0, y: 0, w: 12, h: 5 },
+    { i: board.id, x: 0, y: 5, w: 7, h: 20 },
+    { i: desk.id, x: 7, y: 5, w: 5, h: 20 },
+    { i: health.id, x: 0, y: 25, w: 12, h: 7 },
+  ];
+  return makePrefs(widgets, layouts);
+}
+
 export const PRESETS_META: readonly PresetMeta[] = [
   {
     id: 'assistant',
@@ -262,6 +287,21 @@ export const PRESETS_META: readonly PresetMeta[] = [
       'dashboard.widgets.presets.morningBrief.pills.news',
       'dashboard.widgets.presets.morningBrief.pills.earnings',
       'dashboard.widgets.presets.morningBrief.pills.marketsOverview',
+    ],
+  },
+  {
+    id: 'ashare',
+    pluginId: 'ashare-dashboard',
+    popular: true,
+    nameKey: 'dashboard.widgets.presets.ashare.name',
+    tagKey: 'dashboard.widgets.presets.ashare.tag',
+    descriptionKey: 'dashboard.widgets.presets.ashare.description',
+    bestForKey: 'dashboard.widgets.presets.ashare.bestFor',
+    pillKeys: [
+      'dashboard.widgets.presets.ashare.pills.indices',
+      'dashboard.widgets.presets.ashare.pills.watchlist',
+      'dashboard.widgets.presets.ashare.pills.agentDesk',
+      'dashboard.widgets.presets.ashare.pills.health',
     ],
   },
   {
@@ -354,6 +394,7 @@ const PRESET_FACTORIES: Record<PresetId, () => Pick<DashboardPrefs, 'widgets' | 
   'trader-tv': traderTvPreset,
   'portfolio-steward': portfolioStewardPreset,
   'agent-desk': agentDeskPreset,
+  ashare: asharePreset,
 };
 
 /**

@@ -731,7 +731,76 @@
         "symbolListRemove": "Remove {{symbol}}",
         "doneButton": "Done"
       },
+      "ashareShared": {
+        "error": "Could not read market data right now.",
+        "retry": "Retry",
+        "stale": "stale",
+        "asOf": "as of {{time}}",
+        "empty": "Nothing to show yet"
+      },
+      "ashareIndices": {
+        "title": "A-Share Indices",
+        "description": "The five broad A-share gauges in one strip.",
+        "empty": "No index quotes",
+        "emptyHint": "The quote source returned no levels for the A-share row.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareWatchlistBoard": {
+        "title": "Watchlist Board",
+        "description": "Your own symbols, priced from the shared quote layer.",
+        "empty": "Watchlist is empty",
+        "emptyHint": "Add a symbol to follow it on this board.",
+        "emptyCta": "Add a symbol",
+        "addSymbol": "Add symbol",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareAgentDesk": {
+        "title": "Agent Desk",
+        "description": "Open threads and automations, beside the tape.",
+        "threadsLabel": "Threads",
+        "automationsLabel": "Automations",
+        "viewAutomations": "All",
+        "censusAttention": "need attention",
+        "censusRunning": "running",
+        "censusScheduled": "scheduled",
+        "untitled": "Untitled thread",
+        "empty": "Nothing on the desk",
+        "emptyHint": "Start a thread or an automation and it shows up here."
+      },
+      "ashareHealth": {
+        "title": "Data Health",
+        "description": "Provider state, breaker and push connection for this board.",
+        "upstream": "Upstream",
+        "upstreamOk": "OK",
+        "upstreamDegraded": "Degraded",
+        "upstreamDown": "Down",
+        "consecutiveFailures": "Failures",
+        "lastSuccess": "Last success",
+        "cooldownUntil": "Cooling down",
+        "lastError": "Last error: {{message}}",
+        "push": "Push",
+        "wsConnected": "Live",
+        "wsConnecting": "Connecting",
+        "wsReconnecting": "Reconnecting",
+        "wsDisconnected": "Offline",
+        "wsDisabled": "Off",
+        "notConfigured": "No market upstream",
+        "notConfiguredHint": "This server has no market data provider configured."
+      },
+
       "presets": {
+        "ashare": {
+          "name": "A-Share Board",
+          "tag": "tape-first",
+          "description": "The A-share tape, your watchlist, the agent desk and the data's health on one screen.",
+          "bestFor": "reading the A-share session alongside the agents that work it",
+          "pills": {
+            "indices": "Index strip",
+            "watchlist": "Watchlist board",
+            "agentDesk": "Agent desk",
+            "health": "Data health"
+          }
+        },
         "morningBrief": {
           "name": "Morning Brief",
           "tag": "balanced",
@@ -6979,6 +7048,10 @@
       "atLimit": "You have {{count}} subagents of your own, the most there can be. Remove one to add another."
     },
     "builtin": {
+      "ashareDashboard": {
+        "name": "A-Share Board",
+        "description": "A-share tape, watchlist board, agent desk and data health for the dashboard."
+      },
       "intro": "These pages ship with the app; no third-party code is downloaded. They appear in the sidebar only after you enable them.",
       "builtIn": "Built in",
       "enabled": "Enabled",

@@ -39,6 +39,19 @@ export const PAGE_PLUGINS: PagePlugin[] = [
       },
     ],
   },
+  {
+    // The A-share board (ADR 0019). It contributes no page of its own and no
+    // `dashboard.presetId`: it is a set of dashboard widgets plus a preset the
+    // reader picks, not a layout that replaces theirs on first load. On by
+    // default, so the P0 surface is visible without a plugin step — turning it
+    // off removes its widgets and its preset from the gallery.
+    id: 'ashare-dashboard',
+    nameKey: 'plugins.builtin.ashareDashboard.name',
+    descriptionKey: 'plugins.builtin.ashareDashboard.description',
+    icon: CandlestickChart,
+    defaultEnabled: true,
+    pages: [],
+  },
 ];
 
 export const PAGE_PLUGINS_BY_ID = new Map(PAGE_PLUGINS.map((plugin) => [plugin.id, plugin]));

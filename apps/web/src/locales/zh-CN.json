@@ -779,7 +779,76 @@
         "symbolListRemove": "移除 {{symbol}}",
         "doneButton": "完成"
       },
+      "ashareShared": {
+        "error": "暂时无法读取行情数据。",
+        "retry": "重试",
+        "stale": "延迟",
+        "asOf": "数据时间 {{time}}",
+        "empty": "暂无内容"
+      },
+      "ashareIndices": {
+        "title": "A 股指数",
+        "description": "五大宽基指数，收成一条盘口。",
+        "empty": "暂无指数行情",
+        "emptyHint": "行情源没有返回 A 股指数点位。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareWatchlistBoard": {
+        "title": "自选盘口",
+        "description": "你自选的标的，价格来自共享行情层。",
+        "empty": "自选列表为空",
+        "emptyHint": "添加一个标的，让它在这块盘口上跟随。",
+        "emptyCta": "添加标的",
+        "addSymbol": "添加标的",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareAgentDesk": {
+        "title": "Agent 工作台",
+        "description": "开着的会话与自动化，就在盘口旁边。",
+        "threadsLabel": "会话",
+        "automationsLabel": "自动化",
+        "viewAutomations": "全部",
+        "censusAttention": "待处理",
+        "censusRunning": "运行中",
+        "censusScheduled": "已计划",
+        "untitled": "未命名会话",
+        "empty": "工作台是空的",
+        "emptyHint": "发起一个会话或自动化，它就会出现在这里。"
+      },
+      "ashareHealth": {
+        "title": "数据健康",
+        "description": "这块盘口的行情源状态、熔断与推送连接。",
+        "upstream": "上游",
+        "upstreamOk": "正常",
+        "upstreamDegraded": "降级",
+        "upstreamDown": "中断",
+        "consecutiveFailures": "连续失败",
+        "lastSuccess": "上次成功",
+        "cooldownUntil": "冷却至",
+        "lastError": "最近错误：{{message}}",
+        "push": "推送",
+        "wsConnected": "实时",
+        "wsConnecting": "连接中",
+        "wsReconnecting": "重连中",
+        "wsDisconnected": "已断开",
+        "wsDisabled": "已关闭",
+        "notConfigured": "未配置行情上游",
+        "notConfiguredHint": "服务器没有配置行情数据源。"
+      },
+
       "presets": {
+        "ashare": {
+          "name": "A 股看盘",
+          "tag": "盘口优先",
+          "description": "A 股指数、自选盘口、Agent 工作台与数据健康，一屏读完。",
+          "bestFor": "边看 A 股盘面，边让 Agent 干活",
+          "pills": {
+            "indices": "指数条",
+            "watchlist": "自选盘口",
+            "agentDesk": "Agent 工作台",
+            "health": "数据健康"
+          }
+        },
         "morningBrief": {
           "name": "晨间简报",
           "tag": "均衡",
@@ -6894,6 +6963,10 @@
       "atLimit": "你已有 {{count}} 个自己的子 Agent，已达上限。移除一个后才能再添加。"
     },
     "builtin": {
+      "ashareDashboard": {
+        "name": "A 股看盘",
+        "description": "仪表盘上的 A 股盘口、自选盘口、Agent 工作台与数据健康。"
+      },
       "intro": "这些页面随应用发布，不需要下载第三方代码。启用后才会出现在侧栏。",
       "builtIn": "内置",
       "enabled": "已启用",
