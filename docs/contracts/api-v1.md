@@ -202,7 +202,8 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 | 项 | 约定 |
 |---|---|
 | 帧格式 | `id: run:<run_id>#<seq>` / `event: <type>` / `data: <json>` / 空行 |
-| 事件类型 | `turn_started`、`item_started`、`item_delta`、`item_completed`、`turn_completed` |
+| 事件类型 | `turn_started`、`item_started`、`item_delta`、`item_updated`、`item_completed`、`inbox_spliced`、`retry`、`turn_completed` |
+| 可重试失败 | `retry` 帧（`auto_retry` / `retry_count` / `max_retries` / `recovery: "retry"`）发在 `turn_completed{status=failed}` **之前**；`turn_completed.recovery="retry"` 指向 `POST /threads/{id}/retry`（ADR 0023）。不可重试的失败没有 `recovery` 字段 |
 | 心跳 | 每 **15s** 一条注释帧 `: ping`（不占 seq，不进历史） |
 | 游标 | 单调递增；跨线程不连续 |
 | 重连 | `?after=<seq>` 或 `Last-Event-ID: run:<id>#<seq>`，两选一（query 优先）；服务端**回放**该 run 已发出的帧再转实时 |
@@ -220,6 +221,7 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 | POST | `/v1/threads` | `{workspace_id, title?, first_message?}` | 201 Thread | `first_message` 存在时等价于随后立即发一个 turn |
 | GET | `/v1/threads/{id}` | — | `{thread, turns, items}` | 历史即 items（按 `position` 升序）；替代旧 replay/turns 两个接口 |
 | POST | `/v1/threads/{id}/turns` | `{message, attachments?, settings?, retry_of?}` | 202 Turn | 回合异步执行；`Idempotency-Key` 去重 |
+| POST | `/v1/threads/{id}/retry` | `{run_id?}`（P0 实现，ADR 0023） | 202 `{run_id, turn_id, retry_of}` | 新 turn 从失败 turn 的历史继续跑；只允许线程最新的 `failed` run，重复重试 409 `retry_already_started` |
 | POST | `/v1/threads/{id}/turns/{turn_id}/interrupt` | — | 202 | 打断正在跑的回合；已结束则 409 |
 | POST | `/v1/threads/{id}/turns/{turn_id}/answer` | `{approval_id, decision, reason?}` | 202 | 回答 `approval_request` |
 | POST | `/v1/threads/{id}/compact` | `{target_tokens?}` | 202 | 合并旧 summarize + offload |

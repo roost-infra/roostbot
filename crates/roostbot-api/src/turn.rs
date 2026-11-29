@@ -92,6 +92,12 @@ pub struct StartTurn {
     /// [`start_turn_with_source`] 里解析成正文（工作区磁盘 → 内置资产），解析
     /// 失败是 400 `unknown_skill`，发生在建线程之前。
     pub skills: Vec<String>,
+    /// 这是一次 **retry** 时，被重试的 turn（issue #122，ADR 0023）。
+    ///
+    /// 新 turn **不带 user 消息**（`prompt = None`）：它从失败 turn 已落库的历史
+    /// 继续跑，避免把同一句提问在历史里写两遍。`runs.retry_of_turn_id` 记下
+    /// 这层关系，`runs_retry_of_turn` 唯一索引保证一个失败 turn 最多重试一次。
+    pub retry_of: Option<TurnId>,
 }
 
 impl StartTurn {
@@ -110,6 +116,7 @@ impl StartTurn {
             resume: Vec::new(),
             images: Vec::new(),
             skills: Vec::new(),
+            retry_of: None,
         }
     }
 
@@ -138,6 +145,25 @@ impl StartTurn {
             resume: calls,
             images: Vec::new(),
             skills: Vec::new(),
+            retry_of: None,
+        }
+    }
+
+    /// retry 回合（issue #122）：不写 user item，从失败 turn 的历史继续跑。
+    ///
+    /// 调用方（`routes::threads::post_retry`）已经校验过 `retried_turn_id` 是
+    /// 线程最新失败 turn；这里只负责把关系落进 `runs.retry_of_turn_id`。
+    #[must_use]
+    pub fn retry(thread_id: ThreadId, user_id: impl Into<String>, retried_turn_id: TurnId) -> Self {
+        Self {
+            thread_id,
+            user_id: user_id.into(),
+            prompt: None,
+            model: None,
+            resume: Vec::new(),
+            images: Vec::new(),
+            skills: Vec::new(),
+            retry_of: Some(retried_turn_id),
         }
     }
 
@@ -195,6 +221,7 @@ pub async fn start_turn_with_source(
         resume,
         images,
         skills,
+        retry_of,
     } = request;
     let run_id = RunId::now();
     let requested = model.and_then(|model| {
@@ -393,12 +420,31 @@ pub async fn start_turn_with_source(
         .map(|stored| stored.image.clone())
         .collect();
 
-    match state.stores.thread.begin_run(thread_id, run_id).await {
-        Ok(()) => {}
-        Err(roostbot_store::StoreError::Conflict(_)) => {
-            return Err(ApiError::TurnInProgress { thread_id });
+    // retry（issue #122）：与普通回合共用同一套准入 / 落库 / 起跑，只是
+    // run 行多记一个 `retry_of_turn_id`，且不带新的 user item（`prompt=None`）。
+    // `runs_retry_of_turn` 的部分唯一索引在数据库里挡住「同一个 turn 重试两次」。
+    match retry_of {
+        Some(retried_turn_id) => {
+            match state
+                .stores
+                .thread
+                .begin_retry_run(thread_id, run_id, retried_turn_id)
+                .await
+            {
+                Ok(()) => {}
+                Err(roostbot_store::StoreError::Conflict(_)) => {
+                    return Err(ApiError::TurnInProgress { thread_id });
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        Err(err) => return Err(err.into()),
+        None => match state.stores.thread.begin_run(thread_id, run_id).await {
+            Ok(()) => {}
+            Err(roostbot_store::StoreError::Conflict(_)) => {
+                return Err(ApiError::TurnInProgress { thread_id });
+            }
+            Err(err) => return Err(err.into()),
+        },
     }
     // 赢下并发准入后才落模型：输掉 409 的请求不该改线程的设置。
     // 只有"线程自己的模型"才落库：bot 带的模型属于身份，见上面的 thread_model。

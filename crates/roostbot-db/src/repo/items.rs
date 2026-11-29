@@ -313,6 +313,27 @@ impl ItemRepo {
         }))
     }
 
+    /// 某个 turn 的**第一条 user item 的正文**（没有则 `None`）。
+    ///
+    /// retry 用它确认失败 turn 有一条用户输入可以回放（issue #122）：
+    /// 审批续跑等没有 user item 的 turn 不能 retry。只读 `payload->>'text'`，
+    /// 不解析整条 item（`images` 等大字段与重试无关）。
+    pub async fn first_user_text(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "select payload->>'text' from items \
+             where thread_id = $1 and turn_id = $2 and kind = 'user_message' \
+             order by seq asc limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(turn_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+    }
+
     /// 每条 turn 的首个 seq（`min(seq)`），按 seq 升序。
     ///
     /// `GET /threads/{id}?before_turn=N` 的锚点：`turn_index` 按"首条 item 的

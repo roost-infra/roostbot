@@ -147,6 +147,24 @@ pub enum AgentEvent {
         /// 摘要正文（不含包装前缀）；预算压缩为 `None`。
         summary: Option<String>,
     },
+    /// 一次**可重试的失败**（issue #122）：引擎已经用尽一轮内的模型重试，
+    /// 错误属于瞬时类（上游网络 / 429 / 5xx）。
+    ///
+    /// 发在 `RunFinished` **之前**；映射层把它变成线上 `retry` 帧，并让紧跟着的
+    /// `turn_completed` 带 `recovery: "retry"`。不可重试的失败不发这条事件。
+    Retry {
+        /// 机器可读的失败类别（目前只有 `upstream_error`）。
+        error_type: String,
+        /// 给用户看的失败说明（与 `RunFinished.error` 同源）。
+        message: String,
+        /// 是否允许客户端自动重试。
+        auto_retry: bool,
+        /// 本 turn 的第几次尝试（重试是新 turn，所以恒为 1）。
+        retry_count: u32,
+        /// 客户端自动重试预算。
+        max_retries: u32,
+    },
+    /// 回合运行结束（成功 / 失败 / 取消 / 挂起）。
     RunFinished {
         status: AgentStatus,
         error: Option<String>,

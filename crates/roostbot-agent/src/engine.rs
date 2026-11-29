@@ -49,6 +49,13 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// 回合内模型调用最多重试几次（不含首次尝试）。默认 3 次。
 pub const DEFAULT_MAX_MODEL_RETRIES: u32 = 3;
 
+/// `retry` 帧里给客户端的**自动重试预算**（issue #122，ADR 0023）。
+///
+/// 与 [`DEFAULT_MAX_MODEL_RETRIES`] 是两件事：前者是引擎在同一个 run 内对模型
+/// 调用的重试；这个是失败**之后**客户端可以再发几次 `POST /threads/{id}/retry`
+/// 的建议值。客户端另有自己的上限，二者取小。
+pub const DEFAULT_AUTO_RETRY_MAX: u32 = 3;
+
 /// 重试退避的基数：第 n 次重试前等 `base * 2^(n-1)`。默认 250ms。
 pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 
@@ -560,6 +567,18 @@ impl Engine {
                     tracing::warn!(step, error = %err, "模型调用失败，回合终止");
                     usage.model_ms = usage.model_ms.saturating_add(elapsed_ms(model_started));
                     log_turn_usage(&usage);
+                    // issue #122：瞬时类失败（网络 / 429 / 5xx）在 `RunFinished`
+                    // 之前发一条 `retry`，客户端据此自动重试；不可重试的失败
+                    // （模型拒绝 / 上下文超长）不发，免得客户端重复烧钱。
+                    if err.is_retryable() {
+                        ctx.emit(AgentEvent::Retry {
+                            error_type: "upstream_error".to_owned(),
+                            message: err.to_string(),
+                            auto_retry: true,
+                            retry_count: 1,
+                            max_retries: DEFAULT_AUTO_RETRY_MAX,
+                        });
+                    }
                     ctx.emit(AgentEvent::RunFinished {
                         status: AgentStatus::Failed,
                         error: Some(err.to_string()),
@@ -2636,6 +2655,84 @@ mod tests {
             EngineError::Model(ModelError::ContextOverflow(_))
         ));
         assert_eq!(model.calls(), 1, "ContextOverflow 重试没有意义");
+    }
+
+    /// issue #122 / ADR 0023：瞬时失败在**一轮内重试耗尽**后发 `Retry`，
+    /// 且必须排在 `RunFinished` 之前；不可重试的失败不发。
+    #[tokio::test]
+    async fn retryable_exhaustion_emits_retry_before_run_finished() {
+        // 首次 + 默认 3 次重试都失败 = 4 次调用，然后放弃一回合。
+        let model = Arc::new(FakeModel::new(vec![
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Text("不该被调用"),
+        ]));
+        let engine = Engine::new(
+            model.clone(),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_retry_base_delay(Duration::from_millis(1));
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert_eq!(model.calls(), 4, "首次 + 三次重试");
+
+        let events = sink.events();
+        let retry_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::Retry { .. }))
+            .expect("可重试失败必须发 Retry");
+        let finished_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::RunFinished { .. }))
+            .expect("应有终态事件");
+        assert!(retry_at < finished_at, "retry 必须在 turn_completed 之前");
+        match &events[retry_at] {
+            AgentEvent::Retry {
+                error_type,
+                auto_retry,
+                retry_count,
+                max_retries,
+                ..
+            } => {
+                assert_eq!(error_type, "upstream_error");
+                assert!(*auto_retry);
+                assert_eq!(*retry_count, 1);
+                assert_eq!(*max_retries, DEFAULT_AUTO_RETRY_MAX);
+            }
+            other => panic!("位置不对: {other:?}"),
+        }
+    }
+
+    /// 上下文超长 / 模型拒绝等不可重试失败**不**发 `Retry`（发了会重复烧钱）。
+    #[tokio::test]
+    async fn non_retryable_failure_emits_no_retry() {
+        let model = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::Refused(
+            "模型拒绝".to_owned(),
+        ))]));
+        let engine = Engine::new(
+            model,
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_retry_base_delay(Duration::from_millis(1));
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Retry { .. })),
+            "不可重试的失败不应建议重试"
+        );
     }
     /// 记录每次请求的假模型：前缀稳定性与工具面顺序都要看"实际发出去的请求"。
     #[derive(Debug, Default)]
