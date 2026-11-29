@@ -162,7 +162,7 @@ impl RunWaitRepo {
         stale_before: DateTime<Utc>,
         worker: &str,
     ) -> Result<Option<RunWaitRow>, sqlx::Error> {
-        sqlx::query_as::<_, RunWaitRow>(&format!(
+        sqlx::query_as::<_, RunWaitRow>(
             "with candidate as ( \
                  select id from run_waits \
                  where available_at <= $1 \
@@ -176,8 +176,8 @@ impl RunWaitRepo {
              update run_waits w set status = 'claimed', claimed_at = $1, claimed_by = $3, \
                  updated_at = $1 \
              from candidate c where w.id = c.id \
-             returning {COLUMNS}"
-        ))
+             returning w.*",
+        )
         .bind(now)
         .bind(stale_before)
         .bind(worker)
