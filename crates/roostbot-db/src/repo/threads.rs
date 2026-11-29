@@ -405,6 +405,14 @@ impl ThreadRepo {
             return Ok(ForkResult::ItemNotFound);
         };
 
+        // 复制的 items 只到 `from_item`：设置里的 `skills_hash` 可能指向新历史中
+        // 不存在的会话 system。清掉它，下一回合由"最后一条 system 正文"重新判断
+        // 是否需要追加（`model` 等其它设置原样保留）。
+        let mut settings = source.settings.clone();
+        if let Some(object) = settings.as_object_mut() {
+            object.remove("skills_hash");
+        }
+
         // 返回新行而不是提交后再 `get`：分叉事务提交成功但随后读失败时，
         // 调用方会拿到错误却留下一条已分叉的线程（以新 id 重试会再建一条）。
         let thread = sqlx::query_as::<_, ThreadRow>(&format!(
@@ -419,7 +427,7 @@ impl ThreadRepo {
         .bind(source.workspace_id)
         .bind(source.parent_thread_id)
         .bind(source.bot_id)
-        .bind(&source.settings)
+        .bind(&settings)
         .bind(from_seq)
         .fetch_one(&mut *tx)
         .await?;
@@ -515,11 +523,19 @@ impl ThreadRepo {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query("update threads set next_seq = $2, updated_at = now() where id = $1")
-            .bind(thread_id.as_uuid())
-            .bind(to_seq)
-            .execute(&mut *tx)
-            .await?;
+        // `skills_hash` 记的是"最近一次写进历史的会话 system"；截断可能把那条
+        // system 删掉，旧 hash 会让 `skills_append` 误判「没变化」而不再追加。
+        // 清掉它，让下一回合按剩下的"最后一条 system 正文"重新判断（`model`
+        // 等其它设置原样保留）。
+        sqlx::query(
+            "update threads \
+             set next_seq = $2, updated_at = now(), settings = settings - 'skills_hash'::text \
+             where id = $1",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(to_seq)
+        .execute(&mut *tx)
+        .await?;
 
         sqlx::query(
             "update runs r set turn_id = null \

@@ -1100,11 +1100,15 @@ impl ThreadStore for MemoryThreadStore {
         }
 
         let updated_at = now();
-        let thread = Thread {
+        let mut thread = Thread {
             id: new_thread_id,
             updated_at: updated_at.clone(),
             ..source_thread
         };
+        // 复制的 items 只到 `from_item`：源线程的 `skills_hash` 可能指向新历史中
+        // 不存在的会话 system。清掉它，下一回合由"最后一条 system 正文"重新判断
+        // 是否需要追加（`model` 等其它设置原样保留）。
+        thread.settings.skills_hash = None;
         let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
         threads.insert(
             new_thread_id,
@@ -1155,6 +1159,12 @@ impl ThreadStore for MemoryThreadStore {
                 u64::try_from(before.saturating_sub(entry.items.len())).unwrap_or(u64::MAX);
             entry.next_seq = to_seq;
             entry.updated_at = now();
+            // 截断可能删掉最后一条会话 system：清掉 `skills_hash`，下一回合按
+            // 剩下的"最后一条 system 正文"重新判断是否需要追加（`model` 等
+            // 其它设置原样保留）。与 PG `rewind` 的 `settings - 'skills_hash'` 同义。
+            if let Some(thread) = entry.thread.as_mut() {
+                thread.settings.skills_hash = None;
+            }
 
             // 已经被截掉的 turn 不能再通过 `latest_run` 暴露给 retry：
             // 与 PG 的 `update runs … turn_id = null` 同义（run 行保留）。

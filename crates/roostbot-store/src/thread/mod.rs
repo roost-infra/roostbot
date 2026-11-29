@@ -2770,6 +2770,21 @@ mod fork_rewind_tests {
         let before = store.load(source).await.expect("源线程").items;
         assert_eq!(before.len(), 3);
 
+        // fork / rewind 会复制或截断历史：设置里的 `skills_hash` 指向的会话
+        // system 可能不在新历史里。旧 hash 会让下一回合的 `skills_append`
+        // 误判「没变化」，所以两个操作都必须让它失效（其它设置保留）。
+        store
+            .set_settings(
+                source,
+                ThreadSettings {
+                    model: Some("fork-model".to_owned()),
+                    skills_hash: Some("sha256:stale".to_owned()),
+                    ..ThreadSettings::default()
+                },
+            )
+            .await
+            .expect("写源线程设置");
+
         let forked_id = ThreadId::now();
         let outcome = store
             .fork_thread(source, second.id, forked_id)
@@ -2785,6 +2800,15 @@ mod fork_rewind_tests {
         };
         assert_eq!(forked_thread.id, forked_id);
         assert_eq!(forked_thread.title.as_deref(), Some("fork"));
+        assert_eq!(
+            forked_thread.settings.model.as_deref(),
+            Some("fork-model"),
+            "只清 skills_hash，其它设置保留"
+        );
+        assert!(
+            forked_thread.settings.skills_hash.is_none(),
+            "分叉后旧会话 system 的 hash 必须失效"
+        );
         assert_eq!(from_seq, 2);
         assert_eq!(item_count, 2);
         let forked = store.load(forked_id).await.expect("新线程").items;
@@ -2897,6 +2921,17 @@ mod fork_rewind_tests {
             .expect("读 latest")
             .expect("有 run");
         assert_eq!(latest.turn_id, Some(rturn2));
+        store
+            .set_settings(
+                rewind,
+                ThreadSettings {
+                    model: Some("rewind-model".to_owned()),
+                    skills_hash: Some("sha256:stale".to_owned()),
+                    ..ThreadSettings::default()
+                },
+            )
+            .await
+            .expect("写 rewind 线程设置");
         let rewind_before = store.load(rewind).await.expect("rewind 前").items;
 
         let outcome = store.rewind_thread(rewind, r2.id).await.expect("rewind");
@@ -2909,6 +2944,21 @@ mod fork_rewind_tests {
         );
         let remaining = store.load(rewind).await.expect("rewind 后").items;
         assert_eq!(remaining, rewind_before[..2].to_vec());
+        let rewound_thread = store
+            .load(rewind)
+            .await
+            .expect("rewind 后线程")
+            .thread
+            .expect("线程还在");
+        assert_eq!(
+            rewound_thread.settings.model.as_deref(),
+            Some("rewind-model"),
+            "只清 skills_hash，其它设置保留"
+        );
+        assert!(
+            rewound_thread.settings.skills_hash.is_none(),
+            "回溯后旧会话 system 的 hash 必须失效"
+        );
         // 被截掉的 turn 不再通过账本续跑：run 行还在，turn_id 已清空。
         let latest = store
             .latest_run(rewind)
