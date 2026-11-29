@@ -904,14 +904,99 @@
         "emptyHint": "这只标的的日线读取失败。",
         "notEnabled": "服务器未配置行情数据。"
       },
+      "ashareLimitPools": {
+        "title": "涨跌停池",
+        "description": "最近交易日的涨停、跌停与炸板池。",
+        "kinds": {
+          "up": "涨停",
+          "down": "跌停",
+          "broken": "炸板"
+        },
+        "columns": {
+          "name": "名称",
+          "price": "价格",
+          "change": "涨跌幅",
+          "sealAmount": "封单额",
+          "boards": "连板",
+          "continuousBoards": "连续跌停",
+          "openTimes": "开板次数",
+          "firstSeal": "首封时间",
+          "limitPrice": "涨停价",
+          "amplitude": "振幅"
+        },
+        "dataDate": "数据日 {{date}}",
+        "empty": "该池暂无标的",
+        "emptyHint": "这个交易日的池子返回为空。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareSentiment": {
+        "title": "涨停情绪",
+        "description": "连板高度、封板率、晋级率、昨日涨停溢价与亏钱效应。",
+        "dataDate": "数据日 {{date}}",
+        "kpi": {
+          "maxBoards": "连板高度",
+          "sealRate": "封板率",
+          "promotionRate": "晋级率",
+          "premium": "昨涨停溢价",
+          "losingEffect": "亏钱效应"
+        },
+        "trendLabel": "近 {{days}} 个交易日涨停家数",
+        "trendEmpty": "暂无每日历史",
+        "noYesterdayHistory": "本地暂无昨日历史，昨日口径指标显示 —。",
+        "empty": "暂无情绪数据",
+        "emptyHint": "四个池子在这个交易日没有返回数据。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareUnusual": {
+        "title": "盘口异动",
+        "description": "按类型过滤的市场异动流水。",
+        "filter": "异动类型",
+        "allTypes": "全部类型",
+        "types": {
+          "rocket": "火箭发射",
+          "rebound": "快速反弹",
+          "bigBuy": "大笔买入",
+          "sealUp": "封涨停板",
+          "openDown": "打开跌停板",
+          "bigBid": "有大买盘",
+          "auctionUp": "竞价上涨",
+          "gapUp5d": "高开5日线",
+          "gapUp": "向上缺口",
+          "high60d": "60日新高",
+          "surge60d": "60日大幅上涨",
+          "accelerateDown": "加速下跌",
+          "plunge": "高台跳水",
+          "bigSell": "大笔卖出",
+          "sealDown": "封跌停板",
+          "openUp": "打开涨停板",
+          "bigAsk": "有大卖盘",
+          "auctionDown": "竞价下跌",
+          "gapDown5d": "低开5日线",
+          "gapDown": "向下缺口",
+          "low60d": "60日新低",
+          "slump60d": "60日大幅下跌"
+        },
+        "columns": {
+          "time": "时间",
+          "name": "名称",
+          "type": "类型",
+          "info": "相关信息"
+        },
+        "empty": "暂无盘口异动",
+        "emptyHint": "这个过滤条件下最新窗口没有异动。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
       "presets": {
         "ashare": {
           "name": "A 股看盘",
           "tag": "盘口优先",
-          "description": "整个 A 股市场一屏读完：涨跌分布与板块热力、涨跌排行与放量榜、选中标的的技术指标、自选盘口、Agent 工作台与数据健康。",
+          "description": "整个 A 股市场一屏读完：涨跌停池与涨停情绪、盘口异动、涨跌分布与板块热力、涨跌排行与放量榜、选中标的的技术指标、自选盘口、Agent 工作台与数据健康。",
           "bestFor": "边看 A 股盘面，边让 Agent 干活",
           "pills": {
             "indices": "指数条",
+            "limitPools": "涨跌停池",
+            "sentiment": "涨停情绪",
+            "unusual": "盘口异动",
             "breadth": "涨跌分布",
             "sectorHeat": "板块热力",
             "volumeSurge": "放量榜",

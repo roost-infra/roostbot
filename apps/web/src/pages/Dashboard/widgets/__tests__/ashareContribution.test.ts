@@ -1,6 +1,6 @@
 /**
- * The A-share contribution's registration contract (ADR 0019): the four batch-1
- * widget types are owned by the `ashare-dashboard` plugin, so switching the
+ * The A-share contribution's registration contract (ADR 0019 + ADR 0030): every
+ * widget type is owned by the `ashare-dashboard` plugin, so switching the
  * plugin off removes them, and the `ashare` preset is made of exactly them.
  */
 import { describe, expect, it } from 'vitest';
@@ -10,7 +10,7 @@ import { PRESETS_META, getPreset } from '../presets';
 import { ASHARE_WIDGET_TYPES } from '../ashare';
 
 describe('ashare-dashboard contribution', () => {
-  it('owns the batch-1 widget types', () => {
+  it('owns the batch-1, batch-2 and P1-A widget types', () => {
     for (const type of ASHARE_WIDGET_TYPES) {
       expect(widgetPlugin(type), type).toBe('ashare-dashboard');
     }
@@ -24,6 +24,9 @@ describe('ashare-dashboard contribution', () => {
       'ashare.sectorHeat',
       'ashare.volumeSurge',
       'ashare.technicals',
+      'ashare.limitPools',
+      'ashare.sentiment',
+      'ashare.unusual',
     ]);
   });
 

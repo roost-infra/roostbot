@@ -856,14 +856,99 @@
         "emptyHint": "The daily bars for this symbol could not be read.",
         "notEnabled": "Market data is not configured on this server."
       },
+      "ashareLimitPools": {
+        "title": "Limit Pools",
+        "description": "The limit-up, limit-down and broken-seal pools of the last trading day.",
+        "kinds": {
+          "up": "Limit up",
+          "down": "Limit down",
+          "broken": "Broken seal"
+        },
+        "columns": {
+          "name": "Name",
+          "price": "Price",
+          "change": "Change",
+          "sealAmount": "Seal amount",
+          "boards": "Boards",
+          "continuousBoards": "Down boards",
+          "openTimes": "Opens",
+          "firstSeal": "First seal",
+          "limitPrice": "Limit price",
+          "amplitude": "Amplitude"
+        },
+        "dataDate": "Data day {{date}}",
+        "empty": "No stocks in this pool",
+        "emptyHint": "The pool came back empty for this trading day.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareSentiment": {
+        "title": "Limit Sentiment",
+        "description": "Board height, seal and promotion rates, yesterday's premium and the losing effect.",
+        "dataDate": "Data day {{date}}",
+        "kpi": {
+          "maxBoards": "Max boards",
+          "sealRate": "Seal rate",
+          "promotionRate": "Promotion",
+          "premium": "Yest. premium",
+          "losingEffect": "Losing effect"
+        },
+        "trendLabel": "Limit-ups, last {{days}} sessions",
+        "trendEmpty": "No daily history yet",
+        "noYesterdayHistory": "No yesterday pool in local history yet — the yesterday-derived figures show —.",
+        "empty": "No sentiment data",
+        "emptyHint": "The four pools did not answer for this trading day.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareUnusual": {
+        "title": "Unusual Tape",
+        "description": "The market's unusual prints, filtered by event type.",
+        "filter": "Event type",
+        "allTypes": "All types",
+        "types": {
+          "rocket": "Rocket launch",
+          "rebound": "Quick rebound",
+          "bigBuy": "Big buy",
+          "sealUp": "Sealed limit-up",
+          "openDown": "Limit-down opened",
+          "bigBid": "Large bid",
+          "auctionUp": "Auction up",
+          "gapUp5d": "Gap up over 5-day",
+          "gapUp": "Gap up",
+          "high60d": "60-day high",
+          "surge60d": "60-day surge",
+          "accelerateDown": "Accelerating decline",
+          "plunge": "Plunge",
+          "bigSell": "Big sell",
+          "sealDown": "Sealed limit-down",
+          "openUp": "Limit-up opened",
+          "bigAsk": "Large ask",
+          "auctionDown": "Auction down",
+          "gapDown5d": "Gap down over 5-day",
+          "gapDown": "Gap down",
+          "low60d": "60-day low",
+          "slump60d": "60-day slump"
+        },
+        "columns": {
+          "time": "Time",
+          "name": "Name",
+          "type": "Type",
+          "info": "Related info"
+        },
+        "empty": "No unusual activity",
+        "emptyHint": "Nothing printed for this filter in the latest window.",
+        "notEnabled": "Market data is not configured on this server."
+      },
       "presets": {
         "ashare": {
           "name": "A-Share Board",
           "tag": "tape-first",
-          "description": "The whole A-share market on one screen: breadth and sector heat, the movers and volume-surge boards, the selected symbol's technicals, your watchlist, the agent desk and the data's health.",
+          "description": "The whole A-share market on one screen: the limit pools and the sentiment gauge, the unusual tape, breadth and sector heat, the movers and volume-surge boards, the selected symbol's technicals, your watchlist, the agent desk and the data's health.",
           "bestFor": "reading the A-share session alongside the agents that work it",
           "pills": {
             "indices": "Index strip",
+            "limitPools": "Limit pools",
+            "sentiment": "Limit sentiment",
+            "unusual": "Unusual tape",
             "breadth": "Market breadth",
             "sectorHeat": "Sector heat",
             "volumeSurge": "Volume surge",
