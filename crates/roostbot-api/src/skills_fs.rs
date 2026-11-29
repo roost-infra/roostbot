@@ -554,7 +554,7 @@ mod tests {
         let fs = fs();
         let skill = packed();
 
-        let top = list(&fs, &skill.name, 1).await;
+        let top = list(&fs, skill.name, 1).await;
         let names: Vec<&str> = top.iter().map(|(path, _, _)| path.as_str()).collect();
         assert!(names.contains(&"SKILL.md"), "{names:?}");
         // 每个子目录都要作为 Dir 出现在根下，而不是被吞掉。
@@ -602,7 +602,7 @@ mod tests {
             .expect("读入口");
         assert_eq!(read.content, skill.content);
 
-        let top = list(&fs, &skill.name, 2).await;
+        let top = list(&fs, skill.name, 2).await;
         let entry = top
             .iter()
             .find(|(path, _, _)| path == SKILL_FILE)

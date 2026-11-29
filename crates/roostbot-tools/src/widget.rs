@@ -633,8 +633,7 @@ impl Tool for GetPreviewUrl {
             .as_deref()
             .map(str::trim)
             .filter(|title| !title.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("App on port {}", parsed.port));
+            .map_or_else(|| format!("App on port {}", parsed.port), str::to_owned);
         let artifact_id = format!("preview_{}", parsed.port);
 
         let mut payload = json!({
@@ -783,8 +782,8 @@ mod tests {
             );
         }
         assert!(validate_widget_html(r#"<div style="position: relative"></div>"#).is_ok());
-        assert!(validate_widget_html(r#"<script>new ResizeObserver(() => {})</script>"#).is_err());
-        assert!(validate_widget_html(r#"<script>window.top.location</script>"#).is_err());
+        assert!(validate_widget_html("<script>new ResizeObserver(() => {})</script>").is_err());
+        assert!(validate_widget_html("<script>window.top.location</script>").is_err());
         assert!(validate_widget_html("<script>parent.postMessage('x','*')</script>").is_err());
     }
 }
