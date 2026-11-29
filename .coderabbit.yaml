@@ -15,6 +15,19 @@ reviews:
   # 注意 `request_changes_workflow` 已是官方 schema 里的 deprecated alias，不要再用。
   auto_approvals:
     enabled: false
+  # 交付物（Finishing Touches）：
+  # autofix = "Fix comments"：PR 评论里的 Fix comments 勾选，或
+  #           `@coderabbitai fix comments` 命令一次性修 review 评论。
+  # fix_ci   = 修复失败的 CI；需要 Team 计划，且我们已有完整 CI，先关掉。
+  # unit_tests 默认会往 PR 里加测试；本仓测试由人/agent 写，先关掉降噪。
+  finishing_touches:
+    autofix:
+      enabled: true
+    fix_ci:
+      enabled: false
+    unit_tests:
+      enabled: false
+
   high_level_summary: true
   poem: false
   review_status: true
