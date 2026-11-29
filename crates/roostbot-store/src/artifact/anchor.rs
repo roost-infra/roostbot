@@ -411,6 +411,7 @@ impl CommentAnchor {
     }
 
     /// 落库的形状（jsonb）。
+    #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
@@ -487,6 +488,12 @@ fn check_text(field: &str, value: Option<&str>, limit: usize) -> Result<(), Anch
     Ok(())
 }
 
+/// "这条边是零"：点与框的区别就靠它（`clippy::float_cmp` 不让直接 `== 0.0`，
+/// 而这里要的恰好是"没有长度"，用一个极小的容差表达）。
+fn is_zero(value: f64) -> bool {
+    value.abs() < f64::EPSILON
+}
+
 fn check_unit(field: &str, value: f64) -> Result<(), AnchorError> {
     if !value.is_finite() || value < 0.0 || value > 1.0 {
         return Err(AnchorError::new(format!(
@@ -518,7 +525,7 @@ fn check_box(field: &str, box_: &RegionBox) -> Result<(), AnchorError> {
             box_.y + box_.h
         )));
     }
-    if (box_.w == 0.0) != (box_.h == 0.0) {
+    if is_zero(box_.w) != is_zero(box_.h) {
         return Err(AnchorError::new(format!(
             "{field} 只有一条边为 0：点要两条边都为 0，框要都不为 0"
         )));
