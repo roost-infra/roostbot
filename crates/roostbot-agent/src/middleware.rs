@@ -38,6 +38,20 @@ pub enum Flow {
         reason: String,
         payload: serde_json::Value,
     },
+    /// **拒绝这一次调用**：不执行工具，把 `reason` 作为**失败结果**立刻回给
+    /// 模型，回合继续跑（issue #189 的重复调用守卫）。
+    ///
+    /// 与其它终态的区别：
+    /// - `Stop` / `Interrupt` / `Park` 都是**回合级**的（回合就此结束）；
+    /// - `Refuse` 是**调用级**的：只有这一次调用失败，本步其余调用照常执行，
+    ///   模型下一步看得到"为什么被拒"，因此能换参数继续。
+    ///
+    /// 语义只在 `before_tool` 上有意义——别处没有"这一次调用"可拒绝，引擎按
+    /// `Continue` 处理。`ToolCallStarted` / `ToolCallFinished(ok=false)` 照发，
+    /// 所以历史里这一对仍然是完整的（不会留下没有结果的 tool_call）。
+    Refuse {
+        reason: String,
+    },
 }
 
 impl Flow {
@@ -224,7 +238,10 @@ impl MiddlewareChain {
     pub async fn before_turn(&self, ctx: &mut TurnCtx<'_>) -> Flow {
         for middleware in &self.items {
             let flow = middleware.before_turn(ctx).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }
@@ -234,7 +251,10 @@ impl MiddlewareChain {
     pub async fn before_model(&self, ctx: &mut TurnCtx<'_>, request: &mut ModelRequest) -> Flow {
         for middleware in &self.items {
             let flow = middleware.before_model(ctx, request).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }
@@ -244,7 +264,10 @@ impl MiddlewareChain {
     pub async fn after_model(&self, ctx: &mut TurnCtx<'_>, response: &mut ModelResponse) -> Flow {
         for middleware in &self.items {
             let flow = middleware.after_model(ctx, response).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }
@@ -274,7 +297,10 @@ impl MiddlewareChain {
     ) -> Flow {
         for middleware in &self.items {
             let flow = middleware.after_tool(ctx, call_id, output).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }

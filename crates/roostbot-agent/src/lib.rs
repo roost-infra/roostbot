@@ -11,6 +11,7 @@ pub mod cancel;
 pub mod compression;
 pub mod engine;
 pub mod event;
+pub mod hygiene;
 pub mod inbox;
 pub mod message;
 pub mod middleware;
@@ -29,6 +30,10 @@ pub use cancel::{CancelFlag, CancelReason, Cancellation, NeverCancel};
 pub use compression::{CompactionStrategy, CompressionReport, ContextCompression, NoCompression};
 pub use engine::{CompletedCall, Engine, EngineError, EngineOutcome, ResumeCall};
 pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutcome};
+pub use hygiene::{
+    LARGE_RESULT_BYTES, LargeResultEvictor, REPEAT_CALL_REFUSED, REPEAT_LIMIT, RepeatCallGuard,
+    SpilledResult,
+};
 pub use message::{Message, Role, SUMMARY_PREFIX, ToolCall, summary_message};
 pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
 pub use model::{
