@@ -12,6 +12,10 @@
 //! 不构造 exporter、不绑定端口、不安装全局 provider、不启动线程，`Telemetry` 句柄
 //! 是 disabled——测试因此零依赖，`cargo test` 不需要 collector。
 //!
+//! `ROOSTBOT_METRICS_ADDR=1|true|default` 时端口按 service 取，避免同机抢端口：
+//! `roostbot-api` → 9092、`roostbot-worker` → 9093、`roostbot-gateway` → 9094，
+//! 其它 service 回退 9092（见 [`crate::config::default_metrics_addr`]）。
+//!
 //! # 启动顺序（这条很重要）
 //!
 //! instrument 一旦创建就绑定创建时的 meter provider。所以必须：
@@ -36,6 +40,17 @@
 //!
 //! `main` 在退出前调用 [`TelemetryGuard::shutdown`]：先 flush batch span processor，
 //! 再 shutdown 两个 provider，最后停 `/metrics`。`Drop` 也会兜底调用一次（幂等）。
+//!
+//! # 日志 ↔ trace
+//!
+//! [`init_tracing`] 装的是自定义 JSON formatter（`crate::logfmt`）：stdout 每行日志
+//! 在**有 span 上下文时**顶层多出 `trace_id` / `span_id`，其余字段（`timestamp` /
+//! `level` / `fields` / `target` / `span` / `spans`）与第一批逐字一致。
+//!
+//! - 配置了 OTLP 导出器：id 取自 `tracing-opentelemetry` 的 span context，
+//!   与 Tempo 里导出的 trace 对得上；
+//! - 没配置时：由后备 layer 给每个 span 生成 id，同一请求的日志仍可按 trace 串起来；
+//! - 没有 span 的事件：不注键，输出形状不变。
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +65,7 @@ use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{TelemetryConfig, TelemetryError, clamp_sampler, metrics_addr_from_env};
+use crate::logfmt::{TraceIdLayer, json_fmt_layer};
 use crate::metrics::Telemetry;
 use crate::server::{MetricsServer, ProcessMetrics};
 
@@ -162,7 +178,7 @@ pub fn init(config: &TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> 
         .map(str::trim)
         .filter(|endpoint| !endpoint.is_empty())
         .map(str::to_owned);
-    let metrics_addr = metrics_addr_from_env()?;
+    let metrics_addr = metrics_addr_from_env(&config.service)?;
 
     // ---- no-op 的唯一判断点 ----
     // 两个出口都没配置：不装 exporter、不绑端口、不安装 provider。
@@ -233,20 +249,25 @@ pub fn init(config: &TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> 
 
 /// tracing 初始化：JSON 日志（stdout，被 Promtail 采集）+ 可选 OTel 层。
 ///
-/// 未配置 trace 时等价于原来的 `tracing_subscriber::fmt().json()`；配置后每个
-/// `tracing` span 同时进 OTLP（Tempo），字段与日志一致。
+/// 日志行与第一批的 `tracing_subscriber::fmt().json()` 逐字一致，只在**有 span
+/// 上下文时**顶层多出 `trace_id` / `span_id`（见模块文档的"日志 ↔ trace"）。
+/// 配置了 trace 时每个 `tracing` span 同时进 OTLP（Tempo），日志里的 id 就是
+/// 导出 trace 的 id。
 ///
 /// 用 `try_init`：重复初始化（测试 / 二次调用）只打一条 eprintln，不 panic。
 pub fn init_tracing(filter: &str, guard: &TelemetryGuard) {
     use tracing_subscriber::prelude::*;
 
     let env_filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info"));
-    let fmt_layer = tracing_subscriber::fmt::layer().json();
+    let tracer = guard.tracer();
+    // 装不了 OTel 层时，id 由后备 layer 生成（同一 trace 内可串）。
+    let fmt_layer = json_fmt_layer(std::io::stdout, tracer.is_some());
 
-    if let Some(tracer) = guard.tracer() {
+    if let Some(tracer) = tracer {
         let result = tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
+            .with(TraceIdLayer::Otel(std::sync::OnceLock::new()))
             .with(tracing_opentelemetry::layer().with_tracer(tracer))
             .try_init();
         if let Err(err) = result {
@@ -255,6 +276,7 @@ pub fn init_tracing(filter: &str, guard: &TelemetryGuard) {
     } else if let Err(err) = tracing_subscriber::registry()
         .with(env_filter)
         .with(fmt_layer)
+        .with(TraceIdLayer::Local)
         .try_init()
     {
         eprintln!("初始化 tracing 失败: {err}");

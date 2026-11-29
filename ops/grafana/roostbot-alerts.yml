@@ -1,4 +1,4 @@
-# roostbot 告警规则（Grafana Unified Alerting  provisioning 格式，6 条）
+# roostbot 告警规则（Grafana Unified Alerting  provisioning 格式，10 条）
 #
 # 部署方式（与现有栈一致，folder `Roost`）：
 #   cp ops/grafana/roostbot-alerts.yml /opt/observability/grafana/provisioning/alerting/
@@ -257,4 +257,167 @@ groups:
           summary: roostbot 有死信任务（jobs.status='dead'）
           description: 重试 5 次仍失败。查 jobs.last_error；修好后手工把 status 改回 queued（或重放）。
         labels: { severity: critical, service: roostbot }
+        isPaused: false
+
+      # 7) 网关 5xx 比例 > 1%（5m）——网关是 grant/vault 的权威，5xx 会让 api 侧
+      #    起回合直接失败，必须单独告警（看板见 roostbot-api.json 的"网关"行）。
+      - uid: roostbot-gateway-5xx-ratio
+        title: Roostbot 网关 5xx 比例 > 1%
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                sum(rate(http_requests_total{job="roostbot-gateway",status=~"5.."}[5m]))
+                /
+                clamp_min(sum(rate(http_requests_total{job="roostbot-gateway"}[5m])), 0.0001)
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 0.01
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: roostbot 网关 5xx 比例超过 1%
+          description: 网关签名 / vault 解密 / 存储任一失败都回 5xx。先看网关日志（带 trace_id）与 gateway.vault span，再对照 api 的 grant 失败。
+        labels: { severity: critical, service: roostbot-gateway }
+        isPaused: false
+
+      # 8) 工具失败率 > 5%（15m）——工具失败不等于回合失败（模型会换路），
+      #    但持续偏高说明执行面 / 权限 / 参数校验出了问题。
+      - uid: roostbot-tool-failed-ratio
+        title: Roostbot 工具失败率 > 5%
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                sum(rate(tool_calls_total{job=~"roostbot-.*",ok="false"}[15m]))
+                /
+                clamp_min(sum(rate(tool_calls_total{job=~"roostbot-.*"}[15m])), 0.0001)
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 0.05
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 15m
+        annotations:
+          summary: roostbot 工具失败率超过 5%
+          description: 按 tool 拆开看是哪个工具；再看 tool_timeouts_total 区分超时与参数/执行错误。trace 里 tool.call span 有失败详情。
+        labels: { severity: warning, service: roostbot }
+        isPaused: false
+
+      # 9) 沙箱错误（10m 内 > 5 次）——sandbox 获取/启动失败会直接让需要执行面的回合失败。
+      - uid: roostbot-sandbox-errors
+        title: Roostbot 沙箱错误激增（10m > 5）
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                sum(increase(sandbox_errors_total{job=~"roostbot-.*"}[10m]))
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 5
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        annotations:
+          summary: roostbot 沙箱错误超过 5 次/10m
+          description: 按 provider / kind 拆开（docker|daytona|local；acquire|exec|lease）。连续失败通常是 provider 不可用或配额/网络问题。
+        labels: { severity: warning, service: roostbot }
+        isPaused: false
+
+      # 10) worker 认领延迟 p95 > 30s（10m）——队列堆积 / worker 卡住的第一信号。
+      - uid: roostbot-job-claim-latency
+        title: Roostbot worker 认领延迟 p95 > 30s
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: >-
+                histogram_quantile(0.95,
+                  sum by (le) (rate(job_claim_latency_seconds_bucket{job=~"roostbot-.*"}[10m])))
+              instant: true
+              range: false
+              refId: A
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              expression: $B > 30
+              type: math
+              refId: C
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        annotations:
+          summary: roostbot worker 认领延迟 p95 超过 30s
+          description: job 从 run_at 到被认领的延迟。先看 jobs_queued 与 worker_slots_active：队列深但槽位空 = worker 异常；槽位满 = 并发不够或任务卡住。
+        labels: { severity: warning, service: roostbot }
         isPaused: false

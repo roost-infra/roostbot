@@ -320,6 +320,11 @@ impl RecordingModel {
 
 #[async_trait]
 impl Model for RecordingModel {
+    fn label(&self) -> Option<&str> {
+        // 录制包装不改变模型身份：标签跟随被包装的真实适配器。
+        self.inner.label()
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let response = self.inner.complete(request).await?;
         self.record(request, Vec::new(), &response)?;
@@ -418,6 +423,11 @@ fn short_digest(digest: &str) -> &str {
 
 #[async_trait]
 impl Model for TranscriptModel {
+    fn label(&self) -> Option<&str> {
+        // transcript 里录下的厂商模型名（fixture 固定值，低基数）。
+        self.transcript.model.as_deref()
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         Ok(self.next(request)?.response)
     }

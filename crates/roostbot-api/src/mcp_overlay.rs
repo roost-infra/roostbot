@@ -21,6 +21,7 @@ use roostbot_mcp_overlay::spec::{ExcludedTools, McpServerSpec, McpToolSpec, Tran
 use roostbot_policy::SandboxPolicy;
 use roostbot_store::{McpServerKey, McpTransport, SnapshotTool, ToolSnapshot, split_tools};
 use std::collections::HashSet;
+use tracing::Instrument;
 
 use crate::state::AppState;
 
@@ -39,6 +40,27 @@ use crate::state::AppState;
 /// # Errors
 /// 读存储失败、选不到落点、生成/上传/对账失败都返回 [`OverlayError`]。
 pub async fn install_workspace_tools(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+) -> Result<InstallOutcome, OverlayError> {
+    // overlay 是"工具为什么 import 不到"的第一现场：span 包住读配置 → 选落点 →
+    // 生成/上传/对账整段，指标按终态记 `mcp_overlay_installs_total{result}`。
+    let result = install_workspace_tools_inner(state, workspace_id)
+        .instrument(tracing::info_span!(
+            "mcp_overlay.install",
+            %workspace_id
+        ))
+        .await;
+    let result_label = match &result {
+        Ok(InstallOutcome::Installed(_)) => "installed",
+        Ok(InstallOutcome::Skipped { .. }) => "skipped",
+        Err(_) => "error",
+    };
+    state.telemetry.mcp_overlay_install(result_label);
+    result
+}
+
+async fn install_workspace_tools_inner(
     state: &AppState,
     workspace_id: WorkspaceId,
 ) -> Result<InstallOutcome, OverlayError> {

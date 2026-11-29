@@ -19,6 +19,17 @@
 //! 延迟统一用 [`LATENCY_BUCKETS`]（秒，5ms → 60s）。模型调用与回合可能超过 60s，
 //! 用 [`LONG_BUCKETS`]（追加 120s / 300s）；落库批量很小，用
 //! [`PERSIST_BUCKETS`]（1ms → 10s），否则 p99 全落在第一个桶里没有诊断价值。
+//!
+//! 计数类直方图（步数 / 工具调用次数 / 批大小）复用 [`BATCH_BUCKETS`] 的 2 的幂口径；
+//! `context_tokens_after_compaction` 用 [`TOKEN_BUCKETS`]（1k → 128k token）。
+//!
+//! # 第二批（服务内部可观测）
+//!
+//! 覆盖目录 §3-§5 与 §7 的回合细节、模型细节、工具 / 沙箱 / MCP、队列细节。
+//! 打点位置在各自 crate（`roostbot-api` / `roostbot-agent` / `roostbot-sandbox` /
+//! `roostbot-mcp-overlay` / worker），本 crate 只保证**名字 / label / 桶**与目录一致，
+//! 以及未配置时 no-op。label 值同样只收有限集合（tool / provider / server 是
+//! 目录里的 key，不是用户输入）。
 
 use std::sync::Arc;
 
@@ -45,8 +56,13 @@ pub const PERSIST_BUCKETS: [f64; 12] = [
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0,
 ];
 
-/// 一次 append 的批大小（item 条数）。
+/// 计数类直方图（一次 append 的 item 数 / 回合步数 / 工具调用次数）：1 → 128。
 pub const BATCH_BUCKETS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+
+/// 压缩后的上下文 token 数（`context_tokens_after_compaction`）：1k → 128k。
+pub const TOKEN_BUCKETS: [f64; 8] = [
+    1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0, 32_000.0, 64_000.0, 128_000.0,
+];
 
 /// 回合的来源（`runs_started_total{source}`）。
 ///
@@ -244,6 +260,54 @@ impl Telemetry {
         }
     }
 
+    // ---- 回合细节（第二批） ----
+
+    /// `turn_steps`：一次回合的步数（计数类直方图，[`BATCH_BUCKETS`]）。
+    pub fn turn_steps(&self, steps: u64) {
+        if let Some(inner) = &self.inner {
+            inner.turn_steps.record(steps, &[]);
+        }
+    }
+
+    /// `turn_tool_calls`：一次回合的工具调用次数（计数类直方图，[`BATCH_BUCKETS`]）。
+    pub fn turn_tool_calls(&self, calls: u64) {
+        if let Some(inner) = &self.inner {
+            inner.turn_tool_calls.record(calls, &[]);
+        }
+    }
+
+    /// `approval_wait_seconds{decision}`：审批从发起到有结论的等待时长。
+    ///
+    /// `decision=approve|deny|timeout`（有限集合）。
+    pub fn approval_wait(&self, decision: &str, seconds: f64) {
+        if let Some(inner) = &self.inner {
+            inner
+                .approval_wait
+                .record(seconds.max(0.0), &[kv("decision", decision)]);
+        }
+    }
+
+    /// `inbox_claims_total{kind}`：收件箱消息被认领的次数（`kind=steer|queue`）。
+    pub fn inbox_claim(&self, kind: &str) {
+        if let Some(inner) = &self.inner {
+            inner.inbox_claims.add(1, &[kv("kind", kind)]);
+        }
+    }
+
+    /// `compactions_total{strategy}`：压缩次数（`strategy` 是压缩策略 key）。
+    pub fn compaction(&self, strategy: &str) {
+        if let Some(inner) = &self.inner {
+            inner.compactions.add(1, &[kv("strategy", strategy)]);
+        }
+    }
+
+    /// `context_tokens_after_compaction`：压缩后的上下文 token 数（[`TOKEN_BUCKETS`]）。
+    pub fn context_tokens_after_compaction(&self, tokens: u64) {
+        if let Some(inner) = &self.inner {
+            inner.context_tokens_after_compaction.record(tokens, &[]);
+        }
+    }
+
     // ---- 模型 ----
 
     /// `model_calls_total{provider, model, outcome}`；`outcome` 为 `ok|error`。
@@ -296,6 +360,132 @@ impl Telemetry {
             inner
                 .model_tokens
                 .add(tokens, &[kv("model", model), kv("kind", kind)]);
+        }
+    }
+
+    /// `model_chars_total{model}`：流式正文增量累计字符数（成本口径的旁证）。
+    pub fn model_chars(&self, model: &str, chars: u64) {
+        if let Some(inner) = &self.inner {
+            inner.model_chars.add(chars, &[kv("model", model)]);
+        }
+    }
+
+    /// `model_retries_total{model, reason}`：模型调用重试次数。
+    ///
+    /// `reason` 必须是有限集合：`timeout` / `rate_limit` / `server` / `network` /
+    /// `unknown`（按 provider 适配器的错误分类能力取）。
+    pub fn model_retry(&self, model: &str, reason: &str) {
+        if let Some(inner) = &self.inner {
+            inner
+                .model_retries
+                .add(1, &[kv("model", model), kv("reason", reason)]);
+        }
+    }
+
+    // ---- 工具 / 沙箱 / MCP ----
+
+    /// `tool_calls_total{tool, ok}`：工具调用次数（`ok=true|false`）。
+    pub fn tool_call(&self, tool: &str, ok: bool) {
+        if let Some(inner) = &self.inner {
+            inner
+                .tool_calls
+                .add(1, &[kv("tool", tool), kv("ok", bool_label(ok))]);
+        }
+    }
+
+    /// `tool_duration_seconds{tool}`：工具执行耗时（[`LONG_BUCKETS`]）。
+    pub fn tool_duration(&self, tool: &str, seconds: f64) {
+        if let Some(inner) = &self.inner {
+            inner
+                .tool_duration
+                .record(seconds.max(0.0), &[kv("tool", tool)]);
+        }
+    }
+
+    /// `tool_timeouts_total{tool}`：工具超时次数。
+    pub fn tool_timeout(&self, tool: &str) {
+        if let Some(inner) = &self.inner {
+            inner.tool_timeouts.add(1, &[kv("tool", tool)]);
+        }
+    }
+
+    /// `sandbox_acquire_seconds{provider}`：从申请到拿到沙箱的耗时（[`LONG_BUCKETS`]）。
+    pub fn sandbox_acquire(&self, provider: &str, seconds: f64) {
+        if let Some(inner) = &self.inner {
+            inner
+                .sandbox_acquire
+                .record(seconds.max(0.0), &[kv("provider", provider)]);
+        }
+    }
+
+    /// `sandbox_leases_active{provider}` +1（租约拿到的时刻）。
+    pub fn sandbox_lease_inc(&self, provider: &str) {
+        if let Some(inner) = &self.inner {
+            inner
+                .sandbox_leases_active
+                .add(1, &[kv("provider", provider)]);
+        }
+    }
+
+    /// `sandbox_leases_active{provider}` -1（租约释放 / 回收）。
+    pub fn sandbox_lease_dec(&self, provider: &str) {
+        if let Some(inner) = &self.inner {
+            inner
+                .sandbox_leases_active
+                .add(-1, &[kv("provider", provider)]);
+        }
+    }
+
+    /// `sandbox_errors_total{provider, kind}`：沙箱错误（`kind` 是有限的错误分类）。
+    pub fn sandbox_error(&self, provider: &str, kind: &str) {
+        if let Some(inner) = &self.inner {
+            inner
+                .sandbox_errors
+                .add(1, &[kv("provider", provider), kv("kind", kind)]);
+        }
+    }
+
+    /// `command_jobs_running` +1（后台命令任务起跑）。
+    pub fn command_job_inc(&self) {
+        if let Some(inner) = &self.inner {
+            inner.command_jobs_running.add(1, &[]);
+        }
+    }
+
+    /// `command_jobs_running` -1（后台命令任务结束）。
+    pub fn command_job_dec(&self) {
+        if let Some(inner) = &self.inner {
+            inner.command_jobs_running.add(-1, &[]);
+        }
+    }
+
+    /// `mcp_tool_calls_total{server, binding, ok}`。
+    ///
+    /// `binding=ptc|direct|both`，`ok=true|false`。
+    pub fn mcp_tool_call(&self, server: &str, binding: &str, ok: bool) {
+        if let Some(inner) = &self.inner {
+            inner.mcp_tool_calls.add(
+                1,
+                &[
+                    kv("server", server),
+                    kv("binding", binding),
+                    kv("ok", bool_label(ok)),
+                ],
+            );
+        }
+    }
+
+    /// `mcp_overlay_installs_total{result}`：overlay 安装结果（`result` 是有限集合）。
+    pub fn mcp_overlay_install(&self, result: &str) {
+        if let Some(inner) = &self.inner {
+            inner.mcp_overlay_installs.add(1, &[kv("result", result)]);
+        }
+    }
+
+    /// `mcp_discovery_failures_total{server}`：MCP 工具发现失败次数。
+    pub fn mcp_discovery_failure(&self, server: &str) {
+        if let Some(inner) = &self.inner {
+            inner.mcp_discovery_failures.add(1, &[kv("server", server)]);
         }
     }
 
@@ -364,6 +554,27 @@ impl Telemetry {
             inner.jobs_dead.record(dead, &[]);
         }
     }
+
+    /// `job_claim_latency_seconds`：job 落库（`run_at`）到被认领（`locked_at`）的延迟。
+    ///
+    /// 用 [`LONG_BUCKETS`]；延迟超过 300s（例如未来才调度的任务）落 `+Inf`。
+    pub fn job_claim_latency(&self, seconds: f64) {
+        if let Some(inner) = &self.inner {
+            inner.job_claim_latency.record(seconds.max(0.0), &[]);
+        }
+    }
+
+    /// `job_attempts_total`：job 被认领（即一次尝试开始）的次数。
+    pub fn job_attempt(&self) {
+        if let Some(inner) = &self.inner {
+            inner.job_attempts.add(1, &[]);
+        }
+    }
+}
+
+/// `bool` label 的固定取值：Prometheus 里用字符串 `true` / `false`。
+const fn bool_label(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
 }
 
 /// 造一个字符串 label（`KeyValue::new` 接受 `&str` 时不会申请 String，
@@ -392,11 +603,32 @@ struct Instruments {
     turn_duration: Histogram<f64>,
     approvals_pending: Gauge<u64>,
     inbox_pending: Gauge<u64>,
+    // 第二批：回合细节
+    turn_steps: Histogram<u64>,
+    turn_tool_calls: Histogram<u64>,
+    approval_wait: Histogram<f64>,
+    inbox_claims: Counter<u64>,
+    compactions: Counter<u64>,
+    context_tokens_after_compaction: Histogram<u64>,
     model_calls: Counter<u64>,
     model_duration: Histogram<f64>,
     model_ttft: Histogram<f64>,
     model_chunk_gap: Histogram<f64>,
     model_tokens: Counter<u64>,
+    // 第二批：模型细节
+    model_chars: Counter<u64>,
+    model_retries: Counter<u64>,
+    // 第二批：工具 / 沙箱 / MCP
+    tool_calls: Counter<u64>,
+    tool_duration: Histogram<f64>,
+    tool_timeouts: Counter<u64>,
+    sandbox_acquire: Histogram<f64>,
+    sandbox_leases_active: UpDownCounter<i64>,
+    sandbox_errors: Counter<u64>,
+    command_jobs_running: UpDownCounter<i64>,
+    mcp_tool_calls: Counter<u64>,
+    mcp_overlay_installs: Counter<u64>,
+    mcp_discovery_failures: Counter<u64>,
     db_pool_connections: Gauge<u64>,
     db_pool_max_connections: Gauge<u64>,
     items_persist_batch_size: Histogram<u64>,
@@ -406,6 +638,9 @@ struct Instruments {
     jobs_running: Gauge<u64>,
     jobs_queued: Gauge<u64>,
     jobs_dead: Gauge<u64>,
+    // 第二批：队列细节
+    job_claim_latency: Histogram<f64>,
+    job_attempts: Counter<u64>,
 }
 
 impl Instruments {
@@ -414,6 +649,7 @@ impl Instruments {
         let long = LONG_BUCKETS.to_vec();
         let persist = PERSIST_BUCKETS.to_vec();
         let batch = BATCH_BUCKETS.to_vec();
+        let token = TOKEN_BUCKETS.to_vec();
         Self {
             http_requests: meter
                 .u64_counter("http_requests_total")
@@ -476,6 +712,34 @@ impl Instruments {
                 .u64_gauge("inbox_pending")
                 .with_description("收件箱待消费消息数")
                 .build(),
+            turn_steps: meter
+                .u64_histogram("turn_steps")
+                .with_description("一次回合的步数")
+                .with_boundaries(batch.clone())
+                .build(),
+            turn_tool_calls: meter
+                .u64_histogram("turn_tool_calls")
+                .with_description("一次回合的工具调用次数")
+                .with_boundaries(batch.clone())
+                .build(),
+            approval_wait: meter
+                .f64_histogram("approval_wait_seconds")
+                .with_description("审批等待时长（decision=approve|deny|timeout）")
+                .with_boundaries(long.clone())
+                .build(),
+            inbox_claims: meter
+                .u64_counter("inbox_claims_total")
+                .with_description("收件箱消息被认领次数（kind=steer|queue）")
+                .build(),
+            compactions: meter
+                .u64_counter("compactions_total")
+                .with_description("上下文压缩次数（strategy）")
+                .build(),
+            context_tokens_after_compaction: meter
+                .u64_histogram("context_tokens_after_compaction")
+                .with_description("压缩后的上下文 token 数")
+                .with_boundaries(token)
+                .build(),
             model_calls: meter
                 .u64_counter("model_calls_total")
                 .with_description("模型调用次数")
@@ -498,6 +762,56 @@ impl Instruments {
             model_tokens: meter
                 .u64_counter("model_tokens_total")
                 .with_description("模型 token 用量（input/output/cache_read）")
+                .build(),
+            model_chars: meter
+                .u64_counter("model_chars_total")
+                .with_description("流式正文增量字符数")
+                .build(),
+            model_retries: meter
+                .u64_counter("model_retries_total")
+                .with_description("模型调用重试次数（model, reason）")
+                .build(),
+            tool_calls: meter
+                .u64_counter("tool_calls_total")
+                .with_description("工具调用次数（tool, ok）")
+                .build(),
+            tool_duration: meter
+                .f64_histogram("tool_duration_seconds")
+                .with_description("工具执行耗时")
+                .with_boundaries(long.clone())
+                .build(),
+            tool_timeouts: meter
+                .u64_counter("tool_timeouts_total")
+                .with_description("工具超时次数")
+                .build(),
+            sandbox_acquire: meter
+                .f64_histogram("sandbox_acquire_seconds")
+                .with_description("申请沙箱耗时（provider）")
+                .with_boundaries(long.clone())
+                .build(),
+            sandbox_leases_active: meter
+                .i64_up_down_counter("sandbox_leases_active")
+                .with_description("当前活跃沙箱租约数（provider）")
+                .build(),
+            sandbox_errors: meter
+                .u64_counter("sandbox_errors_total")
+                .with_description("沙箱错误次数（provider, kind）")
+                .build(),
+            command_jobs_running: meter
+                .i64_up_down_counter("command_jobs_running")
+                .with_description("当前在跑的后台命令任务数")
+                .build(),
+            mcp_tool_calls: meter
+                .u64_counter("mcp_tool_calls_total")
+                .with_description("MCP 工具调用次数（server, binding, ok）")
+                .build(),
+            mcp_overlay_installs: meter
+                .u64_counter("mcp_overlay_installs_total")
+                .with_description("MCP overlay 安装次数（result）")
+                .build(),
+            mcp_discovery_failures: meter
+                .u64_counter("mcp_discovery_failures_total")
+                .with_description("MCP 工具发现失败次数（server）")
                 .build(),
             db_pool_connections: meter
                 .u64_gauge("db_pool_connections")
@@ -536,6 +850,15 @@ impl Instruments {
             jobs_dead: meter
                 .u64_gauge("jobs_dead")
                 .with_description("DB 中 dead 的 job 数")
+                .build(),
+            job_claim_latency: meter
+                .f64_histogram("job_claim_latency_seconds")
+                .with_description("job 落库到被认领的延迟")
+                .with_boundaries(long)
+                .build(),
+            job_attempts: meter
+                .u64_counter("job_attempts_total")
+                .with_description("job 被认领（尝试开始）次数")
                 .build(),
         }
     }
@@ -595,6 +918,29 @@ pub(crate) mod tests {
         telemetry.model_tokens("m", "input", 10);
         telemetry.worker_slot_inc();
         telemetry.worker_slot_dec();
+        // 第二批：全部应是 no-op（不 panic、不建 instrument）。
+        telemetry.turn_steps(3);
+        telemetry.turn_tool_calls(2);
+        telemetry.approval_wait("approve", 1.5);
+        telemetry.inbox_claim("steer");
+        telemetry.compaction("summarize");
+        telemetry.context_tokens_after_compaction(8_000);
+        telemetry.model_chars("m", 120);
+        telemetry.model_retry("m", "rate_limit");
+        telemetry.tool_call("bash", true);
+        telemetry.tool_duration("bash", 1.0);
+        telemetry.tool_timeout("bash");
+        telemetry.sandbox_acquire("docker", 2.0);
+        telemetry.sandbox_lease_inc("docker");
+        telemetry.sandbox_lease_dec("docker");
+        telemetry.sandbox_error("docker", "start");
+        telemetry.command_job_inc();
+        telemetry.command_job_dec();
+        telemetry.mcp_tool_call("github", "ptc", true);
+        telemetry.mcp_overlay_install("success");
+        telemetry.mcp_discovery_failure("github");
+        telemetry.job_claim_latency(0.5);
+        telemetry.job_attempt();
     }
 
     #[test]
@@ -743,5 +1089,137 @@ pub(crate) mod tests {
             text.contains("model_tokens_total{kind=\"output\",model=\"m\"} 5"),
             "{text}"
         );
+    }
+
+    /// 第二批指标：名字 / label / 桶都要出现在 Prometheus 文本里。
+    #[test]
+    fn batch_two_metrics_render_names_labels_and_buckets() {
+        let (telemetry, registry, _provider) = test_telemetry();
+        // 回合细节
+        telemetry.turn_steps(3);
+        telemetry.turn_tool_calls(5);
+        telemetry.approval_wait("approve", 12.0);
+        telemetry.approval_wait("timeout", 60.0);
+        telemetry.inbox_claim("steer");
+        telemetry.compaction("summarize");
+        telemetry.context_tokens_after_compaction(12_345);
+        // 模型细节
+        telemetry.model_chars("gpt-5", 480);
+        telemetry.model_retry("gpt-5", "rate_limit");
+        // 工具 / 沙箱 / MCP
+        telemetry.tool_call("bash", true);
+        telemetry.tool_call("bash", false);
+        telemetry.tool_duration("bash", 1.5);
+        telemetry.tool_timeout("bash");
+        telemetry.sandbox_acquire("docker", 2.5);
+        telemetry.sandbox_lease_inc("docker");
+        telemetry.sandbox_lease_inc("daytona");
+        telemetry.sandbox_lease_dec("daytona");
+        telemetry.sandbox_error("docker", "start");
+        telemetry.command_job_inc();
+        telemetry.mcp_tool_call("github", "ptc", true);
+        telemetry.mcp_overlay_install("success");
+        telemetry.mcp_discovery_failure("github");
+        // 队列细节
+        telemetry.job_claim_latency(0.4);
+        telemetry.job_attempt();
+        let text = render(&registry);
+
+        // 回合细节：计数类直方图用 BATCH_BUCKETS（3 步落在 le=4）。
+        assert!(text.contains("turn_steps_count 1"), "{text}");
+        assert!(text.contains("turn_steps_sum 3"), "{text}");
+        assert!(text.contains("turn_steps_bucket{le=\"4\"} 1"), "{text}");
+        assert!(text.contains("turn_tool_calls_count 1"), "{text}");
+        assert!(
+            text.contains("approval_wait_seconds_count{decision=\"approve\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("approval_wait_seconds_count{decision=\"timeout\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("inbox_claims_total{kind=\"steer\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("compactions_total{strategy=\"summarize\"} 1"),
+            "{text}"
+        );
+        // token 桶是 TOKEN_BUCKETS：12345 落在 le=16000。
+        assert!(
+            text.contains("context_tokens_after_compaction_count 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("context_tokens_after_compaction_bucket{le=\"16000\"} 1"),
+            "{text}"
+        );
+
+        // 模型细节
+        assert!(
+            text.contains("model_chars_total{model=\"gpt-5\"} 480"),
+            "{text}"
+        );
+        assert!(
+            text.contains("model_retries_total{model=\"gpt-5\",reason=\"rate_limit\"} 1"),
+            "{text}"
+        );
+
+        // 工具 / 沙箱 / MCP：成功与否是 label，不是两套指标。
+        assert!(
+            text.contains("tool_calls_total{ok=\"true\",tool=\"bash\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tool_calls_total{ok=\"false\",tool=\"bash\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tool_duration_seconds_count{tool=\"bash\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tool_timeouts_total{tool=\"bash\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sandbox_acquire_seconds_count{provider=\"docker\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sandbox_leases_active{provider=\"docker\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sandbox_leases_active{provider=\"daytona\"} 0"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sandbox_errors_total{kind=\"start\",provider=\"docker\"} 1"),
+            "{text}"
+        );
+        assert!(text.contains("command_jobs_running 1"), "{text}");
+        assert!(
+            text.contains("mcp_tool_calls_total{binding=\"ptc\",ok=\"true\",server=\"github\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("mcp_overlay_installs_total{result=\"success\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("mcp_discovery_failures_total{server=\"github\"} 1"),
+            "{text}"
+        );
+
+        // 队列细节
+        assert!(text.contains("job_claim_latency_seconds_count 1"), "{text}");
+        assert!(text.contains("job_attempts_total 1"), "{text}");
+
+        // 基数红线依旧：没有 run_id / thread_id / user_id。
+        for leaked in ["run_id", "thread_id=", "user_id"] {
+            assert!(!text.contains(leaked), "指标里不该出现 {leaked}: {text}");
+        }
     }
 }
