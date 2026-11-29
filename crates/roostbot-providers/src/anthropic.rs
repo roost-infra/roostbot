@@ -704,6 +704,10 @@ impl StreamAccumulator {
     }
 
     fn finish(self) -> ModelResponse {
+        // 先算 usage / finish_reason：`tool_calls` 用 `into_iter` 会部分移动 `self`，
+        // 之后再借 `&self` 就编译不过（而且这两个值本来也跟移动无关）。
+        let usage = self.usage();
+        let finish_reason = self.finish_reason.clone();
         ModelResponse {
             text: (!self.text.is_empty()).then_some(self.text),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
@@ -719,8 +723,8 @@ impl StreamAccumulator {
                     args: builder.args(),
                 })
                 .collect(),
-            usage: self.usage(),
-            finish_reason: self.finish_reason,
+            usage,
+            finish_reason,
         }
     }
 }
