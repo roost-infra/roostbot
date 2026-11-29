@@ -712,7 +712,9 @@ mod tests {
             Some(identity("风控分析师", "analyst", "先问仓位")),
             Some("## 用户投资画像\n- 风险偏好：稳健\n"),
             Some(runtime),
-            Some("- review: 审代码"),
+            // 技能清单段由调用方带标题（`skills_prompt` 产出 `## Available Skills`），
+            // `render_session` 不再套一层；这里必须按真实形状传。
+            Some("## Available Skills\n- review: 审代码"),
         );
         assert!(text.starts_with(&base()));
         let runtime_at = text.find("## 当前工作区").expect("运行时上下文在");
