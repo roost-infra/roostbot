@@ -488,10 +488,13 @@ mod tests {
 
     #[test]
     fn memory_index_is_truncated_at_the_cap() {
-        let long = "笔".repeat(MAX_MEMORY_INDEX_CHARS + 10);
+        // 用正文里不会出现的字（「笔」会撞上说明文字里的「笔记」），
+        // 这样计数只数到注入的索引正文。
+        const MARK: char = '龘';
+        let long = MARK.to_string().repeat(MAX_MEMORY_INDEX_CHARS + 10);
         let text = render_memory(&[MemoryIndex::user(long)]).expect("有索引");
         assert!(text.contains("只注入前 32k"), "截断要明说");
-        let body_chars = text.chars().filter(|c| *c == '笔').count();
+        let body_chars = text.chars().filter(|c| *c == MARK).count();
         assert_eq!(body_chars, MAX_MEMORY_INDEX_CHARS, "按字符截断，不是字节");
     }
 
