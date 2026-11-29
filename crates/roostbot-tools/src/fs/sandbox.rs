@@ -479,10 +479,7 @@ mod tests {
         }];
         let tool = Grep::new(fs(Arc::clone(&fake)));
 
-        let output = tool
-            .call(&ctx(), json!({"pattern": "line"}))
-            .await
-            .unwrap();
+        let output = tool.call(&ctx(), json!({"pattern": "line"})).await.unwrap();
         assert_eq!(output.content, "report.md:1: line 1\nreport.md:2: line 2");
         assert_eq!(
             *fake.reads.lock().unwrap(),

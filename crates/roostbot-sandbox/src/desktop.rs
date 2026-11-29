@@ -760,7 +760,7 @@ mod tests {
         runtime(&server).start(&handle("sb-1")).await.unwrap();
 
         let requests = server.requests();
-        let paths: Vec<&str> = requests.iter().map(|request| request.path_only()).collect();
+        let paths: Vec<&str> = requests.iter().map(RecordedRequest::path_only).collect();
         assert_eq!(
             paths,
             vec![
@@ -1109,7 +1109,7 @@ mod tests {
         );
         let request = server.last_request().unwrap();
         assert_eq!(request.method, "GET");
-        assert_eq!(request.header("authorization"), Some("Bearer secret-key"));
+        assert_eq!(request.header("authorization"), Some("Bearer key"));
     }
 
     /// 端口可配置：请求必须打到配置的端口。
@@ -1133,8 +1133,10 @@ mod tests {
         assert_eq!(preview.url, "https://5900-sb-1.proxy.daytona.work");
         assert_eq!(preview.expires_at, None);
         assert_eq!(
-            server.last_request().map(RecordedRequest::path_only),
-            Some("/sandbox/sb-1/ports/5900/signed-preview-url")
+            server
+                .last_request()
+                .map(|request| request.path_only().to_owned()),
+            Some("/sandbox/sb-1/ports/5900/signed-preview-url".to_owned())
         );
     }
 

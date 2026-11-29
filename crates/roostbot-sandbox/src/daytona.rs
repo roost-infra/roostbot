@@ -1513,10 +1513,10 @@ mod tests {
         assert_eq!(body["memory"], 2);
 
         // 非法资源仍然在真正要发的时候校验。
-        let mut bad = spec;
+        let mut bad = spec.clone();
         bad.cpus = Some(0.0);
         assert!(create_body(&bad, None, None, None).is_err());
-        let mut bad = spec;
+        let mut bad = spec.clone();
         bad.memory_mb = Some(0);
         assert!(create_body(&bad, None, None, None).is_err());
     }

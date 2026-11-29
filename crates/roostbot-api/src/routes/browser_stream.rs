@@ -402,7 +402,9 @@ async fn handle_client_message(
                 Ok(url) => match runtime.navigate(ctx, &url).await {
                     Ok(()) => {
                         match step {
-                            Some((_, target)) => state.browser_history.commit(*workspace_id, &target),
+                            Some((_, target)) => {
+                                state.browser_history.commit(*workspace_id, &target);
+                            }
                             None => state.browser_history.record_open(*workspace_id, &url),
                         }
                         let _ = out.send(tabs_message(&url)).await;

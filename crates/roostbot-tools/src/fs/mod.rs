@@ -591,8 +591,7 @@ impl FileSystem for LocalFs {
         if std::fs::symlink_metadata(&original).is_ok_and(|meta| meta.file_type().is_symlink()) {
             return Err(ToolError::InvalidArgs(format!("不跟随符号链接: {rel}")));
         }
-        let metadata =
-            std::fs::metadata(&path).map_err(|err| Self::io_error("读取", rel, &err))?;
+        let metadata = std::fs::metadata(&path).map_err(|err| Self::io_error("读取", rel, &err))?;
         if metadata.len() > MAX_WRITE_BYTES as u64 {
             return Err(ToolError::InvalidArgs(format!(
                 "文件超过 1 MiB 上限，无法整份读取/编辑: {rel}"
@@ -915,9 +914,7 @@ async fn locate_target<F: FileSystem + ?Sized>(
     raw: &str,
     normalized: &str,
 ) -> Result<GrepTarget, ToolError> {
-    let (parent, name) = normalized
-        .rsplit_once('/')
-        .unwrap_or((".", normalized));
+    let (parent, name) = normalized.rsplit_once('/').unwrap_or((".", normalized));
     let listing = fs.list_dir(parent, 1).await.map_err(|err| match err {
         ToolError::NotFound(_) => ToolError::NotFound(format!("grep 路径不存在: {raw}")),
         other => other,
@@ -927,8 +924,14 @@ async fn locate_target<F: FileSystem + ?Sized>(
     };
     let display = normalized.to_owned();
     Ok(match entry.kind {
-        EntryKind::Dir => GrepTarget::Dir { actual: display.clone(), display },
-        EntryKind::File => GrepTarget::File { actual: display.clone(), display },
+        EntryKind::Dir => GrepTarget::Dir {
+            actual: display.clone(),
+            display,
+        },
+        EntryKind::File => GrepTarget::File {
+            actual: display.clone(),
+            display,
+        },
     })
 }
 
@@ -968,10 +971,10 @@ async fn grep_tree<F: FileSystem + ?Sized>(
                     if entry.size > MAX_GREP_FILE_BYTES {
                         continue;
                     }
-                    if let Some(filter) = filter {
-                        if !glob_match(filter, &display) {
-                            continue;
-                        }
+                    if let Some(filter) = filter
+                        && !glob_match(filter, &display)
+                    {
+                        continue;
                     }
                     // 单个文件读不了（二进制 / 超大 / 权限）只跳过它，不拖死整次搜索。
                     let Ok(content) = fs.read_whole_file(&actual).await else {
@@ -1048,9 +1051,7 @@ fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
         }
         b'?' => !text.is_empty() && text[0] != b'/' && glob_match_bytes(&pattern[1..], &text[1..]),
         literal => {
-            !text.is_empty()
-                && text[0] == *literal
-                && glob_match_bytes(&pattern[1..], &text[1..])
+            !text.is_empty() && text[0] == *literal && glob_match_bytes(&pattern[1..], &text[1..])
         }
     }
 }
@@ -1295,9 +1296,7 @@ impl Tool for Grep {
             .map(|hit| format!("{}:{}: {}", hit.path, hit.line, hit.text))
             .collect();
         if result.truncated {
-            lines.push(format!(
-                "…（已截断，仅显示前 {MAX_GREP_MATCHES} 条）"
-            ));
+            lines.push(format!("…（已截断，仅显示前 {MAX_GREP_MATCHES} 条）"));
         }
         Ok(ToolOutput::text(lines.join("\n")))
     }
@@ -1841,8 +1840,7 @@ mod tests {
     #[tokio::test]
     async fn edit_file_replaces_exactly_one_match_and_reports_lines() {
         let root = TempRoot::create();
-        std::fs::write(root.path.join("main.rs"), "fn main() {\n    old();\n}\n")
-            .expect("写夹具");
+        std::fs::write(root.path.join("main.rs"), "fn main() {\n    old();\n}\n").expect("写夹具");
         let fs = root.fs(SandboxPolicy::DangerFullAccess);
         let tool = EditFile::new(Arc::clone(&fs));
 
@@ -1995,8 +1993,15 @@ mod tests {
             )
             .await
             .expect_err("不跟随符号链接");
+        // 根外链接会在 resolve 的 canonicalize 阶段先被拒（"路径越界"）；
+        // 根内链接则由 read_whole_file 的 symlink_metadata 拒（"不跟随符号链接"）。
+        // 两条路径都必须拒绝，且链接目标不能被改。
         assert!(
-            matches!(err, ToolError::InvalidArgs(ref message) if message.contains("符号链接")),
+            matches!(
+                err,
+                ToolError::InvalidArgs(ref message)
+                    if message.contains("符号链接") || message.contains("路径越界")
+            ),
             "{err:?}"
         );
         assert_eq!(
@@ -2025,7 +2030,9 @@ mod tests {
             .await
             .expect("应能搜索");
         assert!(
-            output.content.contains("src/main.rs:2:     let needle = 1;"),
+            output
+                .content
+                .contains("src/main.rs:2:     let needle = 1;"),
             "{}",
             output.content
         );
@@ -2062,7 +2069,11 @@ mod tests {
             .call(&ctx(), json!({ "pattern": "needle", "glob": "*.rs" }))
             .await
             .expect("应能按 glob 过滤");
-        assert!(output.content.contains("a.rs:1: needle"), "{}", output.content);
+        assert!(
+            output.content.contains("a.rs:1: needle"),
+            "{}",
+            output.content
+        );
         assert!(
             output.content.contains("src/c.rs:1: needle"),
             "{}",

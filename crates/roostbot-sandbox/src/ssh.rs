@@ -665,10 +665,12 @@ for last; do :; done
 cmd="$last"
 printf '%s\n' "$cmd" >> "{log}"
 case "$cmd" in
+  # 写文件是 `mkdir -p && cat > path`：必须先吃掉 stdin，否则父进程写管道时
+  # 子进程已 exit 0 → EPIPE（Linux CI 上稳定复现）。
+  *"cat >"*) cat >/dev/null; exit 0 ;;
   *"mkdir -p"*) exit 0 ;;
   *"true"*) exit 0 ;;
   *"cat --"*) printf 'file-body\n'; exit 0 ;;
-  *"cat >"*) cat >/dev/null; exit 0 ;;
   *"find "*)
     printf 'f\t5\t/remote/root/a.txt\n'; printf 'd\t0\t/remote/root/sub\n'; exit 0 ;;
   *"'printf' 'hello'"*) printf 'hello\n'; exit 0 ;;
