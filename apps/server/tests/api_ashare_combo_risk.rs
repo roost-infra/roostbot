@@ -504,6 +504,8 @@ async fn bad_parameters_are_400_bad_request() {
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=1,-1"),
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=0,0"),
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=1e308,1e308"),
+        format!("{PATH}?symbols=600519.SH%26extra=1"),
+        format!("{PATH}?symbols=600519.SH&benchmark=000300.SH%26extra=1"),
         format!("{PATH}?symbols=600519.SH&days=59"),
         format!("{PATH}?symbols=600519.SH&days=251"),
         format!("{PATH}?symbols=600519.SH&days=abc"),

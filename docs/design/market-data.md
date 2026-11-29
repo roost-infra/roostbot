@@ -366,7 +366,8 @@ artifact 级字段：
   max_drawdown, sharpe, beta}, concentration: {top1, top3, hhi}, matrix:
   {symbols, corr}, as_of, stale, source}`；`symbols` 必填（最多 10 只），
   `days` 默认 120、范围 60–250（别名 `window`），`weights` 可选（数量与
-  `symbols` 一致、非负、总和必须有限、自动归一化），`benchmark` 默认
+  `symbols` 一致、非负、总和必须有限、自动归一化），`symbols` / `benchmark`
+  只接受字母、数字与 `. _ - ^`（会拼进转发给上游的 query），`benchmark` 默认
   `000300.SH`。基准是**单独追加**的一次日线请求，组合里恰好也有同代码的标的
   时仍按 `symbols` 顺序计入组合；`as_of` 取对齐后的最后一个交易日（停牌导致
   个别序列提前结束时不会提前或滞后）。收益为简单日收益，年化波动 / Sharpe 用

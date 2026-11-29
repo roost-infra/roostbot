@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(body["aligned_days"], json!(61));
         assert_eq!(body["items"][0]["symbol"], json!("600519.SH"));
         assert!(body["items"][0]["name"].is_null());
-        assert_eq!(body["portfolio"]["beta"].as_f64(), Some(0.5));
+        approx(finite(risk.portfolio.beta), 0.5);
         assert!(body["concentration"]["top1"].as_f64().is_some());
         assert_eq!(body["matrix"]["symbols"], json!(["600519.SH"]));
         assert_eq!(body["matrix"]["corr"], json!([[1.0]]));

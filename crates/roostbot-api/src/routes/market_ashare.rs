@@ -988,21 +988,39 @@ fn parse_combo_risk(query: &ComboRiskQuery) -> Result<ComboRiskParams, MarketErr
         }
         None => vec![1.0 / as_f64(symbols.len()); symbols.len()],
     };
+    let benchmark = query
+        .benchmark
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map_or_else(
+            || combo_risk::DEFAULT_BENCHMARK.to_owned(),
+            str::to_ascii_uppercase,
+        );
+    // symbols / benchmark 会原样拼进转发 query：只放行标的字符集，避免
+    // `&` / `=` / `?` 之类改掉出站 query 的结构（本地校验与上游收到的必须一致）。
+    if !valid_symbol_token(&benchmark) {
+        return Err(invalid(format!(
+            "benchmark 只能包含字母、数字与 . _ - ^：`{benchmark}`"
+        )));
+    }
     Ok(ComboRiskParams {
         symbols,
         weights,
         weights_given: raw_weights.is_some(),
         days,
-        benchmark: query
-            .benchmark
-            .as_deref()
-            .map(str::trim)
-            .filter(|raw| !raw.is_empty())
-            .map_or_else(
-                || combo_risk::DEFAULT_BENCHMARK.to_owned(),
-                str::to_ascii_uppercase,
-            ),
+        benchmark,
     })
+}
+
+/// 标的代码只允许字母、数字与 `.` `_` `-` `^`（并限制长度）：这些值会被拼进
+/// 转发给上游的 query，字符集必须保证它改不了 query 结构。
+fn valid_symbol_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 32
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '^'))
 }
 
 /// `symbols=`：必填、逗号分隔、去重、最多 [`combo_risk::MAX_SYMBOLS`] 只。
@@ -1016,6 +1034,11 @@ fn parse_combo_symbols(raw: Option<&str>) -> Result<Vec<String>, MarketError> {
         let symbol = part.trim().to_ascii_uppercase();
         if symbol.is_empty() {
             return Err(invalid("symbols 里不能有空项"));
+        }
+        if !valid_symbol_token(&symbol) {
+            return Err(invalid(format!(
+                "symbols 只能包含字母、数字与 . _ - ^：`{symbol}`"
+            )));
         }
         if symbols.contains(&symbol) {
             return Err(invalid(format!("symbols 不能重复：`{symbol}`")));
@@ -1448,6 +1471,14 @@ mod tests {
         assert!(parse_combo_risk(&with_weights("a,b")).is_err());
         // 单项有限、总和溢出为 inf：明确 400，不静默回退等权。
         assert!(parse_combo_risk(&with_weights("1e308,1e308")).is_err());
+        // 会改掉转发 query 结构的字符：400。
+        assert!(parse_combo_risk(&combo_query("600519.SH&benchmark=600000.SH")).is_err());
+        let bad_benchmark = ComboRiskQuery {
+            symbols: Some("600519.SH".to_owned()),
+            benchmark: Some("000300.SH&limit=1".to_owned()),
+            ..ComboRiskQuery::default()
+        };
+        assert!(parse_combo_risk(&bad_benchmark).is_err());
     }
 
     #[test]
