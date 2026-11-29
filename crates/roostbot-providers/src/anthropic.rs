@@ -180,6 +180,29 @@ impl AnthropicCompatModel {
     ///
     /// 单独抽成函数是为了能离网断言形状（见 tests 的 `body_*`）——请求体错了，
     /// 线上只会看到 provider 的 400 原文，很难查。
+    /// 这道守卫把"会坏但看起来能用"的组合挡在发请求之前。
+    ///
+    /// 开了 `thinking`（只能从 `extra` 进）时，Anthropic 要求把**上一条 assistant
+    /// 的 thinking 块连同签名**原样带回。我们不保存 provider 不透明内容（那需要
+    /// 让 `Message` 带上 opaque 字段，跨 crate 改动），所以"思考 + 工具循环"的第二轮
+    /// 一定缺签名、一定被上游 400 拒。明确报 `Config` 比让用户看到一次莫名失败好。
+    fn reject_thinking_tool_loop(&self, request: &ModelRequest) -> Result<(), ModelError> {
+        if self.extra.get("thinking").is_none() {
+            return Ok(());
+        }
+        let resumes_a_tool_loop = request
+            .messages
+            .iter()
+            .any(|message| !message.tool_calls.is_empty());
+        if !resumes_a_tool_loop {
+            return Ok(());
+        }
+        Err(ModelError::Config(
+            "anthropic 适配器暂不支持「扩展思考 + 工具循环」：需要回传上一条 assistant 的              thinking 签名块（provider 不透明内容），当前未实现。请去掉 extra.thinking              或不要在该 provider 上使用工具。"
+                .to_owned(),
+        ))
+    }
+
     fn body(&self, request: &ModelRequest, stream: bool) -> Value {
         // system 在 Anthropic 是顶层字段，且 messages 里不接受 system 角色。
         let mut system = request.system.clone().unwrap_or_default();
@@ -787,6 +810,7 @@ impl Model for AnthropicCompatModel {
     }
 
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+        self.reject_thinking_tool_loop(request)?;
         let response = self.send(self.body(request, false)).await?;
         let body = response
             .text()
@@ -800,6 +824,7 @@ impl Model for AnthropicCompatModel {
         request: &ModelRequest,
         sink: PieceSink<'_>,
     ) -> Result<ModelResponse, ModelError> {
+        self.reject_thinking_tool_loop(request)?;
         let response = self.send(self.body(request, true)).await?;
         // `eventsource-stream` 负责 SSE 分帧（多行 data、BOM、UTF-8 边界），
         // 我们只按事件名分发——手写分帧是上一个项目的 bug 温床。
@@ -1254,6 +1279,34 @@ mod tests {
     }
 
     /// 请求体形状：system 顶层、content blocks、input_schema、max_tokens、extra overlay。
+    /// 扩展思考 + 工具循环：必须**明确拒绝**而不是发一轮注定被上游 400 的请求。
+    ///
+    /// 我们不带 provider 不透明内容（thinking + 签名），所以"带着工具结果回到模型"
+    /// 的那一轮一定缺签名。纯文本 + thinking（单轮）仍然允许。
+    #[test]
+    fn thinking_with_a_tool_loop_is_rejected_explicitly() {
+        let thinking = AnthropicCompatModel::new(&config().with_extra(json!({
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        })))
+        .unwrap();
+        // 列表里有 assistant 的 tool_calls = 会进入工具循环的第二轮。
+        assert!(matches!(
+            thinking.reject_thinking_tool_loop(&sample_request()),
+            Err(ModelError::Config(_))
+        ));
+
+        let mut single_turn = sample_request();
+        single_turn.messages.retain(|m| m.tool_calls.is_empty());
+        assert!(
+            thinking.reject_thinking_tool_loop(&single_turn).is_ok(),
+            "纯文本 + thinking 不该被拒"
+        );
+
+        // 没开 thinking 时工具循环照常（默认路径不受影响）。
+        let plain = AnthropicCompatModel::new(&config()).unwrap();
+        assert!(plain.reject_thinking_tool_loop(&sample_request()).is_ok());
+    }
+
     #[test]
     fn body_maps_system_messages_tools_and_extra() {
         let model = AnthropicCompatModel::new(&config().with_extra(json!({
