@@ -332,6 +332,54 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 | 404 | `"..."` | 工作区不存在/非本人、文件或目录不存在 |
 | 409 | `{"code": "directory_not_empty"}` | 删除非空目录（递归删除不在此接口） |
 
+## 5.2 工作区工具面（issue #193，已实现 2 条）
+
+设计见 ADR 0032。一条工作区一份配置，存在 `workspace_tool_settings`（jsonb，主键
+`workspace_id`，`on delete cascade`）；**没有行 = 不裁剪 + `detailed`**（= 今天的行为）。
+
+| 方法 | 路径 | 请求 | 响应 | 说明 |
+|---|---|---|---|---|
+| GET | `/v1/workspaces/{id}/tool-surface` | — | `{workspace_id, enabled_tools, disabled_tools, enabled_mcp_servers, tool_exposure_mode}` | 没配过就回默认值；非本人 → 404 |
+| PUT | `/v1/workspaces/{id}/tool-surface` | 同上（除 `workspace_id`），字段全可选 | 写入后的同一形状 | **整份覆盖**；未知名/冲突 → 400；**下一回合生效** |
+
+```jsonc
+{
+  "workspace_id": "01a2...",
+  "enabled_tools": [],            // 白名单：非空时只剩这些（空 = 不限制）
+  "disabled_tools": ["execute_code"], // 黑名单：命中即下线，永远赢
+  "enabled_mcp_servers": [],      // MCP server 白名单：非空时只留这些 server 的工具
+  "tool_exposure_mode": "compact" // detailed（默认，原样）| compact（描述压成一行）
+}
+```
+
+名字口径：内置工具用 registry 里的真名（`execute_code` / `read_file` …）；MCP 工具
+用 `<server>__<tool>`。
+
+- **`enabled_tools`** 两种写法都认：具体工具名，或整台 server 名（`gh` = `gh__*`
+  全部）。`disabled_tools` **只认工具名**——它是逐字比较的，允许一条不生效的 server
+  简写等于让用户以为关了其实没关（422 会说清该用 `enabled_mcp_servers`）。
+- `<server>__<tool>` 的工具段在**该 server 的快照已同步**时必须逐字存在（拼写错误的
+  名字直接 400）；还没同步过时只校验形状，允许"先配后同步"。
+- server 名（规范化后）超过 46 字节时**不能**出现在 `enabled_mcp_servers` 或
+  `enabled_tools` 的整台简写里：工具名会被 `direct_tool_name` 截断（
+  `<前 46 字节>__<摘要>`），两台 server 可能共享同一段前缀，"按 server 裁剪"无法
+  可靠判定 → 400 `server_name_too_long`，请改用具体工具名（它的名字是逐字精确的）。
+
+| 状态码 | `detail` | 何时 |
+|---|---|---|
+| 400 | `{"code": "unknown_tool", "name": "..."}` | 白/黑名单里有工作区看不到的工具名 |
+| 400 | `{"code": "unknown_mcp_server", "name": "..."}` | `enabled_mcp_servers` 里有看不到的 server |
+| 400 | `{"code": "server_name_too_long", "name": "..."}` | server 名规范化后 > 46 字节，不能按 server 裁剪 |
+| 400 | `{"code": "tool_conflict", "name": "..."}` | 同一个名字同时在 `enabled_tools` 与 `disabled_tools` |
+| 400 | `{"code": "unknown_exposure_mode", "value": "..."}` | `tool_exposure_mode` 不是 `detailed` / `compact` |
+| 400 | `{"code": "invalid_body"}` | 请求体不是合法 JSON / `Content-Type` 不对 / 有未知字段 / 字段类型不对 |
+| 400 | `{"code": "name_too_long"}` / `{"code": "too_many_names"}` | 单个名字 > 128 字符、每个名单 > 200 项 |
+| 404 | `{"message": "工作区不存在"}` | 不存在或不是本人 |
+
+**为什么在写入时报错而不是回合时静默跳过**：写错了却表现成"工具面里少了几个
+工具"，没人能定位。回合装配遇到**当时**不存在的名字（server 后来被删）只记 WARN
+并跳过，不拦回合。
+
 ---
 
 ## 6. 前端必须改的行为（汇总）

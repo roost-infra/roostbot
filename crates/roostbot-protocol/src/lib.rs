@@ -8,6 +8,7 @@
 pub mod item;
 pub mod notification;
 pub mod sse;
+pub mod tool_surface;
 pub mod workspace;
 
 pub use item::{
@@ -16,6 +17,9 @@ pub use item::{
 };
 pub use notification::{Frame, Notification, TokenTotals};
 pub use sse::{encode_frame, frame_id};
+pub use tool_surface::{
+    COMPACT_DESCRIPTION_CHARS, ToolExposureMode, WorkspaceToolSettings, compact_description,
+};
 pub use workspace::{
     FIXED_STORAGE_BYTES, Workspace, WorkspaceAccess, WorkspaceQuota, WorkspaceStatus,
 };

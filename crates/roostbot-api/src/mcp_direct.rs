@@ -222,12 +222,32 @@ pub fn direct_tool_name(server: &str, tool: &str) -> String {
         return base;
     }
     let digest = short_digest(server, tool);
+    // 与 `MAX_SERVER_NAME_FOR_SURFACE` 是同一个算式：超过它的 server 名会被
+    // 工具面配置拒绝，所以这里截断出来的名字不会出现在"按 server 裁剪"的配置里。
     let keep = MAX_TOOL_NAME_LEN.saturating_sub(TOOL_NAME_SEPARATOR.len() + digest.len());
     format!("{}{}{}", &base[..keep], TOOL_NAME_SEPARATOR, digest)
 }
 
+/// 短摘要的长度（`SHORT_DIGEST_BYTES` 个字节写成 hex）。
+const SHORT_DIGEST_LEN: usize = SHORT_DIGEST_BYTES * 2;
+
+/// [`short_digest`] 取原始摘要的前 8 个字节。
+const SHORT_DIGEST_BYTES: usize = 8;
+
+/// **按 server 裁剪工具面**时允许的 server 名长度上限。
+///
+/// [`direct_tool_name`] 在整名超过 [`MAX_TOOL_NAME_LEN`] 时会截断 server 段
+/// （`<前 N 字节>__<摘要>`），此时工具名前缀不再等于 server 名；两个长名字还可能
+/// 共享同一段前缀。靠前缀反推"这个工具属于哪台 server"因此不可靠——写入侧直接
+/// 拒绝这种名字（`server_name_too_long`），不在运行时猜（见 ADR 0032 §2.2）。
+pub const MAX_SERVER_NAME_FOR_SURFACE: usize =
+    MAX_TOOL_NAME_LEN.saturating_sub(TOOL_NAME_SEPARATOR.len() + SHORT_DIGEST_LEN);
+
 /// 一段工具名（server 或 tool）的规范化；结果非空且只含 `[A-Za-z0-9_-]`。
-fn sanitize_segment(raw: &str) -> String {
+///
+/// `pub(crate)`：工作区工具面配置（`crate::tool_surface`）要用同一套规则把用户写
+/// 的 server 名展开成工具名前缀——两处一旦不同，"按 server 关工具"会静默失效。
+pub(crate) fn sanitize_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_underscore = false;
     for ch in raw.chars() {
@@ -259,8 +279,8 @@ fn short_digest(server: &str, tool: &str) -> String {
     hasher.update([0_u8]);
     hasher.update(tool.as_bytes());
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(16);
-    for byte in digest.iter().take(8) {
+    let mut out = String::with_capacity(SHORT_DIGEST_LEN);
+    for byte in digest.iter().take(SHORT_DIGEST_BYTES) {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }

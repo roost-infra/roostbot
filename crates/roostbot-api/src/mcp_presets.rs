@@ -86,10 +86,19 @@ pub enum ToolExposureMode {
 pub const SUMMARY_DESCRIPTION_CHARS: usize = 160;
 
 impl ToolExposureMode {
+    /// 两个层面共用一套词表（ADR 0032 §2.5）：
+    ///
+    /// | 拼写 | 语义 |
+    /// |---|---|
+    /// | `summary` / `compact` | 压成摘要 |
+    /// | `full` / `detailed` | 原样 |
+    ///
+    /// `detailed` 是**插件清单与前端表单里的拼写**（`assets/plugins/*/plugin.json`
+    /// 一直在写它），接受它是为了不让同一份配置在两个层面得到相反的结果。
     fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "summary" => Some(Self::Summary),
-            "full" => Some(Self::Full),
+        match raw.trim() {
+            "summary" | "compact" => Some(Self::Summary),
+            "full" | "detailed" => Some(Self::Full),
             _ => None,
         }
     }
@@ -146,7 +155,9 @@ pub enum PresetError {
     #[error("preset {name} 的 transport 不支持: {transport}（预设只接受 http / sse）")]
     UnknownTransport { name: String, transport: String },
     /// 未知的暴露策略。
-    #[error("preset {name} 的 tool_exposure_mode 未知: {mode}（只支持 summary / full）")]
+    #[error(
+        "preset {name} 的 tool_exposure_mode 未知: {mode}（只支持 summary / compact / full / detailed）"
+    )]
     UnknownExposureMode { name: String, mode: String },
     /// `expose` 没列任何工具 = 这个预设接进来也等于没接。
     #[error("preset {name} 的 expose 为空（至少列一个工具）")]

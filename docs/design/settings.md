@@ -29,6 +29,7 @@
 | `bots.approval` = `full` | 同上 | 生效 | 工具与动作都不批（沙箱/执行策略仍在工具内部生效） |
 | `bots.skills` | `conversation::turn_skill_prompt` + `turn_workspace_fs` | 生效 | 空 = 全部已启用技能 |
 | `bots.memory_scopes` | `conversation::turn_workspace_fs` | 生效 | 空 = 不限制 |
+| `workspace_tool_settings.settings`（`enabled_tools` / `disabled_tools` / `enabled_mcp_servers` / `tool_exposure_mode`） | `tool_surface::apply` → `conversation::spawn_run` | 生效（下一回合） | 工作区级工具面裁剪与描述压缩；没有行 = 不裁剪 + `detailed`（ADR 0032） |
 | `other_preference.auto_approve_handoffs` | `approval_broker::UserPreferenceApprovals` | 生效 | 严格布尔 `true` 才放行交棒 |
 | `other_preference.auto_approve_workspace_creation` | 同上 | 生效 | 严格布尔 |
 | `other_preference.voice_input_enabled` | `apps/web/src/components/ui/chat-input.tsx` | 生效（前端） | 只在浏览器支持语音时显示麦克风；依赖 Web Speech API |

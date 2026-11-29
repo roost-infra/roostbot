@@ -113,6 +113,7 @@ pub mod telemetry_sampler;
 pub mod thread_lifecycle;
 pub mod thread_usage;
 pub mod tool_results;
+pub mod tool_surface;
 pub mod turn;
 pub mod vault;
 pub mod workspace_backup;

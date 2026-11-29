@@ -65,6 +65,7 @@ pub mod users;
 pub mod wechat;
 pub mod workspace_moves;
 pub mod workspace_ops;
+pub mod workspace_tool_surface;
 pub mod workspaces;
 
 use axum::http::Method;
@@ -120,6 +121,8 @@ pub fn modules() -> Vec<Module> {
         // P0.2：dsalpha 调的 `/api/auth/*` 别名（模型权益 / 邀请码 / 连接应用）。
         auth_aliases::module(),
         workspaces::module(),
+        // issue #193（ADR 0032）：工作区级工具面配置（工具/MCP 启停 + 暴露模式）。
+        workspace_tool_surface::module(),
         // P2.2 阶段 2：工作区跨电脑迁移（POST/GET /move、POST /move/cancel）。
         workspace_moves::module(),
         files::module(),
