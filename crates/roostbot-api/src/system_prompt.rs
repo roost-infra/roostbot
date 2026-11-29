@@ -670,6 +670,7 @@ mod tests {
             identity: Some(identity("新助手", "researcher", "")),
             profile: Some(profile),
             skills: Some("- review: 审代码"),
+            runtime: None,
         };
         let unknown = render_for_role("researcher", context);
         let analyst = render_with_profile(
