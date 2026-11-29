@@ -206,8 +206,14 @@ mod tests {
         admission.try_acquire_turn(RunId::now()).unwrap();
         assert_eq!(admission.in_flight_turns(), 1);
 
-        // 等租约过期
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // 等租约过期。看门狗是独立 task，调度时机不保证；轮询到回收为止，
+        // 避免 CI 上被并行测试抢占后 120ms 边界抖动（main 上偶发 1 次）。
+        for _ in 0..100 {
+            if admission.in_flight_turns() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(admission.in_flight_turns(), 0, "到期应被强制回收");
         // 槽位真的回来了
         admission.try_acquire_turn(RunId::now()).unwrap();
