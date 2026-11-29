@@ -21,6 +21,7 @@ pub mod chart_annotation;
 pub mod computer;
 pub mod desktop;
 pub mod inbox;
+pub mod insight;
 pub mod integration;
 pub mod market;
 pub mod mcp;
@@ -76,6 +77,11 @@ pub use desktop::{
 };
 pub use inbox::{
     InboxItem, InboxKind, InboxStatus, InboxStore, MemoryInboxStore, NewInboxItem, PgInboxStore,
+};
+pub use insight::{
+    ClaimOutcome, GENERATION_STALE_SECS, InsightCompletion, InsightRecord, InsightStore,
+    InsightStoreError, MemoryInsightStore, PgInsightStore, STATUS_COMPLETED, STATUS_FAILED,
+    STATUS_GENERATING,
 };
 pub use integration::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, MemoryIntegrationStore,
