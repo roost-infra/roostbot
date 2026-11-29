@@ -595,3 +595,31 @@ OpenSSH 客户端在远端跑 shell（与 docker provider 的 create/exec/文件
 `ssh.rs` 的单测用假 `ssh` 脚本覆盖 create/state/exec（stdout/exit code）/
 read/write/list 与生命周期拒绝；真实 `ssh localhost` 的端到端在 #74 的
 conformance suite 里用 `ROOSTBOT_TEST_SSH=1` 门控。
+
+## 13. Provider conformance suite（issue #74）
+
+`crates/roostbot-sandbox/tests/conformance.rs`：同一套断言语义跑所有 provider。
+
+| 用例 | 断言 |
+|---|---|
+| create 幂等 | 重复 create 返回同一 handle |
+| state | Ready |
+| exec | stdout / 非零 exit / cwd / 显式 env |
+| 超时 | `sleep 5` + 200ms → `ExecError::Timeout` |
+| 文件 | write → read → list |
+| 路径逃逸 | 策略型 provider 对工作区外写入返回 `Denied` |
+| 能力探测 | `supported_kinds` 含自身；无 preview 就是 `None`（不伪造 URL） |
+
+运行：
+
+```bash
+cargo test -p roostbot-sandbox --test conformance                 # CI：fake 必跑
+ROOSTBOT_TEST_LOCAL=1 cargo test -p roostbot-sandbox --test conformance -- --ignored local
+ROOSTBOT_TEST_DOCKER=1 ROOSTBOT_TEST_DOCKER_IMAGE=alpine:3.20 \
+  cargo test -p roostbot-sandbox --test conformance -- --ignored docker
+ROOSTBOT_TEST_DAYTONA=1 ROOSTBOT_DAYTONA_API_KEY=... \
+  cargo test -p roostbot-sandbox --test conformance -- --ignored daytona
+```
+
+SSH provider 已合并（#76），conformance 用例待补；届时复用同一套 `run_case`，
+gate 用 `ROOSTBOT_TEST_SSH=1`。
