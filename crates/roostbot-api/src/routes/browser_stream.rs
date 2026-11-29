@@ -51,7 +51,10 @@ use crate::auth::Principal;
 use crate::browser::{BrowserCtx, BrowserError, BrowserRuntime};
 use crate::browser_egress::EgressSource;
 use crate::browser_frames::{FRAME_CACHE_TTL, LatestFrame};
-use crate::browser_input::{BrowserInput, ClientMessage, InputLimiter, parse_client_message};
+use crate::browser_history;
+use crate::browser_input::{
+    BrowserInput, ClientMessage, InputLimiter, PageAction, parse_client_message,
+};
 use crate::browser_stream::{
     ACK_TIMEOUT, HEARTBEAT_INTERVAL, Pacing, StreamParams, decode_ticket, error_message,
     frame_message, tabs_message,
@@ -369,29 +372,54 @@ async fn handle_client_message(
     }
     match input {
         BrowserInput::Navigate { action, url } => {
-            let Some(raw_url) = url else {
-                // back / forward / reload 还没有对应的 MCP 动作（文档 §7）。
-                let _ = out
-                    .send(error_message(
-                        "browser_action_unsupported",
-                        &format!("暂不支持 navigate.{}", action.as_str()),
-                    ))
-                    .await;
-                return;
+            // 方案 A（issue #84）：open 需要地址；back/forward/reload 从控制面
+            // 历史栈取目标（MCP 0.0.86 没有历史动作）。
+            let target = match action {
+                PageAction::Open => {
+                    let Some(raw_url) = url else {
+                        let _ = out
+                            .send(error_message("browser_bad_address", "open 必须带 url"))
+                            .await;
+                        return;
+                    };
+                    match validate_url(state, &raw_url) {
+                        Ok(url) => url,
+                        Err(reason) => {
+                            let _ = out
+                                .send(error_message("browser_egress_denied", reason))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                PageAction::Back | PageAction::Forward | PageAction::Reload => {
+                    if let Some(target) = browser_history::target(*workspace_id, action) {
+                        target
+                    } else {
+                        let _ = out
+                            .send(error_message(
+                                "browser_no_history",
+                                &format!(
+                                    "没有可用的 {} 目标（控制面历史为空或已到边界）",
+                                    action.as_str()
+                                ),
+                            ))
+                            .await;
+                        return;
+                    }
+                }
             };
-            match validate_url(state, &raw_url) {
-                Ok(url) => match runtime.navigate(ctx, &url).await {
-                    Ok(()) => {
-                        let _ = out.send(tabs_message(&url)).await;
+            match runtime.navigate(ctx, &target).await {
+                Ok(()) => {
+                    if action == PageAction::Open {
+                        browser_history::record(*workspace_id, &target);
+                    } else {
+                        browser_history::commit(*workspace_id, action);
                     }
-                    Err(err) => {
-                        let _ = out.send(error_message(err.code(), &err.to_string())).await;
-                    }
-                },
-                Err(reason) => {
-                    let _ = out
-                        .send(error_message("browser_egress_denied", reason))
-                        .await;
+                    let _ = out.send(tabs_message(&target)).await;
+                }
+                Err(err) => {
+                    let _ = out.send(error_message(err.code(), &err.to_string())).await;
                 }
             }
         }
@@ -605,10 +633,45 @@ mod tests {
         );
         assert_eq!(fixture.fake.navigations(), vec!["https://example.com/x"]);
 
-        // back / forward / reload 还没有对应的 MCP 动作：明确拒绝，不假装成功。
+        // issue #84 方案 A：再开一页后，back/forward/reload 用控制面历史栈。
+        let second = r#"{"type":"input","kind":"navigate","action":"open",
+            "url":"https://example.com/y"}"#;
+        let messages = feed(&fixture, Some("h1"), second).await;
+        assert_eq!(
+            messages[0]["tabs"][0]["url"],
+            json!("https://example.com/y")
+        );
+
         let back = r#"{"type":"input","kind":"navigate","action":"back"}"#;
         let messages = feed(&fixture, Some("h1"), back).await;
-        assert_eq!(messages[0]["code"], json!("browser_action_unsupported"));
+        assert_eq!(
+            messages[0]["tabs"][0]["url"],
+            json!("https://example.com/x")
+        );
+
+        let forward = r#"{"type":"input","kind":"navigate","action":"forward"}"#;
+        let messages = feed(&fixture, Some("h1"), forward).await;
+        assert_eq!(
+            messages[0]["tabs"][0]["url"],
+            json!("https://example.com/y")
+        );
+
+        let reload = r#"{"type":"input","kind":"navigate","action":"reload"}"#;
+        let messages = feed(&fixture, Some("h1"), reload).await;
+        assert_eq!(
+            messages[0]["tabs"][0]["url"],
+            json!("https://example.com/y")
+        );
+        assert_eq!(
+            fixture.fake.navigations(),
+            vec![
+                "https://example.com/x",
+                "https://example.com/y",
+                "https://example.com/x",
+                "https://example.com/y",
+                "https://example.com/y",
+            ]
+        );
     }
 
     /// `ack` 只动节流标记；坏输入回稳定码，且不碰运行时。

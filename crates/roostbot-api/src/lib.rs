@@ -41,6 +41,7 @@ pub mod browser;
 pub mod browser_egress;
 // 浏览器帧的抓取 / 缓存 / latest-wins 合流：WS 帧流与 REST 截图共用一份缓存。
 pub mod browser_frames;
+pub mod browser_history;
 // 浏览器帧流的上行输入：线上形状 → 校验 → MCP 工具调用（限流在这里）。
 pub mod browser_input;
 // 浏览器接管仲裁：ControlLease（人 / agent 谁在动页面）。

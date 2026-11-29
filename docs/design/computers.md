@@ -28,7 +28,7 @@
 
 ## 桌面
 
-传输是 #47 的截图 WebSocket，不是 noVNC：`desktop_transport=screenshot`，`ws_url` 为 `/ws/v1/computers/{id}/desktop`。会话仍是 ticket + `ControlLease`（control 独占，takeover 结束旧 control）。
+传输是 #47 的截图 WebSocket，不是 noVNC：`desktop_transport=screenshot`，`ws_url` 为 `/ws/v1/computers/{id}/desktop`。会话仍是 ticket + `ControlLease`（control 独占，takeover 结束旧 control）。noVNC 直连未做，原因与前置见 `browser.md` §7.3（#84）。
 
 | 机器 | `desktop_state` | `desktop_transport` | 页面 |
 |---|---|---|---|

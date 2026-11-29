@@ -11,8 +11,9 @@
 > **browser-p3（本批）** 落了 WS 帧流 + 输入回传、截图轮询兜底、
 > `tools/list` 快照同步（`browser__*` 进 direct 面）、以及**真实的出口代理强制**
 > （沙箱 Chromium 的 `--proxy-server` 指向控制面代理，解析后再判、拒绝进审计）。
-> **仍未做**：`back/forward/reload` 的 MCP 动作、daytona preview relay 实测
-> （#85：已有可复跑脚本，本环境无 Daytona 凭据，见 §9）。
+> **#84 已做**：`back/forward/reload` 用控制面导航栈 + `browser_navigate`（方案 A，
+> 见 §7.2）。**仍未做**：daytona preview relay 实测（#85：已有可复跑脚本，本环境
+> 无 Daytona 凭据，见 §9）与 noVNC 直连（原因见 §7.3）。
 
 ---
 
@@ -83,7 +84,7 @@ wait → get text → screenshot`，一次只做一步、参考号会随页面�
 |---|---|---|---|
 | `POST /api/v1/workspaces/{id}/sandbox/browser-view` | `{start?}`（没 body 也行） | `{state}` 或 `{state:"running", url}` | `start:true` 才允许顺手把浏览器拉起来；`url` 是**相对路径**的 WS 帧流地址（带 5 分钟票据，见 §7.1） |
 | `POST .../sandbox/browser-control` | `{holder, action: take\|renew\|release, releases?}` | `{held}` | `take` 会把浏览器拉起来再拿租约；`release` 恒回 `held:false`；`releases` 只接住（输入回传下一批） |
-| `POST .../sandbox/browser-navigate` | `{holder?, action: open\|back\|forward\|reload, url?}` | `{done, reason?}` | `reason ∈ not_held\|not_running\|bad_address\|failed`；缺 `action` 按 `open` 处理（兼容只传 `{url}` 的调用） |
+| `POST .../sandbox/browser-navigate` | `{holder?, action: open\|back\|forward\|reload, url?}` | `{done, reason?, form_state?}` | `reason ∈ not_held\|not_running\|bad_address\|failed`；`reload` 成功带 `form_state:"reset"`（前端当前忽略，见 §7.2）；缺 `action` 按 `open` 处理 |
 
 错误码（稳定、机器可读）：
 
@@ -93,7 +94,6 @@ wait → get text → screenshot`，一次只做一步、参考号会随页面�
 | 400 | `browser_bad_address` | 地址解析不了、scheme 不是 http/https、带凭据、缺 host/port |
 | 400 | `browser_egress_denied` | 过 `browser_policy::check_browser_egress` 被拒（`detail.reason` 是稳定理由，如 `cloud_metadata` / `private_network` / `service_port`） |
 | 400 | `browser_invalid_action` / `browser_invalid_holder` | 未知 action / 空 holder |
-| 400 | `browser_action_unsupported` | `back`/`forward`/`reload`：运行时 trait 本批只有 `navigate(url)`，不假装做过 |
 | 409 | `browser_held_by_human` | 人持有页面时 **agent** 的导航（请求不带 `holder`）；什么都不做 |
 | 501 | `browser_unavailable` | 这个部署没有浏览器（没配端点 / 没挂运行时 / 起不来） |
 | 503 | `browser_transport` / `browser_server_error` / `browser_failed` | 端点连不上、JSON-RPC 报错、页面层面失败（`failed` / `bad_address` 走 200 正文，见上表） |
@@ -344,11 +344,41 @@ server，没有 `mcp_servers` 行，所以工具清单落在进程内快照
 
 剩余：
 
-- **`back` / `forward` / `reload`**：仍回 400 `browser_action_unsupported`——
-  Playwright MCP 没有对应的稳定动作，不在这一批编造；
 - **daytona preview relay**：v1 的 `ROOSTBOT_BROWSER_MCP_URL` 只收回环，跨机部署
   仍需签发的短期 URL + token relay（未验证）；
 - **桌面接管的实现**：`ControlLease` 目前只有浏览器侧（桌面有自己那张表，见 §3.1）。
+
+### 7.2 back / forward / reload（issue #84，方案 A）
+
+选 A 而不是 B：Playwright MCP 0.0.86 没有历史动作；升级 MCP 需要重验契约并重建
+浏览器镜像，而 A 只在控制面维护一个按工作区的导航栈，离网可测。
+
+- `open`（HTTP 或 WS `navigate`）成功后记录 URL；back/forward 取栈目标再
+  `browser_navigate(target)`，成功后移动栈指针。
+- 栈底 back / 栈顶 forward 是 **no-op**（`{done:true}`，不发导航），与浏览器
+  按钮不可用一致。
+- `reload` = `browser_navigate(当前 URL)`；**表单状态不保留**。HTTP 200 带增量字段
+  `form_state:"reset"`（前端当前忽略，前端契约见 #110），文档明确不保留。
+  没有记录过当前 URL 时返回 `{done:false, reason:"failed"}`，不猜地址。
+- **边界**：历史只记录控制面发起且成功的导航；页面内链接、`history.pushState`、
+  重定向不会进栈，因此它是近似栈。进程重启清零，每工作区最多 50 条。
+- WS 帧流的 `navigate` 输入复用同一套历史；到边界回 `browser_no_history`。
+
+### 7.3 noVNC 直连：仍不支持（明确原因）
+
+结论：**不做 noVNC 直连，桌面继续如实报 `desktop_transport="screenshot"`**。
+不是静默 400，也不是改名假装：
+
+1. 前端 `useDesktopSession` 只消费 `transport === "screenshot"` 的 WS 帧流 +
+   REST 截图兜底（`apps/web/src/pages/Computers/useDesktopSession.ts:293`）；
+   拿到 `novnc` 会直接退回截图轮询，没有 RFB 客户端实现（`@novnc/novnc` 只有
+   类型声明）。
+2. provider 层没有 VNC/preview 地址：`DesktopRuntime` 只有
+   start/status/screenshot/input；没有 `preview()`/transport 声明（#97 的
+   provider 能力尚未合入）。
+3. 因此 `/computers/{id}/browser-quality` 继续 501 `desktop_unsupported`；
+   `desktop_transport` 保持 `screenshot`。要做 noVNC 直连，需要同时补：
+   provider 的 signed preview/URL 能力 + 控制面隧道 + 前端 RFB 客户端（#110）。
 
 ### 7.1 帧流线上协议
 
@@ -401,7 +431,8 @@ REST POST .../sandbox/browser-screenshot --> 同一缓存的一帧（轮询兜�
 - [x] `apps/server/tests/api_browser_stream.rs`：WS 握手 + 帧形状 + ack、
       租约拒绝 / 别人持票 / 交还、坏票据 401、截图缓存复用与 idle、
       断开释放租约；
-- [ ] `back` / `forward` / `reload`、daytona preview relay —— 见 §7。
+- [x] `back` / `forward` / `reload`（方案 A，§7.2）；
+- [ ] daytona preview relay（#85，§9）；noVNC 直连（§7.3，明确不做及原因）。
 
 ## 9. Daytona 浏览器 preview relay（issue #85）
 

@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 use crate::auth::Principal;
 use crate::browser::{BrowserCtx, BrowserError, BrowserRuntime, BrowserView, ControlRole};
 use crate::browser_egress::EgressSource;
+use crate::browser_history;
+use crate::browser_input::PageAction;
 use crate::browser_lease::{ControlKind, TakeOutcome};
 use crate::error::ApiError;
 use crate::routes::workspaces::workspace_for;
@@ -219,19 +221,17 @@ pub async fn browser_navigate(
     let runtime = runtime(&state)?;
     state.browser_lease.sweep();
 
-    let action = body
+    let action_raw = body
         .action
         .as_deref()
         .map(str::trim)
-        .map(str::to_ascii_lowercase)
         .filter(|action| !action.is_empty())
-        .unwrap_or_else(|| "open".to_owned());
-    let url = match action.as_str() {
-        "open" => Some(validate_open_url(
-            &state,
-            body.url.as_deref().unwrap_or_default(),
-        )?),
-        "back" | "forward" | "reload" => None,
+        .unwrap_or("open");
+    let action = match action_raw.to_ascii_lowercase().as_str() {
+        "open" => PageAction::Open,
+        "back" => PageAction::Back,
+        "forward" => PageAction::Forward,
+        "reload" => PageAction::Reload,
         other => {
             return Err(ApiError::bad_request_with(json!({
                 "code": "browser_invalid_action",
@@ -240,6 +240,10 @@ pub async fn browser_navigate(
             })));
         }
     };
+    // open 的地址在租约判定**之前**校验（400 优先）；其余动作没有 URL 入参。
+    let url = (action == PageAction::Open)
+        .then(|| validate_open_url(&state, body.url.as_deref().unwrap_or_default()))
+        .transpose()?;
 
     let holder = body
         .holder
@@ -264,18 +268,41 @@ pub async fn browser_navigate(
         }
     }
 
-    let Some(url) = url else {
-        // back / forward / reload：trait 本批只有 navigate(url)，不伪造。
-        return Err(ApiError::bad_request_with(json!({
-            "code": "browser_action_unsupported",
-            "action": action,
-            "message": "本批只实现 open；back/forward/reload 随帧流批次的 MCP 工具一起接",
-        })));
+    let ctx = BrowserCtx::new(workspace.id, &principal.user_id, false);
+    // 方案 A（issue #84）：back/forward/reload 都落到 `browser_navigate(target)`。
+    // `open` 必须带地址；其余动作从控制面历史栈取目标，边界上 back/forward 是
+    // no-op（与浏览器按钮不可用一致），reload 没有当前 URL 时明确失败。
+    let (target, form_state_reset) = match action {
+        PageAction::Open => (url, false),
+        PageAction::Back | PageAction::Forward => {
+            (browser_history::target(workspace.id, action), false)
+        }
+        PageAction::Reload => (browser_history::target(workspace.id, action), true),
+    };
+    let Some(target) = target else {
+        if matches!(action, PageAction::Back | PageAction::Forward) {
+            tracing::debug!(workspace_id = %workspace.id, ?action, "导航栈边界；back/forward no-op");
+            return Ok(Json(json!({ "done": true })));
+        }
+        // reload 但控制面不知道当前 URL：不猜一个地址去刷新。
+        tracing::debug!(workspace_id = %workspace.id, "reload 时没有记录的当前 URL");
+        return Ok(Json(json!({ "done": false, "reason": "failed" })));
     };
 
-    let ctx = BrowserCtx::new(workspace.id, &principal.user_id, false);
-    match runtime.navigate(&ctx, &url).await {
-        Ok(()) => Ok(Json(json!({ "done": true }))),
+    match runtime.navigate(&ctx, &target).await {
+        Ok(()) => {
+            if action == PageAction::Open {
+                browser_history::record(workspace.id, &target);
+            } else {
+                browser_history::commit(workspace.id, action);
+            }
+            if form_state_reset {
+                // 增量字段：前端当前忽略（契约见 #110）；文档明确 reload 不保留表单。
+                Ok(Json(json!({ "done": true, "form_state": "reset" })))
+            } else {
+                Ok(Json(json!({ "done": true })))
+            }
+        }
         // 这四个是**页面层面**的"没做成"，照前端 `BrowserNavigateRefusal` 用 200
         // 正文回答（vs 501/503 的"这个部署没有浏览器 / 传输炸了"）。
         Err(BrowserError::NotRunning) => {
@@ -819,13 +846,88 @@ mod tests {
         }
     }
 
-    /// 本批只实现 open：back/forward/reload 明确 400，不假装成功。
+    /// issue #84 方案 A：open 记录历史；back/forward/reload 都落到 browser_navigate。
     #[tokio::test]
-    async fn back_forward_and_reload_are_not_wired_yet() {
-        let (state, workspace) = fixture(Some(FakeBrowserRuntime::idle())).await;
+    async fn history_actions_use_browser_navigate() {
+        let fake = FakeBrowserRuntime::running("wss://view.example.com/b/tok");
+        let handle = Arc::clone(&fake);
+        let (state, workspace) = fixture(Some(fake)).await;
+        browser_history::clear(workspace.id);
         let app = crate::router::router(state);
         let id = workspace.id.to_string();
-        for action in ["back", "forward", "reload"] {
+        let navigate = |action: &str, url: Option<&str>| {
+            let mut body = json!({ "action": action });
+            if let Some(url) = url {
+                body["url"] = json!(url);
+            }
+            body
+        };
+
+        for url in ["https://a.example/", "https://b.example/"] {
+            let reply = call(
+                app.clone(),
+                "alice",
+                &uri(&id, "browser-navigate"),
+                Some(navigate("open", Some(url))),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::OK, "{url}");
+            assert_eq!(reply.json()["done"], json!(true));
+        }
+
+        let reply = call(
+            app.clone(),
+            "alice",
+            &uri(&id, "browser-navigate"),
+            Some(navigate("back", None)),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.json(), json!({ "done": true }));
+
+        let reply = call(
+            app.clone(),
+            "alice",
+            &uri(&id, "browser-navigate"),
+            Some(navigate("forward", None)),
+        )
+        .await;
+        assert_eq!(reply.json()["done"], json!(true));
+
+        let reply = call(
+            app.clone(),
+            "alice",
+            &uri(&id, "browser-navigate"),
+            Some(navigate("reload", None)),
+        )
+        .await;
+        assert_eq!(reply.json()["done"], json!(true));
+        assert_eq!(reply.json()["form_state"], json!("reset"));
+
+        assert_eq!(
+            handle.navigations(),
+            vec![
+                "https://a.example/",
+                "https://b.example/",
+                "https://a.example/",
+                "https://b.example/",
+                "https://b.example/",
+            ],
+            "back/forward 走历史目标，reload 重导航当前 URL"
+        );
+    }
+
+    /// 栈底 back / 栈顶 forward 是 no-op（done:true，不发导航）；空历史 reload 明确失败。
+    #[tokio::test]
+    async fn history_boundaries_do_not_fake_navigation() {
+        let fake = FakeBrowserRuntime::running("wss://view.example.com/b/tok");
+        let handle = Arc::clone(&fake);
+        let (state, workspace) = fixture(Some(fake)).await;
+        browser_history::clear(workspace.id);
+        let app = crate::router::router(state);
+        let id = workspace.id.to_string();
+
+        for action in ["back", "forward"] {
             let reply = call(
                 app.clone(),
                 "alice",
@@ -833,13 +935,23 @@ mod tests {
                 Some(json!({ "action": action })),
             )
             .await;
-            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{action}");
-            assert_eq!(
-                reply.json()["detail"]["code"],
-                json!("browser_action_unsupported"),
-                "{action}"
-            );
+            assert_eq!(reply.status, StatusCode::OK, "{action}");
+            assert_eq!(reply.json(), json!({ "done": true }), "{action}");
         }
+        let reply = call(
+            app,
+            "alice",
+            &uri(&id, "browser-navigate"),
+            Some(json!({ "action": "reload" })),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.json(),
+            json!({ "done": false, "reason": "failed" }),
+            "没有当前 URL 时 reload 不猜地址"
+        );
+        assert!(handle.navigations().is_empty());
     }
 
     /// 未知 action / 空 holder 是 400，不是 500。
