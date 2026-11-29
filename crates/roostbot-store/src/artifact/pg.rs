@@ -109,16 +109,13 @@ fn comment_from_row(row: CommentRow) -> ArtifactComment {
 }
 
 fn queued_from_row(row: QueuedCommentRow) -> (ArtifactComment, String, Vec<String>) {
-    let replies = row
-        .replies
-        .as_array()
-        .map(|replies| {
-            replies
-                .iter()
-                .filter_map(|reply| reply.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let replies = match row.replies.as_array() {
+        Some(replies) => replies
+            .iter()
+            .filter_map(|reply| reply.as_str().map(str::to_owned))
+            .collect(),
+        None => Vec::new(),
+    };
     (comment_from_row(row.comment), row.artifact_path, replies)
 }
 

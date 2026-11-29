@@ -787,7 +787,7 @@ sql "delete from runs where id='$FRESH_RUN'" >/dev/null
 # ------------------------------------------------ 8. 评论锚点与排队投递（#198）
 # 这两段 SQL（队列读取 / 原子领取）只在真实 PG 上才被执行：内存实现走的是另一套
 # 过滤逻辑，所以契约测试覆盖不到它们。这里各走一遍 HTTP 面。
-section "8. 评论锚点与排队投递（issue #198）"
+section "5c. 评论锚点与排队投递（issue #198）"
 ART=$(new_uuid)
 if sql "insert into artifacts (id, workspace_id, path, name) values ('$ART', '$WS_ID', 'reports/anchor.md', 'anchor.md')" >/dev/null; then
     pass "造一条制品行（${ART}）"
