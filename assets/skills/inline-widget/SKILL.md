@@ -1,34 +1,11 @@
 ---
 name: inline-widget
-description: "Interactive HTML visualizations - charts, metric cards, data tables - as one self-contained HTML file published as a document; this deployment has no inline chat rendering. Triggers on inline widget, chart in chat, quick visualization, interactive table."
+description: "Inline HTML widgets: charts, dashboards, data tables rendered directly in the chat via show_widget"
 ---
 
 # Inline Widget
 
-## Availability in this deployment
-
-**No inline-widget surface.** This deployment has no `ShowWidget` tool, so nothing can
-be rendered inside the chat. Deliver the same HTML as a file and publish it with
-`publish_artifact`, telling the user it opens as a document rather than appearing
-inline. Everything below about HTML, CSS, layout and chart choices still applies to
-that file; the `ShowWidget` API, the sandboxed-iframe and CSP rules, `sendPrompt()`
-and `window.__WIDGET_DATA__` are host features that do not exist here — embed the
-data in the file instead of passing `data_files`.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
-Build interactive HTML/SVG visualizations — charts, metric cards, data tables — as one
-self-contained HTML file. The upstream product renders them inline in the chat with
-`ShowWidget`; this deployment has no such tool (see Availability), so the same HTML is
-written to the task directory and published with `publish_artifact`, and the user opens
-it as a document. Everything below about making a visualization **interactive and
-explorable** still applies: something the user can sort, filter, toggle and hover over,
-not just a static picture.
+Render interactive HTML/SVG widgets directly inside the chat conversation using `show_widget`. Widgets appear inline between text — no sandbox, no preview URL, no side panel. They run JavaScript, so lean into making them **interactive and explorable** where it helps — something the user can sort, filter, toggle, and hover over, not just a static picture.
 
 ## When to Use
 
@@ -41,30 +18,67 @@ not just a static picture.
 
 Read the `ui-design` skill for design quality — its color discipline, chart restraint, and anti-slop principles apply here too. Its font pairings and type scale, though, are for full documents; a widget sits on the chat surface, so use the host-font typography rules below instead.
 
-## Delivery surface
+## show_widget API
 
 ```
-write_file("<task>/widget.html", <the full HTML document>)
-publish_artifact(path="<task>/widget.html", title=<what the user sees>)
+show_widget(html: string, title?: string, data_files?: string[]) -> rendered widget
 ```
 
-- The file is a **complete HTML document** here — nothing wraps it, so include
-  `<!DOCTYPE html>`, `<html>`, `<head>` and `<body>`.
-- All data is **embedded or fetched by the page itself**: there is no `data_files`
-  argument and no `window.__WIDGET_DATA__`; write the JSON into a `<script>` block, or
-  fetch a file that sits next to the page.
-- No theme variables are injected and there is no `sendPrompt()` bridge: define the
-  `--color-*` properties yourself (the tables below give the naming convention and the
-  light literals), and drop any follow-up-prompt affordance.
-- CDN `<script>` tags work only where the user's browser has network access. If the
-  page has to work offline, inline the library or hand-roll the chart.
+- `html`: Raw HTML fragment — no `<!DOCTYPE>`, `<html>`, `<head>`, or `<body>` tags
+- `title`: Optional label for the rendered card
+- `data_files`: Optional list of **workspace-relative** file paths whose contents become `window.__WIDGET_DATA__`
 
-## Layout
+The call writes nothing to the workspace and creates no file: the HTML goes into the chat as a widget card. If the user needs a document they keep, share, print or export, that is a file plus `publish_artifact` (see `html-report`), not a widget.
 
-A standalone page owns the whole viewport, so the upstream iframe rules do not apply:
-the body carries the page background and normal padding, and inner cards use the theme
-variables with literals as fallbacks. Keep chart containers `position: relative`, and
-give each card its own border and radius instead of relying on a transparent shell.
+**`data_files` rules.** Paths resolve inside the thread's workspace; an absolute path or one that escapes the workspace is rejected, and `.agents` is never a valid source. The combined payload is capped at **500 KB** — over that the call is rejected rather than truncated, so resample or aggregate before passing. Only UTF-8 text is inlinable: `.json`, `.csv`, `.tsv`, `.txt`, `.md`, `.html`, `.xml`, `.svg`, `.yaml`, `.yml`, `.geojson`, `.topojson` are injected as raw text (JSON-family files have `NaN`/`Infinity` rewritten to `null` first). Anything else — a workbook, an image, a zip — is refused with an error, so embed a binary yourself as a `data:` URL inside `html` instead of passing it here. A duplicate basename is skipped after the first.
+
+The HTML is rendered in a sandboxed iframe with:
+- **CDN libraries**: `cdnjs.cloudflare.com`, `cdn.jsdelivr.net`, `unpkg.com`, `esm.sh`
+- **CSS theme variables**: automatically injected (see Theme section)
+- **`sendPrompt('text')`**: global function to trigger follow-up chat messages
+- **`window.__WIDGET_DATA__`**: dict of filename→content for files passed via `data_files`
+- **No network to non-CDN origins**: `fetch()` / `XMLHttpRequest` to arbitrary URLs are blocked by CSP — only CDN domains (cdnjs, jsdelivr, unpkg, esm.sh) are allowed. Use `data_files` for workspace text files, or embed small data directly in HTML
+
+## What gets rejected
+
+The call is refused before anything renders when the HTML breaks one of the host's rules. The rejection lists every issue it found, followed by the guidelines from this skill:
+
+1. `position: fixed` anywhere in the HTML — it breaks iframe auto-sizing
+2. `new ResizeObserver` — the host measures the widget, and two measurers fight
+3. `parent.postMessage` — the only channel out is `sendPrompt()`
+4. reading `window.top` or `window.parent`
+5. an outer element that sets `background` (other than `transparent`), `border` (other than `none`) or `border-radius` — the host paints the card, so the widget must not
+
+Read the rejection and fix the HTML; do not retry the same fragment. Points 1 to 4 are the failure modes that cannot be worked around, which is why they stop the call instead of being warned about.
+
+## Layout Rules (CRITICAL)
+
+The widget sits directly on the chat surface inside a transparent iframe. Follow these rules for seamless integration:
+
+### Outer Element — Transparent Shell
+
+The **outermost HTML element** must have:
+- **NO background** (or `background: transparent`)
+- **NO border** (or `border: none`)
+- **NO border-radius**
+- **NO box-shadow**
+- **NO padding** — add padding on inner sections only
+
+Points 1 to 5 of the rejection list are blocks, so an outer wrapper that sets a background, a border or a radius does not degrade the widget — it never renders.
+
+```html
+<!-- CORRECT: transparent outer shell -->
+<div>
+  <div style="background: var(--color-bg-card, #ffffff); border-radius: 8px; padding: 16px; ...">
+    ...inner card content...
+  </div>
+</div>
+
+<!-- WRONG: styled outer wrapper — will be rejected -->
+<div style="background: var(--color-bg-page); border: 1px solid ...; border-radius: 8px; padding: 20px;">
+  ...content...
+</div>
+```
 
 ### Inner Elements — Use Theme Variables
 
@@ -83,20 +97,17 @@ border: 0.5px solid var(--color-border-muted, #e4e1dc);
 border-radius: 8px;
 ```
 
-Nothing injects these variables here, so the fallback is what renders. Use the light
-literals from the `html-report` skill's theme table, and add a dark-mode block if the
-page should follow the system theme.
+In chat the variables are always injected, so the fallback never shows there — it is what renders when the widget is saved as a workspace `.html` file and previewed before theme injection or opened standalone. Use the light literals from the html-report skill's table.
 
 ### Positioning
 
-- `position: fixed` is fine on a standalone page; the iframe-sizing constraint is gone
+- **NO `position: fixed`** — breaks iframe auto-sizing (elements collapse to 0 height)
 - Use `position: relative` for chart containers
-- Avoid nested scroll areas — the page scrolls normally
+- No nested scrolling — the iframe auto-sizes to fit all content
 
 ## Theme Variables
 
-The upstream host injects these; nothing injects them here, so declare each one you use
-and keep the names (they are the shared convention across the deliverable skills):
+These CSS variables are automatically injected and resolve correctly in both light and dark mode:
 
 | Variable | Purpose |
 |----------|---------|
@@ -217,35 +228,56 @@ setInterval(function() {
 
 ## File Data
 
-A standalone page has no file bridge. Two workable routes:
+Use `data_files` to load data from workspace files instead of inlining everything in the HTML string. This is especially useful for larger datasets.
 
-1. **Embed it**: generate the JSON with `execute_code` and paste it into a
-   `<script id="data" type="application/json">` block in the HTML.
-2. **Fetch it**: write the data file next to the page and `fetch("./chart_data.json")`
-   from the page. This needs the user to open the folder over `http` (or a browser that
-   allows local file reads), so say which one you produced.
+### Workflow
+
+1. Write the data file into the task directory with `write_file` (or from `execute_code`)
+2. Pass the workspace-relative path to `show_widget` via `data_files`
+3. Access data in the widget via `window.__WIDGET_DATA__["filename"]`
 
 ```python
-# execute_code: generate the numbers, then the page
+# Step 1: generate the data file
 import json
 data = {"labels": ["Q1", "Q2", "Q3"], "values": [100, 150, 200]}
-with open("<task>/chart_data.json", "w") as f:
+with open("<task_name>/chart_data.json", "w") as f:
     json.dump(data, f)
+
+# Step 2: pass the workspace-relative path
+show_widget(
+    html='<div id="chart">...</div><script>var d = JSON.parse(__WIDGET_DATA__["chart_data.json"]); ...</script>',
+    data_files=["<task_name>/chart_data.json"]
+)
 ```
 
-Keep embedded datasets small — under a few hundred KB — and aggregate or sample
-anything larger before putting it in a page the user has to load.
+### Widget access
 
-## Checks before publishing
+```javascript
+// Every inlined file arrives as a string, keyed by basename.
+var data = JSON.parse(window.__WIDGET_DATA__["chart_data.json"]);
+var csvText = window.__WIDGET_DATA__["results.csv"];
+```
 
-Nothing validates the file here, so run these yourself:
+### Supported file types
 
-| Check | Why |
-|---|---|
-| Open it and look at it (or read the HTML back and sanity-check the structure) | There is no host rejection to catch a broken page |
-| A `ResizeObserver` that resizes its own container | It can loop; size from the viewport instead |
-| `window.top.*` / `window.parent.*` | There is no parent frame; the reference fails silently |
-| Background/border on the outermost element | Was an iframe rule; on a standalone page give the body a real background |
+- **Text only** (returned as strings): `.json`, `.csv`, `.txt`, `.html`, `.xml`, `.svg`, `.md`, `.yaml`, `.yml`, `.tsv`, `.geojson`, `.topojson`
+- Nothing else. An image, workbook or zip passed in `data_files` is refused: the reader is text-only, so a binary either fails to decode or comes back empty. Put a small image inline as a `data:` URL in `html`, and a large one on a CDN or in a published file instead.
+
+### Size limits
+
+Total inline data is capped at 500 KB across all files, and going over is a rejection rather than a truncation. Keep datasets concise — aggregate or sample large files before passing them.
+
+## Blocked Patterns
+
+The following cause `show_widget` to **reject** the HTML with an error listing every issue it found. Fix and retry:
+
+| Pattern | Why blocked |
+|---------|-------------|
+| `new ResizeObserver(...)` | Host handles iframe sizing — your observer creates infinite resize loops |
+| `parent.postMessage(...)` | Use `sendPrompt()` instead — direct postMessage bypasses the bridge |
+| `window.top.*` / `window.parent.*` | Sandboxed iframe — parent access is blocked |
+| `position: fixed` | Breaks iframe auto-sizing |
+| Background/border/border-radius on outermost element | The host paints the card; a styled shell breaks seamlessness |
 
 ## Design Patterns
 

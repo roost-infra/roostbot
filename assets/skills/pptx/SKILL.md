@@ -5,27 +5,6 @@ description: "PowerPoint decks built with pptxgenjs and native charts, existing 
 
 # PPTX
 
-## Availability in this deployment
-
-**Sandbox and libraries.** `execute_code` runs Python in the workspace sandbox and
-`run_command` runs shell commands. Probe before relying on a library — in one
-`execute_code` call print `__import__("openpyxl").__version__` (or `docx`, `pptx`,
-`pypdf`, `reportlab`, `pdfplumber`), and check `soffice --version`,
-`pandoc --version` or `node -e "require('pptxgenjs')"` with `run_command`. If
-something is missing, build the subset that works and say what you could not build.
-**The helper scripts are not shipped.** Every `scripts/<name>.py` mentioned below is a
-helper you author yourself with `execute_code` (same inputs, same outputs) and keep
-next to the deliverable; never present one as preinstalled.
-**Delivery.** `write_file` / `execute_code` produce the file, then `publish_artifact`
-publishes it. There is no inline-widget tool in this deployment.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
 Build or edit a PowerPoint deck and write it into the task directory (e.g. `acme_q4/acme_q4_review.pptx`). Someone will stand in front of it, or forward it to a colleague who will. That is what the format is for: **a deck is a sequence of single claims, each sized to be read from the back of a room.** A slide that needs a paragraph is not a slide, it is a page, and it belongs in a report.
 
 This is the right output when the deck itself is the deliverable: an investment committee pack, a diligence readout, a board update, an earnings walkthrough. It is the wrong output for anything the reader will study alone at their own pace (that is `html-report`) and for anything they will change numbers in (that is `xlsx`).
@@ -42,12 +21,22 @@ This is the right output when the deck itself is the deliverable: an investment 
 | One chart or table inside the conversation | `inline-widget` |
 | A live app with a backend | `interactive-dashboard` |
 
+## Using the Bundled Scripts
+
+`check.py`, `extract.py` and `render.py` ship with this skill: they are files in the pack materialized at `.agents/skills/pptx/`, which is a **read-only mount no shell can read** — `run_command` refuses any command naming `.agents/`. So copy a script into the task directory before running it:
+
+1. `read_file` `.agents/skills/pptx/scripts/check.py`
+2. `write_file` that text to `<task>/scripts/check.py`
+3. `run_command` `python <task>/scripts/check.py <task>/<name>.pptx --strict`
+
+Do steps 1 and 2 once per script at the start of the task; every command below is written as step 3 alone. `execute_code` can invoke the copied file just as well. The three scripts import only the standard library and `python-pptx`, both in the sandbox image, so the copy is the whole install — do not try to `pip install` anything.
+
 ## Workflow
 
 1. **Outline first, one message per slide.** Write the outline before any code, as `## Slide N` headings each carrying one declarative sentence: the claim the slide makes, not its topic. "Revenue grew 21 percent on flat headcount" is a slide. "Revenue" is a filing cabinet. If you cannot write the sentence, you do not have the slide yet.
-2. **Write a build script**, `<task>/build_<name>.js`, and run it with `NODE_PATH=$(npm root -g) node <task>/build_<name>.js`. Never assemble a deck through ad-hoc calls. The script is the source of truth; when the user asks for a change, edit the script and rerun.
-3. **Audit the file, not the script.** `python `<task>/scripts/check.py` (author it here) <task>/<name>.pptx --strict` reads what the file contains, including the position a placeholder inherits from its layout, and reports shapes off the slide, boxes covering each other, overflowing text, fonts and placeholders. It compares the slide's own shapes, so branding that lives on the layout or the master is something only the render in step 4 will show you covered. Fix every `fail`; for every `warn`, either fix it or write the one line in the delivery that says why it stands.
-4. **Render and look**: `python `<task>/scripts/render.py` (author it here) <task>/<name>.pptx --montage`, then view `montage.png`. This is not optional. Clipped text, a legend over a bar, a title that jumps, one slide twice as dense as its neighbours: all of it is visible here and nowhere else.
+2. **Write a build script**, `<task>/build_<name>.js`, and run it with `node <task>/build_<name>.js`. `pptxgenjs` is installed globally in the sandbox and `NODE_PATH` already points at the global module root, so `require("pptxgenjs")` resolves from any directory; never assemble a deck through ad-hoc calls. The script is the source of truth; when the user asks for a change, edit the script and rerun.
+3. **Audit the file, not the script.** `python <task>/scripts/check.py <task>/<name>.pptx --strict` reads what the file contains, including the position a placeholder inherits from its layout, and reports shapes off the slide, boxes covering each other, overflowing text, fonts and placeholders. It compares the slide's own shapes, so branding that lives on the layout or the master is something only the render in step 4 will show you covered. Fix every `fail`; for every `warn`, either fix it or write the one line in the delivery that says why it stands.
+4. **Render and look**: `python <task>/scripts/render.py <task>/<name>.pptx --montage`, then view `montage.png`. This is not optional. Clipped text, a legend over a bar, a title that jumps, one slide twice as dense as its neighbours: all of it is visible here and nowhere else.
 5. **Fix in the build script, never in the .pptx**, then rerun steps 2 to 4 until `check.py` passes and the render looks right.
 6. **Deliver the `.pptx` and the `.js` beside it**, and say in the reply what each slide claims.
 
@@ -105,7 +94,7 @@ Green and red mean gain and loss and nothing else. Never encode a category in a 
 
 ## Build a New Deck
 
-pptxgenjs 4.0.1 is installed globally, so the script needs `NODE_PATH=$(npm root -g)`.
+pptxgenjs is installed globally in the sandbox with `NODE_PATH` pointed at the global module root, so nothing has to be installed and no environment variable has to be set at the call site.
 
 ```js
 const PptxGenJS = require("pptxgenjs");
@@ -238,7 +227,7 @@ new.placeholders[1].text_frame.text = "Volume carries 14 of the 21 points."
 prs.save("acme_q4/client_deck_v2.pptx")
 ```
 
-Read the deck first: `python `<task>/scripts/extract.py` (author it here) deck.pptx` gives every slide's text, notes, tables, charts, and the shape names and coordinates you will write into. `markitdown deck.pptx` is faster for prose alone but drops every position, so it answers "what does this say" and never "which box do I write into". A legacy `.ppt` opens with `python -c "import anydoc,sys; print(anydoc.to_markdown(sys.argv[1]))" old.ppt` for the same read-only view (never pass `ocr="hosted"`, which uploads the file to an external service); to edit one, convert it with `soffice --headless --convert-to pptx old.ppt` and start from the `.pptx`.
+Read the deck first: `python <task>/scripts/extract.py deck.pptx` gives every slide's text, notes, tables, charts, and the shape names and coordinates you will write into. It is the only reader here that keeps positions, so it answers "which box do I write into" as well as "what does this say". A legacy `.ppt` is not a pptxgenjs or python-pptx input: convert it first with `soffice --headless --convert-to pptx old.ppt` and work on the `.pptx`. `markitdown` and `anydoc` are not installed in the sandbox, and neither is needed — `python-pptx`, `python-docx`, `openpyxl`, `pypdf`, `pdfplumber` and Pandoc cover every read path in this skill.
 
 **What a python-pptx save preserved when it was measured**, on one six-slide deck with a chart, a table and notes: the theme part came back byte for byte, the slide parts that were not edited came back with the same elements, attributes and order (differing only in the whitespace between tags), and the native chart kept its series values. Two parts were rewritten and both are harmless: `[Content_Types].xml` is rebuilt from the parts present, and a relationship target is normalised from an absolute to a relative path. That is a measurement of one deck, not a guarantee for yours, so prove it on your own edit:
 
@@ -261,7 +250,7 @@ Then render both with `render.py` and compare the slides you did not touch. That
 
 ## Verification Scripts
 
-All three live under `scripts` (a pack file, not shipped here)/`, take a `.pptx` path (or `--help`), and print JSON to stdout. They read the saved file, so they judge a deck the same way whoever built it: yours, or the one the user sent you.
+All three ship in this pack (`.agents/skills/pptx/scripts/`); copy them into `<task>/scripts/` as described above, then run them. Each takes a `.pptx` path (or `--help`) and prints JSON to stdout. They read the saved file, so they judge a deck the same way whoever built it: yours, or the one the user sent you.
 
 **`render.py <deck.pptx> [--out DIR] [--dpi N] [--montage] [--cols N] [--keep-pdf]`**: LibreOffice to PDF, pdftoppm to PNG, one image per slide, plus a numbered contact sheet with `--montage`. A flag outside those five is an error, so a misspelt `--montage` stops the run instead of rendering the deck without the contact sheet and reporting success; `--dpi` and `--cols` take whole numbers, 1 to 600 and 1 to 12.
 

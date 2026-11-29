@@ -1,8 +1,10 @@
 roostbot-sandbox
 ================
 
-本镜像的配方（Python/Node/Playwright/桌面栈的选型与 Chrome 策略思路）参考了
-LangAlpha 公开发布的沙箱镜像：
+本镜像的配方（Python/Node/Playwright/桌面栈的选型与 Chrome 策略思路，以及 #184
+加入的 office 工具层——LibreOffice headless、pptxgenjs/docx、python-pptx/
+reportlab/pdfplumber/ironcalc 与字体替身的选择）参考了 LangAlpha 公开发布的沙箱
+镜像与其办公文档层：
 
   LangAlpha (dsalpha)
   https://github.com/ginlix-ai/langalpha
@@ -11,7 +13,15 @@ LangAlpha 公开发布的沙箱镜像：
   https://www.apache.org/licenses/LICENSE-2.0
 
 该上游镜像以 Apache-2.0 发布；本仓库不包含 LangAlpha 的源代码，Dockerfile 是
-按同等的公开能力清单独立编写的 recipe（并删除了本仓库不需要的 docker engine /
-libreoffice）。此处保留署名与许可证链接，以满足 Apache-2.0 的归属要求。
+按同等的公开能力清单独立编写的 recipe（并删除了本仓库不需要的 docker engine）。
+#184 之前此处记为「删除了 libreoffice」，现按交付技能的需要把 office 工具层装
+回来，安装项与版本仍由本仓库自行钉定。此处保留署名与许可证链接，以满足
+Apache-2.0 的归属要求。
+
+第三方软件按各自的许可证分发，未打包进本仓库源码：LibreOffice（MPL-2.0）、
+IronCalc（Apache-2.0 与 MIT 双许可）、python-pptx（MIT）、reportlab（BSD）、
+pdfplumber（MIT）、Pillow（MIT-CMU）、pptxgenjs（MIT）、docx（MIT）、
+FastAPI（MIT）、uvicorn（BSD-3-Clause）、requests（Apache-2.0）、httpx（BSD-3-Clause）、
+Noto CJK / Liberation / Carlito / Caladea / WQY 字体（OFL-1.1 或 GPL+FE）。
 
 roostbot 自身代码以本仓库根目录的 LICENSE 为准。

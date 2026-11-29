@@ -1398,6 +1398,57 @@ mod tests {
         assert_eq!(list_names(&fs, ".agents/skills").await, names);
     }
 
+    /// 6b-2) 平台技能的随包文件也挂进 `CompositeFs`：`scripts/` 与 `references/` 都能读。
+    ///
+    /// 这条走的是**装配好**的文件系统，不是 `SkillFs` 单测：`CompositeFs` 的路由表
+    /// 若把 `.agents/skills` 指到别的后端，单测绿了模型照样读不到。
+    #[tokio::test]
+    async fn platform_skill_scripts_are_reachable_through_the_mount() {
+        let (state, principal, workspace) = fixture().await;
+        let skill = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .find(|skill| skill.files.iter().any(|(path, _)| path.contains('/')))
+            .expect("至少要有一个多文件内置技能");
+        let fs = workspace_composite_fs(&state, &principal, &workspace, &[], None).expect("装配");
+
+        let entries = fs
+            .list_dir(&format!(".agents/skills/{}", skill.name), 1)
+            .await
+            .expect("列平台技能目录")
+            .entries;
+        let names: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert!(names.contains(&SKILL_FILE), "{names:?}");
+        let subdir = skill
+            .files
+            .iter()
+            .map(|(path, _)| *path)
+            .find(|path| path.contains('/'))
+            .expect("多文件技能要有子目录文件");
+        let (dir, file) = subdir.split_once('/').expect("子目录文件");
+        assert!(names.contains(&dir), "根下缺目录 {dir}: {names:?}");
+
+        let children = fs
+            .list_dir(&format!(".agents/skills/{}/{dir}", skill.name), 1)
+            .await
+            .expect("列子目录")
+            .entries;
+        assert!(
+            children.iter().any(|entry| entry.path == file),
+            "{dir} 里缺 {file}"
+        );
+        let read = fs
+            .read_file(&format!(".agents/skills/{}/{subdir}", skill.name), 1, None)
+            .await
+            .expect("读随包文件");
+        let expected = skill
+            .files
+            .iter()
+            .find(|(path, _)| *path == subdir)
+            .map(|(_, body)| *body)
+            .expect("随包文件正文");
+        assert_eq!(read.content, expected, "随包文件正文要能读到");
+    }
+
     /// 6c) 白名单**不能**把停用的技能放出来（启停状态仍然优先）。
     #[tokio::test]
     async fn disabled_skill_stays_hidden_even_when_whitelisted() {

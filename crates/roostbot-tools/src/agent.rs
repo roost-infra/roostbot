@@ -269,6 +269,12 @@ pub struct AgentToolDeps {
     pub knowledge: Option<Arc<dyn KnowledgeService>>,
     pub rooms: Option<Arc<dyn RoomService>>,
     pub artifacts: Option<Arc<dyn ArtifactService>>,
+    /// 交付工具（`show_widget` / `get_preview_url`）的后端。
+    ///
+    /// 与 `artifacts` 分开是因为两者的后端不同：`publish_artifact` 要工作区
+    /// 文件面，`get_preview_url` 要端口预览能力。合成一个 `Option` 会让"有工作区
+    /// 但没有预览"的部署多出一个必然失败的工具。
+    pub widget: crate::widget::WidgetToolDeps,
 }
 
 impl AgentToolDeps {
@@ -282,6 +288,7 @@ impl AgentToolDeps {
             knowledge: None,
             rooms: None,
             artifacts: None,
+            widget: crate::widget::WidgetToolDeps::default(),
         }
     }
 
@@ -312,6 +319,13 @@ impl AgentToolDeps {
     #[must_use]
     pub fn with_artifacts(mut self, service: Arc<dyn ArtifactService>) -> Self {
         self.artifacts = Some(service);
+        self
+    }
+
+    /// 交付工具的后端（工作区文件面 + 端口预览能力）。两个都是可选的。
+    #[must_use]
+    pub fn with_widget(mut self, widget: crate::widget::WidgetToolDeps) -> Self {
+        self.widget = widget;
         self
     }
 
@@ -382,13 +396,16 @@ pub fn with_agent_tools(registry: ToolRegistry, deps: AgentToolDeps) -> ToolRegi
         }));
     }
 
-    if deps.gates.allows(AgentToolFamily::Artifacts)
-        && let Some(service) = deps.artifacts
-    {
-        registry.register(Arc::new(PublishArtifact {
-            service,
-            user_id: deps.user_id,
-        }));
+    if deps.gates.allows(AgentToolFamily::Artifacts) {
+        if let Some(service) = deps.artifacts {
+            registry.register(Arc::new(PublishArtifact {
+                service,
+                user_id: deps.user_id.clone(),
+            }));
+        }
+        // 交付制品（内联 widget / 预览地址）同属制品族：关掉 `artifacts` 时
+        // 它们一起消失，模型不会看到半个交付能力。
+        return crate::widget::with_widget_tools(registry, deps.widget);
     }
 
     registry

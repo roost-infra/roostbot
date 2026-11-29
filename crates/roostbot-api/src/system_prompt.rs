@@ -860,10 +860,11 @@ mod tests {
             Some(identity("风控分析师", "analyst", "先问仓位")),
             Some("## 用户投资画像\n- 风险偏好：稳健\n"),
             Some(runtime),
-            // 技能段只把清单原样前置一行：清单**自带** `## Available Skills` 标题
-            // （见 `SegmentRenderer::Skills` 与 `skills_prompt::render`），所以这里
-            // 的输入必须带上它，否则断言找的是一个渲染器从不产生的字符串。
-            Some("## Available Skills\n- review: 审代码"),
+            // 真实调用方传的是 `skills_prompt::render_skills` 的输出，它**自带**
+            // `## Available Skills` 标题（见 `SegmentRenderer::Skills` 的注释：
+            // 这一层不再套标题）。原来这里传的是裸清单，于是下面"清单在"那条
+            // 断言必然 panic —— 是 #188 带进来的、在 main 上就红的断言。
+            Some("## Available Skills\n- review: 审代码\n"),
         );
         assert!(text.starts_with(&base()));
         let runtime_at = text.find("## 当前工作区").expect("运行时上下文在");
