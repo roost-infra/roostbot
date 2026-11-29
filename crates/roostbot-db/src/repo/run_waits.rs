@@ -176,7 +176,7 @@ impl RunWaitRepo {
              update run_waits w set status = 'claimed', claimed_at = $1, claimed_by = $3, \
                  updated_at = $1 \
              from candidate c where w.id = c.id \
-             returning {COLUMNS}"
+             returning w.*"
         ))
         .bind(now)
         .bind(stale_before)
