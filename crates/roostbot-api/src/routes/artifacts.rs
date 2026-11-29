@@ -1170,16 +1170,15 @@ pub async fn list_queued_comments(
     let mut items: Vec<(ArtifactComment, Artifact)> = Vec::with_capacity(comments.len());
     let mut seen: std::collections::HashMap<Uuid, Artifact> = std::collections::HashMap::new();
     for comment in comments {
-        let artifact = match seen.get(&comment.artifact_id) {
-            Some(artifact) => artifact.clone(),
-            None => {
-                // 制品可能已删除：那条评论不出现（不编造路径）。
-                let Ok(artifact) = state.stores.artifact.get(comment.artifact_id).await else {
-                    continue;
-                };
-                seen.insert(comment.artifact_id, artifact.clone());
-                artifact
-            }
+        let artifact = if let Some(artifact) = seen.get(&comment.artifact_id) {
+            artifact.clone()
+        } else {
+            // 制品可能已删除：那条评论不出现（不编造路径）。
+            let Ok(artifact) = state.stores.artifact.get(comment.artifact_id).await else {
+                continue;
+            };
+            seen.insert(comment.artifact_id, artifact.clone());
+            artifact
         };
         items.push((comment, artifact));
     }

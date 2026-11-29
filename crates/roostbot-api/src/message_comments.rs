@@ -94,7 +94,7 @@ pub fn render(comments: &[InjectedComment]) -> String {
         if let Some(title) = comment.title.as_deref().filter(|title| !title.is_empty())
             && title != comment.path
         {
-            out.push_str("（");
+            out.push('（');
             out.push_str(&clip(title, SHOWN_ANCHOR_CHARS));
             out.push('）');
         }
