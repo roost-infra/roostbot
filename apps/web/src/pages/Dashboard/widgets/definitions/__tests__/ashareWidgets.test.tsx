@@ -23,7 +23,24 @@ import { AshareAgentDeskView } from '../AshareAgentDeskWidget';
 import type { AshareAgentDeskViewProps } from '../AshareAgentDeskWidget';
 import { AshareHealthView } from '../AshareHealthWidget';
 import type { AshareHealthViewProps } from '../AshareHealthWidget';
-import type { AshareHealth } from '../../../utils/ashare';
+import type {
+  AshareBreadth,
+  AshareHealth,
+  AshareIndicators,
+  AshareRank,
+  AshareSectors,
+  AshareVolumeSurge,
+} from '../../../utils/ashare';
+import { AshareBreadthView } from '../AshareBreadthWidget';
+import type { AshareBreadthViewProps } from '../AshareBreadthWidget';
+import { AshareMoversBoardView } from '../AshareMoversBoardWidget';
+import type { AshareMoversBoardViewProps } from '../AshareMoversBoardWidget';
+import { AshareSectorHeatView } from '../AshareSectorHeatWidget';
+import type { AshareSectorHeatViewProps } from '../AshareSectorHeatWidget';
+import { AshareVolumeSurgeView } from '../AshareVolumeSurgeWidget';
+import type { AshareVolumeSurgeViewProps } from '../AshareVolumeSurgeWidget';
+import { AshareTechnicalsView } from '../AshareTechnicalsWidget';
+import type { AshareTechnicalsViewProps } from '../AshareTechnicalsWidget';
 import type { WatchlistRow } from '../../../hooks/useWatchlistData';
 
 beforeAll(async () => {
@@ -288,5 +305,334 @@ describe('ashare.health', () => {
     expect(screen.getByText('eastmoney')).toBeInTheDocument();
     expect(screen.getByText('tencent')).toBeInTheDocument();
     expect(screen.getByText('×2')).toBeInTheDocument();
+  });
+});
+
+// --- ashare.breadth -------------------------------------------------------
+
+const BUCKETS = ['≤-9', '-9~-7', '-7~-5', '-5~-3', '-3~-1', '-1~0', '0', '0~1', '1~3', '3~5', '5~7', '7~9', '≥9'];
+const COUNTS = [1, 0, 2, 1, 1, 0, 1, 3, 2, 0, 1, 0, 1];
+
+function breadth(over: Partial<AshareBreadth> = {}): AshareBreadth {
+  return {
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    stale: false,
+    total: 13,
+    up: 7,
+    down: 5,
+    flat: 1,
+    limitUp: 2,
+    limitDown: 1,
+    temperature: 0.538,
+    distribution: BUCKETS.map((bucket, i) => ({ bucket, count: COUNTS[i] })),
+    ...over,
+  };
+}
+
+function breadthProps(over: Partial<AshareBreadthViewProps> = {}): AshareBreadthViewProps {
+  return { ...idle, breadth: breadth(), asOf: Date.UTC(2026, 10, 29, 1, 31, 2), ...over };
+}
+
+describe('ashare.breadth', () => {
+  it('draws the temperature, tallies and distribution', () => {
+    renderView(<AshareBreadthView {...breadthProps()} />);
+    expect(screen.getByTestId('ashare-breadth')).toBeInTheDocument();
+    expect(screen.getByText('53.8%')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-breadth-distribution').children).toHaveLength(13);
+  });
+
+  it('says "no breadth data" when the market answered nothing', () => {
+    renderView(
+      <AshareBreadthView {...breadthProps({ breadth: breadth({ total: 0, distribution: [] }) })} />,
+    );
+    expect(screen.getByText('No breadth data')).toBeInTheDocument();
+    expect(screen.queryByTestId('ashare-breadth')).toBeNull();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(<AshareBreadthView {...breadthProps({ breadth: null, error: new Error('boom'), refetch })} />);
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the figures up and marks the time stale', () => {
+    renderView(<AshareBreadthView {...breadthProps({ stale: true })} />);
+    expect(screen.getByTestId('ashare-breadth')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.moversBoard ---------------------------------------------------
+
+function movers(over: Partial<AshareRank> = {}): AshareRank {
+  return {
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    stale: false,
+    field: 'change',
+    order: 'desc',
+    items: [
+      { symbol: '600519.SH', name: '贵州茅台', price: 1680, changePct: 2.31, volumeRatio: 1.2, turnover: 0.83, amplitude: 3.1, amount: 1.2e9 },
+      { symbol: '300750.SZ', name: '宁德时代', price: 210, changePct: -1.2, volumeRatio: 0.9, turnover: 1.1, amplitude: 4.2, amount: 8.0e8 },
+    ],
+    ...over,
+  };
+}
+
+function moversProps(over: Partial<AshareMoversBoardViewProps> = {}): AshareMoversBoardViewProps {
+  return {
+    ...idle,
+    rank: movers(),
+    field: 'change',
+    onFieldChange: vi.fn(),
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    ...over,
+  };
+}
+
+describe('ashare.moversBoard', () => {
+  it('draws the rows under the active field', () => {
+    renderView(<AshareMoversBoardView {...moversProps()} />);
+    expect(screen.getByTestId('ashare-movers-board')).toBeInTheDocument();
+    expect(screen.getByText('贵州茅台')).toBeInTheDocument();
+    expect(screen.getAllByText('+2.31%').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('-1.20%').length).toBeGreaterThan(0);
+    expect(screen.getByText(/2 stocks/)).toBeInTheDocument();
+  });
+
+  it('switches the sort field from the tabs', () => {
+    const onFieldChange = vi.fn();
+    renderView(<AshareMoversBoardView {...moversProps({ onFieldChange })} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Vol ratio' }));
+    expect(onFieldChange).toHaveBeenCalledWith('volume_ratio');
+  });
+
+  it('says "no movers" instead of drawing an empty table', () => {
+    renderView(<AshareMoversBoardView {...moversProps({ rank: movers({ items: [] }) })} />);
+    expect(screen.getByText('No movers')).toBeInTheDocument();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(<AshareMoversBoardView {...moversProps({ rank: null, error: new Error('boom'), refetch })} />);
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the table up and marks the time stale', () => {
+    renderView(<AshareMoversBoardView {...moversProps({ stale: true })} />);
+    expect(screen.getByText('贵州茅台')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.sectorHeat ----------------------------------------------------
+
+function sectors(over: Partial<AshareSectors> = {}): AshareSectors {
+  return {
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    stale: false,
+    kind: 'industry',
+    items: [
+      { name: '半导体设备', code: 'BK1326', changePct: 17.6, up: 25, down: 0, leading: '三佳科技', amount: 4.4e10 },
+      { name: '白酒', code: 'BK0477', changePct: -1.24, up: 3, down: 12, leading: '贵州茅台', amount: 9.8e9 },
+    ],
+    ...over,
+  };
+}
+
+function sectorProps(over: Partial<AshareSectorHeatViewProps> = {}): AshareSectorHeatViewProps {
+  return {
+    ...idle,
+    sectors: sectors(),
+    kind: 'industry',
+    onKindChange: vi.fn(),
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    ...over,
+  };
+}
+
+describe('ashare.sectorHeat', () => {
+  it('draws each sector with its move and breadth', () => {
+    renderView(<AshareSectorHeatView {...sectorProps()} />);
+    expect(screen.getByTestId('ashare-sector-heat')).toBeInTheDocument();
+    expect(screen.getByText('半导体设备')).toBeInTheDocument();
+    expect(screen.getByText('+17.60%')).toBeInTheDocument();
+    expect(screen.getByText(/-1\.24%/)).toBeInTheDocument();
+  });
+
+  it('switches between industry and concept', () => {
+    const onKindChange = vi.fn();
+    renderView(<AshareSectorHeatView {...sectorProps({ onKindChange })} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Concept' }));
+    expect(onKindChange).toHaveBeenCalledWith('concept');
+  });
+
+  it('says "no sector data" when the list is empty', () => {
+    renderView(<AshareSectorHeatView {...sectorProps({ sectors: sectors({ items: [] }) })} />);
+    expect(screen.getByText('No sector data')).toBeInTheDocument();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(<AshareSectorHeatView {...sectorProps({ sectors: null, error: new Error('boom'), refetch })} />);
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the tiles up and marks the time stale', () => {
+    renderView(<AshareSectorHeatView {...sectorProps({ stale: true })} />);
+    expect(screen.getByText('半导体设备')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.volumeSurge ---------------------------------------------------
+
+function surge(over: Partial<AshareVolumeSurge> = {}): AshareVolumeSurge {
+  return {
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    stale: false,
+    days: 5,
+    items: [
+      { symbol: '300750.SZ', name: '宁德时代', ratio: 3.0, amount: 8.0e9, days: 5, changePct: 3.4 },
+      { symbol: '600519.SH', name: '贵州茅台', ratio: 1.2, amount: 1.2e9, days: 5, changePct: 0.8 },
+    ],
+    ...over,
+  };
+}
+
+function surgeProps(over: Partial<AshareVolumeSurgeViewProps> = {}): AshareVolumeSurgeViewProps {
+  return {
+    ...idle,
+    surge: surge(),
+    days: 5,
+    onDaysChange: vi.fn(),
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    ...over,
+  };
+}
+
+describe('ashare.volumeSurge', () => {
+  it('draws the ratio board', () => {
+    renderView(<AshareVolumeSurgeView {...surgeProps()} />);
+    expect(screen.getByTestId('ashare-volume-surge')).toBeInTheDocument();
+    expect(screen.getByText('宁德时代')).toBeInTheDocument();
+    expect(screen.getByText('3.00×')).toBeInTheDocument();
+  });
+
+  it('chooses another look-back window', () => {
+    const onDaysChange = vi.fn();
+    renderView(<AshareVolumeSurgeView {...surgeProps({ onDaysChange })} />);
+    fireEvent.click(screen.getByRole('button', { name: '10d' }));
+    expect(onDaysChange).toHaveBeenCalledWith(10);
+  });
+
+  it('says "no surge candidates" when the board is empty', () => {
+    renderView(<AshareVolumeSurgeView {...surgeProps({ surge: surge({ items: [] }) })} />);
+    expect(screen.getByText('No surge candidates')).toBeInTheDocument();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(<AshareVolumeSurgeView {...surgeProps({ surge: null, error: new Error('boom'), refetch })} />);
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the board up and marks the time stale', () => {
+    renderView(<AshareVolumeSurgeView {...surgeProps({ stale: true })} />);
+    expect(screen.getByText('宁德时代')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.technicals ----------------------------------------------------
+
+function technicals(over: Partial<AshareIndicators> = {}): AshareIndicators {
+  const bars = Array.from({ length: 6 }, (_, i) => ({
+    time: `2026-11-2${i}`,
+    open: 10,
+    high: 11,
+    low: 9.5,
+    close: 10 + i * 0.1,
+    volume: 1000,
+  }));
+  return {
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    stale: false,
+    symbol: '600519.SH',
+    period: '1day',
+    bars,
+    lines: {
+      ma: {
+        ma5: [null, null, null, null, 10.2, 10.3],
+        ma20: [null, null, null, null, null, 10.1],
+        ma60: [],
+      },
+      macd: {
+        dif: [null, 0.1, 0.2, 0.15, 0.3, 0.35],
+        dea: [null, 0.05, 0.1, 0.12, 0.2, 0.28],
+        hist: [null, 0.1, 0.2, 0.06, 0.2, 0.14],
+      },
+      rsi: {
+        rsi6: [null, 55, 60, 58, 62, 65],
+        rsi12: [null, 52, 55, 54, 57, 59],
+        rsi24: [null, 50, 51, 52, 53, 54],
+      },
+    },
+    ...over,
+  };
+}
+
+function technicalsProps(over: Partial<AshareTechnicalsViewProps> = {}): AshareTechnicalsViewProps {
+  return {
+    ...idle,
+    symbol: '600519.SH',
+    onSymbolChange: vi.fn(),
+    indicators: technicals(),
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    ...over,
+  };
+}
+
+describe('ashare.technicals', () => {
+  it('draws the MA / MACD / RSI charts for the configured symbol', () => {
+    renderView(<AshareTechnicalsView {...technicalsProps()} />);
+    expect(screen.getByTestId('ashare-technicals')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-technicals-ma')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-technicals-macd')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-technicals-rsi')).toBeInTheDocument();
+    expect(screen.getByRole('combobox')).toHaveValue('600519.SH');
+  });
+
+  it('reports the chosen symbol', () => {
+    const onSymbolChange = vi.fn();
+    renderView(<AshareTechnicalsView {...technicalsProps({ onSymbolChange })} />);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: '300750.SZ' } });
+    expect(onSymbolChange).toHaveBeenCalledWith('300750.SZ');
+  });
+
+  it('says "no indicator data" when no bars came back', () => {
+    renderView(<AshareTechnicalsView {...technicalsProps({ indicators: technicals({ bars: [] }) })} />);
+    expect(screen.getByText('No indicator data')).toBeInTheDocument();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(<AshareTechnicalsView {...technicalsProps({ indicators: null, error: new Error('boom'), refetch })} />);
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the charts up and marks the time stale', () => {
+    renderView(<AshareTechnicalsView {...technicalsProps({ stale: true })} />);
+    expect(screen.getByTestId('ashare-technicals-ma')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
   });
 });

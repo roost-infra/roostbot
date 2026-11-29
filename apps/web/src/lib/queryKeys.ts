@@ -402,6 +402,16 @@ export const queryKeys = {
     indices: (symbols: readonly string[]) => [...queryKeys.ashare.all, 'indices', [...symbols]],
     // Provider health — an instance-local read with its own cadence.
     health:  () => [...queryKeys.ashare.all, 'health'],
+    // The batch-2 aggregates (`/ashare/*`, ADR 0019). The parameters are part
+    // of the key because each entry holds exactly one filtering of the market.
+    breadth: () => [...queryKeys.ashare.all, 'breadth'],
+    rank: (field: string, order: string, limit: number) =>
+      [...queryKeys.ashare.all, 'rank', field, order, limit],
+    sectors: (kind: string, limit: number) => [...queryKeys.ashare.all, 'sectors', kind, limit],
+    volumeSurge: (days: number, limit: number) =>
+      [...queryKeys.ashare.all, 'volumeSurge', days, limit],
+    // Computed indicators for one symbol (daily bars + MA/MACD/RSI).
+    indicators: (symbol: string) => [...queryKeys.ashare.all, 'indicators', symbol],
   },
   // The knowledge vault (`/knowledge`) and the dashboard widgets that read it.
   // No workspace id in any key: the API has none, it always means Home.

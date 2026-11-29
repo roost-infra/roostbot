@@ -778,6 +778,34 @@ impl MarketProvider for SourceChain {
         self.primary.names(symbols).await
     }
 
+    // A 股聚合只有东财（push2 clist）有数据源，链上仍走 primary；
+    // 腾讯 / 新浪的等价列表口径不同，P0 不接（ADR 0019「上游事实核对」）。
+
+    async fn ashare_breadth(&self) -> Result<Value, MarketError> {
+        self.primary.ashare_breadth().await
+    }
+
+    async fn ashare_rank(
+        &self,
+        field: crate::RankField,
+        order: crate::RankOrder,
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        self.primary.ashare_rank(field, order, limit).await
+    }
+
+    async fn ashare_sectors(
+        &self,
+        kind: crate::SectorKind,
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        self.primary.ashare_sectors(kind, limit).await
+    }
+
+    async fn ashare_volume_surge(&self, days: u32, limit: usize) -> Result<Value, MarketError> {
+        self.primary.ashare_volume_surge(days, limit).await
+    }
+
     fn health(&self) -> ProviderHealth {
         let chain = self.health.lock().map_or_else(
             |_| ChainHealth::default(),

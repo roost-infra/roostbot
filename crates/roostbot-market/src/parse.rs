@@ -351,6 +351,9 @@ pub(crate) fn fund_flow_row(line: &str) -> Option<Value> {
 /// 日线的时间是 `YYYY-MM-DD`；分钟线的第一列是 `YYYY-MM-DD HH:MM`，且和
 /// `trends2` 一样是**北京时间**（实测 `klt=5` 的美股行是 `2026-11-28 01:50`
 /// = 美东 12:50）。
+///
+/// 第 7 列 `f57` 是成交额（元，2026-11 实测）：只有请求了它才有，缺失时
+/// **省略该键**而不是补 0——`amount: 0` 会被读成"没有成交"。
 #[must_use]
 pub(crate) fn parse_kline_line(line: &str, tz: Tz) -> Option<Value> {
     let mut parts = line.split(',');
@@ -363,8 +366,9 @@ pub(crate) fn parse_kline_line(line: &str, tz: Tz) -> Option<Value> {
         .next()
         .and_then(|raw| raw.trim().parse::<f64>().ok())
         .unwrap_or(0.0) as i64;
+    let amount = parts.next().and_then(|raw| raw.trim().parse::<f64>().ok());
     let time = kline_time_ms(&raw_time, tz)?;
-    Some(json!({
+    let mut row = json!({
         "time": time,
         "open": open,
         "high": high,
@@ -373,7 +377,11 @@ pub(crate) fn parse_kline_line(line: &str, tz: Tz) -> Option<Value> {
         "volume": volume,
         "time_iso": DateTime::<Utc>::from_timestamp_millis(time)
             .map(|time| rfc3339_in(time, tz)),
-    }))
+    });
+    if let (Some(amount), Some(map)) = (amount, row.as_object_mut()) {
+        map.insert("amount".to_owned(), json!(amount));
+    }
+    Some(row)
 }
 
 /// 分时一行：`时间,开,收,高,低,量`，时间按**北京时间**解析。
