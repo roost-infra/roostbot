@@ -56,5 +56,5 @@ hmac = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }
 # WS 帧流的契约测试：真的做一次升级握手并按帧收发（回环，不碰外网 / 沙箱）。
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 futures-util = { workspace = true }
