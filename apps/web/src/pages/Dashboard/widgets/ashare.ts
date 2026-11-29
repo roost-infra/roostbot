@@ -11,6 +11,9 @@ import './definitions/AshareMoversBoardWidget';
 import './definitions/AshareSectorHeatWidget';
 import './definitions/AshareVolumeSurgeWidget';
 import './definitions/AshareTechnicalsWidget';
+import './definitions/AshareLimitPoolsWidget';
+import './definitions/AshareSentimentWidget';
+import './definitions/AshareUnusualWidget';
 import { setWidgetPlugin } from './framework/WidgetRegistry';
 
 /**
@@ -18,7 +21,9 @@ import { setWidgetPlugin } from './framework/WidgetRegistry';
  * fixed by ADR 0019 and are not to be renamed. Batch 1 shipped the four
  * widgets that needed no new endpoint; batch 2 adds the five that read
  * `/ashare/*` (breadth / rank / sectors / volume-surge) and the indicators
- * endpoint. `ashare.comboRisk` stays out until `/ashare/combo-risk` lands.
+ * endpoint. P1-A (ADR 0030) adds the push2ex pools, the sentiment aggregate
+ * and the unusual tape. `ashare.comboRisk` stays out until
+ * `/ashare/combo-risk` lands.
  */
 export const ASHARE_WIDGET_TYPES = [
   'ashare.indices',
@@ -30,6 +35,9 @@ export const ASHARE_WIDGET_TYPES = [
   'ashare.sectorHeat',
   'ashare.volumeSurge',
   'ashare.technicals',
+  'ashare.limitPools',
+  'ashare.sentiment',
+  'ashare.unusual',
 ] as const;
 
 export function registerAshareDashboard(): void {

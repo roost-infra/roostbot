@@ -227,20 +227,30 @@ pub fn read_file_args(name: &str, path: &str) -> Vec<String> {
     ]
 }
 
-/// 用 stdin 写文件：路径不拼进 shell，而是作为 `sh` 的 `$1` 传入。
+/// 用 stdin 写文件：父目录与路径都不是拼进脚本的字符串，而是 `sh` 的位置参数
+/// `$1` / `$2`。
 ///
-/// `sh -c 'cat > "$1"' roostbot <path>`：`$0` 是 `roostbot`，路径是 `$1`，
-/// 因此路径里的空格、引号、`$()` 都只是字面量。
+/// `sh -c 'mkdir -p -- "$1" && cat > "$2"' roostbot <parent> <path>`：`$0` 是
+/// `roostbot`，所以路径里的空格、引号、`$()` 都只是字面量。写之前建父目录是执行面
+/// 的约定（local / daytona / ssh 的 `write_file` 都这么做）：PTC 的
+/// `.roostbot/runs/<id>/` 是新目录，不建就会写失败（issue #158），
+/// `SandboxFs::write_file` 的新目录写入也靠这条。
 #[must_use]
 pub fn write_file_args(name: &str, path: &str) -> Vec<String> {
+    let parent = path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .filter(|parent| !parent.is_empty())
+        .unwrap_or(".");
     vec![
         "exec".to_owned(),
         "-i".to_owned(),
         name.to_owned(),
         "sh".to_owned(),
         "-c".to_owned(),
-        r#"cat > "$1""#.to_owned(),
+        r#"mkdir -p -- "$1" && cat > "$2""#.to_owned(),
         "roostbot".to_owned(),
+        parent.to_owned(),
         path.to_owned(),
     ]
 }
@@ -1103,12 +1113,19 @@ mod tests {
         assert_eq!(read[3], "--");
         assert_eq!(read[4], "/workspace/a b; rm -rf /");
 
-        // 路径是 sh 的 $1，不是拼进脚本的字符串。
+        // 父目录与路径都是 sh 的位置参数，不是拼进脚本的字符串；写之前 mkdir -p
+        // （PTC 的 `.roostbot/runs/<id>/` 是新目录，issue #158）。
         let write = write_file_args("c", "/workspace/$(whoami)");
-        assert_eq!(write[5], r#"cat > "$1""#);
+        assert_eq!(write[5], r#"mkdir -p -- "$1" && cat > "$2""#);
         assert_eq!(write[6], "roostbot");
-        assert_eq!(write[7], "/workspace/$(whoami)");
+        assert_eq!(write[7], "/workspace");
+        assert_eq!(write[8], "/workspace/$(whoami)");
         assert!(!write[5].contains("whoami"));
+
+        // 相对路径没有父目录：`.` 兜底，仍然只经位置参数。
+        let relative = write_file_args("c", "out.txt");
+        assert_eq!(relative[7], ".");
+        assert_eq!(relative[8], "out.txt");
 
         let list = list_dir_args("c", "/workspace");
         assert_eq!(list[2], "find");

@@ -49,6 +49,21 @@ describe('migrateDashboardPrefs', () => {
     expect(migrate({ widgets: [], market: 'jp' })?.market).toBeUndefined();
   });
 
+  it('carries the one-time preset flags through, keeping only real markets set to true', () => {
+    expect(migrate({ widgets: [], marketSeeded: { cn: true } })?.marketSeeded).toEqual({ cn: true });
+    expect(migrate({ widgets: [], marketSeeded: { us: true } })?.marketSeeded).toEqual({ us: true });
+    expect(migrate({ widgets: [], marketSeeded: { cn: true, us: true } })?.marketSeeded).toEqual({ cn: true, us: true });
+    // A record saved before the flag existed reads as "never seeded".
+    expect(migrate({ widgets: [] })?.marketSeeded).toBeUndefined();
+    // Hand-edited shapes cannot reach the switch: unknown markets, non-boolean
+    // values, an array or a primitive all read as no flag at all.
+    expect(migrate({ widgets: [], marketSeeded: ['cn'] })?.marketSeeded).toBeUndefined();
+    expect(migrate({ widgets: [], marketSeeded: { jp: true } })?.marketSeeded).toBeUndefined();
+    expect(migrate({ widgets: [], marketSeeded: { cn: 'yes' } })?.marketSeeded).toBeUndefined();
+    expect(migrate({ widgets: [], marketSeeded: { cn: false } })?.marketSeeded).toBeUndefined();
+    expect(migrate({ widgets: [], marketSeeded: 'cn' })?.marketSeeded).toBeUndefined();
+  });
+
   it('coerces array layouts to {}', () => {
     const out = migrate({ layouts: [] as unknown });
     expect(out?.layouts).toEqual({});

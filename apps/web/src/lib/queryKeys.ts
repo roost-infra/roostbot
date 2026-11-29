@@ -412,6 +412,16 @@ export const queryKeys = {
       [...queryKeys.ashare.all, 'volumeSurge', days, limit],
     // Computed indicators for one symbol (daily bars + MA/MACD/RSI).
     indicators: (symbol: string) => [...queryKeys.ashare.all, 'indicators', symbol],
+    // The P1-A push2ex reads (ADR 0030). A pool entry is one (kind, day): the
+    // live read keys `date` as null, a historical read carries the day it asked
+    // for, so the two never share an entry.
+    limitPools: (kind: string, date: string | null) =>
+      [...queryKeys.ashare.all, 'limitPools', kind, date],
+    // The sentiment aggregate; one entry, because the endpoint is one answer.
+    sentiment: () => [...queryKeys.ashare.all, 'sentiment'],
+    // The unusual tape by filter: null = every event type.
+    unusual: (type: string | null, limit: number) =>
+      [...queryKeys.ashare.all, 'unusual', type, limit],
   },
   // The knowledge vault (`/knowledge`) and the dashboard widgets that read it.
   // No workspace id in any key: the API has none, it always means Home.

@@ -31,7 +31,7 @@ pub use repo::inbox::{InboxRepo, InboxRow, NewInboxRow};
 pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrationAccountRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
-pub use repo::market::{MarketCacheRow, MarketRepo};
+pub use repo::market::{LimitPoolDbRow, MarketCacheRow, MarketRepo, SentimentDbRow};
 pub use repo::plugins::{
     ContentDeskRepo, ContentDeskRow, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo,
     PluginRow, PluginUpdateRow,

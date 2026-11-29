@@ -1,5 +1,5 @@
 import { getWidget } from './WidgetRegistry';
-import { isDashboardMarket } from '../../utils/markets';
+import { isDashboardMarket, type DashboardMarket } from '../../utils/markets';
 import { DASHBOARD_PREFS_VERSION, type DashboardPrefs, type WidgetInstance } from '../types';
 
 // Widget types that have been renamed. Stored prefs are silently upgraded on load.
@@ -63,6 +63,21 @@ function sanitizeConfig(w: WidgetInstance): WidgetInstance {
 type StoredPrefs = Partial<Omit<DashboardPrefs, 'version'>> & { version?: number; mode?: string };
 
 /**
+ * The persisted "this region's preset was already applied" flags. Only known
+ * regions set to `true` survive: a hand-edited blob naming an unknown market
+ * or a non-boolean would otherwise be written back and handed to the widgets.
+ * No flag (or one that sanitizes away) reads as "never seeded".
+ */
+function sanitizeMarketSeeded(raw: unknown): DashboardPrefs['marketSeeded'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Partial<Record<DashboardMarket, true>> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (isDashboardMarket(key) && value === true) out[key] = true;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
  * Bring any stored dashboard prefs up to the current schema shape.
  * Absent / malformed input → null so callers can fall back to defaults.
  *
@@ -100,6 +115,7 @@ export function migrateDashboardPrefs(raw: unknown): DashboardPrefs | null {
     // names nothing real) falls back to the US row rather than reaching the
     // widgets, whose catalogs only know the two shipped regions.
     market: isDashboardMarket(src.market) ? src.market : undefined,
+    marketSeeded: sanitizeMarketSeeded(src.marketSeeded),
     widgets,
     layouts,
     lastBreakpoint: src.lastBreakpoint,

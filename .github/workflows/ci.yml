@@ -77,7 +77,9 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   web:
-    name: web (typecheck / test / build)
+    # 名字保持 "web (typecheck / build)"：分支保护的 required check 仍登记旧名，
+    # 改名会让所有 PR 变 BLOCKED（#165 的副作用）。测试步骤照常跑。
+    name: web (typecheck / build)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:

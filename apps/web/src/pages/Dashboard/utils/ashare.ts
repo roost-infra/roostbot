@@ -578,3 +578,347 @@ export async function getAshareIndicators(
     lines: linesOf(data.indicators),
   };
 }
+
+// ---------------------------------------------------------------------------
+// P1-A: the push2ex pools, the unusual tape and the sentiment aggregate
+// (ADR 0030 / #173).
+//
+// These keep the batch-2 flat-object shape (`{as_of, stale, source, …}` plus
+// the payload). The pool endpoints state the *actual* data day: on a weekend or
+// before the open the upstream falls back to the last trading day, so `date`
+// and the day that was asked for are two different fields. The sentiment
+// endpoint leaves a yesterday-derived figure `null` until local history holds a
+// yesterday pool — a `null` is not a zero, and the widgets must not print one.
+
+/** The three pools `/ashare/limit-pools` answers. */
+export type AshareLimitPoolKind = 'up' | 'down' | 'broken';
+
+/** The upstream's per-stock limit-up tally (`{days, times}`); may be absent. */
+export interface AshareLimitStat {
+  days: number;
+  times: number;
+}
+
+/**
+ * One row of a limit pool. The three kinds carry a union of fields and a kind
+ * simply leaves the others `null` rather than defaulting them to zero.
+ */
+export interface AshareLimitPoolItem {
+  symbol: string;
+  name: string;
+  price: number | null;
+  /** Percent, as the endpoint prints it (`10.0144` = +10.0144%). */
+  changePct: number | null;
+  amount: number | null;
+  turnoverRate: number | null;
+  floatMarketCap: number | null;
+  totalMarketCap: number | null;
+  /** Up/broken: consecutive limit-up boards. Down: consecutive limit-downs. */
+  boards: number | null;
+  firstSealTime: string | null;
+  lastSealTime: string | null;
+  sealAmount: number | null;
+  /** Up: times the seal broke. Down: times the limit-down opened. */
+  brokenTimes: number | null;
+  /** Broken pool only: the price the stock would seal at. */
+  limitPrice: number | null;
+  amplitude: number | null;
+  peRatio: number | null;
+  industry: string | null;
+  limitStat: AshareLimitStat | null;
+}
+
+/** `GET /api/v1/market-data/ashare/limit-pools?kind=&date=`. */
+export interface AshareLimitPools extends AshareEnvelope {
+  kind: AshareLimitPoolKind;
+  /** The actual data day (`YYYY-MM-DD`); the last trading day on a closed day. */
+  date: string | null;
+  /** The day the widget asked for; differs from `date` on a non-trading day. */
+  requestedDate: string | null;
+  count: number;
+  items: AshareLimitPoolItem[];
+}
+
+function limitStatOf(raw: unknown): AshareLimitStat | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const days = finite(row.days);
+  const times = finite(row.times);
+  if (days === null && times === null) return null;
+  return { days: days ?? 0, times: times ?? 0 };
+}
+
+function limitPoolItemOf(raw: unknown): AshareLimitPoolItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const symbol = text(row.symbol);
+  if (!symbol) return null;
+  return {
+    symbol,
+    name: text(row.name) ?? symbol,
+    price: finite(row.price),
+    changePct: finite(row.change_pct),
+    amount: finite(row.amount),
+    turnoverRate: finite(row.turnover_rate),
+    floatMarketCap: finite(row.float_market_cap),
+    totalMarketCap: finite(row.total_market_cap),
+    boards: finite(row.boards),
+    firstSealTime: text(row.first_seal_time),
+    lastSealTime: text(row.last_seal_time),
+    sealAmount: finite(row.seal_amount),
+    brokenTimes: finite(row.broken_times),
+    limitPrice: finite(row.limit_price),
+    amplitude: finite(row.amplitude),
+    peRatio: finite(row.pe_ratio),
+    industry: text(row.industry),
+    limitStat: limitStatOf(row.limit_stat),
+  };
+}
+
+/**
+ * GET /api/v1/market-data/ashare/limit-pools — one pool of one trading day.
+ *
+ * Omitting `date` reads live (the server falls back to the last trading day and
+ * writes the pool through to its history). An explicit `date` reads local
+ * history only and answers 404 when that day was never captured; the hook keeps
+ * that as an error rather than an empty pool, because "no rows" would claim the
+ * day had no limit-ups.
+ */
+export async function getAshareLimitPools(
+  kind: AshareLimitPoolKind,
+  date?: string | null,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<AshareLimitPools> {
+  const { data } = await api.get<Record<string, unknown>>(
+    '/api/v1/market-data/ashare/limit-pools',
+    { params: { kind, date: date || undefined }, signal },
+  );
+  const items = Array.isArray(data.items)
+    ? data.items
+        .map(limitPoolItemOf)
+        .filter((item): item is AshareLimitPoolItem => item !== null)
+    : [];
+  return {
+    ...envelopeOf(data),
+    kind: (text(data.kind) as AshareLimitPoolKind | null) ?? kind,
+    date: text(data.date),
+    requestedDate: text(data.requested_date),
+    count: count(data.count) || items.length,
+    items,
+  };
+}
+
+/** One rung of the limit-up board ladder (`boards` and how many stocks sit on it). */
+export interface AshareSentimentBoardBucket {
+  boards: number;
+  count: number;
+}
+
+/** One day of the sentiment trend; every figure may be `null` when it was not captured. */
+export interface AshareSentimentTrendPoint {
+  date: string;
+  limitUpCount: number | null;
+  limitDownCount: number | null;
+  brokenCount: number | null;
+  maxBoards: number | null;
+  sealRate: number | null;
+  promotionRate: number | null;
+  yesterdayLimitUpPremium: number | null;
+  losingEffect: number | null;
+}
+
+/** `GET /api/v1/market-data/ashare/sentiment`. */
+export interface AshareSentiment extends AshareEnvelope {
+  /** The actual data day (`YYYY-MM-DD`). */
+  date: string | null;
+  limitUpCount: number | null;
+  limitDownCount: number | null;
+  brokenCount: number | null;
+  /** `limitUpCount + brokenCount`; the endpoint computes it, never the client. */
+  touchedCount: number | null;
+  /** The tallest open board (`0` on an empty pool, `null` when not captured). */
+  maxBoards: number | null;
+  boardDistribution: AshareSentimentBoardBucket[];
+  /** Sealed / touched, 0..1; `null` when nothing touched. */
+  sealRate: number | null;
+  /** Share of yesterday's limit-ups that limit-up again today, 0..1. */
+  promotionRate: number | null;
+  /** Yesterday's limit-ups' mean move today as a fraction (`0.0123` = +1.23%). */
+  yesterdayLimitUpPremium: number | null;
+  /** Share of yesterday's limit-ups that fell today, 0..1. */
+  losingEffect: number | null;
+  /** Size of the yesterday pool; `null` until local history has one. */
+  yesterdayLimitUpCount: number | null;
+  /** The last 20 trading days, oldest first; a new deployment starts with one point. */
+  trend: AshareSentimentTrendPoint[];
+}
+
+function sentimentBucketOf(raw: unknown): AshareSentimentBoardBucket | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const boards = finite(row.boards);
+  if (boards === null) return null;
+  return { boards, count: count(row.count) };
+}
+
+function sentimentTrendPointOf(raw: unknown): AshareSentimentTrendPoint | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const date = text(row.date);
+  if (!date) return null;
+  return {
+    date,
+    limitUpCount: finite(row.limit_up_count),
+    limitDownCount: finite(row.limit_down_count),
+    brokenCount: finite(row.broken_count),
+    maxBoards: finite(row.max_boards),
+    sealRate: finite(row.seal_rate),
+    promotionRate: finite(row.promotion_rate),
+    yesterdayLimitUpPremium: finite(row.yesterday_limit_up_premium),
+    losingEffect: finite(row.losing_effect),
+  };
+}
+
+/**
+ * GET /api/v1/market-data/ashare/sentiment — today's limit-up tape as five
+ * figures, plus the last 20 days of the same figures.
+ *
+ * The endpoint derives every rate itself (ADR 0030 pins the formulas), so the
+ * widget only formats; it must never recompute a missing rate into a zero.
+ */
+export async function getAshareSentiment(
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<AshareSentiment> {
+  const { data } = await api.get<Record<string, unknown>>(
+    '/api/v1/market-data/ashare/sentiment',
+    { signal },
+  );
+  const boardDistribution = Array.isArray(data.board_distribution)
+    ? data.board_distribution
+        .map(sentimentBucketOf)
+        .filter((bucket): bucket is AshareSentimentBoardBucket => bucket !== null)
+    : [];
+  const trend = Array.isArray(data.trend)
+    ? data.trend
+        .map(sentimentTrendPointOf)
+        .filter((point): point is AshareSentimentTrendPoint => point !== null)
+    : [];
+  return {
+    ...envelopeOf(data),
+    date: text(data.date),
+    limitUpCount: finite(data.limit_up_count),
+    limitDownCount: finite(data.limit_down_count),
+    brokenCount: finite(data.broken_count),
+    touchedCount: finite(data.touched_count),
+    maxBoards: finite(data.max_boards),
+    boardDistribution,
+    sealRate: finite(data.seal_rate),
+    promotionRate: finite(data.promotion_rate),
+    yesterdayLimitUpPremium: finite(data.yesterday_limit_up_premium),
+    losingEffect: finite(data.losing_effect),
+    yesterdayLimitUpCount: finite(data.yesterday_limit_up_count),
+    trend,
+  };
+}
+
+/**
+ * The 22 unusual-event slugs `/ashare/unusual` accepts, in the order the ADR
+ * lists them. `GET /ashare/unusual` takes them comma-joined; the widget offers
+ * one at a time.
+ */
+export const ASHARE_UNUSUAL_TYPES = [
+  'rocket',
+  'rebound',
+  'big_buy',
+  'seal_up',
+  'open_down',
+  'big_bid',
+  'auction_up',
+  'gap_up_5d',
+  'gap_up',
+  'high_60d',
+  'surge_60d',
+  'accelerate_down',
+  'plunge',
+  'big_sell',
+  'seal_down',
+  'open_up',
+  'big_ask',
+  'auction_down',
+  'gap_down_5d',
+  'gap_down',
+  'low_60d',
+  'slump_60d',
+] as const;
+
+export type AshareUnusualType = (typeof ASHARE_UNUSUAL_TYPES)[number];
+
+const ASHARE_UNUSUAL_TYPE_SET: ReadonlySet<string> = new Set(ASHARE_UNUSUAL_TYPES);
+
+/** Whether a wire value is one of the 22 event slugs (unknown stays unknown). */
+export function isAshareUnusualType(value: unknown): value is AshareUnusualType {
+  return typeof value === 'string' && ASHARE_UNUSUAL_TYPE_SET.has(value);
+}
+
+/** One print of the unusual tape (`info` is the upstream's raw string). */
+export interface AshareUnusualItem {
+  time: string;
+  symbol: string;
+  name: string;
+  type: AshareUnusualType | null;
+  typeCode: number | null;
+  /** The raw `i` field; its format depends on the type, so it is passed through. */
+  info: string | null;
+}
+
+/** `GET /api/v1/market-data/ashare/unusual?type=&limit=`. */
+export interface AshareUnusual extends AshareEnvelope {
+  /** The slugs the request asked for; empty = every type. */
+  types: AshareUnusualType[];
+  count: number;
+  items: AshareUnusualItem[];
+}
+
+function unusualItemOf(raw: unknown): AshareUnusualItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const symbol = text(row.symbol);
+  if (!symbol) return null;
+  return {
+    time: text(row.time) ?? '',
+    symbol,
+    name: text(row.name) ?? symbol,
+    type: isAshareUnusualType(row.type) ? row.type : null,
+    typeCode: finite(row.type_code),
+    info: text(row.info),
+  };
+}
+
+/**
+ * GET /api/v1/market-data/ashare/unusual — the latest prints of the event tape.
+ *
+ * `type` null asks for every type. `limit` defaults to the endpoint's own 50 and
+ * is capped at 200 by the server; the widget only ever asks for its own page.
+ */
+export async function getAshareUnusual(
+  type: AshareUnusualType | null,
+  limit = 50,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<AshareUnusual> {
+  const { data } = await api.get<Record<string, unknown>>(
+    '/api/v1/market-data/ashare/unusual',
+    { params: { type: type ?? undefined, limit }, signal },
+  );
+  const types = Array.isArray(data.types) ? data.types.filter(isAshareUnusualType) : [];
+  const items = Array.isArray(data.items)
+    ? data.items
+        .map(unusualItemOf)
+        .filter((item): item is AshareUnusualItem => item !== null)
+    : [];
+  return {
+    ...envelopeOf(data),
+    types,
+    count: count(data.count) || items.length,
+    items,
+  };
+}

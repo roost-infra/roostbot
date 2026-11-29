@@ -18,7 +18,7 @@ pub use memory::MemoryMarketStore;
 pub use pg::PgMarketStore;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use thiserror::Error;
 
 /// 一条缓存：`key` 之下的最近一次上游响应。
@@ -31,6 +31,89 @@ pub struct MarketCacheEntry {
     pub as_of: DateTime<Utc>,
     /// 本层认为它"新鲜"到的时刻；过期后仍可作为 stale 回退。
     pub expires_at: DateTime<Utc>,
+}
+
+/// A 股池子历史的一行（迁移 `0049_market_limit_pools.sql`，ADR 0030）。
+///
+/// 池子是**我们自己的事实**：push2ex 只给当天，历史只能来自本地库。
+/// 单位与上游一致：金额是**元**；`change_pct` / `turnover_rate` / `amplitude` 是
+/// **百分数**（`10.01` = +10.01%）；缺失字段是 `None`（上游 `-` 表示缺失，不补 0）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitPoolRow {
+    /// 实际数据日（上游 `qdate` 折算的日期）。
+    pub pool_date: NaiveDate,
+    /// `up` / `down` / `broken`（与 `LimitPoolKind` 的外部值一致）。
+    pub kind: String,
+    pub symbol: String,
+    pub name: String,
+    /// 东财 market（0 = 深 / 1 = 沪 / 2 = 北）。
+    pub market: Option<i16>,
+    /// 价格，元。
+    pub price: Option<f64>,
+    /// 涨跌幅，百分数。
+    pub change_pct: Option<f64>,
+    /// 成交额，元。
+    pub amount: Option<f64>,
+    /// 换手率，百分数。
+    pub turnover_rate: Option<f64>,
+    /// 流通市值，元。
+    pub float_market_cap: Option<f64>,
+    /// 总市值，元。
+    pub total_market_cap: Option<f64>,
+    /// 连板数（跌停池是连续跌停数）。
+    pub boards: Option<i32>,
+    /// 首次封板时间 `HH:MM:SS`。
+    pub first_seal_time: Option<String>,
+    /// 最后封板时间 `HH:MM:SS`。
+    pub last_seal_time: Option<String>,
+    /// 封单额，元。
+    pub seal_amount: Option<f64>,
+    /// 炸板次数（跌停池是开板次数）。
+    pub broken_times: Option<i32>,
+    /// 涨停价 / 跌停价，元（炸板池）。
+    pub limit_price: Option<f64>,
+    /// 振幅，百分数（炸板池）。
+    pub amplitude: Option<f64>,
+    /// 市盈率（跌停池）。
+    pub pe_ratio: Option<f64>,
+    pub industry: Option<String>,
+    /// 涨停统计 `{days, times}`（原样保存上游 `zttj`）。
+    pub limit_stat: Option<serde_json::Value>,
+    /// 抓取时刻（本层收到该快照的时间，用于观测；不是上游数据时间）。
+    pub captured_at: DateTime<Utc>,
+}
+
+/// 一天的情绪指标行（迁移 `0049_market_limit_pools.sql`，ADR 0030）。
+///
+/// 比率字段是**小数**（`0.9085` = 90.85%）；判空指标是 `None`，不用 0 冒充。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentimentRow {
+    pub pool_date: NaiveDate,
+    pub limit_up_count: i32,
+    pub limit_down_count: i32,
+    pub broken_count: i32,
+    /// `limit_up_count + broken_count`（两个池子对同一交易日互斥）。
+    pub touched_count: i32,
+    /// 涨停池 `boards` 最大值；池空 → 0。
+    pub max_boards: i32,
+    /// `[{boards, count}]`，按 `boards` 升序、只含 `count > 0` 的梯队。
+    pub board_distribution: serde_json::Value,
+    /// 封板率 = 封住 / 触板；触板 0 家 → `None`。
+    pub seal_rate: Option<f64>,
+    /// 晋级率 = 今日涨停池 `boards>=2` 家数 / 昨日涨停池家数；无昨日池 → `None`。
+    pub promotion_rate: Option<f64>,
+    /// 昨日涨停池今日 `zdp` 均值 / 100（小数）；无昨日池 → `None`。
+    pub yesterday_limit_up_premium: Option<f64>,
+    /// 昨日涨停池中今日 `zdp<0` 的家数占比（0..1）；无昨日池 → `None`。
+    pub losing_effect: Option<f64>,
+    /// 昨日涨停池家数；无昨日池 → `None`。
+    pub yesterday_limit_up_count: Option<i32>,
+    /// 这些数字对应的数据时间（四个池子里最早的那个 `as_of`，见路由层）。
+    pub as_of: DateTime<Utc>,
+    pub stale: bool,
+    pub source: String,
+    /// 本行计算时刻（随盘中刷新）。
+    pub computed_at: DateTime<Utc>,
 }
 
 /// 上游健康度。取值与 `docs/contracts/market-data.md` 的 `upstream` 字段一致。
@@ -187,6 +270,37 @@ pub trait MarketStore: Send + Sync + std::fmt::Debug {
         &self,
         failure: UpstreamFailure,
     ) -> Result<MarketHealth, MarketStoreError>;
+
+    // ---------------------------------------------------- A 股池子 / 情绪历史
+    //
+    // ADR 0030 决策 3：历史落 PG。池子写入**整组替换**（同一 `(pool_date, kind)`
+    // 先删后写、单事务），情绪按 `pool_date` upsert；读接口只读本地，不访问上游。
+
+    /// **整组替换**一批池子行：同一 `(pool_date, kind)` 的旧行先删后写（单事务）。
+    ///
+    /// 调用方一次传同一批快照（通常是一天一个 kind）；空切片是 no-op。
+    /// 为什么不能只 upsert：盘中成员会跨池迁移（炸板回封），只 upsert 会让同一只
+    /// 股票同时留在两个池子里，封板率自相矛盾（ADR 0030 决策 3）。
+    async fn replace_limit_pool_rows(&self, rows: &[LimitPoolRow]) -> Result<(), MarketStoreError>;
+
+    /// 读某个池子在某个交易日的全部成员（只读本地历史）。
+    ///
+    /// 顺序固定：`boards` 降序 → `change_pct` 降序 → `symbol` 升序，两个实现一致。
+    /// 无该 `(kind, date)` 的行时返回**空 Vec**（路由层翻成 404）。
+    async fn limit_pool_rows(
+        &self,
+        kind: &str,
+        date: NaiveDate,
+    ) -> Result<Vec<LimitPoolRow>, MarketStoreError>;
+
+    /// 写入 / 覆盖一天的情绪行（同一天以最后一次计算为准）。
+    async fn upsert_sentiment_row(&self, row: &SentimentRow) -> Result<(), MarketStoreError>;
+
+    /// 最近 `limit` 个交易日的情绪行，按 `pool_date` **升序**返回（趋势图顺序）。
+    async fn sentiment_row_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SentimentRow>, MarketStoreError>;
 }
 
 /// 把健康度应用到内存实现（Postgres 实现共用同一套状态机）。

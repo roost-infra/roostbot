@@ -28,19 +28,27 @@ import {
   getAshareHealth,
   getAshareIndexSnapshot,
   getAshareIndicators,
+  getAshareLimitPools,
   getAshareRank,
   getAshareSectors,
+  getAshareSentiment,
+  getAshareUnusual,
   getAshareVolumeSurge,
 } from '../utils/ashare';
 import type {
   AshareBreadth,
   AshareHealth,
   AshareIndicators,
+  AshareLimitPoolKind,
+  AshareLimitPools,
   AshareRank,
   AshareRankField,
   AshareRankOrder,
   AshareSectorKind,
   AshareSectors,
+  AshareSentiment,
+  AshareUnusual,
+  AshareUnusualType,
   AshareVolumeSurge,
 } from '../utils/ashare';
 import { marketIndexName, marketIndexSymbols } from '../utils/markets';
@@ -443,6 +451,103 @@ export function useAshareTechnicals(symbol: string): AshareTechnicalsResult {
     indicators,
     asOf: indicators?.asOf ?? null,
     stale: indicators?.stale === true || (query.isError && indicators !== null),
+    loading: query.isLoading,
+    error: query.error,
+    refetch: () => { void query.refetch(); },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// P1-A: the push2ex pools, the unusual tape and the sentiment aggregate
+// (ADR 0030 / #173).
+//
+// The backend caches each of these answers for 30s, so the widgets poll at that
+// cadence: faster would only re-read the cache, slower would let the screen lag
+// a figure the server already holds.
+
+const ASHARE_LIVE_REFETCH_MS = 30_000;
+const ASHARE_LIVE_STALE_TIME_MS = 15_000;
+
+export interface AshareLimitPoolsResult extends AshareAggregateView {
+  limitPools: AshareLimitPools | null;
+}
+
+/**
+ * One pool (up / down / broken) of one day.
+ *
+ * `date` null is the live read — the server falls back to the last trading day
+ * and states that day back as `date`; an explicit date reads local history only
+ * and answers 404 when the day was never captured (kept as an error, because
+ * "no rows" would claim a quiet day). Each (kind, date) is its own cache entry,
+ * so flipping the tabs never shows another pool's rows.
+ */
+export function useAshareLimitPools(
+  kind: AshareLimitPoolKind,
+  date: string | null = null,
+): AshareLimitPoolsResult {
+  const query = useQuery({
+    queryKey: queryKeys.ashare.limitPools(kind, date),
+    queryFn: ({ signal }) => getAshareLimitPools(kind, date, { signal }),
+    staleTime: ASHARE_LIVE_STALE_TIME_MS,
+    refetchInterval: ASHARE_LIVE_REFETCH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const limitPools = query.data ?? null;
+  return {
+    limitPools,
+    asOf: limitPools?.asOf ?? null,
+    stale: limitPools?.stale === true || (query.isError && limitPools !== null),
+    loading: query.isLoading,
+    error: query.error,
+    refetch: () => { void query.refetch(); },
+  };
+}
+
+export interface AshareSentimentResult extends AshareAggregateView {
+  sentiment: AshareSentiment | null;
+}
+
+/** Today's limit-up tape as five figures plus the last 20 days of the same. */
+export function useAshareSentiment(): AshareSentimentResult {
+  const query = useQuery({
+    queryKey: queryKeys.ashare.sentiment(),
+    queryFn: ({ signal }) => getAshareSentiment({ signal }),
+    staleTime: ASHARE_LIVE_STALE_TIME_MS,
+    refetchInterval: ASHARE_LIVE_REFETCH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const sentiment = query.data ?? null;
+  return {
+    sentiment,
+    asOf: sentiment?.asOf ?? null,
+    stale: sentiment?.stale === true || (query.isError && sentiment !== null),
+    loading: query.isLoading,
+    error: query.error,
+    refetch: () => { void query.refetch(); },
+  };
+}
+
+export interface AshareUnusualResult extends AshareAggregateView {
+  unusual: AshareUnusual | null;
+}
+
+/** The latest unusual prints, one event type at a time (`null` = every type). */
+export function useAshareUnusual(
+  type: AshareUnusualType | null,
+  limit = 50,
+): AshareUnusualResult {
+  const query = useQuery({
+    queryKey: queryKeys.ashare.unusual(type, limit),
+    queryFn: ({ signal }) => getAshareUnusual(type, limit, { signal }),
+    staleTime: ASHARE_LIVE_STALE_TIME_MS,
+    refetchInterval: ASHARE_LIVE_REFETCH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const unusual = query.data ?? null;
+  return {
+    unusual,
+    asOf: unusual?.asOf ?? null,
+    stale: unusual?.stale === true || (query.isError && unusual !== null),
     loading: query.isLoading,
     error: query.error,
     refetch: () => { void query.refetch(); },

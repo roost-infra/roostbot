@@ -6,7 +6,7 @@
  * the data is stale — never a blank card.
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, fireEvent } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import type { ReactElement } from 'react';
 
@@ -27,8 +27,14 @@ import type {
   AshareBreadth,
   AshareHealth,
   AshareIndicators,
+  AshareLimitPoolItem,
+  AshareLimitPools,
   AshareRank,
   AshareSectors,
+  AshareSentiment,
+  AshareSentimentTrendPoint,
+  AshareUnusual,
+  AshareUnusualItem,
   AshareVolumeSurge,
 } from '../../../utils/ashare';
 import { AshareBreadthView } from '../AshareBreadthWidget';
@@ -41,6 +47,12 @@ import { AshareVolumeSurgeView } from '../AshareVolumeSurgeWidget';
 import type { AshareVolumeSurgeViewProps } from '../AshareVolumeSurgeWidget';
 import { AshareTechnicalsView } from '../AshareTechnicalsWidget';
 import type { AshareTechnicalsViewProps } from '../AshareTechnicalsWidget';
+import { AshareLimitPoolsView } from '../AshareLimitPoolsWidget';
+import type { AshareLimitPoolsViewProps } from '../AshareLimitPoolsWidget';
+import { AshareSentimentView } from '../AshareSentimentWidget';
+import type { AshareSentimentViewProps } from '../AshareSentimentWidget';
+import { AshareUnusualView } from '../AshareUnusualWidget';
+import type { AshareUnusualViewProps } from '../AshareUnusualWidget';
 import type { WatchlistRow } from '../../../hooks/useWatchlistData';
 
 beforeAll(async () => {
@@ -633,6 +645,360 @@ describe('ashare.technicals', () => {
   it('keeps the charts up and marks the time stale', () => {
     renderView(<AshareTechnicalsView {...technicalsProps({ stale: true })} />);
     expect(screen.getByTestId('ashare-technicals-ma')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.limitPools ----------------------------------------------------
+
+function poolItem(over: Partial<AshareLimitPoolItem> = {}): AshareLimitPoolItem {
+  return {
+    symbol: '000158.SZ',
+    name: '常山北明',
+    price: 15.27,
+    changePct: 10.0144,
+    amount: 3.67498032e8,
+    turnoverRate: 1.513,
+    floatMarketCap: 2.428912845915e10,
+    totalMarketCap: 2.4410877314e10,
+    boards: 2,
+    firstSealTime: '09:25:00',
+    lastSealTime: '09:25:00',
+    sealAmount: 4.24882115e8,
+    brokenTimes: 0,
+    limitPrice: null,
+    amplitude: null,
+    peRatio: null,
+    industry: 'IT服务Ⅱ',
+    limitStat: { days: 2, times: 2 },
+    ...over,
+  };
+}
+
+function limitPools(over: Partial<AshareLimitPools> = {}): AshareLimitPools {
+  return {
+    asOf: Date.UTC(2026, 10, 26, 7, 0, 0),
+    stale: false,
+    kind: 'up',
+    date: '2026-11-27',
+    requestedDate: '2026-11-29',
+    count: 1,
+    items: [poolItem()],
+    ...over,
+  };
+}
+
+function limitPoolsProps(over: Partial<AshareLimitPoolsViewProps> = {}): AshareLimitPoolsViewProps {
+  return {
+    ...idle,
+    limitPools: limitPools(),
+    kind: 'up',
+    onKindChange: vi.fn(),
+    asOf: Date.UTC(2026, 10, 26, 7, 0, 0),
+    ...over,
+  };
+}
+
+describe('ashare.limitPools', () => {
+  it('draws the pool with the actual data day the endpoint answered', () => {
+    renderView(<AshareLimitPoolsView {...limitPoolsProps()} />);
+    expect(screen.getByTestId('ashare-limit-pools')).toBeInTheDocument();
+    expect(screen.getByText('常山北明')).toBeInTheDocument();
+    expect(screen.getByText('15.27')).toBeInTheDocument();
+    expect(screen.getByText('+10.01%')).toBeInTheDocument();
+    expect(screen.getByText('424.9M')).toBeInTheDocument();
+    expect(screen.getByText('09:25:00')).toBeInTheDocument();
+    // The requested day was a Sunday; the header states the day it actually got.
+    expect(screen.getByTestId('ashare-limit-pools-date')).toHaveTextContent('Nov 27, 2026');
+  });
+
+  it('switches the pool from the kind tabs', () => {
+    const onKindChange = vi.fn();
+    renderView(<AshareLimitPoolsView {...limitPoolsProps({ onKindChange })} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Limit down' }));
+    expect(onKindChange).toHaveBeenCalledWith('down');
+  });
+
+  it('draws the down pool with consecutive limit-downs and opens', () => {
+    renderView(
+      <AshareLimitPoolsView
+        {...limitPoolsProps({
+          kind: 'down',
+          limitPools: limitPools({ kind: 'down', items: [poolItem({ boards: 3, brokenTimes: 2 })] }),
+        })}
+      />,
+    );
+    expect(screen.getByText('Down boards')).toBeInTheDocument();
+    expect(screen.getByText('Opens')).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
+    expect(screen.getByText('2')).toBeInTheDocument();
+  });
+
+  it('draws the broken pool with the would-be seal price and amplitude', () => {
+    renderView(
+      <AshareLimitPoolsView
+        {...limitPoolsProps({
+          kind: 'broken',
+          limitPools: limitPools({
+            kind: 'broken',
+            items: [poolItem({ limitPrice: 16.8, amplitude: 8.5 })],
+          }),
+        })}
+      />,
+    );
+    expect(screen.getByText('Limit price')).toBeInTheDocument();
+    expect(screen.getByText('Amplitude')).toBeInTheDocument();
+    expect(screen.getByText('16.80')).toBeInTheDocument();
+    expect(screen.getByText('8.50%')).toBeInTheDocument();
+  });
+
+  it('says the pool is empty instead of drawing an empty table', () => {
+    renderView(<AshareLimitPoolsView {...limitPoolsProps({ limitPools: limitPools({ count: 0, items: [] }) })} />);
+    expect(screen.getByText('No stocks in this pool')).toBeInTheDocument();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it('draws the loading skeleton on the first read', () => {
+    renderView(<AshareLimitPoolsView {...limitPoolsProps({ limitPools: null, loading: true })} />);
+    expect(screen.getByTestId('ashare-loading')).toBeInTheDocument();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(
+      <AshareLimitPoolsView
+        {...limitPoolsProps({ limitPools: null, error: new Error('boom'), refetch })}
+      />,
+    );
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the table up and marks the time stale', () => {
+    renderView(<AshareLimitPoolsView {...limitPoolsProps({ stale: true })} />);
+    expect(screen.getByText('常山北明')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.sentiment -----------------------------------------------------
+
+function sentimentPoint(over: Partial<AshareSentimentTrendPoint> = {}): AshareSentimentTrendPoint {
+  return {
+    date: '2026-11-27',
+    limitUpCount: 417,
+    limitDownCount: 0,
+    brokenCount: 42,
+    maxBoards: 5,
+    sealRate: 0.9085,
+    promotionRate: 0.0923,
+    yesterdayLimitUpPremium: 0.0123,
+    losingEffect: 0.35,
+    ...over,
+  };
+}
+
+function sentiment(over: Partial<AshareSentiment> = {}): AshareSentiment {
+  return {
+    asOf: Date.UTC(2026, 10, 26, 7, 0, 0),
+    stale: false,
+    date: '2026-11-27',
+    limitUpCount: 417,
+    limitDownCount: 0,
+    brokenCount: 42,
+    touchedCount: 459,
+    maxBoards: 5,
+    boardDistribution: [
+      { boards: 1, count: 380 },
+      { boards: 2, count: 30 },
+    ],
+    sealRate: 0.9085,
+    promotionRate: 0.0923,
+    yesterdayLimitUpPremium: 0.0123,
+    losingEffect: 0.35,
+    yesterdayLimitUpCount: 65,
+    trend: [sentimentPoint(), sentimentPoint({ date: '2026-11-26', limitUpCount: 300 })],
+    ...over,
+  };
+}
+
+function sentimentProps(over: Partial<AshareSentimentViewProps> = {}): AshareSentimentViewProps {
+  return {
+    ...idle,
+    sentiment: sentiment(),
+    asOf: Date.UTC(2026, 10, 26, 7, 0, 0),
+    ...over,
+  };
+}
+
+describe('ashare.sentiment', () => {
+  it('draws the five figures and the recent trend', () => {
+    renderView(<AshareSentimentView {...sentimentProps()} />);
+    expect(screen.getByTestId('ashare-sentiment')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-sentiment-max-boards')).toHaveTextContent('5');
+    expect(screen.getByTestId('ashare-sentiment-seal-rate')).toHaveTextContent('90.85%');
+    expect(screen.getByTestId('ashare-sentiment-promotion-rate')).toHaveTextContent('9.23%');
+    expect(screen.getByTestId('ashare-sentiment-premium')).toHaveTextContent('+1.23%');
+    expect(screen.getByTestId('ashare-sentiment-losing-effect')).toHaveTextContent('35.00%');
+    expect(screen.getByTestId('ashare-sentiment-trend').children).toHaveLength(2);
+    expect(screen.getByTestId('ashare-sentiment-date')).toHaveTextContent('Nov 27, 2026');
+    expect(screen.queryByTestId('ashare-sentiment-history-hint')).toBeNull();
+  });
+
+  it('shows — for a figure with no yesterday pool and never a zero', () => {
+    renderView(
+      <AshareSentimentView
+        {...sentimentProps({
+          sentiment: sentiment({
+            promotionRate: null,
+            yesterdayLimitUpPremium: null,
+            losingEffect: null,
+            yesterdayLimitUpCount: null,
+          }),
+        })}
+      />,
+    );
+    expect(screen.getByTestId('ashare-sentiment-promotion-rate')).toHaveTextContent('—');
+    expect(screen.getByTestId('ashare-sentiment-premium')).toHaveTextContent('—');
+    expect(screen.getByTestId('ashare-sentiment-losing-effect')).toHaveTextContent('—');
+    // "No history" is not "every limit-up broke even": nothing may read 0.
+    expect(screen.queryByText('0.00%')).toBeNull();
+    expect(screen.getByTestId('ashare-sentiment-history-hint')).toHaveTextContent(/local history/i);
+  });
+
+  it('says "no sentiment data" when the pools answered nothing', () => {
+    renderView(<AshareSentimentView {...sentimentProps({ sentiment: null })} />);
+    expect(screen.getByText('No sentiment data')).toBeInTheDocument();
+    expect(screen.queryByTestId('ashare-sentiment')).toBeNull();
+  });
+
+  it('draws the loading skeleton on the first read', () => {
+    renderView(<AshareSentimentView {...sentimentProps({ sentiment: null, loading: true })} />);
+    expect(screen.getByTestId('ashare-loading')).toBeInTheDocument();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(
+      <AshareSentimentView {...sentimentProps({ sentiment: null, error: new Error('boom'), refetch })} />,
+    );
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the figures up and marks the time stale', () => {
+    renderView(<AshareSentimentView {...sentimentProps({ stale: true })} />);
+    expect(screen.getByTestId('ashare-sentiment-max-boards')).toHaveTextContent('5');
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.unusual -------------------------------------------------------
+
+function unusualItem(over: Partial<AshareUnusualItem> = {}): AshareUnusualItem {
+  return {
+    time: '14:55:30',
+    symbol: '002548.SZ',
+    name: '金新农',
+    type: 'big_buy',
+    typeCode: 8193,
+    info: '988400,4.87000,-0.086304,4813508.00',
+    ...over,
+  };
+}
+
+function unusual(over: Partial<AshareUnusual> = {}): AshareUnusual {
+  return {
+    asOf: Date.UTC(2026, 10, 29, 2, 12, 31),
+    stale: false,
+    types: [],
+    count: 2,
+    items: [
+      unusualItem(),
+      unusualItem({
+        time: '14:54:02',
+        symbol: '600519.SH',
+        name: '贵州茅台',
+        type: 'big_sell',
+        typeCode: 8194,
+        info: '1200,1680.00,-1.200000,2016000.00',
+      }),
+    ],
+    ...over,
+  };
+}
+
+function unusualProps(over: Partial<AshareUnusualViewProps> = {}): AshareUnusualViewProps {
+  return {
+    ...idle,
+    unusual: unusual(),
+    type: null,
+    onTypeChange: vi.fn(),
+    asOf: Date.UTC(2026, 10, 29, 2, 12, 31),
+    ...over,
+  };
+}
+
+describe('ashare.unusual', () => {
+  it('lists the tape newest-first with translated type labels', () => {
+    renderView(<AshareUnusualView {...unusualProps()} />);
+    expect(screen.getByTestId('ashare-unusual')).toBeInTheDocument();
+    expect(screen.getByText('14:55:30')).toBeInTheDocument();
+    expect(screen.getByText('金新农')).toBeInTheDocument();
+    // The filter's options carry the same labels as the rows, so scope to the
+    // table for the row's own translation.
+    const table = screen.getByRole('table');
+    expect(within(table).getByText('Big buy')).toBeInTheDocument();
+    expect(within(table).getByText('Big sell')).toBeInTheDocument();
+    expect(screen.getByText('988400,4.87000,-0.086304,4813508.00')).toBeInTheDocument();
+  });
+
+  it('starts on every type and reports the chosen filter', () => {
+    const onTypeChange = vi.fn();
+    renderView(<AshareUnusualView {...unusualProps({ onTypeChange })} />);
+    const select = screen.getByRole('combobox');
+    expect(select).toHaveValue('');
+    fireEvent.change(select, { target: { value: 'big_buy' } });
+    expect(onTypeChange).toHaveBeenCalledWith('big_buy');
+  });
+
+  it('resolves a row that only carries the upstream type code', () => {
+    renderView(
+      <AshareUnusualView
+        {...unusualProps({
+          unusual: unusual({ items: [unusualItem({ type: null, typeCode: 4 })] }),
+        })}
+      />,
+    );
+    expect(within(screen.getByRole('table')).getByText('Sealed limit-up')).toBeInTheDocument();
+  });
+
+  it('says "no unusual activity" when the filtered tape is empty', () => {
+    renderView(<AshareUnusualView {...unusualProps({ unusual: unusual({ count: 0, items: [] }) })} />);
+    expect(screen.getByText('No unusual activity')).toBeInTheDocument();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it('draws the loading skeleton on the first read', () => {
+    renderView(<AshareUnusualView {...unusualProps({ unusual: null, loading: true })} />);
+    expect(screen.getByTestId('ashare-loading')).toBeInTheDocument();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(
+      <AshareUnusualView {...unusualProps({ unusual: null, error: new Error('boom'), refetch })} />,
+    );
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the tape up and marks the time stale', () => {
+    renderView(<AshareUnusualView {...unusualProps({ stale: true })} />);
+    expect(screen.getByText('14:55:30')).toBeInTheDocument();
     expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
   });
 });
