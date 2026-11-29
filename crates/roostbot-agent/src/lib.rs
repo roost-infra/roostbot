@@ -18,6 +18,7 @@ pub mod model;
 pub mod plan;
 pub mod prefix_diag;
 pub mod sink;
+pub mod skills_read;
 pub mod subagent;
 pub mod tool;
 
@@ -34,6 +35,9 @@ pub use model::{
     Model, ModelError, ModelRequest, ModelResponse, PieceSink, ScriptedModel, StreamPiece, Usage,
 };
 pub use sink::{AgentSink, FanoutSink, MemorySink, NullSink};
+pub use skills_read::{
+    READ_FILE_TOOL, SkillLoadedRecorder, SkillsReadMiddleware, skill_name_from_read_path,
+};
 pub use subagent::{
     ParentScope, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner, SubAgentSpec,
     WaitOutcome,

@@ -101,6 +101,7 @@ pub mod signing;
 mod skill_catalog;
 pub mod skills_fs;
 pub mod skills_prompt;
+mod skills_read;
 pub mod skills_sync;
 pub mod state;
 pub mod stream_metrics;

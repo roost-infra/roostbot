@@ -508,6 +508,18 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 线程模型抹掉。线程不存在时返回 `NotFound`。
     async fn set_skills_hash(&self, thread_id: ThreadId, hash: &str) -> Result<(), StoreError>;
 
+    /// 合并记录"已加载的技能名"（issue #92，线程级持久化）。
+    ///
+    /// 与 [`Self::set_skills_hash`] 同一条纪律：**只改一个字段**，绝不整对象覆盖
+    /// （并发读改写不能把 `model` / `skills_hash` 等设置抹掉）。合并语义是
+    /// "并集 + 去重"：重复读同一个技能不产生新记录，旧线程（没有该字段）第一次
+    /// 追加时从空集合开始。空列表 = 无操作（不写库）。线程不存在时返回 `NotFound`。
+    async fn add_skills_loaded(
+        &self,
+        thread_id: ThreadId,
+        names: &[String],
+    ) -> Result<(), StoreError>;
+
     /// 线程所有者（`threads.user_id`）。
     ///
     /// 审批作答要区分"不是线程所有者 → 403 `approval_forbidden`"，

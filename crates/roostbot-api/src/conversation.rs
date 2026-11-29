@@ -163,37 +163,50 @@ pub(crate) async fn record_thread_event(
 ///
 /// 尽力而为：读线程 / 工作区 / 偏好、物化、写库任何一步失败都只记日志，不拦
 /// 回合；偏好读失败时**整轮跳过**，不能把"读不到"当成"用户没有设置"写进历史。
+///
+/// 返回值是**本回合可用技能名**（小写规范名，去重排序），给读触发中间件当
+/// "已知技能"集合用（issue #92）：读到不在清单里的名字不记录。只有"确实算出了
+/// 清单"才返回 `Some`——线程/工作区读不到时返回 `None`，调用方因此不会在装配
+/// 失败的一轮回记录读触发。清单本身没变化（不追加 system）时也照常返回技能名。
 pub(crate) async fn sync_session_system(
     state: &AppState,
     thread_id: ThreadId,
     turn_id: TurnId,
     run_id: RunId,
     bot: Option<&Bot>,
-) {
+) -> Option<Vec<String>> {
     let thread = match state.stores.thread.load_thread(thread_id).await {
         Ok(thread) => thread,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读线程失败，跳过会话 system");
-            return;
+            return None;
         }
     };
     let Some(thread) = thread.as_ref() else {
-        return;
+        return None;
     };
     let bot_owner = bot.map(|bot| bot.user_id.clone());
     let whitelist = bot.map(|bot| bot.skills.clone()).unwrap_or_default();
     // `None` = 没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
     let Some(entries) = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await
     else {
-        return;
+        return None;
     };
+    // 读触发校验集合：清单里有的名字才允许记录（未知 / 停用 / 被白名单排除的不记）。
+    // 先算出来再读画像：画像读失败只是不写 system，不影响这一轮"哪些技能可用"。
+    let mut known: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.name.to_lowercase())
+        .collect();
+    known.sort();
+    known.dedup();
     // 用户投资画像：线程 owner 的偏好。没设置 → `None`，不注入空小节；
     // 读失败 → 本轮不写 system（避免把存储抖动变成一条"没有画像"的头部）。
     let profile = match session_profile(state, thread_id).await {
         Ok(profile) => profile,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读用户偏好失败，本回合跳过会话 system");
-            return;
+            return Some(known);
         }
     };
     // 会话 system = **基础提示 + Bot 身份 + 投资画像 + 技能清单**（一条）。
@@ -221,7 +234,7 @@ pub(crate) async fn sync_session_system(
         last_injected.as_deref(),
         Some(rendered.as_str()),
     ) else {
-        return;
+        return Some(known);
     };
     let item = Item {
         seq: None,
@@ -237,7 +250,7 @@ pub(crate) async fn sync_session_system(
         .await
     {
         tracing::warn!(%thread_id, error = %err, "会话 system 落库失败，本回合不注入");
-        return;
+        return Some(known);
     }
     if let Err(err) = state
         .stores
@@ -248,6 +261,7 @@ pub(crate) async fn sync_session_system(
         // 失败不致命：下一回合靠"最后一条 system 文本"的兜底比较，不会重复追加。
         tracing::warn!(%thread_id, error = %err, "会话 system hash 写入失败（用文本兜底）");
     }
+    Some(known)
 }
 
 /// 线程 owner 的投资画像小节；没设置 / 没有 owner 返回 `None`。
@@ -356,6 +370,13 @@ pub(crate) struct RunStart {
     /// 注入落点见 `message_skills` 的模块文档：历史**尾部**追加一条临时消息，
     /// 不落 items、不是 system、不进 prefix 缓存。
     pub skills: Vec<crate::message_skills::InjectedSkill>,
+    /// 本回合**可用技能名**（小写规范名），由 `sync_session_system` 算出（issue #92）。
+    ///
+    /// 读触发中间件用它当"已知技能"集合：`read_file` 读到
+    /// `.agents/skills/<name>/SKILL.md` 且 `name` 在这个集合里才记「已加载」。
+    /// `None` = 没算出来 / 这条起跑路径没有技能清单（测试装配）：**不记录**
+    /// 读触发，避免把装配失败或身份缺失当成本回合"没有任何技能可用"。
+    pub known_skills: Option<Vec<String>>,
     pub model: Arc<dyn Model>,
     /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
     ///
@@ -494,6 +515,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         prompt_images,
         resume,
         skills,
+        known_skills,
         model,
         context_window,
         bot,
@@ -685,6 +707,19 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             state.stores.thread.clone(),
             state.stores.subagent.clone(),
         )));
+        // issue #92：读触发加载。`known_skills` 来自起跑前的 `sync_session_system`
+        // （本回合清单里出现过的技能名），中间件在 `read_file` 成功后识别
+        // `.agents/skills/<name>/SKILL.md` 并记进线程设置。`None` = 清单没算出来 /
+        // 房间回合：不装中间件——宁可不记，也不把拼错的目录记成"已加载"。
+        if let Some(known) = known_skills.filter(|names| !names.is_empty()) {
+            middlewares.push(Arc::new(roostbot_agent::SkillsReadMiddleware::new(
+                known,
+                Arc::new(crate::skills_read::ApiSkillRecorder::new(
+                    store.clone(),
+                    thread_id,
+                )),
+            )));
+        }
         // T8b：技能清单不再由中间件每回合 `insert(0, …)`。会话级 system 是线程里
         // 的一条 item（`ItemKind::SystemMessage`），由 `sync_session_system` 在
         // **user item 之前**写一次；这里只负责读投影出来的历史（见 `load_history`）。
@@ -1141,6 +1176,15 @@ async fn turn_skill_prompt(
                 crate::skills_prompt::SkillPromptEntry::platform(skill.name, skill.description())
             }),
     );
+    // issue #92：线程设置里记录过被读过的技能 → 清单里标「已加载」。
+    // 这是**呈现**层：正文已经在读过那次 read 的 tool result 里，不再注入；
+    // 名字比较大小写不敏感（目录名规范化后是小写，历史数据不保证）。
+    let loaded = &thread.settings.skills_loaded;
+    for entry in &mut entries {
+        entry.loaded = loaded
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&entry.name));
+    }
     Some(entries)
 }
 
@@ -1254,6 +1298,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
+    use roostbot_agent::message::ToolCall;
     use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
     use roostbot_core::{Env, Settings};
     use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
@@ -1360,6 +1405,24 @@ mod tests {
         model: Arc<dyn Model>,
         skills: Vec<crate::message_skills::InjectedSkill>,
     ) {
+        start_with_known_skills(
+            state, thread_id, prompt, index, history, model, skills, None,
+        )
+        .await;
+    }
+
+    /// 同上，外加"本回合可用技能名"（issue #92 读触发中间件的校验集合）。
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_known_skills(
+        state: &AppState,
+        thread_id: ThreadId,
+        prompt: &str,
+        index: u32,
+        history: Vec<Message>,
+        model: Arc<dyn Model>,
+        skills: Vec<crate::message_skills::InjectedSkill>,
+        known_skills: Option<Vec<String>>,
+    ) {
         let run_id = RunId::now();
         let turn_id = TurnId::now();
         let turn = Turn {
@@ -1394,6 +1457,7 @@ mod tests {
                 prompt_images: Vec::new(),
                 resume: Vec::new(),
                 skills,
+                known_skills,
                 model,
                 context_window: 128_000,
                 bot: None,
@@ -1579,7 +1643,7 @@ mod tests {
             .expect("建技能");
 
         // 第一回合：写会话级头部（一次）。
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let first = system_items(&store, thread_id).await;
         assert_eq!(first.len(), 1, "会话级 system 只写一次");
         assert!(first[0].contains("- **review**"), "清单进了系统提示");
@@ -1595,7 +1659,7 @@ mod tests {
         );
 
         // 第二回合：清单没变 → 不追加、不写库。
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         assert_eq!(system_items(&store, thread_id).await, first);
 
         // 清单变化 → 恰好追加一条；历史里的第一条仍然是会话级头部。
@@ -1605,14 +1669,14 @@ mod tests {
             .create(NewSkill::new("user-a", None, "deploy", "发布"))
             .await
             .expect("加技能");
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let changed = system_items(&store, thread_id).await;
         assert_eq!(changed.len(), 2, "变化只追加一条");
         assert_eq!(changed[0], first[0], "会话级头部不能被改写");
         assert!(changed[1].contains("- **deploy**"), "追加的是新清单");
 
         // 第三回合：又没变 → 仍然只有两条。
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         assert_eq!(system_items(&store, thread_id).await, changed);
 
         // 投影：头部在最前、旧清单位于历史中的追加位置。
@@ -1628,6 +1692,147 @@ mod tests {
                 .filter(|message| message.role == roostbot_agent::Role::System)
                 .count(),
             2
+        );
+    }
+
+    /// 建一个带 home 工作区 + 一条 `demo` 技能的线程（issue #92 的测试夹具）。
+    async fn skill_thread_fixture() -> (Arc<MemoryThreadStore>, AppState, ThreadId) {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+        state
+            .stores
+            .skills
+            .create(NewSkill::new("user-a", None, "demo", "正文"))
+            .await
+            .expect("建技能");
+        (store, state, thread_id)
+    }
+
+    /// issue #92：线程设置里记录过的技能，在下一回合的会话 system 清单里标
+    /// 「已加载」；走的仍是既有的 in-history 追加（头部不改写、只追加一条）。
+    #[tokio::test]
+    async fn loaded_skills_are_marked_in_the_next_session_system() {
+        let (store, state, thread_id) = skill_thread_fixture().await;
+        let known = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None)
+            .await
+            .expect("算出本回合可用技能名");
+        assert_eq!(known, vec!["demo".to_owned()]);
+        let first = system_items(&store, thread_id).await;
+        assert_eq!(first.len(), 1);
+        assert!(
+            first[0].contains("- **demo**"),
+            "清单里有 demo: {}",
+            first[0]
+        );
+        assert!(!first[0].contains("已加载"), "还没读过，不该标注");
+
+        // 读触发落库（生产路径：read_file 成功后中间件调 add_skills_loaded）。
+        store
+            .add_skills_loaded(thread_id, &["demo".to_owned()])
+            .await
+            .expect("记录已加载");
+
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let after = system_items(&store, thread_id).await;
+        assert_eq!(after.len(), 2, "标注变化只追加一条");
+        assert_eq!(after[0], first[0], "会话级头部不能被改写");
+        assert!(
+            after[1].contains("- **demo**（已加载）"),
+            "追加的清单要标已加载: {}",
+            after[1]
+        );
+
+        // 内容没再变 → 不重复追加。
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        assert_eq!(system_items(&store, thread_id).await, after);
+    }
+
+    /// issue #92 验收：回合内 `read_file` 读到 `.agents/skills/demo/SKILL.md`
+    /// → 线程设置 `skills_loaded` 含 demo → 下一回合 system 标「已加载」。
+    #[tokio::test]
+    async fn reading_skill_md_marks_the_skill_loaded_for_later_turns() {
+        let (store, state, thread_id) = skill_thread_fixture().await;
+        // 先跑一次会话 system：物化 SKILL.md，并拿到本回合可用技能名（中间件的校验集合）。
+        let known = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None)
+            .await
+            .expect("算出技能名");
+        assert!(known.iter().any(|name| name == "demo"));
+
+        let model = Arc::new(RecordingModel::new(vec![
+            ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: "call-read-skill".to_owned(),
+                    name: "read_file".to_owned(),
+                    args: serde_json::json!({ "path": ".agents/skills/demo/SKILL.md" }),
+                }],
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("读完了".to_owned()),
+                ..ModelResponse::default()
+            },
+        ]));
+        start_with_known_skills(
+            &state,
+            thread_id,
+            "读一下 demo 技能",
+            1,
+            Vec::new(),
+            model,
+            Vec::new(),
+            Some(known),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let loaded = store
+            .load(thread_id)
+            .await
+            .expect("读线程")
+            .thread
+            .expect("线程存在")
+            .settings
+            .skills_loaded;
+        assert_eq!(
+            loaded,
+            vec!["demo".to_owned()],
+            "读 SKILL.md 后线程设置必须记 demo"
+        );
+
+        // 下一回合：清单里标「已加载」（正文不重复注入，仍在上一轮 tool result 里）。
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let systems = system_items(&store, thread_id).await;
+        assert!(
+            systems
+                .last()
+                .expect("至少一条会话 system")
+                .contains("- **demo**（已加载）"),
+            "下一回合清单要标已加载: {systems:?}"
         );
     }
 
@@ -1663,7 +1868,7 @@ mod tests {
             .await
             .expect("建线程");
 
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let items = system_items(&store, thread_id).await;
         assert_eq!(items.len(), 1, "会话级 system 只写一次");
         let text = &items[0];
@@ -1753,7 +1958,7 @@ mod tests {
             .await
             .expect("建同名用户技能");
 
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let items = system_items(&store, thread_id).await;
         let text = &items[0];
         assert!(
@@ -1841,7 +2046,7 @@ mod tests {
             .expect("建线程");
 
         // 没设置：头部是基础提示 + 技能清单（平台内置恒在），没有空画像小节。
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let first = system_items(&store, thread_id).await;
         assert_eq!(first.len(), 1);
         assert!(first[0].starts_with(&crate::system_prompt::base()));
@@ -1872,7 +2077,7 @@ mod tests {
             )
             .await
             .expect("写偏好");
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let injected = system_items(&store, thread_id).await;
         assert_eq!(injected.len(), 2, "画像变化只追加一条");
         assert_eq!(injected[0], first[0], "会话头部不能被改写");
@@ -1881,7 +2086,7 @@ mod tests {
         assert!(injected[1].contains("- 回答形式：Markdown 报告"));
 
         // 同一份偏好：不追加——两次请求的 system 逐字节相同。
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         assert_eq!(system_items(&store, thread_id).await, injected);
 
         // 改风险偏好：追加第三条，旧的两条保持原样。
@@ -1896,7 +2101,7 @@ mod tests {
             )
             .await
             .expect("改偏好");
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let changed = system_items(&store, thread_id).await;
         assert_eq!(changed.len(), 3, "改偏好只追加一条");
         assert_eq!(&changed[..2], &injected[..], "历史 system 不能被改写");
@@ -1958,7 +2163,7 @@ mod tests {
         // 1) legacy（无 bot）：不注入身份段（issue #68 起技能清单仍会出现在
         //    基础提示之后，所以这里只比头部 / 身份段，不比整段字节）。
         //    平台技能清单在物化之后恒有。
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let legacy = system_items(&store, thread_id).await;
         assert_eq!(legacy.len(), 1);
         assert!(
@@ -1973,7 +2178,8 @@ mod tests {
 
         // 2) 同一线程第一次以 bot 身份跑：追加一条带身份的 system（旧头部不动）。
         let bot = test_bot("风控分析师", "  你只做风控，先问清仓位。\n");
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
+        let _ =
+            sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
         let with_bot = system_items(&store, thread_id).await;
         assert_eq!(with_bot.len(), 2, "身份首次生效只追加一条");
         assert_eq!(with_bot[0], legacy[0], "会话头部不能被改写");
@@ -1993,12 +2199,13 @@ mod tests {
         );
 
         // 3) 同一份身份再跑：不追加——两次请求的 system 逐字节相同（前缀稳定）。
-        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
+        let _ =
+            sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
         assert_eq!(system_items(&store, thread_id).await, with_bot);
 
         // 4) 改 persona：只追加一条新 system，历史里的两条保持原样。
         let changed = test_bot("风控分析师", "现在只做执行。");
-        sync_session_system(
+        let _ = sync_session_system(
             &state,
             thread_id,
             TurnId::now(),
@@ -2093,7 +2300,7 @@ mod tests {
             .enumerate()
         {
             // 与 `start_turn` 同序：先写会话级 system / 清单，再投影历史。
-            sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+            let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
             let (history, turn_index) = load_history(&state, thread_id).await.expect("读历史");
             let expected_turn = u32::try_from(index).unwrap() + 1;
             assert_eq!(turn_index, expected_turn, "turn 序号");

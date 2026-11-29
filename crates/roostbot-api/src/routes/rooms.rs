@@ -848,7 +848,8 @@ pub async fn post_message(
 
     // T8b：会话级 system / 技能清单先于本轮 user item 落库（房间也走同一条
     // 头部不变量：每个房间线程只有一条会话级 system，之后变化才追加）。
-    crate::conversation::sync_session_system(
+    // issue #92：返回值是本回合可用技能名，交给读触发中间件做已知技能校验。
+    let known_skills = crate::conversation::sync_session_system(
         &state,
         thread_id,
         turn_id,
@@ -925,6 +926,9 @@ pub async fn post_message(
                 resume: Vec::new(),
                 // 房间回合没有消息级技能：技能注入只在线程发送（`POST /messages`）接线。
                 skills: Vec::new(),
+                // 房间也跑 `sync_session_system`（有会话级 system / 技能清单），
+                // 所以读触发同样按清单校验（issue #92）。
+                known_skills,
                 model,
                 context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围

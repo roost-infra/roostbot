@@ -485,7 +485,11 @@ pub async fn start_turn_with_source(
     // 之后，"第 N 回合以上一回合为前缀"就断了。turn_id 提前生成（items.turn_id
     // 没有外键，先写系统 item 合法）。
     let turn_id = TurnId::now();
-    crate::conversation::sync_session_system(state, thread_id, turn_id, run_id, bot.as_ref()).await;
+    // 返回值 = 本回合可用技能名（issue #92）：读触发中间件据此过滤"未知技能名"。
+    // `None`（清单没算出来）时不装中间件，不记录任何读触发。
+    let known_skills =
+        crate::conversation::sync_session_system(state, thread_id, turn_id, run_id, bot.as_ref())
+            .await;
 
     // 读历史放在准入之后：429 的请求不应该碰存储。
     let (history, turn_index) = match load_history(state, thread_id).await {
@@ -563,6 +567,7 @@ pub async fn start_turn_with_source(
             prompt_images,
             resume,
             skills,
+            known_skills,
             model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
             context_window: resolved.context_window,

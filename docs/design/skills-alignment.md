@@ -75,6 +75,7 @@ a skill in the manifest that can never be materialized"**——行存在但字�
 | `POST /skills/{name}/move` | ❌ 501 |
 | `GET /skills/limits` | ✅ |
 | 上传 zip | ❌（只有 JSON content） |
+| 读触发加载（线程级 `skills_loaded`） | ✅ S2（issue #92） |
 
 ## T7a：存储与物化（本批）
 
@@ -92,6 +93,21 @@ a skill in the manifest that can never be materialized"**——行存在但字�
    `GET /skills/limits` 返回真实上限。
 5. **prompt 清单**：回合开始把"可用 skill 清单（name + description）"注入系统提示
    （一次/回合，冻结），让模型知道有哪些可读。
+
+## S2：读触发加载（issue #92）
+
+- **触发**：回合内 `read_file` 读到 `.agents/skills/<name>/SKILL.md`（相对 / 绝对
+  路径都归一为"最后四段"，段名大小写不敏感）→ `SkillsReadMiddleware` 在
+  `after_tool`（工具成功）里识别，按**本回合清单**校验名字（未知 / 停用 /
+  被 bot 白名单排除的名字不记），同一回合内同名只回调一次。
+- **持久化**：`ThreadSettings.skills_loaded: Vec<String>`（规范名 = 小写目录名）。
+  存储层是 JSONB **合并**写 + 去重：不覆盖 `model` / `skills_hash` 等其它设置，
+  线程级而不是回合级，冷启动 / 重连 / 后续回合从设置读回。
+- **呈现**：下一回合渲染清单时标「已加载」，正文**不重复注入**（正文已经在读过
+  那次 `read_file` 的 tool result 里）。标注改变渲染字节 → 沿用 T8b 的
+  hash/追加语义（头部不改写，恰好追加一条 in-history system）。
+- **不做**：工具门控 `gated_tools` / `switched_tools` 与 `preload_skills` 留给
+  #93（S3）；`load_skill` 仍按名字取正文，不参与读触发计数。
 
 ## T7b：动态工具加载（后续）
 
