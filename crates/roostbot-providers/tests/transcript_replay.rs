@@ -159,6 +159,7 @@ fn items_from(frames: &[Frame]) -> Vec<Item> {
             | Notification::ItemUpdated { item }
             | Notification::ItemCompleted { item } => item.clone(),
             Notification::ItemDelta { .. }
+            | Notification::Heartbeat { .. }
             | Notification::InboxSpliced { .. }
             | Notification::TurnStarted { .. }
             // issue #122：`retry` 是恢复建议，不是历史事实；不进 items。

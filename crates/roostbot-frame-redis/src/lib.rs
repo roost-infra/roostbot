@@ -15,10 +15,7 @@
 //! **seq 用 stream 自身的 ID 表达，不另设 `:seq` 计数器**：
 //! `XADD rb:run:{id} {seq}-0 seq {seq} frame {json}`。Redis 只要求 stream ID 递增，
 //! 毫秒段存 seq 完全合法，于是 `XRANGE (after +` 能直接翻译成闭区间
-//! `XRANGE {after+1}-0 +`，回放游标和帧序号是同一个值。引擎帧的 seq 由
-//! `WireMapper` 从 1 起分配；`emit_live` 在进程内接着同一个计数器 +1（见
-//! [`FrameBus::emit_live`] 的说明），所以不需要第二条 INCR 序列——也就没有
-//! "INCR 的值和引擎帧 seq 漂移" 的可能。
+//! `XRANGE {after+1}-0 +`，回放游标和帧序号是同一个值。所有帧在同一把 run 锁内分配序号并入队。
 //!
 //! # 回放 + 实时不漏帧
 //!
@@ -313,47 +310,13 @@ impl FrameBus for RedisFrameBus {
             tracing::warn!(%run_id, "帧序号为 0（序号必须从 1 起），忽略");
             return;
         }
-        let json = match wire::encode_frame(&frame) {
-            Ok(json) => json,
-            Err(error) => {
-                tracing::warn!(%run_id, %error, "帧序列化失败，丢弃");
-                return;
-            }
-        };
-
-        let now = Instant::now();
-        let mut runs = lock(&self.runs);
-        let Some(state) = runs.get_mut(&run_id) else {
-            // 与内存实现一致：emit 到没 open 的 run 是 no-op，不是错误（无人订阅也必须成功）。
-            tracing::debug!(%run_id, "emit 到未 open 的 run，忽略");
-            return;
-        };
-        state.seq = state.seq.max(frame.seq);
-        let refresh_meta = now.saturating_duration_since(state.last_touch) >= TOUCH_EVERY;
-        if refresh_meta {
-            state.last_touch = now;
-        }
-        let op = WriteOp::Frame {
-            run_id,
-            stream: wire::stream_key(run_id),
-            marker: wire::marker_key(run_id),
-            latest: wire::latest_key(state.thread_id),
-            seq: frame.seq,
-            json,
-            refresh_meta,
-        };
-        // 持锁发送：remove 的 Delete 必然排在这之前已发出的帧之后。
-        if self.writer.send(op).is_err() {
-            tracing::warn!(%run_id, "帧写入任务已退出，帧没有写进 Redis");
-        }
+        self.emit_live(run_id, frame.notification);
     }
 
     fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
         let now = Instant::now();
         let mut runs = lock(&self.runs);
         let state = runs.get_mut(&run_id)?;
-        // 与引擎帧共用 state.seq：引擎帧由 WireMapper 从 1 起递增，
-        // 子代理完成通知必须接在它后面（契约 6）。
         let seq = state.seq.saturating_add(1);
         state.seq = seq;
         let frame = Frame::new(run_id, state.thread_id, seq, notification);

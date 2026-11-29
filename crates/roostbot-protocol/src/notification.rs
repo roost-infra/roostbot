@@ -15,6 +15,20 @@ use roostbot_core::ItemId;
 pub enum Notification {
     /// 回合开始。
     TurnStarted { turn_id: TurnId },
+    /// 内容心跳：长时间没有模型增量 / 工具输出时，告诉客户端"回合还活着"。
+    ///
+    /// 不是历史事实：不落 items、不进模型上下文，只走 SSE 传输层。由 run
+    /// 租约心跳任务在**同一个 ticker** 上发出（见 `roostbot-api::run_lease`），
+    /// 所以数据库续租与 SSE 心跳不会各起一条定时器。
+    ///
+    /// 前端把它当未知类型忽略（不渲染成消息），但字节到达会重置
+    /// `watchStreamSilence` 的静默计时，避免长模型调用被误判成断流。
+    Heartbeat {
+        /// 本回合的 turn id；与 `turn_started` 同源。
+        turn_id: TurnId,
+        /// 服务端发出这一帧的 Unix 毫秒时间戳。
+        ts: i64,
+    },
     /// 一个新的 item 出现（此时可能还没有内容）。
     ItemStarted { item: Item },
     /// 文本增量。只有 `is_streamable()` 的 item 会有。
@@ -154,6 +168,7 @@ impl Notification {
     pub const fn type_name(&self) -> &'static str {
         match self {
             Self::TurnStarted { .. } => "turn_started",
+            Self::Heartbeat { .. } => "heartbeat",
             Self::ItemStarted { .. } => "item_started",
             Self::ItemDelta { .. } => "item_delta",
             Self::ItemUpdated { .. } => "item_updated",
@@ -407,6 +422,23 @@ mod tests {
             json.get("token_totals").is_none(),
             "未知用量不写字段（不是写 0）"
         );
+    }
+
+    /// issue #196：内容心跳是独立的线上类型，带 turn 与服务端时间戳。
+    #[test]
+    fn heartbeat_names_turn_and_timestamp() {
+        let turn_id = TurnId::now();
+        let n = Notification::Heartbeat {
+            turn_id,
+            ts: 1_700_000_000_123,
+        };
+        assert_eq!(n.type_name(), "heartbeat");
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["type"], "heartbeat");
+        assert_eq!(json["turn_id"], turn_id.to_string());
+        assert_eq!(json["ts"], 1_700_000_000_123_i64);
+        let back: Notification = serde_json::from_value(json).expect("往返一致");
+        assert_eq!(back, n);
     }
 
     /// issue #122：`retry` 是独立的线上类型，带恢复动作与重试预算。

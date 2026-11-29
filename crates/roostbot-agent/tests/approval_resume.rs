@@ -137,6 +137,7 @@ fn persistable(notification: &Notification) -> Option<Item> {
         | Notification::ItemCompleted { item } => Some(item.clone()),
         Notification::ItemDelta { .. }
         | Notification::TurnStarted { .. }
+        | Notification::Heartbeat { .. }
         | Notification::InboxSpliced { .. }
         | Notification::Retry { .. }
         | Notification::TurnCompleted { .. } => None,
