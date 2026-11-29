@@ -446,7 +446,7 @@ async fn resolve_model(
         .catalog
         .resolve_chain(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
-    crate::conversation::build_turn_chain(&state, chain).map_err(|err| {
+    crate::conversation::build_turn_chain(state, chain).map_err(|err| {
         tracing::error!(model = %selected, error = %err, "模型构造失败");
         state.mark_model_unavailable(&selected);
         BotError::Api(ApiError::ModelInitFailed {
