@@ -334,9 +334,9 @@ fn workspace_default_backend(
     state: &AppState,
     workspace: &Workspace,
     host: LocalFs,
-) -> Result<Arc<dyn FileSystem>, ApiError> {
+) -> Arc<dyn FileSystem> {
     let Some(kind) = crate::sandbox::remote_workspace_authority(state) else {
-        return Ok(Arc::new(host));
+        return Arc::new(host);
     };
     let host_root = host.root().to_path_buf();
     let sandbox_root = crate::sandbox::default_cwd(kind, &host_root);
@@ -347,12 +347,7 @@ fn workspace_default_backend(
         workspace.dir_name.clone(),
     );
     let policy = access_policy(workspace.access, sandbox_root.clone());
-    Ok(Arc::new(SandboxFs::new(
-        server,
-        host_root,
-        sandbox_root,
-        policy,
-    )))
+    Arc::new(SandboxFs::new(server, host_root, sandbox_root, policy))
 }
 
 /// 工作区文件系统 = 默认后端（工作区目录）+ `.agents/*` 挂载点。
@@ -446,7 +441,7 @@ pub(crate) fn workspace_composite_fs(
         workspace_mount,
         Mount::new(SKILLS_PREFIX, Arc::new(skill_fs)),
     ];
-    let default = workspace_default_backend(state, workspace, backend)?;
+    let default = workspace_default_backend(state, workspace, backend);
     Ok(Arc::new(CompositeFs::new(default, mounts, writable)))
 }
 
