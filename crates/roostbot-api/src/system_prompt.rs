@@ -817,6 +817,7 @@ mod tests {
             profile: Some(profile),
             skills: Some("- review: 审代码"),
             runtime: None,
+            subagent: None,
         };
         let unknown = render_for_role("researcher", context);
         let analyst = render_with_profile(
@@ -927,6 +928,7 @@ mod tests {
             profile: Some("## 画像\n"),
             skills: Some("- a: b"),
             runtime: None,
+            subagent: None,
         };
         let text = render_for_role(ROLE_ANALYST, present);
         assert!(text.starts_with(&base()));
