@@ -464,7 +464,7 @@ impl ArtifactStore for MemoryArtifactStore {
             {
                 comment.delivery = CommentDelivery::Sent;
                 comment.thread_id = None;
-                comment.updated_at = timestamp.clone();
+                comment.updated_at.clone_from(&timestamp);
             }
             inner
                 .comment_reads

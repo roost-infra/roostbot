@@ -373,7 +373,7 @@ impl CommentAnchor {
                         area.elements.len()
                     )));
                 }
-                if area.count < 0 || area.count > MAX_ANCHOR_AREA_COUNT {
+                if !(0..=MAX_ANCHOR_AREA_COUNT).contains(&area.count) {
                     return Err(AnchorError::new(format!(
                         "count 必须在 0..={MAX_ANCHOR_AREA_COUNT}，收到 {}",
                         area.count
@@ -495,7 +495,8 @@ fn is_zero(value: f64) -> bool {
 }
 
 fn check_unit(field: &str, value: f64) -> Result<(), AnchorError> {
-    if !value.is_finite() || value < 0.0 || value > 1.0 {
+    // `contains` 顺带把 NaN / inf 挡在外面（NaN 不在任何区间里）。
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return Err(AnchorError::new(format!(
             "{field} 必须是 0..1 的分数，收到 {value}"
         )));
@@ -548,7 +549,7 @@ fn check_page(field: &str, page: Option<i64>) -> Result<(), AnchorError> {
     let Some(page) = page else {
         return Ok(());
     };
-    if page < 1 || page > MAX_ANCHOR_PAGE {
+    if !(1..=MAX_ANCHOR_PAGE).contains(&page) {
         return Err(AnchorError::new(format!(
             "{field} 必须在 1..={MAX_ANCHOR_PAGE}，收到 {page}"
         )));
