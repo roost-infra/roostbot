@@ -10,7 +10,7 @@
 //! | `type` | 何时 | 字段 |
 //! |---|---|---|
 //! | `snapshot` | 建连后第一帧；客户端 `subscribe` 新 symbol 时补一帧 | `{market, as_of, symbols: [MarketSnapshot]}` |
-//! | `tick` | 增量（每个 symbol 每次刷出一条） | `{symbol, market, price, change, change_pct, previous_close, bids, asks, ts, seq}` |
+//! | `tick` | 增量（每个 symbol 每次刷出一条） | `{symbol, market, price, change, change_pct, previous_close, open, high, low, volume, amount, vwap, bids, asks, ts, seq}` |
 //! | `ping` | 心跳（默认 20s） | `{ts}` |
 //! | `error` | 致命错误，发完即关 | `{code, message}` |
 //!
@@ -39,7 +39,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -118,6 +118,8 @@ async fn status(State(state): State<AppState>) -> Json<Value> {
         "connections": stream.map_or(0, |service| service.connections()),
         "shards": stream.map_or(0, |service| service.config().shards),
         "max_symbols": stream.map_or(0, |service| service.config().max_symbols),
+        // 写缓冲满丢掉的帧（latest-wins 的正常代价，不是错误）。
+        "dropped_frames": stream.map_or(0, |service| service.dropped_frames()),
     }))
 }
 
@@ -209,7 +211,13 @@ where
     // 先登记兴趣：poller 下一轮就会为这些 symbol 拉上游。
     if let Err(err) = service.subscribe_symbols(&initial).await {
         tracing::warn!(error = %err, "行情 WS 订阅兴趣失败");
-        send_error(sink, "market_ws_unavailable", "行情推送后端不可用（Redis）").await;
+        let _ = send_error(
+            sink,
+            "market_ws_unavailable",
+            "行情推送后端不可用（Redis）",
+            config.write_timeout,
+        )
+        .await;
         return Vec::new();
     }
     known.extend(initial.iter().cloned());
@@ -218,16 +226,25 @@ where
     // 首帧：现有快照；缺的由 `first_snapshot` 等 poller 一小会儿或补占位行。
     match service.first_snapshot(&held).await {
         Ok(rows) => {
-            if send_frame(sink, snapshot_frame(market, &rows))
-                .await
-                .is_err()
-            {
-                return held;
+            match write_frame(sink, snapshot_frame(market, &rows), config.write_timeout).await {
+                FrameWrite::Sent => {}
+                // 连首帧都写不进写缓冲：这个客户端已经不读了，不要占着会话。
+                FrameWrite::Dropped => {
+                    service.frame_dropped(1);
+                    return held;
+                }
+                FrameWrite::Closed => return held,
             }
         }
         Err(err) => {
             tracing::warn!(error = %err, "行情 WS 首帧快照读取失败");
-            send_error(sink, "market_ws_unavailable", "首帧快照读取失败").await;
+            let _ = send_error(
+                sink,
+                "market_ws_unavailable",
+                "首帧快照读取失败",
+                config.write_timeout,
+            )
+            .await;
             return held;
         }
     }
@@ -268,25 +285,41 @@ where
                                     continue;
                                 }
                                 if known.len() + fresh.len() > config.max_symbols {
-                                    send_error(
+                                    let _ = send_error(
                                         sink,
                                         "too_many_symbols",
                                         &format!("单条连接最多订阅 {} 个 symbol", config.max_symbols),
+                                        config.write_timeout,
                                     )
                                     .await;
                                     return held;
                                 }
                                 if let Err(err) = service.subscribe_symbols(&fresh).await {
                                     tracing::warn!(error = %err, "行情 WS 追订失败");
-                                    send_error(sink, "market_ws_unavailable", "订阅失败（Redis）").await;
+                                    let _ = send_error(
+                                        sink,
+                                        "market_ws_unavailable",
+                                        "订阅失败（Redis）",
+                                        config.write_timeout,
+                                    )
+                                    .await;
                                     return held;
                                 }
                                 known.extend(fresh.iter().cloned());
                                 // 追订的 symbol 立刻给一帧快照，前端不必等下一轮 poll。
                                 match service.first_snapshot(&fresh).await {
                                     Ok(rows) => {
-                                        if send_frame(sink, snapshot_frame(market, &rows)).await.is_err() {
-                                            return held;
+                                        match write_frame(
+                                            sink,
+                                            snapshot_frame(market, &rows),
+                                            config.write_timeout,
+                                        )
+                                        .await
+                                        {
+                                            FrameWrite::Sent => {}
+                                            // 慢客户端：这一帧没了，tick 会带同样的当日字段补上。
+                                            FrameWrite::Dropped => service.frame_dropped(1),
+                                            FrameWrite::Closed => return held,
                                         }
                                     }
                                     Err(err) => tracing::warn!(error = %err, "追订首帧失败"),
@@ -316,8 +349,16 @@ where
                     }
                     Message::Ping(payload) => {
                         // 浏览器不会发 ping；代理/客户端库会。回 pong 保持连接。
-                        if sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
+                        // 同样按写预算来：写不出去就丢掉这一帧，不让控制帧把会话挂住。
+                        match tokio::time::timeout(
+                            config.write_timeout,
+                            sink.send(Message::Pong(payload)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break,
+                            Err(_) => service.frame_dropped(1),
                         }
                     }
                     Message::Pong(_) | Message::Binary(_) | Message::Close(_) => {}
@@ -338,19 +379,41 @@ where
             }
             // 合并刷出：同 symbol 的多次更新只发最新一条。
             _ = flush.tick() => {
-                for tick in pending.drain() {
-                    if send_frame(sink, tick_frame(&tick)).await.is_err() {
-                        return held;
+                let drained = pending.drain();
+                let total = drained.len();
+                let mut written = 0usize;
+                for tick in drained {
+                    match write_frame(sink, tick_frame(&tick), config.write_timeout).await {
+                        FrameWrite::Sent => written += 1,
+                        // 写缓冲满：本轮剩下的帧一起丢掉。下一个刷出周期带的是
+                        // 更新的值（latest-wins），逐个重试只会让慢客户端更慢。
+                        FrameWrite::Dropped => break,
+                        FrameWrite::Closed => {
+                            service.frame_dropped((total - written) as u64);
+                            return held;
+                        }
                     }
+                }
+                if written < total {
+                    service.frame_dropped((total - written) as u64);
                 }
             }
             _ = heartbeat.tick() => {
                 if last_seen.elapsed() > config.client_timeout {
-                    send_error(sink, "idle_timeout", "客户端长时间未响应心跳").await;
+                    let _ = send_error(
+                        sink,
+                        "idle_timeout",
+                        "客户端长时间未响应心跳",
+                        config.write_timeout,
+                    )
+                    .await;
                     break;
                 }
-                if send_frame(sink, ping_frame()).await.is_err() {
-                    break;
+                match write_frame(sink, ping_frame(), config.write_timeout).await {
+                    FrameWrite::Sent => {}
+                    // 心跳都写不出去：客户端不读了，但连接先留着，让 idle_timeout 收口。
+                    FrameWrite::Dropped => service.frame_dropped(1),
+                    FrameWrite::Closed => break,
                 }
             }
         }
@@ -358,20 +421,37 @@ where
     held
 }
 
-async fn send_frame<S>(sink: &mut S, frame: String) -> Result<(), ()>
-where
-    S: Sink<Message, Error = axum::Error> + Unpin,
-{
-    sink.send(Message::Text(frame.into())).await.map_err(|_| ())
+/// 一帧写 socket 的结果。
+enum FrameWrite {
+    /// 写进缓冲。
+    Sent,
+    /// 写预算用完（写缓冲满 / 客户端不读）：这一帧没了，连接可能还活着。
+    Dropped,
+    /// socket 写失败：连接已坏。
+    Closed,
 }
 
-async fn send_error<S>(sink: &mut S, code: &str, message: &str)
+/// 在 `budget` 内把一帧写进 sink。
+///
+/// 超时不是错误：说明这个客户端读得比我们发得慢，丢帧（latest-wins）比阻塞
+/// 会话好。取消 `SinkExt::send` 是安全的——帧在 `start_send` 里整体交给底层
+/// （tungstenite 自己维护半写缓冲），await 点被取消不会留下半个 JSON 帧。
+async fn write_frame<S>(sink: &mut S, frame: String, budget: Duration) -> FrameWrite
 where
     S: Sink<Message, Error = axum::Error> + Unpin,
 {
-    let _ = sink
-        .send(Message::Text(error_frame(code, message).into()))
-        .await;
+    match tokio::time::timeout(budget, sink.send(Message::Text(frame.into()))).await {
+        Ok(Ok(())) => FrameWrite::Sent,
+        Ok(Err(_)) => FrameWrite::Closed,
+        Err(_) => FrameWrite::Dropped,
+    }
+}
+
+async fn send_error<S>(sink: &mut S, code: &str, message: &str, budget: Duration) -> FrameWrite
+where
+    S: Sink<Message, Error = axum::Error> + Unpin,
+{
+    write_frame(sink, error_frame(code, message), budget).await
 }
 
 #[cfg(test)]
@@ -444,6 +524,12 @@ mod tests {
             change: Some(0.5),
             change_pct: Some(0.25),
             previous_close: Some(price - 0.5),
+            open: Some(price - 1.0),
+            high: Some(price + 1.0),
+            low: Some(price - 2.0),
+            volume: Some(1_000),
+            amount: Some(price * 1_000.0),
+            vwap: Some(price),
             bids: None,
             asks: None,
             ts: 1_700_000_000_000,
@@ -494,6 +580,48 @@ mod tests {
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             let this = self.get_mut();
             this.0.poll_recv(cx).map(|message| message.map(Ok))
+        }
+    }
+
+    /// 写缓冲满的客户端：前 `stall_after` 帧能写出去（首帧 snapshot），
+    /// 之后 `poll_ready` 永远 `Pending`——与"TCP 发送窗口满、客户端不读"
+    /// 同形，且**不注册 waker**，只有写预算的超时能把它打断。
+    struct StallingSink {
+        sent: usize,
+        stall_after: usize,
+    }
+
+    impl Sink<Message> for StallingSink {
+        type Error = axum::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.sent >= self.stall_after {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            self.get_mut().sent += 1;
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -569,6 +697,12 @@ mod tests {
         assert_eq!(next["price"], 191.5);
         assert_eq!(next["change_pct"], 0.25);
         assert_eq!(next["seq"], 7);
+        // tick 自带当日 OHLC / 量额 / VWAP，前端不必依赖首帧是否到过。
+        assert_eq!(next["open"], 190.5);
+        assert_eq!(next["high"], 192.5);
+        assert_eq!(next["volume"], 1_000);
+        assert_eq!(next["amount"], 191_500.0);
+        assert_eq!(next["vwap"], 191.5);
 
         // 客户端断开 → 会话结束，把"仍持有的 symbol"交回调用方释放
         // （`run_session` 负责 unsubscribe；会话自己不重复做）。
@@ -668,6 +802,82 @@ mod tests {
         let frame = next_frame(&mut handle).await;
         assert_eq!(frame["type"], "tick");
         assert_eq!(frame["price"], 5.0);
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_drops_frames_without_blocking_anyone() {
+        // 写预算 10ms、心跳 20ms、60ms 没上行就收口：整个用例亚秒级结束。
+        let service = MarketStream::memory(StreamConfig {
+            shards: 1,
+            first_snapshot_wait: std::time::Duration::from_millis(5),
+            flush_interval: std::time::Duration::from_millis(10),
+            write_timeout: std::time::Duration::from_millis(10),
+            heartbeat: std::time::Duration::from_millis(20),
+            client_timeout: std::time::Duration::from_millis(60),
+            ..StreamConfig::default()
+        });
+
+        // 一个正常客户端：慢客户端不能影响它的帧。
+        let mut healthy = start_session(service.clone(), vec!["AAPL".to_owned()]);
+        assert_eq!(next_frame(&mut healthy).await["type"], "snapshot");
+
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let slow_service = service.clone();
+        let slow = tokio::spawn(async move {
+            // 首帧写得出去，之后写缓冲满。
+            let mut sink = StallingSink {
+                sent: 0,
+                stall_after: 1,
+            };
+            let mut stream = ChannelStream(in_rx);
+            session(
+                &mut sink,
+                &mut stream,
+                &slow_service,
+                "stock",
+                vec!["AAPL".to_owned()],
+            )
+            .await
+        });
+
+        service.publish_tick(&tick("AAPL", 191.0, 1)).await.unwrap();
+        // 正常客户端照常收到 tick（慢客户端没有拖住广播 / 会话）。
+        let frame = next_frame(&mut healthy).await;
+        assert_eq!(frame["type"], "tick");
+        assert_eq!(frame["price"], 191.0);
+
+        // 慢客户端：写超时 → 丢帧；心跳写不出去 → 静默超时后会话自己结束，
+        // 而不是把任务永久挂在 `sink.send` 上。
+        let held = tokio::time::timeout(std::time::Duration::from_secs(2), slow)
+            .await
+            .expect("慢客户端会话必须写预算/超时收口，不能挂住")
+            .expect("会话任务不 panic");
+        assert_eq!(held, vec!["AAPL".to_owned()]);
+        assert!(
+            service.dropped_frames() > 0,
+            "写不出去的帧要计入 dropped_frames（/status 可观测）"
+        );
+        drop(in_tx);
+    }
+
+    #[tokio::test]
+    async fn status_counts_connections_and_dropped_frames() {
+        let service = MarketStream::memory(config());
+        service.connection_opened();
+        service.frame_dropped(3);
+        let app = crate::router::router(state_with_stream(Some(service)));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/v1/market-data/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["connections"], 1);
+        assert_eq!(body["dropped_frames"], 3);
     }
 
     // ---- 路由单测：握手前的能力与参数校验 ----

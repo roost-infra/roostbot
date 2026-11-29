@@ -43,13 +43,24 @@ const TICK_SWEEP_MS = 30000;
 /** What a feature-off hook exposes: no prints, whatever an old socket buffered. */
 const EMPTY_PRICES: Map<string, PriceUpdate> = new Map();
 
-/** The day's figures a quote row carries; ticks do not repeat them. */
+/** The day's figures a quote row carries; ticks repeat them (same source). */
 interface SessionFigures {
   open: number | null;
   high: number | null;
   low: number | null;
   volume: number | null;
+  amount: number | null;
+  vwap: number | null;
 }
+
+const NO_FIGURES: SessionFigures = {
+  open: null,
+  high: null,
+  low: null,
+  volume: null,
+  amount: null,
+  vwap: null,
+};
 
 export interface BarData {
   time: number;
@@ -69,6 +80,10 @@ export interface PriceUpdate {
   low: number | null;
   close: number;
   volume: number;
+  /** Cumulative day turnover; null until a frame states it. */
+  amount: number | null;
+  /** Volume-weighted average price; null when the feed's units cannot be reconciled. */
+  vwap: number | null;
   /** Against the previous close; null when the quote row states none. */
   change: number | null;
   changePercent: number | null;
@@ -99,6 +114,8 @@ interface SnapshotRow {
   high?: number | null;
   low?: number | null;
   volume?: number | null;
+  amount?: number | null;
+  vwap?: number | null;
   as_of?: number | null;
 }
 
@@ -112,7 +129,14 @@ interface WsFrame {
   change?: number | null;
   change_pct?: number | null;
   previous_close?: number | null;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  volume?: number | null;
+  amount?: number | null;
+  vwap?: number | null;
   ts?: number;
+  seq?: number;
   code?: string;
   message?: string;
 }
@@ -155,8 +179,11 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
   const disabledRef = useRef(false);
   const mountedRef = useRef(true);
 
-  // Day figures per symbol (from the snapshot frame; ticks only move the price).
+  // Day figures per symbol (from the snapshot frame, refreshed by every tick).
   const sessionDataRef = useRef<Map<string, SessionFigures>>(new Map());
+  // Last applied tick seq per symbol: at-most-once still tolerates duplicates
+  // and reordering, and a stale frame must not undo a newer price.
+  const lastSeqRef = useRef<Map<string, number>>(new Map());
   // When each symbol's last print arrived, by this clock: the sweep below
   // ages prints out on it, so a skewed client clock cannot.
   const receivedAtRef = useRef<Map<string, number>>(new Map());
@@ -194,11 +221,14 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
         low: figures.low,
         close: price,
         volume: figures.volume ?? 0,
+        amount: figures.amount,
+        vwap: figures.vwap,
         change,
         changePercent,
         timestamp,
-        // v1 ticks carry no per-print volume: the forming bar keeps a zero
-        // volume so the chart's fold cannot inflate the day's total.
+        // v1 ticks carry the day's cumulative volume, not the print's own size:
+        // the forming bar keeps a zero volume so the chart's fold cannot inflate
+        // the day's total.
         barData: { time: barTime, open, high, low, close: price, volume: 0 },
       };
     },
@@ -221,6 +251,8 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
             high: num(row.high),
             low: num(row.low),
             volume: num(row.volume),
+            amount: num(row.amount),
+            vwap: num(row.vwap),
           };
           sessionDataRef.current.set(row.symbol, figures);
           const previousClose = num(row.previous_close);
@@ -245,18 +277,34 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       if (!frame.symbol) return;
       const price = num(frame.price);
       if (price == null) return;
+      // At-most-once delivery plus a server-side latest-wins merge means a tick
+      // never needs to be replayed: a seq at or below the last one we applied is
+      // a duplicate / an out-of-order frame, and applying it would move the
+      // price backwards. Seq is per shard, so it is monotonic for one symbol.
+      const seq = num(frame.seq);
+      if (seq != null) {
+        const last = lastSeqRef.current.get(frame.symbol);
+        if (last != null && seq <= last) return;
+        lastSeqRef.current.set(frame.symbol, seq);
+      }
       const now = Date.now();
       const previousClose = num(frame.previous_close);
       const change = num(frame.change) ?? (previousClose == null ? null : price - previousClose);
       const changePercent =
         num(frame.change_pct) ?? (previousClose ? ((change ?? 0) / previousClose) * 100 : null);
       const timestamp = num(frame.ts) ?? now;
-      const figures = sessionDataRef.current.get(frame.symbol) ?? {
-        open: null,
-        high: null,
-        low: null,
-        volume: null,
+      // Ticks repeat the day's figures; merge them on top of the snapshot so the
+      // header still fills when the first frame was a placeholder row.
+      const base = sessionDataRef.current.get(frame.symbol) ?? NO_FIGURES;
+      const figures: SessionFigures = {
+        open: num(frame.open) ?? base.open,
+        high: num(frame.high) ?? base.high,
+        low: num(frame.low) ?? base.low,
+        volume: num(frame.volume) ?? base.volume,
+        amount: num(frame.amount) ?? base.amount,
+        vwap: num(frame.vwap) ?? base.vwap,
       };
+      sessionDataRef.current.set(frame.symbol, figures);
       const spellings = subscribedSpellings(subscribedRef.current, frame.symbol);
       setPrices((prev) => {
         const next = new Map(prev);
@@ -362,6 +410,9 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
       if (staleTimerRef.current) clearTimeout(staleTimerRef.current);
       wsRef.current = null;
       setDataLevel(null);
+      // A new connection may see a restarted seq counter (Redis restart): the
+      // first snapshot is the authority, so seq dedupe state does not survive it.
+      lastSeqRef.current.clear();
       // A tick from a closed socket is history: the next connection is live
       // only once it delivers one of its own.
       setPrices((prev) => (prev.size ? new Map() : prev));
@@ -451,7 +502,10 @@ export default function useMarketDataWS(): UseMarketDataWSReturn {
     });
 
     if (removedSymbols.length > 0) {
-      for (const symbol of removedSymbols) sessionDataRef.current.delete(symbol);
+      for (const symbol of removedSymbols) {
+        sessionDataRef.current.delete(symbol);
+        lastSeqRef.current.delete(symbol);
+      }
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ action: 'unsubscribe', symbols: removedSymbols }));
       }

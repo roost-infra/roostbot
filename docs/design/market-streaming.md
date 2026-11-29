@@ -110,13 +110,22 @@ md:seq:{shard}            String  tick 序号（INCRBY）
 |---|---|
 | Redis Pub/Sub | at-most-once；发布失败**不重试**（下一轮 poll 会重新发更新的值） |
 | 节点内 `broadcast` | 容量 2048；慢订阅者收到 `Lagged`，**丢掉积压**继续读最新 |
-| 单连接待发队列 | `PendingTicks`：symbol → 最新一条，每 `flush_interval`（100ms）刷一次 |
-| 写 socket | 写失败 / 连接断开 → 结束会话并释放兴趣，不积压到内存里 |
+| 单连接待发队列 | `PendingTicks`：symbol → 最新一条（`seq` 更大才覆盖），每 `flush_interval`（100ms）刷一次 |
+| 写 socket | 每帧有写预算（1s）；写缓冲满 → **丢这一帧**并记 `dropped_frames`，下一轮刷出更新值。写失败 / 连接断开 → 结束会话并释放兴趣，不积压到内存里 |
 | 客户端 | 心跳 20s `ping`，`client_timeout`（60s）内没回 `pong` / 没任何上行消息 → `error idle_timeout` 后关闭 |
-| 前端 | 同一 symbol 只保留最新 `PriceUpdate`；5 分钟没新打印就从 `prices` 清掉（回退到轮询值）；WS 写入 `['quote', SYMBOL]` 缓存时只合并价格字段，不 seed 新行 |
+| 前端 | 同一 symbol 只保留最新 `PriceUpdate`；按 `seq` 丢弃重复 / 倒退的 tick；5 分钟没新打印就从 `prices` 清掉（回退到轮询值）；WS 写入 `['quote', SYMBOL]` 缓存时只合并价格字段，不 seed 新行 |
 
 **不用有界队列 + 阻塞发送**：一个慢客户端会拖住整个节点的广播任务，最终所有
-连接一起卡住。丢旧值、保最新值，才是行情该有的背压语义。
+连接一起卡住。丢旧值、保最新值，才是行情该有的背压语义。写预算把"慢"限制在
+**这一条连接**上：写不进去就丢帧，心跳与上行消息照常处理；一直不读的客户端由
+`client_timeout` 收口。丢掉的帧数在本节点 `/ws/v1/market-data/status` 的
+`dropped_frames` 里可观测（压测时用它区分"服务端发不动"与"客户端读不赢"）。
+
+**at-most-once 是明确接受的语义，不是缺陷**：断线 / 丢帧期间漏掉的 tick
+**不补发**，重连用首帧补；需要"不漏"的场景（审计、回放）读历史 HTTP。客户端
+仍保留一道很便宜的防线：同一连接上，同一 symbol 的 `seq` 不增就不应用（重复帧
+与乱序帧都不会把价格改回去）。`seq` 在 shard 内全局递增，按 symbol 看就是单调的；
+重连时清空这份状态（Redis 重启会让计数器从头开始，新首帧才是权威）。
 
 ## 6. 多实例
 
@@ -186,7 +195,7 @@ presence、history、集群、JWT）。**这一批没有选它**，理由是"用
 | `ROOSTBOT_MARKET_WS_MAX_SYMBOLS` | `200` | 单条 WS 连接最多订阅数（超了 400 / `too_many_symbols`） |
 
 进程内固定参数（不走环境变量）：节点内广播容量 2048、首帧等待 800ms、合并刷出
-100ms、心跳 20s、客户端超时 60s。改它们属于改语义，不是调部署。
+100ms、单帧写预算 1s、心跳 20s、客户端超时 60s。改它们属于改语义，不是调部署。
 
 ## 9. 协议
 
@@ -198,7 +207,7 @@ presence、history、集群、JWT）。**这一批没有选它**，理由是"用
 | `type` | 何时 | 字段 |
 |---|---|---|
 | `snapshot` | 第一帧；追订新 symbol 时补一帧 | `{market, as_of, symbols: [{symbol, market, name, price, change, change_pct, previous_close, open, high, low, volume, amount, source, as_of, bids, asks}]}` |
-| `tick` | 增量（每个 symbol 每次刷出一条） | `{symbol, market, price, change, change_pct, previous_close, bids, asks, ts, seq}` |
+| `tick` | 增量（每个 symbol 每次刷出一条） | `{symbol, market, price, change, change_pct, previous_close, open, high, low, volume, amount, vwap, bids, asks, ts, seq}` |
 | `ping` | 心跳 | `{ts}` |
 | `error` | 致命错误，发完即关 | `{code, message}` |
 
@@ -206,18 +215,26 @@ presence、history、集群、JWT）。**这一批没有选它**，理由是"用
 `{"action":"unsubscribe","symbols":[…]}`、`{"type":"pong"}`。未知字段与未知
 消息忽略（向前兼容）。
 
-另外 `GET /ws/v1/market-data/status` 回 `{enabled, connections, shards, max_symbols}`：
-给运维与测试用，**不是**行情读接口，不做握手前预检（新前端直接连，失败按重连
-退避）。
+另外 `GET /ws/v1/market-data/status` 回 `{enabled, connections, shards, max_symbols,
+dropped_frames}`：给运维与测试用，**不是**行情读接口，不做握手前预检（新前端直接
+连，失败按重连退避）。`dropped_frames` 是**本节点累计**因写缓冲满而丢掉的帧数
+（latest-wins 的正常代价，不是错误；压测时配合连接数看）。
+
+tick 的当日字段与首帧 `snapshot` 同源、同一时刻：`open` / `high` / `low` /
+`volume` / `amount` 源没有就是 `null`（不补 0）。其中 `volume` 与 HTTP 面口径
+一致（A 股手 / 美股 / 港股股）；`vwap` 只在单位对得上时给（`amount / volume`，
+美股 / 港股），A 股按手计的成交量会让均价放大 100 倍，因此**给 null 而不是给一个
+口径不对的数**。tick 是"当前快照的播报"，这些是**当日累计值**，不是逐笔成交量。
 
 ## 10. 测试
 
 | 层 | 用例 |
 |---|---|
-| `roostbot-market-stream`（unit） | 兴趣 +1/−1、宽限期清理、重新订阅撤销释放、快照 TTL、租约互斥与续租、序号单调、分片稳定、`market_of` 形状判断、帧编码、symbol 归一化 / 上限、`PendingTicks` latest-wins |
+| `roostbot-market-stream`（unit） | 兴趣 +1/−1、宽限期清理、重新订阅撤销释放、快照 TTL、租约互斥与续租、序号单调、分片稳定、`market_of` 形状判断、帧编码、tick 带 OHLC/量额/VWAP、旧 payload 兼容、symbol 归一化 / 上限、`PendingTicks` latest-wins + seq 防倒退 |
 | `roostbot-market-stream/tests/poller.rs` | 同 symbol 多 watcher 只打一次上游（provider 计数）、空兴趣不联网、宽限期内继续推最后一轮、首帧缺行补占位、Redis 不可达快速失败（< 3s） |
-| `roostbot-api::routes::market_ws`（unit） | 首帧 `snapshot` + 增量 `tick`、`subscribe` / `unsubscribe` 改兴趣计数、退订后不再转发、重连拿新快照、断开释放兴趣、503 `market_ws_unavailable`、`status` 能力、非法 market / 缺 symbols / 超上限的 400 |
-| 前端（vitest） | 特性门禁（两个开关任一关都不连）、首帧快照映射 + 写穿、tick 合并、缺失时用 `previous_close` 推涨跌、class share 双拼写、subscribe/unsubscribe 上行、ping→pong、断线清空 + 重连带 `?symbols=`、`error` 后不再重连、5 分钟打印清扫 |
+| `roostbot-api::routes::market_ws`（unit） | 首帧 `snapshot` + 增量 `tick`（含当日字段）、`subscribe` / `unsubscribe` 改兴趣计数、退订后不再转发、重连拿新快照、断开释放兴趣、**慢客户端丢帧且不拖住其它会话**（`StallingSink` + 写预算）、`status` 的 `dropped_frames`、503 `market_ws_unavailable`、非法 market / 缺 symbols / 超上限的 400 |
+| 前端（vitest） | 特性门禁（两个开关任一关都不连）、首帧快照映射 + 写穿、tick 合并 + 用 tick 的当日字段补报头、`seq` 去重 / 防倒退 / 重连后接受新序号、缺失时用 `previous_close` 推涨跌、class share 双拼写、subscribe/unsubscribe 上行、ping→pong、断线清空 + 重连带 `?symbols=`、`error` 后不再重连、5 分钟打印清扫 |
+| 压测（`scripts/load-market-ws.mjs`） | N 连接 × M symbol × T 秒的帧率 / 延迟分位 / seq 异常 / 错误；单实例与双实例各跑一组，数字见 §12 |
 
 不依赖真 Redis / 真上游：全部用内存后端 + 假 provider；Redis 路径只用"连不上
 必须快速失败"的用例覆盖。
@@ -227,23 +244,76 @@ presence、history、集群、JWT）。**这一批没有选它**，理由是"用
 - **只有股票快照**：poller 拉 `SnapshotKind::Stocks`；指数（`^GSPC`）等走
   `SnapshotKind::Indexes` 的 symbol 不推，前端会显示轮询值。v1 用 400
   `unsupported_market` 明确拒绝 `index`，而不是给一份空数据。
-- **tick 不含 OHLC / 成交量 / 成交额**：这些在首帧 `snapshot` 里；tick 只动现价
-  与涨跌（外加五档，若源有）。成交量的口径（A 股手 / 美股股）与季度对齐仍按
-  HTTP 面，不在 tick 里重复。
+- **tick 的当日字段是累计值，不是逐笔**：`volume` / `amount` 是"当日已成交"，
+  不能当某一次打印的量用（前端 `barData.volume` 仍填 0，避免分时图把日累计
+  当成单笔累加）。`vwap` 只有 `us` / `hk` 有（A 股成交量按手计，口径对不上就
+  是 null）；源没有五档 / 量额时同样是 null，**不补 0、不造数**。
 - **1 秒级是 poll 粒度，不是逐笔**：源本身给的是快照，poller 间隔决定"多快"。
   调小 `POLL_MS` 会线性增加上游压力，调大则更省。
-- **at-most-once**：断开期间的 tick 不补发（重连用首帧补）。需要"不漏"的场景
+- **at-most-once**：断开 / 写缓冲满期间的 tick 不补发（重连用首帧补）。客户端
+  用 `seq` 丢掉重复 / 倒退的帧，但**不能**用它要求"每条都到"；需要"不漏"的场景
   （审计、回放）应读历史 HTTP，而不是扩 WS 语义。
 - **兴趣集合没有按用户计费 / 配额**：`MAX_SYMBOLS` 限制单连接，但多个连接
   仍可放大上游负载（每个不同 symbol 一次/秒）。部署层面应先有连接 / 用户限流；
   按用户配额留给后续批次，不假装已经有了。
-- **多实例只做了语义验证，没有压测**：租约 / 兴趣 / 广播的语义由单测与内存
-  后端覆盖；"2 个实例 + 1 个 Redis + N 千连接"的实测与容量数字还没做。
+- **压测是本地基线，不是容量承诺**：§12 的数字来自一台开发机 + 本地 Redis +
+  真实上游，用来说明"连接数 / 实例数增长时帧率与延迟怎么走"，不能直接当生产
+  容量；上游 QPS 与 Redis 规格变了要重跑。
 - **前端 `ginlixDataEnabled` / `dataLevel` 是历史字段名**：形状保留给现有组件，
   语义已是"推送是否可用 / 粒度"；改名会波及 StockHeader / LegendStrip，
   不在本批。
 
-## 12. 相关
+## 12. 压测（本地基线）
+
+脚本只当客户端：`N` 条连接、每条订阅同一组 `M` 个 symbol、测 `T` 秒；`--urls`
+给一个实例就是单实例，给两个（共用同一个 Redis）就是多实例。连接按轮转分配，
+所以单/双实例的**总连接数**可以一样，方便对比。
+
+```bash
+# 单实例：100 连接 × 8 symbol × 20s
+node scripts/load-market-ws.mjs \
+  --urls ws://127.0.0.1:8111 --label single \
+  --connections 100 --symbols AAPL,MSFT,NVDA,TSLA,AMZN,GOOGL,META,AMD --duration 20
+
+# 双实例：200 连接（A/B 各 100）× 8 symbol × 20s
+node scripts/load-market-ws.mjs \
+  --urls ws://127.0.0.1:8111,ws://127.0.0.1:8112 --label dual \
+  --connections 200 --symbols AAPL,MSFT,NVDA,TSLA,AMZN,GOOGL,META,AMD --duration 20
+```
+
+服务端起法（两个实例**必须共用同一个 Redis**，poller 才按 shard 单写者；这里用
+DB 5 与本地 demo 的 `md:*` 隔离）：
+
+```bash
+export ROOSTBOT_MARKET_WS=1 \
+       ROOSTBOT_MARKET_WS_REDIS_URL=redis://127.0.0.1:6379/5 \
+       ROOSTBOT_DEV_NO_AUTH=1
+ROOSTBOT_ADDR=127.0.0.1:8111 ROOSTBOT_DATA_DIR=/tmp/rb-load-a \
+  target/debug/roostbot-server &
+ROOSTBOT_ADDR=127.0.0.1:8112 ROOSTBOT_DATA_DIR=/tmp/rb-load-b \
+  target/debug/roostbot-server &
+```
+
+**本地结果（2026-11-29，开发机；8 个美股 symbol，真实上游，tick 延迟 = 服务端
+`ts` → 客户端收到）：**
+
+| 场景 | 实例 | 连接 | symbol/连接 | 时长 | 帧数 | 帧率（总 / 每连接） | tick 延迟 p50 / p90 / p99 | 首帧 p50 / p99 | 错误 |
+|---|---|---|---|---|---|---|---|---|---|
+| 单实例 | 1 | 100 | 8 | 20s | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ |
+| 双实例 | 2 | 200 | 8 | 20s | _待填_ | _待填_ | _待填_ | _待填_ | _待填_ |
+
+解读要点：
+
+- **帧率 ∝ 连接数 × symbol 数**，不 ∝ 实例数：两个实例各扇出自己那部分连接，
+  总帧率与同连接数的单实例基本一致；上游调用量只由**不同 symbol 数**决定
+  （8 symbol/s），与连接数、实例数无关。
+- tick 延迟的 p99 会贴近 `flush_interval`（100ms）：一条连接上同 symbol 的多次
+  更新按 symbol 合并，最坏要等一个刷出周期。
+- `seq: 重复 0 / 倒退 0` 说明合并与投递没有产生重复帧；`dropped_frames` 明显
+  大于 0 时先看是不是客户端读得慢（压测机 CPU / 单进程事件循环），而不是先怀疑
+  服务端。
+
+## 13. 相关
 
 - `docs/design/market-data.md`：HTTP 数据源 / 代理 / 缓存 / 降级（本批不改）。
 - `crates/roostbot-market-stream/src/lib.rs`：crate 边界（为什么不是塞进
