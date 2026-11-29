@@ -247,10 +247,13 @@ pub async fn known_surface(
         .list_servers(workspace_id)
         .await
         .map_err(catalog_error)?;
+    let mut snapshot_keys = Vec::with_capacity(rows.len());
     for row in rows {
-        surface.servers.insert(row.name);
+        surface.servers.insert(row.name.clone());
+        snapshot_keys.push(McpServerKey::workspace(workspace_id, row.name));
     }
-    // 继承来的用户级 server。
+    // 与 direct catalog 一样，同名 server 优先使用工作区来源。校验还包含禁用行，
+    // 以便提前配置。这些行也只读自己的快照，不借用同名用户级 server 的快照。
     let rows = state
         .stores
         .mcp_user
@@ -258,7 +261,9 @@ pub async fn known_surface(
         .await
         .map_err(catalog_error)?;
     for row in rows {
-        surface.servers.insert(row.name);
+        if surface.servers.insert(row.name.clone()) {
+            snapshot_keys.push(McpServerKey::user(owner, row.name));
+        }
     }
     // 内置浏览器 server（部署配了端点、能力开关打开时才有）。
     if let Some(builtin) = crate::browser::browser_mcp_entry_for(state) {
@@ -277,20 +282,23 @@ pub async fn known_surface(
                 .map(|pack| pack.name.clone()),
         );
     }
-    // 快照里的工具 → `<server>__<tool>`（与注册时的拼写逐字一致）。
-    //
-    // 作用域按 server 的来源试两次（工作区优先，再退到用户级）。两层都没同步过时
-    // `synced` 为 false——那就只校验形状（见 `KnownSurface::knows_tool`）。
-    let servers: Vec<String> = surface.servers.iter().cloned().collect();
-    for server in servers {
-        let (names, synced) = server_snapshot(state, workspace_id, owner, &server).await;
-        if synced {
-            surface.synced_servers.insert(server.clone());
-        }
-        for tool in names {
-            surface
-                .tools
-                .insert(crate::mcp_direct::direct_tool_name(&server, &tool));
+    // 只读选中来源的存储快照。尚未同步或读取失败时仍只校验形状，
+    // 不用另一个作用域的快照替代。
+    for key in snapshot_keys {
+        match state.stores.mcp_snapshots.snapshot(&key).await {
+            Ok(snapshot) if snapshot.is_synced() => {
+                surface.synced_servers.insert(key.name().to_owned());
+                surface.tools.extend(
+                    snapshot
+                        .tools
+                        .into_iter()
+                        .map(|tool| crate::mcp_direct::direct_tool_name(key.name(), &tool.name)),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%key, error = %err, "读 MCP 工具快照失败；未知名校验按未同步处理");
+            }
         }
     }
     Ok(surface)
@@ -307,36 +315,6 @@ fn catalog_error(err: roostbot_store::McpStoreError) -> ApiError {
         }
         other => ApiError::Internal(format!("读 MCP server 目录失败: {other}")),
     }
-}
-
-/// 一个 server 快照里的工具名 + 是否已同步过。
-///
-/// 工作区作用域优先，再退到用户级（继承来的 server 快照存在用户作用域）。快照读
-/// 失败按"未同步"处理并 WARN：此时只校验形状，不让一次读抖动把合法配置挡在门外。
-async fn server_snapshot(
-    state: &AppState,
-    workspace_id: WorkspaceId,
-    owner: &str,
-    server: &str,
-) -> (Vec<String>, bool) {
-    for key in [
-        McpServerKey::workspace(workspace_id, server),
-        McpServerKey::user(owner, server),
-    ] {
-        match state.stores.mcp_snapshots.snapshot(&key).await {
-            Ok(snapshot) if snapshot.is_synced() => {
-                return (
-                    snapshot.tools.into_iter().map(|tool| tool.name).collect(),
-                    true,
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(%key, error = %err, "读 MCP 工具快照失败；未知名校验按未同步处理");
-            }
-        }
-    }
-    (Vec::new(), false)
 }
 
 /// 写入前的强校验：未知名 / 黑白名单冲突 → 400（`detail.code` 稳定）。

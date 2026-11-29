@@ -2088,6 +2088,8 @@ mod tests {
             .into_iter()
             .filter(|text| text.starts_with(crate::runtime_context::STAMP_MARKER))
             .collect()
+    }
+
     /// issue #193 / ADR 0032：工作区工具面配置**在下一回合**生效。
     ///
     /// 断言的是模型真正收到的 `tools`（不是 registry 的内部状态）——验收口径就是

@@ -2421,6 +2421,11 @@ mod tests {
         let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "shared__ping");
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read inherited catalog");
+        assert!(known.synced_servers.contains("shared"));
+        assert!(known.tools.contains("shared__ping"));
 
         // 同名的工作区级 server 覆盖它（更具体的作用域胜出）。
         let workspace_key = add_server(
@@ -2429,6 +2434,21 @@ mod tests {
             server_draft("shared", McpTransport::Http, Some("http://127.0.0.1:9/ws")),
         )
         .await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
+        assert!(surface.specs().is_empty());
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read unsynced workspace catalog");
+        assert!(known.servers.contains("shared"));
+        assert!(!known.synced_servers.contains("shared"));
+        assert!(!known.tools.contains("shared__ping"));
+        let mut settings = roostbot_protocol::tool_surface::WorkspaceToolSettings {
+            disabled_tools: vec!["shared__pong".to_owned()],
+            ..Default::default()
+        };
+        crate::tool_surface::validate(&mut settings, &known)
+            .expect("an unsynced workspace server allows preconfiguration");
+
         set_tools(
             &state,
             &workspace_key,
@@ -2439,6 +2459,12 @@ mod tests {
         let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let names: Vec<String> = surface.specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(names, vec!["shared__pong"]);
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read synced workspace catalog");
+        assert!(known.synced_servers.contains("shared"));
+        assert!(known.tools.contains("shared__pong"));
+        assert!(!known.tools.contains("shared__ping"));
     }
 
     /// 13) 错误 code / 状态码是稳定契约。
