@@ -52,7 +52,9 @@ pub use repo::runs::{
 pub use repo::share_links::{NewShareLinkRow, ShareLinkRepo, ShareLinkRow, ShareLinkUpdateRow};
 pub use repo::skills::{SkillRepo, SkillRow, SkillWrite};
 pub use repo::thread_meta::{FeedbackRow, NewFeedbackRow, NewWakeupRow, ThreadMetaRepo, WakeupRow};
-pub use repo::threads::{ThreadCursor, ThreadRepo, ThreadRow};
+pub use repo::threads::{
+    ForkResult, ForkSourceRow, RewindResult, ThreadCursor, ThreadRepo, ThreadRow,
+};
 pub use repo::user_center::{
     AvatarRepo, HoldingRepo, HoldingRow, ThreadEventRepo, ThreadEventRow, WatchlistItemRow,
     WatchlistRepo, WatchlistRow,

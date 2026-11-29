@@ -10,16 +10,18 @@
 use async_trait::async_trait;
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_db::{
-    ItemRepo, NewRunWaitRow, RunRepo, RunStatusDb, RunWaitRepo, RunWaitRow, ThreadRepo,
+    ForkResult, ItemRepo, NewRunWaitRow, RewindResult, RunRepo, RunStatusDb, RunWaitRepo,
+    RunWaitRow, ThreadRepo,
 };
+use roostbot_protocol::item::ItemId;
 use roostbot_protocol::{Thread, TurnStatus};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, LatestRun, NewRunWait, PageCursor, ReapedRun, RunWait,
-    RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary,
-    ThreadUsageFacts, TurnRun,
+    DeleteOutcome, ForkOutcome, INTERRUPTED_ITEM_MESSAGE, LatestRun, NewRunWait, PageCursor,
+    ReapedRun, RewindOutcome, RunWait, RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent,
+    ThreadStats, ThreadStore, ThreadSummary, ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -375,10 +377,19 @@ impl ThreadStore for PgThreadStore {
         Ok(rows.into_iter().map(|row| thread_from_row(&row)).collect())
     }
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError> {
+        // 先锁线程行再插 run：fork / rewind 用同一把行锁，于是"检查没有 running"
+        // 与"起回合"不会交错（否则 fork 可能复制到半个回合）。
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        if !ThreadRepo::lock_live_tx(&mut tx, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            return Err(StoreError::NotFound(thread_id));
+        }
         // 权威在数据库：部分唯一索引 `runs_one_running_per_thread`。
         // 唯一冲突 = 该线程已有在跑的回合 → 409 turn_in_progress。
-        match RunRepo::start_with_id(&self.pool, run_id, thread_id, None).await {
-            Ok(()) => Ok(()),
+        match RunRepo::start_with_id_tx(&mut tx, run_id, thread_id, None).await {
+            Ok(()) => tx.commit().await.map_err(|err| db_error(&err)),
             Err(err) if is_unique_violation(&err) => {
                 Err(StoreError::Conflict("该线程已有在跑的回合".to_owned()))
             }
@@ -394,8 +405,19 @@ impl ThreadStore for PgThreadStore {
         // 两种唯一冲突都翻成 Conflict，由调用方用 `retry_run_for_turn` 区分：
         // - `runs_retry_of_turn`：这个失败 turn 已经重试过（409 retry_already_started）；
         // - `runs_one_running_per_thread`：线程正忙（409 turn_in_progress）。
-        match RunRepo::start_retry_with_id(&self.pool, run_id, thread_id, retried_turn_id).await {
-            Ok(()) => Ok(()),
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        if !ThreadRepo::lock_live_tx(&mut tx, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        match RunRepo::start_retry_with_id_tx(&mut tx, run_id, thread_id, retried_turn_id).await {
+            Ok(true) => tx.commit().await.map_err(|err| db_error(&err)),
+            // 锁内复核失败：路由层检查之后、拿到线程锁之前，rewind 把这个 turn
+            // 截掉了（截断会清空对应 run 的 `turn_id`）。不能落一条引用已截掉
+            // turn 的 retry run。
+            Ok(false) => Err(StoreError::Conflict("重试的回合已被回溯截掉".to_owned())),
             Err(err) if is_unique_violation(&err) => {
                 Err(StoreError::Conflict("重试回合冲突".to_owned()))
             }
@@ -758,6 +780,60 @@ impl ThreadStore for PgThreadStore {
             item_count: u64::try_from(count).unwrap_or(0),
             last_activity_at: Some(row.updated_at).filter(|value| !value.is_empty()),
         })
+    }
+
+    async fn fork_thread(
+        &self,
+        source_thread_id: ThreadId,
+        from_item: ItemId,
+        new_thread_id: ThreadId,
+    ) -> Result<ForkOutcome, StoreError> {
+        match ThreadRepo::fork(
+            &self.pool,
+            source_thread_id,
+            from_item.as_uuid(),
+            new_thread_id,
+        )
+        .await
+        .map_err(|err| db_error(&err))?
+        {
+            ForkResult::Forked {
+                thread,
+                from_seq,
+                item_count,
+            } => Ok(ForkOutcome::Forked {
+                // 线程行来自 fork 事务里的 `insert … returning`：提交后不再读库，
+                // 避免"分叉已提交、返回路径却读失败"让调用方以为没分叉。
+                thread: Box::new(thread_from_row(&thread)),
+                from_seq: u64::try_from(from_seq).unwrap_or(0),
+                item_count: u64::try_from(item_count).unwrap_or(0),
+            }),
+            ForkResult::Busy => Ok(ForkOutcome::Busy),
+            ForkResult::ItemNotFound => Ok(ForkOutcome::ItemNotFound),
+            ForkResult::ThreadNotFound => Err(StoreError::NotFound(source_thread_id)),
+        }
+    }
+
+    async fn rewind_thread(
+        &self,
+        thread_id: ThreadId,
+        to_item: ItemId,
+    ) -> Result<RewindOutcome, StoreError> {
+        match ThreadRepo::rewind(&self.pool, thread_id, to_item.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            RewindResult::Rewound {
+                to_seq,
+                removed_items,
+            } => Ok(RewindOutcome::Rewound {
+                to_seq: u64::try_from(to_seq).unwrap_or(0),
+                removed_items: u64::try_from(removed_items).unwrap_or(0),
+            }),
+            RewindResult::Busy => Ok(RewindOutcome::Busy),
+            RewindResult::ItemNotFound => Ok(RewindOutcome::ItemNotFound),
+            RewindResult::ThreadNotFound => Err(StoreError::NotFound(thread_id)),
+        }
     }
 }
 

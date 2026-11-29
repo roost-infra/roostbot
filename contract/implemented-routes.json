@@ -349,6 +349,14 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/fork"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/rewind"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/threads/{thread_id}/turns/{turn_id}/interrupt"
   },
   {

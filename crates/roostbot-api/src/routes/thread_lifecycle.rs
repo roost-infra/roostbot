@@ -20,12 +20,12 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use chrono::{SecondsFormat, Utc};
-use roostbot_core::{RunId, ThreadId};
+use roostbot_core::{ItemId, RunId, ThreadId};
 use roostbot_protocol::item::ThreadSettings;
 use roostbot_protocol::{Thread, TurnStatus};
 use roostbot_store::{
-    DeleteOutcome, NewFeedback, NewShareLink, ShareLink, ShareLinkPatch, StoreError, ThreadCursor,
-    ThreadSummary, Wakeup,
+    DeleteOutcome, ForkOutcome, NewFeedback, NewShareLink, RewindOutcome, ShareLink,
+    ShareLinkPatch, StoreError, ThreadCursor, ThreadSummary, Wakeup,
 };
 use roostbot_tools::{CommandJob, CommandStatus};
 use serde::{Deserialize, Deserializer};
@@ -55,6 +55,14 @@ pub const ROUTES: &[Route] = &[
     }),
     route(Method::DELETE, "/api/v1/threads/{thread_id}", || {
         delete(delete_thread)
+    }),
+    // 对话分叉 / 回溯（issue #195，ADR 0033）。fork 是复制，rewind 是截断
+    // （危险操作，必须显式 confirm）。
+    route(Method::POST, "/api/v1/threads/{thread_id}/fork", || {
+        post(fork_thread)
+    }),
+    route(Method::POST, "/api/v1/threads/{thread_id}/rewind", || {
+        post(rewind_thread)
     }),
     route(
         Method::POST,
@@ -693,6 +701,154 @@ pub async fn delete_thread(
         }
         DeleteOutcome::Busy => Err(thread_busy(thread_id)),
         DeleteOutcome::NotFound => Err(thread_not_found(thread_id)),
+    }
+}
+
+// ---------------------------------------------------------------- 分叉 / 回溯
+
+/// `POST /api/v1/threads/{id}/fork?from_item=<item_id>` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct ForkQuery {
+    #[serde(default)]
+    pub from_item: Option<String>,
+}
+
+/// `POST /api/v1/threads/{id}/rewind?to_item=<item_id>` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct RewindQuery {
+    #[serde(default)]
+    pub to_item: Option<String>,
+}
+
+/// rewind 的请求体：`{"confirm": true}`。
+///
+/// 截断不可撤销，必须有一次显式确认；缺省 = 400，不把"没传"当成同意。
+#[derive(Debug, Default, Deserialize)]
+pub struct RewindBody {
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+fn parse_item_param(raw: Option<&str>, param: &str) -> Result<ItemId, ApiError> {
+    let Some(raw) = raw else {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "missing_item_id",
+            "param": param,
+            "message": format!("缺少 {param}（item id）"),
+        })));
+    };
+    raw.trim().parse::<ItemId>().map_err(|_| {
+        ApiError::bad_request_with(json!({
+            "code": "invalid_item_id",
+            "param": param,
+            "value": raw,
+        }))
+    })
+}
+
+/// `POST /api/v1/threads/{id}/fork?from_item=<item_id>`
+///
+/// 201 + `Content-Location: /api/v1/threads/{new_id}`。新线程的 items 到
+/// `from_item`（含）为止与源线程逐条一致；源线程一个字节都不改。
+///
+/// 源线程有 running run（含 park 中的父回合）→ **409 `thread_busy`**，
+/// 不留下半个新线程。`from_item` 不属于源线程 → 404 `fork_item_not_found`。
+pub async fn fork_thread(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw_thread): Path<String>,
+    Query(query): Query<ForkQuery>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_thread_id(&raw_thread)?;
+    owned_thread_id(&state, &principal, &thread_id).await?;
+    let from_item = parse_item_param(query.from_item.as_deref(), "from_item")?;
+
+    let new_thread_id = ThreadId::now();
+    let outcome = state
+        .stores
+        .thread
+        .fork_thread(thread_id, from_item, new_thread_id)
+        .await?;
+    match outcome {
+        ForkOutcome::Busy => Err(thread_busy(thread_id)),
+        ForkOutcome::ItemNotFound => Err(ApiError::not_found_with(json!({
+            "code": "fork_item_not_found",
+            "thread_id": thread_id.to_string(),
+            "item_id": from_item.to_string(),
+        }))),
+        ForkOutcome::Forked {
+            thread,
+            from_seq,
+            item_count,
+        } => {
+            let summary = ThreadSummary {
+                thread: *thread,
+                archived: false,
+                pinned: false,
+            };
+            let mut body = thread_json(&state, &principal, &summary).await?;
+            body["forked_from_thread_id"] = json!(thread_id.to_string());
+            body["forked_from_item_id"] = json!(from_item.to_string());
+            body["forked_from_seq"] = json!(from_seq);
+            body["item_count"] = json!(item_count);
+            let mut response = (StatusCode::CREATED, Json(body)).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_LOCATION,
+                HeaderValue::from_str(&format!("/api/v1/threads/{new_thread_id}"))
+                    .expect("location 是合法头值"),
+            );
+            Ok(response)
+        }
+    }
+}
+
+/// `POST /api/v1/threads/{id}/rewind?to_item=<item_id>` + `{"confirm":true}`
+///
+/// 200 `{thread_id, to_item_id, to_seq, removed_items}`。删除
+/// `seq > to_item.seq` 的 items（审计写 `thread_rewinds`），下一回合从该点继续。
+///
+/// 未确认 → 400 `rewind_confirmation_required`；有 running run → 409
+/// `thread_busy`（一条 item 都没动）；`to_item` 不属于线程 → 404
+/// `rewind_item_not_found`。
+pub async fn rewind_thread(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw_thread): Path<String>,
+    Query(query): Query<RewindQuery>,
+    body: Option<Json<RewindBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let thread_id = parse_thread_id(&raw_thread)?;
+    owned_thread_id(&state, &principal, &thread_id).await?;
+    let to_item = parse_item_param(query.to_item.as_deref(), "to_item")?;
+    if !body.is_some_and(|Json(body)| body.confirm) {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "rewind_confirmation_required",
+            "thread_id": thread_id.to_string(),
+            "message": "rewind 会永久删除该点之后的 items，请显式传 {\"confirm\": true}",
+        })));
+    }
+
+    match state
+        .stores
+        .thread
+        .rewind_thread(thread_id, to_item)
+        .await?
+    {
+        RewindOutcome::Busy => Err(thread_busy(thread_id)),
+        RewindOutcome::ItemNotFound => Err(ApiError::not_found_with(json!({
+            "code": "rewind_item_not_found",
+            "thread_id": thread_id.to_string(),
+            "item_id": to_item.to_string(),
+        }))),
+        RewindOutcome::Rewound {
+            to_seq,
+            removed_items,
+        } => Ok(Json(json!({
+            "thread_id": thread_id.to_string(),
+            "to_item_id": to_item.to_string(),
+            "to_seq": to_seq,
+            "removed_items": removed_items,
+        }))),
     }
 }
 

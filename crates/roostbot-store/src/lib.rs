@@ -131,10 +131,10 @@ pub use subagent::{
     SubAgentStatus, SubAgentStore, SubAgentStoreError,
 };
 pub use thread::{
-    DeleteOutcome, HistoryProjection, INTERRUPTED_ITEM_MESSAGE, LatestRun, MemoryThreadStore,
-    NewRunWait, PROJECTION_WINDOW_ITEMS, PgThreadStore, ProjectionPolicy, ReapedRun,
-    RetentionPolicy, RunWait, RunWaitStatus, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore,
-    ThreadSummary, TurnRun, TurnView, history_fingerprint,
+    DeleteOutcome, ForkOutcome, HistoryProjection, INTERRUPTED_ITEM_MESSAGE, LatestRun,
+    MemoryThreadStore, NewRunWait, PROJECTION_WINDOW_ITEMS, PgThreadStore, ProjectionPolicy,
+    ReapedRun, RetentionPolicy, RewindOutcome, RunWait, RunWaitStatus, ThreadCursor, ThreadEvent,
+    ThreadStats, ThreadStore, ThreadSummary, TurnRun, TurnView, history_fingerprint,
 };
 pub use thread_meta::{
     Feedback, MemoryThreadMetaStore, NewFeedback, NewWakeup, PgThreadMetaStore, ThreadMetaStore,
