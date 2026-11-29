@@ -19,8 +19,9 @@
 //! 改渲染引擎。需要动态数据（身份 / 画像 / 技能）的段才增加一个
 //! [`SegmentRenderer`] 变体——那是新能力，不是"加一段"。
 //!
-//! 渲染顺序是契约（issue #57 / #188 / #194）：**基础提示 → 记忆规则 → 引用规则 →
-//! 输出规则 → 运行时上下文 → Bot 身份 → 投资画像 → 技能清单**。拼成一条 system
+//! 渲染顺序是契约（issue #57 / #188 / #190 / #194）：**基础提示 → 记忆规则 →
+//! 引用规则 → 输出规则 → 运行时上下文 → Bot 身份 → 子代理角色 → 投资画像 →
+//! 技能清单**。拼成一条 system
 //! 是前缀缓存的前提；order 本身也进 [`registry_hash`]，顺序变了就是一次显式的
 //! 版本变化。其中「运行时上下文」是 issue #188 的**动态段**（工作区、时区规则、
 //! 记忆索引、任务目录，见 [`crate::runtime_context`]），静态的「记忆规则」仍在
@@ -53,7 +54,7 @@ pub const ROLE_SUBAGENT: &str = "subagent";
 ///
 /// 它不直接进模型上下文（否则每次发版都会破缓存），只进 [`registry_hash`]：
 /// 版本变化让"这一份 system 是哪个组合渲染的"可被观测与断言。
-pub const PROMPT_REGISTRY_VERSION: &str = "2";
+pub const PROMPT_REGISTRY_VERSION: &str = "3";
 
 /// 静态段正文：编译期嵌入，运行时不读磁盘。
 ///
@@ -144,6 +145,11 @@ pub struct PromptContext<'a> {
     /// 只含**不随回合变化**的事实；每回合的绝对时间走会话历史里单独追加的
     /// `[System context update]`，不进这条 system（否则头部每回合都要重写）。
     pub runtime: Option<&'a str>,
+    /// 子代理的角色段（issue #190）：[`render_subagent_section`] 的输出。
+    ///
+    /// 只有子代理线程有值（来源是 `settings.metadata.subagent`），普通线程为
+    /// `None` → 不注入空段，字节与引入之前一致。
+    pub subagent: Option<&'a str>,
 }
 
 /// 一个提示词段：注册表里的一行。
@@ -174,6 +180,8 @@ enum SegmentRenderer {
     Skills,
     /// 运行时上下文（issue #188）：工作区 + 时区规则 + 记忆索引 + 任务目录。
     RuntimeContext,
+    /// 子代理角色段（issue #190）：角色提示词 + 独立工作目录。
+    SubAgent,
 }
 
 impl PromptSegment {
@@ -203,6 +211,16 @@ impl PromptSegment {
             id: "investing_profile",
             roles: &[ROLE_ANALYST, ROLE_CHIEF_OF_STAFF],
             renderer: SegmentRenderer::InvestingProfile,
+        }
+    }
+
+    /// 子代理角色段（issue #190）。`roles` 为空 = 所有组合都尝试渲染，
+    /// 真正的开关是数据（`PromptContext::subagent`）：子代理线程才有这一段。
+    const fn subagent_role() -> Self {
+        Self {
+            id: "subagent_role",
+            roles: &[],
+            renderer: SegmentRenderer::SubAgent,
         }
     }
 
@@ -263,6 +281,7 @@ impl PromptSegment {
                 non_empty(context.skills).map(prepend_newline)
             }
             SegmentRenderer::RuntimeContext => non_empty(context.runtime).map(prepend_newline),
+            SegmentRenderer::SubAgent => non_empty(context.subagent).map(prepend_newline),
         }
     }
 
@@ -274,6 +293,7 @@ impl PromptSegment {
             SegmentRenderer::InvestingProfile => "fn:investing_profile",
             SegmentRenderer::Skills => "fn:skills",
             SegmentRenderer::RuntimeContext => "fn:runtime_context_data",
+            SegmentRenderer::SubAgent => "fn:subagent_role",
         }
     }
 }
@@ -293,6 +313,7 @@ pub const SEGMENTS: &[PromptSegment] = &[
     PromptSegment::template("output", &[], OUTPUT_TEMPLATE),
     PromptSegment::runtime_context(),
     PromptSegment::bot_identity(),
+    PromptSegment::subagent_role(),
     PromptSegment::investing_profile(),
     PromptSegment::skills(),
 ];
@@ -346,6 +367,22 @@ pub fn render_session(
     runtime: Option<&str>,
     skills: Option<&str>,
 ) -> String {
+    render_session_full(identity, profile, runtime, skills, None)
+}
+
+/// 同 [`render_session`]，外加 issue #190 的**子代理角色段**（角色提示词 + 独立
+/// 工作目录）。
+///
+/// 子代理线程用这个入口：段的位置固定在 Bot 身份之后、投资画像之前（见
+/// [`SEGMENTS`] 的顺序）。传 `None` 与 [`render_session`] 逐字节相同。
+#[must_use]
+pub fn render_session_full(
+    identity: Option<BotIdentity<'_>>,
+    profile: Option<&str>,
+    runtime: Option<&str>,
+    skills: Option<&str>,
+    subagent: Option<&str>,
+) -> String {
     let role = identity
         .filter(|identity| !identity.name.trim().is_empty())
         .map(|identity| identity.role.trim())
@@ -358,6 +395,7 @@ pub fn render_session(
             profile,
             skills,
             runtime,
+            subagent,
         },
     )
 }
@@ -424,6 +462,64 @@ fn render_template(template: &str) -> String {
         .replace("{{skills}}", SKILLS);
     debug_assert!(!text.contains("{{"), "模板占位符未替换: {text}");
     text
+}
+
+/// 技能白名单 + 角色预载技能（issue #190）。
+///
+/// 空白名单 = 全部已启用技能（v1 兼容语义）：此时预载是 no-op —— 往里塞名字会把
+/// "全部"意外收窄成"只有这几个"。非空白名单才追加角色声明的技能。
+#[must_use]
+pub fn merge_role_skills(
+    mut whitelist: Vec<String>,
+    role: Option<&crate::subagent_roles::RolePreset>,
+) -> Vec<String> {
+    if whitelist.is_empty() {
+        return whitelist;
+    }
+    if let Some(role) = role {
+        for skill in &role.skills {
+            if !whitelist.iter().any(|existing| existing == skill) {
+                whitelist.push(skill.clone());
+            }
+        }
+    }
+    whitelist
+}
+
+/// 子代理段（issue #190）：角色提示词 + 独立工作目录。
+///
+/// 两件事写在同一段里，是因为它们回答的是同一个问题——"这次干活你是谁、在哪儿干"：
+///
+/// - 角色：角色预设的 `role_prompt`（方法论 / 输出格式 / 禁止编造）；
+/// - 工作目录：`.subagents/<sa-xxxxxxxx>`。不给模型这个机会，它会把中间产物
+///   丢在父线程的根目录上，父子两条线的文件就混在一起了。
+///
+/// 两个都缺席 → `None`（不写空段，普通线程字节不变）。
+#[must_use]
+pub fn render_subagent_section(
+    role_prompt: Option<&str>,
+    work_dir: Option<&str>,
+) -> Option<String> {
+    let role_prompt = role_prompt.map(str::trim).filter(|text| !text.is_empty());
+    let work_dir = work_dir.map(str::trim).filter(|text| !text.is_empty());
+    if role_prompt.is_none() && work_dir.is_none() {
+        return None;
+    }
+    let mut text = String::from("## 你的角色\n");
+    if let Some(role_prompt) = role_prompt {
+        text.push_str(role_prompt);
+        if !role_prompt.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if let Some(work_dir) = work_dir {
+        text.push_str(&format!(
+            "你的工作目录是 `{work_dir}`（相对工作区根）。**文件工具的路径就是相对这个目录**的：\
+             写 `out.md` 落在 `{work_dir}/out.md`，不要再把 `{work_dir}` 前缀写一遍。\
+             中间产物与成品都放这里，不要写到工作区根目录——那是父线程的地方。\n"
+        ));
+    }
+    Some(text)
 }
 
 #[cfg(test)]
@@ -603,6 +699,56 @@ mod tests {
         assert_eq!(first, second, "同输入必须同字节（前缀缓存前提）");
     }
 
+    /// issue #190：角色段落在身份之后、画像之前；没有角色时不写空段
+    /// （普通线程的字节因此不受影响）。
+    #[test]
+    fn subagent_segment_sits_between_identity_and_profile() {
+        let role =
+            render_subagent_section(Some("你只做只读检索。"), Some(".subagents/sa-1a2b3c4d"))
+                .expect("有内容就该有这一段");
+        let text = render_session_full(
+            Some(identity("风控分析师", "analyst", "先问仓位")),
+            Some("## 用户投资画像\n- 风险偏好：稳健\n"),
+            None,
+            Some("- review: 审代码"),
+            Some(&role),
+        );
+        let identity_at = text.find("你的身份：风控分析师").expect("身份在");
+        let role_at = text.find("## 你的角色").expect("角色在");
+        let profile_at = text.find("## 用户投资画像").expect("画像在");
+        let skills_at = text.find("- review: 审代码").expect("技能在");
+        assert!(
+            identity_at < role_at && role_at < profile_at && profile_at < skills_at,
+            "顺序必须是 身份 → 子代理角色 → 画像 → 技能清单"
+        );
+    }
+
+    /// issue #190 第 5 条：子代理段要同时说清"你是谁"和"在哪儿干"。
+    #[test]
+    fn subagent_section_mentions_role_and_work_dir() {
+        let section =
+            render_subagent_section(Some("只做只读检索。"), Some(".subagents/sa-1a2b3c4d"))
+                .expect("有内容就该有这一段");
+        assert!(section.starts_with("## 你的角色"));
+        assert!(section.contains("只做只读检索。"));
+        assert!(section.contains(".subagents/sa-1a2b3c4d"));
+        assert!(section.contains("不要写到工作区根目录"));
+    }
+
+    #[test]
+    fn subagent_section_is_absent_when_both_parts_are_empty() {
+        assert!(render_subagent_section(None, None).is_none());
+        assert!(render_subagent_section(Some("   "), Some("")).is_none());
+        // 只有目录也要有这一段：目录本身就是"在哪儿干"的事实。
+        let dir_only = render_subagent_section(None, Some(".subagents/sa-1")).expect("目录在");
+        assert!(dir_only.contains(".subagents/sa-1"));
+        // 没有子代理段时，完整渲染与旧入口逐字节一致。
+        assert_eq!(
+            render_session_full(None, None, None, Some("- a: b"), None),
+            render_session(None, None, None, Some("- a: b"))
+        );
+    }
+
     /// 验收：同一 bot 换 role，参与拼接的段组合不同。
     #[test]
     fn roles_compose_different_segments() {
@@ -671,6 +817,7 @@ mod tests {
             profile: Some(profile),
             skills: Some("- review: 审代码"),
             runtime: None,
+            subagent: None,
         };
         let unknown = render_for_role("researcher", context);
         let analyst = render_with_profile(
@@ -698,6 +845,7 @@ mod tests {
                 "output",
                 "runtime_context_data",
                 "bot_identity",
+                "subagent_role",
                 "investing_profile",
                 "skills",
             ]
@@ -712,13 +860,19 @@ mod tests {
             Some(identity("风控分析师", "analyst", "先问仓位")),
             Some("## 用户投资画像\n- 风险偏好：稳健\n"),
             Some(runtime),
-            Some("- review: 审代码"),
+            // 真实调用方传的是 `skills_prompt::render_skills` 的输出，它**自带**
+            // `## Available Skills` 标题（见 `SegmentRenderer::Skills` 的注释：
+            // 这一层不再套标题）。原来这里传的是裸清单，于是下面"清单在"那条
+            // 断言必然 panic —— 是 #188 带进来的、在 main 上就红的断言。
+            Some("## Available Skills\n- review: 审代码\n"),
         );
         assert!(text.starts_with(&base()));
         let runtime_at = text.find("## 当前工作区").expect("运行时上下文在");
         let identity_at = text.find("你的身份：").expect("身份在");
         let profile_at = text.find("## 用户投资画像").expect("画像在");
-        let skills_at = text.find("## Available Skills").expect("清单在");
+        // 技能段只把清单正文拼进来（`## Available Skills` 标题由
+        // `render_skills_prompt` 自己带），所以这里认传给它的正文。
+        let skills_at = text.find("- review: 审代码").expect("清单在");
         assert!(
             runtime_at < identity_at && identity_at < profile_at && profile_at < skills_at,
             "顺序必须是 运行时上下文 → 身份 → 画像 → 技能清单"
@@ -780,6 +934,7 @@ mod tests {
             profile: Some("## 画像\n"),
             skills: Some("- a: b"),
             runtime: None,
+            subagent: None,
         };
         let text = render_for_role(ROLE_ANALYST, present);
         assert!(text.starts_with(&base()));

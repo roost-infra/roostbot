@@ -12,7 +12,8 @@ pub use pool::{DbError, connect, migrate};
 pub use repo::approvals::{ApprovalRepo, ApprovalRow, NewApprovalRow};
 pub use repo::artifacts::{
     AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentMessageRow, CommentRow,
-    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, VersionRow,
+    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, QueuedCommentRow,
+    VersionRow,
 };
 pub use repo::automations::{
     AUTOMATION_FIRE_JOB, AutomationRepo, AutomationRow, AutomationUpdateRow, ExecutionRow,
@@ -32,6 +33,7 @@ pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrat
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
 pub use repo::market::{LimitPoolDbRow, MarketCacheRow, MarketRepo, SentimentDbRow};
+pub use repo::orders::{NewOrderAttemptRow, OrderAttemptRow, OrderListFilter, OrderRepo};
 pub use repo::plugins::{
     ContentDeskRepo, ContentDeskRow, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo,
     PluginRow, PluginUpdateRow,

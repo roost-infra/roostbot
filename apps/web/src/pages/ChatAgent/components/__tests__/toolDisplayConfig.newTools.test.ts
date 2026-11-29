@@ -43,6 +43,8 @@ const TOOLS = [
   'post_to_room',
   'draw_chart_annotation',
   'manage_chart_annotations',
+  'show_widget',
+  'get_preview_url',
 ] as const;
 
 const tIdentity = ((key: string) => key) as unknown as TFn;
@@ -72,6 +74,35 @@ describe('new tool cards: labels, icons and translations', () => {
     expect(typeof catalog(zhCN, key)).toBe('string');
     expect(catalog(enUS, key)).not.toBe('');
     expect(catalog(zhCN, key)).not.toBe('');
+  });
+});
+
+/**
+ * The two deliverables were renamed from camel to snake case (#184). A thread
+ * recorded before the rename replays under the old spelling, and must read
+ * exactly as a new one does — same label, same icon, same running line — rather
+ * than falling back to the raw tool name.
+ */
+describe('the pre-rename spellings read as the new ones', () => {
+  const RENAMED = [
+    ['show_widget', 'ShowWidget'],
+    ['get_preview_url', 'GetPreviewUrl'],
+  ] as const;
+
+  it.each(RENAMED)('%s and %s share one entry', (snake, camel) => {
+    expect(TOOL_DISPLAY_CONFIG[camel]).toEqual(TOOL_DISPLAY_CONFIG[snake]);
+    expect(getDisplayName(camel)).toBe(getDisplayName(snake));
+    expect(getToolIcon(camel)).toBe(getToolIcon(snake));
+  });
+
+  it('names the widget by its title and the app by its port', () => {
+    expect(getCompletedSummary('show_widget', { args: { title: 'Revenue mix' } })).toBe('Revenue mix');
+    expect(getCompletedSummary('show_widget', { args: { html: '<p>hi</p>' } })).toBeNull();
+    expect(getCompletedSummary('get_preview_url', { args: { port: 5173, title: 'Timeline' } })).toBe('Timeline');
+    expect(getCompletedSummary('get_preview_url', { args: { port: 5173, path: '/app.html' } })).toBe(':5173/app.html');
+    // A path that is not rooted is named by its last segment, like every other
+    // path pill.
+    expect(getCompletedSummary('get_preview_url', { args: { port: 5173, path: 'dist/app.html' } })).toBe(':5173/app.html');
   });
 });
 

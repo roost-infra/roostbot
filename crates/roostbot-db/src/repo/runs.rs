@@ -323,6 +323,16 @@ impl RunRepo {
             .await
     }
 
+    /// run → thread 归属。帧 / 事件流的归属校验用它（**不要**拿调用方传的
+    /// `thread_id` 反过来证明 run 属于那个线程）。
+    pub async fn thread_of(pool: &PgPool, run_id: RunId) -> Result<Option<ThreadId>, sqlx::Error> {
+        let row: Option<(uuid::Uuid,)> = sqlx::query_as("select thread_id from runs where id = $1")
+            .bind(run_id.as_uuid())
+            .fetch_optional(pool)
+            .await?;
+        Ok(row.map(|(thread_id,)| ThreadId::from_uuid(thread_id)))
+    }
+
     /// 按 `(thread_id, turn_id)` 反查 run。interrupt / status 依赖这一条。
     pub async fn run_for_turn(
         pool: &PgPool,

@@ -6,7 +6,7 @@
 //! 这条上限也成立（不是进程内的计数器）。
 
 use async_trait::async_trait;
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, SubAgentReport, ThreadId, TurnId};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -75,6 +75,52 @@ fn record_from_row(row: SubAgentRow) -> Result<SubAgentRecord, StoreError> {
 
 fn db_error(err: &sqlx::Error) -> StoreError {
     StoreError::Unavailable(err.to_string())
+}
+
+/// 断点的读列（与迁移 `0051_subagent_checkpoint.sql` 一致）。
+const CHECKPOINT_COLUMNS: &str = "name, turn_id, item_seq, artifacts, report, goal, constraints, \
+     to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at";
+
+#[derive(Debug, sqlx::FromRow)]
+struct CheckpointRow {
+    name: String,
+    turn_id: Option<Uuid>,
+    item_seq: i64,
+    artifacts: serde_json::Value,
+    report: Option<serde_json::Value>,
+    goal: Option<String>,
+    constraints: serde_json::Value,
+    updated_at: String,
+}
+
+fn json_strings(values: &[String]) -> serde_json::Value {
+    serde_json::to_value(values).unwrap_or_else(|_| serde_json::json!([]))
+}
+
+fn strings_from_json(value: &serde_json::Value) -> Vec<String> {
+    serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+/// 行 → 断点。坏 jsonb 按空处理（读路径不该 500，见 `skill/pg.rs` 的同一条规则）；
+/// 只有 `report` 例外：它整份是模型给的载荷，损坏时报"存储不可用"而不是悄悄丢掉。
+fn checkpoint_from_row(row: CheckpointRow) -> Result<SubAgentCheckpoint, StoreError> {
+    let report =
+        match row.report {
+            Some(value) => Some(serde_json::from_value::<SubAgentReport>(value).map_err(
+                |err| StoreError::Unavailable(format!("subagent_checkpoints.report 损坏: {err}")),
+            )?),
+            None => None,
+        };
+    Ok(SubAgentCheckpoint {
+        name: row.name,
+        turn_id: row.turn_id.map(TurnId::from_uuid),
+        item_seq: row.item_seq,
+        artifacts: strings_from_json(&row.artifacts),
+        report,
+        goal: row.goal,
+        constraints: strings_from_json(&row.constraints),
+        updated_at: row.updated_at,
+    })
 }
 
 fn unique_violation(err: &sqlx::Error) -> bool {
@@ -241,6 +287,16 @@ impl SubAgentStore for PgSubAgentStore {
                     limit: max_concurrency,
                 });
             };
+            // `summary` 与断点里的 `report` 一起清：它们是**上一回合**的收口事实。
+            // 不清的话，这一回合没主动 `report_to` 时会继续把上一回合的结论当本回合的。
+            //
+            // 两条语句在**同一个事务**里：登记行已经变成 `running`、断点却还留着上一回合
+            // 的报告，就是一个"新回合已经开跑、父代理念到的却是旧结论"的中间态。要么
+            // 一起生效，要么一起回滚。
+            let mut tx = match self.pool.begin().await {
+                Ok(tx) => tx,
+                Err(err) => return Err(SubAgentStoreError::Store(db_error(&err))),
+            };
             let updated = sqlx::query(
                 "update subagents set status = 'running', slot = $2, run_id = $3, \
                  turn_id = $4, summary = null, updated_at = now() \
@@ -250,17 +306,33 @@ impl SubAgentStore for PgSubAgentStore {
             .bind(i32::try_from(slot).unwrap_or(i32::MAX))
             .bind(run_id.as_uuid())
             .bind(turn_id.as_uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
             match updated {
                 Ok(result) if result.rows_affected() > 0 => {
+                    // 新回合开始：清掉上一回合的结案报告（与 memory 实现同语义）。
+                    // 故意**不**清 goal / constraints —— 那是任务契约，跨回合有效。
+                    if let Err(err) = sqlx::query(
+                        "update subagent_checkpoints \
+                         set report = null, artifacts = '[]'::jsonb, updated_at = now() \
+                         where name = $1",
+                    )
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await
+                    {
+                        return Err(SubAgentStoreError::Store(db_error(&err)));
+                    }
+                    if let Err(err) = tx.commit().await {
+                        return Err(SubAgentStoreError::Store(db_error(&err)));
+                    }
                     return self
                         .load_row(name)
                         .await
                         .map_err(SubAgentStoreError::Store)?
                         .ok_or_else(|| SubAgentStoreError::NotFound(name.to_owned()));
                 }
-                // 行被并发改成了 running：按"仍在跑"回答。
+                // 行被并发改成了 running：按"仍在跑"回答（事务回滚，什么都没改）。
                 Ok(_) => return Err(SubAgentStoreError::Running(name.to_owned())),
                 Err(err) if unique_violation(&err) => {}
                 Err(err) => return Err(SubAgentStoreError::Store(db_error(&err))),
@@ -297,5 +369,62 @@ impl SubAgentStore for PgSubAgentStore {
             .await
             .map_err(|err| db_error(&err))?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn checkpoint(&self, name: &str) -> Result<Option<SubAgentCheckpoint>, StoreError> {
+        let row = sqlx::query_as::<_, CheckpointRow>(&format!(
+            "select {CHECKPOINT_COLUMNS} from subagent_checkpoints where name = $1"
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        row.map(checkpoint_from_row).transpose()
+    }
+
+    async fn save_checkpoint(
+        &self,
+        name: &str,
+        write: CheckpointWrite<'_>,
+    ) -> Result<SubAgentCheckpoint, StoreError> {
+        // 一行一条 SQL：`insert … on conflict do update` 让"建断点"与"patch 断点"
+        // 合成同一个语句，调用方不需要先问"有没有行"。
+        //
+        // 每一列都是 `coalesce($n, 列)`：`$n` 为 null = 不动这一列。这正是三个
+        // 写入者（报告 / 水位 / 目标）互不覆盖的实现。
+        let artifacts = write.artifacts.map(json_strings);
+        let constraints = write.constraints.map(json_strings);
+        let report = write
+            .report
+            .map(|report| serde_json::to_value(report).unwrap_or(serde_json::Value::Null));
+        sqlx::query(
+            "insert into subagent_checkpoints \
+             (name, turn_id, item_seq, artifacts, report, goal, constraints) \
+             values ($1, $2, coalesce($3, 0), coalesce($4, '[]'::jsonb), $5, $6, \
+                     coalesce($7, '[]'::jsonb)) \
+             on conflict (name) do update set \
+                 turn_id = coalesce($2, subagent_checkpoints.turn_id), \
+                 item_seq = coalesce($3, subagent_checkpoints.item_seq), \
+                 artifacts = coalesce($4, subagent_checkpoints.artifacts), \
+                 report = coalesce($5, subagent_checkpoints.report), \
+                 goal = coalesce($6, subagent_checkpoints.goal), \
+                 constraints = coalesce($7, subagent_checkpoints.constraints), \
+                 updated_at = now()",
+        )
+        .bind(name)
+        .bind(write.turn_id.map(|turn_id| turn_id.as_uuid()))
+        .bind(write.item_seq)
+        .bind(artifacts)
+        .bind(report)
+        .bind(write.goal)
+        .bind(constraints)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        // 刚写完就查不到只可能是行被并发删掉（`DELETE /subagents/{name}` 级联），
+        // 按"存储不可用"回答：这不是"线程不存在"，用错变体会让上层回错状态码。
+        self.checkpoint(name)
+            .await?
+            .ok_or_else(|| StoreError::Unavailable(format!("写断点时子代理已被删除: {name}")))
     }
 }

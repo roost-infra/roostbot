@@ -277,12 +277,13 @@ POST   /v1/mcp/servers/{name}/oauth/refresh-schemas 重新 tools/list + 重写�
 工作区）。同名时**工作区自有胜出**（更具体的作用域），不会出现两条同名行。
 `new_workspaces = false` 的用户级 server 不进入任何工作区列表。
 
-### 3.6 明确不做（本批次，路由不存在 → 统一 404）
+### 3.6 券商目录（issue #201）
 
 | 路由 | 处理 |
 |---|---|
-| `GET /mcp/brokerages` | **诚实空列表** `{brokerages: []}`：v1 不做券商连接，但接口存在，前端据此隐藏券商区块（不是 404） |
-| `PATCH /mcp/brokerages/{name}/enabled`、`GET /mcp/brokerages/{name}/icon` | **不做**：没有券商连接，空目录之外没有可开关/取图标的对象；不注册，响应里不存在 |
+| `GET /mcp/brokerages` | `200 {brokerages: [...]}`：编进二进制的注册表（`crate::brokerages`），每行带 `enabled`（用户级 `mcp_servers` 行不存在时为 `false`） |
+| `PATCH /mcp/brokerages/{name}/enabled` | 幂等：首次为该用户创建用户级 server 行（地址 / transport 来自注册表），之后只改 `enabled`；未知名字 404 |
+| `GET /mcp/brokerages/{name}/icon` | 按名字生成的 SVG，`Cache-Control: public, max-age=86400, immutable` + `ETag`；**不要求 Bearer**（`<img>` 不会带），未知名字 404 |
 | `GET /mcp/vault/secrets/{name}/reveal` | **永不做**：密钥永不回显 |
 
 契约清单（`contract/v1-scope.md`）里 OAuth 的 5 条已从"暂缓"恢复为"保留"。

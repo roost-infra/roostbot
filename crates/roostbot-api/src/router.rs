@@ -63,7 +63,7 @@ pub const MESSAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
 /// 路径是否排除在 [`TimeoutLayer`] 之外。
 ///
 /// 规则：
-/// - 去掉尾斜杠后以 `/events` 结尾的路径是 SSE 长连接；
+/// - 去掉尾斜杠后以 `/events`、`/stream`、`/watch` 结尾的路径是 SSE 长连接；
 /// - `/ws/` 下的路径是 WebSocket 升级后的长连接（帧流可以开几十分钟）。
 ///
 /// 两种都不能有总超时：1 小时的 `TimeoutLayer` 会把长连接掐成误导性的 504，
@@ -71,7 +71,10 @@ pub const MESSAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
 #[must_use]
 pub fn is_timeout_excluded(path: &str) -> bool {
     let path = path.trim_end_matches('/');
-    path.ends_with("/events") || path.starts_with("/ws/")
+    path.ends_with("/events")
+        || path.ends_with("/stream")
+        || path.ends_with("/watch")
+        || path.starts_with("/ws/")
 }
 
 /// 路径对应的请求体上限。
@@ -185,17 +188,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_events_paths_are_timeout_excluded() {
+    fn only_long_lived_paths_are_timeout_excluded() {
         assert!(is_timeout_excluded("/api/v1/threads/{id}/events"));
         assert!(is_timeout_excluded("/api/v1/threads/{id}/events/"));
         assert!(!is_timeout_excluded("/api/v1/threads/{id}"));
         assert!(!is_timeout_excluded("/api/v1/threads/{id}/messages"));
         assert!(!is_timeout_excluded("/health"));
-        // 真实路由表：excluded 的恰好是两条长连接 —— SSE 与 WS。
+        // 真实路由表：excluded 的恰好是长连接 —— SSE（events/stream/watch）与 WS。
         for route in all_routes() {
             assert_eq!(
                 is_timeout_excluded(route.path),
-                route.path.ends_with("/events") || route.path.starts_with("/ws/"),
+                route.path.ends_with("/events")
+                    || route.path.ends_with("/stream")
+                    || route.path.ends_with("/watch")
+                    || route.path.starts_with("/ws/"),
                 "超时判定与路由表不一致: {}",
                 route.path
             );

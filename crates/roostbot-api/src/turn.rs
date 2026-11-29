@@ -491,6 +491,11 @@ pub async fn start_turn_with_source(
         crate::conversation::sync_session_system(state, thread_id, turn_id, run_id, bot.as_ref())
             .await;
 
+    // issue #190 第 4 条：子代理的角色预设。线程设置里存的只是角色名，正文在
+    // 编进二进制的角色目录里（`subagent_roles`）。普通线程没有这一段 → `None`，
+    // 工具面与提示词与引入之前完全一致。
+    let role = crate::subagent_roles::for_thread(stored_thread.as_ref());
+
     // 读历史放在准入之后：429 的请求不应该碰存储。
     let (history, turn_index) = match load_history(state, thread_id).await {
         Ok(prepared) => prepared,
@@ -550,6 +555,15 @@ pub async fn start_turn_with_source(
         tracing::warn!(%thread_id, error = %err, "首回合写线程标题失败（不拦回合）");
     }
 
+    // 排队的文件评论（issue #198）：领走的动作把它们置成 `sent` + 已读，所以放在
+    // **所有会失败的前置步骤之后**——回合起不来就不该消费掉用户的评论。续跑/重试
+    // 回合（`prompt = None`）不领：它们不是"下一次 send"。
+    let comments = if prompt.is_some() {
+        deliver_queued_comments(state, thread_id, &user_id).await
+    } else {
+        Vec::new()
+    };
+
     // 走到这里才提交 vault 文件：上面的每一步都可能失败，失败时 Drop 已删文件。
     // grant（token + claims）跟着回合进 `RunStart`：工具面按 claims 的权限快照装配。
     let grant = prepared.grant;
@@ -568,6 +582,7 @@ pub async fn start_turn_with_source(
             resume,
             skills,
             known_skills,
+            comments,
             model: turn_model.model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
             context_window: turn_model.context_window,
@@ -578,6 +593,7 @@ pub async fn start_turn_with_source(
             provider: turn_model.provider,
             model_key: turn_model.key,
             fallbacks,
+            role,
         },
     );
     Ok(StartedTurn { run_id, turn_id })
@@ -588,6 +604,39 @@ pub async fn start_turn_with_source(
 use crate::conversation::{
     RunStart, home_workspace, load_history, persist_turn_start, record_thread_event, spawn_run,
 };
+
+/// 领走该线程排队的文件评论。路径与追问由存储层在**同一个动作**里一起返回
+/// （见 `ArtifactStore::deliver_queued_comments`），这里只做渲染前的组装。
+///
+/// 存储层的错误在这里降级成空列表 + warn：评论是**附加上下文**，取不到不该让
+/// 用户这一句话发不出去（与 `sync_session_system` 的"簿记失败不拦回合"同一条）。
+async fn deliver_queued_comments(
+    state: &AppState,
+    thread_id: ThreadId,
+    user_id: &str,
+) -> Vec<crate::message_comments::InjectedComment> {
+    match state
+        .stores
+        .artifact
+        .deliver_queued_comments(
+            thread_id,
+            user_id,
+            crate::message_comments::MAX_COMMENTS_PER_SEND,
+        )
+        .await
+    {
+        Ok(claimed) => claimed
+            .into_iter()
+            .map(|(comment, path, replies)| {
+                crate::message_comments::InjectedComment::new(&comment, path, replies)
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "领取排队评论失败，本轮不带评论");
+            Vec::new()
+        }
+    }
+}
 
 /// 线程不存在 / 不属于当前用户 / 已软删：统一 404，对象 detail（批次 3.5）。
 pub(crate) fn thread_not_found(thread_id: ThreadId) -> ApiError {

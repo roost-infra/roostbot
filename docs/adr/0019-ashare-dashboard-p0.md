@@ -106,6 +106,15 @@ P0 只加 **6 个后端端点**、**10 个 widget**、**1 个预设**。端点�
 `symbols` 最多 10 个；等权重；`window` 默认 120、上限 250；数据不足 → 该 `item` 字段为 `null`，
 不整单报错。
 
+> **修订（#172，2026-11-29）**：实施时把两处细化了——(1) 增加可选的
+> `weights`（逗号分隔、与 `symbols` 等长、非负、服务端归一化），缺省等权；
+> (2) 对齐后不足 60 个交易日时**整单 422 `insufficient_history`**（带
+> `minimum_days` / `available_days`），不再逐 item 置 `null`：相关矩阵与组合
+> 指标都依赖同一段对齐历史，"两只里有一只缺数据"没法给出诚实的组合答案，
+> 前端据此提示缩短窗口/换标的。响应另加 `portfolio`（组合整体的
+> 波动/回撤/Sharpe/Beta）与 `aligned_days`，`items` 保持逐标的口径。
+> 缓存 5 分钟（日线一天最多变一次）。
+
 ### 6. `GET /api/v1/market-data/indicators/{symbol}?periods=MA,MACD,KDJ,RSI,BOLL,ATR&days=120&period=1day`
 
 ```json

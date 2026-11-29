@@ -277,6 +277,10 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/threads/messages"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/threads/{thread_id}/retry"
   },
   {
@@ -294,6 +298,26 @@
   {
     "method": "GET",
     "path": "/api/v1/threads/{thread_id}/events"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/messages/stream"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/stream"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/watch"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/summarize"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/offload"
   },
   {
     "method": "GET",
@@ -533,6 +557,18 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/orders"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/orders/{attempt_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/sec-proxy/document"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/mcp/servers"
   },
   {
@@ -574,6 +610,14 @@
   {
     "method": "GET",
     "path": "/api/v1/mcp/brokerages"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/mcp/brokerages/{name}/enabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/brokerages/{name}/icon"
   },
   {
     "method": "POST",
@@ -817,7 +861,15 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/market-data/ashare/combo-risk"
+  },
+  {
+    "method": "GET",
     "path": "/ws/v1/market-data/status"
+  },
+  {
+    "method": "GET",
+    "path": "/ws/v1/market-data/aggregates/{market}"
   },
   {
     "method": "GET",

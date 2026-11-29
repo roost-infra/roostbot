@@ -938,6 +938,35 @@
         "emptyHint": "Nothing printed for this filter in the latest window.",
         "notEnabled": "Market data is not configured on this server."
       },
+      "ashareComboRisk": {
+        "title": "Combo Risk",
+        "description": "Your watchlist read as one book: volatility, drawdown, beta and the cross-holdings correlation matrix.",
+        "notEnabled": "Market data is not configured on this server.",
+        "empty": "No combo risk",
+        "emptyHint": "Add symbols to your watchlist to read them as one portfolio.",
+        "watchlistUnavailable": "The watchlist could not be read.",
+        "waiting": "Waiting for the watchlist's risk read.",
+        "weightMode": {
+          "label": "Weights",
+          "equal": "Equal",
+          "custom": "Custom"
+        },
+        "weight": "Weight",
+        "weightsHint": "Sent in watchlist order; all zeros fall back to equal weights.",
+        "metrics": {
+          "volatility": "Volatility",
+          "maxDrawdown": "Max drawdown",
+          "sharpe": "Sharpe",
+          "beta": "Beta"
+        },
+        "concentration": "Concentration",
+        "top1": "Top 1 weight",
+        "hhi": "HHI",
+        "correlation": "Correlation",
+        "noData": "No correlation data",
+        "insufficientHistory": "Not enough aligned history ({{available}} of {{minimum}} trading days).",
+        "insufficientHistoryHint": "Try fewer symbols or a longer window."
+      },
       "presets": {
         "ashare": {
           "name": "A-Share Board",
@@ -956,7 +985,8 @@
             "technicals": "Technicals",
             "watchlist": "Watchlist board",
             "agentDesk": "Agent desk",
-            "health": "Data health"
+            "health": "Data health",
+            "comboRisk": "Combo risk"
           }
         },
         "morningBrief": {
@@ -4312,7 +4342,9 @@
       "searchKnowledgeBase": "Search Notes",
       "listRooms": "Rooms",
       "readRoom": "Read Room",
-      "postToRoom": "Post to Room"
+      "postToRoom": "Post to Room",
+      "showWidget": "Inline Widget",
+      "getPreviewUrl": "Preview App"
     },
     "completed": {
       "activatedSkill": "Activated skill",
@@ -4432,6 +4464,10 @@
       "sendingTo": "sending to {{app}}...",
       "sendingMessage": "sending message...",
       "listingMessageTargets": "listing message targets...",
+      "renderingWidget": "rendering widget...",
+      "renderingWidgetName": "rendering {{name}}...",
+      "startingPreview": "starting preview...",
+      "startingPreviewName": "starting {{name}}...",
       "processing": "processing...",
       "fetchingSymbolOptions": "fetching {{symbol}} options...",
       "fetchingOptions": "fetching options...",

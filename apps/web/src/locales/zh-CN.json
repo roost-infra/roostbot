@@ -986,6 +986,35 @@
         "emptyHint": "这个过滤条件下最新窗口没有异动。",
         "notEnabled": "服务器未配置行情数据。"
       },
+      "ashareComboRisk": {
+        "title": "组合风险",
+        "description": "把自选股当成一个组合来读：波动率、回撤、Beta 与持仓相关性矩阵。",
+        "notEnabled": "服务器未配置行情数据。",
+        "empty": "暂无组合风险",
+        "emptyHint": "把标的加入自选，即可按一个组合读取它们。",
+        "watchlistUnavailable": "自选列表读取失败。",
+        "waiting": "正在等待自选组合的风险读数。",
+        "weightMode": {
+          "label": "权重",
+          "equal": "等权",
+          "custom": "自定义"
+        },
+        "weight": "权重",
+        "weightsHint": "按自选顺序发送；全为 0 时回退为等权。",
+        "metrics": {
+          "volatility": "波动率",
+          "maxDrawdown": "最大回撤",
+          "sharpe": "夏普",
+          "beta": "Beta"
+        },
+        "concentration": "集中度",
+        "top1": "第一大权重",
+        "hhi": "HHI",
+        "correlation": "相关性",
+        "noData": "暂无相关性数据",
+        "insufficientHistory": "对齐后的历史长度不足（{{available}} / {{minimum}} 个交易日）。",
+        "insufficientHistoryHint": "试试减少标的，或拉长回看窗口。"
+      },
       "presets": {
         "ashare": {
           "name": "A 股看盘",
@@ -1004,7 +1033,8 @@
             "technicals": "技术指标",
             "watchlist": "自选盘口",
             "agentDesk": "Agent 工作台",
-            "health": "数据健康"
+            "health": "数据健康",
+            "comboRisk": "组合风险"
           }
         },
         "morningBrief": {
@@ -4319,7 +4349,9 @@
       "searchKnowledgeBase": "搜索知识库",
       "listRooms": "房间",
       "readRoom": "读房间",
-      "postToRoom": "房间发言"
+      "postToRoom": "房间发言",
+      "showWidget": "内联小组件",
+      "getPreviewUrl": "预览应用"
     },
     "completed": {
       "activatedSkill": "已激活技能",
@@ -4439,6 +4471,10 @@
       "sendingTo": "发送到 {{app}}...",
       "sendingMessage": "发送消息...",
       "listingMessageTargets": "获取发送目标...",
+      "renderingWidget": "渲染组件...",
+      "renderingWidgetName": "正在渲染 {{name}}...",
+      "startingPreview": "启动预览...",
+      "startingPreviewName": "正在启动 {{name}}...",
       "processing": "处理中...",
       "fetchingSymbolOptions": "获取 {{symbol}} 期权...",
       "fetchingOptions": "获取期权...",

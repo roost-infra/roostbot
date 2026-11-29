@@ -5,19 +5,6 @@ description: "Design-quality reference for financial-research visual output: typ
 
 # UI Design
 
-## Availability in this deployment
-
-**No tools are required.** This is a design reference: apply it to whatever surface the
-deliverable uses (HTML report, deck, workbook, chart). There is no inline-widget
-surface here, so a "widget in the chat" request lands as a published HTML file.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
 A design-quality reference for any visual output you produce. It exists to make that output look like it came from a research desk, not a marketing landing page or a generic AI template.
 
 Read this **before** producing any styled output — it covers design taste: typography, color, composition, and restraint. The examples below are HTML/CSS (the most common surface), but the principles apply to any visual you render — charts and images, PDFs, on-screen layouts — not just HTML.

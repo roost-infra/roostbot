@@ -909,18 +909,21 @@ async fn oauth_start_with_config_returns_authorize_url() {
     assert_eq!(body["detail"]["code"], "server_not_found");
 }
 
-// ------------------------------------------------------------ 16. 明确不做 / 诚实空
+// ------------------------------------------------------------ 16. 券商目录 / 明确不做
 
 #[tokio::test]
-async fn excluded_routes_are_absent() {
+async fn brokerages_are_present_and_only_vault_reveal_is_absent() {
     let app = roostbot_api::router(plain_state());
 
-    // 券商连接：v1 **明确非目标** → 501 `brokerages_unsupported`（空列表会读成
-    // "你还没连券商"，是撒谎）；"开关 / 图标"没有对象，仍然 404（不假造成功）。
+    // issue #201：目录 / 开关 / 图标都已实现。
     let (status, _, body) =
         json_body(call(&app, Method::GET, "/api/v1/mcp/brokerages", None).await).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body["detail"]["code"], "brokerages_unsupported");
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["brokerages"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    );
     let (status, _, _) = json_body(
         call(
             &app,
@@ -931,10 +934,10 @@ async fn excluded_routes_are_absent() {
         .await,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK);
     let (status, _, _) =
         json_body(call(&app, Method::GET, "/api/v1/mcp/brokerages/ibkr/icon", None).await).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK);
 
     // 密钥永不回显：reveal 永不做。
     let (status, _, _) = json_body(

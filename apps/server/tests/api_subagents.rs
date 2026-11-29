@@ -394,7 +394,7 @@ impl Model for RecordingModel {
 }
 
 #[tokio::test]
-async fn turns_advertise_the_four_subagent_tools() {
+async fn turns_advertise_the_subagent_tools() {
     let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
     let harness = Harness::with_model(Arc::new(RecordingModel { seen: seen.clone() }));
     let owner = user_id(ALICE);
@@ -417,7 +417,16 @@ async fn turns_advertise_the_four_subagent_tools() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let tools = seen.lock().expect("记录锁未被毒化")[0].clone();
-    for name in ["spawn_agent", "send_message", "wait_agent", "close_agent"] {
+    // issue #190 加了三个能力：update（改契约）/ resume（断点续跑）/ 读结构化报告。
+    for name in [
+        "spawn_agent",
+        "send_message",
+        "update_agent",
+        "resume_agent",
+        "wait_agent",
+        "read_agent_report",
+        "close_agent",
+    ] {
         assert!(
             tools.iter().any(|tool| tool == name),
             "缺少工具 {name}: {tools:?}"

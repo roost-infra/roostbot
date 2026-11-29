@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::StoreError;
 use crate::artifact::{
     Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactPatch, ArtifactStore,
-    ArtifactVersion, LeftOutFile, NewArtifact,
+    ArtifactVersion, CommentDelivery, LeftOutFile, NewArtifact, NewArtifactComment,
 };
 
 fn now() -> String {
@@ -34,6 +34,59 @@ fn after_cursor(created_at: &str, after: Option<&str>) -> bool {
         (Some(created_at), Some(after)) => created_at > after,
         _ => created_at > after,
     }
+}
+
+/// 某线程排队中、该用户没读的评论（issue #198）。与 PG 的 `QUEUED_PREDICATE` 同一口径：
+/// `delivery = queued` 且（排给这个线程，或没指定线程而制品绑在这个线程上）。
+fn queued(
+    inner: &Inner,
+    thread_id: ThreadId,
+    user_id: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Vec<ArtifactComment> {
+    let mut queued: Vec<ArtifactComment> = inner
+        .comments
+        .values()
+        .flatten()
+        .filter(|comment| comment.deleted_at.is_none())
+        .filter(|comment| comment.delivery == CommentDelivery::Queued)
+        .filter(|comment| {
+            comment.thread_id == Some(thread_id)
+                || (comment.thread_id.is_none()
+                    && inner
+                        .artifacts
+                        .get(&comment.artifact_id)
+                        .is_some_and(|artifact| {
+                            artifact.bound_thread_id == Some(thread_id.as_uuid())
+                        }))
+        })
+        // 已读只看"老口径"那一支（没写 thread_id、制品绑在这个线程上）：
+        // 显式排队的评论是"要不要送"的意图，与"人看没看过"无关。
+        .filter(|comment| {
+            if comment.thread_id == Some(thread_id) {
+                return true;
+            }
+            let unread_since = inner
+                .reads
+                .get(&(comment.artifact_id, user_id.to_owned()))
+                .map(String::as_str)
+                .is_none_or(|last_read| comment.created_at.as_str() > last_read);
+            unread_since
+                && !inner
+                    .comment_reads
+                    .contains_key(&(comment.id, user_id.to_owned()))
+        })
+        .filter(|comment| after_cursor(&comment.created_at, after))
+        .cloned()
+        .collect();
+    queued.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    queued.truncate(limit);
+    queued
 }
 
 #[derive(Debug, Default)]
@@ -325,22 +378,31 @@ impl ArtifactStore for MemoryArtifactStore {
     async fn add_comment(
         &self,
         artifact_id: Uuid,
-        comment_id: Uuid,
-        version_seq: Option<i32>,
-        author: &str,
-        body: &str,
+        comment: NewArtifactComment,
     ) -> Result<ArtifactComment, StoreError> {
         let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
         if !inner.artifacts.contains_key(&artifact_id) {
             return Err(StoreError::ArtifactNotFound(artifact_id));
         }
         let timestamp = now();
+        // `thread_id` 只在排队态有意义：别的投递方式带线程是自相矛盾的，
+        // 存进去只会让下一次 send 取到一条"不该排队"的评论。
+        let thread_id = if comment.delivery == CommentDelivery::Queued {
+            comment.thread_id
+        } else {
+            None
+        };
         let comment = ArtifactComment {
-            id: comment_id,
+            id: comment.id,
             artifact_id,
-            version_seq,
-            author: author.to_owned(),
-            body: body.to_owned(),
+            version_seq: comment.version_seq,
+            author: comment.author,
+            body: comment.body,
+            anchor: comment.anchor,
+            delivery: comment.delivery,
+            thread_id,
+            file_sha256: comment.file_sha256,
+            title: comment.title,
             created_at: timestamp.clone(),
             updated_at: timestamp,
             deleted_at: None,
@@ -351,6 +413,86 @@ impl ArtifactStore for MemoryArtifactStore {
             .or_default()
             .push(comment.clone());
         Ok(comment)
+    }
+
+    async fn set_comment_delivery(
+        &self,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        delivery: CommentDelivery,
+        thread_id: Option<ThreadId>,
+    ) -> Result<Option<ArtifactComment>, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let Some(comment) = inner.comments.get_mut(&artifact_id).and_then(|comments| {
+            comments
+                .iter_mut()
+                .find(|comment| comment.id == comment_id && comment.deleted_at.is_none())
+        }) else {
+            return Ok(None);
+        };
+        comment.delivery = delivery;
+        comment.thread_id = if delivery == CommentDelivery::Queued {
+            thread_id
+        } else {
+            None
+        };
+        comment.updated_at = now();
+        Ok(Some(comment.clone()))
+    }
+
+    async fn queued_comments(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ArtifactComment>, StoreError> {
+        let inner = self.inner.lock().expect("制品存储锁未被毒化");
+        Ok(queued(&inner, thread_id, user_id, after, limit))
+    }
+
+    async fn deliver_queued_comments(
+        &self,
+        thread_id: ThreadId,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let queued = queued(&inner, thread_id, user_id, None, limit);
+        let timestamp = now();
+        for taken in &queued {
+            if let Some(comment) = inner
+                .comments
+                .get_mut(&taken.artifact_id)
+                .and_then(|comments| comments.iter_mut().find(|comment| comment.id == taken.id))
+            {
+                comment.delivery = CommentDelivery::Sent;
+                comment.thread_id = None;
+                comment.updated_at.clone_from(&timestamp);
+            }
+            inner
+                .comment_reads
+                .insert((taken.id, user_id.to_owned()), timestamp.clone());
+        }
+        // 路径与追问跟着评论一起返回：注入方不再单独查（那一步失败会吞掉评论，
+        // 或让模型看到已经被追问撤销的旧要求）。
+        Ok(queued
+            .into_iter()
+            .map(|comment| {
+                let path = inner
+                    .artifacts
+                    .get(&comment.artifact_id)
+                    .map(|artifact| artifact.path.clone())
+                    .unwrap_or_default();
+                let replies = inner
+                    .messages
+                    .iter()
+                    .filter(|message| message.comment_id == comment.id)
+                    .map(|message| message.body.clone())
+                    .collect();
+                (comment, path, replies)
+            })
+            .collect())
     }
 
     async fn update_comment(

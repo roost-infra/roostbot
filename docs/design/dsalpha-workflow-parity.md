@@ -161,7 +161,7 @@ compaction / caching / resilience
 | finance direct tools | 仅 quote/daily/overview/indicators | #176 |
 | 研究/交付技能（20+） | 平台技能 44 个，但无金融方法论 | #177 |
 | 子 agent 角色矩阵 | spawn_agent + 自建 bot，无内置角色 | #177 |
-| 报告/图表交付 | publish_artifact（无 html-report 技能/模板） | #177 |
+| 报告/图表交付 | publish_artifact + `show_widget` 内联 + `get_preview_url` 预览面板（#184；html-report / inline-widget / interactive-dashboard 技能随二进制发布） | #177 #184 |
 | tool_surface（按 workspace 启停工具/MCP + 暴露模式） | `workspace_tool_settings` + `tool_surface::apply`（#193） | — |
 
 ## 10. 对齐策略（建议顺序）

@@ -85,6 +85,9 @@ pub const EPHEMERAL_MARKERS: &[&str] = &[
     // 消息级技能：`<skill name="…">…</skill>`，由 API 追加在本轮历史尾部
     // （见 `roostbot_api::message_skills`）。它只在这一轮存在，不是对话内容。
     "<skill name=",
+    // 排队的文件评论：`[File comments] …`，同样由 API 追加在本轮历史尾部
+    // （见 `roostbot_api::message_comments`），只在这一轮存在。
+    "[File comments]",
 ];
 
 fn short_hash(bytes: &[u8]) -> String {

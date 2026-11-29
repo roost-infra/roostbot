@@ -405,6 +405,19 @@ provider 层不动，这一节记录**谁在调它、取舍是什么**。代码�
 - **daytona**：显式不实现（Python SDK 的 `get_preview_url` 没有抄写目标），回 501。
 - **local**：宿主端口是用户自己的进程，不是沙箱的，回 501。
 
+**agent 侧入口 `get_preview_url(port, command, title?, path?)`（#184）** 走的是同一条
+能力链，只是发起方从 HTTP 前端变成模型：工具里没有 HTTP 客户端，靠
+`AgentToolDeps` 注入的 `PreviewService` 回到 `roostbot-api`，后者调
+`control::require` → `provider.preview()` → `handle_for` →
+`PreviewProvider::preview_url`，与 `POST …/sandbox/preview-url` 共用同一份解析逻辑
+（两处不各写一遍）。`Ok(None)` / 没有 provider 时工具返回普通工具错误
+`preview URLs are not supported in this deployment`，并把 `preview_url` 制品事件的
+载荷照常发出去（`{type, port, title, command, path?}`）——前端据此知道"面板该显示
+哪个端口"，而不是显示一个假 URL。工具**不启动** `command`：进程由
+`run_command` 负责，`command` 只是回显给用户看"这个面板跑的是什么"。
+没有 `PreviewService` 的部署（例如未配 `ROOSTBOT_SANDBOX_PROVIDER`）根本不注册
+这个工具，模型不会看到一个必然失败的工具。
+
 `packages` 也过 `ExecPolicy`：`Forbidden` → 403 `exec_forbidden`；`Prompt` 视为放行——
 **HTTP 请求本身就是已登录用户的显式动作**（前端点了"安装"），与 agent 自己发起的
 `run_command`（走 `ApprovalGate`）不同。如果 Lead 要求这条也弹审批框，需要把
@@ -522,14 +535,21 @@ daytona 回合里，`read_file` / `write_file` / `edit_file` / `grep` / `list_di
 `fs::sandbox` 测试断言 `write_file report.md` 实际调用的是
 `/home/workspace/<dir>/report.md`。
 
-## 10. 沙箱镜像（issue #96）
+## 10. 沙箱镜像（issue #96 / #184）
 
 镜像定义在 `deploy/sandbox/Dockerfile`，Docker provider 与 Daytona snapshot 共用：
 
 - `ubuntu:24.04` + Python 3.12 venv（pandas/numpy/scipy/sklearn/matplotlib/plotly/
-  yfinance/openpyxl/python-docx/pypdf/bs4/lxml）+ Node 24 + Playwright 1.64/Chromium。
+  yfinance/openpyxl/python-docx/pypdf/bs4/lxml **+ #184 的
+  python-pptx/pillow/reportlab/pdfplumber/ironcalc**）+ Node 24 + Playwright 1.64/Chromium
+  + npm 全局 `pptxgenjs` / `docx`。
 - 桌面栈：Xvfb / xfce4 / x11vnc / noVNC / websockify / scrot（供 #94）。
-- 用户 `workspace`，`WORKDIR=/home/workspace`；不装 docker engine / libreoffice。
+- **Office 工具链（#184）**：LibreOffice core + writer/calc/impress/draw、poppler-utils、
+  pandoc、qpdf。交付技能的 `render.py` 走 `soffice --headless --convert-to pdf` +
+  `pdftoppm`，`xlsx/scripts/recalc.py` 优先 `ironcalc`、缺了才退回 `soffice`。
+  #96 曾把 libreoffice 记成非目标，翻案理由与代价见
+  `docs/adr/0033-sandbox-office-toolchain-and-skill-attachments.md`。
+- 用户 `workspace`，`WORKDIR=/home/workspace`；**不装 docker engine**。
 - Chrome 策略屏蔽云 metadata 与本机 agent 端口，禁用 WebRTC 非代理 UDP。
 - 归属声明见 `deploy/sandbox/NOTICE`（LangAlpha / Apache-2.0）。
 
@@ -543,15 +563,24 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 默认 `/workspace`（兼容旧部署）。控制面建 spec 与 `run_command` 的默认 cwd
 读同一个变量（`roostbot_tools::workspace_mount_from_env`）。
 
-### 镜像大小与冷启动（待 CI 首次构建后填）
+### 镜像大小与冷启动
 
-| 指标 | v0（公共镜像） | v1（本 recipe） |
-|---|---|---|
-| 压缩大小 | 未测 | 待 CI 构建后记录 |
-| 冷启动（docker run → ready） | 未测 | 待 CI 构建后记录 |
-| Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 |
+| 指标 | v0（公共镜像） | v1（#96 recipe） | v2（#184 + Office） |
+|---|---|---|---|
+| 镜像体积（未压缩） | 未测 | 未测 | **1834 MiB**（1923565136 B，`docker image inspect`，CI 实测） |
+| 冷启动（docker run → ready） | 未测 | 待 CI 首次构建后记录 | 同 v1（`CMD` 仍是 `sleep infinity`，Office 不常驻）；首次 `soffice` 调用多 1–3 s |
+| Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 | 随体积线性增加，待有账号环境记录 |
 
-本机没有 docker daemon / Daytona 凭据，以上三项**未实测**。
+v2 的 1834 MiB 是 `sandbox-image` job 在 PR #227 上打出来的实测值
+（`.github/workflows/sandbox-image.yml` 的 "Image size" 步骤写进 step summary）。
+v1（#96）当初没有记录体积，所以**增量只能从构建日志反推**：加进来的 apt 层
+（LibreOffice core/common/writer/calc/impress/draw + 四种字体）在安装时声明
+"After this operation, 1785 MB of additional disk space will be used"，venv 那一层
+多 72.4 MB，npm 两个全局包是十几 MB 量级——都是**安装体积**，落到镜像里会更小
+（共享依赖去重 + 压缩）。要拿到精确增量，需要在 v1 上再跑一次同样的 job。
+
+本机没有 docker daemon / Daytona 凭据，冷启动与 snapshot 耗时**仍未实测**。
+详见 ADR 0033。
 
 ## 11. dsalpha provider 能力对照（issue #97）
 

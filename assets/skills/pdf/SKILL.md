@@ -5,27 +5,6 @@ description: "Read, fill and build PDFs: inspect structure and fonts, extract te
 
 # PDF
 
-## Availability in this deployment
-
-**Sandbox and libraries.** `execute_code` runs Python in the workspace sandbox and
-`run_command` runs shell commands. Probe before relying on a library — in one
-`execute_code` call print `__import__("openpyxl").__version__` (or `docx`, `pptx`,
-`pypdf`, `reportlab`, `pdfplumber`), and check `soffice --version`,
-`pandoc --version` or `node -e "require('pptxgenjs')"` with `run_command`. If
-something is missing, build the subset that works and say what you could not build.
-**The helper scripts are not shipped.** Every `scripts/<name>.py` mentioned below is a
-helper you author yourself with `execute_code` (same inputs, same outputs) and keep
-next to the deliverable; never present one as preinstalled.
-**Delivery.** `write_file` / `execute_code` produce the file, then `publish_artifact`
-publishes it. There is no inline-widget tool in this deployment.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
 A PDF is a **fixed page**. Everything in it, text, rules, a table's alignment, a form field's box, is placed at a coordinate and stays there. That is the whole reason to reach for the format and the whole reason it is awkward: a PDF is right when the layout is part of the message (a filled form, a signed-looking statement, a tear sheet that must print identically everywhere) and wrong when the user will want to edit the content later.
 
 Two jobs live here and they barely overlap. **Reading** a PDF the user hands you: find out what it is, pull the text and tables, look at the pages that matter. **Producing** one: fill an existing form, assemble pages, or draw a new document. Both end the same way, by rendering to PNG and looking, because nothing else in this toolchain can see the page.
@@ -47,10 +26,20 @@ Two jobs live here and they barely overlap. **Reading** a PDF the user hands you
 
 Two ways to end up with a bad PDF: drawing a twelve-page report coordinate by coordinate in reportlab when a docx would have taken ten lines, and shipping an `html-report` when the user asked for something to sign and return. Pick on whether the layout is the point.
 
+## Using the Bundled Scripts
+
+`info.py`, `extract.py`, `render.py`, `forms.py` and `pages.py` ship with this skill: they are files in the pack materialized at `.agents/skills/pdf/`, which is a **read-only mount no shell can read** — `run_command` refuses any command naming `.agents/`. So copy a script into the task directory before running it:
+
+1. `read_file` `.agents/skills/pdf/scripts/info.py`
+2. `write_file` that text to `<task>/scripts/info.py`
+3. `run_command` `python <task>/scripts/info.py <task>/statement.pdf`
+
+Do steps 1 and 2 once per script at the start of the task; every command below is written as step 3 alone. `execute_code` can invoke the copied file just as well. The five scripts are independent — no shared module, so copy only the ones you call. They need the standard library plus `pypdf`, `pdfplumber`, `reportlab`, `pillow`, and the `qpdf`/`pdftoppm` binaries, all in the sandbox image; do not try to `pip install` anything. `forms.py` prefers `qpdf` and falls back to pypdf, so both paths work here.
+
 ## Reading a PDF
 
 ```bash
-python `<task>/scripts/info.py` (author it here) <task>/statement.pdf
+python <task>/scripts/info.py <task>/statement.pdf
 ```
 
 Read that JSON before anything else. It answers, in one call, the four questions that change the plan: is it encrypted (nothing works until it is decrypted), does it carry an AcroForm (a fill job, not a rewrite), are any pages image-only (they cannot be read at all), and are the fonts embedded (whether the render you are about to look at is what the user sees).
@@ -58,9 +47,9 @@ Read that JSON before anything else. It answers, in one call, the four questions
 Then take the text:
 
 ```bash
-python `<task>/scripts/extract.py` (author it here) <task>/statement.pdf --tables
-python `<task>/scripts/extract.py` (author it here) <task>/statement.pdf --layout --pages 3-5
-python `<task>/scripts/render.py` (author it here)  <task>/statement.pdf --pages 3 --dpi 150
+python <task>/scripts/extract.py <task>/statement.pdf --tables
+python <task>/scripts/extract.py <task>/statement.pdf --layout --pages 3-5
+python <task>/scripts/render.py  <task>/statement.pdf --pages 3 --dpi 150
 ```
 
 - **Default (pdfplumber)** reads the text layer in reading order. Good for prose.
@@ -68,7 +57,7 @@ python `<task>/scripts/render.py` (author it here)  <task>/statement.pdf --pages
 - **`--tables`** adds pdfplumber's table detection as JSON rows, tidied on the way out: cells stripped, rows and columns that are empty everywhere dropped, a lone `$` or bracket folded into the number beside it, and `tidied`, `dropped_rows`, `dropped_columns` and `merged_cells` reported per table, with `--raw-tables` to see pdfplumber's untouched grid instead. Check the row and column counts against the rendered page before you trust a number out of it.
 - **`render.py`** is for the pages you actually need to see: a table whose extraction looks wrong, a signature block, a chart, a page the text layer says is empty.
 
-The same text, without positions, comes from `python -c "import anydoc,sys; print(anydoc.to_markdown(sys.argv[1]))" statement.pdf` when all you need is a fast read of the prose. It raises `NeedsOcrError` on a scanned page, and its `ocr="hosted"` option must never be used: it uploads the document to an external service.
+The same text, without positions, comes from `pdftotext statement.pdf -` when all you need is a fast read of the prose — `extract.py` is the same engine with structure on top. `anydoc` and `markitdown` are not installed here, and a scanned page has no text to read at all: `pages.py`/`render.py` to PNG is the only path for those.
 
 **There is no OCR here.** A page with images and no text layer comes back flagged `possibly_scanned`, and its words are simply not available. Say so, name the pages, and ask the user for a text PDF. Never describe such a page from its images, never present the readable pages as a complete extraction, and never repeat a text-layer call and call the result a transcription.
 
@@ -209,13 +198,13 @@ The page comes out A4 whatever the source expects, a wide table wraps or splits 
 ## Filling a Form
 
 ```bash
-python `<task>/scripts/forms.py` (author it here) inspect <task>/application.pdf
+python <task>/scripts/forms.py inspect <task>/application.pdf
 # write values.json against the names, types and options that reports
-python `<task>/scripts/forms.py` (author it here) fill <task>/application.pdf \
+python <task>/scripts/forms.py fill <task>/application.pdf \
        --values <task>/values.json --out <task>/application_filled.pdf
-python `<task>/scripts/render.py` (author it here) <task>/application_filled.pdf --dpi 150
+python <task>/scripts/render.py <task>/application_filled.pdf --dpi 150
 # look at every page, then, only if the user asked for it:
-python `<task>/scripts/forms.py` (author it here) flatten <task>/application_filled.pdf \
+python <task>/scripts/forms.py flatten <task>/application_filled.pdf \
        --out <task>/application_final.pdf
 ```
 
@@ -250,12 +239,12 @@ python `<task>/scripts/forms.py` (author it here) flatten <task>/application_fil
 ## Page Operations
 
 ```bash
-python `<task>/scripts/pages.py` (author it here) merge   --out combined.pdf part1.pdf part2.pdf
-python `<task>/scripts/pages.py` (author it here) split   combined.pdf --ranges 1-3,4-6 --out sections/
-python `<task>/scripts/pages.py` (author it here) rotate  scan.pdf --out scan_upright.pdf --angle 90 --pages 1-2
-python `<task>/scripts/pages.py` (author it here) encrypt report.pdf --out report_locked.pdf \
+python <task>/scripts/pages.py merge   --out combined.pdf part1.pdf part2.pdf
+python <task>/scripts/pages.py split   combined.pdf --ranges 1-3,4-6 --out sections/
+python <task>/scripts/pages.py rotate  scan.pdf --out scan_upright.pdf --angle 90 --pages 1-2
+python <task>/scripts/pages.py encrypt report.pdf --out report_locked.pdf \
        --user-password "..." --owner-password "..." --modify none
-python `<task>/scripts/pages.py` (author it here) decrypt locked.pdf --out working.pdf --password "..."
+python <task>/scripts/pages.py decrypt locked.pdf --out working.pdf --password "..."
 ```
 
 - **Inputs are never modified in place** and every output path is checked against every input.
@@ -270,7 +259,7 @@ python `<task>/scripts/pages.py` (author it here) decrypt locked.pdf --out worki
 
 ## Verification Scripts
 
-All five live under `scripts` (a pack file, not shipped here)/` and print one JSON object to stdout; `--help` on any of them prints the full usage with every subcommand and flag. Exit code is 1 only on a hard error or a failed verification. That JSON object is the contract on the way in as well: a file that is empty, truncated or was never a PDF comes back as `status: error` with `unreadable: true` and the parser's own reason, from every script, so a bad upload reads as a fact about the file rather than a crash. A bad flag value reads the same way, `--pages`, `--dpi` and `--angle` included.
+All five ship in this pack (`.agents/skills/pdf/scripts/`); copy them into `<task>/scripts/` as described above, then run them. Each prints one JSON object to stdout; `--help` on any of them prints the full usage with every subcommand and flag. Exit code is 1 only on a hard error or a failed verification. That JSON object is the contract on the way in as well: a file that is empty, truncated or was never a PDF comes back as `status: error` with `unreadable: true` and the parser's own reason, from every script, so a bad upload reads as a fact about the file rather than a crash. A bad flag value reads the same way, `--pages`, `--dpi` and `--angle` included.
 
 **`info.py <file.pdf> [--password PW] [--no-fonts] [--max-pages N]`**: page count and sizes, rotation, encryption with the permission bits, AcroForm and XFA presence, fonts with `embedded` and `standard_14`, per-page `text_chars`, `images` and `vectors`, `possibly_scanned_pages`, metadata, and the input's SHA-256. `blank` means no text, no images and no drawn objects, so a chart or a ruled form that carries no text layer reads as content rather than as an empty page.
 

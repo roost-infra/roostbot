@@ -1,5 +1,5 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/types/artifacts.ts 的 ArtifactComment，不是从后端生成）。P2b：`GET /artifacts/{id}/comments` 从裸数组改成 `{comments}` 对象信封（前端 listArtifactComments 读 data.comments）。评论行本身仍是**未修**的语义差：前端要 comment_id/number/path/anchor/status/read_through 等，后端给 id/body/version_seq。",
+  "$comment": "前端期望形状（手写自 apps/web/src/types/artifacts.ts 的 ArtifactComment，不是从后端生成）。P2b：`GET /artifacts/{id}/comments` 从裸数组改成 `{comments}` 对象信封（前端 listArtifactComments 读 data.comments）。issue #198：评论行补上 anchor/delivery/thread_id/file_sha256/title（锚点原样回传）；status/resolved_at/number/path/read_through/unread 仍是缺口，见 known_gaps。",
   "endpoint": "GET /api/v1/artifacts/{artifact_id}/comments",
   "source": "apps/web/src/types/artifacts.ts::ArtifactComment, ArtifactCommentMessage；消费方 pages/ChatAgent/utils/api/artifacts.ts::listArtifactComments",
   "required": {
@@ -8,6 +8,11 @@
         "id": "01900000-0000-7000-8000-000000000003",
         "artifact_id": "01900000-0000-7000-8000-000000000001",
         "body": "这一段要改",
+        "anchor": null,
+        "delivery": "queued",
+        "thread_id": null,
+        "file_sha256": null,
+        "title": null,
         "created_at": "2026-01-01T00:00:00.000Z",
         "messages": []
       }
@@ -20,19 +25,20 @@
         "comment_id",
         "number",
         "path",
-        "file_sha256",
-        "title",
-        "anchor",
         "status",
-        "delivery",
-        "thread_id",
         "thread_title",
         "thread_archived",
         "resolved_at",
         "read_through",
         "unread"
       ],
-      "backend_only": ["id", "version_seq", "author", "updated_at", "deleted_at"]
+      "backend_only": [
+        "id",
+        "version_seq",
+        "author",
+        "updated_at",
+        "deleted_at"
+      ]
     }
   }
 }
