@@ -16,3 +16,9 @@
     thread 里给出代码/契约证据并由 reviewer 明确同意；amber 必须逐条回复（修/解释/拒绝），不留
     未读。合 PR 前检查 unresolved threads；不替作者 resolve，也不在别人正在 rebase 的分支上跑
     `fix comments`。细则见 `CONTRIBUTING.md#coderabbit`。
+
+12. **本地只做 scoped 检查，全量构建交给 CI**：`cargo fmt --all` +
+    `cargo check -p <改动的 crate>`，前端只 `pnpm typecheck`；`cargo clippy --workspace`、
+    `cargo test --workspace`、`pnpm test`、`pnpm build` 一律在 PR 的 CI 里跑。
+    8 核 / 8GB 开发机跑全量 workspace 会把机器打挂（已发生两次重启）；也不要在本地起
+    8099/8001/worker/5273 服务栈，验收由 Lead 统一起。
