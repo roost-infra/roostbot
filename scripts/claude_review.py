@@ -64,6 +64,9 @@ def sandbox_action(action: str) -> None:
     try:
         urllib.request.urlopen(req, timeout=60).read()
     except Exception as e:
+        if action != "start":
+            raise
+        # Startup is confirmed by polling, even if the request fails.
         print(f"sandbox {action} failed: {e}", file=sys.stderr)
 
 
@@ -131,8 +134,8 @@ echo $? > /home/ubuntu/chunk.exit
 def main() -> int:
     pr = sys.argv[1]
     keep = "--keep" in sys.argv
-    ensure_started()
     try:
+        ensure_started()
         out = review(pr)
         print(out)
         if "--post" in sys.argv:
