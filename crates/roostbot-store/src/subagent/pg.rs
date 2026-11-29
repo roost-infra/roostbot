@@ -77,7 +77,7 @@ fn db_error(err: &sqlx::Error) -> StoreError {
     StoreError::Unavailable(err.to_string())
 }
 
-/// 断点的读列（与迁移 `0050_subagent_checkpoint.sql` 一致）。
+/// 断点的读列（与迁移 `0051_subagent_checkpoint.sql` 一致）。
 const CHECKPOINT_COLUMNS: &str = "name, turn_id, item_seq, artifacts, report, goal, constraints, \
      to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at";
 

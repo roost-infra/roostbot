@@ -29,7 +29,7 @@
 
 ## 形态（在 issue 里先定下来的部分）
 
-- **断点不存 messages**：`subagent_checkpoints` 一名字一行（迁移 `0050`），列按写入者
+- **断点不存 messages**：`subagent_checkpoints` 一名字一行（迁移 `0051`），列按写入者
   分工（报告 / 水位 / 目标约束）；写入是**列级 patch**（`coalesce`），三个写入者互不
   覆盖。读永远是并集。
 - **一条 SQL 覆盖"建断点 + 改一列"**：`insert … on conflict do update` 每列 `coalesce`，

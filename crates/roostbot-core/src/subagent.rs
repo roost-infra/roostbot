@@ -82,7 +82,7 @@ impl SubAgentReport {
     }
 }
 
-/// 一个子代理的断点（迁移 `0050_subagent_checkpoint.sql`，一名字一行）。
+/// 一个子代理的断点（迁移 `0051_subagent_checkpoint.sql`，一名字一行）。
 ///
 /// 三种写入者共用这一行：
 ///

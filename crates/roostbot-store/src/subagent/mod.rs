@@ -192,7 +192,7 @@ pub trait SubAgentStore: Send + Sync + std::fmt::Debug {
 
     /// 写断点的**一部分**（列级 patch，`None` = 不动这一列）。
     ///
-    /// 三个写入者各管一列（见迁移 `0050_subagent_checkpoint.sql`）：报告、
+    /// 三个写入者各管一列（见迁移 `0051_subagent_checkpoint.sql`）：报告、
     /// 水位、目标/约束。整行覆盖会让后写的抹掉先写的，所以这里只有 patch。
     /// 行不存在时先插入再 patch（`on conflict do update`），因此不需要单独的
     /// "建断点"调用。
