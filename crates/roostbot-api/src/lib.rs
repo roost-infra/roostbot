@@ -41,6 +41,8 @@ pub mod browser;
 pub mod browser_egress;
 // 浏览器帧的抓取 / 缓存 / latest-wins 合流：WS 帧流与 REST 截图共用一份缓存。
 pub mod browser_frames;
+// 浏览器导航历史：每个工作区的 URL 栈（back / forward / reload 由控制面算目标）。
+pub mod browser_history;
 // 浏览器帧流的上行输入：线上形状 → 校验 → MCP 工具调用（限流在这里）。
 pub mod browser_input;
 // 浏览器接管仲裁：ControlLease（人 / agent 谁在动页面）。
@@ -117,6 +119,9 @@ pub mod workspace_names;
 pub use admission::Admission;
 pub use bot_resolver::{ModelChoice, choose_model, guarded_tools, memory_scopes, narrow_tools};
 pub use browser::{BrowserCtx, BrowserError, BrowserRuntime, BrowserView, ControlRole};
+pub use browser_history::{
+    BrowserHistory, HistoryAction, HistoryError, HistoryState, NavigationTarget,
+};
 pub use browser_lease::{ControlKind, ControlLease, ControlState, TakeOutcome};
 pub use catalog::{
     CatalogError, ModelCatalog, ModelEntry, ModelFactory, ModelView, ProviderEntry, ResolvedModel,

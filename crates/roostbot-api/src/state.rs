@@ -37,6 +37,7 @@ use crate::browser_egress::BrowserEgress;
 use crate::browser_frames::{FrameCache, FrameSource};
 use crate::browser_lease::ControlLease;
 use crate::browser_mcp::BrowserMcpConfig;
+use crate::browser_history::BrowserHistory;
 use crate::cancels::Cancels;
 use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
@@ -273,6 +274,11 @@ pub struct AppState {
     ///
     /// 与桌面接管**共享语义、不共享代码**（设计文档 §3.1）。
     pub browser_lease: Arc<ControlLease>,
+    /// 浏览器导航历史（进程内，工作区 → URL 栈，见 [`BrowserHistory`]）。
+    ///
+    /// Playwright MCP 没有稳定的 back / forward 动作，所以控制面记下每次成功的
+    /// `open`，把 `back` / `forward` / `reload` 翻成一个 `browser_navigate`。
+    pub browser_history: Arc<BrowserHistory>,
     /// 浏览器 MCP 的 streamable HTTP 端点（`ROOSTBOT_BROWSER_MCP_URL`）。
     ///
     /// `None` = 这个部署没配浏览器：不注册 `browser` 内置 MCP server、真实现
@@ -943,6 +949,7 @@ impl AppStateBuilder {
             desktop,
             browser: None,
             browser_lease: Arc::new(ControlLease::new()),
+            browser_history: Arc::new(BrowserHistory::new()),
             browser_mcp: browser_mcp.clone(),
             browser_frames: None,
             browser_egress: self
