@@ -3254,6 +3254,7 @@ dependencies = [
  "async-openai",
  "async-trait",
  "chrono",
+ "eventsource-stream",
  "futures-util",
  "reqwest",
  "roostbot-agent",

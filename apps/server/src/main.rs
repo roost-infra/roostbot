@@ -126,11 +126,21 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("构造帧总线失败")?;
     tracing::info!("帧总线就绪");
+    // 模型清单（issue #187）：**坏清单 = 启动失败**。`fallbacks` 指向不存在的
+    // 模型这种错误，只有等到主模型 429 的那一刻才会被走到——那时运维早已不在
+    // 现场。所以这里用严格加载：清单无效就 `bail!`，不静默降级成 echo。
+    // 文件缺失 / 为空仍然回退进程内 echo（零配置开发）。
+    let catalog = Arc::new(
+        roostbot_api::catalog::ModelCatalog::load_strict()
+            .context("加载模型清单失败（models.json）")?,
+    );
+    tracing::info!(default = catalog.default_key(), "模型清单就绪（含降级链）");
     let mut builder = AppState::builder(settings.clone(), db.clone())
         .with_telemetry(telemetry.telemetry())
         .with_frames(frames)
         .with_secret_box(Arc::new(secrets))
-        .with_config_integrations(Arc::new(integrations));
+        .with_config_integrations(Arc::new(integrations))
+        .with_catalog(catalog);
     if let Some(issuer) = gateway {
         builder = builder.with_grant_issuer(Arc::new(issuer));
     }

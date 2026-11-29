@@ -101,6 +101,33 @@ pub enum Notification {
         /// 没有 SSE 流可承载，不在本帧出现（ADR 0023）。
         recovery: String,
     },
+    /// 模型降级（issue #187）：本回合从一个模型切到了链上的下一个。
+    ///
+    /// 字段名照 `apps/web/src/types/sse.ts` 的 `ModelFallbackEvent` 逐字对齐
+    /// （前端是契约）：`from_model` / `to_model` / `from_is_primary` / `error` /
+    /// `attempts_on_from`。`status_code` 字段前端有，但我们的 `ModelError` 只带
+    /// 有限的重试原因、不带原始状态码，所以这里**不发**它（前端按 `null` 处理）。
+    ///
+    /// **瞬时帧**，与 `retry` 同口径：不落 item，因此刷新后的历史里没有它
+    /// （要持久化才能回放，见 ADR 0031 的代价一节）。回合没结束——终态由整条
+    /// 降级链的最终结果决定，`turn_completed` 也不会因此带 `recovery`。
+    ModelFallback {
+        /// 失败的那个模型的目录 key。
+        from_model: String,
+        /// 接手的那个模型的目录 key。
+        to_model: String,
+        /// `from_model` 是不是主模型（false = 又一次降级）。
+        from_is_primary: bool,
+        /// 失败原因原文，仅用于展示。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// 在 `from_model` 上尝试过的次数（含首次）。
+        #[serde(default)]
+        attempts_on_from: u32,
+        /// 接手方的 provider 名（降级可能换一家，前端据此显示"谁付钱"）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_provider: Option<String>,
+    },
     /// 回合结束。每个 turn 恰好一个。
     TurnCompleted {
         turn_id: TurnId,
@@ -175,6 +202,7 @@ impl Notification {
             Self::ItemCompleted { .. } => "item_completed",
             Self::InboxSpliced { .. } => "inbox_spliced",
             Self::Retry { .. } => "retry",
+            Self::ModelFallback { .. } => "model_fallback",
             Self::TurnCompleted { .. } => "turn_completed",
         }
     }
@@ -253,10 +281,10 @@ mod tests {
             turn_id: TurnId::now(),
             status: TurnStatus::Cancelled,
             error: None,
-            usage: Some(usage),
             cache_hit_ratio: Some(0.64),
             next_turn_queued: true,
             token_totals: Some(TokenTotals::from_usage(&usage)),
+            usage: Some(usage),
             recovery: None,
         };
         assert_eq!(n.type_name(), "turn_completed");
@@ -370,6 +398,31 @@ mod tests {
         ));
     }
 
+    /// issue #187：`model_fallback` 的线上形状必须与前端 `ModelFallbackEvent`
+    /// （`apps/web/src/types/sse.ts`）逐字对齐——前端是契约，字段名不能自己发明。
+    #[test]
+    fn model_fallback_frame_matches_the_frontend_shape() {
+        let n = Notification::ModelFallback {
+            from_model: "deepseek-chat".to_owned(),
+            to_model: "deepseek-reasoner".to_owned(),
+            from_is_primary: true,
+            error: Some("429: 额度用尽".to_owned()),
+            attempts_on_from: 4,
+            to_provider: Some("deepseek".to_owned()),
+        };
+        assert_eq!(n.type_name(), "model_fallback");
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["type"], "model_fallback");
+        assert_eq!(json["from_model"], "deepseek-chat");
+        assert_eq!(json["to_model"], "deepseek-reasoner");
+        assert_eq!(json["from_is_primary"], true);
+        assert_eq!(json["error"], "429: 额度用尽");
+        assert_eq!(json["attempts_on_from"], 4);
+        assert_eq!(json["to_provider"], "deepseek");
+        // 往返一致（帧在 hub 里被序列化后重放）。
+        assert_eq!(serde_json::from_value::<Notification>(json).unwrap(), n);
+    }
+
     /// P1.5 #4：`token_totals` 与 `usage` 同源（不是第二套计数），且可缺省。
     #[test]
     fn turn_completed_token_totals_mirror_usage() {
@@ -392,8 +445,8 @@ mod tests {
             turn_id: TurnId::now(),
             status: TurnStatus::Completed,
             error: None,
-            usage: Some(usage),
             cache_hit_ratio: usage.cache_hit_ratio(),
+            usage: Some(usage),
             next_turn_queued: false,
             token_totals: Some(totals),
             recovery: None,

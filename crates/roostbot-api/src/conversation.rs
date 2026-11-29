@@ -100,6 +100,8 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::Retry { .. }
         // issue #196：内容心跳只走传输层，不是历史事实。
         | Notification::Heartbeat { .. }
+        // issue #187：降级是回合内的事件，不是历史 item（与 `retry` 同口径）。
+        | Notification::ModelFallback { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -407,6 +409,8 @@ pub(crate) struct RunStart {
     /// 只用于 `model_*` 指标 label；模型句柄本身仍是 `model`。
     pub provider: String,
     pub model_key: String,
+    /// 降级链（issue #187）：主模型失败且可降级时按顺序尝试。空 = 不降级。
+    pub fallbacks: Vec<TurnModelFallback>,
 }
 
 /// 起跑用的模型句柄 + 身份：房间与线程两条路径共用。
@@ -415,6 +419,59 @@ pub(crate) struct TurnModel {
     pub context_window: u32,
     pub provider: String,
     pub key: String,
+}
+
+/// 降级链上的一跳（issue #187）：已构造好的模型 + 它自己的指标身份。
+///
+/// 为什么要"自己的"：`TimedModel` 在 `spawn_run` 里把 provider / model_key 绑成
+/// 指标 label。如果整条链共用一个句柄，降级之后的 `model_calls_total` /
+/// `model_duration` 会全部记在主模型名下——降级观测直接变成假数据。
+pub(crate) struct TurnModelFallback {
+    pub model: Arc<dyn Model>,
+    pub provider: String,
+    pub key: String,
+}
+
+/// 把解析好的降级链构造成可跑的模型。
+///
+/// 失败语义刻意不对称：
+/// - **主模型**构造失败 = 起跑失败（与引入降级前逐字一致，调用方照旧报
+///   `model_init_failed` / `BotError`）；
+/// - **候选**构造失败只 `warn!` 跳过：候选存在的意义就是兜底，兜不住不该把
+///   一个本来能跑的回合拖垮。
+pub(crate) fn build_turn_chain(
+    state: &AppState,
+    chain: crate::catalog::ResolvedChain,
+) -> Result<(TurnModel, Vec<TurnModelFallback>), roostbot_agent::model::ModelError> {
+    let crate::catalog::ResolvedChain { primary, fallbacks } = chain;
+    let context_window = primary.context_window;
+    let provider = primary.provider.clone();
+    let key = primary.key.clone();
+    let model = state.model_factory.build(&primary)?;
+    let mut built = Vec::with_capacity(fallbacks.len());
+    for candidate in fallbacks {
+        match state.model_factory.build(&candidate) {
+            Ok(model) => built.push(TurnModelFallback {
+                model,
+                provider: candidate.provider,
+                key: candidate.key,
+            }),
+            Err(err) => tracing::warn!(
+                model = %candidate.key,
+                error = %err,
+                "降级候选构造失败，跳过"
+            ),
+        }
+    }
+    Ok((
+        TurnModel {
+            model,
+            context_window,
+            provider,
+            key,
+        },
+        built,
+    ))
 }
 
 /// 毫秒 → 秒（指标口径）。毫秒值远小于 f64 精度上限，转换无损可忽略。
@@ -532,6 +589,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         source,
         provider,
         model_key,
+        fallbacks,
     } = start;
     let telemetry = state.telemetry.clone();
     telemetry.run_started(source);
@@ -549,6 +607,25 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         provider,
         model_key.clone(),
     ));
+    // 降级链（issue #187）：**每跳各自**包一层指标装饰器。降级到别的 provider 时
+    // `model_calls_total{provider,model}` 记的是真正被调用的那个模型。
+    let fallbacks: Vec<roostbot_agent::engine::FallbackModel> = fallbacks
+        .into_iter()
+        .map(|fallback| {
+            let model: Arc<dyn Model> = std::sync::Arc::new(TimedModel::new(
+                fallback.model,
+                metrics.clone(),
+                telemetry.clone(),
+                fallback.provider.clone(),
+                fallback.key.clone(),
+            ));
+            roostbot_agent::engine::FallbackModel {
+                model,
+                key: fallback.key,
+                provider: fallback.provider,
+            }
+        })
+        .collect();
     // AppState 是句柄（内部全是 Arc）：克隆一份给后台任务，避免整段 spawn 借用 &AppState。
     let state = state.clone();
     // **取消登记**：这是 HTTP 的 `POST …/interrupt` 与后台引擎之间的握手点。
@@ -948,6 +1025,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // `context_tokens_after_compaction` 的出口（见 `roostbot-compaction`）。
     .with_telemetry(state.telemetry.clone());
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, max_steps());
+        // 降级链（issue #187）：主模型的目录 key 给 `Usage.model` /
+        // `model_fallback.from_model` 用；候选按清单顺序尝试。
+        engine = engine.with_model_key(model_key.clone());
+        engine = engine.with_fallbacks(fallbacks);
         // 引擎侧 span / 指标（`model.call`、`tool.call`、`model_retries_total`…）：
         // 句柄从这里交给引擎，默认 disabled 时全部 no-op。
         engine = engine.with_telemetry(state.telemetry.clone());
@@ -1018,7 +1099,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         }
         // 终态落库要带用量：PG 写进 `runs.usage`，`GET /v1/runs/{id}` 原样透出
         // （含缓存读/写）。失败路径没有可信用量，传 `None`。
-        let usage = result.as_ref().ok().map(|outcome| *outcome.usage());
+        let usage = result.as_ref().ok().map(|outcome| outcome.usage().clone());
 
         // 关闭写入端并等写任务排空，再写终态：顺序反过来会让 GET 看到半截历史。
         drop(sink);
@@ -1044,7 +1125,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     run_id,
                     turn_id,
                     status,
-                    usage,
+                    // 后面还要用同一份 usage 打回合指标（步数），所以给事件一份拷贝。
+                    usage: usage.clone(),
                 },
             )
             .await
@@ -1079,16 +1161,29 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             telemetry.turn_steps(u64::from(usage.steps));
         }
         telemetry.turn_tool_calls(metrics.tool_calls());
-        telemetry.model_chars(&model_key, stream_metrics.chars);
+        // 回合级的流式指标用**实际服务**的模型当 label（issue #187）：
+        // 降级之后 `model_key`（起跑时的主模型）已经不是这一轮真正出活的模型了，
+        // 继续用它会把候选的 ttft / chars 记到主模型头上。
+        let served_model_key = usage
+            .as_ref()
+            .and_then(|usage| usage.model.clone())
+            .unwrap_or_else(|| model_key.clone());
+        telemetry.model_chars(&served_model_key, stream_metrics.chars);
         // 把 stream_metrics 的采样接进直方图（日志保留，指标是同一份数据的另一种出口）。
         // ttft 只认正文增量，没有就不观测（不伪造 0）。
         if let Some(ttft_ms) = stream_metrics.ttft_ms {
-            telemetry.model_ttft(&model_key, ms_to_seconds(ttft_ms));
+            telemetry.model_ttft(&served_model_key, ms_to_seconds(ttft_ms));
         }
         // 每回合记 p50 / p95 两个观测（原始 gap 序列只在进程内，导出会放大内存）。
         if stream_metrics.chunks > 1 {
-            telemetry.model_chunk_gap(&model_key, ms_to_seconds(stream_metrics.chunk_gap_p50_ms));
-            telemetry.model_chunk_gap(&model_key, ms_to_seconds(stream_metrics.chunk_gap_p95_ms));
+            telemetry.model_chunk_gap(
+                &served_model_key,
+                ms_to_seconds(stream_metrics.chunk_gap_p50_ms),
+            );
+            telemetry.model_chunk_gap(
+                &served_model_key,
+                ms_to_seconds(stream_metrics.chunk_gap_p95_ms),
+            );
         }
 
         // 变更流："回合结束"（用户级 feed 的写入点之一）。
@@ -1526,6 +1621,7 @@ mod tests {
                 source: roostbot_telemetry::RunSource::Thread,
                 provider: "test".to_owned(),
                 model_key: "test-model".to_owned(),
+                fallbacks: Vec::new(),
             },
         );
     }

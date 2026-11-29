@@ -177,6 +177,8 @@ fn persistable(notification: &Notification) -> Option<Item> {
         | Notification::Heartbeat { .. }
         | Notification::InboxSpliced { .. }
         | Notification::Retry { .. }
+        // issue #187：降级是回合内的事件，不进 items（与 `retry` 同口径）。
+        | Notification::ModelFallback { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }

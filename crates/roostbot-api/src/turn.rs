@@ -27,9 +27,6 @@
 //! 边界：本函数只负责**接受**回合（202 / job 成功），引擎在后台跑；
 //! 调用方拿到的 `run_id` 可以用来查状态或订阅 SSE。
 
-use std::sync::Arc;
-
-use roostbot_agent::model::Model;
 use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
@@ -303,19 +300,22 @@ pub async fn start_turn_with_source(
         .and_then(|bot| bot.provider.as_deref())
         .map(str::trim)
         .filter(|provider| !provider.is_empty());
-    let resolved = state
+    // issue #187：解析出**整条**降级链（主模型 + 候选）。链的候选只做尽力而为，
+    // 主模型的失败语义与引入降级前完全一致。
+    let chain = state
         .catalog
-        .resolve_for_provider(&selected, plan, bot_provider)
+        .resolve_chain(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
-    let model: Arc<dyn Model> = state.model_factory.build(&resolved).map_err(|err| {
-        tracing::error!(model = %selected, error = %err, "模型构造失败");
-        // 契约 §4：构造失败要标记不可用，下一次列表可见。
-        state.mark_model_unavailable(&selected);
-        ApiError::ModelInitFailed {
-            model: selected.clone(),
-            reason: err.to_string(),
-        }
-    })?;
+    let (turn_model, fallbacks) =
+        crate::conversation::build_turn_chain(state, chain).map_err(|err| {
+            tracing::error!(model = %selected, error = %err, "模型构造失败");
+            // 契约 §4：构造失败要标记不可用，下一次列表可见。
+            state.mark_model_unavailable(&selected);
+            ApiError::ModelInitFailed {
+                model: selected.clone(),
+                reason: err.to_string(),
+            }
+        })?;
 
     // 校验通过后才建线程，并把选中的模型写进线程设置（两种存储都落库）。
     //
@@ -568,15 +568,16 @@ pub async fn start_turn_with_source(
             resume,
             skills,
             known_skills,
-            model,
+            model: turn_model.model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
-            context_window: resolved.context_window,
+            context_window: turn_model.context_window,
             bot,
             vault_file,
             grant,
             source,
-            provider: resolved.provider.clone(),
-            model_key: resolved.key.clone(),
+            provider: turn_model.provider,
+            model_key: turn_model.key,
+            fallbacks,
         },
     );
     Ok(StartedTurn { run_id, turn_id })

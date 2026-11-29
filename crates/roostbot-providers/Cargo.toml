@@ -1,6 +1,6 @@
 [package]
 name = "roostbot-providers"
-description = "真实模型适配：OpenAI 兼容（DeepSeek / OpenRouter / xAI / Groq / Ollama / vLLM）+ fixture 回放。"
+description = "真实模型适配：OpenAI 兼容（DeepSeek / OpenRouter / xAI / Groq / Ollama / vLLM）+ Anthropic 兼容（Messages API）+ fixture 回放。"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,10 @@ async-trait = { workspace = true }
 futures-util = { workspace = true }
 async-openai = { version = "0.43", default-features = false, features = ["rustls", "chat-completion", "byot"] }
 reqwest = { workspace = true }
+# Anthropic Messages API 的 SSE 分帧。这里刻意不引 Anthropic 官方 SDK：只需要
+# 一个事件流解析器，而 eventsource-stream 已经是 async-openai 的传递依赖
+# （Cargo.lock 里本来就有），不增加新的供应链面。
+eventsource-stream = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

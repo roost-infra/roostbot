@@ -9,7 +9,10 @@
       "tier": 0,
       "visible": true,
       "context_window": 128000,
-      "reasoning_efforts": []
+      "reasoning_efforts": [],
+      "fallbacks": [
+        "deepseek-v4.1-flash"
+      ]
     },
     {
       "key": "deepseek-v4.1-flash",

@@ -35,11 +35,23 @@ InboxSpliced · Retry · TurnCompleted
 | `steering_delivered` | `InboxSpliced`（steered）| 直接映射 |
 | `workflow_status` | `ItemKind::SubAgentResult` | 部分映射 |
 | `finish` | `TurnCompleted` | 直接映射 |
-| `model_retry` / `model_fallback` | 引擎有重试，但**不发事件** | 暂不发（UI 默认展示）|
+| `model_fallback` | `model_fallback`（瞬时帧）| issue #187：主模型失败后切链 |
+| `model_retry` | 无（我们发的是 `retry`，回合已结束）| 语义不同，见 ADR 0023 / 0031 |
 | `task_steering_accepted` | 子代理没有 steering | 恒不发 |
 | `provenance` | 我们没有 provenance 记录 | 恒不发 |
 
-**13 直接映射 · 3 合成 · 3 不发（UI 自动降级）。**
+**13 直接映射 · 1 瞬时帧 · 3 合成 · 2 不发（UI 自动降级）。**
+
+`model_fallback` 是**回合内**的事实（issue #187 / ADR 0031）：帧形状与前端
+`ModelFallbackEvent`（`apps/web/src/types/sse.ts`）逐字对齐，字段为
+`from_model` / `to_model` / `from_is_primary` / `error` / `attempts_on_from` /
+`to_provider`。它**不**落 item、不改变终态——`turn_completed` 的 `status` 与
+`recovery` 只由整条降级链的最终结果决定。
+
+已知限制：随包的 Web 项目器（`apps/web/src/lib/roostbot/projectFrame.ts`）目前
+显式丢弃这一帧，所以服务端已经把事实送到 SSE，浏览器里还看不到降级提示；
+`processStreamEvent.ts` 侧已经能消费它，缺的是一次前端映射改动（`web/` 是契约，
+不在本仓改动范围内）。
 
 ## 三个必须设计的点
 
