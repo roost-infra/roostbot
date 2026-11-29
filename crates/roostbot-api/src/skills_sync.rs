@@ -596,6 +596,18 @@ fn has_unexpected_entries(dir: &Path, expected: &BTreeMap<String, String>) -> bo
                 return true;
             };
             let rel = rel.to_string_lossy().replace('\\', "/");
+            // `.git*`（`.gitignore` / `.gitattributes` / `.git/`）是仓库元数据，用户可以
+            // 合法地放在技能目录里：发现流程本来就跳过它，所以它永远不在 `expected`
+            // 里，把它算成"多余"会让这类技能每次同步都被判脏、反复重写。
+            // `__pycache__` 不同——那是解释器生成的垃圾，本来就该被 prune 掉，所以
+            // 它不在这条豁免里（见 `filtered_extra_entries_still_count_as_dirty`）。
+            if rel
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with(".git"))
+            {
+                continue;
+            }
             if kind.is_dir() {
                 // 合法目录 = 某个期望文件的祖先（`scripts/x.py` 让 `scripts` 合法）。
                 let prefix = format!("{rel}/");
@@ -1824,6 +1836,47 @@ mod tests {
         assert_eq!(
             lock.skills["morning-note"].source_type,
             SOURCE_TYPE_PLATFORM
+        );
+    }
+
+    /// `.gitignore` 这类仓库元数据不算"目录脏"。
+    ///
+    /// 发现流程故意跳过 `.git*`，所以它永远不在 `expected` 里；把它算成多余会让
+    /// 用户技能（`skill_dir_matches` 也守卫 DB 技能的写回）每次同步都被判脏、
+    /// 反复重写。与 `__pycache__` 的区别是：那是解释器生成的垃圾，本来就该 prune。
+    #[tokio::test]
+    async fn git_metadata_does_not_make_a_skill_dir_dirty() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        store
+            .create(NewSkill::new(
+                "user-alice",
+                None,
+                "notes",
+                "# 笔记\n\n- 一条\n",
+            ))
+            .await
+            .unwrap();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+
+        let dir = skills_dir(&root(&temp)).join("notes");
+        std::fs::write(dir.join(".gitignore"), "*.pyc\n").unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(
+            report.written.is_empty(),
+            "带 .gitignore 的技能不该被重写: {:?}",
+            report.written
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "*.pyc\n",
+            ".gitignore 必须还在"
         );
     }
 
