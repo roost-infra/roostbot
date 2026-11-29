@@ -1245,9 +1245,9 @@ pub async fn list_queued_comments(
 /// 谁能写评论就等于谁能往那个工作区的对话里塞话。读侧一直是"知道 id 就能读"
 /// （分享码/授权链另算），写侧没有理由更宽。
 ///
-/// 工作区行不存在时放行：测试与迁移脚本会直接 `artifact.create` 造种子行
-/// （没有 workspace 行），生产里每个制品都有真的工作区，所以这条检查在
-/// 真实路径上始终生效。
+/// 工作区行不存在时**只在 dev** 放行：测试与迁移脚本会直接 `artifact.create`
+/// 造种子行（没有 workspace 行）；生产里工作区行缺失说明制品是孤儿数据，
+/// 这时没有可判定的归属方，一律按不存在处理（不给"孤儿制品谁都能写"开后门）。
 async fn ensure_artifact_writer(
     state: &AppState,
     principal: &Principal,
@@ -1255,7 +1255,10 @@ async fn ensure_artifact_writer(
 ) -> Result<(), ArtifactError> {
     let workspace_id = roostbot_core::WorkspaceId::from_uuid(artifact.workspace_id);
     let Some(workspace) = state.stores.workspace.get(workspace_id).await? else {
-        return Ok(());
+        if state.settings.env == roostbot_core::Env::Dev {
+            return Ok(());
+        }
+        return Err(ArtifactError::NotFound(artifact.id.to_string()));
     };
     if workspace.owner_id == principal.user_id {
         return Ok(());

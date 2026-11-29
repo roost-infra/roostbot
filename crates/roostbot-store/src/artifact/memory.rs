@@ -456,7 +456,7 @@ impl ArtifactStore for MemoryArtifactStore {
         thread_id: ThreadId,
         user_id: &str,
         limit: usize,
-    ) -> Result<Vec<(ArtifactComment, String)>, StoreError> {
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError> {
         let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
         let queued = queued(&inner, thread_id, user_id, None, limit);
         let timestamp = now();
@@ -474,7 +474,8 @@ impl ArtifactStore for MemoryArtifactStore {
                 .comment_reads
                 .insert((taken.id, user_id.to_owned()), timestamp.clone());
         }
-        // 路径跟着评论一起返回：注入方不再单独查（那一步失败会吞掉评论）。
+        // 路径与追问跟着评论一起返回：注入方不再单独查（那一步失败会吞掉评论，
+        // 或让模型看到已经被追问撤销的旧要求）。
         Ok(queued
             .into_iter()
             .map(|comment| {
@@ -483,7 +484,13 @@ impl ArtifactStore for MemoryArtifactStore {
                     .get(&comment.artifact_id)
                     .map(|artifact| artifact.path.clone())
                     .unwrap_or_default();
-                (comment, path)
+                let replies = inner
+                    .messages
+                    .iter()
+                    .filter(|message| message.comment_id == comment.id)
+                    .map(|message| message.body.clone())
+                    .collect();
+                (comment, path, replies)
             })
             .collect())
     }

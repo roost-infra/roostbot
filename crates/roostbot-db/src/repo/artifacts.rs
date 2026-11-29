@@ -99,6 +99,9 @@ pub struct QueuedCommentRow {
     #[sqlx(flatten)]
     pub comment: CommentRow,
     pub artifact_path: String,
+    /// 评论线程里的追问（`seq` 升序的正文）。**领取时就取**，否则"已经置 sent、
+    /// 再单独查追问失败"会让模型只看到被撤销的旧要求。
+    pub replies: serde_json::Value,
 }
 
 #[derive(Debug, Clone)]
@@ -558,7 +561,11 @@ impl ArtifactRepo {
                  on conflict (user_id, comment_id) do update set read_at = now() \
                  returning comment_id \
              ) \
-             select updated.*, a.path as artifact_path \
+             select updated.*, a.path as artifact_path, \
+                    coalesce(( \
+                        select jsonb_agg(m.body order by m.seq) \
+                        from artifact_comment_messages m \
+                        where m.comment_id = updated.id), '[]'::jsonb) as replies \
              from updated join artifacts a on a.id = updated.artifact_id \
              order by updated.created_at asc, updated.id asc"
         ))

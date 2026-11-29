@@ -108,8 +108,18 @@ fn comment_from_row(row: CommentRow) -> ArtifactComment {
     }
 }
 
-fn queued_from_row(row: QueuedCommentRow) -> (ArtifactComment, String) {
-    (comment_from_row(row.comment), row.artifact_path)
+fn queued_from_row(row: QueuedCommentRow) -> (ArtifactComment, String, Vec<String>) {
+    let replies = row
+        .replies
+        .as_array()
+        .map(|replies| {
+            replies
+                .iter()
+                .filter_map(|reply| reply.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    (comment_from_row(row.comment), row.artifact_path, replies)
 }
 
 fn message_from_row(row: CommentMessageRow) -> ArtifactCommentMessage {
@@ -368,7 +378,7 @@ impl ArtifactStore for PgArtifactStore {
         thread_id: ThreadId,
         user_id: &str,
         limit: usize,
-    ) -> Result<Vec<(ArtifactComment, String)>, StoreError> {
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         Ok(
             ArtifactRepo::deliver_queued_comments(&self.pool, thread_id.as_uuid(), user_id, limit)

@@ -343,14 +343,15 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
     /// **同一个存储动作里**把它们置成 `Sent` 并给 `user_id` 记已读，所以并发两次
     /// send 不会重复带同一批。
     ///
-    /// 返回 `(评论, 制品路径)`：路径在领取时一次取好，注入方不必再查一次——
-    /// 否则"已经置 sent、却查不到路径"会让评论被静默吞掉。
+    /// 返回 `(评论, 制品路径, 追问正文)`：路径与追问都在领取时一次取好——否则
+    /// "已经置 sent、却查不到路径/追问"会让评论被静默吞掉，或让模型只看到
+    /// 已经被追问撤销的旧要求。
     async fn deliver_queued_comments(
         &self,
         thread_id: ThreadId,
         user_id: &str,
         limit: usize,
-    ) -> Result<Vec<(ArtifactComment, String)>, StoreError>;
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError>;
 
     // ------------------------------------------------------------ 批次 4b
 

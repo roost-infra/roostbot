@@ -179,9 +179,10 @@ GET    /v1/artifacts/threads/{thread_id}/queued-comments           线程待处�
 - `queued-comments` → `{comments: [QueuedCommentView], next_after}`，按创建时间升序；
   `QueuedCommentView` = `CommentView` + `workspace_id / artifact_path / artifact_name`。
   `?after=` 接收上一页的 `next_after`（RFC 3339 严格大于），`?limit=` 默认 20 / 上限 200。
-  返回该线程排队中、当前用户未读的评论（`delivery = queued`，线程是评论自己
-  排的那个，或没排线程而制品绑在这个线程上——见 §3.2）；线程不存在或不属于
-  调用方一律 404。
+  返回该线程排队中的评论（`delivery = queued`）：**显式排队**（评论自带
+  `thread_id`，就是这个线程）不看已读；**老口径**（没写 `thread_id`、制品绑在
+  这个线程上）只返回当前用户未读的（迁移前的语义）。见 §3.2；线程不存在或
+  不属于调用方一律 404。
 
 ---
 
@@ -244,7 +245,17 @@ send 不会重复带）。临时消息不是 system（不动前缀缓存）、�
 以及用户原话；原话截 500 字符、锚点引用截 200 字符。
 
 `GET /artifacts/threads/{thread_id}/queued-comments` 与起跑时的领取用**同一个口径**
-（`delivery = queued` 且该用户未读），所以前端队列里看到的，就是下一次 send 带走的。
+（`delivery = queued`），所以前端队列里看到的，就是下一次 send 带走的。口径分两支：
+
+- **显式排队**：评论自带 `thread_id`（就是这个线程）——只看 `delivery`，**不看已读**。
+  已读是"人看过了"，与"要不要送给 agent"是两件事；否则把一条已投递的评论 PATCH
+  回 `queued` 会因为它已有已读记录而永远送不出去。
+- **老口径**：没写 `thread_id`、制品绑定在这个线程上——保留"未读即在队列里"
+  （迁移前的评论只有这个语义）。
+
+领取时**路径与追问一起返回**：`{comment_id, path, label, quote, 位置, 评论人,
+原话, 追问…}` 一次取全，不再二次查询（否则"已经置 `sent`、却查不到路径/追问"
+会让评论被静默吞掉，或让模型只看到已经被追问撤销的旧要求）。
 
 ---
 

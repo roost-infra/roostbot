@@ -30,9 +30,8 @@
 use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
-use roostbot_store::{ArtifactCommentMessage, ThreadEventKind};
+use roostbot_store::ThreadEventKind;
 use roostbot_telemetry::RunSource;
-use uuid::Uuid;
 
 use crate::auth::{Principal, plan_tier};
 use crate::bot_resolver;
@@ -600,17 +599,17 @@ use crate::conversation::{
     RunStart, home_workspace, load_history, persist_turn_start, record_thread_event, spawn_run,
 };
 
-/// 领走该线程排队的文件评论（路径随评论一起返回），并补上评论线程里的追问。
+/// 领走该线程排队的文件评论。路径与追问由存储层在**同一个动作**里一起返回
+/// （见 `ArtifactStore::deliver_queued_comments`），这里只做渲染前的组装。
 ///
 /// 存储层的错误在这里降级成空列表 + warn：评论是**附加上下文**，取不到不该让
 /// 用户这一句话发不出去（与 `sync_session_system` 的"簿记失败不拦回合"同一条）。
-/// 追问取不到时只丢追问、保留根正文（同一原则）。
 async fn deliver_queued_comments(
     state: &AppState,
     thread_id: ThreadId,
     user_id: &str,
 ) -> Vec<crate::message_comments::InjectedComment> {
-    let claimed = match state
+    match state
         .stores
         .artifact
         .deliver_queued_comments(
@@ -620,62 +619,15 @@ async fn deliver_queued_comments(
         )
         .await
     {
-        Ok(claimed) => claimed,
+        Ok(claimed) => claimed
+            .into_iter()
+            .map(|(comment, path, replies)| {
+                crate::message_comments::InjectedComment::new(&comment, path, replies)
+            })
+            .collect(),
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "领取排队评论失败，本轮不带评论");
-            return Vec::new();
-        }
-    };
-    let mut injected = Vec::with_capacity(claimed.len());
-    let mut replies_by_artifact: std::collections::HashMap<Uuid, Vec<ArtifactCommentMessage>> =
-        std::collections::HashMap::new();
-    for (comment, path) in claimed {
-        let replies = if comment_messages_cached(
-            state,
-            &mut replies_by_artifact,
-            comment.artifact_id,
-        )
-        .await
-        {
-            replies_by_artifact
-                .get(&comment.artifact_id)
-                .map(|messages| {
-                    messages
-                        .iter()
-                        .filter(|message| message.comment_id == comment.id)
-                        .map(|message| message.body.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            // 追问读不到就只带根正文：一条评论的信息少一点，好过整条丢掉。
             Vec::new()
-        };
-        injected.push(crate::message_comments::InjectedComment::new(
-            &comment, path, replies,
-        ));
-    }
-    injected
-}
-
-/// 按制品缓存评论线程里的回复（一次 send 里同一制品通常只有一条评论）。
-/// 返回 `false` 表示这次读取失败（缓存里没有它的回复）。
-async fn comment_messages_cached(
-    state: &AppState,
-    cache: &mut std::collections::HashMap<Uuid, Vec<ArtifactCommentMessage>>,
-    artifact_id: Uuid,
-) -> bool {
-    if cache.contains_key(&artifact_id) {
-        return true;
-    }
-    match state.stores.artifact.comment_messages(artifact_id).await {
-        Ok(messages) => {
-            cache.insert(artifact_id, messages);
-            true
-        }
-        Err(err) => {
-            tracing::warn!(%artifact_id, error = %err, "排队评论的追问读取失败，只带根正文");
-            false
         }
     }
 }
