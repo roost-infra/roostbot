@@ -177,6 +177,12 @@ fn map_artifact(err: ArtifactError) -> AgentToolError {
         | ArtifactError::InvalidPath(message)
         | ArtifactError::Internal(message) => AgentToolError::InvalidArgs(message),
         ArtifactError::TooLarge { reason } => AgentToolError::InvalidArgs((*reason).to_owned()),
+        // 锚点 / 投递去向被拒（issue #198）：模型拼错了参数，把原因原样回给它，
+        // 它才好改一版重试（这类错误本来就是"工具参数非法"）。
+        ArtifactError::InvalidAnchor(err) => AgentToolError::InvalidArgs(err.reason),
+        ArtifactError::InvalidDelivery => {
+            AgentToolError::InvalidArgs("delivery 只能是 note 或 queued".to_owned())
+        }
         ArtifactError::CommentNotFound
         | ArtifactError::UserNotFound(_)
         | ArtifactError::GrantReadOnly

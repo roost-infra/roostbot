@@ -478,6 +478,148 @@ export async function getAshareVolumeSurge(
   };
 }
 
+/** One holding of a combo-risk answer. */
+export interface AshareComboRiskItem {
+  symbol: string;
+  name: string;
+  /** Share of the portfolio, 0..1 as the endpoint normalizes it. */
+  weight: number | null;
+  /** Annualized volatility, a decimal (`0.18` is 18%). */
+  volatility: number | null;
+  /** Max drawdown over the window, a negative decimal (`-0.09` is -9%). */
+  maxDrawdown: number | null;
+  sharpe: number | null;
+  /** Sensitivity to the benchmark. */
+  beta: number | null;
+}
+
+/** The whole-portfolio view of the requested holdings. */
+export interface AshareComboRiskPortfolio {
+  volatility: number | null;
+  maxDrawdown: number | null;
+  sharpe: number | null;
+  beta: number | null;
+}
+
+/** How much of the book the top holdings carry. */
+export interface AshareComboRiskConcentration {
+  top1: number | null;
+  top3: number | null;
+  /** Herfindahl–Hirschman index, 0..1. */
+  hhi: number | null;
+}
+
+/** The cross-holdings correlation matrix, symmetric with a diagonal of 1. */
+export interface AshareComboRiskMatrix {
+  symbols: string[];
+  corr: Array<Array<number | null>>;
+}
+
+/** `GET /api/v1/market-data/ashare/combo-risk`. */
+export interface AshareComboRisk extends AshareEnvelope {
+  source: string | null;
+  /** The look-back the endpoint answered for, in trading days. */
+  window: number;
+  benchmark: string | null;
+  /** The normalized weights of `items`, in their order. */
+  weights: number[];
+  items: AshareComboRiskItem[];
+  portfolio: AshareComboRiskPortfolio;
+  concentration: AshareComboRiskConcentration;
+  matrix: AshareComboRiskMatrix;
+}
+
+function comboItemOf(raw: unknown): AshareComboRiskItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const symbol = text(row.symbol);
+  if (!symbol) return null;
+  return {
+    symbol,
+    name: text(row.name) ?? symbol,
+    weight: finite(row.weight),
+    volatility: finite(row.volatility),
+    maxDrawdown: finite(row.max_drawdown),
+    sharpe: finite(row.sharpe),
+    beta: finite(row.beta),
+  };
+}
+
+function comboPortfolioOf(raw: unknown): AshareComboRiskPortfolio {
+  const row = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    volatility: finite(row.volatility),
+    maxDrawdown: finite(row.max_drawdown),
+    sharpe: finite(row.sharpe),
+    beta: finite(row.beta),
+  };
+}
+
+function comboConcentrationOf(raw: unknown): AshareComboRiskConcentration {
+  const row = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return { top1: finite(row.top1), top3: finite(row.top3), hhi: finite(row.hhi) };
+}
+
+function comboMatrixOf(raw: unknown): AshareComboRiskMatrix {
+  if (!raw || typeof raw !== 'object') return { symbols: [], corr: [] };
+  const row = raw as Record<string, unknown>;
+  const symbols = Array.isArray(row.symbols)
+    ? row.symbols.map((value) => text(value)).filter((value): value is string => value !== null)
+    : [];
+  const corr = Array.isArray(row.corr)
+    ? row.corr.map((line) =>
+        Array.isArray(line) ? line.map((value) => finite(value)) : [],
+      )
+    : [];
+  return { symbols, corr };
+}
+
+/**
+ * GET /api/v1/market-data/ashare/combo-risk — a watchlist read as one book.
+ *
+ * `weights` is the reader's own split in the order of `symbols`; null/absent
+ * asks the endpoint for equal weights. The endpoint refuses a window with less
+ * than 60 aligned trading days with a 422 `insufficient_history` detail, which
+ * the widget reads from the error rather than a field here.
+ */
+export async function getAshareComboRisk(
+  symbols: readonly string[],
+  {
+    weights,
+    days,
+    benchmark,
+  }: { weights?: readonly number[] | null; days?: number; benchmark?: string } = {},
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<AshareComboRisk> {
+  const list = symbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean);
+  const params: Record<string, string | number> = { symbols: list.join(',') };
+  if (typeof days === 'number' && Number.isFinite(days) && days > 0) params.days = days;
+  if (weights && weights.length > 0) params.weights = weights.join(',');
+  if (benchmark) params.benchmark = benchmark;
+
+  const { data } = await api.get<Record<string, unknown>>(
+    '/api/v1/market-data/ashare/combo-risk',
+    { params, signal },
+  );
+  const items = Array.isArray(data.items)
+    ? data.items.map(comboItemOf).filter((item): item is AshareComboRiskItem => item !== null)
+    : [];
+  const rawWeights = Array.isArray(data.weights)
+    ? data.weights.map((value) => finite(value)).filter((value): value is number => value !== null)
+    : [];
+  return {
+    ...envelopeOf(data),
+    source: text(data.source),
+    window: count(data.window),
+    benchmark: text(data.benchmark),
+    weights: rawWeights,
+    items,
+    portfolio: comboPortfolioOf(data.portfolio),
+    concentration: comboConcentrationOf(data.concentration),
+    matrix: comboMatrixOf(data.matrix),
+  };
+}
+
 /** One daily bar of the indicator answer (`{t,o,h,l,c,v}`). */
 export interface AshareBar {
   time: string;

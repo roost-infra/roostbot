@@ -466,6 +466,7 @@ fn unwrap_content(result: &Value) -> String {
 /// 工具执行体：工具面在控制面，执行经 sandbox bridge。
 #[derive(Debug)]
 pub struct SandboxMcpTool {
+    server: String,
     spec: ToolSpec,
     bridge: Arc<SandboxStdioBridge>,
     remote_name: String,
@@ -475,12 +476,14 @@ pub struct SandboxMcpTool {
 impl SandboxMcpTool {
     #[must_use]
     pub fn new(
+        server: &str,
         spec: ToolSpec,
         bridge: Arc<SandboxStdioBridge>,
         remote_name: impl Into<String>,
         requires_approval: bool,
     ) -> Self {
         Self {
+            server: server.to_owned(),
             spec,
             bridge,
             remote_name: remote_name.into(),
@@ -491,6 +494,10 @@ impl SandboxMcpTool {
 
 #[async_trait]
 impl Tool for SandboxMcpTool {
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.server)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }

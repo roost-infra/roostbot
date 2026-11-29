@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use roostbot_core::WorkspaceId;
 use roostbot_core::text::casefold;
 use roostbot_protocol::Workspace;
+use roostbot_protocol::tool_surface::WorkspaceToolSettings;
 use uuid::Uuid;
 
 use super::{NewWorkspaceMove, WorkspaceMove, WorkspaceMovePhase, WorkspaceStore};
@@ -40,6 +41,8 @@ pub struct MemoryWorkspaceStore {
     positions: Mutex<HashMap<WorkspaceId, i32>>,
     /// `workspace_moves` 的内存等价物（P2.2 阶段 2）。
     moves: Mutex<HashMap<Uuid, WorkspaceMove>>,
+    /// `workspace_tool_settings` 的内存等价物（ADR 0032）：没有键 = 默认配置。
+    tool_settings: Mutex<HashMap<WorkspaceId, WorkspaceToolSettings>>,
 }
 
 impl MemoryWorkspaceStore {
@@ -182,6 +185,11 @@ impl WorkspaceStore for MemoryWorkspaceStore {
             self.positions
                 .lock()
                 .expect("工作区排序锁未被毒化")
+                .remove(&workspace_id);
+            // 对应 Postgres 的 `on delete cascade`：删工作区不留孤儿的配置行。
+            self.tool_settings
+                .lock()
+                .expect("工作区工具面配置锁未被毒化")
                 .remove(&workspace_id);
         }
         Ok(owns)
@@ -387,5 +395,133 @@ impl WorkspaceStore for MemoryWorkspaceStore {
             }
         }
         Ok(())
+    }
+
+    async fn tool_settings(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceToolSettings, StoreError> {
+        Ok(self
+            .tool_settings
+            .lock()
+            .expect("工作区工具面配置锁未被毒化")
+            .get(&workspace_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn set_tool_settings(
+        &self,
+        workspace_id: WorkspaceId,
+        settings: WorkspaceToolSettings,
+    ) -> Result<WorkspaceToolSettings, StoreError> {
+        // 工作区不存在 → 404（与 Postgres 的外键拒绝同一语义）。
+        if !self
+            .workspaces
+            .lock()
+            .expect("工作区存储锁未被毒化")
+            .contains_key(&workspace_id)
+        {
+            return Err(StoreError::WorkspaceNotFound(workspace_id));
+        }
+        self.tool_settings
+            .lock()
+            .expect("工作区工具面配置锁未被毒化")
+            .insert(workspace_id, settings.clone());
+        Ok(settings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use roostbot_protocol::tool_surface::{ToolExposureMode, WorkspaceToolSettings};
+
+    use super::*;
+
+    fn workspace(owner: &str) -> Workspace {
+        Workspace {
+            id: WorkspaceId::now(),
+            owner_id: owner.to_owned(),
+            name: "研究".to_owned(),
+            description: None,
+            access: roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite,
+            computer_id: None,
+            root_path: "/tmp/研究".to_owned(),
+            dir_name: "研究".to_owned(),
+            status: roostbot_protocol::workspace::WorkspaceStatus::Ready,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    /// ADR 0032：没有配置行 = 默认（不裁剪 + detailed）。
+    #[tokio::test]
+    async fn missing_row_reads_as_default() {
+        let store = MemoryWorkspaceStore::new();
+        let workspace = store.create(workspace("user-a")).await.expect("建工作区");
+        assert_eq!(
+            store.tool_settings(workspace.id).await.expect("读配置"),
+            WorkspaceToolSettings::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn put_then_get_round_trips() {
+        let store = MemoryWorkspaceStore::new();
+        let workspace = store.create(workspace("user-a")).await.expect("建工作区");
+        let settings = WorkspaceToolSettings {
+            disabled_tools: vec!["execute_code".to_owned()],
+            tool_exposure_mode: ToolExposureMode::Compact,
+            ..WorkspaceToolSettings::default()
+        };
+        let stored = store
+            .set_tool_settings(workspace.id, settings.clone())
+            .await
+            .expect("写配置");
+        assert_eq!(stored, settings);
+        assert_eq!(
+            store.tool_settings(workspace.id).await.expect("读配置"),
+            settings
+        );
+    }
+
+    /// 对应 Postgres 的 `on delete cascade`：删工作区不留孤儿的配置行。
+    #[tokio::test]
+    async fn deleting_the_workspace_drops_the_settings() {
+        let store = MemoryWorkspaceStore::new();
+        let workspace = store.create(workspace("user-a")).await.expect("建工作区");
+        store
+            .set_tool_settings(
+                workspace.id,
+                WorkspaceToolSettings {
+                    disabled_tools: vec!["execute_code".to_owned()],
+                    ..WorkspaceToolSettings::default()
+                },
+            )
+            .await
+            .expect("写配置");
+        assert!(
+            store
+                .delete(workspace.id, "user-a")
+                .await
+                .expect("删工作区")
+        );
+        assert_eq!(
+            store.tool_settings(workspace.id).await.expect("读配置"),
+            WorkspaceToolSettings::default(),
+            "删工作区必须把配置一起带走"
+        );
+    }
+
+    /// 工作区不存在 → `WorkspaceNotFound`（HTTP 层翻成 404，与 Postgres 的外键拒绝同语义）。
+    #[tokio::test]
+    async fn writing_to_a_missing_workspace_is_not_found() {
+        let store = MemoryWorkspaceStore::new();
+        let missing = WorkspaceId::now();
+        let err = store
+            .set_tool_settings(missing, WorkspaceToolSettings::default())
+            .await
+            .expect_err("不存在的工作区不能写配置");
+        assert!(matches!(err, StoreError::WorkspaceNotFound(id) if id == missing));
     }
 }

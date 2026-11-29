@@ -326,6 +326,18 @@ pub fn map_error(err: roostbot_market::MarketError) -> MarketError {
         roostbot_market::MarketError::Unavailable { code, message } => {
             MarketError::SourceUnavailable { code, message }
         }
+        // 请求合法但数据不够算：422 + 稳定 code，前端据此提示"历史不足"，
+        // 而不是当网络错误重试。
+        roostbot_market::MarketError::InsufficientHistory { available, minimum } => {
+            MarketError::Api(ApiError::unprocessable_with(json!({
+                "code": "insufficient_history",
+                "message": format!(
+                    "组合风险需要至少 {minimum} 个对齐交易日的历史，当前只有 {available} 个"
+                ),
+                "minimum_days": minimum,
+                "available_days": available,
+            })))
+        }
     }
 }
 

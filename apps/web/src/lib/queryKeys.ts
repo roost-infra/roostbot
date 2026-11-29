@@ -422,6 +422,10 @@ export const queryKeys = {
     // The unusual tape by filter: null = every event type.
     unusual: (type: string | null, limit: number) =>
       [...queryKeys.ashare.all, 'unusual', type, limit],
+    // A watchlist read as one book. The weights (null = equal) are in the key
+    // because each entry holds exactly one weighting of exactly those symbols.
+    comboRisk: (symbols: readonly string[], weights: number[] | null, days: number) =>
+      [...queryKeys.ashare.all, 'comboRisk', [...symbols], weights === null ? null : [...weights], days],
   },
   // The knowledge vault (`/knowledge`) and the dashboard widgets that read it.
   // No workspace id in any key: the API has none, it always means Home.

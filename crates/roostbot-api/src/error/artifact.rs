@@ -40,6 +40,11 @@ pub enum ArtifactError {
     GrantExpiry,
     /// `queued-comments?after=` 不是合法 RFC 3339（400 `invalid_after`）。
     InvalidAfter,
+    /// 评论锚点不合法（400 `invalid_anchor`，issue #198）。
+    InvalidAnchor(roostbot_store::AnchorError),
+    /// 投递去向不合法（400 `invalid_delivery`）：客户端只能给 `note` / `queued`，
+    /// `sent` 由服务端在注入后置位。
+    InvalidDelivery,
     /// 服务端内部错误（500）。
     Internal(String),
     /// 跨模块错误（存储 / 数据库 / 鉴权），沿用 [`ApiError`] 的出口。
@@ -55,7 +60,9 @@ impl ArtifactError {
             | Self::InvalidPath(_)
             | Self::GrantReadOnly
             | Self::GrantExpiry
-            | Self::InvalidAfter => StatusCode::BAD_REQUEST,
+            | Self::InvalidAfter
+            | Self::InvalidAnchor(_)
+            | Self::InvalidDelivery => StatusCode::BAD_REQUEST,
             Self::NotFound(_)
             | Self::CommentNotFound
             | Self::ThreadNotFound
@@ -93,6 +100,14 @@ impl ArtifactError {
             Self::GrantReadOnly => json!({ "code": "grant_read_only" }),
             Self::GrantExpiry => json!({ "code": "grant_expiry_invalid" }),
             Self::InvalidAfter => json!({ "code": "invalid_after" }),
+            Self::InvalidAnchor(err) => json!({
+                "code": err.code,
+                "reason": err.reason,
+            }),
+            Self::InvalidDelivery => json!({
+                "code": "invalid_delivery",
+                "allowed": ["note", "queued"],
+            }),
             Self::Api(err) => err.detail_json(),
         }
     }
@@ -169,6 +184,14 @@ impl From<ArtifactError> for ApiError {
             ArtifactError::InvalidAfter => {
                 Self::bad_request_with(json!({ "code": "invalid_after" }))
             }
+            ArtifactError::InvalidAnchor(err) => Self::bad_request_with(json!({
+                "code": err.code,
+                "reason": err.reason,
+            })),
+            ArtifactError::InvalidDelivery => Self::bad_request_with(json!({
+                "code": "invalid_delivery",
+                "allowed": ["note", "queued"],
+            })),
             ArtifactError::Internal(message) => Self::Internal(message),
         }
     }

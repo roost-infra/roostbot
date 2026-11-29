@@ -317,6 +317,11 @@ pub struct ToolCtx {
 pub trait Tool: Send + Sync + std::fmt::Debug {
     fn spec(&self) -> ToolSpec;
 
+    /// Original MCP server name, independent of the provider-facing tool name.
+    fn mcp_server_name(&self) -> Option<&str> {
+        None
+    }
+
     /// 能否与其他工具调用**并发**执行。
     ///
     /// 默认 `true`：大多数工具是只读的（读文件、查行情、搜索），并发没有副作用。

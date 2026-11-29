@@ -27,4 +27,5 @@ pub mod user_center;
 pub mod users;
 pub mod workspace_files;
 pub mod workspace_moves;
+pub mod workspace_tool_settings;
 pub mod workspaces;
