@@ -201,6 +201,9 @@ trait 里没有单独的 `start`/`resume` 动词（签名是任务书钉死的�
   `snapshot`、`env`、`name`、`labels`、`cpu`（**整数核**）、`memory`（**GB 整数**）、
   `autoStopInterval`（分钟）。
   → `cpus: 1.5` 走 `ceil()` 成 2；`memory_mb: 1536` 走 `div_ceil(1024)` 成 2 GB。
+  **带 `snapshot` 时不发 `cpu` / `memory`**（#145）：Daytona v0.148.0 的
+  `sandbox.controller.ts:281-291` 在没有 `buildInfo` 时拒绝任何 cpu/gpu/memory/disk；
+  tier 资源烘进 snapshot。两个字段只在最终没有 snapshot 时出现。
 - 网络白名单：`domainAllowList` / `networkAllowList`（**逗号分隔字符串**），只有部分
   Daytona 计划允许，见 §14（issue #156）。
 - 状态：`SandboxState` 有 25 个值（`models/sandbox_state.py:29-52`），
@@ -535,8 +538,8 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 | 能力 | dsalpha | roostbot 现状 | 状态 |
 |---|---|---|---|
 | snapshot 构建/版本化 | `build_snapshot` + `image_identity` hash + 自动建 | `roostbot-sandbox/src/snapshot.rs`：recipe 规范 JSON 的 SHA-256、`roostbot-<tier>-<hash12>`；REST 建快照脚本在 `deploy/sandbox/daytona-snapshot.sh`（#96） | ✅ P0 |
-| tier 资源（cpu/mem/disk） | `resolve_tier` + 一档一 snapshot | `SandboxTier::{standard,performance,max}` + `TierResources`；`ROOSTBOT_DAYTONA_TIER`，显式 spec 优先；disk 只用于 snapshot recipe | ✅ P0 |
-| 桌面预览/传输/心跳 | `desktop_transports=("novnc",)`、`desktop_preview`、`desktop_heartbeat` | `DesktopRuntime::{transports,preview,heartbeat}`：Daytona 声明 `novnc`、`GET {toolbox}/{id}/computeruse/preview`、心跳=status；HTTP 暴露留给 #94 | ✅ P0（provider 层） |
+| tier 资源（cpu/mem/disk） | `resolve_tier` + 一档一 snapshot | `SandboxTier::{standard,performance,max}` + `TierResources`；`ROOSTBOT_DAYTONA_TIER`，显式 snapshot 优先；资源只烘进 snapshot，**不**进 create body（#145：Daytona 无 `buildInfo` 时拒绝 cpu/gpu/memory/disk）；disk 只用于 snapshot recipe | ✅ P0 |
+| 桌面预览/传输/心跳 | `desktop_transports=("novnc",)`、`desktop_preview`、`desktop_heartbeat` | `DesktopRuntime::{transports,preview,heartbeat}`：`ROOSTBOT_DAYTONA_DESKTOP_PORT`（默认 6080，空白=关闭）配置了端口才声明 `novnc`；`preview` 走控制面 `GET /sandbox/{id}/ports/{port}/signed-preview-url`（**签名 URL，token 内嵌**，iframe 可直接打开；标准 `preview-url` 需要 `x-daytona-preview-token` 头，浏览器设置不了；toolbox 没有 `/computeruse/preview`；404/501 → `Unavailable`，不伪造 URL）；心跳=status；HTTP 暴露留给 #94 | ✅ P0（provider 层） |
 | SSH | `supports_ssh` + `ssh_command` | `roostbot-sandbox/src/ssh.rs`：create/exec/read/write/list；stop/archive/remove/set_auto_stop 明确拒绝 | ✅ 最小闭环（#76） |
 | 长命令会话/日志流 | `create_session/session_execute/open_stream` | 单次 exec；长命令由 API 层 `command_jobs` 交棒 | ❌ 501（provider 会话未实现） |
 | 二进制下载/流式上传 | `download_file_stream` / `upload_files` | `read_file` 文本；上传在 create 时全量 | ❌ 501（未暴露二进制流） |
@@ -549,6 +552,7 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 
 配置：`ROOSTBOT_DAYTONA_TIER=standard|performance|max`。未知值告警后忽略；
 `ROOSTBOT_DAYTONA_SNAPSHOT` 仍可显式覆盖 tier 派生的 snapshot 名。
+桌面端口：`ROOSTBOT_DAYTONA_DESKTOP_PORT`（默认 6080；空白/非法=不启用桌面预览）。
 
 ## 12. SSH / 自有机器 provider（issue #76）
 
