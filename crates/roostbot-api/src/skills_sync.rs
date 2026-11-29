@@ -10,7 +10,9 @@
 //!      `version` / `computedHash`），格式照 dsalpa 的 `SkillLockEntry`。
 //!
 //!    平台内置（`PLATFORM_SKILLS`）也写到同一棵目录，但所有权记在另一份清单
-//!    `<workspace>/.roostbot/skills-manifest.json`（`name → sha256`）。内容没变就不重写。
+//!    `<workspace>/.roostbot/skills-manifest.json`（`name → 整棵树的 sha256`）。
+//!    内容没变就不重写。平台技能可以是**多文件**的（`SKILL.md` + `scripts/` +
+//!    `references/`，由 `PlatformSkill::files` 决定），写盘与比对都按整棵树来。
 //!    用户/工作区 DB 同名技能覆盖平台目录；GC 只删这份清单里登记过、且不再启用的目录。
 //! 2. **发现**：扫描 `.agents/skills/*/SKILL.md`。不在 DB、也不在 lock 的目录 →
 //!    `owner=user, sourceType=agent`，写进 lock，API 列表里 `source: "agent"`。
@@ -137,7 +139,13 @@ pub struct SkillsManifest {
     pub skills: BTreeMap<String, String>,
 }
 
-/// `.roostbot/skills-manifest.json`：本模块写过的平台技能，`name → sha256(SKILL.md)`。
+/// `.roostbot/skills-manifest.json`：本模块写过的平台技能，`name → tree_hash(整包)`。
+///
+/// 值的口径是**整棵树**（`roostbot_store::tree_hash`，与 DB 技能的 `computedHash`
+/// 同一个函数），不是入口文件的 hash：随包发布的 `scripts/*.py` / `references/*`
+/// 换一个字节，这个名字的 hash 也要变，否则磁盘上的坏副本永远不会被修回来。
+/// 单文件技能的值与"入口正文的 sha256"不同（多了 `path\0…\n` 的框架），这是刻意的
+/// 格式升级：这份文件只被本模块与测试读，没有跨实现兼容负担。
 ///
 /// GC 的唯一依据。不在这里的目录（用户技能、agent 自装）永远不删。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,12 +541,16 @@ fn prune_extra_files(
     Ok(())
 }
 
-/// 目录内容与期望是否一致：每个期望文件都在（hash 相同说明内容相同）。
+/// 目录内容与期望是否**逐字节**一致（每个期望文件在、内容相同、也没有多余文件）。
+///
+/// 早先只判断"每个期望路径存在"：正文被改坏、或旧版本多出 `scripts/*.py`，
+/// 都会被当成"已经是这样了"从而永不修复。多文件包把这个漏洞放大成"随包脚本
+/// 永远是坏的"，所以改成按内容比。
+///
+/// [`read_dir_files`] 有上界（≤ `MAX_SKILL_FILES` 个文件 / 合计 ≤ `MAX_SKILL_BYTES`），
+/// 超限时返回空 map —— 那一定与期望不等，于是按需要重写，正好把多余的东西 prune 掉。
 fn skill_dir_matches(target: &Path, files: &BTreeMap<String, String>) -> bool {
-    target.is_dir()
-        && files
-            .keys()
-            .all(|rel| normalize_skill_path(rel).is_some_and(|rel| target.join(rel).is_file()))
+    target.is_dir() && read_dir_files(target).is_ok_and(|actual| actual == *files)
 }
 
 /// lock 条目是不是平台内置（物化写进去的）。
@@ -579,11 +591,29 @@ fn write_platform_manifest(
     )
 }
 
+/// 一份内置技能的整包文件集（`path → 正文`，含入口文件）。
+///
+/// 唯一真相是 [`crate::platform_skills::PlatformSkill::files`]（`include_str!` 编进来的
+/// 切片）；这里只搬进 `BTreeMap`，好让整树哈希、写盘、比对共用同一个容器类型——
+/// 与 DB 技能的 `files` 是同一种东西，所以 `write_skill_dir` / `tree_hash` 不需要第二套实现。
+fn platform_files(skill: &crate::platform_skills::PlatformSkill) -> BTreeMap<String, String> {
+    skill
+        .files
+        .iter()
+        .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+        .collect()
+}
+
 /// 这个目录仍应归平台同步管（不要认成 agent 自装）。
 ///
-/// 两条都算：正文与**当前**内置资产逐字节相同；或者清单登记过且这个名字现在仍是
+/// 两条都算：入口正文与**当前**内置资产逐字节相同；或者清单登记过且这个名字现在仍是
 /// 平台技能（正文被改过也要写回，认成自装就再也恢复不了）。已经从平台集合拿掉的
 /// 名字不算——那是 GC 的事；清单里误记的用户/agent 目录也不能靠"在清单里"就被吞掉。
+///
+/// 这里**故意只比入口文件**，不比整棵树（与 `sync_platform_skills` 的 unchanged 判据
+/// 不同）。判"归谁所有"时两个方向的代价不对称：漏认成平台，这个目录就被冻结成
+/// agent 自装、再也不会被修回来；多认成平台，最坏只是把写进去的多余文件 prune 掉。
+/// 所以随包脚本被改坏、目录里被塞了多余文件，都还算平台目录。
 fn keep_as_platform_dir(manifest: &PlatformSkillsManifest, name: &str, path: &Path) -> bool {
     let Some(skill) = crate::platform_skills::get(name) else {
         return false;
@@ -616,10 +646,14 @@ fn platform_shadowed(
     shadowed
 }
 
-/// 把仍启用、且没被同名用户/agent 技能遮住的平台技能写进 `.agents/skills/<name>/SKILL.md`。
+/// 把仍启用、且没被同名用户/agent 技能遮住的平台技能整包写进 `.agents/skills/<name>/`。
 ///
-/// 比对的是 SKILL.md 的 sha256（与写盘字节一致）：相同就跳过。GC 只删除
-/// **上一份清单里有、这一份不再启用、而且不是用户/agent 技能**的目录。
+/// 比对的是**整棵树**的 `tree_hash`（与 DB 技能同一个函数）：包里的任何一个文件
+/// （`SKILL.md`、`scripts/*.py`、`references/*`）变了，就等于"内容变了"，下一次同步
+/// 会写回内置版本并 prune 掉多余文件。只看入口文件的 sha256 会让随包脚本变成
+/// "永远不修的坏副本"，所以这里刻意比整棵树。
+///
+/// GC 只删除**上一份清单里有、这一份不再启用、而且不是用户/agent 技能**的目录。
 fn sync_platform_skills(
     root: &Path,
     dir: &Path,
@@ -638,13 +672,20 @@ fn sync_platform_skills(
         if shadowed.contains(&key) {
             continue;
         }
-        let hash = crate::skills_prompt::content_hash(skill.content);
+        // 整包文件集：`SKILL.md` + `scripts/` + `references/`。哈希与写盘都按它来。
+        let files = platform_files(skill);
+        let hash = tree_hash(&files);
         let target = dir.join(skill.name);
-        let current = fs::read_to_string(target.join(DEFAULT_ENTRY_PATH)).ok();
-        if current.as_deref() == Some(skill.content) {
+        // 清单里的旧 hash 与磁盘内容都要对得上才算 unchanged：只看 hash 会被
+        // "hash 登记了但文件被改/被删"骗过去，只看文件会被"目录里多了旧脚本"骗过去。
+        let unchanged = old
+            .skills
+            .get(skill.name)
+            .is_some_and(|recorded| *recorded == hash)
+            && skill_dir_matches(&target, &files);
+        if unchanged {
             report.platform_unchanged.push(skill.name.to_owned());
         } else {
-            let files = BTreeMap::from([(DEFAULT_ENTRY_PATH.to_owned(), skill.content.to_owned())]);
             write_skill_dir(&target, &files, skill.name)?;
             report.platform_written.push(skill.name.to_owned());
         }
@@ -1086,7 +1127,7 @@ pub fn agent_record(
 mod tests {
     use std::sync::Arc;
 
-    use roostbot_store::{MemorySkillStore, NewSkill};
+    use roostbot_store::{MAX_SKILL_ENTRY_BYTES, MAX_SKILL_FILE_BYTES, MemorySkillStore, NewSkill};
     use roostbot_tools::FileSystem;
 
     use super::*;
@@ -1369,7 +1410,7 @@ mod tests {
         read_platform_manifest(root)
     }
 
-    /// 空工作区也把 44 个平台技能写成真实文件；第二次同步不重写。
+    /// 空工作区也把 44 个平台技能**整包**写成真实文件；第二次同步不重写。
     #[tokio::test]
     async fn platform_skills_materialize_once_and_stay_idempotent() {
         let temp = tempfile::tempdir().unwrap();
@@ -1386,20 +1427,24 @@ mod tests {
         assert!(first.visible.is_empty(), "平台技能不进用户清单");
 
         for skill in crate::platform_skills::PLATFORM_SKILLS {
-            let rel = format!("{}/SKILL.md", skill.name);
-            assert_eq!(
-                read(&root(&temp), &rel).as_deref(),
-                Some(skill.content),
-                "缺平台技能文件: {rel}"
-            );
+            // 每一个随包文件（不只是 SKILL.md）都要落到 .agents/skills/<name>/ 下。
+            for (rel, body) in skill.files {
+                let path = format!("{}/{rel}", skill.name);
+                assert_eq!(
+                    read(&root(&temp), &path).as_deref(),
+                    Some(*body),
+                    "缺平台技能文件: {path}"
+                );
+            }
         }
         let manifest = platform_manifest(&root(&temp));
         assert_eq!(manifest.version, PLATFORM_MANIFEST_VERSION);
         assert_eq!(manifest.skills.len(), 44);
         let market = crate::platform_skills::get("market-watch").unwrap();
+        // 清单值 = 整棵树（含 path 框架），不是入口正文的 sha256。
         assert_eq!(
             manifest.skills.get("market-watch").map(String::as_str),
-            Some(crate::skills_prompt::content_hash(market.content).as_str())
+            Some(tree_hash(&platform_files(market)).as_str())
         );
 
         let second = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
@@ -1410,7 +1455,156 @@ mod tests {
         assert!(second.platform_pruned.is_empty());
     }
 
-    /// 磁盘上的正文被改过：下一次同步按 sha256 发现差异并写回内置版本。
+    /// 多文件平台技能：随包的 `scripts/` 与 `references/` 一起物化，且整棵树进哈希。
+    #[tokio::test]
+    async fn multi_file_platform_skill_materializes_every_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        // 至少要有技能真的带了子目录里的非入口文件，否则这条测试等于没测。
+        let packed: Vec<_> = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .filter(|skill| skill.files.len() > 1)
+            .collect();
+        assert!(!packed.is_empty(), "至少要有一个多文件内置技能");
+        assert!(
+            packed
+                .iter()
+                .any(|skill| skill.files.iter().any(|(path, _)| path.contains('/'))),
+            "多文件内置技能至少要有一个子目录文件（scripts/ 或 references/）"
+        );
+
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        let manifest = platform_manifest(&root(&temp));
+        for skill in packed {
+            for (path, body) in skill.files {
+                let rel = format!("{}/{path}", skill.name);
+                assert_eq!(
+                    read(&root(&temp), &rel).as_deref(),
+                    Some(*body),
+                    "缺文件: {rel}"
+                );
+            }
+            // 整包哈希必须覆盖非入口文件：拿掉一个随包文件，hash 一定要变。
+            let extra = skill.files[1].0;
+            let mut without_extra = platform_files(skill);
+            without_extra.remove(extra);
+            assert_ne!(
+                tree_hash(&without_extra),
+                manifest.skills[skill.name],
+                "{name} 的清单 hash 没有覆盖 {extra}",
+                name = skill.name
+            );
+        }
+    }
+
+    /// 随包脚本被改坏 / 目录里被塞了多余文件：下一次同步按整棵树发现并修复。
+    #[tokio::test]
+    async fn platform_skill_repairs_a_corrupted_shipped_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        let Some(skill) = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .find(|skill| skill.files.len() > 1)
+        else {
+            panic!("至少要有一个多文件内置技能");
+        };
+        let victim = skill.files[1].0;
+        let rel = format!("{}/{victim}", skill.name);
+        write(&root(&temp), &rel, "# 被改坏的随包文件\n");
+        // 旧版本残留：期望文件集里没有的东西。
+        write(
+            &root(&temp),
+            &format!("{}/stale.pyc", skill.name),
+            "旧字节码\n",
+        );
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(
+            report
+                .platform_written
+                .iter()
+                .any(|name| name == skill.name),
+            "{report:?}"
+        );
+        assert_eq!(
+            read(&root(&temp), &rel).as_deref(),
+            Some(skill.files[1].1),
+            "随包文件必须写回内置版本"
+        );
+        assert!(
+            read(&root(&temp), &format!("{}/stale.pyc", skill.name)).is_none(),
+            "多余文件必须被 prune"
+        );
+    }
+
+    /// 内置包的路径/字节上限与 `.pyc` 排除：任何一个包超标都会在写盘时炸。
+    #[test]
+    fn every_platform_pack_respects_the_storage_limits() {
+        for skill in crate::platform_skills::PLATFORM_SKILLS {
+            assert!(!skill.files.is_empty(), "{} 的文件集为空", skill.name);
+            assert!(
+                skill.files.len() as u64 <= MAX_SKILL_FILES,
+                "{} 有 {} 个文件，超过 {MAX_SKILL_FILES}",
+                skill.name,
+                skill.files.len()
+            );
+            let entry = skill
+                .files
+                .iter()
+                .find(|(path, _)| *path == DEFAULT_ENTRY_PATH)
+                .unwrap_or_else(|| panic!("{} 的 files 里没有 {DEFAULT_ENTRY_PATH}", skill.name));
+            assert_eq!(
+                entry.1, skill.content,
+                "{} 的入口正文与 content 不一致",
+                skill.name
+            );
+            assert!(
+                entry.1.len() as u64 <= MAX_SKILL_ENTRY_BYTES,
+                "{} 的入口超过 {MAX_SKILL_ENTRY_BYTES} 字节",
+                skill.name
+            );
+            let total: u64 = skill.files.iter().map(|(_, body)| body.len() as u64).sum();
+            assert!(
+                total <= MAX_SKILL_BYTES,
+                "{} 合计 {total} 字节，超过 {MAX_SKILL_BYTES}",
+                skill.name
+            );
+            for (path, body) in skill.files {
+                assert_eq!(
+                    normalize_skill_path(path).as_deref(),
+                    Some(*path),
+                    "{} 的文件路径不规范: {path}",
+                    skill.name
+                );
+                assert!(
+                    body.len() as u64 <= MAX_SKILL_FILE_BYTES,
+                    "{} 的 {path} 超过 {MAX_SKILL_FILE_BYTES} 字节",
+                    skill.name
+                );
+                assert!(
+                    !path.split('/').any(|segment| segment == "__pycache__"),
+                    "{} 不该带 __pycache__: {path}",
+                    skill.name
+                );
+                assert!(
+                    !path.ends_with(".pyc"),
+                    "{} 不该带 .pyc: {path}",
+                    skill.name
+                );
+            }
+        }
+    }
+
+    /// 磁盘上的正文被改过：下一次同步按整棵树的 hash 发现差异并写回内置版本。
     #[tokio::test]
     async fn platform_skill_is_rewritten_when_content_changes() {
         let temp = tempfile::tempdir().unwrap();
