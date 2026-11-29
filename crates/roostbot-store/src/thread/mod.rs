@@ -17,6 +17,8 @@ pub use memory::MemoryThreadStore;
 pub use pg::PgThreadStore;
 
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use roostbot_agent::message::{Message, Role, ToolCall, summary_message};
 use roostbot_core::{RunId, ThreadId};
@@ -25,6 +27,36 @@ use roostbot_protocol::{Thread, Turn, TurnStatus};
 use uuid::Uuid;
 
 use crate::{StoreError, StoredThread};
+
+/// 历史**内容**指纹：`(id, turn, seq, status, kind)` 全部内容的稳定哈希。
+///
+/// 压缩写入用它做快照 CAS：摘要基于哪一份历史生成，提交时数据库里就必须还是
+/// 同一份内容（见 [`ThreadStore::append_compaction`]）。只比对"最新 run + 历史
+/// 尾部 id"不够：item 可以原地更新（流式 message 收尾、`CommandOutput` 作业刷新、
+/// 审批决定回写），id / seq / 尾部都不变但内容变了。
+///
+/// 同一个进程内两次调用对同一份历史必须得到同一个值；令牌只在一次请求内使用，
+/// 不跨进程持久化，所以用进程稳定的 `DefaultHasher` 即可（不是密码学摘要）。
+#[must_use]
+pub fn history_fingerprint(items: &[Item]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    items.len().hash(&mut hasher);
+    for item in items {
+        item.id.as_uuid().as_bytes().hash(&mut hasher);
+        item.turn_id.as_uuid().as_bytes().hash(&mut hasher);
+        item.seq.hash(&mut hasher);
+        let status = match item.status {
+            ItemStatus::Started => 0_u8,
+            ItemStatus::Completed => 1,
+            ItemStatus::Failed => 2,
+        };
+        status.hash(&mut hasher);
+        if let Ok(encoded) = serde_json::to_string(&item.kind) {
+            encoded.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
 
 /// 崩溃恢复清扫写进历史那条 item 的正文（issue #55）。
 ///
@@ -346,6 +378,33 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<(roostbot_core::TurnId, u64)>, StoreError>;
 
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError>;
+
+    /// **压缩写入**（`POST /threads/{id}/summarize|offload`）：把摘要 / 账本 items
+    /// 一次性追加，并在**同一个事务里**确认读取快照之后历史没有变化。
+    ///
+    /// 四个条件任一不满足都返回 [`StoreError::Conflict`]，调用方翻成 409
+    /// `compaction_in_progress` 且不落任何 item：
+    /// - 线程未软删、没有 running run（新 writer 不能和摘要抢历史边界）；
+    /// - 最新 run 仍是 `expected_run`（快照之后没起过新回合）；
+    /// - 历史尾部仍是 `expected_tail`（快照的最后一个 item id；`None` = 线程还没有 item）；
+    /// - 历史**内容**指纹仍是 `expected_fingerprint`（见 [`history_fingerprint`]）：
+    ///   item 原地更新（id / seq / 尾部不变、内容变了）也会让校验失败。
+    ///
+    /// 并发实现（PG）：先 `select … for update` 锁住未软删的 `threads` 行——所有 item
+    /// 写入都会在同一个事务里 `update threads set next_seq = next_seq + n`，因此
+    /// "校验 + 写入"与并发 writer 串行化：writer 要么先提交（校验能看到），
+    /// 要么排在本事务之后（摘要先落库，新回合的内容排在它后面）。锁内再读一遍
+    /// 该线程的 items 重算内容指纹。
+    /// 内存实现用同一把线程存储锁做同样的检查。
+    async fn append_compaction(
+        &self,
+        thread_id: ThreadId,
+        expected_run: RunId,
+        expected_tail: Option<roostbot_core::ItemId>,
+        expected_fingerprint: u64,
+        items: Vec<Item>,
+    ) -> Result<(), StoreError>;
+
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError>;
 
     /// 用量聚合的原始事实（`GET /threads/{id}/usage`）。
@@ -597,6 +656,14 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
 
     /// 该线程当前 running 的 run（没有则 `None`）。
     async fn running_run(&self, thread_id: ThreadId) -> Result<Option<RunId>, StoreError>;
+
+    /// 某个 run 所属的线程（没有这个 run 时 `None`）。
+    ///
+    /// 流 / 帧的**归属校验**用它：URL 里的 `thread_id` 只证明线程可见，
+    /// `cursors` / `?run_id=` 选中的 run 必须也属于这个线程，否则就能订阅
+    /// 别的线程的帧（IDOR，issue #203 review）。以持久化的 `runs` 行为准，
+    /// 与 `GET /runs/{id}` 同一口径。
+    async fn run_thread(&self, run_id: RunId) -> Result<Option<ThreadId>, StoreError>;
 
     /// 该工作区里是否还有 running 回合（`threads.workspace_id` + `runs.status`）。
     ///
@@ -2519,5 +2586,309 @@ mod retry_tests {
         roostbot_db::migrate(&pool).await.expect("迁移失败");
         let store = PgThreadStore::new(pool);
         assert_retry_contract(&store).await;
+    }
+}
+
+/// 压缩写入（`ThreadStore::append_compaction`）的**存储契约**：内存与 PG 跑同一组断言。
+///
+/// 断言的是行为而不是 SQL：
+/// - 线程有 running run → `Conflict`（不写任何 item）；
+/// - 最新 run 变了 / 历史尾部变了 → `Conflict`；
+/// - 快照仍然有效 → 一次批量追加，`seq` 连续、尾部更新；
+/// - 同一个旧快照再写一次 → `Conflict`（幂等由路由层回读处理）。
+///
+/// PG 路径没有 `DATABASE_URL` 时跳过（与 `recovery_tests` 同一约定）。
+#[cfg(test)]
+mod compaction_write_tests {
+    use super::*;
+    use roostbot_core::{ItemId, TurnId, WorkspaceId};
+    use roostbot_protocol::TurnStatus;
+    use roostbot_protocol::item::ThreadSettings;
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            workspace_id: WorkspaceId::default(),
+            title: Some("压缩写入".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn user(turn_id: TurnId, text: &str) -> Item {
+        Item {
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            seq: None,
+            kind: ItemKind::UserMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+        }
+    }
+
+    fn summary(turn_id: TurnId, text: &str) -> Item {
+        Item {
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            seq: None,
+            kind: ItemKind::Summary {
+                text: text.to_owned(),
+            },
+        }
+    }
+
+    async fn write_turn(
+        store: &dyn ThreadStore,
+        thread_id: ThreadId,
+        run_id: RunId,
+        text: &str,
+    ) -> TurnId {
+        let turn_id = TurnId::now();
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemsUpserted {
+                    run_id,
+                    items: vec![user(turn_id, text)],
+                },
+            )
+            .await
+            .expect("写历史");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口");
+        turn_id
+    }
+
+    async fn last_item(store: &dyn ThreadStore, thread_id: ThreadId) -> Option<ItemId> {
+        store
+            .load(thread_id)
+            .await
+            .expect("读历史")
+            .items
+            .last()
+            .map(|item| item.id)
+    }
+
+    /// 当前快照令牌：`(历史尾部 id, 历史内容指纹)`。
+    async fn history_token(store: &dyn ThreadStore, thread_id: ThreadId) -> (Option<ItemId>, u64) {
+        let items = store.load(thread_id).await.expect("读历史").items;
+        let fingerprint = history_fingerprint(&items);
+        (items.last().map(|item| item.id), fingerprint)
+    }
+
+    async fn assert_append_compaction_contract(store: &dyn ThreadStore) {
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), "user-compaction")
+            .await
+            .expect("建线程");
+
+        // 1. 先写一个完整回合，拿到快照（最新 run + 历史尾部 + 内容指纹）。
+        //    压缩写入本身不产生历史，这里用普通的 `append` 造历史。
+        let run1 = RunId::now();
+        store.begin_run(thread_id, run1).await.expect("占住线程");
+        let turn1 = write_turn(store, thread_id, run1, "第一轮").await;
+        let (tail1, fp1) = history_token(store, thread_id).await;
+        assert!(tail1.is_some(), "写完回合必须有历史尾部");
+
+        // 2. 线程又在跑（快照之后起了新 run 且还没结束）→ Conflict，不写历史。
+        let run2 = RunId::now();
+        store
+            .begin_run(thread_id, run2)
+            .await
+            .expect("起第二个 run");
+        let before = store.load(thread_id).await.expect("读历史").items.len();
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail1, fp1, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "running 时压缩写入必须 Conflict"
+        );
+        assert_eq!(
+            store.load(thread_id).await.expect("读历史").items.len(),
+            before,
+            "Conflict 不能留下任何写入"
+        );
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id: run2,
+                    turn_id: turn1,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口第二个 run");
+
+        // 3. 最新 run 已经变了（不是快照里的 run1）→ Conflict。
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run1, tail1, fp1, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "最新 run 变化后压缩写入必须 Conflict"
+        );
+
+        // 4. 历史尾部变了 → Conflict。
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemsUpserted {
+                    run_id: run2,
+                    items: vec![user(turn1, "第二轮")],
+                },
+            )
+            .await
+            .expect("追加历史");
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail1, fp1, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "历史尾部变化后压缩写入必须 Conflict"
+        );
+
+        // 5. 尾部与最新 run 都不变、但某个 item 被**原地更新**（流的 started →
+        //    completed、CommandOutput 刷新）→ 内容指纹变化，必须 Conflict。
+        let (tail2, fp2) = history_token(store, thread_id).await;
+        let existing = store
+            .load(thread_id)
+            .await
+            .expect("读历史")
+            .items
+            .first()
+            .cloned()
+            .expect("有历史");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemsUpserted {
+                    run_id: run2,
+                    items: vec![Item {
+                        id: existing.id,
+                        turn_id: existing.turn_id,
+                        status: existing.status,
+                        seq: None,
+                        kind: ItemKind::UserMessage {
+                            text: "原地改过".to_owned(),
+                            images: Vec::new(),
+                        },
+                    }],
+                },
+            )
+            .await
+            .expect("原地更新历史");
+        assert_eq!(
+            history_token(store, thread_id).await.0,
+            tail2,
+            "原地更新不能改变历史尾部"
+        );
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail2, fp2, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "历史内容变化后压缩写入必须 Conflict"
+        );
+
+        // 6. 快照仍然有效 → 一次批量追加，返回后尾部就是新写的摘要。
+        let (tail3, fp3) = history_token(store, thread_id).await;
+        let fresh = summary(turn1, "摘要");
+        let fresh_id = fresh.id;
+        store
+            .append_compaction(thread_id, run2, tail3, fp3, vec![fresh])
+            .await
+            .expect("快照有效时压缩写入成功");
+        assert_eq!(last_item(store, thread_id).await, Some(fresh_id));
+
+        // 7. 同一个旧快照再写一次（并发重复请求的后到者）→ Conflict；
+        //    路由层据此回读幂等结果，而不是把旧摘要排到新内容后面。
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail3, fp3, vec![summary(turn1, "重复")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "旧快照重复写入必须 Conflict"
+        );
+
+        // 8. run → thread 归属（流 / 帧的 IDOR 校验用）。
+        assert_eq!(
+            store.run_thread(run2).await.expect("反查 run 归属"),
+            Some(thread_id)
+        );
+        assert_eq!(
+            store.run_thread(RunId::now()).await.expect("未知 run"),
+            None
+        );
+
+        // 9. 不存在的线程 → NotFound（不是静默写入）。
+        assert!(matches!(
+            store
+                .append_compaction(ThreadId::now(), run2, None, 0, vec![])
+                .await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn append_compaction_contract_memory() {
+        let store = MemoryThreadStore::new();
+        assert_append_compaction_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn append_compaction_contract_postgres() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!(
+                "skip append_compaction_contract_postgres: DATABASE_URL 未设置（真库语义由 pg-smoke 覆盖）"
+            );
+            return;
+        }
+        let pool = sqlx::PgPool::connect(&url).await.expect("连接数据库失败");
+        roostbot_db::migrate(&pool).await.expect("迁移失败");
+        let store = PgThreadStore::new(pool);
+        assert_append_compaction_contract(&store).await;
     }
 }

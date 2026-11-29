@@ -35,7 +35,8 @@ pub const UNMATCHED_ROUTE: &str = "unmatched";
 /// 是否是 SSE 长连接路由（与 `roostbot-api::router::is_timeout_excluded` 同一条规则）。
 #[must_use]
 pub fn is_sse_route(route: &str) -> bool {
-    route.trim_end_matches('/').ends_with("/events")
+    let route = route.trim_end_matches('/');
+    route.ends_with("/events") || route.ends_with("/stream") || route.ends_with("/watch")
 }
 
 /// `axum` 中间件：记录 HTTP RED 指标。
@@ -182,6 +183,12 @@ mod tests {
     fn sse_route_detection_matches_the_api_rule() {
         assert!(is_sse_route("/api/v1/threads/{thread_id}/events"));
         assert!(is_sse_route("/api/v1/threads/{thread_id}/events/"));
+        // issue #203：这三条也是 SSE 长连接，不能把连接寿命画进耗时直方图。
+        assert!(is_sse_route("/api/v1/threads/{thread_id}/messages/stream"));
+        assert!(is_sse_route("/api/v1/threads/{thread_id}/stream"));
+        assert!(is_sse_route("/api/v1/threads/{thread_id}/watch"));
+        assert!(is_sse_route("/api/v1/bots/messages/stream"));
+        assert!(is_sse_route("/api/v1/rooms/{room_id}/stream"));
         assert!(!is_sse_route("/api/v1/threads/{thread_id}"));
         assert!(!is_sse_route("/health"));
     }

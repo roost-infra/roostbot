@@ -157,6 +157,15 @@ pub trait Model: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// 这个模型能不能接收图片输入（多模态）。
+    ///
+    /// 默认 `true`：现有浏览器 / 桌面模型都走 OpenAI 兼容的 `image_url` content
+    /// parts。文本专用模型在适配器里覆盖成 `false`，`ImageCapture` 就会退化成
+    /// 文字提示（不报错、也不把图片发上线）。
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     /// 一次性拿完整响应。
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError>;
 

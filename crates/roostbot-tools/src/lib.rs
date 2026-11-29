@@ -78,7 +78,10 @@ pub use skills::{
     LOAD_SKILL_TOOL, LoadSkill, LoadSkillArgs, SkillCatalog, SkillDocument, SkillSource,
     SkillToolsDeps, with_skill_tools,
 };
-pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
+pub use subagent::{
+    CloseAgent, ReadAgentReport, ResumeAgent, SendMessage, SpawnAgent, UpdateAgent, WaitAgent,
+    subagent_tools, subagent_tools_with_roles,
+};
 pub use tool_args::{
     INVALID_TOOL_ARGUMENTS, SchemaCache, TOOL_SCHEMA_INVALID, ToolArgumentError, global_cache,
     validate_args,
@@ -100,7 +103,21 @@ pub fn with_subagent_tools(
     registry: ToolRegistry,
     hub: Arc<roostbot_agent::SubAgentHub>,
 ) -> ToolRegistry {
-    for tool in subagent_tools(hub) {
+    with_subagent_tools_and_roles(registry, hub, "")
+}
+
+/// 同 [`with_subagent_tools`]，但把**可用角色清单**写进 `spawn_agent` 的描述。
+///
+/// 角色目录是宿主（`roostbot-api`）的配置，工具层不认识它；所以由调用方把已经
+/// 渲染好的一行文字传进来（`subagent_roles::describe_for_tool`）。这样模型才知道
+/// `agent_type` 能填什么，而不是靠猜（issue #190 第 4 条）。
+#[must_use]
+pub fn with_subagent_tools_and_roles(
+    registry: ToolRegistry,
+    hub: Arc<roostbot_agent::SubAgentHub>,
+    roles: &str,
+) -> ToolRegistry {
+    for tool in subagent::subagent_tools_with_roles(hub, roles) {
         registry.register(tool);
     }
     registry

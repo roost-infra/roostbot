@@ -13,6 +13,11 @@ pub struct EchoModel;
 
 #[async_trait]
 impl Model for EchoModel {
+    /// 演示回声模型没有多模态能力：工具图片只走文字提示（issue #191）。
+    fn supports_images(&self) -> bool {
+        false
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let prompt = request
             .messages
