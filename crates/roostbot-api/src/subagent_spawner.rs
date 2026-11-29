@@ -474,15 +474,21 @@ impl RealSubAgentSpawner {
     /// 把子代理身份写进子线程的 `settings.metadata.subagent`（issue #190）。
     ///
     /// 三个消费者都从这里取：会话 system 的角色段、`spawn_run` 的工具面收窄、
-    /// 文件工具与执行面的独立目录。写失败**不拦 spawn**：少了它最坏是"工具面
-    /// 没被角色收窄、目录退回工作区根"，也就是引入这个功能之前的行为。
+    /// 文件工具与执行面的独立目录。
+    ///
+    /// **先建目录、再写元数据**：反过来会留下一个"元数据指向不存在目录"的中间态
+    /// （文件工具与 `run_command` 全部因为 cwd 不存在而失败）。目录建不出来时把
+    /// `dir` 留空——那正是"没有独立目录"的既有语义，子代理退回工作区根上跑。
     async fn stamp_subagent_meta(
         &self,
         thread_id: ThreadId,
-        workspace_id: &roostbot_core::WorkspaceId,
+        workspace_id: roostbot_core::WorkspaceId,
         role: &str,
         work_dir: &str,
     ) {
+        let ready_dir = self
+            .ensure_work_dir(thread_id, workspace_id, work_dir)
+            .await;
         let mut settings = match self.state.stores.thread.load_thread(thread_id).await {
             Ok(Some(thread)) => thread.settings,
             Ok(None) => ThreadSettings::default(),
@@ -492,7 +498,7 @@ impl RealSubAgentSpawner {
             }
         };
         let mut metadata = settings.metadata.take().unwrap_or_default();
-        metadata.subagent = Some(roostbot_protocol::SubAgentThreadMeta::new(role, work_dir));
+        metadata.subagent = Some(roostbot_protocol::SubAgentThreadMeta::new(role, ready_dir));
         settings.metadata = Some(metadata);
         if let Err(err) = self
             .state
@@ -502,25 +508,34 @@ impl RealSubAgentSpawner {
             .await
         {
             tracing::warn!(%thread_id, error = %err, "写子代理身份失败");
-            return;
         }
-        // 目录先建出来：文件工具的默认后端就挂在它上面，不存在会让首回合的
-        // 读写全部失败。建不出来只记日志（同一条线程仍跑在工作区根上）。
+    }
+
+    /// 建子代理的工作目录。成功返回 `work_dir`，失败/跳过返回空串（= 用工作区根）。
+    async fn ensure_work_dir(
+        &self,
+        thread_id: ThreadId,
+        workspace_id: roostbot_core::WorkspaceId,
+        work_dir: &str,
+    ) -> String {
         if work_dir.is_empty() {
-            return;
+            return String::new();
         }
-        if let Ok(Some(workspace)) = self.state.stores.workspace.get(*workspace_id).await {
-            let root = self.state.workspace_root(&workspace);
-            let dir = root.join(work_dir);
-            if let Err(err) = crate::routes::workspaces::ensure_dir(&dir) {
-                tracing::warn!(
-                    %thread_id,
-                    dir = %dir.display(),
-                    error = %err,
-                    "建子代理工作目录失败"
-                );
-            }
+        let Ok(Some(workspace)) = self.state.stores.workspace.get(workspace_id).await else {
+            tracing::warn!(%thread_id, "读工作区失败，子代理不设独立目录");
+            return String::new();
+        };
+        let dir = self.state.workspace_root(&workspace).join(work_dir);
+        if let Err(err) = crate::routes::workspaces::ensure_dir(&dir) {
+            tracing::warn!(
+                %thread_id,
+                dir = %dir.display(),
+                error = %err,
+                "建子代理工作目录失败，退回工作区根"
+            );
+            return String::new();
         }
+        work_dir.to_owned()
     }
 
     /// 后台等终态 → 登记终态 + 通知父线程。`send` 起的回合也走这里。
@@ -825,13 +840,8 @@ impl SubAgentSpawner for RealSubAgentSpawner {
 
         // 子代理身份写进线程设置（`create` 不碰 settings，所以是单独一次写）。
         // 必须在 `start_turn` **之前**：会话 system 与工具面都从它取值。
-        self.stamp_subagent_meta(
-            thread_id,
-            &parent_thread.workspace_id,
-            &role_name,
-            &work_dir,
-        )
-        .await;
+        self.stamp_subagent_meta(thread_id, parent_thread.workspace_id, &role_name, &work_dir)
+            .await;
 
         let started = match start_turn(
             &self.state,

@@ -379,11 +379,24 @@ impl TurnTools {
                     .any(|allowed| !allowed.is_empty() && allowed == &spec.name)
             })
         {
+            // 白名单与注册表零交集 = 配置写错了（工具名拼错 / 这个部署没装那一族）。
+            // 回退成"不按白名单裁剪"是为了不让一个写错的白名单把 bot 变成残废，但
+            // **黑名单仍然权威**：issue #190 里角色的只读意图就写在 `deny_tools` 上，
+            // 这里如果连 deny 一起忽略，一个零交集的白名单就能绕过它。
             tracing::warn!(
                 allow = ?self.allow,
                 tools = specs.len(),
-                "工具白名单与实际注册表零交集，回退为全量工具"
+                "工具白名单与实际注册表零交集，回退为全量工具（deny 仍然生效）"
             );
+            for spec in specs {
+                if self
+                    .deny
+                    .iter()
+                    .any(|denied| !denied.is_empty() && denied == &spec.name)
+                {
+                    registry.unregister(&spec.name);
+                }
+            }
             return registry;
         }
         for spec in specs {
