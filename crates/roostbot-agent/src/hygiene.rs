@@ -382,9 +382,13 @@ impl Middleware for AskUserGate {
         &self,
         ctx: &mut TurnCtx<'_>,
         call: &ToolCall,
-        _surface: &ToolSurface,
+        surface: &ToolSurface,
     ) -> Flow {
-        if call.name != ASK_USER_TOOL {
+        // 本步工具面里没有 `ask_user`（身份 `tools_deny` / 窄化掉了）就**不提问**：
+        // 引擎先跑 `before_tool`、后查快照，所以这里不挡的话，"被禁的 ask_user"
+        // 仍会落审批行 + 中断回合，等于绕过了 deny。放行给引擎，它会按既有路径
+        // 回"工具不在本步工具面内"（可恢复的失败结果，回合继续）。
+        if call.name != ASK_USER_TOOL || surface.get(&call.name).is_none() {
             return Flow::Continue;
         }
         // 本步的全部提问（含自己）。快照里没有自己时（防御，不该发生）退化成
@@ -618,6 +622,176 @@ mod tests {
         assert_eq!(RepeatCallGuard::with_limit(0).limit(), 2);
         assert_eq!(RepeatCallGuard::with_limit(1).limit(), 2);
         assert_eq!(RepeatCallGuard::with_limit(5).limit(), 5);
+    }
+
+    // ---------------------------------------------------------- 提问（ask_user）
+
+    /// 记下 `open` 收到了什么；`request` 不会被调用（终态中断路径）。
+    #[derive(Debug, Default)]
+    struct RecordingBroker {
+        opened: Mutex<Vec<crate::approval::ApprovalRequest>>,
+    }
+
+    impl RecordingBroker {
+        fn opened(&self) -> Vec<crate::approval::ApprovalRequest> {
+            self.opened.lock().expect("锁未被毒化").clone()
+        }
+    }
+
+    #[async_trait]
+    impl crate::approval::ApprovalBroker for RecordingBroker {
+        async fn request(
+            &self,
+            _request: crate::approval::ApprovalRequest,
+        ) -> Result<crate::approval::ApprovalDecision, crate::approval::ApprovalError> {
+            Err(crate::approval::ApprovalError::NoApprover(
+                "只走 open".to_owned(),
+            ))
+        }
+
+        async fn open(
+            &self,
+            request: &crate::approval::ApprovalRequest,
+        ) -> Result<(), crate::approval::ApprovalError> {
+            self.opened
+                .lock()
+                .expect("锁未被毒化")
+                .push(request.clone());
+            Ok(())
+        }
+    }
+
+    /// 只注册 `ask_user` 的工具面（判断"本步有没有这个工具"）。
+    fn ask_user_surface() -> ToolSurface {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(AskUserStub));
+        registry.surface()
+    }
+
+    #[derive(Debug)]
+    struct AskUserStub;
+
+    #[async_trait]
+    impl Tool for AskUserStub {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: ASK_USER_TOOL.to_owned(),
+                description: "提问".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+
+        async fn call(
+            &self,
+            _ctx: &crate::tool::ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, crate::tool::ToolError> {
+            Err(crate::tool::ToolError::Failed("stub".to_owned()))
+        }
+    }
+
+    fn ask_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: ASK_USER_TOOL.to_owned(),
+            args: serde_json::json!({"question": "用哪个云厂商？", "options": ["A", "B"]}),
+        }
+    }
+
+    async fn gate_flow(
+        gate: &AskUserGate,
+        surface: &ToolSurface,
+        step: Vec<ToolCall>,
+        call: &ToolCall,
+    ) -> (Flow, MemorySink) {
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(scope(), Vec::<Message>::new(), &sink);
+        ctx.set_step_tool_calls(step);
+        let flow = gate.before_tool(&mut ctx, call, surface).await;
+        (flow, sink)
+    }
+
+    /// 一次提问：落一行 + 一条 item + 中断；payload 带前端认的问题卡字段。
+    #[tokio::test]
+    async fn ask_user_opens_one_row_and_interrupts_with_a_question_card() {
+        let recorder = Arc::new(RecordingBroker::default());
+        let broker: Arc<dyn crate::approval::ApprovalBroker> = recorder.clone();
+        let gate = AskUserGate::new(broker);
+        let surface = ask_user_surface();
+        let call = ask_call("q1");
+        let (flow, sink) = gate_flow(&gate, &surface, vec![call.clone()], &call).await;
+
+        let rows = recorder.opened();
+        assert_eq!(rows.len(), 1, "一次提问落一行");
+        assert_eq!(rows[0].tool_call_id.as_deref(), Some("q1"));
+        assert_eq!(rows[0].action, ASK_USER_TOOL);
+        assert_eq!(rows[0].payload["type"], ASK_USER_INTERRUPT_TYPE);
+        assert_eq!(rows[0].payload["question"], "用哪个云厂商？");
+
+        let item = sink
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                crate::event::AgentEvent::ApprovalRequested { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .expect("要发一条 ApprovalRequested（前端据此画问题卡）");
+        assert_eq!(item["type"], ASK_USER_INTERRUPT_TYPE);
+
+        let Flow::Interrupt { payload, .. } = flow else {
+            panic!("提问必须中断回合，得到 {flow:?}");
+        };
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["action_requests"][0]["tool_call_id"], "q1");
+    }
+
+    /// 同一步两个提问：**两个都要登记**（否则第二个问题无声丢失）。
+    #[tokio::test]
+    async fn two_questions_in_one_step_are_both_registered() {
+        let recorder = Arc::new(RecordingBroker::default());
+        let broker: Arc<dyn crate::approval::ApprovalBroker> = recorder.clone();
+        let gate = AskUserGate::new(broker);
+        let surface = ask_user_surface();
+        let first = ask_call("q1");
+        let second = ask_call("q2");
+        let (flow, sink) = gate_flow(&gate, &surface, vec![first.clone(), second], &first).await;
+
+        let rows = recorder.opened();
+        assert_eq!(rows.len(), 2, "两个问题两条待决行");
+        let call_ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(call_ids, vec!["q1", "q2"]);
+
+        let items = sink
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, crate::event::AgentEvent::ApprovalRequested { .. }))
+            .count();
+        assert_eq!(items, 2, "每个问题一条 item = 一张问题卡");
+
+        let Flow::Interrupt { payload, .. } = flow else {
+            panic!("应该中断");
+        };
+        assert_eq!(payload["count"], 2);
+        assert_eq!(payload["action_requests"].as_array().unwrap().len(), 2);
+    }
+
+    /// 本步工具面里没有 `ask_user`（被 deny / 窄化）：不落行、不中断。
+    #[tokio::test]
+    async fn ask_user_outside_the_step_surface_does_not_open_a_row() {
+        let recorder = Arc::new(RecordingBroker::default());
+        let broker: Arc<dyn crate::approval::ApprovalBroker> = recorder.clone();
+        let gate = AskUserGate::new(broker);
+        // `surface()` 里只有 echo：ask_user 不在本步工具面。
+        let surface = surface();
+        let call = ask_call("q1");
+        let (flow, sink) = gate_flow(&gate, &surface, vec![call.clone()], &call).await;
+
+        assert!(flow.is_continue(), "被禁的 ask_user 不能被门放行成中断");
+        assert!(recorder.opened().is_empty(), "不能落审批行");
+        assert!(sink.events().is_empty(), "不能发 item");
     }
 
     // ------------------------------------------------------------ 大结果逐出
