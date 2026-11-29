@@ -175,6 +175,9 @@ pub async fn compact(
     // 只要快照之后起了新 run / 历史尾部变了 / 线程正在跑，就整批拒绝。
     // 否则基于旧快照的摘要可能排在新 run 的内容之后落库，投影会把它当成
     // "更早的历史"直接丢掉。
+    // 内容指纹：摘要基于哪一份历史生成，提交时数据库里就必须还是同一份内容
+    // （id / 尾部不变、但 item 被原地更新的场景只有它能挡住）。
+    let expected_fingerprint = roostbot_store::history_fingerprint(&stored.items);
     match state
         .stores
         .thread
@@ -182,6 +185,7 @@ pub async fn compact(
             thread_id,
             latest.run_id,
             expected_tail,
+            expected_fingerprint,
             vec![summary_item, ledger],
         )
         .await

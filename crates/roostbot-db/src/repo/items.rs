@@ -477,6 +477,24 @@ impl ItemRepo {
         Ok(())
     }
 
+    /// 事务内读整条线程的 items（按 `seq` 升序）。
+    ///
+    /// 压缩写入（`ThreadStore::append_compaction`）在拿到 `threads` 行锁之后用它
+    /// 重算历史内容指纹：id / 尾部不变但内容被原地更新时，快照校验也必须失败。
+    pub async fn list_all_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        thread_id: ThreadId,
+    ) -> Result<Vec<Item>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, ItemRow>(
+            "select item_id, turn_id, seq, status, payload from items \
+             where thread_id = $1 order by seq asc",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.into_iter().map(row_to_item).collect()
+    }
+
     pub async fn list_by_thread(
         pool: &PgPool,
         thread_id: ThreadId,

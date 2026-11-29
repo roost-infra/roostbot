@@ -275,11 +275,12 @@ impl ThreadStore for PgThreadStore {
         thread_id: ThreadId,
         expected_run: RunId,
         expected_tail: Option<roostbot_core::ItemId>,
+        expected_fingerprint: u64,
         items: Vec<roostbot_protocol::item::Item>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
         // 串行化点：所有 item 写入都会在事务里 `update threads set next_seq = …`
-        // 锁住这一行。先拿行锁 → 并发 writer 要么先提交（下面三个校验看得到），
+        // 锁住这一行。先拿行锁 → 并发 writer 要么先提交（下面四个校验看得到），
         // 要么排在本事务提交之后（摘要排在它前面，历史顺序仍然正确）。
         // `deleted_at is null` 与内存实现一致：读取快照后被软删的线程不能
         // 通过锁检查再写压缩 item。
@@ -324,6 +325,14 @@ impl ThreadStore for PgThreadStore {
         .map_err(|err| db_error(&err))?;
         if tail.map(|(id,)| id) != expected_tail.map(|id| id.as_uuid()) {
             return Err(StoreError::Conflict("压缩快照之后历史又变了".to_owned()));
+        }
+        // 内容指纹：id / 尾部不变、但某个 item 被原地更新（流式收尾 / 作业刷新 /
+        // 审批回写）时也必须拒绝——只比尾部 id 挡不住这种变化。
+        let current = ItemRepo::list_all_in_tx(&mut tx, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        if super::history_fingerprint(&current) != expected_fingerprint {
+            return Err(StoreError::Conflict("压缩快照之后历史内容变了".to_owned()));
         }
         ItemRepo::upsert_many_in_tx(&mut tx, thread_id, expected_run, &items)
             .await
