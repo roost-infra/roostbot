@@ -1406,6 +1406,18 @@ mod tests {
         .unwrap();
 
         write(root.path(), "changed.txt", b"after!");
+        // 长度与改写前相同，分类只能靠 mtime。高并发时文件系统可能把两次写入
+        // 记成同一个时间戳，这里把 mtime 拨到将来，保证这一支测的是时间而不是长度。
+        let changed = std::fs::File::options()
+            .write(true)
+            .open(root.path().join("changed.txt"))
+            .unwrap();
+        changed
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2)),
+            )
+            .unwrap();
         write(root.path(), "new.txt", b"new");
         let status = status(workspace_id, root.path(), &store).await.unwrap();
         assert_eq!(status.backed_up, vec!["unchanged.txt"]);

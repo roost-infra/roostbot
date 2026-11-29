@@ -4,10 +4,14 @@
 //!
 //! 1. **物化**：DB 里的技能（用户级 + 工作区级合并，工作区覆盖同名）写到
 //!    `<workspace>/.agents/skills/<name>/` 整棵目录，并写两个索引文件：
-//!    - `.skills_manifest.json`：`name → hash`，**只有可见（enabled）的技能在这里**——
+//!    - `.skills_manifest.json`：`name → hash`，**只有可见（enabled）的用户/工作区技能在这里**——
 //!      模型/前端看到的是清单，不是目录树。停用的技能目录仍在磁盘上，但不在清单里。
 //!    - `skills-lock.json`：每个技能的**所有权**（`owner` / `sourceType` / `confirmed` /
 //!      `version` / `computedHash`），格式照 dsalpa 的 `SkillLockEntry`。
+//!
+//!    平台内置（`PLATFORM_SKILLS`）也写到同一棵目录，但所有权记在另一份清单
+//!    `<workspace>/.roostbot/skills-manifest.json`（`name → sha256`）。内容没变就不重写。
+//!    用户/工作区 DB 同名技能覆盖平台目录；GC 只删这份清单里登记过、且不再启用的目录。
 //! 2. **发现**：扫描 `.agents/skills/*/SKILL.md`。不在 DB、也不在 lock 的目录 →
 //!    `owner=user, sourceType=agent`，写进 lock，API 列表里 `source: "agent"`。
 //! 3. **永不删除 agent 自装**：这是本批最重要的一条不变量。判据只有一处——
@@ -47,10 +51,17 @@ pub const MANIFEST_VERSION: u32 = 1;
 /// 用 dsalpa 的字面值而不是改叫 `roostbot-user`：`skills-lock.json` 是沙箱里
 /// 跨实现共享的格式，名字一改，同一台机器上两个实现就会互相把对方的内容当自装。
 pub const SOURCE_TYPE_MANAGED: &str = "langalpha-user";
-/// 平台技能（预置）。内置技能**不物化**到工作区（见 `docs/design/skills.md`）：
-/// 它们是只读资产，进了 `.agents/skills/` 会被本文件的清理逻辑当成无来源目录。
-/// 这个常量只用于读到别人的 lock 时保留语义（`is_agent_installed` 的判据）。
+/// 平台技能（预置）。物化后 lock 的 `owner` / `sourceType` 都是这个值。
+///
+/// 清理逻辑认这个标记：平台目录不走"DB 里没有就删"，只由
+/// [`.roostbot/skills-manifest.json`](PLATFORM_MANIFEST_FILE) 的 GC 处理。
+/// 用户技能与 agent 自装技能不是这个 `sourceType`，GC 不会动它们。
 pub const SOURCE_TYPE_PLATFORM: &str = "platform";
+/// 平台技能目录清单（相对工作区根）。与 `roostbot_tools::PLATFORM_SKILLS_MANIFEST` 同一路径：
+/// 写在这里，文件工具按同一份文件拒绝 write/remove。
+pub const PLATFORM_MANIFEST_FILE: &str = roostbot_tools::PLATFORM_SKILLS_MANIFEST;
+/// 平台清单的 schema 版本。不认识就不 GC（宁可留着旧目录，也不按读不懂的清单删东西）。
+pub const PLATFORM_MANIFEST_VERSION: u32 = 1;
 /// agent 在沙箱里自己装的技能：没有服务端来源，**同步永不替换、永不删除**。
 pub const SOURCE_TYPE_AGENT: &str = "agent";
 
@@ -118,12 +129,31 @@ impl Default for SkillsLockFile {
     }
 }
 
-/// `.skills_manifest.json` 顶层：`name → hash`。
+/// `.skills_manifest.json` 顶层：`name → hash`。只列用户/工作区可见技能。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillsManifest {
     pub version: u32,
     #[serde(default)]
     pub skills: BTreeMap<String, String>,
+}
+
+/// `.roostbot/skills-manifest.json`：本模块写过的平台技能，`name → sha256(SKILL.md)`。
+///
+/// GC 的唯一依据。不在这里的目录（用户技能、agent 自装）永远不删。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformSkillsManifest {
+    pub version: u32,
+    #[serde(default)]
+    pub skills: BTreeMap<String, String>,
+}
+
+impl Default for PlatformSkillsManifest {
+    fn default() -> Self {
+        Self {
+            version: PLATFORM_MANIFEST_VERSION,
+            skills: BTreeMap::new(),
+        }
+    }
 }
 
 impl Default for SkillsManifest {
@@ -169,8 +199,15 @@ pub struct SkillSyncReport {
     pub discovered: Vec<String>,
     /// DB 里有、但目录被 agent 自装占着而跳过的名字。
     pub collisions: Vec<String>,
-    /// 写进清单（= 模型可见）的技能名。
+    /// 写进用户清单（= 模型可见的用户/工作区技能）的技能名。
     pub visible: Vec<String>,
+    /// 本次重写了的平台技能目录。
+    pub platform_written: Vec<String>,
+    /// 内容 hash 没变、跳过重写的平台技能。
+    pub platform_unchanged: Vec<String>,
+    /// 清单里登记过、且不再启用（已从 `PLATFORM_SKILLS` 拿掉）而清掉的目录。
+    /// 不含被用户/agent 技能占住的名字。
+    pub platform_pruned: Vec<String>,
 }
 
 /// 同步失败。`Io` 与 `Store` 都按"这次同步没做成"报，不清任何目录。
@@ -504,6 +541,165 @@ fn skill_dir_matches(target: &Path, files: &BTreeMap<String, String>) -> bool {
             .all(|rel| normalize_skill_path(rel).is_some_and(|rel| target.join(rel).is_file()))
 }
 
+/// lock 条目是不是平台内置（物化写进去的）。
+fn is_platform_owned(entry: &SkillLockEntry) -> bool {
+    entry.owner == "platform" || entry.source_type == SOURCE_TYPE_PLATFORM
+}
+
+fn read_platform_manifest(root: &Path) -> PlatformSkillsManifest {
+    let path = root.join(PLATFORM_MANIFEST_FILE);
+    let Some(manifest) = read_json::<PlatformSkillsManifest>(&path) else {
+        return PlatformSkillsManifest::default();
+    };
+    if manifest.version != PLATFORM_MANIFEST_VERSION {
+        tracing::warn!(
+            path = %path.display(),
+            version = manifest.version,
+            "skills-manifest.json 版本不认识，按空清单处理（不 GC）"
+        );
+        return PlatformSkillsManifest::default();
+    }
+    manifest
+}
+
+fn write_platform_manifest(
+    root: &Path,
+    skills: &BTreeMap<String, String>,
+) -> Result<(), std::io::Error> {
+    let path = root.join(PLATFORM_MANIFEST_FILE);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_json_atomic(
+        &path,
+        &PlatformSkillsManifest {
+            version: PLATFORM_MANIFEST_VERSION,
+            skills: skills.clone(),
+        },
+    )
+}
+
+/// 这个目录仍应归平台同步管（不要认成 agent 自装）。
+///
+/// 两条都算：正文与**当前**内置资产逐字节相同；或者清单登记过且这个名字现在仍是
+/// 平台技能（正文被改过也要写回，认成自装就再也恢复不了）。已经从平台集合拿掉的
+/// 名字不算——那是 GC 的事；清单里误记的用户/agent 目录也不能靠"在清单里"就被吞掉。
+fn keep_as_platform_dir(manifest: &PlatformSkillsManifest, name: &str, path: &Path) -> bool {
+    let Some(skill) = crate::platform_skills::get(name) else {
+        return false;
+    };
+    if fs::read_to_string(path.join(DEFAULT_ENTRY_PATH))
+        .ok()
+        .as_deref()
+        == Some(skill.content)
+    {
+        return true;
+    }
+    manifest
+        .skills
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(name))
+}
+
+/// 用户/工作区 DB 行与 agent 自装占住的名字：平台物化跳过，GC 也不删。
+fn platform_shadowed(
+    records: &BTreeMap<String, SkillRecord>,
+    lock: &BTreeMap<String, SkillLockEntry>,
+) -> HashSet<String> {
+    let mut shadowed: HashSet<String> = records.keys().cloned().collect();
+    for (key, entry) in lock {
+        if is_agent_installed(entry) || is_linked(entry) || entry.source_type == SOURCE_TYPE_MANAGED
+        {
+            shadowed.insert(key.clone());
+        }
+    }
+    shadowed
+}
+
+/// 把仍启用、且没被同名用户/agent 技能遮住的平台技能写进 `.agents/skills/<name>/SKILL.md`。
+///
+/// 比对的是 SKILL.md 的 sha256（与写盘字节一致）：相同就跳过。GC 只删除
+/// **上一份清单里有、这一份不再启用、而且不是用户/agent 技能**的目录。
+fn sync_platform_skills(
+    root: &Path,
+    dir: &Path,
+    records: &BTreeMap<String, SkillRecord>,
+    lock: &mut BTreeMap<String, SkillLockEntry>,
+    old: &PlatformSkillsManifest,
+    report: &mut SkillSyncReport,
+) -> Result<(), SkillSyncError> {
+    fs::create_dir_all(dir)?;
+    let shadowed = platform_shadowed(records, lock);
+    let mut next: BTreeMap<String, String> = BTreeMap::new();
+    let stamp = now_rfc3339();
+
+    for skill in crate::platform_skills::PLATFORM_SKILLS {
+        let key = skill.name.to_lowercase();
+        if shadowed.contains(&key) {
+            continue;
+        }
+        let hash = crate::skills_prompt::content_hash(skill.content);
+        let target = dir.join(skill.name);
+        let current = fs::read_to_string(target.join(DEFAULT_ENTRY_PATH)).ok();
+        if current.as_deref() == Some(skill.content) {
+            report.platform_unchanged.push(skill.name.to_owned());
+        } else {
+            let files = BTreeMap::from([(DEFAULT_ENTRY_PATH.to_owned(), skill.content.to_owned())]);
+            write_skill_dir(&target, &files, skill.name)?;
+            report.platform_written.push(skill.name.to_owned());
+        }
+        next.insert(skill.name.to_owned(), hash.clone());
+        let existing = lock.get(&key).cloned();
+        lock.insert(
+            key,
+            SkillLockEntry {
+                name: skill.name.to_owned(),
+                description: skill.description(),
+                owner: "platform".to_owned(),
+                source: "platform".to_owned(),
+                source_type: SOURCE_TYPE_PLATFORM.to_owned(),
+                computed_hash: hash.clone(),
+                confirmed: true,
+                version: hash,
+                license: None,
+                allowed_tools: Vec::new(),
+                installed_at: existing.map_or_else(|| stamp.clone(), |entry| entry.installed_at),
+                updated_at: stamp.clone(),
+                sync: None,
+            },
+        );
+    }
+
+    for name in old.skills.keys() {
+        if next.contains_key(name) {
+            continue;
+        }
+        let key = name.to_lowercase();
+        if records.contains_key(&key) {
+            continue;
+        }
+        if let Some(entry) = lock.get(&key)
+            && (is_agent_installed(entry)
+                || is_linked(entry)
+                || entry.source_type == SOURCE_TYPE_MANAGED)
+        {
+            continue;
+        }
+        if !is_safe_segment(name) {
+            continue;
+        }
+        let path = dir.join(name);
+        if path.exists() {
+            fs::remove_dir_all(&path)?;
+            report.platform_pruned.push(name.clone());
+        }
+        lock.remove(&key);
+    }
+
+    write_platform_manifest(root, &next)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- 物化
 
 /// 合并两个作用域的 DB 行：工作区级覆盖同名（大小写不敏感）用户级。
@@ -537,17 +733,18 @@ pub async fn sync_workspace_skills(
     let mut lock = read_lock(&dir);
     let records = merged_records(store, user_id, workspace_id).await?;
     let disk = list_skill_dirs(&dir);
-    // 没有任何技能、磁盘上也没有 agent 目录、且从没写过索引：**不建目录**。
-    // 空工作区不需要 `.agents/skills/`；这也让"每回合同步一次"对没有技能的回合零写入
-    // （不是省磁盘，是不给工作区添没人看的文件）。
-    if records.is_empty() && disk.is_empty() && lock.is_empty() {
-        return Ok(report);
-    }
+    // 平台清单先读：发现阶段要用它把"我们写过的目录"和 agent 自装分开。
+    // 空工作区也要物化 44 个平台技能，所以这里不再因为"什么都没有"提前返回。
+    let old_platform = read_platform_manifest(root);
     fs::create_dir_all(&dir)?;
 
     // 1) 发现：磁盘上有、DB 里没有、lock 里也没记过 → agent 自装。
+    //    平台清单里的目录不是自装（lock 丢了也一样），留给下面的平台同步重新登记。
     for (key, (name, path)) in &disk {
         if records.contains_key(key) || lock.contains_key(key) {
+            continue;
+        }
+        if keep_as_platform_dir(&old_platform, name, path) {
             continue;
         }
         let files = read_dir_files(path)?;
@@ -580,12 +777,13 @@ pub async fn sync_workspace_skills(
     }
 
     // 2) 清理：lock 里有、DB 里没有的**服务端管理**技能（删除 / 换 scope）。
-    //    agent 自装与 linked 一律跳过——这一行判断就是"永不删除"的全部实现。
+    //    agent 自装、linked、平台内置一律跳过。平台目录只由清单 GC 删，
+    //    不走"DB 里没有就删"——否则 44 个内置技能下一轮就被清掉。
     for (key, entry) in lock.clone() {
         if records.contains_key(&key) {
             continue;
         }
-        if is_agent_installed(&entry) || is_linked(&entry) {
+        if is_agent_installed(&entry) || is_linked(&entry) || is_platform_owned(&entry) {
             continue;
         }
         if let Some((_, path)) = disk.get(&key) {
@@ -608,8 +806,12 @@ pub async fn sync_workspace_skills(
         }
         // 无 lock 条目但目录已存在：所有权不明（可能是 lock 丢失前 agent 写的）。
         // 按"别人的内容"处理并把目录认成 agent 自装，先保住文件；报告里点名。
-        if existing.is_none() && disk.contains_key(key) {
-            let (name, path) = &disk[key];
+        // 例外：目录是平台资产（清单登记过，或正文与内置逐字节相同）——那是我们写的，
+        // 用户行应当覆盖它，而不是被当成 agent 自装冻住。
+        if existing.is_none()
+            && let Some((name, path)) = disk.get(key)
+            && !keep_as_platform_dir(&old_platform, name, path)
+        {
             let files = read_dir_files(path)?;
             let hash = tree_hash(&files);
             let stamp = now_rfc3339();
@@ -638,8 +840,42 @@ pub async fn sync_workspace_skills(
             report.collisions.push(record.name.clone());
             continue;
         }
-        // 停用：目录留着（重新启用不用重新上传），但不进 manifest。
+        // 停用：目录留着（重新启用不用重新上传），但不进用户 manifest。
+        // 同名平台目录要换成用户版本，否则"停用仍然遮住内置"时磁盘上还是内置正文。
         if !record.enabled {
+            if crate::platform_skills::get(&record.name).is_some() {
+                let files = record.effective_files();
+                let hash = tree_hash(&files);
+                let target = dir.join(&record.name);
+                let already = existing.as_ref().is_some_and(|entry| {
+                    entry.source_type == SOURCE_TYPE_MANAGED
+                        && entry.computed_hash == hash
+                        && skill_dir_matches(&target, &files)
+                });
+                if !already {
+                    write_skill_dir(&target, &files, &record.name)?;
+                }
+                let stamp = now_rfc3339();
+                lock.insert(
+                    key.clone(),
+                    SkillLockEntry {
+                        name: record.name.clone(),
+                        description: record.description.clone().unwrap_or_default(),
+                        owner: "user".to_owned(),
+                        source: "user".to_owned(),
+                        source_type: SOURCE_TYPE_MANAGED.to_owned(),
+                        computed_hash: hash,
+                        confirmed: record.confirmed,
+                        version: record.updated_at.clone(),
+                        license: None,
+                        allowed_tools: record.allowed_tools.clone(),
+                        installed_at: existing
+                            .map_or_else(|| stamp.clone(), |entry| entry.installed_at),
+                        updated_at: stamp,
+                        sync: None,
+                    },
+                );
+            }
             continue;
         }
         let files = record.effective_files();
@@ -676,6 +912,9 @@ pub async fn sync_workspace_skills(
         visible.insert(record.name.clone(), hash);
     }
     report.visible = visible.keys().cloned().collect();
+
+    // 平台技能在用户物化之后写：同名用户/工作区行已经占住目录，这里跳过并 GC。
+    sync_platform_skills(root, &dir, &records, &mut lock, &old_platform, &mut report)?;
 
     write_manifest(&dir, &visible)?;
     write_lock(&dir, &lock)?;
@@ -848,6 +1087,7 @@ mod tests {
     use std::sync::Arc;
 
     use roostbot_store::{MemorySkillStore, NewSkill};
+    use roostbot_tools::FileSystem;
 
     use super::*;
 
@@ -1123,5 +1363,255 @@ mod tests {
         for reserved in [SKILLS_MANIFEST_FILE, SKILLS_LOCK_FILE] {
             assert!(normalize_skill_path(reserved).is_none());
         }
+    }
+
+    fn platform_manifest(root: &Path) -> PlatformSkillsManifest {
+        read_platform_manifest(root)
+    }
+
+    /// 空工作区也把 44 个平台技能写成真实文件；第二次同步不重写。
+    #[tokio::test]
+    async fn platform_skills_materialize_once_and_stay_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        let first = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.platform_written.len(),
+            crate::platform_skills::PLATFORM_SKILLS.len()
+        );
+        assert!(first.platform_unchanged.is_empty(), "{first:?}");
+        assert!(first.visible.is_empty(), "平台技能不进用户清单");
+
+        for skill in crate::platform_skills::PLATFORM_SKILLS {
+            let rel = format!("{}/SKILL.md", skill.name);
+            assert_eq!(
+                read(&root(&temp), &rel).as_deref(),
+                Some(skill.content),
+                "缺平台技能文件: {rel}"
+            );
+        }
+        let manifest = platform_manifest(&root(&temp));
+        assert_eq!(manifest.version, PLATFORM_MANIFEST_VERSION);
+        assert_eq!(manifest.skills.len(), 44);
+        let market = crate::platform_skills::get("market-watch").unwrap();
+        assert_eq!(
+            manifest.skills.get("market-watch").map(String::as_str),
+            Some(crate::skills_prompt::content_hash(market.content).as_str())
+        );
+
+        let second = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(second.platform_written.is_empty(), "{second:?}");
+        assert_eq!(second.platform_unchanged.len(), 44);
+        assert!(second.platform_pruned.is_empty());
+    }
+
+    /// 磁盘上的正文被改过：下一次同步按 sha256 发现差异并写回内置版本。
+    #[tokio::test]
+    async fn platform_skill_is_rewritten_when_content_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        write(&root(&temp), "market-watch/SKILL.md", "被改过的正文\n");
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert_eq!(report.platform_written, vec!["market-watch".to_owned()]);
+        assert_eq!(report.platform_unchanged.len(), 43);
+        let canonical = crate::platform_skills::get("market-watch").unwrap().content;
+        assert_eq!(
+            read(&root(&temp), "market-watch/SKILL.md").as_deref(),
+            Some(canonical)
+        );
+    }
+
+    /// GC 只删清单里登记过、且不再属于平台集合的目录。用户技能与 agent 自装留下。
+    #[tokio::test]
+    async fn platform_gc_does_not_delete_user_or_agent_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        store
+            .create(NewSkill::new("user-alice", None, "notes", "# 用户笔记\n"))
+            .await
+            .unwrap();
+        write(
+            &root(&temp),
+            "mine/SKILL.md",
+            "---\nname: mine\ndescription: agent 自己装的\n---\n# mine\n",
+        );
+        // 假装曾经物化过、现在已经从平台集合里拿掉的目录。
+        write(&root(&temp), "retired-skill/SKILL.md", "# retired\n");
+        let dir = skills_dir(&root(&temp));
+        let mut lock = SkillsLockFile::default();
+        lock.skills.insert(
+            "retired-skill".to_owned(),
+            SkillLockEntry {
+                name: "retired-skill".to_owned(),
+                description: String::new(),
+                owner: "platform".to_owned(),
+                source: "platform".to_owned(),
+                source_type: SOURCE_TYPE_PLATFORM.to_owned(),
+                computed_hash: "sha256:old".to_owned(),
+                confirmed: true,
+                version: "sha256:old".to_owned(),
+                license: None,
+                allowed_tools: Vec::new(),
+                installed_at: String::new(),
+                updated_at: String::new(),
+                sync: None,
+            },
+        );
+        write_lock(&dir, &{
+            let mut map = BTreeMap::new();
+            map.insert(
+                "retired-skill".to_owned(),
+                lock.skills["retired-skill"].clone(),
+            );
+            map
+        })
+        .unwrap();
+        // 把用户技能的名字也塞进旧清单：GC 必须认所有权，不能跟着清单删。
+        write_platform_manifest(
+            &root(&temp),
+            &BTreeMap::from([
+                ("retired-skill".to_owned(), "sha256:old".to_owned()),
+                ("notes".to_owned(), "sha256:user".to_owned()),
+                ("mine".to_owned(), "sha256:agent".to_owned()),
+            ]),
+        )
+        .unwrap();
+
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert_eq!(report.platform_pruned, vec!["retired-skill".to_owned()]);
+        assert!(read(&root(&temp), "retired-skill/SKILL.md").is_none());
+        assert_eq!(
+            read(&root(&temp), "notes/SKILL.md").as_deref(),
+            Some("# 用户笔记\n"),
+            "用户技能不能被 GC 删掉"
+        );
+        assert!(
+            read(&root(&temp), "mine/SKILL.md").is_some(),
+            "agent 自装不能被 GC 删掉"
+        );
+        let manifest = platform_manifest(&root(&temp));
+        assert!(!manifest.skills.contains_key("notes"));
+        assert!(!manifest.skills.contains_key("mine"));
+        assert!(!manifest.skills.contains_key("retired-skill"));
+        assert!(manifest.skills.contains_key("market-watch"));
+    }
+
+    /// 同名用户技能遮住平台内置：文件与平台清单都以用户版本为准。
+    #[tokio::test]
+    async fn user_skill_shadows_platform_file_and_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert!(
+            platform_manifest(&root(&temp))
+                .skills
+                .contains_key("market-watch")
+        );
+
+        store
+            .create(
+                NewSkill::new("user-alice", None, "market-watch", "用户版本的盘面监视\n")
+                    .with_description(Some("用户自己的盘面监视".to_owned())),
+            )
+            .await
+            .unwrap();
+        let report = sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&root(&temp), "market-watch/SKILL.md").as_deref(),
+            Some("用户版本的盘面监视\n")
+        );
+        assert!(
+            !platform_manifest(&root(&temp))
+                .skills
+                .contains_key("market-watch"),
+            "被遮住的名字不再记在平台清单里"
+        );
+        assert!(report.visible.iter().any(|name| name == "market-watch"));
+        assert!(
+            !report
+                .platform_written
+                .iter()
+                .any(|name| name == "market-watch")
+        );
+        assert_eq!(report.platform_unchanged.len(), 43);
+        let morning = crate::platform_skills::get("morning-note").unwrap();
+        assert_eq!(
+            read(&root(&temp), "morning-note/SKILL.md").as_deref(),
+            Some(morning.content),
+            "其它平台技能不受影响"
+        );
+
+        let lock: SkillsLockFile =
+            read_json(&skills_dir(&root(&temp)).join(SKILLS_LOCK_FILE)).unwrap();
+        assert_eq!(lock.skills["market-watch"].source_type, SOURCE_TYPE_MANAGED);
+        assert_eq!(
+            lock.skills["morning-note"].source_type,
+            SOURCE_TYPE_PLATFORM
+        );
+    }
+
+    /// 文件工具层：清单里的平台目录拒绝 write / remove；用户目录不受这条拒绝影响。
+    #[tokio::test]
+    async fn platform_skill_directories_are_read_only_to_file_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        store
+            .create(NewSkill::new("user-alice", None, "notes", "# 笔记\n"))
+            .await
+            .unwrap();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+
+        let fs = roostbot_tools::LocalFs::new(
+            root(&temp),
+            roostbot_policy::SandboxPolicy::DangerFullAccess,
+        );
+        let canonical = crate::platform_skills::get("market-watch").unwrap().content;
+        let write = fs
+            .write_file(".agents/skills/market-watch/SKILL.md", "hacked\n", true)
+            .await
+            .expect_err("平台技能必须拒绝写入");
+        assert!(
+            matches!(write, roostbot_agent::tool::ToolError::Refused(ref message) if message.contains("平台技能只读")),
+            "{write:?}"
+        );
+        let remove = fs
+            .remove(".agents/skills/market-watch")
+            .await
+            .expect_err("平台技能目录必须拒绝删除");
+        assert!(
+            matches!(remove, roostbot_agent::tool::ToolError::Refused(_)),
+            "{remove:?}"
+        );
+        assert_eq!(
+            read(&root(&temp), "market-watch/SKILL.md").as_deref(),
+            Some(canonical)
+        );
+
+        fs.write_file(".agents/skills/notes/extra.md", "补充\n", true)
+            .await
+            .expect("用户技能目录不在平台清单里，文件工具可以写");
     }
 }

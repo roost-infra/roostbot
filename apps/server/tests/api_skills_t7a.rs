@@ -549,3 +549,103 @@ async fn workspace_skill_overrides_user_skill_in_the_materialized_tree() {
         "物化按合并规则：工作区级覆盖用户级"
     );
 }
+
+/// issue #91：同步后 44 个平台技能文件可读；同名用户技能遮住清单与文件；写/删被拒绝。
+#[tokio::test]
+async fn platform_skills_materialize_and_user_version_wins() {
+    let harness = Harness::new();
+    let ws = id_of(
+        &harness
+            .create_workspace(ALICE, "alice-platform", None)
+            .await,
+    );
+    let (status, body) = sync(&harness, ALICE, &ws).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["platform_written"].as_array().map(Vec::len),
+        Some(roostbot_api::platform_skills::PLATFORM_SKILLS.len())
+    );
+
+    let dir = skills_dir(&harness, &ws).await;
+    for skill in roostbot_api::platform_skills::PLATFORM_SKILLS {
+        assert_eq!(
+            read_file(&dir.join(skill.name).join("SKILL.md")).as_deref(),
+            Some(skill.content),
+            "平台技能文件不可读: {}",
+            skill.name
+        );
+    }
+    let (status, body) = harness
+        .read_file(ALICE, &ws, ".agents/skills/market-watch/SKILL.md")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let canonical = roostbot_api::platform_skills::get("market-watch")
+        .expect("内置技能")
+        .content;
+    assert_eq!(body["content"], canonical);
+
+    let (status, body) = harness
+        .write_file(ALICE, &ws, ".agents/skills/market-watch/SKILL.md", "hacked")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code_of(&body), "write_denied");
+    let (status, _, body) = harness
+        .send(
+            "DELETE",
+            &format!("/api/v1/workspaces/{ws}/files?path=.agents/skills/market-watch/SKILL.md"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        read_file(&dir.join("market-watch/SKILL.md")).as_deref(),
+        Some(canonical),
+        "拒绝之后磁盘正文不能变"
+    );
+
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            "/api/v1/skills",
+            ALICE,
+            Some(json!({
+                "name": "market-watch",
+                "description": "用户自己的盘面监视",
+                "content": "用户版本\n",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = sync(&harness, ALICE, &ws).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        read_file(&dir.join("market-watch/SKILL.md")).as_deref(),
+        Some("用户版本\n")
+    );
+    let (status, body) = harness
+        .read_file(ALICE, &ws, ".agents/skills/market-watch/SKILL.md")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["content"], "用户版本\n");
+
+    let (status, _, listed) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/skills?workspace_id={ws}"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let rows: Vec<&Value> = listed["skills"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .filter(|item| item["name"] == "market-watch")
+        .collect();
+    assert_eq!(rows.len(), 1, "同名只留用户行: {listed}");
+    assert_eq!(rows[0]["source"], "user");
+    assert_eq!(rows[0]["shadows_inherited"], true);
+    assert_ne!(rows[0]["origin"], "platform");
+}

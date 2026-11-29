@@ -14,8 +14,11 @@
 //!
 //! 只读是刻意的：写技能走 `/api/v1/skills`（有参数校验与配额），不走文件工具。
 //! agent 自装的技能是**另一个写者**（agent 在沙箱里用 bash 写），本模块只读它。
+//! 平台内置技能物化之后也从这里读：没有同名用户/agent 技能时，用编译进二进制的
+//! 正文（与磁盘上的 `SKILL.md` 同一份）。写和删一律拒绝，平台目录也不例外。
 //!
-//! 名称解析与列表都按作用域合并：工作区级覆盖同名（大小写不敏感）用户级。
+//! 名称解析与列表都按作用域合并：工作区级覆盖同名（大小写不敏感）用户级，
+//! 这两层以及 agent 自装都遮住同名平台技能。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -40,6 +43,7 @@ pub const SKILL_FILE: &str = "SKILL.md";
 enum SkillView {
     Db(Box<SkillRecord>),
     Agent(Box<AgentSkillMeta>),
+    Platform(&'static crate::platform_skills::PlatformSkill),
 }
 
 impl SkillView {
@@ -47,6 +51,7 @@ impl SkillView {
         match self {
             Self::Db(record) => &record.name,
             Self::Agent(meta) => &meta.name,
+            Self::Platform(skill) => skill.name,
         }
     }
 
@@ -54,6 +59,7 @@ impl SkillView {
         match self {
             Self::Db(record) => &record.entry_path,
             Self::Agent(meta) => &meta.entry_path,
+            Self::Platform(skill) => skill.entry,
         }
     }
 
@@ -65,6 +71,7 @@ impl SkillView {
                 .get(&meta.entry_path)
                 .copied()
                 .unwrap_or_default(),
+            Self::Platform(skill) => skill.size_bytes(),
         }
     }
 
@@ -77,6 +84,7 @@ impl SkillView {
                 .map(|(path, content)| (path, content.len() as u64))
                 .collect(),
             Self::Agent(meta) => meta.sizes.clone(),
+            Self::Platform(skill) => BTreeMap::from([(skill.entry.to_owned(), skill.size_bytes())]),
         }
     }
 
@@ -85,6 +93,8 @@ impl SkillView {
         match self {
             Self::Db(record) => record.effective_files().get(rel).cloned(),
             Self::Agent(meta) => meta.read(rel),
+            Self::Platform(skill) if rel == skill.entry => Some(skill.content.to_owned()),
+            Self::Platform(_) => None,
         }
     }
 }
@@ -202,8 +212,45 @@ impl SkillFs {
                 .into_iter()
                 .map(|meta| SkillView::Agent(Box::new(meta))),
         );
+        let mut shadowed = self.db_names().await?;
+        shadowed.extend(views.iter().map(|view| view.name().to_lowercase()));
+        views.extend(self.platform_views(&shadowed));
         views.sort_by_key(|view| view.name().to_lowercase());
         Ok(views)
+    }
+
+    /// DB 里出现过的名字（含停用）。停用仍然遮住平台技能。
+    async fn db_names(&self) -> Result<std::collections::HashSet<String>, ToolError> {
+        let mut names = std::collections::HashSet::new();
+        for record in self
+            .store
+            .list(&self.user_id, None)
+            .await
+            .map_err(store_error)?
+        {
+            names.insert(record.name.to_lowercase());
+        }
+        if let Some(workspace_id) = self.workspace_id {
+            for record in self
+                .store
+                .list(&self.user_id, Some(workspace_id))
+                .await
+                .map_err(store_error)?
+            {
+                names.insert(record.name.to_lowercase());
+            }
+        }
+        Ok(names)
+    }
+
+    /// 没被用户/工作区/agent 遮住、且在白名单里的平台技能。
+    fn platform_views(&self, shadowed: &std::collections::HashSet<String>) -> Vec<SkillView> {
+        crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .filter(|skill| self.permits(skill.name))
+            .filter(|skill| !shadowed.contains(&skill.name.to_lowercase()))
+            .map(SkillView::Platform)
+            .collect()
     }
 
     /// 按名字取：工作区级优先，再用户级，最后 agent 自装。
@@ -216,23 +263,36 @@ impl SkillFs {
         if let Some(record) = db {
             return Ok(Some(SkillView::Db(Box::new(record))));
         }
-        let Some(root) = &self.agent_root else {
-            return Ok(None);
-        };
-        let records = self
-            .store
-            .list(&self.user_id, None)
-            .await
-            .map_err(store_error)?;
-        // DB 里任何作用域的同名行都算"有人占了名字"，不再回落到磁盘。
-        let known: std::collections::HashSet<String> = records
+        if let Some(root) = &self.agent_root {
+            let records = self
+                .store
+                .list(&self.user_id, None)
+                .await
+                .map_err(store_error)?;
+            // DB 里任何作用域的同名行都算"有人占了名字"，不再回落到磁盘。
+            let known: std::collections::HashSet<String> = records
+                .iter()
+                .map(|record| record.name.to_lowercase())
+                .collect();
+            if let Some(meta) = list_agent_skills(root, &known)
+                .into_iter()
+                .find(|meta| meta.name.eq_ignore_ascii_case(name))
+            {
+                return Ok(Some(SkillView::Agent(Box::new(meta))));
+            }
+        }
+        // 停用的 DB 行也占住名字：不能把平台技能从下面漏出来。
+        if self
+            .db_names()
+            .await?
             .iter()
-            .map(|record| record.name.to_lowercase())
-            .collect();
-        Ok(list_agent_skills(root, &known)
-            .into_iter()
-            .find(|meta| meta.name.eq_ignore_ascii_case(name))
-            .map(|meta| SkillView::Agent(Box::new(meta))))
+            .any(|key| key.eq_ignore_ascii_case(name))
+        {
+            return Ok(None);
+        }
+        Ok(crate::platform_skills::get(name)
+            .filter(|skill| self.permits(skill.name))
+            .map(SkillView::Platform))
     }
 
     /// DB 里的按名字取（工作区级优先，再用户级；停用的按不存在）。
@@ -371,9 +431,7 @@ impl FileSystem for SkillFs {
         _content: &str,
         _create_dirs: bool,
     ) -> Result<(), ToolError> {
-        Err(ToolError::Refused(format!(
-            "策略禁止写入 {rel}（技能由 /api/v1/skills 维护，挂载点只读）"
-        )))
+        Err(self.read_only(rel, "写入"))
     }
 
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
@@ -425,8 +483,20 @@ impl FileSystem for SkillFs {
     }
 
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
-        Err(ToolError::Refused(format!(
-            "策略禁止删除 {rel}（技能由 /api/v1/skills 维护，挂载点只读）"
-        )))
+        Err(self.read_only(rel, "删除"))
+    }
+}
+
+impl SkillFs {
+    /// 挂载点只读。平台技能目录的拒绝文案点明"平台技能只读"，方便和普通技能区分。
+    fn read_only(&self, rel: &str, verb: &str) -> ToolError {
+        let name = rel.trim_matches('/').split('/').next().unwrap_or(rel);
+        let platform = crate::platform_skills::get(name).is_some();
+        let reason = if platform {
+            "平台技能只读"
+        } else {
+            "技能由 /api/v1/skills 维护，挂载点只读"
+        };
+        ToolError::Refused(format!("策略禁止{verb} {rel}（{reason}）"))
     }
 }

@@ -1258,9 +1258,13 @@ pub async fn sync_workspace(
         "discovered": report.discovered,
         "collisions": report.collisions,
         "visible": report.visible,
+        "platform_written": report.platform_written,
+        "platform_unchanged": report.platform_unchanged,
+        "platform_pruned": report.platform_pruned,
         // 两个索引文件的相对路径：前端/运维可以直接去工作区里找。
         "manifest": format!(".agents/skills/{SKILLS_MANIFEST_FILE}"),
         "lock": format!(".agents/skills/{SKILLS_LOCK_FILE}"),
+        "platform_manifest": crate::skills_sync::PLATFORM_MANIFEST_FILE,
     })))
 }
 
