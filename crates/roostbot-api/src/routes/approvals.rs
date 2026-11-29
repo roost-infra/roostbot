@@ -525,7 +525,7 @@ pub(crate) async fn decide_and_settle(
 }
 
 /// 作答附带的理由：去首尾空白、空串等于没填、超长按 400 拒绝（不截断）。
-fn normalize_message(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+pub(crate) fn normalize_message(raw: Option<&str>) -> Result<Option<String>, ApiError> {
     let message = raw
         .map(str::trim)
         .filter(|message| !message.is_empty())

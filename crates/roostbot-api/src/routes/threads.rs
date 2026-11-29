@@ -148,7 +148,16 @@ pub async fn post_message(
     // 问题卡的作答（issue #189）：**不是**一次用户发言，走中断的续跑路径。
     // 必须放在最前面——否则空的 `message` 会退化成 "hello" 占位，往历史里塞
     // 一句话都不该有的用户消息。
-    if let Some(response) = hitl_response.filter(|response| !response.is_empty()) {
+    if let Some(response) = hitl_response {
+        // 键在但空 map：这是一次**坏掉的作答**，不是一条用户消息。不能放它
+        // 掉进下面的普通路径——那里空的 `message` 会退化成 "hello" 占位，
+        // 往历史里塞一句用户没说过的话。
+        if response.is_empty() {
+            return Err(ApiError::bad_request_with(json!({
+                "code": "empty_hitl_response",
+                "message": "hitl_response 不能是空对象",
+            })));
+        }
         // 归属 / 存在性与发消息一致：别人的线程与已删线程一律 404。
         let stored = state.stores.thread.load_thread(thread_id).await?;
         if stored.is_none()

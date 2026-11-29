@@ -230,8 +230,23 @@ pub fn evict_large_result(
     let Some(spilled) = evictor.spill(call_id, tool, &output.content) else {
         return output;
     };
+    // **`preview` 也要换**：`ItemKind::ToolResult` 只持久化 `preview`，
+    // `HistoryProjection` 回放历史时用的也是它。只改 `content` 的话，下一回合
+    // 的模型只看得到原始 200 字预览，路径丢了 —— 全文就再也取不回来了。
+    output.preview = evicted_preview(&spilled);
     output.content = evicted_notice(&spilled, &output.content);
     output
+}
+
+/// 逐出后**持久化**进 `ToolResult.preview` 的那一行。
+///
+/// 这是下一回合模型唯一能看到的定位信息（历史里没有 `content`），所以路径必须
+/// 在这里；长度压在 300 字以内，前端 tool card 也读它。
+fn evicted_preview(spilled: &SpilledResult) -> String {
+    let bytes = spilled.bytes;
+    let lines = spilled.lines;
+    let path = spilled.path.as_str();
+    format!("结果过大已落盘：{bytes} 字节 / {lines} 行 → {path}（用 read_file/grep 取回）")
 }
 
 /// 逐出后的模型可见正文：预览 + 路径 + 行数 + 怎么取回。
@@ -353,6 +368,16 @@ impl Middleware for AskUserGate {
         "ask_user_gate"
     }
 
+    /// 把本步**所有** `ask_user` 调用一起落成待决提问，然后把整批交出去。
+    ///
+    /// 为什么必须收整批（而不是只管当前 `call`）：引擎在 `before_tool` 第一次
+    /// 返回 `Flow::Interrupt` 时就结束本步调度（`engine.rs` 的派发循环），本步
+    /// 其余调用既不会进 `before_tool`、也不会有 `ToolCallStarted`。只管当前调用
+    /// 的写法会让第二个问题**无声丢失**——模型以为问了，用户永远看不到，历史里
+    /// 也没有这次调用。审批门（`ApprovalGate`）出于同样的理由收整批。
+    ///
+    /// 每个问题一条 `ApprovalRequested` item（= 一张问题卡 + 一个作答 key），
+    /// 所以 N 个问题 = N 张卡、N 次作答；`action_requests` 保留整批的对应关系。
     async fn before_tool(
         &self,
         ctx: &mut TurnCtx<'_>,
@@ -362,61 +387,75 @@ impl Middleware for AskUserGate {
         if call.name != ASK_USER_TOOL {
             return Flow::Continue;
         }
-        let Some(envelope) = AskUserEnvelope::parse(&call.args) else {
-            // 参数错：放行给工具，由它回可恢复的 `InvalidArgs`。
-            return Flow::Continue;
-        };
-        let payload = envelope.to_json();
-        let request = crate::approval::ApprovalRequest {
-            id: crate::approval::ApprovalId::now(),
-            // 复用 `tool_approval`：动作分类是封闭枚举（线上取值），问题卡靠
-            // payload 的 `type` 区分，不需要新的 kind，也就不动 wire 契约。
-            kind: roostbot_core::ActionKind::ToolApproval,
-            action: ASK_USER_TOOL.to_owned(),
-            // 续跑按真实 tool_call id 物化这次调用（与审批同一条不变量）。
-            tool_call_id: Some(call.id.clone()),
-            reason: envelope.question.clone(),
-            // 落库参数 = 问题信封：item 被裁剪后仍能从审批行重建出问题卡。
-            payload: payload.clone(),
-            timeout_secs: self.timeout_secs,
-        };
-        // 先落行、再发 item：用户看到卡片时，回答一定能查到这一行。
-        if let Err(err) = self.broker.open(&request).await {
-            return Flow::Stop {
-                reason: format!("提问落库失败：{err}"),
-            };
+        // 本步的全部提问（含自己）。快照里没有自己时（防御，不该发生）退化成
+        // 只问当前这一个。
+        let mut batch: Vec<(ToolCall, AskUserEnvelope)> = Vec::new();
+        for candidate in ctx.step_tool_calls() {
+            if candidate.name != ASK_USER_TOOL {
+                continue;
+            }
+            if let Some(envelope) = AskUserEnvelope::parse(&candidate.args) {
+                batch.push((candidate.clone(), envelope));
+            }
         }
-        ctx.emit(crate::event::AgentEvent::ApprovalRequested {
-            approval_id: request.id,
-            kind: request.kind,
-            action: request.action.clone(),
-            tool_call_id: request.tool_call_id.clone(),
-            payload: payload.clone(),
-        });
-        // 中断 payload 带 `action_requests`：`roostbot-wire` 因此**不再**落一条
-        // 重复的 `approval_request` item（真正画卡的是上面那条
-        // `ApprovalRequested`，`interrupt_id` 与作答 key 都是它的 id）。
-        let approval_id = request.id.to_string();
-        let action_request = {
-            let mut request = payload.clone();
-            request["approval_id"] = serde_json::json!(approval_id);
-            request["tool_call_id"] = serde_json::json!(call.id);
-            request
-        };
+        if !batch.iter().any(|(candidate, _)| candidate.id == call.id) {
+            let Some(envelope) = AskUserEnvelope::parse(&call.args) else {
+                // 参数错：放行给工具，由它回可恢复的 `InvalidArgs`。
+                return Flow::Continue;
+            };
+            batch.push((call.clone(), envelope));
+        }
+
+        let mut requests: Vec<serde_json::Value> = Vec::with_capacity(batch.len());
+        for (candidate, envelope) in &batch {
+            let payload = envelope.to_json();
+            let request = crate::approval::ApprovalRequest {
+                id: crate::approval::ApprovalId::now(),
+                // 复用 `tool_approval`：动作分类是封闭枚举（线上取值），问题卡靠
+                // payload 的 `type` 区分，不需要新的 kind，也就不动 wire 契约。
+                kind: roostbot_core::ActionKind::ToolApproval,
+                action: ASK_USER_TOOL.to_owned(),
+                // 续跑按真实 tool_call id 物化这次调用（与审批同一条不变量）。
+                tool_call_id: Some(candidate.id.clone()),
+                reason: envelope.question.clone(),
+                // 落库参数 = 问题信封：item 被裁剪后仍能从审批行重建出问题卡。
+                payload: payload.clone(),
+                timeout_secs: self.timeout_secs,
+            };
+            // 先落行、再发 item：用户看到卡片时，回答一定能查到这一行。
+            if let Err(err) = self.broker.open(&request).await {
+                return Flow::Stop {
+                    reason: format!("提问落库失败：{err}"),
+                };
+            }
+            let approval_id = request.id.to_string();
+            ctx.emit(crate::event::AgentEvent::ApprovalRequested {
+                approval_id: request.id,
+                kind: request.kind,
+                action: request.action.clone(),
+                tool_call_id: request.tool_call_id.clone(),
+                payload: payload.clone(),
+            });
+            let mut action_request = payload;
+            action_request["approval_id"] = serde_json::json!(approval_id);
+            action_request["tool_call_id"] = serde_json::json!(candidate.id);
+            requests.push(action_request);
+        }
+
+        // 中断 payload 以**第一个**问题为主体（旧前端只读第一个），
+        // `action_requests` 带整批；带了这个键 `roostbot-wire` 就**不再**落一条
+        // 重复的 `approval_request` item（卡片都在上面的 `ApprovalRequested`）。
+        let mut payload = requests[0].clone();
+        payload["kind"] = serde_json::json!(roostbot_core::ActionKind::ToolApproval.as_str());
+        payload["action"] = serde_json::json!(ASK_USER_TOOL);
+        payload["index"] = serde_json::json!(0);
+        payload["count"] = serde_json::json!(requests.len());
+        payload["action_requests"] = serde_json::json!(requests);
         Flow::Interrupt {
             // 与审批同值：`tool_approval` 对旧前端逐字不变（问题卡靠 payload 的
             // `type` 分支，`apps/web/src/lib/roostbot/events.ts`）。
             reason: roostbot_core::ActionKind::ToolApproval.as_str().to_owned(),
-            payload: {
-                let mut payload = payload;
-                payload["kind"] =
-                    serde_json::json!(roostbot_core::ActionKind::ToolApproval.as_str());
-                payload["action"] = serde_json::json!(ASK_USER_TOOL);
-                payload["approval_id"] = serde_json::json!(approval_id);
-                payload["tool_call_id"] = serde_json::json!(call.id);
-                payload["action_requests"] = serde_json::json!([action_request]);
-                payload
-            },
+            payload,
         }
     }
 }
@@ -628,6 +667,17 @@ mod tests {
         assert!(output.content.len() < 5_000, "逐出后必须远小于原文");
         // 预览是逐字前缀（模型据此判断要不要读全文）。
         assert!(output.content.starts_with("结果过大，已落盘"));
+        // 历史只持久化 preview：路径必须也在那里，否则下一回合取不回全文。
+        assert!(
+            output.preview.contains(".roostbot/tool-results/call-1.txt"),
+            "preview 必须带定位信息: {}",
+            output.preview
+        );
+        assert!(
+            output.preview.len() < 300,
+            "preview 要短: {}",
+            output.preview
+        );
     }
 
     #[test]

@@ -927,6 +927,30 @@ async fn hitl_response_answers_the_question_and_resumes_the_turn() {
     );
     // 历史不变量：`assistant.tool_calls` 与 `role=tool` 成对。
     projected(&stored);
+
+    // 消费端契约：续跑那次请求里，模型**真的**拿到了这次调用与它的答案
+    // （只看 items 投影不足以证明请求组装没漏）。
+    let requests = harness.model.requests();
+    let resumed = requests.last().expect("续跑至少发过一次请求");
+    assert!(
+        resumed
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Assistant
+                && message.tool_calls.iter().any(|call| call.id == "q1")),
+        "续跑请求里要有 q1 的 assistant.tool_calls: {:?}",
+        resumed.messages
+    );
+    assert!(
+        resumed
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool
+                && message.tool_call_id.as_deref() == Some("q1")
+                && message.content.contains("User answered: 云厂商 A")),
+        "续跑请求里要有配对的 role=tool 消息与答案: {:?}",
+        resumed.messages
+    );
 }
 
 /// 跳过（前端 `handleSkipQuestion` 发 `reject`）：历史里是 `User skipped`。

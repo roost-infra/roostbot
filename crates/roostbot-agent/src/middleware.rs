@@ -238,7 +238,10 @@ impl MiddlewareChain {
     pub async fn before_turn(&self, ctx: &mut TurnCtx<'_>) -> Flow {
         for middleware in &self.items {
             let flow = middleware.before_turn(ctx).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }
@@ -248,7 +251,10 @@ impl MiddlewareChain {
     pub async fn before_model(&self, ctx: &mut TurnCtx<'_>, request: &mut ModelRequest) -> Flow {
         for middleware in &self.items {
             let flow = middleware.before_model(ctx, request).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }
@@ -258,7 +264,10 @@ impl MiddlewareChain {
     pub async fn after_model(&self, ctx: &mut TurnCtx<'_>, response: &mut ModelResponse) -> Flow {
         for middleware in &self.items {
             let flow = middleware.after_model(ctx, response).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }
@@ -288,7 +297,10 @@ impl MiddlewareChain {
     ) -> Flow {
         for middleware in &self.items {
             let flow = middleware.after_tool(ctx, call_id, output).await;
-            if !flow.is_continue() {
+            // `Flow::Refuse` 只在 `before_tool` 上有意义（调用级拒绝）：别处
+            // 没有"这一次调用"可拒绝，按 `Continue` 处理，**不能**在这里提前
+            // 返回——否则后面的中间件（可能返回 Stop）根本没机会跑。
+            if !flow.is_continue() && !matches!(flow, Flow::Refuse { .. }) {
                 return flow;
             }
         }

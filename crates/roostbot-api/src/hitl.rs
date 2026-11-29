@@ -32,7 +32,7 @@ use serde_json::json;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
-use crate::routes::approvals::{decide_and_settle, resume_call};
+use crate::routes::approvals::{decide_and_settle, normalize_message, resume_call};
 use crate::state::AppState;
 
 /// 一条作答（前端 `HitlDecisionBody`）。
@@ -75,9 +75,16 @@ pub async fn answer(
         })));
     }
 
-    // 两段式：先把**所有**条目校验并结算成终态，再起回合。任何一条不合法都在
-    // 起跑之前失败——否则半个批次的答案已经落库，前端重试又会撞 409。
-    let mut calls: Vec<ResumeCall> = Vec::with_capacity(response.len());
+    // 两段式，顺序不能反：
+    // 1. **先**把整批校验完（id / 归属 / 决定 / 答案长度），一条不合法就在任何
+    //    结算之前失败——否则前半批已经进了终态，前端重试会撞
+    //    `approval_already_decided`，这一批就再也答不完了；
+    // 2. 再逐条结算（CAS），然后才起续跑回合。
+    //
+    // 校验与结算之间仍有竞态（另一个请求可能抢先结算某条），那是 CAS 的职责：
+    // 输掉的那条按 409 语序报出来，与 `/approvals/{id}/answer` 同一口径。
+    let mut pending: Vec<(roostbot_store::Approval, ApprovalDecision, Option<String>)> =
+        Vec::with_capacity(response.len());
     for (interrupt_id, entry) in &response {
         let id = uuid::Uuid::parse_str(interrupt_id.trim()).map_err(|_| {
             ApiError::not_found_with(
@@ -108,13 +115,19 @@ pub async fn answer(
             },
             |decision| parse_decision(&decision.kind, interrupt_id),
         )?;
-        let message = entry
-            .decisions
-            .first()
-            .and_then(|decision| decision.message.as_deref())
-            .map(str::trim)
-            .filter(|message| !message.is_empty())
-            .map(ToOwned::to_owned);
+        // 与 `/approvals/{id}/answer` 共用同一份规范化与长度校验：同一条答案
+        // 从哪个入口进来都必须得到同样的 `message_too_long` / 收纳口径。
+        let message = normalize_message(
+            entry
+                .decisions
+                .first()
+                .and_then(|decision| decision.message.as_deref()),
+        )?;
+        pending.push((approval, decision, message));
+    }
+
+    let mut calls: Vec<ResumeCall> = Vec::with_capacity(pending.len());
+    for (approval, decision, message) in pending {
         let settled =
             decide_and_settle(state, principal, approval, decision, message.as_deref()).await?;
         calls.push(resume_call(&settled, decision, message.as_deref()));

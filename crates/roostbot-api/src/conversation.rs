@@ -1056,8 +1056,17 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         engine = engine.with_compression(Arc::new(compaction));
         // 大结果逐出（issue #189）：超过阈值的结果落到
         // `<workspace>/.roostbot/tool-results/`，上下文只留预览 + 路径 + 行数。
-        // 没有工作区就没有可写的落点：保持"逐出不启用"（与接入前一致）。
-        if let Some(root) = workspace_root.clone() {
+        //
+        // 两个条件缺一不可：
+        // 1. 有工作区宿主根（没有 = 没地方落）；
+        // 2. **宿主目录就是工作区内容本身**（`remote_workspace_authority` 为
+        //    `None`）。Daytona 那类远端 provider 起来之后，工作区内容在沙箱里，
+        //    宿主目录只是冷启动种子——写宿主等于写了一棵模型读不到的树，
+        //    `read_file` 会回"文件不存在"，而原文已经被换成了预览。
+        let host_is_workspace = crate::sandbox::remote_workspace_authority(&state).is_none();
+        if let Some(root) = workspace_root.clone()
+            && host_is_workspace
+        {
             engine = engine.with_large_result_evictor(Arc::new(
                 crate::tool_results::WorkspaceResultEvictor::new(root),
             ));
