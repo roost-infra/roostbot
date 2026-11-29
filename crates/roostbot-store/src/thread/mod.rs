@@ -22,7 +22,7 @@ use std::hash::{Hash, Hasher};
 
 use roostbot_agent::message::{Message, Role, ToolCall, summary_message};
 use roostbot_core::{RunId, ThreadId};
-use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
+use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
 use uuid::Uuid;
 
@@ -125,6 +125,38 @@ pub enum DeleteOutcome {
 pub struct TurnRun {
     pub run_id: RunId,
     pub status: TurnStatus,
+}
+
+/// fork 的结果（issue #195）。
+#[derive(Debug, Clone)]
+pub enum ForkOutcome {
+    Forked {
+        /// 新线程（元数据已复制；items 已写到 `from_seq`）。
+        thread: Box<Thread>,
+        /// 复制到的源线程 seq（含）。
+        from_seq: u64,
+        /// 复制了多少条 item。
+        item_count: u64,
+    },
+    /// 源线程仍有 running run（含 park 中的父回合）。
+    Busy,
+    /// `from_item` 不属于源线程。
+    ItemNotFound,
+}
+
+/// rewind 的结果（issue #195）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindOutcome {
+    Rewound {
+        /// 保留的最后一条 item 的 seq（含）。
+        to_seq: u64,
+        /// 被截断的 item 数。
+        removed_items: u64,
+    },
+    /// 线程仍有 running run；一条 item 都没动。
+    Busy,
+    /// `to_item` 不属于该线程。
+    ItemNotFound,
 }
 
 /// 线程最新一次尝试的快照（retry 的入口校验，issue #122）。
@@ -678,6 +710,21 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// item 数与最后活动时间。`last_activity_at` 用线程的 `updated_at`
     /// （两种存储都会在 item 写入时刷新它）。
     async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError>;
+
+    /// 从 `from_item` 分叉出一条新线程（issue #195，ADR 0033）。
+    async fn fork_thread(
+        &self,
+        source_thread_id: ThreadId,
+        from_item: ItemId,
+        new_thread_id: ThreadId,
+    ) -> Result<ForkOutcome, StoreError>;
+
+    /// 把线程截断到 `to_item`（含）（issue #195，ADR 0033）。
+    async fn rewind_thread(
+        &self,
+        thread_id: ThreadId,
+        to_item: ItemId,
+    ) -> Result<RewindOutcome, StoreError>;
 }
 /// 内存实现的分页选择：与 `ItemRepo::list_page` 的 SQL 逐条对应。
 ///
