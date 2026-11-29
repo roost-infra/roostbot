@@ -82,8 +82,9 @@ pub use integration::{
     NewIntegrationAccount, PgIntegrationStore, UpstreamCooldown,
 };
 pub use market::{
-    DOWN_AFTER_FAILURES, MarketCacheEntry, MarketHealth, MarketStore, MarketStoreError,
-    MemoryMarketStore, PgMarketStore, UpstreamFailure, UpstreamState,
+    DOWN_AFTER_FAILURES, LimitPoolRow, MarketCacheEntry, MarketHealth, MarketStore,
+    MarketStoreError, MemoryMarketStore, PgMarketStore, SentimentRow, UpstreamFailure,
+    UpstreamState,
 };
 pub use mcp::{
     BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, MAX_SECRETS_PER_USER,
