@@ -43,7 +43,13 @@
   技能清单。角色段只有子代理线程有；普通线程的字节与引入之前逐字节一致（前缀缓存
   不受影响）。
 - **工具面只窄不宽**：角色白名单与当前 allow **相交**（当前 allow 为空 = 全集时用它），
-  黑名单**并入** deny；零交集时按角色白名单（记 WARN），因为"回退全量"等于放权。
+  黑名单**并入** deny。两者**零交集**时（角色写了这个工作区没有的工具名）保持身份的
+  工具面并记 WARN：既不取角色白名单（那是给身份加权限 = 放权），也不退成全量（同一件事）。
+  只读之类的意图由 `deny_tools` 表达，它永远权威。
+- **报告是"本回合"的**：`reopen`（`send` / `resume` 起新回合）时清掉断点里的
+  `report` / `artifacts`，保留 `goal` / `constraints`（后者是跨回合的任务契约）。
+  收口时若本回合有报告就用它、没有就用最后一条 `agent_message` 兜底，并把 `status`
+  一律改成**真实终态**（`report_to` 写的是它自己的声明，不知道回合最后失败与否）。
 - **新工具三个**：`update_agent` / `resume_agent` / `read_agent_report`，`send_message`
   与 `close_agent` 语义不变，`wait_agent` 的返回值多一个 `report` 字段。
 - **没有新 HTTP 端点**：能力都在工具面（模型用），`GET /api/v1/subagents/{name}` /

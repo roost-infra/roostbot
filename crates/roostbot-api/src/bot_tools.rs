@@ -302,7 +302,9 @@ impl roostbot_tools::ThreadReporter for AppThreadReporter {
         // 落库在前是刻意的：收件箱是尽力而为的传输层（父线程可能已经结束、行可能被
         // 取消），而报告是父代理随时要能重读的事实。父代理用 `read_agent_report`
         // 读的就是这一份。
-        self.persist_report(actor, report).await;
+        // 报告是父代理随时要能重读的事实，落库失败就是这次汇报失败：让模型重试，
+        // 而不是"提示成功、`read_agent_report` 读不到"。
+        self.persist_report(actor, report).await?;
         let owner = self
             .state
             .stores
@@ -340,24 +342,22 @@ impl AppThreadReporter {
         &self,
         actor: &roostbot_tools::BotActor,
         report: &roostbot_core::SubAgentReport,
-    ) {
+    ) -> Result<(), ToolError> {
         let name = match self.state.stores.subagent.by_thread(actor.thread_id).await {
             Ok(Some(record)) => record.name,
-            Ok(None) => return,
+            // 没登记 = 不是子代理线程（交棒 / 用户会话）：没有断点可写，不算失败。
+            Ok(None) => return Ok(()),
             Err(err) => {
-                tracing::warn!(%actor.thread_id, error = %err, "回查子代理登记失败，报告不落库");
-                return;
+                return Err(ToolError::Failed(format!("回查子代理登记失败: {err}")));
             }
         };
-        if let Err(err) = self
-            .state
+        self.state
             .stores
             .subagent
             .save_checkpoint(&name, roostbot_core::CheckpointWrite::report(report))
             .await
-        {
-            tracing::warn!(name = %name, error = %err, "写子代理报告失败");
-        }
+            .map(|_| ())
+            .map_err(|err| ToolError::Failed(format!("写子代理报告失败: {err}")))
     }
 }
 

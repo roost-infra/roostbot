@@ -287,6 +287,8 @@ impl SubAgentStore for PgSubAgentStore {
                     limit: max_concurrency,
                 });
             };
+            // `summary` 与断点里的 `report` 一起清：它们是**上一回合**的收口事实。
+            // 不清的话，这一回合没主动 `report_to` 时会继续把上一回合的结论当本回合的。
             let updated = sqlx::query(
                 "update subagents set status = 'running', slot = $2, run_id = $3, \
                  turn_id = $4, summary = null, updated_at = now() \
@@ -300,6 +302,19 @@ impl SubAgentStore for PgSubAgentStore {
             .await;
             match updated {
                 Ok(result) if result.rows_affected() > 0 => {
+                    // 新回合开始：清掉上一回合的结案报告（与 memory 实现同语义）。
+                    // 故意**不**清 goal / constraints —— 那是任务契约，跨回合有效。
+                    if let Err(err) = sqlx::query(
+                        "update subagent_checkpoints \
+                         set report = null, artifacts = '[]'::jsonb, updated_at = now() \
+                         where name = $1",
+                    )
+                    .bind(name)
+                    .execute(&self.pool)
+                    .await
+                    {
+                        tracing::warn!(name, error = %err, "清上一回合的子代理报告失败");
+                    }
                     return self
                         .load_row(name)
                         .await

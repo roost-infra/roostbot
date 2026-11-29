@@ -158,17 +158,23 @@ pub(crate) async fn record_thread_event(
 ///
 /// 角色名存在 `settings.metadata.subagent.role`（spawn 时写入），正文来自
 /// 编在二进制里的角色目录；两者分开是为了"改角色目录不需要改线程数据"。
-fn subagent_role_prompt(thread: &roostbot_protocol::Thread) -> Option<&'static str> {
-    let role = thread
+fn subagent_role(
+    thread: &roostbot_protocol::Thread,
+) -> Option<&'static crate::subagent_roles::RolePreset> {
+    let name = thread
         .settings
         .metadata
         .as_ref()
         .and_then(|meta| meta.subagent.as_ref())?
         .role
         .as_str();
-    let role = crate::subagent_roles::get(role)?;
-    let prompt = role.role_prompt.trim();
-    (!prompt.is_empty()).then_some(role.role_prompt.as_str())
+    crate::subagent_roles::get(name)
+}
+
+/// 这条线程的角色提示词（上面那个 preset 的一段）。空 / 没有 → `None`。
+fn subagent_role_prompt(thread: &roostbot_protocol::Thread) -> Option<&'static str> {
+    let role = subagent_role(thread)?;
+    (!role.role_prompt.trim().is_empty()).then_some(role.role_prompt.as_str())
 }
 
 /// 这条线程的**独立工作目录**（issue #190 第 5 条）。空 / 非子代理 → `None`。
@@ -232,8 +238,13 @@ pub(crate) async fn sync_session_system(
     };
     let thread = thread.as_ref()?;
     let bot_owner = bot.map(|bot| bot.user_id.clone());
-    let whitelist = bot.map(|bot| bot.skills.clone()).unwrap_or_default();
+    // 技能白名单 = 身份的白名单 + 角色预载技能（issue #190）。预载的名字必须出现在
+    // 技能清单里，模型才知道它们存在；`spawn_run` 里对文件面做的是同一件事。
     // 技能清单与偏好互不依赖：各算一次，缺哪个就跳过哪一部分。
+    let whitelist = crate::system_prompt::merge_role_skills(
+        bot.map(|bot| bot.skills.clone()).unwrap_or_default(),
+        subagent_role(thread),
+    );
     // `None` = 清单没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
     let entries = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await;
     // 用户偏好读**一次**：投资画像（issue #26）与时区（issue #188）都从这里来。
@@ -969,22 +980,15 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // 3. 记忆范围与技能白名单：见下方 `memory_scopes`（这两项是**身份**，仍读 bot 行）。
     let memory_scopes = bot_resolver::memory_scopes(bot.as_ref());
     // 空 = 全部已启用技能（向后兼容），非空 = 白名单。
-    let mut bot_skills = bot
-        .as_ref()
-        .map(|bot| bot.skills.clone())
-        .unwrap_or_default();
-    // 角色预载技能（issue #190 第 4 条）：并进这一回合的技能白名单，技能清单与
-    // `.agents/skills` 因此都包含它们。空白名单 = 全部技能（v1 兼容语义），此时
-    // 预载是 no-op —— 往里塞名字会把"全部"意外收窄成"只有这几个"。
-    if let Some(role) = role
-        && !bot_skills.is_empty()
-    {
-        for skill in &role.skills {
-            if !bot_skills.iter().any(|existing| existing == skill) {
-                bot_skills.push(skill.clone());
-            }
-        }
-    }
+    // 技能白名单 = 身份的白名单 + 角色预载技能（issue #190 第 4 条）。
+    // 与 `sync_session_system` 共用 `merge_role_skills`：技能清单与 `.agents/skills`
+    // 的可见集合必须是同一份，否则清单里列了技能却读不到（或反过来）。
+    let bot_skills = crate::system_prompt::merge_role_skills(
+        bot.as_ref()
+            .map(|bot| bot.skills.clone())
+            .unwrap_or_default(),
+        role,
+    );
     // 用户记忆的根属于 **bot 的主人**（身份的记忆），没有身份时才退回工作区主人。
     let bot_owner = bot.as_ref().map(|bot| bot.user_id.clone());
 

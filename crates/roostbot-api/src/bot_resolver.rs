@@ -426,12 +426,15 @@ impl TurnTools {
                     .collect()
             };
             if narrowed.is_empty() {
+                // 零交集 = 角色与身份对不上（角色写了这个工作区根本没有的工具名）。
+                // 这里**既不**用角色的白名单（那是给身份加权限——放权），**也不**退成
+                // 全量（与放权是同一件事），而是保持身份的工具面并告警，等配置修正。
+                // 角色的 `deny_tools` 仍然是权威的：只读之类的意图从那里表达。
                 tracing::warn!(
                     role = %role.name,
                     allow = ?current,
-                    "角色工具白名单与身份的工具面零交集，按角色的白名单收窄"
+                    "角色工具白名单与身份的工具面零交集，保持身份的工具面（不放权）"
                 );
-                self.allow.clone_from(&role.tools);
             } else {
                 self.allow = narrowed;
             }

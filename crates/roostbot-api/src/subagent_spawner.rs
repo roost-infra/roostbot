@@ -386,11 +386,25 @@ impl RealSubAgentSpawner {
         }
     }
 
-    /// 收口时写断点：水位 + （还没有报告时）由结论生成的兜底报告。
+    /// 收口时写断点：水位 + 结案报告（issue #190）。
     ///
-    /// 两件事刻意放在一起：`resume` 需要水位，父代理需要报告；而它们都是
-    /// "这个回合结束时的现场"，一次读 + 两次列级 patch 就够，不需要各自再查一次。
-    async fn write_watermark(&self, handle: &SubAgentHandle, turn_id: TurnId, text: Option<&str>) {
+    /// 顺序与"谁覆盖谁"是这段的全部内容：
+    ///
+    /// 1. **先写水位，再写登记终态**。反过来的话，`resume` 可能看到"已结束 + 断点还空"
+    ///    这个中间态，把可续跑的子代理判成 `Finished`；
+    /// 2. **本回合的报告以子代理自己写的为准**（`report_to`），本回合没写才用最后一条
+    ///    `agent_message` 兜底。上一回合的报告在 `reopen` 时已经清掉，所以"这里有没有
+    ///    报告"问的就是本回合；
+    /// 3. 无论报告来自谁，`status` 都改成**真实终态**（`report_to` 写的永远是
+    ///    `completed`，它不知道回合最后是失败还是被取消）；
+    /// 4. 读断点失败不能当成"没有报告"：那会用兜底覆盖掉子代理自己的报告。
+    async fn write_watermark(
+        &self,
+        handle: &SubAgentHandle,
+        turn_id: TurnId,
+        status: SubAgentStatus,
+        text: Option<&str>,
+    ) {
         let item_seq = match self
             .state
             .stores
@@ -409,7 +423,7 @@ impl RealSubAgentSpawner {
                 0
             }
         };
-        if let Err(err) = self
+        let saved = self
             .state
             .stores
             .subagent
@@ -424,36 +438,28 @@ impl RealSubAgentSpawner {
                     constraints: None,
                 },
             )
-            .await
-        {
+            .await;
+        if let Err(err) = saved {
             tracing::warn!(name = %handle.id, error = %err, "写子代理断点水位失败");
             return;
         }
-        // 兜底报告：子代理没有主动 `report_to` 时，父代理仍该拿到结构化形状。
-        // 已有的报告**不覆盖**（那是它自己写的，比这句结论更有信息）。
-        let existing = self
-            .state
-            .stores
-            .subagent
-            .checkpoint(&handle.id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|checkpoint| checkpoint.report);
-        if existing.is_some() {
-            return;
-        }
-        let report = roostbot_core::SubAgentReport::new(text.unwrap_or("（没有结论）"))
-            .with_status(
-                self.state
-                    .stores
-                    .subagent
-                    .get(&handle.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or("completed", |record| record.status.as_str()),
-            );
+        let existing = match self.state.stores.subagent.checkpoint(&handle.id).await {
+            Ok(checkpoint) => checkpoint,
+            Err(err) => {
+                // 读不到就什么都别写：兜底报告会把子代理自己写的报告覆盖掉。
+                tracing::warn!(name = %handle.id, error = %err, "读子代理断点失败，跳过结案报告");
+                return;
+            }
+        };
+        let report = match existing.and_then(|checkpoint| checkpoint.report) {
+            // 子代理自己汇报过：保留正文 / 产物 / 发现，只把状态改成真实终态。
+            Some(mut report) => {
+                status.as_str().clone_into(&mut report.status);
+                report
+            }
+            None => roostbot_core::SubAgentReport::new(text.unwrap_or("（没有结论）"))
+                .with_status(status.as_str()),
+        };
         if let Err(err) = self
             .state
             .stores
@@ -461,7 +467,7 @@ impl RealSubAgentSpawner {
             .save_checkpoint(&handle.id, CheckpointWrite::report(&report))
             .await
         {
-            tracing::warn!(name = %handle.id, error = %err, "写子代理兜底报告失败");
+            tracing::warn!(name = %handle.id, error = %err, "写子代理结案报告失败");
         }
     }
 
@@ -551,7 +557,7 @@ impl RealSubAgentSpawner {
             // issue #190：收口时把**断点水位**写下来，`resume` 靠它知道"上次到哪儿"。
             // 与 `report_to` 写的报告是**不同的列**，两者互不覆盖。
             spawner
-                .write_watermark(&handle, turn_id, text.as_deref())
+                .write_watermark(&handle, turn_id, status, text.as_deref())
                 .await;
             // issue #81：等这个子 run 的父回合已经 park，把等待置 ready 并尽力
             // 立刻唤醒（跨进程 / 父进程已死的情况由 worker 的 run_waker 兜底）。
@@ -1108,7 +1114,8 @@ impl SubAgentSpawner for RealSubAgentSpawner {
                         artifacts: None,
                         report: None,
                         goal,
-                        constraints: Some(constraints.as_slice()),
+                        // 省略 constraints = 不改：不能顺手清空已有约束。
+                        constraints: (!constraints.is_empty()).then_some(constraints.as_slice()),
                     },
                 )
                 .await

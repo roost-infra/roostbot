@@ -370,15 +370,20 @@ fn scoped_default_backend(
     let workspace_root = host.root().to_path_buf();
     let root = workspace_root.join(sub_dir);
     let _ = ensure_dir(&root);
-    let policy = access_policy(workspace.access, root.to_string_lossy().into_owned());
     let Some(kind) = crate::sandbox::remote_workspace_authority(state) else {
+        // 宿主面：策略的根就是文件真正落在哪儿。
+        let policy = access_policy(workspace.access, root.to_string_lossy().into_owned());
         return Arc::new(LocalFs::new(root, policy));
     };
+    // 远端面：`WorkspaceWrite` 判的是**沙箱路径**（容器里能写哪儿），不是宿主路径。
+    // 与 `workspace_default_backend` 同一条规则，否则远端工作区的写权限会在
+    // 子代理这一层悄悄变成"什么都没权限"或"哪儿都能写"。
     let sandbox_root = format!(
         "{}/{}",
         crate::sandbox::default_cwd(kind, &workspace_root).trim_end_matches('/'),
         sub_dir.trim_start_matches('/')
     );
+    let policy = access_policy(workspace.access, sandbox_root.clone());
     let server = crate::sandbox::lazy_exec_server(
         state,
         workspace.id,

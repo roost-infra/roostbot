@@ -156,7 +156,23 @@ impl SubAgentStore for MemorySubAgentStore {
         record.turn_id = turn_id;
         record.summary = None;
         record.updated_at = now();
-        Ok(record.clone())
+        let snapshot = record.clone();
+        drop(records);
+        // 与 PG 的 `reopen` 同语义：新回合开始时清掉上一回合的结案报告（断点里的
+        // `report` 列），否则"这一回合没汇报"会继续读到上一回合的结论。
+        // 故意**不**清 goal / constraints：那是任务契约，跨回合有效。
+        if let Some(checkpoint) = self
+            .checkpoints
+            .lock()
+            .expect("断点表的锁未被毒化")
+            .iter_mut()
+            .find(|item| item.name == name)
+        {
+            checkpoint.report = None;
+            checkpoint.artifacts = Vec::new();
+            checkpoint.updated_at = now();
+        }
+        Ok(snapshot)
     }
 
     async fn finish(
@@ -210,6 +226,20 @@ impl SubAgentStore for MemorySubAgentStore {
         name: &str,
         write: CheckpointWrite<'_>,
     ) -> Result<SubAgentCheckpoint, StoreError> {
+        // 只有登记过的子代理才能有断点（PG 侧是外键 `references subagents (name)`）。
+        // 收尾 watcher 可能在 `DELETE /subagents/{name}` 之后才跑到这里，不能凭空
+        // 造出一行孤儿断点。
+        if !self
+            .records
+            .lock()
+            .expect("子代理表的锁未被毒化")
+            .iter()
+            .any(|record| record.name == name)
+        {
+            return Err(StoreError::Unavailable(format!(
+                "子代理不存在，断点不写入: {name}"
+            )));
+        }
         let mut checkpoints = self.checkpoints.lock().expect("断点表的锁未被毒化");
         let index = if let Some(index) = checkpoints.iter().position(|item| item.name == name) {
             index
@@ -376,6 +406,53 @@ mod tests {
         // 摘掉登记行 → 断点跟着走（PG 侧是 on delete cascade）。
         assert!(store.remove("sa-cp").await.unwrap());
         assert!(store.checkpoint("sa-cp").await.unwrap().is_none());
+    }
+
+    /// issue #190：新回合开始时上一回合的报告要清掉，但任务契约（goal/constraints）留着。
+    #[tokio::test]
+    async fn reopen_clears_the_previous_report_but_keeps_the_contract() {
+        let store = MemorySubAgentStore::new();
+        let parent = ThreadId::now();
+        store
+            .register(new("sa-r", ThreadId::now(), parent), 3)
+            .await
+            .unwrap();
+        let report = roostbot_core::SubAgentReport::new("A 回合的结论");
+        store
+            .save_checkpoint("sa-r", CheckpointWrite::report(&report))
+            .await
+            .unwrap();
+        let constraints = vec!["只用公开数据".to_owned()];
+        store
+            .save_checkpoint(
+                "sa-r",
+                CheckpointWrite {
+                    goal: Some("补一个 DCF"),
+                    constraints: Some(constraints.as_slice()),
+                    ..CheckpointWrite::default()
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .finish("sa-r", SubAgentStatus::Completed, Some("A 回合的结论"))
+            .await
+            .unwrap();
+
+        store
+            .reopen("sa-r", RunId::now(), TurnId::now(), 3)
+            .await
+            .unwrap();
+
+        let checkpoint = store.checkpoint("sa-r").await.unwrap().unwrap();
+        assert!(checkpoint.report.is_none(), "上一回合的报告必须清掉");
+        assert!(checkpoint.artifacts.is_empty(), "上一回合的产物清单一起清");
+        assert_eq!(
+            checkpoint.goal.as_deref(),
+            Some("补一个 DCF"),
+            "目标跨回合有效"
+        );
+        assert_eq!(checkpoint.constraints, ["只用公开数据"], "约束跨回合有效");
     }
 
     #[tokio::test]

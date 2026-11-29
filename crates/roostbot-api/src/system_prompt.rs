@@ -464,6 +464,29 @@ fn render_template(template: &str) -> String {
     text
 }
 
+/// 技能白名单 + 角色预载技能（issue #190）。
+///
+/// 空白名单 = 全部已启用技能（v1 兼容语义）：此时预载是 no-op —— 往里塞名字会把
+/// "全部"意外收窄成"只有这几个"。非空白名单才追加角色声明的技能。
+#[must_use]
+pub fn merge_role_skills(
+    mut whitelist: Vec<String>,
+    role: Option<&crate::subagent_roles::RolePreset>,
+) -> Vec<String> {
+    if whitelist.is_empty() {
+        return whitelist;
+    }
+    if let Some(role) = role {
+        for skill in &role.skills {
+            if !whitelist.iter().any(|existing| existing == skill) {
+                whitelist.push(skill.clone());
+            }
+        }
+    }
+    whitelist
+}
+}
+
 /// 子代理段（issue #190）：角色提示词 + 独立工作目录。
 ///
 /// 两件事写在同一段里，是因为它们回答的是同一个问题——"这次干活你是谁、在哪儿干"：
