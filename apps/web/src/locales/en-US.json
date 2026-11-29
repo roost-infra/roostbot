@@ -4312,7 +4312,9 @@
       "searchKnowledgeBase": "Search Notes",
       "listRooms": "Rooms",
       "readRoom": "Read Room",
-      "postToRoom": "Post to Room"
+      "postToRoom": "Post to Room",
+      "showWidget": "Inline Widget",
+      "getPreviewUrl": "Preview App"
     },
     "completed": {
       "activatedSkill": "Activated skill",
@@ -4432,6 +4434,10 @@
       "sendingTo": "sending to {{app}}...",
       "sendingMessage": "sending message...",
       "listingMessageTargets": "listing message targets...",
+      "renderingWidget": "rendering widget...",
+      "renderingWidgetName": "rendering {{name}}...",
+      "startingPreview": "starting preview...",
+      "startingPreviewName": "starting {{name}}...",
       "processing": "processing...",
       "fetchingSymbolOptions": "fetching {{symbol}} options...",
       "fetchingOptions": "fetching options...",
