@@ -38,6 +38,20 @@ pub enum Flow {
         reason: String,
         payload: serde_json::Value,
     },
+    /// **拒绝这一次调用**：不执行工具，把 `reason` 作为**失败结果**立刻回给
+    /// 模型，回合继续跑（issue #189 的重复调用守卫）。
+    ///
+    /// 与其它终态的区别：
+    /// - `Stop` / `Interrupt` / `Park` 都是**回合级**的（回合就此结束）；
+    /// - `Refuse` 是**调用级**的：只有这一次调用失败，本步其余调用照常执行，
+    ///   模型下一步看得到"为什么被拒"，因此能换参数继续。
+    ///
+    /// 语义只在 `before_tool` 上有意义——别处没有"这一次调用"可拒绝，引擎按
+    /// `Continue` 处理。`ToolCallStarted` / `ToolCallFinished(ok=false)` 照发，
+    /// 所以历史里这一对仍然是完整的（不会留下没有结果的 tool_call）。
+    Refuse {
+        reason: String,
+    },
 }
 
 impl Flow {

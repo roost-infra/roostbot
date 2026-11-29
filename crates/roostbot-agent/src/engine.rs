@@ -259,6 +259,11 @@ pub struct Engine {
     inbox: Option<Arc<dyn AgentInbox>>,
     /// 续跑开头要补结果的工具调用（审批作答后）。空 = 与接入前完全一样。
     resume_calls: Vec<ResumeCall>,
+    /// 大结果落盘的执行方（issue #189）。`None` = 不逐出（与接入前完全一样）。
+    ///
+    /// 以 trait 注入而不是让引擎写文件：工作区根目录只有装配方
+    /// （`roostbot-api`）知道，`roostbot-agent` 不碰文件系统。
+    large_result_evictor: Option<Arc<dyn crate::hygiene::LargeResultEvictor>>,
     /// 指标句柄。默认 [`Telemetry::disabled`]：未接入时所有打点都是 no-op。
     telemetry: Telemetry,
 }
@@ -300,8 +305,22 @@ impl Engine {
             compression: None,
             inbox: None,
             resume_calls: Vec::new(),
+            large_result_evictor: None,
             telemetry: Telemetry::disabled(),
         }
+    }
+
+    /// 接入大结果逐出（issue #189）：工具结果超过
+    /// [`crate::hygiene::LARGE_RESULT_BYTES`] 就交给 `evictor` 落盘。
+    ///
+    /// 默认不接 = 与接入前完全一样（结果原样进上下文）。
+    #[must_use]
+    pub fn with_large_result_evictor(
+        mut self,
+        evictor: Arc<dyn crate::hygiene::LargeResultEvictor>,
+    ) -> Self {
+        self.large_result_evictor = Some(evictor);
+        self
     }
 
     /// 接入指标句柄（`AppState::telemetry`）。
@@ -448,6 +467,9 @@ impl Engine {
                     .finish_parked(ctx, reason, payload, Usage::default())
                     .await;
             }
+            // `Refuse` 是调用级的（见 `Flow::Refuse`）：没有"这一次调用"可拒绝，
+            // 按 Continue 处理，不悄悄结束回合。
+            Flow::Refuse { .. } => {}
         }
 
         let mut usage = Usage::default();
@@ -579,6 +601,8 @@ impl Engine {
                 Flow::Park { reason, payload } => {
                     return self.finish_parked(ctx, reason, payload, usage).await;
                 }
+                // 同 `before_turn`：调用级判定在这里没有意义。
+                Flow::Refuse { .. } => {}
             }
 
             // ---- 上下文压缩：默认只在回合边界跑，中途仅"不压会超窗"例外 ----
@@ -794,6 +818,8 @@ impl Engine {
                 Flow::Park { reason, payload } => {
                     return self.finish_parked(ctx, reason, payload, usage).await;
                 }
+                // 同 `before_turn`：调用级判定在这里没有意义。
+                Flow::Refuse { .. } => {}
             }
 
             if tool_calls.is_empty() {
@@ -854,6 +880,23 @@ impl Engine {
                         abort_all(&dispatched);
                         return self.finish_parked(ctx, reason, payload, usage).await;
                     }
+                    // 拒绝**这一次**调用（issue #189 重复调用守卫）：不派发、
+                    // 不拿闸门锁，但仍然进 `dispatched` 队列——这样
+                    // `ToolCallStarted` / `ToolCallFinished` 与其它调用一样按
+                    // **原始顺序**发，历史里这一对是完整的，模型下一步也看得到
+                    // 拒绝理由（作为失败结果）。守卫自己不做 IO，用现成的
+                    // `ToolError` 形状收口，不另开一条"合成结果"的旁路。
+                    Flow::Refuse { reason } => {
+                        let refused: Result<ToolOutput, ToolError> = Err(ToolError::coded(
+                            crate::hygiene::REPEAT_CALL_REFUSED,
+                            reason,
+                        ));
+                        // 已经得出的结果，不需要真的开一个 task；用一个立即完成的
+                        // future 保持"结果只能从 handle 里取"的形状。
+                        let handle = tokio::spawn(async move { refused });
+                        dispatched.push_back(DispatchedTool { call, handle });
+                        continue;
+                    }
                 }
 
                 // 只查快照：本步没有的工具就报错（回合继续），**不回退**到 registry。
@@ -870,6 +913,7 @@ impl Engine {
                 let args = call.args.clone();
                 let timeout = self.tool_timeout;
                 let telemetry = self.telemetry.clone();
+                let evictor = self.large_result_evictor.clone();
 
                 // 关键：permit 在**调度侧**按调用顺序获取，再移进 task。
                 // 这样串行工具的先后由本循环决定，而不是由 tokio 的任务调度决定。
@@ -905,7 +949,8 @@ impl Engine {
                 let handle = tokio::spawn(
                     async move {
                         let _permit = permit;
-                        execute_tool(tool, name, &tool_ctx, args, timeout, &telemetry).await
+                        execute_tool(tool, name, &tool_ctx, args, timeout, &telemetry, evictor)
+                            .await
                     }
                     .in_current_span(),
                 );
@@ -996,6 +1041,8 @@ impl Engine {
                                 abort_all(&dispatched);
                                 return self.finish_parked(ctx, reason, payload, usage).await;
                             }
+                            // 结果已经产生，没有"这一次调用"可拒绝（见 `Flow::Refuse`）。
+                            Flow::Refuse { .. } => {}
                         }
                     }
                     Err(err) => {
@@ -1388,6 +1435,7 @@ impl Engine {
                 call.args.clone(),
                 self.tool_timeout,
                 &self.telemetry,
+                self.large_result_evictor.clone(),
             );
             let joined = if self.cancellation.is_some() {
                 tokio::select! {
@@ -1554,6 +1602,7 @@ async fn execute_tool(
     args: serde_json::Value,
     timeout: Duration,
     telemetry: &Telemetry,
+    evictor: Option<Arc<dyn crate::hygiene::LargeResultEvictor>>,
 ) -> Result<ToolOutput, ToolError> {
     // 真工具走注册名（低基数）；工具面外的调用记 `unknown`，不把模型给的
     // 任意字符串写进 span/metric label。
@@ -1563,6 +1612,11 @@ async fn execute_tool(
     let result = execute_tool_inner(tool, &name, ctx, args, timeout)
         .instrument(span)
         .await;
+    // 大结果逐出（issue #189）：在**唯一**的工具出口动手，所以主循环与续跑
+    // 两条路径口径一致。只看成功结果——失败结果本身就是一句话，不会撑爆上下文。
+    let result = result.map(|output| {
+        crate::hygiene::evict_large_result(evictor.as_deref(), &ctx.call_id, label, output)
+    });
     telemetry.tool_call(label, result.is_ok());
     telemetry.tool_duration(label, started.elapsed().as_secs_f64());
     if matches!(&result, Err(ToolError::Timeout)) {

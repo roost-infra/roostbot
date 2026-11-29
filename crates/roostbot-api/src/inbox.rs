@@ -600,6 +600,7 @@ mod tests {
             attachments: None,
             additional_context: None,
             skills: None,
+            hitl_response: None,
         })
     }
 
@@ -946,6 +947,7 @@ mod tests {
                 attachments: Some(vec![serde_json::json!({"name": "a.png"})]),
                 additional_context: None,
                 skills: None,
+                hitl_response: None,
             })),
         )
         .await
@@ -981,6 +983,7 @@ mod tests {
                 attachments: None,
                 additional_context: None,
                 skills: Some(vec!["chart-annotation".to_owned()]),
+                hitl_response: None,
             })),
         )
         .await

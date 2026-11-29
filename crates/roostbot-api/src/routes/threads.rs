@@ -104,6 +104,16 @@ pub struct SendBody {
     /// 缺省 / 空数组 = 不带技能：请求体与历史形状与从前完全一致。
     #[serde(default)]
     pub skills: Option<Vec<String>>,
+    /// 前端**问题卡**的作答（issue #189，`ask_user`）。
+    ///
+    /// 形状是前端契约（`apps/web/src/types/api.ts` 的 `HitlResponseBody`）：
+    /// `{ "<interrupt_id>": { "decisions": [ { "type": "approve", "message": "答案" } ] } }`。
+    /// 给出时这条请求**不是**一次用户发言：它结算中断对应的审批行，再起一个
+    /// 续跑回合（`prompt = None`，不伪造用户消息）。处理见 [`crate::hitl`]。
+    ///
+    /// 未知字段容忍的老行为不变：不发这个键的旧客户端逐字不受影响。
+    #[serde(default)]
+    pub hitl_response: Option<crate::hitl::HitlResponse>,
 }
 
 /// `Idempotency-Key` 头的长度上限（防止一个头把唯一索引撑爆）。
@@ -132,7 +142,24 @@ pub async fn post_message(
         attachments,
         additional_context,
         skills,
+        hitl_response,
     } = body.map_or_else(SendBody::default, |Json(body)| body);
+
+    // 问题卡的作答（issue #189）：**不是**一次用户发言，走中断的续跑路径。
+    // 必须放在最前面——否则空的 `message` 会退化成 "hello" 占位，往历史里塞
+    // 一句话都不该有的用户消息。
+    if let Some(response) = hitl_response.filter(|response| !response.is_empty()) {
+        // 归属 / 存在性与发消息一致：别人的线程与已删线程一律 404。
+        let stored = state.stores.thread.load_thread(thread_id).await?;
+        if stored.is_none()
+            || state.stores.thread.deleted(thread_id).await?
+            || state.stores.thread.owner(thread_id).await?.as_deref()
+                != Some(principal.user_id.as_str())
+        {
+            return Err(crate::turn::thread_not_found(thread_id));
+        }
+        return crate::hitl::answer(&state, &principal, thread_id, response).await;
+    }
 
     // 技能名在**准入之前**归一化：4 个技能 / 非法名字直接 400，不建线程、不占槽位。
     let skills = crate::message_skills::normalize_names(skills.as_deref())?;
@@ -1080,6 +1107,7 @@ mod image_tests {
             attachments: None,
             additional_context,
             skills: None,
+            hitl_response: None,
         })
     }
 
@@ -1287,6 +1315,7 @@ mod message_skill_tests {
             attachments: None,
             additional_context: None,
             skills: skills.map(|names| names.into_iter().map(str::to_owned).collect()),
+            hitl_response: None,
         })
     }
 

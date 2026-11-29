@@ -798,11 +798,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 等审批也要能被 Stop 打断（那条路径不是引擎检查点，之前要等满 300s 超时）。
         let cancel_handle: std::sync::Arc<dyn roostbot_agent::cancel::Cancellation> =
             cancellation.clone();
+        // 审批行的唯一写入方：审批门与提问门**共用同一个** broker（同一个线程
+        // / 回合上下文），否则 `ask_user` 落出来的行在别的线程上查不到。
+        let approval_broker: Arc<dyn roostbot_agent::approval::ApprovalBroker> = Arc::new(
+            DbApprovalBroker::new(approvals, thread_id, run_id, turn_id, approval_timeout)
+                .with_cancellation(cancel_handle),
+        );
         let gate = bot_resolver::approval_gate(
-            Arc::new(
-                DbApprovalBroker::new(approvals, thread_id, run_id, turn_id, approval_timeout)
-                    .with_cancellation(cancel_handle),
-            ),
+            Arc::clone(&approval_broker),
             bot_resolver::ApprovalGateContext {
                 tools: &turn_tools,
                 workspace_root: workspace_root.as_deref(),
@@ -814,6 +817,15 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         );
 
         let mut middlewares = MiddlewareChain::new();
+        // 工具卫生（issue #189）：重复调用守卫必须在最外层——一个注定被拒的调用
+        // 不该再去问用户审批。
+        middlewares.push(Arc::new(roostbot_agent::hygiene::RepeatCallGuard::new()));
+        // 提问（`ask_user`）：在审批门**之前**抬起中断，所以 ask_user 走的是
+        // 问题卡，而不是"批准我问你"的工具审批卡。
+        middlewares.push(Arc::new(
+            roostbot_agent::hygiene::AskUserGate::new(Arc::clone(&approval_broker))
+                .with_timeout_secs(approval_timeout.as_secs()),
+        ));
         middlewares.push(Arc::new(gate));
         // issue #81：`wait_agent` 等子代理终态时 **park** 本回合，而不是在进程内
         // 阻塞。决策必须在 `before_tool`（`ToolCallStarted` 之前）做，park 掉的
@@ -961,6 +973,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 图表标注：工具自己从 thread 解析工作区；存储恒在（PG / 内存），不做能力门禁。
         let registry =
             roostbot_tools::with_chart_annotation_tools(registry, crate::chart_tools::deps(&state));
+        // 提问（issue #189）：工具本体只负责广告签名，真正的提问由
+        // `AskUserGate` 中间件抬成一次中断（问题卡 + 续跑）。
+        registry.register(Arc::new(roostbot_tools::AskUser::new()));
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
         let toolset = turn_tools.narrow(registry);
         // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，
@@ -1039,6 +1054,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 续跑：审批已结算的调用在模型循环**之前**补结果（否则模型看不到这次调用）。
         engine = engine.with_resume_calls(resume);
         engine = engine.with_compression(Arc::new(compaction));
+        // 大结果逐出（issue #189）：超过阈值的结果落到
+        // `<workspace>/.roostbot/tool-results/`，上下文只留预览 + 路径 + 行数。
+        // 没有工作区就没有可写的落点：保持"逐出不启用"（与接入前一致）。
+        if let Some(root) = workspace_root.clone() {
+            engine = engine.with_large_result_evictor(Arc::new(
+                crate::tool_results::WorkspaceResultEvictor::new(root),
+            ));
+        }
         // 取消接线：这是「点了停止没反应」的根因——之前这里没有把 flag 交给引擎。
         engine = engine.with_cancellation(cancellation);
         if let Some(timeout) = engine_tool_timeout {

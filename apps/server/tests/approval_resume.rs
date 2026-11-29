@@ -844,3 +844,155 @@ async fn double_answer_is_409_and_does_not_start_another_run() {
         "重复作答不能再起一个续跑回合"
     );
 }
+
+// --------------------------------------------------- 9. 提问（ask_user，#189）
+
+/// 问题卡：`ask_user` 抬成一次中断 → 卡片 payload 带 `type=ask_user_question`
+/// → 回答走 `POST /threads/{id}/messages` 的 `hitl_response` → 续跑把答案当成
+/// 这次调用的结果（前端 `resumeSettlement.ts` 只认这两个字面量）。
+#[tokio::test]
+async fn hitl_response_answers_the_question_and_resumes_the_turn() {
+    let harness = Harness::new(vec![
+        tool_call_response(vec![call(
+            "q1",
+            "ask_user",
+            json!({"question": "用哪个云厂商？", "options": ["云厂商 A", "云厂商 B"]}),
+        )]),
+        text("那我按 A 做"),
+    ]);
+    harness.start_turn("帮我选一个云厂商").await;
+    harness.wait_turns(1).await;
+
+    let pending = harness.pending().await;
+    assert_eq!(pending.len(), 1, "ask_user 要落一条待决审批行");
+    assert_eq!(pending[0].tool, "ask_user");
+
+    // 卡片分支由 item payload 的 `type` 决定（前端 QUESTION_TYPES）。
+    let stored = harness.stored().await;
+    let cards = approval_items(&stored.items);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id.as_uuid(), pending[0].id);
+    assert!(
+        matches!(
+            &cards[0].kind,
+            ItemKind::ApprovalRequest { payload, .. }
+                if payload["type"] == "ask_user_question"
+                    && payload["question"] == "用哪个云厂商？"
+                    && payload["options"][0] == "云厂商 A"
+        ),
+        "卡片要能被前端认成问题卡: {:?}",
+        cards[0].kind
+    );
+
+    // 作答：前端问题卡的通道是 messages + `hitl_response`（按中断 id 索引）。
+    let mut hitl = serde_json::Map::new();
+    hitl.insert(
+        pending[0].id.to_string(),
+        json!({"decisions": [{"type": "approve", "message": "云厂商 A"}]}),
+    );
+    let response = harness
+        .post(
+            format!("/api/v1/threads/{}/messages", harness.thread),
+            Some(json!({ "hitl_response": hitl, "messages": [] })),
+            TOKEN,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let location = response
+        .headers()
+        .get(header::CONTENT_LOCATION)
+        .expect("必须回 Content-Location")
+        .to_str()
+        .expect("头是 ASCII")
+        .to_owned();
+    let body = body_json(response).await;
+    let resumed_run = body["run_id"].as_str().expect("回续跑的 run_id").to_owned();
+    assert_eq!(location, format!("/api/v1/runs/{resumed_run}"));
+
+    harness.wait_turns(2).await;
+    let stored = harness.stored().await;
+    let results = tool_results(&stored.items);
+    assert!(
+        results.iter().any(|(call_id, ok, preview)| call_id == "q1"
+            && *ok
+            && preview == "User answered: 云厂商 A"),
+        "答案要作为这次调用的结果进历史（且 ok=true，前缀不可改）: {results:?}"
+    );
+    assert!(
+        agent_texts(&stored.items)
+            .iter()
+            .any(|text| text == "那我按 A 做"),
+        "回答后回合要继续跑: {:?}",
+        agent_texts(&stored.items)
+    );
+    // 历史不变量：`assistant.tool_calls` 与 `role=tool` 成对。
+    projected(&stored);
+}
+
+/// 跳过（前端 `handleSkipQuestion` 发 `reject`）：历史里是 `User skipped`。
+#[tokio::test]
+async fn hitl_response_marks_a_skipped_question() {
+    let harness = Harness::new(vec![
+        tool_call_response(vec![call(
+            "q2",
+            "ask_user",
+            json!({"question": "用哪个？"}),
+        )]),
+        text("那我先按默认来"),
+    ]);
+    harness.start_turn("你定吧").await;
+    harness.wait_turns(1).await;
+    let pending = harness.pending().await;
+    let mut hitl = serde_json::Map::new();
+    hitl.insert(
+        pending[0].id.to_string(),
+        json!({"decisions": [{"type": "reject"}]}),
+    );
+    let response = harness
+        .post(
+            format!("/api/v1/threads/{}/messages", harness.thread),
+            Some(json!({ "hitl_response": hitl })),
+            TOKEN,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    harness.wait_turns(2).await;
+
+    let stored = harness.stored().await;
+    let results = tool_results(&stored.items);
+    assert!(
+        results
+            .iter()
+            .any(|(call_id, ok, preview)| call_id == "q2" && *ok && preview == "User skipped"),
+        "跳过不是失败结果: {results:?}"
+    );
+}
+
+/// 不认识的中断 id：404（与"审批不存在"同一个码），且不起回合。
+#[tokio::test]
+async fn hitl_response_with_an_unknown_interrupt_is_404() {
+    let harness = Harness::new(vec![text("第一回合")]);
+    harness.start_turn("你好").await;
+    harness.wait_turns(1).await;
+    let mut hitl = serde_json::Map::new();
+    hitl.insert(
+        Uuid::now_v7().to_string(),
+        json!({"decisions": [{"type": "approve", "message": "答案"}]}),
+    );
+    let response = harness
+        .post(
+            format!("/api/v1/threads/{}/messages", harness.thread),
+            Some(json!({ "hitl_response": hitl })),
+            TOKEN,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = body_json(response).await;
+    assert_eq!(body["detail"]["code"], "approval_not_found");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        harness.stored().await.turns.len(),
+        1,
+        "没有结算就不该起续跑回合"
+    );
+}

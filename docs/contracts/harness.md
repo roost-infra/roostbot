@@ -31,11 +31,12 @@ Turn 进来
   ├─ before_turn      提示词装配 / 运行时上下文 / 技能加载 / 工具面
   ├─ 循环（≤ max_steps）
   │    ├─ before_model   消息窗口裁剪 / 缓存断点 / thinking 绑定
+  │    ├─ before_tool   重复调用守卫 / 审批中断 / 提问中断 / park
   │    ├─ 模型调用       经控制面代理（key 不进沙箱）
-  │    ├─ after_model    steering / 重复调用守卫 / 审批中断
+  │    ├─ after_model    steering / 审批中断
   │    ├─ 工具执行       ├─ 平台工具（行情、订单、制品、记忆）
   │    │                └─ 沙箱工具（bash / 写文件 / PTC 跑脚本）
-  │    └─ after_tool     结果落库 / 大结果逐出 / provenance
+  │    └─ after_tool     结果落库 / provenance（大结果逐出在工具出口，见 §2）
   └─ after_turn       压缩 / 计费 / outbox
 ```
 
@@ -50,11 +51,17 @@ Turn 进来
 | 工具超时（默认 120s） | ✅ | `Engine::with_tool_timeout` |
 | 工具失败不终止回合 | ✅ | 失败作为 tool 消息回给模型 |
 | 审批（执行前**中断**回合，作答后续跑） | ✅ | `builtin::ApprovalGate` + `before_tool` 钩子 → `Flow::Interrupt` |
+| 重复调用守卫（同一工具同一参数连续 N 次拒绝） | ✅ | `hygiene::RepeatCallGuard`（`before_tool`）→ `Flow::Refuse`（调用级，回合继续） |
+| 大结果逐出（超阈值落盘，上下文只留预览 + 路径 + 行数） | ✅ | `hygiene::LargeResultEvictor`，在引擎**唯一**工具出口 `execute_tool` 判定；实现在 `roostbot-api/src/tool_results.rs` |
+| 中途提问（`ask_user` → 问题卡，回答后续跑） | ✅ | `hygiene::AskUserGate` 复用审批 interrupt/resume；作答走 `POST /threads/{id}/messages` 的 `hitl_response` |
 | 用量累计与预算上限 | ✅ | `Usage::add` + `builtin::UsageBudget` |
 | 系统提示词注入 | ✅ | `builtin::SystemPrompt` |
 | 步骤上限 | ✅ | `Engine::max_steps` |
 
-**还没有**：压缩、运行时上下文、工具面冻结、记忆、子代理编排（都在 `skeletons.md` 里排队）。
+**还没有**：运行时上下文、工具面冻结（都在 `skeletons.md` 里排队）。
+
+`Flow` 的四个终态之外，工具卫生引入了第五个值 `Flow::Refuse`：**调用级**失败，
+（见 ADR 0030）——只有这一次调用被拒，本步其余调用照常执行，回合继续。
 
 ## 3. 外部 CLI 怎么用：当工具，不当 runtime
 
