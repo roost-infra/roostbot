@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::knowledge_frontmatter::{self, Frontmatter};
 use crate::routes::files::{map_file_error, normalize_rel, normalize_relative};
 use crate::routes::workspaces::{ensure_home_workspace, workspace_backend};
 use crate::routes::{Module, Route, route};
@@ -31,6 +32,7 @@ pub const ROUTES: &[Route] = &[
         get(get_note)
     }),
     route(Method::GET, "/api/v1/knowledge/search", || get(search)),
+    route(Method::GET, "/api/v1/knowledge/related", || get(related)),
     route(Method::GET, "/api/v1/knowledge/summary", || get(summary)),
 ];
 
@@ -49,6 +51,12 @@ const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 100;
 /// 搜索最多扫描的文件数：防止一次搜索把整个大工作区读一遍。
 const MAX_SEARCH_FILES: usize = 200;
+/// `/related` 默认 / 最多返回条数。
+const DEFAULT_RELATED_LIMIT: usize = 50;
+const MAX_RELATED_LIMIT: usize = 200;
+/// `/related` 最多扫多少个 `.md`。P0 实时扫文件是 O(n)（ADR 0020「代价」），这里给一个
+/// 硬上限兜底，命中上限时把 `truncated` 置真，前端看得到"结果被截断"。
+const MAX_RELATED_FILES: usize = 2000;
 /// 摘要里展示的单条 snippet 上限（字符）。
 const MAX_SNIPPET_CHARS: usize = 200;
 
@@ -71,6 +79,17 @@ pub struct ListQuery {
 pub struct SearchQuery {
     /// 关键词（大小写不敏感）。
     pub q: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `/related` 的查询：`symbol` / `sector` 二选一（两个都给或都不给都是 400）。
+#[derive(Debug, Deserialize, Default)]
+pub struct RelatedQuery {
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub sector: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -145,6 +164,21 @@ async fn file_updated(root: &std::path::Path, workspace_rel: &str) -> Option<Str
     Some(chrono::DateTime::<Utc>::from(modified).to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
+/// 只把 markdown 当 note 处理（图片/二进制不当文本读，也不带 frontmatter）。
+fn is_markdown(path: &str) -> bool {
+    path.to_lowercase().ends_with(".md")
+}
+
+/// 列表行里的 `frontmatter`：没有 → `{}`；解析失败 → `null`；正文读不到 → `{}`。
+///
+/// 只用调用点已经读到的正文（列表为了标题本来就读了第一篇），不额外读一遍文件。
+fn frontmatter_json(content: Option<&str>) -> Value {
+    content.map_or_else(
+        || Frontmatter::Absent.to_json(),
+        |content| knowledge_frontmatter::parse(content).to_json(),
+    )
+}
+
 /// `GET /api/v1/knowledge/notes?path=&depth=&folder=&limit=`
 ///
 /// 行形状对齐前端 `NoteRow`（`{path, title, updated?}`）：
@@ -217,6 +251,10 @@ pub async fn list_notes(
                 .map(|result| result.content);
             row["title"] = json!(note_title(content.as_deref().unwrap_or(""), &shown));
             row["updated"] = json!(file_updated(fs.root(), &workspace_rel).await);
+            // 目录没有 frontmatter；只有 markdown note 才带这个键（ADR 0020 契约 1）。
+            if is_markdown(&entry.path) {
+                row["frontmatter"] = frontmatter_json(content.as_deref());
+            }
         } else {
             row["title"] = json!(shown.rsplit('/').next().unwrap_or(shown.as_str()));
             row["updated"] = Value::Null;
@@ -406,7 +444,7 @@ pub async fn search(
         .iter()
         .filter(|entry| entry.kind == EntryKind::File)
         // 只搜文本 note，避免把图片/二进制当文本读。
-        .filter(|entry| entry.path.to_lowercase().ends_with(".md"))
+        .filter(|entry| is_markdown(&entry.path))
     {
         if items.len() >= limit || scanned >= MAX_SEARCH_FILES {
             truncated = true;
@@ -437,6 +475,134 @@ pub async fn search(
         // 前端（`KnowledgeWidget.tsx` 的搜索）读 `data.hits`；`items` 是既有键，
         // 保留给旧客户端。两个键同值。
         "hits": items,
+        "total": total,
+        "scanned": scanned,
+        "truncated": truncated,
+    })))
+}
+
+/// 去掉首尾空白后为空的参数当"没传"（`?symbol=` 不该被当成查询空字符串）。
+fn non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// `updated` 倒序（RFC 3339 同格式，字典序即时间序）；读不到 mtime 的排最后。
+fn newer_first(left: &Value, right: &Value) -> std::cmp::Ordering {
+    match (left["updated"].as_str(), right["updated"].as_str()) {
+        (Some(left), Some(right)) => right.cmp(left),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// `GET /api/v1/knowledge/related?symbol=600519.SH` 或 `?sector=白酒`
+///
+/// 按 frontmatter 的 `symbols` / `sectors` **精确匹配**（大小写敏感，与文件里写的一致），
+/// `updated` 倒序，`limit` 默认 50 / 上限 200。`reason` 目前只会是 `frontmatter`：
+/// 正文命中（`body`）留 P1，字段先占位（ADR 0020 契约 2）。
+///
+/// P0 没有索引表，这里是**实时扫** `knowledge/` 下所有 `.md`（O(n)，ADR 0020 已接受）。
+pub async fn related(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<RelatedQuery>,
+) -> Result<Json<Value>, ApiError> {
+    // 二选一：都给 / 都不给都是调用方的错。
+    let (field, needle) = match (
+        non_empty(query.symbol.as_deref()),
+        non_empty(query.sector.as_deref()),
+    ) {
+        (Some(symbol), None) => ("symbols", symbol),
+        (None, Some(sector)) => ("sectors", sector),
+        (Some(_), Some(_)) => {
+            return Err(ApiError::BadRequest(
+                "symbol 与 sector 只能给一个".to_owned(),
+            ));
+        }
+        (None, None) => {
+            return Err(ApiError::BadRequest(
+                "需要 symbol 或 sector 之一".to_owned(),
+            ));
+        }
+    };
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_RELATED_LIMIT)
+        .clamp(1, MAX_RELATED_LIMIT);
+
+    let workspace = ensure_home_workspace(&state, &principal).await?;
+    let fs = workspace_backend(&state, &workspace)?;
+
+    let listing = match fs.list_dir(KNOWLEDGE_DIR, MAX_DEPTH).await {
+        Ok(listing) => listing,
+        // 没有 knowledge/ 就是空结果，不是 404。
+        Err(roostbot_agent::tool::ToolError::NotFound(_)) => roostbot_tools::ListDirResult {
+            entries: Vec::new(),
+            truncated: false,
+        },
+        Err(err) => return Err(map_file_error(err)),
+    };
+
+    let mut items = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = listing.truncated;
+    for entry in listing
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::File)
+        .filter(|entry| is_markdown(&entry.path))
+    {
+        if scanned >= MAX_RELATED_FILES {
+            truncated = true;
+            break;
+        }
+        scanned += 1;
+        let workspace_rel = knowledge_path(&entry.path);
+        // 读不出来（编码/临时 I/O）就跳过这一篇，不整列报错。
+        let Ok(result) = fs.read_file(&workspace_rel, 1, None).await else {
+            continue;
+        };
+        let frontmatter = knowledge_frontmatter::parse(&result.content);
+        let Some(map) = frontmatter.map() else {
+            // 没有 frontmatter 或者脏 YAML：都不参与结构化匹配。
+            continue;
+        };
+        if !knowledge_frontmatter::strings(map, field)
+            .iter()
+            .any(|value| value == &needle)
+        {
+            continue;
+        }
+        items.push(json!({
+            "path": entry.path,
+            "title": knowledge_frontmatter::text(map, "title")
+                .unwrap_or_else(|| note_title(&result.content, &entry.path)),
+            "type": knowledge_frontmatter::text(map, "type"),
+            "symbols": knowledge_frontmatter::strings(map, "symbols"),
+            "sectors": knowledge_frontmatter::strings(map, "sectors"),
+            "updated": file_updated(fs.root(), &workspace_rel).await,
+            "reason": "frontmatter",
+        }));
+    }
+    items.sort_by(newer_first);
+
+    let total = items.len();
+    if total > limit {
+        items.truncate(limit);
+        truncated = true;
+    }
+
+    let echo = match field {
+        "symbols" => json!({ "symbol": needle }),
+        _ => json!({ "sector": needle }),
+    };
+    Ok(Json(json!({
+        "root": KNOWLEDGE_DIR,
+        "query": echo,
+        "items": items,
         "total": total,
         "scanned": scanned,
         "truncated": truncated,

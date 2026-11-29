@@ -961,6 +961,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/knowledge/related"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/knowledge/summary"
   },
   {
