@@ -186,7 +186,8 @@ pub struct ListFilesQuery {
     /// 相对工作区根目录；不传就是根目录。
     #[serde(default)]
     pub path: Option<String>,
-    /// 递归深度，默认 1（只看当前目录）。
+    /// 递归深度，默认 `MAX_DEPTH`：前端文件树只读 `files` 的扁平路径，
+    /// 浅层列举会让嵌套文件（以及只有目录的根）在面板里消失。
     #[serde(default)]
     pub depth: Option<u32>,
 }
@@ -411,7 +412,7 @@ pub async fn list_files(
     let fs = workspace_composite_fs_full(&state, &principal, &workspace)?;
 
     let path = normalize_rel(query.path.as_deref());
-    let depth = query.depth.unwrap_or(1).clamp(1, MAX_DEPTH);
+    let depth = query.depth.unwrap_or(MAX_DEPTH).clamp(1, MAX_DEPTH);
     let listing = fs.list_dir(&path, depth).await.map_err(map_file_error)?;
 
     let entries: Vec<EntryDto> = listing
