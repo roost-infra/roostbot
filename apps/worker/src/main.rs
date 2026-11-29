@@ -394,17 +394,22 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         kind = %job.kind,
         attempt = job.attempts,
     );
-    let outcome = process_job(state, pool, worker_id, &job)
-        .instrument(job_span)
-        .await;
-
-    match outcome {
-        Ok(()) => roostbot_db::JobRepo::complete(pool, job.id).await?,
-        Err(err) => {
-            roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS).await?;
-            tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排");
+    // 处理、收口（complete/fail）与结果日志都放在同一个 span 里：失败日志也要能
+    // 关联到这次尝试，而不是落在无 span 的外层循环（CodeRabbit review round 1）。
+    let outcome: Result<(), anyhow::Error> = async {
+        let outcome = process_job(state, pool, worker_id, &job).await;
+        match outcome {
+            Ok(()) => roostbot_db::JobRepo::complete(pool, job.id).await?,
+            Err(err) => {
+                roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS).await?;
+                tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排");
+            }
         }
+        Ok(())
     }
+    .instrument(job_span)
+    .await;
+    outcome?;
     Ok(true)
 }
 

@@ -16,23 +16,18 @@
 //! # id 从哪来（两条路径）
 //!
 //! 1. **装了 OTel 层**（`OTEL_EXPORTER_OTLP_ENDPOINT` 配置了）：
-//!    读 `opentelemetry::Context::current()` 里的 `SpanContext`——它是
-//!    `tracing-opentelemetry` 在 span `enter` 时挂到线程上的（默认
-//!    `context_activation = true`）。这个 span 就是 exporter 交给 Tempo 的那一个，
-//!    所以日志里的 32 位 `trace_id` / 16 位 `span_id` 与导出 trace **逐字对得上**。
-//!
-//!    > 为什么不用 `tracing::Span::current()`：`FormatEvent` 是在 tracing 宏的
-//!    > `dispatcher::get_default` 闭包里跑的；再嵌套一次 `get_default` 只会拿到
-//!    > `Dispatch::none()`（见 tracing-core 文档）。而 OpenTelemetry 的
-//!    > `Context::current()` 是它自己的线程局部状态，不受这层嵌套影响。
+//!    取事件父 span 对应的 OpenTelemetry `SpanContext`。OpenTelemetry 的
+//!    `Context::current()` 是线程局部状态，所以只有当事件的父 span 就是当前进入的
+//!    span 时才用它（普通事件都是这种情形，id 与 Tempo 导出的 trace **逐字一致**）；
+//!    事件显式挂到另一个未进入的 span 上时**不注 id**——拿不到它的导出 id 时
+//!    宁可不注，也不编造一个 Tempo 里不存在的 trace_id。
 //! 2. **没装 OTel 层**：由 [`TraceIdLayer`] 在 `on_new_span` 时给每个 span 生成
 //!    后备 id 并写进 span extensions。子 span 继承父 span 的 `trace_id`，
 //!    `span_id` 各自独立——所以同一请求里的日志仍然能按 trace 串起来。
-//!    后备 id 用 `RandomState` 的随机 hash 生成（不引入 `rand`），只用于日志，
-//!    不参与导出。
+//!    显式根 span（`parent: None`）不继承当前 trace_id。后备 id 用 `RandomState`
+//!    的随机 hash 生成（不引入 `rand`），只用于日志，不参与导出。
 //!
-//! 通知 `init_tracing` 用哪个分支的是 [`json_fmt_layer`] 的 `otel_spans` 参数；
-//! 没装 OTel 层时不会去碰 `Span::current()`（少一次 dispatch 克隆）。
+//! 通知 `init_tracing` 用哪个分支的是 [`json_fmt_layer`] 的 `otel_spans` 参数。
 //!
 //! # 性能
 //!
@@ -89,14 +84,18 @@ where
 }
 
 /// 子 span 继承父 span 的 trace id（显式父 span 优先，其次当前 span）。
+///
+/// 显式根 span（`parent: None`）**不**回退到当前 span：那是两条独立 trace，
+/// 继承会把它们合到同一个 `trace_id` 上（CodeRabbit review round 1）。
 fn parent_trace_id<S>(attrs: &tracing::span::Attributes<'_>, ctx: &Context<'_, S>) -> Option<u128>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    let parent_id = attrs
-        .parent()
-        .cloned()
-        .or_else(|| ctx.current_span().id().cloned())?;
+    let parent_id = match attrs.parent() {
+        Some(parent) => Some(parent.clone()),
+        None if attrs.is_contextual() => ctx.current_span().id().cloned(),
+        None => None,
+    }?;
     let parent = ctx.span(&parent_id)?;
     let extensions = parent.extensions();
     extensions.get::<SpanIds>().map(|ids| ids.trace_id)
@@ -194,8 +193,16 @@ where
 {
     // 没有 span 上下文（含"span 已关闭"）就不注 id。
     let span = ctx.parent_span()?;
-    if otel_spans && let Some(ids) = otel_span_ids() {
-        return Some(ids);
+    if otel_spans {
+        // OpenTelemetry 的 `Context::current()` 是线程局部状态：只有当事件的父 span
+        // 就是当前进入的 span 时，它才对应这个父 span。事件显式挂到另一个未进入的
+        // span 上时拿不到它的导出 id——宁可不注，也不注错误 / 编造的 id
+        // （CodeRabbit review round 1）。
+        let current = ctx.lookup_current()?;
+        if current.id() == span.id() {
+            return otel_thread_ids();
+        }
+        return None;
     }
     let extensions = span.extensions();
     let ids = extensions.get::<SpanIds>()?;
@@ -205,11 +212,10 @@ where
     })
 }
 
-/// 从当前 tracing span 的 OpenTelemetry 上下文取 id。
+/// 从线程当前的 OpenTelemetry 上下文取 id（调用方已确认事件父 span 就是当前 span）。
 ///
-/// 没装 `tracing-opentelemetry` 层时 `context()` 返回空 context（span context 非法），
-/// 这里静默返回 `None`，不会 panic。
-fn otel_span_ids() -> Option<CorrelationIds> {
+/// 没装 `tracing-opentelemetry` 层 / span 未被采样时 span context 非法，返回 `None`。
+fn otel_thread_ids() -> Option<CorrelationIds> {
     use opentelemetry::trace::TraceContextExt as _;
 
     let context = opentelemetry::Context::current();
@@ -426,5 +432,67 @@ mod tests {
         let injected = inject_ids(line, &ids).expect("以 { 开头");
         assert!(injected.starts_with("{\"trace_id\":\""));
         assert!(injected.ends_with("\"level\":\"INFO\"}\n"));
+    }
+
+    /// 显式根 span（`parent: None`）是**另一条** trace：不能继承当前 span 的
+    /// trace_id，否则两条独立 trace 的日志会被合并（CodeRabbit round 1）。
+    #[test]
+    fn explicit_root_span_does_not_inherit_current_trace() {
+        let capture = Capture::default();
+        let subscriber = plain_subscriber(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!("outer");
+            let _outer_guard = outer.enter();
+            tracing::info!("外层事件");
+            let root = tracing::info_span!(parent: None, "root");
+            let _root_guard = root.enter();
+            tracing::info!("显式根 span 内的事件");
+        });
+        let events = lines(&capture);
+        assert_eq!(events.len(), 2, "{events:?}");
+        let outer_trace = events[0]["trace_id"].as_str().expect("外层 trace_id");
+        let root_trace = events[1]["trace_id"].as_str().expect("根 span trace_id");
+        assert_eq!(
+            root_trace.len(),
+            32,
+            "显式根 span 仍有自己的 32 位 trace_id: {root_trace}"
+        );
+        assert_ne!(
+            root_trace, outer_trace,
+            "显式根 span 必须是独立 trace，不能继承外层 trace_id"
+        );
+    }
+
+    /// 有 OTel 层时，事件显式挂到**不在进入栈上**的 span：日志宁可不注 id，
+    /// 也不能注当前线程那个 span 的 id（那会指向错误的 trace）。
+    #[test]
+    fn explicit_parent_event_does_not_borrow_thread_span_ids() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOn)
+            .build();
+        let tracer = provider.tracer("roostbot-telemetry-test");
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(json_fmt_layer(capture.clone(), true))
+            .with(TraceIdLayer)
+            .with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let other = tracing::info_span!("other");
+            let current = tracing::info_span!("current");
+            let _current_guard = current.enter();
+            // 显式父 span `other` 没有 enter，线程当前 context 是 `current`。
+            tracing::info!(parent: &other, "显式父 span 的事件");
+        });
+        let events = lines(&capture);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].get("trace_id").is_none(),
+            "不能借用线程当前 span 的 trace_id: {}",
+            events[0]
+        );
     }
 }

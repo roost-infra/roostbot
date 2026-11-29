@@ -202,10 +202,11 @@ struct Raw {
     /// 正文 delta 的到达偏移（毫秒）。逐帧记录，量级是"一回合的增量数"。
     delta_offsets_ms: Vec<u64>,
     chars: u64,
-    /// 真正执行过的工具调用次数（`TimedTool` 每包一次 `Tool::call` 记一次）。
+    /// 真正进入 `Tool::call` 的工具调用次数（`TimedTool` 每次入口 +1）。
     ///
     /// 口径：**进过工具实现**的调用；引擎找不到工具 / 审批拒绝等没走到
-    /// `Tool::call` 的不会计入。与 `tool_ms` 同源，所以"有耗时没次数"不可能出现。
+    /// `Tool::call` 的不会计入。计数在 await 之前，所以被超时 / 取消丢弃的调用
+    /// 也会计入（此时只有次数、没有耗时——`tool_ms` 仍只统计跑完的调用）。
     tool_calls: u64,
     model: Duration,
     tool: Duration,
@@ -423,6 +424,14 @@ impl TimedModel {
 
 #[async_trait]
 impl Model for TimedModel {
+    /// 转发真实适配器的模型标签（`model.call` span / `model_retries_total{model}`）。
+    ///
+    /// 不转发的话引擎只能看到默认 `None`，生产回合的模型身份会全部退化成
+    /// `unknown`（CodeRabbit review round 1）。
+    fn label(&self) -> Option<&str> {
+        self.inner.label()
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let started = Instant::now();
         let result = self.inner.complete(request).await;
@@ -472,9 +481,11 @@ impl Tool for TimedTool {
 
     async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
         let started = Instant::now();
+        // 先计数再等：超时 / 取消会丢弃执行中的 future，但仍算一次"进了工具实现"
+        // 的调用（与 `tool_calls_total` 的 try 口径一致）。
+        self.recorder.record_tool_call();
         let result = self.inner.call(ctx, args).await;
         self.recorder.add_tool_time(started.elapsed());
-        self.recorder.record_tool_call();
         result
     }
 }
