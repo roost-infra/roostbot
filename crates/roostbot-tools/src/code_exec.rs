@@ -809,7 +809,7 @@ impl ExecuteCode {
             self.server
                 .write_file(&path, &contents, &policy)
                 .await
-                .map_err(sandbox_write)?;
+                .map_err(|err| sandbox_write(&err))?;
         }
         Ok(())
     }
@@ -853,7 +853,7 @@ fn sandbox_io(err: &std::io::Error) -> CodeExecError {
 }
 
 /// 执行面写失败：文案带路径/后端原因，机器码仍是 `sandbox_not_ready`。
-fn sandbox_write(err: ExecError) -> CodeExecError {
+fn sandbox_write(err: &ExecError) -> CodeExecError {
     CodeExecError::Sandbox(format!("写工作区失败: {err}"))
 }
 
