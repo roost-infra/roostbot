@@ -429,11 +429,11 @@ async fn session_runtime_context(
         let tier = state.stores.memory.user_root(&owner);
         if let Some(index) = read_memory_index(
             thread_id,
-            &tier,
             &[
                 (
                     crate::runtime_context::USER_MEMORY_INDEX,
                     tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
+                    tier.clone(),
                 ),
                 (
                     crate::runtime_context::USER_MEMORY_INDEX_NESTED,
@@ -441,6 +441,7 @@ async fn session_runtime_context(
                         "memory/{}",
                         crate::runtime_context::MEMORY_INDEX_FILE
                     )),
+                    tier.clone(),
                 ),
             ],
             "跨工作区的用户级",
@@ -452,11 +453,11 @@ async fn session_runtime_context(
         let tier = state.stores.memory.workspace_root(&root);
         if let Some(index) = read_memory_index(
             thread_id,
-            &tier,
             &[
                 (
                     crate::runtime_context::WORKSPACE_MEMORY_INDEX,
                     tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
+                    tier.clone(),
                 ),
                 (
                     crate::runtime_context::WORKSPACE_MEMORY_INDEX_NESTED,
@@ -464,6 +465,17 @@ async fn session_runtime_context(
                         "memory/{}",
                         crate::runtime_context::MEMORY_INDEX_FILE
                     )),
+                    tier.clone(),
+                ),
+                // dsalpa 布局（issue #188 原文点名的那条）：它挂在**工作区根**下，
+                // 所以越界检查用工作区根；注入范围仍跟 `workspace` scope。
+                (
+                    crate::runtime_context::WORKSPACE_MEMORY_INDEX_DSALPHA,
+                    root.join(format!(
+                        ".agents/memory/{}",
+                        crate::runtime_context::MEMORY_INDEX_FILE
+                    )),
+                    root.clone(),
                 ),
             ],
             "当前工作区",
@@ -491,12 +503,11 @@ async fn session_runtime_context(
 /// "没有记忆"——`unavailable` 与 `empty` 不能折成同一个值。
 fn read_memory_index(
     thread_id: ThreadId,
-    tier_root: &std::path::Path,
-    candidates: &[(&'static str, std::path::PathBuf)],
+    candidates: &[(&'static str, std::path::PathBuf, std::path::PathBuf)],
     label: &'static str,
 ) -> Option<crate::runtime_context::MemoryIndex> {
-    for (display, path) in candidates {
-        match crate::runtime_context::read_index(tier_root, path) {
+    for (display, path, root) in candidates {
+        match crate::runtime_context::read_index(root, path) {
             Ok(Some(content)) => {
                 return Some(crate::runtime_context::MemoryIndex::at(
                     display, label, content,
@@ -2592,6 +2603,29 @@ mod tests {
             !cleared[2].contains("## 记忆索引"),
             "没有索引时整段不写: {}",
             cleared[2]
+        );
+
+        // issue #188 原文还点名 `.agents/memory/memory.md`（dsalpha 布局，挂在
+        // 工作区根下）：两种挂载形态都没有时按候选顺序读到它，并注入真正读到的路径。
+        let dsalpa = state.workspace_root(&workspace).join(".agents/memory");
+        std::fs::create_dir_all(&dsalpha).expect("建 dsalpa 记忆目录");
+        std::fs::write(
+            dsalpa.join(crate::runtime_context::MEMORY_INDEX_FILE),
+            "- dsalpa 索引 → d.md\n",
+        )
+        .expect("写 dsalpa 索引");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let with_dsalpa = session_items(&store, thread_id).await;
+        assert_eq!(with_dsalpa.len(), 4, "索引变化只追加一条");
+        assert!(
+            with_dsalpa[3].contains(crate::runtime_context::WORKSPACE_MEMORY_INDEX_DSALPHA),
+            "注入的是真正读到的那条路径: {}",
+            with_dsalpa[3]
+        );
+        assert!(
+            with_dsalpa[3].contains("- dsalpa 索引 → d.md"),
+            "{}",
+            with_dsalpa[3]
         );
     }
 

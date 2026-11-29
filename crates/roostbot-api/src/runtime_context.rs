@@ -66,6 +66,11 @@ pub const USER_MEMORY_INDEX_NESTED: &str = ".agents/user/memory/memory.md";
 pub const WORKSPACE_MEMORY_INDEX: &str = ".agents/workspace/memory.md";
 /// `memory.md` 放在 `memory/` 子目录里的形态。
 pub const WORKSPACE_MEMORY_INDEX_NESTED: &str = ".agents/workspace/memory/memory.md";
+/// dsalpa 布局里的工作区记忆索引（issue #188 原文点名的那条）。
+///
+/// 它在**工作区根**下面（不是记忆挂载点），所以读取时用工作区根做越界检查，
+/// 注入范围也跟着 `workspace` scope 走——它本来就只对当前工作区成立。
+pub const WORKSPACE_MEMORY_INDEX_DSALPHA: &str = ".agents/memory/memory.md";
 
 /// 工作区块的输入：只有渲染需要的三个字段（不把整个 `Workspace` 带进来）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
