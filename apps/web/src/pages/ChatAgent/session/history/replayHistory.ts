@@ -654,6 +654,20 @@ export async function loadConversationHistory(
             }
           }
         }
+        if (artifactType === 'preview_url') {
+          // Reopening the tab is enough: the URL is re-minted by the panel (it is
+          // short-lived and the server behind the port may have restarted), so
+          // the replay hands over the same loading state the live frame does.
+          const payload = (event.payload || {}) as Record<string, unknown>;
+          rt.onPreviewUrl?.({
+            url: '',
+            port: payload.port as number,
+            title: payload.title as string | undefined,
+            command: payload.command as string | undefined,
+            path: payload.path as string | undefined,
+            loading: true,
+          });
+        }
         if (artifactType === 'task') {
           const folded = foldTaskArtifact(subagentHistoryByTaskId, event);
           if (folded) {

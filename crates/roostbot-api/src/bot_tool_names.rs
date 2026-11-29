@@ -24,7 +24,7 @@ use roostbot_store::BotStoreError;
 
 use crate::state::AppState;
 
-/// 当前部署可能注册的全部工具名（32 个）。
+/// 当前部署可能注册的全部工具名（34 个）。
 ///
 /// 这是**安装 / 修复时的准入集合**，不是某个部署的实际 registry：执行面
 /// （`run_command` / `execute_code`）或行情上游（`get_*`）关掉时，这些名字
@@ -51,6 +51,9 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "thread_status",
     "schedule_wakeup",
     "publish_artifact",
+    // 交付制品（#184）：内联 widget 与端口预览
+    "show_widget",
+    "get_preview_url",
     "list_knowledge_notes",
     "read_knowledge_note",
     "write_knowledge_note",
@@ -81,6 +84,10 @@ pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
     ("get_daily_prices", "get_daily_prices"),
     ("get_market_overview", "get_market_overview"),
     ("agent_output", "publish_artifact"),
+    // dsalpha 的驼峰名 → 本部署的蛇形名（#184）。存量 Bot 的 allow 里写的是
+    // 上游拼法，这两个工具在本仓库真的存在，所以是**映射**而不是丢弃。
+    ("ShowWidget", "show_widget"),
+    ("GetPreviewUrl", "get_preview_url"),
 ];
 
 /// 本部署**没有实现**的 dsalpha 旧名：不映射到近似工具，直接丢弃并报告。
@@ -244,7 +251,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 32, "全量工具面是 32 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 34, "全量工具面是 34 个");
     }
 
     #[test]

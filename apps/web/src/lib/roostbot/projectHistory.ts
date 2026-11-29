@@ -30,7 +30,7 @@ import {
   workflowStatus,
   type FrontendEvent,
 } from './events';
-import { asString, itemType, type RoostbotItem } from './frames';
+import { asRecord, asString, itemType, type RoostbotItem } from './frames';
 
 const ASSISTANT = 'assistant' as const;
 const USER = 'user' as const;
@@ -168,6 +168,24 @@ function projectItem(item: RoostbotItem): FrontendEvent[] {
       return [commandOutput(item)];
     case 'sub_agent_result':
       return [workflowStatus(item)];
+    case 'artifact': {
+      // 制品（`chart_annotation` / `html_widget` / `preview_url` …）是后端落库的
+      // `ItemKind::Artifact`。回放必须把它们还原成 `artifact` 事件，否则刷新后
+      // 内联 widget 与预览卡片凭空消失——实时流有、历史里没有。
+      //
+      // `todo_update` / `command_output` 各有自己的来源（`plan` / `command_output`
+      // item），这里不重发；`chart_annotation` 由 `tool_call_result.artifact`
+      // + 前端 store 对齐，也不在这里重放（与实时投影同一套判断）。
+      const artifactType = asString(item.artifact_type) ?? '';
+      if (!artifactType) return [];
+      if (artifactType === 'todo_update' || artifactType === 'command_output') return [];
+      return [{
+        event: 'artifact',
+        artifact_type: artifactType,
+        artifact_id: asString(item.artifact_id) ?? '',
+        payload: asRecord(item.payload),
+      } as FrontendEvent];
+    }
     default:
       // system_message / summary / compaction / series_marker 不是对话内容；
       // 未知类型静默（加变体是兼容变更）。

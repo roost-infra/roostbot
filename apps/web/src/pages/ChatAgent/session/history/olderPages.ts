@@ -118,6 +118,10 @@ export async function loadOlderHistoryPage(
     threadId: request.threadId,
     t: rt.t,
     updateTodoListCard: null,
+    // An older page must not reopen a panel tab: the newest page already
+    // restored the thread's live preview, and an older `preview_url` points at
+    // a server that page never saw run.
+    onPreviewUrl: null,
     setMessages: (next) => {
       local = typeof next === 'function' ? next(local) : next;
     },

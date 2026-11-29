@@ -90,6 +90,12 @@ export interface HistoryRuntime {
   threadId: string;
   t: Translate;
   updateTodoListCard: ((todoData: Record<string, unknown>, isNew?: boolean) => void) | null;
+  /** A `preview_url` artifact restored from history: reopen the panel tab.
+   *
+   *  Live frames reach the same callback through `StreamRuntime`; a replay has
+   *  to hand it over the same way, or an app that is running again after a
+   *  reload loses its panel even though the transcript still names it. */
+  onPreviewUrl: ((data: PreviewData) => void) | null;
   // stable (setters)
   setMessages: SetMessages;
   setIsLoadingHistory: React.Dispatch<React.SetStateAction<boolean>>;

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use roostbot_core::{BotId, RunId, ThreadId, TurnId};
+use roostbot_core::{BotId, RunId, SubAgentCheckpoint, SubAgentReport, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -109,6 +109,74 @@ pub enum SubAgentError {
     /// 递归深度超限：子代理**不能再派生**超过 `max_depth` 层。
     #[error("子代理递归深度已达上限（max_depth={max_depth}）")]
     Depth { max_depth: u32 },
+    /// 子代理**还在跑**：不能再起一个回合（`resume` / `update` 的撞墙情形）。
+    #[error("子代理仍在运行: {0}")]
+    Running(String),
+}
+
+/// 一次 `update`：改目标与约束（issue #190 的第 2 条）。
+///
+/// 与 `send` 的分工是刻意的：
+/// - `send` = **追加对话**（给子代理加一句话，它自己决定怎么理解）；
+/// - `update` = **改任务契约**（目标 / 约束）。子代理还在跑 → steer 进当前回合；
+///   已经结束 → 落进断点，下一次 `resume` 带着新契约起跑。
+///
+/// 两个字段都可省：只改目标的调用方不该被迫重述一遍约束。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubAgentDirective {
+    /// 新目标（`None` = 不改）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// 新约束（一行一条）。空 = 不改约束。
+    ///
+    /// 用"空 = 不改"而不是 `Option<Vec<String>>`：调用方要么带着约束来，要么
+    /// 不提它；"把约束清空"这种意图在工具面没有表达需求，多一个 `Option` 只会
+    /// 让三个实现各判一次。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+}
+
+impl SubAgentDirective {
+    /// 只有目标。
+    #[must_use]
+    pub fn goal(goal: impl Into<String>) -> Self {
+        Self {
+            goal: Some(goal.into()),
+            constraints: Vec::new(),
+        }
+    }
+
+    /// 什么都没改（`update` 的空调用应当被拒绝，不是静默 no-op）。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.goal.is_none() && self.constraints.is_empty()
+    }
+
+    /// 渲染成给子代理看的一段文字（steer 的正文 / `resume` 的提示块）。
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut text = String::new();
+        if let Some(goal) = self.goal.as_deref().map(str::trim)
+            && !goal.is_empty()
+        {
+            text.push_str("目标：");
+            text.push_str(goal);
+            text.push('\n');
+        }
+        if !self.constraints.is_empty() {
+            text.push_str("约束：");
+            for constraint in &self.constraints {
+                let constraint = constraint.trim();
+                if constraint.is_empty() {
+                    continue;
+                }
+                text.push_str("\n- ");
+                text.push_str(constraint);
+            }
+            text.push('\n');
+        }
+        text
+    }
 }
 
 /// 谁来真正跑子代理。由 runtime 实现（引擎 + 数据库 + 事件转发）。
@@ -139,6 +207,55 @@ pub trait SubAgentSpawner: Send + Sync + std::fmt::Debug {
 
     /// 该父线程派生的全部子代理（按创建时间排序）。
     async fn list(&self, parent_thread_id: ThreadId) -> Result<Vec<SubAgentHandle>, SubAgentError>;
+
+    /// **续跑**：从断点继续一个已结束的子代理（issue #190）。
+    ///
+    /// 与 `send` 的区别是语义而不是实现：`send` 追加一句对话；`resume` 恢复
+    /// **上次的工作现场**（目标、约束、产物、结论）再继续。子代理的历史本来
+    /// 就在它自己的 thread items 里（ADR 0006 / 0008），所以"恢复上下文"不需要
+    /// 复制 messages——断点记的水位与产物就是"上次到哪儿"。
+    ///
+    /// 仍在跑 → [`SubAgentError::Running`]；已结束但什么都没记 →
+    /// [`SubAgentError::Finished`]。
+    async fn resume(&self, handle: &SubAgentHandle) -> Result<SubAgentHandle, SubAgentError> {
+        let _ = handle;
+        Err(SubAgentError::Transport(
+            "这个运行层不支持 resume".to_owned(),
+        ))
+    }
+
+    /// **改任务契约**：目标 / 约束（issue #190 的第 2 条）。
+    ///
+    /// 在跑 → steer 进当前回合（下一个步骤边界生效）；已结束 → 落进断点，
+    /// 交给下一次 `resume`。
+    async fn update(
+        &self,
+        handle: &SubAgentHandle,
+        directive: SubAgentDirective,
+    ) -> Result<(), SubAgentError> {
+        let _ = (handle, directive);
+        Err(SubAgentError::Transport(
+            "这个运行层不支持 update".to_owned(),
+        ))
+    }
+
+    /// 读结构化报告（issue #190 的第 3 条）。没写过 → `None`。
+    async fn report(
+        &self,
+        handle: &SubAgentHandle,
+    ) -> Result<Option<SubAgentReport>, SubAgentError> {
+        let _ = handle;
+        Ok(None)
+    }
+
+    /// 读断点（`GET /subagents/{name}` 的面板字段 + `resume` 的前置检查）。
+    async fn checkpoint(
+        &self,
+        handle: &SubAgentHandle,
+    ) -> Result<Option<SubAgentCheckpoint>, SubAgentError> {
+        let _ = handle;
+        Ok(None)
+    }
 }
 
 /// 发起 spawn 的上下文：工具只知道自己所在的线程/回合。
@@ -229,6 +346,50 @@ impl SubAgentHub {
             .get(id)
             .ok_or_else(|| SubAgentError::Unknown(id.to_owned()))?;
         self.spawner.close(&handle).await
+    }
+
+    /// 续跑：把子代理从断点接着跑起来。
+    ///
+    /// 登记表里换一份新 handle（run/turn 都变了），这样同一进程里的后续
+    /// `wait` / `close` 打在**新的**回合上，而不是已经收口的旧回合。
+    pub async fn resume(&self, id: &str) -> Result<SubAgentHandle, SubAgentError> {
+        let handle = self
+            .get(id)
+            .ok_or_else(|| SubAgentError::Unknown(id.to_owned()))?;
+        let resumed = self.spawner.resume(&handle).await?;
+        self.agents
+            .lock()
+            .expect("登记表锁未被毒化")
+            .insert(resumed.id.clone(), resumed.clone());
+        Ok(resumed)
+    }
+
+    /// 改目标 / 约束。
+    pub async fn update(
+        &self,
+        id: &str,
+        directive: SubAgentDirective,
+    ) -> Result<(), SubAgentError> {
+        let handle = self
+            .get(id)
+            .ok_or_else(|| SubAgentError::Unknown(id.to_owned()))?;
+        self.spawner.update(&handle, directive).await
+    }
+
+    /// 读结构化报告（父代理据此决定要不要自己复核）。
+    pub async fn report(&self, id: &str) -> Result<Option<SubAgentReport>, SubAgentError> {
+        let handle = self
+            .get(id)
+            .ok_or_else(|| SubAgentError::Unknown(id.to_owned()))?;
+        self.spawner.report(&handle).await
+    }
+
+    /// 读断点（水位 / 产物 / 目标约束）。
+    pub async fn checkpoint(&self, id: &str) -> Result<Option<SubAgentCheckpoint>, SubAgentError> {
+        let handle = self
+            .get(id)
+            .ok_or_else(|| SubAgentError::Unknown(id.to_owned()))?;
+        self.spawner.checkpoint(&handle).await
     }
 
     /// 生成给模型的短 id：`sa-<8 hex>`。短、可读、无歧义。

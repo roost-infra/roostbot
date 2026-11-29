@@ -947,6 +947,8 @@ pub async fn post_message(
                 provider,
                 model_key: key,
                 fallbacks,
+                // 房间回合永远不是子代理（没有父线程、不走角色预设）。
+                role: None,
             },
         ),
         (None, _) => {

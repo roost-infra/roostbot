@@ -1,0 +1,92 @@
+roostbot 内置技能资产（assets/skills）
+=====================================
+
+本目录下的 8 个技能包不是本仓库原创，而是从 LangAlpha 公开发布的
+`langalpha_deliverables` 插件包改编而来：
+
+  LangAlpha (dsalpha)
+  https://github.com/ginlix/langalpha
+  Copyright (c) LangAlpha contributors / Ginlix AI
+  Licensed under the Apache License, Version 2.0
+  https://www.apache.org/licenses/LICENSE-2.0
+
+上游路径：`plugins/langalpha_deliverables/skills/`（`plugin.json` 声明
+`"license": "Apache-2.0"`）。本仓库根目录的 LICENSE（Apache-2.0）同样覆盖
+这些改编后的文件。
+
+本批改编的 8 个包
+-----------------
+
+  assets/skills/pptx/                   <- langalpha_deliverables/skills/pptx/
+  assets/skills/docx/                   <- langalpha_deliverables/skills/docx/
+  assets/skills/xlsx/                   <- langalpha_deliverables/skills/xlsx/
+  assets/skills/pdf/                    <- langalpha_deliverables/skills/pdf/
+  assets/skills/html-report/            <- langalpha_deliverables/skills/html-report/
+  assets/skills/inline-widget/          <- langalpha_deliverables/skills/inline-widget/
+  assets/skills/interactive-dashboard/  <- langalpha_deliverables/skills/interactive-dashboard/
+  assets/skills/ui-design/              <- langalpha_deliverables/skills/ui-design/
+
+另外 `assets/skills/chart-annotation/` 同源于
+`langalpha_deliverables/skills/chart-annotation/`，在本批之前已迁入并改写；
+此处一并署名。
+
+本批不是逐字复制，而是改编（modified version）
+----------------------------------------------
+
+按 Apache-2.0 第 4(b) 条，这里写明相对上游的实质性改动：
+
+1. **工具名改写**。上游技能正文调用的是 LangAlpha 的工具（`Read`、`Write`、
+   `Edit`、`Bash`、`ExecuteCode`、`Grep`、`Glob`、`LS`、`Task`、`ShowWidget`、
+   `GetPreviewUrl`），本仓库的工具注册表里叫 `read_file`、`write_file`、
+   `edit_file`、`run_command`、`execute_code`、`grep`、`list_dir`、`grep`、
+   `spawn_agent`、`show_widget`、`get_preview_url`。全部调用点按
+   `docs/design/skills.md` §"工具名改写规则"改写为后一组名字，语义不变。
+
+2. **本部署没有的能力写进 `## Availability in this deployment`**，并在正文里
+   删除对上游专有工具的调用，而不是编造替代名：YF MCP 系列
+   （`yf_price`/`yf_fundamentals`/`yf_analysis`/`yf_market`）、`screen_stocks`、
+   `get_predefined_screen`、`get_earnings_calendar`、`get_sector_info`、
+   `WebSearch`/`WebFetch`、`scrape_page`、X/Twitter MCP、RunWorkflow 等。
+   这些能力在本部署里由 `yfinance`、平台自带的行情工具或"明确说明做不到"
+   替代，正文已按实际能力重写。
+
+3. **脚本随包发布，调用方式改写**。上游脚本位于沙箱内可直接执行的位置；
+   本仓库的技能包物化到只读挂载 `.agents/skills/<name>/`，执行面拒绝任何
+   提到 `.agents/` 的命令。所以每个技能正文都改成
+   `read_file .agents/skills/<name>/scripts/<x>.py` →
+   `write_file <task>/scripts/<x>.py` → `run_command python <task>/scripts/<x>.py …`。
+   脚本自身的 usage/docstring 也同步改写。脚本内容除这些路径与工具名外未作
+   改动。
+
+4. **删除了依赖 Docker engine 的文件**。上游
+   `interactive-dashboard/references/Dockerfile` 与
+   `references/Dockerfile.fastapi-html`（以及 `start.sh` 里的 dockerd /
+   `docker build` / `docker run --network host` 包装）在本仓库没有对应能力：
+   沙箱镜像不装 docker engine，也没有镜像缓存。这两个文件因此没有随包发布，
+   `references/start.sh` 改写成直接起进程的 runner（释放端口 → 若缺
+   `frontend/dist` 则构建 → `exec uvicorn`）。技能正文里所有
+   "build this Dockerfile"/"docker run" 的指引同步改写为直接运行。
+
+5. **HTML 内联组件契约对齐本仓库实现**。`inline-widget` 按本仓库
+   `show_widget` 的真实形态重写（`html, title?, data_files?`；不落盘；
+   `data_files` 500 KB 合并上限、只收文本类文件、注入 `window.__WIDGET_DATA__`；
+   5 条会被拒绝的 HTML 规则），`html-report` 的选型表改为指向本仓库真实的
+   `show_widget` / `get_preview_url`。
+
+6. **依赖声明改写**。上游正文多处"先探测、再安装"；本仓库沙箱镜像已固定安装
+   LibreOffice、pandoc、poppler-utils、qpdf、python-pptx、python-docx、
+   openpyxl、pypdf、pdfplumber、reportlab、ironcalc、pillow、playwright +
+   chromium、yfinance，以及全局 `pptxgenjs`/`docx`（`NODE_PATH` 已指向全局
+   模块目录）。正文改为"这些已在镜像里，只在版本不符时才探测"，并删除了
+   `markitdown`/`anydoc` 等未安装工具的调用，改用镜像内已有的等价路径。
+
+6 个 `SKILL.md` 之外的随包文件（`pptx/scripts/`、`docx/scripts/`、
+`xlsx/scripts/`、`pdf/scripts/`、`interactive-dashboard/references/`）
+与 `SKILL.md` 同源、同样按上述条目改编。
+
+第三方软件按各自的许可证分发，未打包进本仓库源码：python-pptx（MIT）、
+python-docx（MIT）、openpyxl（MIT）、pypdf（BSD-3-Clause）、pdfplumber（MIT）、
+reportlab（BSD）、IronCalc（Apache-2.0 与 MIT 双许可）、Pillow（MIT-CMU）、
+pptxgenjs（MIT）、docx（MIT）、LibreOffice（MPL-2.0）、Pandoc（GPL-2.0-or-later）、
+qpdf（Apache-2.0）、poppler（GPL-2.0）、Playwright（Apache-2.0）、
+yfinance（Apache-2.0）。

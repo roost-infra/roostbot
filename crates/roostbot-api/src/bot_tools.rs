@@ -125,6 +125,7 @@ fn map_subagent_error(err: SubAgentError) -> ToolError {
     match err {
         SubAgentError::Unknown(id) => ToolError::InvalidArgs(format!("未知的子代理: {id}")),
         SubAgentError::Finished(id) => ToolError::Refused(format!("子代理已结束: {id}")),
+        SubAgentError::Running(id) => ToolError::Refused(format!("子代理仍在运行: {id}")),
         SubAgentError::Spawn(reason) | SubAgentError::Transport(reason) => {
             ToolError::Failed(reason)
         }
@@ -279,7 +280,7 @@ impl roostbot_tools::ThreadReporter for AppThreadReporter {
     async fn report(
         &self,
         actor: &roostbot_tools::BotActor,
-        summary: &str,
+        report: &roostbot_core::SubAgentReport,
     ) -> Result<ThreadId, ToolError> {
         let stored = self
             .state
@@ -296,6 +297,14 @@ impl roostbot_tools::ThreadReporter for AppThreadReporter {
                 "当前线程没有父线程（这是用户会话）；结果直接写在回复里".to_owned(),
             ));
         };
+        // issue #190 第 3 条：报告先**落库**（子代理断点的 `report` 列），再投收件箱。
+        //
+        // 落库在前是刻意的：收件箱是尽力而为的传输层（父线程可能已经结束、行可能被
+        // 取消），而报告是父代理随时要能重读的事实。父代理用 `read_agent_report`
+        // 读的就是这一份。
+        // 报告是父代理随时要能重读的事实，落库失败就是这次汇报失败：让模型重试，
+        // 而不是"提示成功、`read_agent_report` 读不到"。
+        self.persist_report(actor, report).await?;
         let owner = self
             .state
             .stores
@@ -315,7 +324,7 @@ impl roostbot_tools::ThreadReporter for AppThreadReporter {
                 // queue：父线程的回合边界一次取一条，作为它的下一条输入。
                 run_id: None,
                 kind: InboxKind::Queue,
-                content: &format!("【子代理汇报】{summary}"),
+                content: &render_report(&report.summary, report),
                 attachments: &[],
                 idempotency_key: None,
             })
@@ -323,6 +332,53 @@ impl roostbot_tools::ThreadReporter for AppThreadReporter {
             .map_err(|err| ToolError::Failed(format!("写入父线程收件箱失败: {err}")))?;
         Ok(parent)
     }
+}
+
+impl AppThreadReporter {
+    /// 把报告写进这个子代理的断点。**尽力而为**：写不进去不拦汇报。
+    ///
+    /// 只有登记过的子代理线程才写（交棒 / 用户会话没有断点行）。
+    async fn persist_report(
+        &self,
+        actor: &roostbot_tools::BotActor,
+        report: &roostbot_core::SubAgentReport,
+    ) -> Result<(), ToolError> {
+        let name = match self.state.stores.subagent.by_thread(actor.thread_id).await {
+            Ok(Some(record)) => record.name,
+            // 没登记 = 不是子代理线程（交棒 / 用户会话）：没有断点可写，不算失败。
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                return Err(ToolError::Failed(format!("回查子代理登记失败: {err}")));
+            }
+        };
+        self.state
+            .stores
+            .subagent
+            .save_checkpoint(&name, roostbot_core::CheckpointWrite::report(report))
+            .await
+            .map(|_| ())
+            .map_err(|err| ToolError::Failed(format!("写子代理报告失败: {err}")))
+    }
+}
+
+/// 投进父线程收件箱的正文：结论在前，产物与发现在后（读收件箱的父代理一眼能看全）。
+fn render_report(summary: &str, report: &roostbot_core::SubAgentReport) -> String {
+    let mut text = format!("【子代理汇报】{summary}");
+    if !report.artifacts.is_empty() {
+        text.push_str("\n产物：");
+        for artifact in &report.artifacts {
+            text.push_str("\n- ");
+            text.push_str(artifact);
+        }
+    }
+    if !report.findings.is_empty() {
+        text.push_str("\n发现：");
+        for finding in &report.findings {
+            text.push_str("\n- ");
+            text.push_str(finding);
+        }
+    }
+    text
 }
 
 #[cfg(test)]

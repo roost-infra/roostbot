@@ -124,8 +124,64 @@ describe('history: shapes the live stream also produces', () => {
     });
   });
 
-  it('keeps a cancelled call visible as a failed result', () => {
-    const events = projectHistory([
+  /**
+   * A delivered artifact is a stored `ItemKind::Artifact` item, not a
+   * `tool_result`. Before #184 the projection had no `artifact` case for it, so
+   * an inline widget or a preview card that rendered live simply vanished on
+   * reload — the replay handler branches existed, but nothing ever fed them.
+   */
+  describe('stored artifact items', () => {
+    it('replays an inline widget as an artifact event', () => {
+      const events = projectHistory([
+        storedItem(1, 'user_message', { text: '画一下' }, { turn_id: 'turn-1' }),
+        storedItem(2, 'artifact', {
+          artifact_type: 'html_widget',
+          artifact_id: 'widget_019a1b2c',
+          payload: { type: 'html_widget', html: '<div>hi</div>', title: 'Revenue mix' },
+        }, { turn_id: 'turn-1' }),
+      ], 'thread-1');
+      const artifact = events.find((e) => e.event === 'artifact');
+      expect(artifact).toMatchObject({
+        artifact_type: 'html_widget',
+        artifact_id: 'widget_019a1b2c',
+        turn_index: 1,
+        payload: { html: '<div>hi</div>', title: 'Revenue mix' },
+      });
+    });
+
+    it('replays a preview_url artifact so the panel reopens', () => {
+      const events = projectHistory([
+        storedItem(1, 'user_message', { text: '起个 dashboard' }, { turn_id: 'turn-1' }),
+        storedItem(2, 'artifact', {
+          artifact_type: 'preview_url',
+          artifact_id: 'preview_8050',
+          payload: { type: 'preview_url', port: 8050, title: 'App on port 8050', command: 'bash start.sh' },
+        }, { turn_id: 'turn-1' }),
+      ], 'thread-1');
+      expect(events.find((e) => e.event === 'artifact')).toMatchObject({
+        artifact_type: 'preview_url',
+        payload: { port: 8050, command: 'bash start.sh' },
+      });
+    });
+
+    it('does not replay the artifacts that have their own channel', () => {
+      // `todo_update` / `command_output` come from their own items; replaying
+      // them here would draw the card twice.
+      const events = projectHistory([
+        storedItem(1, 'user_message', { text: 'go' }, { turn_id: 'turn-1' }),
+        storedItem(2, 'artifact', {
+          artifact_type: 'todo_update', artifact_id: 'p1', payload: { todos: [] },
+        }, { turn_id: 'turn-1' }),
+        storedItem(3, 'artifact', {
+          artifact_type: 'command_output', artifact_id: 'c1', payload: {},
+        }, { turn_id: 'turn-1' }),
+        storedItem(4, 'artifact', { artifact_type: '', artifact_id: 'x', payload: {} }, { turn_id: 'turn-1' }),
+      ], 'thread-1');
+      expect(events.filter((e) => e.event === 'artifact')).toHaveLength(0);
+    });
+  });
+
+  it('keeps a cancelled call visible as a failed result', () => {    const events = projectHistory([
       storedItem(1, 'user_message', { text: 'go' }),
       storedItem(2, 'tool_call', { call_id: 'c1', name: 'run_command', args: { cmd: 'ls' } }),
       storedItem(3, 'tool_result', { call_id: 'c1', ok: false, preview: '已取消（user）' }),

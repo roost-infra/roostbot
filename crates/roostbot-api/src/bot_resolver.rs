@@ -379,11 +379,24 @@ impl TurnTools {
                     .any(|allowed| !allowed.is_empty() && allowed == &spec.name)
             })
         {
+            // 白名单与注册表零交集 = 配置写错了（工具名拼错 / 这个部署没装那一族）。
+            // 回退成"不按白名单裁剪"是为了不让一个写错的白名单把 bot 变成残废，但
+            // **黑名单仍然权威**：issue #190 里角色的只读意图就写在 `deny_tools` 上，
+            // 这里如果连 deny 一起忽略，一个零交集的白名单就能绕过它。
             tracing::warn!(
                 allow = ?self.allow,
                 tools = specs.len(),
-                "工具白名单与实际注册表零交集，回退为全量工具"
+                "工具白名单与实际注册表零交集，回退为全量工具（deny 仍然生效）"
             );
+            for spec in specs {
+                if self
+                    .deny
+                    .iter()
+                    .any(|denied| !denied.is_empty() && denied == &spec.name)
+                {
+                    registry.unregister(&spec.name);
+                }
+            }
             return registry;
         }
         for spec in specs {
@@ -392,6 +405,59 @@ impl TurnTools {
             }
         }
         registry
+    }
+
+    /// 按**子代理角色预设**再收窄一层（issue #190 第 4 条）。
+    ///
+    /// 三条规则，都是为了"角色只会让工具面更窄，永远不会凭空放权"：
+    /// - 角色的 `tools`（白名单）与当前 allow **相交**；当前 allow 为空（= 全集）
+    ///   时角色的白名单就是全集。交集为空说明角色与身份对不上（角色写了别的工作
+    ///   区的工具名），此时按角色来并记一条 WARN——把白名单丢回全量会直接放权；
+    /// - 角色的 `deny_tools` **并入** deny（deny 永远压过 allow，与 `allows` 一致）；
+    /// - `guarded` / `approval` 不动：它们回答的是"要不要问人"，角色不该改这一层。
+    ///
+    /// 角色什么都没写（`general-purpose`）时返回原快照，一个字节都不改。
+    #[must_use]
+    pub fn with_role(mut self, role: &crate::subagent_roles::RolePreset) -> Self {
+        if role.tools.is_empty() && role.deny_tools.is_empty() {
+            return self;
+        }
+        if !role.tools.is_empty() {
+            let current: Vec<String> = self
+                .allow
+                .iter()
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .collect();
+            let narrowed: Vec<String> = if current.is_empty() {
+                role.tools.clone()
+            } else {
+                current
+                    .iter()
+                    .filter(|name| role.tools.iter().any(|allowed| allowed == *name))
+                    .cloned()
+                    .collect()
+            };
+            if narrowed.is_empty() {
+                // 零交集 = 角色与身份对不上（角色写了这个工作区根本没有的工具名）。
+                // 这里**既不**用角色的白名单（那是给身份加权限——放权），**也不**退成
+                // 全量（与放权是同一件事），而是保持身份的工具面并告警，等配置修正。
+                // 角色的 `deny_tools` 仍然是权威的：只读之类的意图从那里表达。
+                tracing::warn!(
+                    role = %role.name,
+                    allow = ?current,
+                    "角色工具白名单与身份的工具面零交集，保持身份的工具面（不放权）"
+                );
+            } else {
+                self.allow = narrowed;
+            }
+        }
+        for denied in &role.deny_tools {
+            if !self.deny.iter().any(|existing| existing == denied) {
+                self.deny.push(denied.clone());
+            }
+        }
+        self
     }
 }
 
@@ -602,6 +668,61 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// issue #190 第 4 条：角色只让工具面**更窄**，永远不会凭空放权。
+    #[test]
+    fn role_narrowing_intersects_allow_and_unions_deny() {
+        let role = crate::subagent_roles::RolePreset {
+            name: "research".to_owned(),
+            description: String::new(),
+            role_prompt: String::new(),
+            tools: vec!["read_file".to_owned(), "web_search".to_owned()],
+            deny_tools: vec!["write_file".to_owned()],
+            skills: Vec::new(),
+        };
+        // 身份白名单里多出来的工具（run_command）会被角色去掉。
+        let identity = TurnTools {
+            allow: vec!["read_file".to_owned(), "run_command".to_owned()],
+            deny: Vec::new(),
+            guarded: Vec::new(),
+            approval: None,
+        };
+        let narrowed = identity.clone().with_role(&role);
+        assert!(narrowed.allows("read_file"));
+        assert!(
+            !narrowed.allows("run_command"),
+            "角色白名单之外的工具必须消失"
+        );
+        assert!(
+            !narrowed.allows("web_search"),
+            "身份没有给的工具，角色也不能给"
+        );
+
+        // 身份是全集（allow 空）时，角色白名单就是全集。
+        let full = TurnTools::default().with_role(&role);
+        assert!(full.allows("web_search"));
+        assert!(!full.allows("run_command"));
+
+        // 黑名单永远是并集：即使身份显式允许 write_file。
+        let writing = TurnTools {
+            allow: vec!["write_file".to_owned()],
+            ..TurnTools::default()
+        };
+        assert!(!writing.with_role(&role).allows("write_file"));
+
+        // 什么都没写的角色（general-purpose）不改任何一个字段。
+        let neutral = crate::subagent_roles::RolePreset {
+            name: "general-purpose".to_owned(),
+            description: String::new(),
+            role_prompt: String::new(),
+            tools: Vec::new(),
+            deny_tools: Vec::new(),
+            skills: Vec::new(),
+        };
+        let untouched = identity.clone().with_role(&neutral);
+        assert!(untouched.allows("run_command"));
+        assert!(untouched.allows("read_file"));
+    }
 
     const USER: &str = "user-6b";
 
@@ -1198,7 +1319,7 @@ mod tests {
         );
     }
 
-    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 32 个），一个都不少。
+    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 34 个），一个都不少。
     #[test]
     fn generic_turn_keeps_the_full_tool_surface() {
         let registry = ToolRegistry::new();
