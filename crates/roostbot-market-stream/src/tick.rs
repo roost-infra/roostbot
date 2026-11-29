@@ -308,7 +308,7 @@ mod tests {
             "high": 191.0,
             "low": 189.1,
             "volume": 1234,
-            "amount": 234460.0,
+            "amount": 234_460.0,
             "source": "eastmoney",
             "as_of": 1_700_000_000_000i64,
             "bids": [{ "price": 190.49, "volume": 3 }],

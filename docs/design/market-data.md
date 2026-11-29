@@ -35,6 +35,11 @@
 | `POST /stocks/names` | ✅ 复用快照（`f58`） |
 | `GET /stocks/{symbol}/overview` | ✖ 仍只来自上游（503 `market_unconfigured`） |
 | `GET /stocks/{symbol}/analyst-data` | ✖ 同上 |
+| `GET /ashare/breadth` | ✅ 全市场 clist 聚合（涨跌/涨跌停/温度/13 桶分布，issue #157） |
+| `GET /ashare/rank?field=&order=&limit=` | ✅ clist 排序（change / volume_ratio / turnover / amplitude） |
+| `GET /ashare/sectors?kind=industry\|concept` | ✅ 板块 clist（板块涨跌 + 领涨股） |
+| `GET /ashare/volume-surge?days=&limit=` | ✅ 快照 + 日线均量（放量倍数 / 连续放量） |
+| `GET /indicators/{symbol}?periods=&days=` | ✅ 本地计算（MA / MACD / RSI / KDJ / BOLL；#121） |
 
 行情工具（`get_quote` / `get_daily_prices` / `get_market_overview`）的注册门禁
 同步：上游配了走 `ProxyGateway`，否则原生可用就注册 `NativeGateway`，
@@ -326,6 +331,7 @@ artifact 级字段：
 | 搜索 | 30s |
 | 名称 | 1h |
 | secid 解析 | 1h（负缓存 5min） |
+| A 股聚合（breadth/rank/sectors/volume-surge） | 45s |
 
 语义与代理层一致：
 
@@ -333,6 +339,29 @@ artifact 级字段：
 - 上游失败（网络 / 5xx / 429 / 非 JSON）且有过期条目 → `200` +
   `stale: true` + `source: "stale_cache"` + 原始 `as_of`；
 - 没有过期条目 → 按错误分类返回 502 / 429 / 404。
+
+### 5.1 A 股聚合端点（#157）
+
+全部前缀 `/api/v1/market-data/ashare`，响应外壳与其它行情端点一致
+（`{data, as_of, stale, source}`，`stale: true` 带 `Warning: 110`）：
+
+- `breadth`：`{total, up, down, flat, limit_up, limit_down, temperature,
+  distribution: [{bucket, count}], as_of, stale, source}`；13 个涨跌幅桶
+  （半开区间），停牌不计入，桶和 = `total`。
+- `rank`：`{field, order, items: [{symbol, name, price, change_pct,
+  volume_ratio, turnover, turnover_rate, amplitude, amount}], as_of, stale, source}`；
+  `field=change|volume_ratio|turnover|amplitude`，`order=desc|asc`，
+  `limit` 默认 20、上限 100。
+- `sectors`：`{kind, items: [{code, name, change_pct, turnover_rate, amount,
+  up, down, leading, lead_name, lead_symbol}], as_of, stale, source}`；
+  `kind=industry|concept`。
+- `volume-surge`：`{days, items: [{symbol, name, price, change_pct, ratio,
+  volume_ratio, amount, days, surge_days, amount_ratio}], as_of, stale, source}`；
+  `days` 默认 5、上限 30。
+
+兼容说明：`rank` 同时给 `turnover` 与 `turnover_rate`、`sectors` 同时给
+`leading` 与 `lead_name` / `lead_symbol`，旧前端字段暂不删除（下一版再议）。
+上游失败：有 45s 过期缓存 → `200 + stale`；没有缓存 → 502（未配置 503）。
 
 ## 6. 错误分类
 

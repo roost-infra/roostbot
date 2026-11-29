@@ -773,6 +773,22 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/market-data/ashare/breadth"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/rank"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/sectors"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/volume-surge"
+  },
+  {
+    "method": "GET",
     "path": "/ws/v1/market-data/status"
   },
   {

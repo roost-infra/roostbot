@@ -109,7 +109,7 @@ impl HistoryError {
 ///
 /// 序列化后字段是 **snake_case**（与路由的其余 JSON 一致）：前端
 /// `BrowserHistoryState` 按 camelCase 读，转换在 `sandbox.ts` 做。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HistoryState {
     /// 当前项下标；空历史为 0。
     pub index: usize,
@@ -121,18 +121,6 @@ pub struct HistoryState {
     pub can_go_back: bool,
     /// 是否还能 `forward`（`index + 1 < length`）。
     pub can_go_forward: bool,
-}
-
-impl Default for HistoryState {
-    fn default() -> Self {
-        Self {
-            index: 0,
-            length: 0,
-            url: None,
-            can_go_back: false,
-            can_go_forward: false,
-        }
-    }
 }
 
 /// 一次历史动作的目标；`begin` 读出，导航成功后才由 [`BrowserHistory::commit`] 游标移动。
@@ -385,7 +373,9 @@ mod tests {
         let workspace = workspace();
         open(&history, workspace, "https://a.example/");
         open(&history, workspace, "https://b.example/");
-        let reload = history.begin(workspace, HistoryAction::Reload).expect("刷新");
+        let reload = history
+            .begin(workspace, HistoryAction::Reload)
+            .expect("刷新");
         assert_eq!(reload.url, "https://b.example/");
         assert_eq!(reload.to_index(), 1);
         history.commit(workspace, &reload);
@@ -508,6 +498,10 @@ mod tests {
         history.commit(workspace, &other);
         assert_eq!(history.state(workspace).index, 1);
         history.commit(workspace, &back);
-        assert_eq!(history.state(workspace).index, 1, "过时的目标不该把游标拽回去");
+        assert_eq!(
+            history.state(workspace).index,
+            1,
+            "过时的目标不该把游标拽回去"
+        );
     }
 }
