@@ -50,6 +50,35 @@ def exec_cmd(cmd: str, timeout: int = 300) -> str:
     return out.get("result", "")
 
 
+def sandbox_state() -> str:
+    req = urllib.request.Request(f"https://app.daytona.io/api/sandbox/{SANDBOX}",
+                                 headers={"Authorization": f"Bearer {TOKEN}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r).get("state", "")
+
+
+def sandbox_action(action: str) -> None:
+    req = urllib.request.Request(f"https://app.daytona.io/api/sandbox/{SANDBOX}/{action}",
+                                 data=b"", method="POST",
+                                 headers={"Authorization": f"Bearer {TOKEN}"})
+    try:
+        urllib.request.urlopen(req, timeout=60).read()
+    except Exception as e:
+        print(f"sandbox {action} failed: {e}", file=sys.stderr)
+
+
+def ensure_started() -> None:
+    state = sandbox_state()
+    if state != "started":
+        print(f"starting sandbox ({state})...", file=sys.stderr)
+        sandbox_action("start")
+        for _ in range(60):
+            time.sleep(5)
+            if sandbox_state() == "started":
+                return
+        raise SystemExit("sandbox did not start")
+
+
 def chunks(diff: str) -> list[str]:
     parts, cur, n = [], [], 0
     for line in diff.splitlines(keepends=True):
@@ -101,11 +130,18 @@ echo $? > /home/ubuntu/chunk.exit
 
 def main() -> int:
     pr = sys.argv[1]
-    out = review(pr)
-    print(out)
-    if "--post" in sys.argv:
-        body = f"## 🤖 Claude review (DeepSeek / Claude Code in Daytona)\n\n{out}\n\n*自动生成，供参考；以 CI 与人工判断为准。*"
-        subprocess.run([GH, "pr", "comment", pr, "--repo", REPO, "--body", body], check=True)
+    keep = "--keep" in sys.argv
+    ensure_started()
+    try:
+        out = review(pr)
+        print(out)
+        if "--post" in sys.argv:
+            body = f"## 🤖 Claude review (DeepSeek / Claude Code in Daytona)\n\n{out}\n\n*自动生成，供参考；以 CI 与人工判断为准。*"
+            subprocess.run([GH, "pr", "comment", pr, "--repo", REPO, "--body", body], check=True)
+    finally:
+        if not keep:
+            sandbox_action("stop")
+            print("sandbox stopped (use --keep to leave it running)", file=sys.stderr)
     return 0
 
 
