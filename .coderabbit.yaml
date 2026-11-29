@@ -11,8 +11,10 @@ reviews:
   # CodeRabbit 的价值在契约/集成/无障碍类问题；assertive 的 nitpick 只会重演
   # “评论没人看”。若后续 major 漏报，再按仓库单独调成 assertive。
   profile: chill
-  # 不让 CodeRabbit 的 review 状态卡合并：门禁由 CI + reviewer 的同意构成。
-  request_changes_workflow: false
+  # 不启用自动批准：合并门禁由 CI + reviewer 的同意构成。
+  # 注意 `request_changes_workflow` 已是官方 schema 里的 deprecated alias，不要再用。
+  auto_approvals:
+    enabled: false
   high_level_summary: true
   poem: false
   review_status: true
