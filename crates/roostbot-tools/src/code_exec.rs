@@ -11,7 +11,11 @@
 //!
 //! ## 执行落点
 //!
-//! - 代码写在 `<workspace>/.roostbot/runs/<run_id>/code.py`（宿主侧写，容器里经挂载可见）；
+//! - 代码写在沙箱工作区的 `<workspace>/.roostbot/runs/<run_id>/code.py`，**经执行面
+//!   （[`ExecServer::write_file`]）写**，控制面不直接写宿主目录：local 的沙箱路径就是
+//!   宿主路径，docker 靠 bind mount，daytona / ssh 由 provider 把工作区路径映射进沙箱
+//!   （issue #158）。写入路径与 `code_argv` 都由同一对根
+//!   （`workspace_root` → `sandbox_workspace`）推导；
 //! - cwd = 工作区在沙箱里的路径（local 是宿主路径，容器是 `/workspace`）；
 //! - env **不继承控制面**：只有白名单 + 本次显式声明的 `env`（见 [`build_env`]）；
 //! - 超时由 provider 终止（local：进程组 SIGKILL；docker：kill 容器），结果标
@@ -745,63 +749,68 @@ impl ExecuteCode {
         }
     }
 
-    /// 代码在宿主上的路径。
-    fn host_code_path(&self, run_id: uuid::Uuid) -> PathBuf {
-        self.workspace_root
-            .join(RUNS_DIR)
-            .join(run_id.to_string())
-            .join("code.py")
+    /// 沙箱里的工作区相对路径 → 执行面路径。
+    ///
+    /// 宿主路径 → 沙箱路径的映射只有一个来源：(`workspace_root`, `sandbox_workspace`)。
+    /// local 两者相同（等价身份映射），docker 是 bind mount，daytona / ssh 由 provider
+    /// 把它映射进沙箱。**写入与 argv 必须共用这份推导**，否则远端沙箱里看不到当前 run
+    /// 的 `code.py`（issue #158）。
+    fn sandbox_path(&self, relative: &str) -> String {
+        sandbox_join(&self.sandbox_workspace, relative)
     }
 
-    /// 代码在沙箱里的路径（写进 argv）。
+    /// 代码在沙箱里的路径（写进 argv，也是 `write_file` 的落点）。
     fn sandbox_code_path(&self, run_id: uuid::Uuid) -> String {
-        sandbox_join(
-            &self.sandbox_workspace,
-            &format!("{RUNS_DIR}/{run_id}/code.py"),
-        )
+        self.sandbox_path(&format!("{RUNS_DIR}/{run_id}/code.py"))
     }
 
     /// SDK 在沙箱里的目录。
     fn sandbox_sdk_dir(&self) -> String {
-        sandbox_join(&self.sandbox_workspace, SDK_DIR)
+        self.sandbox_path(SDK_DIR)
     }
 
     /// 写 code.py / roostbot_tools.py / sitecustomize.py。
+    ///
+    /// 全部经执行面写：控制面宿主目录在远端 provider 上不是沙箱视角，直接 `tokio::fs`
+    /// 写只会落在控制面（issue #158 的根因）。内部文件不受本次运行的能力清单约束
+    /// （能力清单约束的是脚本），用 workspace 写策略让执行面做同一套路径预检。
     async fn prepare_files(
         &self,
         run_id: uuid::Uuid,
         code: &str,
         capabilities: &CapabilitySet,
     ) -> Result<(), CodeExecError> {
-        let code_path = self.host_code_path(run_id);
-        if let Some(parent) = code_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|err| sandbox_io(&err))?;
-        }
-        tokio::fs::write(&code_path, code)
-            .await
-            .map_err(|err| sandbox_io(&err))?;
-
-        let sdk_dir = self.workspace_root.join(SDK_DIR);
-        tokio::fs::create_dir_all(&sdk_dir)
-            .await
-            .map_err(|err| sandbox_io(&err))?;
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![self.sandbox_workspace.clone()],
+            network_access: false,
+            excluded: Vec::new(),
+        };
         let sdk_source = self.surface.as_ref().map_or_else(
             || render_sdk(&ToolSurface::default(), capabilities),
             |surface| render_sdk(surface, capabilities),
         );
-        tokio::fs::write(sdk_dir.join(format!("{SDK_MODULE}.py")), sdk_source)
-            .await
-            .map_err(|err| sandbox_io(&err))?;
-        tokio::fs::write(sdk_dir.join("sitecustomize.py"), sitecustomize_source())
-            .await
-            .map_err(|err| sandbox_io(&err))?;
-        // matplotlib 的缓存/配置目录（`MPLCONFIGDIR` 指到这儿）：**不算产物**，
-        // 否则画一张图会在产物清单里多出一条 `~/.config/matplotlib`。
-        tokio::fs::create_dir_all(self.workspace_root.join(STATE_DIR).join("mpl"))
-            .await
-            .map_err(|err| sandbox_io(&err))?;
+        let sdk_dir = self.sandbox_sdk_dir();
+        let mpl_dir = self.sandbox_path(&format!("{STATE_DIR}/mpl"));
+        let files = [
+            (self.sandbox_code_path(run_id), code.to_owned()),
+            (
+                sandbox_join(&sdk_dir, &format!("{SDK_MODULE}.py")),
+                sdk_source,
+            ),
+            (
+                sandbox_join(&sdk_dir, "sitecustomize.py"),
+                sitecustomize_source().to_owned(),
+            ),
+            // matplotlib 的缓存/配置目录（`MPLCONFIGDIR` 指到这儿）：**不算产物**。
+            // 执行面没有 mkdir 原语，写一个占位文件让 `write_file` 顺手把目录建出来。
+            (sandbox_join(&mpl_dir, ".keep"), String::new()),
+        ];
+        for (path, contents) in files {
+            self.server
+                .write_file(&path, &contents, &policy)
+                .await
+                .map_err(sandbox_write)?;
+        }
         Ok(())
     }
 
@@ -840,6 +849,11 @@ fn sandbox_join(base: &str, relative: &str) -> String {
 }
 
 fn sandbox_io(err: &std::io::Error) -> CodeExecError {
+    CodeExecError::Sandbox(format!("写工作区失败: {err}"))
+}
+
+/// 执行面写失败：文案带路径/后端原因，机器码仍是 `sandbox_not_ready`。
+fn sandbox_write(err: ExecError) -> CodeExecError {
     CodeExecError::Sandbox(format!("写工作区失败: {err}"))
 }
 
@@ -1443,11 +1457,29 @@ impl ExecuteCode {
         let sdk_path = self.sandbox_sdk_dir();
 
         // 3. 执行前快照（产物对比的基线）。
-        let root = self.workspace_root.clone();
-        let before = tokio::task::spawn_blocking(move || snapshot_workspace(&root))
-            .await
-            .map_err(|err| CodeExecError::Sandbox(format!("产物快照任务失败: {err}")))?
-            .map_err(|err| sandbox_io(&err))?;
+        //
+        // 远端 provider 的宿主工作区不是沙箱视角：宿主快照永远看不到脚本在沙箱里写的
+        // 文件。执行面能把宿主工作区映射到别处（daytona / ssh）就说明是远端；v1 不做
+        // 伪造，产物清单直接为空（docs/contracts/ptc.md §6）。local / docker
+        // （bind mount）仍然用宿主快照。
+        let remote_workspace = self.server.map_path(&self.workspace_root).is_some();
+        if remote_workspace {
+            tracing::debug!(
+                workspace = %self.workspace_root.display(),
+                "PTC 运行在远端执行面：v1 不采集产物清单"
+            );
+        }
+        let before = if remote_workspace {
+            None
+        } else {
+            let root = self.workspace_root.clone();
+            Some(
+                tokio::task::spawn_blocking(move || snapshot_workspace(&root))
+                    .await
+                    .map_err(|err| CodeExecError::Sandbox(format!("产物快照任务失败: {err}")))?
+                    .map_err(|err| sandbox_io(&err))?,
+            )
+        };
 
         // 4. 账本登记（失败只记日志：账本不该把一次运行变成失败）。
         if let Some(runs) = &self.runs {
@@ -1508,8 +1540,11 @@ impl ExecuteCode {
         let duration_ms = started.elapsed().as_millis() as u64;
 
         // 7. 产物对比。
-        let (mut artifacts, artifacts_truncated, artifacts_bytes) =
-            self.artifacts_before_after(before).await?;
+        let (mut artifacts, artifacts_truncated, artifacts_bytes) = match before {
+            Some(before) => self.artifacts_before_after(before).await?,
+            // 远端执行面：v1 不做产物回传（见模块文档与 docs/contracts/ptc.md §6）。
+            None => (Vec::new(), false, 0),
+        };
 
         let (status, exit_code, killed, stdout, stderr) = match outcome {
             RunOutcome::Finished(result) => (
@@ -1551,6 +1586,8 @@ impl ExecuteCode {
         if let Some(reason) = capability_violation(&stderr) {
             return Err(CodeExecError::CapabilityDenied(reason));
         }
+        // 远端 v1 的产物清单恒为空 → 进程外兜底只在 local / docker 生效；进程内
+        // sitecustomize 守卫仍是主拦截（docs/contracts/ptc.md §6）。
         if !capabilities.allows_write() && !artifacts.is_empty() {
             let names: Vec<&str> = artifacts.iter().map(|item| item.path.as_str()).collect();
             return Err(CodeExecError::CapabilityDenied(format!(
@@ -2266,11 +2303,18 @@ mod tests {
 
         async fn write_file(
             &self,
-            _path: &str,
-            _contents: &str,
+            path: &str,
+            contents: &str,
             _policy: &SandboxPolicy,
         ) -> Result<(), ExecError> {
-            Err(ExecError::Unavailable("测试不写文件".to_owned()))
+            // 本地语义：执行面路径就是宿主路径（fixture 根目录）。
+            let path = std::path::Path::new(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| ExecError::Unavailable(format!("建目录失败: {err}")))?;
+            }
+            std::fs::write(path, contents)
+                .map_err(|err| ExecError::Unavailable(format!("写文件失败: {err}")))
         }
 
         async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
@@ -2327,11 +2371,98 @@ mod tests {
 
         async fn write_file(
             &self,
-            _path: &str,
-            _contents: &str,
+            path: &str,
+            contents: &str,
             _policy: &SandboxPolicy,
         ) -> Result<(), ExecError> {
-            Err(ExecError::Unavailable("测试不写文件".to_owned()))
+            // 本地语义：执行面路径就是宿主路径，真写到磁盘（python 进程要能读到）。
+            let path = std::path::Path::new(path);
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|err| ExecError::Unavailable(format!("建目录失败: {err}")))?;
+            }
+            tokio::fs::write(path, contents)
+                .await
+                .map_err(|err| ExecError::Unavailable(format!("写文件失败: {err}")))
+        }
+
+        async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
+            Err(ExecError::Unavailable("测试不列目录".to_owned()))
+        }
+    }
+
+    /// 假远端执行器：`host_root` → `sandbox_root` 的映射与 daytona / ssh 同语义。
+    ///
+    /// 写入的是**沙箱路径**（记录在案），宿主目录一个字节都不落——这正是远端
+    /// provider 的行为，也是 issue #158 的回归点。
+    #[derive(Debug)]
+    struct FakeRemote {
+        host_root: PathBuf,
+        sandbox_root: String,
+        writes: Mutex<Vec<(String, String)>>,
+        requests: Mutex<Vec<ExecRequest>>,
+    }
+
+    impl FakeRemote {
+        fn new(host_root: &Path, sandbox_root: impl Into<String>) -> Arc<Self> {
+            Arc::new(Self {
+                host_root: host_root.to_path_buf(),
+                sandbox_root: sandbox_root.into(),
+                writes: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn writes(&self) -> Vec<(String, String)> {
+            self.writes.lock().unwrap().clone()
+        }
+
+        fn requests(&self) -> Vec<ExecRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ExecServer for FakeRemote {
+        fn map_path(&self, host: &Path) -> Option<String> {
+            let relative = host.strip_prefix(&self.host_root).ok()?;
+            Some(sandbox_join(
+                &self.sandbox_root,
+                &relative.to_string_lossy(),
+            ))
+        }
+
+        async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+            self.requests.lock().unwrap().push(request);
+            Ok(ExecResult {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+                denial: None,
+            })
+        }
+
+        async fn read_file(
+            &self,
+            _path: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<String, ExecError> {
+            Err(ExecError::Unavailable("测试不读文件".to_owned()))
+        }
+
+        async fn write_file(
+            &self,
+            path: &str,
+            contents: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<(), ExecError> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), contents.to_owned()));
+            Ok(())
         }
 
         async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
@@ -2383,6 +2514,17 @@ mod tests {
         )
         .with_runs(Arc::clone(&fixture.runs) as Arc<dyn PtcRunStore>)
         .with_ceiling(CapabilitySet::deployment_ceiling())
+    }
+
+    /// 远端语义的实例：宿主根与沙箱根不是同一个路径（daytona / ssh）。
+    fn remote_tool(
+        server: Arc<dyn ExecServer>,
+        fixture: &Fixture,
+        sandbox_root: &str,
+    ) -> ExecuteCode {
+        ExecuteCode::new(server, fixture.root.clone(), sandbox_root)
+            .with_runs(Arc::clone(&fixture.runs) as Arc<dyn PtcRunStore>)
+            .with_ceiling(CapabilitySet::deployment_ceiling())
     }
 
     fn parse(output: &ToolOutput) -> Value {
@@ -2760,6 +2902,87 @@ print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
             request.cwd.as_deref(),
             Some(fixture.root.to_string_lossy().as_ref())
         );
+    }
+
+    /// issue #158：远端执行面下，code.py / SDK / sitecustomize / MPL 目录都经
+    /// `ExecServer::write_file` 写成**沙箱路径**；argv / cwd / env 用同一份映射推导。
+    /// 控制面宿主目录不该出现任何 PTC 文件——那正是远端沙箱找不到 code.py 的根因。
+    #[tokio::test]
+    async fn remote_execution_surface_writes_the_mapped_paths_that_argv_uses() {
+        let fixture = fixture();
+        let sandbox_root = "/home/workspace/ws";
+        let host_root = fixture.root.clone();
+        let fake = FakeRemote::new(&host_root, sandbox_root);
+        let exec = remote_tool(fake.clone(), &fixture, sandbox_root);
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": "print(1 + 1)" }))
+                .await
+                .expect("远端执行面下应执行成功"),
+        );
+
+        let run_id = body["run_id"].as_str().unwrap();
+        let code_path = format!("{sandbox_root}/.roostbot/runs/{run_id}/code.py");
+        let sdk_dir = format!("{sandbox_root}/.roostbot/sdk");
+        let writes = fake.writes();
+        let written: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+        assert!(written.contains(&code_path.as_str()), "{written:?}");
+        assert_eq!(
+            writes
+                .iter()
+                .find(|(path, _)| path == &code_path)
+                .map(|(_, contents)| contents.as_str()),
+            Some("print(1 + 1)")
+        );
+        let sdk_module = format!("{sdk_dir}/roostbot_tools.py");
+        let sitecustomize = format!("{sdk_dir}/sitecustomize.py");
+        let mpl_keep = format!("{sandbox_root}/.roostbot/mpl/.keep");
+        assert!(written.contains(&sdk_module.as_str()), "{written:?}");
+        assert!(written.contains(&sitecustomize.as_str()), "{written:?}");
+        assert!(
+            written.contains(&mpl_keep.as_str()),
+            "MPLCONFIGDIR 目录也要经执行面建出来: {written:?}"
+        );
+
+        // argv / cwd / env 与写入用的是同一份映射。
+        let request = &fake.requests()[0];
+        assert_eq!(
+            request.command.last().map(String::as_str),
+            Some(code_path.as_str())
+        );
+        assert_eq!(request.cwd.as_deref(), Some(sandbox_root));
+        assert!(
+            request.command[4].contains(&sdk_dir),
+            "{}",
+            request.command[4]
+        );
+        let home = request
+            .env
+            .iter()
+            .find(|(key, _)| key == "HOME")
+            .expect("HOME");
+        assert_eq!(home.1, sandbox_root);
+        let mpl = request
+            .env
+            .iter()
+            .find(|(key, _)| key == "MPLCONFIGDIR")
+            .expect("MPLCONFIGDIR");
+        assert_eq!(mpl.1, format!("{sandbox_root}/.roostbot/mpl"));
+
+        // 写入路径 = 宿主路径映射后的路径（与 argv 一致）。
+        let host_code = host_root.join(RUNS_DIR).join(run_id).join("code.py");
+        assert_eq!(fake.map_path(&host_code), Some(code_path));
+
+        // 远端 v1 不伪造产物清单（docs/contracts/ptc.md §6）。
+        assert_eq!(body["artifacts"].as_array().unwrap().len(), 0);
+        assert_eq!(body["artifacts_bytes"], 0);
+
+        // 控制面宿主上不该有 PTC 文件：文件全在"沙箱"侧。
+        assert!(
+            !host_root.join(STATE_DIR).exists(),
+            "控制面宿主不该有 .roostbot"
+        );
+        assert!(!host_root.join(RUNS_DIR).exists());
     }
 
     // ------------------------------------------------------------ SDK

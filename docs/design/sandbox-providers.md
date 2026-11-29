@@ -480,9 +480,9 @@ daytona 回合里，`read_file` / `write_file` / `edit_file` / `grep` / `list_di
 1. **只做上行，不做回传**：回合结束不把沙箱里的新文件下载回宿主（TODO：
    `/files/bulk-download` + 冲突策略）。因此 HTTP 文件面 / 制品 / PTC 产物对比
    暂时看不到 agent 在 daytona 沙箱里新写的文件。
-2. **`execute_code`（PTC）** 仍然把 `code.py` / SDK 写到宿主工作区后按沙箱路径
-   执行；daytona 上这些文件没有被上传，属于后续工作。`run_command` 与文件工具
-   是本 issue 的范围。
+2. **`execute_code`（PTC）** 的 `code.py` / SDK / `sitecustomize.py` / `MPLCONFIGDIR`
+   已经经执行面（`ExecServer::write_file`）写成沙箱路径，与 argv 用同一份映射
+   （issue #158）；远端 v1 不返回产物清单（见 `docs/contracts/ptc.md` §6.1）。
 3. 同步是"尽力而为的快照"，不是双向同步：宿主在回合中改文件不会实时进沙箱
    （下一次 `create` 且进程内未同步过时才会重传）。
 4. 工作区目录名会做安全字符替换（`a b` → `a_b`）；同一沙箱只装一个工作区，
