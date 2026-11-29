@@ -11,7 +11,8 @@
 > **browser-p3（本批）** 落了 WS 帧流 + 输入回传、截图轮询兜底、
 > `tools/list` 快照同步（`browser__*` 进 direct 面）、以及**真实的出口代理强制**
 > （沙箱 Chromium 的 `--proxy-server` 指向控制面代理，解析后再判、拒绝进审计）。
-> **仍未做**：`back/forward/reload` 的 MCP 动作、daytona preview relay 验证。见 §7。
+> **仍未做**：`back/forward/reload` 的 MCP 动作、daytona preview relay 实测
+> （#85：已有可复跑脚本，本环境无 Daytona 凭据，见 §9）。
 
 ---
 
@@ -401,3 +402,42 @@ REST POST .../sandbox/browser-screenshot --> 同一缓存的一帧（轮询兜�
       租约拒绝 / 别人持票 / 交还、坏票据 401、截图缓存复用与 idle、
       断开释放租约；
 - [ ] `back` / `forward` / `reload`、daytona preview relay —— 见 §7。
+
+## 9. Daytona 浏览器 preview relay（issue #85）
+
+**状态：未实测。** 本环境没有 Daytona API key、也没有可创建的真实沙箱；本 PR
+只交付可复跑的验证脚本与离线能确认的事实，不伪造日志/结论。
+
+可复跑脚本：`scripts/verify-daytona-browser-preview.sh`（创建沙箱 → 沙箱内起
+Playwright MCP + relay → 沙箱内 initialize/tools/list → 可选经 preview URL 从
+控制面主机再握手 → 输出 Markdown 报告到 `/tmp/daytona-browser-preview-report.md`）。
+
+### 离线可确认的事实
+
+| 事实 | 出处 |
+|---|---|
+| Playwright MCP 只绑容器回环 `127.0.0.1:8931` | `assets/browser/entrypoint.sh`（`--host 127.0.0.1`） |
+| relay 是 `socat 0.0.0.0:8932 → 127.0.0.1:8931`，**没有鉴权** | `entrypoint.sh` 的 `BROWSER_MCP_RELAY=1` |
+| 控制面只接受**回环**的 `ROOSTBOT_BROWSER_MCP_URL`，非回环直接报错 | `crates/roostbot-api/src/browser_mcp.rs` |
+| Daytona provider 没有 PreviewProvider；`preview()` 返回 `None` → HTTP 501 | `crates/roostbot-sandbox/src/daytona.rs` |
+
+### 由此推出的方案边界（待实测确认）
+
+1. **控制面侧隧道（推荐先试）**：运维把 Daytona 为 8932 签发的 preview URL
+   通过 `ssh -L` / socat 映射到控制面 `127.0.0.1:<port>`，再把
+   `ROOSTBOT_BROWSER_MCP_URL` 指向该回环地址。鉴权由 preview token 负责；
+   控制面不需要认识 preview 协议。
+2. **原生 signed preview 客户端**：让 `BrowserMcpConfig` 接受带 token 的
+   preview URL（新增 token 注入、TLS 校验、出口策略），属于新能力，不在本 issue。
+3. **不可行时的替代**：保留现有 MCP screenshot / WS 帧路径（`browser_frames.rs`），
+   浏览器仍跑在沙箱里；只要控制面能通过回环隧道拨到 MCP 即可，不需要把 relay
+   端口直接暴露给用户。
+
+### 实测时需要记录（脚本已覆盖）
+
+- 沙箱内 `initialize` / `tools/list` 是否成功（原始响应头 + body）；
+- 从控制面主机经 preview URL `initialize` 的 HTTP 状态与 RTT；
+- `tools/call` 的 `browser_take_screenshot` 是否返回非空 PNG；
+- 若做 WS 帧流：跨沙箱是否可达、握手耗时/丢帧。
+
+判定：以上任意一步失败，就按「仅截图」降级，不把 relay 端口方案视为通过。
