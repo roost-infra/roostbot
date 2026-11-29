@@ -124,8 +124,9 @@ returning id, thread_id, turn_id
 这是"防误杀"的配置，不是启动不变量。
 
 `ROOSTBOT_SSE_HEARTBEAT_SECS`（issue #196）不是租约的一部分：它只决定**没有帧**
-时向 SSE 广播 `heartbeat` 的间隔。心跳是**瞬时帧**（只进实时通道，不进回放缓冲 /
-保留区，复用当前 seq；见 ADR 0031）。两个心跳共用同一条 ticker（间隔取更短者），
+时向 SSE 广播 `heartbeat` 的间隔。内存后端的心跳是**瞬时帧**（只进实时通道，不进
+回放缓冲 / 保留区，复用当前 seq）；Redis / NATS 暂回落到普通帧，见 ADR 0031。
+两个心跳共用同一条 ticker（间隔取更短者），
 数据库续租仍按 `ROOSTBOT_RUN_HEARTBEAT_SECS` 节流；关闭内容心跳时 ticker 回到
 租约心跳间隔，行为与加它之前一致。反代建议见
 `docs/design/web-chat-protocol.md` §4。

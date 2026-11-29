@@ -103,9 +103,10 @@ data: {"run_id":"…","thread_id":"…","seq":N,"type":"heartbeat",
        "turn_id":"…","ts":1700000000000}
 ```
 
-- `seq` 复用最后一条真实帧的游标（还没有真实帧时为 0）：心跳是**瞬时帧**，
-  不推进 `seq`、不进回放缓冲、不占保留额度；`Last-Event-ID` 续传不会因为
-  心跳跳过真实帧，断线重连的回放里也看不到它。
+- `seq` 复用最后一条真实帧的游标（还没有真实帧时为 0）：内存后端的心跳是
+  **瞬时帧**，不推进 `seq`、不进回放缓冲、不占保留额度；`Last-Event-ID` 续传
+  不会因为心跳跳过真实帧，断线重连的回放里也看不到它。Redis / NATS 后端暂回落到
+  普通帧（`emit_transient` 的默认实现），心跳仍会占 `seq` 并进入回放（ADR 0031）。
 - 前端投影把 `heartbeat` 当**未知通知**忽略（`projectFrame` 的 `default` → `[]`），
   不会渲染成消息；字节到达会喂 `watchStreamSilence`，所以长调用不会被误判成断流。
 - 关掉心跳（`ROOSTBOT_SSE_HEARTBEAT_SECS=0`）时行为与加这一帧之前完全一致：
