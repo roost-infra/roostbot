@@ -142,6 +142,11 @@
    - 系统提示成为**会话级**内容（线程创建时写一次，`ItemKind::SystemMessage` 或线程设置），投影时置于最前；
    - 技能清单**变化时追加**一条 in-history system 消息（内容 = 纯函数渲染，变化才追加）；
    - 断言：同一线程后续回合的 `[system][tools][messages…]` 前缀逐字节不变。
+   - **追加而不是改写**也适用于"每回合都会变的事实"：当前时间戳不进头部（写进去
+     hash 每回合都变，等于每回合把整条 system 重追加一遍），而是单独追加一条以
+     `[System context update]` 开头的 system（issue #188、ADR 0030）。该标记在
+     `roostbot_agent::prefix_diag::EPHEMERAL_MARKERS` 里，前缀诊断不会把它算成
+     稳定前缀。
 
 2. **压缩复用热前缀**
    - `CompactionRequest` 携带"当前会话的 system 与 tools"；

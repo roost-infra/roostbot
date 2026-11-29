@@ -339,6 +339,23 @@ fn system_messages(view: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// **会话级** system 的正文：排除每回合的 `[System context update]` 时间戳
+/// （issue #188）。头部不变量（只写一次、不因身份变化以外的原因追加）只看这一层。
+fn session_systems(view: &Value) -> Vec<String> {
+    system_messages(view)
+        .into_iter()
+        .filter(|text| !text.starts_with(roostbot_api::runtime_context::STAMP_MARKER))
+        .collect()
+}
+
+/// 每回合的 `[System context update]` 时间戳（按 seq 顺序）。
+fn turn_stamps(view: &Value) -> Vec<String> {
+    system_messages(view)
+        .into_iter()
+        .filter(|text| text.starts_with(roostbot_api::runtime_context::STAMP_MARKER))
+        .collect()
+}
+
 // ------------------------------------------------------------------ 表与视图
 
 /// 建 bot 时的新字段全部落库、全部回显；响应里没有内部列。
@@ -673,7 +690,7 @@ async fn thread_system_message_exposes_the_bot_identity() {
     let (status, view) = harness.get_thread(ALICE, thread).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["thread"]["bot_id"], bot_id.to_string(), "线程带身份");
-    let first = system_messages(&view);
+    let first = session_systems(&view);
     assert_eq!(first.len(), 1, "同一身份只写一条会话 system");
     assert!(
         first[0].starts_with(&roostbot_api::system_prompt::base()),
@@ -692,9 +709,22 @@ async fn thread_system_message_exposes_the_bot_identity() {
     harness.wait_idle(thread).await;
     let (_, view) = harness.get_thread(ALICE, thread).await;
     assert_eq!(
-        system_messages(&view),
+        session_systems(&view),
         first,
         "两次请求的会话 system 必须逐字节相同"
+    );
+    // issue #188：每回合的绝对时间走单独的 `[System context update]`，不进头部。
+    let stamps = turn_stamps(&view);
+    assert!(!stamps.is_empty(), "回合 system 里必须有当前时间");
+    assert!(stamps[0].contains("当前时间："), "{}", stamps[0]);
+    assert!(
+        stamps[0].contains("UTC"),
+        "没有设置时区时诚实写 UTC: {}",
+        stamps[0]
+    );
+    assert!(
+        first[0].contains(roostbot_api::runtime_context::STAMP_MARKER),
+        "稳定段要告诉模型去哪里看当前时间"
     );
 
     // 改 persona：下一回合只追加一条，旧头部逐字节不动（T8b）。
@@ -711,7 +741,7 @@ async fn thread_system_message_exposes_the_bot_identity() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body:?}");
     harness.wait_idle(thread).await;
     let (_, view) = harness.get_thread(ALICE, thread).await;
-    let changed = system_messages(&view);
+    let changed = session_systems(&view);
     assert_eq!(changed.len(), 2, "persona 变化只追加一条");
     assert_eq!(changed[0], first[0], "会话头部不能被改写");
     assert!(changed[1].contains("现在只做执行。"), "{}", changed[1]);
@@ -732,7 +762,7 @@ async fn legacy_thread_system_has_no_identity_section() {
 
     let (status, view) = harness.get_thread(ALICE, thread).await;
     assert_eq!(status, StatusCode::OK);
-    let system = system_messages(&view);
+    let system = session_systems(&view);
     assert_eq!(system.len(), 1);
     assert!(
         system[0].starts_with(&roostbot_api::system_prompt::base()),

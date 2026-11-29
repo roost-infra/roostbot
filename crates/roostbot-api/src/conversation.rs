@@ -162,8 +162,9 @@ pub(crate) async fn record_thread_event(
 /// - Bot 身份、投资画像与技能清单更新必须排在本轮 user 之前，否则下一轮投影会
 ///   把更新挪到 user 之后，"第二回合以上一回合为前缀"就断了。
 ///
-/// 正文顺序固定为 **基础提示 → Bot 身份 → 投资画像 → 技能清单**（见
-/// [`crate::system_prompt::render_with_profile`]）。身份段来自这一轮命中的
+/// 正文顺序固定为 **基础提示 → 记忆规则 → 引用/输出规则 → 运行时上下文 →
+/// Bot 身份 → 投资画像 → 技能清单**（见
+/// [`crate::system_prompt::render_session`]）。身份段来自这一轮命中的
 /// `bot`；`None`（legacy 线程）不注入空段。
 ///
 /// 行为（字段语义）：`ThreadSettings.skills_hash` 名字沿用历史，但 hash 的
@@ -178,6 +179,9 @@ pub(crate) async fn record_thread_event(
 ///
 /// 尽力而为：读线程 / 工作区 / 偏好、物化、写库任何一步失败都只记日志，不拦
 /// 回合；偏好读失败时**整轮跳过**，不能把"读不到"当成"用户没有设置"写进历史。
+///
+/// 技能清单算不出来时（没有工作区 / 工作区读不到）**不写稳定段**，但每回合的
+/// 时间戳照写——它独立于清单，也不声称任何关于技能的事实。
 ///
 /// 返回值是**本回合可用技能名**（小写规范名，去重排序），给读触发中间件当
 /// "已知技能"集合用（issue #92）：读到不在清单里的名字不记录。只有"确实算出了
@@ -200,38 +204,77 @@ pub(crate) async fn sync_session_system(
     let thread = thread.as_ref()?;
     let bot_owner = bot.map(|bot| bot.user_id.clone());
     let whitelist = bot.map(|bot| bot.skills.clone()).unwrap_or_default();
-    // `None` = 没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
-    let entries = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await?;
+    // 技能清单与偏好互不依赖：各算一次，缺哪个就跳过哪一部分。
+    // `None` = 清单没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
+    let entries = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await;
+    // 用户偏好读**一次**：投资画像（issue #26）与时区（issue #188）都从这里来。
+    // 没设置 → 空对象；读失败 → 本轮不写稳定段（避免把存储抖动变成一条
+    // "没有画像 / 没有时区"的头部）。
+    let preferences = match session_preferences(state, thread_id).await {
+        Ok(preferences) => Some(preferences),
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读用户偏好失败，本回合跳过会话 system");
+            None
+        }
+    };
+    // 时区在头部与时间戳里必须一致，所以只在这里校验一次（非法值当作没设置）。
+    let timezone = preferences.as_ref().and_then(|payload| {
+        crate::runtime_context::normalize_timezone(crate::routes::users::preference_text(
+            payload, "timezone",
+        ))
+    });
+    let Some(entries) = entries else {
+        // 清单算不出来：稳定段与技能名都不写（不把"读不到"写成"没有技能"），
+        // 但**每回合的时间戳照写**——它是独立于技能清单的时间事实。
+        if preferences.is_some() {
+            append_turn_stamp(state, thread_id, turn_id, run_id, timezone.as_deref()).await;
+        }
+        return None;
+    };
     // 读触发校验集合：清单里有的名字才允许记录（未知 / 停用 / 被白名单排除的不记）。
-    // 先算出来再读画像：画像读失败只是不写 system，不影响这一轮"哪些技能可用"。
     let mut known: Vec<String> = entries
         .iter()
         .map(|entry| entry.name.to_lowercase())
         .collect();
     known.sort();
     known.dedup();
-    // 用户投资画像：线程 owner 的偏好。没设置 → `None`，不注入空小节；
-    // 读失败 → 本轮不写 system（避免把存储抖动变成一条"没有画像"的头部）。
-    let profile = match session_profile(state, thread_id).await {
-        Ok(profile) => profile,
+    let Some(preferences) = preferences else {
+        // 偏好读失败：连画像/时区都不写，但"这一轮哪些技能可用"仍然可信。
+        return Some(known);
+    };
+    let profile = crate::investing_profile::render(&preferences);
+    // 运行时上下文稳定段（issue #188）：工作区 / 时区与相对日期规则 / 记忆索引 /
+    // 任务目录。**绝对时间不在这一段**（见 `crate::runtime_context` 的模块文档）。
+    let runtime = match session_runtime_context(state, thread, bot, timezone.as_deref()).await {
+        Ok(runtime) => runtime,
         Err(err) => {
-            tracing::warn!(%thread_id, error = %err, "读用户偏好失败，本回合跳过会话 system");
+            tracing::warn!(%thread_id, error = %err, "读工作区失败，本回合跳过会话 system");
             return Some(known);
         }
     };
-    // 会话 system = **基础提示 + Bot 身份 + 投资画像 + 技能清单**（一条）。
+    // 会话 system = **基础提示 + Bot 身份 + 画像 + 运行时上下文 + 技能清单**（一条）。
     // 身份段让模型知道"这一轮以谁的名义说话"（issue #57）；没有 bot 的 legacy
     // 线程保持旧字节（不注入空段）。persona 变化走下面的整条 system 比较：
     // 头部永不改写，只在历史里追加。
     let identity = bot.map(crate::system_prompt::BotIdentity::from_bot);
     let skills = crate::skills_prompt::render_skills_prompt(&entries);
-    let rendered = std::sync::Arc::new(crate::system_prompt::render_with_profile(
+    let rendered = std::sync::Arc::new(crate::system_prompt::render_session(
         identity,
         profile.as_deref(),
+        runtime.as_deref(),
         skills.as_deref(),
     ));
-    // 单条查询，不读整条线程：这里只要"上一次注入的 system 正文"。
-    let last_injected = match state.stores.thread.last_system_message(thread_id).await {
+    // 单条查询，不读整条线程：这里只要"上一次注入的**稳定段**正文"。
+    //
+    // 跳过 `[System context update]` 时间戳：它也是 system_message，但不是"上一份
+    // 注入正文"。若把它当兜底（`skills_hash` 写失败时的那条路），下一回合会以为
+    // 头部变了，把整条稳定段重复追加一次。
+    let last_injected = match state
+        .stores
+        .thread
+        .last_system_message(thread_id, Some(crate::runtime_context::STAMP_MARKER))
+        .await
+    {
         Ok(text) => text,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读上次会话 system 失败，按 hash 判断");
@@ -239,19 +282,87 @@ pub(crate) async fn sync_session_system(
         }
     };
     let previous_hash = thread.settings.skills_hash.as_deref();
-    let Some(text) = crate::skills_prompt::skills_append(
+    // 稳定段没变时**不能提前 return**：本回合的时间戳还要写（它不受 hash 门控）。
+    let stable = crate::skills_prompt::skills_append(
         previous_hash,
         last_injected.as_deref(),
         Some(rendered.as_str()),
-    ) else {
-        return Some(known);
+    );
+    if let Some(text) = stable {
+        let item = Item {
+            seq: None,
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            kind: ItemKind::SystemMessage { text: text.clone() },
+        };
+        if let Err(err) = state
+            .stores
+            .thread
+            .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
+            .await
+        {
+            tracing::warn!(%thread_id, error = %err, "会话 system 落库失败，本回合不注入");
+            return Some(known);
+        }
+        if let Err(err) = state
+            .stores
+            .thread
+            .set_skills_hash(thread_id, &crate::skills_prompt::content_hash(&text))
+            .await
+        {
+            // 失败不致命：下一回合靠"最后一条 system 文本"的兜底比较，不会重复追加。
+            tracing::warn!(%thread_id, error = %err, "会话 system hash 写入失败（用文本兜底）");
+        }
+    }
+    append_turn_stamp(state, thread_id, turn_id, run_id, timezone.as_deref()).await;
+    Some(known)
+}
+
+/// 每回合的**绝对时间戳**（issue #188：回合 system 里要有当前时间/时区）。
+///
+/// 为什么单独一条、而不是并进稳定段：稳定段被 `skills_hash` 门控，把"22:18"
+/// 放进去就等于每回合把整条 system 重新追加一遍。单独追加一条小的
+/// `[System context update]` 既满足"每回合都有当前时间"，也保住"内容没变就一个
+/// 字节都不追加"（前缀缓存）。标记已在 `prefix_diag::EPHEMERAL_MARKERS` 里，
+/// 前缀诊断不会把它算进稳定前缀。
+///
+/// 同一分钟内的重试（同一时刻的时间戳）不重复写：与**含时间戳**的最后一条
+/// system 逐字节比较。它也因此与"本回合是否追加了稳定段"无关——刚追加的稳定段
+/// 一定不等于时间戳。
+///
+/// 单独一个函数还有一个原因：技能清单算不出来时（没有工作区 / 工作区读不到）
+/// 稳定段跳过，但**时间戳照写**——它不依赖清单，也不声称任何关于技能的事实。
+async fn append_turn_stamp(
+    state: &AppState,
+    thread_id: ThreadId,
+    turn_id: TurnId,
+    run_id: RunId,
+    timezone: Option<&str>,
+) {
+    let (zone, local) = crate::runtime_context::localize(chrono::Utc::now(), timezone);
+    let stamp = crate::runtime_context::render_turn_stamp(local, &zone);
+    let same_as_last = match state
+        .stores
+        .thread
+        .last_system_message(thread_id, None)
+        .await
+    {
+        Ok(text) => text.as_deref() == Some(stamp.as_str()),
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "读最后一条 system 失败，按需写入时间戳");
+            false
+        }
     };
+    if same_as_last {
+        return;
+    }
     let item = Item {
         seq: None,
         id: ItemId::now(),
         turn_id,
         status: ItemStatus::Completed,
-        kind: ItemKind::SystemMessage { text: text.clone() },
+        kind: ItemKind::SystemMessage { text: stamp },
     };
     if let Err(err) = state
         .stores
@@ -259,34 +370,164 @@ pub(crate) async fn sync_session_system(
         .append(thread_id, ThreadEvent::ItemUpserted { run_id, item })
         .await
     {
-        tracing::warn!(%thread_id, error = %err, "会话 system 落库失败，本回合不注入");
-        return Some(known);
+        tracing::warn!(%thread_id, error = %err, "本回合时间戳落库失败（本回合没有当前时间）");
     }
-    if let Err(err) = state
-        .stores
-        .thread
-        .set_skills_hash(thread_id, &crate::skills_prompt::content_hash(&text))
-        .await
-    {
-        // 失败不致命：下一回合靠"最后一条 system 文本"的兜底比较，不会重复追加。
-        tracing::warn!(%thread_id, error = %err, "会话 system hash 写入失败（用文本兜底）");
-    }
-    Some(known)
 }
 
-/// 线程 owner 的投资画像小节；没设置 / 没有 owner 返回 `None`。
+/// 线程 owner 的偏好原文（投资画像 + 时区都从这里渲染）。
 ///
-/// 读偏好失败向上抛：调用方要区分"用户没设置"（正常，`None`）与"存储读不到"
-/// （异常，整轮跳过），否则一次抖动会追加一条错误的"无画像"头部。
-async fn session_profile(
+/// 读失败向上抛：调用方要区分"用户没设置"（正常，空对象）与"存储读不到"
+/// （异常，整轮跳过），否则一次抖动会追加一条错误的"无画像 / 无时区"头部。
+async fn session_preferences(
     state: &AppState,
     thread_id: ThreadId,
-) -> Result<Option<String>, roostbot_store::StoreError> {
+) -> Result<serde_json::Value, roostbot_store::StoreError> {
     let Some(user_id) = state.stores.thread.owner(thread_id).await? else {
-        return Ok(None);
+        return Ok(serde_json::Value::Object(serde_json::Map::new()));
     };
-    let payload = state.stores.user.get_preferences(&user_id).await?;
-    Ok(crate::investing_profile::render(&payload))
+    state.stores.user.get_preferences(&user_id).await
+}
+
+/// 运行时上下文的**稳定段**（issue #188）= 工作区 + 时区规则 + 记忆索引 + 任务目录。
+///
+/// 只有"读工作区"会向上抛（与 `turn_skill_prompt` 同一条语义：读不到工作区本回合
+/// 不写 system）；索引文件读失败只记日志并**跳过那一层**——那不是"这层没有记忆"，
+/// 只是这次没注进去，下一回合会再试。
+///
+/// 记忆根与 HTTP 面（`routes::memory::tier_fs`）同一份解析：用户层 =
+/// `MemoryStore::user_root(owner)`（挂载点 `.agents/user`），工作区层 =
+/// `MemoryStore::workspace_root(工作区根)`（挂载点 `.agents/workspace`）。
+/// 归属身份与文件工具一致：这一轮 bot 的主人优先，没有身份才是工作区主人。
+async fn session_runtime_context(
+    state: &AppState,
+    thread: &roostbot_protocol::Thread,
+    bot: Option<&Bot>,
+    timezone: Option<&str>,
+) -> Result<Option<String>, roostbot_store::StoreError> {
+    let thread_id = thread.id;
+    let Some(workspace) = state.stores.workspace.get(thread.workspace_id).await? else {
+        // 没有工作区（房间回合等没有工作区上下文的路径）：只留时钟与任务目录。
+        return Ok(crate::runtime_context::render(
+            &crate::runtime_context::RuntimeContext {
+                workspace: None,
+                timezone,
+                memory: Vec::new(),
+                scratchpad: true,
+            },
+        ));
+    };
+    let root = state.workspace_root(&workspace);
+    // 命令的默认工作目录：local 是宿主路径，容器是挂载点（与 `run_command` 同一份解析）。
+    let cwd = match state.sandbox.as_ref() {
+        Some(provider) => crate::sandbox::default_cwd(provider.kind(), &root),
+        None => root.to_string_lossy().into_owned(),
+    };
+    // 记忆索引：**只读 `memory.md` 这个索引文件**，细节文件永远不自动读。
+    let owner = bot.map_or_else(|| workspace.owner_id.clone(), |bot| bot.user_id.clone());
+    let scopes = crate::bot_resolver::memory_scopes(bot);
+    let allows = |scope: &str| scopes.is_empty() || scopes.iter().any(|item| item == scope);
+    let mut memory = Vec::new();
+    if allows("user") {
+        let tier = state.stores.memory.user_root(&owner);
+        if let Some(index) = read_memory_index(
+            thread_id,
+            &[
+                (
+                    crate::runtime_context::USER_MEMORY_INDEX,
+                    tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
+                    tier.clone(),
+                ),
+                (
+                    crate::runtime_context::USER_MEMORY_INDEX_NESTED,
+                    tier.join(format!(
+                        "memory/{}",
+                        crate::runtime_context::MEMORY_INDEX_FILE
+                    )),
+                    tier.clone(),
+                ),
+            ],
+            "跨工作区的用户级",
+        ) {
+            memory.push(index);
+        }
+    }
+    if allows("workspace") {
+        let tier = state.stores.memory.workspace_root(&root);
+        if let Some(index) = read_memory_index(
+            thread_id,
+            &[
+                (
+                    crate::runtime_context::WORKSPACE_MEMORY_INDEX,
+                    tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
+                    tier.clone(),
+                ),
+                (
+                    crate::runtime_context::WORKSPACE_MEMORY_INDEX_NESTED,
+                    tier.join(format!(
+                        "memory/{}",
+                        crate::runtime_context::MEMORY_INDEX_FILE
+                    )),
+                    tier.clone(),
+                ),
+                // dsalpa 布局（issue #188 原文点名的那条）：它挂在**工作区根**下，
+                // 所以越界检查用工作区根；注入范围仍跟 `workspace` scope。
+                (
+                    crate::runtime_context::WORKSPACE_MEMORY_INDEX_DSALPHA,
+                    root.join(format!(
+                        ".agents/memory/{}",
+                        crate::runtime_context::MEMORY_INDEX_FILE
+                    )),
+                    root.clone(),
+                ),
+            ],
+            "当前工作区",
+        ) {
+            memory.push(index);
+        }
+    }
+    Ok(crate::runtime_context::render(
+        &crate::runtime_context::RuntimeContext {
+            workspace: Some(crate::runtime_context::WorkspaceContext {
+                name: &workspace.name,
+                description: workspace.description.as_deref().unwrap_or_default(),
+                root: &cwd,
+            }),
+            timezone,
+            memory,
+            scratchpad: true,
+        },
+    ))
+}
+
+/// 按候选顺序读一层记忆索引：命中**第一个存在且有内容**的文件。
+///
+/// 读失败（权限 / IO）⇒ `None` 并记日志：这一层本回合不注入，但绝不写成
+/// "没有记忆"——`unavailable` 与 `empty` 不能折成同一个值。
+fn read_memory_index(
+    thread_id: ThreadId,
+    candidates: &[(&'static str, std::path::PathBuf, std::path::PathBuf)],
+    label: &'static str,
+) -> Option<crate::runtime_context::MemoryIndex> {
+    for (display, path, root) in candidates {
+        match crate::runtime_context::read_index(root, path) {
+            Ok(Some(content)) => {
+                return Some(crate::runtime_context::MemoryIndex::at(
+                    display, label, content,
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    %thread_id,
+                    path = %path.display(),
+                    error = %err,
+                    "读记忆索引失败，本回合跳过这一层"
+                );
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// 读历史：读 items → 投影成模型消息。
@@ -1716,8 +1957,29 @@ mod tests {
         assert_eq!(requests[0].system, requests[1].system);
     }
 
+    /// 线程里**会话级** system 的正文（按写入顺序）。
+    ///
+    /// 每回合的 `[System context update]` 时间戳（issue #188）不算：它是每回合
+    /// 一条的临时事实，不属于"会话头部"。「头部不变」的不变量只看这个集合。
+    async fn session_items(store: &MemoryThreadStore, thread_id: ThreadId) -> Vec<String> {
+        all_system_items(store, thread_id)
+            .await
+            .into_iter()
+            .filter(|text| !text.starts_with(crate::runtime_context::STAMP_MARKER))
+            .collect()
+    }
+
+    /// 线程里每回合的 `[System context update]` 时间戳（按写入顺序）。
+    async fn turn_stamps(store: &MemoryThreadStore, thread_id: ThreadId) -> Vec<String> {
+        all_system_items(store, thread_id)
+            .await
+            .into_iter()
+            .filter(|text| text.starts_with(crate::runtime_context::STAMP_MARKER))
+            .collect()
+    }
+
     /// 线程里所有 `system_message` 的正文（按写入顺序）。
-    async fn system_items(store: &MemoryThreadStore, thread_id: ThreadId) -> Vec<String> {
+    async fn all_system_items(store: &MemoryThreadStore, thread_id: ThreadId) -> Vec<String> {
         store
             .load(thread_id)
             .await
@@ -1800,7 +2062,7 @@ mod tests {
 
         // 第一回合：写会话级头部（一次）。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let first = system_items(&store, thread_id).await;
+        let first = session_items(&store, thread_id).await;
         assert_eq!(first.len(), 1, "会话级 system 只写一次");
         assert!(first[0].contains("- **review**"), "清单进了系统提示");
         let stored = store.load(thread_id).await.expect("读线程");
@@ -1816,7 +2078,7 @@ mod tests {
 
         // 第二回合：清单没变 → 不追加、不写库。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        assert_eq!(system_items(&store, thread_id).await, first);
+        assert_eq!(session_items(&store, thread_id).await, first);
 
         // 清单变化 → 恰好追加一条；历史里的第一条仍然是会话级头部。
         state
@@ -1826,14 +2088,14 @@ mod tests {
             .await
             .expect("加技能");
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let changed = system_items(&store, thread_id).await;
+        let changed = session_items(&store, thread_id).await;
         assert_eq!(changed.len(), 2, "变化只追加一条");
         assert_eq!(changed[0], first[0], "会话级头部不能被改写");
         assert!(changed[1].contains("- **deploy**"), "追加的是新清单");
 
         // 第三回合：又没变 → 仍然只有两条。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        assert_eq!(system_items(&store, thread_id).await, changed);
+        assert_eq!(session_items(&store, thread_id).await, changed);
 
         // 投影：头部在最前、旧清单位于历史中的追加位置。
         let projected = HistoryProjection::project(
@@ -1842,12 +2104,23 @@ mod tests {
         );
         assert_eq!(projected[0].role, roostbot_agent::Role::System);
         assert_eq!(projected[0].content, changed[0]);
+        // 只数**会话级** system：每回合的 `[System context update]` 时间戳不是头部。
         assert_eq!(
             projected
                 .iter()
                 .filter(|message| message.role == roostbot_agent::Role::System)
+                .filter(|message| !message
+                    .content
+                    .starts_with(crate::runtime_context::STAMP_MARKER))
                 .count(),
             2
+        );
+        // 时间戳确实进了请求上下文（每回合一条，或同一分钟内的重试合并）。
+        assert!(
+            projected.iter().any(|message| message
+                .content
+                .starts_with(crate::runtime_context::STAMP_MARKER)),
+            "回合 system 里必须有当前时间: {projected:?}"
         );
     }
 
@@ -1898,7 +2171,7 @@ mod tests {
             .await
             .expect("算出本回合可用技能名");
         assert!(known.iter().any(|name| name == "demo"), "{known:?}");
-        let first = system_items(&store, thread_id).await;
+        let first = session_items(&store, thread_id).await;
         assert_eq!(first.len(), 1);
         assert!(
             first[0].contains("- **demo**"),
@@ -1914,7 +2187,7 @@ mod tests {
             .expect("记录已加载");
 
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let after = system_items(&store, thread_id).await;
+        let after = session_items(&store, thread_id).await;
         assert_eq!(after.len(), 2, "标注变化只追加一条");
         assert_eq!(after[0], first[0], "会话级头部不能被改写");
         assert!(
@@ -1925,7 +2198,7 @@ mod tests {
 
         // 内容没再变 → 不重复追加。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        assert_eq!(system_items(&store, thread_id).await, after);
+        assert_eq!(session_items(&store, thread_id).await, after);
     }
 
     /// issue #92 验收：回合内 `read_file` 读到 `.agents/skills/demo/SKILL.md`
@@ -1982,7 +2255,7 @@ mod tests {
 
         // 下一回合：清单里标「已加载」（正文不重复注入，仍在上一轮 tool result 里）。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let systems = system_items(&store, thread_id).await;
+        let systems = session_items(&store, thread_id).await;
         assert!(
             systems
                 .last()
@@ -2025,7 +2298,7 @@ mod tests {
             .expect("建线程");
 
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let items = system_items(&store, thread_id).await;
+        let items = session_items(&store, thread_id).await;
         assert_eq!(items.len(), 1, "会话级 system 只写一次");
         let text = &items[0];
         assert!(
@@ -2115,7 +2388,7 @@ mod tests {
             .expect("建同名用户技能");
 
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let items = system_items(&store, thread_id).await;
+        let items = session_items(&store, thread_id).await;
         let text = &items[0];
         assert!(
             text.contains("### Your skills\n- **market-watch**: 用户自己的盘面监视"),
@@ -2203,7 +2476,7 @@ mod tests {
 
         // 没设置：头部是基础提示 + 技能清单（平台内置恒在），没有空画像小节。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let first = system_items(&store, thread_id).await;
+        let first = session_items(&store, thread_id).await;
         assert_eq!(first.len(), 1);
         assert!(first[0].starts_with(&crate::system_prompt::base()));
         assert!(
@@ -2234,7 +2507,7 @@ mod tests {
             .await
             .expect("写偏好");
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let injected = system_items(&store, thread_id).await;
+        let injected = session_items(&store, thread_id).await;
         assert_eq!(injected.len(), 2, "画像变化只追加一条");
         assert_eq!(injected[0], first[0], "会话头部不能被改写");
         assert!(injected[1].contains("- 风险偏好：稳健"), "{}", injected[1]);
@@ -2243,7 +2516,7 @@ mod tests {
 
         // 同一份偏好：不追加——两次请求的 system 逐字节相同。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        assert_eq!(system_items(&store, thread_id).await, injected);
+        assert_eq!(session_items(&store, thread_id).await, injected);
 
         // 改风险偏好：追加第三条，旧的两条保持原样。
         state
@@ -2258,7 +2531,7 @@ mod tests {
             .await
             .expect("改偏好");
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let changed = system_items(&store, thread_id).await;
+        let changed = session_items(&store, thread_id).await;
         assert_eq!(changed.len(), 3, "改偏好只追加一条");
         assert_eq!(&changed[..2], &injected[..], "历史 system 不能被改写");
         assert!(changed[2].contains("- 风险偏好：激进"), "{}", changed[2]);
@@ -2276,6 +2549,222 @@ mod tests {
                 .any(|message| message.content.contains("- 风险偏好：激进")),
             "最新偏好必须在投影里"
         );
+    }
+
+    /// issue #188：运行时上下文进会话头部（工作区 / 时区与规则 / 记忆索引 / 任务目录），
+    /// 而**每回合的绝对时间单独追加**一条 `[System context update]`。
+    ///
+    /// 验收：
+    /// 1. 头部出现工作区（名称/描述/根目录）、时区与相对日期规则、两层 `memory.md`
+    ///    的正文（细节文件不读）、任务目录约定；
+    /// 2. 什么都没变 → 头部逐字节不变、不追加（前缀缓存）；
+    /// 3. 改工作区描述 → 只追加一条新头部，旧头部字节不动；
+    /// 4. 绝对时间**不在**稳定段里（否则 hash 每回合都变）。
+    #[tokio::test]
+    async fn runtime_context_lands_in_the_session_head() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let mut workspace = home_workspace(&state, "user-a");
+        workspace.description = Some("看美股与中概".to_owned());
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        state
+            .stores
+            .user
+            .get_or_create("user-a")
+            .await
+            .expect("建用户");
+        state
+            .stores
+            .user
+            .put_preferences(
+                "user-a",
+                &serde_json::json!({ "timezone": "Asia/Shanghai" }),
+            )
+            .await
+            .expect("写时区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        // 两层记忆索引：只写索引文件，细节文件（details/*.md）不写——注入器不许读它。
+        let user_root = state.stores.memory.user_root("user-a");
+        std::fs::create_dir_all(&user_root).expect("建用户记忆根");
+        std::fs::write(
+            user_root.join(crate::runtime_context::MEMORY_INDEX_FILE),
+            "- 长期偏好 → details/pref.md\n",
+        )
+        .expect("写用户索引");
+        let ws_tier = state
+            .stores
+            .memory
+            .workspace_root(&state.workspace_root(&workspace));
+        std::fs::create_dir_all(&ws_tier).expect("建工作区记忆根");
+        std::fs::write(
+            ws_tier.join(crate::runtime_context::MEMORY_INDEX_FILE),
+            "- 本工作区结论 → details/ws.md\n",
+        )
+        .expect("写工作区索引");
+
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let first = session_items(&store, thread_id).await;
+        assert_eq!(first.len(), 1, "会话 system 只写一次");
+        let head = &first[0];
+        assert!(head.starts_with(&crate::system_prompt::base()));
+        assert!(head.contains("## 当前工作区"), "{head}");
+        assert!(head.contains("- 名称：home"), "{head}");
+        assert!(
+            head.contains("- 描述：看美股与中概"),
+            "工作区描述要进头部: {head}"
+        );
+        assert!(head.contains("- 根目录：`"), "工作区根路径要进头部: {head}");
+        assert!(head.contains("## 时间与时区"), "{head}");
+        assert!(head.contains("用户时区：Asia/Shanghai"), "{head}");
+        assert!(
+            head.contains("换算成绝对日期"),
+            "相对日期规则必须在: {head}"
+        );
+        assert!(head.contains("## 记忆索引"), "{head}");
+        assert!(
+            head.contains(crate::runtime_context::USER_MEMORY_INDEX),
+            "用户级索引要进头部: {head}"
+        );
+        assert!(head.contains("- 长期偏好 → details/pref.md"), "{head}");
+        assert!(
+            head.contains(crate::runtime_context::WORKSPACE_MEMORY_INDEX),
+            "工作区级索引要进头部: {head}"
+        );
+        assert!(head.contains("- 本工作区结论 → details/ws.md"), "{head}");
+        assert!(head.contains("## 任务目录"), "{head}");
+        assert!(
+            !head.contains("当前时间："),
+            "绝对时间不能进稳定段（否则 hash 每回合都变）: {head}"
+        );
+
+        // 每回合的时间戳：单独一条，带当前时间与时区。
+        let stamps = turn_stamps(&store, thread_id).await;
+        assert_eq!(stamps.len(), 1, "第一回合一条时间戳");
+        assert!(stamps[0].starts_with(crate::runtime_context::STAMP_MARKER));
+        assert!(stamps[0].contains("当前时间："), "{}", stamps[0]);
+        assert!(stamps[0].contains("Asia/Shanghai"), "{}", stamps[0]);
+        assert!(stamps[0].contains("UTC+08:00"), "{}", stamps[0]);
+
+        // 什么都没变：头部逐字节不变，不追加。
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        assert_eq!(session_items(&store, thread_id).await, first);
+
+        // 改工作区描述：只追加一条，旧头部保持原样。
+        let mut described = workspace.clone();
+        described.description = Some("只看港股".to_owned());
+        state
+            .stores
+            .workspace
+            .update(described)
+            .await
+            .expect("改工作区描述");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let changed = session_items(&store, thread_id).await;
+        assert_eq!(changed.len(), 2, "描述变化只追加一条");
+        assert_eq!(changed[0], first[0], "历史头部不能被改写");
+        assert!(changed[1].contains("- 描述：只看港股"), "{}", changed[1]);
+
+        // 记忆索引清空：整段消失（不留空标题）。
+        std::fs::remove_file(user_root.join(crate::runtime_context::MEMORY_INDEX_FILE))
+            .expect("删用户索引");
+        std::fs::remove_file(ws_tier.join(crate::runtime_context::MEMORY_INDEX_FILE))
+            .expect("删工作区索引");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let cleared = session_items(&store, thread_id).await;
+        assert_eq!(cleared.len(), 3, "索引变化只追加一条");
+        assert!(
+            !cleared[2].contains("## 记忆索引"),
+            "没有索引时整段不写: {}",
+            cleared[2]
+        );
+
+        // issue #188 原文还点名 `.agents/memory/memory.md`（dsalpha 布局，挂在
+        // 工作区根下）：两种挂载形态都没有时按候选顺序读到它，并注入真正读到的路径。
+        let dsalpa = state.workspace_root(&workspace).join(".agents/memory");
+        std::fs::create_dir_all(&dsalpa).expect("建 dsalpa 记忆目录");
+        std::fs::write(
+            dsalpa.join(crate::runtime_context::MEMORY_INDEX_FILE),
+            "- dsalpa 索引 → d.md\n",
+        )
+        .expect("写 dsalpa 索引");
+        sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        let with_dsalpa = session_items(&store, thread_id).await;
+        assert_eq!(with_dsalpa.len(), 4, "索引变化只追加一条");
+        assert!(
+            with_dsalpa[3].contains(crate::runtime_context::WORKSPACE_MEMORY_INDEX_DSALPHA),
+            "注入的是真正读到的那条路径: {}",
+            with_dsalpa[3]
+        );
+        assert!(
+            with_dsalpa[3].contains("- dsalpa 索引 → d.md"),
+            "{}",
+            with_dsalpa[3]
+        );
+    }
+
+    /// issue #188：没有工作区（房间回合等）时稳定段写不了，但每回合的时间戳照写。
+    #[tokio::test]
+    async fn turn_stamp_is_written_even_without_a_workspace() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        state
+            .stores
+            .user
+            .get_or_create("user-a")
+            .await
+            .expect("建用户");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    // 指向一个不存在的工作区：`turn_skill_prompt` 因此算不出清单。
+                    workspace_id: roostbot_core::WorkspaceId::now(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        let known = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
+        assert!(known.is_none(), "清单算不出来 → 技能名未知");
+        assert!(
+            session_items(&store, thread_id).await.is_empty(),
+            "工作区读不到时不写稳定段（不把读不到写成没有技能）"
+        );
+        let stamps = turn_stamps(&store, thread_id).await;
+        assert_eq!(stamps.len(), 1, "时间戳仍然要写");
+        assert!(stamps[0].contains("当前时间："), "{}", stamps[0]);
     }
 
     /// issue #57：bot 身份进会话 system，顺序在基础提示之后、投资画像之前；
@@ -2320,7 +2809,7 @@ mod tests {
         //    基础提示之后，所以这里只比头部 / 身份段，不比整段字节）。
         //    平台技能清单在物化之后恒有。
         let _ = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
-        let legacy = system_items(&store, thread_id).await;
+        let legacy = session_items(&store, thread_id).await;
         assert_eq!(legacy.len(), 1);
         assert!(
             legacy[0].starts_with(&crate::system_prompt::base()),
@@ -2336,7 +2825,7 @@ mod tests {
         let bot = test_bot("风控分析师", "  你只做风控，先问清仓位。\n");
         let _ =
             sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
-        let with_bot = system_items(&store, thread_id).await;
+        let with_bot = session_items(&store, thread_id).await;
         assert_eq!(with_bot.len(), 2, "身份首次生效只追加一条");
         assert_eq!(with_bot[0], legacy[0], "会话头部不能被改写");
         assert!(
@@ -2357,7 +2846,7 @@ mod tests {
         // 3) 同一份身份再跑：不追加——两次请求的 system 逐字节相同（前缀稳定）。
         let _ =
             sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), Some(&bot)).await;
-        assert_eq!(system_items(&store, thread_id).await, with_bot);
+        assert_eq!(session_items(&store, thread_id).await, with_bot);
 
         // 4) 改 persona：只追加一条新 system，历史里的两条保持原样。
         let changed = test_bot("风控分析师", "现在只做执行。");
@@ -2369,7 +2858,7 @@ mod tests {
             Some(&changed),
         )
         .await;
-        let after = system_items(&store, thread_id).await;
+        let after = session_items(&store, thread_id).await;
         assert_eq!(after.len(), 3, "persona 变化只追加一条");
         assert_eq!(&after[..2], &with_bot[..], "历史 system 不能被改写");
         assert!(

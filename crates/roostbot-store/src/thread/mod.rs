@@ -320,7 +320,16 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     ///
     /// 单独一个方法而不是 `load`：`sync_session_system` 只要这一个字符串，
     /// 为它读整条线程不值得。
-    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError>;
+    ///
+    /// `skip_prefix`：跳过以它开头的 system —— 每回合追加的
+    /// `[System context update]` 时间戳同样是 `system_message`，但**不是**"上一份
+    /// 注入正文"，拿它做兜底比较会让 hash 写失败后的下一回合重复追加整条头部。
+    /// `None` = 不跳过。
+    async fn last_system_message(
+        &self,
+        thread_id: ThreadId,
+        skip_prefix: Option<&str>,
+    ) -> Result<Option<String>, StoreError>;
 
     /// 每个 turn 的**首条 item 的 seq**，按 seq 升序（= 回合的阅读顺序）。
     ///
@@ -1879,6 +1888,71 @@ mod recovery_tests {
                 .items
                 .is_empty(),
             "没有 turn 的 run 不写历史"
+        );
+    }
+
+    /// `last_system_message(skip_prefix)`：兜底比较要跳过每回合的时间戳（issue #188）。
+    ///
+    /// 场景：稳定段写入成功、`skills_hash` 写失败、时间戳随后写入 —— 最新一条
+    /// system 是时间戳。下一回合若拿它当"上一份注入正文"，就会把整条稳定段
+    /// 重复追加一次。
+    #[tokio::test]
+    async fn last_system_message_skips_the_turn_stamp() {
+        use roostbot_core::ItemId;
+
+        let store = MemoryThreadStore::new();
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), "user-a")
+            .await
+            .expect("建线程");
+        let turn_id = TurnId::now();
+        let run_id = RunId::now();
+        for text in [
+            "会话级头部",
+            "[System context update]\n当前时间：2026-11-29 22:18（周日）UTC（UTC+00:00）",
+            "会话级头部（追加）",
+            "[System context update]\n当前时间：2026-11-29 22:19（周日）UTC（UTC+00:00）",
+        ] {
+            store
+                .append(
+                    thread_id,
+                    ThreadEvent::ItemUpserted {
+                        run_id,
+                        item: Item {
+                            seq: None,
+                            id: ItemId::now(),
+                            turn_id,
+                            status: ItemStatus::Completed,
+                            kind: ItemKind::SystemMessage {
+                                text: text.to_owned(),
+                            },
+                        },
+                    },
+                )
+                .await
+                .expect("写 system");
+        }
+
+        // 不跳过：最后一条是时间戳。
+        let last_any = store
+            .last_system_message(thread_id, None)
+            .await
+            .expect("读最后一条");
+        assert!(
+            last_any
+                .as_deref()
+                .is_some_and(|text| text.starts_with("[System context update]")),
+            "不跳过时取到的是时间戳: {last_any:?}"
+        );
+        // 跳过时间戳：取到的是真正的会话级正文。
+        assert_eq!(
+            store
+                .last_system_message(thread_id, Some("[System context update]"))
+                .await
+                .expect("读最后一条会话级 system")
+                .as_deref(),
+            Some("会话级头部（追加）")
         );
     }
 

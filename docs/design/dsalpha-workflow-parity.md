@@ -154,7 +154,7 @@ compaction / caching / resilience
 | dsalpa 能力 | roostbot 现状 | issue |
 |---|---|---|
 | profile/portfolio/watchlist 文件 + 提示词 | 只有 investing_profile（无持仓文件/无读取指令） | #176 #177 |
-| agent.md + memory 索引自动注入 | 有 memory 路径说明，无 agent.md 约定/注入 | #177 |
+| agent.md + memory 索引自动注入 | memory 索引 / workspace 块 / 时钟规则 / 任务目录已自动注入（#188），每回合时间戳单独追加；无 `agent.md` 约定与注入 | #177 |
 | threads.jsonl 历史检索 | 无 | #176 |
 | web_search / news / x | 无工具（仅 REST /news） | #176 |
 | a-share MCP（涨停/龙虎/资金流/研报/公告） | 自建 clist 聚合（4 端点） | #172 #173 #104 |

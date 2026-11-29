@@ -62,6 +62,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
+# IANA 时区换算（相对日期规则要"当前时间 + 时区"，见 issue #188）。
+chrono-tz = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 tracing = { workspace = true }
