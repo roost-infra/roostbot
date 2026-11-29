@@ -1,4 +1,4 @@
-//! 对话分叉 / 回溯的契约测试（issue #195 / ADR 0031）。
+//! 对话分叉 / 回溯的契约测试（issue #195 / ADR 0033）。
 //!
 //! 离网：`AppState::builder(..., None)` + 显式注入 `MemoryThreadStore`，模型目录用
 //! `dev_echo`。断言状态码 + 响应体 + 关键响应头，覆盖：

@@ -652,7 +652,7 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// （两种存储都会在 item 写入时刷新它）。
     async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError>;
 
-    /// 从 `from_item` 分叉出一条新线程（issue #195，ADR 0031）。
+    /// 从 `from_item` 分叉出一条新线程（issue #195，ADR 0033）。
     ///
     /// 复制 `threads` 的元数据与 `seq <= from_item.seq` 的 items；item 的
     /// `payload` 原样复制，所以 artifact / 图片 / transcript 只是引用，大文件
@@ -669,7 +669,7 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     ) -> Result<ForkOutcome, StoreError>;
 
     /// 把线程截断到 `to_item`（含）：删除 `seq > to_item.seq` 的 items，
-    /// 后续回合从该点继续（issue #195，ADR 0031）。
+    /// 后续回合从该点继续（issue #195，ADR 0033）。
     ///
     /// **危险操作**：HTTP 层要求显式确认。存储层在同一次事务里写审计
     /// `thread_rewinds` 并回退 `next_seq`。有 running run 时返回
@@ -2669,7 +2669,7 @@ mod retry_tests {
     }
 }
 
-/// fork / rewind 的**存储契约**（issue #195，ADR 0031）：内存与 PG 跑同一组断言。
+/// fork / rewind 的**存储契约**（issue #195，ADR 0033）：内存与 PG 跑同一组断言。
 ///
 /// 断言行为而不是 SQL：复制到 from_item（含）、rewind 的边界与审计副作用、
 /// 未完成 run 的拒绝、以及源线程不被修改。PG 路径需要 `DATABASE_URL`。

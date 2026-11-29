@@ -56,7 +56,7 @@ pub const ROUTES: &[Route] = &[
     route(Method::DELETE, "/api/v1/threads/{thread_id}", || {
         delete(delete_thread)
     }),
-    // 对话分叉 / 回溯（issue #195，ADR 0031）。fork 是复制，rewind 是截断
+    // 对话分叉 / 回溯（issue #195，ADR 0033）。fork 是复制，rewind 是截断
     // （危险操作，必须显式 confirm）。
     route(Method::POST, "/api/v1/threads/{thread_id}/fork", || {
         post(fork_thread)
