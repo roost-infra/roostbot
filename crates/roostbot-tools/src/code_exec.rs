@@ -2046,6 +2046,69 @@ _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 # （`ROOSTBOT_PTC_NET_CAPABILITIES`）与沙箱策略里，进程内只做"声明过没有"。
 _HAS_NET = any(part.startswith("net:") for part in _CAPABILITIES)
 
+# 控制面回连端点（issue #151）：RPC 回连是控制面通道，**不是**用户声明的网络能力。
+# 远端基址（隧道 / 公网域名）不在 `_LOOPBACK` 里；而且 `socket.connect` 审计事件
+# 看到的是**解析后的 IP**，所以按 (host, port) 匹配域名，并把该域名解析出的地址
+# 也认作控制面（同 host / 同 IP 的其它端口仍然受限）。`ROOSTBOT_RPC_URL` 缺省或
+# 解析不了时 `_RPC_ENDPOINT` 为 None，守卫行为与以前完全一致。
+_RPC_PARSED = False
+_RPC_ENDPOINT = None
+_RPC_PEERS = None
+
+
+def _rpc_endpoint():
+    """本次运行的控制面 RPC 端点 `(host, port)`；没有可解析的回连地址就 None。"""
+    global _RPC_PARSED, _RPC_ENDPOINT
+    if _RPC_PARSED:
+        return _RPC_ENDPOINT
+    _RPC_PARSED = True
+    raw = os.environ.get("ROOSTBOT_RPC_URL") or ""
+    if not raw:
+        return None
+    try:
+        import urllib.parse
+        parts = urllib.parse.urlsplit(raw)
+        host = parts.hostname
+        port = parts.port
+        if port is None:
+            port = {"http": 80, "https": 443}.get((parts.scheme or "").lower())
+        if host and port:
+            _RPC_ENDPOINT = (host.lower(), port)
+    except (ImportError, ValueError):
+        _RPC_ENDPOINT = None
+    return _RPC_ENDPOINT
+
+
+def _rpc_peers():
+    """控制面域名解析出的地址（只增不减）：审计事件里看到的是 IP。"""
+    global _RPC_PEERS
+    endpoint = _rpc_endpoint()
+    if not endpoint:
+        return frozenset()
+    try:
+        import socket
+        infos = socket.getaddrinfo(endpoint[0], endpoint[1], type=socket.SOCK_STREAM)
+    except OSError:
+        # DNS 暂时不通：保留上次的缓存（没有就空），下一次连接再试。
+        return _RPC_PEERS or frozenset()
+    resolved = frozenset(item[4][0].lower() for item in infos if item[4])
+    _RPC_PEERS = resolved if _RPC_PEERS is None else (_RPC_PEERS | resolved)
+    return _RPC_PEERS
+
+
+def _is_control_plane_rpc(host, port):
+    """`host:port` 是不是本次运行的控制面回连端点。"""
+    endpoint = _rpc_endpoint()
+    if not endpoint or port != endpoint[1]:
+        return False
+    target = host.lower()
+    if target == endpoint[0]:
+        return True
+    if _RPC_PEERS is not None and target in _RPC_PEERS:
+        return True
+    # 审计事件给的是**解析后的 IP**；重新解析一次也能兜住 DNS 轮换 / 多 A 记录。
+    return target in _rpc_peers()
+
 
 def _deny(reason):
     sys.stderr.write("\n" + _SENTINEL + ": " + reason + "\n")
@@ -2072,8 +2135,12 @@ def _guard(event, args):
     if event == "socket.connect" and len(args) >= 2:
         address = args[1]
         host = address[0] if isinstance(address, tuple) and address else None
-        if host not in _LOOPBACK and not _HAS_NET:
-            _deny("本次运行没有声明 net:<name> 能力（只有本机控制面 RPC 可以连）")
+        port = address[1] if isinstance(address, tuple) and len(address) >= 2 else None
+        if host in _LOOPBACK or _HAS_NET:
+            return
+        if isinstance(host, str) and _is_control_plane_rpc(host, port):
+            return
+        _deny("本次运行没有声明 net:<name> 能力（只有控制面 RPC 通道可以连）")
 
 
 sys.addaudithook(_guard)
@@ -3144,5 +3211,229 @@ write_file("out.txt", "x")
             source.contains("isinstance(target, int)"),
             "把 pipe fd 的 open 当写文件会禁掉所有 stdio MCP 子进程"
         );
+    }
+
+    /// #151：远端 RPC 基址不在 `_LOOPBACK` 里，但它是**控制面通道**、不是用户网络能力，
+    /// 没声明 `net:<name>` 也必须放行。
+    #[tokio::test]
+    async fn sitecustomize_allows_the_remote_rpc_endpoint_without_net() {
+        if skip_without_python("sitecustomize_allows_the_remote_rpc_endpoint_without_net") {
+            return;
+        }
+        let fixture = fixture();
+        // `192.0.2.1` 是 TEST-NET-1（不会被真路由）：连接失败无所谓，只要不是
+        // 进程内守卫拒绝——守卫在 connect 系统调用之前触发。
+        let exec = tool(Arc::new(HostExec), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface())
+            .with_rpc_base_url("http://192.0.2.1:8443");
+        let code = r#"
+import socket
+try:
+    socket.create_connection(("192.0.2.1", 8443), timeout=0.25).close()
+except OSError:
+    pass
+print("allowed")
+"#;
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": code }))
+                .await
+                .expect("控制面 RPC 回连不应被能力守卫拒绝"),
+        );
+        assert_eq!(body["exit_code"], 0, "{body}");
+        assert!(
+            body["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("allowed"),
+            "{body}"
+        );
+    }
+
+    /// #151：只放行控制面端点的 (host, port)。同 host 其它端口、其它公网 host
+    /// 在没声明 `net:<name>` 时仍然 `capability_denied`。
+    #[tokio::test]
+    async fn sitecustomize_still_denies_non_rpc_targets() {
+        if skip_without_python("sitecustomize_still_denies_non_rpc_targets") {
+            return;
+        }
+        let fixture = fixture();
+        let exec = tool(Arc::new(HostExec), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface())
+            .with_rpc_base_url("http://192.0.2.1:8443");
+        for (label, host, port) in [
+            ("同 host 其它端口", "192.0.2.1", 8444),
+            ("其它公网 host", "198.51.100.7", 8443),
+        ] {
+            let host = serde_json::to_string(host).expect("host 字面量");
+            let code = format!(
+                "import socket\nsocket.create_connection(({host}, {port}), timeout=0.25)\n"
+            );
+            let err = exec
+                .call(&ctx(), json!({ "code": code }))
+                .await
+                .expect_err(label);
+            assert!(
+                err.to_string().contains("capability_denied"),
+                "{label}: {err}"
+            );
+        }
+    }
+
+    /// 回归：没配远端基址时仍是回环桥，脚本连它必须照旧放行。
+    #[tokio::test]
+    async fn sitecustomize_still_allows_the_loopback_bridge() {
+        if skip_without_python("sitecustomize_still_allows_the_loopback_bridge") {
+            return;
+        }
+        let fixture = fixture();
+        let exec = tool(Arc::new(HostExec), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface());
+        let code = r#"
+import os, socket, urllib.parse
+
+parts = urllib.parse.urlsplit(os.environ["ROOSTBOT_RPC_URL"])
+with socket.create_connection((parts.hostname, parts.port), timeout=5):
+    pass
+print("loopback-ok")
+"#;
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": code }))
+                .await
+                .expect("回环桥回连应放行"),
+        );
+        assert_eq!(body["exit_code"], 0, "{body}");
+        assert!(
+            body["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("loopback-ok"),
+            "{body}"
+        );
+    }
+
+    fn run_python_probe(env: &[(String, String)], probe: &str) -> std::process::Output {
+        let mut command = std::process::Command::new(PYTHON);
+        command.args(["-I", "-B", "-c", probe]).env_clear();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().expect("启动 python probe")
+    }
+
+    /// 守卫的判定细节（离线）：`socket.connect` 审计事件在**解析之后**给的是 IP，
+    /// 所以端点要按 (host, port) 匹配，并把域名解析出的地址也认作控制面。
+    #[test]
+    fn sitecustomize_rpc_guard_matches_host_port_and_resolved_peers() {
+        if skip_without_python("sitecustomize_rpc_guard_matches_host_port_and_resolved_peers") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("临时目录");
+        let script = dir.path().join("sitecustomize.py");
+        std::fs::write(&script, sitecustomize_source()).expect("写 sitecustomize");
+        let path = serde_json::to_string(&script.to_string_lossy().into_owned()).expect("路径");
+
+        let probe = format!(
+            r#"
+import contextlib, io, runpy, socket
+
+ns = runpy.run_path({path}, run_name="__roostbot_sitecustomize_probe__")
+# runpy 的命名空间与函数 globals 是同一份；直接问探针命名空间里的实现。
+assert ns["_rpc_endpoint"]() == ("ptc.example.test", 9443), ns["_rpc_endpoint"]()
+
+# 离线：假装域名解析到 TEST-NET-3 的地址（真 DNS 是解释器的事）。
+# 第二次解析换一个 IP，顺便钉住 DNS 轮换 / 多 A 记录也能放行。
+answers = iter(["203.0.113.9", "203.0.113.10"])
+socket.getaddrinfo = lambda *args, **kwargs: [
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers, "203.0.113.10"), 9443)),
+]
+guard = ns["_guard"]
+
+
+def allowed(target):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            guard("socket.connect", (None, target))
+    except PermissionError:
+        return False
+    return True
+
+
+assert allowed(("ptc.example.test", 9443)), "控制面域名应放行"
+assert allowed(("203.0.113.9", 9443)), "控制面域名解析出的 IP 应放行"
+assert allowed(("203.0.113.10", 9443)), "DNS 轮换后的新 IP 也应放行"
+assert not allowed(("ptc.example.test", 443)), "同域名其它端口仍要拒绝"
+assert not allowed(("203.0.113.9", 443)), "同地址其它端口仍要拒绝"
+assert not allowed(("198.51.100.7", 9443)), "其它公网 host 仍要拒绝"
+assert allowed(("127.0.0.1", 1))
+assert allowed(("::1", 1))
+print("guard-ok")
+"#
+        );
+        let env = build_env(
+            &dir.path().to_string_lossy(),
+            &dir.path().join("sdk").to_string_lossy(),
+            &CapabilitySet::read_only(),
+            Some(("https://ptc.example.test:9443/api/v1/ptc/call", "token")),
+            None,
+        );
+        let output = run_python_probe(&env, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "guard-ok");
+    }
+
+    /// `ROOSTBOT_RPC_URL` 缺省（没有回连通道）时，守卫行为与之前完全一致。
+    #[test]
+    fn sitecustomize_without_rpc_url_keeps_the_old_guard() {
+        if skip_without_python("sitecustomize_without_rpc_url_keeps_the_old_guard") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("临时目录");
+        let script = dir.path().join("sitecustomize.py");
+        std::fs::write(&script, sitecustomize_source()).expect("写 sitecustomize");
+        let path = serde_json::to_string(&script.to_string_lossy().into_owned()).expect("路径");
+        let probe = format!(
+            r#"
+import contextlib, io, runpy
+
+ns = runpy.run_path({path}, run_name="__roostbot_sitecustomize_probe__")
+assert ns["_rpc_endpoint"]() is None, ns["_rpc_endpoint"]()
+guard = ns["_guard"]
+
+
+def allowed(target):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            guard("socket.connect", (None, target))
+    except PermissionError:
+        return False
+    return True
+
+
+assert allowed(("127.0.0.1", 1))
+assert allowed(("localhost", 1))
+assert not allowed(("198.51.100.7", 8443))
+print("guard-ok")
+"#
+        );
+        let env = build_env(
+            &dir.path().to_string_lossy(),
+            &dir.path().join("sdk").to_string_lossy(),
+            &CapabilitySet::read_only(),
+            None,
+            None,
+        );
+        let output = run_python_probe(&env, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "guard-ok");
     }
 }

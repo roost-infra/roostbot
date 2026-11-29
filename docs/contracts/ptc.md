@@ -209,6 +209,10 @@ Cache-Control: no-store
   与用户 Bearer 无关——沙箱里没有用户会话。
 - **只认本次 surface**：`execute_code` 自己不在可调集合里（防递归），
   `tools_deny` 过滤掉的工具也调不到；每次运行上限 `MAX_RPC_CALLS = 1000`。
+- **控制面回连不是用户网络能力**：`sitecustomize` 的能力守卫只额外放行本次运行的
+  RPC 端点——`ROOSTBOT_RPC_URL` 的 `host:port` 及该域名解析出的地址；没声明
+  `net:<name>` 时脚本连其它地址（含同 host 其它端口）仍然 `capability_denied`。
+  `ROOSTBOT_RPC_URL` 缺省（没有回连通道）时守卫行为不变，只放行回环。
 - **状态码只表达通道层拒绝**：401 token 不认识 / 头体不一致；403 surface 外工具或
   `execute_code` 递归；429 次数超限；400 请求体非法。工具自己失败按 §8 是**结果**
   （200 + `ok:false`）。
