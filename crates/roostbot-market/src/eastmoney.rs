@@ -1536,6 +1536,10 @@ impl EastmoneyProvider {
     /// [`combo_risk`] 计算。任意一只取数失败、或让本端的日线缓存降级为
     /// stale，都整单失败（由本端点的 stale 缓存兜底，没有就 502）：组合风险
     /// 不能把旧日线放进一个看起来新鲜的组合读数里。
+    ///
+    /// 基准是**追加在最后**的那一次请求：组合里恰好也有同代码的标的时，按
+    /// 位置区分角色，不能按代码相等把组合成员误删。`as_of` 取对齐后的最后
+    /// 一个交易日（`combo.as_of`），不是各序列原始末日的最大值。
     async fn ashare_combo_risk_inner(
         &self,
         symbols: &[String],
@@ -1557,10 +1561,11 @@ impl EastmoneyProvider {
         )
         .await;
 
+        let benchmark_index = requested.len() - 1;
         let mut series = Vec::with_capacity(symbols.len());
         let mut benchmark_series = None;
-        let mut latest = 0_i64;
-        for ((symbol, _), body) in requested.iter().zip(results) {
+        let mut date_times: Vec<(String, i64)> = Vec::new();
+        for (index, ((symbol, _), body)) in requested.iter().zip(results).enumerate() {
             let body = body?;
             // 日线自己已经降级：旧数据能算，但算出来的组合读数会被读成"现在"。
             // 交给本端点缓存按 stale 回填或 502，不混算。
@@ -1569,9 +1574,10 @@ impl EastmoneyProvider {
                     "{symbol} 的日线降级为 stale，组合风险不混算旧数据"
                 )));
             }
-            let (risk, series_as_of) = risk_series(symbol, &body)?;
-            latest = latest.max(series_as_of);
-            if *symbol == benchmark {
+            let (risk, times) = risk_series(symbol, &body)?;
+            date_times.extend(times);
+            // 最后追加的那次请求才是基准；同代码标的照常进组合。
+            if index == benchmark_index {
                 benchmark_series = Some(risk);
             } else {
                 series.push(risk);
@@ -1588,7 +1594,14 @@ impl EastmoneyProvider {
             });
         }
         let body = combo.to_json(days, benchmark);
-        let as_of = DateTime::<Utc>::from_timestamp_millis(latest).unwrap_or_else(Utc::now);
+        // 对齐后的最后一天才是这份组合读数的时间：停牌 / 缺数据时它可能早于
+        // 个别原始序列的末日，`as_of` 不能跟着原始序列走。
+        let as_of = combo
+            .as_of
+            .as_deref()
+            .and_then(|date| date_times.iter().find(|(day, _)| day == date))
+            .and_then(|(_, time)| DateTime::<Utc>::from_timestamp_millis(*time))
+            .unwrap_or_else(Utc::now);
         Ok((body, as_of))
     }
 }
@@ -2069,7 +2082,10 @@ impl MarketProvider for EastmoneyProvider {
 }
 
 /// 日线信封 → 组合风险输入（日期 + 收盘价）与该序列的最新时间戳（Unix ms）。
-fn risk_series(symbol: &str, body: &Value) -> Result<(RiskSeries, i64), MarketError> {
+fn risk_series(
+    symbol: &str,
+    body: &Value,
+) -> Result<(RiskSeries, Vec<(String, i64)>), MarketError> {
     let rows = body
         .get("data")
         .and_then(Value::as_array)
@@ -2077,7 +2093,7 @@ fn risk_series(symbol: &str, body: &Value) -> Result<(RiskSeries, i64), MarketEr
             message: format!("{symbol} 的日线缺少 data 数组"),
         })?;
     let mut points = Vec::with_capacity(rows.len());
-    let mut latest = 0_i64;
+    let mut times = Vec::with_capacity(rows.len());
     for row in rows {
         let (Some(time), Some(date), Some(close)) = (
             row.get("time").and_then(Value::as_i64),
@@ -2088,11 +2104,11 @@ fn risk_series(symbol: &str, body: &Value) -> Result<(RiskSeries, i64), MarketEr
         ) else {
             continue;
         };
-        latest = latest.max(time);
         points.push(SeriesPoint {
             date: date.to_owned(),
             close,
         });
+        times.push((date.to_owned(), time));
     }
     let name = body.get("name").and_then(Value::as_str).map(str::to_owned);
     Ok((
@@ -2101,7 +2117,7 @@ fn risk_series(symbol: &str, body: &Value) -> Result<(RiskSeries, i64), MarketEr
             name,
             points,
         },
-        latest,
+        times,
     ))
 }
 

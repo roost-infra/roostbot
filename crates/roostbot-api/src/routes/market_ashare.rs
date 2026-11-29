@@ -1077,6 +1077,11 @@ fn parse_combo_weights(raw: Option<&str>, count: usize) -> Result<Option<Vec<f64
         )));
     }
     let sum: f64 = weights.iter().sum();
+    // 单项有限不代表总和有限（1e308 + 1e308 = inf）：与其归一化成 0 再让
+    // compute 静默回退等权，不如把非法输入明确拒绝。
+    if !sum.is_finite() {
+        return Err(invalid("weights 之和必须是有限数"));
+    }
     if sum <= 0.0 {
         return Err(invalid("weights 之和必须大于 0"));
     }
@@ -1441,6 +1446,8 @@ mod tests {
         assert!(parse_combo_risk(&with_weights("1,-1")).is_err());
         assert!(parse_combo_risk(&with_weights("0,0")).is_err());
         assert!(parse_combo_risk(&with_weights("a,b")).is_err());
+        // 单项有限、总和溢出为 inf：明确 400，不静默回退等权。
+        assert!(parse_combo_risk(&with_weights("1e308,1e308")).is_err());
     }
 
     #[test]

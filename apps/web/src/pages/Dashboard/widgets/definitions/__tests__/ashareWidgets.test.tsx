@@ -1153,4 +1153,24 @@ describe('ashare.comboRisk', () => {
     fireEvent.change(inputs[1], { target: { value: '2.5' } });
     expect(onWeightChange).toHaveBeenCalledWith('300750.SZ', 2.5);
   });
+
+  it('keeps the split controls mounted while the new weighting is in flight', () => {
+    const onWeightModeChange = vi.fn();
+    renderView(
+      <AshareComboRiskView
+        {...comboRiskProps({
+          comboRisk: null,
+          loading: true,
+          weightMode: 'custom',
+          onWeightModeChange,
+        })}
+      />,
+    );
+    expect(screen.getByTestId('ashare-loading')).toBeInTheDocument();
+    // The field the reader is typing into must not unmount when a weight edit
+    // re-keys the query, and the mode tabs must still let them get back.
+    expect(screen.getByTestId('ashare-combo-risk-weights')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Equal' }));
+    expect(onWeightModeChange).toHaveBeenCalledWith('equal');
+  });
 });

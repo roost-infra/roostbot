@@ -944,6 +944,7 @@
         "notEnabled": "Market data is not configured on this server.",
         "empty": "No combo risk",
         "emptyHint": "Add symbols to your watchlist to read them as one portfolio.",
+        "watchlistUnavailable": "The watchlist could not be read.",
         "waiting": "Waiting for the watchlist's risk read.",
         "weightMode": {
           "label": "Weights",

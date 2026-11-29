@@ -426,6 +426,31 @@ async fn custom_weights_are_normalized_and_echoed() {
     approx(f64_of(&body["concentration"]["hhi"]), 0.625);
 }
 
+/// 组合里恰好也有基准同代码的标的：基准按"最后追加的那次请求"识别，
+/// 不能按代码相等把它从组合里删掉。
+#[tokio::test]
+async fn a_holding_with_the_benchmark_code_stays_in_the_portfolio() {
+    let (app, _transport) = native_app(Duration::from_secs(300), healthy_routes);
+    let (status, _, body) = json_body(
+        call(
+            &app,
+            &format!("{PATH}?symbols=000300.SH,600519.SH&weights=9,1"),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items 数组");
+    assert_eq!(items.len(), 2, "组合成员不能被基准角色吞掉：{body}");
+    assert_eq!(items[0]["symbol"], json!("000300.SH"));
+    assert_eq!(items[1]["symbol"], json!("600519.SH"));
+    approx(f64_of(&items[0]["weight"]), 0.9);
+    approx(f64_of(&items[1]["weight"]), 0.1);
+    assert_eq!(body["benchmark"], json!("000300.SH"));
+    assert_eq!(body["matrix"]["symbols"], json!(["000300.SH", "600519.SH"]));
+}
+
 // ------------------------------------------------------------ 2. 历史不足 → 422
 
 #[tokio::test]
@@ -478,6 +503,7 @@ async fn bad_parameters_are_400_bad_request() {
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=1"),
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=1,-1"),
         format!("{PATH}?symbols=600519.SH,000001.SZ&weights=0,0"),
+        format!("{PATH}?symbols=600519.SH,000001.SZ&weights=1e308,1e308"),
         format!("{PATH}?symbols=600519.SH&days=59"),
         format!("{PATH}?symbols=600519.SH&days=251"),
         format!("{PATH}?symbols=600519.SH&days=abc"),

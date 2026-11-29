@@ -245,7 +245,7 @@ function InsufficientHistoryPanel({
       <button
         type="button"
         onClick={onRetry}
-        className="dash-link flex items-center gap-1 text-[0.6875rem] widget-drag-cancel"
+        className="dash-link flex items-center gap-1 text-[0.6875rem] widget-drag-cancel tap-target"
       >
         <RotateCw className="h-3 w-3" />
         {t('dashboard.widgets.ashareShared.retry')}
@@ -288,42 +288,18 @@ export function AshareComboRiskView({
   const items = comboRisk?.items ?? [];
   const state = ashareViewState({ loading, error, count: items.length });
   const insufficiency = state === 'error' ? insufficiencyOf(error) : null;
+  const ready = state === 'ready' && comboRisk !== null;
+  const blankWatchlist = symbols.length === 0;
 
-  if (insufficiency) {
-    return (
-      <InsufficientHistoryPanel
-        available={insufficiency.available}
-        minimum={insufficiency.minimum}
-        onRetry={refetch}
-      />
-    );
-  }
-
-  if (state !== 'ready' || comboRisk === null) {
-    const blankWatchlist = symbols.length === 0;
-    return (
-      <div className="h-full">
-        <AshareStatePanel
-          state={state}
-          onRetry={refetch}
-          emptyIcon={<Grid3x3 className="h-4 w-4" style={{ color: 'var(--color-text-tertiary)' }} />}
-          emptyTitle={t('dashboard.widgets.ashareComboRisk.empty')}
-          emptyHint={t(
-            blankWatchlist
-              ? 'dashboard.widgets.ashareComboRisk.emptyHint'
-              : 'dashboard.widgets.ashareComboRisk.waiting',
-          )}
-        />
-      </div>
-    );
-  }
-
-  const portfolio = comboRisk.portfolio;
-  const concentration = comboRisk.concentration;
-  const matrix = comboRisk.matrix;
+  const portfolio = comboRisk?.portfolio;
+  const concentration = comboRisk?.concentration;
+  const matrix = comboRisk?.matrix;
 
   return (
-    <div className="h-full flex flex-col gap-1.5" data-testid="ashare-combo-risk">
+    <div
+      className="h-full flex flex-col gap-1.5"
+      data-testid={ready ? 'ashare-combo-risk' : undefined}
+    >
       <div className="flex items-center justify-between gap-2">
         <div
           className="flex items-center gap-0.5"
@@ -339,7 +315,9 @@ export function AshareComboRiskView({
                 role="tab"
                 aria-selected={active}
                 onClick={() => onWeightModeChange(tab.mode)}
-                className={cn('px-1.5 py-0.5 rounded text-[0.6875rem] widget-drag-cancel')}
+                className={cn(
+                  'px-1.5 py-0.5 rounded text-[0.6875rem] widget-drag-cancel tap-target',
+                )}
                 style={{
                   color: active ? 'var(--color-text-primary)' : 'var(--color-text-tertiary)',
                   backgroundColor: active ? 'var(--color-bg-subtle)' : 'transparent',
@@ -350,9 +328,16 @@ export function AshareComboRiskView({
             );
           })}
         </div>
-        <AshareAsOf asOf={asOf} stale={stale} />
+        <AshareAsOf asOf={comboRisk?.asOf ?? asOf} stale={stale} />
       </div>
 
+      {/*
+       * The split editor stays mounted while a new weighting is being read:
+       * editing a weight re-keys the query, and swapping the whole body for a
+       * skeleton would unmount the field the reader is typing into (or strand
+       * them on an error with no way back to equal weights). Only the result
+       * region changes state.
+       */}
       {weightMode === 'custom' ? (
         <div className="flex flex-col gap-1" data-testid="ashare-combo-risk-weights">
           <div className="grid grid-cols-2 gap-1">
@@ -379,7 +364,7 @@ export function AshareComboRiskView({
                       const parsed = Number(raw);
                       onWeightChange(symbol, raw === '' || Number.isNaN(parsed) ? null : Math.max(0, parsed));
                     }}
-                    className="w-12 rounded px-1 py-0.5 dashboard-mono text-[0.625rem] widget-drag-cancel"
+                    className="w-12 rounded px-1 py-0.5 dashboard-mono text-[0.625rem] widget-drag-cancel tap-target"
                     style={{
                       color: 'var(--color-text-primary)',
                       backgroundColor: 'var(--color-bg-input)',
@@ -397,53 +382,75 @@ export function AshareComboRiskView({
       ) : null}
 
       <div className="dash-scroll flex flex-col gap-2">
-        <div className="grid grid-cols-3 gap-1">
-          <MetricCard
-            label={t('dashboard.widgets.ashareComboRisk.metrics.volatility')}
-            value={percentOf(portfolio.volatility, locale)}
+        {insufficiency ? (
+          <InsufficientHistoryPanel
+            available={insufficiency.available}
+            minimum={insufficiency.minimum}
+            onRetry={refetch}
           />
-          <MetricCard
-            label={t('dashboard.widgets.ashareComboRisk.metrics.maxDrawdown')}
-            value={percentOf(portfolio.maxDrawdown, locale)}
-            tone={moveTone(portfolio.maxDrawdown)}
+        ) : !ready || !portfolio || !concentration || !matrix ? (
+          <AshareStatePanel
+            state={state}
+            onRetry={refetch}
+            emptyIcon={<Grid3x3 className="h-4 w-4" style={{ color: 'var(--color-text-tertiary)' }} />}
+            emptyTitle={t('dashboard.widgets.ashareComboRisk.empty')}
+            emptyHint={t(
+              blankWatchlist
+                ? 'dashboard.widgets.ashareComboRisk.emptyHint'
+                : 'dashboard.widgets.ashareComboRisk.waiting',
+            )}
           />
-          <MetricCard
-            label={t('dashboard.widgets.ashareComboRisk.metrics.sharpe')}
-            value={figureOf(portfolio.sharpe, locale)}
-          />
-          <MetricCard
-            label={t('dashboard.widgets.ashareComboRisk.metrics.beta')}
-            value={figureOf(portfolio.beta, locale)}
-          />
-          <MetricCard
-            label={t('dashboard.widgets.ashareComboRisk.top1')}
-            value={percentOf(concentration.top1, locale)}
-          />
-          <MetricCard
-            label={t('dashboard.widgets.ashareComboRisk.hhi')}
-            value={concentration.hhi === null ? DASH : grouped(concentration.hhi, locale)}
-          />
-        </div>
-
-        <section className="flex flex-col gap-1">
-          <span
-            className="text-[0.625rem] uppercase tracking-[0.14em]"
-            style={{ color: 'var(--color-text-tertiary)' }}
-          >
-            {t('dashboard.widgets.ashareComboRisk.correlation')}
-          </span>
-          {matrix.symbols.length > 0 && matrix.corr.length > 0 ? (
-            <CorrelationMatrix matrix={matrix} />
-          ) : (
-            <div
-              className="text-[0.6875rem]"
-              style={{ color: 'var(--color-text-tertiary)' }}
-              data-testid="ashare-combo-risk-no-data"
-            >
-              {t('dashboard.widgets.ashareComboRisk.noData')}
+        ) : (
+          <>
+            <div className="grid grid-cols-3 gap-1">
+              <MetricCard
+                label={t('dashboard.widgets.ashareComboRisk.metrics.volatility')}
+                value={percentOf(portfolio.volatility, locale)}
+              />
+              <MetricCard
+                label={t('dashboard.widgets.ashareComboRisk.metrics.maxDrawdown')}
+                value={percentOf(portfolio.maxDrawdown, locale)}
+                tone={moveTone(portfolio.maxDrawdown)}
+              />
+              <MetricCard
+                label={t('dashboard.widgets.ashareComboRisk.metrics.sharpe')}
+                value={figureOf(portfolio.sharpe, locale)}
+              />
+              <MetricCard
+                label={t('dashboard.widgets.ashareComboRisk.metrics.beta')}
+                value={figureOf(portfolio.beta, locale)}
+              />
+              <MetricCard
+                label={t('dashboard.widgets.ashareComboRisk.top1')}
+                value={percentOf(concentration.top1, locale)}
+              />
+              <MetricCard
+                label={t('dashboard.widgets.ashareComboRisk.hhi')}
+                value={concentration.hhi === null ? DASH : grouped(concentration.hhi, locale)}
+              />
             </div>
-          )}
-        </section>
+
+            <section className="flex flex-col gap-1">
+              <span
+                className="text-[0.625rem] uppercase tracking-[0.14em]"
+                style={{ color: 'var(--color-text-tertiary)' }}
+              >
+                {t('dashboard.widgets.ashareComboRisk.correlation')}
+              </span>
+              {matrix.symbols.length > 0 && matrix.corr.length > 0 ? (
+                <CorrelationMatrix matrix={matrix} />
+              ) : (
+                <div
+                  className="text-[0.6875rem]"
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                  data-testid="ashare-combo-risk-no-data"
+                >
+                  {t('dashboard.widgets.ashareComboRisk.noData')}
+                </div>
+              )}
+            </section>
+          </>
+        )}
       </div>
     </div>
   );
@@ -475,6 +482,23 @@ function AshareComboRiskWidget({ instance, updateConfig }: WidgetRenderProps<Com
 
   const comboRisk = useAshareComboRisk(symbols, requestWeights, days);
 
+  // With no symbols the combo read is disabled, so the watchlist's own
+  // membership read is the only thing that can say "loading" or "failed";
+  // retrying from that state must ask it again, not the inert combo query.
+  const watchlistPending = symbols.length === 0 && watchlist.loading;
+  const watchlistFailed = symbols.length === 0 && !watchlist.loading && !watchlist.loaded;
+  const watchlistError = useMemo(
+    () =>
+      watchlistFailed
+        ? new Error(t('dashboard.widgets.ashareComboRisk.watchlistUnavailable'))
+        : null,
+    [watchlistFailed, t],
+  );
+  const refetch = () => {
+    if (symbols.length === 0) void watchlist.fetchWatchlist();
+    else comboRisk.refetch();
+  };
+
   if (!marketEnabled) {
     return <FeatureOff hint={t('dashboard.widgets.ashareComboRisk.notEnabled')} />;
   }
@@ -491,11 +515,11 @@ function AshareComboRiskWidget({ instance, updateConfig }: WidgetRenderProps<Com
         else next[symbol] = value;
         updateConfig({ weights: next });
       }}
-      loading={comboRisk.loading}
-      error={comboRisk.error}
+      loading={comboRisk.loading || watchlistPending}
+      error={comboRisk.error ?? watchlistError}
       stale={comboRisk.stale}
       asOf={comboRisk.asOf}
-      refetch={comboRisk.refetch}
+      refetch={refetch}
     />
   );
 }

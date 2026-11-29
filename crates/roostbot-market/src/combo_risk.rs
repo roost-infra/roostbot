@@ -573,7 +573,7 @@ mod tests {
     #[test]
     fn alignment_takes_the_date_intersection() {
         let a = series_from_closes("A", &[100.0, 101.0, 102.0, 103.0, 104.0, 105.0]);
-        // B 缺 2026-01-02（停牌），其余日期与 A 相同。
+        // B 缺 2026-01-03（下标 2，停牌），其余日期与 A 相同。
         let b = RiskSeries {
             symbol: "B".to_owned(),
             name: None,
