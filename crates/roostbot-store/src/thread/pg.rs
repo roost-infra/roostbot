@@ -214,8 +214,12 @@ impl ThreadStore for PgThreadStore {
         })
     }
 
-    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
-        ItemRepo::last_system_text(&self.pool, thread_id)
+    async fn last_system_message(
+        &self,
+        thread_id: ThreadId,
+        skip_prefix: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        ItemRepo::last_system_text(&self.pool, thread_id, skip_prefix)
             .await
             .map_err(|err| db_error(&err))
     }

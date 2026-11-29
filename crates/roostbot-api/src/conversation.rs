@@ -245,8 +245,17 @@ pub(crate) async fn sync_session_system(
         runtime.as_deref(),
         skills.as_deref(),
     ));
-    // 单条查询，不读整条线程：这里只要"上一次注入的 system 正文"。
-    let last_injected = match state.stores.thread.last_system_message(thread_id).await {
+    // 单条查询，不读整条线程：这里只要"上一次注入的**稳定段**正文"。
+    //
+    // 跳过 `[System context update]` 时间戳：它也是 system_message，但不是"上一份
+    // 注入正文"。若把它当兜底（`skills_hash` 写失败时的那条路），下一回合会以为
+    // 头部变了，把整条稳定段重复追加一次。
+    let last_injected = match state
+        .stores
+        .thread
+        .last_system_message(thread_id, Some(crate::runtime_context::STAMP_MARKER))
+        .await
+    {
         Ok(text) => text,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读上次会话 system 失败，按 hash 判断");
@@ -255,7 +264,7 @@ pub(crate) async fn sync_session_system(
     };
     let previous_hash = thread.settings.skills_hash.as_deref();
     // 稳定段没变时**不能提前 return**：本回合的时间戳还要写（它不受 hash 门控）。
-    let mut last_system = last_injected.clone();
+    let mut head_appended = false;
     let stable = crate::skills_prompt::skills_append(
         previous_hash,
         last_injected.as_deref(),
@@ -278,7 +287,7 @@ pub(crate) async fn sync_session_system(
             tracing::warn!(%thread_id, error = %err, "会话 system 落库失败，本回合不注入");
             return Some(known);
         }
-        last_system = Some(text.clone());
+        head_appended = true;
         if let Err(err) = state
             .stores
             .thread
@@ -297,10 +306,27 @@ pub(crate) async fn sync_session_system(
     // 一个字节都不追加"（前缀缓存）。标记已在 `prefix_diag::EPHEMERAL_MARKERS`
     // 里，前缀诊断不会把它算进稳定前缀。
     //
-    // 同一分钟内的重试（同一时刻的时间戳）不重复写：与最后一条 system 逐字节比较。
+    // 同一分钟内的重试（同一时刻的时间戳）不重复写：与**含时间戳**的最后一条
+    // system 逐字节比较。稳定段这一回合刚追加过时不必再查——那它一定不等于时间戳。
     let (zone, local) = crate::runtime_context::localize(chrono::Utc::now(), timezone.as_deref());
     let stamp = crate::runtime_context::render_turn_stamp(local, &zone);
-    if last_system.as_deref() != Some(stamp.as_str()) {
+    let same_as_last = if head_appended {
+        false
+    } else {
+        match state
+            .stores
+            .thread
+            .last_system_message(thread_id, None)
+            .await
+        {
+            Ok(text) => text.as_deref() == Some(stamp.as_str()),
+            Err(err) => {
+                tracing::warn!(%thread_id, error = %err, "读最后一条 system 失败，按需写入时间戳");
+                false
+            }
+        }
+    };
+    if !same_as_last {
         let item = Item {
             seq: None,
             id: ItemId::now(),
