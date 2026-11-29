@@ -1198,7 +1198,7 @@ mod tests {
         );
     }
 
-    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 32 个），一个都不少。
+    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 34 个），一个都不少。
     #[test]
     fn generic_turn_keeps_the_full_tool_surface() {
         let registry = ToolRegistry::new();
