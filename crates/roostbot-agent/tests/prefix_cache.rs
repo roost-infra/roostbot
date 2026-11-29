@@ -103,7 +103,8 @@ impl Model for FakeCacheModel {
             estimated: false,
             ..Usage::default()
         };
-        self.usages.lock().expect("锁未被毒化").push(usage);
+        // Usage 不是 Copy（issue #187 加了实际模型 key），记录与响应用两份。
+        self.usages.lock().expect("锁未被毒化").push(usage.clone());
 
         let step = self
             .script

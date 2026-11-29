@@ -3811,159 +3811,6 @@ mod tests {
             "工具必须完整跑完再在边界停下"
         );
     }
-}
-
-#[cfg(test)]
-mod order_tests {
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use roostbot_core::{RunId, ThreadId};
-
-    use super::*;
-    use crate::event::AgentScope;
-    use crate::message::Message;
-    use crate::middleware::MiddlewareChain;
-    use crate::model::{ModelResponse, ScriptedModel, Usage};
-    use crate::sink::MemorySink;
-    use crate::tool::{ToolOutput, ToolSpec};
-
-    /// 记录"开始执行"的顺序，可选 sleep 制造乱序。
-    #[derive(Debug)]
-    struct OrderTool {
-        name: &'static str,
-        parallel: bool,
-        sleep_ms: u64,
-        log: Arc<Mutex<Vec<&'static str>>>,
-    }
-
-    #[async_trait]
-    impl Tool for OrderTool {
-        fn spec(&self) -> ToolSpec {
-            ToolSpec::from_schema::<serde_json::Value>(self.name, "顺序测试用")
-        }
-
-        fn supports_parallel(&self) -> bool {
-            self.parallel
-        }
-
-        async fn call(
-            &self,
-            _ctx: &ToolCtx,
-            _args: serde_json::Value,
-        ) -> Result<ToolOutput, ToolError> {
-            self.log.lock().unwrap().push(self.name);
-            tokio::time::sleep(Duration::from_millis(self.sleep_ms)).await;
-            Ok(ToolOutput::text("ok"))
-        }
-    }
-
-    fn registry(tools: Vec<Arc<dyn Tool>>) -> Arc<ToolRegistry> {
-        let registry = ToolRegistry::new();
-        for tool in tools {
-            registry.register(tool);
-        }
-        Arc::new(registry)
-    }
-
-    fn call(name: &str, id: &str) -> crate::message::ToolCall {
-        crate::message::ToolCall {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            args: serde_json::json!({}),
-        }
-    }
-
-    fn response(calls: Vec<crate::message::ToolCall>) -> ModelResponse {
-        ModelResponse {
-            tool_calls: calls,
-            usage: Usage::default(),
-            ..ModelResponse::default()
-        }
-    }
-
-    async fn run(engine: &Engine) -> EngineOutcome {
-        let sink = MemorySink::default();
-        let mut ctx = TurnCtx::new(
-            AgentScope::root(ThreadId::now(), RunId::now()),
-            vec![Message::user("go")],
-            &sink,
-        );
-        engine.run(&mut ctx).await.expect("回合应成功")
-    }
-
-    /// 核心断言：串行工具的执行先后必须等于**调用先后**。
-    ///
-    /// 之前的实现让每个 task 内部各自抢写锁，先后取决于 tokio 调度；
-    /// `spawn_agent` 紧跟 `wait_agent` 这种组合会偶发"未知子代理"。
-    #[tokio::test]
-    async fn serial_tools_run_in_call_order() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        // 第一个故意更慢：如果顺序靠调度，大概率会被后者超过。
-        let first = Arc::new(OrderTool {
-            name: "first",
-            parallel: false,
-            sleep_ms: 60,
-            log: Arc::clone(&log),
-        });
-        let second = Arc::new(OrderTool {
-            name: "second",
-            parallel: false,
-            sleep_ms: 1,
-            log: Arc::clone(&log),
-        });
-
-        let engine = Engine::new(
-            Arc::new(ScriptedModel::new(vec![
-                response(vec![call("first", "c1"), call("second", "c2")]),
-                ModelResponse::default(),
-            ])),
-            registry(vec![first, second]),
-            MiddlewareChain::new(),
-            4,
-        );
-
-        run(&engine).await;
-        assert_eq!(*log.lock().unwrap(), vec!["first", "second"]);
-    }
-
-    /// 并行工具不受影响：仍然并发（总耗时明显小于累加）。
-    #[tokio::test]
-    async fn parallel_tools_still_overlap() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let a = Arc::new(OrderTool {
-            name: "a",
-            parallel: true,
-            sleep_ms: 120,
-            log: Arc::clone(&log),
-        });
-        let b = Arc::new(OrderTool {
-            name: "b",
-            parallel: true,
-            sleep_ms: 120,
-            log: Arc::clone(&log),
-        });
-
-        let engine = Engine::new(
-            Arc::new(ScriptedModel::new(vec![
-                response(vec![call("a", "c1"), call("b", "c2")]),
-                ModelResponse::default(),
-            ])),
-            registry(vec![a, b]),
-            MiddlewareChain::new(),
-            4,
-        );
-
-        let started = std::time::Instant::now();
-        run(&engine).await;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "并行工具应重叠执行，实际耗时 {elapsed:?}"
-        );
-    }
-
     // ---- issue #187：模型降级链 -------------------------------------------------
 
     /// 构造带一条降级链的引擎。`max_model_retries = 0` 让每跳只试一次（否则每个
@@ -4156,5 +4003,157 @@ mod order_tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use roostbot_core::{RunId, ThreadId};
+
+    use super::*;
+    use crate::event::AgentScope;
+    use crate::message::Message;
+    use crate::middleware::MiddlewareChain;
+    use crate::model::{ModelResponse, ScriptedModel, Usage};
+    use crate::sink::MemorySink;
+    use crate::tool::{ToolOutput, ToolSpec};
+
+    /// 记录"开始执行"的顺序，可选 sleep 制造乱序。
+    #[derive(Debug)]
+    struct OrderTool {
+        name: &'static str,
+        parallel: bool,
+        sleep_ms: u64,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl Tool for OrderTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>(self.name, "顺序测试用")
+        }
+
+        fn supports_parallel(&self) -> bool {
+            self.parallel
+        }
+
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            self.log.lock().unwrap().push(self.name);
+            tokio::time::sleep(Duration::from_millis(self.sleep_ms)).await;
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    fn registry(tools: Vec<Arc<dyn Tool>>) -> Arc<ToolRegistry> {
+        let registry = ToolRegistry::new();
+        for tool in tools {
+            registry.register(tool);
+        }
+        Arc::new(registry)
+    }
+
+    fn call(name: &str, id: &str) -> crate::message::ToolCall {
+        crate::message::ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            args: serde_json::json!({}),
+        }
+    }
+
+    fn response(calls: Vec<crate::message::ToolCall>) -> ModelResponse {
+        ModelResponse {
+            tool_calls: calls,
+            usage: Usage::default(),
+            ..ModelResponse::default()
+        }
+    }
+
+    async fn run(engine: &Engine) -> EngineOutcome {
+        let sink = MemorySink::default();
+        let mut ctx = TurnCtx::new(
+            AgentScope::root(ThreadId::now(), RunId::now()),
+            vec![Message::user("go")],
+            &sink,
+        );
+        engine.run(&mut ctx).await.expect("回合应成功")
+    }
+
+    /// 核心断言：串行工具的执行先后必须等于**调用先后**。
+    ///
+    /// 之前的实现让每个 task 内部各自抢写锁，先后取决于 tokio 调度；
+    /// `spawn_agent` 紧跟 `wait_agent` 这种组合会偶发"未知子代理"。
+    #[tokio::test]
+    async fn serial_tools_run_in_call_order() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        // 第一个故意更慢：如果顺序靠调度，大概率会被后者超过。
+        let first = Arc::new(OrderTool {
+            name: "first",
+            parallel: false,
+            sleep_ms: 60,
+            log: Arc::clone(&log),
+        });
+        let second = Arc::new(OrderTool {
+            name: "second",
+            parallel: false,
+            sleep_ms: 1,
+            log: Arc::clone(&log),
+        });
+
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                response(vec![call("first", "c1"), call("second", "c2")]),
+                ModelResponse::default(),
+            ])),
+            registry(vec![first, second]),
+            MiddlewareChain::new(),
+            4,
+        );
+
+        run(&engine).await;
+        assert_eq!(*log.lock().unwrap(), vec!["first", "second"]);
+    }
+
+    /// 并行工具不受影响：仍然并发（总耗时明显小于累加）。
+    #[tokio::test]
+    async fn parallel_tools_still_overlap() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let a = Arc::new(OrderTool {
+            name: "a",
+            parallel: true,
+            sleep_ms: 120,
+            log: Arc::clone(&log),
+        });
+        let b = Arc::new(OrderTool {
+            name: "b",
+            parallel: true,
+            sleep_ms: 120,
+            log: Arc::clone(&log),
+        });
+
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![
+                response(vec![call("a", "c1"), call("b", "c2")]),
+                ModelResponse::default(),
+            ])),
+            registry(vec![a, b]),
+            MiddlewareChain::new(),
+            4,
+        );
+
+        let started = std::time::Instant::now();
+        run(&engine).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "并行工具应重叠执行，实际耗时 {elapsed:?}"
+        );
     }
 }

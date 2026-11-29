@@ -100,6 +100,8 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::Retry { .. }
         // issue #196：内容心跳只走传输层，不是历史事实。
         | Notification::Heartbeat { .. }
+        // issue #187：降级是回合内的事件，不是历史 item（与 `retry` 同口径）。
+        | Notification::ModelFallback { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -1123,7 +1125,8 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     run_id,
                     turn_id,
                     status,
-                    usage,
+                    // 后面还要用同一份 usage 打回合指标（步数），所以给事件一份拷贝。
+                    usage: usage.clone(),
                 },
             )
             .await

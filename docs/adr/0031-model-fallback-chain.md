@@ -85,8 +85,10 @@
 ## 代价 / 已知限制
 
 - **上下文窗口仍是主模型的**：`RunStart.context_window` 只取主模型的
-  `context_window`，降级到窗口更小的模型时压缩预算可能偏大。跨 provider 混
-  不同窗口的链要自己保证窗口单调不增（或干脆只链同窗口的模型）。
+  `context_window`，压缩预算按它算。所以候选的窗口必须**不小于**主模型
+  （降级到更小的窗口会在下一次调用撞 `ContextOverflow`，而 `ContextOverflow`
+  不降级——那一步就白切了）。跨 provider 混不同窗口的链要自己保证这一点，
+  或者干脆只链同窗口的模型。
 - **历史回放看不到 `model_fallback`**：帧是瞬时的，`projectHistory` 只投影
   item，所以刷新后的线程里没有降级提示。**前端项目器
   `apps/web/src/lib/roostbot/projectFrame.ts` 目前显式丢弃这一帧**（`web/` 是

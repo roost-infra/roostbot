@@ -27,9 +27,6 @@
 //! 边界：本函数只负责**接受**回合（202 / job 成功），引擎在后台跑；
 //! 调用方拿到的 `run_id` 可以用来查状态或订阅 SSE。
 
-use std::sync::Arc;
-
-use roostbot_agent::model::Model;
 use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};

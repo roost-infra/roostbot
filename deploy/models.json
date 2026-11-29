@@ -21,8 +21,7 @@
       "context_window": 65536,
       "reasoning_efforts": [],
       "fallbacks": [
-        "deepseek-reasoner",
-        "echo"
+        "deepseek-reasoner"
       ]
     },
     {
@@ -35,8 +34,7 @@
       "context_window": 65536,
       "reasoning_efforts": [],
       "fallbacks": [
-        "deepseek-chat",
-        "echo"
+        "deepseek-chat"
       ]
     }
   ],

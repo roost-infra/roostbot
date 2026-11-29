@@ -232,6 +232,10 @@ impl AnthropicCompatModel {
                 body[key] = value.clone();
             }
         }
+        // `stream` 决定**响应是 SSE 还是普通 JSON**，是调用形态的一部分：
+        // `extra` 覆盖它会让 `stream()` 收到 JSON / `complete()` 收到 SSE，两条
+        // 路都解析不了。所以它是唯一不允许被 overlay 的字段。
+        body["stream"] = json!(stream);
         body
     }
 
@@ -244,14 +248,17 @@ impl AnthropicCompatModel {
             .json(&body)
             .send()
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(&error))?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
         // 错误正文就是分类依据（Anthropic 的 `{"type":"error","error":{...}}` 也在这里）。
         // 读失败（连接中途断）不该盖掉状态码：退回空正文，至少保住 status 分类。
-        let detail = response.text().await.unwrap_or_default();
+        //
+        // 只读前 [`MAX_ERROR_BODY_BYTES`]：分类只看标记词与状态码，不需要整段正文，
+        // 而"provider 返回一个巨大的错误正文"是现成的内存放大面。
+        let detail = truncated_error_body(response).await;
         Err(classify(status.as_u16(), &detail))
     }
 }
@@ -382,6 +389,9 @@ struct ContentBlock {
 ///
 /// 与 OpenAI 的 `prompt_tokens` 含缓存部分不同，所以这里原样映射而不是相加：
 /// 相加会重复计费。
+// 字段名逐字照抄 Messages API 的线上字段：改名会让"这个数对应哪一项"变模糊，
+// 而映射错一项就是计费错误。`tokens` 后缀是 provider 的形状，不是我们的命名习惯。
+#[allow(clippy::struct_field_names)]
 #[derive(Debug, Default, Deserialize)]
 struct AnthropicUsage {
     #[serde(default)]
@@ -454,6 +464,15 @@ fn parse_completion(body: &str) -> Result<ModelResponse, ModelError> {
         }
     }
 
+    // `stop_reason: "refusal"` 是 HTTP 200 的正常结束：内容被拒。它不是"成功但空回复"，
+    // 必须变成**不可重试**的 `Refused`，否则这一轮会拿半句话当真答案继续跑
+    // （引擎也不会为 `Refused` 降级，那是对的：换模型也是同一段上下文）。
+    if parsed.stop_reason.as_deref() == Some("refusal") {
+        return Err(ModelError::Refused(format!(
+            "模型拒绝（stop_reason=refusal）：{text}"
+        )));
+    }
+
     Ok(ModelResponse {
         text: (!text.is_empty()).then_some(text),
         reasoning: (!reasoning.is_empty()).then_some(reasoning),
@@ -518,15 +537,16 @@ struct ToolUseBuilder {
 
 impl ToolUseBuilder {
     fn args(self) -> Value {
-        let parsed = if self.arguments.trim().is_empty() {
+        if self.arguments.trim().is_empty() {
             // 没有 delta：参数就是初始 input（无参工具 → `{}`）。
-            self.initial_input
-        } else {
-            serde_json::from_str(&self.arguments)
-                .ok()
-                .or(self.initial_input)
-        };
-        parsed.unwrap_or_else(|| json!({}))
+            return self.initial_input.unwrap_or_else(|| json!({}));
+        }
+        // 有增量就以**增量**为准。拼接失败时不要回落到 `initial_input`：那会把
+        // "参数解析失败"伪装成"无参调用"，让工具拿错参数继续跑（比失败更危险）。
+        serde_json::from_str(&self.arguments).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, arguments = %self.arguments, "工具参数不是合法 JSON，按空对象处理");
+            json!({})
+        })
     }
 }
 
@@ -546,9 +566,32 @@ struct StreamAccumulator {
     /// 只要收到过 usage 字段，用量就是 provider 上报的、可以计费。
     usage_seen: bool,
     finish_reason: Option<String>,
+    /// 收到过 `message_stop` = 这次流**正常结束**。
+    ///
+    /// 没有它就是被截断（网关提前关连接 / 反代超时）：已经吐出去的增量收不回来，
+    /// 但这一轮不能算"成功完成"，否则半句话会被当成完整答案。
+    saw_message_stop: bool,
 }
 
+/// 一次流式响应最多累计多少字节（正文 + 思考 + 工具参数）。
+///
+/// 16 MiB ≈ 400 万汉字，远大于任何正常输出（`max_tokens` 上限 32k token），
+/// 但足以挡住"上游无限吐增量"这种内存放大（CWE-400）。
+/// 超过就按**可重试**的传输错误结束，让引擎的重试/降级去处理，而不是 OOM。
+const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
 impl StreamAccumulator {
+    /// 已累计的字节数（正文 + 思考 + 全部工具参数）。
+    fn buffered_bytes(&self) -> usize {
+        self.text.len()
+            + self.reasoning.len()
+            + self
+                .tool_calls
+                .values()
+                .map(|builder| builder.arguments.len())
+                .sum::<usize>()
+    }
+
     /// 吃一个 SSE 事件，返回本次应该回调出去的增量。
     ///
     /// `event_name` 只在 data 里没有 `type` 时兜底：官方两种都给，但有的网关
@@ -587,17 +630,18 @@ impl StreamAccumulator {
             }
             // 工具参数攒完、或 text/thinking block 结束：没有新内容要发，
             // 累积器在 `finish` 时统一产出（工具调用必须整体可用，不能半个）。
-            "content_block_stop" => {}
+            //
+            // `ping` 是心跳：任何字段都不该进上下文。
+            "content_block_stop" | "ping" => {}
+            // 流正常结束（usage 已在 message_start / message_delta 收齐）。
+            // 记下来是为了区分"正常收尾"与"被截断"，见 `saw_message_stop`。
+            "message_stop" => self.saw_message_stop = true,
             "message_delta" => {
                 if let Some(delta) = &event.delta {
                     self.finish_reason.clone_from(&delta.stop_reason);
                 }
                 self.note_usage(event.usage.as_ref());
             }
-            // 流正常结束。usage 已经在 message_start / message_delta 里收齐。
-            "message_stop" => {}
-            // 心跳：只是保活，任何字段都不该进上下文。
-            "ping" => {}
             // 流内错误（HTTP 已经 200）。分类规则与 HTTP 状态码路径共用一套标记。
             "error" => {
                 let error = event.error.unwrap_or_default();
@@ -611,6 +655,12 @@ impl StreamAccumulator {
                 tracing::debug!(event = other, "忽略未知 Anthropic SSE 事件");
             }
         }
+        if self.buffered_bytes() > MAX_STREAM_BYTES {
+            return Err(ModelError::upstream(
+                RetryReason::Network,
+                format!("流式响应超过 {MAX_STREAM_BYTES} 字节上限，已中止"),
+            ));
+        }
         Ok(pieces)
     }
 
@@ -618,7 +668,7 @@ impl StreamAccumulator {
         match block.kind.as_str() {
             "tool_use" => {
                 let builder = self.tool_calls.entry(index).or_default();
-                builder.id = block.id.clone();
+                builder.id.clone_from(&block.id);
                 builder.name = block.name.clone().unwrap_or_default();
                 builder.initial_input = block.input.clone().filter(|value| !value.is_null());
             }
@@ -738,7 +788,10 @@ impl Model for AnthropicCompatModel {
 
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let response = self.send(self.body(request, false)).await?;
-        let body = response.text().await.map_err(map_reqwest_error)?;
+        let body = response
+            .text()
+            .await
+            .map_err(|error| map_reqwest_error(&error))?;
         parse_completion(&body)
     }
 
@@ -761,7 +814,22 @@ impl Model for AnthropicCompatModel {
                 sink(piece);
             }
         }
-        Ok(acc.finish())
+        // 没等到 `message_stop` 就 EOF：算传输中断（可重试），而不是"成功但很短"。
+        if !acc.saw_message_stop {
+            return Err(ModelError::upstream(
+                RetryReason::Network,
+                "SSE 流在 message_stop 之前结束（上游或反代提前关闭）".to_owned(),
+            ));
+        }
+        let response = acc.finish();
+        // 流式路径的拒绝也落在 `stop_reason` 上（HTTP 已经 200）。
+        if response.finish_reason.as_deref() == Some("refusal") {
+            return Err(ModelError::Refused(format!(
+                "模型拒绝（stop_reason=refusal）：{}",
+                response.text.unwrap_or_default()
+            )));
+        }
+        Ok(response)
     }
 }
 
@@ -792,8 +860,17 @@ fn has_any(haystack: &str, needles: &[&str]) -> bool {
 
 fn classify(status: u16, body: &str) -> ModelError {
     let lower = body.to_ascii_lowercase();
-    // 只在 4xx 的正文里找语义标记：5xx/429 的正文偶尔也会出现 `max_tokens`
-    // 之类的词，把它降级成"不可重试"会让一次抖动变成整轮失败。
+    // 顺序很重要：**先认明确的、可重试的状态码**。429 / 5xx 的正文里偶尔也会出现
+    // `max_tokens`、`refusal` 之类的词，先匹配正文会把一次抖动或限流误判成
+    // "不可重试"，顺带掐掉引擎的重试与降级。
+    if status == 429 {
+        return ModelError::upstream(RetryReason::RateLimit, format!("{status}: {body}"));
+    }
+    // 529（Anthropic 的 overloaded）落在 >= 500 里。
+    if status >= 500 {
+        return ModelError::upstream(RetryReason::Server, format!("{status}: {body}"));
+    }
+    // 剩下的 4xx 才看正文里的语义标记。
     if (400..500).contains(&status) {
         if has_any(&lower, CONTEXT_MARKERS) {
             // 重试还是同一段上下文，重试没意义。
@@ -802,13 +879,6 @@ fn classify(status: u16, body: &str) -> ModelError {
         if has_any(&lower, FILTER_MARKERS) {
             return ModelError::Refused(format!("{status}: {body}"));
         }
-    }
-    if status == 429 {
-        return ModelError::upstream(RetryReason::RateLimit, format!("{status}: {body}"));
-    }
-    // 529（Anthropic 的 overloaded）落在 >= 500 里。
-    if status >= 500 {
-        return ModelError::upstream(RetryReason::Server, format!("{status}: {body}"));
     }
     // 401/403/404/400 参数错误：凭据或请求形状不对，重试只会重复烧钱。
     ModelError::Config(format!("{status}: {body}"))
@@ -843,7 +913,32 @@ fn classify_stream_error(kind: &str, message: &str) -> ModelError {
     }
 }
 
-fn map_reqwest_error(error: reqwest::Error) -> ModelError {
+/// 非 2xx 正文的读取上限：分类只看标记词，8 KiB 足够（且挡住内存放大）。
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+/// 读错误正文，超过 [`MAX_ERROR_BODY_BYTES`] 就截断（不报错：分类仍可用）。
+async fn truncated_error_body(response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            // 连接中途断：保留已经读到的部分（至少能保住状态码分类）。
+            break;
+        };
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(chunk.len());
+        body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+fn map_reqwest_error(error: &reqwest::Error) -> ModelError {
     let reason = if error.is_timeout() {
         RetryReason::Timeout
     } else {

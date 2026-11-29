@@ -411,7 +411,8 @@ impl TimedModel {
         self.telemetry
             .model_duration(&self.model_key, kind, elapsed.as_secs_f64());
         if let Ok(response) = result {
-            let usage = response.usage;
+            // Usage 不是 Copy：这里只读三个计数，借用即可（别把整份用量拷出来）。
+            let usage = &response.usage;
             self.telemetry
                 .model_tokens(&self.model_key, "input", usage.input_tokens);
             self.telemetry
