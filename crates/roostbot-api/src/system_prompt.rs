@@ -19,9 +19,12 @@
 //! 改渲染引擎。需要动态数据（身份 / 画像 / 技能）的段才增加一个
 //! [`SegmentRenderer`] 变体——那是新能力，不是"加一段"。
 //!
-//! 渲染顺序是契约（issue #57 / #194）：**基础提示 → 运行时上下文 → 引用规则 →
-//! 输出规则 → Bot 身份 → 投资画像 → 技能清单**。拼成一条 system 是前缀缓存的
-//! 前提；order 本身也进 [`registry_hash`]，顺序变了就是一次显式的版本变化。
+//! 渲染顺序是契约（issue #57 / #188 / #194）：**基础提示 → 记忆规则 → 引用规则 →
+//! 输出规则 → 运行时上下文 → Bot 身份 → 投资画像 → 技能清单**。拼成一条 system
+//! 是前缀缓存的前提；order 本身也进 [`registry_hash`]，顺序变了就是一次显式的
+//! 版本变化。其中「运行时上下文」是 issue #188 的**动态段**（工作区、时区规则、
+//! 记忆索引、任务目录，见 [`crate::runtime_context`]），静态的「记忆规则」仍在
+//! `prompts/runtime_context.md` 里。
 //!
 //! 角色只影响**哪些段参与拼接**，不改变单个段的字节：`analyst` /
 //! `chief_of_staff` 保持与组件化之前完全相同的输出；`subagent` 用更短的组合；
@@ -50,7 +53,7 @@ pub const ROLE_SUBAGENT: &str = "subagent";
 ///
 /// 它不直接进模型上下文（否则每次发版都会破缓存），只进 [`registry_hash`]：
 /// 版本变化让"这一份 system 是哪个组合渲染的"可被观测与断言。
-pub const PROMPT_REGISTRY_VERSION: &str = "1";
+pub const PROMPT_REGISTRY_VERSION: &str = "2";
 
 /// 静态段正文：编译期嵌入，运行时不读磁盘。
 ///
@@ -136,6 +139,11 @@ pub struct PromptContext<'a> {
     pub profile: Option<&'a str>,
     /// [`crate::skills_prompt::render_skills_prompt`] 的输出。
     pub skills: Option<&'a str>,
+    /// [`crate::runtime_context::render`] 的输出（issue #188）。
+    ///
+    /// 只含**不随回合变化**的事实；每回合的绝对时间走会话历史里单独追加的
+    /// `[System context update]`，不进这条 system（否则头部每回合都要重写）。
+    pub runtime: Option<&'a str>,
 }
 
 /// 一个提示词段：注册表里的一行。
@@ -164,6 +172,8 @@ enum SegmentRenderer {
     InvestingProfile,
     /// 技能清单（T7a / T8b）。
     Skills,
+    /// 运行时上下文（issue #188）：工作区 + 时区规则 + 记忆索引 + 任务目录。
+    RuntimeContext,
 }
 
 impl PromptSegment {
@@ -193,6 +203,14 @@ impl PromptSegment {
             id: "investing_profile",
             roles: &[ROLE_ANALYST, ROLE_CHIEF_OF_STAFF],
             renderer: SegmentRenderer::InvestingProfile,
+        }
+    }
+
+    const fn runtime_context() -> Self {
+        Self {
+            id: "runtime_context_data",
+            roles: &[],
+            renderer: SegmentRenderer::RuntimeContext,
         }
     }
 
@@ -244,6 +262,7 @@ impl PromptSegment {
                 // 清单自己带 `## Available Skills` 标题（dsalpha 的分节），这里不再套一层。
                 non_empty(context.skills).map(prepend_newline)
             }
+            SegmentRenderer::RuntimeContext => non_empty(context.runtime).map(prepend_newline),
         }
     }
 
@@ -254,6 +273,7 @@ impl PromptSegment {
             SegmentRenderer::BotIdentity => "fn:bot_identity",
             SegmentRenderer::InvestingProfile => "fn:investing_profile",
             SegmentRenderer::Skills => "fn:skills",
+            SegmentRenderer::RuntimeContext => "fn:runtime_context_data",
         }
     }
 }
@@ -271,6 +291,7 @@ pub const SEGMENTS: &[PromptSegment] = &[
         CITATION_TEMPLATE,
     ),
     PromptSegment::template("output", &[], OUTPUT_TEMPLATE),
+    PromptSegment::runtime_context(),
     PromptSegment::bot_identity(),
     PromptSegment::investing_profile(),
     PromptSegment::skills(),
@@ -310,6 +331,21 @@ pub fn render_with_profile(
     profile: Option<&str>,
     skills: Option<&str>,
 ) -> String {
+    render_session(identity, profile, None, skills)
+}
+
+/// 同上，外加 issue #188 的**运行时上下文段**（工作区 / 时区规则 / 记忆索引 /
+/// 任务目录）。
+///
+/// 会话链路（`conversation::sync_session_system`）用这个入口：`runtime` 是
+/// [`crate::runtime_context::render`] 的输出，缺席不注入空小节。
+#[must_use]
+pub fn render_session(
+    identity: Option<BotIdentity<'_>>,
+    profile: Option<&str>,
+    runtime: Option<&str>,
+    skills: Option<&str>,
+) -> String {
     let role = identity
         .filter(|identity| !identity.name.trim().is_empty())
         .map(|identity| identity.role.trim())
@@ -321,6 +357,7 @@ pub fn render_with_profile(
             identity,
             profile,
             skills,
+            runtime,
         },
     )
 }
@@ -658,10 +695,42 @@ mod tests {
                 "runtime_context",
                 "citation",
                 "output",
+                "runtime_context_data",
                 "bot_identity",
                 "investing_profile",
                 "skills",
             ]
+        );
+    }
+
+    /// issue #188：运行时上下文段排在静态段之后、身份之前；缺席不产生字节。
+    #[test]
+    fn runtime_context_sits_between_static_segments_and_identity() {
+        let runtime = "## 当前工作区\n\n- 名称：home\n";
+        let text = render_session(
+            Some(identity("风控分析师", "analyst", "先问仓位")),
+            Some("## 用户投资画像\n- 风险偏好：稳健\n"),
+            Some(runtime),
+            Some("- review: 审代码"),
+        );
+        assert!(text.starts_with(&base()));
+        let runtime_at = text.find("## 当前工作区").expect("运行时上下文在");
+        let identity_at = text.find("你的身份：").expect("身份在");
+        let profile_at = text.find("## 用户投资画像").expect("画像在");
+        let skills_at = text.find("## Available Skills").expect("清单在");
+        assert!(
+            runtime_at < identity_at && identity_at < profile_at && profile_at < skills_at,
+            "顺序必须是 运行时上下文 → 身份 → 画像 → 技能清单"
+        );
+
+        // 缺席（None / 空白）不产生任何字节：与 `render_with_profile` 完全一致。
+        assert_eq!(
+            render_session(None, None, None, Some("- a: b")),
+            render_with_profile(None, None, Some("- a: b"))
+        );
+        assert_eq!(
+            render_session(None, None, Some("   "), None),
+            render_with_profile(None, None, None)
         );
     }
 
@@ -679,7 +748,7 @@ mod tests {
                 .iter()
                 .all(|segment| !segment.id.is_empty() && !segment.fingerprint().is_empty())
         );
-        assert_eq!(PROMPT_REGISTRY_VERSION, "1");
+        assert_eq!(PROMPT_REGISTRY_VERSION, "2");
     }
 
     /// 模板替换只认三个路径占位符；所有嵌入模板都必须被完整替换。
@@ -709,6 +778,7 @@ mod tests {
             identity: None,
             profile: Some("## 画像\n"),
             skills: Some("- a: b"),
+            runtime: None,
         };
         let text = render_for_role(ROLE_ANALYST, present);
         assert!(text.starts_with(&base()));
