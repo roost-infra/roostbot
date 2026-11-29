@@ -793,8 +793,7 @@ impl McpDirectTool {
         // 调用前复核快照：工具可能在回合中途被重新同步掉、或绑定改回了 ptc。
         // 快照是唯一工具清单来源，所以这里不是"额外保险"，是语义的一部分。
         self.ensure_still_direct().await?;
-        let result = self.call_remote(args).await?;
-        Ok(ToolOutput::text(result))
+        self.call_remote(args).await.map_err(ToolError::from)
     }
 
     /// 复核快照里仍然存在这个工具，且绑定仍然是 direct/both。
@@ -822,8 +821,13 @@ impl McpDirectTool {
         Ok(())
     }
 
-    /// 真正的一次 typed call。返回给模型的文本（大结果已经落盘）。
-    async fn call_remote(&self, args: Value) -> Result<String, McpDirectError> {
+    /// 真正的一次 typed call。返回给模型的文本（大结果已经落盘）+ 图片制品。
+    ///
+    /// issue #191：Playwright 的 `browser_take_screenshot` 在 `content` 里返回
+    /// `{type:"image", data, mimeType}`。这些字节不能变成模型读的 JSON 文本
+    /// （base64 既撑爆上下文又读不懂），也不能被 256 KiB 落盘规则吞掉；这里把
+    /// 图片提升成 `ToolOutput.artifact`，由 `ImageCapture` 在下一轮按多模态发送。
+    async fn call_remote(&self, args: Value) -> Result<ToolOutput, McpDirectError> {
         let mut session = RpcSession::new(&self.endpoint);
         session.initialize().await?;
         let reply = session
@@ -835,16 +839,16 @@ impl McpDirectTool {
             .await?;
         let envelope = result_of(&reply)?;
         let value = unwrap_content(envelope);
-        let rendered = render(&value);
-        if rendered.len() <= RESULT_MAX_BYTES {
-            return Ok(rendered);
-        }
-        Ok(spill_result(
-            &self.workspace_root,
-            &self.server,
-            &self.tool,
-            &rendered,
-        ))
+        let artifact = image_artifact(&value);
+        let rendered = render_for_model(&value);
+        let content = if rendered.len() <= RESULT_MAX_BYTES {
+            rendered
+        } else {
+            spill_result(&self.workspace_root, &self.server, &self.tool, &rendered)
+        };
+        let mut output = ToolOutput::text(content);
+        output.artifact = artifact;
+        Ok(output)
     }
 }
 
@@ -1212,6 +1216,80 @@ fn render(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+/// MCP `content` 里的图片块 → `ImageCapture` 认得的制品。
+///
+/// 形状：`{"images":[{"type":"image","media_type":…,"data":"data:…;base64,…"}]}`。
+/// 没有图片块返回 `None`（绝大多数工具结果，行为逐字节不变）。
+fn image_artifact(value: &Value) -> Option<Value> {
+    let blocks = value.get("content").and_then(Value::as_array)?;
+    let mut images = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(data) = block.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let media_type = block
+            .get("mimeType")
+            .or_else(|| block.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        images.push(json!({
+            "type": "image",
+            "media_type": media_type,
+            "data": format!("data:{media_type};base64,{data}"),
+        }));
+    }
+    (!images.is_empty()).then(|| json!({ "images": images }))
+}
+
+/// 给模型读的文本：图片块换成一句占位（base64 不进上下文），其余原样渲染。
+fn render_for_model(value: &Value) -> String {
+    let blocks = value
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        });
+    let Some(blocks) = blocks else {
+        return render(value);
+    };
+
+    let mut lines = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    lines.push(text.to_owned());
+                }
+            }
+            Some("image") => {
+                let media_type = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image");
+                let bytes = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map_or(0, |data| data.trim_end_matches('=').len() * 3 / 4);
+                lines.push(format!("[图片：{media_type}，{bytes} 字节]"));
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        "[工具返回了图片，已作为多模态内容附在下一轮上下文]".to_owned()
+    } else {
+        lines.join("\n")
     }
 }
 
@@ -2181,6 +2259,51 @@ mod tests {
         let stored = std::fs::read_to_string(&path).expect("结果文件应存在");
         assert_eq!(stored.len(), RESULT_MAX_BYTES + 1024);
         assert!(stored.bytes().all(|byte| byte == b'a'));
+    }
+
+    /// 10b) MCP 图片块：base64 不进模型文本，提升成 ImageCapture 认得的制品。
+    #[tokio::test]
+    async fn image_content_becomes_an_artifact_not_base64_text() {
+        let (url, _fake, _handle) = start_fake(|_body| {
+            json!({"content": [
+                {"type": "text", "text": "Took a screenshot"},
+                {"type": "image", "data": "QUJD", "mimeType": "image/png"},
+            ]})
+        })
+        .await;
+        let dir = TempDir::new().expect("临时目录");
+        let state = test_state(dir.path().to_path_buf());
+        let workspace_id = home(&state, "alice").await;
+        let key = add_server(
+            &state,
+            workspace_id,
+            server_draft("demo", McpTransport::Http, Some(&url)),
+        )
+        .await;
+        set_tools(
+            &state,
+            &key,
+            &[("shot", ToolBinding::Direct)],
+            &[("shot", "截图")],
+        )
+        .await;
+
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
+        let tool = tool_named(&surface, "demo__shot");
+        let output = tool.call(&tool_ctx(), json!({})).await.expect("调用成功");
+        assert!(output.content.contains("Took a screenshot"));
+        assert!(
+            !output.content.contains("QUJD"),
+            "base64 不能进模型文本: {}",
+            output.content
+        );
+        let artifact = output.artifact.expect("应有图片制品");
+        assert_eq!(artifact["images"][0]["type"], json!("image"));
+        assert_eq!(artifact["images"][0]["media_type"], json!("image/png"));
+        assert_eq!(
+            artifact["images"][0]["data"],
+            json!("data:image/png;base64,QUJD")
+        );
     }
 
     /// 11) vault header：只带这个 server 引用的 key；没引用的密钥不外泄。

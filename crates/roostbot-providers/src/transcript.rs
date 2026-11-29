@@ -325,6 +325,11 @@ impl Model for RecordingModel {
         self.inner.label()
     }
 
+    /// 能力也跟随被包装的适配器（issue #191）。
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let response = self.inner.complete(request).await?;
         self.record(request, Vec::new(), &response)?;

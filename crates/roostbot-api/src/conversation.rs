@@ -1075,6 +1075,12 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             state.stores.thread.clone(),
             state.stores.subagent.clone(),
         )));
+        // issue #191：工具产出的截图/图片进下一次模型请求。模型不声明多模态时
+        // 中间件只留路径文字，不把 image_url 发上线。
+        middlewares.push(Arc::new(
+            roostbot_agent::ImageCapture::new(roostbot_agent::ImageBudget::default())
+                .with_supports_images(model.supports_images()),
+        ));
         // issue #92：读触发加载。`known_skills` 来自起跑前的 `sync_session_system`
         // （本回合清单里出现过的技能名），中间件在 `read_file` 成功后识别
         // `.agents/skills/<name>/SKILL.md` 并记进线程设置。`None` = 清单没算出来 /
