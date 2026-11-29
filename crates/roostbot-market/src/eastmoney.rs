@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cache::TtlCache;
 use crate::clist;
+use crate::combo_risk::{self, RiskSeries, SeriesPoint};
 use crate::error::MarketError;
 use crate::multisource::SourceHealth;
 use crate::panels;
@@ -92,6 +93,8 @@ pub const MAX_DETAILS_LIMIT: u32 = 100;
 pub const GUEST_UT: &str = "bd1d9ddb04089700cf9c27f6f7426281";
 /// A 股聚合端点的 TTL：全市场 clist 一次要翻几十页，45s 内共享同一份结果。
 pub const ASHARE_TTL: Duration = Duration::from_secs(45);
+/// 组合风险 TTL：日线一天最多变一次，5 分钟内共享同一份结果（#172）。
+pub const COMBO_RISK_TTL: Duration = Duration::from_secs(300);
 /// clist 单页大小：上游硬上限 100（`pz=6000` 也只回 100 行，2026-11 实测）。
 pub const CLIST_PAGE_SIZE: usize = 100;
 /// 全市场最多翻多少页（100 页 = 1 万只，A 股约 5600 只）。
@@ -202,6 +205,8 @@ pub struct EastmoneyConfig {
     pub details_ttl: Duration,
     /// A 股聚合（breadth / rank / sectors / volume-surge）缓存 TTL。
     pub ashare_ttl: Duration,
+    /// 组合风险（combo-risk）缓存 TTL：5 分钟。
+    pub combo_risk_ttl: Duration,
     /// secid 正缓存 TTL。
     pub secid_ttl: Duration,
     /// secid 负缓存 TTL（未知标的不要每次都打搜索）。
@@ -231,6 +236,7 @@ impl Default for EastmoneyConfig {
             earnings_ttl: EARNINGS_TTL,
             details_ttl: DETAILS_TTL,
             ashare_ttl: ASHARE_TTL,
+            combo_risk_ttl: COMBO_RISK_TTL,
             secid_ttl: Duration::from_secs(3600),
             secid_negative_ttl: Duration::from_secs(300),
             cache_capacity: 2048,
@@ -1525,6 +1531,66 @@ impl EastmoneyProvider {
         items.truncate(limit.clamp(1, MAX_VOLUME_SURGE_LIMIT));
         Ok((json!({ "days": days, "items": items }), as_of))
     }
+
+    /// `ashare_combo_risk` 的取数：逐只 + 基准取日线，对齐后交给
+    /// [`combo_risk`] 计算。任意一只取数失败、或让本端的日线缓存降级为
+    /// stale，都整单失败（由本端点的 stale 缓存兜底，没有就 502）：组合风险
+    /// 不能把旧日线放进一个看起来新鲜的组合读数里。
+    async fn ashare_combo_risk_inner(
+        &self,
+        symbols: &[String],
+        weights: &[f64],
+        days: u32,
+        benchmark: &str,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let lookback = days.clamp(combo_risk::MIN_WINDOW, combo_risk::MAX_WINDOW);
+        // 标的与基准共用同一次并发取数，顺序必须与 symbols 一致（权重按序对应）。
+        let mut requested: Vec<(&str, InstrumentKind)> = symbols
+            .iter()
+            .map(|symbol| (symbol.as_str(), InstrumentKind::Stock))
+            .collect();
+        requested.push((benchmark, InstrumentKind::Index));
+        let results = join_all(
+            requested
+                .iter()
+                .map(|(symbol, kind)| async move { self.daily(*kind, symbol, lookback).await }),
+        )
+        .await;
+
+        let mut series = Vec::with_capacity(symbols.len());
+        let mut benchmark_series = None;
+        let mut latest = 0_i64;
+        for ((symbol, _), body) in requested.iter().zip(results) {
+            let body = body?;
+            // 日线自己已经降级：旧数据能算，但算出来的组合读数会被读成"现在"。
+            // 交给本端点缓存按 stale 回填或 502，不混算。
+            if body.get("stale").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(MarketError::upstream(format!(
+                    "{symbol} 的日线降级为 stale，组合风险不混算旧数据"
+                )));
+            }
+            let (risk, series_as_of) = risk_series(symbol, &body)?;
+            latest = latest.max(series_as_of);
+            if *symbol == benchmark {
+                benchmark_series = Some(risk);
+            } else {
+                series.push(risk);
+            }
+        }
+        let benchmark_series = benchmark_series.ok_or_else(|| MarketError::Invalid {
+            message: format!("基准 {benchmark} 没有可用的日线"),
+        })?;
+        let combo = combo_risk::compute(&series, &benchmark_series, weights);
+        if combo.aligned_days < combo_risk::MIN_HISTORY_DAYS {
+            return Err(MarketError::InsufficientHistory {
+                available: combo.aligned_days,
+                minimum: combo_risk::MIN_HISTORY_DAYS,
+            });
+        }
+        let body = combo.to_json(days, benchmark);
+        let as_of = DateTime::<Utc>::from_timestamp_millis(latest).unwrap_or_else(Utc::now);
+        Ok((body, as_of))
+    }
 }
 
 /// 面板里的可选块：失败只记一条 warn，然后省略——不拖垮整份概览。
@@ -1978,6 +2044,65 @@ impl MarketProvider for EastmoneyProvider {
     ) -> Result<Value, MarketError> {
         self.push2ex().unusual(kinds, limit).await
     }
+    async fn ashare_combo_risk(
+        &self,
+        symbols: &[String],
+        weights: &[f64],
+        days: u32,
+        benchmark: &str,
+    ) -> Result<Value, MarketError> {
+        let weights_key: Vec<String> = weights
+            .iter()
+            .map(|weight| format!("{weight:.6}"))
+            .collect();
+        let key = format!(
+            "native:ashare:combo-risk:{}:{}:{days}:{benchmark}",
+            symbols.join(","),
+            weights_key.join(",")
+        );
+        self.cached(&key, self.config.combo_risk_ttl, chrono_tz::UTC, || async {
+            self.ashare_combo_risk_inner(symbols, weights, days, benchmark)
+                .await
+        })
+        .await
+    }
+}
+
+/// 日线信封 → 组合风险输入（日期 + 收盘价）与该序列的最新时间戳（Unix ms）。
+fn risk_series(symbol: &str, body: &Value) -> Result<(RiskSeries, i64), MarketError> {
+    let rows = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| MarketError::Invalid {
+            message: format!("{symbol} 的日线缺少 data 数组"),
+        })?;
+    let mut points = Vec::with_capacity(rows.len());
+    let mut latest = 0_i64;
+    for row in rows {
+        let (Some(time), Some(date), Some(close)) = (
+            row.get("time").and_then(Value::as_i64),
+            row.get("time_iso")
+                .and_then(Value::as_str)
+                .and_then(|raw| raw.get(0..10)),
+            row.get("close").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        latest = latest.max(time);
+        points.push(SeriesPoint {
+            date: date.to_owned(),
+            close,
+        });
+    }
+    let name = body.get("name").and_then(Value::as_str).map(str::to_owned);
+    Ok((
+        RiskSeries {
+            symbol: symbol.to_owned(),
+            name,
+            points,
+        },
+        latest,
+    ))
 }
 
 /// 一次成功取数的统一信封。

@@ -27,6 +27,7 @@ describe('ashare-dashboard contribution', () => {
       'ashare.limitPools',
       'ashare.sentiment',
       'ashare.unusual',
+      'ashare.comboRisk',
     ]);
   });
 

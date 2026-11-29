@@ -25,6 +25,7 @@ import { AshareHealthView } from '../AshareHealthWidget';
 import type { AshareHealthViewProps } from '../AshareHealthWidget';
 import type {
   AshareBreadth,
+  AshareComboRisk,
   AshareHealth,
   AshareIndicators,
   AshareLimitPoolItem,
@@ -53,6 +54,8 @@ import { AshareSentimentView } from '../AshareSentimentWidget';
 import type { AshareSentimentViewProps } from '../AshareSentimentWidget';
 import { AshareUnusualView } from '../AshareUnusualWidget';
 import type { AshareUnusualViewProps } from '../AshareUnusualWidget';
+import { AshareComboRiskView } from '../AshareComboRiskWidget';
+import type { AshareComboRiskViewProps } from '../AshareComboRiskWidget';
 import type { WatchlistRow } from '../../../hooks/useWatchlistData';
 
 beforeAll(async () => {
@@ -1000,5 +1003,154 @@ describe('ashare.unusual', () => {
     renderView(<AshareUnusualView {...unusualProps({ stale: true })} />);
     expect(screen.getByText('14:55:30')).toBeInTheDocument();
     expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+});
+
+// --- ashare.comboRisk -----------------------------------------------------
+
+function comboRisk(over: Partial<AshareComboRisk> = {}): AshareComboRisk {
+  return {
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    stale: false,
+    source: 'eastmoney',
+    window: 120,
+    benchmark: '000300.SH',
+    weights: [0.5, 0.3, 0.2],
+    items: [
+      { symbol: '600519.SH', name: '贵州茅台', weight: 0.5, volatility: 0.21, maxDrawdown: -0.12, sharpe: 1.1, beta: 0.9 },
+      { symbol: '300750.SZ', name: '宁德时代', weight: 0.3, volatility: 0.32, maxDrawdown: -0.21, sharpe: 0.8, beta: 1.3 },
+      { symbol: '000001.SZ', name: '平安银行', weight: 0.2, volatility: 0.18, maxDrawdown: -0.09, sharpe: 1.3, beta: 0.7 },
+    ],
+    portfolio: { volatility: 0.1834, maxDrawdown: -0.0912, sharpe: 1.42, beta: 0.87 },
+    concentration: { top1: 0.5, top3: 1, hhi: 0.38 },
+    matrix: {
+      symbols: ['600519.SH', '300750.SZ', '000001.SZ'],
+      corr: [
+        [1, 0.35, -0.12],
+        [0.35, 1, 0.05],
+        [-0.12, 0.05, 1],
+      ],
+    },
+    ...over,
+  };
+}
+
+const COMBO_SYMBOLS = ['600519.SH', '300750.SZ', '000001.SZ'] as const;
+
+function comboRiskProps(over: Partial<AshareComboRiskViewProps> = {}): AshareComboRiskViewProps {
+  return {
+    ...idle,
+    comboRisk: comboRisk(),
+    symbols: [...COMBO_SYMBOLS],
+    weightMode: 'equal',
+    weights: {},
+    onWeightModeChange: vi.fn(),
+    onWeightChange: vi.fn(),
+    asOf: Date.UTC(2026, 10, 29, 1, 31, 2),
+    ...over,
+  };
+}
+
+/** A 422 with the endpoint's coded short-history detail. */
+function insufficientHistoryError(available = 42, minimum = 60): Error {
+  const err = new Error('Request failed with status code 422');
+  Object.assign(err, {
+    response: {
+      status: 422,
+      data: { detail: { code: 'insufficient_history', message: 'not enough history', minimum_days: minimum, available_days: available } },
+    },
+  });
+  return err;
+}
+
+describe('ashare.comboRisk', () => {
+  it('draws the portfolio metrics and the correlation heatmap', () => {
+    renderView(<AshareComboRiskView {...comboRiskProps()} />);
+    expect(screen.getByTestId('ashare-combo-risk')).toBeInTheDocument();
+    expect(screen.getByText('18.34%')).toBeInTheDocument();
+    expect(screen.getByText('-9.12%')).toBeInTheDocument();
+    expect(screen.getByText('1.42')).toBeInTheDocument();
+    expect(screen.getByText('0.87')).toBeInTheDocument();
+    expect(screen.getByText('50.00%')).toBeInTheDocument();
+    expect(screen.getByText('0.38')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-combo-risk-matrix')).toBeInTheDocument();
+    expect(screen.getAllByTestId('ashare-combo-risk-cell')).toHaveLength(9);
+    // Row and column axes both carry the short symbol.
+    expect(screen.getAllByText('600519')).toHaveLength(2);
+  });
+
+  it('says there is no correlation data when the matrix came back empty', () => {
+    renderView(
+      <AshareComboRiskView
+        {...comboRiskProps({ comboRisk: comboRisk({ matrix: { symbols: [], corr: [] } }) })}
+      />,
+    );
+    expect(screen.getByTestId('ashare-combo-risk')).toBeInTheDocument();
+    expect(screen.queryByTestId('ashare-combo-risk-matrix')).toBeNull();
+    expect(screen.getByTestId('ashare-combo-risk-no-data')).toBeInTheDocument();
+  });
+
+  it('guides the reader to the watchlist when it is empty', () => {
+    renderView(
+      <AshareComboRiskView
+        {...comboRiskProps({ comboRisk: null, symbols: [], loading: false, error: null })}
+      />,
+    );
+    expect(screen.getByText('No combo risk')).toBeInTheDocument();
+    expect(screen.getByText(/Add symbols to your watchlist/)).toBeInTheDocument();
+    expect(screen.queryByTestId('ashare-combo-risk')).toBeNull();
+  });
+
+  it('draws the error state and retries', () => {
+    const refetch = vi.fn();
+    renderView(
+      <AshareComboRiskView {...comboRiskProps({ comboRisk: null, error: new Error('boom'), refetch })} />,
+    );
+    expect(screen.getByTestId('ashare-error')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the figures up and marks the time stale', () => {
+    renderView(<AshareComboRiskView {...comboRiskProps({ stale: true })} />);
+    expect(screen.getByTestId('ashare-combo-risk')).toBeInTheDocument();
+    expect(screen.getByTestId('ashare-as-of')).toHaveAttribute('data-stale');
+  });
+
+  it('draws the 422 short-history refusal as advice, not the generic error', () => {
+    const refetch = vi.fn();
+    renderView(
+      <AshareComboRiskView
+        {...comboRiskProps({ comboRisk: null, error: insufficientHistoryError(42, 60), refetch })}
+      />,
+    );
+    expect(screen.getByTestId('ashare-combo-risk-insufficient')).toBeInTheDocument();
+    expect(screen.getByText(/42 of 60 trading days/)).toBeInTheDocument();
+    expect(screen.queryByTestId('ashare-error')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('switches between equal and custom weights', () => {
+    const onWeightModeChange = vi.fn();
+    renderView(<AshareComboRiskView {...comboRiskProps({ onWeightModeChange })} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Custom' }));
+    expect(onWeightModeChange).toHaveBeenCalledWith('custom');
+  });
+
+  it('edits custom weights in watchlist order', () => {
+    const onWeightChange = vi.fn();
+    renderView(
+      <AshareComboRiskView
+        {...comboRiskProps({ weightMode: 'custom', weights: { '600519.SH': 0.5 }, onWeightChange })}
+      />,
+    );
+    expect(screen.getByTestId('ashare-combo-risk-weights')).toBeInTheDocument();
+    const inputs = screen.getAllByRole('spinbutton');
+    expect(inputs).toHaveLength(COMBO_SYMBOLS.length);
+    expect(inputs[0]).toHaveValue(0.5);
+    expect(inputs[1]).toHaveValue(null);
+    fireEvent.change(inputs[1], { target: { value: '2.5' } });
+    expect(onWeightChange).toHaveBeenCalledWith('300750.SZ', 2.5);
   });
 });
