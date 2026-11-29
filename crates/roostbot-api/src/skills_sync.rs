@@ -555,21 +555,30 @@ fn prune_extra_files(
 /// 一个只多了 `scripts/__pycache__/x.pyc` 的目录会与期望相等，同步于是报 unchanged，
 /// [`prune_extra_files`] 永远不会被调用。`has_unexpected_entries` 用**不过滤**的遍历
 /// 补上另一半：被过滤掉的东西也算多余。
+///
+/// 顺序是"先查干净、再读内容"：`read_dir_files_into` 只按**合计字节**判上界，一串
+/// 零字节文件不涨字节数，所以它可能读很多文件才停下（文件数上限在 [`read_dir_files`]
+/// 返回之后才判）。`has_unexpected_entries` 走第一条多余项就返回，先跑它，脏目录
+/// 根本走不到读内容那一步。
 fn skill_dir_matches(target: &Path, files: &BTreeMap<String, String>) -> bool {
     target.is_dir()
-        && read_dir_files(target).is_ok_and(|actual| actual == *files)
         && !has_unexpected_entries(target, files)
+        && read_dir_files(target).is_ok_and(|actual| actual == *files)
 }
 
 /// 目录里有没有**期望之外**的条目（含 `read_dir_files_into` 会跳过的那些）。
 ///
 /// 只回答"干净 / 不干净"，不读内容：命中第一条多余项就返回。与
-/// `read_dir_files_into` 的唯一区别是**不过滤**——过滤是发现语义，判干净时它会给
-/// 出错误的乐观答案。
+/// `read_dir_files_into` 的两点区别：
+///
+/// 1. **不过滤**——过滤是发现语义，判干净时它会给出错误的乐观答案。
+/// 2. **目录也算判据**：期望集合只有文件路径，但一个目录只有在它是某个期望文件的
+///    祖先时才是合法的。这样"多了一个空目录""多了一个 `__pycache__`"都算脏，
+///    而合法的嵌套包（`scripts/`、`references/`）一个都不会被误判成脏。
+///
+/// 因为没有编号预算，这里不需要"访问计数"：每次下降都必须是期望路径的前缀，
+/// 所以遍历规模天然被期望集合本身限住，一个装满零字节垃圾的目录第一条就返回。
 fn has_unexpected_entries(dir: &Path, expected: &BTreeMap<String, String>) -> bool {
-    // 期望文件数 + 一个宽裕的余量：走到这个数说明"多得多"，不必走完。
-    let budget = expected.len() + usize::try_from(MAX_SKILL_FILES).unwrap_or(usize::MAX);
-    let mut visited = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let Ok(entries) = fs::read_dir(&current) else {
@@ -579,25 +588,26 @@ fn has_unexpected_entries(dir: &Path, expected: &BTreeMap<String, String>) -> bo
             let Ok(entry) = entry else {
                 return true;
             };
-            visited += 1;
-            if visited > budget {
-                return true;
-            }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
                 return true;
             };
+            let Ok(rel) = path.strip_prefix(dir) else {
+                return true;
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
             if kind.is_dir() {
+                // 合法目录 = 某个期望文件的祖先（`scripts/x.py` 让 `scripts` 合法）。
+                let prefix = format!("{rel}/");
+                if !expected.keys().any(|key| key.starts_with(&prefix)) {
+                    return true;
+                }
                 stack.push(path);
                 continue;
             }
             if !kind.is_file() {
                 continue;
             }
-            let Ok(rel) = path.strip_prefix(dir) else {
-                return true;
-            };
-            let rel = rel.to_string_lossy().replace('\\', "/");
             if !expected.contains_key(&rel) {
                 return true;
             }
@@ -1815,6 +1825,42 @@ mod tests {
             lock.skills["morning-note"].source_type,
             SOURCE_TYPE_PLATFORM
         );
+    }
+
+    /// 合法的嵌套包不能被判成脏：目录只有在它不是任何期望文件的祖先时才算多余。
+    ///
+    /// 这条防的是一个"每次同步都重写"的活锁：`has_unexpected_entries` 若把目录本身
+    /// 也当多余项（期望集合里只有文件路径），`scripts/`、`references/` 会让每个多文件
+    /// 平台包永远处于"脏"状态，同步每次都重写整棵树，`.agents/skills` 变成每回合
+    /// 全量重写。计数器式预算同样会漏——目录也占名额，包一深就超。
+    #[tokio::test]
+    async fn nested_platform_packs_are_not_rewritten_every_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySkillStore::new());
+        let workspace = WorkspaceId::now();
+        sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+            .await
+            .unwrap();
+
+        let packed: Vec<&str> = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .filter(|skill| skill.files.iter().any(|(path, _)| path.contains('/')))
+            .map(|skill| skill.name)
+            .collect();
+        assert!(!packed.is_empty(), "至少要有一个多文件内置技能");
+
+        // 连续三次同步都必须是 no-op：一次是"写完之后"，两次是"读回来之后"。
+        for round in 0..3 {
+            let report =
+                sync_workspace_skills(store.as_ref(), "user-alice", workspace, &root(&temp))
+                    .await
+                    .unwrap();
+            assert!(
+                report.platform_written.is_empty(),
+                "第 {round} 轮不该重写任何平台包: {:?}",
+                report.platform_written
+            );
+        }
     }
 
     /// 被 `read_dir_files` 过滤掉的东西也算"目录不干净"。
