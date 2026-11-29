@@ -32,7 +32,7 @@ import { FoldPanel } from './FoldPanel';
 import { CardArrivals, type ArrivingCard } from './CardArrivals';
 import { useMotionSafe } from '@/lib/reducedMotion';
 import { useProseReport } from './proseTyping';
-import { projectContent, blockIsProcess, blockVisible, replyStartKey, streamingTextBlockIndex, type ContentProjection } from './contentProjection';
+import { projectContent, blockIsProcess, blockVisible, replyStartKey, streamingTextBlockIndex, MARKET_ARTIFACT_TYPES, type ContentProjection } from './contentProjection';
 import { EMPTY_OBJ } from './types';
 import type { ContentSegmentRecord, FoldState, ToolCallProcessRecord } from './types';
 import type {
@@ -292,8 +292,19 @@ export const MessageContentSegments = memo(function MessageContentSegments({ seg
   // than drawing it again, cutting its arrival short. Blank text between the
   // two parts nothing; a block held for the prose, or folding or showing
   // apart from its neighbour, does.
-  const lookupType = renderBlocks.map((block) => (block.type === 'compact_artifact' && block.card?.kind === 'call'
-    && projection.roles.get(block.key) === 'process' ? block.card.type : null));
+  //
+  // A market card that survives the fold is still part of such a run: whether
+  // it stays on screen after the turn is a separate decision from how the run
+  // reads, and dropping it here would split two adjacent quotes into two boxes
+  // the moment the turn settles. Other retained cards (a preview, a receipt)
+  // are distinct deliverables and keep a box each.
+  const lookupType = renderBlocks.map((block) => {
+    if (block.type !== 'compact_artifact' || block.card?.kind !== 'call') return null;
+    const role = projection.roles.get(block.key);
+    return role === 'process' || (role === 'retain' && MARKET_ARTIFACT_TYPES.has(block.card.type))
+      ? block.card.type
+      : null;
+  });
   const joinsAbove: boolean[] = new Array(renderBlocks.length).fill(false);
   for (let i = 0, above = -1; i < renderBlocks.length; i++) {
     if (isBlankText(renderBlocks[i])) continue;
