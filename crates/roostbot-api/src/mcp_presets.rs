@@ -1007,6 +1007,7 @@ pub async fn register_preset(
 /// 工作区快照）与"没有 vault header"；HTTP 出口与解包复用同一条实现。
 #[derive(Debug)]
 pub struct PresetMcpTool {
+    server: String,
     spec: ToolSpec,
     url: String,
     remote_name: String,
@@ -1016,8 +1017,9 @@ pub struct PresetMcpTool {
 impl PresetMcpTool {
     /// 从注册结果造一个工具。
     #[must_use]
-    pub fn new(url: &str, draft: &PresetToolDraft, requires_approval: bool) -> Self {
+    pub fn new(server: &str, url: &str, draft: &PresetToolDraft, requires_approval: bool) -> Self {
         Self {
+            server: server.to_owned(),
             spec: draft.spec.clone(),
             url: url.to_owned(),
             remote_name: draft.remote_name.clone(),
@@ -1028,6 +1030,10 @@ impl PresetMcpTool {
 
 #[async_trait]
 impl Tool for PresetMcpTool {
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.server)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
@@ -1185,6 +1191,7 @@ pub async fn attach_sidecar_packs_with(
                     continue;
                 }
                 let tool = SandboxMcpTool::new(
+                    &pack.name,
                     ToolSpec {
                         name,
                         description: draft.description.clone(),
@@ -1254,6 +1261,7 @@ pub async fn attach_presets(
                 continue;
             }
             registry.register(Arc::new(PresetMcpTool::new(
+                &registration.preset,
                 &registration.url,
                 draft,
                 requires_approval,

@@ -352,29 +352,35 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 }
 ```
 
-名字口径：内置工具用 registry 里的真名（`execute_code` / `read_file` …）；MCP 工具
-用 `<server>__<tool>`。
+<!-- coderabbit-ai-generated:v1 -->
 
-- **`enabled_tools`** 两种写法都认：具体工具名，或整台 server 名（`gh` = `gh__*`
-  全部）。`disabled_tools` **只认工具名**——它是逐字比较的，允许一条不生效的 server
-  简写等于让用户以为关了其实没关（422 会说清该用 `enabled_mcp_servers`）。
-- `<server>__<tool>` 的工具段在**该 server 的快照已同步**时必须逐字存在（拼写错误的
-  名字直接 400）；还没同步过时只校验形状，允许"先配后同步"。
-- server 名（规范化后）超过 46 字节时**不能**出现在 `enabled_mcp_servers` 或
-  `enabled_tools` 的整台简写里：工具名会被 `direct_tool_name` 截断（
-  `<前 46 字节>__<摘要>`），两台 server 可能共享同一段前缀，"按 server 裁剪"无法
-  可靠判定 → 400 `server_name_too_long`，请改用具体工具名（它的名字是逐字精确的）。
+<!-- coderabbit-ai-generated-section:v1:956b1173fdc47a7b2fb564454579dadf1b7f8637970e041be23047b2e1c08061 -->
+
+名字口径：内置工具用 registry 里的真名（`execute_code` / `read_file` …）；具体 MCP
+工具用 registry 公布的名字（例如 `gh__create_issue`）。`enabled_tools` 也接受整台
+server 的配置原名（例如 `gh`）。含 `__` 的条目按具体工具名解析；server 原名含 `__` 时请用
+`enabled_mcp_servers`。该字段只接受配置原名。工具名中的截断
+或规范化前缀不是 server 别名；之前按规范化前缀保存的整台 server 条目应改写为原名。
+`disabled_tools` 只接受具体工具名。server 快照已同步（即使工具列表为空）时，具体工具名
+必须逐字命中快照。未同步时，可用无歧义的规范化 server 前缀提前配置具体工具。
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:500eedcb3a9f9230a15704fe0d0aa2b6f9d6c448c71e2af330c3e642bae1e1e9 -->
 
 | 状态码 | `detail` | 何时 |
 |---|---|---|
 | 400 | `{"code": "unknown_tool", "name": "..."}` | 白/黑名单里有工作区看不到的工具名 |
 | 400 | `{"code": "unknown_mcp_server", "name": "..."}` | `enabled_mcp_servers` 里有看不到的 server |
-| 400 | `{"code": "server_name_too_long", "name": "..."}` | server 名规范化后 > 46 字节，不能按 server 裁剪 |
 | 400 | `{"code": "tool_conflict", "name": "..."}` | 同一个名字同时在 `enabled_tools` 与 `disabled_tools` |
 | 400 | `{"code": "unknown_exposure_mode", "value": "..."}` | `tool_exposure_mode` 不是 `detailed` / `compact` |
 | 400 | `{"code": "invalid_body"}` | 请求体不是合法 JSON / `Content-Type` 不对 / 有未知字段 / 字段类型不对 |
 | 400 | `{"code": "name_too_long"}` / `{"code": "too_many_names"}` | 单个名字 > 128 字符、每个名单 > 200 项 |
 | 404 | `{"message": "工作区不存在"}` | 不存在或不是本人 |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **为什么在写入时报错而不是回合时静默跳过**：写错了却表现成"工具面里少了几个
 工具"，没人能定位。回合装配遇到**当时**不存在的名字（server 后来被删）只记 WARN

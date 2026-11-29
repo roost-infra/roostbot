@@ -66,30 +66,34 @@ create table workspace_tool_settings (
 
 名字口径：
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:775dc244ed3655fba7b40f5955099aba1d02d80b9849cac8079dbbbe6388bb00 -->
+
 - 内置工具用 registry 里的真名（`execute_code` / `run_command` / `read_file` …）；
-- MCP 工具的**server 前缀**用 `__` 之前那段（`<server>__<tool>`，见
-  `mcp_direct::direct_tool_name`）。**内置工具名不含 `__`**，所以"名字里有 `__`"
-  就是"这是 MCP 工具"——`enabled_mcp_servers` 的白名单因此不需要枚举 server：
+- MCP 工具仍用 registry 公布的名字（见 `mcp_direct::direct_tool_name`）。该名字的
+  前缀可能被规范化或截断，不能用来判断 server 身份。direct、预设及 sidecar 工具在
+  注册时记录其配置原名；`enabled_mcp_servers` 和 `enabled_tools` 的整台 server
+  简写按这个原名匹配。`enabled_tools` 中含 `__` 的名字只表示具体工具；原名含 `__` 的
+  server 用 `enabled_mcp_servers` 选择。没有来源信息但名字含 `__` 的工具在 server 白名单非空时
+  不出现。
+- `disabled_tools` 只接受具体工具名，不接受整台 server 的简写。
 
-  > `enabled_mcp_servers` 非空 ⇒ 所有名字含 `__` 且前缀不在名单里的工具下线。
-
-  这比"列出所有 server 再比对"少一次 IO，也不会因为预设（`assets/mcp/*.json`）
-  与工作区行（`mcp_servers`）两个来源而漏掉一类。
-- **server 名（规范化后）不能超过 46 字节**：`direct_tool_name` 在整名 > 64 字节时
-  把 server 段截成 `<前 46 字节>__<16 hex 摘要>`，前缀因此不再等于 server 名，两台
-  长名字还可能共享同一段前缀——靠前缀反推归属不可靠。写入侧直接 400
-  `server_name_too_long`，而不是在运行时猜（猜的两种方向都是错的：放进来会串台，
-  全丢掉会静默失效）。具体工具名不受影响，它逐字精确。
-- **整台 server 的简写只有白名单有**：`enabled_tools: ["gh"]` = `gh__*`；
-  `disabled_tools` 逐字比较，不接受简写（否则"以为关了其实没关"）。
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### 2.3 写入时校验（HTTP 400）
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d4b10776d8b6332de2a35fcb0fe4b34478fdceaa4fb5c4c27062666234a80f70 -->
 
 | 情况 | `detail.code` |
 |---|---|
 | 同一个名字同时在 `enabled_tools` 与 `disabled_tools` | `tool_conflict` |
-| `enabled_tools` / `disabled_tools` 里有既不是内置工具、也不是可见 server 的名字 | `unknown_tool` |
+| 白名单里有未知工具或 server，或黑名单里有非具体工具名 | `unknown_tool` |
 | `enabled_mcp_servers` 里有不可见的 server | `unknown_mcp_server` |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 "可见 server" = 工作区行 ∪ 该用户继承的用户级 server ∪ 内置浏览器 server ∪
 `assets/mcp/` 预设。**内置工具名的准入集合**用

@@ -97,7 +97,7 @@ pub struct WorkspaceToolSettings {
     pub enabled_tools: Vec<String>,
     /// 黑名单：命中即下线，**永远赢**。
     pub disabled_tools: Vec<String>,
-    /// MCP server 白名单：非空时只保留这些 server 的工具（按 `__` 前缀判定）。
+    /// MCP server 白名单：非空时只保留这些 server 的工具（按原始 server 名判定）。
     pub enabled_mcp_servers: Vec<String>,
     /// 描述压缩策略；缺省 `detailed`（= 不改变行为）。
     pub tool_exposure_mode: ToolExposureMode,
@@ -113,14 +113,24 @@ impl WorkspaceToolSettings {
     ///    这样"整台 server 打开"不用逐条列工具）。
     #[must_use]
     pub fn allows(&self, tool_name: &str) -> bool {
+        self.allows_with_mcp_server(
+            tool_name,
+            tool_name.split_once("__").map(|(server, _)| server),
+        )
+    }
+
+    /// 判定注册表里的工具：使用注册时的原始 server 名，不从截断的工具名推导身份。
+    #[must_use]
+    pub fn allows_with_mcp_server(&self, tool_name: &str, server: Option<&str>) -> bool {
         if self.disabled_tools.iter().any(|name| name == tool_name) {
             return false;
         }
         // 内置工具名不含 `__`；含 `__` 的一律按 MCP 工具处理（fail closed 的一侧：
         // 将来若有内置工具带 `__`，它会被 server 白名单一起挡掉，见 ADR 0032 §3）。
-        if let Some(server) = tool_name.split_once("__").map(|(server, _)| server)
+        if (server.is_some() || tool_name.contains("__"))
             && !self.enabled_mcp_servers.is_empty()
-            && !self.enabled_mcp_servers.iter().any(|name| name == server)
+            && !server
+                .is_some_and(|server| self.enabled_mcp_servers.iter().any(|name| name == server))
         {
             return false;
         }
@@ -129,9 +139,7 @@ impl WorkspaceToolSettings {
         }
         self.enabled_tools.iter().any(|allowed| {
             allowed == tool_name
-                || tool_name
-                    .split_once("__")
-                    .is_some_and(|(server, _)| allowed == server)
+                || server.is_some_and(|server| allowed == server && !allowed.contains("__"))
         })
     }
 

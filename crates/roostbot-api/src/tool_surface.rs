@@ -47,10 +47,12 @@ pub fn apply(registry: ToolRegistry, settings: &WorkspaceToolSettings) -> ToolRe
     if settings.is_default() {
         return registry;
     }
-    let settings = expand_server_names(settings);
     let mut removed = 0_usize;
     for spec in registry.specs() {
-        if !settings.allows(&spec.name) {
+        let Some(tool) = registry.get(&spec.name) else {
+            continue;
+        };
+        if !settings.allows_with_mcp_server(&spec.name, tool.mcp_server_name()) {
             registry.unregister(&spec.name);
             removed += 1;
         }
@@ -67,45 +69,6 @@ pub fn apply(registry: ToolRegistry, settings: &WorkspaceToolSettings) -> ToolRe
     } else {
         registry
     }
-}
-
-/// 配置里的 server 名与注册表里的前缀必须是同一个拼写。
-///
-/// MCP 工具名的 server 段经过 `mcp_direct::sanitize_segment`（连续下划线收敛、
-/// 首尾下划线去掉）。配置里写的是**用户看到的名字**（`mcp_servers.name`），两者
-/// 在"尾随下划线 / 连续下划线"这类边界上会不同，所以把配置里的 server 级条目
-/// 也按同一规则展开一份。内置工具名不经这条规则（它们是 registry 里的真名）。
-fn expand_server_names(settings: &WorkspaceToolSettings) -> WorkspaceToolSettings {
-    let mut expanded = settings.clone();
-    expanded.enabled_mcp_servers = with_sanitized_aliases(&settings.enabled_mcp_servers);
-    // `enabled_tools` 里不带 `__` 的条目也可能是"整台 server"的简写，同样展开。
-    let mut tools = settings.enabled_tools.clone();
-    let bare: Vec<String> = settings
-        .enabled_tools
-        .iter()
-        .filter(|name| !name.contains("__"))
-        .cloned()
-        .collect();
-    tools.extend(with_sanitized_aliases(&bare));
-    tools.sort();
-    tools.dedup();
-    expanded.enabled_tools = tools;
-    expanded
-}
-
-/// 把一组 server 名展开成"注册表里可能出现的前缀拼写"（原名 + 规范化拼写）。
-///
-/// 只做 `sanitize_segment` 这一层：**不做**"截断前缀"展开——超过
-/// [`crate::mcp_direct::MAX_SERVER_NAME_FOR_SURFACE`] 的 server 名在写入时就被拒
-/// （截断前缀可能被两台 server 共享，靠它判身份等于把别人的工具放进来）。
-fn with_sanitized_aliases(servers: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = servers.to_vec();
-    for server in servers {
-        out.push(crate::mcp_direct::sanitize_segment(server));
-    }
-    out.sort();
-    out.dedup();
-    out
 }
 
 /// 本回合**一个工具都不暴露**（"读配置失败"这条 fail-closed 路径专用）。
@@ -161,6 +124,10 @@ struct ExposureTool {
 
 #[async_trait]
 impl Tool for ExposureTool {
+    fn mcp_server_name(&self) -> Option<&str> {
+        self.inner.mcp_server_name()
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut spec = self.inner.spec();
         let description = self.mode.describe(&spec.description);
@@ -224,7 +191,7 @@ pub async fn settings_for_workspace(
 /// 不是当前部署的实际 registry：部署关掉执行面时仍允许提前配好 `execute_code`。
 #[derive(Debug, Default)]
 pub struct KnownSurface {
-    /// 可见的 MCP server（原名 + 规范化拼写；含已禁用的行——白名单可以先配后启用）。
+    /// 可见的 MCP server（原名；含已禁用的行——白名单可以先配后启用）。
     pub servers: BTreeSet<String>,
     /// **已同步过**（有快照）的 server：这些 server 的工具名必须逐字命中快照。
     pub synced_servers: BTreeSet<String>,
@@ -233,37 +200,26 @@ pub struct KnownSurface {
 }
 
 impl KnownSurface {
-    /// 一个工具名在这个工作区里是否合法。
-    ///
-    /// 三种合法形状：
-    /// 1. 内置工具名（[`crate::bot_tool_names::KNOWN_TOOL_NAMES`]）；
-    /// 2. **整台 server 的简写**——`enabled_tools` 里直接写 server 名（"这台 server
-    ///    的全部工具"），与 [`WorkspaceToolSettings::allows`] 的语义一致；
-    /// 3. `<server>__<tool>`：server 必须可见；**快照已同步时** tool 段必须逐字在
-    ///    快照里（挡住 `gh__create_isssue` 这类拼写错误），未同步（server 刚建、
-    ///    还没 `tools/list`）只校验形状——否则"先配后同步"这条路直接不可用。
-    #[must_use]
+    /// Concrete registry names only. For an unsynced server accept a canonical
+    /// unambiguous prefix so tools can be configured before the first sync.
     fn knows_tool(&self, name: &str) -> bool {
         if self.tools.contains(name) {
             return true;
         }
-        let Some((server, tool)) = name.split_once("__") else {
+        let Some((prefix, tool)) = name.split_once("__") else {
             return false;
         };
-        if tool.is_empty() || !self.servers.contains(server) {
+        if tool.is_empty() {
             return false;
         }
-        !self.synced_servers.contains(server)
-    }
-
-    /// 白名单条目：比 [`Self::knows_tool`] 多认一种"整台 server"的简写。
-    ///
-    /// 只有 `enabled_tools` 认这种简写（`allows` 里白名单确实会展开成整台 server）；
-    /// `disabled_tools` **不认**——黑名单是逐字比较的，允许一条不生效的简写等于让
-    /// 用户以为关了其实没关（见 [`validate`] 的提示）。
-    #[must_use]
-    fn knows_allow_entry(&self, name: &str) -> bool {
-        self.servers.contains(name) || self.knows_tool(name)
+        let mut servers = self
+            .servers
+            .iter()
+            .filter(|server| crate::mcp_direct::sanitize_segment(server) == prefix);
+        servers
+            .next()
+            .is_some_and(|server| !self.synced_servers.contains(server))
+            && servers.next().is_none()
     }
 }
 
@@ -292,7 +248,7 @@ pub async fn known_surface(
         .await
         .map_err(catalog_error)?;
     for row in rows {
-        insert_server(&mut surface, &row.name);
+        surface.servers.insert(row.name);
     }
     // 继承来的用户级 server。
     let rows = state
@@ -302,7 +258,7 @@ pub async fn known_surface(
         .await
         .map_err(catalog_error)?;
     for row in rows {
-        insert_server(&mut surface, &row.name);
+        surface.servers.insert(row.name);
     }
     // 内置浏览器 server（部署配了端点、能力开关打开时才有）。
     if let Some(builtin) = crate::browser::browser_mcp_entry_for(state) {
@@ -311,7 +267,15 @@ pub async fn known_surface(
     // `assets/mcp/` 的预设：地址来自部署环境变量，不占工作区行。
     let (presets, _errors) = crate::mcp_presets::load_presets(&crate::mcp_presets::presets_dir());
     for preset in presets {
-        insert_server(&mut surface, &preset.name);
+        surface.servers.insert(preset.name);
+    }
+    if let Ok(packs) = crate::mcp_presets::bundled_packs() {
+        surface.servers.extend(
+            packs
+                .iter()
+                .filter(|pack| crate::mcp_presets::sidecar_pack_selected(pack))
+                .map(|pack| pack.name.clone()),
+        );
     }
     // 快照里的工具 → `<server>__<tool>`（与注册时的拼写逐字一致）。
     //
@@ -330,13 +294,6 @@ pub async fn known_surface(
         }
     }
     Ok(surface)
-}
-
-/// 一个 server 的名字与 server 名一起进 `servers`（原名 + 规范化拼写，供 `__` 前缀比对）。
-fn insert_server(surface: &mut KnownSurface, name: &str) {
-    surface.servers.insert(name.to_owned());
-    let sanitized = crate::mcp_direct::sanitize_segment(name);
-    surface.servers.insert(sanitized);
 }
 
 /// 目录读失败 → 503/500，**不**当成空目录（见 [`known_surface`] 的文档）。
@@ -393,6 +350,17 @@ pub fn validate(
     normalize(&mut settings.disabled_tools, "disabled_tools")?;
     normalize(&mut settings.enabled_mcp_servers, "enabled_mcp_servers")?;
 
+    // Server shorthand has no meaning in the deny list. Check it before
+    // conflicts, but keep a built-in tool valid if a server shares its name.
+    for name in &settings.disabled_tools {
+        if known.servers.contains(name) && !known.tools.contains(name) {
+            return Err(unknown_tool(
+                name,
+                "（禁用整台 server 请用 enabled_mcp_servers 白名单，或逐条写工具名）",
+            ));
+        }
+    }
+
     // 同一个名字既在白名单又在黑名单：写错了，不是"黑名单优先"能解释的意图。
     if let Some(name) = settings
         .enabled_tools
@@ -405,52 +373,16 @@ pub fn validate(
             "name": name,
         })));
     }
-    // server 名过长 → 它的工具名会被截断（`<前 N 字节>__<摘要>`），"按 server 裁剪"
-    // 没法可靠判定（两个长名字可能共享同一段前缀）。写入时直接拒绝，不在运行时猜。
-    for name in settings.enabled_mcp_servers.iter().chain(
-        settings
-            .enabled_tools
-            .iter()
-            .filter(|name| !name.contains("__")),
-    ) {
-        if known.servers.contains(name)
-            && crate::mcp_direct::sanitize_segment(name).len()
-                > crate::mcp_direct::MAX_SERVER_NAME_FOR_SURFACE
-        {
-            return Err(ApiError::bad_request_with(json!({
-                "code": "server_name_too_long",
-                "message": format!(
-                    "server {name} 的名字超过 {} 字节，无法按 server 裁剪；请改用具体工具名",
-                    crate::mcp_direct::MAX_SERVER_NAME_FOR_SURFACE,
-                ),
-                "name": name,
-            })));
-        }
-    }
     for name in &settings.enabled_tools {
-        if !known.knows_allow_entry(name) {
-            return Err(ApiError::bad_request_with(json!({
-                "code": "unknown_tool",
-                "message": format!("工作区里没有这个工具: {name}"),
-                "name": name,
-            })));
+        let server_shorthand = !name.contains("__") && known.servers.contains(name);
+        if !server_shorthand && !known.knows_tool(name) {
+            return Err(unknown_tool(name, ""));
         }
     }
     for name in &settings.disabled_tools {
-        if known.knows_tool(name) {
-            continue;
+        if !known.knows_tool(name) {
+            return Err(unknown_tool(name, ""));
         }
-        // 黑名单不认"整台 server"简写：它只逐字比较，允许它等于让用户以为关了其实没关。
-        let hint = if known.servers.contains(name) {
-            "（禁用整台 server 请用 enabled_mcp_servers 白名单，或逐条写工具名）"
-        } else {
-            ""
-        };
-        return Err(ApiError::bad_request_with(json!({
-            "code": "unknown_tool",
-            "message": format!("工作区里没有这个工具: {name}{hint}"),
-            "name": name,
-        })));
     }
     for name in &settings.enabled_mcp_servers {
         if !known.servers.contains(name) {
@@ -462,6 +394,14 @@ pub fn validate(
         }
     }
     Ok(())
+}
+
+fn unknown_tool(name: &str, hint: &str) -> ApiError {
+    ApiError::bad_request_with(json!({
+        "code": "unknown_tool",
+        "message": format!("工作区里没有这个工具: {name}{hint}"),
+        "name": name,
+    }))
 }
 
 /// 去空白、丢掉空串、去重（保序）、长度上限。
@@ -591,11 +531,19 @@ mod tests {
 
     #[test]
     fn server_whitelist_drops_other_servers_tools() {
-        let registry = registry(&[
-            ("execute_code", "跑代码"),
-            ("gh__create_issue", "建 issue"),
-            ("other__ping", "ping"),
-        ]);
+        let registry = registry(&[("execute_code", "跑代码")]);
+        for (server, tool) in [("gh", "create_issue"), ("other", "ping")] {
+            let draft = crate::mcp_presets::PresetToolDraft {
+                spec: FakeTool::new(&format!("{server}__{tool}"), tool).spec,
+                remote_name: tool.to_owned(),
+            };
+            registry.register(Arc::new(crate::mcp_presets::PresetMcpTool::new(
+                server,
+                "http://127.0.0.1:9/mcp",
+                &draft,
+                false,
+            )));
+        }
         let settings = WorkspaceToolSettings {
             enabled_mcp_servers: vec!["gh".to_owned()],
             ..WorkspaceToolSettings::default()
@@ -781,49 +729,54 @@ mod tests {
     }
 
     #[test]
-    fn long_server_names_are_rejected_instead_of_silently_misfiring() {
-        // 46 字节以上的 server 名：工具名里的 server 段会被 `direct_tool_name` 截断，
-        // 两台 server 可能共享同一段前缀 → 写入时直接拒绝（ADR 0032 §2.2）。
-        let long = "s".repeat(crate::mcp_direct::MAX_SERVER_NAME_FOR_SURFACE + 10);
-        let known = known_surface(&[long.as_str()], &[]);
-
-        for settings in [
-            settings_with(&[], &[], &[long.as_str()]),
-            settings_with(&[long.as_str()], &[], &[]),
-        ] {
-            let mut settings = settings;
-            let err = validate(&mut settings, &known).expect_err("过长的 server 名必须 400");
+    fn server_shorthand_in_disabled_tools_is_rejected() {
+        let known = known_surface(&["gh", "gh__alias"], &[]);
+        for (enabled, server) in [(&[][..], "gh"), (&["gh"][..], "gh"), (&[][..], "gh__alias")] {
+            let mut settings = settings_with(enabled, &[server], &[]);
+            let err = validate(&mut settings, &known).expect_err("server shorthand is enable only");
             let ApiError::Structured { detail, .. } = err else {
-                panic!("必须是结构化 400");
+                panic!("expected structured error");
             };
-            assert_eq!(detail["code"], "server_name_too_long");
+            assert_eq!(detail["code"], "unknown_tool");
+            assert!(
+                detail["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("enabled_mcp_servers")
+            );
         }
-
-        // 长度在限内的 server 名照旧可以配。
-        let ok_name = "s".repeat(crate::mcp_direct::MAX_SERVER_NAME_FOR_SURFACE);
-        let known = known_surface(&[ok_name.as_str()], &[]);
-        let mut settings = settings_with(&[], &[], &[ok_name.as_str()]);
-        validate(&mut settings, &known).expect("上限内的 server 名合法");
     }
 
     #[test]
-    fn disabled_tools_does_not_accept_a_bare_server_name() {
-        // 黑名单是逐字比较的：允许 `disabled_tools: ["gh"]` 等于让用户以为关了
-        // 其实没关（`allows("gh__create_issue")` 不会命中）。
-        let known = known_surface(&["gh"], &[]);
-        let mut settings = settings_with(&[], &["gh"], &[]);
-        let err = validate(&mut settings, &known).expect_err("黑名单不接受 server 简写");
-        let ApiError::Structured { detail, .. } = err else {
-            panic!("必须是结构化 400");
-        };
-        assert_eq!(detail["code"], "unknown_tool");
-        assert!(
-            detail["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("enabled_mcp_servers"),
-            "错误信息要指出该用哪个字段: {detail}"
-        );
+    fn an_explicit_tool_entry_does_not_enable_a_server_with_the_same_name() {
+        let known = known_surface(&["gh", "gh__echo"], &["gh__echo"]);
+        let mut settings = settings_with(&["gh__echo"], &[], &[]);
+        validate(&mut settings, &known).expect("the selected tool is known");
+        assert!(settings.allows_with_mcp_server("gh__echo", Some("gh")));
+        assert!(!settings.allows_with_mcp_server("gh_echo__other", Some("gh__echo")));
+
+        let mut settings = settings_with(&[], &[], &["gh__echo"]);
+        validate(&mut settings, &known).expect("the full server name is known");
+        assert!(settings.allows_with_mcp_server("gh_echo__other", Some("gh__echo")));
+    }
+
+    #[test]
+    fn synced_empty_snapshot_rejects_unknown_tools() {
+        let known = synced_known_surface("gh", &[]);
+        assert!(!known.knows_tool("gh__missing"));
+    }
+
+    #[test]
+    fn concrete_tool_validation_does_not_infer_server_identity_from_an_ambiguous_prefix() {
+        let mut known = known_surface(&["git_hub", "git__hub"], &[]);
+        known.synced_servers.insert("git__hub".to_owned());
+        assert!(!known.knows_tool("git_hub__missing"));
+        assert!(!known.knows_tool("git__hub"));
+        known.tools.insert("git_hub__known".to_owned());
+        assert!(known.knows_tool("git_hub__known"));
+
+        let known = synced_known_surface("git__hub", &[]);
+        assert!(!known.knows_tool("git_hub__missing"));
     }
 
     #[test]
