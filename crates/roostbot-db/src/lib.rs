@@ -63,4 +63,5 @@ pub use repo::workspace_files::{
     WorkspaceEventRow, WorkspaceFileRow, WorkspaceFilesRepo,
 };
 pub use repo::workspace_moves::{NewWorkspaceMove, WorkspaceMoveRepo, WorkspaceMoveRow};
+pub use repo::workspace_tool_settings::{WorkspaceToolSettingsRepo, WorkspaceToolSettingsRow};
 pub use repo::workspaces::{NewWorkspace, WorkspaceRepo, WorkspaceRow};

@@ -222,12 +222,28 @@ pub fn direct_tool_name(server: &str, tool: &str) -> String {
         return base;
     }
     let digest = short_digest(server, tool);
-    let keep = MAX_TOOL_NAME_LEN.saturating_sub(TOOL_NAME_SEPARATOR.len() + digest.len());
-    format!("{}{}{}", &base[..keep], TOOL_NAME_SEPARATOR, digest)
+    format!(
+        "{}{}{}",
+        &base[..TRUNCATED_PREFIX_KEEP],
+        TOOL_NAME_SEPARATOR,
+        digest
+    )
 }
 
+/// 这个名字被截断时，server 段保留的字节数（64 - `__` - 16 hex 摘要）。
+const TRUNCATED_PREFIX_KEEP: usize =
+    MAX_TOOL_NAME_LEN.saturating_sub(TOOL_NAME_SEPARATOR.len() + SHORT_DIGEST_LEN);
+
+/// 短摘要的长度（`SHORT_DIGEST_BYTES` 个字节写成 hex）。
+const SHORT_DIGEST_LEN: usize = SHORT_DIGEST_BYTES * 2;
+
+/// [`short_digest`] 取原始摘要的前 8 个字节。
+const SHORT_DIGEST_BYTES: usize = 8;
+
 /// 一段工具名（server 或 tool）的规范化；结果非空且只含 `[A-Za-z0-9_-]`。
-fn sanitize_segment(raw: &str) -> String {
+///
+/// 校验尚未同步的具体工具名时也使用同一规则。
+pub(crate) fn sanitize_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_underscore = false;
     for ch in raw.chars() {
@@ -259,8 +275,8 @@ fn short_digest(server: &str, tool: &str) -> String {
     hasher.update([0_u8]);
     hasher.update(tool.as_bytes());
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(16);
-    for byte in digest.iter().take(8) {
+    let mut out = String::with_capacity(SHORT_DIGEST_LEN);
+    for byte in digest.iter().take(SHORT_DIGEST_BYTES) {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
@@ -765,6 +781,10 @@ struct RpcEndpoint {
 
 #[async_trait]
 impl Tool for McpDirectTool {
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.server)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
@@ -1624,6 +1644,66 @@ mod tests {
 
     // ------------------------------------------------------------------ 用例
 
+    #[tokio::test]
+    async fn workspace_allowlists_use_the_full_server_name_even_when_prefixes_collide() {
+        use roostbot_protocol::tool_surface::WorkspaceToolSettings;
+
+        let dir = TempDir::new().expect("temporary directory");
+        let state = test_state(dir.path().to_path_buf());
+        let workspace_id = home(&state, "alice").await;
+        // Truncation leaves an underscore at byte 46; the first "__" in the
+        // resulting tool name actually starts one byte earlier.
+        let prefix = format!("{}_", "s".repeat(45));
+        let allowed = format!("{prefix}allowed-server");
+        let other = format!("{prefix}another-server");
+        for server in [&allowed, &other] {
+            let key = add_server(
+                &state,
+                workspace_id,
+                server_draft(server, McpTransport::Http, Some("http://127.0.0.1:9/mcp")),
+            )
+            .await;
+            set_tools(
+                &state,
+                &key,
+                &[("echo", ToolBinding::Direct)],
+                &[("echo", "echo")],
+            )
+            .await;
+        }
+        let allowed_tool = direct_tool_name(&allowed, "echo");
+        let other_tool = direct_tool_name(&other, "echo");
+        assert!(allowed_tool.starts_with(&format!("{prefix}__")));
+        assert!(other_tool.starts_with(&format!("{prefix}__")));
+        assert_ne!(allowed_tool, other_tool);
+
+        for mut settings in [
+            WorkspaceToolSettings {
+                enabled_mcp_servers: vec![allowed.clone()],
+                ..WorkspaceToolSettings::default()
+            },
+            WorkspaceToolSettings {
+                enabled_tools: vec![allowed.clone()],
+                ..WorkspaceToolSettings::default()
+            },
+        ] {
+            let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+                .await
+                .expect("read catalog");
+            crate::tool_surface::validate(&mut settings, &known).expect("full name is valid");
+            let registry = ToolRegistry::new();
+            let surface =
+                resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
+            for tool in surface.tools {
+                registry.register(tool);
+            }
+            assert_eq!(registry.len(), 2);
+            let filtered = crate::tool_surface::apply(registry, &settings);
+            assert!(filtered.get(&allowed_tool).is_some());
+            assert!(filtered.get(&other_tool).is_none());
+        }
+    }
+
     /// 1) `direct` 进工具面、`ptc` 不进、`both` 进；签名接口与装配结果一致。
     #[tokio::test]
     async fn direct_enters_surface_ptc_does_not_and_both_does() {
@@ -2341,6 +2421,11 @@ mod tests {
         let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "shared__ping");
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read inherited catalog");
+        assert!(known.synced_servers.contains("shared"));
+        assert!(known.tools.contains("shared__ping"));
 
         // 同名的工作区级 server 覆盖它（更具体的作用域胜出）。
         let workspace_key = add_server(
@@ -2349,6 +2434,21 @@ mod tests {
             server_draft("shared", McpTransport::Http, Some("http://127.0.0.1:9/ws")),
         )
         .await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
+        assert!(surface.specs().is_empty());
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read unsynced workspace catalog");
+        assert!(known.servers.contains("shared"));
+        assert!(!known.synced_servers.contains("shared"));
+        assert!(!known.tools.contains("shared__ping"));
+        let mut settings = roostbot_protocol::tool_surface::WorkspaceToolSettings {
+            disabled_tools: vec!["shared__pong".to_owned()],
+            ..Default::default()
+        };
+        crate::tool_surface::validate(&mut settings, &known)
+            .expect("an unsynced workspace server allows preconfiguration");
+
         set_tools(
             &state,
             &workspace_key,
@@ -2359,6 +2459,12 @@ mod tests {
         let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let names: Vec<String> = surface.specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(names, vec!["shared__pong"]);
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read synced workspace catalog");
+        assert!(known.synced_servers.contains("shared"));
+        assert!(known.tools.contains("shared__pong"));
+        assert!(!known.tools.contains("shared__ping"));
     }
 
     /// 13) 错误 code / 状态码是稳定契约。

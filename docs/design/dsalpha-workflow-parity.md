@@ -144,7 +144,7 @@ skills（读 SKILL.md → loaded_skills）
 market_watch（盘中价格 feed 注入）
 order_governance + trading_permission（交易边界）
 provenance（引用追踪）
-tool_surface（按 workspace/插件裁剪工具）
+tool_surface（按 workspace/插件裁剪工具）   ← 已实现：#193 / ADR 0032
 background_subagent（后台 Task）
 compaction / caching / resilience
 ```
@@ -162,6 +162,7 @@ compaction / caching / resilience
 | 研究/交付技能（20+） | 平台技能 44 个，但无金融方法论 | #177 |
 | 子 agent 角色矩阵 | spawn_agent + 自建 bot，无内置角色 | #177 |
 | 报告/图表交付 | publish_artifact（无 html-report 技能/模板） | #177 |
+| tool_surface（按 workspace 启停工具/MCP + 暴露模式） | `workspace_tool_settings` + `tool_surface::apply`（#193） | — |
 
 ## 10. 对齐策略（建议顺序）
 
