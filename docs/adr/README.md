@@ -36,6 +36,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0032 | 按 workspace 裁剪工具面（工具/MCP 启停 + 暴露模式）（#193） | `agent/tool-surface-f8c94989d4e0` / #193 | 待合入 |
 | 0034 | 沙箱镜像装 Office 工具链，交付技能随二进制发布（#184） | `agent/deliverables-chain-1e9dcb9d93fb` / #184 | 待合入 |
 | 0035 | 订单只读账本 / 券商目录开关 / SEC 文档代理（#201） | `agent/remote-201-mx1xgdxi` / #201 | 待合入 |
+| 0036 | 每日市场洞察按用户缓存 + 数据库幂等键（#202） | `agent/remote-202-mx1xgg7h` | 待合入 |
 
 
 ### 2026-11-29 撞号清理

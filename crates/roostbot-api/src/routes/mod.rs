@@ -24,6 +24,7 @@ pub mod dm;
 pub mod features;
 pub mod files;
 pub mod health;
+pub mod insights;
 pub mod keys;
 pub mod knowledge;
 pub mod market;
@@ -159,6 +160,8 @@ pub fn modules() -> Vec<Module> {
         news::module(),
         // 财报研究：转发行情上游的同名路径（未配置 → 503，上游 4xx 透传）。
         research::module(),
+        // 每日市场洞察（#202）：today / generate / detail，幂等键在数据库。
+        insights::module(),
         bots::module(),
         rooms::module(),
         dm::module(),

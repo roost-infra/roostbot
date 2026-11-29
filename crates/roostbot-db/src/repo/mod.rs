@@ -9,6 +9,7 @@ pub mod computers;
 pub mod desktop_sessions;
 pub mod dm;
 pub mod inbox;
+pub mod insights;
 pub mod integrations;
 pub mod items;
 pub mod jobs;
