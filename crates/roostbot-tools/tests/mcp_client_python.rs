@@ -15,6 +15,10 @@
 //! 没有 `python3` 时打印原因并跳过（`cargo test` 仍绿），有 python3 的环境
 //! 则每次都真跑。用 `#[ignore]` 会让绝大多数有 python 的环境也永远不跑，
 //! 等于把端到端验收变成摆设。可用 `ROOSTBOT_PYTHON` 指定解释器。
+//!
+//! 高负载下（并行 `cargo test`）Python 子进程的 `initialize` 可能超过客户端
+//! 生产默认的 30s，所以 Python 侧把测试用的启动预算放宽到 180s、subprocess
+//! 墙钟放宽到 240s（见 `assets/mcp/tests/test_mcp_client.py`），不靠 ignore。
 
 use std::path::PathBuf;
 use std::process::Command;
