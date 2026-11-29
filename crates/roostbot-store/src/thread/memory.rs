@@ -13,15 +13,16 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use roostbot_core::{RunId, ThreadId, TurnId};
-use roostbot_protocol::{Item, Thread, Turn};
+use roostbot_protocol::{Item, Thread, Turn, TurnStatus};
 use uuid::Uuid;
 
 use roostbot_protocol::ItemKind;
 
 use super::tail_window;
 use super::{
-    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, PageCursor, ReapedRun, StoredPage, ThreadCursor,
-    ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, ThreadUsageFacts, TurnRun,
+    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, NewRunWait, PageCursor, ReapedRun, RunWait,
+    RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary,
+    ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -34,6 +35,8 @@ fn now() -> String {
 #[derive(Debug, Default)]
 pub struct MemoryThreadStore {
     threads: Mutex<HashMap<ThreadId, MemoryThread>>,
+    /// park 等待行（issue #81）。独立锁：waker 只碰它，不阻塞历史读写。
+    run_waits: Mutex<Vec<RunWait>>,
 }
 
 #[derive(Debug, Default)]
@@ -432,7 +435,168 @@ impl ThreadStore for MemoryThreadStore {
                 turn_id,
             });
         }
+        // issue #81：收口的是子代理 run 时，等它的父回合要在同一把锁内变成可唤醒。
+        if !reaped.is_empty() {
+            let mut waits = self.run_waits.lock().expect("等待表锁未被毒化");
+            for wait in &mut *waits {
+                if wait.status == RunWaitStatus::Waiting
+                    && reaped.iter().any(|run| run.run_id == wait.child_run_id)
+                {
+                    wait.status = RunWaitStatus::Ready;
+                    wait.outcome = Some("interrupted".to_owned());
+                    wait.summary =
+                        Some(roostbot_db::repo::runs::WAIT_CHILD_INTERRUPTED_SUMMARY.to_owned());
+                    wait.available_at = now;
+                }
+            }
+        }
         Ok(reaped)
+    }
+
+    async fn record_run_wait(&self, wait: NewRunWait) -> Result<RunWait, StoreError> {
+        let mut waits = self.run_waits.lock().expect("等待表锁未被毒化");
+        if let Some(existing) = waits
+            .iter()
+            .find(|existing| existing.parent_run_id == wait.parent_run_id)
+        {
+            return Ok(existing.clone());
+        }
+        let at = Utc::now();
+        let row = RunWait {
+            id: Uuid::now_v7(),
+            parent_run_id: wait.parent_run_id,
+            parent_thread_id: wait.parent_thread_id,
+            parent_turn_id: wait.parent_turn_id,
+            child_run_id: wait.child_run_id,
+            child_thread_id: wait.child_thread_id,
+            agent_name: wait.agent_name,
+            tool_call_id: wait.tool_call_id,
+            tool_name: wait.tool_name,
+            tool_args: wait.tool_args,
+            deadline_at: wait.deadline_at,
+            status: RunWaitStatus::Waiting,
+            outcome: None,
+            summary: None,
+            available_at: at,
+            claimed_at: None,
+            claimed_by: None,
+            resumed_run_id: None,
+        };
+        waits.push(row.clone());
+        Ok(row)
+    }
+
+    async fn ready_run_wait(
+        &self,
+        child_run_id: RunId,
+        outcome: &str,
+        summary: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let mut waits = self.run_waits.lock().expect("等待表锁未被毒化");
+        let mut updated = 0;
+        for wait in &mut *waits {
+            if wait.child_run_id == child_run_id && wait.status == RunWaitStatus::Waiting {
+                wait.status = RunWaitStatus::Ready;
+                wait.outcome = Some(outcome.to_owned());
+                wait.summary = summary.map(ToOwned::to_owned);
+                wait.available_at = now;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn claim_run_wait(
+        &self,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+        worker: &str,
+    ) -> Result<Option<RunWait>, StoreError> {
+        let mut waits = self.run_waits.lock().expect("等待表锁未被毒化");
+        let Some(wait) = waits.iter_mut().find(|wait| {
+            if wait.available_at > now {
+                return false;
+            }
+            match wait.status {
+                RunWaitStatus::Ready => true,
+                RunWaitStatus::Waiting => wait.deadline_at <= now,
+                RunWaitStatus::Claimed => wait.claimed_at.is_some_and(|at| at < stale_before),
+                RunWaitStatus::Done => false,
+            }
+        }) else {
+            return Ok(None);
+        };
+        wait.status = RunWaitStatus::Claimed;
+        wait.claimed_at = Some(now);
+        wait.claimed_by = Some(worker.to_owned());
+        Ok(Some(wait.clone()))
+    }
+
+    async fn finish_run_wait(
+        &self,
+        id: Uuid,
+        resumed_run_id: Option<RunId>,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut waits = self.run_waits.lock().expect("等待表锁未被毒化");
+        let Some(wait) = waits
+            .iter_mut()
+            .find(|wait| wait.id == id && wait.status == RunWaitStatus::Claimed)
+        else {
+            return Ok(false);
+        };
+        wait.status = RunWaitStatus::Done;
+        wait.resumed_run_id = resumed_run_id;
+        Ok(true)
+    }
+
+    async fn release_run_wait(
+        &self,
+        id: Uuid,
+        available_at: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut waits = self.run_waits.lock().expect("等待表锁未被毒化");
+        let Some(wait) = waits
+            .iter_mut()
+            .find(|wait| wait.id == id && wait.status == RunWaitStatus::Claimed)
+        else {
+            return Ok(false);
+        };
+        wait.status = if wait.outcome.is_some() {
+            RunWaitStatus::Ready
+        } else {
+            RunWaitStatus::Waiting
+        };
+        wait.available_at = available_at;
+        wait.claimed_at = None;
+        wait.claimed_by = None;
+        Ok(true)
+    }
+
+    async fn run_wait_for_parent_run(
+        &self,
+        parent_run_id: RunId,
+    ) -> Result<Option<RunWait>, StoreError> {
+        Ok(self
+            .run_waits
+            .lock()
+            .expect("等待表锁未被毒化")
+            .iter()
+            .find(|wait| wait.parent_run_id == parent_run_id)
+            .cloned())
+    }
+
+    async fn run_status(&self, run_id: RunId) -> Result<Option<TurnStatus>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.values().find_map(|entry| {
+            entry
+                .turns
+                .iter()
+                .find(|turn| turn.run_id == run_id)
+                .map(|turn| turn.status)
+        }))
     }
     async fn set_settings(
         &self,

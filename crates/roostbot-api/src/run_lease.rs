@@ -184,6 +184,20 @@ pub async fn reap_stale(
             "崩溃恢复：收口心跳过期的 running run（线程已可再起回合）"
         );
     }
+    // issue #81：被收口的 run 可能是某个已 park 父回合在等的子代理。存储层
+    // 已在同一个事务里把 `run_waits` 置 `ready`；这里立刻唤醒一次，免得
+    // 父回合等到 worker 的下一拍（API-only 部署没有 worker）。
+    if !reaped.is_empty() {
+        match crate::run_waits::wake_ready_waits(state, Utc::now(), "run-reaper").await {
+            Ok(woken) if woken > 0 => {
+                tracing::info!(woken, "崩溃恢复：唤醒等待子代理终态的父回合");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "崩溃恢复唤醒 run_waits 失败（worker 会重试）");
+            }
+        }
+    }
     Ok(reaped)
 }
 

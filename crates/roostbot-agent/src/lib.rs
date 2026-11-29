@@ -2,7 +2,7 @@
 //!
 //! 设计取舍（见 `docs/adr/0002-own-agent-loop.md`）：
 //! - **不移植任何图框架**。循环只有 "调模型 → 跑工具 → 再调模型"，状态是显式的 `Vec<Message>`；
-//! - 中间件只有 6 个钩子，按顺序执行；钩子返回 `Flow` 决定继续 / 停止 / 中断；
+//! - 中间件只有 6 个钩子，按顺序执行；钩子返回 `Flow` 决定继续 / 停止 / 中断 / 挂起；
 //! - 事件通过 `EventSink` 发出，与传输层（SSE / WebSocket）解耦。
 
 pub mod approval;
@@ -26,7 +26,7 @@ pub use approval::{
 };
 pub use cancel::{CancelFlag, CancelReason, Cancellation, NeverCancel};
 pub use compression::{CompactionStrategy, CompressionReport, ContextCompression, NoCompression};
-pub use engine::{Engine, EngineError, EngineOutcome};
+pub use engine::{CompletedCall, Engine, EngineError, EngineOutcome, ResumeCall};
 pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutcome};
 pub use message::{Message, Role, SUMMARY_PREFIX, ToolCall, summary_message};
 pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};

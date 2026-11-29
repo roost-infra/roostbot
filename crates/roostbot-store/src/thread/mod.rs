@@ -107,6 +107,97 @@ pub struct ReapedRun {
     pub turn_id: Option<roostbot_core::TurnId>,
 }
 
+/// `run_waits` 的状态机（issue #81，迁移 `0047`）。
+///
+/// ```text
+/// waiting ──子 run 终态──> ready ──claim──> claimed ──续跑起跑──> done
+///    └────────deadline 到期（claim 时按 timed_out 处理）──────────┘
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunWaitStatus {
+    /// 已落库，子 run 仍在跑。
+    Waiting,
+    /// 子 run 已终态（或已被清扫收口），等 waker 认领。
+    Ready,
+    /// waker 已认领，正在起续跑回合。认领超时可被重新认领。
+    Claimed,
+    /// 已起续跑回合，`resumed_run_id` 指向它。
+    Done,
+}
+
+impl RunWaitStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Ready => "ready",
+            Self::Claimed => "claimed",
+            Self::Done => "done",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "waiting" => Some(Self::Waiting),
+            "ready" => Some(Self::Ready),
+            "claimed" => Some(Self::Claimed),
+            "done" => Some(Self::Done),
+            _ => None,
+        }
+    }
+}
+
+/// 一行"父 run 在等子 run 终态"（issue #81）。
+///
+/// 这不是缓存：父回合 park 之后，**这行就是等待本身**。进程死了再启动，
+/// 任何 waker 都能从这里接着唤醒父回合。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunWait {
+    pub id: Uuid,
+    pub parent_run_id: RunId,
+    pub parent_thread_id: ThreadId,
+    pub parent_turn_id: roostbot_core::TurnId,
+    pub child_run_id: RunId,
+    pub child_thread_id: ThreadId,
+    /// 子代理短名（`sa-…`），诊断与重复唤醒排查用。
+    pub agent_name: String,
+    /// 原工具调用的 id / 名称 / 参数：续跑回合要物化**同一次**调用。
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub tool_args: serde_json::Value,
+    /// 等待上限（`wait_agent.timeout_ms`）。到点也会被唤醒（`timed_out`）。
+    pub deadline_at: chrono::DateTime<chrono::Utc>,
+    pub status: RunWaitStatus,
+    /// 子 run 终态：`completed` / `failed` / `cancelled` / `interrupted`。
+    /// `None` = 还没收口（或只是超时）。
+    pub outcome: Option<String>,
+    /// 子代理最后的 `agent_message`（或失败原因）。
+    pub summary: Option<String>,
+    /// 下一次可被认领的时间（起跑失败后的退避）。
+    pub available_at: chrono::DateTime<chrono::Utc>,
+    /// waker 认领时间；[`RunWaitStatus::Claimed`] 超时后可被重新认领。
+    pub claimed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub claimed_by: Option<String>,
+    /// 续跑成功后写回的新 run。
+    pub resumed_run_id: Option<RunId>,
+}
+
+/// [`ThreadStore::record_run_wait`] 的入参。
+#[derive(Debug, Clone)]
+pub struct NewRunWait {
+    pub parent_run_id: RunId,
+    pub parent_thread_id: ThreadId,
+    pub parent_turn_id: roostbot_core::TurnId,
+    pub child_run_id: RunId,
+    pub child_thread_id: ThreadId,
+    pub agent_name: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub tool_args: serde_json::Value,
+    pub deadline_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// 线程统计（`GET /threads/{id}/status` 用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadStats {
@@ -283,6 +374,68 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
         now: chrono::DateTime<chrono::Utc>,
         lease: chrono::TimeDelta,
     ) -> Result<Vec<ReapedRun>, StoreError>;
+
+    /// **park 的落点**（issue #81）：记下"这个父 run 在等这个子 run 的终态"。
+    ///
+    /// 同一个 `parent_run_id` 重复调用返回已有行（一个 run 只会 park 一次）。
+    /// 行落库之后调用方才允许返回 `Flow::Park`——否则父回合丢掉等待，
+    /// 没有任何东西会再来唤醒它。
+    async fn record_run_wait(&self, wait: NewRunWait) -> Result<RunWait, StoreError>;
+
+    /// 子 run 收口：把指向它的 `waiting` 行置 `ready` 并写终态 / 摘要。
+    ///
+    /// 只动 `waiting`：waker 已经认领的行由认领方自己核对。返回改到的行数
+    /// （0 = 没有活跃等待，幂等）。
+    async fn ready_run_wait(
+        &self,
+        child_run_id: RunId,
+        outcome: &str,
+        summary: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StoreError>;
+
+    /// 认领一条可唤醒的等待（条件 UPDATE，多进程安全）。
+    ///
+    /// 可唤醒：`ready` / deadline 到期的 `waiting` / 认领超时的 `claimed`。
+    /// `stale_before` 之前的 `claimed` 视为认领进程已死，允许重新认领。
+    async fn claim_run_wait(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        stale_before: chrono::DateTime<chrono::Utc>,
+        worker: &str,
+    ) -> Result<Option<RunWait>, StoreError>;
+
+    /// 续跑回合已起跑：记 `resumed_run_id` 并置 `done`。
+    ///
+    /// `resumed_run_id = None`：历史里已经有这次调用的结果（上一次认领成功但
+    /// 没来得及写回就死了），只收口等待行，不再起第二个续跑回合。
+    async fn finish_run_wait(
+        &self,
+        id: Uuid,
+        resumed_run_id: Option<RunId>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StoreError>;
+
+    /// 起跑失败（线程忙 / 准入满）：放回 `ready`/`waiting`，`available_at` 退避。
+    async fn release_run_wait(
+        &self,
+        id: Uuid,
+        available_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StoreError>;
+
+    /// 按父 run 读等待行（诊断 / 测试）。一个 run 最多一行。
+    async fn run_wait_for_parent_run(
+        &self,
+        parent_run_id: RunId,
+    ) -> Result<Option<RunWait>, StoreError>;
+
+    /// 按 `run_id` 读回合状态（issue #81 的 waker 用）。
+    ///
+    /// 唤醒时要以**子 run 的终态**为准：`subagents` 登记行可能还没被 watcher
+    /// 更新（watcher 与父进程一起死掉），`runs` 行才是清扫收口的权威。
+    /// 没有对应 turn 的 run（死在 `TurnStarted` 之前）返回 `None`。
+    async fn run_status(&self, run_id: RunId) -> Result<Option<TurnStatus>, StoreError>;
 
     /// 覆写线程设置（目前只有 `model`）。
     ///
@@ -1682,5 +1835,303 @@ mod recovery_tests {
         roostbot_db::migrate(&pool).await.expect("迁移失败");
         let store = PgThreadStore::new(pool);
         assert_recovery_contract(&store).await;
+    }
+}
+
+/// `run_waits`（issue #81）的**存储契约**：内存与 PG 跑同一组断言。
+///
+/// 断言的是行为而不是 SQL：
+/// - park 落行幂等；未 ready / 未到 deadline 不能被认领；
+/// - 子 run 收口置 ready 一次；认领是 CAS（第二次拿不到）；
+/// - release 带退避，结果不丢；finish 后不再被认领；
+/// - deadline 到期与认领租约过期都能重新认领；
+/// - 清扫收口子 run 时，等待行在同一操作里变成 `ready/interrupted`。
+///
+/// PG 路径没有 `DATABASE_URL` 时跳过（与 `recovery_tests` 同一约定）；手工跑请用
+/// 独立空库 + `--test-threads=1`（清扫是全局 SQL）。
+#[cfg(test)]
+mod run_wait_tests {
+    use super::*;
+    use chrono::{TimeDelta, Utc};
+    use roostbot_core::{TurnId, WorkspaceId};
+    use roostbot_protocol::TurnStatus;
+    use roostbot_protocol::item::ThreadSettings;
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            workspace_id: WorkspaceId::default(),
+            title: Some("park".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    /// 建线程 + 占住 run + 写 turn（`runs` 行先于 `run_waits` 的外键存在）。
+    async fn seed_run(store: &dyn ThreadStore, owner: &str) -> (ThreadId, RunId, TurnId) {
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), owner)
+            .await
+            .expect("建线程");
+        let run_id = RunId::now();
+        store.begin_run(thread_id, run_id).await.expect("占住线程");
+        let turn_id = TurnId::now();
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        (thread_id, run_id, turn_id)
+    }
+
+    fn new_wait(
+        parent: (ThreadId, RunId, TurnId),
+        child: (ThreadId, RunId, TurnId),
+        deadline_at: chrono::DateTime<chrono::Utc>,
+    ) -> NewRunWait {
+        NewRunWait {
+            parent_run_id: parent.1,
+            parent_thread_id: parent.0,
+            parent_turn_id: parent.2,
+            child_run_id: child.1,
+            child_thread_id: child.0,
+            agent_name: "sa-00000001".to_owned(),
+            tool_call_id: "call-1".to_owned(),
+            tool_name: "wait_agent".to_owned(),
+            tool_args: serde_json::json!({"target": "sa-00000001"}),
+            deadline_at,
+        }
+    }
+
+    async fn assert_run_wait_contract(store: &dyn ThreadStore) {
+        let now = Utc::now();
+        let parent = seed_run(store, "user-park").await;
+        let child = seed_run(store, "user-park").await;
+
+        let wait = store
+            .record_run_wait(new_wait(parent, child, now + TimeDelta::minutes(2)))
+            .await
+            .expect("记录等待");
+        assert_eq!(wait.status, RunWaitStatus::Waiting);
+        assert_eq!(wait.tool_call_id, "call-1");
+        // park 幂等：同一个父 run 重复记录返回同一行。
+        let again = store
+            .record_run_wait(new_wait(parent, child, now + TimeDelta::minutes(2)))
+            .await
+            .expect("重复记录");
+        assert_eq!(again.id, wait.id);
+        assert_eq!(
+            store
+                .run_wait_for_parent_run(parent.1)
+                .await
+                .expect("读等待")
+                .expect("等待行存在")
+                .id,
+            wait.id
+        );
+
+        // 子 run 还在跑、deadline 未到：不能被认领。
+        assert!(
+            store
+                .claim_run_wait(now, now - TimeDelta::minutes(1), "w1")
+                .await
+                .expect("认领")
+                .is_none(),
+            "未 ready / 未到期不能认领"
+        );
+
+        // 子 run 收口：ready 一次；重复 ready 幂等。
+        assert_eq!(
+            store
+                .ready_run_wait(child.1, "completed", Some("结论"), now)
+                .await
+                .expect("置 ready"),
+            1
+        );
+        assert_eq!(
+            store
+                .ready_run_wait(child.1, "completed", Some("结论"), now)
+                .await
+                .expect("重复置 ready"),
+            0
+        );
+
+        // 认领是 CAS：同一时刻只有一个 waker 拿到。
+        let claimed = store
+            .claim_run_wait(now, now - TimeDelta::minutes(1), "w1")
+            .await
+            .expect("认领")
+            .expect("ready 行应可认领");
+        assert_eq!(claimed.id, wait.id);
+        assert_eq!(claimed.status, RunWaitStatus::Claimed);
+        assert_eq!(claimed.outcome.as_deref(), Some("completed"));
+        assert_eq!(claimed.summary.as_deref(), Some("结论"));
+        assert!(
+            store
+                .claim_run_wait(now, now - TimeDelta::minutes(1), "w2")
+                .await
+                .expect("二次认领")
+                .is_none(),
+            "认领中的行不能被第二个 waker 拿走"
+        );
+
+        // 起跑失败 → release 带退避；结果不丢。
+        assert!(
+            store
+                .release_run_wait(claimed.id, now + TimeDelta::seconds(30), now)
+                .await
+                .expect("释放")
+        );
+        assert!(
+            store
+                .claim_run_wait(now, now - TimeDelta::minutes(1), "w1")
+                .await
+                .expect("退避内认领")
+                .is_none(),
+            "available_at 之前不能认领"
+        );
+        let claimed = store
+            .claim_run_wait(now + TimeDelta::seconds(31), now, "w1")
+            .await
+            .expect("退避后认领")
+            .expect("退避到了应可认领");
+        assert_eq!(claimed.id, wait.id);
+        assert_eq!(claimed.outcome.as_deref(), Some("completed"), "结果不能丢");
+
+        // 续跑成功：done + resumed_run_id；done 不会再被认领。
+        let resumed = RunId::now();
+        assert!(
+            store
+                .finish_run_wait(claimed.id, Some(resumed), now)
+                .await
+                .expect("收口")
+        );
+        let row = store
+            .run_wait_for_parent_run(parent.1)
+            .await
+            .expect("读等待")
+            .expect("等待行存在");
+        assert_eq!(row.status, RunWaitStatus::Done);
+        assert_eq!(row.resumed_run_id, Some(resumed));
+        assert!(
+            store
+                .claim_run_wait(now + TimeDelta::hours(1), now, "w1")
+                .await
+                .expect("done 后认领")
+                .is_none()
+        );
+
+        // 子 run 终态可按 run_id 读到（waker 解析结果用）。
+        assert_eq!(
+            store.run_status(child.1).await.expect("读 run 状态"),
+            Some(TurnStatus::Running),
+            "还没写 TurnFinished 时仍是 running"
+        );
+        store
+            .append(
+                child.0,
+                ThreadEvent::TurnFinished {
+                    run_id: child.1,
+                    turn_id: child.2,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("子 run 收口");
+        assert_eq!(
+            store.run_status(child.1).await.expect("读 run 状态"),
+            Some(TurnStatus::Completed)
+        );
+
+        // deadline 到期：waiting 行可被认领（outcome 为空 → waker 按 timed_out）。
+        let parent2 = seed_run(store, "user-park").await;
+        let child2 = seed_run(store, "user-park").await;
+        let wait2 = store
+            .record_run_wait(new_wait(parent2, child2, now - TimeDelta::seconds(1)))
+            .await
+            .expect("记录等待");
+        let claimed2 = store
+            .claim_run_wait(now + TimeDelta::minutes(1), now, "w1")
+            .await
+            .expect("认领超时行")
+            .expect("deadline 到期应可认领");
+        assert_eq!(claimed2.id, wait2.id);
+        assert_eq!(claimed2.outcome, None);
+
+        // 认领租约过期（认领进程死了）：别的 waker 可以重新认领。
+        let reclaimed = store
+            .claim_run_wait(
+                now + TimeDelta::minutes(3),
+                now + TimeDelta::minutes(2),
+                "w2",
+            )
+            .await
+            .expect("重新认领")
+            .expect("租约过期的 claimed 行应可重新认领");
+        assert_eq!(reclaimed.id, wait2.id);
+        assert_eq!(reclaimed.claimed_by.as_deref(), Some("w2"));
+
+        // 清扫收口子 run：等待行在同一操作里变成 ready/interrupted。
+        let parent3 = seed_run(store, "user-park").await;
+        let child3 = seed_run(store, "user-park").await;
+        let wait3 = store
+            .record_run_wait(new_wait(parent3, child3, now + TimeDelta::minutes(30)))
+            .await
+            .expect("记录等待");
+        let reaped = store
+            .reap_stale_runs(now + TimeDelta::minutes(16), TimeDelta::minutes(15))
+            .await
+            .expect("清扫");
+        assert!(
+            reaped.iter().any(|run| run.run_id == child3.1),
+            "子 run 应被清扫收口"
+        );
+        let row = store
+            .run_wait_for_parent_run(parent3.1)
+            .await
+            .expect("读等待")
+            .expect("等待行存在");
+        assert_eq!(row.id, wait3.id);
+        assert_eq!(row.status, RunWaitStatus::Ready);
+        assert_eq!(row.outcome.as_deref(), Some("interrupted"));
+        assert!(
+            row.summary
+                .as_deref()
+                .is_some_and(|summary| !summary.is_empty()),
+            "清扫收口也要给出可读摘要"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_wait_contract_memory() {
+        let store = MemoryThreadStore::new();
+        assert_run_wait_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn run_wait_contract_postgres() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!(
+                "skip run_wait_contract_postgres: DATABASE_URL 未设置（真库语义由 pg-smoke 覆盖）"
+            );
+            return;
+        }
+        let pool = sqlx::PgPool::connect(&url).await.expect("连接数据库失败");
+        roostbot_db::migrate(&pool).await.expect("迁移失败");
+        let store = PgThreadStore::new(pool);
+        assert_run_wait_contract(&store).await;
     }
 }

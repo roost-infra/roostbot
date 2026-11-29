@@ -169,6 +169,13 @@ async fn main() -> anyhow::Result<()> {
         Ok(_) => {}
         Err(err) => tracing::error!(error = %err, "启动清扫 runs 失败（不阻拦启动）"),
     }
+    // issue #81：清扫可能刚把一个子 run 收口，等待它的父回合因此可唤醒。
+    // 没有 worker 的部署（纯 API）靠这里 + 同进程 watcher + park 定时器。
+    match roostbot_api::run_waits::wake_ready_now(&state, "api-startup").await {
+        Ok(0) => {}
+        Ok(woken) => tracing::info!(woken, "启动唤醒：已续跑等待子代理的父回合"),
+        Err(err) => tracing::error!(error = %err, "启动唤醒 run_waits 失败（不阻拦启动）"),
+    }
     // DB 指标（jobs / approvals / inbox / 连接池）每 15s 采样一次；
     // 未配置 telemetry 或没有数据库时立即返回。
     roostbot_api::telemetry_sampler::spawn(&state);

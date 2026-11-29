@@ -23,6 +23,21 @@ pub enum Flow {
         reason: String,
         payload: serde_json::Value,
     },
+    /// **挂起（park）**：回合结束，但语义上"还没跑完"——执行方会在外部条件
+    /// 满足后**续跑**（tool result 由续跑回合注入，见 `ResumeCall::completed`）。
+    ///
+    /// 与 [`Self::Interrupt`] 的区别：
+    /// - `Interrupt` 等人（审批），续跑要做的事由外部决定；
+    /// - `Park` 等的是**另一个 run 的终态**（子代理），执行方已经在 DB 记下
+    ///   依赖行，续跑时只需要把这个工具调用的结果补进历史。
+    ///
+    /// 语义只在 `before_tool` 上有意义：它发生在 `ToolCallStarted` 之前，
+    /// 所以历史里不会留下一条"没有结果的工具调用"。其它钩子返回它时，引擎
+    /// 按同样的终态收尾（保留给将来的异步等待）。
+    Park {
+        reason: String,
+        payload: serde_json::Value,
+    },
 }
 
 impl Flow {

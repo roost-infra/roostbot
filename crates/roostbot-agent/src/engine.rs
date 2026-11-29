@@ -80,6 +80,16 @@ pub enum EngineOutcome {
         payload: serde_json::Value,
         usage: Usage,
     },
+    /// 回合挂起，等外部条件满足后续跑（`ResumeCall::completed`）。
+    ///
+    /// 与 `Interrupted` 的区别在**由谁负责续跑**：审批中断后是用户作答，
+    /// park 后是等待对象的终态（子代理结束 / 超时）。执行方必须已经持久化
+    /// 依赖关系，否则这个回合就丢了。
+    Parked {
+        reason: String,
+        payload: serde_json::Value,
+        usage: Usage,
+    },
 }
 
 impl EngineOutcome {
@@ -88,7 +98,8 @@ impl EngineOutcome {
         match self {
             Self::Completed { usage, .. }
             | Self::Stopped { usage, .. }
-            | Self::Interrupted { usage, .. } => usage,
+            | Self::Interrupted { usage, .. }
+            | Self::Parked { usage, .. } => usage,
         }
     }
 }
@@ -104,13 +115,60 @@ pub struct ResumeCall {
     pub call: ToolCall,
     /// `None` = 执行；`Some(reason)` = 用户拒绝，**不执行**，落一条失败结果。
     pub denied: Option<String>,
+    /// 已经拿到的结果（park 唤醒）：`Some` 时**不执行工具**，直接落结果。
+    ///
+    /// 与 `denied` 互斥。park 的续跑走这条：等待期间子代理已经结束（或超时），
+    /// 结果在唤醒时确定；重放 `wait_agent` 只会再查一次库，既不必要也不确定。
+    pub completed: Option<CompletedCall>,
+}
+
+/// 一个**不需要再执行**的工具调用结果（park 唤醒 / 外部完成）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletedCall {
+    /// 回给模型的正文（工具结果的 `content`，原样进模型上下文）。
+    pub content: String,
+    /// 前端预览 / `ToolResult.preview`。
+    pub preview: String,
+    /// 成功与否。失败时正文按 `ERROR: …` 形状进上下文（与引擎执行失败同口径）。
+    pub ok: bool,
+    /// 可渲染制品（park 唤醒通常没有）。
+    pub artifact: Option<serde_json::Value>,
+}
+
+impl CompletedCall {
+    /// 成功结果：`content`/`preview` 原样进上下文与历史。
+    #[must_use]
+    pub fn ok(content: impl Into<String>, preview: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            preview: preview.into(),
+            ok: true,
+            artifact: None,
+        }
+    }
+
+    /// 失败结果：正文进模型上下文时会被加上 `ERROR: ` 前缀。
+    #[must_use]
+    pub fn failed(error: impl Into<String>) -> Self {
+        let error = error.into();
+        Self {
+            content: error.clone(),
+            preview: error,
+            ok: false,
+            artifact: None,
+        }
+    }
 }
 
 impl ResumeCall {
     /// 批准：真的执行这次调用。
     #[must_use]
     pub const fn approve(call: ToolCall) -> Self {
-        Self { call, denied: None }
+        Self {
+            call,
+            denied: None,
+            completed: None,
+        }
     }
 
     /// 拒绝：不执行，把 `reason` 作为失败结果回给模型。
@@ -119,6 +177,17 @@ impl ResumeCall {
         Self {
             call,
             denied: Some(reason.into()),
+            completed: None,
+        }
+    }
+
+    /// 已经完成：不执行工具，直接把这个结果落进历史。
+    #[must_use]
+    pub fn completed(call: ToolCall, completed: CompletedCall) -> Self {
+        Self {
+            call,
+            denied: None,
+            completed: Some(completed),
         }
     }
 }
@@ -249,8 +318,21 @@ impl Engine {
     pub async fn run(&self, ctx: &mut TurnCtx<'_>) -> Result<EngineOutcome, EngineError> {
         ctx.emit(AgentEvent::RunStarted);
 
-        if let Flow::Stop { reason } = self.middlewares.before_turn(ctx).await {
-            return self.finish_stopped(ctx, reason, Usage::default()).await;
+        match self.middlewares.before_turn(ctx).await {
+            Flow::Continue => {}
+            Flow::Stop { reason } => {
+                return self.finish_stopped(ctx, reason, Usage::default()).await;
+            }
+            Flow::Interrupt { reason, payload } => {
+                return self
+                    .finish_interrupted(ctx, reason, payload, Usage::default())
+                    .await;
+            }
+            Flow::Park { reason, payload } => {
+                return self
+                    .finish_parked(ctx, reason, payload, Usage::default())
+                    .await;
+            }
         }
 
         let mut usage = Usage::default();
@@ -332,6 +414,9 @@ impl Engine {
                 Flow::Stop { reason } => return self.finish_stopped(ctx, reason, usage).await,
                 Flow::Interrupt { reason, payload } => {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
+                }
+                Flow::Park { reason, payload } => {
+                    return self.finish_parked(ctx, reason, payload, usage).await;
                 }
             }
 
@@ -533,6 +618,9 @@ impl Engine {
                 Flow::Interrupt { reason, payload } => {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
                 }
+                Flow::Park { reason, payload } => {
+                    return self.finish_parked(ctx, reason, payload, usage).await;
+                }
             }
 
             if tool_calls.is_empty() {
@@ -585,6 +673,13 @@ impl Engine {
                     Flow::Interrupt { reason, payload } => {
                         abort_all(&dispatched);
                         return self.finish_interrupted(ctx, reason, payload, usage).await;
+                    }
+                    // park：**不派发**这个工具（所以没有 ToolCallStarted /
+                    // tool_result item）。依赖关系由中间件在返回前持久化，
+                    // 续跑回合用 `ResumeCall::completed` 补结果。
+                    Flow::Park { reason, payload } => {
+                        abort_all(&dispatched);
+                        return self.finish_parked(ctx, reason, payload, usage).await;
                     }
                 }
 
@@ -707,11 +802,20 @@ impl Engine {
                             call.id.clone(),
                             output.content.clone(),
                         ));
-                        if let Flow::Stop { reason } =
-                            self.middlewares.after_tool(ctx, &call.id, &output).await
-                        {
-                            abort_all(&dispatched);
-                            return self.finish_stopped(ctx, reason, usage).await;
+                        match self.middlewares.after_tool(ctx, &call.id, &output).await {
+                            Flow::Continue => {}
+                            Flow::Stop { reason } => {
+                                abort_all(&dispatched);
+                                return self.finish_stopped(ctx, reason, usage).await;
+                            }
+                            Flow::Interrupt { reason, payload } => {
+                                abort_all(&dispatched);
+                                return self.finish_interrupted(ctx, reason, payload, usage).await;
+                            }
+                            Flow::Park { reason, payload } => {
+                                abort_all(&dispatched);
+                                return self.finish_parked(ctx, reason, payload, usage).await;
+                            }
                         }
                     }
                     Err(err) => {
@@ -883,6 +987,33 @@ impl Engine {
         })
     }
 
+    /// 挂起收尾：**不**发 `Interrupted` 事件。
+    ///
+    /// `Interrupted` 在映射层会被渲染成一张审批 / 打断卡片，park 不是等用户，
+    /// 发出去只会让前端弹一个没人能答的框。终态仍用 `Interrupted`
+    /// （`runs.status` 与 `turn_completed` 的既有取值不变），真正的
+    /// "在等谁"在 `run_waits` 行里，续跑由唤醒方负责。
+    async fn finish_parked(
+        &self,
+        ctx: &mut TurnCtx<'_>,
+        reason: String,
+        payload: serde_json::Value,
+        usage: Usage,
+    ) -> Result<EngineOutcome, EngineError> {
+        log_turn_usage(&usage);
+        ctx.emit(AgentEvent::RunFinished {
+            status: AgentStatus::Interrupted,
+            error: None,
+            usage,
+        });
+        self.middlewares.after_turn(ctx).await;
+        Ok(EngineOutcome::Parked {
+            reason,
+            payload,
+            usage,
+        })
+    }
+
     /// 续跑开头：把**审批已结算**的调用物化进历史（`ToolCall` + `ToolResult` 成对）。
     ///
     /// 返回 `Some(outcome)` = 提前收尾（被取消）；`None` = 正常进入模型循环。
@@ -942,6 +1073,28 @@ impl Engine {
                     call.id.clone(),
                     format!("ERROR: {reason}"),
                 ));
+                continue;
+            }
+
+            // park 唤醒：结果已经确定（子代理终态 / 等待超时），**不执行**工具。
+            //
+            // `ToolCallStarted` 照发：park 发生在 `before_tool`、派发之前，
+            // 所以原 run 的历史里没有这条调用；续跑回合补上成对的
+            // tool_call + tool_result（与审批续跑同一形状）。
+            if let Some(completed) = &resume.completed {
+                ctx.emit(AgentEvent::ToolCallFinished(ToolOutcome {
+                    call_id: call.id.clone(),
+                    ok: completed.ok,
+                    preview: completed.preview.clone(),
+                    artifact: completed.artifact.clone(),
+                }));
+                let content = if completed.ok {
+                    completed.content.clone()
+                } else {
+                    format!("ERROR: {}", completed.content)
+                };
+                ctx.messages
+                    .push(Message::tool_result(call.id.clone(), content));
                 continue;
             }
 
@@ -2980,6 +3133,132 @@ mod tests {
         assert!(matches!(outcome, EngineOutcome::Stopped { .. }));
         assert_eq!(inbox.queued_claims(), 1);
         assert_eq!(ctx.take_next_turn(), Some(queued_message));
+    }
+
+    /// `before_tool` 返回 Park：引擎必须在**派发之前**收尾。
+    ///
+    /// 这是 issue #81 的核心约束：不能先发 `ToolCallStarted` 再挂起，否则历史里
+    /// 会留下一条没有结果的工具调用，续跑回合再补一条同 id 的调用就重复了。
+    #[derive(Debug)]
+    struct ParkBeforeTool {
+        tool: &'static str,
+    }
+
+    #[async_trait]
+    impl Middleware for ParkBeforeTool {
+        fn name(&self) -> &'static str {
+            "park_before_tool"
+        }
+
+        async fn before_tool(
+            &self,
+            _ctx: &mut TurnCtx<'_>,
+            call: &ToolCall,
+            _surface: &crate::tool::ToolSurface,
+        ) -> Flow {
+            if call.name == self.tool {
+                Flow::Park {
+                    reason: "等待子代理".to_owned(),
+                    payload: json!({ "wait_id": "w1" }),
+                }
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn park_ends_the_turn_before_dispatch() {
+        let tool = Arc::new(FixedTool::new("wait_agent", true));
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(ParkBeforeTool { tool: "wait_agent" }));
+        let tools: Vec<Arc<dyn crate::tool::Tool>> = vec![tool.clone()];
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![tool_call_response("wait_agent")])),
+            Arc::new(registry_with(tools)),
+            chain,
+            4,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("park 不是错误");
+
+        assert!(
+            matches!(outcome, EngineOutcome::Parked { .. }),
+            "期望 Parked，实际: {outcome:?}"
+        );
+        assert!(!tool.used(), "park 之后不能再执行工具");
+        let events = sink.events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolCallStarted { .. })),
+            "park 发生在 ToolCallStarted 之前，不能留下悬挂调用"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::RunFinished {
+                    status: AgentStatus::Interrupted,
+                    ..
+                }
+            )),
+            "挂起也是回合终态（RunFinished Interrupted）"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Interrupted { .. })),
+            "park 不是审批中断，不能发 Interrupted 事件（前端会画一张没人能答的卡片）"
+        );
+    }
+
+    /// `ResumeCall::completed`：park 唤醒时结果已经确定，**不再执行工具**。
+    #[tokio::test]
+    async fn completed_resume_call_is_not_executed() {
+        let tool = Arc::new(FixedTool::new("wait_agent", true));
+        let tools: Vec<Arc<dyn crate::tool::Tool>> = vec![tool.clone()];
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("收到")])),
+            Arc::new(registry_with(tools)),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_resume_calls(vec![ResumeCall::completed(
+            ToolCall {
+                id: "c1".to_owned(),
+                name: "wait_agent".to_owned(),
+                args: json!({ "target": "sa-1" }),
+            },
+            CompletedCall::ok(
+                r#"{"message":"子代理完成","timed_out":false}"#,
+                "子代理完成",
+            ),
+        )]);
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("续跑应成功");
+
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert!(!tool.used(), "已结算的结果不能再执行工具");
+        let events = sink.events();
+        assert!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::ToolCallStarted { call_id, .. } if call_id == "c1")
+            ),
+            "续跑回合要把调用物化进历史（成对）"
+        );
+        let finished = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolCallFinished(outcome) => Some(outcome),
+                _ => None,
+            })
+            .expect("必须有 ToolCallFinished");
+        assert!(finished.ok);
+        assert_eq!(finished.preview, "子代理完成");
     }
 }
 
