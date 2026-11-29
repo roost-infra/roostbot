@@ -182,6 +182,29 @@ impl RunRepo {
         Ok(())
     }
 
+    /// [`RunRepo::start_with_id`] 的事务内版本。
+    ///
+    /// `ThreadStore::begin_run` 先在同一事务里 `select … for update` 锁线程行
+    /// （与 fork / rewind 共用），再插 run；否则 fork/rewind 检查 "没有 running"
+    /// 与起回合的 insert 之间会有一个窗口。
+    pub async fn start_with_id_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: RunId,
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into runs (id, thread_id, turn_id, status) values ($1, $2, $3, 'running') \
+             on conflict (id) do update set turn_id = coalesce(runs.turn_id, excluded.turn_id)",
+        )
+        .bind(run_id.as_uuid())
+        .bind(thread_id.as_uuid())
+        .bind(turn_id.map(|turn_id| turn_id.as_uuid()))
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
     /// 终结一个 run。返回 `true` 表示本次迁移生效（CAS 赢家）。
     pub async fn finalize(
         pool: &PgPool,
@@ -363,6 +386,25 @@ impl RunRepo {
         .bind(thread_id.as_uuid())
         .bind(retried_turn_id.as_uuid())
         .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// [`RunRepo::start_retry_with_id`] 的事务内版本（锁线程行后再插入）。
+    pub async fn start_retry_with_id_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: RunId,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into runs (id, thread_id, status, retry_of_turn_id) \
+             values ($1, $2, 'running', $3)",
+        )
+        .bind(run_id.as_uuid())
+        .bind(thread_id.as_uuid())
+        .bind(retried_turn_id.as_uuid())
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }

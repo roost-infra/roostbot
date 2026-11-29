@@ -16,6 +16,47 @@ use roostbot_core::ThreadId;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+/// fork 的源线程元数据（`for update` 锁住的那一行）。
+#[derive(Debug, Clone, FromRow)]
+pub struct ForkSourceRow {
+    pub user_id: String,
+    pub title: Option<String>,
+    pub workspace_id: Option<Uuid>,
+    pub parent_thread_id: Option<Uuid>,
+    pub bot_id: Option<Uuid>,
+    pub settings: serde_json::Value,
+}
+
+/// [`ThreadRepo::fork`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkResult {
+    Forked {
+        from_seq: i64,
+        item_count: i64,
+    },
+    /// 源线程仍有 running 的 run。
+    Busy,
+    /// `from_item` 不在源线程里。
+    ItemNotFound,
+    /// 源线程不存在 / 已软删。
+    ThreadNotFound,
+}
+
+/// [`ThreadRepo::rewind`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindResult {
+    Rewound {
+        to_seq: i64,
+        removed_items: i64,
+    },
+    /// 线程仍有 running 的 run。
+    Busy,
+    /// `to_item` 不在线程里。
+    ItemNotFound,
+    /// 线程不存在 / 已软删。
+    ThreadNotFound,
+}
+
 const THREAD_COLUMNS: &str = "id, user_id, title, workspace_id, parent_thread_id, bot_id, settings, \
      pinned, archived_at::text as archived_at, deleted_at::text as deleted_at, \
      updated_at::text as updated_at";
@@ -286,5 +327,203 @@ impl ThreadRepo {
         .fetch_one(pool)
         .await?;
         Ok(running)
+    }
+
+    /// 在事务里锁住一条未删除的线程行（`select … for update`）。
+    ///
+    /// `begin_run` / fork / rewind 共用这把锁：起回合与截断/复制历史不能交错，
+    /// 否则 fork 可能复制到半个回合，rewind 也可能把刚起跑的回合截掉。
+    /// 返回 `false` = 线程不存在或已软删。
+    pub async fn lock_live_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        thread_id: ThreadId,
+    ) -> Result<bool, sqlx::Error> {
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "select id from threads where id = $1 and deleted_at is null for update",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// 从 `from_item` 分叉：复制线程元数据与 `seq <= from_item.seq` 的 items。
+    ///
+    /// 三个条件在同一条事务里成立（锁顺序与 `begin_run` 一致）：
+    /// 1. 源线程存在且未删；
+    /// 2. 源线程没有 running run（park 中的父回合也是 running，一并挡住）；
+    /// 3. `from_item` 属于源线程。
+    ///
+    /// items 的 `item_id` / `seq` / `payload` **原样复制**（PK 是
+    /// `(thread_id, item_id)`，跨线程可复用），所以新线程到该点为止的历史与
+    /// 源线程逐条一致；artifact / transcript 引用不会复制大文件。
+    ///
+    /// `threads` 的主键冲突（目标 id 已存在）以 `23505` 原样返回，由 store
+    /// 翻成 `Conflict`。
+    pub async fn fork(
+        pool: &PgPool,
+        source_thread_id: ThreadId,
+        from_item_id: Uuid,
+        new_thread_id: ThreadId,
+    ) -> Result<ForkResult, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let source = sqlx::query_as::<_, ForkSourceRow>(
+            "select user_id, title, workspace_id, parent_thread_id, bot_id, settings \
+             from threads where id = $1 and deleted_at is null for update",
+        )
+        .bind(source_thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(source) = source else {
+            return Ok(ForkResult::ThreadNotFound);
+        };
+
+        let (busy,): (bool,) = sqlx::query_as(
+            "select exists(select 1 from runs where thread_id = $1 and status = 'running')",
+        )
+        .bind(source_thread_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        if busy {
+            return Ok(ForkResult::Busy);
+        }
+
+        let from_seq: Option<(i64,)> =
+            sqlx::query_as("select seq from items where thread_id = $1 and item_id = $2")
+                .bind(source_thread_id.as_uuid())
+                .bind(from_item_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((from_seq,)) = from_seq else {
+            return Ok(ForkResult::ItemNotFound);
+        };
+
+        sqlx::query(
+            "insert into threads \
+                 (id, user_id, title, workspace_id, parent_thread_id, bot_id, settings, next_seq) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(new_thread_id.as_uuid())
+        .bind(&source.user_id)
+        .bind(&source.title)
+        .bind(source.workspace_id)
+        .bind(source.parent_thread_id)
+        .bind(source.bot_id)
+        .bind(&source.settings)
+        .bind(from_seq)
+        .execute(&mut *tx)
+        .await?;
+
+        // 复制引用，不复制任何工作区文件：payload 里的 path / artifact 仍指向
+        // 同一个工作区，新线程按（同样的）workspace 权限读取。
+        let copied = sqlx::query(
+            "insert into items \
+                 (thread_id, item_id, run_id, turn_id, seq, status, kind, payload, created_at, updated_at) \
+             select $1, item_id, run_id, turn_id, seq, status, kind, payload, created_at, now() \
+             from items where thread_id = $2 and seq <= $3",
+        )
+        .bind(new_thread_id.as_uuid())
+        .bind(source_thread_id.as_uuid())
+        .bind(from_seq)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(ForkResult::Forked {
+            from_seq,
+            item_count: i64::try_from(copied.rows_affected()).unwrap_or(i64::MAX),
+        })
+    }
+
+    /// 回溯：物理删除 `seq > to_item.seq` 的 items，并写一条审计。
+    ///
+    /// 同一个事务里做四件事：
+    /// 1. 锁线程、挡 running run（与 `begin_run` 的锁互斥）；
+    /// 2. 写 `thread_rewinds`（谁、截到哪条、删了多少）；
+    /// 3. 删除尾部 items；
+    /// 4. `next_seq` 退回收割点；把已经没有任何 item 的 run 的 `turn_id` 置空，
+    ///    这样 `latest_run` 不会把已截掉的 turn 再暴露给 retry。
+    ///
+    /// run 行本身**不删**：fork 出来的线程可能仍引用源线程的 `run_id`
+    /// （`items.run_id` 外键），删掉会破坏引用。`turn_id = null` 足够让
+    /// retry 在 `retry_no_turn` 处拒绝。
+    pub async fn rewind(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        to_item_id: Uuid,
+    ) -> Result<RewindResult, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let owner: Option<(String,)> = sqlx::query_as(
+            "select user_id from threads where id = $1 and deleted_at is null for update",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((user_id,)) = owner else {
+            return Ok(RewindResult::ThreadNotFound);
+        };
+
+        let (busy,): (bool,) = sqlx::query_as(
+            "select exists(select 1 from runs where thread_id = $1 and status = 'running')",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        if busy {
+            return Ok(RewindResult::Busy);
+        }
+
+        let to_seq: Option<(i64,)> =
+            sqlx::query_as("select seq from items where thread_id = $1 and item_id = $2")
+                .bind(thread_id.as_uuid())
+                .bind(to_item_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((to_seq,)) = to_seq else {
+            return Ok(RewindResult::ItemNotFound);
+        };
+
+        let removed = sqlx::query("delete from items where thread_id = $1 and seq > $2")
+            .bind(thread_id.as_uuid())
+            .bind(to_seq)
+            .execute(&mut *tx)
+            .await?;
+        let removed_items = i64::try_from(removed.rows_affected()).unwrap_or(i64::MAX);
+
+        sqlx::query(
+            "insert into thread_rewinds \
+                 (id, thread_id, user_id, to_item_id, to_seq, removed_items) \
+             values ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(thread_id.as_uuid())
+        .bind(&user_id)
+        .bind(to_item_id)
+        .bind(to_seq)
+        .bind(removed_items)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("update threads set next_seq = $2, updated_at = now() where id = $1")
+            .bind(thread_id.as_uuid())
+            .bind(to_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "update runs r set turn_id = null \
+             where r.thread_id = $1 and r.turn_id is not null \
+               and not exists (select 1 from items i \
+                               where i.thread_id = $1 and i.turn_id = r.turn_id)",
+        )
+        .bind(thread_id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(RewindResult::Rewound {
+            to_seq,
+            removed_items,
+        })
     }
 }
