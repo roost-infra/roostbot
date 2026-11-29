@@ -710,7 +710,7 @@ mod tests {
         runtime(&server).start(&handle("sb-1")).await.unwrap();
 
         let requests = server.requests();
-        let paths: Vec<&str> = requests.iter().map(RecordedRequest::path_only).collect();
+        let paths: Vec<&str> = requests.iter().map(|request| request.path_only()).collect();
         assert_eq!(
             paths,
             vec![

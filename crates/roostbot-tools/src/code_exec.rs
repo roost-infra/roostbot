@@ -1470,13 +1470,18 @@ impl ExecuteCode {
         let rpc = bridge.as_ref().map(|bridge| (bridge.url(), bridge.token()));
 
         // 6. 执行。
-        let env = build_env(
+        let mut env = build_env(
             &self.sandbox_workspace,
             &sdk_path,
             &capabilities,
             rpc,
             args.env.as_ref(),
         );
+        // 配了对外基址时把它也交给脚本：`_call_control_plane` 的 URLError 提示据此
+        // 判断"这是远端部署"（issue #156）。地址与 `ROOSTBOT_RPC_URL` 同源，不是秘密。
+        if let Some(base_url) = self.public_base_url() {
+            env.push((PUBLIC_BASE_URL_ENV.to_owned(), base_url));
+        }
         let policy = if capabilities.allows_write() {
             SandboxPolicy::WorkspaceWrite {
                 writable_roots: vec![self.sandbox_workspace.clone()],
@@ -1792,7 +1797,12 @@ def _call_control_plane(tool, args):
         # 主 HTTP 路由用状态码表达"通道层拒绝"（401/403/429），体与回环桥同形。
         payload = _rpc_error_payload(error)
     except urllib.error.URLError as error:
-        raise RuntimeError("控制面 RPC 失败: " + str(error)) from error
+        # 部署配了对外基址 = 远端沙箱（daytona）：连不上大概率是沙箱出网被白名单挡了
+        # （issue #156）。本地 / 同宿主执行面也适用，但只加一句提示，不改失败语义。
+        hint = ""
+        if os.environ.get("ROOSTBOT_PUBLIC_BASE_URL"):
+            hint = "；远端沙箱可能受 Daytona 网络白名单限制，见 docs/design/sandbox-providers.md"
+        raise RuntimeError("控制面 RPC 失败: " + str(error) + hint) from error
     if not payload.get("ok"):
         detail = payload.get("error") or {}
         raise RuntimeError(str(detail.get("code", "rpc_error")) + ": " + str(detail.get("message", "")))
@@ -2984,6 +2994,104 @@ print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(sdk.exists());
+    }
+
+    /// issue #156：`_call_control_plane` 的 `URLError` 分支——配了对外基址才追加
+    /// 「远端沙箱可能受 Daytona 网络白名单限制」这句提示，失败类型不变。
+    #[test]
+    fn sdk_rpc_url_error_hints_at_the_daytona_allowlist_when_a_base_url_is_configured() {
+        if skip_without_python(
+            "sdk_rpc_url_error_hints_at_the_daytona_allowlist_when_a_base_url_is_configured",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("临时目录");
+        let sdk = render_sdk(
+            &registry_with(&["read_file"]).surface(),
+            &CapabilitySet::read_only(),
+        );
+        std::fs::write(dir.path().join("roostbot_tools.py"), sdk).expect("写 SDK");
+        let sdk_path = serde_json::to_string(&dir.path().to_string_lossy().into_owned())
+            .expect("SDK 路径字面量");
+        let probe = format!(
+            r#"
+import sys
+sys.path.insert(0, {sdk_path})
+import roostbot_tools
+
+try:
+    roostbot_tools._call_control_plane("read_file", {{"path": "x.txt"}})
+except RuntimeError as error:
+    print(str(error))
+else:
+    raise SystemExit("应当抛 RuntimeError")
+"#
+        );
+        let base = vec![
+            (
+                RPC_URL_ENV.to_owned(),
+                "http://127.0.0.1:1/api/v1/ptc/call".to_owned(),
+            ),
+            (RPC_TOKEN_ENV.to_owned(), "token".to_owned()),
+            (RPC_REACHABLE_ENV.to_owned(), "1".to_owned()),
+        ];
+
+        // 没配对外基址：只有原来的失败信息。
+        let output = run_python_probe(&base, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("控制面 RPC 失败"), "{text}");
+        assert!(!text.contains("网络白名单"), "没有基址时不该提示: {text}");
+
+        // 配了 = 远端部署：追加白名单提示（文案钉死，文档路径可点）。
+        let mut with_base = base;
+        with_base.push((
+            PUBLIC_BASE_URL_ENV.to_owned(),
+            "https://ptc.example.test".to_owned(),
+        ));
+        let output = run_python_probe(&with_base, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("控制面 RPC 失败"), "{text}");
+        assert!(
+            text.contains("远端沙箱可能受 Daytona 网络白名单限制"),
+            "{text}"
+        );
+        assert!(text.contains("docs/design/sandbox-providers.md"), "{text}");
+    }
+
+    /// issue #156：配了对外基址时把它交进沙箱 env（上面那条提示的判定条件）。
+    #[tokio::test]
+    async fn run_exports_the_public_base_url_into_the_sandbox_env() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface())
+            .with_rpc_transport(RpcTransport::Remote)
+            .with_rpc_base_url("https://ptc.example.test");
+        exec.call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .unwrap();
+
+        let request = fake.requests().pop().expect("一次 exec");
+        let env: std::collections::BTreeMap<String, String> = request.env.into_iter().collect();
+        assert_eq!(
+            env.get(PUBLIC_BASE_URL_ENV).map(String::as_str),
+            Some("https://ptc.example.test")
+        );
+        assert_eq!(
+            env.get(RPC_URL_ENV).map(String::as_str),
+            Some("https://ptc.example.test/api/v1/ptc/call"),
+            "回连地址仍由基址拼出（提示与实际请求同源）"
+        );
     }
 
     /// 脚本里 `from roostbot_tools import read_file` 真的可用（真实 python）。
