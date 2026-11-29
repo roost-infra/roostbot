@@ -282,13 +282,8 @@ mod tests {
             ])
             .await
             .unwrap();
-        let symbols: Vec<&str> = store
-            .limit_pool_rows("up", date)
-            .await
-            .unwrap()
-            .iter()
-            .map(|row| row.symbol.as_str())
-            .collect();
+        let rows = store.limit_pool_rows("up", date).await.unwrap();
+        let symbols: Vec<&str> = rows.iter().map(|row| row.symbol.as_str()).collect();
         assert_eq!(
             symbols,
             vec!["600002.SH", "600003.SH", "600001.SH", "600004.SH"],
@@ -320,7 +315,7 @@ mod tests {
         for day in [1, 2, 3] {
             let date = NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
             store
-                .upsert_sentiment_row(&sentiment_row(date, 100 + day))
+                .upsert_sentiment_row(&sentiment_row(date, 100 + i32::try_from(day).unwrap()))
                 .await
                 .unwrap();
         }

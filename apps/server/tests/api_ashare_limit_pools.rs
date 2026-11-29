@@ -344,6 +344,7 @@ fn pool_item(symbol: &str, name: &str, change_pct: f64) -> Value {
     })
 }
 
+#[allow(clippy::needless_pass_by_value)] // 测试构造：json! 需要拥有 items
 fn pool_body(kind: &str, date: &str, items: Vec<Value>) -> Value {
     json!({
         "as_of": "2026-11-27T15:00:00+08:00",
@@ -357,6 +358,7 @@ fn pool_body(kind: &str, date: &str, items: Vec<Value>) -> Value {
     })
 }
 
+#[allow(clippy::needless_pass_by_value)] // 测试构造：json! 需要拥有 items
 fn unusual_body(types: &[&str], items: Vec<Value>) -> Value {
     json!({
         "as_of": "2026-11-29T10:12:31+08:00",
@@ -932,14 +934,14 @@ async fn upstream_failure_without_stale_is_502() {
 #[tokio::test]
 async fn stale_live_limit_pools_is_200_with_warning() {
     let provider = Arc::new(FakeProvider::new());
-    let mut stale = pool_body(
+    let mut stale_body = pool_body(
         "up",
         "2026-11-27",
         vec![up_item("000158.SZ", "常山北明", 1, 10.0)],
     );
-    stale["stale"] = json!(true);
-    stale["source"] = json!("stale_cache");
-    provider.set_limit_pools(LimitPoolKind::Up, stale);
+    stale_body["stale"] = json!(true);
+    stale_body["source"] = json!("stale_cache");
+    provider.set_limit_pools(LimitPoolKind::Up, stale_body);
     let (state, app) = app_with(provider);
 
     let (status, headers, body) = get(&app, "/api/v1/market-data/ashare/limit-pools").await;
