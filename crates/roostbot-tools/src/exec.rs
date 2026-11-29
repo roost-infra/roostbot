@@ -548,7 +548,8 @@ fn guard_agents_mount(command: &str) -> Result<(), ToolError> {
     )))
 }
 
-/// 命令里是否出现 `.agents`（带分隔符的路径或独立词）。
+/// 命令里是否出现 `.agents`（带分隔符的路径、独立词，或任意绝对路径里的
+/// `.agents` 目录）。
 ///
 /// 词法按 shell 常见分隔符切分，避免把 `.agents.md`、`x.agents` 这类普通
 /// 文件名误判成挂载点。
@@ -569,7 +570,15 @@ fn touches_agents_mount(command: &str) -> bool {
         })
         .any(|token| {
             let token = token.strip_prefix("./").unwrap_or(token);
-            token.trim_end_matches(['/', '*']) == AGENTS_MOUNT
+            let token = token.trim_end_matches(['/', '*']);
+            if token == AGENTS_MOUNT {
+                return true;
+            }
+            // 绝对/多级路径里的 `.agents` 目录：`/home/workspace/.agents`、
+            // `$PWD/.agents`。只看**完整路径段**，`.agents.md` 不算。
+            token
+                .split(['/', '\\'])
+                .any(|segment| segment == AGENTS_MOUNT)
         })
 }
 
@@ -956,6 +965,9 @@ mod tests {
             "ls -la ./.agents",
             "cd .agents && pwd",
             "ls '.agents'",
+            "ls /home/workspace/.agents",
+            "ls $PWD/.agents",
+            "cat /workspace/home/.agents",
         ] {
             let err = tool
                 .call(&ctx(), json!({ "command": command }))
@@ -980,7 +992,12 @@ mod tests {
         let fake = FakeExec::completing(result(0, "", ""));
         let tool = tool(fake.clone(), Duration::from_secs(5));
 
-        for command in [".agents.md", "cat notes/.agents.md", "echo x.agents"] {
+        for command in [
+            ".agents.md",
+            "cat notes/.agents.md",
+            "echo x.agents",
+            "ls /home/workspace/.agents.md",
+        ] {
             tool.call(&ctx(), json!({ "command": command }))
                 .await
                 .unwrap_or_else(|err| panic!("{command} 不应被 mount_guard 拒绝: {err:?}"));

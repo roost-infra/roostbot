@@ -463,8 +463,16 @@ daytona 覆盖它。
   沙箱（**包括控制面重启后的第一次 `create`**）不再上传，否则会用宿主旧副本
   覆盖沙箱里新写的内容。进程内的 `synced` 集合只用于并发 `create` 去重，重启后
   为空，不作为"要不要重新上传"的依据；
-- 种子上传失败会**销毁刚建的沙箱**（best effort）并把错误上报：没种完的沙箱不能
-  当权威，下次 `create` 重建后重试。
+- **初始化状态持久化在沙箱里**（issue #174 第 2 轮评审）：开始上传前写
+  `.roostbot/.sandbox-seed-pending`，完整成功后写 `.roostbot/.sandbox-seeded`；
+  复用沙箱时先看 `seeded`，没有则看 `pending`/根目录是否为空，只有明确"没种完/
+  空的"才补种。这样控制面重启、上传失败且销毁失败、create 后崩溃都不会把空/
+  半成品沙箱当权威。
+- 种子上传失败会**销毁刚建的沙箱**（best effort）并把错误上报；销毁失败也不要紧，
+  `pending` 标记会让下次 `create` 继续补种。
+- 超过种子上限（单文件 8 MiB / 2000 个文件 / 64 MiB）的文件**不会被静默丢弃**：
+  跳过的清单写进沙箱 `.roostbot/seed-skipped.txt` 并记 error 日志。这些文件在
+  沙箱权威下仍不可见（宿主副本还在），完整迁移要等流式上传，见 §15「已知限制」。
 
 如果映射后的 `cwd` / 写文件的父目录在沙箱里还不存在，执行器先发一次
 `mkdir -p -- <dir>`（同一目录只发一次），再发真正的命令。
@@ -493,8 +501,9 @@ daytona 回合里，`read_file` / `write_file` / `edit_file` / `grep` / `list_di
 2. **`execute_code`（PTC）** 仍然把 `code.py` / SDK 写到宿主工作区后按沙箱路径
    执行；daytona 上这些文件没有被上传，属于后续工作（#158）。`run_command` 与
    文件工具是本 issue 的范围。
-3. 同步是"尽力而为的快照"，不是双向同步：宿主在回合中改文件不会实时进沙箱
-   （下一次 `create` 且进程内未同步过时才会重传）。
+3. 同步是"冷启动种子"，不是双向同步：只在**新建沙箱**时上传一次；复用/唤醒
+   已有沙箱（含控制面重启）不再上传，宿主在回合中改文件也不会实时进沙箱。
+   超限文件见 §15「已知限制」。
 4. 工作区目录名会做安全字符替换（`a b` → `a_b`）；同一沙箱只装一个工作区，
    不会撞名。
 
@@ -768,9 +777,11 @@ export ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST=ptc-xxxx.trycloudflare.com
 ls .agents          # 被 run_command 拦下并提示用文件工具（不再进入沙箱执行）
 ```
 
-`run_command` 的 mount_guard 会拒绝带分隔符的 `.agents/**`，也会拒绝**裸引用**
-（`ls .agents`、`cd .agents`），提示"记忆在宿主挂载点，请改用 read_file /
-write_file / list_dir"。这样模型不会把"沙箱里没有 `.agents`"误读成"没有记忆"。
+`run_command` 的 mount_guard 会拒绝带分隔符的 `.agents/**`、**裸引用**
+（`ls .agents`、`cd .agents`）以及**绝对/多级路径里的 `.agents` 目录**
+（`/home/workspace/.agents`、`$PWD/.agents`），提示"记忆在宿主挂载点，请改用
+read_file / write_file / list_dir"。这样模型不会把"沙箱里没有 `.agents`"误读成
+"没有记忆"。
 
 记忆/技能不在沙箱文件系统里：要读它们用**文件工具**（`read_file` /
 `list_dir`，走 CompositeFs 挂载点）或 HTTP 文件面，不要用 `run_command` 去沙箱
@@ -793,6 +804,11 @@ stat 或流式传输。因此 HTTP 面里**仍直接操作宿主目录**的端�
 `workspace_backup_unsupported`：它们只扫宿主目录，迁就着返回成功会漏掉只存在于
 沙箱的文件（假备份比没有备份更危险，恢复时才发现丢数据）。本地 / docker 行为
 不变。
+
+**大于 8 MiB / 超 2000 文件 / 超 64 MiB 的宿主文件**不会进入冷启动种子：切换后
+它们在沙箱权威下不可见（宿主副本仍在，不是删除）。种子会把跳过清单写进
+`.roostbot/seed-skipped.txt` 并记 error 日志；完整迁移需要流式上传（follow-up），
+ADR 0030 已把这条列为已知代价。
 
 路线：给 `ExecServer` 增加二进制 / mtime 接口后把下载、分片上传、备份也迁到
 沙箱。issue #158（PTC `code.py`）是同一类问题的另一个特例，单独处理。
