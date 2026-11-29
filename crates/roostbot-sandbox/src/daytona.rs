@@ -1492,10 +1492,7 @@ impl UploadScanner<'_> {
             Ok(read_dir) => read_dir,
             Err(err) => {
                 // 读不到的目录不能当作"已迁移"：显式记进跳过清单。
-                self.record_skip(
-                    &format!("{}", dir.display()),
-                    &format!("目录不可读取: {err}"),
-                );
+                self.record_skip(&dir.display().to_string(), &format!("目录不可读取: {err}"));
                 return Ok(());
             }
         };
@@ -1505,7 +1502,7 @@ impl UploadScanner<'_> {
                 Ok(entry) => entries.push(entry),
                 Err(err) => {
                     if !self.record_skip(
-                        &format!("{}", dir.display()),
+                        &dir.display().to_string(),
                         &format!("目录项不可读取: {err}"),
                     ) {
                         return Ok(());
