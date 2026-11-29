@@ -156,6 +156,107 @@ describe('useDashboardPrefs', () => {
     expect(payload.other_preference.dashboard?.widgets?.length).toBe(defaultLayout().widgets.length);
   });
 
+  const types = (prefs: { widgets: Array<{ type: string }> }) => prefs.widgets.map((w) => w.type);
+
+  it('switchMarket seeds the A-share board on the first A-share switch over an untouched preset', () => {
+    const old = getPreset('morning-brief');
+    prefsState.current = {
+      other_preference: {
+        dashboard: { ...old, version: DASHBOARD_PREFS_VERSION, market: 'us' },
+      },
+    };
+    const { result } = renderHookWithProviders(() => useDashboardPrefs(), { queryClient: makePrimedClient() });
+    act(() => {
+      result.current.switchMarket('cn', { asharePresetAvailable: true });
+    });
+    expect(result.current.prefs.market).toBe('cn');
+    expect(result.current.prefs.marketSeeded).toEqual({ cn: true });
+    expect(types(result.current.prefs)).toEqual(types(getPreset('ashare')));
+    expect(result.current.prefs.history?.[0]?.widgets.map((w) => w.id)).toEqual(old.widgets.map((w) => w.id));
+
+    // It is saved: one dashboard-only write carrying the region and the flag.
+    act(() => {
+      vi.advanceTimersByTime(800);
+    });
+    expect(mockMutate).toHaveBeenCalledTimes(1);
+    const payload = mockMutate.mock.calls[0][0] as {
+      other_preference: { dashboard: { market?: string; marketSeeded?: unknown } };
+    };
+    expect(payload.other_preference.dashboard.market).toBe('cn');
+    expect(payload.other_preference.dashboard.marketSeeded).toEqual({ cn: true });
+  });
+
+  it('switchMarket does not re-apply the preset on later A-share switches, nor on a US switch', () => {
+    const old = getPreset('morning-brief');
+    prefsState.current = {
+      other_preference: {
+        dashboard: { ...old, version: DASHBOARD_PREFS_VERSION, market: 'us' },
+      },
+    };
+    const { result } = renderHookWithProviders(() => useDashboardPrefs(), { queryClient: makePrimedClient() });
+    act(() => {
+      result.current.switchMarket('cn', { asharePresetAvailable: true });
+    });
+    const seededIds = result.current.prefs.widgets.map((w) => w.id);
+    const seededHistory = result.current.prefs.history?.length;
+
+    act(() => {
+      result.current.switchMarket('us', { asharePresetAvailable: true });
+    });
+    expect(result.current.prefs.market).toBe('us');
+    expect(result.current.prefs.widgets.map((w) => w.id)).toEqual(seededIds);
+    expect(result.current.prefs.history?.length).toBe(seededHistory);
+
+    act(() => {
+      result.current.switchMarket('cn', { asharePresetAvailable: true });
+    });
+    expect(result.current.prefs.widgets.map((w) => w.id)).toEqual(seededIds);
+    expect(result.current.prefs.history?.length).toBe(seededHistory);
+  });
+
+  it('switchMarket respects a layout the reader arranged', () => {
+    const old = getPreset('morning-brief');
+    prefsState.current = {
+      other_preference: {
+        dashboard: {
+          ...old,
+          version: DASHBOARD_PREFS_VERSION,
+          market: 'us',
+          layouts: {
+            ...old.layouts,
+            lg: (old.layouts.lg ?? []).map((cell, index) =>
+              index === 0 ? { ...cell, x: cell.x + 1 } : cell,
+            ),
+          },
+        },
+      },
+    };
+    const { result } = renderHookWithProviders(() => useDashboardPrefs(), { queryClient: makePrimedClient() });
+    act(() => {
+      result.current.switchMarket('cn', { asharePresetAvailable: true });
+    });
+    expect(result.current.prefs.market).toBe('cn');
+    expect(result.current.prefs.marketSeeded).toBeUndefined();
+    expect(types(result.current.prefs)).toEqual(types(old));
+    expect(result.current.prefs.history).toBeUndefined();
+  });
+
+  it('switchMarket does not seed while the A-share plugin is off', () => {
+    const old = getPreset('morning-brief');
+    prefsState.current = {
+      other_preference: {
+        dashboard: { ...old, version: DASHBOARD_PREFS_VERSION, market: 'us' },
+      },
+    };
+    const { result } = renderHookWithProviders(() => useDashboardPrefs(), { queryClient: makePrimedClient() });
+    act(() => {
+      result.current.switchMarket('cn', { asharePresetAvailable: false });
+    });
+    expect(result.current.prefs.market).toBe('cn');
+    expect(result.current.prefs.marketSeeded).toBeUndefined();
+    expect(types(result.current.prefs)).toEqual(types(old));
+  });
+
   it('cold-cache gate: update() is a no-op while preferences are still loading', () => {
     // Regression: without the gate, a fast click before the GET resolves
     // would PUT a dashboard built from `{}` and wipe the user's saved layout

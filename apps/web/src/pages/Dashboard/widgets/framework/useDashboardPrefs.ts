@@ -6,10 +6,11 @@ import { useToast } from '@/components/ui/use-toast';
 import { queryKeys } from '@/lib/queryKeys';
 import { BROADCAST_CHANNEL, useDashboardPrefsWriter } from './dashboardPrefsWriter';
 import { migrateDashboardPrefs } from './migrations';
+import { PRESET_HISTORY_CAP, withMarketPreset, type MarketSwitchOptions } from './marketPreset';
 import { defaultLayout, getPreset, type PresetId } from '../presets';
+import type { DashboardMarket } from '../../utils/markets';
 import type { DashboardPrefs } from '../types';
 
-const HISTORY_CAP = 3;
 const DEBOUNCE_MS = 800;
 
 
@@ -246,7 +247,7 @@ export function useDashboardPrefs(defaultPresetId?: PresetId) {
         const history = [
           { widgets: prev.widgets, layouts: prev.layouts },
           ...(prev.history ?? []),
-        ].slice(0, HISTORY_CAP);
+        ].slice(0, PRESET_HISTORY_CAP);
         return {
           ...prev,
           widgets: preset.widgets,
@@ -262,6 +263,18 @@ export function useDashboardPrefs(defaultPresetId?: PresetId) {
     applyPreset(defaultPresetId ?? 'assistant');
   }, [applyPreset, defaultPresetId]);
 
+  /**
+   * Move the dashboard to another data region. The first A-share visit also
+   * takes the A-share board when the saved layout is still an untouched
+   * shipped one; see `withMarketPreset`.
+   */
+  const switchMarket = useCallback(
+    (market: DashboardMarket, options: MarketSwitchOptions) => {
+      update((prev) => withMarketPreset(prev, market, options));
+    },
+    [update],
+  );
+
   return {
     prefs: local,
     stored: storedRef.current,
@@ -271,5 +284,6 @@ export function useDashboardPrefs(defaultPresetId?: PresetId) {
     update,
     applyPreset,
     resetToDefault,
+    switchMarket,
   };
 }
