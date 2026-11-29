@@ -307,10 +307,11 @@ async fn emit_live_continues_the_engine_sequence() {
         .emit_live(run, notification)
         .expect("run 在，应分配序号");
     assert_eq!(live_frame.seq, 3, "emit_live 必须接在引擎帧之后");
-    wait_for_len(&url, run, 3).await;
+    bus.emit(run, frame(run, thread, 3));
+    wait_for_len(&url, run, 4).await;
 
     let subscription = bus.subscribe(run, None).expect("run 在，应能订阅");
-    assert_eq!(seqs(&subscription.replay), vec![1, 2, 3]);
+    assert_eq!(seqs(&subscription.replay), vec![1, 2, 3, 4]);
     assert_eq!(subscription.replay[2], live_frame);
 
     // 新 run 的第一帧由总线分配时从 1 开始（契约：seq 从 1 起）。

@@ -78,9 +78,30 @@ pub struct CommentRow {
     pub version_seq: Option<i32>,
     pub author: String,
     pub body: String,
+    /// 评论锚点（issue #198）：校验/解释留给 `roostbot-store` 的 `CommentAnchor`，
+    /// 仓储这一层只透传 jsonb（同 `bots.rs` 的 `skills` 等列）。
+    pub anchor: Option<serde_json::Value>,
+    pub delivery: String,
+    pub thread_id: Option<Uuid>,
+    pub file_sha256: Option<String>,
+    pub title: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
+}
+
+/// 一条被领走的排队评论 + 它所在制品的路径。
+///
+/// 路径在**同一条语句**里 join 出来：如果先置 `sent` 再单独查路径，那一步的
+/// 临时故障会让评论已经被消费、却没有进模型上下文。
+#[derive(Debug, Clone, FromRow)]
+pub struct QueuedCommentRow {
+    #[sqlx(flatten)]
+    pub comment: CommentRow,
+    pub artifact_path: String,
+    /// 评论线程里的追问（`seq` 升序的正文）。**领取时就取**，否则"已经置 sent、
+    /// 再单独查追问失败"会让模型只看到被撤销的旧要求。
+    pub replies: serde_json::Value,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +111,11 @@ pub struct NewCommentRow {
     pub version_seq: Option<i32>,
     pub author: String,
     pub body: String,
+    pub anchor: Option<serde_json::Value>,
+    pub delivery: String,
+    pub thread_id: Option<Uuid>,
+    pub file_sha256: Option<String>,
+    pub title: Option<String>,
 }
 
 /// 追加版本的结果。
@@ -139,8 +165,37 @@ const ARTIFACT_COLUMNS: &str = "id, workspace_id, path, name, title, label, code
 
 const VERSION_COLUMNS: &str = "artifact_id, seq, entry_path, byte_len, sha256, origin, title, label, published_at::text as published_at";
 
-const COMMENT_COLUMNS: &str = "id, artifact_id, version_seq, author, body, \
+const COMMENT_COLUMNS: &str = "id, artifact_id, version_seq, author, body, anchor, \
+     delivery, thread_id, file_sha256, title, \
      created_at::text as created_at, updated_at::text as updated_at, deleted_at::text as deleted_at";
+
+/// `queued_comments` / `deliver_queued_comments` 共用的一份列（带 `c.` 前缀，
+/// 因为查询里 join 了 `artifacts`，裸 `id` 会歧义）。
+const QUEUED_COMMENT_COLUMNS: &str = "c.id, c.artifact_id, c.version_seq, c.author, c.body, \
+     c.anchor, c.delivery, c.thread_id, c.file_sha256, c.title, \
+     c.created_at::text as created_at, c.updated_at::text as updated_at, \
+     c.deleted_at::text as deleted_at";
+
+/// 队列口径：`$1` 线程、`$2` 用户、`$3` 时间游标。见 [`ArtifactRepo::queued_comments`]。
+///
+/// 两条分支刻意不同：
+/// - **显式排队**（`thread_id` 就是该线程）：只看 `delivery = 'queued'`，**不看已读**。
+///   已读说的是"人看过了"，与"要不要送给 agent"是两件事；否则把一条已投递的评论
+///   重新排队（PATCH 回 `queued`）会因为它已经有一条已读记录而永远送不出去。
+/// - **老口径**（没写 `thread_id`、制品绑在这个线程上）：迁移前的评论没有这个字段，
+///   当时的语义就是"未读即在队列里"，所以这一支保留未读过滤。
+const QUEUED_PREDICATE: &str = "c.delivery = 'queued' \
+     and c.deleted_at is null \
+     and (c.thread_id = $1 \
+          or (c.thread_id is null and a.bound_thread_id = $1 \
+              and c.created_at > coalesce( \
+                  (select r.last_read_at from artifact_reads r \
+                   where r.artifact_id = c.artifact_id and r.user_id = $2), \
+                  '-infinity'::timestamptz) \
+              and not exists( \
+                  select 1 from artifact_comment_reads cr \
+                  where cr.comment_id = c.id and cr.user_id = $2))) \
+     and ($3::text is null or c.created_at > ($3::text)::timestamptz)";
 
 const MESSAGE_COLUMNS: &str = "id, artifact_id, comment_id, seq, author, body, \
      created_at::text as created_at";
@@ -408,17 +463,118 @@ impl ArtifactRepo {
 
     pub async fn insert_comment(pool: &PgPool, row: &NewCommentRow) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "insert into artifact_comments (id, artifact_id, version_seq, author, body) \
-             values ($1, $2, $3, $4, $5)",
+            "insert into artifact_comments \
+                 (id, artifact_id, version_seq, author, body, anchor, delivery, thread_id, \
+                  file_sha256, title) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(row.id)
         .bind(row.artifact_id)
         .bind(row.version_seq)
         .bind(&row.author)
         .bind(&row.body)
+        .bind(row.anchor.as_ref())
+        .bind(&row.delivery)
+        .bind(row.thread_id)
+        .bind(&row.file_sha256)
+        .bind(&row.title)
         .execute(pool)
         .await?;
         Ok(())
+    }
+
+    /// 改投递去向：`thread_id` 与 `delivery` 一起写，保证两者自洽
+    /// （`queued` 之外一律清空线程，见迁移 0050 的列注释）。
+    pub async fn set_comment_delivery(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        delivery: &str,
+        thread_id: Option<Uuid>,
+    ) -> Result<Option<CommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentRow>(&format!(
+            "update artifact_comments \
+             set delivery = $3, \
+                 thread_id = case when $3 = 'queued' then $4::uuid else null end, \
+                 updated_at = now() \
+             where artifact_id = $1 and id = $2 and deleted_at is null \
+             returning {COMMENT_COLUMNS}"
+        ))
+        .bind(artifact_id)
+        .bind(comment_id)
+        .bind(delivery)
+        .bind(thread_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 某线程排队中、该用户没读的评论（issue #198）：**读**用，不动状态。
+    ///
+    /// 队列口径见 [`QUEUED_PREDICATE`]：`delivery = queued` 且（线程就是它排的那个，
+    /// 或没指定线程而制品绑在这个线程上——迁移前的评论没有 `thread_id`）。
+    pub async fn queued_comments(
+        pool: &PgPool,
+        thread_id: Uuid,
+        user_id: &str,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<CommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, CommentRow>(&format!(
+            "select {QUEUED_COMMENT_COLUMNS} from artifact_comments c \
+             join artifacts a on a.id = c.artifact_id \
+             where {QUEUED_PREDICATE} \
+             order by c.created_at asc, c.id asc limit $4"
+        ))
+        .bind(thread_id)
+        .bind(user_id)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 领走某线程排队中的评论（issue #198）：选出 + 置 `sent` + 记已读在
+    /// **一条语句**里，并发两次 send 不会拿到同一批（`for update skip locked`）。
+    pub async fn deliver_queued_comments(
+        pool: &PgPool,
+        thread_id: Uuid,
+        user_id: &str,
+        limit: i64,
+    ) -> Result<Vec<QueuedCommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, QueuedCommentRow>(&format!(
+            "with claimed as ( \
+                 select c.id from artifact_comments c \
+                 join artifacts a on a.id = c.artifact_id \
+                 where {QUEUED_PREDICATE} \
+                 order by c.created_at asc, c.id asc \
+                 limit $4 \
+                 for update of c skip locked \
+             ), updated as ( \
+                 update artifact_comments c \
+                 set delivery = 'sent', thread_id = null, updated_at = now() \
+                 from claimed \
+                 where c.id = claimed.id \
+                 returning {QUEUED_COMMENT_COLUMNS} \
+             ), marks as ( \
+                 insert into artifact_comment_reads (user_id, comment_id) \
+                 select $2, id from claimed \
+                 on conflict (user_id, comment_id) do update set read_at = now() \
+                 returning comment_id \
+             ) \
+             select updated.*, a.path as artifact_path, \
+                    coalesce(( \
+                        select jsonb_agg(m.body order by m.seq) \
+                        from artifact_comment_messages m \
+                        where m.comment_id = updated.id), '[]'::jsonb) as replies \
+             from updated join artifacts a on a.id = updated.artifact_id \
+             order by updated.created_at asc, updated.id asc"
+        ))
+        .bind(thread_id)
+        .bind(user_id)
+        .bind(None::<&str>)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
     }
 
     /// 只改正文；已软删的评论不可再改（返回 `None`）。

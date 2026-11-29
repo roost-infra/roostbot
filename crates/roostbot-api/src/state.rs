@@ -40,10 +40,7 @@ use crate::browser_history::BrowserHistory;
 use crate::browser_lease::ControlLease;
 use crate::browser_mcp::BrowserMcpConfig;
 use crate::cancels::Cancels;
-use crate::catalog::{
-    DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
-    ProviderModelFactory,
-};
+use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory, ProviderModelFactory};
 use crate::gateway::GrantIssuer;
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
@@ -1287,30 +1284,20 @@ fn owner_component(owner_id: &str) -> String {
     format!("{safe}-{hex}")
 }
 
-/// 清单路径：`ROOSTBOT_MODELS_PATH` 优先，否则进程工作目录下的 `models.json`。
-fn catalog_path() -> PathBuf {
-    std::env::var(MODELS_PATH_ENV)
-        .map_or_else(|_| PathBuf::from(DEFAULT_MODELS_FILE), PathBuf::from)
-}
-
 /// 加载清单。**不因为文件缺失而启动失败**：开发模式回退到进程内 echo，
 /// 保证 `cargo run` 零配置能发消息；生产环境应始终部署 `models.json`。
+///
+/// issue #187 之后**入口不再走这里**：`apps/server` 用
+/// [`ModelCatalog::load_strict`]，坏清单（例如 `fallbacks` 指向不存在的 key）
+/// 直接启动失败。这个宽松版本只服务 `AppState::build()`（测试装配 / 零配置开发），
+/// 以及"没有清单也应该能发消息"的本地体验。
 fn load_catalog() -> ModelCatalog {
-    let path = catalog_path();
-    match ModelCatalog::load(&path) {
-        Ok(catalog) if !catalog.is_empty() => catalog,
-        Ok(_) => {
-            tracing::warn!(
-                path = %path.display(),
-                "模型清单不存在或为空；回退到进程内 echo 模型（零配置开发）"
-            );
-            ModelCatalog::dev_echo()
-        }
+    match ModelCatalog::load_strict() {
+        Ok(catalog) => catalog,
         Err(err) => {
             tracing::error!(
-                path = %path.display(),
                 error = %err,
-                "模型清单加载失败；回退到进程内 echo 模型"
+                "模型清单加载失败；回退到进程内 echo 模型（仅限开发 / 测试装配）"
             );
             ModelCatalog::dev_echo()
         }

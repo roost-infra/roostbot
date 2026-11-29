@@ -17,6 +17,10 @@
 
 ## 字段表
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b4c376c298c2dc23869c67ee11267f55193073eba92b5ecccf849957e73832b6 -->
+
 | 字段（存储位置） | 谁消费 | 状态 | 说明 |
 |---|---|---|---|
 | `risk_preference.risk_level` | `roostbot-api/src/investing_profile.rs` → `conversation::sync_session_system` | 生效 | 风险偏好 |
@@ -29,6 +33,7 @@
 | `bots.approval` = `full` | 同上 | 生效 | 工具与动作都不批（沙箱/执行策略仍在工具内部生效） |
 | `bots.skills` | `conversation::turn_skill_prompt` + `turn_workspace_fs` | 生效 | 空 = 全部已启用技能 |
 | `bots.memory_scopes` | `conversation::turn_workspace_fs` | 生效 | 空 = 不限制 |
+| `workspace_tool_settings.settings`（`enabled_tools` / `disabled_tools` / `enabled_mcp_servers` / `tool_exposure_mode`） | `tool_surface::apply` → `conversation::spawn_run` | 生效（下一回合） | 工作区级工具面裁剪与描述压缩；没有行 = 不裁剪 + `detailed`；读取失败 = 本回合无工具（ADR 0032） |
 | `other_preference.auto_approve_handoffs` | `approval_broker::UserPreferenceApprovals` | 生效 | 严格布尔 `true` 才放行交棒 |
 | `other_preference.auto_approve_workspace_creation` | 同上 | 生效 | 严格布尔 |
 | `other_preference.voice_input_enabled` | `apps/web/src/components/ui/chat-input.tsx` | 生效（前端） | 只在浏览器支持语音时显示麦克风；依赖 Web Speech API |
@@ -38,6 +43,8 @@
 | `channel` 微信（部署配置） | `integrations/wechat.rs::status` | 未配置时只读 | status 回 `configured:false`，设置页显示"未配置" |
 | `model_preference` / `theme` / `locale` / transcript 显示项 | 前端 | 生效（前端） | 不属于服务端语义 |
 | `trading_permission.level` | `UserStore` → 交易域 | 生效（读路径） | 交易域工具还没接入；不在本 issue 范围 |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 投资画像注入（issue #26 ①）
 

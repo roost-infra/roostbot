@@ -129,6 +129,10 @@ pub struct WorkspaceView {
     ///
     /// v1 的 `workspaces` 表没有 config 列，也没有写它的接口——这里如实给
     /// **空对象**（= "没有配置"），不编内容。真存了 config 再填这里。
+    ///
+    /// 工作区**工具面**配置不是这个字段：它在独立的
+    /// `workspace_tool_settings` 表，走 `GET/PUT /workspaces/{id}/tool-surface`
+    /// （ADR 0032）。两者语义不同，不要在这里合并。
     pub config: Value,
     /// 沙箱档位。v1 的档位在**电脑**上（`computers.resource_tier`），工作区行
     /// 没有这一列 → 恒 `null`（前端类型本来就是 `resource_tier?`）。

@@ -202,9 +202,10 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 | 项 | 约定 |
 |---|---|
 | 帧格式 | `id: run:<run_id>#<seq>` / `event: <type>` / `data: <json>` / 空行 |
-| 事件类型 | `turn_started`、`item_started`、`item_delta`、`item_updated`、`item_completed`、`inbox_spliced`、`retry`、`turn_completed` |
+| 事件类型 | `turn_started`、`heartbeat`、`item_started`、`item_delta`、`item_updated`、`item_completed`、`inbox_spliced`、`retry`、`turn_completed` |
 | 可重试失败 | `retry` 帧（`auto_retry` / `retry_count` / `max_retries` / `recovery: "retry"`）发在 `turn_completed{status=failed}` **之前**；`turn_completed.recovery="retry"` 指向 `POST /threads/{id}/retry`（ADR 0023）。不可重试的失败没有 `recovery` 字段 |
-| 心跳 | 每 **15s** 一条注释帧 `: ping`（不占 seq，不进历史） |
+| 连接保活 | 每 **15s** 一条注释帧 `: keepalive`（不占 seq，不进历史） |
+| 内容心跳 | 模型/工具静默 ≥ `ROOSTBOT_SSE_HEARTBEAT_SECS`（默认 10s；`0`/`off` 关闭）时发 `heartbeat{turn_id, ts}`；客户端按未知类型忽略。**后端差异**：内存后端走瞬时帧（复用当前 `seq`、不进回放缓冲/保留额度）；Redis / NATS 暂回落到普通帧（`emit_transient` 默认实现，占 `seq` 与回放，见 ADR 0031）。反代 idle timeout 必须大于该间隔（ADR 0031） |
 | 游标 | 单调递增；跨线程不连续 |
 | 重连 | `?after=<seq>` 或 `Last-Event-ID: run:<id>#<seq>`，两选一（query 优先）；服务端**回放**该 run 已发出的帧再转实时 |
 | 保留窗口 | 回合结束后帧保留 **300 秒**（内存环形缓冲，最多 10 000 帧）；超出后才 404，前端改为 `GET /v1/threads/{id}` 全量重取 |
@@ -330,6 +331,60 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 | 403 | `{"code": "memory_scope_denied", "scope": "user"}` | **agent 面**写 bot 未被授权（`bots.memory_scopes`）的记忆层；用户面（HTTP）不受 bot scopes 限制 |
 | 404 | `"..."` | 工作区不存在/非本人、文件或目录不存在 |
 | 409 | `{"code": "directory_not_empty"}` | 删除非空目录（递归删除不在此接口） |
+
+## 5.2 工作区工具面（issue #193，已实现 2 条）
+
+设计见 ADR 0032。一条工作区一份配置，存在 `workspace_tool_settings`（jsonb，主键
+`workspace_id`，`on delete cascade`）；**没有行 = 不裁剪 + `detailed`**（= 今天的行为）。
+
+| 方法 | 路径 | 请求 | 响应 | 说明 |
+|---|---|---|---|---|
+| GET | `/v1/workspaces/{id}/tool-surface` | — | `{workspace_id, enabled_tools, disabled_tools, enabled_mcp_servers, tool_exposure_mode}` | 没配过就回默认值；非本人 → 404 |
+| PUT | `/v1/workspaces/{id}/tool-surface` | 同上（除 `workspace_id`），字段全可选 | 写入后的同一形状 | **整份覆盖**；未知名/冲突 → 400；**下一回合生效** |
+
+```jsonc
+{
+  "workspace_id": "01a2...",
+  "enabled_tools": [],            // 白名单：非空时只剩这些（空 = 不限制）
+  "disabled_tools": ["execute_code"], // 黑名单：命中即下线，永远赢
+  "enabled_mcp_servers": [],      // MCP server 白名单：非空时只留这些 server 的工具
+  "tool_exposure_mode": "compact" // detailed（默认，原样）| compact（描述压成一行）
+}
+```
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:956b1173fdc47a7b2fb564454579dadf1b7f8637970e041be23047b2e1c08061 -->
+
+名字口径：内置工具用 registry 里的真名（`execute_code` / `read_file` …）；具体 MCP
+工具用 registry 公布的名字（例如 `gh__create_issue`）。`enabled_tools` 也接受整台
+server 的配置原名（例如 `gh`）。含 `__` 的条目按具体工具名解析；server 原名含 `__` 时请用
+`enabled_mcp_servers`。该字段只接受配置原名。工具名中的截断
+或规范化前缀不是 server 别名；之前按规范化前缀保存的整台 server 条目应改写为原名。
+`disabled_tools` 只接受具体工具名。server 快照已同步（即使工具列表为空）时，具体工具名
+必须逐字命中快照。未同步时，可用无歧义的规范化 server 前缀提前配置具体工具。
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:500eedcb3a9f9230a15704fe0d0aa2b6f9d6c448c71e2af330c3e642bae1e1e9 -->
+
+| 状态码 | `detail` | 何时 |
+|---|---|---|
+| 400 | `{"code": "unknown_tool", "name": "..."}` | 白/黑名单里有工作区看不到的工具名 |
+| 400 | `{"code": "unknown_mcp_server", "name": "..."}` | `enabled_mcp_servers` 里有看不到的 server |
+| 400 | `{"code": "tool_conflict", "name": "..."}` | 同一个名字同时在 `enabled_tools` 与 `disabled_tools` |
+| 400 | `{"code": "unknown_exposure_mode", "value": "..."}` | `tool_exposure_mode` 不是 `detailed` / `compact` |
+| 400 | `{"code": "invalid_body"}` | 请求体不是合法 JSON / `Content-Type` 不对 / 有未知字段 / 字段类型不对 |
+| 400 | `{"code": "name_too_long"}` / `{"code": "too_many_names"}` | 单个名字 > 128 字符、每个名单 > 200 项 |
+| 404 | `{"message": "工作区不存在"}` | 不存在或不是本人 |
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+**为什么在写入时报错而不是回合时静默跳过**：写错了却表现成"工具面里少了几个
+工具"，没人能定位。回合装配遇到**当时**不存在的名字（server 后来被删）只记 WARN
+并跳过，不拦回合。
 
 ---
 

@@ -68,6 +68,7 @@
 | `model_chunk_gap_seconds` | histogram | `model` |
 | `model_chars_total` | counter | `model` |
 | `model_retries_total` | counter | `model, reason` |
+| `model_fallbacks_total` | counter | `from, to` |
 
 `model_tokens_total{kind=cache_read} / model_tokens_total{kind=input}` = **缓存命中率**，
 和 `stream_metrics` 里的 `cache_hit_ratio` 同源，别算两遍。
@@ -385,7 +386,8 @@ ops/grafana/                面板 +4 行（内部链路 / 回合细节 / 队列
 | `compactions_total{strategy}` | counter | `roostbot-compaction::CompressionHook` | `summary` / `budget`（只在真的发生压缩时记） |
 | `context_tokens_after_compaction` | histogram | 同上 | 压缩账本里的 `tokens_after`（估算 token，不是 provider 计量） |
 | `model_chars_total{model}` | counter | `conversation::spawn_run` 收尾 | 流式正文增量字符数（`stream_metrics.chars`） |
-| `model_retries_total{model,reason}` | counter | `agent::Engine::stream_with_retry` | `reason` ∈ `rate_limit` / `server` / `network` / `timeout` / `unknown`（provider 按 429/5xx/网络/超时分类；旧构造点无分类信息记 `unknown`） |
+| `model_retries_total{model,reason}` | counter | `agent::Engine::stream_model_with_retry` | `reason` ∈ `rate_limit` / `server` / `network` / `timeout` / `unknown`（provider 按 429/5xx/网络/超时分类；旧构造点无分类信息记 `unknown`） |
+| `model_fallbacks_total{from,to}` | counter | `agent::Engine::stream_with_retry` | issue #187：`from` / `to` 都是**目录 key**（`models.json` 的模型 key，基数受清单约束），不是 provider 的 model_id、也不是错误原文。降级成功/失败都记（它数的是"切了几次"，不是"切成了几次"） |
 | `tool_calls_total{tool,ok}` | counter | `agent::execute_tool`（引擎调工具唯一出口） | `tool` 取注册名；工具面外调用记 `unknown`；`ok=true|false` |
 | `tool_duration_seconds{tool}` | histogram | 同上 | 含沙箱内命令的墙钟（LONG_BUCKETS） |
 | `tool_timeouts_total{tool}` | counter | 同上 | 只记 `ToolError::Timeout`（与普通失败分开） |
@@ -456,11 +458,15 @@ approval.answer / gateway.introspect（路由层）
    只释放计算不结束租约；进程重启后从 0 重新计（无 DB 对账，与 `runs_running` 同口径）。
 5. **`command_jobs_running`** 只统计交棒后仍在跑的**长命令**，不是所有
    `run_command` 调用；进程被 kill 时 gauge 随进程消失。
-6. **`model_retries_total` 的 reason**：只有可重试的 `UpstreamClassified` 会打点
+6. **降级的两个观测出口互补**：`model_fallbacks_total{from,to}` 是**次数**，
+   `Usage.model` / `Usage.fallbacks`（落 `runs.usage`）是**结果**（这一回合实际
+   服务的是谁、切了几次）。只查指标看不出是哪个回合切的，只查 usage 看不出
+   是从哪切到哪——两者都要（ADR 0031）。
+7. **`model_retries_total` 的 reason**：只有可重试的 `UpstreamClassified` 会打点
    （provider 按 429 / 5xx / 网络 / 超时分类）；`unknown` 表示"可重试但没分类信息"。
-7. **`mcp_tool_calls_total` 的 binding** 只覆盖 API 的 direct 面（`direct` / `both`）；
+8. **`mcp_tool_calls_total` 的 binding** 只覆盖 API 的 direct 面（`direct` / `both`）；
    PTC wrapper 的远端调用在 `tool_calls_total` 里（tool 名即包装工具），不在这里重复。
-8. **`turn_steps` 在失败回合缺失**：失败回合没有可信用量，直方图不观测（不是 0 步）。
+9. **`turn_steps` 在失败回合缺失**：失败回合没有可信用量，直方图不观测（不是 0 步）。
 
 ### 第三批延后
 

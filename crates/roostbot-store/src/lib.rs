@@ -43,9 +43,9 @@ pub use approval::{
     MemoryApprovalStore, NewApproval, PgApprovalStore, rfc3339,
 };
 pub use artifact::{
-    Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
-    ArtifactPatch, ArtifactStore, ArtifactVersion, LeftOutFile, LeftOutReason, MemoryArtifactStore,
-    NewArtifact, PgArtifactStore,
+    AnchorError, Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
+    ArtifactPatch, ArtifactStore, ArtifactVersion, CommentAnchor, CommentDelivery, LeftOutFile,
+    LeftOutReason, MemoryArtifactStore, NewArtifact, NewArtifactComment, PgArtifactStore,
 };
 pub use automation::{
     ABANDONED_AFTER, Automation, AutomationExecution, AutomationFireJob, AutomationPatch,

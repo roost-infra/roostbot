@@ -10,6 +10,7 @@
 //! （记忆 = 文件系统挂载点）。
 
 pub mod agent;
+pub mod ask_user;
 pub mod bots;
 pub mod chart;
 pub mod code_exec;
@@ -27,6 +28,7 @@ pub use agent::{
     ReadKnowledgeNote, ReadRoom, RoomService, ScheduleWakeup, SearchKnowledgeBase, ThreadStatus,
     ThreadStatusService, WriteKnowledgeNote, parse_fire_at, with_agent_tools,
 };
+pub use ask_user::{AskUser, AskUserArgs};
 pub use bots::{
     BotActor, BotCard, BotDelegator, BotDirectory, BotToolsDeps, CREATE_BOT_TOOL, CreateBot,
     DELEGATE_ACTION_KIND, DELEGATE_TOOL, DelegateToAnalyst, DelegatedTask, LIST_BOTS_TOOL,

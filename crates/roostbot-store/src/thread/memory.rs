@@ -246,14 +246,23 @@ impl ThreadStore for MemoryThreadStore {
         })
     }
 
-    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
+    async fn last_system_message(
+        &self,
+        thread_id: ThreadId,
+        skip_prefix: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         Ok(threads
             .get(&thread_id)
             .filter(|entry| entry.deleted_at.is_none())
             .and_then(|entry| {
                 entry.items.iter().rev().find_map(|item| match &item.kind {
-                    ItemKind::SystemMessage { text } => Some(text.clone()),
+                    // 守卫不成立的 `SystemMessage`（时间戳）落到 `_` 分支 = 继续往前找。
+                    ItemKind::SystemMessage { text }
+                        if skip_prefix.is_none_or(|prefix| !text.starts_with(prefix)) =>
+                    {
+                        Some(text.clone())
+                    }
                     _ => None,
                 })
             }))
@@ -337,7 +346,11 @@ impl ThreadStore for MemoryThreadStore {
         };
         Ok(ThreadUsageFacts {
             turns: u32::try_from(entry.turns.len()).unwrap_or(u32::MAX),
-            usages: entry.usages.iter().map(|(_, usage)| *usage).collect(),
+            usages: entry
+                .usages
+                .iter()
+                .map(|(_, usage)| usage.clone())
+                .collect(),
         })
     }
 

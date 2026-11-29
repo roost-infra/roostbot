@@ -421,7 +421,13 @@ async fn resolve_model(
     principal: &Principal,
     bot: &Bot,
     requested: Option<&str>,
-) -> Result<crate::conversation::TurnModel, BotError> {
+) -> Result<
+    (
+        crate::conversation::TurnModel,
+        Vec<crate::conversation::TurnModelFallback>,
+    ),
+    BotError,
+> {
     let selected = requested
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -435,24 +441,18 @@ async fn resolve_model(
         .as_deref()
         .map(str::trim)
         .filter(|provider| !provider.is_empty());
-    let resolved = state
+    // issue #187：房间回合同样走完整的降级链。
+    let chain = state
         .catalog
-        .resolve_for_provider(&selected, plan, bot_provider)
+        .resolve_chain(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
-    let context_window = resolved.context_window;
-    let model = state.model_factory.build(&resolved).map_err(|err| {
+    crate::conversation::build_turn_chain(state, chain).map_err(|err| {
         tracing::error!(model = %selected, error = %err, "模型构造失败");
         state.mark_model_unavailable(&selected);
         BotError::Api(ApiError::ModelInitFailed {
             model: selected.clone(),
             reason: err.to_string(),
         })
-    })?;
-    Ok(crate::conversation::TurnModel {
-        model,
-        context_window,
-        provider: resolved.provider,
-        key: resolved.key,
     })
 }
 
@@ -905,12 +905,15 @@ pub async fn post_message(
     let has_responder = responder.is_some();
     match (model, responder) {
         (
-            Some(crate::conversation::TurnModel {
-                model,
-                context_window,
-                provider,
-                key,
-            }),
+            Some((
+                crate::conversation::TurnModel {
+                    model,
+                    context_window,
+                    provider,
+                    key,
+                },
+                fallbacks,
+            )),
             responder,
         ) => spawn_run(
             &state,
@@ -929,6 +932,8 @@ pub async fn post_message(
                 // 房间也跑 `sync_session_system`（有会话级 system / 技能清单），
                 // 所以读触发同样按清单校验（issue #92）。
                 known_skills,
+                // 排队的文件评论只在线程发送时领走并注入。
+                comments: Vec::new(),
                 model,
                 context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围
@@ -941,6 +946,7 @@ pub async fn post_message(
                 source: roostbot_telemetry::RunSource::Room,
                 provider,
                 model_key: key,
+                fallbacks,
             },
         ),
         (None, _) => {

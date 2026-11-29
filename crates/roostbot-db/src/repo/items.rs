@@ -294,15 +294,24 @@ impl ItemRepo {
     }
 
     /// 最后一条会话级 system 的正文（技能清单去重）。
+    ///
+    /// `skip_prefix`：跳过以它开头的 system。每回合追加的
+    /// `[System context update]` 时间戳也是 `system_message`，但它**不是**"上一份
+    /// 注入正文"——把它当兜底比较会让 hash 写失败后的下一回合重复追加整条头部。
+    /// `None` = 不跳过（要"含时间戳的最后一条"时用）。
     pub async fn last_system_text(
         pool: &PgPool,
         thread_id: ThreadId,
+        skip_prefix: Option<&str>,
     ) -> Result<Option<String>, sqlx::Error> {
         let payload: Option<serde_json::Value> = sqlx::query_scalar(
             "select payload from items where thread_id = $1 and kind = 'system_message' \
+             and ($2::text is null \
+                  or left(coalesce(payload->>'text', ''), length($2)) <> $2) \
              order by seq desc limit 1",
         )
         .bind(thread_id.as_uuid())
+        .bind(skip_prefix)
         .fetch_optional(pool)
         .await?;
         Ok(payload.and_then(|value| {

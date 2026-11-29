@@ -14,6 +14,7 @@ import './definitions/AshareTechnicalsWidget';
 import './definitions/AshareLimitPoolsWidget';
 import './definitions/AshareSentimentWidget';
 import './definitions/AshareUnusualWidget';
+import './definitions/AshareComboRiskWidget';
 import { setWidgetPlugin } from './framework/WidgetRegistry';
 
 /**
@@ -22,8 +23,8 @@ import { setWidgetPlugin } from './framework/WidgetRegistry';
  * widgets that needed no new endpoint; batch 2 adds the five that read
  * `/ashare/*` (breadth / rank / sectors / volume-surge) and the indicators
  * endpoint. P1-A (ADR 0030) adds the push2ex pools, the sentiment aggregate
- * and the unusual tape. `ashare.comboRisk` stays out until
- * `/ashare/combo-risk` lands.
+ * and the unusual tape; `ashare.comboRisk` reads the watchlist as one book
+ * (#172).
  */
 export const ASHARE_WIDGET_TYPES = [
   'ashare.indices',
@@ -38,6 +39,7 @@ export const ASHARE_WIDGET_TYPES = [
   'ashare.limitPools',
   'ashare.sentiment',
   'ashare.unusual',
+  'ashare.comboRisk',
 ] as const;
 
 export function registerAshareDashboard(): void {

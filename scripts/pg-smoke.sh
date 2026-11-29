@@ -294,6 +294,24 @@ else
     fail "索引缺失：runs_stale_running"
 fi
 
+# issue #198 / ADR 0031：评论锚点与投递（迁移 0050）。
+# 三件都要验：锚点列在、投递状态的 check 约束在（三态之外写不进去）、队列索引在。
+if [[ "$(sql "select count(*) from information_schema.columns where table_name='artifact_comments' and column_name='anchor'")" == "1" ]]; then
+    pass "artifact_comments.anchor 列存在（迁移 0050_artifact_comment_anchor）"
+else
+    fail "artifact_comments 缺少 anchor 列（评论位置存不下来）"
+fi
+if [[ "$(sql "select count(*) from pg_constraint where conname='artifact_comments_delivery_check' and contype='c'")" == "1" ]]; then
+    pass "约束存在：artifact_comments_delivery_check（只允许 note/queued/sent）"
+else
+    fail "artifact_comments 缺少 delivery 的 check 约束（投递状态可以写成任意值）"
+fi
+if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='artifact_comments_queued'")" ]]; then
+    pass "索引存在：artifact_comments_queued（下一次 send 取队列）"
+else
+    fail "索引缺失：artifact_comments_queued"
+fi
+
 # issue #122 / ADR 0023：retry 依赖 runs.retry_of_turn_id 的部分唯一索引。
 if [[ "$(sql "select count(*) from information_schema.columns where table_name='runs' and column_name='retry_of_turn_id'")" == "1" ]]; then
     pass "runs.retry_of_turn_id 列存在（迁移 0048_run_retry）"
@@ -427,11 +445,28 @@ else
     fail "GET /threads/{id} 历史不完整：$ITEM_REPORT"
 fi
 
+# 条数**不写死**：除了「会话 system + 2 轮 user/agent」，每个回合还会追加一条
+# `[System context update]` 时间戳（issue #188，同一分钟内的两轮会合并成一条）。
+# 这里钉的是不变量：seq 从 1 连续无空洞 + 对话 item 恰好 4 条。
 DB_ITEMS=$(sql "select count(*) || '/' || min(seq) || '/' || max(seq) from items where thread_id='${THREAD}'")
-if [[ "$DB_ITEMS" == "5/1/5" ]]; then
-    pass "items 表实际落了 5 条（会话 system + 2 轮 user/agent）、seq 1..5 无空洞"
+DB_CONV=$(sql "select count(*) from items where thread_id='${THREAD}' and kind <> 'system_message'")
+DB_COUNT=${DB_ITEMS%%/*}
+DB_REST=${DB_ITEMS#*/}
+DB_MIN=${DB_REST%%/*}
+DB_MAX=${DB_REST##*/}
+if [[ "$DB_MIN" == "1" && "$DB_COUNT" == "$DB_MAX" && "$DB_CONV" == "4" ]]; then
+    pass "items 表 seq 1..${DB_MAX} 无空洞；对话 item 4 条，其余是会话 system / 每回合时间戳"
 else
-    fail "items 表落库不符合预期（count/min/max = ${DB_ITEMS}）"
+    fail "items 表落库不符合预期（count/min/max = ${DB_ITEMS}，对话 item = ${DB_CONV}）"
+fi
+
+# 会话级头部只能一条：每回合的时间戳不能把 `skills_hash` 兜底比较带偏，
+# 否则第二回合就会把整条稳定 system 再追加一次（issue #188）。
+DB_HEADS=$(sql "select count(*) from items where thread_id='${THREAD}' and kind = 'system_message' and coalesce(payload->>'text','') not like '[System context update]%'")
+if [[ "$DB_HEADS" == "1" ]]; then
+    pass "会话级 system 只有一条，两轮都没有重复追加头部"
+else
+    fail "会话级 system 追加了 ${DB_HEADS} 条（应为 1）：兜底比较没有跳过每回合时间戳"
 fi
 
 THREAD_WS1=$(jget "$TMP_DIR/thread.json" thread.workspace_id)
@@ -748,6 +783,69 @@ fi
 # 清掉手工造的行，避免污染后续（收件箱同理）。
 sql "delete from thread_inbox where thread_id in ('$THREAD', '$THREAD2')" >/dev/null
 sql "delete from runs where id='$FRESH_RUN'" >/dev/null
+
+# ------------------------------------------------ 8. 评论锚点与排队投递（#198）
+# 这两段 SQL（队列读取 / 原子领取）只在真实 PG 上才被执行：内存实现走的是另一套
+# 过滤逻辑，所以契约测试覆盖不到它们。这里各走一遍 HTTP 面。
+section "5c. 评论锚点与排队投递（issue #198）"
+ART=$(new_uuid)
+if sql "insert into artifacts (id, workspace_id, path, name) values ('$ART', '$WS_ID', 'reports/anchor.md', 'anchor.md')" >/dev/null; then
+    pass "造一条制品行（${ART}）"
+else
+    fail "无法造制品行（锚点/队列的 e2e 无法继续）"
+fi
+
+ANCHOR='{"kind":"block","lines":"7","label":"需求","quote":"光模块需求翻倍"}'
+C_CODE=$(curl -s -o "$TMP_DIR/comment.json" -w '%{http_code}'     -X POST "http://127.0.0.1:${API_PORT}/api/v1/artifacts/${ART}/comments"     -H "$AUTH" -H 'Content-Type: application/json'     -d "{\"body\":\"这一行改成 2027\",\"anchor\":${ANCHOR},\"delivery\":\"queued\",\"thread_id\":\"${THREAD}\"}")
+CID=$(jget "$TMP_DIR/comment.json" id 2>/dev/null || true)
+if [[ "$C_CODE" == "201" && -n "$CID" ]] \
+    && [[ "$(jget "$TMP_DIR/comment.json" anchor.lines 2>/dev/null || true)" == "7" ]] \
+    && [[ "$(jget "$TMP_DIR/comment.json" delivery 2>/dev/null || true)" == "queued" ]]; then
+    pass "POST 评论（anchor=block/7 + queued）→ 201，锚点原样回，投递=queued"
+else
+    fail "POST 评论失败：${C_CODE} $(cat "$TMP_DIR/comment.json" 2>/dev/null)"
+fi
+
+BAD_CODE=$(curl -s -o "$TMP_DIR/comment-bad.json" -w '%{http_code}'     -X POST "http://127.0.0.1:${API_PORT}/api/v1/artifacts/${ART}/comments"     -H "$AUTH" -H 'Content-Type: application/json'     -d '{"body":"坏的锚点","anchor":{"kind":"cells","ranges":[]}}')
+if [[ "$BAD_CODE" == "400" ]] \
+    && [[ "$(jget "$TMP_DIR/comment-bad.json" detail.code 2>/dev/null || true)" == "invalid_anchor" ]]; then
+    pass "非法锚点（cells 空 ranges）→ 400 invalid_anchor"
+else
+    fail "非法锚点没有被拒：${BAD_CODE} $(cat "$TMP_DIR/comment-bad.json" 2>/dev/null)"
+fi
+
+# 队列读取：`ArtifactRepo::queued_comments` 的 join / 口径在真实 PG 上过一遍。
+Q_CODE=$(curl -s -o "$TMP_DIR/queued.json" -w '%{http_code}'     "http://127.0.0.1:${API_PORT}/api/v1/artifacts/threads/${THREAD}/queued-comments" -H "$AUTH")
+if [[ "$Q_CODE" == "200" ]] \
+    && [[ "$(jget "$TMP_DIR/queued.json" comments.0.id 2>/dev/null || true)" == "$CID" ]] \
+    && [[ "$(jget "$TMP_DIR/queued.json" comments.0.anchor.kind 2>/dev/null || true)" == "block" ]]; then
+    pass "GET queued-comments → 200，排队的那条带锚点"
+else
+    fail "GET queued-comments 不符合预期：${Q_CODE} $(cat "$TMP_DIR/queued.json" 2>/dev/null)"
+fi
+
+# 原子领取：起一个回合（provider 之后可能失败，但领取发生在起跑时）。
+CLAIM_CODE=$(curl -s -o "$TMP_DIR/claim-msg.json" -w '%{http_code}'     -X POST "http://127.0.0.1:${API_PORT}/api/v1/threads/${THREAD}/messages"     -H "$AUTH" -H 'Content-Type: application/json' -d '{"message":"按评论改"}')
+CLAIMED=""
+for _ in $(seq 1 40); do
+    CLAIMED=$(sql "select delivery || '/' || (select count(*) from artifact_comment_reads where comment_id='$CID') from artifact_comments where id='$CID'")
+    if [[ "$CLAIMED" == sent/* ]]; then break; fi
+    sleep 0.25
+done
+if [[ "$CLAIM_CODE" == "202" && "$CLAIMED" == "sent/1" ]]; then
+    pass "下一次 send 领走排队评论：delivery=sent、已读标记已写"
+else
+    fail "排队评论没有被领取：POST=${CLAIM_CODE} 行=${CLAIMED:-不存在}"
+fi
+Q2_CODE=$(curl -s -o "$TMP_DIR/queued2.json" -w '%{http_code}'     "http://127.0.0.1:${API_PORT}/api/v1/artifacts/threads/${THREAD}/queued-comments" -H "$AUTH")
+if [[ "$Q2_CODE" == "200" ]] && [[ "$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["comments"]))' "$TMP_DIR/queued2.json" 2>/dev/null || true)" == "0" ]]; then
+    pass "送过的评论不再出现在队列里"
+else
+    fail "送过的评论还在队列里：${Q2_CODE} $(cat "$TMP_DIR/queued2.json" 2>/dev/null)"
+fi
+
+# 清掉这一节造的行（制品删了评论跟着级联）。
+sql "delete from artifacts where id='$ART'" >/dev/null
 
 # ---------------------------------------------------------------- 6. 结论
 section "结论"

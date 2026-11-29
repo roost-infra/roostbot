@@ -28,7 +28,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use roostbot_agent::engine::ResumeCall;
+use roostbot_agent::engine::{CompletedCall, ResumeCall};
 use roostbot_agent::message::ToolCall;
 use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{ActionKind, ItemKind, ItemStatus};
@@ -238,9 +238,36 @@ pub fn resume_call(
         name: approval.tool.clone(),
         args: approval.arguments.clone(),
     };
+    // 提问（issue #189）：回答**就是**工具结果，不再执行一次工具。
+    // `resume_call` 是"审批 → 续跑要补的那次调用"的唯一出口，所以分支放这里，
+    // `POST /approvals/{id}/answer` 与 `hitl_response` 两条作答通道自动一致。
+    if approval.tool == roostbot_agent::hygiene::ASK_USER_TOOL {
+        return ResumeCall::completed(call, question_result(decision, reason));
+    }
     match decision {
         ApprovalDecision::Deny => ResumeCall::deny(call, deny_preview(&approval.tool, reason)),
         ApprovalDecision::Approve | ApprovalDecision::ApproveAlways => ResumeCall::approve(call),
+    }
+}
+
+/// 提问的"已回答"结果。
+///
+/// **`content` 与 `preview` 都以 `User answered:` / `User skipped` 开头**——
+/// 这是前端契约（`apps/web/src/pages/ChatAgent/session/history/resumeSettlement.ts`
+/// 只认这两个前缀来把问题卡从 pending 换成 answered/skipped）。别加 `ERROR: `
+/// 之类的前缀：投影层会按 `ok` 给失败结果补前缀，补了就再也匹配不上。
+///
+/// 跳过用 `ok = true`：用户**没答**不是工具失败，`ok=false` 会让历史回放
+/// 把正文写成 `ERROR: User skipped`，问题卡就永远停在"等你回答"。
+#[must_use]
+pub fn question_result(decision: ApprovalDecision, answer: Option<&str>) -> CompletedCall {
+    match decision {
+        ApprovalDecision::Deny => CompletedCall::ok("User skipped", "User skipped"),
+        ApprovalDecision::Approve | ApprovalDecision::ApproveAlways => {
+            let answer = answer.map(str::trim).unwrap_or_default();
+            let content = format!("User answered: {answer}");
+            CompletedCall::ok(content.clone(), content)
+        }
     }
 }
 
@@ -398,6 +425,122 @@ pub async fn get_approval(
     Ok(Json(ApprovalView::of(&approval)))
 }
 
+/// 结算一条审批：归属校验 → 409 语序 → CAS → 规则 → item 同步。
+///
+/// **不起续跑回合**：`/approvals/{id}/answer` 一条审批起一个回合，
+/// `hitl_response` 把一批审批合成一个回合——两者对"回合"的组装不同，
+/// 结算部分逐字相同，所以只把结算抽出来共享（issue #189）。
+pub(crate) async fn decide_and_settle(
+    state: &AppState,
+    principal: &Principal,
+    approval: Approval,
+    decision: ApprovalDecision,
+    message: Option<&str>,
+) -> Result<Approval, ApiError> {
+    // 提问必须有答案：approve 却不带 message 等于"用户点了同意但什么也没说"，
+    // 历史里会留下 `User answered: `（空），模型据此没法继续。直接 400。
+    if approval.tool == roostbot_agent::hygiene::ASK_USER_TOOL
+        && decision != ApprovalDecision::Deny
+        && message.is_none()
+    {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "answer_required",
+            "message": "ask_user 的回答不能为空",
+        })));
+    }
+    let id = approval.id;
+
+    // 先按读到的事实回确定的 409（已决/已过期），再尝试 CAS。
+    match approval.status {
+        ApprovalStatus::Approved | ApprovalStatus::Denied => {
+            return Err(already_decided(&approval));
+        }
+        ApprovalStatus::Expired => return Err(expired(&approval)),
+        ApprovalStatus::Pending => {}
+    }
+    // worker 每 30 秒清扫一次；在它跑到之前，时间戳本身就是权威。
+    if approval.expires_at <= rfc3339(Utc::now()) {
+        // 顺手把过期的落库，让紧接着的 GET 也能读到 expired。
+        let _ = state.stores.approval.expire_overdue(Utc::now()).await;
+        let refreshed = state.stores.approval.get(id).await?.unwrap_or(approval);
+        // 超时等待（`approval_wait_seconds{decision="timeout"}`）：`expires_at - created_at`
+        // 是"问出去多久后作废"的精确值；`decided_at` 是清扫/发现时间（最多多一轮
+        // 30s sweep 的延迟），不拿它当时长。
+        if let Some(seconds) = elapsed_seconds(&refreshed.created_at, &refreshed.expires_at) {
+            state.telemetry.approval_wait("timeout", seconds);
+        }
+        return Err(expired(&refreshed));
+    }
+
+    let won = state
+        .stores
+        .approval
+        .decide(id, decision, &principal.user_id, message)
+        .await?;
+    if !won {
+        let current = state
+            .stores
+            .approval
+            .get(id)
+            .await?
+            .ok_or_else(approval_not_found)?;
+        return Err(lost_race(&current));
+    }
+
+    // `approve_always` 只对"工具审批"有意义；提问没有"以后都别问我"这回事
+    // （下次要问的问题是另一个），不写规则。
+    if decision == ApprovalDecision::ApproveAlways
+        && approval.tool != roostbot_agent::hygiene::ASK_USER_TOOL
+    {
+        // 本线程该工具之后不再询问（broker 的 `is_preapproved` 会短路）。
+        state
+            .stores
+            .approval
+            .add_rule(approval.thread_id, &approval.tool, &principal.user_id)
+            .await?;
+    }
+
+    let updated = state
+        .stores
+        .approval
+        .get(id)
+        .await?
+        .ok_or_else(approval_not_found)?;
+
+    // 审批等待时长（§3 `approval_wait_seconds{decision}`）：`decided_at - created_at`
+    // 是两条数据库时间戳，与"用户从看到审批到点击"的墙钟一致。`approve_always`
+    // 与 `approve` 同档（对用户都是"同意"）。`timeout` 只在超时分支记（见上）。
+    if let Some(seconds) = approval_wait_seconds(&updated) {
+        let decision_label = if decision == ApprovalDecision::Deny {
+            "deny"
+        } else {
+            "approve"
+        };
+        state.telemetry.approval_wait(decision_label, seconds);
+    }
+
+    // 历史真相：先把审批 item 同步成终态，再起续跑回合。
+    sync_decision_item(state, &updated, decision, message).await?;
+    Ok(updated)
+}
+
+/// 作答附带的理由：去首尾空白、空串等于没填、超长按 400 拒绝（不截断）。
+pub(crate) fn normalize_message(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let message = raw
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(message) = &message
+        && message.chars().count() > MAX_DECISION_MESSAGE_CHARS
+    {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "message_too_long",
+            "max_chars": MAX_DECISION_MESSAGE_CHARS,
+        })));
+    }
+    Ok(message)
+}
+
 /// `POST /api/v1/approvals/{approval_id}/answer`
 ///
 /// 202 + `Content-Location: /api/v1/runs/{run_id}`（续跑回合的 run）。
@@ -431,93 +574,10 @@ pub async fn answer_approval(
         .as_deref()
         .and_then(ApprovalDecision::parse)
         .ok_or_else(invalid_decision)?;
-
     // 拒绝理由：`message` 是契约字段，`reason` 是旧名字（同义，保留兼容）。
-    // 不猜语义：只去掉首尾空白；空串等于没填。超长按 400 拒绝（不截断）。
-    let message = body
-        .message
-        .as_deref()
-        .or(body.reason.as_deref())
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-        .map(ToOwned::to_owned);
-    if let Some(message) = &message {
-        if message.chars().count() > MAX_DECISION_MESSAGE_CHARS {
-            return Err(ApiError::bad_request_with(json!({
-                "code": "message_too_long",
-                "max_chars": MAX_DECISION_MESSAGE_CHARS,
-            })));
-        }
-        tracing::info!(%id, tool = %approval.tool, message, "审批作答附带理由");
-    }
-
-    // 先按读到的事实回确定的 409（已决/已过期），再尝试 CAS。
-    match approval.status {
-        ApprovalStatus::Approved | ApprovalStatus::Denied => {
-            return Err(already_decided(&approval));
-        }
-        ApprovalStatus::Expired => return Err(expired(&approval)),
-        ApprovalStatus::Pending => {}
-    }
-    // worker 每 30 秒清扫一次；在它跑到之前，时间戳本身就是权威。
-    if approval.expires_at <= rfc3339(Utc::now()) {
-        // 顺手把过期的落库，让紧接着的 GET 也能读到 expired。
-        let _ = state.stores.approval.expire_overdue(Utc::now()).await;
-        let refreshed = state.stores.approval.get(id).await?.unwrap_or(approval);
-        // 超时等待（`approval_wait_seconds{decision="timeout"}`）：`expires_at - created_at`
-        // 是"问出去多久后作废"的精确值；`decided_at` 是清扫/发现时间（最多多一轮
-        // 30s sweep 的延迟），不拿它当时长。
-        if let Some(seconds) = elapsed_seconds(&refreshed.created_at, &refreshed.expires_at) {
-            state.telemetry.approval_wait("timeout", seconds);
-        }
-        return Err(expired(&refreshed));
-    }
-
-    let won = state
-        .stores
-        .approval
-        .decide(id, decision, &principal.user_id, message.as_deref())
-        .await?;
-    if !won {
-        let current = state
-            .stores
-            .approval
-            .get(id)
-            .await?
-            .ok_or_else(approval_not_found)?;
-        return Err(lost_race(&current));
-    }
-
-    if decision == ApprovalDecision::ApproveAlways {
-        // 本线程该工具之后不再询问（broker 的 `is_preapproved` 会短路）。
-        state
-            .stores
-            .approval
-            .add_rule(approval.thread_id, &approval.tool, &principal.user_id)
-            .await?;
-    }
-
-    let updated = state
-        .stores
-        .approval
-        .get(id)
-        .await?
-        .ok_or_else(approval_not_found)?;
-
-    // 审批等待时长（§3 `approval_wait_seconds{decision}`）：`decided_at - created_at`
-    // 是两条数据库时间戳，与"用户从看到审批到点击"的墙钟一致。`approve_always`
-    // 与 `approve` 同档（对用户都是"同意"）。`timeout` 只在超时分支记（见上）。
-    if let Some(seconds) = approval_wait_seconds(&updated) {
-        let decision_label = if decision == ApprovalDecision::Deny {
-            "deny"
-        } else {
-            "approve"
-        };
-        state.telemetry.approval_wait(decision_label, seconds);
-    }
-
-    // 历史真相：先把审批 item 同步成终态，再起续跑回合。
-    sync_decision_item(&state, &updated, decision, message.as_deref()).await?;
+    let message = normalize_message(body.message.as_deref().or(body.reason.as_deref()))?;
+    let updated =
+        decide_and_settle(&state, &principal, approval, decision, message.as_deref()).await?;
 
     // ---- 续跑：起一个**没有用户消息**的新回合，先把这次工具调用结算掉 ----
     //
@@ -976,5 +1036,239 @@ mod tests {
             .expect_err("不存在的审批 404");
         assert_eq!(err.status(), StatusCode::NOT_FOUND);
         assert_eq!(err.detail_json()["code"], "approval_not_found");
+    }
+
+    // ------------------------------------------------------- 提问（ask_user，#189）
+
+    /// 种一条 pending 的**提问**（形状与 `AskUserGate` 落的一致：
+    /// `arguments` 是问题信封，item id = 审批 id）。
+    async fn seed_question(
+        state: &AppState,
+        thread_id: ThreadId,
+        tool_call_id: &str,
+        question: &str,
+    ) -> (Uuid, ItemId) {
+        let id = Uuid::now_v7();
+        let item_id = ItemId::from_uuid(id);
+        state
+            .stores
+            .approval
+            .create_pending(NewApproval {
+                id,
+                thread_id,
+                run_id: RunId::now(),
+                turn_id: TurnId::now(),
+                item_id,
+                tool: roostbot_agent::hygiene::ASK_USER_TOOL.to_owned(),
+                action_kind: ActionKind::ToolApproval,
+                tool_call_id: Some(tool_call_id.to_owned()),
+                arguments: json!({
+                    "type": "ask_user_question",
+                    "question": question,
+                    "options": ["云厂商 A", "云厂商 B"],
+                    "allow_multiple": false,
+                }),
+                risk: None,
+                expires_at: Utc::now() + TimeDelta::seconds(60),
+            })
+            .await
+            .expect("建待决提问");
+        (id, item_id)
+    }
+
+    /// 答案正文的**前缀**是前端契约（`resumeSettlement.ts` 只认这两个字面量）。
+    #[test]
+    fn question_results_carry_the_frontend_literals() {
+        let answered = question_result(ApprovalDecision::Approve, Some("  云厂商 A  "));
+        assert!(answered.ok, "跳过/回答都不是工具失败");
+        assert_eq!(answered.content, "User answered: 云厂商 A");
+        assert_eq!(
+            answered.preview, answered.content,
+            "历史回放读的是 preview，两处必须逐字相同"
+        );
+
+        let skipped = question_result(ApprovalDecision::Deny, Some("被忽略的理由"));
+        assert!(skipped.ok, "skip 用 ok=true：否则回放会补 ERROR: 前缀");
+        assert_eq!(skipped.preview, "User skipped");
+    }
+
+    /// 全流程：`hitl_response` → 结算提问 → 一个续跑回合 → 答案进历史。
+    #[tokio::test]
+    async fn hitl_response_answers_a_question_and_resumes_the_turn() {
+        let model = Arc::new(roostbot_agent::model::ScriptedModel::new(vec![text(
+            "用云厂商 A",
+        )]));
+        let (state, principal, thread_id) = fixture(model).await;
+        let (id, _) = seed_question(&state, thread_id, "call_00_q", "用哪个云厂商？").await;
+
+        let mut response = crate::hitl::HitlResponse::new();
+        response.insert(
+            id.to_string(),
+            crate::hitl::HitlResumeEntry {
+                decisions: vec![crate::hitl::HitlDecision {
+                    kind: "approve".to_owned(),
+                    message: Some("云厂商 A".to_owned()),
+                }],
+                order_decisions: None,
+            },
+        );
+        let answered = crate::hitl::answer(&state, &principal, thread_id, response)
+            .await
+            .expect("作答应被接受");
+        assert_eq!(answered.status(), StatusCode::ACCEPTED);
+        assert!(
+            answered.headers().contains_key(header::CONTENT_LOCATION),
+            "与发消息 / 审批作答同一个契约：202 + Content-Location"
+        );
+        wait_turn_done(&state, thread_id).await;
+
+        let settled = state.stores.approval.get(id).await.unwrap().unwrap();
+        assert_eq!(settled.status, ApprovalStatus::Approved);
+        assert_eq!(settled.decision_message.as_deref(), Some("云厂商 A"));
+
+        let stored = items(&state, thread_id).await;
+        let result = stored.iter().find_map(|item| match &item.kind {
+            ItemKind::ToolResult {
+                call_id,
+                ok,
+                preview,
+                ..
+            } if call_id == "call_00_q" => Some((*ok, preview.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            result,
+            Some((true, "User answered: 云厂商 A".to_owned())),
+            "续跑把答案当成这次调用的结果"
+        );
+        let call = stored
+            .iter()
+            .find(|item| matches!(&item.kind, ItemKind::ToolCall { call_id, .. } if call_id == "call_00_q"));
+        if let Some(call) = call {
+            assert!(matches!(
+                &call.kind,
+                ItemKind::ToolCall { name, .. } if name == roostbot_agent::hygiene::ASK_USER_TOOL
+            ));
+        }
+    }
+
+    /// 跳过（`reject`）：历史里是 `User skipped`，且**不是**失败结果。
+    #[tokio::test]
+    async fn hitl_response_marks_a_skipped_question() {
+        let model = Arc::new(roostbot_agent::model::ScriptedModel::new(vec![text(
+            "那我先按 A 做",
+        )]));
+        let (state, principal, thread_id) = fixture(model).await;
+        let (id, _) = seed_question(&state, thread_id, "call_00_skip", "用哪个云厂商？").await;
+
+        let mut response = crate::hitl::HitlResponse::new();
+        response.insert(
+            id.to_string(),
+            crate::hitl::HitlResumeEntry {
+                decisions: vec![crate::hitl::HitlDecision {
+                    kind: "reject".to_owned(),
+                    message: None,
+                }],
+                order_decisions: None,
+            },
+        );
+        crate::hitl::answer(&state, &principal, thread_id, response)
+            .await
+            .expect("跳过也是合法作答");
+        wait_turn_done(&state, thread_id).await;
+
+        let stored = items(&state, thread_id).await;
+        let result = stored.iter().find_map(|item| match &item.kind {
+            ItemKind::ToolResult {
+                call_id,
+                ok,
+                preview,
+                ..
+            } if call_id == "call_00_skip" => Some((*ok, preview.clone())),
+            _ => None,
+        });
+        assert_eq!(result, Some((true, "User skipped".to_owned())));
+        // 历史不变量：这一对存在，且投影不出现悬挂的 tool_call。
+        let loaded = state.stores.thread.load(thread_id).await.unwrap();
+        let projected = HistoryProjection::project(&loaded.items, &ProjectionPolicy::default());
+        for call_id in projected
+            .iter()
+            .flat_map(|message| message.tool_calls.iter())
+            .map(|call| call.id.as_str())
+        {
+            assert!(
+                projected.iter().any(|message| {
+                    message.role == roostbot_agent::message::Role::Tool
+                        && message.tool_call_id.as_deref() == Some(call_id)
+                }),
+                "{call_id} 没有对应的 tool 消息"
+            );
+        }
+    }
+
+    /// 回答不能为空：`approve` 但不带 message 等于"点了同意却什么也没说"。
+    #[tokio::test]
+    async fn answering_a_question_without_a_message_is_400() {
+        let (state, principal, thread_id) =
+            fixture(Arc::new(roostbot_agent::model::ScriptedModel::new(vec![]))).await;
+        let (id, _) = seed_question(&state, thread_id, "call_00_empty", "用哪个？").await;
+        let err = answer(&state, &principal, id, "approve", None)
+            .await
+            .expect_err("空答案应 400");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.detail_json()["code"], "answer_required");
+        // 没结算：还能再答一次。
+        let stored = state.stores.approval.get(id).await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Pending);
+    }
+
+    /// 不认识的中断 id：404（与"审批不存在"同一个码）。
+    #[tokio::test]
+    async fn hitl_response_with_an_unknown_interrupt_is_404() {
+        let (state, principal, thread_id) =
+            fixture(Arc::new(roostbot_agent::model::ScriptedModel::new(vec![]))).await;
+        let mut response = crate::hitl::HitlResponse::new();
+        response.insert(
+            Uuid::now_v7().to_string(),
+            crate::hitl::HitlResumeEntry {
+                decisions: vec![crate::hitl::HitlDecision {
+                    kind: "approve".to_owned(),
+                    message: Some("答案".to_owned()),
+                }],
+                order_decisions: None,
+            },
+        );
+        let err = crate::hitl::answer(&state, &principal, thread_id, response)
+            .await
+            .expect_err("不存在的提问 404");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert_eq!(err.detail_json()["code"], "approval_not_found");
+    }
+
+    /// 别的线程的中断不能在当前线程上作答。
+    #[tokio::test]
+    async fn hitl_response_cannot_answer_another_thread() {
+        let (state, principal, thread_id) =
+            fixture(Arc::new(roostbot_agent::model::ScriptedModel::new(vec![]))).await;
+        let (id, _) = seed_question(&state, thread_id, "call_00_other", "用哪个？").await;
+        let mut response = crate::hitl::HitlResponse::new();
+        response.insert(
+            id.to_string(),
+            crate::hitl::HitlResumeEntry {
+                decisions: vec![crate::hitl::HitlDecision {
+                    kind: "approve".to_owned(),
+                    message: Some("答案".to_owned()),
+                }],
+                order_decisions: None,
+            },
+        );
+        let err = crate::hitl::answer(&state, &principal, ThreadId::now(), response)
+            .await
+            .expect_err("跨线程作答应被拒");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert_eq!(err.detail_json()["code"], "approval_forbidden");
+        // 没结算。
+        let stored = state.stores.approval.get(id).await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Pending);
     }
 }

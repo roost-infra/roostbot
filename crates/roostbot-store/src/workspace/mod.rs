@@ -8,6 +8,7 @@ pub use pg::PgWorkspaceStore;
 
 use roostbot_core::{ComputerId, WorkspaceId};
 use roostbot_protocol::Workspace;
+use roostbot_protocol::tool_surface::WorkspaceToolSettings;
 use uuid::Uuid;
 
 use crate::StoreError;
@@ -113,6 +114,27 @@ pub trait WorkspaceStore: Send + Sync + std::fmt::Debug {
     /// 列表排序是 `position nulls last, updated_at desc`：没参与重排的工作区
     /// 仍按"最近修改"排在后面。顺序由存储层决定，不靠调用方回读。
     async fn reorder(&self, user_id: &str, ids: &[WorkspaceId]) -> Result<(), StoreError>;
+
+    // ------------------------------------------------------------ 工具面（ADR 0032）
+
+    /// 该工作区的工具面配置；**从没保存过时返回默认值**（不裁剪 + `detailed`）。
+    ///
+    /// 「没有行」与「保存了默认值」在这一层已经不可区分，行为上等价（见 ADR 0032
+    /// §2.1）。工作区不存在也返回默认值：调用方（handler）先查工作区再决定 404，
+    /// 读路径不该因为一次竞态把正常回合打挂。
+    async fn tool_settings(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceToolSettings, StoreError>;
+
+    /// 整份覆盖写工具面配置；工作区不存在 → `WorkspaceNotFound`（API 翻成 404）。
+    ///
+    /// 合法性（未知名 / 黑白名单冲突）由 API 层校验，存储层不替用户改主意。
+    async fn set_tool_settings(
+        &self,
+        workspace_id: WorkspaceId,
+        settings: WorkspaceToolSettings,
+    ) -> Result<WorkspaceToolSettings, StoreError>;
 
     // ------------------------------------------------------------ 迁移（P2.2 阶段 2）
 

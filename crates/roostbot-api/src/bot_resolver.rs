@@ -1198,16 +1198,17 @@ mod tests {
         );
     }
 
-    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 31 个），一个都不少。
+    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 32 个），一个都不少。
     #[test]
     fn generic_turn_keeps_the_full_tool_surface() {
         let registry = ToolRegistry::new();
         for name in crate::bot_tool_names::KNOWN_TOOL_NAMES {
             registry.register(Arc::new(NamedTool { name }));
         }
-        assert_eq!(registry.specs().len(), 31, "全量工具面是 31 个");
+        let expected = crate::bot_tool_names::KNOWN_TOOL_NAMES.len();
+        assert_eq!(registry.specs().len(), expected, "全量工具面一个都不少");
         let toolset = narrow_tools(None, registry);
-        assert_eq!(toolset.surface().specs().len(), 31, "没有身份不窄化");
+        assert_eq!(toolset.surface().specs().len(), expected, "没有身份不窄化");
     }
 
     /// PTC（批次 13）：生成的 SDK 只导出 `narrow_tools` 之后还在工具面里的工具。

@@ -382,6 +382,18 @@ impl Telemetry {
         }
     }
 
+    /// `model_fallbacks_total{from, to}`：模型降级次数（issue #187）。
+    ///
+    /// `from` / `to` 都是目录 key（`models.json` 的模型 key），基数受清单约束；
+    /// 不要传 provider 的 model_id 或错误原文。
+    pub fn model_fallback(&self, from: &str, to: &str) {
+        if let Some(inner) = &self.inner {
+            inner
+                .model_fallbacks
+                .add(1, &[kv("from", from), kv("to", to)]);
+        }
+    }
+
     // ---- 工具 / 沙箱 / MCP ----
 
     /// `tool_calls_total{tool, ok}`：工具调用次数（`ok=true|false`）。
@@ -618,6 +630,7 @@ struct Instruments {
     // 第二批：模型细节
     model_chars: Counter<u64>,
     model_retries: Counter<u64>,
+    model_fallbacks: Counter<u64>,
     // 第二批：工具 / 沙箱 / MCP
     tool_calls: Counter<u64>,
     tool_duration: Histogram<f64>,
@@ -770,6 +783,10 @@ impl Instruments {
             model_retries: meter
                 .u64_counter("model_retries_total")
                 .with_description("模型调用重试次数（model, reason）")
+                .build(),
+            model_fallbacks: meter
+                .u64_counter("model_fallbacks_total")
+                .with_description("模型降级次数（from, to）")
                 .build(),
             tool_calls: meter
                 .u64_counter("tool_calls_total")
@@ -1106,6 +1123,8 @@ pub(crate) mod tests {
         // 模型细节
         telemetry.model_chars("gpt-5", 480);
         telemetry.model_retry("gpt-5", "rate_limit");
+        // issue #187：降级次数（from/to 都是目录 key，低基数）。
+        telemetry.model_fallback("deepseek-chat", "deepseek-reasoner");
         // 工具 / 沙箱 / MCP
         telemetry.tool_call("bash", true);
         telemetry.tool_call("bash", false);
@@ -1144,6 +1163,12 @@ pub(crate) mod tests {
         );
         assert!(
             text.contains("compactions_total{strategy=\"summarize\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "model_fallbacks_total{from=\"deepseek-chat\",to=\"deepseek-reasoner\"} 1"
+            ),
             "{text}"
         );
         // token 桶是 TOKEN_BUCKETS：12345 落在 le=16000。

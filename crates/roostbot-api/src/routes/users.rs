@@ -120,7 +120,10 @@ async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiErro
 
 /// preferences 里的一个文本设置：`other_preference.<key>` 优先，顶层同名键兜底
 /// （P1 早期的落库形状）。空白串当没有。
-fn preference_text<'a>(preferences: &'a Value, key: &str) -> Option<&'a str> {
+///
+/// `pub(crate)`：会话 system 的时区段（issue #188）要走**同一份**取值语义，
+/// 否则设置页能存、提示词读不到。
+pub(crate) fn preference_text<'a>(preferences: &'a Value, key: &str) -> Option<&'a str> {
     let nested = preferences
         .get("other_preference")
         .and_then(|other| other.get(key));
