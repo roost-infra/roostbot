@@ -34,6 +34,7 @@ pub mod bot_resolver;
 pub mod bot_tool_names;
 pub mod bot_tools;
 mod bots_service;
+pub mod brokerages;
 // 浏览器运行时：trait + 沙箱真实现 + 测试假实现（见 docs/design/browser.md）。
 pub mod browser;
 // 浏览器出口代理：把 `browser_policy` 的判定装进一条**真实网络路径**
@@ -41,6 +42,7 @@ pub mod browser;
 pub mod browser_egress;
 // 浏览器帧的抓取 / 缓存 / latest-wins 合流：WS 帧流与 REST 截图共用一份缓存。
 pub mod browser_frames;
+// 浏览器导航历史：每个工作区的 URL 栈（back / forward / reload 由控制面算目标）。
 pub mod browser_history;
 // 浏览器帧流的上行输入：线上形状 → 校验 → MCP 工具调用（限流在这里）。
 pub mod browser_input;
@@ -65,6 +67,8 @@ pub mod demo_model;
 pub mod desktop;
 pub mod error;
 pub mod frame_bus;
+pub mod gateway;
+pub mod hitl;
 mod images;
 pub mod inbox;
 pub mod integrations;
@@ -80,6 +84,7 @@ pub mod mcp_presets;
 pub mod mcp_sidecar;
 pub mod mcp_stdio_bridge;
 pub mod mcp_surface;
+pub mod message_comments;
 pub mod message_skills;
 pub mod platform_skills;
 pub mod plugin_catalog;
@@ -93,20 +98,27 @@ pub mod routes;
 pub mod run_lease;
 pub mod run_waits;
 pub mod runs;
+pub mod runtime_context;
 pub mod sandbox;
+pub mod sec_fetch;
 pub mod secrets;
 pub mod signing;
 mod skill_catalog;
 pub mod skills_fs;
 pub mod skills_prompt;
+mod skills_read;
 pub mod skills_sync;
 pub mod state;
 pub mod stream_metrics;
+pub mod subagent_roles;
 pub mod subagent_spawner;
 pub mod system_prompt;
 pub mod telemetry_sampler;
+pub mod thread_compaction;
 pub mod thread_lifecycle;
 pub mod thread_usage;
+pub mod tool_results;
+pub mod tool_surface;
 pub mod turn;
 pub mod vault;
 pub mod workspace_backup;
@@ -117,6 +129,9 @@ pub mod workspace_names;
 pub use admission::Admission;
 pub use bot_resolver::{ModelChoice, choose_model, guarded_tools, memory_scopes, narrow_tools};
 pub use browser::{BrowserCtx, BrowserError, BrowserRuntime, BrowserView, ControlRole};
+pub use browser_history::{
+    BrowserHistory, HistoryAction, HistoryError, HistoryState, NavigationTarget,
+};
 pub use browser_lease::{ControlKind, ControlLease, ControlState, TakeOutcome};
 pub use catalog::{
     CatalogError, ModelCatalog, ModelEntry, ModelFactory, ModelView, ProviderEntry, ResolvedModel,
@@ -125,6 +140,7 @@ pub use demo_model::EchoModel;
 pub use error::ApiError;
 pub use mcp_surface::{BuiltinMcpCatalog, BuiltinMcpServer, McpOAuthConfig, VaultBlueprint};
 pub use router::router;
+pub use sec_fetch::{FetchedDocument, HttpSecFetcher, SecFetchError, SecFetcher};
 pub use secrets::{SecretBox, SecretError, V1SecretBox, V2SecretBox, VAULT_KEY_ENV};
 pub use skills_fs::SkillFs;
 pub use skills_prompt::{content_hash, render_skills_prompt, skills_append};

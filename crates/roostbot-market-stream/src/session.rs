@@ -21,8 +21,17 @@ pub struct PendingTicks {
 
 impl PendingTicks {
     /// 插入（覆盖同 symbol 的旧值）。
+    ///
+    /// 只接受**更新**的一条：节点内广播可能乱序（重连 / 重试），`seq` 是该
+    /// shard 内单调递增的序号，所以"更小的 seq"一定是旧值，丢掉。这样即便
+    /// 一条连接先收到旧值再收到新值，刷出的也只会是最新价。
     pub fn insert(&mut self, tick: Tick) {
-        self.pending.insert(tick.symbol.clone(), tick);
+        match self.pending.get(&tick.symbol) {
+            Some(existing) if existing.seq >= tick.seq => {}
+            _ => {
+                self.pending.insert(tick.symbol.clone(), tick);
+            }
+        }
     }
 
     /// 取消某个 symbol 的待发 tick（客户端刚退订时用）。
@@ -118,6 +127,12 @@ mod tests {
             change: None,
             change_pct: None,
             previous_close: None,
+            open: None,
+            high: None,
+            low: None,
+            volume: None,
+            amount: None,
+            vwap: None,
             bids: None,
             asks: None,
             ts: i64::try_from(seq).unwrap_or(0),
@@ -148,6 +163,23 @@ mod tests {
         pending.insert(tick("AAPL", 1.0, 1));
         pending.remove("AAPL");
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn an_out_of_order_tick_never_overwrites_a_newer_one() {
+        let mut pending = PendingTicks::default();
+        pending.insert(tick("AAPL", 2.0, 5));
+        pending.insert(tick("AAPL", 1.0, 4));
+        let drained = pending.drain();
+        assert_eq!(drained.len(), 1);
+        assert!((drained[0].price - 2.0).abs() < f64::EPSILON);
+        assert_eq!(drained[0].seq, 5);
+
+        // 相同 seq 的重复帧也不覆盖（at-most-once 下重复就是异常，别让它改价）。
+        let mut pending = PendingTicks::default();
+        pending.insert(tick("AAPL", 2.0, 5));
+        pending.insert(tick("AAPL", 9.0, 5));
+        assert!((pending.drain()[0].price - 2.0).abs() < f64::EPSILON);
     }
 
     #[test]

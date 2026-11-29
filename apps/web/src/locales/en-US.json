@@ -122,6 +122,7 @@
   "sidebar": {
     "dashboard": "Dashboard",
     "chatAgent": "Chat Agent",
+    "knowledge": "Knowledge",
     "marketView": "Market View",
     "automations": "Automations",
     "settings": "Settings",
@@ -788,17 +789,204 @@
         "notConfiguredHint": "This server has no market data provider configured."
       },
 
+      "ashareBreadth": {
+        "title": "Market Breadth",
+        "description": "Advance / decline, limit-up and limit-down, and the 13-bucket distribution.",
+        "temperature": "Temperature",
+        "up": "Up",
+        "down": "Down",
+        "flat": "Flat",
+        "limitUp": "Limit up",
+        "limitDown": "Limit down",
+        "empty": "No breadth data",
+        "emptyHint": "The market list came back without a single quote.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareMoversBoard": {
+        "title": "Movers Board",
+        "description": "The market's leaders by change, volume ratio, turnover or amplitude.",
+        "fields": {
+          "change": "Change",
+          "volumeRatio": "Vol ratio",
+          "turnover": "Turnover",
+          "amplitude": "Amplitude"
+        },
+        "columns": {
+          "name": "Name",
+          "price": "Price",
+          "change": "Change",
+          "figure": "Figure"
+        },
+        "summary": "{{stocks}} stocks · {{amount}} traded",
+        "empty": "No movers",
+        "emptyHint": "The ranking came back empty for this field.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareSectorHeat": {
+        "title": "Sector Heat",
+        "description": "Industry and concept sectors as a red-green heat map.",
+        "kind": {
+          "industry": "Industry",
+          "concept": "Concept"
+        },
+        "empty": "No sector data",
+        "emptyHint": "The sector list came back empty.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareVolumeSurge": {
+        "title": "Volume Surge",
+        "description": "Stocks trading above their own recent average volume.",
+        "days": "{{days}}d",
+        "columns": {
+          "name": "Name",
+          "ratio": "Ratio",
+          "amount": "Amount",
+          "change": "Change"
+        },
+        "empty": "No surge candidates",
+        "emptyHint": "No stock is trading above its recent average right now.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareTechnicals": {
+        "title": "Technicals",
+        "description": "MA / MACD / RSI for one A-share symbol, computed by the server.",
+        "symbol": "Symbol",
+        "waiting": "Waiting for enough bars to warm the indicators.",
+        "empty": "No indicator data",
+        "emptyHint": "The daily bars for this symbol could not be read.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareLimitPools": {
+        "title": "Limit Pools",
+        "description": "The limit-up, limit-down and broken-seal pools of the last trading day.",
+        "kinds": {
+          "up": "Limit up",
+          "down": "Limit down",
+          "broken": "Broken seal"
+        },
+        "columns": {
+          "name": "Name",
+          "price": "Price",
+          "change": "Change",
+          "sealAmount": "Seal amount",
+          "boards": "Boards",
+          "continuousBoards": "Down boards",
+          "openTimes": "Opens",
+          "firstSeal": "First seal",
+          "limitPrice": "Limit price",
+          "amplitude": "Amplitude"
+        },
+        "dataDate": "Data day {{date}}",
+        "empty": "No stocks in this pool",
+        "emptyHint": "The pool came back empty for this trading day.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareSentiment": {
+        "title": "Limit Sentiment",
+        "description": "Board height, seal and promotion rates, yesterday's premium and the losing effect.",
+        "dataDate": "Data day {{date}}",
+        "kpi": {
+          "maxBoards": "Max boards",
+          "sealRate": "Seal rate",
+          "promotionRate": "Promotion",
+          "premium": "Yest. premium",
+          "losingEffect": "Losing effect"
+        },
+        "trendLabel": "Limit-ups, last {{days}} sessions",
+        "trendEmpty": "No daily history yet",
+        "noYesterdayHistory": "No yesterday pool in local history yet — the yesterday-derived figures show —.",
+        "empty": "No sentiment data",
+        "emptyHint": "The four pools did not answer for this trading day.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareUnusual": {
+        "title": "Unusual Tape",
+        "description": "The market's unusual prints, filtered by event type.",
+        "filter": "Event type",
+        "allTypes": "All types",
+        "types": {
+          "rocket": "Rocket launch",
+          "rebound": "Quick rebound",
+          "bigBuy": "Big buy",
+          "sealUp": "Sealed limit-up",
+          "openDown": "Limit-down opened",
+          "bigBid": "Large bid",
+          "auctionUp": "Auction up",
+          "gapUp5d": "Gap up over 5-day",
+          "gapUp": "Gap up",
+          "high60d": "60-day high",
+          "surge60d": "60-day surge",
+          "accelerateDown": "Accelerating decline",
+          "plunge": "Plunge",
+          "bigSell": "Big sell",
+          "sealDown": "Sealed limit-down",
+          "openUp": "Limit-up opened",
+          "bigAsk": "Large ask",
+          "auctionDown": "Auction down",
+          "gapDown5d": "Gap down over 5-day",
+          "gapDown": "Gap down",
+          "low60d": "60-day low",
+          "slump60d": "60-day slump"
+        },
+        "columns": {
+          "time": "Time",
+          "name": "Name",
+          "type": "Type",
+          "info": "Related info"
+        },
+        "empty": "No unusual activity",
+        "emptyHint": "Nothing printed for this filter in the latest window.",
+        "notEnabled": "Market data is not configured on this server."
+      },
+      "ashareComboRisk": {
+        "title": "Combo Risk",
+        "description": "Your watchlist read as one book: volatility, drawdown, beta and the cross-holdings correlation matrix.",
+        "notEnabled": "Market data is not configured on this server.",
+        "empty": "No combo risk",
+        "emptyHint": "Add symbols to your watchlist to read them as one portfolio.",
+        "watchlistUnavailable": "The watchlist could not be read.",
+        "waiting": "Waiting for the watchlist's risk read.",
+        "weightMode": {
+          "label": "Weights",
+          "equal": "Equal",
+          "custom": "Custom"
+        },
+        "weight": "Weight",
+        "weightsHint": "Sent in watchlist order; all zeros fall back to equal weights.",
+        "metrics": {
+          "volatility": "Volatility",
+          "maxDrawdown": "Max drawdown",
+          "sharpe": "Sharpe",
+          "beta": "Beta"
+        },
+        "concentration": "Concentration",
+        "top1": "Top 1 weight",
+        "hhi": "HHI",
+        "correlation": "Correlation",
+        "noData": "No correlation data",
+        "insufficientHistory": "Not enough aligned history ({{available}} of {{minimum}} trading days).",
+        "insufficientHistoryHint": "Try fewer symbols or a longer window."
+      },
       "presets": {
         "ashare": {
           "name": "A-Share Board",
           "tag": "tape-first",
-          "description": "The A-share tape, your watchlist, the agent desk and the data's health on one screen.",
+          "description": "The whole A-share market on one screen: the limit pools and the sentiment gauge, the unusual tape, breadth and sector heat, the movers and volume-surge boards, the selected symbol's technicals, your watchlist, the agent desk and the data's health.",
           "bestFor": "reading the A-share session alongside the agents that work it",
           "pills": {
             "indices": "Index strip",
+            "limitPools": "Limit pools",
+            "sentiment": "Limit sentiment",
+            "unusual": "Unusual tape",
+            "breadth": "Market breadth",
+            "sectorHeat": "Sector heat",
+            "volumeSurge": "Volume surge",
+            "movers": "Movers board",
+            "technicals": "Technicals",
             "watchlist": "Watchlist board",
             "agentDesk": "Agent desk",
-            "health": "Data health"
+            "health": "Data health",
+            "comboRisk": "Combo risk"
           }
         },
         "morningBrief": {
@@ -1322,6 +1510,29 @@
         "noResults": "No matching notes.",
         "searchPlaceholder": "Search notes…",
         "unavailable": "Knowledge base not configured"
+      },
+      "knowledgeRecent": {
+        "title": "Recent notes",
+        "description": "What the agent wrote into the vault last — click to read.",
+        "all": "All",
+        "loading": "Loading…",
+        "failed": "Could not load",
+        "empty": "No notes yet. Ask the agent to write one.",
+        "kindNote": "note",
+        "kindStock": "stock"
+      },
+      "knowledgeRelatedStock": {
+        "title": "Related notes",
+        "description": "Vault notes about your watchlist and holdings.",
+        "all": "All",
+        "loading": "Reading related notes…",
+        "failed": "Could not load related notes",
+        "partialFailed": "Some symbols could not be read",
+        "retry": "Retry",
+        "empty": "No related notes yet",
+        "emptyHint": "Notes that name one of your symbols show up here.",
+        "noSymbols": "Add a symbol to your watchlist or holdings to see related notes.",
+        "kindNote": "note"
       }
     },
     "brief": {
@@ -4131,7 +4342,9 @@
       "searchKnowledgeBase": "Search Notes",
       "listRooms": "Rooms",
       "readRoom": "Read Room",
-      "postToRoom": "Post to Room"
+      "postToRoom": "Post to Room",
+      "showWidget": "Inline Widget",
+      "getPreviewUrl": "Preview App"
     },
     "completed": {
       "activatedSkill": "Activated skill",
@@ -4251,6 +4464,10 @@
       "sendingTo": "sending to {{app}}...",
       "sendingMessage": "sending message...",
       "listingMessageTargets": "listing message targets...",
+      "renderingWidget": "rendering widget...",
+      "renderingWidgetName": "rendering {{name}}...",
+      "startingPreview": "starting preview...",
+      "startingPreviewName": "starting {{name}}...",
       "processing": "processing...",
       "fetchingSymbolOptions": "fetching {{symbol}} options...",
       "fetchingOptions": "fetching options...",
@@ -7075,6 +7292,10 @@
       "contentDesk": {
         "name": "Content Desk",
         "description": "Ideas, drafts, schedule, review and voice."
+      },
+      "knowledgeVault": {
+        "name": "Knowledge Vault",
+        "description": "The agent's notebook: recent and symbol-related notes on the dashboard."
       }
     },
     "hithink": {
@@ -7992,5 +8213,39 @@
     "openInBrowser": "Open in agent browser",
     "openInNewTab": "Open in new tab",
     "copyLink": "Copy link"
+  },
+  "knowledge": {
+    "title": "Knowledge",
+    "loading": "Reading the vault…",
+    "failed": "Could not read the knowledge base",
+    "retry": "Retry",
+    "welcome": "Pick a note on the left to start reading.",
+    "welcomeHint": "Press ⌘K to search the whole vault.",
+    "empty": {
+      "hint": "The vault is empty. Ask the agent to write the first note — say \"save this to the knowledge base\" in a chat."
+    },
+    "tree": {
+      "label": "Vault contents"
+    },
+    "note": {
+      "back": "Back",
+      "loading": "Reading the note…",
+      "failed": "This note could not be opened",
+      "updated": "Updated {{time}}",
+      "truncated": "The note is long — only its first part is shown",
+      "copyCode": "Copy code",
+      "imageMissing": "Could not load {{name}}"
+    },
+    "search": {
+      "open": "Search the vault",
+      "trigger": "Search notes",
+      "title": "Search the vault",
+      "placeholder": "Search the vault…",
+      "hint": "Type a word, such as a company, a sector or a symbol.",
+      "searching": "Searching…",
+      "noResults": "No matching notes",
+      "failed": "Search failed — try again",
+      "close": "Close"
+    }
   }
 }

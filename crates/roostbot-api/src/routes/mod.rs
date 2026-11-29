@@ -24,6 +24,7 @@ pub mod dm;
 pub mod features;
 pub mod files;
 pub mod health;
+pub mod insights;
 pub mod keys;
 pub mod knowledge;
 pub mod market;
@@ -31,6 +32,8 @@ pub mod market_data;
 // 技术指标（ADR 0019 §6）：`/market-data/indicators/{symbol}`，日线复用
 // `market_data` 的取数链路，指标算法在 `roostbot-market::indicators`。
 pub mod market_indicators;
+// A 股看板聚合（ADR 0019 / #157）：`/market-data/ashare/{breadth,rank,sectors,volume-surge}`。
+pub mod market_ashare;
 // 行情实时推送（WS）：兴趣集合 + poller + 首帧/增量（见
 // docs/design/market-streaming.md）；未启用时 503 `market_ws_unavailable`。
 pub mod market_ws;
@@ -43,6 +46,7 @@ pub mod memory;
 pub mod models;
 pub mod news;
 pub mod oauth;
+pub mod orders;
 pub mod page_plugins;
 pub mod plugins;
 pub mod providers;
@@ -52,6 +56,7 @@ pub mod research;
 pub mod reviews;
 pub mod rooms;
 pub mod sandbox;
+pub mod sec_proxy;
 pub mod share_links;
 pub mod skills;
 pub mod subagent_tasks;
@@ -63,6 +68,7 @@ pub mod users;
 pub mod wechat;
 pub mod workspace_moves;
 pub mod workspace_ops;
+pub mod workspace_tool_surface;
 pub mod workspaces;
 
 use axum::http::Method;
@@ -118,6 +124,8 @@ pub fn modules() -> Vec<Module> {
         // P0.2：dsalpha 调的 `/api/auth/*` 别名（模型权益 / 邀请码 / 连接应用）。
         auth_aliases::module(),
         workspaces::module(),
+        // issue #193（ADR 0032）：工作区级工具面配置（工具/MCP 启停 + 暴露模式）。
+        workspace_tool_surface::module(),
         // P2.2 阶段 2：工作区跨电脑迁移（POST/GET /move、POST /move/cancel）。
         workspace_moves::module(),
         files::module(),
@@ -130,6 +138,10 @@ pub fn modules() -> Vec<Module> {
         approvals::module(),
         artifacts::module(),
         reviews::module(),
+        // 订单尝试账本（只读，issue #201）。
+        orders::module(),
+        // SEC 文档代理（白名单 + 安全响应头，issue #201）。
+        sec_proxy::module(),
         mcp::module(),
         // MCP 第三方 OAuth 的 5 条（start-pending / upload / callback /
         // refresh-schemas / disconnect）。
@@ -139,6 +151,8 @@ pub fn modules() -> Vec<Module> {
         market_data::module(),
         // 技术指标：`/market-data/indicators/{symbol}`（比行情接口多一层"算出来的线"）。
         market_indicators::module(),
+        // A 股看板聚合：全市场涨跌分布 / 排行 / 板块 / 放量榜。
+        market_ashare::module(),
         // 行情实时推送：`/ws/v1/market-data/{market}` + `status`。
         // `{market}` 与 `status` 是同一前缀下的兄弟路由（静态段优先）。
         market_ws::module(),
@@ -146,6 +160,8 @@ pub fn modules() -> Vec<Module> {
         news::module(),
         // 财报研究：转发行情上游的同名路径（未配置 → 503，上游 4xx 透传）。
         research::module(),
+        // 每日市场洞察（#202）：today / generate / detail，幂等键在数据库。
+        insights::module(),
         bots::module(),
         rooms::module(),
         dm::module(),

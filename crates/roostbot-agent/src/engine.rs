@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
+use tracing::Instrument;
+
+use roostbot_telemetry::Telemetry;
 
 use crate::cancel::{CancelReason, Cancellation};
 use crate::compression::ContextCompression;
@@ -49,11 +52,51 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// 回合内模型调用最多重试几次（不含首次尝试）。默认 3 次。
 pub const DEFAULT_MAX_MODEL_RETRIES: u32 = 3;
 
+/// `retry` 帧里给客户端的**自动重试预算**（issue #122，ADR 0023）。
+///
+/// 与 [`DEFAULT_MAX_MODEL_RETRIES`] 是两件事：前者是引擎在同一个 run 内对模型
+/// 调用的重试；这个是失败**之后**客户端可以再发几次 `POST /threads/{id}/retry`
+/// 的建议值。客户端另有自己的上限，二者取小。
+pub const DEFAULT_AUTO_RETRY_MAX: u32 = 3;
+
 /// 重试退避的基数：第 n 次重试前等 `base * 2^(n-1)`。默认 250ms。
 pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 
 /// 取消轮询间隔。`Cancellation` 只有同步查询，引擎在等工具时按这个间隔轮询。
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// `max_steps` 的硬上限。超过按上限归一（防止配置手滑把回合拖到不可控）。
+pub const MAX_STEPS_CAP: u32 = 10_000;
+
+/// 步数预算的软着陆触发点：80%（向上取整）。`max_steps < 2` 时不注入。
+#[must_use]
+#[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
+pub const fn handoff_step(max_steps: u32) -> u32 {
+    if max_steps < 2 {
+        return 0;
+    }
+    ((max_steps as u64 * 4).div_ceil(5)) as u32
+}
+
+/// 归一化 `max_steps`：0 → 1，超过 [`MAX_STEPS_CAP`] → 上限；非法值告警。
+#[must_use]
+pub fn normalize_max_steps(raw: u32) -> u32 {
+    match raw {
+        0 => {
+            tracing::warn!("ROOSTBOT_MAX_STEPS=0 没有意义，按 1 处理");
+            1
+        }
+        steps if steps > MAX_STEPS_CAP => {
+            tracing::warn!(
+                steps,
+                cap = MAX_STEPS_CAP,
+                "ROOSTBOT_MAX_STEPS 过大，按上限处理"
+            );
+            MAX_STEPS_CAP
+        }
+        steps => steps,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -194,9 +237,18 @@ impl ResumeCall {
 
 pub struct Engine {
     model: Arc<dyn Model>,
+    /// 主模型的目录 key（`models.json` 的 key，**不是** provider 的 model_id）。
+    ///
+    /// 只用于 issue #187 的观测口径（`model_fallback.from_model` / `Usage.model`）。
+    /// `None` = 调用方没接线（老测试 / 直接构造 `Engine` 的地方），退化用 `label()`。
+    primary_key: Option<String>,
+    /// 降级链（issue #187）。空 = 与引入降级前完全一样。
+    fallbacks: Vec<FallbackModel>,
     tools: Arc<ToolRegistry>,
     middlewares: MiddlewareChain,
     max_steps: u32,
+    /// 回合墙钟上限；只在**回合边界**检查（工具执行中不打断）。
+    max_wall_clock: Option<Duration>,
     tool_timeout: Duration,
     max_model_retries: u32,
     retry_base_delay: Duration,
@@ -207,6 +259,13 @@ pub struct Engine {
     inbox: Option<Arc<dyn AgentInbox>>,
     /// 续跑开头要补结果的工具调用（审批作答后）。空 = 与接入前完全一样。
     resume_calls: Vec<ResumeCall>,
+    /// 大结果落盘的执行方（issue #189）。`None` = 不逐出（与接入前完全一样）。
+    ///
+    /// 以 trait 注入而不是让引擎写文件：工作区根目录只有装配方
+    /// （`roostbot-api`）知道，`roostbot-agent` 不碰文件系统。
+    large_result_evictor: Option<Arc<dyn crate::hygiene::LargeResultEvictor>>,
+    /// 指标句柄。默认 [`Telemetry::disabled`]：未接入时所有打点都是 no-op。
+    telemetry: Telemetry,
 }
 
 impl std::fmt::Debug for Engine {
@@ -215,9 +274,11 @@ impl std::fmt::Debug for Engine {
             .field("tools", &self.tools)
             .field("middlewares", &self.middlewares.names())
             .field("max_steps", &self.max_steps)
+            .field("max_wall_clock", &self.max_wall_clock)
             .field("tool_timeout", &self.tool_timeout)
             .field("max_model_retries", &self.max_model_retries)
             .field("retry_base_delay", &self.retry_base_delay)
+            .field("telemetry_enabled", &self.telemetry.enabled())
             .finish_non_exhaustive()
     }
 }
@@ -231,9 +292,12 @@ impl Engine {
     ) -> Self {
         Self {
             model,
+            primary_key: None,
+            fallbacks: Vec::new(),
             tools,
             middlewares,
-            max_steps,
+            max_steps: normalize_max_steps(max_steps),
+            max_wall_clock: None,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             max_model_retries: DEFAULT_MAX_MODEL_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
@@ -241,12 +305,82 @@ impl Engine {
             compression: None,
             inbox: None,
             resume_calls: Vec::new(),
+            large_result_evictor: None,
+            telemetry: Telemetry::disabled(),
         }
+    }
+
+    /// 接入大结果逐出（issue #189）：工具结果超过
+    /// [`crate::hygiene::LARGE_RESULT_BYTES`] 就交给 `evictor` 落盘。
+    ///
+    /// 默认不接 = 与接入前完全一样（结果原样进上下文）。
+    #[must_use]
+    pub fn with_large_result_evictor(
+        mut self,
+        evictor: Arc<dyn crate::hygiene::LargeResultEvictor>,
+    ) -> Self {
+        self.large_result_evictor = Some(evictor);
+        self
+    }
+
+    /// 接入指标句柄（`AppState::telemetry`）。
+    ///
+    /// 默认 [`Telemetry::disabled`]：**不接也能跑**，所有打点退化成一次
+    /// `Option` 判断。只加观测，不改循环语义。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
+    /// 模型标签：provider 的 `model_id`，未知时退化成 `"unknown"`。
+    ///
+    /// 只用于 span 字段与指标 label，**不进请求**。
+    fn model_label(&self) -> &str {
+        self.model.label().unwrap_or("unknown")
+    }
+
+    /// 主模型的目录 key（`model_fallback.from_model` / `Usage.model`）。
+    fn primary_key(&self) -> String {
+        self.primary_key
+            .clone()
+            .unwrap_or_else(|| self.model_label().to_owned())
+    }
+
+    /// 接线主模型的目录 key（issue #187）。不接时降级观测退化成 `label()`。
+    #[must_use]
+    pub fn with_model_key(mut self, key: impl Into<String>) -> Self {
+        self.primary_key = Some(key.into());
+        self
+    }
+
+    /// 接线降级链（issue #187）：主模型**重试也救不回来**时按顺序尝试下一个。
+    ///
+    /// 两个触发条件缺一不可：错误是**可重试**类（429 / 5xx / 网络 / 超时），
+    /// 且本步**还没吐过任何增量**（吐过再换模型会把两段半句话拼在一起）。
+    ///
+    /// 每个候选自带 `Arc<dyn Model>`：API 层给每个候选分别包了流式指标装饰器，
+    /// 所以 `model_calls_total` / `model_duration` 记的是**真正被调用的**那个，
+    /// 而不是主模型。空 `Vec` 与不接线等价。
+    #[must_use]
+    pub fn with_fallbacks(mut self, fallbacks: Vec<FallbackModel>) -> Self {
+        self.fallbacks = fallbacks;
+        self
     }
 
     #[must_use]
     pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
         self.tool_timeout = timeout;
+        self
+    }
+
+    /// 回合墙钟上限。`Duration::ZERO` = 关闭（与不设置等价）。
+    ///
+    /// 只在**回合边界**（每步开始、上一批工具已结束）检查；工具执行中不打断，
+    /// 避免把一个已经产生副作用的命令杀掉。超限返回结构化 `Stopped`。
+    #[must_use]
+    pub fn with_max_wall_clock(mut self, limit: Duration) -> Self {
+        self.max_wall_clock = (!limit.is_zero()).then_some(limit);
         self
     }
 
@@ -319,7 +453,9 @@ impl Engine {
         ctx.emit(AgentEvent::RunStarted);
 
         match self.middlewares.before_turn(ctx).await {
-            Flow::Continue => {}
+            // `Refuse` 是调用级的（见 `Flow::Refuse`）：这里没有"这一次调用"可拒绝，
+            // 按 Continue 处理，不悄悄结束回合。
+            Flow::Continue | Flow::Refuse { .. } => {}
             Flow::Stop { reason } => {
                 return self.finish_stopped(ctx, reason, Usage::default()).await;
             }
@@ -336,13 +472,17 @@ impl Engine {
         }
 
         let mut usage = Usage::default();
+        // 墙钟从回合开始计时；只在回合边界检查（见 with_max_wall_clock）。
+        let turn_started = Instant::now();
+        let handoff_at = handoff_step(self.max_steps);
+        let mut handoff_sent = false;
 
         // ---- 续跑：审批已结算的调用先补结果（不经过审批钩子）----
         //
         // 位置在循环之前：本步的请求必须已经带上 `assistant(tool_calls)` + `tool`，
         // 模型看到的是"我发起过这次调用，结果是……"，而不是从零重来。
         if !self.resume_calls.is_empty()
-            && let Some(outcome) = self.run_resume_calls(ctx, usage).await?
+            && let Some(outcome) = self.run_resume_calls(ctx, usage.clone()).await?
         {
             return Ok(outcome);
         }
@@ -364,6 +504,28 @@ impl Engine {
                 return self
                     .finish_cancelled(ctx, format!("已取消（{}）", reason.as_str()), usage)
                     .await;
+            }
+
+            // ---- 墙钟：只在回合边界检查 ----
+            //
+            // 位置在工具批次结束、下一步模型调用之前：工具执行中绝不打断。
+            // 超限是**结构化 stopped**，不是错误；下一回合可以继续。
+            if let Some(limit) = self.max_wall_clock {
+                let elapsed = turn_started.elapsed();
+                if elapsed >= limit {
+                    let reason = format!(
+                        "wall_clock_limit: 已用 {}ms，回合上限 {}ms（在回合边界停止）",
+                        elapsed.as_millis(),
+                        limit.as_millis()
+                    );
+                    tracing::info!(
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        limit_ms = limit.as_millis() as u64,
+                        step,
+                        "turn wall clock budget exhausted"
+                    );
+                    return self.finish_stopped(ctx, reason, usage).await;
+                }
             }
 
             // ---- 收件箱：每步组装请求前取走 steering ----
@@ -388,6 +550,26 @@ impl Engine {
                 }
             }
 
+            // ---- 步数预算软着陆：80% 时注入一次收尾提示 ----
+            //
+            // 只加一条 system 消息，不动工具面；模型有收尾机会，但硬上限仍然
+            // 存在（到顶还是 StepLimit）。只触发一次，避免每步重复提醒。
+            if !handoff_sent && handoff_at > 0 && step + 1 == handoff_at {
+                handoff_sent = true;
+                let text = format!(
+                    "预算提醒：本回合最多 {} 步，已用 {} 步（约 80%）。请尽快收尾：\
+                     优先完成当前目标、给出结论；不要开启新的长任务。",
+                    self.max_steps, step
+                );
+                ctx.messages.push(Message::system(text));
+                tracing::info!(
+                    step,
+                    max_steps = self.max_steps,
+                    handoff_at,
+                    "step budget 80% handoff injected"
+                );
+            }
+
             // ---- 工具面冻结：每步开始抓一次快照 ----
             //
             // 抄 Codex `session/turn.rs` 的 "Capture once so context, advertised tools,
@@ -410,7 +592,8 @@ impl Engine {
             };
 
             match self.middlewares.before_model(ctx, &mut request).await {
-                Flow::Continue => {}
+                // 同 `before_turn`：调用级判定在这里没有意义。
+                Flow::Continue | Flow::Refuse { .. } => {}
                 Flow::Stop { reason } => return self.finish_stopped(ctx, reason, usage).await,
                 Flow::Interrupt { reason, payload } => {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
@@ -554,16 +737,28 @@ impl Engine {
             // 读的就是这一份。口径是「模型调用的墙钟时间」，含重试与退避——
             // 退避也是这个回合为了等到模型响应实际花掉的时间。
             let model_started = Instant::now();
-            let streamed = match self.stream_with_retry(ctx, &request).await {
+            let streamed = match self.stream_with_retry(ctx, &request, &mut usage).await {
                 Ok(streamed) => streamed,
                 Err(err) => {
                     tracing::warn!(step, error = %err, "模型调用失败，回合终止");
                     usage.model_ms = usage.model_ms.saturating_add(elapsed_ms(model_started));
                     log_turn_usage(&usage);
+                    // issue #122：瞬时类失败（网络 / 429 / 5xx）在 `RunFinished`
+                    // 之前发一条 `retry`，客户端据此自动重试；不可重试的失败
+                    // （模型拒绝 / 上下文超长）不发，免得客户端重复烧钱。
+                    if err.is_retryable() {
+                        ctx.emit(AgentEvent::Retry {
+                            error_type: "upstream_error".to_owned(),
+                            message: err.to_string(),
+                            auto_retry: true,
+                            retry_count: 1,
+                            max_retries: DEFAULT_AUTO_RETRY_MAX,
+                        });
+                    }
                     ctx.emit(AgentEvent::RunFinished {
                         status: AgentStatus::Failed,
                         error: Some(err.to_string()),
-                        usage,
+                        usage: usage.clone(),
                     });
                     self.middlewares.after_turn(ctx).await;
                     return Err(EngineError::Model(err));
@@ -588,7 +783,6 @@ impl Engine {
                 request.tools.len(),
                 request.messages.len(),
             );
-            usage.add(response.usage);
             // 一次成功响应 = 模型循环走了一步。重试不另计步：那还是同一「步」。
             usage.steps = usage.steps.saturating_add(1);
             let had_streamed_reasoning = !streamed_reasoning.is_empty();
@@ -612,8 +806,15 @@ impl Engine {
                 tool_calls.clone(),
             ));
 
-            match self.middlewares.after_model(ctx, &mut response).await {
-                Flow::Continue => {}
+            let flow = self.middlewares.after_model(ctx, &mut response).await;
+            // 在 `after_model` **之后**汇总：中间件可能往 response.usage 里补
+            // 引擎看不到的观察值（例如 `ImageCapture` 的图片数量/字节数），
+            // 提前 add 会把它们丢掉。先汇总再处理 Stop/Interrupt，保证这些
+            // 终态的 usage 也包含本步。
+            usage.add(response.usage.clone());
+            match flow {
+                // 同 `before_turn`：调用级判定在这里没有意义。
+                Flow::Continue | Flow::Refuse { .. } => {}
                 Flow::Stop { reason } => return self.finish_stopped(ctx, reason, usage).await,
                 Flow::Interrupt { reason, payload } => {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
@@ -631,7 +832,7 @@ impl Engine {
                 ctx.emit(AgentEvent::RunFinished {
                     status: AgentStatus::Completed,
                     error: None,
-                    usage,
+                    usage: usage.clone(),
                 });
                 self.middlewares.after_turn(ctx).await;
                 return Ok(EngineOutcome::Completed { text, usage });
@@ -681,6 +882,23 @@ impl Engine {
                         abort_all(&dispatched);
                         return self.finish_parked(ctx, reason, payload, usage).await;
                     }
+                    // 拒绝**这一次**调用（issue #189 重复调用守卫）：不派发、
+                    // 不拿闸门锁，但仍然进 `dispatched` 队列——这样
+                    // `ToolCallStarted` / `ToolCallFinished` 与其它调用一样按
+                    // **原始顺序**发，历史里这一对是完整的，模型下一步也看得到
+                    // 拒绝理由（作为失败结果）。守卫自己不做 IO，用现成的
+                    // `ToolError` 形状收口，不另开一条"合成结果"的旁路。
+                    Flow::Refuse { reason } => {
+                        let refused: Result<ToolOutput, ToolError> = Err(ToolError::coded(
+                            crate::hygiene::REPEAT_CALL_REFUSED,
+                            reason,
+                        ));
+                        // 已经得出的结果，不需要真的开一个 task；用一个立即完成的
+                        // future 保持"结果只能从 handle 里取"的形状。
+                        let handle = tokio::spawn(async move { refused });
+                        dispatched.push_back(DispatchedTool { call, handle });
+                        continue;
+                    }
                 }
 
                 // 只查快照：本步没有的工具就报错（回合继续），**不回退**到 registry。
@@ -696,6 +914,8 @@ impl Engine {
                 let name = call.name.clone();
                 let args = call.args.clone();
                 let timeout = self.tool_timeout;
+                let telemetry = self.telemetry.clone();
+                let evictor = self.large_result_evictor.clone();
 
                 // 关键：permit 在**调度侧**按调用顺序获取，再移进 task。
                 // 这样串行工具的先后由本循环决定，而不是由 tokio 的任务调度决定。
@@ -725,10 +945,17 @@ impl Engine {
                     acquire.await
                 };
 
-                let handle = tokio::spawn(async move {
-                    let _permit = permit;
-                    execute_tool(tool, name, &tool_ctx, args, timeout).await
-                });
+                // `tokio::spawn` 会切断 tracing 上下文：整个 future 用
+                // `.in_current_span()` 继承本步的 `run` span，`tool.call` 才能
+                // 成为 `run` 的子 span（工具 / 沙箱日志也沿这条父级关联回合）。
+                let handle = tokio::spawn(
+                    async move {
+                        let _permit = permit;
+                        execute_tool(tool, name, &tool_ctx, args, timeout, &telemetry, evictor)
+                            .await
+                    }
+                    .in_current_span(),
+                );
                 dispatched.push_back(DispatchedTool { call, handle });
             }
 
@@ -803,7 +1030,8 @@ impl Engine {
                             output.content.clone(),
                         ));
                         match self.middlewares.after_tool(ctx, &call.id, &output).await {
-                            Flow::Continue => {}
+                            // 结果已经产生，没有"这一次调用"可拒绝（见 `Flow::Refuse`）。
+                            Flow::Continue | Flow::Refuse { .. } => {}
                             Flow::Stop { reason } => {
                                 abort_all(&dispatched);
                                 return self.finish_stopped(ctx, reason, usage).await;
@@ -839,29 +1067,117 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Failed,
             error: Some("step limit".to_owned()),
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Err(EngineError::StepLimit(self.max_steps))
     }
 
-    /// 采样，带可重试错误的指数退避。
+    /// 一步模型调用的完整链路：主模型 → 降级链，每跳各有自己的退避重试预算。
     ///
-    /// **硬约束**：本次尝试一旦已经通过 sink 发出任何增量（`TextDelta` / `Reasoning`），
-    /// 就不再重试——重试会把正文重复一遍。已发增量时直接按失败收尾。
-    /// 每次失败都 `warn!`，带上 attempts，便于线上观测。
+    /// **硬约束**（与引入降级前一致）：本次尝试一旦已经通过 sink 发出任何增量
+    /// （`TextDelta` / `Reasoning`），就不再重试、**也不再换模型**——换模型会把两个
+    /// 模型的半句话拼在一起。已发增量时直接按失败收尾。
+    ///
+    /// 只有重试也救不回来的**可重试**失败才降级（429 / 5xx / 网络 / 超时）。
+    /// `Refused` / `ContextOverflow` / `Config` 换模型也是同一段上下文或同一个
+    /// 配置错误，只会重复烧钱，所以直接失败。
+    ///
+    /// 整条链都失败时返回**最后一跳**的错误：`Retry` 帧与 `RunFinished{Failed}`
+    /// 的语义因此与降级引入前逐字一致（终态只由这一条决定）。
     async fn stream_with_retry(
         &self,
         ctx: &mut TurnCtx<'_>,
         request: &ModelRequest,
+        usage: &mut Usage,
     ) -> Result<StreamedResponse, ModelError> {
+        // 候选表按"主模型在前、降级链按清单顺序"展开。key 用目录 key（观测口径），
+        // span / 指标 label 仍用 `Model::label()` 的 provider model_id。
+        let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(1 + self.fallbacks.len());
+        candidates.push(Candidate {
+            model: &self.model,
+            key: self.primary_key(),
+            provider: None,
+        });
+        for fallback in &self.fallbacks {
+            candidates.push(Candidate {
+                model: &fallback.model,
+                key: fallback.key.clone(),
+                provider: Some(fallback.provider.as_str()),
+            });
+        }
+        for (index, candidate) in candidates.iter().enumerate() {
+            let key = &candidate.key;
+            match self
+                .stream_model_with_retry(ctx, request, candidate.model)
+                .await
+            {
+                Ok(streamed) => {
+                    // 观测（issue #187）：本回合实际服务的模型 = 最后一步接住的那个。
+                    usage.model = Some(key.clone());
+                    return Ok(streamed);
+                }
+                Err(failure) => {
+                    // 用户已经点了停止：不要再向上游发下一个请求（那只会白烧一次调用，
+                    // 而且降级帧会让前端以为回合还在推进）。
+                    let degradable = failure.error.is_retryable()
+                        && !failure.emitted_delta
+                        && self.cancelled_reason().is_none();
+                    match candidates.get(index + 1).filter(|_| degradable) {
+                        Some(next) => {
+                            let next_key = &next.key;
+                            let next_provider = &next.provider;
+                            usage.fallbacks = usage.fallbacks.saturating_add(1);
+                            self.telemetry.model_fallback(key, next_key);
+                            tracing::warn!(
+                                step = ctx.step,
+                                from = %key,
+                                to = %next_key,
+                                attempts = failure.attempts,
+                                error = %failure.error,
+                                "模型失败且可降级，切到链上的下一个模型"
+                            );
+                            ctx.emit(AgentEvent::ModelFallback {
+                                from_model: key.clone(),
+                                to_model: next_key.clone(),
+                                from_is_primary: index == 0,
+                                error: failure.error.to_string(),
+                                attempts_on_from: failure.attempts,
+                                to_provider: (*next_provider).map(str::to_owned),
+                            });
+                        }
+                        None => return Err(failure.error),
+                    }
+                }
+            }
+        }
+        // 候选表至少有一条（主模型），循环里一定会 return；这只是给编译器的兜底。
+        Err(ModelError::Config("模型降级链为空".to_owned()))
+    }
+
+    /// 在**一个**模型上采样，带可重试错误的指数退避。
+    ///
+    /// 失败时把"这一跳试了几次 / 是否已吐增量"带给调用方：那两项决定能不能
+    /// 降级（吐过增量就不能换模型，前端会把两段半句话拼在一起）。
+    async fn stream_model_with_retry(
+        &self,
+        ctx: &mut TurnCtx<'_>,
+        request: &ModelRequest,
+        model: &Arc<dyn Model>,
+    ) -> Result<StreamedResponse, AttemptFailure> {
+        // span / 指标的 label 只取 provider 的 model_id（低基数），不是目录 key。
+        let label = model.label().unwrap_or("unknown").to_owned();
         let mut attempt: u32 = 0;
         loop {
             let mut streamed_text = String::new();
             let mut streamed_reasoning = String::new();
             let mut emitted_delta = false;
 
+            // `model.call` span：一次**尝试**一个 span（重试是新的上游请求），
+            // 与 `run`（API 层）/ `tool.call` 嵌套。字段只有有限取值：
+            // `model` 是 provider 的 model_id，`attempt` 是递增序号。
             let result = {
+                let span = tracing::info_span!("model.call", model = %label, attempt = attempt);
                 let mut sink = |piece: StreamPiece| {
                     emitted_delta = true;
                     match piece {
@@ -875,7 +1191,7 @@ impl Engine {
                         }
                     }
                 };
-                self.model.stream(request, &mut sink).await
+                model.stream(request, &mut sink).instrument(span).await
             };
 
             match result {
@@ -888,20 +1204,28 @@ impl Engine {
                 }
                 Err(err) => {
                     let retryable = err.is_retryable();
+                    let attempts = attempt.saturating_add(1);
                     if !retryable || emitted_delta || attempt >= self.max_model_retries {
                         tracing::warn!(
-                            attempts = attempt.saturating_add(1),
+                            attempts,
                             retryable,
                             emitted_delta,
                             error = %err,
                             "模型调用失败，不再重试"
                         );
-                        return Err(err);
+                        return Err(AttemptFailure {
+                            error: err,
+                            emitted_delta,
+                            attempts,
+                        });
                     }
 
                     let delay = retry_delay(self.retry_base_delay, attempt);
+                    // `reason` 只取 [`ModelError::retry_reason`] 的有限集合，
+                    // 不是错误原文（后者是上游自由文本，不能当 label）。
+                    self.telemetry.model_retry(&label, err.retry_reason());
                     tracing::warn!(
-                        attempts = attempt.saturating_add(1),
+                        attempts,
                         error = %err,
                         backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         "模型调用失败，退避后重试"
@@ -936,7 +1260,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Stopped { reason, usage })
@@ -956,7 +1280,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Cancelled,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Stopped { reason, usage })
@@ -977,7 +1301,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Interrupted,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Interrupted {
@@ -1004,7 +1328,7 @@ impl Engine {
         ctx.emit(AgentEvent::RunFinished {
             status: AgentStatus::Interrupted,
             error: None,
-            usage,
+            usage: usage.clone(),
         });
         self.middlewares.after_turn(ctx).await;
         Ok(EngineOutcome::Parked {
@@ -1111,6 +1435,8 @@ impl Engine {
                 &tool_ctx,
                 call.args.clone(),
                 self.tool_timeout,
+                &self.telemetry,
+                self.large_result_evictor.clone(),
             );
             let joined = if self.cancellation.is_some() {
                 tokio::select! {
@@ -1212,6 +1538,38 @@ impl Engine {
     }
 }
 
+/// 降级链上的一个候选模型（issue #187）。
+///
+/// `key` 是目录（`models.json`）里的模型 key：它进 `model_fallback` 事件与
+/// `Usage.model`。`Model::label()` 给的是 provider 的 `model_id`，继续只做
+/// span / 指标 label——两套标识各有用途，不要混用。
+#[derive(Clone, Debug)]
+pub struct FallbackModel {
+    pub model: Arc<dyn Model>,
+    /// 目录 key。
+    pub key: String,
+    /// provider 名（`model_fallback.to_provider`，前端据此显示"谁付钱"）。
+    pub provider: String,
+}
+
+/// `stream_with_retry` 内部展开的候选表的一行（主模型 or 降级链的一跳）。
+struct Candidate<'a> {
+    model: &'a Arc<dyn Model>,
+    /// 目录 key（`model_fallback` / `Usage.model` 的取值）。
+    key: String,
+    /// 这一跳的 provider（只有降级候选有；`model_fallback.to_provider` 用）。
+    provider: Option<&'a str>,
+}
+
+/// 一跳候选的失败：错误本身 + "能不能换下一个模型" 需要的两项事实。
+struct AttemptFailure {
+    error: ModelError,
+    /// 本次尝试是否已经向前端发出过增量（发过就不能再换模型）。
+    emitted_delta: bool,
+    /// 在这一跳上尝试了几次（含首次）。
+    attempts: u32,
+}
+
 /// 一次成功采样的结果：响应 + 已经通过 sink 发出的增量。
 struct StreamedResponse {
     response: crate::model::ModelResponse,
@@ -1234,11 +1592,44 @@ fn abort_all(dispatched: &VecDeque<DispatchedTool>) {
 
 /// 在闸门内真正跑一个工具：工具面外的调用与超时都在这里收口。
 ///
-/// "不在本步工具面内"是**工具结果**而不是回合错误：模型可能保留着上一步的工具名，
-/// 让它看到错误并自己纠正，比直接中断回合更有用（不变量 2）。
+/// 这里是引擎调工具的**唯一出口**，也是 `tool.call` span 与工具指标的**唯一**
+/// 打点处：每次调用都落 `tool_calls_total{tool,ok}` 与 `tool_duration_seconds{tool}`；
+/// `ToolError::Timeout` 额外落 `tool_timeouts_total{tool}`。`tool` label 取
+/// **注册名**（工具面外的调用记 `unknown`），因为指标 label 不能来自模型自由文本。
 async fn execute_tool(
     tool: Option<Arc<dyn Tool>>,
     name: String,
+    ctx: &ToolCtx,
+    args: serde_json::Value,
+    timeout: Duration,
+    telemetry: &Telemetry,
+    evictor: Option<Arc<dyn crate::hygiene::LargeResultEvictor>>,
+) -> Result<ToolOutput, ToolError> {
+    // 真工具走注册名（低基数）；工具面外的调用记 `unknown`，不把模型给的
+    // 任意字符串写进 span/metric label。
+    let label = tool.as_ref().map_or("unknown", |_| name.as_str());
+    let span = tracing::info_span!("tool.call", tool = %label);
+    let started = Instant::now();
+    let result = execute_tool_inner(tool, &name, ctx, args, timeout)
+        .instrument(span)
+        .await;
+    // 大结果逐出（issue #189）：在**唯一**的工具出口动手，所以主循环与续跑
+    // 两条路径口径一致。只看成功结果——失败结果本身就是一句话，不会撑爆上下文。
+    let result = result.map(|output| {
+        crate::hygiene::evict_large_result(evictor.as_deref(), &ctx.call_id, label, output)
+    });
+    telemetry.tool_call(label, result.is_ok());
+    telemetry.tool_duration(label, started.elapsed().as_secs_f64());
+    if matches!(&result, Err(ToolError::Timeout)) {
+        telemetry.tool_timeout(label);
+    }
+    result
+}
+
+/// [`execute_tool`] 的主体：只管工具面与超时，不带观测。
+async fn execute_tool_inner(
+    tool: Option<Arc<dyn Tool>>,
+    name: &str,
     ctx: &ToolCtx,
     args: serde_json::Value,
     timeout: Duration,
@@ -1464,7 +1855,7 @@ mod tests {
     use crate::inbox::{AgentInbox, InboxKind, InboxMessage};
     use crate::message::ToolCall;
     use crate::middleware::{Middleware, MiddlewareChain};
-    use crate::model::{ModelResponse, PieceSink, ScriptedModel};
+    use crate::model::{ModelResponse, PieceSink, RetryReason, ScriptedModel};
     use crate::sink::MemorySink;
     use crate::tool::{ToolOutput, ToolSpec};
 
@@ -2637,6 +3028,84 @@ mod tests {
         ));
         assert_eq!(model.calls(), 1, "ContextOverflow 重试没有意义");
     }
+
+    /// issue #122 / ADR 0023：瞬时失败在**一轮内重试耗尽**后发 `Retry`，
+    /// 且必须排在 `RunFinished` 之前；不可重试的失败不发。
+    #[tokio::test]
+    async fn retryable_exhaustion_emits_retry_before_run_finished() {
+        // 首次 + 默认 3 次重试都失败 = 4 次调用，然后放弃一回合。
+        let model = Arc::new(FakeModel::new(vec![
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Fail(ModelError::Upstream("网络抖动".to_owned())),
+            FakeStep::Text("不该被调用"),
+        ]));
+        let engine = Engine::new(
+            model.clone(),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_retry_base_delay(Duration::from_millis(1));
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert_eq!(model.calls(), 4, "首次 + 三次重试");
+
+        let events = sink.events();
+        let retry_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::Retry { .. }))
+            .expect("可重试失败必须发 Retry");
+        let finished_at = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::RunFinished { .. }))
+            .expect("应有终态事件");
+        assert!(retry_at < finished_at, "retry 必须在 turn_completed 之前");
+        match &events[retry_at] {
+            AgentEvent::Retry {
+                error_type,
+                auto_retry,
+                retry_count,
+                max_retries,
+                ..
+            } => {
+                assert_eq!(error_type, "upstream_error");
+                assert!(*auto_retry);
+                assert_eq!(*retry_count, 1);
+                assert_eq!(*max_retries, DEFAULT_AUTO_RETRY_MAX);
+            }
+            other => panic!("位置不对: {other:?}"),
+        }
+    }
+
+    /// 上下文超长 / 模型拒绝等不可重试失败**不**发 `Retry`（发了会重复烧钱）。
+    #[tokio::test]
+    async fn non_retryable_failure_emits_no_retry() {
+        let model = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::Refused(
+            "模型拒绝".to_owned(),
+        ))]));
+        let engine = Engine::new(
+            model,
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_retry_base_delay(Duration::from_millis(1));
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Retry { .. })),
+            "不可重试的失败不应建议重试"
+        );
+    }
     /// 记录每次请求的假模型：前缀稳定性与工具面顺序都要看"实际发出去的请求"。
     #[derive(Debug, Default)]
     struct CapturingModel {
@@ -3259,6 +3728,361 @@ mod tests {
             .expect("必须有 ToolCallFinished");
         assert!(finished.ok);
         assert_eq!(finished.preview, "子代理完成");
+    }
+
+    /// 记录每次请求消息的模型：验证 80% handoff 注入。
+    #[derive(Debug)]
+    struct HandoffRecordingModel {
+        responses: Mutex<VecDeque<ModelResponse>>,
+        requests: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl HandoffRecordingModel {
+        fn new(responses: Vec<ModelResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn next(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.requests
+                .lock()
+                .expect("锁未被毒化")
+                .push(request.messages.clone());
+            self.responses
+                .lock()
+                .expect("锁未被毒化")
+                .pop_front()
+                .ok_or_else(|| ModelError::Upstream("脚本已耗尽".to_owned()))
+        }
+
+        fn requests(&self) -> Vec<Vec<Message>> {
+            self.requests.lock().expect("锁未被毒化").clone()
+        }
+    }
+
+    #[async_trait]
+    impl Model for HandoffRecordingModel {
+        async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.next(request)
+        }
+
+        async fn stream(
+            &self,
+            request: &ModelRequest,
+            _sink: PieceSink<'_>,
+        ) -> Result<ModelResponse, ModelError> {
+            self.next(request)
+        }
+    }
+
+    /// 慢工具：验证墙钟只在一批工具结束后检查，执行中不打断。
+    #[derive(Debug)]
+    struct WallClockSlowTool {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl crate::tool::Tool for WallClockSlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::from_schema::<serde_json::Value>("slow", "慢工具")
+        }
+        async fn call(
+            &self,
+            _ctx: &ToolCtx,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(ToolOutput::text("slow done"))
+        }
+    }
+
+    #[test]
+    fn step_budget_normalization_and_handoff_point() {
+        assert_eq!(normalize_max_steps(0), 1);
+        assert_eq!(normalize_max_steps(7), 7);
+        assert_eq!(normalize_max_steps(MAX_STEPS_CAP + 1), MAX_STEPS_CAP);
+        assert_eq!(handoff_step(10), 8);
+        assert_eq!(handoff_step(50), 40);
+        assert_eq!(handoff_step(1), 0);
+        assert_eq!(handoff_step(2), 2);
+    }
+
+    /// issue #79：80% 注入一次 handoff；到顶仍然是 StepLimit。
+    #[tokio::test]
+    async fn step_budget_handoff_is_injected_once_and_step_limit_still_applies() {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(FixedTool::new("echo", true)));
+        let responses = (0..10).map(|_| tool_call_response("echo")).collect();
+        let model = Arc::new(HandoffRecordingModel::new(responses));
+        let engine = Engine::new(
+            model.clone(),
+            Arc::new(registry),
+            MiddlewareChain::new(),
+            10,
+        );
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let err = engine.run(&mut ctx).await.unwrap_err();
+        assert!(matches!(err, EngineError::StepLimit(10)));
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 10, "10 步都应请求模型");
+        let counts: Vec<usize> = requests
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| {
+                        message.role == Role::System && message.content.contains("预算提醒")
+                    })
+                    .count()
+            })
+            .collect();
+        assert_eq!(counts[6], 0, "第 7 次请求还没到 80%: {counts:?}");
+        assert_eq!(counts[7], 1, "第 8 次请求（80%）注入一次: {counts:?}");
+        assert!(
+            counts[7..].iter().all(|count| *count == 1),
+            "注入一次后只应保留一条，不重复: {counts:?}"
+        );
+        assert_eq!(
+            counts.iter().sum::<usize>(),
+            3,
+            "只有第 8/9/10 次请求各带一条"
+        );
+    }
+
+    /// issue #79：墙钟只在回合边界检查；工具执行中不打断，超限给结构化 stopped。
+    #[tokio::test]
+    async fn wall_clock_stops_at_a_turn_boundary_not_mid_tool() {
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(WallClockSlowTool {
+            delay: Duration::from_millis(120),
+        }));
+        let model = Arc::new(HandoffRecordingModel::new(vec![
+            tool_call_response("slow"),
+            text_response("不应该走到这一步"),
+        ]));
+        let engine = Engine::new(model.clone(), Arc::new(registry), MiddlewareChain::new(), 5)
+            .with_max_wall_clock(Duration::from_millis(50));
+
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("墙钟停止不是错误");
+
+        match outcome {
+            EngineOutcome::Stopped { reason, .. } => {
+                assert!(reason.contains("wall_clock_limit"), "reason={reason}");
+            }
+            other => panic!("期望结构化 Stopped，得到 {other:?}"),
+        }
+        assert_eq!(
+            model.requests().len(),
+            1,
+            "第二步边界就应停止，不再请求模型"
+        );
+        assert!(
+            sink.events().iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolCallFinished(ToolOutcome { ok: true, .. })
+            )),
+            "工具必须完整跑完再在边界停下"
+        );
+    }
+    // ---- issue #187：模型降级链 -------------------------------------------------
+
+    /// 构造带一条降级链的引擎。`max_model_retries = 0` 让每跳只试一次（否则每个
+    /// 测试都要等退避 sleep）。
+    fn engine_with_fallbacks(primary: Arc<dyn Model>, backup: Arc<dyn Model>) -> Engine {
+        Engine::new(
+            primary,
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_model_key("primary-model")
+        .with_max_model_retries(0)
+        .with_fallbacks(vec![FallbackModel {
+            model: backup,
+            key: "backup-model".to_owned(),
+            provider: "backup-provider".to_owned(),
+        }])
+    }
+
+    /// 主模型 429 → 自动切到 fallback，回合成功，事件与 usage 都记上了。
+    #[tokio::test]
+    async fn fallback_switches_models_after_a_rate_limit_and_records_it() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::RateLimit,
+            "429: rate limited",
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("兜底成功")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("主模型失败但降级成功");
+        match &outcome {
+            EngineOutcome::Completed { text, usage } => {
+                assert_eq!(text, "兜底成功");
+                // 观测口径（issue #187）：实际服务的模型 + 降级次数。
+                assert_eq!(usage.model.as_deref(), Some("backup-model"));
+                assert_eq!(usage.fallbacks, 1);
+                assert_eq!(usage.steps, 1, "降级不额外计步");
+            }
+            other => panic!("期望完成，得到 {other:?}"),
+        }
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 1);
+
+        let events = sink.events();
+        let fallback = events
+            .iter()
+            .find(|event| matches!(event, AgentEvent::ModelFallback { .. }))
+            .expect("应有 model_fallback 事件");
+        match fallback {
+            AgentEvent::ModelFallback {
+                from_model,
+                to_model,
+                from_is_primary,
+                error,
+                attempts_on_from,
+                to_provider,
+            } => {
+                assert_eq!(from_model, "primary-model");
+                assert_eq!(to_model, "backup-model");
+                assert!(*from_is_primary);
+                assert!(error.contains("429"), "错误原文要带给前端: {error}");
+                assert_eq!(*attempts_on_from, 1);
+                assert_eq!(to_provider.as_deref(), Some("backup-provider"));
+            }
+            other => panic!("期望降级事件，得到 {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Retry { .. })),
+            "降级成功不是失败：不该发 retry 帧"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                ..
+            })
+        ));
+    }
+
+    /// 超时与网络抖动同属可降级失败（issue #187 验收要求覆盖 429 / 5xx / 超时）。
+    #[tokio::test]
+    async fn timeout_also_degrades() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::Timeout,
+            "request timed out",
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("超时后兜底")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("超时后应降级成功");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert_eq!(backup.calls(), 1);
+        assert_eq!(outcome.usage().model.as_deref(), Some("backup-model"));
+        assert_eq!(outcome.usage().fallbacks, 1);
+    }
+
+    /// 内容拒绝**不是**可降级失败：换模型只会重复烧钱，回合照旧失败。
+    #[tokio::test]
+    async fn refusal_is_not_degradable() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::Refused(
+            "content filter".to_owned(),
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("不该走到这里")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err(), "拒绝应让回合失败");
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 0, "拒绝之后不该再换模型");
+        let events = sink.events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ModelFallback { .. })),
+            "拒绝不是可降级错误"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Retry { .. })),
+            "不可重试的失败不发 retry 帧（与引入降级前一致）"
+        );
+    }
+
+    /// 已经吐过增量就**不能**换模型：否则前端会把两个模型的半句话拼在一起。
+    #[tokio::test]
+    async fn no_fallback_after_a_delta_was_streamed() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::DeltaThenFail(
+            ModelError::upstream(RetryReason::Server, "503: down"),
+        )]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("不该走到这里")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 0, "已发增量之后不能换模型");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ModelFallback { .. }))
+        );
+    }
+
+    /// 整条链都失败：行为与引入降级前一模一样 —— 一条 `retry` + `RunFinished{Failed}`。
+    #[tokio::test]
+    async fn whole_chain_failing_keeps_the_retry_contract() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::RateLimit,
+            "429",
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::Server,
+            "503",
+        ))]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 1, "主模型失败后要试过候选");
+
+        let events = sink.events();
+        let retries: Vec<&AgentEvent> = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Retry { .. }))
+            .collect();
+        assert_eq!(retries.len(), 1, "整条链失败只发一条 retry 帧");
+        // 终态事件恰好一条，且是 Failed——不能因为降级多出几条。
+        let finished: Vec<&AgentEvent> = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::RunFinished { .. }))
+            .collect();
+        assert_eq!(finished.len(), 1);
+        assert!(matches!(
+            finished[0],
+            AgentEvent::RunFinished {
+                status: AgentStatus::Failed,
+                ..
+            }
+        ));
     }
 }
 

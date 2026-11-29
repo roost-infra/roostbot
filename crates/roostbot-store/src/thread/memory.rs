@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_protocol::item::ItemId;
 use roostbot_protocol::{Item, Thread, Turn, TurnStatus};
 use uuid::Uuid;
 
@@ -20,9 +21,9 @@ use roostbot_protocol::ItemKind;
 
 use super::tail_window;
 use super::{
-    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, NewRunWait, PageCursor, ReapedRun, RunWait,
-    RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary,
-    ThreadUsageFacts, TurnRun,
+    DeleteOutcome, ForkOutcome, INTERRUPTED_ITEM_MESSAGE, LatestRun, NewRunWait, PageCursor,
+    ReapedRun, RewindOutcome, RunWait, RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent,
+    ThreadStats, ThreadStore, ThreadSummary, ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -37,6 +38,18 @@ pub struct MemoryThreadStore {
     threads: Mutex<HashMap<ThreadId, MemoryThread>>,
     /// park 等待行（issue #81）。独立锁：waker 只碰它，不阻塞历史读写。
     run_waits: Mutex<Vec<RunWait>>,
+    /// rewind 审计（`thread_rewinds` 的内存投影，issue #195）。
+    rewinds: Mutex<Vec<MemoryRewind>>,
+}
+
+/// 一次 rewind 的审计行（PG 表 `thread_rewinds` 的内存投影）。
+#[derive(Debug, Clone)]
+struct MemoryRewind {
+    thread_id: ThreadId,
+    user_id: String,
+    to_item_id: ItemId,
+    to_seq: u64,
+    removed_items: u64,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +84,20 @@ struct MemoryThread {
     /// 否则重放会把 token 加两遍。`None` 也保留：它让「有回合但没有用量」
     /// 的失败路径在聚合里仍占一个位置（turns 与 run 数对得上）。
     usages: Vec<(RunId, Option<roostbot_core::Usage>)>,
+    /// run 账本（对应 PG 的 `runs` 行）。按开始顺序保存，`latest_run` 取最后一条。
+    ///
+    /// 只记 retry 需要的最小字段：没有它，内存实现无法回答「最新一次尝试是
+    /// 哪个、失没失败、重试的是哪个 turn」（issue #122）。
+    runs: Vec<MemoryRun>,
+}
+
+/// 内存里的 run 账本行（PG `runs` 的投影）。
+#[derive(Debug, Clone)]
+struct MemoryRun {
+    run_id: RunId,
+    turn_id: Option<TurnId>,
+    status: roostbot_protocol::TurnStatus,
+    retry_of_turn_id: Option<TurnId>,
 }
 
 impl MemoryThreadStore {
@@ -103,6 +130,32 @@ impl MemoryThreadStore {
             .expect("线程存储锁未被毒化")
             .get(&thread_id)
             .and_then(|entry| entry.heartbeat_at)
+    }
+
+    /// 测试用：该线程的 rewind 审计（对应 PG `thread_rewinds` 的
+    /// `(user_id, to_item_id, to_seq, removed_items)`）。
+    #[must_use]
+    pub fn rewind_records(&self, thread_id: ThreadId) -> Vec<(String, ItemId, u64, u64)> {
+        self.rewinds
+            .lock()
+            .expect("rewind 审计锁未被毒化")
+            .iter()
+            .filter(|record| record.thread_id == thread_id)
+            .map(|record| {
+                (
+                    record.user_id.clone(),
+                    record.to_item_id,
+                    record.to_seq,
+                    record.removed_items,
+                )
+            })
+            .collect()
+    }
+
+    /// 测试用：该线程的 rewind 审计条数（对应 PG 的 `thread_rewinds`）。
+    #[must_use]
+    pub fn rewind_count(&self, thread_id: ThreadId) -> usize {
+        self.rewind_records(thread_id).len()
     }
 }
 
@@ -232,14 +285,23 @@ impl ThreadStore for MemoryThreadStore {
         })
     }
 
-    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
+    async fn last_system_message(
+        &self,
+        thread_id: ThreadId,
+        skip_prefix: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         Ok(threads
             .get(&thread_id)
             .filter(|entry| entry.deleted_at.is_none())
             .and_then(|entry| {
                 entry.items.iter().rev().find_map(|item| match &item.kind {
-                    ItemKind::SystemMessage { text } => Some(text.clone()),
+                    // 守卫不成立的 `SystemMessage`（时间戳）落到 `_` 分支 = 继续往前找。
+                    ItemKind::SystemMessage { text }
+                        if skip_prefix.is_none_or(|prefix| !text.starts_with(prefix)) =>
+                    {
+                        Some(text.clone())
+                    }
                     _ => None,
                 })
             }))
@@ -266,6 +328,9 @@ impl ThreadStore for MemoryThreadStore {
         }
         match event {
             ThreadEvent::TurnStarted(turn) => {
+                if let Some(run) = entry.runs.iter_mut().find(|run| run.run_id == turn.run_id) {
+                    run.turn_id = Some(turn.id);
+                }
                 if let Some(existing) = entry
                     .turns
                     .iter_mut()
@@ -291,6 +356,9 @@ impl ThreadStore for MemoryThreadStore {
                 if let Some(turn) = entry.turns.iter_mut().find(|turn| turn.id == turn_id) {
                     turn.status = status;
                 }
+                if let Some(run) = entry.runs.iter_mut().find(|run| run.run_id == run_id) {
+                    run.status = status;
+                }
                 entry.running = None;
                 entry.heartbeat_at = None;
                 if let Some(existing) = entry
@@ -307,6 +375,44 @@ impl ThreadStore for MemoryThreadStore {
         Ok(())
     }
 
+    async fn append_compaction(
+        &self,
+        thread_id: ThreadId,
+        expected_run: RunId,
+        expected_tail: Option<roostbot_core::ItemId>,
+        expected_fingerprint: u64,
+        items: Vec<Item>,
+    ) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        // 与 PG 的四条校验逐条对应：running run / 最新 run / 历史尾部 / 内容指纹。
+        if let Some(running) = entry.running {
+            return Err(StoreError::Conflict(format!(
+                "线程正在跑：压缩写入被拒绝（{running}）"
+            )));
+        }
+        if entry.runs.last().map(|run| run.run_id) != Some(expected_run) {
+            return Err(StoreError::Conflict("压缩快照之后起了新的 run".to_owned()));
+        }
+        if entry.items.last().map(|item| item.id) != expected_tail {
+            return Err(StoreError::Conflict("压缩快照之后历史又变了".to_owned()));
+        }
+        if super::history_fingerprint(&entry.items) != expected_fingerprint {
+            return Err(StoreError::Conflict("压缩快照之后历史内容变了".to_owned()));
+        }
+        entry.updated_at = now();
+        if let Some(thread) = entry.thread.as_mut() {
+            thread.updated_at.clone_from(&entry.updated_at);
+        }
+        for item in items {
+            upsert_item(entry, item);
+        }
+        Ok(())
+    }
+
     async fn usage_facts(&self, thread_id: ThreadId) -> Result<ThreadUsageFacts, StoreError> {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         let Some(entry) = threads
@@ -317,7 +423,11 @@ impl ThreadStore for MemoryThreadStore {
         };
         Ok(ThreadUsageFacts {
             turns: u32::try_from(entry.turns.len()).unwrap_or(u32::MAX),
-            usages: entry.usages.iter().map(|(_, usage)| *usage).collect(),
+            usages: entry
+                .usages
+                .iter()
+                .map(|(_, usage)| usage.clone())
+                .collect(),
         })
     }
 
@@ -371,7 +481,103 @@ impl ThreadStore for MemoryThreadStore {
         entry.running = Some(run_id);
         // `begin_run` 就是租约的起点（PG 侧用 `coalesce(heartbeat_at, started_at)`）。
         entry.heartbeat_at = Some(Utc::now());
+        entry.runs.push(MemoryRun {
+            run_id,
+            turn_id: None,
+            status: roostbot_protocol::TurnStatus::Running,
+            retry_of_turn_id: None,
+        });
         Ok(())
+    }
+
+    async fn begin_retry_run(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        retried_turn_id: TurnId,
+    ) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads.entry(thread_id).or_default();
+        if entry.deleted_at.is_some() {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        // 与 PG `start_retry_with_id_tx` 的锁内复核同义：rewind 会把被截掉 turn
+        // 在 run 上的 `turn_id` 置空，这样的 turn 不能再起 retry（否则会引用
+        // 已经被删掉的历史）。路由层事务外的检查与这里之间可能插入一次 rewind。
+        let retryable = entry
+            .runs
+            .iter()
+            .any(|run| run.turn_id == Some(retried_turn_id) && run.status == TurnStatus::Failed);
+        if !retryable {
+            return Err(StoreError::Conflict(format!(
+                "重试的回合已被截掉: {retried_turn_id}"
+            )));
+        }
+        // 与 PG 的 `runs_retry_of_turn` 部分唯一索引同义：一个 turn 最多一个 retry。
+        if entry
+            .runs
+            .iter()
+            .any(|run| run.retry_of_turn_id == Some(retried_turn_id))
+        {
+            return Err(StoreError::Conflict(format!(
+                "turn 已经重试过: {retried_turn_id}"
+            )));
+        }
+        if let Some(running) = entry.running {
+            return Err(StoreError::Conflict(format!(
+                "线程已有在跑的回合: {running}"
+            )));
+        }
+        entry.running = Some(run_id);
+        entry.heartbeat_at = Some(Utc::now());
+        entry.runs.push(MemoryRun {
+            run_id,
+            turn_id: None,
+            status: roostbot_protocol::TurnStatus::Running,
+            retry_of_turn_id: Some(retried_turn_id),
+        });
+        Ok(())
+    }
+
+    async fn latest_run(&self, thread_id: ThreadId) -> Result<Option<LatestRun>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.get(&thread_id).and_then(|entry| {
+            entry.runs.last().map(|run| LatestRun {
+                run_id: run.run_id,
+                turn_id: run.turn_id,
+                status: run.status,
+                retry_of_turn_id: run.retry_of_turn_id,
+            })
+        }))
+    }
+
+    async fn retry_run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<Option<RunId>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.get(&thread_id).and_then(|entry| {
+            entry
+                .runs
+                .iter()
+                .find(|run| run.retry_of_turn_id == Some(retried_turn_id))
+                .map(|run| run.run_id)
+        }))
+    }
+
+    async fn turn_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<String>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.get(&thread_id).and_then(|entry| {
+            entry.items.iter().find_map(|item| match &item.kind {
+                ItemKind::UserMessage { text, .. } if item.turn_id == turn_id => Some(text.clone()),
+                _ => None,
+            })
+        }))
     }
 
     async fn heartbeat_run(&self, run_id: RunId) -> Result<bool, StoreError> {
@@ -415,6 +621,9 @@ impl ThreadStore for MemoryThreadStore {
                 }
                 None => None,
             };
+            if let Some(run) = entry.runs.iter_mut().find(|run| run.run_id == run_id) {
+                run.status = roostbot_protocol::TurnStatus::Failed;
+            }
             // 历史里补一条解释（形状与 PG 侧同源：`roostbot_db` 的
             // `interrupted_item`），否则用户只看到一个没有结尾的回合。
             if let Some(turn_id) = turn_id {
@@ -626,6 +835,35 @@ impl ThreadStore for MemoryThreadStore {
         Ok(())
     }
 
+    async fn add_skills_loaded(
+        &self,
+        thread_id: ThreadId,
+        names: &[String],
+    ) -> Result<(), StoreError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let thread = threads
+            .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .and_then(|entry| entry.thread.as_mut())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        // 只合并 `skills_loaded`：与 PG 的 JSONB 合并同一语义（并集 + 去重），
+        // 大小写不敏感地判重，避免 "review" / "Review" 各记一条。
+        for name in names {
+            let duplicate = thread
+                .settings
+                .skills_loaded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name));
+            if !duplicate {
+                thread.settings.skills_loaded.push(name.clone());
+            }
+        }
+        Ok(())
+    }
+
     async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
         Ok(self
             .threads
@@ -828,6 +1066,17 @@ impl ThreadStore for MemoryThreadStore {
             .and_then(|entry| entry.running))
     }
 
+    async fn run_thread(&self, run_id: RunId) -> Result<Option<ThreadId>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.iter().find_map(|(thread_id, entry)| {
+            entry
+                .runs
+                .iter()
+                .any(|run| run.run_id == run_id)
+                .then_some(*thread_id)
+        }))
+    }
+
     async fn workspace_has_running_run(
         &self,
         workspace_id: roostbot_core::WorkspaceId,
@@ -852,6 +1101,159 @@ impl ThreadStore for MemoryThreadStore {
         Ok(ThreadStats {
             item_count: u64::try_from(entry.items.len()).unwrap_or(u64::MAX),
             last_activity_at: Some(entry.updated_at.clone()).filter(|value| !value.is_empty()),
+        })
+    }
+
+    async fn fork_thread(
+        &self,
+        source_thread_id: ThreadId,
+        from_item: ItemId,
+        new_thread_id: ThreadId,
+    ) -> Result<ForkOutcome, StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        // 先把源线程读成一个独立快照，再插入新线程：同一把锁覆盖"检查 running →
+        // 复制"，与 PG 的 `select … for update` 同义。
+        let (owner, source_thread, items, from_seq) = {
+            let entry = threads
+                .get(&source_thread_id)
+                .filter(|entry| entry.deleted_at.is_none())
+                .ok_or(StoreError::NotFound(source_thread_id))?;
+            if entry.running.is_some() {
+                return Ok(ForkOutcome::Busy);
+            }
+            let source_thread = entry
+                .thread
+                .clone()
+                .ok_or(StoreError::NotFound(source_thread_id))?;
+            let Some(from_seq) = entry
+                .items
+                .iter()
+                .find(|item| item.id == from_item)
+                .and_then(|item| item.seq)
+            else {
+                return Ok(ForkOutcome::ItemNotFound);
+            };
+            let items: Vec<Item> = entry
+                .items
+                .iter()
+                .filter(|item| item.seq.is_some_and(|seq| seq <= from_seq))
+                .cloned()
+                .collect();
+            (entry.owner.clone(), source_thread, items, from_seq)
+        };
+
+        if threads.contains_key(&new_thread_id) {
+            return Err(StoreError::Conflict(format!(
+                "分叉目标线程已存在: {new_thread_id}"
+            )));
+        }
+
+        let updated_at = now();
+        let mut thread = Thread {
+            id: new_thread_id,
+            updated_at: updated_at.clone(),
+            ..source_thread
+        };
+        // 复制的 items 只到 `from_item`：源线程的 `skills_hash` 可能指向新历史中
+        // 不存在的会话 system。清掉它，下一回合由"最后一条 system 正文"重新判断
+        // 是否需要追加（`model` 等其它设置原样保留）。
+        thread.settings.skills_hash = None;
+        let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+        threads.insert(
+            new_thread_id,
+            MemoryThread {
+                thread: Some(thread.clone()),
+                owner,
+                items,
+                next_seq: from_seq,
+                updated_at,
+                ..MemoryThread::default()
+            },
+        );
+        Ok(ForkOutcome::Forked {
+            thread: Box::new(thread),
+            from_seq,
+            item_count,
+        })
+    }
+
+    async fn rewind_thread(
+        &self,
+        thread_id: ThreadId,
+        to_item: ItemId,
+    ) -> Result<RewindOutcome, StoreError> {
+        let (owner, to_seq, removed_items) = {
+            let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+            let entry = threads
+                .get_mut(&thread_id)
+                .filter(|entry| entry.deleted_at.is_none())
+                .ok_or(StoreError::NotFound(thread_id))?;
+            if entry.running.is_some() {
+                return Ok(RewindOutcome::Busy);
+            }
+            let Some(to_seq) = entry
+                .items
+                .iter()
+                .find(|item| item.id == to_item)
+                .and_then(|item| item.seq)
+            else {
+                return Ok(RewindOutcome::ItemNotFound);
+            };
+
+            let before = entry.items.len();
+            entry
+                .items
+                .retain(|item| item.seq.is_some_and(|seq| seq <= to_seq));
+            let removed_items =
+                u64::try_from(before.saturating_sub(entry.items.len())).unwrap_or(u64::MAX);
+            entry.next_seq = to_seq;
+            entry.updated_at = now();
+            // 截断可能删掉最后一条会话 system：清掉 `skills_hash`，下一回合按
+            // 剩下的"最后一条 system 正文"重新判断是否需要追加（`model` 等
+            // 其它设置原样保留）。与 PG `rewind` 的 `settings - 'skills_hash'` 同义。
+            if let Some(thread) = entry.thread.as_mut() {
+                thread.settings.skills_hash = None;
+            }
+
+            // 已经被截掉的 turn 不能再通过 `latest_run` 暴露给 retry：
+            // 与 PG 的 `update runs … turn_id = null` 同义（run 行保留）。
+            let remaining_turns: std::collections::HashSet<TurnId> =
+                entry.items.iter().map(|item| item.turn_id).collect();
+            for run in &mut entry.runs {
+                if run
+                    .turn_id
+                    .is_some_and(|turn_id| !remaining_turns.contains(&turn_id))
+                {
+                    run.turn_id = None;
+                }
+            }
+
+            // 内存实现的历史投影里也保留 turns：截掉的 turn 不应再出现在
+            // `StoredThread.turns`（PG 本来就不返回 turns）。
+            entry
+                .turns
+                .retain(|turn| remaining_turns.contains(&turn.id));
+
+            (
+                entry.owner.clone().unwrap_or_default(),
+                to_seq,
+                removed_items,
+            )
+        };
+
+        self.rewinds
+            .lock()
+            .expect("rewind 审计锁未被毒化")
+            .push(MemoryRewind {
+                thread_id,
+                user_id: owner,
+                to_item_id: to_item,
+                to_seq,
+                removed_items,
+            });
+        Ok(RewindOutcome::Rewound {
+            to_seq,
+            removed_items,
         })
     }
 }
@@ -992,5 +1394,58 @@ mod seq_tests {
             .await
             .unwrap();
         assert!(store.begin_run(thread_id, RunId::now()).await.is_ok());
+    }
+
+    /// issue #92：`add_skills_loaded` 是**合并**写——只动 `skills_loaded`，
+    /// 其它设置原样保留；重复读去重（大小写不敏感）。
+    #[tokio::test]
+    async fn add_skills_loaded_merges_and_keeps_other_settings() {
+        let store = MemoryThreadStore::new();
+        let thread_id = ThreadId::now();
+        let settings = ThreadSettings {
+            model: Some("m1".to_owned()),
+            skills_hash: Some("sha256:abc".to_owned()),
+            subagents_allowed: Some(true),
+            ..ThreadSettings::default()
+        };
+        store
+            .create(
+                Thread {
+                    settings,
+                    ..thread(thread_id)
+                },
+                "u1",
+            )
+            .await
+            .unwrap();
+
+        store
+            .add_skills_loaded(thread_id, &["Market-Watch".to_owned()])
+            .await
+            .unwrap();
+        // 同一个技能换大小写再读一次：不重复记录；新技能追加。
+        store
+            .add_skills_loaded(thread_id, &["market-watch".to_owned(), "review".to_owned()])
+            .await
+            .unwrap();
+        // 空列表 = 无操作。
+        store.add_skills_loaded(thread_id, &[]).await.unwrap();
+
+        let stored = store.load(thread_id).await.unwrap().thread.unwrap();
+        assert_eq!(
+            stored.settings.skills_loaded,
+            vec!["Market-Watch".to_owned(), "review".to_owned()],
+            "重复读去重、首次记录的写法保留"
+        );
+        assert_eq!(stored.settings.model.as_deref(), Some("m1"));
+        assert_eq!(stored.settings.skills_hash.as_deref(), Some("sha256:abc"));
+        assert_eq!(stored.settings.subagents_allowed, Some(true));
+
+        // 线程不存在：非空写入返回 NotFound（调用方只记日志）。
+        let err = store
+            .add_skills_loaded(ThreadId::now(), &["review".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound(_)));
     }
 }

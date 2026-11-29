@@ -39,6 +39,11 @@
 //!   `roostbot-api::routes::features`。
 
 pub mod cache;
+// 东财 clist（全市场 / 板块列表）的纯解析与聚合（ADR 0019 的 A 股聚合端点）。
+pub mod clist;
+// 组合风险（年化波动 / 最大回撤 / Sharpe / Beta / 集中度 / 相关矩阵）：
+// 纯函数、无 IO（ADR 0019 §5 / #172）。
+pub mod combo_risk;
 pub mod eastmoney;
 pub mod error;
 // 技术指标（纯函数、无 IO）：MA/EMA/MACD/KDJ/RSI/BOLL/ATR/OBV + 量比 / 换手率 /
@@ -47,6 +52,9 @@ pub mod indicators;
 pub mod multisource;
 pub mod panels;
 pub mod parse;
+// 东财 push2ex（涨停 / 跌停 / 炸板 / 昨日涨停池、盘口异动）的客户端与解析
+// （ADR 0030 的 P1-A）。
+pub mod push2ex;
 pub mod quote;
 pub mod secid;
 pub mod sina;
@@ -54,11 +62,16 @@ pub(crate) mod symbols;
 pub mod tencent;
 pub mod transport;
 
+pub use clist::{RankField, RankOrder, SectorKind};
 pub use eastmoney::{EastmoneyConfig, EastmoneyProvider, ProviderHealth};
 pub use error::MarketError;
 pub use multisource::{
     BreakerConfig, ChainConfig, CircuitBreaker, QuoteAdapter, QuoteSourceKind, SOURCES_ENV,
     SourceChain, SourceHealth, default_source_order, parse_source_order,
+};
+pub use push2ex::{
+    ClockFn, DEFAULT_UNUSUAL_LIMIT, LimitPoolKind, MAX_UNUSUAL_LIMIT, Push2exClient, Push2exConfig,
+    UnusualKind,
 };
 pub use quote::{Quote, QuoteBatch};
 pub use secid::SecId;
@@ -244,4 +257,95 @@ pub trait MarketProvider: Send + Sync + std::fmt::Debug {
         from: Option<&str>,
         to: Option<&str>,
     ) -> Result<Value, MarketError>;
+
+    // -------------------------------------------------------------- A 股聚合
+    //
+    // ADR 0019 的四个 `/market-data/ashare/*` 端点。默认实现是"该数据源
+    // 不提供此能力"（API 501），只有东财（及其源链的 primary）实现真正的
+    // 聚合；测试注入的假 provider 可以只实现 MarketProvider 的其它方法。
+    //
+    // 返回值就是端点响应体（`{as_of, stale, source, ...}`），不走代理层的
+    // `{data, …}` 信封：聚合结果本身就是前端读的对象。
+
+    /// 全市场涨跌分布：`{total, up, down, flat, limit_up, limit_down,
+    /// temperature, distribution, as_of, stale, source}`。
+    async fn ashare_breadth(&self) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 全市场排行：`{field, order, items, as_of, stale, source}`。
+    async fn ashare_rank(
+        &self,
+        _field: RankField,
+        _order: RankOrder,
+        _limit: usize,
+    ) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 行业 / 概念板块：`{kind, items, as_of, stale, source}`。
+    async fn ashare_sectors(&self, _kind: SectorKind, _limit: usize) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 放量榜：`{days, items, as_of, stale, source}`。
+    async fn ashare_volume_surge(&self, _days: u32, _limit: usize) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    // ------------------------------------------------------- A 股 push2ex（P1-A）
+    //
+    // ADR 0030 的涨停池 / 盘口异动。和上面的聚合一样返回**扁平**响应体
+    // （`{as_of, stale, source, …}`，不套 `{data, …}` 信封），因为响应体本身
+    // 就是前端读的对象。`kind` / 类型的查询参数解析与 400 校验在 API 层。
+
+    /// 涨停 / 跌停 / 炸板池：`{as_of, stale, source, kind, date, requested_date,
+    /// count, items}`。`kind` 只接受 [`LimitPoolKind::Up`] / `Down` / `Broken`
+    /// （[`LimitPoolKind::Previous`] 是内部值，传进来按 [`MarketError::Invalid`] 处理）。
+    async fn ashare_limit_pools(&self, _kind: LimitPoolKind) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 昨日涨停池（含今日表现）：`{as_of, stale, source, kind:"previous", date,
+    /// requested_date, count, items}`。
+    ///
+    /// **只给情绪指标用，不是对外端点**：API 不暴露这条路径，别直接返回给前端。
+    async fn ashare_yesterday_limit_up_pool(&self) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 盘口异动：`{as_of, stale, source, types, count, items}`；`kinds` 为空 =
+    /// 全部类型。`limit` 的合法性（1..=200）由 API 层校验。
+    async fn ashare_unusual(
+        &self,
+        _kinds: &[UnusualKind],
+        _limit: usize,
+    ) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+
+    /// 组合风险：`{window, benchmark, weights, items, portfolio, concentration,
+    /// matrix, as_of, stale, source}`（ADR 0019 §5）。
+    ///
+    /// `weights` 是调用方校验并归一化后的权重；对齐后历史不足
+    /// [`combo_risk::MIN_HISTORY_DAYS`] 时返回
+    /// [`MarketError::InsufficientHistory`]（API 层 → 422）。
+    async fn ashare_combo_risk(
+        &self,
+        _symbols: &[String],
+        _weights: &[f64],
+        _days: u32,
+        _benchmark: &str,
+    ) -> Result<Value, MarketError> {
+        Err(ashare_unavailable())
+    }
+}
+
+/// 数据源没有 A 股聚合能力时的稳定错误（API → 501 + `ashare_unavailable`）。
+#[must_use]
+pub fn ashare_unavailable() -> MarketError {
+    MarketError::Unavailable {
+        code: "ashare_unavailable",
+        message: "该数据源不提供 A 股全市场聚合数据".to_owned(),
+    }
 }

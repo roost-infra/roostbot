@@ -3,7 +3,13 @@
  * The knowledge / room / bot readers: each tool's two payload shapes, and the
  * preview fallback that carries no rows.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// This module graph reaches the bars client, which loads `@/lib/supabase` and
+// with it @supabase/realtime-js; that reads `window` at import and cannot load
+// under a node environment. These tests cover pure readers, so the browser-only
+// client is stubbed out rather than the pragma being dropped.
+vi.mock('@/lib/supabase', () => ({ supabase: null }));
 import {
   readBots,
   readKnowledgeNote,

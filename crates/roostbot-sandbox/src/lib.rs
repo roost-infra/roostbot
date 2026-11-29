@@ -21,17 +21,24 @@ pub mod docker;
 /// 只在测试里用，生产路径不要引用。
 pub mod fake_http;
 pub mod local;
+pub mod snapshot;
+pub mod ssh;
+
+mod observability;
 
 use std::collections::BTreeMap;
 use std::env;
 use std::sync::Arc;
 
+use roostbot_telemetry::Telemetry;
 use thiserror::Error;
+
+use crate::observability::{Observation, ObservedProvider};
 
 pub use daytona::{DEFAULT_SANDBOX_ROOT, ROOT_ENV, sandbox_workspace_path};
 pub use desktop::{
-    DesktopError, DesktopInput, DesktopRegistry, DesktopRuntime, DesktopStatus, MouseButton,
-    desktop_runtime_from_env,
+    DEFAULT_DESKTOP_PORT, DESKTOP_PORT_ENV, DesktopError, DesktopInput, DesktopRegistry,
+    DesktopRuntime, DesktopStatus, MouseButton, desktop_runtime_from_env,
 };
 pub use local::allow_local_exec_from_env;
 pub use roostbot_exec::{
@@ -39,6 +46,10 @@ pub use roostbot_exec::{
     SandboxFailureKind, SandboxHandle, SandboxProvider, SandboxProviderKind, SandboxSpec,
     SandboxState, classify_exec_error,
 };
+pub use snapshot::{
+    ImageRecipe, SandboxTier, TierResources, V1_RECIPE, default_snapshot_name, image_identity,
+};
+pub use ssh::{SshProvider, SshSettings};
 
 /// 默认镜像。真部署要换成带 runner 的工作区镜像（见 `docs/design/sandbox-providers.md`）。
 pub const DEFAULT_IMAGE: &str = "debian:bookworm-slim";
@@ -74,6 +85,8 @@ pub struct SandboxSettings {
     pub provider: String,
     pub docker: DockerSettings,
     pub daytona: DaytonaSettings,
+    /// 用户自己的机器（issue #76）。host 为空 = 未配置。
+    pub ssh: SshSettings,
     /// 本机执行的**总开关**，默认关。只给自托管/开发用。
     pub allow_local_exec: bool,
 }
@@ -97,11 +110,38 @@ pub struct DaytonaSettings {
     pub snapshot: Option<String>,
     /// Daytona target（region）。
     pub target: Option<String>,
+    /// `ROOSTBOT_DAYTONA_TIER`：standard / performance / max。
+    /// 一档一份 snapshot；资源只在 snapshot 里定（hosted Daytona 不能 resize）。
+    pub tier: Option<SandboxTier>,
     /// 沙箱里工作区的根目录（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
     ///
     /// 宿主工作区 `…/workspaces/<owner>/<dir>` 会被映射到这里（`<root>/<dir>`）；
     /// 容器里没有宿主路径，见 `docs/design/sandbox-providers.md` §9。
     pub root: String,
+    /// 桌面 VNC 端口（`ROOSTBOT_DAYTONA_DESKTOP_PORT`，默认 6080）。
+    ///
+    /// `None` = 不声明桌面能力。预览走 Daytona 控制面的端口预览端点；
+    /// toolbox 没有 `/computeruse/preview` 路由（#146）。
+    pub desktop_port: Option<u16>,
+    /// `ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST`：创建时放行的域名（逗号分隔 →
+    /// `domainAllowList`，issue #156）。`None` = 不发送字段（旧行为）。
+    ///
+    /// 只有部分 Daytona 计划允许；受限 tier 会 400，原文上报不吞。
+    pub domain_allowlist: Option<String>,
+    /// `ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST`：创建时放行的 CIDR（逗号分隔 →
+    /// `networkAllowList`，issue #156）。`None` = 不发送字段（旧行为）。
+    pub network_allowlist: Option<String>,
+}
+
+impl DaytonaSettings {
+    /// 把两个原始 env 值并进设置（`from_env` 与单测共用，避免测试里改进程环境：
+    /// edition 2024 的 `set_var` 是 `unsafe`，本 crate `unsafe_code = "forbid"`）。
+    ///
+    /// 空白 / 只有逗号 → `None`，即**不发送**白名单字段（旧行为）。
+    fn apply_allowlist_env(&mut self, domain: Option<&str>, network: Option<&str>) {
+        self.domain_allowlist = daytona::normalize_allowlist(domain);
+        self.network_allowlist = daytona::normalize_allowlist(network);
+    }
 }
 
 impl Default for SandboxSettings {
@@ -114,12 +154,17 @@ impl Default for SandboxSettings {
                 cpus: None,
                 memory_mb: None,
             },
+            ssh: SshSettings::default(),
             daytona: DaytonaSettings {
                 api_key: String::new(),
                 base_url: DEFAULT_DAYTONA_BASE_URL.to_owned(),
                 snapshot: None,
                 target: None,
+                tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
+                desktop_port: Some(desktop::DEFAULT_DESKTOP_PORT),
+                domain_allowlist: None,
+                network_allowlist: None,
             },
             allow_local_exec: false,
         }
@@ -170,11 +215,39 @@ impl SandboxSettings {
         if let Some(value) = non_empty("ROOSTBOT_DAYTONA_TARGET") {
             settings.daytona.target = Some(value);
         }
+        if let Some(value) = non_empty("ROOSTBOT_DAYTONA_TIER") {
+            if let Ok(tier) = value.parse::<SandboxTier>() {
+                settings.daytona.tier = Some(tier);
+            } else {
+                tracing::warn!(
+                    value,
+                    "未知的 ROOSTBOT_DAYTONA_TIER（standard/performance/max），忽略"
+                );
+            }
+        }
         if let Some(value) = non_empty(ROOT_ENV) {
             value
                 .trim_end_matches('/')
                 .clone_into(&mut settings.daytona.root);
         }
+        // 桌面端口：空白显式关闭桌面（`transports()` 返回空）；非法值告警后保留默认。
+        match std::env::var(desktop::DESKTOP_PORT_ENV) {
+            Ok(value) if value.trim().is_empty() => settings.daytona.desktop_port = None,
+            Ok(value) => match value.trim().parse::<u16>() {
+                Ok(port) if port > 0 => settings.daytona.desktop_port = Some(port),
+                _ => tracing::warn!(
+                    value,
+                    "非法的 ROOSTBOT_DAYTONA_DESKTOP_PORT（1..=65535），忽略"
+                ),
+            },
+            Err(_) => {}
+        }
+        // 网络白名单（issue #156）：空白 / 只有逗号 = 不发送，保持旧行为。
+        settings.daytona.apply_allowlist_env(
+            non_empty(daytona::DOMAIN_ALLOWLIST_ENV).as_deref(),
+            non_empty(daytona::NETWORK_ALLOWLIST_ENV).as_deref(),
+        );
+        settings.ssh = SshSettings::from_env();
         settings.allow_local_exec = matches!(
             non_empty("ROOSTBOT_ALLOW_LOCAL_EXEC").as_deref(),
             Some("1" | "true" | "TRUE" | "yes")
@@ -230,6 +303,8 @@ fn binary_on_path(binary: &str) -> bool {
 pub struct ProviderRegistry {
     default: Arc<dyn SandboxProvider>,
     providers: BTreeMap<SandboxProviderKind, Arc<dyn SandboxProvider>>,
+    /// `with_telemetry` 之后各 provider 外面包的观测层状态；`None` = 未接入（全 no-op）。
+    observation: Option<Arc<Observation>>,
 }
 
 impl ProviderRegistry {
@@ -262,7 +337,12 @@ impl ProviderRegistry {
                 )
                 .with_snapshot(settings.daytona.snapshot.clone())
                 .with_target(settings.daytona.target.clone())
-                .with_root(settings.daytona.root.clone()),
+                .with_tier(settings.daytona.tier)
+                .with_root(settings.daytona.root.clone())
+                .with_allowlist(daytona::NetworkAllowlist::from_raw(
+                    settings.daytona.domain_allowlist.as_deref(),
+                    settings.daytona.network_allowlist.as_deref(),
+                )),
             );
             providers.insert(SandboxProviderKind::Daytona, daytona);
         }
@@ -270,6 +350,12 @@ impl ProviderRegistry {
         if settings.allow_local_exec {
             let local: Arc<dyn SandboxProvider> = Arc::new(local::LocalProvider::enabled());
             providers.insert(SandboxProviderKind::Local, local);
+        }
+
+        if settings.ssh.configured() {
+            let ssh: Arc<dyn SandboxProvider> =
+                Arc::new(ssh::SshProvider::new(settings.ssh.clone()));
+            providers.insert(SandboxProviderKind::Ssh, ssh);
         }
 
         // 被选中的那个必须真的能构造：缺配置就在启动时报错。
@@ -296,7 +382,13 @@ impl ProviderRegistry {
                     missing: "docker CLI 不在 PATH（或 ROOSTBOT_DOCKER_BIN 指向的文件不存在）",
                 });
             }
-            SandboxProviderKind::E2b | SandboxProviderKind::Ssh => {
+            SandboxProviderKind::Ssh if !providers.contains_key(&SandboxProviderKind::Ssh) => {
+                return Err(RegistryError::MissingConfig {
+                    provider: "ssh",
+                    missing: "ROOSTBOT_SSH_HOST",
+                });
+            }
+            SandboxProviderKind::E2b => {
                 return Err(RegistryError::NotImplemented(requested));
             }
             _ => {}
@@ -306,7 +398,44 @@ impl ProviderRegistry {
             .get(&requested)
             .cloned()
             .ok_or(RegistryError::NotImplemented(requested))?;
-        Ok(Self { default, providers })
+        Ok(Self {
+            default,
+            providers,
+            observation: None,
+        })
+    }
+
+    /// 接入指标句柄：给注册表里每个 provider 包一层可观测装饰器。
+    ///
+    /// 打点内容见 [`crate::observability`]：`sandbox_acquire_seconds`、
+    /// `sandbox_leases_active`、`sandbox_errors_total`，以及执行面的
+    /// `sandbox.exec` span。默认（不调用本方法 / [`Telemetry::disabled`]）全部 no-op。
+    ///
+    /// 生产接线点：`apps/server` 的 `ProviderRegistry::from_settings(..)?.with_telemetry(..)`。
+    /// 幂等：重复调用返回已装饰的注册表，不会套两层 span/指标。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        if self.observation.is_some() {
+            return self;
+        }
+        let observation = Arc::new(Observation::new(telemetry));
+        // 注意：`default` 与 `providers` 里的同一个 provider 是两个 Arc（from_settings
+        // 先 insert 再 clone），所以先包 map、再从 map 取包装后的 default。
+        self.providers = self
+            .providers
+            .into_iter()
+            .map(|(kind, provider)| {
+                let observed: Arc<dyn SandboxProvider> =
+                    Arc::new(ObservedProvider::new(provider, Arc::clone(&observation)));
+                (kind, observed)
+            })
+            .collect();
+        let default_kind = self.default.kind();
+        if let Some(default) = self.providers.get(&default_kind).cloned() {
+            self.default = default;
+        }
+        self.observation = Some(observation);
+        self
     }
 
     /// 配置里选中的那个 provider。控制面只调它。
@@ -408,10 +537,69 @@ mod tests {
                 base_url: "http://127.0.0.1:1".to_owned(),
                 snapshot: None,
                 target: None,
+                tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
+                desktop_port: Some(DEFAULT_DESKTOP_PORT),
+                domain_allowlist: None,
+                network_allowlist: None,
             },
             ..SandboxSettings::default()
         }
+    }
+
+    /// issue #156：两个 env 值 → `DaytonaSettings`（逗号归一化；空白 = 不发送）。
+    #[test]
+    fn daytona_allowlist_env_parses_into_settings() {
+        let mut daytona = SandboxSettings::default().daytona;
+        daytona.apply_allowlist_env(
+            Some(" ptc.example.test , api.example.com "),
+            Some("203.0.113.0/24, 10.0.0.0/8"),
+        );
+        assert_eq!(
+            daytona.domain_allowlist.as_deref(),
+            Some("ptc.example.test,api.example.com")
+        );
+        assert_eq!(
+            daytona.network_allowlist.as_deref(),
+            Some("203.0.113.0/24,10.0.0.0/8")
+        );
+
+        // 空白 / 只有逗号 = 不发送（旧行为）。
+        daytona.apply_allowlist_env(Some(" , "), Some(""));
+        assert_eq!(daytona.domain_allowlist, None);
+        assert_eq!(daytona.network_allowlist, None);
+    }
+
+    /// issue #156：settings → registry → provider → `POST /sandbox` 请求体。
+    #[tokio::test]
+    async fn registry_forwards_the_allowlist_into_the_create_body() {
+        use crate::fake_http::{FakeHttpServer, FakeResponse};
+
+        let server = FakeHttpServer::start(|request| {
+            if request.method == "POST" && request.path_only() == "/sandbox" {
+                FakeResponse::json(201, r#"{"id":"sb-net","state":"started"}"#)
+            } else {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut settings = daytona_settings();
+        settings.daytona.base_url = server.base_url();
+        settings
+            .daytona
+            .apply_allowlist_env(Some("ptc.example.test"), Some("203.0.113.0/24"));
+        let registry = ProviderRegistry::from_settings(&settings).unwrap();
+        registry
+            .default_provider()
+            .create(SandboxSpec::new("ws-allowlist"))
+            .await
+            .unwrap();
+
+        let body = server.last_request().unwrap().json();
+        assert_eq!(body["domainAllowList"], "ptc.example.test");
+        assert_eq!(body["networkAllowList"], "203.0.113.0/24");
     }
 
     #[test]
@@ -429,6 +617,27 @@ mod tests {
             registry.kinds(),
             vec![SandboxProviderKind::Docker, SandboxProviderKind::Daytona]
         );
+    }
+
+    #[test]
+    fn registry_registers_ssh_only_when_host_is_configured() {
+        let mut settings = SandboxSettings {
+            provider: "ssh".to_owned(),
+            ..SandboxSettings::default()
+        };
+        assert_eq!(
+            ProviderRegistry::from_settings(&settings).unwrap_err(),
+            RegistryError::MissingConfig {
+                provider: "ssh",
+                missing: "ROOSTBOT_SSH_HOST",
+            }
+        );
+
+        settings.ssh.host = "example.com".to_owned();
+        settings.ssh.user = "alice".to_owned();
+        let registry = ProviderRegistry::from_settings(&settings).unwrap();
+        assert_eq!(registry.default_provider().kind(), SandboxProviderKind::Ssh);
+        assert!(registry.get(SandboxProviderKind::Ssh).is_some());
     }
 
     #[test]

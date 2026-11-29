@@ -86,10 +86,19 @@ pub enum ToolExposureMode {
 pub const SUMMARY_DESCRIPTION_CHARS: usize = 160;
 
 impl ToolExposureMode {
+    /// 两个层面共用一套词表（ADR 0032 §2.5）：
+    ///
+    /// | 拼写 | 语义 |
+    /// |---|---|
+    /// | `summary` / `compact` | 压成摘要 |
+    /// | `full` / `detailed` | 原样 |
+    ///
+    /// `detailed` 是**插件清单与前端表单里的拼写**（`assets/plugins/*/plugin.json`
+    /// 一直在写它），接受它是为了不让同一份配置在两个层面得到相反的结果。
     fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "summary" => Some(Self::Summary),
-            "full" => Some(Self::Full),
+        match raw.trim() {
+            "summary" | "compact" => Some(Self::Summary),
+            "full" | "detailed" => Some(Self::Full),
             _ => None,
         }
     }
@@ -146,7 +155,9 @@ pub enum PresetError {
     #[error("preset {name} 的 transport 不支持: {transport}（预设只接受 http / sse）")]
     UnknownTransport { name: String, transport: String },
     /// 未知的暴露策略。
-    #[error("preset {name} 的 tool_exposure_mode 未知: {mode}（只支持 summary / full）")]
+    #[error(
+        "preset {name} 的 tool_exposure_mode 未知: {mode}（只支持 summary / compact / full / detailed）"
+    )]
     UnknownExposureMode { name: String, mode: String },
     /// `expose` 没列任何工具 = 这个预设接进来也等于没接。
     #[error("preset {name} 的 expose 为空（至少列一个工具）")]
@@ -996,6 +1007,7 @@ pub async fn register_preset(
 /// 工作区快照）与"没有 vault header"；HTTP 出口与解包复用同一条实现。
 #[derive(Debug)]
 pub struct PresetMcpTool {
+    server: String,
     spec: ToolSpec,
     url: String,
     remote_name: String,
@@ -1005,8 +1017,9 @@ pub struct PresetMcpTool {
 impl PresetMcpTool {
     /// 从注册结果造一个工具。
     #[must_use]
-    pub fn new(url: &str, draft: &PresetToolDraft, requires_approval: bool) -> Self {
+    pub fn new(server: &str, url: &str, draft: &PresetToolDraft, requires_approval: bool) -> Self {
         Self {
+            server: server.to_owned(),
             spec: draft.spec.clone(),
             url: url.to_owned(),
             remote_name: draft.remote_name.clone(),
@@ -1017,6 +1030,10 @@ impl PresetMcpTool {
 
 #[async_trait]
 impl Tool for PresetMcpTool {
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.server)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
@@ -1062,6 +1079,7 @@ pub async fn attach_configured(
     registry: ToolRegistry,
     requires_approval: bool,
     sandbox: Option<&SidecarSandbox>,
+    telemetry: &roostbot_telemetry::Telemetry,
 ) -> ToolRegistry {
     let dir = presets_dir();
     let (presets, errors) = load_presets(&dir);
@@ -1073,7 +1091,8 @@ pub async fn attach_configured(
         );
     }
     let discovery = HttpMcpDiscovery::with_timeout(PRESET_DISCOVERY_TIMEOUT);
-    let registry = attach_presets(registry, &presets, &discovery, requires_approval).await;
+    let registry =
+        attach_presets(registry, &presets, &discovery, requires_approval, telemetry).await;
     attach_sidecar_packs(registry, requires_approval, sandbox).await
 }
 
@@ -1172,6 +1191,7 @@ pub async fn attach_sidecar_packs_with(
                     continue;
                 }
                 let tool = SandboxMcpTool::new(
+                    &pack.name,
                     ToolSpec {
                         name,
                         description: draft.description.clone(),
@@ -1196,11 +1216,16 @@ pub async fn attach_sidecar_packs_with(
 }
 
 /// 把一组已解析的预设接进工具面（测试/自定义目录用）。
+///
+/// `telemetry` 只用于 `mcp_discovery_failures_total{server}`：预设的发现失败是
+/// 每回合装配时的常态错误（端点抖动 / 配置写错），必须能从指标里看见；注意
+/// 这里**不**把「未配置 URL / 能力关闭」算作失败（那是正常降级）。
 pub async fn attach_presets(
     registry: ToolRegistry,
     presets: &[McpPreset],
     discovery: &dyn McpToolDiscovery,
     requires_approval: bool,
+    telemetry: &roostbot_telemetry::Telemetry,
 ) -> ToolRegistry {
     for preset in presets {
         let registration = match register_preset(preset, discovery).await {
@@ -1219,6 +1244,8 @@ pub async fn attach_presets(
                     error = %error,
                     "预设 MCP 不可用；跳过这个 server"
                 );
+                // `server` label 是预设名（配置目录里的有限集合，不是用户输入）。
+                telemetry.mcp_discovery_failure(&preset.name);
                 continue;
             }
         };
@@ -1234,6 +1261,7 @@ pub async fn attach_presets(
                 continue;
             }
             registry.register(Arc::new(PresetMcpTool::new(
+                &registration.preset,
                 &registration.url,
                 draft,
                 requires_approval,
@@ -1828,6 +1856,7 @@ mod tests {
             std::slice::from_ref(&preset),
             &discovery,
             false,
+            &roostbot_telemetry::Telemetry::disabled(),
         )
         .await;
         assert!(
@@ -1852,7 +1881,14 @@ mod tests {
         let preset =
             load_preset_with(&write(&dir, "call.json", &body), |_| None).expect("合法预设");
 
-        let registry = attach_presets(ToolRegistry::new(), &[preset], &discovery(), true).await;
+        let registry = attach_presets(
+            ToolRegistry::new(),
+            &[preset],
+            &discovery(),
+            true,
+            &roostbot_telemetry::Telemetry::disabled(),
+        )
+        .await;
         let surface = registry.surface();
         let names: Vec<&str> = surface
             .specs()
@@ -1904,7 +1940,14 @@ mod tests {
         );
         let preset =
             load_preset_with(&write(&dir, "bad-args.json", &body), |_| None).expect("合法预设");
-        let registry = attach_presets(ToolRegistry::new(), &[preset], &discovery(), false).await;
+        let registry = attach_presets(
+            ToolRegistry::new(),
+            &[preset],
+            &discovery(),
+            false,
+            &roostbot_telemetry::Telemetry::disabled(),
+        )
+        .await;
         let tool = registry
             .get("astock-data__get_a_realtime")
             .expect("工具已注册");
@@ -2054,6 +2097,7 @@ mod tests {
             std::slice::from_ref(&preset),
             &discovery,
             false,
+            &roostbot_telemetry::Telemetry::disabled(),
         )
         .await;
         assert!(registry.surface().specs().is_empty());

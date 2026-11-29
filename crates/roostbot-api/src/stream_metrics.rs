@@ -27,7 +27,7 @@
 //! | 字段 | 来源 | 精度 |
 //! |------|------|------|
 //! | `model_ms` | API 层用 [`TimedModel`] 包住 `Arc<dyn Model>`，逐次累加 `complete` / `stream` 的墙钟 | **精确**（本回合每次模型尝试之和；压缩摘要也计入；引擎重试之间的退避 `sleep` 不计入） |
-//! | `tool_ms` | API 层用 [`TimedTool`] 包住每个工具，累加 `Tool::call` 的墙钟 | **精确到每次调用**（并行工具会重叠计，所以是"累计工具时间"而不是墙钟窗口） |
+//! | `tool_ms` | API 层用 [`TimedTool`] 包住每个工具，累加已返回的 `Tool::call` 的墙钟 | **精确到每次已返回的调用**（并行工具会重叠计，所以是"累计工具时间"而不是墙钟窗口） |
 //! | `persist_ms` | writer 任务用 `Instant` 包住每次批量 `append` | **精确** |
 //! | `first_frame_ms` / `ttft_ms` / `chunk_gap_*` / `chars` | [`HubSink`](crate::conversation) 在每帧 `emit` 时打点 | **帧时间**：这是帧真正离开本进程、进入广播通道的时刻，是 SSE 客户端能观察到的最早时间；它不等于模型内部生成时刻（那需要改 `roostbot-agent`，不在本批白名单里） |
 //! | `total_ms` | `spawn_run` 起跑（≈ POST 校验完成后）到回合终态落库 | 墙钟（含落库与变更流之外的部分） |
@@ -202,6 +202,12 @@ struct Raw {
     /// 正文 delta 的到达偏移（毫秒）。逐帧记录，量级是"一回合的增量数"。
     delta_offsets_ms: Vec<u64>,
     chars: u64,
+    /// 真正进入 `Tool::call` 的工具调用次数（`TimedTool` 每次入口 +1）。
+    ///
+    /// 口径：**进过工具实现**的调用；引擎找不到工具 / 审批拒绝等没走到
+    /// `Tool::call` 的不会计入。计数在 await 之前，所以被超时 / 取消丢弃的调用
+    /// 也会计入（此时只有次数、没有耗时——`tool_ms` 仍只统计跑完的调用）。
+    tool_calls: u64,
     model: Duration,
     tool: Duration,
     persist: Duration,
@@ -223,6 +229,7 @@ impl MetricsRecorder {
                 first_frame: None,
                 delta_offsets_ms: Vec::new(),
                 chars: 0,
+                tool_calls: 0,
                 model: Duration::ZERO,
                 tool: Duration::ZERO,
                 persist: Duration::ZERO,
@@ -257,6 +264,18 @@ impl MetricsRecorder {
     pub fn add_tool_time(&self, elapsed: Duration) {
         let mut raw = self.raw.lock().expect("指标锁未被毒化");
         raw.tool = raw.tool.saturating_add(elapsed);
+    }
+
+    /// 记一次工具调用（`TimedTool` 用）：`Tool::call` 进一次就记一次，失败也算。
+    pub fn record_tool_call(&self) {
+        let mut raw = self.raw.lock().expect("指标锁未被毒化");
+        raw.tool_calls = raw.tool_calls.saturating_add(1);
+    }
+
+    /// 本回合已开始执行的工具调用次数（`turn_tool_calls` 的数据源）。
+    #[must_use]
+    pub fn tool_calls(&self) -> u64 {
+        self.raw.lock().expect("指标锁未被毒化").tool_calls
     }
 
     /// 累加一次批量落库的墙钟（writer 用）。
@@ -392,7 +411,8 @@ impl TimedModel {
         self.telemetry
             .model_duration(&self.model_key, kind, elapsed.as_secs_f64());
         if let Ok(response) = result {
-            let usage = response.usage;
+            // Usage 不是 Copy：这里只读三个计数，借用即可（别把整份用量拷出来）。
+            let usage = &response.usage;
             self.telemetry
                 .model_tokens(&self.model_key, "input", usage.input_tokens);
             self.telemetry
@@ -405,6 +425,19 @@ impl TimedModel {
 
 #[async_trait]
 impl Model for TimedModel {
+    /// 转发真实适配器的模型标签（`model.call` span / `model_retries_total{model}`）。
+    ///
+    /// 不转发的话引擎只能看到默认 `None`，生产回合的模型身份会全部退化成
+    /// `unknown`（CodeRabbit review round 1）。
+    fn label(&self) -> Option<&str> {
+        self.inner.label()
+    }
+
+    /// 多模态能力跟随被包装的适配器（issue #191）。
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let started = Instant::now();
         let result = self.inner.complete(request).await;
@@ -453,6 +486,8 @@ impl Tool for TimedTool {
     }
 
     async fn call(&self, ctx: &ToolCtx, args: serde_json::Value) -> Result<ToolOutput, ToolError> {
+        // 先计数再等：超时或取消会丢弃执行中的 future。
+        self.recorder.record_tool_call();
         let started = Instant::now();
         let result = self.inner.call(ctx, args).await;
         self.recorder.add_tool_time(started.elapsed());
@@ -699,6 +734,19 @@ mod tests {
             metrics.tool_ms >= 15,
             "20ms 的工具调用必须被记进 tool_ms: {metrics:?}"
         );
+        // 失败/成功都算一次；这里只验证装饰器确实在 `Tool::call` 入口记了数。
+        assert_eq!(recorder.tool_calls(), 1, "一次调用只记一次");
+        tool.call(&ctx, serde_json::json!({}))
+            .await
+            .expect("工具成功");
+        assert_eq!(recorder.tool_calls(), 2, "两次调用累计两次");
+
+        // 第一次 poll 已进入工具，随后丢弃 future 来模拟取消。
+        let mut cancelled = tool.call(&ctx, serde_json::json!({}));
+        let mut poll_ctx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(cancelled.as_mut().poll(&mut poll_ctx).is_pending());
+        drop(cancelled);
+        assert_eq!(recorder.tool_calls(), 3, "取消的调用也计入次数");
     }
 
     /// tracing 捕获器：把格式化后的日志写进共享缓冲。

@@ -65,6 +65,13 @@ execute_code 工具
   └ 只把尾部输出 + 产物列表回给模型
 ```
 
+**PTC 文件必须经执行面写入**（`ExecServer::write_file`），控制面**不能**直接
+`tokio::fs::write` 宿主目录：local 的沙箱路径就是宿主路径、docker 靠 bind mount、
+daytona / ssh 由 provider 把工作区路径映射进沙箱。`code.py`、`roostbot_tools.py`、
+`sitecustomize.py` 与 `MPLCONFIGDIR` 目录都走同一条写路径，写进沙箱的路径与 argv
+里的路径由同一对根（宿主工作区根 → 沙箱工作区根）推导。直接写宿主会让所有远端
+provider 的沙箱里看不到当前 run 的 `code.py`（issue #158）。
+
 **每次执行一个新进程**（dsalpha `mcp_client_runtime.py:46` 的原话：
 "each execute_code is a fresh process, NOT a persistent kernel/session"）。
 理由是隔离与可重放：上一个进程的全局状态不会污染下一次。
@@ -165,6 +172,21 @@ PTC 内部**不触发审批**——审批是给"模型直接动手"用的。PTC 
    `publish_artifact`（避免"跑个脚本就多了一堆制品"）；
 4. 输出尾部 + 产物路径作为工具结果回给模型。
 
+### 6.1 v1 限制：远端 provider 不返回产物清单
+
+产物对比用**控制面宿主**上的工作区快照（local 直接是宿主目录、docker 是 bind
+mount，两者与沙箱看到的是同一份文件）。远端 provider（daytona / ssh）的宿主工作区
+**不是**沙箱视角：脚本在沙箱里写的新文件不会出现在宿主快照里。同时
+`ExecServer::FileInfo` 只有 `path` / `size` / `is_dir`，没有 mtime，`server.list`
+也不足以正确判断"修改"。
+
+所以 v1 在检测到执行面把工作区映射到别处（`ExecServer::map_path` 有结果）时
+**返回空产物清单**，不伪造、不报错；`artifacts_truncated` / `artifacts_bytes` 为
+`false` / `0`。这带来的代价是：远端上「未声明 `fs:write:workspace` 却写了文件」
+只能靠**沙箱内 `sitecustomize` 守卫**拦截（进程内 `open` / `os` 审计钩子），
+没有进程外的产物兜底。要补上需要给执行面加 mtime（或让 provider 直接回传产物差），
+见 issue #158 的后续项。
+
 ---
 
 ## 7. 协议（runner 侧）
@@ -209,6 +231,10 @@ Cache-Control: no-store
   与用户 Bearer 无关——沙箱里没有用户会话。
 - **只认本次 surface**：`execute_code` 自己不在可调集合里（防递归），
   `tools_deny` 过滤掉的工具也调不到；每次运行上限 `MAX_RPC_CALLS = 1000`。
+- **控制面回连不是用户网络能力**：`sitecustomize` 的能力守卫只额外放行本次运行的
+  RPC 端点——`ROOSTBOT_RPC_URL` 的 `host:port` 及该域名解析出的地址；没声明
+  `net:<name>` 时脚本连其它地址（含同 host 其它端口）仍然 `capability_denied`。
+  `ROOSTBOT_RPC_URL` 缺省（没有回连通道）时守卫行为不变，只放行回环。
 - **状态码只表达通道层拒绝**：401 token 不认识 / 头体不一致；403 surface 外工具或
   `execute_code` 递归；429 次数超限；400 请求体非法。工具自己失败按 §8 是**结果**
   （200 + `ok:false`）。

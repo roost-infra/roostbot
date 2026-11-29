@@ -40,16 +40,11 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const APPROVAL_TIMEOUT_ENV: &str = "ROOSTBOT_APPROVAL_TIMEOUT_SECS";
 /// 需要人工确认的工具（逗号分隔）。默认只有 `publish_artifact`。
 pub const GUARDED_TOOLS_ENV: &str = "ROOSTBOT_GUARDED_TOOLS";
-/// 默认弹卡的**工具**名单。
-///
-/// 收敛原则（方案 §2/§9）：日常命令与写文件不弹卡，边界交给 sandbox policy；
-/// 只有 `publish_artifact` 这种"跨出工作区 / 生成对外链接"的动作默认要问。
-///
-/// 例外是**本地执行面**：命令直接作用在宿主上、没有隔离边界，所以
-/// [`LOCAL_GUARDED_TOOLS`] 会被加回来（`ROOSTBOT_ALLOW_LOCAL_EXEC=1` 生效时）。
-pub const DEFAULT_GUARDED_TOOLS: &[&str] = &["publish_artifact"];
-/// 本地执行面额外加回的工具（`roostbot-sandbox` 的 local provider 没有隔离）。
-pub const LOCAL_GUARDED_TOOLS: &[&str] = &["run_command", "execute_code"];
+/// 守卫工具的默认集合与解析在 `roostbot-policy`：网关签发 grant 时读同一份，
+/// 不在这里留第二份默认名单。
+pub use roostbot_policy::tools::{
+    DEFAULT_GUARDED_TOOLS, LOCAL_GUARDED_TOOLS, guarded_tools_from_config,
+};
 /// 需要人工确认的**动作分类**（逗号分隔，方案 §2 的 `ROOSTBOT_GUARDED_ACTIONS`）。
 pub const GUARDED_ACTIONS_ENV: &str = "ROOSTBOT_GUARDED_ACTIONS";
 
@@ -99,34 +94,6 @@ fn guarded_tools_override() -> Option<Vec<String>> {
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
-}
-
-/// [`guarded_tools_from_env`] 的纯函数核心（配置 → 集合）。
-///
-/// 抽出来是为了能离线测"沙箱面 vs 本地执行面"的两份集合，不依赖测试进程的
-/// 环境变量（并行测试里改 env 会互相污染）。
-#[must_use]
-pub fn guarded_tools_from_config(configured: Option<&str>, local_exec: bool) -> Vec<String> {
-    let configured: Vec<String> = configured
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !configured.is_empty() {
-        return configured;
-    }
-    let mut tools = DEFAULT_GUARDED_TOOLS
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect::<Vec<_>>();
-    if local_exec {
-        tools.extend(LOCAL_GUARDED_TOOLS.iter().map(|name| (*name).to_owned()));
-    }
-    tools
 }
 
 /// `ROOSTBOT_GUARDED_ACTIONS` 的严格解析（逗号分隔；空 = 默认五个 kind）。

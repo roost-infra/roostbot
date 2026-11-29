@@ -201,6 +201,11 @@ trait 里没有单独的 `start`/`resume` 动词（签名是任务书钉死的�
   `snapshot`、`env`、`name`、`labels`、`cpu`（**整数核**）、`memory`（**GB 整数**）、
   `autoStopInterval`（分钟）。
   → `cpus: 1.5` 走 `ceil()` 成 2；`memory_mb: 1536` 走 `div_ceil(1024)` 成 2 GB。
+  **带 `snapshot` 时不发 `cpu` / `memory`**（#145）：Daytona v0.148.0 的
+  `sandbox.controller.ts:281-291` 在没有 `buildInfo` 时拒绝任何 cpu/gpu/memory/disk；
+  tier 资源烘进 snapshot。两个字段只在最终没有 snapshot 时出现。
+- 网络白名单：`domainAllowList` / `networkAllowList`（**逗号分隔字符串**），只有部分
+  Daytona 计划允许，见 §14（issue #156）。
 - 状态：`SandboxState` 有 25 个值（`models/sandbox_state.py:29-52`），
   我们映射到 5 个；没见过的值按 `Gone`（宁可重建）。
 - 执行响应：`ExecuteResponse{exitCode?, result}`（`daytona_toolbox_api_client/models/execute_response.py:32-33`）。
@@ -400,6 +405,19 @@ provider 层不动，这一节记录**谁在调它、取舍是什么**。代码�
 - **daytona**：显式不实现（Python SDK 的 `get_preview_url` 没有抄写目标），回 501。
 - **local**：宿主端口是用户自己的进程，不是沙箱的，回 501。
 
+**agent 侧入口 `get_preview_url(port, command, title?, path?)`（#184）** 走的是同一条
+能力链，只是发起方从 HTTP 前端变成模型：工具里没有 HTTP 客户端，靠
+`AgentToolDeps` 注入的 `PreviewService` 回到 `roostbot-api`，后者调
+`control::require` → `provider.preview()` → `handle_for` →
+`PreviewProvider::preview_url`，与 `POST …/sandbox/preview-url` 共用同一份解析逻辑
+（两处不各写一遍）。`Ok(None)` / 没有 provider 时工具返回普通工具错误
+`preview URLs are not supported in this deployment`，并把 `preview_url` 制品事件的
+载荷照常发出去（`{type, port, title, command, path?}`）——前端据此知道"面板该显示
+哪个端口"，而不是显示一个假 URL。工具**不启动** `command`：进程由
+`run_command` 负责，`command` 只是回显给用户看"这个面板跑的是什么"。
+没有 `PreviewService` 的部署（例如未配 `ROOSTBOT_SANDBOX_PROVIDER`）根本不注册
+这个工具，模型不会看到一个必然失败的工具。
+
 `packages` 也过 `ExecPolicy`：`Forbidden` → 403 `exec_forbidden`；`Prompt` 视为放行——
 **HTTP 请求本身就是已登录用户的显式动作**（前端点了"安装"），与 agent 自己发起的
 `run_command`（走 `ApprovalGate`）不同。如果 Lead 要求这条也弹审批框，需要把
@@ -454,27 +472,50 @@ daytona 覆盖它。
 - 跳过 `.git` / `node_modules` / `target` / `.agents`；
 - 跳过大于 8 MiB 的单个文件，单次同步上限 2000 个文件 / 64 MiB；
 - 二进制按原字节上传；
-- **按沙箱 id 去重**：同一进程里同一沙箱只上传一次；上传失败会把 id 从已同步
-  集合里删掉，下个回合的 `create` 重试。
+- **已初始化的沙箱在复用/唤醒（含控制面重启后的第一次 `create`）时不重传**
+  （issue #174）：否则会用宿主旧副本覆盖沙箱里新写的内容。只有**未完成初始化**的
+  沙箱（有 `seed-pending` 标记、或没有任何标记且工作区为空）才会补种——补种是恢复
+  中断的初始化，不是常规的宿主修改同步；
+- **初始化状态持久化在沙箱里**（issue #174 第 2/3 轮评审）：开始上传前写
+  `.roostbot/.seed-<sandbox-id>-pending`，完整成功后写 `.roostbot/.seed-<id>-done`；
+  复用沙箱时先看 `done`，没有则看 `pending`/根目录是否为空，只有明确"没种完/
+  空的"才补种。路径带 sandbox id 是为了与用户工作区隔离（宿主种子不可能预置同名
+  文件）。这样控制面重启、上传失败且销毁失败、create 后崩溃都不会把空/半成品
+  沙箱当权威。
+- 种子上传失败会**销毁刚建的沙箱**（best effort）并把错误上报；销毁失败也不要紧，
+  `pending` 标记会让下次 `create` 继续补种。
+- 超过种子上限（单文件 8 MiB / 2000 个文件 / 64 MiB）的文件**不会被静默丢弃**：
+  逐条（最多 2000 条，超出部分给汇总行）写进沙箱 `.roostbot/.seed-<id>-skipped.txt` 并记
+  error 日志；读不到的目录/文件也逐条记入清单，清单都写不下去时种子按失败处理、
+  不写 `done`。这些文件在沙箱权威下
+  仍不可见（宿主副本还在），完整迁移要等流式上传，见 §15「已知限制」。
 
 如果映射后的 `cwd` / 写文件的父目录在沙箱里还不存在，执行器先发一次
 `mkdir -p -- <dir>`（同一目录只发一次），再发真正的命令。
 
 ### 文件工具
 
-daytona 回合里，`read_file` / `write_file` / `list_dir` 的默认后端从宿主
-`LocalFs` 换成 `roostbot_tools::SandboxFs`：相对路径先做与 `cwd` **同一个**映射，
-再走 [`ExecServer`] 的 `read_file` / `write_file` / `list`。`.agents/*` 挂载点仍
-指向宿主（记忆/技能是控制面的数据，不进沙箱）。docker / local 不变。
+daytona 回合里，`read_file` / `write_file` / `edit_file` / `grep` / `list_dir` 的
+默认后端从宿主 `LocalFs` 换成 `roostbot_tools::SandboxFs`：相对路径先做与 `cwd`
+**同一个**映射，再走 [`ExecServer`] 的 `read_file` / `write_file` / `list`。
+`edit_file` / `grep` 的算法是 `FileSystem` trait 的默认方法，`SandboxFs` 只覆盖
+`read_whole_file`，所以匹配、glob、截断规则与本地完全一致（见
+`docs/design/file-tools.md`）。`.agents/*` 挂载点仍指向宿主（记忆/技能是控制面的
+数据，不进沙箱）。docker / local 不变。
+
+**HTTP 文件面用同一个默认后端**（issue #174，见 §15）：文件面板的列表 / 读 /
+写 / 删 / 单次上传与回合文件工具共用 `workspace_composite_fs` 选出的
+`SandboxFs`，所以"agent 刚写的文件"在面板里立刻可见，用户通过 HTTP 上传的文件
+下一回合也读得到。
 
 ### 已知限制
 
 1. **只做上行，不做回传**：回合结束不把沙箱里的新文件下载回宿主（TODO：
    `/files/bulk-download` + 冲突策略）。因此 HTTP 文件面 / 制品 / PTC 产物对比
    暂时看不到 agent 在 daytona 沙箱里新写的文件。
-2. **`execute_code`（PTC）** 仍然把 `code.py` / SDK 写到宿主工作区后按沙箱路径
-   执行；daytona 上这些文件没有被上传，属于后续工作。`run_command` 与文件工具
-   是本 issue 的范围。
+2. **`execute_code`（PTC）** 的 `code.py` / SDK / `sitecustomize.py` / `MPLCONFIGDIR`
+   已经经执行面（`ExecServer::write_file`）写成沙箱路径，与 argv 用同一份映射
+   （issue #158）；远端 v1 不返回产物清单（见 `docs/contracts/ptc.md` §6.1）。
 3. 同步是"尽力而为的快照"，不是双向同步：宿主在回合中改文件不会实时进沙箱
    （下一次 `create` 且进程内未同步过时才会重传）。
 4. 工作区目录名会做安全字符替换（`a b` → `a_b`）；同一沙箱只装一个工作区，
@@ -494,14 +535,21 @@ daytona 回合里，`read_file` / `write_file` / `list_dir` 的默认后端从�
 `fs::sandbox` 测试断言 `write_file report.md` 实际调用的是
 `/home/workspace/<dir>/report.md`。
 
-## 10. 沙箱镜像（issue #96）
+## 10. 沙箱镜像（issue #96 / #184）
 
 镜像定义在 `deploy/sandbox/Dockerfile`，Docker provider 与 Daytona snapshot 共用：
 
 - `ubuntu:24.04` + Python 3.12 venv（pandas/numpy/scipy/sklearn/matplotlib/plotly/
-  yfinance/openpyxl/python-docx/pypdf/bs4/lxml）+ Node 24 + Playwright 1.64/Chromium。
+  yfinance/openpyxl/python-docx/pypdf/bs4/lxml **+ #184 的
+  python-pptx/pillow/reportlab/pdfplumber/ironcalc**）+ Node 24 + Playwright 1.64/Chromium
+  + npm 全局 `pptxgenjs` / `docx`。
 - 桌面栈：Xvfb / xfce4 / x11vnc / noVNC / websockify / scrot（供 #94）。
-- 用户 `workspace`，`WORKDIR=/home/workspace`；不装 docker engine / libreoffice。
+- **Office 工具链（#184）**：LibreOffice core + writer/calc/impress/draw、poppler-utils、
+  pandoc、qpdf。交付技能的 `render.py` 走 `soffice --headless --convert-to pdf` +
+  `pdftoppm`，`xlsx/scripts/recalc.py` 优先 `ironcalc`、缺了才退回 `soffice`。
+  #96 曾把 libreoffice 记成非目标，翻案理由与代价见
+  `docs/adr/0033-sandbox-office-toolchain-and-skill-attachments.md`。
+- 用户 `workspace`，`WORKDIR=/home/workspace`；**不装 docker engine**。
 - Chrome 策略屏蔽云 metadata 与本机 agent 端口，禁用 WebRTC 非代理 UDP。
 - 归属声明见 `deploy/sandbox/NOTICE`（LangAlpha / Apache-2.0）。
 
@@ -515,12 +563,292 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 默认 `/workspace`（兼容旧部署）。控制面建 spec 与 `run_command` 的默认 cwd
 读同一个变量（`roostbot_tools::workspace_mount_from_env`）。
 
-### 镜像大小与冷启动（待 CI 首次构建后填）
+### 镜像大小与冷启动
 
-| 指标 | v0（公共镜像） | v1（本 recipe） |
+| 指标 | v0（公共镜像） | v1（#96 recipe） | v2（#184 + Office） |
+|---|---|---|---|
+| 镜像体积（未压缩） | 未测 | 未测 | **1834 MiB**（1923565136 B，`docker image inspect`，CI 实测） |
+| 冷启动（docker run → ready） | 未测 | 待 CI 首次构建后记录 | 同 v1（`CMD` 仍是 `sleep infinity`，Office 不常驻）；首次 `soffice` 调用多 1–3 s |
+| Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 | 随体积线性增加，待有账号环境记录 |
+
+v2 的 1834 MiB 是 `sandbox-image` job 在 PR #227 上打出来的实测值
+（`.github/workflows/sandbox-image.yml` 的 "Image size" 步骤写进 step summary）。
+v1（#96）当初没有记录体积，所以**增量只能从构建日志反推**：加进来的 apt 层
+（LibreOffice core/common/writer/calc/impress/draw + 四种字体）在安装时声明
+"After this operation, 1785 MB of additional disk space will be used"，venv 那一层
+多 72.4 MB，npm 两个全局包是十几 MB 量级——都是**安装体积**，落到镜像里会更小
+（共享依赖去重 + 压缩）。要拿到精确增量，需要在 v1 上再跑一次同样的 job。
+
+本机没有 docker daemon / Daytona 凭据，冷启动与 snapshot 耗时**仍未实测**。
+详见 ADR 0033。
+
+## 11. dsalpha provider 能力对照（issue #97）
+
+| 能力 | dsalpha | roostbot 现状 | 状态 |
+|---|---|---|---|
+| snapshot 构建/版本化 | `build_snapshot` + `image_identity` hash + 自动建 | `roostbot-sandbox/src/snapshot.rs`：recipe 规范 JSON 的 SHA-256、`roostbot-<tier>-<hash12>`；REST 建快照脚本在 `deploy/sandbox/daytona-snapshot.sh`（#96） | ✅ P0 |
+| tier 资源（cpu/mem/disk） | `resolve_tier` + 一档一 snapshot | `SandboxTier::{standard,performance,max}` + `TierResources`；`ROOSTBOT_DAYTONA_TIER`，显式 snapshot 优先；资源只烘进 snapshot，**不**进 create body（#145：Daytona 无 `buildInfo` 时拒绝 cpu/gpu/memory/disk）；disk 只用于 snapshot recipe | ✅ P0 |
+| 桌面预览/传输/心跳 | `desktop_transports=("novnc",)`、`desktop_preview`、`desktop_heartbeat` | `DesktopRuntime::{transports,preview,heartbeat}`：`ROOSTBOT_DAYTONA_DESKTOP_PORT`（默认 6080，空白=关闭）配置了端口才声明 `novnc`；`preview` 走控制面 `GET /sandbox/{id}/ports/{port}/signed-preview-url`（**签名 URL，token 内嵌**，iframe 可直接打开；标准 `preview-url` 需要 `x-daytona-preview-token` 头，浏览器设置不了；toolbox 没有 `/computeruse/preview`；404/501 → `Unavailable`，不伪造 URL）；心跳=status；HTTP 暴露留给 #94 | ✅ P0（provider 层） |
+| SSH | `supports_ssh` + `ssh_command` | `roostbot-sandbox/src/ssh.rs`：create/exec/read/write/list；stop/archive/remove/set_auto_stop 明确拒绝 | ✅ 最小闭环（#76） |
+| 长命令会话/日志流 | `create_session/session_execute/open_stream` | 单次 exec；长命令由 API 层 `command_jobs` 交棒 | ❌ 501（provider 会话未实现） |
+| 二进制下载/流式上传 | `download_file_stream` / `upload_files` | `read_file` 文本；上传在 create 时全量 | ❌ 501（未暴露二进制流） |
+| 运行时 env/secrets 更新 | `update_env` / `update_secrets` | env 只在 create 传；密钥走控制面 vault（ADR 0011） | ❌ 501（env 更新未实现） |
+| 指标 | `metrics_since`（cpu/mem/disk） | 无 provider 指标；计费在控制面按回合记账（ADR 0010） | ❌ 501（未实现） |
+| 错误恢复编排 | `recover_from_error` / host rebuild | 只做失败分类（Gone/Transient/HostUnavailable/HostLost） | 部分：分类 ✅，自动重建 ❌（备份见 #43） |
+| 工作区同步 | 增量/按需 | create 时全量 `upload_tree`，进程内只传一次 | 部分：全量 ✅，增量 ❌ |
+| proxy_domain / image_prebuilt / fetch_working_dir | runtime 元信息 | metadata 只保留原始 JSON | ❌ 未暴露 |
+| reqwest 连接复用 | SDK 连接池 | 共享 `reqwest::Client` + 300s 超时 | ✅ |
+
+配置：`ROOSTBOT_DAYTONA_TIER=standard|performance|max`。未知值告警后忽略；
+`ROOSTBOT_DAYTONA_SNAPSHOT` 仍可显式覆盖 tier 派生的 snapshot 名。
+桌面端口：`ROOSTBOT_DAYTONA_DESKTOP_PORT`（默认 6080；空白/非法=不启用桌面预览）。
+
+## 12. SSH / 自有机器 provider（issue #76）
+
+`crates/roostbot-sandbox/src/ssh.rs`。最小闭环：不抄 pi 的守护进程，直接用
+OpenSSH 客户端在远端跑 shell（与 docker provider 的 create/exec/文件语义对齐）。
+
+### 配置
+
+| 变量 | 默认 | 作用 |
 |---|---|---|
-| 压缩大小 | 未测 | 待 CI 构建后记录 |
-| 冷启动（docker run → ready） | 未测 | 待 CI 构建后记录 |
-| Daytona snapshot 创建耗时 | 未测 | 待有账号环境记录 |
+| `ROOSTBOT_SSH_HOST` | 空（未配置） | 远端主机；空白 = 不注册 SSH provider |
+| `ROOSTBOT_SSH_PORT` | `22` | 端口 |
+| `ROOSTBOT_SSH_USER` | 空 | 登录用户 |
+| `ROOSTBOT_SSH_KEY_PATH` | 空（ssh-agent/默认密钥） | 私钥路径 |
+| `ROOSTBOT_SSH_KNOWN_HOSTS` | OpenSSH 默认 | known_hosts 文件 |
+| `ROOSTBOT_SSH_ROOT` | `/home/<user>/roostbot-workspaces`（无 user 时 `/tmp/...`） | 远端工作区根 |
+| `ROOSTBOT_SSH_INSECURE` | 关 | **仅测试**：关闭 host key 校验 |
 
-本机没有 docker daemon / Daytona 凭据，以上三项**未实测**。
+### 路径与文件
+
+- `create` 把 `SandboxSpec.mounts[0].0` 的目录名映射到
+  `<ROOSTBOT_SSH_ROOT>/<dir>`，只在远端 `mkdir -p`；重复 create 幂等。
+- **不做文件同步**：宿主已有文件不会自动上传，也不会自动下载。远端新写的文件
+  控制面读不到（除非走 SSH 的 `read_file`/`list`）。需要同步时显式用文件工具。
+- `read_file` / `write_file` / `list` 都走 ssh；`list` 依赖远端 GNU `find`
+  （`-printf`），BusyBox 环境需自行提供。
+
+### 能力边界（不假装）
+
+| 能力 | 行为 |
+|---|---|
+| create / state / exec / read / write / list | ✅ |
+| stop / archive / remove | ❌ 返回明确错误：机器归用户所有，不关不删 |
+| set_auto_stop | ❌ `Fatal`（不要让控制面以为有空闲兜底） |
+| desktop / preview / ssh_command | ❌ `DesktopRuntime` 不注册 SSH；`preview()` 为 `None` → 501 |
+| 文件同步 / 增量同步 | ❌ 见上 |
+
+### 安全
+
+- 默认 `BatchMode=yes`（不弹密码、不挂起）、`ConnectTimeout=15`、
+  `StrictHostKeyChecking=accept-new`；known_hosts 可指向受控文件。
+- 只有 `ROOSTBOT_SSH_INSECURE=1` 才用 `StrictHostKeyChecking=no` +
+  `UserKnownHostsFile=/dev/null`（专用测试机；生产禁止）。
+- 远端命令逐项 POSIX 引用（argv / env / cwd），不做字符串拼接。
+- 私钥路径只进 argv，不读内容、不落日志。
+
+### 测试
+
+`ssh.rs` 的单测用假 `ssh` 脚本覆盖 create/state/exec（stdout/exit code）/
+read/write/list 与生命周期拒绝；真实 `ssh localhost` 的端到端在 #74 的
+conformance suite 里用 `ROOSTBOT_TEST_SSH=1` 门控。
+
+## 13. Provider conformance suite（issue #74）
+
+`crates/roostbot-sandbox/tests/conformance.rs`：同一套断言语义跑所有 provider。
+
+| 用例 | 断言 |
+|---|---|
+| create 幂等 | 重复 create 返回同一 handle |
+| state | Ready |
+| exec | stdout / 非零 exit / cwd / 显式 env |
+| 超时 | `sleep 5` + 200ms → `ExecError::Timeout` |
+| 文件 | write → read → list |
+| 路径逃逸 | 策略型 provider 对工作区外写入返回 `Denied` |
+| 能力探测 | `supported_kinds` 含自身；无 preview 就是 `None`（不伪造 URL） |
+
+运行：
+
+```bash
+cargo test -p roostbot-sandbox --test conformance                 # CI：fake 必跑
+ROOSTBOT_TEST_LOCAL=1 cargo test -p roostbot-sandbox --test conformance -- --ignored local
+ROOSTBOT_TEST_DOCKER=1 ROOSTBOT_TEST_DOCKER_IMAGE=alpine:3.20 \
+  cargo test -p roostbot-sandbox --test conformance -- --ignored docker
+ROOSTBOT_TEST_DAYTONA=1 ROOSTBOT_DAYTONA_API_KEY=... \
+  cargo test -p roostbot-sandbox --test conformance -- --ignored daytona
+```
+
+SSH provider 已合并（#76），conformance 用例待补；届时复用同一套 `run_case`，
+gate 用 `ROOSTBOT_TEST_SSH=1`。
+
+## 14. Daytona 网络策略（issue #156）
+
+Daytona 托管的沙箱**默认只放行白名单域名出网**（组织级 "limited network egress"）。
+PTC 的远端回连（`ROOSTBOT_PUBLIC_BASE_URL` → `POST /api/v1/ptc/call`）如果部署在
+`*.trycloudflare.com` 这类临时隧道上，第一次 `urlopen` 就会得到
+`Connection reset by peer` / `URLError`——而这个域名不在 Daytona 的白名单里。
+调用 `POST /api/sandbox/{id}/network-settings` 去补白名单，在受限 tier 上会直接
+`400 Network access is restricted…`。
+
+### tier 限制
+
+| 计划 / tier | 能否自定义白名单 | 表现 |
+|---|---|---|
+| 受限 tier（组织默认 limited egress） | ❌ | 创建时 `POST /sandbox` 带 `domainAllowList` / `networkAllowList` → **400**；`POST /sandbox/{id}/network-settings` 同样 400 |
+| 允许自定义出网的计划 | ✅ | `POST /sandbox` 接受两个字段；沙箱按清单放行 |
+
+判断依据是组织计划，不是代码能预判的。因此 provider **不探测、不降级重试**：请求里
+配了就发，被拒时把 Daytona 的 400 响应体**原文**写进 `ExecError`
+（`daytona HTTP 400: {"message":"Network access is restricted..."}`），让部署方看到
+Daytona 自己的措辞。
+
+### allowlist 配置
+
+两个环境变量，逗号分隔，**空白 = 不发送字段**（旧行为：走 Daytona 默认网络策略）：
+
+| 变量 | 请求字段 | 内容 |
+|---|---|---|
+| `ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST` | `domainAllowList` | 域名，例如 `ptc.example.com,api.example.com` |
+| `ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST` | `networkAllowList` | CIDR，例如 `203.0.113.0/24` |
+
+- 值会在读环境变量时归一化（去空白、丢空项，`a.com, b.com` → `a.com,b.com`）；
+- 两个字段都是 `Option<String>`（`DaytonaSettings`），最终映射到
+  `CreateSandbox.domainAllowList` / `networkAllowList`
+  （`daytona_api_client/models/create_sandbox.py:44-45`，两者都是**逗号分隔字符串**，
+  不是数组）；
+- 白名单只在 `POST /sandbox`（创建）时生效；已经建好的沙箱改不了，改动后要
+  `POST /sandbox/{id}/delete` 重建（或等 `create` 复用/重建的既有语义）。
+
+示例（把 trycloudflare 隧道与它的出口网段都放进来）：
+
+```bash
+export ROOSTBOT_SANDBOX_PROVIDER=daytona
+export ROOSTBOT_DAYTONA_API_KEY=...
+export ROOSTBOT_PUBLIC_BASE_URL=https://ptc-xxxx.trycloudflare.com
+# 只有计划允许时才配；受限 tier 会在 create 时 400
+export ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST=ptc-xxxx.trycloudflare.com
+# 可选：域名解析到的出口网段
+# export ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST=203.0.113.0/24
+```
+
+安全边界：白名单是**部署级**开关，配什么就放什么。只放 PTC 回连域名，不要为了省事
+配成整个公网；临时隧道域名每次重建都会变，重建沙箱后要同步更新。
+
+### 本地开发：用 local / docker，不要开公网回连
+
+本地不需要（也不应该）配 Daytona 白名单：
+
+- `ROOSTBOT_SANDBOX_PROVIDER=local`（`ROOSTBOT_ALLOW_LOCAL_EXEC=1`）或 `docker`：
+  执行面与控制面同宿主，PTC 回连走**回环桥**（`http://127.0.0.1:<port>/call`），
+  不经公网、不受 Daytona 网络策略影响；
+- 不要设 `ROOSTBOT_PUBLIC_BASE_URL`：设了就会切到主 HTTP 路由（远端语义），
+  本地还多绕一圈公网；反过来，远端 provider（daytona）必须设它，否则本次运行
+  直接标记「没有回连通道」（`ROOSTBOT_RPC_REACHABLE=0`，见 `docs/contracts/ptc.md` §7）；
+- 需要复现远端问题时再用 `ROOSTBOT_SANDBOX_PROVIDER=daytona` + 白名单，
+  或直接用 `fake_http` 的单测（不联网）。
+
+### 错误排查
+
+1. **脚本里 `控制面 RPC 失败: <urlopen error ...>`，后面跟着**
+   「远端沙箱可能受 Daytona 网络白名单限制，见 docs/design/sandbox-providers.md」：
+   部署配了 `ROOSTBOT_PUBLIC_BASE_URL`，说明这是远端沙箱；`URLError` 十有八九是
+   出网被挡。检查隧道域名是否在组织白名单里，以及域名的 TLS/HTTP 是否可达。
+   没有这句提示 = 本地 / 同宿主执行面，按普通网络问题查。
+2. **`create` 报 `daytona HTTP 400: ...Network access is restricted...`**：
+   当前计划不支持自定义白名单。要么换成允许自定义出网的计划，要么改用
+   `local` / `docker`（本地开发），或把 PTC 回连地址换成 Daytona 白名单里已有的域名
+   （例如自建反向代理到固定域名）。
+3. **`Connection reset by peer` / `URLError: [Errno 104]`**：白名单缺域名（DNS 能解析
+   但连接被 RST）。注意 `networkAllowList` 是 **CIDR**，写域名不会生效；
+   `domainAllowList` 也不做后缀通配，`example.com` 不等于 `*.example.com`（按 Daytona
+   文档语义填具体主机名）。
+4. **隧道域名变了**：cloudflared quick tunnel 每次重启都换域名。重建沙箱不会更新
+   创建时的 allowlist，改 env 后要删掉旧沙箱（`remove`）再 `create`。
+5. **验证放行**：在沙箱里跑
+   `python3 -c "import urllib.request;print(urllib.request.urlopen('https://<域名>/').status)"`；
+   仍然 RST 就是白名单 / 计划问题，不是 PTC 代码问题。
+
+代码与测试：`crates/roostbot-sandbox/src/daytona.rs` 的 `create_body` /
+`NetworkAllowlist`（带/不带字段、400 原文上报）、`crates/roostbot-tools/src/code_exec.rs`
+的 `_call_control_plane`（`URLError` 提示文案 + 环境变量导出）。
+
+## 15. 工作区权威与 `.agents` 边界（issue #174）
+
+### 结论
+
+远端 provider（当前只有 daytona 有"上行同步 + 路径映射"，见 §9）下，
+**沙箱是工作区的唯一权威**：
+
+| 面 | 默认后端 | 说明 |
+|---|---|---|
+| 回合内文件工具（`read_file` / `write_file` / `edit_file` / `grep` / `list_dir`） | `SandboxFs` | 路径经与 `cwd` 同一套映射 |
+| HTTP 文件面：列表 / 读 / 写 / 删 / 单次上传（`/workspaces/{id}/files...`） | `SandboxFs` | 与回合共用同一个 `workspace_composite_fs` 默认后端 |
+| `.agents/user`、`.agents/workspace`、`.agents/skills` | 宿主 `CompositeFs` 挂载点 | 记忆/技能是控制面数据，**永不进沙箱** |
+| local / docker / 注入执行器（测试、单机） | 宿主 `LocalFs` | 行为不变 |
+
+选择逻辑收敛到两处：`crates/roostbot-api/src/sandbox.rs` 的
+`remote_workspace_authority` 判定"沙箱是否持有工作区内容"，
+`crates/roostbot-api/src/routes/workspaces.rs` 的 `workspace_default_backend`
+据此造默认后端。HTTP 面与回合都调用同一个 `workspace_composite_fs`，不再各自
+拼后端——否则又回到"三套视图"（回合写沙箱 / HTTP 读写宿主 / `.agents` 在宿主）。
+`create` 的上行同步仍然保留，但只是**新沙箱的冷启动种子**：复用/唤醒已有沙箱
+（包括控制面重启后的第一次 `create`）不再上传宿主副本，之后一律以沙箱为准；
+宿主目录不再有回合/HTTP 写入的副本（见 §9）。决策记录见
+`docs/adr/0030-sandbox-workspace-authority.md`。
+
+### `.agents` 边界（不是路径 bug）
+
+`.agents/*` 一直由宿主 `CompositeFs` 挂载，`attach_workspace` 上传时也跳过
+（`UPLOAD_SKIP_DIRS`，`crates/roostbot-sandbox/src/daytona.rs`）。因此在远端
+沙箱的 **shell** 里：
+
+```sh
+ls .agents          # 被 run_command 拦下并提示用文件工具（不再进入沙箱执行）
+```
+
+`run_command` 的 mount_guard 会拒绝带分隔符的 `.agents/**`、**裸引用**
+（`ls .agents`、`cd .agents`）以及**绝对/多级路径里的 `.agents` 目录**
+（`/home/workspace/.agents`、`$PWD/.agents`），提示"记忆在宿主挂载点，请改用
+read_file / write_file / list_dir"。这样模型不会把"沙箱里没有 `.agents`"误读成
+"没有记忆"。
+
+记忆/技能不在沙箱文件系统里：要读它们用**文件工具**（`read_file` /
+`list_dir`，走 CompositeFs 挂载点）或 HTTP 文件面，不要用 `run_command` 去沙箱
+里找。这不是把 `/home/daytona/workspace/home` 多拼了一层——那个映射是对的
+（§9）；如果误判成路径拼接 bug 去"修"成同步，会把用户记忆复制进沙箱。
+
+### 已知限制（本 issue 范围之外）
+
+`ExecServer` 目前只有文本 `read_file` / `write_file` / `list`，没有二进制读取、
+stat 或流式传输。因此 HTTP 面里**仍直接操作宿主目录**的端点在远端 provider 下
+仍以宿主（冷启动种子）为准，沙箱独有/更新过的文件会看不到或看到旧副本：
+
+- `GET /files/download`、`/files/download-url`、`/files/by-token`
+  （流式下载 / 签名下载）；
+- `POST /files/resolve`（路径解析）；
+- `POST /files/uploads/*` 分片上传（大文件）。
+
+**备份 / 恢复**（`/files/backup`、`/files/backup-status`、
+`/files/restore-choice`）在远端 provider 下**明确返回 501**
+`workspace_backup_unsupported`：它们只扫宿主目录，迁就着返回成功会漏掉只存在于
+沙箱的文件（假备份比没有备份更危险，恢复时才发现丢数据）。本地 / docker 行为
+不变。
+
+**大于 8 MiB / 超 2000 文件 / 超 64 MiB 的宿主文件**不会进入冷启动种子：切换后
+它们在沙箱权威下不可见（宿主副本仍在，不是删除）。种子会把跳过清单写进
+`.roostbot/.seed-<id>-skipped.txt` 并记 error 日志；完整迁移需要流式上传（follow-up），
+ADR 0030 已把这条列为已知代价。
+
+路线：给 `ExecServer` 增加二进制 / mtime 接口后把下载、分片上传、备份也迁到
+沙箱。issue #158（PTC `code.py`）是同一类问题的另一个特例，单独处理。
+
+### 验收方式
+
+- 单测：`crates/roostbot-api/src/conversation.rs` 的
+  `turn_file_tools_and_http_file_surface_share_the_sandbox_tree`
+  （回合写 → HTTP 面读到；宿主没有；`.agents` 不进沙箱）。
+- 契约测试：`apps/server/tests/api_workspace_authority.rs`（假 Daytona
+  provider + 内存执行器：HTTP 写/列/读/删/上传都落在沙箱；local 不变）。
+- 真机：daytona 下回合写 `probe.txt` → `GET /files` 立即包含；
+  `PUT /files/write` → 下一回合 `read_file` 读到；`.agents` 仍走宿主。

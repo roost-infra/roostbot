@@ -184,11 +184,35 @@ impl FileSystem for SandboxFs {
                 content.len()
             )));
         }
+        // 平台技能在宿主清单里：沙箱写与本地写同一条拒绝，不因路径映射绕过。
+        if super::is_platform_skill_locked(&self.host_root, rel) {
+            return Err(super::platform_skill_refused(rel));
+        }
         let path = self.resolve(rel)?;
         self.server
             .write_file(&path, content, &self.policy)
             .await
             .map_err(exec_to_tool)
+    }
+
+    async fn read_whole_file(&self, rel: &str) -> Result<String, ToolError> {
+        let path = self.resolve(rel)?;
+        let raw = self
+            .server
+            .read_file(&path, &self.policy)
+            .await
+            .map_err(exec_to_tool)?;
+        if raw.len() > super::MAX_WRITE_BYTES {
+            return Err(ToolError::InvalidArgs(format!(
+                "文件超过 1 MiB 上限，无法整份读取/编辑: {rel}"
+            )));
+        }
+        if raw.contains('\0') {
+            return Err(ToolError::InvalidArgs(format!(
+                "二进制文件不支持文本编辑/搜索: {rel}"
+            )));
+        }
+        Ok(raw)
     }
 
     async fn list_dir(&self, rel: &str, depth: u32) -> Result<ListDirResult, ToolError> {
@@ -239,6 +263,9 @@ impl FileSystem for SandboxFs {
     }
 
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
+        if super::is_platform_skill_locked(&self.host_root, rel) {
+            return Err(super::platform_skill_refused(rel));
+        }
         let path = self.resolve(rel)?;
         // 与服务端同一条规则：文件 `rm -f`，空目录 `rmdir`（非空目录必须由调用方
         // 显式确认；这里不做递归删除）。路径只作为 `$1` 传入，不拼进脚本。
@@ -277,7 +304,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::fs::{ReadFile, WriteFile};
+    use crate::fs::{EditFile, Grep, ReadFile, WriteFile};
 
     /// 记录收到的沙箱路径并回放固定结果的执行器。
     #[derive(Debug, Default)]
@@ -412,5 +439,67 @@ mod tests {
             assert!(matches!(err, ToolError::InvalidArgs(_)), "{rel}: {err:?}");
         }
         assert!(fake.reads.lock().unwrap().is_empty());
+    }
+
+    /// `edit_file` 也走同一套映射：读 `/home/workspace/ws/...`，写回同一个路径。
+    #[tokio::test]
+    async fn edit_file_maps_the_path_and_writes_back() {
+        let fake = Arc::new(FakeSandbox::default());
+        let tool = EditFile::new(fs(Arc::clone(&fake)));
+
+        let output = tool
+            .call(
+                &ctx(),
+                json!({"path": "report.md", "old_string": "line 1", "new_string": "LINE 1"}),
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("已替换 1 处"), "{}", output.content);
+        assert_eq!(
+            *fake.reads.lock().unwrap(),
+            vec!["/home/workspace/ws/report.md".to_owned()]
+        );
+        assert_eq!(
+            *fake.writes.lock().unwrap(),
+            vec![(
+                "/home/workspace/ws/report.md".to_owned(),
+                "LINE 1\nline 2\n".to_owned()
+            )]
+        );
+    }
+
+    /// `grep` 用同一套 list/read 映射，返回的是相对工作区根的 `path:line`。
+    #[tokio::test]
+    async fn grep_maps_paths_and_reports_file_lines() {
+        let fake = Arc::new(FakeSandbox::default());
+        *fake.listing.lock().unwrap() = vec![roostbot_exec::FileInfo {
+            path: "/home/workspace/ws/report.md".to_owned(),
+            size: 12,
+            is_dir: false,
+        }];
+        let tool = Grep::new(fs(Arc::clone(&fake)));
+
+        let output = tool.call(&ctx(), json!({"pattern": "line"})).await.unwrap();
+        assert_eq!(output.content, "report.md:1: line 1\nreport.md:2: line 2");
+        assert_eq!(
+            *fake.reads.lock().unwrap(),
+            vec!["/home/workspace/ws/report.md".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_and_grep_refuse_bad_paths_before_the_server() {
+        let fake = Arc::new(FakeSandbox::default());
+        let fs = fs(Arc::clone(&fake));
+
+        let edit = fs
+            .edit_file("../outside", "a", "b", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(edit, ToolError::InvalidArgs(_)), "{edit:?}");
+        let grep = fs.grep("/etc", "a", None).await.unwrap_err();
+        assert!(matches!(grep, ToolError::InvalidArgs(_)), "{grep:?}");
+        assert!(fake.reads.lock().unwrap().is_empty());
+        assert!(fake.writes.lock().unwrap().is_empty());
     }
 }

@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use roostbot_agent::model::{Model, ModelError};
 use roostbot_providers::{
-    ModelMode, OpenAiCompatConfig, RecordingModel, TranscriptModel, build_model, transcript_name,
-    transcript_path,
+    AnthropicCompatConfig, ModelMode, OpenAiCompatConfig, RecordingModel, TranscriptModel,
+    build_anthropic_model, build_model, transcript_name, transcript_path,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -32,6 +32,15 @@ pub const MODELS_PATH_ENV: &str = "ROOSTBOT_MODELS_PATH";
 
 /// 清单默认文件名。相对路径按**进程工作目录**解析。
 pub const DEFAULT_MODELS_FILE: &str = "models.json";
+
+/// 清单路径：`ROOSTBOT_MODELS_PATH` 优先，否则进程工作目录下的 `models.json`。
+#[must_use]
+pub fn catalog_path() -> std::path::PathBuf {
+    std::env::var(MODELS_PATH_ENV).map_or_else(
+        |_| std::path::PathBuf::from(DEFAULT_MODELS_FILE),
+        std::path::PathBuf::from,
+    )
+}
 
 /// `ROOSTBOT_MODEL_MODE=replay`：模型调用不会离开进程（缺失 transcript 直接失败），
 /// 所以目录解析阶段不需要 provider key。非法取值留给工厂报错。
@@ -58,10 +67,34 @@ pub struct ModelEntry {
     /// 空 = 该模型没有推理档位（前端不渲染选择器）。
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    /// 降级链（issue #187）：这个模型跑不动时依次尝试的 catalog key。
+    ///
+    /// 链**不传递**：候选集合恒等于 `[自己] + 这里列出的 key`，不递归展开候选
+    /// 自己的 `fallbacks`（否则"谁先谁后"取决于遍历顺序，运维看不出来）。
+    /// 同 provider 的候选排前面是配置者的责任（ADR 0031）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
 }
 
 const fn default_visible() -> bool {
     true
+}
+
+/// provider 家族（issue #187）。
+///
+/// 两家协议形状**结构性地不同**（`reasoning`/`thinking` 的字段与语义、工具调用、
+/// usage 字段），所以各有一个适配器，而不是一层"两边都能跑"的字段映射
+/// （见 `crates/roostbot-providers/src/anthropic.rs` 头部注释与 ADR 0031）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// OpenAI 兼容（chat-completions）：DeepSeek / OpenRouter / xAI / Groq / …。
+    ///
+    /// **默认值**：旧清单里不写 `kind` 的 provider 全部落在这里，一个字都不用改。
+    #[default]
+    OpenAiCompat,
+    /// Anthropic 兼容（Messages API）：Claude 直连与自称兼容的网关。
+    AnthropicCompat,
 }
 
 /// provider 连接配置。**只放变量名，不放密钥。**
@@ -70,6 +103,9 @@ pub struct ProviderEntry {
     pub base_url: String,
     /// 保存密钥的环境变量名。
     pub api_key_env: String,
+    /// 适配器家族。缺省 = OpenAI 兼容（旧清单兼容）。
+    #[serde(default)]
+    pub kind: ProviderKind,
 }
 
 /// `models.json` 的根对象。
@@ -110,6 +146,8 @@ pub struct ResolvedModel {
     pub key: String,
     pub display_name: String,
     pub provider: String,
+    /// 该 provider 的适配器家族（决定用哪个 SDK / 协议）。
+    pub kind: ProviderKind,
     pub model_id: String,
     pub tier: u32,
     pub context_window: u32,
@@ -128,6 +166,13 @@ impl std::fmt::Debug for ResolvedModel {
             .field("api_key", &redact(&self.api_key))
             .finish_non_exhaustive()
     }
+}
+
+/// 一条解析好的降级链（issue #187）：`primary` + 可用的候选（按清单顺序）。
+#[derive(Debug, Clone)]
+pub struct ResolvedChain {
+    pub primary: ResolvedModel,
+    pub fallbacks: Vec<ResolvedModel>,
 }
 
 fn redact(secret: &str) -> String {
@@ -178,6 +223,28 @@ impl CatalogError {
 }
 
 impl ModelCatalog {
+    /// 按部署约定加载清单（入口用）：`ROOSTBOT_MODELS_PATH` 优先，否则工作目录下的
+    /// `models.json`。
+    ///
+    /// 与 [`Self::load`] 的区别只有一个，但很关键：**清单无效 = `Err`**，由入口
+    /// （`apps/server`）转成启动失败。issue #187 的验收要求"fallback 指向不存在的
+    /// key → 启动报错"——那条链路只会在主模型 429 的那一刻才被走到，等到那时运维
+    /// 早已不在现场。
+    ///
+    /// 文件缺失 / 为空仍然回退进程内 echo（零配置开发与 `cargo run` 的体验不变）。
+    pub fn load_strict() -> Result<Self, CatalogError> {
+        let path = catalog_path();
+        let catalog = Self::load(&path)?;
+        if catalog.is_empty() {
+            tracing::warn!(
+                path = %path.display(),
+                "模型清单不存在或为空；回退到进程内 echo 模型（零配置开发）"
+            );
+            return Ok(Self::dev_echo());
+        }
+        Ok(catalog)
+    }
+
     /// 从文件加载。**文件不存在**返回空目录（零配置不 panic）；其他 IO / JSON 错误返回
     /// [`CatalogError::Invalid`]。
     pub fn load(path: &Path) -> Result<Self, CatalogError> {
@@ -213,12 +280,14 @@ impl ModelCatalog {
                 visible: true,
                 context_window: 128_000,
                 reasoning_efforts: Vec::new(),
+                fallbacks: Vec::new(),
             }],
             providers: HashMap::from([(
                 LOCAL_PROVIDER.to_owned(),
                 ProviderEntry {
                     base_url: "http://localhost:0".to_owned(),
                     api_key_env: "ROOSTBOT_LOCAL_API_KEY".to_owned(),
+                    kind: ProviderKind::OpenAiCompat,
                 },
             )]),
             default: "echo".to_owned(),
@@ -323,6 +392,7 @@ impl ModelCatalog {
             key: entry.key.clone(),
             display_name: entry.display_name.clone(),
             provider: entry.provider.clone(),
+            kind: provider.kind,
             model_id: entry.model_id.clone(),
             tier: entry.tier,
             context_window: entry.context_window,
@@ -330,6 +400,54 @@ impl ModelCatalog {
             base_url: provider.base_url.clone(),
             api_key,
         })
+    }
+
+    /// 解析出一条**完整降级链**（issue #187）：主模型在前，候选按清单顺序跟上。
+    ///
+    /// 主模型照旧走 [`Self::resolve_for_provider`]（它失败就是原来的 400），
+    /// 候选则**逐条尽力而为**：因为套餐不够 / 密钥没配 / bot 的 provider 约束而被
+    /// 解析掉的候选，跳过并 `warn!`，不让整条链起不来。理由：套餐是用户属性、
+    /// 密钥是部署的临时状态，它们不该让一个本来能跑的回合直接失败；而"候选 key
+    /// 写错了"这种事在启动时已经被 [`Self::validate`] 拒掉了。
+    pub fn resolve_chain(
+        &self,
+        key: &str,
+        plan_tier: u32,
+        provider: Option<&str>,
+    ) -> Result<ResolvedChain, CatalogError> {
+        let primary = self.resolve_for_provider(key, plan_tier, provider)?;
+        let Some(entry) = self
+            .models
+            .iter()
+            .find(|entry| entry.key == key && entry.visible)
+        else {
+            // `resolve_for_provider` 刚成功过，走到这里只可能是清单被并发改过。
+            return Ok(ResolvedChain {
+                primary,
+                fallbacks: Vec::new(),
+            });
+        };
+        let mut fallbacks: Vec<ResolvedModel> = Vec::with_capacity(entry.fallbacks.len());
+        for candidate in &entry.fallbacks {
+            match self.resolve_for_provider(candidate, plan_tier, provider) {
+                Ok(resolved) => {
+                    // 去重：清单里两条边指向同一个候选没有意义，只跑一次。
+                    if resolved.key != primary.key
+                        && !fallbacks.iter().any(|kept| kept.key == resolved.key)
+                    {
+                        fallbacks.push(resolved);
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    model = %key,
+                    candidate = %candidate,
+                    reason = err.reason(),
+                    error = %err,
+                    "降级候选当前不可用，跳过（不影响主模型与其它候选）"
+                ),
+            }
+        }
+        Ok(ResolvedChain { primary, fallbacks })
     }
 
     /// provider 的 key 是否已配置。`local` 永远可用；replay 不需要 key。
@@ -430,6 +548,47 @@ impl ModelCatalog {
                 )));
             }
         }
+        // issue #187：降级链的每条边都必须是**当下存在且可见**的 key。
+        //
+        // 一条指向不存在 key 的链路只会在主模型 429 的那一刻才暴露，那时运维已经
+        // 不在现场了——所以坏链与「default 指向不存在的模型」同罪：**启动失败**。
+        // 自引用 / 重复同理：它们只会让"切了几次"变成不可解释的数字。
+        for entry in &self.models {
+            let mut seen = std::collections::HashSet::with_capacity(entry.fallbacks.len());
+            for fallback in &entry.fallbacks {
+                if fallback == &entry.key {
+                    return Err(CatalogError::Invalid(format!(
+                        "模型 {} 的 fallbacks 指向自己",
+                        entry.key
+                    )));
+                }
+                if !seen.insert(fallback.as_str()) {
+                    return Err(CatalogError::Invalid(format!(
+                        "模型 {} 的 fallbacks 重复: {}",
+                        entry.key, fallback
+                    )));
+                }
+                match self
+                    .models
+                    .iter()
+                    .find(|candidate| &candidate.key == fallback)
+                {
+                    Some(candidate) if candidate.visible => {}
+                    Some(_) => {
+                        return Err(CatalogError::Invalid(format!(
+                            "模型 {} 的 fallbacks 指向不可见的模型: {}",
+                            entry.key, fallback
+                        )));
+                    }
+                    None => {
+                        return Err(CatalogError::Invalid(format!(
+                            "模型 {} 的 fallbacks 指向不存在的模型: {}",
+                            entry.key, fallback
+                        )));
+                    }
+                }
+            }
+        }
         if !self.default.is_empty() {
             let found = self.models.iter().find(|entry| entry.key == self.default);
             match found {
@@ -479,12 +638,28 @@ impl ModelFactory for ProviderModelFactory {
         if resolved.provider == LOCAL_PROVIDER {
             return Ok(Arc::new(EchoModel));
         }
-        let config = OpenAiCompatConfig::new(
-            resolved.base_url.clone(),
-            resolved.api_key.clone(),
-            resolved.model_id.clone(),
-        );
-        let model = build_model(&config)?;
+        // issue #187：按 provider 家族分派到各自的适配器。
+        //
+        // 两家协议形状不同（Anthropic 的 `system` 是顶层字段、思维链是独立的
+        // `thinking` block），共用一层"字段转换"只会在最难定位的地方藏差异。
+        let model = match resolved.kind {
+            ProviderKind::OpenAiCompat => {
+                let config = OpenAiCompatConfig::new(
+                    resolved.base_url.clone(),
+                    resolved.api_key.clone(),
+                    resolved.model_id.clone(),
+                );
+                build_model(&config)?
+            }
+            ProviderKind::AnthropicCompat => {
+                let config = AnthropicCompatConfig::new(
+                    resolved.base_url.clone(),
+                    resolved.api_key.clone(),
+                    resolved.model_id.clone(),
+                );
+                build_anthropic_model(&config)?
+            }
+        };
         if mode == ModelMode::Record {
             let name = transcript_name(&resolved.key);
             return Ok(Arc::new(RecordingModel::from_path(
@@ -653,6 +828,180 @@ mod tests {
             "实际: {err:?}"
         );
         assert_eq!(err.reason(), "provider_unavailable");
+    }
+
+    /// issue #187：带降级链的清单。`backup` 同 provider；`cloud-model` 在另一个
+    /// provider 上且**没有密钥**（解析时按"候选不可用"跳过）。
+    fn chained() -> ModelCatalog {
+        ModelCatalog::from_json(
+            r#"
+            {
+              "default": "primary",
+              "models": [
+                {"key":"primary","display_name":"Primary","provider":"local",
+                 "model_id":"primary","tier":0,"visible":true,
+                 "context_window":128000,"reasoning_efforts":[],
+                 "fallbacks":["backup","cloud-model"]},
+                {"key":"backup","display_name":"Backup","provider":"local",
+                 "model_id":"backup","tier":0,"visible":true,
+                 "context_window":128000,"reasoning_efforts":[]},
+                {"key":"cloud-model","display_name":"Cloud","provider":"cloud",
+                 "model_id":"cloud-model","tier":0,"visible":true,
+                 "context_window":128000,"reasoning_efforts":[]},
+                {"key":"hidden","display_name":"Hidden","provider":"local",
+                 "model_id":"hidden","tier":0,"visible":false,
+                 "context_window":128000,"reasoning_efforts":[]}
+              ],
+              "providers": {
+                "local": {"base_url":"http://localhost:0","api_key_env":"ROOSTBOT_LOCAL_API_KEY"},
+                "cloud": {"base_url":"https://example.invalid/v1","api_key_env":"ROOSTBOT_TEST_KEY_DEFINITELY_NOT_SET"}
+              }
+            }
+            "#,
+        )
+        .expect("测试清单合法")
+    }
+
+    /// 主模型在前、候选按清单顺序；重复的候选只留一次。
+    #[test]
+    fn resolve_chain_keeps_manifest_order_and_dedupes() {
+        let chain = chained()
+            .resolve_chain("primary", 0, None)
+            .expect("主模型可解析");
+        assert_eq!(chain.primary.key, "primary");
+        let keys: Vec<&str> = chain.fallbacks.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["backup"],
+            "没配密钥的候选要跳过，而不是让整条链失败"
+        );
+
+        // 没有 fallbacks 的模型：链只有自己。
+        let solo = chained().resolve_chain("backup", 0, None).expect("解析");
+        assert!(solo.fallbacks.is_empty());
+    }
+
+    /// 主模型的失败语义不变：套餐不够 / provider 约束冲突照旧报错。
+    #[test]
+    fn resolve_chain_keeps_the_primary_error_surface() {
+        assert!(matches!(
+            chained().resolve_chain("primary", 0, Some("cloud")),
+            Err(CatalogError::ProviderUnavailable { .. })
+        ));
+        assert!(matches!(
+            chained().resolve_chain("nope", 0, None),
+            Err(CatalogError::UnknownModel(_))
+        ));
+    }
+
+    /// 坏链 = 加载失败（`apps/server` 启动时就用 `load_strict` 拿到这个错误）。
+    #[test]
+    fn invalid_fallback_edges_are_rejected() {
+        let dangling = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"local","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[],
+             "fallbacks":["missing"]}
+          ],
+          "providers": {"local": {"base_url":"","api_key_env":"X"}}
+        }"#;
+        assert!(
+            ModelCatalog::from_json(dangling).is_err(),
+            "指向不存在的 key 必须报错"
+        );
+
+        let self_ref = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"local","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[],
+             "fallbacks":["a"]}
+          ],
+          "providers": {"local": {"base_url":"","api_key_env":"X"}}
+        }"#;
+        assert!(ModelCatalog::from_json(self_ref).is_err(), "自引用必须报错");
+
+        let duplicate = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"local","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[],
+             "fallbacks":["b","b"]},
+            {"key":"b","display_name":"B","provider":"local","model_id":"b","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"local": {"base_url":"","api_key_env":"X"}}
+        }"#;
+        assert!(
+            ModelCatalog::from_json(duplicate).is_err(),
+            "重复候选必须报错"
+        );
+
+        let invisible = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"local","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[],
+             "fallbacks":["gone"]},
+            {"key":"gone","display_name":"Gone","provider":"local","model_id":"gone","tier":0,
+             "visible":false,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"local": {"base_url":"","api_key_env":"X"}}
+        }"#;
+        assert!(
+            ModelCatalog::from_json(invisible).is_err(),
+            "指向不可见模型必须报错（前端选不到它，链也不该偷偷跑它）"
+        );
+    }
+
+    /// `kind` 决定适配器家族：缺省是 OpenAI 兼容（旧清单不用改一个字）。
+    ///
+    /// 用 `local` provider 断言是为了绕开密钥检查（`local` 不需要 key）；协议形状
+    /// 与 provider 名无关，`kind` 才是唯一开关。
+    #[test]
+    fn provider_kind_defaults_to_openai_and_can_be_anthropic() {
+        let plain = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"local","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"local": {"base_url":"","api_key_env":"X"}}
+        }"#;
+        assert_eq!(
+            ModelCatalog::from_json(plain)
+                .expect("旧清单必须继续合法")
+                .resolve("a")
+                .expect("解析")
+                .kind,
+            ProviderKind::OpenAiCompat,
+            "不写 kind 的旧清单落到 OpenAI 兼容"
+        );
+
+        let claude = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"local","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"local": {"base_url":"https://api.anthropic.com",
+                                  "api_key_env":"X","kind":"anthropic_compat"}}
+        }"#;
+        assert_eq!(
+            ModelCatalog::from_json(claude)
+                .expect("清单合法")
+                .resolve("a")
+                .expect("解析")
+                .kind,
+            ProviderKind::AnthropicCompat
+        );
     }
 
     #[test]

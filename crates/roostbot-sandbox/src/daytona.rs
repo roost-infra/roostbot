@@ -17,7 +17,7 @@
 //! 与 dsalpha 的差别：dsalpha 走 SDK 的 `sandbox.process.exec` 等对象方法；
 //! 这里直接发 HTTP，因此**响应解析也归我们**（[`parse_exec_result`]、[`state_from_value`]）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ use roostbot_policy::SandboxPolicy;
 use serde_json::{Map, Value, json};
 
 use crate::DEFAULT_DAYTONA_BASE_URL;
+use crate::snapshot::{SandboxTier, default_snapshot_name};
 
 /// 沙箱里工作区的默认根目录（dsalpha `src/ptc_agent/core/paths.py:16`：
 /// `DEFAULT_SANDBOX_ROOT = "/home/workspace"`）。
@@ -38,6 +39,12 @@ pub const DEFAULT_SANDBOX_ROOT: &str = "/home/workspace";
 
 /// 覆盖沙箱根目录的环境变量名。
 pub const ROOT_ENV: &str = "ROOSTBOT_DAYTONA_ROOT";
+
+/// 创建沙箱时放行的域名清单（逗号分隔 → `domainAllowList`，issue #156）。
+pub const DOMAIN_ALLOWLIST_ENV: &str = "ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST";
+
+/// 创建沙箱时放行的 CIDR 清单（逗号分隔 → `networkAllowList`，issue #156）。
+pub const NETWORK_ALLOWLIST_ENV: &str = "ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST";
 
 /// 上传宿主工作区时跳过的目录名：版本库 / 依赖 / 构建产物 / 记忆挂载点。
 ///
@@ -53,6 +60,33 @@ const UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_MAX_FILES: usize = 2_000;
 /// 批量上传每个 multipart 请求装多少个文件（toolbox `/files/bulk-upload`）。
 const UPLOAD_BATCH_FILES: usize = 16;
+
+/// 新沙箱初始化状态（写在**沙箱内**工作区根下，跨控制面重启有效）。
+///
+/// 路径形如 `.roostbot/.seed-<sandbox-id>-pending` / `-done`。用 sandbox id
+/// 隔离：宿主种子不可能预置同名文件，避免用户文件被当成"已完成初始化"标记。
+/// 只靠进程内状态不够：控制面重启后无法区分"已初始化"和"上次种到一半"。
+const SEED_MARKER_DIR: &str = ".roostbot";
+/// 跳过清单最多逐条列多少个文件（再多的只记一条汇总，避免清单本身过肥）。
+const UPLOAD_SKIP_REPORT_MAX: usize = 2_000;
+
+/// 沙箱内初始化标记 / 跳过清单的路径：`.roostbot/.seed-<sandbox-id>-<kind>`。
+fn seed_state_path(sandbox_root: &str, sandbox_id: &str, kind: &str) -> String {
+    let id: String = sandbox_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    sandbox_join(
+        sandbox_root,
+        &format!("{SEED_MARKER_DIR}/.seed-{id}-{kind}"),
+    )
+}
 
 /// 宿主工作区根在沙箱里的路径：`<root>/<目录名>`。
 ///
@@ -198,15 +232,105 @@ pub fn sandbox_name(workspace_id: &str) -> String {
     crate::docker::container_name(workspace_id)
 }
 
+/// 把 tier 的默认资源 / 派生 snapshot 名并进 spec（issue #97 P0）。
+///
+/// - 显式 `spec.image` 优先；
+/// - 配置了 `ROOSTBOT_DAYTONA_SNAPSHOT` 时它优先于按 tier+recipe 派生的名字；
+/// - 只填空，不覆盖控制面明确要的镜像。
+///
+/// **不把 `TierResources` 填进 `spec.cpus/memory_mb`**：tier 的语义是一档一份
+/// snapshot，资源已经烘进那份 snapshot。hosted Daytona v0.148.0 的 create
+/// controller 在没有 `buildInfo` 时拒绝任何 cpu/gpu/memory/disk
+/// （`sandbox.controller.ts:281-291`），而带 snapshot 的 create 更不能发资源——
+/// 这正是 #145。只有完全没有 snapshot 的 create 才会发 spec 里的资源
+/// （见 [`create_body`]）。
+#[must_use]
+pub fn apply_tier(
+    mut spec: SandboxSpec,
+    tier: Option<SandboxTier>,
+    configured_snapshot: Option<&str>,
+) -> SandboxSpec {
+    if let Some(tier) = tier
+        && spec.image.is_none()
+        && configured_snapshot.is_none()
+    {
+        // tier 必然对应一份 snapshot：派生名字，资源跟着 snapshot 走。
+        spec.image = Some(default_snapshot_name(tier));
+    }
+    spec
+}
+
+/// `POST /sandbox` 的网络放行清单（`CreateSandbox.domainAllowList` /
+/// `networkAllowList`，都是**逗号分隔的字符串**：
+/// `daytona_api_client/models/create_sandbox.py:44-45`）。
+///
+/// **只有部分 Daytona 计划允许**在创建时指定白名单；受限 tier（组织默认
+/// 「limited network egress」，只放行 Daytona 自带的白名单域名）会直接给
+/// `400 Network access is restricted…`。这里**既不预判计划能力、也不吞错误**：
+/// 响应体原文由 [`http_error`] 原样写进 `ExecError`，让调用方看到 Daytona 的措辞。
+///
+/// 两个字段都是 `None` = 请求体里不出现该键（旧行为：走 Daytona 默认网络策略）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkAllowlist {
+    /// `domainAllowList`：逗号分隔域名（`ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST`）。
+    pub domains: Option<String>,
+    /// `networkAllowList`：逗号分隔 CIDR（`ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST`）。
+    pub networks: Option<String>,
+}
+
+impl NetworkAllowlist {
+    /// 直接从两个原始 env 值构造（各自归一化；空白/空项 → `None`）。
+    #[must_use]
+    pub fn from_raw(domains: Option<&str>, networks: Option<&str>) -> Self {
+        Self {
+            domains: normalize_allowlist(domains),
+            networks: normalize_allowlist(networks),
+        }
+    }
+
+    /// 两个清单都没有：请求体不带白名单字段。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_none() && self.networks.is_none()
+    }
+}
+
+/// 归一化逗号清单：去空白、丢空项，全空 → `None`。
+///
+/// 写成 `a.com, b.com` 也照收：Daytona 只认逗号分隔字符串，多余空格会被它当成
+/// 域名/网段的一部分（然后 400），所以在这里先收干净。
+#[must_use]
+pub fn normalize_allowlist(raw: Option<&str>) -> Option<String> {
+    let entries: Vec<&str> = raw?
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.join(","))
+    }
+}
+
 /// `POST /sandbox` 的请求体（`CreateSandbox` 模型，字段见
 /// `daytona_api_client/models/create_sandbox.py:37-54`）。
 ///
 /// 注意单位：`memory` 是 **GB 整数**、`cpu` 是 **核数整数**、`autoStopInterval` 是分钟。
 /// `sandbox`（snapshot）来自 `spec.image` 或 provider 的默认 snapshot。
+///
+/// **带 snapshot 时不发 cpu/memory**（#145）：Daytona v0.148.0 的
+/// `sandbox.controller.ts:281-291` 在没有 `buildInfo` 时拒绝任何
+/// cpu/gpu/memory/disk；资源必须烘进 snapshot。只有最终 snapshot 为空时才把
+/// spec 的资源放进 body。
+/// `allowlist` 非空时带上 `domainAllowList` / `networkAllowList`（issue #156）。
+/// 只有部分 Daytona 计划允许；受限 tier 会在 `POST /sandbox` 回 400，响应体原文
+/// 经 [`http_error`] 上报，不做任何改写或降级重试。
 pub fn create_body(
     spec: &SandboxSpec,
     default_snapshot: Option<&str>,
     target: Option<&str>,
+    allowlist: Option<&NetworkAllowlist>,
 ) -> Result<Value, ExecError> {
     if spec.workspace_id.trim().is_empty() {
         return Err(fatal("workspace_id 为空"));
@@ -237,25 +361,38 @@ pub fn create_body(
         }
         body.insert("snapshot".to_owned(), json!(snapshot));
     }
-    if let Some(cpus) = spec.cpus {
-        if !(cpus.is_finite() && cpus > 0.0) {
-            return Err(fatal(format!("cpus 必须是正数: {cpus}")));
+    // snapshot 非空时资源已经烘进镜像：Daytona 的 create controller 在缺少
+    // `buildInfo` 时会直接拒绝 cpu/gpu/memory/disk（#145）。所以两者互斥。
+    if spec.image.as_deref().or(default_snapshot).is_none() {
+        if let Some(cpus) = spec.cpus {
+            if !(cpus.is_finite() && cpus > 0.0) {
+                return Err(fatal(format!("cpus 必须是正数: {cpus}")));
+            }
+            // Daytona 只收整数核；1.5 → 2（宁可多给，不要少给）。
+            let cores = u32::try_from(cpus.ceil() as i64).unwrap_or(1).max(1);
+            body.insert("cpu".to_owned(), json!(cores));
         }
-        // Daytona 只收整数核；1.5 → 2（宁可多给，不要少给）。
-        let cores = u32::try_from(cpus.ceil() as i64).unwrap_or(1).max(1);
-        body.insert("cpu".to_owned(), json!(cores));
-    }
-    if let Some(memory_mb) = spec.memory_mb {
-        if memory_mb == 0 {
-            return Err(fatal("memory_mb 必须是正数"));
+        if let Some(memory_mb) = spec.memory_mb {
+            if memory_mb == 0 {
+                return Err(fatal("memory_mb 必须是正数"));
+            }
+            body.insert("memory".to_owned(), json!(memory_mb.div_ceil(1024)));
         }
-        body.insert("memory".to_owned(), json!(memory_mb.div_ceil(1024)));
     }
     if let Some(minutes) = spec.auto_stop_minutes {
         body.insert("autoStopInterval".to_owned(), json!(minutes));
     }
     if let Some(target) = target {
         body.insert("target".to_owned(), json!(target));
+    }
+    // 空清单 → 不发送字段（旧行为：Daytona 默认网络策略）。
+    if let Some(allowlist) = allowlist {
+        if let Some(domains) = allowlist.domains.as_deref() {
+            body.insert("domainAllowList".to_owned(), json!(domains));
+        }
+        if let Some(networks) = allowlist.networks.as_deref() {
+            body.insert("networkAllowList".to_owned(), json!(networks));
+        }
     }
     Ok(Value::Object(body))
 }
@@ -501,6 +638,54 @@ impl DaytonaClient {
                 message: format!("toolbox-proxy-url 响应缺 url 字段: {value}"),
             })
     }
+
+    /// 端口预览：`GET /sandbox/{id}/ports/{port}/signed-preview-url`（**控制面**，不是 toolbox）。
+    ///
+    /// 响应形如 `{"url": "...", "expiresAt"?: "..."}`；签名 URL 已把访问 token
+    /// 嵌进地址（Daytona 文档 "signed preview URL"），调用方不需要再设
+    /// `x-daytona-preview-token` 头。上游若额外回 `token` 字段也照收不误。
+    ///
+    /// 上游没有这个能力（路由不存在 / 端口未开放 / 部署没启用 preview）时回
+    /// **404 / 501**：返回 `Ok(None)`，由桌面层翻成 `DesktopError::Unavailable`。
+    /// 这里不猜 URL——猜出来的地址会让前端显示一个永远连不上的 iframe。
+    pub(crate) async fn signed_preview_url(
+        &self,
+        id: &str,
+        port: u16,
+    ) -> Result<Option<Value>, ExecError> {
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                &self.api(&format!("/sandbox/{id}/ports/{port}/signed-preview-url")),
+            )
+            .send()
+            .await
+            .map_err(|err| transport_error(&err))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::NOT_IMPLEMENTED
+        {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let code = status.as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(http_error(code, &body));
+        }
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(Some(Value::Null));
+        }
+        let text = response.text().await.map_err(|err| transport_error(&err))?;
+        if text.trim().is_empty() {
+            return Ok(Some(Value::Null));
+        }
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|err| ExecError::Sandbox {
+                kind: SandboxFailureKind::Transient,
+                message: format!("daytona 返回了无法解析的 JSON: {err}; body = {text}"),
+            })
+    }
 }
 
 /// 幂等动词的 404：机器已经没了，动作的目的已经达成，不算失败。
@@ -532,12 +717,16 @@ pub struct DaytonaProvider {
     client: Arc<DaytonaClient>,
     snapshot: Option<String>,
     target: Option<String>,
+    /// 资源档位；`None` = 不按档位派生资源/snapshot。
+    tier: Option<SandboxTier>,
     /// 沙箱里工作区的根（`ROOSTBOT_DAYTONA_ROOT`，默认 `/home/workspace`）。
     root: String,
+    /// 创建时带上的网络白名单（空 = 不发送，走 Daytona 默认策略）。
+    allowlist: NetworkAllowlist,
     /// 已创建过的工作区映射（按宿主根去重；最长前缀优先）。
     mappings: Arc<Mutex<Vec<WorkspaceMapping>>>,
-    /// 本进程里已经同步过工作区文件的沙箱 id（`create` 幂等，重复回合不重复上传）。
-    synced: Arc<Mutex<HashSet<String>>>,
+    /// 同一沙箱的种子初始化串行锁：并发 `create` 不会在初始化未完成时"成功"。
+    seed_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl DaytonaProvider {
@@ -553,9 +742,11 @@ impl DaytonaProvider {
             client: Arc::new(DaytonaClient::new(api_key, base_url)),
             snapshot: None,
             target: None,
+            tier: None,
             root: DEFAULT_SANDBOX_ROOT.to_owned(),
+            allowlist: NetworkAllowlist::default(),
             mappings: Arc::new(Mutex::new(Vec::new())),
-            synced: Arc::new(Mutex::new(HashSet::new())),
+            seed_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -566,9 +757,11 @@ impl DaytonaProvider {
             client,
             snapshot: None,
             target: None,
+            tier: None,
             root: DEFAULT_SANDBOX_ROOT.to_owned(),
+            allowlist: NetworkAllowlist::default(),
             mappings: Arc::new(Mutex::new(Vec::new())),
-            synced: Arc::new(Mutex::new(HashSet::new())),
+            seed_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -582,6 +775,21 @@ impl DaytonaProvider {
     #[must_use]
     pub fn with_target(mut self, target: Option<String>) -> Self {
         self.target = target;
+        self
+    }
+
+    /// 资源档位（`ROOSTBOT_DAYTONA_TIER`）。
+    #[must_use]
+    pub fn with_tier(mut self, tier: Option<SandboxTier>) -> Self {
+        self.tier = tier;
+        self
+    }
+
+    /// 创建时带上的网络白名单（`ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST` /
+    /// `ROOSTBOT_DAYTONA_NETWORK_ALLOWLIST`；空 = 不发送，旧行为）。
+    #[must_use]
+    pub fn with_allowlist(mut self, allowlist: NetworkAllowlist) -> Self {
+        self.allowlist = allowlist;
         self
     }
 
@@ -617,6 +825,15 @@ impl DaytonaProvider {
         }
     }
 
+    /// 取这个沙箱的种子初始化串行锁（进程内、按 sandbox id）。
+    fn seed_lock(&self, sandbox_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .seed_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(locks.entry(sandbox_id.to_owned()).or_default())
+    }
+
     /// 沙箱 id → 已记录的工作区映射。
     fn mapping_for(&self, sandbox_id: &str) -> Option<WorkspaceMapping> {
         self.mappings
@@ -627,50 +844,168 @@ impl DaytonaProvider {
             .cloned()
     }
 
-    /// 记录映射并且**按需**把宿主工作区上传到沙箱。
+    /// 记录宿主 → 沙箱的工作区映射；新沙箱时把宿主工作区当作**冷启动种子**
+    /// 上传，复用沙箱时先确认它真的初始化完成。
     ///
-    /// 上传按沙箱 id 去重：第一次 `create` 后同步一次；同一进程内后续回合复用
-    /// 沙箱，不再重复上传（回合内的写入留在沙箱里）。上传失败会把 id 从
-    /// `synced` 里删掉，下一次 `create` 重试。
+    /// **只有本次 `create` 真的新建了沙箱才允许 seed**（issue #174，方案 A）：
+    /// 复用/唤醒已有沙箱时，沙箱里的内容已经是权威——控制面重启后再次上传宿主
+    /// 旧副本，会把用户在沙箱里新写/改过的文件覆盖掉。
+    ///
+    /// 初始化状态持久化在**沙箱内**（`seed-pending` / `seeded` 标记），所以
+    /// 控制面重启也能识别"没种完"的沙箱并补种，而不是把空/半成品当权威
+    /// （第 2 轮评审：上传失败且销毁失败、create 后崩溃两条路径）。
     async fn attach_workspace(
         &self,
         handle: &SandboxHandle,
         spec: &SandboxSpec,
+        seed: bool,
     ) -> Result<(), ExecError> {
         let Some((host_root, _)) = spec.mounts.first() else {
             return Ok(());
         };
         let host_root = PathBuf::from(host_root);
         let sandbox_root = self.workspace_path(&host_root);
+        // 映射每个进程都要重新记一次：`exec_server` / `map_path` 靠它把宿主路径
+        // 换成沙箱路径；即使不 seed（复用已有沙箱）也不能省。
         self.remember_workspace(&handle.id, &host_root, &sandbox_root);
+        let exec = DaytonaExecServer::new(Arc::clone(&self.client), handle.id.clone())
+            .with_workspace(host_root.clone(), sandbox_root.clone());
+        if seed {
+            return self
+                .seed_workspace(&exec, handle, &host_root, &sandbox_root)
+                .await;
+        }
+        self.ensure_workspace_initialized(&exec, handle, &host_root, &sandbox_root)
+            .await
+    }
 
-        let first_sync = self
-            .synced
-            .lock()
-            .map(|mut synced| synced.insert(handle.id.clone()))
-            .unwrap_or(false);
-        if !first_sync {
+    /// 复用沙箱时确认初始化状态；只有明确"没种完/还是空的"才补种。
+    async fn ensure_workspace_initialized(
+        &self,
+        exec: &DaytonaExecServer,
+        handle: &SandboxHandle,
+        host_root: &Path,
+        sandbox_root: &str,
+    ) -> Result<(), ExecError> {
+        let done = seed_state_path(sandbox_root, &handle.id, "done");
+        if seed_marker_exists(exec, &done).await? {
             return Ok(());
         }
+        let pending = seed_state_path(sandbox_root, &handle.id, "pending");
+        if seed_marker_exists(exec, &pending).await? {
+            tracing::warn!(
+                sandbox = %handle.id,
+                "上次种子上传没有完成，复用沙箱时补种"
+            );
+            return self
+                .seed_workspace(exec, handle, host_root, sandbox_root)
+                .await;
+        }
+        // 无任何标记：可能是旧版本创建的沙箱（里面有内容，按权威保留），
+        // 也可能是 create 成功后立刻崩溃（工作区是空的，需要补种）。
+        // 只按"根目录是否为空"判定，避免覆盖旧沙箱里的文件。
+        let empty = match exec.list(sandbox_root).await {
+            // 只看"除了我们自己的 `.roostbot` 之外还有没有内容"：
+            // 崩溃可能发生在写 pending 标记之前、`.roostbot` 目录刚建好之后。
+            Ok(entries) => workspace_looks_empty(&entries),
+            Err(ExecError::Sandbox {
+                kind: SandboxFailureKind::Gone,
+                ..
+            }) => true,
+            Err(err) => return Err(err),
+        };
+        if empty {
+            tracing::info!(
+                sandbox = %handle.id,
+                "沙箱工作区为空且没有初始化标记，补种宿主种子"
+            );
+            return self
+                .seed_workspace(exec, handle, host_root, sandbox_root)
+                .await;
+        }
+        // 旧沙箱：内容就是权威，只补一个"已完成初始化"标记，不上传。
+        write_seed_marker(exec, &done, "adopted").await
+    }
 
-        let exec = DaytonaExecServer::new(Arc::clone(&self.client), handle.id.clone())
-            .with_workspace(host_root.clone(), sandbox_root);
-        match exec.upload_tree(&host_root).await {
-            Ok(uploaded) => {
-                tracing::info!(
-                    sandbox = %handle.id,
-                    host = %host_root.display(),
-                    files = uploaded,
-                    "daytona 沙箱已同步宿主工作区"
-                );
-                Ok(())
-            }
+    /// 上传宿主种子并落 `seeded` 标记。失败时 best-effort 销毁沙箱；销毁失败
+    /// 不要紧——`seed-pending` 标记还在，下次复用会重新补种。
+    async fn seed_workspace(
+        &self,
+        exec: &DaytonaExecServer,
+        handle: &SandboxHandle,
+        host_root: &Path,
+        sandbox_root: &str,
+    ) -> Result<(), ExecError> {
+        // 同一沙箱的并发 create 串行化：后到的调用要么看到 `seeded` 直接返回，
+        // 要么等前一次失败后重新补种——绝不在前一次还没结束时报告成功
+        // （第 3 轮评审：并发 create 不能交付未完成初始化的沙箱）。
+        let lock = self.seed_lock(&handle.id);
+        let _guard = lock.lock().await;
+        let done = seed_state_path(sandbox_root, &handle.id, "done");
+        if seed_marker_exists(exec, &done).await? {
+            return Ok(());
+        }
+        let pending = seed_state_path(sandbox_root, &handle.id, "pending");
+        if let Err(err) = write_seed_marker(exec, &pending, "pending").await {
+            self.cleanup_failed_seed(handle).await;
+            return Err(err);
+        }
+        let report = match exec.upload_tree(host_root).await {
+            Ok(report) => report,
             Err(err) => {
-                if let Ok(mut synced) = self.synced.lock() {
-                    synced.remove(&handle.id);
-                }
-                Err(err)
+                self.cleanup_failed_seed(handle).await;
+                return Err(err);
             }
+        };
+        if !report.skipped.is_empty() {
+            // 不能静默丢：写一份清单进沙箱（文件工具/面板可读），同时 error 日志。
+            tracing::error!(
+                sandbox = %handle.id,
+                skipped = report.skipped.len(),
+                "冷启动种子跳过了部分宿主文件（超过种子上限）"
+            );
+            let body = format!(
+                "宿主工作区有 {} 条文件没有进入沙箱（超过种子上限；最多逐条列出 {} 条）。\n\
+                 这些文件在沙箱权威下不可见；宿主副本仍在。\n\
+                 缩小工作区，或等支持流式上传后再迁移。\n\n{}",
+                report.skipped.len(),
+                UPLOAD_SKIP_REPORT_MAX,
+                report.skipped.join("\n")
+            );
+            let report_path = seed_state_path(sandbox_root, &handle.id, "skipped.txt");
+            if let Err(err) = exec
+                .write_file(&report_path, &body, &SandboxPolicy::DangerFullAccess)
+                .await
+            {
+                // 清单都写不下去就不能标 initialized——否则用户永远不知道少了什么。
+                tracing::error!(sandbox = %handle.id, error = %err, "写种子跳过清单失败");
+                self.cleanup_failed_seed(handle).await;
+                return Err(err);
+            }
+        }
+        if let Err(err) = write_seed_marker(exec, &done, "seeded").await {
+            self.cleanup_failed_seed(handle).await;
+            return Err(err);
+        }
+        remove_seed_marker(exec, &pending).await;
+        tracing::info!(
+            sandbox = %handle.id,
+            host = %host_root.display(),
+            files = report.uploaded,
+            "daytona 沙箱已同步宿主工作区（冷启动种子）"
+        );
+        Ok(())
+    }
+
+    /// 种子失败后的清理：优先销毁没种完的沙箱；销毁失败时 `pending` 标记会让
+    /// 下次复用走补种路径。
+    async fn cleanup_failed_seed(&self, handle: &SandboxHandle) {
+        if let Err(remove_err) = tolerate_gone(self.client.delete_sandbox(&handle.id).await) {
+            tracing::warn!(
+                sandbox = %handle.id,
+                error = %remove_err,
+                "种子上传失败后清理沙箱失败；下次 create 会按 pending 标记补种"
+            );
         }
     }
 
@@ -746,7 +1081,15 @@ impl SandboxProvider for DaytonaProvider {
     /// 会走 `POST /sandbox/{id}/start` 把它叫醒（归档的走 restore → restoring）。
     /// trait 里没有单独的 `start`/`resume` 动词，恢复语义由 `create` 承担。
     async fn create(&self, spec: SandboxSpec) -> Result<SandboxHandle, ExecError> {
-        let body = create_body(&spec, self.snapshot.as_deref(), self.target.as_deref())?;
+        let spec = apply_tier(spec, self.tier, self.snapshot.as_deref());
+        // 空清单 = 不发送白名单字段（旧行为：Daytona 默认网络策略）。
+        let allowlist = (!self.allowlist.is_empty()).then_some(&self.allowlist);
+        let body = create_body(
+            &spec,
+            self.snapshot.as_deref(),
+            self.target.as_deref(),
+            allowlist,
+        )?;
         let name = sandbox_name(&spec.workspace_id);
 
         // 先按名字查（API 的 `sandboxIdOrName` 两用，见 sandbox_api.py:4056）。
@@ -763,22 +1106,22 @@ impl SandboxProvider for DaytonaProvider {
             let handle = SandboxHandle::new(id.to_owned(), SandboxProviderKind::Daytona);
             match state {
                 SandboxState::Ready => {
-                    // 复用的沙箱也要保证宿主工作区在沙箱里存在（进程重启后的
-                    // 第一次 create 会重新上传；同一进程内按 id 去重）。
-                    self.attach_workspace(&handle, &spec).await?;
+                    // 已有沙箱：先确认初始化状态。已初始化就只记映射，**不上传**
+                    // 宿主种子（沙箱内容才是权威）；没种完/还是空的才补种。
+                    self.attach_workspace(&handle, &spec, false).await?;
                     return Ok(handle);
                 }
-                // 睡着/归档：叫醒它，文件还在。
+                // 睡着/归档：叫醒它，文件还在；初始化状态检查同上。
                 SandboxState::Stopped | SandboxState::Archived => {
                     self.client.start_sandbox(id).await?;
                     self.wait_ready(id, spec.ready_timeout_ms).await?;
-                    self.attach_workspace(&handle, &spec).await?;
+                    self.attach_workspace(&handle, &spec, false).await?;
                     return Ok(handle);
                 }
-                // 正在起（可能是上一次 create 的余波）：等它。
+                // 正在起（可能是上一次 create 的余波）：等它，再确认初始化状态。
                 SandboxState::Starting => {
                     self.wait_ready(id, spec.ready_timeout_ms).await?;
-                    self.attach_workspace(&handle, &spec).await?;
+                    self.attach_workspace(&handle, &spec, false).await?;
                     return Ok(handle);
                 }
                 // 已经销毁：名字可以复用，继续新建。
@@ -800,7 +1143,8 @@ impl SandboxProvider for DaytonaProvider {
         if state_from_value(&value) != SandboxState::Ready {
             self.wait_ready(&id, spec.ready_timeout_ms).await?;
         }
-        self.attach_workspace(&handle, &spec).await?;
+        // 只有**这次真正新建**的沙箱才上传宿主种子（冷启动种子）。
+        self.attach_workspace(&handle, &spec, true).await?;
         Ok(handle)
     }
 
@@ -1051,15 +1395,22 @@ impl DaytonaExecServer {
 
     /// 把宿主工作区目录树批量上传到沙箱工作区根（`/files/bulk-upload`）。
     ///
-    /// 跳过 [`UPLOAD_SKIP_DIRS`]（`.git` / `node_modules` / `target` / `.agents`）
-    /// 与超大文件；返回上传的文件数。二进制文件按原字节上传。
-    pub(crate) async fn upload_tree(&self, host_root: &Path) -> Result<usize, ExecError> {
+    /// 跳过 [`UPLOAD_SKIP_DIRS`]（`.git` / `node_modules` / `target` / `.agents`）；
+    /// 超过单文件 / 总量 / 数量上限的文件**不会静默消失**——记进
+    /// [`UploadReport::skipped`]，由调用方写进沙箱并记 error 日志。二进制按原字节上传。
+    pub(crate) async fn upload_tree(&self, host_root: &Path) -> Result<UploadReport, ExecError> {
         let mut files = Vec::new();
-        let mut scanner = UploadScanner {
-            files: &mut files,
-            total_bytes: 0,
-        };
-        scanner.walk(host_root, "")?;
+        let mut skipped = Vec::new();
+        {
+            let mut scanner = UploadScanner {
+                files: &mut files,
+                total_bytes: 0,
+                skipped: &mut skipped,
+                total_limit_hit: false,
+                skip_truncated: false,
+            };
+            scanner.walk(host_root, "")?;
+        }
         let files = files;
 
         self.ensure_dir(&self.sandbox_root).await?;
@@ -1088,8 +1439,19 @@ impl DaytonaExecServer {
                 )
                 .await?;
         }
-        Ok(files.len())
+        Ok(UploadReport {
+            uploaded: files.len(),
+            skipped,
+        })
     }
+}
+
+/// 一次种子上传的结果。`skipped` 里的文件**没有进沙箱**（超过上限），
+/// 调用方必须把它显式记录下来，不能静默丢。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UploadReport {
+    pub(crate) uploaded: usize,
+    pub(crate) skipped: Vec<String>,
 }
 
 /// 收集要上传的文件（相对路径 + 宿主绝对路径）。
@@ -1101,19 +1463,56 @@ struct UploadFile {
 struct UploadScanner<'a> {
     files: &'a mut Vec<UploadFile>,
     total_bytes: u64,
+    skipped: &'a mut Vec<String>,
+    /// 已经触达过一次总量上限：后面的文件不再尝试，但继续**逐条**记进清单。
+    total_limit_hit: bool,
+    /// 跳过清单超过上限，已经记过一条汇总。
+    skip_truncated: bool,
 }
 
 impl UploadScanner<'_> {
+    /// 记录一个没进沙箱的文件；超过清单上限后只记一条汇总并停止扫描。
+    /// 返回 `false` = 清单已满，调用方应结束遍历。
+    fn record_skip(&mut self, rel: &str, reason: &str) -> bool {
+        if self.skipped.len() < UPLOAD_SKIP_REPORT_MAX {
+            self.skipped.push(format!("{rel}（{reason}）"));
+            return true;
+        }
+        if !self.skip_truncated {
+            self.skip_truncated = true;
+            self.skipped.push(format!(
+                "（跳过的文件超过逐条列出上限 {UPLOAD_SKIP_REPORT_MAX} 条，其余未列出）"
+            ));
+        }
+        false
+    }
+
     fn walk(&mut self, dir: &Path, relative: &str) -> Result<(), ExecError> {
-        let Some(read_dir) = std::fs::read_dir(dir).ok() else {
-            // 读不到的目录（权限、竞态删除）跳过：上传是尽力而为。
-            return Ok(());
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(err) => {
+                // 读不到的目录不能当作"已迁移"：显式记进跳过清单。
+                self.record_skip(&dir.display().to_string(), &format!("目录不可读取: {err}"));
+                return Ok(());
+            }
         };
-        let mut entries: Vec<_> = read_dir.flatten().collect();
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(err) => {
+                    if !self.record_skip(
+                        &dir.display().to_string(),
+                        &format!("目录项不可读取: {err}"),
+                    ) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
-            if self.files.len() >= UPLOAD_MAX_FILES {
-                tracing::warn!("daytona 工作区文件超过 {UPLOAD_MAX_FILES} 个，剩余文件不再上传");
+            if self.skip_truncated && self.skipped.len() > UPLOAD_SKIP_REPORT_MAX {
                 return Ok(());
             }
             let name = entry.file_name();
@@ -1121,13 +1520,16 @@ impl UploadScanner<'_> {
             if UPLOAD_SKIP_DIRS.contains(&name.as_ref()) {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             let rel = if relative.is_empty() {
                 name.into_owned()
             } else {
                 format!("{relative}/{name}")
+            };
+            let Ok(file_type) = entry.file_type() else {
+                if !self.record_skip(&rel, "无法读取文件类型") {
+                    return Ok(());
+                }
+                continue;
             };
             if file_type.is_dir() {
                 self.walk(&entry.path(), &rel)?;
@@ -1138,15 +1540,33 @@ impl UploadScanner<'_> {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
+                if !self.record_skip(&rel, "无法读取文件元数据") {
+                    return Ok(());
+                }
                 continue;
             };
-            if meta.len() > UPLOAD_MAX_FILE_BYTES {
-                tracing::warn!(path = %entry.path().display(), "文件超过上传上限，跳过");
+            let too_large = meta.len() > UPLOAD_MAX_FILE_BYTES;
+            let too_many = self.files.len() >= UPLOAD_MAX_FILES;
+            let too_much = self.total_limit_hit
+                || self.total_bytes.saturating_add(meta.len()) > UPLOAD_MAX_TOTAL_BYTES;
+            if too_large || too_many || too_much {
+                let reason = if too_large {
+                    format!(
+                        "{} 字节，超过单文件种子上限 {UPLOAD_MAX_FILE_BYTES} 字节",
+                        meta.len()
+                    )
+                } else if too_many {
+                    format!("超过单次种子文件数上限 {UPLOAD_MAX_FILES} 个")
+                } else {
+                    format!("超过单次种子总量上限 {UPLOAD_MAX_TOTAL_BYTES} 字节")
+                };
+                if !self.record_skip(&rel, &reason) {
+                    return Ok(());
+                }
+                if too_much && !self.total_limit_hit {
+                    self.total_limit_hit = true;
+                }
                 continue;
-            }
-            if self.total_bytes.saturating_add(meta.len()) > UPLOAD_MAX_TOTAL_BYTES {
-                tracing::warn!("daytona 工作区超过上传总字节上限，剩余文件不再上传");
-                return Ok(());
             }
             self.total_bytes = self.total_bytes.saturating_add(meta.len());
             self.files.push(UploadFile {
@@ -1164,6 +1584,62 @@ fn is_under(root: &str, path: &str) -> bool {
         || path
             .strip_prefix(root)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 沙箱内标记文件是否存在。`Gone`（404）算不存在，其它错误不猜、往上抛。
+async fn seed_marker_exists(exec: &DaytonaExecServer, path: &str) -> Result<bool, ExecError> {
+    match exec.read_file(path, &SandboxPolicy::DangerFullAccess).await {
+        Ok(_) => Ok(true),
+        Err(ExecError::Sandbox {
+            kind: SandboxFailureKind::Gone,
+            ..
+        }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+async fn write_seed_marker(
+    exec: &DaytonaExecServer,
+    path: &str,
+    body: &str,
+) -> Result<(), ExecError> {
+    exec.write_file(path, body, &SandboxPolicy::DangerFullAccess)
+        .await
+}
+
+/// 删标记只是收拾现场；删不掉也不影响正确性（`done` 优先于 `pending`）。
+async fn remove_seed_marker(exec: &DaytonaExecServer, path: &str) {
+    let request = ExecRequest {
+        command: vec![
+            "rm".to_owned(),
+            "-f".to_owned(),
+            "--".to_owned(),
+            path.to_owned(),
+        ],
+        cwd: None,
+        env: Vec::new(),
+        timeout_ms: 30_000,
+        policy: SandboxPolicy::DangerFullAccess,
+    };
+    if let Err(err) = exec.exec(request).await {
+        tracing::debug!(error = %err, marker = %path, "清理种子标记失败（不影响正确性）");
+    }
+}
+
+/// 沙箱工作区根是否"没有真实内容"：只有 `.roostbot` 时也算空。
+///
+/// `.roostbot` 里可能只有我们的种子标记（或崩溃前刚建出的空目录），不能因为
+/// 它存在就把沙箱判成"有内容"而跳过补种。旧沙箱如果**只**有 PTC 的 `.roostbot`
+/// 产物，也会被当成空——这些产物由宿主种子重传覆盖，不丢用户数据。
+fn workspace_looks_empty(entries: &[FileInfo]) -> bool {
+    entries.iter().all(|entry| {
+        entry
+            .path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_none_or(|name| name == ".roostbot")
+    })
 }
 
 #[async_trait::async_trait]
@@ -1284,6 +1760,12 @@ mod tests {
         DaytonaProvider::new("secret-key", server.base_url())
     }
 
+    /// 稀疏文件：只设置长度，不真正占磁盘（测试种子的超限逻辑足够）。
+    fn write_sparse(path: &Path, len: u64) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_len(len).unwrap();
+    }
+
     /// toolbox 的 base URL 只能等端口定下来才知道，因此从请求的 Host 头派生。
     fn toolbox_url(request: &RecordedRequest) -> String {
         let host = request.header("host").unwrap_or("127.0.0.1");
@@ -1292,32 +1774,151 @@ mod tests {
 
     #[test]
     fn create_body_uses_documented_field_names_and_units() {
-        let body = create_body(&spec(), None, Some("us-east-1")).unwrap();
+        let body = create_body(&spec(), None, Some("us-east-1"), None).unwrap();
         assert_eq!(body["name"], "roostbot-ws-ws-012345678");
         assert_eq!(body["snapshot"], "roostbot/snap:1");
         assert_eq!(body["env"]["A"], "1");
-        // cpu 只收整数核：1.5 → 2。
-        assert_eq!(body["cpu"], 2);
-        // memory 只收 GB：1536 MiB → 2 GB。
-        assert_eq!(body["memory"], 2);
         assert_eq!(body["autoStopInterval"], 15);
         assert_eq!(body["target"], "us-east-1");
+        // #145：带 snapshot 时资源必须烘进 snapshot，不能再发 cpu/memory
+        // （Daytona controller 在无 buildInfo 时直接拒绝）。
+        assert!(body.get("cpu").is_none(), "带 snapshot 不能发 cpu: {body}");
+        assert!(
+            body.get("memory").is_none(),
+            "带 snapshot 不能发 memory: {body}"
+        );
         assert_eq!(
             body["labels"]["roostbot.workspace_id"],
             json!(spec().workspace_id)
         );
     }
 
+    /// #145 另一条路径：最终没有 snapshot 时才发资源，并保持单位换算。
+    #[test]
+    fn create_body_sends_resources_only_without_a_snapshot() {
+        let mut spec = spec();
+        spec.image = None;
+        let body = create_body(&spec, None, None, None).unwrap();
+        assert!(body.get("snapshot").is_none());
+        // cpu 只收整数核：1.5 → 2。
+        assert_eq!(body["cpu"], 2);
+        // memory 只收 GB：1536 MiB → 2 GB。
+        assert_eq!(body["memory"], 2);
+
+        // 非法资源仍然在真正要发的时候校验。
+        let mut bad = spec.clone();
+        bad.cpus = Some(0.0);
+        assert!(create_body(&bad, None, None, None).is_err());
+        let mut bad = spec.clone();
+        bad.memory_mb = Some(0);
+        assert!(create_body(&bad, None, None, None).is_err());
+    }
+
     #[test]
     fn create_body_prefers_spec_image_and_rejects_bad_env() {
         let mut spec = spec();
         spec.image = None;
-        let body = create_body(&spec, Some("default-snap"), None).unwrap();
+        let body = create_body(&spec, Some("default-snap"), None, None).unwrap();
         assert_eq!(body["snapshot"], "default-snap");
 
-        let mut bad = spec;
+        let mut bad = spec.clone();
         bad.env = vec![(String::new(), "x".to_owned())];
-        assert!(create_body(&bad, None, None).is_err());
+        assert!(create_body(&bad, None, None, None).is_err());
+    }
+
+    /// issue #156：不带白名单 = 旧行为（两个键都不出现）；带上就是逗号分隔字符串。
+    #[test]
+    fn create_body_sends_allowlists_only_when_configured() {
+        let body = create_body(&spec(), None, None, None).unwrap();
+        assert!(body.get("domainAllowList").is_none(), "{body}");
+        assert!(body.get("networkAllowList").is_none(), "{body}");
+
+        let empty = NetworkAllowlist::default();
+        let body = create_body(&spec(), None, None, Some(&empty)).unwrap();
+        assert!(body.get("domainAllowList").is_none(), "{body}");
+        assert!(body.get("networkAllowList").is_none(), "{body}");
+
+        let allowlist = NetworkAllowlist::from_raw(
+            Some(" ptc.example.test , api.example.com "),
+            Some("203.0.113.0/24, 10.0.0.0/8"),
+        );
+        let body = create_body(&spec(), None, None, Some(&allowlist)).unwrap();
+        assert_eq!(body["domainAllowList"], "ptc.example.test,api.example.com");
+        assert_eq!(body["networkAllowList"], "203.0.113.0/24,10.0.0.0/8");
+    }
+
+    /// env 解析：逗号清单归一化（去空白 / 丢空项），全空 → 不发送。
+    #[test]
+    fn allowlist_env_values_are_normalized_and_blank_means_absent() {
+        assert_eq!(normalize_allowlist(None), None);
+        assert_eq!(normalize_allowlist(Some("")), None);
+        assert_eq!(normalize_allowlist(Some("  , ,  ")), None);
+        assert_eq!(
+            normalize_allowlist(Some("a.com,, b.com,")),
+            Some("a.com,b.com".to_owned())
+        );
+
+        assert!(NetworkAllowlist::from_raw(None, Some(" ")).is_empty());
+        let allowlist = NetworkAllowlist::from_raw(Some(" ptc.example.test "), None);
+        assert_eq!(allowlist.domains.as_deref(), Some("ptc.example.test"));
+        assert_eq!(allowlist.networks, None);
+        assert!(!allowlist.is_empty());
+    }
+
+    /// 端到端（离网）：provider 配了白名单时，`POST /sandbox` 请求体带字段。
+    #[tokio::test]
+    async fn create_sends_the_network_allowlist_when_configured() {
+        let server = FakeHttpServer::start(|request| {
+            if request.method == "POST" && request.path_only() == "/sandbox" {
+                FakeResponse::json(201, r#"{"id":"sb-net","state":"started"}"#)
+            } else {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let provider = provider(&server).with_allowlist(NetworkAllowlist::from_raw(
+            Some("ptc.example.test"),
+            Some("192.0.2.0/24"),
+        ));
+        let handle = provider.create(spec()).await.unwrap();
+        assert_eq!(handle.id, "sb-net");
+
+        let request = server.last_request().unwrap();
+        assert_eq!(request.path_only(), "/sandbox");
+        let body = request.json();
+        assert_eq!(body["domainAllowList"], "ptc.example.test");
+        assert_eq!(body["networkAllowList"], "192.0.2.0/24");
+    }
+
+    /// issue #156：受限 tier 拒绝白名单时，Daytona 的 400 原文必须**原样**上报。
+    #[tokio::test]
+    async fn create_surfaces_the_daytona_400_body_verbatim() {
+        let server = FakeHttpServer::start(|request| {
+            if request.method == "POST" && request.path_only() == "/sandbox" {
+                FakeResponse::json(
+                    400,
+                    r#"{"message":"Network access is restricted for this organization"}"#,
+                )
+            } else {
+                FakeResponse::json(404, r#"{"message":"not found"}"#)
+            }
+        })
+        .await
+        .unwrap();
+
+        let err = provider(&server)
+            .with_allowlist(NetworkAllowlist::from_raw(Some("ptc.example.test"), None))
+            .create(spec())
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("400"), "{message}");
+        assert!(
+            message.contains("Network access is restricted for this organization"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1417,8 +2018,9 @@ mod tests {
         assert_eq!(request.header("authorization"), Some("Bearer secret-key"));
         let body = request.json();
         assert_eq!(body["snapshot"], "roostbot/snap:1");
-        assert_eq!(body["cpu"], 2);
-        assert_eq!(body["memory"], 2);
+        // #145：带 snapshot 时不能再发资源。
+        assert!(body.get("cpu").is_none(), "{body}");
+        assert!(body.get("memory").is_none(), "{body}");
         assert_eq!(body["autoStopInterval"], 15);
     }
 
@@ -1833,27 +2435,47 @@ mod tests {
         std::fs::write(root.join(".agents/workspace/memory.md"), "local").unwrap();
         std::fs::write(root.join("blob.bin"), [0_u8, 1, 2, 0xFF, 0x00]).unwrap();
 
-        let server =
-            FakeHttpServer::start(
-                |request| match (request.method.as_str(), request.path_only()) {
-                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+        let seeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seeded_handler = Arc::clone(&seeded);
+        let server = FakeHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path_only()) {
+                ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                    FakeResponse::json(404, r#"{"message":"not found"}"#)
+                }
+                ("POST", "/sandbox") => {
+                    FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                }
+                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                }
+                ("GET", "/toolbox/sb-1/files/download") => {
+                    let is_done = request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"));
+                    if is_done && seeded_handler.load(std::sync::atomic::Ordering::SeqCst) {
+                        FakeResponse::text(200, "seeded")
+                    } else {
                         FakeResponse::json(404, r#"{"message":"not found"}"#)
                     }
-                    ("POST", "/sandbox") => {
-                        FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                }
+                ("POST", "/toolbox/sb-1/process/execute") => {
+                    FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                }
+                ("POST", "/toolbox/sb-1/files/bulk-upload") => FakeResponse::json(200, "{}"),
+                ("POST", "/toolbox/sb-1/files/upload-v2") => {
+                    if request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"))
+                    {
+                        seeded_handler.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
-                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
-                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
-                    }
-                    ("POST", "/toolbox/sb-1/process/execute") => {
-                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
-                    }
-                    ("POST", "/toolbox/sb-1/files/bulk-upload") => FakeResponse::json(200, "{}"),
-                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
-                },
-            )
-            .await
-            .unwrap();
+                    FakeResponse::empty(200)
+                }
+                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+            }
+        })
+        .await
+        .unwrap();
 
         let provider = provider(&server);
         let spec = spec_with_workspace("ws-0123456789abcdef", &root);
@@ -1892,6 +2514,602 @@ mod tests {
             Some(format!("{dest}/src/main.rs"))
         );
         assert_eq!(provider.map_path(Path::new("/tmp/x")), None);
+    }
+
+    /// issue #174：复用**已有**沙箱（控制面重启后的第一次 `create`）时，不能用
+    /// 宿主种子覆盖沙箱内容——宿主只是冷启动种子，沙箱才是权威。
+    #[tokio::test]
+    async fn create_reuses_an_existing_sandbox_without_reseeding() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("from-host.txt"), "stale host copy").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    // 同名沙箱已经存在且 Ready（模拟控制面重启后第一次 create）。
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => FakeResponse::json(
+                        200,
+                        r#"{"id":"sb-1","state":"started","name":"roostbot-ws-ws-012345678"}"#,
+                    ),
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    // 旧沙箱没有任何种子标记，但目录里有内容 → 内容即权威。
+                    ("GET", "/toolbox/sb-1/files/download") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("GET", "/toolbox/sb-1/files") => FakeResponse::json(
+                        200,
+                        r#"[{"path":"/home/workspace/test/old.txt","size":3,"isDir":false}]"#,
+                    ),
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        let handle = provider.create(spec).await.unwrap();
+        assert_eq!(handle.id, "sb-1");
+
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.path_only() == "/toolbox/sb-1/files/bulk-upload"),
+            "复用已有沙箱不能重新上传宿主种子"
+        );
+        // 映射仍要记：重启后 exec_server / map_path 靠它把宿主路径换成沙箱路径。
+        assert_eq!(
+            provider.map_path(&root.join("from-host.txt")),
+            Some("/home/workspace/test/from-host.txt".to_owned())
+        );
+    }
+
+    /// 新建沙箱的种子上传失败：销毁这台没种完的沙箱（下次 create 重建），
+    /// 而不是留一台空沙箱被当成权威。
+    #[tokio::test]
+    async fn seed_failure_removes_the_new_sandbox() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("POST", "/sandbox") => {
+                        FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") => {
+                        FakeResponse::json(500, r#"{"message":"upload failed"}"#)
+                    }
+                    ("DELETE", "/sandbox/sb-1") => FakeResponse::json(200, "{}"),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        let err = provider.create(spec).await.unwrap_err();
+        assert!(
+            matches!(err, ExecError::Sandbox { .. }),
+            "种子上传失败要原样上报: {err:?}"
+        );
+
+        let deletes: Vec<RecordedRequest> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "DELETE" && request.path_only() == "/sandbox/sb-1")
+            .collect();
+        assert_eq!(deletes.len(), 1, "没种完的新沙箱必须被清理");
+    }
+
+    /// 复用一台**没有种子标记、工作区为空**的沙箱（create 成功后控制面崩溃）：
+    /// 不能把空沙箱当权威，必须补种。
+    #[tokio::test]
+    async fn reuse_seeds_an_empty_sandbox_without_markers() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(200, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("GET", "/toolbox/sb-1/files/download") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("GET", "/toolbox/sb-1/files") => FakeResponse::json(200, "[]"),
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") => FakeResponse::json(200, "{}"),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        provider.create(spec).await.unwrap();
+        let uploads = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path_only() == "/toolbox/sb-1/files/bulk-upload")
+            .count();
+        assert_eq!(uploads, 1, "空沙箱没有初始化标记时必须补种");
+    }
+
+    /// 复用**旧版本创建、有内容、没有标记**的沙箱：内容即权威，不能拿宿主覆盖；
+    /// 只补一个 "seeded" 标记。
+    #[tokio::test]
+    async fn reuse_adopts_a_pre_existing_sandbox_without_reseeding() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("stale-host.txt"), "stale").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(200, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("GET", "/toolbox/sb-1/files/download") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("GET", "/toolbox/sb-1/files") => FakeResponse::json(
+                        200,
+                        r#"[{"path":"/home/workspace/test/old.txt","size":3,"isDir":false}]"#,
+                    ),
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        provider.create(spec).await.unwrap();
+
+        let requests = server.requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.path_only() == "/toolbox/sb-1/files/bulk-upload"),
+            "有内容的旧沙箱不能被宿主种子覆盖"
+        );
+        assert!(
+            requests.iter().any(|request| request.method == "POST"
+                && request.path_only() == "/toolbox/sb-1/files/upload-v2"
+                && request
+                    .query()
+                    .is_some_and(|query| query.contains(".seed-sb-1-done"))),
+            "旧沙箱要补 done 标记（不能只靠探测请求）"
+        );
+    }
+
+    /// 复用一台上次种到一半（有 `seed-pending`、没有 `seeded`）的沙箱：
+    /// 必须重新上传，而不是把半成品当权威。
+    #[tokio::test]
+    async fn reuse_reseeds_an_unfinished_sandbox() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(200, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("GET", "/toolbox/sb-1/files/download") => {
+                        let is_done = request
+                            .query()
+                            .is_some_and(|query| query.contains(".seed-sb-1-done"));
+                        if is_done {
+                            FakeResponse::json(404, r#"{"message":"not found"}"#)
+                        } else {
+                            FakeResponse::text(200, "pending")
+                        }
+                    }
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") => FakeResponse::json(200, "{}"),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        provider.create(spec).await.unwrap();
+        let uploads = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path_only() == "/toolbox/sb-1/files/bulk-upload")
+            .count();
+        assert_eq!(uploads, 1, "上次没种完的沙箱必须补种");
+    }
+
+    /// 第 2 轮评审要求：上传失败**且**销毁也失败后，下一次 create 必须按
+    /// `seed-pending` 标记补种，不能直接返回未完成初始化的沙箱。
+    #[tokio::test]
+    async fn seed_failure_with_failed_cleanup_is_recovered_by_the_next_create() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let gets = Arc::new(AtomicUsize::new(0));
+        let bulks = Arc::new(AtomicUsize::new(0));
+        let pending_written = Arc::new(AtomicUsize::new(0));
+        let gets_handler = Arc::clone(&gets);
+        let bulks_handler = Arc::clone(&bulks);
+        let pending_handler = Arc::clone(&pending_written);
+        let server = FakeHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path_only()) {
+                ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                    let seen = gets_handler.fetch_add(1, Ordering::SeqCst);
+                    if seen == 0 {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    } else {
+                        FakeResponse::json(200, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                }
+                ("POST", "/sandbox") => {
+                    FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                }
+                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                }
+                ("GET", "/toolbox/sb-1/files/download") => {
+                    let query = request.query().unwrap_or_default();
+                    let is_pending = query.contains(".seed-sb-1-pending");
+                    if is_pending && pending_handler.load(Ordering::SeqCst) > 0 {
+                        FakeResponse::text(200, "pending")
+                    } else {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                }
+                // 工作区里有内容：如果恢复逻辑没看到 pending，就会误采纳旧沙箱。
+                ("GET", "/toolbox/sb-1/files") => FakeResponse::json(
+                    200,
+                    r#"[{"path":"/home/workspace/test/old.txt","size":3,"isDir":false}]"#,
+                ),
+                ("POST", "/toolbox/sb-1/process/execute") => {
+                    FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                }
+                ("POST", "/toolbox/sb-1/files/upload-v2") => {
+                    if request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-pending"))
+                    {
+                        pending_handler.fetch_add(1, Ordering::SeqCst);
+                    }
+                    FakeResponse::empty(200)
+                }
+                ("POST", "/toolbox/sb-1/files/bulk-upload") => {
+                    let seen = bulks_handler.fetch_add(1, Ordering::SeqCst);
+                    if seen == 0 {
+                        FakeResponse::json(500, r#"{"message":"upload failed"}"#)
+                    } else {
+                        FakeResponse::json(200, "{}")
+                    }
+                }
+                // 清理也失败：沙箱留在原地，靠 seed-pending 标记恢复。
+                ("DELETE", "/sandbox/sb-1") => {
+                    FakeResponse::json(500, r#"{"message":"delete failed"}"#)
+                }
+                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+            }
+        })
+        .await
+        .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        assert!(
+            provider.create(spec.clone()).await.is_err(),
+            "第一次种子上传失败必须报错"
+        );
+        // 第二次 create：同名沙箱还在，但 pending 标记让初始化流程继续补种。
+        provider
+            .create(spec)
+            .await
+            .expect("上一次没种完的沙箱应该能按 pending 标记恢复");
+        assert_eq!(
+            bulks.load(Ordering::SeqCst),
+            2,
+            "第二次 create 必须重新上传种子，而不是直接返回未初始化沙箱"
+        );
+    }
+
+    /// 崩溃窗口：只建出了 `.roostbot` 目录（还没写任何标记）→ 仍判为空并补种。
+    #[tokio::test]
+    async fn reuse_seeds_when_only_the_marker_dir_exists() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(200, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("GET", "/toolbox/sb-1/files/download") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("GET", "/toolbox/sb-1/files") => FakeResponse::json(
+                        200,
+                        r#"[{"path":"/home/workspace/test/.roostbot","size":0,"isDir":true}]"#,
+                    ),
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") => FakeResponse::json(200, "{}"),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        provider.create(spec).await.unwrap();
+        let uploads = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path_only() == "/toolbox/sb-1/files/bulk-upload")
+            .count();
+        assert_eq!(uploads, 1, "只有 .roostbot 目录的沙箱必须补种");
+    }
+
+    /// 并发 create：一个失败、一个成功时，成功的那个必须真的完成初始化。
+    #[tokio::test]
+    async fn concurrent_creates_never_leave_an_uninitialized_sandbox() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let bulks = Arc::new(AtomicUsize::new(0));
+        let bulks_handler = Arc::clone(&bulks);
+        let server = FakeHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path_only()) {
+                ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                    FakeResponse::json(404, r#"{"message":"not found"}"#)
+                }
+                ("POST", "/sandbox") => {
+                    FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                }
+                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                }
+                ("GET", "/toolbox/sb-1/files/download") => {
+                    let is_done = request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"));
+                    if is_done {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    } else {
+                        FakeResponse::text(200, "pending")
+                    }
+                }
+                ("POST", "/toolbox/sb-1/process/execute") => {
+                    FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                }
+                ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                ("POST", "/toolbox/sb-1/files/bulk-upload") => {
+                    let seen = bulks_handler.fetch_add(1, Ordering::SeqCst);
+                    if seen == 0 {
+                        FakeResponse::json(500, r#"{"message":"upload failed"}"#)
+                    } else {
+                        FakeResponse::json(200, "{}")
+                    }
+                }
+                ("DELETE", "/sandbox/sb-1") => {
+                    FakeResponse::json(500, r#"{"message":"delete failed"}"#)
+                }
+                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+            }
+        })
+        .await
+        .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        let (first, second) = tokio::join!(provider.create(spec.clone()), provider.create(spec));
+        let ok = usize::from(first.is_ok()) + usize::from(second.is_ok());
+        assert_eq!(
+            ok, 1,
+            "并发 create 里成功的那个必须完成初始化: {first:?} {second:?}"
+        );
+        assert_eq!(
+            bulks.load(Ordering::SeqCst),
+            2,
+            "失败的 create 之后必须重新上传"
+        );
+    }
+
+    /// 跳过清单写不下去时不能标记 initialized：否则用户永远不知道少了什么。
+    #[tokio::test]
+    async fn skipped_report_write_failure_leaves_the_sandbox_uninitialized() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        write_sparse(&root.join("big.bin"), 9 * 1024 * 1024);
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("POST", "/sandbox") => {
+                        FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/upload-v2") => {
+                        let is_report = request
+                            .query()
+                            .is_some_and(|query| query.contains(".seed-sb-1-skipped.txt"));
+                        if is_report {
+                            FakeResponse::json(500, r#"{"message":"report write failed"}"#)
+                        } else {
+                            FakeResponse::empty(200)
+                        }
+                    }
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") | ("DELETE", "/sandbox/sb-1") => {
+                        FakeResponse::json(200, "{}")
+                    }
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        assert!(
+            provider.create(spec).await.is_err(),
+            "跳过清单写不下去时种子必须失败"
+        );
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.method == "POST"
+                    && request.path_only() == "/toolbox/sb-1/files/upload-v2"
+                    && request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"))),
+            "不能写 done 标记（探测请求不算写入）"
+        );
+    }
+
+    /// 扫描器对"单文件超限 / 总量超限"逐条记录，不再只写一条汇总。
+    #[test]
+    fn upload_scanner_enumerates_skips_for_size_and_total_limits() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        write_sparse(&root.join("big.bin"), 9 * 1024 * 1024);
+        for index in 0..10 {
+            write_sparse(&root.join(format!("chunk{index}.bin")), 7 * 1024 * 1024);
+        }
+
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        let mut scanner = UploadScanner {
+            files: &mut files,
+            total_bytes: 0,
+            skipped: &mut skipped,
+            total_limit_hit: false,
+            skip_truncated: false,
+        };
+        scanner.walk(&root, "").unwrap();
+
+        assert!(
+            skipped
+                .iter()
+                .any(|entry| entry.contains("big.bin") && entry.contains("单文件种子上限")),
+            "单文件超限要逐条列出: {skipped:?}"
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|entry| entry.contains("chunk9.bin") && entry.contains("总量上限")),
+            "总量超限要列出具体文件: {skipped:?}"
+        );
+    }
+
+    /// 扫描器对"文件数超限"逐条记录。
+    #[test]
+    fn upload_scanner_enumerates_skips_for_the_file_count_limit() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let total = UPLOAD_MAX_FILES + 2;
+        for index in 0..total {
+            std::fs::write(root.join(format!("f{index:04}.bin")), "").unwrap();
+        }
+
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        let mut scanner = UploadScanner {
+            files: &mut files,
+            total_bytes: 0,
+            skipped: &mut skipped,
+            total_limit_hit: false,
+            skip_truncated: false,
+        };
+        scanner.walk(&root, "").unwrap();
+
+        assert_eq!(files.len(), UPLOAD_MAX_FILES);
+        assert!(
+            skipped
+                .iter()
+                .any(|entry| entry.contains("f2000.bin") && entry.contains("文件数上限")),
+            "文件数超限要列出具体文件: {skipped:?}"
+        );
     }
 
     /// `read_file` / `write_file` / `list` 也走同一映射。
@@ -1952,5 +3170,65 @@ mod tests {
         assert!(server.requests().iter().any(|request| request.path_only()
             == "/toolbox/sb-1/process/execute"
             && request.json()["command"] == "mkdir -p -- /home/workspace/test/dir"));
+    }
+
+    /// #145：tier 的资源烘进 snapshot，不再填进 `spec.cpus/memory_mb`，
+    /// 因此 create body 里也不会出现 cpu/memory。
+    #[test]
+    fn tier_derives_the_snapshot_without_filling_create_resources() {
+        let applied = apply_tier(
+            SandboxSpec::new("ws-tier"),
+            Some(SandboxTier::Performance),
+            None,
+        );
+        assert_eq!(applied.cpus, None, "tier 资源只能烘进 snapshot");
+        assert_eq!(applied.memory_mb, None);
+        assert_eq!(
+            applied.image.as_deref(),
+            Some(default_snapshot_name(SandboxTier::Performance).as_str())
+        );
+        let body = create_body(&applied, None, None, None).unwrap();
+        assert_eq!(
+            body["snapshot"],
+            json!(default_snapshot_name(SandboxTier::Performance))
+        );
+        assert!(body.get("cpu").is_none(), "{body}");
+        assert!(body.get("memory").is_none(), "{body}");
+
+        // 没有 tier：完全不动 spec（保持旧行为）。
+        let untouched = apply_tier(SandboxSpec::new("ws-plain"), None, None);
+        assert_eq!(untouched.cpus, None);
+        assert_eq!(untouched.memory_mb, None);
+        assert_eq!(untouched.image, None);
+    }
+
+    #[test]
+    fn explicit_spec_and_configured_snapshot_win_over_tier() {
+        let mut spec = SandboxSpec::new("ws-override");
+        spec.cpus = Some(1.0);
+        spec.memory_mb = Some(2048);
+        spec.image = Some("my-snap:1".to_owned());
+        let applied = apply_tier(spec, Some(SandboxTier::Max), Some("configured:1"));
+        assert_eq!(
+            applied.cpus,
+            Some(1.0),
+            "显式 CPU 保留（但带 snapshot 不发）"
+        );
+        assert_eq!(applied.memory_mb, Some(2048), "显式内存保留");
+        assert_eq!(applied.image.as_deref(), Some("my-snap:1"), "显式镜像优先");
+
+        // 只有配置的 snapshot：tier 不覆盖 snapshot，也不填资源。
+        let applied = apply_tier(
+            SandboxSpec::new("ws-config"),
+            Some(SandboxTier::Standard),
+            Some("configured:1"),
+        );
+        assert_eq!(applied.image, None, "create_body 会用 default_snapshot");
+        assert_eq!(applied.cpus, None, "#145：带 snapshot 不填资源");
+        assert_eq!(applied.memory_mb, None);
+        let body = create_body(&applied, Some("configured:1"), None, None).unwrap();
+        assert_eq!(body["snapshot"], "configured:1");
+        assert!(body.get("cpu").is_none(), "{body}");
+        assert!(body.get("memory").is_none(), "{body}");
     }
 }

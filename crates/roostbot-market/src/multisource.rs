@@ -164,7 +164,7 @@ impl Default for BreakerConfig {
 
 /// 一次打源许可。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Admission {
+pub(crate) enum Admission {
     /// 闭合状态，正常请求。
     Admit,
     /// 冷却到期，放一个探测请求。
@@ -242,18 +242,19 @@ impl CircuitBreaker {
         }
     }
 
-    /// 当前是否放行（链上调用）。
-    fn admit(&self) -> Admission {
+    /// 当前是否放行（链上调用；push2ex 单源熔断复用同一状态机）。
+    pub(crate) fn admit(&self) -> Admission {
         self.admit_at(Instant::now())
     }
 
-    /// 记录一次成功（链上调用）。
-    fn record_success(&self) {
+    /// 记录一次成功（链上调用；push2ex 单源熔断复用同一状态机）。
+    pub(crate) fn record_success(&self) {
         self.record_success_at();
     }
 
-    /// 记录一次失败（链上调用）。`force_open` = 429 / 403。
-    fn record_failure(&self, status: Option<u16>, error: &str, force_open: bool) {
+    /// 记录一次失败（链上调用；push2ex 单源熔断复用同一状态机）。
+    /// `force_open` = 429 / 403。
+    pub(crate) fn record_failure(&self, status: Option<u16>, error: &str, force_open: bool) {
         self.record_failure_at(Instant::now(), status, error, force_open);
     }
 
@@ -776,6 +777,67 @@ impl MarketProvider for SourceChain {
 
     async fn names(&self, symbols: &[String]) -> Result<Value, MarketError> {
         self.primary.names(symbols).await
+    }
+
+    // A 股聚合只有东财（push2 clist）有数据源，链上仍走 primary；
+    // 腾讯 / 新浪的等价列表口径不同，P0 不接（ADR 0019「上游事实核对」）。
+
+    async fn ashare_breadth(&self) -> Result<Value, MarketError> {
+        self.primary.ashare_breadth().await
+    }
+
+    async fn ashare_rank(
+        &self,
+        field: crate::RankField,
+        order: crate::RankOrder,
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        self.primary.ashare_rank(field, order, limit).await
+    }
+
+    async fn ashare_sectors(
+        &self,
+        kind: crate::SectorKind,
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        self.primary.ashare_sectors(kind, limit).await
+    }
+
+    async fn ashare_volume_surge(&self, days: u32, limit: usize) -> Result<Value, MarketError> {
+        self.primary.ashare_volume_surge(days, limit).await
+    }
+
+    // push2ex 的池子 / 盘口异动同样只有东财有数据源，与上面的聚合一样委托 primary。
+
+    async fn ashare_limit_pools(
+        &self,
+        kind: crate::push2ex::LimitPoolKind,
+    ) -> Result<Value, MarketError> {
+        self.primary.ashare_limit_pools(kind).await
+    }
+
+    async fn ashare_yesterday_limit_up_pool(&self) -> Result<Value, MarketError> {
+        self.primary.ashare_yesterday_limit_up_pool().await
+    }
+
+    async fn ashare_unusual(
+        &self,
+        kinds: &[crate::push2ex::UnusualKind],
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        self.primary.ashare_unusual(kinds, limit).await
+    }
+
+    async fn ashare_combo_risk(
+        &self,
+        symbols: &[String],
+        weights: &[f64],
+        days: u32,
+        benchmark: &str,
+    ) -> Result<Value, MarketError> {
+        self.primary
+            .ashare_combo_risk(symbols, weights, days, benchmark)
+            .await
     }
 
     fn health(&self) -> ProviderHealth {

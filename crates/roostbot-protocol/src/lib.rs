@@ -8,14 +8,18 @@
 pub mod item;
 pub mod notification;
 pub mod sse;
+pub mod tool_surface;
 pub mod workspace;
 
 pub use item::{
-    Item, ItemKind, ItemStatus, PlanStep, PlanStepStatus, Thread, ThreadMetadata, ThreadOrigin,
-    ThreadSettings, Turn, TurnStatus,
+    Item, ItemKind, ItemStatus, PlanStep, PlanStepStatus, SubAgentThreadMeta, Thread,
+    ThreadMetadata, ThreadOrigin, ThreadSettings, Turn, TurnStatus,
 };
 pub use notification::{Frame, Notification, TokenTotals};
 pub use sse::{encode_frame, frame_id};
+pub use tool_surface::{
+    COMPACT_DESCRIPTION_CHARS, ToolExposureMode, WorkspaceToolSettings, compact_description,
+};
 pub use workspace::{
     FIXED_STORAGE_BYTES, Workspace, WorkspaceAccess, WorkspaceQuota, WorkspaceStatus,
 };

@@ -3093,6 +3093,11 @@ export function useChatMessages(
     let processor: ReturnType<typeof createStreamEventProcessor> | null = null;
     const wasInterruptedRef = { current: false };
     let wasDisconnected = false;
+    // A fork elsewhere replaced the paused turn this answers: the pause can
+    // never be answered, and the transcript must show the one the server holds
+    // instead. Snapshot before the continuation bubble so the reload owns it.
+    const transcriptBefore = liveMessages.get();
+    let refusalFrame: SSEEvent | null = null;
 
     const openContinuation = (runId: string) => {
       // A 202 means a run exists: from here the transcript owes it a bubble.
@@ -3120,7 +3125,10 @@ export function useChatMessages(
 
     try {
       const result = await sendApprovalAnswer(approvalId, decision, message, threadId, {
-        onEvent: (event) => processor?.(event as SSEEvent),
+        onEvent: (event) => {
+          if (isStaleForkRefusal(event)) refusalFrame = event;
+          processor?.(event as SSEEvent);
+        },
         onRunIdResolved: (runId) => {
           // Latch before the first frame so an early drop reconnects to THIS
           // run rather than the interrupted one that raised the card.
@@ -3131,6 +3139,8 @@ export function useChatMessages(
       });
       // Aborted before the 202: no run, no bubble, no reconnect.
       if (!processor) return;
+      if (refusalFrame && isStaleForkRefusal(refusalFrame)
+        && forkRefusal.recover(refusalFrame, { kind: 'resume', transcript: transcriptBefore, draft: null })) return;
       const finalId = currentMessageRef.current || assistantMessageId!;
       if (result?.aborted || wasStoppedRef.current) return;
       if (result?.disconnected) {
@@ -3145,6 +3155,8 @@ export function useChatMessages(
       markTranscriptPersisted();
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || wasStoppedRef.current) return;
+      if (isStaleForkRefusal(err)
+        && forkRefusal.recover(err, { kind: 'resume', transcript: transcriptBefore, draft: null })) return;
       // The click's failure is the card's to report (useInterruptAnswers marks
       // it expired/forbidden and rethrows nothing further). Only a failure
       // after the 202 has a bubble to settle. Once the 202 landed the row IS

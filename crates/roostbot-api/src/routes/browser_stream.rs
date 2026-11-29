@@ -51,7 +51,7 @@ use crate::auth::Principal;
 use crate::browser::{BrowserCtx, BrowserError, BrowserRuntime};
 use crate::browser_egress::EgressSource;
 use crate::browser_frames::{FRAME_CACHE_TTL, LatestFrame};
-use crate::browser_history;
+use crate::browser_history::HistoryAction;
 use crate::browser_input::{
     BrowserInput, ClientMessage, InputLimiter, PageAction, parse_client_message,
 };
@@ -372,54 +372,51 @@ async fn handle_client_message(
     }
     match input {
         BrowserInput::Navigate { action, url } => {
-            // 方案 A（issue #84）：open 需要地址；back/forward/reload 从控制面
-            // 历史栈取目标（MCP 0.0.86 没有历史动作）。
-            let target = match action {
-                PageAction::Open => {
-                    let Some(raw_url) = url else {
-                        let _ = out
-                            .send(error_message("browser_bad_address", "open 必须带 url"))
-                            .await;
-                        return;
-                    };
-                    match validate_url(state, &raw_url) {
-                        Ok(url) => url,
-                        Err(reason) => {
+            // back / forward / reload 没有独立的 MCP 动作：目标地址来自控制面的
+            // 导航历史（与 REST `browser-navigate` 同一份栈，见 `browser_history`）。
+            let step = match history_action(action) {
+                None => None,
+                Some(history_action) => {
+                    match state.browser_history.begin(*workspace_id, history_action) {
+                        Ok(target) => Some((history_action, target)),
+                        Err(err) => {
                             let _ = out
-                                .send(error_message("browser_egress_denied", reason))
+                                .send(error_message(err.code(), err.message(history_action)))
                                 .await;
                             return;
                         }
                     }
                 }
-                PageAction::Back | PageAction::Forward | PageAction::Reload => {
-                    if let Some(target) = browser_history::target(*workspace_id, action) {
-                        target
-                    } else {
-                        let _ = out
-                            .send(error_message(
-                                "browser_no_history",
-                                &format!(
-                                    "没有可用的 {} 目标（控制面历史为空或已到边界）",
-                                    action.as_str()
-                                ),
-                            ))
-                            .await;
-                        return;
-                    }
+            };
+            let raw_url = match (step.as_ref(), url) {
+                (Some((_, target)), _) => target.url.clone(),
+                (None, Some(raw)) => raw,
+                (None, None) => {
+                    let _ = out
+                        .send(error_message("browser_bad_address", "open 必须带 url"))
+                        .await;
+                    return;
                 }
             };
-            match runtime.navigate(ctx, &target).await {
-                Ok(()) => {
-                    if action == PageAction::Open {
-                        browser_history::record(*workspace_id, &target);
-                    } else {
-                        browser_history::commit(*workspace_id, action);
+            match validate_url(state, &raw_url) {
+                Ok(url) => match runtime.navigate(ctx, &url).await {
+                    Ok(()) => {
+                        match step {
+                            Some((_, target)) => {
+                                state.browser_history.commit(*workspace_id, &target);
+                            }
+                            None => state.browser_history.record_open(*workspace_id, &url),
+                        }
+                        let _ = out.send(tabs_message(&url)).await;
                     }
-                    let _ = out.send(tabs_message(&target)).await;
-                }
-                Err(err) => {
-                    let _ = out.send(error_message(err.code(), &err.to_string())).await;
+                    Err(err) => {
+                        let _ = out.send(error_message(err.code(), &err.to_string())).await;
+                    }
+                },
+                Err(reason) => {
+                    let _ = out
+                        .send(error_message("browser_egress_denied", reason))
+                        .await;
                 }
             }
         }
@@ -429,6 +426,16 @@ async fn handle_client_message(
                 let _ = out.send(error_message(err.code(), &err.to_string())).await;
             }
         }
+    }
+}
+
+/// `open` 不是历史动作；其余三个映射到历史栈上的移动。
+fn history_action(action: PageAction) -> Option<HistoryAction> {
+    match action {
+        PageAction::Open => None,
+        PageAction::Back => Some(HistoryAction::Back),
+        PageAction::Forward => Some(HistoryAction::Forward),
+        PageAction::Reload => Some(HistoryAction::Reload),
     }
 }
 
@@ -633,17 +640,23 @@ mod tests {
         );
         assert_eq!(fixture.fake.navigations(), vec!["https://example.com/x"]);
 
-        // issue #84 方案 A：再开一页后，back/forward/reload 用控制面历史栈。
-        let second = r#"{"type":"input","kind":"navigate","action":"open",
-            "url":"https://example.com/y"}"#;
-        let messages = feed(&fixture, Some("h1"), second).await;
-        assert_eq!(
-            messages[0]["tabs"][0]["url"],
-            json!("https://example.com/y")
-        );
-
+        // 第一页上 back 是边界：稳定 409 码，不假装做过。
         let back = r#"{"type":"input","kind":"navigate","action":"back"}"#;
         let messages = feed(&fixture, Some("h1"), back).await;
+        assert_eq!(
+            messages[0]["code"],
+            json!("browser_history_boundary"),
+            "{messages:?}"
+        );
+
+        // 再开一页，back / forward 用同一个 `browser_navigate` 在历史栈上走。
+        let open_y = r#"{"type":"input","kind":"navigate","action":"open",
+            "url":"https://example.com/y"}"#;
+        let messages = feed(&fixture, Some("h1"), open_y).await;
+        assert_eq!(messages[0]["type"], json!("tabs"));
+
+        let messages = feed(&fixture, Some("h1"), back).await;
+        assert_eq!(messages[0]["type"], json!("tabs"), "{messages:?}");
         assert_eq!(
             messages[0]["tabs"][0]["url"],
             json!("https://example.com/x")
@@ -651,13 +664,7 @@ mod tests {
 
         let forward = r#"{"type":"input","kind":"navigate","action":"forward"}"#;
         let messages = feed(&fixture, Some("h1"), forward).await;
-        assert_eq!(
-            messages[0]["tabs"][0]["url"],
-            json!("https://example.com/y")
-        );
-
-        let reload = r#"{"type":"input","kind":"navigate","action":"reload"}"#;
-        let messages = feed(&fixture, Some("h1"), reload).await;
+        assert_eq!(messages[0]["type"], json!("tabs"), "{messages:?}");
         assert_eq!(
             messages[0]["tabs"][0]["url"],
             json!("https://example.com/y")
@@ -668,7 +675,6 @@ mod tests {
                 "https://example.com/x",
                 "https://example.com/y",
                 "https://example.com/x",
-                "https://example.com/y",
                 "https://example.com/y",
             ]
         );

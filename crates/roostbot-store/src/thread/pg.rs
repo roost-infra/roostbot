@@ -10,16 +10,18 @@
 use async_trait::async_trait;
 use roostbot_core::{RunId, ThreadId, TurnId};
 use roostbot_db::{
-    ItemRepo, NewRunWaitRow, RunRepo, RunStatusDb, RunWaitRepo, RunWaitRow, ThreadRepo,
+    ForkResult, ItemRepo, NewRunWaitRow, RewindResult, RunRepo, RunStatusDb, RunWaitRepo,
+    RunWaitRow, ThreadRepo,
 };
+use roostbot_protocol::item::ItemId;
 use roostbot_protocol::{Thread, TurnStatus};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, NewRunWait, PageCursor, ReapedRun, RunWait,
-    RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary,
-    ThreadUsageFacts, TurnRun,
+    DeleteOutcome, ForkOutcome, INTERRUPTED_ITEM_MESSAGE, LatestRun, NewRunWait, PageCursor,
+    ReapedRun, RewindOutcome, RunWait, RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent,
+    ThreadStats, ThreadStore, ThreadSummary, ThreadUsageFacts, TurnRun,
 };
 use crate::{StoreError, StoredThread};
 
@@ -214,8 +216,12 @@ impl ThreadStore for PgThreadStore {
         })
     }
 
-    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
-        ItemRepo::last_system_text(&self.pool, thread_id)
+    async fn last_system_message(
+        &self,
+        thread_id: ThreadId,
+        skip_prefix: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        ItemRepo::last_system_text(&self.pool, thread_id, skip_prefix)
             .await
             .map_err(|err| db_error(&err))
     }
@@ -264,6 +270,79 @@ impl ThreadStore for PgThreadStore {
         }
     }
 
+    // trait 签名要求 items 按值；这里只是把它交给同事务的批量写入。
+    #[allow(clippy::needless_pass_by_value)]
+    async fn append_compaction(
+        &self,
+        thread_id: ThreadId,
+        expected_run: RunId,
+        expected_tail: Option<roostbot_core::ItemId>,
+        expected_fingerprint: u64,
+        items: Vec<roostbot_protocol::item::Item>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        // 串行化点：所有 item 写入都会在事务里 `update threads set next_seq = …`
+        // 锁住这一行。先拿行锁 → 并发 writer 要么先提交（下面四个校验看得到），
+        // 要么排在本事务提交之后（摘要排在它前面，历史顺序仍然正确）。
+        // `deleted_at is null` 与内存实现一致：读取快照后被软删的线程不能
+        // 通过锁检查再写压缩 item。
+        let exists: Option<(Uuid,)> = sqlx::query_as(
+            "select id from threads where id = $1 and deleted_at is null for update",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        let running: Option<(Uuid,)> = sqlx::query_as(
+            "select id from runs where thread_id = $1 and status = 'running' limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        if running.is_some() {
+            return Err(StoreError::Conflict(
+                "线程正在跑：压缩写入被拒绝".to_owned(),
+            ));
+        }
+        let latest: Option<(Uuid,)> = sqlx::query_as(
+            "select id from runs where thread_id = $1 order by started_at desc, id desc limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        if latest.map(|(id,)| RunId::from_uuid(id)) != Some(expected_run) {
+            return Err(StoreError::Conflict("压缩快照之后起了新的 run".to_owned()));
+        }
+        let tail: Option<(Uuid,)> = sqlx::query_as(
+            "select item_id from items where thread_id = $1 order by seq desc limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        if tail.map(|(id,)| id) != expected_tail.map(|id| id.as_uuid()) {
+            return Err(StoreError::Conflict("压缩快照之后历史又变了".to_owned()));
+        }
+        // 内容指纹：id / 尾部不变、但某个 item 被原地更新（流式收尾 / 作业刷新 /
+        // 审批回写）时也必须拒绝——只比尾部 id 挡不住这种变化。
+        let current = ItemRepo::list_all_in_tx(&mut tx, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        if super::history_fingerprint(&current) != expected_fingerprint {
+            return Err(StoreError::Conflict("压缩快照之后历史内容变了".to_owned()));
+        }
+        ItemRepo::upsert_many_in_tx(&mut tx, thread_id, expected_run, &items)
+            .await
+            .map_err(|err| db_error(&err))?;
+        tx.commit().await.map_err(|err| db_error(&err))?;
+        Ok(())
+    }
+
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError> {
         let rows = ThreadRepo::list(&self.pool, limit)
             .await
@@ -298,15 +377,82 @@ impl ThreadStore for PgThreadStore {
         Ok(rows.into_iter().map(|row| thread_from_row(&row)).collect())
     }
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError> {
+        // 先锁线程行再插 run：fork / rewind 用同一把行锁，于是"检查没有 running"
+        // 与"起回合"不会交错（否则 fork 可能复制到半个回合）。
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        if !ThreadRepo::lock_live_tx(&mut tx, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            return Err(StoreError::NotFound(thread_id));
+        }
         // 权威在数据库：部分唯一索引 `runs_one_running_per_thread`。
         // 唯一冲突 = 该线程已有在跑的回合 → 409 turn_in_progress。
-        match RunRepo::start_with_id(&self.pool, run_id, thread_id, None).await {
-            Ok(()) => Ok(()),
+        match RunRepo::start_with_id_tx(&mut tx, run_id, thread_id, None).await {
+            Ok(()) => tx.commit().await.map_err(|err| db_error(&err)),
             Err(err) if is_unique_violation(&err) => {
                 Err(StoreError::Conflict("该线程已有在跑的回合".to_owned()))
             }
             Err(err) => Err(db_error(&err)),
         }
+    }
+    async fn begin_retry_run(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        retried_turn_id: TurnId,
+    ) -> Result<(), StoreError> {
+        // 两种唯一冲突都翻成 Conflict，由调用方用 `retry_run_for_turn` 区分：
+        // - `runs_retry_of_turn`：这个失败 turn 已经重试过（409 retry_already_started）；
+        // - `runs_one_running_per_thread`：线程正忙（409 turn_in_progress）。
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        if !ThreadRepo::lock_live_tx(&mut tx, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        match RunRepo::start_retry_with_id_tx(&mut tx, run_id, thread_id, retried_turn_id).await {
+            Ok(true) => tx.commit().await.map_err(|err| db_error(&err)),
+            // 锁内复核失败：路由层检查之后、拿到线程锁之前，rewind 把这个 turn
+            // 截掉了（截断会清空对应 run 的 `turn_id`）。不能落一条引用已截掉
+            // turn 的 retry run。
+            Ok(false) => Err(StoreError::Conflict("重试的回合已被回溯截掉".to_owned())),
+            Err(err) if is_unique_violation(&err) => {
+                Err(StoreError::Conflict("重试回合冲突".to_owned()))
+            }
+            Err(err) => Err(db_error(&err)),
+        }
+    }
+    async fn latest_run(&self, thread_id: ThreadId) -> Result<Option<LatestRun>, StoreError> {
+        let run = RunRepo::latest_for_thread(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(run.map(|run| LatestRun {
+            run_id: RunId::from_uuid(run.id),
+            turn_id: run.turn_id.map(TurnId::from_uuid),
+            status: turn_status(RunStatusDb::parse(&run.status)),
+            retry_of_turn_id: run.retry_of_turn_id.map(TurnId::from_uuid),
+        }))
+    }
+    async fn retry_run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<Option<RunId>, StoreError> {
+        RunRepo::retry_for_turn(&self.pool, thread_id, retried_turn_id)
+            .await
+            .map(|run| run.map(|run| RunId::from_uuid(run.id)))
+            .map_err(|err| db_error(&err))
+    }
+    async fn turn_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<String>, StoreError> {
+        ItemRepo::first_user_text(&self.pool, thread_id, turn_id)
+            .await
+            .map_err(|err| db_error(&err))
     }
     async fn heartbeat_run(&self, run_id: RunId) -> Result<bool, StoreError> {
         RunRepo::heartbeat(&self.pool, run_id)
@@ -459,6 +605,42 @@ impl ThreadStore for PgThreadStore {
         Ok(())
     }
 
+    async fn add_skills_loaded(
+        &self,
+        thread_id: ThreadId,
+        names: &[String],
+    ) -> Result<(), StoreError> {
+        // 空列表不写库：没读到新技能时不该制造一次 UPDATE（也不该刷新 updated_at）。
+        if names.is_empty() {
+            return Ok(());
+        }
+        // 一条原子 UPDATE 完成"读旧数组 → 并上新名字 → 去重 → 写回"：
+        // 并发写同一线程不会互相覆盖（整对象 `set_settings` 做不到这一点）。
+        let added = serde_json::to_value(names)
+            .map_err(|err| StoreError::Unavailable(format!("已加载技能序列化失败: {err}")))?;
+        let affected = sqlx::query(
+            "update threads set settings = settings || jsonb_build_object(
+                 'skills_loaded',
+                 coalesce((
+                     select jsonb_agg(distinct elem.value order by elem.value)
+                     from jsonb_array_elements_text(
+                         coalesce(settings->'skills_loaded', '[]'::jsonb) || $2::jsonb
+                     ) as elem(value)
+                 ), '[]'::jsonb)
+             ) where id = $1",
+        )
+        .bind(thread_id.as_uuid())
+        .bind(added)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?
+        .rows_affected();
+        if affected == 0 {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        Ok(())
+    }
+
     async fn owner(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError> {
         Ok(ThreadRepo::get(&self.pool, thread_id)
             .await
@@ -564,6 +746,12 @@ impl ThreadStore for PgThreadStore {
             .map_err(|err| db_error(&err))
     }
 
+    async fn run_thread(&self, run_id: RunId) -> Result<Option<ThreadId>, StoreError> {
+        RunRepo::thread_of(&self.pool, run_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
     async fn workspace_has_running_run(
         &self,
         workspace_id: roostbot_core::WorkspaceId,
@@ -592,6 +780,60 @@ impl ThreadStore for PgThreadStore {
             item_count: u64::try_from(count).unwrap_or(0),
             last_activity_at: Some(row.updated_at).filter(|value| !value.is_empty()),
         })
+    }
+
+    async fn fork_thread(
+        &self,
+        source_thread_id: ThreadId,
+        from_item: ItemId,
+        new_thread_id: ThreadId,
+    ) -> Result<ForkOutcome, StoreError> {
+        match ThreadRepo::fork(
+            &self.pool,
+            source_thread_id,
+            from_item.as_uuid(),
+            new_thread_id,
+        )
+        .await
+        .map_err(|err| db_error(&err))?
+        {
+            ForkResult::Forked {
+                thread,
+                from_seq,
+                item_count,
+            } => Ok(ForkOutcome::Forked {
+                // 线程行来自 fork 事务里的 `insert … returning`：提交后不再读库，
+                // 避免"分叉已提交、返回路径却读失败"让调用方以为没分叉。
+                thread: Box::new(thread_from_row(&thread)),
+                from_seq: u64::try_from(from_seq).unwrap_or(0),
+                item_count: u64::try_from(item_count).unwrap_or(0),
+            }),
+            ForkResult::Busy => Ok(ForkOutcome::Busy),
+            ForkResult::ItemNotFound => Ok(ForkOutcome::ItemNotFound),
+            ForkResult::ThreadNotFound => Err(StoreError::NotFound(source_thread_id)),
+        }
+    }
+
+    async fn rewind_thread(
+        &self,
+        thread_id: ThreadId,
+        to_item: ItemId,
+    ) -> Result<RewindOutcome, StoreError> {
+        match ThreadRepo::rewind(&self.pool, thread_id, to_item.as_uuid())
+            .await
+            .map_err(|err| db_error(&err))?
+        {
+            RewindResult::Rewound {
+                to_seq,
+                removed_items,
+            } => Ok(RewindOutcome::Rewound {
+                to_seq: u64::try_from(to_seq).unwrap_or(0),
+                removed_items: u64::try_from(removed_items).unwrap_or(0),
+            }),
+            RewindResult::Busy => Ok(RewindOutcome::Busy),
+            RewindResult::ItemNotFound => Ok(RewindOutcome::ItemNotFound),
+            RewindResult::ThreadNotFound => Err(StoreError::NotFound(thread_id)),
+        }
     }
 }
 

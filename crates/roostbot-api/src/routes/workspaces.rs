@@ -7,9 +7,18 @@
 //!    `<data_dir>/workspaces/<owner>/<dir_name>`，旧行 `<data_dir>/workspaces/<id>`），
 //!    请求体里没有这个字段，客户端无从影响。`dir_name` 是名字的规范化拼写
 //!    （规则见 [`crate::workspace_names`]）；旧工作区等于 id，路径不变。
-//! 3. **权限**：`access` → `SandboxPolicy` 的映射只在 [`workspace_backend`] 一处做，
+//! 3. **权限**：`access` → `SandboxPolicy` 的映射只在 [`access_policy`] 一处做，
 //!    文件接口不各自判断（否则迟早有一处漏判）。`.agents/*` 挂载点的写权限
 //!    跟同一个 `access` 走，见 [`workspace_composite_fs`]。
+//! 4. **工作区权威**（issue #174）：远端 provider（daytona）下工作区内容在沙箱里，
+//!    HTTP 文件面与回合内文件工具共用 [`workspace_default_backend`] 选出的
+//!    `SandboxFs`；local / docker 仍以宿主目录为默认后端。`.agents/*` 永远走宿主。
+//!
+//! 仍**直接操作宿主目录**的路径（流式下载、签名下载、分片上传、路径解析）
+//! 继续用 [`workspace_backend`]：`ExecServer` 目前只有文本 read/write，没有二进制
+//! 流式接口，这些端点迁移到沙箱是后续工作（见 `docs/design/sandbox-providers.md`
+//! §15 的已知限制）。备份 / 恢复同样只认宿主，远端 provider 下返回 501
+//! `workspace_backup_unsupported`，不返回漏文件的"成功"。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,8 +32,8 @@ use roostbot_policy::SandboxPolicy;
 use roostbot_protocol::workspace::{Workspace, WorkspaceAccess, WorkspaceQuota, WorkspaceStatus};
 use roostbot_store::ResourceTier;
 use roostbot_tools::{
-    CompositeFs, FileSystem, FsLimits, LocalFs, Mount, SKILLS_PREFIX, USER_MEMORY_PREFIX,
-    WORKSPACE_MEMORY_PREFIX,
+    CompositeFs, FileSystem, FsLimits, LocalFs, Mount, SKILLS_PREFIX, SandboxFs,
+    USER_MEMORY_PREFIX, WORKSPACE_MEMORY_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,6 +129,10 @@ pub struct WorkspaceView {
     ///
     /// v1 的 `workspaces` 表没有 config 列，也没有写它的接口——这里如实给
     /// **空对象**（= "没有配置"），不编内容。真存了 config 再填这里。
+    ///
+    /// 工作区**工具面**配置不是这个字段：它在独立的
+    /// `workspace_tool_settings` 表，走 `GET/PUT /workspaces/{id}/tool-surface`
+    /// （ADR 0032）。两者语义不同，不要在这里合并。
     pub config: Value,
     /// 沙箱档位。v1 的档位在**电脑**上（`computers.resource_tier`），工作区行
     /// 没有这一列 → 恒 `null`（前端类型本来就是 `resource_tier?`）。
@@ -273,7 +286,32 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), ApiError> {
     std::fs::create_dir_all(path).map_err(|_| ApiError::Internal("工作区根目录不可用".to_owned()))
 }
 
-/// 按 `access` 造**默认后端**；权限映射只有这一处。
+/// `access` → `SandboxPolicy` 的唯一映射。
+///
+/// `writable_root` 是**后端看到的绝对根**：local / docker 是宿主工作区目录，
+/// 远端 provider 是沙箱里的映射路径（`/home/workspace/<dir>`）。两套根共用
+/// 这一份权限语义，避免"宿主能写、沙箱不能写"的漂移。
+fn access_policy(access: WorkspaceAccess, writable_root: String) -> SandboxPolicy {
+    match access {
+        WorkspaceAccess::ReadOnly => SandboxPolicy::ReadOnly {
+            network_access: false,
+        },
+        // writable_roots 用 canonicalize 后的绝对路径：macOS 上 /var 会被解析成
+        // /private/var，目标路径经 resolve() 后也是 canonical 形状。
+        WorkspaceAccess::WorkspaceWrite => SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![writable_root],
+            network_access: false,
+            excluded: Vec::new(),
+        },
+        WorkspaceAccess::Full => SandboxPolicy::DangerFullAccess,
+    }
+}
+
+/// 按 `access` 造**宿主默认后端**（LocalFs）；权限映射只有 [`access_policy`] 一处。
+///
+/// 远端 provider 下文件面板/文件工具不用它当默认后端（见
+/// [`workspace_default_backend`]），但下载、分片上传、备份这类**仍直接操作
+/// 宿主目录**的路径继续用它（见模块文档的边界）。
 pub(crate) fn workspace_backend(
     state: &AppState,
     workspace: &Workspace,
@@ -282,21 +320,77 @@ pub(crate) fn workspace_backend(
     // root_path 前缀必须就是 `<data_dir>/workspaces/`。
     let root = canonical_root(state, workspace)?;
     ensure_dir(&root)?;
-
-    let policy = match workspace.access {
-        WorkspaceAccess::ReadOnly => SandboxPolicy::ReadOnly {
-            network_access: false,
-        },
-        // writable_roots 用 canonicalize 后的绝对路径：macOS 上 /var 会被解析成
-        // /private/var，目标路径经 resolve() 后也是 canonical 形状。
-        WorkspaceAccess::WorkspaceWrite => SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![root.to_string_lossy().into_owned()],
-            network_access: false,
-            excluded: Vec::new(),
-        },
-        WorkspaceAccess::Full => SandboxPolicy::DangerFullAccess,
-    };
+    let policy = access_policy(workspace.access, root.to_string_lossy().into_owned());
     Ok(LocalFs::new(root, policy))
+}
+
+/// 工作区**默认后端**：远端 provider 是沙箱（工作区唯一权威），否则宿主目录。
+///
+/// 这是 HTTP 文件面与回合内文件工具**共用的唯一入口**（issue #174）：
+/// - 远端 provider（daytona）→ [`roostbot_tools::SandboxFs`]，相对路径先做与
+///   `cwd` 同一套映射，再经 [`roostbot_exec::ExecServer`] 读写。`create` 时的
+///   上行同步只是冷启动种子，之后沙箱才是真相；
+/// - local / docker / 注入执行器 → `host`（宿主目录；docker 是 bind mount，
+///   两者本来就是同一份文件）。
+///
+/// `.agents/*` 不在这里：它们由 [`workspace_composite_fs`] 的挂载点路由到宿主，
+/// 记忆/技能永远不进沙箱（见模块文档）。
+fn workspace_default_backend(
+    state: &AppState,
+    workspace: &Workspace,
+    host: LocalFs,
+) -> Arc<dyn FileSystem> {
+    let Some(kind) = crate::sandbox::remote_workspace_authority(state) else {
+        return Arc::new(host);
+    };
+    let host_root = host.root().to_path_buf();
+    let sandbox_root = crate::sandbox::default_cwd(kind, &host_root);
+    let server = crate::sandbox::lazy_exec_server(
+        state,
+        workspace.id,
+        workspace.owner_id.clone(),
+        workspace.dir_name.clone(),
+    );
+    let policy = access_policy(workspace.access, sandbox_root.clone());
+    Arc::new(SandboxFs::new(server, host_root, sandbox_root, policy))
+}
+
+/// 子代理面的默认后端：工作区根**再往下**一个子目录（issue #190 第 5 条）。
+///
+/// 宿主目录 / 远端沙箱两个分支与 [`workspace_default_backend`] 一一对应，唯一的
+/// 区别是根路径多一层 `sub_dir`；远端那条用 `default_cwd(工作区根)` + `sub_dir`
+/// 拼，与 `crate::sandbox::turn_exec` 的 cwd 是同一个算法（两处漂移会让容器里的
+/// 文件工具与 `run_command` 看到不同的目录）。
+fn scoped_default_backend(
+    state: &AppState,
+    workspace: &Workspace,
+    host: LocalFs,
+    sub_dir: &str,
+) -> Arc<dyn FileSystem> {
+    let workspace_root = host.root().to_path_buf();
+    let root = workspace_root.join(sub_dir);
+    let _ = ensure_dir(&root);
+    let Some(kind) = crate::sandbox::remote_workspace_authority(state) else {
+        // 宿主面：策略的根就是文件真正落在哪儿。
+        let policy = access_policy(workspace.access, root.to_string_lossy().into_owned());
+        return Arc::new(LocalFs::new(root, policy));
+    };
+    // 远端面：`WorkspaceWrite` 判的是**沙箱路径**（容器里能写哪儿），不是宿主路径。
+    // 与 `workspace_default_backend` 同一条规则，否则远端工作区的写权限会在
+    // 子代理这一层悄悄变成"什么都没权限"或"哪儿都能写"。
+    let sandbox_root = format!(
+        "{}/{}",
+        crate::sandbox::default_cwd(kind, &workspace_root).trim_end_matches('/'),
+        sub_dir.trim_start_matches('/')
+    );
+    let policy = access_policy(workspace.access, sandbox_root.clone());
+    let server = crate::sandbox::lazy_exec_server(
+        state,
+        workspace.id,
+        workspace.owner_id.clone(),
+        workspace.dir_name.clone(),
+    );
+    Arc::new(SandboxFs::new(server, root, sandbox_root, policy))
 }
 
 /// 工作区文件系统 = 默认后端（工作区目录）+ `.agents/*` 挂载点。
@@ -321,6 +415,10 @@ pub(crate) fn workspace_backend(
 /// `/memory/*`）永远按 principal 全量构造——记忆是用户自己的，bot 的 scope
 /// 不该限制用户查看或管理它。见 [`workspace_composite_fs_full`] 与
 /// `routes::memory` 的实现。
+///
+/// **默认后端按 provider 选**（[`workspace_default_backend`]）：远端 provider
+/// （daytona）下工作区内容在沙箱里，HTTP 文件面与回合内文件工具用**同一个**
+/// `SandboxFs` 后端，不再各看一眼（issue #174）；local / docker 仍是宿主目录。
 pub(crate) fn workspace_composite_fs(
     state: &AppState,
     principal: &Principal,
@@ -328,21 +426,26 @@ pub(crate) fn workspace_composite_fs(
     scopes: &[String],
     skills: Option<&[String]>,
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
-    workspace_composite_fs_with_default(state, principal, workspace, scopes, skills, None)
+    workspace_composite_fs_in(state, principal, workspace, scopes, skills, None)
 }
 
-/// 同 [`workspace_composite_fs`]，但允许替换**默认后端**（工作区目录本身）。
+/// 同 [`workspace_composite_fs`]，但把**默认后端**下移到一个子目录（issue #190 第 5 条）。
 ///
-/// 远端 provider（daytona）的回合里，工作区文件在沙箱里：默认后端换成
-/// [`roostbot_tools::SandboxFs`]，`.agents/*` 挂载点仍走宿主（记忆/技能不在沙箱里）。
-/// HTTP 用户面永远传 `None`（host 是权威副本，见模块文档的边界）。
-pub(crate) fn workspace_composite_fs_with_default(
+/// `sub_dir` = 子代理的独立工作目录（相对工作区根，如 `.subagents/sa-1a2b3c4d`）。
+/// 只有默认后端跟着下移；`.agents/*` 三个挂载点**仍然挂在工作区级**——记忆与技能
+/// 是用户 / 工作区的资产，不是这一次任务的产物，跟着子代理走会让它看到一份空的
+/// 记忆（那是最糟的"能跑但什么都没记住"）。
+///
+/// 远端 provider 的映射刻意与 [`crate::sandbox::default_cwd`] 同源：
+/// `<工作区在容器里的路径>/<子目录>`，而不是让 `default_cwd` 去猜子目录的名字
+/// （它只看 basename，嵌套目录会算错）。
+pub(crate) fn workspace_composite_fs_in(
     state: &AppState,
     principal: &Principal,
     workspace: &Workspace,
     scopes: &[String],
     skills: Option<&[String]>,
-    default_backend: Option<Arc<dyn FileSystem>>,
+    sub_dir: Option<&str>,
 ) -> Result<Arc<dyn FileSystem>, ApiError> {
     let backend = workspace_backend(state, workspace)?;
     // `.agents/**` 的写权限跟工作区 `access` 一致：只读工作区里连记忆也不能写。
@@ -402,7 +505,10 @@ pub(crate) fn workspace_composite_fs_with_default(
         workspace_mount,
         Mount::new(SKILLS_PREFIX, Arc::new(skill_fs)),
     ];
-    let default: Arc<dyn FileSystem> = default_backend.unwrap_or_else(|| Arc::new(backend));
+    let default = match sub_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(sub_dir) => scoped_default_backend(state, workspace, backend, sub_dir),
+        None => workspace_default_backend(state, workspace, backend),
+    };
     Ok(Arc::new(CompositeFs::new(default, mounts, writable)))
 }
 
@@ -1272,11 +1378,75 @@ mod tests {
         let empty: Vec<String> = Vec::new();
         let fs = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&empty))
             .expect("装配");
-        assert_eq!(list_names(&fs, ".agents/skills").await, vec!["a", "b"]);
+        let names = list_names(&fs, ".agents/skills").await;
+        assert!(
+            names.contains(&"a".to_owned()) && names.contains(&"b".to_owned()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"market-watch".to_owned()),
+            "空白名单要带上平台技能: {names:?}"
+        );
+        assert_eq!(
+            names.len(),
+            2 + crate::platform_skills::PLATFORM_SKILLS.len(),
+            "用户技能 + 全部平台技能: {names:?}"
+        );
 
         // `with_allowed` 把空列表归一到 None：与显式 None 同一个投影。
         let fs = workspace_composite_fs(&state, &principal, &workspace, &[], None).expect("装配");
-        assert_eq!(list_names(&fs, ".agents/skills").await, vec!["a", "b"]);
+        assert_eq!(list_names(&fs, ".agents/skills").await, names);
+    }
+
+    /// 6b-2) 平台技能的随包文件也挂进 `CompositeFs`：`scripts/` 与 `references/` 都能读。
+    ///
+    /// 这条走的是**装配好**的文件系统，不是 `SkillFs` 单测：`CompositeFs` 的路由表
+    /// 若把 `.agents/skills` 指到别的后端，单测绿了模型照样读不到。
+    #[tokio::test]
+    async fn platform_skill_scripts_are_reachable_through_the_mount() {
+        let (state, principal, workspace) = fixture().await;
+        let skill = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .find(|skill| skill.files.iter().any(|(path, _)| path.contains('/')))
+            .expect("至少要有一个多文件内置技能");
+        let fs = workspace_composite_fs(&state, &principal, &workspace, &[], None).expect("装配");
+
+        let entries = fs
+            .list_dir(&format!(".agents/skills/{}", skill.name), 1)
+            .await
+            .expect("列平台技能目录")
+            .entries;
+        let names: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert!(names.contains(&SKILL_FILE), "{names:?}");
+        let subdir = skill
+            .files
+            .iter()
+            .map(|(path, _)| *path)
+            .find(|path| path.contains('/'))
+            .expect("多文件技能要有子目录文件");
+        let (dir, file) = subdir.split_once('/').expect("子目录文件");
+        assert!(names.contains(&dir), "根下缺目录 {dir}: {names:?}");
+
+        let children = fs
+            .list_dir(&format!(".agents/skills/{}/{dir}", skill.name), 1)
+            .await
+            .expect("列子目录")
+            .entries;
+        assert!(
+            children.iter().any(|entry| entry.path == file),
+            "{dir} 里缺 {file}"
+        );
+        let read = fs
+            .read_file(&format!(".agents/skills/{}/{subdir}", skill.name), 1, None)
+            .await
+            .expect("读随包文件");
+        let expected = skill
+            .files
+            .iter()
+            .find(|(path, _)| *path == subdir)
+            .map(|(_, body)| *body)
+            .expect("随包文件正文");
+        assert_eq!(read.content, expected, "随包文件正文要能读到");
     }
 
     /// 6c) 白名单**不能**把停用的技能放出来（启停状态仍然优先）。
@@ -1328,7 +1498,7 @@ mod tests {
         assert_eq!(tool_names(narrowed), tool_names(full.clone()));
         assert_eq!(
             tool_names(full),
-            vec!["list_dir", "read_file", "write_file"]
+            vec!["edit_file", "grep", "list_dir", "read_file", "write_file"]
         );
         // 而投影确实被收窄了（脚本经控制面读同一个 SkillFs，因此同样看不到 b）。
         let narrowed = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&allow))

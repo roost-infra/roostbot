@@ -37,7 +37,18 @@ pub struct ThreadUsageView {
     /// 上下文占用比；窗口未知或没有 run 时 `null`。
     pub context_used_pct: Option<f64>,
     /// 线程当前模型 key；未设置且目录没有默认模型时 `null`。
+    ///
+    /// 注意这是**配置**（下一回合会用的模型），不是"最近实际服务的那个"。
     pub model: Option<String>,
+    /// 最近一个有用量的 run **实际服务**的模型 key（issue #187）。
+    ///
+    /// 与 `model` 的区别正是降级的意义：主模型 429 切到候选之后，这个字段是
+    /// 候选的 key。旧数据没有它 → `null`（未知，不是"没降级"）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_model: Option<String>,
+    /// 这些回合一共发生了多少次模型降级（issue #187）。
+    #[serde(default)]
+    pub fallbacks: u32,
 }
 
 /// 把存储事实折算成状态栏对象。
@@ -53,16 +64,11 @@ pub fn aggregate(
 ) -> ThreadUsageView {
     let mut totals = Usage::default();
     for usage in facts.usages.iter().flatten() {
-        totals.add(*usage);
+        totals.add(usage.clone());
     }
     // `flatten` + `rev`：跳过失败 / 旧 run 的 `None`，取最近一次真实用量。
-    let last_input = facts
-        .usages
-        .iter()
-        .rev()
-        .flatten()
-        .next()
-        .map(|usage| usage.input_tokens);
+    let last = facts.usages.iter().rev().flatten().next();
+    let last_input = last.map(|usage| usage.input_tokens);
     let context_used_tokens = last_input.unwrap_or(0);
     let context_used_pct = match last_input {
         Some(_) if context_window > 0 => {
@@ -83,6 +89,10 @@ pub fn aggregate(
         context_used_tokens,
         context_used_pct,
         model,
+        // "实际服务的模型"取**最近一个有用量的 run**（与上下文占用的取法同源）：
+        // 早期回合用的可能是别的模型，混起来没有意义。
+        used_model: last.and_then(|usage| usage.model.clone()),
+        fallbacks: totals.fallbacks,
     }
 }
 
@@ -205,6 +215,32 @@ mod tests {
         assert_eq!(view.tokens_per_sec, None);
         assert_eq!(view.context_used_tokens, 0);
         assert_eq!(view.context_used_pct, None);
+    }
+
+    /// issue #187：降级观测。`fallbacks` 跨回合累加，`used_model` 取最近那个 run。
+    #[test]
+    fn fallback_observability_is_aggregated_and_reports_the_serving_model() {
+        let older = Usage {
+            input_tokens: 100,
+            fallbacks: 1,
+            model: Some("deepseek-reasoner".to_owned()),
+            ..Usage::default()
+        };
+        // 最近一个 run 没有降级，但也没记模型（旧数据）→ used_model 仍是未知。
+        let newer = Usage {
+            input_tokens: 50,
+            ..Usage::default()
+        };
+        let view = aggregate(&facts(2, vec![Some(older.clone()), Some(newer)]), None, 0);
+        assert_eq!(view.fallbacks, 1, "降级次数跨回合累加");
+        assert_eq!(
+            view.used_model, None,
+            "最近那个 run 没记模型 = 未知，不是沿用旧的"
+        );
+
+        let view = aggregate(&facts(1, vec![Some(older)]), None, 0);
+        assert_eq!(view.fallbacks, 1);
+        assert_eq!(view.used_model.as_deref(), Some("deepseek-reasoner"));
     }
 
     /// 旧 run（`Usage` 加上 `steps` / `model_ms` 之前写的 JSON）必须可读。

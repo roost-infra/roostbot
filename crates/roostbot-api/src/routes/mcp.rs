@@ -25,8 +25,9 @@ use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_store::{
     BindingSettings, BindingSource, MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer,
-    McpServerDraft, McpServerKey, McpTransport, ToolBinding, ToolSnapshot, UserMcpBinding,
-    UserMcpServer, UserMcpServerDraft, classify_tool, resolve_tool, revokes_approval_rules,
+    McpServerDraft, McpServerKey, McpStoreError, McpTransport, ToolBinding, ToolSnapshot,
+    UserMcpBinding, UserMcpServer, UserMcpServerDraft, classify_tool, resolve_tool,
+    revokes_approval_rules,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,17 +90,22 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/mcp/servers/probe", || {
         post(probe_server)
     }),
-    // 券商 MCP 目录：v1 **明确不做券商连接** → 501 `brokerages_unsupported`，
-    // 不是空列表（空列表等于说"你还没连券商"，那是撒谎）。前端按
-    // `features.brokerages=false` 隐藏券商区块。
+    // 券商 MCP 目录（issue #201）：编进二进制的注册表 + 每用户开关。
+    // `enabled` 落在用户级 `mcp_servers` 行上（首次 PATCH 时创建），没有第二份
+    // 真相；图标按名字生成、可缓存、不读用户数据（iframe / `<img>` 不带 Bearer）。
     route(Method::GET, "/api/v1/mcp/brokerages", || {
         get(list_brokerages)
     }),
+    route(
+        Method::PATCH,
+        "/api/v1/mcp/brokerages/{name}/enabled",
+        || patch(set_brokerage_enabled),
+    ),
+    route(Method::GET, "/api/v1/mcp/brokerages/{name}/icon", || {
+        get(brokerage_icon)
+    }),
     // MCP：用户级 server（批次 5b，跨工作区；`scope='user'`，不绑工作区）。
-    // 显式**不做**：`PATCH /mcp/brokerages/{name}/enabled`、
-    // `GET /mcp/brokerages/{name}/icon`（v1 没有券商连接，改开关/取图标都无对象），以及
-    // `GET /mcp/vault/secrets/{name}/reveal`（密钥永不回显）——它们没有注册，
-    // 因此统一落到 404。
+    // `GET /mcp/vault/secrets/{name}/reveal` 仍**不做**（密钥永不回显）→ 404。
     route(Method::POST, "/api/v1/mcp/servers", || {
         post(create_user_server)
     }),
@@ -1266,9 +1272,11 @@ pub async fn import_user_servers(
 // ===========================================================================
 // 内置目录：清单是部署配置（`builtin_mcp.json`），enabled 是每用户状态。
 //
-// **不做**：`PATCH /mcp/brokerages/{name}/enabled` / `GET /mcp/brokerages/{name}/icon`
-// （v1 没有券商连接，空目录之外没有可开关/取图标的对象），
-// `GET /mcp/vault/secrets/{name}/reveal`（密钥永不回显）。都没有注册 → 404。
+// 券商目录（issue #201）也在这里：注册表编在二进制里（`crate::brokerages`），
+// `enabled` 落在用户级 `mcp_servers` 行（第一次 PATCH 时创建，与 `/mcp/servers`
+// 同一份真相）；图标按名字生成、可缓存、不要求 Bearer（`<img>` 不会带）。
+//
+// **仍不做**：`GET /mcp/vault/secrets/{name}/reveal`（密钥永不回显）→ 404。
 // ===========================================================================
 
 /// 一条内置服务（名字 / 描述 / transport + 该用户是否启用）。
@@ -1413,24 +1421,141 @@ pub async fn start_user_server_oauth(
     }))
 }
 
-/// `GET /api/v1/mcp/brokerages` —— 券商 MCP 目录：**501 `brokerages_unsupported`**。
+/// `GET /api/v1/mcp/brokerages` —— 券商 MCP 目录（issue #201）。
 ///
-/// v1 **明确不做券商连接**（不下单、不接券商账号）。接口存在是为了让"没做"有
-/// 一个机器可读的答案，而不是让前端猜：404 会被当成"加载失败"重试，空列表
-/// （`{brokerages: []}`）则等于告诉用户"你还没连券商"——两句都不是事实。
-/// 事实是"这个产品不提供券商连接"，所以是 501，前端按 `features.brokerages=false`
-/// 连调用都不发。
-///
-/// 为什么仍然要求 Bearer：目录是账号级配置面，与同模块的 `/mcp/servers` 一致。
+/// 注册表是编进二进制的 `crate::brokerages::BROKERAGES`；每行额外带 `enabled`
+/// ——用户级 `mcp_servers` 行存在时取它的开关，不存在即 `false`。只读，不做
+/// 任何上游调用。前端按 `features.brokerages` 决定是否显示入口。
 pub async fn list_brokerages(
-    State(_state): State<AppState>,
-    _principal: Principal,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    Err(ApiError::not_implemented_with(json!({
-        "code": "brokerages_unsupported",
-        "message": "v1 明确不做券商连接（不下单、不接券商账号），本部署没有任何券商连接器",
-        "hint": "前端按 features.brokerages=false 隐藏券商区块",
+    State(state): State<AppState>,
+    principal: Principal,
+) -> Result<Json<serde_json::Value>, McpError> {
+    let rows = state
+        .stores
+        .mcp_user
+        .list_servers(&principal.user_id)
+        .await?;
+    let mut brokerages = Vec::with_capacity(crate::brokerages::BROKERAGES.len());
+    for brokerage in crate::brokerages::BROKERAGES {
+        let row = rows.iter().find(|row| row.name == brokerage.name);
+        let mut value = serde_json::to_value(brokerage)
+            .map_err(|err| McpError::Unavailable(err.to_string()))?;
+        value["enabled"] = json!(row.is_some_and(|row| row.enabled));
+        brokerages.push(value);
+    }
+    Ok(Json(json!({ "brokerages": brokerages })))
+}
+
+/// `PATCH /api/v1/mcp/brokerages/{name}/enabled`
+///
+/// 幂等：第一次为该用户创建用户级 server 行（地址/transport 来自注册表），
+/// 之后只改 `enabled`。竞态由唯一索引兜底——并发首次创建时输家回落到
+/// `set_enabled`，不会出现两行。
+pub async fn set_brokerage_enabled(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<EnabledBody>,
+) -> Result<Json<serde_json::Value>, McpError> {
+    let Some(brokerage) = crate::brokerages::find(&name) else {
+        return Err(McpError::Api(ApiError::not_found_with(json!({
+            "code": "brokerage_not_found",
+            "name": name,
+        }))));
+    };
+    let Some(enabled) = body.enabled else {
+        return Err(McpError::bad_request(json!({
+            "code": "invalid_enabled",
+            "message": "enabled 必须是布尔值",
+        })));
+    };
+    let server = match state
+        .stores
+        .mcp_user
+        .get_server(&principal.user_id, &name)
+        .await
+    {
+        Ok(_server) => {
+            state
+                .stores
+                .mcp_user
+                .set_enabled(&principal.user_id, &name, enabled)
+                .await?
+        }
+        Err(McpStoreError::ServerNotFound(_)) => {
+            let draft = UserMcpServerDraft {
+                name: brokerage.name.to_owned(),
+                transport: McpTransport::Http,
+                command: None,
+                args: Vec::new(),
+                env_refs: Vec::new(),
+                url: Some(brokerage.url.to_owned()),
+                header_refs: Vec::new(),
+                enabled,
+                new_workspaces: false,
+            };
+            match state
+                .stores
+                .mcp_user
+                .create_server(&principal.user_id, draft)
+                .await
+            {
+                Ok(server) => server,
+                // 另一个 PATCH 抢先建了行：幂等地改成这次请求的开关。
+                Err(McpStoreError::ServerExists(_)) => {
+                    state
+                        .stores
+                        .mcp_user
+                        .set_enabled(&principal.user_id, &name, enabled)
+                        .await?
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+    Ok(Json(json!({
+        "name": server.name,
+        "enabled": server.enabled,
+        "transport": server.transport,
+        "url": server.url,
+        "command": server.command,
+        "args": server.args,
+        "env_refs": server.env_refs,
+        "header_refs": server.header_refs,
+        "env": {},
+        "headers": {},
+        "description": brokerage.description,
+        "instruction": "",
+        "tool_exposure_mode": "all",
+        "oauth_status": null,
+        "new_workspaces": server.new_workspaces,
+        "tools_count": server.tools.len(),
+        "tools_synced_at": server.tools_synced_at,
+        "created_at": server.created_at,
+        "updated_at": server.updated_at,
+        "source": "brokerage",
     })))
+}
+
+/// `GET /api/v1/mcp/brokerages/{name}/icon`
+///
+/// 由名字生成的 SVG 字母标，公开可缓存。`<img src>` 不会带 `Authorization`，
+/// 所以**不要求 Bearer**；不存在的券商 404。
+pub async fn brokerage_icon(AxumPath(name): AxumPath<String>) -> Result<Response, ApiError> {
+    let Some(svg) = crate::brokerages::icon_svg(&name) else {
+        return Err(ApiError::not_found_with(json!({
+            "code": "brokerage_not_found",
+            "name": name,
+        })));
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .header(header::CACHE_CONTROL, "public, max-age=86400, immutable")
+        .header(header::ETAG, format!("\"brokerage-{name}-v1\""))
+        .body(axum::body::Body::from(svg))
+        .map_err(|err| ApiError::Internal(format!("构造券商图标响应失败: {err}")))
 }
 
 #[cfg(test)]
@@ -1682,35 +1807,9 @@ mod tests {
 
     // ---------------------------------------------------------- /mcp/brokerages
 
-    /// A3：v1 不做券商连接 → **501 `brokerages_unsupported`**，不是空列表。
-    /// 空列表会读成"你还没连券商"（撒谎）；501 的机器可读码才是事实。
+    /// 目录是编进二进制的注册表；新用户没有任何行，全部 `enabled=false`。
     #[tokio::test]
-    async fn brokerages_are_a_501_because_v1_does_not_connect_brokerages() {
-        let error = list_brokerages(
-            State(test_state()),
-            Principal {
-                user_id: "alice".to_owned(),
-            },
-        )
-        .await
-        .expect_err("v1 不接券商");
-        assert_eq!(error.status(), StatusCode::NOT_IMPLEMENTED);
-        let detail = error.detail_json();
-        assert_eq!(detail["code"], "brokerages_unsupported");
-        assert!(
-            detail["message"]
-                .as_str()
-                .is_some_and(|message| !message.is_empty())
-        );
-        assert!(
-            detail.get("brokerages").is_none(),
-            "501 里不能夹带空的券商列表，那等于给前端一条假数据: {detail}"
-        );
-    }
-
-    /// 完整路由：501 的 `detail.code` 稳定（前端 / 探针都按它判定）。
-    #[tokio::test]
-    async fn brokerages_route_is_501_with_the_code() {
+    async fn brokerages_route_lists_the_shipped_registry() {
         let app = crate::router::router(test_state());
         let response = app
             .oneshot(
@@ -1722,7 +1821,7 @@ mod tests {
             )
             .await
             .expect("请求");
-        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.status(), StatusCode::OK);
         let body = response
             .into_body()
             .collect()
@@ -1730,10 +1829,13 @@ mod tests {
             .expect("读体")
             .to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
-        assert_eq!(json["detail"]["code"], "brokerages_unsupported");
+        let rows = json["brokerages"].as_array().expect("brokerages 数组");
+        assert!(!rows.is_empty());
+        assert!(rows.iter().any(|row| row["name"] == "moomoo"));
+        assert!(rows.iter().all(|row| row["enabled"] == false));
     }
 
-    /// A3：未授权 → 401（目录是账号级配置面）。
+    /// 未授权 → 401（目录是账号级配置面）。
     #[tokio::test]
     async fn brokerages_route_rejects_a_request_without_a_bearer() {
         let app = crate::router::router(test_state());
@@ -1749,16 +1851,73 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// A3 的"不存在"边：空目录之外没有可开关的券商对象，改开关仍是 404
-    /// （明确不在 v1 范围，不假造成功）。
+    /// 开关幂等落库：第一次创建用户级行，第二次只改开关；目录随之回显。
     #[tokio::test]
-    async fn brokerage_toggle_is_still_not_implemented() {
+    async fn brokerage_toggle_creates_then_persists_the_user_row() {
+        let state = test_state();
+        let app = crate::router::router(state);
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri("/api/v1/mcp/brokerages/robinhood/enabled")
+                        .header("authorization", "Bearer alice")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"enabled":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .expect("请求");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("读体")
+                .to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+            assert_eq!(json["name"], "robinhood");
+            assert_eq!(json["enabled"], true);
+            assert_eq!(json["transport"], "http");
+        }
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp/brokerages")
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("请求");
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读体")
+            .to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        let row = json["brokerages"]
+            .as_array()
+            .expect("brokerages 数组")
+            .iter()
+            .find(|row| row["name"] == "robinhood")
+            .expect("robinhood");
+        assert_eq!(row["enabled"], true);
+    }
+
+    /// 未知券商 → 404（不假造成功）。
+    #[tokio::test]
+    async fn brokerage_toggle_rejects_an_unknown_name() {
         let app = crate::router::router(test_state());
         let response = app
             .oneshot(
                 Request::builder()
                     .method("PATCH")
-                    .uri("/api/v1/mcp/brokerages/robinhood/enabled")
+                    .uri("/api/v1/mcp/brokerages/not-a-broker/enabled")
                     .header("authorization", "Bearer alice")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"enabled":true}"#))

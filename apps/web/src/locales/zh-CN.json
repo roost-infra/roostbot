@@ -122,6 +122,7 @@
   "sidebar": {
     "dashboard": "仪表盘",
     "chatAgent": "智能对话",
+    "knowledge": "知识库",
     "marketView": "行情中心",
     "automations": "自动化",
     "settings": "设置",
@@ -836,17 +837,204 @@
         "notConfiguredHint": "服务器没有配置行情数据源。"
       },
 
+      "ashareBreadth": {
+        "title": "涨跌分布",
+        "description": "涨跌家数、涨停跌停与 13 档分布。",
+        "temperature": "市场温度",
+        "up": "上涨",
+        "down": "下跌",
+        "flat": "平盘",
+        "limitUp": "涨停",
+        "limitDown": "跌停",
+        "empty": "暂无涨跌数据",
+        "emptyHint": "全市场列表没有返回任何报价。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareMoversBoard": {
+        "title": "涨跌排行",
+        "description": "按涨跌幅、量比、换手率或振幅排出的市场领先者。",
+        "fields": {
+          "change": "涨跌幅",
+          "volumeRatio": "量比",
+          "turnover": "换手",
+          "amplitude": "振幅"
+        },
+        "columns": {
+          "name": "名称",
+          "price": "现价",
+          "change": "涨跌",
+          "figure": "指标"
+        },
+        "summary": "{{stocks}} 只 · 成交 {{amount}}",
+        "empty": "暂无排行",
+        "emptyHint": "这个排序字段返回了空列表。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareSectorHeat": {
+        "title": "板块热力",
+        "description": "行业与概念板块的红绿热力图。",
+        "kind": {
+          "industry": "行业",
+          "concept": "概念"
+        },
+        "empty": "暂无板块数据",
+        "emptyHint": "板块列表返回了空结果。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareVolumeSurge": {
+        "title": "放量榜",
+        "description": "成交高于自身近期均量的标的。",
+        "days": "{{days}} 日",
+        "columns": {
+          "name": "名称",
+          "ratio": "量比",
+          "amount": "成交额",
+          "change": "涨跌"
+        },
+        "empty": "暂无放量标的",
+        "emptyHint": "当前没有标的成交高于近期均量。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareTechnicals": {
+        "title": "技术指标",
+        "description": "由服务端计算的单只 A 股 MA / MACD / RSI。",
+        "symbol": "标的",
+        "waiting": "等待足够的 K 线来预热指标。",
+        "empty": "暂无指标数据",
+        "emptyHint": "这只标的的日线读取失败。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareLimitPools": {
+        "title": "涨跌停池",
+        "description": "最近交易日的涨停、跌停与炸板池。",
+        "kinds": {
+          "up": "涨停",
+          "down": "跌停",
+          "broken": "炸板"
+        },
+        "columns": {
+          "name": "名称",
+          "price": "价格",
+          "change": "涨跌幅",
+          "sealAmount": "封单额",
+          "boards": "连板",
+          "continuousBoards": "连续跌停",
+          "openTimes": "开板次数",
+          "firstSeal": "首封时间",
+          "limitPrice": "涨停价",
+          "amplitude": "振幅"
+        },
+        "dataDate": "数据日 {{date}}",
+        "empty": "该池暂无标的",
+        "emptyHint": "这个交易日的池子返回为空。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareSentiment": {
+        "title": "涨停情绪",
+        "description": "连板高度、封板率、晋级率、昨日涨停溢价与亏钱效应。",
+        "dataDate": "数据日 {{date}}",
+        "kpi": {
+          "maxBoards": "连板高度",
+          "sealRate": "封板率",
+          "promotionRate": "晋级率",
+          "premium": "昨涨停溢价",
+          "losingEffect": "亏钱效应"
+        },
+        "trendLabel": "近 {{days}} 个交易日涨停家数",
+        "trendEmpty": "暂无每日历史",
+        "noYesterdayHistory": "本地暂无昨日历史，昨日口径指标显示 —。",
+        "empty": "暂无情绪数据",
+        "emptyHint": "四个池子在这个交易日没有返回数据。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareUnusual": {
+        "title": "盘口异动",
+        "description": "按类型过滤的市场异动流水。",
+        "filter": "异动类型",
+        "allTypes": "全部类型",
+        "types": {
+          "rocket": "火箭发射",
+          "rebound": "快速反弹",
+          "bigBuy": "大笔买入",
+          "sealUp": "封涨停板",
+          "openDown": "打开跌停板",
+          "bigBid": "有大买盘",
+          "auctionUp": "竞价上涨",
+          "gapUp5d": "高开5日线",
+          "gapUp": "向上缺口",
+          "high60d": "60日新高",
+          "surge60d": "60日大幅上涨",
+          "accelerateDown": "加速下跌",
+          "plunge": "高台跳水",
+          "bigSell": "大笔卖出",
+          "sealDown": "封跌停板",
+          "openUp": "打开涨停板",
+          "bigAsk": "有大卖盘",
+          "auctionDown": "竞价下跌",
+          "gapDown5d": "低开5日线",
+          "gapDown": "向下缺口",
+          "low60d": "60日新低",
+          "slump60d": "60日大幅下跌"
+        },
+        "columns": {
+          "time": "时间",
+          "name": "名称",
+          "type": "类型",
+          "info": "相关信息"
+        },
+        "empty": "暂无盘口异动",
+        "emptyHint": "这个过滤条件下最新窗口没有异动。",
+        "notEnabled": "服务器未配置行情数据。"
+      },
+      "ashareComboRisk": {
+        "title": "组合风险",
+        "description": "把自选股当成一个组合来读：波动率、回撤、Beta 与持仓相关性矩阵。",
+        "notEnabled": "服务器未配置行情数据。",
+        "empty": "暂无组合风险",
+        "emptyHint": "把标的加入自选，即可按一个组合读取它们。",
+        "watchlistUnavailable": "自选列表读取失败。",
+        "waiting": "正在等待自选组合的风险读数。",
+        "weightMode": {
+          "label": "权重",
+          "equal": "等权",
+          "custom": "自定义"
+        },
+        "weight": "权重",
+        "weightsHint": "按自选顺序发送；全为 0 时回退为等权。",
+        "metrics": {
+          "volatility": "波动率",
+          "maxDrawdown": "最大回撤",
+          "sharpe": "夏普",
+          "beta": "Beta"
+        },
+        "concentration": "集中度",
+        "top1": "第一大权重",
+        "hhi": "HHI",
+        "correlation": "相关性",
+        "noData": "暂无相关性数据",
+        "insufficientHistory": "对齐后的历史长度不足（{{available}} / {{minimum}} 个交易日）。",
+        "insufficientHistoryHint": "试试减少标的，或拉长回看窗口。"
+      },
       "presets": {
         "ashare": {
           "name": "A 股看盘",
           "tag": "盘口优先",
-          "description": "A 股指数、自选盘口、Agent 工作台与数据健康，一屏读完。",
+          "description": "整个 A 股市场一屏读完：涨跌停池与涨停情绪、盘口异动、涨跌分布与板块热力、涨跌排行与放量榜、选中标的的技术指标、自选盘口、Agent 工作台与数据健康。",
           "bestFor": "边看 A 股盘面，边让 Agent 干活",
           "pills": {
             "indices": "指数条",
+            "limitPools": "涨跌停池",
+            "sentiment": "涨停情绪",
+            "unusual": "盘口异动",
+            "breadth": "涨跌分布",
+            "sectorHeat": "板块热力",
+            "volumeSurge": "放量榜",
+            "movers": "涨跌排行",
+            "technicals": "技术指标",
             "watchlist": "自选盘口",
             "agentDesk": "Agent 工作台",
-            "health": "数据健康"
+            "health": "数据健康",
+            "comboRisk": "组合风险"
           }
         },
         "morningBrief": {
@@ -1370,6 +1558,29 @@
         "noResults": "没有匹配的笔记。",
         "searchPlaceholder": "搜索笔记…",
         "unavailable": "知识库未配置"
+      },
+      "knowledgeRecent": {
+        "title": "最近的笔记",
+        "description": "agent 最近写进 vault 的笔记，点开即读。",
+        "all": "全部",
+        "loading": "加载中…",
+        "failed": "读取失败",
+        "empty": "还没有笔记。让 agent 写一篇。",
+        "kindNote": "笔记",
+        "kindStock": "标的"
+      },
+      "knowledgeRelatedStock": {
+        "title": "相关笔记",
+        "description": "与自选和持仓相关的知识库笔记。",
+        "all": "全部",
+        "loading": "正在读取相关笔记…",
+        "failed": "读取相关笔记失败",
+        "partialFailed": "部分标的读取失败",
+        "retry": "重试",
+        "empty": "还没有相关笔记",
+        "emptyHint": "提到你关注标的的笔记会出现在这里。",
+        "noSymbols": "先在自选或持仓中加入标的，就能看到相关笔记。",
+        "kindNote": "笔记"
       }
     },
     "brief": {
@@ -4138,7 +4349,9 @@
       "searchKnowledgeBase": "搜索知识库",
       "listRooms": "房间",
       "readRoom": "读房间",
-      "postToRoom": "房间发言"
+      "postToRoom": "房间发言",
+      "showWidget": "内联小组件",
+      "getPreviewUrl": "预览应用"
     },
     "completed": {
       "activatedSkill": "已激活技能",
@@ -4258,6 +4471,10 @@
       "sendingTo": "发送到 {{app}}...",
       "sendingMessage": "发送消息...",
       "listingMessageTargets": "获取发送目标...",
+      "renderingWidget": "渲染组件...",
+      "renderingWidgetName": "正在渲染 {{name}}...",
+      "startingPreview": "启动预览...",
+      "startingPreviewName": "正在启动 {{name}}...",
       "processing": "处理中...",
       "fetchingSymbolOptions": "获取 {{symbol}} 期权...",
       "fetchingOptions": "获取期权...",
@@ -6990,6 +7207,10 @@
       "contentDesk": {
         "name": "内容工作台",
         "description": "灵感、初稿、排期、复盘和写作风格。"
+      },
+      "knowledgeVault": {
+        "name": "知识库",
+        "description": "agent 的笔记本：在仪表盘看最近和相关标的的笔记。"
       }
     },
     "hithink": {
@@ -7905,5 +8126,39 @@
     "openInBrowser": "在 Agent 浏览器中打开",
     "openInNewTab": "在新标签页中打开",
     "copyLink": "复制链接"
+  },
+  "knowledge": {
+    "title": "知识库",
+    "loading": "正在读取 vault…",
+    "failed": "读不到知识库",
+    "retry": "重试",
+    "welcome": "从左边挑一篇笔记开始读。",
+    "welcomeHint": "⌘K 可以按关键词搜索整个 vault。",
+    "empty": {
+      "hint": "vault 还是空的。让 agent 写第一篇：在对话里说「把这件事记到知识库」。"
+    },
+    "tree": {
+      "label": "vault 目录"
+    },
+    "note": {
+      "back": "返回",
+      "loading": "正在读取笔记…",
+      "failed": "这篇笔记打不开",
+      "updated": "更新于 {{time}}",
+      "truncated": "内容较长，只显示前一部分",
+      "copyCode": "复制代码",
+      "imageMissing": "图片 {{name}} 打不开"
+    },
+    "search": {
+      "open": "搜索 vault",
+      "trigger": "搜索笔记",
+      "title": "搜索 vault",
+      "placeholder": "搜索 vault…",
+      "hint": "输入关键词，例如 茅台、白酒 或 600519。",
+      "searching": "搜索中…",
+      "noResults": "没有匹配的笔记",
+      "failed": "搜索失败，稍后再试",
+      "close": "关闭"
+    }
   }
 }

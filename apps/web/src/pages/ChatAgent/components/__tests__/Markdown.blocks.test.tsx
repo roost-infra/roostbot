@@ -7,7 +7,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { buildReply } from '@e2e/perf/streamFixture';
+import { buildReply } from '@e2e/perf/replyFixture';
 
 const mode = vi.hoisted(() => ({ whole: false }));
 vi.mock('../../utils/markdownBlocks', async () => {

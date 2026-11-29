@@ -421,7 +421,13 @@ async fn resolve_model(
     principal: &Principal,
     bot: &Bot,
     requested: Option<&str>,
-) -> Result<crate::conversation::TurnModel, BotError> {
+) -> Result<
+    (
+        crate::conversation::TurnModel,
+        Vec<crate::conversation::TurnModelFallback>,
+    ),
+    BotError,
+> {
     let selected = requested
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -435,24 +441,18 @@ async fn resolve_model(
         .as_deref()
         .map(str::trim)
         .filter(|provider| !provider.is_empty());
-    let resolved = state
+    // issue #187：房间回合同样走完整的降级链。
+    let chain = state
         .catalog
-        .resolve_for_provider(&selected, plan, bot_provider)
+        .resolve_chain(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
-    let context_window = resolved.context_window;
-    let model = state.model_factory.build(&resolved).map_err(|err| {
+    crate::conversation::build_turn_chain(state, chain).map_err(|err| {
         tracing::error!(model = %selected, error = %err, "模型构造失败");
         state.mark_model_unavailable(&selected);
         BotError::Api(ApiError::ModelInitFailed {
             model: selected.clone(),
             reason: err.to_string(),
         })
-    })?;
-    Ok(crate::conversation::TurnModel {
-        model,
-        context_window,
-        provider: resolved.provider,
-        key: resolved.key,
     })
 }
 
@@ -848,7 +848,8 @@ pub async fn post_message(
 
     // T8b：会话级 system / 技能清单先于本轮 user item 落库（房间也走同一条
     // 头部不变量：每个房间线程只有一条会话级 system，之后变化才追加）。
-    crate::conversation::sync_session_system(
+    // issue #92：返回值是本回合可用技能名，交给读触发中间件做已知技能校验。
+    let known_skills = crate::conversation::sync_session_system(
         &state,
         thread_id,
         turn_id,
@@ -904,12 +905,15 @@ pub async fn post_message(
     let has_responder = responder.is_some();
     match (model, responder) {
         (
-            Some(crate::conversation::TurnModel {
-                model,
-                context_window,
-                provider,
-                key,
-            }),
+            Some((
+                crate::conversation::TurnModel {
+                    model,
+                    context_window,
+                    provider,
+                    key,
+                },
+                fallbacks,
+            )),
             responder,
         ) => spawn_run(
             &state,
@@ -925,6 +929,11 @@ pub async fn post_message(
                 resume: Vec::new(),
                 // 房间回合没有消息级技能：技能注入只在线程发送（`POST /messages`）接线。
                 skills: Vec::new(),
+                // 房间也跑 `sync_session_system`（有会话级 system / 技能清单），
+                // 所以读触发同样按清单校验（issue #92）。
+                known_skills,
+                // 排队的文件评论只在线程发送时领走并注入。
+                comments: Vec::new(),
                 model,
                 context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围
@@ -932,9 +941,14 @@ pub async fn post_message(
                 bot: responder,
                 // vault 发布只在 turn.rs 的线程回合路径接线；房间这一轮不写。
                 vault_file: None,
+                // 房间回合同样不问网关：没有 grant，工具权限用 responder 的 bot 行。
+                grant: None,
                 source: roostbot_telemetry::RunSource::Room,
                 provider,
                 model_key: key,
+                fallbacks,
+                // 房间回合永远不是子代理（没有父线程、不走角色预设）。
+                role: None,
             },
         ),
         (None, _) => {

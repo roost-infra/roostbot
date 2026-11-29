@@ -103,7 +103,8 @@ impl Model for FakeCacheModel {
             estimated: false,
             ..Usage::default()
         };
-        self.usages.lock().expect("锁未被毒化").push(usage);
+        // Usage 不是 Copy（issue #187 加了实际模型 key），记录与响应用两份。
+        self.usages.lock().expect("锁未被毒化").push(usage.clone());
 
         let step = self
             .script
@@ -494,7 +495,7 @@ async fn ten_step_turn_hits_at_least_95_percent() {
     }
 
     // 验收 1：cache_read / input ≥ 0.95。
-    let usage = *outcome.usage();
+    let usage = outcome.usage().clone();
     let ratio = usage.cache_hit_ratio().expect("input > 0");
     assert!(
         ratio >= 0.95,

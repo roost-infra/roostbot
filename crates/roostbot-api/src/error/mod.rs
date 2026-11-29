@@ -13,6 +13,7 @@ pub mod billing;
 pub mod bot;
 pub mod bot_market;
 pub mod computer;
+pub mod insight;
 pub mod integration;
 
 pub use computer::ComputerError;

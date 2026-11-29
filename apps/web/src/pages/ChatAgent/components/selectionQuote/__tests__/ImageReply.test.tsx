@@ -26,10 +26,16 @@ describe('ImageReply with a slow image', () => {
     toast.mockClear();
   });
 
+  // A hand-built response: jsdom's `Response` cannot take a jsdom `Blob` (its
+  // `blob()` reads a Node stream the jsdom Blob does not have), and the
+  // component only asks for `ok` and `blob()`.
   const slowImage = () => {
-    let arrive = (_: Response) => {};
-    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { arrive = resolve; })));
-    return () => arrive(new Response(new Blob(['x'], { type: 'image/png' })));
+    let arrive = (_: Pick<Response, 'ok' | 'blob'>) => {};
+    vi.stubGlobal('fetch', vi.fn(() => new Promise((resolve) => { arrive = resolve; })));
+    return () => arrive({
+      ok: true,
+      blob: async () => new Blob(['x'], { type: 'image/png' }),
+    });
   };
 
   it('adds it to the draft it was asked from', async () => {

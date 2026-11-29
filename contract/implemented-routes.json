@@ -76,6 +76,14 @@
     "path": "/api/v1/workspaces/reorder"
   },
   {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/tool-surface"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/workspaces/{workspace_id}/tool-surface"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/move"
   },
@@ -268,6 +276,14 @@
     "path": "/api/v1/threads/{thread_id}/messages"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/threads/messages"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/retry"
+  },
+  {
     "method": "GET",
     "path": "/api/v1/threads/{thread_id}"
   },
@@ -282,6 +298,26 @@
   {
     "method": "GET",
     "path": "/api/v1/threads/{thread_id}/events"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/messages/stream"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/stream"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/threads/{thread_id}/watch"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/summarize"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/offload"
   },
   {
     "method": "GET",
@@ -310,6 +346,14 @@
   {
     "method": "DELETE",
     "path": "/api/v1/threads/{thread_id}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/fork"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/threads/{thread_id}/rewind"
   },
   {
     "method": "POST",
@@ -513,6 +557,18 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/orders"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/orders/{attempt_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/sec-proxy/document"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/mcp/servers"
   },
   {
@@ -554,6 +610,14 @@
   {
     "method": "GET",
     "path": "/api/v1/mcp/brokerages"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/mcp/brokerages/{name}/enabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/brokerages/{name}/icon"
   },
   {
     "method": "POST",
@@ -769,7 +833,43 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/market-data/ashare/breadth"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/rank"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/sectors"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/volume-surge"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/limit-pools"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/unusual"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/sentiment"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/combo-risk"
+  },
+  {
+    "method": "GET",
     "path": "/ws/v1/market-data/status"
+  },
+  {
+    "method": "GET",
+    "path": "/ws/v1/market-data/aggregates/{market}"
   },
   {
     "method": "GET",
@@ -802,6 +902,18 @@
   {
     "method": "GET",
     "path": "/api/v1/research/quarter/{symbol}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/insights/today"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/insights/generate"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/insights/{market_insight_id}"
   },
   {
     "method": "GET",

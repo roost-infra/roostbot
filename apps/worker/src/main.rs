@@ -24,10 +24,13 @@ use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{TimeDelta, Utc};
-use roostbot_api::{AppState, V2SecretBox};
-use roostbot_core::Settings;
+use roostbot_api::V2SecretBox;
+use roostbot_api::gateway::{GATEWAY_URL_ENV, HttpGrantIssuer, SERVICE_TOKEN_ENV};
+use roostbot_api::{AppState, AppStateBuilder};
+use roostbot_core::{Env, Settings};
 use roostbot_store::ApprovalStore;
 use roostbot_telemetry::TelemetryConfig;
+use tracing::Instrument;
 
 const LEASE: TimeDelta = TimeDelta::seconds(60);
 const MAX_ATTEMPTS: i32 = 5;
@@ -111,12 +114,18 @@ async fn main() -> anyhow::Result<()> {
     seed_run_reaper(&pool).await?;
     seed_run_waker(&pool).await?;
 
+    // 网关（ADR 0023）：worker 起回合（`automation_fire` / 唤醒的 `start_turn`）
+    // 与 API 走**同一条** grant 申请路径，所以接线与失败语义也必须一致——
+    // worker 少一根线，非 dev 的每一次自动化触发都会 503 `gateway_unconfigured`。
+    let gateway = gateway_from_env(settings.env)?;
+
     // worker 与 API 共用同一套起回合能力（`roostbot_api::turn`）：
     // 自动化触发不能自己复制一份准入 / 落库逻辑。
-    let state = AppState::builder(settings.clone(), Some(pool.clone()))
+    let mut builder = AppState::builder(settings.clone(), Some(pool.clone()))
         .with_telemetry(telemetry.telemetry())
-        .with_secret_box(Arc::new(secrets))
-        .build();
+        .with_secret_box(Arc::new(secrets));
+    builder = with_gateway(builder, gateway);
+    let state = builder.build();
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。
     roostbot_api::telemetry_sampler::spawn(&state);
@@ -173,10 +182,7 @@ async fn main() -> anyhow::Result<()> {
                 match result {
                     Ok(true) => {}
                     Ok(false) => tokio::time::sleep(Duration::from_millis(500)).await,
-                    Err(err) => {
-                        tracing::error!(error = %err, "认领失败");
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
             }
         }));
@@ -196,6 +202,52 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %err, "telemetry 关停失败");
     }
     Ok(())
+}
+
+/// 网关接线（`apps/server` 的同一套语义，见 `HttpGrantIssuer` 的模块文档）。
+///
+/// - 非 dev 缺 `ROOSTBOT_GATEWAY_URL` → **启动失败**：没有网关就没有 grant，
+///   起回合一律 503，带病启动只会把配置错误推迟到第一次自动化触发；
+/// - 只配 URL 没配服务令牌 → 配置错误（`from_values` 拒绝，不静默不带令牌）；
+/// - dev 缺配置 → `Ok(None)`，回合路径走进程内 vault 发布。
+fn gateway_from_env(env: Env) -> anyhow::Result<Option<HttpGrantIssuer>> {
+    gateway_config(
+        std::env::var(GATEWAY_URL_ENV).ok().as_deref(),
+        std::env::var(SERVICE_TOKEN_ENV).ok().as_deref(),
+        env,
+    )
+}
+
+/// [`gateway_from_env`] 的纯函数核心（测试不碰进程环境）。
+fn gateway_config(
+    base_url: Option<&str>,
+    service_token: Option<&str>,
+    env: Env,
+) -> anyhow::Result<Option<HttpGrantIssuer>> {
+    let issuer = HttpGrantIssuer::from_values(base_url, service_token)
+        .context("解析 ROOSTBOT_GATEWAY_URL / ROOSTBOT_SERVICE_TOKEN 失败")?;
+    if issuer.is_none() && !env.is_dev() {
+        anyhow::bail!("非 dev 环境必须配置 ROOSTBOT_GATEWAY_URL（起回合需要网关签发 grant）");
+    }
+    Ok(issuer)
+}
+
+/// 把启动时校验过的网关配置挂到状态上。
+///
+/// **唯一接线点**：`main` 与测试都走这里，否则"worker 带 issuer"只靠一句注释
+/// 保证——`automation_fire` / 唤醒的回合会在非 dev 静默回退成 503。
+fn with_gateway(builder: AppStateBuilder, gateway: Option<HttpGrantIssuer>) -> AppStateBuilder {
+    let Some(issuer) = gateway else {
+        tracing::warn!(
+            "未配置 {GATEWAY_URL_ENV}（dev）：worker 起回合用进程内 vault 发布，不签发 grant"
+        );
+        return builder;
+    };
+    tracing::info!(
+        base_url = issuer.base_url(),
+        "网关已配置：worker 起回合时同样申请短时 grant"
+    );
+    builder.with_grant_issuer(Arc::new(issuer))
 }
 
 /// 启动时播种一次交棒命令的回写任务（幂等）。
@@ -313,24 +365,66 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
     let pool = state
         .db
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("worker 需要 DATABASE_URL"))?;
+        .ok_or_else(|| anyhow::anyhow!("worker 需要 DATABASE_URL"))
+        .inspect_err(|err| tracing::error!(error = %err, "认领失败"))?;
     let Some(job) = roostbot_db::JobRepo::claim(pool, worker_id, LEASE)
         .await
-        .context("认领任务失败")?
+        .context("认领任务失败")
+        .inspect_err(|err| tracing::error!(error = %err, "认领失败"))?
     else {
         return Ok(false);
     };
 
-    tracing::info!(job_id = %job.id, kind = %job.kind, attempts = job.attempts, "处理任务");
+    // 队列指标（§7）——**job id 绝不进 metric label**（基数红线）：
+    // - `job_claim_latency_seconds`：`run_at`（落库 / 退避重排的到期时刻）→ 认领时刻；
+    // - `job_attempts_total`：每次认领 +1（数据库在同一 CAS 里 `attempts + 1`，
+    //   所以 `job.attempts` 就是这次是第几次尝试，含重试）。
+    let claimed_at = Utc::now();
+    state
+        .telemetry
+        .job_claim_latency(claim_latency_seconds(job.run_at, claimed_at));
+    state.telemetry.job_attempt();
 
-    let outcome = match job.kind.as_str() {
+    tracing::info!(job_id = %job.id, kind = %job.kind, attempts = job.attempts, "处理任务");
+    // 任务处理的业务 span：`job_id` 只进 span 字段（查 trace / 日志用），不进指标。
+    let job_span = tracing::info_span!(
+        "job",
+        job_id = %job.id,
+        kind = %job.kind,
+        attempt = job.attempts,
+    );
+    // 处理、结果落库与日志共享 span，便于关联到同一次任务尝试。
+    async {
+        let result = match process_job(state, pool, worker_id, &job).await {
+            Ok(()) => roostbot_db::JobRepo::complete(pool, job.id)
+                .await
+                .map(|()| tracing::debug!("任务已完成")),
+            Err(err) => roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS)
+                .await
+                .map(|()| tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排")),
+        };
+        result.inspect_err(|err| tracing::error!(error = %err, "写入任务结果失败"))?;
+        Ok(true)
+    }
+    .instrument(job_span)
+    .await
+}
+
+/// 按 `kind` 分派一条已认领的任务（在 `job` span 里跑）。
+async fn process_job(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    worker_id: &str,
+    job: &roostbot_db::Job,
+) -> Result<(), String> {
+    match job.kind.as_str() {
         "noop" => {
             tracing::info!(payload = %job.payload, "noop 任务");
             Ok(())
         }
         APPROVAL_SWEEP_JOB => run_approval_sweep(pool).await,
         AUTOMATION_SWEEP_JOB => run_automation_sweep(state, pool).await,
-        // A 批给 run_automation_fire 加了 pool（结算/重排要用），B 批加了价格 tick：
+        // A 批给 run_automation_fire 加了 pool（结算/重排要用），B 批加了 tick：
         // 两侧都保留（冲突只因同一行被两边改）。
         AUTOMATION_FIRE_JOB => run_automation_fire(state, pool, &job.payload).await,
         PRICE_MONITOR_TICK_JOB => run_price_monitor_tick(state, pool).await,
@@ -340,16 +434,15 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         RUN_REAPER_JOB => run_run_reaper(state, pool).await,
         RUN_WAKER_JOB => run_run_waker(state, pool, worker_id).await,
         other => Err(format!("未注册的任务类型: {other}")),
-    };
-
-    match outcome {
-        Ok(()) => roostbot_db::JobRepo::complete(pool, job.id).await?,
-        Err(err) => {
-            roostbot_db::JobRepo::fail(pool, job.id, &err, MAX_ATTEMPTS).await?;
-            tracing::warn!(job_id = %job.id, error = %err, "任务失败，已按退避重排");
-        }
     }
-    Ok(true)
+}
+
+/// `run_at` → 认领时刻的延迟（秒）。时钟回拨 / 负数（`run_at` 在未来，理论上不该
+/// 发生：`claim` 只取 `run_at <= now()`）→ 0，不记负延迟。
+#[allow(clippy::cast_precision_loss)] // 毫秒数在 f64 精确范围内
+fn claim_latency_seconds(run_at: chrono::DateTime<Utc>, claimed_at: chrono::DateTime<Utc>) -> f64 {
+    let ms = (claimed_at - run_at).num_milliseconds().max(0);
+    ms as f64 / 1_000.0
 }
 
 /// 消费一条工作区迁移。
@@ -666,7 +759,31 @@ fn init_tracing(filter: &str, telemetry: &roostbot_telemetry::TelemetryGuard) {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::reap_and_reschedule;
+    use roostbot_core::{Env, IntegrationSettings, Settings};
+
+    use super::{AppState, gateway_config, reap_and_reschedule, with_gateway};
+
+    /// claim latency 口径：`run_at → 认领时刻` 的秒数；时钟回拨不记负值。
+    #[test]
+    fn claim_latency_is_seconds_since_run_at_and_never_negative() {
+        let run_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("合法时间");
+        let claimed = run_at + chrono::TimeDelta::milliseconds(1_500);
+        // 浮点比较按容差（clippy::float_cmp 不接受 assert_eq!(f64, …)）。
+        let seconds = super::claim_latency_seconds(run_at, claimed);
+        assert!((seconds - 1.5).abs() < 1e-9, "期望 1.5s，实际 {seconds}");
+        // 认领早于 run_at（时钟回拨 / 理论边界）：记 0，直方图不出现负值。
+        let negative = super::claim_latency_seconds(claimed, run_at);
+        assert!(
+            negative.abs() < f64::EPSILON,
+            "负延迟必须夹到 0，实际 {negative}"
+        );
+        // 立刻认领：0 秒（不是 NaN / 负）。
+        let immediate = super::claim_latency_seconds(run_at, run_at);
+        assert!(
+            immediate.abs() < f64::EPSILON,
+            "立刻认领必须是 0，实际 {immediate}"
+        );
+    }
 
     #[tokio::test]
     async fn cleanup_failure_still_schedules_the_next_run() {
@@ -706,5 +823,78 @@ mod tests {
             Err("自排下一次 runs 清扫失败: connection refused".to_owned()),
             "自排失败才交给 JobRepo::fail 退避；清扫错误不能盖住它"
         );
+    }
+
+    // ---------------------------------------------------------------- 网关接线
+
+    /// `build()` 会按 `settings.env` 初始化 vault 加密；测试只关心网关接线，
+    /// 所以状态本身用 dev（不要求 `ROOSTBOT_VAULT_KEY`），部署环境单独传给
+    /// `gateway_config`。
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join("roostbot-worker-test"),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+            market_base_url: None,
+            market_disabled: false,
+            integrations: IntegrationSettings::default(),
+        }
+    }
+
+    /// #126：worker 的 `AppState` 必须带上 grant issuer。
+    ///
+    /// 没有它，`automation_fire` / 唤醒起的回合会走进程内 vault 发布（dev）
+    /// 或 503 `gateway_unconfigured`（非 dev）——与「worker 走同一条 grant 申请」
+    /// 不符。这里断言的是**生产接线函数**（`with_gateway`）的结果，不是 builder 本身。
+    #[test]
+    fn worker_state_carries_the_gateway_issuer() {
+        let gateway = gateway_config(Some("http://127.0.0.1:8001"), Some("svc-token"), Env::Prod)
+            .expect("完整配置应通过")
+            .expect("URL 与令牌都有值时必须构造 issuer");
+        let state = with_gateway(AppState::builder(settings(), None), Some(gateway)).build();
+        assert!(
+            state.grants.is_some(),
+            "worker 的状态必须带 grant issuer，否则起回合不走网关"
+        );
+    }
+
+    /// 非 dev 缺 `ROOSTBOT_GATEWAY_URL` = 启动失败（与 `apps/server` 同一语义）。
+    #[test]
+    fn non_dev_without_gateway_url_fails_to_start() {
+        let err = gateway_config(None, None, Env::Prod).expect_err("非 dev 必须构造失败");
+        assert!(
+            err.to_string().contains("ROOSTBOT_GATEWAY_URL"),
+            "错误信息要点名缺的变量：{err}"
+        );
+        // 空白 URL 等同于没配：不因为一个空字符串绕过启动检查。
+        assert!(gateway_config(Some("  "), Some("svc-token"), Env::Staging).is_err());
+    }
+
+    /// 只配 URL 没配服务令牌 = 配置错误（不静默不带令牌去调网关）。
+    #[test]
+    fn gateway_url_without_service_token_is_rejected() {
+        for env in [Env::Dev, Env::Prod] {
+            let err = gateway_config(Some("http://gw:8001"), None, env)
+                .expect_err("URL 有值而令牌为空必须失败");
+            assert!(
+                err.to_string().contains("ROOSTBOT_SERVICE_TOKEN"),
+                "错误信息要点名缺的令牌：{err}"
+            );
+        }
+    }
+
+    /// dev 缺网关不是错误：本地开发 / 契约测试不必先起一个网关进程。
+    #[test]
+    fn dev_without_gateway_keeps_in_process_vault() {
+        let gateway = gateway_config(None, None, Env::Dev).expect("dev 允许不配网关");
+        assert!(gateway.is_none());
+        let state = with_gateway(AppState::builder(settings(), None), gateway).build();
+        assert!(state.grants.is_none(), "没有配置就不该凭空造一个 issuer");
     }
 }

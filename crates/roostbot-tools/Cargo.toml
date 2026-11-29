@@ -16,6 +16,7 @@ roostbot-core = { workspace = true }
 # `run_command` 只认 ExecServer（机器内怎么执行），不认 provider（机器从哪来）。
 roostbot-exec = { workspace = true }
 roostbot-policy = { workspace = true }
+roostbot-telemetry = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

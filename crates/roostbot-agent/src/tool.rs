@@ -32,6 +32,13 @@ impl ToolEffects {
     pub const IRREVERSIBLE: Self = Self(1 << 4);
     /// 需要与人/外部状态交互（有状态、不能与同回合其它调用并发）。
     pub const INTERACTIVE: Self = Self(1 << 5);
+    /// 只串行：不与同回合其它调用并发，但**不**隐含人工审批。
+    ///
+    /// 兼容位：旧的 `supports_parallel() = false` 走这里。串行是执行顺序约束，
+    /// 不是"要问人"；把它折成 [`Self::INTERACTIVE`] 会让所有只声明串行的工具
+    /// （`spawn_agent` / `wait_agent` / `close_agent`、文件写…）突然都要审批，
+    /// 顺手把 `wait_agent` 的 park 挡在 `ApprovalGate` 里（issue #141）。
+    pub const SERIAL: Self = Self(1 << 6);
 
     /// 未知/未标注：最保守。不可并行、要审批、全审计。
     pub const UNKNOWN: Self =
@@ -65,10 +72,13 @@ impl ToolEffects {
 
     /// 能否与同回合其它调用并发。
     ///
-    /// 交互型与不可逆动作一律串行；空集按保守处理（不可并行）。
+    /// 交互型、不可逆动作与显式串行位一律不能并发；空集按保守处理。
     #[must_use]
     pub const fn supports_parallel(self) -> bool {
-        self.0 != 0 && !self.intersects(Self::INTERACTIVE) && !self.intersects(Self::IRREVERSIBLE)
+        self.0 != 0
+            && !self.intersects(Self::INTERACTIVE)
+            && !self.intersects(Self::IRREVERSIBLE)
+            && !self.intersects(Self::SERIAL)
     }
 
     /// 是否必须人工审批。写宿主 / 不可逆 / 交互型都要问；空集按保守处理。
@@ -109,15 +119,23 @@ impl ToolEffects {
         }
     }
 
-    /// 兼容旧工具：从两个布尔 + action kind 推一个位集。
+    /// 兼容旧工具：从两个布尔推一个位集，**行为矩阵与位集落地前逐格一致**。
+    ///
+    /// * `approval = true` → 加 [`Self::WRITES_HOST`]：要求审批，但不额外收紧并行
+    ///   （旧的 `requires_approval()` 与 `supports_parallel()` 是两根独立轴）；
+    /// * `parallel = false` → 加 [`Self::SERIAL`]：只串行，**不**要求审批。
+    ///
+    /// 两个方向都不能借 [`Self::IRREVERSIBLE`] / [`Self::INTERACTIVE`] 表达：
+    /// 它们各自还隐含另一种约束，会把"只是要审批"的工具改成串行、把"只是串行"
+    /// 的工具改成要审批（后者正是 issue #141 的根因）。
     #[must_use]
     pub const fn from_legacy(parallel: bool, approval: bool) -> Self {
         let mut bits = Self::READ_ONLY.0;
         if approval {
-            bits |= Self::WRITES_HOST.0 | Self::IRREVERSIBLE.0;
+            bits |= Self::WRITES_HOST.0;
         }
         if !parallel {
-            bits |= Self::INTERACTIVE.0;
+            bits |= Self::SERIAL.0;
         }
         Self(bits)
     }
@@ -298,6 +316,11 @@ pub struct ToolCtx {
 #[async_trait]
 pub trait Tool: Send + Sync + std::fmt::Debug {
     fn spec(&self) -> ToolSpec;
+
+    /// Original MCP server name, independent of the provider-facing tool name.
+    fn mcp_server_name(&self) -> Option<&str> {
+        None
+    }
 
     /// 能否与其他工具调用**并发**执行。
     ///
@@ -687,6 +710,14 @@ mod tests {
                 AuditLevel::None,
                 SandboxRequirement::WorkspaceWrite,
             ),
+            // issue #141：串行位只约束并发，不隐含审批。
+            (
+                ToolEffects::READ_ONLY.union(ToolEffects::SERIAL),
+                false,
+                false,
+                AuditLevel::None,
+                SandboxRequirement::None,
+            ),
         ] {
             assert_eq!(effects.supports_parallel(), parallel, "{effects:?}");
             assert_eq!(effects.requires_approval(), approval, "{effects:?}");
@@ -749,5 +780,75 @@ mod tests {
         assert!(!surface.supports_parallel("legacy"));
         assert!(surface.requires_approval("legacy"));
         assert_eq!(surface.audit_level("legacy"), AuditLevel::Full);
+    }
+
+    /// issue #141：两个旧覆盖是**独立**的两根轴，折进位集时不能互相串味。
+    ///
+    /// * 只声明 `supports_parallel = false`（`wait_agent` / `spawn_agent` /
+    ///   `close_agent`、文件写…最普遍的形态）→ 必须仍然 **不** 要审批。否则
+    ///   `ApprovalGate` 会在 `ParkGate` 之前把父 run 打成 interrupted，
+    ///   `run_waits` 行永远落不下来（main 上 `run_waits` 三个测试红的根因）。
+    /// * 只声明 `requires_approval = true` → 必须仍然可以并行（旧矩阵里
+    ///   "要审批"不等于"不能并发"）。
+    #[test]
+    fn legacy_axes_stay_independent() {
+        #[derive(Debug)]
+        struct SerialOnly;
+
+        #[async_trait]
+        impl Tool for SerialOnly {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::from_schema::<EchoArgs>("serial_only", "只串行")
+            }
+            fn supports_parallel(&self) -> bool {
+                false
+            }
+            async fn call(
+                &self,
+                _ctx: &ToolCtx,
+                _args: serde_json::Value,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::text("ok"))
+            }
+        }
+
+        #[derive(Debug)]
+        struct ApprovalOnly;
+
+        #[async_trait]
+        impl Tool for ApprovalOnly {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::from_schema::<EchoArgs>("approval_only", "只要审批")
+            }
+            fn requires_approval(&self) -> bool {
+                true
+            }
+            async fn call(
+                &self,
+                _ctx: &ToolCtx,
+                _args: serde_json::Value,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput::text("ok"))
+            }
+        }
+
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(SerialOnly));
+        registry.register(Arc::new(ApprovalOnly));
+        let surface = registry.surface();
+        assert!(
+            !surface.supports_parallel("serial_only"),
+            "串行声明必须兑现"
+        );
+        assert!(
+            !surface.requires_approval("serial_only"),
+            "只串行 ≠ 要审批（#141）"
+        );
+        assert_eq!(surface.audit_level("serial_only"), AuditLevel::None);
+        assert!(
+            surface.supports_parallel("approval_only"),
+            "要审批 ≠ 不能并发"
+        );
+        assert!(surface.requires_approval("approval_only"));
     }
 }

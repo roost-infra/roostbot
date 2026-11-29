@@ -88,7 +88,15 @@ pub struct Run {
     pub finished_at: Option<DateTime<Utc>>,
     /// 回合用量对象（`roostbot_core::Usage` 的 JSON 形状，含缓存读/写）。
     pub usage: Option<serde_json::Value>,
+    /// 这个 run 是一次 retry 时，被重试的 turn（issue #122，迁移 `0048`）。
+    ///
+    /// 普通 run 为 `None`。部分唯一索引 `runs_retry_of_turn` 保证同一个失败
+    /// turn 最多被重试一次。
+    pub retry_of_turn_id: Option<uuid::Uuid>,
 }
+
+const RUN_COLUMNS: &str =
+    "id, thread_id, turn_id, status, error, started_at, finished_at, usage, retry_of_turn_id";
 
 /// 被清扫收口的一条 run（崩溃恢复用）。
 ///
@@ -170,6 +178,29 @@ impl RunRepo {
         .bind(thread_id.as_uuid())
         .bind(turn_id.map(|turn_id| turn_id.as_uuid()))
         .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// [`RunRepo::start_with_id`] 的事务内版本。
+    ///
+    /// `ThreadStore::begin_run` 先在同一事务里 `select … for update` 锁线程行
+    /// （与 fork / rewind 共用），再插 run；否则 fork/rewind 检查 "没有 running"
+    /// 与起回合的 insert 之间会有一个窗口。
+    pub async fn start_with_id_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: RunId,
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into runs (id, thread_id, turn_id, status) values ($1, $2, $3, 'running') \
+             on conflict (id) do update set turn_id = coalesce(runs.turn_id, excluded.turn_id)",
+        )
+        .bind(run_id.as_uuid())
+        .bind(thread_id.as_uuid())
+        .bind(turn_id.map(|turn_id| turn_id.as_uuid()))
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
@@ -286,13 +317,20 @@ impl RunRepo {
     }
 
     pub async fn get(pool: &PgPool, run_id: RunId) -> Result<Option<Run>, sqlx::Error> {
-        sqlx::query_as::<_, Run>(
-            "select id, thread_id, turn_id, status, error, started_at, finished_at, usage \
-             from runs where id = $1",
-        )
-        .bind(run_id.as_uuid())
-        .fetch_optional(pool)
-        .await
+        sqlx::query_as::<_, Run>(&format!("select {RUN_COLUMNS} from runs where id = $1"))
+            .bind(run_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+    }
+
+    /// run → thread 归属。帧 / 事件流的归属校验用它（**不要**拿调用方传的
+    /// `thread_id` 反过来证明 run 属于那个线程）。
+    pub async fn thread_of(pool: &PgPool, run_id: RunId) -> Result<Option<ThreadId>, sqlx::Error> {
+        let row: Option<(uuid::Uuid,)> = sqlx::query_as("select thread_id from runs where id = $1")
+            .bind(run_id.as_uuid())
+            .fetch_optional(pool)
+            .await?;
+        Ok(row.map(|(thread_id,)| ThreadId::from_uuid(thread_id)))
     }
 
     /// 按 `(thread_id, turn_id)` 反查 run。interrupt / status 依赖这一条。
@@ -301,14 +339,93 @@ impl RunRepo {
         thread_id: ThreadId,
         turn_id: TurnId,
     ) -> Result<Option<Run>, sqlx::Error> {
-        sqlx::query_as::<_, Run>(
-            "select id, thread_id, turn_id, status, error, started_at, finished_at, usage \
-             from runs where thread_id = $1 and turn_id = $2",
-        )
+        sqlx::query_as::<_, Run>(&format!(
+            "select {RUN_COLUMNS} from runs where thread_id = $1 and turn_id = $2"
+        ))
         .bind(thread_id.as_uuid())
         .bind(turn_id.as_uuid())
         .fetch_optional(pool)
         .await
+    }
+
+    /// 线程最新的 run（按开始时间，同刻按 id）。retry 的「只允许重试最新一次尝试」
+    /// 依赖这一条；没有 run 的线程返回 `None`。
+    pub async fn latest_for_thread(
+        pool: &PgPool,
+        thread_id: ThreadId,
+    ) -> Result<Option<Run>, sqlx::Error> {
+        sqlx::query_as::<_, Run>(&format!(
+            "select {RUN_COLUMNS} from runs where thread_id = $1 \
+             order by started_at desc, id desc limit 1"
+        ))
+        .bind(thread_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 某个 turn 的 retry run（幂等检查 / 409 回显已有 run_id）。
+    pub async fn retry_for_turn(
+        pool: &PgPool,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<Option<Run>, sqlx::Error> {
+        sqlx::query_as::<_, Run>(&format!(
+            "select {RUN_COLUMNS} from runs where thread_id = $1 and retry_of_turn_id = $2"
+        ))
+        .bind(thread_id.as_uuid())
+        .bind(retried_turn_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 落一行**重试** run：`retry_of_turn_id` 指向失败的 turn。
+    ///
+    /// 没有 `on conflict`：重复重试必须让 `runs_retry_of_turn` 的唯一冲突冒出来，
+    /// 由上层翻成 409 `retry_already_started`（不能静默成功）。
+    pub async fn start_retry_with_id(
+        pool: &PgPool,
+        run_id: RunId,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "insert into runs (id, thread_id, status, retry_of_turn_id) \
+             values ($1, $2, 'running', $3)",
+        )
+        .bind(run_id.as_uuid())
+        .bind(thread_id.as_uuid())
+        .bind(retried_turn_id.as_uuid())
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// [`RunRepo::start_retry_with_id`] 的事务内版本（锁线程行后再插入）。
+    ///
+    /// 插入是**有条件的**：只有这个 turn 仍有一条 `failed` 的 run（`turn_id`
+    /// 尚未被 `rewind` 清空）时才落行。路由层在事务外已经校验过 `latest_run`，
+    /// 但 `rewind` 可能在"校验"与"拿到线程锁"之间提交；锁内复核关掉这段窗口，
+    /// 避免 retry run 引用一个已被截掉的 turn。
+    ///
+    /// 返回 `false` = 复核未通过、没有写入，由调用方翻成 409 冲突。
+    pub async fn start_retry_with_id_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: RunId,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<bool, sqlx::Error> {
+        let inserted = sqlx::query(
+            "insert into runs (id, thread_id, status, retry_of_turn_id) \
+             select $1, $2, 'running', $3 \
+             where exists (select 1 from runs r \
+                           where r.thread_id = $2 and r.turn_id = $3 and r.status = 'failed')",
+        )
+        .bind(run_id.as_uuid())
+        .bind(thread_id.as_uuid())
+        .bind(retried_turn_id.as_uuid())
+        .execute(&mut **tx)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
     }
 
     /// 该线程当前 running 的 run（部分唯一索引保证最多一条）。

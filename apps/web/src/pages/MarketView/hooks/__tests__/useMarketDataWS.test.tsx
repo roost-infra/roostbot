@@ -124,6 +124,42 @@ describe('useMarketDataWS quotes', () => {
     });
   });
 
+  it('applies day figures carried by a tick even when no snapshot row arrived', async () => {
+    const { result } = await mountHook();
+    push(tickFrame({
+      price: 111, open: 99, high: 112, low: 98,
+      volume: 2000, amount: 222000, vwap: 111,
+    }));
+
+    // Ticks repeat the day's figures: the header can fill from a tick alone
+    // (a reconnect may hand out a placeholder first frame).
+    expect(result.current.prices.get('AAPL')).toMatchObject({
+      price: 111, open: 99, high: 112, low: 98,
+      volume: 2000, amount: 222000, vwap: 111,
+    });
+  });
+
+  it('updates the day figures from later ticks instead of freezing the snapshot', async () => {
+    const { result } = await mountHook();
+    push(snapshotFrame());
+    push(tickFrame({ price: 112, high: 113, volume: 1500 }));
+
+    expect(result.current.prices.get('AAPL')).toMatchObject({
+      price: 112, high: 113, volume: 1500, open: 99, low: 98,
+    });
+  });
+
+  it('ignores duplicate and out-of-order ticks by seq', async () => {
+    const { result } = await mountHook();
+    push(tickFrame({ price: 110, seq: 5 }));
+    push(tickFrame({ price: 120, seq: 5 })); // duplicate frame
+    push(tickFrame({ price: 130, seq: 4 })); // stale frame
+    expect(result.current.prices.get('AAPL')?.price).toBe(110);
+
+    push(tickFrame({ price: 140, seq: 6 }));
+    expect(result.current.prices.get('AAPL')?.price).toBe(140);
+  });
+
   it('derives the change from previous_close when a tick omits it', async () => {
     const { result } = await mountHook();
     push(tickFrame({ price: 102, change: null, change_pct: null, previous_close: 100 }));
@@ -217,6 +253,21 @@ describe('useMarketDataWS reconnect', () => {
     expect(FakeWebSocket.last!.sent[0]).toBe(
       JSON.stringify({ action: 'subscribe', symbols: ['AAPL'] }),
     );
+  });
+
+  it('accepts a restarted seq counter after reconnecting', async () => {
+    const { result } = await mountHook();
+    push(tickFrame({ price: 110, seq: 9 }));
+    expect(result.current.prices.get('AAPL')?.price).toBe(110);
+
+    act(() => { FakeWebSocket.last!.close(); });
+    expect(result.current.prices.size).toBe(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+
+    // Redis restarted → seq starts over; the snapshot is authority, so seq
+    // dedupe state must not survive the reconnect.
+    push(tickFrame({ price: 120, seq: 1 }));
+    expect(result.current.prices.get('AAPL')?.price).toBe(120);
   });
 
   it('stops reconnecting once the server says the push is unavailable', async () => {

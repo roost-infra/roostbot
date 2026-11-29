@@ -1,6 +1,6 @@
 /**
- * The A-share contribution's registration contract (ADR 0019): the four batch-1
- * widget types are owned by the `ashare-dashboard` plugin, so switching the
+ * The A-share contribution's registration contract (ADR 0019 + ADR 0030): every
+ * widget type is owned by the `ashare-dashboard` plugin, so switching the
  * plugin off removes them, and the `ashare` preset is made of exactly them.
  */
 import { describe, expect, it } from 'vitest';
@@ -10,7 +10,7 @@ import { PRESETS_META, getPreset } from '../presets';
 import { ASHARE_WIDGET_TYPES } from '../ashare';
 
 describe('ashare-dashboard contribution', () => {
-  it('owns the batch-1 widget types', () => {
+  it('owns the batch-1, batch-2 and P1-A widget types', () => {
     for (const type of ASHARE_WIDGET_TYPES) {
       expect(widgetPlugin(type), type).toBe('ashare-dashboard');
     }
@@ -19,6 +19,15 @@ describe('ashare-dashboard contribution', () => {
       'ashare.watchlistBoard',
       'ashare.agentDesk',
       'ashare.health',
+      'ashare.breadth',
+      'ashare.moversBoard',
+      'ashare.sectorHeat',
+      'ashare.volumeSurge',
+      'ashare.technicals',
+      'ashare.limitPools',
+      'ashare.sentiment',
+      'ashare.unusual',
+      'ashare.comboRisk',
     ]);
   });
 
@@ -37,8 +46,14 @@ describe('ashare-dashboard contribution', () => {
     expect(PRESETS_META.find((preset) => preset.id === 'ashare')?.pluginId).toBe('ashare-dashboard');
   });
 
-  it('the ashare preset is the four batch-1 widgets on one screen', () => {
+  it('the ashare preset is the A-share contribution on one screen', () => {
     const preset = getPreset('ashare');
     expect(preset.widgets.map((widget) => widget.type).sort()).toEqual([...ASHARE_WIDGET_TYPES].sort());
+  });
+
+  it('the ashare preset carries no TradingView (US) embeds', () => {
+    const preset = getPreset('ashare');
+    expect(preset.widgets.some((widget) => widget.type.startsWith('tv.'))).toBe(false);
+    expect(preset.widgets.some((widget) => widget.type === 'tv.stock-heatmap')).toBe(false);
   });
 });

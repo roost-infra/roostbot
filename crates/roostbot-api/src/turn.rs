@@ -27,9 +27,6 @@
 //! 边界：本函数只负责**接受**回合（202 / job 成功），引擎在后台跑；
 //! 调用方拿到的 `run_id` 可以用来查状态或订阅 SSE。
 
-use std::sync::Arc;
-
-use roostbot_agent::model::Model;
 use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
@@ -92,6 +89,12 @@ pub struct StartTurn {
     /// [`start_turn_with_source`] 里解析成正文（工作区磁盘 → 内置资产），解析
     /// 失败是 400 `unknown_skill`，发生在建线程之前。
     pub skills: Vec<String>,
+    /// 这是一次 **retry** 时，被重试的 turn（issue #122，ADR 0023）。
+    ///
+    /// 新 turn **不带 user 消息**（`prompt = None`）：它从失败 turn 已落库的历史
+    /// 继续跑，避免把同一句提问在历史里写两遍。`runs.retry_of_turn_id` 记下
+    /// 这层关系，`runs_retry_of_turn` 唯一索引保证一个失败 turn 最多重试一次。
+    pub retry_of: Option<TurnId>,
 }
 
 impl StartTurn {
@@ -110,6 +113,7 @@ impl StartTurn {
             resume: Vec::new(),
             images: Vec::new(),
             skills: Vec::new(),
+            retry_of: None,
         }
     }
 
@@ -138,6 +142,25 @@ impl StartTurn {
             resume: calls,
             images: Vec::new(),
             skills: Vec::new(),
+            retry_of: None,
+        }
+    }
+
+    /// retry 回合（issue #122）：不写 user item，从失败 turn 的历史继续跑。
+    ///
+    /// 调用方（`routes::threads::post_retry`）已经校验过 `retried_turn_id` 是
+    /// 线程最新失败 turn；这里只负责把关系落进 `runs.retry_of_turn_id`。
+    #[must_use]
+    pub fn retry(thread_id: ThreadId, user_id: impl Into<String>, retried_turn_id: TurnId) -> Self {
+        Self {
+            thread_id,
+            user_id: user_id.into(),
+            prompt: None,
+            model: None,
+            resume: Vec::new(),
+            images: Vec::new(),
+            skills: Vec::new(),
+            retry_of: Some(retried_turn_id),
         }
     }
 
@@ -195,6 +218,7 @@ pub async fn start_turn_with_source(
         resume,
         images,
         skills,
+        retry_of,
     } = request;
     let run_id = RunId::now();
     let requested = model.and_then(|model| {
@@ -276,19 +300,22 @@ pub async fn start_turn_with_source(
         .and_then(|bot| bot.provider.as_deref())
         .map(str::trim)
         .filter(|provider| !provider.is_empty());
-    let resolved = state
+    // issue #187：解析出**整条**降级链（主模型 + 候选）。链的候选只做尽力而为，
+    // 主模型的失败语义与引入降级前完全一致。
+    let chain = state
         .catalog
-        .resolve_for_provider(&selected, plan, bot_provider)
+        .resolve_chain(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
-    let model: Arc<dyn Model> = state.model_factory.build(&resolved).map_err(|err| {
-        tracing::error!(model = %selected, error = %err, "模型构造失败");
-        // 契约 §4：构造失败要标记不可用，下一次列表可见。
-        state.mark_model_unavailable(&selected);
-        ApiError::ModelInitFailed {
-            model: selected.clone(),
-            reason: err.to_string(),
-        }
-    })?;
+    let (turn_model, fallbacks) =
+        crate::conversation::build_turn_chain(state, chain).map_err(|err| {
+            tracing::error!(model = %selected, error = %err, "模型构造失败");
+            // 契约 §4：构造失败要标记不可用，下一次列表可见。
+            state.mark_model_unavailable(&selected);
+            ApiError::ModelInitFailed {
+                model: selected.clone(),
+                reason: err.to_string(),
+            }
+        })?;
 
     // 校验通过后才建线程，并把选中的模型写进线程设置（两种存储都落库）。
     //
@@ -368,6 +395,18 @@ pub async fn start_turn_with_source(
         .await;
     }
 
+    // 授权在网关（ADR 0023）：起回合时**只调一次**，且在占线程槽位之前——
+    // 网关不可用要 503，不能留下一个永远 `running` 的 run。写出来的 vault 文件
+    // 是明文，所以这一回合真的起跑前任何失败都由 `PendingVault` 的 Drop 删掉。
+    let prepared = crate::vault::prepare_vault_for_run(
+        state,
+        &user_id,
+        workspace.id,
+        run_id,
+        bot.as_ref().map(|bot| bot.id),
+    )
+    .await?;
+
     // 图片落盘放在 `begin_run` **之前**：一旦占住了线程的 running 槽位，
     // 后续任何失败（包括写图片）都必须走完整的回合收尾；写文件这种可重试的
     // 前置步骤失败时，宁可在磁盘上留个孤儿文件，也不要留下一个永远 running
@@ -393,12 +432,31 @@ pub async fn start_turn_with_source(
         .map(|stored| stored.image.clone())
         .collect();
 
-    match state.stores.thread.begin_run(thread_id, run_id).await {
-        Ok(()) => {}
-        Err(roostbot_store::StoreError::Conflict(_)) => {
-            return Err(ApiError::TurnInProgress { thread_id });
+    // retry（issue #122）：与普通回合共用同一套准入 / 落库 / 起跑，只是
+    // run 行多记一个 `retry_of_turn_id`，且不带新的 user item（`prompt=None`）。
+    // `runs_retry_of_turn` 的部分唯一索引在数据库里挡住「同一个 turn 重试两次」。
+    match retry_of {
+        Some(retried_turn_id) => {
+            match state
+                .stores
+                .thread
+                .begin_retry_run(thread_id, run_id, retried_turn_id)
+                .await
+            {
+                Ok(()) => {}
+                Err(roostbot_store::StoreError::Conflict(_)) => {
+                    return Err(ApiError::TurnInProgress { thread_id });
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        Err(err) => return Err(err.into()),
+        None => match state.stores.thread.begin_run(thread_id, run_id).await {
+            Ok(()) => {}
+            Err(roostbot_store::StoreError::Conflict(_)) => {
+                return Err(ApiError::TurnInProgress { thread_id });
+            }
+            Err(err) => return Err(err.into()),
+        },
     }
     // 赢下并发准入后才落模型：输掉 409 的请求不该改线程的设置。
     // 只有"线程自己的模型"才落库：bot 带的模型属于身份，见上面的 thread_model。
@@ -427,7 +485,16 @@ pub async fn start_turn_with_source(
     // 之后，"第 N 回合以上一回合为前缀"就断了。turn_id 提前生成（items.turn_id
     // 没有外键，先写系统 item 合法）。
     let turn_id = TurnId::now();
-    crate::conversation::sync_session_system(state, thread_id, turn_id, run_id, bot.as_ref()).await;
+    // 返回值 = 本回合可用技能名（issue #92）：读触发中间件据此过滤"未知技能名"。
+    // `None`（清单没算出来）时不装中间件，不记录任何读触发。
+    let known_skills =
+        crate::conversation::sync_session_system(state, thread_id, turn_id, run_id, bot.as_ref())
+            .await;
+
+    // issue #190 第 4 条：子代理的角色预设。线程设置里存的只是角色名，正文在
+    // 编进二进制的角色目录里（`subagent_roles`）。普通线程没有这一段 → `None`，
+    // 工具面与提示词与引入之前完全一致。
+    let role = crate::subagent_roles::for_thread(stored_thread.as_ref());
 
     // 读历史放在准入之后：429 的请求不应该碰存储。
     let (history, turn_index) = match load_history(state, thread_id).await {
@@ -488,10 +555,19 @@ pub async fn start_turn_with_source(
         tracing::warn!(%thread_id, error = %err, "首回合写线程标题失败（不拦回合）");
     }
 
-    // 本回合的 vault：只写该工作区**启用 server 实际引用**的密钥；引用为空不写。
-    // 发布失败只 WARN——vault 不可用不该让回合失败（受影响的只是 MCP 凭据）。
-    let vault_file =
-        crate::vault::prepare_vault_for_run(state, &user_id, workspace.id, run_id).await;
+    // 排队的文件评论（issue #198）：领走的动作把它们置成 `sent` + 已读，所以放在
+    // **所有会失败的前置步骤之后**——回合起不来就不该消费掉用户的评论。续跑/重试
+    // 回合（`prompt = None`）不领：它们不是"下一次 send"。
+    let comments = if prompt.is_some() {
+        deliver_queued_comments(state, thread_id, &user_id).await
+    } else {
+        Vec::new()
+    };
+
+    // 走到这里才提交 vault 文件：上面的每一步都可能失败，失败时 Drop 已删文件。
+    // grant（token + claims）跟着回合进 `RunStart`：工具面按 claims 的权限快照装配。
+    let grant = prepared.grant;
+    let vault_file = prepared.vault.commit();
 
     spawn_run(
         state,
@@ -505,14 +581,19 @@ pub async fn start_turn_with_source(
             prompt_images,
             resume,
             skills,
-            model,
+            known_skills,
+            comments,
+            model: turn_model.model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
-            context_window: resolved.context_window,
+            context_window: turn_model.context_window,
             bot,
             vault_file,
+            grant,
             source,
-            provider: resolved.provider.clone(),
-            model_key: resolved.key.clone(),
+            provider: turn_model.provider,
+            model_key: turn_model.key,
+            fallbacks,
+            role,
         },
     );
     Ok(StartedTurn { run_id, turn_id })
@@ -523,6 +604,39 @@ pub async fn start_turn_with_source(
 use crate::conversation::{
     RunStart, home_workspace, load_history, persist_turn_start, record_thread_event, spawn_run,
 };
+
+/// 领走该线程排队的文件评论。路径与追问由存储层在**同一个动作**里一起返回
+/// （见 `ArtifactStore::deliver_queued_comments`），这里只做渲染前的组装。
+///
+/// 存储层的错误在这里降级成空列表 + warn：评论是**附加上下文**，取不到不该让
+/// 用户这一句话发不出去（与 `sync_session_system` 的"簿记失败不拦回合"同一条）。
+async fn deliver_queued_comments(
+    state: &AppState,
+    thread_id: ThreadId,
+    user_id: &str,
+) -> Vec<crate::message_comments::InjectedComment> {
+    match state
+        .stores
+        .artifact
+        .deliver_queued_comments(
+            thread_id,
+            user_id,
+            crate::message_comments::MAX_COMMENTS_PER_SEND,
+        )
+        .await
+    {
+        Ok(claimed) => claimed
+            .into_iter()
+            .map(|(comment, path, replies)| {
+                crate::message_comments::InjectedComment::new(&comment, path, replies)
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(%thread_id, error = %err, "领取排队评论失败，本轮不带评论");
+            Vec::new()
+        }
+    }
+}
 
 /// 线程不存在 / 不属于当前用户 / 已软删：统一 404，对象 detail（批次 3.5）。
 pub(crate) fn thread_not_found(thread_id: ThreadId) -> ApiError {

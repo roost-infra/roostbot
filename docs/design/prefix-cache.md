@@ -39,6 +39,7 @@
 | 技能清单不含时间戳 | ✅ T7a 明确要求 | 稳定 |
 | **每步重新抓工具表** | ⚠️ engine 每步 `self.tools.surface()` | 回合内若注册表变动 → 该步起全部失效 |
 | **`run_command` 依赖沙箱"活着"** | ⚠️ 回合开始按 `turn_exec` 可用性决定注册 | 沙箱状态翻转 → 跨回合工具表变化 |
+| **工作区级工具面裁剪 / `compact`** | ✅ 回合装配时读一次配置（`tool_surface::apply`，ADR 0032） | 改配置 = 下一回合起新 prefix；回合内不变 |
 | **压缩每步都可能跑** | ⚠️ engine 每步 `compression.compress()` | 回合中途压缩 = 头被改写，后续步骤全冷 |
 | **命中率只有回合级汇总** | ⚠️ 只有 `Usage.cache_read_tokens` 的总和 | 无法定位"哪一步掉了" |
 | **没有 series 概念** | ❌ | 无法解释"为什么这回合掉到 40%" |
@@ -142,6 +143,11 @@
    - 系统提示成为**会话级**内容（线程创建时写一次，`ItemKind::SystemMessage` 或线程设置），投影时置于最前；
    - 技能清单**变化时追加**一条 in-history system 消息（内容 = 纯函数渲染，变化才追加）；
    - 断言：同一线程后续回合的 `[system][tools][messages…]` 前缀逐字节不变。
+   - **追加而不是改写**也适用于"每回合都会变的事实"：当前时间戳不进头部（写进去
+     hash 每回合都变，等于每回合把整条 system 重追加一遍），而是单独追加一条以
+     `[System context update]` 开头的 system（issue #188、ADR 0030）。该标记在
+     `roostbot_agent::prefix_diag::EPHEMERAL_MARKERS` 里，前缀诊断不会把它算成
+     稳定前缀。
 
 2. **压缩复用热前缀**
    - `CompactionRequest` 携带"当前会话的 system 与 tools"；

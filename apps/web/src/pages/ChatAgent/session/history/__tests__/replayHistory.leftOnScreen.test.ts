@@ -200,18 +200,21 @@ describe('history replay: the steers a dead stream left', () => {
 
 describe('history replay: a turn opened hidden', () => {
   // The onboarding kickoff's query is stored empty: its words were the model's.
+  // The stored context names the hidden `onboarding` skill, which is what marks
+  // the turn hidden. It carries no attachments: a screenshot with no words is a
+  // turn the user opened and keeps a row of its own.
   const hiddenOpener = (turn: number, runId?: string) => ({
     event: 'user_message',
     data: {
       thread_id: 'thread-1', turn_index: turn, content: '',
-      metadata: { attachments: [{ name: 'positions.png', type: 'image/png', size: 1024 }] },
+      metadata: { additional_context: [{ type: 'skills', name: 'onboarding' }] },
       ...(runId ? { run_id: runId } : {}),
     },
   });
   const liveReply = (over: Record<string, unknown> = {}) =>
     ({ id: 'assistant-live', role: 'assistant', content: 'Welc', turnIndex: 0, isStreaming: false, hiddenOpener: true, contentSegments: [], ...over }) as unknown as ChatMessage;
 
-  it('draws no user row for it, attachments and all, so the reply opens the chat', async () => {
+  it('draws no user row for it, so the reply opens the chat', async () => {
     const { rt, read } = buildRuntime();
     api.replayThreadHistory.mockImplementation(replayOf([
       hiddenOpener(0, 'run-0'), chunk(0, 'Welcome. Three places to start.'),
@@ -255,9 +258,11 @@ describe('history replay: a turn opened hidden', () => {
     ]));
     await loadConversationHistory(rt, makeDeps());
 
-    expect(ids(read())).toEqual(['history-assistant-0', 'history-assistant-1']);
+    // The kickoff draws no row; the turn of attachments alone is the user's own
+    // and keeps its row and its Regenerate, unflagged.
+    expect(ids(read())).toEqual(['history-assistant-0', 'history-user-1', 'history-assistant-1']);
     expect(read()[0]).toMatchObject({ hiddenOpener: true });
-    expect((read()[1] as { hiddenOpener?: boolean }).hiddenOpener).toBeUndefined();
+    expect((read()[2] as { hiddenOpener?: boolean }).hiddenOpener).toBeUndefined();
   });
 
   it('leaves unflagged a turn of attachments alone sent with Watch on, whose skill the user sent', async () => {
@@ -277,8 +282,10 @@ describe('history replay: a turn opened hidden', () => {
     api.replayThreadHistory.mockImplementation(replayOf([watchedAttachments, chunk(0, 'Two positions.')]));
     await loadConversationHistory(rt, makeDeps());
 
-    expect(ids(read())).toEqual(['history-assistant-0']);
-    expect((read()[0] as { hiddenOpener?: boolean }).hiddenOpener).toBeUndefined();
+    // A turn the user sent is not hidden: its attachments keep a row, and the
+    // reply keeps the Regenerate its input checkpoint holds.
+    expect(ids(read())).toEqual(['history-user-0', 'history-assistant-0']);
+    expect((read()[1] as { hiddenOpener?: boolean }).hiddenOpener).toBeUndefined();
   });
 
   it('keeps a reply the server refused, which holds no turn of the replay', async () => {

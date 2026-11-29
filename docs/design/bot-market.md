@@ -35,6 +35,8 @@ persona / skills / tools 复制成用户工作区里的一条 bot，目录之后
 | `get_daily_prices` | `get_daily_prices` | 同名，保留 |
 | `get_market_overview` | `get_market_overview` | 同名，保留 |
 | `agent_output` | `publish_artifact` | 语义等价：把工作区文件发布成制品 |
+| `ShowWidget` | `show_widget` | 语义等价，只是名字改成注册表的蛇形拼法（#184） |
+| `GetPreviewUrl` | `get_preview_url` | 同上 |
 | `get_company_overview` | — | 没有对应的行情读接口，丢弃 |
 | `get_market_movers` | — | 没有涨跌幅榜接口，丢弃 |
 | `screen_stocks` | — | 没有条件筛选接口，丢弃 |
@@ -47,14 +49,15 @@ persona / skills / tools 复制成用户工作区里的一条 bot，目录之后
 
 ### 1.2 准入集合
 
-`KNOWN_TOOL_NAMES` 是当前部署可能注册的 **29 个**工具名：
+`KNOWN_TOOL_NAMES` 是当前部署可能注册的 **34 个**工具名：
 
 | 族 | 名字 |
 |---|---|
-| 文件 | `read_file` / `write_file` / `list_dir` |
+| 文件 | `read_file` / `write_file` / `edit_file` / `grep` / `list_dir` |
 | 执行 | `run_command` / `execute_code` |
 | 子代理 | `spawn_agent` / `send_message` / `wait_agent` / `close_agent` |
-| 计划 / 能力 | `update_plan` / `thread_status` / `schedule_wakeup` / `publish_artifact` |
+| 计划 / 能力 | `update_plan` / `ask_user` / `thread_status` / `schedule_wakeup` / `publish_artifact` |
+| 交付制品 | `show_widget` / `get_preview_url` |
 | 知识库 | `list_knowledge_notes` / `read_knowledge_note` / `write_knowledge_note` / `search_knowledge_base` |
 | 房间 | `list_rooms` / `read_room` / `post_to_room` |
 | Bot / 交棒 | `list_bots` / `create_bot` / `delegate_to_analyst` / `report_to` |
@@ -116,7 +119,7 @@ persona / skills / tools 复制成用户工作区里的一条 bot，目录之后
 |---|---|
 | 带 `bot_id` | 用该 Bot；paused → 409 `bot_paused` |
 | 带 `bot_id` 但 Bot 已删 / 不属于用户 | **改绑**到地方默认（Home 懒创建 CoS；其它工作区取最老的 analyst） |
-| **没有** `bot_id` | **不绑 Bot**：generic roostbot，工具全量（29），system 无身份段 |
+| **没有** `bot_id` | **不绑 Bot**：generic roostbot，工具全量（31），system 无身份段 |
 
 显式入口在 `POST /api/v1/threads` 里带 `bot_id`（Bot 卡片 / `/chat?bot=`），
 创建时就写进线程，第一条消息便以该身份跑。省略 `bot_id` 时：
@@ -136,6 +139,6 @@ persona / skills / tools 复制成用户工作区里的一条 bot，目录之后
 - `bot_tool_names`：映射表、未知丢弃、全空兜底、修复幂等、每个模板映射后
   `tools_allow ⊆ KNOW_TOOL_NAMES` 且非空；
 - `bot_market`：安装写入的是映射后的名字、详情页展示映射后的工具面；
-- `bot_resolver`：无身份 → `None`、显式 `bot_id` 生效、删除后改绑、全量 29 工具；
+- `bot_resolver`：无身份 → `None`、显式 `bot_id` 生效、删除后改绑、全量 31 工具；
 - `apps/server/tests/bot_identity.rs`：`POST /threads` 不带 `bot_id` → 201 无身份、
   首回合不盖章；带 `bot_id` → 绑定且首回合使用它的模型。

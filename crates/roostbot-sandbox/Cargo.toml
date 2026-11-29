@@ -16,11 +16,14 @@ tempfile = { workspace = true }
 
 [dependencies]
 roostbot-exec = { workspace = true }
+roostbot-telemetry = { workspace = true }
 roostbot-policy = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# snapshot 身份 hash（与 roostbot-core 用同一个 sha2 版本）。
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # process：docker CLI 与 local 的子进程；fs：local 的读写；net + io-util：fake_http 测试服务。

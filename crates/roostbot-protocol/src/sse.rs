@@ -183,6 +183,7 @@ mod tests {
                 cache_hit_ratio: None,
                 next_turn_queued: false,
                 token_totals: None,
+                recovery: None,
             },
         );
         let text = format!("{}{}", encode_frame(&a), encode_frame(&b));
@@ -202,6 +203,32 @@ mod tests {
         let mut decoder = FrameDecoder::new();
         assert!(decoder.push(": ping\n\n").is_empty());
         assert!(decoder.push(":\n\n").is_empty());
+    }
+
+    /// issue #196：心跳帧要足够小、频率可控，才不会让长回合的传输开销变成噪声。
+    /// 默认 10s 一拍，一帧约 250 字节 → 15 分钟回合不到 25KB。
+    #[test]
+    fn heartbeat_frame_is_small_and_decodes() {
+        let frame = Frame::new(
+            RunId::now(),
+            ThreadId::now(),
+            7,
+            Notification::Heartbeat {
+                turn_id: TurnId::now(),
+                ts: 1_700_000_000_000,
+            },
+        );
+        let encoded = encode_frame(&frame);
+        assert!(encoded.contains("event: heartbeat\n"));
+        assert!(encoded.ends_with("\n\n"));
+        assert!(
+            encoded.len() < 400,
+            "心跳帧必须保持很小（实际 {} 字节）",
+            encoded.len()
+        );
+
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(decoder.push(&encoded), vec![frame]);
     }
 
     #[test]

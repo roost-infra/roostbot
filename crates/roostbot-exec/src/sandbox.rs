@@ -197,6 +197,20 @@ pub enum SandboxFailureKind {
     Fatal,
 }
 
+impl SandboxFailureKind {
+    /// 稳定的 label 取值（`sandbox_errors_total{kind}` 用，固定小写集合）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::Gone => "gone",
+            Self::HostUnavailable => "host_unavailable",
+            Self::HostLost => "host_lost",
+            Self::Fatal => "fatal",
+        }
+    }
+}
+
 /// 一个可以直接访问的预览地址。
 ///
 /// v1 只回答"哪个 URL + 什么时候过期"：代理、鉴权、鉴权头都不在这里

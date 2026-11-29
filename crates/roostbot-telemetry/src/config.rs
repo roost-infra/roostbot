@@ -7,6 +7,12 @@
 //! 2. 采样率默认 10%（`ROOSTBOT_OTEL_SAMPLE`），错误/慢请求靠 collector 补采；
 //! 3. 服务身份（service.name / instance.id / env / version）写进 OTel `Resource`，
 //!    Prometheus 的 `target_info` 会带出来，Grafana 按 `service=~"roostbot.*"` 过滤。
+//!
+//! # 默认指标端口（按 service）
+//!
+//! 同机部署的进程各占一个端口，避免抢端口：`roostbot-api` → 9092、
+//! `roostbot-worker` → 9093、`roostbot-gateway` → 9094，其它 service 回退 9092
+//! （见 [`default_metrics_addr`]）。`ROOSTBOT_METRICS_ADDR` 显式写地址时优先。
 
 use std::env;
 use std::net::SocketAddr;
@@ -16,8 +22,17 @@ use thiserror::Error;
 /// 默认采样率：10%。
 pub const DEFAULT_SAMPLER: f64 = 0.1;
 
-/// 指标端点的默认监听地址（仅当 `ROOSTBOT_METRICS_ADDR` 显式开启时使用）。
+/// 指标端点的回退监听地址（未知 service 用；等同 API 端口）。
 pub const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9092";
+
+/// API 的默认指标端口（`127.0.0.1:9092`）。
+pub const API_METRICS_PORT: u16 = 9092;
+
+/// worker 的默认指标端口（`127.0.0.1:9093`）。
+pub const WORKER_METRICS_PORT: u16 = 9093;
+
+/// gateway 的默认指标端口（`127.0.0.1:9094`）。
+pub const GATEWAY_METRICS_PORT: u16 = 9094;
 
 /// 指标端点环境变量。未设置 = 不开启（no-op）。
 pub const METRICS_ADDR_ENV: &str = "ROOSTBOT_METRICS_ADDR";
@@ -44,7 +59,9 @@ pub struct TelemetryConfig {
     pub sampler: f64,
     /// `deployment.environment`（dev / staging / prod）。
     pub env: String,
-    /// `service.name`（`roostbot-api` / `roostbot-worker`）。
+    /// `service.name`（`roostbot-api` / `roostbot-worker` / `roostbot-gateway`）。
+    ///
+    /// 同时决定 `ROOSTBOT_METRICS_ADDR=1` 时的默认端口（见 [`default_metrics_addr`]）。
     pub service: String,
 }
 
@@ -166,10 +183,17 @@ pub fn clamp_sampler(value: f64) -> f64 {
 /// 取值约定（`ROOSTBOT_METRICS_ADDR`）：
 ///
 /// - 未设置 / 空白 / `0` / `off` / `false` → `None`（不启动 `/metrics`，no-op）；
-/// - `1` / `true` / `default` → [`DEFAULT_METRICS_ADDR`]；
-/// - 其他 → 必须是 `host:port`（只支持 IP，避免启动时做 DNS）；
+/// - `1` / `true` / `default` → 按 [`default_metrics_addr`] 取该 service 的默认端口；
+/// - 其他 → 必须是 `host:port`（只支持 IP，避免启动时做 DNS），**显式地址优先**；
 /// - `:9092` 这类裸端口按 `127.0.0.1:9092` 处理。
-pub fn parse_metrics_addr(raw: Option<&str>) -> Result<Option<SocketAddr>, TelemetryError> {
+///
+/// 同机部署的四个进程各占一个端口，避免 API 与 gateway 抢 9092：
+/// `roostbot-api` → 9092、`roostbot-worker` → 9093、`roostbot-gateway` → 9094，
+/// 其它 service 回退到 9092（见 [`default_metrics_addr`]）。
+pub fn parse_metrics_addr(
+    raw: Option<&str>,
+    service: &str,
+) -> Result<Option<SocketAddr>, TelemetryError> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
@@ -183,13 +207,33 @@ pub fn parse_metrics_addr(raw: Option<&str>) -> Result<Option<SocketAddr>, Telem
         raw.to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "default"
     ) {
-        return Ok(Some(parse_socket_addr(DEFAULT_METRICS_ADDR)?));
+        // 走 service-aware 默认端口：gateway 不能和 API 抢 9092。
+        return Ok(Some(default_metrics_addr(service)));
     }
     // 裸端口（`:9092`）：补上本机回环。只绑本机是 47.90 的既有纪律。
     let candidate = raw
         .strip_prefix(':')
         .map_or_else(|| raw.to_owned(), |port| format!("127.0.0.1:{port}"));
     Ok(Some(parse_socket_addr(&candidate)?))
+}
+
+/// 按 `service` 取默认指标监听地址（只绑 `127.0.0.1`）。
+///
+/// | service | 默认端口 |
+/// |---|---|
+/// | `roostbot-api` | 9092 |
+/// | `roostbot-worker` | 9093 |
+/// | `roostbot-gateway` | 9094 |
+/// | 其它（测试 / 新进程） | 9092（[`DEFAULT_METRICS_ADDR`]） |
+#[must_use]
+pub fn default_metrics_addr(service: &str) -> SocketAddr {
+    let port = match service {
+        "roostbot-worker" => WORKER_METRICS_PORT,
+        "roostbot-gateway" => GATEWAY_METRICS_PORT,
+        // api 与未知 service 都回退到 9092。
+        _ => API_METRICS_PORT,
+    };
+    SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 /// 把字符串解析成 [`SocketAddr`]，错误带上原始值。
@@ -202,9 +246,9 @@ fn parse_socket_addr(value: &str) -> Result<SocketAddr, TelemetryError> {
         })
 }
 
-/// 指标端点：环境显式开启时才返回地址。
-pub(crate) fn metrics_addr_from_env() -> Result<Option<SocketAddr>, TelemetryError> {
-    parse_metrics_addr(env::var(METRICS_ADDR_ENV).ok().as_deref())
+/// 指标端点：环境显式开启时才返回地址（默认端口按 service 取）。
+pub(crate) fn metrics_addr_from_env(service: &str) -> Result<Option<SocketAddr>, TelemetryError> {
+    parse_metrics_addr(env::var(METRICS_ADDR_ENV).ok().as_deref(), service)
 }
 
 #[cfg(test)]
@@ -225,28 +269,74 @@ mod tests {
     /// 未设置 = 关闭（no-op 的第一道门），显式开关与地址都要能认。
     #[test]
     fn metrics_addr_is_none_unless_explicitly_enabled() {
-        assert_eq!(parse_metrics_addr(None).expect("无配置不是错误"), None);
-        assert_eq!(parse_metrics_addr(Some("   ")).expect("空白"), None);
+        let api = "roostbot-api";
+        assert_eq!(parse_metrics_addr(None, api).expect("无配置不是错误"), None);
+        assert_eq!(parse_metrics_addr(Some("   "), api).expect("空白"), None);
         for off in ["0", "off", "false", "no", "OFF"] {
-            assert_eq!(parse_metrics_addr(Some(off)).expect("关闭"), None, "{off}");
+            assert_eq!(
+                parse_metrics_addr(Some(off), api).expect("关闭"),
+                None,
+                "{off}"
+            );
         }
         for on in ["1", "true", "yes", "default"] {
             assert_eq!(
-                parse_metrics_addr(Some(on)).expect("默认端口"),
+                parse_metrics_addr(Some(on), api).expect("默认端口"),
                 Some(DEFAULT_METRICS_ADDR.parse().expect("默认地址合法")),
                 "{on}"
             );
         }
         assert_eq!(
-            parse_metrics_addr(Some("127.0.0.1:19092")).expect("显式地址"),
+            parse_metrics_addr(Some("127.0.0.1:19092"), api).expect("显式地址"),
             Some("127.0.0.1:19092".parse().expect("合法"))
         );
         assert_eq!(
-            parse_metrics_addr(Some(":19093")).expect("裸端口补回环"),
+            parse_metrics_addr(Some(":19093"), api).expect("裸端口补回环"),
             Some("127.0.0.1:19093".parse().expect("合法"))
         );
-        let err = parse_metrics_addr(Some("not-an-addr")).expect_err("非法地址要报错");
+        let err = parse_metrics_addr(Some("not-an-addr"), api).expect_err("非法地址要报错");
         assert!(matches!(err, TelemetryError::InvalidMetricsAddr { .. }));
+    }
+
+    /// 默认端口按 service 区分：同机 api / worker / gateway 不能互抢端口。
+    #[test]
+    fn default_metrics_port_depends_on_service() {
+        let addr = |value: &str| value.parse::<SocketAddr>().expect("合法地址");
+        assert_eq!(default_metrics_addr("roostbot-api"), addr("127.0.0.1:9092"));
+        assert_eq!(
+            default_metrics_addr("roostbot-worker"),
+            addr("127.0.0.1:9093")
+        );
+        assert_eq!(
+            default_metrics_addr("roostbot-gateway"),
+            addr("127.0.0.1:9094")
+        );
+        // 未知 service（单测 / 新进程）回退到 API 端口。
+        assert_eq!(
+            default_metrics_addr("roostbot-test"),
+            addr("127.0.0.1:9092")
+        );
+
+        // 环境开关走 service 映射，显式地址仍然优先于 service。
+        assert_eq!(
+            parse_metrics_addr(Some("1"), "roostbot-worker").expect("开关"),
+            Some(addr("127.0.0.1:9093"))
+        );
+        assert_eq!(
+            parse_metrics_addr(Some("1"), "roostbot-gateway").expect("开关"),
+            Some(addr("127.0.0.1:9094"))
+        );
+        assert_eq!(
+            parse_metrics_addr(Some("127.0.0.1:19092"), "roostbot-gateway").expect("显式地址"),
+            Some(addr("127.0.0.1:19092")),
+            "显式地址必须优先于 service 默认端口"
+        );
+        assert_eq!(
+            DEFAULT_METRICS_ADDR
+                .parse::<SocketAddr>()
+                .expect("回退地址"),
+            default_metrics_addr("unknown-service")
+        );
     }
 
     #[test]

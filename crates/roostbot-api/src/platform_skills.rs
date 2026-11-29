@@ -8,8 +8,9 @@
 //! 2. **怎么展示**：`description` 从 SKILL.md 的 frontmatter 解析（与用户技能的读法
 //!    同一套 [`crate::skills_sync::parse_frontmatter`]），不另写一份容易漂移的摘要。
 //! 3. **怎么解析**：消息级技能先看工作区 `.agents/skills/<name>/SKILL.md`，再退回这里
-//!    （见 [`crate::message_skills`]）。内置技能**不物化**到工作区：它们是只读资产，
-//!    进了 `.agents/skills/` 就会被物化的清理逻辑当成"没有 DB 来源的目录"。
+//!    （见 [`crate::message_skills`]）。内置技能由 `skills_sync` **物化**到工作区，
+//!    目录只读（文件工具拒绝 write/remove）；用户同名技能覆盖这一层。
+//!    二进制里的正文仍是没有磁盘文件时的兜底。
 //!
 //! 只读语义的落点：`GET /skills` 里 `origin = "platform"`、`editable = false`、
 //! `deletable = false`、`enabled` 恒为 true；用户新建同名技能时**遮住**内置项
@@ -21,14 +22,24 @@ use serde_json::{Value, json};
 use crate::skills_sync::parse_frontmatter;
 
 /// 一份内置技能。正文是编译期嵌入的 `&'static str`。
+///
+/// 一个技能是**一个文件集**，不是一个文件：`pptx` 带三个验证脚本，
+/// `interactive-dashboard` 带十个参考文件。入口（[`Self::entry`]）之外的文件
+/// 走 [`Self::files`]，物化时整棵树写进 `.agents/skills/<name>/`。
 #[derive(Debug, Clone, Copy)]
 pub struct PlatformSkill {
     /// 技能名（同时是 `assets/skills/` 的目录名与 SKILL.md 的 frontmatter `name`）。
     pub name: &'static str,
     /// 入口文件（与用户技能同口径：`SKILL.md`）。
     pub entry: &'static str,
-    /// SKILL.md 全文（含 frontmatter）。
+    /// SKILL.md 全文（含 frontmatter）。注入上下文与列表摘要都只读它。
     pub content: &'static str,
+    /// 整包文件集：`(包内相对路径, 正文)`，**含**入口文件本身。
+    ///
+    /// 路径一律正斜杠、相对、无 `..`；`SKILL.md` 恒为第 0 项，其余按路径排序。
+    /// 这样 [`crate::skills_sync`] 的整树哈希与 [`crate::skills_fs`] 的只读视图
+    /// 都只需要遍历这一个数组。
+    pub files: &'static [(&'static str, &'static str)],
 }
 
 impl PlatformSkill {
@@ -44,10 +55,28 @@ impl PlatformSkill {
         crate::skills_sync::strip_frontmatter(self.content)
     }
 
-    /// 入口文件的字节数（列表里的 `size_bytes`）。
+    /// 入口文件的字节数。
+    #[must_use]
+    pub fn entry_bytes(&self) -> u64 {
+        self.content.len() as u64
+    }
+
+    /// 整包字节数（所有随包文件之和，列表里的 `size_bytes`）。
+    ///
+    /// 单文件技能就等于入口长度，所以老的 39 个技能行为不变；多文件技能
+    /// 在列表里显示的是真实磁盘占用，而不是 SKILL.md 一行。
     #[must_use]
     pub fn size_bytes(&self) -> u64 {
-        self.content.len() as u64
+        self.files
+            .iter()
+            .map(|(_, body)| body.len() as u64)
+            .sum::<u64>()
+    }
+
+    /// 随包文件数（列表里的 `file_count`）。
+    #[must_use]
+    pub fn file_count(&self) -> usize {
+        self.files.len()
     }
 
     /// `GET /skills` 的行。形状对齐前端 `SkillInfo`（与 `routes::skills::skill_json` 同键）。
@@ -68,7 +97,7 @@ impl PlatformSkill {
             "source": "platform",
             "description": self.description(),
             "size_bytes": self.size_bytes(),
-            "file_count": 1,
+            "file_count": self.file_count(),
             "entry": self.entry,
             "command": Value::Null,
             "allowed_tools": [],
@@ -87,12 +116,27 @@ impl PlatformSkill {
 /// 让 const 表保持 `'static`）。
 const ENTRY: &str = "SKILL.md";
 
+/// 声明一份内置技能。
+///
+/// 单文件形态 `platform_skill!("pptx")` 只嵌 SKILL.md；多文件形态列出整包，
+/// `(包内相对路径, 资产相对路径)` 成对——两者不同是因为包里可能叫 `start.sh`
+/// 而资产里也正好叫 `start.sh`，写全两个路径是为了让 `include_str!` 的
+/// 相对路径一眼可读。
 macro_rules! platform_skill {
     ($name:literal) => {
+        platform_skill!($name, [("SKILL.md", "SKILL.md")])
+    };
+    ($name:literal, [$(($rel:literal, $src:literal)),* $(,)?]) => {
         PlatformSkill {
             name: $name,
             entry: ENTRY,
             content: include_str!(concat!("../../../assets/skills/", $name, "/SKILL.md")),
+            files: &[$(
+                (
+                    $rel,
+                    include_str!(concat!("../../../assets/skills/", $name, "/", $src)),
+                ),
+            )*],
         }
     };
 }
@@ -113,7 +157,17 @@ pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     platform_skill!("competitive-analysis"),
     platform_skill!("comps-analysis"),
     platform_skill!("dcf-model"),
-    platform_skill!("docx"),
+    platform_skill!(
+        "docx",
+        [
+            ("SKILL.md", "SKILL.md"),
+            ("scripts/comments.py", "scripts/comments.py"),
+            ("scripts/docx_parts.py", "scripts/docx_parts.py"),
+            ("scripts/redline.py", "scripts/redline.py"),
+            ("scripts/render.py", "scripts/render.py"),
+            ("scripts/validate.py", "scripts/validate.py"),
+        ]
+    ),
     platform_skill!("earnings-analysis"),
     platform_skill!("earnings-preview"),
     platform_skill!("html-report"),
@@ -121,16 +175,53 @@ pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     platform_skill!("impact-analysis"),
     platform_skill!("initiating-coverage"),
     platform_skill!("inline-widget"),
-    platform_skill!("interactive-dashboard"),
+    platform_skill!(
+        "interactive-dashboard",
+        [
+            ("SKILL.md", "SKILL.md"),
+            (
+                "references/chart-patterns.md",
+                "references/chart-patterns.md"
+            ),
+            ("references/requirements.txt", "references/requirements.txt"),
+            (
+                "references/server-main.fastapi-html.py",
+                "references/server-main.fastapi-html.py"
+            ),
+            ("references/server-main.py", "references/server-main.py"),
+            ("references/start.sh", "references/start.sh"),
+            ("references/ui-components.md", "references/ui-components.md"),
+            ("references/verification.md", "references/verification.md"),
+            ("references/vite.config.js", "references/vite.config.js"),
+        ]
+    ),
     platform_skill!("langalpha-doc"),
     platform_skill!("market-regime"),
     platform_skill!("market-watch"),
     platform_skill!("model-update"),
     platform_skill!("morning-note"),
     platform_skill!("onboarding"),
-    platform_skill!("pdf"),
+    platform_skill!(
+        "pdf",
+        [
+            ("SKILL.md", "SKILL.md"),
+            ("scripts/extract.py", "scripts/extract.py"),
+            ("scripts/forms.py", "scripts/forms.py"),
+            ("scripts/info.py", "scripts/info.py"),
+            ("scripts/pages.py", "scripts/pages.py"),
+            ("scripts/render.py", "scripts/render.py"),
+        ]
+    ),
     platform_skill!("portfolio-diagnosis"),
-    platform_skill!("pptx"),
+    platform_skill!(
+        "pptx",
+        [
+            ("SKILL.md", "SKILL.md"),
+            ("scripts/check.py", "scripts/check.py"),
+            ("scripts/extract.py", "scripts/extract.py"),
+            ("scripts/render.py", "scripts/render.py"),
+        ]
+    ),
     platform_skill!("research-conventions"),
     platform_skill!("run-workflow"),
     platform_skill!("sec-filing-review"),
@@ -142,7 +233,17 @@ pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     platform_skill!("ui-design"),
     platform_skill!("web-scraping"),
     platform_skill!("x-api"),
-    platform_skill!("xlsx"),
+    platform_skill!(
+        "xlsx",
+        [
+            ("SKILL.md", "SKILL.md"),
+            ("scripts/audit.py", "scripts/audit.py"),
+            ("scripts/insert.py", "scripts/insert.py"),
+            ("scripts/profile.py", "scripts/profile.py"),
+            ("scripts/recalc.py", "scripts/recalc.py"),
+            ("scripts/render.py", "scripts/render.py"),
+        ]
+    ),
 ];
 
 /// 按名字取一份内置技能（大小写不敏感，与技能名的作用域规则一致）。
@@ -231,6 +332,183 @@ mod tests {
         ];
         let actual: Vec<&str> = PLATFORM_SKILLS.iter().map(|skill| skill.name).collect();
         assert_eq!(actual, expected);
+    }
+
+    /// 一份技能的随包文件集必须自洽：入口第一、与 `content` 逐字节相同、路径是
+    /// 包内正斜杠相对路径。
+    ///
+    /// `files[0].1 == content` 是硬约束而不是重复：`content` 是注入上下文的那一份，
+    /// `files` 是物化到 `.agents/skills/` 的那一份。两份一旦漂移，模型读到的正文
+    /// 与磁盘上的正文就不再是同一个文件，而清单哈希认的是后者。
+    #[test]
+    fn every_skill_ships_its_entry_first_and_byte_identical() {
+        for skill in PLATFORM_SKILLS {
+            assert!(
+                !skill.files.is_empty(),
+                "{} 的 files 不能为空：单文件技能也要有 SKILL.md 这一项",
+                skill.name
+            );
+            let (rel, body) = skill.files[0];
+            assert_eq!(rel, ENTRY, "{} 的第一项必须是入口 SKILL.md", skill.name);
+            assert_eq!(
+                body, skill.content,
+                "{} 的 files[0] 必须与 content 逐字节相同",
+                skill.name
+            );
+            assert_eq!(skill.entry_bytes(), skill.content.len() as u64);
+            assert!(skill.file_count() >= 1);
+            assert_eq!(
+                skill.size_bytes(),
+                skill.files.iter().map(|(_, b)| b.len() as u64).sum::<u64>(),
+                "{} 的 size_bytes 必须是整包字节数",
+                skill.name
+            );
+        }
+    }
+
+    /// 路径与体积都要过得了存储层的上限（`crates/roostbot-store/src/skill/mod.rs`）。
+    ///
+    /// 常量在这里复制而不是引用：内置技能比用户上传更该守住这些线（整包 1 MiB 是
+    /// 上传口径），复制一份是为了让上限的任何松动都要在两侧各改一次。
+    #[test]
+    fn every_skill_fits_the_store_limits() {
+        const MAX_SKILL_ENTRY_BYTES: usize = 64 * 1024;
+        const MAX_SKILL_FILE_BYTES: usize = 1 << 20;
+        const MAX_SKILL_BYTES: u64 = 1 << 20;
+        const MAX_SKILL_FILES: usize = 64;
+
+        for skill in PLATFORM_SKILLS {
+            assert!(
+                skill.files.len() <= MAX_SKILL_FILES,
+                "{} 有 {} 个随包文件，超过 {MAX_SKILL_FILES}",
+                skill.name,
+                skill.files.len()
+            );
+            assert!(
+                skill.content.len() <= MAX_SKILL_ENTRY_BYTES,
+                "{} 的 SKILL.md 有 {} 字节，超过 {MAX_SKILL_ENTRY_BYTES}",
+                skill.name,
+                skill.content.len()
+            );
+            assert!(
+                skill.size_bytes() <= MAX_SKILL_BYTES,
+                "{} 整包 {} 字节，超过 {MAX_SKILL_BYTES}",
+                skill.name,
+                skill.size_bytes()
+            );
+
+            let mut seen = std::collections::HashSet::new();
+            for (rel, body) in skill.files {
+                assert!(seen.insert(*rel), "{} 的路径重复: {rel}", skill.name);
+                assert!(
+                    body.len() <= MAX_SKILL_FILE_BYTES,
+                    "{} 的 {rel} 有 {} 字节，超过 {MAX_SKILL_FILE_BYTES}",
+                    skill.name,
+                    body.len()
+                );
+                assert!(!rel.starts_with('/'), "{} 的 {rel} 是绝对路径", skill.name);
+                assert!(!rel.contains('\\'), "{} 的 {rel} 用了反斜杠", skill.name);
+                assert!(!rel.is_empty(), "{} 有空路径", skill.name);
+                for segment in rel.split('/') {
+                    assert!(
+                        !segment.is_empty() && segment != "." && segment != "..",
+                        "{} 的 {rel} 不是规整的包内相对路径",
+                        skill.name
+                    );
+                }
+                // 编译产物不进二进制：`__pycache__` 与 `.pyc` 随解释器变化，
+                // 会让同一份源码在不同机器上算出不同的树哈希。
+                assert!(
+                    !rel.contains("__pycache__") && !rel.ends_with(".pyc"),
+                    "{} 的 {rel} 是编译产物，不该随包发布",
+                    skill.name
+                );
+            }
+
+            // 入口之外的文件按路径排序：清单哈希与 `files` 的遍历顺序都要求它稳定。
+            let rest: Vec<&str> = skill.files.iter().skip(1).map(|(rel, _)| *rel).collect();
+            let mut sorted = rest.clone();
+            sorted.sort_unstable();
+            assert_eq!(rest, sorted, "{} 的随包文件没有按路径排序", skill.name);
+        }
+    }
+
+    /// 正文提到的每一个 `.agents/skills/<name>/…` 路径都必须是真的随包文件（或目录）。
+    ///
+    /// 技能正文教人"把脚本从 `.agents/skills/x/scripts/y.py` 抄出来再跑"，路径写错
+    /// 一字符就是一次读不到的失败。这个测试把正文和 `files` 钉在一起：写了没发布，
+    /// 或发布了没写，都要显式改一处。
+    #[test]
+    fn every_pack_path_named_in_prose_is_actually_shipped() {
+        const PREFIX: &str = ".agents/skills/";
+
+        for skill in PLATFORM_SKILLS {
+            let body = skill.body();
+            let mut rest = body;
+            while let Some(at) = rest.find(PREFIX) {
+                let after = &rest[at + PREFIX.len()..];
+                let end = after
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '`' | '"' | '\'' | ')' | ']' | ',' | ';' | '|')
+                    })
+                    .unwrap_or(after.len());
+                let token = &after[..end];
+                rest = &after[end..];
+                if token.is_empty() || !token.contains('/') {
+                    // 只提到挂载点本身（"materialized at `.agents/skills/`"），不是路径。
+                    continue;
+                }
+                let (owner, rel) = token.split_once('/').expect("上面已确认含 /");
+                let owner_skill = get(owner)
+                    .unwrap_or_else(|| panic!("{} 提到了未知技能目录 {owner}", skill.name));
+                let is_dir = rel.is_empty() || rel.ends_with('/');
+                if is_dir {
+                    assert!(
+                        owner_skill
+                            .files
+                            .iter()
+                            .any(|(path, _)| path.starts_with(rel)),
+                        "{} 提到的目录 {PREFIX}{token} 里没有任何随包文件",
+                        skill.name
+                    );
+                } else {
+                    assert!(
+                        owner_skill.files.iter().any(|(path, _)| *path == rel),
+                        "{} 提到了 {}，但它不在 {} 的随包文件里",
+                        skill.name,
+                        token,
+                        owner
+                    );
+                }
+            }
+        }
+    }
+
+    /// 多文件技能在列表行里的体积是整包真值，不是入口长度。
+    ///
+    /// 这是前端唯一的体积来源：`size_bytes` 若还等于 `entry_bytes()`，一个 236 KB 的
+    /// xlsx 包会显示成 38 KB。
+    #[test]
+    fn json_reports_the_whole_pack_not_just_the_entry() {
+        for name in ["xlsx", "pptx", "docx", "pdf", "interactive-dashboard"] {
+            let skill = get(name).expect("多文件内置技能");
+            let row = skill.json();
+            assert!(skill.file_count() > 1, "{name} 应当是随包文件 > 1 的技能");
+            assert_eq!(row["file_count"], skill.file_count(), "{name}");
+            assert_eq!(row["size_bytes"], skill.size_bytes(), "{name}");
+            assert!(
+                skill.size_bytes() > skill.entry_bytes(),
+                "{name} 的整包字节数必须大于入口，否则 files 没被算进去"
+            );
+            assert_eq!(row["entry"], "SKILL.md");
+        }
+        // 单文件技能行为不变。
+        let single = get("ui-design").expect("单文件内置技能");
+        assert_eq!(single.file_count(), 1);
+        assert_eq!(single.size_bytes(), single.entry_bytes());
+        assert_eq!(single.json()["file_count"], 1);
+        assert_eq!(single.json()["size_bytes"], single.entry_bytes());
     }
 
     /// 大小写不敏感查找，未知名字返回 None。

@@ -17,14 +17,46 @@ pub use memory::MemoryThreadStore;
 pub use pg::PgThreadStore;
 
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use roostbot_agent::message::{Message, Role, ToolCall, summary_message};
 use roostbot_core::{RunId, ThreadId};
-use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
+use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
 use uuid::Uuid;
 
 use crate::{StoreError, StoredThread};
+
+/// 历史**内容**指纹：`(id, turn, seq, status, kind)` 全部内容的稳定哈希。
+///
+/// 压缩写入用它做快照 CAS：摘要基于哪一份历史生成，提交时数据库里就必须还是
+/// 同一份内容（见 [`ThreadStore::append_compaction`]）。只比对"最新 run + 历史
+/// 尾部 id"不够：item 可以原地更新（流式 message 收尾、`CommandOutput` 作业刷新、
+/// 审批决定回写），id / seq / 尾部都不变但内容变了。
+///
+/// 同一个进程内两次调用对同一份历史必须得到同一个值；令牌只在一次请求内使用，
+/// 不跨进程持久化，所以用进程稳定的 `DefaultHasher` 即可（不是密码学摘要）。
+#[must_use]
+pub fn history_fingerprint(items: &[Item]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    items.len().hash(&mut hasher);
+    for item in items {
+        item.id.as_uuid().as_bytes().hash(&mut hasher);
+        item.turn_id.as_uuid().as_bytes().hash(&mut hasher);
+        item.seq.hash(&mut hasher);
+        let status = match item.status {
+            ItemStatus::Started => 0_u8,
+            ItemStatus::Completed => 1,
+            ItemStatus::Failed => 2,
+        };
+        status.hash(&mut hasher);
+        if let Ok(encoded) = serde_json::to_string(&item.kind) {
+            encoded.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
 
 /// 崩溃恢复清扫写进历史那条 item 的正文（issue #55）。
 ///
@@ -93,6 +125,51 @@ pub enum DeleteOutcome {
 pub struct TurnRun {
     pub run_id: RunId,
     pub status: TurnStatus,
+}
+
+/// fork 的结果（issue #195）。
+#[derive(Debug, Clone)]
+pub enum ForkOutcome {
+    Forked {
+        /// 新线程（元数据已复制；items 已写到 `from_seq`）。
+        thread: Box<Thread>,
+        /// 复制到的源线程 seq（含）。
+        from_seq: u64,
+        /// 复制了多少条 item。
+        item_count: u64,
+    },
+    /// 源线程仍有 running run（含 park 中的父回合）。
+    Busy,
+    /// `from_item` 不属于源线程。
+    ItemNotFound,
+}
+
+/// rewind 的结果（issue #195）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindOutcome {
+    Rewound {
+        /// 保留的最后一条 item 的 seq（含）。
+        to_seq: u64,
+        /// 被截断的 item 数。
+        removed_items: u64,
+    },
+    /// 线程仍有 running run；一条 item 都没动。
+    Busy,
+    /// `to_item` 不属于该线程。
+    ItemNotFound,
+}
+
+/// 线程最新一次尝试的快照（retry 的入口校验，issue #122）。
+///
+/// `turn_id` 可空：run 可能在 `TurnStarted` 落库之前就失败了（没有回合可重跑）。
+/// `retry_of_turn_id` 非空 = 这个 run 本身就是一次 retry；它的 turn 没有新的
+/// user item，但可以继续被重试（ADR 0023）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatestRun {
+    pub run_id: RunId,
+    pub turn_id: Option<roostbot_core::TurnId>,
+    pub status: TurnStatus,
+    pub retry_of_turn_id: Option<roostbot_core::TurnId>,
 }
 
 /// 被崩溃恢复清扫收口的一条 run（issue #55）。
@@ -307,7 +384,16 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     ///
     /// 单独一个方法而不是 `load`：`sync_session_system` 只要这一个字符串，
     /// 为它读整条线程不值得。
-    async fn last_system_message(&self, thread_id: ThreadId) -> Result<Option<String>, StoreError>;
+    ///
+    /// `skip_prefix`：跳过以它开头的 system —— 每回合追加的
+    /// `[System context update]` 时间戳同样是 `system_message`，但**不是**"上一份
+    /// 注入正文"，拿它做兜底比较会让 hash 写失败后的下一回合重复追加整条头部。
+    /// `None` = 不跳过。
+    async fn last_system_message(
+        &self,
+        thread_id: ThreadId,
+        skip_prefix: Option<&str>,
+    ) -> Result<Option<String>, StoreError>;
 
     /// 每个 turn 的**首条 item 的 seq**，按 seq 升序（= 回合的阅读顺序）。
     ///
@@ -324,6 +410,33 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<(roostbot_core::TurnId, u64)>, StoreError>;
 
     async fn append(&self, thread_id: ThreadId, event: ThreadEvent) -> Result<(), StoreError>;
+
+    /// **压缩写入**（`POST /threads/{id}/summarize|offload`）：把摘要 / 账本 items
+    /// 一次性追加，并在**同一个事务里**确认读取快照之后历史没有变化。
+    ///
+    /// 四个条件任一不满足都返回 [`StoreError::Conflict`]，调用方翻成 409
+    /// `compaction_in_progress` 且不落任何 item：
+    /// - 线程未软删、没有 running run（新 writer 不能和摘要抢历史边界）；
+    /// - 最新 run 仍是 `expected_run`（快照之后没起过新回合）；
+    /// - 历史尾部仍是 `expected_tail`（快照的最后一个 item id；`None` = 线程还没有 item）；
+    /// - 历史**内容**指纹仍是 `expected_fingerprint`（见 [`history_fingerprint`]）：
+    ///   item 原地更新（id / seq / 尾部不变、内容变了）也会让校验失败。
+    ///
+    /// 并发实现（PG）：先 `select … for update` 锁住未软删的 `threads` 行——所有 item
+    /// 写入都会在同一个事务里 `update threads set next_seq = next_seq + n`，因此
+    /// "校验 + 写入"与并发 writer 串行化：writer 要么先提交（校验能看到），
+    /// 要么排在本事务之后（摘要先落库，新回合的内容排在它后面）。锁内再读一遍
+    /// 该线程的 items 重算内容指纹。
+    /// 内存实现用同一把线程存储锁做同样的检查。
+    async fn append_compaction(
+        &self,
+        thread_id: ThreadId,
+        expected_run: RunId,
+        expected_tail: Option<roostbot_core::ItemId>,
+        expected_fingerprint: u64,
+        items: Vec<Item>,
+    ) -> Result<(), StoreError>;
+
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError>;
 
     /// 用量聚合的原始事实（`GET /threads/{id}/usage`）。
@@ -351,6 +464,47 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 已被占用时返回 [`StoreError::Conflict`]，API 据此回 409 `turn_in_progress`。
     /// 必须先于 admission 槽位调用——否则会"占了槽再失败"，白占一个名额。
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError>;
+
+    /// 为一次 **retry** 抢占线程（issue #122，ADR 0023）。
+    ///
+    /// 与 [`Self::begin_run`] 同一套并发准入（`runs_one_running_per_thread`），
+    /// 额外写 `runs.retry_of_turn_id`。数据库的
+    /// `runs_retry_of_turn` 部分唯一索引保证**同一个失败 turn 最多被重试一次**：
+    /// 重复请求返回 [`StoreError::Conflict`]（调用方可用
+    /// [`Self::retry_run_for_turn`] 区分「已重试」与「线程忙」）。
+    async fn begin_retry_run(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        retried_turn_id: roostbot_core::TurnId,
+    ) -> Result<(), StoreError>;
+
+    /// 线程最新一次 run（按开始时间；同刻按 id）。没有 run 时 `None`。
+    ///
+    /// retry 只允许针对「线程最新的失败尝试」：旧 run 的 run_id 是过期的点击，
+    /// 重放它会把已经重试过的 turn 再跑一遍。
+    async fn latest_run(&self, thread_id: ThreadId) -> Result<Option<LatestRun>, StoreError>;
+
+    /// 某个 turn 的 retry run（没有则 `None`）。
+    ///
+    /// 409 `retry_already_started` 用它回显已有的 `run_id`；也是幂等检查的读侧。
+    async fn retry_run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        retried_turn_id: roostbot_core::TurnId,
+    ) -> Result<Option<RunId>, StoreError>;
+
+    /// 这个 turn 的**第一条 user item 的正文**（没有则 `None`）。
+    ///
+    /// retry 的语义是「从失败 turn 已落库的历史继续跑」，所以要确认这个 turn
+    /// 真的有一条用户输入可回放；审批续跑等没有 user item 的 turn 不能 retry。
+    /// retry 自己的 turn 也没有 user item，调用方用
+    /// [`LatestRun::retry_of_turn_id`] 放行（ADR 0023）。
+    async fn turn_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: roostbot_core::TurnId,
+    ) -> Result<Option<String>, StoreError>;
 
     /// 续租（心跳）：回合运行期间定期调用，写 `runs.heartbeat_at = now()`。
     ///
@@ -454,6 +608,18 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 线程模型抹掉。线程不存在时返回 `NotFound`。
     async fn set_skills_hash(&self, thread_id: ThreadId, hash: &str) -> Result<(), StoreError>;
 
+    /// 合并记录"已加载的技能名"（issue #92，线程级持久化）。
+    ///
+    /// 与 [`Self::set_skills_hash`] 同一条纪律：**只改一个字段**，绝不整对象覆盖
+    /// （并发读改写不能把 `model` / `skills_hash` 等设置抹掉）。合并语义是
+    /// "并集 + 去重"：重复读同一个技能不产生新记录，旧线程（没有该字段）第一次
+    /// 追加时从空集合开始。空列表 = 无操作（不写库）。线程不存在时返回 `NotFound`。
+    async fn add_skills_loaded(
+        &self,
+        thread_id: ThreadId,
+        names: &[String],
+    ) -> Result<(), StoreError>;
+
     /// 线程所有者（`threads.user_id`）。
     ///
     /// 审批作答要区分"不是线程所有者 → 403 `approval_forbidden`"，
@@ -523,6 +689,14 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 该线程当前 running 的 run（没有则 `None`）。
     async fn running_run(&self, thread_id: ThreadId) -> Result<Option<RunId>, StoreError>;
 
+    /// 某个 run 所属的线程（没有这个 run 时 `None`）。
+    ///
+    /// 流 / 帧的**归属校验**用它：URL 里的 `thread_id` 只证明线程可见，
+    /// `cursors` / `?run_id=` 选中的 run 必须也属于这个线程，否则就能订阅
+    /// 别的线程的帧（IDOR，issue #203 review）。以持久化的 `runs` 行为准，
+    /// 与 `GET /runs/{id}` 同一口径。
+    async fn run_thread(&self, run_id: RunId) -> Result<Option<ThreadId>, StoreError>;
+
     /// 该工作区里是否还有 running 回合（`threads.workspace_id` + `runs.status`）。
     ///
     /// 搬家 / 改名 / 移动工作区目录的前置条件：有在跑的回合时目录可能正在被
@@ -536,6 +710,21 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// item 数与最后活动时间。`last_activity_at` 用线程的 `updated_at`
     /// （两种存储都会在 item 写入时刷新它）。
     async fn stats(&self, thread_id: ThreadId) -> Result<ThreadStats, StoreError>;
+
+    /// 从 `from_item` 分叉出一条新线程（issue #195，ADR 0033）。
+    async fn fork_thread(
+        &self,
+        source_thread_id: ThreadId,
+        from_item: ItemId,
+        new_thread_id: ThreadId,
+    ) -> Result<ForkOutcome, StoreError>;
+
+    /// 把线程截断到 `to_item`（含）（issue #195，ADR 0033）。
+    async fn rewind_thread(
+        &self,
+        thread_id: ThreadId,
+        to_item: ItemId,
+    ) -> Result<RewindOutcome, StoreError>;
 }
 /// 内存实现的分页选择：与 `ItemRepo::list_page` 的 SQL 逐条对应。
 ///
@@ -1816,6 +2005,71 @@ mod recovery_tests {
         );
     }
 
+    /// `last_system_message(skip_prefix)`：兜底比较要跳过每回合的时间戳（issue #188）。
+    ///
+    /// 场景：稳定段写入成功、`skills_hash` 写失败、时间戳随后写入 —— 最新一条
+    /// system 是时间戳。下一回合若拿它当"上一份注入正文"，就会把整条稳定段
+    /// 重复追加一次。
+    #[tokio::test]
+    async fn last_system_message_skips_the_turn_stamp() {
+        use roostbot_core::ItemId;
+
+        let store = MemoryThreadStore::new();
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), "user-a")
+            .await
+            .expect("建线程");
+        let turn_id = TurnId::now();
+        let run_id = RunId::now();
+        for text in [
+            "会话级头部",
+            "[System context update]\n当前时间：2026-11-29 22:18（周日）UTC（UTC+00:00）",
+            "会话级头部（追加）",
+            "[System context update]\n当前时间：2026-11-29 22:19（周日）UTC（UTC+00:00）",
+        ] {
+            store
+                .append(
+                    thread_id,
+                    ThreadEvent::ItemUpserted {
+                        run_id,
+                        item: Item {
+                            seq: None,
+                            id: ItemId::now(),
+                            turn_id,
+                            status: ItemStatus::Completed,
+                            kind: ItemKind::SystemMessage {
+                                text: text.to_owned(),
+                            },
+                        },
+                    },
+                )
+                .await
+                .expect("写 system");
+        }
+
+        // 不跳过：最后一条是时间戳。
+        let last_any = store
+            .last_system_message(thread_id, None)
+            .await
+            .expect("读最后一条");
+        assert!(
+            last_any
+                .as_deref()
+                .is_some_and(|text| text.starts_with("[System context update]")),
+            "不跳过时取到的是时间戳: {last_any:?}"
+        );
+        // 跳过时间戳：取到的是真正的会话级正文。
+        assert_eq!(
+            store
+                .last_system_message(thread_id, Some("[System context update]"))
+                .await
+                .expect("读最后一条会话级 system")
+                .as_deref(),
+            Some("会话级头部（追加）")
+        );
+    }
+
     #[tokio::test]
     async fn recovery_contract_memory() {
         let store = MemoryThreadStore::new();
@@ -2133,5 +2387,1022 @@ mod run_wait_tests {
         roostbot_db::migrate(&pool).await.expect("迁移失败");
         let store = PgThreadStore::new(pool);
         assert_run_wait_contract(&store).await;
+    }
+}
+
+/// retry 账本（issue #122）的**存储契约**：内存与 PG 跑同一组断言。
+///
+/// 断言的是行为而不是 SQL：
+/// - `begin_retry_run` 记下 `retry_of_turn_id`，`latest_run` 能读出；
+/// - 同一个失败 turn 最多一次 retry（部分唯一索引 / 内存同义检查）；
+/// - retry 自己的 turn（没有 user item）可以继续被 retry；
+/// - `turn_prompt` 只返回该 turn 的第一条 user item。
+///
+/// PG 路径没有 `DATABASE_URL` 时跳过（与 `recovery_tests` 同一约定）。
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use chrono::{TimeDelta, Utc};
+    use roostbot_core::{ItemId, TurnId, WorkspaceId};
+    use roostbot_protocol::TurnStatus;
+    use roostbot_protocol::item::{ItemKind, ItemStatus, ThreadSettings};
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            workspace_id: WorkspaceId::default(),
+            title: Some("retry".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    async fn seed_run(
+        store: &dyn ThreadStore,
+        thread_id: ThreadId,
+        run_id: RunId,
+        turn_id: TurnId,
+        status: TurnStatus,
+    ) {
+        store.begin_run(thread_id, run_id).await.expect("占住线程");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口 run");
+    }
+
+    async fn assert_retry_contract(store: &dyn ThreadStore) {
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), "user-retry")
+            .await
+            .expect("建线程");
+
+        // 1. 一个失败的普通 turn：latest_run 指向它，且不是 retry。
+        let run1 = RunId::now();
+        let turn1 = TurnId::now();
+        seed_run(store, thread_id, run1, turn1, TurnStatus::Failed).await;
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run1);
+        assert_eq!(latest.turn_id, Some(turn1));
+        assert_eq!(latest.status, TurnStatus::Failed);
+        assert_eq!(latest.retry_of_turn_id, None);
+
+        // 2. 失败 turn 的用户输入：retry 用它确认「有历史可回放」。
+        assert_eq!(
+            store
+                .turn_prompt(thread_id, turn1)
+                .await
+                .expect("读 prompt"),
+            None,
+            "还没写 user item"
+        );
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemUpserted {
+                    run_id: run1,
+                    item: roostbot_protocol::Item {
+                        seq: None,
+                        id: ItemId::now(),
+                        turn_id: turn1,
+                        status: ItemStatus::Completed,
+                        kind: ItemKind::UserMessage {
+                            text: "写个报告".to_owned(),
+                            images: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .await
+            .expect("写 user item");
+        assert_eq!(
+            store
+                .turn_prompt(thread_id, turn1)
+                .await
+                .expect("读 prompt"),
+            Some("写个报告".to_owned())
+        );
+
+        // 3. 第一次 retry：run 账本记下 retry_of；线程被占住。
+        let run2 = RunId::now();
+        let turn2 = TurnId::now();
+        store
+            .begin_retry_run(thread_id, run2, turn1)
+            .await
+            .expect("第一次 retry");
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run2);
+        assert_eq!(latest.status, TurnStatus::Running);
+        assert_eq!(latest.retry_of_turn_id, Some(turn1));
+        assert_eq!(
+            store
+                .retry_run_for_turn(thread_id, turn1)
+                .await
+                .expect("读 retry"),
+            Some(run2)
+        );
+
+        // 4. 同一个失败 turn 不能重试两次：线程还忙时也报 Conflict，
+        //    收口之后仍然 Conflict（唯一索引，不是只靠 running 挡）。
+        assert!(matches!(
+            store.begin_retry_run(thread_id, RunId::now(), turn1).await,
+            Err(StoreError::Conflict(_))
+        ));
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn2,
+                    thread_id,
+                    run_id: run2,
+                    index: 2,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 retry turn");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id: run2,
+                    turn_id: turn2,
+                    status: TurnStatus::Failed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口 retry run");
+        assert!(matches!(
+            store.begin_retry_run(thread_id, RunId::now(), turn1).await,
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 5. retry 自己的 turn 没有 user item，但可以继续被 retry（链）。
+        let run3 = RunId::now();
+        store
+            .begin_retry_run(thread_id, run3, turn2)
+            .await
+            .expect("重试一次 retry turn");
+        assert_eq!(
+            store
+                .turn_prompt(thread_id, turn2)
+                .await
+                .expect("读 prompt"),
+            None,
+            "retry turn 不写 user item"
+        );
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run3);
+        assert_eq!(latest.retry_of_turn_id, Some(turn2));
+
+        // 6. 没有 run 的线程：latest_run 为 None。
+        let empty = ThreadId::now();
+        store
+            .create(thread(empty), "user-retry")
+            .await
+            .expect("建线程");
+        assert!(store.latest_run(empty).await.expect("读最新 run").is_none());
+
+        // 7. 清扫把 running 的 retry run 收口后，latest_run 反映 failed。
+        store
+            .reap_stale_runs(Utc::now() + TimeDelta::minutes(16), TimeDelta::minutes(15))
+            .await
+            .expect("清扫");
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run3);
+        assert_eq!(latest.status, TurnStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn retry_contract_memory() {
+        let store = MemoryThreadStore::new();
+        assert_retry_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn retry_contract_postgres() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!(
+                "skip retry_contract_postgres: DATABASE_URL 未设置（真库语义由 pg-smoke 覆盖）"
+            );
+            return;
+        }
+        let pool = sqlx::PgPool::connect(&url).await.expect("连接数据库失败");
+        roostbot_db::migrate(&pool).await.expect("迁移失败");
+        let store = PgThreadStore::new(pool);
+        assert_retry_contract(&store).await;
+    }
+}
+
+/// 压缩写入（`ThreadStore::append_compaction`）的**存储契约**：内存与 PG 跑同一组断言。
+///
+/// 断言的是行为而不是 SQL：
+/// - 线程有 running run → `Conflict`（不写任何 item）；
+/// - 最新 run 变了 / 历史尾部变了 → `Conflict`；
+/// - 快照仍然有效 → 一次批量追加，`seq` 连续、尾部更新；
+/// - 同一个旧快照再写一次 → `Conflict`（幂等由路由层回读处理）。
+///
+/// PG 路径没有 `DATABASE_URL` 时跳过（与 `recovery_tests` 同一约定）。
+#[cfg(test)]
+mod compaction_write_tests {
+    use super::*;
+    use roostbot_core::{ItemId, TurnId, WorkspaceId};
+    use roostbot_protocol::TurnStatus;
+    use roostbot_protocol::item::ThreadSettings;
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            workspace_id: WorkspaceId::default(),
+            title: Some("压缩写入".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn user(turn_id: TurnId, text: &str) -> Item {
+        Item {
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            seq: None,
+            kind: ItemKind::UserMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+        }
+    }
+
+    fn summary(turn_id: TurnId, text: &str) -> Item {
+        Item {
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            seq: None,
+            kind: ItemKind::Summary {
+                text: text.to_owned(),
+            },
+        }
+    }
+
+    async fn write_turn(
+        store: &dyn ThreadStore,
+        thread_id: ThreadId,
+        run_id: RunId,
+        text: &str,
+    ) -> TurnId {
+        let turn_id = TurnId::now();
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemsUpserted {
+                    run_id,
+                    items: vec![user(turn_id, text)],
+                },
+            )
+            .await
+            .expect("写历史");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口");
+        turn_id
+    }
+
+    async fn last_item(store: &dyn ThreadStore, thread_id: ThreadId) -> Option<ItemId> {
+        store
+            .load(thread_id)
+            .await
+            .expect("读历史")
+            .items
+            .last()
+            .map(|item| item.id)
+    }
+
+    /// 当前快照令牌：`(历史尾部 id, 历史内容指纹)`。
+    async fn history_token(store: &dyn ThreadStore, thread_id: ThreadId) -> (Option<ItemId>, u64) {
+        let items = store.load(thread_id).await.expect("读历史").items;
+        let fingerprint = history_fingerprint(&items);
+        (items.last().map(|item| item.id), fingerprint)
+    }
+
+    async fn assert_append_compaction_contract(store: &dyn ThreadStore) {
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), "user-compaction")
+            .await
+            .expect("建线程");
+
+        // 1. 先写一个完整回合，拿到快照（最新 run + 历史尾部 + 内容指纹）。
+        //    压缩写入本身不产生历史，这里用普通的 `append` 造历史。
+        let run1 = RunId::now();
+        store.begin_run(thread_id, run1).await.expect("占住线程");
+        let turn1 = write_turn(store, thread_id, run1, "第一轮").await;
+        let (tail1, fp1) = history_token(store, thread_id).await;
+        assert!(tail1.is_some(), "写完回合必须有历史尾部");
+
+        // 2. 线程又在跑（快照之后起了新 run 且还没结束）→ Conflict，不写历史。
+        let run2 = RunId::now();
+        store
+            .begin_run(thread_id, run2)
+            .await
+            .expect("起第二个 run");
+        let before = store.load(thread_id).await.expect("读历史").items.len();
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail1, fp1, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "running 时压缩写入必须 Conflict"
+        );
+        assert_eq!(
+            store.load(thread_id).await.expect("读历史").items.len(),
+            before,
+            "Conflict 不能留下任何写入"
+        );
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id: run2,
+                    turn_id: turn1,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口第二个 run");
+
+        // 3. 最新 run 已经变了（不是快照里的 run1）→ Conflict。
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run1, tail1, fp1, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "最新 run 变化后压缩写入必须 Conflict"
+        );
+
+        // 4. 历史尾部变了 → Conflict。
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemsUpserted {
+                    run_id: run2,
+                    items: vec![user(turn1, "第二轮")],
+                },
+            )
+            .await
+            .expect("追加历史");
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail1, fp1, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "历史尾部变化后压缩写入必须 Conflict"
+        );
+
+        // 5. 尾部与最新 run 都不变、但某个 item 被**原地更新**（流的 started →
+        //    completed、CommandOutput 刷新）→ 内容指纹变化，必须 Conflict。
+        let (tail2, fp2) = history_token(store, thread_id).await;
+        let existing = store
+            .load(thread_id)
+            .await
+            .expect("读历史")
+            .items
+            .first()
+            .cloned()
+            .expect("有历史");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemsUpserted {
+                    run_id: run2,
+                    items: vec![Item {
+                        id: existing.id,
+                        turn_id: existing.turn_id,
+                        status: existing.status,
+                        seq: None,
+                        kind: ItemKind::UserMessage {
+                            text: "原地改过".to_owned(),
+                            images: Vec::new(),
+                        },
+                    }],
+                },
+            )
+            .await
+            .expect("原地更新历史");
+        assert_eq!(
+            history_token(store, thread_id).await.0,
+            tail2,
+            "原地更新不能改变历史尾部"
+        );
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail2, fp2, vec![summary(turn1, "摘要")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "历史内容变化后压缩写入必须 Conflict"
+        );
+
+        // 6. 快照仍然有效 → 一次批量追加，返回后尾部就是新写的摘要。
+        let (tail3, fp3) = history_token(store, thread_id).await;
+        let fresh = summary(turn1, "摘要");
+        let fresh_id = fresh.id;
+        store
+            .append_compaction(thread_id, run2, tail3, fp3, vec![fresh])
+            .await
+            .expect("快照有效时压缩写入成功");
+        assert_eq!(last_item(store, thread_id).await, Some(fresh_id));
+
+        // 7. 同一个旧快照再写一次（并发重复请求的后到者）→ Conflict；
+        //    路由层据此回读幂等结果，而不是把旧摘要排到新内容后面。
+        assert!(
+            matches!(
+                store
+                    .append_compaction(thread_id, run2, tail3, fp3, vec![summary(turn1, "重复")])
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "旧快照重复写入必须 Conflict"
+        );
+
+        // 8. run → thread 归属（流 / 帧的 IDOR 校验用）。
+        assert_eq!(
+            store.run_thread(run2).await.expect("反查 run 归属"),
+            Some(thread_id)
+        );
+        assert_eq!(
+            store.run_thread(RunId::now()).await.expect("未知 run"),
+            None
+        );
+
+        // 9. 不存在的线程 → NotFound（不是静默写入）。
+        assert!(matches!(
+            store
+                .append_compaction(ThreadId::now(), run2, None, 0, vec![])
+                .await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn append_compaction_contract_memory() {
+        let store = MemoryThreadStore::new();
+        assert_append_compaction_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn append_compaction_contract_postgres() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!(
+                "skip append_compaction_contract_postgres: DATABASE_URL 未设置（真库语义由 pg-smoke 覆盖）"
+            );
+            return;
+        }
+        let pool = sqlx::PgPool::connect(&url).await.expect("连接数据库失败");
+        roostbot_db::migrate(&pool).await.expect("迁移失败");
+        let store = PgThreadStore::new(pool);
+        assert_append_compaction_contract(&store).await;
+    }
+}
+
+#[cfg(test)]
+mod fork_rewind_tests {
+    use super::*;
+    use roostbot_core::{TurnId, WorkspaceId};
+    use roostbot_protocol::TurnStatus;
+    use roostbot_protocol::item::ThreadSettings;
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            workspace_id: WorkspaceId::default(),
+            title: Some("fork".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn message(turn_id: TurnId, text: &str) -> Item {
+        Item {
+            id: ItemId::now(),
+            turn_id,
+            status: ItemStatus::Completed,
+            seq: None,
+            kind: ItemKind::UserMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+        }
+    }
+
+    async fn append_turn(
+        store: &dyn ThreadStore,
+        thread_id: ThreadId,
+        items: Vec<Item>,
+        status: TurnStatus,
+    ) -> TurnId {
+        let run_id = RunId::now();
+        let turn_id = items.first().map_or_else(TurnId::now, |item| item.turn_id);
+        store.begin_run(thread_id, run_id).await.expect("占住线程");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        store
+            .append(thread_id, ThreadEvent::ItemsUpserted { run_id, items })
+            .await
+            .expect("写 items");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口 run");
+        turn_id
+    }
+
+    async fn assert_fork_rewind_contract(store: &dyn ThreadStore) {
+        // --- fork：复制到 from_item（含），源线程不变 -------------------------
+        let source = ThreadId::now();
+        store
+            .create(thread(source), "user-fork")
+            .await
+            .expect("建线程");
+        let turn1 = TurnId::now();
+        let first = message(turn1, "一");
+        let second = message(turn1, "二");
+        append_turn(
+            store,
+            source,
+            vec![first.clone(), second.clone()],
+            TurnStatus::Completed,
+        )
+        .await;
+        let turn2 = TurnId::now();
+        let third = message(turn2, "三");
+        append_turn(store, source, vec![third.clone()], TurnStatus::Completed).await;
+
+        let before = store.load(source).await.expect("源线程").items;
+        assert_eq!(before.len(), 3);
+
+        // fork / rewind 会复制或截断历史：设置里的 `skills_hash` 指向的会话
+        // system 可能不在新历史里。旧 hash 会让下一回合的 `skills_append`
+        // 误判「没变化」，所以两个操作都必须让它失效（其它设置保留）。
+        store
+            .set_settings(
+                source,
+                ThreadSettings {
+                    model: Some("fork-model".to_owned()),
+                    skills_hash: Some("sha256:stale".to_owned()),
+                    ..ThreadSettings::default()
+                },
+            )
+            .await
+            .expect("写源线程设置");
+
+        let forked_id = ThreadId::now();
+        let outcome = store
+            .fork_thread(source, second.id, forked_id)
+            .await
+            .expect("fork");
+        let ForkOutcome::Forked {
+            thread: forked_thread,
+            from_seq,
+            item_count,
+        } = outcome
+        else {
+            panic!("没有 running run 时 fork 必须成功");
+        };
+        assert_eq!(forked_thread.id, forked_id);
+        assert_eq!(forked_thread.title.as_deref(), Some("fork"));
+        assert_eq!(
+            forked_thread.settings.model.as_deref(),
+            Some("fork-model"),
+            "只清 skills_hash，其它设置保留"
+        );
+        assert!(
+            forked_thread.settings.skills_hash.is_none(),
+            "分叉后旧会话 system 的 hash 必须失效"
+        );
+        assert_eq!(from_seq, 2);
+        assert_eq!(item_count, 2);
+        let forked = store.load(forked_id).await.expect("新线程").items;
+        assert_eq!(
+            forked,
+            before[..2].to_vec(),
+            "新线程到 from_item 的历史必须逐条一致（含 seq）"
+        );
+        assert_eq!(
+            store.load(source).await.expect("源线程").items,
+            before,
+            "fork 不改源线程"
+        );
+
+        // 新线程继续写：seq 接在复制段的末尾。
+        let turn3 = TurnId::now();
+        let continued = message(turn3, "继续");
+        append_turn(
+            store,
+            forked_id,
+            vec![continued.clone()],
+            TurnStatus::Completed,
+        )
+        .await;
+        let forked = store.load(forked_id).await.expect("新线程").items;
+        assert_eq!(forked.len(), 3);
+        assert_eq!(forked[2].seq, Some(3));
+        assert_eq!(
+            store.load(source).await.expect("源线程").items.len(),
+            3,
+            "新线程的写入不能回到源线程"
+        );
+
+        // --- fork 的拒绝路径 -------------------------------------------------
+        let busy = ThreadId::now();
+        store
+            .create(thread(busy), "user-fork")
+            .await
+            .expect("建线程");
+        let busy_turn = TurnId::now();
+        let busy_item = message(busy_turn, "跑着");
+        let busy_run = RunId::now();
+        store.begin_run(busy, busy_run).await.expect("占住线程");
+        store
+            .append(
+                busy,
+                ThreadEvent::ItemUpserted {
+                    run_id: busy_run,
+                    item: busy_item.clone(),
+                },
+            )
+            .await
+            .expect("写 item");
+        let target = ThreadId::now();
+        assert!(matches!(
+            store
+                .fork_thread(busy, busy_item.id, target)
+                .await
+                .expect("fork"),
+            ForkOutcome::Busy
+        ));
+        assert!(
+            matches!(store.load(target).await, Err(StoreError::NotFound(_))),
+            "被拒的 fork 不能留下新线程"
+        );
+        assert!(matches!(
+            store
+                .fork_thread(source, ItemId::now(), ThreadId::now())
+                .await
+                .expect("fork"),
+            ForkOutcome::ItemNotFound
+        ));
+        assert!(matches!(
+            store
+                .fork_thread(ThreadId::now(), busy_item.id, ThreadId::now())
+                .await,
+            Err(StoreError::NotFound(_))
+        ));
+
+        // --- rewind：边界、审计副作用、不可 retry ---------------------------
+        let rewind = ThreadId::now();
+        store
+            .create(thread(rewind), "user-rewind")
+            .await
+            .expect("建线程");
+        let rturn1 = TurnId::now();
+        let r1 = message(rturn1, "保留一");
+        let r2 = message(rturn1, "保留二");
+        append_turn(
+            store,
+            rewind,
+            vec![r1.clone(), r2.clone()],
+            TurnStatus::Completed,
+        )
+        .await;
+        let rturn2 = TurnId::now();
+        let r3 = message(rturn2, "截掉一");
+        let r4 = message(rturn2, "截掉二");
+        append_turn(
+            store,
+            rewind,
+            vec![r3.clone(), r4.clone()],
+            TurnStatus::Failed,
+        )
+        .await;
+
+        let latest = store
+            .latest_run(rewind)
+            .await
+            .expect("读 latest")
+            .expect("有 run");
+        assert_eq!(latest.turn_id, Some(rturn2));
+        store
+            .set_settings(
+                rewind,
+                ThreadSettings {
+                    model: Some("rewind-model".to_owned()),
+                    skills_hash: Some("sha256:stale".to_owned()),
+                    ..ThreadSettings::default()
+                },
+            )
+            .await
+            .expect("写 rewind 线程设置");
+        let rewind_before = store.load(rewind).await.expect("rewind 前").items;
+
+        let outcome = store.rewind_thread(rewind, r2.id).await.expect("rewind");
+        assert_eq!(
+            outcome,
+            RewindOutcome::Rewound {
+                to_seq: 2,
+                removed_items: 2
+            }
+        );
+        let remaining = store.load(rewind).await.expect("rewind 后").items;
+        assert_eq!(remaining, rewind_before[..2].to_vec());
+        let rewound_thread = store
+            .load(rewind)
+            .await
+            .expect("rewind 后线程")
+            .thread
+            .expect("线程还在");
+        assert_eq!(
+            rewound_thread.settings.model.as_deref(),
+            Some("rewind-model"),
+            "只清 skills_hash，其它设置保留"
+        );
+        assert!(
+            rewound_thread.settings.skills_hash.is_none(),
+            "回溯后旧会话 system 的 hash 必须失效"
+        );
+        // 被截掉的 turn 不再通过账本续跑：run 行还在，turn_id 已清空。
+        let latest = store
+            .latest_run(rewind)
+            .await
+            .expect("读 latest")
+            .expect("run 账本保留");
+        assert_eq!(latest.turn_id, None, "被截掉的 turn 不能指向 retry");
+        assert_eq!(
+            store.turn_prompt(rewind, rturn2).await.expect("读 prompt"),
+            None
+        );
+
+        // 边界：再回退到同一条 = 删 0 条（200，不是错误）。
+        assert_eq!(
+            store.rewind_thread(rewind, r2.id).await.expect("再 rewind"),
+            RewindOutcome::Rewound {
+                to_seq: 2,
+                removed_items: 0
+            }
+        );
+        // 已删的 item / 别的线程的 item 不能当锚点。
+        assert!(matches!(
+            store.rewind_thread(rewind, r3.id).await.expect("rewind"),
+            RewindOutcome::ItemNotFound
+        ));
+        assert!(matches!(
+            store
+                .rewind_thread(rewind, second.id)
+                .await
+                .expect("rewind"),
+            RewindOutcome::ItemNotFound
+        ));
+        assert!(matches!(
+            store.rewind_thread(ThreadId::now(), r2.id).await,
+            Err(StoreError::NotFound(_))
+        ));
+
+        // 有 running run：rewind 拒绝，item 一条不动。
+        let rbusy = ThreadId::now();
+        store
+            .create(thread(rbusy), "user-rewind")
+            .await
+            .expect("建线程");
+        let bturn = TurnId::now();
+        let bitem = message(bturn, "跑着");
+        let brun = RunId::now();
+        store.begin_run(rbusy, brun).await.expect("占住线程");
+        store
+            .append(
+                rbusy,
+                ThreadEvent::ItemUpserted {
+                    run_id: brun,
+                    item: bitem.clone(),
+                },
+            )
+            .await
+            .expect("写 item");
+        assert!(matches!(
+            store.rewind_thread(rbusy, bitem.id).await.expect("rewind"),
+            RewindOutcome::Busy
+        ));
+        assert_eq!(
+            store.load(rbusy).await.expect("busy 线程").items.len(),
+            1,
+            "被拒的 rewind 不能删 item"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_rewind_contract_memory() {
+        let store = MemoryThreadStore::new();
+        assert_fork_rewind_contract(&store).await;
+        // 内存实现的审计投影。
+        assert_eq!(store.rewind_count(ThreadId::now()), 0);
+    }
+
+    #[tokio::test]
+    async fn fork_rewind_contract_postgres() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!(
+                "skip fork_rewind_contract_postgres: DATABASE_URL 未设置（真库语义由 pg-smoke 覆盖）"
+            );
+            return;
+        }
+        let pool = sqlx::PgPool::connect(&url).await.expect("连接数据库失败");
+        roostbot_db::migrate(&pool).await.expect("迁移失败");
+        let store = PgThreadStore::new(pool);
+        assert_fork_rewind_contract(&store).await;
+    }
+
+    /// rewind 审计：内存实现暴露 `rewind_count`；这里断言每次成功截断都写一条。
+    #[tokio::test]
+    async fn memory_rewind_writes_one_audit_per_truncation() {
+        let store = MemoryThreadStore::new();
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), "user-rewind")
+            .await
+            .expect("建线程");
+        let turn = TurnId::now();
+        let first = message(turn, "一");
+        let second = message(turn, "二");
+        append_turn(
+            &store,
+            thread_id,
+            vec![first.clone(), second.clone()],
+            TurnStatus::Completed,
+        )
+        .await;
+
+        store
+            .rewind_thread(thread_id, first.id)
+            .await
+            .expect("rewind");
+        assert_eq!(store.rewind_count(thread_id), 1);
+        assert_eq!(
+            store.rewind_records(thread_id),
+            vec![("user-rewind".to_owned(), first.id, 1, 1)],
+            "审计要记录 user / 锚点 / seq / 删除条数"
+        );
+        // 被拒的 rewind 不写审计。
+        assert!(matches!(
+            store
+                .rewind_thread(thread_id, second.id)
+                .await
+                .expect("rewind"),
+            RewindOutcome::ItemNotFound
+        ));
+        assert_eq!(store.rewind_count(thread_id), 1);
+    }
+
+    /// 并发：多个 fork 同时复制同一条线程，每个结果都必须是完整前缀，
+    /// 且源线程不被任何一方改动。
+    #[tokio::test]
+    async fn concurrent_forks_are_prefix_consistent() {
+        let store = std::sync::Arc::new(MemoryThreadStore::new());
+        let source = ThreadId::now();
+        store
+            .create(thread(source), "user-fork")
+            .await
+            .expect("建线程");
+        let turn = TurnId::now();
+        let items = vec![
+            message(turn, "一"),
+            message(turn, "二"),
+            message(turn, "三"),
+        ];
+        append_turn(store.as_ref(), source, items.clone(), TurnStatus::Completed).await;
+
+        let mut handles = Vec::new();
+        for index in 0..8_u64 {
+            let store = store.clone();
+            let from = items[usize::try_from(index % 3).expect("小下标")].id;
+            handles.push(tokio::spawn(async move {
+                let target = ThreadId::now();
+                let outcome = store.fork_thread(source, from, target).await.expect("fork");
+                (target, from, outcome)
+            }));
+        }
+        for handle in handles {
+            let (target, from, outcome) = handle.await.expect("任务不 panic");
+            let ForkOutcome::Forked { item_count, .. } = outcome else {
+                panic!("没有 running run 时并发 fork 都应成功");
+            };
+            let forked = store.load(target).await.expect("新线程").items;
+            assert_eq!(
+                u64::try_from(forked.len()).expect("长度"),
+                item_count,
+                "返回的条数必须与实际复制的一致"
+            );
+            assert!(forked.iter().any(|item| item.id == from));
+            assert_eq!(
+                store.load(source).await.expect("源线程").items.len(),
+                3,
+                "并发 fork 不能改源线程"
+            );
+        }
     }
 }

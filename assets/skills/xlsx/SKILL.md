@@ -5,27 +5,6 @@ description: "Excel workbooks with live formulas: build or edit .xlsx models wit
 
 # XLSX
 
-## Availability in this deployment
-
-**Sandbox and libraries.** `execute_code` runs Python in the workspace sandbox and
-`run_command` runs shell commands. Probe before relying on a library — in one
-`execute_code` call print `__import__("openpyxl").__version__` (or `docx`, `pptx`,
-`pypdf`, `reportlab`, `pdfplumber`), and check `soffice --version`,
-`pandoc --version` or `node -e "require('pptxgenjs')"` with `run_command`. If
-something is missing, build the subset that works and say what you could not build.
-**The helper scripts are not shipped.** Every `scripts/<name>.py` mentioned below is a
-helper you author yourself with `execute_code` (same inputs, same outputs) and keep
-next to the deliverable; never present one as preinstalled.
-**Delivery.** `write_file` / `execute_code` produce the file, then `publish_artifact`
-publishes it. There is no inline-widget tool in this deployment.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
 Build or edit an Excel workbook and write it into the task directory (e.g. `dcf_acme/acme_dcf.xlsx`). The user opens it in Excel, changes an input, and every dependent number moves. That is the whole point of the format: **a workbook the agent delivers is a model, not a table of results.** A cell that could be computed from other cells is a formula. A number typed into a formula's place is a defect, even when the value is right today.
 
 This is the right output when the user wants something they will **keep working in**: a DCF, a comps sheet, a three-statement model, a screen they will re-sort, a schedule they will extend. It is the wrong output for a one-off table (put it in the chat or an HTML report) and for a document that will not be edited (see the `html-report` skill).
@@ -41,13 +20,23 @@ This is the right output when the user wants something they will **keep working 
 | A dataset for another program | `.csv` via pandas, no styling |
 | One table in the conversation | markdown table |
 
+## Using the Bundled Scripts
+
+`recalc.py`, `audit.py`, `render.py`, `profile.py` and `insert.py` ship with this skill: they are files in the pack materialized at `.agents/skills/xlsx/`, which is a **read-only mount no shell can read** — `run_command` refuses any command naming `.agents/`. So copy a script into the task directory before running it:
+
+1. `read_file` `.agents/skills/xlsx/scripts/recalc.py`
+2. `write_file` that text to `<task>/scripts/recalc.py`
+3. `run_command` `python <task>/scripts/recalc.py <task>/<name>.xlsx 60`
+
+Do steps 1 and 2 once per script at the start of the task; every command below is written as step 3 alone. `execute_code` can invoke the copied file just as well. The five scripts are independent — no shared module, so you copy only the ones you call. They need nothing beyond the standard library, `openpyxl`, `lxml`, `pillow` and either `ironcalc` or `soffice`, all installed in the sandbox image; do not try to `pip install` anything.
+
 ## Workflow
 
 1. **Plan the sheets** before writing code: which sheet holds inputs, which holds calculations, which holds outputs. Sketch the row labels and the period columns. A model that is laid out first is a model whose formulas can be copied across.
 2. **Write a build script**, `<task>/build_<name>.py`, and run it. Never build a workbook cell by cell in ad-hoc calls. The script is the source of truth; when the user asks for a change, edit the script and rerun.
-3. **Recalculate**: `python `<task>/scripts/recalc.py` (author it here) <task>/<name>.xlsx 60`. Fix every listed error and rerun until `"status": "success"`.
-4. **Audit**: `python `<task>/scripts/audit.py` (author it here) <task>/<name>.xlsx --strict`. Fix every `fail`; for every `warn`, either fix it or write the one line in the delivery that says why it stands. `--strict` is the prescribed form: it exits non-zero on a `fail` and promotes `formula_number_format` from a warning.
-5. **Render and look**: `python `<task>/scripts/render.py` (author it here) <task>/<name>.xlsx`, then view the PNGs. Overflowing `###` columns, unformatted rates, and headers that do not line up are visible here and nowhere else.
+3. **Recalculate**: `python <task>/scripts/recalc.py <task>/<name>.xlsx 60`. Fix every listed error and rerun until `"status": "success"`.
+4. **Audit**: `python <task>/scripts/audit.py <task>/<name>.xlsx --strict`. Fix every `fail`; for every `warn`, either fix it or write the one line in the delivery that says why it stands. `--strict` is the prescribed form: it exits non-zero on a `fail` and promotes `formula_number_format` from a warning.
+5. **Render and look**: `python <task>/scripts/render.py <task>/<name>.xlsx`, then view the PNGs. Overflowing `###` columns, unformatted rates, and headers that do not line up are visible here and nowhere else.
 6. **Spot-check three numbers by hand** against your own calculation before delivering. A clean recalc proves the formulas evaluate, not that they are the right formulas.
 7. **Assert the sensitivity centre in the build script.** Where the model has a sensitivity grid, the script reopens the workbook after `recalc.py` with `data_only=True`, reads the centre cell of every grid and the headline output it varies, and asserts they are equal. A grid that has come unwired then fails the build instead of shipping. Name the same pair in a `Checks` row (below): that row is what lets `audit.py` re-check the equality on a workbook nobody rebuilt, and without it the audit reports `sensitivity_unverified` rather than deciding for itself which output the grid varies.
 
@@ -192,9 +181,9 @@ Charts are for the reader; the numbers behind them stay as cells so the chart up
 ## Editing an Existing Workbook
 
 - **Read it twice.** `load_workbook(path)` gives formulas; `load_workbook(path, data_only=True)` gives the last cached values. One load cannot give both. If cached values are `None`, the file was written by a program that never calculated; run `recalc.py` on a copy first.
-- **Quick read**: `markitdown file.xlsx` prints every sheet as markdown for orientation. It drops cell coordinates, so plan edits from openpyxl, not from that text.
+- **Quick read**: `profile.py` is the orientation pass — sheet names, the real header row, column types and the issues to fix. It keeps cell coordinates, which markdown dumps do not, so plan edits from it and from openpyxl, never from a text dump.
 - **A messy upload** (a system export, a hand-kept tracker) is not a model yet. `profile.py` reports the row its header actually sits on, the type of every column, and the issues to fix before any of it can be referenced by a formula. See *Clean a messy sheet* below.
-- **Legacy formats**: `python -c "import anydoc,sys; print(anydoc.to_markdown(sys.argv[1]))" old.xls` reads `.xls`, `.xlsb` and `.csv` the same way, in milliseconds. It is read-only; to edit a legacy file, convert it first (`soffice --headless --convert-to xlsx old.xls`) and work on the `.xlsx`. Never pass `ocr="hosted"`: it uploads the document to an external service.
+- **Legacy formats**: `.csv` opens with `openpyxl` or `pandas` directly. `.xls` and `.xlsb` do not: `anydoc` and `markitdown` are not installed here, so convert first with `soffice --headless --convert-to xlsx old.xls` and work on the `.xlsx`.
 - **Never save a `data_only=True` workbook.** It writes values over every formula. Edit the formula workbook and let `recalc.py` restore the values.
 - **openpyxl drops what it does not understand.** Images, shapes, pivot tables, slicers, sparklines and threaded comments do not survive a load and save. Check for them first (`ws._images`, `ws._charts`, `wb._pivots`, `xl/threadedComments` in the zip) and, when they exist, patch the worksheet XML with lxml instead of saving through openpyxl, or tell the user what will be lost.
 - **Say what you changed.** When returning a human's workbook, list the cells and sheets you touched in the reply so they can review it, and keep their formulas in Excel 365 syntax if that is what they wrote; `recalc.py` reports `#NAME?` on those, which is a limitation of the checker, not a defect in their file.
@@ -211,7 +200,7 @@ Charts are for the reader; the numbers behind them stay as cells so the chart up
 A sheet somebody else produced is data, not a model. Profile it before touching it:
 
 ```bash
-python `<task>/scripts/profile.py` (author it here) <task>/upload.xlsx
+python <task>/scripts/profile.py <task>/upload.xlsx
 ```
 
 - **Put the proposal to the user before changing anything.** One table in the reply: column, issue, count, proposed fix. They approve it, then you edit. A sheet quietly tidied is a sheet they can no longer reconcile against the system it came out of.
@@ -226,9 +215,9 @@ python `<task>/scripts/profile.py` (author it here) <task>/upload.xlsx
 `ws.insert_rows(5)` moves cell values and nothing else. Formulas keep their old coordinates, and defined names, chart ranges, merges, conditional formatting, data validation and tables are left pointing at the cells that used to be there, so a line item added that way breaks the model silently. Use `insert.py`, which edits the package parts and repoints everything Excel would repoint.
 
 ```bash
-python `<task>/scripts/insert.py` (author it here) rows model.xlsx --sheet Model --at 6 --copy-style-from 5
-python `<task>/scripts/insert.py` (author it here) columns model.xlsx --sheet Model --at D --count 2 --copy-style-from C
-python `<task>/scripts/insert.py` (author it here) delete-rows model.xlsx --sheet Model --at 6
+python <task>/scripts/insert.py rows model.xlsx --sheet Model --at 6 --copy-style-from 5
+python <task>/scripts/insert.py columns model.xlsx --sheet Model --at D --count 2 --copy-style-from C
+python <task>/scripts/insert.py delete-rows model.xlsx --sheet Model --at 6
 ```
 
 - **Insert inside the block, not at its edge.** A `=SUM(B3:B7)` grows to `=SUM(B3:B8)` when the new row lands anywhere in rows 4 to 7; inserting at row 3 or row 8 moves the range instead and the new line stays outside the total. That is Excel's own rule, and the fix is to insert one row further in.
@@ -240,7 +229,7 @@ python `<task>/scripts/insert.py` (author it here) delete-rows model.xlsx --shee
 
 ## Verification Scripts
 
-All five live under `scripts` (a pack file, not shipped here)/` and print to stdout; `--help` on any of them prints the full usage with every subcommand and flag.
+All five ship in this pack (`.agents/skills/xlsx/scripts/`); copy them into `<task>/scripts/` as described above, then run them. They print to stdout; `--help` on any of them prints the full usage with every subcommand and flag.
 
 **`recalc.py <file> [timeout] [--check-only] [--force]`**: recalculates every formula, writes the workbook back with cached values and formulas intact, then reports:
 

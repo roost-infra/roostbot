@@ -20,16 +20,19 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
+use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, join_all};
 use serde_json::{Map, Value, json};
 
 use crate::cache::TtlCache;
+use crate::clist;
+use crate::combo_risk::{self, RiskSeries, SeriesPoint};
 use crate::error::MarketError;
 use crate::multisource::SourceHealth;
 use crate::panels;
@@ -38,12 +41,15 @@ use crate::parse::{
     parse_detail_line, parse_kline_line, parse_trend_line, rfc3339_in, rfc3339_utc, snapshot_row,
     tz_for_market, volume_unit_for_market,
 };
+use crate::push2ex::{LimitPoolKind, Push2exClient, Push2exConfig, UnusualKind};
 use crate::quote::QuoteBatch;
 use crate::secid::{
     SecId, SecIdCache, builtin_secid, normalize_symbol, secid_from_numeric, secid_from_suffix,
 };
 use crate::transport::{HttpTransport, ReqwestTransport};
-use crate::{BarsQuery, InstrumentKind, MarketProvider, SnapshotKind};
+use crate::{
+    BarsQuery, InstrumentKind, MarketProvider, RankField, RankOrder, SectorKind, SnapshotKind,
+};
 
 /// 快照 TTL（秒级报价）。
 pub const SNAPSHOT_TTL: Duration = Duration::from_secs(5);
@@ -85,6 +91,32 @@ pub const DEFAULT_DETAILS_LIMIT: u32 = 20;
 pub const MAX_DETAILS_LIMIT: u32 = 100;
 /// 逐笔 / 资金流的公开 `ut`（2026-11 本机 curl 实测可用）。
 pub const GUEST_UT: &str = "bd1d9ddb04089700cf9c27f6f7426281";
+/// A 股聚合端点的 TTL：全市场 clist 一次要翻几十页，45s 内共享同一份结果。
+pub const ASHARE_TTL: Duration = Duration::from_secs(45);
+/// 组合风险 TTL：日线一天最多变一次，5 分钟内共享同一份结果（#172）。
+pub const COMBO_RISK_TTL: Duration = Duration::from_secs(300);
+/// clist 单页大小：上游硬上限 100（`pz=6000` 也只回 100 行，2026-11 实测）。
+pub const CLIST_PAGE_SIZE: usize = 100;
+/// 全市场最多翻多少页（100 页 = 1 万只，A 股约 5600 只）。
+pub const CLIST_MAX_PAGES: usize = 100;
+/// 翻页并发：太大容易触发东财限流，太小冷缓存会超过 2s。
+pub const CLIST_CONCURRENCY: usize = 6;
+/// 放量榜的候选数：每个候选一次日线请求，限制住上游扇出。
+pub const VOLUME_SURGE_CANDIDATES: usize = 30;
+/// 放量榜多取的日线根数：`days` 之外再留 10 根算「连续放量」。
+pub const VOLUME_SURGE_EXTRA_DAYS: u32 = 10;
+/// 放量榜默认返回条数。
+pub const DEFAULT_VOLUME_SURGE_LIMIT: usize = 20;
+/// 放量榜上限。
+pub const MAX_VOLUME_SURGE_LIMIT: usize = 50;
+/// 排行默认 / 上限条数（上游单页上限 100）。
+pub const DEFAULT_RANK_LIMIT: usize = 20;
+/// 排行上限。
+pub const MAX_RANK_LIMIT: usize = 100;
+/// 板块默认 / 上限条数。
+pub const DEFAULT_SECTOR_LIMIT: usize = 50;
+/// 板块上限。
+pub const MAX_SECTOR_LIMIT: usize = 100;
 /// 资金流日线的字段：`f51` 日期，`f52`-`f56` 主力 / 小 / 中 / 大 / 超大单净额，
 /// `f57`-`f61` 主力 / 小 / 中 / 大 / 超大单净占比。
 const FUND_FLOW_FIELDS: &str = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61";
@@ -171,6 +203,10 @@ pub struct EastmoneyConfig {
     pub earnings_ttl: Duration,
     /// 逐笔成交缓存 TTL。
     pub details_ttl: Duration,
+    /// A 股聚合（breadth / rank / sectors / volume-surge）缓存 TTL。
+    pub ashare_ttl: Duration,
+    /// 组合风险（combo-risk）缓存 TTL：5 分钟。
+    pub combo_risk_ttl: Duration,
     /// secid 正缓存 TTL。
     pub secid_ttl: Duration,
     /// secid 负缓存 TTL（未知标的不要每次都打搜索）。
@@ -199,6 +235,8 @@ impl Default for EastmoneyConfig {
             analyst_ttl: ANALYST_TTL,
             earnings_ttl: EARNINGS_TTL,
             details_ttl: DETAILS_TTL,
+            ashare_ttl: ASHARE_TTL,
+            combo_risk_ttl: COMBO_RISK_TTL,
             secid_ttl: Duration::from_secs(3600),
             secid_negative_ttl: Duration::from_secs(300),
             cache_capacity: 2048,
@@ -259,6 +297,8 @@ pub struct EastmoneyProvider {
     config: EastmoneyConfig,
     cache: TtlCache,
     secids: SecIdCache,
+    /// push2ex（池子 / 盘口异动）客户端：懒构造，复用同一个传输层与连接池。
+    push2ex: OnceLock<Push2exClient>,
     health: Mutex<ProviderHealth>,
 }
 
@@ -282,9 +322,18 @@ impl EastmoneyProvider {
             transport,
             cache: TtlCache::new(config.cache_capacity),
             secids: SecIdCache::new(config.secid_ttl, config.secid_negative_ttl),
+            push2ex: OnceLock::new(),
             config,
             health: Mutex::new(ProviderHealth::default()),
         }
+    }
+
+    /// push2ex 客户端（懒构造）：只有池子 / 盘口异动端点会用到，复用同一个
+    /// [`HttpTransport`]，测试注入的假传输因此能直接回放 push2ex fixture。
+    fn push2ex(&self) -> &Push2exClient {
+        self.push2ex.get_or_init(|| {
+            Push2exClient::new(Arc::clone(&self.transport), Push2exConfig::default())
+        })
     }
 
     /// 本实例观察到的上游健康度。
@@ -773,7 +822,7 @@ impl EastmoneyProvider {
         tz: Tz,
     ) -> Result<(Value, DateTime<Utc>), MarketError> {
         let url = format!(
-            "{}/api/qt/stock/kline/get?secid={}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=1&lmt={days}&end=20500101",
+            "{}/api/qt/stock/kline/get?secid={}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=1&lmt={days}&end=20500101",
             self.config.push_his_url,
             secid.as_id()
         );
@@ -1266,10 +1315,294 @@ impl EastmoneyProvider {
     /// 概览用的日线（`klt=101` / 前复权），只取 `lmt` 根。
     async fn daily_klines(&self, secid: &str, limit: u32) -> Result<Value, MarketError> {
         let url = format!(
-            "{}/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=1&lmt={limit}&end=20500101",
+            "{}/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=1&lmt={limit}&end=20500101",
             self.config.push_his_url
         );
         self.fetch_json(&url).await
+    }
+
+    // ------------------------------------------------------------ A 股聚合
+
+    /// 一次 clist 单页请求（全市场 / 板块共用）。
+    async fn clist_page(
+        &self,
+        fs: &str,
+        fid: &str,
+        order: RankOrder,
+        page_size: usize,
+        page: usize,
+        fields: &str,
+    ) -> Result<Value, MarketError> {
+        let url = format!(
+            "{}/api/qt/clist/get?pn={page}&pz={page_size}&po={}&np=1&ut={GUEST_UT}&fltt=2&invt=2&fid={fid}&fs={fs}&fields={fields}",
+            self.config.push_url,
+            order.po(),
+        );
+        self.fetch_json(&url).await
+    }
+
+    /// 全市场 A 股：第一页拿 `total`，其余页并发补齐（单页上限 100）。
+    ///
+    /// 任何一页失败都整单失败：缺页的分布是**错的**，不能拿"部分市场"
+    /// 冒充全市场；由调用方的 stale 缓存兜底。
+    async fn all_a_share_rows(&self) -> Result<Vec<clist::Row>, MarketError> {
+        let first = self
+            .clist_page(
+                clist::ALL_A_SHARES_FS,
+                "f3",
+                RankOrder::Desc,
+                CLIST_PAGE_SIZE,
+                1,
+                clist::QUOTE_FIELDS,
+            )
+            .await?;
+        let mut rows = clist::rows(&first)?;
+        // 没有 `total` 时，只有"第一页没取满"才能确定市场已取全；否则分页数
+        // 未知，宁可报错也不要拿部分市场算分布。
+        let pages = match clist::total(&first) {
+            Some(total) => usize::try_from(total)
+                .unwrap_or(usize::MAX)
+                .div_ceil(CLIST_PAGE_SIZE)
+                .clamp(1, CLIST_MAX_PAGES),
+            None if rows.len() < CLIST_PAGE_SIZE => 1,
+            None => {
+                return Err(MarketError::Invalid {
+                    message: "东方财富 clist 响应缺少 data.total，无法确认全市场分页".to_owned(),
+                });
+            }
+        };
+        if pages > 1 {
+            let results = futures_util::stream::iter(2..=pages)
+                .map(|page| async move {
+                    self.clist_page(
+                        clist::ALL_A_SHARES_FS,
+                        "f3",
+                        RankOrder::Desc,
+                        CLIST_PAGE_SIZE,
+                        page,
+                        clist::QUOTE_FIELDS,
+                    )
+                    .await
+                })
+                .buffer_unordered(CLIST_CONCURRENCY)
+                .collect::<Vec<Result<Value, MarketError>>>()
+                .await;
+            for result in results {
+                rows.extend(clist::rows(&result?)?);
+            }
+        }
+        rows.sort_by(|left, right| left.code.cmp(&right.code));
+        rows.dedup_by(|left, right| left.code == right.code);
+        Ok(rows)
+    }
+
+    /// `ashare_breadth` 的取数：全市场 clist → 涨跌分布。
+    async fn ashare_breadth_inner(&self) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let rows = self.all_a_share_rows().await?;
+        if rows.is_empty() {
+            return Err(MarketError::Invalid {
+                message: "东方财富 clist 未返回任何 A 股标的".to_owned(),
+            });
+        }
+        let as_of = clist::latest_as_of(&rows).unwrap_or_else(Utc::now);
+        let breadth = clist::breadth(&rows);
+        let distribution: Vec<Value> = breadth
+            .buckets
+            .iter()
+            .map(|bucket| json!({ "bucket": bucket.bucket, "count": bucket.count }))
+            .collect();
+        let body = json!({
+            "total": breadth.total,
+            "up": breadth.up,
+            "down": breadth.down,
+            "flat": breadth.flat,
+            "limit_up": breadth.limit_up,
+            "limit_down": breadth.limit_down,
+            "temperature": breadth.temperature,
+            "distribution": distribution,
+        });
+        Ok((body, as_of))
+    }
+
+    /// `ashare_rank` 的取数：单页全市场按 `fid` 排序。
+    async fn ashare_rank_inner(
+        &self,
+        field: RankField,
+        order: RankOrder,
+        limit: usize,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let limit = limit.clamp(1, MAX_RANK_LIMIT);
+        let payload = self
+            .clist_page(
+                clist::ALL_A_SHARES_FS,
+                field.fid(),
+                order,
+                limit,
+                1,
+                clist::QUOTE_FIELDS,
+            )
+            .await?;
+        let rows = clist::rows(&payload)?;
+        let as_of = clist::latest_as_of(&rows).unwrap_or_else(Utc::now);
+        let items: Vec<Value> = rows.iter().take(limit).map(clist::rank_item).collect();
+        Ok((
+            json!({
+                "field": field.as_str(),
+                "order": order.as_str(),
+                "items": items,
+            }),
+            as_of,
+        ))
+    }
+
+    /// `ashare_sectors` 的取数：板块列表（行业 / 概念），按涨跌幅降序。
+    async fn ashare_sectors_inner(
+        &self,
+        kind: SectorKind,
+        limit: usize,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let limit = limit.clamp(1, MAX_SECTOR_LIMIT);
+        let payload = self
+            .clist_page(
+                kind.fs(),
+                "f3",
+                RankOrder::Desc,
+                limit,
+                1,
+                clist::SECTOR_FIELDS,
+            )
+            .await?;
+        let rows = clist::rows(&payload)?;
+        let as_of = clist::latest_as_of(&rows).unwrap_or_else(Utc::now);
+        let items: Vec<Value> = rows.iter().take(limit).map(clist::sector_item).collect();
+        Ok((json!({ "kind": kind.as_str(), "items": items }), as_of))
+    }
+
+    /// `ashare_volume_surge` 的取数：量比前 N 的候选，逐只取日线算均量。
+    ///
+    /// 上游扇出上限是 [`VOLUME_SURGE_CANDIDATES`] 次日线请求（并发
+    /// [`CLIST_CONCURRENCY`]），单只失败只丢那一只，不拖垮整张榜。
+    async fn ashare_volume_surge_inner(
+        &self,
+        days: u32,
+        limit: usize,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let candidates = self
+            .clist_page(
+                clist::ALL_A_SHARES_FS,
+                "f10",
+                RankOrder::Desc,
+                VOLUME_SURGE_CANDIDATES,
+                1,
+                clist::QUOTE_FIELDS,
+            )
+            .await?;
+        let rows = clist::rows(&candidates)?;
+        let as_of = clist::latest_as_of(&rows).unwrap_or_else(Utc::now);
+        let lookback = days.saturating_add(VOLUME_SURGE_EXTRA_DAYS);
+        let results = futures_util::stream::iter(rows)
+            .map(|row| async move {
+                let daily = self
+                    .daily(InstrumentKind::Stock, &row.symbol, lookback)
+                    .await;
+                (row, daily)
+            })
+            .buffer_unordered(CLIST_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        let mut items = Vec::new();
+        for (row, daily) in results {
+            match daily {
+                Ok(envelope) => {
+                    if let Some(item) = surge_item(&row, &envelope, days) {
+                        items.push(item);
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(symbol = %row.symbol, error = %err, "放量榜跳过该标的");
+                }
+            }
+        }
+        items.sort_by(|left, right| {
+            let left = left.get("ratio").and_then(Value::as_f64).unwrap_or(0.0);
+            let right = right.get("ratio").and_then(Value::as_f64).unwrap_or(0.0);
+            right.total_cmp(&left)
+        });
+        items.truncate(limit.clamp(1, MAX_VOLUME_SURGE_LIMIT));
+        Ok((json!({ "days": days, "items": items }), as_of))
+    }
+
+    /// `ashare_combo_risk` 的取数：逐只 + 基准取日线，对齐后交给
+    /// [`combo_risk`] 计算。任意一只取数失败、或让本端的日线缓存降级为
+    /// stale，都整单失败（由本端点的 stale 缓存兜底，没有就 502）：组合风险
+    /// 不能把旧日线放进一个看起来新鲜的组合读数里。
+    ///
+    /// 基准是**追加在最后**的那一次请求：组合里恰好也有同代码的标的时，按
+    /// 位置区分角色，不能按代码相等把组合成员误删。`as_of` 取对齐后的最后
+    /// 一个交易日（`combo.as_of`），不是各序列原始末日的最大值。
+    async fn ashare_combo_risk_inner(
+        &self,
+        symbols: &[String],
+        weights: &[f64],
+        days: u32,
+        benchmark: &str,
+    ) -> Result<(Value, DateTime<Utc>), MarketError> {
+        let lookback = days.clamp(combo_risk::MIN_WINDOW, combo_risk::MAX_WINDOW);
+        // 标的与基准共用同一次并发取数，顺序必须与 symbols 一致（权重按序对应）。
+        let mut requested: Vec<(&str, InstrumentKind)> = symbols
+            .iter()
+            .map(|symbol| (symbol.as_str(), InstrumentKind::Stock))
+            .collect();
+        requested.push((benchmark, InstrumentKind::Index));
+        let results = join_all(
+            requested
+                .iter()
+                .map(|(symbol, kind)| async move { self.daily(*kind, symbol, lookback).await }),
+        )
+        .await;
+
+        let benchmark_index = requested.len() - 1;
+        let mut series = Vec::with_capacity(symbols.len());
+        let mut benchmark_series = None;
+        let mut date_times: Vec<(String, i64)> = Vec::new();
+        for (index, ((symbol, _), body)) in requested.iter().zip(results).enumerate() {
+            let body = body?;
+            // 日线自己已经降级：旧数据能算，但算出来的组合读数会被读成"现在"。
+            // 交给本端点缓存按 stale 回填或 502，不混算。
+            if body.get("stale").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(MarketError::upstream(format!(
+                    "{symbol} 的日线降级为 stale，组合风险不混算旧数据"
+                )));
+            }
+            let (risk, times) = risk_series(symbol, &body)?;
+            date_times.extend(times);
+            // 最后追加的那次请求才是基准；同代码标的照常进组合。
+            if index == benchmark_index {
+                benchmark_series = Some(risk);
+            } else {
+                series.push(risk);
+            }
+        }
+        let benchmark_series = benchmark_series.ok_or_else(|| MarketError::Invalid {
+            message: format!("基准 {benchmark} 没有可用的日线"),
+        })?;
+        let combo = combo_risk::compute(&series, &benchmark_series, weights);
+        if combo.aligned_days < combo_risk::MIN_HISTORY_DAYS {
+            return Err(MarketError::InsufficientHistory {
+                available: combo.aligned_days,
+                minimum: combo_risk::MIN_HISTORY_DAYS,
+            });
+        }
+        let body = combo.to_json(days, benchmark);
+        // 对齐后的最后一天才是这份组合读数的时间：停牌 / 缺数据时它可能早于
+        // 个别原始序列的末日，`as_of` 不能跟着原始序列走。
+        let as_of = combo
+            .as_of
+            .as_deref()
+            .and_then(|date| date_times.iter().find(|(day, _)| day == date))
+            .and_then(|(_, time)| DateTime::<Utc>::from_timestamp_millis(*time))
+            .unwrap_or_else(Utc::now);
+        Ok((body, as_of))
     }
 }
 
@@ -1307,6 +1640,126 @@ fn kline_rows(payload: &Value, tz: Tz) -> Vec<Value> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 放量榜用的一根日线。
+#[derive(Debug, Clone, Copy)]
+struct DailyPoint {
+    date: NaiveDate,
+    volume: f64,
+    amount: Option<f64>,
+}
+
+impl DailyPoint {
+    fn from_row(row: &Value) -> Option<Self> {
+        let date = row
+            .get("time_iso")
+            .and_then(Value::as_str)
+            .and_then(|raw| raw.get(..10))
+            .and_then(|raw| NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok())
+            .or_else(|| {
+                row.get("time")
+                    .and_then(Value::as_i64)
+                    .and_then(DateTime::<Utc>::from_timestamp_millis)
+                    .map(|time| time.with_timezone(&CN_TZ).date_naive())
+            })?;
+        let volume = row.get("volume").and_then(Value::as_f64)?;
+        Some(Self {
+            date,
+            volume,
+            amount: row.get("amount").and_then(Value::as_f64),
+        })
+    }
+}
+
+/// 一只候选 → 放量榜的一行（`ratio` = 今日量 / 前 N 日均量）。
+///
+/// 今日这一根日线在盘中是**半根**，所以均量只用今天之前的完整交易日；
+/// 今日量取快照（clist `f5`），拿不到才退回日线最后一根。数据不足
+/// （没有历史、均量为 0）返回 `None`，不编一个 ratio。
+fn surge_item(row: &clist::Row, envelope: &Value, days: u32) -> Option<Value> {
+    let bars = envelope.get("data").and_then(Value::as_array)?;
+    let mut history: Vec<DailyPoint> = bars.iter().filter_map(DailyPoint::from_row).collect();
+    if history.is_empty() {
+        return None;
+    }
+    let today = row
+        .as_of
+        .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
+        .map(|time| time.with_timezone(&CN_TZ).date_naive());
+    let last = history.last().copied();
+    // 盘中 / 收盘后最后一根就是今天：今日量以快照为准，先从历史里拿掉。
+    if let Some(today) = today {
+        history.retain(|point| point.date != today);
+    }
+    let today_volume = row.volume.or_else(|| {
+        last.filter(|point| Some(point.date) == today)
+            .map(|point| point.volume)
+    })?;
+    let today_amount = row.amount.or_else(|| {
+        last.filter(|point| Some(point.date) == today)
+            .and_then(|point| point.amount)
+    });
+    if today_volume <= 0.0 {
+        return None;
+    }
+    let window = usize::try_from(days).unwrap_or(usize::MAX).max(1);
+    let recent: Vec<&DailyPoint> = history.iter().rev().take(window).collect();
+    if recent.is_empty() {
+        return None;
+    }
+    let divisor = f64::from(u32::try_from(recent.len()).unwrap_or(u32::MAX));
+    let average_volume = recent.iter().map(|point| point.volume).sum::<f64>() / divisor;
+    if average_volume <= 0.0 || !average_volume.is_finite() {
+        return None;
+    }
+    let ratio = today_volume / average_volume;
+    if !ratio.is_finite() {
+        return None;
+    }
+    let average_amount = {
+        let amounts: Vec<f64> = recent.iter().filter_map(|point| point.amount).collect();
+        if amounts.len() == recent.len() && !amounts.is_empty() {
+            let divisor = f64::from(u32::try_from(amounts.len()).unwrap_or(u32::MAX));
+            Some(amounts.iter().sum::<f64>() / divisor)
+        } else {
+            None
+        }
+    };
+    let amount_ratio = match (today_amount, average_amount) {
+        (Some(amount), Some(average)) if average > 0.0 => Some(amount / average),
+        _ => None,
+    };
+    // 连续放量：从今天往回数，量能高于"前 N 日均量"的连续交易日数。
+    let mut streak = 0_u32;
+    let mut series: Vec<f64> = history.iter().map(|point| point.volume).collect();
+    series.push(today_volume);
+    let mut index = series.len();
+    while index > window {
+        index -= 1;
+        let divisor = f64::from(u32::try_from(window).unwrap_or(u32::MAX));
+        let average = series[index - window..index].iter().sum::<f64>() / divisor;
+        if average > 0.0 && series[index] > average {
+            streak = streak.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    let round = |value: f64| (value * 1000.0).round() / 1000.0;
+    Some(json!({
+        "symbol": row.symbol,
+        "name": row.name,
+        "price": row.price,
+        "change_pct": row.change_pct,
+        // `ratio` / `days` 是 #157 的形状；`volume_ratio` / `surge_days` /
+        // `amount_ratio` 是 ADR 0019 的形状。
+        "ratio": round(ratio),
+        "volume_ratio": round(ratio),
+        "amount": today_amount,
+        "days": days,
+        "surge_days": streak,
+        "amount_ratio": amount_ratio.map(round),
+    }))
 }
 
 #[async_trait]
@@ -1532,6 +1985,140 @@ impl MarketProvider for EastmoneyProvider {
     fn health(&self) -> ProviderHealth {
         EastmoneyProvider::health(self)
     }
+
+    // ------------------------------------------------------------ A 股聚合
+
+    async fn ashare_breadth(&self) -> Result<Value, MarketError> {
+        self.cached(
+            "native:ashare:breadth",
+            self.config.ashare_ttl,
+            chrono_tz::UTC,
+            || async { self.ashare_breadth_inner().await },
+        )
+        .await
+    }
+
+    async fn ashare_rank(
+        &self,
+        field: RankField,
+        order: RankOrder,
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        let key = format!(
+            "native:ashare:rank:{}:{}:{limit}",
+            field.as_str(),
+            order.as_str()
+        );
+        self.cached(&key, self.config.ashare_ttl, chrono_tz::UTC, || async {
+            self.ashare_rank_inner(field, order, limit).await
+        })
+        .await
+    }
+
+    async fn ashare_sectors(&self, kind: SectorKind, limit: usize) -> Result<Value, MarketError> {
+        let key = format!("native:ashare:sectors:{}:{limit}", kind.as_str());
+        self.cached(&key, self.config.ashare_ttl, chrono_tz::UTC, || async {
+            self.ashare_sectors_inner(kind, limit).await
+        })
+        .await
+    }
+
+    async fn ashare_volume_surge(&self, days: u32, limit: usize) -> Result<Value, MarketError> {
+        let key = format!("native:ashare:volume-surge:{days}:{limit}");
+        self.cached(&key, self.config.ashare_ttl, chrono_tz::UTC, || async {
+            self.ashare_volume_surge_inner(days, limit).await
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------ A 股 push2ex
+
+    async fn ashare_limit_pools(&self, kind: LimitPoolKind) -> Result<Value, MarketError> {
+        // `previous` 是情绪指标的内部值，外部端点传进来按参数非法处理（诚实报错）。
+        if !kind.is_external() {
+            return Err(MarketError::Invalid {
+                message: format!(
+                    "ashare_limit_pools 只接受 up/down/broken，收到 {}",
+                    kind.as_str()
+                ),
+            });
+        }
+        self.push2ex().limit_pool(kind).await
+    }
+
+    async fn ashare_yesterday_limit_up_pool(&self) -> Result<Value, MarketError> {
+        self.push2ex().yesterday_limit_up_pool().await
+    }
+
+    async fn ashare_unusual(
+        &self,
+        kinds: &[UnusualKind],
+        limit: usize,
+    ) -> Result<Value, MarketError> {
+        self.push2ex().unusual(kinds, limit).await
+    }
+    async fn ashare_combo_risk(
+        &self,
+        symbols: &[String],
+        weights: &[f64],
+        days: u32,
+        benchmark: &str,
+    ) -> Result<Value, MarketError> {
+        let weights_key: Vec<String> = weights
+            .iter()
+            .map(|weight| format!("{weight:.6}"))
+            .collect();
+        let key = format!(
+            "native:ashare:combo-risk:{}:{}:{days}:{benchmark}",
+            symbols.join(","),
+            weights_key.join(",")
+        );
+        self.cached(&key, self.config.combo_risk_ttl, chrono_tz::UTC, || async {
+            self.ashare_combo_risk_inner(symbols, weights, days, benchmark)
+                .await
+        })
+        .await
+    }
+}
+
+/// 日线信封 → 组合风险输入（日期 + 收盘价）与该序列的最新时间戳（Unix ms）。
+fn risk_series(
+    symbol: &str,
+    body: &Value,
+) -> Result<(RiskSeries, Vec<(String, i64)>), MarketError> {
+    let rows = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| MarketError::Invalid {
+            message: format!("{symbol} 的日线缺少 data 数组"),
+        })?;
+    let mut points = Vec::with_capacity(rows.len());
+    let mut times = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Some(time), Some(date), Some(close)) = (
+            row.get("time").and_then(Value::as_i64),
+            row.get("time_iso")
+                .and_then(Value::as_str)
+                .and_then(|raw| raw.get(0..10)),
+            row.get("close").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        points.push(SeriesPoint {
+            date: date.to_owned(),
+            close,
+        });
+        times.push((date.to_owned(), time));
+    }
+    let name = body.get("name").and_then(Value::as_str).map(str::to_owned);
+    Ok((
+        RiskSeries {
+            symbol: symbol.to_owned(),
+            name,
+            points,
+        },
+        times,
+    ))
 }
 
 /// 一次成功取数的统一信封。
@@ -1777,5 +2364,262 @@ mod tests {
         assert_eq!(infer_kind("600519.SH"), InstrumentKind::Stock);
         assert_eq!(infer_kind("000001.SZ"), InstrumentKind::Stock);
         assert_eq!(infer_kind("AAPL"), InstrumentKind::Stock);
+    }
+
+    // ------------------------------------------------------------ A 股聚合
+    //
+    // 这些测试用注入的假 HTTP 传输回放 clist / kline 的录制响应：一次网络都
+    // 不打，覆盖翻页、分桶、排序参数、缓存命中与 stale 降级。
+
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use chrono::TimeZone;
+
+    use crate::transport::HttpResponse;
+
+    /// 按 URL 子串回放响应；`failing` 打开后所有请求返回 503（模拟上游宕机）。
+    #[derive(Debug)]
+    struct ScriptedTransport {
+        routes: Vec<(String, String)>,
+        failing: AtomicBool,
+        calls: AtomicUsize,
+        urls: StdMutex<Vec<String>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(routes: Vec<(&str, Value)>) -> Self {
+            Self {
+                routes: routes
+                    .into_iter()
+                    .map(|(needle, body)| (needle.to_owned(), body.to_string()))
+                    .collect(),
+                failing: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+                urls: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn fail(&self) {
+            self.failing.store(true, Ordering::SeqCst);
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls
+                .lock()
+                .map(|urls| urls.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for ScriptedTransport {
+        async fn get(&self, url: &str) -> Result<HttpResponse, MarketError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut urls) = self.urls.lock() {
+                urls.push(url.to_owned());
+            }
+            if self.failing.load(Ordering::SeqCst) {
+                return Ok(HttpResponse {
+                    status: 503,
+                    body: b"{\"rc\":0,\"data\":null}".to_vec(),
+                    retry_after_secs: None,
+                });
+            }
+            for (needle, body) in &self.routes {
+                if url.contains(needle.as_str()) {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: body.as_bytes().to_vec(),
+                        retry_after_secs: None,
+                    });
+                }
+            }
+            Ok(HttpResponse {
+                status: 404,
+                body: b"{}".to_vec(),
+                retry_after_secs: None,
+            })
+        }
+    }
+
+    fn ashare_provider(
+        routes: Vec<(&str, Value)>,
+        ashare_ttl: Duration,
+    ) -> (EastmoneyProvider, Arc<ScriptedTransport>) {
+        let transport = Arc::new(ScriptedTransport::new(routes));
+        let config = EastmoneyConfig {
+            ashare_ttl,
+            ..EastmoneyConfig::default()
+        };
+        (
+            EastmoneyProvider::with_transport(transport.clone(), config),
+            transport,
+        )
+    }
+
+    fn quote(code: &str, market: u32, change: f64) -> Value {
+        json!({
+            "f2": 10.0, "f3": change, "f5": 1000.0, "f6": 10_000.0,
+            "f7": 2.0, "f8": 1.5, "f10": 1.2, "f12": code, "f13": market,
+            "f14": "测试", "f124": 1_795_765_197_i64,
+        })
+    }
+
+    #[tokio::test]
+    async fn breadth_pages_the_whole_market_and_reuses_the_cache() {
+        let (provider, transport) = ashare_provider(
+            vec![
+                (
+                    "pn=1&pz=100",
+                    clist::page(&[quote("600519", 1, 10.01), quote("300750", 0, 2.0)], 150),
+                ),
+                ("pn=2&pz=100", clist::page(&[quote("000001", 0, -1.0)], 150)),
+            ],
+            ASHARE_TTL,
+        );
+
+        let body = provider.ashare_breadth().await.expect("涨跌分布");
+        assert_eq!(body["up"], 2);
+        assert_eq!(body["down"], 1);
+        assert_eq!(body["limit_up"], 1);
+        assert_eq!(body["distribution"].as_array().map(Vec::len), Some(13));
+        assert_eq!(body["stale"], false);
+        assert_eq!(body["source"], "eastmoney");
+        assert!(body["as_of"].as_str().is_some(), "信封必须带数据时间");
+        assert_eq!(transport.calls(), 2, "150 只 = 2 页");
+
+        // 45s 内再读一次：命中缓存，不能再打上游。
+        let cached = provider.ashare_breadth().await.expect("缓存命中");
+        assert_eq!(cached["source"], "cache");
+        assert_eq!(transport.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_upstream_serves_the_expired_snapshot_as_stale() {
+        let (provider, transport) = ashare_provider(
+            vec![("clist/get", clist::page(&[quote("600519", 1, 5.0)], 1))],
+            Duration::ZERO,
+        );
+        let fresh = provider.ashare_breadth().await.expect("首次成功");
+        assert_eq!(fresh["stale"], false);
+        let as_of = fresh["as_of"].as_str().map(str::to_owned);
+
+        transport.fail();
+        let stale = provider.ashare_breadth().await.expect("降级为 stale");
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["source"], "stale_cache");
+        assert_eq!(stale["up"], 1, "旧数据的分布必须原样保留");
+        assert_eq!(stale["as_of"].as_str().map(str::to_owned), as_of);
+    }
+
+    #[tokio::test]
+    async fn rank_sends_the_field_direction_and_limit_upstream() {
+        let (provider, transport) = ashare_provider(
+            vec![(
+                "fid=f10",
+                clist::page(&[quote("600519", 1, 1.0), quote("300750", 0, 9.0)], 2),
+            )],
+            ASHARE_TTL,
+        );
+
+        let body = provider
+            .ashare_rank(RankField::VolumeRatio, RankOrder::Asc, 5)
+            .await
+            .expect("量比榜");
+        assert_eq!(body["field"], "volume_ratio");
+        assert_eq!(body["order"], "asc");
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(2));
+        assert_eq!(body["items"][0]["symbol"], "600519.SH");
+        assert_eq!(body["items"][0]["turnover"], 1.5);
+
+        let urls = transport.urls();
+        let url = urls.first().expect("有请求");
+        assert!(url.contains("fid=f10"), "量比榜按 f10 排序：{url}");
+        assert!(url.contains("po=0"), "asc 对应 po=0：{url}");
+        assert!(url.contains("pz=5"), "只取请求的条数：{url}");
+        assert!(url.contains("fs=m:0+t:6"), "全市场 A 股：{url}");
+    }
+
+    #[tokio::test]
+    async fn sectors_use_the_concept_filter_and_keep_the_leading_stock() {
+        let (provider, transport) = ashare_provider(
+            vec![(
+                "fs=m:90+t:3",
+                clist::page(
+                    &[json!({
+                        "f2": 1234.5, "f3": 3.2, "f6": 1.0e9, "f8": 2.1,
+                        "f12": "BK0999", "f14": "概念板块", "f104": 12, "f105": 3,
+                        "f124": 1_795_765_197_i64, "f128": "领涨股", "f140": "600519",
+                        "f141": 1,
+                    })],
+                    1,
+                ),
+            )],
+            ASHARE_TTL,
+        );
+
+        let body = provider
+            .ashare_sectors(SectorKind::Concept, 20)
+            .await
+            .expect("概念板块");
+        assert_eq!(body["kind"], "concept");
+        assert_eq!(body["items"][0]["name"], "概念板块");
+        assert_eq!(body["items"][0]["leading"], "领涨股");
+        assert_eq!(body["items"][0]["up"], 12);
+        assert!(transport.urls()[0].contains("fs=m:90+t:3"));
+    }
+
+    #[tokio::test]
+    async fn volume_surge_divides_todays_volume_by_the_trailing_average() {
+        let today = Utc.with_ymd_and_hms(2026, 11, 28, 7, 0, 0).unwrap();
+        let mut candidate = quote("600519", 1, 2.0);
+        candidate["f5"] = json!(3000.0);
+        candidate["f124"] = json!(today.timestamp());
+        let klines: Vec<String> = [
+            "2026-11-21,10.00,10.00,10.00,10.00,1000,10000",
+            "2026-11-24,10.00,10.00,10.00,10.00,1000,10000",
+            "2026-11-25,10.00,10.00,10.00,10.00,1000,10000",
+            "2026-11-26,10.00,10.00,10.00,10.00,1000,10000",
+            "2026-11-27,10.00,10.00,10.00,10.00,1000,10000",
+        ]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect();
+        let (provider, transport) = ashare_provider(
+            vec![
+                ("clist/get", clist::page(&[candidate], 1)),
+                (
+                    "kline/get",
+                    json!({ "rc": 0, "data": { "code": "600519", "klines": klines } }),
+                ),
+            ],
+            ASHARE_TTL,
+        );
+
+        let body = provider.ashare_volume_surge(5, 10).await.expect("放量榜");
+        assert_eq!(body["days"], 5);
+        let item = &body["items"][0];
+        assert_eq!(item["symbol"], "600519.SH");
+        assert_eq!(item["ratio"], 3.0, "3000 手 / 前 5 日均量 1000 手");
+        assert_eq!(item["days"], 5);
+        assert!(
+            transport.urls().iter().any(|url| url.contains("kline/get")),
+            "放量榜必须取日线算均量"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_upstream_is_an_invalid_response_not_a_zero_breadth() {
+        let (provider, _transport) = ashare_provider(
+            vec![("clist/get", json!({ "rc": 0, "data": null }))],
+            ASHARE_TTL,
+        );
+        let error = provider.ashare_breadth().await.expect_err("空市场要报错");
+        assert!(matches!(error, MarketError::Invalid { .. }));
     }
 }

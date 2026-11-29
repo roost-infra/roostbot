@@ -6,43 +6,61 @@
  * renderer. The rule being pinned is that outcomes stay and lookups fold.
  */
 import { describe, it, expect } from 'vitest';
-import { projectMessageContent } from '../contentProjection';
+import { blockVisible, projectMessageContent } from '../contentProjection';
 import { INLINE_ARTIFACT_MAP } from '../../charts/InlineArtifactCards';
+import type { CompactArtifactRenderBlock } from '../buildRenderBlocks';
 import type { MessageRecord } from '../types';
 
-const RETAINED = ['preview_url', 'chart_annotation', 'order_receipt', 'message_delivery', 'artifact_comment'];
+const RETAINED = [
+  'preview_url', 'chart_annotation', 'order_receipt', 'message_delivery', 'artifact_comment',
+  // The market cards are read after the turn ends, not looked up during it.
+  'quote', 'stock_prices', 'market_overview', 'market_indices', 'sector_performance',
+];
+
+/** The market group the split keeps, in the order a watch reads. */
+const MARKET = ['quote', 'stock_prices', 'market_overview', 'market_indices', 'sector_performance'];
 
 /** What a type's card needs to draw at all: a reply names its comment. */
 const FIELDS: Record<string, Record<string, unknown>> = {
   artifact_comment: { artifact_id: 'art-1', comment_id: 'cmt-1', number: 1 },
 };
 
-/** A settled turn whose only non-text block is one inline artifact card. */
-function roleOf(artifactType: string): string | undefined {
+/** A settled turn with one inline artifact card per type, in order. */
+function projectionOf(artifactTypes: string[]) {
   const message = {
     id: 'a0',
     role: 'assistant',
     content: 'Done.',
     contentType: 'text',
     contentSegments: [
-      { type: 'tool_call', toolCallId: 't1', order: 0 },
-      { type: 'text', content: 'Done.', order: 1 },
+      ...artifactTypes.map((_, i) => ({ type: 'tool_call', toolCallId: `t${i}`, order: i })),
+      { type: 'text', content: 'Done.', order: artifactTypes.length },
     ],
     reasoningProcesses: {},
-    toolCallProcesses: {
-      t1: {
-        toolName: 'some_tool',
-        toolCall: { id: 't1', name: 'some_tool', args: {} },
-        toolCallResult: { artifact: { type: artifactType, ...FIELDS[artifactType] } },
-        order: 0,
-      },
-    },
+    toolCallProcesses: Object.fromEntries(artifactTypes.map((type, i) => [`t${i}`, {
+      toolName: 'some_tool',
+      toolCall: { id: `t${i}`, name: 'some_tool', args: {} },
+      toolCallResult: { artifact: { type, ...FIELDS[type] } },
+      order: i,
+    }])),
   } as unknown as MessageRecord;
+  return projectMessageContent(message);
+}
 
-  const projection = projectMessageContent(message);
+/** A settled turn whose only non-text block is one inline artifact card. */
+function roleOf(artifactType: string): string | undefined {
+  const projection = projectionOf([artifactType]);
   const block = projection.blocks.find((b) => b.type === 'compact_artifact');
   expect(block, `no compact_artifact block for ${artifactType}`).toBeDefined();
   return projection.roles.get(block!.key);
+}
+
+/** The artifact types a collapsed turn still draws, in block order. */
+function shownOnCollapsed(artifactTypes: string[]): string[] {
+  const projection = projectionOf(artifactTypes);
+  return projection.blocks.flatMap((block) => block.type === 'compact_artifact'
+    && blockVisible(projection, block, 'collapsed', true)
+    ? [(block as CompactArtifactRenderBlock).card?.type ?? ''] : []);
 }
 
 describe('what survives a collapsed turn', () => {
@@ -56,4 +74,23 @@ describe('what survives a collapsed turn', () => {
       expect(roleOf(type)).toBe('process');
     },
   );
+});
+
+describe('a market card after the turn ends', () => {
+  it('draws without the reader opening the working process', () => {
+    // The reported bug: the card was visible while the turn streamed
+    // (`fold: live` draws everything) and vanished once it settled, which is
+    // exactly this call.
+    expect(shownOnCollapsed(MARKET)).toEqual(MARKET);
+  });
+
+  it('draws beside the lookups it was found with, which stay folded', () => {
+    expect(shownOnCollapsed([...MARKET, 'stock_screener', 'sec_filing'])).toEqual(MARKET);
+  });
+
+  it('leaves the long tables in the working', () => {
+    // A screener result and a filing are pages of table: the fold is what
+    // keeps them out of the standing transcript.
+    expect(shownOnCollapsed(['stock_screener', 'sec_filing', 'options_chain', 'market_movers'])).toEqual([]);
+  });
 });

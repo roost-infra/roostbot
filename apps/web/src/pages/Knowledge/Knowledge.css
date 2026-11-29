@@ -1,0 +1,575 @@
+/* Two panes under the app shell: a vault tree and the note it opens.
+   The root is height:100% (never 100vh) — the shell owns the viewport, see
+   apps/web/AGENTS.md — and each pane scrolls on its own so the tree keeps its
+   place while a note is read. */
+.knowledge-page {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  background-color: var(--color-bg-canvas);
+}
+
+.knowledge-tree-pane {
+  width: clamp(220px, 24vw, 300px);
+  flex-shrink: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--color-border-muted);
+  background-color: var(--color-bg-page);
+}
+
+.knowledge-tree-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: var(--page-top) 12px 10px;
+  flex-shrink: 0;
+}
+
+.knowledge-tree-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.knowledge-search-trigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-muted);
+  background-color: var(--color-bg-input);
+  color: var(--color-text-tertiary);
+  font-size: 0.75rem;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--motion-quick) var(--ease-out),
+    border-color var(--motion-quick) var(--ease-out);
+}
+
+.knowledge-search-trigger:hover {
+  color: var(--color-text-primary);
+  border-color: var(--color-border-default);
+}
+
+.knowledge-search-trigger kbd {
+  margin-left: auto;
+  font-family: inherit;
+  font-size: 0.6875rem;
+  opacity: 0.7;
+}
+
+.knowledge-tree-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 8px 16px;
+  scrollbar-gutter: stable;
+}
+
+.knowledge-tree-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 4px;
+  font-size: 0.75rem;
+  color: var(--color-text-tertiary);
+}
+
+.knowledge-tree-empty {
+  padding-top: 8px;
+}
+
+.knowledge-tree-list,
+.knowledge-tree-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.knowledge-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.knowledge-tree-row:hover {
+  background-color: var(--color-bg-hover);
+  color: var(--color-text-primary);
+}
+
+.knowledge-tree-row.is-selected {
+  background-color: var(--color-bg-hover);
+  color: var(--color-text-primary);
+  font-weight: 500;
+}
+
+.knowledge-tree-twisty {
+  display: inline-flex;
+  width: 12px;
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+  transition: transform var(--motion-quick) var(--ease-out);
+}
+
+.knowledge-tree-twisty.is-open {
+  transform: rotate(90deg);
+}
+
+.knowledge-tree-icon {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+}
+
+.knowledge-tree-row.is-selected .knowledge-tree-icon {
+  color: var(--color-accent-primary);
+}
+
+.knowledge-tree-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.knowledge-note-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.knowledge-note {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.knowledge-note-header {
+  flex-shrink: 0;
+  padding: var(--page-top) clamp(16px, 3vw, 32px) 12px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.knowledge-back {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  margin-bottom: 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.knowledge-note-title {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.knowledge-note-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 0.6875rem;
+  color: var(--color-text-tertiary);
+}
+
+.knowledge-note-path {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  opacity: 0.85;
+}
+
+.knowledge-note-properties {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.knowledge-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-muted);
+  font-size: 0.6875rem;
+  color: var(--color-text-secondary);
+}
+
+.knowledge-note-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px clamp(16px, 3vw, 32px) 48px;
+  scrollbar-gutter: stable;
+}
+
+.knowledge-note-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8125rem;
+  color: var(--color-text-tertiary);
+}
+
+.knowledge-note-truncated {
+  margin-bottom: 12px;
+}
+
+.knowledge-welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+  color: var(--color-text-tertiary);
+  font-size: 0.8125rem;
+}
+
+.knowledge-welcome-hint {
+  color: var(--color-text-tertiary);
+  opacity: 0.8;
+}
+
+.knowledge-link-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-accent-primary);
+  font-size: inherit;
+  cursor: pointer;
+}
+
+/* ── markdown ─────────────────────────────────────────── */
+.knowledge-markdown {
+  max-width: 76ch;
+  font-size: 0.875rem;
+  line-height: 1.7;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.knowledge-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.knowledge-markdown h1,
+.knowledge-markdown h2,
+.knowledge-markdown h3,
+.knowledge-markdown h4 {
+  margin: 1.6em 0 0.5em;
+  line-height: 1.3;
+  font-weight: 600;
+}
+
+.knowledge-markdown h1 { font-size: 1.375rem; }
+.knowledge-markdown h2 { font-size: 1.125rem; }
+.knowledge-markdown h3 { font-size: 1rem; }
+.knowledge-markdown h4 { font-size: 0.9375rem; }
+
+.knowledge-markdown a {
+  color: var(--color-accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.knowledge-markdown ul,
+.knowledge-markdown ol {
+  margin: 0.6em 0;
+  padding-left: 1.4em;
+}
+
+.knowledge-markdown li {
+  margin: 0.25em 0;
+}
+
+.knowledge-markdown blockquote {
+  margin: 0.8em 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--color-border-default);
+  color: var(--color-text-secondary);
+}
+
+.knowledge-markdown hr {
+  margin: 1.6em 0;
+  border: none;
+  border-top: 1px solid var(--color-border-muted);
+}
+
+.knowledge-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-size: 0.8125rem;
+}
+
+.knowledge-markdown th,
+.knowledge-markdown td {
+  padding: 5px 8px;
+  border: 1px solid var(--color-border-muted);
+  text-align: left;
+}
+
+.knowledge-markdown th {
+  background-color: var(--color-bg-hover);
+  font-weight: 600;
+}
+
+.knowledge-inline-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: var(--color-bg-code);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 0.8125em;
+}
+
+.knowledge-code {
+  position: relative;
+  margin: 0.9em 0;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 8px;
+  background-color: var(--color-bg-code);
+  overflow: hidden;
+}
+
+.knowledge-code-plain {
+  margin: 0;
+  padding: 12px 14px;
+  font-size: 0.8125rem;
+  overflow-x: auto;
+}
+
+/* A browser-label-less block still goes through the inline `code` renderer
+   (there is no language to hand the highlighter); the pre owns its frame. */
+.knowledge-code-plain > code {
+  padding: 0;
+  background: transparent;
+  font-size: inherit;
+}
+
+.knowledge-code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--motion-quick) var(--ease-out);
+}
+
+.knowledge-code:hover .knowledge-code-copy,
+.knowledge-code-copy:focus-visible {
+  opacity: 1;
+}
+
+.knowledge-image {
+  max-width: 100%;
+  height: auto;
+  margin: 0.8em 0;
+  border-radius: 8px;
+  border: 1px solid var(--color-border-muted);
+}
+
+.knowledge-image-loading {
+  display: block;
+  width: 100%;
+  max-width: 420px;
+  height: 160px;
+  margin: 0.8em 0;
+  border-radius: 8px;
+  background-color: var(--color-border-muted);
+  /* motion-exempt: a loading placeholder's breathing period, not an entrance */
+  animation: knowledge-pulse 1.6s ease-in-out infinite;
+}
+
+.knowledge-image-missing {
+  display: inline-block;
+  font-size: 0.75rem;
+  color: var(--color-text-tertiary);
+}
+
+@keyframes knowledge-pulse {
+  50% { opacity: 0.5; }
+}
+
+/* ── search palette ───────────────────────────────────── */
+.knowledge-palette-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12vh 16px 16px;
+  background-color: rgba(0, 0, 0, 0.32);
+}
+
+.knowledge-palette-dismiss {
+  position: absolute;
+  inset: 0;
+  border: none;
+  background: transparent;
+  cursor: default;
+}
+
+.knowledge-palette {
+  position: relative;
+  width: min(560px, 100%);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--color-border-default);
+  background-color: var(--color-bg-elevated);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.knowledge-palette-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-border-muted);
+  color: var(--color-text-tertiary);
+}
+
+.knowledge-palette-input input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: 0.875rem;
+  outline: none;
+}
+
+.knowledge-palette-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+}
+
+.knowledge-palette-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.knowledge-palette-hint {
+  margin: 0;
+  padding: 10px 8px;
+  font-size: 0.75rem;
+  color: var(--color-text-tertiary);
+}
+
+.knowledge-palette-results ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.knowledge-palette-results li button {
+  display: grid;
+  width: 100%;
+  gap: 1px;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.knowledge-palette-results li button:hover {
+  background-color: var(--color-bg-hover);
+}
+
+.knowledge-palette-hit-title {
+  font-size: 0.8125rem;
+  color: var(--color-text-primary);
+}
+
+.knowledge-palette-hit-path {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 0.6875rem;
+  color: var(--color-text-tertiary);
+}
+
+.knowledge-palette-hit-snippet {
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+@media (max-width: 767px) {
+  .knowledge-page {
+    flex-direction: column;
+  }
+
+  .knowledge-tree-pane {
+    width: 100%;
+    /* The column layout has no other height source; without this the pane keeps
+       flex-shrink: 0 and a long tree pushes the page past the viewport instead
+       of scrolling inside .knowledge-tree-scroll. */
+    flex: 1;
+    border-right: none;
+    border-bottom: 1px solid var(--color-border-muted);
+  }
+
+  .knowledge-back {
+    display: inline-flex;
+  }
+
+  .knowledge-palette-backdrop {
+    padding-top: 8vh;
+  }
+}

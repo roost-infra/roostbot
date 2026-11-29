@@ -200,6 +200,20 @@ payload），所以物化的这一对只要自洽即可；用审批 id 还让前
 
 **不做**（v1）：审批的"一键全批"、"审批委托给其他人"、"审批转聊天消息"。
 
+### 7.1 提问（`ask_user`，issue #189）
+
+`ask_user` **复用**这条通道，不另立协议（ADR 0030）：
+
+| 位置 | 行为 |
+|---|---|
+| `AskUserGate`（`before_tool`） | 落一条 pending 审批行（`tool = "ask_user"`，`arguments` = 问题信封 `{type, question, options, allow_multiple}`）→ `ApprovalRequested` → `Flow::Interrupt` |
+| 卡片 | item 的 `payload.type = "ask_user_question"` 决定前端画**问题卡**（`apps/web/src/lib/roostbot/events.ts` 的 `QUESTION_TYPES` 优先于 `isToolApprovalInterrupt`）；`kind` 仍是 `tool_approval`，**没有**新的 `ActionKind` |
+| 作答 | `POST /api/v1/threads/{id}/messages` 带 `hitl_response`（前端问题卡的通道，形状 = `HitlResponseBody`）；也兼容 `POST /approvals/{id}/answer`（`message` 就是答案） |
+| 结算 | 与审批同一份实现（CAS / 409 语序 / item 同步）；`approve_always` 对提问不写规则（"以后都别问"没有意义） |
+| 续跑 | `ResumeCall::completed`：`User answered: <答案>` 或 `User skipped`。**这两个字面量是前端契约**（`resumeSettlement.ts`），所以跳过也用 `ok = true`——`ok = false` 会让回放补 `ERROR: ` 前缀，卡片永远停在待答 |
+
+不回答会被 60/300 秒的超时（`expires_at`）作废，与其他审批一致；作废后作答回 409 `approval_expired`。
+
 ---
 
 ## 8. 跨实例

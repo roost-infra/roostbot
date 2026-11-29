@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use roostbot_agent::inbox::{AgentInbox, InboxKind as AgentInboxKind, InboxMessage};
 use roostbot_core::{ItemId, RunId, ThreadId};
 use roostbot_store::{InboxKind, InboxStore, NewInboxItem};
+use tracing::Instrument;
 
 use crate::auth::Principal;
 use crate::error::ApiError;
@@ -236,12 +237,24 @@ async fn accept_into_running(
 #[derive(Debug)]
 pub struct ApiInbox {
     store: std::sync::Arc<dyn InboxStore>,
+    /// 收件箱认领计数（`inbox_claims_total{kind}`）。默认 disabled（测试零依赖）。
+    telemetry: roostbot_telemetry::Telemetry,
 }
 
 impl ApiInbox {
     #[must_use]
     pub fn new(store: std::sync::Arc<dyn InboxStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            telemetry: roostbot_telemetry::Telemetry::disabled(),
+        }
+    }
+
+    /// 接上指标句柄（`spawn_run` 的构造点用）。
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: roostbot_telemetry::Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 }
 
@@ -257,11 +270,35 @@ fn to_agent_message(item: roostbot_store::InboxItem) -> InboxMessage {
     }
 }
 
+/// `inbox_claims_total{kind}` 的 label：目录只有 `steer|queue` 两档。
+///
+/// `interrupt` 并入 `queue`（设计 §3：它同样在回合边界变成新回合，只是先取消
+/// 在飞回合）；把 interrupt 单列一档会让"排队消息"与"打断消息"在面板上分裂，
+/// 而运维要回答的是"用户消息进模型前等了多久"。
+fn claim_label(kind: InboxKind) -> &'static str {
+    match kind {
+        InboxKind::Steer => "steer",
+        InboxKind::Queue | InboxKind::Interrupt => "queue",
+    }
+}
+
 #[async_trait]
 impl AgentInbox for ApiInbox {
     async fn claim_steering(&self, run_id: RunId) -> Vec<InboxMessage> {
-        match self.store.claim_steering(run_id).await {
-            Ok(items) => items.into_iter().map(to_agent_message).collect(),
+        // 认领是"消息真的被喂给模型"的时点（不是 append）：`inbox_claims_total`
+        // 因此与前端看到的"已插入"一致，重复 claim（幂等失败）不会重复计数。
+        let claimed = self
+            .store
+            .claim_steering(run_id)
+            .instrument(tracing::info_span!("inbox.claim", kind = "steer", %run_id))
+            .await;
+        match claimed {
+            Ok(items) => {
+                for item in &items {
+                    self.telemetry.inbox_claim(claim_label(item.kind));
+                }
+                items.into_iter().map(to_agent_message).collect()
+            }
             Err(err) => {
                 tracing::warn!(%run_id, error = %err, "读取 steer 失败，本步不带新输入");
                 Vec::new()
@@ -270,8 +307,18 @@ impl AgentInbox for ApiInbox {
     }
 
     async fn claim_next_queued(&self, thread_id: ThreadId) -> Option<InboxMessage> {
-        match self.store.claim_next_queued(thread_id).await {
-            Ok(item) => item.map(to_agent_message),
+        let claimed = self
+            .store
+            .claim_next_queued(thread_id)
+            .instrument(tracing::info_span!("inbox.claim", kind = "queue", %thread_id))
+            .await;
+        match claimed {
+            Ok(Some(item)) => {
+                // 指标只有 `steer|queue` 两档（§3）；`interrupt` 并入 queue。
+                self.telemetry.inbox_claim(claim_label(item.kind));
+                Some(to_agent_message(item))
+            }
+            Ok(None) => None,
             Err(err) => {
                 tracing::warn!(%thread_id, error = %err, "读取排队消息失败，不自动开新回合");
                 None
@@ -397,6 +444,69 @@ mod tests {
     use crate::catalog::{FixedModelFactory, ModelCatalog};
     use crate::demo_model::EchoModel;
 
+    /// `inbox_claims_total` 的 label 映射：steer 保持，queue/interrupt 合并成 queue。
+    #[test]
+    fn claim_label_has_only_two_low_cardinality_buckets() {
+        assert_eq!(claim_label(InboxKind::Steer), "steer");
+        assert_eq!(claim_label(InboxKind::Queue), "queue");
+        assert_eq!(claim_label(InboxKind::Interrupt), "queue");
+    }
+
+    /// `ApiInbox` 的 claim 仍然原样返回消息（指标接线不能改变 claim 语义）。
+    ///
+    /// 指标本身由 telemetry crate 的渲染测试覆盖；这里锁的是"计数包在正确的
+    /// 调用点、没有吞掉/重复 claim"。
+    #[tokio::test]
+    async fn api_inbox_claims_steering_and_queued_without_changing_results() {
+        use roostbot_store::{MemoryInboxStore, NewInboxItem};
+
+        let store = Arc::new(MemoryInboxStore::new());
+        let thread_id = ThreadId::now();
+        let run_id = RunId::now();
+        store
+            .append(NewInboxItem {
+                id: ItemId::now(),
+                thread_id,
+                user_id: "user-alice",
+                run_id: Some(run_id),
+                kind: InboxKind::Steer,
+                content: "插一句话",
+                attachments: &[],
+                idempotency_key: None,
+            })
+            .await
+            .expect("写 steer");
+        store
+            .append(NewInboxItem {
+                id: ItemId::now(),
+                thread_id,
+                user_id: "user-alice",
+                run_id: None,
+                kind: InboxKind::Interrupt,
+                content: "停一下",
+                attachments: &[],
+                idempotency_key: None,
+            })
+            .await
+            .expect("写 interrupt");
+
+        let inbox =
+            ApiInbox::new(store.clone()).with_telemetry(roostbot_telemetry::Telemetry::disabled());
+        let steered = inbox.claim_steering(run_id).await;
+        assert_eq!(steered.len(), 1);
+        assert_eq!(steered[0].text, "插一句话");
+        assert!(matches!(steered[0].kind, AgentInboxKind::Steer));
+
+        // 回合边界：任何 kind 都取一条（interrupt 也走这里）。
+        let queued = inbox.claim_next_queued(thread_id).await.expect("有一条");
+        assert_eq!(queued.text, "停一下");
+        assert!(matches!(queued.kind, AgentInboxKind::Interrupt));
+        assert!(
+            inbox.claim_next_queued(thread_id).await.is_none(),
+            "claim 是原子的，不会重复拿同一条"
+        );
+    }
+
     const CATALOG: &str = r#"
     {
       "default": "echo",
@@ -490,6 +600,7 @@ mod tests {
             attachments: None,
             additional_context: None,
             skills: None,
+            hitl_response: None,
         })
     }
 
@@ -836,6 +947,7 @@ mod tests {
                 attachments: Some(vec![serde_json::json!({"name": "a.png"})]),
                 additional_context: None,
                 skills: None,
+                hitl_response: None,
             })),
         )
         .await
@@ -871,6 +983,7 @@ mod tests {
                 attachments: None,
                 additional_context: None,
                 skills: Some(vec!["chart-annotation".to_owned()]),
+                hitl_response: None,
             })),
         )
         .await

@@ -49,6 +49,7 @@ use std::time::Duration;
 use roostbot_agent::builtin::ApprovalGate;
 use roostbot_agent::tool::ToolRegistry;
 use roostbot_core::{ActionKind, ThreadId};
+use roostbot_grant::ToolPermissions;
 use roostbot_protocol::Workspace;
 use roostbot_store::{ApprovalMode, Bot, BotStatus, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, StoreError};
 
@@ -294,34 +295,170 @@ pub fn choose_model(
 /// 命中"变成"一个工具都不用"。这与安装时"交集为空 → 写空 allow"是同一语义。
 #[must_use]
 pub fn narrow_tools(bot: Option<&Bot>, registry: ToolRegistry) -> ToolRegistry {
-    let Some(bot) = bot else {
-        return registry;
-    };
-    if bot.tools_allow.is_empty() && bot.tools_deny.is_empty() {
-        return registry;
-    }
-    let specs = registry.specs();
-    let allow_empty = bot.tools_allow.iter().all(String::is_empty);
-    if !allow_empty
-        && !specs.iter().any(|spec| {
-            bot.tools_allow
-                .iter()
-                .any(|allowed| !allowed.is_empty() && allowed == &spec.name)
-        })
-    {
-        tracing::warn!(
-            allow = ?bot.tools_allow,
-            tools = specs.len(),
-            "Bot 的 tools_allow 与实际注册表零交集，回退为全量工具"
-        );
-        return registry;
-    }
-    for spec in specs {
-        if !is_tool_allowed(Some(bot), &spec.name) {
-            registry.unregister(&spec.name);
+    TurnTools::from_bot(bot, false).narrow(registry)
+}
+
+/// 本回合的工具权限快照（#126）：**网关签发的 grant 是权威**。
+///
+/// `start_turn` 在占线程槽位之前问一次网关（ADR 0023），回来的 `claims.tools`
+/// 就是"这一回合能调什么、什么要问人"的唯一答案。签发之后再改 bot 行、或改部署的
+/// `ROOSTBOT_GUARDED_TOOLS`，都不影响已经起跑的这一回合——短时授权的意义就在此。
+///
+/// 没有 grant 的两条路径（dev 的进程内 vault 发布、未接网关的测试装配）回退到
+/// 起跑前的 bot 行，语义与 #126 之前完全一致。
+#[derive(Debug, Clone, Default)]
+pub struct TurnTools {
+    allow: Vec<String>,
+    deny: Vec<String>,
+    guarded: Vec<String>,
+    /// `None` = 没有身份（legacy 回合）：direct 工具不按审批档增强。
+    approval: Option<ApprovalMode>,
+}
+
+impl TurnTools {
+    /// 没有 grant 时的来源：起跑前的 bot 行（+ 部署的本地执行面判定）。
+    #[must_use]
+    pub fn from_bot(bot: Option<&Bot>, local_exec: bool) -> Self {
+        Self {
+            allow: bot.map(|bot| bot.tools_allow.clone()).unwrap_or_default(),
+            deny: bot.map(|bot| bot.tools_deny.clone()).unwrap_or_default(),
+            guarded: guarded_tools(bot, local_exec),
+            approval: bot.map(|bot| bot.approval),
         }
     }
-    registry
+
+    /// grant 里的权限快照：网关已经把 bot 的 allow / deny / approval 与部署的
+    /// 守卫面折叠成一份（`apps/gateway/src/grants.rs`），api 不再自己推导。
+    #[must_use]
+    pub fn from_claims(tools: &ToolPermissions) -> Self {
+        Self {
+            allow: tools.allow.clone(),
+            deny: tools.deny.clone(),
+            guarded: tools.guarded.clone(),
+            // 网关总会带 `approval`；解析不了按最保守的 `ask`（不放开）。
+            approval: Some(ApprovalMode::parse(&tools.approval).unwrap_or_default()),
+        }
+    }
+
+    /// 一个工具名是否在本回合的工具面里（`allow` 空 = 全集，`deny` 永远压过 allow）。
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        allowed_by(&self.allow, &self.deny, name)
+    }
+
+    /// 本回合需要人工批准的工具（grant 快照优先）。
+    #[must_use]
+    pub fn guarded(&self) -> &[String] {
+        &self.guarded
+    }
+
+    /// 本回合需要人工批准的动作分类（`full` 全放行，其余沿用部署配置）。
+    #[must_use]
+    pub fn guarded_actions(&self) -> Vec<ActionKind> {
+        guarded_actions_for(self.approval)
+    }
+
+    /// `ask` / `edits` 下，direct（MCP JSON 工具）调用也要问一次。
+    #[must_use]
+    pub fn approval_requires_gate(&self) -> bool {
+        matches!(self.approval, Some(ApprovalMode::Ask | ApprovalMode::Edits))
+    }
+
+    /// 按快照过滤注册表（[`narrow_tools`] 的实体；语义与它逐字一致）。
+    #[must_use]
+    pub fn narrow(&self, registry: ToolRegistry) -> ToolRegistry {
+        if self.allow.is_empty() && self.deny.is_empty() {
+            return registry;
+        }
+        let specs = registry.specs();
+        let allow_empty = self.allow.iter().all(String::is_empty);
+        if !allow_empty
+            && !specs.iter().any(|spec| {
+                self.allow
+                    .iter()
+                    .any(|allowed| !allowed.is_empty() && allowed == &spec.name)
+            })
+        {
+            // 白名单与注册表零交集 = 配置写错了（工具名拼错 / 这个部署没装那一族）。
+            // 回退成"不按白名单裁剪"是为了不让一个写错的白名单把 bot 变成残废，但
+            // **黑名单仍然权威**：issue #190 里角色的只读意图就写在 `deny_tools` 上，
+            // 这里如果连 deny 一起忽略，一个零交集的白名单就能绕过它。
+            tracing::warn!(
+                allow = ?self.allow,
+                tools = specs.len(),
+                "工具白名单与实际注册表零交集，回退为全量工具（deny 仍然生效）"
+            );
+            for spec in specs {
+                if self
+                    .deny
+                    .iter()
+                    .any(|denied| !denied.is_empty() && denied == &spec.name)
+                {
+                    registry.unregister(&spec.name);
+                }
+            }
+            return registry;
+        }
+        for spec in specs {
+            if !self.allows(&spec.name) {
+                registry.unregister(&spec.name);
+            }
+        }
+        registry
+    }
+
+    /// 按**子代理角色预设**再收窄一层（issue #190 第 4 条）。
+    ///
+    /// 三条规则，都是为了"角色只会让工具面更窄，永远不会凭空放权"：
+    /// - 角色的 `tools`（白名单）与当前 allow **相交**；当前 allow 为空（= 全集）
+    ///   时角色的白名单就是全集。交集为空说明角色与身份对不上（角色写了别的工作
+    ///   区的工具名），此时按角色来并记一条 WARN——把白名单丢回全量会直接放权；
+    /// - 角色的 `deny_tools` **并入** deny（deny 永远压过 allow，与 `allows` 一致）；
+    /// - `guarded` / `approval` 不动：它们回答的是"要不要问人"，角色不该改这一层。
+    ///
+    /// 角色什么都没写（`general-purpose`）时返回原快照，一个字节都不改。
+    #[must_use]
+    pub fn with_role(mut self, role: &crate::subagent_roles::RolePreset) -> Self {
+        if role.tools.is_empty() && role.deny_tools.is_empty() {
+            return self;
+        }
+        if !role.tools.is_empty() {
+            let current: Vec<String> = self
+                .allow
+                .iter()
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .collect();
+            let narrowed: Vec<String> = if current.is_empty() {
+                role.tools.clone()
+            } else {
+                current
+                    .iter()
+                    .filter(|name| role.tools.iter().any(|allowed| allowed == *name))
+                    .cloned()
+                    .collect()
+            };
+            if narrowed.is_empty() {
+                // 零交集 = 角色与身份对不上（角色写了这个工作区根本没有的工具名）。
+                // 这里**既不**用角色的白名单（那是给身份加权限——放权），**也不**退成
+                // 全量（与放权是同一件事），而是保持身份的工具面并告警，等配置修正。
+                // 角色的 `deny_tools` 仍然是权威的：只读之类的意图从那里表达。
+                tracing::warn!(
+                    role = %role.name,
+                    allow = ?current,
+                    "角色工具白名单与身份的工具面零交集，保持身份的工具面（不放权）"
+                );
+            } else {
+                self.allow = narrowed;
+            }
+        }
+        for denied in &role.deny_tools {
+            if !self.deny.iter().any(|existing| existing == denied) {
+                self.deny.push(denied.clone());
+            }
+        }
+        self
+    }
 }
 
 /// 一个工具名是否在身份的工具面里（`tools_allow` / `tools_deny`）。
@@ -337,14 +474,17 @@ pub fn is_tool_allowed(bot: Option<&Bot>, name: &str) -> bool {
     let Some(bot) = bot else {
         return true;
     };
-    let allow_empty = bot.tools_allow.iter().all(String::is_empty);
+    allowed_by(&bot.tools_allow, &bot.tools_deny, name)
+}
+
+/// [`TurnTools::allows`] / [`is_tool_allowed`] 的共同实现（唯一的 allow/deny 判定）。
+fn allowed_by(allow: &[String], deny: &[String], name: &str) -> bool {
+    let allow_empty = allow.iter().all(String::is_empty);
     let allowed = allow_empty
-        || bot
-            .tools_allow
+        || allow
             .iter()
             .any(|allowed| !allowed.is_empty() && allowed == name);
-    let denied = bot
-        .tools_deny
+    let denied = deny
         .iter()
         .any(|denied| !denied.is_empty() && denied == name);
     allowed && !denied
@@ -425,7 +565,12 @@ fn default_guarded_tools(local_exec: bool) -> Vec<String> {
 /// 只是防御性兜底（库里直接装配的入口不会带着坏配置静默放行）。
 #[must_use]
 pub fn guarded_actions(bot: Option<&Bot>) -> Vec<ActionKind> {
-    match bot.map(|bot| bot.approval) {
+    guarded_actions_for(bot.map(|bot| bot.approval))
+}
+
+/// [`guarded_actions`] / [`TurnTools::guarded_actions`] 的共同实现。
+fn guarded_actions_for(approval: Option<ApprovalMode>) -> Vec<ActionKind> {
+    match approval {
         Some(ApprovalMode::Full) => Vec::new(),
         _ => approval_broker::guarded_actions(),
     }
@@ -438,10 +583,8 @@ pub use crate::approval_broker::guarded_actions_from_env;
 ///
 /// 放一个结构体而不是继续加参数：这些值一起决定"要不要问"，分开传容易漏。
 pub struct ApprovalGateContext<'a> {
-    /// 本回合身份（决定 `approval` 档）。
-    pub bot: Option<&'a Bot>,
-    /// 执行面是否直接落在宿主上（本地 provider + `ROOSTBOT_ALLOW_LOCAL_EXEC`）。
-    pub local_exec: bool,
+    /// 本回合的权限快照（grant claims 或 bot 行，见 [`TurnTools`]）。
+    pub tools: &'a TurnTools,
     /// 工作区根目录（`publish_artifact` 的边界判定）；`None` = 不做参数级豁免。
     pub workspace_root: Option<&'a Path>,
     /// 用户级永久允许的读取器；`None` = 每次都问（legacy/测试装配）。
@@ -455,9 +598,9 @@ pub fn approval_gate(
     context: ApprovalGateContext<'_>,
     timeout: Duration,
 ) -> ApprovalGate {
-    let mut gate = ApprovalGate::new(broker, guarded_tools(context.bot, context.local_exec))
+    let mut gate = ApprovalGate::new(broker, context.tools.guarded().to_vec())
         .with_timeout_secs(timeout.as_secs())
-        .with_guarded_actions(guarded_actions(context.bot));
+        .with_guarded_actions(context.tools.guarded_actions());
     if let Some(root) = context.workspace_root {
         gate = gate.with_exemption(Arc::new(approval_broker::PublishArtifactBoundary::new(
             root,
@@ -525,6 +668,61 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// issue #190 第 4 条：角色只让工具面**更窄**，永远不会凭空放权。
+    #[test]
+    fn role_narrowing_intersects_allow_and_unions_deny() {
+        let role = crate::subagent_roles::RolePreset {
+            name: "research".to_owned(),
+            description: String::new(),
+            role_prompt: String::new(),
+            tools: vec!["read_file".to_owned(), "web_search".to_owned()],
+            deny_tools: vec!["write_file".to_owned()],
+            skills: Vec::new(),
+        };
+        // 身份白名单里多出来的工具（run_command）会被角色去掉。
+        let identity = TurnTools {
+            allow: vec!["read_file".to_owned(), "run_command".to_owned()],
+            deny: Vec::new(),
+            guarded: Vec::new(),
+            approval: None,
+        };
+        let narrowed = identity.clone().with_role(&role);
+        assert!(narrowed.allows("read_file"));
+        assert!(
+            !narrowed.allows("run_command"),
+            "角色白名单之外的工具必须消失"
+        );
+        assert!(
+            !narrowed.allows("web_search"),
+            "身份没有给的工具，角色也不能给"
+        );
+
+        // 身份是全集（allow 空）时，角色白名单就是全集。
+        let full = TurnTools::default().with_role(&role);
+        assert!(full.allows("web_search"));
+        assert!(!full.allows("run_command"));
+
+        // 黑名单永远是并集：即使身份显式允许 write_file。
+        let writing = TurnTools {
+            allow: vec!["write_file".to_owned()],
+            ..TurnTools::default()
+        };
+        assert!(!writing.with_role(&role).allows("write_file"));
+
+        // 什么都没写的角色（general-purpose）不改任何一个字段。
+        let neutral = crate::subagent_roles::RolePreset {
+            name: "general-purpose".to_owned(),
+            description: String::new(),
+            role_prompt: String::new(),
+            tools: Vec::new(),
+            deny_tools: Vec::new(),
+            skills: Vec::new(),
+        };
+        let untouched = identity.clone().with_role(&neutral);
+        assert!(untouched.allows("run_command"));
+        assert!(untouched.allows("read_file"));
+    }
 
     const USER: &str = "user-6b";
 
@@ -1073,6 +1271,40 @@ mod tests {
         );
     }
 
+    /// #126：有 grant 时**只用 claims 里的快照**，起跑前的 bot 行不再参与判定
+    /// （签发之后改 bot 行不影响已经起跑的回合）。
+    #[test]
+    fn grant_claims_override_the_bot_row() {
+        // bot 行：只允许 read_file，又 deny 掉它 → 回退路径下工具面为空。
+        let bot = bot_with_tools(&["read_file"], &["read_file"]);
+        let claims = ToolPermissions {
+            allow: vec!["read_file".to_owned(), "write_file".to_owned()],
+            deny: vec!["write_file".to_owned()],
+            guarded: vec!["execute_code".to_owned()],
+            approval: "auto".to_owned(),
+        };
+
+        let tools = TurnTools::from_claims(&claims);
+        assert_eq!(
+            names(&tools.narrow(registry())),
+            vec!["read_file"],
+            "快照的 allow ∩ ¬deny 才是这一回合的工具面"
+        );
+        assert_eq!(
+            tools.guarded(),
+            ["execute_code"],
+            "守卫名单来自快照，不再按 bot 的审批档重算"
+        );
+        assert!(
+            !tools.approval_requires_gate(),
+            "auto 下 direct 调用不再问人（审批档也来自快照）"
+        );
+
+        // 同一个 bot 行走回退路径：结果不同，证明上面窄化的是快照。
+        let from_bot = TurnTools::from_bot(Some(&bot), false);
+        assert!(names(&from_bot.narrow(registry())).is_empty());
+    }
+
     /// issue #60 的兜底：`allow` 与**实际注册表**零交集时回到全集，而不是清空。
     #[test]
     fn unknown_only_allow_falls_back_to_the_whole_registry() {
@@ -1087,16 +1319,17 @@ mod tests {
         );
     }
 
-    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 29 个），一个都不少。
+    /// issue #61 的回归：没有 bot 身份 = 全量工具面（当前 34 个），一个都不少。
     #[test]
     fn generic_turn_keeps_the_full_tool_surface() {
         let registry = ToolRegistry::new();
         for name in crate::bot_tool_names::KNOWN_TOOL_NAMES {
             registry.register(Arc::new(NamedTool { name }));
         }
-        assert_eq!(registry.specs().len(), 29, "全量工具面是 29 个");
+        let expected = crate::bot_tool_names::KNOWN_TOOL_NAMES.len();
+        assert_eq!(registry.specs().len(), expected, "全量工具面一个都不少");
         let toolset = narrow_tools(None, registry);
-        assert_eq!(toolset.surface().specs().len(), 29, "没有身份不窄化");
+        assert_eq!(toolset.surface().specs().len(), expected, "没有身份不窄化");
     }
 
     /// PTC（批次 13）：生成的 SDK 只导出 `narrow_tools` 之后还在工具面里的工具。
@@ -1261,8 +1494,7 @@ mod tests {
         chain.push(Arc::new(approval_gate(
             broker,
             ApprovalGateContext {
-                bot: Some(bot),
-                local_exec: false,
+                tools: &TurnTools::from_bot(Some(bot), false),
                 workspace_root: None,
                 preferences: None,
             },
@@ -1314,8 +1546,7 @@ mod tests {
                 asked: Arc::new(AtomicUsize::new(0)),
             }),
             ApprovalGateContext {
-                bot: Some(bot),
-                local_exec: false,
+                tools: &TurnTools::from_bot(Some(bot), false),
                 workspace_root: None,
                 preferences: None,
             },
@@ -1401,8 +1632,7 @@ mod tests {
         chain.push(Arc::new(approval_gate(
             broker,
             ApprovalGateContext {
-                bot: Some(&bot),
-                local_exec: false,
+                tools: &TurnTools::from_bot(Some(&bot), false),
                 workspace_root: None,
                 preferences: None,
             },

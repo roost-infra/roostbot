@@ -12,7 +12,8 @@ pub use pool::{DbError, connect, migrate};
 pub use repo::approvals::{ApprovalRepo, ApprovalRow, NewApprovalRow};
 pub use repo::artifacts::{
     AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentMessageRow, CommentRow,
-    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, VersionRow,
+    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, QueuedCommentRow,
+    VersionRow,
 };
 pub use repo::automations::{
     AUTOMATION_FIRE_JOB, AutomationRepo, AutomationRow, AutomationUpdateRow, ExecutionRow,
@@ -28,10 +29,12 @@ pub use repo::computers::{
 pub use repo::desktop_sessions::{DesktopSessionRepo, DesktopSessionRow, NewDesktopSessionRow};
 pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::inbox::{InboxRepo, InboxRow, NewInboxRow};
+pub use repo::insights::{ClaimOutcome, InsightCompletion, InsightRepo, InsightRow};
 pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrationAccountRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};
-pub use repo::market::{MarketCacheRow, MarketRepo};
+pub use repo::market::{LimitPoolDbRow, MarketCacheRow, MarketRepo, SentimentDbRow};
+pub use repo::orders::{NewOrderAttemptRow, OrderAttemptRow, OrderListFilter, OrderRepo};
 pub use repo::plugins::{
     ContentDeskRepo, ContentDeskRow, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo,
     PluginRow, PluginUpdateRow,
@@ -49,7 +52,9 @@ pub use repo::runs::{
 pub use repo::share_links::{NewShareLinkRow, ShareLinkRepo, ShareLinkRow, ShareLinkUpdateRow};
 pub use repo::skills::{SkillRepo, SkillRow, SkillWrite};
 pub use repo::thread_meta::{FeedbackRow, NewFeedbackRow, NewWakeupRow, ThreadMetaRepo, WakeupRow};
-pub use repo::threads::{ThreadCursor, ThreadRepo, ThreadRow};
+pub use repo::threads::{
+    ForkResult, ForkSourceRow, RewindResult, ThreadCursor, ThreadRepo, ThreadRow,
+};
 pub use repo::user_center::{
     AvatarRepo, HoldingRepo, HoldingRow, ThreadEventRepo, ThreadEventRow, WatchlistItemRow,
     WatchlistRepo, WatchlistRow,
@@ -63,4 +68,5 @@ pub use repo::workspace_files::{
     WorkspaceEventRow, WorkspaceFileRow, WorkspaceFilesRepo,
 };
 pub use repo::workspace_moves::{NewWorkspaceMove, WorkspaceMoveRepo, WorkspaceMoveRow};
+pub use repo::workspace_tool_settings::{WorkspaceToolSettingsRepo, WorkspaceToolSettingsRow};
 pub use repo::workspaces::{NewWorkspace, WorkspaceRepo, WorkspaceRow};

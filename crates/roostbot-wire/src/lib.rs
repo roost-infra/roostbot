@@ -57,6 +57,11 @@ pub struct WireMapper {
     ///
     /// 由 `InboxSpliced { disposition: Claimed }` 置位；`TurnCompleted` 读取。
     next_turn_queued: bool,
+    /// 本回合是否发过可重试失败帧（issue #122）。
+    ///
+    /// 由 [`AgentEvent::Retry`] 置位；紧跟着的 `TurnCompleted` 据此带
+    /// `recovery: "retry"`。一个 mapper 只服务一个 run，不需要清位。
+    retryable_failure: bool,
 }
 
 /// 一条尚未作答的审批 item 的原件。
@@ -80,6 +85,7 @@ impl WireMapper {
             plan_item: None,
             open_approvals: std::collections::BTreeMap::new(),
             next_turn_queued: false,
+            retryable_failure: false,
         }
     }
 
@@ -416,6 +422,45 @@ impl WireMapper {
                     ),
                 }));
             }
+            AgentEvent::Retry {
+                error_type,
+                message,
+                auto_retry,
+                retry_count,
+                max_retries,
+            } => {
+                // issue #122：独立的线上类型 `retry`（与 `turn_completed` 分开）。
+                // 旧客户端忽略未知类型；新客户端据此决定自动重试。
+                self.retryable_failure = true;
+                out.push(self.frame(Notification::Retry {
+                    error_type: error_type.clone(),
+                    message: message.clone(),
+                    auto_retry: *auto_retry,
+                    retry_count: *retry_count,
+                    max_retries: *max_retries,
+                    recovery: "retry".to_owned(),
+                }));
+            }
+            // issue #187：降级是**回合内**的事——只发一条瞬时帧，不落 item，
+            // 也不影响 `turn_completed` 的终态 / `recovery`（那两条只由整条链的
+            // 最终结果决定，语义与降级引入前逐字一致）。
+            AgentEvent::ModelFallback {
+                from_model,
+                to_model,
+                from_is_primary,
+                error,
+                attempts_on_from,
+                to_provider,
+            } => {
+                out.push(self.frame(Notification::ModelFallback {
+                    from_model: from_model.clone(),
+                    to_model: to_model.clone(),
+                    from_is_primary: *from_is_primary,
+                    error: Some(error.clone()),
+                    attempts_on_from: *attempts_on_from,
+                    to_provider: to_provider.clone(),
+                }));
+            }
             AgentEvent::RunFinished {
                 status,
                 error,
@@ -444,7 +489,7 @@ impl WireMapper {
                     },
                     error: error.clone(),
                     // 缓存读/写跟着回合结束帧走：前端/计费不必再拉一次 run。
-                    usage: Some(*usage),
+                    usage: Some(usage.clone()),
                     // 派生字段：与 `Usage::cache_hit_ratio` 同源。
                     cache_hit_ratio: usage.cache_hit_ratio(),
                     // 回合边界取到了排队消息：本帧之后会自动开新回合。
@@ -452,6 +497,9 @@ impl WireMapper {
                     // 前端 `run_end` 读的两个数：从同一个 `usage` 派生，
                     // 不另记一套计数（两套数字迟早对不上）。
                     token_totals: Some(roostbot_protocol::TokenTotals::from_usage(usage)),
+                    // issue #122：发过 `retry` 帧的失败带恢复动作，客户端据此
+                    // 把「手动 Retry」接到 `POST /threads/{id}/retry`。
+                    recovery: self.retryable_failure.then(|| "retry".to_owned()),
                 }));
             }
         }
@@ -633,6 +681,85 @@ mod tests {
         };
         let json = serde_json::to_value(&item.kind).unwrap();
         assert!(json.get("artifact").is_none(), "None 不应写 artifact 键");
+    }
+
+    /// issue #122 / ADR 0023：`Retry` 事件落成独立 `retry` 帧；紧跟着的
+    /// `turn_completed` 带 `recovery: "retry"`。不可重试的失败两者都没有。
+    #[test]
+    fn retry_event_becomes_a_retry_frame_and_marks_the_failure() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::Retry {
+                error_type: "upstream_error".to_owned(),
+                message: "模型调用失败: 连接超时".to_owned(),
+                auto_retry: true,
+                retry_count: 1,
+                max_retries: 3,
+            },
+        ));
+        assert_eq!(names(&frames), ["retry"]);
+        let Notification::Retry {
+            auto_retry,
+            retry_count,
+            max_retries,
+            recovery,
+            ..
+        } = &frames[0].notification
+        else {
+            panic!("期望 retry 帧");
+        };
+        assert!(*auto_retry);
+        assert_eq!(*retry_count, 1);
+        assert_eq!(*max_retries, 3);
+        assert_eq!(recovery, "retry");
+
+        let frames = m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Failed,
+                error: Some("模型调用失败: 连接超时".to_owned()),
+                usage: roostbot_agent::model::Usage::default(),
+            },
+        ));
+        let completed = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::TurnCompleted {
+                    status, recovery, ..
+                } => Some((*status, recovery.clone())),
+                _ => None,
+            })
+            .expect("应有 turn_completed");
+        assert_eq!(completed.0, roostbot_protocol::TurnStatus::Failed);
+        assert_eq!(completed.1.as_deref(), Some("retry"));
+    }
+
+    /// 没有 `Retry` 事件的失败：`turn_completed` 不写 `recovery` 字段。
+    #[test]
+    fn non_retryable_failure_has_no_recovery() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Failed,
+                error: Some("模型拒绝".to_owned()),
+                usage: roostbot_agent::model::Usage::default(),
+            },
+        ));
+        let recovery = frames.iter().find_map(|frame| match &frame.notification {
+            Notification::TurnCompleted { recovery, .. } => Some(recovery.clone()),
+            _ => None,
+        });
+        assert_eq!(recovery, Some(None));
+        // 线上 JSON 不写这个键（不是写 null）。失败还会先落一条 error item，
+        // 所以按类型找 `turn_completed`，不能假设它是第一帧。
+        let completed = frames
+            .iter()
+            .find(|frame| matches!(frame.notification, Notification::TurnCompleted { .. }))
+            .expect("应有 turn_completed");
+        let json = serde_json::to_value(&completed.notification).unwrap();
+        assert!(json.get("recovery").is_none());
     }
 
     #[test]
@@ -1159,7 +1286,7 @@ mod compaction_tests {
         let Notification::TurnCompleted { usage, .. } = &frames[0].notification else {
             panic!("期望 turn_completed，得到 {:?}", frames[0].notification);
         };
-        let usage = usage.expect("turn_completed 必须带用量");
+        let usage = usage.clone().expect("turn_completed 必须带用量");
         assert_eq!(usage.cache_read_tokens, 768);
         assert_eq!(usage.cache_write_tokens, 64);
         let json = serde_json::to_value(&frames[0]).unwrap();
@@ -1321,6 +1448,48 @@ mod compaction_tests {
         assert!(text.is_empty(), "queued 边界没有正文");
     }
 
+    /// issue #187：降级事件映射成 `event: model_fallback`，且**不**污染终态语义
+    /// （不发 retry、不让 turn_completed 带 recovery）。
+    #[test]
+    fn model_fallback_is_a_transient_frame_and_does_not_mark_a_retryable_failure() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ModelFallback {
+                from_model: "deepseek-chat".to_owned(),
+                to_model: "deepseek-reasoner".to_owned(),
+                from_is_primary: true,
+                error: "429: 额度用尽".to_owned(),
+                attempts_on_from: 4,
+                to_provider: Some("deepseek".to_owned()),
+            },
+        ));
+        assert_eq!(frames.len(), 1, "瞬时帧：不落 item");
+        assert_eq!(frames[0].notification.type_name(), "model_fallback");
+        let json = serde_json::to_value(&frames[0]).unwrap();
+        assert_eq!(json["type"], "model_fallback");
+        assert_eq!(json["from_model"], "deepseek-chat");
+        assert_eq!(json["to_model"], "deepseek-reasoner");
+
+        // 降级之后回合仍然成功：终态帧不该带 recovery（那只是 retry 的语义）。
+        let frames = m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                error: None,
+                usage: Usage::default(),
+            },
+        ));
+        let completed = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::TurnCompleted { recovery, .. } => Some(recovery.clone()),
+                _ => None,
+            })
+            .expect("应有 turn_completed");
+        assert_eq!(completed, None, "降级成功不是失败，不带 recovery");
+    }
+
     /// #4：`turn_completed.token_totals` 与 `usage` 同源（输入/输出两个数）。
     #[test]
     fn turn_completed_carries_token_totals_from_usage() {
@@ -1349,7 +1518,7 @@ mod compaction_tests {
         else {
             panic!("期望 turn_completed，得到 {:?}", frames[0].notification);
         };
-        let reported = reported.expect("turn_completed 必须带用量");
+        let reported = reported.clone().expect("turn_completed 必须带用量");
         let totals = token_totals.expect("turn_completed 必须带 token 汇总");
         assert_eq!(
             totals.input_tokens, reported.input_tokens,

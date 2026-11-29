@@ -21,10 +21,12 @@ pub mod chart_annotation;
 pub mod computer;
 pub mod desktop;
 pub mod inbox;
+pub mod insight;
 pub mod integration;
 pub mod market;
 pub mod mcp;
 pub mod memory;
+pub mod order;
 pub mod plugin;
 pub mod review;
 pub mod share_link;
@@ -42,9 +44,9 @@ pub use approval::{
     MemoryApprovalStore, NewApproval, PgApprovalStore, rfc3339,
 };
 pub use artifact::{
-    Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
-    ArtifactPatch, ArtifactStore, ArtifactVersion, LeftOutFile, LeftOutReason, MemoryArtifactStore,
-    NewArtifact, PgArtifactStore,
+    AnchorError, Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
+    ArtifactPatch, ArtifactStore, ArtifactVersion, CommentAnchor, CommentDelivery, LeftOutFile,
+    LeftOutReason, MemoryArtifactStore, NewArtifact, NewArtifactComment, PgArtifactStore,
 };
 pub use automation::{
     ABANDONED_AFTER, Automation, AutomationExecution, AutomationFireJob, AutomationPatch,
@@ -77,13 +79,19 @@ pub use desktop::{
 pub use inbox::{
     InboxItem, InboxKind, InboxStatus, InboxStore, MemoryInboxStore, NewInboxItem, PgInboxStore,
 };
+pub use insight::{
+    ClaimOutcome, GENERATION_STALE_SECS, InsightCompletion, InsightRecord, InsightStore,
+    InsightStoreError, MemoryInsightStore, PgInsightStore, STATUS_COMPLETED, STATUS_FAILED,
+    STATUS_GENERATING,
+};
 pub use integration::{
     IntegrationAccount, IntegrationStore, IntegrationStoreError, MemoryIntegrationStore,
     NewIntegrationAccount, PgIntegrationStore, UpstreamCooldown,
 };
 pub use market::{
-    DOWN_AFTER_FAILURES, MarketCacheEntry, MarketHealth, MarketStore, MarketStoreError,
-    MemoryMarketStore, PgMarketStore, UpstreamFailure, UpstreamState,
+    DOWN_AFTER_FAILURES, LimitPoolRow, MarketCacheEntry, MarketHealth, MarketStore,
+    MarketStoreError, MemoryMarketStore, PgMarketStore, SentimentRow, UpstreamFailure,
+    UpstreamState,
 };
 pub use mcp::{
     BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, MAX_SECRETS_PER_USER,
@@ -96,6 +104,7 @@ pub use mcp::{
     revokes_approval_rules, split_tools,
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
+pub use order::{MemoryOrderStore, OrderAttempt, OrderPage, OrderQuery, OrderStore, PgOrderStore};
 pub use plugin::{
     ComponentKind, ContentDeskState, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES,
     MAX_PLUGINS_PER_USER, MAX_README_BYTES, MAX_UNPACKED_BYTES, ManifestError, MemoryPluginStore,
@@ -122,10 +131,10 @@ pub use subagent::{
     SubAgentStatus, SubAgentStore, SubAgentStoreError,
 };
 pub use thread::{
-    DeleteOutcome, HistoryProjection, INTERRUPTED_ITEM_MESSAGE, MemoryThreadStore, NewRunWait,
-    PROJECTION_WINDOW_ITEMS, PgThreadStore, ProjectionPolicy, ReapedRun, RetentionPolicy, RunWait,
-    RunWaitStatus, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary, TurnRun,
-    TurnView,
+    DeleteOutcome, ForkOutcome, HistoryProjection, INTERRUPTED_ITEM_MESSAGE, LatestRun,
+    MemoryThreadStore, NewRunWait, PROJECTION_WINDOW_ITEMS, PgThreadStore, ProjectionPolicy,
+    ReapedRun, RetentionPolicy, RewindOutcome, RunWait, RunWaitStatus, ThreadCursor, ThreadEvent,
+    ThreadStats, ThreadStore, ThreadSummary, TurnRun, TurnView, history_fingerprint,
 };
 pub use thread_meta::{
     Feedback, MemoryThreadMetaStore, NewFeedback, NewWakeup, PgThreadMetaStore, ThreadMetaStore,

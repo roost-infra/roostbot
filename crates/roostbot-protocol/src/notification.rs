@@ -15,6 +15,20 @@ use roostbot_core::ItemId;
 pub enum Notification {
     /// 回合开始。
     TurnStarted { turn_id: TurnId },
+    /// 内容心跳：长时间没有模型增量 / 工具输出时，告诉客户端"回合还活着"。
+    ///
+    /// 不是历史事实：不落 items、不进模型上下文，只走 SSE 传输层。由 run
+    /// 租约心跳任务在**同一个 ticker** 上发出（见 `roostbot-api::run_lease`），
+    /// 所以数据库续租与 SSE 心跳不会各起一条定时器。
+    ///
+    /// 前端把它当未知类型忽略（不渲染成消息），但字节到达会重置
+    /// `watchStreamSilence` 的静默计时，避免长模型调用被误判成断流。
+    Heartbeat {
+        /// 本回合的 turn id；与 `turn_started` 同源。
+        turn_id: TurnId,
+        /// 服务端发出这一帧的 Unix 毫秒时间戳。
+        ts: i64,
+    },
     /// 一个新的 item 出现（此时可能还没有内容）。
     ItemStarted { item: Item },
     /// 文本增量。只有 `is_streamable()` 的 item 会有。
@@ -58,6 +72,62 @@ pub enum Notification {
         #[serde(default)]
         text: String,
     },
+    /// 一次**可重试的失败**（issue #122）。
+    ///
+    /// 在 `turn_completed{status=failed}` 之前发出：引擎已经用尽一轮内的模型
+    /// 重试，错误属于瞬时类（上游网络 / 429 / 5xx）。客户端可以自动重试，
+    /// 方式是 `POST /api/v1/threads/{thread_id}/retry` 带本帧的 `run_id`。
+    ///
+    /// 与 `turn_completed` 分开是刻意的：`turn_completed` 是终态账本，必须有
+    /// 且只有一条；`retry` 是**恢复建议**，将来可能对同一个终态发多条（不同
+    /// 恢复动作），也可能不发（不可重试的失败）。旧客户端忽略未知类型即可。
+    Retry {
+        /// 机器可读的失败类别。目前只有 `upstream_error`。
+        error_type: String,
+        /// 给用户看的失败说明（与紧跟着的 `turn_completed.error` 同源）。
+        message: String,
+        /// 是否允许客户端自动重试。
+        auto_retry: bool,
+        /// 这是本 turn 的第几次尝试（1 起）。
+        ///
+        /// 重试是**新 turn**（ADR 0023），所以每次失败都是 1；客户端自己数
+        /// 自动重试了几次。
+        retry_count: u32,
+        /// 客户端自动重试预算。服务端只给建议，真正的退避与次数由客户端执行。
+        max_retries: u32,
+        /// 恢复动作：`retry` = 用 `POST /threads/{id}/retry` 重跑这个 run。
+        ///
+        /// `resend`（原样重发）只适用于「服务端从未起过 run」的 HTTP 失败，
+        /// 没有 SSE 流可承载，不在本帧出现（ADR 0023）。
+        recovery: String,
+    },
+    /// 模型降级（issue #187）：本回合从一个模型切到了链上的下一个。
+    ///
+    /// 字段名照 `apps/web/src/types/sse.ts` 的 `ModelFallbackEvent` 逐字对齐
+    /// （前端是契约）：`from_model` / `to_model` / `from_is_primary` / `error` /
+    /// `attempts_on_from`。`status_code` 字段前端有，但我们的 `ModelError` 只带
+    /// 有限的重试原因、不带原始状态码，所以这里**不发**它（前端按 `null` 处理）。
+    ///
+    /// **瞬时帧**，与 `retry` 同口径：不落 item，因此刷新后的历史里没有它
+    /// （要持久化才能回放，见 ADR 0031 的代价一节）。回合没结束——终态由整条
+    /// 降级链的最终结果决定，`turn_completed` 也不会因此带 `recovery`。
+    ModelFallback {
+        /// 失败的那个模型的目录 key。
+        from_model: String,
+        /// 接手的那个模型的目录 key。
+        to_model: String,
+        /// `from_model` 是不是主模型（false = 又一次降级）。
+        from_is_primary: bool,
+        /// 失败原因原文，仅用于展示。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// 在 `from_model` 上尝试过的次数（含首次）。
+        #[serde(default)]
+        attempts_on_from: u32,
+        /// 接手方的 provider 名（降级可能换一家，前端据此显示"谁付钱"）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_provider: Option<String>,
+    },
     /// 回合结束。每个 turn 恰好一个。
     TurnCompleted {
         turn_id: TurnId,
@@ -88,6 +158,13 @@ pub enum Notification {
         /// 旧帧没有它（`serde(default)`），`None` 表示未知（不是 0）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_totals: Option<TokenTotals>,
+        /// 这次失败可以用哪个动作恢复（issue #122）。
+        ///
+        /// 目前只有 `retry`：前面发过 `retry` 帧，客户端可以用
+        /// `POST /threads/{id}/retry` 重跑。不可重试的失败 / 成功 / 取消没有
+        /// 这个字段（`None`，旧帧同样缺省）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<String>,
     },
 }
 
@@ -118,11 +195,14 @@ impl Notification {
     pub const fn type_name(&self) -> &'static str {
         match self {
             Self::TurnStarted { .. } => "turn_started",
+            Self::Heartbeat { .. } => "heartbeat",
             Self::ItemStarted { .. } => "item_started",
             Self::ItemDelta { .. } => "item_delta",
             Self::ItemUpdated { .. } => "item_updated",
             Self::ItemCompleted { .. } => "item_completed",
             Self::InboxSpliced { .. } => "inbox_spliced",
+            Self::Retry { .. } => "retry",
+            Self::ModelFallback { .. } => "model_fallback",
             Self::TurnCompleted { .. } => "turn_completed",
         }
     }
@@ -201,10 +281,11 @@ mod tests {
             turn_id: TurnId::now(),
             status: TurnStatus::Cancelled,
             error: None,
-            usage: Some(usage),
             cache_hit_ratio: Some(0.64),
             next_turn_queued: true,
             token_totals: Some(TokenTotals::from_usage(&usage)),
+            usage: Some(usage),
+            recovery: None,
         };
         assert_eq!(n.type_name(), "turn_completed");
         let json = serde_json::to_value(&n).unwrap();
@@ -317,6 +398,31 @@ mod tests {
         ));
     }
 
+    /// issue #187：`model_fallback` 的线上形状必须与前端 `ModelFallbackEvent`
+    /// （`apps/web/src/types/sse.ts`）逐字对齐——前端是契约，字段名不能自己发明。
+    #[test]
+    fn model_fallback_frame_matches_the_frontend_shape() {
+        let n = Notification::ModelFallback {
+            from_model: "deepseek-chat".to_owned(),
+            to_model: "deepseek-reasoner".to_owned(),
+            from_is_primary: true,
+            error: Some("429: 额度用尽".to_owned()),
+            attempts_on_from: 4,
+            to_provider: Some("deepseek".to_owned()),
+        };
+        assert_eq!(n.type_name(), "model_fallback");
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["type"], "model_fallback");
+        assert_eq!(json["from_model"], "deepseek-chat");
+        assert_eq!(json["to_model"], "deepseek-reasoner");
+        assert_eq!(json["from_is_primary"], true);
+        assert_eq!(json["error"], "429: 额度用尽");
+        assert_eq!(json["attempts_on_from"], 4);
+        assert_eq!(json["to_provider"], "deepseek");
+        // 往返一致（帧在 hub 里被序列化后重放）。
+        assert_eq!(serde_json::from_value::<Notification>(json).unwrap(), n);
+    }
+
     /// P1.5 #4：`token_totals` 与 `usage` 同源（不是第二套计数），且可缺省。
     #[test]
     fn turn_completed_token_totals_mirror_usage() {
@@ -339,10 +445,11 @@ mod tests {
             turn_id: TurnId::now(),
             status: TurnStatus::Completed,
             error: None,
-            usage: Some(usage),
             cache_hit_ratio: usage.cache_hit_ratio(),
+            usage: Some(usage),
             next_turn_queued: false,
             token_totals: Some(totals),
+            recovery: None,
         };
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(json["token_totals"]["input_tokens"], 1_200);
@@ -368,5 +475,77 @@ mod tests {
             json.get("token_totals").is_none(),
             "未知用量不写字段（不是写 0）"
         );
+    }
+
+    /// issue #196：内容心跳是独立的线上类型，带 turn 与服务端时间戳。
+    #[test]
+    fn heartbeat_names_turn_and_timestamp() {
+        let turn_id = TurnId::now();
+        let n = Notification::Heartbeat {
+            turn_id,
+            ts: 1_700_000_000_123,
+        };
+        assert_eq!(n.type_name(), "heartbeat");
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["type"], "heartbeat");
+        assert_eq!(json["turn_id"], turn_id.to_string());
+        assert_eq!(json["ts"], 1_700_000_000_123_i64);
+        let back: Notification = serde_json::from_value(json).expect("往返一致");
+        assert_eq!(back, n);
+    }
+
+    /// issue #122：`retry` 是独立的线上类型，带恢复动作与重试预算。
+    #[test]
+    fn retry_frame_names_recovery_and_limits() {
+        let n = Notification::Retry {
+            error_type: "upstream_error".to_owned(),
+            message: "模型调用失败: 连接超时".to_owned(),
+            auto_retry: true,
+            retry_count: 1,
+            max_retries: 3,
+            recovery: "retry".to_owned(),
+        };
+        assert_eq!(n.type_name(), "retry");
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["type"], "retry");
+        assert_eq!(json["error_type"], "upstream_error");
+        assert_eq!(json["auto_retry"], true);
+        assert_eq!(json["retry_count"], 1);
+        assert_eq!(json["max_retries"], 3);
+        assert_eq!(json["recovery"], "retry");
+        let back: Notification = serde_json::from_value(json).expect("往返一致");
+        assert_eq!(back, n);
+    }
+
+    /// `turn_completed.recovery` 是加性字段：旧帧没有它也能读；没有恢复动作时
+    /// 不写字段（不是写 null）。
+    #[test]
+    fn turn_completed_recovery_is_optional() {
+        let n = Notification::TurnCompleted {
+            turn_id: TurnId::now(),
+            status: TurnStatus::Failed,
+            error: Some("模型调用失败: 连接超时".to_owned()),
+            usage: None,
+            cache_hit_ratio: None,
+            next_turn_queued: false,
+            token_totals: None,
+            recovery: Some("retry".to_owned()),
+        };
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["recovery"], "retry");
+
+        let old: Notification = serde_json::from_value(serde_json::json!({
+            "type": "turn_completed",
+            "turn_id": TurnId::now(),
+            "status": "failed",
+            "error": "boom",
+        }))
+        .expect("没有 recovery 的旧帧应可读");
+        assert!(matches!(
+            old,
+            Notification::TurnCompleted { recovery: None, .. }
+        ));
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json.get("recovery").is_none(), "没有恢复动作时不写字段");
     }
 }

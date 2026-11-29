@@ -11,6 +11,8 @@ pub mod cancel;
 pub mod compression;
 pub mod engine;
 pub mod event;
+pub mod hygiene;
+pub mod image_capture;
 pub mod inbox;
 pub mod message;
 pub mod middleware;
@@ -18,6 +20,7 @@ pub mod model;
 pub mod plan;
 pub mod prefix_diag;
 pub mod sink;
+pub mod skills_read;
 pub mod subagent;
 pub mod tool;
 
@@ -28,14 +31,23 @@ pub use cancel::{CancelFlag, CancelReason, Cancellation, NeverCancel};
 pub use compression::{CompactionStrategy, CompressionReport, ContextCompression, NoCompression};
 pub use engine::{CompletedCall, Engine, EngineError, EngineOutcome, ResumeCall};
 pub use event::{AgentEvent, AgentEventRecord, AgentScope, AgentStatus, ToolOutcome};
+pub use hygiene::{
+    LARGE_RESULT_BYTES, LargeResultEvictor, REPEAT_CALL_REFUSED, REPEAT_LIMIT, RepeatCallGuard,
+    SpilledResult,
+};
+pub use image_capture::{ImageBudget, ImageCapture};
 pub use message::{Message, Role, SUMMARY_PREFIX, ToolCall, summary_message};
 pub use middleware::{Flow, Middleware, MiddlewareChain, TurnCtx};
 pub use model::{
-    Model, ModelError, ModelRequest, ModelResponse, PieceSink, ScriptedModel, StreamPiece, Usage,
+    Model, ModelError, ModelRequest, ModelResponse, PieceSink, RetryReason, ScriptedModel,
+    StreamPiece, Usage,
 };
 pub use sink::{AgentSink, FanoutSink, MemorySink, NullSink};
+pub use skills_read::{
+    READ_FILE_TOOL, SkillLoadedRecorder, SkillsReadMiddleware, skill_name_from_read_path,
+};
 pub use subagent::{
-    ParentScope, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner, SubAgentSpec,
-    WaitOutcome,
+    ParentScope, SubAgentDirective, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner,
+    SubAgentSpec, WaitOutcome,
 };
 pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface};

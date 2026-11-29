@@ -144,9 +144,6 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
   // Whether one of this stream's `error` frames showed the turn's failure. A
   // turn shows one failure, so a later internal frame for it shows nothing.
   let failureShown = false;
-  // Whether this stream has carried the run's `metadata`, which the server
-  // writes only once the run is with the background executor.
-  let metadataSeen = false;
   // Whether the turn shows its failure already, which a later internal signal
   // for it (a second frame, the run's closing outcome) must not show again.
   // After a drop the failure sits on a bubble of the turn's chain
@@ -227,7 +224,6 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
     // and carries the authoritative run_id for this turn. Latch it so
     // reconnect targets ``workflow:stream:{tid}:{rid}`` precisely.
     if (eventType === 'metadata') {
-      metadataSeen = true;
       if (event.run_id) {
         rt.currentRunIdRef.current = event.run_id;
         noteLiveRun(rt, event.run_id);
@@ -611,14 +607,15 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
       return;
     }
 
-    // A `retry` ends the stream of a run that failed before it reached the
-    // agent. After `metadata` the run lives on in the background executor, so
-    // a `retry` there, which only an older server sends, means only this
-    // reader broke, and the transport drop that follows reconnects to the run.
+    // A `retry` is the server's recovery advice for a failed attempt (ADR 0023):
+    // the run is over, and the next attempt goes through `POST /retry` (or, for
+    // a send the server never admitted, the same send again). It arrives after
+    // `turn_started`, so it is advice for the whole run, not only for a reader
+    // that broke before the run started.
     if (eventType === 'retry') {
       // A run that failed after the server started it is the thread's newest.
       if (!isSubagent && typeof event.run_id === 'string') noteLiveRun(rt, event.run_id);
-      if (!isSubagent && !metadataSeen) {
+      if (!isSubagent) {
         deps.clearModelStatus();
         refs.retryNotice = readRetryNotice(event);
       }

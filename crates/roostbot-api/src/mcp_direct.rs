@@ -49,11 +49,12 @@ use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, T
 use roostbot_core::WorkspaceId;
 use roostbot_core::mcp::fold_tool_name;
 use roostbot_store::{
-    ApprovalMode, Bot, McpServerKey, McpSnapshotStore, McpTransport, SnapshotTool, split_tools,
+    Bot, McpServerKey, McpSnapshotStore, McpTransport, SnapshotTool, split_tools,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::bot_resolver::TurnTools;
 use crate::state::AppState;
 
 /// 工具名里 server 与 tool 的分隔符（与契约 `/` 的命名一致：`<server>__<tool>`）。
@@ -221,12 +222,28 @@ pub fn direct_tool_name(server: &str, tool: &str) -> String {
         return base;
     }
     let digest = short_digest(server, tool);
-    let keep = MAX_TOOL_NAME_LEN.saturating_sub(TOOL_NAME_SEPARATOR.len() + digest.len());
-    format!("{}{}{}", &base[..keep], TOOL_NAME_SEPARATOR, digest)
+    format!(
+        "{}{}{}",
+        &base[..TRUNCATED_PREFIX_KEEP],
+        TOOL_NAME_SEPARATOR,
+        digest
+    )
 }
 
+/// 这个名字被截断时，server 段保留的字节数（64 - `__` - 16 hex 摘要）。
+const TRUNCATED_PREFIX_KEEP: usize =
+    MAX_TOOL_NAME_LEN.saturating_sub(TOOL_NAME_SEPARATOR.len() + SHORT_DIGEST_LEN);
+
+/// 短摘要的长度（`SHORT_DIGEST_BYTES` 个字节写成 hex）。
+const SHORT_DIGEST_LEN: usize = SHORT_DIGEST_BYTES * 2;
+
+/// [`short_digest`] 取原始摘要的前 8 个字节。
+const SHORT_DIGEST_BYTES: usize = 8;
+
 /// 一段工具名（server 或 tool）的规范化；结果非空且只含 `[A-Za-z0-9_-]`。
-fn sanitize_segment(raw: &str) -> String {
+///
+/// 校验尚未同步的具体工具名时也使用同一规则。
+pub(crate) fn sanitize_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_underscore = false;
     for ch in raw.chars() {
@@ -258,8 +275,8 @@ fn short_digest(server: &str, tool: &str) -> String {
     hasher.update([0_u8]);
     hasher.update(tool.as_bytes());
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(16);
-    for byte in digest.iter().take(8) {
+    let mut out = String::with_capacity(SHORT_DIGEST_LEN);
+    for byte in digest.iter().take(SHORT_DIGEST_BYTES) {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
@@ -402,9 +419,10 @@ pub async fn resolve_direct_tools(
     state: &AppState,
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
+    tools: &TurnTools,
 ) -> DirectSurface {
     let catalog = direct_catalog(state, workspace_id, bot).await;
-    let approval = requires_approval_for_direct(bot);
+    let approval = requires_approval_for_direct(tools);
     let workspace_root = state.workspace_root_for_id(workspace_id).await;
     let mut surface = DirectSurface::default();
     // 全局折叠判重：两个 server 的工具规范化后可能同名，模型面只能有一个。
@@ -485,7 +503,7 @@ pub async fn resolve_direct_tools(
             let full_name = direct_tool_name(server.name(), &tool.name);
             // 身份窄化：direct 工具在 `narrow_tools` 之后才并入，所以这里
             // 必须用同一套 allow/deny 判定自己筛一遍。
-            if !crate::bot_resolver::is_tool_allowed(bot, &full_name) {
+            if !tools.allows(&full_name) {
                 tracing::debug!(
                     tool = %full_name,
                     "direct 工具被身份的工具面 deny 掉"
@@ -527,6 +545,8 @@ pub async fn resolve_direct_tools(
                 key: key.clone(),
                 workspace_root: workspace_root.clone(),
                 requires_approval: approval,
+                binding: tool.binding.as_str(),
+                telemetry: state.telemetry.clone(),
             }));
         }
     }
@@ -538,8 +558,11 @@ pub async fn direct_tools_for(
     state: &AppState,
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
+    tools: &TurnTools,
 ) -> Vec<ToolSpec> {
-    resolve_direct_tools(state, workspace_id, bot).await.specs()
+    resolve_direct_tools(state, workspace_id, bot, tools)
+        .await
+        .specs()
 }
 
 /// 在 `narrow_tools` **之后**把 direct 工具并入工具集。
@@ -555,11 +578,12 @@ pub async fn attach_direct_tools(
     state: &AppState,
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
+    tools: &TurnTools,
     registry: ToolRegistry,
     sidecar: Option<&crate::mcp_stdio_bridge::SidecarSandbox>,
 ) -> ToolRegistry {
-    let approval = requires_approval_for_direct(bot);
-    let surface = resolve_direct_tools(state, workspace_id, bot).await;
+    let approval = requires_approval_for_direct(tools);
+    let surface = resolve_direct_tools(state, workspace_id, bot, tools).await;
     for tool in surface.tools {
         let name = tool.spec().name;
         if registry.get(&name).is_some() {
@@ -571,7 +595,7 @@ pub async fn attach_direct_tools(
         }
         registry.register(tool);
     }
-    crate::mcp_presets::attach_configured(registry, approval, sidecar).await
+    crate::mcp_presets::attach_configured(registry, approval, sidecar, &state.telemetry).await
 }
 
 /// 快照里绑定进 direct 面的工具（`direct` + `both`），保持快照顺序。
@@ -599,8 +623,8 @@ fn direct_templates(tools: &[SnapshotTool]) -> Vec<&SnapshotTool> {
 /// 的外部动作，v1 没有 vendor 能力表能区分读写（T1 的 `classify_tool` 在 v1 一律
 /// 返回 `Standard`），所以 fail closed——问一次比默默改数据好。
 #[must_use]
-pub fn requires_approval_for_direct(bot: Option<&Bot>) -> bool {
-    bot.is_some_and(|bot| matches!(bot.approval, ApprovalMode::Ask | ApprovalMode::Edits))
+pub fn requires_approval_for_direct(tools: &TurnTools) -> bool {
+    tools.approval_requires_gate()
 }
 
 /// 解析 remote endpoint（URL + 解好的 header）。stdio / 缺地址在这里被拒。
@@ -726,6 +750,13 @@ pub struct McpDirectTool {
     key: McpServerKey,
     workspace_root: PathBuf,
     requires_approval: bool,
+    /// 工具在快照里的绑定（`direct` / `both`），只用于指标 label。
+    binding: &'static str,
+    /// `mcp_tool_calls_total{server,binding,ok}` 的出口（默认 disabled）。
+    /// **只进指标 label 的三个有限值**：server 名（配置 key）、binding、ok；
+    /// 工具名／参数／结果不进 label（与通用 `tool_calls_total{tool,ok}` 是两个
+    /// 诊断面，不重复计数）。
+    telemetry: roostbot_telemetry::Telemetry,
 }
 
 impl std::fmt::Debug for McpDirectTool {
@@ -750,6 +781,10 @@ struct RpcEndpoint {
 
 #[async_trait]
 impl Tool for McpDirectTool {
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.server)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
@@ -759,6 +794,18 @@ impl Tool for McpDirectTool {
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
+        let result = self.call_and_report(args).await;
+        // 指标口径是"进过这个工具实现、且尝试了远端 call"：参数校验失败 /
+        // 快照复核失败也算一次（`ok=false`），与 tool_calls_total 的 ok 口径一致。
+        self.telemetry
+            .mcp_tool_call(&self.server, self.binding, result.is_ok());
+        result
+    }
+}
+
+impl McpDirectTool {
+    /// `Tool::call` 的本体（`ok` 指标在 `call` 里统一打，失败也算一次尝试）。
+    async fn call_and_report(&self, args: Value) -> Result<ToolOutput, ToolError> {
         // 快照里的 `inputSchema` 在本地先校验；坏参数不发往远端。
         // 放在 `ensure_still_direct` 之前：参数错是调用方错误，优先于
         // "工具被重新同步掉了"这类装配状态。
@@ -766,12 +813,9 @@ impl Tool for McpDirectTool {
         // 调用前复核快照：工具可能在回合中途被重新同步掉、或绑定改回了 ptc。
         // 快照是唯一工具清单来源，所以这里不是"额外保险"，是语义的一部分。
         self.ensure_still_direct().await?;
-        let result = self.call_remote(args).await?;
-        Ok(ToolOutput::text(result))
+        self.call_remote(args).await.map_err(ToolError::from)
     }
-}
 
-impl McpDirectTool {
     /// 复核快照里仍然存在这个工具，且绑定仍然是 direct/both。
     async fn ensure_still_direct(&self) -> Result<(), McpDirectError> {
         let snapshot = self
@@ -797,8 +841,13 @@ impl McpDirectTool {
         Ok(())
     }
 
-    /// 真正的一次 typed call。返回给模型的文本（大结果已经落盘）。
-    async fn call_remote(&self, args: Value) -> Result<String, McpDirectError> {
+    /// 真正的一次 typed call。返回给模型的文本（大结果已经落盘）+ 图片制品。
+    ///
+    /// issue #191：Playwright 的 `browser_take_screenshot` 在 `content` 里返回
+    /// `{type:"image", data, mimeType}`。这些字节不能变成模型读的 JSON 文本
+    /// （base64 既撑爆上下文又读不懂），也不能被 256 KiB 落盘规则吞掉；这里把
+    /// 图片提升成 `ToolOutput.artifact`，由 `ImageCapture` 在下一轮按多模态发送。
+    async fn call_remote(&self, args: Value) -> Result<ToolOutput, McpDirectError> {
         let mut session = RpcSession::new(&self.endpoint);
         session.initialize().await?;
         let reply = session
@@ -810,16 +859,16 @@ impl McpDirectTool {
             .await?;
         let envelope = result_of(&reply)?;
         let value = unwrap_content(envelope);
-        let rendered = render(&value);
-        if rendered.len() <= RESULT_MAX_BYTES {
-            return Ok(rendered);
-        }
-        Ok(spill_result(
-            &self.workspace_root,
-            &self.server,
-            &self.tool,
-            &rendered,
-        ))
+        let artifact = image_artifact(&value);
+        let rendered = render_for_model(&value);
+        let content = if rendered.len() <= RESULT_MAX_BYTES {
+            rendered
+        } else {
+            spill_result(&self.workspace_root, &self.server, &self.tool, &rendered)
+        };
+        let mut output = ToolOutput::text(content);
+        output.artifact = artifact;
+        Ok(output)
     }
 }
 
@@ -1187,6 +1236,80 @@ fn render(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+/// MCP `content` 里的图片块 → `ImageCapture` 认得的制品。
+///
+/// 形状：`{"images":[{"type":"image","media_type":…,"data":"data:…;base64,…"}]}`。
+/// 没有图片块返回 `None`（绝大多数工具结果，行为逐字节不变）。
+fn image_artifact(value: &Value) -> Option<Value> {
+    let blocks = value.get("content").and_then(Value::as_array)?;
+    let mut images = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(data) = block.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let media_type = block
+            .get("mimeType")
+            .or_else(|| block.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        images.push(json!({
+            "type": "image",
+            "media_type": media_type,
+            "data": format!("data:{media_type};base64,{data}"),
+        }));
+    }
+    (!images.is_empty()).then(|| json!({ "images": images }))
+}
+
+/// 给模型读的文本：图片块换成一句占位（base64 不进上下文），其余原样渲染。
+fn render_for_model(value: &Value) -> String {
+    let blocks = value
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        });
+    let Some(blocks) = blocks else {
+        return render(value);
+    };
+
+    let mut lines = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    lines.push(text.to_owned());
+                }
+            }
+            Some("image") => {
+                let media_type = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image");
+                let bytes = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map_or(0, |data| data.trim_end_matches('=').len() * 3 / 4);
+                lines.push(format!("[图片：{media_type}，{bytes} 字节]"));
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        "[工具返回了图片，已作为多模态内容附在下一轮上下文]".to_owned()
+    } else {
+        lines.join("\n")
     }
 }
 
@@ -1599,6 +1722,66 @@ mod tests {
 
     // ------------------------------------------------------------------ 用例
 
+    #[tokio::test]
+    async fn workspace_allowlists_use_the_full_server_name_even_when_prefixes_collide() {
+        use roostbot_protocol::tool_surface::WorkspaceToolSettings;
+
+        let dir = TempDir::new().expect("temporary directory");
+        let state = test_state(dir.path().to_path_buf());
+        let workspace_id = home(&state, "alice").await;
+        // Truncation leaves an underscore at byte 46; the first "__" in the
+        // resulting tool name actually starts one byte earlier.
+        let prefix = format!("{}_", "s".repeat(45));
+        let allowed = format!("{prefix}allowed-server");
+        let other = format!("{prefix}another-server");
+        for server in [&allowed, &other] {
+            let key = add_server(
+                &state,
+                workspace_id,
+                server_draft(server, McpTransport::Http, Some("http://127.0.0.1:9/mcp")),
+            )
+            .await;
+            set_tools(
+                &state,
+                &key,
+                &[("echo", ToolBinding::Direct)],
+                &[("echo", "echo")],
+            )
+            .await;
+        }
+        let allowed_tool = direct_tool_name(&allowed, "echo");
+        let other_tool = direct_tool_name(&other, "echo");
+        assert!(allowed_tool.starts_with(&format!("{prefix}__")));
+        assert!(other_tool.starts_with(&format!("{prefix}__")));
+        assert_ne!(allowed_tool, other_tool);
+
+        for mut settings in [
+            WorkspaceToolSettings {
+                enabled_mcp_servers: vec![allowed.clone()],
+                ..WorkspaceToolSettings::default()
+            },
+            WorkspaceToolSettings {
+                enabled_tools: vec![allowed.clone()],
+                ..WorkspaceToolSettings::default()
+            },
+        ] {
+            let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+                .await
+                .expect("read catalog");
+            crate::tool_surface::validate(&mut settings, &known).expect("full name is valid");
+            let registry = ToolRegistry::new();
+            let surface =
+                resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
+            for tool in surface.tools {
+                registry.register(tool);
+            }
+            assert_eq!(registry.len(), 2);
+            let filtered = crate::tool_surface::apply(registry, &settings);
+            assert!(filtered.get(&allowed_tool).is_some());
+            assert!(filtered.get(&other_tool).is_none());
+        }
+    }
+
     /// 1) `direct` 进工具面、`ptc` 不进、`both` 进；签名接口与装配结果一致。
     #[tokio::test]
     async fn direct_enters_surface_ptc_does_not_and_both_does() {
@@ -1627,7 +1810,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let names: Vec<String> = surface.specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(names, vec!["gh__both_tool", "gh__create_issue"]);
         assert!(
@@ -1639,12 +1822,19 @@ mod tests {
         );
 
         // `direct_tools_for` 是同一份答案的签名版本。
-        let specs = direct_tools_for(&state, workspace_id, None).await;
+        let specs = direct_tools_for(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(specs.len(), 2);
 
         // 装配进 registry 后，工具面的签名与执行体来自同一次抓取。
-        let registry =
-            attach_direct_tools(&state, workspace_id, None, ToolRegistry::new(), None).await;
+        let registry = attach_direct_tools(
+            &state,
+            workspace_id,
+            None,
+            &TurnTools::default(),
+            ToolRegistry::new(),
+            None,
+        )
+        .await;
         let advertised = registry.surface();
         assert_eq!(
             advertised
@@ -1681,13 +1871,25 @@ mod tests {
 
         let mut deny = bot_with(roostbot_store::ApprovalMode::Auto);
         deny.tools_deny = vec!["gh__create_issue".to_owned()];
-        let surface = resolve_direct_tools(&state, workspace_id, Some(&deny)).await;
+        let surface = resolve_direct_tools(
+            &state,
+            workspace_id,
+            Some(&deny),
+            &TurnTools::from_bot(Some(&deny), false),
+        )
+        .await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "gh__list_issues");
 
         let mut allow = bot_with(roostbot_store::ApprovalMode::Auto);
         allow.tools_allow = vec!["gh__create_issue".to_owned()];
-        let surface = resolve_direct_tools(&state, workspace_id, Some(&allow)).await;
+        let surface = resolve_direct_tools(
+            &state,
+            workspace_id,
+            Some(&allow),
+            &TurnTools::from_bot(Some(&allow), false),
+        )
+        .await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "gh__create_issue");
     }
@@ -1714,7 +1916,7 @@ mod tests {
             .await;
         }
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1, "折叠后同名只能注册一个");
         assert_eq!(surface.specs()[0].name, "a_b__x");
         assert!(
@@ -1776,7 +1978,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__echo");
         let output = tool
             .call(&tool_ctx(), json!({"text": "hi"}))
@@ -1835,7 +2037,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__create_issue");
 
         // required：根级违约（JSON Pointer = ""）
@@ -1918,7 +2120,7 @@ mod tests {
             &[("echo", "回显")],
         )
         .await;
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__echo");
 
         // 快照整批换掉：echo 没了。
@@ -1967,7 +2169,13 @@ mod tests {
             (roostbot_store::ApprovalMode::Full, false),
         ] {
             let bot = bot_with(mode);
-            let surface = resolve_direct_tools(&state, workspace_id, Some(&bot)).await;
+            let surface = resolve_direct_tools(
+                &state,
+                workspace_id,
+                Some(&bot),
+                &TurnTools::from_bot(Some(&bot), false),
+            )
+            .await;
             let registry = ToolRegistry::new();
             for tool in surface.tools {
                 registry.register(tool);
@@ -2043,7 +2251,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert!(surface.tools.is_empty(), "stdio 不能 direct");
         let skip = surface
             .skipped
@@ -2081,7 +2289,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert!(surface.tools.is_empty());
         let skip = surface
             .skipped
@@ -2116,7 +2324,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__big");
         let output = tool.call(&tool_ctx(), json!({})).await.expect("调用成功");
         let rendered: Value = serde_json::from_str(&output.content).expect("落盘摘要 JSON");
@@ -2131,6 +2339,51 @@ mod tests {
         let stored = std::fs::read_to_string(&path).expect("结果文件应存在");
         assert_eq!(stored.len(), RESULT_MAX_BYTES + 1024);
         assert!(stored.bytes().all(|byte| byte == b'a'));
+    }
+
+    /// 10b) MCP 图片块：base64 不进模型文本，提升成 ImageCapture 认得的制品。
+    #[tokio::test]
+    async fn image_content_becomes_an_artifact_not_base64_text() {
+        let (url, _fake, _handle) = start_fake(|_body| {
+            json!({"content": [
+                {"type": "text", "text": "Took a screenshot"},
+                {"type": "image", "data": "QUJD", "mimeType": "image/png"},
+            ]})
+        })
+        .await;
+        let dir = TempDir::new().expect("临时目录");
+        let state = test_state(dir.path().to_path_buf());
+        let workspace_id = home(&state, "alice").await;
+        let key = add_server(
+            &state,
+            workspace_id,
+            server_draft("demo", McpTransport::Http, Some(&url)),
+        )
+        .await;
+        set_tools(
+            &state,
+            &key,
+            &[("shot", ToolBinding::Direct)],
+            &[("shot", "截图")],
+        )
+        .await;
+
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
+        let tool = tool_named(&surface, "demo__shot");
+        let output = tool.call(&tool_ctx(), json!({})).await.expect("调用成功");
+        assert!(output.content.contains("Took a screenshot"));
+        assert!(
+            !output.content.contains("QUJD"),
+            "base64 不能进模型文本: {}",
+            output.content
+        );
+        let artifact = output.artifact.expect("应有图片制品");
+        assert_eq!(artifact["images"][0]["type"], json!("image"));
+        assert_eq!(artifact["images"][0]["media_type"], json!("image/png"));
+        assert_eq!(
+            artifact["images"][0]["data"],
+            json!("data:image/png;base64,QUJD")
+        );
     }
 
     /// 11) vault header：只带这个 server 引用的 key；没引用的密钥不外泄。
@@ -2167,7 +2420,7 @@ mod tests {
         )
         .await;
 
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let tool = tool_named(&surface, "demo__whoami");
         tool.call(&tool_ctx(), json!({})).await.expect("调用成功");
 
@@ -2239,7 +2492,7 @@ mod tests {
         }
 
         // JSON 面：同一个工具也在直接工具面上，并且能真的调用。
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "demo__Echo");
         let tool = tool_named(&surface, "demo__Echo");
@@ -2288,9 +2541,14 @@ mod tests {
         .await;
 
         // 只有用户级 server 时：它进直接工具面。
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         assert_eq!(surface.specs().len(), 1);
         assert_eq!(surface.specs()[0].name, "shared__ping");
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read inherited catalog");
+        assert!(known.synced_servers.contains("shared"));
+        assert!(known.tools.contains("shared__ping"));
 
         // 同名的工作区级 server 覆盖它（更具体的作用域胜出）。
         let workspace_key = add_server(
@@ -2299,6 +2557,21 @@ mod tests {
             server_draft("shared", McpTransport::Http, Some("http://127.0.0.1:9/ws")),
         )
         .await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
+        assert!(surface.specs().is_empty());
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read unsynced workspace catalog");
+        assert!(known.servers.contains("shared"));
+        assert!(!known.synced_servers.contains("shared"));
+        assert!(!known.tools.contains("shared__ping"));
+        let mut settings = roostbot_protocol::tool_surface::WorkspaceToolSettings {
+            disabled_tools: vec!["shared__pong".to_owned()],
+            ..Default::default()
+        };
+        crate::tool_surface::validate(&mut settings, &known)
+            .expect("an unsynced workspace server allows preconfiguration");
+
         set_tools(
             &state,
             &workspace_key,
@@ -2306,9 +2579,15 @@ mod tests {
             &[("pong", "工作区级")],
         )
         .await;
-        let surface = resolve_direct_tools(&state, workspace_id, None).await;
+        let surface = resolve_direct_tools(&state, workspace_id, None, &TurnTools::default()).await;
         let names: Vec<String> = surface.specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(names, vec!["shared__pong"]);
+        let known = crate::tool_surface::known_surface(&state, workspace_id, "alice")
+            .await
+            .expect("read synced workspace catalog");
+        assert!(known.synced_servers.contains("shared"));
+        assert!(known.tools.contains("shared__pong"));
+        assert!(!known.tools.contains("shared__ping"));
     }
 
     /// 13) 错误 code / 状态码是稳定契约。
@@ -2490,7 +2769,8 @@ mod tests {
             names.sort();
             names
         };
-        let first = names(direct_tools_for(&state, workspace_id, None).await);
+        let first =
+            names(direct_tools_for(&state, workspace_id, None, &TurnTools::default()).await);
         assert_eq!(
             first,
             vec![
@@ -2503,7 +2783,8 @@ mod tests {
             1,
             "一次同步之后就命中快照"
         );
-        let second = names(direct_tools_for(&state, workspace_id, None).await);
+        let second =
+            names(direct_tools_for(&state, workspace_id, None, &TurnTools::default()).await);
         assert_eq!(second, first);
         assert_eq!(
             discovery.calls.load(Ordering::SeqCst),

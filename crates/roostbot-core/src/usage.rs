@@ -5,7 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 为什么不再 `Copy`：`model` 是降级链上**实际出活**的那个模型的 key（动态字符串）。
+/// 它是 issue #187 的观测要求（"usage 里记录实际使用的 model"），留在用量里才能跟着
+/// `runs.usage` 一起持久化、一起被 `GET /runs/{id}` 透出。代价是少数 `*usage`
+/// 变成 `.clone()`，都在同一次改动里。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -29,6 +33,32 @@ pub struct Usage {
     /// 这份值，进程重启也不会丢。`serde(default)`：旧数据可读。
     #[serde(default)]
     pub model_ms: u64,
+    /// 本回合**实际服务**的模型目录 key（issue #187）。
+    ///
+    /// 降级发生过时它是最后接住的那个候选，而不是起跑时选的主模型——这是
+    /// "主模型 429 切了过去，账单/日志到底算谁的" 的唯一可信来源。
+    /// 由引擎在每次成功响应后写（**最后一步赢**）；provider 上报的单次用量里
+    /// 恒为 `None`（适配器不知道目录 key）。`serde(default)`：旧数据读成 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// 本回合发生了几次模型降级（`model_fallback` 事件的次数，issue #187）。
+    #[serde(default)]
+    pub fallbacks: u32,
+    /// 本回合真正附进模型请求的图片数量（issue #191）。
+    ///
+    /// 只统计 `ImageCapture` 注入的多模态内容；零值不序列化，旧客户端 / 旧库
+    /// 看到的 JSON 形状逐字节不变。用户上传的图片走消息本身，不在这里重复计数。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image_count: u32,
+    /// 本回合附进模型请求的图片字节数（解码后大小，不是 base64 长度）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image_bytes: u64,
+}
+
+/// serde 的 `skip_serializing_if` 固定以 `&T` 调用，签名写不成按值。
+/// 这里用泛型避开 `clippy::trivially_copy_pass_by_ref`（它只盯具体 Copy 类型）。
+fn is_zero<T: PartialEq + Default>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Usage {
@@ -79,6 +109,15 @@ impl Usage {
         self.estimated = self.estimated || other.estimated;
         self.steps = self.steps.saturating_add(other.steps);
         self.model_ms = self.model_ms.saturating_add(other.model_ms);
+        self.fallbacks = self.fallbacks.saturating_add(other.fallbacks);
+        // 合并口径：**后写的赢**。回合汇总按步累加，所以留下的是最后一步真正
+        // 服务的模型；线程级聚合（多回合）同样取最近一个有值的那一回合——
+        // "实际使用" 本来就是时点事实，加起来没有意义。
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        self.image_count = self.image_count.saturating_add(other.image_count);
+        self.image_bytes = self.image_bytes.saturating_add(other.image_bytes);
     }
 }
 
@@ -194,5 +233,60 @@ mod tests {
         .expect("序列化");
         assert_eq!(fresh["steps"], 4);
         assert_eq!(fresh["model_ms"], 900);
+    }
+
+    /// issue #187：降级观测。旧 JSON（没有这两个字段）读成"没有降级过 / 模型未知"。
+    #[test]
+    fn fallback_observability_defaults_and_survives_json() {
+        let legacy = serde_json::json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "estimated": false
+        });
+        let usage: Usage = serde_json::from_value(legacy).expect("旧 JSON 可读");
+        assert_eq!(usage.fallbacks, 0);
+        assert_eq!(usage.model, None);
+
+        // 写进 runs.usage 之后要能原样读回来（观测字段必须持久化）。
+        let degraded = Usage {
+            input_tokens: 10,
+            fallbacks: 1,
+            model: Some("deepseek-reasoner".to_owned()),
+            ..Usage::default()
+        };
+        let json = serde_json::to_value(&degraded).expect("序列化");
+        assert_eq!(json["fallbacks"], 1);
+        assert_eq!(json["model"], "deepseek-reasoner");
+        assert_eq!(
+            serde_json::from_value::<Usage>(json).expect("读回"),
+            degraded
+        );
+    }
+
+    /// 累加口径：降级次数相加，`model` 取**最后一次**有值的（实际服务的那个）。
+    #[test]
+    fn add_keeps_the_last_served_model_and_sums_fallbacks() {
+        let mut total = Usage {
+            model: Some("deepseek-chat".to_owned()),
+            ..Usage::default()
+        };
+        // provider 上报的单次用量不带 model：不能把已有的值冲掉。
+        total.add(Usage {
+            input_tokens: 10,
+            ..Usage::default()
+        });
+        assert_eq!(total.model.as_deref(), Some("deepseek-chat"));
+
+        // 降级到另一个模型之后的一步：后写的赢。
+        total.add(Usage {
+            fallbacks: 1,
+            model: Some("deepseek-reasoner".to_owned()),
+            ..Usage::default()
+        });
+        assert_eq!(total.model.as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(total.fallbacks, 1);
+        assert_eq!(total.input_tokens, 10);
     }
 }

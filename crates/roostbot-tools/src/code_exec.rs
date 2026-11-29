@@ -11,7 +11,11 @@
 //!
 //! ## 执行落点
 //!
-//! - 代码写在 `<workspace>/.roostbot/runs/<run_id>/code.py`（宿主侧写，容器里经挂载可见）；
+//! - 代码写在沙箱工作区的 `<workspace>/.roostbot/runs/<run_id>/code.py`，**经执行面
+//!   （[`ExecServer::write_file`]）写**，控制面不直接写宿主目录：local 的沙箱路径就是
+//!   宿主路径，docker 靠 bind mount，daytona / ssh 由 provider 把工作区路径映射进沙箱
+//!   （issue #158）。写入路径与 `code_argv` 都由同一对根
+//!   （`workspace_root` → `sandbox_workspace`）推导；
 //! - cwd = 工作区在沙箱里的路径（local 是宿主路径，容器是 `/workspace`）；
 //! - env **不继承控制面**：只有白名单 + 本次显式声明的 `env`（见 [`build_env`]）；
 //! - 超时由 provider 终止（local：进程组 SIGKILL；docker：kill 容器），结果标
@@ -745,63 +749,68 @@ impl ExecuteCode {
         }
     }
 
-    /// 代码在宿主上的路径。
-    fn host_code_path(&self, run_id: uuid::Uuid) -> PathBuf {
-        self.workspace_root
-            .join(RUNS_DIR)
-            .join(run_id.to_string())
-            .join("code.py")
+    /// 沙箱里的工作区相对路径 → 执行面路径。
+    ///
+    /// 宿主路径 → 沙箱路径的映射只有一个来源：(`workspace_root`, `sandbox_workspace`)。
+    /// local 两者相同（等价身份映射），docker 是 bind mount，daytona / ssh 由 provider
+    /// 把它映射进沙箱。**写入与 argv 必须共用这份推导**，否则远端沙箱里看不到当前 run
+    /// 的 `code.py`（issue #158）。
+    fn sandbox_path(&self, relative: &str) -> String {
+        sandbox_join(&self.sandbox_workspace, relative)
     }
 
-    /// 代码在沙箱里的路径（写进 argv）。
+    /// 代码在沙箱里的路径（写进 argv，也是 `write_file` 的落点）。
     fn sandbox_code_path(&self, run_id: uuid::Uuid) -> String {
-        sandbox_join(
-            &self.sandbox_workspace,
-            &format!("{RUNS_DIR}/{run_id}/code.py"),
-        )
+        self.sandbox_path(&format!("{RUNS_DIR}/{run_id}/code.py"))
     }
 
     /// SDK 在沙箱里的目录。
     fn sandbox_sdk_dir(&self) -> String {
-        sandbox_join(&self.sandbox_workspace, SDK_DIR)
+        self.sandbox_path(SDK_DIR)
     }
 
     /// 写 code.py / roostbot_tools.py / sitecustomize.py。
+    ///
+    /// 全部经执行面写：控制面宿主目录在远端 provider 上不是沙箱视角，直接 `tokio::fs`
+    /// 写只会落在控制面（issue #158 的根因）。内部文件不受本次运行的能力清单约束
+    /// （能力清单约束的是脚本），用 workspace 写策略让执行面做同一套路径预检。
     async fn prepare_files(
         &self,
         run_id: uuid::Uuid,
         code: &str,
         capabilities: &CapabilitySet,
     ) -> Result<(), CodeExecError> {
-        let code_path = self.host_code_path(run_id);
-        if let Some(parent) = code_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|err| sandbox_io(&err))?;
-        }
-        tokio::fs::write(&code_path, code)
-            .await
-            .map_err(|err| sandbox_io(&err))?;
-
-        let sdk_dir = self.workspace_root.join(SDK_DIR);
-        tokio::fs::create_dir_all(&sdk_dir)
-            .await
-            .map_err(|err| sandbox_io(&err))?;
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![self.sandbox_workspace.clone()],
+            network_access: false,
+            excluded: Vec::new(),
+        };
         let sdk_source = self.surface.as_ref().map_or_else(
             || render_sdk(&ToolSurface::default(), capabilities),
             |surface| render_sdk(surface, capabilities),
         );
-        tokio::fs::write(sdk_dir.join(format!("{SDK_MODULE}.py")), sdk_source)
-            .await
-            .map_err(|err| sandbox_io(&err))?;
-        tokio::fs::write(sdk_dir.join("sitecustomize.py"), sitecustomize_source())
-            .await
-            .map_err(|err| sandbox_io(&err))?;
-        // matplotlib 的缓存/配置目录（`MPLCONFIGDIR` 指到这儿）：**不算产物**，
-        // 否则画一张图会在产物清单里多出一条 `~/.config/matplotlib`。
-        tokio::fs::create_dir_all(self.workspace_root.join(STATE_DIR).join("mpl"))
-            .await
-            .map_err(|err| sandbox_io(&err))?;
+        let sdk_dir = self.sandbox_sdk_dir();
+        let mpl_dir = self.sandbox_path(&format!("{STATE_DIR}/mpl"));
+        let files = [
+            (self.sandbox_code_path(run_id), code.to_owned()),
+            (
+                sandbox_join(&sdk_dir, &format!("{SDK_MODULE}.py")),
+                sdk_source,
+            ),
+            (
+                sandbox_join(&sdk_dir, "sitecustomize.py"),
+                sitecustomize_source().to_owned(),
+            ),
+            // matplotlib 的缓存/配置目录（`MPLCONFIGDIR` 指到这儿）：**不算产物**。
+            // 执行面没有 mkdir 原语，写一个占位文件让 `write_file` 顺手把目录建出来。
+            (sandbox_join(&mpl_dir, ".keep"), String::new()),
+        ];
+        for (path, contents) in files {
+            self.server
+                .write_file(&path, &contents, &policy)
+                .await
+                .map_err(|err| sandbox_write(&err))?;
+        }
         Ok(())
     }
 
@@ -840,6 +849,11 @@ fn sandbox_join(base: &str, relative: &str) -> String {
 }
 
 fn sandbox_io(err: &std::io::Error) -> CodeExecError {
+    CodeExecError::Sandbox(format!("写工作区失败: {err}"))
+}
+
+/// 执行面写失败：文案带路径/后端原因，机器码仍是 `sandbox_not_ready`。
+fn sandbox_write(err: &ExecError) -> CodeExecError {
     CodeExecError::Sandbox(format!("写工作区失败: {err}"))
 }
 
@@ -1443,11 +1457,29 @@ impl ExecuteCode {
         let sdk_path = self.sandbox_sdk_dir();
 
         // 3. 执行前快照（产物对比的基线）。
-        let root = self.workspace_root.clone();
-        let before = tokio::task::spawn_blocking(move || snapshot_workspace(&root))
-            .await
-            .map_err(|err| CodeExecError::Sandbox(format!("产物快照任务失败: {err}")))?
-            .map_err(|err| sandbox_io(&err))?;
+        //
+        // 远端 provider 的宿主工作区不是沙箱视角：宿主快照永远看不到脚本在沙箱里写的
+        // 文件。执行面能把宿主工作区映射到别处（daytona / ssh）就说明是远端；v1 不做
+        // 伪造，产物清单直接为空（docs/contracts/ptc.md §6）。local / docker
+        // （bind mount）仍然用宿主快照。
+        let remote_workspace = self.server.map_path(&self.workspace_root).is_some();
+        if remote_workspace {
+            tracing::debug!(
+                workspace = %self.workspace_root.display(),
+                "PTC 运行在远端执行面：v1 不采集产物清单"
+            );
+        }
+        let before = if remote_workspace {
+            None
+        } else {
+            let root = self.workspace_root.clone();
+            Some(
+                tokio::task::spawn_blocking(move || snapshot_workspace(&root))
+                    .await
+                    .map_err(|err| CodeExecError::Sandbox(format!("产物快照任务失败: {err}")))?
+                    .map_err(|err| sandbox_io(&err))?,
+            )
+        };
 
         // 4. 账本登记（失败只记日志：账本不该把一次运行变成失败）。
         if let Some(runs) = &self.runs {
@@ -1470,13 +1502,18 @@ impl ExecuteCode {
         let rpc = bridge.as_ref().map(|bridge| (bridge.url(), bridge.token()));
 
         // 6. 执行。
-        let env = build_env(
+        let mut env = build_env(
             &self.sandbox_workspace,
             &sdk_path,
             &capabilities,
             rpc,
             args.env.as_ref(),
         );
+        // 配了对外基址时把它也交给脚本：`_call_control_plane` 的 URLError 提示据此
+        // 判断"这是远端部署"（issue #156）。地址与 `ROOSTBOT_RPC_URL` 同源，不是秘密。
+        if let Some(base_url) = self.public_base_url() {
+            env.push((PUBLIC_BASE_URL_ENV.to_owned(), base_url));
+        }
         let policy = if capabilities.allows_write() {
             SandboxPolicy::WorkspaceWrite {
                 writable_roots: vec![self.sandbox_workspace.clone()],
@@ -1503,8 +1540,11 @@ impl ExecuteCode {
         let duration_ms = started.elapsed().as_millis() as u64;
 
         // 7. 产物对比。
-        let (mut artifacts, artifacts_truncated, artifacts_bytes) =
-            self.artifacts_before_after(before).await?;
+        let (mut artifacts, artifacts_truncated, artifacts_bytes) = match before {
+            Some(before) => self.artifacts_before_after(before).await?,
+            // 远端执行面：v1 不做产物回传（见模块文档与 docs/contracts/ptc.md §6）。
+            None => (Vec::new(), false, 0),
+        };
 
         let (status, exit_code, killed, stdout, stderr) = match outcome {
             RunOutcome::Finished(result) => (
@@ -1546,6 +1586,8 @@ impl ExecuteCode {
         if let Some(reason) = capability_violation(&stderr) {
             return Err(CodeExecError::CapabilityDenied(reason));
         }
+        // 远端 v1 的产物清单恒为空 → 进程外兜底只在 local / docker 生效；进程内
+        // sitecustomize 守卫仍是主拦截（docs/contracts/ptc.md §6）。
         if !capabilities.allows_write() && !artifacts.is_empty() {
             let names: Vec<&str> = artifacts.iter().map(|item| item.path.as_str()).collect();
             return Err(CodeExecError::CapabilityDenied(format!(
@@ -1792,7 +1834,12 @@ def _call_control_plane(tool, args):
         # 主 HTTP 路由用状态码表达"通道层拒绝"（401/403/429），体与回环桥同形。
         payload = _rpc_error_payload(error)
     except urllib.error.URLError as error:
-        raise RuntimeError("控制面 RPC 失败: " + str(error)) from error
+        # 部署配了对外基址 = 远端沙箱（daytona）：连不上大概率是沙箱出网被白名单挡了
+        # （issue #156）。本地 / 同宿主执行面也适用，但只加一句提示，不改失败语义。
+        hint = ""
+        if os.environ.get("ROOSTBOT_PUBLIC_BASE_URL"):
+            hint = "；远端沙箱可能受 Daytona 网络白名单限制，见 docs/design/sandbox-providers.md"
+        raise RuntimeError("控制面 RPC 失败: " + str(error) + hint) from error
     if not payload.get("ok"):
         detail = payload.get("error") or {}
         raise RuntimeError(str(detail.get("code", "rpc_error")) + ": " + str(detail.get("message", "")))
@@ -2046,6 +2093,69 @@ _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 # （`ROOSTBOT_PTC_NET_CAPABILITIES`）与沙箱策略里，进程内只做"声明过没有"。
 _HAS_NET = any(part.startswith("net:") for part in _CAPABILITIES)
 
+# 控制面回连端点（issue #151）：RPC 回连是控制面通道，**不是**用户声明的网络能力。
+# 远端基址（隧道 / 公网域名）不在 `_LOOPBACK` 里；而且 `socket.connect` 审计事件
+# 看到的是**解析后的 IP**，所以按 (host, port) 匹配域名，并把该域名解析出的地址
+# 也认作控制面（同 host / 同 IP 的其它端口仍然受限）。`ROOSTBOT_RPC_URL` 缺省或
+# 解析不了时 `_RPC_ENDPOINT` 为 None，守卫行为与以前完全一致。
+_RPC_PARSED = False
+_RPC_ENDPOINT = None
+_RPC_PEERS = None
+
+
+def _rpc_endpoint():
+    """本次运行的控制面 RPC 端点 `(host, port)`；没有可解析的回连地址就 None。"""
+    global _RPC_PARSED, _RPC_ENDPOINT
+    if _RPC_PARSED:
+        return _RPC_ENDPOINT
+    _RPC_PARSED = True
+    raw = os.environ.get("ROOSTBOT_RPC_URL") or ""
+    if not raw:
+        return None
+    try:
+        import urllib.parse
+        parts = urllib.parse.urlsplit(raw)
+        host = parts.hostname
+        port = parts.port
+        if port is None:
+            port = {"http": 80, "https": 443}.get((parts.scheme or "").lower())
+        if host and port:
+            _RPC_ENDPOINT = (host.lower(), port)
+    except (ImportError, ValueError):
+        _RPC_ENDPOINT = None
+    return _RPC_ENDPOINT
+
+
+def _rpc_peers():
+    """控制面域名解析出的地址（只增不减）：审计事件里看到的是 IP。"""
+    global _RPC_PEERS
+    endpoint = _rpc_endpoint()
+    if not endpoint:
+        return frozenset()
+    try:
+        import socket
+        infos = socket.getaddrinfo(endpoint[0], endpoint[1], type=socket.SOCK_STREAM)
+    except OSError:
+        # DNS 暂时不通：保留上次的缓存（没有就空），下一次连接再试。
+        return _RPC_PEERS or frozenset()
+    resolved = frozenset(item[4][0].lower() for item in infos if item[4])
+    _RPC_PEERS = resolved if _RPC_PEERS is None else (_RPC_PEERS | resolved)
+    return _RPC_PEERS
+
+
+def _is_control_plane_rpc(host, port):
+    """`host:port` 是不是本次运行的控制面回连端点。"""
+    endpoint = _rpc_endpoint()
+    if not endpoint or port != endpoint[1]:
+        return False
+    target = host.lower()
+    if target == endpoint[0]:
+        return True
+    if _RPC_PEERS is not None and target in _RPC_PEERS:
+        return True
+    # 审计事件给的是**解析后的 IP**；重新解析一次也能兜住 DNS 轮换 / 多 A 记录。
+    return target in _rpc_peers()
+
 
 def _deny(reason):
     sys.stderr.write("\n" + _SENTINEL + ": " + reason + "\n")
@@ -2072,8 +2182,12 @@ def _guard(event, args):
     if event == "socket.connect" and len(args) >= 2:
         address = args[1]
         host = address[0] if isinstance(address, tuple) and address else None
-        if host not in _LOOPBACK and not _HAS_NET:
-            _deny("本次运行没有声明 net:<name> 能力（只有本机控制面 RPC 可以连）")
+        port = address[1] if isinstance(address, tuple) and len(address) >= 2 else None
+        if host in _LOOPBACK or _HAS_NET:
+            return
+        if isinstance(host, str) and _is_control_plane_rpc(host, port):
+            return
+        _deny("本次运行没有声明 net:<name> 能力（只有控制面 RPC 通道可以连）")
 
 
 sys.addaudithook(_guard)
@@ -2189,11 +2303,18 @@ mod tests {
 
         async fn write_file(
             &self,
-            _path: &str,
-            _contents: &str,
+            path: &str,
+            contents: &str,
             _policy: &SandboxPolicy,
         ) -> Result<(), ExecError> {
-            Err(ExecError::Unavailable("测试不写文件".to_owned()))
+            // 本地语义：执行面路径就是宿主路径（fixture 根目录）。
+            let path = std::path::Path::new(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| ExecError::Unavailable(format!("建目录失败: {err}")))?;
+            }
+            std::fs::write(path, contents)
+                .map_err(|err| ExecError::Unavailable(format!("写文件失败: {err}")))
         }
 
         async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
@@ -2250,11 +2371,98 @@ mod tests {
 
         async fn write_file(
             &self,
-            _path: &str,
-            _contents: &str,
+            path: &str,
+            contents: &str,
             _policy: &SandboxPolicy,
         ) -> Result<(), ExecError> {
-            Err(ExecError::Unavailable("测试不写文件".to_owned()))
+            // 本地语义：执行面路径就是宿主路径，真写到磁盘（python 进程要能读到）。
+            let path = std::path::Path::new(path);
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|err| ExecError::Unavailable(format!("建目录失败: {err}")))?;
+            }
+            tokio::fs::write(path, contents)
+                .await
+                .map_err(|err| ExecError::Unavailable(format!("写文件失败: {err}")))
+        }
+
+        async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
+            Err(ExecError::Unavailable("测试不列目录".to_owned()))
+        }
+    }
+
+    /// 假远端执行器：`host_root` → `sandbox_root` 的映射与 daytona / ssh 同语义。
+    ///
+    /// 写入的是**沙箱路径**（记录在案），宿主目录一个字节都不落——这正是远端
+    /// provider 的行为，也是 issue #158 的回归点。
+    #[derive(Debug)]
+    struct FakeRemote {
+        host_root: PathBuf,
+        sandbox_root: String,
+        writes: Mutex<Vec<(String, String)>>,
+        requests: Mutex<Vec<ExecRequest>>,
+    }
+
+    impl FakeRemote {
+        fn new(host_root: &Path, sandbox_root: impl Into<String>) -> Arc<Self> {
+            Arc::new(Self {
+                host_root: host_root.to_path_buf(),
+                sandbox_root: sandbox_root.into(),
+                writes: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn writes(&self) -> Vec<(String, String)> {
+            self.writes.lock().unwrap().clone()
+        }
+
+        fn requests(&self) -> Vec<ExecRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ExecServer for FakeRemote {
+        fn map_path(&self, host: &Path) -> Option<String> {
+            let relative = host.strip_prefix(&self.host_root).ok()?;
+            Some(sandbox_join(
+                &self.sandbox_root,
+                &relative.to_string_lossy(),
+            ))
+        }
+
+        async fn exec(&self, request: ExecRequest) -> Result<ExecResult, ExecError> {
+            self.requests.lock().unwrap().push(request);
+            Ok(ExecResult {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+                denial: None,
+            })
+        }
+
+        async fn read_file(
+            &self,
+            _path: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<String, ExecError> {
+            Err(ExecError::Unavailable("测试不读文件".to_owned()))
+        }
+
+        async fn write_file(
+            &self,
+            path: &str,
+            contents: &str,
+            _policy: &SandboxPolicy,
+        ) -> Result<(), ExecError> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), contents.to_owned()));
+            Ok(())
         }
 
         async fn list(&self, _path: &str) -> Result<Vec<roostbot_exec::FileInfo>, ExecError> {
@@ -2306,6 +2514,17 @@ mod tests {
         )
         .with_runs(Arc::clone(&fixture.runs) as Arc<dyn PtcRunStore>)
         .with_ceiling(CapabilitySet::deployment_ceiling())
+    }
+
+    /// 远端语义的实例：宿主根与沙箱根不是同一个路径（daytona / ssh）。
+    fn remote_tool(
+        server: Arc<dyn ExecServer>,
+        fixture: &Fixture,
+        sandbox_root: &str,
+    ) -> ExecuteCode {
+        ExecuteCode::new(server, fixture.root.clone(), sandbox_root)
+            .with_runs(Arc::clone(&fixture.runs) as Arc<dyn PtcRunStore>)
+            .with_ceiling(CapabilitySet::deployment_ceiling())
     }
 
     fn parse(output: &ToolOutput) -> Value {
@@ -2685,6 +2904,87 @@ print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
         );
     }
 
+    /// issue #158：远端执行面下，code.py / SDK / sitecustomize / MPL 目录都经
+    /// `ExecServer::write_file` 写成**沙箱路径**；argv / cwd / env 用同一份映射推导。
+    /// 控制面宿主目录不该出现任何 PTC 文件——那正是远端沙箱找不到 code.py 的根因。
+    #[tokio::test]
+    async fn remote_execution_surface_writes_the_mapped_paths_that_argv_uses() {
+        let fixture = fixture();
+        let sandbox_root = "/home/workspace/ws";
+        let host_root = fixture.root.clone();
+        let fake = FakeRemote::new(&host_root, sandbox_root);
+        let exec = remote_tool(fake.clone(), &fixture, sandbox_root);
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": "print(1 + 1)" }))
+                .await
+                .expect("远端执行面下应执行成功"),
+        );
+
+        let run_id = body["run_id"].as_str().unwrap();
+        let code_path = format!("{sandbox_root}/.roostbot/runs/{run_id}/code.py");
+        let sdk_dir = format!("{sandbox_root}/.roostbot/sdk");
+        let writes = fake.writes();
+        let written: Vec<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
+        assert!(written.contains(&code_path.as_str()), "{written:?}");
+        assert_eq!(
+            writes
+                .iter()
+                .find(|(path, _)| path == &code_path)
+                .map(|(_, contents)| contents.as_str()),
+            Some("print(1 + 1)")
+        );
+        let sdk_module = format!("{sdk_dir}/roostbot_tools.py");
+        let sitecustomize = format!("{sdk_dir}/sitecustomize.py");
+        let mpl_keep = format!("{sandbox_root}/.roostbot/mpl/.keep");
+        assert!(written.contains(&sdk_module.as_str()), "{written:?}");
+        assert!(written.contains(&sitecustomize.as_str()), "{written:?}");
+        assert!(
+            written.contains(&mpl_keep.as_str()),
+            "MPLCONFIGDIR 目录也要经执行面建出来: {written:?}"
+        );
+
+        // argv / cwd / env 与写入用的是同一份映射。
+        let request = &fake.requests()[0];
+        assert_eq!(
+            request.command.last().map(String::as_str),
+            Some(code_path.as_str())
+        );
+        assert_eq!(request.cwd.as_deref(), Some(sandbox_root));
+        assert!(
+            request.command[4].contains(&sdk_dir),
+            "{}",
+            request.command[4]
+        );
+        let home = request
+            .env
+            .iter()
+            .find(|(key, _)| key == "HOME")
+            .expect("HOME");
+        assert_eq!(home.1, sandbox_root);
+        let mpl = request
+            .env
+            .iter()
+            .find(|(key, _)| key == "MPLCONFIGDIR")
+            .expect("MPLCONFIGDIR");
+        assert_eq!(mpl.1, format!("{sandbox_root}/.roostbot/mpl"));
+
+        // 写入路径 = 宿主路径映射后的路径（与 argv 一致）。
+        let host_code = host_root.join(RUNS_DIR).join(run_id).join("code.py");
+        assert_eq!(fake.map_path(&host_code), Some(code_path));
+
+        // 远端 v1 不伪造产物清单（docs/contracts/ptc.md §6）。
+        assert_eq!(body["artifacts"].as_array().unwrap().len(), 0);
+        assert_eq!(body["artifacts_bytes"], 0);
+
+        // 控制面宿主上不该有 PTC 文件：文件全在"沙箱"侧。
+        assert!(
+            !host_root.join(STATE_DIR).exists(),
+            "控制面宿主不该有 .roostbot"
+        );
+        assert!(!host_root.join(RUNS_DIR).exists());
+    }
+
     // ------------------------------------------------------------ SDK
 
     fn registry_with(names: &[&str]) -> ToolRegistry {
@@ -2919,6 +3219,108 @@ print(f"rows={rows} total={total:.1f} mean={total / rows:.3f}")
         assert!(sdk.exists());
     }
 
+    /// issue #156：`_call_control_plane` 的 `URLError` 分支——配了对外基址才追加
+    /// 「远端沙箱可能受 Daytona 网络白名单限制」这句提示，失败类型不变。
+    #[test]
+    fn sdk_rpc_url_error_hints_at_the_daytona_allowlist_when_a_base_url_is_configured() {
+        if skip_without_python(
+            "sdk_rpc_url_error_hints_at_the_daytona_allowlist_when_a_base_url_is_configured",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("临时目录");
+        let sdk = render_sdk(
+            &registry_with(&["read_file"]).surface(),
+            &CapabilitySet::read_only(),
+        );
+        std::fs::write(dir.path().join("roostbot_tools.py"), sdk).expect("写 SDK");
+        let sdk_path = serde_json::to_string(&dir.path().to_string_lossy().into_owned())
+            .expect("SDK 路径字面量");
+        let probe = format!(
+            r#"
+import sys
+sys.path.insert(0, {sdk_path})
+import roostbot_tools
+
+try:
+    roostbot_tools._call_control_plane("read_file", {{"path": "x.txt"}})
+except RuntimeError as error:
+    print(str(error))
+else:
+    raise SystemExit("应当抛 RuntimeError")
+"#
+        );
+        let base = vec![
+            (
+                RPC_URL_ENV.to_owned(),
+                "http://127.0.0.1:1/api/v1/ptc/call".to_owned(),
+            ),
+            (RPC_TOKEN_ENV.to_owned(), "token".to_owned()),
+            (RPC_REACHABLE_ENV.to_owned(), "1".to_owned()),
+            // macOS 的 urllib 会读系统代理（_scproxy），把 127.0.0.1:1 也代理走；
+            // env_clear 之后显式 no_proxy，保证这里测的是"连接被拒"的 URLError。
+            ("no_proxy".to_owned(), "*".to_owned()),
+            ("NO_PROXY".to_owned(), "*".to_owned()),
+        ];
+
+        // 没配对外基址：只有原来的失败信息。
+        let output = run_python_probe(&base, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("控制面 RPC 失败"), "{text}");
+        assert!(!text.contains("网络白名单"), "没有基址时不该提示: {text}");
+
+        // 配了 = 远端部署：追加白名单提示（文案钉死，文档路径可点）。
+        let mut with_base = base;
+        with_base.push((
+            PUBLIC_BASE_URL_ENV.to_owned(),
+            "https://ptc.example.test".to_owned(),
+        ));
+        let output = run_python_probe(&with_base, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("控制面 RPC 失败"), "{text}");
+        assert!(
+            text.contains("远端沙箱可能受 Daytona 网络白名单限制"),
+            "{text}"
+        );
+        assert!(text.contains("docs/design/sandbox-providers.md"), "{text}");
+    }
+
+    /// issue #156：配了对外基址时把它交进沙箱 env（上面那条提示的判定条件）。
+    #[tokio::test]
+    async fn run_exports_the_public_base_url_into_the_sandbox_env() {
+        let fixture = fixture();
+        let fake = FakeExec::ok(&fixture.root);
+        let exec = tool(fake.clone(), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface())
+            .with_rpc_transport(RpcTransport::Remote)
+            .with_rpc_base_url("https://ptc.example.test");
+        exec.call(&ctx(), json!({ "code": "print(1)" }))
+            .await
+            .unwrap();
+
+        let request = fake.requests().pop().expect("一次 exec");
+        let env: std::collections::BTreeMap<String, String> = request.env.into_iter().collect();
+        assert_eq!(
+            env.get(PUBLIC_BASE_URL_ENV).map(String::as_str),
+            Some("https://ptc.example.test")
+        );
+        assert_eq!(
+            env.get(RPC_URL_ENV).map(String::as_str),
+            Some("https://ptc.example.test/api/v1/ptc/call"),
+            "回连地址仍由基址拼出（提示与实际请求同源）"
+        );
+    }
+
     /// 脚本里 `from roostbot_tools import read_file` 真的可用（真实 python）。
     #[tokio::test]
     async fn sdk_local_file_tools_are_importable_and_usable() {
@@ -3144,5 +3546,229 @@ write_file("out.txt", "x")
             source.contains("isinstance(target, int)"),
             "把 pipe fd 的 open 当写文件会禁掉所有 stdio MCP 子进程"
         );
+    }
+
+    /// #151：远端 RPC 基址不在 `_LOOPBACK` 里，但它是**控制面通道**、不是用户网络能力，
+    /// 没声明 `net:<name>` 也必须放行。
+    #[tokio::test]
+    async fn sitecustomize_allows_the_remote_rpc_endpoint_without_net() {
+        if skip_without_python("sitecustomize_allows_the_remote_rpc_endpoint_without_net") {
+            return;
+        }
+        let fixture = fixture();
+        // `192.0.2.1` 是 TEST-NET-1（不会被真路由）：连接失败无所谓，只要不是
+        // 进程内守卫拒绝——守卫在 connect 系统调用之前触发。
+        let exec = tool(Arc::new(HostExec), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface())
+            .with_rpc_base_url("http://192.0.2.1:8443");
+        let code = r#"
+import socket
+try:
+    socket.create_connection(("192.0.2.1", 8443), timeout=0.25).close()
+except OSError:
+    pass
+print("allowed")
+"#;
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": code }))
+                .await
+                .expect("控制面 RPC 回连不应被能力守卫拒绝"),
+        );
+        assert_eq!(body["exit_code"], 0, "{body}");
+        assert!(
+            body["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("allowed"),
+            "{body}"
+        );
+    }
+
+    /// #151：只放行控制面端点的 (host, port)。同 host 其它端口、其它公网 host
+    /// 在没声明 `net:<name>` 时仍然 `capability_denied`。
+    #[tokio::test]
+    async fn sitecustomize_still_denies_non_rpc_targets() {
+        if skip_without_python("sitecustomize_still_denies_non_rpc_targets") {
+            return;
+        }
+        let fixture = fixture();
+        let exec = tool(Arc::new(HostExec), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface())
+            .with_rpc_base_url("http://192.0.2.1:8443");
+        for (label, host, port) in [
+            ("同 host 其它端口", "192.0.2.1", 8444),
+            ("其它公网 host", "198.51.100.7", 8443),
+        ] {
+            let host = serde_json::to_string(host).expect("host 字面量");
+            let code = format!(
+                "import socket\nsocket.create_connection(({host}, {port}), timeout=0.25)\n"
+            );
+            let err = exec
+                .call(&ctx(), json!({ "code": code }))
+                .await
+                .expect_err(label);
+            assert!(
+                err.to_string().contains("capability_denied"),
+                "{label}: {err}"
+            );
+        }
+    }
+
+    /// 回归：没配远端基址时仍是回环桥，脚本连它必须照旧放行。
+    #[tokio::test]
+    async fn sitecustomize_still_allows_the_loopback_bridge() {
+        if skip_without_python("sitecustomize_still_allows_the_loopback_bridge") {
+            return;
+        }
+        let fixture = fixture();
+        let exec = tool(Arc::new(HostExec), &fixture)
+            .with_surface(registry_with(&["read_file"]).surface());
+        let code = r#"
+import os, socket, urllib.parse
+
+parts = urllib.parse.urlsplit(os.environ["ROOSTBOT_RPC_URL"])
+with socket.create_connection((parts.hostname, parts.port), timeout=5):
+    pass
+print("loopback-ok")
+"#;
+        let body = parse(
+            &exec
+                .call(&ctx(), json!({ "code": code }))
+                .await
+                .expect("回环桥回连应放行"),
+        );
+        assert_eq!(body["exit_code"], 0, "{body}");
+        assert!(
+            body["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("loopback-ok"),
+            "{body}"
+        );
+    }
+
+    fn run_python_probe(env: &[(String, String)], probe: &str) -> std::process::Output {
+        let mut command = std::process::Command::new(PYTHON);
+        command.args(["-I", "-B", "-c", probe]).env_clear();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().expect("启动 python probe")
+    }
+
+    /// 守卫的判定细节（离线）：`socket.connect` 审计事件在**解析之后**给的是 IP，
+    /// 所以端点要按 (host, port) 匹配，并把域名解析出的地址也认作控制面。
+    #[test]
+    fn sitecustomize_rpc_guard_matches_host_port_and_resolved_peers() {
+        if skip_without_python("sitecustomize_rpc_guard_matches_host_port_and_resolved_peers") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("临时目录");
+        let script = dir.path().join("sitecustomize.py");
+        std::fs::write(&script, sitecustomize_source()).expect("写 sitecustomize");
+        let path = serde_json::to_string(&script.to_string_lossy().into_owned()).expect("路径");
+
+        let probe = format!(
+            r#"
+import contextlib, io, runpy, socket
+
+ns = runpy.run_path({path}, run_name="__roostbot_sitecustomize_probe__")
+# runpy 的命名空间与函数 globals 是同一份；直接问探针命名空间里的实现。
+assert ns["_rpc_endpoint"]() == ("ptc.example.test", 9443), ns["_rpc_endpoint"]()
+
+# 离线：假装域名解析到 TEST-NET-3 的地址（真 DNS 是解释器的事）。
+# 第二次解析换一个 IP，顺便钉住 DNS 轮换 / 多 A 记录也能放行。
+answers = iter(["203.0.113.9", "203.0.113.10"])
+socket.getaddrinfo = lambda *args, **kwargs: [
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers, "203.0.113.10"), 9443)),
+]
+guard = ns["_guard"]
+
+
+def allowed(target):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            guard("socket.connect", (None, target))
+    except PermissionError:
+        return False
+    return True
+
+
+assert allowed(("ptc.example.test", 9443)), "控制面域名应放行"
+assert allowed(("203.0.113.9", 9443)), "控制面域名解析出的 IP 应放行"
+assert allowed(("203.0.113.10", 9443)), "DNS 轮换后的新 IP 也应放行"
+assert not allowed(("ptc.example.test", 443)), "同域名其它端口仍要拒绝"
+assert not allowed(("203.0.113.9", 443)), "同地址其它端口仍要拒绝"
+assert not allowed(("198.51.100.7", 9443)), "其它公网 host 仍要拒绝"
+assert allowed(("127.0.0.1", 1))
+assert allowed(("::1", 1))
+print("guard-ok")
+"#
+        );
+        let env = build_env(
+            &dir.path().to_string_lossy(),
+            &dir.path().join("sdk").to_string_lossy(),
+            &CapabilitySet::read_only(),
+            Some(("https://ptc.example.test:9443/api/v1/ptc/call", "token")),
+            None,
+        );
+        let output = run_python_probe(&env, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "guard-ok");
+    }
+
+    /// `ROOSTBOT_RPC_URL` 缺省（没有回连通道）时，守卫行为与之前完全一致。
+    #[test]
+    fn sitecustomize_without_rpc_url_keeps_the_old_guard() {
+        if skip_without_python("sitecustomize_without_rpc_url_keeps_the_old_guard") {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("临时目录");
+        let script = dir.path().join("sitecustomize.py");
+        std::fs::write(&script, sitecustomize_source()).expect("写 sitecustomize");
+        let path = serde_json::to_string(&script.to_string_lossy().into_owned()).expect("路径");
+        let probe = format!(
+            r#"
+import contextlib, io, runpy
+
+ns = runpy.run_path({path}, run_name="__roostbot_sitecustomize_probe__")
+assert ns["_rpc_endpoint"]() is None, ns["_rpc_endpoint"]()
+guard = ns["_guard"]
+
+
+def allowed(target):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            guard("socket.connect", (None, target))
+    except PermissionError:
+        return False
+    return True
+
+
+assert allowed(("127.0.0.1", 1))
+assert allowed(("localhost", 1))
+assert not allowed(("198.51.100.7", 8443))
+print("guard-ok")
+"#
+        );
+        let env = build_env(
+            &dir.path().to_string_lossy(),
+            &dir.path().join("sdk").to_string_lossy(),
+            &CapabilitySet::read_only(),
+            None,
+            None,
+        );
+        let output = run_python_probe(&env, &probe);
+        assert!(
+            output.status.success(),
+            "probe 失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "guard-ok");
     }
 }

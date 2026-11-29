@@ -12,20 +12,21 @@ use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,
     ChartAnnotationStore, CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore,
-    InboxStore, IntegrationStore, LocalBlobStore, MarketStore, McpSnapshotStore, McpStore,
-    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore,
+    InboxStore, InsightStore, IntegrationStore, LocalBlobStore, MarketStore, McpSnapshotStore,
+    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore,
     MemoryBotStore, MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore,
-    MemoryDesktopSessionStore, MemoryInboxStore, MemoryIntegrationStore, MemoryMarketStore,
-    MemoryMcpSnapshotStore, MemoryMcpStore, MemoryPluginStore, MemoryShareLinkStore,
-    MemorySkillStore, MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore,
-    MemoryUserCenterStore, MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore,
-    MemoryWorkspaceStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotMarketStore,
-    PgBotStore, PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore,
-    PgInboxStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
-    PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
-    PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
-    PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
-    UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
+    MemoryDesktopSessionStore, MemoryInboxStore, MemoryInsightStore, MemoryIntegrationStore,
+    MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryOrderStore, MemoryPluginStore,
+    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore,
+    MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore, MemoryUserStore,
+    MemoryWorkspaceFilesStore, MemoryWorkspaceStore, OrderStore, PgApprovalStore, PgArtifactStore,
+    PgAutomationStore, PgBotMarketStore, PgBotStore, PgChartAnnotationStore, PgCodeReviewStore,
+    PgComputerStore, PgDesktopSessionStore, PgInboxStore, PgInsightStore, PgIntegrationStore,
+    PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore,
+    PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore,
+    PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
+    ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore,
+    UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
@@ -35,16 +36,16 @@ use crate::artifacts::{ArtifactBlobs, ArtifactSource, DirArtifactBlobs, DirWorks
 use crate::browser::{BrowserRuntime, SandboxBrowserRuntime};
 use crate::browser_egress::BrowserEgress;
 use crate::browser_frames::{FrameCache, FrameSource};
+use crate::browser_history::BrowserHistory;
 use crate::browser_lease::ControlLease;
 use crate::browser_mcp::BrowserMcpConfig;
 use crate::cancels::Cancels;
-use crate::catalog::{
-    DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
-    ProviderModelFactory,
-};
+use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory, ProviderModelFactory};
+use crate::gateway::GrantIssuer;
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
+use crate::sec_fetch::{HttpSecFetcher, SecFetcher};
 use crate::secrets::{SecretBox, V2SecretBox, VAULT_KEY_ENV};
 
 /// 默认沙箱 provider：按环境配置构造注册表；配置坏掉时退回 docker。
@@ -93,6 +94,8 @@ pub struct Stores {
     pub bot_market: Arc<dyn BotMarketStore>,
     /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
     pub market: Arc<dyn MarketStore>,
+    /// 订单尝试账本（只读面，issue #201）。归属过滤在 SQL / 内存查询里。
+    pub order: Arc<dyn OrderStore>,
     /// 记忆（挂载点后端；DiskMemoryStore，两种模式同一个实现）。
     pub memory: Arc<dyn MemoryStore>,
     /// 技能（用户级与工作区级）。
@@ -130,6 +133,8 @@ pub struct Stores {
     /// 与 `thread` 分开放：历史真相在 items，收件箱只是"还没进入历史"的暂存，
     /// 两者的生命周期与清理规则不同（收件箱行会被取消 / 消费掉）。
     pub inbox: Arc<dyn InboxStore>,
+    /// 每日市场洞察（#202）：按用户缓存当日生成结果，幂等键在唯一索引上。
+    pub insight: Arc<dyn InsightStore>,
 }
 
 impl Stores {
@@ -157,6 +162,7 @@ impl Stores {
                 bots: Arc::new(PgBotStore::new(pool.clone())),
                 bot_market: Arc::new(PgBotMarketStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
+                order: Arc::new(PgOrderStore::new(pool.clone())),
                 share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
                 integrations: Arc::new(PgIntegrationStore::new(pool.clone())),
                 memory: memory.clone(),
@@ -169,6 +175,7 @@ impl Stores {
                 chart_annotations: Arc::new(PgChartAnnotationStore::new(pool.clone())),
                 subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
+                insight: Arc::new(PgInsightStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -185,6 +192,7 @@ impl Stores {
                 bots: Arc::new(MemoryBotStore::new()),
                 bot_market: Arc::new(MemoryBotMarketStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
+                order: Arc::new(MemoryOrderStore::new()),
                 share_links: Arc::new(MemoryShareLinkStore::new()),
                 integrations: Arc::new(MemoryIntegrationStore::new()),
                 memory,
@@ -197,6 +205,7 @@ impl Stores {
                 chart_annotations: Arc::new(MemoryChartAnnotationStore::new()),
                 subagent: Arc::new(MemorySubAgentStore::new()),
                 inbox: Arc::new(MemoryInboxStore::new()),
+                insight: Arc::new(MemoryInsightStore::new()),
             },
         }
     }
@@ -219,6 +228,11 @@ pub struct AppState {
     /// 默认是 [`V2SecretBox`]（AES-256-GCM）；生产入口显式注入同一实现，
     /// 非 dev 环境缺 `ROOSTBOT_VAULT_KEY` 时**启动失败**。接 KMS 时只换这一处。
     pub secrets: Arc<dyn SecretBox>,
+    /// 起回合时的 grant 签发（ADR 0023）。`Some` = 配置了 `ROOSTBOT_GATEWAY_URL`；
+    /// `None` = dev 的进程内路径（非 dev 由回合路径直接拒绝）。
+    ///
+    /// trait 而非常量：契约测试注入假实现，确定地数调用次数、制造"网关挂了"。
+    pub grants: Option<Arc<dyn GrantIssuer>>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
     /// 内置 MCP 目录（部署静态清单 `builtin_mcp.json`，只读）。批次 5b。
@@ -267,6 +281,11 @@ pub struct AppState {
     ///
     /// 与桌面接管**共享语义、不共享代码**（设计文档 §3.1）。
     pub browser_lease: Arc<ControlLease>,
+    /// 浏览器导航历史（进程内，工作区 → URL 栈，见 [`BrowserHistory`]）。
+    ///
+    /// Playwright MCP 没有稳定的 back / forward 动作，所以控制面记下每次成功的
+    /// `open`，把 `back` / `forward` / `reload` 翻成一个 `browser_navigate`。
+    pub browser_history: Arc<BrowserHistory>,
     /// 浏览器 MCP 的 streamable HTTP 端点（`ROOSTBOT_BROWSER_MCP_URL`）。
     ///
     /// `None` = 这个部署没配浏览器：不注册 `browser` 内置 MCP server、真实现
@@ -308,6 +327,8 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
+    /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
+    pub sec_fetcher: Arc<dyn SecFetcher>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
@@ -350,11 +371,14 @@ pub struct AppStateBuilder {
     user_center: Option<Arc<dyn UserCenterStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
+    order: Option<Arc<dyn OrderStore>>,
     /// 原生行情 provider（默认按配置构造；测试可注入假传输）。
     market_provider: Option<Arc<dyn roostbot_market::MarketProvider>>,
     integrations: Option<Arc<dyn IntegrationStore>>,
     /// 部署配置（与上面同名字段的区别见 [`AppState::integrations`]）。
     config_integrations: Option<Arc<Integrations>>,
+    /// SEC 抓取实现；默认是真实 HTTP。
+    sec_fetcher: Option<Arc<dyn SecFetcher>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -368,6 +392,8 @@ pub struct AppStateBuilder {
     artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
     workspace_blobs: Option<Arc<dyn BlobStore>>,
     secrets: Option<Arc<dyn SecretBox>>,
+    /// 网关 grant 签发；默认 `None`（dev 进程内路径 / 测试）。
+    grants: Option<Arc<dyn GrantIssuer>>,
     /// 三态：`FromEnv`（默认）/ 显式关闭 / 显式注入。
     sandbox: SandboxChoice,
     /// 桌面运行时：默认跟随沙箱来源（环境变量），测试可显式注入 / 关闭。
@@ -386,6 +412,7 @@ pub struct AppStateBuilder {
     files_meta: Option<Arc<dyn WorkspaceFilesStore>>,
     chart_annotations: Option<Arc<dyn ChartAnnotationStore>>,
     subagent: Option<Arc<dyn SubAgentStore>>,
+    insight: Option<Arc<dyn InsightStore>>,
     /// 三态：默认 disabled（no-op），server/worker 用 `with_telemetry` 注入。
     telemetry: roostbot_telemetry::Telemetry,
 }
@@ -466,6 +493,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入洞察存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_insight_store(mut self, store: Arc<dyn InsightStore>) -> Self {
+        self.insight = Some(store);
+        self
+    }
+
     #[must_use]
     pub fn with_approval_store(mut self, store: Arc<dyn ApprovalStore>) -> Self {
         self.approval = Some(store);
@@ -475,6 +509,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_market_store(mut self, store: Arc<dyn MarketStore>) -> Self {
         self.market = Some(store);
+        self
+    }
+
+    /// 显式注入订单账本（测试用内存实现 / 隔离数据）。
+    #[must_use]
+    pub fn with_order_store(mut self, store: Arc<dyn OrderStore>) -> Self {
+        self.order = Some(store);
         self
     }
 
@@ -502,6 +543,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_config_integrations(mut self, integrations: Arc<Integrations>) -> Self {
         self.config_integrations = Some(integrations);
+        self
+    }
+
+    /// 显式注入 SEC 抓取实现（契约测试离网跑成功路径）。
+    #[must_use]
+    pub fn with_sec_fetcher(mut self, fetcher: Arc<dyn SecFetcher>) -> Self {
+        self.sec_fetcher = Some(fetcher);
         self
     }
 
@@ -595,6 +643,14 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_secret_box(mut self, secrets: Arc<dyn SecretBox>) -> Self {
         self.secrets = Some(secrets);
+        self
+    }
+
+    /// 注入网关签发入口（`apps/server` 按 `ROOSTBOT_GATEWAY_URL` 构造；
+    /// 契约测试注入假实现）。
+    #[must_use]
+    pub fn with_grant_issuer(mut self, issuer: Arc<dyn GrantIssuer>) -> Self {
+        self.grants = Some(issuer);
         self
     }
 
@@ -781,6 +837,9 @@ impl AppStateBuilder {
         if let Some(store) = self.market {
             stores.market = store;
         }
+        if let Some(store) = self.order {
+            stores.order = store;
+        }
         if let Some(store) = self.integrations {
             stores.integrations = store;
         }
@@ -804,6 +863,9 @@ impl AppStateBuilder {
         }
         if let Some(store) = self.subagent {
             stores.subagent = store;
+        }
+        if let Some(store) = self.insight {
+            stores.insight = store;
         }
 
         // 桌面跟随沙箱来源：生产（FromEnv）按同一份配置构造，测试注入的 provider
@@ -895,10 +957,14 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
+            sec_fetcher: self
+                .sec_fetcher
+                .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),
             market_provider,
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
             secrets,
+            grants: self.grants,
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             builtin_mcp: self
                 .builtin_mcp
@@ -926,6 +992,7 @@ impl AppStateBuilder {
             desktop,
             browser: None,
             browser_lease: Arc::new(ControlLease::new()),
+            browser_history: Arc::new(BrowserHistory::new()),
             browser_mcp: browser_mcp.clone(),
             browser_frames: None,
             browser_egress: self
@@ -1043,9 +1110,12 @@ impl AppState {
             user_center: None,
             approval: None,
             market: None,
+            order: None,
             market_provider: None,
+            grants: None,
             integrations: None,
             config_integrations: None,
+            sec_fetcher: None,
             memory: None,
             skills: None,
             catalog: None,
@@ -1059,6 +1129,7 @@ impl AppState {
             workspace_blobs: None,
             secrets: None,
             subagent: None,
+            insight: None,
             sandbox: SandboxChoice::FromEnv,
             desktop: DesktopChoice::FollowSandbox,
             browser: BrowserChoice::FromEnv,
@@ -1229,30 +1300,20 @@ fn owner_component(owner_id: &str) -> String {
     format!("{safe}-{hex}")
 }
 
-/// 清单路径：`ROOSTBOT_MODELS_PATH` 优先，否则进程工作目录下的 `models.json`。
-fn catalog_path() -> PathBuf {
-    std::env::var(MODELS_PATH_ENV)
-        .map_or_else(|_| PathBuf::from(DEFAULT_MODELS_FILE), PathBuf::from)
-}
-
 /// 加载清单。**不因为文件缺失而启动失败**：开发模式回退到进程内 echo，
 /// 保证 `cargo run` 零配置能发消息；生产环境应始终部署 `models.json`。
+///
+/// issue #187 之后**入口不再走这里**：`apps/server` 用
+/// [`ModelCatalog::load_strict`]，坏清单（例如 `fallbacks` 指向不存在的 key）
+/// 直接启动失败。这个宽松版本只服务 `AppState::build()`（测试装配 / 零配置开发），
+/// 以及"没有清单也应该能发消息"的本地体验。
 fn load_catalog() -> ModelCatalog {
-    let path = catalog_path();
-    match ModelCatalog::load(&path) {
-        Ok(catalog) if !catalog.is_empty() => catalog,
-        Ok(_) => {
-            tracing::warn!(
-                path = %path.display(),
-                "模型清单不存在或为空；回退到进程内 echo 模型（零配置开发）"
-            );
-            ModelCatalog::dev_echo()
-        }
+    match ModelCatalog::load_strict() {
+        Ok(catalog) => catalog,
         Err(err) => {
             tracing::error!(
-                path = %path.display(),
                 error = %err,
-                "模型清单加载失败；回退到进程内 echo 模型"
+                "模型清单加载失败；回退到进程内 echo 模型（仅限开发 / 测试装配）"
             );
             ModelCatalog::dev_echo()
         }

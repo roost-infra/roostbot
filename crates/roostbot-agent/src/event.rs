@@ -147,6 +147,47 @@ pub enum AgentEvent {
         /// 摘要正文（不含包装前缀）；预算压缩为 `None`。
         summary: Option<String>,
     },
+    /// 一次**可重试的失败**（issue #122）：引擎已经用尽一轮内的模型重试，
+    /// 错误属于瞬时类（上游网络 / 429 / 5xx）。
+    ///
+    /// 发在 `RunFinished` **之前**；映射层把它变成线上 `retry` 帧，并让紧跟着的
+    /// `turn_completed` 带 `recovery: "retry"`。不可重试的失败不发这条事件。
+    Retry {
+        /// 机器可读的失败类别（目前只有 `upstream_error`）。
+        error_type: String,
+        /// 给用户看的失败说明（与 `RunFinished.error` 同源）。
+        message: String,
+        /// 是否允许客户端自动重试。
+        auto_retry: bool,
+        /// 本 turn 的第几次尝试（重试是新 turn，所以恒为 1）。
+        retry_count: u32,
+        /// 客户端自动重试预算。
+        max_retries: u32,
+    },
+    /// 模型**降级**（issue #187）：这一跳失败，本回合切到链上的下一个模型。
+    ///
+    /// 与 [`Self::Retry`] 的区别：`Retry` 是"整条链都失败、回合结束、请客户端
+    /// 重开一个 turn"；本事件是"回合没死，只是换了个模型继续跑"。所以它**不**让
+    /// `turn_completed` 带 `recovery: "retry"`，也不参与终态判断——终态只由
+    /// 整条链的最终结果决定。
+    ///
+    /// 只有**可重试**失败（429 / 5xx / 网络 / 超时）且本步还没吐过增量时才发。
+    ModelFallback {
+        /// 失败的那个模型的目录 key（主模型时就是起跑选中的 key）。
+        from_model: String,
+        /// 接手的那个模型的目录 key。
+        to_model: String,
+        /// `from_model` 是不是主模型（false = 已经降过一次了）。
+        from_is_primary: bool,
+        /// 失败原因原文，仅用于展示（`ModelError` 的 `Display`）。
+        error: String,
+        /// 在 `from_model` 上已经尝试过的次数（含首次；退避重试也算）。
+        attempts_on_from: u32,
+        /// 接手方的 provider 名（`models.json` 的 provider 段）。降级可能换一家，
+        /// 前端据此显示"这一跳谁付钱"。
+        to_provider: Option<String>,
+    },
+    /// 回合运行结束（成功 / 失败 / 取消 / 挂起）。
     RunFinished {
         status: AgentStatus,
         error: Option<String>,

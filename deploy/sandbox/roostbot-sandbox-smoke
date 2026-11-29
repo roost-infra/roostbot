@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# roostbot-sandbox 的镜像内冒烟：CI 与人工都用这一份（issue #96 验收）。
+# roostbot-sandbox 的镜像内冒烟：CI 与人工都用这一份（issue #96 验收；
+# #184 增补办公文档工具链的断言）。
 set -euo pipefail
 
 say() { printf '[sandbox-smoke] %s\n' "$*"; }
@@ -44,5 +45,158 @@ with sync_playwright() as p:
     browser.close()
 print("[sandbox-smoke] playwright chromium screenshot ok")
 PY
+
+# ---- 办公文档工具链（#184） ------------------------------------------------
+# 交付技能（pptx/docx/xlsx/pdf）靠这条链把产物渲染成图再复核版式：
+#   文档 → soffice --headless --convert-to pdf → pdftoppm → PNG。
+# 每一步都真跑，不做「能 import 就算过」的假断言。
+
+python3 - <<'PY'
+from importlib.metadata import version
+import ironcalc, pdfplumber, pptx, reportlab, PIL  # noqa: F401  导入即断言可导入
+names = ("python-pptx", "ironcalc", "pdfplumber", "reportlab", "pillow")
+print("[sandbox-smoke] office python ok: " + ", ".join(f"{n}={version(n)}" for n in names))
+PY
+
+# pdf 技能的 SKILL.md 直接把这些路径写进脚本；缺一个就是文档在骗人。
+# Carlito 是 Calibri 的度量替身——冒烟里那份 docx 用的就是 Calibri，缺了它
+# soffice 会静默换字体，PDF 的分页与 Word 就不再一致。
+for font in \
+    /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+    /usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf \
+    /usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf \
+    /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc
+do
+  [[ -s "$font" ]] || fail "缺字体 $font（pdf/docx 技能依赖的替身字体）"
+done
+say "fonts ok: dejavu / liberation / carlito / wqy-zenhei"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# pptx 技能用 pptxgenjs 造 deck，docx 技能用 docx 造 Word。真造出文件，
+# 而不是只 require 一下：全局装 + NODE_PATH 的接线错误只在这里暴露。
+cat > "$work/office.js" <<'JS'
+const fs = require("fs");
+const PptxGenJS = require("pptxgenjs");
+const { Document, Packer, Paragraph, TextRun } = require("docx");
+
+(async () => {
+  const [pptxPath, docxPath] = process.argv.slice(2);
+  const deck = new PptxGenJS();
+  deck.addSlide().addText("roostbot sandbox", { x: 1, y: 1, w: 6, h: 1, fontSize: 28 });
+  await deck.writeFile({ fileName: pptxPath });
+
+  const buffer = await Packer.toBuffer(
+    new Document({
+      sections: [
+        { children: [new Paragraph({ children: [new TextRun("roostbot sandbox")] })] },
+      ],
+    }),
+  );
+  fs.writeFileSync(docxPath, buffer);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+JS
+node "$work/office.js" "$work/gen.pptx" "$work/gen.docx" \
+  || fail "node 生成 pptx/docx 失败（pptxgenjs / docx）"
+for f in "$work/gen.pptx" "$work/gen.docx"; do
+  [[ -s "$f" ]] || fail "node 没能生成 $(basename "$f")"
+  [[ "$(head -c 2 "$f")" == "PK" ]] || fail "$(basename "$f") 不是 OOXML(zip)"
+done
+say "node office libs ok: pptxgenjs 造 pptx + docx 造 docx"
+
+command -v soffice >/dev/null || fail "缺 soffice"
+command -v pdftoppm >/dev/null || fail "缺 pdftoppm（poppler-utils）"
+command -v pdfinfo >/dev/null || fail "缺 pdfinfo（poppler-utils）"
+say "soffice: $(soffice --version 2>&1 | head -1)"
+
+# 真做一次 docx → pdf：render.py 的入口，也是 xlsx recalc 的回退引擎。
+# 字体用 Calibri/Carlito 与中文各一行——字体替身缺失时字宽错、分页错，
+# 而「渲染后看」正是这套技能的验收方式。
+python3 - "$work" <<'PY'
+import sys
+
+import docx
+from docx.shared import Inches
+
+work = sys.argv[1]
+doc = docx.Document()
+doc.styles["Normal"].font.name = "Calibri"
+sec = doc.sections[0]
+sec.left_margin = sec.right_margin = Inches(1)
+doc.add_heading("roostbot sandbox office smoke", 0)
+doc.add_paragraph("Calibri metrics, an accented cafe, and a CJK line 中文换行与字宽。")
+doc.save(f"{work}/smoke.docx")
+print("[sandbox-smoke] python-docx wrote smoke.docx")
+PY
+
+# -env:UserInstallation：把 profile 钉在临时目录，避免 HOME 里的残留 profile
+# 让 CI 的第二次运行与第一次不同（技能里的 render.py 也是这么调的）。
+mkdir -p "$work/pdf"
+soffice -env:UserInstallation="file://$work/profile" --headless --norestore --nologo \
+  --convert-to pdf --outdir "$work/pdf" "$work/smoke.docx" \
+  || fail "soffice --headless --convert-to pdf 失败（docx→pdf）"
+[[ -s "$work/pdf/smoke.pdf" ]] || fail "soffice 没产出 smoke.pdf"
+[[ "$(head -c 5 "$work/pdf/smoke.pdf")" == "%PDF-" ]] || fail "smoke.pdf 不是 PDF"
+pages=$(pdfinfo "$work/pdf/smoke.pdf" | awk '/^Pages:/ {print $2}')
+[[ "${pages:-0}" -ge 1 ]] || fail "smoke.pdf 页数异常：${pages:-<空>}"
+pdftoppm -r 72 -png -f 1 -l 1 "$work/pdf/smoke.pdf" "$work/pdf/page" \
+  || fail "pdftoppm 渲染 PDF 失败"
+page_png=$(find "$work/pdf" -maxdepth 1 -name 'page*.png' -print -quit)
+[[ -n "$page_png" && -s "$page_png" ]] || fail "pdftoppm 没产出 PNG"
+[[ "$(head -c 4 "$page_png" | od -An -tx1 | tr -d ' \n')" == "89504e47" ]] || fail "渲染结果不是 PNG"
+say "soffice docx→pdf→png ok（${pages} 页）"
+
+# xlsx 技能的首选重算引擎：ironcalc 必须真能算，不能只是 import 得动。
+python3 - <<'PY'
+import ironcalc
+
+model = ironcalc.UserModel("smoke")
+model.set_user_input(0, 1, 1, "=1+2")
+model.set_user_input(0, 2, 1, "=SUM(A1, 39)")
+got = (model.get_formatted_cell_value(0, 1, 1), model.get_formatted_cell_value(0, 2, 1))
+if got != ("3", "42"):
+    raise SystemExit(f"[sandbox-smoke] FAIL: ironcalc 算错了，得到 {got}，期望 ('3', '42')")
+print("[sandbox-smoke] ironcalc evaluates formulas ok")
+PY
+
+# interactive-dashboard 技能的 FastAPI tier：沙箱里直接跑 uvicorn 服务，
+# 由 get_preview_url 暴露。真起一次 8050，不只看 import —— 端口占用、缺
+# uvicorn[standard] 的 uvloop/httptools、ASGI app 载入失败都只在这里暴露。
+say "fastapi: $(python3 -c 'import fastapi; print(fastapi.__version__)') uvicorn: $(python3 -c 'import uvicorn; print(uvicorn.__version__)')"
+cat > "$work/dash_app.py" <<'PY'
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+app = FastAPI()
+
+
+@app.head("/")
+async def liveness():
+    return JSONResponse({"status": "ok"})
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+PY
+# --app-dir 让 $! 直接就是 uvicorn 的 pid（不用 cd 到子 shell 里，否则 kill 的
+# 是那层 shell，uvicorn 会成为孤儿继续占着 8050）。
+python3 -m uvicorn --app-dir "$work" dash_app:app \
+  --host 127.0.0.1 --port 8050 --log-level warning \
+  >"$work/uvicorn.log" 2>&1 &
+uvicorn_pid=$!
+ready=""
+for _ in $(seq 1 20); do
+  if curl -sf http://127.0.0.1:8050/healthz >/dev/null 2>&1; then ready=yes; break; fi
+  sleep 1
+done
+kill "$uvicorn_pid" 2>/dev/null || true
+wait "$uvicorn_pid" 2>/dev/null || true
+[[ -n "$ready" ]] || { cat "$work/uvicorn.log" >&2; fail "uvicorn 没能在 8050 上起服务（FastAPI tier 不可用）"; }
+say "fastapi + uvicorn serves on 8050 ok"
 
 say "all checks passed"

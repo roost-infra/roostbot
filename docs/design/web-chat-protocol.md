@@ -1,15 +1,15 @@
 # 对话页协议适配（我们 → dsalpha 前端）
 
 > 前端是 dsalpha `web/` 的 fork，它的对话页状态机消费的是一套**命名 SSE 事件**。
-> 我们的后端发 **typed Frame**（7 个通知类型 + ItemKind 变体）。
+> 我们的后端发 **typed Frame**（8 个通知类型 + ItemKind 变体）。
 > 这一层是**唯一需要改前端状态投影**的地方，放在 `apps/web/src/lib/roostbot/`。
 
 ## 我们的出口
 
 ```rust
 // crates/roostbot-protocol/src/notification.rs
-TurnStarted · ItemStarted · ItemDelta · ItemUpdated · ItemCompleted
-InboxSpliced · TurnCompleted
+TurnStarted · Heartbeat · ItemStarted · ItemDelta · ItemUpdated · ItemCompleted
+InboxSpliced · Retry · TurnCompleted
 ```
 
 `ItemKind`：`UserMessage` / `AgentMessage` / `Reasoning` / `ToolCall` / `ToolResult` /
@@ -35,11 +35,23 @@ InboxSpliced · TurnCompleted
 | `steering_delivered` | `InboxSpliced`（steered）| 直接映射 |
 | `workflow_status` | `ItemKind::SubAgentResult` | 部分映射 |
 | `finish` | `TurnCompleted` | 直接映射 |
-| `model_retry` / `model_fallback` | 引擎有重试，但**不发事件** | 暂不发（UI 默认展示）|
+| `model_fallback` | `model_fallback`（瞬时帧）| issue #187：主模型失败后切链 |
+| `model_retry` | 无（我们发的是 `retry`，回合已结束）| 语义不同，见 ADR 0023 / 0031 |
 | `task_steering_accepted` | 子代理没有 steering | 恒不发 |
 | `provenance` | 我们没有 provenance 记录 | 恒不发 |
 
-**13 直接映射 · 3 合成 · 3 不发（UI 自动降级）。**
+**13 直接映射 · 1 瞬时帧 · 3 合成 · 2 不发（UI 自动降级）。**
+
+`model_fallback` 是**回合内**的事实（issue #187 / ADR 0031）：帧形状与前端
+`ModelFallbackEvent`（`apps/web/src/types/sse.ts`）逐字对齐，字段为
+`from_model` / `to_model` / `from_is_primary` / `error` / `attempts_on_from` /
+`to_provider`。它**不**落 item、不改变终态——`turn_completed` 的 `status` 与
+`recovery` 只由整条降级链的最终结果决定。
+
+已知限制：随包的 Web 项目器（`apps/web/src/lib/roostbot/projectFrame.ts`）目前
+显式丢弃这一帧，所以服务端已经把事实送到 SSE，浏览器里还看不到降级提示；
+`processStreamEvent.ts` 侧已经能消费它，缺的是一次前端映射改动（`web/` 是契约，
+不在本仓改动范围内）。
 
 ## 三个必须设计的点
 
@@ -89,6 +101,35 @@ InboxSpliced · TurnCompleted
 
 `ItemCompleted(ToolCall)` 既结束工具行、又要落参数与状态；
 `projectFrame` 返回 `Vec<Event>` 而不是单个事件。
+
+### 4. 内容心跳（issue #196）
+
+长模型调用 / 长工具执行期间 SSE 可能很久没有帧。`RunHeartbeat` 在**同一个 ticker**
+上（数据库续租仍按 `ROOSTBOT_RUN_HEARTBEAT_SECS`）于静默超过
+`ROOSTBOT_SSE_HEARTBEAT_SECS`（默认 10s，`0`/`off` 关闭）时广播：
+
+```
+id: run:<run_id>#<seq>
+event: heartbeat
+data: {"run_id":"…","thread_id":"…","seq":N,"type":"heartbeat",
+       "turn_id":"…","ts":1700000000000}
+```
+
+- `seq` 复用最后一条真实帧的游标（还没有真实帧时为 0）：内存后端的心跳是
+  **瞬时帧**，不推进 `seq`、不进回放缓冲、不占保留额度；`Last-Event-ID` 续传
+  不会因为心跳跳过真实帧，断线重连的回放里也看不到它。Redis / NATS 后端暂回落到
+  普通帧（`emit_transient` 的默认实现），心跳仍会占 `seq` 并进入回放（ADR 0031）。
+- 前端投影把 `heartbeat` 当**未知通知**忽略（`projectFrame` 的 `default` → `[]`），
+  不会渲染成消息；字节到达会喂 `watchStreamSilence`，所以长调用不会被误判成断流。
+- 关掉心跳（`ROOSTBOT_SSE_HEARTBEAT_SECS=0`）时行为与加这一帧之前完全一致：
+  仍然只有 axum 的 15s `keepalive` 注释/事件。
+- **反代 / 客户端 idle timeout 必须大于心跳间隔**（建议 ≥ 3 倍，即 ≥ 30s）：
+  否则模型还没输出第一帧，连接就先被反代掐断。nginx 示例：
+
+  ```nginx
+  proxy_read_timeout 60s;
+  proxy_buffering off;   # 或依赖响应头 X-Accel-Buffering: no
+  ```
 
 ## 落点与规则
 

@@ -10,6 +10,7 @@
 //! （记忆 = 文件系统挂载点）。
 
 pub mod agent;
+pub mod ask_user;
 pub mod bots;
 pub mod chart;
 pub mod code_exec;
@@ -20,6 +21,7 @@ pub mod plan;
 pub mod skills;
 pub mod subagent;
 pub mod tool_args;
+pub mod widget;
 
 pub use agent::{
     AgentToolDeps, AgentToolError, AgentToolFamily, AgentToolGates, ArtifactService, DISABLED_ENV,
@@ -27,6 +29,7 @@ pub use agent::{
     ReadKnowledgeNote, ReadRoom, RoomService, ScheduleWakeup, SearchKnowledgeBase, ThreadStatus,
     ThreadStatusService, WriteKnowledgeNote, parse_fire_at, with_agent_tools,
 };
+pub use ask_user::{AskUser, AskUserArgs};
 pub use bots::{
     BotActor, BotCard, BotDelegator, BotDirectory, BotToolsDeps, CREATE_BOT_TOOL, CreateBot,
     DELEGATE_ACTION_KIND, DELEGATE_TOOL, DelegateToAnalyst, DelegatedTask, LIST_BOTS_TOOL,
@@ -58,9 +61,11 @@ pub use exec::{
     wait_from_env,
 };
 pub use fs::{
-    AGENTS_ROOT, CompositeFs, DirEntry, EntryKind, FileSystem, FsLimits, ListDir, ListDirResult,
-    LocalFs, Mount, ReadFile, ReadFileResult, RemoveOutcome, SKILLS_PREFIX, SandboxFs,
-    USER_MEMORY_PREFIX, Usage, WORKSPACE_MEMORY_PREFIX, WriteFile, fs_tools, is_within_workspace,
+    AGENTS_ROOT, CompositeFs, DirEntry, EditFile, EditFileArgs, EditResult, EntryKind, FileSystem,
+    FsLimits, Grep, GrepArgs, GrepMatch, GrepResult, ListDir, ListDirResult, LocalFs,
+    MAX_GREP_MATCHES, Mount, PLATFORM_SKILLS_MANIFEST, ReadFile, ReadFileResult, RemoveOutcome,
+    SKILLS_PREFIX, SandboxFs, USER_MEMORY_PREFIX, Usage, WORKSPACE_MEMORY_PREFIX, WriteFile,
+    fs_tools, is_platform_skill_locked, is_within_workspace,
 };
 pub use market::{
     DEFAULT_DAILY_DAYS, GET_DAILY_PRICES_TOOL, GET_MARKET_OVERVIEW_TOOL, GET_QUOTE_TOOL,
@@ -73,10 +78,19 @@ pub use skills::{
     LOAD_SKILL_TOOL, LoadSkill, LoadSkillArgs, SkillCatalog, SkillDocument, SkillSource,
     SkillToolsDeps, with_skill_tools,
 };
-pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tools};
+pub use subagent::{
+    CloseAgent, ReadAgentReport, ResumeAgent, SendMessage, SpawnAgent, UpdateAgent, WaitAgent,
+    subagent_tools, subagent_tools_with_roles,
+};
 pub use tool_args::{
     INVALID_TOOL_ARGUMENTS, SchemaCache, TOOL_SCHEMA_INVALID, ToolArgumentError, global_cache,
     validate_args,
+};
+pub use widget::{
+    GET_PREVIEW_URL_TOOL, GetPreviewUrl, GetPreviewUrlArgs, HTML_WIDGET_ARTIFACT,
+    MAX_WIDGET_DATA_BYTES, MAX_WIDGET_HTML_BYTES, PREVIEW_URL_ARTIFACT, PreviewService, PreviewUrl,
+    SHOW_WIDGET_TOOL, ShowWidget, ShowWidgetArgs, WIDGET_TOOL_NAMES, WidgetToolDeps,
+    with_widget_tools,
 };
 
 use std::sync::Arc;
@@ -89,7 +103,21 @@ pub fn with_subagent_tools(
     registry: ToolRegistry,
     hub: Arc<roostbot_agent::SubAgentHub>,
 ) -> ToolRegistry {
-    for tool in subagent_tools(hub) {
+    with_subagent_tools_and_roles(registry, hub, "")
+}
+
+/// 同 [`with_subagent_tools`]，但把**可用角色清单**写进 `spawn_agent` 的描述。
+///
+/// 角色目录是宿主（`roostbot-api`）的配置，工具层不认识它；所以由调用方把已经
+/// 渲染好的一行文字传进来（`subagent_roles::describe_for_tool`）。这样模型才知道
+/// `agent_type` 能填什么，而不是靠猜（issue #190 第 4 条）。
+#[must_use]
+pub fn with_subagent_tools_and_roles(
+    registry: ToolRegistry,
+    hub: Arc<roostbot_agent::SubAgentHub>,
+    roles: &str,
+) -> ToolRegistry {
+    for tool in subagent::subagent_tools_with_roles(hub, roles) {
         registry.register(tool);
     }
     registry

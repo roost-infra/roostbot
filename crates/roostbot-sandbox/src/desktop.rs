@@ -4,13 +4,18 @@
 //! **能力 trait 单独一层**（`docs/design/sandbox-providers.md` 的约定）。控制面拿
 //! `Arc<dyn DesktopRuntime>`，不因为某个 provider 没有桌面就去伪造黑图 / 空 URL。
 //!
-//! # Daytona 的端点（全部在 toolbox，不在控制面）
+//! # Daytona 的端点
 //!
 //! | 动作 | 端点 | 出处 |
 //! |---|---|---|
 //! | 状态 | `GET  {toolbox}/{id}/computeruse/status` | `daytona_toolbox_api_client/api/computer_use_api.py:2525` |
 //! | 启动 | `POST {toolbox}/{id}/computeruse/start` | 同上 `:6757` |
 //! | 截图 | `GET  {toolbox}/{id}/computeruse/screenshot/compressed?format=png` | 同上 `:8272` |
+//! | 预览 | `GET  {api}/sandbox/{id}/ports/{port}/signed-preview-url` | 控制面 `sandbox_api.py`（**不在 toolbox**） |
+//!
+//! **没有** `/computeruse/preview` 这个 toolbox 路由（`daytona_toolbox_api_client`
+//! 0.148.0 / 0.234.0 都没有）：桌面预览走 Daytona 的端口预览，端口由
+//! `ROOSTBOT_DAYTONA_DESKTOP_PORT` 配置（默认 6080 = noVNC）。
 //!
 //! dsalpha 走 SDK 的 `sandbox.computer_use.{start,get_status,screenshot.take_compressed}`
 //! （`providers/daytona_runtime.py:322-334`）；这里直接发 HTTP，因为 Rust 侧没有 SDK。
@@ -28,7 +33,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use roostbot_exec::{ExecError, SandboxFailureKind, SandboxHandle, SandboxProviderKind};
+use roostbot_exec::{
+    ExecError, PreviewUrl, SandboxFailureKind, SandboxHandle, SandboxProviderKind,
+};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -159,22 +166,52 @@ pub trait DesktopRuntime: Send + Sync {
     /// 把输入送到正确的端点。
     async fn input(&self, handle: &SandboxHandle, input: &DesktopInput)
     -> Result<(), DesktopError>;
+
+    /// 这个 provider 支持的桌面传输（issue #97 P0）。
+    ///
+    /// 空 = 没有桌面能力，前端应隐藏入口。**声明必须与 [`Self::preview`] 一致**：
+    /// 拿不到预览 URL 的 provider 不能声明 `novnc`（#146）。
+    fn transports(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// 桌面预览 URL。默认 `None` = 这个 provider 不支持（控制面回 501）。
+    ///
+    /// `Ok(None)` 与 [`DesktopError::Unavailable`] 都表示"没有预览"：不能
+    /// 返回伪造的 URL。
+    async fn preview(&self, _handle: &SandboxHandle) -> Result<Option<PreviewUrl>, DesktopError> {
+        Ok(None)
+    }
+
+    /// 桌面心跳。默认就是读一次 status；有的供应商需要额外探活时再覆盖。
+    async fn heartbeat(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        self.status(handle).await
+    }
 }
 
 /// PNG 魔数：Daytona 的截图解码后必须是它，否则按失败报（不把 JSON / HTML 当图片）。
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// desktop snapshot 里 noVNC 的默认端口。
+pub const DEFAULT_DESKTOP_PORT: u16 = 6080;
+
+/// 覆盖桌面端口的变量名；空白 = 关闭桌面预览（`transports()` 返回空）。
+pub const DESKTOP_PORT_ENV: &str = "ROOSTBOT_DAYTONA_DESKTOP_PORT";
+
 // ---------------------------------------------------------------- Daytona
 
-/// Daytona 的桌面实现：`{toolboxProxyUrl}/{sandboxId}/computeruse/...`。
+/// Daytona 的桌面实现：`computeruse/*` 走 toolbox，预览走控制面的端口预览。
 ///
 /// toolbox 的 base URL 每个沙箱不同，第一次用的时候取一次并缓存
 /// （与 [`crate::daytona::DaytonaExecServer`] 同一套拼法，见
-/// `daytona/internal/toolbox_api_client_proxy.py:71-76`）。
+/// `daytona/internal/toolbox_api_client_proxy.py:71-76`）。预览是控制面端点，
+/// 直接用 [`DaytonaClient`] 的 base URL，不需要 toolbox。
 #[derive(Debug)]
 pub struct DaytonaDesktopRuntime {
     client: Arc<DaytonaClient>,
     toolbox: Mutex<Option<String>>,
+    /// 桌面 VNC 端口。`None` = 不声明桌面能力（上游没有端口可预览）。
+    desktop_port: Option<u16>,
 }
 
 impl DaytonaDesktopRuntime {
@@ -183,7 +220,15 @@ impl DaytonaDesktopRuntime {
         Self {
             client,
             toolbox: Mutex::new(None),
+            desktop_port: Some(DEFAULT_DESKTOP_PORT),
         }
+    }
+
+    /// 覆盖桌面端口；`None` 表示这个部署不启用桌面预览。
+    #[must_use]
+    pub fn with_desktop_port(mut self, port: Option<u16>) -> Self {
+        self.desktop_port = port.filter(|port| *port > 0);
+        self
     }
 
     /// `{toolboxProxyUrl}/{sandboxId}`。
@@ -296,8 +341,43 @@ fn map_exec_error(err: ExecError) -> DesktopError {
     }
 }
 
+/// `GET /sandbox/{id}/ports/{port}/signed-preview-url` 的响应 → 预览 URL。
+///
+/// Daytona 的端口预览返回 `{url, token, expiresAt?}`（`PortPreviewUrl`；字段名
+/// 同时接受 snake_case 的 `expires_at`）。缺 `url` 视为失败，不猜。**用签名 URL 而不是标准 preview URL**：后者需要
+/// `x-daytona-preview-token` 头，而前端 iframe / noVNC 无法设置自定义头；
+/// 签名 URL 把 token 嵌进地址，浏览器直接打开即可（#146）。
+/// 这里只回答"哪个 URL、什么时候过期"（[`PreviewUrl`] 的契约）。
+pub fn preview_from_value(value: &Value) -> Result<PreviewUrl, DesktopError> {
+    let url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| DesktopError::Failed(format!("preview 响应缺少 url: {value}")))?;
+    let expires_at = value
+        .get("expiresAt")
+        .or_else(|| value.get("expires_at"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Ok(PreviewUrl {
+        url: url.to_owned(),
+        expires_at,
+    })
+}
+
 #[async_trait]
 impl DesktopRuntime for DaytonaDesktopRuntime {
+    fn transports(&self) -> &'static [&'static str] {
+        // 与 preview() 对齐：只有配置了桌面端口（能去要端口预览 URL）才声明
+        // `novnc`。没有端口时预览必然 Unavailable，不能再对前端说"支持桌面"。
+        if self.desktop_port.is_some() {
+            &["novnc"]
+        } else {
+            &[]
+        }
+    }
+
     async fn start(&self, handle: &SandboxHandle) -> Result<(), DesktopError> {
         // dsalpha 的 `start_desktop` 先读状态：已经在跑就不重复启动
         // （`providers/daytona_runtime.py:322-329`）。
@@ -382,6 +462,33 @@ impl DesktopRuntime for DaytonaDesktopRuntime {
             .await
             .map_err(map_exec_error)?;
         Ok(())
+    }
+
+    async fn preview(&self, handle: &SandboxHandle) -> Result<Option<PreviewUrl>, DesktopError> {
+        // `transports()` 只在有端口时声明 novnc；这里保持同一契约。
+        let Some(port) = self.desktop_port else {
+            return Err(DesktopError::Unavailable(format!(
+                "没有配置 Daytona 桌面端口（{DESKTOP_PORT_ENV}），无法生成桌面预览"
+            )));
+        };
+        // 控制面端点，不是 toolbox：`/computeruse/preview` 在 toolbox SDK 里不存在。
+        let value = self
+            .client
+            .signed_preview_url(&handle.id, port)
+            .await
+            .map_err(map_exec_error)?;
+        match value {
+            Some(value) => preview_from_value(&value).map(Some),
+            // 404 / 501：这个端口没有预览能力。不伪造 URL。
+            None => Err(DesktopError::Unavailable(format!(
+                "Daytona 端口预览不可用（GET /sandbox/{}/ports/{port}/signed-preview-url 返回 404/501）",
+                handle.id
+            ))),
+        }
+    }
+
+    async fn heartbeat(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        self.fetch_status(handle).await
     }
 }
 
@@ -478,7 +585,10 @@ impl DesktopRegistry {
             ));
             providers.insert(
                 SandboxProviderKind::Daytona,
-                Arc::new(DaytonaDesktopRuntime::new(client)),
+                Arc::new(
+                    DaytonaDesktopRuntime::new(client)
+                        .with_desktop_port(settings.daytona.desktop_port),
+                ),
             );
         }
         Self { providers }
@@ -516,6 +626,20 @@ impl DesktopRegistry {
 
 #[async_trait]
 impl DesktopRuntime for DesktopRegistry {
+    fn transports(&self) -> &'static [&'static str] {
+        // 注册表层面只按 handle.provider 转给具体 runtime；静态 slice 不能
+        // 按 provider 区分，所以这里返回空，调用方用 `transports()`（并集）。
+        &[]
+    }
+
+    async fn preview(&self, handle: &SandboxHandle) -> Result<Option<PreviewUrl>, DesktopError> {
+        self.runtime_for(handle)?.preview(handle).await
+    }
+
+    async fn heartbeat(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        self.runtime_for(handle)?.heartbeat(handle).await
+    }
+
     async fn start(&self, handle: &SandboxHandle) -> Result<(), DesktopError> {
         self.runtime_for(handle)?.start(handle).await
     }
@@ -538,6 +662,20 @@ impl DesktopRuntime for DesktopRegistry {
 }
 
 impl DesktopRegistry {
+    /// 注册表里所有 provider 支持的传输并集（API 层据此回 transport 声明）。
+    #[must_use]
+    pub fn transports(&self) -> Vec<&'static str> {
+        let mut transports: Vec<&'static str> = self
+            .providers
+            .values()
+            .flat_map(|runtime| runtime.transports())
+            .copied()
+            .collect();
+        transports.sort_unstable();
+        transports.dedup();
+        transports
+    }
+
     fn runtime_for(
         &self,
         handle: &SandboxHandle,
@@ -872,5 +1010,178 @@ mod tests {
         assert!(!status_from_value(&json!({})).active);
         assert!(!status_from_value(&json!({ "status": "starting" })).active);
         assert!(status_from_value(&json!({ "status": "active" })).active);
+    }
+
+    /// issue #97 P0 / #146：桌面 transport 声明与端口预览 URL 解析。
+    #[test]
+    fn desktop_transports_and_preview_parsing() {
+        let runtime =
+            DaytonaDesktopRuntime::new(Arc::new(DaytonaClient::new("key", "http://127.0.0.1:1")));
+        assert_eq!(runtime.transports().to_vec(), vec!["novnc"]);
+        // 没有端口 = 拿不到预览：transports 必须跟着变空，不能只声明不给 URL。
+        assert!(runtime.with_desktop_port(None).transports().is_empty());
+        assert!(DockerDesktopRuntime.transports().is_empty());
+        assert!(LocalDesktopRuntime.transports().is_empty());
+
+        let preview = preview_from_value(&json!({
+            "url": " http://127.0.0.1:6080/vnc.html?autoconnect=1 ",
+            "token": "preview-token",
+            "expiresAt": "2030-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(preview.url, "http://127.0.0.1:6080/vnc.html?autoconnect=1");
+        assert_eq!(preview.expires_at.as_deref(), Some("2030-01-01T00:00:00Z"));
+
+        // snake_case 也接；缺 url 必须失败（不猜一个看起来像真的地址）。
+        assert!(
+            preview_from_value(&json!({
+                "url": "http://x/vnc.html",
+                "expires_at": "2030-01-01T00:00:00Z"
+            }))
+            .is_ok()
+        );
+        assert!(preview_from_value(&json!({ "expiresAt": "x" })).is_err());
+        assert!(preview_from_value(&json!({ "url": "   " })).is_err());
+    }
+
+    /// 注册表的传输并集：docker/local 空，配了 Daytona 才有 novnc；
+    /// 开关桌面端口时跟着变（transports 与 preview 的契约一致）。
+    #[test]
+    fn registry_transport_union_only_includes_configured_providers() {
+        let bare = DesktopRegistry::from_settings(&SandboxSettings::default());
+        assert!(bare.transports().is_empty());
+        let mut settings = SandboxSettings::default();
+        settings.daytona.api_key = "key".to_owned();
+        assert_eq!(
+            DesktopRegistry::from_settings(&settings).transports(),
+            vec!["novnc"]
+        );
+
+        settings.daytona.desktop_port = None;
+        assert!(
+            DesktopRegistry::from_settings(&settings)
+                .transports()
+                .is_empty(),
+            "没有桌面端口就不能声明 novnc"
+        );
+    }
+
+    /// #146：预览走**控制面**端口预览端点（不是 toolbox 的
+    /// `/computeruse/preview`），并解析 url / expiresAt。
+    #[tokio::test]
+    async fn daytona_preview_hits_the_control_plane_port_preview_endpoint() {
+        let server = FakeHttpServer::start(|request| match request.path_only() {
+            "/sandbox/sb-1/ports/6080/signed-preview-url" => FakeResponse::json(
+                200,
+                json!({
+                    "url": "https://6080-sb-1.proxy.daytona.work/vnc.html?autoconnect=1",
+                    "token": "preview-token",
+                    "expiresAt": "2030-01-01T00:00:00Z"
+                })
+                .to_string(),
+            ),
+            other => FakeResponse::json(
+                404,
+                json!({ "message": format!("unexpected {other}") }).to_string(),
+            ),
+        })
+        .await
+        .unwrap();
+        let runtime =
+            DaytonaDesktopRuntime::new(Arc::new(DaytonaClient::new("key", server.base_url())));
+
+        let preview = runtime.preview(&handle("sb-1")).await.unwrap().unwrap();
+        assert_eq!(
+            preview.url,
+            "https://6080-sb-1.proxy.daytona.work/vnc.html?autoconnect=1"
+        );
+        assert_eq!(preview.expires_at.as_deref(), Some("2030-01-01T00:00:00Z"));
+
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path_only().to_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/sandbox/sb-1/ports/6080/signed-preview-url"],
+            "预览是控制面端点；不能再去 toolbox 找 /computeruse/preview"
+        );
+        let request = server.last_request().unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.header("authorization"), Some("Bearer key"));
+    }
+
+    /// 端口可配置：请求必须打到配置的端口。
+    #[tokio::test]
+    async fn daytona_preview_uses_the_configured_desktop_port() {
+        let server = FakeHttpServer::start(|request| match request.path_only() {
+            "/sandbox/sb-1/ports/5900/signed-preview-url" => FakeResponse::json(
+                200,
+                json!({ "url": "https://5900-sb-1.proxy.daytona.work" }).to_string(),
+            ),
+            other => FakeResponse::json(
+                404,
+                json!({ "message": format!("unexpected {other}") }).to_string(),
+            ),
+        })
+        .await
+        .unwrap();
+        let runtime = runtime(&server).with_desktop_port(Some(5900));
+
+        let preview = runtime.preview(&handle("sb-1")).await.unwrap().unwrap();
+        assert_eq!(preview.url, "https://5900-sb-1.proxy.daytona.work");
+        assert_eq!(preview.expires_at, None);
+        assert_eq!(
+            server
+                .last_request()
+                .map(|request| request.path_only().to_owned()),
+            Some("/sandbox/sb-1/ports/5900/signed-preview-url".to_owned())
+        );
+    }
+
+    /// #146：上游 404 / 501 = 没有预览能力 → Unavailable，绝不伪造 URL。
+    #[tokio::test]
+    async fn daytona_preview_maps_upstream_404_and_501_to_unavailable() {
+        for status in [404_u16, 501] {
+            let server = FakeHttpServer::start(move |_request| {
+                FakeResponse::json(
+                    status,
+                    json!({ "message": "preview unavailable" }).to_string(),
+                )
+            })
+            .await
+            .unwrap();
+            let err = runtime(&server)
+                .preview(&handle("sb-1"))
+                .await
+                .expect_err("没有预览不能回一个 URL");
+            assert!(
+                err.is_unavailable(),
+                "上游 {status} 必须是 Unavailable: {err:?}"
+            );
+        }
+    }
+
+    /// 没有端口：连请求都不发，直接 Unavailable（transports 已声明为空）。
+    #[tokio::test]
+    async fn daytona_preview_without_a_port_is_unavailable_without_a_request() {
+        let server = FakeHttpServer::start(|request| {
+            FakeResponse::json(
+                200,
+                json!({ "url": "https://should-not-be-used", "path": request.path }).to_string(),
+            )
+        })
+        .await
+        .unwrap();
+        let runtime = runtime(&server).with_desktop_port(None);
+        assert!(runtime.transports().is_empty());
+
+        let err = runtime
+            .preview(&handle("sb-1"))
+            .await
+            .expect_err("没有端口就没有预览");
+        assert!(err.is_unavailable(), "{err:?}");
+        assert!(server.requests().is_empty(), "没有端口时不该发 HTTP 请求");
     }
 }

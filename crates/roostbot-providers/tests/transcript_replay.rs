@@ -159,8 +159,13 @@ fn items_from(frames: &[Frame]) -> Vec<Item> {
             | Notification::ItemUpdated { item }
             | Notification::ItemCompleted { item } => item.clone(),
             Notification::ItemDelta { .. }
+            | Notification::Heartbeat { .. }
             | Notification::InboxSpliced { .. }
             | Notification::TurnStarted { .. }
+            // issue #122：`retry` 是恢复建议，不是历史事实；不进 items。
+            | Notification::Retry { .. }
+            // issue #187：降级是回合内的事实，不是历史 item（与 `retry` 同口径）。
+            | Notification::ModelFallback { .. }
             | Notification::TurnCompleted { .. } => continue,
         };
         if let Some(existing) = stored.iter_mut().find(|stored| stored.id == item.id) {
@@ -198,7 +203,7 @@ fn completed_turn(frames: &[Frame]) -> (&TurnStatus, Usage) {
         .iter()
         .find_map(|frame| match &frame.notification {
             Notification::TurnCompleted { status, usage, .. } => {
-                Some((status, usage.expect("turn_completed 必须带 usage")))
+                Some((status, usage.clone().expect("turn_completed 必须带 usage")))
             }
             _ => None,
         })

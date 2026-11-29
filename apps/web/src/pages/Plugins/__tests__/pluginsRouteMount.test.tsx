@@ -28,6 +28,10 @@ import Plugins from '../Plugins';
 vi.mock('@/pages/ChatAgent/utils/api/marketplace', () => ({ getMarketplace: vi.fn() }));
 
 // The frame and the mount are under test; a section's own list is not.
+// The brokerages section is hidden when the deployment defers brokerages;
+// this route test is about which section mounts, so the flag is on.
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+
 vi.mock('../components/shell/useShellData', () => ({ useShellData: () => ({}) }));
 vi.mock('../components/shell/SectionRail', () => ({ SectionRail: () => null }));
 vi.mock('../components/shell/YoursSummary', () => ({ YoursSummary: () => null }));

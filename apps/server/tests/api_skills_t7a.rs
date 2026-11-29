@@ -549,3 +549,241 @@ async fn workspace_skill_overrides_user_skill_in_the_materialized_tree() {
         "物化按合并规则：工作区级覆盖用户级"
     );
 }
+
+/// issue #91：同步后 44 个平台技能文件可读；同名用户技能遮住清单与文件；写/删被拒绝。
+#[tokio::test]
+async fn platform_skills_materialize_and_user_version_wins() {
+    let harness = Harness::new();
+    let ws = id_of(
+        &harness
+            .create_workspace(ALICE, "alice-platform", None)
+            .await,
+    );
+    let (status, body) = sync(&harness, ALICE, &ws).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["platform_written"].as_array().map(Vec::len),
+        Some(roostbot_api::platform_skills::PLATFORM_SKILLS.len())
+    );
+
+    let dir = skills_dir(&harness, &ws).await;
+    for skill in roostbot_api::platform_skills::PLATFORM_SKILLS {
+        // 整包都要落盘：随包的 `scripts/` 与 `references/` 不是只写在文档里。
+        for (rel, body) in skill.files {
+            assert_eq!(
+                read_file(&dir.join(skill.name).join(rel)).as_deref(),
+                Some(*body),
+                "平台技能文件不可读: {}/{}",
+                skill.name,
+                rel
+            );
+        }
+    }
+    let (status, body) = harness
+        .read_file(ALICE, &ws, ".agents/skills/market-watch/SKILL.md")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let canonical = roostbot_api::platform_skills::get("market-watch")
+        .expect("内置技能")
+        .content;
+    assert_eq!(body["content"], canonical);
+
+    let (status, body) = harness
+        .write_file(ALICE, &ws, ".agents/skills/market-watch/SKILL.md", "hacked")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code_of(&body), "write_denied");
+    let (status, _, body) = harness
+        .send(
+            "DELETE",
+            &format!("/api/v1/workspaces/{ws}/files?path=.agents/skills/market-watch/SKILL.md"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        read_file(&dir.join("market-watch/SKILL.md")).as_deref(),
+        Some(canonical),
+        "拒绝之后磁盘正文不能变"
+    );
+
+    let (status, _, body) = harness
+        .send(
+            "POST",
+            "/api/v1/skills",
+            ALICE,
+            Some(json!({
+                "name": "market-watch",
+                "description": "用户自己的盘面监视",
+                "content": "用户版本\n",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = sync(&harness, ALICE, &ws).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        read_file(&dir.join("market-watch/SKILL.md")).as_deref(),
+        Some("用户版本\n")
+    );
+    let (status, body) = harness
+        .read_file(ALICE, &ws, ".agents/skills/market-watch/SKILL.md")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["content"], "用户版本\n");
+
+    let (status, _, listed) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/skills?workspace_id={ws}"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let rows: Vec<&Value> = listed["skills"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .filter(|item| item["name"] == "market-watch")
+        .collect();
+    assert_eq!(rows.len(), 1, "同名只留用户行: {listed}");
+    assert_eq!(rows[0]["source"], "user");
+    assert_eq!(rows[0]["shadows_inherited"], true);
+    assert_ne!(rows[0]["origin"], "platform");
+}
+
+/// 多文件内置技能：整包落盘、挂载点能读随包脚本、详情接口交出整包、坏副本被修回来。
+///
+/// 这条覆盖 issue #184 的正题——`scripts/` 与 `references/` 要真的到达
+/// `.agents/skills/<name>/…` 并且 agent 读得到，而不是只 README 里写着。
+#[tokio::test]
+async fn multi_file_platform_skill_reaches_disk_and_the_mount() {
+    let harness = Harness::new();
+    let ws = id_of(
+        &harness
+            .create_workspace(ALICE, "alice-platform-multi", None)
+            .await,
+    );
+    let skill = roostbot_api::platform_skills::PLATFORM_SKILLS
+        .iter()
+        .find(|skill| skill.files.iter().any(|(path, _)| path.contains('/')))
+        .expect("至少要有一个多文件内置技能");
+    let subdir = skill
+        .files
+        .iter()
+        .map(|(path, _)| *path)
+        .find(|path| path.contains('/'))
+        .expect("多文件技能要有子目录文件");
+    let (dir_name, file_name) = subdir.split_once('/').expect("子目录文件");
+    let body = skill
+        .files
+        .iter()
+        .find(|(path, _)| *path == subdir)
+        .map(|(_, body)| *body)
+        .expect("随包文件正文");
+
+    let (status, body_json) = sync(&harness, ALICE, &ws).await;
+    assert_eq!(status, StatusCode::OK, "{body_json}");
+    let dir = skills_dir(&harness, &ws).await;
+    assert_eq!(
+        read_file(&dir.join(skill.name).join(subdir)).as_deref(),
+        Some(body),
+        "随包文件没落盘: {}/{}",
+        skill.name,
+        subdir
+    );
+
+    // 1) 挂载点：列目录看得见 `scripts/`，读文件拿得到正文。
+    let (status, listed) = harness
+        .list_files(ALICE, &ws, &format!(".agents/skills/{}", skill.name), 1)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let names = common::entry_paths(&listed);
+    assert!(names.contains(&"SKILL.md".to_owned()), "{names:?}");
+    assert!(
+        names.contains(&dir_name.to_owned()),
+        "根下缺 {dir_name}: {names:?}"
+    );
+    let (status, children) = harness
+        .list_files(
+            ALICE,
+            &ws,
+            &format!(".agents/skills/{}/{dir_name}", skill.name),
+            1,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{children}");
+    assert!(
+        common::entry_paths(&children).contains(&file_name.to_owned()),
+        "{dir_name} 里缺 {file_name}"
+    );
+    let (status, read) = harness
+        .read_file(
+            ALICE,
+            &ws,
+            &format!(".agents/skills/{}/{subdir}", skill.name),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["content"], body);
+
+    // 2) 详情接口：`files` 是整包，计数是实数。
+    let (status, _, content) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/skills/{}/content", skill.name),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{content}");
+    assert_eq!(
+        content["file_count"].as_u64(),
+        Some(skill.files.len() as u64),
+        "详情要给整包文件数: {content}"
+    );
+    assert_eq!(content["size_bytes"].as_u64(), Some(skill.size_bytes()));
+    let files = content["files"].as_object().expect("files 是对象");
+    assert_eq!(files.len(), skill.files.len(), "整包文件都要在: {content}");
+    assert_eq!(files[subdir].as_str(), Some(body));
+    assert_eq!(
+        content["content"].as_str(),
+        Some(skill.content),
+        "content 仍是入口正文"
+    );
+
+    // 3) 随包文件被改坏 → 下一次同步写回内置版本。
+    std::fs::write(dir.join(skill.name).join(subdir), "被改坏的脚本\n").expect("改坏");
+    let (status, again) = sync(&harness, ALICE, &ws).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert!(
+        again["platform_written"]
+            .as_array()
+            .expect("platform_written")
+            .iter()
+            .any(|name| name == skill.name),
+        "被改坏的包必须重写: {again}"
+    );
+    assert_eq!(
+        read_file(&dir.join(skill.name).join(subdir)).as_deref(),
+        Some(body),
+        "随包文件必须写回内置版本"
+    );
+
+    // 4) 二次同步是 no-op（44 个都 unchanged）。
+    let (status, third) = sync(&harness, ALICE, &ws).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    assert!(
+        third["platform_written"]
+            .as_array()
+            .expect("platform_written")
+            .is_empty(),
+        "{third}"
+    );
+    assert_eq!(
+        third["platform_unchanged"].as_array().map(Vec::len),
+        Some(roostbot_api::platform_skills::PLATFORM_SKILLS.len())
+    );
+}

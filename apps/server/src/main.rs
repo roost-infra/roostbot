@@ -32,6 +32,25 @@ async fn main() -> anyhow::Result<()> {
     // dev 缺省时用固定 dev 密钥 + WARN（见 `roostbot_api::secrets`）。
     let secrets = V2SecretBox::from_env(settings.env)
         .context("初始化 vault 加密失败（ROOSTBOT_VAULT_KEY）")?;
+    // 网关（ADR 0023）：授权、权限与 vault 的主。非 dev 必须配置——没有网关就
+    // 没有 grant，起回合一律 503，所以干脆启动失败。只配了 URL 没配服务令牌
+    // 同样是配置错误（`from_env` 会拒绝）。
+    let gateway = roostbot_api::gateway::HttpGrantIssuer::from_env()
+        .context("解析 ROOSTBOT_GATEWAY_URL / ROOSTBOT_SERVICE_TOKEN 失败")?;
+    if gateway.is_none() && !settings.env.is_dev() {
+        anyhow::bail!("非 dev 环境必须配置 ROOSTBOT_GATEWAY_URL（起回合需要网关签发 grant）");
+    }
+    if let Some(issuer) = &gateway {
+        tracing::info!(
+            base_url = issuer.base_url(),
+            "网关已配置：起回合时申请短时 grant"
+        );
+    } else {
+        tracing::warn!(
+            "未配置 ROOSTBOT_GATEWAY_URL（dev）：起回合用进程内 vault 发布，不签发 grant"
+        );
+    }
+
     // 外部集成配置（计费转发地址 / 市场静态清单）单独校验：写错了启动就失败，
     // 而不是等到第一次查计费才 503。
     let integrations = Integrations::from_env().context("读取集成配置失败")?;
@@ -93,7 +112,10 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(
             ProviderRegistry::from_settings(&sandbox_settings)
-                .context("构造 sandbox provider 失败")?,
+                .context("构造 sandbox provider 失败")?
+                // 沙箱侧 span / 指标（`sandbox.exec`、acquire/leases/errors）：
+                // registry 是生产执行面的门面，instrument 只包这一层。
+                .with_telemetry(telemetry.telemetry()),
         )
     };
     // 帧总线：按配置选实现（memory / redis / nats）。连不上就快速失败——
@@ -104,11 +126,24 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("构造帧总线失败")?;
     tracing::info!("帧总线就绪");
+    // 模型清单（issue #187）：**坏清单 = 启动失败**。`fallbacks` 指向不存在的
+    // 模型这种错误，只有等到主模型 429 的那一刻才会被走到——那时运维早已不在
+    // 现场。所以这里用严格加载：清单无效就 `bail!`，不静默降级成 echo。
+    // 文件缺失 / 为空仍然回退进程内 echo（零配置开发）。
+    let catalog = Arc::new(
+        roostbot_api::catalog::ModelCatalog::load_strict()
+            .context("加载模型清单失败（models.json）")?,
+    );
+    tracing::info!(default = catalog.default_key(), "模型清单就绪（含降级链）");
     let mut builder = AppState::builder(settings.clone(), db.clone())
         .with_telemetry(telemetry.telemetry())
         .with_frames(frames)
         .with_secret_box(Arc::new(secrets))
-        .with_config_integrations(Arc::new(integrations));
+        .with_config_integrations(Arc::new(integrations))
+        .with_catalog(catalog);
+    if let Some(issuer) = gateway {
+        builder = builder.with_grant_issuer(Arc::new(issuer));
+    }
     builder = match sandbox {
         Some(registry) => builder.with_sandbox_provider(Arc::new(registry)),
         None => builder.without_sandbox_provider(),

@@ -402,6 +402,42 @@ export const queryKeys = {
     indices: (symbols: readonly string[]) => [...queryKeys.ashare.all, 'indices', [...symbols]],
     // Provider health — an instance-local read with its own cadence.
     health:  () => [...queryKeys.ashare.all, 'health'],
+    // The batch-2 aggregates (`/ashare/*`, ADR 0019). The parameters are part
+    // of the key because each entry holds exactly one filtering of the market.
+    breadth: () => [...queryKeys.ashare.all, 'breadth'],
+    rank: (field: string, order: string, limit: number) =>
+      [...queryKeys.ashare.all, 'rank', field, order, limit],
+    sectors: (kind: string, limit: number) => [...queryKeys.ashare.all, 'sectors', kind, limit],
+    volumeSurge: (days: number, limit: number) =>
+      [...queryKeys.ashare.all, 'volumeSurge', days, limit],
+    // Computed indicators for one symbol (daily bars + MA/MACD/RSI).
+    indicators: (symbol: string) => [...queryKeys.ashare.all, 'indicators', symbol],
+    // The P1-A push2ex reads (ADR 0030). A pool entry is one (kind, day): the
+    // live read keys `date` as null, a historical read carries the day it asked
+    // for, so the two never share an entry.
+    limitPools: (kind: string, date: string | null) =>
+      [...queryKeys.ashare.all, 'limitPools', kind, date],
+    // The sentiment aggregate; one entry, because the endpoint is one answer.
+    sentiment: () => [...queryKeys.ashare.all, 'sentiment'],
+    // The unusual tape by filter: null = every event type.
+    unusual: (type: string | null, limit: number) =>
+      [...queryKeys.ashare.all, 'unusual', type, limit],
+    // A watchlist read as one book. The weights (null = equal) are in the key
+    // because each entry holds exactly one weighting of exactly those symbols.
+    comboRisk: (symbols: readonly string[], weights: number[] | null, days: number) =>
+      [...queryKeys.ashare.all, 'comboRisk', [...symbols], weights === null ? null : [...weights], days],
+  },
+  // The knowledge vault (`/knowledge`) and the dashboard widgets that read it.
+  // No workspace id in any key: the API has none, it always means Home.
+  knowledge: {
+    all:    ['knowledge'],
+    /** The whole tree, listed to the depth the page asked for. */
+    notes:  (depth: number) => [...queryKeys.knowledge.all, 'notes', depth],
+    /** One note's body. */
+    note:   (path: string) => [...queryKeys.knowledge.all, 'note', path],
+    search: (q: string) => [...queryKeys.knowledge.all, 'search', q],
+    /** Notes the vault relates to one symbol (the related-stock widget). */
+    related: (symbol: string) => [...queryKeys.knowledge.all, 'related', symbol],
   },
 
 };

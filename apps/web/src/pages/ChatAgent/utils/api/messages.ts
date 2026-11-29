@@ -395,12 +395,15 @@ export async function sendApprovalAnswer(
 
 /**
  * Retry the thread's latest failed run as a new attempt on the same turn
- * (v4 attempt chain). The backend validates the target is still the latest
- * attempt and resolves the retry checkpoint itself — no client-side
- * checkpoint fetch, no fork/truncation. Streams the same SSE contract as a
- * normal send. `runId` names the failed run, so the server refuses it (409)
- * rather than retry a different turn's attempt. `additionalContext` is the
- * failed send's, which the server uses only when that message runs again.
+ * (ADR 0023). The route validates that the named run is still the latest and
+ * that it failed, then starts a **new turn** and answers `202` with the run's
+ * `Content-Location` — no items are copied and no user message is written.
+ * The client then subscribes to that run's events, the same way a send does.
+ *
+ * `runId` names the failed attempt, so a stale click is refused (409
+ * `retry_stale`) rather than retrying a different one. The body carries only
+ * that: attachments and widget context are not accepted on retry yet (ADR
+ * 0023's cost), so the failed send's `additionalContext` is not sent.
  */
 export async function sendRetryStream(
   workspaceId: string,
@@ -416,15 +419,56 @@ export async function sendRetryStream(
   additionalContext: Record<string, unknown>[] | null = null,
   keepFullContext = false,
 ) {
-  const body: Record<string, unknown> = { workspace_id: workspaceId };
-  if (llmModel) body.llm_model = llmModel;
-  if (reasoningEffort) body.reasoning_effort = reasoningEffort;
-  if (fastMode != null) body.fast_mode = fastMode;
-  if (requestKey) body.request_key = requestKey;
-  if (runId) body.run_id = runId;
-  if (additionalContext) body.additional_context = additionalContext;
-  if (keepFullContext) body.keep_full_context = true;
-  return await postSSEStream(`/api/v1/threads/${threadId}/retry`, body, { onEvent, onRunIdResolved, signal });
+  // The route takes only `run_id`; the rest of the signature is the failed
+  // send's, kept so the caller can name the same attempt and options.
+  void workspaceId;
+  void llmModel;
+  void reasoningEffort;
+  void fastMode;
+  void requestKey;
+  void additionalContext;
+  void keepFullContext;
+  const path = paths.retry(threadId);
+  const authHeaders = await getAuthHeaders();
+  let response: Response;
+  try {
+    response = await fetch(`${baseURL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify(runId ? { run_id: runId } : {}),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    // A stop before the headers arrived is an intentional abort, not a failure.
+    if ((error as { name?: string })?.name === 'AbortError') {
+      return { disconnected: false, aborted: true, contentLocation: null } as StreamResult;
+    }
+    throw error;
+  }
+  // 202 with the new attempt's location; 409 retry_stale / retry_not_failed /
+  // turn_in_progress / retry_already_started arrive as `{status, errorInfo}`.
+  if (!response.ok) throw await httpFailure(response, 'POST', path);
+  const contentLocation = response.headers.get('Content-Location');
+  const startedRunId = parseRunIdFromContentLocation(contentLocation);
+  if (!startedRunId) return { disconnected: false, aborted: false, contentLocation } as StreamResult;
+  onRunIdResolved?.(startedRunId, threadId);
+
+  // Subscribe to the retry run's frames, replaying from seq 0. A run that
+  // already ended (404, past the hub's grace) falls back to its items.
+  const url = `${paths.events(threadId)}?run_id=${encodeURIComponent(startedRunId)}`;
+  try {
+    const result = await streamRoostbot(
+      url,
+      { method: 'GET', headers: authHeaders, ...(signal ? { signal } : {}) },
+      onEvent,
+    );
+    return { ...result, contentLocation };
+  } catch (error) {
+    if ((error as { status?: number })?.status !== 404) throw error;
+    const page = await fetchThreadHistory(threadId, {});
+    for (const event of projectHistory(page.items, threadId)) onEvent(event);
+    return { disconnected: false, aborted: false, contentLocation } as StreamResult;
+  }
 }
 
 export { isNoOpCancellation } from '../cancelOutcome';
