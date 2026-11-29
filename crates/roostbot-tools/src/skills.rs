@@ -2,11 +2,10 @@
 //!
 //! ## 为什么需要它
 //!
-//! 平台内置技能（`assets/skills/*`）在编译期编进二进制，**不物化**到工作区
-//! （见 `roostbot-api::platform_skills` 的模块文档）：模型在 `.agents/skills`
-//! 里看不到它们。会话 system 的技能清单只列 `name + description`，不带正文，
-//! 所以"清单里有 market-watch、模型却读不到它"是必然的。`read_file` 只能读
-//! 工作区里的文件，对内置技能读不到任何东西——必须有一条按名字取正文的工具。
+//! 平台内置技能（`assets/skills/*`）在编译期编进二进制，并物化到
+//! `.agents/skills/<name>/SKILL.md`。会话 system 的技能清单只列
+//! `name + description`，不带正文；激活方式是去读那个文件。`load_skill`
+//! 仍按名字把正文取进上下文，磁盘上还没有文件时回退到编译期内置资产。
 //!
 //! ## 解析顺序不在这里
 //!
@@ -121,8 +120,8 @@ impl Tool for LoadSkill {
         ToolSpec::from_schema::<LoadSkillArgs>(
             LOAD_SKILL_TOOL,
             "按名字加载一份技能的正文（已去掉 frontmatter）。\
-             技能清单里标「内置」的技能没有工作区文件，只能用这个工具取；\
-             未知名字会明确报错，不会返回空正文。",
+             技能在 `.agents/skills/<name>/SKILL.md`，读那个文件即可激活；\
+             这个工具是按名字取正文的另一条路。未知名字会明确报错，不会返回空正文。",
         )
     }
 

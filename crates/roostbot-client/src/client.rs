@@ -214,6 +214,7 @@ mod tests {
                 cache_hit_ratio: None,
                 next_turn_queued: false,
                 token_totals: None,
+                recovery: None,
             },
         );
         let text = format!(

@@ -1,5 +1,5 @@
 import { lazyWithMotion } from '@/lib/lazyWithMotion';
-import { CandlestickChart, NotebookPen } from 'lucide-react';
+import { CandlestickChart, LibraryBig, NotebookPen } from 'lucide-react';
 import type { PagePlugin, PagePluginPage } from './types';
 
 /**
@@ -49,6 +49,19 @@ export const PAGE_PLUGINS: PagePlugin[] = [
     nameKey: 'plugins.builtin.ashareDashboard.name',
     descriptionKey: 'plugins.builtin.ashareDashboard.description',
     icon: CandlestickChart,
+    defaultEnabled: true,
+    pages: [],
+  },
+  {
+    // The knowledge vault's dashboard pair (ADR 0020 §4). `/knowledge` itself
+    // is a core route, not a plugin page — the page plugin can only mount
+    // `/p/:pluginId`, and the vault belongs in the sidebar. This entry exists
+    // so the two widgets it owns can be switched off with the plugin, like
+    // market-center's.
+    id: 'knowledge-vault',
+    nameKey: 'plugins.builtin.knowledgeVault.name',
+    descriptionKey: 'plugins.builtin.knowledgeVault.description',
+    icon: LibraryBig,
     defaultEnabled: true,
     pages: [],
   },

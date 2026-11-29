@@ -28,7 +28,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use roostbot_exec::{ExecError, SandboxFailureKind, SandboxHandle, SandboxProviderKind};
+use roostbot_exec::{
+    ExecError, PreviewUrl, SandboxFailureKind, SandboxHandle, SandboxProviderKind,
+};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -159,6 +161,23 @@ pub trait DesktopRuntime: Send + Sync {
     /// 把输入送到正确的端点。
     async fn input(&self, handle: &SandboxHandle, input: &DesktopInput)
     -> Result<(), DesktopError>;
+
+    /// 这个 provider 支持的桌面传输（issue #97 P0）。
+    ///
+    /// 空 = 没有桌面能力，前端应隐藏入口；Daytona 目前只声明 `novnc`。
+    fn transports(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// 桌面预览 URL。默认 `None` = 这个 provider 不支持（控制面回 501）。
+    async fn preview(&self, _handle: &SandboxHandle) -> Result<Option<PreviewUrl>, DesktopError> {
+        Ok(None)
+    }
+
+    /// 桌面心跳。默认就是读一次 status；有的供应商需要额外探活时再覆盖。
+    async fn heartbeat(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        self.status(handle).await
+    }
 }
 
 /// PNG 魔数：Daytona 的截图解码后必须是它，否则按失败报（不把 JSON / HTML 当图片）。
@@ -296,8 +315,34 @@ fn map_exec_error(err: ExecError) -> DesktopError {
     }
 }
 
+/// `GET /computeruse/preview` 的响应 → 预览 URL。
+///
+/// Daytona 的 computer-use preview 返回 `{url, expiresAt?}`（issue #97 指定的
+/// toolbox 端点；字段名同时接受 snake_case）。缺 `url` 视为失败，不猜。
+pub fn preview_from_value(value: &Value) -> Result<PreviewUrl, DesktopError> {
+    let url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| DesktopError::Failed(format!("preview 响应缺少 url: {value}")))?;
+    let expires_at = value
+        .get("expiresAt")
+        .or_else(|| value.get("expires_at"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Ok(PreviewUrl {
+        url: url.to_owned(),
+        expires_at,
+    })
+}
+
 #[async_trait]
 impl DesktopRuntime for DaytonaDesktopRuntime {
+    fn transports(&self) -> &'static [&'static str] {
+        &["novnc"]
+    }
+
     async fn start(&self, handle: &SandboxHandle) -> Result<(), DesktopError> {
         // dsalpha 的 `start_desktop` 先读状态：已经在跑就不重复启动
         // （`providers/daytona_runtime.py:322-329`）。
@@ -382,6 +427,21 @@ impl DesktopRuntime for DaytonaDesktopRuntime {
             .await
             .map_err(map_exec_error)?;
         Ok(())
+    }
+
+    async fn preview(&self, handle: &SandboxHandle) -> Result<Option<PreviewUrl>, DesktopError> {
+        let base = self.toolbox_base(&handle.id).await?;
+        let url = Self::toolbox_url(&base, &handle.id, "/computeruse/preview");
+        let value = self
+            .client
+            .send_json(self.client.request(reqwest::Method::GET, &url))
+            .await
+            .map_err(map_exec_error)?;
+        preview_from_value(&value).map(Some)
+    }
+
+    async fn heartbeat(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        self.fetch_status(handle).await
     }
 }
 
@@ -516,6 +576,20 @@ impl DesktopRegistry {
 
 #[async_trait]
 impl DesktopRuntime for DesktopRegistry {
+    fn transports(&self) -> &'static [&'static str] {
+        // 注册表层面只按 handle.provider 转给具体 runtime；静态 slice 不能
+        // 按 provider 区分，所以这里返回空，调用方用 `transports()`（并集）。
+        &[]
+    }
+
+    async fn preview(&self, handle: &SandboxHandle) -> Result<Option<PreviewUrl>, DesktopError> {
+        self.runtime_for(handle)?.preview(handle).await
+    }
+
+    async fn heartbeat(&self, handle: &SandboxHandle) -> Result<DesktopStatus, DesktopError> {
+        self.runtime_for(handle)?.heartbeat(handle).await
+    }
+
     async fn start(&self, handle: &SandboxHandle) -> Result<(), DesktopError> {
         self.runtime_for(handle)?.start(handle).await
     }
@@ -538,6 +612,20 @@ impl DesktopRuntime for DesktopRegistry {
 }
 
 impl DesktopRegistry {
+    /// 注册表里所有 provider 支持的传输并集（API 层据此回 transport 声明）。
+    #[must_use]
+    pub fn transports(&self) -> Vec<&'static str> {
+        let mut transports: Vec<&'static str> = self
+            .providers
+            .values()
+            .flat_map(|runtime| runtime.transports())
+            .copied()
+            .collect();
+        transports.sort_unstable();
+        transports.dedup();
+        transports
+    }
+
     fn runtime_for(
         &self,
         handle: &SandboxHandle,
@@ -872,5 +960,84 @@ mod tests {
         assert!(!status_from_value(&json!({})).active);
         assert!(!status_from_value(&json!({ "status": "starting" })).active);
         assert!(status_from_value(&json!({ "status": "active" })).active);
+    }
+
+    /// issue #97 P0：桌面 transport 声明与预览 URL 解析。
+    #[test]
+    fn desktop_transports_and_preview_parsing() {
+        let runtime =
+            DaytonaDesktopRuntime::new(Arc::new(DaytonaClient::new("key", "http://127.0.0.1:1")));
+        assert_eq!(runtime.transports().to_vec(), vec!["novnc"]);
+        assert!(DockerDesktopRuntime.transports().is_empty());
+        assert!(LocalDesktopRuntime.transports().is_empty());
+
+        let preview = preview_from_value(&json!({
+            "url": " http://127.0.0.1:6080/vnc.html?autoconnect=1 ",
+            "expiresAt": "2030-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(preview.url, "http://127.0.0.1:6080/vnc.html?autoconnect=1");
+        assert_eq!(preview.expires_at.as_deref(), Some("2030-01-01T00:00:00Z"));
+
+        // snake_case 也接；缺 url 必须失败（不猜一个看起来像真的地址）。
+        assert!(
+            preview_from_value(&json!({
+                "url": "http://x/vnc.html",
+                "expires_at": "2030-01-01T00:00:00Z"
+            }))
+            .is_ok()
+        );
+        assert!(preview_from_value(&json!({ "expiresAt": "x" })).is_err());
+        assert!(preview_from_value(&json!({ "url": "   " })).is_err());
+    }
+
+    /// 注册表的传输并集：docker/local 空，配了 Daytona 才有 novnc。
+    #[test]
+    fn registry_transport_union_only_includes_configured_providers() {
+        let bare = DesktopRegistry::from_settings(&SandboxSettings::default());
+        assert!(bare.transports().is_empty());
+        let mut settings = SandboxSettings::default();
+        settings.daytona.api_key = "key".to_owned();
+        assert_eq!(
+            DesktopRegistry::from_settings(&settings).transports(),
+            vec!["novnc"]
+        );
+    }
+
+    /// 预览端点：`GET {toolbox}/{id}/computeruse/preview`，并带心跳（status）。
+    #[tokio::test]
+    async fn daytona_preview_hits_the_documented_endpoint() {
+        let server = FakeHttpServer::start(|request| match request.path_only() {
+            "/sandbox/sb-1/toolbox-proxy-url" => {
+                FakeResponse::json(200, json!({ "url": toolbox_url(request) }).to_string())
+            }
+            "/toolbox/sb-1/computeruse/preview" => FakeResponse::json(
+                200,
+                json!({
+                    "url": "http://127.0.0.1:6080/vnc.html?autoconnect=1",
+                    "expiresAt": "2030-01-01T00:00:00Z"
+                })
+                .to_string(),
+            ),
+            "/toolbox/sb-1/computeruse/status" => FakeResponse::json(200, r#"{"status":"active"}"#),
+            other => FakeResponse::json(500, json!({ "unexpected": other }).to_string()),
+        })
+        .await
+        .unwrap();
+        let runtime =
+            DaytonaDesktopRuntime::new(Arc::new(DaytonaClient::new("key", server.base_url())));
+
+        let preview = runtime.preview(&handle("sb-1")).await.unwrap().unwrap();
+        assert_eq!(preview.url, "http://127.0.0.1:6080/vnc.html?autoconnect=1");
+        assert_eq!(preview.expires_at.as_deref(), Some("2030-01-01T00:00:00Z"));
+        assert!(runtime.heartbeat(&handle("sb-1")).await.unwrap().active);
+
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path_only().to_owned())
+            .collect();
+        assert!(paths.contains(&"/toolbox/sb-1/computeruse/preview".to_owned()));
+        assert!(paths.contains(&"/toolbox/sb-1/computeruse/status".to_owned()));
     }
 }

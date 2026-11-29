@@ -2,10 +2,10 @@
 //!
 //! 为什么是**清单**而不是正文：技能是"读完才加载"的东西（`docs/design/skills-alignment.md`），
 //! 每回合把所有 SKILL.md 塞进上下文会烧掉整个窗口；清单只含"有哪些、怎么用"。
-//! 正文的取法按来源分两条：用户/工作区/agent 自装的技能在
-//! `.agents/skills/<name>/SKILL.md`，用 `read_file` 读；平台内置技能**没有工作区
-//! 文件**（见 `platform_skills`），只能用 `load_skill` 取。清单因此要给内置项
-//! 一个可识别的标记（[`SkillPromptSource`]），否则模型会去一个空目录里找正文。
+//! 平台内置与用户技能在物化之后都是 `.agents/skills/<name>/SKILL.md`，激活方式
+//! 都是去读这个文件。`load_skill` 仍可按名字取正文，但清单不再告诉模型内置技能
+//! 没有工作区文件。来源（[`SkillPromptSource`]）只决定清单分节：平台在
+//! Available Skills，用户/工作区/agent 自装在 Your skills。
 //!
 //! 三条硬要求：
 //! 1. **纯函数渲染**：清单只含 `name + description`（外加固定的用法说明），排序固定，
@@ -36,15 +36,15 @@ pub const SKILLS_CLEARED: &str = "可用技能（Skills）：当前没有可用�
 
 /// 技能正文从哪一层来。
 ///
-/// 清单里只区分两类，因为这是模型**取正文的方式**的差异：工作区技能有文件，
-/// 内置技能没有（只能 `load_skill`）。用户级与工作区级 DB 行、agent 自装都落在
-/// 工作区文件里，对模型来说是同一种拿法，不需要再细分。
+/// 物化之后两层都是工作区里的 `SKILL.md`。这个标记只决定清单分节：
+/// 平台内置进 Available Skills，用户/工作区/agent 自装进 Your skills。
+/// 同名时工作区项胜出（与 `GET /skills` 的 shadow 一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkillPromptSource {
-    /// 用户/工作区 DB 技能或 agent 自装：正文在 `.agents/skills` 下。
+    /// 用户/工作区 DB 技能或 agent 自装。
     #[default]
     Workspace,
-    /// 平台内置：正文编在二进制里，用 `load_skill` 取。
+    /// 平台内置（已物化到 `.agents/skills/<name>/SKILL.md`）。
     Platform,
 }
 
@@ -53,8 +53,11 @@ pub enum SkillPromptSource {
 pub struct SkillPromptEntry {
     pub name: String,
     pub description: String,
-    /// 正文来源（决定模型该读文件还是调 `load_skill`）。
+    /// 正文来源（决定清单分节，不改变"去读 SKILL.md"这一条激活方式）。
     pub source: SkillPromptSource,
+    /// 非空时在条目末尾标注 `(tools: a, b)`。S1 只透传已有的 `allowed_tools`，
+    /// 不实现工具门控（那是 S3）。
+    pub tools: Vec<String>,
 }
 
 impl SkillPromptEntry {
@@ -65,6 +68,7 @@ impl SkillPromptEntry {
             name: record.name.clone(),
             description: record.description.clone().unwrap_or_default(),
             source: SkillPromptSource::Workspace,
+            tools: record.allowed_tools.clone(),
         }
     }
 
@@ -75,17 +79,26 @@ impl SkillPromptEntry {
             name: name.into(),
             description: description.into(),
             source: SkillPromptSource::Workspace,
+            tools: Vec::new(),
         }
     }
 
-    /// 平台内置技能：没有工作区文件，正文用 `load_skill` 取。
+    /// 平台内置技能。物化之后正文在 `.agents/skills/<name>/SKILL.md`。
     #[must_use]
     pub fn platform(name: impl Into<String>, description: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
             source: SkillPromptSource::Platform,
+            tools: Vec::new(),
         }
+    }
+
+    /// 带工具标注的条目（用户技能的 `allowed_tools`）。
+    #[must_use]
+    pub fn with_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tools = tools.into_iter().map(Into::into).collect();
+        self
     }
 }
 
@@ -97,36 +110,66 @@ pub fn render_skills_prompt(entries: &[SkillPromptEntry]) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
-    let mut sorted: Vec<&SkillPromptEntry> = entries.iter().collect();
-    sorted.sort_by(|left, right| {
+    // 同名只留一条，工作区项压过平台项（与 shadow 一致，不看输入顺序）。
+    let mut chosen: Vec<&SkillPromptEntry> = Vec::new();
+    for entry in entries {
+        if let Some(existing) = chosen
+            .iter_mut()
+            .find(|item| item.name.eq_ignore_ascii_case(&entry.name))
+        {
+            if existing.source == SkillPromptSource::Platform
+                && entry.source == SkillPromptSource::Workspace
+            {
+                *existing = entry;
+            }
+            continue;
+        }
+        chosen.push(entry);
+    }
+    chosen.sort_by(|left, right| {
         left.name
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.name.cmp(&right.name))
     });
-    sorted.dedup_by(|left, right| left.name.eq_ignore_ascii_case(&right.name));
 
     let mut text = String::from(
-        "可用技能（Skills）\n\
-         下列技能里标「内置」的没有工作区文件：需要时用 `load_skill` 取正文。\n\
-         其余技能以文件形式在工作区里：先读 `.agents/skills/<name>/SKILL.md`，\n\
-         再按其中说明操作（脚本与参考资料在同目录下）。\n",
+        "## Available Skills\n\
+         Skills provide specialized capabilities. To activate, read `.agents/skills/{name}/SKILL.md`.\n",
     );
-    for entry in sorted {
-        text.push_str("- ");
-        text.push_str(&entry.name);
-        if entry.source == SkillPromptSource::Platform {
-            text.push_str("（内置）");
-        }
-        if entry.description.is_empty() {
-            text.push('\n');
+    let mut yours = String::new();
+    for entry in &chosen {
+        if entry.source == SkillPromptSource::Workspace {
+            push_skill_bullet(&mut yours, entry);
         } else {
-            text.push_str(": ");
-            text.push_str(&entry.description);
-            text.push('\n');
+            push_skill_bullet(&mut text, entry);
         }
     }
+    if !yours.is_empty() {
+        text.push_str("### Your skills\n");
+        text.push_str(&yours);
+    }
     Some(text)
+}
+
+/// 一条技能：`- **name**: desc`，有工具白名单时再接 ` (tools: a, b)`。
+///
+/// 描述里的换行压成空格，保证一项一行——清单进系统提示，多行会把后面的条目拆碎。
+fn push_skill_bullet(text: &mut String, entry: &SkillPromptEntry) {
+    text.push_str("- **");
+    text.push_str(&entry.name);
+    text.push_str("**");
+    let description = entry.description.replace(['\r', '\n'], " ");
+    if !description.is_empty() {
+        text.push_str(": ");
+        text.push_str(&description);
+    }
+    if !entry.tools.is_empty() {
+        text.push_str(" (tools: ");
+        text.push_str(&entry.tools.join(", "));
+        text.push(')');
+    }
+    text.push('\n');
 }
 
 /// 清单内容的稳定 hash（`sha256:<hex>`）：只用于"变了没有"的比较。
@@ -199,46 +242,80 @@ mod tests {
         );
         assert!(!first.contains('\u{0}'));
         // 名称与描述都在，正文行（"第二行正文"）也在描述里——但它不是 SKILL.md 全文。
-        assert!(first.contains("- review: 代码审查"), "{first}");
-        assert!(first.contains("- deploy: 发布流程"), "{first}");
-        // 固定用法说明不随内容变化。
-        assert!(first.contains("SKILL.md"), "{first}");
+        assert!(first.contains("- **review**: 代码审查"), "{first}");
+        assert!(first.contains("- **deploy**: 发布流程"), "{first}");
+        assert!(first.contains("### Your skills"), "{first}");
+        // 固定用法说明不随内容变化：激活方式是读 SKILL.md。
+        assert!(
+            first.contains("`.agents/skills/{name}/SKILL.md`"),
+            "{first}"
+        );
+        assert!(first.starts_with("## Available Skills\n"), "{first}");
         assert!(render_skills_prompt(&[]).is_none());
     }
 
     #[test]
-    fn platform_entries_are_marked_and_point_at_load_skill() {
+    fn platform_entries_tell_the_model_to_read_skill_md() {
         let entries = vec![
             SkillPromptEntry::new("review", "代码审查"),
             SkillPromptEntry::platform("market-watch", "盯盘"),
         ];
         let text = render_skills_prompt(&entries).expect("有技能就有清单");
-        assert!(text.contains("- market-watch（内置）: 盯盘"), "{text}");
         assert!(
-            text.contains("- review: 代码审查"),
-            "工作区技能不带内置标记: {text}"
+            text.contains("- **market-watch**: 盯盘"),
+            "平台技能在 Available Skills: {text}"
         );
         assert!(
-            text.contains("load_skill"),
-            "清单必须告诉模型内置技能怎么取正文: {text}"
+            text.contains("### Your skills\n- **review**: 代码审查"),
+            "{text}"
+        );
+        let available = text.split("### Your skills").next().expect("有分节");
+        assert!(
+            available.contains("- **market-watch**: 盯盘"),
+            "{available}"
+        );
+        assert!(
+            !available.contains("review"),
+            "用户技能不混进平台节: {available}"
+        );
+        assert!(
+            !text.contains("没有工作区文件"),
+            "物化之后不能再让模型去空目录里找: {text}"
+        );
+        assert!(
+            !text.contains("load_skill"),
+            "激活方式是读 SKILL.md，清单不再把 load_skill 当成内置技能的唯一入口: {text}"
         );
     }
 
-    /// 渲染层的兜底：同名两项同时进来时只保留先到的那条（内置项不多出一行）。
+    #[test]
+    fn tools_are_annotated_when_the_entry_declares_them() {
+        let entries =
+            vec![SkillPromptEntry::new("review", "代码审查").with_tools(["Read", "Bash"])];
+        let text = render_skills_prompt(&entries).expect("有技能就有清单");
+        assert!(
+            text.contains("- **review**: 代码审查 (tools: Read, Bash)"),
+            "{text}"
+        );
+    }
+
+    /// 渲染层的兜底：同名两项同时进来时只保留工作区那条（内置项不多出一行）。
     ///
     /// 正常路径在 `turn_skill_prompt` 里就去掉了被遮住的内置项；这里钉住的是
-    /// "去重规则与来源标记不打架"——否则模型会同时看到"[内置] 用 load_skill"
-    /// 与"读工作区文件"两条相反指令。
+    /// 不看输入顺序——否则模型会同时看到平台正文和用户正文两条指令。
     #[test]
     fn workspace_entry_wins_when_same_name_reaches_the_renderer() {
         let entries = vec![
-            SkillPromptEntry::new("market-watch", "用户版"),
             SkillPromptEntry::platform("market-watch", "内置版"),
+            SkillPromptEntry::new("market-watch", "用户版"),
         ];
         let text = render_skills_prompt(&entries).expect("有技能就有清单");
-        assert_eq!(text.matches("- market-watch").count(), 1, "{text}");
-        assert!(text.contains("- market-watch: 用户版"), "{text}");
-        assert!(!text.contains("market-watch（内置）"), "{text}");
+        assert_eq!(text.matches("**market-watch**").count(), 1, "{text}");
+        assert!(
+            text.contains("### Your skills\n- **market-watch**: 用户版"),
+            "{text}"
+        );
+        assert!(!text.contains("内置版"), "{text}");
     }
 
     #[test]

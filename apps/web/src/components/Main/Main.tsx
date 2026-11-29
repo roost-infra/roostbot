@@ -30,6 +30,7 @@ const routeChunks = {
   news: () => import('../../pages/Detail/NewsDetailPage'),
   automations: () => import('../../pages/Automations/Automations'),
   orders: () => import('../../pages/Orders/Orders'),
+  knowledge: () => import('../../pages/Knowledge/Knowledge'),
   plugins: () => import('../../pages/Plugins/Plugins'),
   store: () => import('../../pages/Store/Store'),
   apps: () => import('../../pages/Apps/Apps'),
@@ -49,6 +50,8 @@ const MarketView = lazyWithMotion(routeChunks.market);
 const NewsDetailPage = preloadableLazy(routeChunks.news);
 const Automations = lazyWithMotion(routeChunks.automations);
 const Orders = lazyWithMotion(routeChunks.orders);
+// The vault animates nothing of its own, so it skips the framer download.
+const Knowledge = preloadableLazy(routeChunks.knowledge);
 const Plugins = lazyWithMotion(routeChunks.plugins);
 // The store page animates nothing of its own, so it skips the framer download.
 const Store = preloadableLazy(routeChunks.store);
@@ -68,6 +71,7 @@ const routePreloads = {
   news: NewsDetailPage.preload,
   automations: Automations.preload,
   orders: Orders.preload,
+  knowledge: Knowledge.preload,
   plugins: Plugins.preload,
   store: Store.preload,
   apps: Apps.preload,
@@ -91,7 +95,7 @@ export function preloadRouteChunk(pathname: string): void {
 }
 
 // Warmed in the order the rail lists them, the likeliest next stops first.
-const WARM_ORDER = ['dashboard', 'chat', 'rooms', 'market', 'automations', 'plugins', 'store', 'apps', 'settings', 'orders', 'news'] as const satisfies readonly AppSection[];
+const WARM_ORDER = ['dashboard', 'chat', 'knowledge', 'rooms', 'market', 'automations', 'plugins', 'store', 'apps', 'settings', 'orders', 'news'] as const satisfies readonly AppSection[];
 const WARM_IDLE_TIMEOUT_MS = 2000;
 
 /** Warms every section's chunk once the shell is idle, one at a time so none
@@ -219,6 +223,7 @@ function Main() {
           <Route path="/p/:pluginId/*" element={<PluginPageHost />} />
           <Route path="/automations" element={<Automations />} />
           <Route path="/orders" element={<Orders />} />
+          <Route path="/knowledge" element={<Knowledge />} />
           <Route
             path="/plugins"
             element={

@@ -85,6 +85,8 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         Notification::ItemDelta { .. }
         | Notification::TurnStarted { .. }
         | Notification::InboxSpliced { .. }
+        // issue #122：`retry` 是恢复建议，不是历史事实；不进 items。
+        | Notification::Retry { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -398,10 +400,37 @@ fn ms_to_seconds(ms: u64) -> f64 {
 /// `step limit` 失败，前端只看到一句 "Failed to send message"。
 /// 上限存在的意义是防止模型无限循环，不是限制正常的多工具任务。
 fn max_steps() -> u32 {
-    std::env::var("ROOSTBOT_MAX_STEPS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .map_or(DEFAULT_MAX_STEPS, |steps| steps.clamp(1, 500))
+    let Some(raw) = std::env::var("ROOSTBOT_MAX_STEPS").ok() else {
+        return DEFAULT_MAX_STEPS;
+    };
+    let Some(steps) = raw.trim().parse::<u32>().ok() else {
+        tracing::warn!(value = %raw, "ROOSTBOT_MAX_STEPS 不是合法整数，用默认 {DEFAULT_MAX_STEPS}");
+        return DEFAULT_MAX_STEPS;
+    };
+    let clamped = steps.clamp(1, 500);
+    if clamped != steps {
+        tracing::warn!(
+            value = steps,
+            clamped,
+            "ROOSTBOT_MAX_STEPS 超出 1..=500，已归一"
+        );
+    }
+    clamped
+}
+
+/// 回合墙钟上限（`ROOSTBOT_TURN_WALL_CLOCK_SECS`，0/缺省 = 关闭）。
+///
+/// 只在回合边界检查（工具执行中不打断），超限给结构化 stopped。
+fn turn_wall_clock() -> Option<Duration> {
+    let raw = std::env::var("ROOSTBOT_TURN_WALL_CLOCK_SECS").ok()?;
+    let Ok(secs) = raw.trim().parse::<u64>() else {
+        tracing::warn!(value = %raw, "ROOSTBOT_TURN_WALL_CLOCK_SECS 不是合法秒数，忽略");
+        return None;
+    };
+    if secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(secs))
 }
 
 /// 默认步数：足够一个多工具回合（建多个 Bot / 批量取数 / 反复校验）。
@@ -678,9 +707,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         {
             registry = roostbot_tools::with_fs_tools(registry, fs);
         }
-        // 技能正文（issue #56）：清单只列名字，标「内置」的技能没有工作区文件，
-        // 只能按名字取正文。解析器绑定这一轮的身份与白名单；线程/工作区读不到
-        // 时不注册（没有解析能力比读到别人的技能安全）。
+        // 技能正文（issue #56 / #91）：清单只列名字，激活方式是读
+        // `.agents/skills/<name>/SKILL.md`。`load_skill` 仍按名字取正文
+        // （磁盘没有文件时回退到内置资产）。解析器绑定这一轮的身份与白名单；
+        // 线程/工作区读不到时不注册（没有解析能力比读到别人的技能安全）。
         if let Some(catalog) =
             crate::skill_catalog::for_thread(&state, thread_id, bot_owner.as_deref(), &bot_skills)
                 .await
@@ -839,6 +869,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             ModelCompactor::new(Arc::clone(&model)),
         );
         let mut engine = Engine::new(model, Arc::new(toolset), middlewares, max_steps());
+        // 回合墙钟：只在回合边界检查；0/缺省 = 关闭。
+        if let Some(limit) = turn_wall_clock() {
+            engine = engine.with_max_wall_clock(limit);
+        }
         // 续跑：审批已结算的调用在模型循环**之前**补结果（否则模型看不到这次调用）。
         engine = engine.with_resume_calls(resume);
         engine = engine.with_compression(Arc::new(compaction));
@@ -1014,12 +1048,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     });
 }
 
-/// 回合开始时的技能准备：物化到磁盘 + 收集清单（T7a / T8b / issue #56）。
+/// 回合开始时的技能准备：物化到磁盘 + 收集清单（T7a / T8b / issue #56 / #91）。
 ///
 /// 清单三层合并：用户 DB → 工作区 DB → agent 自装（物化目录），最后补**平台内置**。
-/// 平台技能不物化（见 `platform_skills` 的模块文档），只以 `name + description`
-/// 出现在清单里并标「内置」；正文由模型用 `load_skill` 取。同名时上层遮住内置
-/// （与 `GET /skills` 同一条 shadow 语义，停用行也遮）。
+/// 平台技能写进 `.agents/skills/<name>/SKILL.md`（`skills_sync`）；同名时上层遮住内置
+/// （与 `GET /skills` 同一条 shadow 语义，停用行也遮）。激活方式是读那个文件。
 ///
 /// 两件事都**尽力而为**：读不到工作区、物化失败都只少一份清单，不拦回合。
 ///
@@ -1096,9 +1129,9 @@ async fn turn_skill_prompt(
                 )
             }),
     );
-    // 平台内置：没有工作区文件，只能 `load_skill` 取正文。同名时用户/工作区/agent
-    // 优先（`shadowed`），行为与 `platform_skills::json` 的 shadow 语义一致；
-    // `bots.skills` 白名单同样收窄这一层。
+    // 平台内置：同名时用户/工作区/agent 优先（`shadowed`），行为与
+    // `platform_skills::json` 的 shadow 语义一致；`bots.skills` 白名单同样收窄这一层。
+    // 正文在物化后的 `.agents/skills/<name>/SKILL.md`，清单不再标「内置 / 无文件」。
     entries.extend(
         crate::platform_skills::PLATFORM_SKILLS
             .iter()
@@ -1549,7 +1582,7 @@ mod tests {
         sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let first = system_items(&store, thread_id).await;
         assert_eq!(first.len(), 1, "会话级 system 只写一次");
-        assert!(first[0].contains("- review"), "清单进了系统提示");
+        assert!(first[0].contains("- **review**"), "清单进了系统提示");
         let stored = store.load(thread_id).await.expect("读线程");
         assert!(
             stored
@@ -1576,7 +1609,7 @@ mod tests {
         let changed = system_items(&store, thread_id).await;
         assert_eq!(changed.len(), 2, "变化只追加一条");
         assert_eq!(changed[0], first[0], "会话级头部不能被改写");
-        assert!(changed[1].contains("- deploy"), "追加的是新清单");
+        assert!(changed[1].contains("- **deploy**"), "追加的是新清单");
 
         // 第三回合：又没变 → 仍然只有两条。
         sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
@@ -1598,12 +1631,10 @@ mod tests {
         );
     }
 
-    /// issue #56：会话 system 的技能清单必须包含平台内置技能，并说清「内置」的
-    /// 正文没有工作区文件、要用 `load_skill` 取。
-    ///
-    /// 这是 bug 的直接验收：之前清单只合 DB + agent 自装，模型看到的是空目录。
+    /// issue #56 / #91：会话 system 列出全部平台技能，并告诉模型去读 SKILL.md。
+    /// 回合开始后 44 个平台技能文件都在工作区里，且与内置资产逐字节相同。
     #[tokio::test]
-    async fn session_system_lists_platform_skills_as_builtin() {
+    async fn session_system_lists_platform_skills_as_files() {
         let store = Arc::new(MemoryThreadStore::new());
         let state = AppState::builder(test_settings(), None)
             .with_thread_store(store.clone())
@@ -1637,27 +1668,49 @@ mod tests {
         assert_eq!(items.len(), 1, "会话级 system 只写一次");
         let text = &items[0];
         assert!(
-            text.contains("- market-watch（内置）:"),
+            text.contains("## Available Skills"),
+            "清单标题对齐 dsalpha: {text}"
+        );
+        assert!(
+            text.contains("`.agents/skills/{name}/SKILL.md`"),
+            "激活方式是读 SKILL.md: {text}"
+        );
+        assert!(
+            text.contains("- **market-watch**:"),
             "内置技能必须在清单里: {text}"
         );
         assert!(
-            text.contains("- morning-note（内置）:"),
+            text.contains("- **morning-note**:"),
             "清单要覆盖全部内置技能: {text}"
         );
         assert!(
-            text.contains("load_skill"),
-            "内置技能没有工作区文件，清单必须给出取正文的工具: {text}"
+            !text.contains("没有工作区文件"),
+            "物化之后不能再说内置技能没有文件: {text}"
         );
-        // 数量 = 资产数：没有 DB / agent 技能时，44 个内置项全部出现。
-        let builtin = text
-            .lines()
-            .filter(|line| line.starts_with("- ") && line.contains("（内置）"))
-            .count();
+        assert!(
+            !text.contains("### Your skills"),
+            "没有用户技能时不写空的 Your skills 节: {text}"
+        );
+        let bullets = text.lines().filter(|line| line.starts_with("- **")).count();
         assert_eq!(
-            builtin,
+            bullets,
             crate::platform_skills::PLATFORM_SKILLS.len(),
             "内置项一个都不能少: {text}"
         );
+
+        let root = state.workspace_root(&workspace);
+        for skill in crate::platform_skills::PLATFORM_SKILLS {
+            let path = root
+                .join(".agents/skills")
+                .join(skill.name)
+                .join("SKILL.md");
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("平台技能文件不可读 {}: {err}", path.display()));
+            assert_eq!(content, skill.content, "{}", skill.name);
+        }
+        let manifest =
+            std::fs::read_to_string(root.join(".roostbot/skills-manifest.json")).expect("平台清单");
+        assert!(manifest.contains("\"market-watch\""), "{manifest}");
     }
 
     /// issue #56：同名用户技能遮住内置项（与 `GET /skills` 的 shadow 语义一致）。
@@ -1704,25 +1757,44 @@ mod tests {
         let items = system_items(&store, thread_id).await;
         let text = &items[0];
         assert!(
-            text.contains("- market-watch: 用户自己的盘面监视"),
+            text.contains("### Your skills\n- **market-watch**: 用户自己的盘面监视"),
             "用户技能顶替内置项: {text}"
         );
+        let platform_desc = crate::platform_skills::get("market-watch")
+            .expect("内置技能")
+            .description();
         assert!(
-            !text.contains("market-watch（内置）"),
-            "被遮住的内置项不能再出现: {text}"
+            !text.contains(&platform_desc),
+            "被遮住的内置描述不能再出现: {text}"
         );
         assert!(
-            text.contains("- morning-note（内置）:"),
+            text.contains("- **morning-note**:"),
             "其它内置项不受影响: {text}"
         );
-        let builtin = text
-            .lines()
-            .filter(|line| line.starts_with("- ") && line.contains("（内置）"))
-            .count();
+        let bullets = text.lines().filter(|line| line.starts_with("- **")).count();
         assert_eq!(
-            builtin,
-            crate::platform_skills::PLATFORM_SKILLS.len() - 1,
-            "恰好少一个内置项: {text}"
+            bullets,
+            crate::platform_skills::PLATFORM_SKILLS.len(),
+            "用户项补上被遮住的那一个，总数不变: {text}"
+        );
+
+        let file = state
+            .workspace_root(&workspace)
+            .join(".agents/skills/market-watch/SKILL.md");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("同名技能文件"),
+            "正文",
+            "磁盘上的文件必须是用户版本"
+        );
+        let manifest = std::fs::read_to_string(
+            state
+                .workspace_root(&workspace)
+                .join(".roostbot/skills-manifest.json"),
+        )
+        .expect("平台清单");
+        assert!(
+            !manifest.contains("\"market-watch\""),
+            "平台清单与列表一致：被遮住的名字不在里面: {manifest}"
         );
     }
 
@@ -1774,7 +1846,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].starts_with(&crate::system_prompt::base()));
         assert!(
-            first[0].contains("- market-watch（内置）:"),
+            first[0].contains("- **market-watch**:"),
             "平台技能清单在头部里: {first:?}"
         );
         assert!(!first[0].contains("用户投资画像"));
@@ -1885,12 +1957,17 @@ mod tests {
 
         // 1) legacy（无 bot）：不注入身份段（issue #68 起技能清单仍会出现在
         //    基础提示之后，所以这里只比头部 / 身份段，不比整段字节）。
+        //    平台技能清单在物化之后恒有。
         sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None).await;
         let legacy = system_items(&store, thread_id).await;
         assert_eq!(legacy.len(), 1);
         assert!(
             legacy[0].starts_with(&crate::system_prompt::base()),
             "基础提示必须在头部"
+        );
+        assert!(
+            legacy[0].contains("## Available Skills"),
+            "平台技能清单在头部里"
         );
         assert!(!legacy[0].contains("你的身份"), "无 bot 不注入身份段");
 

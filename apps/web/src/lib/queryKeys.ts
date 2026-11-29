@@ -403,6 +403,18 @@ export const queryKeys = {
     // Provider health — an instance-local read with its own cadence.
     health:  () => [...queryKeys.ashare.all, 'health'],
   },
+  // The knowledge vault (`/knowledge`) and the dashboard widgets that read it.
+  // No workspace id in any key: the API has none, it always means Home.
+  knowledge: {
+    all:    ['knowledge'],
+    /** The whole tree, listed to the depth the page asked for. */
+    notes:  (depth: number) => [...queryKeys.knowledge.all, 'notes', depth],
+    /** One note's body. */
+    note:   (path: string) => [...queryKeys.knowledge.all, 'note', path],
+    search: (q: string) => [...queryKeys.knowledge.all, 'search', q],
+    /** Notes the vault relates to one symbol (the related-stock widget). */
+    related: (symbol: string) => [...queryKeys.knowledge.all, 'related', symbol],
+  },
 
 };
 

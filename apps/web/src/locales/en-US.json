@@ -122,6 +122,7 @@
   "sidebar": {
     "dashboard": "Dashboard",
     "chatAgent": "Chat Agent",
+    "knowledge": "Knowledge",
     "marketView": "Market View",
     "automations": "Automations",
     "settings": "Settings",
@@ -1322,6 +1323,28 @@
         "noResults": "No matching notes.",
         "searchPlaceholder": "Search notes…",
         "unavailable": "Knowledge base not configured"
+      },
+      "knowledgeRecent": {
+        "title": "Recent notes",
+        "description": "What the agent wrote into the vault last — click to read.",
+        "all": "All",
+        "loading": "Loading…",
+        "failed": "Could not load",
+        "empty": "No notes yet. Ask the agent to write one.",
+        "kindNote": "note",
+        "kindStock": "stock"
+      },
+      "knowledgeRelatedStock": {
+        "title": "Related notes",
+        "description": "Vault notes about your watchlist and holdings.",
+        "all": "All",
+        "loading": "Reading related notes…",
+        "failed": "Could not load related notes",
+        "retry": "Retry",
+        "empty": "No related notes yet",
+        "emptyHint": "Notes that name one of your symbols show up here.",
+        "noSymbols": "Add a symbol to your watchlist or holdings to see related notes.",
+        "kindNote": "note"
       }
     },
     "brief": {
@@ -7075,6 +7098,10 @@
       "contentDesk": {
         "name": "Content Desk",
         "description": "Ideas, drafts, schedule, review and voice."
+      },
+      "knowledgeVault": {
+        "name": "Knowledge Vault",
+        "description": "The agent's notebook: recent and symbol-related notes on the dashboard."
       }
     },
     "hithink": {
@@ -7992,5 +8019,39 @@
     "openInBrowser": "Open in agent browser",
     "openInNewTab": "Open in new tab",
     "copyLink": "Copy link"
+  },
+  "knowledge": {
+    "title": "Knowledge",
+    "loading": "Reading the vault…",
+    "failed": "Could not read the knowledge base",
+    "retry": "Retry",
+    "welcome": "Pick a note on the left to start reading.",
+    "welcomeHint": "Press ⌘K to search the whole vault.",
+    "empty": {
+      "hint": "The vault is empty. Ask the agent to write the first note — say \"save this to the knowledge base\" in a chat."
+    },
+    "tree": {
+      "label": "Vault contents"
+    },
+    "note": {
+      "back": "Back",
+      "loading": "Reading the note…",
+      "failed": "This note could not be opened",
+      "updated": "Updated {{time}}",
+      "truncated": "The note is long — only its first part is shown",
+      "copyCode": "Copy code",
+      "imageMissing": "Could not load {{name}}"
+    },
+    "search": {
+      "open": "Search the vault",
+      "trigger": "Search notes",
+      "title": "Search the vault",
+      "placeholder": "Search the vault…",
+      "hint": "Type a word, such as a company, a sector or a symbol.",
+      "searching": "Searching…",
+      "noResults": "No matching notes",
+      "failed": "Search failed — try again",
+      "close": "Close"
+    }
   }
 }

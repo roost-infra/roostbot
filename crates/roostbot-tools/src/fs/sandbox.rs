@@ -184,6 +184,10 @@ impl FileSystem for SandboxFs {
                 content.len()
             )));
         }
+        // 平台技能在宿主清单里：沙箱写与本地写同一条拒绝，不因路径映射绕过。
+        if super::is_platform_skill_locked(&self.host_root, rel) {
+            return Err(super::platform_skill_refused(rel));
+        }
         let path = self.resolve(rel)?;
         self.server
             .write_file(&path, content, &self.policy)
@@ -239,6 +243,9 @@ impl FileSystem for SandboxFs {
     }
 
     async fn remove(&self, rel: &str) -> Result<RemoveOutcome, ToolError> {
+        if super::is_platform_skill_locked(&self.host_root, rel) {
+            return Err(super::platform_skill_refused(rel));
+        }
         let path = self.resolve(rel)?;
         // 与服务端同一条规则：文件 `rm -f`，空目录 `rmdir`（非空目录必须由调用方
         // 显式确认；这里不做递归删除）。路径只作为 `$1` 传入，不拼进脚本。
