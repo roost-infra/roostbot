@@ -486,8 +486,8 @@ async fn http_file_surface_reads_and_writes_the_sandbox() {
 
 /// 回合里写进沙箱的文件，HTTP 文件面立刻可见；宿主目录始终没有这个文件。
 ///
-/// 回合文件工具与 HTTP 文件面共用 [`roostbot_api::routes::workspaces::workspace_default_backend`]
-/// 选出的同一个 `SandboxFs`，所以这里直接按同一映射写沙箱即可代表"回合写"。
+/// 回合文件工具与 HTTP 文件面共用同一个 `workspace_composite_fs` 默认后端，
+/// 所以这里直接按同一映射写沙箱即可代表"回合写"。
 #[tokio::test]
 async fn turn_written_file_is_visible_to_the_http_file_surface() {
     let harness = Harness::with_daytona();
