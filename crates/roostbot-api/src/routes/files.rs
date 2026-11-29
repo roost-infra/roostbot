@@ -18,7 +18,8 @@
 //! 注意：下载 / 签名下载 / 路径解析 / 分片上传**仍直接操作宿主目录**
 //! （[`workspace_backend`]）。`ExecServer` 还没有二进制流式接口，这些端点在
 //! 远端 provider 下看不到沙箱独有/更新过的文件，见 `sandbox-providers.md` §15
-//! 的已知限制；迁移它们不在 issue #174 的范围。
+//! 的已知限制；迁移它们不在 issue #174 的范围。备份 / 恢复同理，但为了不返回
+//! 漏文件的"假备份"，远端 provider 下明确 501 `workspace_backup_unsupported`。
 //!
 //! 分片上传的临时片在 `<data_dir>/uploads/<upload_id>/`（[`AppState::uploads_root`]），
 //! 与工作区目录分开：未完成的上传不是工作区文件，取消时整目录删掉即可。
@@ -1233,16 +1234,34 @@ pub async fn resolve_path(
 
 // ---------------------------------------------------------------- 备份 / 恢复（#20）
 
+/// 备份/恢复只认宿主目录；远端 provider 下宿主**不是**工作区权威。
+///
+/// 与其返回"成功但漏掉沙箱文件"的假备份（会让人以为数据有备份，恢复时才发现
+/// 丢了），不如明确 501。迁移到沙箱需要先给 `ExecServer` 加二进制 / mtime 接口，
+/// 见 `docs/design/sandbox-providers.md` §15。
+fn host_backup_supported(state: &AppState) -> Result<(), ApiError> {
+    if crate::sandbox::remote_workspace_authority(state).is_some() {
+        return Err(ApiError::not_implemented_with(json!({
+            "code": "workspace_backup_unsupported",
+            "message": "远端 provider 的工作区以沙箱为权威；备份/恢复仍只扫描宿主目录，\
+                        为避免返回不完整的成功结果，本接口暂不支持。",
+        })));
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/workspaces/{workspace_id}/files/backup`
 ///
 /// 增量扫描工作区目录，把变化过的文件写进 manifest 与内容寻址 blob。
-/// 同工作区并发扫描返回 409 `backup_in_progress`。
+/// 同工作区并发扫描返回 409 `backup_in_progress`。远端 provider → 501
+/// `workspace_backup_unsupported`（见 [`host_backup_supported`]）。
 pub async fn backup_files(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
 ) -> Result<Json<BackupResponse>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    host_backup_supported(&state)?;
     let root = state.workspace_root(&workspace);
     let outcome = workspace_backup::sync(
         workspace.id,
@@ -1258,13 +1277,15 @@ pub async fn backup_files(
 /// `GET /api/v1/workspaces/{workspace_id}/files/backup-status`
 ///
 /// 目录文件 vs manifest → `backed_up` / `modified` / `untracked`。
-/// 只比 size + mtime（不读字节）；目录整块不见时按清单回。
+/// 只比 size + mtime（不读字节）；目录整块不见时按清单回。远端 provider → 501
+/// `workspace_backup_unsupported`。
 pub async fn backup_status(
     State(state): State<AppState>,
     principal: Principal,
     AxumPath(workspace_id): AxumPath<String>,
 ) -> Result<Json<BackupStatusResponse>, ApiError> {
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    host_backup_supported(&state)?;
     let root = state.workspace_root(&workspace);
     let outcome =
         workspace_backup::status(workspace.id, &root, state.stores.files_meta.as_ref()).await?;
@@ -1274,7 +1295,8 @@ pub async fn backup_status(
 /// `POST /api/v1/workspaces/{workspace_id}/files/restore-choice`
 ///
 /// body `{"choice": "snapshot" | "empty_folder"}`。没有待选择的恢复 → 409
-/// `no_restore_offer`：目录已经回来了，或另一个标签页已经选过。
+/// `no_restore_offer`：目录已经回来了，或另一个标签页已经选过。远端 provider →
+/// 501 `workspace_backup_unsupported`（恢复写宿主，沙箱看不到）。
 pub async fn restore_choice(
     State(state): State<AppState>,
     principal: Principal,
@@ -1290,6 +1312,7 @@ pub async fn restore_choice(
         }))
     })?;
     let workspace = workspace_for(&state, &principal, &workspace_id).await?;
+    host_backup_supported(&state)?;
     // 先消费标记：两个标签页同时点，只有一个能继续（另一个 409）。
     if !workspace_backup::take_restore_offer(workspace.id, state.stores.files_meta.as_ref()).await?
     {

@@ -808,22 +808,33 @@ impl DaytonaProvider {
             .cloned()
     }
 
-    /// 记录映射并且**按需**把宿主工作区上传到沙箱。
+    /// 记录宿主 → 沙箱的工作区映射；`seed` 时把宿主工作区当作**冷启动种子**
+    /// 上传到沙箱。
     ///
-    /// 上传按沙箱 id 去重：第一次 `create` 后同步一次；同一进程内后续回合复用
-    /// 沙箱，不再重复上传（回合内的写入留在沙箱里）。上传失败会把 id 从
-    /// `synced` 里删掉，下一次 `create` 重试。
+    /// **只有本次 `create` 真的新建了沙箱才允许 seed**（issue #174，方案 A）：
+    /// 复用/唤醒已有沙箱时，沙箱里的内容已经是权威——控制面重启后再次上传宿主
+    /// 旧副本，会把用户在沙箱里新写/改过的文件覆盖掉。`synced` 只用于同一进程内
+    /// 并发 `create` 的去重，它重启后为空，所以**不能**用来决定"要不要重新上传"。
+    ///
+    /// 种子上传失败时销毁刚建的沙箱（best effort）并把错误往上抛：没种完的沙箱
+    /// 不能当权威，下次 `create` 应该重新建一台再种。
     async fn attach_workspace(
         &self,
         handle: &SandboxHandle,
         spec: &SandboxSpec,
+        seed: bool,
     ) -> Result<(), ExecError> {
         let Some((host_root, _)) = spec.mounts.first() else {
             return Ok(());
         };
         let host_root = PathBuf::from(host_root);
         let sandbox_root = self.workspace_path(&host_root);
+        // 映射每个进程都要重新记一次：`exec_server` / `map_path` 靠它把宿主路径
+        // 换成沙箱路径；即使不 seed（复用已有沙箱）也不能省。
         self.remember_workspace(&handle.id, &host_root, &sandbox_root);
+        if !seed {
+            return Ok(());
+        }
 
         let first_sync = self
             .synced
@@ -842,13 +853,23 @@ impl DaytonaProvider {
                     sandbox = %handle.id,
                     host = %host_root.display(),
                     files = uploaded,
-                    "daytona 沙箱已同步宿主工作区"
+                    "daytona 沙箱已同步宿主工作区（冷启动种子）"
                 );
                 Ok(())
             }
             Err(err) => {
                 if let Ok(mut synced) = self.synced.lock() {
                     synced.remove(&handle.id);
+                }
+                // 没种完的沙箱不能当权威：删掉它，下次 create 从头来。清理失败
+                // 只记日志，不要用清理错误覆盖真正的上传失败。
+                if let Err(remove_err) = tolerate_gone(self.client.delete_sandbox(&handle.id).await)
+                {
+                    tracing::warn!(
+                        sandbox = %handle.id,
+                        error = %remove_err,
+                        "种子上传失败后清理沙箱失败"
+                    );
                 }
                 Err(err)
             }
@@ -952,22 +973,22 @@ impl SandboxProvider for DaytonaProvider {
             let handle = SandboxHandle::new(id.to_owned(), SandboxProviderKind::Daytona);
             match state {
                 SandboxState::Ready => {
-                    // 复用的沙箱也要保证宿主工作区在沙箱里存在（进程重启后的
-                    // 第一次 create 会重新上传；同一进程内按 id 去重）。
-                    self.attach_workspace(&handle, &spec).await?;
+                    // 已有沙箱：只记映射，**不上传**宿主种子——沙箱里的内容才是
+                    // 权威，控制面重启后也不能用宿主旧副本覆盖它（issue #174）。
+                    self.attach_workspace(&handle, &spec, false).await?;
                     return Ok(handle);
                 }
-                // 睡着/归档：叫醒它，文件还在。
+                // 睡着/归档：叫醒它，文件还在（同样不重新 seed）。
                 SandboxState::Stopped | SandboxState::Archived => {
                     self.client.start_sandbox(id).await?;
                     self.wait_ready(id, spec.ready_timeout_ms).await?;
-                    self.attach_workspace(&handle, &spec).await?;
+                    self.attach_workspace(&handle, &spec, false).await?;
                     return Ok(handle);
                 }
-                // 正在起（可能是上一次 create 的余波）：等它。
+                // 正在起（可能是上一次 create 的余波）：等它（不重新 seed）。
                 SandboxState::Starting => {
                     self.wait_ready(id, spec.ready_timeout_ms).await?;
-                    self.attach_workspace(&handle, &spec).await?;
+                    self.attach_workspace(&handle, &spec, false).await?;
                     return Ok(handle);
                 }
                 // 已经销毁：名字可以复用，继续新建。
@@ -989,7 +1010,8 @@ impl SandboxProvider for DaytonaProvider {
         if state_from_value(&value) != SandboxState::Ready {
             self.wait_ready(&id, spec.ready_timeout_ms).await?;
         }
-        self.attach_workspace(&handle, &spec).await?;
+        // 只有**这次真正新建**的沙箱才上传宿主种子（冷启动种子）。
+        self.attach_workspace(&handle, &spec, true).await?;
         Ok(handle)
     }
 
@@ -2201,6 +2223,98 @@ mod tests {
             Some(format!("{dest}/src/main.rs"))
         );
         assert_eq!(provider.map_path(Path::new("/tmp/x")), None);
+    }
+
+    /// issue #174：复用**已有**沙箱（控制面重启后的第一次 `create`）时，不能用
+    /// 宿主种子覆盖沙箱内容——宿主只是冷启动种子，沙箱才是权威。
+    #[tokio::test]
+    async fn create_reuses_an_existing_sandbox_without_reseeding() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("from-host.txt"), "stale host copy").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    // 同名沙箱已经存在且 Ready（模拟控制面重启后第一次 create）。
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => FakeResponse::json(
+                        200,
+                        r#"{"id":"sb-1","state":"started","name":"roostbot-ws-ws-012345678"}"#,
+                    ),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        let handle = provider.create(spec).await.unwrap();
+        assert_eq!(handle.id, "sb-1");
+
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.path_only() == "/toolbox/sb-1/files/bulk-upload"),
+            "复用已有沙箱不能重新上传宿主种子"
+        );
+        // 映射仍要记：重启后 exec_server / map_path 靠它把宿主路径换成沙箱路径。
+        assert_eq!(
+            provider.map_path(&root.join("from-host.txt")),
+            Some("/home/workspace/test/from-host.txt".to_owned())
+        );
+    }
+
+    /// 新建沙箱的种子上传失败：销毁这台没种完的沙箱（下次 create 重建），
+    /// 而不是留一台空沙箱被当成权威。
+    #[tokio::test]
+    async fn seed_failure_removes_the_new_sandbox() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let server =
+            FakeHttpServer::start(
+                |request| match (request.method.as_str(), request.path_only()) {
+                    ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                    ("POST", "/sandbox") => {
+                        FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                    }
+                    ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                        FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                    }
+                    ("POST", "/toolbox/sb-1/process/execute") => {
+                        FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                    }
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") => {
+                        FakeResponse::json(500, r#"{"message":"upload failed"}"#)
+                    }
+                    ("DELETE", "/sandbox/sb-1") => FakeResponse::json(200, "{}"),
+                    _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+                },
+            )
+            .await
+            .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        let err = provider.create(spec).await.unwrap_err();
+        assert!(
+            matches!(err, ExecError::Sandbox { .. }),
+            "种子上传失败要原样上报: {err:?}"
+        );
+
+        let deletes: Vec<RecordedRequest> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "DELETE" && request.path_only() == "/sandbox/sb-1")
+            .collect();
+        assert_eq!(deletes.len(), 1, "没种完的新沙箱必须被清理");
     }
 
     /// `read_file` / `write_file` / `list` 也走同一映射。

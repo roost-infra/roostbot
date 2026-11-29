@@ -14,10 +14,11 @@
 //!    HTTP 文件面与回合内文件工具共用 [`workspace_default_backend`] 选出的
 //!    `SandboxFs`；local / docker 仍以宿主目录为默认后端。`.agents/*` 永远走宿主。
 //!
-//! 仍**直接操作宿主目录**的路径（流式下载、签名下载、分片上传、备份、路径解析）
+//! 仍**直接操作宿主目录**的路径（流式下载、签名下载、分片上传、路径解析）
 //! 继续用 [`workspace_backend`]：`ExecServer` 目前只有文本 read/write，没有二进制
 //! 流式接口，这些端点迁移到沙箱是后续工作（见 `docs/design/sandbox-providers.md`
-//! §15 的已知限制）。
+//! §15 的已知限制）。备份 / 恢复同样只认宿主，远端 provider 下返回 501
+//! `workspace_backup_unsupported`，不返回漏文件的"成功"。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

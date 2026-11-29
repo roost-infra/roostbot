@@ -8,6 +8,7 @@
 //! - HTTP 写文件 → 沙箱收到映射后的路径，宿主目录不再被写；
 //! - 回合里写进沙箱的文件 → HTTP 列表/读取立刻可见（同一个根）；
 //! - `.agents/*` 仍走宿主 CompositeFs 挂载点，**不进沙箱**；
+//! - 备份/状态/恢复只认宿主，远端 provider 下明确 501 而不是假成功；
 //! - 未配置 provider（local）行为不变：还是写宿主目录。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -602,4 +603,38 @@ async fn local_provider_still_writes_the_host() {
             .contains(&"local.txt".to_owned()),
         "local 列表仍从宿主目录来"
     );
+}
+
+/// 备份 / 状态 / 恢复只认宿主目录：远端 provider 下明确 501，而不是返回
+/// "成功但漏掉沙箱文件"的假备份（CodeRabbit #174 review major）。
+#[tokio::test]
+async fn backup_endpoints_refuse_on_remote_provider() {
+    let harness = Harness::with_daytona();
+    let (workspace, _host_root, _) = harness.workspace().await;
+
+    let cases = [
+        (
+            "POST",
+            format!("/api/v1/workspaces/{workspace}/files/backup"),
+            None,
+        ),
+        (
+            "GET",
+            format!("/api/v1/workspaces/{workspace}/files/backup-status"),
+            None,
+        ),
+        (
+            "POST",
+            format!("/api/v1/workspaces/{workspace}/files/restore-choice"),
+            Some(json!({ "choice": "empty_folder" })),
+        ),
+    ];
+    for (method, uri, body) in cases {
+        let (status, body) = harness.send(method, &uri, body).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
+        assert_eq!(
+            body["detail"]["code"], "workspace_backup_unsupported",
+            "{uri}: {body}"
+        );
+    }
 }

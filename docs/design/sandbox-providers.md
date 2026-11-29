@@ -459,8 +459,12 @@ daytona 覆盖它。
 - 跳过 `.git` / `node_modules` / `target` / `.agents`；
 - 跳过大于 8 MiB 的单个文件，单次同步上限 2000 个文件 / 64 MiB；
 - 二进制按原字节上传；
-- **按沙箱 id 去重**：同一进程里同一沙箱只上传一次；上传失败会把 id 从已同步
-  集合里删掉，下个回合的 `create` 重试。
+- **只在新沙箱创建时上传**（issue #174）：宿主种子只用于冷启动；复用/唤醒已有
+  沙箱（**包括控制面重启后的第一次 `create`**）不再上传，否则会用宿主旧副本
+  覆盖沙箱里新写的内容。进程内的 `synced` 集合只用于并发 `create` 去重，重启后
+  为空，不作为"要不要重新上传"的依据；
+- 种子上传失败会**销毁刚建的沙箱**（best effort）并把错误上报：没种完的沙箱不能
+  当权威，下次 `create` 重建后重试。
 
 如果映射后的 `cwd` / 写文件的父目录在沙箱里还不存在，执行器先发一次
 `mkdir -p -- <dir>`（同一目录只发一次），再发真正的命令。
@@ -749,8 +753,9 @@ export ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST=ptc-xxxx.trycloudflare.com
 `crates/roostbot-api/src/routes/workspaces.rs` 的 `workspace_default_backend`
 据此造默认后端。HTTP 面与回合都调用同一个 `workspace_composite_fs`，不再各自
 拼后端——否则又回到"三套视图"（回合写沙箱 / HTTP 读写宿主 / `.agents` 在宿主）。
-`attach_workspace` 的 `create` 上行同步仍然保留，但只是**冷启动种子**：之后以
-沙箱为准，宿主目录不再有回合/HTTP 写入的副本。决策记录见
+`create` 的上行同步仍然保留，但只是**新沙箱的冷启动种子**：复用/唤醒已有沙箱
+（包括控制面重启后的第一次 `create`）不再上传宿主副本，之后一律以沙箱为准；
+宿主目录不再有回合/HTTP 写入的副本（见 §9）。决策记录见
 `docs/adr/0030-sandbox-workspace-authority.md`。
 
 ### `.agents` 边界（不是路径 bug）
@@ -760,8 +765,12 @@ export ROOSTBOT_DAYTONA_DOMAIN_ALLOWLIST=ptc-xxxx.trycloudflare.com
 沙箱的 **shell** 里：
 
 ```sh
-ls .agents          # 404 / No such file —— 设计如此
+ls .agents          # 被 run_command 拦下并提示用文件工具（不再进入沙箱执行）
 ```
+
+`run_command` 的 mount_guard 会拒绝带分隔符的 `.agents/**`，也会拒绝**裸引用**
+（`ls .agents`、`cd .agents`），提示"记忆在宿主挂载点，请改用 read_file /
+write_file / list_dir"。这样模型不会把"沙箱里没有 `.agents`"误读成"没有记忆"。
 
 记忆/技能不在沙箱文件系统里：要读它们用**文件工具**（`read_file` /
 `list_dir`，走 CompositeFs 挂载点）或 HTTP 文件面，不要用 `run_command` 去沙箱
@@ -777,11 +786,16 @@ stat 或流式传输。因此 HTTP 面里**仍直接操作宿主目录**的端�
 - `GET /files/download`、`/files/download-url`、`/files/by-token`
   （流式下载 / 签名下载）；
 - `POST /files/resolve`（路径解析）；
-- `POST /files/uploads/*` 分片上传（大文件）；
-- 备份 / 恢复（`/files/backup*`）。
+- `POST /files/uploads/*` 分片上传（大文件）。
 
-路线：给 `ExecServer` 增加二进制 / 元数据接口后把这些端点也迁到沙箱。
-issue #158（PTC `code.py`）是同一类问题的另一个特例，单独处理。
+**备份 / 恢复**（`/files/backup`、`/files/backup-status`、
+`/files/restore-choice`）在远端 provider 下**明确返回 501**
+`workspace_backup_unsupported`：它们只扫宿主目录，迁就着返回成功会漏掉只存在于
+沙箱的文件（假备份比没有备份更危险，恢复时才发现丢数据）。本地 / docker 行为
+不变。
+
+路线：给 `ExecServer` 增加二进制 / mtime 接口后把下载、分片上传、备份也迁到
+沙箱。issue #158（PTC `code.py`）是同一类问题的另一个特例，单独处理。
 
 ### 验收方式
 
