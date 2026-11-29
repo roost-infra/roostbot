@@ -89,6 +89,11 @@ fn native_error(err: roostbot_market::MarketError) -> IntegrationError {
             code: "earnings_calendar_unavailable",
             message: format!("未知标的：{symbol}"),
         },
+        // 组合风险专用（日历端点不会产生它）：防御性归到"上游给了不能用的东西"。
+        Native::InsufficientHistory { available, minimum } => IntegrationError::UpstreamInvalid {
+            provider: "calendar",
+            message: format!("历史不足：至少需要 {minimum} 个交易日，实际只有 {available} 个"),
+        },
     }
 }
 

@@ -76,6 +76,14 @@
     "path": "/api/v1/workspaces/reorder"
   },
   {
+    "method": "GET",
+    "path": "/api/v1/workspaces/{workspace_id}/tool-surface"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/workspaces/{workspace_id}/tool-surface"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/move"
   },
@@ -822,6 +830,10 @@
   {
     "method": "GET",
     "path": "/api/v1/market-data/ashare/sentiment"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/market-data/ashare/combo-risk"
   },
   {
     "method": "GET",

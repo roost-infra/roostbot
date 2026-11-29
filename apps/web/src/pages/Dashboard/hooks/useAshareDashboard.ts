@@ -25,6 +25,7 @@ import { useDashboardContext } from '../widgets/framework/DashboardDataContext';
 import type { WatchlistRow } from './useWatchlistData';
 import {
   getAshareBreadth,
+  getAshareComboRisk,
   getAshareHealth,
   getAshareIndexSnapshot,
   getAshareIndicators,
@@ -37,6 +38,7 @@ import {
 } from '../utils/ashare';
 import type {
   AshareBreadth,
+  AshareComboRisk,
   AshareHealth,
   AshareIndicators,
   AshareLimitPoolKind,
@@ -548,6 +550,48 @@ export function useAshareUnusual(
     unusual,
     asOf: unusual?.asOf ?? null,
     stale: unusual?.stale === true || (query.isError && unusual !== null),
+    loading: query.isLoading,
+    error: query.error,
+    refetch: () => { void query.refetch(); },
+  };
+}
+
+// The server caches a combo-risk answer for 300s, so a faster poll would only
+// re-read its cache; a shorter staleTime keeps a manual retry from being
+// swallowed by the entry the failed read already has.
+const COMBO_RISK_REFETCH_MS = 300_000;
+const COMBO_RISK_STALE_TIME_MS = 30_000;
+
+export interface AshareComboRiskResult extends AshareAggregateView {
+  comboRisk: AshareComboRisk | null;
+}
+
+/**
+ * A watchlist read as one book: volatility, drawdown, beta and the cross-
+ * holdings correlation matrix over the requested window.
+ *
+ * `weights` is the reader's split in the order of `symbols`; null asks for
+ * equal weights. Nothing is read for an empty list — with no holdings there is
+ * no portfolio to describe.
+ */
+export function useAshareComboRisk(
+  symbols: readonly string[],
+  weights: number[] | null,
+  days: number,
+): AshareComboRiskResult {
+  const query = useQuery({
+    queryKey: queryKeys.ashare.comboRisk(symbols, weights, days),
+    queryFn: ({ signal }) => getAshareComboRisk(symbols, { weights, days }, { signal }),
+    enabled: symbols.length > 0,
+    staleTime: COMBO_RISK_STALE_TIME_MS,
+    refetchInterval: COMBO_RISK_REFETCH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const comboRisk = query.data ?? null;
+  return {
+    comboRisk,
+    asOf: comboRisk?.asOf ?? null,
+    stale: comboRisk?.stale === true || (query.isError && comboRisk !== null),
     loading: query.isLoading,
     error: query.error,
     refetch: () => { void query.refetch(); },

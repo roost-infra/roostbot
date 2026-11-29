@@ -628,6 +628,11 @@ pub(crate) struct RunStart {
     /// `None` = 没算出来 / 这条起跑路径没有技能清单（测试装配）：**不记录**
     /// 读触发，避免把装配失败或身份缺失当成本回合"没有任何技能可用"。
     pub known_skills: Option<Vec<String>>,
+    /// 本轮带进来的排队文件评论（issue #198）；空 = 没有。
+    ///
+    /// 与技能同一落点：历史尾部一条临时消息（见 `message_comments` 的模块文档）。
+    /// 评论在起跑前已被领走（`delivery = sent`），这里只负责渲染。
+    pub comments: Vec<crate::message_comments::InjectedComment>,
     pub model: Arc<dyn Model>,
     /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
     ///
@@ -822,6 +827,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         resume,
         skills,
         known_skills,
+        comments,
         model,
         context_window,
         bot,
@@ -1251,6 +1257,25 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             toolset
         };
 
+        // 工作区级工具面（issue #193 / ADR 0032）：裁剪 + 暴露模式。
+        //
+        // 位置是刻意的，三点都不能挪：
+        // 1. **在 direct 之后**：MCP 工具名到这一步才存在（预设还要走 `tools/list`）；
+        // 2. **在 PTC 二次装配之前**：`execute_code` 的 SDK 只导出本回合真正允许的
+        //    工具——裁剪放在它之后，脚本侧就还能调到被禁的工具；
+        // 3. **在 `timed_tools` 之前**：那是"所有注册之后"的最后一层装饰器。
+        //
+        // 配置**每回合只读一次**，所以运行中改配置 = 下一回合生效，历史 system
+        // 提示词永不被重写（与 skills 的追加语义一致）。
+        // 读失败 = **不知道用户禁用了什么** → fail closed（空工具面），绝不按默认
+        // 装配把已禁用的工具还给模型。"没有配置行"走的是 `Some(默认)`，不会到这里。
+        let surface_settings =
+            crate::tool_surface::settings_for_workspace(&state, workspace_id).await;
+        let toolset = match &surface_settings {
+            Some(settings) => crate::tool_surface::apply(toolset, settings),
+            None => crate::tool_surface::clear(toolset),
+        };
+
         // PTC 的二次装配：只有 `execute_code` 还在工具面里时才重装配（被 deny 就不装）。
         if toolset.get(EXECUTE_CODE_TOOL).is_some()
             && let Some((server, root, cwd)) = ptc_exec
@@ -1266,6 +1291,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             // 否则 PTC 的 SDK 路径就绕过了人持有 control 时的拒绝。
             let code: Arc<dyn roostbot_agent::tool::Tool> = Arc::new(code);
             toolset.register(desktop_gate.wrap(code));
+            // 二次装配在裁剪**之后**重新注册了这一条，所以它自己也要跟着压：
+            // 否则一条完整描述就抵掉 compact 的收益。
+            if surface_settings.as_ref().is_some_and(|settings| {
+                settings.tool_exposure_mode
+                    == roostbot_protocol::tool_surface::ToolExposureMode::Compact
+            }) {
+                crate::tool_surface::compact_tool(&toolset, EXECUTE_CODE_TOOL);
+            }
         }
         // 流式指标的工具计时：必须在**所有注册之后**（内置 / 窄化 / direct / PTC 二次装配），
         // 否则后注册的工具不会进 `tool_ms`。只换一层装饰器，工具面签名与语义不变。
@@ -1336,6 +1369,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 诊断把它算成 ephemeral。没有技能时这里什么都不做，请求体逐字节不变。
         if !skills.is_empty() {
             messages.push(Message::user(crate::message_skills::render(&skills)));
+        }
+        // 排队的文件评论（issue #198）：同样追加在尾部，不进 items。放在技能
+        // **之后**——评论是这一轮具体要改的地方，离模型最近。
+        if !comments.is_empty() {
+            messages.push(Message::user(crate::message_comments::render(&comments)));
         }
 
         let (result, next_turn) = {
@@ -1833,8 +1871,34 @@ mod tests {
         model: Arc<dyn Model>,
         skills: Vec<crate::message_skills::InjectedSkill>,
     ) {
-        start_with_known_skills(
-            state, thread_id, prompt, index, history, model, skills, None,
+        start_turn_in(
+            state, thread_id, None, prompt, index, history, model, skills, None,
+        )
+        .await;
+    }
+
+    /// 带**工作区**的起跑：issue #193 的工具面配置是按工作区读的，测试要走同一条路。
+    #[allow(clippy::too_many_arguments)]
+    async fn start_in_workspace(
+        state: &AppState,
+        thread_id: ThreadId,
+        workspace_id: Option<roostbot_core::WorkspaceId>,
+        prompt: &str,
+        index: u32,
+        history: Vec<Message>,
+        model: Arc<dyn Model>,
+        skills: Vec<crate::message_skills::InjectedSkill>,
+    ) {
+        start_turn_in(
+            state,
+            thread_id,
+            workspace_id,
+            prompt,
+            index,
+            history,
+            model,
+            skills,
+            None,
         )
         .await;
     }
@@ -1844,6 +1908,33 @@ mod tests {
     async fn start_with_known_skills(
         state: &AppState,
         thread_id: ThreadId,
+        prompt: &str,
+        index: u32,
+        history: Vec<Message>,
+        model: Arc<dyn Model>,
+        skills: Vec<crate::message_skills::InjectedSkill>,
+        known_skills: Option<Vec<String>>,
+    ) {
+        start_turn_in(
+            state,
+            thread_id,
+            None,
+            prompt,
+            index,
+            history,
+            model,
+            skills,
+            known_skills,
+        )
+        .await;
+    }
+
+    /// 全部维度的唯一实现（工作区 + 本回合可用技能名）。
+    #[allow(clippy::too_many_arguments)]
+    async fn start_turn_in(
+        state: &AppState,
+        thread_id: ThreadId,
+        workspace_id: Option<roostbot_core::WorkspaceId>,
         prompt: &str,
         index: u32,
         history: Vec<Message>,
@@ -1877,7 +1968,7 @@ mod tests {
             state,
             RunStart {
                 thread_id,
-                workspace_id: None,
+                workspace_id,
                 run_id,
                 turn_id,
                 history,
@@ -1886,6 +1977,7 @@ mod tests {
                 resume: Vec::new(),
                 skills,
                 known_skills,
+                comments: Vec::new(),
                 model,
                 context_window: 128_000,
                 bot: None,
@@ -2008,6 +2100,131 @@ mod tests {
             .into_iter()
             .filter(|text| text.starts_with(crate::runtime_context::STAMP_MARKER))
             .collect()
+    }
+
+    /// issue #193 / ADR 0032：工作区工具面配置**在下一回合**生效。
+    ///
+    /// 断言的是模型真正收到的 `tools`（不是 registry 的内部状态）——验收口径就是
+    /// "禁用某工具后，模型工具列表里没有它"与"compact 模式下前缀变小"。
+    #[tokio::test]
+    async fn workspace_tool_settings_take_effect_on_the_next_turn() {
+        use roostbot_protocol::tool_surface::{
+            COMPACT_DESCRIPTION_CHARS, ToolExposureMode, WorkspaceToolSettings,
+        };
+
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+        let workspace = home_workspace(&state, "user-a");
+        state
+            .stores
+            .workspace
+            .ensure_home(workspace.clone())
+            .await
+            .expect("建 home 工作区");
+        let thread_id = ThreadId::now();
+        store
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: workspace.id,
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings::default(),
+                    updated_at: String::new(),
+                },
+                "user-a",
+            )
+            .await
+            .expect("建线程");
+
+        let model = Arc::new(RecordingModel::new(vec![
+            ModelResponse {
+                text: Some("第一轮回复".to_owned()),
+                ..ModelResponse::default()
+            },
+            ModelResponse {
+                text: Some("第二轮回复".to_owned()),
+                ..ModelResponse::default()
+            },
+        ]));
+
+        // 第一回合：默认配置（不裁剪 + detailed）——工具面里该有的都在。
+        start_in_workspace(
+            &state,
+            thread_id,
+            Some(workspace.id),
+            "第一个问题",
+            1,
+            Vec::new(),
+            model.clone(),
+            Vec::new(),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+        let first = model.requests()[0].clone();
+        assert!(
+            first.tools.iter().any(|tool| tool.name == "update_plan"),
+            "默认配置下工具必须在面里: {:?}",
+            first
+                .tools
+                .iter()
+                .map(|tool| &tool.name)
+                .collect::<Vec<_>>()
+        );
+
+        // 回合之间改配置：只影响**下一回合**。
+        state
+            .stores
+            .workspace
+            .set_tool_settings(
+                workspace.id,
+                WorkspaceToolSettings {
+                    disabled_tools: vec!["update_plan".to_owned()],
+                    tool_exposure_mode: ToolExposureMode::Compact,
+                    ..WorkspaceToolSettings::default()
+                },
+            )
+            .await
+            .expect("写工具面配置");
+
+        let (history, turn_index) = load_history(&state, thread_id).await.expect("读历史");
+        start_in_workspace(
+            &state,
+            thread_id,
+            Some(workspace.id),
+            "第二个问题",
+            turn_index,
+            history,
+            model.clone(),
+            Vec::new(),
+        )
+        .await;
+        wait_finished(&store, thread_id).await;
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2, "两轮各一次模型调用");
+        let second = &requests[1];
+        assert!(
+            !second.tools.iter().any(|tool| tool.name == "update_plan"),
+            "禁用的工具必须从模型工具列表里消失"
+        );
+        assert!(!second.tools.is_empty(), "其余工具还在面里");
+        for tool in &second.tools {
+            assert!(
+                !tool.description.contains('\n'),
+                "compact 下描述必须是一行: {}",
+                tool.name
+            );
+            assert!(
+                tool.description.chars().count() <= COMPACT_DESCRIPTION_CHARS,
+                "compact 下每条描述不超过上限（省略号计入）: {} = {}",
+                tool.name,
+                tool.description.chars().count()
+            );
+        }
     }
 
     /// 线程里所有 `system_message` 的正文（按写入顺序）。
