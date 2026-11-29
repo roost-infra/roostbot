@@ -100,7 +100,7 @@ fn timeout_secs(raw: Option<&str>, default: u64) -> Option<std::time::Duration> 
         .filter(|value| !value.is_empty())
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(default);
-    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+    (secs > 0).then_some(std::time::Duration::from_secs(secs))
 }
 
 /// 模型请求共用的 HTTP client。

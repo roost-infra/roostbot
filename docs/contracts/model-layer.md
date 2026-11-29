@@ -28,6 +28,19 @@
    被藏起来，出问题时最难定位的正是那层。
 4. `rig-core` 仍是**可选**：如果后面要覆盖十家以上，用它替换前两个适配器，只换实现。
 
+### provider 请求的超时（issue #187 之后）
+
+共享的 `http_client()`（`crates/roostbot-providers/src/lib.rs`）默认开启两个超时：
+
+| 环境变量 | 默认 | 含义 |
+|---|---|---|
+| `ROOSTBOT_PROVIDER_CONNECT_TIMEOUT_SECS` | 10 | TCP/TLS 建连超时 |
+| `ROOSTBOT_PROVIDER_READ_TIMEOUT_SECS` | 300 | **空闲读**超时：多久没收到任何字节算超时 |
+
+两者都支持 `0` 关闭。为什么必须有：没有任何超时时，"网关接受连接但不回响应头"会让
+`send()` 永远挂着——既没有错误、也就没有 `Timeout` 分类，引擎的重试与降级链永远
+不会触发。空闲读超时对长流是安全的：它只看"多久没收到字节"，不看总时长。
+
 ## 2. 我们的 `Model` trait 是唯一的耦合点
 
 ```rust
