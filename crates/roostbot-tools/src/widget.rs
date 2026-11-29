@@ -348,7 +348,31 @@ fn sanitize_json_literals(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let bytes = body.as_bytes();
     let mut index = 0usize;
+    let mut in_string = false;
     while index < bytes.len() {
+        // 字符串里的 `"NaN"` 是一个字符串值，不是字面量：只有**结构位置**上的
+        // 裸标识符才该改写。`"NaNCount"` 这类键名同理（前一字节是标识符字符）。
+        if in_string {
+            let ch = body[index..].chars().next().expect("非空");
+            out.push(ch);
+            index += ch.len_utf8();
+            if ch == '\\' {
+                // 转义：把下一个字符原样搬过去，`\"` 不会提前收尾。
+                if let Some(next) = body[index..].chars().next() {
+                    out.push(next);
+                    index += next.len_utf8();
+                }
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if bytes[index] == b'"' {
+            in_string = true;
+            out.push('"');
+            index += 1;
+            continue;
+        }
         let previous_is_boundary = index == 0 || !is_ident_byte(bytes[index - 1]);
         if previous_is_boundary {
             // 长的先试：`-Infinity` 必须先于 `Infinity`，否则会留下一个孤立的 `-`。
@@ -655,7 +679,8 @@ fn normalize_app_path(raw: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode(trimmed);
-    // 去掉查询串之前先把路径段规整：`..` 与空段丢弃，避免穿出应用的根。
+    // 去掉查询串之前先把路径段规整：`..` 弹掉上一段（标准路径语义），空段与 `.`
+    // 丢弃。输出的路径因此总是从根重新拼出来的，带不出应用的根。
     let (path_part, query) = match decoded.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (decoded.as_str(), None),
@@ -663,10 +688,13 @@ fn normalize_app_path(raw: &str) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
     for segment in path_part.split('/') {
         let segment = segment.trim();
-        if segment.is_empty() || segment == "." || segment == ".." {
-            continue;
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
         }
-        segments.push(segment);
     }
     let mut path = format!("/{}", segments.join("/"));
     if let Some(query) = query {
