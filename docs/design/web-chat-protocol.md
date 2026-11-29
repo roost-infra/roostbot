@@ -1,15 +1,15 @@
 # 对话页协议适配（我们 → dsalpha 前端）
 
 > 前端是 dsalpha `web/` 的 fork，它的对话页状态机消费的是一套**命名 SSE 事件**。
-> 我们的后端发 **typed Frame**（7 个通知类型 + ItemKind 变体）。
+> 我们的后端发 **typed Frame**（8 个通知类型 + ItemKind 变体）。
 > 这一层是**唯一需要改前端状态投影**的地方，放在 `apps/web/src/lib/roostbot/`。
 
 ## 我们的出口
 
 ```rust
 // crates/roostbot-protocol/src/notification.rs
-TurnStarted · ItemStarted · ItemDelta · ItemUpdated · ItemCompleted
-InboxSpliced · TurnCompleted
+TurnStarted · Heartbeat · ItemStarted · ItemDelta · ItemUpdated · ItemCompleted
+InboxSpliced · Retry · TurnCompleted
 ```
 
 `ItemKind`：`UserMessage` / `AgentMessage` / `Reasoning` / `ToolCall` / `ToolResult` /
@@ -89,6 +89,32 @@ InboxSpliced · TurnCompleted
 
 `ItemCompleted(ToolCall)` 既结束工具行、又要落参数与状态；
 `projectFrame` 返回 `Vec<Event>` 而不是单个事件。
+
+### 4. 内容心跳（issue #196）
+
+长模型调用 / 长工具执行期间 SSE 可能很久没有帧。`RunHeartbeat` 在**同一个 ticker**
+上（数据库续租仍按 `ROOSTBOT_RUN_HEARTBEAT_SECS`）于静默超过
+`ROOSTBOT_SSE_HEARTBEAT_SECS`（默认 10s，`0`/`off` 关闭）时广播：
+
+```
+id: run:<run_id>#<seq>
+event: heartbeat
+data: {"run_id":"…","thread_id":"…","seq":N,"type":"heartbeat",
+       "turn_id":"…","ts":1700000000000}
+```
+
+- `seq` 就是 `run:<run_id>#<seq>` 游标里的步骤号；心跳不改任何业务状态。
+- 前端投影把 `heartbeat` 当**未知通知**忽略（`projectFrame` 的 `default` → `[]`），
+  不会渲染成消息；字节到达会喂 `watchStreamSilence`，所以长调用不会被误判成断流。
+- 关掉心跳（`ROOSTBOT_SSE_HEARTBEAT_SECS=0`）时行为与加这一帧之前完全一致：
+  仍然只有 axum 的 15s `keepalive` 注释/事件。
+- **反代 / 客户端 idle timeout 必须大于心跳间隔**（建议 ≥ 3 倍，即 ≥ 30s）：
+  否则模型还没输出第一帧，连接就先被反代掐断。nginx 示例：
+
+  ```nginx
+  proxy_read_timeout 60s;
+  proxy_buffering off;   # 或依赖响应头 X-Accel-Buffering: no
+  ```
 
 ## 落点与规则
 

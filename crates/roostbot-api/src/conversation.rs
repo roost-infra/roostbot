@@ -54,12 +54,16 @@ struct HubSink {
     persist: mpsc::UnboundedSender<Item>,
     /// 本回合的流式指标，在**帧真正离开进程之前**打点（见 `stream_metrics` 模块文档）。
     metrics: std::sync::Arc<MetricsRecorder>,
+    /// 最近一次真正发帧的时刻；SSE 内容心跳据此判断"模型静默了多久"（issue #196）。
+    activity: std::sync::Arc<crate::run_lease::StreamActivity>,
 }
 
 impl AgentSink for HubSink {
     fn emit(&self, record: AgentEventRecord) {
         let frames = self.mapper.lock().expect("映射器锁未被毒化").push(&record);
         if !frames.is_empty() {
+            // 有帧要进广播通道：内容心跳从现在重新计时。
+            self.activity.touch();
             // 只记第一次：第一帧 = 客户端能观察到"回合已开始"的时刻。
             self.metrics.record_frame();
         }
@@ -88,6 +92,8 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::InboxSpliced { .. }
         // issue #122：`retry` 是恢复建议，不是历史事实；不进 items。
         | Notification::Retry { .. }
+        // issue #196：内容心跳只走传输层，不是历史事实。
+        | Notification::Heartbeat { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -607,6 +613,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         source = source.as_str(),
     );
 
+    // 内容心跳的活动时钟：与本回合的帧发射共享（sink 每发一帧 touch 一次）。
+    let stream_activity = std::sync::Arc::new(crate::run_lease::StreamActivity::new());
+
     let run = async move {
         // 回合的 turn id 也进 scope：工具要按回合落库（交棒命令的归属）。
         let scope = AgentScope::root(thread_id, run_id).with_turn_id(turn_id);
@@ -618,11 +627,26 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         //
         // 拿不到租约（`heartbeat_run` 返回 false）= 清扫已经把这行收口；心跳任务
         // 会撤销在飞引擎（fencing），避免"行已 failed、引擎还在写"的两个写手。
-        let heartbeat = crate::run_lease::RunHeartbeat::spawn(
+        //
+        // issue #196：同一个 ticker 也负责 SSE 内容心跳（模型/工具静默超过
+        // `ROOSTBOT_SSE_HEARTBEAT_SECS` 时发 `heartbeat` 帧），不再另起定时器。
+        let content_heartbeat =
+            crate::run_lease::SseHeartbeat::from_env()
+                .interval()
+                .map(|every| {
+                    crate::run_lease::ContentHeartbeat::new(
+                        hub.clone(),
+                        turn_id,
+                        every,
+                        stream_activity.clone(),
+                    )
+                });
+        let heartbeat = crate::run_lease::RunHeartbeat::spawn_with_content(
             store.clone(),
             run_id,
             crate::run_lease::RunLease::from_env().heartbeat(),
             cancellation.clone(),
+            content_heartbeat,
         );
 
         // 引擎事件：帧走广播，item 快照走单写队列（保序）。
@@ -676,6 +700,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             run_id,
             persist: persist_tx,
             metrics: metrics.clone(),
+            activity: stream_activity.clone(),
         };
 
         // 权限主体：线程所有者（权威来源），用户级永久允许从 `user_preferences`

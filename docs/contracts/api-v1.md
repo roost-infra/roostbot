@@ -202,9 +202,10 @@ Last-Event-ID: run:<run_id>#<seq>     // 重连时替代 after
 | 项 | 约定 |
 |---|---|
 | 帧格式 | `id: run:<run_id>#<seq>` / `event: <type>` / `data: <json>` / 空行 |
-| 事件类型 | `turn_started`、`item_started`、`item_delta`、`item_updated`、`item_completed`、`inbox_spliced`、`retry`、`turn_completed` |
+| 事件类型 | `turn_started`、`heartbeat`、`item_started`、`item_delta`、`item_updated`、`item_completed`、`inbox_spliced`、`retry`、`turn_completed` |
 | 可重试失败 | `retry` 帧（`auto_retry` / `retry_count` / `max_retries` / `recovery: "retry"`）发在 `turn_completed{status=failed}` **之前**；`turn_completed.recovery="retry"` 指向 `POST /threads/{id}/retry`（ADR 0023）。不可重试的失败没有 `recovery` 字段 |
-| 心跳 | 每 **15s** 一条注释帧 `: ping`（不占 seq，不进历史） |
+| 连接保活 | 每 **15s** 一条注释帧 `: keepalive`（不占 seq，不进历史） |
+| 内容心跳 | 模型/工具静默 ≥ `ROOSTBOT_SSE_HEARTBEAT_SECS`（默认 10s；`0`/`off` 关闭）时发 `heartbeat{turn_id, ts}`；走 seq 与回放缓冲，客户端按未知类型忽略。反代 idle timeout 必须大于该间隔（ADR 0031） |
 | 游标 | 单调递增；跨线程不连续 |
 | 重连 | `?after=<seq>` 或 `Last-Event-ID: run:<id>#<seq>`，两选一（query 优先）；服务端**回放**该 run 已发出的帧再转实时 |
 | 保留窗口 | 回合结束后帧保留 **300 秒**（内存环形缓冲，最多 10 000 帧）；超出后才 404，前端改为 `GET /v1/threads/{id}` 全量重取 |

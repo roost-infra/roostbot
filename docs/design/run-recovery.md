@@ -116,11 +116,18 @@ returning id, thread_id, turn_id
 |---|---|---|---|---|
 | `ROOSTBOT_RUN_LEASE_SECS` | `900`（15 分钟） | `60` | `604800`（7 天） | 多久没有心跳算死了 |
 | `ROOSTBOT_RUN_HEARTBEAT_SECS` | `30` | `5` | 租约的 1/3 | 心跳间隔 |
+| `ROOSTBOT_SSE_HEARTBEAT_SECS` | `10` | `1` | — | 模型/工具静默多久发一帧 SSE `heartbeat`；`0`/`off` 关闭 |
 
 非法值（非数字 / 负数 / 空白）→ 退回默认；比下限小 → 抬到下限；超过 7 天 → 夹到上限。
 **不让进程起不来**：`u64::MAX` 若不夹，`chrono::TimeDelta::seconds` 会在启动期 panic
 （chrono 0.4 接受的上限是 `i64::MAX / 1000` 秒）。
 这是"防误杀"的配置，不是启动不变量。
+
+`ROOSTBOT_SSE_HEARTBEAT_SECS`（issue #196）不是租约的一部分：它只决定**没有帧**
+时向 SSE 广播 `heartbeat` 的间隔。两个心跳共用同一条 ticker（间隔取更短者），
+数据库续租仍按 `ROOSTBOT_RUN_HEARTBEAT_SECS` 节流；关闭内容心跳时 ticker 回到
+租约心跳间隔，行为与加它之前一致。反代建议见
+`docs/design/web-chat-protocol.md` §4。
 
 ## 7. 误杀风险与边界
 
