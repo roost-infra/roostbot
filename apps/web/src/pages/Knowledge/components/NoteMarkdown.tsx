@@ -12,7 +12,7 @@
  * link-action contexts — none of which a stored note has, and half of which
  * needs a context the vault page is not inside.
  */
-import { useMemo, useState } from 'react';
+import { Children, isValidElement, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -31,6 +31,16 @@ import remarkWikiLinks from '../utils/wikilink';
 
 /** How long a code block's Copy reads Copied before it turns back. */
 const COPIED_MS = 1500;
+
+/** The class the markdown pipeline puts on block code, or null for plain code. */
+function blockCodeClass(children: ReactNode): string | null {
+  for (const child of Children.toArray(children)) {
+    if (!isValidElement(child)) continue;
+    const className = (child.props as { className?: unknown }).className;
+    if (typeof className === 'string' && className) return className;
+  }
+  return null;
+}
 
 function NoteCodeBlock({ code, language }: { code: string; language: string | null }) {
   const { t } = useTranslation();
@@ -80,13 +90,21 @@ export default function NoteMarkdown({ notePath, content }: { notePath: string; 
         href?.startsWith('/knowledge') ? (
           <Link to={href}>{children}</Link>
         ) : (
-          <a href={href} target="_blank" rel="noreferrer noopener">
+          <a href={href} target="_blank" rel="noopener noreferrer">
             {children}
           </a>
         ),
-      // `<pre>` is dropped: a fenced block is drawn by the code renderer below,
-      // which supplies its own frame (highlighting, copy, mermaid).
-      pre: ({ children }) => <>{children}</>,
+      // A labelled fence is drawn by the code renderer below, which supplies
+      // its own frame (highlighting, copy, mermaid), so its `<pre>` is dropped
+      // rather than nested. An unlabelled fence or an indented block has no
+      // language for that renderer to act on; it keeps its `<pre>` so the
+      // block's whitespace and line breaks survive.
+      pre: ({ children }) =>
+        blockCodeClass(children)?.startsWith('language-') ? (
+          <>{children}</>
+        ) : (
+          <pre className="knowledge-code-plain">{children}</pre>
+        ),
       code: ({ className, children }) => {
         const text = String(children).replace(/\n$/, '');
         const language = /language-([\w-]+)/.exec(className ?? '')?.[1] ?? null;
@@ -109,6 +127,11 @@ export default function NoteMarkdown({ notePath, content }: { notePath: string; 
         remarkPlugins={remarkPlugins}
         rehypePlugins={[rehypeKatex]}
         components={components}
+        // Notes are untrusted files written by the agent. Raw HTML is not a
+        // markdown surface here; without this react-markdown would still drop
+        // it, but the explicit switch keeps a future rehype plugin from making
+        // a note's `<script>` executable.
+        skipHtml
       >
         {content}
       </ReactMarkdown>

@@ -5,6 +5,10 @@
  * up to 200 files per search. That makes the query debounced and one-per-typed
  * word: ranking the whole tree on every keystroke would spend the scan on
  * prefixes nobody meant.
+ *
+ * React Query names each query by the settled text, so a slower answer to an
+ * older word cannot overwrite a newer one; its own abort signal is handed to
+ * the request so the replaced scan stops on the server too.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -12,35 +16,45 @@ import { useQuery } from '@tanstack/react-query';
 import { Search, X } from 'lucide-react';
 
 import { queryKeys } from '@/lib/queryKeys';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 import { searchVault } from '../utils/api';
 import { findNote, flattenNotes, type VaultNode } from '../utils/vaultTree';
 
 const DEBOUNCE_MS = 250;
+const SEARCH_LIMIT = 30;
 
-export default function SearchPalette({
-  open,
-  nodes,
-  onClose,
-  onOpenNote,
-}: {
+interface SearchPaletteProps {
   open: boolean;
   /** The tree, read for the titles search hits do not carry. */
   nodes: readonly VaultNode[];
   onClose: () => void;
   onOpenNote: (path: string) => void;
-}) {
+}
+
+/**
+ * Mount only while open.
+ *
+ * `useDialogA11y` owns the keyboard from the moment its dialog enters the
+ * document; a palette that stays mounted behind `return null` would attach its
+ * ref too early and leave Shift+Tab walking the page behind it. Mounting the
+ * whole panel on open also gives each opening a fresh query and focus.
+ */
+export default function SearchPalette({ open, ...props }: SearchPaletteProps) {
+  if (!open) return null;
+  return <SearchPaletteDialog {...props} />;
+}
+
+function SearchPaletteDialog({ nodes, onClose, onOpenNote }: Omit<SearchPaletteProps, 'open'>) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [settled, setSettled] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useDialogA11y<HTMLDivElement>(onClose);
 
-  // A fresh palette starts empty, and takes the keyboard.
+  // The palette opens on its input, as a command palette does.
   useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setSettled('');
     inputRef.current?.focus();
-  }, [open]);
+  }, []);
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -50,8 +64,8 @@ export default function SearchPalette({
 
   const { data, isFetching, isError } = useQuery({
     queryKey: queryKeys.knowledge.search(settled),
-    queryFn: () => searchVault(settled),
-    enabled: open && settled.length > 0,
+    queryFn: ({ signal }) => searchVault(settled, SEARCH_LIMIT, signal),
+    enabled: settled.length > 0,
     staleTime: 30_000,
   });
 
@@ -61,12 +75,16 @@ export default function SearchPalette({
     return map;
   }, [nodes]);
 
-  if (!open) return null;
-
   const hits = data?.items ?? [];
 
   return (
-    <div className="knowledge-palette-backdrop" role="dialog" aria-modal="true" aria-label={t('knowledge.search.title')}>
+    <div
+      ref={dialogRef}
+      className="knowledge-palette-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('knowledge.search.title')}
+    >
       {/* Clicking the ground dismisses, as a palette's does; the panel stops it. */}
       <button type="button" className="knowledge-palette-dismiss" tabIndex={-1} aria-hidden="true" onClick={onClose} />
       <div className="knowledge-palette">
@@ -77,7 +95,6 @@ export default function SearchPalette({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') onClose();
               if (e.key === 'Enter' && hits[0]) onOpenNote(hits[0].path);
             }}
             placeholder={t('knowledge.search.placeholder')}

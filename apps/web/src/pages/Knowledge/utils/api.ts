@@ -92,9 +92,12 @@ export async function readVaultNote(path: string): Promise<VaultNoteDetail> {
   return data;
 }
 
-export async function searchVault(q: string, limit = 30): Promise<VaultSearchResult> {
+export async function searchVault(q: string, limit = 30, signal?: AbortSignal): Promise<VaultSearchResult> {
   const { data } = await api.get<VaultSearchResult>('/api/v1/knowledge/search', {
     params: { q, limit },
+    // React Query aborts the replaced query when the debounced text changes;
+    // the old scan should stop rather than race the new one to the palette.
+    signal,
   });
   return data;
 }

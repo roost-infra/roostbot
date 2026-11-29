@@ -16,6 +16,7 @@ import enUS from '@/locales/en-US.json';
 import zhCN from '@/locales/zh-CN.json';
 import { KnowledgeRelatedStockView } from '../KnowledgeRelatedStockWidget';
 import type { KnowledgeRelatedStockViewProps } from '../KnowledgeRelatedStockWidget';
+import { summarizeRelatedQueries } from '@/pages/Knowledge/utils/related';
 import type { RelatedNote } from '@/pages/Knowledge/utils/related';
 
 beforeAll(async () => {
@@ -41,6 +42,7 @@ function props(over: Partial<KnowledgeRelatedStockViewProps> = {}): KnowledgeRel
     notes: [note()],
     loading: false,
     error: null,
+    partialError: false,
     hasSymbols: true,
     refetch: vi.fn(),
     ...over,
@@ -83,12 +85,69 @@ describe('knowledge.relatedStock', () => {
       <KnowledgeRelatedStockView {...props({ notes: [], error: new Error('boom'), refetch })} />,
     );
     expect(screen.getByTestId('knowledge-related-error')).toBeInTheDocument();
+    const retry = screen.getByRole('button', { name: /retry/i });
+    expect(retry.className).toContain('tap-target');
+    fireEvent.click(retry);
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps successful rows and offers retry when only some symbols fail', () => {
+    const refetch = vi.fn();
+    renderView(
+      <KnowledgeRelatedStockView
+        {...props({ error: new Error('boom'), partialError: true, refetch })}
+      />,
+    );
+    expect(screen.getByTestId('knowledge-related-partial-error')).toBeInTheDocument();
+    expect(screen.getByText('贵州茅台')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /retry/i }));
     expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('does not call a partial lookup empty while a symbol failed', () => {
+    renderView(
+      <KnowledgeRelatedStockView
+        {...props({ notes: [], error: new Error('boom'), partialError: true })}
+      />,
+    );
+    expect(screen.getByTestId('knowledge-related-partial-error')).toBeInTheDocument();
+    expect(screen.queryByText('No related notes yet')).not.toBeInTheDocument();
+  });
+
+  it('marks its small controls as tap targets', () => {
+    renderView(<KnowledgeRelatedStockView {...props()} />);
+    expect(screen.getByRole('button', { name: 'All' }).className).toContain('tap-target');
   });
 
   it('shows the loading state', () => {
     renderView(<KnowledgeRelatedStockView {...props({ notes: [], loading: true })} />);
     expect(screen.getByText(/reading related notes/i)).toBeInTheDocument();
+  });
+});
+
+describe('summarizeRelatedQueries', () => {
+  it('reports a partial failure when one query fails and another answers', () => {
+    const summary = summarizeRelatedQueries([
+      { isPending: false, isError: true, isSuccess: false, error: new Error('boom') },
+      { isPending: false, isError: false, isSuccess: true, error: null },
+    ]);
+    expect(summary).toMatchObject({ loading: false, partialError: true });
+    expect(summary.error).toBeInstanceOf(Error);
+  });
+
+  it('keeps the load state while any query is still pending', () => {
+    const summary = summarizeRelatedQueries([
+      { isPending: true, isError: false, isSuccess: false, error: null },
+      { isPending: false, isError: true, isSuccess: false, error: new Error('boom') },
+    ]);
+    expect(summary.loading).toBe(true);
+  });
+
+  it('reports no error when every query answered', () => {
+    const summary = summarizeRelatedQueries([
+      { isPending: false, isError: false, isSuccess: true, error: null },
+      { isPending: false, isError: false, isSuccess: true, error: null },
+    ]);
+    expect(summary).toEqual({ loading: false, error: null, partialError: false });
   });
 });

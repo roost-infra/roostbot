@@ -370,6 +370,14 @@
   overflow-x: auto;
 }
 
+/* A browser-label-less block still goes through the inline `code` renderer
+   (there is no language to hand the highlighter); the pre owns its frame. */
+.knowledge-code-plain > code {
+  padding: 0;
+  background: transparent;
+  font-size: inherit;
+}
+
 .knowledge-code-copy {
   position: absolute;
   top: 6px;
@@ -549,6 +557,10 @@
 
   .knowledge-tree-pane {
     width: 100%;
+    /* The column layout has no other height source; without this the pane keeps
+       flex-shrink: 0 and a long tree pushes the page past the viewport instead
+       of scrolling inside .knowledge-tree-scroll. */
+    flex: 1;
     border-right: none;
     border-bottom: 1px solid var(--color-border-muted);
   }

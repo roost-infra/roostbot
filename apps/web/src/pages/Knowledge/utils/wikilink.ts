@@ -31,17 +31,28 @@ const MARKDOWN_EXTENSION = /\.(md|markdown)$/i;
 /**
  * A wiki link's target as a path in the vault.
  *
- * Strips a leading `/`, drops a `#heading` (the reader has nothing to scroll to
- * yet, and a link to the note is what the reader can act on), and adds `.md`
- * when the last segment has no extension of its own — `[[x]]` and `[[x.md]]`
- * name the same note, while `[[chart.png]]` must not become `chart.png.md`.
+ * Drops a `#heading` (the reader has nothing to scroll to yet, and a link to
+ * the note is what the reader can act on), and adds `.md` when the last segment
+ * has no extension of its own — `[[x]]` and `[[x.md]]` name the same note, while
+ * `[[chart.png]]` must not become `chart.png.md`.
+ *
+ * A leading `/` means "the vault root". A note link is already an exact
+ * vault-relative path, so the slash carries no meaning there and is stripped.
+ * An image keeps it: `![[/assets/chart.png]]` and `![[assets/chart.png]]` are
+ * different requests inside `entities/a.md` (root only vs. note folder first),
+ * and the image resolver needs to see which one the note wrote.
  */
-export function normalizeWikiTarget(raw: string): string {
+export type WikiTargetKind = 'link' | 'image';
+
+export function normalizeWikiTarget(raw: string, kind: WikiTargetKind = 'link'): string {
   const withoutHeading = raw.split('#')[0] ?? '';
-  const trimmed = withoutHeading.trim().replace(/^\/+/, '');
+  const rawTrimmed = withoutHeading.trim();
+  const rootRelative = kind === 'image' && rawTrimmed.startsWith('/');
+  const trimmed = rawTrimmed.replace(/^\/+/, '');
   if (!trimmed) return '';
   const last = trimmed.split('/').pop() ?? trimmed;
-  return last.includes('.') ? trimmed : `${trimmed}.md`;
+  const target = last.includes('.') ? trimmed : `${trimmed}.md`;
+  return rootRelative ? `/${target}` : target;
 }
 
 /** What a wiki link reads as with no alias: the note's name, not its path. */
@@ -68,7 +79,7 @@ export function splitWikilinks(text: string): WikiToken[] {
     const start = match.index ?? 0;
     const [whole, bang, inner] = match;
     const [rawTarget, alias] = splitAlias(inner ?? '');
-    const target = normalizeWikiTarget(rawTarget);
+    const target = normalizeWikiTarget(rawTarget, bang ? 'image' : 'link');
     if (!target) continue;
     if (start > cursor) tokens.push({ kind: 'text', value: text.slice(cursor, start) });
     const label = alias || wikiDisplayName(target);
