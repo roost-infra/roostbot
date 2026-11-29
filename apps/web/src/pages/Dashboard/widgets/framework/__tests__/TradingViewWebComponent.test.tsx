@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, act, screen } from '@testing-library/react';
+import i18n from '@/i18n';
 import { TradingViewWebComponent } from '../TradingViewWebComponent';
 
 vi.mock('@/contexts/ThemeContext', () => ({
@@ -120,7 +121,9 @@ describe('TradingViewWebComponent', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20_000);
     });
-    expect(screen.getByText(/widget unavailable/i)).toBeInTheDocument();
+    // Copy comes from the i18n catalog (en-US pinned in setup.ts), not a
+    // frozen literal — EmbedFallback is the shared, translated fallback.
+    expect(screen.getByText(i18n.t('dashboard.widgets.embedFallback.title'))).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
   });
 });
