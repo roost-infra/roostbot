@@ -828,6 +828,18 @@ impl MarketProvider for SourceChain {
         self.primary.ashare_unusual(kinds, limit).await
     }
 
+    async fn ashare_combo_risk(
+        &self,
+        symbols: &[String],
+        weights: &[f64],
+        days: u32,
+        benchmark: &str,
+    ) -> Result<Value, MarketError> {
+        self.primary
+            .ashare_combo_risk(symbols, weights, days, benchmark)
+            .await
+    }
+
     fn health(&self) -> ProviderHealth {
         let chain = self.health.lock().map_or_else(
             |_| ChainHealth::default(),
