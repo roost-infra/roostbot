@@ -51,7 +51,10 @@ use crate::auth::Principal;
 use crate::browser::{BrowserCtx, BrowserError, BrowserRuntime};
 use crate::browser_egress::EgressSource;
 use crate::browser_frames::{FRAME_CACHE_TTL, LatestFrame};
-use crate::browser_input::{BrowserInput, ClientMessage, InputLimiter, parse_client_message};
+use crate::browser_history::HistoryAction;
+use crate::browser_input::{
+    BrowserInput, ClientMessage, InputLimiter, PageAction, parse_client_message,
+};
 use crate::browser_stream::{
     ACK_TIMEOUT, HEARTBEAT_INTERVAL, Pacing, StreamParams, decode_ticket, error_message,
     frame_message, tabs_message,
@@ -369,19 +372,39 @@ async fn handle_client_message(
     }
     match input {
         BrowserInput::Navigate { action, url } => {
-            let Some(raw_url) = url else {
-                // back / forward / reload 还没有对应的 MCP 动作（文档 §7）。
-                let _ = out
-                    .send(error_message(
-                        "browser_action_unsupported",
-                        &format!("暂不支持 navigate.{}", action.as_str()),
-                    ))
-                    .await;
-                return;
+            // back / forward / reload 没有独立的 MCP 动作：目标地址来自控制面的
+            // 导航历史（与 REST `browser-navigate` 同一份栈，见 `browser_history`）。
+            let step = match history_action(action) {
+                None => None,
+                Some(history_action) => {
+                    match state.browser_history.begin(*workspace_id, history_action) {
+                        Ok(target) => Some((history_action, target)),
+                        Err(err) => {
+                            let _ = out
+                                .send(error_message(err.code(), err.message(history_action)))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            };
+            let raw_url = match (step.as_ref(), url) {
+                (Some((_, target)), _) => target.url.clone(),
+                (None, Some(raw)) => raw,
+                (None, None) => {
+                    let _ = out
+                        .send(error_message("browser_bad_address", "open 必须带 url"))
+                        .await;
+                    return;
+                }
             };
             match validate_url(state, &raw_url) {
                 Ok(url) => match runtime.navigate(ctx, &url).await {
                     Ok(()) => {
+                        match step {
+                            Some((_, target)) => state.browser_history.commit(*workspace_id, &target),
+                            None => state.browser_history.record_open(*workspace_id, &url),
+                        }
                         let _ = out.send(tabs_message(&url)).await;
                     }
                     Err(err) => {
@@ -401,6 +424,16 @@ async fn handle_client_message(
                 let _ = out.send(error_message(err.code(), &err.to_string())).await;
             }
         }
+    }
+}
+
+/// `open` 不是历史动作；其余三个映射到历史栈上的移动。
+fn history_action(action: PageAction) -> Option<HistoryAction> {
+    match action {
+        PageAction::Open => None,
+        PageAction::Back => Some(HistoryAction::Back),
+        PageAction::Forward => Some(HistoryAction::Forward),
+        PageAction::Reload => Some(HistoryAction::Reload),
     }
 }
 
@@ -605,10 +638,44 @@ mod tests {
         );
         assert_eq!(fixture.fake.navigations(), vec!["https://example.com/x"]);
 
-        // back / forward / reload 还没有对应的 MCP 动作：明确拒绝，不假装成功。
+        // 第一页上 back 是边界：稳定 409 码，不假装做过。
         let back = r#"{"type":"input","kind":"navigate","action":"back"}"#;
         let messages = feed(&fixture, Some("h1"), back).await;
-        assert_eq!(messages[0]["code"], json!("browser_action_unsupported"));
+        assert_eq!(
+            messages[0]["code"],
+            json!("browser_history_boundary"),
+            "{messages:?}"
+        );
+
+        // 再开一页，back / forward 用同一个 `browser_navigate` 在历史栈上走。
+        let open_y = r#"{"type":"input","kind":"navigate","action":"open",
+            "url":"https://example.com/y"}"#;
+        let messages = feed(&fixture, Some("h1"), open_y).await;
+        assert_eq!(messages[0]["type"], json!("tabs"));
+
+        let messages = feed(&fixture, Some("h1"), back).await;
+        assert_eq!(messages[0]["type"], json!("tabs"), "{messages:?}");
+        assert_eq!(
+            messages[0]["tabs"][0]["url"],
+            json!("https://example.com/x")
+        );
+
+        let forward = r#"{"type":"input","kind":"navigate","action":"forward"}"#;
+        let messages = feed(&fixture, Some("h1"), forward).await;
+        assert_eq!(messages[0]["type"], json!("tabs"), "{messages:?}");
+        assert_eq!(
+            messages[0]["tabs"][0]["url"],
+            json!("https://example.com/y")
+        );
+        assert_eq!(
+            fixture.fake.navigations(),
+            vec![
+                "https://example.com/x",
+                "https://example.com/y",
+                "https://example.com/x",
+                "https://example.com/y",
+            ]
+        );
     }
 
     /// `ack` 只动节流标记；坏输入回稳定码，且不碰运行时。
