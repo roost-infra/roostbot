@@ -21,12 +21,14 @@
 //!
 //! ## mount_guard 的边界（`docs/design/sandbox-providers.md` §8）
 //!
-//! 命令字符串里出现 `.agents/`（或 `.agents\`）一律拒绝：记忆与技能是
-//! [`crate::CompositeFs`] 的挂载点，沙箱里的一次 `printf >>` 会绕过容量检查与
-//! 越权检查，写出一份 UI 看不见的"假记忆"。
+//! 命令字符串里出现 `.agents/` / `.agents\`，或把 `.agents` 当作独立词
+//! （`ls .agents`）一律拒绝：记忆与技能是 [`crate::CompositeFs`] 的挂载点，
+//! 沙箱里的一次 `printf >>` 会绕过容量检查与越权检查，写出一份 UI 看不见的
+//! "假记忆"；远端 provider 的沙箱里也根本没有 `.agents`，放行只会让模型看到
+//! 误导性的"目录不存在"（issue #174）。
 //!
-//! 这是**防误写，不是安全边界**：`base64 -d | sh`、`cd .agents && …`、变量拼路径
-//! 都能绕过字符串检查。真正的边界是"容器里没有 `.agents` 的宿主路径"与审批。
+//! 这是**防误写，不是安全边界**：`base64 -d | sh`、变量拼路径都能绕过字符串
+//! 检查。真正的边界是"容器里没有 `.agents` 的宿主路径"与审批。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -539,21 +541,59 @@ pub fn shell_argv(command: &str) -> Vec<String> {
     vec!["/bin/bash".to_owned(), "-lc".to_owned(), command.to_owned()]
 }
 
-/// mount_guard：命令触达 `.agents/**` 就拒绝。
+/// mount_guard：命令触达 `.agents` / `.agents/**` 就拒绝。
 ///
 /// 只说事实与出口（用文件工具），不说"安全"——它挡不住有意绕过。
+///
+/// 除了带分隔符的路径（`.agents/user`、`.agents\user`），**裸引用**
+/// （`ls .agents`、`cd .agents`）也算触达：远端 provider 的沙箱里没有
+/// `.agents`（上传时跳过，见 `docs/design/sandbox-providers.md` §15），
+/// 放行只会得到一句"目录不存在"，模型会误以为没有记忆。这里统一改成
+/// "记忆在宿主挂载点，请用文件工具"的说明。
 fn guard_agents_mount(command: &str) -> Result<(), ToolError> {
-    // 两种分隔符都查：容器是 Linux，但模型常把 Windows 路径写法带进来。
-    let touches = command.contains(&format!("{AGENTS_MOUNT}/"))
-        || command.contains(&format!("{AGENTS_MOUNT}\\"));
-    if !touches {
+    if !touches_agents_mount(command) {
         return Ok(());
     }
     Err(ToolError::Refused(format!(
         "命令触达 {AGENTS_MOUNT}/（记忆 / 技能挂载点）：这些路径必须用文件工具读写，\
-         否则会绕过 CompositeFs 的容量与越权检查，写出一份 UI 看不见的副本。\
+         否则会绕过 CompositeFs 的容量与越权检查，写出一份 UI 看不见的副本；\
+         远端 provider 的沙箱里也没有 {AGENTS_MOUNT}。\
          请改用 read_file / write_file / list_dir。"
     )))
+}
+
+/// 命令里是否出现 `.agents`（带分隔符的路径、独立词，或任意绝对路径里的
+/// `.agents` 目录）。
+///
+/// 词法按 shell 常见分隔符切分，避免把 `.agents.md`、`x.agents` 这类普通
+/// 文件名误判成挂载点。
+fn touches_agents_mount(command: &str) -> bool {
+    // 两种分隔符都查：容器是 Linux，但模型常把 Windows 路径写法带进来。
+    if command.contains(&format!("{AGENTS_MOUNT}/"))
+        || command.contains(&format!("{AGENTS_MOUNT}\\"))
+    {
+        return true;
+    }
+    command
+        .split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`' | '=' | ','
+                )
+        })
+        .any(|token| {
+            let token = token.strip_prefix("./").unwrap_or(token);
+            let token = token.trim_end_matches(['/', '*']);
+            if token == AGENTS_MOUNT {
+                return true;
+            }
+            // 绝对/多级路径里的 `.agents` 目录：`/home/workspace/.agents`、
+            // `$PWD/.agents`。只看**完整路径段**，`.agents.md` 不算。
+            token
+                .split(['/', '\\'])
+                .any(|segment| segment == AGENTS_MOUNT)
+        })
 }
 
 /// 上限裁剪：超长输出只留尾部，并明确标注截断了多少。
@@ -958,7 +998,8 @@ mod tests {
         assert_eq!(body["stderr"], "no such file\n");
     }
 
-    /// 3：`.agents/` 直接拒绝，**连 ExecServer 都不碰**。
+    /// 3：`.agents/` 直接拒绝，**连 ExecServer 都不碰**；裸 `.agents` 也一样
+    /// （issue #174：沙箱里没有这个目录，放行只会得到误导性的"目录不存在"）。
     #[tokio::test]
     async fn agents_mount_is_refused_before_exec() {
         let fake = FakeExec::completing(result(0, "", ""));
@@ -968,6 +1009,13 @@ mod tests {
             "echo x >> .agents/user/memory.md",
             "cat .agents\\skills\\a.md",
             "printf hi > .agents/workspace/notes.md",
+            "ls .agents",
+            "ls -la ./.agents",
+            "cd .agents && pwd",
+            "ls '.agents'",
+            "ls /home/workspace/.agents",
+            "ls $PWD/.agents",
+            "cat /workspace/home/.agents",
         ] {
             let err = tool
                 .call(&ctx(), json!({ "command": command }))
@@ -984,6 +1032,24 @@ mod tests {
             fake.requests().is_empty(),
             "被 mount_guard 拒绝的命令不能进入执行后端"
         );
+    }
+
+    /// 普通文件名里出现 `agents`（`.agents.md` / `x.agents`）不算触达挂载点。
+    #[tokio::test]
+    async fn agents_named_regular_files_are_not_refused() {
+        let fake = FakeExec::completing(result(0, "", ""));
+        let tool = tool(fake.clone(), Duration::from_secs(5));
+
+        for command in [
+            ".agents.md",
+            "cat notes/.agents.md",
+            "echo x.agents",
+            "ls /home/workspace/.agents.md",
+        ] {
+            tool.call(&ctx(), json!({ "command": command }))
+                .await
+                .unwrap_or_else(|err| panic!("{command} 不应被 mount_guard 拒绝: {err:?}"));
+        }
     }
 
     /// 4：策略 Forbidden → 不执行。
