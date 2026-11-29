@@ -373,13 +373,13 @@ async fn combo_risk_returns_the_pinned_shape_and_golden_values() {
     approx(f64_of(&body["portfolio"]["beta"]), 0.75);
     approx(
         f64_of(&body["portfolio"]["volatility"]),
-        (252.0 * 60.0 * 0.000225 / 59.0_f64).sqrt(),
+        (252.0 * 60.0 * 0.000_225 / 59.0_f64).sqrt(),
     );
     // 净值峰值 1.015（第一个 +1.5% 之后），每对「+1.5%/−1.5%」乘 1.015×0.985；
     // 60 个收益后回撤 = 0.999775^30 / 1.015 − 1。
     approx(
         f64_of(&body["portfolio"]["max_drawdown"]),
-        0.999775_f64.powi(30) / 1.015 - 1.0,
+        0.999_775_f64.powi(30) / 1.015 - 1.0,
     );
 
     // 集中度：等权 2 只。

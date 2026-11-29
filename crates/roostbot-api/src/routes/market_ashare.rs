@@ -998,8 +998,10 @@ fn parse_combo_risk(query: &ComboRiskQuery) -> Result<ComboRiskParams, MarketErr
             .as_deref()
             .map(str::trim)
             .filter(|raw| !raw.is_empty())
-            .map(str::to_ascii_uppercase)
-            .unwrap_or_else(|| combo_risk::DEFAULT_BENCHMARK.to_owned()),
+            .map_or_else(
+                || combo_risk::DEFAULT_BENCHMARK.to_owned(),
+                str::to_ascii_uppercase,
+            ),
     })
 }
 

@@ -531,7 +531,7 @@ mod tests {
             finite(portfolio.volatility),
             (0.09 / 3.0_f64).sqrt() * TRADING_DAYS_PER_YEAR.sqrt(),
         );
-        approx(finite(portfolio.max_drawdown), -0.169125);
+        approx(finite(portfolio.max_drawdown), -0.169_125);
         approx(finite(portfolio.sharpe), 0.0);
         approx(finite(portfolio.beta), 0.75);
 
