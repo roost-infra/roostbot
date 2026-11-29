@@ -556,6 +556,7 @@ pub async fn attach_direct_tools(
     workspace_id: WorkspaceId,
     bot: Option<&Bot>,
     registry: ToolRegistry,
+    sidecar: Option<&crate::mcp_stdio_bridge::SidecarSandbox>,
 ) -> ToolRegistry {
     let approval = requires_approval_for_direct(bot);
     let surface = resolve_direct_tools(state, workspace_id, bot).await;
@@ -570,7 +571,7 @@ pub async fn attach_direct_tools(
         }
         registry.register(tool);
     }
-    crate::mcp_presets::attach_configured(registry, approval).await
+    crate::mcp_presets::attach_configured(registry, approval, sidecar).await
 }
 
 /// 快照里绑定进 direct 面的工具（`direct` + `both`），保持快照顺序。
@@ -1642,7 +1643,8 @@ mod tests {
         assert_eq!(specs.len(), 2);
 
         // 装配进 registry 后，工具面的签名与执行体来自同一次抓取。
-        let registry = attach_direct_tools(&state, workspace_id, None, ToolRegistry::new()).await;
+        let registry =
+            attach_direct_tools(&state, workspace_id, None, ToolRegistry::new(), None).await;
         let advertised = registry.surface();
         assert_eq!(
             advertised

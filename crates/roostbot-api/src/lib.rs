@@ -76,6 +76,8 @@ pub mod mcp_direct;
 pub mod mcp_oauth;
 pub mod mcp_overlay;
 pub mod mcp_presets;
+pub mod mcp_sidecar;
+pub mod mcp_stdio_bridge;
 pub mod mcp_surface;
 pub mod message_skills;
 pub mod platform_skills;

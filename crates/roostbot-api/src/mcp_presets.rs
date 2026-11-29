@@ -46,6 +46,9 @@ use serde_json::Value;
 
 use crate::mcp_direct::{RESULT_MAX_BYTES, direct_tool_name, parameters_of, remote_tool_call};
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
+use crate::mcp_stdio_bridge::{
+    SandboxMcpTool, SidecarSandbox, StdioBridgeManager, global_bridge_manager,
+};
 use crate::mcp_surface::valid_server_name;
 
 /// 预设目录的环境变量。
@@ -765,6 +768,47 @@ pub fn preset_view(preset: &McpPreset) -> PresetView {
     }
 }
 
+/// sidecar 总开关（issue #87）：显式 `ROOSTBOT_MCP_SIDECAR=1` 才启用。
+///
+/// 默认关闭：a-share 首次启动要 uvx 下载 ~150MB，不能在一个普通部署里静默发生。
+/// 部署方明确打开后，`ROOSTBOT_MCP_SIDECAR_PACKS`（默认 `a-share`）选择要桥接的包。
+pub const MCP_SIDECAR_ENV: &str = "ROOSTBOT_MCP_SIDECAR";
+/// 要桥接的包名（逗号分隔，默认 `a-share`）。
+pub const MCP_SIDECAR_PACKS_ENV: &str = "ROOSTBOT_MCP_SIDECAR_PACKS";
+
+/// sidecar 开关是否打开。
+#[must_use]
+pub fn sidecar_gate_on() -> bool {
+    matches!(
+        std::env::var(MCP_SIDECAR_ENV)
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// 这个包是否选中走 sidecar（有 stdio server + 在包名单里 + 总开关开）。
+#[must_use]
+pub fn sidecar_pack_selected(pack: &McpPackPreset) -> bool {
+    if !sidecar_gate_on() {
+        return false;
+    }
+    if !pack
+        .servers
+        .values()
+        .any(|server| server.transport == "stdio")
+    {
+        return false;
+    }
+    let selected = std::env::var(MCP_SIDECAR_PACKS_ENV).unwrap_or_else(|_| "a-share".to_owned());
+    selected
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .any(|name| name == pack.name)
+}
+
 /// 包清单 → 列表行。
 #[must_use]
 pub fn pack_view(pack: &McpPackPreset) -> PresetView {
@@ -778,14 +822,14 @@ pub fn pack_view(pack: &McpPackPreset) -> PresetView {
     PresetView {
         name: pack.name.clone(),
         description: pack.description.clone(),
-        enabled: pack.enabled,
+        enabled: pack.enabled || sidecar_pack_selected(pack),
         transport: if transports.len() == 1 {
             transports[0].to_owned()
         } else {
             "mixed".to_owned()
         },
         requires: pack.requires.clone(),
-        disabled_reason: (!pack.enabled).then(|| {
+        disabled_reason: (!(pack.enabled || sidecar_pack_selected(pack))).then(|| {
             pack.reason
                 .clone()
                 .unwrap_or_else(|| "disabled by preset".to_owned())
@@ -1014,7 +1058,11 @@ fn bound_result(text: String) -> String {
 /// - 地址未配置 → 零网络、零工具（连 `default_url` 都不拨）；
 /// - 地址配了 → 拉一次 `tools/list`（[`PRESET_DISCOVERY_TIMEOUT`]）。
 #[must_use]
-pub async fn attach_configured(registry: ToolRegistry, requires_approval: bool) -> ToolRegistry {
+pub async fn attach_configured(
+    registry: ToolRegistry,
+    requires_approval: bool,
+    sandbox: Option<&SidecarSandbox>,
+) -> ToolRegistry {
     let dir = presets_dir();
     let (presets, errors) = load_presets(&dir);
     for error in errors {
@@ -1025,7 +1073,126 @@ pub async fn attach_configured(registry: ToolRegistry, requires_approval: bool) 
         );
     }
     let discovery = HttpMcpDiscovery::with_timeout(PRESET_DISCOVERY_TIMEOUT);
-    attach_presets(registry, &presets, &discovery, requires_approval).await
+    let registry = attach_presets(registry, &presets, &discovery, requires_approval).await;
+    attach_sidecar_packs(registry, requires_approval, sandbox).await
+}
+
+/// 把选中的包清单 stdio server 通过**沙箱内** daemon 接进工具面。
+///
+/// 生产入口：只有 `ROOSTBOT_MCP_SIDECAR=1` 且本回合有沙箱 `ExecServer` 才动作。
+/// 没有执行面时不启动任何进程（控制面不会 spawn MCP 子进程）。
+#[must_use]
+pub async fn attach_sidecar_packs(
+    registry: ToolRegistry,
+    requires_approval: bool,
+    sandbox: Option<&SidecarSandbox>,
+) -> ToolRegistry {
+    if !sidecar_gate_on() {
+        return registry;
+    }
+    let Some(sandbox) = sandbox else {
+        tracing::warn!(
+            "ROOSTBOT_MCP_SIDECAR=1，但本回合没有沙箱执行面（ExecServer）；不启动 sidecar"
+        );
+        return registry;
+    };
+    let Ok(packs) = bundled_packs() else {
+        return registry;
+    };
+    attach_sidecar_packs_with(
+        registry,
+        packs,
+        sandbox,
+        global_bridge_manager(),
+        None,
+        requires_approval,
+        PRESET_DISCOVERY_TIMEOUT,
+    )
+    .await
+}
+
+/// 测试/嵌入用：指定沙箱执行面、manager 与命令覆盖（E2E 用假 server，不拉 uvx）。
+#[must_use]
+pub async fn attach_sidecar_packs_with(
+    registry: ToolRegistry,
+    packs: &[McpPackPreset],
+    sandbox: &SidecarSandbox,
+    manager: &StdioBridgeManager,
+    command_override: Option<(&str, &[String])>,
+    requires_approval: bool,
+    discovery_timeout: Duration,
+) -> ToolRegistry {
+    for pack in packs {
+        if command_override.is_none() && !sidecar_pack_selected(pack) {
+            continue;
+        }
+        for (server_name, spec) in &pack.servers {
+            if spec.transport != "stdio" {
+                continue;
+            }
+            let (command, args) = match command_override {
+                Some((command, args)) => (command.to_owned(), args.to_vec()),
+                None => match spec.command.as_deref() {
+                    Some(command) => (command.to_owned(), spec.args.clone()),
+                    None => continue,
+                },
+            };
+            let key = format!("{}/{}", pack.name, server_name);
+            let bridge = match manager
+                .get_or_start(sandbox, &key, &command, &args, &spec.env)
+                .await
+            {
+                Ok(bridge) => bridge,
+                Err(error) => {
+                    tracing::error!(
+                        pack = %pack.name,
+                        server = %server_name,
+                        error = %error,
+                        "沙箱 stdio sidecar 启动失败；跳过"
+                    );
+                    continue;
+                }
+            };
+            let drafts = match bridge.tools_list(discovery_timeout).await {
+                Ok(drafts) => drafts,
+                Err(error) => {
+                    tracing::error!(
+                        pack = %pack.name,
+                        server = %server_name,
+                        error = %error,
+                        "沙箱 sidecar tools/list 失败；跳过（首次 uvx 下载可能还没完成）"
+                    );
+                    continue;
+                }
+            };
+            let mut registered = 0_usize;
+            for draft in drafts {
+                let name = direct_tool_name(&pack.name, &draft.name);
+                if registry.get(&name).is_some() {
+                    continue;
+                }
+                let tool = SandboxMcpTool::new(
+                    ToolSpec {
+                        name,
+                        description: draft.description.clone(),
+                        parameters: parameters_of(&draft.schema),
+                    },
+                    Arc::clone(&bridge),
+                    draft.name,
+                    requires_approval,
+                );
+                registry.register(Arc::new(tool));
+                registered += 1;
+            }
+            tracing::info!(
+                pack = %pack.name,
+                server = %server_name,
+                registered,
+                "沙箱 stdio sidecar 已接入工具面"
+            );
+        }
+    }
+    registry
 }
 
 /// 把一组已解析的预设接进工具面（测试/自定义目录用）。

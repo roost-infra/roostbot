@@ -298,3 +298,41 @@ curl -s http://127.0.0.1:50052/tools | python3 -c \
 - 本次只起了一个整跑 sidecar（47 工具），没有测分域 `mcp_domain_server.py`；
 - 只真机调用了 `get_a_realtime`，其余 7 个只验证了注册与 schema；
 - 行情是测试时点的真实快照，隔天复跑价格会变，不要拿本文的数字当断言基线。
+
+## 沙箱 sidecar 启动（issue #87）
+
+a-share 的 `aktools` 是 stdio MCP（`uvx --from aktools==0.1.13 aktools-mcp`）。
+**进程在沙箱里启动**，控制面不 spawn 任何 MCP 进程：
+
+1. 控制面用 `ExecServer::write_file` 把 `daemon.py` + `server.json` 写进
+   `<workspace>/.roostbot/mcp-sidecar/a-share/aktools/`；
+2. `exec(["python3", daemon.py, "start"])` 在沙箱里拉起常驻 daemon，daemon 再
+   spawn `uvx …` 并持有它的 stdin/stdout；
+3. 控制面把 JSON-RPC 请求写进沙箱 `in/<id>.json`，轮询 `out/<id>.json` 取回复
+   （`crates/roostbot-api/src/mcp_stdio_bridge.rs`）；
+4. 工具面出现 `a-share__get_quote`；`tools/call` 经同一条 exec/file 桥转发。
+
+启用前置：
+
+```bash
+ROOSTBOT_MCP_SIDECAR=1
+# 可选：ROOSTBOT_MCP_SIDECAR_PACKS=a-share（默认就是 a-share）
+# 沙箱镜像里必须有 python3 + uvx（roostbot-sandbox 镜像有；
+# debian:bookworm-slim 默认镜像没有），并且能出网。
+```
+
+首次启动 uvx 会下载 AKShare 依赖（约 150 MB）；第一回合 tools/list 可能因
+超时先不出现工具，daemon 会继续启动，下一回合再出现。
+
+### 具体卡点（未关 issue）
+
+- `ExecServer` 只有**一次性** `exec`：没有持久 stdin/stdout / session API，
+  所以控制面不能直接对着沙箱里的 MCP 子进程做 stdio 流。当前用 daemon + 文件
+  spool 绕过（功能可用，但不是流式；每次请求多两次 exec/file 往返）。
+  真流式需要给 provider 加 `open_session`（docker `exec -i` / daytona 流式
+  process API），不在现有 trait 里。
+- 默认 docker 镜像 `debian:bookworm-slim` 没有 python3/uvx；不换镜像时 sidecar
+  无法启动。用 #96 的 roostbot-sandbox 镜像或自定义镜像。
+- Daytona 的真实后台进程存活/文件可见性未实测（本环境无凭据）；docker 真实
+  容器也未在本机跑通（镜像拉取成本），测试用 `LocalExecServer` 验证同一
+  exec 面协议。
