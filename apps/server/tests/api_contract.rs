@@ -817,14 +817,18 @@ async fn a_queued_comment_rides_the_next_send() {
     );
     wait_for_finished_turns(&state, thread_id(), 3).await;
     let requests = model.requests();
-    let third = requests[2]
+    // 只看 **user 消息**：`RecordingModel` 会把最后一条 user 消息原样回声成
+    // assistant 文本，于是第二轮那条临时评论块会以"模型复述"的形式落进历史
+    // （这是回声模型的产物，不是重复注入）。真正要断言的是"没有再注入一次"。
+    let third_user = requests[2]
         .messages
         .iter()
+        .filter(|message| message.role == Role::User)
         .map(|message| message.content.as_str())
         .collect::<Vec<_>>()
         .join("\n----\n");
     assert!(
-        !third.contains("[File comments]"),
-        "同一条评论被带了第二次：{third}"
+        !third_user.contains("[File comments]"),
+        "同一条评论被带了第二次：{third_user}"
     );
 }
