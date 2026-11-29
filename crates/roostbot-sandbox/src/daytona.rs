@@ -63,17 +63,30 @@ const UPLOAD_BATCH_FILES: usize = 16;
 
 /// 新沙箱初始化状态（写在**沙箱内**工作区根下，跨控制面重启有效）。
 ///
-/// - `seed-pending`：开始上传宿主种子前落盘，成功写完 `seeded` 后删掉；
-/// - `seeded`：种子完整上传成功的标记；复用沙箱时先看它。
-///
-/// 只靠进程内 `synced` 集合不够：控制面重启后集合为空，无法区分"已初始化"
-/// 和"上次种到一半失败/崩溃"的沙箱（issue #174 第 2 轮评审）。
-const SEED_PENDING_MARKER: &str = ".roostbot/.sandbox-seed-pending";
-const SEED_DONE_MARKER: &str = ".roostbot/.sandbox-seeded";
-/// 种子上传跳过的文件清单（写进沙箱，避免"文件悄悄不见了"）。
-const SEED_SKIPPED_REPORT: &str = ".roostbot/seed-skipped.txt";
+/// 路径形如 `.roostbot/.seed-<sandbox-id>-pending` / `-done`。用 sandbox id
+/// 隔离：宿主种子不可能预置同名文件，避免用户文件被当成"已完成初始化"标记。
+/// 只靠进程内状态不够：控制面重启后无法区分"已初始化"和"上次种到一半"。
+const SEED_MARKER_DIR: &str = ".roostbot";
 /// 跳过清单最多逐条列多少个文件（再多的只记一条汇总，避免清单本身过肥）。
 const UPLOAD_SKIP_REPORT_MAX: usize = 2_000;
+
+/// 沙箱内初始化标记 / 跳过清单的路径：`.roostbot/.seed-<sandbox-id>-<kind>`。
+fn seed_state_path(sandbox_root: &str, sandbox_id: &str, kind: &str) -> String {
+    let id: String = sandbox_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    sandbox_join(
+        sandbox_root,
+        &format!("{SEED_MARKER_DIR}/.seed-{id}-{kind}"),
+    )
+}
 
 /// 宿主工作区根在沙箱里的路径：`<root>/<目录名>`。
 ///
@@ -874,12 +887,12 @@ impl DaytonaProvider {
         host_root: &Path,
         sandbox_root: &str,
     ) -> Result<(), ExecError> {
-        let done = sandbox_join(sandbox_root, SEED_DONE_MARKER);
-        if self.seed_marker_exists(exec, &done).await? {
+        let done = seed_state_path(sandbox_root, &handle.id, "done");
+        if seed_marker_exists(exec, &done).await? {
             return Ok(());
         }
-        let pending = sandbox_join(sandbox_root, SEED_PENDING_MARKER);
-        if self.seed_marker_exists(exec, &pending).await? {
+        let pending = seed_state_path(sandbox_root, &handle.id, "pending");
+        if seed_marker_exists(exec, &pending).await? {
             tracing::warn!(
                 sandbox = %handle.id,
                 "上次种子上传没有完成，复用沙箱时补种"
@@ -911,7 +924,7 @@ impl DaytonaProvider {
                 .await;
         }
         // 旧沙箱：内容就是权威，只补一个"已完成初始化"标记，不上传。
-        self.write_seed_marker(exec, &done, "adopted").await
+        write_seed_marker(exec, &done, "adopted").await
     }
 
     /// 上传宿主种子并落 `seeded` 标记。失败时 best-effort 销毁沙箱；销毁失败
@@ -928,12 +941,12 @@ impl DaytonaProvider {
         // （第 3 轮评审：并发 create 不能交付未完成初始化的沙箱）。
         let lock = self.seed_lock(&handle.id);
         let _guard = lock.lock().await;
-        let done = sandbox_join(sandbox_root, SEED_DONE_MARKER);
-        if self.seed_marker_exists(exec, &done).await? {
+        let done = seed_state_path(sandbox_root, &handle.id, "done");
+        if seed_marker_exists(exec, &done).await? {
             return Ok(());
         }
-        let pending = sandbox_join(sandbox_root, SEED_PENDING_MARKER);
-        if let Err(err) = self.write_seed_marker(exec, &pending, "pending").await {
+        let pending = seed_state_path(sandbox_root, &handle.id, "pending");
+        if let Err(err) = write_seed_marker(exec, &pending, "pending").await {
             self.cleanup_failed_seed(handle).await;
             return Err(err);
         }
@@ -959,7 +972,7 @@ impl DaytonaProvider {
                 UPLOAD_SKIP_REPORT_MAX,
                 report.skipped.join("\n")
             );
-            let report_path = sandbox_join(sandbox_root, SEED_SKIPPED_REPORT);
+            let report_path = seed_state_path(sandbox_root, &handle.id, "skipped.txt");
             if let Err(err) = exec
                 .write_file(&report_path, &body, &SandboxPolicy::DangerFullAccess)
                 .await
@@ -970,11 +983,11 @@ impl DaytonaProvider {
                 return Err(err);
             }
         }
-        if let Err(err) = self.write_seed_marker(exec, &done, "seeded").await {
+        if let Err(err) = write_seed_marker(exec, &done, "seeded").await {
             self.cleanup_failed_seed(handle).await;
             return Err(err);
         }
-        self.remove_seed_marker(exec, &pending).await;
+        remove_seed_marker(exec, &pending).await;
         tracing::info!(
             sandbox = %handle.id,
             host = %host_root.display(),
@@ -982,51 +995,6 @@ impl DaytonaProvider {
             "daytona 沙箱已同步宿主工作区（冷启动种子）"
         );
         Ok(())
-    }
-
-    /// 沙箱内标记文件是否存在。`Gone`（404）算不存在，其它错误不猜、往上抛。
-    async fn seed_marker_exists(
-        &self,
-        exec: &DaytonaExecServer,
-        path: &str,
-    ) -> Result<bool, ExecError> {
-        match exec.read_file(path, &SandboxPolicy::DangerFullAccess).await {
-            Ok(_) => Ok(true),
-            Err(ExecError::Sandbox {
-                kind: SandboxFailureKind::Gone,
-                ..
-            }) => Ok(false),
-            Err(err) => Err(err),
-        }
-    }
-
-    async fn write_seed_marker(
-        &self,
-        exec: &DaytonaExecServer,
-        path: &str,
-        body: &str,
-    ) -> Result<(), ExecError> {
-        exec.write_file(path, body, &SandboxPolicy::DangerFullAccess)
-            .await
-    }
-
-    /// 删标记只是收拾现场；删不掉也不影响正确性（`seeded` 优先于 `pending`）。
-    async fn remove_seed_marker(&self, exec: &DaytonaExecServer, path: &str) {
-        let request = ExecRequest {
-            command: vec![
-                "rm".to_owned(),
-                "-f".to_owned(),
-                "--".to_owned(),
-                path.to_owned(),
-            ],
-            cwd: None,
-            env: Vec::new(),
-            timeout_ms: 30_000,
-            policy: SandboxPolicy::DangerFullAccess,
-        };
-        if let Err(err) = exec.exec(request).await {
-            tracing::debug!(error = %err, marker = %path, "清理种子标记失败（不影响正确性）");
-        }
     }
 
     /// 种子失败后的清理：优先销毁没种完的沙箱；销毁失败时 `pending` 标记会让
@@ -1520,11 +1488,31 @@ impl UploadScanner<'_> {
     }
 
     fn walk(&mut self, dir: &Path, relative: &str) -> Result<(), ExecError> {
-        let Some(read_dir) = std::fs::read_dir(dir).ok() else {
-            // 读不到的目录（权限、竞态删除）跳过：上传是尽力而为。
-            return Ok(());
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(err) => {
+                // 读不到的目录不能当作"已迁移"：显式记进跳过清单。
+                self.record_skip(
+                    &format!("{}", dir.display()),
+                    &format!("目录不可读取: {err}"),
+                );
+                return Ok(());
+            }
         };
-        let mut entries: Vec<_> = read_dir.flatten().collect();
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(err) => {
+                    if !self.record_skip(
+                        &format!("{}", dir.display()),
+                        &format!("目录项不可读取: {err}"),
+                    ) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             if self.skip_truncated && self.skipped.len() > UPLOAD_SKIP_REPORT_MAX {
@@ -1535,13 +1523,16 @@ impl UploadScanner<'_> {
             if UPLOAD_SKIP_DIRS.contains(&name.as_ref()) {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             let rel = if relative.is_empty() {
                 name.into_owned()
             } else {
                 format!("{relative}/{name}")
+            };
+            let Ok(file_type) = entry.file_type() else {
+                if !self.record_skip(&rel, "无法读取文件类型") {
+                    return Ok(());
+                }
+                continue;
             };
             if file_type.is_dir() {
                 self.walk(&entry.path(), &rel)?;
@@ -1552,6 +1543,9 @@ impl UploadScanner<'_> {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
+                if !self.record_skip(&rel, "无法读取文件元数据") {
+                    return Ok(());
+                }
                 continue;
             };
             let too_large = meta.len() > UPLOAD_MAX_FILE_BYTES;
@@ -1593,6 +1587,46 @@ fn is_under(root: &str, path: &str) -> bool {
         || path
             .strip_prefix(root)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 沙箱内标记文件是否存在。`Gone`（404）算不存在，其它错误不猜、往上抛。
+async fn seed_marker_exists(exec: &DaytonaExecServer, path: &str) -> Result<bool, ExecError> {
+    match exec.read_file(path, &SandboxPolicy::DangerFullAccess).await {
+        Ok(_) => Ok(true),
+        Err(ExecError::Sandbox {
+            kind: SandboxFailureKind::Gone,
+            ..
+        }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+async fn write_seed_marker(
+    exec: &DaytonaExecServer,
+    path: &str,
+    body: &str,
+) -> Result<(), ExecError> {
+    exec.write_file(path, body, &SandboxPolicy::DangerFullAccess)
+        .await
+}
+
+/// 删标记只是收拾现场；删不掉也不影响正确性（`done` 优先于 `pending`）。
+async fn remove_seed_marker(exec: &DaytonaExecServer, path: &str) {
+    let request = ExecRequest {
+        command: vec![
+            "rm".to_owned(),
+            "-f".to_owned(),
+            "--".to_owned(),
+            path.to_owned(),
+        ],
+        cwd: None,
+        env: Vec::new(),
+        timeout_ms: 30_000,
+        policy: SandboxPolicy::DangerFullAccess,
+    };
+    if let Err(err) = exec.exec(request).await {
+        tracing::debug!(error = %err, marker = %path, "清理种子标记失败（不影响正确性）");
+    }
 }
 
 /// 沙箱工作区根是否"没有真实内容"：只有 `.roostbot` 时也算空。
@@ -2420,7 +2454,7 @@ mod tests {
                 ("GET", "/toolbox/sb-1/files/download") => {
                     let is_done = request
                         .query()
-                        .is_some_and(|query| query.contains(".sandbox-seeded"));
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"));
                     if is_done && seeded_handler.load(std::sync::atomic::Ordering::SeqCst) {
                         FakeResponse::text(200, "seeded")
                     } else {
@@ -2434,7 +2468,7 @@ mod tests {
                 ("POST", "/toolbox/sb-1/files/upload-v2") => {
                     if request
                         .query()
-                        .is_some_and(|query| query.contains(".sandbox-seeded"))
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"))
                     {
                         seeded_handler.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -2684,10 +2718,12 @@ mod tests {
             "有内容的旧沙箱不能被宿主种子覆盖"
         );
         assert!(
-            requests.iter().any(|request| request
-                .query()
-                .is_some_and(|query| query.contains(".sandbox-seeded"))),
-            "旧沙箱补 seeded 标记"
+            requests.iter().any(|request| request.method == "POST"
+                && request.path_only() == "/toolbox/sb-1/files/upload-v2"
+                && request
+                    .query()
+                    .is_some_and(|query| query.contains(".seed-sb-1-done"))),
+            "旧沙箱要补 done 标记（不能只靠探测请求）"
         );
     }
 
@@ -2712,7 +2748,7 @@ mod tests {
                     ("GET", "/toolbox/sb-1/files/download") => {
                         let is_done = request
                             .query()
-                            .is_some_and(|query| query.contains(".sandbox-seeded"));
+                            .is_some_and(|query| query.contains(".seed-sb-1-done"));
                         if is_done {
                             FakeResponse::json(404, r#"{"message":"not found"}"#)
                         } else {
@@ -2754,8 +2790,10 @@ mod tests {
 
         let gets = Arc::new(AtomicUsize::new(0));
         let bulks = Arc::new(AtomicUsize::new(0));
+        let pending_written = Arc::new(AtomicUsize::new(0));
         let gets_handler = Arc::clone(&gets);
         let bulks_handler = Arc::clone(&bulks);
+        let pending_handler = Arc::clone(&pending_written);
         let server = FakeHttpServer::start(move |request| {
             match (request.method.as_str(), request.path_only()) {
                 ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
@@ -2773,19 +2811,31 @@ mod tests {
                     FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
                 }
                 ("GET", "/toolbox/sb-1/files/download") => {
-                    let is_done = request
-                        .query()
-                        .is_some_and(|query| query.contains(".sandbox-seeded"));
-                    if is_done {
-                        FakeResponse::json(404, r#"{"message":"not found"}"#)
-                    } else {
+                    let query = request.query().unwrap_or_default();
+                    let is_pending = query.contains(".seed-sb-1-pending");
+                    if is_pending && pending_handler.load(Ordering::SeqCst) > 0 {
                         FakeResponse::text(200, "pending")
+                    } else {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
                     }
                 }
+                // 工作区里有内容：如果恢复逻辑没看到 pending，就会误采纳旧沙箱。
+                ("GET", "/toolbox/sb-1/files") => FakeResponse::json(
+                    200,
+                    r#"[{"path":"/home/workspace/test/old.txt","size":3,"isDir":false}]"#,
+                ),
                 ("POST", "/toolbox/sb-1/process/execute") => {
                     FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
                 }
-                ("POST", "/toolbox/sb-1/files/upload-v2") => FakeResponse::empty(200),
+                ("POST", "/toolbox/sb-1/files/upload-v2") => {
+                    if request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-pending"))
+                    {
+                        pending_handler.fetch_add(1, Ordering::SeqCst);
+                    }
+                    FakeResponse::empty(200)
+                }
                 ("POST", "/toolbox/sb-1/files/bulk-upload") => {
                     let seen = bulks_handler.fetch_add(1, Ordering::SeqCst);
                     if seen == 0 {
@@ -2894,7 +2944,7 @@ mod tests {
                 ("GET", "/toolbox/sb-1/files/download") => {
                     let is_done = request
                         .query()
-                        .is_some_and(|query| query.contains(".sandbox-seeded"));
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"));
                     if is_done {
                         FakeResponse::json(404, r#"{"message":"not found"}"#)
                     } else {
@@ -2963,15 +3013,16 @@ mod tests {
                     ("POST", "/toolbox/sb-1/files/upload-v2") => {
                         let is_report = request
                             .query()
-                            .is_some_and(|query| query.contains("seed-skipped"));
+                            .is_some_and(|query| query.contains(".seed-sb-1-skipped.txt"));
                         if is_report {
                             FakeResponse::json(500, r#"{"message":"report write failed"}"#)
                         } else {
                             FakeResponse::empty(200)
                         }
                     }
-                    ("POST", "/toolbox/sb-1/files/bulk-upload") => FakeResponse::json(200, "{}"),
-                    ("DELETE", "/sandbox/sb-1") => FakeResponse::json(200, "{}"),
+                    ("POST", "/toolbox/sb-1/files/bulk-upload") | ("DELETE", "/sandbox/sb-1") => {
+                        FakeResponse::json(200, "{}")
+                    }
                     _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
                 },
             )
@@ -2987,7 +3038,7 @@ mod tests {
         assert!(
             !server.requests().iter().any(|request| request
                 .query()
-                .is_some_and(|query| query.contains(".sandbox-seeded"))),
+                .is_some_and(|query| query.contains(".seed-sb-1-done"))),
             "不能写 seeded 标记"
         );
     }
