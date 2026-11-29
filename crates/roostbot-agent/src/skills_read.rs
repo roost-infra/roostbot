@@ -20,6 +20,7 @@
 //! 名字（拼错的目录、已停用技能残留的目录）不记录，避免线程设置里堆垃圾。
 
 use std::collections::HashSet;
+use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -32,7 +33,7 @@ pub const READ_FILE_TOOL: &str = "read_file";
 
 /// 技能目录的相对路径段（与 `roostbot-api::skills_sync::SKILLS_DIR` 同一约定）。
 const SKILLS_DIR: [&str; 2] = [".agents", "skills"];
-/// 技能正文文件名（大小写不敏感）。
+/// 技能正文的入口文件名。
 const SKILL_ENTRY: &str = "SKILL.md";
 /// 技能名长度上限（与 `skills_sync` 的目录校验同口径）。
 const NAME_MAX: usize = 80;
@@ -48,35 +49,36 @@ pub trait SkillLoadedRecorder: Send + Sync + std::fmt::Debug {
 
 /// 从一次 `read_file` 的路径参数里取出技能名（规范名 = 小写目录名）。
 ///
-/// 命中条件：路径**最后四段**依次是 `.agents` / `skills` / `<name>` / `SKILL.md`
-/// （段名大小写不敏感）。前面可以有任意前缀——工作区相对路径、宿主绝对路径、
-/// 沙箱映射后的绝对路径都按同一条规则取尾四段，因此"相对/绝对"不需要两套判断。
+/// 只识别工作区根目录下的 `.agents/skills/<name>/SKILL.md` 相对路径，
+/// 与文件工具的挂载点及入口文件拼写一致。
 ///
 /// 返回 `None` = 这不是"读某个技能的 SKILL.md"（普通文件、技能里的其它文件、
 /// 路径形状不对）。真正的路径安全由文件工具负责；这里只负责"像不像技能入口"，
 /// 再用 `known` 集合过滤未知名字。
 #[must_use]
 pub fn skill_name_from_read_path(path: &str) -> Option<String> {
-    let normalized = path.trim().replace('\\', "/");
-    if normalized.is_empty() || normalized.contains('\0') {
+    let path = path.trim();
+    if path.contains('\0') {
         return None;
     }
-    // 空段（绝对路径开头 / 重复斜杠）与 `.` 段不改变语义，跳过；`..` 直接拒绝。
-    let segments: Vec<&str> = normalized
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
+    // 与文件工具一样折叠 `.` 和重复分隔符，保留根、盘符与 `..` 以拒绝它们。
+    let segments: Vec<_> = Path::new(path)
+        .components()
+        .filter(|segment| *segment != Component::CurDir)
         .collect();
-    if segments.contains(&"..") {
+    let [
+        Component::Normal(agents),
+        Component::Normal(skills),
+        Component::Normal(name),
+        Component::Normal(entry),
+    ] = segments.as_slice()
+    else {
+        return None;
+    };
+    if *agents != SKILLS_DIR[0] || *skills != SKILLS_DIR[1] || *entry != SKILL_ENTRY {
         return None;
     }
-    let tail = segments.get(segments.len().checked_sub(SKILLS_DIR.len() + 2)?..)?;
-    if !tail[0].eq_ignore_ascii_case(SKILLS_DIR[0])
-        || !tail[1].eq_ignore_ascii_case(SKILLS_DIR[1])
-        || !tail[3].eq_ignore_ascii_case(SKILL_ENTRY)
-    {
-        return None;
-    }
-    let name = tail[2];
+    let name = name.to_str()?;
     if name.is_empty() || name.starts_with('.') || name.len() > NAME_MAX {
         return None;
     }
@@ -198,19 +200,14 @@ mod tests {
         assert!(flow.is_continue());
     }
 
-    /// 相对路径、绝对路径、大小写、`.agents` 前的前缀都归一为同一个技能名。
+    /// 根相对路径的 `.`、重复分隔符和技能名大小写不影响识别。
     #[test]
     fn skill_entry_paths_are_recognized_and_normalized() {
         for (path, expected) in [
             (".agents/skills/demo/SKILL.md", Some("demo")),
             ("./.agents/skills/demo/SKILL.md", Some("demo")),
             (".agents//skills//demo//SKILL.md", Some("demo")),
-            ("/tmp/ws/home/.agents/skills/demo/SKILL.md", Some("demo")),
-            (
-                "/home/daytona/workspace/home/.agents/skills/Demo/SKILL.MD",
-                Some("demo"),
-            ),
-            ("C:\\ws\\.agents\\skills\\demo\\SKILL.md", Some("demo")),
+            (".agents/./skills/Demo/SKILL.md", Some("demo")),
         ] {
             assert_eq!(
                 skill_name_from_read_path(path).as_deref(),
@@ -232,6 +229,12 @@ mod tests {
             ".agents/skills/.hidden/SKILL.md",
             "skills/demo/SKILL.md",
             ".agents/skills/../demo/SKILL.md",
+            "examples/.agents/skills/demo/SKILL.md",
+            "/.agents/skills/demo/SKILL.md",
+            "/tmp/ws/.agents/skills/demo/SKILL.md",
+            "C:\\ws\\.agents\\skills\\demo\\SKILL.md",
+            ".Agents/skills/demo/SKILL.md",
+            ".agents/skills/demo/skill.md",
             "",
         ] {
             assert_eq!(skill_name_from_read_path(path), None, "{path:?}");
@@ -260,7 +263,7 @@ mod tests {
         let again = vec![call(
             "c2",
             READ_FILE_TOOL,
-            json!({ "path": "/tmp/ws/.agents/skills/demo/SKILL.md" }),
+            json!({ "path": "./.agents/skills/demo/SKILL.md" }),
         )];
         run_after_tool(&middleware, again, &ToolOutput::text("正文")).await;
         assert_eq!(recorder.names(), vec!["demo"]);
@@ -304,6 +307,17 @@ mod tests {
         run_after_tool(
             &middleware,
             vec![call("c4", READ_FILE_TOOL, json!({}))],
+            &ToolOutput::text("正文"),
+        )
+        .await;
+        // 已知技能名也不能让工作区里的嵌套副本触发加载。
+        run_after_tool(
+            &middleware,
+            vec![call(
+                "c5",
+                READ_FILE_TOOL,
+                json!({ "path": "examples/.agents/skills/demo/SKILL.md" }),
+            )],
             &ToolOutput::text("正文"),
         )
         .await;

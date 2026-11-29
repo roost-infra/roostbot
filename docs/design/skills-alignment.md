@@ -96,10 +96,16 @@ a skill in the manifest that can never be materialized"**——行存在但字�
 
 ## S2：读触发加载（issue #92）
 
-- **触发**：回合内 `read_file` 读到 `.agents/skills/<name>/SKILL.md`（相对 / 绝对
-  路径都归一为"最后四段"，段名大小写不敏感）→ `SkillsReadMiddleware` 在
-  `after_tool`（工具成功）里识别，按**本回合清单**校验名字（未知 / 停用 /
-  被 bot 白名单排除的名字不记），同一回合内同名只回调一次。
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:873daeae04f1b308380924b98b9c561e2ac084030ad1ee0a072df76892a3e4b3 -->
+
+- **触发**：回合内 `read_file` 成功读取根目录相对路径 `.agents/skills/<name>/SKILL.md`
+  （折叠 `.` 和重复分隔符，匹配实际挂载点与入口拼写；拒绝绝对路径与额外前缀）→
+  `SkillsReadMiddleware` 在 `after_tool` 里按**本回合清单**校验规范化后的技能名
+  （未知 / 停用 / 被 bot 白名单排除的名字不记），同一回合内同名只回调一次。
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **持久化**：`ThreadSettings.skills_loaded: Vec<String>`（规范名 = 小写目录名）。
   存储层是 JSONB **合并**写 + 去重：不覆盖 `model` / `skills_hash` 等其它设置，
   线程级而不是回合级，冷启动 / 重连 / 后续回合从设置读回。
