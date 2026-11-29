@@ -383,6 +383,26 @@ impl ItemRepo {
         if items.is_empty() {
             return Ok(());
         }
+        let mut tx = pool.begin().await?;
+        Self::upsert_many_in_tx(&mut tx, thread_id, run_id, items).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// [`Self::upsert_many`] 的事务内版本：调用方负责 begin / commit。
+    ///
+    /// 压缩写入（`ThreadStore::append_compaction`）要在**同一个事务**里先做快照
+    /// 校验（锁 `threads` 行 + 检查 running run / 最新 run / 历史尾部），再用它
+    /// 追加 items；校验和写入拆成两个事务就会留出竞态窗口。
+    pub async fn upsert_many_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        thread_id: ThreadId,
+        run_id: RunId,
+        items: &[Item],
+    ) -> Result<(), sqlx::Error> {
+        if items.is_empty() {
+            return Ok(());
+        }
         // 同一批里可能既有 `started` 又有 `completed`（同一个 item id）：只保留后到的那条，
         // 否则会多写一遍、并白白消耗一个 seq。
         let mut latest: std::collections::BTreeMap<uuid::Uuid, &Item> =
@@ -391,7 +411,6 @@ impl ItemRepo {
             latest.insert(item.id.as_uuid(), item);
         }
         let items: Vec<&Item> = latest.into_values().collect();
-        let mut tx = pool.begin().await?;
 
         // 哪些是**已存在**的（只更新内容，不消耗 seq）。
         let ids: Vec<uuid::Uuid> = items.iter().map(|item| item.id.as_uuid()).collect();
@@ -400,7 +419,7 @@ impl ItemRepo {
         )
         .bind(thread_id.as_uuid())
         .bind(&ids)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
 
         let new_count = items.len() - existing.len();
@@ -413,7 +432,7 @@ impl ItemRepo {
             )
             .bind(thread_id.as_uuid())
             .bind(i64::try_from(new_count).unwrap_or(i64::MAX))
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             last - i64::try_from(new_count).unwrap_or(i64::MAX) + 1
         };
@@ -432,7 +451,7 @@ impl ItemRepo {
                 .bind(status_str(item.status))
                 .bind(item.kind.type_name())
                 .bind(&payload)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             } else {
                 sqlx::query(
@@ -450,13 +469,30 @@ impl ItemRepo {
                 .bind(status_str(item.status))
                 .bind(item.kind.type_name())
                 .bind(&payload)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
                 next_seq += 1;
             }
         }
-        tx.commit().await?;
         Ok(())
+    }
+
+    /// 事务内读整条线程的 items（按 `seq` 升序）。
+    ///
+    /// 压缩写入（`ThreadStore::append_compaction`）在拿到 `threads` 行锁之后用它
+    /// 重算历史内容指纹：id / 尾部不变但内容被原地更新时，快照校验也必须失败。
+    pub async fn list_all_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        thread_id: ThreadId,
+    ) -> Result<Vec<Item>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, ItemRow>(
+            "select item_id, turn_id, seq, status, payload from items \
+             where thread_id = $1 order by seq asc",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_all(&mut **tx)
+        .await?;
+        rows.into_iter().map(row_to_item).collect()
     }
 
     pub async fn list_by_thread(

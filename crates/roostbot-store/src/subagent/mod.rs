@@ -20,7 +20,7 @@ pub use memory::MemorySubAgentStore;
 pub use pg::PgSubAgentStore;
 
 use async_trait::async_trait;
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, ThreadId, TurnId};
 use roostbot_protocol::TurnStatus;
 use thiserror::Error;
 
@@ -184,6 +184,23 @@ pub trait SubAgentStore: Send + Sync + std::fmt::Debug {
 
     /// 移除登记（`DELETE /subagents/{name}`）。`false` = 本来就没有。
     async fn remove(&self, name: &str) -> Result<bool, StoreError>;
+
+    /// 读断点（issue #190）。没写过 → `None`。
+    ///
+    /// 没写过的语义是"这个子代理还没有值得恢复的东西"，不是错误。
+    async fn checkpoint(&self, name: &str) -> Result<Option<SubAgentCheckpoint>, StoreError>;
+
+    /// 写断点的**一部分**（列级 patch，`None` = 不动这一列）。
+    ///
+    /// 三个写入者各管一列（见迁移 `0051_subagent_checkpoint.sql`）：报告、
+    /// 水位、目标/约束。整行覆盖会让后写的抹掉先写的，所以这里只有 patch。
+    /// 行不存在时先插入再 patch（`on conflict do update`），因此不需要单独的
+    /// "建断点"调用。
+    async fn save_checkpoint(
+        &self,
+        name: &str,
+        write: CheckpointWrite<'_>,
+    ) -> Result<SubAgentCheckpoint, StoreError>;
 }
 
 #[cfg(test)]

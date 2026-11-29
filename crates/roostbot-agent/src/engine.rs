@@ -783,7 +783,6 @@ impl Engine {
                 request.tools.len(),
                 request.messages.len(),
             );
-            usage.add(response.usage.clone());
             // 一次成功响应 = 模型循环走了一步。重试不另计步：那还是同一「步」。
             usage.steps = usage.steps.saturating_add(1);
             let had_streamed_reasoning = !streamed_reasoning.is_empty();
@@ -807,7 +806,13 @@ impl Engine {
                 tool_calls.clone(),
             ));
 
-            match self.middlewares.after_model(ctx, &mut response).await {
+            let flow = self.middlewares.after_model(ctx, &mut response).await;
+            // 在 `after_model` **之后**汇总：中间件可能往 response.usage 里补
+            // 引擎看不到的观察值（例如 `ImageCapture` 的图片数量/字节数），
+            // 提前 add 会把它们丢掉。先汇总再处理 Stop/Interrupt，保证这些
+            // 终态的 usage 也包含本步。
+            usage.add(response.usage.clone());
+            match flow {
                 // 同 `before_turn`：调用级判定在这里没有意义。
                 Flow::Continue | Flow::Refuse { .. } => {}
                 Flow::Stop { reason } => return self.finish_stopped(ctx, reason, usage).await,

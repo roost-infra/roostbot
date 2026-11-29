@@ -4349,7 +4349,9 @@
       "searchKnowledgeBase": "搜索知识库",
       "listRooms": "房间",
       "readRoom": "读房间",
-      "postToRoom": "房间发言"
+      "postToRoom": "房间发言",
+      "showWidget": "内联小组件",
+      "getPreviewUrl": "预览应用"
     },
     "completed": {
       "activatedSkill": "已激活技能",
@@ -4469,6 +4471,10 @@
       "sendingTo": "发送到 {{app}}...",
       "sendingMessage": "发送消息...",
       "listingMessageTargets": "获取发送目标...",
+      "renderingWidget": "渲染组件...",
+      "renderingWidgetName": "正在渲染 {{name}}...",
+      "startingPreview": "启动预览...",
+      "startingPreviewName": "正在启动 {{name}}...",
       "processing": "处理中...",
       "fetchingSymbolOptions": "获取 {{symbol}} 期权...",
       "fetchingOptions": "获取期权...",

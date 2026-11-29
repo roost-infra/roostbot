@@ -13,20 +13,20 @@ use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,
     ChartAnnotationStore, CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore,
     InboxStore, InsightStore, IntegrationStore, LocalBlobStore, MarketStore, McpSnapshotStore,
-    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore,
-    MemoryBotMarketStore, MemoryBotStore, MemoryChartAnnotationStore, MemoryCodeReviewStore,
-    MemoryComputerStore, MemoryDesktopSessionStore, MemoryInboxStore, MemoryInsightStore,
-    MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore,
-    MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore,
-    MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore,
-    MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore, PgApprovalStore,
-    PgArtifactStore, PgAutomationStore, PgBotMarketStore, PgBotStore, PgChartAnnotationStore,
-    PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore, PgInboxStore, PgInsightStore,
-    PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgPluginStore,
-    PgShareLinkStore, PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore,
-    PgUserCenterStore, PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore,
-    PluginStore, ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore,
-    UserCenterStore, UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
+    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore,
+    MemoryBotStore, MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore,
+    MemoryDesktopSessionStore, MemoryInboxStore, MemoryInsightStore, MemoryIntegrationStore,
+    MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryOrderStore, MemoryPluginStore,
+    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore,
+    MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore, MemoryUserStore,
+    MemoryWorkspaceFilesStore, MemoryWorkspaceStore, OrderStore, PgApprovalStore, PgArtifactStore,
+    PgAutomationStore, PgBotMarketStore, PgBotStore, PgChartAnnotationStore, PgCodeReviewStore,
+    PgComputerStore, PgDesktopSessionStore, PgInboxStore, PgInsightStore, PgIntegrationStore,
+    PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore,
+    PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore,
+    PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
+    ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore,
+    UserMcpStore, UserStore, WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
@@ -45,6 +45,7 @@ use crate::gateway::GrantIssuer;
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
+use crate::sec_fetch::{HttpSecFetcher, SecFetcher};
 use crate::secrets::{SecretBox, V2SecretBox, VAULT_KEY_ENV};
 
 /// 默认沙箱 provider：按环境配置构造注册表；配置坏掉时退回 docker。
@@ -93,6 +94,8 @@ pub struct Stores {
     pub bot_market: Arc<dyn BotMarketStore>,
     /// 行情 / 新闻代理层：上游响应缓存 + 上游健康度（不含行情事实）。
     pub market: Arc<dyn MarketStore>,
+    /// 订单尝试账本（只读面，issue #201）。归属过滤在 SQL / 内存查询里。
+    pub order: Arc<dyn OrderStore>,
     /// 记忆（挂载点后端；DiskMemoryStore，两种模式同一个实现）。
     pub memory: Arc<dyn MemoryStore>,
     /// 技能（用户级与工作区级）。
@@ -159,6 +162,7 @@ impl Stores {
                 bots: Arc::new(PgBotStore::new(pool.clone())),
                 bot_market: Arc::new(PgBotMarketStore::new(pool.clone())),
                 market: Arc::new(PgMarketStore::new(pool.clone())),
+                order: Arc::new(PgOrderStore::new(pool.clone())),
                 share_links: Arc::new(PgShareLinkStore::new(pool.clone())),
                 integrations: Arc::new(PgIntegrationStore::new(pool.clone())),
                 memory: memory.clone(),
@@ -188,6 +192,7 @@ impl Stores {
                 bots: Arc::new(MemoryBotStore::new()),
                 bot_market: Arc::new(MemoryBotMarketStore::new()),
                 market: Arc::new(MemoryMarketStore::new()),
+                order: Arc::new(MemoryOrderStore::new()),
                 share_links: Arc::new(MemoryShareLinkStore::new()),
                 integrations: Arc::new(MemoryIntegrationStore::new()),
                 memory,
@@ -322,6 +327,8 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
+    /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
+    pub sec_fetcher: Arc<dyn SecFetcher>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
@@ -364,11 +371,14 @@ pub struct AppStateBuilder {
     user_center: Option<Arc<dyn UserCenterStore>>,
     approval: Option<Arc<dyn ApprovalStore>>,
     market: Option<Arc<dyn MarketStore>>,
+    order: Option<Arc<dyn OrderStore>>,
     /// 原生行情 provider（默认按配置构造；测试可注入假传输）。
     market_provider: Option<Arc<dyn roostbot_market::MarketProvider>>,
     integrations: Option<Arc<dyn IntegrationStore>>,
     /// 部署配置（与上面同名字段的区别见 [`AppState::integrations`]）。
     config_integrations: Option<Arc<Integrations>>,
+    /// SEC 抓取实现；默认是真实 HTTP。
+    sec_fetcher: Option<Arc<dyn SecFetcher>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -502,6 +512,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// 显式注入订单账本（测试用内存实现 / 隔离数据）。
+    #[must_use]
+    pub fn with_order_store(mut self, store: Arc<dyn OrderStore>) -> Self {
+        self.order = Some(store);
+        self
+    }
+
     /// 显式注入原生行情 provider（测试用：注入假 HTTP 传输，离网跑面板接口）。
     #[must_use]
     pub fn with_market_provider(
@@ -526,6 +543,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_config_integrations(mut self, integrations: Arc<Integrations>) -> Self {
         self.config_integrations = Some(integrations);
+        self
+    }
+
+    /// 显式注入 SEC 抓取实现（契约测试离网跑成功路径）。
+    #[must_use]
+    pub fn with_sec_fetcher(mut self, fetcher: Arc<dyn SecFetcher>) -> Self {
+        self.sec_fetcher = Some(fetcher);
         self
     }
 
@@ -813,6 +837,9 @@ impl AppStateBuilder {
         if let Some(store) = self.market {
             stores.market = store;
         }
+        if let Some(store) = self.order {
+            stores.order = store;
+        }
         if let Some(store) = self.integrations {
             stores.integrations = store;
         }
@@ -930,6 +957,9 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
+            sec_fetcher: self
+                .sec_fetcher
+                .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),
             market_provider,
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
@@ -1080,10 +1110,12 @@ impl AppState {
             user_center: None,
             approval: None,
             market: None,
+            order: None,
             market_provider: None,
             grants: None,
             integrations: None,
             config_integrations: None,
+            sec_fetcher: None,
             memory: None,
             skills: None,
             catalog: None,

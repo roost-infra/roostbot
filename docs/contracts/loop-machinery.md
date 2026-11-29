@@ -192,9 +192,13 @@ agent/builtins/     内置角色
 
 ### 我们的现状
 
-`roostbot-agent` 有 `SubAgentHub` + `SubAgentSpawner` trait 与四个工具
-（`spawn_agent` / `send_message` / `wait_agent` / `close_agent`），契约在 ADR 0006。
-没有：角色注册表、批量派生、并发控制、完成通知。
+`roostbot-agent` 有 `SubAgentHub` + `SubAgentSpawner` trait 与七个工具
+（`spawn_agent` / `send_message` / `update_agent` / `resume_agent` / `wait_agent` /
+`read_agent_report` / `close_agent`；前三批四个，issue #190 加了后三个）：
+`update_agent` 改目标/约束（在跑 → steer 进当前回合）、`resume_agent` 从断点续跑、
+`read_agent_report` 读结构化结案报告。角色预设（`role_prompt` + 工具矩阵 + 预载技能）
+是配置（`assets/subagent-roles/catalog.json`），断点与报告见 ADR 0031。
+没有：批量派生、完成通知（父代理靠 `wait_agent` 拿终态与报告）。
 
 ### 抄什么
 

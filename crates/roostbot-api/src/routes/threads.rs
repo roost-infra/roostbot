@@ -35,6 +35,11 @@ pub const ROUTES: &[Route] = &[
     route(Method::POST, "/api/v1/threads/{thread_id}/messages", || {
         post(post_message)
     }),
+    // 旧前端的发送入口（issue #203）：body 里带 `thread_id`，语义与
+    // `POST /threads/{thread_id}/messages` 完全相同（静态段优先于 `{thread_id}`）。
+    route(Method::POST, "/api/v1/threads/messages", || {
+        post(post_legacy_message)
+    }),
     // retry（issue #122，ADR 0023）：新 turn 从失败 turn 的历史继续跑。
     route(Method::POST, "/api/v1/threads/{thread_id}/retry", || {
         post(post_retry)
@@ -53,6 +58,31 @@ pub const ROUTES: &[Route] = &[
     ),
     route(Method::GET, "/api/v1/threads/{thread_id}/events", || {
         get(stream_events)
+    }),
+    // 旧前端的实时尾部（issue #203）：`/events` 的同一套帧与游标，不新协议。
+    route(
+        Method::GET,
+        "/api/v1/threads/{thread_id}/messages/stream",
+        || get(stream_events),
+    ),
+    // 多路复用入口（旧前端 `?contract=v2`）：游标仍是 `run:<id>#<seq>`，
+    // 复用 `/events` 的回放 + 实时语义。
+    route(Method::GET, "/api/v1/threads/{thread_id}/stream", || {
+        get(stream_events)
+    }),
+    // 报告回传订阅（issue #203）：SSE。首帧 `watch_snapshot`，线程出现新 run 时
+    // 发 `workflow_started`；与其它长连接共用准入槽 / keepalive / 头。
+    route(Method::GET, "/api/v1/threads/{thread_id}/watch", || {
+        get(stream_watch)
+    }),
+    // 手动压缩（issue #203）：幂等；写 Summary + Compaction 历史边界。
+    route(
+        Method::POST,
+        "/api/v1/threads/{thread_id}/summarize",
+        || post(post_summarize),
+    ),
+    route(Method::POST, "/api/v1/threads/{thread_id}/offload", || {
+        post(post_offload)
     }),
     // 输入框上方的用量状态栏（issue #39）：轮 / 步 / tok·s / 缓存命中 / 上下文占用。
     route(Method::GET, "/api/v1/threads/{thread_id}/usage", || {
@@ -135,6 +165,53 @@ pub async fn post_message(
     body: Option<Json<SendBody>>,
 ) -> Result<Response, ApiError> {
     let thread_id = parse_thread_id(&thread_id)?;
+    let body = body.map_or_else(SendBody::default, |Json(body)| body);
+    send_message_body(state, principal, thread_id, headers, body).await
+}
+
+/// 旧前端的 `POST /api/v1/threads/messages`（issue #203）。
+///
+/// body 里带 `thread_id`（同时也接受 `id`），其余字段与
+/// `POST /threads/{thread_id}/messages` 完全相同。这个路径在旧契约里
+/// 被标注为"替换为 POST /v1/threads"，但前端仍可能调用，所以保留为别名。
+#[derive(Debug, Default, Deserialize)]
+pub struct LegacySendBody {
+    #[serde(default, alias = "id")]
+    pub thread_id: Option<String>,
+    #[serde(flatten)]
+    pub send: SendBody,
+}
+
+pub async fn post_legacy_message(
+    State(state): State<AppState>,
+    principal: Principal,
+    headers: HeaderMap,
+    body: Option<Json<LegacySendBody>>,
+) -> Result<Response, ApiError> {
+    let LegacySendBody { thread_id, send } =
+        body.map_or_else(LegacySendBody::default, |Json(body)| body);
+    let raw = thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request_with(json!({
+                "code": "thread_id_required",
+                "message": "POST /threads/messages 需要 thread_id；新入口是 POST /threads/{id}/messages",
+            }))
+        })?;
+    let thread_id = parse_thread_id(raw)?;
+    send_message_body(state, principal, thread_id, headers, send).await
+}
+
+/// 两条发送路径共用的主体（准入、图片/技能校验、起回合或进收件箱）。
+async fn send_message_body(
+    state: AppState,
+    principal: Principal,
+    thread_id: ThreadId,
+    headers: HeaderMap,
+    body: SendBody,
+) -> Result<Response, ApiError> {
     let SendBody {
         message,
         model,
@@ -143,7 +220,7 @@ pub async fn post_message(
         additional_context,
         skills,
         hitl_response,
-    } = body.map_or_else(SendBody::default, |Json(body)| body);
+    } = body;
 
     // 问题卡的作答（issue #189）：**不是**一次用户发言，走中断的续跑路径。
     // 必须放在最前面——否则空的 `message` 会退化成 "hello" 占位，往历史里塞
@@ -697,12 +774,34 @@ pub struct EventsQuery {
     /// 回放游标：只发 `seq > after` 的帧。等价于 `Last-Event-ID` 头。
     #[serde(default)]
     pub after: Option<u64>,
+    /// 旧前端 `/messages/stream` 的游标名（数字 seq）。
+    #[serde(default)]
+    pub last_event_id: Option<u64>,
+    /// 旧前端 `/stream?contract=v2` 的游标：`run:<run_id>#<seq>`，可能逗号分隔。
+    ///
+    /// 只取第一组能解析的游标；多路复用的"每个 run 一个游标"在单 run SSE 上
+    /// 退化成"这个 run 的回放起点"——与既有 `/events` 语义一致，不新造协议。
+    #[serde(default)]
+    pub cursors: Option<String>,
 }
 
 /// 从 `Last-Event-ID`（`run:<run_id>#<seq>`）里解出 seq。
+///
+/// 旧多路复用客户端的 entry id 可能带后缀（`#2-0`），只取 `-` 前的数字。
 fn seq_from_last_event_id(raw: &str) -> Option<u64> {
     raw.rsplit_once('#')
-        .and_then(|(_, seq)| seq.parse::<u64>().ok())
+        .and_then(|(_, seq)| seq.split('-').next())
+        .and_then(|seq| seq.parse::<u64>().ok())
+}
+
+/// 解析旧多路复用游标 `run:<run_id>#<seq>`（逗号分隔时取第一组）。
+fn parse_mux_cursor(raw: &str) -> Option<(RunId, u64)> {
+    raw.split(',').find_map(|part| {
+        let (run, seq) = part.trim().rsplit_once('#')?;
+        let run = run.strip_prefix("run:").unwrap_or(run);
+        let seq = seq.split('-').next()?.parse::<u64>().ok()?;
+        Some((run.parse::<RunId>().ok()?, seq))
+    })
 }
 
 /// `GET /api/v1/threads/{thread_id}/events[?run_id=…]`
@@ -723,26 +822,47 @@ pub async fn stream_events(
         _ => return Err(crate::turn::thread_not_found(thread_id)),
     }
 
+    let mux_cursor = query.cursors.as_deref().and_then(parse_mux_cursor);
     let run_id = match query.run_id.as_deref() {
         Some(raw) => raw
             .parse::<RunId>()
             .map_err(|_| ApiError::BadRequest("run_id 不是合法 UUID".to_owned()))?,
-        None => state
-            .runs
-            .latest_for_thread(thread_id)
+        None => mux_cursor
+            .map(|(run_id, _)| run_id)
+            .or_else(|| state.runs.latest_for_thread(thread_id))
             .ok_or_else(|| ApiError::NotFound("该线程没有在跑的回合".to_owned()))?,
     };
+
+    // 归属校验：线程 owner 检查只证明"你能看这个线程"，不证明
+    // `cursors` / `?run_id=` 选中的 run 属于它。run id 是可猜的 UUID 之外的
+    // 稳定标识（日志 / 分享链接里会出现），不比对就能订阅别的线程的帧。
+    // 与 `GET /runs/{id}` 同一口径：run → thread 以持久化的 `runs` 行为准。
+    if state.stores.thread.run_thread(run_id).await? != Some(thread_id) {
+        return Err(ApiError::NotFound("run 不存在".to_owned()));
+    }
 
     // SSE 与回合共享同一个预算：连接也要占槽（断开即归还）。
     let permit = state.admission.try_acquire_stream()?;
 
-    // 游标优先级：`?after=` > `Last-Event-ID` 头。
-    let after = query.after.or_else(|| {
-        headers
-            .get("last-event-id")
-            .and_then(|value| value.to_str().ok())
-            .and_then(seq_from_last_event_id)
-    });
+    // 游标优先级：`?after=` > `?last_event_id=` > `Last-Event-ID` 头 > 多路复用游标。
+    //
+    // mux 游标只对**同一个 run** 有意义：`?run_id=A&cursors=run:B#100` 时
+    // B 的序号不能拿去跳过 A 的前 100 帧（A 的回放会被整段吞掉）。RunId 不
+    // 匹配就忽略该游标，而不是把两个 run 的游标混用。
+    let after = query
+        .after
+        .or(query.last_event_id)
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|value| value.to_str().ok())
+                .and_then(seq_from_last_event_id)
+        })
+        .or_else(|| {
+            mux_cursor
+                .filter(|(cursor_run, _)| *cursor_run == run_id)
+                .map(|(_, seq)| seq)
+        });
 
     let FrameSubscription { replay, live } = state
         .runs
@@ -822,6 +942,183 @@ fn sse_event(frame: &Frame) -> SseEvent {
         .id(frame_id(frame))
         .event(frame.notification.type_name())
         .data(data)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct WatchQuery {
+    /// 保留的旧参数；报告回传没有事件回放（pub/sub 语义），收到即忽略。
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+/// `GET /api/v1/threads/{thread_id}/watch` —— 报告回传订阅（issue #203）。
+///
+/// 与旧前端的约定（`watchThread`）保持一致：
+/// - 每个订阅先发一次 `event: watch_snapshot`，data 是报告回传状态切片；
+/// - 线程出现新的 running run 时发 `event: workflow_started`，带 `run_id`
+///   （前端的 watch 循环据此 attach 到那一轮的事件流）。
+///
+/// 实现用 1s 轮询存储里的权威 run 账本（`latest_run`），不新增 pub/sub 通道：
+/// watch 是低频信号，轮询换来的是"多实例也一致"，不依赖进程内广播。
+/// 轮询 `latest_run` 而不是 `running_run`：两次 tick 之间**起跑并结束**的 run
+/// 不会从账本里消失，因此它的 `workflow_started` 仍能补发；正在跑的 run 照旧
+/// 在下一个 tick 通知一次。长连接与其它 SSE 共用准入槽、keepalive（15s）与
+/// 反缓冲响应头。
+pub async fn stream_watch(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(thread_id): Path<String>,
+    Query(_query): Query<WatchQuery>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    ensure_existing_thread(&state, thread_id, &principal.user_id).await?;
+
+    let permit = state.admission.try_acquire_stream()?;
+    // 先读账本、再读 running：两步之间起跑并结束的 run 仍会在账本里出现，
+    // 不会被"连接建立时的最新 run"错误地记为已通知。
+    let latest = state.stores.thread.latest_run(thread_id).await?;
+    let running = state.stores.thread.running_run(thread_id).await?;
+    // 连接建立时**已经结束**的 run 不补发（那是历史通知，不是"新 run"）；
+    // 正在跑的那个留空，让首个 tick 照旧发一次 workflow_started。
+    let mut last_woken = if running.is_some() {
+        None
+    } else {
+        latest.map(|run| run.run_id)
+    };
+    let snapshot = watch_snapshot(&state, thread_id, running).await?;
+    let guard = roostbot_telemetry::SseGuard::new(state.telemetry.clone(), "threads_watch");
+
+    let stream = async_stream::stream! {
+        let _permit = permit;
+        let _guard = guard;
+        let data = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned());
+        yield Ok::<_, Infallible>(SseEvent::default().event("watch_snapshot").data(data));
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match state.stores.thread.latest_run(thread_id).await {
+                // 账本里出现新的 run（无论此刻是否还在跑）→ 通知前端 attach。
+                Ok(Some(latest)) if last_woken != Some(latest.run_id) => {
+                    last_woken = Some(latest.run_id);
+                    let payload = json!({
+                        "run_id": latest.run_id.to_string(),
+                        "needs_input": null,
+                        "cleared": false,
+                    });
+                    yield Ok::<_, Infallible>(
+                        SseEvent::default()
+                            .event("workflow_started")
+                            .data(payload.to_string()),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(%thread_id, error = %err, "watch 轮询线程状态失败"),
+            }
+        }
+    };
+
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
+    add_stream_headers(&mut response);
+    Ok(response)
+}
+
+/// watch 首帧的状态切片：报告回传字段 + 线程状态。
+///
+/// 本部署没有独立的后台报告回传队列，`pending_report_back` 如实为 `false`
+/// （没有待回传），而不是 `null`（null 在契约里表示"后端读失败"）。
+async fn watch_snapshot(
+    state: &AppState,
+    thread_id: ThreadId,
+    running: Option<RunId>,
+) -> Result<serde_json::Value, ApiError> {
+    let thread = state
+        .stores
+        .thread
+        .load_thread(thread_id)
+        .await?
+        .ok_or_else(|| crate::turn::thread_not_found(thread_id))?;
+    let stats = state.stores.thread.stats(thread_id).await?;
+    Ok(json!({
+        "thread_id": thread_id.to_string(),
+        "status": if running.is_some() { "running" } else { "idle" },
+        "running_run_id": running.map(|run_id| run_id.to_string()),
+        "pending_report_back": false,
+        "owed_threads": [],
+        "owed_report_kinds": [],
+        "item_count": stats.item_count,
+        "last_activity_at": stats.last_activity_at.unwrap_or_else(|| thread.updated_at.clone()),
+    }))
+}
+
+/// `POST /api/v1/threads/{thread_id}/summarize` —— 手动摘要压缩（issue #203）。
+///
+/// 200 + `{thread_id, summary_text, original_message_count, summary_item_id, noop}`。
+/// 幂等：重复调用在最后一次摘要之后没有新对话时原样返回，不追加历史。
+pub async fn post_summarize(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(thread_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    ensure_existing_thread(&state, thread_id, &principal.user_id).await?;
+    let result = crate::thread_compaction::compact(
+        &state,
+        thread_id,
+        crate::thread_compaction::CompactionKind::Summarize,
+    )
+    .await?;
+    Ok(Json(json!({
+        "thread_id": thread_id.to_string(),
+        "summary_text": result.summary_text,
+        "original_message_count": result.original_message_count,
+        "summary_item_id": result.summary_item_id.map(|id| id.to_string()),
+        "noop": result.noop,
+    })))
+}
+
+/// `POST /api/v1/threads/{thread_id}/offload` —— 手动预算式转存（issue #203）。
+///
+/// 与 summarize 共用历史边界；额外回报被转存的工具参数 / 读取数量
+/// （前端通知文案用）。`next_summary` 如实为 `null`：下一次发送不做冷启动摘要。
+pub async fn post_offload(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(thread_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    ensure_existing_thread(&state, thread_id, &principal.user_id).await?;
+    let result = crate::thread_compaction::compact(
+        &state,
+        thread_id,
+        crate::thread_compaction::CompactionKind::Offload,
+    )
+    .await?;
+    Ok(Json(json!({
+        "thread_id": thread_id.to_string(),
+        "offloaded_args": result.offloaded_args,
+        "offloaded_reads": result.offloaded_reads,
+        "next_summary": serde_json::Value::Null,
+        "summary_item_id": result.summary_item_id.map(|id| id.to_string()),
+        "noop": result.noop,
+    })))
+}
+
+/// SSE 通用的反缓冲 / 禁缓存响应头。
+fn add_stream_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
 }
 
 /// `GET /api/v1/runs/{run_id}`：查回合状态（未接数据库时 503）。

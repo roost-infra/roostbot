@@ -433,6 +433,11 @@ impl Model for TimedModel {
         self.inner.label()
     }
 
+    /// 多模态能力跟随被包装的适配器（issue #191）。
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
         let started = Instant::now();
         let result = self.inner.complete(request).await;

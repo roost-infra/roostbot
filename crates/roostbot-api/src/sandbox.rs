@@ -297,39 +297,69 @@ pub async fn turn_exec(state: &AppState, thread_id: ThreadId) -> Option<TurnExec
     }
 
     // 工作区决定默认 cwd（local 用宿主路径），所以两条路都要读一次线程。
-    let workspace_id = match state.stores.thread.load_thread(thread_id).await {
-        Ok(thread) => thread?.workspace_id,
+    let thread = match state.stores.thread.load_thread(thread_id).await {
+        Ok(thread) => thread?,
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读线程失败，本回合不注册 run_command");
             return None;
         }
     };
+    let workspace_id = thread.workspace_id;
+    // issue #190 第 5 条：子代理在自己的目录里跑命令（`.subagents/<name>`）。
+    // 与文件工具用的是同一个字段（`settings.metadata.subagent.dir`），所以
+    // `run_command` 的 cwd 与 `read_file` 的根永远一致。
+    let sub_dir = thread
+        .settings
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.subagent.as_ref())
+        .map(|meta| meta.dir.trim().to_owned())
+        .filter(|dir| !dir.is_empty());
     // owner + 目录名决定宿主路径（新布局按用户隔离）；读不到工作区时退回旧布局，
     // 与 `AppState::workspace_root_parts` 的回退一致（不编第二个根目录）。
     let (owner_id, dir_name) = workspace_parts(state, workspace_id)
         .await
         .unwrap_or_default();
     let host_root = state.workspace_root_parts(workspace_id, &owner_id, &dir_name);
+    // 子代理的宿主根是工作区根再往下一层；工作区根本身仍要留着（沙箱挂载按它算）。
+    let scoped_root = match sub_dir.as_deref() {
+        Some(sub_dir) => {
+            let root = host_root.join(sub_dir);
+            // 目录不存在时命令会以"cwd 不存在"失败，比悄悄落回工作区根更难查。
+            let _ = crate::routes::workspaces::ensure_dir(&root);
+            root
+        }
+        None => host_root.clone(),
+    };
 
     if let Some(server) = state.exec.clone() {
         // overlay 触发点：回合开始前（幂等：生成指纹没变就只读一次账本）。
         crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
         return Some(TurnExec {
             server,
-            cwd: host_root.to_string_lossy().into_owned(),
-            workspace_root: host_root,
+            cwd: scoped_root.to_string_lossy().into_owned(),
+            workspace_root: scoped_root,
         });
     }
 
     // 配置了 provider：注册**惰性执行器**。机器在第一次真正执行时才起，
     // 失败不让工具从表里消失（否则沙箱抖动会打断整段 prompt 前缀）。
     let provider = state.sandbox.as_ref()?;
-    let cwd = default_cwd(provider.kind(), &host_root);
+    // 远端 provider 的映射走"工作区在容器里的路径 + 子目录"，与
+    // `routes::workspaces::scoped_default_backend` 同一个算法（两处必须一致）。
+    let cwd = match sub_dir.as_deref() {
+        Some(sub_dir) => format!(
+            "{}/{}",
+            default_cwd(provider.kind(), &host_root).trim_end_matches('/'),
+            sub_dir.trim_start_matches('/')
+        ),
+        None => default_cwd(provider.kind(), &host_root),
+    };
     crate::mcp_overlay::refresh_best_effort(state, workspace_id).await;
     Some(TurnExec {
         server: lazy_exec_server(state, workspace_id, owner_id, dir_name),
         cwd,
-        workspace_root: host_root,
+        workspace_root: scoped_root,
     })
 }
 

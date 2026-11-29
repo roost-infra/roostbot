@@ -5,22 +5,6 @@ description: "Self-contained styled HTML reports written to the task directory: 
 
 # HTML Report
 
-## Availability in this deployment
-
-**Delivery is a file.** Write one HTML file and publish it with `publish_artifact`;
-there is no `ShowWidget`, so an "in-chat figure" request also lands as a published
-file (or a PNG). `run_command` and `execute_code` are available for charts and
-rendering — probe for the library you need.
-**Design.** The `ui-design` skill is part of this deployment; read it (or ask for both
-skills in one message) when the report has to be styled.
-
-**Files this deployment does not ship.** This asset is the `SKILL.md` only. Where the
-text below points at a `references/`, `scripts/`, `assets/` or `TROUBLESHOOTING.md`
-file from the original skill pack, treat it as background you must reconstruct from
-the rules stated here — not as a file you can open. If the user's workspace holds a
-copy of the pack, read it there and say that is where it came from.
-
-
 Author a styled, self-contained HTML **document** and write it into the task directory (e.g. `amd_analysis/report.html`). The file panel renders it with full browser semantics — JavaScript runs, CDN libraries load, relative assets resolve, and the user can view it fullscreen, open it in a new tab, download it, or export it to PDF.
 
 This is the right output when the user wants a **deliverable they can keep, share, or print** — an equity research note, an earnings recap, a screen writeup — not a throwaway answer.
@@ -36,8 +20,8 @@ A report from this skill **can be interactive** (sortable tables, tab/filter con
 | Want | Use | Why |
 |---|---|---|
 | A document the user keeps, shares, or exports to PDF — even one that's interactive within itself | **html-report** (this skill) — `.html` in `<task_name>/` | One file on disk, served with real semantics, PDF-exportable. Interactivity runs client-side over an embedded data snapshot. |
-| A quick visualization *inside the chat* | no inline surface here — publish an HTML file or a PNG with `publish_artifact` | The user opens it as a document |
-| A **live served app** — refreshing data, server-side compute, multi-page routing, or a dataset too large to embed | **interactive-dashboard** | A running app with a backend, not a static file; published as files, with the start command in the README. |
+| A quick visualization *inside the chat* (one chart, a metric row, a table) | **inline-widget** (`show_widget`) | Appears inline between text; no file, no panel |
+| A **live served app** — refreshing data, server-side compute, multi-page routing, or a dataset too large to embed | **interactive-dashboard** (`get_preview_url`) | A running app with a backend, not a static file. Needed when the data must be fetched live, not embedded. |
 | A simple, short answer | **plain markdown** | A styled HTML document is overkill for a one-paragraph reply |
 
 ## Self-Contained by Default

@@ -12,8 +12,8 @@ pub mod tool_surface;
 pub mod workspace;
 
 pub use item::{
-    Item, ItemKind, ItemStatus, PlanStep, PlanStepStatus, Thread, ThreadMetadata, ThreadOrigin,
-    ThreadSettings, Turn, TurnStatus,
+    Item, ItemKind, ItemStatus, PlanStep, PlanStepStatus, SubAgentThreadMeta, Thread,
+    ThreadMetadata, ThreadOrigin, ThreadSettings, Turn, TurnStatus,
 };
 pub use notification::{Frame, Notification, TokenTotals};
 pub use sse::{encode_frame, frame_id};

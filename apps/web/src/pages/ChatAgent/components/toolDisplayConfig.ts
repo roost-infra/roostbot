@@ -5,6 +5,7 @@ import {
   Newspaper, Brain, User, FileBarChart, Clock, ClipboardList, Zap, Settings, Terminal,
   Sparkles, BookText, BookMarked, BookPlus, PenLine, Eye, Plug, Send, Contact, AlarmClock, Activity,
   Layers, ArrowUpDown, Reply, Bot, UserPlus, Waypoints, Share2, Library, NotebookText, MessagesSquare,
+  LayoutTemplate, AppWindow,
 } from 'lucide-react';
 import {
   classifyAgentPath, topicFromMemoryKey, type AgentPathInfo, type UserDataEntity,
@@ -44,6 +45,10 @@ interface ToolCallArgs {
   content?: string;
   /** Room id (`read_room`). */
   room_id?: string;
+  /** `get_preview_url`: the port the app serves on, and the path on it. */
+  port?: number;
+  /** `get_preview_url` / `show_widget`: the label its card is titled with. */
+  title?: string;
   [key: string]: unknown;
 }
 
@@ -142,6 +147,14 @@ export const TOOL_DISPLAY_CONFIG: Record<string, ToolDisplayEntry> = {
   update_plan:              { displayName: 'Plan',                 i18nKey: 'updatePlan',          icon: ClipboardList },
   // Publishing a workspace file as a shareable artifact.
   publish_artifact:         { displayName: 'Publish Artifact',     i18nKey: 'publishArtifact',     icon: Share2 },
+  // The two ways a turn shows something without writing it to the workspace: an
+  // HTML widget drawn inline in the transcript, and a dev server the reader
+  // opens in the panel. Neither is a file, so neither reads as one.
+  show_widget:              { displayName: 'Inline Widget',        i18nKey: 'showWidget',          icon: LayoutTemplate },
+  get_preview_url:          { displayName: 'Preview App',          i18nKey: 'getPreviewUrl',       icon: AppWindow },
+  // Legacy names (pre-rename) — kept for SSE replay of historical threads
+  ShowWidget:               { displayName: 'Inline Widget',        i18nKey: 'showWidget',          icon: LayoutTemplate },
+  GetPreviewUrl:            { displayName: 'Preview App',          i18nKey: 'getPreviewUrl',       icon: AppWindow },
   // Long-term notes (the knowledge base).
   list_knowledge_notes:     { displayName: 'Knowledge Notes',      i18nKey: 'listKnowledgeNotes',  icon: Library },
   read_knowledge_note:      { displayName: 'Read Note',            i18nKey: 'readKnowledgeNote',   icon: NotebookText },
@@ -610,6 +623,18 @@ export function getInProgressText(rawToolName: string, toolCall: ToolCall | unde
     }
     case 'list_message_targets':
       return tr?.('listingMessageTargets') ?? 'listing message targets...';
+    // Both spellings of each, so a replayed historical thread reads the same
+    // as a turn that just made the call.
+    case 'show_widget':
+    case 'ShowWidget':
+      return args?.title
+        ? (tr?.('renderingWidgetName', { name: args.title }) ?? `rendering ${args.title}...`)
+        : (tr?.('renderingWidget') ?? 'rendering widget...');
+    case 'get_preview_url':
+    case 'GetPreviewUrl':
+      return args?.title
+        ? (tr?.('startingPreviewName', { name: args.title }) ?? `starting ${args.title}...`)
+        : (tr?.('startingPreview') ?? 'starting preview...');
     default:
       return tr?.('processing') ?? 'processing...';
   }
@@ -727,6 +752,23 @@ export function getCompletedSummary(
   // The workspace file an artifact or note call names, and the room a post
   // went to: the object the row is about, not the tool's verb.
   if (toolName === 'publish_artifact') return args.name || lastSegment(args.path);
+  // Neither deliverable is a file: a widget is named by its own title, and an
+  // app by its title, else by the port it serves on.
+  if (toolName === 'show_widget' || toolName === 'ShowWidget') return args.title || null;
+  if (toolName === 'get_preview_url' || toolName === 'GetPreviewUrl') {
+    // The app's own label, else where it serves: the port is the identity the
+    // panel opens it by, and the path is the page on it.
+    if (args.title) return args.title;
+    const port = typeof args.port === 'number' ? args.port : null;
+    // A rooted path is the page on the port; a bare one is named by its last
+    // segment (the way every other path pill names one). Either way it reads as
+    // `/page` after the port, never as `:8050page`.
+    const rawPath = typeof args.path === 'string' ? args.path : undefined;
+    const named = rawPath?.startsWith('/') ? rawPath : lastSegment(rawPath);
+    const path = named && !named.startsWith('/') ? `/${named}` : named;
+    if (port === null) return path;
+    return path ? `:${port}${path}` : `:${port}`;
+  }
   if (toolName === 'read_knowledge_note' || toolName === 'write_knowledge_note') return lastSegment(args.path);
   if (toolName === 'read_room') return args.room_id ?? null;
   if (toolName === 'post_to_room') return firstResultLine(args.content ?? '');

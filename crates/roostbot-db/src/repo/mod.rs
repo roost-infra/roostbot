@@ -14,6 +14,7 @@ pub mod integrations;
 pub mod items;
 pub mod jobs;
 pub mod market;
+pub mod orders;
 pub mod plugins;
 pub mod ptc_runs;
 pub mod reviews;

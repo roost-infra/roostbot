@@ -1077,7 +1077,14 @@ pub async fn content(
                 "name": name,
             })));
         };
-        let files = BTreeMap::from([(skill.entry.to_owned(), skill.content.to_owned())]);
+        // 整包文件集（`SKILL.md` + 随包的 `scripts/` / `references/`），与 DB 行同形。
+        let files: BTreeMap<String, String> = skill
+            .files
+            .iter()
+            .map(|(path, body)| ((*path).to_owned(), (*body).to_owned()))
+            .collect();
+        let file_count = files.len();
+        let size_bytes = skill.size_bytes();
         return Ok(Json(json!({
             "name": skill.name,
             "scope": "platform",
@@ -1085,8 +1092,8 @@ pub async fn content(
             "entry": skill.entry,
             "files": files,
             "content": skill.content,
-            "file_count": 1,
-            "size_bytes": skill.size_bytes(),
+            "file_count": file_count,
+            "size_bytes": size_bytes,
             "command": Value::Null,
             "allowed_tools": [],
             "confirmed": true,
@@ -1634,7 +1641,7 @@ mod platform_tests {
         items.iter().find(|item| item["name"] == name)
     }
 
-    /// 空列表也返回全部内置技能（44 个），形状是只读 platform。
+    /// 空列表也返回全部内置技能（44 个），形状是只读 platform，计数是整包实数。
     #[tokio::test]
     async fn platform_skills_are_listed_by_default() {
         let (state, principal, _workspace) = fixture().await;
@@ -1668,6 +1675,66 @@ mod platform_tests {
             );
             assert!(item["size_bytes"].as_u64().unwrap_or(0) > 0);
         }
+        // 计数是**整包**的实数，不是"入口一行"：多文件技能的行必须与 `PlatformSkill` 一致，
+        // 否则前端会以为一个带 10 个脚本的技能只有 1 个文件、点开只有一个文件。
+        for skill in crate::platform_skills::PLATFORM_SKILLS {
+            let row = find(&items, skill.name).expect("每一项都要有一行");
+            assert_eq!(
+                row["file_count"].as_u64(),
+                Some(skill.files.len() as u64),
+                "{name} 的 file_count 不是整包文件数",
+                name = skill.name
+            );
+            assert_eq!(
+                row["size_bytes"].as_u64(),
+                Some(skill.size_bytes()),
+                "{name} 的 size_bytes 不是整包字节数",
+                name = skill.name
+            );
+        }
+        assert!(
+            crate::platform_skills::PLATFORM_SKILLS
+                .iter()
+                .any(|skill| skill.files.len() > 1),
+            "至少要有一个多文件内置技能，否则上面的断言退化成单文件"
+        );
+    }
+
+    /// 带 `scripts/` 的多文件内置技能：详情把整包文件一起交出去，而不是只有 SKILL.md。
+    #[tokio::test]
+    async fn multi_file_platform_skill_content_lists_every_file() {
+        let (state, principal, _workspace) = fixture().await;
+        let Some(skill) = crate::platform_skills::PLATFORM_SKILLS
+            .iter()
+            .find(|skill| skill.files.len() > 1)
+        else {
+            panic!("至少要有一个多文件内置技能");
+        };
+        let Json(body) = content(
+            State(state.clone()),
+            principal.clone(),
+            AxumPath(skill.name.to_owned()),
+            Query(ContentQuery::default()),
+        )
+        .await
+        .expect("读多文件内置技能");
+        assert_eq!(body["file_count"], skill.files.len());
+        assert_eq!(body["size_bytes"], skill.size_bytes());
+        let files = body["files"].as_object().expect("files 是对象");
+        assert_eq!(files.len(), skill.files.len());
+        for (path, text) in skill.files {
+            assert_eq!(files[*path].as_str(), Some(*text), "缺文件: {path}");
+        }
+        // 随包脚本必须真的在 `files` 里（不是只把入口塞进去）。
+        let subdir = skill
+            .files
+            .iter()
+            .map(|(path, _)| *path)
+            .find(|path| path.contains('/'))
+            .unwrap_or_else(|| panic!("{} 没有子目录文件", skill.name));
+        assert!(files.contains_key(subdir), "缺子目录文件: {subdir}");
+        // `content` 仍然是入口正文，不是整包拼接。
+        assert_eq!(body["content"].as_str(), Some(skill.content));
     }
 
     /// 用户级同名技能遮住内置项：内置行消失，用户行标 `shadows_inherited`。
@@ -1771,9 +1838,13 @@ mod platform_tests {
     }
 
     /// `GET /skills/{name}/content` 对内置技能可用：详情页能打开，不用 DB 行。
+    ///
+    /// 形状与 DB/agent 三个来源同形：`files` 是整包（含 `SKILL.md`），`content` 仍是
+    /// 入口正文（旧客户端兼容），`file_count`/`size_bytes` 是整包的实数。
     #[tokio::test]
     async fn platform_skill_content_is_readable() {
         let (state, principal, _workspace) = fixture().await;
+        let skill = crate::platform_skills::get("morning-note").unwrap();
         let Json(body) = content(
             State(state.clone()),
             principal.clone(),
@@ -1785,10 +1856,23 @@ mod platform_tests {
         assert_eq!(body["scope"], "platform");
         assert_eq!(body["source"], "platform");
         assert_eq!(body["entry"], "SKILL.md");
-        assert_eq!(body["file_count"], 1);
+        assert_eq!(body["file_count"], skill.files.len());
+        assert_eq!(body["size_bytes"], skill.size_bytes());
+        // `files` 覆盖整包：每一个随包文件都在，正文逐字节相同。
+        let files = body["files"].as_object().expect("files 是对象");
+        assert_eq!(files.len(), skill.files.len());
+        for (path, text) in skill.files {
+            assert_eq!(files[*path].as_str(), Some(*text), "缺文件: {path}");
+        }
         let text = body["content"].as_str().expect("正文");
         assert!(text.contains("# Morning Note"), "{text:.80}");
         assert!(text.starts_with("---"), "详情给的是整份 SKILL.md");
+        assert_eq!(text, skill.content, "content 恒等于入口文件正文");
+        // 单文件技能的字节数就等于入口长度，老行为不变。
+        assert_eq!(
+            body["size_bytes"].as_u64(),
+            Some(skill.content.len() as u64)
+        );
 
         // 真正不存在的名字仍然 404（内置兜底不能把 404 全吞掉）。
         let err = content(
