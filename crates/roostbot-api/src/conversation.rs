@@ -2608,7 +2608,7 @@ mod tests {
         // issue #188 原文还点名 `.agents/memory/memory.md`（dsalpha 布局，挂在
         // 工作区根下）：两种挂载形态都没有时按候选顺序读到它，并注入真正读到的路径。
         let dsalpa = state.workspace_root(&workspace).join(".agents/memory");
-        std::fs::create_dir_all(&dsalpha).expect("建 dsalpa 记忆目录");
+        std::fs::create_dir_all(&dsalpa).expect("建 dsalpa 记忆目录");
         std::fs::write(
             dsalpa.join(crate::runtime_context::MEMORY_INDEX_FILE),
             "- dsalpa 索引 → d.md\n",
