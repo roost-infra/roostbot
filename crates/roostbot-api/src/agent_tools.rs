@@ -661,7 +661,79 @@ impl ArtifactService for ApiArtifacts {
     }
 }
 
-// 测试见同目录 `agent_tools_tests.rs`（`#[cfg(test)] mod tests` 直接内联）。
+// ---------------------------------------------------------------- preview
+
+/// 沙箱端口预览的适配层。
+///
+/// **复用** `routes::sandbox::preview_url` 的那条链：`control::require` →
+/// `provider.preview()` → `handle_for` → `PreviewProvider::preview_url`。
+/// 端口校验、provider 不支持时"不伪造 URL"的语义都在同一条路径上，工具与
+/// HTTP 面因此不会讲两套话（`POST …/sandbox/preview-url` 与 `get_preview_url`
+/// 对同一个端口给同一个结论）。
+#[derive(Debug)]
+pub(crate) struct ApiPreview {
+    state: AppState,
+}
+
+impl ApiPreview {
+    /// 装配用：`conversation.rs` 每回合造一个（只持有 `AppState` 句柄，很轻）。
+    pub(crate) fn new(state: AppState) -> Self {
+        Self { state }
+    }
+}
+
+#[async_trait::async_trait]
+impl roostbot_tools::PreviewService for ApiPreview {
+    async fn preview_url(
+        &self,
+        user_id: &str,
+        thread_id: roostbot_core::ThreadId,
+        port: u16,
+    ) -> Result<Option<roostbot_tools::PreviewUrl>, AgentToolError> {
+        if port == 0 {
+            return Err(AgentToolError::InvalidArgs(
+                "port 必须是 1..=65535".to_owned(),
+            ));
+        }
+        // 归属：这条线程必须是当前用户的（别人的资源按"不存在"回，不泄露存在性）。
+        let principal = principal(user_id);
+        crate::routes::thread_lifecycle::owned_thread_id(&self.state, &principal, &thread_id)
+            .await
+            .map_err(|err| map_api(&err))?;
+        let Some(thread) = self
+            .state
+            .stores
+            .thread
+            .load_thread(thread_id)
+            .await
+            .map_err(map_store)?
+        else {
+            return Err(AgentToolError::NotOwned(
+                "线程不存在或不属于当前用户".to_owned(),
+            ));
+        };
+        let workspace_id = thread.workspace_id;
+
+        // 没有沙箱 provider（`ROOSTBOT_SANDBOX_PROVIDER` 未设）= 本部署不支持预览。
+        // 这不是错误，是能力缺失：`Ok(None)` 让工具回一句能照做的话。
+        let Ok(provider) = crate::sandbox::require(&self.state) else {
+            return Ok(None);
+        };
+        let Some(preview) = provider.preview() else {
+            return Ok(None);
+        };
+        let handle = provider.handle_for(&workspace_id.to_string());
+        match preview.preview_url(&handle, port).await {
+            Ok(Some(url)) => Ok(Some(roostbot_tools::PreviewUrl {
+                url: url.url,
+                expires_at: url.expires_at,
+            })),
+            // provider 支持预览，但这台机器 / 这个端口没有映射：同样是"不支持"。
+            Ok(None) => Ok(None),
+            Err(err) => Err(AgentToolError::Failed(err.to_string())),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

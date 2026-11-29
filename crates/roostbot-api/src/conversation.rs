@@ -1099,6 +1099,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 装配失败（线程/工作区读不到、目录不可用）只丢文件工具，不拦回合：
         // 没有文件工具比用错身份（挂到别人的记忆根上）安全得多。
         let mut registry = ToolRegistry::new();
+        // 工作区文件面：既给文件工具，也给 `show_widget` 的 `data_files`
+        // （两个工具读的是同一棵树，所以是同一个句柄的两个用途）。
+        let mut turn_fs: Option<Arc<dyn roostbot_tools::FileSystem>> = None;
         if let Some(fs) = turn_workspace_fs(
             &state,
             thread_id,
@@ -1108,6 +1111,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         )
         .await
         {
+            turn_fs = Some(Arc::clone(&fs));
             registry = roostbot_tools::with_fs_tools(registry, fs);
         }
         // 技能正文（issue #56 / #91）：清单只列名字，激活方式是读
@@ -1123,11 +1127,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 roostbot_tools::SkillToolsDeps::enabled(catalog),
             );
         }
-        // 核心工具（自唤醒 / 状态 / 知识 / 房间 / 制品）：能力缺失的一族不注册。
-        let registry = roostbot_tools::with_agent_tools(
-            registry,
-            crate::agent_tools::deps(&state, thread_id).await,
-        );
+        // 核心工具（自唤醒 / 状态 / 知识 / 房间 / 制品 / 交付）：能力缺失的一族不注册。
+        let agent_deps = crate::agent_tools::deps(&state, thread_id).await;
+        // 交付工具的后端：工作区文件面（`data_files`）与端口预览（`get_preview_url`）。
+        // 文件面装配失败时 `show_widget` 仍可用（只给内联 HTML 一条路），
+        // 预览能力缺失时 `get_preview_url` 整个不注册——两者都由 `with_widget_tools`
+        // 按 `Option` 决定，这里只负责如实传入。
+        let mut widget = roostbot_tools::WidgetToolDeps::new(agent_deps.user_id.clone())
+            .with_preview(Arc::new(crate::agent_tools::ApiPreview::new(state.clone())));
+        if let Some(fs) = turn_fs {
+            widget = widget.with_fs(fs);
+        }
+        let registry = roostbot_tools::with_agent_tools(registry, agent_deps.with_widget(widget));
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
         // 桌面 gate：用户正握着这台电脑的 control 时，agent 的写工具要拒绝。
         // 工作区没绑电脑（本地 / 测试）时 gate 是透传，不改变既有行为。

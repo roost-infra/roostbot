@@ -21,6 +21,7 @@ pub mod plan;
 pub mod skills;
 pub mod subagent;
 pub mod tool_args;
+pub mod widget;
 
 pub use agent::{
     AgentToolDeps, AgentToolError, AgentToolFamily, AgentToolGates, ArtifactService, DISABLED_ENV,
@@ -81,6 +82,12 @@ pub use subagent::{CloseAgent, SendMessage, SpawnAgent, WaitAgent, subagent_tool
 pub use tool_args::{
     INVALID_TOOL_ARGUMENTS, SchemaCache, TOOL_SCHEMA_INVALID, ToolArgumentError, global_cache,
     validate_args,
+};
+pub use widget::{
+    GET_PREVIEW_URL_TOOL, GetPreviewUrl, GetPreviewUrlArgs, HTML_WIDGET_ARTIFACT,
+    MAX_WIDGET_DATA_BYTES, MAX_WIDGET_HTML_BYTES, PREVIEW_URL_ARTIFACT, PreviewService, PreviewUrl,
+    SHOW_WIDGET_TOOL, ShowWidget, ShowWidgetArgs, WIDGET_TOOL_NAMES, WidgetToolDeps,
+    with_widget_tools,
 };
 
 use std::sync::Arc;
