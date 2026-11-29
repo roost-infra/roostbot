@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod denial;
+pub mod tools;
 
 pub use denial::{Denial, DenialKind, Escalation, classify};
+pub use tools::{DEFAULT_GUARDED_TOOLS, LOCAL_GUARDED_TOOLS, guarded_tools_from_config};
 
 // ---------------------------------------------------------------- 沙箱策略
 

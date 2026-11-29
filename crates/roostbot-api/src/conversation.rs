@@ -366,6 +366,11 @@ pub(crate) struct RunStart {
     pub bot: Option<Bot>,
     /// 本回合发布过的 vault 文件；run 结束时删除（`None` = 没有发布）。
     pub vault_file: Option<std::path::PathBuf>,
+    /// 本回合的授权快照（网关签发的 token + claims）。`None` = 这一轮没走网关
+    /// （dev 的进程内 vault 发布 / 未接网关的测试装配），工具权限回退到 bot 行。
+    ///
+    /// **不含 vault 明文**：明文只写进 run 目录的文件（见 `vault::PreparedRun`）。
+    pub grant: Option<crate::gateway::RunGrant>,
     /// 本回合来源（`runs_started_total{source}`）：thread / room / dm / automation。
     pub source: roostbot_telemetry::RunSource,
     /// 模型身份：provider 与目录 key（**不是**用户输入，基数有限）。
@@ -493,6 +498,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         context_window,
         bot,
         vault_file,
+        grant,
         source,
         provider,
         model_key,
@@ -524,17 +530,31 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     let admission = state.admission.clone();
     let store: Arc<dyn ThreadStore> = state.stores.thread.clone();
     let user_center: Arc<dyn UserCenterStore> = state.stores.user_center.clone();
-    // 审批接线（契约 approvals.md §5/§6）：每个 run 一个 broker，
-    // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定（默认 300s）。
-    //
-    // 需要审批的工具集合（批次 6b）：由**这一轮的身份**的 `approval` 档决定，
-    // `ROOSTBOT_GUARDED_TOOLS` 只在没有 bot 身份时是 fallback
-    // （见 `bot_resolver::guarded_tools`）。
-    let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.stores.approval.clone();
     // 执行面是否直接落在宿主上（local）：决定 `run_command` / `execute_code`
     // 是否加回审批名单（见 `sandbox::is_local_exec_surface` 与方案 §2）。
     let local_exec = crate::sandbox::is_local_exec_surface(&state);
-    let guarded_tools = bot_resolver::guarded_tools(bot.as_ref(), local_exec);
+    // 本回合的工具权限快照（#126）：**网关签发的 grant 是权威**。签发之后有人
+    // 改了 bot 行、或改了部署的守卫名单，这一回合仍按签发时的权限跑——这就是
+    // "短时授权"的全部意义。没有 grant 的路径（dev 的进程内 vault 发布、未接
+    // 网关的测试装配）回退到起跑前的 bot 行，语义与 #126 之前一致。
+    let turn_tools = grant.as_ref().map_or_else(
+        || bot_resolver::TurnTools::from_bot(bot.as_ref(), local_exec),
+        |grant| bot_resolver::TurnTools::from_claims(&grant.claims.tools),
+    );
+    if let Some(grant) = &grant {
+        tracing::info!(
+            %run_id,
+            jti = %grant.claims.jti,
+            exp = grant.claims.exp,
+            guarded = turn_tools.guarded().len(),
+            "本回合按 grant 的权限快照装配工具面"
+        );
+    }
+    // 审批接线（契约 approvals.md §5/§6）：每个 run 一个 broker，
+    // 它知道 thread/run/turn，等待时长由 `ROOSTBOT_APPROVAL_TIMEOUT_SECS` 决定（默认 300s）。
+    // 守卫名单来自上面那份权限快照（grant 或 bot 行）。
+    let approvals: Arc<dyn roostbot_store::ApprovalStore> = state.stores.approval.clone();
+    let guarded_tools: Vec<String> = turn_tools.guarded().to_vec();
     // `run_command` 被守卫时要先审批，审批通过后工具内部不能再被 ExecPolicy 的
     // `Prompt` 拒一次（否则问完又反悔）。沙箱面没有人可问：隔离本身是边界，
     // `Prompt`（通常是含 shell 元字符的命令）直接放行，Forbidden 仍然拦。
@@ -545,10 +565,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     let approval_timeout = Duration::from_secs(approval_broker::approval_timeout_secs());
 
     // 身份的三层装配都在**起跑前**算好，后台任务只拿结果：
-    // 1. 工具面：在后台任务里**先注册批次 10 的执行面工具**，再按身份的
-    //    `tools_allow` / `tools_deny` 过滤（见下方 `narrow_tools`）。
+    // 1. 工具面：在后台任务里**先注册批次 10 的执行面工具**，再按权限快照的
+    //    allow / deny 过滤（见下方 `TurnTools::narrow`）。
     // 2. 审批档：`ask` / `edits` 需要批，`auto` / `full` 不批（策略仍在工具内生效）。
-    // 3. 记忆范围与技能白名单：见下方 `memory_scopes`。
+    // 3. 记忆范围与技能白名单：见下方 `memory_scopes`（这两项是**身份**，仍读 bot 行）。
     let memory_scopes = bot_resolver::memory_scopes(bot.as_ref());
     // 空 = 全部已启用技能（向后兼容），非空 = 白名单。
     let bot_skills = bot
@@ -647,8 +667,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     .with_cancellation(cancel_handle),
             ),
             bot_resolver::ApprovalGateContext {
-                bot: bot.as_ref(),
-                local_exec,
+                tools: &turn_tools,
                 workspace_root: workspace_root.as_deref(),
                 preferences: Some(Arc::new(approval_broker::UserPreferenceApprovals::new(
                     state.stores.user.clone(),
@@ -790,7 +809,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         let registry =
             roostbot_tools::with_chart_annotation_tools(registry, crate::chart_tools::deps(&state));
         // 身份的 `tools_allow` / `tools_deny` 作用在最终注册表上（批次 6b）。
-        let toolset = bot_resolver::narrow_tools(bot.as_ref(), registry);
+        let toolset = turn_tools.narrow(registry);
         // T4：直接工具面。顺序是刻意的——**身份窄化之后**才并入 direct 工具，
         // 之后才是 PTC 二次装配（PTC 的 SDK 只导出本回合真正允许的工具，所以
         // direct 工具必须先就位）。`mcp_direct` 内部用
@@ -810,6 +829,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 &state,
                 workspace_id,
                 bot.as_ref(),
+                &turn_tools,
                 toolset,
                 sidecar.as_ref(),
             )
@@ -1378,6 +1398,7 @@ mod tests {
                 context_window: 128_000,
                 bot: None,
                 vault_file: None,
+                grant: None,
                 source: roostbot_telemetry::RunSource::Thread,
                 provider: "test".to_owned(),
                 model_key: "test-model".to_owned(),

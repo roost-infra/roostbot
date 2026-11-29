@@ -42,6 +42,7 @@ use crate::catalog::{
     DEFAULT_MODELS_FILE, FixedModelFactory, MODELS_PATH_ENV, ModelCatalog, ModelFactory,
     ProviderModelFactory,
 };
+use crate::gateway::GrantIssuer;
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
@@ -219,6 +220,11 @@ pub struct AppState {
     /// 默认是 [`V2SecretBox`]（AES-256-GCM）；生产入口显式注入同一实现，
     /// 非 dev 环境缺 `ROOSTBOT_VAULT_KEY` 时**启动失败**。接 KMS 时只换这一处。
     pub secrets: Arc<dyn SecretBox>,
+    /// 起回合时的 grant 签发（ADR 0023）。`Some` = 配置了 `ROOSTBOT_GATEWAY_URL`；
+    /// `None` = dev 的进程内路径（非 dev 由回合路径直接拒绝）。
+    ///
+    /// trait 而非常量：契约测试注入假实现，确定地数调用次数、制造"网关挂了"。
+    pub grants: Option<Arc<dyn GrantIssuer>>,
     /// 启动时加载的模型目录（只读）。`GET /v1/models` 与回合校验都读它。
     pub catalog: Arc<ModelCatalog>,
     /// 内置 MCP 目录（部署静态清单 `builtin_mcp.json`，只读）。批次 5b。
@@ -368,6 +374,8 @@ pub struct AppStateBuilder {
     artifact_blobs: Option<Arc<dyn ArtifactBlobs>>,
     workspace_blobs: Option<Arc<dyn BlobStore>>,
     secrets: Option<Arc<dyn SecretBox>>,
+    /// 网关 grant 签发；默认 `None`（dev 进程内路径 / 测试）。
+    grants: Option<Arc<dyn GrantIssuer>>,
     /// 三态：`FromEnv`（默认）/ 显式关闭 / 显式注入。
     sandbox: SandboxChoice,
     /// 桌面运行时：默认跟随沙箱来源（环境变量），测试可显式注入 / 关闭。
@@ -595,6 +603,14 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_secret_box(mut self, secrets: Arc<dyn SecretBox>) -> Self {
         self.secrets = Some(secrets);
+        self
+    }
+
+    /// 注入网关签发入口（`apps/server` 按 `ROOSTBOT_GATEWAY_URL` 构造；
+    /// 契约测试注入假实现）。
+    #[must_use]
+    pub fn with_grant_issuer(mut self, issuer: Arc<dyn GrantIssuer>) -> Self {
+        self.grants = Some(issuer);
         self
     }
 
@@ -899,6 +915,7 @@ impl AppStateBuilder {
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
             secrets,
+            grants: self.grants,
             catalog: self.catalog.unwrap_or_else(|| Arc::new(load_catalog())),
             builtin_mcp: self
                 .builtin_mcp
@@ -1044,6 +1061,7 @@ impl AppState {
             approval: None,
             market: None,
             market_provider: None,
+            grants: None,
             integrations: None,
             config_integrations: None,
             memory: None,

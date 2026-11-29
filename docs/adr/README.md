@@ -24,8 +24,9 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0021 | PTC 控制面 RPC 走主 HTTP 路由回连（#105） | `feat/ptc-remote-rpc-callback` | 待合入 |
 | 0022 | 父 run park 在子 run 终态（#81） | `feat/81-park-parent-run` | 待合入 |
 | 0023 | thread retry：新回合续跑 + retry 帧（#122） | `feat/122-thread-retry` | 待合入 |
+| 0024 | 网关是授权与密钥的权威，不进数据面（#126） | `feat/126-gateway` | 待合入 |
 
-上一行提到 `0019` 撞号：`docs/adr/0019-ashare-dashboard-p0.md` 与 Beck 的
+上面提到 `0019` 撞号：`docs/adr/0019-ashare-dashboard-p0.md` 与 Beck 的
 `0019-ptc-remote-rpc.md` 同时占了 0019；按本规则后来者（PTC）改为 0021。
 
 历史遗留：`0016` 有两个（`0016-plugin-fan-out.md`、`0016-subagent-runtime.md`），

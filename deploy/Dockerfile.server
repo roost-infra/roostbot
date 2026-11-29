@@ -1,4 +1,5 @@
-# 后端镜像：一次编译 server 与 worker，运行时用 command 区分。
+# 后端镜像：一次编译 server / worker / gateway，运行时用 entrypoint 区分。
+# gateway 与它们共用同一份依赖树与镜像，但它是独立的**信任边界**（ADR 0023）。
 FROM rust:1.92-bookworm AS builder
 # 国内网络访问 deb.debian.org 被拦（403/握手失败）时换镜像；默认官方源不变。
 ARG APT_MIRROR=deb.debian.org
@@ -18,9 +19,10 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY apps/server ./apps/server
 COPY apps/worker ./apps/worker
+COPY apps/gateway ./apps/gateway
 # 编译期 include_str! 会读 assets/（MCP 客户端、平台技能、bot 目录），少了会编译失败。
 COPY assets ./assets
-RUN cargo build --release -p roostbot-server -p roostbot-worker
+RUN cargo build --release -p roostbot-server -p roostbot-worker -p roostbot-gateway
 
 FROM debian:bookworm-slim
 ARG APT_MIRROR=deb.debian.org
@@ -31,7 +33,10 @@ RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sou
 WORKDIR /app
 COPY --from=builder /src/target/release/roostbot-server /usr/local/bin/roostbot-server
 COPY --from=builder /src/target/release/roostbot-worker /usr/local/bin/roostbot-worker
+COPY --from=builder /src/target/release/roostbot-gateway /usr/local/bin/roostbot-gateway
 # 模型清单与工作区数据都挂卷（见 docker-compose.yml）。
 ENV ROOSTBOT_ADDR=0.0.0.0:8000
-EXPOSE 8000
+# gateway 只在内网监听（compose 里不映射宿主端口）。
+ENV ROOSTBOT_GATEWAY_ADDR=0.0.0.0:8001
+EXPOSE 8000 8001
 ENTRYPOINT ["roostbot-server"]

@@ -1,0 +1,25 @@
+[package]
+name = "roostbot-grant"
+description = "短时 grant 的声明与签名：网关签发，api / worker 只校验声明。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# 沙箱策略是 grant 的一部分（`SandboxPolicy` 可序列化）。
+roostbot-policy = { workspace = true }
+roostbot-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }

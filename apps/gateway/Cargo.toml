@@ -1,0 +1,42 @@
+[package]
+name = "roostbot-gateway"
+description = "网关进程：鉴权、agent 权限与 vault 的权威（ADR 0023）。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "roostbot-gateway"
+path = "src/main.rs"
+
+[dependencies]
+roostbot-core = { workspace = true }
+# 只连库、不跑迁移（迁移所有权在 api，见 ADR 0012）。
+roostbot-db = { workspace = true }
+roostbot-store = { workspace = true }
+roostbot-protocol = { workspace = true }
+roostbot-policy = { workspace = true }
+# 解密只发生在这个进程里。
+roostbot-vault = { workspace = true }
+roostbot-grant = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dotenvy = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }
+tempfile = { workspace = true }
