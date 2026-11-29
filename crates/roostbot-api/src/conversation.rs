@@ -182,16 +182,11 @@ pub(crate) async fn sync_session_system(
             return None;
         }
     };
-    let Some(thread) = thread.as_ref() else {
-        return None;
-    };
+    let thread = thread.as_ref()?;
     let bot_owner = bot.map(|bot| bot.user_id.clone());
     let whitelist = bot.map(|bot| bot.skills.clone()).unwrap_or_default();
     // `None` = 没算出来（工作区读不到等）：不能当成"没有技能"追加清除消息。
-    let Some(entries) = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await
-    else {
-        return None;
-    };
+    let entries = turn_skill_prompt(state, thread, bot_owner.as_deref(), &whitelist).await?;
     // 读触发校验集合：清单里有的名字才允许记录（未知 / 停用 / 被白名单排除的不记）。
     // 先算出来再读画像：画像读失败只是不写 system，不影响这一轮"哪些技能可用"。
     let mut known: Vec<String> = entries
