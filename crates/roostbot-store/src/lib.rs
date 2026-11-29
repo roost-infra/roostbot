@@ -25,6 +25,7 @@ pub mod integration;
 pub mod market;
 pub mod mcp;
 pub mod memory;
+pub mod order;
 pub mod plugin;
 pub mod review;
 pub mod share_link;
@@ -97,6 +98,7 @@ pub use mcp::{
     revokes_approval_rules, split_tools,
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
+pub use order::{MemoryOrderStore, OrderAttempt, OrderPage, OrderQuery, OrderStore, PgOrderStore};
 pub use plugin::{
     ComponentKind, ContentDeskState, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES,
     MAX_PLUGINS_PER_USER, MAX_README_BYTES, MAX_UNPACKED_BYTES, ManifestError, MemoryPluginStore,

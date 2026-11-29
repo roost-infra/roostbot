@@ -549,6 +549,18 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/orders"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/orders/{attempt_id}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/sec-proxy/document"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/workspaces/{workspace_id}/mcp/servers"
   },
   {
@@ -590,6 +602,14 @@
   {
     "method": "GET",
     "path": "/api/v1/mcp/brokerages"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/mcp/brokerages/{name}/enabled"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp/brokerages/{name}/icon"
   },
   {
     "method": "POST",

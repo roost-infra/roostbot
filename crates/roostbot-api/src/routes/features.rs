@@ -27,7 +27,7 @@
 //! | `news` / `research` | `MarketData` | 配了 `ROOSTBOT_MARKET_BASE_URL`（原生不提供这两块） |
 //! | `marketplace` | 无 | 内置 Bot 目录编在二进制里，不再依赖行情上游 |
 //! | `market_ws` | `MarketWs` | `ROOSTBOT_MARKET_WS=1` 且启动时 Redis 可达 |
-//! | `brokerages` | `Brokerages` | **恒 false**（v1 明确不做券商） |
+//! | `brokerages` | `Brokerages` | 注册表与每用户开关已实现（issue #201） |
 //!
 //! `ROOSTBOT_MARKET_DISABLED=1` 是"完全不联网"的部署开关：关掉原生的同时，
 //! 没有上游的 `market` 也会回到 false。
@@ -108,7 +108,7 @@ enum Capability {
     /// 且启动时 Redis 可达）。与 `MarketQuotes` 独立：推送坏了只影响 WS，
     /// HTTP 行情照常。
     MarketWs,
-    /// 券商连接：v1 **明确非目标**（不下单、不接券商账号）。与配置无关，恒 false。
+    /// 券商连接：目录与每用户开关已实现（issue #201），与行情上游无关。
     Brokerages,
 }
 
@@ -121,7 +121,7 @@ impl Capability {
                 state.settings.market_base_url.is_some() || !state.settings.market_disabled
             }
             Self::MarketWs => crate::routes::market_ws::available(state),
-            Self::Brokerages => false,
+            Self::Brokerages => true,
         }
     }
 }
@@ -341,8 +341,7 @@ const FEATURES: &[FeatureDef] = &[
         key: "brokerages",
         label: "Brokerages",
         description: "Connect a brokerage account and place orders from the agent.",
-        // 路由存在，但只回 501 `brokerages_unsupported`：v1 明确不做券商。
-        // `Capability::Brokerages` 恒 false，所以这里无论静态值是什么都是 false。
+        // 目录与开关已实现（issue #201）；与行情上游无关。
         enabled: true,
         capability: Some(Capability::Brokerages),
     },
@@ -667,13 +666,15 @@ mod tests {
 
     /// 未配置上游、原生未禁用 → `market` 仍然可用（东方财富兜底）；
     /// 新闻 / 研究没有原生实现，仍为 false；`marketplace` 是内置目录，恒为 true。
+    /// 券商目录与上游无关（issue #201），恒为 true。
     #[test]
     fn native_market_keeps_quotes_available_without_an_upstream() {
         let list = features(&test_state(None, false));
         assert!(is_enabled(&list, "market"), "原生数据源默认启用");
-        for key in ["news", "research", "brokerages"] {
+        for key in ["news", "research"] {
             assert!(!is_enabled(&list, key), "{key} 原生不提供，必须为 false");
         }
+        assert!(is_enabled(&list, "brokerages"), "券商目录不依赖行情上游");
         assert!(
             is_enabled(&list, "marketplace"),
             "内置 Bot 目录不需要行情上游"
@@ -688,25 +689,25 @@ mod tests {
     #[test]
     fn explicitly_disabled_native_market_turns_every_market_flag_off() {
         let list = features(&test_state(None, true));
-        for key in ["market", "news", "research", "brokerages"] {
+        for key in ["market", "news", "research"] {
             assert!(
                 !is_enabled(&list, key),
                 "{key} 在禁用原生且无上游时必须是 false"
             );
         }
+        assert!(is_enabled(&list, "brokerages"), "券商目录不依赖行情上游");
         assert!(is_enabled(&list, "marketplace"));
         assert!(is_enabled(&list, "computers"));
     }
 
     /// 配置了上游（测试 settings）→ market/news/research 全 true；
-    /// marketplace 与上游无关，brokerages 仍然 false（非目标，不是配置问题）。
+    /// marketplace 与 brokerages 和上游无关，仍为 true。
     #[test]
     fn with_an_upstream_the_market_capabilities_are_on() {
         let list = features(&test_state(Some("http://127.0.0.1:9"), false));
-        for key in ["market", "news", "marketplace", "research"] {
+        for key in ["market", "news", "marketplace", "research", "brokerages"] {
             assert!(is_enabled(&list, key), "{key} 有上游时应为 true");
         }
-        assert!(!is_enabled(&list, "brokerages"), "券商是明确非目标");
         // 上游配了而原生被禁用：仍以配置为准。
         let list = features(&test_state(Some("http://127.0.0.1:9"), true));
         assert!(is_enabled(&list, "market"), "上游优先于原生开关");

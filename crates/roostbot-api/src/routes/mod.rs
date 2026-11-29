@@ -45,6 +45,7 @@ pub mod memory;
 pub mod models;
 pub mod news;
 pub mod oauth;
+pub mod orders;
 pub mod page_plugins;
 pub mod plugins;
 pub mod providers;
@@ -54,6 +55,7 @@ pub mod research;
 pub mod reviews;
 pub mod rooms;
 pub mod sandbox;
+pub mod sec_proxy;
 pub mod share_links;
 pub mod skills;
 pub mod subagent_tasks;
@@ -135,6 +137,10 @@ pub fn modules() -> Vec<Module> {
         approvals::module(),
         artifacts::module(),
         reviews::module(),
+        // 订单尝试账本（只读，issue #201）。
+        orders::module(),
+        // SEC 文档代理（白名单 + 安全响应头，issue #201）。
+        sec_proxy::module(),
         mcp::module(),
         // MCP 第三方 OAuth 的 5 条（start-pending / upload / callback /
         // refresh-schemas / disconnect）。
