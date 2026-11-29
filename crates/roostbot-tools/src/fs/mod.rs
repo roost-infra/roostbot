@@ -39,6 +39,12 @@ pub const MAX_READ_BYTES: usize = 256 * 1024;
 pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
 /// 单次列目录返回的条目上限。
 pub const MAX_LIST_ENTRIES: usize = 500;
+/// 平台技能目录清单（相对工作区根）。
+///
+/// `roostbot-api` 的 `skills_sync` 写入 `name → sha256`。文件工具只读这份清单：
+/// 登记过的 `.agents/skills/<name>/` 是平台内置技能，`write_file` / `remove`
+/// 必须拒绝。用户技能与 agent 自装技能不在这份清单里，不受这条拒绝影响。
+pub const PLATFORM_SKILLS_MANIFEST: &str = ".roostbot/skills-manifest.json";
 
 /// 列目录时跳过的目录名。
 pub(crate) const NOISE_DIRS: [&str; 3] = [".git", "node_modules", "target"];
@@ -306,7 +312,11 @@ impl LocalFs {
     /// 写/删的统一权限检查。
     ///
     /// 删除也是破坏性写：只读策略下不能靠"删"绕过写限制。
+    /// 平台技能目录另外一层：清单里登记过的名字，即使策略是全开也不许改。
     fn ensure_writable(&self, rel: &str, target: &Path) -> Result<(), ToolError> {
+        if is_platform_skill_locked(&self.root, rel) {
+            return Err(platform_skill_refused(rel));
+        }
         if self.write_permitted(rel, target, &self.root.join(rel)) {
             Ok(())
         } else {
@@ -315,6 +325,56 @@ impl LocalFs {
             )))
         }
     }
+}
+
+/// `rel` 是否落在清单登记过的平台技能目录里（目录本身或其中任一文件）。
+///
+/// 清单缺失、坏掉或版本对不上时返回 false：没有登记就没有"这是平台写的"
+/// 的依据，不能把用户自己的 `.agents/skills/<name>` 误判成只读。
+#[must_use]
+pub fn is_platform_skill_locked(root: &Path, rel: &str) -> bool {
+    let Some(name) = platform_skill_dir_name(rel) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(root.join(PLATFORM_SKILLS_MANIFEST)) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    // 只认当前这一种形状（`version == 1` + `skills` 对象）。认不出就不拒绝。
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return false;
+    }
+    value
+        .get("skills")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|skills| skills.keys().any(|key| key.eq_ignore_ascii_case(&name)))
+}
+
+/// `.agents/skills/<name>/...` 里的 `<name>`。不是这条路径就返回 `None`。
+fn platform_skill_dir_name(rel: &str) -> Option<String> {
+    let normalized = rel
+        .trim()
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .replace('\\', "/");
+    if normalized.is_empty() || normalized.contains('\0') || normalized.contains("..") {
+        return None;
+    }
+    let mut parts = normalized.split('/');
+    if parts.next() != Some(".agents") || parts.next() != Some("skills") {
+        return None;
+    }
+    let name = parts.next()?;
+    if name.is_empty() || name == "." || name == ".." || name.starts_with('.') {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn platform_skill_refused(rel: &str) -> ToolError {
+    ToolError::Refused(format!("策略禁止写入 {rel}（平台技能只读）"))
 }
 
 #[async_trait::async_trait]
@@ -1201,5 +1261,53 @@ mod tests {
         assert_eq!(usage.entry, 4);
         assert_eq!(usage.total, 6);
         assert_eq!(fs.usage("missing.md").await.unwrap().unwrap().entry, 0);
+    }
+
+    /// 清单里的平台技能目录：即使策略全开，write / remove 也拒绝；清单外的技能不受影响。
+    #[tokio::test]
+    async fn locked_platform_skill_rejects_write_and_delete() {
+        let root = TempRoot::create();
+        std::fs::create_dir_all(root.path.join(".roostbot")).expect("建清单目录");
+        std::fs::create_dir_all(root.path.join(".agents/skills/market-watch")).expect("建平台技能");
+        std::fs::create_dir_all(root.path.join(".agents/skills/notes")).expect("建用户技能");
+        std::fs::write(
+            root.path.join(".agents/skills/market-watch/SKILL.md"),
+            "canonical\n",
+        )
+        .expect("写平台正文");
+        std::fs::write(
+            root.path.join(PLATFORM_SKILLS_MANIFEST),
+            "{\n  \"version\": 1,\n  \"skills\": { \"market-watch\": \"sha256:abc\" }\n}\n",
+        )
+        .expect("写清单");
+        let fs = root.fs(SandboxPolicy::DangerFullAccess);
+
+        let write = fs
+            .write_file(".agents/skills/market-watch/SKILL.md", "hacked\n", true)
+            .await
+            .expect_err("平台技能必须拒绝写入");
+        assert!(
+            matches!(write, ToolError::Refused(ref message) if message.contains("平台技能只读")),
+            "{write:?}"
+        );
+        let remove = fs
+            .remove(".agents/skills/market-watch/SKILL.md")
+            .await
+            .expect_err("平台技能必须拒绝删除");
+        assert!(matches!(remove, ToolError::Refused(_)), "{remove:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.path.join(".agents/skills/market-watch/SKILL.md"))
+                .unwrap(),
+            "canonical\n",
+            "拒绝之后正文不能变"
+        );
+
+        fs.write_file(".agents/skills/notes/SKILL.md", "用户自己的\n", true)
+            .await
+            .expect("清单外的技能目录可以写");
+        assert_eq!(
+            std::fs::read_to_string(root.path.join(".agents/skills/notes/SKILL.md")).unwrap(),
+            "用户自己的\n"
+        );
     }
 }

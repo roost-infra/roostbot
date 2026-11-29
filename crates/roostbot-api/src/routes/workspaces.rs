@@ -1272,11 +1272,24 @@ mod tests {
         let empty: Vec<String> = Vec::new();
         let fs = workspace_composite_fs(&state, &principal, &workspace, &[], Some(&empty))
             .expect("装配");
-        assert_eq!(list_names(&fs, ".agents/skills").await, vec!["a", "b"]);
+        let names = list_names(&fs, ".agents/skills").await;
+        assert!(
+            names.contains(&"a".to_owned()) && names.contains(&"b".to_owned()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"market-watch".to_owned()),
+            "空白名单要带上平台技能: {names:?}"
+        );
+        assert_eq!(
+            names.len(),
+            2 + crate::platform_skills::PLATFORM_SKILLS.len(),
+            "用户技能 + 全部平台技能: {names:?}"
+        );
 
         // `with_allowed` 把空列表归一到 None：与显式 None 同一个投影。
         let fs = workspace_composite_fs(&state, &principal, &workspace, &[], None).expect("装配");
-        assert_eq!(list_names(&fs, ".agents/skills").await, vec!["a", "b"]);
+        assert_eq!(list_names(&fs, ".agents/skills").await, names);
     }
 
     /// 6c) 白名单**不能**把停用的技能放出来（启停状态仍然优先）。

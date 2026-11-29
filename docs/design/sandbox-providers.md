@@ -525,6 +525,26 @@ Daytona snapshot 由 `deploy/sandbox/daytona-snapshot.sh` 创建（按镜像摘�
 
 本机没有 docker daemon / Daytona 凭据，以上三项**未实测**。
 
+## 11. dsalpha provider 能力对照（issue #97）
+
+| 能力 | dsalpha | roostbot 现状 | 状态 |
+|---|---|---|---|
+| snapshot 构建/版本化 | `build_snapshot` + `image_identity` hash + 自动建 | `roostbot-sandbox/src/snapshot.rs`：recipe 规范 JSON 的 SHA-256、`roostbot-<tier>-<hash12>`；REST 建快照脚本在 `deploy/sandbox/daytona-snapshot.sh`（#96） | ✅ P0 |
+| tier 资源（cpu/mem/disk） | `resolve_tier` + 一档一 snapshot | `SandboxTier::{standard,performance,max}` + `TierResources`；`ROOSTBOT_DAYTONA_TIER`，显式 spec 优先；disk 只用于 snapshot recipe | ✅ P0 |
+| 桌面预览/传输/心跳 | `desktop_transports=("novnc",)`、`desktop_preview`、`desktop_heartbeat` | `DesktopRuntime::{transports,preview,heartbeat}`：Daytona 声明 `novnc`、`GET {toolbox}/{id}/computeruse/preview`、心跳=status；HTTP 暴露留给 #94 | ✅ P0（provider 层） |
+| SSH | `supports_ssh` + `ssh_command` | `roostbot-sandbox/src/ssh.rs`：create/exec/read/write/list；stop/archive/remove/set_auto_stop 明确拒绝 | ✅ 最小闭环（#76） |
+| 长命令会话/日志流 | `create_session/session_execute/open_stream` | 单次 exec；长命令由 API 层 `command_jobs` 交棒 | ❌ 501（provider 会话未实现） |
+| 二进制下载/流式上传 | `download_file_stream` / `upload_files` | `read_file` 文本；上传在 create 时全量 | ❌ 501（未暴露二进制流） |
+| 运行时 env/secrets 更新 | `update_env` / `update_secrets` | env 只在 create 传；密钥走控制面 vault（ADR 0011） | ❌ 501（env 更新未实现） |
+| 指标 | `metrics_since`（cpu/mem/disk） | 无 provider 指标；计费在控制面按回合记账（ADR 0010） | ❌ 501（未实现） |
+| 错误恢复编排 | `recover_from_error` / host rebuild | 只做失败分类（Gone/Transient/HostUnavailable/HostLost） | 部分：分类 ✅，自动重建 ❌（备份见 #43） |
+| 工作区同步 | 增量/按需 | create 时全量 `upload_tree`，进程内只传一次 | 部分：全量 ✅，增量 ❌ |
+| proxy_domain / image_prebuilt / fetch_working_dir | runtime 元信息 | metadata 只保留原始 JSON | ❌ 未暴露 |
+| reqwest 连接复用 | SDK 连接池 | 共享 `reqwest::Client` + 300s 超时 | ✅ |
+
+配置：`ROOSTBOT_DAYTONA_TIER=standard|performance|max`。未知值告警后忽略；
+`ROOSTBOT_DAYTONA_SNAPSHOT` 仍可显式覆盖 tier 派生的 snapshot 名。
+
 ## 12. SSH / 自有机器 provider（issue #76）
 
 `crates/roostbot-sandbox/src/ssh.rs`。最小闭环：不抄 pi 的守护进程，直接用

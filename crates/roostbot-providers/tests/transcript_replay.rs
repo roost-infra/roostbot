@@ -161,6 +161,8 @@ fn items_from(frames: &[Frame]) -> Vec<Item> {
             Notification::ItemDelta { .. }
             | Notification::InboxSpliced { .. }
             | Notification::TurnStarted { .. }
+            // issue #122：`retry` 是恢复建议，不是历史事实；不进 items。
+            | Notification::Retry { .. }
             | Notification::TurnCompleted { .. } => continue,
         };
         if let Some(existing) = stored.iter_mut().find(|stored| stored.id == item.id) {

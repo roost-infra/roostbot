@@ -104,6 +104,30 @@ impl ApiSkillCatalog {
         })
     }
 
+    /// 停用的 DB 行遮住同名技能（含已物化的平台文件）。没有停用行则 `Ok(())`。
+    ///
+    /// 作用域顺序与 [`Self::load_db`] 相同：工作区级停用直接挡住，不落到用户级。
+    async fn reject_disabled(&self, name: &str) -> Result<(), ToolError> {
+        for scope in [Some(self.workspace_id), None] {
+            let record = self
+                .skills
+                .get(&self.user_id, scope, name)
+                .await
+                .map_err(|err| ToolError::Failed(format!("读技能失败: {err}")))?;
+            let Some(record) = record else {
+                continue;
+            };
+            if !record.enabled {
+                return Err(ToolError::NotFound(format!(
+                    "skill disabled: {}",
+                    record.name
+                )));
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
     /// 回源 DB：先工作区作用域，再用户作用域。
     async fn load_db(&self, name: &str) -> Result<Option<SkillDocument>, ToolError> {
         for scope in [Some(self.workspace_id), None] {
@@ -146,6 +170,9 @@ impl SkillCatalog for ApiSkillCatalog {
         if !self.permits(name) {
             return Ok(None);
         }
+        // 停用行先于磁盘文件。平台技能物化之后磁盘上总有 SKILL.md，如果先读文件，
+        // 用户关掉的同名技能会把内置正文漏给模型。
+        self.reject_disabled(name).await?;
         if let Some(document) = self.load_workspace_file(name) {
             return Ok(Some(document));
         }

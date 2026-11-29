@@ -57,6 +57,11 @@ pub struct WireMapper {
     ///
     /// 由 `InboxSpliced { disposition: Claimed }` 置位；`TurnCompleted` 读取。
     next_turn_queued: bool,
+    /// 本回合是否发过可重试失败帧（issue #122）。
+    ///
+    /// 由 [`AgentEvent::Retry`] 置位；紧跟着的 `TurnCompleted` 据此带
+    /// `recovery: "retry"`。一个 mapper 只服务一个 run，不需要清位。
+    retryable_failure: bool,
 }
 
 /// 一条尚未作答的审批 item 的原件。
@@ -80,6 +85,7 @@ impl WireMapper {
             plan_item: None,
             open_approvals: std::collections::BTreeMap::new(),
             next_turn_queued: false,
+            retryable_failure: false,
         }
     }
 
@@ -416,6 +422,25 @@ impl WireMapper {
                     ),
                 }));
             }
+            AgentEvent::Retry {
+                error_type,
+                message,
+                auto_retry,
+                retry_count,
+                max_retries,
+            } => {
+                // issue #122：独立的线上类型 `retry`（与 `turn_completed` 分开）。
+                // 旧客户端忽略未知类型；新客户端据此决定自动重试。
+                self.retryable_failure = true;
+                out.push(self.frame(Notification::Retry {
+                    error_type: error_type.clone(),
+                    message: message.clone(),
+                    auto_retry: *auto_retry,
+                    retry_count: *retry_count,
+                    max_retries: *max_retries,
+                    recovery: "retry".to_owned(),
+                }));
+            }
             AgentEvent::RunFinished {
                 status,
                 error,
@@ -452,6 +477,9 @@ impl WireMapper {
                     // 前端 `run_end` 读的两个数：从同一个 `usage` 派生，
                     // 不另记一套计数（两套数字迟早对不上）。
                     token_totals: Some(roostbot_protocol::TokenTotals::from_usage(usage)),
+                    // issue #122：发过 `retry` 帧的失败带恢复动作，客户端据此
+                    // 把「手动 Retry」接到 `POST /threads/{id}/retry`。
+                    recovery: self.retryable_failure.then(|| "retry".to_owned()),
                 }));
             }
         }
@@ -633,6 +661,85 @@ mod tests {
         };
         let json = serde_json::to_value(&item.kind).unwrap();
         assert!(json.get("artifact").is_none(), "None 不应写 artifact 键");
+    }
+
+    /// issue #122 / ADR 0023：`Retry` 事件落成独立 `retry` 帧；紧跟着的
+    /// `turn_completed` 带 `recovery: "retry"`。不可重试的失败两者都没有。
+    #[test]
+    fn retry_event_becomes_a_retry_frame_and_marks_the_failure() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::Retry {
+                error_type: "upstream_error".to_owned(),
+                message: "模型调用失败: 连接超时".to_owned(),
+                auto_retry: true,
+                retry_count: 1,
+                max_retries: 3,
+            },
+        ));
+        assert_eq!(names(&frames), ["retry"]);
+        let Notification::Retry {
+            auto_retry,
+            retry_count,
+            max_retries,
+            recovery,
+            ..
+        } = &frames[0].notification
+        else {
+            panic!("期望 retry 帧");
+        };
+        assert!(*auto_retry);
+        assert_eq!(*retry_count, 1);
+        assert_eq!(*max_retries, 3);
+        assert_eq!(recovery, "retry");
+
+        let frames = m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Failed,
+                error: Some("模型调用失败: 连接超时".to_owned()),
+                usage: roostbot_agent::model::Usage::default(),
+            },
+        ));
+        let completed = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::TurnCompleted {
+                    status, recovery, ..
+                } => Some((*status, recovery.clone())),
+                _ => None,
+            })
+            .expect("应有 turn_completed");
+        assert_eq!(completed.0, roostbot_protocol::TurnStatus::Failed);
+        assert_eq!(completed.1.as_deref(), Some("retry"));
+    }
+
+    /// 没有 `Retry` 事件的失败：`turn_completed` 不写 `recovery` 字段。
+    #[test]
+    fn non_retryable_failure_has_no_recovery() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Failed,
+                error: Some("模型拒绝".to_owned()),
+                usage: roostbot_agent::model::Usage::default(),
+            },
+        ));
+        let recovery = frames.iter().find_map(|frame| match &frame.notification {
+            Notification::TurnCompleted { recovery, .. } => Some(recovery.clone()),
+            _ => None,
+        });
+        assert_eq!(recovery, Some(None));
+        // 线上 JSON 不写这个键（不是写 null）。失败还会先落一条 error item，
+        // 所以按类型找 `turn_completed`，不能假设它是第一帧。
+        let completed = frames
+            .iter()
+            .find(|frame| matches!(frame.notification, Notification::TurnCompleted { .. }))
+            .expect("应有 turn_completed");
+        let json = serde_json::to_value(&completed.notification).unwrap();
+        assert!(json.get("recovery").is_none());
     }
 
     #[test]

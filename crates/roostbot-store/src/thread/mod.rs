@@ -95,6 +95,19 @@ pub struct TurnRun {
     pub status: TurnStatus,
 }
 
+/// 线程最新一次尝试的快照（retry 的入口校验，issue #122）。
+///
+/// `turn_id` 可空：run 可能在 `TurnStarted` 落库之前就失败了（没有回合可重跑）。
+/// `retry_of_turn_id` 非空 = 这个 run 本身就是一次 retry；它的 turn 没有新的
+/// user item，但可以继续被重试（ADR 0023）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatestRun {
+    pub run_id: RunId,
+    pub turn_id: Option<roostbot_core::TurnId>,
+    pub status: TurnStatus,
+    pub retry_of_turn_id: Option<roostbot_core::TurnId>,
+}
+
 /// 被崩溃恢复清扫收口的一条 run（issue #55）。
 ///
 /// 清扫的调用方拿它做日志 / 计数；历史里那条解释用的 `error` item 已由存储
@@ -351,6 +364,47 @@ pub trait ThreadStore: Send + Sync + std::fmt::Debug {
     /// 已被占用时返回 [`StoreError::Conflict`]，API 据此回 409 `turn_in_progress`。
     /// 必须先于 admission 槽位调用——否则会"占了槽再失败"，白占一个名额。
     async fn begin_run(&self, thread_id: ThreadId, run_id: RunId) -> Result<(), StoreError>;
+
+    /// 为一次 **retry** 抢占线程（issue #122，ADR 0023）。
+    ///
+    /// 与 [`Self::begin_run`] 同一套并发准入（`runs_one_running_per_thread`），
+    /// 额外写 `runs.retry_of_turn_id`。数据库的
+    /// `runs_retry_of_turn` 部分唯一索引保证**同一个失败 turn 最多被重试一次**：
+    /// 重复请求返回 [`StoreError::Conflict`]（调用方可用
+    /// [`Self::retry_run_for_turn`] 区分「已重试」与「线程忙」）。
+    async fn begin_retry_run(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        retried_turn_id: roostbot_core::TurnId,
+    ) -> Result<(), StoreError>;
+
+    /// 线程最新一次 run（按开始时间；同刻按 id）。没有 run 时 `None`。
+    ///
+    /// retry 只允许针对「线程最新的失败尝试」：旧 run 的 run_id 是过期的点击，
+    /// 重放它会把已经重试过的 turn 再跑一遍。
+    async fn latest_run(&self, thread_id: ThreadId) -> Result<Option<LatestRun>, StoreError>;
+
+    /// 某个 turn 的 retry run（没有则 `None`）。
+    ///
+    /// 409 `retry_already_started` 用它回显已有的 `run_id`；也是幂等检查的读侧。
+    async fn retry_run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        retried_turn_id: roostbot_core::TurnId,
+    ) -> Result<Option<RunId>, StoreError>;
+
+    /// 这个 turn 的**第一条 user item 的正文**（没有则 `None`）。
+    ///
+    /// retry 的语义是「从失败 turn 已落库的历史继续跑」，所以要确认这个 turn
+    /// 真的有一条用户输入可回放；审批续跑等没有 user item 的 turn 不能 retry。
+    /// retry 自己的 turn 也没有 user item，调用方用
+    /// [`LatestRun::retry_of_turn_id`] 放行（ADR 0023）。
+    async fn turn_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: roostbot_core::TurnId,
+    ) -> Result<Option<String>, StoreError>;
 
     /// 续租（心跳）：回合运行期间定期调用，写 `runs.heartbeat_at = now()`。
     ///
@@ -2133,5 +2187,251 @@ mod run_wait_tests {
         roostbot_db::migrate(&pool).await.expect("迁移失败");
         let store = PgThreadStore::new(pool);
         assert_run_wait_contract(&store).await;
+    }
+}
+
+/// retry 账本（issue #122）的**存储契约**：内存与 PG 跑同一组断言。
+///
+/// 断言的是行为而不是 SQL：
+/// - `begin_retry_run` 记下 `retry_of_turn_id`，`latest_run` 能读出；
+/// - 同一个失败 turn 最多一次 retry（部分唯一索引 / 内存同义检查）；
+/// - retry 自己的 turn（没有 user item）可以继续被 retry；
+/// - `turn_prompt` 只返回该 turn 的第一条 user item。
+///
+/// PG 路径没有 `DATABASE_URL` 时跳过（与 `recovery_tests` 同一约定）。
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use chrono::{TimeDelta, Utc};
+    use roostbot_core::{ItemId, TurnId, WorkspaceId};
+    use roostbot_protocol::TurnStatus;
+    use roostbot_protocol::item::{ItemKind, ItemStatus, ThreadSettings};
+
+    fn thread(id: ThreadId) -> Thread {
+        Thread {
+            id,
+            workspace_id: WorkspaceId::default(),
+            title: Some("retry".to_owned()),
+            parent_thread_id: None,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        }
+    }
+
+    async fn seed_run(
+        store: &dyn ThreadStore,
+        thread_id: ThreadId,
+        run_id: RunId,
+        turn_id: TurnId,
+        status: TurnStatus,
+    ) {
+        store.begin_run(thread_id, run_id).await.expect("占住线程");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn_id,
+                    thread_id,
+                    run_id,
+                    index: 1,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 turn");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id,
+                    turn_id,
+                    status,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口 run");
+    }
+
+    async fn assert_retry_contract(store: &dyn ThreadStore) {
+        let thread_id = ThreadId::now();
+        store
+            .create(thread(thread_id), "user-retry")
+            .await
+            .expect("建线程");
+
+        // 1. 一个失败的普通 turn：latest_run 指向它，且不是 retry。
+        let run1 = RunId::now();
+        let turn1 = TurnId::now();
+        seed_run(store, thread_id, run1, turn1, TurnStatus::Failed).await;
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run1);
+        assert_eq!(latest.turn_id, Some(turn1));
+        assert_eq!(latest.status, TurnStatus::Failed);
+        assert_eq!(latest.retry_of_turn_id, None);
+
+        // 2. 失败 turn 的用户输入：retry 用它确认「有历史可回放」。
+        assert_eq!(
+            store
+                .turn_prompt(thread_id, turn1)
+                .await
+                .expect("读 prompt"),
+            None,
+            "还没写 user item"
+        );
+        store
+            .append(
+                thread_id,
+                ThreadEvent::ItemUpserted {
+                    run_id: run1,
+                    item: roostbot_protocol::Item {
+                        seq: None,
+                        id: ItemId::now(),
+                        turn_id: turn1,
+                        status: ItemStatus::Completed,
+                        kind: ItemKind::UserMessage {
+                            text: "写个报告".to_owned(),
+                            images: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .await
+            .expect("写 user item");
+        assert_eq!(
+            store
+                .turn_prompt(thread_id, turn1)
+                .await
+                .expect("读 prompt"),
+            Some("写个报告".to_owned())
+        );
+
+        // 3. 第一次 retry：run 账本记下 retry_of；线程被占住。
+        let run2 = RunId::now();
+        let turn2 = TurnId::now();
+        store
+            .begin_retry_run(thread_id, run2, turn1)
+            .await
+            .expect("第一次 retry");
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run2);
+        assert_eq!(latest.status, TurnStatus::Running);
+        assert_eq!(latest.retry_of_turn_id, Some(turn1));
+        assert_eq!(
+            store
+                .retry_run_for_turn(thread_id, turn1)
+                .await
+                .expect("读 retry"),
+            Some(run2)
+        );
+
+        // 4. 同一个失败 turn 不能重试两次：线程还忙时也报 Conflict，
+        //    收口之后仍然 Conflict（唯一索引，不是只靠 running 挡）。
+        assert!(matches!(
+            store.begin_retry_run(thread_id, RunId::now(), turn1).await,
+            Err(StoreError::Conflict(_))
+        ));
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnStarted(Turn {
+                    id: turn2,
+                    thread_id,
+                    run_id: run2,
+                    index: 2,
+                    status: TurnStatus::Running,
+                }),
+            )
+            .await
+            .expect("写 retry turn");
+        store
+            .append(
+                thread_id,
+                ThreadEvent::TurnFinished {
+                    run_id: run2,
+                    turn_id: turn2,
+                    status: TurnStatus::Failed,
+                    usage: None,
+                },
+            )
+            .await
+            .expect("收口 retry run");
+        assert!(matches!(
+            store.begin_retry_run(thread_id, RunId::now(), turn1).await,
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 5. retry 自己的 turn 没有 user item，但可以继续被 retry（链）。
+        let run3 = RunId::now();
+        store
+            .begin_retry_run(thread_id, run3, turn2)
+            .await
+            .expect("重试一次 retry turn");
+        assert_eq!(
+            store
+                .turn_prompt(thread_id, turn2)
+                .await
+                .expect("读 prompt"),
+            None,
+            "retry turn 不写 user item"
+        );
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run3);
+        assert_eq!(latest.retry_of_turn_id, Some(turn2));
+
+        // 6. 没有 run 的线程：latest_run 为 None。
+        let empty = ThreadId::now();
+        store
+            .create(thread(empty), "user-retry")
+            .await
+            .expect("建线程");
+        assert!(store.latest_run(empty).await.expect("读最新 run").is_none());
+
+        // 7. 清扫把 running 的 retry run 收口后，latest_run 反映 failed。
+        store
+            .reap_stale_runs(Utc::now() + TimeDelta::minutes(16), TimeDelta::minutes(15))
+            .await
+            .expect("清扫");
+        let latest = store
+            .latest_run(thread_id)
+            .await
+            .expect("读最新 run")
+            .expect("有 run");
+        assert_eq!(latest.run_id, run3);
+        assert_eq!(latest.status, TurnStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn retry_contract_memory() {
+        let store = MemoryThreadStore::new();
+        assert_retry_contract(&store).await;
+    }
+
+    #[tokio::test]
+    async fn retry_contract_postgres() {
+        let url = std::env::var("DATABASE_URL").unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!(
+                "skip retry_contract_postgres: DATABASE_URL 未设置（真库语义由 pg-smoke 覆盖）"
+            );
+            return;
+        }
+        let pool = sqlx::PgPool::connect(&url).await.expect("连接数据库失败");
+        roostbot_db::migrate(&pool).await.expect("迁移失败");
+        let store = PgThreadStore::new(pool);
+        assert_retry_contract(&store).await;
     }
 }

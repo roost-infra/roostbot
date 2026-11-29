@@ -6,5 +6,7 @@ import './market';
 // The A-share board's contribution, owned by ashare-dashboard and filtered the
 // same way (ADR 0019).
 import './ashare';
+// The knowledge-vault plugin's contribution (ADR 0020): recent + related notes.
+import './knowledge';
 
 export { listWidgets, listWidgetsByCategory, getWidget, widgetPlugin } from './framework/WidgetRegistry';

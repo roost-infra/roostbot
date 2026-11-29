@@ -58,6 +58,35 @@ pub enum Notification {
         #[serde(default)]
         text: String,
     },
+    /// 一次**可重试的失败**（issue #122）。
+    ///
+    /// 在 `turn_completed{status=failed}` 之前发出：引擎已经用尽一轮内的模型
+    /// 重试，错误属于瞬时类（上游网络 / 429 / 5xx）。客户端可以自动重试，
+    /// 方式是 `POST /api/v1/threads/{thread_id}/retry` 带本帧的 `run_id`。
+    ///
+    /// 与 `turn_completed` 分开是刻意的：`turn_completed` 是终态账本，必须有
+    /// 且只有一条；`retry` 是**恢复建议**，将来可能对同一个终态发多条（不同
+    /// 恢复动作），也可能不发（不可重试的失败）。旧客户端忽略未知类型即可。
+    Retry {
+        /// 机器可读的失败类别。目前只有 `upstream_error`。
+        error_type: String,
+        /// 给用户看的失败说明（与紧跟着的 `turn_completed.error` 同源）。
+        message: String,
+        /// 是否允许客户端自动重试。
+        auto_retry: bool,
+        /// 这是本 turn 的第几次尝试（1 起）。
+        ///
+        /// 重试是**新 turn**（ADR 0023），所以每次失败都是 1；客户端自己数
+        /// 自动重试了几次。
+        retry_count: u32,
+        /// 客户端自动重试预算。服务端只给建议，真正的退避与次数由客户端执行。
+        max_retries: u32,
+        /// 恢复动作：`retry` = 用 `POST /threads/{id}/retry` 重跑这个 run。
+        ///
+        /// `resend`（原样重发）只适用于「服务端从未起过 run」的 HTTP 失败，
+        /// 没有 SSE 流可承载，不在本帧出现（ADR 0023）。
+        recovery: String,
+    },
     /// 回合结束。每个 turn 恰好一个。
     TurnCompleted {
         turn_id: TurnId,
@@ -88,6 +117,13 @@ pub enum Notification {
         /// 旧帧没有它（`serde(default)`），`None` 表示未知（不是 0）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_totals: Option<TokenTotals>,
+        /// 这次失败可以用哪个动作恢复（issue #122）。
+        ///
+        /// 目前只有 `retry`：前面发过 `retry` 帧，客户端可以用
+        /// `POST /threads/{id}/retry` 重跑。不可重试的失败 / 成功 / 取消没有
+        /// 这个字段（`None`，旧帧同样缺省）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery: Option<String>,
     },
 }
 
@@ -123,6 +159,7 @@ impl Notification {
             Self::ItemUpdated { .. } => "item_updated",
             Self::ItemCompleted { .. } => "item_completed",
             Self::InboxSpliced { .. } => "inbox_spliced",
+            Self::Retry { .. } => "retry",
             Self::TurnCompleted { .. } => "turn_completed",
         }
     }
@@ -205,6 +242,7 @@ mod tests {
             cache_hit_ratio: Some(0.64),
             next_turn_queued: true,
             token_totals: Some(TokenTotals::from_usage(&usage)),
+            recovery: None,
         };
         assert_eq!(n.type_name(), "turn_completed");
         let json = serde_json::to_value(&n).unwrap();
@@ -343,6 +381,7 @@ mod tests {
             cache_hit_ratio: usage.cache_hit_ratio(),
             next_turn_queued: false,
             token_totals: Some(totals),
+            recovery: None,
         };
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(json["token_totals"]["input_tokens"], 1_200);
@@ -368,5 +407,60 @@ mod tests {
             json.get("token_totals").is_none(),
             "未知用量不写字段（不是写 0）"
         );
+    }
+
+    /// issue #122：`retry` 是独立的线上类型，带恢复动作与重试预算。
+    #[test]
+    fn retry_frame_names_recovery_and_limits() {
+        let n = Notification::Retry {
+            error_type: "upstream_error".to_owned(),
+            message: "模型调用失败: 连接超时".to_owned(),
+            auto_retry: true,
+            retry_count: 1,
+            max_retries: 3,
+            recovery: "retry".to_owned(),
+        };
+        assert_eq!(n.type_name(), "retry");
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["type"], "retry");
+        assert_eq!(json["error_type"], "upstream_error");
+        assert_eq!(json["auto_retry"], true);
+        assert_eq!(json["retry_count"], 1);
+        assert_eq!(json["max_retries"], 3);
+        assert_eq!(json["recovery"], "retry");
+        let back: Notification = serde_json::from_value(json).expect("往返一致");
+        assert_eq!(back, n);
+    }
+
+    /// `turn_completed.recovery` 是加性字段：旧帧没有它也能读；没有恢复动作时
+    /// 不写字段（不是写 null）。
+    #[test]
+    fn turn_completed_recovery_is_optional() {
+        let n = Notification::TurnCompleted {
+            turn_id: TurnId::now(),
+            status: TurnStatus::Failed,
+            error: Some("模型调用失败: 连接超时".to_owned()),
+            usage: None,
+            cache_hit_ratio: None,
+            next_turn_queued: false,
+            token_totals: None,
+            recovery: Some("retry".to_owned()),
+        };
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["recovery"], "retry");
+
+        let old: Notification = serde_json::from_value(serde_json::json!({
+            "type": "turn_completed",
+            "turn_id": TurnId::now(),
+            "status": "failed",
+            "error": "boom",
+        }))
+        .expect("没有 recovery 的旧帧应可读");
+        assert!(matches!(
+            old,
+            Notification::TurnCompleted { recovery: None, .. }
+        ));
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json.get("recovery").is_none(), "没有恢复动作时不写字段");
     }
 }

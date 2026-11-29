@@ -17,7 +17,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, NewRunWait, PageCursor, ReapedRun, RunWait,
+    DeleteOutcome, INTERRUPTED_ITEM_MESSAGE, LatestRun, NewRunWait, PageCursor, ReapedRun, RunWait,
     RunWaitStatus, StoredPage, ThreadCursor, ThreadEvent, ThreadStats, ThreadStore, ThreadSummary,
     ThreadUsageFacts, TurnRun,
 };
@@ -307,6 +307,53 @@ impl ThreadStore for PgThreadStore {
             }
             Err(err) => Err(db_error(&err)),
         }
+    }
+    async fn begin_retry_run(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        retried_turn_id: TurnId,
+    ) -> Result<(), StoreError> {
+        // 两种唯一冲突都翻成 Conflict，由调用方用 `retry_run_for_turn` 区分：
+        // - `runs_retry_of_turn`：这个失败 turn 已经重试过（409 retry_already_started）；
+        // - `runs_one_running_per_thread`：线程正忙（409 turn_in_progress）。
+        match RunRepo::start_retry_with_id(&self.pool, run_id, thread_id, retried_turn_id).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_unique_violation(&err) => {
+                Err(StoreError::Conflict("重试回合冲突".to_owned()))
+            }
+            Err(err) => Err(db_error(&err)),
+        }
+    }
+    async fn latest_run(&self, thread_id: ThreadId) -> Result<Option<LatestRun>, StoreError> {
+        let run = RunRepo::latest_for_thread(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(run.map(|run| LatestRun {
+            run_id: RunId::from_uuid(run.id),
+            turn_id: run.turn_id.map(TurnId::from_uuid),
+            status: turn_status(RunStatusDb::parse(&run.status)),
+            retry_of_turn_id: run.retry_of_turn_id.map(TurnId::from_uuid),
+        }))
+    }
+    async fn retry_run_for_turn(
+        &self,
+        thread_id: ThreadId,
+        retried_turn_id: TurnId,
+    ) -> Result<Option<RunId>, StoreError> {
+        RunRepo::retry_for_turn(&self.pool, thread_id, retried_turn_id)
+            .await
+            .map(|run| run.map(|run| RunId::from_uuid(run.id)))
+            .map_err(|err| db_error(&err))
+    }
+    async fn turn_prompt(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    ) -> Result<Option<String>, StoreError> {
+        ItemRepo::first_user_text(&self.pool, thread_id, turn_id)
+            .await
+            .map_err(|err| db_error(&err))
     }
     async fn heartbeat_run(&self, run_id: RunId) -> Result<bool, StoreError> {
         RunRepo::heartbeat(&self.pool, run_id)
