@@ -55,6 +55,19 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
       "visible": true,
       "context_window": 200000,
       "reasoning_efforts": ["low", "medium", "high"]
+    },
+    {
+      "key": "deepseek-chat",
+      "display_name": "DeepSeek Chat",
+      "provider": "deepseek",
+      "model_id": "deepseek-chat",
+      "tier": 0,
+      "visible": true,
+      "context_window": 65536,
+      "reasoning_efforts": [],
+      // 降级链（issue #187 / ADR 0031）：主模型**可重试地**失败时按顺序尝试。
+      // 同 provider 的候选排前面是配置者的责任——清单顺序就是尝试顺序。
+      "fallbacks": ["deepseek-reasoner", "claude-opus-5-5"]
     }
   ],
   "providers": {
@@ -64,7 +77,11 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
     },
     "anthropic": {
       "base_url": "https://api.anthropic.com/v1",
-      "api_key_env": "ROOSTBOT_ANTHROPIC_API_KEY"
+      "api_key_env": "ROOSTBOT_ANTHROPIC_API_KEY",
+      // 适配器家族：`openai_compat`（缺省）| `anthropic_compat`。
+      // 两家的 reasoning/thinking、工具调用与 usage 形状**结构性地不同**，各有一个
+      // 适配器（见 docs/contracts/model-layer.md §1）。
+      "kind": "anthropic_compat"
     }
   }
 }
@@ -72,9 +89,9 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 
 ### 部署前必须核对的三件事
 
-1. **只支持 OpenAI 兼容协议**：`roostbot-providers` 目前只有一个适配器。清单里放
-   Anthropic / Gemini 原生协议会**看起来能用、实际调不通**——加 provider 必须先加适配器。
-   （所以 v1 清单里只有 `echo` 与 `deepseek`。）
+1. **provider 家族只有两个**：`openai_compat`（缺省）与 `anthropic_compat`
+   （issue #187）。清单里放 Gemini 原生协议之类会**看起来能用、实际调不通**
+   ——加 provider 必须先加适配器，并且 `kind` 与适配器一一对应。
 2. **`base_url` 与 `model_id` 是部署事实**，不同部署的网关不同；默认值只是示例。
    改动只动 `models.json`，不动代码。
 3. **`context_window` 影响压缩时机**：填小了会过早压缩（安全），填大了会等到撞墙才压（危险）。
@@ -84,6 +101,39 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 1. **密钥永不进清单**，清单里只放 `api_key_env` 变量名；
 2. **`key` 是稳定标识**，改厂商模型名不动 `key`（否则老线程的历史选择会失效）；
 3. **`visible: false` 保留在清单里**（灰度、下线中），只是不返回给前端。
+
+### 降级链（issue #187 / ADR 0031）
+
+`fallbacks` 是同一个清单里的 **catalog key 列表**，规则：
+
+| 规则 | 行为 |
+|---|---|
+| 目标 key **不存在** | **启动失败**（`load_strict` → `bail!`），不是运行期才发现 |
+| 目标 `visible: false` | 启动失败（前端选不到它，链也不该偷偷跑它） |
+| 自引用 / 同一候选重复 | 启动失败（"切了几次"会变得不可解释） |
+| 链**不传递** | 候选集合恒等于 `[自己] + 自己的 fallbacks`，不递归展开候选的链 |
+| 候选在当前套餐 / 密钥下不可用 | **跳过并 WARN**，不影响主模型与其它候选 |
+| 主模型解析失败（未知 / 套餐 / provider 约束） | 与没有降级链时**完全一致**的 400 |
+
+运行时语义（`roostbot-agent::Engine`）：
+
+- 只在**可重试**失败（429 / 5xx / 网络 / 超时）上降级；
+  `Refused` / `ContextOverflow` / `Config` 直接失败（换模型也是同一段上下文或同一个配置错误）；
+- 每跳候选各有自己的退避重试预算（`max_model_retries`），整条链的最坏尝试次数是
+  `(1 + retries) × 链长`，所以链长建议 ≤ 2；
+- 本步已经向前端吐过增量时**不再降级**（否则两个模型的半句话会拼在一起）；
+- 整条链都失败 → 与降级引入前逐字一致的终态：`event: retry`（若可重试）+
+  `turn_completed{status: failed, recovery: "retry"}`。
+
+观测（见 `docs/design/observability.md`）：
+
+| 出口 | 内容 |
+|---|---|
+| SSE `event: model_fallback` | `from_model` / `to_model` / `from_is_primary` / `error` / `attempts_on_from` / `to_provider` |
+| `Usage.model` | 本回合**实际服务**的模型 key（降级后是最后接住的那个） |
+| `Usage.fallbacks` | 本回合降级次数 |
+| `model_fallbacks_total{from,to}` | 指标口径（label 都是 catalog key） |
+| `GET /threads/{id}/usage` | `used_model` + `fallbacks`（跨回合累加） |
 
 ---
 
@@ -175,10 +225,12 @@ dsalpha 的 `ModelsResponse`（`apps/web/src/api/model.ts`）很大；这里只�
 ## 5. 与 `roostbot-providers` 的接法
 
 ```text
-ModelCatalog (启动时加载 models.json)
-   └─ resolve(key) -> ProviderSpec { base_url, api_key(从 env 读), model_id, extra }
-        └─ roostbot_providers::OpenAiCompatConfig::new(...) → build_model()
-             └─ Arc<dyn Model>  （按 key 缓存，避免每回合重建 client）
+ModelCatalog (启动时加载 models.json；坏清单 = 启动失败)
+   └─ resolve_chain(key) -> ResolvedChain { primary, fallbacks[] }   // issue #187
+        └─ 每条 ResolvedModel 按 provider.kind 分派：
+             openai_compat     → OpenAiCompatConfig::new(..) → build_model()
+             anthropic_compat  → AnthropicCompatConfig::new(..) → build_anthropic_model()
+                  └─ Arc<dyn Model>（主模型 + 候选，各自包一层流式指标装饰器）
 ```
 
 **key 的缓存**：`Arc<dyn Model>` 按 `model.key` 缓存进 `AppState`；provider 配置变更 →

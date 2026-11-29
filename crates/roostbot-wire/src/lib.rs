@@ -441,6 +441,26 @@ impl WireMapper {
                     recovery: "retry".to_owned(),
                 }));
             }
+            // issue #187：降级是**回合内**的事——只发一条瞬时帧，不落 item，
+            // 也不影响 `turn_completed` 的终态 / `recovery`（那两条只由整条链的
+            // 最终结果决定，语义与降级引入前逐字一致）。
+            AgentEvent::ModelFallback {
+                from_model,
+                to_model,
+                from_is_primary,
+                error,
+                attempts_on_from,
+                to_provider,
+            } => {
+                out.push(self.frame(Notification::ModelFallback {
+                    from_model: from_model.clone(),
+                    to_model: to_model.clone(),
+                    from_is_primary: *from_is_primary,
+                    error: Some(error.clone()),
+                    attempts_on_from: *attempts_on_from,
+                    to_provider: to_provider.clone(),
+                }));
+            }
             AgentEvent::RunFinished {
                 status,
                 error,
@@ -469,7 +489,7 @@ impl WireMapper {
                     },
                     error: error.clone(),
                     // 缓存读/写跟着回合结束帧走：前端/计费不必再拉一次 run。
-                    usage: Some(*usage),
+                    usage: Some(usage.clone()),
                     // 派生字段：与 `Usage::cache_hit_ratio` 同源。
                     cache_hit_ratio: usage.cache_hit_ratio(),
                     // 回合边界取到了排队消息：本帧之后会自动开新回合。
@@ -1426,6 +1446,48 @@ mod compaction_tests {
             panic!("必须是 inbox_spliced，得到 {:?}", frames[0].notification);
         };
         assert!(text.is_empty(), "queued 边界没有正文");
+    }
+
+    /// issue #187：降级事件映射成 `event: model_fallback`，且**不**污染终态语义
+    /// （不发 retry、不让 turn_completed 带 recovery）。
+    #[test]
+    fn model_fallback_is_a_transient_frame_and_does_not_mark_a_retryable_failure() {
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ModelFallback {
+                from_model: "deepseek-chat".to_owned(),
+                to_model: "deepseek-reasoner".to_owned(),
+                from_is_primary: true,
+                error: "429: 额度用尽".to_owned(),
+                attempts_on_from: 4,
+                to_provider: Some("deepseek".to_owned()),
+            },
+        ));
+        assert_eq!(frames.len(), 1, "瞬时帧：不落 item");
+        assert_eq!(frames[0].notification.type_name(), "model_fallback");
+        let json = serde_json::to_value(&frames[0]).unwrap();
+        assert_eq!(json["type"], "model_fallback");
+        assert_eq!(json["from_model"], "deepseek-chat");
+        assert_eq!(json["to_model"], "deepseek-reasoner");
+
+        // 降级之后回合仍然成功：终态帧不该带 recovery（那只是 retry 的语义）。
+        let frames = m.push(&AgentEventRecord::new(
+            2,
+            AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                error: None,
+                usage: Usage::default(),
+            },
+        ));
+        let completed = frames
+            .iter()
+            .find_map(|frame| match &frame.notification {
+                Notification::TurnCompleted { recovery, .. } => Some(recovery.clone()),
+                _ => None,
+            })
+            .expect("应有 turn_completed");
+        assert_eq!(completed, None, "降级成功不是失败，不带 recovery");
     }
 
     /// #4：`turn_completed.token_totals` 与 `usage` 同源（输入/输出两个数）。

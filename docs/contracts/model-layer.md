@@ -15,12 +15,18 @@
 | Anthropic | Claude 直连 | [`anthropic-sdk`](https://crates.io/crates/anthropic-sdk) `0.1`（社区）或手写 | Messages API 与 OpenAI 差异大；手写约 300 行（HTTP + SSE） |
 | 多厂商统一 | 20+ provider | [`rig-core`](https://crates.io/crates/rig-core) `0.47` | provider 抽象成熟，但**只取 provider 层，不要它的 agent loop** |
 
-**默认策略**：
+**已落地的策略（issue #187 之后）**：
 
-1. 一期只接 **OpenAI 兼容**（`async-openai`）。DeepSeek / OpenRouter / xAI / Ollama 都是它，
-   一个适配器覆盖大半个市场。
-2. Anthropic 单独一个适配器（社区 SDK 或手写）。
-3. `rig-core` 作为**可选**：如果后面要覆盖十家以上，用它替换前两个适配器，只换实现。
+1. **OpenAI 兼容**（`async-openai`）：`crates/roostbot-providers/src/openai.rs`。
+   DeepSeek / OpenRouter / xAI / Ollama 都是它，一个适配器覆盖大半个市场。
+2. **Anthropic 兼容**：`crates/roostbot-providers/src/anthropic.rs`，**手写**
+   （`reqwest` + `eventsource-stream`，两者都已在依赖树里）。不引社区 SDK：
+   Messages API 的差异是结构性的（`system` 是顶层字段、思维链是独立的
+   `thinking` block、流式是带名字的 SSE 事件），而我们要的东西只占它的一小部分。
+3. 清单里 `providers.<name>.kind` 决定用哪个适配器：`openai_compat`（缺省）/
+   `anthropic_compat`。**不要**用一层字段转换把两家塞进同一个适配器——差异会
+   被藏起来，出问题时最难定位的正是那层。
+4. `rig-core` 仍是**可选**：如果后面要覆盖十家以上，用它替换前两个适配器，只换实现。
 
 ## 2. 我们的 `Model` trait 是唯一的耦合点
 

@@ -19,7 +19,11 @@
       "tier": 0,
       "visible": true,
       "context_window": 65536,
-      "reasoning_efforts": []
+      "reasoning_efforts": [],
+      "fallbacks": [
+        "deepseek-reasoner",
+        "echo"
+      ]
     },
     {
       "key": "deepseek-reasoner",
@@ -29,7 +33,11 @@
       "tier": 0,
       "visible": true,
       "context_window": 65536,
-      "reasoning_efforts": []
+      "reasoning_efforts": [],
+      "fallbacks": [
+        "deepseek-chat",
+        "echo"
+      ]
     }
   ],
   "providers": {

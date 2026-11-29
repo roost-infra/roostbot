@@ -337,7 +337,11 @@ impl ThreadStore for MemoryThreadStore {
         };
         Ok(ThreadUsageFacts {
             turns: u32::try_from(entry.turns.len()).unwrap_or(u32::MAX),
-            usages: entry.usages.iter().map(|(_, usage)| *usage).collect(),
+            usages: entry
+                .usages
+                .iter()
+                .map(|(_, usage)| usage.clone())
+                .collect(),
         })
     }
 

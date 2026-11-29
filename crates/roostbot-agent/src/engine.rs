@@ -237,6 +237,13 @@ impl ResumeCall {
 
 pub struct Engine {
     model: Arc<dyn Model>,
+    /// 主模型的目录 key（`models.json` 的 key，**不是** provider 的 model_id）。
+    ///
+    /// 只用于 issue #187 的观测口径（`model_fallback.from_model` / `Usage.model`）。
+    /// `None` = 调用方没接线（老测试 / 直接构造 `Engine` 的地方），退化用 `label()`。
+    primary_key: Option<String>,
+    /// 降级链（issue #187）。空 = 与引入降级前完全一样。
+    fallbacks: Vec<FallbackModel>,
     tools: Arc<ToolRegistry>,
     middlewares: MiddlewareChain,
     max_steps: u32,
@@ -280,6 +287,8 @@ impl Engine {
     ) -> Self {
         Self {
             model,
+            primary_key: None,
+            fallbacks: Vec::new(),
             tools,
             middlewares,
             max_steps: normalize_max_steps(max_steps),
@@ -310,6 +319,31 @@ impl Engine {
     /// 只用于 span 字段与指标 label，**不进请求**。
     fn model_label(&self) -> &str {
         self.model.label().unwrap_or("unknown")
+    }
+
+    /// 主模型的目录 key（`model_fallback.from_model` / `Usage.model`）。
+    fn primary_key(&self) -> String {
+        self.primary_key
+            .clone()
+            .unwrap_or_else(|| self.model_label().to_owned())
+    }
+
+    /// 接线主模型的目录 key（issue #187）。不接时降级观测退化成 `label()`。
+    #[must_use]
+    pub fn with_model_key(mut self, key: impl Into<String>) -> Self {
+        self.primary_key = Some(key.into());
+        self
+    }
+
+    /// 接线降级链（issue #187）：主模型**不可重试地**失败后按顺序尝试。
+    ///
+    /// 每个候选自带 `Arc<dyn Model>`：API 层给每个候选分别包了流式指标装饰器，
+    /// 所以 `model_calls_total` / `model_duration` 记的是**真正被调用的**那个，
+    /// 而不是主模型。空 `Vec` 与不接线等价。
+    #[must_use]
+    pub fn with_fallbacks(mut self, fallbacks: Vec<FallbackModel>) -> Self {
+        self.fallbacks = fallbacks;
+        self
     }
 
     #[must_use]
@@ -424,7 +458,7 @@ impl Engine {
         // 位置在循环之前：本步的请求必须已经带上 `assistant(tool_calls)` + `tool`，
         // 模型看到的是"我发起过这次调用，结果是……"，而不是从零重来。
         if !self.resume_calls.is_empty()
-            && let Some(outcome) = self.run_resume_calls(ctx, usage).await?
+            && let Some(outcome) = self.run_resume_calls(ctx, usage.clone()).await?
         {
             return Ok(outcome);
         }
@@ -678,7 +712,7 @@ impl Engine {
             // 读的就是这一份。口径是「模型调用的墙钟时间」，含重试与退避——
             // 退避也是这个回合为了等到模型响应实际花掉的时间。
             let model_started = Instant::now();
-            let streamed = match self.stream_with_retry(ctx, &request).await {
+            let streamed = match self.stream_with_retry(ctx, &request, &mut usage).await {
                 Ok(streamed) => streamed,
                 Err(err) => {
                     tracing::warn!(step, error = %err, "模型调用失败，回合终止");
@@ -724,7 +758,7 @@ impl Engine {
                 request.tools.len(),
                 request.messages.len(),
             );
-            usage.add(response.usage);
+            usage.add(response.usage.clone());
             // 一次成功响应 = 模型循环走了一步。重试不另计步：那还是同一「步」。
             usage.steps = usage.steps.saturating_add(1);
             let had_streamed_reasoning = !streamed_reasoning.is_empty();
@@ -988,16 +1022,87 @@ impl Engine {
         Err(EngineError::StepLimit(self.max_steps))
     }
 
-    /// 采样，带可重试错误的指数退避。
+    /// 一步模型调用的完整链路：主模型 → 降级链，每跳各有自己的退避重试预算。
     ///
-    /// **硬约束**：本次尝试一旦已经通过 sink 发出任何增量（`TextDelta` / `Reasoning`），
-    /// 就不再重试——重试会把正文重复一遍。已发增量时直接按失败收尾。
-    /// 每次失败都 `warn!`，带上 attempts，便于线上观测。
+    /// **硬约束**（与引入降级前一致）：本次尝试一旦已经通过 sink 发出任何增量
+    /// （`TextDelta` / `Reasoning`），就不再重试、**也不再换模型**——换模型会把两个
+    /// 模型的半句话拼在一起。已发增量时直接按失败收尾。
+    ///
+    /// 只有重试也救不回来的**可重试**失败才降级（429 / 5xx / 网络 / 超时）。
+    /// `Refused` / `ContextOverflow` / `Config` 换模型也是同一段上下文或同一个
+    /// 配置错误，只会重复烧钱，所以直接失败。
+    ///
+    /// 整条链都失败时返回**最后一跳**的错误：`Retry` 帧与 `RunFinished{Failed}`
+    /// 的语义因此与降级引入前逐字一致（终态只由这一条决定）。
     async fn stream_with_retry(
         &self,
         ctx: &mut TurnCtx<'_>,
         request: &ModelRequest,
+        usage: &mut Usage,
     ) -> Result<StreamedResponse, ModelError> {
+        // 候选表按"主模型在前、降级链按清单顺序"展开。key 用目录 key（观测口径），
+        // span / 指标 label 仍用 `Model::label()` 的 provider model_id。
+        let mut candidates: Vec<(&Arc<dyn Model>, String, Option<&str>)> =
+            Vec::with_capacity(1 + self.fallbacks.len());
+        candidates.push((&self.model, self.primary_key(), None));
+        for fallback in &self.fallbacks {
+            candidates.push((
+                &fallback.model,
+                fallback.key.clone(),
+                Some(fallback.provider.as_str()),
+            ));
+        }
+        for (index, (model, key, provider)) in candidates.iter().enumerate() {
+            match self.stream_model_with_retry(ctx, request, model).await {
+                Ok(streamed) => {
+                    // 观测（issue #187）：本回合实际服务的模型 = 最后一步接住的那个。
+                    usage.model = Some(key.clone());
+                    return Ok(streamed);
+                }
+                Err(failure) => {
+                    let degradable = failure.error.is_retryable() && !failure.emitted_delta;
+                    match candidates.get(index + 1).filter(|_| degradable) {
+                        Some((_, next_key, next_provider)) => {
+                            usage.fallbacks = usage.fallbacks.saturating_add(1);
+                            self.telemetry.model_fallback(key, next_key);
+                            tracing::warn!(
+                                step = ctx.step,
+                                from = %key,
+                                to = %next_key,
+                                attempts = failure.attempts,
+                                error = %failure.error,
+                                "模型失败且可降级，切到链上的下一个模型"
+                            );
+                            ctx.emit(AgentEvent::ModelFallback {
+                                from_model: key.clone(),
+                                to_model: next_key.clone(),
+                                from_is_primary: index == 0,
+                                error: failure.error.to_string(),
+                                attempts_on_from: failure.attempts,
+                                to_provider: (*next_provider).map(str::to_owned),
+                            });
+                        }
+                        None => return Err(failure.error),
+                    }
+                }
+            }
+        }
+        // 候选表至少有一条（主模型），循环里一定会 return；这只是给编译器的兜底。
+        Err(ModelError::Config("模型降级链为空".to_owned()))
+    }
+
+    /// 在**一个**模型上采样，带可重试错误的指数退避。
+    ///
+    /// 失败时把"这一跳试了几次 / 是否已吐增量"带给调用方：那两项决定能不能
+    /// 降级（吐过增量就不能换模型，前端会把两段半句话拼在一起）。
+    async fn stream_model_with_retry(
+        &self,
+        ctx: &mut TurnCtx<'_>,
+        request: &ModelRequest,
+        model: &Arc<dyn Model>,
+    ) -> Result<StreamedResponse, AttemptFailure> {
+        // span / 指标的 label 只取 provider 的 model_id（低基数），不是目录 key。
+        let label = model.label().unwrap_or("unknown").to_owned();
         let mut attempt: u32 = 0;
         loop {
             let mut streamed_text = String::new();
@@ -1008,8 +1113,7 @@ impl Engine {
             // 与 `run`（API 层）/ `tool.call` 嵌套。字段只有有限取值：
             // `model` 是 provider 的 model_id，`attempt` 是递增序号。
             let result = {
-                let model = self.model_label();
-                let span = tracing::info_span!("model.call", model = %model, attempt = attempt);
+                let span = tracing::info_span!("model.call", model = %label, attempt = attempt);
                 let mut sink = |piece: StreamPiece| {
                     emitted_delta = true;
                     match piece {
@@ -1023,7 +1127,7 @@ impl Engine {
                         }
                     }
                 };
-                self.model.stream(request, &mut sink).instrument(span).await
+                model.stream(request, &mut sink).instrument(span).await
             };
 
             match result {
@@ -1036,24 +1140,28 @@ impl Engine {
                 }
                 Err(err) => {
                     let retryable = err.is_retryable();
+                    let attempts = attempt.saturating_add(1);
                     if !retryable || emitted_delta || attempt >= self.max_model_retries {
                         tracing::warn!(
-                            attempts = attempt.saturating_add(1),
+                            attempts,
                             retryable,
                             emitted_delta,
                             error = %err,
                             "模型调用失败，不再重试"
                         );
-                        return Err(err);
+                        return Err(AttemptFailure {
+                            error: err,
+                            emitted_delta,
+                            attempts,
+                        });
                     }
 
                     let delay = retry_delay(self.retry_base_delay, attempt);
                     // `reason` 只取 [`ModelError::retry_reason`] 的有限集合，
                     // 不是错误原文（后者是上游自由文本，不能当 label）。
-                    self.telemetry
-                        .model_retry(self.model_label(), err.retry_reason());
+                    self.telemetry.model_retry(&label, err.retry_reason());
                     tracing::warn!(
-                        attempts = attempt.saturating_add(1),
+                        attempts,
                         error = %err,
                         backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         "模型调用失败，退避后重试"
@@ -1365,6 +1473,29 @@ impl Engine {
     }
 }
 
+/// 降级链上的一个候选模型（issue #187）。
+///
+/// `key` 是目录（`models.json`）里的模型 key：它进 `model_fallback` 事件与
+/// `Usage.model`。`Model::label()` 给的是 provider 的 `model_id`，继续只做
+/// span / 指标 label——两套标识各有用途，不要混用。
+#[derive(Clone, Debug)]
+pub struct FallbackModel {
+    pub model: Arc<dyn Model>,
+    /// 目录 key。
+    pub key: String,
+    /// provider 名（`model_fallback.to_provider`，前端据此显示"谁付钱"）。
+    pub provider: String,
+}
+
+/// 一跳候选的失败：错误本身 + "能不能换下一个模型" 需要的两项事实。
+struct AttemptFailure {
+    error: ModelError,
+    /// 本次尝试是否已经向前端发出过增量（发过就不能再换模型）。
+    emitted_delta: bool,
+    /// 在这一跳上尝试了几次（含首次）。
+    attempts: u32,
+}
+
 /// 一次成功采样的结果：响应 + 已经通过 sink 发出的增量。
 struct StreamedResponse {
     response: crate::model::ModelResponse,
@@ -1644,7 +1775,7 @@ mod tests {
     use crate::inbox::{AgentInbox, InboxKind, InboxMessage};
     use crate::message::ToolCall;
     use crate::middleware::{Middleware, MiddlewareChain};
-    use crate::model::{ModelResponse, PieceSink, ScriptedModel};
+    use crate::model::{ModelResponse, PieceSink, RetryReason, ScriptedModel};
     use crate::sink::MemorySink;
     use crate::tool::{ToolOutput, ToolSpec};
 
@@ -3831,5 +3962,199 @@ mod order_tests {
             elapsed < Duration::from_millis(200),
             "并行工具应重叠执行，实际耗时 {elapsed:?}"
         );
+    }
+
+    // ---- issue #187：模型降级链 -------------------------------------------------
+
+    /// 构造带一条降级链的引擎。`max_model_retries = 0` 让每跳只试一次（否则每个
+    /// 测试都要等退避 sleep）。
+    fn engine_with_fallbacks(primary: Arc<dyn Model>, backup: Arc<dyn Model>) -> Engine {
+        Engine::new(
+            primary,
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_model_key("primary-model")
+        .with_max_model_retries(0)
+        .with_fallbacks(vec![FallbackModel {
+            model: backup,
+            key: "backup-model".to_owned(),
+            provider: "backup-provider".to_owned(),
+        }])
+    }
+
+    /// 主模型 429 → 自动切到 fallback，回合成功，事件与 usage 都记上了。
+    #[tokio::test]
+    async fn fallback_switches_models_after_a_rate_limit_and_records_it() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::RateLimit,
+            "429: rate limited",
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("兜底成功")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("主模型失败但降级成功");
+        match &outcome {
+            EngineOutcome::Completed { text, usage } => {
+                assert_eq!(text, "兜底成功");
+                // 观测口径（issue #187）：实际服务的模型 + 降级次数。
+                assert_eq!(usage.model.as_deref(), Some("backup-model"));
+                assert_eq!(usage.fallbacks, 1);
+                assert_eq!(usage.steps, 1, "降级不额外计步");
+            }
+            other => panic!("期望完成，得到 {other:?}"),
+        }
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 1);
+
+        let events = sink.events();
+        let fallback = events
+            .iter()
+            .find(|event| matches!(event, AgentEvent::ModelFallback { .. }))
+            .expect("应有 model_fallback 事件");
+        match fallback {
+            AgentEvent::ModelFallback {
+                from_model,
+                to_model,
+                from_is_primary,
+                error,
+                attempts_on_from,
+                to_provider,
+            } => {
+                assert_eq!(from_model, "primary-model");
+                assert_eq!(to_model, "backup-model");
+                assert!(*from_is_primary);
+                assert!(error.contains("429"), "错误原文要带给前端: {error}");
+                assert_eq!(*attempts_on_from, 1);
+                assert_eq!(to_provider.as_deref(), Some("backup-provider"));
+            }
+            other => panic!("期望降级事件，得到 {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Retry { .. })),
+            "降级成功不是失败：不该发 retry 帧"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::RunFinished {
+                status: AgentStatus::Completed,
+                ..
+            })
+        ));
+    }
+
+    /// 超时与网络抖动同属可降级失败（issue #187 验收要求覆盖 429 / 5xx / 超时）。
+    #[tokio::test]
+    async fn timeout_also_degrades() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::Timeout,
+            "request timed out",
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("超时后兜底")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("超时后应降级成功");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+        assert_eq!(backup.calls(), 1);
+        assert_eq!(outcome.usage().model.as_deref(), Some("backup-model"));
+        assert_eq!(outcome.usage().fallbacks, 1);
+    }
+
+    /// 内容拒绝**不是**可降级失败：换模型只会重复烧钱，回合照旧失败。
+    #[tokio::test]
+    async fn refusal_is_not_degradable() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::Refused(
+            "content filter".to_owned(),
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("不该走到这里")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err(), "拒绝应让回合失败");
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 0, "拒绝之后不该再换模型");
+        let events = sink.events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ModelFallback { .. })),
+            "拒绝不是可降级错误"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Retry { .. })),
+            "不可重试的失败不发 retry 帧（与引入降级前一致）"
+        );
+    }
+
+    /// 已经吐过增量就**不能**换模型：否则前端会把两个模型的半句话拼在一起。
+    #[tokio::test]
+    async fn no_fallback_after_a_delta_was_streamed() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::DeltaThenFail(
+            ModelError::upstream(RetryReason::Server, "503: down"),
+        )]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("不该走到这里")]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 0, "已发增量之后不能换模型");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ModelFallback { .. }))
+        );
+    }
+
+    /// 整条链都失败：行为与引入降级前一模一样 —— 一条 `retry` + `RunFinished{Failed}`。
+    #[tokio::test]
+    async fn whole_chain_failing_keeps_the_retry_contract() {
+        let primary = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::RateLimit,
+            "429",
+        ))]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Fail(ModelError::upstream(
+            RetryReason::Server,
+            "503",
+        ))]));
+        let engine = engine_with_fallbacks(primary.clone(), backup.clone());
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        assert!(engine.run(&mut ctx).await.is_err());
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(backup.calls(), 1, "主模型失败后要试过候选");
+
+        let events = sink.events();
+        let retries: Vec<&AgentEvent> = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Retry { .. }))
+            .collect();
+        assert_eq!(retries.len(), 1, "整条链失败只发一条 retry 帧");
+        // 终态事件恰好一条，且是 Failed——不能因为降级多出几条。
+        let finished: Vec<&AgentEvent> = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::RunFinished { .. }))
+            .collect();
+        assert_eq!(finished.len(), 1);
+        assert!(matches!(
+            finished[0],
+            AgentEvent::RunFinished {
+                status: AgentStatus::Failed,
+                ..
+            }
+        ));
     }
 }

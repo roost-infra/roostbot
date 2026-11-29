@@ -494,7 +494,7 @@ async fn ten_step_turn_hits_at_least_95_percent() {
     }
 
     // 验收 1：cache_read / input ≥ 0.95。
-    let usage = *outcome.usage();
+    let usage = outcome.usage().clone();
     let ratio = usage.cache_hit_ratio().expect("input > 0");
     assert!(
         ratio >= 0.95,

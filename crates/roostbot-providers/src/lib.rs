@@ -1,7 +1,18 @@
 //! 真实模型适配层。
 //!
-//! 目前只有 **OpenAI 兼容**一个 provider 家族（覆盖 DeepSeek / OpenRouter /
-//! xAI / Groq / Ollama / vLLM），外加测试/开发用的回放能力：
+//! 两个 provider **家族**，各自一个适配器（issue #187）：
+//!
+//! - **OpenAI 兼容**（[`OpenAiCompatModel`]）：DeepSeek / OpenRouter / xAI /
+//!   Groq / Ollama / vLLM，传输用 `async-openai`；
+//! - **Anthropic 兼容**（[`AnthropicCompatModel`]）：Claude 直连与自称兼容
+//!   Messages API 的网关，传输手写（见 `anthropic.rs` 头部注释）。
+//!
+//! 为什么不合成一个"两家都能跑"的适配器：`reasoning` / `thinking` 的字段与
+//! 语义不同（OpenAI 是 `reasoning_content` 一类旁路字段，Anthropic 是独立的
+//! `thinking` content block），工具调用与 usage 的形状也不同。硬塞进一层转换
+//! 会把差异藏起来，出问题时最难定位的正是这层。
+//!
+//! 另外还有测试/开发用的回放能力：
 //!
 //! - [`ReplayModel`]：回放 provider 原始 SSE fixture（测适配器映射）；
 //! - [`TranscriptModel`] / [`RecordingModel`]：回放/录制 `Model` trait 边界上的
@@ -28,6 +39,7 @@
 //! - usage / reasoning / 错误分类 / provider 专属字段这五件事在适配器里做完；
 //! - 测试全部走 fixture / transcript 回放，CI 不依赖网络与配额。
 
+mod anthropic;
 mod openai;
 mod replay;
 mod transcript;
@@ -35,6 +47,8 @@ mod transcript;
 use std::sync::Arc;
 
 use roostbot_agent::model::{Model, ModelError};
+
+pub use anthropic::{AnthropicCompatConfig, AnthropicCompatModel};
 
 pub use openai::{OpenAiCompatConfig, OpenAiCompatModel};
 
@@ -77,9 +91,16 @@ pub fn http_client() -> Result<reqwest::Client, ModelError> {
         .map_err(|err| ModelError::Config(format!("构造 HTTP client 失败: {err}")))
 }
 
-/// 按配置构造一个可用的模型。
+/// 按配置构造一个 OpenAI 兼容模型。
 pub fn build_model(config: &OpenAiCompatConfig) -> Result<Arc<dyn Model>, ModelError> {
     Ok(Arc::new(OpenAiCompatModel::new(config)?))
+}
+
+/// 按配置构造一个 Anthropic 兼容模型（issue #187 的第二个 provider 家族）。
+///
+/// 与 [`build_model`] 同形，好让 `roostbot-api` 的工厂只做一次分派。
+pub fn build_anthropic_model(config: &AnthropicCompatConfig) -> Result<Arc<dyn Model>, ModelError> {
+    Ok(Arc::new(AnthropicCompatModel::new(config)?))
 }
 
 #[cfg(test)]
