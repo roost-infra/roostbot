@@ -475,7 +475,7 @@ pub(crate) async fn decide_and_settle(
     let won = state
         .stores
         .approval
-        .decide(id, decision, &principal.user_id, message.as_deref())
+        .decide(id, decision, &principal.user_id, message)
         .await?;
     if !won {
         let current = state
@@ -1080,7 +1080,7 @@ mod tests {
     #[test]
     fn question_results_carry_the_frontend_literals() {
         let answered = question_result(ApprovalDecision::Approve, Some("  云厂商 A  "));
-        assert_eq!(answered.ok, true, "跳过/回答都不是工具失败");
+        assert!(answered.ok, "跳过/回答都不是工具失败");
         assert_eq!(answered.content, "User answered: 云厂商 A");
         assert_eq!(
             answered.preview, answered.content,

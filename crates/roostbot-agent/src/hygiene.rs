@@ -237,19 +237,21 @@ pub fn evict_large_result(
 /// 逐出后的模型可见正文：预览 + 路径 + 行数 + 怎么取回。
 fn evicted_notice(spilled: &SpilledResult, original: &str) -> String {
     let preview: String = original.chars().take(EVICTED_PREVIEW_CHARS).collect();
-    let truncated = original.chars().count() > EVICTED_PREVIEW_CHARS;
+    let total_chars = original.chars().count();
+    let preview_chars = preview.chars().count();
+    let truncated = if total_chars > EVICTED_PREVIEW_CHARS {
+        "（已截断）"
+    } else {
+        ""
+    };
+    let bytes = spilled.bytes;
+    let lines = spilled.lines;
+    let path = spilled.path.as_str();
     format!(
-        "结果过大，已落盘：原始结果 {} 字节 / {} 行，超过 {} 字节上限。\n\
-         完整内容：{}\n\
+        "结果过大，已落盘：原始结果 {bytes} 字节 / {lines} 行，超过 {LARGE_RESULT_BYTES} 字节上限。\n\
+         完整内容：{path}\n\
          取回方式：`read_file` 分段读该路径，或 `grep` 在该路径里检索。\n\
-         {}前 {} 个字符：\n{}",
-        spilled.bytes,
-        spilled.lines,
-        LARGE_RESULT_BYTES,
-        spilled.path,
-        if truncated { "（已截断）" } else { "" },
-        preview.chars().count(),
-        preview,
+         {truncated}前 {preview_chars} 个字符：\n{preview}"
     )
 }
 
@@ -430,6 +432,7 @@ mod tests {
     use crate::tool::{Tool, ToolRegistry, ToolSpec};
     use roostbot_core::{RunId, ThreadId};
 
+    #[derive(Debug)]
     struct Echo;
 
     #[async_trait]
