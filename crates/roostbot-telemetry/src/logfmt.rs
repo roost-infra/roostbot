@@ -21,6 +21,7 @@
 //! 2. **没装 OTel 层**：由 [`TraceIdLayer`] 在 `on_new_span` 时给每个 span 生成
 //!    后备 id 并写进 span extensions。子 span 继承父 span 的 `trace_id`，
 //!    `span_id` 各自独立——所以同一请求里的日志仍然能按 trace 串起来。
+//!    显式根 span（`parent: None`）不继承当前 trace_id。
 //!    后备 id 用 `RandomState` 的随机 hash 生成（不引入 `rand`），只用于日志，
 //!    不参与导出。
 //!
@@ -371,20 +372,30 @@ mod tests {
     }
 
     #[test]
-    fn explicit_root_does_not_inherit_the_current_trace() {
+    fn explicit_root_span_does_not_inherit_current_trace() {
         let capture = Capture::default();
-        tracing::subscriber::with_default(plain_subscriber(capture.clone()), || {
+        let subscriber = plain_subscriber(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
             let outer = tracing::info_span!("outer");
-            let _guard = outer.enter();
-            tracing::info!("outer event");
+            let _outer_guard = outer.enter();
+            tracing::info!("外层事件");
             let root = tracing::info_span!(parent: None, "root");
-            tracing::info!(parent: &root, "root event");
+            let _root_guard = root.enter();
+            tracing::info!("显式根 span 内的事件");
         });
-
         let events = lines(&capture);
-        assert_eq!(events.len(), 2);
-        assert!(events[1]["trace_id"].is_string());
-        assert_ne!(events[0]["trace_id"], events[1]["trace_id"]);
+        assert_eq!(events.len(), 2, "{events:?}");
+        let outer_trace = events[0]["trace_id"].as_str().expect("外层 trace_id");
+        let root_trace = events[1]["trace_id"].as_str().expect("根 span trace_id");
+        assert_eq!(
+            root_trace.len(),
+            32,
+            "显式根 span 仍有自己的 32 位 trace_id: {root_trace}"
+        );
+        assert_ne!(
+            root_trace, outer_trace,
+            "显式根 span 必须是独立 trace，不能继承外层 trace_id"
+        );
     }
 
     /// 配置了 OTel 层时，日志里的 id 必须等于这个 span 的 OpenTelemetry span context——

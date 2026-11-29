@@ -393,6 +393,7 @@ async fn run_once(state: &AppState, worker_id: &str) -> anyhow::Result<bool> {
         kind = %job.kind,
         attempt = job.attempts,
     );
+    // 处理、结果落库与日志共享 span，便于关联到同一次任务尝试。
     async {
         let result = match process_job(state, pool, worker_id, &job).await {
             Ok(()) => roostbot_db::JobRepo::complete(pool, job.id)

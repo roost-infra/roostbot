@@ -862,6 +862,9 @@ impl Engine {
                     acquire.await
                 };
 
+                // `tokio::spawn` 会切断 tracing 上下文：整个 future 用
+                // `.in_current_span()` 继承本步的 `run` span，`tool.call` 才能
+                // 成为 `run` 的子 span（工具 / 沙箱日志也沿这条父级关联回合）。
                 let handle = tokio::spawn(
                     async move {
                         let _permit = permit;
