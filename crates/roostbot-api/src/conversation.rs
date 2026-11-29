@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use roostbot_agent::MiddlewareChain;
 use roostbot_agent::engine::{Engine, EngineOutcome};
-use roostbot_agent::event::{AgentEventRecord, AgentScope};
+use roostbot_agent::event::{AgentEvent, AgentEventRecord, AgentScope};
 use roostbot_agent::message::Message;
 use roostbot_agent::middleware::TurnCtx;
 use roostbot_agent::model::Model;
@@ -60,6 +60,12 @@ struct HubSink {
 
 impl AgentSink for HubSink {
     fn emit(&self, record: AgentEventRecord) {
+        // 终态（`RunFinished` 覆盖 completed / failed / cancelled / interrupted）
+        // 一到就关闭活动时钟：失败/取消不一定产出可映射的 `turn_completed`，
+        // 心跳不能在终态之后继续发（PR #213 review）。
+        if matches!(record.event, AgentEvent::RunFinished { .. }) {
+            self.activity.close();
+        }
         let frames = self.mapper.lock().expect("映射器锁未被毒化").push(&record);
         if !frames.is_empty() {
             // 有帧要进广播通道：内容心跳从现在重新计时。
@@ -75,9 +81,6 @@ impl AgentSink for HubSink {
             if let Some(item) = persistable_item(&frame.notification) {
                 // 队列无界且顺序发送；写任务失败只记日志，不影响回合。
                 let _ = self.persist.send(item);
-            }
-            if matches!(frame.notification, Notification::TurnCompleted { .. }) {
-                self.activity.close();
             }
             self.hub.emit(self.run_id, frame);
         }
@@ -989,6 +992,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             // 引擎在发 `RunFinished` 之前取走的排队消息；起跑方负责开新回合。
             (result, ctx.take_next_turn())
         };
+        // 终态兜底：失败 / 取消路径可能没有可映射的 `turn_completed`（引擎在发
+        // 终态事件前就返回 `Err`）。排空写队列之前关掉活动时钟，保证心跳不会在
+        // 回合终态之后继续发（PR #213 review）。
+        stream_activity.close();
         // issue #81：park 的回合已经落好 `run_waits` 行。这里只起一个**加速**
         // 定时器（等待超时也要唤醒）；即使它随进程消失，worker 的 `run_waker`
         // 仍会按 DB 里的 `deadline_at` 认领。
@@ -1314,6 +1321,51 @@ mod tests {
     use roostbot_store::{ApprovalMode, BotStatus, MemoryThreadStore, NewSkill};
 
     use super::*;
+
+    /// PR #213 review：失败 / 取消 / 中断终态（`RunFinished`）也要关闭活动时钟，
+    /// 不能只依赖映射出的 `turn_completed`。
+    #[test]
+    fn hub_sink_closes_activity_on_every_terminal_run_finished() {
+        use roostbot_agent::event::AgentStatus;
+
+        for status in [
+            AgentStatus::Completed,
+            AgentStatus::Failed,
+            AgentStatus::Cancelled,
+            AgentStatus::Interrupted,
+        ] {
+            let hub = crate::runs::Runs::new();
+            let thread_id = ThreadId::now();
+            let run_id = RunId::now();
+            let turn_id = TurnId::now();
+            hub.open(thread_id, run_id);
+            let activity = Arc::new(crate::run_lease::StreamActivity::new());
+            let (persist, _rx) = mpsc::unbounded_channel();
+            let sink = HubSink {
+                mapper: Mutex::new(WireMapper::new(
+                    AgentScope::root(thread_id, run_id),
+                    turn_id,
+                )),
+                hub,
+                run_id,
+                persist,
+                metrics: Arc::new(crate::stream_metrics::MetricsRecorder::new()),
+                activity: activity.clone(),
+            };
+            sink.emit(AgentEventRecord::new(
+                1,
+                AgentEvent::RunFinished {
+                    status,
+                    error: None,
+                    usage: Usage::default(),
+                },
+            ));
+            assert!(
+                activity.is_closed(),
+                "{status:?} 终态之后活动时钟必须关闭，心跳不能再发"
+            );
+        }
+    }
 
     fn test_settings() -> Settings {
         Settings {

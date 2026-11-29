@@ -93,6 +93,20 @@ impl FrameBus for MemoryFrameBus {
         Some(frame)
     }
 
+    /// 瞬时帧（内容心跳）：只 `sender.send`，不 push 进 `frames`、不占
+    /// `MAX_RETAINED_FRAMES`、不推进 seq。
+    ///
+    /// 复用最后一条真实帧的游标（还没有真实帧时为 0）：心跳不需要也不能被
+    /// `Last-Event-ID` 恢复，复用游标保证重连客户端不会因心跳跳过真实帧。
+    fn emit_transient(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
+        let inner = self.inner.lock().expect("run 表锁未被毒化");
+        let entry = inner.get(&run_id)?;
+        let seq = entry.frames.last().map_or(0, |frame| frame.seq);
+        let frame = Frame::new(run_id, entry.thread_id, seq, notification);
+        let _ = entry.sender.send(frame.clone());
+        Some(frame)
+    }
+
     fn subscribe(&self, run_id: RunId, after: Option<u64>) -> Option<FrameSubscription> {
         let inner = self.inner.lock().expect("run 表锁未被毒化");
         let entry = inner.get(&run_id)?;
@@ -232,6 +246,11 @@ impl Runs {
         self.bus.emit_live(run_id, notification)
     }
 
+    /// 发一条瞬时帧（内容心跳）：只进实时通道，不回放、不占保留额度、不推进 seq。
+    pub fn emit_transient(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
+        self.bus.emit_transient(run_id, notification)
+    }
+
     #[must_use]
     pub fn subscribe(&self, run_id: RunId, after: Option<u64>) -> Option<FrameSubscription> {
         self.bus.subscribe(run_id, after)
@@ -366,6 +385,94 @@ mod tests {
         let replay = hub.subscribe(run, Some(2)).unwrap().replay;
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].seq, 3);
+    }
+
+    /// issue #196 / PR #213 review：心跳是瞬时帧——不进回放缓冲，也不推进 seq。
+    ///
+    /// 连续 N 个心跳之后 `subscribe(after=0)` 仍应回放**全部真实帧**。
+    #[test]
+    fn transient_heartbeats_are_not_replayed_and_do_not_advance_seq() {
+        let hub = Runs::new();
+        let thread = ThreadId::now();
+        let run = RunId::now();
+        hub.open(thread, run);
+        for seq in 1..=3 {
+            hub.emit(run, frame(run, thread, seq));
+        }
+
+        for _ in 0..16 {
+            let heartbeat = hub
+                .emit_transient(run, heartbeat_notification())
+                .expect("通道在");
+            assert_eq!(heartbeat.seq, 3, "心跳复用最后一条真实帧的 seq，不推进");
+        }
+        // 心跳之后真实帧继续从 4 开始。
+        let next = hub
+            .emit_live(
+                run,
+                Notification::TurnStarted {
+                    turn_id: TurnId::now(),
+                },
+            )
+            .expect("通道在");
+        assert_eq!(next.seq, 4, "心跳不占用序号");
+
+        let replay = hub.subscribe(run, Some(0)).expect("应能订阅").replay;
+        let seqs: Vec<u64> = replay.iter().map(|frame| frame.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4], "全部真实帧仍在回放里");
+        assert!(
+            !replay
+                .iter()
+                .any(|frame| matches!(frame.notification, Notification::Heartbeat { .. })),
+            "心跳不进回放缓冲"
+        );
+    }
+
+    /// 心跳不消耗保留额度：`MAX_RETAINED_FRAMES` 满时，只有真实帧会触发淘汰。
+    #[test]
+    fn transient_heartbeats_do_not_consume_retention() {
+        let hub = Runs::new();
+        let thread = ThreadId::now();
+        let run = RunId::now();
+        hub.open(thread, run);
+        for _ in 0..MAX_RETAINED_FRAMES {
+            hub.emit_live(
+                run,
+                Notification::TurnStarted {
+                    turn_id: TurnId::now(),
+                },
+            )
+            .expect("通道在");
+        }
+        let retained = u64::try_from(MAX_RETAINED_FRAMES).expect("usize 放得进 u64");
+
+        for _ in 0..1_000 {
+            hub.emit_transient(run, heartbeat_notification());
+        }
+        let replay = hub.subscribe(run, Some(0)).expect("应能订阅").replay;
+        assert_eq!(replay.len(), MAX_RETAINED_FRAMES, "心跳不挤占保留区");
+        assert_eq!(replay[0].seq, 1, "最早的真实帧仍在");
+        assert_eq!(replay.last().expect("非空").seq, retained);
+
+        // 再发一条真实帧：只淘汰最旧的一条真实帧，容量不变。
+        hub.emit_live(
+            run,
+            Notification::TurnStarted {
+                turn_id: TurnId::now(),
+            },
+        )
+        .expect("通道在");
+        let replay = hub.subscribe(run, Some(0)).expect("应能订阅").replay;
+        assert_eq!(replay.len(), MAX_RETAINED_FRAMES);
+        assert_eq!(replay[0].seq, 2);
+        assert_eq!(replay.last().expect("非空").seq, retained + 1);
+    }
+
+    fn heartbeat_notification() -> Notification {
+        Notification::Heartbeat {
+            turn_id: TurnId::now(),
+            ts: 0,
+        }
     }
 
     #[test]

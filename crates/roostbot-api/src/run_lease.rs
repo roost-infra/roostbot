@@ -166,6 +166,13 @@ impl StreamActivity {
         *self.closed.lock().expect("活动锁未被毒化") = true;
     }
 
+    /// 终态之后是否已经关闭（测试断言用；运行时直接读字段）。
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        *self.closed.lock().expect("活动锁未被毒化")
+    }
+
     fn now_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -476,7 +483,9 @@ impl RunHeartbeat {
                             if *closed {
                                 continue;
                             }
-                            content.hub.emit_live(
+                            // 瞬时帧：只进实时通道，不进回放缓冲 / 不占保留额度 /
+                            // 不推进 seq（PR #213 review）。
+                            content.hub.emit_transient(
                                 run_id,
                                 Notification::Heartbeat {
                                     turn_id: content.turn_id,
@@ -748,7 +757,16 @@ mod tests {
         let frame = heartbeat_frame.expect("静默超过阈值后必须收到 heartbeat 帧");
         assert_eq!(frame.run_id, run_id);
         assert_eq!(frame.thread_id, thread_id);
-        assert!(frame.seq > 0, "心跳也走同一条 seq 游标");
+        // PR #213 review：心跳是瞬时帧——不推进 seq（还没有真实帧时复用 0），
+        // 也不进回放缓冲。
+        assert_eq!(frame.seq, 0, "没有真实帧时心跳不分配序号");
+        assert!(
+            hub.subscribe(run_id, Some(0))
+                .expect("通道还在")
+                .replay
+                .is_empty(),
+            "心跳不进回放缓冲"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
                 .await

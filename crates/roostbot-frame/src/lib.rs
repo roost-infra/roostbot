@@ -18,6 +18,10 @@
 //!
 //! 外部实现额外要接受**至少一次**投递：重放时可能出现重复帧，订阅方按 `seq` 去重即可
 //! （SSE 的 `id:` 就是 seq，浏览器不会把重复 id 当新帧）。
+//!
+//! **瞬时帧**（[`FrameBus::emit_transient`]）不在上面六条之内：它只进实时通道，
+//! 不参与序号分配、不进回放缓冲、不占保留额度。内容心跳走这条路径（ADR 0031），
+//! 断线重连永远不会看到它。
 
 use roostbot_core::{RunId, ThreadId};
 use roostbot_protocol::{Frame, Notification};
@@ -36,6 +40,21 @@ pub trait FrameBus: Send + Sync {
     fn open(&self, thread_id: ThreadId, run_id: RunId);
     fn emit(&self, run_id: RunId, frame: Frame);
     fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame>;
+    /// 发一条**瞬时**帧：只进实时通道，不进回放缓冲、不占保留额度、不分配序号。
+    ///
+    /// 专供内容心跳（`Notification::Heartbeat`）这类"到达即可丢弃"的帧：它必须
+    /// 能重置客户端 / 反代的静默计时，但**不是**历史，也不能挤掉真实帧的回放
+    /// 窗口（ADR 0031）。
+    ///
+    /// 返回帧的 `seq` **复用**当前游标：内存实现用最后一条真实帧的 seq（还没有
+    /// 真实帧时为 0），所以按 `seq` 去重的订阅方与 `Last-Event-ID` 续传不会因为
+    /// 心跳跳过后续真实帧；`subscribe(after)` 的回放里也永远不会有瞬时帧。
+    ///
+    /// 默认实现回落到 [`Self::emit_live`]：外部后端在提供瞬时通道之前，心跳仍
+    /// 按普通帧进入保留区（ADR 0031「何时重估」）。实现方应覆盖它。
+    fn emit_transient(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
+        self.emit_live(run_id, notification)
+    }
     fn subscribe(&self, run_id: RunId, after: Option<u64>) -> Option<FrameSubscription>;
     fn latest_for_thread(&self, thread_id: ThreadId) -> Option<RunId>;
     fn retire_later(&self, run_id: RunId);

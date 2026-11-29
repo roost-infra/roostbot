@@ -24,6 +24,11 @@
 
 外部实现是**至少一次**：网络重连/游标重投可能重复，订阅方按 `seq` 去重。
 
+另有**瞬时帧**（`emit_transient`）不在这六条里：只进实时通道，不进回放缓冲、
+不占保留额度、不推进 `seq`（复用最后一条真实帧的游标，没有真实帧时为 0）。
+内容心跳走这条路径（ADR 0031）；内存实现已覆盖，Redis / NATS 暂回落到
+`emit_live`。
+
 ## 现在有什么
 
 ```rust
@@ -31,6 +36,9 @@ pub trait FrameBus: Send + Sync {
     fn open(&self, thread_id: ThreadId, run_id: RunId);
     fn emit(&self, run_id: RunId, frame: Frame);
     fn emit_live(&self, run_id: RunId, notification: Notification) -> Option<Frame>;
+    fn emit_transient(&self, run_id: RunId, notification: Notification) -> Option<Frame> {
+        self.emit_live(run_id, notification) // 外部后端未覆盖时的回落
+    }
     fn subscribe(&self, run_id: RunId, after: Option<u64>) -> Option<FrameSubscription>;
     fn latest_for_thread(&self, thread_id: ThreadId) -> Option<RunId>;
     fn retire_later(&self, run_id: RunId);
@@ -113,7 +121,8 @@ DATABASE_URL=postgres://$USER@127.0.0.1:5432/roostbot_frames_e2e \
 
 ## 测试
 
-- 契约单测（`MemoryFrameBus`）：回放游标、`emit_live` 序号、`latest_for_thread`、
+- 契约单测（`MemoryFrameBus`）：回放游标、`emit_live` 序号、瞬时帧不进回放 /
+  不推进 seq / 不消耗 `MAX_RETAINED_FRAMES`、`latest_for_thread`、
   `remove` 后订阅为 `None`、`Runs::with_bus(RecordingBus)`。
 - Redis 集成测试（需要 `ROOSTBOT_TEST_REDIS_URL`，未设置时跳过）：
   ```bash
