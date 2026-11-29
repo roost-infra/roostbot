@@ -25,3 +25,8 @@
     `cargo test --workspace`、`pnpm test`、`pnpm build` 一律在 PR 的 CI 里跑。
     8 核 / 8GB 开发机跑全量 workspace 会把机器打挂（已发生两次重启）；也不要在本地起
     8099/8001/worker/5273 服务栈，验收由 Lead 统一起。
+
+13. **先查代码图，再读文件**：仓库根有 CodeGraph 索引（`codegraph`，产物在 `.codegraph/`，已 gitignore）。
+    定位符号用 `codegraph query <名字>`；看调用关系用 `callers` / `callees`；估改动面用 `impact`；
+    找受影响测试用 `affected <文件…>`；`files` 看整体结构。索引落后时在最新代码目录跑 `codegraph sync`。
+    它只回答「符号在哪、谁调谁」，不替代读代码和设计判断；索引不可用时照常读文件，不要因此停工。
