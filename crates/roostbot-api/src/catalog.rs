@@ -15,7 +15,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use roostbot_agent::model::{Model, ModelError};
-use roostbot_providers::{OpenAiCompatConfig, build_model};
+use roostbot_providers::{
+    ModelMode, OpenAiCompatConfig, RecordingModel, TranscriptModel, build_model, transcript_name,
+    transcript_path,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -29,6 +32,12 @@ pub const MODELS_PATH_ENV: &str = "ROOSTBOT_MODELS_PATH";
 
 /// 清单默认文件名。相对路径按**进程工作目录**解析。
 pub const DEFAULT_MODELS_FILE: &str = "models.json";
+
+/// `ROOSTBOT_MODEL_MODE=replay`：模型调用不会离开进程（缺失 transcript 直接失败），
+/// 所以目录解析阶段不需要 provider key。非法取值留给工厂报错。
+fn replay_mode() -> bool {
+    ModelMode::from_env().is_ok_and(|mode| mode == ModelMode::Replay)
+}
 
 /// 一条模型条目。字段与 `models.json` 一一对应。
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -302,8 +311,8 @@ impl ModelCatalog {
             .get(&entry.provider)
             .ok_or_else(|| CatalogError::ProviderMissing(entry.provider.clone()))?;
 
-        let api_key = if entry.provider == LOCAL_PROVIDER {
-            // 进程内模型不需要凭据，也不要求环境变量存在。
+        let api_key = if entry.provider == LOCAL_PROVIDER || replay_mode() {
+            // 进程内模型不需要凭据；replay 也只读 transcript，请求不会离开进程。
             String::new()
         } else {
             self.api_key(&entry.provider)
@@ -323,9 +332,9 @@ impl ModelCatalog {
         })
     }
 
-    /// provider 的 key 是否已配置。`local` 永远可用。
+    /// provider 的 key 是否已配置。`local` 永远可用；replay 不需要 key。
     fn provider_available(&self, provider: &str) -> bool {
-        if provider == LOCAL_PROVIDER {
+        if provider == LOCAL_PROVIDER || replay_mode() {
             return true;
         }
         self.api_key(provider).is_some()
@@ -451,11 +460,22 @@ pub trait ModelFactory: Send + Sync + std::fmt::Debug {
 }
 
 /// 生产实现：`local` → [`EchoModel`]，其余走 OpenAI 兼容适配器。
+///
+/// `ROOSTBOT_MODEL_MODE=record|replay`（见 [`ModelMode`]）在这里生效：
+/// - `record`：真实调用照常发生，每次调用追加进 `contract/transcripts/<name>.json`；
+/// - `replay`：只读 transcript，**不构造真实 client**；缺失即失败，不会联网。
+///
+/// transcript 名默认是模型 key，可用 `ROOSTBOT_TRANSCRIPT` 覆盖（一条链路一个文件）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProviderModelFactory;
 
 impl ModelFactory for ProviderModelFactory {
     fn build(&self, resolved: &ResolvedModel) -> Result<Arc<dyn Model>, ModelError> {
+        let mode = ModelMode::from_env()?;
+        if mode == ModelMode::Replay {
+            let name = transcript_name(&resolved.key);
+            return Ok(Arc::new(TranscriptModel::from_name(&name)?));
+        }
         if resolved.provider == LOCAL_PROVIDER {
             return Ok(Arc::new(EchoModel));
         }
@@ -464,7 +484,16 @@ impl ModelFactory for ProviderModelFactory {
             resolved.api_key.clone(),
             resolved.model_id.clone(),
         );
-        build_model(&config)
+        let model = build_model(&config)?;
+        if mode == ModelMode::Record {
+            let name = transcript_name(&resolved.key);
+            return Ok(Arc::new(RecordingModel::from_path(
+                model,
+                &name,
+                transcript_path(&name),
+            )?));
+        }
+        Ok(model)
     }
 }
 

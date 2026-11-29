@@ -74,6 +74,13 @@ SDK 让"调真模型"变容易，但 CI 不能依赖网络与配额。做法：
 
 这套 fixture 同时是**计费与回归的基线**——换了 SDK 版本，跑一遍就知道有没有破坏。
 
+上面这层守的是**适配器映射**。完整回合的确定性回放走另一层：
+`contract/transcripts/<name>.json` 在 `Model` trait 边界录制（请求、流式片段、
+`ModelResponse`、usage），由 `ROOSTBOT_MODEL_MODE=replay` 选择 `TranscriptModel`。
+transcript 缺失或请求指纹（system / messages / tools / 采样参数）不匹配时直接失败，
+**不回退到网络**；录制用 `ROOSTBOT_MODEL_MODE=record`（见 ADR 0021 与 README
+「Deterministic replay」）。
+
 ## 5.5 TLS 后端与容器要求（reqwest 0.13）
 
 `async-openai 0.43` 依赖 `reqwest 0.13`，而 `reqwest/rustls` 在 0.13 里等于：

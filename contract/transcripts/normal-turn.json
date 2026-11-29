@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "name": "normal-turn",
+  "records": [
+    {
+      "request_digest": "307d8a82ed34312246bd0c3d1039132ee5a939240f40b1eaeba2f94764d34cba",
+      "request": {
+        "system": null,
+        "messages": [
+          {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "role": "user",
+            "content": "你好，介绍一下你自己",
+            "reasoning": null,
+            "tool_calls": [],
+            "tool_call_id": null,
+            "created_at": "1970-01-01T00:00:00Z"
+          }
+        ],
+        "tools": [],
+        "temperature": null,
+        "max_output_tokens": null
+      },
+      "pieces": [
+        {
+          "type": "text",
+          "text": "你好！我"
+        },
+        {
+          "type": "text",
+          "text": "是 ro"
+        },
+        {
+          "type": "text",
+          "text": "ostb"
+        },
+        {
+          "type": "text",
+          "text": "ot 的"
+        },
+        {
+          "type": "text",
+          "text": "测试回合"
+        },
+        {
+          "type": "text",
+          "text": "，回放内"
+        },
+        {
+          "type": "text",
+          "text": "容与网络"
+        },
+        {
+          "type": "text",
+          "text": "无关。"
+        }
+      ],
+      "response": {
+        "text": "你好！我是 roostbot 的测试回合，回放内容与网络无关。",
+        "reasoning": null,
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 120,
+          "output_tokens": 18,
+          "cache_read_tokens": 64,
+          "cache_write_tokens": 0,
+          "estimated": false,
+          "steps": 0,
+          "model_ms": 0
+        },
+        "finish_reason": "stop"
+      }
+    }
+  ]
+}

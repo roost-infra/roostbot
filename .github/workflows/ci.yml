@@ -28,6 +28,22 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --workspace --release
 
+  replay:
+    name: replay (transcripts, offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      # 离网、无密钥：普通回合 / 工具调用 / 审批中断三条链路由
+      # contract/transcripts/*.json 回放；缺失 transcript 直接失败，不回退到 provider。
+      - run: cargo test -p roostbot-providers --test transcript_replay
+        env:
+          ROOSTBOT_MODEL_MODE: replay
+          # 故意留空：证明回放层不需要任何 provider key。
+          ROOSTBOT_DEEPSEEK_API_KEY: ""
+
   contract:
     name: contract (routes / coverage)
     runs-on: ubuntu-latest

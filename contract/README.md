@@ -9,6 +9,7 @@
 | `implemented-routes.json` | 后端已实现的路由 | `cargo run -p roostbot-server -- --dump-routes` |
 | `coverage-budget.json` | 缺口数与是否强制（`enforced`） | 人工 |
 | `fixtures/*.json` | **前端期望的响应形状**（字段名 + 类型），`required` 段参与 CI | 人工，从 dsalpha 的 TS interface 手写，**不从后端生成** |
+| `transcripts/*.json` | `Model` trait 边界的录制回放：请求、流式片段、响应、usage（普通回合 / 工具调用 / 审批中断） | `ROOSTBOT_MODEL_MODE=record`，或 `regenerate_transcripts`（引擎行为 fixture） |
 
 `fixtures` 由 `apps/server/tests/shape_contract.rs` 校验：真实响应的 keys 必须
 ⊇ `required` 里的 keys（多字段允许），缺一个就红。`optional` 段记录 P2/P3 的

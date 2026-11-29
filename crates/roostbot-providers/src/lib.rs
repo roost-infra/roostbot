@@ -1,7 +1,11 @@
 //! 真实模型适配层。
 //!
 //! 目前只有 **OpenAI 兼容**一个 provider 家族（覆盖 DeepSeek / OpenRouter /
-//! xAI / Groq / Ollama / vLLM），外加测试用的 [`ReplayModel`]。
+//! xAI / Groq / Ollama / vLLM），外加测试/开发用的回放能力：
+//!
+//! - [`ReplayModel`]：回放 provider 原始 SSE fixture（测适配器映射）；
+//! - [`TranscriptModel`] / [`RecordingModel`]：回放/录制 `Model` trait 边界上的
+//!   请求、流式片段与响应（测完整回合；见 [`ModelMode`] 与 `ROOSTBOT_MODEL_MODE`）。
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -22,10 +26,11 @@
 //! 设计约束（见 `docs/contracts/model-layer.md`）：
 //! - 只用我们的 `ModelRequest` / `ModelResponse`，不把 SDK 类型泄漏给 loop；
 //! - usage / reasoning / 错误分类 / provider 专属字段这五件事在适配器里做完；
-//! - 测试全部走 fixture 回放，CI 不依赖网络与配额。
+//! - 测试全部走 fixture / transcript 回放，CI 不依赖网络与配额。
 
 mod openai;
 mod replay;
+mod transcript;
 
 use std::sync::Arc;
 
@@ -34,6 +39,12 @@ use roostbot_agent::model::{Model, ModelError};
 pub use openai::{OpenAiCompatConfig, OpenAiCompatModel};
 
 pub use replay::ReplayModel;
+
+pub use transcript::{
+    MODEL_MODE_ENV, ModelMode, RecordingModel, TRANSCRIPT_DIR_ENV, TRANSCRIPT_NAME_ENV,
+    TRANSCRIPT_VERSION, Transcript, TranscriptModel, TranscriptRecord, request_digest,
+    transcript_dir, transcript_name, transcript_path,
+};
 
 /// 关掉 provider 请求的**环境代理**的开关：`ROOSTBOT_PROVIDER_NO_PROXY=1`。
 ///

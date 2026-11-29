@@ -160,6 +160,44 @@ Any OpenAI-compatible endpoint. Development uses DeepSeek via
 `ROOSTBOT_MODELS_PATH` + `ROOSTBOT_DEEPSEEK_API_KEY`; the demo accepts
 `deepseek-chat` and `deepseek-reasoner`.
 
+### Deterministic replay
+
+Three canonical turns — a plain reply, a tool call, and an approval interrupt —
+are recorded at the `Model` trait boundary in `contract/transcripts/*.json`
+(request, streamed pieces, response, usage). CI replays them offline, with no
+API key:
+
+```bash
+just replay
+# = cargo test -p roostbot-providers --test transcript_replay
+```
+
+A missing transcript or a changed prompt/tool/sampling parameter fails the test;
+replay never falls back to the network. `ROOSTBOT_MODEL_MODE=replay` makes the
+model factory read transcripts instead of building a provider client;
+`ROOSTBOT_TRANSCRIPT_DIR` overrides the directory (default
+`contract/transcripts`). To record a live flow, start the server in record mode
+and pick a transcript name:
+
+```bash
+ROOSTBOT_MODEL_MODE=record \
+ROOSTBOT_TRANSCRIPT=my-flow \
+cargo run -p roostbot-server
+```
+
+Every model call appends to `contract/transcripts/my-flow.json`. Commit the
+file, then replay it with
+`ROOSTBOT_MODEL_MODE=replay ROOSTBOT_TRANSCRIPT=my-flow`. The three committed
+engine-behaviour fixtures can be regenerated without any network access:
+
+```bash
+just record-transcripts
+# = cargo test -p roostbot-providers --test transcript_replay \
+#     regenerate_transcripts -- --ignored
+```
+
+See `docs/adr/0021-transcript-replay.md`.
+
 ## Architecture
 
 ```

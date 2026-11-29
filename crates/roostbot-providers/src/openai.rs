@@ -181,7 +181,11 @@ impl OpenAiCompatModel {
     }
 }
 
-fn to_sdk_message(message: &Message) -> Value {
+/// 把我们的消息映射成 chat-completions 的 wire 形状。
+///
+/// `pub(crate)`：transcript 的请求指纹也用它，保证"回放匹配的字节"与
+/// "真正发给 provider 的字节"同源（与 `PrefixDiag` 用 `wire_content` 同理）。
+pub(crate) fn to_sdk_message(message: &Message) -> Value {
     match message.role {
         Role::System => json!({"role": "system", "content": message.content}),
         // 无图 → 字符串（与加图片之前逐字节相同）；有图 → content parts。
