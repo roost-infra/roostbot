@@ -51,6 +51,10 @@ pub struct StreamConfig {
     pub first_snapshot_wait: Duration,
     /// 单条连接的合并刷出间隔。
     pub flush_interval: Duration,
+    /// 单帧写 socket 的预算：超时说明写缓冲满，**丢这一帧**而不是阻塞会话
+    /// （latest-wins：下一轮刷出的是更新的值）。慢客户端不应该拖住心跳 / 上行
+    /// 消息的处理，更不应该占着一整个任务无限等。
+    pub write_timeout: Duration,
     /// 心跳间隔。
     pub heartbeat: Duration,
     /// 客户端静默多久后关闭（应大于心跳间隔的两倍）。
@@ -70,6 +74,7 @@ impl Default for StreamConfig {
             broadcast_capacity: 2048,
             first_snapshot_wait: Duration::from_millis(800),
             flush_interval: Duration::from_millis(100),
+            write_timeout: Duration::from_secs(1),
             heartbeat: Duration::from_secs(20),
             client_timeout: Duration::from_secs(60),
         }
@@ -176,6 +181,9 @@ mod tests {
         assert!(config.lease_ttl > config.poll_interval);
         assert!(config.client_timeout > config.heartbeat * 2);
         assert!(config.shards > 0);
+        // 写预算要大于 0，又必须比心跳短：客户端连一帧都收不下时，靠心跳/超时收口。
+        assert!(config.write_timeout > Duration::ZERO);
+        assert!(config.write_timeout < config.heartbeat);
     }
 
     #[test]

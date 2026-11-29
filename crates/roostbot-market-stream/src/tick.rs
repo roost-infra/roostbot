@@ -98,6 +98,9 @@ impl MarketSnapshot {
     }
 
     /// 一行快照变成 tick（价格缺失时不发：`null` 不是行情）。
+    ///
+    /// OHLC / 成交量 / 成交额**与首帧同一来源、同一时刻**，源没有就是 `null`，
+    /// 不补 0；VWAP 见 [`MarketSnapshot::vwap`]。
     #[must_use]
     pub fn to_tick(&self, seq: u64, now_ms: i64) -> Option<Tick> {
         Some(Tick {
@@ -107,21 +110,51 @@ impl MarketSnapshot {
             change: self.change,
             change_pct: self.change_pct,
             previous_close: self.previous_close,
+            open: self.open,
+            high: self.high,
+            low: self.low,
+            volume: self.volume,
+            amount: self.amount,
+            vwap: self.vwap(),
             bids: self.bids.clone(),
             asks: self.asks.clone(),
             ts: now_ms,
             seq,
         })
     }
+
+    /// 均价（VWAP）＝成交额 ÷ 成交量，**只在单位对得上时才给**。
+    ///
+    /// 美股 / 港股的 `volume` 是股、`amount` 是币，两者相除就是每股均价；
+    /// A 股的 `volume` 是手（1 手 = 100 股），相除会得到一个放大 100 倍的
+    /// "每手均价"——宁可不给（`null`），也不发一个口径不对的数。指数/备源
+    /// 缺 amount 时同样是 `null`。
+    #[must_use]
+    fn vwap(&self) -> Option<f64> {
+        if !matches!(self.market.as_str(), "us" | "hk") {
+            return None;
+        }
+        let amount = self.amount?;
+        let volume = self.volume?;
+        if !(amount.is_finite() && amount > 0.0) || volume <= 0 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let vwap = amount / volume as f64;
+        vwap.is_finite().then_some(vwap)
+    }
 }
 
 /// 一条增量 tick。
 ///
 /// 契约字段是 `{symbol, market, price, change_pct, ts, seq}`；另外带
-/// `change` / `previous_close`（前端报头的涨跌额与涨跌色）和 `bids` / `asks`
-/// （五档，源没有就是 `null`）。不含 open/high/low/volume：那些在首帧
-/// `snapshot` 里，tick 只动现价与涨跌，季度成交量的口径还没对齐（见设计文档
-/// "已知限制"）。
+/// `change` / `previous_close`（前端报头的涨跌额与涨跌色）、当日 OHLC /
+/// 成交量 / 成交额 / VWAP（与首帧 `snapshot` 同源，源没有就是 `null`）和
+/// `bids` / `asks`（五档，源没有就是 `null`）。
+///
+/// **tick 也带当日累计量**：行情源给的是"当前快照"，不是逐笔；把这些字段
+/// 带上，前端一次 tick 就能更新报头，不必依赖首帧是否到过（重连 / 追订时
+/// 首帧可能只有占位行）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tick {
     /// 标的。
@@ -136,6 +169,27 @@ pub struct Tick {
     pub change_pct: Option<f64>,
     /// 昨收。
     pub previous_close: Option<f64>,
+    /// 今开；源没有时 `null`。
+    ///
+    /// 新增字段一律 `serde(default)`：滚动发布时旧写入方的 payload 没有它们，
+    /// 新节点必须还能解出来（tick 是 at-most-once，不值得为此丢弃）。
+    #[serde(default)]
+    pub open: Option<f64>,
+    /// 最高。
+    #[serde(default)]
+    pub high: Option<f64>,
+    /// 最低。
+    #[serde(default)]
+    pub low: Option<f64>,
+    /// 当日成交量（A 股手 / 美股 / 港股股，与 HTTP 面口径一致）。
+    #[serde(default)]
+    pub volume: Option<i64>,
+    /// 当日成交额。
+    #[serde(default)]
+    pub amount: Option<f64>,
+    /// 均价（VWAP，`amount / volume`）；单位对不上（A 股手）或缺字段时 `null`。
+    #[serde(default)]
+    pub vwap: Option<f64>,
     /// 五档买盘。
     pub bids: Option<Value>,
     /// 五档卖盘。
@@ -254,6 +308,7 @@ mod tests {
             "high": 191.0,
             "low": 189.1,
             "volume": 1234,
+            "amount": 234460.0,
             "source": "eastmoney",
             "as_of": 1_700_000_000_000i64,
             "bids": [{ "price": 190.49, "volume": 3 }],
@@ -285,6 +340,53 @@ mod tests {
     }
 
     #[test]
+    fn tick_carries_the_day_figures_scaled_to_shares() {
+        // 美股：volume 是股、amount 是美元，VWAP = amount / volume。
+        let tick = MarketSnapshot::from_row(&row(), "AAPL")
+            .to_tick(1, 0)
+            .expect("有价格");
+        assert_eq!(tick.open, Some(189.9));
+        assert_eq!(tick.high, Some(191.0));
+        assert_eq!(tick.low, Some(189.1));
+        assert_eq!(tick.volume, Some(1234));
+        assert_eq!(tick.amount, Some(234_460.0));
+        assert!((tick.vwap.expect("美股有 VWAP") - 190.0).abs() < 1e-9);
+
+        // A 股：volume 是手，amount / volume 会放大 100 倍——宁可不给。
+        let mut a_share = MarketSnapshot::from_row(&row(), "600519");
+        a_share.market = "cn".to_owned();
+        assert_eq!(a_share.to_tick(1, 0).expect("有价格").vwap, None);
+
+        // 源没有 amount：OHLC 照发，VWAP 是 null（不拿 price 冒充均价）。
+        let mut sparse = MarketSnapshot::from_row(&row(), "AAPL");
+        sparse.amount = None;
+        let tick = sparse.to_tick(1, 0).expect("有价格");
+        assert_eq!(tick.volume, Some(1234));
+        assert_eq!(tick.amount, None);
+        assert_eq!(tick.vwap, None);
+    }
+
+    #[test]
+    fn old_payloads_without_day_figures_still_decode() {
+        // 滚动发布：旧写入方（没有 OHLC/量额）的 tick 新节点必须能读。
+        let legacy = json!({
+            "symbol": "AAPL",
+            "market": "us",
+            "price": 190.5,
+            "change": 1.2,
+            "change_pct": 0.63,
+            "previous_close": 189.3,
+            "bids": null,
+            "asks": null,
+            "ts": 42,
+            "seq": 9,
+        });
+        let tick: Tick = serde_json::from_value(legacy).expect("旧 payload 仍可解码");
+        assert_eq!(tick.open, None);
+        assert_eq!(tick.vwap, None);
+    }
+
+    #[test]
     fn snapshot_frame_is_full_and_tick_frame_is_typed() {
         let snapshot = MarketSnapshot::from_row(&row(), "AAPL");
         let frame: Value =
@@ -301,6 +403,12 @@ mod tests {
             change: Some(1.2),
             change_pct: Some(0.63),
             previous_close: Some(189.3),
+            open: Some(189.9),
+            high: Some(191.0),
+            low: Some(189.1),
+            volume: Some(1234),
+            amount: Some(234_460.0),
+            vwap: Some(190.0),
             bids: None,
             asks: None,
             ts: 42,
@@ -311,6 +419,9 @@ mod tests {
         assert_eq!(frame["symbol"], "AAPL");
         assert_eq!(frame["change_pct"], 0.63);
         assert_eq!(frame["seq"], 9);
+        assert_eq!(frame["open"], 189.9);
+        assert_eq!(frame["volume"], 1234);
+        assert_eq!(frame["vwap"], 190.0);
     }
 
     #[test]
