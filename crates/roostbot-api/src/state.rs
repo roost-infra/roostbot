@@ -12,16 +12,16 @@ use roostbot_sandbox::DesktopRuntime;
 use roostbot_store::{
     ApprovalStore, ArtifactStore, AutomationStore, BlobStore, BotMarketStore, BotStore,
     ChartAnnotationStore, CodeReviewStore, ComputerStore, DesktopSessionStore, DiskMemoryStore,
-    InboxStore, IntegrationStore, LocalBlobStore, MarketStore, McpSnapshotStore, McpStore,
-    MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore,
+    InboxStore, InsightStore, IntegrationStore, LocalBlobStore, MarketStore, McpSnapshotStore,
+    McpStore, MemoryApprovalStore, MemoryArtifactStore, MemoryAutomationStore, MemoryBotMarketStore,
     MemoryBotStore, MemoryChartAnnotationStore, MemoryCodeReviewStore, MemoryComputerStore,
-    MemoryDesktopSessionStore, MemoryInboxStore, MemoryIntegrationStore, MemoryMarketStore,
-    MemoryMcpSnapshotStore, MemoryMcpStore, MemoryOrderStore, MemoryPluginStore,
-    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore,
-    MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore,
-    MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore, OrderStore, PgApprovalStore,
-    PgArtifactStore, PgAutomationStore, PgBotMarketStore, PgBotStore, PgChartAnnotationStore,
-    PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore, PgInboxStore, PgIntegrationStore,
+    MemoryDesktopSessionStore, MemoryInboxStore, MemoryInsightStore, MemoryIntegrationStore,
+    MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryOrderStore, MemoryPluginStore,
+    MemoryShareLinkStore, MemorySkillStore, MemoryStore, MemorySubAgentStore, MemoryThreadMetaStore,
+    MemoryThreadStore, MemoryUserCenterStore, MemoryUserMcpStore, MemoryUserStore,
+    MemoryWorkspaceFilesStore, MemoryWorkspaceStore, OrderStore, PgApprovalStore, PgArtifactStore,
+    PgAutomationStore, PgBotMarketStore, PgBotStore, PgChartAnnotationStore, PgCodeReviewStore,
+    PgComputerStore, PgDesktopSessionStore, PgInboxStore, PgInsightStore, PgIntegrationStore,
     PgMarketStore, PgMcpSnapshotStore, PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore,
     PgSkillStore, PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore,
     PgUserMcpStore, PgUserStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
@@ -133,6 +133,8 @@ pub struct Stores {
     /// 与 `thread` 分开放：历史真相在 items，收件箱只是"还没进入历史"的暂存，
     /// 两者的生命周期与清理规则不同（收件箱行会被取消 / 消费掉）。
     pub inbox: Arc<dyn InboxStore>,
+    /// 每日市场洞察（#202）：按用户缓存当日生成结果，幂等键在唯一索引上。
+    pub insight: Arc<dyn InsightStore>,
 }
 
 impl Stores {
@@ -173,6 +175,7 @@ impl Stores {
                 chart_annotations: Arc::new(PgChartAnnotationStore::new(pool.clone())),
                 subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
+                insight: Arc::new(PgInsightStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -202,6 +205,7 @@ impl Stores {
                 chart_annotations: Arc::new(MemoryChartAnnotationStore::new()),
                 subagent: Arc::new(MemorySubAgentStore::new()),
                 inbox: Arc::new(MemoryInboxStore::new()),
+                insight: Arc::new(MemoryInsightStore::new()),
             },
         }
     }
@@ -408,6 +412,7 @@ pub struct AppStateBuilder {
     files_meta: Option<Arc<dyn WorkspaceFilesStore>>,
     chart_annotations: Option<Arc<dyn ChartAnnotationStore>>,
     subagent: Option<Arc<dyn SubAgentStore>>,
+    insight: Option<Arc<dyn InsightStore>>,
     /// 三态：默认 disabled（no-op），server/worker 用 `with_telemetry` 注入。
     telemetry: roostbot_telemetry::Telemetry,
 }
@@ -485,6 +490,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_user_center_store(mut self, store: Arc<dyn UserCenterStore>) -> Self {
         self.user_center = Some(store);
+        self
+    }
+
+    /// 显式注入洞察存储（测试用内存实现）。
+    #[must_use]
+    pub fn with_insight_store(mut self, store: Arc<dyn InsightStore>) -> Self {
+        self.insight = Some(store);
         self
     }
 
@@ -852,6 +864,9 @@ impl AppStateBuilder {
         if let Some(store) = self.subagent {
             stores.subagent = store;
         }
+        if let Some(store) = self.insight {
+            stores.insight = store;
+        }
 
         // 桌面跟随沙箱来源：生产（FromEnv）按同一份配置构造，测试注入的 provider
         // 不会偷偷读环境变量。判定要在 `self.sandbox` 被移走之前做。
@@ -1114,6 +1129,7 @@ impl AppState {
             workspace_blobs: None,
             secrets: None,
             subagent: None,
+            insight: None,
             sandbox: SandboxChoice::FromEnv,
             desktop: DesktopChoice::FollowSandbox,
             browser: BrowserChoice::FromEnv,

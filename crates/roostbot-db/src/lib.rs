@@ -29,6 +29,7 @@ pub use repo::computers::{
 pub use repo::desktop_sessions::{DesktopSessionRepo, DesktopSessionRow, NewDesktopSessionRow};
 pub use repo::dm::{DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow};
 pub use repo::inbox::{InboxRepo, InboxRow, NewInboxRow};
+pub use repo::insights::{ClaimOutcome, InsightCompletion, InsightRepo, InsightRow};
 pub use repo::integrations::{IntegrationAccountRow, IntegrationRepo, NewIntegrationAccountRow};
 pub use repo::items::ItemRepo;
 pub use repo::jobs::{Job, JobRepo};

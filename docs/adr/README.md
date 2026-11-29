@@ -40,6 +40,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0037 | 对话分叉 / 回溯（fork / rewind）（#195） | `agent/remote-195-mx1xgdtg` | 待合入 |
 
 
+
 ### 2026-11-29 撞号清理
 
 - `0019` 曾有四份 ADR 同时占号（`ashare-dashboard-p0` / `turn-ledger-failure-semantics` /
