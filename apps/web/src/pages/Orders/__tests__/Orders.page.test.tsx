@@ -37,6 +37,10 @@ const MOOMOO: Brokerage = {
 // The page reads the same catalog the Plugins page does to tell "no orders
 // yet" from "no broker to place one", so both halves of that answer are
 // fixtures here.
+// `useHasConnectedBrokerage` asks the features read before the catalog; with
+// no flag loaded it fails closed and every empty ledger said "no broker".
+vi.mock('@/hooks/useFeatures', () => ({ useFeatureEnabled: () => true }));
+
 let catalogServers: CatalogServer[] = [];
 
 // Mocked at the module, not the barrel: the broker check imports these clients

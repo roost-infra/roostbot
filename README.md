@@ -196,7 +196,7 @@ just record-transcripts
 #     regenerate_transcripts -- --ignored
 ```
 
-See `docs/adr/0021-transcript-replay.md`.
+See `docs/adr/0028-transcript-replay.md`.
 
 ## Architecture
 

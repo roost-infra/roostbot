@@ -8,8 +8,9 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 2. **开新 ADR 之前必须做两件事**：
    - `git ls-tree --name-only origin/main docs/adr/ | sort | tail -3` 看主分支最大号；
    - 在这个文件的「占号表」里加一行（连同 PR 一起提交），并核对表里没有别人占着同一个号。
-   只看 main 的最大号不够：并行分支上可能已经有人占了下一个号，这正是 0019 撞号的原因。
+   只看 main 的最大号不够：并行分支上可能已经有人占了下一个号，这正是 0019 / 0021 撞号的原因。
 3. **撞号时后来者改号**，不重排已合入的号。占号表就是用来在开 PR 时发现撞号的。
+   （唯一的一次追溯清理见下方「2026-11-29 撞号清理」；之后不再重排。）
 4. **号不复用、不回收。** 被否决/被取代的 ADR 保留号，只改状态（`否决` / `superseded by 00NN`）。
 5. 补充说明不改号：想补充一个已合入的 ADR，就在那份文件里加一节，或新开一个带 `supersedes` 的号。
 
@@ -19,15 +20,26 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 
 | 号 | 标题 | 分支 / PR | 状态 |
 |---|---|---|---|
-| 0019 | A 股看盘 P0 的跨端契约（#104） | `docs/p0-cross-team-contract` / #112 | 待合入 |
-| 0020 | 知识库 Vault P0 的跨端契约（#107） | `docs/p0-cross-team-contract` / #112 | 待合入 |
-| 0021 | PTC 控制面 RPC 走主 HTTP 路由回连（#105） | `feat/ptc-remote-rpc-callback` | 待合入 |
-| 0022 | 父 run park 在子 run 终态（#81） | `feat/81-park-parent-run` | 待合入 |
-| 0023 | thread retry：新回合续跑 + retry 帧（#122） | `feat/122-thread-retry` | 待合入 |
-| 0024 | 网关是授权与密钥的权威，不进数据面（#126） | `feat/126-gateway` | 待合入 |
+| 0019 | A 股看盘 P0 的跨端契约（#104） | `docs/p0-cross-team-contract` / #112 | 已合入 |
+| 0020 | 知识库 Vault P0 的跨端契约（#107） | `docs/p0-cross-team-contract` / #112 | 已合入 |
+| 0021 | PTC 控制面 RPC 走主 HTTP 路由回连（#105） | `feat/ptc-remote-rpc-callback` / #119 | 已合入 |
+| 0022 | 父 run park 在子 run 终态（#81） | `feat/81-park-parent-run` | 已合入 |
+| 0023 | thread retry：新回合续跑 + retry 帧（#122） | `feat/122-thread-retry` | 已合入 |
+| 0024 | 网关是授权与密钥的权威，不进数据面（#126） | `feat/126-gateway` | 已合入 |
+| 0025 | 回合账本的失败语义（intent / effect / outcome）（#106） | — / #106 | 已合入（原 0019） |
+| 0026 | 运行中的机器现场读磁盘，桌面状态跟 computeruse 走（#100） | — / #100 | 已合入（原 0019） |
+| 0027 | 平台技能物化到工作区，清单记在 `.roostbot/skills-manifest.json`（#91） | — / #108 | 已合入（原 0019） |
+| 0028 | 在 `Model` trait 边界录制 transcript 做确定性回放（#80） | — / #125 | 已合入（原 0021） |
 
-上面提到 `0019` 撞号：`docs/adr/0019-ashare-dashboard-p0.md` 与 Beck 的
-`0019-ptc-remote-rpc.md` 同时占了 0019；按本规则后来者（PTC）改为 0021。
+### 2026-11-29 撞号清理
 
-历史遗留：`0016` 有两个（`0016-plugin-fan-out.md`、`0016-subagent-runtime.md`），
-发生在本规则之前，**不追溯改号**，引用时写全文件名消歧。
+- `0019` 曾有四份 ADR 同时占号（`ashare-dashboard-p0` / `turn-ledger-failure-semantics` /
+  `computer-disk-and-desktop` / `platform-skill-materialization`）。按**合入先后保留最早**：
+  `ashare-dashboard-p0`（#112，01:25）留在 0019，其余三份按合入顺序改为 0025 / 0026 / 0027。
+- `0021` 曾有两份（`ptc-remote-rpc` / `transcript-replay`）：保留先合入的 `ptc-remote-rpc`，
+  `transcript-replay` 改为 0028。
+- 本次只清理重复号，不重排单一号段；正文互引与标题一并改到新号。
+
+历史遗留：`0014`、`0016` 各有两个（`0014-command-handoff` / `0014-computers-are-first-class`、
+`0016-plugin-fan-out` / `0016-subagent-runtime`），发生在本规则之前，**不追溯改号**，
+引用时写全文件名消歧。

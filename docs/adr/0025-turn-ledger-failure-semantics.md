@@ -1,4 +1,4 @@
-# ADR 0019：回合账本的失败语义（intent / effect / outcome）
+# ADR 0025：回合账本的失败语义（intent / effect / outcome）
 
 - 状态：**提议（Proposed）。本 ADR 只定语义，不改实现。**
 - 日期：2026-11-28

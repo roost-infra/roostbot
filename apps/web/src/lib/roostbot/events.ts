@@ -300,3 +300,33 @@ export function errorEvent(message: string): FrontendEvent {
     event: 'error', error: message, message, content: message, agent: 'main',
   };
 }
+
+/**
+ * 可重试失败的恢复建议（ADR 0023 的 `retry` 帧）。
+ *
+ * `processStreamEvent` 的 retry 分支读 `auto_retry` / `retry_count` /
+ * `max_retries` / `recovery`，`readRetryNotice` 决定下一次尝试是 `POST /retry`
+ * 还是原样重发；`run_id` 让失败后仍能定位这次尝试。
+ */
+export function retryNotice(fields: {
+  runId: string;
+  errorType?: string;
+  message: string;
+  autoRetry: boolean;
+  retryCount?: number;
+  maxRetries?: number;
+  recovery: string;
+}): FrontendEvent {
+  return {
+    event: 'retry',
+    run_id: fields.runId,
+    error_type: fields.errorType,
+    message: fields.message,
+    error: fields.message,
+    auto_retry: fields.autoRetry,
+    retry_count: fields.retryCount,
+    max_retries: fields.maxRetries,
+    recovery: fields.recovery,
+    agent: 'main',
+  };
+}

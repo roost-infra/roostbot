@@ -32,7 +32,7 @@ import {
   replayThreadHistory,
   fetchThreadTurns,
   sendChatMessageStream,
-  sendHitlResponse,
+  sendApprovalAnswer,
 } from '../../utils/api';
 import { useChatMessages } from '../useChatMessages';
 import type { AssistantMessage } from '@/types/chat';
@@ -40,7 +40,7 @@ import type { AssistantMessage } from '@/types/chat';
 const mockStatus = getWorkflowStatus as Mock;
 const mockReplay = replayThreadHistory as Mock;
 const mockSend = sendChatMessageStream as Mock;
-const mockSendHitl = sendHitlResponse as Mock;
+const mockAnswer = sendApprovalAnswer as Mock;
 const mockTurns = fetchThreadTurns as Mock;
 
 const INTERRUPT_ID = 'int-order-keyed';
@@ -58,9 +58,10 @@ const mixedInterrupt = {
       args: { code: 'US.AAPL', side: 'BUY', qty: '1' },
       tool_call_id: 'call-aapl',
       attempt_id: 'attempt-aapl',
+      approval_id: 'appr-aapl',
       order: ORDER,
     },
-    { name: 'mcp__moomoo__quote_stock_quote', args: { code: 'US.MSFT' } },
+    { name: 'mcp__moomoo__quote_stock_quote', args: { code: 'US.MSFT' }, approval_id: 'appr-msft' },
   ],
 };
 
@@ -76,8 +77,8 @@ describe('useChatMessages: answering an interrupt that keyed an order', () => {
     mockReplay.mockReset();
     mockReplay.mockResolvedValue(undefined);
     mockSend.mockReset();
-    mockSendHitl.mockReset();
-    mockSendHitl.mockResolvedValue({ disconnected: false, aborted: false });
+    mockAnswer.mockReset();
+    mockAnswer.mockResolvedValue({ disconnected: false, aborted: false });
     mockTurns.mockReset();
     mockTurns.mockResolvedValue({ turns: [], retry_checkpoint_id: null });
     mockStatus.mockReset();
@@ -89,7 +90,11 @@ describe('useChatMessages: answering an interrupt that keyed an order', () => {
     });
   });
 
-  it('sends the keyed verdict by attempt id and the whole batch positionally', async () => {
+  // An order approval is answered like any other row: `POST
+  // /approvals/{id}/answer` names the approval, which the server keys to the
+  // attempt it raised for. The old batch body (`order_decisions` by attempt id)
+  // is not sent at all.
+  it('answers the keyed order by its own approval id, separately from the call beside it', async () => {
     const { result } = renderHookWithProviders(() => useChatMessages('ws-x', 'th-x'));
     await waitFor(() => expect(mockReplay).toHaveBeenCalled());
     await settleMountEffect();
@@ -102,36 +107,33 @@ describe('useChatMessages: answering an interrupt that keyed an order', () => {
       .sort((a, b) => a[1].actionIndex - b[1].actionIndex);
 
     // The card is what carries the attempt to the click, which is the whole
-    // chain this locks: interrupt to card to resume.
+    // chain this locks: interrupt to card to request.
     expect(order[1].attemptId).toBe('attempt-aapl');
     expect(order[1].order?.mode).toBe('live');
-    expect(quote[1].attemptId).toBeUndefined();
+    expect(order[1].approvalId).toBe('appr-aapl');
+    expect(quote[1].approvalId).toBe('appr-msft');
 
     await act(async () => {
       result.current.handleRejectToolCall(
-        quote[0], INTERRUPT_ID,
+        quote[1].approvalId!, INTERRUPT_ID,
         { index: quote[1].actionIndex, count: quote[1].actionCount },
         'not now', quote[1].attemptId,
       );
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(mockSendHitl).not.toHaveBeenCalled();
+    expect(mockAnswer).toHaveBeenCalledTimes(1);
+    expect(mockAnswer.mock.calls[0].slice(0, 3)).toEqual(['appr-msft', 'deny', 'not now']);
 
     await act(async () => {
       result.current.handleApproveToolCall(
-        order[0], INTERRUPT_ID,
+        order[1].approvalId!, INTERRUPT_ID,
         { index: order[1].actionIndex, count: order[1].actionCount },
         order[1].attemptId,
       );
       await new Promise((r) => setTimeout(r, 0));
     });
 
-    await waitFor(() => expect(mockSendHitl).toHaveBeenCalledTimes(1));
-    expect(mockSendHitl.mock.calls[0][0]).toEqual({
-      [INTERRUPT_ID]: {
-        decisions: [{ type: 'approve' }, { type: 'reject', message: 'not now' }],
-        order_decisions: { 'attempt-aapl': { type: 'approve' } },
-      },
-    });
+    await waitFor(() => expect(mockAnswer).toHaveBeenCalledTimes(2));
+    expect(mockAnswer.mock.calls[1].slice(0, 2)).toEqual(['appr-aapl', 'approve']);
   });
 });

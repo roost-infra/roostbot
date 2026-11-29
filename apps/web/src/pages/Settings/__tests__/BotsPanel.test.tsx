@@ -195,10 +195,10 @@ describe('BotsPanel writes', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit Macro analyst' }));
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Macro strategist' } });
-    // The approval is stored and shown for now; the dialog says so.
-    expect(screen.getByText(/v1 does not auto-approve/)).toBeInTheDocument();
-    // Memory scopes are stored for a later version, and the form says so.
-    expect(screen.getByText(/does not enforce memory scopes/)).toBeInTheDocument();
+    // Approval is enforced now, and the form says what the current level does.
+    expect(screen.getByText(/Every turn asks before guarded tools/)).toBeInTheDocument();
+    // Memory scopes are mounted per turn, and the form says so.
+    expect(screen.getByText(/Only the checked memory layers/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     // persona/model/approval are versioned server-side: a rename alone must not

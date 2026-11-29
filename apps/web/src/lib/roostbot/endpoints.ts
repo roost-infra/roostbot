@@ -17,6 +17,8 @@ export const paths = {
   messages: (threadId: string) => `/api/v1/threads/${threadId}/messages`,
   /** GET：某次 run 的帧（SSE，`?after=` 或 `Last-Event-ID` 续传）。 */
   events: (threadId: string) => `/api/v1/threads/${threadId}/events`,
+  /** POST：重跑线程最新一个失败 run 的那次对话；202 + `Content-Location: /api/v1/runs/{id}`。 */
+  retry: (threadId: string) => `/api/v1/threads/${threadId}/retry`,
   /** POST：打断当前回合。 */
   interrupt: (threadId: string, turnId: string) =>
     `/api/v1/threads/${threadId}/turns/${turnId}/interrupt`,

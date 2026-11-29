@@ -33,36 +33,72 @@ import { cancelWorkflow, sendChatMessageStream, parseThreadIdFromContentLocation
 
 const mockPost = api.post as Mock;
 
+/** The page `latestTurnId` reads: one item, naming the thread's newest turn. */
+function historyPage(turnId: string | null) {
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    json: async () => ({ items: turnId ? [{ turn_id: turnId }] : [] }),
+  };
+}
+
 describe('cancelWorkflow', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('throws when threadId is falsy', async () => {
     await expect(cancelWorkflow('')).rejects.toThrow('Thread ID is required');
   });
 
-  it('POSTs to /threads/{id}/cancel and returns response data', async () => {
-    mockPost.mockResolvedValue({ data: { success: true } });
+  it("POSTs the interrupt for the thread's newest turn and reports the stop", async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(historyPage('turn-1')));
+    mockPost.mockResolvedValue({ data: { state: 'cancelling', run_id: 'run-9' } });
+
     const result = await cancelWorkflow('t-1');
+
     // Bounded by a 5s timeout so a network-level hang can't block the stop retries.
-    // No runId → no run_id query param (backend falls back to latest active run).
-    expect(mockPost).toHaveBeenCalledWith('/api/v1/threads/t-1/cancel', undefined, {
-      timeout: 5000,
-      params: undefined,
+    expect(mockPost).toHaveBeenCalledWith(
+      '/api/v1/threads/t-1/turns/turn-1/interrupt',
+      undefined,
+      { timeout: 5000 },
+    );
+    expect(result).toMatchObject({
+      cancelled: true,
+      thread_id: 't-1',
+      message: 'cancelling run-9',
+      returned_steers: [],
     });
-    expect(result).toEqual({ success: true });
   });
 
-  it('targets a specific run via the run_id query param when given a runId', async () => {
-    mockPost.mockResolvedValue({ data: { success: true } });
-    // Pinning the run prevents a slow/retried cancel from hard-cancelling a
-    // newer turn the user started after the stopped one tore down.
-    await cancelWorkflow('t-1', 'run-9');
-    expect(mockPost).toHaveBeenCalledWith('/api/v1/threads/t-1/cancel', undefined, {
-      timeout: 5000,
-      params: { run_id: 'run-9' },
-    });
+  it('stops the turn that owns the run a caller names, and says so when another run was stopped', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(historyPage('turn-1')));
+    // The server names the run the turn's interrupt actually stopped; a caller
+    // that meant a different one must not read that as its own stop.
+    mockPost.mockResolvedValue({ data: { state: 'cancelling', run_id: 'run-8' } });
+
+    const result = await cancelWorkflow('t-1', 'run-9');
+
+    expect(mockPost).toHaveBeenCalledWith(
+      '/api/v1/threads/t-1/turns/turn-1/interrupt',
+      undefined,
+      { timeout: 5000 },
+    );
+    expect(result).toMatchObject({ cancelled: true, message: 'cancelling run-8 (asked to stop run-9)' });
+  });
+
+  it('stops nothing, and asks for nothing, on a thread that never ran', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(historyPage(null)));
+
+    const result = await cancelWorkflow('t-1');
+
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ cancelled: false, state: 'no_active_run', thread_id: 't-1' });
   });
 });
 
@@ -85,18 +121,26 @@ describe('sendChatMessageStream — AbortError handling', () => {
     global.fetch = originalFetch;
   });
 
+  // A send is two requests on our backend: the POST is accepted with the run's
+  // location, then the stream is read from GET …/events. `read` is the stream.
+  function acceptedThen(read: () => Promise<never>) {
+    return vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 202,
+        headers: new Headers({ 'Content-Location': '/api/v1/runs/run-9' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        body: { getReader: () => ({ read }) },
+      });
+  }
+
   it('returns { aborted: true } when the reader is aborted (no throw)', async () => {
     const abortErr = new DOMException('aborted', 'AbortError');
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      body: {
-        getReader: () => ({
-          read: vi.fn().mockRejectedValue(abortErr),
-        }),
-      },
-    }) as unknown as typeof fetch;
+    global.fetch = acceptedThen(vi.fn().mockRejectedValue(abortErr)) as unknown as typeof fetch;
 
     const controller = new AbortController();
     const result = await sendChatMessageStream(
@@ -120,16 +164,7 @@ describe('sendChatMessageStream — AbortError handling', () => {
 
   it('still rethrows non-abort stream errors', async () => {
     const boom = new Error('kaboom');
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      body: {
-        getReader: () => ({
-          read: vi.fn().mockRejectedValue(boom),
-        }),
-      },
-    }) as unknown as typeof fetch;
+    global.fetch = acceptedThen(vi.fn().mockRejectedValue(boom)) as unknown as typeof fetch;
 
     await expect(
       sendChatMessageStream('hi', 'ws-1', 't-1', { onEvent: () => {} }),

@@ -1,4 +1,4 @@
-# ADR 0019：平台技能物化到工作区，清单记在 `.roostbot/skills-manifest.json`
+# ADR 0027：平台技能物化到工作区，清单记在 `.roostbot/skills-manifest.json`
 
 - 状态：**已采纳（S1 / #91）**
 - 日期：2026-11-28
