@@ -289,6 +289,14 @@ impl SubAgentStore for PgSubAgentStore {
             };
             // `summary` 与断点里的 `report` 一起清：它们是**上一回合**的收口事实。
             // 不清的话，这一回合没主动 `report_to` 时会继续把上一回合的结论当本回合的。
+            //
+            // 两条语句在**同一个事务**里：登记行已经变成 `running`、断点却还留着上一回合
+            // 的报告，就是一个"新回合已经开跑、父代理念到的却是旧结论"的中间态。要么
+            // 一起生效，要么一起回滚。
+            let mut tx = match self.pool.begin().await {
+                Ok(tx) => tx,
+                Err(err) => return Err(SubAgentStoreError::Store(db_error(&err))),
+            };
             let updated = sqlx::query(
                 "update subagents set status = 'running', slot = $2, run_id = $3, \
                  turn_id = $4, summary = null, updated_at = now() \
@@ -298,7 +306,7 @@ impl SubAgentStore for PgSubAgentStore {
             .bind(i32::try_from(slot).unwrap_or(i32::MAX))
             .bind(run_id.as_uuid())
             .bind(turn_id.as_uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
             match updated {
                 Ok(result) if result.rows_affected() > 0 => {
@@ -310,10 +318,13 @@ impl SubAgentStore for PgSubAgentStore {
                          where name = $1",
                     )
                     .bind(name)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     {
-                        tracing::warn!(name, error = %err, "清上一回合的子代理报告失败");
+                        return Err(SubAgentStoreError::Store(db_error(&err)));
+                    }
+                    if let Err(err) = tx.commit().await {
+                        return Err(SubAgentStoreError::Store(db_error(&err)));
                     }
                     return self
                         .load_row(name)
@@ -321,7 +332,7 @@ impl SubAgentStore for PgSubAgentStore {
                         .map_err(SubAgentStoreError::Store)?
                         .ok_or_else(|| SubAgentStoreError::NotFound(name.to_owned()));
                 }
-                // 行被并发改成了 running：按"仍在跑"回答。
+                // 行被并发改成了 running：按"仍在跑"回答（事务回滚，什么都没改）。
                 Ok(_) => return Err(SubAgentStoreError::Running(name.to_owned())),
                 Err(err) if unique_violation(&err) => {}
                 Err(err) => return Err(SubAgentStoreError::Store(db_error(&err))),
