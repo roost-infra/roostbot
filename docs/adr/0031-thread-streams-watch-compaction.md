@@ -35,9 +35,13 @@ issue #203 要求补齐旧前端仍在调用的线程流 / watch / offload / sum
   用一次 `ThreadStore::append_compaction` 批量写。item id = sha256(thread, run,
   kind, 历史尾部) 的前 16 字节，并发重复请求落到同一主键，幂等由 `items`
   主键保证。写入事务先 `select … for update` 锁 `threads` 行（所有 item 写入都
-  在同一行上分配 `next_seq`），再确认没有 running run、最新 run 未变、历史尾部
-  未变；任一不满足整批拒绝并 409 `compaction_in_progress`。并发重复压缩的
-  后到者据此回读幂等结果。
+  在同一行上分配 `next_seq`），再确认线程未软删、没有 running run、最新 run
+  未变、历史尾部未变；任一不满足整批拒绝并 409 `compaction_in_progress`。
+  并发重复压缩的后到者据此回读幂等结果。
+- **快照一致性**：`latest_run` 与历史尾部这两个校验令牌在读取历史**之前**采集；
+  历史读取改用 `load_page` 分页直到最早一页。采集之后发生的任何写入都会让
+  令牌过期，数据库校验因此拒绝写入（409），不会出现"摘要只覆盖前 5000 条、
+  却把后面未被摘要的历史整段替换掉"。
 
 ## 代价与边界
 

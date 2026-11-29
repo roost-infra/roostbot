@@ -795,6 +795,118 @@ async fn compaction_is_rejected_while_the_thread_is_running() {
     );
 }
 
+// ---------------------------------------------------------------- 长线程压缩
+
+/// 长线程（跨多页）也必须被**整条**摘要：`load` 的 5000 条上限不能变成
+/// "只摘要第一页、却把后面的历史整段替换掉"。这里用 3 页（1200 条）历史，
+/// 断言摘要的统计与正文都覆盖到最早的消息。
+#[tokio::test]
+async fn summarize_reads_the_whole_thread_across_pages() {
+    let harness = Harness::new("summarize-pages");
+    let thread = ThreadId::now();
+    create_thread(&harness.state, thread).await;
+
+    let run = RunId::now();
+    let turn = TurnId::now();
+    harness
+        .state
+        .stores
+        .thread
+        .begin_run(thread, run)
+        .await
+        .expect("占住线程");
+    harness
+        .state
+        .stores
+        .thread
+        .append(
+            thread,
+            ThreadEvent::TurnStarted(Turn {
+                id: turn,
+                thread_id: thread,
+                run_id: run,
+                index: 1,
+                status: TurnStatus::Running,
+            }),
+        )
+        .await
+        .expect("写 turn");
+    let mut items = Vec::new();
+    for index in 0..600 {
+        items.push(item(
+            turn,
+            ItemKind::UserMessage {
+                text: format!("早{index}"),
+                images: Vec::new(),
+            },
+        ));
+        items.push(item(
+            turn,
+            ItemKind::AgentMessage {
+                text: format!("答{index}"),
+            },
+        ));
+    }
+    harness
+        .state
+        .stores
+        .thread
+        .append(thread, ThreadEvent::ItemsUpserted { run_id: run, items })
+        .await
+        .expect("写历史");
+    harness
+        .state
+        .stores
+        .thread
+        .append(
+            thread,
+            ThreadEvent::TurnFinished {
+                run_id: run,
+                turn_id: turn,
+                status: TurnStatus::Completed,
+                usage: None,
+            },
+        )
+        .await
+        .expect("收口");
+
+    // 最后一个 user 回合：摘要只替换它之前的历史。
+    seed_turn(&harness.state, thread, 2, "最后一问", "最后答", false).await;
+
+    let (status, _, body) = harness
+        .send(
+            Method::POST,
+            &format!("/api/v1/threads/{thread}/summarize"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["noop"], false);
+    assert_eq!(
+        body["original_message_count"], 1200,
+        "摘要必须覆盖整条线程，而不只是第一页"
+    );
+    let summary_text = body["summary_text"].as_str().expect("summary_text");
+    assert!(
+        summary_text.contains("早0"),
+        "最早一页的消息必须进入摘要：{summary_text}"
+    );
+
+    // 历史只追加：1200 + 第二轮 2 条 + 摘要/账本 2 条。
+    assert_eq!(
+        harness
+            .state
+            .stores
+            .thread
+            .load(thread)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1204
+    );
+}
+
 // ---------------------------------------------------------------- 旧发送入口
 
 #[tokio::test]

@@ -12,8 +12,10 @@
 //!    若最后一次压缩之后没有新的对话（只有账本），直接回读旧摘要，不追加。
 //! 2. **失败不破坏线程**：摘要正文先在内存里算完，两个 item 用一次
 //!    `append_compaction` 批量写（PG 一个事务）。失败时历史里不会留下半条边界。
-//! 3. **快照校验与写在同一个事务里**：写入前确认线程没有 running run、最新 run
-//!    与历史尾部仍是读取快照时的值；任一不满足就整批拒绝（409
+//! 3. **快照校验与写在同一个事务里**：`latest_run` / 历史尾部令牌在读取历史
+//!    **之前**采集，历史用 `load_page` 分页读到最早一页（`load` 有 5000 条上限，
+//!    长线程上会漏掉中间历史）。写入前确认线程未软删、没有 running run、最新 run
+//!    与历史尾部仍是快照时的值；任一不满足就整批拒绝（409
 //!    `compaction_in_progress`）。否则旧摘要可能排在新 run 的内容之后落库，
 //!    投影会把新内容当成"更早的历史"丢掉。
 //! 4. **不新增依赖 / 不调模型**：摘要是对当前上下文的确定性抽取（用户与助手的
@@ -77,26 +79,37 @@ pub async fn compact(
     thread_id: ThreadId,
     kind: CompactionKind,
 ) -> Result<CompactionResult, ApiError> {
-    let stored = state.stores.thread.load(thread_id).await?;
-    if stored.thread.is_none() {
+    // 不存在的 / 已软删的线程一律 404。这里刻意不读整条历史：快照令牌
+    // 必须先于历史采集（见下）。
+    if state.stores.thread.load_thread(thread_id).await?.is_none() {
         return Err(crate::turn::thread_not_found(thread_id));
     }
 
     // 正在跑：不和 writer 抢历史边界。409 是前端已经认识的
     // `compaction_in_progress`（ChatView 的重复点击保护也按这个口径）。
     if state.stores.thread.running_run(thread_id).await?.is_some() {
-        return Err(ApiError::conflict_with(json!({
-            "code": "compaction_in_progress",
-            "message": "线程正在跑，等这一回合结束后再压缩",
-            "thread_id": thread_id.to_string(),
-        })));
+        return Err(compaction_in_progress(thread_id));
     }
+
+    // 快照令牌**先于**历史采集：摘要正文与 `append_compaction` 校验的
+    // `(latest_run, 历史尾部)` 必须来自同一快照。采集之后若历史又变了，
+    // 事务里的最终校验会用这些令牌拒绝写入（409），而不是把基于旧快照的
+    // 摘要排到新内容后面、让投影把新内容当成"更早的历史"丢掉。
+    let latest = state.stores.thread.latest_run(thread_id).await?;
+    let expected_tail = latest_item_id(state, thread_id).await?;
+
+    // 摘要要覆盖**整条线程**；`ThreadStore::load` 在 PG 侧只读 5000 条，
+    // 长线程上会漏掉中间历史。这里分页读完整历史。
+    let items = full_history(state, thread_id).await?;
+    let stored = StoredThread {
+        items,
+        ..StoredThread::default()
+    };
 
     if let Some(existing) = idempotent_result(&stored, kind) {
         return Ok(existing);
     }
 
-    let latest = state.stores.thread.latest_run(thread_id).await?;
     let turn_id = latest
         .and_then(|run| run.turn_id)
         .or_else(|| stored.items.last().map(|item| item.turn_id));
@@ -130,18 +143,6 @@ pub async fn compact(
     let tokens_after =
         roostbot_compaction::estimate_messages_tokens(&[summary_message(summary_text.clone())]);
     let dropped_turns = dropped_turn_count(&stored, turn_id);
-
-    // 历史尾部以存储里**最新**的一条为准：`load` 在 PG 侧有 5000 条上限
-    // （历史投影窗口），长线程上不能拿 `stored.items.last()` 当快照版本；
-    // `load_page` 的默认游标才是"最新一页"。
-    let expected_tail = state
-        .stores
-        .thread
-        .load_page(thread_id, roostbot_store::thread::PageCursor::default(), 1)
-        .await?
-        .items
-        .last()
-        .map(|item| item.id);
 
     // 确定性 id：同一线程 + 同一历史尾部 + 同一入口 → 同一行。
     let seed = expected_tail.map_or_else(|| "empty".to_owned(), |id| id.to_string());
@@ -188,9 +189,13 @@ pub async fn compact(
         Ok(()) => {}
         Err(StoreError::Conflict(_)) => {
             // 两个并发压缩可能基于同一快照：先到的那次写的是一组确定性 id，
-            // 重读一次就能按幂等语义返回同样的结果；其余冲突（起了新 run /
+            // 重读完整历史就能按幂等语义返回同样的结果；其余冲突（起了新 run /
             // 历史变了）照旧 409。
-            let stored = state.stores.thread.load(thread_id).await?;
+            let items = full_history(state, thread_id).await?;
+            let stored = StoredThread {
+                items,
+                ..StoredThread::default()
+            };
             if let Some(existing) = idempotent_result(&stored, kind) {
                 return Ok(existing);
             }
@@ -207,6 +212,56 @@ pub async fn compact(
         summary_item_id: Some(summary_item_id),
         noop: false,
     })
+}
+
+/// 历史尾部（最新一条 item 的 id）。`load_page` 的默认游标读的是"最新一页"。
+async fn latest_item_id(state: &AppState, thread_id: ThreadId) -> Result<Option<ItemId>, ApiError> {
+    Ok(state
+        .stores
+        .thread
+        .load_page(thread_id, roostbot_store::thread::PageCursor::default(), 1)
+        .await?
+        .items
+        .last()
+        .map(|item| item.id))
+}
+
+/// 分页读取整条线程的 items（按 `seq` 升序）。
+///
+/// `ThreadStore::load` 有 5000 条上限，长线程上只覆盖前面一段；摘要必须覆盖
+/// 它实际替换的区域，所以从最新一页开始用 `before` 游标一直往更旧翻，读完再
+/// 把页序倒回来拼成升序。
+const HISTORY_PAGE_SIZE: usize = 500;
+
+async fn full_history(state: &AppState, thread_id: ThreadId) -> Result<Vec<Item>, ApiError> {
+    let mut pages: Vec<Vec<Item>> = Vec::new();
+    let mut cursor = roostbot_store::thread::PageCursor::default();
+    loop {
+        let page = state
+            .stores
+            .thread
+            .load_page(thread_id, cursor, HISTORY_PAGE_SIZE)
+            .await?;
+        let older = page.prev_cursor;
+        let empty = page.items.is_empty();
+        pages.push(page.items);
+        let Some(before) = older else {
+            break;
+        };
+        if empty {
+            // 防御：空页没有可翻的起点，避免死循环。
+            break;
+        }
+        cursor = roostbot_store::thread::PageCursor {
+            after: None,
+            before: Some(before),
+        };
+    }
+    let mut items = Vec::with_capacity(pages.iter().map(Vec::len).sum());
+    for page in pages.into_iter().rev() {
+        items.extend(page);
+    }
+    Ok(items)
 }
 
 /// 线程正在跑 / 快照失效时给前端的 409（前端已认识这个码）。

@@ -281,12 +281,15 @@ impl ThreadStore for PgThreadStore {
         // 串行化点：所有 item 写入都会在事务里 `update threads set next_seq = …`
         // 锁住这一行。先拿行锁 → 并发 writer 要么先提交（下面三个校验看得到），
         // 要么排在本事务提交之后（摘要排在它前面，历史顺序仍然正确）。
-        let exists: Option<(Uuid,)> =
-            sqlx::query_as("select id from threads where id = $1 for update")
-                .bind(thread_id.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|err| db_error(&err))?;
+        // `deleted_at is null` 与内存实现一致：读取快照后被软删的线程不能
+        // 通过锁检查再写压缩 item。
+        let exists: Option<(Uuid,)> = sqlx::query_as(
+            "select id from threads where id = $1 and deleted_at is null for update",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
         if exists.is_none() {
             return Err(StoreError::NotFound(thread_id));
         }
