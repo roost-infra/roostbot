@@ -128,21 +128,75 @@ export function findNote(nodes: readonly VaultNode[], path: string): VaultNode |
   return walk(nodes);
 }
 
+/** Decode a markdown destination once — the same reading the download query gets. */
+export function decodeVaultDestination(target: string): string {
+  try {
+    return decodeURIComponent(target);
+  } catch {
+    // A lone `%` is a valid filename character, not a broken escape.
+    return target;
+  }
+}
+
+/**
+ * A vault-relative path, or `null` when the destination cannot name one.
+ *
+ * The download route joins the path under `knowledge/` and rejects traversal
+ * itself, so this is the client-side half of the same rule: no absolute path,
+ * no Windows drive, no backslash, and no `.`/`..` segment. Empty segments are
+ * folded (`a//b` is `a/b`), which is how the route reads them too. A URL scheme
+ * (`https:`, `data:`) is not a vault path; an external image is not fetched
+ * through this authed route.
+ */
+export function cleanVaultPath(raw: string): string | null {
+  if (!raw || raw.includes('\0') || raw.includes('\\')) return null;
+  // `C:` (drive) and `https:` / `data:` (schemes) are absolute in the wrong way.
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw)) return null;
+  const segments: string[] = [];
+  for (const segment of raw.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') return null;
+    segments.push(segment);
+  }
+  if (segments.length === 0) return null;
+  return segments.join('/');
+}
+
 /**
  * Where an attachment named by `![[target]]` may be.
  *
  * Obsidian resolves a bare name against the note's own folder first and the
  * vault root second, so both are candidates, nearest first; a leading `/` means
- * the vault root and only that. The caller fetches them in order and keeps the
- * first that answers.
+ * the vault root and only that. A markdown destination is percent-encoded
+ * (`assets/chart%20one.png`), and the download route decodes its query once —
+ * so the destination is decoded here once too, before candidates are built.
+ * The caller fetches them in order and keeps the first that answers.
  */
 export function resolveAttachmentCandidates(notePath: string, target: string): string[] {
-  const clean = target.trim().replace(/^\/+/, '');
+  const decoded = decodeVaultDestination(target.trim());
+  const rootRelative = decoded.startsWith('/');
+  const clean = cleanVaultPath(decoded.replace(/^\/+/, ''));
   if (!clean) return [];
-  if (target.startsWith('/') || !notePath.includes('/')) return [clean];
+  if (rootRelative || !notePath.includes('/')) return [clean];
   const folder = notePath.slice(0, notePath.lastIndexOf('/'));
   const near = `${folder}/${clean}`;
   return near === clean ? [clean] : [near, clean];
+}
+
+/**
+ * The session cache key for one attachment request.
+ *
+ * It contains the whole ordered candidate list, not just the first entry:
+ * `reports/note.md`'s `chart.png` may fall back to `chart.png` at the root,
+ * while an explicit `/reports/chart.png` may not. Those two requests must not
+ * share a cached blob even though they start with the same candidate.
+ */
+export function attachmentCacheKey(
+  workspaceId: string | null | undefined,
+  candidates: readonly string[],
+): string {
+  if (!workspaceId) return '';
+  return JSON.stringify([workspaceId, ...candidates]);
 }
 
 /**

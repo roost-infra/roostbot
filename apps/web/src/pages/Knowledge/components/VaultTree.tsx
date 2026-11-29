@@ -4,6 +4,12 @@
  * A row is a button, not a link: opening a note changes the page's `?note=`
  * (so it is linkable and Back works) but the tree keeps its own scroll and
  * expansion, which a route change would throw away.
+ *
+ * The markup is nested lists and disclosure buttons, not an ARIA `tree`: a
+ * tree role promises arrow-key navigation and roving focus, which this P0
+ * column does not implement. Tab + Enter on the buttons is the whole keyboard
+ * contract, and `aria-expanded` on the folder button is what the browser
+ * reports for it.
  */
 import { useTranslation } from 'react-i18next';
 import {
@@ -55,12 +61,14 @@ export default function VaultTree({
       const Icon = isFolder && open ? FolderOpen : Glyph;
       const selected = !isFolder && node.path === selectedPath;
       return (
-        <li key={node.path} role="treeitem" aria-selected={selected} aria-expanded={isFolder ? open : undefined}>
+        <li key={node.path}>
           <button
             type="button"
             className={`knowledge-tree-row${selected ? ' is-selected' : ''}`}
             style={{ paddingLeft: 10 + depth * 14 }}
             title={node.path}
+            aria-expanded={isFolder ? open : undefined}
+            aria-current={selected ? 'true' : undefined}
             onClick={() => (isFolder ? onToggleFolder(node.path) : onOpenNote(node.path))}
           >
             <span className={`knowledge-tree-twisty${open ? ' is-open' : ''}`} aria-hidden="true">
@@ -70,14 +78,14 @@ export default function VaultTree({
             <span className="knowledge-tree-label">{node.name}</span>
           </button>
           {isFolder && open && node.children.length > 0 ? (
-            <ul role="group">{draw(node.children, depth + 1)}</ul>
+            <ul>{draw(node.children, depth + 1)}</ul>
           ) : null}
         </li>
       );
     });
 
   return (
-    <ul className="knowledge-tree-list" role="tree" aria-label={t('knowledge.tree.label')}>
+    <ul className="knowledge-tree-list" aria-label={t('knowledge.tree.label')}>
       {draw(nodes, 0)}
     </ul>
   );

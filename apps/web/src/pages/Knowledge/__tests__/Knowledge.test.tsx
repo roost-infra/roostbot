@@ -76,6 +76,14 @@ describe('/knowledge', () => {
     // A nested note is reachable without opening its folder first.
     expect(await screen.findByTitle('entities/600519-贵州茅台.md')).toBeInTheDocument();
     expect(screen.getByTitle('README.md')).toBeInTheDocument();
+    // Nested lists + disclosure buttons, not an ARIA tree the keyboard cannot
+    // actually operate.
+    expect(screen.queryByRole('tree')).not.toBeInTheDocument();
+    const folder = screen.getByTitle('entities');
+    expect(folder).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(folder);
+    expect(folder).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTitle('entities/600519-贵州茅台.md')).not.toBeInTheDocument();
   });
 
   it('opens a note from its tree row and renders its wiki link as a link', async () => {
@@ -96,6 +104,7 @@ describe('/knowledge', () => {
     fireEvent.click(await screen.findByTitle('a.md'));
 
     expect(await screen.findByRole('heading', { name: '甲' })).toBeInTheDocument();
+    expect(screen.getByTitle('a.md')).toHaveAttribute('aria-current', 'true');
     const link = await screen.findByRole('link', { name: '乙' });
     expect(decodeURIComponent(link.getAttribute('href') ?? '')).toContain('b.md');
     // The frontmatter block is drawn as a property, not as the page's first paragraph.
@@ -114,7 +123,51 @@ describe('/knowledge', () => {
     const input = await screen.findByPlaceholderText(/search the vault/i);
     fireEvent.change(input, { target: { value: '命中' } });
 
-    await waitFor(() => expect(api.searchVault).toHaveBeenCalledWith('命中'));
+    await waitFor(() => expect(api.searchVault).toHaveBeenCalled());
+    const [query, limit, signal] = api.searchVault.mock.calls[0] ?? [];
+    expect(query).toBe('命中');
+    expect(limit).toBe(30);
+    expect(signal).toBeInstanceOf(AbortSignal);
     expect(await screen.findByText('…命中…')).toBeInTheDocument();
+  });
+
+  it('debounces search to the last typed word', async () => {
+    api.listVaultNotes.mockResolvedValue(listing([{ path: 'a.md', kind: 'file', title: '甲' }]));
+    api.searchVault.mockResolvedValue({ items: [] });
+    renderWithProviders(<Knowledge />, { route: '/knowledge' });
+
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const input = await screen.findByPlaceholderText(/search the vault/i);
+    fireEvent.change(input, { target: { value: '茅' } });
+    fireEvent.change(input, { target: { value: '茅台' } });
+
+    await waitFor(() => expect(api.searchVault).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+    expect(api.searchVault.mock.calls[0]?.[0]).toBe('茅台');
+  });
+
+  it('keeps Tab inside the palette and returns focus to its trigger', async () => {
+    api.listVaultNotes.mockResolvedValue(listing([{ path: 'a.md', kind: 'file', title: '甲' }]));
+    renderWithProviders(<Knowledge />, { route: '/knowledge' });
+
+    const trigger = screen.getByRole('button', { name: /search the vault/i });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const input = await screen.findByPlaceholderText(/search the vault/i);
+    await waitFor(() => expect(input).toHaveFocus());
+
+    // Shift+Tab from the first focusable wraps to the close button, not into
+    // the page behind the backdrop.
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    const close = screen.getByRole('button', { name: /close/i });
+    expect(close).toHaveFocus();
+
+    // Tab from the last focusable wraps back to the input.
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(input).toHaveFocus();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByPlaceholderText(/search the vault/i)).not.toBeInTheDocument());
+    expect(trigger).toHaveFocus();
   });
 });

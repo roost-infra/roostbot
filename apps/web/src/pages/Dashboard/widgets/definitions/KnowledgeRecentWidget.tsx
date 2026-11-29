@@ -59,7 +59,7 @@ function KnowledgeRecentWidget({ instance }: WidgetRenderProps<RecentConfig>) {
         <button
           type="button"
           onClick={() => navigate('/knowledge')}
-          className="ml-auto rounded px-1 text-[11px] clips-focus-ring"
+          className="ml-auto rounded px-1 text-[11px] clips-focus-ring tap-target"
           style={{ color: 'var(--color-text-tertiary)' }}
         >
           {t('dashboard.widgets.knowledgeRecent.all')}

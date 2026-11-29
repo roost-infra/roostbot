@@ -1,13 +1,17 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
+  attachmentCacheKey,
   buildVaultTree,
+  cleanVaultPath,
+  decodeVaultDestination,
   findNote,
   flattenNotes,
   resolveAttachmentCandidates,
   splitFrontmatter,
   vaultGlyph,
 } from '../utils/vaultTree';
+import { splitWikilinks } from '../utils/wikilink';
 import type { VaultNote } from '../utils/api';
 
 function file(path: string, extra: Partial<VaultNote> = {}): VaultNote {
@@ -80,6 +84,32 @@ describe('vaultGlyph', () => {
   });
 });
 
+describe('decodeVaultDestination', () => {
+  it('decodes a destination once, as the download query does', () => {
+    expect(decodeVaultDestination('assets/chart%20one.png')).toBe('assets/chart one.png');
+  });
+
+  it('keeps a literal percent when it is not an escape', () => {
+    expect(decodeVaultDestination('assets/100%.png')).toBe('assets/100%.png');
+  });
+});
+
+describe('cleanVaultPath', () => {
+  it('folds empty and dot segments', () => {
+    expect(cleanVaultPath('a//b/./c.png')).toBe('a/b/c.png');
+  });
+
+  it('rejects traversal, absolute, backslash and URL-shaped paths', () => {
+    expect(cleanVaultPath('../secret.md')).toBeNull();
+    expect(cleanVaultPath('a/../../secret.md')).toBeNull();
+    expect(cleanVaultPath('C:/secret.md')).toBeNull();
+    expect(cleanVaultPath('assets\\chart.png')).toBeNull();
+    expect(cleanVaultPath('https://example.com/chart.png')).toBeNull();
+    expect(cleanVaultPath('data:image/png;base64,xxx')).toBeNull();
+    expect(cleanVaultPath('')).toBeNull();
+  });
+});
+
 describe('resolveAttachmentCandidates', () => {
   it('tries the note folder first, then the vault root', () => {
     expect(resolveAttachmentCandidates('entities/茅台.md', 'assets/chart.png')).toEqual([
@@ -92,8 +122,57 @@ describe('resolveAttachmentCandidates', () => {
     expect(resolveAttachmentCandidates('entities/茅台.md', '/assets/chart.png')).toEqual(['assets/chart.png']);
   });
 
+  it('decodes a markdown destination before building candidates', () => {
+    expect(resolveAttachmentCandidates('entities/a.md', 'assets/chart%20one.png')).toEqual([
+      'entities/assets/chart one.png',
+      'assets/chart one.png',
+    ]);
+  });
+
+  it('treats an encoded leading slash as the root marker too', () => {
+    expect(resolveAttachmentCandidates('entities/a.md', '%2Fassets/chart.png')).toEqual(['assets/chart.png']);
+  });
+
+  it('drops a destination that would climb out of the vault', () => {
+    expect(resolveAttachmentCandidates('entities/a.md', '../../etc/passwd')).toEqual([]);
+    expect(resolveAttachmentCandidates('entities/a.md', 'assets/%2E%2E/%2E%2E/etc/passwd')).toEqual([]);
+  });
+
+  it('resolves a root-relative wiki image token as the vault root only', () => {
+    const rootToken = splitWikilinks('![[/assets/chart.png]]')[0];
+    expect(rootToken).toMatchObject({ kind: 'image', target: '/assets/chart.png' });
+    if (rootToken?.kind !== 'image') throw new Error('expected an image token');
+    expect(resolveAttachmentCandidates('entities/a.md', rootToken.target)).toEqual(['assets/chart.png']);
+
+    const relativeToken = splitWikilinks('![[assets/chart.png]]')[0];
+    if (relativeToken?.kind !== 'image') throw new Error('expected an image token');
+    expect(resolveAttachmentCandidates('entities/a.md', relativeToken.target)).toEqual([
+      'entities/assets/chart.png',
+      'assets/chart.png',
+    ]);
+  });
+
   it('has one candidate for a note at the root', () => {
     expect(resolveAttachmentCandidates('a.md', 'chart.png')).toEqual(['chart.png']);
+  });
+});
+
+describe('attachmentCacheKey', () => {
+  it('includes the whole ordered candidate list, not just its first entry', () => {
+    expect(attachmentCacheKey('ws', ['reports/chart.png', 'chart.png'])).not.toBe(
+      attachmentCacheKey('ws', ['reports/chart.png']),
+    );
+    expect(attachmentCacheKey('ws', ['reports/chart.png', 'chart.png'])).toBe(
+      attachmentCacheKey('ws', ['reports/chart.png', 'chart.png']),
+    );
+    expect(attachmentCacheKey(null, ['a.png'])).toBe('');
+  });
+
+  it('keeps the same-first-candidate fallback request and root request apart', () => {
+    const fallback = resolveAttachmentCandidates('reports/note.md', 'chart.png');
+    const rootOnly = resolveAttachmentCandidates('reports/note.md', '/reports/chart.png');
+    expect(fallback[0]).toBe(rootOnly[0]);
+    expect(attachmentCacheKey('ws', fallback)).not.toBe(attachmentCacheKey('ws', rootOnly));
   });
 });
 

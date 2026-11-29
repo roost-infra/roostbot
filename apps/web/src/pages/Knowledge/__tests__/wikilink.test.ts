@@ -21,8 +21,14 @@ describe('normalizeWikiTarget', () => {
     expect(normalizeWikiTarget('entities/600519#财务')).toBe('entities/600519.md');
   });
 
-  it('strips a leading slash', () => {
+  it('strips a leading slash from a note link', () => {
     expect(normalizeWikiTarget('/entities/a')).toBe('entities/a.md');
+  });
+
+  it('keeps a leading slash on an image, where it means "vault root only"', () => {
+    expect(normalizeWikiTarget('/assets/chart.png', 'image')).toBe('/assets/chart.png');
+    expect(normalizeWikiTarget('/chart', 'image')).toBe('/chart.md');
+    expect(normalizeWikiTarget('assets/chart.png', 'image')).toBe('assets/chart.png');
   });
 
   it('is empty for an empty target', () => {
@@ -54,6 +60,15 @@ describe('splitWikilinks', () => {
   it('reads ![[…]] as an image', () => {
     expect(splitWikilinks('![[assets/chart.png]]')).toEqual([
       { kind: 'image', target: 'assets/chart.png', alt: 'chart.png' },
+    ]);
+  });
+
+  it('keeps the root marker on a root-relative image but not on a note link', () => {
+    expect(splitWikilinks('![[/assets/chart.png]]')).toEqual([
+      { kind: 'image', target: '/assets/chart.png', alt: 'chart.png' },
+    ]);
+    expect(splitWikilinks('[[/entities/a]]')).toEqual([
+      { kind: 'link', target: 'entities/a.md', label: 'a' },
     ]);
   });
 
@@ -96,6 +111,13 @@ describe('remarkWikiLinks', () => {
     const tree = runPlugin('![[assets/chart.png]]');
     expect(tree.children?.[0].children).toEqual([
       { type: 'image', url: 'assets/chart.png', alt: 'chart.png', title: null },
+    ]);
+  });
+
+  it("keeps a root-relative embed's slash in the image URL", () => {
+    const tree = runPlugin('![[/assets/chart.png]]');
+    expect(tree.children?.[0].children).toEqual([
+      { type: 'image', url: '/assets/chart.png', alt: 'chart.png', title: null },
     ]);
   });
 

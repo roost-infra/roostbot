@@ -1340,6 +1340,7 @@
         "all": "All",
         "loading": "Reading related notes…",
         "failed": "Could not load related notes",
+        "partialFailed": "Some symbols could not be read",
         "retry": "Retry",
         "empty": "No related notes yet",
         "emptyHint": "Notes that name one of your symbols show up here.",
