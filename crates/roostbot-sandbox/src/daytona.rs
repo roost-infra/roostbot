@@ -3033,10 +3033,15 @@ mod tests {
             "跳过清单写不下去时种子必须失败"
         );
         assert!(
-            !server.requests().iter().any(|request| request
-                .query()
-                .is_some_and(|query| query.contains(".seed-sb-1-done"))),
-            "不能写 seeded 标记"
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.method == "POST"
+                    && request.path_only() == "/toolbox/sb-1/files/upload-v2"
+                    && request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"))),
+            "不能写 done 标记（探测请求不算写入）"
         );
     }
 
