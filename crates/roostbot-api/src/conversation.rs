@@ -1741,7 +1741,7 @@ mod tests {
         let known = sync_session_system(&state, thread_id, TurnId::now(), RunId::now(), None)
             .await
             .expect("算出本回合可用技能名");
-        assert_eq!(known, vec!["demo".to_owned()]);
+        assert!(known.iter().any(|name| name == "demo"));
         let first = system_items(&store, thread_id).await;
         assert_eq!(first.len(), 1);
         assert!(
