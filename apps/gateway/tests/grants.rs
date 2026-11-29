@@ -122,6 +122,8 @@ async fn fixture() -> Fixture {
             guarded_tools: vec!["publish_artifact".to_owned()],
             egress: EgressClaim::default(),
         }),
+        // 契约测试不需要 collector：disabled 句柄让 RED 中间件彻底 no-op。
+        telemetry: roostbot_telemetry::Telemetry::disabled(),
     };
     Fixture {
         state,

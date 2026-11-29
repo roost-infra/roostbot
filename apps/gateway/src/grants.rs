@@ -168,6 +168,14 @@ pub fn introspect(state: &GatewayState, token: &str) -> IntrospectResponse {
 
 /// 本回合要签发的 vault：只解被引用的名字；失败**不阻断签发**（与 api 既有的
 /// "vault 不可用不影响回合"语义一致，受影响的只是 MCP 凭据）。
+///
+/// span `gateway.vault`：网关内部最慢的一段（读 MCP server + 解密被引用的密钥），
+/// 只有 `workspace_id` 进字段；解出来的明文凭据**不进任何日志 / span**。
+#[tracing::instrument(
+    name = "gateway.vault",
+    skip(state, user_id, workspace),
+    fields(workspace_id = %workspace.map(|workspace| workspace.id.to_string()).unwrap_or_default())
+)]
 async fn issue_vault(
     state: &GatewayState,
     user_id: &str,

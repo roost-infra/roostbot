@@ -1062,6 +1062,7 @@ pub async fn attach_configured(
     registry: ToolRegistry,
     requires_approval: bool,
     sandbox: Option<&SidecarSandbox>,
+    telemetry: &roostbot_telemetry::Telemetry,
 ) -> ToolRegistry {
     let dir = presets_dir();
     let (presets, errors) = load_presets(&dir);
@@ -1073,7 +1074,8 @@ pub async fn attach_configured(
         );
     }
     let discovery = HttpMcpDiscovery::with_timeout(PRESET_DISCOVERY_TIMEOUT);
-    let registry = attach_presets(registry, &presets, &discovery, requires_approval).await;
+    let registry =
+        attach_presets(registry, &presets, &discovery, requires_approval, telemetry).await;
     attach_sidecar_packs(registry, requires_approval, sandbox).await
 }
 
@@ -1196,11 +1198,16 @@ pub async fn attach_sidecar_packs_with(
 }
 
 /// 把一组已解析的预设接进工具面（测试/自定义目录用）。
+///
+/// `telemetry` 只用于 `mcp_discovery_failures_total{server}`：预设的发现失败是
+/// 每回合装配时的常态错误（端点抖动 / 配置写错），必须能从指标里看见；注意
+/// 这里**不**把「未配置 URL / 能力关闭」算作失败（那是正常降级）。
 pub async fn attach_presets(
     registry: ToolRegistry,
     presets: &[McpPreset],
     discovery: &dyn McpToolDiscovery,
     requires_approval: bool,
+    telemetry: &roostbot_telemetry::Telemetry,
 ) -> ToolRegistry {
     for preset in presets {
         let registration = match register_preset(preset, discovery).await {
@@ -1219,6 +1226,8 @@ pub async fn attach_presets(
                     error = %error,
                     "预设 MCP 不可用；跳过这个 server"
                 );
+                // `server` label 是预设名（配置目录里的有限集合，不是用户输入）。
+                telemetry.mcp_discovery_failure(&preset.name);
                 continue;
             }
         };
@@ -1828,6 +1837,7 @@ mod tests {
             std::slice::from_ref(&preset),
             &discovery,
             false,
+            &roostbot_telemetry::Telemetry::disabled(),
         )
         .await;
         assert!(
@@ -1852,7 +1862,14 @@ mod tests {
         let preset =
             load_preset_with(&write(&dir, "call.json", &body), |_| None).expect("合法预设");
 
-        let registry = attach_presets(ToolRegistry::new(), &[preset], &discovery(), true).await;
+        let registry = attach_presets(
+            ToolRegistry::new(),
+            &[preset],
+            &discovery(),
+            true,
+            &roostbot_telemetry::Telemetry::disabled(),
+        )
+        .await;
         let surface = registry.surface();
         let names: Vec<&str> = surface
             .specs()
@@ -1904,7 +1921,14 @@ mod tests {
         );
         let preset =
             load_preset_with(&write(&dir, "bad-args.json", &body), |_| None).expect("合法预设");
-        let registry = attach_presets(ToolRegistry::new(), &[preset], &discovery(), false).await;
+        let registry = attach_presets(
+            ToolRegistry::new(),
+            &[preset],
+            &discovery(),
+            false,
+            &roostbot_telemetry::Telemetry::disabled(),
+        )
+        .await;
         let tool = registry
             .get("astock-data__get_a_realtime")
             .expect("工具已注册");
@@ -2054,6 +2078,7 @@ mod tests {
             std::slice::from_ref(&preset),
             &discovery,
             false,
+            &roostbot_telemetry::Telemetry::disabled(),
         )
         .await;
         assert!(registry.surface().specs().is_empty());
