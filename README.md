@@ -253,6 +253,7 @@ Optional keys and what they unlock:
 | `ROOSTBOT_ASTOCK_MCP_URL` | Deep A-share data via [astock-data-mcp](docs/integrations/astock-data-mcp.md) (8 tools exposed) |
 | `ROOSTBOT_BROWSER_MCP_URL` | Playwright MCP endpoint for sandbox browsers |
 | `ROOSTBOT_FRAMES=redis` + `ROOSTBOT_FRAMES_URL` | Multi-instance SSE fan-out |
+| `ROOSTBOT_PUBLIC_BASE_URL` | PTC control-plane RPC from remote sandboxes (`/api/v1/ptc/call`; see [ptc.md](docs/contracts/ptc.md) §7) |
 
 Verification worth running after a change:
 

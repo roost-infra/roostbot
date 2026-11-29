@@ -57,6 +57,32 @@ pub fn is_local_exec_surface(state: &AppState) -> bool {
         && roostbot_sandbox::allow_local_exec_from_env()
 }
 
+/// PTC 控制面 RPC 的传输方式（issue #105）。
+///
+/// 远端 provider 的沙箱不在控制面的网络命名空间里：脚本眼里的 `127.0.0.1`
+/// 是沙箱自己，回环桥**永远**连不上（daytona 实测 `Connection refused`）。
+/// 判定放在这里而不是工具层：provider 是什么只有这一个来源。
+///
+/// 为什么 docker 仍算回环：容器与 daemon 同宿主，`--network host` / host-gateway
+/// 都能到控制面的回环地址；远端隧道另说，那不是这一版的事。
+#[must_use]
+pub fn ptc_rpc_transport(state: &AppState) -> roostbot_tools::RpcTransport {
+    use roostbot_tools::RpcTransport;
+
+    // 注入了宿主执行器（测试 / 单机）＝ 脚本就在控制面这台机器上。
+    if state.exec.is_some() {
+        return RpcTransport::Loopback;
+    }
+    match state.sandbox.as_ref().map(|provider| provider.kind()) {
+        Some(
+            SandboxProviderKind::Daytona | SandboxProviderKind::E2b | SandboxProviderKind::Ssh,
+        ) => RpcTransport::Remote,
+        Some(SandboxProviderKind::Local | SandboxProviderKind::Docker) | None => {
+            RpcTransport::Loopback
+        }
+    }
+}
+
 /// 工作区在**宿主上**的根目录（local 的 cwd / PTC 产物对比 / publish 边界都用它）。
 ///
 /// 读不到工作区（`Err`）返回 `None`；`Ok(None)` 按旧布局回退到"只有 id"的路径，

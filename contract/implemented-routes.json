@@ -1153,6 +1153,10 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/ptc/call"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/workspaces/{workspace_id}/sandbox/browser-view"
   },
   {

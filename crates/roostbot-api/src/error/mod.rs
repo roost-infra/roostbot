@@ -19,6 +19,7 @@ pub use computer::ComputerError;
 pub mod market;
 pub mod mcp;
 pub mod plugin;
+pub mod ptc;
 
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};

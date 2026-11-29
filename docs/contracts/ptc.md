@@ -185,6 +185,39 @@ POST /v1/exec/code
 与 `ExecServer::exec` 的关系：PTC 是 `exec` 的一个特化（同一套 provider、沙箱、取消）。
 **不要**为 PTC 另建一套沙箱生命周期。
 
+### 7.1 反向通道：沙箱 → 控制面（控制面工具）
+
+脚本调 surface 里的工具（`plan`、`publish_artifact`、行情查询…）走反向的 RPC。
+两条通道**同一份派发、同一个响应形状**，脚本不该因为部署方式看到两种错误：
+
+| 通道 | 何时用 | 地址 |
+|---|---|---|
+| 回环桥 | local / 同宿主 docker（脚本看得见控制面的 `127.0.0.1`） | `http://127.0.0.1:<随机端口>/call` |
+| 主 HTTP 路由 | 远端沙箱（daytona / e2b / ssh）；或配了 `ROOSTBOT_PUBLIC_BASE_URL` 的任何部署 | `<ROOSTBOT_PUBLIC_BASE_URL>/api/v1/ptc/call` |
+
+```
+POST /api/v1/ptc/call
+Authorization: Bearer <一次性 token>          # 也可以只放 body 里
+  { token, tool, args }
+→ 200 { "ok": true,  "result": ... }
+→ 200 { "ok": false, "error": { "code": "...", "message": "..." } }   # 工具失败
+→ 401/403/429/400 同形错误体                                          # 通道层拒绝
+Cache-Control: no-store
+```
+
+- **token 一次性**：按 run 生成（256 bit），运行结束立刻注销（`RpcBridge` 的 `Drop`），
+  与用户 Bearer 无关——沙箱里没有用户会话。
+- **只认本次 surface**：`execute_code` 自己不在可调集合里（防递归），
+  `tools_deny` 过滤掉的工具也调不到；每次运行上限 `MAX_RPC_CALLS = 1000`。
+- **状态码只表达通道层拒绝**：401 token 不认识 / 头体不一致；403 surface 外工具或
+  `execute_code` 递归；429 次数超限；400 请求体非法。工具自己失败按 §8 是**结果**
+  （200 + `ok:false`）。
+- **远端没有基址时快速失败**：`ROOSTBOT_PUBLIC_BASE_URL` 缺省时远端 provider 不起通道，
+  env 里是 `ROOSTBOT_RPC_REACHABLE=0`，SDK 抛
+  `控制面 RPC 不可用：本次运行没有回连通道`，不再出现 `Errno 111`。
+- **多实例前提**：会话在进程内（`ToolSurface` / `ToolCtx` 不可序列化），所以同一 run 的
+  回连请求必须落到发起它的那个进程。代价与重估见 `docs/adr/0021-ptc-remote-rpc.md`。
+
 ---
 
 ## 8. 错误码

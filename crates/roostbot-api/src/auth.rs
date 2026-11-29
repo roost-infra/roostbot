@@ -15,14 +15,21 @@ pub struct Principal {
     pub user_id: String,
 }
 
-fn bearer_token(parts: &Parts) -> Option<&str> {
-    parts
-        .headers
+/// 从请求头里取 `Authorization: Bearer <token>`。
+///
+/// 抽出来给"不走用户 Bearer、但要认一次性 token"的端点复用
+/// （PTC 控制面回连，见 `crate::routes::ptc`）。
+pub(crate) fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|header| header.strip_prefix("Bearer "))
         .map(str::trim)
         .filter(|token| !token.is_empty())
+}
+
+fn bearer_token(parts: &Parts) -> Option<&str> {
+    bearer_from_headers(&parts.headers)
 }
 
 /// 本地联调开关：`ROOSTBOT_DEV_NO_AUTH=1` 时允许**不带 Bearer**，主体固定为 `user-dev`。
