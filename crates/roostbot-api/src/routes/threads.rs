@@ -833,10 +833,22 @@ pub async fn stream_events(
             .ok_or_else(|| ApiError::NotFound("该线程没有在跑的回合".to_owned()))?,
     };
 
+    // 归属校验：线程 owner 检查只证明"你能看这个线程"，不证明
+    // `cursors` / `?run_id=` 选中的 run 属于它。run id 是可猜的 UUID 之外的
+    // 稳定标识（日志 / 分享链接里会出现），不比对就能订阅别的线程的帧。
+    // 与 `GET /runs/{id}` 同一口径：run → thread 以持久化的 `runs` 行为准。
+    if state.stores.thread.run_thread(run_id).await? != Some(thread_id) {
+        return Err(ApiError::NotFound("run 不存在".to_owned()));
+    }
+
     // SSE 与回合共享同一个预算：连接也要占槽（断开即归还）。
     let permit = state.admission.try_acquire_stream()?;
 
     // 游标优先级：`?after=` > `?last_event_id=` > `Last-Event-ID` 头 > 多路复用游标。
+    //
+    // mux 游标只对**同一个 run** 有意义：`?run_id=A&cursors=run:B#100` 时
+    // B 的序号不能拿去跳过 A 的前 100 帧（A 的回放会被整段吞掉）。RunId 不
+    // 匹配就忽略该游标，而不是把两个 run 的游标混用。
     let after = query
         .after
         .or(query.last_event_id)
@@ -846,7 +858,11 @@ pub async fn stream_events(
                 .and_then(|value| value.to_str().ok())
                 .and_then(seq_from_last_event_id)
         })
-        .or(mux_cursor.map(|(_, seq)| seq));
+        .or_else(|| {
+            mux_cursor
+                .filter(|(cursor_run, _)| *cursor_run == run_id)
+                .map(|(_, seq)| seq)
+        });
 
     let FrameSubscription { replay, live } = state
         .runs
@@ -942,9 +958,12 @@ pub struct WatchQuery {
 /// - 线程出现新的 running run 时发 `event: workflow_started`，带 `run_id`
 ///   （前端的 watch 循环据此 attach 到那一轮的事件流）。
 ///
-/// 实现用 1s 轮询存储里的权威状态（`running_run`），不新增 pub/sub 通道：
+/// 实现用 1s 轮询存储里的权威 run 账本（`latest_run`），不新增 pub/sub 通道：
 /// watch 是低频信号，轮询换来的是"多实例也一致"，不依赖进程内广播。
-/// 长连接与其它 SSE 共用准入槽、keepalive（15s）与反缓冲响应头。
+/// 轮询 `latest_run` 而不是 `running_run`：两次 tick 之间**起跑并结束**的 run
+/// 不会从账本里消失，因此它的 `workflow_started` 仍能补发；正在跑的 run 照旧
+/// 在下一个 tick 通知一次。长连接与其它 SSE 共用准入槽、keepalive（15s）与
+/// 反缓冲响应头。
 pub async fn stream_watch(
     State(state): State<AppState>,
     principal: Principal,
@@ -955,7 +974,18 @@ pub async fn stream_watch(
     ensure_existing_thread(&state, thread_id, &principal.user_id).await?;
 
     let permit = state.admission.try_acquire_stream()?;
-    let snapshot = watch_snapshot(&state, thread_id).await?;
+    // 先读账本、再读 running：两步之间起跑并结束的 run 仍会在账本里出现，
+    // 不会被"连接建立时的最新 run"错误地记为已通知。
+    let latest = state.stores.thread.latest_run(thread_id).await?;
+    let running = state.stores.thread.running_run(thread_id).await?;
+    // 连接建立时**已经结束**的 run 不补发（那是历史通知，不是"新 run"）；
+    // 正在跑的那个留空，让首个 tick 照旧发一次 workflow_started。
+    let mut last_woken = if running.is_some() {
+        None
+    } else {
+        latest.map(|run| run.run_id)
+    };
+    let snapshot = watch_snapshot(&state, thread_id, running).await?;
     let guard = roostbot_telemetry::SseGuard::new(state.telemetry.clone(), "threads_watch");
 
     let stream = async_stream::stream! {
@@ -966,14 +996,14 @@ pub async fn stream_watch(
 
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last_woken: Option<RunId> = None;
         loop {
             ticker.tick().await;
-            match state.stores.thread.running_run(thread_id).await {
-                Ok(Some(run_id)) if last_woken != Some(run_id) => {
-                    last_woken = Some(run_id);
+            match state.stores.thread.latest_run(thread_id).await {
+                // 账本里出现新的 run（无论此刻是否还在跑）→ 通知前端 attach。
+                Ok(Some(latest)) if last_woken != Some(latest.run_id) => {
+                    last_woken = Some(latest.run_id);
                     let payload = json!({
-                        "run_id": run_id.to_string(),
+                        "run_id": latest.run_id.to_string(),
                         "needs_input": null,
                         "cleared": false,
                     });
@@ -983,9 +1013,7 @@ pub async fn stream_watch(
                             .data(payload.to_string()),
                     );
                 }
-                Ok(Some(_)) => {}
-                // 回合结束后清掉记忆：下一次 run 必须再唤醒一次。
-                Ok(None) => last_woken = None,
+                Ok(_) => {}
                 Err(err) => tracing::warn!(%thread_id, error = %err, "watch 轮询线程状态失败"),
             }
         }
@@ -1009,6 +1037,7 @@ pub async fn stream_watch(
 async fn watch_snapshot(
     state: &AppState,
     thread_id: ThreadId,
+    running: Option<RunId>,
 ) -> Result<serde_json::Value, ApiError> {
     let thread = state
         .stores
@@ -1017,7 +1046,6 @@ async fn watch_snapshot(
         .await?
         .ok_or_else(|| crate::turn::thread_not_found(thread_id))?;
     let stats = state.stores.thread.stats(thread_id).await?;
-    let running = state.stores.thread.running_run(thread_id).await?;
     Ok(json!({
         "thread_id": thread_id.to_string(),
         "status": if running.is_some() { "running" } else { "idle" },

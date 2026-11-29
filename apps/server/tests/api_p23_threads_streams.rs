@@ -55,9 +55,19 @@ struct Harness {
 
 impl Harness {
     fn new(tag: &str) -> Self {
-        let state = AppState::builder(settings(tag), None)
+        Self::with_market_stream(tag, None)
+    }
+
+    /// `market_stream` 必须在 `router(state.clone())` **之前**注入：
+    /// router 拿的是 AppState 的克隆，之后再改原 state 不会影响路由。
+    fn with_market_stream(
+        tag: &str,
+        market_stream: Option<std::sync::Arc<roostbot_market_stream::MarketStream>>,
+    ) -> Self {
+        let mut state = AppState::builder(settings(tag), None)
             .with_catalog(std::sync::Arc::new(ModelCatalog::dev_echo()))
             .build();
+        state.market_stream = market_stream;
         Self {
             app: roostbot_api::router(state.clone()),
             state,
@@ -129,7 +139,7 @@ async fn seed_turn(
     prompt: &str,
     reply: &str,
     tool: bool,
-) {
+) -> RunId {
     let run = RunId::now();
     let turn = TurnId::now();
     state
@@ -206,6 +216,7 @@ async fn seed_turn(
         )
         .await
         .expect("收口");
+    run
 }
 
 fn item(turn_id: TurnId, kind: ItemKind) -> Item {
@@ -249,6 +260,14 @@ async fn messages_stream_reuses_events_frames_and_cursor() {
     let thread = ThreadId::now();
     create_thread(&harness.state, thread).await;
     let run = RunId::now();
+    // 生产路径先 `begin_run` 再 `Runs::open`；流的归属校验读的是 run 账本。
+    harness
+        .state
+        .stores
+        .thread
+        .begin_run(thread, run)
+        .await
+        .expect("占住线程");
     harness.state.runs.open(thread, run);
     let turn = TurnId::now();
     harness.state.runs.emit(
@@ -326,6 +345,13 @@ async fn mux_stream_alias_accepts_contract_v2_cursors() {
     let thread = ThreadId::now();
     create_thread(&harness.state, thread).await;
     let run = RunId::now();
+    harness
+        .state
+        .stores
+        .thread
+        .begin_run(thread, run)
+        .await
+        .expect("占住线程");
     harness.state.runs.open(thread, run);
     let turn = TurnId::now();
     harness.state.runs.emit(
@@ -365,6 +391,102 @@ async fn mux_stream_alias_accepts_contract_v2_cursors() {
     let text = String::from_utf8_lossy(&body);
     assert!(!text.contains("event: turn_started"), "{text}");
     assert!(text.contains("event: turn_completed"), "{text}");
+}
+
+/// issue #203 review（IDOR）：`cursors` / `?run_id=` 选中的 run 必须属于 URL 里的
+/// 线程。只校验线程 owner 不够——知道别的线程的 run id 就能订阅它的帧。
+#[tokio::test]
+async fn streams_reject_a_run_from_another_thread() {
+    let harness = Harness::new("run-owner");
+    let thread = ThreadId::now();
+    let other = ThreadId::now();
+    create_thread(&harness.state, thread).await;
+    create_thread(&harness.state, other).await;
+    // 另一个线程的 run 是真的在飞的（帧通道已开）：只靠 "run 不存在" 挡不住它。
+    let foreign = seed_turn(&harness.state, other, 1, "别人的问题", "别人的回答", false).await;
+    harness.state.runs.open(other, foreign);
+
+    for uri in [
+        format!("/api/v1/threads/{thread}/stream?run_id={foreign}"),
+        format!("/api/v1/threads/{thread}/stream?contract=v2&cursors=run:{foreign}%231"),
+    ] {
+        let request = Request::builder()
+            .uri(uri.clone())
+            .header(header::AUTHORIZATION, OWNER)
+            .body(Body::empty())
+            .unwrap();
+        let response = harness.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains("run 不存在"),
+            "归属不符要按未知 run 回 404：{uri}"
+        );
+    }
+}
+
+/// issue #203 review：mux 游标只对**同一个 run** 生效。
+///
+/// `?run_id=A&cursors=run:B#2` 不能用 B 的序号跳过 A 的帧，否则 A 的终态帧
+/// 永远回放不出来。这里 B 是同线程另一个已结束 run（归属校验能过，只有游标
+/// 的 run 匹配这一条能挡住误用）。
+#[tokio::test]
+async fn mux_cursor_from_another_run_is_ignored() {
+    let harness = Harness::new("mux-mismatch");
+    let thread = ThreadId::now();
+    create_thread(&harness.state, thread).await;
+    let stale_run = seed_turn(&harness.state, thread, 1, "旧问题", "旧回答", false).await;
+
+    let run = RunId::now();
+    harness
+        .state
+        .stores
+        .thread
+        .begin_run(thread, run)
+        .await
+        .expect("占住线程");
+    harness.state.runs.open(thread, run);
+    let turn = TurnId::now();
+    harness.state.runs.emit(
+        run,
+        Frame::new(run, thread, 1, Notification::TurnStarted { turn_id: turn }),
+    );
+    harness.state.runs.emit(
+        run,
+        Frame::new(
+            run,
+            thread,
+            2,
+            Notification::TurnCompleted {
+                turn_id: turn,
+                status: TurnStatus::Completed,
+                error: None,
+                usage: None,
+                cache_hit_ratio: None,
+                next_turn_queued: false,
+                token_totals: None,
+                recovery: None,
+            },
+        ),
+    );
+
+    let request = Request::builder()
+        .uri(format!(
+            "/api/v1/threads/{thread}/stream?run_id={run}&cursors=run:{stale_run}%232"
+        ))
+        .header(header::AUTHORIZATION, OWNER)
+        .body(Body::empty())
+        .unwrap();
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
+        .await
+        .expect("游标 run 不匹配时必须忽略它，否则终态帧被吞掉、流不结束")
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("event: turn_completed"), "{text}");
+    assert!(text.contains(&format!("id: run:{run}#2")), "{text}");
 }
 
 // ---------------------------------------------------------------- watch
@@ -415,6 +537,66 @@ async fn watch_emits_snapshot_then_wakes_on_a_new_run() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "watch 未发出唤醒：{seen}"
+        );
+        let chunk = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("watch 不应静默")
+            .expect("流未结束")
+            .expect("读帧");
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(seen.contains(&run.to_string()), "唤醒必须带 run_id：{seen}");
+    drop(body);
+}
+
+// ---------------------------------------------------------------- watch 补发
+
+/// issue #203 review：两次轮询之间**起跑并结束**的 run 不能永久漏掉。
+///
+/// 只轮询 `running_run` 时，首尾都落在同一个 1s tick 之间的回合两次都是空值，
+/// 连接会永远收不到它的 `workflow_started`。轮询持久化的 run 账本
+/// （`latest_run`）后，已结束的 run 仍会被通知一次。
+#[tokio::test]
+async fn watch_reports_a_run_that_started_and_finished_between_ticks() {
+    let harness = Harness::new("watch-fast-run");
+    let thread = ThreadId::now();
+    create_thread(&harness.state, thread).await;
+
+    let request = Request::builder()
+        .uri(format!("/api/v1/threads/{thread}/watch"))
+        .header(header::AUTHORIZATION, OWNER)
+        .body(Body::empty())
+        .unwrap();
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(2), body.next())
+        .await
+        .expect("watch 首帧必须及时到达")
+        .expect("流未结束")
+        .expect("读首帧");
+    assert!(String::from_utf8_lossy(&first).contains("event: watch_snapshot"));
+
+    // 一个完整回合，起跑 + 收口都发生在下一个 tick 之前。
+    let run = seed_turn(&harness.state, thread, 1, "快问题", "快回答", false).await;
+    assert!(
+        harness
+            .state
+            .stores
+            .thread
+            .running_run(thread)
+            .await
+            .unwrap()
+            .is_none(),
+        "回合必须已经结束，才复现 '轮询时 running 为空' 的场景"
+    );
+
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !seen.contains("event: workflow_started") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "已结束的 run 也必须补发 workflow_started：{seen}"
         );
         let chunk = tokio::time::timeout(Duration::from_secs(2), body.next())
             .await
@@ -645,4 +827,62 @@ async fn legacy_threads_messages_alias_starts_the_target_thread() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["detail"]["code"], "thread_id_required");
+}
+
+// ---------------------------------------------------------------- 行情聚合别名
+
+/// issue #203（AGENTS.md 第 6 条）：新接口在 `apps/server/tests/` 里要有契约测试，
+/// 实际请求别名路径并断言状态码 + 响应体 + 关键响应头——而不是只查路由表。
+#[tokio::test]
+async fn market_aggregates_alias_answers_like_the_market_stream() {
+    // 这台部署没有推送（没有 market_stream）：别名与正式路径都必须是 503 降级，
+    // 证明它走进同一个 handler，而不是 404 / 405。
+    let harness = Harness::new("market-aggregates");
+    let (alias_status, alias_headers, alias_body) = harness
+        .send(
+            Method::GET,
+            "/ws/v1/market-data/aggregates/stock?symbols=AAPL",
+            None,
+        )
+        .await;
+    let (canonical_status, _, canonical_body) = harness
+        .send(Method::GET, "/ws/v1/market-data/stock?symbols=AAPL", None)
+        .await;
+    assert_eq!(
+        alias_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{alias_body}"
+    );
+    assert_eq!(
+        alias_status, canonical_status,
+        "别名与正式路径的状态码必须一致"
+    );
+    assert_eq!(alias_body, canonical_body, "别名与正式路径的响应体必须一致");
+    assert_eq!(alias_body["detail"]["code"], "market_ws_unavailable");
+    assert_eq!(
+        alias_headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json"),
+        "降级响应必须是 JSON（前端继续走 HTTP 轮询）"
+    );
+
+    // 有推送能力时，别名同样走同一个参数校验：缺 symbols → 400 symbols_required。
+    let harness = Harness::with_market_stream(
+        "market-aggregates-on",
+        Some(roostbot_market_stream::MarketStream::memory(
+            roostbot_market_stream::StreamConfig::default(),
+        )),
+    );
+    let (status, headers, body) = harness
+        .send(Method::GET, "/ws/v1/market-data/aggregates/stock", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["detail"]["code"], "symbols_required");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
 }

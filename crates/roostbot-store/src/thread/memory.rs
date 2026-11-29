@@ -336,6 +336,40 @@ impl ThreadStore for MemoryThreadStore {
         Ok(())
     }
 
+    async fn append_compaction(
+        &self,
+        thread_id: ThreadId,
+        expected_run: RunId,
+        expected_tail: Option<roostbot_core::ItemId>,
+        items: Vec<Item>,
+    ) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().expect("线程存储锁未被毒化");
+        let entry = threads
+            .get_mut(&thread_id)
+            .filter(|entry| entry.deleted_at.is_none())
+            .ok_or(StoreError::NotFound(thread_id))?;
+        // 与 PG 的三条校验逐条对应：running run / 最新 run / 历史尾部。
+        if let Some(running) = entry.running {
+            return Err(StoreError::Conflict(format!(
+                "线程正在跑：压缩写入被拒绝（{running}）"
+            )));
+        }
+        if entry.runs.last().map(|run| run.run_id) != Some(expected_run) {
+            return Err(StoreError::Conflict("压缩快照之后起了新的 run".to_owned()));
+        }
+        if entry.items.last().map(|item| item.id) != expected_tail {
+            return Err(StoreError::Conflict("压缩快照之后历史又变了".to_owned()));
+        }
+        entry.updated_at = now();
+        if let Some(thread) = entry.thread.as_mut() {
+            thread.updated_at.clone_from(&entry.updated_at);
+        }
+        for item in items {
+            upsert_item(entry, item);
+        }
+        Ok(())
+    }
+
     async fn usage_facts(&self, thread_id: ThreadId) -> Result<ThreadUsageFacts, StoreError> {
         let threads = self.threads.lock().expect("线程存储锁未被毒化");
         let Some(entry) = threads
@@ -975,6 +1009,17 @@ impl ThreadStore for MemoryThreadStore {
             .get(&thread_id)
             .filter(|entry| entry.deleted_at.is_none())
             .and_then(|entry| entry.running))
+    }
+
+    async fn run_thread(&self, run_id: RunId) -> Result<Option<ThreadId>, StoreError> {
+        let threads = self.threads.lock().expect("线程存储锁未被毒化");
+        Ok(threads.iter().find_map(|(thread_id, entry)| {
+            entry
+                .runs
+                .iter()
+                .any(|run| run.run_id == run_id)
+                .then_some(*thread_id)
+        }))
     }
 
     async fn workspace_has_running_run(

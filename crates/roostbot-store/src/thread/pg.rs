@@ -268,6 +268,67 @@ impl ThreadStore for PgThreadStore {
         }
     }
 
+    // trait 签名要求 items 按值；这里只是把它交给同事务的批量写入。
+    #[allow(clippy::needless_pass_by_value)]
+    async fn append_compaction(
+        &self,
+        thread_id: ThreadId,
+        expected_run: RunId,
+        expected_tail: Option<roostbot_core::ItemId>,
+        items: Vec<roostbot_protocol::item::Item>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        // 串行化点：所有 item 写入都会在事务里 `update threads set next_seq = …`
+        // 锁住这一行。先拿行锁 → 并发 writer 要么先提交（下面三个校验看得到），
+        // 要么排在本事务提交之后（摘要排在它前面，历史顺序仍然正确）。
+        let exists: Option<(Uuid,)> =
+            sqlx::query_as("select id from threads where id = $1 for update")
+                .bind(thread_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| db_error(&err))?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound(thread_id));
+        }
+        let running: Option<(Uuid,)> = sqlx::query_as(
+            "select id from runs where thread_id = $1 and status = 'running' limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        if running.is_some() {
+            return Err(StoreError::Conflict(
+                "线程正在跑：压缩写入被拒绝".to_owned(),
+            ));
+        }
+        let latest: Option<(Uuid,)> = sqlx::query_as(
+            "select id from runs where thread_id = $1 order by started_at desc, id desc limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        if latest.map(|(id,)| RunId::from_uuid(id)) != Some(expected_run) {
+            return Err(StoreError::Conflict("压缩快照之后起了新的 run".to_owned()));
+        }
+        let tail: Option<(Uuid,)> = sqlx::query_as(
+            "select item_id from items where thread_id = $1 order by seq desc limit 1",
+        )
+        .bind(thread_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
+        if tail.map(|(id,)| id) != expected_tail.map(|id| id.as_uuid()) {
+            return Err(StoreError::Conflict("压缩快照之后历史又变了".to_owned()));
+        }
+        ItemRepo::upsert_many_in_tx(&mut tx, thread_id, expected_run, &items)
+            .await
+            .map_err(|err| db_error(&err))?;
+        tx.commit().await.map_err(|err| db_error(&err))?;
+        Ok(())
+    }
+
     async fn list(&self, limit: usize) -> Result<Vec<Thread>, StoreError> {
         let rows = ThreadRepo::list(&self.pool, limit)
             .await
@@ -647,6 +708,12 @@ impl ThreadStore for PgThreadStore {
 
     async fn running_run(&self, thread_id: ThreadId) -> Result<Option<RunId>, StoreError> {
         RunRepo::running_for_thread(&self.pool, thread_id)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn run_thread(&self, run_id: RunId) -> Result<Option<ThreadId>, StoreError> {
+        RunRepo::thread_of(&self.pool, run_id)
             .await
             .map_err(|err| db_error(&err))
     }

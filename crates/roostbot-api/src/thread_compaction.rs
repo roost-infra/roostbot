@@ -5,14 +5,18 @@
 //! system，再用摘要替换更早的消息，只留下最后一个 user 回合的原文——
 //! 这正是自动压缩在内存里做的事，手动入口因此不需要第二套协议。
 //!
-//! 三个约束：
+//! 四个约束：
 //!
 //! 1. **幂等**：item id 由 `(thread, kind, 历史尾部)` 确定性派生，配合
 //!    `items (thread_id, item_id)` 主键上的 upsert；并发重复请求落到同一行。
 //!    若最后一次压缩之后没有新的对话（只有账本），直接回读旧摘要，不追加。
 //! 2. **失败不破坏线程**：摘要正文先在内存里算完，两个 item 用一次
-//!    `ItemsUpserted` 批量写（PG 一个事务）。失败时历史里不会留下半条边界。
-//! 3. **不新增依赖 / 不调模型**：摘要是对当前上下文的确定性抽取（用户与助手的
+//!    `append_compaction` 批量写（PG 一个事务）。失败时历史里不会留下半条边界。
+//! 3. **快照校验与写在同一个事务里**：写入前确认线程没有 running run、最新 run
+//!    与历史尾部仍是读取快照时的值；任一不满足就整批拒绝（409
+//!    `compaction_in_progress`）。否则旧摘要可能排在新 run 的内容之后落库，
+//!    投影会把新内容当成"更早的历史"丢掉。
+//! 4. **不新增依赖 / 不调模型**：摘要是对当前上下文的确定性抽取（用户与助手的
 //!    可见文本），不依赖 provider 可用性；因此它是"总能成功"的压缩路径。
 //!
 //! 线程正在跑时返回 409 `compaction_in_progress`：追加的摘要不能和正在写同一
@@ -21,7 +25,7 @@
 use roostbot_agent::message::{Message, Role, summary_message};
 use roostbot_core::{ItemId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemKind, ItemStatus};
-use roostbot_store::{HistoryProjection, ProjectionPolicy, StoredThread, ThreadEvent};
+use roostbot_store::{HistoryProjection, ProjectionPolicy, StoreError, StoredThread};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -127,11 +131,20 @@ pub async fn compact(
         roostbot_compaction::estimate_messages_tokens(&[summary_message(summary_text.clone())]);
     let dropped_turns = dropped_turn_count(&stored, turn_id);
 
-    // 确定性 id：同一线程 + 同一历史尾部 + 同一入口 → 同一行。
-    let seed = stored
+    // 历史尾部以存储里**最新**的一条为准：`load` 在 PG 侧有 5000 条上限
+    // （历史投影窗口），长线程上不能拿 `stored.items.last()` 当快照版本；
+    // `load_page` 的默认游标才是"最新一页"。
+    let expected_tail = state
+        .stores
+        .thread
+        .load_page(thread_id, roostbot_store::thread::PageCursor::default(), 1)
+        .await?
         .items
         .last()
-        .map_or_else(|| "empty".to_owned(), |item| item.id.to_string());
+        .map(|item| item.id);
+
+    // 确定性 id：同一线程 + 同一历史尾部 + 同一入口 → 同一行。
+    let seed = expected_tail.map_or_else(|| "empty".to_owned(), |id| id.to_string());
     let summary_item_id = deterministic_id(thread_id, latest.run_id, kind, "summary", &seed);
     let compaction_item_id = deterministic_id(thread_id, latest.run_id, kind, "ledger", &seed);
 
@@ -157,18 +170,34 @@ pub async fn compact(
             summary_item_id: Some(summary_item_id),
         },
     };
-    // 一个批次 = 一个事务（PG）。要么摘要与账本都在，要么都不在。
-    state
+    // 一个批次 = 一个事务（PG），而且**校验与写入在同一事务里**：
+    // 只要快照之后起了新 run / 历史尾部变了 / 线程正在跑，就整批拒绝。
+    // 否则基于旧快照的摘要可能排在新 run 的内容之后落库，投影会把它当成
+    // "更早的历史"直接丢掉。
+    match state
         .stores
         .thread
-        .append(
+        .append_compaction(
             thread_id,
-            ThreadEvent::ItemsUpserted {
-                run_id: latest.run_id,
-                items: vec![summary_item, ledger],
-            },
+            latest.run_id,
+            expected_tail,
+            vec![summary_item, ledger],
         )
-        .await?;
+        .await
+    {
+        Ok(()) => {}
+        Err(StoreError::Conflict(_)) => {
+            // 两个并发压缩可能基于同一快照：先到的那次写的是一组确定性 id，
+            // 重读一次就能按幂等语义返回同样的结果；其余冲突（起了新 run /
+            // 历史变了）照旧 409。
+            let stored = state.stores.thread.load(thread_id).await?;
+            if let Some(existing) = idempotent_result(&stored, kind) {
+                return Ok(existing);
+            }
+            return Err(compaction_in_progress(thread_id));
+        }
+        Err(err) => return Err(err.into()),
+    }
 
     Ok(CompactionResult {
         summary_text,
@@ -178,6 +207,15 @@ pub async fn compact(
         summary_item_id: Some(summary_item_id),
         noop: false,
     })
+}
+
+/// 线程正在跑 / 快照失效时给前端的 409（前端已认识这个码）。
+fn compaction_in_progress(thread_id: ThreadId) -> ApiError {
+    ApiError::conflict_with(json!({
+        "code": "compaction_in_progress",
+        "message": "线程正在跑或历史已变化，等这一回合结束后再压缩",
+        "thread_id": thread_id.to_string(),
+    }))
 }
 
 /// 最后一次压缩之后没有新对话 → 直接回读旧摘要（幂等）。
