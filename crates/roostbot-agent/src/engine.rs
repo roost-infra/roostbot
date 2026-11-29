@@ -453,7 +453,9 @@ impl Engine {
         ctx.emit(AgentEvent::RunStarted);
 
         match self.middlewares.before_turn(ctx).await {
-            Flow::Continue => {}
+            // `Refuse` 是调用级的（见 `Flow::Refuse`）：这里没有"这一次调用"可拒绝，
+            // 按 Continue 处理，不悄悄结束回合。
+            Flow::Continue | Flow::Refuse { .. } => {}
             Flow::Stop { reason } => {
                 return self.finish_stopped(ctx, reason, Usage::default()).await;
             }
@@ -467,9 +469,6 @@ impl Engine {
                     .finish_parked(ctx, reason, payload, Usage::default())
                     .await;
             }
-            // `Refuse` 是调用级的（见 `Flow::Refuse`）：没有"这一次调用"可拒绝，
-            // 按 Continue 处理，不悄悄结束回合。
-            Flow::Refuse { .. } => {}
         }
 
         let mut usage = Usage::default();
@@ -593,7 +592,8 @@ impl Engine {
             };
 
             match self.middlewares.before_model(ctx, &mut request).await {
-                Flow::Continue => {}
+                // 同 `before_turn`：调用级判定在这里没有意义。
+                Flow::Continue | Flow::Refuse { .. } => {}
                 Flow::Stop { reason } => return self.finish_stopped(ctx, reason, usage).await,
                 Flow::Interrupt { reason, payload } => {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
@@ -601,8 +601,6 @@ impl Engine {
                 Flow::Park { reason, payload } => {
                     return self.finish_parked(ctx, reason, payload, usage).await;
                 }
-                // 同 `before_turn`：调用级判定在这里没有意义。
-                Flow::Refuse { .. } => {}
             }
 
             // ---- 上下文压缩：默认只在回合边界跑，中途仅"不压会超窗"例外 ----
@@ -810,7 +808,8 @@ impl Engine {
             ));
 
             match self.middlewares.after_model(ctx, &mut response).await {
-                Flow::Continue => {}
+                // 同 `before_turn`：调用级判定在这里没有意义。
+                Flow::Continue | Flow::Refuse { .. } => {}
                 Flow::Stop { reason } => return self.finish_stopped(ctx, reason, usage).await,
                 Flow::Interrupt { reason, payload } => {
                     return self.finish_interrupted(ctx, reason, payload, usage).await;
@@ -818,8 +817,6 @@ impl Engine {
                 Flow::Park { reason, payload } => {
                     return self.finish_parked(ctx, reason, payload, usage).await;
                 }
-                // 同 `before_turn`：调用级判定在这里没有意义。
-                Flow::Refuse { .. } => {}
             }
 
             if tool_calls.is_empty() {
@@ -1028,7 +1025,8 @@ impl Engine {
                             output.content.clone(),
                         ));
                         match self.middlewares.after_tool(ctx, &call.id, &output).await {
-                            Flow::Continue => {}
+                            // 结果已经产生，没有"这一次调用"可拒绝（见 `Flow::Refuse`）。
+                            Flow::Continue | Flow::Refuse { .. } => {}
                             Flow::Stop { reason } => {
                                 abort_all(&dispatched);
                                 return self.finish_stopped(ctx, reason, usage).await;
@@ -1041,8 +1039,6 @@ impl Engine {
                                 abort_all(&dispatched);
                                 return self.finish_parked(ctx, reason, payload, usage).await;
                             }
-                            // 结果已经产生，没有"这一次调用"可拒绝（见 `Flow::Refuse`）。
-                            Flow::Refuse { .. } => {}
                         }
                     }
                     Err(err) => {
