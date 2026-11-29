@@ -485,7 +485,6 @@ pub fn merge_role_skills(
     }
     whitelist
 }
-}
 
 /// 子代理段（issue #190）：角色提示词 + 独立工作目录。
 ///
@@ -497,7 +496,10 @@ pub fn merge_role_skills(
 ///
 /// 两个都缺席 → `None`（不写空段，普通线程字节不变）。
 #[must_use]
-pub fn render_subagent_section(role_prompt: Option<&str>, work_dir: Option<&str>) -> Option<String> {
+pub fn render_subagent_section(
+    role_prompt: Option<&str>,
+    work_dir: Option<&str>,
+) -> Option<String> {
     let role_prompt = role_prompt.map(str::trim).filter(|text| !text.is_empty());
     let work_dir = work_dir.map(str::trim).filter(|text| !text.is_empty());
     if role_prompt.is_none() && work_dir.is_none() {
@@ -723,8 +725,9 @@ mod tests {
     /// （普通线程的字节因此不受影响）。
     #[test]
     fn subagent_segment_sits_between_identity_and_profile() {
-        let role = render_subagent_section(Some("你只做只读检索。"), Some(".subagents/sa-1a2b3c4d"))
-            .expect("有内容就该有这一段");
+        let role =
+            render_subagent_section(Some("你只做只读检索。"), Some(".subagents/sa-1a2b3c4d"))
+                .expect("有内容就该有这一段");
         let text = render_session_full(
             Some(identity("风控分析师", "analyst", "先问仓位")),
             Some("## 用户投资画像\n- 风险偏好：稳健\n"),

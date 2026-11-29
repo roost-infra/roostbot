@@ -560,6 +560,15 @@ impl RealSubAgentSpawner {
                 return;
             }
             let text = Self::outcome_text(&outcome);
+            // issue #190：**先**写断点（水位 + 结案报告），**再**写登记终态。
+            //
+            // 顺序是实质而不是风格：只要登记还是 `running`，`send` / `resume` 都会被
+            // 挡住；反过来则存在一个窗口——调用方看到终态、`reopen` 把登记改回
+            // `running` 并清掉报告，而本函数随后才写断点，于是把**旧回合**的
+            // `turn_id` / `item_seq` 与旧结论盖到新回合的断点上。
+            spawner
+                .write_watermark(&handle, turn_id, status, text.as_deref())
+                .await;
             if let Err(err) = spawner
                 .state
                 .stores
@@ -569,11 +578,6 @@ impl RealSubAgentSpawner {
             {
                 tracing::warn!(name = %handle.id, error = %err, "写子代理终态失败");
             }
-            // issue #190：收口时把**断点水位**写下来，`resume` 靠它知道"上次到哪儿"。
-            // 与 `report_to` 写的报告是**不同的列**，两者互不覆盖。
-            spawner
-                .write_watermark(&handle, turn_id, status, text.as_deref())
-                .await;
             // issue #81：等这个子 run 的父回合已经 park，把等待置 ready 并尽力
             // 立刻唤醒（跨进程 / 父进程已死的情况由 worker 的 run_waker 兜底）。
             let wait_outcome = match status {
