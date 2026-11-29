@@ -201,22 +201,28 @@ pub fn sandbox_name(workspace_id: &str) -> String {
 
 /// 把 tier 的默认资源 / 派生 snapshot 名并进 spec（issue #97 P0）。
 ///
-/// - 显式 `spec.cpus` / `spec.memory_mb` 优先于 tier 默认值；
+/// - 显式 `spec.image` 优先；
 /// - 配置了 `ROOSTBOT_DAYTONA_SNAPSHOT` 时它优先于按 tier+recipe 派生的名字；
-/// - 只填空，不覆盖控制面明确要的资源。
+/// - 只填空，不覆盖控制面明确要的镜像。
+///
+/// **不把 `TierResources` 填进 `spec.cpus/memory_mb`**：tier 的语义是一档一份
+/// snapshot，资源已经烘进那份 snapshot。hosted Daytona v0.148.0 的 create
+/// controller 在没有 `buildInfo` 时拒绝任何 cpu/gpu/memory/disk
+/// （`sandbox.controller.ts:281-291`），而带 snapshot 的 create 更不能发资源——
+/// 这正是 #145。只有完全没有 snapshot 的 create 才会发 spec 里的资源
+/// （见 [`create_body`]）。
 #[must_use]
 pub fn apply_tier(
     mut spec: SandboxSpec,
     tier: Option<SandboxTier>,
     configured_snapshot: Option<&str>,
 ) -> SandboxSpec {
-    if let Some(tier) = tier {
-        let resources = tier.resources();
-        spec.cpus = spec.cpus.or(Some(f32::from(resources.cpu)));
-        spec.memory_mb = spec.memory_mb.or(Some(resources.memory_mb));
-        if spec.image.is_none() && configured_snapshot.is_none() {
-            spec.image = Some(default_snapshot_name(tier));
-        }
+    if let Some(tier) = tier
+        && spec.image.is_none()
+        && configured_snapshot.is_none()
+    {
+        // tier 必然对应一份 snapshot：派生名字，资源跟着 snapshot 走。
+        spec.image = Some(default_snapshot_name(tier));
     }
     spec
 }
@@ -226,6 +232,11 @@ pub fn apply_tier(
 ///
 /// 注意单位：`memory` 是 **GB 整数**、`cpu` 是 **核数整数**、`autoStopInterval` 是分钟。
 /// `sandbox`（snapshot）来自 `spec.image` 或 provider 的默认 snapshot。
+///
+/// **带 snapshot 时不发 cpu/memory**（#145）：Daytona v0.148.0 的
+/// `sandbox.controller.ts:281-291` 在没有 `buildInfo` 时拒绝任何
+/// cpu/gpu/memory/disk；资源必须烘进 snapshot。只有最终 snapshot 为空时才把
+/// spec 的资源放进 body。
 pub fn create_body(
     spec: &SandboxSpec,
     default_snapshot: Option<&str>,
@@ -260,19 +271,23 @@ pub fn create_body(
         }
         body.insert("snapshot".to_owned(), json!(snapshot));
     }
-    if let Some(cpus) = spec.cpus {
-        if !(cpus.is_finite() && cpus > 0.0) {
-            return Err(fatal(format!("cpus 必须是正数: {cpus}")));
+    // snapshot 非空时资源已经烘进镜像：Daytona 的 create controller 在缺少
+    // `buildInfo` 时会直接拒绝 cpu/gpu/memory/disk（#145）。所以两者互斥。
+    if spec.image.as_deref().or(default_snapshot).is_none() {
+        if let Some(cpus) = spec.cpus {
+            if !(cpus.is_finite() && cpus > 0.0) {
+                return Err(fatal(format!("cpus 必须是正数: {cpus}")));
+            }
+            // Daytona 只收整数核；1.5 → 2（宁可多给，不要少给）。
+            let cores = u32::try_from(cpus.ceil() as i64).unwrap_or(1).max(1);
+            body.insert("cpu".to_owned(), json!(cores));
         }
-        // Daytona 只收整数核；1.5 → 2（宁可多给，不要少给）。
-        let cores = u32::try_from(cpus.ceil() as i64).unwrap_or(1).max(1);
-        body.insert("cpu".to_owned(), json!(cores));
-    }
-    if let Some(memory_mb) = spec.memory_mb {
-        if memory_mb == 0 {
-            return Err(fatal("memory_mb 必须是正数"));
+        if let Some(memory_mb) = spec.memory_mb {
+            if memory_mb == 0 {
+                return Err(fatal("memory_mb 必须是正数"));
+            }
+            body.insert("memory".to_owned(), json!(memory_mb.div_ceil(1024)));
         }
-        body.insert("memory".to_owned(), json!(memory_mb.div_ceil(1024)));
     }
     if let Some(minutes) = spec.auto_stop_minutes {
         body.insert("autoStopInterval".to_owned(), json!(minutes));
@@ -522,6 +537,54 @@ impl DaytonaClient {
             .ok_or_else(|| ExecError::Sandbox {
                 kind: SandboxFailureKind::Transient,
                 message: format!("toolbox-proxy-url 响应缺 url 字段: {value}"),
+            })
+    }
+
+    /// 端口预览：`GET /sandbox/{id}/ports/{port}/signed-preview-url`（**控制面**，不是 toolbox）。
+    ///
+    /// 响应形如 `{"url": "...", "expiresAt"?: "..."}`；签名 URL 已把访问 token
+    /// 嵌进地址（Daytona 文档 "signed preview URL"），调用方不需要再设
+    /// `x-daytona-preview-token` 头。上游若额外回 `token` 字段也照收不误。
+    ///
+    /// 上游没有这个能力（路由不存在 / 端口未开放 / 部署没启用 preview）时回
+    /// **404 / 501**：返回 `Ok(None)`，由桌面层翻成 `DesktopError::Unavailable`。
+    /// 这里不猜 URL——猜出来的地址会让前端显示一个永远连不上的 iframe。
+    pub(crate) async fn signed_preview_url(
+        &self,
+        id: &str,
+        port: u16,
+    ) -> Result<Option<Value>, ExecError> {
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                &self.api(&format!("/sandbox/{id}/ports/{port}/signed-preview-url")),
+            )
+            .send()
+            .await
+            .map_err(|err| transport_error(&err))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::NOT_IMPLEMENTED
+        {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let code = status.as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(http_error(code, &body));
+        }
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(Some(Value::Null));
+        }
+        let text = response.text().await.map_err(|err| transport_error(&err))?;
+        if text.trim().is_empty() {
+            return Ok(Some(Value::Null));
+        }
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|err| ExecError::Sandbox {
+                kind: SandboxFailureKind::Transient,
+                message: format!("daytona 返回了无法解析的 JSON: {err}; body = {text}"),
             })
     }
 }
@@ -1331,16 +1394,40 @@ mod tests {
         assert_eq!(body["name"], "roostbot-ws-ws-012345678");
         assert_eq!(body["snapshot"], "roostbot/snap:1");
         assert_eq!(body["env"]["A"], "1");
-        // cpu 只收整数核：1.5 → 2。
-        assert_eq!(body["cpu"], 2);
-        // memory 只收 GB：1536 MiB → 2 GB。
-        assert_eq!(body["memory"], 2);
         assert_eq!(body["autoStopInterval"], 15);
         assert_eq!(body["target"], "us-east-1");
+        // #145：带 snapshot 时资源必须烘进 snapshot，不能再发 cpu/memory
+        // （Daytona controller 在无 buildInfo 时直接拒绝）。
+        assert!(body.get("cpu").is_none(), "带 snapshot 不能发 cpu: {body}");
+        assert!(
+            body.get("memory").is_none(),
+            "带 snapshot 不能发 memory: {body}"
+        );
         assert_eq!(
             body["labels"]["roostbot.workspace_id"],
             json!(spec().workspace_id)
         );
+    }
+
+    /// #145 另一条路径：最终没有 snapshot 时才发资源，并保持单位换算。
+    #[test]
+    fn create_body_sends_resources_only_without_a_snapshot() {
+        let mut spec = spec();
+        spec.image = None;
+        let body = create_body(&spec, None, None).unwrap();
+        assert!(body.get("snapshot").is_none());
+        // cpu 只收整数核：1.5 → 2。
+        assert_eq!(body["cpu"], 2);
+        // memory 只收 GB：1536 MiB → 2 GB。
+        assert_eq!(body["memory"], 2);
+
+        // 非法资源仍然在真正要发的时候校验。
+        let mut bad = spec;
+        bad.cpus = Some(0.0);
+        assert!(create_body(&bad, None, None).is_err());
+        let mut bad = spec;
+        bad.memory_mb = Some(0);
+        assert!(create_body(&bad, None, None).is_err());
     }
 
     #[test]
@@ -1452,8 +1539,9 @@ mod tests {
         assert_eq!(request.header("authorization"), Some("Bearer secret-key"));
         let body = request.json();
         assert_eq!(body["snapshot"], "roostbot/snap:1");
-        assert_eq!(body["cpu"], 2);
-        assert_eq!(body["memory"], 2);
+        // #145：带 snapshot 时不能再发资源。
+        assert!(body.get("cpu").is_none(), "{body}");
+        assert!(body.get("memory").is_none(), "{body}");
         assert_eq!(body["autoStopInterval"], 15);
     }
 
@@ -1989,19 +2077,28 @@ mod tests {
             && request.json()["command"] == "mkdir -p -- /home/workspace/test/dir"));
     }
 
+    /// #145：tier 的资源烘进 snapshot，不再填进 `spec.cpus/memory_mb`，
+    /// 因此 create body 里也不会出现 cpu/memory。
     #[test]
-    fn tier_fills_resources_and_derives_snapshot_name() {
+    fn tier_derives_the_snapshot_without_filling_create_resources() {
         let applied = apply_tier(
             SandboxSpec::new("ws-tier"),
             Some(SandboxTier::Performance),
             None,
         );
-        assert_eq!(applied.cpus, Some(4.0));
-        assert_eq!(applied.memory_mb, Some(8192));
+        assert_eq!(applied.cpus, None, "tier 资源只能烘进 snapshot");
+        assert_eq!(applied.memory_mb, None);
         assert_eq!(
             applied.image.as_deref(),
             Some(default_snapshot_name(SandboxTier::Performance).as_str())
         );
+        let body = create_body(&applied, None, None).unwrap();
+        assert_eq!(
+            body["snapshot"],
+            json!(default_snapshot_name(SandboxTier::Performance))
+        );
+        assert!(body.get("cpu").is_none(), "{body}");
+        assert!(body.get("memory").is_none(), "{body}");
 
         // 没有 tier：完全不动 spec（保持旧行为）。
         let untouched = apply_tier(SandboxSpec::new("ws-plain"), None, None);
@@ -2017,17 +2114,26 @@ mod tests {
         spec.memory_mb = Some(2048);
         spec.image = Some("my-snap:1".to_owned());
         let applied = apply_tier(spec, Some(SandboxTier::Max), Some("configured:1"));
-        assert_eq!(applied.cpus, Some(1.0), "显式 CPU 优先");
-        assert_eq!(applied.memory_mb, Some(2048), "显式内存优先");
+        assert_eq!(
+            applied.cpus,
+            Some(1.0),
+            "显式 CPU 保留（但带 snapshot 不发）"
+        );
+        assert_eq!(applied.memory_mb, Some(2048), "显式内存保留");
         assert_eq!(applied.image.as_deref(), Some("my-snap:1"), "显式镜像优先");
 
-        // 只有配置的 snapshot：tier 填资源，但不覆盖 snapshot。
+        // 只有配置的 snapshot：tier 不覆盖 snapshot，也不填资源。
         let applied = apply_tier(
             SandboxSpec::new("ws-config"),
             Some(SandboxTier::Standard),
             Some("configured:1"),
         );
         assert_eq!(applied.image, None, "create_body 会用 default_snapshot");
-        assert_eq!(applied.cpus, Some(2.0));
+        assert_eq!(applied.cpus, None, "#145：带 snapshot 不填资源");
+        assert_eq!(applied.memory_mb, None);
+        let body = create_body(&applied, Some("configured:1"), None).unwrap();
+        assert_eq!(body["snapshot"], "configured:1");
+        assert!(body.get("cpu").is_none(), "{body}");
+        assert!(body.get("memory").is_none(), "{body}");
     }
 }

@@ -32,8 +32,8 @@ use thiserror::Error;
 
 pub use daytona::{DEFAULT_SANDBOX_ROOT, ROOT_ENV, sandbox_workspace_path};
 pub use desktop::{
-    DesktopError, DesktopInput, DesktopRegistry, DesktopRuntime, DesktopStatus, MouseButton,
-    desktop_runtime_from_env,
+    DEFAULT_DESKTOP_PORT, DESKTOP_PORT_ENV, DesktopError, DesktopInput, DesktopRegistry,
+    DesktopRuntime, DesktopStatus, MouseButton, desktop_runtime_from_env,
 };
 pub use local::allow_local_exec_from_env;
 pub use roostbot_exec::{
@@ -113,6 +113,11 @@ pub struct DaytonaSettings {
     /// 宿主工作区 `…/workspaces/<owner>/<dir>` 会被映射到这里（`<root>/<dir>`）；
     /// 容器里没有宿主路径，见 `docs/design/sandbox-providers.md` §9。
     pub root: String,
+    /// 桌面 VNC 端口（`ROOSTBOT_DAYTONA_DESKTOP_PORT`，默认 6080）。
+    ///
+    /// `None` = 不声明桌面能力。预览走 Daytona 控制面的端口预览端点；
+    /// toolbox 没有 `/computeruse/preview` 路由（#146）。
+    pub desktop_port: Option<u16>,
 }
 
 impl Default for SandboxSettings {
@@ -133,6 +138,7 @@ impl Default for SandboxSettings {
                 target: None,
                 tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
+                desktop_port: Some(desktop::DEFAULT_DESKTOP_PORT),
             },
             allow_local_exec: false,
         }
@@ -197,6 +203,18 @@ impl SandboxSettings {
             value
                 .trim_end_matches('/')
                 .clone_into(&mut settings.daytona.root);
+        }
+        // 桌面端口：空白显式关闭桌面（`transports()` 返回空）；非法值告警后保留默认。
+        match std::env::var(desktop::DESKTOP_PORT_ENV) {
+            Ok(value) if value.trim().is_empty() => settings.daytona.desktop_port = None,
+            Ok(value) => match value.trim().parse::<u16>() {
+                Ok(port) if port > 0 => settings.daytona.desktop_port = Some(port),
+                _ => tracing::warn!(
+                    value,
+                    "非法的 ROOSTBOT_DAYTONA_DESKTOP_PORT（1..=65535），忽略"
+                ),
+            },
+            Err(_) => {}
         }
         settings.ssh = SshSettings::from_env();
         settings.allow_local_exec = matches!(
@@ -447,6 +465,7 @@ mod tests {
                 target: None,
                 tier: None,
                 root: DEFAULT_SANDBOX_ROOT.to_owned(),
+                desktop_port: Some(DEFAULT_DESKTOP_PORT),
             },
             ..SandboxSettings::default()
         }
