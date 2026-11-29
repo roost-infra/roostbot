@@ -4,8 +4,14 @@
  * to a configured label + icon + a key both locales carry, and a market
  * result's `{summary, artifact}` answer prints its summary, not the envelope.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { Wrench } from 'lucide-react';
+
+// This module graph reaches the bars client, which loads `@/lib/supabase` and
+// with it @supabase/realtime-js; that reads `window` at import and cannot load
+// under a node environment. These tests cover pure readers, so the browser-only
+// client is stubbed out rather than the pragma being dropped.
+vi.mock('@/lib/supabase', () => ({ supabase: null }));
 import type { TFn } from '@/lib/elapsed';
 import enUS from '@/locales/en-US.json';
 import zhCN from '@/locales/zh-CN.json';

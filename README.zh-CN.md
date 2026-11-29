@@ -169,7 +169,7 @@ just record-transcripts
 #     regenerate_transcripts -- --ignored
 ```
 
-详见 `docs/adr/0021-transcript-replay.md`。
+详见 `docs/adr/0028-transcript-replay.md`。
 
 ## 架构
 

@@ -234,10 +234,10 @@ P0.0 → P0.3/P0.4 → P1（FE 已完成，等 BE 收口）→ P2 → P3 → P4
 - [ ] **虚拟化 / 长列表**（对应 `web-frontend-performance.md` 的 DOM 上限）
 - [ ] **揭示策略**（typing/reveal 目前是"到达即显示"，dsalpha 的 0.45s 滞后没有照抄——需确认是否要动画）
 - [ ] **steer 乐观行与作答链路**（依赖后端缺口 3；审批作答 `POST /approvals/{id}/answer` 尚未接）
-- [ ] **retry**（`/retry` 与 hitl_response 仍是旧后端形状）
+- [x] **retry**：`POST /threads/{id}/retry` 按 202 + `Content-Location` 接上 events 订阅；`retry` / `turn_completed.recovery` 帧经 `projectFrame` 投影成前端 `retry` 事件（ADR 0023）
 - [ ] **`finish` 分支**（`processStreamEvent` 里暂无分支，等渲染层接）
-- [ ] **5 个过期断言测试**：`api.test.ts` 4 个（断言 `/messages/replay`）+ `api.stop.test.ts` 2 个（断言 `/cancel`）——端点是我们有意换的，测试要跟着改
-- [ ] **vitest 基线红**：646 个测试文件因缺少 jsdom 默认环境而红（与本分支无关），需要修 `vitest.config` 的 environment
+- [x] **过期断言测试**：`api.test.ts`（`/messages/replay`）与 `api.stop.test.ts`（`/cancel` → `turns/{id}/interrupt`、202+events 两段式取流）已按新端点改
+- [x] **vitest 基线**：`vitest.config.ts` 双 project 已补，全量 `pnpm test` 全绿，见 `docs/test-baseline.md`
 
 ## 一个实现洞察（值得记住）
 

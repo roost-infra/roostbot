@@ -18,6 +18,7 @@ import {
   errorEvent,
   reasoningChunk,
   reasoningSignal,
+  retryNotice,
   textChunk,
   textFinish,
   todoUpdate,
@@ -138,6 +139,20 @@ export function projectFrame(frame: RoostbotFrameWithEvent, hint?: FrameHint): F
       const disposition = asString(frame.disposition) ?? '';
       if (disposition !== 'steered') return [];
       return stampAll([{ event: 'steering_delivered', messages: [] }]);
+    }
+
+    case 'retry': {
+      // A retryable failure (ADR 0023). The frame is recovery advice, not a
+      // terminal fact: `turn_completed{failed}` follows it.
+      return stampAll([retryNotice({
+        runId,
+        errorType: asString(frame.error_type),
+        message: asString(frame.message) ?? '',
+        autoRetry: frame.auto_retry === true,
+        retryCount: asNumber(frame.retry_count),
+        maxRetries: asNumber(frame.max_retries),
+        recovery: asString(frame.recovery) ?? 'retry',
+      })]);
     }
 
     case 'turn_completed': {

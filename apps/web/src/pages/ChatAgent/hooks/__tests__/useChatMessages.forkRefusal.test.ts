@@ -42,7 +42,7 @@ vi.mock('../utils/threadStorage', () => ({
 
 vi.mock('../../utils/api', async () => (await import('./chatHookHarness')).apiMockModule());
 
-import { fetchThreadTurns, getReportBackStatus, getWorkflowStatus, reconnectToWorkflowStream, replayThreadHistory, sendChatMessageStream, sendHitlResponse, sendRetryStream, watchThread } from '../../utils/api';
+import { fetchThreadTurns, getReportBackStatus, getWorkflowStatus, reconnectToWorkflowStream, replayThreadHistory, sendApprovalAnswer, sendChatMessageStream, sendRetryStream, watchThread } from '../../utils/api';
 import { useChatMessages } from '../useChatMessages';
 import type { AssistantMessage } from '@/types/chat';
 
@@ -52,7 +52,7 @@ const mockFetchTurns = fetchThreadTurns as Mock;
 const mockReplay = replayThreadHistory as Mock;
 const mockSendStream = sendChatMessageStream as Mock;
 const mockRetryStream = sendRetryStream as Mock;
-const mockSendHitl = sendHitlResponse as Mock;
+const mockAnswerApproval = sendApprovalAnswer as Mock;
 const mockStatus = getWorkflowStatus as Mock;
 const mockReconnect = reconnectToWorkflowStream as Mock;
 
@@ -536,13 +536,13 @@ describe('useChatMessages – an answer to a pause a fork replaced', () => {
 
   const refusedAnswers = {
     route: () =>
-      mockSendHitl.mockRejectedValue(
+      mockAnswerApproval.mockRejectedValue(
         Object.assign(new Error(REFUSAL), { status: 409, errorInfo: { code: 'stale_fork', message: REFUSAL } }),
       ),
     // The run id arrives with the headers, before START refuses the answer.
     frame: () =>
-      mockSendHitl.mockImplementation(
-        async (_answer: unknown, _ws: string, _tid: string, { onEvent, onRunIdResolved }: { onEvent: Emit; onRunIdResolved: (id: string) => void }) => {
+      mockAnswerApproval.mockImplementation(
+        async (_approvalId: string, _decision: string, _message: string | undefined, _threadId: string, { onEvent, onRunIdResolved }: { onEvent: Emit; onRunIdResolved: (id: string) => void }) => {
           onRunIdResolved('run-never-started');
           onEvent(refusalFrame('stale_fork', REFUSAL));
           return { disconnected: false, aborted: false };
@@ -565,7 +565,7 @@ describe('useChatMessages – an answer to a pause a fork replaced', () => {
 
     await waitFor(() => expect(mockReplay).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(result.current.isLoadingHistory).toBe(false));
-    expect(mockSendHitl).toHaveBeenCalledTimes(1);
+    expect(mockAnswerApproval).toHaveBeenCalledTimes(1);
     expect(texts(result.current.messages, 'user')).toEqual(['question 0', 'question 1', 'question 2', 'question 3 from elsewhere']);
     expect(texts(result.current.messages, 'assistant')).toEqual(['answer 0', 'answer 1', 'answer 2', 'answer 3']);
     expect(approvalCard(result.current.messages)).toBeUndefined();
@@ -578,11 +578,13 @@ describe('useChatMessages – an answer to a pause a fork replaced', () => {
       await result.current.handleSendMessage('question 4');
     });
     await waitFor(() => expect(approvalCard(result.current.messages, 'int-2')?.status).toBe('pending'));
-    mockSendHitl.mockReset();
-    mockSendHitl.mockResolvedValue({ disconnected: false, aborted: false });
+    mockAnswerApproval.mockReset();
+    mockAnswerApproval.mockResolvedValue({ disconnected: false, aborted: false });
     await approve(result, 'int-2');
-    await waitFor(() => expect(mockSendHitl).toHaveBeenCalledTimes(1));
-    expect(Object.keys(mockSendHitl.mock.calls[0][0])).toEqual(['int-2']);
+    await waitFor(() => expect(mockAnswerApproval).toHaveBeenCalledTimes(1));
+    // The row is answered by its own approval id, which for this interrupt is
+    // also its id (the card's provider names no separate one).
+    expect(mockAnswerApproval.mock.calls[0][0]).toBe('int-2');
   });
 });
 
@@ -751,7 +753,7 @@ describe('useChatMessages – a Retry the server refuses', () => {
     });
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     // The answer's run fails where the view can only offer Retry.
-    mockSendHitl.mockImplementation(async (_answer: unknown, _ws: string, _tid: string, { onEvent, onRunIdResolved }: SendOptions) => {
+    mockAnswerApproval.mockImplementation(async (_approvalId: string, _decision: string, _message: string | undefined, _threadId: string, { onEvent, onRunIdResolved }: SendOptions) => {
       onRunIdResolved?.('run-answer');
       onEvent({ event: 'error', thread_id: 'th-1', error: 'boom', type: 'workflow_error', error_type: 'unknown', recovery: 'retry', run_id: 'run-answer' });
       return { disconnected: false, aborted: false };

@@ -1,14 +1,15 @@
 /**
- * A turn the server ends with `retry` instead of `error`.
+ * A turn the server ends with a `retry` frame instead of an `error`.
  *
- * The server sends it when a run fails before reaching the agent on an error
- * it classes as transient (a computer still starting can hold the turn past
- * its 60s lock), finalizes the run as a retryable failure, then re-raises,
- * which drops the connection. The client resends on its own a bounded number
- * of times, and leaves a failed reply with Retry on it when it stops. The frame
- * names the recovery: POST /retry for a run the server started, the same send
- * again when it started none. The POST streams run through the real transport,
- * so the frames are the server's bytes, parsed as the browser parses them.
+ * ADR 0023: the frame is recovery advice for a failed attempt — `POST /retry`
+ * for a run the server started, the same send again for one it never did. The
+ * client resends on its own a bounded number of times and leaves a failed
+ * reply with Retry on it when it stops. It arrives after `turn_started`, so it
+ * is advice for the whole run, not only for a reader that broke early.
+ *
+ * The transport is stubbed at the api boundary and driven with the frontend
+ * events the projector emits; the wire form and its retry mapping live in
+ * `lib/roostbot/__tests__/projectFrame.test.ts`.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
@@ -34,11 +35,122 @@ vi.mock('../utils/threadStorage', () => ({
   removeStoredThreadId: vi.fn(),
 }));
 
-vi.mock('../../utils/api', async (importOriginal) => {
-  const real = await importOriginal<typeof import('../../utils/api')>();
-  return (await import('./chatHookHarness')).apiMockModule({
-    sendChatMessageStream: real.sendChatMessageStream,
-    sendRetryStream: real.sendRetryStream,
+// The transport is stubbed at the api boundary: the frames below are the
+// frontend events the projector emits (the wire form and its retry mapping are
+// pinned in lib/roostbot/__tests__/projectFrame.test.ts). What this suite owns
+// is the hook's recovery: what it sends again, when, and what it shows.
+const h = vi.hoisted(() => {
+  interface Call {
+    path: 'messages' | 'retry';
+    body: Record<string, unknown>;
+    requestKey: string | null;
+    subagentsAllowed?: boolean;
+    additionalContext: Record<string, unknown>[] | null;
+  }
+  const calls: Call[] = [];
+  /** One SSE block (or several) → the events its lines describe. */
+  const parse = (text: string): Record<string, unknown>[] => {
+    const events: Record<string, unknown>[] = [];
+    let name = '';
+    for (const raw of text.split('\n')) {
+      const line = raw.trimEnd();
+      if (line.startsWith(':')) continue;
+      if (line.startsWith('event: ')) name = line.slice(7).trim();
+      else if (line.startsWith('data: ')) {
+        try {
+          events.push({ ...(JSON.parse(line.slice(6)) as Record<string, unknown>), event: name });
+        } catch {
+          // A malformed fixture line names no event to deliver.
+        }
+        name = '';
+      } else if (line === '') name = '';
+    }
+    return events;
+  };
+  interface Outcome { runId?: string; frames?: string[]; drop?: boolean; conflict?: Record<string, unknown> }
+  const run = (
+    outcome: Outcome,
+    onEvent: (event: Record<string, unknown>) => void,
+    onRunIdResolved: ((runId: string, threadId: string | null) => void) | null | undefined,
+    threadId: string | null,
+  ) => {
+    if (outcome.conflict) {
+      throw Object.assign(new Error(String(outcome.conflict.message ?? 'refused')), {
+        status: 409,
+        errorInfo: outcome.conflict,
+      });
+    }
+    if (outcome.runId) onRunIdResolved?.(outcome.runId, threadId);
+    for (const text of outcome.frames ?? []) for (const event of parse(text)) onEvent(event);
+    return { disconnected: !!outcome.drop, aborted: false, contentLocation: null };
+  };
+  return {
+    calls,
+    run,
+    onSend: null as null | ((n: number) => Outcome),
+    onRetry: null as null | ((n: number) => Outcome),
+  };
+});
+
+vi.mock('../../utils/api', async () => {
+  const { apiMockModule } = await import('./chatHookHarness');
+  return apiMockModule({
+    sendChatMessageStream: async (
+      message: string,
+      _workspaceId: string,
+      threadId: string | null,
+      options: Record<string, unknown> = {},
+    ) => {
+      h.calls.push({
+        path: 'messages',
+        body: {
+          message,
+          ...(Array.isArray(options.additionalContext) && options.additionalContext.length > 0
+            ? { additional_context: options.additionalContext }
+            : {}),
+        },
+        requestKey: (options.requestKey as string | null) ?? null,
+        ...((options.threadSettings as { subagentsAllowed?: boolean } | undefined)?.subagentsAllowed !== undefined
+          ? { subagentsAllowed: (options.threadSettings as { subagentsAllowed: boolean }).subagentsAllowed }
+          : {}),
+        additionalContext: (options.additionalContext as Record<string, unknown>[] | null) ?? null,
+      });
+      if (!h.onSend) throw new Error('the test set no send outcome');
+      return h.run(
+        h.onSend(h.calls.filter((call) => call.path === 'messages').length),
+        options.onEvent as (event: Record<string, unknown>) => void,
+        options.onRunIdResolved as ((runId: string, threadId: string | null) => void) | null,
+        threadId,
+      );
+    },
+    sendRetryStream: async (
+      _workspaceId: string,
+      threadId: string,
+      onEvent: (event: Record<string, unknown>) => void,
+      _llmModel: unknown,
+      _reasoningEffort: unknown,
+      _fastMode: unknown,
+      onRunIdResolved: ((runId: string, threadId: string | null) => void) | null,
+      _signal: unknown,
+      _requestKey: unknown,
+      runId: string | null,
+      additionalContext: Record<string, unknown>[] | null,
+    ) => {
+      h.calls.push({
+        path: 'retry',
+        // ADR 0023: the route takes `run_id`; attachments/context are not sent.
+        body: runId ? { run_id: runId } : {},
+        requestKey: null,
+        additionalContext,
+      });
+      if (!h.onRetry) throw new Error('the test set no retry outcome');
+      return h.run(
+        h.onRetry(h.calls.filter((call) => call.path === 'retry').length),
+        onEvent,
+        onRunIdResolved,
+        threadId,
+      );
+    },
   });
 });
 
@@ -66,32 +178,20 @@ const RUN_END = `id: 3\nevent: run_end\ndata: {"outcome": "completed", "next_sum
 
 /** A 200 SSE response. `drop` ends the body the way the server's re-raise
  * does: the read rejects with a TypeError instead of finishing. */
-function sse(runId: string, frames: string[], { drop }: { drop: boolean }): Response {
-  const encoder = new TextEncoder();
-  const chunks = frames.map((f) => encoder.encode(f));
-  let next = 0;
-  const reader = {
-    read: async () => {
-      if (next < chunks.length) return { done: false, value: chunks[next++] };
-      if (drop) throw new TypeError('network error');
-      return { done: true, value: undefined };
-    },
-  };
-  const location = `/api/v1/threads/${TID}/messages/stream?run_id=${runId}`;
-  return {
-    ok: true,
-    status: 200,
-    headers: { get: (k: string) => (k.toLowerCase() === 'content-location' ? location : null) },
-    body: { getReader: () => reader },
-  } as unknown as Response;
+/** A fake stream: the frames a transport would deliver, and whether the link
+ * drops after them (a `reader.read()` TypeError, as the server's re-raise). */
+function sse(runId: string, frames: string[], { drop }: { drop: boolean }) {
+  return { runId, frames, drop };
 }
 
-interface Post { path: 'messages' | 'retry'; body: Record<string, unknown> }
-let posts: Post[] = [];
-let onSend: (n: number) => Response;
-let onRetry: (n: number) => Response;
-const retryPosts = () => posts.filter((p) => p.path === 'retry');
-const sendPosts = () => posts.filter((p) => p.path === 'messages');
+/** A 409 the send's route would answer: `{status, errorInfo}` as the transport
+ * throws it, carrying the code the recovery branches on. */
+function conflict(detail: Record<string, unknown>) {
+  return { conflict: detail };
+}
+
+const retryPosts = () => h.calls.filter((call) => call.path === 'retry');
+const sendPosts = () => h.calls.filter((call) => call.path === 'messages');
 
 const QUESTION = 'what moved NVDA today?';
 const CONTEXT = [{ type: 'image', data: 'data:image/png;base64,iVBORw0KGgo=', description: 'chart.png' }];
@@ -147,31 +247,18 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     mockReplay.mockResolvedValue(undefined);
     mockStatus.mockReset();
     mockStatus.mockResolvedValue({ can_reconnect: false, status: 'completed' });
-    posts = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      if (url.endsWith(`/threads/${TID}/retry`)) {
-        posts.push({ path: 'retry', body });
-        return onRetry(retryPosts().length);
-      }
-      if (url.endsWith(`/threads/${TID}/messages`)) {
-        posts.push({ path: 'messages', body });
-        return onSend(sendPosts().length);
-      }
-      // Anything else (a build check after the turn) gets a quiet miss.
-      return { ok: false, status: 404, headers: { get: () => null }, text: async () => '', json: async () => ({}) } as unknown as Response;
-    }));
+    h.calls.length = 0;
+    h.onSend = null;
+    h.onRetry = null;
   });
 
   afterEach(() => {
     vi.useRealTimers();
-    vi.unstubAllGlobals();
   });
 
   it('resends through /retry and keeps the reply streaming until the new attempt answers', async () => {
-    onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
-    onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
+    h.onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
+    h.onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
 
     const { result, published, statusCallsAtMount } = await mountAndSend();
 
@@ -190,7 +277,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     expect(retryPosts()).toHaveLength(1);
     // Pinned to the run that failed, so the server refuses rather than retry
     // a different turn's attempt.
-    expect(retryPosts()[0].body).toMatchObject({ workspace_id: WS, run_id: 'run-1' });
+    expect(retryPosts()[0].body).toMatchObject({ run_id: 'run-1' });
 
     const replies = assistants(result.current.messages);
     expect(replies).toHaveLength(1);
@@ -205,8 +292,8 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     // Every attempt fails the same way, and the server reports attempt 1 each
     // time (it does when the failure lands outside the run it numbers), so
     // only the client's own count can end the chain.
-    onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
-    onRetry = (n) => sse(`run-${n + 1}`, [STARTING, retryFrame(1)], { drop: true });
+    h.onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
+    h.onRetry = (n) => sse(`run-${n + 1}`, [STARTING, retryFrame(1)], { drop: true });
 
     const { result, published } = await mountAndSend();
 
@@ -229,7 +316,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     expect(published.some(settledEmpty)).toBe(false);
 
     // The manual Retry takes the failed bubble's place, as it does after an `error`.
-    onRetry = () => sse('run-9', [metadataFrame('run-9'), ANSWER], { drop: false });
+    h.onRetry = () => sse('run-9', [metadataFrame('run-9'), ANSWER], { drop: false });
     await act(async () => {
       await result.current.handleRetry();
     });
@@ -243,8 +330,8 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
   });
 
   it('a stop during the wait cancels the resend', async () => {
-    onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
-    onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
+    h.onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
+    h.onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
 
     const { result } = await mountAndSend();
     await act(async () => {
@@ -257,21 +344,25 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     expect(result.current.isLoading).toBe(false);
   });
 
-  it('a `retry` after the run started reconnects instead of resending', async () => {
-    // Past `metadata` the run belongs to the background executor; a `retry`
-    // there means only this reader failed, and the run may still be going.
-    onSend = () => sse('run-1', [metadataFrame('run-1'), retryFrame(1)], { drop: true });
-    onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
+  it('a `retry` after the run started still resends through /retry', async () => {
+    // Our server emits `turn_started` before the run can fail, so the advice
+    // always arrives after `metadata`; it is still advice to retry, not a
+    // reader-only drop to reconnect.
+    h.onSend = () => sse('run-1', [metadataFrame('run-1'), retryFrame(1)], { drop: true });
+    h.onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
 
-    const { statusCallsAtMount } = await mountAndSend();
+    const { result } = await mountAndSend();
     await advance(10_000);
 
-    expect(mockStatus.mock.calls.length).toBeGreaterThan(statusCallsAtMount);
-    expect(retryPosts()).toHaveLength(0);
+    expect(retryPosts()).toHaveLength(1);
+    expect(retryPosts()[0].body).toMatchObject({ run_id: 'run-1' });
+    // Retried, not reconnected to a run the server already ended.
+    expect(mockReconnect).not.toHaveBeenCalled();
+    expect(JSON.stringify(result.current.messages)).toContain('Recovered answer');
   });
 
   it('resends the same message as a send when the server started no run', async () => {
-    onSend = (n) => n === 1
+    h.onSend = (n) => n === 1
       ? sse('run-1', [STARTING, retryFrame(1, 'resend')], { drop: true })
       : sse('run-2', [metadataFrame('run-2'), ANSWER, RUN_END], { drop: false });
 
@@ -281,11 +372,11 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     expect(retryPosts()).toHaveLength(0);
     const [first, again] = sendPosts();
     expect(again.body).toMatchObject({
-      messages: [{ role: 'user', content: QUESTION }],
+      message: QUESTION,
       additional_context: CONTEXT,
     });
     // A new request: the first never became a run to deduplicate against.
-    expect(again.body.request_key).not.toBe(first.body.request_key);
+    expect(again.requestKey).not.toBe(first.requestKey);
     expect(users(result.current.messages)).toHaveLength(1);
     const replies = assistants(result.current.messages);
     expect(replies).toHaveLength(1);
@@ -295,7 +386,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
   });
 
   it('resends the subagents pick the send carried', async () => {
-    onSend = (n) => n === 1
+    h.onSend = (n) => n === 1
       ? sse('run-1', [STARTING, retryFrame(1, 'resend')], { drop: true })
       : sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
 
@@ -303,22 +394,26 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     await advance(1000);
 
     const [first, again] = sendPosts();
-    expect(first.body.subagents_allowed).toBe(false);
-    expect(again.body.subagents_allowed).toBe(false);
+    // The hook carries the pick it was sent with on the resend; the send body
+    // itself has no subagents field on this backend yet (see api.test.ts).
+    expect(first.subagentsAllowed).toBe(false);
+    expect(again.subagentsAllowed).toBe(false);
   });
 
   it('sends the context the send carried with /retry', async () => {
-    onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
-    onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
+    h.onSend = () => sse('run-1', [STARTING, retryFrame(1)], { drop: true });
+    h.onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
 
     await mountAndSend(CONTEXT);
     await advance(1000);
 
-    expect(retryPosts()[0].body).toMatchObject({ run_id: 'run-1', additional_context: CONTEXT });
+    expect(retryPosts()[0].body).toMatchObject({ run_id: 'run-1' });
+    // Carried to the transport, which sends only the run id today (ADR 0023).
+    expect(retryPosts()[0].additionalContext).toBe(CONTEXT);
   });
 
   it('a failure `error` with no run left keeps the send for the manual Retry', async () => {
-    onSend = (n) => n === 1
+    h.onSend = (n) => n === 1
       ? sse('run-1', [STARTING, failureFrame('resend')], { drop: true })
       : sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
 
@@ -339,7 +434,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
 
     expect(retryPosts()).toHaveLength(0);
     expect(sendPosts()[1].body).toMatchObject({
-      messages: [{ role: 'user', content: QUESTION }],
+      message: QUESTION,
       additional_context: CONTEXT,
     });
     expect(users(result.current.messages)).toHaveLength(1);
@@ -353,7 +448,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     ['ends on an `error`', () => sse('run-1', [STARTING, failureFrame('resend')], { drop: true }), 0],
     ['runs out of resends', () => sse('run-1', [STARTING, retryFrame(1, 'resend')], { drop: true }), 3],
   ])('a send the server never stored that %s takes no turn, so the next send is counted as the server counts it', async (_case, failed, resends) => {
-    onSend = (n) => (n <= resends + 1
+    h.onSend = (n) => (n <= resends + 1
       ? failed()
       : sse('run-2', [metadataFrame('run-2', 0), ANSWER], { drop: false }));
 
@@ -380,7 +475,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
 
   it('names the end of the server\'s own retries in the reader\'s language', async () => {
     const outOfRetries = `event: error\ndata: {"thread_id": "${TID}", "message": "Turn failed after 3 retry attempts", "retry_count": 4, "max_retries": 3, "recovery": "retry"}\n\n`;
-    onSend = () => sse('run-1', [STARTING, outOfRetries], { drop: true });
+    h.onSend = () => sse('run-1', [STARTING, outOfRetries], { drop: true });
 
     const { result } = await mountAndSend();
     await advance(60_000);
@@ -394,8 +489,8 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
   });
 
   it('a failure `error` on a started run retries that run from the manual Retry', async () => {
-    onSend = () => sse('run-1', [STARTING, failureFrame('retry')], { drop: true });
-    onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
+    h.onSend = () => sse('run-1', [STARTING, failureFrame('retry')], { drop: true });
+    h.onRetry = () => sse('run-2', [metadataFrame('run-2'), ANSWER], { drop: false });
 
     const { result } = await mountAndSend(CONTEXT);
     await advance(60_000);
@@ -405,24 +500,20 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
       await result.current.handleRetry();
     });
 
-    expect(retryPosts()[0].body).toMatchObject({ run_id: 'run-1', additional_context: CONTEXT });
+    expect(retryPosts()[0].body).toMatchObject({ run_id: 'run-1' });
+    expect(retryPosts()[0].additionalContext).toBe(CONTEXT);
     expect(JSON.stringify(assistants(result.current.messages))).toContain('Recovered answer');
   });
 
   describe('a send whose connection drops during setup', () => {
     const KEEPALIVE = ':keepalive\n\n';
-    const conflict = (detail: Record<string, unknown>) => ({
-      ok: false,
-      status: 409,
-      headers: { get: () => null },
-      text: async () => JSON.stringify({
-        detail: { code: 'duplicate_request', message: 'already accepted', thread_id: TID, run_id: 'run-1', ...detail },
-      }),
-    }) as unknown as Response;
+    const conflict409 = (detail: Record<string, unknown>) => conflict({
+      code: 'duplicate_request', message: 'already accepted', thread_id: TID, run_id: 'run-1', ...detail,
+    });
     const answered = (runId: string) => sse(runId, [metadataFrame(runId), ANSWER, RUN_END], { drop: false });
 
     it('sends the message again under its key, without a second bubble', async () => {
-      onSend = (n) => (n === 1 ? sse('run-1', [KEEPALIVE, KEEPALIVE], { drop: true }) : answered('run-2'));
+      h.onSend = (n) => (n === 1 ? sse('run-1', [KEEPALIVE, KEEPALIVE], { drop: true }) : answered('run-2'));
 
       const { result, statusCallsAtMount } = await mountAndSend();
 
@@ -433,8 +524,8 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
       await advance(1000);
 
       expect(sendPosts()).toHaveLength(2);
-      expect(sendPosts()[1].body.request_key).toBeTruthy();
-      expect(sendPosts()[1].body.request_key).toBe(sendPosts()[0].body.request_key);
+      expect(sendPosts()[1].requestKey).toBeTruthy();
+      expect(sendPosts()[1].requestKey).toBe(sendPosts()[0].requestKey);
       expect(users(result.current.messages)).toHaveLength(1);
       expect(assistants(result.current.messages)).toHaveLength(1);
       expect(JSON.stringify(result.current.messages)).toContain('Recovered answer');
@@ -442,9 +533,9 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     });
 
     it('attaches to the run when the first copy got further than this client heard', async () => {
-      onSend = (n) => (n === 1
+      h.onSend = (n) => (n === 1
         ? sse('run-1', [KEEPALIVE], { drop: true })
-        : conflict({ run_status: 'in_progress', retryable: false }));
+        : conflict409({ run_status: 'in_progress', retryable: false }));
       mockStatus.mockResolvedValue({ can_reconnect: true, status: 'running', run_id: 'run-1', active_tasks: [] });
       mockReconnect.mockImplementation(async (_tid: string, _rid: string, _cursor: unknown, onEvent: (e: Record<string, unknown>) => void) => {
         onEvent({ event: 'metadata', thread_id: TID, run_id: 'run-1', _eventId: 1 });
@@ -467,13 +558,13 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
       ['its reader ends with nothing heard', { can_reconnect: true, status: 'running', run_id: 'run-1', active_tasks: [] }],
       ['its status says it is over', { can_reconnect: false, status: 'cancelled' }],
     ])('asks again when an adopted run goes without a word: %s', async (_how, status) => {
-      onSend = (n) => {
+      h.onSend = (n) => {
         if (n === 1) return sse('run-1', [KEEPALIVE], { drop: true });
         return n === 2
-          ? conflict({ run_status: 'in_progress', retryable: false })
-          : conflict({ run_status: 'cancelled', retryable: true });
+          ? conflict409({ run_status: 'in_progress', retryable: false })
+          : conflict409({ run_status: 'cancelled', retryable: true });
       };
-      onRetry = () => answered('run-2');
+      h.onRetry = () => answered('run-2');
       mockStatus.mockResolvedValue(status);
       mockReconnect.mockResolvedValue({ disconnected: false, aborted: false });
 
@@ -485,7 +576,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
       await advance(2000);
 
       expect(sendPosts()).toHaveLength(3);
-      expect(sendPosts()[2].body.request_key).toBe(sendPosts()[0].body.request_key);
+      expect(sendPosts()[2].requestKey).toBe(sendPosts()[0].requestKey);
       expect(retryPosts()).toHaveLength(1);
       expect(users(result.current.messages)).toHaveLength(1);
       expect(assistants(result.current.messages)).toHaveLength(1);
@@ -494,9 +585,9 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     });
 
     it('stops asking at the budget and leaves the reply failed', async () => {
-      onSend = (n) => (n === 1
+      h.onSend = (n) => (n === 1
         ? sse('run-1', [KEEPALIVE], { drop: true })
-        : conflict({ run_status: 'in_progress', retryable: false }));
+        : conflict409({ run_status: 'in_progress', retryable: false }));
       mockStatus.mockResolvedValue({ can_reconnect: false, status: 'cancelled' });
 
       const { result } = await mountAndSend();
@@ -511,10 +602,10 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     });
 
     it('reruns a run the drop cancelled before it ran', async () => {
-      onSend = (n) => (n === 1
+      h.onSend = (n) => (n === 1
         ? sse('run-1', [KEEPALIVE], { drop: true })
-        : conflict({ run_status: 'cancelled', retryable: true }));
-      onRetry = () => answered('run-2');
+        : conflict409({ run_status: 'cancelled', retryable: true }));
+      h.onRetry = () => answered('run-2');
 
       const { result } = await mountAndSend();
       await advance(1000);
@@ -527,10 +618,10 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     });
 
     it('tries a rerun that could not open again', async () => {
-      onSend = (n) => (n === 1
+      h.onSend = (n) => (n === 1
         ? sse('run-1', [KEEPALIVE], { drop: true })
-        : conflict({ run_status: 'cancelled', retryable: true }));
-      onRetry = (n) => {
+        : conflict409({ run_status: 'cancelled', retryable: true }));
+      h.onRetry = (n) => {
         if (n === 1) throw new TypeError('Load failed');
         return answered('run-2');
       };
@@ -546,10 +637,10 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     });
 
     it('leaves a run the user stopped elsewhere stopped', async () => {
-      onSend = (n) => (n === 1
+      h.onSend = (n) => (n === 1
         ? sse('run-1', [KEEPALIVE], { drop: true })
-        : conflict({ run_status: 'cancelled', retryable: false }));
-      onRetry = () => answered('run-2');
+        : conflict409({ run_status: 'cancelled', retryable: false }));
+      h.onRetry = () => answered('run-2');
 
       await mountAndSend();
       await advance(1000);
@@ -560,7 +651,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     it('waits for a link before sending again', async () => {
       const onLine = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
       try {
-        onSend = (n) => (n === 1 ? sse('run-1', [KEEPALIVE], { drop: true }) : answered('run-2'));
+        h.onSend = (n) => (n === 1 ? sse('run-1', [KEEPALIVE], { drop: true }) : answered('run-2'));
 
         const { result } = await mountAndSend();
         await advance(60_000);
@@ -574,7 +665,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
         await advance(0);
 
         expect(sendPosts()).toHaveLength(2);
-        expect(sendPosts()[1].body.request_key).toBe(sendPosts()[0].body.request_key);
+        expect(sendPosts()[1].requestKey).toBe(sendPosts()[0].requestKey);
       } finally {
         onLine.mockRestore();
       }
@@ -583,7 +674,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     it('a stop while offline cancels the resend', async () => {
       const onLine = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
       try {
-        onSend = (n) => (n === 1 ? sse('run-1', [KEEPALIVE], { drop: true }) : answered('run-2'));
+        h.onSend = (n) => (n === 1 ? sse('run-1', [KEEPALIVE], { drop: true }) : answered('run-2'));
 
         const { result } = await mountAndSend();
         await advance(2000);
@@ -601,7 +692,7 @@ describe('useChatMessages: a turn the server ends with `retry`', () => {
     });
 
     it('reconnects, and sends nothing again, once its run has spoken', async () => {
-      onSend = () => sse('run-1', [KEEPALIVE, metadataFrame('run-1'), ANSWER], { drop: true });
+      h.onSend = () => sse('run-1', [KEEPALIVE, metadataFrame('run-1'), ANSWER], { drop: true });
 
       const { statusCallsAtMount } = await mountAndSend();
       await advance(10_000);

@@ -965,7 +965,9 @@ describe('ComputersDialog: file backup', () => {
     expect(screen.queryByRole('switch', { name: 'Back up files' })).not.toBeInTheDocument();
     await backToRail(user);
     await openDetails(user, 'Second machine');
-    const toggle = screen.getByRole('switch', { name: 'Back up files' });
+    // The details' file-backup section reads the machine row as it fetches, so
+    // the switch can land one commit after the panel's frame.
+    const toggle = await screen.findByRole('switch', { name: 'Back up files' });
     expect(toggle).toBeChecked();
 
     await user.click(toggle);
@@ -994,7 +996,7 @@ describe('ComputersDialog: file backup', () => {
     open();
 
     await openDetails(user, 'Second machine');
-    const toggle = screen.getByRole('switch', { name: 'Back up files' });
+    const toggle = await screen.findByRole('switch', { name: 'Back up files' });
     expect(toggle).not.toBeChecked();
 
     await user.click(toggle);
