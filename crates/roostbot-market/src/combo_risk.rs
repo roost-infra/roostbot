@@ -589,7 +589,8 @@ mod tests {
         let benchmark = series_from_closes("000300.SH", &[100.0; 6]);
         let risk = compute(&[a, b], &benchmark, &[1.0, 1.0]);
 
-        assert_eq!(risk.aligned_days, 4);
+        // B 缺一天，交集是 5（不是 4）：其余 5 天都在三条序列里。
+        assert_eq!(risk.aligned_days, 5);
         assert_eq!(risk.as_of, Some(date(5)));
         assert_eq!(risk.matrix.corr.len(), 2);
     }
