@@ -33,7 +33,7 @@ vi.mock('../../utils/api', async (importOriginal) => ({
 
 afterEach(() => vi.clearAllMocks());
 
-const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts);
+const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts ?? {});
 
 const OPTIONS: DeliveryOptions = {
   enabled: true,

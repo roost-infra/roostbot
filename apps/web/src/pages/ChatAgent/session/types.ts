@@ -5,6 +5,7 @@
  */
 
 import type React from 'react';
+import type { TFunction } from 'i18next';
 import type { ChatMessage } from '@/types/chat';
 import type { ActionRequest, ToolCallData } from '@/types/sse';
 import type { BotMessageSource, ReportSource } from '@/types/api';
@@ -219,7 +220,7 @@ interface ContextWindowCallbacks {
   /** How far the summary being written has got; a live stream's only. */
   setCompactionTokens?: (tokens: number) => void;
   insertNotification: (text: string, variant?: 'info' | 'success' | 'warning', detail?: string) => void;
-  t: (key: string, opts?: Record<string, unknown>) => string;
+  t: TFunction;
   offloadBatch: React.MutableRefObject<OffloadBatch>;
 }
 

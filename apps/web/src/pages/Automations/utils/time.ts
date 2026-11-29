@@ -111,5 +111,5 @@ export function durationMs(startDate: DateInput, endDate: DateInput): number | n
  *  "12 分 17 秒"): whole seconds, and "<1s" for a run that took less. */
 export function formatDuration(startDate: DateInput, endDate: DateInput, t: TFunction): string {
   const ms = durationMs(startDate, endDate);
-  return ms == null ? '—' : formatTook(ms, (key, opts) => t(key, opts));
+  return ms == null ? '—' : formatTook(ms, t);
 }

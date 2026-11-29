@@ -38,7 +38,7 @@ export function OrderTicket({ ticket }: { ticket: OrderTicketView }): React.Reac
  *  raw value otherwise, so a term the catalog lacks still says something. */
 export function OrderPartValue({ part }: { part: OrderPart }): React.ReactElement {
   const { t } = useTranslation();
-  return <>{part.valueKey ? t(part.valueKey, part.valueParams) : part.value}</>;
+  return <>{part.valueKey ? (part.valueParams === undefined ? t(part.valueKey) : t(part.valueKey, part.valueParams)) : part.value}</>;
 }
 
 /**

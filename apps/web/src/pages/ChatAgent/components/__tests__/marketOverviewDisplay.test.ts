@@ -13,10 +13,11 @@
  *    replay keeps rendering their cards.
  */
 import { describe, it, expect } from 'vitest';
+import type { TFn } from '@/lib/elapsed';
 import { TOOL_DISPLAY_CONFIG, getDisplayName, getInProgressText } from '../toolDisplayConfig';
 import { INLINE_ARTIFACT_TOOLS } from '../charts/InlineArtifactCards';
 
-const tIdentity = (key: string, opts?: Record<string, unknown>) => {
+const tIdentity = ((key: string, opts?: Record<string, unknown>) => {
   if (opts && typeof opts === 'object') {
     let out = key;
     for (const [k, v] of Object.entries(opts)) {
@@ -25,7 +26,7 @@ const tIdentity = (key: string, opts?: Record<string, unknown>) => {
     return out;
   }
   return key;
-};
+}) as unknown as TFn;
 
 describe('get_market_overview — display config', () => {
   it('uses its own marketOverview i18n key, not the legacy marketIndices key', () => {

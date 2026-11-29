@@ -129,7 +129,7 @@ export function OrderStatusPill({
   const tone = TONE[orderStatusTone(status, surface)];
   const named = vendorNamedEnd(unlistedAt);
   const { key, params } = orderStatusLabel(status, mode, vendorLabel, named);
-  const sentence = t(key, params);
+  const sentence = params === undefined ? t(key) : t(key, params);
   const short = surface === 'ledger';
   return (
     <StatusPill

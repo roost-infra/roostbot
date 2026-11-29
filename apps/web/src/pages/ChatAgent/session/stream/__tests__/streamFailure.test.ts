@@ -4,10 +4,11 @@
  * other keeps the server's.
  */
 import { describe, it, expect } from 'vitest';
+import type { TFunction } from 'i18next';
 import { ANTHROPIC_KEY_URL } from '@/lib/claudeCode';
 import { readStreamFailure } from '../streamFailure';
 
-const t = (key: string, opts?: Record<string, unknown>) => (opts ? `${key}:${JSON.stringify(opts)}` : key);
+const t = ((key: string, opts?: Record<string, unknown>) => (opts ? `${key}:${JSON.stringify(opts)}` : key)) as unknown as TFunction;
 const SERVER = 'Server words.';
 const refusal = (fields: Record<string, unknown>) => ({ event: 'error', error: SERVER, type: 'claude_code_off', ...fields });
 

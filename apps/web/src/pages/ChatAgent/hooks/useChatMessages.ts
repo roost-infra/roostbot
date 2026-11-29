@@ -2089,7 +2089,9 @@ export function useChatMessages(
     if (errorInfo?.type === 'claude_code_off' && worded) {
       const { reread, link, messageKey, messageValues } = claudeCodeRefusal(errorInfo.reason, workspaceId, errorInfo.limit);
       if (reread) refreshClaudeCode();
-      const message = messageKey ? t(messageKey, messageValues) : worded;
+      const message = messageKey
+        ? messageValues === undefined ? t(messageKey) : t(messageKey, messageValues)
+        : worded;
       return { banner: link ? { message, links: [link] } : { message }, answered: true };
     }
     return { banner: worded, answered: false };

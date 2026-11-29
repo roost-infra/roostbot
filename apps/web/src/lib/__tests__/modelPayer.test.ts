@@ -6,6 +6,7 @@
  * deployment, which is credits on a hosted account and its own key self-hosted.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { TFunction } from 'i18next';
 import type { ConfiguredProvider } from '@/hooks/useConfiguredProviders';
 import { payerLabel, payerOfBilling, payerResolver, type PayerContext } from '../modelPayer';
 
@@ -113,7 +114,7 @@ describe('payerOfBilling', () => {
 });
 
 describe('payerLabel', () => {
-  const t = (key: string, opts?: Record<string, unknown>) => (opts ? `${key}:${JSON.stringify(opts)}` : key);
+  const t = ((key: string, opts?: Record<string, unknown>) => (opts ? `${key}:${JSON.stringify(opts)}` : key)) as unknown as TFunction;
 
   // "Subscription" beside "Credits" reads as the user's dsalpha plan.
   it('names a subscription by the plan its sign-in draws on, and an unknown one generically', () => {

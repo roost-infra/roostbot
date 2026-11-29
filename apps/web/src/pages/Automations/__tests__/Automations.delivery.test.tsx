@@ -25,7 +25,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts);
+const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts ?? {});
 
 const OPTIONS: DeliveryOptions = {
   enabled: true,

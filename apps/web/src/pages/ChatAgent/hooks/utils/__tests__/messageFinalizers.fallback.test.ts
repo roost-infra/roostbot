@@ -5,9 +5,10 @@
  * `NotificationDivider.modelFallback.test.tsx`).
  */
 import { describe, it, expect } from 'vitest';
+import type { TFunction } from 'i18next';
 import { buildModelFallbackSegment } from '../messageFinalizers';
 
-const t = (key: string, opts?: Record<string, unknown>) => `${key} ${JSON.stringify(opts ?? {})}`;
+const t = ((key: string, opts?: Record<string, unknown>) => `${key} ${JSON.stringify(opts ?? {})}`) as unknown as TFunction;
 
 describe('buildModelFallbackSegment', () => {
   it('keeps the models and who pays for the one it moved to', () => {

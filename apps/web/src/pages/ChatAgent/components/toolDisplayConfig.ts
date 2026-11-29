@@ -362,7 +362,10 @@ export function getToolIcon(rawToolName: string, args?: ToolCallArgs, root?: str
 
 export function getInProgressText(rawToolName: string, toolCall: ToolCall | undefined, t?: TFn, root?: string | null): string {
   const args = toolCall?.args;
-  const tr = t ? (key: string, opts?: Record<string, unknown>) => t(`toolArtifact.inProgress.${key}`, opts) : null;
+  const tr = t
+    ? (key: string, opts?: Record<string, unknown>) =>
+        opts === undefined ? t(`toolArtifact.inProgress.${key}`) : t(`toolArtifact.inProgress.${key}`, opts)
+    : null;
 
   // Path-aware variants for store-backed paths. These short-circuit the
   // generic Read/Write/Edit branches below.
@@ -899,7 +902,10 @@ function formatByteSize(bytes: number, t?: TFn): string | null {
 export function getPreparingText(toolName: string, argsLength: number, t?: TFn): string {
   const size = formatByteSize(argsLength, t);
   const sizeLabel = size ? ` (${size})` : '';
-  const tr = t ? (key: string, opts?: Record<string, unknown>) => t(`toolArtifact.preparing.${key}`, opts) : null;
+  const tr = t
+    ? (key: string, opts?: Record<string, unknown>) =>
+        opts === undefined ? t(`toolArtifact.preparing.${key}`) : t(`toolArtifact.preparing.${key}`, opts)
+    : null;
 
   switch (toolName) {
     case 'Write':

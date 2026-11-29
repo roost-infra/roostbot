@@ -7,7 +7,7 @@ import { useAnimatedText } from '@/components/ui/animated-text';
 import Markdown from '../Markdown';
 import { announceAnchoredToggle } from '../../utils/anchoredToggle';
 import { extractLeadingBoldHeader, extractReasoningHeaders } from '../../utils/reasoningHeaders';
-import { formatThoughtFor } from '@/lib/elapsed';
+import { formatThoughtFor, type TFn } from '@/lib/elapsed';
 import { useNow } from '@/hooks/useNow';
 import { SPRING_FOLD } from '@/lib/motion';
 import { FoldPanel } from './FoldPanel';
@@ -19,7 +19,7 @@ function capitalizeFirst(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-function useThinkingClock(startedAt: number | undefined, active: boolean, t: (k: string, o?: Record<string, unknown>) => string): string | null {
+function useThinkingClock(startedAt: number | undefined, active: boolean, t: TFn): string | null {
   const now = useNow(1000, active && !!startedAt);
   if (!active) return null;
   // `now` is state, so for up to one tick after mount it can predate `startedAt`.

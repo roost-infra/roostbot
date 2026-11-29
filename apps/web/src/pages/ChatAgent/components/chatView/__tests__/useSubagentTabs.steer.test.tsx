@@ -16,6 +16,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
+import type { TFunction } from 'i18next';
 import { act, renderHook } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { mockFrames, runFrame, settleFrames } from '@/test/frames';
@@ -74,7 +75,7 @@ function harness() {
         // How useChatMessages binds it: to the transcripts the stream writes.
         sendSubagentInstruction: (tid: string, agentId: string, content: string) =>
           sendTaskInstruction(
-            { t: (key: string) => key, updateSubagentCard: cardState.updateSubagentCard, subagentStateRefsRef },
+            { t: ((key: string) => key) as unknown as TFunction, updateSubagentCard: cardState.updateSubagentCard, subagentStateRefsRef },
             tid,
             agentId,
             content,

@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
+import type { TFn } from '@/lib/elapsed';
 import { summarizeCompletedItems } from '../activitySummary';
 import type { ActivityItem } from '../activityTypes';
 
-const t = (key: string, opts?: Record<string, unknown>) =>
-  opts && 'count' in opts ? `${key}:${String(opts.count)}` : key;
+const t = ((key: string, opts?: Record<string, unknown>) =>
+  opts && 'count' in opts ? `${key}:${String(opts.count)}` : key) as unknown as TFn;
 
 function call(toolName: string, id: string, failed = false): ActivityItem {
   return {

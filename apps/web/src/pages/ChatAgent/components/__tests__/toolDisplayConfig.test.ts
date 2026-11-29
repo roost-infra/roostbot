@@ -7,6 +7,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { Clock, Contact, Send, User, Wrench } from 'lucide-react';
+import type { TFn } from '@/lib/elapsed';
 import {
   categorizeTool,
   getCompletedRowTitle,
@@ -20,7 +21,7 @@ import {
 // Identity translator — surfaces the i18n key so we can assert which
 // branch fired without depending on an actual locale bundle. Mirrors the
 // pattern used in MemoPanel.test.tsx.
-const tIdentity = (key: string, opts?: Record<string, unknown>) => {
+const tIdentity = ((key: string, opts?: Record<string, unknown>) => {
   if (opts && typeof opts === 'object') {
     let out = key;
     for (const [k, v] of Object.entries(opts)) {
@@ -29,7 +30,7 @@ const tIdentity = (key: string, opts?: Record<string, unknown>) => {
     return out;
   }
   return key;
-};
+}) as unknown as TFn;
 
 describe('categorizeTool — memo classification', () => {
   it('classifies a Write to a memo path as memoWrite', () => {

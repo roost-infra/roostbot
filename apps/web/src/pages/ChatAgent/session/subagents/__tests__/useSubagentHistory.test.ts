@@ -4,11 +4,12 @@
  * of the text that streamed before it.
  */
 import { describe, expect, it } from 'vitest';
+import type { TFunction } from 'i18next';
 import { act, renderHook } from '@testing-library/react';
 import { ZERO_USAGE } from '../../../utils/tokenUsage';
 import { useSubagentHistory } from '../useSubagentHistory';
 
-const t = (k: string) => k;
+const t = ((k: string) => k) as unknown as TFunction;
 const subagentStateRefsRef = { current: {} };
 
 describe('useSubagentHistory', () => {

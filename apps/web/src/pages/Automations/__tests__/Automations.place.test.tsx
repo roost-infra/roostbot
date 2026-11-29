@@ -51,7 +51,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts);
+const label = (key: string, opts?: Record<string, unknown>) => i18n.t(key, opts ?? {});
 
 /** A row that runs in the Chief of Staff, which names Home's id. */
 const IN_HOME: Automation = {
