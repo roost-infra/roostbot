@@ -72,7 +72,7 @@
 
 | 工具 | `artifact.type` | 顶层键（卡片读的） | 前端 reader |
 |---|---|---|---|
-| `get_quote` | `quote` | `quotes[]`（上游 `SnapshotData` 原样，snake_case）、`as_of`、`as_of_ts`、`all_realtime?`、`stale`、`source`、`market`、`missing` | `readQuotes` / `quoteDisplay` |
+| `get_quote` | `quote` | `quotes[]`（上游 `SnapshotData` 原样，snake_case）、`symbol`（**仅单标的**）、`as_of`、`as_of_ts`、`all_realtime?`、`stale`、`source`、`market`、`missing` | `readQuotes` / `quoteDisplay` |
 | `get_daily_prices` | `stock_prices` | `symbol`、`ohlcv[]`、`price_currency`、`asset_class`、`chart_interval`、`stats`、`timezone`、`price_treatment`、`as_of`、`stale`、`source` | `readStockPrices` |
 | `get_market_overview` | `market_overview` | `region`、`date`、`indices`、`sectors`、`status`、`as_of`、`stale`、`source` | `unwrapMarketOverview` / `indexRows` / `sectorRows` |
 
@@ -138,6 +138,42 @@ artifact 级字段：
 - 图表的 `time`、快照行的 `as_of`：保留 **Unix 毫秒**。这是前端
   `lib/bars/*`（`utcMsToChartSec`、`rowsToChartBars`）与 `dateStrInTz` 定义的
   协议单位，换成字符串会让图表静默算错；因此额外提供 `*_iso` 供人读 / 审计。
+
+### 3.2 对话内行情图链路（#114 / dsalpa 对齐）
+
+一次行情工具调用到右侧图表，链路是固定的：
+
+1. **artifact → 卡片**：`INLINE_ARTIFACT_MAP`
+   （`apps/web/src/pages/ChatAgent/components/charts/InlineArtifactCards.tsx`）
+   按 `artifact.type` 选卡片；`get_quote` → `quote`、`get_daily_prices` →
+   `stock_prices`、`get_market_indices` → `market_indices`、
+   `get_sector_performance` → `sector_performance`、`draw_chart_annotation` →
+   `chart_annotation`、`get_market_overview` → `market_overview` 都在表里。
+   `INLINE_ARTIFACT_TOOLS` 是卡片出现前的工具名门禁；ActivityBlock 与
+   MessageList 两张 surface 共用同一个 map。
+2. **卡片 → ChartTab**：`openCardTarget()` 只对 `quote` / `stock_prices` 取
+   `chartSymbolOf()` 的顶层 `symbol` 调 `onOpenChart`，其余卡片回退到工具详情。
+   - 单标的 `quote` 由后端补顶层 `symbol`（规范写法优先取快照行的 symbol）；
+     多标的 quote 不补，点击看详情。
+   - 前端对**只有一行 `quotes[]`** 的旧 artifact 也回退读该行 symbol，
+     因此改动前存下来的历史消息同样能打开图。
+3. **ChartTab → 图表**：`useFileTabs.openChart` 打开/复用 ChartTab，
+   `ChartTab` 懒加载 `MarketChartSurface`（lightweight-charts）。
+4. **历史 bars**：首屏用现有范围接口 `/market-data/daily/*`（1day）与
+   `/intraday/*`（分钟线），由 `lib/bars/legacyBars.ts::fetchStockData` 解析。
+   CMDP `/market-data/bars/{instrument}` 的响应是
+   `{series: {header, records}, page, cache}`，`barsClient.fetchBarsSeries`
+   读的就是这个形状；header 的 `watermark` / `market_phase` /
+   `price_currency` / `display_decimals` / `price_treatment` 与 records 的
+   `time/open/high/low/close/volume` 在原生 provider 里都齐
+   （`crates/roostbot-market/tests/provider.rs::bars_returns_the_protocol_series_shape`）。
+5. **实时增量**：`useLiveBars` 用 `/bars` 的 `after=<watermark>` 拉取新 bar；
+   WS 行情只是加速器 —— WS 健康时跳过轮询，但每 ≤60s 仍 reconcile 一次；
+   WS 断开/不可用时照常按 cadence 轮询；`/bars` 404 或网络失败时，
+   `fetchBarsDelta` 回退到 legacy 范围接口整段重取。因此断网/无 WS 仍能画历史。
+6. **标注**：`draw_chart_annotation` 卡片自己走 `onOpenChart`
+   （带 `symbol` / `timeframe` / `workspaceId`），标注存服务端，ChartTab 与
+   MarketView 共用同一份。
 
 ## 4. 字段与单位换算（东方财富）
 

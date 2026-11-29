@@ -902,6 +902,19 @@ fn quote_summary(reply: &MarketReply, kind: MarketKind, requested: &[String]) ->
             missing.join(", ")
         ));
     }
+    // 单标的报价补一个顶层 `symbol`：前端 `chartSymbolOf` 只认 `quote` /
+    // `stock_prices` 的顶层 `symbol`，用它决定卡片点击是否打开该标的的
+    // ChartTab；多标的仍回退到工具详情。规范写法优先取上游返回行里的
+    // symbol，行缺失时退回请求的写法（卡片本来也不会画出来）。
+    let single_symbol = if requested.len() == 1 {
+        rows.first()
+            .and_then(|row| row.get("symbol"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| requested.first().cloned())
+    } else {
+        None
+    };
     // 形状是前端 `cardReaders.ts::readQuotes` 的契约：`type: "quote"` +
     // `quotes[]`（每行是上游 `SnapshotData` 原样，snake_case）；`as_of_ts`
     // 是块时间戳的另一个口径。额外保留 `market` / `missing` 供摘要复用。
@@ -914,6 +927,9 @@ fn quote_summary(reply: &MarketReply, kind: MarketKind, requested: &[String]) ->
         "quotes": rows,
         "missing": missing,
     });
+    if let Some(symbol) = single_symbol {
+        artifact["symbol"] = json!(symbol);
+    }
     if let Some(as_of_ts) = rfc3339_ms(&reply.as_of) {
         artifact["as_of_ts"] = json!(as_of_ts);
     }
@@ -1581,6 +1597,10 @@ mod tests {
 
         let artifact = &content["artifact"];
         assert_eq!(artifact["type"], "quote");
+        assert_eq!(
+            artifact["symbol"], "AAPL",
+            "单标的报价要给顶层 symbol 供卡片打开 ChartTab: {artifact}"
+        );
         assert_eq!(artifact["as_of"], "2026-11-28T02:30:00.000Z");
         assert_eq!(
             artifact["as_of_ts"],
@@ -1638,6 +1658,10 @@ mod tests {
         )["artifact"]
             .clone();
         assert_eq!(artifact["all_realtime"], true, "{artifact}");
+        assert!(
+            artifact.get("symbol").is_none(),
+            "多标的报价不给顶层 symbol，点击仍走工具详情: {artifact}"
+        );
 
         let mixed = FakeGateway::ok(payload(vec![
             live("AAPL", "realtime", "live"),

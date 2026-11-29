@@ -125,7 +125,19 @@ export function chartSymbolOf(artifact: Record<string, unknown> | null | undefin
   if (!artifact || !CHART_CARD_TYPES.has(artifact.type as string)) return null;
   // A symbol no chart tab would take falls back to the result, rather than
   // opening the panel on nothing.
-  return typeof artifact.symbol === 'string' ? readTypedTicker(artifact.symbol) : null;
+  if (typeof artifact.symbol === 'string') return readTypedTicker(artifact.symbol);
+  // A one-symbol quote says its symbol in the row alone on artifacts stored
+  // before the backend stamped the top level (and through an older backend).
+  // That card is still about that one stock, so it opens the chart too; a
+  // multi-symbol quote keeps the detail fallback.
+  if (artifact.type === 'quote') {
+    const quotes = artifact.quotes;
+    if (Array.isArray(quotes) && quotes.length === 1) {
+      const symbol = (quotes[0] as { symbol?: unknown } | null)?.symbol;
+      if (typeof symbol === 'string') return readTypedTicker(symbol);
+    }
+  }
+  return null;
 }
 
 /**
