@@ -722,7 +722,9 @@ mod tests {
         let runtime_at = text.find("## 当前工作区").expect("运行时上下文在");
         let identity_at = text.find("你的身份：").expect("身份在");
         let profile_at = text.find("## 用户投资画像").expect("画像在");
-        let skills_at = text.find("## Available Skills").expect("清单在");
+        // 技能段只把清单正文拼进来（`## Available Skills` 标题由
+        // `render_skills_prompt` 自己带），所以这里认传给它的正文。
+        let skills_at = text.find("- review: 审代码").expect("清单在");
         assert!(
             runtime_at < identity_at && identity_at < profile_at && profile_at < skills_at,
             "顺序必须是 运行时上下文 → 身份 → 画像 → 技能清单"

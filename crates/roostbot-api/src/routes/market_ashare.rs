@@ -1,7 +1,7 @@
 //! A 股看板的聚合端点：`GET /api/v1/market-data/ashare/*`（ADR 0019 / #157、
 //! ADR 0030 / #173）。
 //!
-//! 七条端点都是"一次请求聚合"，不让前端为每个 widget 扇出几十次上游：
+//! 八条端点都是"一次请求聚合"，不让前端为每个 widget 扇出几十次上游：
 //!
 //! | 路径 | 数据 |
 //! |---|---|
@@ -12,10 +12,15 @@
 //! | `/ashare/limit-pools?kind=&date=` | 涨停 / 跌停 / 炸板池（实时写穿历史；显式 date 只读本地） |
 //! | `/ashare/unusual?type=&limit=` | 盘口异动（最新 N 条，可按类型过滤） |
 //! | `/ashare/sentiment` | 当日情绪指标 + 最近 20 日趋势（四个池子实时算） |
+//! | `/ashare/combo-risk?symbols=&days=&weights=&benchmark=` | 组合风险（波动 / 回撤 / Sharpe / Beta / 集中度 / 相关矩阵） |
 //!
 //! 后三条是 ADR 0030（#173）的 P1-A：数据源从 push2 的 clist 换成 push2ex 的池子 /
 //! 异动接口；历史池子上游**不提供**（只给当天），只能来自本地 PG
 //! （迁移 `0049_market_limit_pools.sql`）。三条端点同样是扁平对象。
+//!
+//! `combo-risk` 的统计口径在 [`roostbot_market::combo_risk`]，5 分钟缓存
+//! （日线一天最多变一次）；对齐后历史不足 60 个交易日 → 422
+//! `insufficient_history`（参数本身非法仍是 400）。
 //!
 //! ## 取数
 //!
@@ -31,7 +36,7 @@
 //!
 //! ## 形状
 //!
-//! 七条端点都返回**扁平对象**（`{as_of, stale, source, …}`），不套
+//! 八条端点都返回**扁平对象**（`{as_of, stale, source, …}`），不套
 //! `{data, …}` 信封：这些聚合结果本身就是前端读的对象。`as_of` 是数据时间
 //! （RFC 3339；P1-A 的池子 / 情绪带 `+08:00` 交易所时区），`stale: true` 表示
 //! 这是上游失败后的过期缓存，前端必须把它和 `as_of` 一起显示，不能把旧数据
@@ -49,6 +54,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use roostbot_market::combo_risk;
 use roostbot_market::{
     DEFAULT_UNUSUAL_LIMIT, LimitPoolKind, MAX_UNUSUAL_LIMIT, RankField, RankOrder, SectorKind,
     UnusualKind,
@@ -106,6 +112,9 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/market-data/ashare/sentiment", || {
         get(sentiment)
     }),
+    route(Method::GET, "/api/v1/market-data/ashare/combo-risk", || {
+        get(combo_risk_handler)
+    }),
 ];
 
 /// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
@@ -147,6 +156,28 @@ struct UnusualQuery {
     #[serde(rename = "type")]
     types: Option<String>,
     limit: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ComboRiskQuery {
+    symbols: Option<String>,
+    weights: Option<String>,
+    /// 主参数；ADR 0019 的旧写法 `window=` 作为别名。
+    days: Option<String>,
+    window: Option<String>,
+    benchmark: Option<String>,
+}
+
+/// 校验并归一化后的组合风险请求。
+#[derive(Debug, Clone, PartialEq)]
+struct ComboRiskParams {
+    symbols: Vec<String>,
+    /// 归一化权重（和 = 1）。
+    weights: Vec<f64>,
+    /// 请求是否显式给了 `weights`（转发上游时保持原始意图）。
+    weights_given: bool,
+    days: u32,
+    benchmark: String,
 }
 
 async fn breadth(State(state): State<AppState>) -> Result<Response, MarketError> {
@@ -245,6 +276,41 @@ async fn volume_surge(
     }
     let body = provider(&state)?
         .ashare_volume_surge(days, limit)
+        .await
+        .map_err(native::map_error)?;
+    Ok(respond(body))
+}
+
+async fn combo_risk_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ComboRiskQuery>,
+) -> Result<Response, MarketError> {
+    let params = parse_combo_risk(&query)?;
+    let path = "/api/v1/market-data/ashare/combo-risk";
+    let mut pairs = vec![
+        format!("symbols={}", params.symbols.join(",")),
+        format!("days={}", params.days),
+    ];
+    if params.weights_given {
+        let weights: Vec<String> = params
+            .weights
+            .iter()
+            .map(|weight| format!("{weight}"))
+            .collect();
+        pairs.push(format!("weights={}", weights.join(",")));
+    }
+    pairs.push(format!("benchmark={}", params.benchmark));
+    let query = pairs.join("&");
+    if let Some(response) = forwarded(&state, path, Some(&query), ttl::COMBO_RISK).await? {
+        return Ok(response);
+    }
+    let body = provider(&state)?
+        .ashare_combo_risk(
+            &params.symbols,
+            &params.weights,
+            params.days,
+            &params.benchmark,
+        )
         .await
         .map_err(native::map_error)?;
     Ok(respond(body))
@@ -910,6 +976,147 @@ fn parse_limit(
     Ok(limit)
 }
 
+/// 解析组合风险的查询参数；非法参数一律 400，不静默夹到边界。
+fn parse_combo_risk(query: &ComboRiskQuery) -> Result<ComboRiskParams, MarketError> {
+    let symbols = parse_combo_symbols(query.symbols.as_deref())?;
+    let days = parse_combo_days(query.days.as_deref().or(query.window.as_deref()))?;
+    let raw_weights = parse_combo_weights(query.weights.as_deref(), symbols.len())?;
+    let weights = match &raw_weights {
+        Some(weights) => {
+            let sum: f64 = weights.iter().sum();
+            weights.iter().map(|weight| weight / sum).collect()
+        }
+        None => vec![1.0 / as_f64(symbols.len()); symbols.len()],
+    };
+    let benchmark = query
+        .benchmark
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map_or_else(
+            || combo_risk::DEFAULT_BENCHMARK.to_owned(),
+            str::to_ascii_uppercase,
+        );
+    // symbols / benchmark 会原样拼进转发 query：只放行标的字符集，避免
+    // `&` / `=` / `?` 之类改掉出站 query 的结构（本地校验与上游收到的必须一致）。
+    if !valid_symbol_token(&benchmark) {
+        return Err(invalid(format!(
+            "benchmark 只能包含字母、数字与 . _ - ^：`{benchmark}`"
+        )));
+    }
+    Ok(ComboRiskParams {
+        symbols,
+        weights,
+        weights_given: raw_weights.is_some(),
+        days,
+        benchmark,
+    })
+}
+
+/// 标的代码只允许字母、数字与 `.` `_` `-` `^`（并限制长度）：这些值会被拼进
+/// 转发给上游的 query，字符集必须保证它改不了 query 结构。
+fn valid_symbol_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 32
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '^'))
+}
+
+/// `symbols=`：必填、逗号分隔、去重、最多 [`combo_risk::MAX_SYMBOLS`] 只。
+fn parse_combo_symbols(raw: Option<&str>) -> Result<Vec<String>, MarketError> {
+    let raw = raw
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| invalid("symbols 必填：逗号分隔的标的代码，最多 10 只"))?;
+    let mut symbols = Vec::new();
+    for part in raw.split(',') {
+        let symbol = part.trim().to_ascii_uppercase();
+        if symbol.is_empty() {
+            return Err(invalid("symbols 里不能有空项"));
+        }
+        if !valid_symbol_token(&symbol) {
+            return Err(invalid(format!(
+                "symbols 只能包含字母、数字与 . _ - ^：`{symbol}`"
+            )));
+        }
+        if symbols.contains(&symbol) {
+            return Err(invalid(format!("symbols 不能重复：`{symbol}`")));
+        }
+        symbols.push(symbol);
+    }
+    if symbols.len() > combo_risk::MAX_SYMBOLS {
+        return Err(invalid(format!(
+            "symbols 最多 {} 只，收到 {} 只",
+            combo_risk::MAX_SYMBOLS,
+            symbols.len()
+        )));
+    }
+    Ok(symbols)
+}
+
+/// `days=`（别名 `window=`）：默认 120，范围 60..=250；越界是 400。
+fn parse_combo_days(raw: Option<&str>) -> Result<u32, MarketError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(combo_risk::DEFAULT_WINDOW);
+    };
+    let days = raw.parse::<u32>().map_err(|_| {
+        invalid(format!(
+            "days 必须是 {}..={} 的整数，收到 `{raw}`",
+            combo_risk::MIN_WINDOW,
+            combo_risk::MAX_WINDOW
+        ))
+    })?;
+    if !(combo_risk::MIN_WINDOW..=combo_risk::MAX_WINDOW).contains(&days) {
+        return Err(invalid(format!(
+            "days 必须是 {}..={} 的整数，收到 `{days}`",
+            combo_risk::MIN_WINDOW,
+            combo_risk::MAX_WINDOW
+        )));
+    }
+    Ok(days)
+}
+
+/// `weights=`：可选；数量必须与 symbols 一致、非负、和 > 0，否则 400。
+fn parse_combo_weights(raw: Option<&str>, count: usize) -> Result<Option<Vec<f64>>, MarketError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let mut weights = Vec::new();
+    for part in raw.split(',') {
+        let weight = part
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| invalid(format!("weights 必须是逗号分隔的非负数，收到 `{part}`")))?;
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(invalid(format!("weights 必须是非负数，收到 `{part}`")));
+        }
+        weights.push(weight);
+    }
+    if weights.len() != count {
+        return Err(invalid(format!(
+            "weights 数量（{}）必须与 symbols 数量（{count}）一致",
+            weights.len()
+        )));
+    }
+    let sum: f64 = weights.iter().sum();
+    // 单项有限不代表总和有限（1e308 + 1e308 = inf）：与其归一化成 0 再让
+    // compute 静默回退等权，不如把非法输入明确拒绝。
+    if !sum.is_finite() {
+        return Err(invalid("weights 之和必须是有限数"));
+    }
+    if sum <= 0.0 {
+        return Err(invalid("weights 之和必须大于 0"));
+    }
+    Ok(Some(weights))
+}
+
+/// usize → f64；symbols 上限 10，精度损失可以忽略。
+#[allow(clippy::cast_precision_loss)]
+fn as_f64(value: usize) -> f64 {
+    value as f64
+}
+
 /// 400 + `code: bad_request`（错误只从 `error.rs` 的出口出，handler 不拼状态码）。
 fn invalid(message: impl Into<String>) -> MarketError {
     MarketError::Api(ApiError::bad_request_with(serde_json::json!({
@@ -1182,5 +1389,108 @@ mod tests {
                 .status(),
             StatusCode::BAD_GATEWAY
         );
+    }
+
+    // ------------------------------------------------------- combo-risk（#172）
+
+    fn combo_query(symbols: &str) -> ComboRiskQuery {
+        ComboRiskQuery {
+            symbols: Some(symbols.to_owned()),
+            ..ComboRiskQuery::default()
+        }
+    }
+
+    #[test]
+    fn combo_risk_defaults_to_equal_weights_and_the_benchmark() {
+        let params = parse_combo_risk(&combo_query("600519.sh, 000001.sz")).expect("合法请求");
+        assert_eq!(params.symbols, vec!["600519.SH", "000001.SZ"]);
+        assert_eq!(params.days, combo_risk::DEFAULT_WINDOW);
+        assert_eq!(params.benchmark, combo_risk::DEFAULT_BENCHMARK);
+        assert!(!params.weights_given);
+        assert_eq!(params.weights, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn combo_risk_custom_weights_are_normalized() {
+        let query = ComboRiskQuery {
+            symbols: Some("600519.SH,000001.SZ".to_owned()),
+            weights: Some("1,3".to_owned()),
+            days: Some("250".to_owned()),
+            benchmark: Some("000905.sh".to_owned()),
+            ..ComboRiskQuery::default()
+        };
+        let params = parse_combo_risk(&query).expect("合法请求");
+        assert!(params.weights_given);
+        assert!((params.weights[0] - 0.25).abs() < 1e-12);
+        assert!((params.weights[1] - 0.75).abs() < 1e-12);
+        assert_eq!(params.days, 250);
+        assert_eq!(params.benchmark, "000905.SH");
+    }
+
+    #[test]
+    fn combo_risk_accepts_window_as_the_days_alias() {
+        let query = ComboRiskQuery {
+            symbols: Some("600519.SH".to_owned()),
+            window: Some("120".to_owned()),
+            ..ComboRiskQuery::default()
+        };
+        assert_eq!(parse_combo_risk(&query).expect("合法请求").days, 120);
+    }
+
+    #[test]
+    fn combo_risk_rejects_bad_symbols_and_weights() {
+        // 缺 symbols。
+        assert!(parse_combo_risk(&ComboRiskQuery::default()).is_err());
+        // 空项 / 重复 / 超过 10 只。
+        assert!(parse_combo_risk(&combo_query("600519.SH,,000001.SZ")).is_err());
+        assert!(parse_combo_risk(&combo_query("600519.SH,600519.sh")).is_err());
+        let eleven = [
+            "600519.SH",
+            "000001.SZ",
+            "300750.SZ",
+            "601318.SH",
+            "600036.SH",
+            "000858.SZ",
+            "600900.SH",
+            "000300.SH",
+            "399001.SZ",
+            "399006.SZ",
+            "600000.SH",
+        ]
+        .join(",");
+        assert!(parse_combo_risk(&combo_query(&eleven)).is_err());
+        // weights：数量不符 / 负数 / 全 0 / 非数字。
+        let with_weights = |weights: &str| ComboRiskQuery {
+            symbols: Some("600519.SH,000001.SZ".to_owned()),
+            weights: Some(weights.to_owned()),
+            ..ComboRiskQuery::default()
+        };
+        assert!(parse_combo_risk(&with_weights("1")).is_err());
+        assert!(parse_combo_risk(&with_weights("1,-1")).is_err());
+        assert!(parse_combo_risk(&with_weights("0,0")).is_err());
+        assert!(parse_combo_risk(&with_weights("a,b")).is_err());
+        // 单项有限、总和溢出为 inf：明确 400，不静默回退等权。
+        assert!(parse_combo_risk(&with_weights("1e308,1e308")).is_err());
+        // 会改掉转发 query 结构的字符：400。
+        assert!(parse_combo_risk(&combo_query("600519.SH&benchmark=600000.SH")).is_err());
+        let bad_benchmark = ComboRiskQuery {
+            symbols: Some("600519.SH".to_owned()),
+            benchmark: Some("000300.SH&limit=1".to_owned()),
+            ..ComboRiskQuery::default()
+        };
+        assert!(parse_combo_risk(&bad_benchmark).is_err());
+    }
+
+    #[test]
+    fn combo_risk_rejects_out_of_range_days() {
+        for days in ["59", "251", "0", "abc"] {
+            let query = ComboRiskQuery {
+                symbols: Some("600519.SH".to_owned()),
+                days: Some(days.to_owned()),
+                ..ComboRiskQuery::default()
+            };
+            let error = parse_combo_risk(&query).expect_err("days 应被拒绝");
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "days={days}");
+        }
     }
 }

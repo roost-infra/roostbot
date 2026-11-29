@@ -8,7 +8,8 @@
 //! - 上游 429 → [`MarketError::RateLimited`]（API 429 + `Retry-After`）；
 //! - 上游 4xx → [`MarketError::Rejected`]（原状态码）；
 //! - 解析失败 / 上游给了 `data: null` → [`MarketError::Invalid`] 或 `NotFound`；
-//! - 数据源根本没有这个接口 → [`MarketError::Unavailable`]（API 501 + 稳定 `code`）。
+//! - 数据源根本没有这个接口 → [`MarketError::Unavailable`]（API 501 + 稳定 `code`）；
+//! - 组合风险对齐后的历史不足 → [`MarketError::InsufficientHistory`]（API 422）。
 //!
 //! **任何方法都不 panic**：这些错误是模型 / 前端能看到的正常结果。
 
@@ -44,6 +45,12 @@ pub enum MarketError {
     /// `code` 是对外契约的一部分，改动即破坏性变更。
     #[error("数据源不提供该接口（{code}）：{message}")]
     Unavailable { code: &'static str, message: String },
+    /// 组合风险的对齐历史不足（API 层 → 422 + `insufficient_history`）。
+    ///
+    /// 这是"请求合法，但数据不够算"：重试同一组标的没有意义，前端应提示
+    /// 缩短窗口 / 换标的，而不是当成网络错误。
+    #[error("历史不足：至少需要 {minimum} 个交易日，实际只有 {available} 个")]
+    InsufficientHistory { available: usize, minimum: usize },
 }
 
 impl MarketError {

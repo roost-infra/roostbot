@@ -278,6 +278,12 @@ fn map_native_error(err: roostbot_market::MarketError) -> MarketGatewayError {
                 message: format!("数据源不提供该接口（{code}）：{message}"),
             }
         }
+        // 组合风险专用（工具层不请求该端点）：防御性归到 Invalid。
+        roostbot_market::MarketError::InsufficientHistory { available, minimum } => {
+            MarketGatewayError::Invalid {
+                message: format!("历史不足：至少需要 {minimum} 个交易日，实际只有 {available} 个"),
+            }
+        }
     }
 }
 
