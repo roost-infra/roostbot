@@ -16,11 +16,11 @@
 //! 不要改。
 
 use async_trait::async_trait;
+use roostbot_agent::hygiene::ASK_USER_TOOL;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::tool::{Tool, ToolCtx, ToolEffects, ToolError, ToolOutput, ToolSpec};
-use roostbot_agent::hygiene::ASK_USER_TOOL;
+use roostbot_agent::tool::{Tool, ToolCtx, ToolEffects, ToolError, ToolOutput, ToolSpec};
 
 /// 单个提问最多给几个选项。给太多会把用户的注意力摊薄，也会把卡片撑爆。
 pub const MAX_ASK_USER_OPTIONS: usize = 8;
@@ -60,7 +60,7 @@ pub struct AskUser;
 
 impl AskUser {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self
     }
 }

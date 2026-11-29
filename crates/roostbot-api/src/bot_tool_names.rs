@@ -244,7 +244,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 31, "全量工具面是 31 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 32, "全量工具面是 32 个");
     }
 
     #[test]
