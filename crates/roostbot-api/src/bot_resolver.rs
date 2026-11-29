@@ -673,8 +673,14 @@ mod tests {
         };
         let narrowed = identity.with_role(&role);
         assert!(narrowed.allows("read_file"));
-        assert!(!narrowed.allows("run_command"), "角色白名单之外的工具必须消失");
-        assert!(!narrowed.allows("web_search"), "身份没有给的工具，角色也不能给");
+        assert!(
+            !narrowed.allows("run_command"),
+            "角色白名单之外的工具必须消失"
+        );
+        assert!(
+            !narrowed.allows("web_search"),
+            "身份没有给的工具，角色也不能给"
+        );
 
         // 身份是全集（allow 空）时，角色白名单就是全集。
         let full = TurnTools::default().with_role(&role);

@@ -722,8 +722,9 @@ mod tests {
     /// issue #190 第 5 条：子代理段要同时说清"你是谁"和"在哪儿干"。
     #[test]
     fn subagent_section_mentions_role_and_work_dir() {
-        let section = render_subagent_section(Some("只做只读检索。"), Some(".subagents/sa-1a2b3c4d"))
-            .expect("有内容就该有这一段");
+        let section =
+            render_subagent_section(Some("只做只读检索。"), Some(".subagents/sa-1a2b3c4d"))
+                .expect("有内容就该有这一段");
         assert!(section.starts_with("## 你的角色"));
         assert!(section.contains("只做只读检索。"));
         assert!(section.contains(".subagents/sa-1a2b3c4d"));

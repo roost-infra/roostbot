@@ -934,7 +934,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     );
     // issue #190 第 4 条：角色预设只在**更窄**的方向上生效（白名单相交、黑名单并集，
     // 见 `TurnTools::with_role`）。角色什么都没写时返回原快照，一个字节都不改。
-    let turn_tools = role.map_or(turn_tools, |role| turn_tools.with_role(role));
+    let turn_tools = match role {
+        Some(role) => turn_tools.with_role(role),
+        None => turn_tools,
+    };
     if let Some(grant) = &grant {
         tracing::info!(
             %run_id,

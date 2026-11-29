@@ -395,8 +395,10 @@ impl SubAgentStore for PgSubAgentStore {
         .execute(&self.pool)
         .await
         .map_err(|err| db_error(&err))?;
+        // 刚写完就查不到只可能是行被并发删掉（`DELETE /subagents/{name}` 级联），
+        // 按"存储不可用"回答：这不是"线程不存在"，用错变体会让上层回错状态码。
         self.checkpoint(name)
             .await?
-            .ok_or_else(|| StoreError::NotFound(name.to_owned()))
+            .ok_or_else(|| StoreError::Unavailable(format!("写断点时子代理已被删除: {name}")))
     }
 }
