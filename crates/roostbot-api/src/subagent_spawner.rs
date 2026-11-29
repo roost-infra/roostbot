@@ -41,15 +41,18 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use roostbot_agent::subagent::{
-    ParentScope, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner, SubAgentSpec,
-    WaitOutcome,
+    ParentScope, SubAgentDirective, SubAgentError, SubAgentHandle, SubAgentHub, SubAgentSpawner,
+    SubAgentSpec, WaitOutcome,
 };
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Notification, Thread, TurnStatus};
 use roostbot_store::{
-    NewSubAgent, SubAgentRecord, SubAgentStatus, SubAgentStoreError, ThreadEvent,
+    InboxKind, NewInboxItem, NewSubAgent, SubAgentRecord, SubAgentStatus, SubAgentStoreError,
+    ThreadEvent,
 };
+
+pub use roostbot_core::subagent::{SUBAGENTS_DIR, subagent_work_dir};
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -383,6 +386,136 @@ impl RealSubAgentSpawner {
         }
     }
 
+    /// 收口时写断点：水位 + （还没有报告时）由结论生成的兜底报告。
+    ///
+    /// 两件事刻意放在一起：`resume` 需要水位，父代理需要报告；而它们都是
+    /// "这个回合结束时的现场"，一次读 + 两次列级 patch 就够，不需要各自再查一次。
+    async fn write_watermark(&self, handle: &SubAgentHandle, turn_id: TurnId, text: Option<&str>) {
+        let item_seq = match self
+            .state
+            .stores
+            .thread
+            .load_tail(handle.thread_id, 1)
+            .await
+        {
+            Ok(stored) => stored
+                .items
+                .iter()
+                .filter_map(|item| item.seq)
+                .max()
+                .map_or(0_i64, |seq| i64::try_from(seq).unwrap_or(i64::MAX)),
+            Err(err) => {
+                tracing::warn!(name = %handle.id, error = %err, "读子代理历史失败，水位记 0");
+                0
+            }
+        };
+        if let Err(err) = self
+            .state
+            .stores
+            .subagent
+            .save_checkpoint(
+                &handle.id,
+                CheckpointWrite {
+                    turn_id: Some(turn_id),
+                    item_seq: Some(item_seq),
+                    artifacts: None,
+                    report: None,
+                    goal: None,
+                    constraints: None,
+                },
+            )
+            .await
+        {
+            tracing::warn!(name = %handle.id, error = %err, "写子代理断点水位失败");
+            return;
+        }
+        // 兜底报告：子代理没有主动 `report_to` 时，父代理仍该拿到结构化形状。
+        // 已有的报告**不覆盖**（那是它自己写的，比这句结论更有信息）。
+        let existing = self
+            .state
+            .stores
+            .subagent
+            .checkpoint(&handle.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|checkpoint| checkpoint.report);
+        if existing.is_some() {
+            return;
+        }
+        let report = roostbot_core::SubAgentReport::new(text.unwrap_or("（没有结论）").to_owned())
+            .with_status(
+                self.state
+                    .stores
+                    .subagent
+                    .get(&handle.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or("completed", |record| record.status.as_str()),
+            );
+        if let Err(err) = self
+            .state
+            .stores
+            .subagent
+            .save_checkpoint(&handle.id, CheckpointWrite::report(&report))
+            .await
+        {
+            tracing::warn!(name = %handle.id, error = %err, "写子代理兜底报告失败");
+        }
+    }
+
+    /// 把子代理身份写进子线程的 `settings.metadata.subagent`（issue #190）。
+    ///
+    /// 三个消费者都从这里取：会话 system 的角色段、`spawn_run` 的工具面收窄、
+    /// 文件工具与执行面的独立目录。写失败**不拦 spawn**：少了它最坏是"工具面
+    /// 没被角色收窄、目录退回工作区根"，也就是引入这个功能之前的行为。
+    async fn stamp_subagent_meta(
+        &self,
+        thread_id: ThreadId,
+        workspace_id: &roostbot_core::WorkspaceId,
+        role: &str,
+        work_dir: &str,
+    ) {
+        let mut settings = match self.state.stores.thread.load_thread(thread_id).await {
+            Ok(Some(thread)) => thread.settings,
+            Ok(None) => ThreadSettings::default(),
+            Err(err) => {
+                tracing::warn!(%thread_id, error = %err, "读子线程设置失败，跳过子代理身份");
+                return;
+            }
+        };
+        let mut metadata = settings.metadata.take().unwrap_or_default();
+        metadata.subagent = Some(roostbot_protocol::SubAgentThreadMeta::new(role, work_dir));
+        settings.metadata = Some(metadata);
+        if let Err(err) = self
+            .state
+            .stores
+            .thread
+            .set_settings(thread_id, settings)
+            .await
+        {
+            tracing::warn!(%thread_id, error = %err, "写子代理身份失败");
+            return;
+        }
+        // 目录先建出来：文件工具的默认后端就挂在它上面，不存在会让首回合的
+        // 读写全部失败。建不出来只记日志（同一条线程仍跑在工作区根上）。
+        if !work_dir.is_empty() {
+            if let Ok(Some(workspace)) = self.state.stores.workspace.get(*workspace_id).await {
+                let root = self.state.workspace_root(&workspace);
+                let dir = root.join(work_dir);
+                if let Err(err) = crate::routes::workspaces::ensure_dir(&dir) {
+                    tracing::warn!(
+                        %thread_id,
+                        dir = %dir.display(),
+                        error = %err,
+                        "建子代理工作目录失败"
+                    );
+                }
+            }
+        }
+    }
+
     /// 后台等终态 → 登记终态 + 通知父线程。`send` 起的回合也走这里。
     fn watch(&self, handle: SubAgentHandle, run_id: RunId, turn_id: TurnId) {
         let spawner = self.clone();
@@ -414,6 +547,11 @@ impl RealSubAgentSpawner {
             {
                 tracing::warn!(name = %handle.id, error = %err, "写子代理终态失败");
             }
+            // issue #190：收口时把**断点水位**写下来，`resume` 靠它知道"上次到哪儿"。
+            // 与 `report_to` 写的报告是**不同的列**，两者互不覆盖。
+            spawner
+                .write_watermark(&handle, turn_id, text.as_deref())
+                .await;
             // issue #81：等这个子 run 的父回合已经 park，把等待置 ready 并尽力
             // 立刻唤醒（跨进程 / 父进程已死的情况由 worker 的 run_waker 兜底）。
             let wait_outcome = match status {
@@ -523,6 +661,68 @@ impl RealSubAgentSpawner {
     }
 }
 
+/// `resume` 回合的开场白：把断点里的现场重新讲一遍（issue #190 第 1 条）。
+///
+/// 为什么是"讲一遍现场"而不是"重放历史"：历史本来就在子线程的 items 里
+/// （ADR 0006 / 0008），引擎每回合都会投影出来。这里补的是断点独有的三样——
+/// **上次做到哪儿**（水位）、**上次给父线程的结论与产物**、**现在的目标与约束**。
+/// 少了它们，子代理会从头再查一遍；有了它们，它接着往下做。
+#[must_use]
+fn resume_prompt(checkpoint: &SubAgentCheckpoint) -> String {
+    let mut text = String::from("【续跑】接着上次的工作继续。\n");
+    if let Some(turn_id) = checkpoint.turn_id {
+        text.push_str(&format!(
+            "上次跑到回合 {turn_id}（历史里已有这些内容，不要重做）。\n"
+        ));
+    } else {
+        text.push_str("历史里已有上次的全部内容，不要重做。\n");
+    }
+    if let Some(goal) = checkpoint.goal.as_deref().map(str::trim) {
+        if !goal.is_empty() {
+            text.push_str("当前目标：");
+            text.push_str(goal);
+            text.push('\n');
+        }
+    }
+    if !checkpoint.constraints.is_empty() {
+        text.push_str("必须遵守的约束：");
+        for constraint in &checkpoint.constraints {
+            let constraint = constraint.trim();
+            if !constraint.is_empty() {
+                text.push_str("\n- ");
+                text.push_str(constraint);
+            }
+        }
+        text.push('\n');
+    }
+    if let Some(report) = &checkpoint.report {
+        let summary = report.summary.trim();
+        if !summary.is_empty() {
+            text.push_str("上次的结论：");
+            text.push_str(summary);
+            text.push('\n');
+        }
+        if !checkpoint.artifacts.is_empty() {
+            text.push_str("上次产出的文件（相对工作区根）：");
+            for artifact in &checkpoint.artifacts {
+                text.push_str("\n- ");
+                text.push_str(artifact);
+            }
+            text.push('\n');
+        }
+        if !report.findings.is_empty() {
+            text.push_str("上次的关键发现：");
+            for finding in &report.findings {
+                text.push_str("\n- ");
+                text.push_str(finding);
+            }
+            text.push('\n');
+        }
+    }
+    text.push_str("继续之前先想清楚还差什么；已经完成的部分不要重做。做完照样用 report_to 汇报。");
+    text
+}
+
 fn terminal_of_frame(frame: &roostbot_protocol::Frame, turn_id: TurnId) -> Option<TurnStatus> {
     match &frame.notification {
         Notification::TurnCompleted {
@@ -581,6 +781,22 @@ impl SubAgentSpawner for RealSubAgentSpawner {
 
         let name = SubAgentHub::next_id();
         let thread_id = ThreadId::now();
+        // issue #190 第 4 条：角色预设。已知角色 → 提示词 + 工具矩阵 + 预载技能；
+        // 未知角色（例如交棒路径传的是 bot 的 role 文本）→ 不收窄、不注入，但名字
+        // 仍然记在登记行上，`GET /subagents/{name}` 看得到。**不拒绝**是刻意的：
+        // 交棒传的是自由文本的角色名，把它当错误会让存量调用方全部失败。
+        let role = crate::subagent_roles::resolve(spec.role.as_deref());
+        if spec.role.is_some() && role.is_none() {
+            tracing::debug!(
+                role = ?spec.role,
+                "子代理角色不在预设目录里，按不收窄处理"
+            );
+        }
+        let role_name = role.map_or_else(String::new, |preset| preset.name.clone());
+        // issue #190 第 5 条：每个子代理一个独立工作目录（相对工作区根）。
+        // 目录在起跑前建好，文件工具与执行面的 cwd 都挂到它上面。
+        let work_dir = subagent_work_dir(&name);
+
         let child = Thread {
             id: thread_id,
             workspace_id: parent_thread.workspace_id,
@@ -599,6 +815,16 @@ impl SubAgentSpawner for RealSubAgentSpawner {
             .create(child, &owner)
             .await
             .map_err(|err| SubAgentError::Spawn(format!("建子线程失败: {err}")))?;
+
+        // 子代理身份写进线程设置（`create` 不碰 settings，所以是单独一次写）。
+        // 必须在 `start_turn` **之前**：会话 system 与工具面都从它取值。
+        self.stamp_subagent_meta(
+            thread_id,
+            &parent_thread.workspace_id,
+            &role_name,
+            &work_dir,
+        )
+        .await;
 
         let started = match start_turn(
             &self.state,
@@ -779,6 +1005,183 @@ impl SubAgentSpawner for RealSubAgentSpawner {
                 role: record.role,
             })
             .collect())
+    }
+
+    /// `resume`：从断点接着跑（issue #190 第 1 条）。
+    ///
+    /// 实现是"给同一条子线程**再起一个回合**"，而不是新建线程：
+    /// - 历史已经在子线程的 items 里（ADR 0006 / 0008），所以上下文天然恢复；
+    /// - 断点提供的是**上次做到哪儿**：目标、约束、产物、上次结论。它们拼成这一
+    ///   回合的开场白，让子代理知道"不用重做前面的事"。
+    ///
+    /// 与 `send` 的区别：`send` 追加调用方给的一句话；`resume` 的开场白是断点
+    /// **自动生成**的，调用方不必重述任务。
+    async fn resume(&self, handle: &SubAgentHandle) -> Result<SubAgentHandle, SubAgentError> {
+        let record = self.record_for(handle).await?;
+        if !record.status.is_terminal() {
+            return Err(SubAgentError::Running(record.name.clone()));
+        }
+        let checkpoint = self
+            .state
+            .stores
+            .subagent
+            .checkpoint(&record.name)
+            .await
+            .map_err(|err| SubAgentError::Transport(err.to_string()))?
+            .unwrap_or_else(|| SubAgentCheckpoint::empty(record.name.clone()));
+        if checkpoint.is_empty() {
+            // 什么都没记 = 没有可恢复的现场；重起一个回合等于"假装续跑"。
+            return Err(SubAgentError::Finished(record.name.clone()));
+        }
+
+        let prompt = resume_prompt(&checkpoint);
+        let started = start_turn(
+            &self.state,
+            StartTurn::user(handle.thread_id, record.user_id.clone(), prompt),
+        )
+        .await
+        .map_err(|err| Self::map_api(&err))?;
+
+        let reopened = match self
+            .state
+            .stores
+            .subagent
+            .reopen(
+                &record.name,
+                started.run_id,
+                started.turn_id,
+                self.limits.max_concurrency,
+            )
+            .await
+        {
+            Ok(reopened) => reopened,
+            Err(err) => {
+                self.state
+                    .cancels
+                    .cancel_for_turn(handle.thread_id, started.turn_id);
+                return Err(Self::map_store(err));
+            }
+        };
+        let resumed = SubAgentHandle {
+            id: reopened.name,
+            thread_id: reopened.thread_id,
+            run_id: started.run_id,
+            parent_thread_id: reopened.parent_thread_id,
+            parent_turn_id: reopened.parent_turn_id,
+            role: reopened.role,
+        };
+        self.watch(resumed.clone(), started.run_id, started.turn_id);
+        Ok(resumed)
+    }
+
+    /// `update`：改目标 / 约束（issue #190 第 2 条）。
+    ///
+    /// - **在跑** → 写一条 `InboxKind::Steer` 到子线程收件箱，绑它当前的 run：
+    ///   引擎在下一个步骤边界用 `claim_steering` 取走，效果是"这一回合改主意"，
+    ///   而不是"另起一个回合"；
+    /// - **已结束** → 落进断点的 `goal` / `constraints`，下一次 `resume` 带着新
+    ///   契约起跑。
+    async fn update(
+        &self,
+        handle: &SubAgentHandle,
+        directive: SubAgentDirective,
+    ) -> Result<(), SubAgentError> {
+        if directive.is_empty() {
+            return Err(SubAgentError::Transport(
+                "update 至少要给一个 goal 或 constraint".to_owned(),
+            ));
+        }
+        let record = self.record_for(handle).await?;
+        if record.status.is_terminal() {
+            // 已结束：只改断点，不起回合（要不要接着跑由调用方用 resume 决定）。
+            let goal = directive.goal.as_deref();
+            let constraints = directive.constraints;
+            self.state
+                .stores
+                .subagent
+                .save_checkpoint(
+                    &record.name,
+                    CheckpointWrite {
+                        turn_id: None,
+                        item_seq: None,
+                        artifacts: None,
+                        report: None,
+                        goal,
+                        constraints: Some(constraints.as_slice()),
+                    },
+                )
+                .await
+                .map_err(|err| SubAgentError::Transport(err.to_string()))?;
+            return Ok(());
+        }
+
+        self.state
+            .stores
+            .inbox
+            .append(NewInboxItem {
+                id: ItemId::now(),
+                thread_id: record.thread_id,
+                user_id: &record.user_id,
+                run_id: Some(record.run_id),
+                kind: InboxKind::Steer,
+                content: &format!("【任务契约更新】\n{}", directive.render()),
+                attachments: &[],
+                // 幂等键留空：同一次 update 的重复投递不该被合并，模型需要看到
+                // 每一次契约变更（与 HTTP 面按 input_id 去重的语义不同）。
+                idempotency_key: None,
+            })
+            .await
+            .map_err(|err| SubAgentError::Transport(format!("投递 update 失败: {err}")))?;
+        // 断点也留一份：即使这一回合立刻结束，下一次 resume 仍看得到新契约。
+        let goal = directive.goal.as_deref();
+        let constraints = directive.constraints;
+        if goal.is_some() || !constraints.is_empty() {
+            self.state
+                .stores
+                .subagent
+                .save_checkpoint(
+                    &record.name,
+                    CheckpointWrite {
+                        turn_id: None,
+                        item_seq: None,
+                        artifacts: None,
+                        report: None,
+                        goal,
+                        constraints: (!constraints.is_empty()).then_some(constraints.as_slice()),
+                    },
+                )
+                .await
+                .map_err(|err| SubAgentError::Transport(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn report(
+        &self,
+        handle: &SubAgentHandle,
+    ) -> Result<Option<roostbot_core::SubAgentReport>, SubAgentError> {
+        let record = self.record_for(handle).await?;
+        Ok(self
+            .state
+            .stores
+            .subagent
+            .checkpoint(&record.name)
+            .await
+            .map_err(|err| SubAgentError::Transport(err.to_string()))?
+            .and_then(|checkpoint| checkpoint.report))
+    }
+
+    async fn checkpoint(
+        &self,
+        handle: &SubAgentHandle,
+    ) -> Result<Option<SubAgentCheckpoint>, SubAgentError> {
+        let record = self.record_for(handle).await?;
+        self.state
+            .stores
+            .subagent
+            .checkpoint(&record.name)
+            .await
+            .map_err(|err| SubAgentError::Transport(err.to_string()))
     }
 }
 
@@ -1219,6 +1622,110 @@ mod tests {
             .unwrap()
             .expect("回合应已落库");
         assert_eq!(run.status, TurnStatus::Cancelled);
+    }
+
+    /// issue #190 第 1/3 条：收口时写断点 + 兜底报告；`resume` 从断点续跑。
+    #[tokio::test]
+    async fn resume_continues_from_the_checkpoint() {
+        let state = state(Arc::new(EchoModel));
+        let parent = seed_parent(&state, "user-a").await;
+        let spawner = spawner(&state, SubAgentLimits::default());
+        let handle = spawner
+            .spawn(parent, SubAgentSpec::new("第一问"))
+            .await
+            .unwrap();
+        spawner
+            .wait(&handle, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        poll_until(|| {
+            let state = &state;
+            let name = handle.id.clone();
+            async move {
+                let checkpoint = state.stores.subagent.checkpoint(&name).await.ok()??;
+                checkpoint.turn_id.is_some().then_some(())
+            }
+        })
+        .await;
+
+        // 收口时写下的断点：水位在 + 有一份兜底报告（子代理没主动 report_to）。
+        let checkpoint = spawner
+            .checkpoint(&handle)
+            .await
+            .unwrap()
+            .expect("终态之后应当有断点");
+        assert!(checkpoint.turn_id.is_some(), "水位必须记下来");
+        let report = spawner
+            .report(&handle)
+            .await
+            .unwrap()
+            .expect("兜底报告应当存在");
+        assert!(!report.summary.is_empty(), "兜底报告要带上次结论");
+
+        // resume 起的是**新的**回合，开场白由断点生成。
+        let resumed = spawner.resume(&handle).await.unwrap();
+        assert_ne!(resumed.run_id, handle.run_id, "续跑必须是一个新回合");
+        let outcome = spawner
+            .wait(&resumed, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        match outcome {
+            WaitOutcome::Completed { summary } => {
+                assert!(
+                    summary.contains("收到：【续跑】"),
+                    "开场白应带续跑标记: {summary}"
+                );
+            }
+            other => panic!("期望 Completed，实际: {other:?}"),
+        }
+    }
+
+    /// issue #190 第 2 条：`update` 打在**已结束**的子代理上只改断点，不起回合。
+    #[tokio::test]
+    async fn update_on_a_finished_agent_lands_in_the_checkpoint() {
+        let state = state(Arc::new(EchoModel));
+        let parent = seed_parent(&state, "user-a").await;
+        let spawner = spawner(&state, SubAgentLimits::default());
+        let handle = spawner
+            .spawn(parent, SubAgentSpec::new("第一问"))
+            .await
+            .unwrap();
+        spawner
+            .wait(&handle, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        poll_until(|| {
+            let state = &state;
+            let name = handle.id.clone();
+            async move {
+                let record = state.stores.subagent.get(&name).await.ok()??;
+                record.status.is_terminal().then_some(())
+            }
+        })
+        .await;
+
+        spawner
+            .update(
+                &handle,
+                roostbot_agent::subagent::SubAgentDirective {
+                    goal: Some("补一个 DCF".to_owned()),
+                    constraints: vec!["只用公开数据".to_owned()],
+                },
+            )
+            .await
+            .unwrap();
+
+        let checkpoint = spawner.checkpoint(&handle).await.unwrap().unwrap();
+        assert_eq!(checkpoint.goal.as_deref(), Some("补一个 DCF"));
+        assert_eq!(checkpoint.constraints, ["只用公开数据"]);
+        // 关键：报告与水位没被这次写入抹掉（列级 patch 的意义）。
+        assert!(checkpoint.turn_id.is_some());
+        assert!(spawner.report(&handle).await.unwrap().is_some());
+        // 也没起新回合：回合数应该还是 1。
+        let stored = state.stores.thread.load(handle.thread_id).await.unwrap();
+        let turns: std::collections::BTreeSet<_> =
+            stored.items.iter().map(|item| item.turn_id).collect();
+        assert_eq!(turns.len(), 1, "update 不该起新回合");
     }
 
     #[tokio::test]

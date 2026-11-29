@@ -107,6 +107,7 @@ mod skills_read;
 pub mod skills_sync;
 pub mod state;
 pub mod stream_metrics;
+pub mod subagent_roles;
 pub mod subagent_spawner;
 pub mod system_prompt;
 pub mod telemetry_sampler;

@@ -6,7 +6,7 @@
 //! 这条上限也成立（不是进程内的计数器）。
 
 use async_trait::async_trait;
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, SubAgentReport, ThreadId, TurnId};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -75,6 +75,52 @@ fn record_from_row(row: SubAgentRow) -> Result<SubAgentRecord, StoreError> {
 
 fn db_error(err: &sqlx::Error) -> StoreError {
     StoreError::Unavailable(err.to_string())
+}
+
+/// 断点的读列（与迁移 `0050_subagent_checkpoint.sql` 一致）。
+const CHECKPOINT_COLUMNS: &str = "name, turn_id, item_seq, artifacts, report, goal, constraints, \
+     to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at";
+
+#[derive(Debug, sqlx::FromRow)]
+struct CheckpointRow {
+    name: String,
+    turn_id: Option<Uuid>,
+    item_seq: i64,
+    artifacts: serde_json::Value,
+    report: Option<serde_json::Value>,
+    goal: Option<String>,
+    constraints: serde_json::Value,
+    updated_at: String,
+}
+
+fn json_strings(values: &[String]) -> serde_json::Value {
+    serde_json::to_value(values).unwrap_or_else(|_| serde_json::json!([]))
+}
+
+fn strings_from_json(value: &serde_json::Value) -> Vec<String> {
+    serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+/// 行 → 断点。坏 jsonb 按空处理（读路径不该 500，见 `skill/pg.rs` 的同一条规则）；
+/// 只有 `report` 例外：它整份是模型给的载荷，损坏时报"存储不可用"而不是悄悄丢掉。
+fn checkpoint_from_row(row: CheckpointRow) -> Result<SubAgentCheckpoint, StoreError> {
+    let report =
+        match row.report {
+            Some(value) => Some(serde_json::from_value::<SubAgentReport>(value).map_err(
+                |err| StoreError::Unavailable(format!("subagent_checkpoints.report 损坏: {err}")),
+            )?),
+            None => None,
+        };
+    Ok(SubAgentCheckpoint {
+        name: row.name,
+        turn_id: row.turn_id.map(TurnId::from_uuid),
+        item_seq: row.item_seq,
+        artifacts: strings_from_json(&row.artifacts),
+        report,
+        goal: row.goal,
+        constraints: strings_from_json(&row.constraints),
+        updated_at: row.updated_at,
+    })
 }
 
 fn unique_violation(err: &sqlx::Error) -> bool {
@@ -297,5 +343,60 @@ impl SubAgentStore for PgSubAgentStore {
             .await
             .map_err(|err| db_error(&err))?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn checkpoint(&self, name: &str) -> Result<Option<SubAgentCheckpoint>, StoreError> {
+        let row = sqlx::query_as::<_, CheckpointRow>(&format!(
+            "select {CHECKPOINT_COLUMNS} from subagent_checkpoints where name = $1"
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        row.map(checkpoint_from_row).transpose()
+    }
+
+    async fn save_checkpoint(
+        &self,
+        name: &str,
+        write: CheckpointWrite<'_>,
+    ) -> Result<SubAgentCheckpoint, StoreError> {
+        // 一行一条 SQL：`insert … on conflict do update` 让"建断点"与"patch 断点"
+        // 合成同一个语句，调用方不需要先问"有没有行"。
+        //
+        // 每一列都是 `coalesce($n, 列)`：`$n` 为 null = 不动这一列。这正是三个
+        // 写入者（报告 / 水位 / 目标）互不覆盖的实现。
+        let artifacts = write.artifacts.map(json_strings);
+        let constraints = write.constraints.map(json_strings);
+        let report = write
+            .report
+            .map(|report| serde_json::to_value(report).unwrap_or_else(|_| serde_json::Value::Null));
+        sqlx::query(
+            "insert into subagent_checkpoints \
+             (name, turn_id, item_seq, artifacts, report, goal, constraints) \
+             values ($1, $2, coalesce($3, 0), coalesce($4, '[]'::jsonb), $5, $6, \
+                     coalesce($7, '[]'::jsonb)) \
+             on conflict (name) do update set \
+                 turn_id = coalesce($2, subagent_checkpoints.turn_id), \
+                 item_seq = coalesce($3, subagent_checkpoints.item_seq), \
+                 artifacts = coalesce($4, subagent_checkpoints.artifacts), \
+                 report = coalesce($5, subagent_checkpoints.report), \
+                 goal = coalesce($6, subagent_checkpoints.goal), \
+                 constraints = coalesce($7, subagent_checkpoints.constraints), \
+                 updated_at = now()",
+        )
+        .bind(name)
+        .bind(write.turn_id.map(|turn_id| turn_id.as_uuid()))
+        .bind(write.item_seq)
+        .bind(artifacts)
+        .bind(report)
+        .bind(write.goal)
+        .bind(constraints)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        self.checkpoint(name)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(name.to_owned()))
     }
 }

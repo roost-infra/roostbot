@@ -34,6 +34,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0030 | A 股 P1-A：push2ex 池子 / 盘口异动 / 情绪指标（#173） | `agent/market-limit-pools-c4d04bd476ef` / #197 | 待合入 |
 | 0031 | SSE 内容心跳复用 run 租约 ticker（#196） | `agent/remote-196-mx1x1izk` | 待合入 |
 | 0032 | 按 workspace 裁剪工具面（工具/MCP 启停 + 暴露模式）（#193） | `agent/tool-surface-f8c94989d4e0` / #193 | 待合入 |
+| 0033 | 子代理对齐：resume / update / report / 角色预设 / 独立目录（#190） | `agent/subagent-resume-589dd4503a91` | 待合入 |
 
 ### 2026-11-29 撞号清理
 

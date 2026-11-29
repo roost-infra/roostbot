@@ -39,7 +39,7 @@ use crate::approval_broker::{self, DbApprovalBroker};
 use crate::auth::Principal;
 use crate::bot_resolver;
 use crate::error::ApiError;
-use crate::routes::workspaces::workspace_composite_fs;
+use crate::routes::workspaces::workspace_composite_fs_in;
 use crate::runs::RunHub;
 use crate::state::AppState;
 use crate::stream_metrics::{MetricsRecorder, TimedModel, timed_tools};
@@ -154,6 +154,35 @@ pub(crate) async fn record_thread_event(
     }
 }
 
+/// 这条线程的**角色提示词**（issue #190 第 4 条）。非子代理 / 未知角色 → `None`。
+///
+/// 角色名存在 `settings.metadata.subagent.role`（spawn 时写入），正文来自
+/// 编在二进制里的角色目录；两者分开是为了"改角色目录不需要改线程数据"。
+fn subagent_role_prompt(thread: &Thread) -> Option<&'static str> {
+    let role = thread
+        .settings
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.subagent.as_ref())?
+        .role
+        .as_str();
+    let role = crate::subagent_roles::get(role)?;
+    let prompt = role.role_prompt.trim();
+    (!prompt.is_empty()).then_some(role.role_prompt.as_str())
+}
+
+/// 这条线程的**独立工作目录**（issue #190 第 5 条）。空 / 非子代理 → `None`。
+fn subagent_work_dir(thread: &Thread) -> Option<String> {
+    let dir = thread
+        .settings
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.subagent.as_ref())?
+        .dir
+        .trim();
+    (!dir.is_empty()).then(|| dir.to_owned())
+}
+
 /// 会话级 system / Bot 身份 / 投资画像 / 技能清单的落库（T8b 头部不变量 +
 /// issue #26 / #57）。
 ///
@@ -252,17 +281,25 @@ pub(crate) async fn sync_session_system(
             return Some(known);
         }
     };
-    // 会话 system = **基础提示 + Bot 身份 + 画像 + 运行时上下文 + 技能清单**（一条）。
+    // 会话 system = **基础提示 + 运行时上下文 + Bot 身份 + 子代理角色 + 画像 + 技能清单**
+    // （一条，段顺序见 `system_prompt::SEGMENTS`）。
     // 身份段让模型知道"这一轮以谁的名义说话"（issue #57）；没有 bot 的 legacy
     // 线程保持旧字节（不注入空段）。persona 变化走下面的整条 system 比较：
     // 头部永不改写，只在历史里追加。
     let identity = bot.map(crate::system_prompt::BotIdentity::from_bot);
     let skills = crate::skills_prompt::render_skills_prompt(&entries);
-    let rendered = std::sync::Arc::new(crate::system_prompt::render_session(
+    // issue #190：子代理的角色预设与独立工作目录。只有子代理线程有这一段，
+    // 普通线程的字节因此与引入之前逐字节一致（前缀缓存不受影响）。
+    let subagent = crate::system_prompt::render_subagent_section(
+        subagent_role_prompt(thread),
+        subagent_work_dir(thread).as_deref(),
+    );
+    let rendered = std::sync::Arc::new(crate::system_prompt::render_session_full(
         identity,
         profile.as_deref(),
         runtime.as_deref(),
         skills.as_deref(),
+        subagent.as_deref(),
     ));
     // 单条查询，不读整条线程：这里只要"上一次注入的**稳定段**正文"。
     //
@@ -652,6 +689,11 @@ pub(crate) struct RunStart {
     pub model_key: String,
     /// 降级链（issue #187）：主模型失败且可降级时按顺序尝试。空 = 不降级。
     pub fallbacks: Vec<TurnModelFallback>,
+    /// 子代理的角色预设（issue #190 第 4 条）。`None` = 普通线程 / 未知角色。
+    ///
+    /// 在这里传而不是在 `spawn_run` 里再查一次：`start_turn` 已经读过线程设置，
+    /// 而 `spawn_run` 是**同步**装配（工具面必须在后台任务里算，见它的文档）。
+    pub role: Option<&'static crate::subagent_roles::RolePreset>,
 }
 
 /// 起跑用的模型句柄 + 身份：房间与线程两条路径共用。
@@ -831,6 +873,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         provider,
         model_key,
         fallbacks,
+        role,
     } = start;
     let telemetry = state.telemetry.clone();
     telemetry.run_started(source);
@@ -889,6 +932,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         || bot_resolver::TurnTools::from_bot(bot.as_ref(), local_exec),
         |grant| bot_resolver::TurnTools::from_claims(&grant.claims.tools),
     );
+    // issue #190 第 4 条：角色预设只在**更窄**的方向上生效（白名单相交、黑名单并集，
+    // 见 `TurnTools::with_role`）。角色什么都没写时返回原快照，一个字节都不改。
+    let turn_tools = role.map_or(turn_tools, |role| turn_tools.with_role(role));
     if let Some(grant) = &grant {
         tracing::info!(
             %run_id,
@@ -919,10 +965,22 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     // 3. 记忆范围与技能白名单：见下方 `memory_scopes`（这两项是**身份**，仍读 bot 行）。
     let memory_scopes = bot_resolver::memory_scopes(bot.as_ref());
     // 空 = 全部已启用技能（向后兼容），非空 = 白名单。
-    let bot_skills = bot
+    let mut bot_skills = bot
         .as_ref()
         .map(|bot| bot.skills.clone())
         .unwrap_or_default();
+    // 角色预载技能（issue #190 第 4 条）：并进这一回合的技能白名单，技能清单与
+    // `.agents/skills` 因此都包含它们。空白名单 = 全部技能（v1 兼容语义），此时
+    // 预载是 no-op —— 往里塞名字会把"全部"意外收窄成"只有这几个"。
+    if let Some(role) = role {
+        if !bot_skills.is_empty() {
+            for skill in &role.skills {
+                if !bot_skills.iter().any(|existing| existing == skill) {
+                    bot_skills.push(skill.clone());
+                }
+            }
+        }
+    }
     // 用户记忆的根属于 **bot 的主人**（身份的记忆），没有身份时才退回工作区主人。
     let bot_owner = bot.as_ref().map(|bot| bot.user_id.clone());
 
@@ -1207,7 +1265,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             &subagents,
         )
         .await;
-        let registry = roostbot_tools::with_subagent_tools(registry, subagents);
+        // issue #190：把角色清单写进 `spawn_agent` 的描述，模型才知道 `agent_type`
+        // 能填什么。角色目录是 api 的配置，工具层不认识它，所以由这里渲染一行传进去。
+        let registry = roostbot_tools::with_subagent_tools_and_roles(
+            registry,
+            subagents,
+            &crate::subagent_roles::describe_for_tool(),
+        );
         // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
         let registry =
             roostbot_tools::with_market_tools(registry, crate::market_tools::deps(&state));
@@ -1693,7 +1757,17 @@ async fn turn_workspace_fs(
     // daytona 等远端 provider 换成沙箱执行器，local / docker 保持宿主 `LocalFs`。
     // 与 HTTP 文件面共用同一个构造——两套视角各自造后端就会再次漂移（issue #174）。
     // `.agents/*` 挂载点仍挂宿主（记忆/技能是控制面的数据，不在沙箱里）。
-    match workspace_composite_fs(state, &principal, &workspace, scopes, Some(skills)) {
+    // issue #190 第 5 条：子代理的默认后端下移到它自己的目录（`.subagents/<name>`），
+    // 父线程的目录因此不会被混写；`.agents/*` 三个挂载点仍然挂工作区级。
+    let sub_dir = subagent_work_dir(thread);
+    match workspace_composite_fs_in(
+        state,
+        &principal,
+        &workspace,
+        scopes,
+        Some(skills),
+        sub_dir.as_deref(),
+    ) {
         Ok(fs) => Some(fs),
         Err(err) => {
             tracing::warn!(%thread_id, error = ?err, "组装回合文件系统失败，本回合不注册文件工具");

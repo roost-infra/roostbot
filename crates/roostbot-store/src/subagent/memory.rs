@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
-use roostbot_core::{RunId, ThreadId, TurnId};
+use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, ThreadId, TurnId};
 
 use super::{
     MAX_NAME_LEN, NewSubAgent, SubAgentRecord, SubAgentStatus, SubAgentStore, SubAgentStoreError,
@@ -22,6 +22,8 @@ fn now() -> String {
 #[derive(Debug, Default)]
 pub struct MemorySubAgentStore {
     records: Mutex<Vec<SubAgentRecord>>,
+    /// 断点：与 PG 的 `subagent_checkpoints` 同键（一名一行）。
+    checkpoints: Mutex<Vec<SubAgentCheckpoint>>,
 }
 
 impl MemorySubAgentStore {
@@ -183,7 +185,61 @@ impl SubAgentStore for MemorySubAgentStore {
         let mut records = self.records.lock().expect("子代理表的锁未被毒化");
         let before = records.len();
         records.retain(|record| record.name != name);
-        Ok(records.len() != before)
+        let removed = records.len() != before;
+        drop(records);
+        // 断点跟着登记行走（PG 侧是 `on delete cascade`）。
+        self.checkpoints
+            .lock()
+            .expect("断点表的锁未被毒化")
+            .retain(|checkpoint| checkpoint.name != name);
+        Ok(removed)
+    }
+
+    async fn checkpoint(&self, name: &str) -> Result<Option<SubAgentCheckpoint>, StoreError> {
+        Ok(self
+            .checkpoints
+            .lock()
+            .expect("断点表的锁未被毒化")
+            .iter()
+            .find(|checkpoint| checkpoint.name == name)
+            .cloned())
+    }
+
+    async fn save_checkpoint(
+        &self,
+        name: &str,
+        write: CheckpointWrite<'_>,
+    ) -> Result<SubAgentCheckpoint, StoreError> {
+        let mut checkpoints = self.checkpoints.lock().expect("断点表的锁未被毒化");
+        let index = match checkpoints.iter().position(|item| item.name == name) {
+            Some(index) => index,
+            None => {
+                checkpoints.push(SubAgentCheckpoint::empty(name));
+                checkpoints.len() - 1
+            }
+        };
+        let checkpoint = &mut checkpoints[index];
+        // 列级 patch：与 PG 的 `coalesce($n, 列)` 逐字段一致。
+        if let Some(turn_id) = write.turn_id {
+            checkpoint.turn_id = Some(turn_id);
+        }
+        if let Some(item_seq) = write.item_seq {
+            checkpoint.item_seq = item_seq;
+        }
+        if let Some(artifacts) = write.artifacts {
+            checkpoint.artifacts = artifacts.to_vec();
+        }
+        if let Some(report) = write.report {
+            checkpoint.report = Some(report.clone());
+        }
+        if let Some(goal) = write.goal {
+            checkpoint.goal = Some(goal.to_owned());
+        }
+        if let Some(constraints) = write.constraints {
+            checkpoint.constraints = constraints.to_vec();
+        }
+        checkpoint.updated_at = now();
+        Ok(checkpoint.clone())
     }
 }
 
@@ -257,6 +313,70 @@ mod tests {
         assert_eq!(reopened.slot, record.slot);
         assert_eq!(reopened.status, SubAgentStatus::Running);
         assert!(reopened.summary.is_none());
+    }
+
+    /// issue #190：断点是**列级 patch**——三个写入者互不覆盖。
+    #[tokio::test]
+    async fn checkpoints_patch_columns_without_losing_earlier_writes() {
+        let store = MemorySubAgentStore::new();
+        let parent = ThreadId::now();
+        store
+            .register(new("sa-cp", ThreadId::now(), parent), 3)
+            .await
+            .unwrap();
+        assert!(store.checkpoint("sa-cp").await.unwrap().is_none());
+
+        // 1) report_to 写报告 + 产物
+        let report = roostbot_core::SubAgentReport {
+            summary: "PE 24x".to_owned(),
+            artifacts: vec!["reports/600519.md".to_owned()],
+            findings: vec!["毛利率下滑".to_owned()],
+            status: "completed".to_owned(),
+        };
+        let saved = store
+            .save_checkpoint("sa-cp", CheckpointWrite::report(&report))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.report.as_ref().map(|r| r.summary.as_str()),
+            Some("PE 24x")
+        );
+        assert_eq!(saved.artifacts, ["reports/600519.md"]);
+
+        // 2) watcher 写水位：报告不能被抹掉
+        let turn_id = TurnId::now();
+        let saved = store
+            .save_checkpoint("sa-cp", CheckpointWrite::watermark(turn_id, 42))
+            .await
+            .unwrap();
+        assert_eq!(saved.turn_id, Some(turn_id));
+        assert_eq!(saved.item_seq, 42);
+        assert_eq!(
+            saved.report.as_ref().map(|r| r.summary.as_str()),
+            Some("PE 24x")
+        );
+
+        // 3) update 写目标/约束：前两列仍然在
+        let constraints = vec!["只用公开数据".to_owned()];
+        let saved = store
+            .save_checkpoint(
+                "sa-cp",
+                CheckpointWrite {
+                    goal: Some("补一个 DCF"),
+                    constraints: Some(constraints.as_slice()),
+                    ..CheckpointWrite::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.goal.as_deref(), Some("补一个 DCF"));
+        assert_eq!(saved.constraints, ["只用公开数据"]);
+        assert_eq!(saved.item_seq, 42);
+        assert_eq!(saved.artifacts, ["reports/600519.md"]);
+
+        // 摘掉登记行 → 断点跟着走（PG 侧是 on delete cascade）。
+        assert!(store.remove("sa-cp").await.unwrap());
+        assert!(store.checkpoint("sa-cp").await.unwrap().is_none());
     }
 
     #[tokio::test]

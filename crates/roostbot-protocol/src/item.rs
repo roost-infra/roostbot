@@ -443,6 +443,43 @@ pub struct ThreadMetadata {
     /// 子代理的人格设定。位置与语义同上（`None` = 没设置）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
+    /// 这条线程是**子代理**时的身份（issue #190）。`None` = 普通线程。
+    ///
+    /// 一个嵌套对象而不是散落的三个键：这三个字段总是一起出现、一起被读
+    /// （角色 → 提示词与工具面；目录 → 文件工具与执行面），拆开只会让
+    /// `sync_session_system` / `spawn_run` / `turn_exec` 各判一次"是不是子代理"。
+    ///
+    /// 加性字段：老线程没有它 → `None`，行为与引入之前逐字节一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubAgentThreadMeta>,
+}
+
+/// 子代理线程的身份（`settings.metadata.subagent`）。
+///
+/// 放在 `settings` 里而不是新开列：它不影响任何写入路径的语义，只是"这一回合
+/// 该用哪个角色、文件工具该挂在哪儿"的只读事实；`settings` 本来就是 jsonb。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubAgentThreadMeta {
+    /// 角色预设名（`crates/roostbot-api/src/subagent_roles.rs`）。
+    #[serde(default)]
+    pub role: String,
+    /// 独立工作目录（相对工作区根），如 `.subagents/sa-1a2b3c4d`。
+    ///
+    /// 空的语义是"没有独立目录"（老数据 / 交棒路径），此时子代理与父线程共用
+    /// 工作区根——与引入这个字段之前完全一致。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dir: String,
+}
+
+impl SubAgentThreadMeta {
+    /// 建一份（spawn / 交棒共用）。
+    #[must_use]
+    pub fn new(role: impl Into<String>, dir: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            dir: dir.into(),
+        }
+    }
 }
 
 #[cfg(test)]
