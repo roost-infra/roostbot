@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use roostbot_core::ThreadId;
 use roostbot_db::{
     AppendOutcome, ArtifactRepo, ArtifactRow, ArtifactUpdateRow, CommentMessageRow, CommentRow,
-    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, VersionRow,
+    GrantRow, LeftOutRow, NewArtifactRow, NewCommentRow, NewVersionRow, QueuedCommentRow,
+    VersionRow,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -105,6 +106,10 @@ fn comment_from_row(row: CommentRow) -> ArtifactComment {
         updated_at: row.updated_at,
         deleted_at: row.deleted_at,
     }
+}
+
+fn queued_from_row(row: QueuedCommentRow) -> (ArtifactComment, String) {
+    (comment_from_row(row.comment), row.artifact_path)
 }
 
 fn message_from_row(row: CommentMessageRow) -> ArtifactCommentMessage {
@@ -363,14 +368,14 @@ impl ArtifactStore for PgArtifactStore {
         thread_id: ThreadId,
         user_id: &str,
         limit: usize,
-    ) -> Result<Vec<ArtifactComment>, StoreError> {
+    ) -> Result<Vec<(ArtifactComment, String)>, StoreError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         Ok(
             ArtifactRepo::deliver_queued_comments(&self.pool, thread_id.as_uuid(), user_id, limit)
                 .await
                 .map_err(|err| db_error(&err))?
                 .into_iter()
-                .map(comment_from_row)
+                .map(queued_from_row)
                 .collect(),
         )
     }

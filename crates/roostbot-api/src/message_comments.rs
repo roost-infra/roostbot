@@ -42,11 +42,14 @@ pub const SHOWN_TEXT_CHARS: usize = 500;
 /// 一条评论的 `label` / `quote` 最多带多少字符（前端 `SHOWN_ANCHOR_CHARS`）。
 pub const SHOWN_ANCHOR_CHARS: usize = 200;
 
+/// `area` 的位置里最多列几个元素（再多就把这一行撑爆了；`count` 仍然是全量）。
+const AREA_ELEMENTS_SHOWN: usize = 3;
+
 /// 注入文本的开头。前缀诊断（`prefix_diag::EPHEMERAL_MARKERS`）认它。
 pub const COMMENT_INJECTION_MARKER: &str = "[File comments]";
 
-/// 一条要进上下文的评论。`path` 是文件在工作区里的相对路径（评论行只带
-/// `artifact_id`，调用方按它查出路径再拼，见 `turn::start_turn`）。
+/// 一条要进上下文的评论。`path` 是文件在工作区里的相对路径（领取时由存储层
+/// 一起返回，见 `ArtifactStore::deliver_queued_comments`）。
 #[derive(Debug, Clone)]
 pub struct InjectedComment {
     pub comment_id: String,
@@ -54,22 +57,29 @@ pub struct InjectedComment {
     pub path: String,
     /// 评论时的文件标题（没有就用文件名）。
     pub title: Option<String>,
+    /// 写这条评论的人。提示里点名它，模型不会把别人的话当成发信人自己说的。
+    pub author: Option<String>,
     pub anchor: Option<CommentAnchor>,
-    /// 用户原话。
+    /// 用户原话（根评论正文）。
     pub body: String,
+    /// 评论线程里的追问（`seq` 升序）。一条评论常常是"原要求"+"改成这样"，
+    /// 只带根正文会让模型按旧要求做事。
+    pub replies: Vec<String>,
 }
 
 impl InjectedComment {
     /// 从落库的评论 + 文件路径拼一条。时间戳/作者不进提示词：模型要知道的是
     /// "哪一行、原话是什么"，不是谁在什么时候写的。
     #[must_use]
-    pub fn new(comment: &ArtifactComment, path: String) -> Self {
+    pub fn new(comment: &ArtifactComment, path: String, replies: Vec<String>) -> Self {
         Self {
             comment_id: comment.id.to_string(),
             path,
             title: comment.title.clone(),
+            author: Some(comment.author.clone()).filter(|author| !author.trim().is_empty()),
             anchor: comment.anchor.clone(),
             body: comment.body.clone(),
+            replies,
         }
     }
 }
@@ -118,9 +128,19 @@ pub fn render(comments: &[InjectedComment]) -> String {
                 out.push('\n');
             }
         }
+        if let Some(author) = comment.author.as_deref() {
+            out.push_str("  评论人: ");
+            out.push_str(&clip(author, SHOWN_ANCHOR_CHARS));
+            out.push('\n');
+        }
         out.push_str("  用户原话: ");
         out.push_str(&clip(&comment.body, SHOWN_TEXT_CHARS));
         out.push('\n');
+        for reply in &comment.replies {
+            out.push_str("  追问: ");
+            out.push_str(&clip(reply, SHOWN_TEXT_CHARS));
+            out.push('\n');
+        }
     }
     out
 }
@@ -139,7 +159,12 @@ fn place_of(anchor: Option<&CommentAnchor>) -> Option<String> {
             }
         }
         CommentAnchor::Block(block) => format!("（源码第 {} 行）", block.lines),
-        CommentAnchor::Element(_) | CommentAnchor::Named(_) => "（元素）".to_owned(),
+        // 元素靠 `path` 认：只写"元素"等于没给位置。
+        CommentAnchor::Element(spot) | CommentAnchor::Named(spot) => spot
+            .path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+            .map_or_else(|| "（元素）".to_owned(), |path| format!("（元素 {path}）")),
         CommentAnchor::Cells(cells) => {
             let ranges: Vec<&str> = cells.ranges.iter().map(|r| r.range.as_str()).collect();
             if let Some(sheet) = cells.sheet.as_deref() {
@@ -149,13 +174,32 @@ fn place_of(anchor: Option<&CommentAnchor>) -> Option<String> {
             }
         }
         CommentAnchor::Region(region) => {
-            let page = region.boxes.first().and_then(|box_| box_.page);
-            match page {
-                Some(page) => format!("（第 {page} 页上的框）"),
-                None => "（图片上的框）".to_owned(),
+            let count = region.boxes.len();
+            match region.boxes.first().and_then(|box_| box_.page) {
+                Some(page) => format!("（第 {page} 页上的 {count} 个框）"),
+                None => format!("（图片上的 {count} 个框）"),
             }
         }
-        CommentAnchor::Area(area) => format!("（区域，共 {} 个元素）", area.count),
+        CommentAnchor::Area(area) => {
+            // 列出的元素各在哪里：拖出来的区域里，模型要知道覆盖了哪几段。
+            let parts: Vec<String> = area
+                .elements
+                .iter()
+                .filter_map(|element| {
+                    element
+                        .lines
+                        .as_deref()
+                        .map(|lines| format!("第 {lines} 行"))
+                        .or_else(|| element.path.clone())
+                })
+                .take(AREA_ELEMENTS_SHOWN)
+                .collect();
+            if parts.is_empty() {
+                format!("（区域，共 {} 个元素）", area.count)
+            } else {
+                format!("（区域，共 {} 个元素：{}）", area.count, parts.join("、"))
+            }
+        }
     })
 }
 
@@ -237,7 +281,11 @@ mod tests {
         }))
         .expect("合法 anchor");
         let comment = comment("这里改成 2027", Some(anchor));
-        let text = render(&[InjectedComment::new(&comment, "reports/a.md".to_owned())]);
+        let text = render(&[InjectedComment::new(
+            &comment,
+            "reports/a.md".to_owned(),
+            Vec::new(),
+        )]);
         assert!(text.starts_with(COMMENT_INJECTION_MARKER), "{text}");
         assert!(text.contains("reports/a.md"), "{text}");
         assert!(text.contains("源码第 14-15 行"), "{text}");
@@ -250,7 +298,11 @@ mod tests {
     #[test]
     fn a_comment_without_an_anchor_still_renders() {
         let comment = comment("这句整体重写", None);
-        let text = render(&[InjectedComment::new(&comment, "reports/a.md".to_owned())]);
+        let text = render(&[InjectedComment::new(
+            &comment,
+            "reports/a.md".to_owned(),
+            Vec::new(),
+        )]);
         assert!(text.contains("用户原话: 这句整体重写"), "{text}");
         assert!(!text.contains("锚点:"), "{text}");
     }
@@ -264,7 +316,11 @@ mod tests {
         }))
         .expect("合法 anchor");
         let comment = comment("这两列换一下", Some(anchor));
-        let text = render(&[InjectedComment::new(&comment, "q3.xlsx".to_owned())]);
+        let text = render(&[InjectedComment::new(
+            &comment,
+            "q3.xlsx".to_owned(),
+            Vec::new(),
+        )]);
         assert!(text.contains("表格 Model!D3:D6, F3:F6"), "{text}");
         assert!(!text.contains("引用:"), "{text}");
     }
@@ -273,7 +329,11 @@ mod tests {
     fn long_text_is_clipped_by_chars_not_bytes() {
         let body = "字".repeat(SHOWN_TEXT_CHARS + 10);
         let comment = comment(&body, None);
-        let text = render(&[InjectedComment::new(&comment, "a.md".to_owned())]);
+        let text = render(&[InjectedComment::new(
+            &comment,
+            "a.md".to_owned(),
+            Vec::new(),
+        )]);
         assert!(text.contains('…'), "{text}");
         let line = text
             .lines()
@@ -293,6 +353,7 @@ mod tests {
                 InjectedComment::new(
                     &comment(&format!("第 {index} 条"), None),
                     format!("f{index}.md"),
+                    Vec::new(),
                 )
             })
             .collect();

@@ -1661,3 +1661,134 @@ async fn patch_moves_a_comment_out_of_the_queue() {
         "留在文件上的评论不该还在队列里"
     );
 }
+
+/// 显式排队的评论按**投递意图**算，不按"读没读过"算：读过、投递过、又被重新
+/// 排队的评论必须能再次进队列（否则 PATCH 回 `queued` 会静默地永远送不出去）。
+#[tokio::test]
+async fn a_read_or_delivered_comment_can_be_queued_again() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
+
+    let created = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            Some(json!({
+                "body": "排到线程",
+                "delivery": "queued",
+                "thread_id": thread_id.to_string()
+            })),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let comment_id: Uuid = body_json(created).await["id"]
+        .as_str()
+        .expect("评论有 id")
+        .parse()
+        .expect("评论 id 是 UUID");
+
+    let queue = || async {
+        let response = harness
+            .call(
+                Method::GET,
+                format!("/api/v1/artifacts/threads/{thread_id}/queued-comments"),
+                OWNER_TOKEN,
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await["comments"]
+            .as_array()
+            .map(Vec::len)
+    };
+
+    assert_eq!(queue().await, Some(1));
+
+    // 读过之后仍然是"排队中"（已读 ≠ 不想送了）。
+    let read = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments/{comment_id}/read"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(queue().await, Some(1), "读过的排队评论不该掉出队列");
+
+    // 留在文件上 → 出队；再排回去 → 又进队列（这一次它还带着已读记录）。
+    let note = harness
+        .call(
+            Method::PATCH,
+            format!("/api/v1/artifacts/{artifact_id}/comments/{comment_id}"),
+            OWNER_TOKEN,
+            Some(json!({ "delivery": "note" })),
+        )
+        .await;
+    assert_eq!(note.status(), StatusCode::OK);
+    assert_eq!(queue().await, Some(0));
+
+    let requeued = harness
+        .call(
+            Method::PATCH,
+            format!("/api/v1/artifacts/{artifact_id}/comments/{comment_id}"),
+            OWNER_TOKEN,
+            Some(json!({ "delivery": "queued", "thread_id": thread_id.to_string() })),
+        )
+        .await;
+    assert_eq!(requeued.status(), StatusCode::OK);
+    assert_eq!(
+        queue().await,
+        Some(1),
+        "重新排队的评论带着旧的已读记录，必须仍然能投递"
+    );
+}
+
+/// PATCH 里投递去哪不合法时，正文也不能被写进去（一个请求要么都生效要么都不生效）。
+#[tokio::test]
+async fn a_rejected_delivery_does_not_save_the_body() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let response = harness
+        .call(
+            Method::POST,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            Some(json!({ "body": "原文" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let comment_id: Uuid = body_json(response).await["id"]
+        .as_str()
+        .expect("评论有 id")
+        .parse()
+        .expect("评论 id 是 UUID");
+
+    let patched = harness
+        .call(
+            Method::PATCH,
+            format!("/api/v1/artifacts/{artifact_id}/comments/{comment_id}"),
+            OWNER_TOKEN,
+            Some(json!({ "body": "改过的正文", "delivery": "sent" })),
+        )
+        .await;
+    assert_eq!(patched.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(patched).await["detail"]["code"],
+        "invalid_delivery"
+    );
+
+    // 正文没被写进去。
+    let response = harness
+        .call(
+            Method::GET,
+            format!("/api/v1/artifacts/{artifact_id}/comments"),
+            OWNER_TOKEN,
+            None,
+        )
+        .await;
+    let body = body_json(response).await;
+    assert_eq!(body["comments"][0]["body"], "原文", "{body}");
+}

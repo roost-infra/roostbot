@@ -792,6 +792,7 @@ pub async fn create_comment(
 ) -> Result<Response, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let artifact = load_artifact(&state, artifact_id).await?;
+    ensure_artifact_writer(&state, &principal, &artifact).await?;
     let text = comment_text(body.body.as_deref())?;
     if let Some(seq) = body.version_seq
         && (seq < 1 || seq > artifact.latest_seq)
@@ -849,11 +850,27 @@ pub async fn update_comment(
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
     let comment_id = parse_uuid(&raw_comment, "comment_id")?;
     let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
-    // 只有正文没有投递字段 = 老调用方改正文，行为不变；带了投递字段就先改正文
-    // （若给了）再改去向，两个动作都返回"整条评论"。
+    // **先校验、再写**：被拒的请求（坏 delivery、别人的线程）不能留下已经改过的
+    // 正文——两个字段是一个请求，要么都生效，要么都不生效。
+    let text = match body.body {
+        Some(_) => Some(comment_text(body.body.as_deref())?),
+        None => None,
+    };
+    let delivery = if body.delivery.is_some() || body.thread_id.is_some() {
+        Some(
+            parse_delivery(
+                &state,
+                &principal,
+                body.delivery.as_deref(),
+                body.thread_id.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let mut updated = comment.clone();
-    if body.body.is_some() {
-        let text = comment_text(body.body.as_deref())?;
+    if let Some(text) = text {
         updated = state
             .stores
             .artifact
@@ -861,14 +878,7 @@ pub async fn update_comment(
             .await?
             .ok_or(ArtifactError::CommentNotFound)?;
     }
-    if body.delivery.is_some() || body.thread_id.is_some() {
-        let (delivery, thread_id) = parse_delivery(
-            &state,
-            &principal,
-            body.delivery.as_deref(),
-            body.thread_id.as_deref(),
-        )
-        .await?;
+    if let Some((delivery, thread_id)) = delivery {
         updated = state
             .stores
             .artifact
@@ -928,6 +938,20 @@ pub async fn add_comment_message(
     let comment_id = parse_uuid(&raw_comment, "comment_id")?;
     let comment = owned_open_comment(&state, &principal, artifact_id, comment_id).await?;
     let text = comment_text(body.body.as_deref())?;
+    // 投递字段先校验：被拒的回复不能在评论线程里留下一条消息。
+    let delivery = if body.delivery.is_some() || body.thread_id.is_some() {
+        Some(
+            parse_delivery(
+                &state,
+                &principal,
+                body.delivery.as_deref(),
+                body.thread_id.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let message_id = Uuid::now_v7();
     let message = state
         .stores
@@ -943,22 +967,14 @@ pub async fn add_comment_message(
         .ok_or(ArtifactError::CommentNotFound)?;
     // 回复也可以把整条评论换个去向（前端 `AddArtifactCommentMessageRequest`）：
     // 只给 `thread_id` 等于"排到这个线程"，只给 `delivery` 就是留在文件上。
-    let comment = if body.delivery.is_some() || body.thread_id.is_some() {
-        let (delivery, thread_id) = parse_delivery(
-            &state,
-            &principal,
-            body.delivery.as_deref(),
-            body.thread_id.as_deref(),
-        )
-        .await?;
-        state
+    let comment = match delivery {
+        Some((delivery, thread_id)) => state
             .stores
             .artifact
             .set_comment_delivery(artifact_id, comment_id, delivery, thread_id)
             .await?
-            .ok_or(ArtifactError::CommentNotFound)?
-    } else {
-        comment
+            .ok_or(ArtifactError::CommentNotFound)?,
+        None => comment,
     };
     let view = comment_view(&state, &comment).await?;
     let location = format!(
@@ -1223,6 +1239,31 @@ pub async fn list_queued_comments(
     }))
 }
 
+/// 写评论前的归属校验：这条评论要落在**调用方自己的工作区**的制品上。
+///
+/// 为什么放在评论写侧而不是锚点校验里：评论正文会进模型上下文（排队投递），
+/// 谁能写评论就等于谁能往那个工作区的对话里塞话。读侧一直是"知道 id 就能读"
+/// （分享码/授权链另算），写侧没有理由更宽。
+///
+/// 工作区行不存在时放行：测试与迁移脚本会直接 `artifact.create` 造种子行
+/// （没有 workspace 行），生产里每个制品都有真的工作区，所以这条检查在
+/// 真实路径上始终生效。
+async fn ensure_artifact_writer(
+    state: &AppState,
+    principal: &Principal,
+    artifact: &Artifact,
+) -> Result<(), ArtifactError> {
+    let workspace_id = roostbot_core::WorkspaceId::from_uuid(artifact.workspace_id);
+    let Some(workspace) = state.stores.workspace.get(workspace_id).await? else {
+        return Ok(());
+    };
+    if workspace.owner_id == principal.user_id {
+        return Ok(());
+    }
+    // 不区分"不存在"与"不属于你"：与读侧一致，不泄露存在性。
+    Err(ArtifactError::NotFound(artifact.id.to_string()))
+}
+
 /// 解析请求里的 `anchor`：7 种 kind 的形状 + 校验都在
 /// [`roostbot_store::CommentAnchor`]，这里只负责把失败转成 400 `invalid_anchor`。
 fn parse_anchor(raw: Option<&serde_json::Value>) -> Result<Option<CommentAnchor>, ArtifactError> {
@@ -1298,7 +1339,8 @@ async fn owned_open_comment(
     artifact_id: Uuid,
     comment_id: Uuid,
 ) -> Result<ArtifactComment, ArtifactError> {
-    load_artifact(state, artifact_id).await?;
+    let artifact = load_artifact(state, artifact_id).await?;
+    ensure_artifact_writer(state, principal, &artifact).await?;
     let comment = state
         .stores
         .artifact

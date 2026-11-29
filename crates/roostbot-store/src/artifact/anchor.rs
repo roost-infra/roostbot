@@ -287,18 +287,14 @@ impl CommentAnchor {
                 spot.validate()?;
                 // 前端的 element 锚点要求"路径或文字至少一个"：两个都没有就找不回来。
                 // `named` 不要求：名字来自文件本身，不是每次都在。
-                if matches!(self, Self::Element(_)) && spot.path.is_none() && spot.quote.is_none() {
+                if matches!(self, Self::Element(_)) && !spot.has_path() && !spot.has_quote() {
                     return Err(AnchorError::new("element 锚点需要 path 或 quote"));
                 }
                 Ok(())
             }
             Self::Text(text) => {
                 text.spot().validate()?;
-                if text
-                    .quote
-                    .as_deref()
-                    .is_none_or(|quote| quote.trim().is_empty())
-                {
+                if !filled(text.quote.as_deref()) {
                     return Err(AnchorError::new("text 锚点需要 quote"));
                 }
                 if let Some(lines) = text.lines.as_deref() {
@@ -396,6 +392,16 @@ impl CommentAnchor {
                     check_unit("rect.y", rect.y)?;
                     check_unit("rect.w", rect.w)?;
                     check_unit("rect.h", rect.h)?;
+                    // 四个分量都在 0..=1 还不够：`x+w` 越过右边界同样是错的位置。
+                    if rect.x + rect.w > 1.0 + ANCHOR_EDGE_SLACK
+                        || rect.y + rect.h > 1.0 + ANCHOR_EDGE_SLACK
+                    {
+                        return Err(AnchorError::new(format!(
+                            "rect 越过了文档（x+w={}, y+h={}）",
+                            rect.x + rect.w,
+                            rect.y + rect.h
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -418,6 +424,15 @@ impl CommentAnchor {
 }
 
 impl SpotAnchor {
+    /// `path` 有没有**有效**内容：空串 / 空白不算（前端的 `undefined` 与空串等价）。
+    fn has_path(&self) -> bool {
+        filled(self.path.as_deref())
+    }
+
+    fn has_quote(&self) -> bool {
+        filled(self.quote.as_deref())
+    }
+
     fn validate(&self) -> Result<(), AnchorError> {
         check_text("path", self.path.as_deref(), MAX_ANCHOR_PATH)?;
         check_text("label", self.label.as_deref(), MAX_ANCHOR_LABEL)?;
@@ -465,13 +480,21 @@ impl AreaElement {
             MAX_ANCHOR_QUOTE,
         )?;
         // 前端的 area element 要求"路径 / 文字 / 行号至少一个"，否则认不回来。
-        if self.path.is_none() && self.quote.is_none() && self.lines.is_none() {
+        if !filled(self.path.as_deref())
+            && !filled(self.quote.as_deref())
+            && !filled(self.lines.as_deref())
+        {
             return Err(AnchorError::new(format!(
                 "{field} 需要 path、quote、lines 中的至少一个"
             )));
         }
         Ok(())
     }
+}
+
+/// 有没有**有效**内容：空串与纯空白按"没给"处理（前端不发，但手写的请求可能给空串）。
+fn filled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
 }
 
 /// 文本字段的长度上限。空字符串不算"给了值"，但也不算错（前端会直接不发）。
@@ -610,7 +633,9 @@ fn check_cell_range(field: &str, range: &str) -> Result<(), AnchorError> {
     let (first_col, first_row) = parse_cell(start).ok_or_else(invalid)?;
     if let Some(end) = end {
         let (last_col, last_row) = parse_cell(end).ok_or_else(invalid)?;
-        if (last_col, last_row) < (first_col, first_row) {
+        // 两个维度**分别**不能倒退：按元组比较会在列变大时放过行倒退
+        // （`A10:B2` 的列在增、行在减）。
+        if last_col < first_col || last_row < first_row {
             return Err(AnchorError::new(format!(
                 "{field} 的跨度要向前，收到 {range:?}"
             )));

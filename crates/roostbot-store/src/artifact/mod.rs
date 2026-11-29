@@ -342,12 +342,15 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
     /// 领走某线程下一批排队中的评论（issue #198）：按创建时间升序取最多 `limit` 条，
     /// **同一个存储动作里**把它们置成 `Sent` 并给 `user_id` 记已读，所以并发两次
     /// send 不会重复带同一批。
+    ///
+    /// 返回 `(评论, 制品路径)`：路径在领取时一次取好，注入方不必再查一次——
+    /// 否则"已经置 sent、却查不到路径"会让评论被静默吞掉。
     async fn deliver_queued_comments(
         &self,
         thread_id: ThreadId,
         user_id: &str,
         limit: usize,
-    ) -> Result<Vec<ArtifactComment>, StoreError>;
+    ) -> Result<Vec<(ArtifactComment, String)>, StoreError>;
 
     // ------------------------------------------------------------ 批次 4b
 

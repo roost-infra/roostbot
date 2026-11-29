@@ -90,6 +90,17 @@ pub struct CommentRow {
     pub deleted_at: Option<String>,
 }
 
+/// 一条被领走的排队评论 + 它所在制品的路径。
+///
+/// 路径在**同一条语句**里 join 出来：如果先置 `sent` 再单独查路径，那一步的
+/// 临时故障会让评论已经被消费、却没有进模型上下文。
+#[derive(Debug, Clone, FromRow)]
+pub struct QueuedCommentRow {
+    #[sqlx(flatten)]
+    pub comment: CommentRow,
+    pub artifact_path: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewCommentRow {
     pub id: Uuid,
@@ -163,16 +174,24 @@ const QUEUED_COMMENT_COLUMNS: &str = "c.id, c.artifact_id, c.version_seq, c.auth
      c.deleted_at::text as deleted_at";
 
 /// 队列口径：`$1` 线程、`$2` 用户、`$3` 时间游标。见 [`ArtifactRepo::queued_comments`]。
+///
+/// 两条分支刻意不同：
+/// - **显式排队**（`thread_id` 就是该线程）：只看 `delivery = 'queued'`，**不看已读**。
+///   已读说的是"人看过了"，与"要不要送给 agent"是两件事；否则把一条已投递的评论
+///   重新排队（PATCH 回 `queued`）会因为它已经有一条已读记录而永远送不出去。
+/// - **老口径**（没写 `thread_id`、制品绑在这个线程上）：迁移前的评论没有这个字段，
+///   当时的语义就是"未读即在队列里"，所以这一支保留未读过滤。
 const QUEUED_PREDICATE: &str = "c.delivery = 'queued' \
      and c.deleted_at is null \
-     and (c.thread_id = $1 or (c.thread_id is null and a.bound_thread_id = $1)) \
-     and c.created_at > coalesce( \
-         (select r.last_read_at from artifact_reads r \
-          where r.artifact_id = c.artifact_id and r.user_id = $2), \
-         '-infinity'::timestamptz) \
-     and not exists( \
-         select 1 from artifact_comment_reads cr \
-         where cr.comment_id = c.id and cr.user_id = $2) \
+     and (c.thread_id = $1 \
+          or (c.thread_id is null and a.bound_thread_id = $1 \
+              and c.created_at > coalesce( \
+                  (select r.last_read_at from artifact_reads r \
+                   where r.artifact_id = c.artifact_id and r.user_id = $2), \
+                  '-infinity'::timestamptz) \
+              and not exists( \
+                  select 1 from artifact_comment_reads cr \
+                  where cr.comment_id = c.id and cr.user_id = $2))) \
      and ($3::text is null or c.created_at > ($3::text)::timestamptz)";
 
 const MESSAGE_COLUMNS: &str = "id, artifact_id, comment_id, seq, author, body, \
@@ -518,8 +537,8 @@ impl ArtifactRepo {
         thread_id: Uuid,
         user_id: &str,
         limit: i64,
-    ) -> Result<Vec<CommentRow>, sqlx::Error> {
-        sqlx::query_as::<_, CommentRow>(&format!(
+    ) -> Result<Vec<QueuedCommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, QueuedCommentRow>(&format!(
             "with claimed as ( \
                  select c.id from artifact_comments c \
                  join artifacts a on a.id = c.artifact_id \
@@ -539,7 +558,9 @@ impl ArtifactRepo {
                  on conflict (user_id, comment_id) do update set read_at = now() \
                  returning comment_id \
              ) \
-             select * from updated order by created_at asc, id asc"
+             select updated.*, a.path as artifact_path \
+             from updated join artifacts a on a.id = updated.artifact_id \
+             order by updated.created_at asc, updated.id asc"
         ))
         .bind(thread_id)
         .bind(user_id)

@@ -61,17 +61,21 @@ fn queued(
                             artifact.bound_thread_id == Some(thread_id.as_uuid())
                         }))
         })
+        // 已读只看"老口径"那一支（没写 thread_id、制品绑在这个线程上）：
+        // 显式排队的评论是"要不要送"的意图，与"人看没看过"无关。
         .filter(|comment| {
-            inner
+            if comment.thread_id == Some(thread_id) {
+                return true;
+            }
+            let unread_since = inner
                 .reads
                 .get(&(comment.artifact_id, user_id.to_owned()))
                 .map(String::as_str)
-                .is_none_or(|last_read| comment.created_at.as_str() > last_read)
-        })
-        .filter(|comment| {
-            !inner
-                .comment_reads
-                .contains_key(&(comment.id, user_id.to_owned()))
+                .is_none_or(|last_read| comment.created_at.as_str() > last_read);
+            unread_since
+                && !inner
+                    .comment_reads
+                    .contains_key(&(comment.id, user_id.to_owned()))
         })
         .filter(|comment| after_cursor(&comment.created_at, after))
         .cloned()
@@ -452,7 +456,7 @@ impl ArtifactStore for MemoryArtifactStore {
         thread_id: ThreadId,
         user_id: &str,
         limit: usize,
-    ) -> Result<Vec<ArtifactComment>, StoreError> {
+    ) -> Result<Vec<(ArtifactComment, String)>, StoreError> {
         let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
         let queued = queued(&inner, thread_id, user_id, None, limit);
         let timestamp = now();
@@ -470,7 +474,18 @@ impl ArtifactStore for MemoryArtifactStore {
                 .comment_reads
                 .insert((taken.id, user_id.to_owned()), timestamp.clone());
         }
-        Ok(queued)
+        // 路径跟着评论一起返回：注入方不再单独查（那一步失败会吞掉评论）。
+        Ok(queued
+            .into_iter()
+            .map(|comment| {
+                let path = inner
+                    .artifacts
+                    .get(&comment.artifact_id)
+                    .map(|artifact| artifact.path.clone())
+                    .unwrap_or_default();
+                (comment, path)
+            })
+            .collect())
     }
 
     async fn update_comment(
