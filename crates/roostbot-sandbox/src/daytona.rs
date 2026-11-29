@@ -1527,7 +1527,7 @@ impl UploadScanner<'_> {
         let mut entries: Vec<_> = read_dir.flatten().collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
-            if self.skip_truncated && self.skipped.len() >= UPLOAD_SKIP_REPORT_MAX + 1 {
+            if self.skip_truncated && self.skipped.len() > UPLOAD_SKIP_REPORT_MAX {
                 return Ok(());
             }
             let name = entry.file_name();
