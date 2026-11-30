@@ -167,6 +167,49 @@ fn run_id_from(response: &axum::response::Response) -> String {
         .to_owned()
 }
 
+/// issue #244：`system_defaults` 暴露展开后的角色 key，前端 `SystemDefaults` 直接读。
+#[tokio::test]
+async fn get_models_exposes_role_defaults() {
+    let catalog = r#"
+    {
+      "default": "echo",
+      "background": "alpha",
+      "compaction": "beta",
+      "fetch": "alpha",
+      "fallback": ["beta"],
+      "models": [
+        {"key":"echo","display_name":"Echo (dev)","provider":"local",
+         "model_id":"echo","tier":0,"visible":true,
+         "context_window":128000,"reasoning_efforts":[]},
+        {"key":"alpha","display_name":"Alpha","provider":"local",
+         "model_id":"alpha","tier":0,"visible":true,
+         "context_window":128000,"reasoning_efforts":[]},
+        {"key":"beta","display_name":"Beta","provider":"local",
+         "model_id":"beta","tier":0,"visible":true,
+         "context_window":128000,"reasoning_efforts":[]}
+      ],
+      "providers": {"local": {"base_url":"","api_key_env":"UNUSED"}}
+    }
+    "#;
+    let response = app_with_catalog(catalog)
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/models")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+    assert_eq!(json["system_defaults"]["default_model"], "echo");
+    assert_eq!(json["system_defaults"]["background_model"], "alpha");
+    assert_eq!(json["system_defaults"]["compaction_model"], "beta");
+    assert_eq!(json["system_defaults"]["fetch_model"], "alpha");
+    assert_eq!(json["system_defaults"]["fallback_models"], json!(["beta"]));
+}
+
 #[tokio::test]
 async fn get_models_returns_contract_shape() {
     let response = app_with_catalog(catalog_json())

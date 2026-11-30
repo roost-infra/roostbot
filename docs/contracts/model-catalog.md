@@ -35,6 +35,12 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 ```jsonc
 {
   "default": "echo",
+  // 角色（issue #244）：不写 = 按回退规则展开，旧清单不用改一个字。
+  "background": "deepseek-chat",   // 标题/摘要/记忆；空 = 跟随 default
+  "compaction": "deepseek-chat",   // 上下文压缩；空 = 跟随 default（会话自己的模型）
+  "fetch": "deepseek-chat",        // 抓取/检索类后台任务；空 = 跟随 background
+  // 部署级降级候选：追加在每个模型自己的 fallbacks 之后，重复的只跑一次。
+  "fallback": ["deepseek-reasoner"],
   "models": [
     {
       "key": "deepseek-v4.1-flash",       // 唯一键，ThreadSettings.model 存的就是它
@@ -163,6 +169,25 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 | `model_fallbacks_total{from,to}` | 指标口径（label 都是 catalog key） |
 | `GET /threads/{id}/usage` | `used_model` + `fallbacks`（跨回合累加） |
 
+### 模型角色（issue #244）
+
+`default` 之外，清单可以有四个角色 / 部署级降级链：
+
+| 字段 | 用途 | 为空时的回退 |
+|---|---|---|
+| `background` | 标题 / 摘要 / 记忆等后台任务 | `default` |
+| `compaction` | 上下文压缩 | `default`（会话自己的模型） |
+| `fetch` | 抓取 / 检索类后台任务 | `background` |
+| `fallback` | 所有模型共享的降级候选 | 无（只用条目自己的 `fallbacks`） |
+
+规则与 `default` / 条目级 `fallbacks` 相同：引用必须是**存在且可见**的 key，
+否则 `load_strict()` **启动失败**；`fallback` 内重复也启动失败。运行期
+`resolve_role_chain(role)` 先按上表展开角色 key，再拼出
+`[角色模型] + 角色模型.fallbacks + 清单.fallback`，按 key 去重、跳过主模型。
+`base_url` 非空时必须是 `http(s)://host…`；空 = provider 未配置（WARN，
+运行期仍是 `/keys/test` 的 `provider_unconfigured` / 解析时的 `key_missing`）。
+非 `local` / 非 replay 的 provider 必须有非空 `api_key_env`，但**不要求密钥已设置**。
+
 ---
 
 ## 3. `GET /api/v1/models`（P0.4：前端形状 + 诚实子集）
@@ -188,8 +213,15 @@ dsalpha 的 `ModelsResponse`（`apps/web/src/api/model.ts`）很大；这里只�
       "reasoning_efforts": ["low", "high"]  // 空数组/缺省 = 没有推理档位
     }
   },
-  "system_defaults": { "default_model": "deepseek-v4.1-flash" }, // 空目录时 {}
-  // 本部署没有这两个概念：空对象，不编造
+  // 空目录时 {}；角色已按回退规则展开（issue #244）。
+  "system_defaults": {
+    "default_model": "deepseek-v4.1-flash",
+    "background_model": "deepseek-chat",
+    "compaction_model": "deepseek-v4.1-flash",
+    "fetch_model": "deepseek-chat",
+    "fallback_models": ["deepseek-reasoner"]
+  },
+  // 本部署没有这些概念：空对象/空数组，不编造
   "compaction_profiles": {},
   "search_providers": {},
   // provider 目录：由清单的 providers 段生成，与用户/套餐无关

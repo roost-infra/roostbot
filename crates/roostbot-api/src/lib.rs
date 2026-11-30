@@ -137,7 +137,8 @@ pub use browser_history::{
 };
 pub use browser_lease::{ControlKind, ControlLease, ControlState, TakeOutcome};
 pub use catalog::{
-    CatalogError, ModelCatalog, ModelEntry, ModelFactory, ModelView, ProviderEntry, ResolvedModel,
+    CatalogError, ModelCatalog, ModelEntry, ModelFactory, ModelRole, ModelView, ProviderEntry,
+    ResolvedModel, RoleDefaults,
 };
 pub use demo_model::EchoModel;
 pub use error::ApiError;

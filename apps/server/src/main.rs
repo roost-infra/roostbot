@@ -134,7 +134,15 @@ async fn main() -> anyhow::Result<()> {
         roostbot_api::catalog::ModelCatalog::load_strict()
             .context("加载模型清单失败（models.json）")?,
     );
-    tracing::info!(default = catalog.default_key(), "模型清单就绪（含降级链）");
+    let roles = catalog.role_defaults();
+    tracing::info!(
+        default = %roles.default_model,
+        background = %roles.background_model,
+        compaction = %roles.compaction_model,
+        fetch = %roles.fetch_model,
+        fallback = ?roles.fallback_models,
+        "模型清单就绪（含角色与降级链）"
+    );
     let mut builder = AppState::builder(settings.clone(), db.clone())
         .with_telemetry(telemetry.telemetry())
         .with_frames(frames)
