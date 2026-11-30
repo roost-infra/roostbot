@@ -446,14 +446,14 @@ impl McpStore for MemoryMcpStore {
         let mut inner = self.lock();
         let mut changed = 0u64;
         for ((candidate, _), server) in &mut inner.servers {
-            if *candidate == workspace_id && server.source_plugin.as_deref() == Some(source_plugin)
+            if *candidate == workspace_id
+                && server.source_plugin.as_deref() == Some(source_plugin)
+                && server.enabled != enabled
             {
-                if server.enabled != enabled {
-                    server.enabled = enabled;
-                    server.version = server.version.saturating_add(1);
-                    server.updated_at = now_rfc3339();
-                    changed += 1;
-                }
+                server.enabled = enabled;
+                server.version = server.version.saturating_add(1);
+                server.updated_at = now_rfc3339();
+                changed += 1;
             }
         }
         for _ in 0..changed {
@@ -987,63 +987,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_tombstone_is_per_workspace_and_blocks_same_name() {
+    async fn builtin_tombstone_is_per_disabled_workspacend_blocks_same_name() {
         let store = MemoryMcpStore::new();
-        let workspace_a = WorkspaceId::now();
-        let workspace_b = WorkspaceId::now();
+        let disabled_workspace = WorkspaceId::now();
+        let other_workspace = WorkspaceId::now();
 
         store
-            .set_builtin_disabled(workspace_a, "browser", McpTransport::Http, true)
+            .set_builtin_disabled(disabled_workspace, "browser", McpTransport::Http, true)
             .await
             .unwrap();
         assert_eq!(
-            store.list_builtin_tombstones(workspace_a).await.unwrap(),
+            store
+                .list_builtin_tombstones(disabled_workspace)
+                .await
+                .unwrap(),
             vec!["browser".to_owned()]
         );
         assert!(
             store
-                .list_builtin_tombstones(workspace_b)
+                .list_builtin_tombstones(other_workspace)
                 .await
                 .unwrap()
                 .is_empty(),
             "tombstone 不能跨 workspace 泄漏"
         );
-        assert_eq!(store.mcp_config_version(workspace_a).await.unwrap(), 1);
-        assert_eq!(store.mcp_config_version(workspace_b).await.unwrap(), 0);
+        assert_eq!(
+            store.mcp_config_version(disabled_workspace).await.unwrap(),
+            1
+        );
+        assert_eq!(store.mcp_config_version(other_workspace).await.unwrap(), 0);
 
         // 同名用户行与 tombstone 共用唯一性：不能再建。
         let err = store
-            .create_server(workspace_a, draft("browser"))
+            .create_server(disabled_workspace, draft("browser"))
             .await
             .unwrap_err();
         assert!(matches!(err, McpStoreError::ServerExists(name) if name == "browser"));
 
         // 删 tombstone 后可以建，且版本继续推进。
         store
-            .set_builtin_disabled(workspace_a, "browser", McpTransport::Http, false)
+            .set_builtin_disabled(disabled_workspace, "browser", McpTransport::Http, false)
             .await
             .unwrap();
         assert!(
             store
-                .list_builtin_tombstones(workspace_a)
+                .list_builtin_tombstones(disabled_workspace)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(store.mcp_config_version(workspace_a).await.unwrap(), 2);
+        assert_eq!(
+            store.mcp_config_version(disabled_workspace).await.unwrap(),
+            2
+        );
         assert!(
             store
-                .create_server(workspace_a, draft("browser"))
+                .create_server(disabled_workspace, draft("browser"))
                 .await
                 .is_ok()
         );
 
         // 重复删同一个 tombstone 不是变更。
         store
-            .set_builtin_disabled(workspace_a, "browser", McpTransport::Http, false)
+            .set_builtin_disabled(disabled_workspace, "browser", McpTransport::Http, false)
             .await
             .unwrap();
-        assert_eq!(store.mcp_config_version(workspace_a).await.unwrap(), 3);
+        assert_eq!(
+            store.mcp_config_version(disabled_workspace).await.unwrap(),
+            3
+        );
     }
 
     #[test]
