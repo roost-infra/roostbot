@@ -868,6 +868,19 @@ fn log_turn_end(run_id: RunId, status: TurnStatus, usage: &Usage) {
 /// turn 与用户消息已经由 [`persist_turn_start`] 写好；这里只负责：引擎产生的 item
 /// 由单条 mpsc 串行写库，回合结束后写 `TurnFinished`，保证 `GET /threads/{id}`
 /// 在回合结束时一定能读到完整历史。
+/// 把本地 provider 的相对工作区路径变成绝对路径。
+///
+/// `ROOSTBOT_DATA_DIR` 默认是 `./data`；执行器把它当 cwd，`execute_code` 再把
+/// 工作区相对路径拼在 cwd 下，两者都相对就会叠成 `home/data/workspaces/...`。
+fn absolute_workspace_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(&path))
+        .unwrap_or(path)
+}
+
 pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     let RunStart {
         thread_id,
@@ -1237,8 +1250,14 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         if let Some(exec) = crate::sandbox::turn_exec(&state, thread_id).await {
             // `execute_code` 用同一台执行器，但要先留一份给后面的二次装配。
             let code_server = Arc::clone(&exec.server);
-            let code_root = exec.workspace_root.clone();
-            let code_cwd = exec.cwd.clone();
+            // 本地 provider 的 cwd / 工作区根可能是相对的（`ROOSTBOT_DATA_DIR=./data`）。
+            // execute_code 会把 cwd 交给执行器、又把相对 argv 拼在 cwd 下，
+            // 相对路径会再叠一层（`home/data/workspaces/...`）。这里统一绝对化；
+            // 远端 provider 的 cwd 本来就是挂载点绝对路径，不受影响。
+            let code_root = absolute_workspace_path(exec.workspace_root.clone());
+            let code_cwd = absolute_workspace_path(std::path::PathBuf::from(&exec.cwd))
+                .to_string_lossy()
+                .into_owned();
             ptc_exec = Some((
                 Arc::clone(&code_server),
                 code_root.clone(),
@@ -4020,4 +4039,14 @@ mod tests {
             exec.writes()
         );
     }
+    #[test]
+    fn absolute_workspace_path_joins_relative_against_process_cwd() {
+        let relative = std::path::PathBuf::from("data/workspaces/w1/home");
+        let absolute = super::absolute_workspace_path(relative);
+        assert!(absolute.is_absolute(), "相对路径必须变成绝对路径");
+        assert!(absolute.ends_with("data/workspaces/w1/home"));
+        let already = std::path::PathBuf::from("/tmp/roostbot-ws");
+        assert_eq!(super::absolute_workspace_path(already.clone()), already);
+    }
+
 }
