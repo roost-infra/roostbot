@@ -43,6 +43,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0040 | 启动模型角色 background / compaction / fetch / fallback（#244） | `agent/remote-244-mx33jv4f` | 待合入 |
 | 0041 | 计费的持久化意图（关闭事实 + 回合结算）（#294） | `agent/fix-billing-findings-5e6e62d907e3` | 待合入 |
 | 0042 | MCP 放置（host / sandbox）与工具发现缓存、exposure（#256） | `agent/mcp-p3-discovery-c8a2c5af2ead` | 待合入 |
+| 0043 | 沙箱资产/技能同步缓存（签名 + TTL）（#215） | `agent/remote-215-mx39rme7` | 待合入 |
 
 
 
