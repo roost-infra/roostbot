@@ -407,10 +407,21 @@ pub struct ThreadSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagents_allowed: Option<bool>,
     /// 线程自己的推理档位（原样保存，由前端按模型的 `reasoning_efforts` 渲染）。
-    /// `None` = 跟随 Settings。
+    ///
+    /// 优先级（issue #238）：线程级 PATCH 写入的值 > 用户
+    /// `model_preference` 中该模型的 profile > 账户级同名字段。`None` = 这条
+    /// 线程没有显式值：回合开始时用偏好补齐并写回（常规路径先
+    /// `POST /threads` 建线程再发首条消息，所以判断依据是字段为空，而不是线程
+    /// 是否新建）；之后以线程设置为准。PATCH `null` 会删掉这个键，下一次回合
+    /// 重新按偏好补齐。模型不提供该档位时服务端忽略并 WARN，不写这个字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// 线程自己的快速模式。`None` = 跟随 Settings。
+    /// 线程自己的快速模式。`None` = 没有线程级显式设置。
+    ///
+    /// 与 `reasoning_effort` 同一套优先级与补齐规则：线程级 PATCH >
+    /// `model_preference` 的 per-model profile > 账户级字段；`null` 清除后回到
+    /// 偏好补齐。profile 里的其它采样参数（temperature/top_p 等）当前没有
+    /// provider 映射，服务端忽略并 WARN。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_mode: Option<bool>,
 }
