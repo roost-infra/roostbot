@@ -13,20 +13,21 @@
     "personalization_completed": false,
     "onboarding_completed": false,
     "access_tier": 0,
+    "plan_display_name": null,
     "deployment_serves": false,
     "avatar_url": null,
     "created_at": "2026-01-01T00:00:00.000Z",
     "updated_at": "2026-01-01T00:00:00.000Z"
   },
   "optional": {
-    "$comment": "只剩 plan_display_name（我们没有套餐展示名，只有数字 plan_tier，不编造）；后端多给 id/display_name/plan_tier 旧键。email 是诚实 null：认证层从未给我们邮箱。",
+    "$comment": "plan_display_name 默认 null：未配置 Console 时没有展示名，不编造；配了 Console 由 validate 的 plan_display_name 填充。后端多给 id/display_name/plan_tier 旧键。email 是诚实 null：认证层从未给我们邮箱。",
     "honest_nulls": {
       "email": "认证层不发邮箱，v1 没有存过",
       "timezone": "preferences 里没有就是 null",
       "name": "display_name 没设置时是 null（fixture 只要求键存在）"
     },
     "known_gaps": {
-      "missing": ["plan_display_name"],
+      "missing": [],
       "backend_only": ["id", "display_name", "plan_tier"]
     }
   }

@@ -1599,6 +1599,10 @@ impl<'a> ComputerService<'a> {
     }
 
     async fn plan_tier(&self, user_id: &str) -> u32 {
+        // 与模型锁定共用 Console 真相（issue #234）；不可用时降级本地表。
+        if let Some(plan) = crate::tier::console_plan(self.state, user_id).await {
+            return plan.access_tier;
+        }
         match self.state.stores.user.get(user_id).await {
             Ok(Some(user)) => user.plan_tier,
             Ok(None) => 0,

@@ -21,7 +21,8 @@ pub use clock::{Clock, SystemClock};
 pub use error::{CoreError, CoreResult};
 pub use id::{BotId, ComputerId, ItemId, RunId, ThreadId, TurnId, UserId, WorkspaceId};
 pub use integrations::{
-    CONSOLE_BASE_URL_ENV, DEFAULT_MARKETPLACE_FILE, Integrations, MARKETPLACE_FILE_ENV,
+    CONSOLE_BASE_URL_ENV, CONSOLE_SERVICE_ENV, CONSOLE_SERVICE_SECRET_ENV, ConsoleService,
+    DEFAULT_CONSOLE_SERVICE, DEFAULT_MARKETPLACE_FILE, Integrations, MARKETPLACE_FILE_ENV,
 };
 pub use page::{Cursor, Page, PageRequest};
 pub use settings::{Env, IntegrationSettings, ProviderSettings, Settings};

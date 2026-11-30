@@ -328,6 +328,12 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
+    /// Console `access_tier` 的进程内缓存（issue #234）。
+    ///
+    /// 挂在状态上而不是全局静态：契约测试各建一份，假 Console 的 tier
+    /// 不会跨用例泄漏。模型锁定与 `users.plan_tier` 回显都走
+    /// [`crate::tier::plan_tier`]，本地表只是降级值。
+    pub console_tiers: Arc<crate::tier::ConsoleTierCache>,
     /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
     pub sec_fetcher: Arc<dyn SecFetcher>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
@@ -958,6 +964,7 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
+            console_tiers: Arc::new(crate::tier::ConsoleTierCache::new()),
             sec_fetcher: self
                 .sec_fetcher
                 .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),

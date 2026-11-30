@@ -434,7 +434,7 @@ async fn resolve_model(
         .map(str::to_owned)
         .or_else(|| bot.model.clone())
         .unwrap_or_else(|| state.catalog.default_key().to_owned());
-    let plan = plan_tier(state.stores.user.as_ref(), principal).await;
+    let plan = plan_tier(state, principal).await;
     // 房间的回合同样以 member bot 的身份跑：它的 provider 是硬约束（批次 6d）。
     let bot_provider = bot
         .provider

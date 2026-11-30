@@ -80,7 +80,7 @@ pub async fn list_models(
     principal: Principal,
     AxumPath(provider): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let tier = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let tier = plan_tier(&state, &principal).await;
     Ok(Json(provider_models(&state, &provider, tier, false)?))
 }
 
@@ -90,7 +90,7 @@ pub async fn list_available_models(
     principal: Principal,
     AxumPath(provider): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let tier = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let tier = plan_tier(&state, &principal).await;
     Ok(Json(provider_models(&state, &provider, tier, true)?))
 }
 

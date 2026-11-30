@@ -9,7 +9,6 @@
 //! 模块错误，不再往这里加变体与三个 match。
 
 pub mod artifact;
-pub mod billing;
 pub mod bot;
 pub mod bot_market;
 pub mod computer;

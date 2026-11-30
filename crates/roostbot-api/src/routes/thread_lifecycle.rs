@@ -473,7 +473,7 @@ pub async fn create_thread(
         .filter(|value| !value.is_empty());
     // 与 start_turn 同一套目录/tier 校验：非法模型不该留下空线程。
     if let Some(model) = model.as_deref() {
-        let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+        let plan = plan_tier(&state, &principal).await;
         state
             .catalog
             .resolve_for(model, plan)
@@ -586,7 +586,7 @@ async fn validated_model(
     raw: &str,
 ) -> Result<String, ApiError> {
     let key = raw.trim();
-    let plan = plan_tier(state.stores.user.as_ref(), principal).await;
+    let plan = plan_tier(state, principal).await;
     state
         .catalog
         .resolve_for_provider(key, plan, None)

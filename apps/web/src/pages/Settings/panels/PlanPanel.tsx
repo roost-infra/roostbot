@@ -310,6 +310,21 @@ export function PlanPanel() {
         </div>
       </div>
 
+      {billing && !billing.enabled && (
+        <p className="plan-page__hint">
+          {zh
+            ? '此部署未连接 Console，套餐与额度不可用（不会显示 0 余额）。'
+            : 'Console is not configured on this deployment; plans and credits are unavailable (no zero balance is shown).'}
+        </p>
+      )}
+      {billing?.enabled && !billing.available && (
+        <p className="plan-page__hint">
+          {zh
+            ? 'Console 暂不可用，套餐与余额稍后重试。'
+            : 'Console is temporarily unavailable; plan and credits will refresh later.'}
+        </p>
+      )}
+
       <div className="plan-page__links">
         <ConsoleLink path="usage">{zh ? '查看用量' : 'View usage'}</ConsoleLink>
         <ConsoleLink path="billing">{zh ? '管理账单' : 'Manage billing'}</ConsoleLink>

@@ -2,11 +2,18 @@
 //!
 //! 路由继续 `use crate::auth::Principal`；身份边界在 platform crate。
 
-pub use roostbot_identity::{
-    AuthError, OptionalPrincipal, Principal, bearer_from_headers, plan_tier,
-};
+pub use roostbot_identity::{AuthError, OptionalPrincipal, Principal, bearer_from_headers};
 
 use crate::error::ApiError;
+
+/// 当前用户的套餐等级（issue #234）。
+///
+/// 优先 Console `access_tier`（带 TTL 缓存），失败/未配置时降级到本地
+/// `users.plan_tier`。所有模型锁定与功能门禁都走这一个入口，避免出现
+/// "模型按 Console 锁、配额按本地档"的两套真相。
+pub async fn plan_tier(state: &crate::state::AppState, principal: &Principal) -> u32 {
+    crate::tier::plan_tier(state, principal).await
+}
 
 impl From<AuthError> for ApiError {
     fn from(err: AuthError) -> Self {

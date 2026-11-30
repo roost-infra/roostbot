@@ -291,7 +291,7 @@ pub async fn start_turn_with_source(
     let principal = Principal {
         user_id: user_id.clone(),
     };
-    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let plan = plan_tier(state, &principal).await;
     // 身份带 provider（批次 6d）：它是**硬约束**而不是提示——bot 指定了 provider
     // 时，这一轮必须跑在那个 provider 的模型上；目录里该模型属于别的 provider
     // 就明确报 400 `provider_unavailable`，不静默换一个 provider 跑。

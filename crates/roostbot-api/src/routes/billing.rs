@@ -1,29 +1,37 @@
-//! 计费转发（批次 12b，1 条）：`GET /api/v1/billing/roost`。
+//! 用户套餐 / 用量：`GET /api/v1/billing/roost`（issue #234）。
 //!
-//! **只转发**：不建计费表、不缓存、不算账（规格 §4「billing 只转发」）。
-//! - `ROOSTBOT_CONSOLE_BASE_URL` 未配置 → **503 `console_unconfigured`**
-//!   （不回空账单、不回 0：那是两件不同的事）；
-//! - 配了 → `GET {base}/api/v1/billing/roost`，把上游的**状态码与响应体原样**
-//!   返回（含上游 4xx/5xx——那是上游对这次查询的回答，不是本服务的故障）；
-//! - 上游不可达 / 超时 → 502 `console_unavailable`。
+//! 数据源是 Console 的 `POST /api/auth/validate`，**不是**同名代理：
+//! Console 没有 `/api/v1/billing/roost`，钱包与套餐的真相在 validate。
 //!
-//! 透传的头只有 `Content-Type` 与 `Retry-After`（429 时前端据此退避）；
-//! `Set-Cookie` 之类的头不跟着上：console 与本服务不同源，转发它没有语义。
+//! - `ROOSTBOT_CONSOLE_BASE_URL` 未配置 → `200 {enabled:false, available:false}`，
+//!   不回空账单、不回 0（"没配置"与"余额为零"是两件事）；
+//! - 配了基地址但没配服务密钥 → `enabled:true, available:false`（部署不完整）；
+//! - Console 不可达 / 响应无法解析 → `200 {enabled:true, available:false}`，
+//!   **不伪造余额**；
+//! - Console 明确回 4xx/5xx（含 429）→ 状态码、`Retry-After` 与响应体原样透传，
+//!   前端据此退避；这不是本服务的故障。
 //!
-//! 凭据：把调用方的 `Authorization` 原样带给 console（与行情代理对私有接口的
-//! 做法一致）。console 地址由运维配置，属于同一信任域；本服务不存储任何计费凭据。
+//! 凭据：服务 HMAC + `X-User-Id`（[`roostbot_billing::ConsoleClient`]），
+//! 不转发调用方的用户 Bearer。当前按 user 查询；org 级套餐/成员权限见 #232。
+//!
+//! 字段映射（与 `apps/web/src/lib/roostBilling.ts` 对齐）：
+//! `plan_display_name`（或 `plan`）→ `plan`，`access_tier` → `access_tier`，
+//! `quota.*` → `remaining_credits` / `credit_limit` / `used_credits` / `allowed`。
+//! 月度用量与发票仍在 Console，本服务不重建。
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, header};
-use axum::response::Response;
+use axum::http::{Method, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use serde::Serialize;
+use serde_json::Number;
 
 use crate::auth::Principal;
-use crate::error::billing::BillingError;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
-use roostbot_billing::{BillingClientError, ConsoleBillingClient};
+use roostbot_billing::{BillingClientError, ConsoleClient, ValidateResponse, decode_secret};
 
 pub const ROUTES: &[Route] = &[route(Method::GET, "/api/v1/billing/roost", || {
     get(roost_billing)
@@ -35,38 +43,101 @@ pub fn module() -> Module {
     Module::new(ROUTES)
 }
 
-/// `GET /api/v1/billing/roost`
-pub async fn roost_billing(
-    State(state): State<AppState>,
-    _principal: Principal,
-    headers: HeaderMap,
-) -> Result<Response, BillingError> {
-    let Some(base) = state.integrations.console_base_url.as_deref() else {
-        return Err(BillingError::Unconfigured);
-    };
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let upstream = ConsoleBillingClient::new(base)
-        .fetch_roost(authorization)
-        .await
-        .map_err(|err| match err {
-            BillingClientError::Unconfigured => BillingError::Unconfigured,
-            BillingClientError::Unavailable(message) => BillingError::Unavailable(message),
-        })?;
+/// 前端 `PlanPanel` 读的形状。缺数据时字段是 `null`，不是 `0`。
+#[derive(Debug, Serialize)]
+struct RoostBilling {
+    enabled: bool,
+    available: bool,
+    plan: Option<String>,
+    access_tier: Option<i64>,
+    remaining_credits: Option<Number>,
+    credit_limit: Option<Number>,
+    used_credits: Option<Number>,
+    allowed: Option<bool>,
+}
 
-    // 原样返回：状态码与响应体逐字节透传，不重新序列化（避免改掉上游的字段精度）。
-    let mut response = Response::new(Body::from(upstream.body));
-    *response.status_mut() = upstream.status;
-    if let Some(content_type) = upstream.content_type {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, content_type);
+impl RoostBilling {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            available: false,
+            plan: None,
+            access_tier: None,
+            remaining_credits: None,
+            credit_limit: None,
+            used_credits: None,
+            allowed: None,
+        }
     }
-    if let Some(retry_after) = upstream.retry_after {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, retry_after);
+
+    fn unavailable() -> Self {
+        Self {
+            enabled: true,
+            available: false,
+            ..Self::disabled()
+        }
     }
-    Ok(response)
+
+    fn from_validate(validate: ValidateResponse) -> Self {
+        let plan = validate.plan_name().map(str::to_owned);
+        let quota = validate.quota.unwrap_or_default();
+        Self {
+            enabled: true,
+            available: true,
+            plan,
+            access_tier: validate.access_tier,
+            remaining_credits: quota.remaining_credits,
+            credit_limit: quota.credit_limit,
+            used_credits: quota.used_credits,
+            allowed: quota.allowed,
+        }
+    }
+}
+
+/// `GET /api/v1/billing/roost`
+pub async fn roost_billing(State(state): State<AppState>, principal: Principal) -> Response {
+    let Some(base) = state.integrations.console_base_url.as_deref() else {
+        return Json(RoostBilling::disabled()).into_response();
+    };
+    let Some(service) = state.integrations.console_service.as_ref() else {
+        tracing::warn!(
+            "Console 基地址已配置但缺少 ROOSTBOT_CONSOLE_SERVICE_SECRET；计费按 available:false 返回"
+        );
+        return Json(RoostBilling::unavailable()).into_response();
+    };
+    let Some(secret) = decode_secret(service.secret_base64()) else {
+        tracing::warn!("Console 服务密钥不是合法 base64；计费按 available:false 返回");
+        return Json(RoostBilling::unavailable()).into_response();
+    };
+
+    let client = ConsoleClient::new(base, service.name(), secret);
+    match client.validate_user(&principal.user_id).await {
+        Ok(validate) => Json(RoostBilling::from_validate(validate)).into_response(),
+        Err(BillingClientError::Status {
+            status,
+            content_type,
+            retry_after,
+            body,
+        }) => {
+            // 上游的回答（401/429/5xx）原样返回：前端按 Retry-After 退避。
+            let mut response = Response::new(Body::from(body));
+            *response.status_mut() = status;
+            if let Some(content_type) = content_type {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, content_type);
+            }
+            if let Some(retry_after) = retry_after {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, retry_after);
+            }
+            response
+        }
+        Err(BillingClientError::Unconfigured) => Json(RoostBilling::disabled()).into_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "Console validate 不可用；返回 available:false");
+            Json(RoostBilling::unavailable()).into_response()
+        }
+    }
 }

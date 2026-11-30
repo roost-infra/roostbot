@@ -93,15 +93,24 @@ async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiErro
     let preferences = state.stores.user.get_preferences(&user.id).await?;
     let has_api_key = !state.stores.user.list_api_keys(&user.id).await?.is_empty();
     let has_oauth_token = has_oauth_connection(state, &user.id).await?;
+    // issue #234：档位真相在 Console `access_tier`；本地 `users.plan_tier`
+    // 只在 Console 未配置/不可达时降级。两个键回显同一个解析结果，避免
+    // 前端与模型锁定拿到不同的档。
+    let console = crate::tier::console_plan(state, &user.id).await;
+    let access_tier = console
+        .as_ref()
+        .map_or(user.plan_tier, |plan| plan.access_tier);
+    let plan_display_name = console.and_then(|plan| plan.plan_display_name);
     Ok(json!({
         "id": user.id,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
-        "plan_tier": user.plan_tier,
+        "plan_tier": access_tier,
         // 前端 Setup 门禁读这两个字段：本部署自带密钥 → 不需要用户再配 key；
-        // `access_tier` 是我们单一档位（plan_tier）对外的等价表示。
+        // `access_tier` 与 `plan_tier` 是同一个解析结果（Console 优先）。
         "deployment_serves": state.catalog.deployment_serves(),
-        "access_tier": user.plan_tier,
+        "access_tier": access_tier,
+        "plan_display_name": plan_display_name,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
         // dsalpha `User` 的必填标识与别名。

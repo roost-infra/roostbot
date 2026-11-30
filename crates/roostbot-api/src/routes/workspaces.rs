@@ -1051,7 +1051,7 @@ pub async fn workspace_quota(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let plan = plan_tier(&state, &principal).await;
     let used = state
         .stores
         .computers

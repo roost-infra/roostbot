@@ -16,20 +16,20 @@
 
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::Response;
 use axum::{Router, routing::any};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
 use roostbot_agent::tool::ToolRegistry;
-use roostbot_api::{AppState, SkillFs, router};
-use roostbot_core::{Env, Integrations, Settings};
+use roostbot_api::{AppState, ModelCatalog, SkillFs, router};
+use roostbot_core::{ConsoleService, Env, Integrations, Settings};
 use roostbot_store::ComponentKind;
 use roostbot_tools::FileSystem;
 use serde_json::{Value, json};
@@ -77,15 +77,30 @@ impl Harness {
     }
 
     fn with_console(console_base_url: Option<String>) -> Self {
+        Self::with_console_and_catalog(console_base_url, None)
+    }
+
+    fn with_console_and_catalog(
+        console_base_url: Option<String>,
+        catalog: Option<Arc<ModelCatalog>>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("建临时 data_dir");
         let marketplace = dir.path().join("marketplace.json");
         let integrations = Integrations {
             console_base_url,
+            // 测试密钥的 base64（内容是 "test-secret"）；假 Console 不验签，
+            // 但 `decode_secret` 必须能解出字节才会走 validate。
+            console_service: Some(
+                ConsoleService::new("roostbot", "dGVzdC1zZWNyZXQ=").expect("非空服务凭据"),
+            ),
             marketplace_file: marketplace.clone(),
         };
-        let state = AppState::builder(test_settings(dir.path()), None)
-            .with_config_integrations(Arc::new(integrations))
-            .build();
+        let mut builder = AppState::builder(test_settings(dir.path()), None)
+            .with_config_integrations(Arc::new(integrations));
+        if let Some(catalog) = catalog {
+            builder = builder.with_catalog(catalog);
+        }
+        let state = builder.build();
         Self {
             app: router(state.clone()),
             state,
@@ -1385,19 +1400,34 @@ async fn content_desk_state_over_512_kb_is_a_413() {
     assert_default_state(&read["state"]);
 }
 
-// ------------------------------------------------------------ 9. 计费转发
+// ------------------------------------------------------------ 9. 计费 / 套餐（#234）
 
-/// 假 console：返回固定原始字节，记录被打了多少次。
+#[derive(Clone)]
+struct FakeResponse {
+    status: StatusCode,
+    body: String,
+    retry_after: Option<String>,
+}
+
+struct CapturedRequest {
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
 #[derive(Clone)]
 struct FakeConsoleState {
     hits: Arc<AtomicUsize>,
-    body: &'static str,
-    status: StatusCode,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    response: Arc<Mutex<FakeResponse>>,
 }
 
 struct FakeConsole {
     base_url: String,
     hits: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    response: Arc<Mutex<FakeResponse>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1407,23 +1437,72 @@ impl Drop for FakeConsole {
     }
 }
 
-async fn console_handler(State(state): State<FakeConsoleState>) -> Response {
+impl FakeConsole {
+    fn set_response(&self, status: StatusCode, body: &str) {
+        *self.response.lock().expect("假 console 响应锁") = FakeResponse {
+            status,
+            body: body.to_owned(),
+            retry_after: None,
+        };
+    }
+}
+
+async fn console_handler(
+    State(state): State<FakeConsoleState>,
+    request: Request<Body>,
+) -> Response {
     state.hits.fetch_add(1, Ordering::SeqCst);
-    let mut response = Response::new(Body::from(state.body));
-    *response.status_mut() = state.status;
-    response.headers_mut().insert(
+    let (parts, body) = request.into_parts();
+    let body = body
+        .collect()
+        .await
+        .expect("读假 console 请求体")
+        .to_bytes()
+        .to_vec();
+    state
+        .requests
+        .lock()
+        .expect("假 console 请求锁")
+        .push(CapturedRequest {
+            method: parts.method,
+            path: parts.uri.path().to_owned(),
+            headers: parts.headers,
+            body,
+        });
+
+    let response = state.response.lock().expect("假 console 响应锁").clone();
+    let mut out = Response::new(Body::from(response.body));
+    *out.status_mut() = response.status;
+    out.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    response
+    if let Some(retry_after) = response.retry_after {
+        out.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after).expect("合法 Retry-After"),
+        );
+    }
+    out
 }
 
-async fn spawn_console(body: &'static str, status: StatusCode) -> FakeConsole {
+async fn spawn_console(status: StatusCode, body: &str) -> FakeConsole {
+    spawn_console_with(FakeResponse {
+        status,
+        body: body.to_owned(),
+        retry_after: None,
+    })
+    .await
+}
+
+async fn spawn_console_with(response: FakeResponse) -> FakeConsole {
     let hits = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let response = Arc::new(Mutex::new(response));
     let state = FakeConsoleState {
         hits: hits.clone(),
-        body,
-        status,
+        requests: requests.clone(),
+        response: response.clone(),
     };
     let app = Router::new()
         .fallback(any(console_handler))
@@ -1438,12 +1517,46 @@ async fn spawn_console(body: &'static str, status: StatusCode) -> FakeConsole {
     FakeConsole {
         base_url: format!("http://{addr}"),
         hits,
+        requests,
+        response,
         task,
     }
 }
 
+fn billing_catalog_json() -> &'static str {
+    r#"
+    {
+      "default": "echo",
+      "models": [
+        {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]},
+        {"key":"premium","display_name":"Premium","provider":"local","model_id":"premium",
+         "tier":3,"visible":true,"context_window":200000,"reasoning_efforts":[]}
+      ],
+      "providers": {
+        "local": {"base_url":"http://localhost:0","api_key_env":"ROOSTBOT_LOCAL_API_KEY"}
+      }
+    }
+    "#
+}
+
+async fn models_json(h: &Harness) -> Value {
+    let response = call(&h.app, Method::GET, "/api/v1/models", None, Some(ALICE)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body_json(response).await
+}
+
+fn model<'a>(body: &'a Value, key: &str) -> &'a Value {
+    body["catalog"]
+        .as_array()
+        .expect("catalog 是数组")
+        .iter()
+        .find(|model| model["key"] == key)
+        .expect("模型存在")
+}
+
 #[tokio::test]
-async fn billing_unconfigured_is_503() {
+async fn billing_unconfigured_is_disabled_and_has_no_zero_balance() {
     let h = Harness::new();
     let response = call(
         &h.app,
@@ -1453,15 +1566,29 @@ async fn billing_unconfigured_is_503() {
         Some(ALICE),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let detail = body_json(response).await;
-    assert_eq!(detail["detail"]["code"], "console_unconfigured");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["available"], false);
+    assert!(body["remaining_credits"].is_null(), "{body}");
+    assert!(body["credit_limit"].is_null(), "{body}");
+    assert!(body["used_credits"].is_null(), "{body}");
 }
 
 #[tokio::test]
-async fn billing_forwards_the_console_response_verbatim() {
-    const UPSTREAM: &str = r#"{"balance":12.5,"currency":"USD","plan":{"name":"pro","seats":3}}"#;
-    let console = spawn_console(UPSTREAM, StatusCode::OK).await;
+async fn billing_maps_console_validate_plan_and_quota() {
+    const UPSTREAM: &str = r#"{
+      "user_id": "ignored",
+      "plan_display_name": "Pro",
+      "access_tier": 2,
+      "quota": {
+        "remaining_credits": 1234,
+        "credit_limit": 38000,
+        "used_credits": 36766,
+        "allowed": true
+      }
+    }"#;
+    let console = spawn_console(StatusCode::OK, UPSTREAM).await;
     let h = Harness::with_console(Some(console.base_url.clone()));
 
     let response = call(
@@ -1473,26 +1600,55 @@ async fn billing_forwards_the_console_response_verbatim() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["available"], true);
+    assert_eq!(body["plan"], "Pro");
+    assert_eq!(body["access_tier"], 2);
+    assert_eq!(body["remaining_credits"], 1234);
+    assert_eq!(body["credit_limit"], 38000);
+    assert_eq!(body["used_credits"], 36766);
+    assert_eq!(body["allowed"], true);
+
+    let requests = console.requests.lock().expect("请求锁");
+    assert_eq!(requests.len(), 1, "只打一次 Console");
+    let request = &requests[0];
+    assert_eq!(request.method, Method::POST);
+    assert_eq!(request.path, "/api/auth/validate");
     assert_eq!(
-        response
-            .headers()
-            .get(header::CONTENT_TYPE)
+        request
+            .headers
+            .get("x-user-id")
             .and_then(|value| value.to_str().ok()),
-        Some("application/json; charset=utf-8"),
-        "内容类型也要转发"
+        Some(h.user.as_str())
     );
-    let bytes = body_bytes(response).await;
     assert_eq!(
-        String::from_utf8_lossy(&bytes),
-        UPSTREAM,
-        "响应体必须逐字节原样返回（不重新序列化）"
+        request
+            .headers
+            .get("x-roost-service")
+            .and_then(|value| value.to_str().ok()),
+        Some("roostbot")
     );
-    assert_eq!(console.hits.load(Ordering::SeqCst), 1, "只打一次上游");
+    assert!(
+        request.headers.get("x-roost-signature").is_some(),
+        "必须带服务签名"
+    );
+    assert!(
+        request.headers.get("authorization").is_none(),
+        "不再转发用户 Bearer"
+    );
+    let sent: Value = serde_json::from_slice(&request.body).expect("请求体是 JSON");
+    assert_eq!(sent["check_quota"], "chat");
 }
 
 #[tokio::test]
-async fn billing_passes_upstream_errors_through() {
-    let console = spawn_console(r#"{"detail":"token expired"}"#, StatusCode::UNAUTHORIZED).await;
+async fn billing_rate_limit_is_passed_through_with_retry_after() {
+    let console = spawn_console_with(FakeResponse {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        body: r#"{"detail":"slow down"}"#.to_owned(),
+        retry_after: Some("3".to_owned()),
+    })
+    .await;
     let h = Harness::with_console(Some(console.base_url.clone()));
     let response = call(
         &h.app,
@@ -1502,20 +1658,22 @@ async fn billing_passes_upstream_errors_through() {
         Some(ALICE),
     )
     .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
-        response.status(),
-        StatusCode::UNAUTHORIZED,
-        "上游 4xx 是上游的回答，不是本服务的故障"
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("3")
     );
     assert_eq!(
         String::from_utf8_lossy(&body_bytes(response).await),
-        r#"{"detail":"token expired"}"#
+        r#"{"detail":"slow down"}"#
     );
 }
 
 #[tokio::test]
-async fn billing_unreachable_console_is_502() {
-    // 用一个还没监听就被关掉的端口：指向 127.0.0.1:1（连接必被拒绝）。
+async fn billing_unreachable_console_is_available_false() {
     let h = Harness::with_console(Some("http://127.0.0.1:1".to_owned()));
     let response = call(
         &h.app,
@@ -1525,9 +1683,47 @@ async fn billing_unreachable_console_is_502() {
         Some(ALICE),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["available"], false);
+    assert!(body["remaining_credits"].is_null(), "不伪造余额: {body}");
+}
+
+#[tokio::test]
+async fn model_locking_follows_console_access_tier() {
+    let console = spawn_console(
+        StatusCode::OK,
+        r#"{"plan_display_name":"Free","access_tier":0}"#,
+    )
+    .await;
+    let catalog = Arc::new(ModelCatalog::from_json(billing_catalog_json()).expect("测试目录"));
+    let h = Harness::with_console_and_catalog(Some(console.base_url.clone()), Some(catalog));
+
+    let free = models_json(&h).await;
+    assert_eq!(free["plan_tier"], 0);
     assert_eq!(
-        body_json(response).await["detail"]["code"],
-        "console_unavailable"
+        model(&free, "premium")["locked"],
+        true,
+        "tier 0 必须锁住 tier 3 模型"
     );
+
+    // Console 侧升级后，过期缓存前还需要显式失效；生产由 TTL 兜底。
+    console.set_response(
+        StatusCode::OK,
+        r#"{"plan_display_name":"Pro","access_tier":3}"#,
+    );
+    h.state.console_tiers.clear();
+
+    let pro = models_json(&h).await;
+    assert_eq!(pro["plan_tier"], 3);
+    assert_eq!(model(&pro, "premium")["locked"], false);
+
+    let me = call(&h.app, Method::GET, "/api/v1/users/me", None, Some(ALICE)).await;
+    assert_eq!(me.status(), StatusCode::OK);
+    let me = body_json(me).await;
+    assert_eq!(me["access_tier"], 3, "users/me 与模型锁定同一真相: {me}");
+    assert_eq!(me["plan_tier"], 3);
+    assert_eq!(me["plan_display_name"], "Pro");
+    assert!(console.hits.load(Ordering::SeqCst) >= 2);
 }

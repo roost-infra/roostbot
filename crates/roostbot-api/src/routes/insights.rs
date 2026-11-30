@@ -122,7 +122,7 @@ pub async fn generate(
 
     // 模型选择放在抢占之前：配置错误不该在库里留一条失败记录。
     let model_key = state.catalog.default_key().to_owned();
-    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let plan = plan_tier(&state, &principal).await;
     let resolved = state
         .catalog
         .resolve_for(&model_key, plan)
