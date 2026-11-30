@@ -1124,6 +1124,8 @@ fn mcp_draft_from(server: &McpServer) -> McpServerDraft {
         url: server.url.clone(),
         header_refs: server.header_refs.clone(),
         enabled: server.enabled,
+        placement: server.placement,
+        discovery_uses_secrets: server.discovery_uses_secrets,
         description: server.description.clone(),
         instruction: server.instruction.clone(),
         tool_exposure_mode: server.tool_exposure_mode,
