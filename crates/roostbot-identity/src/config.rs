@@ -39,6 +39,9 @@ pub(crate) const ENV_DEV_NO_AUTH: &str = "ROOSTBOT_DEV_NO_AUTH";
 
 const DEFAULT_AUDIENCE: &str = "authenticated";
 const DEFAULT_JWKS_TTL_SECS: u64 = 300;
+/// 时钟容差上限。`jsonwebtoken` 内部做 `now - leeway`，超过当前 epoch 的
+/// 离谱配置会下溢 panic；600s 已远超真实时钟偏差，超了就是配置错误。
+const MAX_LEEWAY_SECS: u64 = 600;
 
 /// 有效的 JWT 校验配置（只有配置完整时才存在）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +93,7 @@ impl AuthConfig {
                 issuer,
                 audience: non_empty(env::var(ENV_JWT_AUDIENCE).ok())
                     .unwrap_or_else(|| DEFAULT_AUDIENCE.to_owned()),
-                leeway_secs: env_secs(ENV_JWT_LEEWAY_SECS, 0)?,
+                leeway_secs: checked_leeway(env_secs(ENV_JWT_LEEWAY_SECS, 0)?)?,
                 jwks_ttl: Duration::from_secs(env_secs(ENV_JWKS_TTL_SECS, DEFAULT_JWKS_TTL_SECS)?),
             })),
         }
@@ -104,6 +107,7 @@ pub(crate) enum AuthConfigError {
     MissingIssuer { jwks_url: String },
     MissingJwks,
     InvalidSeconds { key: &'static str, value: String },
+    LeewayTooLarge { value: u64 },
 }
 
 impl std::fmt::Display for AuthConfigError {
@@ -126,6 +130,10 @@ impl std::fmt::Display for AuthConfigError {
             Self::InvalidSeconds { key, value } => {
                 write!(f, "{key} 必须是秒数，实际是 {value:?}")
             }
+            Self::LeewayTooLarge { value } => write!(
+                f,
+                "{ENV_JWT_LEEWAY_SECS}={value} 超出上限 {MAX_LEEWAY_SECS}s（时钟容差不该这么大）"
+            ),
         }
     }
 }
@@ -218,6 +226,14 @@ fn http_url(key: &'static str, raw: &str) -> Result<String, AuthConfigError> {
     }
 }
 
+/// 时钟容差只允许小值：超过上限直接报配置错误，避免下游减法下溢。
+fn checked_leeway(value: u64) -> Result<u64, AuthConfigError> {
+    if value > MAX_LEEWAY_SECS {
+        return Err(AuthConfigError::LeewayTooLarge { value });
+    }
+    Ok(value)
+}
+
 /// 读秒数配置；未设置用默认值，非法值报配置错误（不静默用默认值，
 /// 否则排错时看不到"配置写错了"）。
 fn env_secs(key: &'static str, default: u64) -> Result<u64, AuthConfigError> {
@@ -233,7 +249,7 @@ fn env_secs(key: &'static str, default: u64) -> Result<u64, AuthConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthConfig, AuthConfigError, ENV_JWKS_TTL_SECS, http_url};
+    use super::{AuthConfig, AuthConfigError, ENV_JWKS_TTL_SECS, checked_leeway, http_url};
 
     #[test]
     fn accepts_http_and_https_urls() {
@@ -265,6 +281,17 @@ mod tests {
         assert_eq!(config.audience, "authenticated");
         assert_eq!(config.leeway_secs, 0, "ADR 0004：session JWT 容差 0");
         assert_eq!(config.jwks_ttl.as_secs(), 300);
+    }
+
+    #[test]
+    fn clock_leeway_is_bounded() {
+        // jsonwebtoken 用 `now - leeway`，上限挡住下溢 panic 的离谱配置。
+        assert_eq!(checked_leeway(0).expect("0 合法"), 0);
+        assert_eq!(checked_leeway(600).expect("上限合法"), 600);
+        assert_eq!(
+            checked_leeway(601).expect_err("超上限"),
+            AuthConfigError::LeewayTooLarge { value: 601 }
+        );
     }
 
     #[test]
