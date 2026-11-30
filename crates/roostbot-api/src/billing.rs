@@ -145,11 +145,37 @@ async fn settle_durably<F, Fut>(
             );
             match RunSettlementRepo::mark_settled(pool, run_id, receipt.charged_credits).await {
                 Ok(true) => {}
-                Ok(false) => tracing::error!(
-                    %run_id,
-                    charged_credits = receipt.charged_credits.unwrap_or_default(),
-                    "Console 已结算，但本地没有可回写的待结算行（金额可能未落库）"
-                ),
+                Ok(false) => {
+                    // 首次意图落库失败（或行已被别的认领者推进）时，`mark_settled`
+                    // 会更新 0 行；这里补写一条 settled 回执，保证 Console 已结算的
+                    // 请求仍有本地记录。行已存在时 `insert` 冲突忽略（不覆盖）。
+                    let settled = NewRunSettlement {
+                        run_id,
+                        payload,
+                        status: SettlementStatus::Settled,
+                        attempts: 1,
+                        charged_credits: receipt.charged_credits,
+                        next_at: Utc::now(),
+                        last_error: None,
+                    };
+                    match RunSettlementRepo::insert(pool, &settled).await {
+                        Ok(true) => tracing::warn!(
+                            %run_id,
+                            charged_credits = receipt.charged_credits.unwrap_or_default(),
+                            "本地无待结算行，已补写 Console 成功回执"
+                        ),
+                        Ok(false) => tracing::warn!(
+                            %run_id,
+                            charged_credits = receipt.charged_credits.unwrap_or_default(),
+                            "Console 已结算，但本地行已存在且不可回写（金额可能未落库）"
+                        ),
+                        Err(db_error) => tracing::error!(
+                            %run_id,
+                            db_error = %db_error,
+                            "Console 已结算且本地无待结算行，补写回执失败"
+                        ),
+                    }
+                }
                 Err(db_error) => tracing::error!(
                     %run_id,
                     db_error = %db_error,

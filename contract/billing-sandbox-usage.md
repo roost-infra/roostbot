@@ -60,11 +60,18 @@ roostbot:<provider>:<sandbox_id>:<started_at_millis>
 
 ## 关闭事实的持久化
 
-电脑生命周期（stop / delete / reinstall）在 provider 动作成功后：
-
-1. 先写 `sandbox_close_intents`（一段区间 = 一行，主键与 `sandbox_runs` 相同）；
-2. 再写 `sandbox_runs` 事实行；
-3. 事实行写入成功才删除意图。
-
-事实行写失败（或进程在 1、2 之间退出）时 worker 每轮把意图补写成事实行，再用
+关闭事实分两步：先写 `sandbox_close_intents`（一段区间 = 一行，主键与
+`sandbox_runs` 相同），再写 `sandbox_runs` 事实行，事实行写入成功后删除意图。
+事实行写失败（或进程在两步之间退出）时 worker 每轮把意图补写成事实行，再用
 `claim_due` 正常上报；日志不是重试机制。
+
+三条生命周期路径的顺序与失败语义不同（都刻意如此）：
+
+| 路径 | 顺序 | 意图写入失败 |
+|---|---|---|
+| stop | provider.stop 成功后：写意图 → 写事实 | 只记 error 日志，不拦停机（停机是用户动作） |
+| reinstall | 写意图 → provider.remove → 新建沙箱并写事实 | 中止重建（返回 503），避免旧区间账单静默消失 |
+| delete | 写意图 → 软删 → 写事实 | 中止删除（返回 503） |
+
+delete 在软删失败（`Err` 或 `false`）时会删除刚写的意图：电脑仍然存在 / 在运行，
+这段区间不能对 worker 可见，否则会被当成已关闭区间上报。只有软删成功后才写事实行。

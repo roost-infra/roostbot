@@ -1656,7 +1656,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 变更流："回合结束"（用户级 feed 的写入点之一）。
         // 归属从线程读：`spawn_run` 的调用方（回合 / 房间 / 私信）不一定带着 user_id，
         // 而 `threads.user_id` 才是权威。
-        match store.owner(thread_id).await {
+        let terminal_owner = match store.owner(thread_id).await {
             Ok(Some(owner_id)) => {
                 record_thread_event(
                     user_center.as_ref(),
@@ -1670,17 +1670,26 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     }),
                 )
                 .await;
+                Some(owner_id)
             }
-            Ok(None) => tracing::warn!(%thread_id, "回合结束但线程没有 owner，跳过变更流"),
-            Err(err) => tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流"),
-        }
+            Ok(None) => {
+                tracing::warn!(%thread_id, "回合结束但线程没有 owner，跳过变更流");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流");
+                None
+            }
+        };
         // issue #231：计费提交与上面的变更流解耦。归属用本回合开始时读到的
         // `user_id`（本段开头的权威线程归属），终态时再读一次 owner 只用于 feed；
         // 那次查询失败只跳过事件，不能连带跳过已经保存的用量（#231 review）。
         // 配置了 Console 才做 release / charge；未配置时保持惰性。
+        // 归属优先用回合开始时的快照；那次查询瞬时失败（`None`）时，回退到终态
+        // 成功取得的 owner，避免已有用量因为启动期一次读失败而漏结算。
         if state.billing.is_some()
             && let Some(usage) = &usage
-            && let Some(user_id) = user_id.as_deref()
+            && let Some(user_id) = user_id.as_deref().or(terminal_owner.as_deref())
         {
             // 子代理是独立 run：走 charge（自己的幂等键），父回合走 release。
             let is_subagent = state
