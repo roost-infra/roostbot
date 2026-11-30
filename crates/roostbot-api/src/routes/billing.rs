@@ -13,9 +13,6 @@
 //! 凭据：把调用方的 `Authorization` 原样带给 console（与行情代理对私有接口的
 //! 做法一致）。console 地址由运维配置，属于同一信任域；本服务不存储任何计费凭据。
 
-use std::sync::OnceLock;
-use std::time::Duration;
-
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, header};
@@ -26,6 +23,7 @@ use crate::auth::Principal;
 use crate::error::billing::BillingError;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
+use roostbot_billing::{BillingClientError, ConsoleBillingClient};
 
 pub const ROUTES: &[Route] = &[route(Method::GET, "/api/v1/billing/roost", || {
     get(roost_billing)
@@ -37,24 +35,6 @@ pub fn module() -> Module {
     Module::new(ROUTES)
 }
 
-/// 转发路径：上游需要提供与本服务**同名**的路径（与行情代理的约定一致）。
-pub const UPSTREAM_PATH: &str = "/api/v1/billing/roost";
-
-/// 上游超时。计费查询是交互式读，宁可快速失败让前端重试。
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 共享 HTTP 客户端：连接池只建一次。
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(UPSTREAM_TIMEOUT)
-            .user_agent("roostbot-billing-proxy")
-            .build()
-            .expect("构造 HTTP 客户端失败")
-    })
-}
-
 /// `GET /api/v1/billing/roost`
 pub async fn roost_billing(
     State(state): State<AppState>,
@@ -64,36 +44,26 @@ pub async fn roost_billing(
     let Some(base) = state.integrations.console_base_url.as_deref() else {
         return Err(BillingError::Unconfigured);
     };
-    let url = format!("{base}{UPSTREAM_PATH}");
-
-    let mut request = http_client()
-        .get(url)
-        .header(header::ACCEPT, "application/json");
-    if let Some(authorization) = headers.get(header::AUTHORIZATION) {
-        request = request.header(header::AUTHORIZATION, authorization.clone());
-    }
-    let upstream = request
-        .send()
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    let upstream = ConsoleBillingClient::new(base)
+        .fetch_roost(authorization)
         .await
-        .map_err(|err| BillingError::Unavailable(err.to_string()))?;
-
-    let status = upstream.status();
-    let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
-    let retry_after = upstream.headers().get(header::RETRY_AFTER).cloned();
-    let body = upstream
-        .bytes()
-        .await
-        .map_err(|err| BillingError::Unavailable(err.to_string()))?;
+        .map_err(|err| match err {
+            BillingClientError::Unconfigured => BillingError::Unconfigured,
+            BillingClientError::Unavailable(message) => BillingError::Unavailable(message),
+        })?;
 
     // 原样返回：状态码与响应体逐字节透传，不重新序列化（避免改掉上游的字段精度）。
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
-    if let Some(content_type) = content_type {
+    let mut response = Response::new(Body::from(upstream.body));
+    *response.status_mut() = upstream.status;
+    if let Some(content_type) = upstream.content_type {
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, content_type);
     }
-    if let Some(retry_after) = retry_after {
+    if let Some(retry_after) = upstream.retry_after {
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, retry_after);

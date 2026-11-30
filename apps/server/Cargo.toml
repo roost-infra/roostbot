@@ -43,6 +43,7 @@ http-body-util = { workspace = true }
 serde_json = { workspace = true }
 roostbot-agent = { workspace = true }
 roostbot-tools = { workspace = true }
+roostbot-finance-tools = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-store = { workspace = true }
 # 指标端点的契约测试要注入"按片回放录制响应"的原生 provider（不碰外网）。

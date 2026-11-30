@@ -12,6 +12,10 @@ workspace = true
 
 [dependencies]
 roostbot-core = { workspace = true }
+roostbot-identity = { workspace = true }
+roostbot-billing = { workspace = true }
+roostbot-models = { workspace = true }
+roostbot-finance-tools = { workspace = true }
 roostbot-protocol = { workspace = true }
 roostbot-agent = { workspace = true }
 # 上下文压缩：引擎只认 trait，具体策略（摘要/预算）在这个 crate。
