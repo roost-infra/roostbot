@@ -1323,13 +1323,23 @@ pub async fn discover_server(
         }));
     }
 
-    let owner = state
+    // 发现可能把工作区 owner 的 vault 值发往用户配置的 URL（discovery_uses_secrets），
+    // 所以只有 owner 能触发；工作区行不存在时退回调用者自己的 vault（不会碰到别人）。
+    // MCP 配置路由本身的历史缺口不在本批次处理，但这条新的解封路径不能扩大它。
+    let workspace = state
         .stores
         .workspace
         .get(workspace_id)
         .await
         .ok()
-        .flatten()
+        .flatten();
+    if let Some(workspace) = &workspace
+        && workspace.owner_id != principal.user_id
+    {
+        // 与 404 同形：不泄露"这个工作区有/没有这个 server"。
+        return Err(McpError::ServerNotFound(name));
+    }
+    let owner = workspace
         .map(|workspace| workspace.owner_id)
         .or_else(|| Some(principal.user_id.clone()));
     let sandbox = if server.transport == McpTransport::Stdio {

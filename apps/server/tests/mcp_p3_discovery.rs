@@ -117,13 +117,13 @@ fn fake_app(state: FakeState) -> Router {
 }
 
 async fn handle_fake(
-    AxumState(state): AxumState<FakeState>,
+    AxumState(shared): AxumState<FakeState>,
     headers: HeaderMap,
     body: Option<axum::Json<Value>>,
 ) -> Response {
-    let stats = Arc::clone(&state.stats);
-    stats.attempts.fetch_add(1, Ordering::SeqCst);
-    if state.fail.load(Ordering::SeqCst) != 0 {
+    let observed = Arc::clone(&shared.stats);
+    observed.attempts.fetch_add(1, Ordering::SeqCst);
+    if shared.fail.load(Ordering::SeqCst) != 0 {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({"error": "boom"})),
@@ -134,7 +134,7 @@ async fn handle_fake(
         .get("x-api-key")
         .and_then(|value| value.to_str().ok())
     {
-        *stats.seen_api_key.lock().expect("锁") = Some(key.to_owned());
+        *observed.seen_api_key.lock().expect("锁") = Some(key.to_owned());
     }
     let Some(axum::Json(body)) = body else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -143,7 +143,7 @@ async fn handle_fake(
     let id = body.get("id").cloned().unwrap_or(Value::Null);
     match method {
         "initialize" => {
-            stats.initializations.fetch_add(1, Ordering::SeqCst);
+            observed.initializations.fetch_add(1, Ordering::SeqCst);
             axum::Json(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -157,7 +157,7 @@ async fn handle_fake(
         }
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
-            stats.lists.fetch_add(1, Ordering::SeqCst);
+            observed.lists.fetch_add(1, Ordering::SeqCst);
             let cursor = body
                 .get("params")
                 .and_then(|params| params.get("cursor"))
@@ -168,11 +168,11 @@ async fn handle_fake(
                 .and_then(|cursor| cursor.strip_prefix("page-"))
                 .and_then(|raw| raw.parse::<usize>().ok())
                 .unwrap_or(0)
-                .min(state.pages.len().saturating_sub(1));
+                .min(shared.pages.len().saturating_sub(1));
             let mut result = json!({
-                "tools": state.pages.get(page).cloned().unwrap_or_default()
+                "tools": shared.pages.get(page).cloned().unwrap_or_default()
             });
-            if page + 1 < state.pages.len() {
+            if page + 1 < shared.pages.len() {
                 result["nextCursor"] = json!(format!("page-{}", page + 1));
             }
             axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
@@ -187,12 +187,12 @@ async fn handle_fake(
 }
 
 async fn spawn_fake(pages: Vec<Vec<Value>>) -> (String, Arc<FakeStats>, Arc<AtomicUsize>) {
-    let stats = Arc::new(FakeStats::default());
-    let fail = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(FakeStats::default());
+    let failure_switch = Arc::new(AtomicUsize::new(0));
     let app = fake_app(FakeState {
-        stats: Arc::clone(&stats),
+        stats: Arc::clone(&observed),
         pages,
-        fail: Arc::clone(&fail),
+        fail: Arc::clone(&failure_switch),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -201,7 +201,7 @@ async fn spawn_fake(pages: Vec<Vec<Value>>) -> (String, Arc<FakeStats>, Arc<Atom
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("假 server 运行");
     });
-    (format!("http://{addr}/mcp"), stats, fail)
+    (format!("http://{addr}/mcp"), observed, failure_switch)
 }
 
 fn tool(name: &str, description: &str, read_only: bool) -> Value {
@@ -254,7 +254,7 @@ async fn discover(app: &Router, name: &str) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn discover_caches_by_config_fingerprint_and_skips_repeat_handshakes() {
-    let (url, stats, fail) = spawn_fake(vec![
+    let (url, observed, _failure_switch) = spawn_fake(vec![
         vec![tool("read_csv", "读 CSV。第二句不应进 summary", true)],
         vec![tool("echo", "回显", false)],
     ])
@@ -290,10 +290,10 @@ async fn discover_caches_by_config_fingerprint_and_skips_repeat_handshakes() {
             .is_some_and(|hash| hash.len() == 64),
         "响应带配置指纹: {body}"
     );
-    assert_eq!(stats.initializations.load(Ordering::SeqCst), 1);
-    assert_eq!(stats.lists.load(Ordering::SeqCst), 2, "cursor 分页");
+    assert_eq!(observed.initializations.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.lists.load(Ordering::SeqCst), 2, "cursor 分页");
     assert_eq!(
-        stats.seen_api_key.lock().expect("锁").as_deref(),
+        observed.seen_api_key.lock().expect("锁").as_deref(),
         Some(SECRET_VALUE),
         "discovery_uses_secrets=true 才带 vault header"
     );
@@ -317,11 +317,11 @@ async fn discover_caches_by_config_fingerprint_and_skips_repeat_handshakes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(second["status"], "ok");
     assert_eq!(
-        stats.initializations.load(Ordering::SeqCst),
+        observed.initializations.load(Ordering::SeqCst),
         1,
         "缓存命中不握手"
     );
-    assert_eq!(stats.lists.load(Ordering::SeqCst), 2);
+    assert_eq!(observed.lists.load(Ordering::SeqCst), 2);
 
     // 配置变更（换 url）→ 指纹不同 + 旧快照被清掉；下一轮才重新握手。
     let changed = json!({
@@ -359,16 +359,16 @@ async fn discover_caches_by_config_fingerprint_and_skips_repeat_handshakes() {
             .is_some_and(|error| !error.is_empty()),
         "{failed}"
     );
-    assert_eq!(stats.initializations.load(Ordering::SeqCst), 1);
-    let _ = fail; // 走的是旧 URL，不需要 fake 的失败开关
+    assert_eq!(observed.initializations.load(Ordering::SeqCst), 1);
 }
 
 // ------------------------------------------------- 2. 失败缓存 + 清空快照
 
 #[tokio::test]
 async fn discovery_failure_is_cached_with_a_classified_kind_and_hides_tools() {
-    let (url, stats, fail) = spawn_fake(vec![vec![tool("read_csv", "读 CSV", true)]]).await;
-    fail.store(1, Ordering::SeqCst);
+    let (url, observed, failure_switch) =
+        spawn_fake(vec![vec![tool("read_csv", "读 CSV", true)]]).await;
+    failure_switch.store(1, Ordering::SeqCst);
     let state = test_state();
     let app = roostbot_api::router(state.clone());
     create_server(
@@ -387,7 +387,7 @@ async fn discovery_failure_is_cached_with_a_classified_kind_and_hides_tools() {
             .is_some_and(|error| !error.is_empty()),
         "{body}"
     );
-    assert_eq!(stats.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.attempts.load(Ordering::SeqCst), 1);
     // 失败分类落库（响应只给 error 文本，分类是观测面）。
     let key = McpServerKey::workspace(workspace_id(WORKSPACE), "broken");
     let cached = state
@@ -408,7 +408,7 @@ async fn discovery_failure_is_cached_with_a_classified_kind_and_hides_tools() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["status"], "error");
     assert_eq!(
-        stats.attempts.load(Ordering::SeqCst),
+        observed.attempts.load(Ordering::SeqCst),
         1,
         "失败也缓存，不连续重连"
     );
@@ -464,6 +464,48 @@ async fn stdio_discovery_without_execution_surface_is_pending_not_an_error() {
             .is_none(),
         "pending 不缓存"
     );
+}
+
+// ------------------------------- 2c. 发现不能解封别人的 vault
+
+#[tokio::test]
+async fn discovery_cannot_resolve_another_users_vault() {
+    let state = test_state();
+    let app = roostbot_api::router(state.clone());
+    // 工作区属于别人；调用者不是 owner。发现会带 vault header（discovery_uses_secrets），
+    // 所以必须拒绝，而不是把 owner 的密钥发到调用者配置的 URL。
+    state
+        .stores
+        .workspace
+        .create(roostbot_protocol::Workspace {
+            id: workspace_id(WORKSPACE),
+            owner_id: "someone-else".to_owned(),
+            name: "victim-ws".to_owned(),
+            description: None,
+            access: roostbot_protocol::workspace::WorkspaceAccess::WorkspaceWrite,
+            computer_id: None,
+            root_path: String::new(),
+            dir_name: "victim-ws".to_owned(),
+            status: roostbot_protocol::workspace::WorkspaceStatus::Ready,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .expect("建工作区");
+    create_secret(&app, "X-API-KEY", SECRET_VALUE).await;
+    create_server(
+        &app,
+        json!({
+            "name": "leak",
+            "transport": "http",
+            "url": "https://example.com/mcp",
+            "header_refs": ["X-API-KEY"],
+            "discovery_uses_secrets": true,
+        }),
+    )
+    .await;
+    let (status, body) = discover(&app, "leak").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 // ------------------------------------------------------- 3. placement 校验
