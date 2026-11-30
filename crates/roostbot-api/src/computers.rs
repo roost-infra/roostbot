@@ -101,16 +101,38 @@ pub fn tiers_for(kind: ComputerKind) -> &'static [ResourceTier] {
     }
 }
 
-/// 档位 → 资源。**假设值**：dsalpha 的 `_tiers.py` 数值没有随契约给出，
-/// 接 console 的套餐表之前先给一组能表达"高档更大"的常量。
-/// `None` = 用 provider 默认（docker 的配置项 / daytona snapshot）。
-const fn tier_resources(tier: ResourceTier) -> (Option<f32>, Option<u32>) {
-    match tier {
-        ResourceTier::Standard => (None, None),
-        ResourceTier::Performance => (Some(2.0), Some(2_048)),
-        ResourceTier::Max => (Some(4.0), Some(8_192)),
-        ResourceTier::Xlarge => (Some(8.0), Some(16_384)),
-    }
+/// 档位 → 资源 `(cpu、memory_mb、disk_gb)`。
+///
+/// **唯一来源**：创建规格（[`ComputerService::spec_for`]）与计费用量
+/// （[`ComputerService::record_sandbox_closed`]）都从这里取，避免出现
+/// “按 2 CPU 创建、按 4 CPU 上报”的两套数值（#231 review）。
+///
+/// standard / performance / max 沿用 `roostbot_sandbox::SandboxTier::resources()`
+/// 的文档值；`xlarge` 是 E2B 的额外档位（max 的 2 倍）。
+const fn tier_resources(tier: ResourceTier) -> (f32, u32, u32) {
+    let (cpu, memory_mb, disk_gb) = match tier {
+        ResourceTier::Standard => {
+            let resources = roostbot_sandbox::SandboxTier::Standard.resources();
+            (resources.cpu, resources.memory_mb, resources.disk_gb)
+        }
+        ResourceTier::Performance => {
+            let resources = roostbot_sandbox::SandboxTier::Performance.resources();
+            (resources.cpu, resources.memory_mb, resources.disk_gb)
+        }
+        ResourceTier::Max => {
+            let resources = roostbot_sandbox::SandboxTier::Max.resources();
+            (resources.cpu, resources.memory_mb, resources.disk_gb)
+        }
+        ResourceTier::Xlarge => {
+            let resources = roostbot_sandbox::SandboxTier::Max.resources();
+            (
+                resources.cpu.saturating_mul(2),
+                resources.memory_mb.saturating_mul(2),
+                resources.disk_gb.saturating_mul(2),
+            )
+        }
+    };
+    (cpu as f32, memory_mb, disk_gb)
 }
 
 /// always-on 配额（见上面的假设说明）。
@@ -622,13 +644,17 @@ impl<'a> ComputerService<'a> {
             ));
         }
 
+        // #231 review：先落关闭事实/意图，再软删。顺序反过来的话，软删成功而
+        // 用量没落库时，机器已是 deleted，worker 没有任何待重试记录可补。
+        if !self.record_sandbox_closed(&computer, Utc::now()).await {
+            return Err(ComputerError::StoreUnavailable(
+                "沙箱关闭用量无法落库，暂不删除".to_owned(),
+            ));
+        }
         let deleted = self.store().soft_delete(user_id, computer.id).await?;
         if !deleted {
             return Err(ComputerError::NotFound);
         }
-        // #231：软删 = 这段沙箱生命周期结束。先落用量事实（provider 从 handle 取），
-        // 再异步销毁供应商侧；上报本身由 worker 做，不阻塞接口。
-        self.record_sandbox_closed(&computer, Utc::now()).await;
         // 异步销毁供应商侧：先回应客户端，销毁失败只记日志（软删已经落库）。
         if let Some(handle) = Self::handle_of(&computer)
             && let Some(provider) = self.provider_for(computer.kind)
@@ -902,7 +928,8 @@ impl<'a> ComputerService<'a> {
                 .await?;
             return Err(self.provider_error(computer.id, computer.resource_tier, &error));
         }
-        // #231：停机 = 这段沙箱用量结束。写失败只告警，不拦停机（停机是用户动作）。
+        // #231：停机 = 这段沙箱用量结束。先写关闭意图（worker 可补写），
+        // 意图写失败只告警，不拦停机（停机是用户动作）。
         if matches!(
             computer.status,
             ComputerStatus::Stopping | ComputerStatus::Running
@@ -951,10 +978,13 @@ impl<'a> ComputerService<'a> {
             }
             Ok(_state) => {
                 computer.last_error = None;
-                computer.stopped_at = None;
                 computer.last_activity_at = Some(now_rfc3339());
-                // resume：同一沙箱的重连也是一段新的计费区间。
-                mark_sandbox_started(&mut computer);
+                // #231 review：只有此前确实 stop 过（`stopped_at` 非空）才是新一段
+                // 运行，才重写起跑时刻与资源快照。探活到仍在运行的实例（Docker 对
+                // 运行中的容器也回 Ready）必须保留原起点，否则那段用量会被截掉。
+                if computer.stopped_at.take().is_some() {
+                    mark_sandbox_started(&mut computer);
+                }
                 self.transition(&mut computer, ComputerStatus::Running)
                     .await?;
                 Ok(ComputerView::of(&computer))
@@ -1532,25 +1562,37 @@ impl<'a> ComputerService<'a> {
 
     /// #231：把一次沙箱关闭写成 `sandbox_runs` 一行，交给 worker 上报。
     ///
-    /// provider 从现有 handle 取（`SandboxHandle::provider`），资源从机器档位取。
-    /// 一段区间由 `(provider, sandbox_id, started_at)` 标识：同一区间重复关闭只留
-    /// 一行；resume 后 [`mark_sandbox_started`] 会写下新的 `started_at`，那是新的
-    /// 一行。写失败不改变机器状态机。
-    async fn record_sandbox_closed(&self, computer: &ComputerRecord, ended_at: DateTime<Utc>) {
+    /// provider 从现有 handle 取（`SandboxHandle::provider`），资源取**这段运行
+    /// 开始时冻结的快照**（`provider_config.sandbox_resources`）；旧行没有快照时
+    /// 回退到当前档位。一段区间由 `(provider, sandbox_id, started_at)` 标识：
+    /// 同一区间重复关闭只留一行；resume 后 [`mark_sandbox_started`] 会写下
+    /// 新的 `started_at`，那是新的一行。
+    ///
+    /// **先写关闭意图、再写事实行**（#231 review）：事实行插入失败（或进程在
+    /// provider.stop 之后退出）时，`sandbox_close_intents` 里的意图仍会被 worker
+    /// 补写，不会只剩一行日志。
+    ///
+    /// 返回 `false` = 连关闭意图都没落库（数据库不可用）；调用方按自己的语义处理。
+    async fn record_sandbox_closed(
+        &self,
+        computer: &ComputerRecord,
+        ended_at: DateTime<Utc>,
+    ) -> bool {
         if computer.kind == ComputerKind::Ssh {
-            return;
+            return true;
         }
         let Some(handle) = Self::handle_of(computer) else {
-            return;
+            return true;
         };
         let Some(pool) = self.state.db.as_ref() else {
             tracing::debug!(
                 computer = %computer.id,
                 "没有数据库，沙箱用量不落库（worker 无从上报）"
             );
-            return;
+            return true;
         };
-        let (cpu, memory_gb, disk_gb) = usage_resources(computer.resource_tier);
+        let (tier, cpu, memory_gb, disk_gb) = sandbox_resources_snapshot(computer)
+            .unwrap_or_else(|| current_sandbox_resources(computer.resource_tier));
         let started_at = sandbox_started_at(computer).unwrap_or(ended_at);
         let run = NewSandboxRun {
             sandbox_id: handle.id.clone(),
@@ -1561,27 +1603,45 @@ impl<'a> ComputerService<'a> {
             disk_gb,
             started_at,
             ended_at,
-            tier: computer.resource_tier.as_str().to_owned(),
+            tier,
         };
+
+        // 1) 持久化关闭意图。事实行写失败时 worker 靠它补写。
+        if let Err(error) = SandboxRunRepo::insert_close_intent(pool, &run).await {
+            tracing::error!(
+                computer = %computer.id,
+                sandbox = run.sandbox_id,
+                error = %error,
+                "沙箱关闭意图落库失败（数据库不可用？）：这段用量没有可重试记录"
+            );
+            return false;
+        }
+        // 2) 事实行（快路径）。失败时保留意图，worker 每轮补写。
         match SandboxRunRepo::insert_closed(pool, &run).await {
-            Ok(true) => tracing::info!(
-                computer = %computer.id,
-                provider = run.provider,
-                sandbox = run.sandbox_id,
-                "沙箱已关闭，用量已落库等待上报"
-            ),
-            Ok(false) => tracing::debug!(
-                computer = %computer.id,
-                sandbox = run.sandbox_id,
-                "同一段沙箱区间已记录过关闭事实，跳过"
-            ),
+            Ok(_) => {
+                if let Err(error) = SandboxRunRepo::delete_close_intent(pool, &run).await {
+                    tracing::warn!(
+                        computer = %computer.id,
+                        sandbox = run.sandbox_id,
+                        error = %error,
+                        "沙箱关闭事实已落库，但删除关闭意图失败（worker 会幂等重试）"
+                    );
+                }
+                tracing::info!(
+                    computer = %computer.id,
+                    provider = run.provider,
+                    sandbox = run.sandbox_id,
+                    "沙箱已关闭，用量已落库等待上报"
+                );
+            }
             Err(error) => tracing::warn!(
                 computer = %computer.id,
                 sandbox = run.sandbox_id,
                 error = %error,
-                "沙箱用量落库失败（不拦停机）"
+                "沙箱关闭事实落库失败（不拦停机）；关闭意图已保留，worker 会补写"
             ),
         }
+        true
     }
 
     fn handle_of(computer: &ComputerRecord) -> Option<SandboxHandle> {
@@ -1591,11 +1651,11 @@ impl<'a> ComputerService<'a> {
     }
 
     fn spec_for(computer: &ComputerRecord) -> SandboxSpec {
-        let (cpus, memory_mb) = tier_resources(computer.resource_tier);
+        let (cpus, memory_mb, _disk_gb) = tier_resources(computer.resource_tier);
         let mut spec = SandboxSpec::new(computer.id.to_string());
         spec.image.clone_from(&computer.os_image);
-        spec.cpus = cpus;
-        spec.memory_mb = memory_mb;
+        spec.cpus = Some(cpus);
+        spec.memory_mb = Some(memory_mb);
         spec
     }
 
@@ -1967,15 +2027,31 @@ fn validate_ssh_spec(
     Ok(Some(ssh))
 }
 
-/// 在 `provider_config` 里记下这次沙箱起跑时刻（#231 的 `started_at` 来源）。
+/// 在 `provider_config` 里记下这次沙箱起跑时刻与**资源快照**（#231）。
 ///
-/// `provider_config` 是内部列，不会出现在任何响应里；旧行缺这个键时
-/// [`sandbox_started_at`] 回退到 `last_activity_at` / `created_at`。
+/// 计费按“这段运行开始时实际拿到的档位/资源”结算，而不是按关闭时的当前配置：
+/// 运行中改档位（`spec`）只对下一次启动生效，不能影响上一段区间的账单。
+/// `provider_config` 是内部列，不会出现在任何响应里；旧行缺这些键时
+/// [`sandbox_started_at`] / [`sandbox_resources_snapshot`] 会回退到既有行为。
 fn mark_sandbox_started(computer: &mut ComputerRecord) {
+    let tier = computer.resource_tier;
+    let (cpu, memory_mb, disk_gb) = tier_resources(tier);
     if let Some(config) = computer.provider_config.as_object_mut() {
         config.insert(
             "sandbox_started_at".to_owned(),
             Value::String(now_rfc3339()),
+        );
+        config.insert(
+            "sandbox_tier".to_owned(),
+            Value::String(tier.as_str().to_owned()),
+        );
+        config.insert(
+            "sandbox_resources".to_owned(),
+            json!({
+                "cpu": f64::from(cpu),
+                "memory_gb": f64::from(memory_mb) / 1024.0,
+                "disk_gb": disk_gb,
+            }),
         );
     }
     if let Some(started_at) = computer
@@ -1986,6 +2062,30 @@ fn mark_sandbox_started(computer: &mut ComputerRecord) {
     {
         tracing::debug!(computer = %computer.id, started_at, "记录沙箱起跑时刻");
     }
+}
+
+/// 这段运行开始时的档位/资源快照（`mark_sandbox_started` 写进 `provider_config`）。
+///
+/// 解析失败（旧行 / 手工改库）返回 `None`，调用方回退到当前档位。
+fn sandbox_resources_snapshot(computer: &ComputerRecord) -> Option<(String, f64, f64, i32)> {
+    let config = computer.provider_config.as_object()?;
+    let tier = config.get("sandbox_tier")?.as_str()?.to_owned();
+    let resources = config.get("sandbox_resources")?.as_object()?;
+    let cpu = resources.get("cpu")?.as_f64()?;
+    let memory_gb = resources.get("memory_gb")?.as_f64()?;
+    let disk_gb = i32::try_from(resources.get("disk_gb")?.as_i64()?).ok()?;
+    Some((tier, cpu, memory_gb, disk_gb))
+}
+
+/// 没有资源快照的旧行：按当前档位折算（与创建规格同一套数值）。
+fn current_sandbox_resources(tier: ResourceTier) -> (String, f64, f64, i32) {
+    let (cpu, memory_mb, disk_gb) = tier_resources(tier);
+    (
+        tier.as_str().to_owned(),
+        f64::from(cpu),
+        f64::from(memory_mb) / 1024.0,
+        i32::try_from(disk_gb).unwrap_or(i32::MAX),
+    )
 }
 
 /// 沙箱起跑时刻：优先 `provider_config.sandbox_started_at`，旧行回退到
@@ -2010,17 +2110,6 @@ fn sandbox_started_at(computer: &ComputerRecord) -> Option<DateTime<Utc>> {
                 .ok()
                 .map(|at| at.with_timezone(&Utc))
         })
-}
-
-/// 档位 → 上报资源。与 `roostbot-sandbox` 的 `SandboxTier::resources()` 对齐；
-/// `xlarge` 是 E2B 的额外档位（standard 的 8 倍），这里给一组单调递增的值。
-const fn usage_resources(tier: ResourceTier) -> (f64, f64, i32) {
-    match tier {
-        ResourceTier::Standard => (2.0, 4.0, 10),
-        ResourceTier::Performance => (4.0, 8.0, 20),
-        ResourceTier::Max => (8.0, 16.0, 40),
-        ResourceTier::Xlarge => (16.0, 32.0, 80),
-    }
 }
 
 fn push_provider_history(config: &mut Value, old_ref: &str) {
@@ -2547,5 +2636,106 @@ mod tests {
         assert!(workspace_dir_name(Some("../etc")).is_none());
         assert!(workspace_dir_name(Some("/abs")).is_none());
         assert!(workspace_dir_name(Some("a/b")).is_none());
+    }
+
+    fn computer_with_tier(tier: ResourceTier) -> ComputerRecord {
+        ComputerRecord {
+            id: ComputerId::now(),
+            user_id: "user-billing-test".to_owned(),
+            kind: ComputerKind::Docker,
+            provider_ref: Some("sb-1".to_owned()),
+            name: "test".to_owned(),
+            description: None,
+            is_primary: false,
+            status: ComputerStatus::Running,
+            resource_tier: tier,
+            is_always_on: false,
+            os_platform: None,
+            os_image: None,
+            region: None,
+            root_dir: DEFAULT_ROOT_DIR.to_owned(),
+            provider_config: json!({}),
+            last_error: None,
+            last_activity_at: None,
+            stopped_at: None,
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        }
+    }
+
+    /// 浮点比较按容差（clippy::float_cmp 不接受 `assert_eq!(f64, …)`）。
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "期望 {expected}，实际 {actual}"
+        );
+    }
+
+    /// #231 review：创建规格与计费上报必须用同一份档位解析结果。
+    #[test]
+    fn tier_resources_are_the_single_source_for_create_and_billing() {
+        for (tier, cpu, memory_mb, disk_gb) in [
+            (ResourceTier::Standard, 2.0, 4_096, 10),
+            (ResourceTier::Performance, 4.0, 8_192, 20),
+            (ResourceTier::Max, 8.0, 16_384, 40),
+            (ResourceTier::Xlarge, 16.0, 32_768, 80),
+        ] {
+            let (actual_cpu, actual_memory_mb, actual_disk_gb) = tier_resources(tier);
+            assert!(
+                (actual_cpu - cpu).abs() < f32::EPSILON,
+                "{tier:?} cpu 期望 {cpu}，实际 {actual_cpu}"
+            );
+            assert_eq!(actual_memory_mb, memory_mb, "{tier:?} memory_mb");
+            assert_eq!(actual_disk_gb, disk_gb, "{tier:?} disk_gb");
+        }
+
+        // `spec_for` 用同一函数，不再出现“按 2 CPU 创建、按 4 CPU 上报”。
+        let computer = computer_with_tier(ResourceTier::Performance);
+        let spec = ComputerService::spec_for(&computer);
+        assert!((spec.cpus.expect("cpu") - 4.0).abs() < f32::EPSILON);
+        assert_eq!(spec.memory_mb, Some(8_192));
+    }
+
+    /// #231 review：资源快照冻结在运行开始；运行中改档位不影响上一段账单。
+    #[test]
+    fn sandbox_resources_snapshot_is_frozen_until_the_next_start() {
+        let mut computer = computer_with_tier(ResourceTier::Performance);
+        mark_sandbox_started(&mut computer);
+        let snapshot = sandbox_resources_snapshot(&computer).expect("开始时的资源快照");
+        assert_eq!(snapshot.0, "performance");
+        assert_close(snapshot.1, 4.0);
+        assert_close(snapshot.2, 8.0);
+        assert_eq!(snapshot.3, 20);
+
+        // PATCH spec 只改 resource_tier，不重写快照（下一次 start 才生效）。
+        computer.resource_tier = ResourceTier::Max;
+        let still = sandbox_resources_snapshot(&computer).expect("旧快照");
+        assert_eq!(
+            still.0, snapshot.0,
+            "运行中改档位不能改写这段运行开始时的档位快照"
+        );
+        assert_close(still.1, snapshot.1);
+        assert_close(still.2, snapshot.2);
+        assert_eq!(still.3, snapshot.3);
+
+        // 下一次开始（新建 / start / 真正的 resume）才刷新。
+        mark_sandbox_started(&mut computer);
+        let refreshed = sandbox_resources_snapshot(&computer).expect("新快照");
+        assert_eq!(refreshed.0, "max");
+        assert_close(refreshed.1, 8.0);
+        assert_close(refreshed.2, 16.0);
+        assert_eq!(refreshed.3, 40);
+    }
+
+    /// 旧行没有快照时回退到当前档位，数值与创建规格一致。
+    #[test]
+    fn missing_snapshot_falls_back_to_current_tier() {
+        let computer = computer_with_tier(ResourceTier::Standard);
+        assert!(sandbox_resources_snapshot(&computer).is_none());
+        let (tier, cpu, memory_gb, disk_gb) = current_sandbox_resources(computer.resource_tier);
+        assert_eq!(tier, "standard");
+        assert!((cpu - 2.0).abs() < f64::EPSILON);
+        assert!((memory_gb - 4.0).abs() < f64::EPSILON);
+        assert_eq!(disk_gb, 10);
     }
 }

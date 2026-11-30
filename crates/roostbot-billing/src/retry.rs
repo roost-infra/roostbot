@@ -4,7 +4,7 @@
 //!
 //! | 结果 | 含义 | worker 动作 |
 //! |---|---|---|
-//! | [`RetryClass::Retryable`] | 网络 / 5xx / 401/402/403/404 | 保持 pending，退避重试 |
+//! | [`RetryClass::Retryable`] | 网络 / 5xx / 401/402/403/404 / 2xx 非 JSON | 保持 pending，退避重试 |
 //! | [`RetryClass::AlreadySettled`] | 409 | 按成功处理（幂等去重） |
 //! | [`RetryClass::Permanent`] | 其余 4xx | settled + error，留痕不丢 |
 
@@ -53,11 +53,13 @@ pub fn classify_error(error: &ConsoleError) -> RetryClass {
     match error {
         // 传输层失败：重试可能成功。
         ConsoleError::Unavailable(_) => RetryClass::Retryable,
-        // 未配置 / 非法请求 / 2xx 但不是认识的 JSON：重试同一请求不会变好
-        // （配置修好后是新调用；契约被破坏不无限重试）。
-        ConsoleError::Unconfigured
-        | ConsoleError::InvalidRequest(_)
-        | ConsoleError::InvalidResponse(_) => RetryClass::Permanent,
+        // 未配置 / 非法请求：配置或请求形状没修好之前，重试同一请求不会变好。
+        ConsoleError::Unconfigured | ConsoleError::InvalidRequest(_) => RetryClass::Permanent,
+        // 2xx 但不是认识的 JSON：常见于 Console 前面的代理返回 HTML 维护页 /
+        // 网关错误页，是**瞬时**故障；`ConsoleError::is_retryable()` 也把这一变体
+        // 当作可重试。若在这里归为 Permanent，一次代理抖动就会把可计费用量永久
+        // 标成 settled，违反 issue #231 的“失败不丢账单”。
+        ConsoleError::InvalidResponse(_) => RetryClass::Retryable,
         ConsoleError::Http { status, .. } => classify_status(status.as_u16()),
     }
 }
@@ -114,7 +116,8 @@ mod tests {
         );
         assert_eq!(
             classify_error(&ConsoleError::InvalidResponse("html".to_owned())),
-            RetryClass::Permanent
+            RetryClass::Retryable,
+            "2xx 非 JSON 多来自代理维护页，必须和 is_retryable() 一致保持可重试"
         );
         assert_eq!(classify_error(&http(409)), RetryClass::AlreadySettled);
         assert_eq!(classify_error(&http(402)), RetryClass::Retryable);
