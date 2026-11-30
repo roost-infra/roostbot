@@ -40,16 +40,16 @@ persona / skills / tools 复制成用户工作区里的一条 bot，目录之后
 | `get_company_overview` | — | 没有对应的行情读接口，丢弃 |
 | `get_market_movers` | — | 没有涨跌幅榜接口，丢弃 |
 | `screen_stocks` | — | 没有条件筛选接口，丢弃 |
-| `WebSearch` | — | 本部署没有网页工具，丢弃 |
-| `WebFetch` | — | 本部署没有网页工具，丢弃 |
+| `WebSearch` | `web_search` | 语义等价：映射到 #176 的网页搜索工具 |
+| `WebFetch` | — | 需要正文抽取；本部署只有搜索摘要+链接，丢弃 |
 
 "没有对应接口"的判断见 `crates/roostbot-tools/src/market.rs` 的模块文档；不把旧名
-硬套到语义不同的工具上（例如 `WebSearch` → `run_command`），否则模型会拿到错误的
+硬套到语义不同的工具上（例如 `WebFetch` → `run_command`），否则模型会拿到错误的
 工具签名。
 
 ### 1.2 准入集合
 
-`KNOWN_TOOL_NAMES` 是当前部署可能注册的 **34 个**工具名：
+`KNOWN_TOOL_NAMES` 是当前部署可能注册的 **39 个**工具名：
 
 | 族 | 名字 |
 |---|---|
@@ -63,6 +63,7 @@ persona / skills / tools 复制成用户工作区里的一条 bot，目录之后
 | Bot / 交棒 | `list_bots` / `create_bot` / `delegate_to_analyst` / `report_to` |
 | 行情 | `get_quote` / `get_daily_prices` / `get_market_overview` |
 | 图表标注 | `draw_chart_annotation` / `manage_chart_annotations` |
+| 研究（#176） | `web_search` / `news` / `portfolio` / `knowledge_search` / `workspace_history` |
 
 它是**准入集合**，不是某个部署的实际 registry：执行面或行情上游关掉时这些名字
 仍可留在 allow 里（能力打开后自然生效）；运行时仍以 `bot_resolver::narrow_tools`
