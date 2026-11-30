@@ -1386,21 +1386,19 @@ mod preference_tests {
         assert_eq!(saved["agent_preference"]["my_instruction"], "回答短一点");
         assert_eq!(saved["other_preference"]["my_unknown_key"]["anything"], 1);
 
-        // 服务端管理的派生计数（`other_preference.user_data_counts`）会落在
-        // 存储里，但偏好契约不回显；round-trip 断言只看用户提供的那部分。
-        let stored = crate::investing_profile::without_managed_counts(
-            state
-                .stores
-                .user
-                .get_preferences(&principal.user_id)
-                .await
-                .expect("读回偏好"),
-        );
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回偏好");
         assert_eq!(stored["model_preference"], payload["model_preference"]);
         assert_eq!(stored["agent_preference"], payload["agent_preference"]);
         // issue #236：写偏好会顺手刷新服务端派生计数（`other_preference.user_data_counts`）。
         // 它只进 prompt 与物化文件，**不进**偏好契约回显；这里先确认它确实被带版本
         // 写回，再剥掉这一层比较用户自己写的键——不是放宽 round-trip 断言。
+        // 注意：不能先 `without_managed_counts` 再读这一键，否则会把要断言的
+        // 派生计数提前剥掉（#292 合并时出现过一次双重剥离）。
         let mut visible = stored.clone();
         let counts = visible["other_preference"]
             .as_object_mut()
