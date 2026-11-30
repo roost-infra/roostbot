@@ -144,6 +144,20 @@ impl WireMapper {
                     item: self.item(id, ItemStatus::Completed, kind),
                 }));
             }
+            AgentEvent::ProviderOpaque { blocks } => {
+                // 内部事实：不投影成任何前端事件（`projectFrame` 的 default
+                // 分支会忽略未知 item 类型），但必须落库——下一回合的历史投影
+                // 靠它恢复 thinking 签名。`item_completed` 一条就够（一次性快照）。
+                out.push(self.frame(Notification::ItemCompleted {
+                    item: self.item(
+                        ItemId::now(),
+                        ItemStatus::Completed,
+                        ItemKind::ProviderOpaque {
+                            blocks: blocks.clone(),
+                        },
+                    ),
+                }));
+            }
             AgentEvent::ToolCallStarted {
                 call_id,
                 name,
@@ -583,6 +597,37 @@ mod tests {
                 step: 3,
             } if reason == "tools_changed"
         ));
+    }
+
+    /// provider 不透明内容落成内部 item：前端忽略未知类型，但历史投影靠它
+    /// 恢复 thinking 签名（ADR 0041）。
+    #[test]
+    fn provider_opaque_event_becomes_an_internal_item() {
+        let blocks = vec![roostbot_core::ProviderOpaqueBlock::Thinking {
+            index: 0,
+            thinking: "先看盘口".into(),
+            signature: Some("sig-1".into()),
+        }];
+        let mut m = mapper();
+        let frames = m.push(&AgentEventRecord::new(
+            1,
+            AgentEvent::ProviderOpaque {
+                blocks: blocks.clone(),
+            },
+        ));
+        assert_eq!(names(&frames), ["item_completed"]);
+        let Notification::ItemCompleted { item } = &frames[0].notification else {
+            panic!("期望 item_completed");
+        };
+        assert!(matches!(
+            &item.kind,
+            ItemKind::ProviderOpaque { blocks: got } if *got == blocks
+        ));
+        assert_eq!(item.kind.type_name(), "provider_opaque");
+        assert_eq!(
+            serde_json::to_value(&item.kind).unwrap()["type"],
+            "provider_opaque"
+        );
     }
 
     /// 图表标注等制品：工具捎带的 `Artifact` 事件落成 `artifact` item，

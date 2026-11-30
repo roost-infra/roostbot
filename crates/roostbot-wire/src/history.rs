@@ -147,6 +147,7 @@ fn project_item(item: &Item) -> Vec<ReplayEvent> {
         // 以下都不是子代理详情里的对话内容：
         // - `ApprovalRequest`：子代理不接 HITL，前端 replay 也没有对应分支；
         // - `Plan` / `CommandOutput` / `SubAgentResult`：属于父线程的制品 / 结案
+        //   provider 不透明内容（thinking 签名）是模型上下文事实，不展示；
         //   通知，不是这个子线程自己的 transcript；
         // - `SystemMessage` / `Summary` / `Compaction` / `SeriesMarker`：内部账本。
         _ => Vec::new(),

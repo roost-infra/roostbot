@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// provider 要求原样回传的不透明块（Anthropic 扩展思考的签名块等）。
+///
+/// 定义在 `roostbot-core`，这样 item / 历史投影 / provider 适配器用的是**同一份**
+/// 形状（两份镜像类型迟早漂移）。这里 re-export 保持消息层的调用路径稳定。
+pub use roostbot_core::ProviderOpaqueBlock;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -94,6 +100,12 @@ pub struct Message {
     pub reasoning: Option<String>,
     /// 仅 assistant：本轮发起的工具调用。
     pub tool_calls: Vec<ToolCall>,
+    /// 仅 assistant：provider 要求原样回传的不透明块（thinking + signature）。
+    ///
+    /// **绝不并入 `content`**：用户看到的是正文，签名只属于 provider 协议。
+    /// 空数组不参与序列化：没有 provider 不透明内容的旧消息形状逐字节不变。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opaque: Vec<ProviderOpaqueBlock>,
     /// 仅 tool：对应哪一次调用。
     pub tool_call_id: Option<String>,
     /// 仅 user：随这条消息进入上下文的图片（无图时为空数组）。
@@ -167,6 +179,13 @@ impl Message {
         message
     }
 
+    /// 挂上 provider 不透明内容（只对 assistant 有意义）。
+    #[must_use]
+    pub fn with_opaque(mut self, opaque: Vec<ProviderOpaqueBlock>) -> Self {
+        self.opaque = opaque;
+        self
+    }
+
     #[must_use]
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
         let mut message = Self::new(Role::Tool, content);
@@ -181,6 +200,7 @@ impl Message {
             content: content.into(),
             reasoning: None,
             tool_calls: Vec::new(),
+            opaque: Vec::new(),
             tool_call_id: None,
             images: Vec::new(),
             created_at: chrono::Utc::now(),

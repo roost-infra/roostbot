@@ -8,7 +8,7 @@ use roostbot_core::CoreError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::message::{Message, ToolCall};
+use crate::message::{Message, ProviderOpaqueBlock, ToolCall};
 use crate::tool::ToolSpec;
 
 /// 用量口径只有一份，定义在 `roostbot-core`（含 cache 与 estimated）。
@@ -36,6 +36,12 @@ pub struct ModelRequest {
 pub struct ModelResponse {
     pub text: Option<String>,
     pub reasoning: Option<String>,
+    /// provider 要求原样回传的不透明块（Anthropic thinking + signature）。
+    ///
+    /// 与 `reasoning` 的区别：`reasoning` 是给人看的思考正文，可以不回传；
+    /// 这里的内容**必须**在下一轮请求里原样带回（否则工具循环会被上游拒绝）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opaque: Vec<ProviderOpaqueBlock>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     /// 结束原因，provider 原样透传（`stop` / `tool_calls` / `length` …）。

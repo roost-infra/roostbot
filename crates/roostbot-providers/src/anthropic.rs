@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use roostbot_agent::message::{Message, Role, ToolCall};
+use roostbot_agent::message::{Message, ProviderOpaqueBlock, Role, ToolCall};
 use roostbot_agent::model::{
     Model, ModelError, ModelRequest, ModelResponse, PieceSink, RetryReason, StreamPiece, Usage,
 };
@@ -182,12 +182,12 @@ impl AnthropicCompatModel {
     /// 线上只会看到 provider 的 400 原文，很难查。
     /// 这道守卫把"会坏但看起来能用"的组合挡在发请求之前。
     ///
-    /// 开了 `thinking`（只能从 `extra` 进）时，Anthropic 要求把**上一条 assistant
-    /// 的 thinking 块连同签名**原样带回。我们不保存 provider 不透明内容（那需要
-    /// 让 `Message` 带上 opaque 字段，跨 crate 改动），所以"思考 + 工具循环"的第二轮
-    /// 一定缺签名、一定被上游 400 拒。明确报 `Config` 比让用户看到一次莫名失败好。
-    fn reject_thinking_tool_loop(&self, request: &ModelRequest) -> Result<(), ModelError> {
-        // 只有**真的开启**思考才拦：`{"type": "disabled"}` 是显式关闭，
+    /// 开了 `thinking`（只能从 `extra` 进）时，Anthropic 要求把**带工具结果的
+    /// 那条 assistant 消息**里的 thinking 块连同签名原样带回。适配器现在会保存
+    /// 并回放它们；这里只兜底"历史里确实没有签名"的情况（旧数据、被裁剪、
+    /// 或从别的 provider 切过来）——发一轮注定 400 的请求，不如给出明确原因。
+    fn validate_thinking_tool_loop(&self, request: &ModelRequest) -> Result<(), ModelError> {
+        // 只有**真的开启**思考才检查：`{"type": "disabled"}` 是显式关闭，
         // 那种请求本来就不需要回传签名块，工具循环可以照常跑。
         let thinking_enabled = self
             .extra
@@ -198,15 +198,34 @@ impl AnthropicCompatModel {
         if !thinking_enabled {
             return Ok(());
         }
-        let resumes_a_tool_loop = request
+        // 找到"已经有工具结果"的最近一条 assistant：它是本轮工具循环要续上的
+        // 那一轮。更早的回合是否有 thinking 不由这次请求决定。
+        let answered: std::collections::BTreeSet<&str> = request
             .messages
             .iter()
-            .any(|message| !message.tool_calls.is_empty());
-        if !resumes_a_tool_loop {
+            .filter(|message| message.role == Role::Tool)
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        let Some(assistant) = request.messages.iter().rev().find(|message| {
+            message.role == Role::Assistant
+                && message
+                    .tool_calls
+                    .iter()
+                    .any(|call| answered.contains(call.id.as_str()))
+        }) else {
+            return Ok(());
+        };
+        if assistant
+            .opaque
+            .iter()
+            .any(ProviderOpaqueBlock::is_replayable)
+        {
             return Ok(());
         }
         Err(ModelError::Config(
-            "anthropic 适配器暂不支持「扩展思考 + 工具循环」：需要回传上一条 assistant 的              thinking 签名块（provider 不透明内容），当前未实现。请去掉 extra.thinking              或不要在该 provider 上使用工具。"
+            "anthropic 扩展思考 + 工具循环需要回传上一轮 assistant 的 thinking 签名块，\
+             但历史里没有可回放的 provider 不透明内容（旧数据 / 历史被裁剪 / 换了 provider）。\
+             请重新开始该工具循环，或去掉 extra.thinking。"
                 .to_owned(),
         ))
     }
@@ -331,6 +350,20 @@ fn to_wire_message(message: &Message) -> Option<(&'static str, Vec<Value>)> {
                     "input": call.args,
                 }));
             }
+            // provider 不透明块按**原始下标**插回：thinking 通常在上一次响应的
+            // text / tool_use 之前，签名必须逐字节原样回放（Anthropic 会校验）。
+            let mut opaque: Vec<(u32, Value)> = message
+                .opaque
+                .iter()
+                .filter_map(|block| opaque_wire_block(block).map(|wire| (block.index(), wire)))
+                .collect();
+            opaque.sort_by_key(|(index, _)| *index);
+            for (index, block) in opaque {
+                let at = usize::try_from(index)
+                    .unwrap_or(usize::MAX)
+                    .min(blocks.len());
+                blocks.insert(at, block);
+            }
             if blocks.is_empty() {
                 blocks.push(json!({"type": "text", "text": message.content}));
             }
@@ -346,6 +379,33 @@ fn to_wire_message(message: &Message) -> Option<(&'static str, Vec<Value>)> {
                 "content": message.content,
             })],
         )),
+    }
+}
+
+/// 把 provider 不透明块还原成 Anthropic 的线上 block 形状。
+///
+/// 只回放**可回放**的块（thinking 有签名 / redacted 有 data）：没有签名的
+/// thinking 回给上游会被拒绝，而它的正文已经以 `reasoning` 展示过了。
+fn opaque_wire_block(block: &ProviderOpaqueBlock) -> Option<Value> {
+    if !block.is_replayable() {
+        return None;
+    }
+    match block {
+        ProviderOpaqueBlock::Thinking {
+            thinking,
+            signature,
+            ..
+        } => signature.as_ref().map(|signature| {
+            json!({
+                "type": "thinking",
+                "thinking": thinking,
+                "signature": signature,
+            })
+        }),
+        ProviderOpaqueBlock::RedactedThinking { data, .. } => Some(json!({
+            "type": "redacted_thinking",
+            "data": data,
+        })),
     }
 }
 
@@ -410,6 +470,11 @@ struct ContentBlock {
     text: Option<String>,
     /// `thinking` block 的正文：只能进 `reasoning`，绝不混进 `text`。
     thinking: Option<String>,
+    /// `thinking` block 的签名：provider 不透明内容，原样回放。
+    /// 放在独立字段里，绝不拼进正文。
+    signature: Option<String>,
+    /// `redacted_thinking` block 的密文（同样必须原样回放）。
+    data: Option<String>,
     id: Option<String>,
     name: Option<String>,
     /// `tool_use` 的参数（非流式时一次给全）。
@@ -464,8 +529,10 @@ fn parse_completion(body: &str) -> Result<ModelResponse, ModelError> {
 
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut opaque = Vec::new();
     let mut tool_calls = Vec::new();
-    for block in &parsed.content {
+    for (position, block) in parsed.content.iter().enumerate() {
+        let index = u32::try_from(position).unwrap_or(u32::MAX);
         match block.kind.as_str() {
             "text" => {
                 if let Some(chunk) = &block.text {
@@ -477,11 +544,32 @@ fn parse_completion(body: &str) -> Result<ModelResponse, ModelError> {
                 if let Some(chunk) = &block.thinking {
                     reasoning.push_str(chunk);
                 }
+                // 签名只进 opaque：没有签名的 thinking 不能回放给上游。
+                if block.signature.as_ref().is_some_and(|sig| !sig.is_empty()) {
+                    opaque.push(ProviderOpaqueBlock::Thinking {
+                        index,
+                        thinking: block.thinking.clone().unwrap_or_default(),
+                        signature: block.signature.clone(),
+                    });
+                }
+            }
+            "redacted_thinking" => {
+                if let Some(data) = &block.data
+                    && !data.is_empty()
+                {
+                    opaque.push(ProviderOpaqueBlock::RedactedThinking {
+                        index,
+                        data: data.clone(),
+                    });
+                }
             }
             "tool_use" => {
-                let index = tool_calls.len();
+                let tool_index = tool_calls.len();
                 tool_calls.push(ToolCall {
-                    id: block.id.clone().unwrap_or_else(|| format!("toolu_{index}")),
+                    id: block
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| format!("toolu_{tool_index}")),
                     name: block.name.clone().unwrap_or_default(),
                     args: block
                         .input
@@ -490,7 +578,7 @@ fn parse_completion(body: &str) -> Result<ModelResponse, ModelError> {
                         .unwrap_or_else(|| json!({})),
                 });
             }
-            // `redacted_thinking` 与未来的新 block 类型：不进上下文。
+            // 未来的新 block 类型：不进上下文。
             _ => {}
         }
     }
@@ -518,6 +606,7 @@ fn parse_completion(body: &str) -> Result<ModelResponse, ModelError> {
     Ok(ModelResponse {
         text: (!text.is_empty()).then_some(text),
         reasoning: (!reasoning.is_empty()).then_some(reasoning),
+        opaque,
         tool_calls,
         usage: usage_from(parsed.usage.as_ref()),
         finish_reason: parsed.stop_reason,
@@ -554,6 +643,8 @@ struct StreamDelta {
     kind: String,
     text: Option<String>,
     thinking: Option<String>,
+    /// `signature_delta` 的签名（provider 不透明内容，原样回放）。
+    signature: Option<String>,
     /// 工具参数的 JSON **片段**（不是合法 JSON，攒完才是）。
     partial_json: Option<String>,
     /// 只在 `message_delta` 里出现。
@@ -565,6 +656,31 @@ struct StreamErrorBody {
     #[serde(rename = "type", default)]
     kind: String,
     message: Option<String>,
+}
+
+/// 流式攒出来的 provider 不透明块（按 content block index 归档）。
+#[derive(Debug)]
+enum OpaqueBuilder {
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+}
+
+impl OpaqueBuilder {
+    fn finish(self, index: u32) -> Option<ProviderOpaqueBlock> {
+        match self {
+            Self::Thinking {
+                thinking,
+                signature,
+            } => (!signature.is_empty()).then_some(ProviderOpaqueBlock::Thinking {
+                index,
+                thinking,
+                signature: Some(signature),
+            }),
+            Self::Redacted { data } => {
+                (!data.is_empty()).then_some(ProviderOpaqueBlock::RedactedThinking { index, data })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -605,6 +721,8 @@ impl ToolUseBuilder {
 struct StreamAccumulator {
     text: String,
     reasoning: String,
+    /// provider 要求原样回传的块：index → 正在攒的 thinking / redacted。
+    opaque: std::collections::BTreeMap<u32, OpaqueBuilder>,
     tool_calls: std::collections::BTreeMap<u32, ToolUseBuilder>,
     input_tokens: u64,
     output_tokens: u64,
@@ -728,13 +846,48 @@ impl StreamAccumulator {
                 }
             }
             "thinking" => {
-                if let Some(thinking) = &block.thinking
-                    && !thinking.is_empty()
+                // 有的网关在 start 里一次给全，有的只给空串；两种都接住。
+                let entry = self
+                    .opaque
+                    .entry(index)
+                    .or_insert_with(|| OpaqueBuilder::Thinking {
+                        thinking: String::new(),
+                        signature: String::new(),
+                    });
+                if let OpaqueBuilder::Thinking {
+                    thinking: buffered,
+                    signature,
+                } = entry
                 {
-                    self.reasoning.push_str(thinking);
-                    self.buffered = self.buffered.saturating_add(thinking.len());
-                    pieces.push(StreamPiece::Reasoning(thinking.clone()));
+                    if let Some(sig) = &block.signature
+                        && !sig.is_empty()
+                    {
+                        signature.clone_from(sig);
+                    }
+                    if let Some(thinking) = &block.thinking
+                        && !thinking.is_empty()
+                    {
+                        buffered.push_str(thinking);
+                        self.reasoning.push_str(thinking);
+                        self.buffered = self.buffered.saturating_add(thinking.len());
+                        pieces.push(StreamPiece::Reasoning(thinking.clone()));
+                    }
+                } else {
+                    // 同一 index 先出现过别的类型：以最新的 start 为准。
+                    *entry = OpaqueBuilder::Thinking {
+                        thinking: block.thinking.clone().unwrap_or_default(),
+                        signature: block.signature.clone().unwrap_or_default(),
+                    };
                 }
+            }
+            // 正文被隐去，但 `data` 必须原样回传。
+            "redacted_thinking" => {
+                self.opaque.insert(
+                    index,
+                    OpaqueBuilder::Redacted {
+                        data: block.data.clone().unwrap_or_default(),
+                    },
+                );
             }
             _ => {}
         }
@@ -757,6 +910,24 @@ impl StreamAccumulator {
                 {
                     self.reasoning.push_str(thinking);
                     self.buffered = self.buffered.saturating_add(thinking.len());
+                    let entry =
+                        self.opaque
+                            .entry(index)
+                            .or_insert_with(|| OpaqueBuilder::Thinking {
+                                thinking: String::new(),
+                                signature: String::new(),
+                            });
+                    match entry {
+                        OpaqueBuilder::Thinking {
+                            thinking: buffered, ..
+                        } => buffered.push_str(thinking),
+                        other @ OpaqueBuilder::Redacted { .. } => {
+                            *other = OpaqueBuilder::Thinking {
+                                thinking: thinking.clone(),
+                                signature: String::new(),
+                            };
+                        }
+                    }
                     pieces.push(StreamPiece::Reasoning(thinking.clone()));
                 }
             }
@@ -770,7 +941,33 @@ impl StreamAccumulator {
                         .push_str(fragment);
                 }
             }
-            // `signature_delta`（thinking 的签名）与未来新增的 delta：不需要回放。
+            // thinking 的签名：与正文分开存，回放时按协议原样带回。
+            // 签名可能分片到达，所以用追加而不是覆盖。
+            "signature_delta" => {
+                if let Some(signature) = &delta.signature
+                    && !signature.is_empty()
+                {
+                    let entry =
+                        self.opaque
+                            .entry(index)
+                            .or_insert_with(|| OpaqueBuilder::Thinking {
+                                thinking: String::new(),
+                                signature: String::new(),
+                            });
+                    match entry {
+                        OpaqueBuilder::Thinking { signature: buf, .. } => {
+                            buf.push_str(signature);
+                        }
+                        other @ OpaqueBuilder::Redacted { .. } => {
+                            *other = OpaqueBuilder::Thinking {
+                                thinking: String::new(),
+                                signature: signature.clone(),
+                            };
+                        }
+                    }
+                }
+            }
+            // 未来新增的 delta：不影响已识别的内容。
             _ => {}
         }
     }
@@ -803,13 +1000,19 @@ impl StreamAccumulator {
     }
 
     fn finish(self) -> ModelResponse {
-        // 先算 usage / finish_reason：`tool_calls` 用 `into_iter` 会部分移动 `self`，
+        // 先算 usage / finish_reason：后面的 `into_iter` 会部分移动 `self`，
         // 之后再借 `&self` 就编译不过（而且这两个值本来也跟移动无关）。
         let usage = self.usage();
         let finish_reason = self.finish_reason.clone();
+        let opaque = self
+            .opaque
+            .into_iter()
+            .filter_map(|(index, builder)| builder.finish(index))
+            .collect();
         ModelResponse {
             text: (!self.text.is_empty()).then_some(self.text),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+            opaque,
             tool_calls: self
                 .tool_calls
                 .into_iter()
@@ -836,7 +1039,7 @@ impl Model for AnthropicCompatModel {
     }
 
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ModelError> {
-        self.reject_thinking_tool_loop(request)?;
+        self.validate_thinking_tool_loop(request)?;
         let response = self.send(self.body(request, false)).await?;
         let (body, truncated) = read_capped_body(response, MAX_RESPONSE_BYTES).await;
         if truncated {
@@ -854,7 +1057,7 @@ impl Model for AnthropicCompatModel {
         request: &ModelRequest,
         sink: PieceSink<'_>,
     ) -> Result<ModelResponse, ModelError> {
-        self.reject_thinking_tool_loop(request)?;
+        self.validate_thinking_tool_loop(request)?;
         let response = self.send(self.body(request, true)).await?;
         // `eventsource-stream` 负责 SSE 分帧（多行 data、BOM、UTF-8 边界），
         // 我们只按事件名分发——手写分帧是上一个项目的 bug 温床。
@@ -1037,6 +1240,14 @@ mod tests {
 
     fn model() -> AnthropicCompatModel {
         AnthropicCompatModel::new(&config()).expect("构造模型")
+    }
+
+    fn signed_thinking(text: &str) -> ProviderOpaqueBlock {
+        ProviderOpaqueBlock::Thinking {
+            index: 0,
+            thinking: text.to_owned(),
+            signature: Some("sig-abc".to_owned()),
+        }
     }
 
     fn sample_request() -> ModelRequest {
@@ -1328,33 +1539,52 @@ mod tests {
         assert_eq!(err.retry_reason(), "server");
     }
 
-    /// 请求体形状：system 顶层、content blocks、input_schema、max_tokens、extra overlay。
-    /// 扩展思考 + 工具循环：必须**明确拒绝**而不是发一轮注定被上游 400 的请求。
-    ///
-    /// 我们不带 provider 不透明内容（thinking + 签名），所以"带着工具结果回到模型"
-    /// 的那一轮一定缺签名。纯文本 + thinking（单轮）仍然允许。
+    /// 扩展思考 + 工具循环：带签名的历史可以继续；缺签名才明确拒绝（否则上游 400）。
     #[test]
-    fn thinking_with_a_tool_loop_is_rejected_explicitly() {
+    fn thinking_tool_loop_requires_replayable_signature() {
         let thinking = AnthropicCompatModel::new(&config().with_extra(json!({
             "thinking": {"type": "enabled", "budget_tokens": 1024},
         })))
         .unwrap();
-        // 列表里有 assistant 的 tool_calls = 会进入工具循环的第二轮。
+        // 列表里有 assistant 的 tool_calls + 对应 tool 结果 = 工具循环的第二轮。
+        // 旧历史没有 opaque（例如从别的 provider 切过来）→ 明确报 Config。
         assert!(matches!(
-            thinking.reject_thinking_tool_loop(&sample_request()),
+            thinking.validate_thinking_tool_loop(&sample_request()),
             Err(ModelError::Config(_))
         ));
 
+        // 带签名的 thinking 是完整支持路径：校验通过，后面由 body 原样回放。
+        let mut signed = sample_request();
+        signed.messages[2].opaque = vec![signed_thinking("先看盘口")];
+        assert!(
+            thinking.validate_thinking_tool_loop(&signed).is_ok(),
+            "带签名的工具循环不该被拒"
+        );
+
+        // 只有 unsigned thinking（没有签名）仍然不能回放。
+        let mut unsigned = sample_request();
+        unsigned.messages[2].opaque = vec![ProviderOpaqueBlock::Thinking {
+            index: 0,
+            thinking: "先看盘口".into(),
+            signature: None,
+        }];
+        assert!(matches!(
+            thinking.validate_thinking_tool_loop(&unsigned),
+            Err(ModelError::Config(_))
+        ));
+
+        // 纯文本 + thinking（还没发工具结果）不涉及回放，永远允许。
         let mut single_turn = sample_request();
         single_turn.messages.retain(|m| m.tool_calls.is_empty());
         assert!(
-            thinking.reject_thinking_tool_loop(&single_turn).is_ok(),
+            thinking.validate_thinking_tool_loop(&single_turn).is_ok(),
             "纯文本 + thinking 不该被拒"
         );
 
         // 没开 thinking 时工具循环照常（默认路径不受影响）。
         let plain = AnthropicCompatModel::new(&config()).unwrap();
-        assert!(plain.reject_thinking_tool_loop(&sample_request()).is_ok());
+        assert!(plain.validate_thinking_tool_loop(&sample_request()).is_ok());
+        assert!(plain.validate_thinking_tool_loop(&signed).is_ok());
     }
 
     #[test]
@@ -1528,6 +1758,15 @@ mod tests {
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.tool_calls[0].args, json!({"qty": 1}));
         assert_eq!(response.finish_reason.as_deref(), Some("tool_use"));
+        assert_eq!(
+            response.opaque,
+            vec![ProviderOpaqueBlock::Thinking {
+                index: 0,
+                thinking: "先算一下仓位".into(),
+                signature: Some("sig".into()),
+            }],
+            "签名必须落在 opaque，而不是正文/reasoning"
+        );
         assert!(
             !response.text.unwrap_or_default().contains("先算一下"),
             "思维链不得混进正文"
@@ -1535,5 +1774,209 @@ mod tests {
 
         // label 只用 model_id（低基数），不暴露 base_url / key。
         assert_eq!(model().label(), Some("claude-opus-5-5"));
+    }
+
+    /// 非流式往返：响应里的 thinking + signature → assistant 消息 → 下一轮请求体
+    /// 必须原样回放（thinking 在前，text / tool_use 在后）。
+    #[test]
+    fn non_streaming_signed_thinking_round_trips_into_the_follow_up_request() {
+        let response = parse_completion(
+            r#"{
+                "content": [
+                    {"type": "thinking", "thinking": "先算仓位", "signature": "sig-123"},
+                    {"type": "text", "text": "看一下盘口"},
+                    {"type": "tool_use", "id": "toolu_9", "name": "quote",
+                     "input": {"symbol": "AAPL"}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }"#,
+        )
+        .expect("响应应可解析");
+        assert_eq!(
+            response.opaque,
+            vec![ProviderOpaqueBlock::Thinking {
+                index: 0,
+                thinking: "先算仓位".into(),
+                signature: Some("sig-123".into()),
+            }]
+        );
+
+        let assistant = Message::assistant(
+            response.text.clone().unwrap_or_default(),
+            response.tool_calls.clone(),
+        )
+        .with_opaque(response.opaque.clone());
+        let request = ModelRequest {
+            system: None,
+            messages: vec![
+                Message::user("AAPL 现在能买吗"),
+                assistant,
+                Message::tool_result("toolu_9", "205.5"),
+            ],
+            tools: vec![ToolSpec {
+                name: "quote".to_owned(),
+                description: "报价".to_owned(),
+                parameters: json!({"type": "object"}),
+            }],
+            temperature: None,
+            max_output_tokens: None,
+        };
+
+        let thinking = AnthropicCompatModel::new(&config().with_extra(json!({
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        })))
+        .unwrap();
+        assert!(thinking.validate_thinking_tool_loop(&request).is_ok());
+        let body = thinking.body(&request, false);
+        let assistant_blocks = body["messages"][1]["content"]
+            .as_array()
+            .expect("assistant content 是数组");
+        assert_eq!(
+            assistant_blocks,
+            &vec![
+                json!({"type": "thinking", "thinking": "先算仓位", "signature": "sig-123"}),
+                json!({"type": "text", "text": "看一下盘口"}),
+                json!({"type": "tool_use", "id": "toolu_9", "name": "quote",
+                       "input": {"symbol": "AAPL"}}),
+            ],
+            "thinking 签名必须按原顺序回放"
+        );
+        // 签名不能出现在用户可见正文里（assistant 的 text block 只有正文）。
+        assert_eq!(assistant_blocks[1]["text"], "看一下盘口");
+    }
+
+    /// 流式往返：`thinking_delta` + `signature_delta` + 工具调用参数分片，
+    /// 攒完之后同样能拼出可回放的 assistant 请求体。
+    #[test]
+    fn streaming_signed_thinking_round_trips_into_the_follow_up_request() {
+        let mut acc = StreamAccumulator::default();
+        feed(
+            &mut acc,
+            &[
+                (
+                    "content_block_start",
+                    r#"{"type":"content_block_start","index":0,
+                        "content_block":{"type":"thinking","thinking":""}}"#,
+                ),
+                (
+                    "content_block_delta",
+                    r#"{"type":"content_block_delta","index":0,
+                        "delta":{"type":"thinking_delta","thinking":"先算仓位"}}"#,
+                ),
+                (
+                    "content_block_delta",
+                    r#"{"type":"content_block_delta","index":0,
+                        "delta":{"type":"signature_delta","signature":"sig-"}}"#,
+                ),
+                (
+                    "content_block_delta",
+                    r#"{"type":"content_block_delta","index":0,
+                        "delta":{"type":"signature_delta","signature":"stream"}}"#,
+                ),
+                (
+                    "content_block_start",
+                    r#"{"type":"content_block_start","index":1,
+                        "content_block":{"type":"text","text":""}}"#,
+                ),
+                (
+                    "content_block_delta",
+                    r#"{"type":"content_block_delta","index":1,
+                        "delta":{"type":"text_delta","text":"看一下盘口"}}"#,
+                ),
+                (
+                    "content_block_start",
+                    r#"{"type":"content_block_start","index":2,
+                        "content_block":{"type":"tool_use","id":"toolu_9",
+                        "name":"quote","input":{}}}"#,
+                ),
+                (
+                    "content_block_delta",
+                    r#"{"type":"content_block_delta","index":2,
+                        "delta":{"type":"input_json_delta",
+                        "partial_json":"{\"symbol\":\"AAPL\"}"}}"#,
+                ),
+                ("message_stop", r#"{"type":"message_stop"}"#),
+            ],
+        );
+        let response = acc.finish();
+        assert_eq!(
+            response.opaque,
+            vec![ProviderOpaqueBlock::Thinking {
+                index: 0,
+                thinking: "先算仓位".into(),
+                signature: Some("sig-stream".into()),
+            }],
+            "分片的签名要拼起来"
+        );
+        assert_eq!(response.reasoning.as_deref(), Some("先算仓位"));
+        assert_eq!(response.text.as_deref(), Some("看一下盘口"));
+        assert_eq!(response.tool_calls.len(), 1);
+
+        let assistant = Message::assistant(
+            response.text.clone().unwrap_or_default(),
+            response.tool_calls.clone(),
+        )
+        .with_opaque(response.opaque.clone());
+        let request = ModelRequest {
+            system: None,
+            messages: vec![
+                Message::user("AAPL 现在能买吗"),
+                assistant,
+                Message::tool_result("toolu_9", "205.5"),
+            ],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+        };
+        let thinking = AnthropicCompatModel::new(&config().with_extra(json!({
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        })))
+        .unwrap();
+        let body = thinking.body(&request, true);
+        assert_eq!(
+            body["messages"][1]["content"][0],
+            json!({"type": "thinking", "thinking": "先算仓位", "signature": "sig-stream"})
+        );
+        assert_eq!(body["messages"][1]["content"][1]["text"], "看一下盘口");
+        assert_eq!(
+            body["messages"][1]["content"][2]["type"], "tool_use",
+            "工具调用仍按原形状回放"
+        );
+    }
+
+    /// `redacted_thinking` 正文不可见，但 `data` 必须原样回放。
+    #[test]
+    fn redacted_thinking_is_preserved_as_opaque_content() {
+        let response = parse_completion(
+            r#"{
+                "content": [
+                    {"type": "redacted_thinking", "data": "ciphertext"},
+                    {"type": "text", "text": "好"}
+                ],
+                "stop_reason": "end_turn"
+            }"#,
+        )
+        .expect("响应应可解析");
+        assert_eq!(
+            response.opaque,
+            vec![ProviderOpaqueBlock::RedactedThinking {
+                index: 0,
+                data: "ciphertext".into(),
+            }]
+        );
+        let assistant = Message::assistant("好", Vec::new()).with_opaque(response.opaque);
+        let request = ModelRequest {
+            system: None,
+            messages: vec![Message::user("hi"), assistant],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+        };
+        let body = model().body(&request, false);
+        assert_eq!(
+            body["messages"][1]["content"][0],
+            json!({"type": "redacted_thinking", "data": "ciphertext"})
+        );
     }
 }

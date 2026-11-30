@@ -55,6 +55,18 @@ pub enum ItemKind {
     AgentMessage { text: String },
     /// 推理/思考摘要（不保证完整）。
     Reasoning { text: String },
+    /// provider 要求**原样回传**的不透明内容（Anthropic thinking + signature）。
+    ///
+    /// 内部事实，不是用户可见的对话内容：
+    /// - 前端按未知 item 类型忽略（与 `system_message` / `series_marker` 同类）；
+    /// - `HistoryProjection` 把它挂回紧邻的 assistant 消息，工具循环/审批续跑
+    ///   的下一轮请求才能带回签名块。
+    ///
+    /// 加变体是**兼容**变更；`blocks` 为空时不写这个键。
+    ProviderOpaque {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<roostbot_core::ProviderOpaqueBlock>,
+    },
     /// 模型发起的工具调用。
     ToolCall {
         call_id: String,
@@ -234,6 +246,7 @@ impl ItemKind {
             Self::UserMessage { .. } => "user_message",
             Self::AgentMessage { .. } => "agent_message",
             Self::Reasoning { .. } => "reasoning",
+            Self::ProviderOpaque { .. } => "provider_opaque",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::Plan { .. } => "plan",
@@ -251,6 +264,7 @@ impl ItemKind {
     /// 是否支持增量（只有文本类才 delta）。
     #[must_use]
     pub const fn is_streamable(&self) -> bool {
+        // `ProviderOpaque` 是一次性快照（不回放增量），与 `Reasoning` 不同。
         matches!(self, Self::AgentMessage { .. } | Self::Reasoning { .. })
     }
 }
