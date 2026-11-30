@@ -194,6 +194,17 @@ impl ComputerStore for PgComputerStore {
             .map_err(|error| db_error(&error))
     }
 
+    async fn soft_delete_with_close_intent(
+        &self,
+        user_id: &str,
+        computer_id: ComputerId,
+        run: &roostbot_db::NewSandboxRun,
+    ) -> Result<bool, ComputerStoreError> {
+        ComputerRepo::soft_delete_with_close_intent(&self.pool, user_id, computer_id, run)
+            .await
+            .map_err(|error| db_error(&error))
+    }
+
     async fn make_primary(
         &self,
         user_id: &str,

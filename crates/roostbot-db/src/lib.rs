@@ -20,8 +20,8 @@ pub use repo::automations::{
     NewAutomationRow, NewExecutionRow,
 };
 pub use repo::billing::{
-    NewRunSettlement, NewSandboxRun, RunSettlementRepo, RunSettlementRow, SandboxRunRepo,
-    SandboxRunRow, SettlementStatus,
+    NewRunSettlement, NewSandboxRun, RunSettlementRepo, RunSettlementRow, SandboxCloseIntentRow,
+    SandboxRunRepo, SandboxRunRow, SettlementStatus,
 };
 pub use repo::bot_market::{BotMarketInstallRow, BotMarketRepo, NewBotMarketInstallRow};
 pub use repo::bots::{BotRepo, BotRow, BotVersionRow, NewBotVersionRow};

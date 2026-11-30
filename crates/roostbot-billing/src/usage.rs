@@ -98,6 +98,9 @@ pub struct UsageReceipt {
 /// 一段沙箱运行区间的稳定幂等键：
 /// `roostbot:<provider>:<sandbox_id>:<started_at_millis>`。
 ///
+/// 与 issue #231 原文（`roostbot:<provider>:<sandbox_id>`）的差异、以及
+/// Console 侧需要接受该后缀的部署前置条件，见 `contract/billing-sandbox-usage.md`。
+///
 /// 同一个 provider 沙箱会被复用（Daytona 唤醒同名沙箱 / Docker 固定容器名），
 /// 单靠 `(provider, sandbox_id)` 无法区分"同一沙箱的第几段运行"。`started_at`
 /// 是控制面每次起沙箱时写下的起跑时刻：同一区间重试上报不变，resume 后的新区间
