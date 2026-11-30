@@ -18,6 +18,8 @@ items / 帧"。
 2. **匹配用请求指纹**：对真正发给 provider 的 system / messages / tools /
    temperature / max_output_tokens 做 SHA-256。消息 uuid、时间戳、`reasoning`
    （不回传模型）不参与；正文、工具 schema、采样参数一改就失败，不"差不多就过"。
+   `Message::opaque`（Anthropic thinking 签名，**真的会发给上游**）参与指纹；
+   空数组不写键，所以没有 provider 不透明内容的旧 transcript 指纹不变。
 3. **两条模式**：`ROOSTBOT_MODEL_MODE=record` 真实调用并追加写；
    `replay` 只读 transcript。**缺失 / 不匹配一律 `ModelError::Config`**，
    replay 不构造 provider client、不回退网络，目录解析也不需要 API key。

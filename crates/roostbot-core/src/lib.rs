@@ -10,6 +10,7 @@ pub mod hash;
 pub mod id;
 pub mod integrations;
 pub mod mcp;
+pub mod opaque;
 pub mod page;
 pub mod settings;
 pub mod subagent;
@@ -23,6 +24,7 @@ pub use id::{BotId, ComputerId, ItemId, RunId, ThreadId, TurnId, UserId, Workspa
 pub use integrations::{
     CONSOLE_BASE_URL_ENV, DEFAULT_MARKETPLACE_FILE, Integrations, MARKETPLACE_FILE_ENV,
 };
+pub use opaque::ProviderOpaqueBlock;
 pub use page::{Cursor, Page, PageRequest};
 pub use settings::{Env, IntegrationSettings, ProviderSettings, Settings};
 pub use subagent::{CheckpointWrite, SubAgentCheckpoint, SubAgentReport};

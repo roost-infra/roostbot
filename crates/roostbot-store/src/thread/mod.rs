@@ -868,6 +868,9 @@ impl HistoryProjection {
     ///
     /// 丢弃：`reasoning` / `plan` / `approval_request` / `error`（不进入模型上下文）。
     ///
+    /// `provider_opaque` 是例外：它不显示给用户，但必须挂回紧邻的 assistant
+    /// 消息（Anthropic 工具循环要求回传 thinking 签名，见 ADR 0041）。
+    ///
     /// T8b 的头部不变量：
     /// - 线程里**第一条** `system_message` 是会话级头部，投影时**置于最前**，
     ///   且不受窗口裁剪 / 摘要压缩影响（它永远在请求的第 0 条）；
@@ -945,6 +948,24 @@ impl HistoryProjection {
                 // 只有完成的回复进上下文：started 的快照是空串（正文还在流）。
                 ItemKind::AgentMessage { text } if item.status == ItemStatus::Completed => {
                     messages.push(Message::assistant(text.clone(), Vec::new()));
+                }
+                // provider 不透明内容属于紧邻的 assistant 回合：有文本就挂到那条
+                // 消息上；没有文本（模型只想了再调工具）就先建一条空 assistant，
+                // 后续 `ToolCall` 会按既有合并规则并进来。
+                //
+                // 不重置 `turn_start`：它不是 user 边界。
+                ItemKind::ProviderOpaque { blocks } => {
+                    if let Some(message) = messages
+                        .last_mut()
+                        .filter(|message| message.role == Role::Assistant)
+                    {
+                        message.opaque.extend(blocks.iter().cloned());
+                    } else {
+                        messages.push(
+                            Message::assistant(String::new(), Vec::new())
+                                .with_opaque(blocks.clone()),
+                        );
+                    }
                 }
                 ItemKind::ToolCall {
                     call_id,
@@ -1301,6 +1322,56 @@ mod tests {
 
         assert_eq!(messages[3].role, Role::Assistant);
         assert_eq!(text_of(&messages[3]), "查到了");
+    }
+
+    /// provider 不透明内容（thinking 签名）必须挂回 assistant 消息：
+    /// 工具循环续跑时下一轮请求要靠它，但用户可见正文不能变。
+    #[test]
+    fn projection_reattaches_provider_opaque_content_to_the_assistant() {
+        let turn_id = TurnId::now();
+        let blocks = vec![roostbot_core::ProviderOpaqueBlock::Thinking {
+            index: 0,
+            thinking: "先看盘口".into(),
+            signature: Some("sig-1".into()),
+        }];
+        let items = vec![
+            user(turn_id, "查一下"),
+            assistant(turn_id, "我来查"),
+            item(
+                turn_id,
+                ItemKind::ProviderOpaque {
+                    blocks: blocks.clone(),
+                },
+            ),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+        ];
+
+        let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(text_of(&messages[1]), "我来查", "正文不受不透明内容影响");
+        assert_eq!(messages[1].tool_calls[0].id, "c1");
+        assert_eq!(messages[1].opaque, blocks, "签名块要原样保留");
+
+        // 模型只思考、只调工具（没有文本）时也要有一条可挂载的 assistant。
+        let items = vec![
+            user(turn_id, "查一下"),
+            item(
+                turn_id,
+                ItemKind::ProviderOpaque {
+                    blocks: blocks.clone(),
+                },
+            ),
+            tool_call(turn_id, "c1"),
+            tool_result(turn_id, "c1", true),
+        ];
+        let messages = HistoryProjection::project(&items, &ProjectionPolicy::default());
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(text_of(&messages[1]), "");
+        assert_eq!(messages[1].opaque, blocks);
+        assert_eq!(messages[1].tool_calls[0].id, "c1");
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub fn wire_message(message: &Message) -> Value {
         Role::User => message.wire_content(),
         _ => serde_json::Value::String(message.content.clone()),
     };
-    serde_json::json!({
+    let mut wire = serde_json::json!({
         "role": match message.role {
             Role::System => "system",
             Role::User => "user",
@@ -50,7 +50,14 @@ pub fn wire_message(message: &Message) -> Value {
         "reasoning": message.reasoning,
         "tool_calls": tool_calls,
         "tool_call_id": message.tool_call_id,
-    })
+    });
+    // provider 不透明内容只在真的会回传给上游时（Anthropic thinking 签名）
+    // 才影响前缀字节；空数组不写，旧消息的指纹逐字节不变。
+    if !message.opaque.is_empty() {
+        wire["provider_opaque"] = serde_json::to_value(&message.opaque)
+            .expect("ProviderOpaqueBlock 的 JSON 序列化不会失败");
+    }
+    wire
 }
 
 /// 一条消息的线上字节（紧凑 JSON，键序由 `json!` 的构造顺序固定）。

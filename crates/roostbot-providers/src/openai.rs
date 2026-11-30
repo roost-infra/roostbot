@@ -401,6 +401,8 @@ impl Accumulator {
         ModelResponse {
             text: (!self.text.is_empty()).then_some(self.text),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+            // OpenAI 兼容协议没有需要原样回传的签名块（reasoning_content 不回传）。
+            opaque: Vec::new(),
             tool_calls,
             usage: self.usage.unwrap_or(Usage {
                 estimated: true,
@@ -431,6 +433,8 @@ impl Model for OpenAiCompatModel {
         Ok(ModelResponse {
             text: message.content,
             reasoning: message.reasoning_content,
+            // 与流式路径同口径：OpenAI 兼容协议没有 provider 不透明块。
+            opaque: Vec::new(),
             tool_calls: message
                 .tool_calls
                 .into_iter()
