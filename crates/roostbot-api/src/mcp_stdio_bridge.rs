@@ -47,6 +47,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SPOOL_REL: &str = ".roostbot/mcp-sidecar";
 /// 每起一个 daemon 自增一次，用于给 spool 目录生成唯一后缀。
 static BRIDGE_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 存活探测（daemon ping）的超时。
+const DAEMON_PING_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// 新 daemon 就绪（能消费 spool 请求）的最长等待。
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -88,9 +92,6 @@ IN = os.path.join(BASE, "in")
 OUT = os.path.join(BASE, "out")
 SERVER = os.path.join(BASE, "server.json")
 LOG = os.path.join(BASE, "daemon.log")
-#: 存活标记：`run()` 在子进程起来后写、子进程退出后删；控制面用它判断缓存桥
-#: 是否还能用（缓存命中时不再无条件复用死掉的 daemon）。
-ALIVE = os.path.join(BASE, "alive")
 
 def write_json(path, value):
     tmp = path + ".tmp"
@@ -125,8 +126,6 @@ def run():
         text=True, bufsize=1, cwd=cfg.get("cwd") or BASE, env=env)
     os.makedirs(IN, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
-    with open(ALIVE, "w", encoding="utf-8") as marker:
-        marker.write(str(os.getpid()))
     while True:
         try:
             names = sorted(n for n in os.listdir(IN) if n.endswith(".json"))
@@ -138,6 +137,16 @@ def run():
                 with open(path, "r", encoding="utf-8") as handle:
                     message = json.load(handle)
             except (OSError, ValueError):
+                try: os.unlink(path)
+                except OSError: pass
+                continue
+            # 控制面的存活探测：只证明 daemon 还在消费 spool，不转发给 MCP 子进程。
+            # 用 ping 而不是标记文件，异常终止（SIGKILL）后不会留下"看起来还活"的
+            # 残留；也不依赖 /proc 或 kill 命令。
+            if message.get("method") == "roostbot/ping":
+                write_json(os.path.join(OUT, name),
+                           {"jsonrpc": "2.0", "id": message.get("id"),
+                            "result": {"alive": True, "pid": os.getpid()}})
                 try: os.unlink(path)
                 except OSError: pass
                 continue
@@ -192,8 +201,6 @@ def run():
                                error_reply(message.get("id"), "stdio server exited"))
                 try: os.unlink(path)
                 except OSError: pass
-            try: os.unlink(ALIVE)
-            except OSError: pass
             return
         time.sleep(0.02)
 
@@ -299,17 +306,53 @@ impl SandboxStdioBridge {
         })
     }
 
-    /// daemon 还活着吗（子进程退出后 daemon 会删掉 `alive` 标记）。
+    /// daemon 还活着吗（能消费 spool 请求）。
     ///
-    /// 缓存命中时用它判断要不要重新启动；标记由 `run()` 写/删，读失败 = 已退出。
+    /// 用 ping 而不是标记文件：daemon 被异常终止（SIGKILL）时不会留下"看起来
+    /// 还活"的残留，缓存命中时据此决定是否替换。
     pub async fn is_alive(&self) -> bool {
-        self.exec
-            .read_file(
-                &format!("{}/alive", self.base),
-                &SandboxPolicy::DangerFullAccess,
+        self.ping(DAEMON_PING_TIMEOUT).await
+    }
+
+    /// 发一次 `roostbot/ping`（daemon 直接回，不经过 MCP 子进程）。
+    async fn ping(&self, timeout: Duration) -> bool {
+        self.request(
+            json!({"jsonrpc": "2.0", "id": 0, "method": "roostbot/ping", "params": {}}),
+            timeout,
+        )
+        .await
+        .is_ok()
+    }
+
+    /// 启动后等待 daemon 就绪；返回 false = 超时。
+    async fn wait_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.ping(Duration::from_millis(300)).await {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// 测试用：ping 回复里的 daemon PID（用来模拟异常终止）。
+    #[cfg(test)]
+    async fn daemon_pid(&self) -> Option<u32> {
+        let reply = self
+            .request(
+                json!({"jsonrpc": "2.0", "id": 0, "method": "roostbot/ping", "params": {}}),
+                DAEMON_PING_TIMEOUT,
             )
             .await
-            .is_ok()
+            .ok()?;
+        reply
+            .get("result")?
+            .get("pid")?
+            .as_u64()
+            .map(|pid| pid as u32)
     }
 
     fn next_name(&self) -> String {
@@ -624,6 +667,13 @@ impl StdioBridgeManager {
             bridges.remove(&map_key);
         }
         let bridge = Arc::new(SandboxStdioBridge::start(sandbox, key, command, args, env).await?);
+        // 在释放启动锁之前确认 daemon 已经能消费请求：否则并发回合会看到"缓存
+        // 里有桥但 is_alive=false"，再起一个 daemon（旧 daemon 不会被停掉）。
+        if !bridge.wait_ready(DAEMON_READY_TIMEOUT).await {
+            return Err(BridgeError::Exec(format!(
+                "sandbox stdio daemon 在 {DAEMON_READY_TIMEOUT:?} 内未就绪（ping 超时）"
+            )));
+        }
         if let Ok(mut bridges) = self.bridges.lock() {
             bridges.insert(map_key, Arc::clone(&bridge));
         }
@@ -966,7 +1016,7 @@ for line in sys.stdin:
             .expect("复用");
         assert!(Arc::ptr_eq(&first, &reused), "存活时复用同一个桥");
 
-        // 让 MCP 子进程退出：daemon 收尾后删除 alive 标记并退出。
+        // 让 MCP 子进程退出：daemon 随之结束，spool 不再有人消费。
         first
             .call_tool("die", json!({}), Duration::from_secs(5))
             .await
@@ -998,6 +1048,88 @@ for line in sys.stdin:
             starts.lines().count(),
             2,
             "失效后必须能起第二个进程（不能复用死桥）"
+        );
+    }
+
+    /// daemon 被 SIGKILL（异常终止、来不及清理任何标记）也必须能被下一回合替换。
+    #[tokio::test]
+    async fn killed_daemon_is_replaced_without_a_cleanup_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_two.py");
+        std::fs::write(&script, fake_two_tools()).expect("write fake server");
+        let args = vec![script.to_string_lossy().into_owned()];
+        let sandbox = local_sandbox(dir.path());
+        let manager = StdioBridgeManager::new();
+
+        let first = manager
+            .get_or_start(
+                &sandbox,
+                "demo/process:shared",
+                "python3",
+                &args,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("首次启动");
+        first
+            .tools_list(Duration::from_secs(5))
+            .await
+            .expect("首次 tools/list");
+        let pid = first.daemon_pid().await.expect("ping 要带 daemon pid");
+        let pid = pid.to_string();
+        let killed = std::process::Command::new("kill")
+            .args(["-9", pid.as_str()])
+            .status()
+            .expect("kill 命令可用");
+        assert!(killed.success(), "SIGKILL daemon 失败: {killed:?}");
+        // 异常终止不会留下"已退出"标记，只能靠 ping 超时发现。
+        assert!(
+            !first.is_alive().await,
+            "被 SIGKILL 的 daemon 必须判定为失效"
+        );
+
+        let restarted = manager
+            .get_or_start(
+                &sandbox,
+                "demo/process:shared",
+                "python3",
+                &args,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("替换被 kill 的 daemon");
+        assert!(!Arc::ptr_eq(&first, &restarted));
+        restarted
+            .tools_list(Duration::from_secs(5))
+            .await
+            .expect("新 daemon tools/list");
+    }
+
+    /// 同一 key 的并发冷启动只能起一个 daemon（启动锁 + 就绪等待）。
+    #[tokio::test]
+    async fn concurrent_cold_start_starts_one_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_two.py");
+        std::fs::write(&script, fake_two_tools()).expect("write fake server");
+        let args = vec![script.to_string_lossy().into_owned()];
+        let sandbox = local_sandbox(dir.path());
+        let manager = StdioBridgeManager::new();
+        let env = BTreeMap::new();
+
+        let (left, right) = tokio::join!(
+            manager.get_or_start(&sandbox, "demo/process:shared", "python3", &args, &env),
+            manager.get_or_start(&sandbox, "demo/process:shared", "python3", &args, &env),
+        );
+        let left = left.expect("并发启动 #1");
+        let right = right.expect("并发启动 #2");
+        assert!(Arc::ptr_eq(&left, &right), "并发冷启动必须复用同一个桥");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let starts =
+            std::fs::read_to_string(dir.path().join("started.log")).expect("fake server 启动标记");
+        assert_eq!(
+            starts.lines().count(),
+            1,
+            "同一 key 的并发冷启动只能起一个 daemon"
         );
     }
 }
