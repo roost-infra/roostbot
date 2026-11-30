@@ -120,7 +120,7 @@ impl Capability {
             Self::MarketQuotes => {
                 state.settings.market_base_url.is_some() || !state.settings.market_disabled
             }
-            Self::MarketWs => crate::routes::market_ws::available(state),
+            Self::MarketWs => crate::packs::finance::routes::market_ws::available(state),
             Self::Brokerages => true,
         }
     }

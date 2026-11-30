@@ -57,6 +57,17 @@ jobs:
       # 2) 前端契约的缺口必须在预算内
       - run: NODE_NO_WARNINGS=1 node scripts/check-contract.mjs
 
+  boundary:
+    name: boundary (harness / pack deps)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      # 只读 cargo metadata + 文件位置：harness 不依赖领域/执行面，
+      # 金融路由只能在 packs/finance。见 docs/design/harness-business-split.md。
+      - run: node scripts/check-boundaries.mjs
+
   pg:
     name: pg (migrations / smoke)
     runs-on: ubuntu-latest
