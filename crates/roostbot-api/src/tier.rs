@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::auth::Principal;
 use crate::state::AppState;
-use roostbot_billing::decode_secret;
+use roostbot_billing::{ConsoleClient, ValidateRequest};
 
 /// Console tier 的进程内 TTL。到期后下一次读重新 validate。
 pub const CONSOLE_TIER_TTL: Duration = Duration::from_secs(60);
@@ -91,14 +91,15 @@ pub async fn console_plan(state: &AppState, user_id: &str) -> Option<ConsolePlan
         });
     }
 
-    let base = state.integrations.console_base_url.as_deref()?;
-    let service = state.integrations.console_service.as_ref()?;
-    let secret = decode_secret(service.secret_base64())?;
-    let client = roostbot_billing::ConsoleClient::new(base, service.name(), secret);
-    match client.validate_user(user_id).await {
+    let client = ConsoleClient::from_env().ok()?;
+    if !client.is_configured() {
+        return None;
+    }
+    match client.validate(user_id, &ValidateRequest::chat()).await {
         Ok(validate) => {
-            let tier = validate.access_tier_u32()?;
-            let plan = validate.plan_name().map(str::to_owned);
+            let tier = u32::try_from(validate.access_tier).ok()?;
+            let plan = (!validate.plan_display_name.trim().is_empty())
+                .then(|| validate.plan_display_name.clone());
             state.console_tiers.put(user_id, tier, plan.clone());
             Some(ConsolePlan {
                 access_tier: tier,

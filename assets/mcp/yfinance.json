@@ -1,33 +1,62 @@
 {
   "name": "yfinance",
-  "description": "Yahoo Finance as four stdio servers: price history, fundamentals, analyst data and the screener.",
+  "description": "Yahoo Finance as four logical connectors (price history, market/screener, fundamentals, analyst data). One pinned stdio server process, launched with uvx.",
   "enabled": false,
-  "requires": ["uv", "Python 3.11+", "mcp", "yfinance", "pandas", "numpy"],
-  "reason": "Needs uv, Python and the yfinance/pandas packages, none of which ship with this repo. The preset stays disabled until a sandbox sidecar installs them.",
+  "requires": [
+    "uvx",
+    "outbound network to *.finance.yahoo.com",
+    "first launch has uvx download pandas/yfinance/mcp (tens of MB)"
+  ],
+  "reason": "The stdio server is launched by the sandbox sidecar: set ROOSTBOT_MCP_SIDECAR=1 and ROOSTBOT_MCP_SIDECAR_PACKS=yfinance (the sandbox image needs uvx and outbound network). The first launch has uvx download pandas/yfinance/mcp (tens of MB).",
+  "tool_exposure_mode": "summary",
+  "startup_timeout_secs": 60,
   "servers": {
     "yf_price": {
       "transport": "stdio",
-      "command": "uv",
-      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_price_mcp_server.py"],
-      "env": {}
+      "command": "uvx",
+      "args": ["--from", "yfinance-mcp==0.1.2", "--with", "mcp<2", "yfinance-mcp"],
+      "env": {},
+      "process": "yfmcp",
+      "expose": ["get_price_history", "download", "get_dividends_splits"]
     },
     "yf_market": {
       "transport": "stdio",
-      "command": "uv",
-      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_market_mcp_server.py"],
-      "env": {}
+      "command": "uvx",
+      "args": ["--from", "yfinance-mcp==0.1.2", "--with", "mcp<2", "yfinance-mcp"],
+      "env": {},
+      "process": "yfmcp",
+      "expose": [
+        "search",
+        "lookup",
+        "screen_stocks",
+        "get_market_calendar",
+        "get_sector_data",
+        "get_industry_data"
+      ]
     },
     "yf_fundamentals": {
       "transport": "stdio",
-      "command": "uv",
-      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_fundamentals_mcp_server.py"],
-      "env": {}
+      "command": "uvx",
+      "args": ["--from", "yfinance-mcp==0.1.2", "--with", "mcp<2", "yfinance-mcp"],
+      "env": {},
+      "process": "yfmcp",
+      "expose": [
+        "get_ticker_info",
+        "get_tickers_info",
+        "get_financials",
+        "get_earnings",
+        "get_holders",
+        "get_ticker_calendar",
+        "get_sustainability"
+      ]
     },
     "yf_analysis": {
       "transport": "stdio",
-      "command": "uv",
-      "args": ["run", "python", "assets/mcp/servers/yfinance/yf_analysis_mcp_server.py"],
-      "env": {}
+      "command": "uvx",
+      "args": ["--from", "yfinance-mcp==0.1.2", "--with", "mcp<2", "yfinance-mcp"],
+      "env": {},
+      "process": "yfmcp",
+      "expose": ["get_analyst_data", "get_options"]
     }
   }
 }

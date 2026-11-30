@@ -16,7 +16,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use roostbot_core::ThreadId;
-use roostbot_protocol::Workspace;
+use roostbot_protocol::{Thread, Workspace};
 use roostbot_store::{
     Artifact, ArtifactComment, ArtifactCommentMessage, ArtifactGrant, ArtifactOrigin,
     ArtifactPatch, ArtifactVersion, CommentAnchor, CommentDelivery, LeftOutFile, NewArtifact,
@@ -316,15 +316,55 @@ impl CommentView {
     }
 }
 
-/// `GET /artifacts/{id}/destinations`（批次 4b）。
+/// 一个可以作为评论目标的线程（前端 `ArtifactThread`）。
 ///
-/// v1 没有外部发布目标（微信 / 邮件 / Notion 属于批次 9），所以
-/// `destinations` 永远是空数组、`configured` 永远是 `false`——不编造目标。
+/// `usable` = 属于调用方、未软删、且在该制品的工作区或调用方 Home；
+/// `home` = 这条线程在调用方的 Home（Chief of Staff）工作区里。
+#[derive(Debug, Clone, Serialize)]
+pub struct DestinationThreadView {
+    pub thread_id: Uuid,
+    pub title: Option<String>,
+    pub workspace_id: Uuid,
+    pub usable: bool,
+    pub home: bool,
+}
+
+/// 评论的默认目标（前端 `ArtifactDestinations.default`）。
+///
+/// `rule` 是选中的规则：`bound`（制品绑定的线程）/ `beside`（文件旁边那条
+/// 对话）/ `creator`（生成该制品的 agent 线程）/ `new`（新建线程，`thread` 为
+/// null，`workspace_id` 是新建的位置）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DefaultDestinationView {
+    pub rule: &'static str,
+    pub thread: Option<DestinationThreadView>,
+    pub workspace_id: Uuid,
+}
+
+/// `GET /artifacts/{id}/destinations`（issue #239）。
+///
+/// 返回前端 `ArtifactDestinations` 的完整形状：`default` + 三个候选
+/// （`bound` / `beside` / `creator`），并保留旧契约的 `configured` /
+/// `destinations` 两个键（`destinations` 是可用候选的去重列表）。
+///
+/// `configured = false` 表示这个制品**没有任何**可用目标线程，默认只能新建；
+/// 不是"接口还没配置"。
 #[derive(Debug, Clone, Serialize)]
 pub struct DestinationsView {
     pub artifact_id: Uuid,
     pub configured: bool,
-    pub destinations: Vec<serde_json::Value>,
+    pub destinations: Vec<DestinationThreadView>,
+    pub default: DefaultDestinationView,
+    pub bound: Option<DestinationThreadView>,
+    pub beside: Option<DestinationThreadView>,
+    pub creator: Option<DestinationThreadView>,
+}
+
+/// `GET /artifacts/{id}/destinations` 的查询：`beside` 是文件面板旁边那条对话。
+#[derive(Debug, Deserialize, Default)]
+pub struct DestinationsQuery {
+    #[serde(default)]
+    pub beside: Option<String>,
 }
 
 /// `POST /artifacts/{id}/status`（批次 4b）。
@@ -630,7 +670,11 @@ pub async fn put_binding(
     let thread_id = raw_thread
         .parse::<ThreadId>()
         .map_err(|_| ArtifactError::BadRequest("thread_id 不是合法 UUID".to_owned()))?;
-    load_artifact(&state, artifact_id).await?;
+    let artifact = load_artifact(&state, artifact_id).await?;
+    ensure_artifact_writer(&state, &principal, &artifact).await?;
+    // binding 决定评论默认去哪：先确认这条线程真的能收评论（否则 409
+    // `destination_unavailable`），不能把不可用线程写进去。
+    ensure_destination_thread(&state, &principal, &artifact, thread_id).await?;
     let artifact = state
         .stores
         .artifact
@@ -645,7 +689,8 @@ pub async fn delete_binding(
     AxumPath(raw): AxumPath<String>,
 ) -> Result<Json<ArtifactView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
-    load_artifact(&state, artifact_id).await?;
+    let artifact = load_artifact(&state, artifact_id).await?;
+    ensure_artifact_writer(&state, &principal, &artifact).await?;
     let artifact = state.stores.artifact.set_binding(artifact_id, None).await?;
     Ok(Json(view(&state, &principal, artifact).await?))
 }
@@ -804,13 +849,20 @@ pub async fn create_comment(
     }
     // 锚点在**落库之前**校验：坏锚点不能留下半条评论（400 `invalid_anchor`）。
     let anchor = parse_anchor(body.anchor.as_ref())?;
-    let (delivery, thread_id) = parse_delivery(
-        &state,
-        &principal,
-        body.delivery.as_deref(),
-        body.thread_id.as_deref(),
-    )
-    .await?;
+    // 两个投递字段都没给 = "用默认目标"（issue #239）：binding，按偏好
+    // `creator` 的那条线程，或旧口径（不指定线程）。显式给任何一个就按显式
+    // 解析——单条评论覆盖默认目标。
+    let (delivery, thread_id) = if body.delivery.is_none() && body.thread_id.is_none() {
+        default_comment_delivery(&state, &principal, &artifact).await?
+    } else {
+        parse_delivery(
+            &state,
+            &principal,
+            body.delivery.as_deref(),
+            body.thread_id.as_deref(),
+        )
+        .await?
+    };
 
     let comment = state
         .stores
@@ -1022,21 +1074,194 @@ pub async fn mark_comment_read(
     })))
 }
 
-/// `GET /artifacts/{id}/destinations`
+/// `GET /artifacts/{id}/destinations?beside=<thread_id>`（issue #239）。
 ///
-/// v1 没有配置外部目标（批次 9 才有分发）：空列表 + `configured:false`。
+/// 默认目标按以下顺序解析：
+/// 1. 制品绑定的线程（binding）可用 → `bound`；
+/// 2. 否则读调用方的 `other_preference.artifact_comment_destination`：
+///    - `creator` → 生成该制品的 agent 线程可用 → `creator`；
+///    - `beside` → `?beside=` 那条对话可用 → `beside`；
+///    - `new` / 偏好对不上 / 目标不可用 → `new`（在该制品工作区新建）。
+///
+/// 线程"可用"= 属于调用方、未软删、且在该制品工作区或调用方 Home；不可用的
+/// 线程不泄露（`bound` / `beside` / `creator` 返回 null），也不参与默认。
 pub async fn list_destinations(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     AxumPath(raw): AxumPath<String>,
+    Query(query): Query<DestinationsQuery>,
 ) -> Result<Json<DestinationsView>, ArtifactError> {
     let artifact_id = parse_uuid(&raw, "artifact_id")?;
-    load_artifact(&state, artifact_id).await?;
+    let artifact = load_artifact(&state, artifact_id).await?;
+
+    let bound = match artifact.bound_thread_id {
+        Some(thread_id) => destination_thread(
+            &state,
+            &principal,
+            &artifact,
+            ThreadId::from_uuid(thread_id),
+        )
+        .await?
+        .filter(|thread| thread.usable),
+        None => None,
+    };
+    let beside = match query.beside.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let thread_id = raw
+                .parse::<ThreadId>()
+                .map_err(|_| ArtifactError::BadRequest("beside 不是合法 UUID".to_owned()))?;
+            destination_thread(&state, &principal, &artifact, thread_id)
+                .await?
+                .filter(|thread| thread.usable)
+        }
+        _ => None,
+    };
+    let creator = match artifact.origin_thread_id {
+        Some(thread_id) => destination_thread(
+            &state,
+            &principal,
+            &artifact,
+            ThreadId::from_uuid(thread_id),
+        )
+        .await?
+        .filter(|thread| thread.usable),
+        None => None,
+    };
+
+    let preference = destination_preference(&state, &principal.user_id).await;
+    let (rule, default_thread): (&'static str, Option<DestinationThreadView>) =
+        if let Some(thread) = bound.clone() {
+            ("bound", Some(thread))
+        } else {
+            match preference {
+                DestinationPreference::Creator => match (creator.clone(), beside.clone()) {
+                    (Some(thread), _) => ("creator", Some(thread)),
+                    (None, Some(thread)) => ("beside", Some(thread)),
+                    (None, None) => ("new", None),
+                },
+                DestinationPreference::Beside => match beside.clone() {
+                    Some(thread) => ("beside", Some(thread)),
+                    None => ("new", None),
+                },
+                DestinationPreference::New => ("new", None),
+            }
+        };
+
+    // 候选列表：默认目标在前，其余可用目标去重（旧契约的 `destinations` 键）。
+    let mut destinations: Vec<DestinationThreadView> = Vec::new();
+    for thread in [
+        default_thread.clone(),
+        bound.clone(),
+        beside.clone(),
+        creator.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !destinations
+            .iter()
+            .any(|existing| existing.thread_id == thread.thread_id)
+        {
+            destinations.push(thread);
+        }
+    }
+    let configured = !destinations.is_empty();
+    let workspace_id = default_thread
+        .as_ref()
+        .map_or(artifact.workspace_id, |thread| thread.workspace_id);
+    let default = DefaultDestinationView {
+        rule: if default_thread.is_some() {
+            rule
+        } else {
+            "new"
+        },
+        thread: default_thread,
+        workspace_id,
+    };
+
     Ok(Json(DestinationsView {
         artifact_id,
-        configured: false,
-        destinations: Vec::new(),
+        configured,
+        destinations,
+        default,
+        bound,
+        beside,
+        creator,
     }))
+}
+
+/// `artifact_comment_destination` 的三个取值（前端 `CommentDestination`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestinationPreference {
+    Beside,
+    Creator,
+    New,
+}
+
+/// 读调用方的评论目标偏好。缺省 / 非法值一律按 `beside`（与前端
+/// `readCommentDestination` 同一口径）；偏好读失败不拦目的地接口，降级为
+/// `beside` 并记一条 warn——设置是"锦上添花"，不该让文件面板打不开。
+async fn destination_preference(state: &AppState, user_id: &str) -> DestinationPreference {
+    let preferences = match state.stores.user.get_preferences(user_id).await {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            tracing::warn!(%user_id, error = %err, "读取评论目标偏好失败，按 beside 处理");
+            serde_json::Value::Null
+        }
+    };
+    let raw = preferences
+        .pointer("/other_preference/artifact_comment_destination")
+        .and_then(serde_json::Value::as_str);
+    match raw {
+        Some("creator") => DestinationPreference::Creator,
+        Some("new") => DestinationPreference::New,
+        _ => DestinationPreference::Beside,
+    }
+}
+
+/// 解析一条线程作为评论目标。
+///
+/// 返回 `None` = 不存在 / 已软删 / 不是调用方的（不泄露存在性）。
+async fn destination_thread(
+    state: &AppState,
+    principal: &Principal,
+    artifact: &Artifact,
+    thread_id: ThreadId,
+) -> Result<Option<DestinationThreadView>, ArtifactError> {
+    let Some(thread) = state.stores.thread.load_thread(thread_id).await? else {
+        return Ok(None);
+    };
+    if state.stores.thread.deleted(thread_id).await? {
+        return Ok(None);
+    }
+    if state.stores.thread.owner(thread_id).await?.as_deref() != Some(principal.user_id.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(
+        destination_thread_view(state, principal, artifact, &thread).await?,
+    ))
+}
+
+/// 线程视图：`usable` / `home` 的判定在这里（不查归属——调用方负责）。
+async fn destination_thread_view(
+    state: &AppState,
+    principal: &Principal,
+    artifact: &Artifact,
+    thread: &Thread,
+) -> Result<DestinationThreadView, ArtifactError> {
+    let workspace = state.stores.workspace.get(thread.workspace_id).await?;
+    let home = workspace.is_some_and(|workspace| {
+        workspace.owner_id == principal.user_id
+            && crate::bot_resolver::is_home_workspace(&workspace)
+    });
+    let usable = thread.workspace_id.as_uuid() == artifact.workspace_id || home;
+    Ok(DestinationThreadView {
+        thread_id: thread.id.as_uuid(),
+        title: thread.title.clone(),
+        workspace_id: thread.workspace_id.as_uuid(),
+        usable,
+        home,
+    })
 }
 
 /// 授权有效期：默认 1 小时，最小 1 分钟、最大 30 天。
@@ -1239,6 +1464,58 @@ pub async fn list_queued_comments(
     }))
 }
 
+/// 写 binding 前的校验：线程必须存在、属于调用方、未软删，并且可用作评论目标。
+///
+/// 不存在 / 别人的 / 已删 → 404 `thread_not_found`（不泄露存在性）；存在但不在
+/// 该制品工作区、也不在调用方 Home → 409 `destination_unavailable`。
+async fn ensure_destination_thread(
+    state: &AppState,
+    principal: &Principal,
+    artifact: &Artifact,
+    thread_id: ThreadId,
+) -> Result<(), ArtifactError> {
+    let view = destination_thread(state, principal, artifact, thread_id)
+        .await?
+        .ok_or(ArtifactError::ThreadNotFound)?;
+    if !view.usable {
+        return Err(ArtifactError::DestinationUnavailable);
+    }
+    Ok(())
+}
+
+/// `POST /comments` 省略 `delivery` / `thread_id` 时的默认目标（issue #239）。
+///
+/// 优先 binding；否则按调用方偏好 `creator`（生成该制品的线程）排队。`beside`
+/// 无法在 create 请求里表达（前端把选中线程放在显式的 `thread_id` 里），所以
+/// 这一支落到旧口径（不写线程，发送时按 binding 领取）。偏好 `new` 同理。
+async fn default_comment_delivery(
+    state: &AppState,
+    principal: &Principal,
+    artifact: &Artifact,
+) -> Result<(CommentDelivery, Option<ThreadId>), ArtifactError> {
+    if let Some(thread_id) = artifact.bound_thread_id {
+        let thread_id = ThreadId::from_uuid(thread_id);
+        if destination_thread(state, principal, artifact, thread_id)
+            .await?
+            .is_some_and(|thread| thread.usable)
+        {
+            return Ok((CommentDelivery::Queued, Some(thread_id)));
+        }
+    }
+    if destination_preference(state, &principal.user_id).await == DestinationPreference::Creator
+        && let Some(thread_id) = artifact.origin_thread_id
+    {
+        let thread_id = ThreadId::from_uuid(thread_id);
+        if destination_thread(state, principal, artifact, thread_id)
+            .await?
+            .is_some_and(|thread| thread.usable)
+        {
+            return Ok((CommentDelivery::Queued, Some(thread_id)));
+        }
+    }
+    Ok((CommentDelivery::Queued, None))
+}
+
 /// 写评论前的归属校验：这条评论要落在**调用方自己的工作区**的制品上。
 ///
 /// 为什么放在评论写侧而不是锚点校验里：评论正文会进模型上下文（排队投递），
@@ -1423,7 +1700,7 @@ pub async fn publish_workspace_artifact(
 ) -> Result<Response, ArtifactError> {
     let workspace = workspace_for(&state, &principal, &raw).await?;
     let view = publish_workspace_path(
-        &state, &principal, &workspace, &body.path, body.title, body.label, None,
+        &state, &principal, &workspace, &body.path, body.title, body.label, None, None,
     )
     .await?;
     let location = format!("/api/v1/artifacts/{}", view.id);
@@ -1442,7 +1719,9 @@ pub async fn publish_workspace_artifact(
 /// 之后统一走 [`publish_artifact`]（快照 / 版本 / 分享码只有一份实现）。
 ///
 /// `name` 只在新建制品时使用（省略 = 路径最后一段）；已有制品保留原名，
-/// 与"发布不重命名"的语义一致。
+/// 与"发布不重命名"的语义一致。`origin_thread_id` 是 "生成该制品的 agent 线程"
+/// （issue #239 的 `creator` 目的地）：HTTP 工作区发布没有线程上下文传 `None`；
+/// 已有记录没有来源时补写一次，**不改写**更早的来源。
 pub(crate) async fn publish_workspace_path(
     state: &AppState,
     principal: &Principal,
@@ -1451,6 +1730,7 @@ pub(crate) async fn publish_workspace_path(
     title: Option<String>,
     label: Option<String>,
     name: Option<&str>,
+    origin_thread_id: Option<ThreadId>,
 ) -> Result<ArtifactView, ArtifactError> {
     let path = normalize_relative(raw_path)?;
 
@@ -1462,7 +1742,16 @@ pub(crate) async fn publish_workspace_path(
         .into_iter()
         .find(|artifact| artifact.path == path);
     let artifact = if let Some(artifact) = existing {
-        artifact
+        match origin_thread_id {
+            Some(thread_id) if artifact.origin_thread_id.is_none() => {
+                state
+                    .stores
+                    .artifact
+                    .set_origin_thread(artifact.id, thread_id)
+                    .await?
+            }
+            _ => artifact,
+        }
     } else {
         let name = name
             .map(str::trim)
@@ -1479,6 +1768,7 @@ pub(crate) async fn publish_workspace_path(
             title,
             label,
             keep_updated: true,
+            origin_thread_id: origin_thread_id.map(|thread_id| thread_id.as_uuid()),
         };
         state.stores.artifact.create(artifact).await?
     };

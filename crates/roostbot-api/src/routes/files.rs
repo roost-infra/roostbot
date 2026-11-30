@@ -560,9 +560,7 @@ async fn read_context(
             return Err(ApiError::forbidden_with(json!({ "code": "grant_invalid" })));
         }
         // 授权由主人签发：读写文件系统时用主人身份组挂载点（只读接口，不会写）。
-        let principal = Principal {
-            user_id: workspace.owner_id.clone(),
-        };
+        let principal = Principal::new(workspace.owner_id.clone());
         return Ok((workspace, principal));
     }
 

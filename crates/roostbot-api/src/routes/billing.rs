@@ -20,7 +20,6 @@
 //! 月度用量与发票仍在 Console，本服务不重建。
 
 use axum::Json;
-use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Method, header};
 use axum::response::{IntoResponse, Response};
@@ -31,7 +30,7 @@ use serde_json::Number;
 use crate::auth::Principal;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
-use roostbot_billing::{BillingClientError, ConsoleClient, ValidateResponse, decode_secret};
+use roostbot_billing::{ConsoleClient, ConsoleError, ValidateRequest, ValidateResponse};
 
 pub const ROUTES: &[Route] = &[route(Method::GET, "/api/v1/billing/roost", || {
     get(roost_billing)
@@ -79,62 +78,58 @@ impl RoostBilling {
     }
 
     fn from_validate(validate: ValidateResponse) -> Self {
-        let plan = validate.plan_name().map(str::to_owned);
-        let quota = validate.quota.unwrap_or_default();
+        let plan = (!validate.plan_display_name.trim().is_empty())
+            .then(|| validate.plan_display_name.clone());
+        let quota = validate.quota;
+        let number = |value: Option<f64>| value.and_then(Number::from_f64);
         Self {
             enabled: true,
             available: true,
             plan,
-            access_tier: validate.access_tier,
-            remaining_credits: quota.remaining_credits,
-            credit_limit: quota.credit_limit,
-            used_credits: quota.used_credits,
-            allowed: quota.allowed,
+            access_tier: Some(validate.access_tier),
+            remaining_credits: number(quota.remaining_credits),
+            credit_limit: number(quota.credit_limit),
+            used_credits: number(quota.used_credits),
+            allowed: Some(quota.allowed),
         }
     }
 }
 
 /// `GET /api/v1/billing/roost`
-pub async fn roost_billing(State(state): State<AppState>, principal: Principal) -> Response {
-    let Some(base) = state.integrations.console_base_url.as_deref() else {
+pub async fn roost_billing(State(_state): State<AppState>, principal: Principal) -> Response {
+    let client = match ConsoleClient::from_env() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(error = %err, "Console 配置不完整；计费按 available:false 返回");
+            return Json(RoostBilling::unavailable()).into_response();
+        }
+    };
+    if !client.is_configured() {
         return Json(RoostBilling::disabled()).into_response();
-    };
-    let Some(service) = state.integrations.console_service.as_ref() else {
-        tracing::warn!(
-            "Console 基地址已配置但缺少 ROOSTBOT_CONSOLE_SERVICE_SECRET；计费按 available:false 返回"
-        );
-        return Json(RoostBilling::unavailable()).into_response();
-    };
-    let Some(secret) = decode_secret(service.secret_base64()) else {
-        tracing::warn!("Console 服务密钥不是合法 base64；计费按 available:false 返回");
-        return Json(RoostBilling::unavailable()).into_response();
-    };
+    }
 
-    let client = ConsoleClient::new(base, service.name(), secret);
-    match client.validate_user(&principal.user_id).await {
+    match client
+        .validate(&principal.user_id, &ValidateRequest::chat())
+        .await
+    {
         Ok(validate) => Json(RoostBilling::from_validate(validate)).into_response(),
-        Err(BillingClientError::Status {
+        Err(ConsoleError::Http {
             status,
-            content_type,
-            retry_after,
             body,
+            retry_after,
         }) => {
-            // 上游的回答（401/429/5xx）原样返回：前端按 Retry-After 退避。
-            let mut response = Response::new(Body::from(body));
-            *response.status_mut() = status;
-            if let Some(content_type) = content_type {
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, content_type);
-            }
+            let mut response =
+                (status, Json(serde_json::json!({ "detail": { "code": body.code(), "message": body.message() } }))).into_response();
             if let Some(retry_after) = retry_after {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, retry_after);
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_str(&retry_after.as_secs().to_string())
+                        .expect("Retry-After 是合法头值"),
+                );
             }
             response
         }
-        Err(BillingClientError::Unconfigured) => Json(RoostBilling::disabled()).into_response(),
+        Err(ConsoleError::Unconfigured) => Json(RoostBilling::disabled()).into_response(),
         Err(err) => {
             tracing::warn!(error = %err, "Console validate 不可用；返回 available:false");
             Json(RoostBilling::unavailable()).into_response()

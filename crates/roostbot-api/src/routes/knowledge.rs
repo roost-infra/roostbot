@@ -716,9 +716,7 @@ mod tests {
 
     async fn fixture(note: Option<(&str, &str)>) -> AppState {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: USER.to_owned(),
-        };
+        let principal = Principal::new(USER);
         let workspace: Workspace = ensure_home_workspace(&state, &principal)
             .await
             .expect("home 工作区");

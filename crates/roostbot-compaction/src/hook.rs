@@ -13,12 +13,13 @@ use roostbot_agent::compression::{
     CompactionHeader, CompactionStrategy, CompressionReport, ContextCompression,
 };
 use roostbot_agent::message::{Message, Role, summary_message};
+use roostbot_agent::model::Usage;
 use roostbot_telemetry::Telemetry;
 use tracing::Instrument;
 
 use crate::{
-    CompactionMode, CompactionRequest, Compactor, TokenBudget, compact_to_budget,
-    estimate_messages_tokens,
+    CompactionMode, CompactionOutcome, CompactionRequest, Compactor, TokenBudget,
+    compact_to_budget, estimate_messages_tokens,
 };
 
 /// 摘要调用超时。60s 足够一次正常摘要，又不会让用户盯着"卡住"的回合。
@@ -138,7 +139,7 @@ impl<C: Compactor> CompressionHook<C> {
             .iter()
             .rposition(|message| message.role == Role::User)
         else {
-            return self.budget_fallback(messages, tokens_before);
+            return self.budget_fallback(messages, tokens_before, None);
         };
 
         // 开头的 system 消息（若中间件插过）属于平台配置，不是历史，摘要不能吞掉它。
@@ -162,13 +163,18 @@ impl<C: Compactor> CompressionHook<C> {
                 target_tokens: summary_target(&self.budget),
                 mode: CompactionMode::Inline,
             };
+            // 摘要调用一旦真的发出去，token 就已经花了：即使摘要最后没被采用
+            // （塞不进预算 / 超时前已返回），也要把 provider 上报的用量带进账本。
+            let mut summary_usage: Option<Usage> = None;
             match tokio::time::timeout(self.timeout, self.compactor.compact(request)).await {
                 Ok(Ok(outcome)) => {
+                    let CompactionOutcome { summary, usage, .. } = outcome;
+                    summary_usage = usage;
                     // 摘要 + 当前回合原文。只有真能塞进 usable 才接受；
                     // 塞不进就当作"摘要没成功"，继续走预算兜底（结果只会更小）。
                     let mut candidate = Vec::with_capacity(messages.len() - split + 2);
                     candidate.extend(messages[..leading_system].iter().cloned());
-                    candidate.push(summary_message(outcome.summary.clone()));
+                    candidate.push(summary_message(summary.clone()));
                     candidate.extend(messages[split..].iter().cloned());
                     let tokens_after = estimate_messages_tokens(&candidate);
                     if tokens_after <= self.budget.trigger_tokens() {
@@ -189,7 +195,8 @@ impl<C: Compactor> CompressionHook<C> {
                             tokens_before,
                             tokens_after,
                             dropped_turns,
-                            summary: Some(outcome.summary),
+                            summary: Some(summary),
+                            usage: summary_usage,
                         });
                     }
                     tracing::warn!(
@@ -208,18 +215,23 @@ impl<C: Compactor> CompressionHook<C> {
                     );
                 }
             }
+            return self.budget_fallback(messages, tokens_before, summary_usage);
         }
 
-        self.budget_fallback(messages, tokens_before)
+        self.budget_fallback(messages, tokens_before, None)
     }
 }
 
 impl<C: Compactor> CompressionHook<C> {
     /// 兜底：纯函数，不碰模型。规则见 [`crate::compact_to_budget`]。
+    ///
+    /// `model_call_usage` 是**已经发生**的摘要调用用量（摘要被拒 / 没用上时
+    /// 仍要计入账本，否则 token 花了却没人看见）。
     fn budget_fallback(
         &self,
         messages: &mut Vec<Message>,
         tokens_before: u32,
+        model_call_usage: Option<Usage>,
     ) -> Option<CompressionReport> {
         let result = compact_to_budget(std::mem::take(messages), &self.budget);
         let dropped_turns = u32_from_usize(result.dropped_turns);
@@ -227,6 +239,15 @@ impl<C: Compactor> CompressionHook<C> {
         if dropped_turns == 0 {
             // 一条都没丢（例如只有一个巨大 turn）：不报"压缩过了"，否则用户会被
             // 反复告知"已经压缩"却看不到任何变化。下一次估算仍然超预算，但无可再压。
+            //
+            // 这条路径无法把已经发生的摘要用量带回去（账本只有 `Some` 才被引擎
+            // 记录）：保留告警，别让少算变成静默事实（issue #229）。
+            if model_call_usage.is_some() {
+                tracing::warn!(
+                    tokens_before,
+                    "摘要调用已消耗 token，但预算兜底没有可丢弃的历史，账本无法记录这次用量"
+                );
+            }
             return None;
         }
         tracing::info!(
@@ -242,6 +263,7 @@ impl<C: Compactor> CompressionHook<C> {
             tokens_after: result.estimated_tokens_after,
             dropped_turns,
             summary: None,
+            usage: model_call_usage,
         })
     }
 }
@@ -309,6 +331,12 @@ mod tests {
                 Behavior::Summary(text) => Ok(CompactionOutcome {
                     summary: text.to_owned(),
                     replaced: 1,
+                    // issue #229：摘要调用也要带 provider 用量回账本。
+                    usage: Some(Usage {
+                        input_tokens: 42,
+                        output_tokens: 7,
+                        ..Usage::default()
+                    }),
                 }),
                 Behavior::Fail => Err(CompactionError::Unavailable("401".to_owned())),
                 Behavior::Slow => {
@@ -316,6 +344,7 @@ mod tests {
                     Ok(CompactionOutcome {
                         summary: "迟到的摘要".to_owned(),
                         replaced: 1,
+                        usage: None,
                     })
                 }
             }
@@ -361,6 +390,15 @@ mod tests {
         assert_eq!(report.strategy, CompactionStrategy::Summary);
         assert_eq!(report.dropped_turns, 2);
         assert_eq!(report.summary.as_deref(), Some("旧历史摘要"));
+        assert_eq!(
+            report.usage,
+            Some(Usage {
+                input_tokens: 42,
+                output_tokens: 7,
+                ..Usage::default()
+            }),
+            "摘要调用的 provider 用量必须回传（issue #229）"
+        );
         assert_eq!(messages.len(), 2, "摘要 + 当前回合原文");
         assert!(
             messages[0]
@@ -418,6 +456,7 @@ mod tests {
             Ok(CompactionOutcome {
                 summary: "旧历史摘要".to_owned(),
                 replaced: 1,
+                usage: None,
             })
         }
     }

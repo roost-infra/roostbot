@@ -27,4 +27,4 @@ pub use integrations::{
 pub use page::{Cursor, Page, PageRequest};
 pub use settings::{Env, IntegrationSettings, ProviderSettings, Settings};
 pub use subagent::{CheckpointWrite, SubAgentCheckpoint, SubAgentReport};
-pub use usage::Usage;
+pub use usage::{ModelUsage, Usage};

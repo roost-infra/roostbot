@@ -4,10 +4,13 @@
 //! 2 条**身份自举**接口：
 //!
 //! - `POST /api/v1/users`：ensure 语义（存在 200 / 新建 201），
-//!   请求体只接受 `display_name` / `avatar_url`；**`plan_tier`、`created_at`、`id`
-//!   一律不接受**（DTO 里没有这些字段，多余字段被忽略而不是"顺便改掉"）。
+//!   请求体接受资料字段 `display_name`（`name` 别名）/ `avatar_url` / `email` /
+//!   `timezone` / `locale` / `onboarding_completed` / `personalization_completed`；
+//!   **`plan_tier`、`created_at`、`id` 一律不接受**（DTO 里没有这些字段，
+//!   多余字段被忽略而不是"顺便改掉"）。
 //! - `POST /api/v1/auth/sync`：以 auth 的 `sub`（= [`Principal::user_id`]）为准做
-//!   幂等 upsert；两次调用只留一行，套餐等级只由内部接口（订阅 webhook）改。
+//!   幂等 upsert；资料字段**只补缺**，不覆盖用户在 Settings 里的显式选择。
+//!   两次调用只留一行，套餐等级只由内部接口（订阅 webhook）改。
 //!
 //! 剩下的 15 条（持仓 / 自选股 / 事件流 / 头像 / 偏好重置）在
 //! [`crate::routes::user_center`]。
@@ -79,16 +82,19 @@ pub fn module() -> Module {
 /// 前端 `User.user_id` / `name` 是必填，后端旧键是 `id` / `display_name`；这里
 /// **加别名而不删旧键**（旧客户端仍读 `id`）。其余字段：
 ///
-/// - `email`：v1 没有存过邮箱（认证层不发），诚实 `null`；
+/// - `email`：`PUT /users/me` / `auth/sync` 写入 `other_preference.email`；
+///   认证层没给过就是 `null`（诚实空值，不编造）；
 /// - `locale`：preferences `other_preference.locale`（兼容顶层同名键），
 ///   没有就是 `"en"`；
 /// - `timezone`：同一来源，没有就是 `null`；
 /// - `has_api_key`：`user_api_keys` 非空；
 /// - `has_oauth_token`：订阅 OAuth（`oauth:codex|grok|claude` 的 connected /
 ///   needs_reauth）或 MCP 第三方 OAuth 有 token；
-/// - `onboarding_completed`：preferences `other_preference.onboarding` 里的
-///   dsalpha 完成标记（v1 没有自己的 onboarding 流程，缺省 false）；
-/// - `personalization_completed`：前端定义为"有自己的 key"，即 `has_api_key`。
+/// - `onboarding_completed`：显式存储的 `other_preference.onboarding_completed`
+///   优先；没有显式值时兼容 dsalpha 的 `other_preference.onboarding` 完成标记；
+/// - `personalization_completed`：显式存储的
+///   `other_preference.personalization_completed` 优先；没有显式值时兼容旧语义
+///   （"有自己的 key" = `has_api_key`），避免存量用户被重置为未完成。
 async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiError> {
     let preferences = state.stores.user.get_preferences(&user.id).await?;
     let has_api_key = !state.stores.user.list_api_keys(&user.id).await?.is_empty();
@@ -116,14 +122,17 @@ async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiErro
         // dsalpha `User` 的必填标识与别名。
         "user_id": user.id,
         "name": user.display_name,
-        // 没有数据来源的字段：诚实 null，不是编一个值。
-        "email": Value::Null,
+        // 用户与 auth 都没提供过时才是空值：诚实 null，不是编一个值。
+        "email": preference_text(&preferences, "email"),
         "timezone": preference_text(&preferences, "timezone"),
         "locale": preference_text(&preferences, "locale").unwrap_or("en"),
         "has_api_key": has_api_key,
         "has_oauth_token": has_oauth_token,
-        "personalization_completed": has_api_key,
-        "onboarding_completed": onboarding_completed(&preferences),
+        // 显式值优先；缺省回退旧推导，兼容没有新字段的存量数据。
+        "personalization_completed": preference_bool(&preferences, "personalization_completed")
+            .unwrap_or(has_api_key),
+        "onboarding_completed": preference_bool(&preferences, "onboarding_completed")
+            .unwrap_or_else(|| onboarding_completed(&preferences)),
     }))
 }
 
@@ -141,6 +150,16 @@ pub(crate) fn preference_text<'a>(preferences: &'a Value, key: &str) -> Option<&
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
+}
+
+/// preferences 里的一个布尔设置：取值语义与 [`preference_text`] 一致
+/// （`other_preference.<key>` 优先，顶层同名键兜底）。
+fn preference_bool(preferences: &Value, key: &str) -> Option<bool> {
+    preferences
+        .get("other_preference")
+        .and_then(|other| other.get(key))
+        .or_else(|| preferences.get(key))
+        .and_then(Value::as_bool)
 }
 
 /// dsalpha 的 onboarding 完成标记。v1 没有自己的 onboarding 流程，这里只认
@@ -235,18 +254,53 @@ pub async fn get_me(
     Ok(Json(user_json(&state, &user).await?))
 }
 
+/// 资料请求体：`PUT /users/me`、`POST /users`、`POST /auth/sync` 共用。
+///
+/// **只有资料字段。** `plan_tier`（付费等级）、`created_at`、`id` 都不在结构体里：
+/// serde 默认忽略未知字段，所以客户端传了也只会被丢弃 —— 这是"敏感字段不接受"
+/// 的实现方式（不是靠 handler 里逐个检查）。
+///
+/// 省略或 `null` = 不修改。`name` 是前端 AccountPanel 发来的字段名，作为
+/// `display_name` 的别名接受（响应里本来就有 `name` 别名）。
 #[derive(Debug, Default, Deserialize)]
-pub struct UpdateProfileBody {
-    /// 省略或 `null` = 不修改。空字符串非法。
-    #[serde(default)]
+pub struct ProfileBody {
+    #[serde(default, alias = "name")]
     pub display_name: Option<String>,
-    /// 省略或 `null` = 不修改。必须是 http(s) URL。
     #[serde(default)]
     pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub onboarding_completed: Option<bool>,
+    #[serde(default)]
+    pub personalization_completed: Option<bool>,
 }
 
-/// 资料字段的唯一校验点：`PUT /me`、`POST /users`、`POST /auth/sync` 共用，
-/// 避免三条入口各写一份"多长算太长"。
+/// 两个身份入口沿用旧名字，避免调用点 / 文档里的 DTO 名忽然消失。
+pub type UpdateProfileBody = ProfileBody;
+pub type EnsureUserBody = ProfileBody;
+
+/// 通过校验后的资料 patch。所有 `None` 都表示"这个字段不动"。
+#[derive(Debug, Default)]
+struct ProfilePatch {
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+    email: Option<String>,
+    timezone: Option<String>,
+    locale: Option<String>,
+    onboarding_completed: Option<bool>,
+    personalization_completed: Option<bool>,
+}
+
+/// 支持的语言列表与前端 `SUPPORTED_LOCALES` 对齐；`en` / `zh` 是
+/// `GET /users/me` 的历史默认值与存量数据，一并接受。
+const SUPPORTED_LOCALES: &[&str] = &["en", "en-US", "zh", "zh-CN"];
+
+/// 资料字段的唯一校验点：三条入口共用，避免各写一份"多长算太长"。
 fn normalize_display_name(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -273,64 +327,204 @@ fn normalize_avatar_url(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_owned())
 }
 
+/// 邮箱只做边界校验，不尝试完整 RFC 5322（那需要新依赖，也不会让投递更可靠）。
+/// 认证层拿到的邮箱同样过这里，避免把上游的脏值直接回显。
+fn normalize_email(raw: &str) -> Result<String, ApiError> {
+    let email = raw.trim();
+    let invalid = || ApiError::BadRequest("email 格式不合法".to_owned());
+    if email.is_empty() || email.len() > 254 {
+        return Err(invalid());
+    }
+    let mut parts = email.split('@');
+    let local = parts.next().unwrap_or_default();
+    let domain = parts.next().unwrap_or_default();
+    if parts.next().is_some()
+        || local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+/=?^_`{|}~.-".contains(ch))
+    {
+        return Err(invalid());
+    }
+    if domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || !domain
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.')
+        || domain
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+    {
+        return Err(invalid());
+    }
+    Ok(email.to_owned())
+}
+
+/// IANA 时区：`chrono-tz` 是现有依赖（会话时区段已经在用），解析成功即可。
+fn normalize_timezone(raw: &str) -> Result<String, ApiError> {
+    let timezone = raw.trim();
+    if timezone.is_empty() || timezone.parse::<chrono_tz::Tz>().is_err() {
+        return Err(ApiError::BadRequest(
+            "timezone 必须是 IANA 时区（如 Asia/Shanghai）".to_owned(),
+        ));
+    }
+    Ok(timezone.to_owned())
+}
+
+fn normalize_locale(raw: &str) -> Result<String, ApiError> {
+    let locale = raw.trim();
+    if !SUPPORTED_LOCALES.contains(&locale) {
+        return Err(ApiError::BadRequest(format!(
+            "locale 必须是 {} 之一",
+            SUPPORTED_LOCALES.join(" / ")
+        )));
+    }
+    Ok(locale.to_owned())
+}
+
+impl ProfileBody {
+    fn validate(&self) -> Result<ProfilePatch, ApiError> {
+        Ok(ProfilePatch {
+            display_name: self
+                .display_name
+                .as_deref()
+                .map(normalize_display_name)
+                .transpose()?,
+            avatar_url: self
+                .avatar_url
+                .as_deref()
+                .map(normalize_avatar_url)
+                .transpose()?,
+            email: self.email.as_deref().map(normalize_email).transpose()?,
+            timezone: self
+                .timezone
+                .as_deref()
+                .map(normalize_timezone)
+                .transpose()?,
+            locale: self.locale.as_deref().map(normalize_locale).transpose()?,
+            onboarding_completed: self.onboarding_completed,
+            personalization_completed: self.personalization_completed,
+        })
+    }
+}
+
+/// 资料里落在 preferences 的部分。沿用既有形状 `other_preference.<key>`：
+/// `GET /users/me` 与会话 system 的时区段读的是同一份数据。
+///
+/// 不列化进 `users` 表：这五个字段没有唯一索引 / 外键需求，JSONB 已经是它们的
+/// 既定归宿；新增列只会让三条写入口多一次迁移协调。
+fn profile_preference_patch(patch: &ProfilePatch) -> Option<Value> {
+    let mut other = serde_json::Map::new();
+    let mut put_text = |key: &str, value: &Option<String>| {
+        if let Some(value) = value {
+            other.insert(key.to_owned(), Value::String(value.clone()));
+        }
+    };
+    put_text("email", &patch.email);
+    put_text("timezone", &patch.timezone);
+    put_text("locale", &patch.locale);
+    if let Some(value) = patch.onboarding_completed {
+        other.insert("onboarding_completed".to_owned(), Value::Bool(value));
+    }
+    if let Some(value) = patch.personalization_completed {
+        other.insert("personalization_completed".to_owned(), Value::Bool(value));
+    }
+    (!other.is_empty()).then(|| json!({ "other_preference": other }))
+}
+
+/// 写一个资料 patch：`users` 列与 preferences 各自只写有值的字段。
+async fn apply_profile_patch(
+    state: &AppState,
+    user_id: &str,
+    patch: &ProfilePatch,
+) -> Result<(), ApiError> {
+    if patch.display_name.is_some() || patch.avatar_url.is_some() {
+        state
+            .stores
+            .user
+            .update_profile(
+                user_id,
+                patch.display_name.as_deref(),
+                patch.avatar_url.as_deref(),
+            )
+            .await?;
+    }
+    if let Some(preferences) = profile_preference_patch(patch) {
+        state
+            .stores
+            .user
+            .merge_preferences(user_id, &preferences)
+            .await?;
+    }
+    Ok(())
+}
+
+/// auth/sync 用：只填空缺，不覆盖用户已经显式设置的值。
+///
+/// auth 每次登录都会带 `email` 与浏览器探测出的 `timezone`，直接写会让
+/// Settings 里的选择在下次登录时被冲掉。因此逐字段判断"当前是否已有值"：
+/// 已有值（包括旧数据里的 dsalpha onboarding 标记）就丢弃本次提供的值。
+fn fill_missing_profile(
+    provided: ProfilePatch,
+    user: &UserRecord,
+    preferences: &Value,
+) -> ProfilePatch {
+    fn keep(provided: Option<String>, present: bool) -> Option<String> {
+        if present { None } else { provided }
+    }
+    ProfilePatch {
+        display_name: keep(provided.display_name, user.display_name.is_some()),
+        avatar_url: keep(provided.avatar_url, user.avatar_url.is_some()),
+        email: keep(
+            provided.email,
+            preference_text(preferences, "email").is_some(),
+        ),
+        timezone: keep(
+            provided.timezone,
+            preference_text(preferences, "timezone").is_some(),
+        ),
+        locale: keep(
+            provided.locale,
+            preference_text(preferences, "locale").is_some(),
+        ),
+        onboarding_completed: if preference_bool(preferences, "onboarding_completed").is_some()
+            || onboarding_completed(preferences)
+        {
+            None
+        } else {
+            provided.onboarding_completed
+        },
+        personalization_completed: if preference_bool(preferences, "personalization_completed")
+            .is_some()
+        {
+            None
+        } else {
+            provided.personalization_completed
+        },
+    }
+}
+
 /// `PUT /api/v1/users/me` —— 部分更新资料；用户不存在时先建。
 pub async fn put_me(
     State(state): State<AppState>,
     principal: Principal,
     Json(body): Json<UpdateProfileBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let display_name = body
-        .display_name
-        .as_deref()
-        .map(normalize_display_name)
-        .transpose()?;
-    let avatar_url = body
-        .avatar_url
-        .as_deref()
-        .map(normalize_avatar_url)
-        .transpose()?;
-
+    let patch = body.validate()?;
     state.stores.user.get_or_create(&principal.user_id).await?;
-    let user = state
-        .stores
-        .user
-        .update_profile(
-            &principal.user_id,
-            display_name.as_deref(),
-            avatar_url.as_deref(),
-        )
-        .await?;
+    apply_profile_patch(&state, &principal.user_id, &patch).await?;
+    let user = state.stores.user.get_or_create(&principal.user_id).await?;
     Ok(Json(user_json(&state, &user).await?))
 }
 
 // ---------------------------------------------------------------- 身份自举
-
-/// `POST /api/v1/users` 与 `POST /api/v1/auth/sync` 的请求体。
-///
-/// **只有两个允许客户端写的字段。** `plan_tier`（付费等级）、`created_at`、
-/// `id` 都不在结构体里：serde 默认忽略未知字段，所以客户端传了也只会被丢弃
-/// —— 这是"敏感字段不接受"的实现方式（不是靠 handler 里逐个检查）。
-#[derive(Debug, Default, Deserialize)]
-pub struct EnsureUserBody {
-    #[serde(default)]
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub avatar_url: Option<String>,
-}
-
-/// 解析请求体里允许的两个字段（其余忽略）。
-fn ensure_fields(body: &EnsureUserBody) -> Result<(Option<String>, Option<String>), ApiError> {
-    Ok((
-        body.display_name
-            .as_deref()
-            .map(normalize_display_name)
-            .transpose()?,
-        body.avatar_url
-            .as_deref()
-            .map(normalize_avatar_url)
-            .transpose()?,
-    ))
-}
 
 /// `POST /api/v1/users` —— **ensure** 语义。
 ///
@@ -344,35 +538,14 @@ pub async fn ensure_user(
     principal: Principal,
     Json(body): Json<EnsureUserBody>,
 ) -> Result<Response, ApiError> {
-    let (display_name, avatar_url) = ensure_fields(&body)?;
-
-    if let Some(existing) = state.stores.user.get(&principal.user_id).await? {
-        let user = if display_name.is_some() || avatar_url.is_some() {
-            state
-                .stores
-                .user
-                .update_profile(
-                    &principal.user_id,
-                    display_name.as_deref(),
-                    avatar_url.as_deref(),
-                )
-                .await?
-        } else {
-            existing
-        };
+    let patch = body.validate()?;
+    let existed = state.stores.user.get(&principal.user_id).await?.is_some();
+    state.stores.user.get_or_create(&principal.user_id).await?;
+    apply_profile_patch(&state, &principal.user_id, &patch).await?;
+    let user = state.stores.user.get_or_create(&principal.user_id).await?;
+    if existed {
         return Ok((StatusCode::OK, Json(user_json(&state, &user).await?)).into_response());
     }
-
-    state.stores.user.get_or_create(&principal.user_id).await?;
-    let user = state
-        .stores
-        .user
-        .update_profile(
-            &principal.user_id,
-            display_name.as_deref(),
-            avatar_url.as_deref(),
-        )
-        .await?;
     // `users/me` 是这条 ensure 之后的稳定读取位置。
     Ok(crate::routes::user_center::created(
         "/api/v1/users/me",
@@ -385,29 +558,26 @@ pub async fn ensure_user(
 /// **以 auth 的 `sub` 为准**：`user_id` 唯一来源是 [`Principal`]（JWT 的 `sub`），
 /// 请求体里的 `sub` / `plan_tier` / `created_at` 一律忽略。两次调用只留一行，
 /// 套餐等级只由内部接口（`UserStore::set_plan_tier`，订阅 webhook）改。
+///
+/// 与 `PUT /me` 的差别：auth/sync 是**补缺**，不是覆盖。登录时浏览器探测的
+/// timezone / auth 侧的 email 只在用户还没有值时落库，Settings 的选择优先。
 pub async fn auth_sync(
     State(state): State<AppState>,
     principal: Principal,
     Json(body): Json<EnsureUserBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let (display_name, avatar_url) = ensure_fields(&body)?;
+    let provided = body.validate()?;
 
     let created = state.stores.user.get(&principal.user_id).await?.is_none();
     let user = state.stores.user.get_or_create(&principal.user_id).await?;
-    // 幂等：没带字段时就原样返回（不刷新 `updated_at` 以外的任何东西）。
-    let user = if display_name.is_some() || avatar_url.is_some() {
-        state
-            .stores
-            .user
-            .update_profile(
-                &principal.user_id,
-                display_name.as_deref(),
-                avatar_url.as_deref(),
-            )
-            .await?
-    } else {
-        user
-    };
+    let preferences = state
+        .stores
+        .user
+        .get_preferences(&principal.user_id)
+        .await?;
+    let patch = fill_missing_profile(provided, &user, &preferences);
+    apply_profile_patch(&state, &principal.user_id, &patch).await?;
+    let user = state.stores.user.get_or_create(&principal.user_id).await?;
     tracing::info!(
         user = %principal.user_id,
         created,
@@ -419,30 +589,39 @@ pub async fn auth_sync(
 // ---------------------------------------------------------------- 偏好
 
 /// `GET /api/v1/users/me/preferences` —— 新用户返回 `{}`（不是 404）。
+///
+/// 派生计数（`other_preference.user_data_counts`）是服务端内部状态，由
+/// [`crate::investing_profile::refresh_profile`] 维护，不进偏好契约的回显。
 pub async fn get_preferences(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        state
-            .stores
-            .user
-            .get_preferences(&principal.user_id)
-            .await?,
-    ))
+    let preferences = state
+        .stores
+        .user
+        .get_preferences(&principal.user_id)
+        .await?;
+    Ok(Json(crate::investing_profile::without_managed_counts(
+        preferences,
+    )))
 }
 
-/// `PUT /api/v1/users/me/preferences` —— **整对象替换**，返回落库后的对象。
+/// `PUT /api/v1/users/me/preferences` —— **合并写入**，返回落库后的对象。
 ///
 /// 两个**严格布尔**键（P2 用户级永久允许）在这里校验：
 /// `auto_approve_delegate` / `auto_approve_workspace_create`。值不是 JSON bool
 /// 时回 400，不猜用户意图（字符串 `"yes"`、数字 `1` 都不当 true）。
 /// 其它键原样透传（偏好是开放对象，未知键不属于本层）。
+///
+/// 写完刷新 `.agents/user/profile/*` 与 prompt 计数（issue #236）：失败只
+/// `WARN`，不回滚也不拦请求——DB 是真相，文件是派生物。
 pub async fn put_preferences(
     State(state): State<AppState>,
     principal: Principal,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    // 派生计数只由服务端写：客户端带了这个键也不认。
+    let payload = crate::investing_profile::without_managed_counts(payload);
     if !payload.is_object() {
         return Err(ApiError::BadRequest(
             "preferences 必须是 JSON 对象".to_owned(),
@@ -487,7 +666,11 @@ pub async fn put_preferences(
         .user
         .merge_preferences(&principal.user_id, &payload)
         .await?;
-    Ok(Json(merged))
+    // 文件与计数都是派生物：刷新失败只 WARN，请求照常成功。
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
+    Ok(Json(crate::investing_profile::without_managed_counts(
+        merged,
+    )))
 }
 
 // ---------------------------------------------------------------- API keys
@@ -665,9 +848,7 @@ mod preference_tests {
     #[tokio::test]
     async fn preference_patch_merges_instead_of_replacing() {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: "user-alice".to_owned(),
-        };
+        let principal = Principal::new("user-alice");
         let _ = put_preferences(
             State(state.clone()),
             principal.clone(),
@@ -693,13 +874,72 @@ mod preference_tests {
         assert_eq!(stored["theme"], "dark");
     }
 
+    /// issue #236：派生计数落库供会话 system 渲染，但不进 HTTP 偏好契约。
+    #[tokio::test]
+    async fn managed_user_data_counts_are_stored_but_not_echoed() {
+        let state = AppState::builder(settings(), None).build();
+        let principal = Principal::new("user-alice");
+
+        // 空数据也写一份 0:0 计数（覆盖"以前有、现在删空"的旧值）。
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"theme": "dark"})),
+        )
+        .await
+        .expect("写偏好");
+        assert_eq!(saved, json!({"theme": "dark"}), "派生计数不回显");
+
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回");
+        assert_eq!(
+            stored["other_preference"]["user_data_counts"]["portfolio_count"],
+            0
+        );
+        assert_eq!(
+            stored["other_preference"]["user_data_counts"]["watchlist_summary"],
+            "0:0"
+        );
+
+        // 客户端不能写这个内部键（带了也被服务端覆盖 / 剥掉）。
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({
+                "other_preference": {
+                    "user_data_counts": { "portfolio_count": 99 }
+                }
+            })),
+        )
+        .await
+        .expect("写偏好");
+        assert_eq!(saved, json!({"theme": "dark"}), "客户端不能注入内部计数");
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回");
+        assert_eq!(
+            stored["other_preference"]["user_data_counts"]["portfolio_count"], 0,
+            "内部计数以服务端计算值为准"
+        );
+
+        let Json(fetched) = get_preferences(State(state), principal)
+            .await
+            .expect("GET 偏好");
+        assert_eq!(fetched, json!({"theme": "dark"}), "GET 同样不暴露内部键");
+    }
+
     /// P2：两个永久允许键必须是**严格布尔**；字符串 "yes" → 400，不猜。
     #[tokio::test]
     async fn preference_values_must_be_booleans() {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: "user-alice".to_owned(),
-        };
+        let principal = Principal::new("user-alice");
 
         let err = put_preferences(
             State(state.clone()),

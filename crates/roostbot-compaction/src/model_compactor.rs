@@ -112,7 +112,13 @@ impl Compactor for ModelCompactor {
         if summary.is_empty() {
             return Err(CompactionError::Empty);
         }
-        Ok(CompactionOutcome { summary, replaced })
+        // issue #229：摘要调用的 usage 不能丢——它和主调用同价，漏记就是少算。
+        // 这里只搬运 provider 上报的原值，模型身份由引擎按主模型接线。
+        Ok(CompactionOutcome {
+            summary,
+            replaced,
+            usage: Some(response.usage),
+        })
     }
 }
 
@@ -121,7 +127,7 @@ mod tests {
     use std::sync::Mutex;
 
     use roostbot_agent::message::{Message, Role};
-    use roostbot_agent::model::{Model, ModelError, ModelResponse};
+    use roostbot_agent::model::{Model, ModelError, ModelResponse, Usage};
     use roostbot_agent::tool::ToolSpec;
 
     use super::*;
@@ -157,6 +163,11 @@ mod tests {
                 .push(request.clone());
             Ok(ModelResponse {
                 text: Some("摘要正文".to_owned()),
+                usage: Usage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..Usage::default()
+                },
                 ..ModelResponse::default()
             })
         }
@@ -200,6 +211,15 @@ mod tests {
             .expect("摘要应成功");
         assert_eq!(outcome.summary, "摘要正文");
         assert_eq!(outcome.replaced, 2, "替换的是被压缩段原文");
+        // issue #229：摘要调用的 usage 必须原样带出（否则计价会少算这次调用）。
+        assert_eq!(
+            outcome.usage,
+            Some(Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                ..Usage::default()
+            })
+        );
 
         let sent = model.requests().pop().expect("应有一次摘要请求");
         assert_eq!(sent.system, expected_system, "system 字段必须原样透传");

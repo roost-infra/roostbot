@@ -1,4 +1,4 @@
-# ADR 0038：套餐 / 用量以 Console validate 为准（#234）
+# ADR 0041：套餐 / 用量以 Console validate 为准（#234）
 
 - 状态：待合入
 - 日期：2026-11-30

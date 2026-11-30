@@ -64,6 +64,11 @@ pub struct Artifact {
     pub keep_updated: bool,
     pub latest_seq: i32,
     pub bound_thread_id: Option<Uuid>,
+    /// 生成该制品的 agent 线程（issue #239 的 `creator` 评论目标）。
+    ///
+    /// `None` = 来源未知：工作区 HTTP 发布没有线程上下文，或记录来自迁移之前。
+    /// 解析目的地时不猜，直接退到 beside / new。
+    pub origin_thread_id: Option<Uuid>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -78,6 +83,8 @@ pub struct NewArtifact {
     pub title: Option<String>,
     pub label: Option<String>,
     pub keep_updated: bool,
+    /// 建记录的那条 agent 线程；`None` = 不记录来源。
+    pub origin_thread_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -263,6 +270,16 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
         artifact_id: Uuid,
         thread_id: Option<ThreadId>,
     ) -> Result<Artifact, StoreError>;
+    /// 记下生成制品的 agent 线程（issue #239 的 `creator` 目的地）。
+    ///
+    /// **只在还没有来源时写**（`origin_thread_id is null`）：第一个看到它的
+    /// 线程是事实，后到的发布不应该改写历史。已有来源 / 记录不存在都不算错误，
+    /// 调用方按"保持原值"处理（返回更新后的制品，便于同一响应回读）。
+    async fn set_origin_thread(
+        &self,
+        artifact_id: Uuid,
+        thread_id: ThreadId,
+    ) -> Result<Artifact, StoreError>;
     /// 设置/清空分享码。`Some` 时刷新 `shared_at`；`None` 时两者一起清空。
     async fn set_share(
         &self,
@@ -351,6 +368,25 @@ pub trait ArtifactStore: Send + Sync + std::fmt::Debug {
         thread_id: ThreadId,
         user_id: &str,
         limit: usize,
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError>;
+
+    /// 领走调用方**点名**的评论（"立即发送"，issue #239）：只取 `comment_ids`
+    /// 里、作者是 `user_id`、未软删、且 `delivery` 还是 `queued` / `note` 的评论，
+    /// **同一个存储动作里**置成 `Sent` 并给 `user_id` 记已读（与排队领取一致，
+    /// `Sent` 时 `thread_id` 清空）。
+    ///
+    /// 目标线程由 API 层校验（必须是调用方自己的），存储层只认"谁写的"——评论
+    /// 正文会进模型上下文，能点名别人写在别人制品上的评论，等于绕过制品写权限
+    /// 往对话里塞话。`note` 也允许：前端的"立即发送"就是这样，先以 `note` 落一条
+    /// 评论，再用这条 send 把它投出去。
+    ///
+    /// 返回形状与 [`Self::deliver_queued_comments`] 相同（评论、制品路径、追问），
+    /// 顺序按创建时间升序；不在 `comment_ids` 里的、属于别人的、已删的、已经
+    /// `sent` 的都不返回（不静默改写状态）。
+    async fn deliver_comments(
+        &self,
+        user_id: &str,
+        comment_ids: &[Uuid],
     ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError>;
 
     // ------------------------------------------------------------ 批次 4b

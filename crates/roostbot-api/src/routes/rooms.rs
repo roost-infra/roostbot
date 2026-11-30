@@ -934,6 +934,7 @@ pub async fn post_message(
                 known_skills,
                 // 排队的文件评论只在线程发送时领走并注入。
                 comments: Vec::new(),
+                comment_reading: None,
                 model,
                 context_window,
                 // 房间的发送者是这一轮的成员 bot：它的工具面 / 审批档 / 记忆范围
@@ -946,8 +947,9 @@ pub async fn post_message(
                 source: roostbot_telemetry::RunSource::Room,
                 provider,
                 model_key: key,
-                fallbacks,
                 // 房间回合永远不是子代理（没有父线程、不走角色预设）。
+                usage_source: None,
+                fallbacks,
                 role: None,
             },
         ),

@@ -204,9 +204,7 @@ mod tests {
     ) -> Result<Value, ApiError> {
         let response = list_chart_annotations(
             State(state.clone()),
-            Principal {
-                user_id: user.to_owned(),
-            },
+            Principal::new(user),
             Path(workspace_id.to_string()),
             Query(ListQuery {
                 symbol: symbol.map(str::to_owned),

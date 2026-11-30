@@ -1,4 +1,4 @@
-//! bot 仓储（迁移 `0010_bots.sql` + `0021_bot_identity.sql`）。
+//! bot 仓储（迁移 `0010_bots.sql` + `0021_bot_identity.sql` + `0057_bot_versions.sql`）。
 //!
 //! 并发原语：
 //! - `bots_name_per_user` 部分唯一索引（`deleted_at is null and role = 'analyst'`）
@@ -11,6 +11,10 @@
 //! JSONB 列（avatar / skills / tools_allow / tools_deny / memory_scopes）在这一层
 //! 用 `serde_json::Value` 透传：校验与默认值在领域层（`roostbot-store`）做，
 //! 仓储不猜语义。
+//!
+//! 编辑审计（`bot_versions`）：`update_tx` 与 `insert_versions_tx` 必须由**同一个**
+//! 事务调用——先 `lock_for_update` 读到当前行，调用方 diff 出真实变化的字段，再
+//! update + 写行；拆开就可能在并发 PATCH 下写出与行内容不符的审计。
 
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -48,6 +52,36 @@ const BOT_COLUMNS: &str = "id, user_id, workspace_id, name, role, runtime, perso
                            memory_scopes, status, primary_thread_id, created_by, \
                            to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at, \
                            to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as updated_at";
+
+/// 一次 bot 身份字段变更的审计行（迁移 `0057_bot_versions.sql`）。
+#[derive(Debug, Clone, FromRow)]
+pub struct BotVersionRow {
+    pub id: Uuid,
+    pub bot_id: Uuid,
+    /// 变化的字段名（`persona` / `model` / `approval` …）。
+    pub field: String,
+    /// 该字段的新值：文本/枚举是 JSON 字符串，jsonb 列原样，清空可空列是 JSON null。
+    pub value: serde_json::Value,
+    /// 谁改的：用户 `user_id` / `system`。
+    pub actor: String,
+    /// RFC 3339（SQL 里 `::text`）。
+    pub created_at: String,
+}
+
+/// 待写入的一条审计行；`id` 由调用方生成，`created_at` 是取得行锁后读到的时间
+/// （同一次修改的多行共用这一个值，见 [`BotRepo::clock_after_lock`]）。
+#[derive(Debug, Clone)]
+pub struct NewBotVersionRow {
+    pub id: Uuid,
+    pub bot_id: Uuid,
+    pub field: String,
+    pub value: serde_json::Value,
+    pub actor: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+const BOT_VERSION_COLUMNS: &str = "id, bot_id, field, value, actor, \
+    to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created_at";
 
 /// 可编辑字段的 SQL 片段（create 与 update 共用一份，避免两处漂移）。
 const BOT_WRITE_COLUMNS: &str = "id, user_id, workspace_id, name, role, runtime, persona, avatar, \
@@ -186,8 +220,29 @@ impl BotRepo {
         .await
     }
 
-    /// 整体覆写可编辑字段；不存在或已软删时返回 `None`。
-    pub async fn update(pool: &PgPool, bot: &BotRow) -> Result<Option<BotRow>, sqlx::Error> {
+    /// 事务内读当前行并加行锁：审计 diff 必须对**当前**值算，不能对调用方早先
+    /// 读到的快照算——否则并发 PATCH 会各写一份"变了"的审计。
+    ///
+    /// `for update` 与 [`Self::update_tx`] 同一个事务；行不存在 / 已软删返回 `None`。
+    pub async fn lock_for_update(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        bot_id: Uuid,
+    ) -> Result<Option<BotRow>, sqlx::Error> {
+        sqlx::query_as::<_, BotRow>(&format!(
+            "select {BOT_COLUMNS} from bots where id = $1 and deleted_at is null for update"
+        ))
+        .bind(bot_id)
+        .fetch_optional(&mut **tx)
+        .await
+    }
+
+    /// 在调用方的事务里整体覆写可编辑字段；不存在或已软删时返回 `None`。
+    ///
+    /// 与 [`Self::insert_versions_tx`] 必须同事务：行的改与审计的写一起成立。
+    pub async fn update_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        bot: &BotRow,
+    ) -> Result<Option<BotRow>, sqlx::Error> {
         sqlx::query_as::<_, BotRow>(&format!(
             "update bots set name = $2, role = $3, runtime = $4, persona = $5, avatar = $6, \
                  provider = $7, model = $8, skills = $9, tools_allow = $10, tools_deny = $11, \
@@ -210,7 +265,66 @@ impl BotRepo {
         .bind(&bot.memory_scopes)
         .bind(&bot.status)
         .bind(bot.primary_thread_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
+        .await
+    }
+
+    /// 在调用方的事务里写审计行；空切片是 no-op（同值 PATCH 不写）。
+    ///
+    /// 逐行 insert 而不是多值拼 SQL：一次更新最多 14 行，可读性优先。
+    /// `created_at` 由调用方显式传入（取得行锁之后的 `clock_timestamp()`，见
+    /// [`Self::clock_after_lock`]），不用事务时间 `now()`：并发 PATCH 的事务开始
+    /// 顺序与提交顺序可能相反，事务时间会把审计排成错误的历史顺序。
+    pub async fn insert_versions_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        versions: &[NewBotVersionRow],
+    ) -> Result<(), sqlx::Error> {
+        for version in versions {
+            sqlx::query(
+                "insert into bot_versions (id, bot_id, field, value, actor, created_at) \
+                 values ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(version.id)
+            .bind(version.bot_id)
+            .bind(&version.field)
+            .bind(&version.value)
+            .bind(&version.actor)
+            .bind(version.created_at)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// 事务内读**当前**时钟（`clock_timestamp()`，不是事务开始时的 `now()`）。
+    ///
+    /// 审计时间必须在 [`Self::lock_for_update`] **之后**取：行锁决定提交顺序，
+    /// 事务开始时间不保证这个顺序。
+    pub async fn clock_after_lock(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<chrono::DateTime<chrono::Utc>, sqlx::Error> {
+        sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await
+    }
+
+    /// 某 bot 的编辑审计，新的在前（`created_at, id` 都进排序，结果确定）。
+    ///
+    /// bot 软删后行仍在（审计保留）；调用方自己决定 bot 不可读时要不要追问版本。
+    /// `order by` 里的 `created_at` 必须用**表限定名**：`BOT_VERSION_COLUMNS` 把
+    /// `to_char(...)` 也起名为 `created_at`，不带限定会排到格式化文本（用不上索引）。
+    pub async fn list_versions(
+        pool: &PgPool,
+        bot_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<BotVersionRow>, sqlx::Error> {
+        sqlx::query_as::<_, BotVersionRow>(&format!(
+            "select {BOT_VERSION_COLUMNS} from bot_versions where bot_id = $1 \
+             order by bot_versions.created_at desc, bot_versions.id desc limit $2"
+        ))
+        .bind(bot_id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(pool)
         .await
     }
 

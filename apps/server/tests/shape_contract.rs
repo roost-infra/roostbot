@@ -505,6 +505,7 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "artifact-versions",
         "artifact-comments",
         "artifact-workspace-lookup",
+        "artifact-destinations",
         "mcp-workspace-servers",
         "mcp-tools",
         "mcp-import",
@@ -1428,7 +1429,7 @@ async fn users_me_derives_dsalpha_fields() {
     assert_eq!(
         body["email"],
         Value::Null,
-        "email 仍然没有来源（不编造）: {body}"
+        "本次只写了 locale/timezone，没写 email，回显 null（不编造）: {body}"
     );
     // 整个响应仍满足前端 User 形状。
     assert_fixture("users-me", &body);
@@ -1500,8 +1501,9 @@ async fn workspace_files_response_matches_fixture() {
         "列 docs 时 files 要带 docs/ 前缀: {body}"
     );
 
-    // 空数据路径：新工作区没有文件，键都在且是空数组（`.agents` 挂载目录是
-    // dir，不会进 files）。
+    // 空数据路径：新工作区**自己的**文件为空，但 `.agents/**` 是虚拟挂载点
+    // （平台技能、用户 profile 等）。#249 起 `GET /files` 默认递归列举，挂载点
+    // 里的文件也会按路径出现在 `files` 里——断言只要求没有非 `.agents` 的项。
     let empty = Harness::new();
     let empty_workspace = empty.home_workspace().await;
     let (status, body) = empty
@@ -1512,7 +1514,16 @@ async fn workspace_files_response_matches_fixture() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["files"], json!([]), "{body}");
+    assert!(
+        body["files"]
+            .as_array()
+            .expect("files 必须是数组")
+            .iter()
+            .all(|file| file
+                .as_str()
+                .is_some_and(|path| path.starts_with(".agents/"))),
+        "新工作区只应有 `.agents/**` 挂载点文件: {body}"
+    );
     assert_fixture("workspace-files", &body);
 }
 
@@ -1676,6 +1687,25 @@ async fn artifacts_responses_match_fixtures() {
     assert!(body.is_object(), "版本列表必须是对象信封: {body}");
     assert_eq!(body["versions"].as_array().map(Vec::len), Some(1), "{body}");
     assert_fixture("artifact-versions", &body);
+
+    // issue #239：目标解析不再恒空。这条制品没有 binding / creator / beside，
+    // 所以 configured=false、default.rule=new，但全部键必须在。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/artifacts/{artifact_id}/destinations"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], false, "{body}");
+    assert_eq!(body["default"]["rule"], "new", "{body}");
+    assert_eq!(
+        body["default"]["workspace_id"],
+        workspace_id.as_str(),
+        "没有目标时新建位置 = 制品工作区: {body}"
+    );
+    assert_fixture("artifact-destinations", &body);
 
     let (status, created) = harness
         .send(

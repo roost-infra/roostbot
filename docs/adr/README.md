@@ -38,7 +38,9 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0035 | 订单只读账本 / 券商目录开关 / SEC 文档代理（#201） | `agent/remote-201-mx1xgdxi` / #201 | 待合入 |
 | 0036 | 每日市场洞察按用户缓存 + 数据库幂等键（#202） | `agent/remote-202-mx1xgg7h` | 待合入 |
 | 0037 | 对话分叉 / 回溯（fork / rewind）（#195） | `agent/remote-195-mx1xgdtg` | 待合入 |
-| 0038 | 套餐 / 用量以 Console validate 为准（#234） | `agent/remote-234-mx33js0w` | 待合入 |
+| 0038 | bot 编辑审计（`bot_versions`）与 system bot 只读（#240） | `agent/bots-edit-audit-4811b07303e7` | 待合入 |
+| 0039 | artifact 评论目标（destinations）与立即发送（#239） | `agent/artifact-destinations-b4f3b3c4ba27` | 待合入 |
+| 0041 | 套餐 / 用量以 Console validate 为准（#234） | `agent/remote-234-mx33js0w` | 待合入 |
 
 
 
