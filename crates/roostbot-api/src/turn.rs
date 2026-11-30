@@ -592,6 +592,8 @@ pub async fn start_turn_with_source(
             source,
             provider: turn_model.provider,
             model_key: turn_model.key,
+            // issue #229：子代理线程的模型用量带来源，普通线程不带。
+            usage_source: is_subagent_thread.then(|| "subagent".to_owned()),
             fallbacks,
             role,
         },

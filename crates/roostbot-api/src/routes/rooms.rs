@@ -946,8 +946,9 @@ pub async fn post_message(
                 source: roostbot_telemetry::RunSource::Room,
                 provider,
                 model_key: key,
-                fallbacks,
                 // 房间回合永远不是子代理（没有父线程、不走角色预设）。
+                usage_source: None,
+                fallbacks,
                 role: None,
             },
         ),

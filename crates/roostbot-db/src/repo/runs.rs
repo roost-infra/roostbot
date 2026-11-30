@@ -86,7 +86,8 @@ pub struct Run {
     pub error: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
-    /// 回合用量对象（`roostbot_core::Usage` 的 JSON 形状，含缓存读/写）。
+    /// 回合用量对象（`roostbot_core::Usage` 的 JSON 形状，含缓存读/写与
+    /// issue #229 的逐模型 `model_usage[]`；旧行没有该字段也能读）。
     pub usage: Option<serde_json::Value>,
     /// 这个 run 是一次 retry 时，被重试的 turn（issue #122，迁移 `0048`）。
     ///
@@ -133,7 +134,8 @@ pub fn interrupted_item(turn_id: TurnId, message: &str) -> Item {
 ///
 /// 单列一个函数，是为了让"缓存字段一定在里面"这件事可测：
 /// `Usage` 的序列化字段就是线上 `turn_completed.usage` 与 `GET /v1/runs/{id}.usage`
-/// 的字段，两处必须同源。
+/// 的字段，两处必须同源。issue #229 的 `model_usage[]` 是 `Usage` 的字段，
+/// 因此随同一份 JSON 持久化（空列表不序列化，旧行形状不变）。
 #[must_use]
 pub fn usage_json(usage: &Usage) -> serde_json::Value {
     serde_json::to_value(usage).unwrap_or(serde_json::Value::Null)
