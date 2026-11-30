@@ -1540,7 +1540,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         }
         // 终态落库要带用量：PG 写进 `runs.usage`，`GET /v1/runs/{id}` 原样透出
         // （含缓存读/写）。失败路径没有可信用量，传 `None`。
-        let usage = result.as_ref().ok().map(|outcome| outcome.usage().clone());
+        let mut usage = result.as_ref().ok().map(|outcome| outcome.usage().clone());
 
         // 关闭写入端并等写任务排空，再写终态：顺序反过来会让 GET 看到半截历史。
         drop(sink);
@@ -1559,6 +1559,16 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Ok(EngineOutcome::Parked { .. }) => TurnStatus::Interrupted,
             Err(_) => TurnStatus::Failed,
         };
+        // issue #229：父 run 收口前把本回合派生的、已结束子代理的逐模型用量归集
+        // 进来。只在**终态**（completed / failed / cancelled）做：`interrupted`
+        // 的 park / 审批中断后面还会续跑，提前归集会让同一批调用出现在多个 run 上。
+        if matches!(
+            status,
+            TurnStatus::Completed | TurnStatus::Cancelled | TurnStatus::Failed
+        ) && let Some(usage) = usage.as_mut()
+        {
+            crate::subagent_usage::merge_subagent_usage(&state, thread_id, turn_id, usage).await;
+        }
         if let Err(err) = store
             .append(
                 thread_id,
@@ -1860,11 +1870,15 @@ mod tests {
 
     use async_trait::async_trait;
     use roostbot_agent::message::ToolCall;
-    use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
+    use roostbot_agent::model::{
+        Model, ModelError, ModelRequest, ModelResponse, ModelUsage, Usage,
+    };
     use roostbot_core::{Env, Settings};
     use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
     use roostbot_protocol::{Thread, Turn, TurnStatus};
-    use roostbot_store::{ApprovalMode, BotStatus, MemoryThreadStore, NewSkill};
+    use roostbot_store::{
+        ApprovalMode, BotStatus, MemoryThreadStore, NewSkill, NewSubAgent, SubAgentStatus,
+    };
 
     use super::*;
 
@@ -2223,6 +2237,164 @@ mod tests {
             serde_json::to_value(&requests[1].tools).unwrap()
         );
         assert_eq!(requests[0].system, requests[1].system);
+    }
+
+    /// issue #229：父 run 收口时把已结束子代理的逐模型用量并入父 run 的
+    /// `runs.usage`（来源标记保持 `subagent`），聚合值与逐模型求和一致。
+    #[tokio::test]
+    async fn subagent_model_usage_is_merged_into_the_parent_run() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+
+        let workspace_id = WorkspaceId::now();
+        let parent_thread = ThreadId::now();
+        let parent_turn = TurnId::now();
+        let parent_run = RunId::now();
+        let child_thread = ThreadId::now();
+        let child_turn = TurnId::now();
+        let child_run = RunId::now();
+        let thread = |id: ThreadId, parent: Option<ThreadId>| Thread {
+            id,
+            workspace_id,
+            title: None,
+            parent_thread_id: parent,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        };
+        store
+            .create(thread(parent_thread, None), "user-a")
+            .await
+            .expect("建父线程");
+        store
+            .create(thread(child_thread, Some(parent_thread)), "user-a")
+            .await
+            .expect("建子线程");
+
+        // 子代理已经在父回合结束前收口：用量落在子线程自己的 run 上。
+        store
+            .append(
+                child_thread,
+                ThreadEvent::TurnFinished {
+                    run_id: child_run,
+                    turn_id: child_turn,
+                    status: TurnStatus::Completed,
+                    usage: Some(Usage {
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        model_usage: vec![ModelUsage {
+                            call_id: Some("call-subagent".to_owned()),
+                            model: "deepseek-chat".to_owned(),
+                            provider: Some("deepseek".to_owned()),
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            source: Some("subagent".to_owned()),
+                            ..ModelUsage::default()
+                        }],
+                        ..Usage::default()
+                    }),
+                },
+            )
+            .await
+            .expect("写子 run 用量");
+        state
+            .stores
+            .subagent
+            .register(
+                NewSubAgent {
+                    name: "sa-test0001",
+                    thread_id: child_thread,
+                    parent_thread_id: parent_thread,
+                    user_id: "user-a",
+                    parent_turn_id: parent_turn,
+                    depth: 1,
+                    role: None,
+                    run_id: child_run,
+                    turn_id: child_turn,
+                },
+                3,
+            )
+            .await
+            .expect("登记子代理");
+        state
+            .stores
+            .subagent
+            .finish("sa-test0001", SubAgentStatus::Completed, Some("done"))
+            .await
+            .expect("子代理终态");
+
+        let turn = Turn {
+            id: parent_turn,
+            thread_id: parent_thread,
+            run_id: parent_run,
+            index: 1,
+            status: TurnStatus::Running,
+        };
+        persist_turn_start(&state, parent_thread, parent_run, turn, None)
+            .await
+            .expect("落父回合");
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("父回合完成".to_owned()),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+            ..ModelResponse::default()
+        }]));
+        spawn_run(
+            &state,
+            RunStart {
+                thread_id: parent_thread,
+                workspace_id: None,
+                run_id: parent_run,
+                turn_id: parent_turn,
+                history: Vec::new(),
+                prompt: Some("交给子代理".to_owned()),
+                prompt_images: Vec::new(),
+                resume: Vec::new(),
+                skills: Vec::new(),
+                known_skills: None,
+                comments: Vec::new(),
+                model,
+                context_window: 128_000,
+                bot: None,
+                vault_file: None,
+                grant: None,
+                source: roostbot_telemetry::RunSource::Thread,
+                provider: "test".to_owned(),
+                model_key: "test-model".to_owned(),
+                usage_source: None,
+                fallbacks: Vec::new(),
+                role: None,
+            },
+        );
+        wait_finished(&store, parent_thread).await;
+
+        let facts = store
+            .usage_facts(parent_thread)
+            .await
+            .expect("读父线程用量");
+        let parent_usage = facts
+            .usages
+            .iter()
+            .flatten()
+            .next()
+            .expect("父 run 必须有用量");
+        assert_eq!(parent_usage.input_tokens, 110, "10 自己的 + 100 子代理");
+        assert_eq!(parent_usage.output_tokens, 25);
+        let merged = parent_usage
+            .model_usage
+            .iter()
+            .find(|entry| entry.source.as_deref() == Some("subagent"))
+            .expect("父 run 的 model_usage 必须含子代理条目");
+        assert_eq!(merged.call_id.as_deref(), Some("call-subagent"));
+        assert!(
+            parent_usage.model_usage_is_consistent(),
+            "逐模型求和必须等于聚合值: {parent_usage:?}"
+        );
     }
 
     /// 线程里**会话级** system 的正文（按写入顺序）。

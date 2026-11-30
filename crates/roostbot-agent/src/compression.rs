@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::message::Message;
+use crate::model::Usage;
 use crate::tool::ToolSpec;
 
 /// 这次压缩用了哪种策略。
@@ -54,6 +55,11 @@ pub struct CompressionReport {
     /// `ItemKind::Compaction.summary_item_id` 指向它——用户因此既看得到
     /// "压缩发生了"，也看得到"被压成了什么"。
     pub summary: Option<String>,
+    /// 本次压缩**实际发生**的摘要模型调用用量（issue #229）。
+    ///
+    /// 摘要也是一次真实模型调用，引擎会把它单列成一条 `model_usage` 并计入
+    /// 回合聚合用量。`None` = 没有调模型（预算压缩）或没拿到 provider 用量。
+    pub usage: Option<Usage>,
 }
 
 /// 上下文压缩钩子。引擎在**每步组装请求前**调用一次。

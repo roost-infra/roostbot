@@ -378,6 +378,7 @@ impl ContextCompression for CountingCompression {
             tokens_after: before.saturating_sub(1),
             dropped_turns: 1,
             summary: None,
+            usage: None,
         })
     }
 }

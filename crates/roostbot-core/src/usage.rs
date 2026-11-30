@@ -58,6 +58,10 @@ pub struct Usage {
     /// 每个成功响应记一条，**不按模型合并**：降级链上主模型与候选各自的
     /// token 分别落在各自的条目里，Console 才能按模型分别计价。空列表不序列化，
     /// 旧客户端 / 旧库看到的 JSON 形状不变。
+    ///
+    /// 子代理的调用在**父 run 收口时**归集进来（来源标记保持 `source =
+    /// "subagent"`），子 run 上仍保留同一批条目的原始副本；两个副本的
+    /// [`ModelUsage::call_id`] 相同，计价侧按它去重即可避免重复计价。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_usage: Vec<ModelUsage>,
 }
@@ -69,6 +73,12 @@ pub struct Usage {
 /// 估算条目（`estimated = true`）不能用于计费，沿用 [`Usage::billable`] 的规则。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsage {
+    /// 这次调用的稳定标识（UUID v7）。同一次调用被归集到父 run 时**保持同一个
+    /// 值**，计价侧按它去重，避免父 / 子 run 各记一次造成重复计价。
+    ///
+    /// 旧数据（本字段引入前）是 `None`：没有跨 run 的副本，天然不需要去重。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     /// 目录（`models.json`）里的 provider 名。未知时为 `None`（旧数据 / 测试装配）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -105,6 +115,8 @@ impl ModelUsage {
         byok: bool,
     ) -> Self {
         Self {
+            // 每次成功调用一个稳定 id：归集到父 run 的副本沿用这个值，计价侧据此去重。
+            call_id: Some(uuid::Uuid::now_v7().to_string()),
             provider,
             model: model.into(),
             input_tokens: usage.input_tokens,
@@ -207,6 +219,30 @@ impl Usage {
                 self.cache_read_tokens,
                 self.cache_write_tokens,
             )
+    }
+
+    /// 把**另一个 run** 的逐模型条目归集进本 run（issue #229 的子代理归集）。
+    ///
+    /// 只并条目与四个 token 计数：`steps` / `model_ms` / `model` / `fallbacks`
+    /// 是每个 run 自己的事实，混加会让"本回合跑了几步 / 实际服务模型"失真。
+    /// token 计数取**条目求和**而不是子 run 的顶层值，保证并入后
+    /// [`Usage::model_usage_is_consistent`] 仍然成立。
+    ///
+    /// 子 run 没有任何条目（旧数据 / 没有模型调用）时不并——顶层计数因此不会
+    /// 出现"多了 token 却没有对应条目"的破口。返回是否并入。
+    pub fn absorb_model_usage(&mut self, other: &Self) -> bool {
+        if other.model_usage.is_empty() {
+            return false;
+        }
+        let (input, output, cache_read, cache_write) = other.model_usage_sum();
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write);
+        // 条目原样搬过来：`call_id` / `source` 保持不变，计价侧既能把来源对上，
+        // 也能按 `call_id` 对父 / 子 run 的同一笔调用去重。
+        self.model_usage.extend(other.model_usage.iter().cloned());
+        true
     }
 
     pub fn add(&mut self, other: Self) {
@@ -463,6 +499,85 @@ mod tests {
         assert!(total.model_usage_is_consistent());
     }
 
+    /// issue #229：每次成功调用拿一个稳定且唯一 `call_id`，它是跨 run 去重的键。
+    #[test]
+    fn from_usage_assigns_a_unique_call_id() {
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+            ..Usage::default()
+        };
+        let first = ModelUsage::from_usage(&usage, "deepseek-chat", None, None, false);
+        let second = ModelUsage::from_usage(&usage, "deepseek-chat", None, None, false);
+        assert!(first.call_id.is_some(), "新条目必须有稳定标识");
+        assert_ne!(first.call_id, second.call_id, "两次调用不能撞 id");
+    }
+
+    /// issue #229：父 run 归集子代理条目时，token 与条目一起并入，且
+    /// `steps` / `model` 这类"每个 run 自己的事实"不被污染。
+    #[test]
+    fn absorb_model_usage_merges_entries_and_keeps_aggregate_consistent() {
+        let child_entry = ModelUsage {
+            call_id: Some("call-child".to_owned()),
+            provider: Some("deepseek".to_owned()),
+            model: "deepseek-chat".to_owned(),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 40,
+            cache_write_tokens: 2,
+            source: Some("subagent".to_owned()),
+            ..ModelUsage::default()
+        };
+        let child = Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 40,
+            cache_write_tokens: 2,
+            steps: 3,
+            model: Some("deepseek-chat".to_owned()),
+            model_usage: vec![child_entry.clone()],
+            ..Usage::default()
+        };
+        let mut parent = Usage {
+            input_tokens: 5,
+            output_tokens: 1,
+            steps: 1,
+            model: Some("deepseek-reasoner".to_owned()),
+            model_usage: vec![ModelUsage {
+                call_id: Some("call-parent".to_owned()),
+                model: "deepseek-reasoner".to_owned(),
+                input_tokens: 5,
+                output_tokens: 1,
+                ..ModelUsage::default()
+            }],
+            ..Usage::default()
+        };
+
+        assert!(parent.absorb_model_usage(&child));
+        assert_eq!(parent.input_tokens, 105);
+        assert_eq!(parent.output_tokens, 21);
+        assert_eq!(parent.cache_read_tokens, 40);
+        assert_eq!(parent.cache_write_tokens, 2);
+        assert_eq!(parent.steps, 1, "父 run 的步数不因子代理而变");
+        assert_eq!(
+            parent.model.as_deref(),
+            Some("deepseek-reasoner"),
+            "实际服务模型仍是父 run 自己的"
+        );
+        assert_eq!(parent.model_usage.len(), 2);
+        assert_eq!(parent.model_usage[1], child_entry, "调用身份与来源原样保留");
+        assert_eq!(parent.model_usage[1].call_id.as_deref(), Some("call-child"));
+        assert!(parent.model_usage_is_consistent());
+
+        // 没有条目的旧数据不并入：否则顶层 token 会多出来却没有对账条目。
+        let before = parent.clone();
+        assert!(!parent.absorb_model_usage(&Usage {
+            input_tokens: 999,
+            ..Usage::default()
+        }));
+        assert_eq!(parent, before);
+    }
+
     /// issue #229：估算条目按条不参与计费，且不影响顶层 `estimated` 的传播。
     #[test]
     fn estimated_model_usage_is_not_billable() {
@@ -501,6 +616,7 @@ mod tests {
         let fresh = Usage {
             input_tokens: 10,
             model_usage: vec![ModelUsage {
+                call_id: Some("call-229".to_owned()),
                 provider: Some("deepseek".to_owned()),
                 model: "deepseek-chat".to_owned(),
                 input_tokens: 10,
@@ -511,6 +627,7 @@ mod tests {
             ..Usage::default()
         };
         let json = serde_json::to_value(&fresh).expect("序列化");
+        assert_eq!(json["model_usage"][0]["call_id"], "call-229");
         assert_eq!(json["model_usage"][0]["provider"], "deepseek");
         assert_eq!(json["model_usage"][0]["source"], "subagent");
         assert_eq!(json["model_usage"][0]["byok"], true);

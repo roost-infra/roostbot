@@ -671,6 +671,20 @@ impl Engine {
                     compression_ran = true;
                     // 压缩后的消息才是本步真正发给模型的内容。
                     request.messages.clone_from(&ctx.messages);
+                    // issue #229：摘要调用也是一次真实模型调用，必须单独记一条
+                    // `model_usage` 并计入回合聚合值——否则按模型计价会漏掉它。
+                    // 摘要复用主模型句柄（T8b），身份按主模型接线。
+                    if let Some(summary_usage) = report.usage.clone() {
+                        let mut call = summary_usage;
+                        call.model_usage = vec![ModelUsage::from_usage(
+                            &call,
+                            self.primary_key(),
+                            self.primary_provider.clone(),
+                            self.usage_source.clone(),
+                            self.usage_byok,
+                        )];
+                        usage.add(call);
+                    }
                     if mid_turn {
                         compressed_mid_turn = true;
                         tracing::warn!(
@@ -1167,7 +1181,7 @@ impl Engine {
                     // 观测（issue #187）：本回合实际服务的模型 = 最后一步接住的那个。
                     usage.model = Some(key.clone());
                     // issue #229：把这次成功响应的身份带回主循环，按模型记账。
-                    streamed.model_key = key.clone();
+                    streamed.model_key.clone_from(key);
                     streamed.provider = candidate.provider.map(str::to_owned);
                     return Ok(streamed);
                 }
@@ -3240,6 +3254,12 @@ mod tests {
                 tokens_after: before.saturating_sub(1),
                 dropped_turns: 1,
                 summary: Some("旧历史摘要".to_owned()),
+                // 摘要调用也是模型调用：引擎必须把它记账（issue #229）。
+                usage: Some(Usage {
+                    input_tokens: 30,
+                    output_tokens: 6,
+                    ..Usage::default()
+                }),
             })
         }
     }
@@ -3261,7 +3281,21 @@ mod tests {
             &sink,
         );
 
-        engine.run(&mut ctx).await.expect("压缩不能让回合失败");
+        let outcome = engine.run(&mut ctx).await.expect("压缩不能让回合失败");
+
+        // issue #229：摘要调用是一次真实模型调用，必须单列一条并计入聚合值。
+        let usage = outcome.usage();
+        assert_eq!(usage.model_usage.len(), 2, "主调用 + 摘要调用各一条");
+        assert!(
+            usage
+                .model_usage
+                .iter()
+                .any(|entry| entry.input_tokens == 30 && entry.output_tokens == 6),
+            "摘要调用的 usage 必须落成独立条目: {:?}",
+            usage.model_usage
+        );
+        assert_eq!(usage.input_tokens, 40, "聚合值 = 主调用 10 + 摘要 30");
+        assert!(usage.model_usage_is_consistent());
 
         let requests = model.captured();
         assert_eq!(requests.len(), 1);
