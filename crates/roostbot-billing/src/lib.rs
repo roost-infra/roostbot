@@ -3,8 +3,8 @@
 //! Console 是钱包、订单与价格的唯一真相；本 crate 不建账本、不算钱、不存价格表，
 //! 只把产品侧的动作翻译成 Console 的 HTTP 契约：
 //!
-//! - [`ConsoleBillingClient`]：既有 `GET /api/v1/billing/roost` 的透明转发
-//!   （行为保持不变）；
+//! - [`ConsoleBillingClient`]：`GET /api/v1/billing/roost` 的透明转发——调用
+//!   Console 的 validate 接口（#234，状态码/响应体原样透传）；
 //! - [`ConsoleClient`]：服务间调用（HMAC）——`validate` / `capability` /
 //!   `acquire_lease` / `release_lease` / `resolve_org`。
 //!
@@ -49,9 +49,7 @@ pub use client::{
 };
 pub use config::{ConfigError, ConsoleConfig, SERVICE_NAME_ENV, SERVICE_SECRET_ENV, URL_ENV};
 pub use error::{ConsoleError, ConsoleErrorBody};
-pub use proxy::{
-    BillingClientError, ConsoleBillingClient, UPSTREAM_PATH, UPSTREAM_TIMEOUT, UpstreamResponse,
-};
+pub use proxy::{BillingClientError, ConsoleBillingClient, UPSTREAM_TIMEOUT, UpstreamResponse};
 pub use sign::{
     ConsoleSigner, NONCE_HEADER, SERVICE_HEADER, SIGNATURE_HEADER, SignedHeaders, TIMESTAMP_HEADER,
     USER_ID_HEADER, sha256_hex,

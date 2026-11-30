@@ -1387,10 +1387,12 @@ async fn content_desk_state_over_512_kb_is_a_413() {
 
 // ------------------------------------------------------------ 9. 计费转发
 
-/// 假 console：返回固定原始字节，记录被打了多少次。
+/// 假 console：返回固定原始字节，记录被打了多少次、打到哪个路径、带了什么 Bearer。
 #[derive(Clone)]
 struct FakeConsoleState {
     hits: Arc<AtomicUsize>,
+    paths: Arc<std::sync::Mutex<Vec<String>>>,
+    authorizations: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     body: &'static str,
     status: StatusCode,
 }
@@ -1398,6 +1400,8 @@ struct FakeConsoleState {
 struct FakeConsole {
     base_url: String,
     hits: Arc<AtomicUsize>,
+    paths: Arc<std::sync::Mutex<Vec<String>>>,
+    authorizations: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1407,8 +1411,23 @@ impl Drop for FakeConsole {
     }
 }
 
-async fn console_handler(State(state): State<FakeConsoleState>) -> Response {
+async fn console_handler(
+    State(state): State<FakeConsoleState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
     state.hits.fetch_add(1, Ordering::SeqCst);
+    state
+        .paths
+        .lock()
+        .expect("paths lock")
+        .push(uri.path().to_owned());
+    state.authorizations.lock().expect("auth lock").push(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    );
     let mut response = Response::new(Body::from(state.body));
     *response.status_mut() = state.status;
     response.headers_mut().insert(
@@ -1420,8 +1439,12 @@ async fn console_handler(State(state): State<FakeConsoleState>) -> Response {
 
 async fn spawn_console(body: &'static str, status: StatusCode) -> FakeConsole {
     let hits = Arc::new(AtomicUsize::new(0));
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let authorizations = Arc::new(std::sync::Mutex::new(Vec::new()));
     let state = FakeConsoleState {
         hits: hits.clone(),
+        paths: paths.clone(),
+        authorizations: authorizations.clone(),
         body,
         status,
     };
@@ -1438,6 +1461,8 @@ async fn spawn_console(body: &'static str, status: StatusCode) -> FakeConsole {
     FakeConsole {
         base_url: format!("http://{addr}"),
         hits,
+        paths,
+        authorizations,
         task,
     }
 }
@@ -1488,6 +1513,16 @@ async fn billing_forwards_the_console_response_verbatim() {
         "响应体必须逐字节原样返回（不重新序列化）"
     );
     assert_eq!(console.hits.load(Ordering::SeqCst), 1, "只打一次上游");
+    assert_eq!(
+        *console.paths.lock().expect("paths lock"),
+        vec!["/api/auth/validate".to_owned()],
+        "必须调用 Console validate，而不是转发同名的 /api/v1/billing/roost"
+    );
+    assert_eq!(
+        *console.authorizations.lock().expect("auth lock"),
+        vec![Some(format!("Bearer {ALICE}"))],
+        "用户 Bearer 必须原样带给 Console"
+    );
 }
 
 #[tokio::test]
@@ -1510,6 +1545,33 @@ async fn billing_passes_upstream_errors_through() {
     assert_eq!(
         String::from_utf8_lossy(&body_bytes(response).await),
         r#"{"detail":"token expired"}"#
+    );
+}
+
+#[tokio::test]
+async fn billing_passes_a_missing_org_403_through() {
+    let console = spawn_console(
+        r#"{"detail":{"code":"no_org","message":"no organization"}}"#,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let h = Harness::with_console(Some(console.base_url.clone()));
+    let response = call(
+        &h.app,
+        Method::GET,
+        "/api/v1/billing/roost",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "无 org 是 Console 的拒绝，必须原样给前端（页面据此禁用购买）"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&body_bytes(response).await),
+        r#"{"detail":{"code":"no_org","message":"no organization"}}"#
     );
 }
 

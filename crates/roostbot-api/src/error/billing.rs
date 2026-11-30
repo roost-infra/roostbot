@@ -1,6 +1,6 @@
-//! 计费转发（`GET /api/v1/billing/roost`）的错误。
+//! 计费查询（`GET /api/v1/billing/roost`）的错误。
 //!
-//! 本模块**只转发** `roost-console`，不建计费表、不算账（规格 §4）。
+//! 本模块**只查** `roost-console` 的 validate 接口，不建计费表/订单表、不算账。
 //! 因此错误只有两类：
 //! - 503 `console_unconfigured`：没有配 `ROOSTBOT_CONSOLE_BASE_URL`。
 //!   **绝不**回空账单或 `0`——"没配置"与"账单为零"是两件事；

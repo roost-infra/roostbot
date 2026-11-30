@@ -229,19 +229,36 @@ topic, clip}`、默认风格 `style-default`；`revision` 从 0 起，成功写�
 
 ---
 
-## 7. 计费（1 条，只转发）
+## 7. 计费（1 条，只查 Console）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/v1/billing/roost` | 转发 `{ROOSTBOT_CONSOLE_BASE_URL}/api/v1/billing/roost` |
+| `GET` | `/api/v1/billing/roost` | 调用 `{ROOSTBOT_CONSOLE_BASE_URL}/api/auth/validate`（#234 Console validate） |
 
 - 未配置 → **503 `console_unconfigured`**（不回空账单、不回 0）；
 - 配了 → 把上游的**状态码与响应体原样**返回（上游 4xx/5xx 也是原样：
   那是上游对这次查询的回答，不是本服务的故障）；
 - 上游不可达 / 超时（10 s）→ 502 `console_unavailable`；
-- 透传的头只有 `Content-Type` 与 `Retry-After`；`Authorization` 原样带给 console
-  （console 由运维配置，同一信任域），本服务**不存储**任何计费凭据；
-- **不建计费表**、不缓存、不算账（计费本体在 `roost-console`）。
+- 透传的头只有 `Content-Type` 与 `Retry-After`；`Authorization` 原样带给 Console
+  （Console 由运维配置，同一信任域），本服务**不存储**任何计费凭据；
+- **不转发同名的 `/api/v1/billing/roost`**：Console 不提供该路径；用户 → 组织
+  的 resolve 在 Console 侧完成，未登录 / 无 org 的 401/403 原样透传；
+- **不建计费表/订单表**、不缓存、不算账（计费本体在 `roost-console`）。
+
+### 7.1 套餐选择与支付（#235）
+
+前端 `PlanPanel` 的套餐卡片、SKU（`plan_*` / `trial_*` / `credit_*`）与价格保持
+与 Console 一致；下单与轮询走部署层的**同源代理**：
+
+| 前端调用 | 去向 |
+|---|---|
+| `POST /console-api/v1/billing/orders` | nginx → `https://www.roostbots.com/console-api/...` |
+| `GET /console-api/v1/billing/orders/{id}` | nginx → Console（轮询到 `fulfilled`） |
+
+- nginx 透传 `Authorization`、`Content-Type` 并保留 Console 的响应头；
+- **支付回调由 Console 接收**，roostbot 没有回调端点、没有订单表，也不参与定价；
+- 未配置 Console（503 `console_unconfigured`）或未登录 / 无 org（401/403）时，
+  `PlanPanel` 的购买按钮为 disabled，不显示可购买状态。
 
 ---
 

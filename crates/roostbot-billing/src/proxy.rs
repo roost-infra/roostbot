@@ -1,7 +1,10 @@
-//! `GET /api/v1/billing/roost` 的透明转发（既有行为，保持不变）。
+//! `GET /api/v1/billing/roost` 的透明转发：调用 Console 的 validate 接口（#234）。
 //!
-//! 只转发：不建计费表、不缓存、不算账。凭据是调用方的 `Authorization`，
+//! 只查询：不建计费表、不缓存、不算账。凭据是调用方的 `Authorization`，
 //! 原样带给 Console（同一信任域）；本 crate 不存储用户的计费凭据。
+//!
+//! #234 落地前先按 issue 形状固定 validate 路径；不要转发本服务同名的
+//! `/api/v1/billing/roost`——Console 并不提供这个路径。
 
 use std::time::Duration;
 
@@ -9,8 +12,8 @@ use bytes::Bytes;
 use http::{HeaderValue, StatusCode, header};
 use reqwest::Client;
 
-/// 上游路径：Console 需要提供与本服务同名的路径。
-pub const UPSTREAM_PATH: &str = "/api/v1/billing/roost";
+use crate::client::VALIDATE_PATH;
+
 /// 交互式读，宁可快速失败让前端重试。
 pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -59,10 +62,11 @@ impl ConsoleBillingClient {
         }
     }
 
-    /// `GET {base}/api/v1/billing/roost`。
+    /// `GET {base}/api/auth/validate`（Console validate，#234）。
     ///
-    /// `authorization` 是调用方的 Bearer 原值，原样带给 Console（同一信任域）。
-    pub async fn fetch_roost(
+    /// `authorization` 是调用方的 Bearer 原值，原样带给 Console（同一信任域）；
+    /// Console 据此 resolve 用户所属组织，未登录/无组织时回 401/403，本服务原样透传。
+    pub async fn fetch_validate(
         &self,
         authorization: Option<&str>,
     ) -> Result<UpstreamResponse, BillingClientError> {
@@ -70,7 +74,7 @@ impl ConsoleBillingClient {
         if base.is_empty() {
             return Err(BillingClientError::Unconfigured);
         }
-        let url = format!("{base}{UPSTREAM_PATH}");
+        let url = format!("{base}{VALIDATE_PATH}");
         let mut request = self
             .http
             .get(url)
@@ -106,7 +110,7 @@ mod tests {
     async fn empty_base_url_is_unconfigured_and_makes_no_request() {
         let client = ConsoleBillingClient::new("");
         assert!(matches!(
-            client.fetch_roost(None).await,
+            client.fetch_validate(None).await,
             Err(BillingClientError::Unconfigured)
         ));
     }

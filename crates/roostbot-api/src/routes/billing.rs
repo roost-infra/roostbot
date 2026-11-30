@@ -1,17 +1,23 @@
-//! 计费转发（批次 12b，1 条）：`GET /api/v1/billing/roost`。
+//! 计费查询（批次 12b，1 条）：`GET /api/v1/billing/roost`。
 //!
-//! **只转发**：不建计费表、不缓存、不算账（规格 §4「billing 只转发」）。
+//! **只查 Console**：不建计费表、订单表，不处理支付回调，不缓存、不算账
+//! （Console 是钱包/订单/套餐权益的唯一真相）。
 //! - `ROOSTBOT_CONSOLE_BASE_URL` 未配置 → **503 `console_unconfigured`**
 //!   （不回空账单、不回 0：那是两件不同的事）；
-//! - 配了 → `GET {base}/api/v1/billing/roost`，把上游的**状态码与响应体原样**
-//!   返回（含上游 4xx/5xx——那是上游对这次查询的回答，不是本服务的故障）；
+//! - 配了 → `GET {base}/api/auth/validate`（#234 的 Console validate；**不再**
+//!   转发同名的 `/api/v1/billing/roost`），把上游的**状态码与响应体原样**返回
+//!   （含上游 4xx/5xx——那是上游对这次查询的回答，不是本服务的故障）；
 //! - 上游不可达 / 超时 → 502 `console_unavailable`。
 //!
 //! 透传的头只有 `Content-Type` 与 `Retry-After`（429 时前端据此退避）；
 //! `Set-Cookie` 之类的头不跟着上：console 与本服务不同源，转发它没有语义。
 //!
-//! 凭据：把调用方的 `Authorization` 原样带给 console（与行情代理对私有接口的
-//! 做法一致）。console 地址由运维配置，属于同一信任域；本服务不存储任何计费凭据。
+//! 凭据：把调用方的 `Authorization` 原样带给 Console（与行情代理对私有接口的
+//! 做法一致）。Console 地址由运维配置，属于同一信任域；本服务不存储任何计费凭据。
+//! 用户 → 组织的 resolve 在 Console 侧完成（#232），本服务只透传 401/403。
+//!
+//! 支付下单/轮询走部署层（nginx）的 `/console-api/` 同源代理，直接到 Console；
+//! 本服务没有对应路由，也不接收支付回调。
 
 use axum::body::Body;
 use axum::extract::State;
@@ -48,7 +54,7 @@ pub async fn roost_billing(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     let upstream = ConsoleBillingClient::new(base)
-        .fetch_roost(authorization)
+        .fetch_validate(authorization)
         .await
         .map_err(|err| match err {
             BillingClientError::Unconfigured => BillingError::Unconfigured,
