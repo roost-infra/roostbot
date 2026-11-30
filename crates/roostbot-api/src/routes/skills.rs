@@ -1546,9 +1546,7 @@ mod platform_tests {
             ))
             .with_model_factory(Arc::new(FixedModelFactory::new(Arc::new(EchoModel))))
             .build();
-        let principal = Principal {
-            user_id: USER.to_owned(),
-        };
+        let principal = Principal::new(USER);
         let workspace = ensure_home_workspace(&state, &principal)
             .await
             .expect("home 工作区应可创建");

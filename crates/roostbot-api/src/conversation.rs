@@ -1810,7 +1810,7 @@ async fn turn_workspace_fs(
         }
     };
     let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
-    let principal = Principal { user_id };
+    let principal = Principal::new(user_id);
     // 默认后端（工作区目录本身）由 `workspace_composite_fs` 按 provider 统一选：
     // daytona 等远端 provider 换成沙箱执行器，local / docker 保持宿主 `LocalFs`。
     // 与 HTTP 文件面共用同一个构造——两套视角各自造后端就会再次漂移（issue #174）。
@@ -3996,9 +3996,7 @@ mod tests {
         );
 
         // HTTP 文件面：同一棵沙箱树里必须看见刚写的文件。
-        let principal = Principal {
-            user_id: "user-a".to_owned(),
-        };
+        let principal = Principal::new("user-a");
         let http_fs =
             crate::routes::workspaces::workspace_composite_fs_full(&state, &principal, &workspace)
                 .expect("HTTP 文件系统");
