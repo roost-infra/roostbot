@@ -83,6 +83,28 @@ pub(crate) async fn ensure_thread_owned(
     }
 }
 
+/// 一次 send 点名投递的评论（"立即发送"，issue #239）。
+///
+/// 收件箱（线程在跑时的 steer / queue）只能存文本，带不了评论：那种情况 API 层
+/// 直接 409 `comments_unavailable`，不静默丢。
+#[derive(Debug, Clone)]
+pub(crate) struct NamedComments {
+    pub ids: Vec<uuid::Uuid>,
+    pub reading: crate::message_comments::CommentReading,
+}
+
+/// 评论只能随"开新回合"投递：线程在跑时收件箱只存文本，带不了评论正文与锚点。
+///
+/// 宁可 409 让前端等回合结束后重发，也不要静默丢掉用户点名的评论
+/// （与图片 / 技能 while running 同一套理由，issue #239）。
+fn comments_unavailable(thread_id: ThreadId) -> ApiError {
+    ApiError::conflict_with(serde_json::json!({
+        "code": "comments_unavailable",
+        "message": "线程正在跑：文件评论只能随新回合发送，请等当前回合结束后重发",
+        "thread_id": thread_id.to_string(),
+    }))
+}
+
 /// `POST /threads/{id}/messages` 的入口：决定"开回合"还是"进收件箱"。
 pub(crate) async fn accept(
     state: &AppState,
@@ -94,10 +116,14 @@ pub(crate) async fn accept(
     idempotency_key: Option<&str>,
     images: Vec<crate::images::NewImage>,
     skills: Vec<String>,
+    comments: Option<NamedComments>,
 ) -> Result<AcceptOutcome, ApiError> {
     ensure_thread_owned(state, thread_id, &principal.user_id).await?;
 
     if let Some(run_id) = state.stores.thread.running_run(thread_id).await? {
+        if comments.is_some() {
+            return Err(comments_unavailable(thread_id));
+        }
         return accept_into_running(
             state,
             principal,
@@ -120,14 +146,24 @@ pub(crate) async fn accept(
         StartTurn::user(thread_id, principal.user_id.clone(), prompt.clone())
             .with_model(model.clone())
             .with_images(images.clone())
-            .with_skills(skills.clone()),
+            .with_skills(skills.clone())
+            .with_comments(
+                comments
+                    .as_ref()
+                    .map_or_else(Vec::new, |comments| comments.ids.clone()),
+                comments.as_ref().map(|comments| comments.reading),
+            ),
     )
     .await
     {
         Ok(started) => Ok(AcceptOutcome::Started(started)),
         // 抢跑竞态：读状态时空闲，`begin_run` 却被另一个请求赢了。转收件箱，
         // 不把 409 抛给用户（409 只应来自"线程有意拒绝回合"，不是并发抖动）。
+        // 带评论的 send 例外：收件箱存不下评论，宁可 409 让客户端重发。
         Err(ApiError::TurnInProgress { .. }) => {
+            if comments.is_some() {
+                return Err(comments_unavailable(thread_id));
+            }
             match state.stores.thread.running_run(thread_id).await? {
                 Some(run_id) => {
                     accept_into_running(
@@ -599,6 +635,8 @@ mod tests {
             additional_context: None,
             skills: None,
             hitl_response: None,
+            artifact_comment_ids: None,
+            reading: None,
         })
     }
 
@@ -946,6 +984,8 @@ mod tests {
                 additional_context: None,
                 skills: None,
                 hitl_response: None,
+                artifact_comment_ids: None,
+                reading: None,
             })),
         )
         .await
@@ -982,6 +1022,8 @@ mod tests {
                 additional_context: None,
                 skills: Some(vec!["chart-annotation".to_owned()]),
                 hitl_response: None,
+                artifact_comment_ids: None,
+                reading: None,
             })),
         )
         .await

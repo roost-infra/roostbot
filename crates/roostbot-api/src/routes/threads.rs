@@ -144,6 +144,69 @@ pub struct SendBody {
     /// 未知字段容忍的老行为不变：不发这个键的旧客户端逐字不受影响。
     #[serde(default)]
     pub hitl_response: Option<crate::hitl::HitlResponse>,
+    /// 本次 send 点名投递的文件评论（issue #239，前端 `ArtifactCommentSendFields`）。
+    ///
+    /// 最多 50 条、去重后按 UUID 校验；给了它就必须给 `reading`。领取在
+    /// `turn::start_turn` 里和排队评论同一个落点（历史尾部临时消息），并把它们
+    /// 置成 `sent`。线程在跑时收件箱存不下评论 → 409 `comments_unavailable`。
+    #[serde(default)]
+    pub artifact_comment_ids: Option<Vec<String>>,
+    /// 用户发送这批评论时在读哪里（前端 `ArtifactReading`）：`chat` / `file`。
+    /// 前端的 `auto` 已在客户端解析成这两个值；没有评论时忽略。
+    #[serde(default)]
+    pub reading: Option<String>,
+}
+
+/// 解析 `artifact_comment_ids` + `reading`（issue #239）。
+///
+/// 空数组 / 只有 `reading` = 没有点名评论（旧客户端逐字不受影响）；给了非空
+/// 名单就必须带合法的 `reading`。id 去重后仍按原顺序。
+fn parse_named_comments(
+    raw_ids: Option<Vec<String>>,
+    raw_reading: Option<String>,
+) -> Result<Option<crate::inbox::NamedComments>, ApiError> {
+    let Some(raw_ids) = raw_ids.filter(|ids| !ids.is_empty()) else {
+        return Ok(None);
+    };
+    let raw_reading = raw_reading
+        .as_deref()
+        .map(str::trim)
+        .filter(|reading| !reading.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request_with(json!({
+                "code": "reading_required",
+                "message": "带 artifact_comment_ids 时必须给 reading（chat|file）",
+            }))
+        })?;
+    let reading = crate::message_comments::CommentReading::parse(raw_reading).ok_or_else(|| {
+        ApiError::bad_request_with(json!({
+            "code": "invalid_reading",
+            "allowed": ["chat", "file"],
+        }))
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::with_capacity(raw_ids.len());
+    for raw in &raw_ids {
+        let id = raw.trim().parse::<uuid::Uuid>().map_err(|_| {
+            ApiError::bad_request_with(json!({
+                "code": "invalid_comment_id",
+                "comment_id": raw,
+            }))
+        })?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    if ids.len() > crate::message_comments::MAX_COMMENTS_PER_SEND {
+        return Err(ApiError::bad_request_with(json!({
+            "code": "comments_too_many",
+            "limit": crate::message_comments::MAX_COMMENTS_PER_SEND,
+        })));
+    }
+    Ok(Some(crate::inbox::NamedComments { ids, reading }))
 }
 
 /// `Idempotency-Key` 头的长度上限（防止一个头把唯一索引撑爆）。
@@ -220,6 +283,8 @@ async fn send_message_body(
         additional_context,
         skills,
         hitl_response,
+        artifact_comment_ids,
+        reading,
     } = body;
 
     // 问题卡的作答（issue #189）：**不是**一次用户发言，走中断的续跑路径。
@@ -283,6 +348,9 @@ async fn send_message_body(
         })));
     }
     let idempotency_key = idempotency_key(&headers)?;
+    // 点名的文件评论（issue #239）在**准入之前**解析：坏 id / 缺 reading 直接
+    // 400，不建线程、不占槽位、不消费评论。
+    let named_comments = parse_named_comments(artifact_comment_ids, reading)?;
 
     // 收件箱路径（线程在跑）与开回合路径都在 `inbox::accept` 里决定；
     // 起回合的能力与 automation_fire 共用一套实现。
@@ -296,6 +364,7 @@ async fn send_message_body(
         idempotency_key.as_deref(),
         images,
         skills,
+        named_comments,
     )
     .await?;
 
@@ -1412,6 +1481,8 @@ mod image_tests {
             additional_context,
             skills: None,
             hitl_response: None,
+            artifact_comment_ids: None,
+            reading: None,
         })
     }
 
@@ -1618,6 +1689,8 @@ mod message_skill_tests {
             additional_context: None,
             skills: skills.map(|names| names.into_iter().map(str::to_owned).collect()),
             hitl_response: None,
+            artifact_comment_ids: None,
+            reading: None,
         })
     }
 

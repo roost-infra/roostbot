@@ -505,6 +505,7 @@ fn every_fixture_parses_and_names_its_endpoint() {
         "artifact-versions",
         "artifact-comments",
         "artifact-workspace-lookup",
+        "artifact-destinations",
         "mcp-workspace-servers",
         "mcp-tools",
         "mcp-import",
@@ -1686,6 +1687,25 @@ async fn artifacts_responses_match_fixtures() {
     assert!(body.is_object(), "版本列表必须是对象信封: {body}");
     assert_eq!(body["versions"].as_array().map(Vec::len), Some(1), "{body}");
     assert_fixture("artifact-versions", &body);
+
+    // issue #239：目标解析不再恒空。这条制品没有 binding / creator / beside，
+    // 所以 configured=false、default.rule=new，但全部键必须在。
+    let (status, body) = harness
+        .send(
+            "GET",
+            &format!("/api/v1/artifacts/{artifact_id}/destinations"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], false, "{body}");
+    assert_eq!(body["default"]["rule"], "new", "{body}");
+    assert_eq!(
+        body["default"]["workspace_id"],
+        workspace_id.as_str(),
+        "没有目标时新建位置 = 制品工作区: {body}"
+    );
+    assert_fixture("artifact-destinations", &body);
 
     let (status, created) = harness
         .send(
