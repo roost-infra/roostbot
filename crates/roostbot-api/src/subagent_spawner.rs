@@ -1973,8 +1973,15 @@ mod tests {
             Some("subagent_status"),
             "running 紧跟 started: {types:?}"
         );
+        // 子代理帧的**最后一条**是 done。父线程的 `sub_agent_result` item
+        // （`notify_parent` 在 done 之后落库并 emit）可能紧随其后出现在回放里，
+        // 所以按子代理帧过滤，别把那条父 item 当成收口帧。
+        let last_subagent = types
+            .iter()
+            .rev()
+            .find(|kind| kind.starts_with("subagent_"));
         assert_eq!(
-            types.last().copied(),
+            last_subagent.copied(),
             Some("subagent_done"),
             "done 必须收口: {types:?}"
         );
