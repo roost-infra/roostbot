@@ -4048,5 +4048,4 @@ mod tests {
         let already = std::path::PathBuf::from("/tmp/roostbot-ws");
         assert_eq!(super::absolute_workspace_path(already.clone()), already);
     }
-
 }

@@ -903,7 +903,7 @@ mod tests {
                 .iter()
                 .all(|segment| !segment.id.is_empty() && !segment.fingerprint().is_empty())
         );
-        assert_eq!(PROMPT_REGISTRY_VERSION, "2");
+        assert_eq!(PROMPT_REGISTRY_VERSION, "3");
     }
 
     /// 模板替换只认三个路径占位符；所有嵌入模板都必须被完整替换。
