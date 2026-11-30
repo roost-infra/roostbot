@@ -41,7 +41,10 @@
 | `other_preference.artifact_answers` | `apps/web/src/pages/ChatAgent/components/artifactComments/sendContext.ts` | 生效（前端） | 完整回答放聊天 / 评论下 |
 | `other_preference.artifact_comment_destination` | 无 | **仅保存** | 服务端目的地接口是占位；设置页描述已明说 |
 | `channel` 微信（部署配置） | `integrations/wechat.rs::status` | 未配置时只读 | status 回 `configured:false`，设置页显示"未配置" |
-| `model_preference` / `theme` / `locale` / transcript 显示项 | 前端 | 生效（前端） | 不属于服务端语义 |
+| `model_preference` / `theme` / transcript 显示项 | 前端 | 生效（前端） | 不属于服务端语义 |
+| `other_preference.locale` | 写：`apps/web/src/hooks/useLocaleChoice.ts` / `pages/Settings/panels/GeneralPanel.tsx`；读：`hooks/useUser.ts` | 生效（前端） | `PUT /users/me` 服务端持久化；合法值 `en` / `en-US` / `zh` / `zh-CN`，非法 → 400；前端 `auth/sync` 故意不带 locale（见 `docs/design/user-profile.md`） |
+| `other_preference.timezone` | `conversation::sync_session_system`（会话时区段）+ `apps/web/src/hooks/useHomeTimezone.ts` | 生效 | Settings 写（`PUT /users/me`）；`auth/sync` 只补缺，不覆盖显式值 |
+| `other_preference.onboarding_completed` / `personalization_completed` | `apps/web/src/pages/Onboarding/OnboardingProvider.tsx`、`pages/ChatAgent/components/ChatView.tsx` | 生效（前端） | 显式布尔优先；缺省回退 dsalpha onboarding 标记 / `has_api_key`（#237） |
 | `trading_permission.level` | `UserStore` → 交易域 | 生效（读路径） | 交易域工具还没接入；不在本 issue 范围 |
 
 <!-- /coderabbit-ai-generated:v1 -->

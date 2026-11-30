@@ -113,7 +113,7 @@ async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiErro
         // dsalpha `User` 的必填标识与别名。
         "user_id": user.id,
         "name": user.display_name,
-        // 没有数据来源的字段：诚实 null，不是编一个值。
+        // 用户与 auth 都没提供过时才是空值：诚实 null，不是编一个值。
         "email": preference_text(&preferences, "email"),
         "timezone": preference_text(&preferences, "timezone"),
         "locale": preference_text(&preferences, "locale").unwrap_or("en"),

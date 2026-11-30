@@ -15,6 +15,19 @@
 ⊇ `required` 里的 keys（多字段允许），缺一个就红。`optional` 段记录 P2/P3 的
 目标字段，暂不校验。
 
+## 契约变更放哪里
+
+本目录记的是**路由清单与响应形状**，不重复记请求体：
+
+| 变更 | 落点 |
+|---|---|
+| 新增 / 修改**路由** | `implemented-routes.json` 由 `--dump-routes` 重新导出；`api-contract.json` 由 `sync-contract.mjs` 重跑 |
+| 新增 / 修改**响应键** | `fixtures/<module>.json` 手写（`required` 参与 CI） |
+| **请求体字段 / 校验规则 / 错误码语义** | `docs/contracts/*.md`（全局约定）与 `docs/design/*.md`（设计与取舍） |
+
+同一批接口改动要**同时**更新对应落点；请求体不进 fixture，避免与 `docs/contracts`
+两份真相漂移。
+
 ## 为什么这样设计
 
 - **路由只有一份真相**：`crates/roostbot-api/src/contract.rs` 的 `ROUTES` 表既构建 axum Router，
