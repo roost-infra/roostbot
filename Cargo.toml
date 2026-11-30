@@ -21,6 +21,7 @@ members = [
     "crates/roostbot-config",
     "crates/roostbot-policy",
     "crates/roostbot-store",
+    "crates/roostbot-workflow",
     "crates/roostbot-exec",
     "crates/roostbot-sandbox",
     "crates/roostbot-patch",
@@ -67,6 +68,7 @@ roostbot-client = { path = "crates/roostbot-client" }
 roostbot-config = { path = "crates/roostbot-config" }
 roostbot-policy = { path = "crates/roostbot-policy" }
 roostbot-store = { path = "crates/roostbot-store" }
+roostbot-workflow = { path = "crates/roostbot-workflow" }
 roostbot-exec = { path = "crates/roostbot-exec" }
 roostbot-sandbox = { path = "crates/roostbot-sandbox" }
 roostbot-patch = { path = "crates/roostbot-patch" }

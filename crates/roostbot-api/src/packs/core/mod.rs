@@ -37,6 +37,8 @@ pub fn modules_before_finance() -> Vec<Module> {
         // refresh-schemas / disconnect）。
         crate::routes::mcp_oauth::module(),
         crate::routes::automations::module(),
+        // Workflow（#180）：定义 CRUD + run 账本 + SSE。
+        crate::routes::workflows::module(),
         crate::routes::mcp_vault::module(),
     ]
 }

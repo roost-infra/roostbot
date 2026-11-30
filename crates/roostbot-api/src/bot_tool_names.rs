@@ -25,7 +25,7 @@ use roostbot_store::BotStoreError;
 use crate::bot_resolver::SYSTEM_CREATOR;
 use crate::state::AppState;
 
-/// 当前部署可能注册的全部工具名（41 个）。
+/// 当前部署可能注册的全部工具名（46 个）。
 ///
 /// 这是**安装 / 修复时的准入集合**，不是某个部署的实际 registry：执行面
 /// （`run_command` / `execute_code`）或行情上游（`get_*`）关掉时，这些名字
@@ -46,6 +46,12 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "send_message",
     "wait_agent",
     "close_agent",
+    // Workflow（#180）
+    "list_workflows",
+    "create_workflow",
+    "update_workflow",
+    "delete_workflow",
+    "run_workflow",
     // 计划 / 能力 / 提问
     "update_plan",
     "ask_user",
@@ -263,7 +269,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 41, "全量工具面是 41 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 46, "全量工具面是 46 个");
     }
 
     #[test]
