@@ -703,7 +703,8 @@ fn summarize_description(description: &str) -> String {
         .find(|part| !part.is_empty())
         .unwrap_or(text);
     let mut out: String = first.chars().take(SUMMARY_DESCRIPTION_CHARS).collect();
-    if out.chars().count() < first.chars().count() {
+    // 有省略（首句不是全文，或首句自身超长）才加省略号，让模型知道后面还有。
+    if out.chars().count() < first.chars().count() || first.len() < text.len() {
         out.push('…');
     }
     out

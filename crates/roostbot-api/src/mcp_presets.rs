@@ -1898,7 +1898,7 @@ mod tests {
         // summary：只留第一句（`。` 之后不进工具面）。
         assert_eq!(
             registration.tools[0].spec.description,
-            "get_a_realtime 的说明"
+            "get_a_realtime 的说明…"
         );
         // schema 原样保留（模型要它才能传参）。
         assert_eq!(

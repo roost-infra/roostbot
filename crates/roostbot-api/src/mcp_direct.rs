@@ -2341,10 +2341,10 @@ mod tests {
             .iter()
             .find(|skip| skip.server == "demo")
             .expect("要有跳过记录");
-        assert_eq!(skip.code(), "direct_requires_remote");
+        assert_eq!(skip.code(), "placement_sandbox");
         assert_eq!(skip.status(), 409);
         assert_eq!(
-            McpDirectError::DirectRequiresRemote {
+            McpDirectError::NotHostPlacement {
                 server: "demo".to_owned()
             }
             .status(),
