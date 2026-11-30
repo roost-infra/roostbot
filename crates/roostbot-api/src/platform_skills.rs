@@ -170,6 +170,7 @@ pub const PLATFORM_SKILLS: &[PlatformSkill] = &[
     ),
     platform_skill!("earnings-analysis"),
     platform_skill!("earnings-preview"),
+    platform_skill!("equity-research"),
     platform_skill!("html-report"),
     platform_skill!("idea-generation"),
     platform_skill!("impact-analysis"),
@@ -268,10 +269,10 @@ pub fn names_lower() -> std::collections::HashSet<String> {
 mod tests {
     use super::*;
 
-    /// 44 个资产都在，名字唯一，frontmatter 与常量表的 `name` 一致。
+    /// 45 个资产都在，名字唯一，frontmatter 与常量表的 `name` 一致。
     #[test]
     fn all_assets_are_embedded_and_named_consistently() {
-        assert_eq!(PLATFORM_SKILLS.len(), 44);
+        assert_eq!(PLATFORM_SKILLS.len(), 45);
         let mut seen = std::collections::HashSet::new();
         for skill in PLATFORM_SKILLS {
             assert!(seen.insert(skill.name), "技能名重复: {}", skill.name);
@@ -302,6 +303,7 @@ mod tests {
             "docx",
             "earnings-analysis",
             "earnings-preview",
+            "equity-research",
             "html-report",
             "idea-generation",
             "impact-analysis",

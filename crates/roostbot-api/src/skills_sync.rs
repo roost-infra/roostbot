@@ -901,7 +901,7 @@ pub async fn sync_workspace_skills(
     let records = merged_records(store, user_id, workspace_id).await?;
     let disk = list_skill_dirs(&dir);
     // 平台清单先读：发现阶段要用它把"我们写过的目录"和 agent 自装分开。
-    // 空工作区也要物化 44 个平台技能，所以这里不再因为"什么都没有"提前返回。
+    // 空工作区也要物化 45 个平台技能，所以这里不再因为"什么都没有"提前返回。
     let old_platform = read_platform_manifest(root);
     fs::create_dir_all(&dir)?;
 
@@ -945,7 +945,7 @@ pub async fn sync_workspace_skills(
 
     // 2) 清理：lock 里有、DB 里没有的**服务端管理**技能（删除 / 换 scope）。
     //    agent 自装、linked、平台内置一律跳过。平台目录只由清单 GC 删，
-    //    不走"DB 里没有就删"——否则 44 个内置技能下一轮就被清掉。
+    //    不走"DB 里没有就删"——否则 45 个内置技能下一轮就被清掉。
     for (key, entry) in lock.clone() {
         if records.contains_key(&key) {
             continue;
@@ -1536,7 +1536,7 @@ mod tests {
         read_platform_manifest(root)
     }
 
-    /// 空工作区也把 44 个平台技能**整包**写成真实文件；第二次同步不重写。
+    /// 空工作区也把 45 个平台技能**整包**写成真实文件；第二次同步不重写。
     #[tokio::test]
     async fn platform_skills_materialize_once_and_stay_idempotent() {
         let temp = tempfile::tempdir().unwrap();
@@ -1565,7 +1565,7 @@ mod tests {
         }
         let manifest = platform_manifest(&root(&temp));
         assert_eq!(manifest.version, PLATFORM_MANIFEST_VERSION);
-        assert_eq!(manifest.skills.len(), 44);
+        assert_eq!(manifest.skills.len(), 45);
         let market = crate::platform_skills::get("market-watch").unwrap();
         // 清单值 = 整棵树（含 path 框架），不是入口正文的 sha256。
         assert_eq!(
@@ -1577,7 +1577,7 @@ mod tests {
             .await
             .unwrap();
         assert!(second.platform_written.is_empty(), "{second:?}");
-        assert_eq!(second.platform_unchanged.len(), 44);
+        assert_eq!(second.platform_unchanged.len(), 45);
         assert!(second.platform_pruned.is_empty());
     }
 
