@@ -155,7 +155,7 @@ impl ValidatedPackage {
     }
 }
 
-/// 规范化内容指纹：manifest 原文 + mcp 原文 + README + 技能正文 + subagent 正文。
+/// 规范化内容指纹：manifest 原文 + mcp 原文 + README + 技能正文 + subagent 记录。
 ///
 /// 数组都按稳定顺序（skills/subagents 在采集时已排序），JSON 走 serde_json 的
 /// 确定性键序。目的不是可读性，而是"同内容同 hash、改一个字节就不同"。
@@ -187,7 +187,15 @@ fn content_hash(
         hasher.update(b"\0");
     }
     for subagent in subagents {
+        // 归一化后的整条记录都进 hash：只改 description / display_name 也算新内容，
+        // 否则更新时会把"展示字段变了"误判成没变。
+        hasher.update(subagent.key.as_bytes());
+        hasher.update(b"\0");
         hasher.update(subagent.name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(subagent.display_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(subagent.description.as_bytes());
         hasher.update(b"\0");
         hasher.update(subagent.instructions.as_bytes());
         hasher.update(b"\0");
@@ -368,9 +376,7 @@ fn unpack_zip(bytes: &[u8]) -> Result<PackageFiles, PackageError> {
         let mut entry = archive
             .by_index(index)
             .map_err(|err| PackageError::InvalidArchive(format!("zip 条目损坏: {err}")))?;
-        if entry.is_dir() {
-            continue;
-        }
+        // 目录条目也要先过路径校验：跳过目录不能成为绕过 `..` 检查的旁路。
         let Some(path) = entry.enclosed_name() else {
             return Err(PackageError::InvalidArchive(format!(
                 "zip 条目的路径逃出了包根: {}",
@@ -381,12 +387,17 @@ fn unpack_zip(bytes: &[u8]) -> Result<PackageFiles, PackageError> {
             )));
         };
         let raw_path = path.to_string_lossy().into_owned();
+        let is_dir = entry.is_dir();
+        // 代表包根自身的目录条目（`./`）归一化后没有路径段，跳过它是安全的。
+        if is_dir && is_root_entry(&raw_path) {
+            continue;
+        }
         let Some(path) = safe_path(&raw_path) else {
             return Err(PackageError::InvalidArchive(format!(
                 "zip 条目路径逃出了包根: {raw_path}"
             )));
         };
-        if is_ignored(&path) {
+        if is_dir || is_ignored(&path) {
             continue;
         }
         let mut data = Vec::new();
@@ -420,20 +431,22 @@ fn unpack_tgz(bytes: &[u8]) -> Result<PackageFiles, PackageError> {
     for entry in entries {
         let mut entry =
             entry.map_err(|err| PackageError::InvalidArchive(format!("tar 条目损坏: {err}")))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
+        let entry_type = entry.header().entry_type();
         let path = entry
             .path()
             .map_err(|err| PackageError::InvalidArchive(format!("tar 条目路径坏了: {err}")))?
             .to_string_lossy()
             .into_owned();
+        // 目录 / 链接等非文件条目也要先过路径校验：跳过它们不能绕过 `..` 检查。
+        if entry_type.is_dir() && is_root_entry(&path) {
+            continue;
+        }
         let Some(path) = safe_path(&path) else {
             return Err(PackageError::InvalidArchive(format!(
                 "tar 条目路径逃出了包根: {path}"
             )));
         };
-        if is_ignored(&path) {
+        if !entry_type.is_file() || is_ignored(&path) {
             continue;
         }
         let mut data = Vec::new();
@@ -477,6 +490,11 @@ fn safe_path(raw: &str) -> Option<String> {
 fn is_ignored(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     path.starts_with("__MACOSX/") || name == ".DS_Store" || name.starts_with("._")
+}
+
+/// 代表包根自身的条目（`.` / `./` / 空）：归一化后没有路径段，跳过它是安全的。
+fn is_root_entry(path: &str) -> bool {
+    path.split('/').all(|part| part.is_empty() || part == ".")
 }
 
 fn select_subdir(files: PackageFiles, subdir: &str) -> Result<PackageFiles, PackageError> {
@@ -592,11 +610,78 @@ fn matches_manifest_candidate(path: &str, candidate: &str) -> bool {
     path == candidate || path.ends_with(&format!("/{candidate}"))
 }
 
+/// 技能目录方言：canonical `skills/`，以及 Claude / Codex / Cursor 的变体。
+const SKILL_DIRS: &[&str] = &[
+    "skills/",
+    ".claude/skills/",
+    ".codex/skills/",
+    ".cursor/skills/",
+];
+
+/// `…/<方言>/<name>/SKILL.md` 里包根（方言目录的父目录）的候选。
+///
+/// 同名路径可能被拆成不同写法的根（`.claude/skills/a/SKILL.md` 既可理解成
+/// 根 `.claude` + `skills/`，也可理解成根 `` + `.claude/skills/`），取最深层的
+/// 那个方言前缀，等价于取最浅的包根——它才是"技能的所属包"。
+fn skill_layout_root(path: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for prefix in SKILL_DIRS {
+        let mut start = 0;
+        while let Some(found) = path[start..].find(prefix) {
+            let index = start + found;
+            start = index + 1;
+            // 前缀必须从包根开头或某个路径段开头算起（`myskills/` 不算）。
+            if index > 0 && path.as_bytes()[index - 1] != b'/' {
+                continue;
+            }
+            let rest = &path[index + prefix.len()..];
+            let Some((name, tail)) = rest.split_once('/') else {
+                continue;
+            };
+            if name.is_empty() || tail != "SKILL.md" {
+                continue;
+            }
+            let root = &path[..index];
+            let root = root.strip_suffix('/').unwrap_or(root);
+            let depth = root.split('/').filter(|part| !part.is_empty()).count();
+            let better = best.as_ref().is_none_or(|current| {
+                let current_depth = current.split('/').filter(|part| !part.is_empty()).count();
+                depth < current_depth || (depth == current_depth && root < current.as_str())
+            });
+            if better {
+                best = Some(root.to_owned());
+            }
+        }
+    }
+    best
+}
+
 /// bare skills 的包根：优先根目录 / `skills/`；否则取最浅的 `SKILL.md` 父目录。
+///
+/// 带外层目录的包（`wrapper/skills/a/SKILL.md`、`wrapper/skills/b/SKILL.md`）
+/// 必须把 `wrapper` 当包根：否则只能看到最浅那个 `SKILL.md` 的父目录，
+/// 其余技能全部被丢掉。
 fn bare_skill_root(files: &PackageFiles) -> Option<String> {
     if files.contains_key("SKILL.md") {
         return Some(String::new());
     }
+    let mut roots: Vec<String> = Vec::new();
+    for path in files.keys() {
+        if let Some(root) = skill_layout_root(path)
+            && !roots.contains(&root)
+        {
+            roots.push(root);
+        }
+    }
+    if !roots.is_empty() {
+        roots.sort_by(|left, right| {
+            let left_depth = left.split('/').filter(|part| !part.is_empty()).count();
+            let right_depth = right.split('/').filter(|part| !part.is_empty()).count();
+            left_depth.cmp(&right_depth).then_with(|| left.cmp(right))
+        });
+        return roots.into_iter().next();
+    }
+    // canonical `skills/` 下更深一层的 `SKILL.md`（当补充文件用）仍按根包处理。
     if files
         .keys()
         .any(|path| path.starts_with("skills/") && path.ends_with("/SKILL.md"))
@@ -642,7 +727,7 @@ fn bare_manifest(root: &str, filename: Option<&str>, subdir: Option<&str>) -> Pl
         .unwrap_or_default();
     let mut name = normalize_plugin_name(&hint);
     if name.is_empty() {
-        name = "bare-skills".to_owned();
+        "bare-skills".clone_into(&mut name);
     }
     let value = serde_json::json!({
         "name": name,
@@ -1069,22 +1154,19 @@ fn read_readme(
 // ---------------------------------------------------------------- skills/
 
 fn collect_skills(files: &PackageFiles, root: &str) -> (Vec<SkillPlan>, Vec<Diagnostic>) {
-    // 方言目录：canonical `skills/`，以及 Claude / Codex / Cursor 的变体。
-    const SKILL_DIRS: &[&str] = &[
-        "skills/",
-        ".claude/skills/",
-        ".codex/skills/",
-        ".cursor/skills/",
-    ];
-    // dir → [(相对技能目录的路径, 字节)]
-    let mut grouped: BTreeMap<String, Vec<(String, &Vec<u8>)>> = BTreeMap::new();
+    // (技能目录名, 方言布局序号) → [(相对技能目录的路径, 字节)]。
+    //
+    // 不能直接按目录名合并：`skills/review/` 与 `.claude/skills/review/` 是两个
+    // 完整目录，拼在一起会得到一个主文件被另一个覆盖、补充文件串味的混合体。
+    let mut grouped: BTreeMap<(String, usize), Vec<(String, &Vec<u8>)>> = BTreeMap::new();
     for (path, data) in files {
         let Some(rel) = under(path, root) else {
             continue;
         };
-        let Some(rest) = SKILL_DIRS
+        let Some((layout, rest)) = SKILL_DIRS
             .iter()
-            .find_map(|prefix| rel.strip_prefix(*prefix))
+            .enumerate()
+            .find_map(|(layout, prefix)| rel.strip_prefix(*prefix).map(|rest| (layout, rest)))
         else {
             continue;
         };
@@ -1095,67 +1177,107 @@ fn collect_skills(files: &PackageFiles, root: &str) -> (Vec<SkillPlan>, Vec<Diag
             continue;
         }
         grouped
-            .entry(dir.to_owned())
+            .entry((dir.to_owned(), layout))
             .or_default()
             .push((file.to_owned(), data));
     }
 
-    let mut plans = Vec::with_capacity(grouped.len());
     let mut diagnostics = Vec::new();
-    for (dir, mut entries) in grouped {
-        entries.sort_by(|left, right| {
-            // SKILL.md 永远最先；其余按路径排序（稳定、可复现）。
-            let left_main = left.0 == "SKILL.md";
-            let right_main = right.0 == "SKILL.md";
+    // dir → [(方言布局序号, 计划)]：同名技能只保留一个完整目录，其余记 warning 丢掉。
+    let mut by_dir: BTreeMap<String, Vec<(usize, SkillPlan)>> = BTreeMap::new();
+    for ((dir, layout), entries) in grouped {
+        let plan = build_skill_plan(dir, entries, &mut diagnostics);
+        by_dir
+            .entry(plan.dir.clone())
+            .or_default()
+            .push((layout, plan));
+    }
+    let mut plans = Vec::with_capacity(by_dir.len());
+    for (dir, mut candidates) in by_dir {
+        // 有 SKILL.md 的目录优先；都完整时按方言顺序（canonical `skills/` 在前）。
+        candidates.sort_by(|(left_layout, left), (right_layout, right)| {
+            let left_main = left.files.iter().any(|file| file == "SKILL.md");
+            let right_main = right.files.iter().any(|file| file == "SKILL.md");
             right_main
                 .cmp(&left_main)
-                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left_layout.cmp(right_layout))
         });
-        let mut main = String::new();
-        let mut extras = String::new();
-        let mut used = Vec::new();
-        let mut warnings = Vec::new();
-        let mut description = None;
+        let (kept_layout, kept) = candidates.remove(0);
+        for (layout, _) in candidates {
+            diagnostics.push(Diagnostic::new(
+                "warning",
+                "skill",
+                dir.clone(),
+                "skill_layout_conflict",
+                format!(
+                    "同名技能目录同时在 {} 与 {} 下出现，已忽略后者的副本（同名冲突只保留一个完整目录）",
+                    SKILL_DIRS[kept_layout], SKILL_DIRS[layout]
+                ),
+            ));
+        }
+        plans.push(kept);
+    }
+    plans.sort_by(|left, right| left.dir.cmp(&right.dir));
+    (plans, diagnostics)
+}
 
-        for (file, data) in entries {
-            let Ok(text) = std::str::from_utf8(data) else {
-                let warning = format!("{file} 不是 UTF-8 文本，已跳过");
-                warnings.push(warning.clone());
-                diagnostics.push(Diagnostic::new(
-                    "warning",
-                    "skill",
-                    dir.clone(),
-                    "binary_file_skipped",
-                    warning,
-                ));
-                continue;
-            };
-            if file == "SKILL.md" {
-                text.clone_into(&mut main);
-                description = skill_description(text);
-            } else {
-                if !extras.is_empty() {
-                    extras.push('\n');
-                }
-                extras.push_str("\n<!-- file: ");
-                extras.push_str(&file);
-                extras.push_str(" -->\n\n");
-                extras.push_str(text);
+/// 把一个完整技能目录（`SKILL.md` + 补充文件）拼成一条计划。
+fn build_skill_plan(
+    dir: String,
+    mut entries: Vec<(String, &Vec<u8>)>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> SkillPlan {
+    entries.sort_by(|left, right| {
+        // SKILL.md 永远最先；其余按路径排序（稳定、可复现）。
+        let left_main = left.0 == "SKILL.md";
+        let right_main = right.0 == "SKILL.md";
+        right_main
+            .cmp(&left_main)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let mut main = String::new();
+    let mut extras = String::new();
+    let mut used = Vec::new();
+    let mut warnings = Vec::new();
+    let mut description = None;
+
+    for (file, data) in entries {
+        let Ok(text) = std::str::from_utf8(data) else {
+            let warning = format!("{file} 不是 UTF-8 文本，已跳过");
+            warnings.push(warning.clone());
+            diagnostics.push(Diagnostic::new(
+                "warning",
+                "skill",
+                dir.clone(),
+                "binary_file_skipped",
+                warning,
+            ));
+            continue;
+        };
+        if file == "SKILL.md" {
+            text.clone_into(&mut main);
+            description = skill_description(text);
+        } else {
+            if !extras.is_empty() {
                 extras.push('\n');
             }
-            used.push(file);
+            extras.push_str("\n<!-- file: ");
+            extras.push_str(&file);
+            extras.push_str(" -->\n\n");
+            extras.push_str(text);
+            extras.push('\n');
         }
-
-        let content = format!("{main}{extras}");
-        plans.push(SkillPlan {
-            dir,
-            content,
-            description,
-            files: used,
-            warnings,
-        });
+        used.push(file);
     }
-    (plans, diagnostics)
+
+    let content = format!("{main}{extras}");
+    SkillPlan {
+        dir,
+        content,
+        description,
+        files: used,
+        warnings,
+    }
 }
 
 /// 收集 `agents/<name>.md`（Claude / Codex / Cursor 方言）。
@@ -1251,7 +1373,7 @@ fn collect_subagents(files: &PackageFiles, root: &str) -> (Vec<SubagentPlan>, Ve
             renamed,
             display_name,
             description,
-            instructions: body.trim_start_matches('\n').to_owned(),
+            instructions: body.trim_start_matches(['\r', '\n']).to_owned(),
             warnings,
         });
     }
@@ -1259,17 +1381,38 @@ fn collect_subagents(files: &PackageFiles, root: &str) -> (Vec<SubagentPlan>, Ve
     (plans, diagnostics)
 }
 
-/// 拆 YAML front matter：只认文件开头 `---` 包裹的一段。
+/// 拆 YAML front matter：只认文件开头 **独立成行** 的 `---` 包裹的一段（兼容 CRLF）。
+///
+/// 不能用 `find("\n---")`：那会把 `---note` 这种正文开头的行当成 frontmatter 起点，
+/// 也会把正文里的 `\n---foo` 当成结束分隔符。找不到结束分隔符时整段当正文。
 fn split_front_matter(text: &str) -> (Option<String>, &str) {
-    let Some(rest) = text.strip_prefix("---") else {
+    let Some(first_break) = text.find('\n') else {
         return (None, text);
     };
-    let Some(end) = rest.find("\n---") else {
+    if text[..first_break].trim() != "---" {
         return (None, text);
-    };
-    let front = rest[..end].trim_start_matches(['\r', '\n']).to_owned();
-    let body = &rest[end + 4..];
-    (Some(front), body)
+    }
+    let content_start = first_break + 1;
+    let mut line_start = content_start;
+    loop {
+        let (line_end, next_start) = match text[line_start..].find('\n') {
+            Some(index) => (line_start + index, line_start + index + 1),
+            None => (text.len(), text.len() + 1),
+        };
+        if text[line_start..line_end].trim() == "---" {
+            let front = text[content_start..line_start].trim_start_matches(['\r', '\n']);
+            let body = if next_start > text.len() {
+                ""
+            } else {
+                &text[next_start..]
+            };
+            return (Some(front.to_owned()), body);
+        }
+        if next_start > text.len() {
+            return (None, text);
+        }
+        line_start = next_start;
+    }
 }
 
 /// frontmatter 的 `key: value`（值去掉引号；只取第一行）。
@@ -1381,6 +1524,8 @@ mod tests {
         assert!(is_ignored("__MACOSX/._x"));
         assert!(is_ignored(".DS_Store"));
         assert!(!is_ignored("skills/x/SKILL.md"));
+        assert!(is_root_entry("./") && is_root_entry(".") && is_root_entry(""));
+        assert!(!is_root_entry("../evil/"));
     }
 
     fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1396,6 +1541,64 @@ mod tests {
             zip.finish().expect("收口 zip");
         }
         buffer.into_inner()
+    }
+
+    /// 一个带合法清单 + 指定目录条目的 zip。
+    fn zip_with_directory(dir_name: &str) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buffer);
+            zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
+                .expect("写 zip 条目");
+            zip.write_all(br#"{"name":"pack","version":"1.0.0"}"#)
+                .expect("写 zip 内容");
+            zip.add_directory(dir_name, zip::write::SimpleFileOptions::default())
+                .expect("写 zip 目录条目");
+            zip.finish().expect("收口 zip");
+        }
+        buffer.into_inner()
+    }
+
+    /// 直接写 tar 条目名：绕过 tar crate 对 `..` 的写入保护（测试恶意归档用）。
+    fn set_tar_name(header: &mut tar::Header, path: &str) {
+        header.as_old_mut().name = [0; 100];
+        let bytes = path.as_bytes();
+        assert!(bytes.len() < 100, "测试路径必须塞得进 tar name 字段");
+        header.as_old_mut().name[..bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).expect("gzip 内容");
+        encoder.finish().expect("收口 gzip")
+    }
+
+    /// 一个带合法清单 + 指定目录条目的 tar.gz。
+    fn tgz_with_directory(dir_name: &str) -> Vec<u8> {
+        let manifest = br#"{"name":"pack","version":"1.0.0"}"#;
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut file = tar::Header::new_gnu();
+            set_tar_name(&mut file, "plugin.json");
+            file.set_size(manifest.len() as u64);
+            file.set_mode(0o644);
+            file.set_cksum();
+            builder.append(&file, &manifest[..]).expect("写清单条目");
+            let mut dir = tar::Header::new_gnu();
+            set_tar_name(&mut dir, dir_name);
+            dir.set_size(0);
+            dir.set_mode(0o755);
+            dir.set_entry_type(tar::EntryType::Directory);
+            dir.set_cksum();
+            builder
+                .append(&dir, std::io::empty())
+                .expect("写 tar 目录条目");
+            builder.finish().expect("收口 tar");
+        }
+        gzip(&tar_bytes)
     }
 
     #[test]
@@ -1493,5 +1696,178 @@ mod tests {
             Some("只有标题")
         );
         assert_eq!(skill_description("正文"), None);
+    }
+
+    #[test]
+    fn content_hash_covers_subagent_description_and_display_name() {
+        fn package_with(front_matter: &[u8]) -> Vec<u8> {
+            zip_of(&[
+                ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+                ("agents/reviewer.md", front_matter),
+            ])
+        }
+        let bytes =
+            package_with(b"---\nname: reviewer\ndescription: reviews code\n---\n\nReview it.\n");
+        let base = validate_package(&bytes, Some("pack.zip"), None).expect("base");
+        let again = validate_package(&bytes, Some("pack.zip"), None).expect("again");
+        assert_eq!(
+            base.content_hash, again.content_hash,
+            "同一记录重复计算必须稳定"
+        );
+
+        let bytes =
+            package_with(b"---\nname: reviewer\ndescription: reviews docs\n---\n\nReview it.\n");
+        let description = validate_package(&bytes, Some("pack.zip"), None).expect("description");
+        assert_ne!(
+            base.content_hash, description.content_hash,
+            "只改 description 也要换 hash"
+        );
+
+        let bytes = package_with(
+            b"---\nname: reviewer\ndisplay_name: Reviewer Two\ndescription: reviews code\n---\n\nReview it.\n",
+        );
+        let display_name = validate_package(&bytes, Some("pack.zip"), None).expect("display_name");
+        assert_ne!(
+            base.content_hash, display_name.content_hash,
+            "只改 display_name 也要换 hash"
+        );
+    }
+
+    #[test]
+    fn archive_directory_entry_path_traversal_is_fatal() {
+        for bytes in [
+            zip_with_directory("../evil/"),
+            tgz_with_directory("../evil/"),
+        ] {
+            let err = validate_package(&bytes, Some("evil.zip"), None)
+                .expect_err("含 ../ 目录条目的归档必须整包拒绝");
+            assert!(matches!(err, PackageError::InvalidArchive(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn root_directory_entries_are_not_treated_as_traversal() {
+        // 正常归档会带代表包根的 "./" 目录条目；它归一化后没有路径段，不能当逃逸。
+        for bytes in [zip_with_directory("./"), tgz_with_directory("./")] {
+            let package =
+                validate_package(&bytes, Some("pack.zip"), None).expect("根目录条目应被忽略");
+            assert_eq!(package.name(), "pack");
+        }
+    }
+
+    #[test]
+    fn wrapped_bare_package_installs_every_skill() {
+        let bytes = zip_of(&[
+            ("wrapper/skills/a/SKILL.md", b"# A\n"),
+            ("wrapper/skills/b/SKILL.md", b"# B\n"),
+        ]);
+        let package = validate_package(&bytes, Some("bundle.zip"), None).expect("wrapped bare");
+        assert_eq!(package.dialect, "bare");
+        assert_eq!(package.name(), "bundle");
+        let dirs: Vec<&str> = package
+            .skills
+            .iter()
+            .map(|skill| skill.dir.as_str())
+            .collect();
+        assert_eq!(dirs, vec!["a", "b"], "外层目录不能吃掉第二个技能");
+    }
+
+    #[test]
+    fn same_skill_name_across_layouts_is_not_merged() {
+        let bytes = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            ("skills/review/SKILL.md", b"# Canonical review\n"),
+            ("skills/review/references/notes.md", b"canonical notes\n"),
+            (".claude/skills/review/SKILL.md", b"# Claude review\n"),
+            (
+                ".claude/skills/review/references/notes.md",
+                b"claude notes\n",
+            ),
+        ]);
+        let package = validate_package(&bytes, Some("pack.zip"), None).expect("duplicate layouts");
+        assert_eq!(package.skills.len(), 1);
+        let skill = &package.skills[0];
+        assert_eq!(skill.dir, "review");
+        assert!(
+            skill.content.contains("# Canonical review")
+                && !skill.content.contains("Claude review")
+                && !skill.content.contains("claude notes"),
+            "不同布局的同名技能不能拼接: {}",
+            skill.content
+        );
+        assert_eq!(skill.files, vec!["SKILL.md", "references/notes.md"]);
+        assert!(
+            package.diagnostics.iter().any(|diagnostic| {
+                diagnostic.scope == "skill" && diagnostic.code == "skill_layout_conflict"
+            }),
+            "应报告同名冲突: {:?}",
+            package.diagnostics
+        );
+
+        // canonical 目录不完整（没有 SKILL.md）时，选那个完整的方言目录，而不是拼接。
+        let bytes = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            ("skills/review/notes.md", b"canonical only\n"),
+            (".claude/skills/review/SKILL.md", b"# Claude review\n"),
+        ]);
+        let package = validate_package(&bytes, Some("pack.zip"), None).expect("incomplete");
+        assert_eq!(package.skills.len(), 1);
+        assert!(
+            package.skills[0].content.contains("# Claude review")
+                && !package.skills[0].content.contains("canonical only"),
+            "应保留完整目录: {}",
+            package.skills[0].content
+        );
+    }
+
+    #[test]
+    fn front_matter_requires_standalone_fences() {
+        // `---note` 不是分隔符：整段都是正文。
+        let text = "---note\nhello\n---\nbody";
+        let (front, body) = split_front_matter(text);
+        assert!(front.is_none(), "`---note` 不是 frontmatter: {front:?}");
+        assert_eq!(body, text, "没有 frontmatter 时正文原样保留");
+
+        // 正文里的 `---foo` 也不算结束分隔符。
+        assert!(
+            split_front_matter("---\nname: reviewer\n---foo\nbody\n")
+                .0
+                .is_none()
+        );
+
+        // 标准 frontmatter（LF）仍然解析。
+        let (front, body) =
+            split_front_matter("---\nname: reviewer\ndescription: d\n---\n\nDo it.\n");
+        let front = front.expect("LF frontmatter");
+        assert_eq!(front_value(&front, "name").as_deref(), Some("reviewer"));
+        assert_eq!(body.trim_start_matches('\n'), "Do it.\n");
+
+        // CRLF：起止分隔符都按整行识别。
+        let text = "---\r\nname: reviewer\r\ndescription: d\r\n---\r\n\r\nDo it.\r\n";
+        let (front, body) = split_front_matter(text);
+        let front = front.expect("CRLF frontmatter");
+        assert_eq!(front_value(&front, "name").as_deref(), Some("reviewer"));
+        assert_eq!(front_value(&front, "description").as_deref(), Some("d"));
+        assert_eq!(body.trim_start_matches(['\r', '\n']), "Do it.\r\n");
+
+        // 没有结束分隔符：不算 frontmatter，保留全文。
+        let text = "---\nname: reviewer\nno closing fence";
+        let (front, body) = split_front_matter(text);
+        assert!(front.is_none());
+        assert_eq!(body, text);
+    }
+
+    #[test]
+    fn crlf_subagent_instructions_are_clean() {
+        let bytes = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            (
+                "agents/reviewer.md",
+                b"---\r\nname: reviewer\r\ndescription: reviews\r\n---\r\n\r\nDo it.\r\n",
+            ),
+        ]);
+        let package = validate_package(&bytes, Some("pack.zip"), None).expect("crlf subagent");
+        assert_eq!(package.subagents.len(), 1);
+        assert_eq!(package.subagents[0].instructions, "Do it.\r\n");
     }
 }

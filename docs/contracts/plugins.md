@@ -2,8 +2,12 @@
 
 > 范围：16 条路由（plugins 10、marketplace 1、page-plugins 2、content-desk 2、billing 1）。
 > 迁移 [`0018_plugins.sql`](../../crates/roostbot-db/migrations/0018_plugins.sql) +
-> [`0023_plugin_provenance.sql`](../../crates/roostbot-db/migrations/0023_plugin_provenance.sql)。
+> [`0023_plugin_provenance.sql`](../../crates/roostbot-db/migrations/0023_plugin_provenance.sql) +
+> [`0062_plugin_installer_p2.sql`](../../crates/roostbot-db/migrations/0062_plugin_installer_p2.sql)。
 > 行为以本文为准；ADR [`0016`](../adr/0016-plugin-fan-out.md) 记录"插件是分发包装"的决策。
+> P2 安装器（issue #255，ADR [`0039`](../adr/0039-plugin-installer-p2.md)）的组件种类、
+> `renamed` 字段与 `plugin_secrets_required` / `mcp_handshake_failed` 两个 422 见 §1 / §3；
+> URL 安装入口（400 `invalid_source_url` / 502 `fetch_failed`）见 §3.1。
 > 其余 12b 路由（微信 / OAuth / 连接应用 / 日历）仍属于兄弟批次。
 
 ---
@@ -14,6 +18,7 @@
 plugin.json              必填
 mcp.json                 可选，{"mcpServers": {name: {type, command, args, env} | {type, url, headers}}}
 skills/<name>/SKILL.md   可选，可多个（一个目录一个技能）
+agents/<name>.md         可选，可多个（一个文件一个 subagent；P2）
 README.md                可选
 ```
 
@@ -26,7 +31,11 @@ README.md                可选
   "description": "每日行情简报", // 可选，≤ 2000 字符
   "author": "…",              // 可选
   "license": "MIT",           // 可选
-  "keywords": ["行情"]         // 可选，字符串数组
+  "keywords": ["行情"],        // 可选，字符串数组
+  "secrets": [                 // 可选，凭据声明（P2，closed schema）：安装前必须可解析
+    {"name": "GITHUB_TOKEN", "label": "GitHub", "description": "只读 token",
+     "docs_url": "https://…", "regex": "^ghp_"}   // label/description/docs_url/regex 可选
+  ]
 }
 ```
 
@@ -38,8 +47,23 @@ README.md                可选
 {"detail": {"code": "invalid_archive", "reason": "zip 打不开: …"}}
 {"detail": {"code": "multiple_plugins", "candidates": [".", "plugins/two"],
             "hint": "用 subdir 选中其中一个插件目录再上传"}}
+{"detail": {"code": "plugin_secrets_required",
+            "secrets": [{"name": "GITHUB_TOKEN", "label": "GitHub",
+                         "description": "", "docs_url": null, "regex": null}]}}
+{"detail": {"code": "mcp_handshake_failed",
+            "component": "github", "reason": "HTTP 探活失败（initialize 未成功）"}}
 ```
 
+- `plugin_secrets_required`：`plugin.json.secrets[]` 声明在用户级 vault 与本次上传的
+  `secrets` 里都解析不到。`detail.secrets` 原样回带未解析的声明（`name` 必填，
+  `label` / `description` / `docs_url` / `regex` 可选；未声明时为 `""` / `null`），
+  客户端据此弹凭据表单再带着值重试（前端 `pluginSecretsRequired`，
+  `apps/web/src/pages/ChatAgent/utils/api/plugins.ts:153`）；
+- `mcp_handshake_failed`：安装前的 MCP 探活失败，**整包不装**；`detail.component`
+  是 `mcpServers` 的 key，`detail.reason` 是失败原因（URL 非法 / 回环探活失败等，
+  上游细节只进服务端日志）。只有**真正执行了探测且失败**才返回该错误：stdio
+  一律不在安装期执行，非回环 HTTP 不探活（这些在 `report.probes` 里记
+  `skipped`，握手推迟到首次运行，见 §3）；
 - 包 ≤ **8 MiB**（`MAX_PACKAGE_BYTES`）→ 超限 **413 `upload_too_large`**；
 - 解包总量 ≤ 64 MiB、文件数 ≤ 2000（防 zip bomb）；路径逃逸（`..`）直接 422；
 - 没建模的顶层条目（LICENSE / 扩展目录）报 `info` 诊断，不阻断安装；
@@ -56,17 +80,28 @@ README.md                可选
 |---|---|---|
 | `skills/<name>/` | `skills` 表一行（用户级） | `skills.source_plugin = <插件名>` |
 | `mcpServers.<key>` | `mcp_servers` 表一行（用户 home 工作区） | `mcp_servers.source_plugin = <插件名>` |
+| `agents/<name>.md` | `plugin_subagents` 表一行（用户级，P2） | `plugin_subagents.source_plugin = <插件名>` |
 
-agent 侧只看见技能与 MCP server：`.agents/skills` 投影读 `skills`，
-MCP 消费者读 `mcp_servers`——**没有任何 `plugin__` 工具前缀**。
+agent 侧只看见技能、MCP server 与 subagent：`.agents/skills` 投影读 `skills`，
+MCP 消费者读 `mcp_servers`，subagent 运行时读 `plugin_subagents`——**没有任何
+`plugin__` 工具前缀**。
 
 - 技能名：1–80 字符，只允许字母 / 数字 / `.` `-` `_`（与 `/api/v1/skills` 同一规则）；
 - MCP server 名：`^[a-z0-9][a-z0-9_-]{0,63}$`；
-- `env` / `headers` 只保存**键名**（`env_refs` / `header_refs`），值绝不落库
-  （v1 没有 secret 绑定）；报告里带 `secrets_not_bound` warning；
-- 同名技能 / MCP server 已存在（用户自己建的或别的插件占着）→ 该组件 `exists`，
-  **不覆盖**；整个插件重复安装 → **409 `plugin_exists`**；
-- 组件级失败不拖垮整包：非法技能名 / 单条 MCP 配置坏 → 201 + `invalid` 状态。
+- subagent 名：`agents/<name>.md` 的文件名 / frontmatter `name` 先归一成小写
+  `[a-z0-9_-]`（其它字符折成 `-`，截断 64），归一结果须匹配
+  `^[a-z0-9_-]{1,64}$`；归一后与原文不同 → 组件 `renamed=true`（见 §3）；
+- `env` / `headers` 只保存**键名**（`env_refs` / `header_refs`），值绝不落库；
+  P2 起显式 `{"secret": "NAME"}` / `{"$secret": "NAME"}` 绑定只支持**同名**
+  （ref 名就是 vault 名：`{"secret": "KEY"}` 的 KEY 必须等于 env 变量名 /
+  header 名），跨名绑定在条目级明确拒绝（该条 `invalid`，reason 指向
+  「ref 名就是 vault 名」），不做静默错绑；内联明文仍只提示、不落库；引用的
+  凭据既不在 vault 也未在 `plugin.json.secrets[]` 声明时，报告带
+  `secrets_not_bound` warning 并跳过该条握手；
+- 同名技能 / MCP server / subagent 已存在（用户自己建的或别的插件占着）→ 该组件
+  `exists`，**不覆盖**；整个插件重复安装 → **409 `plugin_exists`**；
+- 组件级失败不拖垮整包：非法技能名 / 非法 subagent 名 / subagent 正文为空 /
+  单条 MCP 配置坏 → 201 + `invalid` 状态。
 
 ---
 
@@ -75,10 +110,10 @@ MCP 消费者读 `mcp_servers`——**没有任何 `plugin__` 工具前缀**。
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/v1/plugins` | 列表（`?limit=`，默认 50 / 上限 200） |
-| `POST` | `/api/v1/plugins` | `{source_url}` 远程安装：v1 **501 `source_url_unsupported`** |
+| `POST` | `/api/v1/plugins` | `{source_url}` 远程安装（http/https，≤ 8 MiB）→ 201 + `Content-Location` + `{plugin, report}` |
 | `POST` | `/api/v1/plugins/upload` | **multipart**（`file` + 可选 `subdir`），201 |
 | `GET` | `/api/v1/plugins/{name}` | 单个（含组件状态） |
-| `DELETE` | `/api/v1/plugins/{name}` | 卸载：删两类 fan-out 行 + 插件行，204 |
+| `DELETE` | `/api/v1/plugins/{name}` | 卸载：删三类 fan-out 行 + 插件行，204 |
 | `PATCH` | `/api/v1/plugins/{name}/enabled` | 插件级启停（不删行） |
 | `GET` | `/api/v1/plugins/{name}/export` | 重新打成 zip（可再次上传） |
 | `POST` | `/api/v1/plugins/{name}/update` | 远程更新：v1 **501 `source_url_unsupported`** |
@@ -103,13 +138,19 @@ MCP 消费者读 `mcp_servers`——**没有任何 `plugin__` 工具前缀**。
     {"kind": "skill", "key": "review", "name": "review", "status": "enabled",
      "enabled": true, "source_plugin": "market-brief"},
     {"kind": "mcp", "key": "github", "name": "github", "status": "enabled",
+     "enabled": true, "source_plugin": "market-brief"},
+    {"kind": "subagent", "key": "reviewer", "name": "reviewer", "status": "enabled",
      "enabled": true, "source_plugin": "market-brief"}
   ],
+  "content_hash": "sha256:…",            // 整包规范化指纹；0062 前旧行为 ""
   "installed_at": "…", "updated_at": "…"
 }
 ```
 
 - 插件是**用户级**：路径里没有工作区段；`plugins.workspace_id` 列预留（v1 恒 `null`）。
+- `content_hash`：整包规范化 sha256（`sha256:<hex>`），更新时覆写，同版本改内容
+  也能被看见；P2（0062）之前的旧行是空串 `""`。它不是并发令牌，只是内容指纹
+  （ADR 0039）；前端 `PluginInfo` 没有对应字段（后端额外字段）。
 - 上传 / 更新响应是 `{plugin: PluginView, report: InstallReport}`：
 
 ```jsonc
@@ -119,26 +160,93 @@ MCP 消费者读 `mcp_servers`——**没有任何 `plugin__` 工具前缀**。
   "report": {
     "components": [
       {"kind": "skill", "key": "review", "name": "review", "status": "created",
-       "reason": "", "warnings": []},
+       "renamed": false, "reason": "", "warnings": []},
       {"kind": "mcp", "key": "Bad_Name", "name": "", "status": "invalid",
-       "reason": "MCP server 名必须匹配 …", "warnings": []},
+       "renamed": false, "reason": "MCP server 名必须匹配 …", "warnings": []},
       {"kind": "skill", "key": "taken", "name": "taken", "status": "exists",
-       "reason": "同名技能已存在，保持原样", "warnings": []}
+       "renamed": false, "reason": "同名技能已存在，保持原样", "warnings": []},
+      {"kind": "subagent", "key": "Reviewer.md", "name": "reviewer", "status": "created",
+       "renamed": true, "reason": "", "warnings": []}
     ],
     "diagnostics": [
       {"level": "info", "scope": "plugin", "target": "LICENSE",
        "code": "unmodeled_file", "message": "…"}
     ],
-    "servers_created": 0, "skills_created": 1
+    "servers_created": 0, "skills_created": 1, "subagents_created": 1,
+    "probes": [
+      {"component": "github", "transport": "http", "status": "passed", "reason": ""},
+      {"component": "local", "transport": "stdio", "status": "skipped",
+       "reason": "安装期不执行上传包指定的宿主程序（安全）；stdio 握手推迟到首次运行"}
+    ]
   }
 }
 ```
 
+- `kind` ∈ `skill` / `mcp` / `subagent`（P2 起；`subagent` 来自 `agents/<name>.md`，
+  落到 `plugin_subagents`）；
+- `renamed`：组件落库名与包内身份不同时为 `true`（subagent 的
+  `Reviewer.md` / frontmatter `name: Reviewer` → `reviewer`）。该字段在 P2 之前的
+  组件记录里不存在，反序列化按 `false` 处理（`#[serde(default)]`）；P2 起的
+  安装响应**恒带**这个键。前端类型见
+  `apps/web/src/pages/ChatAgent/utils/api/plugins.ts:38`（`PluginComponentResult`）；
 - `status` ∈ `created` / `exists` / `updated` / `invalid` / `skipped`；
+- `report` 的其余字段：`diagnostics`；`servers_created` / `skills_created` /
+  `subagents_created`（按 `status=created` 计数）；`secrets_created`（本次写进
+  vault 的凭据名）；`secrets_required`（成功时为空，防御字段）；`dropped_files`
+  （未建模的包内顶层条目）；
+- `probes`：每个**可解析**的 `mcpServers` 条目的安装期探测结果——
+  `component`（条目 key）/ `transport`（`stdio` / `sse` / `http`）/ `status`
+  （`passed` / `skipped`）/ `reason`。`skipped` 表示**没有做握手**（stdio 一律
+  不执行上传包指定的宿主程序；非回环 HTTP 不探活；引用的凭据不在 vault 也
+  跳过），**不是通过**——真正的握手推迟到首次运行。`mcp_handshake_failed` 只在
+  确实执行了探测且失败时返回（当前只有回环 HTTP）；解析失败的条目在
+  `components` 里报 `invalid`，不进 `probes`；
 - `PATCH …/enabled` 缺 `enabled` → 400 `invalid_enabled`；停用后技能**不在**
-  `.agents/skills` 投影里、MCP server 不启用，但**行还在**；
+  `.agents/skills` 投影里、MCP server 与 subagent 不启用，但**行还在**；
 - `update/upload` 的包名必须与路径名一致，否则 **409 `name_mismatch`**；
 - 上游 `plugin.json` 的未知字段在 export 时原样回写（round-trip）。
+
+### 3.1 URL 安装（`POST /api/v1/plugins`）
+
+请求体只认 `{"source_url": "https://…/pack.zip"}`（其它字段忽略；请求体不是
+合法 JSON → 400 `invalid_source_url`，`reason: "invalid_body"`）。
+
+- 只认 `http` / `https`；URL 里不允许 username / password。预签名 URL 的 query
+  可以带，但写进 `plugins.source_ref` 时只保留 `scheme://host[:port]/path`
+  （丢掉 query / fragment），避免把签名落库；
+- 下载成功后与 multipart 上传走**完全同一条**校验 + 安装管线：**201**、
+  `Content-Location: /api/v1/plugins/{name}`、响应体 `{plugin, report}`
+  （report 含 `probes` 等，见上）；同名插件仍是 **409 `plugin_exists`**
+  （不静默更新）；
+- URL 安装没有 multipart 的 `subdir` / `secrets` 请求字段：包里声明的凭据必须
+  已在 vault，否则 422 `plugin_secrets_required`；多插件归档 → 422
+  `multiple_plugins`；
+- 包 > 8 MiB → **413 `upload_too_large`**（先看 `Content-Length`，再对流式字节
+  累加兜底，都在下载闸门内完成）；
+- 远程更新 `POST /api/v1/plugins/{name}/update` **仍是 501
+  `source_url_unsupported`**（本次只做新装）。
+
+错误：
+
+```jsonc
+// 400：URL 本身不合法，或目标地址不允许
+{"detail": {"code": "invalid_source_url", "field": "source_url",
+            "reason": "loopback"}}
+// 502：下载失败；仅 upstream_status 附带上游状态码
+{"detail": {"code": "fetch_failed", "reason": "upstream_status", "status": 404}}
+```
+
+- `invalid_source_url`（400）的 `reason`：URL 形状 `missing` / `invalid_body` /
+  `too_long` / `malformed` / `unsupported_scheme` / `credentials_not_allowed` /
+  `missing_host` / `missing_port` / `invalid_host`；目标地址 `loopback` /
+  `private` / `link_local` / `unspecified` / `multicast` / `broadcast` /
+  `reserved` / `documentation` / `unique_local`。地址检查覆盖 URL 字面量与 DNS
+  解析结果（IPv4-mapped IPv6 按内嵌 IPv4 判）；
+- `fetch_failed`（502）的 `reason`：`dns` / `connect` / `timeout` / `redirect` /
+  `body` / `upstream_status`（后者带 `status`）。上游响应体与 reqwest 错误原文
+  不返回给客户端，只进服务端日志；
+- 出站闸门：禁止重定向（3xx 直接失败）、不读代理环境变量、自行解析并 DNS
+  钉住、10 s 总超时（建连 5 s）、只允许公网目标。
 
 ---
 
@@ -262,7 +370,7 @@ topic, clip}`、默认风格 `style-default`；`revision` 从 0 起，成功写�
 
 ---
 
-## 8. 存储（迁移 0018 + 0023）
+## 8. 存储（迁移 0018 + 0023 + 0062）
 
 ```
 plugins(id, user_id, workspace_id?, name, version, description?, manifest jsonb,
@@ -279,6 +387,11 @@ mcp_servers(..., source_plugin text?)
 
 - `skills` / `mcp_servers` 上的部分索引 `(user_id, source_plugin)` /
   `(workspace_id, source_plugin)` 是卸载 / 启停的定位器；
+- P2（0062）：`plugins` 加 `content_hash text not null default ''`（整包规范化
+  sha256，空串 = 0062 之前的旧行）；新表
+  `plugin_subagents(id, user_id, name, display_name, description, instructions,
+  enabled, source_plugin, created_at, updated_at)`，唯一索引
+  `(user_id, lower(name))`，provenance 索引 `(user_id, source_plugin)`；
 - `Stores` 仍只加**一个字段**（`plugins: Arc<dyn PluginStore>`）；fan-out 直接
   复用既有的 `skills` / `mcp` store；
 - 内存实现（无数据库模式 / 契约测试）与 Postgres 实现逐条对齐语义。
@@ -287,15 +400,18 @@ mcp_servers(..., source_plugin text?)
 
 ## 9. 明确不做 / 与 dsalpha 的差距
 
-- **远程来源**：`source_url`（git / archive）与远程更新 501。v1 只收上传包。
+- **远程来源**：已实现 `POST /plugins` 的 `{source_url}` URL 安装（仅公网
+  http/https，见 §3.1）；git / archive 等其它来源与远程更新仍 501。
 - **sse-upgrades**：501；legacy `sse` 条目按原样装成 `sse` server，
   探测 / 升级成 streamable HTTP 属 MCP 细节（mcpp 批次）。
-- **secrets / bindings**：包里的 `env` / `headers` 值不落库、不写 vault，
-  也没有 `POST /plugins/{name}/bindings`；用户需自行配置 secret 引用。
+- **secrets / bindings**：包里的 `env` / `headers` 内联明文不落库、不写 vault
+  （P2 只把显式声明 / 本次上传的凭据值写进用户级 vault）；没有
+  `POST /plugins/{name}/bindings`，`{"secret": "NAME"}` 绑定随包带着走，
+  不在服务端单独管理；
 - **多文件技能归档**：`skills` 表只有一个 `content` 字段，`references/` 等按
   约定拼进正文；dsalpha 的多文件归档 / 对象存储不在 v1。
-- **子代理 / 命令组件**：dsalpha 的 `agents/`、slash command 不在本批；
-  报告里只会有 `skill` / `mcp` 两种 kind。
+- **命令组件**：dsalpha 的 slash command 不在本批；`agents/<name>.md` 已在 P2
+  装成 `subagent`（报告里因此有三种 `kind`，见 §3）。
 - **部分道具**：安装整体不是事务（先占名 → fan-out → 报告；失败回滚已写行），
   与 dsalpha 的取舍一致。
 - **市场写操作 / 远端商店**：只读本地静态清单，也不做缓存。

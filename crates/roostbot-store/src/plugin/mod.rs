@@ -136,7 +136,8 @@ pub struct Plugin {
     pub readme: Option<String>,
     /// 安装报告里的每组件结果（含没有落行的 invalid / skipped）。
     pub components: Vec<PluginComponent>,
-    /// 上传文件名（v1 只有 upload 一种安装来源）。
+    /// 安装来源描述：multipart 上传为文件名，URL 安装为去掉 query/fragment 的
+    /// 来源 URL（预签名凭据不落库）。
     pub source_ref: Option<String>,
     /// 整包规范化内容指纹（issue #255）。
     pub content_hash: String,

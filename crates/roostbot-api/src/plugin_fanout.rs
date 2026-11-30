@@ -39,6 +39,25 @@ use crate::plugins_package::{Diagnostic, McpEntryPlan, ValidatedPackage};
 use crate::routes::workspaces::ensure_home_workspace;
 use crate::state::AppState;
 
+/// 一条 MCP 条目的**安装期**探测结果。
+///
+/// 安装期的探测边界是安全边界（CodeRabbit #291）：
+/// - stdio 命令**不在安装期执行**——上传包指定的宿主程序不能借安装请求启动；
+/// - HTTP 只对回环地址探活，且不跟随重定向；公网 URL 不做安装期探活，
+///   避免把安装请求变成 SSRF 跳板。
+///
+/// 因此 `skipped` 是正常状态（不是"握手通过"），真正的握手推迟到首次运行。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProbeReport {
+    /// MCP 条目的 key。
+    pub component: String,
+    /// `stdio` / `http` / `sse`。
+    pub transport: String,
+    /// `passed` / `skipped`。
+    pub status: &'static str,
+    pub reason: String,
+}
+
 /// 一次安装 / 更新做过的事。形状照 dsalpha 的 `InstallReport`。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct InstallReport {
@@ -54,12 +73,15 @@ pub struct InstallReport {
     pub secrets_required: Vec<crate::plugins_package::SecretPlan>,
     /// 没有被建模的包内顶层条目（README 之外的 LICENSE / 扩展目录）。
     pub dropped_files: Vec<String>,
+    /// 每个 MCP 条目的安装期探测状态（`passed` / `skipped` 及原因）。
+    pub probes: Vec<ProbeReport>,
 }
 
 impl InstallReport {
     fn new(
         components: Vec<PluginComponent>,
         diagnostics: Vec<Diagnostic>,
+        probes: Vec<ProbeReport>,
         secrets_created: Vec<String>,
         package: &ValidatedPackage,
     ) -> Self {
@@ -78,6 +100,7 @@ impl InstallReport {
             secrets_created,
             secrets_required: Vec::new(),
             dropped_files: package.dropped_files.clone(),
+            probes,
         }
     }
 }
@@ -102,49 +125,85 @@ pub async fn install(
     let user_id = principal.user_id.clone();
 
     // 先校验后写库：数量上限、凭据可解析、server 握手都在任何行落库之前。
-    let mut preflight_diagnostics =
+    let (mut preflight_diagnostics, probes) =
         preflight(state, principal, package, provided_secrets, false).await?;
-    let secrets_created = write_provided_secrets(state, principal, provided_secrets).await?;
-    let home = ensure_home_workspace(state, principal).await?;
+    // vault 是另一处持久层：安装失败要把本次写进去的凭据恢复原值（新增的删掉、
+    // 覆盖的写回旧密文），否则"同名插件冲突"之类的失败会留下副作用。
+    let vault_backup = backup_provided_secrets(state, principal, provided_secrets).await?;
+    let secrets_created = match write_provided_secrets(state, principal, provided_secrets).await {
+        Ok(created) => created,
+        Err(err) => {
+            restore_provided_secrets(state, principal, &vault_backup).await;
+            return Err(err);
+        }
+    };
+    let home = match ensure_home_workspace(state, principal).await {
+        Ok(home) => home,
+        Err(err) => {
+            restore_provided_secrets(state, principal, &vault_backup).await;
+            return Err(err.into());
+        }
+    };
 
     // 先占插件名：同名 → 409，且一个组件都还没写。
-    let plugin = state
+    let plugin = match state
         .stores
         .plugins
         .create_plugin(NewPlugin {
             user_id: user_id.clone(),
             workspace_id: None,
             manifest: package.manifest.clone(),
-            mcp_document: package.mcp_document.clone(),
+            mcp_document: sanitize_mcp_document(package.mcp_document.as_ref()),
             readme: package.readme.clone(),
             components: Vec::new(),
             source_ref,
             content_hash: package.content_hash.clone(),
             enabled: true,
         })
-        .await?;
+        .await
+    {
+        Ok(plugin) => plugin,
+        Err(err) => {
+            restore_provided_secrets(state, principal, &vault_backup).await;
+            return Err(err.into());
+        }
+    };
 
     match fan_out(state, &user_id, home.id, package).await {
         Ok((components, mut diagnostics)) => {
             diagnostics.append(&mut preflight_diagnostics);
-            let plugin = state
+            match state
                 .stores
                 .plugins
                 .set_components(&user_id, &plugin.name, components.clone())
-                .await?;
-            Ok(Installed {
-                plugin,
-                report: InstallReport::new(components, diagnostics, secrets_created, package),
-            })
+                .await
+            {
+                Ok(plugin) => Ok(Installed {
+                    plugin,
+                    report: InstallReport::new(
+                        components,
+                        diagnostics,
+                        probes,
+                        secrets_created,
+                        package,
+                    ),
+                }),
+                Err(err) => {
+                    rollback(state, &user_id, home.id, &plugin.name).await;
+                    restore_provided_secrets(state, principal, &vault_backup).await;
+                    Err(err.into())
+                }
+            }
         }
         Err(err) => {
             rollback(state, &user_id, home.id, &plugin.name).await;
+            restore_provided_secrets(state, principal, &vault_backup).await;
             Err(err)
         }
     }
 }
 
-/// 用新包替换已安装插件：先删旧 fan-out，再装新的。
+/// 用新包替换已安装插件：先删旧 fan-out，再装新的；任一步失败都把旧安装放回去。
 pub async fn replace(
     state: &AppState,
     principal: &Principal,
@@ -168,51 +227,120 @@ pub async fn replace(
     }
 
     // 更新也必须先校验：失败时旧安装原样保留（不先删旧 fan-out）。
-    let mut preflight_diagnostics =
+    let (mut preflight_diagnostics, probes) =
         preflight(state, principal, package, provided_secrets, true).await?;
-    let secrets_created = write_provided_secrets(state, principal, provided_secrets).await?;
-    let home = ensure_home_workspace(state, principal).await?;
+    let vault_backup = backup_provided_secrets(state, principal, provided_secrets).await?;
+    let secrets_created = match write_provided_secrets(state, principal, provided_secrets).await {
+        Ok(created) => created,
+        Err(err) => {
+            restore_provided_secrets(state, principal, &vault_backup).await;
+            return Err(err);
+        }
+    };
+    let home = match ensure_home_workspace(state, principal).await {
+        Ok(home) => home,
+        Err(err) => {
+            restore_provided_secrets(state, principal, &vault_backup).await;
+            return Err(err.into());
+        }
+    };
 
+    // 更新会先删旧 fan-out；失败时必须能把这些行原样放回去（组件跟着旧安装恢复，
+    // 而不是把插件行一起删掉——那是新装失败的回滚语义）。
+    let old_fan_out = match snapshot_fan_out(state, &user_id, home.id, name).await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            restore_provided_secrets(state, principal, &vault_backup).await;
+            return Err(err);
+        }
+    };
     // 旧组件先清掉：不删的话 mcp 同名会报 exists、改名会留孤儿行。
-    delete_fan_out(state, &user_id, home.id, name).await?;
+    if let Err(err) = delete_fan_out(state, &user_id, home.id, name).await {
+        restore_fan_out(state, &user_id, home.id, name, &old_fan_out).await;
+        restore_provided_secrets(state, principal, &vault_backup).await;
+        return Err(err);
+    }
 
     match fan_out(state, &user_id, home.id, package).await {
         Ok((components, mut diagnostics)) => {
             diagnostics.append(&mut preflight_diagnostics);
-            let plugin = state
-                .stores
-                .plugins
-                .update_plugin(
-                    &user_id,
-                    &existing.name,
-                    NewPlugin {
-                        user_id: user_id.clone(),
-                        workspace_id: None,
-                        manifest: package.manifest.clone(),
-                        mcp_document: package.mcp_document.clone(),
-                        readme: package.readme.clone(),
-                        components: Vec::new(),
-                        source_ref,
-                        content_hash: package.content_hash.clone(),
-                        enabled: existing.enabled,
-                    },
-                )
-                .await?;
-            let plugin = state
-                .stores
-                .plugins
-                .set_components(&user_id, &plugin.name, components.clone())
-                .await?;
-            Ok(Installed {
-                plugin,
-                report: InstallReport::new(components, diagnostics, secrets_created, package),
-            })
+            match apply_update(
+                state,
+                principal,
+                &existing,
+                package,
+                source_ref,
+                components.clone(),
+            )
+            .await
+            {
+                Ok(plugin) => Ok(Installed {
+                    plugin,
+                    report: InstallReport::new(
+                        components,
+                        diagnostics,
+                        probes,
+                        secrets_created,
+                        package,
+                    ),
+                }),
+                Err(err) => {
+                    restore_fan_out(state, &user_id, home.id, name, &old_fan_out).await;
+                    restore_plugin_facts(state, &user_id, &existing).await;
+                    restore_provided_secrets(state, principal, &vault_backup).await;
+                    Err(err)
+                }
+            }
         }
         Err(err) => {
-            rollback(state, &user_id, home.id, name).await;
+            restore_fan_out(state, &user_id, home.id, name, &old_fan_out).await;
+            restore_plugin_facts(state, &user_id, &existing).await;
+            restore_provided_secrets(state, principal, &vault_backup).await;
             Err(err)
         }
     }
+}
+
+/// 更新安装事实 + 组件报告；插件停用时让新组件跟随父插件状态。
+async fn apply_update(
+    state: &AppState,
+    principal: &Principal,
+    existing: &Plugin,
+    package: &ValidatedPackage,
+    source_ref: Option<String>,
+    components: Vec<PluginComponent>,
+) -> Result<Plugin, PluginError> {
+    let user_id = &principal.user_id;
+    let plugin = state
+        .stores
+        .plugins
+        .update_plugin(
+            user_id,
+            &existing.name,
+            NewPlugin {
+                user_id: user_id.clone(),
+                workspace_id: None,
+                manifest: package.manifest.clone(),
+                mcp_document: sanitize_mcp_document(package.mcp_document.as_ref()),
+                readme: package.readme.clone(),
+                components: Vec::new(),
+                source_ref,
+                content_hash: package.content_hash.clone(),
+                enabled: existing.enabled,
+            },
+        )
+        .await?;
+    let plugin = state
+        .stores
+        .plugins
+        .set_components(user_id, &plugin.name, components)
+        .await?;
+    // 更新已停用的插件时，新建的 subagent 默认是启用的；fan-out 完成后按父插件
+    // 状态同步一次，避免"父插件停用、组件却在跑"的分裂状态。
+    if !existing.enabled {
+        sync_components_enabled(state, principal, &existing.name, false).await?;
+    }
+    Ok(plugin)
 }
 
 /// 卸载：按 provenance 删技能行 / MCP server 行，再删插件行。
@@ -255,10 +383,24 @@ pub async fn set_enabled(
         .plugins
         .set_plugin_enabled(&user_id, name, enabled)
         .await?;
+    sync_components_enabled(state, principal, name, enabled).await?;
+    Ok(plugin)
+}
+
+/// 把插件名下的三种组件行同步到同一个启用状态（不删行）。
+///
+/// 启停接口与"更新已停用插件"共用：更新会重建组件行，重建后必须再同步一次。
+async fn sync_components_enabled(
+    state: &AppState,
+    principal: &Principal,
+    name: &str,
+    enabled: bool,
+) -> Result<(), PluginError> {
+    let user_id = &principal.user_id;
     state
         .stores
         .skills
-        .set_enabled_by_source_plugin(&user_id, name, enabled)
+        .set_enabled_by_source_plugin(user_id, name, enabled)
         .await
         .map_err(skill_error)?;
     let home = ensure_home_workspace(state, principal).await?;
@@ -271,9 +413,9 @@ pub async fn set_enabled(
     state
         .stores
         .plugins
-        .set_plugin_subagents_enabled(&user_id, name, enabled)
+        .set_plugin_subagents_enabled(user_id, name, enabled)
         .await?;
-    Ok(plugin)
+    Ok(())
 }
 
 /// 插件 fen-out 出来的技能行（含停用的）。
@@ -328,18 +470,21 @@ async fn existing_home_workspace(
 
 // ---------------------------------------------------------------- 安装前检查
 
-/// 安装 / 更新前的**纯检查**：数量上限、凭据可解析、MCP server 握手。
+/// 安装 / 更新前的**纯检查**：数量上限、凭据可解析、MCP server 探测。
 ///
-/// 这里在任何写库动作之前返回；失败时调用方一个组件都没写。除了 `SecretsRequired`
-/// 与 `ProbeFailed`，其余发现（缺少未声明的 secret、远端 server 跳过探活）走
-/// diagnostics，不阻断安装。
+/// 这里在任何写库动作之前返回；失败时调用方一个组件都没写。返回
+/// `(diagnostics, probes)`：`probes` 里 `skipped` 的条目表示安装期**没有**做
+/// 握手（stdio 一律不执行；非回环 HTTP 不探活）——这不是"通过"，调用方要能看到。
+///
+/// 除了 `SecretsRequired` 与 `ProbeFailed`，其余发现（缺少未声明的 secret、
+/// 远端 server 跳过探活）走 diagnostics，不阻断安装。
 async fn preflight(
     state: &AppState,
     principal: &Principal,
     package: &ValidatedPackage,
     provided: &BTreeMap<String, String>,
     updating: bool,
-) -> Result<Vec<Diagnostic>, PluginError> {
+) -> Result<(Vec<Diagnostic>, Vec<ProbeReport>), PluginError> {
     let user_id = &principal.user_id;
     if !updating {
         let installed = state
@@ -379,6 +524,7 @@ async fn preflight(
         .map(|secret| secret.name.as_str())
         .collect();
     let mut diagnostics = Vec::new();
+    let mut probes = Vec::new();
     for entry in &package.mcp {
         // 坏条目只影响自己：fan-out 会报 invalid，这里不探活。
         let Ok(plan) = parse_mcp_entry(entry) else {
@@ -402,27 +548,38 @@ async fn preflight(
                     unreachable.join(", ")
                 ),
             });
+            probes.push(ProbeReport {
+                component: entry.key.clone(),
+                transport: plan.transport.to_string(),
+                status: "skipped",
+                reason: format!("引用的凭据不在 vault 里（{}）", unreachable.join(", ")),
+            });
             continue;
         }
-        probe_entry(&entry.key, &plan).await?;
+        probes.push(probe_entry(state, &vault.ciphertexts, provided, &entry.key, &plan).await?);
     }
-    Ok(diagnostics)
+    Ok((diagnostics, probes))
 }
 
 /// 把用户本次上传提供的凭据写进用户级 vault（明文只在请求里存在）。
+///
+/// **先把所有名字校验完再写**：否则排在前面的合法名会留下半套凭据；调用方的
+/// vault 回滚只是兜底，正常路径不该产生副作用。
 async fn write_provided_secrets(
     state: &AppState,
     principal: &Principal,
     provided: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, PluginError> {
-    let mut created = Vec::with_capacity(provided.len());
-    for (name, value) in provided {
+    for name in provided.keys() {
         if !valid_secret_name(name) {
             return Err(PluginError::BadRequest(json!({
                 "code": "invalid_secret_name",
                 "name": name,
             })));
         }
+    }
+    let mut created = Vec::with_capacity(provided.len());
+    for (name, value) in provided {
         let ciphertext = state.secrets.seal(value).map_err(|err| {
             PluginError::Internal(json!({
                 "code": "secret_seal_failed",
@@ -474,120 +631,51 @@ fn valid_secret_name(name: &str) -> bool {
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 一次握手 / 探活。失败 = 整包拒绝（422 `mcp_handshake_failed`）。
-async fn probe_entry(component: &str, plan: &McpPlan) -> Result<(), PluginError> {
-    match plan.transport {
-        McpTransport::Stdio => probe_stdio(component, plan).await,
-        McpTransport::Sse | McpTransport::Http => probe_http(component, plan).await,
-    }
-}
-
-async fn probe_stdio(component: &str, plan: &McpPlan) -> Result<(), PluginError> {
-    let Some(command) = plan.command.as_deref() else {
-        return Ok(());
-    };
-    // 裸命令（npx / uvx / node…）不在这里执行：安装时拉依赖既慢又会跑包里的
-    // 任意代码。真正的握手推迟到第一次运行（CI / 生产都不保证 PATH 里有它们，
-    // 因此这里不做存在性判定，避免把"没装 node"误判成"插件坏了"）。
-    if !command.contains('/') {
-        return Ok(());
-    }
-    if !std::path::Path::new(command).is_file() {
-        return Err(PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: format!("stdio 命令不存在: {command}"),
-        });
-    }
-    stdio_handshake(component, command, &plan.args).await
-}
-
-async fn stdio_handshake(
+/// 一次安装期探测。探测失败 = 整包拒绝（422 `mcp_handshake_failed`）。
+///
+/// 安全边界（CodeRabbit #291）：
+/// - **stdio 不执行**：`is_file()` 只证明文件存在，不能证明调用方有权以服务身份
+///   启动它；安装期执行上传包指定的宿主程序 = 上传即可 RCE。
+/// - **HTTP 只探回环地址，且探测客户端禁止重定向**：否则回环上的服务可以把探测
+///   请求跳到任意目标（SSRF 跳板）。非回环地址不做安装期探活。
+///
+/// 未执行的条目返回 `skipped`（不是"通过"），在安装报告的 `probes` 里如实标明。
+async fn probe_entry(
+    state: &AppState,
+    vault: &BTreeMap<String, Vec<u8>>,
+    provided: &BTreeMap<String, String>,
     component: &str,
-    command: &str,
-    args: &[String],
-) -> Result<(), PluginError> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let mut child = tokio::process::Command::new(command)
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| PluginError::ProbeFailed {
+    plan: &McpPlan,
+) -> Result<ProbeReport, PluginError> {
+    let transport = plan.transport.to_string();
+    match plan.transport {
+        McpTransport::Stdio => Ok(ProbeReport {
             component: component.to_owned(),
-            reason: format!("stdio 启动失败: {err}"),
-        })?;
-    let Some(mut stdin) = child.stdin.take() else {
-        return Err(PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: "stdio 进程没有 stdin".to_owned(),
-        });
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return Err(PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: "stdio 进程没有 stdout".to_owned(),
-        });
-    };
-    let initialize = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "roostbot-plugin-probe", "version": "0.1.0"},
+            transport,
+            status: "skipped",
+            reason: "安装期不执行上传包指定的宿主程序（安全）；stdio 握手推迟到首次运行".to_owned(),
+        }),
+        McpTransport::Sse | McpTransport::Http => {
+            probe_http(state, vault, provided, component, plan).await
         }
-    });
-    stdin
-        .write_all(initialize.to_string().as_bytes())
-        .await
-        .map_err(|err| PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: format!("stdio 写 initialize 失败: {err}"),
-        })?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|err| PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: format!("stdio 写换行失败: {err}"),
-        })?;
-    let mut lines = BufReader::new(stdout).lines();
-    let reply = tokio::time::timeout(PROBE_TIMEOUT, async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(value) = serde_json::from_str::<Value>(&line)
-                && value.get("id").and_then(Value::as_u64) == Some(1)
-            {
-                return Some(value);
-            }
-        }
-        None
-    })
-    .await;
-    let _ = child.kill().await;
-    match reply {
-        Ok(Some(value)) if value.get("error").is_none() => Ok(()),
-        Ok(Some(value)) => Err(PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: format!("initialize 返回错误: {value}"),
-        }),
-        Ok(None) => Err(PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: "stdio 进程在握手前退出".to_owned(),
-        }),
-        Err(_) => Err(PluginError::ProbeFailed {
-            component: component.to_owned(),
-            reason: format!("initialize 超时（{}s）", PROBE_TIMEOUT.as_secs()),
-        }),
     }
 }
 
-async fn probe_http(component: &str, plan: &McpPlan) -> Result<(), PluginError> {
+async fn probe_http(
+    state: &AppState,
+    vault: &BTreeMap<String, Vec<u8>>,
+    provided: &BTreeMap<String, String>,
+    component: &str,
+    plan: &McpPlan,
+) -> Result<ProbeReport, PluginError> {
+    let transport = plan.transport.to_string();
     let Some(raw) = plan.url.as_deref() else {
-        return Ok(());
+        return Ok(ProbeReport {
+            component: component.to_owned(),
+            transport,
+            status: "skipped",
+            reason: "条目没有 url".to_owned(),
+        });
     };
     let url = url::Url::parse(raw).map_err(|err| PluginError::ProbeFailed {
         component: component.to_owned(),
@@ -599,17 +687,57 @@ async fn probe_http(component: &str, plan: &McpPlan) -> Result<(), PluginError> 
             reason: "url 必须是 http / https".to_owned(),
         });
     }
-    // 只探活回环地址：公网 URL 的可用性不该由安装请求来决定（也会变成 SSRF 跳板）。
-    // 远端 server 的连接错误在第一次运行时由 MCP 层报，安装不做假承诺。
+    // 公网 URL 的可用性不该由安装请求来决定（也会变成 SSRF 跳板）：只探回环。
     if !url.host_str().is_some_and(is_loopback_host) {
-        return Ok(());
-    }
-    crate::mcp_direct::probe_http_endpoint(raw, PROBE_TIMEOUT)
-        .await
-        .map_err(|err| PluginError::ProbeFailed {
+        return Ok(ProbeReport {
             component: component.to_owned(),
-            reason: format!("HTTP 探活失败: {err}"),
-        })
+            transport,
+            status: "skipped",
+            reason: "非回环地址不在安装期探活（避免 SSRF）；首次运行时握手".to_owned(),
+        });
+    }
+    // 用**用户自己的**已解析凭据去探回环端点：只发给回环目标，且探测客户端不跟随
+    // 重定向（见 `probe_http_endpoint`）。其他地址一概不发送凭据。
+    let headers = resolved_header_values(state, vault, provided, &plan.header_refs);
+    crate::mcp_direct::probe_http_endpoint(raw, headers, PROBE_TIMEOUT)
+        .await
+        .map_err(|err| {
+            // 上游回复可能是内部服务信息：只进服务端日志，对用户给稳定短语。
+            tracing::warn!(component = %component, error = ?err, "插件 MCP HTTP 探活失败");
+            PluginError::ProbeFailed {
+                component: component.to_owned(),
+                reason: "HTTP 探活失败（initialize 未成功）".to_owned(),
+            }
+        })?;
+    Ok(ProbeReport {
+        component: component.to_owned(),
+        transport,
+        status: "passed",
+        reason: String::new(),
+    })
+}
+
+/// 把 header refs 解析成实际发送的 header 值（vault 里是密文，按需解封）。
+fn resolved_header_values(
+    state: &AppState,
+    vault: &BTreeMap<String, Vec<u8>>,
+    provided: &BTreeMap<String, String>,
+    names: &[String],
+) -> Vec<(String, String)> {
+    let mut values = Vec::new();
+    for name in names {
+        let value = if let Some(value) = provided.get(name) {
+            Some(value.clone())
+        } else {
+            vault
+                .get(name)
+                .and_then(|ciphertext| state.secrets.open(ciphertext).ok())
+        };
+        if let Some(value) = value {
+            values.push((name.clone(), value));
+        }
+    }
+    values
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -705,11 +833,11 @@ async fn fan_out(
             );
             continue;
         }
-        if plan.instructions.is_empty() {
+        if plan.instructions.trim().is_empty() {
             components.push(
                 PluginComponent::new(kind, plan.key.clone(), "invalid")
                     .with_name(&plan.name)
-                    .with_reason("subagent 没有正文（instructions 为空）"),
+                    .with_reason("subagent 没有正文（instructions 为空或只有空白）"),
             );
             continue;
         }
@@ -733,7 +861,7 @@ async fn fan_out(
             Ok(_) => components.push(component),
             Err(roostbot_store::PluginStoreError::Exists(_)) => {
                 "exists".clone_into(&mut component.status);
-                component.reason = "同名 subagent 已存在，保持原样".to_owned();
+                "同名 subagent 已存在，保持原样".clone_into(&mut component.reason);
                 components.push(component);
             }
             Err(err) => return Err(err.into()),
@@ -852,6 +980,269 @@ async fn rollback(state: &AppState, user_id: &str, workspace_id: WorkspaceId, na
     if let Err(err) = state.stores.plugins.delete_plugin(user_id, name).await {
         tracing::warn!(plugin = %name, error = ?err, "插件安装回滚：删插件行失败");
     }
+}
+
+// ---------------------------------------------------------------- 更新回滚（快照 / 恢复）
+
+/// 某插件名下三类 fan-out 行的快照。更新失败时用它把旧安装原样放回去。
+#[derive(Debug, Default)]
+struct FanOutSnapshot {
+    skills: Vec<SkillRecord>,
+    servers: Vec<McpServer>,
+    subagents: Vec<roostbot_store::PluginSubagent>,
+}
+
+async fn snapshot_fan_out(
+    state: &AppState,
+    user_id: &str,
+    workspace_id: WorkspaceId,
+    name: &str,
+) -> Result<FanOutSnapshot, PluginError> {
+    Ok(FanOutSnapshot {
+        skills: state
+            .stores
+            .skills
+            .list_by_source_plugin(user_id, name)
+            .await
+            .map_err(skill_error)?,
+        servers: state
+            .stores
+            .mcp
+            .list_servers_by_source_plugin(workspace_id, name)
+            .await
+            .map_err(mcp_error)?,
+        subagents: state
+            .stores
+            .plugins
+            .list_plugin_subagents(user_id, name)
+            .await?,
+    })
+}
+
+/// 把旧 fan-out 行放回去（先清掉可能写了一半的新行）。尽力而为，失败只记日志。
+async fn restore_fan_out(
+    state: &AppState,
+    user_id: &str,
+    workspace_id: WorkspaceId,
+    name: &str,
+    snapshot: &FanOutSnapshot,
+) {
+    if let Err(err) = delete_fan_out(state, user_id, workspace_id, name).await {
+        tracing::warn!(plugin = %name, error = ?err, "插件更新回滚：清半成品组件失败");
+    }
+    for skill in &snapshot.skills {
+        if let Err(err) = restore_skill(state, user_id, skill).await {
+            tracing::warn!(plugin = %name, skill = %skill.name, error = ?err, "插件更新回滚：恢复技能失败");
+        }
+    }
+    for server in &snapshot.servers {
+        if let Err(err) = state
+            .stores
+            .mcp
+            .create_server(workspace_id, mcp_draft_from(server))
+            .await
+        {
+            tracing::warn!(plugin = %name, server = %server.name, error = ?err, "插件更新回滚：恢复 MCP server 失败");
+        }
+    }
+    for subagent in &snapshot.subagents {
+        if let Err(err) = state
+            .stores
+            .plugins
+            .create_plugin_subagent(NewPluginSubagent {
+                user_id: user_id.to_owned(),
+                name: subagent.name.clone(),
+                display_name: subagent.display_name.clone(),
+                description: subagent.description.clone(),
+                instructions: subagent.instructions.clone(),
+                source_plugin: subagent.source_plugin.clone(),
+            })
+            .await
+        {
+            tracing::warn!(plugin = %name, subagent = %subagent.name, error = ?err, "插件更新回滚：恢复 subagent 失败");
+        }
+    }
+}
+
+async fn restore_skill(
+    state: &AppState,
+    user_id: &str,
+    skill: &SkillRecord,
+) -> Result<(), PluginError> {
+    // 已经存在（并发重装）就不要覆盖用户当前行。
+    if state
+        .stores
+        .skills
+        .get(user_id, skill.workspace_id, &skill.name)
+        .await
+        .map_err(skill_error)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let mut new_skill = NewSkill::new(
+        user_id,
+        skill.workspace_id,
+        skill.name.clone(),
+        skill.content.clone(),
+    )
+    .with_description(skill.description.clone())
+    .with_files(skill.files.clone())
+    .with_entry_path(skill.entry_path.clone())
+    .with_command(skill.command.clone())
+    .with_allowed_tools(skill.allowed_tools.clone())
+    .with_source_plugin(skill.source_plugin.clone());
+    new_skill.confirmed = skill.confirmed;
+    state
+        .stores
+        .skills
+        .create(new_skill)
+        .await
+        .map_err(skill_error)?;
+    Ok(())
+}
+
+fn mcp_draft_from(server: &McpServer) -> McpServerDraft {
+    McpServerDraft {
+        name: server.name.clone(),
+        transport: server.transport,
+        command: server.command.clone(),
+        args: server.args.clone(),
+        env_refs: server.env_refs.clone(),
+        url: server.url.clone(),
+        header_refs: server.header_refs.clone(),
+        enabled: server.enabled,
+        description: server.description.clone(),
+        instruction: server.instruction.clone(),
+        tool_exposure_mode: server.tool_exposure_mode,
+        source_plugin: server.source_plugin.clone(),
+    }
+}
+
+/// 更新失败时恢复插件的安装事实与组件报告（用户可能已经改过这些行）。
+async fn restore_plugin_facts(state: &AppState, user_id: &str, existing: &Plugin) {
+    let new_plugin = NewPlugin {
+        user_id: user_id.to_owned(),
+        workspace_id: existing.workspace_id,
+        manifest: existing.manifest.clone(),
+        mcp_document: existing.mcp_document.clone(),
+        readme: existing.readme.clone(),
+        components: existing.components.clone(),
+        source_ref: existing.source_ref.clone(),
+        content_hash: existing.content_hash.clone(),
+        enabled: existing.enabled,
+    };
+    if let Err(err) = state
+        .stores
+        .plugins
+        .update_plugin(user_id, &existing.name, new_plugin)
+        .await
+    {
+        tracing::warn!(plugin = %existing.name, error = ?err, "插件更新回滚：恢复插件行失败");
+    }
+    if let Err(err) = state
+        .stores
+        .plugins
+        .set_components(user_id, &existing.name, existing.components.clone())
+        .await
+    {
+        tracing::warn!(plugin = %existing.name, error = ?err, "插件更新回滚：恢复组件报告失败");
+    }
+}
+
+// ---------------------------------------------------------------- vault 回滚
+
+/// 本次上传提供的凭据在 vault 里的**原值**：`None` = 之前不存在。
+#[derive(Debug, Default)]
+struct VaultBackup {
+    previous: BTreeMap<String, Option<Vec<u8>>>,
+}
+
+async fn backup_provided_secrets(
+    state: &AppState,
+    principal: &Principal,
+    provided: &BTreeMap<String, String>,
+) -> Result<VaultBackup, PluginError> {
+    if provided.is_empty() {
+        return Ok(VaultBackup::default());
+    }
+    let snapshot = state
+        .stores
+        .mcp
+        .user_vault_snapshot(&principal.user_id)
+        .await
+        .map_err(mcp_error)?;
+    let mut previous = BTreeMap::new();
+    for name in provided.keys() {
+        previous.insert(name.clone(), snapshot.ciphertexts.get(name).cloned());
+    }
+    Ok(VaultBackup { previous })
+}
+
+/// 安装 / 更新失败时恢复 vault：覆盖的写回旧密文，本次新增的删掉。尽力而为。
+async fn restore_provided_secrets(state: &AppState, principal: &Principal, backup: &VaultBackup) {
+    for (name, previous) in &backup.previous {
+        let result: Result<(), PluginError> = match previous {
+            Some(ciphertext) => {
+                let fingerprint = match state.secrets.open(ciphertext) {
+                    Ok(plaintext) => state.secrets.fingerprint(&plaintext),
+                    Err(err) => {
+                        tracing::warn!(secret = %name, error = ?err, "插件失败回滚：旧凭据解不开，跳过恢复");
+                        continue;
+                    }
+                };
+                state
+                    .stores
+                    .mcp
+                    .update_user_secret(&principal.user_id, name, ciphertext.clone(), fingerprint)
+                    .await
+                    .map_err(mcp_error)
+                    .map(|_| ())
+            }
+            None => state
+                .stores
+                .mcp
+                .delete_user_secret(&principal.user_id, name)
+                .await
+                .map_err(mcp_error),
+        };
+        if let Err(err) = result {
+            tracing::warn!(secret = %name, error = ?err, "插件失败回滚：恢复 vault 失败");
+        }
+    }
+}
+
+/// 落库前抹掉 `mcp.json` 里的内联凭据值。
+///
+/// `mcp_servers` 行只存键名（secret 引用），但 `plugins.mcp_document` 是**原文**。
+/// 直接存原文会把用户内联在 env / headers 里的明文一起写进持久层；这里保留
+/// 键名与 `{"secret": "NAME"}` 绑定，把字符串值替换成空串（与导出口径一致：
+/// 值永远不落库，要求用户重新配置 / 走 vault）。
+fn sanitize_mcp_document(document: Option<&Value>) -> Option<Value> {
+    let document = document?;
+    let mut sanitized = document.clone();
+    let Some(servers) = sanitized
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+    else {
+        return Some(sanitized);
+    };
+    for entry in servers.values_mut() {
+        let Some(entry) = entry.as_object_mut() else {
+            continue;
+        };
+        for field in ["env", "headers"] {
+            let Some(values) = entry.get_mut(field).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for value in values.values_mut() {
+                if value.is_string() && !value.as_str().is_some_and(str::is_empty) {
+                    *value = Value::String(String::new());
+                }
+            }
+        }
+    }
+    Some(sanitized)
 }
 
 // ---------------------------------------------------------------- 组件校验
@@ -1011,17 +1402,39 @@ fn string_map_keys(
             let mut keys: Vec<String> = map.keys().cloned().collect();
             keys.sort();
             let mut coerced = false;
-            for value in map.values() {
+            for (key, value) in map {
+                if let Some(secret) = secret_binding_name(value) {
+                    // 运行时只按 ref 的名字解引用 vault（ref 名 = env 变量名 / header 名），
+                    // 跨名绑定需要 store 侧额外的绑定列；v1 明确拒绝，避免"看起来装上了、
+                    // 实际运行时不带凭据"的静默错绑（CodeRabbit #291）。
+                    if secret != key {
+                        return Err(format!(
+                            "{field}.{key} 的显式 secret 绑定暂不支持跨名引用（{secret} ≠ {key}）；\
+                             ref 名就是 vault 名，请把值存进 vault 的 {key}"
+                        ));
+                    }
+                    continue;
+                }
                 if !value.is_null() && !value.as_str().is_some_and(str::is_empty) {
-                    // 显式 `{"secret": "NAME"}` 绑定是合法形状，不算"值被忽略"。
-                    coerced |=
-                        !value.is_string() && !crate::plugins_package::is_secret_binding(value);
+                    coerced |= !value.is_string();
                 }
             }
             Ok((keys, coerced))
         }
         Some(_) => Err(format!("{field} 必须是对象（键名 → 值）")),
     }
+}
+
+/// `{"secret": "NAME"}` / `{"$secret": "NAME"}` → `Some("NAME")`。
+fn secret_binding_name(value: &Value) -> Option<&str> {
+    let object = value.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+    object
+        .get("secret")
+        .or_else(|| object.get("$secret"))
+        .and_then(Value::as_str)
 }
 
 // ---------------------------------------------------------------- export
@@ -1057,6 +1470,31 @@ fn build_export_zip(
     servers: &[McpServer],
     subagents: &[roostbot_store::PluginSubagent],
 ) -> std::io::Result<Vec<u8>> {
+    // 导出的清单必须与 ZIP 实际内容一致：原始 `files` 白名单里的 LICENSE 等
+    // 文件没有落库（只在 `dropped_files` 里留了名字），继续声明会让导出包重新
+    // 上传时被"包内不存在"拒绝。这里按实际写出内容重生成。
+    let mut exported = vec!["plugin.json".to_owned()];
+    if !servers.is_empty() {
+        exported.push("mcp.json".to_owned());
+    }
+    if plugin.readme.is_some() {
+        exported.push("README.md".to_owned());
+    }
+    for skill in skills {
+        exported.push(format!("skills/{}/SKILL.md", skill.name));
+    }
+    for subagent in subagents {
+        exported.push(format!("agents/{}.md", subagent.name));
+    }
+    exported.sort();
+
+    let mut manifest = plugin.manifest.to_value();
+    if let Some(object) = manifest.as_object_mut()
+        && object.contains_key("files")
+    {
+        object.insert("files".to_owned(), json!(exported));
+    }
+
     let mut buffer = std::io::Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buffer);
@@ -1066,7 +1504,7 @@ fn build_export_zip(
             zip.start_file(path, options)?;
             zip.write_all(bytes)
         };
-        add("plugin.json", &pretty_json(&plugin.manifest.to_value())?)?;
+        add("plugin.json", &pretty_json(&manifest)?)?;
         if !servers.is_empty() {
             add("mcp.json", &pretty_json(&mcp_document(servers))?)?;
         }
@@ -1080,9 +1518,16 @@ fn build_export_zip(
             )?;
         }
         for subagent in subagents {
+            let display_name = frontmatter_scalar(&subagent.display_name);
+            let description = frontmatter_scalar(&subagent.description);
+            let display_line = if !display_name.is_empty() && display_name != subagent.name {
+                format!("display_name: {display_name}\n")
+            } else {
+                String::new()
+            };
             let front = format!(
-                "---\nname: {}\ndescription: {}\n---\n\n",
-                subagent.name, subagent.description
+                "---\nname: {}\ndescription: {}\n{display_line}---\n\n",
+                subagent.name, description
             );
             add(
                 &format!("agents/{}.md", subagent.name),
@@ -1092,6 +1537,12 @@ fn build_export_zip(
         zip.finish()?;
     }
     Ok(buffer.into_inner())
+}
+
+/// frontmatter 是**行式**解析：值里不能出现换行，否则导出包重新上传时字段会
+/// 被截断/串行。空白压缩成单个空格，保留其余字符。
+fn frontmatter_scalar(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn pretty_json(value: &Value) -> std::io::Result<Vec<u8>> {
@@ -1333,5 +1784,67 @@ mod tests {
             json!(""),
             "导出只能带键名，不能带值"
         );
+    }
+
+    #[test]
+    fn inline_secret_values_are_scrubbed_before_persisting() {
+        let document = json!({
+            "mcpServers": {
+                "github": {
+                    "type": "stdio",
+                    "command": "npx",
+                    "env": {"GITHUB_TOKEN": "ghp_plaintext", "EMPTY": ""},
+                },
+                "search": {
+                    "type": "http",
+                    "url": "https://example.com/mcp",
+                    "headers": {"Authorization": "Bearer plaintext"},
+                }
+            }
+        });
+        let sanitized = sanitize_mcp_document(Some(&document)).expect("有文档");
+        assert_eq!(
+            sanitized["mcpServers"]["github"]["env"]["GITHUB_TOKEN"],
+            json!(""),
+            "内联明文不能进 plugins.mcp_document"
+        );
+        assert_eq!(
+            sanitized["mcpServers"]["search"]["headers"]["Authorization"],
+            json!("")
+        );
+        // 键名与空值保留（空值表示"按同名到 vault 解析"）。
+        assert_eq!(sanitized["mcpServers"]["github"]["env"]["EMPTY"], json!(""));
+        assert_eq!(
+            document["mcpServers"]["github"]["env"]["GITHUB_TOKEN"],
+            json!("ghp_plaintext"),
+            "只处理落库副本，不改校验用的原文"
+        );
+    }
+
+    #[test]
+    fn same_name_secret_binding_is_accepted_but_cross_name_is_not() {
+        let same = parse_mcp_entry(&entry(
+            "github",
+            json!({"type": "stdio", "command": "npx",
+                   "env": {"GITHUB_TOKEN": {"secret": "GITHUB_TOKEN"}}}),
+        ))
+        .expect("同名绑定合法");
+        assert_eq!(same.env_refs, vec!["GITHUB_TOKEN"]);
+
+        let cross = parse_mcp_entry(&entry(
+            "github",
+            json!({"type": "http", "url": "https://example.com/mcp",
+                   "headers": {"Authorization": {"secret": "SERVICE_TOKEN"}}}),
+        ));
+        assert!(
+            cross.is_err(),
+            "跨名绑定在 v1 没有运行时支持，必须明确拒绝而不是静默错绑"
+        );
+    }
+
+    #[test]
+    fn export_frontmatter_is_single_line() {
+        assert_eq!(frontmatter_scalar("Code\nReviewer"), "Code Reviewer");
+        assert_eq!(frontmatter_scalar("  多行\r\n描述  "), "多行 描述");
     }
 }

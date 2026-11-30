@@ -11,15 +11,21 @@
 //!   → **422**，一个字节都不落库；可容忍的问题（某个技能名非法、同名已存在）
 //!   → **201 + 每组件 status**；
 //! - `GET …/export` 重新打成 zip，能直接再上传（round-trip 有契约测试）；
-//! - `POST /plugins` 的 `{source_url}` 安装、`POST …/update` 的远程更新在 v1
-//!   都回 **501**：不假装拉取，也不伪造进度；
+//! - `POST /plugins` 的 `{source_url}` 安装：只认 http/https，下载走
+//!   [`crate::plugin_source`]（禁止重定向、拒绝内网地址、DNS 钉住、10 s 总超时、
+//!   ≤ 8 MiB），拿到字节后复用 multipart 的校验 + 安装管线；
+//! - `POST …/update` 的远程更新仍是 **501**：远程"更新"要保留 enabled 并先删旧
+//!   fan-out，v1 只提供 `update/upload`，不在这里猜；
 //! - `POST …/sse-upgrades` 仍 501：sse → streamable HTTP 的升级属于 MCP 细节
 //!   （mcpp 批次），v1 不在这里猜。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use axum::Extension;
 use axum::Json;
 use axum::extract::multipart::Multipart;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::Method;
 use axum::http::header;
@@ -31,8 +37,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Principal;
+use crate::error::ApiError;
 use crate::error::plugin::PluginError;
 use crate::plugin_fanout::{self, ComponentStatus, InstallReport};
+use crate::plugin_source::{self, PluginSourceDownloader};
 use crate::plugins_package::validate_package;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
@@ -200,12 +208,14 @@ fn created_response(location: &str, body: impl IntoResponse) -> Result<Response,
     Ok(response)
 }
 
-/// multipart 上传信封：`file`（必填）+ `subdir`（可选）。
+/// multipart 上传 / URL 下载共用的包信封：`file`（必填）+ `subdir`（可选）。
 struct UploadedPackage {
     filename: Option<String>,
     subdir: Option<String>,
     /// `secrets` 字段（可选）：`{NAME: "value"}`，写入用户级 vault 后丢弃明文。
     secrets: BTreeMap<String, String>,
+    /// 优先写入 `plugins.source_ref` 的来源描述；multipart 上传为空（回退文件名）。
+    source_ref: Option<String>,
     bytes: Vec<u8>,
 }
 
@@ -301,6 +311,7 @@ async fn read_package(mut multipart: Multipart) -> Result<UploadedPackage, Plugi
         filename,
         subdir,
         secrets,
+        source_ref: None,
         bytes,
     })
 }
@@ -320,9 +331,11 @@ async fn parse_package(
         filename,
         subdir,
         secrets,
+        source_ref,
         bytes,
     } = upload;
-    let source_ref = filename.clone();
+    // URL 安装把来源 URL 写进 source_ref；multipart 上传沿用文件名（既有语义）。
+    let source_ref = source_ref.or_else(|| filename.clone());
     let package = tokio::task::spawn_blocking(move || {
         validate_package(&bytes, filename.as_deref(), subdir.as_deref())
     })
@@ -337,12 +350,12 @@ async fn parse_package(
     Ok((package, source_ref, secrets))
 }
 
-/// 供 `POST /plugins` / `POST /plugins/{name}/update` 用的诚实 501。
+/// 供 `POST /plugins/{name}/update` 用的诚实 501（远程"更新"未实现）。
 fn source_url_unsupported(route: &str) -> PluginError {
     PluginError::NotImplemented(json!({
         "code": "source_url_unsupported",
         "hint": format!(
-            "v1 不支持从 URL / git 拉取插件；用 multipart 上传 zip 或 tar.gz（{route}）"
+            "v1 不支持从 URL / git 远程更新插件；用 multipart 上传新包（{route}）"
         ),
     }))
 }
@@ -392,11 +405,64 @@ pub async fn get_plugin(
 
 // ---------------------------------------------------------------- 安装 / 更新
 
-/// `POST /api/v1/plugins`：v1 只认 `{source_url}`，但**不拉取** → 501。
+/// `POST /api/v1/plugins` 的请求体：只认 `{source_url}`（其他字段忽略）。
+#[derive(Debug, Deserialize)]
+pub struct CreatePluginBody {
+    /// 远程包地址（http/https）。缺字段 / 空串 → 400 `invalid_source_url`。
+    #[serde(default)]
+    pub source_url: Option<String>,
+}
+
+/// `POST /api/v1/plugins`：`{source_url}` 远程安装 → 201 + `{plugin, report}`。
 ///
-/// 路由仍然要求鉴权（`Principal`），否则未登录的请求会拿到 501 而不是 401。
-pub async fn create_plugin(_principal: Principal) -> Result<Response, PluginError> {
-    Err(source_url_unsupported("POST /api/v1/plugins"))
+/// 下载默认走 [`plugin_source::HttpPluginSourceDownloader`]；路由可以从请求
+/// extension 注入 [`PluginSourceDownloader`]——契约测试用它离网跑成功 / 失败
+/// 路径，生产路由不装这个 extension。拿到字节后与 multipart 上传走同一条
+/// 校验 + [`plugin_fanout::install`] 管线（同名插件同样是 409，不静默更新）。
+///
+/// 错误：URL 非法 / 目标地址不允许 → 400 `invalid_source_url`；下载失败 / 超时 /
+/// 上游 3xx / 非 2xx → 502 `fetch_failed`；包超过 8 MiB → 413 `upload_too_large`；
+/// 包校验与安装冲突沿用上传的 422 / 409。
+pub async fn create_plugin(
+    State(state): State<AppState>,
+    principal: Principal,
+    downloader: Option<Extension<Arc<dyn PluginSourceDownloader>>>,
+    body: Result<Json<CreatePluginBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = body.map_err(|_| {
+        PluginError::BadRequest(json!({
+            "code": "invalid_source_url",
+            "field": "source_url",
+            "reason": "invalid_body",
+        }))
+    })?;
+    let url = plugin_source::parse_source_url(body.source_url.as_deref().unwrap_or_default())?;
+    let downloader = downloader.map_or_else(
+        plugin_source::default_downloader,
+        |Extension(downloader)| downloader,
+    );
+    let bytes = downloader.download(url.as_str()).await?;
+    // 生产下载器已经流式截断；这里再守一次契约，注入的假下载器也绕不过 8 MiB。
+    if bytes.len() > MAX_PACKAGE_BYTES {
+        return Err(PluginError::UploadTooLarge {
+            limit: MAX_PACKAGE_BYTES,
+        }
+        .into());
+    }
+    let upload = UploadedPackage {
+        filename: plugin_source::filename_from_url(&url),
+        subdir: None,
+        secrets: BTreeMap::new(),
+        source_ref: Some(plugin_source::source_ref_from_url(&url)),
+        bytes,
+    };
+    let (package, source_ref, secrets) = parse_package(upload).await?;
+    let installed =
+        plugin_fanout::install(&state, &principal, &package, source_ref, &secrets).await?;
+    let name = installed.plugin.name.clone();
+    let body = install_response(&state, &principal, installed).await?;
+    let location = format!("/api/v1/plugins/{name}");
+    Ok(created_response(&location, body)?)
 }
 
 /// `POST /api/v1/plugins/upload`：multipart（`file` + 可选 `subdir`）→ 201。
@@ -533,8 +599,10 @@ mod tests {
     }
 
     #[test]
-    fn source_url_is_honestly_unsupported() {
-        let err = source_url_unsupported("POST /api/v1/plugins");
+    fn remote_update_is_honestly_unsupported() {
+        // `POST /plugins` 已经实现 URL 安装（见 `plugin_source`）；只有远程
+        // "更新"仍是 501——它要保留 enabled / 组件语义，不在 v1 猜。
+        let err = source_url_unsupported("POST /api/v1/plugins/{name}/update/upload");
         assert_eq!(err.status(), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(err.detail_json()["code"], "source_url_unsupported");
     }

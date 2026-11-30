@@ -4,14 +4,17 @@
 //! 与 `error/mcp.rs` 同一套做法——模块自己拥有状态码与 detail 形状，
 //! `ApiError` 只兜住跨模块错误（数据库 / 鉴权）。
 //!
-//! 码表（`docs/contracts/plugins.md` §6）：
-//! - 400 `invalid_name` / `invalid_enabled` / `invalid_plugin_id`
+//! 码表（`docs/contracts/plugins.md` §1 / §3）：
+//! - 400 `invalid_name` / `invalid_enabled` / `invalid_plugin_id` /
+//!   `invalid_source_url`（URL 安装：带 `field` / `reason`）
 //! - 404 `plugin_not_found`
 //! - 409 `plugin_exists` / `too_many_plugins` / `name_mismatch`
-//! - 413 `upload_too_large`（包 > 8 MiB）
+//! - 413 `upload_too_large`（包 > 8 MiB；URL 下载同样适用）
 //! - 422 `invalid_plugin_manifest`（带 `field`）/ `invalid_archive` /
-//!   `multiple_plugins`（带 `candidates`）
-//! - 501 `source_url_unsupported` / `upgrade_stream_unsupported`
+//!   `multiple_plugins`（带 `candidates`）/ `plugin_secrets_required`（带
+//!   `secrets`）/ `mcp_handshake_failed`（带 `component` / `reason`）
+//! - 502 `fetch_failed`（URL 下载失败：带 `reason`，上游状态码另带 `status`）
+//! - 501 `source_url_unsupported`（仅远程 update）/ `upgrade_stream_unsupported`
 //! - 503 `plugin_store_unavailable`
 //! - 500 `marketplace_invalid`（issue #34 起目录编进二进制，不再有"文件读不了"）
 

@@ -25,7 +25,7 @@
 |---|---|---|---|---|---|
 | `workspaces` | 🟡 适配 | `Workspace` / `WorkspacesResponse` | `WorkspaceView`（11 字段）| 包装 `items→workspaces`、`id→workspace_id`、`is_home`、`dir_name`、`computer_id`、`config`、`resource_tier` | 0.5 天 + 后端补 3 字段 |
 | `threads` | 🟡 适配 | `Thread` / `ThreadsResponse` | 未找到统一 View | `latest_run_id`、`latest_run_seq`、`is_pinned`、`bot_id`、`fast_mode`、`archived_at` | 1 天（列表 + 详情两处）|
-| `plugins` | 🟢 接近 | `PluginInfo` / `PluginListResponse` | `PluginView`（11 字段）| `homepage`、`icon_url`、`repository`、`source_type`、`max_plugins` / `remaining_slots` | 0.5 天 |
+| `plugins` | 🟢 接近 | `PluginInfo` / `PluginListResponse` | `PluginView`（12 字段；P2 加 `content_hash`：整包规范化 sha256，0062 前旧行为空串 `""`，前端无对应字段）| `homepage`、`icon_url`、`repository`、`source_type`、`max_plugins` / `remaining_slots` | 0.5 天 |
 | `mcp` | 🟡 适配 | `CatalogServer` / vault 类型 | 6 个 View（28 字段）| `binding_preset`（我们叫 `binding`）、`config_version`、`discovered_at`、`disabled_workspace_ids`、blueprints 形状 | 1 天 |
 | `skills` | 🟡 适配 | `SkillInfo` / `SkillLimits` | 字段分散在 store/protocol | `command`、`confirmed`、`deletable`、`editable`、limits（`max_files` 等）、`disabled_scope` | 1 天 |
 | `bots` | 🟢 接近 | `BotInfo` / `BotListResponse` | `BotView`（含 15+ 字段）| `connector_tools`、`max_bots` | 0.5 天 |
