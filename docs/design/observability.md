@@ -461,7 +461,9 @@ approval.answer / gateway.introspect（路由层）
 6. **降级的两个观测出口互补**：`model_fallbacks_total{from,to}` 是**次数**，
    `Usage.model` / `Usage.fallbacks`（落 `runs.usage`）是**结果**（这一回合实际
    服务的是谁、切了几次）。只查指标看不出是哪个回合切的，只查 usage 看不出
-   是从哪切到哪——两者都要（ADR 0031）。
+   是从哪切到哪——两者都要（ADR 0031）。逐次调用的账本看
+   `Usage.model_usage[]`（含摘要调用与 `source=subagent` 的归集条目，
+   见 ADR 0038 / `docs/design/model-usage.md`）；顶层聚合值仍是 UI 口径。
 7. **`model_retries_total` 的 reason**：只有可重试的 `UpstreamClassified` 会打点
    （provider 按 429 / 5xx / 网络 / 超时分类）；`unknown` 表示"可重试但没分类信息"。
 8. **`mcp_tool_calls_total` 的 binding** 只覆盖 API 的 direct 面（`direct` / `both`）；

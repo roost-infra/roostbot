@@ -113,6 +113,7 @@ pub mod state;
 pub mod stream_metrics;
 pub mod subagent_roles;
 pub mod subagent_spawner;
+mod subagent_usage;
 pub mod system_prompt;
 pub mod telemetry_sampler;
 pub mod thread_compaction;
