@@ -102,6 +102,10 @@ impl UserMcpStore for MemoryUserMcpStore {
                 header_refs: draft.header_refs,
                 enabled: draft.enabled,
                 new_workspaces: draft.new_workspaces,
+                description: draft.description,
+                instruction: draft.instruction,
+                tool_exposure_mode: draft.tool_exposure_mode,
+                version: 1,
                 tools: Vec::new(),
                 tools_synced_at: None,
                 provider_config: Value::Object(serde_json::Map::new()),
@@ -165,6 +169,14 @@ impl UserMcpStore for MemoryUserMcpStore {
             .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
 
         let invalidate = user_config_changed(&server, &draft);
+        // 行版本口径与 0060 触发器一致：配置列（含 description/instruction/
+        // 暴露形态/enabled/new_workspaces）变化都 +1。
+        let config_changed = invalidate
+            || server.enabled != draft.enabled
+            || server.new_workspaces != draft.new_workspaces
+            || server.description != draft.description
+            || server.instruction != draft.instruction
+            || server.tool_exposure_mode != draft.tool_exposure_mode;
         let updated = UserMcpServer {
             user_id: user_id.to_owned(),
             // 名字来自路径，PUT 不接受改名。
@@ -177,6 +189,10 @@ impl UserMcpStore for MemoryUserMcpStore {
             header_refs: draft.header_refs,
             enabled: draft.enabled,
             new_workspaces: draft.new_workspaces,
+            description: draft.description,
+            instruction: draft.instruction,
+            tool_exposure_mode: draft.tool_exposure_mode,
+            version: server.version.saturating_add(u64::from(config_changed)),
             tools: if invalidate { Vec::new() } else { server.tools },
             tools_synced_at: if invalidate {
                 None
@@ -212,8 +228,11 @@ impl UserMcpStore for MemoryUserMcpStore {
     ) -> Result<UserMcpServer, McpStoreError> {
         let mut inner = self.lock();
         let server = Self::server_mut(&mut inner, user_id, name)?;
-        server.enabled = enabled;
-        server.updated_at = now_rfc3339();
+        if server.enabled != enabled {
+            server.enabled = enabled;
+            server.version = server.version.saturating_add(1);
+            server.updated_at = now_rfc3339();
+        }
         Ok(server.clone())
     }
 
@@ -225,8 +244,11 @@ impl UserMcpStore for MemoryUserMcpStore {
     ) -> Result<UserMcpServer, McpStoreError> {
         let mut inner = self.lock();
         let server = Self::server_mut(&mut inner, user_id, name)?;
-        server.new_workspaces = new_workspaces;
-        server.updated_at = now_rfc3339();
+        if server.new_workspaces != new_workspaces {
+            server.new_workspaces = new_workspaces;
+            server.version = server.version.saturating_add(1);
+            server.updated_at = now_rfc3339();
+        }
         Ok(server.clone())
     }
 
@@ -238,13 +260,23 @@ impl UserMcpStore for MemoryUserMcpStore {
     ) -> Result<UserMcpServer, McpStoreError> {
         let mut inner = self.lock();
         let server = Self::server_mut(&mut inner, user_id, name)?;
-        if let Some(env_refs) = binding.env_refs {
+        let mut changed = false;
+        if let Some(env_refs) = binding.env_refs
+            && server.env_refs != env_refs
+        {
             server.env_refs = env_refs;
+            changed = true;
         }
-        if let Some(header_refs) = binding.header_refs {
+        if let Some(header_refs) = binding.header_refs
+            && server.header_refs != header_refs
+        {
             server.header_refs = header_refs;
+            changed = true;
         }
-        server.updated_at = now_rfc3339();
+        if changed {
+            server.version = server.version.saturating_add(1);
+            server.updated_at = now_rfc3339();
+        }
         Ok(server.clone())
     }
 
@@ -342,7 +374,7 @@ impl UserMcpStore for MemoryUserMcpStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::McpTransport;
+    use crate::mcp::{McpToolExposureMode, McpTransport};
 
     fn draft(name: &str) -> UserMcpServerDraft {
         UserMcpServerDraft {
@@ -355,6 +387,9 @@ mod tests {
             header_refs: Vec::new(),
             enabled: true,
             new_workspaces: false,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: McpToolExposureMode::Summary,
         }
     }
 

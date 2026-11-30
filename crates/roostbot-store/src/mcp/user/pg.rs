@@ -18,7 +18,7 @@ use super::{
     MAX_USER_SERVERS, PendingOAuthState, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
     UserMcpStore, user_config_changed,
 };
-use crate::mcp::{McpStoreError, McpTool, McpTransport};
+use crate::mcp::{McpStoreError, McpTool, McpToolExposureMode, McpTransport};
 
 /// 与 [`crate::mcp::pg`] 一致：UTC、毫秒精度、RFC 3339 `Z`。
 const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
@@ -26,7 +26,8 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 fn server_columns() -> String {
     format!(
         "user_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
-         new_workspaces, tools, provider_config, \
+         new_workspaces, description, instruction, tool_exposure_mode, version, tools, \
+         provider_config, \
          to_char(tools_synced_at at time zone 'UTC', {RFC3339_SQL}) as tools_synced_at, \
          to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
          to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
@@ -78,6 +79,10 @@ struct UserServerRow {
     header_refs: Value,
     enabled: bool,
     new_workspaces: bool,
+    description: String,
+    instruction: String,
+    tool_exposure_mode: String,
+    version: i64,
     tools: Value,
     provider_config: Value,
     tools_synced_at: Option<String>,
@@ -90,6 +95,13 @@ impl UserServerRow {
         let transport = McpTransport::parse(&self.transport).ok_or_else(|| {
             McpStoreError::Unavailable(format!("数据库里的 transport 非法: {}", self.transport))
         })?;
+        let tool_exposure_mode =
+            McpToolExposureMode::parse(&self.tool_exposure_mode).ok_or_else(|| {
+                McpStoreError::Unavailable(format!(
+                    "数据库里的 tool_exposure_mode 非法: {}",
+                    self.tool_exposure_mode
+                ))
+            })?;
         Ok(UserMcpServer {
             user_id: self.user_id,
             name: self.name,
@@ -101,6 +113,10 @@ impl UserServerRow {
             header_refs: string_list(self.header_refs),
             enabled: self.enabled,
             new_workspaces: self.new_workspaces,
+            description: self.description,
+            instruction: self.instruction,
+            tool_exposure_mode,
+            version: u64::try_from(self.version).unwrap_or(1),
             tools: tool_list(self.tools),
             provider_config: self.provider_config,
             tools_synced_at: self.tools_synced_at,
@@ -165,8 +181,10 @@ impl UserMcpStore for PgUserMcpStore {
         let sql = format!(
             "insert into mcp_servers \
              (workspace_id, scope, user_id, name, transport, command, args, env_refs, url, \
-              header_refs, enabled, new_workspaces) \
-             values (null, 'user', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning {}",
+              header_refs, enabled, new_workspaces, description, instruction, \
+              tool_exposure_mode) \
+             values (null, 'user', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+             returning {}",
             server_columns()
         );
         let mut created = Vec::with_capacity(drafts.len());
@@ -185,6 +203,9 @@ impl UserMcpStore for PgUserMcpStore {
                 .bind(header_refs)
                 .bind(draft.enabled)
                 .bind(draft.new_workspaces)
+                .bind(&draft.description)
+                .bind(&draft.instruction)
+                .bind(draft.tool_exposure_mode.as_str())
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|err| {
@@ -270,8 +291,9 @@ impl UserMcpStore for PgUserMcpStore {
         let header_refs = to_json(&draft.header_refs)?;
         let sql = format!(
             "update mcp_servers set transport = $3, command = $4, args = $5, env_refs = $6, \
-             url = $7, header_refs = $8, enabled = $9, new_workspaces = $10, tools = $11, \
-             tools_synced_at = $12::timestamptz, updated_at = now() \
+             url = $7, header_refs = $8, enabled = $9, new_workspaces = $10, \
+             description = $11, instruction = $12, tool_exposure_mode = $13, tools = $14, \
+             tools_synced_at = $15::timestamptz, updated_at = now() \
              where scope = 'user' and user_id = $1 and name = $2 returning {}",
             server_columns()
         );
@@ -286,6 +308,9 @@ impl UserMcpStore for PgUserMcpStore {
             .bind(header_refs)
             .bind(draft.enabled)
             .bind(draft.new_workspaces)
+            .bind(&draft.description)
+            .bind(&draft.instruction)
+            .bind(draft.tool_exposure_mode.as_str())
             .bind(tools)
             .bind(synced_at)
             .fetch_optional(&mut *tx)

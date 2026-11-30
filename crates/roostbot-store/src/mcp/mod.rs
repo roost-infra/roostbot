@@ -86,6 +86,46 @@ impl fmt::Display for McpTransport {
     }
 }
 
+/// 工具描述怎么进工具面（server 级；issue #254 的 `tool_exposure_mode` 列）。
+///
+/// 词表与 ADR 0032 的 workspace 级 `tool_exposure_mode` 一致：`summary` /
+/// `detailed`。`compact`/`full` 是历史拼写，解析时归一，落库只存规范值。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolExposureMode {
+    /// 描述压成首句 + 上限（见 `roostbot-api` 的 `SUMMARY_DESCRIPTION_CHARS`）。
+    #[default]
+    Summary,
+    /// 服务端描述原样透传。
+    Detailed,
+}
+
+impl McpToolExposureMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Detailed => "detailed",
+        }
+    }
+
+    /// 只接受契约里的拼写；历史拼写归一。其它一律 `None`（由 API 翻译成 400）。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "summary" | "compact" => Some(Self::Summary),
+            "detailed" | "full" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for McpToolExposureMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 缓存下来的一条 MCP 工具。
 ///
 /// `input_schema` 原样保存 server 给的 JSON Schema；5b 注入 `ToolSurface` 时直接使用。
@@ -112,6 +152,14 @@ pub struct McpServer {
     pub url: Option<String>,
     pub header_refs: Vec<String>,
     pub enabled: bool,
+    /// 进 prompt 的说明（issue #254 的 `description`）。给人看的注释不是它。
+    pub description: String,
+    /// 进 prompt 的指令（issue #254 的 `instruction`）。
+    pub instruction: String,
+    /// server 级工具暴露形态；`None` 的历史行按 [`McpToolExposureMode::Summary`]。
+    pub tool_exposure_mode: McpToolExposureMode,
+    /// 行级配置版本：配置列变化时 +1（Postgres 由触发器维护，内存实现同语义）。
+    pub version: u64,
     pub tools: Vec<McpTool>,
     pub tools_synced_at: Option<String>,
     /// 哪个插件 fan-out 出来的（`None` = 用户自己配的）。
@@ -133,6 +181,9 @@ pub struct McpServerDraft {
     pub url: Option<String>,
     pub header_refs: Vec<String>,
     pub enabled: bool,
+    pub description: String,
+    pub instruction: String,
+    pub tool_exposure_mode: McpToolExposureMode,
     /// `None` = 用户自己配的；`Some` = 插件 fan-out（写 provenance）。
     pub source_plugin: Option<String>,
 }
@@ -288,6 +339,36 @@ pub trait McpStore: Send + Sync + fmt::Debug {
     /// 表，返回全部（仅限无数据库开发/测试）。
     async fn list_servers_for_user(&self, user_id: &str) -> Result<Vec<McpServer>, McpStoreError>;
 
+    // ------------------------------------------------- 版本 / builtin tombstone（P1）
+
+    /// 工作区的 MCP 配置版本（issue #254）。
+    ///
+    /// 每次配置变更 +1（Postgres 由触发器在同一个事务里推进；内存实现同语义）。
+    /// workspace 还没有行时返回 `0`——"没有版本"与"版本 0"在响应形状上不该分叉。
+    async fn mcp_config_version(&self, workspace_id: WorkspaceId) -> Result<u64, McpStoreError>;
+
+    /// 这个 workspace 里被显式禁用的内置 server 名（tombstone 行）。
+    ///
+    /// 内置 server 的定义来自部署清单；这里只回答"哪些在工作区被关掉了"。
+    /// 行与用户 server 共用 `(workspace_id, name)` 唯一性，所以同名不会两条。
+    async fn list_builtin_tombstones(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<String>, McpStoreError>;
+
+    /// 写 / 清一个内置 server 的工作区级禁用状态。
+    ///
+    /// `disabled = true` 落一行 `source='builtin'` 的 tombstone（已存在则幂等）；
+    /// `disabled = false` 删掉 tombstone（回到"跟随部署清单/账号开关"）。
+    /// 状态真的变化时推进 [`Self::mcp_config_version`]。
+    async fn set_builtin_disabled(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        transport: McpTransport,
+        disabled: bool,
+    ) -> Result<(), McpStoreError>;
+
     /// 写一个**新的** vault secret。已存在时返回
     /// [`McpStoreError::SecretExists`]（PUT 用 [`Self::update_secret`]）。
     async fn create_secret(
@@ -407,6 +488,10 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: McpToolExposureMode::Summary,
+            version: 1,
             tools: Vec::new(),
             tools_synced_at: None,
             source_plugin: None,
@@ -425,6 +510,9 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: McpToolExposureMode::Summary,
             source_plugin: None,
         }
     }
@@ -480,6 +568,49 @@ mod tests {
             !MIGRATION.contains("drop table mcp_vault_secrets"),
             "旧表必须保留（回滚 = 密钥全丢）"
         );
+    }
+
+    /// 0060 迁移是规格的一部分：不连库也要锁住"列 + 唯一性 + 版本触发器"的形状。
+    #[test]
+    fn p1_migration_adds_columns_and_version_triggers() {
+        const MIGRATION: &str =
+            include_str!("../../../roostbot-db/migrations/0060_mcp_servers_p1.sql");
+        for needle in [
+            "add column mcp_config_version",
+            "add column source text not null default 'user'",
+            "add column description text not null default ''",
+            "add column instruction text not null default ''",
+            "add column tool_exposure_mode text not null default 'summary'",
+            "add column version bigint not null default 1",
+            "check (source in ('builtin', 'user'))",
+            "check (tool_exposure_mode in ('summary', 'detailed'))",
+            "mcp_servers_builtin_tombstone",
+            "source = 'user'",
+            "mcp_servers_transport_shape",
+            "mcp_servers_builtin_by_workspace",
+            "create trigger mcp_servers_touch_version",
+            "create trigger mcp_builtin_enabled_touch_version",
+        ] {
+            assert!(MIGRATION.contains(needle), "0060 迁移缺少 {needle:?}");
+        }
+    }
+
+    #[test]
+    fn tool_exposure_mode_normalizes_legacy_spellings() {
+        for raw in ["summary", "compact"] {
+            assert_eq!(
+                McpToolExposureMode::parse(raw),
+                Some(McpToolExposureMode::Summary)
+            );
+        }
+        for raw in ["detailed", "full"] {
+            assert_eq!(
+                McpToolExposureMode::parse(raw),
+                Some(McpToolExposureMode::Detailed)
+            );
+        }
+        assert_eq!(McpToolExposureMode::parse("all"), None);
+        assert_eq!(McpToolExposureMode::default().as_str(), "summary");
     }
 
     #[test]

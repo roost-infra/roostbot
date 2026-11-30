@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use super::{
     MAX_SECRETS_PER_USER, MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore,
-    McpStoreError, McpTool, McpTransport, McpVaultSecret, UserVaultSecret, VaultSnapshot,
-    revokes_approval_rules,
+    McpStoreError, McpTool, McpToolExposureMode, McpTransport, McpVaultSecret, UserVaultSecret,
+    VaultSnapshot, revokes_approval_rules,
 };
 
 /// `timestamptz` 统一按 UTC、毫秒精度、RFC 3339 输出（与契约 §1 的时间形状一致）。
@@ -29,7 +29,8 @@ pub(crate) const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 /// server 行的列清单（不带表别名；需要 join 的查询用派生表）。
 fn server_columns() -> String {
     format!(
-        "workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, tools, \
+        "workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
+         description, instruction, tool_exposure_mode, version, tools, \
          source_plugin, \
          to_char(tools_synced_at at time zone 'UTC', {RFC3339_SQL}) as tools_synced_at, \
          to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
@@ -103,6 +104,10 @@ struct ServerRow {
     url: Option<String>,
     header_refs: Value,
     enabled: bool,
+    description: String,
+    instruction: String,
+    tool_exposure_mode: String,
+    version: i64,
     tools: Value,
     source_plugin: Option<String>,
     tools_synced_at: Option<String>,
@@ -115,6 +120,13 @@ impl ServerRow {
         let transport = McpTransport::parse(&self.transport).ok_or_else(|| {
             McpStoreError::Unavailable(format!("数据库里的 transport 非法: {}", self.transport))
         })?;
+        let tool_exposure_mode =
+            McpToolExposureMode::parse(&self.tool_exposure_mode).ok_or_else(|| {
+                McpStoreError::Unavailable(format!(
+                    "数据库里的 tool_exposure_mode 非法: {}",
+                    self.tool_exposure_mode
+                ))
+            })?;
         Ok(McpServer {
             workspace_id: WorkspaceId::from_uuid(self.workspace_id),
             name: self.name,
@@ -125,6 +137,10 @@ impl ServerRow {
             url: self.url,
             header_refs: string_list(self.header_refs),
             enabled: self.enabled,
+            description: self.description,
+            instruction: self.instruction,
+            tool_exposure_mode,
+            version: u64::try_from(self.version).unwrap_or(1),
             tools: tool_list(self.tools),
             tools_synced_at: self.tools_synced_at,
             source_plugin: self.source_plugin,
@@ -187,7 +203,7 @@ async fn fetch_server(
     name: &str,
 ) -> Result<McpServer, McpStoreError> {
     let sql = format!(
-        "select {} from mcp_servers where workspace_id = $1 and name = $2",
+        "select {} from mcp_servers where workspace_id = $1 and name = $2 and source = 'user'",
         server_columns()
     );
     sqlx::query_as::<_, ServerRow>(&sql)
@@ -229,12 +245,13 @@ impl McpStore for PgMcpStore {
             .execute(&mut *tx)
             .await
             .map_err(|err| db_error(&err))?;
-        let existing: i64 =
-            sqlx::query_scalar("select count(*) from mcp_servers where workspace_id = $1")
-                .bind(workspace_id.as_uuid())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|err| db_error(&err))?;
+        let existing: i64 = sqlx::query_scalar(
+            "select count(*) from mcp_servers where workspace_id = $1 and source = 'user'",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| db_error(&err))?;
         let existing = usize::try_from(existing).unwrap_or(usize::MAX);
         if existing.saturating_add(drafts.len()) > MAX_SERVERS_PER_WORKSPACE {
             // tx 在这里 drop → 回滚（还没写任何行）。
@@ -246,8 +263,8 @@ impl McpStore for PgMcpStore {
         let sql = format!(
             "insert into mcp_servers \
              (workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
-              source_plugin) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning {}",
+              description, instruction, tool_exposure_mode, source_plugin) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning {}",
             server_columns()
         );
         let mut created = Vec::with_capacity(drafts.len());
@@ -265,6 +282,9 @@ impl McpStore for PgMcpStore {
                 .bind(&draft.url)
                 .bind(header_refs)
                 .bind(draft.enabled)
+                .bind(&draft.description)
+                .bind(&draft.instruction)
+                .bind(draft.tool_exposure_mode.as_str())
                 .bind(&draft.source_plugin)
                 .fetch_one(&mut *tx)
                 .await
@@ -286,7 +306,7 @@ impl McpStore for PgMcpStore {
         workspace_id: WorkspaceId,
     ) -> Result<Vec<McpServer>, McpStoreError> {
         let sql = format!(
-            "select {} from mcp_servers where workspace_id = $1 order by name",
+            "select {} from mcp_servers where workspace_id = $1 and source = 'user' order by name",
             server_columns()
         );
         let rows = sqlx::query_as::<_, ServerRow>(&sql)
@@ -303,7 +323,7 @@ impl McpStore for PgMcpStore {
         name: &str,
     ) -> Result<McpServer, McpStoreError> {
         let sql = format!(
-            "select {} from mcp_servers where workspace_id = $1 and name = $2",
+            "select {} from mcp_servers where workspace_id = $1 and name = $2 and source = 'user'",
             server_columns()
         );
         sqlx::query_as::<_, ServerRow>(&sql)
@@ -343,9 +363,10 @@ impl McpStore for PgMcpStore {
         let header_refs = to_json(&draft.header_refs)?;
         let sql = format!(
             "update mcp_servers set transport = $3, command = $4, args = $5, env_refs = $6, \
-             url = $7, header_refs = $8, enabled = $9, tools = $10, \
-             tools_synced_at = $11::timestamptz, updated_at = now() \
-             where workspace_id = $1 and name = $2 returning {}",
+             url = $7, header_refs = $8, enabled = $9, description = $10, instruction = $11, \
+             tool_exposure_mode = $12, tools = $13, \
+             tools_synced_at = $14::timestamptz, updated_at = now() \
+             where workspace_id = $1 and name = $2 and source = 'user' returning {}",
             server_columns()
         );
         let row = sqlx::query_as::<_, ServerRow>(&sql)
@@ -358,6 +379,9 @@ impl McpStore for PgMcpStore {
             .bind(&draft.url)
             .bind(header_refs)
             .bind(draft.enabled)
+            .bind(&draft.description)
+            .bind(&draft.instruction)
+            .bind(draft.tool_exposure_mode.as_str())
             .bind(tools)
             .bind(synced_at)
             .fetch_optional(&mut *tx)
@@ -373,13 +397,15 @@ impl McpStore for PgMcpStore {
         workspace_id: WorkspaceId,
         name: &str,
     ) -> Result<(), McpStoreError> {
-        let affected = sqlx::query("delete from mcp_servers where workspace_id = $1 and name = $2")
-            .bind(workspace_id.as_uuid())
-            .bind(name)
-            .execute(&self.pool)
-            .await
-            .map_err(|err| db_error(&err))?
-            .rows_affected();
+        let affected = sqlx::query(
+            "delete from mcp_servers where workspace_id = $1 and name = $2 and source = 'user'",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?
+        .rows_affected();
         if affected == 0 {
             return Err(McpStoreError::ServerNotFound(name.to_owned()));
         }
@@ -394,7 +420,7 @@ impl McpStore for PgMcpStore {
     ) -> Result<McpServer, McpStoreError> {
         let sql = format!(
             "update mcp_servers set enabled = $3, updated_at = now() \
-             where workspace_id = $1 and name = $2 returning {}",
+             where workspace_id = $1 and name = $2 and source = 'user' returning {}",
             server_columns()
         );
         sqlx::query_as::<_, ServerRow>(&sql)
@@ -418,7 +444,8 @@ impl McpStore for PgMcpStore {
         let tools = to_json(&tools)?;
         let sql = format!(
             "update mcp_servers set tools = $3, tools_synced_at = $4::timestamptz, \
-             updated_at = now() where workspace_id = $1 and name = $2 returning {}",
+             updated_at = now() where workspace_id = $1 and name = $2 and source = 'user' \
+             returning {}",
             server_columns()
         );
         sqlx::query_as::<_, ServerRow>(&sql)
@@ -436,7 +463,7 @@ impl McpStore for PgMcpStore {
     async fn list_servers_for_user(&self, user_id: &str) -> Result<Vec<McpServer>, McpStoreError> {
         // 派生表让列清单保持一份；workspaces 表由批次 1 的 0004 迁移提供。
         let sql = format!(
-            "select s.* from (select {} from mcp_servers) s \
+            "select s.* from (select {} from mcp_servers where source = 'user') s \
              join workspaces w on w.id = s.workspace_id \
              where w.user_id = $1 order by s.workspace_id, s.name",
             server_columns()
@@ -456,7 +483,7 @@ impl McpStore for PgMcpStore {
     ) -> Result<Vec<McpServer>, McpStoreError> {
         let sql = format!(
             "select {} from mcp_servers where workspace_id = $1 and source_plugin = $2 \
-             order by name",
+             and source = 'user' order by name",
             server_columns()
         );
         let rows = sqlx::query_as::<_, ServerRow>(&sql)
@@ -473,13 +500,15 @@ impl McpStore for PgMcpStore {
         workspace_id: WorkspaceId,
         source_plugin: &str,
     ) -> Result<u64, McpStoreError> {
-        let result =
-            sqlx::query("delete from mcp_servers where workspace_id = $1 and source_plugin = $2")
-                .bind(workspace_id.as_uuid())
-                .bind(source_plugin)
-                .execute(&self.pool)
-                .await
-                .map_err(|err| db_error(&err))?;
+        let result = sqlx::query(
+            "delete from mcp_servers where workspace_id = $1 and source_plugin = $2 \
+                 and source = 'user'",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(source_plugin)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
         Ok(result.rows_affected())
     }
 
@@ -491,7 +520,7 @@ impl McpStore for PgMcpStore {
     ) -> Result<u64, McpStoreError> {
         let result = sqlx::query(
             "update mcp_servers set enabled = $3, updated_at = now() \
-             where workspace_id = $1 and source_plugin = $2",
+             where workspace_id = $1 and source_plugin = $2 and source = 'user'",
         )
         .bind(workspace_id.as_uuid())
         .bind(source_plugin)
@@ -500,6 +529,69 @@ impl McpStore for PgMcpStore {
         .await
         .map_err(|err| db_error(&err))?;
         Ok(result.rows_affected())
+    }
+
+    async fn mcp_config_version(&self, workspace_id: WorkspaceId) -> Result<u64, McpStoreError> {
+        // `coalesce` 让"没有这个 workspace 行"与"版本 0"同形；调用方（契约测试的
+        // 内存实现、尚未落库的工作区）不该为了读版本先处理一次 NotFound。
+        let version: i64 = sqlx::query_scalar(
+            "select coalesce((select mcp_config_version from workspaces where id = $1), 0)",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))?;
+        Ok(u64::try_from(version).unwrap_or(0))
+    }
+
+    async fn list_builtin_tombstones(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<String>, McpStoreError> {
+        sqlx::query_scalar::<_, String>(
+            "select name from mcp_servers \
+             where workspace_id = $1 and source = 'builtin' order by name",
+        )
+        .bind(workspace_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| db_error(&err))
+    }
+
+    async fn set_builtin_disabled(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        transport: McpTransport,
+        disabled: bool,
+    ) -> Result<(), McpStoreError> {
+        // tombstone 只是状态：transport 从部署清单抄进来（列 not null），
+        // command/url 留空（0060 的 transport 形状 check 为 builtin 放行）。
+        // `on conflict do nothing` 处理"同名用户行已经占了唯一键"的情况：
+        // 用户行更具体，本来就会覆盖清单，不需要再插一条 tombstone。
+        if disabled {
+            sqlx::query(
+                "insert into mcp_servers (workspace_id, name, transport, enabled, source) \
+                 values ($1, $2, $3, false, 'builtin') on conflict do nothing",
+            )
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .bind(transport.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
+        } else {
+            sqlx::query(
+                "delete from mcp_servers \
+                 where workspace_id = $1 and name = $2 and source = 'builtin'",
+            )
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| db_error(&err))?;
+        }
+        Ok(())
     }
 
     async fn create_secret(

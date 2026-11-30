@@ -97,6 +97,9 @@ async fn create_server(state: &AppState, user: &str, name: &str) {
                 header_refs: Vec::new(),
                 enabled: true,
                 new_workspaces: true,
+                description: String::new(),
+                instruction: String::new(),
+                tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
             },
         )
         .await

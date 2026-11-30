@@ -433,6 +433,9 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
             source_plugin: None,
         }
     }

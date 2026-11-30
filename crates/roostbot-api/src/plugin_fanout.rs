@@ -409,6 +409,9 @@ async fn fan_out(
             url: plan.url,
             header_refs: plan.header_refs,
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
             source_plugin: Some(plugin_name.to_owned()),
         };
         match state.stores.mcp.create_server(workspace_id, draft).await {
@@ -882,6 +885,10 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
+            version: 1,
             tools: Vec::new(),
             tools_synced_at: None,
             source_plugin: Some("market-brief".to_owned()),
