@@ -465,7 +465,9 @@ async fn publish_directory_snapshots_entry_and_siblings() {
 async fn binding_put_and_delete() {
     let harness = Harness::new();
     let artifact_id = harness.seed("reports/a.md").await;
-    let thread_id = Uuid::now_v7();
+    // issue #239 起 binding 只接受可用目标：必须是调用方自己的、同工作区 / Home
+    // 的线程（随机 UUID 不再被无校验地写进去）。
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
 
     let bound = harness
         .call(
