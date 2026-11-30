@@ -1,4 +1,4 @@
-# ADR 0041：MCP 放置（host | sandbox）与工具发现缓存
+# ADR 0042：MCP 放置（host | sandbox）与工具发现缓存
 
 - 状态：**已定（Accepted）**
 - 日期：2026-11-30
