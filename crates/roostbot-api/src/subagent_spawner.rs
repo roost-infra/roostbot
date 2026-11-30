@@ -77,6 +77,13 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 /// 而不是无界等待：卡住的唯一已知原因是转发订阅 `Lagged` 丢帧，丢帧后内容展示
 /// 本来就不完整，及时收工比继续等更有用。
 const RELAY_GRACE: Duration = Duration::from_secs(2);
+/// 收口时读「回合终态词」的上限（PR #308 review）。
+///
+/// 这次读库发生在 `finish()` **之前**（终态帧要先于登记终态发出）；DB 卡住时
+/// 不能反过来把登记终态与父回合唤醒一起拖住，所以给它一个很短的上限，超时退回
+/// 登记表自己的词表。读错了只影响卡片文案（cancelled vs interrupted），不影响
+/// 任何执行或存储事实。
+const TERMINAL_ENRICH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// 两条硬上限（可配）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,9 +843,24 @@ impl RealSubAgentSpawner {
         // 先算好 status word 与 usage，再一次发两帧（PR #308 review（issue #306））：
         // 终态帧在任何登记表写入之前就位，`send` / `resume` 不会在"旧回合终态帧
         // 还没发、登记已经变成终态"的窗口里起新 run。
-        let status_word = self
-            .child_status_word(handle.thread_id, turn_id, status)
-            .await;
+        //
+        // 读库有上限：`finish()` 还排在这后面，慢读不能把登记终态与父回合唤醒
+        // 一起拖住（超时退回登记表词表，只影响卡片文案）。
+        let status_word = match tokio::time::timeout(
+            TERMINAL_ENRICH_TIMEOUT,
+            self.child_status_word(handle.thread_id, turn_id, status),
+        )
+        .await
+        {
+            Ok(word) => word,
+            Err(_) => {
+                tracing::warn!(
+                    name = %handle.id,
+                    "子代理终态状态词读取超时，退回登记表词表"
+                );
+                status.as_str()
+            }
+        };
         let usage = self.child_usage(run_id, turn_id);
         let status_frame = Notification::SubAgentStatus {
             agent: agent.clone(),
