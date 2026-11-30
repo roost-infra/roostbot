@@ -1311,18 +1311,6 @@ pub async fn discover_server(
     let key = McpServerKey::workspace(workspace_id, name.clone());
     let fingerprint = crate::mcp_surface::workspace_fingerprint(&server);
 
-    // 缓存命中：同一配置指纹 + TTL 内。失败也缓存（status=error），避免对同一个
-    // 坏 server 连续重试握手。
-    if let Some(cached) = state.stores.mcp_snapshots.discovery(&key).await?
-        && cached.fingerprint == fingerprint
-        && discovery_is_fresh(&cached.discovered_at)
-    {
-        tracing::debug!(server = %name, status = ?cached.status, "MCP 发现缓存命中");
-        return Ok(Json(DiscoverEnvelope {
-            server: discover_view(&state, &key, cached).await?,
-        }));
-    }
-
     // 发现可能把工作区 owner 的 vault 值发往用户配置的 URL（discovery_uses_secrets），
     // 所以只有 owner 能触发；工作区行不存在时退回调用者自己的 vault（不会碰到别人）。
     // MCP 配置路由本身的历史缺口不在本批次处理，但这条新的解封路径不能扩大它。
@@ -1342,6 +1330,19 @@ pub async fn discover_server(
     let owner = workspace
         .map(|workspace| workspace.owner_id)
         .or_else(|| Some(principal.user_id.clone()));
+
+    // 缓存命中：同一配置指纹 + TTL 内。失败也缓存（status=error），避免对同一个
+    // 坏 server 连续重试握手。
+    if let Some(cached) = state.stores.mcp_snapshots.discovery(&key).await?
+        && cached.fingerprint == fingerprint
+        && discovery_is_fresh(&cached.discovered_at)
+    {
+        tracing::debug!(server = %name, status = ?cached.status, "MCP 发现缓存命中");
+        return Ok(Json(DiscoverEnvelope {
+            server: discover_view(&state, &key, cached).await?,
+        }));
+    }
+
     let sandbox = if server.transport == McpTransport::Stdio {
         discovery_sandbox(&state, workspace_id).await
     } else {
