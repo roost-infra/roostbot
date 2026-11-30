@@ -152,6 +152,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(issuer) = gateway {
         builder = builder.with_grant_issuer(Arc::new(issuer));
     }
+    // #231：配置了 Console 才启用 release / 沙箱上报 / charge；未配置保持惰性。
+    let billing =
+        roostbot_billing::ConsoleClient::from_env().context("读取 Console 计费配置失败")?;
+    if billing.is_configured() {
+        builder = builder.with_billing_backend(Arc::new(billing));
+    }
     builder = match sandbox {
         Some(registry) => builder.with_sandbox_provider(Arc::new(registry)),
         None => builder.without_sandbox_provider(),

@@ -6,7 +6,10 @@
 //! - [`ConsoleClient::capability`] → `GET /api/auth/billing/leases/capability`；
 //! - [`ConsoleClient::acquire_lease`] → `POST /api/auth/billing/leases/acquire`；
 //! - [`ConsoleClient::release_lease`] → `POST /api/auth/billing/leases/release`；
-//! - [`ConsoleClient::resolve_org`] → `POST /internal/v1/orgs/resolve-user`。
+//! - [`ConsoleClient::resolve_org`] → `POST /internal/v1/orgs/resolve-user`；
+//! - [`ConsoleClient::report_sandbox_usage`] → `POST /internal/v1/usage/sandbox`；
+//! - [`ConsoleClient::charge_usage`] → `POST /internal/v1/usage/charge`；
+//! - [`ConsoleClient::release_run`] → `POST /internal/v1/usage/release`。
 //!
 //! ## 失败策略由调用方决定
 //!
@@ -34,6 +37,10 @@ use crate::types::{
     LeaseCapability, LeaseRequest, LeaseVerdict, Org, ReleaseOutcome, ReleaseRequest,
     ValidateRequest, ValidateResponse,
 };
+use crate::usage::{
+    CHARGE_PATH, ChargeRequest, IDEMPOTENCY_KEY_HEADER, RunReleaseRequest, SANDBOX_USAGE_PATH,
+    SandboxUsageRequest, USAGE_RELEASE_PATH, UsageReceipt,
+};
 
 /// `POST /api/auth/validate`（Console 兼容路径）。
 pub const VALIDATE_PATH: &str = "/api/auth/validate";
@@ -45,6 +52,14 @@ pub const ACQUIRE_PATH: &str = "/api/auth/billing/leases/acquire";
 pub const RELEASE_PATH: &str = "/api/auth/billing/leases/release";
 /// `POST /internal/v1/orgs/resolve-user`。
 pub const RESOLVE_ORG_PATH: &str = "/internal/v1/orgs/resolve-user";
+/// `POST /internal/v1/usage/sandbox`（service-to-service）。
+pub const SANDBOX_USAGE_ENDPOINT: &str = SANDBOX_USAGE_PATH;
+/// `POST /internal/v1/usage/charge`（service-to-service）。
+pub const CHARGE_ENDPOINT: &str = CHARGE_PATH;
+/// `POST /internal/v1/usage/release`（service-to-service）。
+pub const USAGE_RELEASE_ENDPOINT: &str = USAGE_RELEASE_PATH;
+/// 幂等键头。
+pub const IDEMPOTENCY_HEADER: &str = IDEMPOTENCY_KEY_HEADER;
 /// 服务间调用超时。交互式门禁宁可快速失败让调用方重试。
 pub const CONSOLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -155,6 +170,72 @@ impl ConsoleClient {
             .await
     }
 
+    /// 上报一段已关闭沙箱的用量（issue #231）。成功 = Console 已接受或幂等去重。
+    ///
+    /// 幂等键同时放在 body 与 [`IDEMPOTENCY_KEY_HEADER`] 头里；Console 任取其一
+    /// 都能去重。传输失败 / 5xx / 401/402/403/404 由调用方按
+    /// [`crate::RetryClass`] 决定是否重试。
+    pub async fn report_sandbox_usage(
+        &self,
+        request: &SandboxUsageRequest,
+    ) -> Result<(), ConsoleError> {
+        ensure_idempotency_key(&request.idempotency_key)?;
+        required_user_id(&request.user_id)?;
+        ensure_run_ref(&request.sandbox_id)?;
+        ensure_finite_non_negative(request.seconds, "seconds")?;
+        ensure_finite_non_negative(request.resources.cpu, "resources.cpu")?;
+        ensure_finite_non_negative(request.resources.memory_gb, "resources.memory_gb")?;
+        let body = to_json(request)?;
+        let _: UsageReceipt = self
+            .call_with_idempotency(
+                Method::POST,
+                SANDBOX_USAGE_PATH,
+                None,
+                Some(body),
+                Some(&request.idempotency_key),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 子 agent / task 的独立 charge（issue #231 P2）。
+    pub async fn charge_usage(
+        &self,
+        request: &ChargeRequest,
+    ) -> Result<UsageReceipt, ConsoleError> {
+        ensure_idempotency_key(&request.idempotency_key)?;
+        required_user_id(&request.user_id)?;
+        ensure_run_ref(&request.run_id)?;
+        let body = to_json(request)?;
+        self.call_with_idempotency(
+            Method::POST,
+            CHARGE_PATH,
+            None,
+            Some(body),
+            Some(&request.idempotency_key),
+        )
+        .await
+    }
+
+    /// 回合 release（服务间 usage 口径，**不是**租约 release）。
+    pub async fn release_run(
+        &self,
+        request: &RunReleaseRequest,
+    ) -> Result<UsageReceipt, ConsoleError> {
+        ensure_idempotency_key(&request.idempotency_key)?;
+        required_user_id(&request.user_id)?;
+        ensure_run_ref(&request.run_id)?;
+        let body = to_json(request)?;
+        self.call_with_idempotency(
+            Method::POST,
+            USAGE_RELEASE_PATH,
+            None,
+            Some(body),
+            Some(&request.idempotency_key),
+        )
+        .await
+    }
+
     /// user → org 映射（只读）。
     pub async fn resolve_org(&self, user_id: &str) -> Result<Org, ConsoleError> {
         let user_id = required_user_id(user_id)?;
@@ -170,6 +251,22 @@ impl ConsoleClient {
         path: &str,
         user_id: Option<&str>,
         body: Option<Vec<u8>>,
+    ) -> Result<T, ConsoleError>
+    where
+        T: DeserializeOwned,
+    {
+        self.call_with_idempotency(method, path, user_id, body, None)
+            .await
+    }
+
+    /// [`Self::call`] 的带幂等键版本：账单写接口用同一个键重试不会重复扣。
+    async fn call_with_idempotency<T>(
+        &self,
+        method: Method,
+        path: &str,
+        user_id: Option<&str>,
+        body: Option<Vec<u8>>,
+        idempotency_key: Option<&str>,
     ) -> Result<T, ConsoleError>
     where
         T: DeserializeOwned,
@@ -195,6 +292,12 @@ impl ConsoleClient {
         headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         if let Some(user_id) = user_id {
             headers.insert(USER_ID_HEADER, header_value(user_id, USER_ID_HEADER)?);
+        }
+        if let Some(key) = idempotency_key {
+            headers.insert(
+                IDEMPOTENCY_KEY_HEADER,
+                header_value(key, IDEMPOTENCY_KEY_HEADER)?,
+            );
         }
 
         let mut request = http.request(method, url).headers(headers);
@@ -242,6 +345,38 @@ impl ConsoleClient {
     }
 }
 
+/// 服务间账单接口。worker 只认这个 trait，测试注入假实现即可离网跑。
+#[async_trait::async_trait]
+pub trait BillingBackend: Send + Sync {
+    /// 上报一段已关闭沙箱的用量。
+    async fn report_sandbox_usage(&self, request: &SandboxUsageRequest)
+    -> Result<(), ConsoleError>;
+
+    /// 上报一次独立的子 agent / task 用量。
+    async fn charge_usage(&self, request: &ChargeRequest) -> Result<UsageReceipt, ConsoleError>;
+
+    /// 结算一个回合（服务间 usage release）。
+    async fn release_run(&self, request: &RunReleaseRequest) -> Result<UsageReceipt, ConsoleError>;
+}
+
+#[async_trait::async_trait]
+impl BillingBackend for ConsoleClient {
+    async fn report_sandbox_usage(
+        &self,
+        request: &SandboxUsageRequest,
+    ) -> Result<(), ConsoleError> {
+        Self::report_sandbox_usage(self, request).await
+    }
+
+    async fn charge_usage(&self, request: &ChargeRequest) -> Result<UsageReceipt, ConsoleError> {
+        Self::charge_usage(self, request).await
+    }
+
+    async fn release_run(&self, request: &RunReleaseRequest) -> Result<UsageReceipt, ConsoleError> {
+        Self::release_run(self, request).await
+    }
+}
+
 /// `resolve_org` 的请求体。
 #[derive(Serialize)]
 struct ResolveUser<'a> {
@@ -274,6 +409,15 @@ fn required_user_id(user_id: &str) -> Result<&str, ConsoleError> {
 fn ensure_run_ref(run_ref: &str) -> Result<(), ConsoleError> {
     if run_ref.is_empty() {
         return Err(ConsoleError::InvalidRequest("run_ref 不能为空".to_owned()));
+    }
+    Ok(())
+}
+
+fn ensure_idempotency_key(key: &str) -> Result<(), ConsoleError> {
+    if key.is_empty() {
+        return Err(ConsoleError::InvalidRequest(
+            "idempotency_key 不能为空".to_owned(),
+        ));
     }
     Ok(())
 }
