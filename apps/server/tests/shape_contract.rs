@@ -1429,7 +1429,7 @@ async fn users_me_derives_dsalpha_fields() {
     assert_eq!(
         body["email"],
         Value::Null,
-        "email 仍然没有来源（不编造）: {body}"
+        "本次只写了 locale/timezone，没写 email，回显 null（不编造）: {body}"
     );
     // 整个响应仍满足前端 User 形状。
     assert_fixture("users-me", &body);

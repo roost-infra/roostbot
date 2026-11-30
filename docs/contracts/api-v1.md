@@ -268,7 +268,7 @@ detail 为 `{"code": "turn_in_progress", "turn_id": "..."}`。前端应改为"�
 | 方法 | 路径 | 请求 | 响应 | 说明 |
 |---|---|---|---|---|
 | GET | `/v1/users/me` | — | User | 首次调用建行（幂等）；`plan_tier` 从这里读 |
-| PUT | `/v1/users/me` | `{display_name?, avatar_url?}` | User | 部分更新；`null`/省略 = 不修改 |
+| PUT | `/v1/users/me` | `{display_name?, avatar_url?, email?, timezone?, locale?, onboarding_completed?, personalization_completed?}`（`name` 是 `display_name` 别名） | User | 部分更新；`null`/省略 = 不修改；非法 email / IANA timezone / locale → 400 |
 | GET | `/v1/users/me/preferences` | — | JSON 对象 | 没有行时 `{}`（不返回 404） |
 | PUT | `/v1/users/me/preferences` | JSON 对象 | JSON 对象 | **整对象替换**；按用户隔离 |
 | GET | `/v1/users/me/api-keys` | — | `{keys: [{provider, fingerprint, created_at}]}` | 只回指纹，**永不回显明文/密文** |
