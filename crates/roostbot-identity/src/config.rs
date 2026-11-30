@@ -41,7 +41,7 @@ const DEFAULT_AUDIENCE: &str = "authenticated";
 const DEFAULT_JWKS_TTL_SECS: u64 = 300;
 /// 时钟容差上限。`jsonwebtoken` 内部做 `now - leeway`，超过当前 epoch 的
 /// 离谱配置会下溢 panic；600s 已远超真实时钟偏差，超了就是配置错误。
-const MAX_LEEWAY_SECS: u64 = 600;
+pub(crate) const MAX_LEEWAY_SECS: u64 = 600;
 
 /// 有效的 JWT 校验配置（只有配置完整时才存在）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,14 +88,24 @@ impl AuthConfig {
             (None, None) => Ok(None),
             (Some(jwks_url), None) => Err(AuthConfigError::MissingIssuer { jwks_url }),
             (None, Some(_)) => Err(AuthConfigError::MissingJwks),
-            (Some(jwks_url), Some(issuer)) => Ok(Some(Self {
-                jwks_url,
-                issuer,
-                audience: non_empty(env::var(ENV_JWT_AUDIENCE).ok())
-                    .unwrap_or_else(|| DEFAULT_AUDIENCE.to_owned()),
-                leeway_secs: checked_leeway(env_secs(ENV_JWT_LEEWAY_SECS, 0)?)?,
-                jwks_ttl: Duration::from_secs(env_secs(ENV_JWKS_TTL_SECS, DEFAULT_JWKS_TTL_SECS)?),
-            })),
+            (Some(jwks_url), Some(issuer)) => {
+                // JWKS 是验签公钥来源：非 dev 环境必须走 HTTPS，否则能改链路
+                // 的一方可以替换公钥、伪造任意主体的合法签名。
+                if !deployment_is_dev() {
+                    ensure_https(&jwks_url)?;
+                }
+                Ok(Some(Self {
+                    jwks_url,
+                    issuer,
+                    audience: non_empty(env::var(ENV_JWT_AUDIENCE).ok())
+                        .unwrap_or_else(|| DEFAULT_AUDIENCE.to_owned()),
+                    leeway_secs: checked_leeway(env_secs(ENV_JWT_LEEWAY_SECS, 0)?)?,
+                    jwks_ttl: Duration::from_secs(env_secs(
+                        ENV_JWKS_TTL_SECS,
+                        DEFAULT_JWKS_TTL_SECS,
+                    )?),
+                }))
+            }
         }
     }
 }
@@ -108,6 +118,7 @@ pub(crate) enum AuthConfigError {
     MissingJwks,
     InvalidSeconds { key: &'static str, value: String },
     LeewayTooLarge { value: u64 },
+    InsecureJwksUrl { jwks_url: String },
 }
 
 impl std::fmt::Display for AuthConfigError {
@@ -134,6 +145,10 @@ impl std::fmt::Display for AuthConfigError {
                 f,
                 "{ENV_JWT_LEEWAY_SECS}={value} 超出上限 {MAX_LEEWAY_SECS}s（时钟容差不该这么大）"
             ),
+            Self::InsecureJwksUrl { jwks_url } => write!(
+                f,
+                "非 dev 环境的 JWKS 必须走 HTTPS（明文可被替换公钥）：{jwks_url}"
+            ),
         }
     }
 }
@@ -158,21 +173,23 @@ pub(crate) fn auth_mode() -> &'static AuthMode {
 
 fn init_auth_mode() -> AuthMode {
     match AuthConfig::from_env() {
-        Ok(Some(config)) => match HttpJwksFetcher::new(config.jwks_url.clone()) {
-            Ok(fetcher) => {
-                tracing::info!(
-                    jwks_url = %config.jwks_url,
-                    issuer = %config.issuer,
-                    audience = %config.audience,
-                    "JWT 校验已启用（Supabase 兼容 JWKS）"
-                );
-                AuthMode::Verify(Arc::new(JwtVerifier::new(config, Arc::new(fetcher))))
+        Ok(Some(config)) => {
+            match HttpJwksFetcher::new(config.jwks_url.clone(), !deployment_is_dev()) {
+                Ok(fetcher) => {
+                    tracing::info!(
+                        jwks_url = %config.jwks_url,
+                        issuer = %config.issuer,
+                        audience = %config.audience,
+                        "JWT 校验已启用（Supabase 兼容 JWKS）"
+                    );
+                    AuthMode::Verify(Arc::new(JwtVerifier::new(config, Arc::new(fetcher))))
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "JWKS 客户端初始化失败，拒绝所有 Bearer");
+                    AuthMode::Misconfigured(err.to_string())
+                }
             }
-            Err(err) => {
-                tracing::error!(error = %err, "JWKS 客户端初始化失败，拒绝所有 Bearer");
-                AuthMode::Misconfigured(err.to_string())
-            }
-        },
+        }
         Ok(None) if deployment_is_prod() => {
             tracing::error!(
                 "{ENV_ENV}=prod 但未配置 JWKS（{ENV_JWKS_URL} / {ENV_SUPABASE_URL}），拒绝所有 Bearer"
@@ -187,6 +204,26 @@ fn init_auth_mode() -> AuthMode {
             tracing::error!(error = %err, "JWT 配置无效，拒绝所有 Bearer");
             AuthMode::Misconfigured(err.to_string())
         }
+    }
+}
+
+/// 是否开发部署。只有 dev（或未设置）允许明文 HTTP 的 JWKS：本地/测试的
+/// 密钥服务常是 `http://127.0.0.1:...`；staging / prod 一律要求 HTTPS。
+pub(crate) fn deployment_is_dev() -> bool {
+    matches!(
+        env::var(ENV_ENV).ok().as_deref().map(str::trim),
+        None | Some("" | "dev" | "development")
+    )
+}
+
+/// 非 dev 环境的 JWKS 必须是 HTTPS。
+fn ensure_https(jwks_url: &str) -> Result<(), AuthConfigError> {
+    if jwks_url.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(AuthConfigError::InsecureJwksUrl {
+            jwks_url: jwks_url.to_owned(),
+        })
     }
 }
 
@@ -249,7 +286,9 @@ fn env_secs(key: &'static str, default: u64) -> Result<u64, AuthConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthConfig, AuthConfigError, ENV_JWKS_TTL_SECS, checked_leeway, http_url};
+    use super::{
+        AuthConfig, AuthConfigError, ENV_JWKS_TTL_SECS, checked_leeway, ensure_https, http_url,
+    };
 
     #[test]
     fn accepts_http_and_https_urls() {
@@ -281,6 +320,17 @@ mod tests {
         assert_eq!(config.audience, "authenticated");
         assert_eq!(config.leeway_secs, 0, "ADR 0004：session JWT 容差 0");
         assert_eq!(config.jwks_ttl.as_secs(), 300);
+    }
+
+    #[test]
+    fn jwks_requires_https_outside_dev() {
+        assert!(ensure_https("https://project.supabase.co/auth/v1").is_ok());
+        assert_eq!(
+            ensure_https("http://127.0.0.1:54321/auth/v1").expect_err("明文 JWKS"),
+            AuthConfigError::InsecureJwksUrl {
+                jwks_url: "http://127.0.0.1:54321/auth/v1".to_owned()
+            }
+        );
     }
 
     #[test]

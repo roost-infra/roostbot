@@ -30,6 +30,10 @@ const DEFAULT_MIN_REFRESH: Duration = Duration::from_secs(10);
 /// 单次 JWKS 拉取超时：认证在请求关键路径上，不能让上游拖住整个 API。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 上游持续不可用时，最后一次成功拉到的公钥最多再被信任这么久。超过它就是
+/// 无法撤销的密钥信任：签名密钥在上游被摘除后，必须有一个本地的失效上限。
+const DEFAULT_MAX_STALE: Duration = Duration::from_secs(3600);
+
 /// JWKS 拉取/解析失败。只用于日志与错误映射，不直接回给客户端。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JwksError {
@@ -63,9 +67,23 @@ pub(crate) struct HttpJwksFetcher {
 }
 
 impl HttpJwksFetcher {
-    pub(crate) fn new(url: impl Into<String>) -> Result<Self, JwksError> {
+    /// `require_https`：非 dev 环境只允许 HTTPS，重定向目标也必须满足同一限制，
+    /// 否则可以用一个 3xx 把验签公钥来源换到明文链路。
+    pub(crate) fn new(url: impl Into<String>, require_https: bool) -> Result<Self, JwksError> {
+        let redirect = if require_https {
+            reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 || attempt.url().scheme() != "https" {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            })
+        } else {
+            reqwest::redirect::Policy::limited(10)
+        };
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
+            .redirect(redirect)
             .build()
             .map_err(|err| JwksError::Upstream(format!("构造 HTTP 客户端失败：{err}")))?;
         Ok(Self {
@@ -96,15 +114,21 @@ impl JwksFetcher for HttpJwksFetcher {
         {
             return Err(JwksError::Invalid(format!("JWKS 响应过大：{len} bytes")));
         }
-        let body = response
-            .bytes()
+        // 分块读取并在**读取过程中**执行上限：不能先 bytes() 把整个响应缓冲进来
+        // 再检查，否则没有 Content-Length 的响应仍可能撑爆内存。
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|err| JwksError::Upstream(format!("读 JWKS 响应失败：{err}")))?;
-        if body.len() > MAX_JWKS_BYTES {
-            return Err(JwksError::Invalid(format!(
-                "JWKS 响应过大：{len} bytes",
-                len = body.len()
-            )));
+            .map_err(|err| JwksError::Upstream(format!("读 JWKS 响应失败：{err}")))?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_JWKS_BYTES {
+                return Err(JwksError::Invalid(format!(
+                    "JWKS 响应超过上限 {MAX_JWKS_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body)
             .map_err(|err| JwksError::Invalid(format!("JWKS 不是合法 JSON：{err}")))
@@ -134,6 +158,7 @@ pub(crate) struct JwksCache {
     fetcher: Arc<dyn JwksFetcher>,
     ttl: Duration,
     min_refresh: Duration,
+    max_stale: Duration,
     state: RwLock<Option<CachedKeys>>,
     refresh: Mutex<RefreshState>,
 }
@@ -160,9 +185,16 @@ impl JwksCache {
             fetcher,
             ttl,
             min_refresh,
+            max_stale: DEFAULT_MAX_STALE,
             state: RwLock::new(None),
             refresh: Mutex::new(RefreshState::default()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_stale(mut self, max_stale: Duration) -> Self {
+        self.max_stale = max_stale;
+        self
     }
 
     /// 返回当前验签公钥；缓存过期或为空时拉一次。
@@ -190,6 +222,18 @@ impl JwksCache {
         !self.ttl.is_zero() && cached.fetched_at.elapsed() < self.ttl
     }
 
+    /// 缓存还能不能当"上游暂时不可用"的降级公钥用。
+    fn usable_stale(&self, cached: &CachedKeys) -> bool {
+        cached.fetched_at.elapsed() < self.max_stale
+    }
+
+    fn stale_error(&self) -> JwksError {
+        JwksError::Upstream(format!(
+            "JWKS 缓存已超过 {}s 未能刷新，拒绝继续信任旧公钥",
+            self.max_stale.as_secs()
+        ))
+    }
+
     /// 单飞拉取：同一时刻只有一个请求打上游，其余等锁后复用结果。
     ///
     /// `min_refresh` 也用于**失败退避**：上游挂掉且没有缓存时，退避窗口内的
@@ -208,7 +252,8 @@ impl JwksCache {
                 && failed_at.elapsed() < self.min_refresh
             {
                 return match cached {
-                    Some(cached) => Ok(cached.keys),
+                    Some(cached) if self.usable_stale(&cached) => Ok(cached.keys),
+                    Some(_) => Err(self.stale_error()),
                     None => Err(self.backoff_error()),
                 };
             }
@@ -217,7 +262,8 @@ impl JwksCache {
             && last.elapsed() < self.min_refresh
         {
             return match cached {
-                Some(cached) => Ok(cached.keys),
+                Some(cached) if self.usable_stale(&cached) => Ok(cached.keys),
+                Some(_) => Err(self.stale_error()),
                 None => Err(self.backoff_error()),
             };
         }
@@ -241,8 +287,13 @@ impl JwksCache {
             Err(err) => {
                 refresh.last_failure = Some(Instant::now());
                 if let Some(cached) = cached {
-                    tracing::warn!(error = %err, "JWKS 拉取失败，沿用上一次缓存的公钥");
-                    Ok(cached.keys)
+                    if self.usable_stale(&cached) {
+                        tracing::warn!(error = %err, "JWKS 拉取失败，沿用上一次缓存的公钥");
+                        Ok(cached.keys)
+                    } else {
+                        tracing::warn!(error = %err, "JWKS 拉取失败且缓存已超过信任上限");
+                        Err(self.stale_error())
+                    }
                 } else {
                     tracing::warn!(error = %err, "JWKS 拉取失败且没有缓存");
                     Err(err)
@@ -326,6 +377,7 @@ pub(crate) mod test_support {
     pub(crate) struct StaticJwksFetcher {
         set: Mutex<Option<JwkSet>>,
         calls: AtomicUsize,
+        failing: std::sync::atomic::AtomicBool,
     }
 
     impl StaticJwksFetcher {
@@ -333,7 +385,12 @@ pub(crate) mod test_support {
             Self {
                 set: Mutex::new(Some(set)),
                 calls: AtomicUsize::new(0),
+                failing: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        pub(crate) fn set_failing(&self, failing: bool) {
+            self.failing.store(failing, Ordering::SeqCst);
         }
 
         pub(crate) fn replace(&self, set: JwkSet) {
@@ -349,6 +406,9 @@ pub(crate) mod test_support {
     impl JwksFetcher for StaticJwksFetcher {
         async fn fetch(&self) -> Result<JwkSet, JwksError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(JwksError::Upstream("模拟拉取失败".to_owned()));
+            }
             self.set
                 .lock()
                 .expect("测试 JWKS 锁未被 poison")
@@ -531,6 +591,19 @@ mod tests {
             fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "退避窗口内不应重复打上游"
+        );
+    }
+    #[tokio::test]
+    async fn stale_keys_are_not_trusted_beyond_the_limit() {
+        let fetcher = Arc::new(StaticJwksFetcher::new(jwks()));
+        let cache = JwksCache::with_min_refresh(fetcher.clone(), Duration::ZERO, Duration::ZERO)
+            .with_max_stale(Duration::ZERO);
+
+        assert_eq!(cache.keys().await.expect("首次拉取").len(), 2);
+        fetcher.set_failing(true);
+        assert!(
+            cache.keys().await.is_err(),
+            "刷新失败且缓存超过信任上限时必须 fail closed，不能无限信任旧公钥"
         );
     }
 }

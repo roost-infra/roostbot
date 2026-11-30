@@ -16,7 +16,7 @@ use jsonwebtoken::{Algorithm, Header, Validation, decode, decode_header};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::AuthConfig;
+use crate::config::{AuthConfig, MAX_LEEWAY_SECS};
 use crate::jwks::{JwksCache, JwksFetcher, VerificationKey};
 
 /// 只接受非对称验签算法。Supabase 现网是 RS256（旧项目）或 ES256（新项目）。
@@ -37,6 +37,8 @@ pub(crate) enum JwtError {
     UnsupportedAlgorithm(String),
     UnknownKey(String),
     Invalid(String),
+    Expired,
+    NotYetValid,
 }
 
 impl std::fmt::Display for JwtError {
@@ -46,23 +48,34 @@ impl std::fmt::Display for JwtError {
             Self::UnsupportedAlgorithm(alg) => write!(f, "不支持的签名算法：{alg}"),
             Self::UnknownKey(kid) => write!(f, "JWKS 中找不到匹配公钥：{kid}"),
             Self::Invalid(detail) => write!(f, "令牌校验失败：{detail}"),
+            Self::Expired => write!(f, "令牌已过期（exp）"),
+            Self::NotYetValid => write!(f, "令牌尚未生效（nbf）"),
         }
     }
 }
 
 impl std::error::Error for JwtError {}
 
+/// 读取"当前 Unix 秒"的函数。生产用系统时钟；单测注入固定时钟，让
+/// exp / nbf / leeway 的断言不依赖真实时间。
+pub(crate) type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 pub(crate) struct JwtVerifier {
     config: AuthConfig,
     jwks: JwksCache,
+    clock: ClockFn,
 }
 
 impl JwtVerifier {
-    pub(crate) fn new(config: AuthConfig, fetcher: Arc<dyn JwksFetcher>) -> Self {
+    pub(crate) fn new(mut config: AuthConfig, fetcher: Arc<dyn JwksFetcher>) -> Self {
+        // 兜底 clamp：`validation` 之外的手工时间检查用饱和运算，但配置值也
+        // 不该超过声明上限（env 解析已经拒绝）。
+        config.leeway_secs = config.leeway_secs.min(MAX_LEEWAY_SECS);
         let ttl = config.jwks_ttl;
         Self {
             config,
             jwks: JwksCache::new(fetcher, ttl),
+            clock: system_clock(),
         }
     }
 
@@ -76,6 +89,22 @@ impl JwtVerifier {
         Self {
             config,
             jwks: JwksCache::with_min_refresh(fetcher, ttl, min_refresh),
+            clock: system_clock(),
+        }
+    }
+
+    /// 单测用固定时钟（Unix 秒）：exp/nbf 边界不依赖机器的真实时间。
+    #[cfg(test)]
+    pub(crate) fn with_clock(
+        config: AuthConfig,
+        fetcher: Arc<dyn JwksFetcher>,
+        now_unix: u64,
+    ) -> Self {
+        let ttl = config.jwks_ttl;
+        Self {
+            config,
+            jwks: JwksCache::new(fetcher, ttl),
+            clock: Arc::new(move || now_unix),
         }
     }
 
@@ -106,13 +135,18 @@ impl JwtVerifier {
         };
 
         let mut validation = Validation::new(alg);
-        validation.leeway = self.config.leeway_secs;
+        // exp / nbf 自己按注入的时钟校验（见 validate_times）：jsonwebtoken 的
+        // 实现是 `now - leeway`，leeway 超过当前 epoch 会下溢 panic；自己的
+        // 饱和运算没有这个面，也方便单测固定时间。
+        validation.validate_exp = false;
+        validation.validate_nbf = false;
         // Supabase 令牌固定带 exp / iss / aud / sub；缺任何一个都视为无效。
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.set_audience(&[self.config.audience.as_str()]);
         let data = decode::<RawClaims>(token, &key.key, &validation)
             .map_err(|err| JwtError::Invalid(err.to_string()))?;
+        validate_times(&data.claims, (self.clock)(), self.config.leeway_secs)?;
         claims_of(&data.claims)
     }
 }
@@ -133,6 +167,11 @@ fn find_key<'a>(keys: &'a [VerificationKey], header: &Header) -> Option<&'a Veri
 #[derive(Debug, Deserialize)]
 struct RawClaims {
     sub: String,
+    /// 必填；缺失时 jsonwebtoken 的 required_spec_claims 先拒绝。
+    exp: u64,
+    /// 可选：没有 nbf 的既有令牌保持可用，有则必须已生效。
+    #[serde(default)]
+    nbf: Option<u64>,
     #[serde(default)]
     org_id: Option<String>,
     #[serde(default)]
@@ -157,6 +196,23 @@ impl Roles {
             Self::Many(roles) => roles,
         }
     }
+}
+
+/// exp / nbf 的手工时间校验：全部用饱和运算，任意 leeway 都不会溢出。
+fn validate_times(claims: &RawClaims, now: u64, leeway_secs: u64) -> Result<(), JwtError> {
+    if claims.exp.saturating_add(leeway_secs) < now {
+        return Err(JwtError::Expired);
+    }
+    if let Some(nbf) = claims.nbf
+        && nbf > now.saturating_add(leeway_secs)
+    {
+        return Err(JwtError::NotYetValid);
+    }
+    Ok(())
+}
+
+fn system_clock() -> ClockFn {
+    Arc::new(jsonwebtoken::get_current_timestamp)
 }
 
 fn claims_of(claims: &RawClaims) -> Result<VerifiedClaims, JwtError> {
@@ -271,6 +327,7 @@ mod tests {
     const EXPIRED: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTAwMDAwMDAwMH0.Ti6_7QG8VM8OGYwXfOdCybiyzr_7FOtSNIZHuxk7vjiCtNGVRQWU_wqrIDf7CD7jpPZeh-65cIH1PPG00Ky5UGLflax6q_yW0yvsmoPV9ZKETcCHwCOVn2Sby9BikHtgiYBqOJEx19LWzTp_BvsOtZKmCq6iW_SkABNvRxJJikDF_3IbTo2VEyiNjGCSj4-ZArgL1aJ7Tk1Xfh_PCrasBlcDqxpML-CwgSGwIQwyQHWWdd9xFpRXKn9WHAGKmcLEcRxHlLj8Vluw73_cNcKnF5s-RDjFgmvGeQckosnu0BH23sqAZbqaYVVBClXJxqPKsIo5niNMnxKz7XYgzXpLmA";
     const KEY_2: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTIifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.VgiEmHiOOWAOxs7YwsL4EBfh2mTTs714atI5kcMDQbY_E2iV8ZpYUjlGsDYP5kfWCVn1NThqPVrwYMNdqnWS2ULYADXrFD0FE53oD4DnnXtzPXb-Alc0WDCgGD44AyuHgeMXonbSBCe87B-BMFTfVgmIC96hCrfodoHjnZeED4YelWPMb5B72v6z1M3_yfv1aFLJA5LNctcrY7yy1axyXq4Tw4nK0viu2MlWa5Jq2FxkpaKm_mkr1k0dP4S5yr5Q8MrH144HucUdbPhmD6HfgM7zdHz5-1O73CF4N9h4MZ5Cl56f_h5PkHdkLiyBgvKupliLnlplYDsULNjH-V9QSQ";
     const MISSING_EXP: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDB9.NKlh76bM_kljajTpOYiniYB-yf0_tWd4kGF_phZa1QPhkd1Az1XzVBsJxDoEcXBwAM0Zr-150Xr0m4nG3p7jWby0Qp91xvfbQyOnOcfOpDwhfP8M5GoUwzRKdiV2xSJ09oI5ijDd5zQti_b85kkFvVyDfSft3k0Ixt0n2Trs2QivozUaJNzREvT30PbIr6Odl4ndApFX1B0JKFATQ1p6P9qdPrN-27FZN5GX-_dQK_SxsUBGU6eHev4b-_TGRVwkeKVvLTxZJgva3zOK8eZwajQ3K3v__p-Q5BdtbM4nl3IbOAh8PeCFqVWZ2-5Z9m9RbaBol3rnyZY7buYDB718kA";
+    const NOT_YET_VALID: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsIm5iZiI6MTAwMDAwMDEwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nYf_KRKauM-rigpivenwNO3v7vtY_KTalHMA0M3_g_wxhIAKT_RKXkigY1hU6oYyPbxQEhrwgqIj-D6ejp-4aqZAgrg8j0OsBSBk035pidLx4nex1dsQ6GQCSJPGA0HieLGbNguml1edAJ8-tsNIh43BmEmp0nG_lCR6Stm0IhVTzriAtyzMdGa1nm4dkYp13en2HoUHoTks2yLO6aS4SOT3P_YXSTG5m_a_MtUOZEUD-rYYmCPfLxE7NayI8gaJGt6ffSg8IQ8byFLlwY2itvdOibrsRKLVdlosKCOa-urkceLsCmrEE4r-EbBCGvLnSLwKAJweLI-ol2NXJM6HpA";
     const HS256_CONFUSION: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.X13mP9sF7mtobD2MIQiER2AJOwmOiJOtE3pap1gn8u8";
 
     fn rsa_jwk(kid: &str, n: &str) -> Value {
@@ -374,34 +431,47 @@ mod tests {
     #[tokio::test]
     async fn rejects_expired_token() {
         let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
-        assert!(verifier.verify(EXPIRED).await.is_err(), "过期必须 401");
+        let err = verifier.verify(EXPIRED).await.expect_err("过期必须 401");
+        assert!(matches!(err, JwtError::Expired), "{err}");
     }
 
     #[tokio::test]
     async fn honours_clock_leeway() {
+        // EXPIRED 的 exp = 2001-09-09T01:46:40Z（1_000_000_000）。注入固定
+        // 时钟：现在比 exp 晚 10s，leeway=0 拒绝、leeway=30 放行。
         let fetcher = Arc::new(StaticJwksFetcher::new(jwks(&[rsa_jwk(
             "test-key-1",
             RSA_1_N,
         )])));
         let mut config = config();
-        // exp 固定为 2001 年；默认容差 0 拒绝，给足容差后放行。
-        assert!(
-            JwtVerifier::new(config.clone(), fetcher.clone())
-                .verify(EXPIRED)
-                .await
-                .is_err()
-        );
+        let verifier = JwtVerifier::with_clock(config.clone(), fetcher.clone(), 1_000_000_010);
+        let err = verifier.verify(EXPIRED).await.expect_err("容差 0 必须拒绝");
+        assert!(matches!(err, JwtError::Expired), "{err}");
 
-        // jsonwebtoken 内部是 `now - leeway`：固定大值会在未来下溢（且
-        // AuthConfig 的 env 校验只允许 <= 600s）。这里按当前时钟取"刚好
-        // 覆盖 2001 年过期"的容差，测试不依赖运行时间。
-        let now = jsonwebtoken::get_current_timestamp();
-        config.leeway_secs = now - 1_000_000_000 + 100;
-        let verifier = JwtVerifier::new(config, fetcher);
-        assert!(
-            verifier.verify(EXPIRED).await.is_ok(),
-            "时钟容差内的过期令牌应放行"
-        );
+        config.leeway_secs = 30;
+        let verifier = JwtVerifier::with_clock(config, fetcher, 1_000_000_010);
+        verifier
+            .verify(EXPIRED)
+            .await
+            .expect("时钟容差内的过期令牌应放行");
+    }
+
+    #[tokio::test]
+    async fn rejects_not_yet_valid_token() {
+        // NOT_YET_VALID 的 nbf = 1_000_000_100，exp 在 2100 年。
+        let fetcher = Arc::new(StaticJwksFetcher::new(jwks(&[rsa_jwk(
+            "test-key-1",
+            RSA_1_N,
+        )])));
+        let before = JwtVerifier::with_clock(config(), fetcher.clone(), 1_000_000_000);
+        let err = before
+            .verify(NOT_YET_VALID)
+            .await
+            .expect_err("nbf 未到必须 401");
+        assert!(matches!(err, JwtError::NotYetValid), "{err}");
+
+        let after = JwtVerifier::with_clock(config(), fetcher, 1_000_000_101);
+        after.verify(NOT_YET_VALID).await.expect("nbf 已生效");
     }
 
     #[tokio::test]
