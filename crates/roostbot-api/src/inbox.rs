@@ -150,8 +150,7 @@ pub(crate) async fn accept(
             .with_comments(
                 comments
                     .as_ref()
-                    .map(|comments| comments.ids.clone())
-                    .unwrap_or_default(),
+                    .map_or_else(Vec::new, |comments| comments.ids.clone()),
                 comments.as_ref().map(|comments| comments.reading),
             ),
     )

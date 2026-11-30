@@ -1128,7 +1128,7 @@ pub async fn list_destinations(
         None => None,
     };
 
-    let preference = destination_preference(&state, &principal.user_id).await?;
+    let preference = destination_preference(&state, &principal.user_id).await;
     let (rule, default_thread): (&'static str, Option<DestinationThreadView>) =
         if let Some(thread) = bound.clone() {
             ("bound", Some(thread))
@@ -1201,10 +1201,7 @@ enum DestinationPreference {
 /// 读调用方的评论目标偏好。缺省 / 非法值一律按 `beside`（与前端
 /// `readCommentDestination` 同一口径）；偏好读失败不拦目的地接口，降级为
 /// `beside` 并记一条 warn——设置是"锦上添花"，不该让文件面板打不开。
-async fn destination_preference(
-    state: &AppState,
-    user_id: &str,
-) -> Result<DestinationPreference, ArtifactError> {
+async fn destination_preference(state: &AppState, user_id: &str) -> DestinationPreference {
     let preferences = match state.stores.user.get_preferences(user_id).await {
         Ok(preferences) => preferences,
         Err(err) => {
@@ -1215,11 +1212,11 @@ async fn destination_preference(
     let raw = preferences
         .pointer("/other_preference/artifact_comment_destination")
         .and_then(serde_json::Value::as_str);
-    Ok(match raw {
+    match raw {
         Some("creator") => DestinationPreference::Creator,
         Some("new") => DestinationPreference::New,
         _ => DestinationPreference::Beside,
-    })
+    }
 }
 
 /// 解析一条线程作为评论目标。
@@ -1505,7 +1502,7 @@ async fn default_comment_delivery(
             return Ok((CommentDelivery::Queued, Some(thread_id)));
         }
     }
-    if destination_preference(state, &principal.user_id).await? == DestinationPreference::Creator
+    if destination_preference(state, &principal.user_id).await == DestinationPreference::Creator
         && let Some(thread_id) = artifact.origin_thread_id
     {
         let thread_id = ThreadId::from_uuid(thread_id);
