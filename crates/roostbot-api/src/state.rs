@@ -329,8 +329,9 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
-    /// Console `access_tier` 的进程内缓存（#234）。过期 / 未命中时
-    /// [`crate::tier::plan_tier`] 降级到本地 `users.plan_tier`。
+    /// Console `access_tier` 的进程内缓存（#234）。未命中 / 过期时，已认证请求
+    /// 先用它的 Bearer 刷新（[`crate::tier::refresh_request`]）；只有 Console 未
+    /// 配置或刷新失败才降级到本地 `users.plan_tier`。
     pub tiers: Arc<TierCache>,
     /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
     pub sec_fetcher: Arc<dyn SecFetcher>,
@@ -382,6 +383,8 @@ pub struct AppStateBuilder {
     integrations: Option<Arc<dyn IntegrationStore>>,
     /// 部署配置（与上面同名字段的区别见 [`AppState::integrations`]）。
     config_integrations: Option<Arc<Integrations>>,
+    /// 档位缓存；默认生产 TTL，测试可注入零 TTL 验证"过期后重新刷新"。
+    tiers: Option<Arc<TierCache>>,
     /// SEC 抓取实现；默认是真实 HTTP。
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
     memory: Option<Arc<dyn MemoryStore>>,
@@ -548,6 +551,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_config_integrations(mut self, integrations: Arc<Integrations>) -> Self {
         self.config_integrations = Some(integrations);
+        self
+    }
+
+    /// 显式注入档位缓存（测试用：零 TTL 验证过期后重新刷新 Console）。
+    #[must_use]
+    pub fn with_tier_cache(mut self, tiers: Arc<TierCache>) -> Self {
+        self.tiers = Some(tiers);
         self
     }
 
@@ -962,7 +972,7 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
-            tiers: Arc::new(TierCache::new()),
+            tiers: self.tiers.unwrap_or_else(|| Arc::new(TierCache::new())),
             sec_fetcher: self
                 .sec_fetcher
                 .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),
@@ -1121,6 +1131,7 @@ impl AppState {
             grants: None,
             integrations: None,
             config_integrations: None,
+            tiers: None,
             sec_fetcher: None,
             memory: None,
             skills: None,

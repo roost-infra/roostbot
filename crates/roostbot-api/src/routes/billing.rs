@@ -16,7 +16,9 @@
 //! `RoostBilling` 的名字（`enabled` / `available` / `plan` / `remaining_credits` …），
 //! **原字段全部保留**，所以旧的 validate 消费方不受影响。其它形状与上游 4xx/5xx
 //! 仍逐字节透传。映射成功时把 `access_tier` 写进进程内 tier 缓存（#234），
-//! 模型锁定随之切换；缓存过期后降级回本地 `users.plan_tier`。
+//! 模型锁定随之切换；缓存未命中 / 过期时其它已认证请求会先用各自的 Bearer
+//! 刷新一次（见 [`crate::tier`]），只有 Console 未配置或刷新失败才回退本地
+//! `users.plan_tier`。
 //!
 //! 凭据：把调用方的 `Authorization` 原样带给 Console（与行情代理对私有接口的
 //! 做法一致）。Console 地址由运维配置，属于同一信任域；本服务不存储任何计费凭据。
@@ -38,9 +40,11 @@ use crate::routes::{Module, Route, route};
 use crate::state::AppState;
 use roostbot_billing::{BillingClientError, ConsoleBillingClient};
 
-pub const ROUTES: &[Route] = &[route(Method::GET, "/api/v1/billing/roost", || {
-    get(roost_billing)
-})];
+/// 计费查询路径。tier 刷新中间件据此跳过这条路由：它自己会把 validate 的
+/// `access_tier` 写进缓存，进 handler 前不要再打一次 Console。
+pub const PATH: &str = "/api/v1/billing/roost";
+
+pub const ROUTES: &[Route] = &[route(Method::GET, PATH, || get(roost_billing))];
 
 /// 本模块的路由集合（[`crate::routes::modules`] 里注册）。
 #[must_use]

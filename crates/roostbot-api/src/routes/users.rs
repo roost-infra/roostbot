@@ -99,7 +99,8 @@ async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiErro
     let preferences = state.stores.user.get_preferences(&user.id).await?;
     let has_api_key = !state.stores.user.list_api_keys(&user.id).await?.is_empty();
     let has_oauth_token = has_oauth_connection(state, &user.id).await?;
-    // Console `access_tier` 是真相；缓存未命中 / 过期时回退本地档位（#234）。
+    // Console `access_tier` 是真相；缓存未命中 / 过期时请求级刷新会先补缓存
+    // （见 `crate::tier`），这里只读缓存，刷新失败才回退本地档位（#234）。
     let plan_tier = crate::tier::plan_tier_for_user(state, &user.id).await;
     Ok(json!({
         "id": user.id,

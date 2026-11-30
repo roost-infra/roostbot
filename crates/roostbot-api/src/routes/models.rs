@@ -276,8 +276,9 @@ mod tests {
         );
     }
 
-    /// #234：Console validate 写进缓存的 `access_tier` 立即改变模型锁定，
-    /// 缓存过期 / 未命中时才回退本地 `users.plan_tier`。
+    /// #234：Console validate 写进缓存的 `access_tier` 立即改变模型锁定；
+    /// 缓存未命中 / 过期时由请求级刷新先补缓存（见 `crate::tier`），
+    /// 刷新失败才回退本地 `users.plan_tier`。
     #[tokio::test]
     async fn console_access_tier_drives_model_locks() {
         let (_, before) = list().await;
