@@ -13,12 +13,13 @@
 //!
 //! ## 模型优先级（issue #30 起可切换）
 //!
-//! `bot.model` > 请求里的 `model` > 线程设置 > 目录默认。
+//! `bot.model` > 请求里的 `model` > 线程设置 > 用户 `preferred_model` > 目录默认。
 //!
 //! - bot 带模型时：它**就是**这一轮的模型。线程设置与请求里的 model 都被盖过
 //!   （记一条 debug 日志），因为"以谁的身份跑"本来就包含模型；
 //! - bot 不带模型时：请求里显式给了 `model` 就以它为准，并写回线程设置
-//!   （换模型不再需要新线程）；没给就沿用线程设置；都没有用目录默认。
+//!   （换模型不再需要新线程）；没给就沿用线程设置；线程也没有模型时才看用户
+//!   的 `preferred_model`（#238，套餐 / provider 不可用时 warn 后回落目录默认）。
 //!   校验与写入都在本函数内完成（目录解析失败 = 400 `model_unavailable`，
 //!   赢下并发准入后才落 `settings`）；
 //! - bot 的 model 不属于线程设置：`PATCH /bots/{id}` 改了它，**下一回合就生效**
@@ -30,13 +31,14 @@
 use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
-use roostbot_store::ThreadEventKind;
+use roostbot_store::{ThreadEvent, ThreadEventKind};
 use roostbot_telemetry::RunSource;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::auth::{Principal, plan_tier};
 use crate::bot_resolver;
-use crate::catalog::CatalogError;
+use crate::catalog::{CatalogError, ModelCatalog};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -310,14 +312,6 @@ pub async fn start_turn_with_source(
     // 且发生在盖章 / 建线程之前：被拒的发送不留任何写入。
     let bot = bot_resolver::resolve_turn_bot(state, &user_id, thread_id, Some(&workspace)).await?;
 
-    // 模型优先级：bot.model > 线程设置 > 请求 > 目录默认（见模块文档）。
-    let choice = bot_resolver::choose_model(
-        bot.as_ref(),
-        current.as_deref(),
-        requested.as_deref(),
-        state.catalog.default_key(),
-    );
-    let selected = choice.selected.clone();
     let principal = Principal::new(user_id.clone());
     let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
     // 身份带 provider（批次 6d）：它是**硬约束**而不是提示——bot 指定了 provider
@@ -328,12 +322,45 @@ pub async fn start_turn_with_source(
         .and_then(|bot| bot.provider.as_deref())
         .map(str::trim)
         .filter(|provider| !provider.is_empty());
+
+    // #238：用户偏好是"没有更具体选择时"的默认。读失败按空偏好处理：
+    // 偏好服务抖动不该让用户发不出消息（偏好只是路由提示，不是授权）。
+    let preferences = match state.stores.user.get_preferences(&user_id).await {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            tracing::warn!(user = %user_id, error = %err, "读取用户偏好失败，本回合按默认设置跑");
+            Value::Object(serde_json::Map::new())
+        }
+    };
+    let bot_has_model = bot
+        .as_ref()
+        .and_then(|bot| bot.model.as_deref())
+        .map(str::trim)
+        .is_some_and(|model| !model.is_empty());
+    let preference_model = if !bot_has_model && current.is_none() && requested.is_none() {
+        preferred_model(&state.catalog, &preferences, plan, bot_provider)
+    } else {
+        None
+    };
+
+    // 模型优先级：bot.model > 请求 > 线程设置 > 用户 preferred_model > 目录默认。
+    let thread_or_preferred = current.clone().or(preference_model);
+    let choice = bot_resolver::choose_model(
+        bot.as_ref(),
+        thread_or_preferred.as_deref(),
+        requested.as_deref(),
+        state.catalog.default_key(),
+    );
+    let selected = choice.selected.clone();
     // issue #187：解析出**整条**降级链（主模型 + 候选）。链的候选只做尽力而为，
-    // 主模型的失败语义与引入降级前完全一致。
-    let chain = state
+    // 主模型的失败语义与引入降级前完全一致；#238 的用户 `fallback_models`
+    // 追加在部署清单的候选之后。
+    let mut chain = state
         .catalog
         .resolve_chain(&selected, plan, bot_provider)
         .map_err(|err| model_unavailable(&selected, &err))?;
+    append_user_fallbacks(&state.catalog, &mut chain, &preferences, plan, bot_provider);
+    let offered_efforts = chain.primary.reasoning_efforts.clone();
     let (turn_model, fallbacks) =
         crate::conversation::build_turn_chain(state, chain).map_err(|err| {
             tracing::error!(model = %selected, error = %err, "模型构造失败");
@@ -357,6 +384,25 @@ pub async fn start_turn_with_source(
     } else {
         Some(selected.clone())
     };
+    // #238：线程没有显式推理档位 / 快速模式时，把用户 `model_preference` 的
+    // per-model profile（账户级同名字段兜底）作为缺省值。常规路径先
+    // `POST /threads` 建线程再发首条消息，此时 `stored_thread` 已是 Some，所以
+    // 判断依据是**线程设置里这两个字段是否为空**，而不是线程是否存在。
+    // 线程上的显式值（PATCH 写入 / 上次补齐后落库的值）永远优先：`Some` 不被覆盖。
+    // bot 身份的模型不属于线程设置，也不谈 per-model profile。
+    let (pref_effort, pref_fast) = if thread_model.is_some() {
+        model_preference_tuning(&preferences, &selected, &offered_efforts)
+    } else {
+        (None, None)
+    };
+    let missing_effort = stored_thread
+        .as_ref()
+        .is_none_or(|thread| thread.settings.reasoning_effort.is_none());
+    let missing_fast = stored_thread
+        .as_ref()
+        .is_none_or(|thread| thread.settings.fast_mode.is_none());
+    let seed_effort = if missing_effort { pref_effort } else { None };
+    let seed_fast = if missing_fast { pref_fast } else { None };
     state
         .stores
         .thread
@@ -369,6 +415,8 @@ pub async fn start_turn_with_source(
                 bot_id: bot.as_ref().map(|bot| BotId::from_uuid(bot.id)),
                 settings: ThreadSettings {
                     model: thread_model.clone(),
+                    reasoning_effort: seed_effort.clone(),
+                    fast_mode: seed_fast,
                     ..ThreadSettings::default()
                 },
                 updated_at: String::new(),
@@ -486,21 +534,59 @@ pub async fn start_turn_with_source(
             Err(err) => return Err(err.into()),
         },
     }
-    // 赢下并发准入后才落模型：输掉 409 的请求不该改线程的设置。
+    // 赢下线程的并发准入（`begin_run`）后才落设置：输掉 409 的请求不该改线程。
     // 只有"线程自己的模型"才落库：bot 带的模型属于身份，见上面的 thread_model。
+    // 线程缺省的 per-model profile 值与模型一起落库：PG 的 `create` 不写 settings，
+    // 真正的写入在这一步；预创建线程的首条消息也靠这一步补齐。
     //
     // 整对象覆盖必须**保留已有字段**（T8b 的 `skills_hash`）：一次模型写入
     // 不能把技能清单簿记抹掉，否则下一回合会重复追加一条 system。
-    if thread_model.is_some() && current.as_deref() != Some(selected.as_str()) {
+    //
+    // `turn_id` 在这里先生成：下面的设置写入失败时要收尾**这一次** run，
+    // 而 `TurnStarted` 还没落库（items.turn_id 没有外键，先写系统 item 合法）。
+    let turn_id = TurnId::now();
+    let model_changed = thread_model.is_some() && current.as_deref() != Some(selected.as_str());
+    if model_changed || seed_effort.is_some() || seed_fast.is_some() {
         let mut settings = stored_thread
             .as_ref()
             .map_or_else(ThreadSettings::default, |thread| thread.settings.clone());
-        settings.model.clone_from(&thread_model);
-        state
-            .stores
-            .thread
-            .set_settings(thread_id, settings)
-            .await?;
+        if model_changed {
+            settings.model.clone_from(&thread_model);
+        }
+        // 只补空：线程上的显式值（PATCH 写入）优先。
+        if settings.reasoning_effort.is_none() {
+            settings.reasoning_effort = seed_effort;
+        }
+        if settings.fast_mode.is_none() {
+            settings.fast_mode = seed_fast;
+        }
+        if let Err(err) = state.stores.thread.set_settings(thread_id, settings).await {
+            // `begin_run` 已经占住线程的 running 槽位：写入失败必须先把这一次
+            // run 收口，否则同一线程的后续发送会一直 409，直到租约清扫。
+            // 只结束这一个 run，不影响其它回合。
+            if let Err(cleanup) = state
+                .stores
+                .thread
+                .append(
+                    thread_id,
+                    ThreadEvent::TurnFinished {
+                        run_id,
+                        turn_id,
+                        status: TurnStatus::Failed,
+                        usage: None,
+                    },
+                )
+                .await
+            {
+                tracing::warn!(
+                    %thread_id,
+                    %run_id,
+                    error = %cleanup,
+                    "回合设置写入失败后收尾 run 也失败"
+                );
+            }
+            return Err(err.into());
+        }
     }
 
     state.admission.try_acquire_turn(run_id).map_err(|err| {
@@ -510,9 +596,7 @@ pub async fn start_turn_with_source(
 
     // T8b：会话级 system / 技能清单必须在**本轮 user item 之前**落库。
     // item 的写入顺序就是历史顺序：放后面会让下一轮投影把清单更新挪到 user
-    // 之后，"第 N 回合以上一回合为前缀"就断了。turn_id 提前生成（items.turn_id
-    // 没有外键，先写系统 item 合法）。
-    let turn_id = TurnId::now();
+    // 之后，"第 N 回合以上一回合为前缀"就断了。
     // 返回值 = 本回合可用技能名（issue #92）：读触发中间件据此过滤"未知技能名"。
     // `None`（清单没算出来）时不装中间件，不记录任何读触发。
     let known_skills =
@@ -755,6 +839,164 @@ pub(crate) fn model_unavailable(key: &str, err: &CatalogError) -> ApiError {
     }
 }
 
+// --------------------------------------------- 用户 model_preference（#238）
+
+/// 读一个模型偏好键：`model_preference` 优先，`other_preference` 兜底
+/// （迁移前写入的旧形状，前端也按同一顺序读）。
+fn model_preference_value<'a>(preferences: &'a Value, key: &str) -> Option<&'a Value> {
+    preferences
+        .get("model_preference")
+        .and_then(|bag| bag.get(key))
+        .or_else(|| {
+            preferences
+                .get("other_preference")
+                .and_then(|bag| bag.get(key))
+        })
+}
+
+/// 新线程的默认模型：用户的 `preferred_model`，但只有当前套餐允许、
+/// provider 约束满足、密钥可解析时才采用。不可用时只 warn，回落到目录默认
+/// ——保存一个暂时不可用的偏好不该让之后每条消息都 400。
+fn preferred_model(
+    catalog: &ModelCatalog,
+    preferences: &Value,
+    plan: u32,
+    provider: Option<&str>,
+) -> Option<String> {
+    let key = model_preference_value(preferences, "preferred_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())?;
+    match catalog.resolve_for_provider(key, plan, provider) {
+        Ok(_) => Some(key.to_owned()),
+        Err(err) => {
+            tracing::warn!(
+                model = %key,
+                reason = err.reason(),
+                error = %err,
+                "preferred_model 当前不可用，本回合回落到目录默认模型"
+            );
+            None
+        }
+    }
+}
+
+/// 把用户的 `fallback_models` 合并进 #187 的降级链。
+///
+/// 部署清单里的候选先跑（运维定义的主链），用户候选按保存顺序追加；重复和
+/// 主模型自己跳过。每条候选都尽力而为：套餐不够 / 密钥缺失 / provider 约束
+/// 不满足时只 warn，不让整条链起不来（与 `resolve_chain` 的语义一致）。
+fn append_user_fallbacks(
+    catalog: &ModelCatalog,
+    chain: &mut crate::catalog::ResolvedChain,
+    preferences: &Value,
+    plan: u32,
+    provider: Option<&str>,
+) {
+    let Some(candidates) =
+        model_preference_value(preferences, "fallback_models").and_then(Value::as_array)
+    else {
+        return;
+    };
+    for key in candidates
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        if key == chain.primary.key || chain.fallbacks.iter().any(|fallback| fallback.key == key) {
+            continue;
+        }
+        match catalog.resolve_for_provider(key, plan, provider) {
+            Ok(resolved) => chain.fallbacks.push(resolved),
+            Err(err) => tracing::warn!(
+                model = %chain.primary.key,
+                candidate = %key,
+                reason = err.reason(),
+                error = %err,
+                "用户降级模型当前不可用，跳过"
+            ),
+        }
+    }
+}
+
+/// 用户为该模型保存的 profile（`model_preference.profiles[model]`）。
+fn model_profile<'a>(
+    preferences: &'a Value,
+    model: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    preferences
+        .get("model_preference")?
+        .get("profiles")?
+        .get(model)?
+        .as_object()
+}
+
+/// profile 字段优先，账户级同名字段兜底（与前端 `resolveTuningField` 一致）；
+/// `null` 等同「没有覆盖」。
+fn tuning_value<'a>(
+    preferences: &'a Value,
+    profile: Option<&'a serde_json::Map<String, Value>>,
+    key: &str,
+) -> Option<&'a Value> {
+    profile
+        .and_then(|profile| profile.get(key))
+        .filter(|value| !value.is_null())
+        .or_else(|| model_preference_value(preferences, key))
+        .filter(|value| !value.is_null())
+}
+
+/// 线程缺省的推理档位 / 快速模式：`reasoning_effort` / `fast_mode` 是线程级
+/// 设置（PATCH 已有），这里把 `model_preference` 作为**线程没有显式值时的
+/// 默认**。补齐后写回线程设置，之后的回合以线程设置为准；PATCH 写入的显式值
+/// 不会被覆盖，PATCH `null` 清除后下一回合重新按偏好补齐。
+///
+/// 模型没有声明任何推理档位时（`reasoning_efforts` 为空）该 provider 不支持
+/// 这一档，忽略并 WARN。profile 里其它采样参数（temperature/top_p 等）当前
+/// 没有 provider 映射，同样忽略并 WARN，不写进任何下游请求。
+fn model_preference_tuning(
+    preferences: &Value,
+    selected: &str,
+    offered_efforts: &[String],
+) -> (Option<String>, Option<bool>) {
+    let profile = model_profile(preferences, selected);
+    if let Some(profile) = profile {
+        for key in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "max_tokens",
+            "max_output_tokens",
+        ] {
+            if profile.get(key).is_some_and(|value| !value.is_null()) {
+                tracing::warn!(
+                    model = %selected,
+                    key,
+                    "model_preference profile 参数没有 provider 映射，已忽略"
+                );
+            }
+        }
+    }
+    let effort = tuning_value(preferences, profile, "reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .and_then(|effort| {
+            if offered_efforts.iter().any(|offered| offered == effort) {
+                Some(effort.to_owned())
+            } else {
+                tracing::warn!(
+                    model = %selected,
+                    effort,
+                    "模型不提供该 reasoning_effort，忽略该值"
+                );
+                None
+            }
+        });
+    let fast_mode = tuning_value(preferences, profile, "fast_mode").and_then(Value::as_bool);
+    (effort, fast_mode)
+}
+
 // ------------------------------------------------- 身份接线（批次 6d）
 
 #[cfg(test)]
@@ -762,6 +1004,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
+    use axum::Json;
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
     use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse};
@@ -774,6 +1017,7 @@ mod tests {
     use super::*;
     use crate::catalog::{FixedModelFactory, ModelCatalog, ModelFactory, ProviderModelFactory};
     use crate::demo_model::EchoModel;
+    use crate::routes::thread_lifecycle::{PatchThreadBody, patch_thread};
 
     const CATALOG: &str = r#"
     {
@@ -787,6 +1031,8 @@ mod tests {
          "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]},
         {"key":"echo2","display_name":"Echo 2","provider":"local","model_id":"echo",
          "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]},
+        {"key":"reasoner","display_name":"Reasoner","provider":"local","model_id":"echo",
+         "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":["low","high"]},
         {"key":"cloudy","display_name":"Cloudy","provider":"cloud","model_id":"cloudy",
          "tier":0,"visible":true,"context_window":128000,"reasoning_efforts":[]}
       ]
@@ -1390,5 +1636,307 @@ mod tests {
             None,
             "bot 的模型不属于线程设置"
         );
+    }
+
+    // ------------------------------------------ issue #238：model_preference
+
+    async fn seed_preferences(state: &AppState, user: &str, patch: Value) {
+        state.stores.user.get_or_create(user).await.expect("建用户");
+        state
+            .stores
+            .user
+            .merge_preferences(user, &patch)
+            .await
+            .expect("存偏好");
+    }
+
+    /// 保存 preferred_model 后，新线程没有显式 model 就用它，并写回线程设置。
+    #[tokio::test]
+    async fn preferred_model_runs_a_new_thread_and_is_persisted() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({"model_preference": {"preferred_model": "echo2"}}),
+        )
+        .await;
+
+        let thread_id = ThreadId::now();
+        start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect("应接受新建线程的回合");
+
+        assert_eq!(factory.seen(), vec!["echo2".to_owned()], "新线程用偏好模型");
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        assert_eq!(
+            stored.thread.unwrap().settings.model.as_deref(),
+            Some("echo2"),
+            "偏好模型写回线程设置，后续回合不再依赖偏好"
+        );
+    }
+
+    /// preferred_model 不可解析（拼错 / 套餐不够 / 密钥缺失）时回落目录默认，
+    /// 不把保存过的偏好变成每回合 400。
+    #[tokio::test]
+    async fn unavailable_preferred_model_falls_back_to_the_catalog_default() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({"model_preference": {"preferred_model": "missing"}}),
+        )
+        .await;
+
+        let thread_id = ThreadId::now();
+        start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect("偏好不可用不该拒绝回合");
+
+        assert_eq!(factory.seen(), vec!["echo".to_owned()], "回落目录默认");
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        assert_eq!(
+            stored.thread.unwrap().settings.model.as_deref(),
+            Some("echo")
+        );
+    }
+
+    /// fallback_models 与 #187 的清单候选合并后一起进引擎。
+    #[tokio::test]
+    async fn user_fallback_models_extend_the_engine_chain() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({"model_preference": {"fallback_models": ["echo2"]}}),
+        )
+        .await;
+
+        let thread_id = ThreadId::now();
+        start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect("应接受回合");
+
+        assert_eq!(
+            factory.seen(),
+            vec!["echo".to_owned(), "echo2".to_owned()],
+            "主模型先构造，用户候选随后接入降级链"
+        );
+    }
+
+    /// per-model profile 的 reasoning_effort / fast_mode 作为新线程初始值。
+    #[tokio::test]
+    async fn model_profile_seeds_new_thread_tuning() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({
+                "model_preference": {
+                    "profiles": {
+                        "reasoner": {"reasoning_effort": "high", "fast_mode": true}
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let thread_id = ThreadId::now();
+        start_turn(
+            &state,
+            StartTurn::user(thread_id, user.to_owned(), "你好")
+                .with_model(Some("reasoner".to_owned())),
+        )
+        .await
+        .expect("应接受回合");
+
+        assert_eq!(factory.seen(), vec!["reasoner".to_owned()]);
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        let settings = stored.thread.unwrap().settings;
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(settings.fast_mode, Some(true));
+    }
+
+    /// 常规路径先 `POST /threads` 建线程（只写 model），再发首条消息：进入
+    /// `start_turn_with_source` 时 `stored_thread` 已是 `Some`。线程没有显式
+    /// 调优时，首条消息仍应补上 per-model profile 的值（PR #278 major finding）。
+    #[tokio::test]
+    async fn precreated_thread_first_message_seeds_model_profile_tuning() {
+        let (state, factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({
+                "model_preference": {
+                    "profiles": {
+                        "reasoner": {"reasoning_effort": "high", "fast_mode": true}
+                    }
+                }
+            }),
+        )
+        .await;
+        // 与 `POST /api/v1/threads` 等价：线程已存在，settings 里只有 model。
+        let thread_id = seed_thread_with_model(&state, user, Some("reasoner"), None).await;
+
+        start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect("应接受回合");
+
+        assert_eq!(factory.seen(), vec!["reasoner".to_owned()]);
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        let settings = stored.thread.unwrap().settings;
+        assert_eq!(settings.model.as_deref(), Some("reasoner"));
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(settings.fast_mode, Some(true));
+    }
+
+    async fn patch_thread_tuning(
+        state: &AppState,
+        user: &str,
+        thread_id: ThreadId,
+        reasoning_effort: Option<Option<&str>>,
+        fast_mode: Option<Option<bool>>,
+    ) -> Value {
+        let Json(view) = patch_thread(
+            State(state.clone()),
+            Principal::new(user.to_owned()),
+            Path(thread_id.to_string()),
+            Json(PatchThreadBody {
+                reasoning_effort: reasoning_effort.map(|value| value.map(str::to_owned)),
+                fast_mode,
+                ..PatchThreadBody::default()
+            }),
+        )
+        .await
+        .expect("PATCH 应成功");
+        view
+    }
+
+    /// PATCH 写入的显式调优值优先于 model profile，即使线程是预创建的、首条
+    /// 消息还没发。
+    #[tokio::test]
+    async fn patched_explicit_tuning_wins_on_precreated_thread() {
+        let (state, _factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({
+                "model_preference": {
+                    "profiles": {
+                        "reasoner": {"reasoning_effort": "high", "fast_mode": true}
+                    }
+                }
+            }),
+        )
+        .await;
+        let thread_id = seed_thread_with_model(&state, user, Some("reasoner"), None).await;
+        let view = patch_thread_tuning(
+            &state,
+            user,
+            thread_id,
+            Some(Some("low")),
+            Some(Some(false)),
+        )
+        .await;
+        assert_eq!(view["reasoning_effort"], "low");
+        assert_eq!(view["fast_mode"], false);
+
+        start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect("应接受回合");
+
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        let settings = stored.thread.unwrap().settings;
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(settings.fast_mode, Some(false));
+    }
+
+    /// PATCH `null` = 删掉线程级显式值（「回到默认」）：下一次回合重新按
+    /// `model_preference` 补齐，与 `None` = 没有线程级显式设置的语义一致。
+    #[tokio::test]
+    async fn patched_null_tuning_returns_to_model_preference() {
+        let (state, _factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({
+                "model_preference": {
+                    "profiles": {
+                        "reasoner": {"reasoning_effort": "high", "fast_mode": true}
+                    }
+                }
+            }),
+        )
+        .await;
+        let thread_id = seed_thread_with_model(&state, user, Some("reasoner"), None).await;
+        let view = patch_thread_tuning(&state, user, thread_id, Some(None), Some(None)).await;
+        assert_eq!(view["reasoning_effort"], Value::Null);
+        assert_eq!(view["fast_mode"], Value::Null);
+
+        start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect("应接受回合");
+
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        let settings = stored.thread.unwrap().settings;
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(settings.fast_mode, Some(true));
+    }
+
+    /// 线程级 PATCH 写入的值优先于 model profile：已有线程不会再被 profile 改写。
+    #[tokio::test]
+    async fn thread_level_tuning_wins_over_the_model_profile() {
+        let (state, _factory) = state_with_recording();
+        let user = "user-a";
+        seed_preferences(
+            &state,
+            user,
+            serde_json::json!({
+                "model_preference": {
+                    "profiles": {
+                        "reasoner": {"reasoning_effort": "high", "fast_mode": true}
+                    }
+                }
+            }),
+        )
+        .await;
+        let thread_id = ThreadId::now();
+        state
+            .stores
+            .thread
+            .create(
+                Thread {
+                    id: thread_id,
+                    workspace_id: WorkspaceId::default(),
+                    title: None,
+                    parent_thread_id: None,
+                    bot_id: None,
+                    settings: ThreadSettings {
+                        model: Some("reasoner".to_owned()),
+                        reasoning_effort: Some("low".to_owned()),
+                        fast_mode: Some(false),
+                        ..ThreadSettings::default()
+                    },
+                    updated_at: String::new(),
+                },
+                user,
+            )
+            .await
+            .expect("建线程");
+
+        start_turn(&state, StartTurn::user(thread_id, user.to_owned(), "你好"))
+            .await
+            .expect("应接受回合");
+
+        let stored = state.stores.thread.load(thread_id).await.unwrap();
+        let settings = stored.thread.unwrap().settings;
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(settings.fast_mode, Some(false));
     }
 }

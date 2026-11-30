@@ -597,12 +597,205 @@ pub async fn get_preferences(
     )))
 }
 
+/// 偏好形状错误：统一的 `invalid_preference` detail（键 + 期望类型）。
+fn invalid_preference(key: impl Into<String>, expected: &str) -> ApiError {
+    ApiError::bad_request_with(serde_json::json!({
+        "code": "invalid_preference",
+        "key": key.into(),
+        "expected": expected,
+    }))
+}
+
+/// 已知键的类型校验。`null` 是「删这个键」的 wire 形状，任何类型都接受。
+fn check_typed(
+    bag: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    prefix: &str,
+    expected: &str,
+    ok: impl Fn(&Value) -> bool,
+) -> Result<(), ApiError> {
+    for key in keys {
+        if let Some(value) = bag.get(*key)
+            && !value.is_null()
+            && !ok(value)
+        {
+            return Err(invalid_preference(format!("{prefix}{key}"), expected));
+        }
+    }
+    Ok(())
+}
+
+fn check_string_list(
+    bag: &serde_json::Map<String, Value>,
+    key: &str,
+    prefix: &str,
+) -> Result<(), ApiError> {
+    check_typed(bag, &[key], prefix, "array of strings", |value| {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    })
+}
+
+/// `model_preference` 的形状（issue #238）。
+///
+/// 关键不变量：`profiles` 是 `map<string, object|null>`，一个模型的 profile
+/// 永远是一整块对象（`null` 用来删掉这个模型的覆盖）。形状不对时直接 400，
+/// 不写库——否则坏 profile 会在读取侧被静默当成「没有覆盖」。
+fn validate_model_preference(value: &Value) -> Result<(), ApiError> {
+    let bag = value
+        .as_object()
+        .ok_or_else(|| invalid_preference("model_preference", "object"))?;
+    check_typed(
+        bag,
+        &[
+            "preferred_model",
+            "preferred_background_model",
+            "compaction_model",
+            "summarization_model",
+            "fetch_model",
+            "default_model_scope",
+            "background_follows",
+            "prompt_guidance",
+            "compaction_profile",
+            "reasoning_effort",
+        ],
+        "model_preference.",
+        "string",
+        Value::is_string,
+    )?;
+    check_typed(
+        bag,
+        &["fast_mode", "native_compaction", "cold_compaction"],
+        "model_preference.",
+        "boolean",
+        Value::is_boolean,
+    )?;
+    check_string_list(bag, "fallback_models", "model_preference.")?;
+    // custom_models / custom_providers 是对象数组；这里只保证是数组，
+    // 元素形状由模型目录消费方按自己的版本容忍。
+    check_typed(
+        bag,
+        &["custom_models", "custom_providers"],
+        "model_preference.",
+        "array",
+        Value::is_array,
+    )?;
+    let Some(profiles) = bag.get("profiles") else {
+        return Ok(());
+    };
+    if profiles.is_null() {
+        return Ok(());
+    }
+    let profiles = profiles
+        .as_object()
+        .ok_or_else(|| invalid_preference("model_preference.profiles", "object"))?;
+    for (model, profile) in profiles {
+        if !profile.is_null() && !profile.is_object() {
+            return Err(invalid_preference(
+                format!("model_preference.profiles.{model}"),
+                "object|null",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `agent_preference` 的已知键。未知键是用户自由写的指令（AgentPanel 的
+/// instructions），按开放对象透传，不做形状约束。
+fn validate_agent_preference(value: &Value) -> Result<(), ApiError> {
+    let bag = value
+        .as_object()
+        .ok_or_else(|| invalid_preference("agent_preference", "object"))?;
+    check_typed(
+        bag,
+        &["research_depth", "proactivity", "deliverable"],
+        "agent_preference.",
+        "string",
+        Value::is_string,
+    )?;
+    check_typed(
+        bag,
+        &["output_format"],
+        "agent_preference.",
+        "string or array of strings",
+        |value| {
+            value.is_string()
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string))
+        },
+    )?;
+    Ok(())
+}
+
+/// `other_preference` 的已知键。对话/外观设置大多是纯前端消费，但落库前
+/// 仍然把类型钉死，避免一个数字/对象让前端读取点静默回退到默认值。
+fn validate_other_preference(value: &Value) -> Result<(), ApiError> {
+    let bag = value
+        .as_object()
+        .ok_or_else(|| invalid_preference("other_preference", "object"))?;
+    check_typed(
+        bag,
+        &[
+            "auto_approve_handoffs",
+            "auto_approve_workspace_creation",
+            "voice_input_enabled",
+            "subagents_default",
+        ],
+        "other_preference.",
+        "boolean",
+        Value::is_boolean,
+    )?;
+    check_typed(
+        bag,
+        &[
+            "artifact_comment_destination",
+            "artifact_comment_enter",
+            "artifact_answers",
+            "turn_display",
+            "response_streaming_mode",
+            "tool_call_layout",
+            "turn_end_scroll",
+            "search_provider",
+            "search_depth",
+            "locale",
+            "timezone",
+        ],
+        "other_preference.",
+        "string",
+        Value::is_string,
+    )?;
+    check_string_list(bag, "starred_models", "other_preference.")?;
+    check_typed(
+        bag,
+        &["dashboard", "feature_overrides"],
+        "other_preference.",
+        "object",
+        Value::is_object,
+    )?;
+    // `onboarding` 在读取侧（[`onboarding_completed`]）既认 dsalpha 的布尔
+    // 完成标记，也认带 `gettingStartedDoneAt` / `completedAt` 的对象。校验
+    // 必须与读取侧一致，否则存量的布尔形状在 PUT 时会 400。
+    check_typed(
+        bag,
+        &["onboarding"],
+        "other_preference.",
+        "boolean or object",
+        |value| value.is_boolean() || value.is_object(),
+    )?;
+    Ok(())
+}
+
 /// `PUT /api/v1/users/me/preferences` —— **合并写入**，返回落库后的对象。
 ///
 /// 两个**严格布尔**键（P2 用户级永久允许）在这里校验：
 /// `auto_approve_delegate` / `auto_approve_workspace_create`。值不是 JSON bool
 /// 时回 400，不猜用户意图（字符串 `"yes"`、数字 `1` 都不当 true）。
 /// 其它键原样透传（偏好是开放对象，未知键不属于本层）。
+///
+/// `model_preference` 的 `profiles` 与 `agent_preference` / `other_preference`
+/// 的已知键做形状校验（issue #238）；未知键仍原样透传（偏好是开放对象）。
 ///
 /// 写完刷新 `.agents/user/profile/*` 与 prompt 计数（issue #236）：失败只
 /// `WARN`，不回滚也不拦请求——DB 是真相，文件是派生物。
@@ -617,6 +810,23 @@ pub async fn put_preferences(
         return Err(ApiError::BadRequest(
             "preferences 必须是 JSON 对象".to_owned(),
         ));
+    }
+    // issue #238：形状校验发生在 `get_or_create` / 合并之前——非法 patch
+    // 不写库，返回的合并结果也不会出现半截状态。
+    if let Some(value) = payload.get("model_preference")
+        && !value.is_null()
+    {
+        validate_model_preference(value)?;
+    }
+    if let Some(value) = payload.get("agent_preference")
+        && !value.is_null()
+    {
+        validate_agent_preference(value)?;
+    }
+    if let Some(value) = payload.get("other_preference")
+        && !value.is_null()
+    {
+        validate_other_preference(value)?;
     }
     // 键在前端的形状是 `other_preference.<key>`（`useAutoApprove`），
     // 顶层同名键是 P1 早期的落库形状，一并校验以兼容存量数据。
@@ -993,5 +1203,194 @@ mod preference_tests {
             .await
             .expect("读回空偏好");
         assert!(empty.get("auto_approve_delegate").is_none());
+    }
+
+    fn test_state() -> (AppState, Principal) {
+        let state = AppState::builder(settings(), None).build();
+        let principal = Principal::new("user-alice");
+        (state, principal)
+    }
+
+    /// #238：`model_preference` 是消费者按形状读取的，坏形状必须在写库前 400。
+    #[tokio::test]
+    async fn model_preference_shape_is_validated_before_write() {
+        let (state, principal) = test_state();
+        for (payload, key, expected) in [
+            (
+                json!({"model_preference": {"profiles": []}}),
+                "model_preference.profiles",
+                "object",
+            ),
+            (
+                json!({"model_preference": {"profiles": {"echo": "hot"}}}),
+                "model_preference.profiles.echo",
+                "object|null",
+            ),
+            (
+                json!({"model_preference": {"fallback_models": "echo"}}),
+                "model_preference.fallback_models",
+                "array of strings",
+            ),
+            (
+                json!({"model_preference": {"preferred_model": 7}}),
+                "model_preference.preferred_model",
+                "string",
+            ),
+            (
+                json!({"model_preference": []}),
+                "model_preference",
+                "object",
+            ),
+        ] {
+            let err = put_preferences(State(state.clone()), principal.clone(), Json(payload))
+                .await
+                .expect_err("坏形状必须 400");
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.detail_json()["code"], "invalid_preference");
+            assert_eq!(err.detail_json()["key"], key);
+            assert_eq!(err.detail_json()["expected"], expected);
+        }
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回偏好");
+        assert_eq!(stored, json!({}), "被拒的 patch 不能写库");
+    }
+
+    /// `other_preference.onboarding` 的布尔形式是读取侧支持的存量形状
+    /// （[`onboarding_completed`]），写入校验不能把它挡掉；对象形式同样保留。
+    #[tokio::test]
+    async fn onboarding_boolean_and_object_forms_round_trip() {
+        let (state, principal) = test_state();
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"other_preference": {"onboarding": true}})),
+        )
+        .await
+        .expect("布尔 onboarding 是读取侧支持的形状");
+        assert_eq!(saved["other_preference"]["onboarding"], true);
+
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({
+                "other_preference": {
+                    "onboarding": {"completedAt": "2026-01-01T00:00:00Z"}
+                }
+            })),
+        )
+        .await
+        .expect("对象 onboarding 仍然合法");
+        assert_eq!(
+            saved["other_preference"]["onboarding"]["completedAt"],
+            "2026-01-01T00:00:00Z"
+        );
+    }
+
+    /// #238：`agent_preference` / `other_preference` 的已知键也要有类型。
+    #[tokio::test]
+    async fn chat_preference_known_keys_are_typed() {
+        let (state, principal) = test_state();
+        for (payload, key, expected) in [
+            (
+                json!({"agent_preference": {"research_depth": 1}}),
+                "agent_preference.research_depth",
+                "string",
+            ),
+            (
+                json!({"agent_preference": {"output_format": 1}}),
+                "agent_preference.output_format",
+                "string or array of strings",
+            ),
+            (
+                json!({"other_preference": {"voice_input_enabled": "yes"}}),
+                "other_preference.voice_input_enabled",
+                "boolean",
+            ),
+            (
+                json!({"other_preference": {"starred_models": "echo"}}),
+                "other_preference.starred_models",
+                "array of strings",
+            ),
+            (
+                json!({"other_preference": {"dashboard": ["x"]}}),
+                "other_preference.dashboard",
+                "object",
+            ),
+            (
+                json!({"other_preference": {"onboarding": "done"}}),
+                "other_preference.onboarding",
+                "boolean or object",
+            ),
+            (
+                json!({"other_preference": ["x"]}),
+                "other_preference",
+                "object",
+            ),
+        ] {
+            let err = put_preferences(State(state.clone()), principal.clone(), Json(payload))
+                .await
+                .expect_err("已知键类型不对必须 400");
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.detail_json()["code"], "invalid_preference");
+            assert_eq!(err.detail_json()["key"], key);
+            assert_eq!(err.detail_json()["expected"], expected);
+        }
+    }
+
+    /// #238：合法形状（含未知自由键与 `profiles[model] = null`）能 round-trip。
+    #[tokio::test]
+    async fn valid_chat_and_model_preferences_round_trip() {
+        let (state, principal) = test_state();
+        let payload = json!({
+            "model_preference": {
+                "preferred_model": "echo2",
+                "fallback_models": ["echo"],
+                "profiles": {
+                    "echo2": {"reasoning_effort": "high", "fast_mode": true},
+                    "echo": null,
+                },
+                "custom_models": [],
+            },
+            "agent_preference": {
+                "research_depth": "deep",
+                "output_format": ["html", "markdown"],
+                "my_instruction": "回答短一点",
+            },
+            "other_preference": {
+                "voice_input_enabled": true,
+                "turn_display": "verbose",
+                "starred_models": ["echo2"],
+                "dashboard": {"mode": "custom"},
+                "my_unknown_key": {"anything": 1},
+            },
+        });
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(payload.clone()),
+        )
+        .await
+        .expect("合法形状");
+        assert_eq!(saved["model_preference"]["profiles"]["echo"], Value::Null);
+        assert_eq!(
+            saved["model_preference"]["profiles"]["echo2"]["reasoning_effort"],
+            "high"
+        );
+        assert_eq!(saved["agent_preference"]["my_instruction"], "回答短一点");
+        assert_eq!(saved["other_preference"]["my_unknown_key"]["anything"], 1);
+
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回偏好");
+        assert_eq!(stored["model_preference"], payload["model_preference"]);
+        assert_eq!(stored["agent_preference"], payload["agent_preference"]);
+        assert_eq!(stored["other_preference"], payload["other_preference"]);
     }
 }
