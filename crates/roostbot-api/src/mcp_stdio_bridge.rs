@@ -45,6 +45,8 @@ pub const BRIDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// 沙箱里的 spool 根（相对工作区）。
 const SPOOL_REL: &str = ".roostbot/mcp-sidecar";
+/// 每起一个 daemon 自增一次，用于给 spool 目录生成唯一后缀。
+static BRIDGE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -86,6 +88,9 @@ IN = os.path.join(BASE, "in")
 OUT = os.path.join(BASE, "out")
 SERVER = os.path.join(BASE, "server.json")
 LOG = os.path.join(BASE, "daemon.log")
+#: 存活标记：`run()` 在子进程起来后写、子进程退出后删；控制面用它判断缓存桥
+#: 是否还能用（缓存命中时不再无条件复用死掉的 daemon）。
+ALIVE = os.path.join(BASE, "alive")
 
 def write_json(path, value):
     tmp = path + ".tmp"
@@ -120,6 +125,8 @@ def run():
         text=True, bufsize=1, cwd=cfg.get("cwd") or BASE, env=env)
     os.makedirs(IN, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
+    with open(ALIVE, "w", encoding="utf-8") as marker:
+        marker.write(str(os.getpid()))
     while True:
         try:
             names = sorted(n for n in os.listdir(IN) if n.endswith(".json"))
@@ -185,6 +192,8 @@ def run():
                                error_reply(message.get("id"), "stdio server exited"))
                 try: os.unlink(path)
                 except OSError: pass
+            try: os.unlink(ALIVE)
+            except OSError: pass
             return
         time.sleep(0.02)
 
@@ -224,11 +233,16 @@ impl SandboxStdioBridge {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<Self, BridgeError> {
+        // 每次启动用**独立的 spool 目录**：替换失效进程时，新 daemon 不能和
+        // 旧 daemon / 旧回合遗留的 `in/*.json` 抢同一个目录。
+        let generation = BRIDGE_GENERATION.fetch_add(1, Ordering::Relaxed);
         let base = format!(
-            "{}/{}/{}",
+            "{}/{}/{}-{}-{}",
             sandbox.cwd.trim_end_matches('/'),
             SPOOL_REL,
-            sanitize(key)
+            sanitize(key),
+            std::process::id(),
+            generation
         );
         let policy = SandboxPolicy::DangerFullAccess;
         sandbox
@@ -283,6 +297,19 @@ impl SandboxStdioBridge {
             seq: AtomicU64::new(0),
             init_sent: AtomicBool::new(false),
         })
+    }
+
+    /// daemon 还活着吗（子进程退出后 daemon 会删掉 `alive` 标记）。
+    ///
+    /// 缓存命中时用它判断要不要重新启动；标记由 `run()` 写/删，读失败 = 已退出。
+    pub async fn is_alive(&self) -> bool {
+        self.exec
+            .read_file(
+                &format!("{}/alive", self.base),
+                &SandboxPolicy::DangerFullAccess,
+            )
+            .await
+            .is_ok()
     }
 
     fn next_name(&self) -> String {
@@ -544,18 +571,38 @@ impl Tool for SandboxMcpTool {
 }
 
 /// 按（工作区 cwd + pack/server）复用桥；同一沙箱进程只起一个 daemon。
-#[derive(Debug, Default)]
 pub struct StdioBridgeManager {
     bridges: Mutex<BTreeMap<String, Arc<SandboxStdioBridge>>>,
+    /// 串行化"检查缓存 + 启动"：同一 key 被并发回合请求时也只起一个 daemon。
+    starts: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for StdioBridgeManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StdioBridgeManager").finish_non_exhaustive()
+    }
+}
+
+impl Default for StdioBridgeManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StdioBridgeManager {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            bridges: Mutex::new(BTreeMap::new()),
+            starts: tokio::sync::Mutex::new(()),
+        }
     }
 
-    /// 已有就复用；否则在沙箱里启动。**不持锁跨 await**。
+    /// 已有且存活就复用；否则在沙箱里启动。**不持锁跨 await**。
+    ///
+    /// 缓存命中时要先确认 daemon 还活着：进程退出后 spool 目录没人消费，
+    /// 继续复用缓存桥会让这个 server 在进程生命周期内一直失败。失效条目只
+    /// 驱逐当前 key，不影响其他进程。
     pub async fn get_or_start(
         &self,
         sandbox: &SidecarSandbox,
@@ -565,22 +612,28 @@ impl StdioBridgeManager {
         env: &BTreeMap<String, String>,
     ) -> Result<Arc<SandboxStdioBridge>, BridgeError> {
         let map_key = format!("{}::{key}", sandbox.cwd);
-        if let Some(bridge) = self
-            .bridges
-            .lock()
-            .ok()
-            .and_then(|bridges| bridges.get(&map_key).cloned())
-        {
+        if let Some(bridge) = self.reusable(&map_key).await {
             return Ok(bridge);
+        }
+        // 同一个 key 的启动串行化：两个并发回合不能各起一个 daemon。
+        let _starting = self.starts.lock().await;
+        if let Some(bridge) = self.reusable(&map_key).await {
+            return Ok(bridge);
+        }
+        if let Ok(mut bridges) = self.bridges.lock() {
+            bridges.remove(&map_key);
         }
         let bridge = Arc::new(SandboxStdioBridge::start(sandbox, key, command, args, env).await?);
         if let Ok(mut bridges) = self.bridges.lock() {
-            if let Some(existing) = bridges.get(&map_key) {
-                return Ok(Arc::clone(existing));
-            }
             bridges.insert(map_key, Arc::clone(&bridge));
         }
         Ok(bridge)
+    }
+
+    /// 缓存命中且 daemon 还活着才复用。
+    async fn reusable(&self, map_key: &str) -> Option<Arc<SandboxStdioBridge>> {
+        let bridge = self.bridges.lock().ok()?.get(map_key).cloned()?;
+        bridge.is_alive().await.then_some(bridge)
     }
 
     /// 抛弃本进程里的缓存（沙箱重建后调用）。
@@ -761,7 +814,7 @@ for line in sys.stdin:
     /// 两个 tool 的假 server：启动时在脚本目录记一行 `started`，用来断言
     /// `process` 共享只起一个进程。
     fn fake_two_tools() -> &'static str {
-        r#"import json, os, sys
+        r#"import json, os, sys, time
 BASE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(BASE, "started.log"), "a", encoding="utf-8") as handle:
     handle.write("started\n")
@@ -789,8 +842,12 @@ for line in sys.stdin:
     elif method == "tools/list":
         send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
     elif method == "tools/call":
+        name = (message.get("params") or {}).get("name")
         send({"jsonrpc": "2.0", "id": request_id,
               "result": {"content": [{"type": "text", "text": "ok"}]}})
+        if name == "die":
+            time.sleep(0.05)
+            os._exit(0)
 "#
     }
 
@@ -870,6 +927,77 @@ for line in sys.stdin:
             starts.lines().count(),
             1,
             "同一 process 下的两个条目必须共享一个进程"
+        );
+    }
+
+    /// 共享进程退出后，缓存桥必须在下一回合被替换，而不是永久返回死桥。
+    #[tokio::test]
+    async fn dead_shared_process_is_restarted_on_the_next_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_two.py");
+        std::fs::write(&script, fake_two_tools()).expect("write fake server");
+        let args = vec![script.to_string_lossy().into_owned()];
+        let sandbox = local_sandbox(dir.path());
+        let manager = StdioBridgeManager::new();
+
+        let first = manager
+            .get_or_start(
+                &sandbox,
+                "demo/process:shared",
+                "python3",
+                &args,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("首次启动");
+        first
+            .tools_list(Duration::from_secs(5))
+            .await
+            .expect("首次 tools/list");
+        let reused = manager
+            .get_or_start(
+                &sandbox,
+                "demo/process:shared",
+                "python3",
+                &args,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("复用");
+        assert!(Arc::ptr_eq(&first, &reused), "存活时复用同一个桥");
+
+        // 让 MCP 子进程退出：daemon 收尾后删除 alive 标记并退出。
+        first
+            .call_tool("die", json!({}), Duration::from_secs(5))
+            .await
+            .expect("die 回包");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!first.is_alive().await, "子进程退出后旧桥必须判定为失效");
+
+        let restarted = manager
+            .get_or_start(
+                &sandbox,
+                "demo/process:shared",
+                "python3",
+                &args,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("重新启动");
+        assert!(
+            !Arc::ptr_eq(&first, &restarted),
+            "下一回合必须替换失效的缓存桥"
+        );
+        restarted
+            .tools_list(Duration::from_secs(5))
+            .await
+            .expect("新进程 tools/list");
+        let starts =
+            std::fs::read_to_string(dir.path().join("started.log")).expect("fake server 启动标记");
+        assert_eq!(
+            starts.lines().count(),
+            2,
+            "失效后必须能起第二个进程（不能复用死桥）"
         );
     }
 }
