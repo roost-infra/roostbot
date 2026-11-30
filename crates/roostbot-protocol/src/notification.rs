@@ -168,6 +168,105 @@ pub enum Notification {
     },
     /// Workflow run 已取消。
     WorkflowCancelled { run_id: uuid::Uuid },
+    /// 子代理启动（issue #306）。
+    ///
+    /// 由 `RealSubAgentSpawner::watch` 发在**父 run** 的 SSE 上（`Frame.run_id`
+    /// 是父 run）：前端据此立刻出现任务卡片，按 `agent`（`task:sa-xxx`）归组，
+    /// 并用 `tool_call_id` 与父会话里那张 `spawn_agent` 工具卡对齐。
+    ///
+    /// 这一组 `subagent_*` 帧是**传输层**事件，不落 items：子代理的真相在它自己的
+    /// 线程历史里（刷新走 `GET /threads/{child_thread_id}`，ADR 0006/0008）。
+    /// 加变体是兼容变更：旧客户端按未知类型忽略。
+    #[serde(rename = "subagent_started")]
+    SubAgentStarted {
+        /// 父线程上的稳定标识：`task:<sa-id>`。
+        agent: String,
+        /// 派生它的父 run（与 `Frame.run_id` 同值，省客户端再取一层）。
+        parent_run_id: RunId,
+        /// 子代理线程（点开看它的历史）。
+        child_thread_id: ThreadId,
+        /// 子代理本回合的 run（后续转发帧都来自它）。
+        child_run_id: RunId,
+        /// 解析后的角色预设名；未知 / 没给是空串。
+        role: String,
+        /// 子线程标题（任务首行截断）；空串表示没有。
+        title: String,
+        /// 触发 spawn 的模型工具调用 id（与 `tool_call` item 的 `call_id` 对齐）。
+        /// 非工具路径（交棒 / workflow）是空串。
+        tool_call_id: String,
+    },
+    /// 子代理发起了一次工具调用（issue #306）。`item.kind` 是 `ToolCall`。
+    #[serde(rename = "subagent_tool_call")]
+    SubAgentToolCall {
+        /// 父线程上的稳定标识：`task:<sa-id>`。
+        agent: String,
+        /// 派生它的父 run。
+        parent_run_id: RunId,
+        /// 子线程里的工具调用 item（`item.turn_id` 是子回合）。
+        item: Item,
+    },
+    /// 子代理的工具结果（issue #306）。`item.kind` 是 `ToolResult`。
+    #[serde(rename = "subagent_tool_result")]
+    SubAgentToolResult {
+        /// 父线程上的稳定标识：`task:<sa-id>`。
+        agent: String,
+        /// 派生它的父 run。
+        parent_run_id: RunId,
+        /// 子线程里的工具结果 item（`item.turn_id` 是子回合）。
+        item: Item,
+    },
+    /// 子代理的正文 / 推理增量（issue #306）。
+    ///
+    /// `phase` 三态，与前端 `start` / `delta` / `complete` 一一对应：
+    /// - `start`：item 出现。`delta` 是推理快照（`agent_message` 是空串）；
+    /// - `delta`：增量正文（只有 `agent_message` 会有）；
+    /// - `complete`：item 的最终全文（前端可以只当收口信号用）。
+    #[serde(rename = "subagent_message")]
+    SubAgentMessage {
+        /// 父线程上的稳定标识：`task:<sa-id>`。
+        agent: String,
+        /// 派生它的父 run。
+        parent_run_id: RunId,
+        /// 子线程里的 item id（前端按它 upsert 子卡片）。
+        item_id: ItemId,
+        /// `agent_message` / `reasoning`（与 `ItemKind::type_name` 同源）。
+        kind: String,
+        /// `start` / `delta` / `complete`。
+        phase: String,
+        /// 本帧携带的文本（见类型文档）。
+        delta: String,
+    },
+    /// 子代理运行状态（issue #306）。
+    ///
+    /// 起跑发一次 `running`；终态由 `watch` 在子回合落库后发
+    /// `completed` / `failed` / `cancelled` / `interrupted`。
+    #[serde(rename = "subagent_status")]
+    SubAgentStatus {
+        /// 父线程上的稳定标识：`task:<sa-id>`。
+        agent: String,
+        /// 派生它的父 run。
+        parent_run_id: RunId,
+        /// `running` / `completed` / `failed` / `cancelled` / `interrupted`。
+        status: String,
+        /// 失败 / 取消的原因（与 `subagent_done.summary` 同源）；成功时没有。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// 子代理结束（issue #306）。终态帧，前端据此收口卡片。
+    #[serde(rename = "subagent_done")]
+    SubAgentDone {
+        /// 父线程上的稳定标识：`task:<sa-id>`。
+        agent: String,
+        /// 派生它的父 run。
+        parent_run_id: RunId,
+        /// 登记表词表：`completed` / `failed` / `cancelled`。
+        status: String,
+        /// 结案文本（成功是最后一条 `agent_message`，失败是错误说明）。
+        summary: String,
+        /// 子回合 `turn_completed` 里的用量；帧缺省（旧记录 / hub 退役）时没有。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<roostbot_core::Usage>,
+    },
     /// 回合结束。每个 turn 恰好一个。
     TurnCompleted {
         turn_id: TurnId,
@@ -250,6 +349,12 @@ impl Notification {
             Self::WorkflowCompleted { .. } => "workflow_completed",
             Self::WorkflowFailed { .. } => "workflow_failed",
             Self::WorkflowCancelled { .. } => "workflow_cancelled",
+            Self::SubAgentStarted { .. } => "subagent_started",
+            Self::SubAgentToolCall { .. } => "subagent_tool_call",
+            Self::SubAgentToolResult { .. } => "subagent_tool_result",
+            Self::SubAgentMessage { .. } => "subagent_message",
+            Self::SubAgentStatus { .. } => "subagent_status",
+            Self::SubAgentDone { .. } => "subagent_done",
             Self::TurnCompleted { .. } => "turn_completed",
         }
     }
@@ -594,5 +699,175 @@ mod tests {
         ));
         let json = serde_json::to_value(&old).unwrap();
         assert!(json.get("recovery").is_none(), "没有恢复动作时不写字段");
+    }
+
+    /// issue #306：`subagent_*` 帧必须**扁平**进 `Frame`（与既有变体同形）。
+    ///
+    /// 前端是契约：它直接读 `frame.type` / `frame.agent` / `frame.parent_run_id`
+    /// 与 `subagent_started` 的展示字段，不拆 `notification` 子对象。
+    #[test]
+    fn subagent_started_flattens_into_the_frame() {
+        let parent_run = RunId::now();
+        let child_thread = ThreadId::now();
+        let child_run = RunId::now();
+        let notification = Notification::SubAgentStarted {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            child_thread_id: child_thread,
+            child_run_id: child_run,
+            role: "research".to_owned(),
+            title: "查估值".to_owned(),
+            tool_call_id: "call-1".to_owned(),
+        };
+        assert_eq!(notification.type_name(), "subagent_started");
+
+        let frame = Frame::new(parent_run, ThreadId::now(), 7, notification);
+        let json = serde_json::to_value(&frame).unwrap();
+        // 传输定位字段与通知字段在同一个对象里（flatten）。
+        assert_eq!(json["type"], "subagent_started");
+        assert_eq!(json["run_id"], parent_run.to_string());
+        assert_eq!(json["seq"], 7);
+        assert_eq!(json["agent"], "task:sa-1a2b3c4d");
+        assert_eq!(json["parent_run_id"], parent_run.to_string());
+        assert_eq!(json["child_thread_id"], child_thread.to_string());
+        assert_eq!(json["child_run_id"], child_run.to_string());
+        assert_eq!(json["role"], "research");
+        assert_eq!(json["title"], "查估值");
+        assert_eq!(json["tool_call_id"], "call-1");
+        // 帧在 hub 里被序列化后重放：往返必须一致。
+        let back: Frame = serde_json::from_value(json).unwrap();
+        assert_eq!(back, frame);
+    }
+
+    /// issue #306：其余五个子代理帧的线上形状 + 往返。
+    #[test]
+    fn subagent_frame_shapes_round_trip() {
+        let parent_run = RunId::now();
+        let item = Item {
+            id: ItemId::now(),
+            seq: None,
+            turn_id: TurnId::now(),
+            status: ItemStatus::Started,
+            kind: ItemKind::ToolCall {
+                call_id: "call-1".to_owned(),
+                name: "read_file".to_owned(),
+                args: serde_json::json!({ "path": "a.txt" }),
+            },
+        };
+        let tool_call = Notification::SubAgentToolCall {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            item: item.clone(),
+        };
+        let json = serde_json::to_value(&tool_call).unwrap();
+        assert_eq!(json["type"], "subagent_tool_call");
+        assert_eq!(json["parent_run_id"], parent_run.to_string());
+        assert_eq!(json["item"]["type"], "tool_call");
+        assert_eq!(
+            serde_json::from_value::<Notification>(json).unwrap(),
+            tool_call
+        );
+
+        let result_item = Item {
+            id: ItemId::now(),
+            seq: None,
+            turn_id: TurnId::now(),
+            status: ItemStatus::Completed,
+            kind: ItemKind::ToolResult {
+                call_id: "call-1".to_owned(),
+                ok: true,
+                preview: "三行".to_owned(),
+                artifact: None,
+            },
+        };
+        let tool_result = Notification::SubAgentToolResult {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            item: result_item,
+        };
+        let json = serde_json::to_value(&tool_result).unwrap();
+        assert_eq!(json["type"], "subagent_tool_result");
+        assert_eq!(json["item"]["type"], "tool_result");
+        assert_eq!(
+            serde_json::from_value::<Notification>(json).unwrap(),
+            tool_result
+        );
+
+        let message = Notification::SubAgentMessage {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            item_id: ItemId::now(),
+            kind: "agent_message".to_owned(),
+            phase: "delta".to_owned(),
+            delta: "你好".to_owned(),
+        };
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["type"], "subagent_message");
+        assert_eq!(json["kind"], "agent_message");
+        assert_eq!(json["phase"], "delta");
+        assert_eq!(json["delta"], "你好");
+        assert_eq!(
+            serde_json::from_value::<Notification>(json).unwrap(),
+            message
+        );
+
+        let status = Notification::SubAgentStatus {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            status: "cancelled".to_owned(),
+            error: Some("子代理已取消".to_owned()),
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["type"], "subagent_status");
+        assert_eq!(json["status"], "cancelled");
+        assert_eq!(json["error"], "子代理已取消");
+        assert_eq!(
+            serde_json::from_value::<Notification>(json).unwrap(),
+            status
+        );
+
+        // 成功时没有 error：不写字段（不是写 null），旧客户端读成 None。
+        let running = Notification::SubAgentStatus {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            status: "running".to_owned(),
+            error: None,
+        };
+        let json = serde_json::to_value(&running).unwrap();
+        assert!(json.get("error").is_none(), "running 不写 error 字段");
+        assert_eq!(
+            serde_json::from_value::<Notification>(json).unwrap(),
+            running
+        );
+
+        let usage = roostbot_core::Usage {
+            input_tokens: 12,
+            output_tokens: 3,
+            ..roostbot_core::Usage::default()
+        };
+        let done = Notification::SubAgentDone {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            status: "completed".to_owned(),
+            summary: "找到了".to_owned(),
+            usage: Some(usage),
+        };
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["type"], "subagent_done");
+        assert_eq!(json["status"], "completed");
+        assert_eq!(json["usage"]["input_tokens"], 12);
+        assert_eq!(serde_json::from_value::<Notification>(json).unwrap(), done);
+
+        // hub 退役 / 旧记录没有 usage：字段缺省，读到 None。
+        let bare = Notification::SubAgentDone {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: parent_run,
+            status: "failed".to_owned(),
+            summary: "失败".to_owned(),
+            usage: None,
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("usage").is_none(), "未知用量不写字段（不是写 0）");
+        assert_eq!(serde_json::from_value::<Notification>(json).unwrap(), bare);
     }
 }

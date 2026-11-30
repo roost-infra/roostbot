@@ -186,6 +186,14 @@ fn persistable(notification: &Notification) -> Option<Item> {
         | Notification::WorkflowCompleted { .. }
         | Notification::WorkflowFailed { .. }
         | Notification::WorkflowCancelled { .. }
+        // issue #306：`subagent_*` 是父 run 上的传输层卡片帧，不是历史 item
+        // （子代理的真相在子线程历史里）。
+        | Notification::SubAgentStarted { .. }
+        | Notification::SubAgentToolCall { .. }
+        | Notification::SubAgentToolResult { .. }
+        | Notification::SubAgentMessage { .. }
+        | Notification::SubAgentStatus { .. }
+        | Notification::SubAgentDone { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }

@@ -7,7 +7,7 @@
 import type { SubagentTaskRecord, SubagentTaskSegment } from '@/types/chat';
 import { isToolResultFailure } from './subagentStatus';
 import { normalizeAction } from '../../hooks/utils/eventUtils';
-import { WORKFLOW_TASK_TYPE } from './workflowRunState';
+import { WORKFLOW_TASK_TYPE, DEFAULT_SUBAGENT_TYPE } from './workflowRunState';
 import { bareTaskId, isTaskAgentId } from '../../utils/agentId';
 
 interface ToolCallLike {
@@ -46,6 +46,27 @@ export function deriveTaskSegment(
         description: description || (args.workflow as string) || '',
         prompt: description,
         type: WORKFLOW_TASK_TYPE,
+        action: 'init',
+        status: 'running',
+      },
+      stacks: false,
+    };
+  }
+
+  // issue #306：后端自己的多 agent 工具是 `spawn_agent { message, agent_type }`
+  // （#190），语义等同一次 Task spawn——同一条 segment/record 机制，同一张内联
+  // 卡片。它与 `Task` 的差别只有参数名：没有 description，任务正文是 `message`，
+  // 角色是 `agent_type`。卡片与任务的关联由 `subagent_started.tool_call_id`
+  // （实时）或 ToolResult artifact 的 `task_id`（刷新回放）建立，这里只画卡片。
+  if (toolCall.name === 'spawn_agent') {
+    const message = (args.message as string) || description;
+    return {
+      segment: { type: 'subagent_task', subagentId: toolCallId, order },
+      record: {
+        subagentId: toolCallId,
+        description: message,
+        prompt: message,
+        type: (args.agent_type as string) || DEFAULT_SUBAGENT_TYPE,
         action: 'init',
         status: 'running',
       },

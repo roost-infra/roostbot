@@ -118,7 +118,10 @@ impl Tool for SpawnAgent {
             return Err(ToolError::InvalidArgs("message 不能为空".to_owned()));
         }
 
-        let mut spec = SubAgentSpec::new(parsed.message).with_fork_context(parsed.fork_context);
+        let mut spec = SubAgentSpec::new(parsed.message)
+            .with_fork_context(parsed.fork_context)
+            // issue #306：卡片要挂回父会话里这张 `spawn_agent` 工具卡上。
+            .with_tool_call_id(ctx.call_id.clone());
         if let Some(role) = parsed.agent_type {
             spec = spec.with_role(role);
         }
@@ -139,7 +142,13 @@ impl Tool for SpawnAgent {
             .to_string(),
             preview: format!("已派生 {}", handle.id),
             events: Vec::new(),
-            artifact: None,
+            // issue #306（刷新恢复）：这是**结构化**关联，前端刷新后靠
+            // `artifact.task_id` 把持久化的 tool_result 与 `task:sa-xxx` 卡片
+            // 重新对上；`content` 里的 agent_id 不进 ToolResult item。
+            artifact: Some(json!({
+                "task_id": handle.id,
+                "action": "spawned",
+            })),
         })
     }
 }
@@ -618,6 +627,11 @@ mod tests {
             .expect("spawn 应成功");
         let parsed: serde_json::Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(parsed["agent_id"], "sa-00000001");
+        // issue #306：结构化关联字段（刷新后前端靠它把 tool_result 与卡片对上）。
+        assert_eq!(
+            out.artifact,
+            Some(serde_json::json!({"task_id": "sa-00000001", "action": "spawned"}))
+        );
         assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
 
         SendMessage::new(Arc::clone(&hub))

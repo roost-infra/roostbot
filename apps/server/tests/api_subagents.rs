@@ -11,16 +11,17 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use roostbot_agent::message::ToolCall;
-use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse};
+use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, ScriptedModel};
 use roostbot_agent::subagent::{ParentScope, SubAgentSpawner, SubAgentSpec};
 use roostbot_api::catalog::FixedModelFactory;
 use roostbot_api::subagent_spawner::{RealSubAgentSpawner, SubAgentLimits};
 use roostbot_api::{AppState, ModelCatalog};
 use roostbot_core::{Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
-use roostbot_protocol::Thread;
-use roostbot_protocol::item::ThreadSettings;
+use roostbot_protocol::item::{ItemKind, ThreadSettings};
+use roostbot_protocol::{Frame, Notification, Thread};
 use roostbot_store::{NewSubAgent, SubAgentStatus};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -517,4 +518,242 @@ async fn put_cancels_a_running_spawned_subagent() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+/// issue #306：父回合的 SSE 上能看到子代理的实时卡片帧。
+///
+/// 刻意**先连 SSE、再 spawn**：`subagent_started` 等帧必须走父 run 的实时通道，
+/// 而不是靠回放补出来（否则测不到 spawner 的转发路径）。
+#[tokio::test]
+async fn parent_sse_receives_the_subagent_frames() {
+    let harness = Harness::new();
+    let owner = user_id(ALICE);
+    let parent = harness.seed_thread(&owner, None).await;
+    let parent_run = RunId::now();
+    harness
+        .state
+        .stores
+        .thread
+        .begin_run(parent, parent_run)
+        .await
+        .expect("父回合占住线程");
+    harness.state.runs.open(parent, parent_run);
+
+    // 1) 先建立父回合的 SSE 连接（`GET /threads/{id}/events`）。
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v1/threads/{parent}/events?run_id={parent_run}"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {ALICE}"))
+        .body(Body::empty())
+        .expect("构造 SSE 请求");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("路由不应 panic");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let mut body = response.into_body().into_data_stream();
+
+    // 2) 连接建立之后再起子代理：帧只能来自实时转发。
+    let spawner = RealSubAgentSpawner::new(harness.state.clone(), SubAgentLimits::default());
+    let handle = spawner
+        .spawn(
+            ParentScope {
+                thread_id: parent,
+                turn_id: TurnId::now(),
+            },
+            SubAgentSpec::new("找调用点"),
+        )
+        .await
+        .expect("spawn 应成功");
+
+    // 3) 读 SSE 直到子代理收口（父回合本身不在跑，这条流不会自己结束）。
+    let mut decoder = roostbot_protocol::sse::FrameDecoder::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !frames
+        .iter()
+        .any(|frame| matches!(frame.notification, Notification::SubAgentDone { .. }))
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "等父 SSE 的子代理帧超时: {frames:?}");
+        let chunk = tokio::time::timeout(remaining, body.next())
+            .await
+            .expect("等 SSE 数据超时")
+            .expect("SSE 流提前结束");
+        let chunk = chunk.expect("读 SSE 数据块");
+        frames.extend(decoder.push(&String::from_utf8_lossy(&chunk)));
+    }
+
+    // 契约形状：started 在最前；agent / parent_run_id 都**扁平**在帧顶层。
+    assert_eq!(
+        frames[0].notification.type_name(),
+        "subagent_started",
+        "父 SSE 首帧必须是 subagent_started: {:?}",
+        frames[0]
+    );
+    let started = frames.iter().find_map(|frame| match &frame.notification {
+        Notification::SubAgentStarted {
+            agent,
+            parent_run_id,
+            child_thread_id,
+            ..
+        } => Some((agent.clone(), *parent_run_id, *child_thread_id)),
+        _ => None,
+    });
+    let (agent, started_parent_run, child_thread) =
+        started.expect("父 SSE 必须收到 subagent_started");
+    assert_eq!(agent, format!("task:{}", handle.id));
+    assert_eq!(started_parent_run, parent_run);
+    assert_eq!(child_thread, handle.thread_id);
+    // 转发帧的传输定位也在父 run / 父线程上。
+    for frame in &frames {
+        assert_eq!(frame.run_id, parent_run);
+        assert_eq!(frame.thread_id, parent);
+    }
+    assert!(
+        matches!(
+            frames.last().map(|frame| &frame.notification),
+            Some(Notification::SubAgentDone { .. })
+        ),
+        "终帧必须是 subagent_done: {:?}",
+        frames.last()
+    );
+}
+
+/// issue #306（刷新恢复）：`spawn_agent` 的 `tool_result` item 必须带
+/// `artifact.task_id`，前端刷新后靠它与 `task:sa-xxx` 卡片重新对上。
+///
+/// 内存模式（无数据库）下 `spawn_run` 装配的是 `FakeSubAgentSpawner`，
+/// 但它返回的 `agent_id` 与线上形状一致：`preview` 里就是同一个 id。
+#[tokio::test]
+async fn spawn_agent_tool_result_carries_the_task_id_artifact() {
+    let model = ScriptedModel::new(vec![
+        ModelResponse {
+            text: Some("先派一个".to_owned()),
+            tool_calls: vec![ToolCall {
+                id: "call-spawn".to_owned(),
+                name: "spawn_agent".to_owned(),
+                args: json!({ "message": "查调用点" }),
+            }],
+            ..ModelResponse::default()
+        },
+        ModelResponse {
+            text: Some("已安排".to_owned()),
+            ..ModelResponse::default()
+        },
+    ]);
+    let harness = Harness::with_model(Arc::new(model));
+    let owner = user_id(ALICE);
+    let thread = harness.seed_thread(&owner, None).await;
+    let (status, _) = harness
+        .send(
+            Method::POST,
+            &format!("/api/v1/threads/{thread}/messages"),
+            ALICE,
+            Some(json!({ "message": "派个子代理" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let item = loop {
+        let stored = harness
+            .state
+            .stores
+            .thread
+            .load(thread)
+            .await
+            .expect("读线程历史");
+        if let Some(item) = stored
+            .items
+            .iter()
+            .find(|item| matches!(&item.kind, ItemKind::ToolResult { call_id, .. } if call_id == "call-spawn"))
+        {
+            break item.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "spawn_agent 的 tool_result 未落库"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+
+    let ItemKind::ToolResult {
+        preview, artifact, ..
+    } = &item.kind
+    else {
+        panic!("期望 tool_result，实际: {:?}", item.kind);
+    };
+    let artifact = artifact
+        .as_ref()
+        .expect("spawn_agent 的 tool_result 必须带 artifact（刷新后靠它关联卡片）");
+    let task_id = artifact["task_id"]
+        .as_str()
+        .expect("artifact 必须带字符串 task_id");
+    assert!(
+        task_id.starts_with("sa-"),
+        "task_id 是子代理短名字: {task_id}"
+    );
+    assert_eq!(artifact["action"], "spawned");
+    assert!(
+        preview.contains(task_id),
+        "artifact.task_id 必须是本次派生的那个子代理: {preview} vs {task_id}"
+    );
+}
+
+/// issue #306（刷新恢复）：list 视图的加性字段 `task_id` 是登记表短名字
+/// （`sa-xxxxxxxx`），前端据此把 refresh list 与 live 车道的 `task:sa-xxx` 对齐。
+/// `name` 仍是线程 UUID（dsalpha 既有契约），没有登记行的老线程 `task_id` 是 null。
+#[tokio::test]
+async fn list_subagents_exposes_the_short_task_id() {
+    let harness = Harness::new();
+    let owner = user_id(ALICE);
+    let parent = harness.seed_thread(&owner, None).await;
+    let (thread, name) = harness
+        .seed_subagent(&owner, parent, Some(SubAgentStatus::Completed))
+        .await;
+    // 批次 9a 的老线程：parent_thread_id 非空，但没有登记行。
+    let orphan = harness.seed_thread(&owner, Some(parent)).await;
+
+    let (status, body) = harness
+        .send(
+            Method::GET,
+            &format!("/api/v1/subagents?parent_thread_id={parent}"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let views = body["subagents"].as_array().expect("subagents 是数组");
+    assert_eq!(views.len(), 2, "两个子线程都应出现在列表里: {body}");
+
+    let registered = views
+        .iter()
+        .find(|view| view["thread_id"] == json!(thread.to_string()))
+        .expect("登记的线程应在列表里");
+    // `name` 保持线程 UUID（既有契约，别改）。
+    assert_eq!(registered["name"], json!(thread.to_string()));
+    assert_eq!(registered["task_id"], json!(name));
+
+    let unregistered = views
+        .iter()
+        .find(|view| view["thread_id"] == json!(orphan.to_string()))
+        .expect("老线程也应在列表里");
+    assert_eq!(unregistered["name"], json!(orphan.to_string()));
+    assert_eq!(
+        unregistered["task_id"],
+        Value::Null,
+        "没有登记行时 task_id 是 null（不伪造 id）"
+    );
 }

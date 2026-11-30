@@ -27,6 +27,9 @@ export function apiMockModule<T extends Record<string, unknown>>(overrides = {} 
     // like a live stream with no frames. Tests that feed subagent frames
     // drive the REAL v2 client through captureMuxConnections below.
     openThreadMuxStream: vi.fn(() => new Promise<void>(() => {})),
+    // The history load rebuilds task cards from the subagent registry (#306);
+    // the idle default is an empty list, so no test sees a network read.
+    getThreadSubagents: vi.fn().mockResolvedValue({ subagents: [] }),
     fetchThreadTurns: vi.fn().mockResolvedValue({ turns: [] }),
     submitFeedback: vi.fn(),
     removeFeedback: vi.fn(),

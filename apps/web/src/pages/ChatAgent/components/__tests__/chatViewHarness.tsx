@@ -195,6 +195,9 @@ export function apiMock(original: unknown) {
     getWorkspace: vi.fn().mockResolvedValue({ workspace_id: WORKSPACE_ID, name: 'Harness WS', status: 'active' }),
     getThreadShareStatus: vi.fn().mockResolvedValue({ is_shared: false }),
     getSubagentTaskStatus: vi.fn().mockResolvedValue({}),
+    // The history load rebuilds task cards from the subagent registry (#306);
+    // an empty idle list keeps these mounts off the network.
+    getThreadSubagents: vi.fn().mockResolvedValue({ subagents: [] }),
     // The composer's usage line reads this on open; no data hides the line, so
     // the harness needs no network and these tests see the unchanged shell.
     getThreadUsage: vi.fn().mockResolvedValue({

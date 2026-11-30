@@ -157,6 +157,60 @@ describe('deriveTaskSegment — legacy action vocabulary', () => {
   });
 });
 
+describe('deriveTaskSegment — spawn_agent (issue #306)', () => {
+  it('renders the same inline card for the backend spawn_agent tool', () => {
+    // The roostbot backend's multi-agent tool is `spawn_agent { message,
+    // agent_type }` — one inline card per launch, exactly like a Task spawn.
+    const derived = deriveTaskSegment(
+      { name: 'spawn_agent', args: { message: '查 AAPL 估值', agent_type: 'research' } },
+      'tc-9',
+      0,
+    );
+
+    expect(derived).toEqual({
+      segment: { type: 'subagent_task', subagentId: 'tc-9', order: 0 },
+      record: {
+        subagentId: 'tc-9',
+        description: '查 AAPL 估值',
+        prompt: '查 AAPL 估值',
+        type: 'research',
+        action: 'init',
+        status: 'running',
+      },
+      stacks: false,
+    });
+  });
+
+  it('falls back to general-purpose when the role is omitted', () => {
+    const derived = deriveTaskSegment({ name: 'spawn_agent', args: { message: 'go' } }, 'tc-9', 0);
+    expect(derived?.record.type).toBe('general-purpose');
+  });
+
+  it('merges a re-derived spawn_agent card in place', () => {
+    const { segments, tasks } = apply([
+      { toolCall: { name: 'spawn_agent', args: { message: 'first' } }, id: 'tc-9' },
+      { toolCall: { name: 'spawn_agent', args: { message: 'first', agent_type: 'research' } }, id: 'tc-9' },
+    ]);
+
+    expect(segments).toHaveLength(1);
+    expect(tasks['tc-9'].type).toBe('research');
+  });
+
+  it('keeps a launch that started running when its reply lands', () => {
+    const record = deriveTaskSegment(
+      { name: 'spawn_agent', args: { message: 'go' } }, 'tc-9', 0,
+    )!.record;
+    const applied = applyLaunchReply(record, {
+      content: '已派生 sa-1a2b3c4d',
+      artifact: { task_id: 'sa-1a2b3c4d', action: 'spawned' },
+    });
+    // The artifact is the call/task link, not a settle: the task's own
+    // subagent_done frame is what ends the card.
+    expect(applied.status).toBe('running');
+    expect(applied.launchFailed).toBeUndefined();
+  });
+});
+
 describe('applyTaskSegment', () => {
   it('merges a repeated spawn in place instead of duplicating its card', () => {
     // Live streaming re-derives the same tool call as the args fill in; each

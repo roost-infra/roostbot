@@ -78,6 +78,7 @@ import type { ChatSessionRuntime } from '../session/runtime';
 import { noteLiveRun } from '../session/latestRun';
 import type { CardUpdater } from '../session/streamRefs';
 import { prependSubagentRuns, projectSubagentHistory } from '../session/subagents/projectHistory';
+import { rebuildSubagentCardsFromList } from '../session/subagents/cardList';
 import { createSubagentMuxController, getTaskIdFromEvent } from '../session/subagents/muxSink';
 import { sendTaskInstruction } from '../session/subagents/sendTaskInstruction';
 import { loadConversationHistory as replayConversationHistory } from '../session/history/replayHistory';
@@ -1519,6 +1520,20 @@ export function useChatMessages(
       // eventual real load that supersedes it.
       if (loadOk) {
         historyLoadedKeyRef.current = loadKey;
+        // issue #306: a spawned task's live frames are transport-only (they are
+        // not persisted in the parent thread), so nothing the replay just built
+        // recreates its card. The child threads the registry knows about are the
+        // durable source; rebuild their cards here, best-effort and off the
+        // transcript path. A card that is still live has its write rejected by
+        // the card guards, and a task this view saw settle is never reopened.
+        void rebuildSubagentCardsFromList({
+          threadId,
+          updateSubagentCard,
+          terminalOutcomes: terminalTaskOutcomesRef.current,
+          isCancelled: () => cancelled,
+          setMessages,
+          toolCalls: subagentHistory.toolCalls,
+        });
         // A reload catches up on turns this view missed, a wake among them,
         // and the wakeups those turns fired or set; a first load is the
         // list's own seed.
