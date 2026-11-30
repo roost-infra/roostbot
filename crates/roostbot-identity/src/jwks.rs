@@ -218,8 +218,12 @@ impl JwksCache {
             .cloned()
     }
 
+    /// 只有"没超过 TTL 且没超过信任上限"才算新鲜。TTL 配得比 max_stale 还长
+    /// 时（例如 TTL=7200s），也不能把超过 1h 的公钥直接当新鲜返回；否则
+    /// 上游撤销密钥后的信任上限会被这条缓存路径绕过。
     fn is_fresh(&self, cached: &CachedKeys) -> bool {
-        !self.ttl.is_zero() && cached.fetched_at.elapsed() < self.ttl
+        let age = cached.fetched_at.elapsed();
+        !self.ttl.is_zero() && age < self.ttl && age < self.max_stale
     }
 
     /// 缓存还能不能当"上游暂时不可用"的降级公钥用。
@@ -604,6 +608,24 @@ mod tests {
         assert!(
             cache.keys().await.is_err(),
             "刷新失败且缓存超过信任上限时必须 fail closed，不能无限信任旧公钥"
+        );
+    }
+    #[tokio::test]
+    async fn max_stale_bounds_the_fresh_cache_too() {
+        let fetcher = Arc::new(StaticJwksFetcher::new(jwks()));
+        // TTL 比信任上限还长：缓存年龄超过 max_stale 后必须去刷新，不能
+        // 因为"还在 TTL 内"就无限信任旧公钥。
+        let cache =
+            JwksCache::with_min_refresh(fetcher.clone(), Duration::from_secs(7200), Duration::ZERO)
+                .with_max_stale(Duration::ZERO);
+
+        assert_eq!(cache.keys().await.expect("首次拉取").len(), 2);
+        assert_eq!(cache.keys().await.expect("超过信任上限会刷新").len(), 2);
+
+        fetcher.set_failing(true);
+        assert!(
+            cache.keys().await.is_err(),
+            "刷新失败且超过信任上限时必须拒绝认证"
         );
     }
 }
