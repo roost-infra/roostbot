@@ -1026,6 +1026,7 @@ async fn plugins_response_matches_fixture() {
             readme: Some("# Market Brief".to_owned()),
             components: Vec::new(),
             source_ref: None,
+            content_hash: String::new(),
             enabled: true,
         })
         .await

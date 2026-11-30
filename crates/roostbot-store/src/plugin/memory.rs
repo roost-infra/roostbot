@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::plugin::{
-    ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, PagePlugin, PagePluginPatch, Plugin,
-    PluginComponent, PluginStore, PluginStoreError,
+    ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, NewPluginSubagent, PagePlugin,
+    PagePluginPatch, Plugin, PluginComponent, PluginStore, PluginStoreError, PluginSubagent,
 };
 
 fn now() -> String {
@@ -31,6 +31,8 @@ struct Data {
     page_plugins: BTreeMap<String, BTreeMap<String, PagePlugin>>,
     /// user_id → 内容台状态（单行）。
     content_desk: BTreeMap<String, ContentDeskState>,
+    /// user_id → subagent 小写名 → 行。
+    subagents: BTreeMap<String, BTreeMap<String, PluginSubagent>>,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +64,7 @@ fn from_new(id: Uuid, new: NewPlugin, timestamp: &str) -> Plugin {
         readme: new.readme,
         components: new.components,
         source_ref: new.source_ref,
+        content_hash: new.content_hash,
         enabled: new.enabled,
         installed_at: timestamp.to_owned(),
         updated_at: timestamp.to_owned(),
@@ -76,6 +79,7 @@ fn apply_facts(plugin: &mut Plugin, new: NewPlugin) {
     plugin.mcp_document = new.mcp_document;
     plugin.readme = new.readme;
     plugin.source_ref = new.source_ref;
+    plugin.content_hash = new.content_hash;
     plugin.updated_at = now();
 }
 
@@ -192,6 +196,98 @@ impl PluginStore for MemoryPluginStore {
             .is_some())
     }
 
+    async fn create_plugin_subagent(
+        &self,
+        subagent: NewPluginSubagent,
+    ) -> Result<PluginSubagent, PluginStoreError> {
+        let mut data = self.lock();
+        let rows = data.subagents.entry(subagent.user_id.clone()).or_default();
+        let key = subagent.name.to_lowercase();
+        if rows.contains_key(&key) {
+            return Err(PluginStoreError::Exists(subagent.name));
+        }
+        let timestamp = now();
+        let row = PluginSubagent {
+            id: Uuid::now_v7(),
+            name: subagent.name,
+            display_name: subagent.display_name,
+            description: subagent.description,
+            instructions: subagent.instructions,
+            enabled: true,
+            source_plugin: subagent.source_plugin,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        rows.insert(key, row.clone());
+        Ok(row)
+    }
+
+    async fn list_plugin_subagents(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<PluginSubagent>, PluginStoreError> {
+        let data = self.lock();
+        let mut found: Vec<PluginSubagent> = data
+            .subagents
+            .get(user_id)
+            .map(|rows| {
+                rows.values()
+                    .filter(|row| row.source_plugin == source_plugin)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(found)
+    }
+
+    async fn delete_plugin_subagents(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<String>, PluginStoreError> {
+        let mut data = self.lock();
+        let Some(rows) = data.subagents.get_mut(user_id) else {
+            return Ok(Vec::new());
+        };
+        let doomed: Vec<String> = rows
+            .iter()
+            .filter(|(_, row)| row.source_plugin == source_plugin)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(doomed.len());
+        for key in doomed {
+            if let Some(row) = rows.remove(&key) {
+                removed.push(row.name);
+            }
+        }
+        removed.sort();
+        Ok(removed)
+    }
+
+    async fn set_plugin_subagents_enabled(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, PluginStoreError> {
+        let mut data = self.lock();
+        let Some(rows) = data.subagents.get_mut(user_id) else {
+            return Ok(0);
+        };
+        let timestamp = now();
+        let mut affected = 0u64;
+        for row in rows.values_mut() {
+            if row.source_plugin == source_plugin {
+                row.enabled = enabled;
+                row.updated_at.clone_from(&timestamp);
+                affected += 1;
+            }
+        }
+        Ok(affected)
+    }
+
     async fn list_page_plugins(&self, user_id: &str) -> Result<Vec<PagePlugin>, PluginStoreError> {
         let data = self.lock();
         Ok(data
@@ -293,6 +389,7 @@ mod tests {
             readme: None,
             components: Vec::new(),
             source_ref: Some(format!("{name}.zip")),
+            content_hash: format!("sha256:test-{version}"),
             enabled: true,
         }
     }

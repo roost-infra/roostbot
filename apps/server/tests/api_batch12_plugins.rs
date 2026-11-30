@@ -11,7 +11,9 @@
 //!   投影里没有它、但行还在；
 //! - 卸载删掉两处 fan-out 行；致命问题 422（坏归档 / 缺 name / 多插件）；
 //! - 可容忍问题 201 + 每组件 status（非法技能名 → `invalid`）；
-//! - export 能直接再上传（round-trip）；`source_url` / `sse-upgrades` 501；
+//! - export 能直接再上传（round-trip）；`sse-upgrades` / 远程 update 仍是 501；
+//! - `POST /plugins` 的 `{source_url}` 安装与 multipart 共用校验 + 安装管线，
+//!   下载器在契约测试里注入假实现（成功 / 各类 fetch 失败都不碰外网）；
 //! - 工具面里**没有** `plugin__` 前缀（空壳已删）。
 
 use std::io::{Cursor, Write};
@@ -20,15 +22,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
-use axum::response::Response;
-use axum::{Router, routing::any};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json, Router, routing::any};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
 use roostbot_agent::tool::ToolRegistry;
+use roostbot_api::plugin_source::{FetchError, PluginSourceDownloader};
 use roostbot_api::tier::TierCache;
 use roostbot_api::{AppState, SkillFs, router};
 use roostbot_core::{Env, Integrations, Settings};
@@ -66,7 +70,7 @@ struct Harness {
     app: Router,
     state: AppState,
     /// 只为兜住 TempDir 的生命周期（字段名带下划线：不读它也不告警）。
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     /// 市场静态清单路径（默认不存在 → 空目录）。
     marketplace: PathBuf,
     user: String,
@@ -102,7 +106,7 @@ impl Harness {
         Self {
             app: router(state.clone()),
             state,
-            _dir: dir,
+            dir,
             marketplace,
             user: user_id(ALICE),
         }
@@ -316,6 +320,71 @@ fn component<'a>(view: &'a Value, kind: &str, key: &str) -> &'a Value {
         .iter()
         .find(|component| component["kind"] == kind && component["key"] == key)
         .unwrap_or_else(|| panic!("组件清单里没有 {kind}:{key}：{view}"))
+}
+
+// ------------------------------------------------------------ URL 安装的假下载器
+
+/// `POST /plugins {source_url}` 的假下载器：**不碰网络**，按夹具返回字节 / 构造失败。
+///
+/// 真实下载器（SSRF 校验 / DNS 钉住 / 超时 / 截断）在 `roostbot_api::plugin_source`
+/// 的纯函数单测里覆盖；契约测试只验证"下载成功后复用上传管线"与错误映射。
+struct FakeDownloader {
+    outcome: FakeOutcome,
+    calls: AtomicUsize,
+}
+
+enum FakeOutcome {
+    Bytes(Vec<u8>),
+    Error(FetchError),
+}
+
+impl FakeDownloader {
+    fn bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            outcome: FakeOutcome::Bytes(bytes),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn error(error: FetchError) -> Self {
+        Self {
+            outcome: FakeOutcome::Error(error),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PluginSourceDownloader for FakeDownloader {
+    async fn download(&self, _url: &str) -> Result<Vec<u8>, FetchError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match &self.outcome {
+            FakeOutcome::Bytes(bytes) => Ok(bytes.clone()),
+            FakeOutcome::Error(error) => Err(error.clone()),
+        }
+    }
+}
+
+/// 把假下载器装进请求 extension（生产路由不装；见 `create_plugin` 文档）。
+fn with_downloader(app: &Router, downloader: &Arc<FakeDownloader>) -> Router {
+    let downloader: Arc<dyn PluginSourceDownloader> = downloader.clone();
+    app.clone().layer(Extension(downloader))
+}
+
+/// `POST /api/v1/plugins {"source_url": …}`。
+async fn install_from_url(app: &Router, source_url: &str) -> Response {
+    call(
+        app,
+        Method::POST,
+        "/api/v1/plugins",
+        Some(raw(&json!({"source_url": source_url}))),
+        Some(ALICE),
+    )
+    .await
 }
 
 // ------------------------------------------------------------ 1. 上传 + fan-out
@@ -850,25 +919,223 @@ async fn export_can_be_uploaded_again() {
     assert!(skills[0].content.contains("审查 diff"));
 }
 
-// ------------------------------------------------------------ 5. 501 / 工具面
+// ------------------------------------------------------------ 5. URL 安装 / 501 / 工具面
 
 #[tokio::test]
-async fn source_url_install_is_501() {
+async fn source_url_install_downloads_and_installs() {
     let h = Harness::new();
+    let bytes = plugin_zip(
+        "market-brief",
+        "2.0.0",
+        &[
+            ("skills/review/SKILL.md", skill_md("远程审查 diff")),
+            (
+                "README.md",
+                "# Market Brief\n\n远程安装".as_bytes().to_vec(),
+            ),
+        ],
+    );
+    let fake = Arc::new(FakeDownloader::bytes(bytes));
+    let app = with_downloader(&h.app, &fake);
+    // 公网字面量地址：不触发 DNS，也不会有真实网络调用（下载器是假的）。
+    // query 里的签名只用于这次下载，不写进 `plugins.source_ref`（持久化敏感串）。
+    let source_url = "https://93.184.216.34/plugins/market-brief-2.0.0.zip?X-Amz-Signature=secret";
+    let stored_source = "https://93.184.216.34/plugins/market-brief-2.0.0.zip";
+    let response = install_from_url(&app, source_url).await;
+    let status = response.status();
+    let location = response
+        .headers()
+        .get(header::CONTENT_LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(location.as_deref(), Some("/api/v1/plugins/market-brief"));
+    assert_eq!(body["plugin"]["name"], "market-brief");
+    assert_eq!(body["plugin"]["version"], "2.0.0");
+    assert_eq!(body["report"]["skills_created"], 1);
+
+    // URL 安装复用上传管线：来源写 URL，技能 fan-out 带 provenance，且没有重复写。
+    let stored = h.stored_plugins().await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].source_ref.as_deref(), Some(stored_source));
+    let skills = h.stored_skills().await;
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].source_plugin.as_deref(), Some("market-brief"));
+    assert!(skills[0].content.contains("远程审查 diff"));
+    assert_eq!(fake.calls(), 1);
+
+    // 装完即可按普通插件读回（组件是当前 enabled 状态）。
+    let view = get_plugin_view(&h.app, "market-brief").await;
+    assert_eq!(component(&view, "skill", "review")["enabled"], true);
+}
+
+#[tokio::test]
+async fn source_url_install_rejects_unsafe_targets_before_downloading() {
+    let h = Harness::new();
+    let fake = Arc::new(FakeDownloader::bytes(plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[],
+    )));
+    let app = with_downloader(&h.app, &fake);
+    for (source_url, reason) in [
+        ("http://127.0.0.1:8099/plugin.zip", "loopback"),
+        ("http://localhost/plugin.zip", "loopback"),
+        ("https://[::1]/plugin.zip", "loopback"),
+        ("http://10.0.0.1/plugin.zip", "private"),
+        ("http://192.168.1.10/plugin.zip", "private"),
+        (
+            "http://169.254.169.254/latest/meta-data/plugin.zip",
+            "link_local",
+        ),
+        ("http://[fe80::1]/plugin.zip", "link_local"),
+        ("http://[::ffff:127.0.0.1]/plugin.zip", "loopback"),
+    ] {
+        let response = install_from_url(&app, source_url).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{source_url}");
+        let detail = body_json(response).await;
+        assert_eq!(
+            detail["detail"]["code"], "invalid_source_url",
+            "{source_url}"
+        );
+        assert_eq!(detail["detail"]["reason"], reason, "{source_url}");
+    }
+    assert_eq!(fake.calls(), 0, "被拒的目标连一次下载都不能发起");
+    assert!(h.stored_plugins().await.is_empty());
+}
+
+#[tokio::test]
+async fn source_url_install_rejects_bad_request_shapes() {
+    let h = Harness::new();
+    let fake = Arc::new(FakeDownloader::bytes(plugin_zip(
+        "market-brief",
+        "1.0.0",
+        &[],
+    )));
+    let app = with_downloader(&h.app, &fake);
+    for body in [
+        json!({}),
+        json!({"source_url": ""}),
+        json!({"source_url": "   "}),
+        json!({"source_url": "ftp://example.com/plugin.zip"}),
+        json!({"source_url": "https://user:pass@example.com/plugin.zip"}),
+        json!({"source_url": "not a url"}),
+        json!({"source_url": 123}),
+    ] {
+        let response = call(
+            &app,
+            Method::POST,
+            "/api/v1/plugins",
+            Some(raw(&body)),
+            Some(ALICE),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let detail = body_json(response).await;
+        assert_eq!(detail["detail"]["code"], "invalid_source_url", "{body}");
+    }
+    // 连 JSON 都不是 → 同一个错误码，不让 axum 的默认 rejection 形状漏出去。
     let response = call(
-        &h.app,
+        &app,
         Method::POST,
         "/api/v1/plugins",
-        Some(raw(
-            &json!({"source_url": "https://example.com/plugin.zip"}),
-        )),
+        Some(b"{not json".to_vec()),
         Some(ALICE),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    let detail = body_json(response).await;
-    assert_eq!(detail["detail"]["code"], "source_url_unsupported");
-    assert!(h.stored_plugins().await.is_empty(), "501 不假装拉取");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["detail"]["reason"],
+        "invalid_body"
+    );
+    assert_eq!(fake.calls(), 0);
+    assert!(h.stored_plugins().await.is_empty());
+}
+
+#[tokio::test]
+async fn source_url_install_maps_fetch_failures() {
+    let h = Harness::new();
+    for (error, reason) in [
+        (FetchError::Dns, "dns"),
+        (FetchError::Connect, "connect"),
+        (FetchError::Timeout, "timeout"),
+        (FetchError::Redirect, "redirect"),
+        (FetchError::Body, "body"),
+        (FetchError::Status { status: 404 }, "upstream_status"),
+    ] {
+        let fake = Arc::new(FakeDownloader::error(error));
+        let app = with_downloader(&h.app, &fake);
+        let response = install_from_url(&app, "https://93.184.216.34/plugin.zip").await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{reason}");
+        let detail = body_json(response).await;
+        assert_eq!(detail["detail"]["code"], "fetch_failed", "{reason}");
+        assert_eq!(detail["detail"]["reason"], reason, "{reason}");
+        assert_eq!(fake.calls(), 1);
+        assert!(h.stored_plugins().await.is_empty(), "{reason}");
+    }
+    // 3xx 不跟随：Redirect 分支已经断言；状态码本身回给用户便于排查，
+    // 但上游响应体 / reqwest 错误原文不出去（`detail` 里没有这些字段）。
+    let fake = Arc::new(FakeDownloader::error(FetchError::Status { status: 404 }));
+    let app = with_downloader(&h.app, &fake);
+    let body = body_json(install_from_url(&app, "https://93.184.216.34/plugin.zip").await).await;
+    assert_eq!(body["detail"]["status"], 404);
+    assert!(body["detail"].get("error").is_none());
+    assert!(body["detail"].get("body").is_none());
+
+    // 下载体积超限 → 413 `upload_too_large`（与 multipart 超限同一词汇）。
+    let fake = Arc::new(FakeDownloader::error(FetchError::TooLarge {
+        limit: roostbot_store::MAX_PACKAGE_BYTES,
+    }));
+    let app = with_downloader(&h.app, &fake);
+    let response = install_from_url(&app, "https://93.184.216.34/plugin.zip").await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body_json(response).await["detail"]["code"],
+        "upload_too_large"
+    );
+    assert!(h.stored_plugins().await.is_empty());
+}
+
+#[tokio::test]
+async fn source_url_install_reuses_package_validation() {
+    let h = Harness::new();
+    let fake = Arc::new(FakeDownloader::bytes(b"not a plugin package".to_vec()));
+    let app = with_downloader(&h.app, &fake);
+    let response = install_from_url(&app, "https://93.184.216.34/broken.zip").await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body_json(response).await["detail"]["code"],
+        "invalid_archive"
+    );
+    assert!(h.stored_plugins().await.is_empty(), "坏包一个字节都不落库");
+    assert_eq!(fake.calls(), 1);
+}
+
+#[tokio::test]
+async fn source_url_install_keeps_upload_conflict_semantics() {
+    let h = Harness::new();
+    assert_eq!(
+        upload(&h.app, &plugin_zip("market-brief", "1.0.0", &[]), "a.zip")
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let fake = Arc::new(FakeDownloader::bytes(plugin_zip(
+        "market-brief",
+        "2.0.0",
+        &[],
+    )));
+    let app = with_downloader(&h.app, &fake);
+    let response = install_from_url(&app, "https://93.184.216.34/market-brief-2.0.0.zip").await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["detail"]["code"], "plugin_exists");
+    let stored = h.stored_plugins().await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].version, "1.0.0",
+        "URL 安装不得静默更新同名插件（更新走 update/upload）"
+    );
 }
 
 #[tokio::test]
@@ -1021,11 +1288,12 @@ async fn tgz_upload_works_too() {
     assert_eq!(skills[0].source_plugin.as_deref(), Some("market-brief"));
 }
 
-/// 组件种类枚举是公开契约的一部分（报告里只用 `skill` / `mcp`）。
+/// 组件种类枚举是公开契约的一部分（报告里用 `skill` / `mcp` / `subagent`）。
 #[test]
-fn component_kinds_are_skill_and_mcp_only() {
+fn component_kinds_cover_skills_mcp_and_subagents() {
     assert_eq!(ComponentKind::Skill.as_str(), "skill");
     assert_eq!(ComponentKind::Mcp.as_str(), "mcp");
+    assert_eq!(ComponentKind::Subagent.as_str(), "subagent");
 }
 
 // ------------------------------------------------------------ 6. 市场
@@ -1742,4 +2010,359 @@ async fn expired_tier_is_refreshed_before_next_use() {
         2,
         "过期后的下一次请求重新打一次 Console"
     );
+}
+
+// ------------------------------------------------------------ 10. P2 安装器（#255）
+
+/// 写一个可执行的假 MCP server 脚本，返回绝对路径。
+#[cfg(unix)]
+fn fake_stdio_server(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join("fake-mcp-server.sh");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("写假 server");
+    let mut permissions = std::fs::metadata(&path).expect("stat").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).expect("chmod");
+    path
+}
+
+/// 安装期**不执行**上传包指定的宿主程序：连启动脚本都不允许发生（RCE 边界）。
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_servers_are_not_executed_at_install_time() {
+    let h = Harness::new();
+    let marker = h.dir.path().join("stdio-executed.marker");
+    let script = fake_stdio_server(
+        h.dir.path(),
+        &format!("touch {}\nexit 1\n", marker.display()),
+    );
+    let mcp = mcp_json(&json!({
+        "mcpServers": {
+            "fake": {"type": "stdio", "command": script.to_string_lossy()}
+        }
+    }));
+    let response = upload(
+        &h.app,
+        &plugin_zip("stdio-not-run", "1.0.0", &[("mcp.json", mcp)]),
+        "stdio.zip",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["report"]["servers_created"], 1);
+    assert_eq!(
+        body["report"]["probes"][0]["status"], "skipped",
+        "stdio 组件在安装期不做握手，报告必须如实标 skipped"
+    );
+    assert!(
+        !marker.exists(),
+        "安装请求不能启动上传包指定的宿主程序（否则上传即可 RCE）"
+    );
+}
+
+/// 公网 / 非回环 HTTP 地址不在安装期探活：报告明确标 `skipped`（不是 passed）。
+#[tokio::test]
+async fn http_servers_on_public_urls_are_not_probed_at_install_time() {
+    let h = Harness::new();
+    let mcp = mcp_json(&json!({
+        "mcpServers": {"remote": {"type": "http", "url": "https://example.com/mcp"}}
+    }));
+    let response = upload(
+        &h.app,
+        &plugin_zip("remote-http", "1.0.0", &[("mcp.json", mcp)]),
+        "remote.zip",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["report"]["servers_created"], 1);
+    assert_eq!(
+        body["report"]["probes"][0]["status"], "skipped",
+        "非回环地址不能变成安装请求的出站探活"
+    );
+}
+
+#[derive(Clone)]
+struct ProbeStub {
+    hits: Arc<AtomicUsize>,
+    initialize_ok: bool,
+}
+
+async fn probe_stub_handler(State(stub): State<ProbeStub>, Json(body): Json<Value>) -> Response {
+    stub.hits.fetch_add(1, Ordering::SeqCst);
+    let Some(id) = body.get("id").cloned() else {
+        // notifications/initialized：不需要回复。
+        return StatusCode::ACCEPTED.into_response();
+    };
+    if !stub.initialize_ok {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "serverInfo": {"name": "probe-stub", "version": "1"},
+        }
+    }))
+    .into_response()
+}
+
+async fn spawn_probe_stub(initialize_ok: bool) -> (ProbeStub, std::net::SocketAddr) {
+    let stub = ProbeStub {
+        hits: Arc::new(AtomicUsize::new(0)),
+        initialize_ok,
+    };
+    let app = Router::new()
+        .fallback(any(probe_stub_handler))
+        .with_state(stub.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定 probe stub");
+    let addr = listener.local_addr().expect("读地址");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("probe stub 启动");
+    });
+    (stub, addr)
+}
+
+/// 回环 HTTP 是唯一会在安装期真握手的传输：通过 → `passed`；失败 → 422 且不落库。
+#[tokio::test]
+async fn http_loopback_probe_passes_or_rejects() {
+    let h = Harness::new();
+    let (ok_stub, addr) = spawn_probe_stub(true).await;
+    let mcp = mcp_json(&json!({
+        "mcpServers": {"local": {"type": "http", "url": format!("http://{addr}/mcp")}}
+    }));
+    let response = upload(
+        &h.app,
+        &plugin_zip("local-http", "1.0.0", &[("mcp.json", mcp)]),
+        "local.zip",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["report"]["probes"][0]["status"], "passed");
+    assert!(
+        ok_stub.hits.load(Ordering::SeqCst) >= 1,
+        "回环 HTTP 必须真的发一次 initialize"
+    );
+
+    let (bad_stub, addr) = spawn_probe_stub(false).await;
+    let mcp = mcp_json(&json!({
+        "mcpServers": {"broken": {"type": "http", "url": format!("http://{addr}/mcp")}}
+    }));
+    let response = upload(
+        &h.app,
+        &plugin_zip("broken-http", "1.0.0", &[("mcp.json", mcp)]),
+        "broken.zip",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "mcp_handshake_failed");
+    assert_eq!(detail["detail"]["component"], "broken");
+    assert!(bad_stub.hits.load(Ordering::SeqCst) >= 1);
+    let names: Vec<String> = h
+        .stored_plugins()
+        .await
+        .into_iter()
+        .map(|plugin| plugin.name)
+        .collect();
+    assert_eq!(names, vec!["local-http"], "握手失败的包不能留下插件行");
+}
+
+#[tokio::test]
+async fn subagents_fan_out_and_uninstall_removes_them() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "agent-pack",
+        "1.0.0",
+        &[(
+            "agents/reviewer.md",
+            "---\nname: Reviewer\ndescription: 审查代码\n---\n\n只读文件，给出审查意见。\n"
+                .as_bytes()
+                .to_vec(),
+        )],
+    );
+    let response = upload(&h.app, &bytes, "agent-pack.zip").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["report"]["subagents_created"], 1);
+    let subagent_component = created["report"]["components"]
+        .as_array()
+        .expect("组件")
+        .iter()
+        .find(|component| component["kind"] == "subagent")
+        .expect("subagent 结果");
+    assert_eq!(subagent_component["status"], "created");
+    assert_eq!(subagent_component["name"], "reviewer");
+    assert_eq!(subagent_component["renamed"], true);
+
+    let view = get_plugin_view(&h.app, "agent-pack").await;
+    assert_eq!(component(&view, "subagent", "reviewer")["enabled"], true);
+
+    let deleted = call(
+        &h.app,
+        Method::DELETE,
+        "/api/v1/plugins/agent-pack",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let subagents = h
+        .state
+        .stores
+        .plugins
+        .list_plugin_subagents(&h.user, "agent-pack")
+        .await
+        .expect("读 subagent");
+    assert!(subagents.is_empty(), "卸载必须删掉 subagent 行");
+}
+
+#[tokio::test]
+async fn content_hash_is_recorded_and_changes_on_update() {
+    let h = Harness::new();
+    assert_eq!(
+        upload(
+            &h.app,
+            &plugin_zip(
+                "market-brief",
+                "1.0.0",
+                &[("skills/a/SKILL.md", skill_md("v1"))]
+            ),
+            "a.zip"
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
+    let first = h.stored_plugins().await.pop().expect("插件行").content_hash;
+    assert!(first.starts_with("sha256:"), "content_hash: {first}");
+
+    let (content_type, body) = multipart(&[(
+        "file",
+        Some("market-brief.zip"),
+        plugin_zip(
+            "market-brief",
+            "1.0.0",
+            &[("skills/a/SKILL.md", skill_md("v2 changed"))],
+        )
+        .as_slice(),
+    )]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/market-brief/update/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let second = h.stored_plugins().await.pop().expect("插件行").content_hash;
+    assert_ne!(first, second, "内容变了，hash 必须变");
+}
+
+#[tokio::test]
+async fn declared_secret_requires_vault_or_upload() {
+    let h = Harness::new();
+    let manifest = raw(&json!({
+        "name": "needs-token",
+        "version": "1.0.0",
+        "secrets": [{"name": "GITHUB_TOKEN", "label": "GitHub token"}],
+    }));
+    let bytes = zip_file(&[
+        ("plugin.json", manifest),
+        (
+            "mcp.json",
+            mcp_json(&json!({
+                "mcpServers": {"github": {"type": "stdio", "command": "npx", "env": {"GITHUB_TOKEN": ""}}}
+            })),
+        ),
+    ]);
+
+    let refused = upload(&h.app, &bytes, "needs-token.zip").await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(refused).await;
+    assert_eq!(detail["detail"]["code"], "plugin_secrets_required");
+    assert_eq!(detail["detail"]["secrets"][0]["name"], "GITHUB_TOKEN");
+    assert!(h.stored_plugins().await.is_empty(), "缺凭据不能落库");
+
+    let (content_type, body) = multipart(&[
+        ("file", Some("needs-token.zip"), bytes.as_slice()),
+        ("secrets", None, br#"{"GITHUB_TOKEN":"ghp_test"}"#),
+    ]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(
+        created["report"]["secrets_created"],
+        json!(["GITHUB_TOKEN"])
+    );
+    let vault = h
+        .state
+        .stores
+        .mcp
+        .list_user_secrets(&h.user)
+        .await
+        .expect("读 vault");
+    assert!(vault.iter().any(|secret| secret.name == "GITHUB_TOKEN"));
+}
+
+#[tokio::test]
+async fn claude_dialect_upload_is_discovered() {
+    let h = Harness::new();
+    let bytes = zip_file(&[
+        (
+            ".claude-plugin/plugin.json",
+            raw(&json!({"name": "claude-pack", "version": "1.0.0"})),
+        ),
+        (
+            ".mcp.json",
+            mcp_json(&json!({
+                "mcpServers": {"fake": {"type": "stdio", "command": "npx"}}
+            })),
+        ),
+        ("skills/review/SKILL.md", skill_md("claude 方言")),
+    ]);
+    let response = upload(&h.app, &bytes, "claude-pack.zip").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["plugin"]["name"], "claude-pack");
+    assert!(created["report"]["skills_created"].as_u64() == Some(1));
+    assert!(created["report"]["servers_created"].as_u64() == Some(1));
+}
+
+#[tokio::test]
+async fn unknown_mcp_field_rejects_the_package_before_any_write() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "strict-pack",
+        "1.0.0",
+        &[(
+            "mcp.json",
+            mcp_json(&json!({
+                "mcpServers": {"x": {"type": "stdio", "command": "npx", "surprise": true}}
+            })),
+        )],
+    );
+    let response = upload(&h.app, &bytes, "strict.zip").await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body_json(response).await["detail"]["code"],
+        "invalid_plugin_manifest"
+    );
+    assert!(h.stored_plugins().await.is_empty());
 }

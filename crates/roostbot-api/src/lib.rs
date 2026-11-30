@@ -91,6 +91,8 @@ pub mod packs;
 pub mod platform_skills;
 pub mod plugin_catalog;
 pub mod plugin_fanout;
+// URL 安装的来源下载（issue #255）：SSRF 闸门 + 可注入下载器（契约测试离网）。
+pub mod plugin_source;
 pub mod plugins_package;
 pub mod price_monitor;
 pub mod ptc_runs;

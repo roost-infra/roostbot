@@ -4,14 +4,17 @@
 //! 与 `error/mcp.rs` 同一套做法——模块自己拥有状态码与 detail 形状，
 //! `ApiError` 只兜住跨模块错误（数据库 / 鉴权）。
 //!
-//! 码表（`docs/contracts/plugins.md` §6）：
-//! - 400 `invalid_name` / `invalid_enabled` / `invalid_plugin_id`
+//! 码表（`docs/contracts/plugins.md` §1 / §3）：
+//! - 400 `invalid_name` / `invalid_enabled` / `invalid_plugin_id` /
+//!   `invalid_source_url`（URL 安装：带 `field` / `reason`）
 //! - 404 `plugin_not_found`
 //! - 409 `plugin_exists` / `too_many_plugins` / `name_mismatch`
-//! - 413 `upload_too_large`（包 > 8 MiB）
+//! - 413 `upload_too_large`（包 > 8 MiB；URL 下载同样适用）
 //! - 422 `invalid_plugin_manifest`（带 `field`）/ `invalid_archive` /
-//!   `multiple_plugins`（带 `candidates`）
-//! - 501 `source_url_unsupported` / `upgrade_stream_unsupported`
+//!   `multiple_plugins`（带 `candidates`）/ `plugin_secrets_required`（带
+//!   `secrets`）/ `mcp_handshake_failed`（带 `component` / `reason`）
+//! - 502 `fetch_failed`（URL 下载失败：带 `reason`，上游状态码另带 `status`）
+//! - 501 `source_url_unsupported`（仅远程 update）/ `upgrade_stream_unsupported`
 //! - 503 `plugin_store_unavailable`
 //! - 500 `marketplace_invalid`（issue #34 起目录编进二进制，不再有"文件读不了"）
 
@@ -42,6 +45,10 @@ pub enum PluginError {
     InvalidEnabled,
     /// 409：路径名与包里 `plugin.json` 的 `name` 不一致。
     NameMismatch { name: String, path_name: String },
+    /// 422：包里声明了凭据，但 vault 与本次上传都没有。
+    SecretsRequired { secrets: Vec<Value> },
+    /// 422：MCP server 握手 / 探活失败（整包不装）。
+    ProbeFailed { component: String, reason: String },
     /// 413：上传的包超过 8 MiB。
     UploadTooLarge { limit: usize },
     /// 400 + 自定义 detail（页面插件的字段校验等）。
@@ -66,7 +73,9 @@ impl PluginError {
             }
             Self::InvalidManifest { .. }
             | Self::InvalidArchive { .. }
-            | Self::MultiplePlugins { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            | Self::MultiplePlugins { .. }
+            | Self::SecretsRequired { .. }
+            | Self::ProbeFailed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::InvalidName { .. } | Self::InvalidEnabled | Self::BadRequest(_) => {
                 StatusCode::BAD_REQUEST
             }
@@ -114,6 +123,15 @@ impl PluginError {
                 "code": "name_mismatch",
                 "name": name,
                 "path_name": path_name,
+            }),
+            Self::SecretsRequired { secrets } => json!({
+                "code": "plugin_secrets_required",
+                "secrets": secrets,
+            }),
+            Self::ProbeFailed { component, reason } => json!({
+                "code": "mcp_handshake_failed",
+                "component": component,
+                "reason": reason,
             }),
             Self::UploadTooLarge { limit } => json!({
                 "code": "upload_too_large",
@@ -203,6 +221,15 @@ impl From<PluginError> for ApiError {
                 "code": "name_mismatch",
                 "name": name,
                 "path_name": path_name,
+            })),
+            PluginError::SecretsRequired { secrets } => Self::unprocessable_with(json!({
+                "code": "plugin_secrets_required",
+                "secrets": secrets,
+            })),
+            PluginError::ProbeFailed { component, reason } => Self::unprocessable_with(json!({
+                "code": "mcp_handshake_failed",
+                "component": component,
+                "reason": reason,
             })),
             PluginError::UploadTooLarge { limit } => Self::payload_too_large_with(json!({
                 "code": "upload_too_large",

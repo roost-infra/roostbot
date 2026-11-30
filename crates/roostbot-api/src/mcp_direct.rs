@@ -651,6 +651,7 @@ async fn remote_endpoint(
             Ok(RpcEndpoint {
                 url: url.to_owned(),
                 headers,
+                no_redirect: false,
             })
         }
     }
@@ -777,6 +778,8 @@ struct RpcEndpoint {
     url: String,
     /// header 名 → vault 明文（不 Debug 打印）。
     headers: Vec<(String, String)>,
+    /// `true` = 探测客户端**不跟随重定向**（安装期探活的安全边界，防 SSRF）。
+    no_redirect: bool,
 }
 
 #[async_trait]
@@ -1005,7 +1008,12 @@ async fn post_jsonrpc(
     message: &Value,
     timeout: Duration,
 ) -> Result<(reqwest::header::HeaderMap, Vec<u8>), McpDirectError> {
-    let mut request = http_client()
+    let client = if endpoint.no_redirect {
+        http_client_no_redirect()
+    } else {
+        http_client()
+    };
+    let mut request = client
         .post(&endpoint.url)
         .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1075,6 +1083,7 @@ pub(crate) async fn remote_tool_call(
     let endpoint = RpcEndpoint {
         url: url.to_owned(),
         headers: Vec::new(),
+        no_redirect: false,
     };
     let mut session = RpcSession::new(&endpoint);
     session.initialize().await?;
@@ -1095,6 +1104,20 @@ fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// 探测专用客户端：**不跟随重定向**。
+///
+/// 安装期探活只允许回环目标；如果跟随 302，回环上的服务就能把探测请求跳到任意
+/// 目标（SSRF）。这里直接禁用跳转，宁可在 `301`/`302` 上判失败。
+fn http_client_no_redirect() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -1393,6 +1416,7 @@ pub async fn call_http_tool_raw(
     let endpoint = RpcEndpoint {
         url: url.to_owned(),
         headers: Vec::new(),
+        no_redirect: false,
     };
     let mut session = RpcSession::new(&endpoint);
     session.initialize().await?;
@@ -1410,10 +1434,15 @@ pub async fn call_http_tool_raw(
 ///
 /// 这是"浏览器在跑"最便宜的证据（不起 Chrome、不发页面命令）。`timeout` 只包住
 /// 握手：调用方通常给 3 秒，比 [`STARTUP_TIMEOUT`] 短得多。
-pub async fn probe_http_endpoint(url: &str, timeout: Duration) -> Result<(), McpDirectError> {
+pub async fn probe_http_endpoint(
+    url: &str,
+    headers: Vec<(String, String)>,
+    timeout: Duration,
+) -> Result<(), McpDirectError> {
     let endpoint = RpcEndpoint {
         url: url.to_owned(),
-        headers: Vec::new(),
+        headers,
+        no_redirect: true,
     };
     let mut session = RpcSession::new(&endpoint);
     tokio::time::timeout(timeout, session.initialize())

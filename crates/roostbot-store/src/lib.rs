@@ -108,9 +108,9 @@ pub use order::{MemoryOrderStore, OrderAttempt, OrderPage, OrderQuery, OrderStor
 pub use plugin::{
     ComponentKind, ContentDeskState, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES,
     MAX_PLUGINS_PER_USER, MAX_README_BYTES, MAX_UNPACKED_BYTES, ManifestError, MemoryPluginStore,
-    NewPlugin, PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore, Plugin,
-    PluginComponent, PluginManifest, PluginStore, PluginStoreError, is_valid_plugin_name,
-    is_valid_version,
+    NewPlugin, NewPluginSubagent, PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore,
+    Plugin, PluginComponent, PluginManifest, PluginStore, PluginStoreError, PluginSubagent,
+    is_valid_plugin_name, is_valid_version,
 };
 pub use review::{
     CodeReview, CodeReviewComment, CodeReviewCommentMessage, CodeReviewStore, CommentSide,

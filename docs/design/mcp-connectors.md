@@ -69,6 +69,15 @@ UNIQUE(user_id, name)
 
 即 `mcp.json` 的每个 `mcpServers` 条目变成一行 `user_mcp_servers`。
 
+本仓插件安装器 P2（ADR [`0039`](../adr/0039-plugin-installer-p2.md)）的**错误码与
+组件契约以** [`docs/contracts/plugins.md`](../contracts/plugins.md) **§1 / §3 为准**：
+422 有 `plugin_secrets_required`（detail `secrets[]`）与 `mcp_handshake_failed`
+（detail `component` / `reason`）；组件 `kind` 增加 `subagent`（`agents/<name>.md`），
+组件带 `renamed` 字段（落库名被归一化时为 `true`）。URL 安装入口
+`POST /api/v1/plugins`（`{source_url}`）也走同一套契约：201 + `Content-Location` +
+`{plugin, report}`，新增 400 `invalid_source_url` / 502 `fetch_failed`，413 / 409 /
+422 沿用上传（详见 §3.1）。此处只做指针，不复制码表。
+
 ### 2.4 Composio = 一个 MCP server
 
 `services/connected_apps/composio.py:1-10`：
