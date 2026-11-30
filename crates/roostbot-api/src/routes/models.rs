@@ -33,8 +33,9 @@ use axum::Json;
 use axum::extract::State;
 use serde_json::{Map, Value, json};
 
-use crate::auth::{Principal, plan_tier};
+use crate::auth::Principal;
 use crate::state::AppState;
+use crate::tier::plan_tier;
 use axum::http::Method;
 use axum::routing::get;
 
@@ -56,7 +57,7 @@ pub async fn list_models(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Json<serde_json::Value> {
-    let plan_tier = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let plan_tier = plan_tier(&state, &principal).await;
     let mut models = state.catalog.list_for_tier(plan_tier);
     // 构造失败过的模型：下一次列表可见地标成不可用。
     for model in &mut models {
@@ -174,7 +175,9 @@ mod tests {
             {"key":"echo","display_name":"Echo (dev)","provider":"local","model_id":"echo",
              "tier":0,"context_window":128000},
             {"key":"deepseek-chat","display_name":"DeepSeek Chat","provider":"deepseek",
-             "model_id":"deepseek-chat","tier":0,"context_window":65536}
+             "model_id":"deepseek-chat","tier":0,"context_window":65536},
+            {"key":"deepseek-pro","display_name":"DeepSeek Pro","provider":"deepseek",
+             "model_id":"deepseek-pro","tier":2,"context_window":65536}
           ],
           "providers": {
             "local": {"base_url":"http://localhost:0","api_key_env":"ROOSTBOT_LOCAL_API_KEY"},
@@ -191,7 +194,11 @@ mod tests {
     }
 
     async fn list() -> (StatusCode, Value) {
-        let response = crate::router::router(state())
+        list_with(state()).await
+    }
+
+    async fn list_with(state: AppState) -> (StatusCode, Value) {
+        let response = crate::router::router(state)
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -266,6 +273,30 @@ mod tests {
         assert_eq!(
             body["model_metadata"]["deepseek-chat"]["available"],
             json!(false)
+        );
+    }
+
+    /// #234：Console validate 写进缓存的 `access_tier` 立即改变模型锁定；
+    /// 缓存未命中 / 过期时由请求级刷新先补缓存（见 `crate::tier`），
+    /// 刷新失败才回退本地 `users.plan_tier`。
+    #[tokio::test]
+    async fn console_access_tier_drives_model_locks() {
+        let (_, before) = list().await;
+        assert_eq!(before["plan_tier"], json!(0), "没有本地用户行 = tier 0");
+        assert_eq!(
+            before["model_metadata"]["deepseek-pro"]["locked"],
+            json!(true)
+        );
+
+        let state = state();
+        state.tiers.record("user-alice", 2);
+        let (status, after) = list_with(state).await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["plan_tier"], json!(2), "档位来自 Console 缓存");
+        assert_eq!(
+            after["model_metadata"]["deepseek-pro"]["locked"],
+            json!(false),
+            "Console access_tier 提升后，tier 2 模型立即解锁"
         );
     }
 }

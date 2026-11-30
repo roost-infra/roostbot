@@ -121,6 +121,7 @@ pub mod telemetry_sampler;
 pub mod thread_compaction;
 pub mod thread_lifecycle;
 pub mod thread_usage;
+pub mod tier;
 pub mod tool_results;
 pub mod tool_surface;
 pub mod turn;

@@ -36,11 +36,12 @@ use roostbot_telemetry::RunSource;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::auth::{Principal, plan_tier};
+use crate::auth::Principal;
 use crate::bot_resolver;
 use crate::catalog::{CatalogError, ModelCatalog};
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::tier::plan_tier;
 
 /// 从首条消息取一个标题：第一行、去掉列表/引用前缀、最多 60 个字符。
 fn derive_thread_title(text: &str) -> Option<String> {
@@ -313,7 +314,7 @@ pub async fn start_turn_with_source(
     let bot = bot_resolver::resolve_turn_bot(state, &user_id, thread_id, Some(&workspace)).await?;
 
     let principal = Principal::new(user_id.clone());
-    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let plan = plan_tier(state, &principal).await;
     // 身份带 provider（批次 6d）：它是**硬约束**而不是提示——bot 指定了 provider
     // 时，这一轮必须跑在那个 provider 的模型上；目录里该模型属于别的 provider
     // 就明确报 400 `provider_unavailable`，不静默换一个 provider 跑。

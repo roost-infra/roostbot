@@ -19,8 +19,8 @@ use roostbot_core::hash::sha256_hex;
 
 use super::{
     MAX_SECRETS_PER_USER, MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore,
-    McpStoreError, McpTool, McpVaultSecret, UserVaultSecret, VaultSnapshot, now_rfc3339,
-    revokes_approval_rules,
+    McpStoreError, McpTool, McpTransport, McpVaultSecret, UserVaultSecret, VaultSnapshot,
+    now_rfc3339, revokes_approval_rules,
 };
 
 #[derive(Debug, Default)]
@@ -31,6 +31,10 @@ pub struct MemoryMcpStore {
 #[derive(Debug, Default)]
 struct Inner {
     servers: HashMap<(WorkspaceId, String), McpServer>,
+    /// workspace -> `mcp_config_version`（Postgres 的触发器在内存里的等价物）。
+    versions: HashMap<WorkspaceId, u64>,
+    /// workspace -> 被显式禁用的内置 server 名（`mcp_servers.source='builtin'` 行）。
+    builtin_disabled: HashSet<(WorkspaceId, String)>,
     secrets: HashMap<(WorkspaceId, String), StoredSecret>,
     /// 用户级 vault（0030 起的真相）。键是 `(user_id, name)`。
     user_secrets: HashMap<(String, String), StoredUserSecret>,
@@ -139,6 +143,14 @@ impl MemoryMcpStore {
     }
 }
 
+impl Inner {
+    /// 与 0060 的触发器同语义：一次配置变更 = 版本 +1。
+    fn bump_version(&mut self, workspace_id: WorkspaceId) {
+        let version = self.versions.entry(workspace_id).or_insert(0);
+        *version = version.saturating_add(1);
+    }
+}
+
 #[async_trait]
 impl McpStore for MemoryMcpStore {
     async fn create_server(
@@ -180,6 +192,12 @@ impl McpStore for MemoryMcpStore {
                 || inner
                     .servers
                     .contains_key(&(workspace_id, draft.name.clone()))
+                // tombstone 行和用户行共用 `(workspace_id, name)` 唯一性：
+                // 一个 workspace 里同名只能有一条，所以被禁用的 builtin 名字
+                // 不能再建用户 server（与 Postgres 的唯一索引一致）。
+                || inner
+                    .builtin_disabled
+                    .contains(&(workspace_id, draft.name.clone()))
             {
                 return Err(McpStoreError::ServerExists(draft.name.clone()));
             }
@@ -198,6 +216,10 @@ impl McpStore for MemoryMcpStore {
                 url: draft.url,
                 header_refs: draft.header_refs,
                 enabled: draft.enabled,
+                description: draft.description,
+                instruction: draft.instruction,
+                tool_exposure_mode: draft.tool_exposure_mode,
+                version: 1,
                 tools: Vec::new(),
                 tools_synced_at: None,
                 source_plugin: draft.source_plugin,
@@ -208,6 +230,9 @@ impl McpStore for MemoryMcpStore {
                 .servers
                 .insert((workspace_id, server.name.clone()), server.clone());
             created.push(server);
+        }
+        for _ in 0..created.len() {
+            inner.bump_version(workspace_id);
         }
         Ok(created)
     }
@@ -256,6 +281,13 @@ impl McpStore for MemoryMcpStore {
 
         // 配置变更 = 换了进程/端点/注入凭据：工具缓存与审批规则都失效。
         let invalidate = revokes_approval_rules(&old, &draft);
+        // 版本列的口径比"能力变更"宽：description/instruction/暴露形态/enabled
+        // 也算一次配置变更（与 0060 触发器比较的列集合一致）。
+        let config_changed = invalidate
+            || old.enabled != draft.enabled
+            || old.description != draft.description
+            || old.instruction != draft.instruction
+            || old.tool_exposure_mode != draft.tool_exposure_mode;
         let server = McpServer {
             workspace_id,
             // 名字来自路径，PUT 不接受改名。
@@ -267,6 +299,11 @@ impl McpStore for MemoryMcpStore {
             url: draft.url,
             header_refs: draft.header_refs,
             enabled: draft.enabled,
+            description: draft.description,
+            instruction: draft.instruction,
+            tool_exposure_mode: draft.tool_exposure_mode,
+            // 配置列有变化时版本 +1（与触发器一致）；只有工具缓存失效时不动。
+            version: old.version.saturating_add(u64::from(config_changed)),
             tools: if invalidate { Vec::new() } else { old.tools },
             tools_synced_at: if invalidate {
                 None
@@ -278,6 +315,9 @@ impl McpStore for MemoryMcpStore {
             created_at: old.created_at,
             updated_at: now_rfc3339(),
         };
+        if config_changed {
+            inner.bump_version(workspace_id);
+        }
         inner.servers.insert(key, server.clone());
         Ok(server)
     }
@@ -292,7 +332,9 @@ impl McpStore for MemoryMcpStore {
             .servers
             .remove(&(workspace_id, name.to_owned()))
             .map(|_| ())
-            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))
+            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+        inner.bump_version(workspace_id);
+        Ok(())
     }
 
     async fn set_enabled(
@@ -302,13 +344,24 @@ impl McpStore for MemoryMcpStore {
         enabled: bool,
     ) -> Result<McpServer, McpStoreError> {
         let mut inner = self.lock();
-        let server = inner
-            .servers
-            .get_mut(&(workspace_id, name.to_owned()))
-            .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
-        server.enabled = enabled;
-        server.updated_at = now_rfc3339();
-        Ok(server.clone())
+        let (view, changed) = {
+            let server = inner
+                .servers
+                .get_mut(&(workspace_id, name.to_owned()))
+                .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+            let changed = server.enabled != enabled;
+            server.enabled = enabled;
+            if changed {
+                // 行级版本与 Postgres 的 BEFORE UPDATE 触发器同口径。
+                server.version = server.version.saturating_add(1);
+            }
+            server.updated_at = now_rfc3339();
+            (server.clone(), changed)
+        };
+        if changed {
+            inner.bump_version(workspace_id);
+        }
+        Ok(view)
     }
 
     async fn set_tools(
@@ -378,6 +431,9 @@ impl McpStore for MemoryMcpStore {
         for key in keys {
             inner.servers.remove(&key);
         }
+        for _ in 0..removed {
+            inner.bump_version(workspace_id);
+        }
         Ok(removed)
     }
 
@@ -390,14 +446,69 @@ impl McpStore for MemoryMcpStore {
         let mut inner = self.lock();
         let mut changed = 0u64;
         for ((candidate, _), server) in &mut inner.servers {
-            if *candidate == workspace_id && server.source_plugin.as_deref() == Some(source_plugin)
+            if *candidate == workspace_id
+                && server.source_plugin.as_deref() == Some(source_plugin)
+                && server.enabled != enabled
             {
                 server.enabled = enabled;
+                server.version = server.version.saturating_add(1);
                 server.updated_at = now_rfc3339();
                 changed += 1;
             }
         }
+        for _ in 0..changed {
+            inner.bump_version(workspace_id);
+        }
         Ok(changed)
+    }
+
+    async fn mcp_config_version(&self, workspace_id: WorkspaceId) -> Result<u64, McpStoreError> {
+        Ok(self
+            .lock()
+            .versions
+            .get(&workspace_id)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    async fn list_builtin_tombstones(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<String>, McpStoreError> {
+        let inner = self.lock();
+        let mut names: Vec<String> = inner
+            .builtin_disabled
+            .iter()
+            .filter(|(candidate, _)| *candidate == workspace_id)
+            .map(|(_, name)| name.clone())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    async fn set_builtin_disabled(
+        &self,
+        workspace_id: WorkspaceId,
+        name: &str,
+        _transport: McpTransport,
+        disabled: bool,
+    ) -> Result<(), McpStoreError> {
+        let mut inner = self.lock();
+        let key = (workspace_id, name.to_owned());
+        // 与 Postgres 的 `on conflict do nothing` 同语义：同名用户行已经占了
+        // `(workspace_id, name)`，tombstone 不需要也不能再插。
+        if disabled && inner.servers.contains_key(&key) {
+            return Ok(());
+        }
+        let changed = if disabled {
+            inner.builtin_disabled.insert(key)
+        } else {
+            inner.builtin_disabled.remove(&key)
+        };
+        if changed {
+            inner.bump_version(workspace_id);
+        }
+        Ok(())
     }
 
     async fn create_secret(
@@ -584,7 +695,7 @@ impl McpStore for MemoryMcpStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::McpTransport;
+    use crate::mcp::{McpToolExposureMode, McpTransport};
 
     fn draft(name: &str) -> McpServerDraft {
         McpServerDraft {
@@ -596,6 +707,9 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: McpToolExposureMode::Summary,
             source_plugin: None,
         }
     }
@@ -826,6 +940,122 @@ mod tests {
             .unwrap();
         let snapshot = store.user_vault_snapshot("user-a").await.unwrap();
         assert!(snapshot.ciphertexts["LEGACY"].starts_with(b"v1:"));
+    }
+
+    // ------------------------------------------------------------ P1：版本 / tombstone
+
+    #[tokio::test]
+    async fn config_version_bumps_only_on_config_changes() {
+        let store = MemoryMcpStore::new();
+        let workspace = WorkspaceId::now();
+        assert_eq!(store.mcp_config_version(workspace).await.unwrap(), 0);
+
+        let created = store.create_server(workspace, draft("one")).await.unwrap();
+        assert_eq!(created.version, 1, "行级版本从 1 开始");
+        assert_eq!(store.mcp_config_version(workspace).await.unwrap(), 1);
+
+        let toggled = store.set_enabled(workspace, "one", false).await.unwrap();
+        assert_eq!(toggled.version, 2);
+        assert_eq!(
+            store.mcp_config_version(workspace).await.unwrap(),
+            2,
+            "启停是配置变更"
+        );
+
+        // 同值写入不是变更（与 0060 触发器的 `is distinct from` 一致）。
+        store.set_enabled(workspace, "one", false).await.unwrap();
+        assert_eq!(store.mcp_config_version(workspace).await.unwrap(), 2);
+
+        // 工具缓存写入不算配置变更。
+        store
+            .set_tools(workspace, "one", Vec::new(), "2026-11-30T00:00:00.000Z")
+            .await
+            .unwrap();
+        assert_eq!(store.mcp_config_version(workspace).await.unwrap(), 2);
+
+        let mut changed = draft("one");
+        changed.command = Some("uvx".to_owned());
+        let updated = store
+            .update_server(workspace, "one", changed)
+            .await
+            .unwrap();
+        assert_eq!(updated.version, 3);
+        assert_eq!(store.mcp_config_version(workspace).await.unwrap(), 3);
+
+        store.delete_server(workspace, "one").await.unwrap();
+        assert_eq!(store.mcp_config_version(workspace).await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn builtin_tombstone_is_per_disabled_workspacend_blocks_same_name() {
+        let store = MemoryMcpStore::new();
+        let disabled_workspace = WorkspaceId::now();
+        let other_workspace = WorkspaceId::now();
+
+        store
+            .set_builtin_disabled(disabled_workspace, "browser", McpTransport::Http, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_builtin_tombstones(disabled_workspace)
+                .await
+                .unwrap(),
+            vec!["browser".to_owned()]
+        );
+        assert!(
+            store
+                .list_builtin_tombstones(other_workspace)
+                .await
+                .unwrap()
+                .is_empty(),
+            "tombstone 不能跨 workspace 泄漏"
+        );
+        assert_eq!(
+            store.mcp_config_version(disabled_workspace).await.unwrap(),
+            1
+        );
+        assert_eq!(store.mcp_config_version(other_workspace).await.unwrap(), 0);
+
+        // 同名用户行与 tombstone 共用唯一性：不能再建。
+        let err = store
+            .create_server(disabled_workspace, draft("browser"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpStoreError::ServerExists(name) if name == "browser"));
+
+        // 删 tombstone 后可以建，且版本继续推进。
+        store
+            .set_builtin_disabled(disabled_workspace, "browser", McpTransport::Http, false)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .list_builtin_tombstones(disabled_workspace)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.mcp_config_version(disabled_workspace).await.unwrap(),
+            2
+        );
+        assert!(
+            store
+                .create_server(disabled_workspace, draft("browser"))
+                .await
+                .is_ok()
+        );
+
+        // 重复删同一个 tombstone 不是变更。
+        store
+            .set_builtin_disabled(disabled_workspace, "browser", McpTransport::Http, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.mcp_config_version(disabled_workspace).await.unwrap(),
+            3
+        );
     }
 
     #[test]

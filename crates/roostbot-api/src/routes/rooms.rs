@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::auth::{Principal, plan_tier};
+use crate::auth::Principal;
 use crate::catalog::CatalogError;
 use crate::conversation::{RunStart, home_workspace, load_history, persist_turn_start, spawn_run};
 use crate::error::ApiError;
@@ -39,6 +39,7 @@ use crate::error::bot::BotError;
 use crate::frame_bus::FrameSubscription;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
+use crate::tier::plan_tier;
 
 pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/rooms", || get(list_rooms)),
@@ -434,7 +435,7 @@ async fn resolve_model(
         .map(str::to_owned)
         .or_else(|| bot.model.clone())
         .unwrap_or_else(|| state.catalog.default_key().to_owned());
-    let plan = plan_tier(state.stores.user.as_ref(), principal).await;
+    let plan = plan_tier(state, principal).await;
     // 房间的回合同样以 member bot 的身份跑：它的 provider 是硬约束（批次 6d）。
     let bot_provider = bot
         .provider

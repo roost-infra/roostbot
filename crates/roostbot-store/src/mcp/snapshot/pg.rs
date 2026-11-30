@@ -40,7 +40,7 @@ impl PgMcpSnapshotStore {
             McpServerKey::Workspace { workspace_id, name } => {
                 sqlx::query_as(
                     "select id from mcp_servers \
-                     where scope = 'workspace' and workspace_id = $1 and name = $2",
+                     where scope = 'workspace' and workspace_id = $1 and name = $2 and source = 'user'",
                 )
                 .bind(workspace_id.as_uuid())
                 .bind(name)
@@ -50,7 +50,7 @@ impl PgMcpSnapshotStore {
             McpServerKey::User { user_id, name } => {
                 sqlx::query_as(
                     "select id from mcp_servers \
-                     where scope = 'user' and user_id = $1 and name = $2",
+                     where scope = 'user' and user_id = $1 and name = $2 and source = 'user'",
                 )
                 .bind(user_id)
                 .bind(name)

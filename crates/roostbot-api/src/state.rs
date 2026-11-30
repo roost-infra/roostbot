@@ -48,6 +48,7 @@ use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
 use crate::sec_fetch::{HttpSecFetcher, SecFetcher};
 use crate::secrets::{SecretBox, V2SecretBox, VAULT_KEY_ENV};
+use crate::tier::TierCache;
 
 /// 默认沙箱 provider：按环境配置构造注册表；配置坏掉时退回 docker。
 ///
@@ -333,6 +334,10 @@ pub struct AppState {
     ///
     /// trait 而非常量：worker / 契约测试注入假实现，离网断言幂等与重试分类。
     pub billing: Option<Arc<dyn roostbot_billing::BillingBackend>>,
+    /// Console `access_tier` 的进程内缓存（#234）。未命中 / 过期时，已认证请求
+    /// 先用它的 Bearer 刷新（[`crate::tier::refresh_request`]）；只有 Console 未
+    /// 配置或刷新失败才降级到本地 `users.plan_tier`。
+    pub tiers: Arc<TierCache>,
     /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
     pub sec_fetcher: Arc<dyn SecFetcher>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
@@ -385,6 +390,8 @@ pub struct AppStateBuilder {
     config_integrations: Option<Arc<Integrations>>,
     /// Console 服务间计费客户端；默认 `None`（未配置 Console = 惰性）。
     billing: Option<Arc<dyn roostbot_billing::BillingBackend>>,
+    /// 档位缓存；默认生产 TTL，测试可注入零 TTL 验证"过期后重新刷新"。
+    tiers: Option<Arc<TierCache>>,
     /// SEC 抓取实现；默认是真实 HTTP。
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
     memory: Option<Arc<dyn MemoryStore>>,
@@ -551,6 +558,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_config_integrations(mut self, integrations: Arc<Integrations>) -> Self {
         self.config_integrations = Some(integrations);
+        self
+    }
+
+    /// 显式注入档位缓存（测试用：零 TTL 验证过期后重新刷新 Console）。
+    #[must_use]
+    pub fn with_tier_cache(mut self, tiers: Arc<TierCache>) -> Self {
+        self.tiers = Some(tiers);
         self
     }
 
@@ -976,6 +990,7 @@ impl AppStateBuilder {
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
             billing: self.billing,
+            tiers: self.tiers.unwrap_or_else(|| Arc::new(TierCache::new())),
             sec_fetcher: self
                 .sec_fetcher
                 .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),
@@ -1134,6 +1149,7 @@ impl AppState {
             grants: None,
             integrations: None,
             config_integrations: None,
+            tiers: None,
             sec_fetcher: None,
             memory: None,
             skills: None,
