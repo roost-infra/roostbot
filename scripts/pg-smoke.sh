@@ -312,6 +312,18 @@ else
     fail "索引缺失：artifact_comments_queued"
 fi
 
+# issue #239：creator 目的地要能记录"生成该制品的 agent 线程"（迁移 0090）。
+if [[ "$(sql "select count(*) from information_schema.columns where table_name='artifacts' and column_name='origin_thread_id'")" == "1" ]]; then
+    pass "artifacts.origin_thread_id 列存在（迁移 0090_artifact_origin_thread）"
+else
+    fail "artifacts 缺少 origin_thread_id 列（creator 目的地无从解析）"
+fi
+if [[ -n "$(sql "select 1 from pg_indexes where schemaname='public' and indexname='artifacts_by_origin_thread'")" ]]; then
+    pass "索引存在：artifacts_by_origin_thread"
+else
+    fail "索引缺失：artifacts_by_origin_thread"
+fi
+
 # issue #122 / ADR 0023：retry 依赖 runs.retry_of_turn_id 的部分唯一索引。
 if [[ "$(sql "select count(*) from information_schema.columns where table_name='runs' and column_name='retry_of_turn_id'")" == "1" ]]; then
     pass "runs.retry_of_turn_id 列存在（迁移 0048_run_retry）"

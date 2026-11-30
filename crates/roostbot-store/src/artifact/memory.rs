@@ -5,7 +5,7 @@
 //! - 评论软删：行还在，列表过滤 `deleted_at`；
 //! - `unread_count` 比较 `created_at > last_read_at`，没有读取记录时全部未读。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -146,6 +146,7 @@ impl ArtifactStore for MemoryArtifactStore {
             keep_updated: artifact.keep_updated,
             latest_seq: 0,
             bound_thread_id: None,
+            origin_thread_id: artifact.origin_thread_id,
             created_at: timestamp.clone(),
             updated_at: timestamp,
         };
@@ -213,6 +214,23 @@ impl ArtifactStore for MemoryArtifactStore {
             .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
         artifact.bound_thread_id = thread_id.map(|id| id.as_uuid());
         artifact.updated_at = now();
+        Ok(artifact.clone())
+    }
+
+    async fn set_origin_thread(
+        &self,
+        artifact_id: Uuid,
+        thread_id: ThreadId,
+    ) -> Result<Artifact, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let artifact = inner
+            .artifacts
+            .get_mut(&artifact_id)
+            .ok_or(StoreError::ArtifactNotFound(artifact_id))?;
+        if artifact.origin_thread_id.is_none() {
+            artifact.origin_thread_id = Some(thread_id.as_uuid());
+            artifact.updated_at = now();
+        }
         Ok(artifact.clone())
     }
 
@@ -495,6 +513,68 @@ impl ArtifactStore for MemoryArtifactStore {
             .collect())
     }
 
+    async fn deliver_comments(
+        &self,
+        user_id: &str,
+        comment_ids: &[Uuid],
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError> {
+        let mut inner = self.inner.lock().expect("制品存储锁未被毒化");
+        let wanted: HashSet<Uuid> = comment_ids.iter().copied().collect();
+        let mut picked: Vec<ArtifactComment> = inner
+            .comments
+            .values()
+            .flatten()
+            .filter(|comment| {
+                wanted.contains(&comment.id)
+                    && comment.author == user_id
+                    && comment.deleted_at.is_none()
+                    && matches!(
+                        comment.delivery,
+                        CommentDelivery::Queued | CommentDelivery::Note
+                    )
+            })
+            .cloned()
+            .collect();
+        picked.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let timestamp = now();
+        for taken in &picked {
+            if let Some(comment) = inner
+                .comments
+                .get_mut(&taken.artifact_id)
+                .and_then(|comments| comments.iter_mut().find(|comment| comment.id == taken.id))
+            {
+                comment.delivery = CommentDelivery::Sent;
+                comment.thread_id = None;
+                comment.updated_at.clone_from(&timestamp);
+            }
+            inner
+                .comment_reads
+                .insert((taken.id, user_id.to_owned()), timestamp.clone());
+        }
+        // 与 `deliver_queued_comments` 一样，路径与追问随评论一起返回。
+        Ok(picked
+            .into_iter()
+            .map(|comment| {
+                let path = inner
+                    .artifacts
+                    .get(&comment.artifact_id)
+                    .map(|artifact| artifact.path.clone())
+                    .unwrap_or_default();
+                let replies = inner
+                    .messages
+                    .iter()
+                    .filter(|message| message.comment_id == comment.id)
+                    .map(|message| message.body.clone())
+                    .collect();
+                (comment, path, replies)
+            })
+            .collect())
+    }
+
     async fn update_comment(
         &self,
         artifact_id: Uuid,
@@ -752,6 +832,7 @@ mod tests {
             title: None,
             label: None,
             keep_updated: true,
+            origin_thread_id: None,
         }
     }
 

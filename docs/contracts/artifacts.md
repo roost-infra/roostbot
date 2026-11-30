@@ -41,11 +41,14 @@ create table artifacts (
     keep_updated    boolean not null default true,  -- 后续改动自动出新版本
     latest_seq      integer not null default 0,
     bound_thread_id uuid references threads (id) on delete set null,
+    -- 生成该制品的 agent 线程（issue #239 的 creator 目标）；null = 来源未知
+    origin_thread_id uuid references threads (id) on delete set null,
     created_at      timestamptz not null default now(),
     updated_at      timestamptz not null default now()
 );
 create index artifacts_by_workspace on artifacts (workspace_id, updated_at desc);
 create index artifacts_by_thread on artifacts (bound_thread_id);
+create index artifacts_by_origin_thread on artifacts (origin_thread_id);
 
 create table artifact_versions (
     artifact_id uuid not null references artifacts (id) on delete cascade,
@@ -164,8 +167,31 @@ GET    /v1/artifacts/threads/{thread_id}/queued-comments           线程待处�
   根评论正文仍在 `body`，`messages` 只放回复（`seq` 从 1 递增）。
   `POST comments/{id}/messages` 返回**整条评论**（201 + `Content-Location`），只有评论作者能回复。
 - `POST comments/{id}/read` → `{comment_id, unread}`；单条已读与批量已读的并集决定 `unread`（幂等）。
-- `destinations` → `{artifact_id, configured: false, destinations: []}`：v1 没有外部目标（批次 9 才有分发），
-  **不编造**目标；`configured` 让前端区分"没有目标"与"还没配置"。
+- `destinations` → 评论目标解析（issue #239）。请求 `?beside=<thread_id>` 是文件面板
+  旁边那条对话；响应同时给前端形状与旧键：
+
+  ```jsonc
+  {
+    "artifact_id": "…",
+    // 旧契约键：候选用目标线程的去重列表；configured=false = 没有任何可用目标
+    "configured": false,
+    "destinations": [],
+    // 前端 ArtifactDestinations
+    "default": { "rule": "bound", "thread": null, "workspace_id": "…" },
+    "bound":   null,   // 制品绑定的线程（可用时）
+    "beside":  null,   // ?beside= 那条对话（可用时）
+    "creator": null    // 生成该制品的 agent 线程（origin_thread_id，可用时）
+  }
+  ```
+
+  `ArtifactThread` = `{thread_id, title, workspace_id, usable, home}`。"可用" = 属于
+  调用方、未软删、且在该制品工作区或调用方 Home（`home = true` 表示后者）。
+  不可用的线程不出现（null），不泄露别人的标题。
+
+  默认目标解析顺序：有效 binding → `bound`；否则读
+  `other_preference.artifact_comment_destination`：`creator`（creator 可用，否则
+  退 `beside`）→ `beside`（beside 可用）→ `new`。`new` 的 `thread` 为 null，
+  `workspace_id` 是新建位置（制品工作区）。没有 `?beside=` 时 beside 为空。
 - `grant` → `{grant_id, artifact_id, user_id, code, permission: "read", expires_at, expires_in, created_at}`。
   请求体 `{user_id?, expires_in?, permission?}`：`expires_in` 默认 3600 秒（60 秒–30 天）；
   只允许 `read`，否则 400 `grant_read_only`；给了 `user_id` 但用户不存在 → 404 `user_not_found`；
@@ -232,9 +258,21 @@ GET    /v1/artifacts/threads/{thread_id}/queued-comments           线程待处�
 **投递**：`POST /comments` 的 `delivery` 缺省是 `queued`（迁移前的评论也是这个口径：
 未读即在队列里），`note` 表示留在文件上；`delivery = queued` 可以给 `thread_id`
 把评论排到**指定线程**（不给就用"绑定了这个线程的制品"这一旧口径）。
+**省略 `delivery` 与 `thread_id` 两个字段**时按 destinations 的默认目标落库
+（issue #239）：binding 可用就排到 binding，偏好 `creator` 时排到生成该制品的
+线程（`artifacts.origin_thread_id`），否则仍是旧口径（不写线程）。显式给任一个
+就按显式解析——单条评论覆盖默认目标。
 `PATCH /comments/{id}` 与 `POST /comments/{id}/messages` 也接受
 `delivery` + `thread_id`（前端"留在文件上"就是 PATCH `{delivery: "note"}`）。
 客户端不能给 `delivery = sent`（400 `invalid_delivery`）：那是服务端注入后置的状态。
+
+**立即发送**（前端 Enter 设置 = `send`）：`POST /threads/{id}/messages` 接受
+`artifact_comment_ids`（≤50 条、去重后 UUID）与 `reading`（`chat` / `file`，
+给了名单就必须给）。空闲回合在起跑时**点名领取**这批评论（作者必须是调用方，
+`queued` / `note` 都收），置 `sent` + 已读后与排队评论同一落点注入本轮；`reading`
+作为一句阅读位置提示进 `[File comments]` 块。线程在跑时收件箱只存文本，带评论的
+send 直接 409 `comments_unavailable`（不静默丢）。`reading = file` 的"完整回答留在
+评论下"需要 agent 侧回写评论线程，尚未实现（当前只影响对话里的回答口吻）。
 
 **队列进 chat**：线程下一次 `POST /threads/{id}/messages`（真正的用户消息，不含
 续跑/重试）会领走该线程排队中的评论——一次最多 50 条——在**本轮历史尾部**追加一条

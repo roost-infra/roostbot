@@ -45,6 +45,9 @@ pub enum ArtifactError {
     /// 投递去向不合法（400 `invalid_delivery`）：客户端只能给 `note` / `queued`，
     /// `sent` 由服务端在注入后置位。
     InvalidDelivery,
+    /// 目标线程存在但不可用作评论目标（409 `destination_unavailable`）：
+    /// 已删除、跨用户，或不在该制品工作区 / 调用方 Home。issue #239。
+    DestinationUnavailable,
     /// 服务端内部错误（500）。
     Internal(String),
     /// 跨模块错误（存储 / 数据库 / 鉴权），沿用 [`ApiError`] 的出口。
@@ -63,6 +66,7 @@ impl ArtifactError {
             | Self::InvalidAfter
             | Self::InvalidAnchor(_)
             | Self::InvalidDelivery => StatusCode::BAD_REQUEST,
+            Self::DestinationUnavailable => StatusCode::CONFLICT,
             Self::NotFound(_)
             | Self::CommentNotFound
             | Self::ThreadNotFound
@@ -93,6 +97,7 @@ impl ArtifactError {
                 "reason": reason,
             }),
             Self::ThreadNotFound => json!({ "code": "thread_not_found" }),
+            Self::DestinationUnavailable => json!({ "code": "destination_unavailable" }),
             Self::UserNotFound(user_id) => json!({
                 "code": "user_not_found",
                 "user_id": user_id,
@@ -192,6 +197,9 @@ impl From<ArtifactError> for ApiError {
                 "code": "invalid_delivery",
                 "allowed": ["note", "queued"],
             })),
+            ArtifactError::DestinationUnavailable => {
+                Self::conflict_with(json!({ "code": "destination_unavailable" }))
+            }
             ArtifactError::Internal(message) => Self::Internal(message),
         }
     }

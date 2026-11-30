@@ -681,6 +681,10 @@ pub(crate) struct RunStart {
     /// 与技能同一落点：历史尾部一条临时消息（见 `message_comments` 的模块文档）。
     /// 评论在起跑前已被领走（`delivery = sent`），这里只负责渲染。
     pub comments: Vec<crate::message_comments::InjectedComment>,
+    /// 用户发送这批评论时的阅读位置（issue #239；只有"立即发送"路径有）。
+    ///
+    /// `None` = 排队领取（下一次 send 自动带走），没有用户当下的阅读位置可带。
+    pub comment_reading: Option<crate::message_comments::CommentReading>,
     pub model: Arc<dyn Model>,
     /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
     ///
@@ -894,6 +898,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         skills,
         known_skills,
         comments,
+        comment_reading,
         model,
         context_window,
         bot,
@@ -1484,7 +1489,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 排队的文件评论（issue #198）：同样追加在尾部，不进 items。放在技能
         // **之后**——评论是这一轮具体要改的地方，离模型最近。
         if !comments.is_empty() {
-            messages.push(Message::user(crate::message_comments::render(&comments)));
+            messages.push(Message::user(crate::message_comments::render_with_reading(
+                &comments,
+                comment_reading,
+            )));
         }
 
         let (result, next_turn) = {
@@ -2099,6 +2107,7 @@ mod tests {
                 skills,
                 known_skills,
                 comments: Vec::new(),
+                comment_reading: None,
                 model,
                 context_window: 128_000,
                 bot: None,
