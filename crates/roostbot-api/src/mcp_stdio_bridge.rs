@@ -348,8 +348,21 @@ impl SandboxStdioBridge {
         &self,
         timeout: Duration,
     ) -> Result<Vec<SnapshotToolDraft>, BridgeError> {
+        self.tools_list_with_startup(timeout, timeout).await
+    }
+
+    /// 同 [`Self::tools_list`]，但首次 `initialize` 用更长的 `startup` 超时。
+    ///
+    /// `uvx` / `npx` 首次启动要下载依赖，比本机进程慢得多；`startup` 只作用于
+    /// 第一次握手。**失败会清掉"已初始化"标记**，下一回合重新握手——否则一次
+    /// 超时会让这条桥永远跳过 `initialize`，之后一直拿不到工具。
+    pub async fn tools_list_with_startup(
+        &self,
+        timeout: Duration,
+        startup: Duration,
+    ) -> Result<Vec<SnapshotToolDraft>, BridgeError> {
         if !self.init_sent.swap(true, Ordering::SeqCst) {
-            let init = self
+            let init = match self
                 .request(
                     json!({
                         "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -359,14 +372,27 @@ impl SandboxStdioBridge {
                             "clientInfo": {"name": "roostbot-sidecar", "version": "1.0.0"}
                         }
                     }),
-                    timeout,
+                    startup,
                 )
-                .await?;
+                .await
+            {
+                Ok(init) => init,
+                Err(error) => {
+                    self.init_sent.store(false, Ordering::SeqCst);
+                    return Err(error);
+                }
+            };
             if init.get("error").is_some() {
+                self.init_sent.store(false, Ordering::SeqCst);
                 return Err(BridgeError::Rpc(init.to_string()));
             }
-            self.notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-                .await?;
+            if let Err(error) = self
+                .notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await
+            {
+                self.init_sent.store(false, Ordering::SeqCst);
+                return Err(error);
+            }
         }
         let reply = self
             .request(
@@ -684,6 +710,8 @@ for line in sys.stdin:
                 url: None,
                 url_env: None,
                 default_url: None,
+                process: None,
+                expose: Vec::new(),
             },
         );
         let pack = crate::mcp_presets::McpPackPreset {
@@ -692,6 +720,8 @@ for line in sys.stdin:
             enabled: false,
             requires: Vec::new(),
             reason: Some("test sidecar".to_owned()),
+            tool_exposure_mode: None,
+            startup_timeout_secs: None,
             servers,
         };
         let sandbox = local_sandbox(dir.path());
@@ -725,6 +755,121 @@ for line in sys.stdin:
             output.content.contains("1688") && output.content.contains("600519.SH"),
             "get_quote 结果 = {}",
             output.content
+        );
+    }
+
+    /// 两个 tool 的假 server：启动时在脚本目录记一行 `started`，用来断言
+    /// `process` 共享只起一个进程。
+    fn fake_two_tools() -> &'static str {
+        r#"import json, os, sys
+BASE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(BASE, "started.log"), "a", encoding="utf-8") as handle:
+    handle.write("started\n")
+TOOLS = [
+    {"name": "alpha", "description": "A" * 200,
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "beta", "description": "Beta tool.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "gamma", "description": "Gamma tool.",
+     "inputSchema": {"type": "object", "properties": {}}},
+]
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "serverInfo": {"name": "fake-two"}}})
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": request_id,
+              "result": {"content": [{"type": "text", "text": "ok"}]}})
+"#
+    }
+
+    /// 包清单的 `process` 共享 / `expose` 白名单 / `tool_exposure_mode` 都生效。
+    #[tokio::test]
+    async fn pack_manifest_process_expose_and_exposure_mode_are_applied() {
+        use roostbot_agent::tool::ToolRegistry;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_two.py");
+        std::fs::write(&script, fake_two_tools()).expect("write fake server");
+        let args = vec![script.to_string_lossy().into_owned()];
+
+        let server = |expose: &[&str]| crate::mcp_presets::PackServer {
+            transport: "stdio".to_owned(),
+            command: Some("python3".to_owned()),
+            args: args.clone(),
+            env: BTreeMap::new(),
+            url: None,
+            url_env: None,
+            default_url: None,
+            process: Some("shared".to_owned()),
+            expose: expose.iter().copied().map(str::to_owned).collect(),
+        };
+        let pack = crate::mcp_presets::McpPackPreset {
+            name: "demo".to_owned(),
+            description: None,
+            enabled: false,
+            requires: Vec::new(),
+            reason: Some("test".to_owned()),
+            tool_exposure_mode: Some("summary".to_owned()),
+            startup_timeout_secs: Some(5),
+            servers: BTreeMap::from([
+                ("s1".to_owned(), server(&["alpha"])),
+                ("s2".to_owned(), server(&["beta"])),
+            ]),
+        };
+        let sandbox = local_sandbox(dir.path());
+        let manager = StdioBridgeManager::new();
+        let registry = crate::mcp_presets::attach_sidecar_packs_with(
+            ToolRegistry::new(),
+            std::slice::from_ref(&pack),
+            &sandbox,
+            &manager,
+            Some(("python3", args.as_slice())),
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let names: Vec<String> = registry.specs().into_iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            names,
+            vec!["demo__alpha", "demo__beta"],
+            "只注册 expose 的工具"
+        );
+        assert!(
+            registry.get("demo__gamma").is_none(),
+            "expose 之外的 gamma 不能注册"
+        );
+        let description = registry
+            .get("demo__alpha")
+            .expect("alpha 已注册")
+            .spec()
+            .description;
+        assert!(
+            description.ends_with('…'),
+            "summary 应压成一行: {description}"
+        );
+        assert_eq!(
+            description.chars().count(),
+            crate::mcp_presets::SUMMARY_DESCRIPTION_CHARS + 1
+        );
+        let starts =
+            std::fs::read_to_string(dir.path().join("started.log")).expect("fake server 启动标记");
+        assert_eq!(
+            starts.lines().count(),
+            1,
+            "同一 process 下的两个条目必须共享一个进程"
         );
     }
 }
