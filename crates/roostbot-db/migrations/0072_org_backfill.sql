@@ -1,0 +1,88 @@
+-- org 维度存量回填（#232）。
+--
+-- 与 0071 的 DDL 分开：加列的事务已经提交、ACCESS EXCLUSIVE 锁已释放，
+-- 这里的回填在普通读写下进行。
+--
+-- 回填口径：存量数据归到个人 org（`org-<user_id>`）。
+--
+-- 并发安全（review 指出）：部署期间旧版本实例仍在写。Postgres 默认
+-- READ COMMITTED，每条语句各拿一个快照；如果"先插 org、再 update 资源"
+-- 拆成两条语句，两条语句之间新提交的 user 可能被后一条看到、但它的 org 行
+-- 不存在，外键失败；且 0072 重试会一直撞同一条件。这里把**创建 org 与回填
+-- 资源放在同一条语句**里（data-modifying CTE + 主 UPDATE），两者共用同一
+-- 快照，被更新的每一行的 org 都由这条语句创建或已存在，外键必然满足。
+-- 快照之后新提交的行本语句看不到、保持 NULL，不会失败。本批没有写 org_id 的
+-- 应用路径，这些行会一直为 NULL；等路由接线批次统一再回填（届时才有写路径）。
+-- 成员关系从 `orgs` 反查，同样不会引用不存在的 org。
+--
+-- 本迁移**不建索引**：`CREATE INDEX` 会拿阻止写入的 SHARE 锁，而本批
+-- 还没有按 org 查询的读者（routes 仍按 user_id）。等路由接线时再用
+-- `CREATE INDEX CONCURRENTLY`（`-- no-transaction` 单语句迁移）补，避免
+-- 部署期阻塞四张资源表的写入。
+
+-- threads：同一快照内建 org + 回填。
+with needed as (
+    select distinct 'org-' || user_id as org_id
+    from threads
+    where org_id is null
+), created as (
+    insert into orgs (id)
+    select org_id from needed
+    on conflict (id) do nothing
+    returning id
+)
+update threads
+   set org_id = 'org-' || user_id
+ where org_id is null;
+
+-- workspaces：同上。
+with needed as (
+    select distinct 'org-' || user_id as org_id
+    from workspaces
+    where org_id is null
+), created as (
+    insert into orgs (id)
+    select org_id from needed
+    on conflict (id) do nothing
+    returning id
+)
+update workspaces
+   set org_id = 'org-' || user_id
+ where org_id is null;
+
+-- users 表里还没有资源行的存量用户也要有自己的个人 org。这条没有依赖语句，
+-- 并发新增用户由首访/后续批次补。
+insert into orgs (id)
+select distinct 'org-' || id from users
+on conflict (id) do nothing;
+
+-- 成员关系从 orgs 反查（不是从用户集合直接拼 id），外键一定命中；并发窗口内
+-- 还没有 org 的新用户不会让迁移失败。
+insert into org_members (org_id, user_id, role)
+select o.id, u.user_id, 'owner'
+from orgs o
+join (
+    select user_id from threads
+    union
+    select user_id from workspaces
+    union
+    select id as user_id from users
+) u on o.id = 'org-' || u.user_id
+on conflict (org_id, user_id) do nothing;
+
+-- artifacts 没有 user_id：经 workspace 归属；孤儿行（历史遗留、经 NOT VALID
+-- 外键放过）保持 NULL——宁可显式缺失，也不按猜测来源塞一个错误的租户。
+update artifacts a
+   set org_id = w.org_id
+  from workspaces w
+ where a.workspace_id = w.id
+   and a.org_id is null
+   and w.org_id is not null;
+
+-- runs 经 thread 归属。
+update runs r
+   set org_id = t.org_id
+  from threads t
+ where r.thread_id = t.id
+   and r.org_id is null
+   and t.org_id is not null;

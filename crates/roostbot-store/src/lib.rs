@@ -57,9 +57,9 @@ pub use automation::{
 };
 pub use blobs::{BlobError, BlobStore, LocalBlobStore};
 pub use bot::{
-    ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DEFAULT_MEMORY_SCOPES, DmContact,
-    DmContactStatus, DmInvite, DmInviteStatus, DmMessage, DmThread, MemoryBotStore, NewBot,
-    PgBotStore, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, json_list, string_list,
+    ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, BotVersion, DEFAULT_MEMORY_SCOPES,
+    DmContact, DmContactStatus, DmInvite, DmInviteStatus, DmMessage, DmThread, MemoryBotStore,
+    NewBot, PgBotStore, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, json_list, string_list,
 };
 pub use bot_market::{
     BotMarketInstall, BotMarketStore, MemoryBotMarketStore, NewBotMarketInstall, PgBotMarketStore,

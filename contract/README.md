@@ -10,10 +10,24 @@
 | `coverage-budget.json` | 缺口数与是否强制（`enforced`） | 人工 |
 | `fixtures/*.json` | **前端期望的响应形状**（字段名 + 类型），`required` 段参与 CI | 人工，从 dsalpha 的 TS interface 手写，**不从后端生成** |
 | `transcripts/*.json` | `Model` trait 边界的录制回放：请求、流式片段、响应、usage（普通回合 / 工具调用 / 审批中断） | `ROOSTBOT_MODEL_MODE=record`，或 `regenerate_transcripts`（引擎行为 fixture） |
+| `usage.md` | `Usage` / `Usage.model_usage[]` 的线上形状、默认值、估算与子代理归集规则、计价去重口径（issue #229） | 人工，与 ADR 0038 / `docs/design/model-usage.md` 同源 |
 
 `fixtures` 由 `apps/server/tests/shape_contract.rs` 校验：真实响应的 keys 必须
 ⊇ `required` 里的 keys（多字段允许），缺一个就红。`optional` 段记录 P2/P3 的
 目标字段，暂不校验。
+
+## 契约变更放哪里
+
+本目录记的是**路由清单与响应形状**，不重复记请求体：
+
+| 变更 | 落点 |
+|---|---|
+| 新增 / 修改**路由** | `implemented-routes.json` 由 `--dump-routes` 重新导出；`api-contract.json` 由 `sync-contract.mjs` 重跑 |
+| 新增 / 修改**响应键** | `fixtures/<module>.json` 手写（`required` 参与 CI） |
+| **请求体字段 / 校验规则 / 错误码语义** | `docs/contracts/*.md`（全局约定）与 `docs/design/*.md`（设计与取舍） |
+
+同一批接口改动要**同时**更新对应落点；请求体不进 fixture，避免与 `docs/contracts`
+两份真相漂移。
 
 ## 为什么这样设计
 

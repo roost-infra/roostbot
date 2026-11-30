@@ -945,6 +945,10 @@
   },
   {
     "method": "GET",
+    "path": "/api/v1/bots/{bot_id}/versions"
+  },
+  {
+    "method": "GET",
     "path": "/api/v1/rooms"
   },
   {

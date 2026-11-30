@@ -16,6 +16,7 @@ use roostbot_api::artifacts::{FakeBlobs, FakeSource, is_share_code};
 use roostbot_core::{Env, Settings, ThreadId, WorkspaceId};
 use roostbot_protocol::Thread;
 use roostbot_protocol::item::ThreadSettings;
+use roostbot_protocol::{Workspace, WorkspaceAccess, WorkspaceStatus};
 use roostbot_store::NewArtifact;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -80,6 +81,7 @@ impl Harness {
                 title: None,
                 label: None,
                 keep_updated: true,
+                origin_thread_id: None,
             })
             .await
             .expect("内存制品存储建种子失败");
@@ -136,6 +138,11 @@ impl Harness {
 
     /// 建一个属于 `token` 的线程（queued-comments 的归属靠它）。
     async fn seed_thread(&self, token: &str) -> ThreadId {
+        self.seed_thread_in(token, self.workspace_id).await
+    }
+
+    /// 在指定工作区里建一个属于 `token` 的线程（目的地可用性靠它）。
+    async fn seed_thread_in(&self, token: &str, workspace_id: Uuid) -> ThreadId {
         let thread_id = ThreadId::now();
         self.state
             .stores
@@ -143,7 +150,7 @@ impl Harness {
             .create(
                 Thread {
                     id: thread_id,
-                    workspace_id: WorkspaceId::from_uuid(self.workspace_id),
+                    workspace_id: WorkspaceId::from_uuid(workspace_id),
                     title: Some("制品评论".to_owned()),
                     parent_thread_id: None,
                     bot_id: None,
@@ -157,14 +164,77 @@ impl Harness {
         thread_id
     }
 
+    /// 直接种一条工作区行（`home` 判定要读到它的 name / owner）。
+    async fn seed_workspace(&self, user_id: &str, name: &str) -> WorkspaceId {
+        let id = WorkspaceId::now();
+        let workspace = Workspace {
+            id,
+            owner_id: user_id.to_owned(),
+            name: name.to_owned(),
+            description: None,
+            access: WorkspaceAccess::WorkspaceWrite,
+            status: WorkspaceStatus::Ready,
+            computer_id: None,
+            dir_name: id.to_string(),
+            root_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        self.state
+            .stores
+            .workspace
+            .create(workspace)
+            .await
+            .expect("内存工作区存储建工作区失败");
+        id
+    }
+
+    /// 写用户偏好（内存用户存储要先有行）。
+    async fn set_preferences(&self, user_id: &str, preferences: Value) {
+        self.state
+            .stores
+            .user
+            .get_or_create(user_id)
+            .await
+            .expect("建测试用户失败");
+        self.state
+            .stores
+            .user
+            .put_preferences(user_id, &preferences)
+            .await
+            .expect("写测试偏好失败");
+    }
+
+    /// `GET /artifacts/{id}/destinations`，可带 `?beside=`。
+    async fn destinations(&self, artifact_id: Uuid, beside: Option<ThreadId>) -> Value {
+        let uri = match beside {
+            Some(thread_id) => {
+                format!(
+                    "{}/destinations?beside={thread_id}",
+                    artifact_uri(artifact_id)
+                )
+            }
+            None => format!("{}/destinations", artifact_uri(artifact_id)),
+        };
+        let response = self.call(Method::GET, uri, OWNER_TOKEN, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await
+    }
+
     /// 通过 HTTP 建评论，返回它的 id。
     async fn seed_comment(&self, artifact_id: Uuid, token: &str, body: &str) -> Uuid {
+        self.seed_comment_with(artifact_id, token, json!({ "body": body }))
+            .await
+    }
+
+    /// 同 [`Self::seed_comment`]，但允许带 delivery / thread 等字段。
+    async fn seed_comment_with(&self, artifact_id: Uuid, token: &str, body: Value) -> Uuid {
         let response = self
             .call(
                 Method::POST,
                 format!("/api/v1/artifacts/{artifact_id}/comments"),
                 token,
-                Some(json!({ "body": body })),
+                Some(body),
             )
             .await;
         assert_eq!(response.status(), StatusCode::CREATED);
@@ -395,7 +465,9 @@ async fn publish_directory_snapshots_entry_and_siblings() {
 async fn binding_put_and_delete() {
     let harness = Harness::new();
     let artifact_id = harness.seed("reports/a.md").await;
-    let thread_id = Uuid::now_v7();
+    // issue #239 起 binding 只接受可用目标：必须是调用方自己的、同工作区 / Home
+    // 的线程（随机 UUID 不再被无校验地写进去）。
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
 
     let bound = harness
         .call(
@@ -867,24 +939,106 @@ async fn comment_read_is_idempotent_and_only_reads_one() {
 // ---------------------------------------------------------------- 批次 4b：目标 / 授权
 
 #[tokio::test]
-async fn destinations_is_empty_and_unconfigured() {
+async fn destinations_resolve_new_beside_creator_and_bound() {
     let harness = Harness::new();
     let artifact_id = harness.seed("reports/a.md").await;
 
-    let response = harness
-        .call(
-            Method::GET,
-            format!("{}/destinations", artifact_uri(artifact_id)),
-            OWNER_TOKEN,
-            None,
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
+    // 没有 binding、没有 creator、没有偏好：只能新建，configured=false。
+    let body = harness.destinations(artifact_id, None).await;
     assert_eq!(body["artifact_id"], artifact_id.to_string());
     assert_eq!(body["configured"], false);
-    assert_eq!(body["destinations"], json!([]), "v1 不编造外部目标");
+    assert_eq!(body["default"]["rule"], "new");
+    assert!(body["default"]["thread"].is_null());
+    assert_eq!(
+        body["default"]["workspace_id"],
+        harness.workspace_id.to_string(),
+        "新建线程落在制品自己的工作区"
+    );
+    assert_eq!(body["bound"], Value::Null);
+    assert_eq!(body["beside"], Value::Null);
+    assert_eq!(body["creator"], Value::Null);
+    assert_eq!(body["destinations"], json!([]), "没有可用目标时列表为空");
 
+    // 文件旁边有一条自己的线程 → 默认 beside。
+    let beside = harness.seed_thread(OWNER_TOKEN).await;
+    let body = harness.destinations(artifact_id, Some(beside)).await;
+    assert_eq!(body["default"]["rule"], "beside");
+    assert_eq!(body["default"]["thread"]["thread_id"], beside.to_string());
+    assert_eq!(
+        body["default"]["workspace_id"],
+        harness.workspace_id.to_string()
+    );
+    assert_eq!(body["beside"]["usable"], true);
+    assert_eq!(body["beside"]["home"], false);
+    assert_eq!(body["configured"], true);
+    assert_eq!(
+        body["destinations"].as_array().map(Vec::len),
+        Some(1),
+        "可用候选去重后只有这条"
+    );
+
+    // 别人的线程不是目标，也不泄露。
+    let other = harness.seed_thread(OTHER_TOKEN).await;
+    let body = harness.destinations(artifact_id, Some(other)).await;
+    assert_eq!(body["beside"], Value::Null);
+    assert_eq!(body["default"]["rule"], "new");
+
+    // Home 里的线程：不在制品工作区，但属于调用方的 Home → usable + home。
+    let home = harness.seed_workspace("user-alice", "home").await;
+    let home_thread = harness.seed_thread_in(OWNER_TOKEN, home.as_uuid()).await;
+    let body = harness.destinations(artifact_id, Some(home_thread)).await;
+    assert_eq!(body["beside"]["usable"], true);
+    assert_eq!(body["beside"]["home"], true);
+    assert_eq!(body["default"]["rule"], "beside");
+
+    // 偏好 creator + 有来源线程 → 默认 creator。
+    harness
+        .set_preferences(
+            "user-alice",
+            json!({ "other_preference": { "artifact_comment_destination": "creator" } }),
+        )
+        .await;
+    harness
+        .state
+        .stores
+        .artifact
+        .set_origin_thread(artifact_id, beside)
+        .await
+        .expect("写来源线程失败");
+    let body = harness.destinations(artifact_id, None).await;
+    assert_eq!(body["default"]["rule"], "creator");
+    assert_eq!(body["default"]["thread"]["thread_id"], beside.to_string());
+    assert_eq!(body["creator"]["thread_id"], beside.to_string());
+    assert_eq!(body["beside"], Value::Null, "没给 ?beside= 就没有 beside");
+
+    // 偏好 new → 默认新建；creator 仍作为候选（"To:" 菜单还能选它）。
+    harness
+        .set_preferences(
+            "user-alice",
+            json!({ "other_preference": { "artifact_comment_destination": "new" } }),
+        )
+        .await;
+    let body = harness.destinations(artifact_id, None).await;
+    assert_eq!(body["default"]["rule"], "new");
+    assert!(body["default"]["thread"].is_null());
+    assert_eq!(body["creator"]["thread_id"], beside.to_string());
+
+    // binding 压过偏好：默认 bound。
+    let bound = harness
+        .call(
+            Method::PUT,
+            format!("{}/binding", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "thread_id": beside.to_string() })),
+        )
+        .await;
+    assert_eq!(bound.status(), StatusCode::OK);
+    let body = harness.destinations(artifact_id, None).await;
+    assert_eq!(body["default"]["rule"], "bound");
+    assert_eq!(body["default"]["thread"]["thread_id"], beside.to_string());
+    assert_eq!(body["bound"]["thread_id"], beside.to_string());
+
+    // 不存在的制品仍然 404 对象 detail。
     let missing = harness
         .call(
             Method::GET,
@@ -898,6 +1052,124 @@ async fn destinations_is_empty_and_unconfigured() {
         body_json(missing).await["detail"]["code"],
         "artifact_not_found"
     );
+}
+
+/// binding 只接受可用目标：别人的线程 404，别的工作区的线程 409。
+#[tokio::test]
+async fn binding_rejects_unusable_destinations() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+
+    let other = harness.seed_thread(OTHER_TOKEN).await;
+    let cross_user = harness
+        .call(
+            Method::PUT,
+            format!("{}/binding", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "thread_id": other.to_string() })),
+        )
+        .await;
+    assert_eq!(cross_user.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(cross_user).await["detail"]["code"],
+        "thread_not_found"
+    );
+
+    // 同一用户、但工作区既不是制品工作区也不是 Home → 409 destination_unavailable。
+    let foreign_workspace = harness.seed_workspace("user-alice", "elsewhere").await;
+    let foreign_thread = harness
+        .seed_thread_in(OWNER_TOKEN, foreign_workspace.as_uuid())
+        .await;
+    let unavailable = harness
+        .call(
+            Method::PUT,
+            format!("{}/binding", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "thread_id": foreign_thread.to_string() })),
+        )
+        .await;
+    assert_eq!(unavailable.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(unavailable).await["detail"]["code"],
+        "destination_unavailable"
+    );
+
+    // 目标可用时成功；解绑也要求制品归属（这里都是 owner）。
+    let bound = harness.seed_thread(OWNER_TOKEN).await;
+    let ok = harness
+        .call(
+            Method::PUT,
+            format!("{}/binding", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "thread_id": bound.to_string() })),
+        )
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+/// 评论省略 delivery / thread 时按默认目标排队；显式字段单条覆盖。
+#[tokio::test]
+async fn comment_delivery_defaults_follow_the_destinations() {
+    let harness = Harness::new();
+    let artifact_id = harness.seed("reports/a.md").await;
+    let thread_id = harness.seed_thread(OWNER_TOKEN).await;
+
+    // 偏好 creator + 来源线程：缺省投递排到来源线程。
+    harness
+        .set_preferences(
+            "user-alice",
+            json!({ "other_preference": { "artifact_comment_destination": "creator" } }),
+        )
+        .await;
+    harness
+        .state
+        .stores
+        .artifact
+        .set_origin_thread(artifact_id, thread_id)
+        .await
+        .expect("写来源线程失败");
+    let defaulted = harness
+        .call(
+            Method::POST,
+            format!("{}/comments", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "body": "按默认目标" })),
+        )
+        .await;
+    assert_eq!(defaulted.status(), StatusCode::CREATED);
+    let defaulted = body_json(defaulted).await;
+    assert_eq!(defaulted["delivery"], "queued");
+    assert_eq!(defaulted["thread_id"], thread_id.to_string());
+
+    // 显式 thread_id：单条覆盖默认目标。
+    let other_thread = harness.seed_thread(OWNER_TOKEN).await;
+    let overridden = harness
+        .call(
+            Method::POST,
+            format!("{}/comments", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "body": "换一条线程", "thread_id": other_thread.to_string() })),
+        )
+        .await;
+    assert_eq!(overridden.status(), StatusCode::CREATED);
+    assert_eq!(
+        body_json(overridden).await["thread_id"],
+        other_thread.to_string()
+    );
+
+    // 显式 note：留在文件上，不进队列。
+    let note = harness
+        .call(
+            Method::POST,
+            format!("{}/comments", artifact_uri(artifact_id)),
+            OWNER_TOKEN,
+            Some(json!({ "body": "留在文件", "delivery": "note" })),
+        )
+        .await;
+    assert_eq!(note.status(), StatusCode::CREATED);
+    let note = body_json(note).await;
+    assert_eq!(note["delivery"], "note");
+    assert!(note["thread_id"].is_null());
 }
 
 #[tokio::test]
@@ -1255,10 +1527,30 @@ async fn queued_comments_skips_read_and_unbound_artifacts() {
         )
         .await;
 
-    let first = harness.seed_comment(artifact_id, OWNER_TOKEN, "会读").await;
+    // 显式 delivery、不写 thread：走"绑定的旧口径"（未读才进队列），
+    // 这是这条断言要验证的分支。
+    let first = harness
+        .seed_comment_with(
+            artifact_id,
+            OWNER_TOKEN,
+            json!({ "body": "会读", "delivery": "queued" }),
+        )
+        .await;
     tokio::time::sleep(Duration::from_millis(2)).await;
-    harness.seed_comment(artifact_id, OWNER_TOKEN, "没读").await;
-    harness.seed_comment(unbound, OWNER_TOKEN, "别的制品").await;
+    harness
+        .seed_comment_with(
+            artifact_id,
+            OWNER_TOKEN,
+            json!({ "body": "没读", "delivery": "queued" }),
+        )
+        .await;
+    harness
+        .seed_comment_with(
+            unbound,
+            OWNER_TOKEN,
+            json!({ "body": "别的制品", "delivery": "queued" }),
+        )
+        .await;
 
     harness
         .call(

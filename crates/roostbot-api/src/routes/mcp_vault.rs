@@ -498,9 +498,7 @@ mod tests {
     }
 
     fn principal(user: &str) -> Principal {
-        Principal {
-            user_id: user.to_owned(),
-        }
+        Principal::new(user)
     }
 
     async fn seed_plugin(state: &AppState, user: &str, name: &str, mcp: Value) {

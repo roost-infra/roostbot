@@ -14,9 +14,15 @@
 //! - `model_metadata`: 每个模型一条，至少 `provider`（访问过滤按它分组）、
 //!   `display_name`、`tier`（前端据此判 locked）。选择器还读 `reasoning_efforts`；
 //! - `system_defaults.default_model`：目录里的默认 key（空目录时省略）；
-//! - `compaction_profiles` / `search_providers` / `provider_catalog` /
-//!   `key_candidates`：**本部署没有这些概念，诚实返回空对象/空数组**，
-//!   不编造元数据（见 `docs/design/web-adaptation-todo.md` §P0.4）。
+//! - `provider_catalog`：从清单的 `providers` 段生成（issue #241），模型接入页
+//!   据此渲染 API key / 订阅 / 本地服务器三组；没配的接入方式不返回假条目；
+//! - `key_candidates`：可 BYOK 的 provider 去哪里找用户保存的 key（精确 slug）；
+//! - `compaction_profiles` / `search_providers`：本部署没有这两个概念，诚实返回
+//!   空对象（见 `docs/design/web-adaptation-todo.md` §P0.4）。
+//!
+//! `available` 仍只反映**部署自带**的凭据（env key）：用户 BYOK 参与可用性需要
+//! 回合解析读取 `user_api_keys`，不在本接口伪造（见 `docs/contracts/model-catalog.md`
+//! §6 未决 1）。
 //!
 //! 旧形状保留在 `catalog` 键里（`/v1/models` 的既有消费方与测试仍可用），
 //! 所以这次是**加字段**而不是删字段。
@@ -107,18 +113,159 @@ pub async fn list_models(
         })
     };
 
+    // provider 目录：部署事实，与用户/套餐无关；没配置的接入方式不出现。
+    let provider_catalog = state.catalog.provider_catalog();
+    let key_candidates = state.catalog.key_candidates();
+
     Json(json!({
         "models": grouped,
         "model_metadata": metadata,
         "system_defaults": system_defaults,
-        // 未实现的目录：返回空值而不是编造内容。
+        // 本部署没有这两个概念：返回空值而不是编造内容。
         "compaction_profiles": {},
         "search_providers": {},
-        "provider_catalog": [],
-        "key_candidates": {},
+        "provider_catalog": provider_catalog,
+        "key_candidates": key_candidates,
         // 旧形状（扁平数组 + available/locked + plan_tier），向后兼容保留。
         "catalog": models,
         "plan_tier": plan_tier,
         "default": default,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use roostbot_core::{Env, Settings};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::catalog::ModelCatalog;
+
+    fn settings() -> Settings {
+        Settings {
+            env: Env::Dev,
+            addr: "127.0.0.1:0".to_owned(),
+            log_filter: "info".to_owned(),
+            database_url: None,
+            db_max_connections: 1,
+            data_dir: std::env::temp_dir().join(format!("roostbot-models-{}", Uuid::now_v7())),
+            market_base_url: None,
+            integrations: roostbot_core::IntegrationSettings::default(),
+            jwks_url: None,
+            jwt_audience: "authenticated".to_owned(),
+            service_token: None,
+            market_disabled: false,
+        }
+    }
+
+    /// 两条 provider：进程内 local + 一个故意没配 env 密钥的 deepseek。
+    fn state() -> AppState {
+        let raw = r#"
+        {
+          "default": "deepseek-chat",
+          "models": [
+            {"key":"echo","display_name":"Echo (dev)","provider":"local","model_id":"echo",
+             "tier":0,"context_window":128000},
+            {"key":"deepseek-chat","display_name":"DeepSeek Chat","provider":"deepseek",
+             "model_id":"deepseek-chat","tier":0,"context_window":65536}
+          ],
+          "providers": {
+            "local": {"base_url":"http://localhost:0","api_key_env":"ROOSTBOT_LOCAL_API_KEY"},
+            "deepseek": {"display_name":"DeepSeek","base_url":"https://internal.invalid/v1",
+                         "client_base_url":"https://api.deepseek.com/v1",
+                         "api_key_env":"ROOSTBOT_TEST_MODELS_ROUTE_KEY_DEFINITELY_NOT_SET"}
+          }
+        }
+        "#;
+        let catalog = Arc::new(ModelCatalog::from_json(raw).expect("测试清单合法"));
+        AppState::builder(settings(), None)
+            .with_catalog(catalog)
+            .build()
+    }
+
+    async fn list() -> (StatusCode, Value) {
+        let response = crate::router::router(state())
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/models")
+                    .header("authorization", "Bearer alice")
+                    .body(Body::empty())
+                    .expect("构造请求"),
+            )
+            .await
+            .expect("路由不应 panic");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("读响应体")
+            .to_bytes();
+        (status, serde_json::from_slice(&bytes).expect("响应是 JSON"))
+    }
+
+    /// issue #241：接入页拿到非空的 provider_catalog / key_candidates，
+    /// 且 available 仍是真实的部署密钥状态。
+    #[tokio::test]
+    async fn lists_real_provider_catalog_and_key_candidates() {
+        let (status, body) = list().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let catalog = body["provider_catalog"]
+            .as_array()
+            .expect("provider_catalog 是数组");
+        assert_eq!(catalog.len(), 2, "{body}");
+        let providers: Vec<&str> = catalog
+            .iter()
+            .filter_map(|entry| entry["provider"].as_str())
+            .collect();
+        assert_eq!(providers, vec!["deepseek", "local"], "按 provider 名排序");
+
+        let deepseek = &catalog[0];
+        assert_eq!(deepseek["display_name"], json!("DeepSeek"));
+        assert_eq!(deepseek["access_type"], json!("api_key"));
+        assert_eq!(deepseek["brand_key"], json!("deepseek"));
+        assert_eq!(deepseek["byok_eligible"], json!(true));
+        // 只暴露显式声明的客户端地址，服务端连接地址（internal.invalid）不外发。
+        assert_eq!(deepseek["base_url"], json!("https://api.deepseek.com/v1"));
+        assert!(
+            !body.to_string().contains("internal.invalid"),
+            "服务端连接地址不该出现在响应里: {body}"
+        );
+        // 本部署没有订阅接入：不返回编造的 coding_plan 条目。
+        assert!(
+            catalog
+                .iter()
+                .all(|entry| entry["access_type"] != json!("coding_plan")),
+            "没有配置的接入方式不该出现: {body}"
+        );
+
+        let local = &catalog[1];
+        assert_eq!(local["access_type"], json!("local"));
+        assert_eq!(local["byok_eligible"], json!(false));
+        assert!(
+            local.get("base_url").is_none(),
+            "local 的占位地址不递到前端: {body}"
+        );
+
+        assert_eq!(
+            body["key_candidates"],
+            json!({ "deepseek": { "slugs": ["deepseek"], "shared": ["deepseek"] } }),
+            "local 不进 key_candidates"
+        );
+        // available 是现算的部署事实：local 不需要 key；deepseek 的 env 没配。
+        assert_eq!(body["model_metadata"]["echo"]["available"], json!(true));
+        assert_eq!(
+            body["model_metadata"]["deepseek-chat"]["available"],
+            json!(false)
+        );
+    }
 }

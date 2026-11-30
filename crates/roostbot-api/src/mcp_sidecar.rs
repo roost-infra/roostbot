@@ -121,7 +121,10 @@ pub fn plan_for_server(
         .unwrap_or_default()
         .to_owned();
     let first_launch = if command == "uvx" || command.ends_with("/uvx") {
-        Some("首次启动会由 uvx 下载依赖（a-share/AKShare 约 150 MB）".to_owned())
+        Some(
+            "首次启动会由 uvx 下载并缓存依赖（a-share/AKShare 约 150 MB；yfinance 依赖数十 MB）"
+                .to_owned(),
+        )
     } else {
         None
     };
@@ -188,6 +191,8 @@ mod tests {
             url: Some("http://127.0.0.1:1/mcp".to_owned()),
             url_env: None,
             default_url: None,
+            process: None,
+            expose: Vec::new(),
         };
         assert!(matches!(
             plan_for_server("p", "s", &http),
@@ -218,6 +223,8 @@ mod tests {
             url: None,
             url_env: None,
             default_url: None,
+            process: None,
+            expose: Vec::new(),
         };
         let plan = plan_for_server("p", "s", &spec).unwrap();
         let json = serde_json::to_string(&plan).unwrap();

@@ -1,4 +1,4 @@
-# ADR 0038：启动模型角色（background / compaction / fetch / fallback）
+# ADR 0040：启动模型角色（background / compaction / fetch / fallback）
 
 - 状态：**已定（Accepted）**
 - 日期：2026-11-30

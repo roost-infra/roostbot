@@ -53,6 +53,95 @@ pub struct Usage {
     /// 本回合附进模型请求的图片字节数（解码后大小，不是 base64 长度）。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub image_bytes: u64,
+    /// 逐模型用量（issue #229）。空 = 旧数据 / 没有模型调用。
+    ///
+    /// 每个成功响应记一条，**不按模型合并**：降级链上主模型与候选各自的
+    /// token 分别落在各自的条目里，Console 才能按模型分别计价。空列表不序列化，
+    /// 旧客户端 / 旧库看到的 JSON 形状不变。
+    ///
+    /// 子代理的调用在**父 run 收口时**归集进来（来源标记保持 `source =
+    /// "subagent"`），子 run 上仍保留同一批条目的原始副本；两个副本的
+    /// [`ModelUsage::call_id`] 相同，计价侧按它去重即可避免重复计价。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_usage: Vec<ModelUsage>,
+}
+
+/// 一次模型调用的用量切片（issue #229）：**逐模型计价的输入**。
+///
+/// 与 [`Usage`] 的聚合值同源：一个回合里所有条目的 token 之和必须等于
+/// [`Usage`] 顶层的同名计数（见 [`Usage::model_usage_is_consistent`]）。
+/// 估算条目（`estimated = true`）不能用于计费，沿用 [`Usage::billable`] 的规则。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    /// 这次调用的稳定标识（UUID v7）。同一次调用被归集到父 run 时**保持同一个
+    /// 值**，计价侧按它去重，避免父 / 子 run 各记一次造成重复计价。
+    ///
+    /// 旧数据（本字段引入前）是 `None`：没有跨 run 的副本，天然不需要去重。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// 目录（`models.json`）里的 provider 名。未知时为 `None`（旧数据 / 测试装配）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// 目录 key（`models.json` 的 key，不是 provider 的 `model_id`）。
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// 命中提示缓存的输入 token。
+    pub cache_read_tokens: u64,
+    /// 写入缓存的输入 token。
+    pub cache_write_tokens: u64,
+    /// 是否来自估算而非 provider 上报。估算值不能用于计费。
+    #[serde(default)]
+    pub estimated: bool,
+    /// 这次调用是否走用户自带的 key（BYOK）。默认 `false`。
+    #[serde(default)]
+    pub byok: bool,
+    /// 调用来源：`None` = 主回合，`Some("subagent")` = 子代理派生的回合。
+    ///
+    /// 子代理在存储上是独立 run；这个字段让计价侧能把它的用量与来源对上，
+    /// 而不会把不同来源的用量混成一个模型条目。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl ModelUsage {
+    /// 从一次响应的聚合用量切出逐模型条目。
+    #[must_use]
+    pub fn from_usage(
+        usage: &Usage,
+        model: impl Into<String>,
+        provider: Option<String>,
+        source: Option<String>,
+        byok: bool,
+    ) -> Self {
+        Self {
+            // 每次成功调用一个稳定 id：归集到父 run 的副本沿用这个值，计价侧据此去重。
+            call_id: Some(uuid::Uuid::now_v7().to_string()),
+            provider,
+            model: model.into(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            estimated: usage.estimated,
+            byok,
+            source,
+        }
+    }
+
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    /// 可计费 token：估算值不参与计费。
+    #[must_use]
+    pub const fn billable(&self) -> u64 {
+        if self.estimated { 0 } else { self.total() }
+    }
 }
 
 /// serde 的 `skip_serializing_if` 固定以 `&T` 调用，签名写不成按值。
@@ -96,6 +185,66 @@ impl Usage {
         (self.model_ms > 0).then(|| self.output_tokens as f64 / (self.model_ms as f64 / 1_000.0))
     }
 
+    /// 逐模型条目的 token 求和：`(input, output, cache_read, cache_write)`。
+    ///
+    /// 与顶层计数的口径完全相同（都是 provider 上报的原值）。旧数据没有
+    /// `model_usage`，求和是零，不能据此判断"没有用量"。
+    #[must_use]
+    pub fn model_usage_sum(&self) -> (u64, u64, u64, u64) {
+        self.model_usage.iter().fold(
+            (0, 0, 0, 0),
+            |(input, output, cache_read, cache_write), entry| {
+                (
+                    input.saturating_add(entry.input_tokens),
+                    output.saturating_add(entry.output_tokens),
+                    cache_read.saturating_add(entry.cache_read_tokens),
+                    cache_write.saturating_add(entry.cache_write_tokens),
+                )
+            },
+        )
+    }
+
+    /// 逐模型求和是否与顶层聚合值一致（issue #229 的告警判据）。
+    ///
+    /// 空 `model_usage` 视为一致：旧数据 / 没有模型调用的回合没有可对账的条目。
+    #[must_use]
+    pub fn model_usage_is_consistent(&self) -> bool {
+        if self.model_usage.is_empty() {
+            return true;
+        }
+        self.model_usage_sum()
+            == (
+                self.input_tokens,
+                self.output_tokens,
+                self.cache_read_tokens,
+                self.cache_write_tokens,
+            )
+    }
+
+    /// 把**另一个 run** 的逐模型条目归集进本 run（issue #229 的子代理归集）。
+    ///
+    /// 只并条目与四个 token 计数：`steps` / `model_ms` / `model` / `fallbacks`
+    /// 是每个 run 自己的事实，混加会让"本回合跑了几步 / 实际服务模型"失真。
+    /// token 计数取**条目求和**而不是子 run 的顶层值，保证并入后
+    /// [`Usage::model_usage_is_consistent`] 仍然成立。
+    ///
+    /// 子 run 没有任何条目（旧数据 / 没有模型调用）时不并——顶层计数因此不会
+    /// 出现"多了 token 却没有对应条目"的破口。返回是否并入。
+    pub fn absorb_model_usage(&mut self, other: &Self) -> bool {
+        if other.model_usage.is_empty() {
+            return false;
+        }
+        let (input, output, cache_read, cache_write) = other.model_usage_sum();
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write);
+        // 条目原样搬过来：`call_id` / `source` 保持不变，计价侧既能把来源对上，
+        // 也能按 `call_id` 对父 / 子 run 的同一笔调用去重。
+        self.model_usage.extend(other.model_usage.iter().cloned());
+        true
+    }
+
     pub fn add(&mut self, other: Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
@@ -118,6 +267,8 @@ impl Usage {
         }
         self.image_count = self.image_count.saturating_add(other.image_count);
         self.image_bytes = self.image_bytes.saturating_add(other.image_bytes);
+        // 逐模型条目不合并、不丢：降级链上每个模型 / 每个来源都必须能单独计价。
+        self.model_usage.extend(other.model_usage);
     }
 }
 
@@ -262,6 +413,230 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Usage>(json).expect("读回"),
             degraded
+        );
+    }
+
+    /// issue #229：逐模型求和必须与顶层聚合值一致。
+    #[test]
+    fn model_usage_sum_matches_aggregate_totals() {
+        let usage = Usage {
+            input_tokens: 30,
+            output_tokens: 12,
+            cache_read_tokens: 8,
+            cache_write_tokens: 2,
+            model_usage: vec![
+                ModelUsage {
+                    provider: Some("primary-provider".to_owned()),
+                    model: "primary-model".to_owned(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_tokens: 3,
+                    cache_write_tokens: 1,
+                    ..ModelUsage::default()
+                },
+                ModelUsage {
+                    provider: Some("backup-provider".to_owned()),
+                    model: "backup-model".to_owned(),
+                    input_tokens: 20,
+                    output_tokens: 7,
+                    cache_read_tokens: 5,
+                    cache_write_tokens: 1,
+                    ..ModelUsage::default()
+                },
+            ],
+            ..Usage::default()
+        };
+        assert_eq!(usage.model_usage_sum(), (30, 12, 8, 2));
+        assert!(usage.model_usage_is_consistent());
+
+        let broken = Usage {
+            input_tokens: 31,
+            ..usage
+        };
+        assert!(!broken.model_usage_is_consistent());
+    }
+
+    /// issue #229：累加时逐模型条目原样拼接（不合并成一条）。
+    #[test]
+    fn add_appends_model_usage_and_keeps_the_sum_consistent() {
+        let mut total = Usage::default();
+        total.add(Usage {
+            input_tokens: 3,
+            output_tokens: 1,
+            model_usage: vec![ModelUsage {
+                model: "primary-model".to_owned(),
+                input_tokens: 3,
+                output_tokens: 1,
+                ..ModelUsage::default()
+            }],
+            ..Usage::default()
+        });
+        total.add(Usage {
+            input_tokens: 7,
+            output_tokens: 2,
+            model_usage: vec![ModelUsage {
+                model: "backup-model".to_owned(),
+                input_tokens: 7,
+                output_tokens: 2,
+                ..ModelUsage::default()
+            }],
+            ..Usage::default()
+        });
+
+        assert_eq!(total.model_usage.len(), 2, "两个模型分别保留");
+        assert_eq!(total.model_usage[0].model, "primary-model");
+        assert_eq!(total.model_usage[1].model, "backup-model");
+        assert_eq!(total.model_usage_sum(), (10, 3, 0, 0));
+        assert_eq!(
+            total.model_usage_sum(),
+            (
+                total.input_tokens,
+                total.output_tokens,
+                total.cache_read_tokens,
+                total.cache_write_tokens,
+            )
+        );
+        assert!(total.model_usage_is_consistent());
+    }
+
+    /// issue #229：每次成功调用拿一个稳定且唯一 `call_id`，它是跨 run 去重的键。
+    #[test]
+    fn from_usage_assigns_a_unique_call_id() {
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+            ..Usage::default()
+        };
+        let first = ModelUsage::from_usage(&usage, "deepseek-chat", None, None, false);
+        let second = ModelUsage::from_usage(&usage, "deepseek-chat", None, None, false);
+        assert!(first.call_id.is_some(), "新条目必须有稳定标识");
+        assert_ne!(first.call_id, second.call_id, "两次调用不能撞 id");
+    }
+
+    /// issue #229：父 run 归集子代理条目时，token 与条目一起并入，且
+    /// `steps` / `model` 这类"每个 run 自己的事实"不被污染。
+    #[test]
+    fn absorb_model_usage_merges_entries_and_keeps_aggregate_consistent() {
+        let child_entry = ModelUsage {
+            call_id: Some("call-child".to_owned()),
+            provider: Some("deepseek".to_owned()),
+            model: "deepseek-chat".to_owned(),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 40,
+            cache_write_tokens: 2,
+            source: Some("subagent".to_owned()),
+            ..ModelUsage::default()
+        };
+        let child = Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 40,
+            cache_write_tokens: 2,
+            steps: 3,
+            model: Some("deepseek-chat".to_owned()),
+            model_usage: vec![child_entry.clone()],
+            ..Usage::default()
+        };
+        let mut parent = Usage {
+            input_tokens: 5,
+            output_tokens: 1,
+            steps: 1,
+            model: Some("deepseek-reasoner".to_owned()),
+            model_usage: vec![ModelUsage {
+                call_id: Some("call-parent".to_owned()),
+                model: "deepseek-reasoner".to_owned(),
+                input_tokens: 5,
+                output_tokens: 1,
+                ..ModelUsage::default()
+            }],
+            ..Usage::default()
+        };
+
+        assert!(parent.absorb_model_usage(&child));
+        assert_eq!(parent.input_tokens, 105);
+        assert_eq!(parent.output_tokens, 21);
+        assert_eq!(parent.cache_read_tokens, 40);
+        assert_eq!(parent.cache_write_tokens, 2);
+        assert_eq!(parent.steps, 1, "父 run 的步数不因子代理而变");
+        assert_eq!(
+            parent.model.as_deref(),
+            Some("deepseek-reasoner"),
+            "实际服务模型仍是父 run 自己的"
+        );
+        assert_eq!(parent.model_usage.len(), 2);
+        assert_eq!(parent.model_usage[1], child_entry, "调用身份与来源原样保留");
+        assert_eq!(parent.model_usage[1].call_id.as_deref(), Some("call-child"));
+        assert!(parent.model_usage_is_consistent());
+
+        // 没有条目的旧数据不并入：否则顶层 token 会多出来却没有对账条目。
+        let before = parent.clone();
+        assert!(!parent.absorb_model_usage(&Usage {
+            input_tokens: 999,
+            ..Usage::default()
+        }));
+        assert_eq!(parent, before);
+    }
+
+    /// issue #229：估算条目按条不参与计费，且不影响顶层 `estimated` 的传播。
+    #[test]
+    fn estimated_model_usage_is_not_billable() {
+        let entry = ModelUsage {
+            model: "estimated-model".to_owned(),
+            input_tokens: 100,
+            output_tokens: 50,
+            estimated: true,
+            ..ModelUsage::default()
+        };
+        assert_eq!(entry.total(), 150);
+        assert_eq!(entry.billable(), 0);
+
+        let mut total = Usage::default();
+        total.add(Usage {
+            estimated: true,
+            model_usage: vec![entry],
+            ..Usage::default()
+        });
+        assert!(total.estimated);
+    }
+
+    /// issue #229：旧 JSON 没有 `model_usage` 也能读；新 JSON 可往返。
+    #[test]
+    fn model_usage_defaults_for_legacy_json_and_survives_roundtrip() {
+        let legacy = serde_json::json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "estimated": false
+        });
+        let usage: Usage = serde_json::from_value(legacy).expect("旧 JSON 可读");
+        assert!(usage.model_usage.is_empty());
+
+        let fresh = Usage {
+            input_tokens: 10,
+            model_usage: vec![ModelUsage {
+                call_id: Some("call-229".to_owned()),
+                provider: Some("deepseek".to_owned()),
+                model: "deepseek-chat".to_owned(),
+                input_tokens: 10,
+                source: Some("subagent".to_owned()),
+                byok: true,
+                ..ModelUsage::default()
+            }],
+            ..Usage::default()
+        };
+        let json = serde_json::to_value(&fresh).expect("序列化");
+        assert_eq!(json["model_usage"][0]["call_id"], "call-229");
+        assert_eq!(json["model_usage"][0]["provider"], "deepseek");
+        assert_eq!(json["model_usage"][0]["source"], "subagent");
+        assert_eq!(json["model_usage"][0]["byok"], true);
+        assert_eq!(serde_json::from_value::<Usage>(json).expect("读回"), fresh);
+
+        let empty = serde_json::to_value(Usage::default()).expect("序列化");
+        assert!(
+            empty.get("model_usage").is_none(),
+            "空列表不序列化，旧客户端形状不变"
         );
     }
 

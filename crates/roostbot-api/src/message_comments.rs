@@ -84,9 +84,48 @@ impl InjectedComment {
     }
 }
 
-/// 渲染成一段临时消息。空列表 = 空字符串（调用方据此决定要不要追加消息）。
+/// 用户发送评论时在读哪里（前端 `ArtifactReading`，issue #239）。
+///
+/// `auto` 已由前端解析成这两个值：`chat` = 对话在屏幕上，完整回答进对话；
+/// `file` = 用户在文件旁阅读，对话里给简短结论、细节贴着评论讲。后端只负责
+/// 把这句话带给模型——"评论下的完整回答"需要 agent 侧回写评论线程，另做。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentReading {
+    Chat,
+    File,
+}
+
+impl CommentReading {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "chat" => Some(Self::Chat),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::File => "file",
+        }
+    }
+}
+
+/// 渲染成一段临时消息（不带阅读位置，排队领取的旧口径）。
 #[must_use]
 pub fn render(comments: &[InjectedComment]) -> String {
+    render_with_reading(comments, None)
+}
+
+/// 同 [`render`]，但带上 user 发送时的阅读位置（"立即发送"路径）。
+#[must_use]
+pub fn render_with_reading(
+    comments: &[InjectedComment],
+    reading: Option<CommentReading>,
+) -> String {
     if comments.is_empty() {
         return String::new();
     }
@@ -97,6 +136,17 @@ pub fn render(comments: &[InjectedComment]) -> String {
         "下面是用户停在你正在处理的文件上留下的评论，一条一个位置。\
          每条都带着位置与用户原话：按位置理解它说的是哪里，按原话照办。\n",
     );
+    match reading {
+        Some(CommentReading::Chat) => {
+            out.push_str("用户发送这批评论时在对话里阅读：完整回答写进对话。\n");
+        }
+        Some(CommentReading::File) => {
+            out.push_str(
+                "用户发送这批评论时在文件旁阅读：对话里给简短结论，细节按每条评论逐条对应。\n",
+            );
+        }
+        None => {}
+    }
     for comment in comments.iter().take(MAX_COMMENTS_PER_SEND) {
         out.push('\n');
         out.push_str("- ");

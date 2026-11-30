@@ -32,6 +32,7 @@ use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings
 use roostbot_protocol::{Thread, Turn, TurnStatus};
 use roostbot_store::ThreadEventKind;
 use roostbot_telemetry::RunSource;
+use uuid::Uuid;
 
 use crate::auth::{Principal, plan_tier};
 use crate::bot_resolver;
@@ -95,6 +96,15 @@ pub struct StartTurn {
     /// 继续跑，避免把同一句提问在历史里写两遍。`runs.retry_of_turn_id` 记下
     /// 这层关系，`runs_retry_of_turn` 唯一索引保证一个失败 turn 最多重试一次。
     pub retry_of: Option<TurnId>,
+    /// 本次 send **点名**投递的评论（"立即发送"，issue #239）；空 = 走排队领取。
+    ///
+    /// 领取动作把评论置 `sent` + 已读后返回正文，与排队领取的注入落点相同。
+    /// 只有"开新回合"的路径带它：线程在跑时收件箱只能存文本，API 层直接 409
+    /// `comments_unavailable`，不静默丢评论。
+    pub(crate) comment_ids: Vec<Uuid>,
+    /// 用户发送这批评论时的阅读位置（前端 `ArtifactReading`）。`None` = 没有
+    /// 点名评论 / 排队领取（不知道用户当下的阅读位置）。
+    pub(crate) comment_reading: Option<crate::message_comments::CommentReading>,
 }
 
 impl StartTurn {
@@ -114,6 +124,8 @@ impl StartTurn {
             images: Vec::new(),
             skills: Vec::new(),
             retry_of: None,
+            comment_ids: Vec::new(),
+            comment_reading: None,
         }
     }
 
@@ -143,6 +155,8 @@ impl StartTurn {
             images: Vec::new(),
             skills: Vec::new(),
             retry_of: None,
+            comment_ids: Vec::new(),
+            comment_reading: None,
         }
     }
 
@@ -161,6 +175,8 @@ impl StartTurn {
             images: Vec::new(),
             skills: Vec::new(),
             retry_of: Some(retried_turn_id),
+            comment_ids: Vec::new(),
+            comment_reading: None,
         }
     }
 
@@ -182,6 +198,18 @@ impl StartTurn {
     #[must_use]
     pub fn with_skills(mut self, skills: Vec<String>) -> Self {
         self.skills = skills;
+        self
+    }
+
+    /// 带上本次 send 点名投递的评论（"立即发送"，issue #239）。
+    #[must_use]
+    pub fn with_comments(
+        mut self,
+        comment_ids: Vec<Uuid>,
+        reading: Option<crate::message_comments::CommentReading>,
+    ) -> Self {
+        self.comment_ids = comment_ids;
+        self.comment_reading = reading;
         self
     }
 }
@@ -219,6 +247,8 @@ pub async fn start_turn_with_source(
         images,
         skills,
         retry_of,
+        comment_ids,
+        comment_reading,
     } = request;
     let run_id = RunId::now();
     let requested = model.and_then(|model| {
@@ -288,9 +318,7 @@ pub async fn start_turn_with_source(
         state.catalog.default_key(),
     );
     let selected = choice.selected.clone();
-    let principal = Principal {
-        user_id: user_id.clone(),
-    };
+    let principal = Principal::new(user_id.clone());
     let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
     // 身份带 provider（批次 6d）：它是**硬约束**而不是提示——bot 指定了 provider
     // 时，这一轮必须跑在那个 provider 的模型上；目录里该模型属于别的 provider
@@ -555,14 +583,23 @@ pub async fn start_turn_with_source(
         tracing::warn!(%thread_id, error = %err, "首回合写线程标题失败（不拦回合）");
     }
 
-    // 排队的文件评论（issue #198）：领走的动作把它们置成 `sent` + 已读，所以放在
-    // **所有会失败的前置步骤之后**——回合起不来就不该消费掉用户的评论。续跑/重试
-    // 回合（`prompt = None`）不领：它们不是"下一次 send"。
+    // 文件评论：点名投递（"立即发送"，issue #239）先领，再领排队中的（issue
+    // #198）。两次领取都是"置 sent + 已读"的原子动作，命名那批已经 sent，
+    // 排队口径不会重复带。续跑/重试回合（`prompt = None`）不领：
+    // 它们不是"下一次 send"。
     let comments = if prompt.is_some() {
-        deliver_queued_comments(state, thread_id, &user_id).await
+        let mut comments = if comment_ids.is_empty() {
+            Vec::new()
+        } else {
+            deliver_named_comments(state, &user_id, &comment_ids).await
+        };
+        comments.extend(deliver_queued_comments(state, thread_id, &user_id).await);
+        comments
     } else {
         Vec::new()
     };
+    // 阅读位置只对"点名投递"这一批有意义；没有评论时也不进上下文。
+    let comment_reading = (!comments.is_empty()).then_some(comment_reading).flatten();
 
     // 走到这里才提交 vault 文件：上面的每一步都可能失败，失败时 Drop 已删文件。
     // grant（token + claims）跟着回合进 `RunStart`：工具面按 claims 的权限快照装配。
@@ -583,6 +620,7 @@ pub async fn start_turn_with_source(
             skills,
             known_skills,
             comments,
+            comment_reading,
             model: turn_model.model,
             // 起跑时解析出来的窗口就是这一轮压缩预算的依据（与模型同一份解析结果）。
             context_window: turn_model.context_window,
@@ -592,6 +630,8 @@ pub async fn start_turn_with_source(
             source,
             provider: turn_model.provider,
             model_key: turn_model.key,
+            // issue #229：子代理线程的模型用量带来源，普通线程不带。
+            usage_source: is_subagent_thread.then(|| "subagent".to_owned()),
             fallbacks,
             role,
         },
@@ -633,6 +673,35 @@ async fn deliver_queued_comments(
             .collect(),
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "领取排队评论失败，本轮不带评论");
+            Vec::new()
+        }
+    }
+}
+
+/// 领走本次 send **点名**的评论（"立即发送"，issue #239）。
+///
+/// 与 [`deliver_queued_comments`] 一样降级为空列表 + warn：存储取不到不该让用户
+/// 这句话发不出去（评论是附加上下文）。API 层已经把 id 校验成 UUID、作者过滤在
+/// 存储层做。
+async fn deliver_named_comments(
+    state: &AppState,
+    user_id: &str,
+    comment_ids: &[Uuid],
+) -> Vec<crate::message_comments::InjectedComment> {
+    match state
+        .stores
+        .artifact
+        .deliver_comments(user_id, comment_ids)
+        .await
+    {
+        Ok(claimed) => claimed
+            .into_iter()
+            .map(|(comment, path, replies)| {
+                crate::message_comments::InjectedComment::new(&comment, path, replies)
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %err, "领取点名评论失败，本轮不带评论");
             Vec::new()
         }
     }
@@ -939,9 +1008,7 @@ mod tests {
 
         let response = crate::routes::thread_lifecycle::delete_thread(
             State(state.clone()),
-            crate::auth::Principal {
-                user_id: user.to_owned(),
-            },
+            crate::auth::Principal::new(user),
             Path(thread_id.to_string()),
         )
         .await

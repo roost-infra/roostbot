@@ -223,7 +223,7 @@ export const BATCHES = [
     patterns: [/^\/api\/v1\/artifacts/, /^\/api\/v1\/workspaces\/\{workspace_id\}\/artifacts/],
     goal: '工作区里的文件 → 可分享的制品：版本快照、分享码、绑定线程、评论。',
     tables: [
-      '`artifacts(id, workspace_id, path, name, code, shared_at, keep_updated, latest_seq, bound_thread_id)`',
+      '`artifacts(id, workspace_id, path, name, code, shared_at, keep_updated, latest_seq, bound_thread_id, origin_thread_id)`',
       '`artifact_versions(artifact_id, seq, entry_path, byte_len, sha256, origin)`',
       '`artifact_comments` / `artifact_reads`',
       '批次 4b：`artifact_comment_messages` / `artifact_comment_reads` / `artifact_left_out` / `artifact_grants`',
@@ -233,7 +233,7 @@ export const BATCHES = [
       '`sha256` 相同 → 不新增版本（幂等）；`unshare` 后再次发布**生成新分享码**。',
       '目录制品上限：200 文件 / 50 MiB，超限 400 `artifact_too_large`；`.agents/`、单文件 > 10 MiB、二进制不进快照，记进 left-out。',
       '分享码 8 位 base32，字符集去掉易混字符；不可枚举。',
-      'v1 没有外部发布目标：`destinations` 返回空列表 + `configured:false`，**不编造**。',
+      'destinations 按 binding → `other_preference.artifact_comment_destination`（beside/creator/new）→ new 解析；没有可用目标时 `configured:false`，**不编造**目标。',
       '`grant` 只允许只读、必须带过期；同一目标重复授权幂等。',
     ],
     acceptance: [
@@ -242,6 +242,8 @@ export const BATCHES = [
       '非作者改/删评论 → 403；不存在的制品 → 404 对象 detail',
       '评论回复 seq 递增；单条已读幂等且只减少该条的未读',
       'status：有版本 = ready，无版本 = failed `version_missing`；queued-comments 按 `?after=` 分页、跨用户 404',
+      'destinations：有/无 binding、有/无 creator、偏好三种取值都解析正确；binding 不可用线程 409 `destination_unavailable`',
+      '评论省略 delivery/thread 时按默认目标排队；显式 thread_id 单条覆盖；send 点名评论进本轮上下文并置 sent',
     ],
     risks: ['`artifacts.workspace_id` 的外键在 0009 才补，之前只有裸 uuid。'],
     deps: '依赖批次 1（工作区目录）；binding 依赖批次 3（线程）',

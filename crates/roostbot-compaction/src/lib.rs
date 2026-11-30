@@ -28,6 +28,7 @@ pub use hook::{CompressionHook, DEFAULT_COMPACTION_TIMEOUT};
 pub use model_compactor::{DEFAULT_SUMMARY_TOKENS, ModelCompactor, compaction_instruction};
 
 use roostbot_agent::message::Message;
+use roostbot_agent::model::Usage;
 use roostbot_agent::tool::ToolSpec;
 use thiserror::Error;
 
@@ -203,6 +204,11 @@ pub struct CompactionOutcome {
     pub summary: String,
     /// 被摘要替换掉的消息数量。
     pub replaced: usize,
+    /// 这次摘要调用 provider 上报的用量（issue #229）。
+    ///
+    /// 摘要也是**一次真实的模型调用**，计价必须看见它。`None` = 没有拿到用量
+    /// （假实现 / 旧装配）；引擎会把它单列成一条 `model_usage` 并计入聚合用量。
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Error)]

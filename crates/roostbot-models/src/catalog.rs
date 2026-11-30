@@ -10,7 +10,7 @@
 //!
 //! 测试全部离网：`list_for_tier` 只看环境变量，`ModelFactory` 可注入假工厂。
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -130,15 +130,87 @@ pub enum ProviderKind {
     AnthropicCompat,
 }
 
+impl ProviderKind {
+    /// 前端目录的 `sdk` 缺省值：协议家族，不是厂商名。
+    const fn sdk_name(self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "openai",
+            Self::AnthropicCompat => "anthropic",
+        }
+    }
+}
+
+/// 前端模型接入页的接入方式，与 `ProviderCatalogEntry.access_type` 对齐。
+///
+/// 三组展示由它决定：`api_key`（自带 key）、`coding_plan`（订阅）、`local`
+/// （本地服务器）；`oauth` 是另一条登录链路。本部署没有配置的组**不返回**
+/// 编造条目，前端据此隐藏空组（issue #241）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAccessType {
+    /// 用户填自己的 API key。
+    ApiKey,
+    /// 订阅式编码套餐：key 由订阅签发，仍落在 `user_api_keys`。
+    CodingPlan,
+    /// OAuth 登录换取的凭据（不走 API key 表）。
+    ///
+    /// 显式 `rename`：serde 的 `snake_case` 会把 `OAuth` 拆成 `o_auth`，
+    /// 而前端契约是 `oauth`。
+    #[serde(rename = "oauth")]
+    OAuth,
+    /// 本地服务器：不需要平台密钥，地址由用户填。
+    Local,
+}
+
+impl ProviderAccessType {
+    /// 这种接入方式是否把凭据存在 `user_api_keys`（用户的 key）。
+    const fn takes_a_key(self) -> bool {
+        matches!(self, Self::ApiKey | Self::CodingPlan)
+    }
+
+    /// 没在清单里写 `byok_eligible` 时的默认值：能存 key 的才允许 BYOK。
+    const fn default_byok_eligible(self) -> bool {
+        self.takes_a_key()
+    }
+}
+
 /// provider 连接配置。**只放变量名，不放密钥。**
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProviderEntry {
+    /// 服务端连接地址：只用于发请求，**永不**出现在 `/models` 响应里。
     pub base_url: String,
+    /// 显式声明给客户端看的连接地址（可选）。
+    ///
+    /// 与 `base_url` 分开：部署可能把私有网关地址放在 `base_url` 里，只有这里
+    /// 声明过的地址才会进 `provider_catalog`，避免把内网地址暴露给所有登录用户。
+    pub client_base_url: Option<String>,
     /// 保存密钥的环境变量名。
     pub api_key_env: String,
     /// 适配器家族。缺省 = OpenAI 兼容（旧清单兼容）。
     #[serde(default)]
     pub kind: ProviderKind,
+    /// 前端目录展示名；缺省 = provider 名（旧清单不用改一个字）。
+    pub display_name: Option<String>,
+    /// 接入方式；缺省：`local` → 本地，其余 → API key。
+    pub access_type: Option<ProviderAccessType>,
+    /// 是否允许用户添加自己的 key；缺省按 `access_type` 推断。
+    pub byok_eligible: Option<bool>,
+    /// 同组品牌键（一个 brand 下的 plan / region 共用）；缺省 = provider 名。
+    pub brand_key: Option<String>,
+    /// 区内变体标记（前端按它排序）；没有就不写。
+    pub region: Option<String>,
+    /// 前端目录的协议名；缺省按 `kind` 推断（`openai` / `anthropic`）。
+    pub sdk: Option<String>,
+    /// 这个连接提供哪个 provider 的清单模型；缺省由前端回退到 `brand_key`。
+    pub models_from: Option<String>,
+    /// 服务器自己列模型（本地服务器）；缺省：本地接入为 `true`，其余 `false`。
+    pub dynamic_models: Option<bool>,
+    /// 选择器里的分组键（一个 brand 下有多个 plan 时用）；缺省自成一档。
+    pub group: Option<String>,
+    /// 分组展示名；缺省 = 组内条目的 `display_name`。
+    pub group_display_name: Option<String>,
+    /// 前端选择器排序用的类别（`closed_source` / `open_source` / `inference`）。
+    pub category: Option<String>,
 }
 
 /// `models.json` 的根对象。
@@ -149,8 +221,9 @@ pub struct ProviderEntry {
 pub struct ModelCatalog {
     #[serde(default)]
     models: Vec<ModelEntry>,
+    /// `BTreeMap`：目录输出（`provider_catalog` / `key_candidates`）按 provider 名稳定排序。
     #[serde(default)]
-    providers: HashMap<String, ProviderEntry>,
+    providers: BTreeMap<String, ProviderEntry>,
     /// 省略模型时用它。空字符串 = 没有默认（例如空目录）。
     #[serde(default)]
     default: String,
@@ -185,6 +258,49 @@ pub struct ModelView {
     pub available: bool,
     /// `true` = 套餐不够，前端灰显并提示升级。
     pub locked: bool,
+}
+
+/// `GET /models` 的 `provider_catalog` 一条：前端模型接入页的诚实子集。
+///
+/// 只放部署清单里**真实存在**的字段；`api_key_env`、密钥与服务端连接地址
+/// （`ProviderEntry::base_url`）永不出现——客户端只看到显式声明的
+/// `client_base_url`。前端 `ProviderCatalogEntry` 里本部署没有的概念
+/// （`region_variants` / `routes` / `use_response_api`）不写，让前端走缺省。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderCatalogEntry {
+    pub provider: String,
+    pub display_name: String,
+    pub access_type: ProviderAccessType,
+    pub brand_key: String,
+    pub byok_eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk: Option<String>,
+    /// 部署显式声明的客户端可见地址；服务端 `base_url` 永不外发。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_models: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+/// `GET /models` 的 `key_candidates` 一条（前端 `KeyCandidates`）。
+///
+/// `slugs` 是找 key 时按顺序尝试的 provider slug，`shared` 是厂商把 key 当作
+/// 同一个签发的那些。本部署的 `user_api_keys` 以 provider slug 为主键，没有
+/// 跨 slug 共享的历史，所以两者都只有 provider 自己。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyCandidates {
+    pub slugs: Vec<String>,
+    pub shared: Vec<String>,
 }
 
 /// 校验通过、可以直接构造模型的解析结果。
@@ -229,6 +345,58 @@ fn redact(secret: &str) -> String {
         "<未设置>".to_owned()
     } else {
         format!("<已设置 {} 字符>", secret.chars().count())
+    }
+}
+
+/// 清单没写 `access_type` 时的推断：进程内 `local` 是本地接入，其余是 API key。
+fn inferred_access_type(provider: &str, entry: &ProviderEntry) -> ProviderAccessType {
+    entry.access_type.unwrap_or_else(|| {
+        if provider == LOCAL_PROVIDER {
+            ProviderAccessType::Local
+        } else {
+            ProviderAccessType::ApiKey
+        }
+    })
+}
+
+/// 一条 provider 目录。缺省值只来自清单事实，不随请求或用户变化。
+fn provider_catalog_entry(provider: &str, entry: &ProviderEntry) -> ProviderCatalogEntry {
+    let access_type = inferred_access_type(provider, entry);
+    ProviderCatalogEntry {
+        provider: provider.to_owned(),
+        display_name: entry
+            .display_name
+            .clone()
+            .unwrap_or_else(|| provider.to_owned()),
+        access_type,
+        brand_key: entry
+            .brand_key
+            .clone()
+            .unwrap_or_else(|| provider.to_owned()),
+        byok_eligible: entry
+            .byok_eligible
+            .unwrap_or_else(|| access_type.default_byok_eligible()),
+        region: entry.region.clone(),
+        sdk: Some(
+            entry
+                .sdk
+                .clone()
+                .unwrap_or_else(|| entry.kind.sdk_name().to_owned()),
+        ),
+        // 只透传部署显式声明的客户端可见地址；服务端 `base_url` 永不外发，
+        // 免得把私有网关地址暴露给所有登录用户。
+        base_url: entry
+            .client_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
+        models_from: entry.models_from.clone(),
+        // 只透传清单：不替部署编造"这个服务器会自己列模型"。
+        dynamic_models: entry.dynamic_models,
+        group: entry.group.clone(),
+        group_display_name: entry.group_display_name.clone(),
+        category: entry.category.clone(),
     }
 }
 
@@ -331,12 +499,12 @@ impl ModelCatalog {
                 reasoning_efforts: Vec::new(),
                 fallbacks: Vec::new(),
             }],
-            providers: HashMap::from([(
+            providers: BTreeMap::from([(
                 LOCAL_PROVIDER.to_owned(),
                 ProviderEntry {
                     base_url: "http://localhost:0".to_owned(),
                     api_key_env: "ROOSTBOT_LOCAL_API_KEY".to_owned(),
-                    kind: ProviderKind::OpenAiCompat,
+                    ..ProviderEntry::default()
                 },
             )]),
             default: "echo".to_owned(),
@@ -642,6 +810,51 @@ impl ModelCatalog {
             .into_iter()
             .filter(|model| model.provider == provider)
             .collect()
+    }
+
+    /// 前端模型接入页的 provider 目录：`models.json` 的 `providers` 段逐条生成。
+    ///
+    /// - 不按套餐过滤：添加 key 与套餐无关；
+    /// - 不在任何 provider 里的模型不会被编成条目；
+    /// - 订阅组（`coding_plan`）只有清单里配了这种接入方式才出现，本部署没有就
+    ///   不返回假条目（issue #241 的产品决定：隐藏未启用的组）；
+    /// - 按 provider 名排序，响应稳定、测试可断言。
+    ///
+    /// 只暴露部署事实：`api_key_env` 与密钥永不出现。
+    #[must_use]
+    pub fn provider_catalog(&self) -> Vec<ProviderCatalogEntry> {
+        self.providers
+            .iter()
+            .map(|(provider, entry)| provider_catalog_entry(provider, entry))
+            .collect()
+    }
+
+    /// 前端 `key_candidates`：每个可 BYOK 的 provider 去哪里找用户保存的 key。
+    ///
+    /// 本部署的 `user_api_keys` 以 provider slug 为主键，没有跨 slug 共享，所以
+    /// 精确匹配；`local` / `oauth` 不经过用户 key，不列。`byok_eligible: false`
+    /// 的 provider 也不列——用户加不了它的 key。
+    #[must_use]
+    pub fn key_candidates(&self) -> BTreeMap<String, KeyCandidates> {
+        let mut candidates = BTreeMap::new();
+        for (provider, entry) in &self.providers {
+            let access_type = inferred_access_type(provider, entry);
+            if access_type.takes_a_key()
+                && entry
+                    .byok_eligible
+                    .unwrap_or_else(|| access_type.default_byok_eligible())
+            {
+                let slug = vec![provider.clone()];
+                candidates.insert(
+                    provider.clone(),
+                    KeyCandidates {
+                        slugs: slug.clone(),
+                        shared: slug,
+                    },
+                );
+            }
+        }
+        candidates
     }
 
     /// 本部署是否**自带**可用的 provider 密钥（`deployment_serves`）。
@@ -1422,5 +1635,129 @@ mod tests {
             catalog.resolve("a"),
             Err(CatalogError::KeyMissing(env)) if env == "ROOSTBOT_TEST_MISSING"
         ));
+    }
+
+    /// issue #241：provider 目录由清单生成，缺省值可推断，密钥变量名不出现。
+    #[test]
+    fn provider_catalog_comes_from_the_manifest_with_defaults() {
+        let catalog = ModelCatalog::from_json(
+            r#"
+            {
+              "default": "echo",
+              "models": [
+                {"key":"echo","display_name":"Echo","provider":"local","model_id":"echo",
+                 "tier":0,"context_window":1000},
+                {"key":"chat","display_name":"Chat","provider":"deepseek","model_id":"deepseek-chat",
+                 "tier":0,"context_window":1000}
+              ],
+              "providers": {
+                "local": {"base_url":"http://localhost:0","api_key_env":"ROOSTBOT_LOCAL_API_KEY"},
+                "deepseek": {"display_name":"DeepSeek","base_url":"https://internal.invalid/v1",
+                             "client_base_url":"https://api.deepseek.com/v1",
+                             "api_key_env":"ROOSTBOT_DEEPSEEK_API_KEY","region":"intl"}
+              }
+            }
+            "#,
+        )
+        .expect("清单合法");
+
+        let entries = catalog.provider_catalog();
+        let providers: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.provider.as_str())
+            .collect();
+        assert_eq!(providers, vec!["deepseek", "local"], "按 provider 名排序");
+
+        let deepseek = entries
+            .iter()
+            .find(|entry| entry.provider == "deepseek")
+            .expect("目录里必须有 deepseek");
+        assert_eq!(deepseek.display_name, "DeepSeek");
+        assert_eq!(deepseek.access_type, ProviderAccessType::ApiKey);
+        assert_eq!(deepseek.brand_key, "deepseek");
+        assert!(deepseek.byok_eligible);
+        assert_eq!(deepseek.region.as_deref(), Some("intl"));
+        assert_eq!(deepseek.sdk.as_deref(), Some("openai"), "kind 推断协议名");
+        assert_eq!(
+            deepseek.base_url.as_deref(),
+            Some("https://api.deepseek.com/v1"),
+            "只透传显式声明的客户端地址"
+        );
+        assert!(deepseek.dynamic_models.is_none());
+
+        let local = entries
+            .iter()
+            .find(|entry| entry.provider == "local")
+            .expect("目录里必须有 local");
+        assert_eq!(local.display_name, "local", "没写展示名就用 provider 名");
+        assert_eq!(local.access_type, ProviderAccessType::Local);
+        assert!(!local.byok_eligible);
+        assert!(local.base_url.is_none(), "local 的占位地址不递到前端");
+        assert!(local.dynamic_models.is_none(), "没写就不编造动态模型能力");
+        // 密钥变量名、服务端连接地址都不出现在目录里。
+        let serialized = serde_json::to_string(&entries).expect("目录可序列化");
+        assert!(!serialized.contains("ROOSTBOT_"), "{serialized}");
+        assert!(!serialized.contains("internal.invalid"), "{serialized}");
+        assert!(!serialized.contains("localhost:0"), "{serialized}");
+    }
+
+    /// issue #241：key_candidates 只列可 BYOK 的 provider，精确 slug。
+    #[test]
+    fn key_candidates_are_exact_slugs_for_byok_providers() {
+        let catalog = ModelCatalog::from_json(
+            r#"
+            {
+              "default": "a",
+              "models": [{"key":"a","display_name":"A","provider":"local","model_id":"a",
+                          "tier":0,"context_window":1000}],
+              "providers": {
+                "local": {"base_url":"http://localhost:0","api_key_env":"ROOSTBOT_LOCAL_API_KEY"},
+                "deepseek": {"base_url":"https://example.invalid/v1","api_key_env":"ROOSTBOT_DEEPSEEK_KEY"},
+                "zhipu-plan": {"base_url":"https://example.invalid/v1","api_key_env":"ROOSTBOT_ZHIPU_KEY",
+                                "access_type":"coding_plan","group":"zhipu"},
+                "claude": {"base_url":"https://example.invalid/v1","api_key_env":"ROOSTBOT_CLAUDE_KEY",
+                           "access_type":"oauth"},
+                "operator": {"base_url":"https://example.invalid/v1","api_key_env":"ROOSTBOT_OPERATOR_KEY",
+                             "byok_eligible":false}
+              }
+            }
+            "#,
+        )
+        .expect("清单合法");
+
+        let candidates = catalog.key_candidates();
+        let providers: Vec<&str> = candidates.keys().map(String::as_str).collect();
+        assert_eq!(
+            providers,
+            vec!["deepseek", "zhipu-plan"],
+            "local / oauth / byok_eligible:false 都不进 key_candidates"
+        );
+        for provider in ["deepseek", "zhipu-plan"] {
+            let entry = &candidates[provider];
+            assert_eq!(entry.slugs, vec![provider]);
+            assert_eq!(entry.shared, vec![provider], "本部署没有跨 slug 共享");
+        }
+
+        // 订阅组：coding_plan 照样进目录与 key_candidates，分组信息透传。
+        let plan = catalog
+            .provider_catalog()
+            .into_iter()
+            .find(|entry| entry.provider == "zhipu-plan")
+            .expect("coding_plan provider 也要出现在目录里");
+        assert_eq!(plan.access_type, ProviderAccessType::CodingPlan);
+        assert_eq!(plan.group.as_deref(), Some("zhipu"));
+        assert!(plan.byok_eligible);
+
+        // serde 的 snake_case 会把 OAuth 变成 o_auth；契约里必须是 oauth。
+        let oauth = catalog
+            .provider_catalog()
+            .into_iter()
+            .find(|entry| entry.provider == "claude")
+            .expect("oauth provider 也要出现在目录里");
+        assert_eq!(oauth.access_type, ProviderAccessType::OAuth);
+        assert_eq!(
+            serde_json::to_value(&oauth).expect("目录条目可序列化")["access_type"],
+            serde_json::json!("oauth")
+        );
     }
 }
