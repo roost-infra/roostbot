@@ -315,7 +315,7 @@ async fn discover_caches_by_config_fingerprint_and_skips_repeat_handshakes() {
     // 第二次：同一配置 → 缓存命中，不再 initialize / tools/list。
     let (status, second) = discover(&app, "github").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(second["status"], "ok");
+    assert_eq!(second["status"], "connected");
     assert_eq!(
         observed.initializations.load(Ordering::SeqCst),
         1,
