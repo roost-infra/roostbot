@@ -5,11 +5,15 @@ yanked = "deny"
 # 时间格式化与 IANA 时区，没有替代品的迁移不阻塞 CI；每季度复查一次迁移到维护中的库。
 # zip 2.6.1 的两个漏洞（-0545 / -0548）在 registry 代理上还没有修复版本；
 # 本仓 zip 只解用户自己上传的技能/插件包（不是不可信第三方归档），先接受并跟踪。
+# curve25519-dalek 4.1.3 的 RUSTSEC-2026-0620 只影响 AVX-512 backend（本仓未启用，
+# 且当前没有 fixed release）；curve 只经 async-nats -> nkeys -> ed25519-dalek 用于
+# NATS 客户端身份，不处理不可信签名输入。等上游发版后移除。
 ignore = [
   "RUSTSEC-2026-0543",
   "RUSTSEC-2026-0545",
   "RUSTSEC-2026-0548",
   "RUSTSEC-2026-0555",
+  "RUSTSEC-2026-0620",
 ]
 
 [licenses]
