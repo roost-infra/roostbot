@@ -34,11 +34,19 @@
   ],
   "providers": {
     "local": {
+      "display_name": "Local",
+      "access_type": "local",
+      "byok_eligible": false,
       "base_url": "http://localhost:0",
       "api_key_env": "ROOSTBOT_LOCAL_API_KEY"
     },
     "deepseek": {
+      "display_name": "DeepSeek",
+      "access_type": "api_key",
+      "byok_eligible": true,
+      "brand_key": "deepseek",
       "base_url": "https://api.deepseek.com/v1",
+      "client_base_url": "https://api.deepseek.com/v1",
       "api_key_env": "ROOSTBOT_DEEPSEEK_API_KEY"
     }
   }

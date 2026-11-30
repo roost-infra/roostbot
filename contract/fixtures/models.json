@@ -1,5 +1,5 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/api/model.ts 的 ModelsResponse + components/model/* 实际读取的字段），不是从后端生成。只列选择器真正读的键；compaction_profiles / search_providers / provider_catalog / key_candidates 本部署没有概念，诚实给空值——形状上仍必须是对象/数组。",
+  "$comment": "前端期望形状（手写自 apps/web/src/api/model.ts 的 ModelsResponse + components/model/* 实际读取的字段），不是从后端生成。只列选择器/接入页真正读的键；compaction_profiles / search_providers 本部署没有概念，诚实给空值；provider_catalog / key_candidates 由 models.json 的 providers 段生成（类型见 components/model/types.ts）。",
   "endpoint": "GET /api/v1/models",
   "source": "apps/web/src/api/model.ts::ModelsResponse, hooks/useAllModels.ts, hooks/useFilteredModels.ts, components/model/ModelSelector.tsx",
   "required": {
@@ -20,7 +20,15 @@
     },
     "compaction_profiles": {},
     "search_providers": {},
-    "provider_catalog": [],
+    "provider_catalog": [
+      {
+        "provider": "local",
+        "display_name": "Local",
+        "access_type": "local",
+        "brand_key": "local",
+        "byok_eligible": false
+      }
+    ],
     "key_candidates": {}
   },
   "optional": {
