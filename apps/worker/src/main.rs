@@ -1156,7 +1156,7 @@ mod tests {
         let now = chrono::Utc::now();
         let first = (billing_retry_at(1) - now).num_seconds();
         let later = (billing_retry_at(3) - now).num_seconds();
-        assert!(first >= 5 && first <= 10, "第一次退避应在 5–10s：{first}");
+        assert!((5..=10).contains(&first), "第一次退避应在 5–10s：{first}");
         assert!(later > first, "退避必须增长：{first} -> {later}");
         let capped = (billing_retry_at(100) - now).num_seconds();
         assert!(
