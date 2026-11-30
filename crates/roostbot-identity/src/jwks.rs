@@ -188,20 +188,28 @@ impl JwksCache {
     }
 
     /// 单飞拉取：同一时刻只有一个请求打上游，其余等锁后复用结果。
+    ///
+    /// `min_refresh` 也用于**失败退避**：上游挂掉且没有缓存时，退避窗口内的
+    /// 请求直接失败，不再逐个等 5s 超时，避免把登录阻塞放大成上游 DDoS。
     async fn load(&self, force: bool) -> Result<Arc<Vec<VerificationKey>>, JwksError> {
         let mut refresh = self.refresh.lock().await;
         let cached = self.state.read().await.clone();
 
-        if force {
-            if let Some(last) = refresh.last_attempt {
-                if last.elapsed() < self.min_refresh {
-                    if let Some(cached) = cached {
-                        return Ok(cached.keys);
-                    }
-                }
+        if !force {
+            if let Some(cached) = cached.as_ref().filter(|cached| self.is_fresh(cached)) {
+                return Ok(cached.keys.clone());
             }
-        } else if let Some(cached) = cached.as_ref().filter(|cached| self.is_fresh(cached)) {
-            return Ok(cached.keys.clone());
+        }
+        if let Some(last) = refresh.last_attempt {
+            if last.elapsed() < self.min_refresh {
+                return match cached {
+                    Some(cached) => Ok(cached.keys),
+                    None => Err(JwksError::Upstream(format!(
+                        "JWKS 拉取退避中（{}s 内不重试）",
+                        self.min_refresh.as_secs()
+                    ))),
+                };
+            }
         }
 
         refresh.last_attempt = Some(Instant::now());
@@ -479,6 +487,33 @@ mod tests {
             cache.keys().await.expect("失败时沿用缓存").len(),
             2,
             "上游失败不应把已缓存的公钥丢掉"
+        );
+    }
+    #[tokio::test]
+    async fn backs_off_after_failed_fetch_without_cache() {
+        struct AlwaysFailing {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl super::JwksFetcher for AlwaysFailing {
+            async fn fetch(&self) -> Result<JwkSet, JwksError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(JwksError::Upstream("模拟 500".to_owned()))
+            }
+        }
+
+        let fetcher = Arc::new(AlwaysFailing {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cache = JwksCache::new(fetcher.clone(), Duration::from_secs(300));
+
+        assert!(cache.keys().await.is_err(), "没有缓存时拉取失败");
+        assert!(cache.keys().await.is_err(), "退避窗口内直接失败");
+        assert_eq!(
+            fetcher.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "退避窗口内不应重复打上游"
         );
     }
 }

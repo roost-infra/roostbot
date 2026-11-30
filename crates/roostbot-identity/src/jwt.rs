@@ -84,19 +84,17 @@ impl JwtVerifier {
             return Err(JwtError::UnsupportedAlgorithm(format!("{alg:?}")));
         }
 
-        let keys = self
-            .jwks
-            .keys()
-            .await
-            .map_err(|err| JwtError::Invalid(err.to_string()))?;
+        let keys = self.jwks.keys().await.map_err(|err| {
+            tracing::warn!(error = %err, "JWKS 不可用，无法校验 Bearer");
+            JwtError::Invalid(err.to_string())
+        })?;
         let mut key = find_key(&keys, &header).cloned();
         if key.is_none() {
             // 未知 kid 可能是刚轮换的公钥：强制刷新一次（受节流）再试。
-            let refreshed = self
-                .jwks
-                .refresh()
-                .await
-                .map_err(|err| JwtError::Invalid(err.to_string()))?;
+            let refreshed = self.jwks.refresh().await.map_err(|err| {
+                tracing::warn!(error = %err, "JWKS 不可用，无法校验 Bearer");
+                JwtError::Invalid(err.to_string())
+            })?;
             key = find_key(&refreshed, &header).cloned();
         }
         let Some(key) = key else {
