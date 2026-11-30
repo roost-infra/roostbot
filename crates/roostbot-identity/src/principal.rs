@@ -51,8 +51,9 @@ impl IntoResponse for AuthError {
 
 /// 当前请求的主体。
 ///
-/// `org_id` / `roles` 来自 JWT 自定义 claim（Supabase Auth Hook / `app_metadata`）。
-/// 未配置 org 时是 `None`：OSS / 单用户部署行为不变，按 `user_id` 隔离。
+/// `org_id` / `roles` 来自 JWT 自定义 claim（顶层，或 Supabase 服务端可写的
+/// `app_metadata`；不读用户可写的 `user_metadata`）。未配置 org 时是 `None`：
+/// OSS / 单用户部署行为不变，按 `user_id` 隔离。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub user_id: String,
@@ -121,7 +122,9 @@ fn dev_anonymous() -> Option<Principal> {
 ///
 /// 保留 #258 之前的既有语义（契约测试断言 `user-alice-token` 这类 id）。
 fn placeholder_principal(token: &str) -> Principal {
-    let prefix = &token[..token.len().min(12)];
+    // `get` 而不是切片：即使拿到非 ASCII 字节也不会 panic（HeaderValue 通常
+    // 已挡住，但占位路径不该有 panic 面）。ASCII 下与旧实现逐字一致。
+    let prefix = token.get(..token.len().min(12)).unwrap_or(token);
     Principal::new(format!("user-{prefix}"))
 }
 
@@ -137,7 +140,8 @@ async fn principal_from_token(token: &str) -> Result<Principal, AuthError> {
             }
         },
         AuthMode::Misconfigured(reason) => {
-            tracing::error!(reason = %reason, "鉴权未配置，拒绝 Bearer");
+            // 初始化时已经 error 过一次，这里不再逐请求刷日志。
+            tracing::debug!(reason = %reason, "鉴权未配置，拒绝 Bearer");
             Err(AuthError::Invalid("服务端鉴权未配置".to_owned()))
         }
     }

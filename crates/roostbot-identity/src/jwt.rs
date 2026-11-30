@@ -2,8 +2,11 @@
 //!
 //! 校验链：`kid` → JWKS 公钥（RS256 / ES256）→ 签名 → `iss` / `aud` / `exp` / `sub`。
 //! `org_id` 与 `roles` 取自 Supabase 自定义 claim：优先顶层字段，其次
-//! `app_metadata` / `user_metadata`。这是 dsalpa 的 Supabase 形状；Console
-//! resolve-user 的兜底解析在 #230 的 Console client 接进来后补（见 PR 说明）。
+//! `app_metadata`。**不读 `user_metadata`**——Supabase 里普通用户可自行修改
+//! `user_metadata`，拿它做角色/租户等于让用户自封权限。
+//!
+//! 这是 dsalpa 的 Supabase 形状；Console resolve-user 的兜底解析在 #230 的
+//! Console client 接进来后补（见 PR 说明）。
 
 use std::sync::Arc;
 #[cfg(test)]
@@ -110,7 +113,7 @@ impl JwtVerifier {
         validation.set_audience(&[self.config.audience.as_str()]);
         let data = decode::<RawClaims>(token, &key.key, &validation)
             .map_err(|err| JwtError::Invalid(err.to_string()))?;
-        claims_of(data.claims)
+        claims_of(&data.claims)
     }
 }
 
@@ -134,10 +137,9 @@ struct RawClaims {
     org_id: Option<String>,
     #[serde(default)]
     roles: Option<Roles>,
+    /// Supabase 服务端可写、用户不可写的自定义 claim 容器。
     #[serde(default)]
     app_metadata: Option<Value>,
-    #[serde(default)]
-    user_metadata: Option<Value>,
 }
 
 /// `roles` 既可能是数组也可能是单个字符串（Console / Auth Hook 两种写法都见过）。
@@ -157,15 +159,15 @@ impl Roles {
     }
 }
 
-fn claims_of(claims: RawClaims) -> Result<VerifiedClaims, JwtError> {
+fn claims_of(claims: &RawClaims) -> Result<VerifiedClaims, JwtError> {
     let user_id = claims.sub.trim();
     if user_id.is_empty() {
         return Err(JwtError::Invalid("sub 为空".to_owned()));
     }
     Ok(VerifiedClaims {
         user_id: user_id.to_owned(),
-        org_id: resolve_org(&claims),
-        roles: resolve_roles(&claims),
+        org_id: resolve_org(claims),
+        roles: resolve_roles(claims),
     })
 }
 
@@ -175,7 +177,6 @@ fn resolve_org(claims: &RawClaims) -> Option<String> {
         .as_deref()
         .and_then(trim_non_empty)
         .or_else(|| metadata_string(claims.app_metadata.as_ref(), "org_id"))
-        .or_else(|| metadata_string(claims.user_metadata.as_ref(), "org_id"))
 }
 
 fn resolve_roles(claims: &RawClaims) -> Vec<String> {
@@ -186,9 +187,6 @@ fn resolve_roles(claims: &RawClaims) -> Vec<String> {
         .unwrap_or_default();
     if roles.is_empty() {
         roles = metadata_roles(claims.app_metadata.as_ref());
-    }
-    if roles.is_empty() {
-        roles = metadata_roles(claims.user_metadata.as_ref());
     }
     dedup_roles(roles)
 }
@@ -219,7 +217,11 @@ fn metadata_roles(metadata: Option<&Value>) -> Vec<String> {
 
 fn trim_non_empty(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 /// 去空白、去重且保留首次出现顺序：角色集合的顺序在日志与测试里要稳定。
@@ -262,6 +264,7 @@ mod tests {
 
     const RS256_BASE: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMCwib3JnX2lkIjoib3JnLTEiLCJyb2xlcyI6WyJvd25lciIsIm1lbWJlciJdfQ.CkLc8j6JUE8ti56o2n4pDYr94auFZonLCOKB_yaB7JwhND5fNFUsqGoQZN2bAVvmLwyzCqP00yTtPxQw5VY9vE0gwVkHM9pXfhcjf33Q_ruMgPq1qEs6l33vEXPGZGY3Mtmq7nFi7jRJCQsVjTvDYOk06rTOjcX6Ilsbp1XGvoZMglsZFDEj5OmuENIXSWvjyissDTjWUEfA0XxCvbVleAuV_vSax3bE0yWMsLFEpWenD6V7Hv1gYSck6Auj2dBPAF8XT7EdTiGOL4ckRw9RQpmhZNQSuMistVq0k5iHSas4ziqFxd-7i1x0LT0YYYxEFXf0v4s_78w23r1IJ5Do_A";
     const ES256_BASE: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QtZWMta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.PFz6VtrC1GTfkYVKyufUlOCVpG_fPCTg9KVXxnT1iZRYtFYVHPxgrvQ_6BSZuJ_lo7IK5FB3nQVwH3ZPSjRt4w";
+    const USER_METADATA: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMCwidXNlcl9tZXRhZGF0YSI6eyJvcmdfaWQiOiJvcmctZXZpbCIsInJvbGVzIjpbImFkbWluIl19fQ.X_yPpuGKPqpY9wB3ECFJFx0z_1pSpVxhkJtMtwRgdkzd0rY_P5NZJGrdSi9OKmteeCDGWoIO2usRHxxOEiqEFiskq0ZN9Oja89quDsGsP4y2d6ONbjIFABC_P45pKSXiEiGsJDIaidBJXA72A84X-W6Vn0H_bUEmHAY_T67FlijrFmJojbEgUCUI2Npw2sVv2C9zeuakiE49axOOMyUrz9h7w9WCuT6SyVjJr_ZnPvekyw1i9mz16Mp-lcmZMPLsKWdUo3ZwjvGsywN1KTkU22hCVJjDOYTodsrS2zOn8yLdo6xZUmVge9O0KFeVD2ILiOaAwD4ibA10EGgZsfYJnQ";
     const APP_METADATA: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6ImF1dGhlbnRpY2F0ZWQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMCwiYXBwX21ldGFkYXRhIjp7Im9yZ19pZCI6Im9yZy1tZXRhIiwicm9sZXMiOiJhZG1pbiJ9fQ.dV0acCtj2Qql5Je7zBNKpw6c_MzIiWgLmH5yadtHqQMJCEn6LjwKMAG7VBwXP4aCypJ9HxaX0S01OfkCa2yCNL7uRdc78FLIZyzH6EJeo6mjPwJ75yPh894c9skzgBo0DESeMRzzJCY_BJsSQP2896zwmjEhFT1x7RNny3kiLV2s0qvncI2ckIjNmW0oPCTCOI7siatohsTO9hNNtM8-iochqYIMet3a4MVUK1zFseEq28gPI6i06ZZizjPu_6sfgDQIBE8RkUfMAMVsjoSxZSFCzFvov0aGWbt8rD1Rii0m__OC5gFbmjmLKr_D2eTLBib6Jp4fgddsGFg_J01X6g";
     const WRONG_AUD: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL3Byb2plY3Quc3VwYWJhc2UuY28vYXV0aC92MSIsImF1ZCI6Im90aGVyLXNlcnZpY2UiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.olRg5CTXwMs-yYCq49k-BUuBkNAv573eLchZXhUbyWpWuei-jJnrfEbILTTHkqmkwMA9FFGnlzPi0zWTmWmb2Q1xujwhRFQ2q_GwvPRIgP5RfYgzKhGo1n5BMSY4fV620rDnb0X0T-nE8VunV-TxjysaVmgyrv52xv_cC1bNy3LwAR3j0VKEmFefDvwWi0mQz1kQaOP80ZlEZJTYsSLclALeU4Xob6nERvFf8f7018xTVLvwC1vjUgVCvEQgHMFf36RrmjSkYdvi9UUg1yyb3a1El3rNZXwTutRl-8TKgafmgAeHmFPkkkluI4e2iJDcn-ODTiorkYI7J5G2pjYdTA";
     const WRONG_ISS: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJodHRwczovL2V2aWwuZXhhbXBsZS9hdXRoL3YxIiwiYXVkIjoiYXV0aGVudGljYXRlZCIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.BILcX3X00Qoq-JkufNTcO1F9Bfw7o41RBphN7b0kS0HV8f9Nyl5Vu1OcSXQQRdqN1-o1IyzWxeGlp5jqym2s7E23MXL4i7rHTZIoT0dSkSeEmxRorIRLRtB0t2PoC2Y0919Bm0YIBNdDBjYclAjDjinceG7q-DMjuqWivciwxorqnb04CbOLLZYuK8mPoMPKKaeJ6Sxd2NbiZNFW1KWcN76vcBK8_gdOJ_bIMn_b01UdaAH23KKg1CRqtX7XZpcketlK8eZjbkETOJDmrKEiTmkd_Vhdk3EWkfZqN70kogaI9wteezGa9Y5gzt1hSfRr7LtabLElasxzOVjXXbvQag";
@@ -286,7 +289,7 @@ mod tests {
         })
     }
 
-    fn jwks(keys: Vec<Value>) -> JwkSet {
+    fn jwks(keys: &[Value]) -> JwkSet {
         serde_json::from_value(json!({ "keys": keys })).expect("测试 JWKS JSON 合法")
     }
 
@@ -297,18 +300,18 @@ mod tests {
         )
     }
 
-    fn verifier(keys: Vec<Value>) -> (JwtVerifier, Arc<StaticJwksFetcher>) {
+    fn verifier(keys: &[Value]) -> (JwtVerifier, Arc<StaticJwksFetcher>) {
         let fetcher = Arc::new(StaticJwksFetcher::new(jwks(keys)));
         (JwtVerifier::new(config(), fetcher.clone()), fetcher)
     }
 
     #[tokio::test]
     async fn verifies_rs256_and_extracts_tenant_claims() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
 
-        let verified = verifier.verify(RS256_BASE).await.expect("合法令牌");
+        let claims = verifier.verify(RS256_BASE).await.expect("合法令牌");
         assert_eq!(
-            verified,
+            claims,
             VerifiedClaims {
                 user_id: "user-1".to_owned(),
                 org_id: Some("org-1".to_owned()),
@@ -319,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn verifies_es256() {
-        let (verifier, _) = verifier(vec![ec_jwk("test-ec-key-1")]);
+        let (verifier, _) = verifier(&[ec_jwk("test-ec-key-1")]);
 
         assert_eq!(
             verifier
@@ -333,16 +336,26 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_claims_fall_back_to_app_metadata() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
 
-        let verified = verifier.verify(APP_METADATA).await.expect("合法令牌");
-        assert_eq!(verified.org_id.as_deref(), Some("org-meta"));
-        assert_eq!(verified.roles, ["admin"]);
+        let claims = verifier.verify(APP_METADATA).await.expect("合法令牌");
+        assert_eq!(claims.org_id.as_deref(), Some("org-meta"));
+        assert_eq!(claims.roles, ["admin"]);
+    }
+
+    #[tokio::test]
+    async fn ignores_user_metadata_for_tenant_claims() {
+        // Supabase 的 user_metadata 是用户可写的；不能拿它做 org/角色来源。
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
+
+        let claims = verifier.verify(USER_METADATA).await.expect("合法令牌");
+        assert_eq!(claims.org_id, None, "user_metadata.org_id 不可信");
+        assert!(claims.roles.is_empty(), "user_metadata.roles 不可信");
     }
 
     #[tokio::test]
     async fn rejects_wrong_audience() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
         assert!(
             verifier.verify(WRONG_AUD).await.is_err(),
             "aud 不符必须 401"
@@ -351,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_wrong_issuer() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
         assert!(
             verifier.verify(WRONG_ISS).await.is_err(),
             "iss 不符必须 401"
@@ -360,13 +373,13 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_expired_token() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
         assert!(verifier.verify(EXPIRED).await.is_err(), "过期必须 401");
     }
 
     #[tokio::test]
     async fn honours_clock_leeway() {
-        let fetcher = Arc::new(StaticJwksFetcher::new(jwks(vec![rsa_jwk(
+        let fetcher = Arc::new(StaticJwksFetcher::new(jwks(&[rsa_jwk(
             "test-key-1",
             RSA_1_N,
         )])));
@@ -389,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_symmetric_algorithm_confusion() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
         let err = verifier
             .verify(HS256_CONFUSION)
             .await
@@ -399,7 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn refreshes_jwks_for_unknown_kid() {
-        let fetcher = Arc::new(StaticJwksFetcher::new(jwks(vec![rsa_jwk(
+        let fetcher = Arc::new(StaticJwksFetcher::new(jwks(&[rsa_jwk(
             "test-key-1",
             RSA_1_N,
         )])));
@@ -407,7 +420,7 @@ mod tests {
 
         assert!(verifier.verify(KEY_2).await.is_err(), "旧密钥集没有 kid 2");
 
-        fetcher.replace(jwks(vec![
+        fetcher.replace(jwks(&[
             rsa_jwk("test-key-1", RSA_1_N),
             rsa_jwk("test-key-2", RSA_2_N),
         ]));
@@ -421,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_revokes_old_key_and_accepts_new_key() {
-        let fetcher = Arc::new(StaticJwksFetcher::new(jwks(vec![rsa_jwk(
+        let fetcher = Arc::new(StaticJwksFetcher::new(jwks(&[rsa_jwk(
             "test-key-1",
             RSA_1_N,
         )])));
@@ -434,7 +447,7 @@ mod tests {
             .await
             .expect("轮换前旧 key 可用");
 
-        fetcher.replace(jwks(vec![rsa_jwk("test-key-2", RSA_2_N)]));
+        fetcher.replace(jwks(&[rsa_jwk("test-key-2", RSA_2_N)]));
         assert!(
             verifier.verify(RS256_BASE).await.is_err(),
             "轮换后旧 key 必须失效"
@@ -444,14 +457,14 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unknown_kid() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
         let err = verifier.verify(KEY_2).await.expect_err("未知 kid 必须拒绝");
         assert!(matches!(err, JwtError::UnknownKey(_)), "{err}");
     }
 
     #[tokio::test]
     async fn rejects_malformed_token() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
         let err = verifier
             .verify("not-a-jwt")
             .await
@@ -461,7 +474,7 @@ mod tests {
 
     #[tokio::test]
     async fn requires_exp_iss_aud_sub() {
-        let (verifier, _) = verifier(vec![rsa_jwk("test-key-1", RSA_1_N)]);
+        let (verifier, _) = verifier(&[rsa_jwk("test-key-1", RSA_1_N)]);
         assert!(
             verifier.verify(MISSING_EXP).await.is_err(),
             "缺 exp 必须 401"

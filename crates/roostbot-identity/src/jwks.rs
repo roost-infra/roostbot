@@ -24,7 +24,7 @@ use tokio::sync::{Mutex, RwLock};
 /// 避免恶意/故障上游把内存打满。
 const MAX_JWKS_BYTES: usize = 256 * 1024;
 
-/// 两次**强制**刷新之间的最小间隔（未知 kid 触发）。TTL 到期刷新不受它限制。
+/// 强制刷新（未知 kid）与失败重试的最小间隔；TTL 到期后的正常刷新不受它限制。
 const DEFAULT_MIN_REFRESH: Duration = Duration::from_secs(10);
 
 /// 单次 JWKS 拉取超时：认证在请求关键路径上，不能让上游拖住整个 API。
@@ -91,10 +91,10 @@ impl JwksFetcher for HttpJwksFetcher {
         if !status.is_success() {
             return Err(JwksError::Upstream(format!("JWKS 端点返回 HTTP {status}")));
         }
-        if let Some(len) = response.content_length() {
-            if len > MAX_JWKS_BYTES as u64 {
-                return Err(JwksError::Invalid(format!("JWKS 响应过大：{len} bytes")));
-            }
+        if let Some(len) = response.content_length()
+            && len > MAX_JWKS_BYTES as u64
+        {
+            return Err(JwksError::Invalid(format!("JWKS 响应过大：{len} bytes")));
         }
         let body = response
             .bytes()
@@ -140,7 +140,10 @@ pub(crate) struct JwksCache {
 
 #[derive(Default)]
 struct RefreshState {
+    /// 最近一次真正打上游的时间（成功/失败都算），用于未知 kid 的节流。
     last_attempt: Option<Instant>,
+    /// 最近一次失败时间，只用于"失败退避"；成功会清零。
+    last_failure: Option<Instant>,
 }
 
 impl JwksCache {
@@ -199,22 +202,30 @@ impl JwksCache {
             if let Some(cached) = cached.as_ref().filter(|cached| self.is_fresh(cached)) {
                 return Ok(cached.keys.clone());
             }
-        }
-        if let Some(last) = refresh.last_attempt {
-            if last.elapsed() < self.min_refresh {
+            // 缓存过期后允许正常刷新；但如果上一次刷新**失败**，退避窗口内
+            // 直接复用旧公钥（或失败），不逐个请求等上游超时。
+            if let Some(failed_at) = refresh.last_failure
+                && failed_at.elapsed() < self.min_refresh
+            {
                 return match cached {
                     Some(cached) => Ok(cached.keys),
-                    None => Err(JwksError::Upstream(format!(
-                        "JWKS 拉取退避中（{}s 内不重试）",
-                        self.min_refresh.as_secs()
-                    ))),
+                    None => Err(self.backoff_error()),
                 };
             }
+        } else if let Some(last) = refresh.last_attempt
+            // 未知 kid 的强制刷新按"最近一次尝试"节流：成功或失败都算。
+            && last.elapsed() < self.min_refresh
+        {
+            return match cached {
+                Some(cached) => Ok(cached.keys),
+                None => Err(self.backoff_error()),
+            };
         }
 
         refresh.last_attempt = Some(Instant::now());
         match self.fetcher.fetch().await {
             Ok(set) => {
+                refresh.last_failure = None;
                 let keys = verification_keys(&set);
                 if keys.is_empty() {
                     tracing::warn!("JWKS 中没有可用的 RS256/ES256 验签公钥");
@@ -227,17 +238,24 @@ impl JwksCache {
                 *self.state.write().await = Some(cached);
                 Ok(keys)
             }
-            Err(err) => match cached {
-                Some(cached) => {
+            Err(err) => {
+                refresh.last_failure = Some(Instant::now());
+                if let Some(cached) = cached {
                     tracing::warn!(error = %err, "JWKS 拉取失败，沿用上一次缓存的公钥");
                     Ok(cached.keys)
-                }
-                None => {
+                } else {
                     tracing::warn!(error = %err, "JWKS 拉取失败且没有缓存");
                     Err(err)
                 }
-            },
+            }
         }
+    }
+
+    fn backoff_error(&self) -> JwksError {
+        JwksError::Upstream(format!(
+            "JWKS 拉取退避中（{}s 内不重试）",
+            self.min_refresh.as_secs()
+        ))
     }
 }
 
@@ -253,13 +271,12 @@ fn verification_key(jwk: &Jwk) -> Option<VerificationKey> {
     ) {
         return None;
     }
-    if let Some(operations) = &jwk.common.key_operations {
-        if !operations
+    if let Some(operations) = &jwk.common.key_operations
+        && !operations
             .iter()
             .any(|operation| matches!(operation, KeyOperations::Verify))
-        {
-            return None;
-        }
+    {
+        return None;
     }
     let alg = jwk_algorithm(jwk)?;
     if !matches!(alg, Algorithm::RS256 | Algorithm::ES256) {
