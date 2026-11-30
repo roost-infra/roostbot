@@ -699,9 +699,7 @@ mod preference_tests {
     #[tokio::test]
     async fn managed_user_data_counts_are_stored_but_not_echoed() {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: "user-alice".to_owned(),
-        };
+        let principal = Principal::new("user-alice");
 
         // 空数据也写一份 0:0 计数（覆盖"以前有、现在删空"的旧值）。
         let Json(saved) = put_preferences(
