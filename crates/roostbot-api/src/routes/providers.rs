@@ -22,10 +22,11 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::{Principal, plan_tier};
+use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
+use crate::tier::plan_tier;
 
 pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/providers/{provider}/models", || {
@@ -80,7 +81,7 @@ pub async fn list_models(
     principal: Principal,
     AxumPath(provider): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let tier = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let tier = plan_tier(&state, &principal).await;
     Ok(Json(provider_models(&state, &provider, tier, false)?))
 }
 
@@ -90,7 +91,7 @@ pub async fn list_available_models(
     principal: Principal,
     AxumPath(provider): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let tier = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let tier = plan_tier(&state, &principal).await;
     Ok(Json(provider_models(&state, &provider, tier, true)?))
 }
 

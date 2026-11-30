@@ -48,6 +48,7 @@ use crate::mcp_surface::{BuiltinMcpCatalog, McpOAuthConfig};
 use crate::runs::RunHub;
 use crate::sec_fetch::{HttpSecFetcher, SecFetcher};
 use crate::secrets::{SecretBox, V2SecretBox, VAULT_KEY_ENV};
+use crate::tier::TierCache;
 
 /// 默认沙箱 provider：按环境配置构造注册表；配置坏掉时退回 docker。
 ///
@@ -328,6 +329,9 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
+    /// Console `access_tier` 的进程内缓存（#234）。过期 / 未命中时
+    /// [`crate::tier::plan_tier`] 降级到本地 `users.plan_tier`。
+    pub tiers: Arc<TierCache>,
     /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
     pub sec_fetcher: Arc<dyn SecFetcher>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
@@ -958,6 +962,7 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
+            tiers: Arc::new(TierCache::new()),
             sec_fetcher: self
                 .sec_fetcher
                 .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),

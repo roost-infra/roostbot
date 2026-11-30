@@ -1585,7 +1585,7 @@ impl<'a> ComputerService<'a> {
         user_id: &str,
         extra: usize,
     ) -> Result<(), ComputerError> {
-        let plan_tier = self.plan_tier(user_id).await;
+        let plan_tier = crate::tier::plan_tier_for_user(self.state, user_id).await;
         let limit = always_on_quota(plan_tier);
         let used = self.store().count_always_on(user_id).await?;
         if used.saturating_add(extra) > limit {
@@ -1596,17 +1596,6 @@ impl<'a> ComputerService<'a> {
             });
         }
         Ok(())
-    }
-
-    async fn plan_tier(&self, user_id: &str) -> u32 {
-        match self.state.stores.user.get(user_id).await {
-            Ok(Some(user)) => user.plan_tier,
-            Ok(None) => 0,
-            Err(error) => {
-                tracing::warn!(%error, %user_id, "套餐等级读取失败，按 tier 0 处理");
-                0
-            }
-        }
     }
 
     /// 列表上的磁盘读数。缓存 30 秒；过期了先交旧值（标 stale）并在后台刷新，

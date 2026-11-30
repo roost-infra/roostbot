@@ -99,15 +99,17 @@ async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiErro
     let preferences = state.stores.user.get_preferences(&user.id).await?;
     let has_api_key = !state.stores.user.list_api_keys(&user.id).await?.is_empty();
     let has_oauth_token = has_oauth_connection(state, &user.id).await?;
+    // Console `access_tier` 是真相；缓存未命中 / 过期时回退本地档位（#234）。
+    let plan_tier = crate::tier::plan_tier_for_user(state, &user.id).await;
     Ok(json!({
         "id": user.id,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
-        "plan_tier": user.plan_tier,
+        "plan_tier": plan_tier,
         // 前端 Setup 门禁读这两个字段：本部署自带密钥 → 不需要用户再配 key；
-        // `access_tier` 是我们单一档位（plan_tier）对外的等价表示。
+        // `access_tier` 与模型锁定使用同一个档位来源。
         "deployment_serves": state.catalog.deployment_serves(),
-        "access_tier": user.plan_tier,
+        "access_tier": plan_tier,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
         // dsalpha `User` 的必填标识与别名。

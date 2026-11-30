@@ -38,11 +38,12 @@ use roostbot_tools::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::{Principal, plan_tier};
+use crate::auth::Principal;
 use crate::computers::{ComputerService, CreateComputer, always_on_quota};
 use crate::error::ApiError;
 use crate::skills_fs::SkillFs;
 use crate::state::AppState;
+use crate::tier::plan_tier;
 use crate::workspace_names::{
     HOME_DIR_NAME, WorkspaceNameError, checked_workspace_name, dir_name_key, workspace_folder_name,
 };
@@ -1051,7 +1052,7 @@ pub async fn workspace_quota(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let plan = plan_tier(&state, &principal).await;
     let used = state
         .stores
         .computers

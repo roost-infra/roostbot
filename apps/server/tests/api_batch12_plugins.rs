@@ -1525,6 +1525,53 @@ async fn billing_forwards_the_console_response_verbatim() {
     );
 }
 
+/// #234：validate 形状映射成前端 `RoostBilling` 字段，原字段保留；
+/// 同时把 `access_tier` 写进进程内缓存（模型锁定用）。
+#[tokio::test]
+async fn billing_maps_validate_to_plan_usage_fields() {
+    const UPSTREAM: &str = r#"{
+        "access_tier": 2,
+        "plan_display_name": "dsalpha_pro",
+        "scopes": ["workspace:always_on"],
+        "quota": {
+            "allowed": true,
+            "remaining_credits": 1234.5,
+            "credit_limit": 38000,
+            "used_credits": 100.5
+        }
+    }"#;
+    let console = spawn_console(UPSTREAM, StatusCode::OK).await;
+    let h = Harness::with_console(Some(console.base_url.clone()));
+
+    let response = call(
+        &h.app,
+        Method::GET,
+        "/api/v1/billing/roost",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["enabled"], json!(true));
+    assert_eq!(body["available"], json!(true));
+    assert_eq!(body["plan"], json!("dsalpha_pro"));
+    assert_eq!(body["access_tier"], json!(2));
+    assert_eq!(body["remaining_credits"], json!(1234.5));
+    assert_eq!(body["credit_limit"], json!(38000));
+    assert_eq!(body["used_credits"], json!(100.5));
+    assert_eq!(body["allowed"], json!(true));
+    // 原 validate 字段仍在：旧消费方不会因为这次映射而缺字段。
+    assert_eq!(body["plan_display_name"], json!("dsalpha_pro"));
+    assert_eq!(body["quota"]["allowed"], json!(true));
+
+    assert_eq!(
+        h.state.tiers.get(&h.user),
+        Some(2),
+        "validate 的 access_tier 必须写进缓存"
+    );
+}
+
 #[tokio::test]
 async fn billing_passes_upstream_errors_through() {
     let console = spawn_console(r#"{"detail":"token expired"}"#, StatusCode::UNAUTHORIZED).await;
