@@ -392,7 +392,11 @@ mod tests {
                 .is_err()
         );
 
-        config.leeway_secs = 2_000_000_000;
+        // jsonwebtoken 内部是 `now - leeway`：固定大值会在未来下溢（且
+        // AuthConfig 的 env 校验只允许 <= 600s）。这里按当前时钟取"刚好
+        // 覆盖 2001 年过期"的容差，测试不依赖运行时间。
+        let now = jsonwebtoken::get_current_timestamp();
+        config.leeway_secs = now - 1_000_000_000 + 100;
         let verifier = JwtVerifier::new(config, fetcher);
         assert!(
             verifier.verify(EXPIRED).await.is_ok(),
