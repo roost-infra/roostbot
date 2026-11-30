@@ -27,7 +27,7 @@
 //! 默认镜像没有）。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ use roostbot_policy::SandboxPolicy;
 use roostbot_store::SnapshotToolDraft;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+use tokio::sync::OnceCell;
 
 /// 一次请求写文件 + 轮询回复的总超时（工具调用；发现用更短的）。
 pub const BRIDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -265,7 +266,7 @@ pub struct SandboxStdioBridge {
     exec: Arc<dyn ExecServer>,
     base: String,
     seq: AtomicU64,
-    init_sent: AtomicBool,
+    initialized: OnceCell<()>,
 }
 
 impl std::fmt::Debug for SandboxStdioBridge {
@@ -349,7 +350,7 @@ impl SandboxStdioBridge {
             exec: Arc::clone(&sandbox.exec),
             base,
             seq: AtomicU64::new(0),
-            init_sent: AtomicBool::new(false),
+            initialized: OnceCell::new(),
         })
     }
 
@@ -487,46 +488,35 @@ impl SandboxStdioBridge {
     /// 同 [`Self::tools_list`]，但首次 `initialize` 用更长的 `startup` 超时。
     ///
     /// `uvx` / `npx` 首次启动要下载依赖，比本机进程慢得多；`startup` 只作用于
-    /// 第一次握手。**失败会清掉"已初始化"标记**，下一回合重新握手——否则一次
-    /// 超时会让这条桥永远跳过 `initialize`，之后一直拿不到工具。
+    /// 初始化握手，成功后不再使用。**失败不标记为已初始化**，后续调用可以重试。
     pub async fn tools_list_with_startup(
         &self,
         timeout: Duration,
         startup: Duration,
     ) -> Result<Vec<SnapshotToolDraft>, BridgeError> {
-        if !self.init_sent.swap(true, Ordering::SeqCst) {
-            let init = match self
-                .request(
-                    json!({
-                        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2025-06-18",
-                            "capabilities": {},
-                            "clientInfo": {"name": "roostbot-sidecar", "version": "1.0.0"}
-                        }
-                    }),
-                    startup,
-                )
-                .await
-            {
-                Ok(init) => init,
-                Err(error) => {
-                    self.init_sent.store(false, Ordering::SeqCst);
-                    return Err(error);
+        // 并发发现共享一次成功的握手；失败时 OnceCell 保持为空，可以重试。
+        self.initialized
+            .get_or_try_init(|| async {
+                let init = self
+                    .request(
+                        json!({
+                            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {},
+                                "clientInfo": {"name": "roostbot-sidecar", "version": "1.0.0"}
+                            }
+                        }),
+                        startup,
+                    )
+                    .await?;
+                if init.get("error").is_some() {
+                    return Err(BridgeError::Rpc(init.to_string()));
                 }
-            };
-            if init.get("error").is_some() {
-                self.init_sent.store(false, Ordering::SeqCst);
-                return Err(BridgeError::Rpc(init.to_string()));
-            }
-            if let Err(error) = self
-                .notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-                .await
-            {
-                self.init_sent.store(false, Ordering::SeqCst);
-                return Err(error);
-            }
-        }
+                self.notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                    .await
+            })
+            .await?;
         let reply = self
             .request(
                 json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
@@ -823,6 +813,43 @@ for line in sys.stdin:
         }
     }
 
+    async fn stop_fake_two(bridge: &SandboxStdioBridge, daemon_pid: u32, dir: tempfile::TempDir) {
+        let server_pid = std::fs::read_to_string(dir.path().join("started.log"))
+            .expect("fake server PID")
+            .trim()
+            .parse::<u32>()
+            .expect("single fake server PID");
+        let pids = format!("{daemon_pid},{server_pid}");
+        bridge.request_stop().await;
+        // The watchdog checks stop every 500 ms. Orphaned processes can remain as zombies
+        // until reaped, so check their state rather than just their PID's existence.
+        let stopped = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let output = tokio::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pids])
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                if matches!(output.status.code(), Some(0 | 1))
+                    && output.stderr.is_empty()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .split_whitespace()
+                        .all(|state| state.starts_with('Z'))
+                {
+                    return Ok::<_, std::io::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        if !matches!(stopped, Ok(Ok(()))) {
+            let path = dir.keep();
+            panic!(
+                "could not confirm daemon and fake server exit (PIDs {pids}): {stopped:?}; stop file kept at {path:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn mcp_process_is_started_through_the_exec_server() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -941,7 +968,10 @@ for line in sys.stdin:
         r#"import json, os, sys, time
 BASE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(BASE, "started.log"), "a", encoding="utf-8") as handle:
-    handle.write("started\n")
+    handle.write(f"{os.getpid()}\n")
+retry_init = os.environ.get("ROOSTBOT_TEST_RETRY_INIT") == "1"
+init_attempts = 0
+initialized = False
 TOOLS = [
     {"name": "alpha", "description": "A" * 200,
      "inputSchema": {"type": "object", "properties": {}}},
@@ -958,13 +988,24 @@ for line in sys.stdin:
     method = message.get("method")
     request_id = message.get("id")
     if method == "initialize":
+        init_attempts += 1
+        if retry_init and init_attempts != 2:
+            send({"jsonrpc": "2.0", "id": request_id,
+                  "error": {"code": -32603, "message": "unexpected initialize attempt"}})
+            continue
+        if retry_init:
+            time.sleep(0.2)
         send({"jsonrpc": "2.0", "id": request_id, "result": {
             "protocolVersion": "2025-06-18", "capabilities": {},
             "serverInfo": {"name": "fake-two"}}})
     elif method == "notifications/initialized":
-        continue
+        initialized = True
     elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
+        if initialized:
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
+        else:
+            send({"jsonrpc": "2.0", "id": request_id,
+                  "error": {"code": -32603, "message": "tools/list before handshake"}})
     elif method == "tools/call":
         params = message.get("params") or {}
         name = params.get("name")
@@ -1211,6 +1252,30 @@ for line in sys.stdin:
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_discovery_shares_successful_handshake_after_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_two.py");
+        std::fs::write(&script, fake_two_tools()).expect("write fake server");
+        let bridge = SandboxStdioBridge::start(
+            &local_sandbox(dir.path()),
+            "demo/retry",
+            "python3",
+            &[script.to_string_lossy().into_owned()],
+            &BTreeMap::from([("ROOSTBOT_TEST_RETRY_INIT".to_owned(), "1".to_owned())]),
+        )
+        .await
+        .expect("start daemon");
+        let daemon_pid = bridge.daemon_pid().await.expect("daemon PID");
+        let timeout = Duration::from_secs(5);
+        let first = bridge.tools_list(timeout).await;
+        let (left, right) = tokio::join!(bridge.tools_list(timeout), bridge.tools_list(timeout));
+        stop_fake_two(&bridge, daemon_pid, dir).await;
+        assert!(matches!(first, Err(BridgeError::Rpc(_))));
+        assert_eq!(left.expect("first concurrent discovery").len(), 3);
+        assert_eq!(right.expect("second concurrent discovery").len(), 3);
+    }
+
     /// daemon 串行处理业务请求，但在等 MCP 长调用回复期间也必须回 ping；
     /// 否则"忙"会被误判成"已退出"，健康的桥会被替换掉。
     #[tokio::test]
@@ -1235,6 +1300,7 @@ for line in sys.stdin:
             .tools_list(Duration::from_secs(5))
             .await
             .expect("tools/list");
+        let daemon_pid = bridge.daemon_pid().await.expect("daemon PID");
 
         let caller = Arc::clone(&bridge);
         let call = tokio::spawn(async move {
@@ -1243,10 +1309,13 @@ for line in sys.stdin:
                 .await
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
+        let alive = bridge.is_alive().await;
+        let result = call.await;
+        stop_fake_two(&bridge, daemon_pid, dir).await;
         assert!(
-            bridge.is_alive().await,
+            alive,
             "长调用进行中 daemon 仍必须回应 ping（不能把忙误判为死）"
         );
-        assert!(call.await.expect("join").is_ok(), "慢调用最终要回包");
+        assert!(result.expect("join").is_ok(), "慢调用最终要回包");
     }
 }
