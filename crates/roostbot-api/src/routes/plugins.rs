@@ -91,7 +91,7 @@ pub struct PluginView {
     pub readme_excerpt: Option<String>,
     /// 技能 + MCP server + subagent 的当前状态（`enabled` / `disabled`）。
     pub components: Vec<ComponentStatus>,
-    /// 整包内容指纹（issue #255）。旧行（0061 之前）是空串。
+    /// 整包内容指纹（issue #255）。旧行（0062 之前）是空串。
     pub content_hash: String,
     pub installed_at: String,
     pub updated_at: String,

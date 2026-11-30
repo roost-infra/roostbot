@@ -17,7 +17,7 @@
    `mcp.json` / `.mcp.json`。没有清单但有 `SKILL.md` 时合成一个
    `version=0.0.0` 的 bare-skills 插件（名字从文件名 / `subdir` 派生）。
 3. **组件三类**：`skill` / `mcp` / `subagent`（`agents/*.md`）。subagent 落到
-   `plugin_subagents`（迁移 0061），与另外两类一样带 `source_plugin`，
+   `plugin_subagents`（迁移 0062），与另外两类一样带 `source_plugin`，
    卸载 / 启停 / 更新按 provenance 处理。
 4. **`plugins.content_hash`**：整包规范化 sha256，更新时覆写；同版本改内容也能
    被看见。`content_hash` 不是并发令牌，只是一个内容指纹。

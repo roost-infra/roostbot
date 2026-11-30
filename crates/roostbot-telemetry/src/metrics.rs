@@ -582,6 +582,35 @@ impl Telemetry {
             inner.job_attempts.add(1, &[]);
         }
     }
+
+    // ---- #231：账单上报 / 结算 ----
+
+    /// `billing_sandbox_reports_total{outcome}`：沙箱用量上报的结果。
+    ///
+    /// `outcome` 是有限集合：`ok|retry|rejected|already_settled|error`。
+    pub fn billing_sandbox_report(&self, outcome: &str) {
+        if let Some(inner) = &self.inner {
+            inner
+                .billing_sandbox_reports
+                .add(1, &[kv("outcome", outcome)]);
+        }
+    }
+
+    /// `billing_settlements_total{outcome}`：回合 release / settle_pending 重试的结果。
+    pub fn billing_settlement(&self, outcome: &str) {
+        if let Some(inner) = &self.inner {
+            inner.billing_settlements.add(1, &[kv("outcome", outcome)]);
+        }
+    }
+
+    /// `billing_settlement_pending_age_seconds`：待结算行从落库到成功的等待时长。
+    pub fn billing_settlement_pending_age(&self, seconds: f64) {
+        if let Some(inner) = &self.inner {
+            inner
+                .billing_settlement_pending_age
+                .record(seconds.max(0.0), &[]);
+        }
+    }
 }
 
 /// `bool` label 的固定取值：Prometheus 里用字符串 `true` / `false`。
@@ -654,6 +683,10 @@ struct Instruments {
     // 第二批：队列细节
     job_claim_latency: Histogram<f64>,
     job_attempts: Counter<u64>,
+    // #231：账单上报 / 结算
+    billing_sandbox_reports: Counter<u64>,
+    billing_settlements: Counter<u64>,
+    billing_settlement_pending_age: Histogram<f64>,
 }
 
 impl Instruments {
@@ -871,11 +904,26 @@ impl Instruments {
             job_claim_latency: meter
                 .f64_histogram("job_claim_latency_seconds")
                 .with_description("job 落库到被认领的延迟")
-                .with_boundaries(long)
+                .with_boundaries(long.clone())
                 .build(),
             job_attempts: meter
                 .u64_counter("job_attempts_total")
                 .with_description("job 被认领（尝试开始）次数")
+                .build(),
+            billing_sandbox_reports: meter
+                .u64_counter("billing_sandbox_reports_total")
+                .with_description(
+                    "沙箱用量上报结果（outcome=ok|retry|rejected|already_settled|error）",
+                )
+                .build(),
+            billing_settlements: meter
+                .u64_counter("billing_settlements_total")
+                .with_description("回合结算结果（outcome=ok|retry|rejected|already_settled|error）")
+                .build(),
+            billing_settlement_pending_age: meter
+                .f64_histogram("billing_settlement_pending_age_seconds")
+                .with_description("从落 run_settlements 到成功结算的等待时长")
+                .with_boundaries(long)
                 .build(),
         }
     }

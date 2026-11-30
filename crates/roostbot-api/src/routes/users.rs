@@ -99,15 +99,18 @@ async fn user_json(state: &AppState, user: &UserRecord) -> Result<Value, ApiErro
     let preferences = state.stores.user.get_preferences(&user.id).await?;
     let has_api_key = !state.stores.user.list_api_keys(&user.id).await?.is_empty();
     let has_oauth_token = has_oauth_connection(state, &user.id).await?;
+    // Console `access_tier` 是真相；缓存未命中 / 过期时请求级刷新会先补缓存
+    // （见 `crate::tier`），这里只读缓存，刷新失败才回退本地档位（#234）。
+    let plan_tier = crate::tier::plan_tier_for_user(state, &user.id).await;
     Ok(json!({
         "id": user.id,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
-        "plan_tier": user.plan_tier,
+        "plan_tier": plan_tier,
         // 前端 Setup 门禁读这两个字段：本部署自带密钥 → 不需要用户再配 key；
-        // `access_tier` 是我们单一档位（plan_tier）对外的等价表示。
+        // `access_tier` 与模型锁定使用同一个档位来源。
         "deployment_serves": state.catalog.deployment_serves(),
-        "access_tier": user.plan_tier,
+        "access_tier": plan_tier,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
         // dsalpha `User` 的必填标识与别名。
@@ -1383,14 +1386,29 @@ mod preference_tests {
         assert_eq!(saved["agent_preference"]["my_instruction"], "回答短一点");
         assert_eq!(saved["other_preference"]["my_unknown_key"]["anything"], 1);
 
-        let stored = state
-            .stores
-            .user
-            .get_preferences(&principal.user_id)
-            .await
-            .expect("读回偏好");
+        // 服务端管理的派生计数（`other_preference.user_data_counts`）会落在
+        // 存储里，但偏好契约不回显；round-trip 断言只看用户提供的那部分。
+        let stored = crate::investing_profile::without_managed_counts(
+            state
+                .stores
+                .user
+                .get_preferences(&principal.user_id)
+                .await
+                .expect("读回偏好"),
+        );
         assert_eq!(stored["model_preference"], payload["model_preference"]);
         assert_eq!(stored["agent_preference"], payload["agent_preference"]);
-        assert_eq!(stored["other_preference"], payload["other_preference"]);
+        // issue #236：写偏好会顺手刷新服务端派生计数（`other_preference.user_data_counts`）。
+        // 它只进 prompt 与物化文件，**不进**偏好契约回显；这里先确认它确实被带版本
+        // 写回，再剥掉这一层比较用户自己写的键——不是放宽 round-trip 断言。
+        let mut visible = stored.clone();
+        let counts = visible["other_preference"]
+            .as_object_mut()
+            .expect("other_preference 是对象")
+            .remove("user_data_counts")
+            .expect("派生计数应已写回");
+        assert_eq!(counts["version"], json!(1));
+        assert_eq!(counts["portfolio_count"], json!(0));
+        assert_eq!(visible["other_preference"], payload["other_preference"]);
     }
 }

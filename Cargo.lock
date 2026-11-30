@@ -3034,6 +3034,7 @@ dependencies = [
 name = "roostbot-billing"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "bytes",
  "hmac 0.13.0",
@@ -3399,6 +3400,7 @@ dependencies = [
  "http-body-util",
  "roostbot-agent",
  "roostbot-api",
+ "roostbot-billing",
  "roostbot-core",
  "roostbot-db",
  "roostbot-exec",
@@ -3530,6 +3532,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "roostbot-api",
+ "roostbot-billing",
  "roostbot-core",
  "roostbot-db",
  "roostbot-store",

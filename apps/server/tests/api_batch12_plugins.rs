@@ -18,6 +18,7 @@ use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -28,6 +29,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use http_body_util::BodyExt;
 use roostbot_agent::tool::ToolRegistry;
+use roostbot_api::tier::TierCache;
 use roostbot_api::{AppState, SkillFs, router};
 use roostbot_core::{Env, Integrations, Settings};
 use roostbot_store::ComponentKind;
@@ -77,15 +79,26 @@ impl Harness {
     }
 
     fn with_console(console_base_url: Option<String>) -> Self {
+        Self::with_console_and_tiers(console_base_url, None)
+    }
+
+    /// 注入档位缓存（测试过期后重新刷新：`TierCache::with_ttl`）。
+    fn with_console_and_tiers(
+        console_base_url: Option<String>,
+        tiers: Option<Arc<TierCache>>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("建临时 data_dir");
         let marketplace = dir.path().join("marketplace.json");
         let integrations = Integrations {
             console_base_url,
             marketplace_file: marketplace.clone(),
         };
-        let state = AppState::builder(test_settings(dir.path()), None)
-            .with_config_integrations(Arc::new(integrations))
-            .build();
+        let mut builder = AppState::builder(test_settings(dir.path()), None)
+            .with_config_integrations(Arc::new(integrations));
+        if let Some(tiers) = tiers {
+            builder = builder.with_tier_cache(tiers);
+        }
+        let state = builder.build();
         Self {
             app: router(state.clone()),
             state,
@@ -1526,6 +1539,53 @@ async fn billing_forwards_the_console_response_verbatim() {
     );
 }
 
+/// #234：validate 形状映射成前端 `RoostBilling` 字段，原字段保留；
+/// 同时把 `access_tier` 写进进程内缓存（模型锁定用）。
+#[tokio::test]
+async fn billing_maps_validate_to_plan_usage_fields() {
+    const UPSTREAM: &str = r#"{
+        "access_tier": 2,
+        "plan_display_name": "dsalpha_pro",
+        "scopes": ["workspace:always_on"],
+        "quota": {
+            "allowed": true,
+            "remaining_credits": 1234.5,
+            "credit_limit": 38000,
+            "used_credits": 100.5
+        }
+    }"#;
+    let console = spawn_console(UPSTREAM, StatusCode::OK).await;
+    let h = Harness::with_console(Some(console.base_url.clone()));
+
+    let response = call(
+        &h.app,
+        Method::GET,
+        "/api/v1/billing/roost",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["enabled"], json!(true));
+    assert_eq!(body["available"], json!(true));
+    assert_eq!(body["plan"], json!("dsalpha_pro"));
+    assert_eq!(body["access_tier"], json!(2));
+    assert_eq!(body["remaining_credits"], json!(1234.5));
+    assert_eq!(body["credit_limit"], json!(38000));
+    assert_eq!(body["used_credits"], json!(100.5));
+    assert_eq!(body["allowed"], json!(true));
+    // 原 validate 字段仍在：旧消费方不会因为这次映射而缺字段。
+    assert_eq!(body["plan_display_name"], json!("dsalpha_pro"));
+    assert_eq!(body["quota"]["allowed"], json!(true));
+
+    assert_eq!(
+        h.state.tiers.get(&h.user),
+        Some(2),
+        "validate 的 access_tier 必须写进缓存"
+    );
+}
+
 #[tokio::test]
 async fn billing_passes_upstream_errors_through() {
     let console = spawn_console(r#"{"detail":"token expired"}"#, StatusCode::UNAUTHORIZED).await;
@@ -1595,7 +1655,97 @@ async fn billing_unreachable_console_is_502() {
     );
 }
 
-// ------------------------------------------------------------ 9. P2 安装器（#255）
+/// #234：缓存未命中时，任一已认证请求先用自己的 Bearer 刷新 Console
+/// `access_tier`，模型锁定按刷新结果计算——不再等 PlanPanel 先调 billing。
+#[tokio::test]
+async fn authenticated_request_refreshes_tier_from_console_on_cache_miss() {
+    const UPSTREAM: &str = r#"{"access_tier":2,"plan_display_name":"dsalpha_pro"}"#;
+    let console = spawn_console(UPSTREAM, StatusCode::OK).await;
+    let h = Harness::with_console(Some(console.base_url.clone()));
+
+    let response = call(&h.app, Method::GET, "/api/v1/models", None, Some(ALICE)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(
+        body["plan_tier"],
+        json!(2),
+        "缓存未命中时先用请求的 Bearer 刷新 Console 档位"
+    );
+    assert_eq!(h.state.tiers.get(&h.user), Some(2), "刷新结果必须写进缓存");
+    assert_eq!(console.hits.load(Ordering::SeqCst), 1, "只打一次 Console");
+    assert_eq!(
+        *console.paths.lock().expect("paths lock"),
+        vec!["/api/auth/validate".to_owned()]
+    );
+    assert_eq!(
+        *console.authorizations.lock().expect("auth lock"),
+        vec![Some(format!("Bearer {ALICE}"))],
+        "刷新用这个请求自己的 Bearer"
+    );
+}
+
+/// Console 不可达 / 拒绝时回退本地 `users.plan_tier`，并在冷却期内不再重试。
+#[tokio::test]
+async fn tier_refresh_failure_falls_back_to_local_and_backs_off() {
+    let console = spawn_console(r#"{"detail":"boom"}"#, StatusCode::INTERNAL_SERVER_ERROR).await;
+    let h = Harness::with_console(Some(console.base_url.clone()));
+
+    let response = call(&h.app, Method::GET, "/api/v1/models", None, Some(ALICE)).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "刷新失败不能变成请求失败"
+    );
+    assert_eq!(
+        body_json(response).await["plan_tier"],
+        json!(0),
+        "刷新失败回退本地 users.plan_tier（没有用户行 = 0）"
+    );
+    assert_eq!(h.state.tiers.get(&h.user), None, "失败不写入伪造档位");
+
+    let response = call(&h.app, Method::GET, "/api/v1/models", None, Some(ALICE)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["plan_tier"], json!(0));
+    assert_eq!(
+        console.hits.load(Ordering::SeqCst),
+        1,
+        "失败冷却（TIER_REFRESH_BACKOFF）内不重复打 Console"
+    );
+}
+
+/// 缓存过期后，下一次已认证请求重新刷新，不会掉回本地档位。
+#[tokio::test]
+async fn expired_tier_is_refreshed_before_next_use() {
+    const UPSTREAM: &str = r#"{"access_tier":2,"plan_display_name":"dsalpha_pro"}"#;
+    let ttl = Duration::from_secs(1);
+    let console = spawn_console(UPSTREAM, StatusCode::OK).await;
+    let h = Harness::with_console_and_tiers(
+        Some(console.base_url.clone()),
+        Some(Arc::new(TierCache::with_ttl(ttl))),
+    );
+
+    let body =
+        body_json(call(&h.app, Method::GET, "/api/v1/models", None, Some(ALICE)).await).await;
+    assert_eq!(body["plan_tier"], json!(2));
+
+    tokio::time::sleep(ttl + Duration::from_millis(100)).await;
+    assert_eq!(h.state.tiers.get(&h.user), None, "TTL 到期后缓存失效");
+
+    let body =
+        body_json(call(&h.app, Method::GET, "/api/v1/models", None, Some(ALICE)).await).await;
+    assert_eq!(
+        body["plan_tier"],
+        json!(2),
+        "过期后先刷新 Console，而不是直接返回本地档位 0"
+    );
+    assert_eq!(
+        console.hits.load(Ordering::SeqCst),
+        2,
+        "过期后的下一次请求重新打一次 Console"
+    );
+}
+
+// ------------------------------------------------------------ 10. P2 安装器（#255）
 
 /// 写一个可执行的假 MCP server 脚本，返回绝对路径。
 #[cfg(unix)]

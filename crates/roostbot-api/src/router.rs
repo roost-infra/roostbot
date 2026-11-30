@@ -2,8 +2,8 @@
 //! 不在这里重复写路径。
 //!
 //! 层顺序（由外到内）：
-//! Telemetry → CatchPanic → Timeout（仅非 SSE）→ RequestId → Trace → CORS →
-//! DefaultBodyLimit → 路由。
+//! Telemetry → CatchPanic → Timeout（仅非 SSE）→ TierRefresh（#234）→ RequestId →
+//! Trace → CORS → DefaultBodyLimit → 路由。
 //!
 //! Telemetry 必须最外层：panic 被 CatchPanic 兜成 500 之后它还能看到最终状态码，
 //! 否则 5xx 指标永远是 0（最需要它的场景正好漏掉）。
@@ -19,8 +19,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::MethodRouter;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{Any, CorsLayer};
@@ -119,8 +121,17 @@ pub fn router(state: AppState) -> Router {
         }
     }
 
+    // 档位缓存（#234，见 `crate::tier`）：已认证请求在缓存未命中 / 过期时先用
+    // 自己的 Bearer 刷新 Console `access_tier`，避免 300 秒后掉回本地档位。
+    // 放在 Timeout 内层：刷新带来的额外时延仍受请求总超时约束。
+    let plain = plain.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        refresh_tier,
+    ));
+
     // 匿名公开面（`/api/v1/public/*`）：按 IP 限流 + `Cache-Control: no-store`。
     // 见 `crate::ratelimit`：只按路径前缀判定，新加公开接口不需要再记一遍。
+    // 放在档位刷新外层：公开面先被限流，不因为带了个 Bearer 就先打 Console。
     let plain = plain.layer(axum::middleware::from_fn(crate::ratelimit::guard));
 
     // 只给非 SSE 路由加总超时；SSE 是长连接，超时会把流掐成 504。
@@ -140,6 +151,17 @@ pub fn router(state: AppState) -> Router {
             telemetry,
             roostbot_telemetry::http::track,
         ))
+}
+
+/// 请求级档位刷新（#234，逻辑在 [`crate::tier::refresh_request`]）。
+///
+/// 计费路由自己会把 validate 的 `access_tier` 写进缓存，这里跳过它：一次
+/// 计费请求只打一次 Console。
+async fn refresh_tier(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if request.uri().path() == crate::routes::billing::PATH {
+        return next.run(request).await;
+    }
+    crate::tier::refresh_request(&state, request, next).await
 }
 
 /// 同一路径的多个方法合并成一个 `MethodRouter`（`route` 不能被调用两次）。

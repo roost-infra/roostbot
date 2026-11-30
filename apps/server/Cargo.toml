@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 roostbot-core = { workspace = true }
 roostbot-api = { workspace = true }
+roostbot-billing = { workspace = true }
 roostbot-db = { workspace = true }
 # 可观测：OTLP trace + Prometheus 指标（未配置时 no-op）。
 roostbot-telemetry = { workspace = true }

@@ -40,16 +40,20 @@ mod client;
 mod config;
 mod error;
 mod proxy;
+mod retry;
 mod sign;
 mod types;
+mod usage;
 
 pub use client::{
-    ACQUIRE_PATH, CAPABILITY_PATH, CONSOLE_TIMEOUT, ConsoleClient, RELEASE_PATH, RESOLVE_ORG_PATH,
-    VALIDATE_PATH,
+    ACQUIRE_PATH, BillingBackend, CAPABILITY_PATH, CHARGE_ENDPOINT, CONSOLE_TIMEOUT, ConsoleClient,
+    IDEMPOTENCY_HEADER, RELEASE_PATH, RESOLVE_ORG_PATH, SANDBOX_USAGE_ENDPOINT,
+    USAGE_RELEASE_ENDPOINT, VALIDATE_PATH,
 };
 pub use config::{ConfigError, ConsoleConfig, SERVICE_NAME_ENV, SERVICE_SECRET_ENV, URL_ENV};
 pub use error::{ConsoleError, ConsoleErrorBody};
 pub use proxy::{BillingClientError, ConsoleBillingClient, UPSTREAM_TIMEOUT, UpstreamResponse};
+pub use retry::{RetryClass, classify_error, classify_status};
 pub use sign::{
     ConsoleSigner, NONCE_HEADER, SERVICE_HEADER, SIGNATURE_HEADER, SignedHeaders, TIMESTAMP_HEADER,
     USER_ID_HEADER, sha256_hex,
@@ -57,4 +61,9 @@ pub use sign::{
 pub use types::{
     Debt, LeaseCapability, LeaseRequest, LeaseVerdict, ModelUsage, Org, Quota, ReleaseOutcome,
     ReleaseRequest, ValidateRequest, ValidateResponse,
+};
+pub use usage::{
+    CHARGE_PATH, ChargeRequest, IDEMPOTENCY_KEY_HEADER, RunReleaseRequest, SANDBOX_USAGE_PATH,
+    SandboxResources, SandboxUsageRequest, USAGE_RELEASE_PATH, UsageReceipt, run_release_key,
+    sandbox_usage_key, subagent_charge_key,
 };

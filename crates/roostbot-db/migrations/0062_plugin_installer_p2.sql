@@ -21,7 +21,7 @@ alter table plugins
     add column content_hash text not null default '';
 
 comment on column plugins.content_hash is
-    '整包规范化内容指纹（issue #255）；空串是 0061 之前的旧行';
+    '整包规范化内容指纹（issue #255）；空串是 0062 之前的旧行';
 
 create table plugin_subagents (
     id            uuid primary key,
@@ -49,4 +49,4 @@ create index plugin_subagents_by_source
 -- 降级（手工执行；回滚二进制前先删台账行，见 0057 的说明）：
 --   drop table if exists plugin_subagents;
 --   alter table plugins drop column if exists content_hash;
---   delete from _sqlx_migrations where version = 61;
+--   delete from _sqlx_migrations where version = 62;

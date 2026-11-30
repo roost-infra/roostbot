@@ -33,11 +33,12 @@ use roostbot_store::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::{Principal, plan_tier};
+use crate::auth::Principal;
 use crate::error::ApiError;
 use crate::error::insight::InsightError;
 use crate::routes::{Module, Route, route};
 use crate::state::AppState;
+use crate::tier::plan_tier;
 
 pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/insights/today", || get(today)),
@@ -122,7 +123,7 @@ pub async fn generate(
 
     // 模型选择放在抢占之前：配置错误不该在库里留一条失败记录。
     let model_key = state.catalog.default_key().to_owned();
-    let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
+    let plan = plan_tier(&state, &principal).await;
     let resolved = state
         .catalog
         .resolve_for(&model_key, plan)

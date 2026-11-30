@@ -22,18 +22,24 @@ system 是前缀缓存的前提（见 `docs/design/prefix-cache.md`）。
 | 2 | `runtime_context` | `prompts/runtime_context.md`（记忆路径） | 所有 | 永远存在 |
 | 3 | `citation` | `prompts/citation.md`（先查证、不编造） | analyst / chief_of_staff | 该 role 跳过 |
 | 4 | `output` | `prompts/output.md`（错误处理、边界） | 所有 | 永远存在 |
-| 5 | `bot_identity` | 本轮命中的 `Bot.name` / `role` / `persona` | 所有 | 无 bot（legacy）→ 跳过 |
-| 6 | `investing_profile` | 线程 owner 的用户偏好 | analyst / chief_of_staff | 没设置 → 跳过 |
-| 7 | `skills` | 本 workspace / user 的已启用技能 | analyst / chief_of_staff / subagent | 没有技能 → 跳过 |
+| 5 | `investing_workflow` | `prompts/investing_workflow.md`（持仓 → 历史/新闻 → 行情 → 报告，issue #175） | analyst / chief_of_staff | 该 role 跳过 |
+| 6 | `runtime_context_data` | 运行时上下文：工作区 / 时区 / 记忆索引 / 任务目录（issue #188） | 所有 | 没数据 → 跳过 |
+| 7 | `bot_identity` | 本轮命中的 `Bot.name` / `role` / `persona`（issue #57） | 所有 | 无 bot（legacy）→ 跳过 |
+| 8 | `subagent_role` | 子代理角色预设 + 独立工作目录（issue #190） | 所有（只有子代理线程有数据） | 普通线程 → 跳过 |
+| 9 | `investing_profile` | 线程 owner 的用户偏好（issue #26 / #236） | analyst / chief_of_staff | 没设置 → 跳过 |
+| 10 | `skills` | 本 workspace / user 的已启用技能 | analyst / chief_of_staff / subagent | 没有技能 → 跳过 |
 
 由 `system_prompt::render_with_profile(identity, profile, skills)`（按
 `identity.role` 组合）或 `render_for_role(role, PromptContext)` 渲染；未登记的
 role 按 analyst 的组合处理。身份 / 画像 / 清单三类缺席都**不产生空小节**
 （不写"没有画像"这类占位文本）。
 
-`analyst` / `chief_of_staff` 的组合与组件化之前**逐字节相同**（`base()` 有旧字节
-黄金单测）；`subagent` 是不同的组合（无 citation / investing_profile），这是
-"同一 bot 换 role 渲染不同段"的验收点。
+`analyst` / `chief_of_staff` 带 citation / investing_workflow / investing_profile
+三段；`subagent` 用更短的组合（无这三段，方法论走 `subagent_role`）。旧四段
+静态正文（base / runtime_context / citation / output）仍与组件化之前**逐字节
+相同**（`base()` 有旧字节黄金单测）；`investing_workflow` 是 issue #175 的显式
+追加段，和动态段一样使整条 system 的 hash 变化——按 T8b 只在历史里追加，不改
+会话头部。
 
 ## 身份段的格式
 
@@ -75,11 +81,12 @@ role 按 analyst 的组合处理。身份 / 画像 / 清单三类缺席都**不�
 ## 测试锚点
 
 - `system_prompt.rs`：身份段格式（name + role + persona、空 persona 只留名字）、
-  顺序（静态段 → 身份 → 画像 → 清单）、无身份时与旧字节一致、纯函数；`base()`
-  与组件化前的黄金字节完全一致；同一 bot 的 analyst / subagent 组合不同；
-  `SEGMENTS` 顺序与 `registry_hash()` 稳定。
+  顺序（静态段 → 身份 → 画像 → 清单）、无身份时不注入身份段、纯函数；旧四段
+  静态正文与组件化前的黄金字节完全一致，`base()` = 旧四段 + 投资工作流段；
+  工作流段的工具顺序与「空数据不编造」纪律；同一 bot 的 analyst / subagent
+  组合不同；`SEGMENTS` 顺序与 `registry_hash()` 稳定。
 - `conversation.rs::bot_identity_is_injected_and_only_appended_on_persona_change`：
   真实落库链路——首条头部不被改写、同一身份不追加、改 persona 只追加一条。
 - `apps/server/tests/bot_identity.rs::thread_system_message_exposes_the_bot_identity`：
   `GET /threads/{id}` 里能读到带身份的 `system_message`；`legacy_thread_system_has_no_identity_section`
-  锁住无 bot 线程的旧字节。
+  锁住无 bot 线程不注入身份段。

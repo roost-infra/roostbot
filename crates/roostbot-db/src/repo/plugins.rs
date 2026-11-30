@@ -263,7 +263,7 @@ impl PluginRepo {
     }
 }
 
-/// 插件 fan-out 出来的 subagent 行（迁移 0061）。
+/// 插件 fan-out 出来的 subagent 行（迁移 0062）。
 #[derive(Debug, Clone, FromRow)]
 pub struct PluginSubagentRow {
     pub id: Uuid,
