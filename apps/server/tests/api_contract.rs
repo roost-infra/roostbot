@@ -717,6 +717,7 @@ async fn a_queued_comment_rides_the_next_send() {
             title: Some("光模块".to_owned()),
             label: None,
             keep_updated: false,
+            origin_thread_id: None,
         })
         .await
         .expect("内存制品存储建种子失败");
@@ -831,4 +832,235 @@ async fn a_queued_comment_rides_the_next_send() {
         !third_user.contains("[File comments]"),
         "同一条评论被带了第二次：{third_user}"
     );
+}
+
+// ------------------------------------------ 点名评论随 send 投递（#239 "立即发送"）
+
+/// 原样 POST 一条 send body（点名评论的几个字段要分别构造）。
+async fn post_message_raw(app: &axum::Router, thread: &str, body: serde_json::Value) -> Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/threads/{thread}/messages"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// 前端"立即发送"：评论先以 `note` 落库，再随这次 send 点名投递。
+/// 模型请求里要出现评论块与阅读位置，评论置 `sent`，队列清空。
+#[tokio::test]
+async fn named_comments_ride_the_send_that_names_them() {
+    let store = Arc::new(MemoryThreadStore::new());
+    let model = Arc::new(RecordingModel::default());
+    let state = AppState::with_components(
+        test_settings(),
+        None,
+        Admission::with_limit(4),
+        store,
+        model.clone(),
+    );
+    let app = roostbot_api::router(state.clone());
+
+    // 先把线程建出来（"立即发送"只走开新回合的路径）。
+    assert_eq!(
+        post_message(&app, THREAD, "你好").await.status(),
+        StatusCode::ACCEPTED
+    );
+    wait_for_finished_turns(&state, thread_id(), 1).await;
+
+    let artifact_id = uuid::Uuid::now_v7();
+    state
+        .stores
+        .artifact
+        .create(roostbot_store::NewArtifact {
+            id: artifact_id,
+            workspace_id: uuid::Uuid::now_v7(),
+            path: "reports/光模块.md".to_owned(),
+            name: "光模块.md".to_owned(),
+            title: None,
+            label: None,
+            keep_updated: false,
+            origin_thread_id: None,
+        })
+        .await
+        .expect("内存制品存储建种子失败");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/artifacts/{artifact_id}/comments"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "body": "第 3 行改成 2027", "delivery": "note" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created["delivery"], "note", "先以 note 落库: {created}");
+    let comment_id = created["id"].as_str().expect("评论有 id").to_owned();
+
+    let response = post_message_raw(
+        &app,
+        THREAD,
+        serde_json::json!({
+            "message": "按评论改",
+            "artifact_comment_ids": [comment_id],
+            "reading": "file",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    wait_for_finished_turns(&state, thread_id(), 2).await;
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "两个回合各一次模型调用");
+    let second = requests[1]
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n----\n");
+    for expected in [
+        "[File comments]",
+        "reports/光模块.md",
+        "用户原话: 第 3 行改成 2027",
+        "用户发送这批评论时在文件旁阅读",
+    ] {
+        assert!(
+            second.contains(expected),
+            "点名投递缺少 {expected}：{second}"
+        );
+    }
+
+    // 送过就是 sent，队列不再有它。
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/artifacts/threads/{THREAD}/queued-comments"
+                ))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let queued: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        queued["comments"].as_array().map(Vec::len),
+        Some(0),
+        "点名送过的评论还在队列里：{queued}"
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{artifact_id}/comments"))
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listed["comments"][0]["delivery"], "sent");
+}
+
+/// 线程在跑时带评论的 send → 409 `comments_unavailable`（收件箱存不下评论）。
+#[tokio::test]
+async fn named_comments_are_refused_while_a_turn_runs() {
+    let state = test_state();
+    let app = roostbot_api::router(state.clone());
+
+    let thread_id = thread_id();
+    state
+        .stores
+        .thread
+        .create(
+            roostbot_protocol::Thread {
+                id: thread_id,
+                workspace_id: roostbot_core::WorkspaceId::default(),
+                title: None,
+                parent_thread_id: None,
+                bot_id: None,
+                settings: roostbot_protocol::item::ThreadSettings::default(),
+                updated_at: String::new(),
+            },
+            "user-test-token",
+        )
+        .await
+        .unwrap();
+    state
+        .stores
+        .thread
+        .begin_run(thread_id, roostbot_core::RunId::now())
+        .await
+        .unwrap();
+
+    let response = post_message_raw(
+        &app,
+        THREAD,
+        serde_json::json!({
+            "message": "带评论",
+            "artifact_comment_ids": [uuid::Uuid::now_v7().to_string()],
+            "reading": "chat",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["detail"]["code"], "comments_unavailable");
+}
+
+/// 点名评论的字段校验：缺 reading / 非法 reading / 非法 id 都在准入前 400。
+#[tokio::test]
+async fn named_comment_fields_are_validated() {
+    let app = roostbot_api::router(test_state());
+    let cases = [
+        (
+            serde_json::json!({ "message": "x", "artifact_comment_ids": [uuid::Uuid::now_v7()] }),
+            "reading_required",
+        ),
+        (
+            serde_json::json!({
+                "message": "x",
+                "artifact_comment_ids": [uuid::Uuid::now_v7()],
+                "reading": "auto",
+            }),
+            "invalid_reading",
+        ),
+        (
+            serde_json::json!({
+                "message": "x",
+                "artifact_comment_ids": ["not-a-uuid"],
+                "reading": "chat",
+            }),
+            "invalid_comment_id",
+        ),
+    ];
+    for (body, code) in cases {
+        let response = post_message_raw(&app, THREAD, body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["detail"]["code"], code);
+    }
 }

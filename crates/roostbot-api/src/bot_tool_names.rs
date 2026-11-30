@@ -22,9 +22,10 @@
 
 use roostbot_store::BotStoreError;
 
+use crate::bot_resolver::SYSTEM_CREATOR;
 use crate::state::AppState;
 
-/// 当前部署可能注册的全部工具名（34 个）。
+/// 当前部署可能注册的全部工具名（39 个）。
 ///
 /// 这是**安装 / 修复时的准入集合**，不是某个部署的实际 registry：执行面
 /// （`run_command` / `execute_code`）或行情上游（`get_*`）关掉时，这些名字
@@ -73,6 +74,12 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     // 图表标注
     "draw_chart_annotation",
     "manage_chart_annotations",
+    // 研究（issue #176）
+    "web_search",
+    "news",
+    "portfolio",
+    "knowledge_search",
+    "workspace_history",
 ];
 
 /// 有当前等价物的旧名。表里的顺序就是文档里的顺序。
@@ -88,19 +95,20 @@ pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
     // 上游拼法，这两个工具在本仓库真的存在，所以是**映射**而不是丢弃。
     ("ShowWidget", "show_widget"),
     ("GetPreviewUrl", "get_preview_url"),
+    // issue #176 之后本部署有了网页搜索工具，存量 Bot 的 `WebSearch` allow 可以生效。
+    ("WebSearch", "web_search"),
 ];
 
 /// 本部署**没有实现**的 dsalpha 旧名：不映射到近似工具，直接丢弃并报告。
 ///
 /// `get_company_overview` / `get_market_movers` / `screen_stocks` 没有对应的
-/// 行情读接口（见 `roostbot-tools/src/market.rs` 的模块文档）；`WebSearch` /
-/// `WebFetch` 在本部署没有网页工具。硬套到别的工具上只会让模型拿到语义错误的
-/// 签名，所以宁可不给。
+/// 行情读接口（见 `roostbot-tools/src/market.rs` 的模块文档）；`WebFetch` 需要
+/// 正文抽取，目前只有 `web_search` 的摘要+链接，不假装等价。硬套到别的工具上
+/// 只会让模型拿到语义错误的签名，所以宁可不给。
 pub const LEGACY_UNMAPPED_TOOLS: &[&str] = &[
     "get_company_overview",
     "get_market_movers",
     "screen_stocks",
-    "WebSearch",
     "WebFetch",
 ];
 
@@ -228,7 +236,8 @@ pub async fn repair_installed_bots(state: &AppState) -> Result<BotToolsRepair, B
             "修复 Bot 的旧工具名"
         );
         bot.tools_allow = mapped.tools;
-        state.stores.bots.update_bot(bot).await?;
+        // 修复是系统维护：审计行记为 `system`，不是任何用户手改。
+        state.stores.bots.update_bot(bot, SYSTEM_CREATOR).await?;
         report.updated += 1;
         report.dropped += mapped.dropped.len();
     }
@@ -251,7 +260,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 34, "全量工具面是 34 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 39, "全量工具面是 39 个");
     }
 
     #[test]
@@ -267,11 +276,16 @@ mod tests {
         let mapped = map_catalog_tools(&raw);
         assert_eq!(
             mapped.tools,
-            strings(&["get_quote", "get_daily_prices", "publish_artifact"])
+            strings(&[
+                "get_quote",
+                "get_daily_prices",
+                "web_search",
+                "publish_artifact"
+            ])
         );
         assert_eq!(
             mapped.dropped,
-            strings(&["get_company_overview", "get_market_movers", "WebSearch"])
+            strings(&["get_company_overview", "get_market_movers"])
         );
         assert!(!mapped.fallback_all);
         assert!(
@@ -291,10 +305,10 @@ mod tests {
 
     #[test]
     fn an_all_unknown_catalog_list_falls_back_to_everything() {
-        let mapped = map_catalog_tools(&strings(&["WebSearch", "WebFetch"]));
+        let mapped = map_catalog_tools(&strings(&["WebFetch", "no_such_tool"]));
         assert!(mapped.tools.is_empty());
         assert!(mapped.fallback_all);
-        assert_eq!(mapped.dropped, strings(&["WebSearch", "WebFetch"]));
+        assert_eq!(mapped.dropped, strings(&["WebFetch", "no_such_tool"]));
     }
 
     #[test]
@@ -315,14 +329,19 @@ mod tests {
         ]));
         assert_eq!(
             mapped.tools,
-            strings(&["mcp__filesystem__read", "read_file", "publish_artifact"])
+            strings(&[
+                "mcp__filesystem__read",
+                "read_file",
+                "publish_artifact",
+                "web_search"
+            ])
         );
-        assert_eq!(mapped.dropped, strings(&["WebSearch"]));
+        assert!(mapped.dropped.is_empty());
     }
 
     #[test]
     fn repair_of_only_unmappable_names_falls_back_to_everything() {
-        let mapped = repair_tools(&strings(&["WebSearch", "get_company_overview"]));
+        let mapped = repair_tools(&strings(&["WebFetch", "get_company_overview"]));
         assert!(mapped.tools.is_empty());
         assert!(mapped.fallback_all);
     }
@@ -434,18 +453,21 @@ mod tests {
         let fallback = state
             .stores
             .bots
-            .create_bot(bot_with_tools("user-b", strings(&["WebSearch"])))
+            .create_bot(bot_with_tools("user-b", strings(&["WebFetch"])))
             .await
             .expect("建 bot");
 
         let report = repair_installed_bots(&state).await.expect("修复");
         assert_eq!(report.scanned, 3);
         assert_eq!(report.updated, 2, "只有带旧名的两行被写回");
-        assert_eq!(report.dropped, 2);
+        assert_eq!(report.dropped, 1);
         assert_eq!(report.fallback_all, 1);
 
         let old = state.stores.bots.get_bot(old.id).await.unwrap().unwrap();
-        assert_eq!(old.tools_allow, strings(&["get_quote", "publish_artifact"]));
+        assert_eq!(
+            old.tools_allow,
+            strings(&["get_quote", "web_search", "publish_artifact"])
+        );
         let clean = state.stores.bots.get_bot(clean.id).await.unwrap().unwrap();
         assert_eq!(clean.tools_allow, strings(&["read_file"]));
         let fallback = state

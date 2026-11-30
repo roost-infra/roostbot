@@ -1,5 +1,5 @@
 {
-  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 User，不是从后端生成）。形状对齐批次 P2a 已补齐 user_id/email/name/timezone/locale/has_api_key/has_oauth_token/personalization_completed/onboarding_completed；required 现在锁整组字段。",
+  "$comment": "前端期望形状（手写自 apps/web/src/types/api.ts 的 User，不是从后端生成）。形状对齐批次 P2a 已补齐 user_id/email/name/timezone/locale/has_api_key/has_oauth_token/personalization_completed/onboarding_completed；required 现在锁整组字段。#237 起 email/timezone/locale/onboarding_completed/personalization_completed 可由 PUT /users/me 与 auth/sync 写入（落 user_preferences.other_preference），email 不再是恒定 null。设计见 docs/design/user-profile.md。",
   "endpoint": "GET /api/v1/users/me",
   "source": "apps/web/src/types/api.ts::User；消费方 apps/web/src/hooks/useUser.ts、useSetupGate.ts、useLocaleChoice.ts、apps/web/src/pages/Onboarding/OnboardingProvider.tsx",
   "required": {
@@ -19,11 +19,15 @@
     "updated_at": "2026-01-01T00:00:00.000Z"
   },
   "optional": {
-    "$comment": "只剩 plan_display_name（我们没有套餐展示名，只有数字 plan_tier，不编造）；后端多给 id/display_name/plan_tier 旧键。email 是诚实 null：认证层从未给我们邮箱。",
+    "$comment": "只剩 plan_display_name（我们没有套餐展示名，只有数字 plan_tier，不编造）；后端多给 id/display_name/plan_tier 旧键。email/timezone/name 仍可空：用户与 auth 都没提供过值时才是 null。",
     "honest_nulls": {
-      "email": "认证层不发邮箱，v1 没有存过",
-      "timezone": "preferences 里没有就是 null",
+      "email": "用户与 auth/sync 都没提供过邮箱 → null；提供过就回真实值（#237）",
+      "timezone": "用户与 auth/sync 都没提供过时区 → null",
       "name": "display_name 没设置时是 null（fixture 只要求键存在）"
+    },
+    "explicit_booleans": {
+      "onboarding_completed": "other_preference.onboarding_completed 显式值优先；没有时回退 dsalpha onboarding 标记",
+      "personalization_completed": "other_preference.personalization_completed 显式值优先；没有时回退 has_api_key"
     },
     "known_gaps": {
       "missing": ["plan_display_name"],

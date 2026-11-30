@@ -1654,9 +1654,7 @@ mod tests {
 
         let response = server_tools(
             State(state),
-            Principal {
-                user_id: "alice".to_owned(),
-            },
+            Principal::new("alice"),
             AxumPath((workspace_id.to_string(), "github".to_owned())),
         )
         .await
@@ -1696,9 +1694,7 @@ mod tests {
 
         let response = server_tools(
             State(state),
-            Principal {
-                user_id: "alice".to_owned(),
-            },
+            Principal::new("alice"),
             AxumPath((workspace_id.to_string(), "never-synced".to_owned())),
         )
         .await
@@ -1715,9 +1711,7 @@ mod tests {
         let workspace_id = WorkspaceId::now();
         let result = server_tools(
             State(state),
-            Principal {
-                user_id: "alice".to_owned(),
-            },
+            Principal::new("alice"),
             AxumPath((workspace_id.to_string(), "missing".to_owned())),
         )
         .await;
@@ -1758,9 +1752,7 @@ mod tests {
 
         let response = user_server_tools(
             State(state),
-            Principal {
-                user_id: "alice".to_owned(),
-            },
+            Principal::new("alice"),
             AxumPath("personal".to_owned()),
         )
         .await

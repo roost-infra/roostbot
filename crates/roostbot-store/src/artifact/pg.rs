@@ -62,6 +62,7 @@ fn artifact_from_row(row: ArtifactRow) -> Artifact {
         keep_updated: row.keep_updated,
         latest_seq: row.latest_seq,
         bound_thread_id: row.bound_thread_id,
+        origin_thread_id: row.origin_thread_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -162,6 +163,7 @@ impl ArtifactStore for PgArtifactStore {
             title: artifact.title,
             label: artifact.label,
             keep_updated: artifact.keep_updated,
+            origin_thread_id: artifact.origin_thread_id,
         };
         let inserted = ArtifactRepo::create(&self.pool, &row)
             .await
@@ -210,6 +212,22 @@ impl ArtifactStore for PgArtifactStore {
             .map_err(|err| db_error(&err))?
             .map(artifact_from_row)
             .ok_or(StoreError::ArtifactNotFound(artifact_id))
+    }
+
+    async fn set_origin_thread(
+        &self,
+        artifact_id: Uuid,
+        thread_id: ThreadId,
+    ) -> Result<Artifact, StoreError> {
+        if let Some(row) =
+            ArtifactRepo::set_origin_thread(&self.pool, artifact_id, thread_id.as_uuid())
+                .await
+                .map_err(|err| db_error(&err))?
+        {
+            return Ok(artifact_from_row(row));
+        }
+        // 已有来源（`origin is null` 条件不成立）或记录不存在：保持原值。
+        load_artifact(self, artifact_id).await
     }
 
     async fn set_share(
@@ -379,6 +397,24 @@ impl ArtifactStore for PgArtifactStore {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         Ok(
             ArtifactRepo::deliver_queued_comments(&self.pool, thread_id.as_uuid(), user_id, limit)
+                .await
+                .map_err(|err| db_error(&err))?
+                .into_iter()
+                .map(queued_from_row)
+                .collect(),
+        )
+    }
+
+    async fn deliver_comments(
+        &self,
+        user_id: &str,
+        comment_ids: &[Uuid],
+    ) -> Result<Vec<(ArtifactComment, String, Vec<String>)>, StoreError> {
+        if comment_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(
+            ArtifactRepo::deliver_comments(&self.pool, user_id, comment_ids)
                 .await
                 .map_err(|err| db_error(&err))?
                 .into_iter()

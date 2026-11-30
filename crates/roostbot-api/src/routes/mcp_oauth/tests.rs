@@ -78,9 +78,7 @@ fn default_state() -> AppState {
 }
 
 fn alice() -> Principal {
-    Principal {
-        user_id: "alice".to_owned(),
-    }
+    Principal::new("alice")
 }
 
 async fn create_server(state: &AppState, user: &str, name: &str) {

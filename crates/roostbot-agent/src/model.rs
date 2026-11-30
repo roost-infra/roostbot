@@ -15,7 +15,7 @@ use crate::tool::ToolSpec;
 ///
 /// 这里 `pub use` 是为了保持 `roostbot_agent::model::Usage` 路径不变；
 /// agent 层不要再定义平行的用量类型（两份类型会让计费口径分叉）。
-pub use roostbot_core::Usage;
+pub use roostbot_core::{ModelUsage, Usage};
 
 /// 一次模型调用的输入。
 ///

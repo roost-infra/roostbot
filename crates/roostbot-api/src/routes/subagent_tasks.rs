@@ -690,9 +690,7 @@ mod tests {
 
         Fixture {
             state,
-            principal: Principal {
-                user_id: owner.to_owned(),
-            },
+            principal: Principal::new(owner),
             parent,
             child,
             record,
@@ -793,9 +791,7 @@ mod tests {
     #[tokio::test]
     async fn status_of_someone_elses_task_is_404() {
         let bob = fixture_for("user-bob").await;
-        let alice = Principal {
-            user_id: USER.to_owned(),
-        };
+        let alice = Principal::new(USER);
         let error = task_status(
             State(bob.state.clone()),
             alice,
@@ -1072,9 +1068,7 @@ mod tests {
     #[tokio::test]
     async fn history_of_someone_elses_task_is_404() {
         let bob = fixture_for("user-bob").await;
-        let alice = Principal {
-            user_id: USER.to_owned(),
-        };
+        let alice = Principal::new(USER);
         let error = task_history(
             State(bob.state.clone()),
             alice,

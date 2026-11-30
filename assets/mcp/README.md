@@ -160,10 +160,27 @@ python3 -c "import sys; sys.path.insert(0,'/tmp/ws/.agents'); from tools.demo im
   挂该包的全部 stdio server（`transport` / `command` / `args` / `env`），带
   `enabled` / `requires` / `reason`。它们没有顶层 `transport`，所以
   `mcp_presets::load_presets` 会把它们跳过，不会误进工具面。
+- 包清单的 stdio server 由**沙箱 sidecar** 启动（`mcp_stdio_bridge`）：
+  `ROOSTBOT_MCP_SIDECAR=1` + `ROOSTBOT_MCP_SIDECAR_PACKS=<pack>` 才动作；
+  控制面不 spawn MCP 进程。启动失败只跳过该 server，并留 pack/server 的 error 日志。
+- 新增的可选字段（P0，#253）：
+  - `process`：多条逻辑 server 共享同一个 stdio 进程（`command`/`args`/`env`
+    必须一致）；配合 `expose` 把一份 server 的工具分给多个 connector。
+  - `expose`：只把列出的工具注册进工具面；空 = 全量（迁移包兼容）。
+  - `tool_exposure_mode`（包级）：`summary`（默认，描述压成一行）/ `full`。
+  - `startup_timeout_secs`（包级）：首次 `initialize` 的等待上限；uvx/npx 首次
+    下载依赖比本机进程慢，缺省沿用 5s 发现超时。
+- `yfinance` 是 P0（#253）选定的可运行包：
+  `uvx --from yfinance-mcp==0.1.2 --with 'mcp<2' yfinance-mcp`（`mcp` 2.x 把
+  FastMCP 改名，必须钉 `<2`）。4 个 connector（`yf_price` / `yf_market` /
+  `yf_fundamentals` / `yf_analysis`）共享一个进程，各自 `expose` 一组工具。
+  启用方式见 manifest 的 `reason`；部署环境访问不了 `*.finance.yahoo.com` 时
+  只能验到调用链，拿不到行情。
 - `assets/mcp/servers/<pack>/` 是从 dsalpha 拷来的 Python 入口文件，**不能
   单独运行**（依赖 dsalpha 仓库根的 `mcp_servers/` / `data_client/` 等包），
-  依赖与启动命令见各子目录 README。
-- 5 个包全部 `"enabled": false`：本仓没有这些 Python/Node 依赖与 key。
+  依赖与启动命令见各子目录 README。`yfinance` 的 manifest 已改为用 uvx 拉起
+  打包好的 server，不再指向这些文件。
+- 5 个包默认全部 `"enabled": false`：本仓没有这些 Python/Node 依赖与 key。
   `GET /api/v1/mcp/presets` 会列出它们并带 `disabled_reason`；禁用的预设
   **不注册、不拨号**。包 / 工具数 / 技能数 / 缺什么的完整表见
   `docs/design/mcp-connectors.md` §11。

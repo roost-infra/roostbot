@@ -1,0 +1,28 @@
+{
+  "$comment": "前端期望形状（手写自 apps/web/src/types/artifacts.ts 的 ArtifactDestinations，不是从后端生成）。issue #239：destinations 从恒空占位改成真实目标解析——default{rule,thread,workspace_id} + bound/beside/creator（ArtifactThread）；同时保留旧契约的 configured/destinations 键。本 fixture 取\"无可用目标\"的样本（configured=false、default.rule=new），有目标的路径由 apps/server/tests/api_artifacts.rs 逐字段断言。",
+  "endpoint": "GET /api/v1/artifacts/{artifact_id}/destinations",
+  "source": "apps/web/src/types/artifacts.ts::ArtifactDestinations, ArtifactThread, ArtifactDestinationRule；消费方 pages/ChatAgent/utils/api/artifacts.ts::getArtifactDestinations",
+  "required": {
+    "artifact_id": "01900000-0000-7000-8000-000000000001",
+    "configured": false,
+    "destinations": [],
+    "default": {
+      "rule": "new",
+      "thread": null,
+      "workspace_id": "01900000-0000-7000-8000-000000000002"
+    },
+    "bound": null,
+    "beside": null,
+    "creator": null
+  },
+  "other_shape": {
+    "$comment": "有可用目标时 bound/beside/creator/thread 是 ArtifactThread：thread_id/title/workspace_id/usable/home；default.rule ∈ bound|beside|creator|new，rule 非 new 时 thread 非空。",
+    "thread": {
+      "thread_id": "01900000-0000-7000-8000-000000000003",
+      "title": "制品评论",
+      "workspace_id": "01900000-0000-7000-8000-000000000002",
+      "usable": true,
+      "home": false
+    }
+  }
+}

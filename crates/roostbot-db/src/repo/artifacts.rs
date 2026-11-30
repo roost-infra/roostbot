@@ -23,6 +23,8 @@ pub struct ArtifactRow {
     pub keep_updated: bool,
     pub latest_seq: i32,
     pub bound_thread_id: Option<Uuid>,
+    /// 生成该制品的 agent 线程（迁移 `0090_artifact_origin_thread.sql`）。
+    pub origin_thread_id: Option<Uuid>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -36,6 +38,7 @@ pub struct NewArtifactRow {
     pub title: Option<String>,
     pub label: Option<String>,
     pub keep_updated: bool,
+    pub origin_thread_id: Option<Uuid>,
 }
 
 /// `PATCH` 的三字段：`None` = 不改；`Some(None)` = 置空。
@@ -161,7 +164,7 @@ pub struct GrantRow {
 
 const ARTIFACT_COLUMNS: &str = "id, workspace_id, path, name, title, label, code, \
      shared_at::text as shared_at, keep_updated, latest_seq, bound_thread_id, \
-     created_at::text as created_at, updated_at::text as updated_at";
+     origin_thread_id, created_at::text as created_at, updated_at::text as updated_at";
 
 const VERSION_COLUMNS: &str = "artifact_id, seq, entry_path, byte_len, sha256, origin, title, label, published_at::text as published_at";
 
@@ -212,8 +215,9 @@ impl ArtifactRepo {
     /// 插入制品。返回 `false` 表示 id 已存在（调用方决定是 409 还是幂等）。
     pub async fn create(pool: &PgPool, row: &NewArtifactRow) -> Result<bool, sqlx::Error> {
         let inserted = sqlx::query(
-            "insert into artifacts (id, workspace_id, path, name, title, label, keep_updated) \
-             values ($1, $2, $3, $4, $5, $6, $7) on conflict (id) do nothing",
+            "insert into artifacts \
+                 (id, workspace_id, path, name, title, label, keep_updated, origin_thread_id) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (id) do nothing",
         )
         .bind(row.id)
         .bind(row.workspace_id)
@@ -222,6 +226,7 @@ impl ArtifactRepo {
         .bind(&row.title)
         .bind(&row.label)
         .bind(row.keep_updated)
+        .bind(row.origin_thread_id)
         .execute(pool)
         .await?
         .rows_affected();
@@ -295,6 +300,23 @@ impl ArtifactRepo {
         sqlx::query_as::<_, ArtifactRow>(&format!(
             "update artifacts set bound_thread_id = $2, updated_at = now() \
              where id = $1 returning {ARTIFACT_COLUMNS}"
+        ))
+        .bind(artifact_id)
+        .bind(thread_id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// 记下生成制品的线程：**只在还没有来源时写**（`origin_thread_id is null`）。
+    /// 已有来源时返回 `None`，调用方保持原值。
+    pub async fn set_origin_thread(
+        pool: &PgPool,
+        artifact_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<Option<ArtifactRow>, sqlx::Error> {
+        sqlx::query_as::<_, ArtifactRow>(&format!(
+            "update artifacts set origin_thread_id = $2, updated_at = now() \
+             where id = $1 and origin_thread_id is null returning {ARTIFACT_COLUMNS}"
         ))
         .bind(artifact_id)
         .bind(thread_id)
@@ -573,6 +595,56 @@ impl ArtifactRepo {
         .bind(user_id)
         .bind(None::<&str>)
         .bind(limit)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 领走调用方点名的评论（"立即发送"）：`$1` 用户、`$2` 评论 id 数组。
+    ///
+    /// 条件与排队领取不同，只看"谁写的"与"还没送过"：
+    /// - `author = $1`：评论是调用方写的（制品写权限在 API 层已经判过，这里
+    ///   再钉一道，避免点名别人写在别人制品上的评论进对话）；
+    /// - `delivery in ('queued','note')`：`sent` 不重复送；`note` 是前端
+    ///   "立即发送"的落库形态（先 note，再随 send 投）。
+    ///
+    /// 与排队领取一样，选出 + 置 `sent` + 记已读在一条语句里，`for update
+    /// skip locked` 让并发两次同名 send 不会重复带同一批。
+    pub async fn deliver_comments(
+        pool: &PgPool,
+        user_id: &str,
+        comment_ids: &[Uuid],
+    ) -> Result<Vec<QueuedCommentRow>, sqlx::Error> {
+        sqlx::query_as::<_, QueuedCommentRow>(&format!(
+            "with claimed as ( \
+                 select c.id from artifact_comments c \
+                 where c.id = any($2::uuid[]) \
+                   and c.author = $1 \
+                   and c.deleted_at is null \
+                   and c.delivery in ('queued', 'note') \
+                 order by c.created_at asc, c.id asc \
+                 for update of c skip locked \
+             ), updated as ( \
+                 update artifact_comments c \
+                 set delivery = 'sent', thread_id = null, updated_at = now() \
+                 from claimed \
+                 where c.id = claimed.id \
+                 returning {QUEUED_COMMENT_COLUMNS} \
+             ), marks as ( \
+                 insert into artifact_comment_reads (user_id, comment_id) \
+                 select $1, id from claimed \
+                 on conflict (user_id, comment_id) do update set read_at = now() \
+                 returning comment_id \
+             ) \
+             select updated.*, a.path as artifact_path, \
+                    coalesce(( \
+                        select jsonb_agg(m.body order by m.seq) \
+                        from artifact_comment_messages m \
+                        where m.comment_id = updated.id), '[]'::jsonb) as replies \
+             from updated join artifacts a on a.id = updated.artifact_id \
+             order by updated.created_at asc, updated.id asc"
+        ))
+        .bind(user_id)
+        .bind(comment_ids)
         .fetch_all(pool)
         .await
     }

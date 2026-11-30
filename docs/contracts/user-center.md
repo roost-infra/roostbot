@@ -19,20 +19,37 @@
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
-| POST | `/api/v1/users` | `{display_name?, avatar_url?}` | `200`（已存在）/ `201`（新建）+ `Content-Location: /api/v1/users/me`，body = User |
-| POST | `/api/v1/auth/sync` | `{display_name?, avatar_url?}` | `200` User |
+| POST | `/api/v1/users` | `{display_name?, avatar_url?, email?, timezone?, locale?, onboarding_completed?, personalization_completed?}`（`name` 是 `display_name` 别名） | `200`（已存在）/ `201`（新建）+ `Content-Location: /api/v1/users/me`，body = User |
+| POST | `/api/v1/auth/sync` | 同上 | `200` User |
 
 - `user_id` 只来自 JWT 的 `sub`（`Principal`）。请求体里的 `id` / `sub` /
   `plan_tier` / `created_at` **不在 DTO 里，传了也被忽略**。
 - `plan_tier` 只由 `UserStore::set_plan_tier`（订阅 webhook / 运维）修改。
-- `auth/sync` 幂等：两次调用只有一行，`created_at` 不变。
+- `auth/sync` 幂等：两次调用只有一行，`created_at` 不变；资料字段**只补缺**，
+  不覆盖用户通过 `PUT /users/me` 保存的显式值（auth 每次登录都会带浏览器
+  探测的 timezone）。
+- `email` / `timezone` / `locale` / `onboarding_completed` /
+  `personalization_completed` 落在 `user_preferences.payload.other_preference`；
+  `GET /users/me` 读同一份数据。显式的 onboarding/personalization 布尔值优先，
+  缺省时兼容旧推导（dsalpha onboarding 标记 / `has_api_key`）。
 
 User 对象（与批次 2 的 `GET /users/me` 一致）：
 
 ```jsonc
-{ "id": "...", "display_name": null, "avatar_url": null, "plan_tier": 0,
-  "created_at": "...", "updated_at": "..." }
+{
+  "id": "...", "user_id": "...",       // user_id 是 id 的别名
+  "display_name": null, "name": null,  // name 是 display_name 的别名
+  "avatar_url": null, "plan_tier": 0, "access_tier": 0,
+  "email": null, "timezone": null, "locale": "en",
+  "has_api_key": false, "has_oauth_token": false,
+  "onboarding_completed": false, "personalization_completed": false,
+  "deployment_serves": false,
+  "created_at": "...", "updated_at": "..."
+}
 ```
+
+形状真相是 `contract/fixtures/users-me.json`；各资料字段的存储、校验与
+`auth/sync` 只补缺语义见 `docs/design/user-profile.md`。
 
 ## 2. 头像
 

@@ -13,7 +13,7 @@
 | 微信通道 | **未配置**：上游没配时设置页显示"未配置"，不是可打开的开关 |
 | `voice_input_enabled` | **生效**：前端输入框据此保留麦克风（浏览器 Web Speech 支持时） |
 | `artifact_comment_enter` / `artifact_answers` | **生效**：前端评论框 / 发送上下文消费 |
-| `artifact_comment_destination` | **仅保存**：服务端 `GET /artifacts/{id}/destinations` 仍是占位，UI 已标注 |
+| `artifact_comment_destination` | **生效**：服务端 `GET /artifacts/{id}/destinations` 按它解析 `default` |
 
 ## 字段表
 
@@ -39,9 +39,12 @@
 | `other_preference.voice_input_enabled` | `apps/web/src/components/ui/chat-input.tsx` | 生效（前端） | 只在浏览器支持语音时显示麦克风；依赖 Web Speech API |
 | `other_preference.artifact_comment_enter` | `apps/web/src/pages/ChatAgent/components/viewers/html/comments/CommentComposer.tsx` | 生效（前端） | 回车 = 入队 / 立即发送 |
 | `other_preference.artifact_answers` | `apps/web/src/pages/ChatAgent/components/artifactComments/sendContext.ts` | 生效（前端） | 完整回答放聊天 / 评论下 |
-| `other_preference.artifact_comment_destination` | 无 | **仅保存** | 服务端目的地接口是占位；设置页描述已明说 |
+| `other_preference.artifact_comment_destination` | `routes/artifacts.rs::list_destinations`（`default.rule`/`default.thread`） | 生效 | beside / creator / new 三种解析；binding 优先 |
 | `channel` 微信（部署配置） | `integrations/wechat.rs::status` | 未配置时只读 | status 回 `configured:false`，设置页显示"未配置" |
-| `model_preference` / `theme` / `locale` / transcript 显示项 | 前端 | 生效（前端） | 不属于服务端语义 |
+| `model_preference` / `theme` / transcript 显示项 | 前端 | 生效（前端） | 不属于服务端语义 |
+| `other_preference.locale` | 写：`apps/web/src/hooks/useLocaleChoice.ts` / `pages/Settings/panels/GeneralPanel.tsx`；读：`hooks/useUser.ts` | 生效（前端） | `PUT /users/me` 服务端持久化；合法值 `en` / `en-US` / `zh` / `zh-CN`，非法 → 400；前端 `auth/sync` 故意不带 locale（见 `docs/design/user-profile.md`） |
+| `other_preference.timezone` | `conversation::sync_session_system`（会话时区段）+ `apps/web/src/hooks/useHomeTimezone.ts` | 生效 | Settings 写（`PUT /users/me`）；`auth/sync` 只补缺，不覆盖显式值 |
+| `other_preference.onboarding_completed` / `personalization_completed` | `apps/web/src/pages/Onboarding/OnboardingProvider.tsx`、`pages/ChatAgent/components/ChatView.tsx` | 生效（前端） | 显式布尔优先；缺省回退 dsalpha onboarding 标记 / `has_api_key`（#237） |
 | `trading_permission.level` | `UserStore` → 交易域 | 生效（读路径） | 交易域工具还没接入；不在本 issue 范围 |
 
 <!-- /coderabbit-ai-generated:v1 -->
@@ -112,9 +115,8 @@
 
 ## 仅保存清单
 
-- `other_preference.artifact_comment_destination`：服务端
-  `GET /api/v1/artifacts/{id}/destinations` 仍返回空占位
-  （`routes/artifacts.rs::list_destinations`），文件查看器用的是服务端答案，
-  不是这条偏好。设置页描述写明"当前仅保存"；等目的地接口实现后再改状态。
+- ~~`other_preference.artifact_comment_destination`~~：issue #239 起**生效**，
+  服务端 `GET /api/v1/artifacts/{id}/destinations` 读它解析默认目标（binding
+  优先；creator 不可用时退 beside），见 `docs/contracts/artifacts.md` §3.1。
 - 微信不是"仅保存"：它根本没有可写的服务端开关，只有部署级上游配置；未配置时
   设置页显式说明缺什么，不提供假开关。

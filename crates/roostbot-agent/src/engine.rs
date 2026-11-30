@@ -26,7 +26,7 @@ use crate::event::{AgentEvent, AgentStatus, ToolOutcome};
 use crate::inbox::{AgentInbox, InboxDisposition, InboxKind};
 use crate::message::{Message, Role, ToolCall};
 use crate::middleware::{Flow, MiddlewareChain, TurnCtx};
-use crate::model::{Model, ModelError, ModelRequest, StreamPiece, Usage};
+use crate::model::{Model, ModelError, ModelRequest, ModelUsage, StreamPiece, Usage};
 use crate::prefix_diag::{FoldSeam, PrefixDiag};
 use crate::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 
@@ -242,6 +242,18 @@ pub struct Engine {
     /// 只用于 issue #187 的观测口径（`model_fallback.from_model` / `Usage.model`）。
     /// `None` = 调用方没接线（老测试 / 直接构造 `Engine` 的地方），退化用 `label()`。
     primary_key: Option<String>,
+    /// 主模型的 provider 名（issue #229 的 `model_usage[].provider`）。
+    ///
+    /// `None` = 调用方没接线；条目里 provider 也为 `None`，不编造。
+    primary_provider: Option<String>,
+    /// 本回合模型调用用量的来源标签（issue #229）。
+    ///
+    /// 普通回合 `None`；子代理线程由起跑方标成 `Some("subagent")`。
+    usage_source: Option<String>,
+    /// 本回合的模型调用是否走用户自带 key（BYOK）。
+    ///
+    /// 默认 `false`；目前由起跑方显式接线（目录解析还没有区分平台 key / 用户 key）。
+    usage_byok: bool,
     /// 降级链（issue #187）。空 = 与引入降级前完全一样。
     fallbacks: Vec<FallbackModel>,
     tools: Arc<ToolRegistry>,
@@ -293,6 +305,9 @@ impl Engine {
         Self {
             model,
             primary_key: None,
+            primary_provider: None,
+            usage_source: None,
+            usage_byok: false,
             fallbacks: Vec::new(),
             tools,
             middlewares,
@@ -351,6 +366,29 @@ impl Engine {
     #[must_use]
     pub fn with_model_key(mut self, key: impl Into<String>) -> Self {
         self.primary_key = Some(key.into());
+        self
+    }
+
+    /// 接线主模型的 provider 名（issue #229）：进 `model_usage[].provider`。
+    ///
+    /// 不接时条目里的 provider 是 `None`，不拿 `label()` 之类的值冒充 provider。
+    #[must_use]
+    pub fn with_model_provider(mut self, provider: impl Into<String>) -> Self {
+        self.primary_provider = Some(provider.into());
+        self
+    }
+
+    /// 接线本回合模型用量的来源（issue #229）：子代理线程传 `"subagent"`。
+    #[must_use]
+    pub fn with_usage_source(mut self, source: impl Into<String>) -> Self {
+        self.usage_source = Some(source.into());
+        self
+    }
+
+    /// 本回合的模型调用是否走用户自带 key（issue #229 的 `model_usage[].byok`）。
+    #[must_use]
+    pub const fn with_usage_byok(mut self, byok: bool) -> Self {
+        self.usage_byok = byok;
         self
     }
 
@@ -633,6 +671,20 @@ impl Engine {
                     compression_ran = true;
                     // 压缩后的消息才是本步真正发给模型的内容。
                     request.messages.clone_from(&ctx.messages);
+                    // issue #229：摘要调用也是一次真实模型调用，必须单独记一条
+                    // `model_usage` 并计入回合聚合值——否则按模型计价会漏掉它。
+                    // 摘要复用主模型句柄（T8b），身份按主模型接线。
+                    if let Some(summary_usage) = report.usage.clone() {
+                        let mut call = summary_usage;
+                        call.model_usage = vec![ModelUsage::from_usage(
+                            &call,
+                            self.primary_key(),
+                            self.primary_provider.clone(),
+                            self.usage_source.clone(),
+                            self.usage_byok,
+                        )];
+                        usage.add(call);
+                    }
                     if mid_turn {
                         compressed_mid_turn = true;
                         tracing::warn!(
@@ -769,6 +821,8 @@ impl Engine {
                 response,
                 text: streamed_text,
                 reasoning: streamed_reasoning,
+                model_key,
+                provider,
             } = streamed;
             let mut response = response;
 
@@ -811,7 +865,18 @@ impl Engine {
             // 引擎看不到的观察值（例如 `ImageCapture` 的图片数量/字节数），
             // 提前 add 会把它们丢掉。先汇总再处理 Stop/Interrupt，保证这些
             // 终态的 usage 也包含本步。
-            usage.add(response.usage.clone());
+            //
+            // issue #229：每次成功响应都切一条 `model_usage`，模型 / provider /
+            // 来源来自**真正接住这次调用**的候选；降级前后分别保留，不按模型合并。
+            let mut step_usage = response.usage.clone();
+            step_usage.model_usage = vec![ModelUsage::from_usage(
+                &step_usage,
+                model_key,
+                provider,
+                self.usage_source.clone(),
+                self.usage_byok,
+            )];
+            usage.add(step_usage);
             match flow {
                 // 同 `before_turn`：调用级判定在这里没有意义。
                 Flow::Continue | Flow::Refuse { .. } => {}
@@ -1097,7 +1162,7 @@ impl Engine {
         candidates.push(Candidate {
             model: &self.model,
             key: self.primary_key(),
-            provider: None,
+            provider: self.primary_provider.as_deref(),
         });
         for fallback in &self.fallbacks {
             candidates.push(Candidate {
@@ -1112,9 +1177,12 @@ impl Engine {
                 .stream_model_with_retry(ctx, request, candidate.model)
                 .await
             {
-                Ok(streamed) => {
+                Ok(mut streamed) => {
                     // 观测（issue #187）：本回合实际服务的模型 = 最后一步接住的那个。
                     usage.model = Some(key.clone());
+                    // issue #229：把这次成功响应的身份带回主循环，按模型记账。
+                    streamed.model_key.clone_from(key);
+                    streamed.provider = candidate.provider.map(str::to_owned);
                     return Ok(streamed);
                 }
                 Err(failure) => {
@@ -1200,6 +1268,8 @@ impl Engine {
                         response,
                         text: streamed_text,
                         reasoning: streamed_reasoning,
+                        model_key: String::new(),
+                        provider: None,
                     });
                 }
                 Err(err) => {
@@ -1575,6 +1645,11 @@ struct StreamedResponse {
     response: crate::model::ModelResponse,
     text: String,
     reasoning: String,
+    /// 实际服务的目录 key（issue #229）：由 `stream_with_retry` 在成功时填。
+    model_key: String,
+    /// 实际服务的 provider（issue #229）：主模型来自 `with_model_provider`，
+    /// 降级候选来自 `FallbackModel::provider`。
+    provider: Option<String>,
 }
 
 /// 已经 spawn、等待按序收货的工具调用。
@@ -1728,6 +1803,18 @@ fn log_turn_usage(usage: &Usage) {
             cache_read_tokens = usage.cache_read_tokens,
             hit_ratio = ratio.unwrap_or(0.0),
             "回合前缀缓存命中率低于 {CACHE_HIT_RATIO_WARN}"
+        );
+    }
+    // issue #229：逐模型求和与聚合值不一致说明记账漏了条目——计价会少算，
+    // 但回合本身已经跑完，只能告警（测试守住新数据的这条不变量）。
+    if !usage.model_usage_is_consistent() {
+        tracing::warn!(
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens,
+            cache_read_tokens = usage.cache_read_tokens,
+            cache_write_tokens = usage.cache_write_tokens,
+            model_usage_entries = usage.model_usage.len(),
+            "model_usage 之和与回合聚合用量不一致"
         );
     }
 }
@@ -2045,6 +2132,8 @@ mod tests {
     #[derive(Debug)]
     enum FakeStep {
         Text(&'static str),
+        /// 返回一次工具调用（多步回合测试用）。
+        ToolCall(&'static str),
         Fail(ModelError),
         /// 先发一段增量再失败（验证"已发增量不再重试"）。
         DeltaThenFail(ModelError),
@@ -2079,6 +2168,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.next() {
                 Some(FakeStep::Text(text)) => Ok(text_response(text)),
+                Some(FakeStep::ToolCall(name)) => Ok(tool_call_response(name)),
                 Some(FakeStep::Fail(err) | FakeStep::DeltaThenFail(err)) => Err(err),
                 None => Err(ModelError::Upstream("脚本已耗尽".to_owned())),
             }
@@ -2095,6 +2185,7 @@ mod tests {
                     sink(StreamPiece::Text(text.to_owned()));
                     Ok(text_response(text))
                 }
+                Some(FakeStep::ToolCall(name)) => Ok(tool_call_response(name)),
                 Some(FakeStep::DeltaThenFail(err)) => {
                     sink(StreamPiece::Text("半截".to_owned()));
                     Err(err)
@@ -3163,6 +3254,12 @@ mod tests {
                 tokens_after: before.saturating_sub(1),
                 dropped_turns: 1,
                 summary: Some("旧历史摘要".to_owned()),
+                // 摘要调用也是模型调用：引擎必须把它记账（issue #229）。
+                usage: Some(Usage {
+                    input_tokens: 30,
+                    output_tokens: 6,
+                    ..Usage::default()
+                }),
             })
         }
     }
@@ -3184,7 +3281,21 @@ mod tests {
             &sink,
         );
 
-        engine.run(&mut ctx).await.expect("压缩不能让回合失败");
+        let outcome = engine.run(&mut ctx).await.expect("压缩不能让回合失败");
+
+        // issue #229：摘要调用是一次真实模型调用，必须单列一条并计入聚合值。
+        let usage = outcome.usage();
+        assert_eq!(usage.model_usage.len(), 2, "主调用 + 摘要调用各一条");
+        assert!(
+            usage
+                .model_usage
+                .iter()
+                .any(|entry| entry.input_tokens == 30 && entry.output_tokens == 6),
+            "摘要调用的 usage 必须落成独立条目: {:?}",
+            usage.model_usage
+        );
+        assert_eq!(usage.input_tokens, 40, "聚合值 = 主调用 10 + 摘要 30");
+        assert!(usage.model_usage_is_consistent());
 
         let requests = model.captured();
         assert_eq!(requests.len(), 1);
@@ -3909,6 +4020,99 @@ mod tests {
             key: "backup-model".to_owned(),
             provider: "backup-provider".to_owned(),
         }])
+    }
+
+    /// issue #229 验收：单模型回合只记一条，provider / model / token 字段正确，
+    /// 且逐模型求和与聚合值一致。
+    #[tokio::test]
+    async fn single_model_turn_records_one_model_usage_entry() {
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("hello")])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_model_key("deepseek-chat")
+        .with_model_provider("deepseek");
+
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("回合应成功");
+        let usage = outcome.usage();
+
+        assert_eq!(usage.model_usage.len(), 1);
+        let entry = &usage.model_usage[0];
+        assert_eq!(entry.model, "deepseek-chat");
+        assert_eq!(entry.provider.as_deref(), Some("deepseek"));
+        assert_eq!(entry.input_tokens, 10);
+        assert_eq!(entry.output_tokens, 5);
+        assert_eq!(entry.source, None, "普通回合没有子代理来源标记");
+        assert!(!entry.byok);
+        assert!(!entry.estimated);
+        assert!(usage.model_usage_is_consistent());
+    }
+
+    /// issue #229 验收：降级前后两个模型的用量分别记录，不合并成一条。
+    #[tokio::test]
+    async fn fallback_turn_records_each_served_model_separately() {
+        let primary = Arc::new(FakeModel::new(vec![
+            FakeStep::ToolCall("echo"),
+            FakeStep::Fail(ModelError::upstream(RetryReason::RateLimit, "429")),
+        ]));
+        let backup = Arc::new(FakeModel::new(vec![FakeStep::Text("兜底成功")]));
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(FixedTool::new("echo", true)));
+        let engine = Engine::new(primary, Arc::new(registry), MiddlewareChain::new(), 4)
+            .with_model_key("primary-model")
+            .with_model_provider("primary-provider")
+            .with_max_model_retries(0)
+            .with_fallbacks(vec![FallbackModel {
+                model: backup,
+                key: "backup-model".to_owned(),
+                provider: "backup-provider".to_owned(),
+            }]);
+
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("降级后应成功");
+        let usage = outcome.usage();
+
+        assert_eq!(usage.steps, 2);
+        assert_eq!(usage.fallbacks, 1);
+        assert_eq!(usage.model_usage.len(), 2, "两个模型分别记录");
+        assert_eq!(usage.model_usage[0].model, "primary-model");
+        assert_eq!(
+            usage.model_usage[0].provider.as_deref(),
+            Some("primary-provider")
+        );
+        assert_eq!(usage.model_usage[1].model, "backup-model");
+        assert_eq!(
+            usage.model_usage[1].provider.as_deref(),
+            Some("backup-provider")
+        );
+        assert_eq!(usage.model_usage[0].input_tokens, 3);
+        assert_eq!(usage.model_usage[1].input_tokens, 10);
+        assert!(usage.model_usage_is_consistent());
+    }
+
+    /// issue #229 验收：子代理来源可区分（子代理在存储上是独立 run）。
+    #[tokio::test]
+    async fn subagent_turn_marks_model_usage_source() {
+        let engine = Engine::new(
+            Arc::new(ScriptedModel::new(vec![text_response("child")])),
+            Arc::new(ToolRegistry::new()),
+            MiddlewareChain::new(),
+            4,
+        )
+        .with_model_key("child-model")
+        .with_model_provider("child-provider")
+        .with_usage_source("subagent");
+
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+        let outcome = engine.run(&mut ctx).await.expect("回合应成功");
+        let entry = &outcome.usage().model_usage[0];
+        assert_eq!(entry.source.as_deref(), Some("subagent"));
     }
 
     /// 主模型 429 → 自动切到 fallback，回合成功，事件与 usage 都记上了。

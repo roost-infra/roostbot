@@ -118,9 +118,7 @@ async fn thread_workspace(
 }
 
 fn principal(user_id: &str) -> Principal {
-    Principal {
-        user_id: user_id.to_owned(),
-    }
+    Principal::new(user_id)
 }
 
 // ------------------------------------------------------------------ 错误翻译
@@ -187,6 +185,7 @@ fn map_artifact(err: ArtifactError) -> AgentToolError {
         | ArtifactError::UserNotFound(_)
         | ArtifactError::GrantReadOnly
         | ArtifactError::GrantExpiry
+        | ArtifactError::DestinationUnavailable
         | ArtifactError::InvalidAfter => AgentToolError::Failed("制品请求非法".to_owned()),
         ArtifactError::Api(err) => map_api(&err),
     }
@@ -660,6 +659,8 @@ impl ArtifactService for ApiArtifacts {
             title.map(str::to_owned),
             label.map(str::to_owned),
             name,
+            // 生成该制品的线程 = 这条 agent 线程（issue #239 的 creator 目标）。
+            Some(thread_id),
         )
         .await
         .map_err(map_artifact)?;

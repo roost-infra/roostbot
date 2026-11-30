@@ -98,6 +98,21 @@ async fn put(app: &axum::Router, path: &str, token: &str, payload: &Value) -> Re
         .unwrap()
 }
 
+async fn post(app: &axum::Router, path: &str, token: &str, payload: &Value) -> Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
 async fn delete(app: &axum::Router, path: &str, token: &str) -> Response {
     app.clone()
         .oneshot(
@@ -181,6 +196,190 @@ async fn put_me_updates_display_name() {
     .await;
     assert_eq!(created.status(), StatusCode::OK);
     assert_eq!(body_json(created).await["display_name"], "New");
+}
+
+/// #237：Settings 的 GeneralPanel 只发 `{locale}` / `{timezone}`；部分更新
+/// 不能把兄弟字段（含 display_name）冲掉，刷新后 GET 必须还是新值。
+#[tokio::test]
+async fn put_me_updates_locale_and_timezone_independently() {
+    let app = app();
+    let first = put(
+        &app,
+        "/api/v1/users/me",
+        TOKEN,
+        &json!({
+            "display_name": "Ada Lovelace",
+            "locale": "en-US",
+            "timezone": "Asia/Shanghai",
+        }),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = body_json(first).await;
+    assert_eq!(first["locale"], "en-US");
+    assert_eq!(first["timezone"], "Asia/Shanghai");
+
+    // 只改语言：时区与 display_name 必须保持。
+    let second = put(
+        &app,
+        "/api/v1/users/me",
+        TOKEN,
+        &json!({ "locale": "zh-CN" }),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second = body_json(second).await;
+    assert_eq!(second["locale"], "zh-CN");
+    assert_eq!(second["timezone"], "Asia/Shanghai");
+    assert_eq!(second["display_name"], "Ada Lovelace");
+
+    // 刷新后仍是落库的值，而不是回到默认。
+    let fetched = body_json(get(&app, "/api/v1/users/me", TOKEN).await).await;
+    assert_eq!(fetched["locale"], "zh-CN");
+    assert_eq!(fetched["timezone"], "Asia/Shanghai");
+}
+
+/// #237：非法 email / timezone / locale 都是 400，并且不改动已有资料。
+#[tokio::test]
+async fn put_me_rejects_invalid_profile_fields_without_writing() {
+    let app = app();
+    let seeded = put(
+        &app,
+        "/api/v1/users/me",
+        TOKEN,
+        &json!({"email": "ada@example.com", "timezone": "UTC", "locale": "en-US"}),
+    )
+    .await;
+    assert_eq!(seeded.status(), StatusCode::OK);
+
+    for payload in [
+        json!({"email": "not-an-email"}),
+        json!({"timezone": "Mars/Olympus"}),
+        json!({"locale": "fr-FR"}),
+    ] {
+        let response = put(&app, "/api/v1/users/me", TOKEN, &payload).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "payload {payload} 应被拒绝"
+        );
+        let detail = body_json(response).await;
+        assert!(
+            detail["detail"]["message"].as_str().is_some(),
+            "错误体必须是 {{detail: {{message}}}} 形状: {detail}"
+        );
+    }
+
+    let fetched = body_json(get(&app, "/api/v1/users/me", TOKEN).await).await;
+    assert_eq!(fetched["email"], "ada@example.com");
+    assert_eq!(fetched["timezone"], "UTC");
+    assert_eq!(fetched["locale"], "en-US");
+}
+
+/// #237：onboarding / personalization 是显式存储的布尔值，不再只由
+/// `has_api_key` 推导；显式 false 必须能压过旧推导。
+#[tokio::test]
+async fn onboarding_and_personalization_round_trip() {
+    let app = app();
+    let response = put(
+        &app,
+        "/api/v1/users/me",
+        TOKEN,
+        &json!({
+            "onboarding_completed": true,
+            "personalization_completed": true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["onboarding_completed"], true);
+    assert_eq!(updated["personalization_completed"], true);
+
+    // 显式 false 覆盖旧的 "有 key 就算完成" 推导。
+    put(
+        &app,
+        "/api/v1/users/me/api-keys",
+        TOKEN,
+        &json!({"provider": "openai", "key": "sk-test-personalization"}),
+    )
+    .await;
+    let response = put(
+        &app,
+        "/api/v1/users/me",
+        TOKEN,
+        &json!({"personalization_completed": false}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["has_api_key"], true);
+    assert_eq!(updated["personalization_completed"], false, "显式值优先");
+
+    let fetched = body_json(get(&app, "/api/v1/users/me", TOKEN).await).await;
+    assert_eq!(fetched["onboarding_completed"], true);
+    assert_eq!(fetched["personalization_completed"], false);
+}
+
+/// #237：auth/sync 是登录时的**补缺**，不能覆盖用户在 Settings 里显式保存的
+/// email / timezone / display_name（auth 每次都会带浏览器探测的 timezone）。
+#[tokio::test]
+async fn auth_sync_fills_missing_but_never_overwrites_explicit_profile() {
+    let app = app();
+    let explicit = put(
+        &app,
+        "/api/v1/users/me",
+        TOKEN,
+        &json!({
+            "display_name": "User Chosen",
+            "email": "user@example.com",
+            "timezone": "America/New_York",
+        }),
+    )
+    .await;
+    assert_eq!(explicit.status(), StatusCode::OK);
+
+    let sync = post(
+        &app,
+        "/api/v1/auth/sync",
+        TOKEN,
+        &json!({
+            "name": "Auth Name",
+            "email": "auth@example.com",
+            "timezone": "Asia/Tokyo",
+            "avatar_url": "https://example.com/auth.png",
+        }),
+    )
+    .await;
+    assert_eq!(sync.status(), StatusCode::OK);
+
+    let fetched = body_json(get(&app, "/api/v1/users/me", TOKEN).await).await;
+    assert_eq!(fetched["display_name"], "User Chosen", "显式姓名优先");
+    assert_eq!(fetched["email"], "user@example.com", "显式邮箱优先");
+    assert_eq!(
+        fetched["timezone"], "America/New_York",
+        "显式时区优先于登录探测值"
+    );
+    // 没有显式值的字段仍然补上。
+    assert_eq!(fetched["avatar_url"], "https://example.com/auth.png");
+
+    // 新用户第一次 sync：auth 的字段落库（email 不再是诚实 null）。
+    let fresh = post(
+        &app,
+        "/api/v1/auth/sync",
+        "fresh-auth-token",
+        &json!({
+            "name": "Fresh",
+            "email": "fresh@example.com",
+            "timezone": "Europe/Berlin",
+        }),
+    )
+    .await;
+    assert_eq!(fresh.status(), StatusCode::OK);
+    let fresh = body_json(fresh).await;
+    assert_eq!(fresh["display_name"], "Fresh");
+    assert_eq!(fresh["email"], "fresh@example.com");
+    assert_eq!(fresh["timezone"], "Europe/Berlin");
 }
 
 // ---------------------------------------------------------------- 偏好

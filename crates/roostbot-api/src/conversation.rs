@@ -681,6 +681,10 @@ pub(crate) struct RunStart {
     /// 与技能同一落点：历史尾部一条临时消息（见 `message_comments` 的模块文档）。
     /// 评论在起跑前已被领走（`delivery = sent`），这里只负责渲染。
     pub comments: Vec<crate::message_comments::InjectedComment>,
+    /// 用户发送这批评论时的阅读位置（issue #239；只有"立即发送"路径有）。
+    ///
+    /// `None` = 排队领取（下一次 send 自动带走），没有用户当下的阅读位置可带。
+    pub comment_reading: Option<crate::message_comments::CommentReading>,
     pub model: Arc<dyn Model>,
     /// 这一轮模型的上下文窗口（`models.json` 的 `context_window`）。
     ///
@@ -703,6 +707,8 @@ pub(crate) struct RunStart {
     /// 只用于 `model_*` 指标 label；模型句柄本身仍是 `model`。
     pub provider: String,
     pub model_key: String,
+    /// 模型用量来源（issue #229）：普通线程 `None`，子代理线程 `"subagent"`。
+    pub usage_source: Option<String>,
     /// 降级链（issue #187）：主模型失败且可降级时按顺序尝试。空 = 不降级。
     pub fallbacks: Vec<TurnModelFallback>,
     /// 子代理的角色预设（issue #190 第 4 条）。`None` = 普通线程 / 未知角色。
@@ -894,6 +900,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         skills,
         known_skills,
         comments,
+        comment_reading,
         model,
         context_window,
         bot,
@@ -902,6 +909,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         source,
         provider,
         model_key,
+        usage_source,
         fallbacks,
         role,
     } = start;
@@ -914,6 +922,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     let metrics = std::sync::Arc::new(MetricsRecorder::new());
     // 模型在这里换一层装饰器：`complete` / `stream` 逐次记墙钟，不需要改 `roostbot-agent`。
     // 压缩摘要复用同一个句柄，所以摘要的模型时间也计入本回合的 `model_ms`（它确实花了）。
+    //
+    // issue #229：`provider` 还等着进 `model_usage[].provider`，所以给 Engine 留一份。
+    let usage_provider = provider.clone();
     let model: Arc<dyn Model> = std::sync::Arc::new(TimedModel::new(
         model,
         metrics.clone(),
@@ -1232,7 +1243,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         if let Some(fs) = turn_fs {
             widget = widget.with_fs(fs);
         }
+        // 研究工具（issue #176）：web_search / news / portfolio / knowledge_search /
+        // workspace_history。`agent_deps.user_id` 是这一轮的归属主体，先留一份
+        // 再把它交给 `with_agent_tools`；能力缺失时各工具单独不注册。
+        let research_user = agent_deps.user_id.clone();
         let registry = roostbot_tools::with_agent_tools(registry, agent_deps.with_widget(widget));
+        let registry = crate::research_tools::attach(
+            registry,
+            &state,
+            &research_user,
+            thread_id,
+            workspace_id,
+        );
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
         // 桌面 gate：用户正握着这台电脑的 control 时，agent 的写工具要拒绝。
         // 工作区没绑电脑（本地 / 测试）时 gate 是透传，不改变既有行为。
@@ -1428,6 +1450,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 降级链（issue #187）：主模型的目录 key 给 `Usage.model` /
         // `model_fallback.from_model` 用；候选按清单顺序尝试。
         engine = engine.with_model_key(model_key.clone());
+        // issue #229：逐模型用量要带上 provider / 来源，Console 才能按模型计价。
+        engine = engine.with_model_provider(usage_provider);
+        if let Some(source) = usage_source {
+            engine = engine.with_usage_source(source);
+        }
         engine = engine.with_fallbacks(fallbacks);
         // 引擎侧 span / 指标（`model.call`、`tool.call`、`model_retries_total`…）：
         // 句柄从这里交给引擎，默认 disabled 时全部 no-op。
@@ -1484,7 +1511,10 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 排队的文件评论（issue #198）：同样追加在尾部，不进 items。放在技能
         // **之后**——评论是这一轮具体要改的地方，离模型最近。
         if !comments.is_empty() {
-            messages.push(Message::user(crate::message_comments::render(&comments)));
+            messages.push(Message::user(crate::message_comments::render_with_reading(
+                &comments,
+                comment_reading,
+            )));
         }
 
         let (result, next_turn) = {
@@ -1521,7 +1551,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         }
         // 终态落库要带用量：PG 写进 `runs.usage`，`GET /v1/runs/{id}` 原样透出
         // （含缓存读/写）。失败路径没有可信用量，传 `None`。
-        let usage = result.as_ref().ok().map(|outcome| outcome.usage().clone());
+        let mut usage = result.as_ref().ok().map(|outcome| outcome.usage().clone());
 
         // 关闭写入端并等写任务排空，再写终态：顺序反过来会让 GET 看到半截历史。
         drop(sink);
@@ -1540,6 +1570,16 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             Ok(EngineOutcome::Parked { .. }) => TurnStatus::Interrupted,
             Err(_) => TurnStatus::Failed,
         };
+        // issue #229：父 run 收口前把本回合派生的、已结束子代理的逐模型用量归集
+        // 进来。只在**终态**（completed / failed / cancelled）做：`interrupted`
+        // 的 park / 审批中断后面还会续跑，提前归集会让同一批调用出现在多个 run 上。
+        if matches!(
+            status,
+            TurnStatus::Completed | TurnStatus::Cancelled | TurnStatus::Failed
+        ) && let Some(usage) = usage.as_mut()
+        {
+            crate::subagent_usage::merge_subagent_usage(&state, thread_id, turn_id, usage).await;
+        }
         if let Err(err) = store
             .append(
                 thread_id,
@@ -1810,7 +1850,7 @@ async fn turn_workspace_fs(
         }
     };
     let user_id = bot_owner.map_or_else(|| workspace.owner_id.clone(), str::to_owned);
-    let principal = Principal { user_id };
+    let principal = Principal::new(user_id);
     // 默认后端（工作区目录本身）由 `workspace_composite_fs` 按 provider 统一选：
     // daytona 等远端 provider 换成沙箱执行器，local / docker 保持宿主 `LocalFs`。
     // 与 HTTP 文件面共用同一个构造——两套视角各自造后端就会再次漂移（issue #174）。
@@ -1841,11 +1881,15 @@ mod tests {
 
     use async_trait::async_trait;
     use roostbot_agent::message::ToolCall;
-    use roostbot_agent::model::{Model, ModelError, ModelRequest, ModelResponse, Usage};
+    use roostbot_agent::model::{
+        Model, ModelError, ModelRequest, ModelResponse, ModelUsage, Usage,
+    };
     use roostbot_core::{Env, Settings};
     use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
     use roostbot_protocol::{Thread, Turn, TurnStatus};
-    use roostbot_store::{ApprovalMode, BotStatus, MemoryThreadStore, NewSkill};
+    use roostbot_store::{
+        ApprovalMode, BotStatus, MemoryThreadStore, NewSkill, NewSubAgent, SubAgentStatus,
+    };
 
     use super::*;
 
@@ -2099,6 +2143,7 @@ mod tests {
                 skills,
                 known_skills,
                 comments: Vec::new(),
+                comment_reading: None,
                 model,
                 context_window: 128_000,
                 bot: None,
@@ -2107,6 +2152,7 @@ mod tests {
                 source: roostbot_telemetry::RunSource::Thread,
                 provider: "test".to_owned(),
                 model_key: "test-model".to_owned(),
+                usage_source: None,
                 fallbacks: Vec::new(),
                 // 这条测试路径是普通线程（不是子代理）：没有角色预设。
                 role: None,
@@ -2202,6 +2248,164 @@ mod tests {
             serde_json::to_value(&requests[1].tools).unwrap()
         );
         assert_eq!(requests[0].system, requests[1].system);
+    }
+
+    /// issue #229：父 run 收口时把已结束子代理的逐模型用量并入父 run 的
+    /// `runs.usage`（来源标记保持 `subagent`），聚合值与逐模型求和一致。
+    #[tokio::test]
+    async fn subagent_model_usage_is_merged_into_the_parent_run() {
+        let store = Arc::new(MemoryThreadStore::new());
+        let state = AppState::builder(test_settings(), None)
+            .with_thread_store(store.clone())
+            .build();
+
+        let workspace_id = WorkspaceId::now();
+        let parent_thread = ThreadId::now();
+        let parent_turn = TurnId::now();
+        let parent_run = RunId::now();
+        let child_thread = ThreadId::now();
+        let child_turn = TurnId::now();
+        let child_run = RunId::now();
+        let thread = |id: ThreadId, parent: Option<ThreadId>| Thread {
+            id,
+            workspace_id,
+            title: None,
+            parent_thread_id: parent,
+            bot_id: None,
+            settings: ThreadSettings::default(),
+            updated_at: String::new(),
+        };
+        store
+            .create(thread(parent_thread, None), "user-a")
+            .await
+            .expect("建父线程");
+        store
+            .create(thread(child_thread, Some(parent_thread)), "user-a")
+            .await
+            .expect("建子线程");
+
+        // 子代理已经在父回合结束前收口：用量落在子线程自己的 run 上。
+        store
+            .append(
+                child_thread,
+                ThreadEvent::TurnFinished {
+                    run_id: child_run,
+                    turn_id: child_turn,
+                    status: TurnStatus::Completed,
+                    usage: Some(Usage {
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        model_usage: vec![ModelUsage {
+                            call_id: Some("call-subagent".to_owned()),
+                            model: "deepseek-chat".to_owned(),
+                            provider: Some("deepseek".to_owned()),
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            source: Some("subagent".to_owned()),
+                            ..ModelUsage::default()
+                        }],
+                        ..Usage::default()
+                    }),
+                },
+            )
+            .await
+            .expect("写子 run 用量");
+        state
+            .stores
+            .subagent
+            .register(
+                NewSubAgent {
+                    name: "sa-test0001",
+                    thread_id: child_thread,
+                    parent_thread_id: parent_thread,
+                    user_id: "user-a",
+                    parent_turn_id: parent_turn,
+                    depth: 1,
+                    role: None,
+                    run_id: child_run,
+                    turn_id: child_turn,
+                },
+                3,
+            )
+            .await
+            .expect("登记子代理");
+        state
+            .stores
+            .subagent
+            .finish("sa-test0001", SubAgentStatus::Completed, Some("done"))
+            .await
+            .expect("子代理终态");
+
+        let turn = Turn {
+            id: parent_turn,
+            thread_id: parent_thread,
+            run_id: parent_run,
+            index: 1,
+            status: TurnStatus::Running,
+        };
+        persist_turn_start(&state, parent_thread, parent_run, turn, None)
+            .await
+            .expect("落父回合");
+        let model = Arc::new(RecordingModel::new(vec![ModelResponse {
+            text: Some("父回合完成".to_owned()),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Usage::default()
+            },
+            ..ModelResponse::default()
+        }]));
+        spawn_run(
+            &state,
+            RunStart {
+                thread_id: parent_thread,
+                workspace_id: None,
+                run_id: parent_run,
+                turn_id: parent_turn,
+                history: Vec::new(),
+                prompt: Some("交给子代理".to_owned()),
+                prompt_images: Vec::new(),
+                resume: Vec::new(),
+                skills: Vec::new(),
+                known_skills: None,
+                comments: Vec::new(),
+                model,
+                context_window: 128_000,
+                bot: None,
+                vault_file: None,
+                grant: None,
+                source: roostbot_telemetry::RunSource::Thread,
+                provider: "test".to_owned(),
+                model_key: "test-model".to_owned(),
+                usage_source: None,
+                fallbacks: Vec::new(),
+                role: None,
+            },
+        );
+        wait_finished(&store, parent_thread).await;
+
+        let facts = store
+            .usage_facts(parent_thread)
+            .await
+            .expect("读父线程用量");
+        let parent_usage = facts
+            .usages
+            .iter()
+            .flatten()
+            .next()
+            .expect("父 run 必须有用量");
+        assert_eq!(parent_usage.input_tokens, 110, "10 自己的 + 100 子代理");
+        assert_eq!(parent_usage.output_tokens, 25);
+        let merged = parent_usage
+            .model_usage
+            .iter()
+            .find(|entry| entry.source.as_deref() == Some("subagent"))
+            .expect("父 run 的 model_usage 必须含子代理条目");
+        assert_eq!(merged.call_id.as_deref(), Some("call-subagent"));
+        assert!(
+            parent_usage.model_usage_is_consistent(),
+            "逐模型求和必须等于聚合值: {parent_usage:?}"
+        );
     }
 
     /// 线程里**会话级** system 的正文（按写入顺序）。
@@ -3996,9 +4200,7 @@ mod tests {
         );
 
         // HTTP 文件面：同一棵沙箱树里必须看见刚写的文件。
-        let principal = Principal {
-            user_id: "user-a".to_owned(),
-        };
+        let principal = Principal::new("user-a");
         let http_fs =
             crate::routes::workspaces::workspace_composite_fs_full(&state, &principal, &workspace)
                 .expect("HTTP 文件系统");

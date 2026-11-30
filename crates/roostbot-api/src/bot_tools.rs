@@ -918,7 +918,12 @@ mod tests {
         let target = seed_bot(&state, "user-a", ws.id, "摸鱼中").await;
         let mut paused = target.clone();
         paused.status = BotStatus::Paused;
-        state.stores.bots.update_bot(paused).await.unwrap();
+        state
+            .stores
+            .bots
+            .update_bot(paused, "user-a")
+            .await
+            .unwrap();
         let registry = registry_for(&state, ws.id, thread.id).await;
 
         let err = registry

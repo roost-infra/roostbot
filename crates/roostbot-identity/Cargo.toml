@@ -1,6 +1,6 @@
 [package]
 name = "roostbot-identity"
-description = "身份与租户：Bearer 提取、Principal、套餐等级读取。"
+description = "身份与租户：Supabase 兼容 JWT 校验（JWKS）、Principal、套餐等级读取。"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 axum = { workspace = true }
+# Supabase 兼容 JWT 验签：RS256 / ES256（#232）。只启用 aws-lc-rs 后端；
+# 它与 reqwest/rustls 用的是同一套加密实现，不额外引入第二套 TLS 栈。
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+reqwest = { workspace = true }
 roostbot-store = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
