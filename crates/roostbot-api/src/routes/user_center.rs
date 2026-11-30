@@ -437,6 +437,8 @@ pub async fn reset_preferences(
         .user
         .put_preferences(&principal.user_id, &json!({}))
         .await?;
+    // 重置后三份 profile 文件与 prompt 计数也要回到空（issue #236）。
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -574,6 +576,7 @@ pub async fn create_holding(
         )
         .await
         .map_err(map_store_error)?;
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
     Ok(created(
         &format!("/api/v1/users/me/portfolio/{}", holding.id),
         holding_json(&holding),
@@ -603,6 +606,7 @@ pub async fn update_holding(
         .update_holding(&principal.user_id, &holding_id, patch)
         .await
         .map_err(map_store_error)?;
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
     Ok(Json(holding_json(&holding)))
 }
 
@@ -612,13 +616,16 @@ pub async fn delete_holding(
     principal: Principal,
     AxumPath(holding_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    if state
+    let deleted = state
         .stores
         .user_center
         .delete_holding(&principal.user_id, &holding_id)
         .await
-        .map_err(map_store_error)?
-    {
+        .map_err(map_store_error)?;
+    // 删除失败 / 客户端重试（404）也刷新：上一次写的派生物可能停在删除前的
+    // 旧快照，删除请求是它的修复时机（DB 仍是真相）。
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
+    if deleted {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found_with(
@@ -797,6 +804,7 @@ pub async fn create_watchlist(
         .create_watchlist(&principal.user_id, &name, body.position.unwrap_or(0))
         .await
         .map_err(map_store_error)?;
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
     Ok(created(
         &format!("/api/v1/users/me/watchlists/{}", watchlist.id),
         watchlist_json(&watchlist),
@@ -826,6 +834,7 @@ pub async fn update_watchlist(
         )
         .await
         .map_err(map_store_error)?;
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
     Ok(Json(watchlist_json(&watchlist)))
 }
 
@@ -835,13 +844,15 @@ pub async fn delete_watchlist(
     principal: Principal,
     AxumPath(watchlist_id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    if state
+    let deleted = state
         .stores
         .user_center
         .delete_watchlist(&principal.user_id, &watchlist_id)
         .await
-        .map_err(map_store_error)?
-    {
+        .map_err(map_store_error)?;
+    // 同 delete_holding：重试 / 失败也刷新，修复可能停顿的旧快照。
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
+    if deleted {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found_with(
@@ -905,6 +916,7 @@ pub async fn add_watchlist_item(
         )
         .await
         .map_err(map_store_error)?;
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
     let location = format!(
         "/api/v1/users/me/watchlists/{watchlist_id}/items/{}",
         item.id
@@ -948,6 +960,7 @@ pub async fn update_watchlist_item(
         )
         .await
         .map_err(map_store_error)?;
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
     Ok(Json(item_json(&item)))
 }
 
@@ -964,13 +977,15 @@ pub async fn delete_watchlist_item(
             json!({ "code": "watchlist_item_not_found" }),
         ));
     };
-    if state
+    let deleted = state
         .stores
         .user_center
         .delete_watchlist_item(&principal.user_id, &watchlist_id, &item_id)
         .await
-        .map_err(map_store_error)?
-    {
+        .map_err(map_store_error)?;
+    // 同 delete_holding：重试 / 失败也刷新，修复可能停顿的旧快照。
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
+    if deleted {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::not_found_with(
