@@ -680,9 +680,7 @@ mod tests {
 
     async fn fixture(model: Arc<dyn Model>) -> (AppState, Principal, ThreadId) {
         let state = state(model);
-        let principal = Principal {
-            user_id: USER.to_owned(),
-        };
+        let principal = Principal::new(USER);
         let workspace = state
             .stores
             .workspace

@@ -669,9 +669,7 @@ mod preference_tests {
     #[tokio::test]
     async fn preference_patch_merges_instead_of_replacing() {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: "user-alice".to_owned(),
-        };
+        let principal = Principal::new("user-alice");
         let _ = put_preferences(
             State(state.clone()),
             principal.clone(),
@@ -764,9 +762,7 @@ mod preference_tests {
     #[tokio::test]
     async fn preference_values_must_be_booleans() {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: "user-alice".to_owned(),
-        };
+        let principal = Principal::new("user-alice");
 
         let err = put_preferences(
             State(state.clone()),

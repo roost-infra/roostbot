@@ -118,9 +118,7 @@ async fn thread_workspace(
 }
 
 fn principal(user_id: &str) -> Principal {
-    Principal {
-        user_id: user_id.to_owned(),
-    }
+    Principal::new(user_id)
 }
 
 // ------------------------------------------------------------------ 错误翻译
