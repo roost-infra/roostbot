@@ -1008,11 +1008,12 @@ async fn tgz_upload_works_too() {
     assert_eq!(skills[0].source_plugin.as_deref(), Some("market-brief"));
 }
 
-/// 组件种类枚举是公开契约的一部分（报告里只用 `skill` / `mcp`）。
+/// 组件种类枚举是公开契约的一部分（报告里用 `skill` / `mcp` / `subagent`）。
 #[test]
-fn component_kinds_are_skill_and_mcp_only() {
+fn component_kinds_cover_skills_mcp_and_subagents() {
     assert_eq!(ComponentKind::Skill.as_str(), "skill");
     assert_eq!(ComponentKind::Mcp.as_str(), "mcp");
+    assert_eq!(ComponentKind::Subagent.as_str(), "subagent");
 }
 
 // ------------------------------------------------------------ 6. 市场
@@ -1592,4 +1593,257 @@ async fn billing_unreachable_console_is_502() {
         body_json(response).await["detail"]["code"],
         "console_unavailable"
     );
+}
+
+// ------------------------------------------------------------ 9. P2 安装器（#255）
+
+/// 写一个可执行的假 MCP server 脚本，返回绝对路径。
+#[cfg(unix)]
+fn fake_stdio_server(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join("fake-mcp-server.sh");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("写假 server");
+    let mut permissions = std::fs::metadata(&path).expect("stat").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).expect("chmod");
+    path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_handshake_success_installs_and_failure_rejects_the_whole_package() {
+    let h = Harness::new();
+    let ok = fake_stdio_server(
+        h._dir.path(),
+        "IFS= read -r line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}'\nsleep 1\n",
+    );
+    let mcp = mcp_json(&json!({
+        "mcpServers": {
+            "fake": {"type": "stdio", "command": ok.to_string_lossy()}
+        }
+    }));
+    let response = upload(
+        &h.app,
+        &plugin_zip("handshake-ok", "1.0.0", &[("mcp.json", mcp)]),
+        "ok.zip",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(body_json(response).await["report"]["servers_created"], 1);
+
+    // 绝对路径命令存在但握手失败 → 422，且一个插件都不落库。
+    let bad = mcp_json(&json!({
+        "mcpServers": {"bad": {"type": "stdio", "command": "/bin/false"}}
+    }));
+    let response = upload(
+        &h.app,
+        &plugin_zip("handshake-bad", "1.0.0", &[("mcp.json", bad)]),
+        "bad.zip",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(response).await;
+    assert_eq!(detail["detail"]["code"], "mcp_handshake_failed");
+    assert_eq!(detail["detail"]["component"], "bad");
+    let names: Vec<String> = h
+        .stored_plugins()
+        .await
+        .into_iter()
+        .map(|plugin| plugin.name)
+        .collect();
+    assert_eq!(names, vec!["handshake-ok"], "失败的包不能留下插件行");
+}
+
+#[tokio::test]
+async fn subagents_fan_out_and_uninstall_removes_them() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "agent-pack",
+        "1.0.0",
+        &[(
+            "agents/reviewer.md",
+            "---\nname: Reviewer\ndescription: 审查代码\n---\n\n只读文件，给出审查意见。\n"
+                .as_bytes()
+                .to_vec(),
+        )],
+    );
+    let response = upload(&h.app, &bytes, "agent-pack.zip").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["report"]["subagents_created"], 1);
+    let subagent_component = created["report"]["components"]
+        .as_array()
+        .expect("组件")
+        .iter()
+        .find(|component| component["kind"] == "subagent")
+        .expect("subagent 结果");
+    assert_eq!(subagent_component["status"], "created");
+    assert_eq!(subagent_component["name"], "reviewer");
+    assert_eq!(subagent_component["renamed"], true);
+
+    let view = get_plugin_view(&h.app, "agent-pack").await;
+    assert_eq!(component(&view, "subagent", "reviewer")["enabled"], true);
+
+    let deleted = call(
+        &h.app,
+        Method::DELETE,
+        "/api/v1/plugins/agent-pack",
+        None,
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let subagents = h
+        .state
+        .stores
+        .plugins
+        .list_plugin_subagents(&h.user, "agent-pack")
+        .await
+        .expect("读 subagent");
+    assert!(subagents.is_empty(), "卸载必须删掉 subagent 行");
+}
+
+#[tokio::test]
+async fn content_hash_is_recorded_and_changes_on_update() {
+    let h = Harness::new();
+    assert_eq!(
+        upload(
+            &h.app,
+            &plugin_zip(
+                "market-brief",
+                "1.0.0",
+                &[("skills/a/SKILL.md", skill_md("v1"))]
+            ),
+            "a.zip"
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
+    let first = h.stored_plugins().await.pop().expect("插件行").content_hash;
+    assert!(first.starts_with("sha256:"), "content_hash: {first}");
+
+    let (content_type, body) = multipart(&[(
+        "file",
+        Some("market-brief.zip"),
+        plugin_zip(
+            "market-brief",
+            "1.0.0",
+            &[("skills/a/SKILL.md", skill_md("v2 changed"))],
+        )
+        .as_slice(),
+    )]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/market-brief/update/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let second = h.stored_plugins().await.pop().expect("插件行").content_hash;
+    assert_ne!(first, second, "内容变了，hash 必须变");
+}
+
+#[tokio::test]
+async fn declared_secret_requires_vault_or_upload() {
+    let h = Harness::new();
+    let manifest = raw(&json!({
+        "name": "needs-token",
+        "version": "1.0.0",
+        "secrets": [{"name": "GITHUB_TOKEN", "label": "GitHub token"}],
+    }));
+    let bytes = zip_file(&[
+        ("plugin.json", manifest),
+        (
+            "mcp.json",
+            mcp_json(&json!({
+                "mcpServers": {"github": {"type": "stdio", "command": "npx", "env": {"GITHUB_TOKEN": ""}}}
+            })),
+        ),
+    ]);
+
+    let refused = upload(&h.app, &bytes, "needs-token.zip").await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(refused).await;
+    assert_eq!(detail["detail"]["code"], "plugin_secrets_required");
+    assert_eq!(detail["detail"]["secrets"][0]["name"], "GITHUB_TOKEN");
+    assert!(h.stored_plugins().await.is_empty(), "缺凭据不能落库");
+
+    let (content_type, body) = multipart(&[
+        ("file", Some("needs-token.zip"), bytes.as_slice()),
+        ("secrets", None, br#"{"GITHUB_TOKEN":"ghp_test"}"#),
+    ]);
+    let response = call_ct(
+        &h.app,
+        Method::POST,
+        "/api/v1/plugins/upload",
+        Some(body),
+        Some(&content_type),
+        Some(ALICE),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(
+        created["report"]["secrets_created"],
+        json!(["GITHUB_TOKEN"])
+    );
+    let vault = h
+        .state
+        .stores
+        .mcp
+        .list_user_secrets(&h.user)
+        .await
+        .expect("读 vault");
+    assert!(vault.iter().any(|secret| secret.name == "GITHUB_TOKEN"));
+}
+
+#[tokio::test]
+async fn claude_dialect_upload_is_discovered() {
+    let h = Harness::new();
+    let bytes = zip_file(&[
+        (
+            ".claude-plugin/plugin.json",
+            raw(&json!({"name": "claude-pack", "version": "1.0.0"})),
+        ),
+        (
+            ".mcp.json",
+            mcp_json(&json!({
+                "mcpServers": {"fake": {"type": "stdio", "command": "npx"}}
+            })),
+        ),
+        ("skills/review/SKILL.md", skill_md("claude 方言")),
+    ]);
+    let response = upload(&h.app, &bytes, "claude-pack.zip").await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["plugin"]["name"], "claude-pack");
+    assert!(created["report"]["skills_created"].as_u64() == Some(1));
+    assert!(created["report"]["servers_created"].as_u64() == Some(1));
+}
+
+#[tokio::test]
+async fn unknown_mcp_field_rejects_the_package_before_any_write() {
+    let h = Harness::new();
+    let bytes = plugin_zip(
+        "strict-pack",
+        "1.0.0",
+        &[(
+            "mcp.json",
+            mcp_json(&json!({
+                "mcpServers": {"x": {"type": "stdio", "command": "npx", "surprise": true}}
+            })),
+        )],
+    );
+    let response = upload(&h.app, &bytes, "strict.zip").await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body_json(response).await["detail"]["code"],
+        "invalid_plugin_manifest"
+    );
+    assert!(h.stored_plugins().await.is_empty());
 }

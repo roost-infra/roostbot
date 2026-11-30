@@ -16,6 +16,8 @@
 //! - `POST …/sse-upgrades` 仍 501：sse → streamable HTTP 的升级属于 MCP 细节
 //!   （mcpp 批次），v1 不在这里猜。
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::multipart::Multipart;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -87,8 +89,10 @@ pub struct PluginView {
     pub enabled: bool,
     /// README 摘要（前 2000 字符）；原文在 export 里原样回写。
     pub readme_excerpt: Option<String>,
-    /// 技能 + MCP server 的当前状态（`enabled` / `disabled`）。
+    /// 技能 + MCP server + subagent 的当前状态（`enabled` / `disabled`）。
     pub components: Vec<ComponentStatus>,
+    /// 整包内容指纹（issue #255）。旧行（0061 之前）是空串。
+    pub content_hash: String,
     pub installed_at: String,
     pub updated_at: String,
 }
@@ -108,6 +112,7 @@ impl PluginView {
                 .as_ref()
                 .map(|readme| readme.chars().take(MAX_README_EXCERPT_CHARS).collect()),
             components,
+            content_hash: plugin.content_hash.clone(),
             installed_at: plugin.installed_at.clone(),
             updated_at: plugin.updated_at.clone(),
         }
@@ -199,12 +204,15 @@ fn created_response(location: &str, body: impl IntoResponse) -> Result<Response,
 struct UploadedPackage {
     filename: Option<String>,
     subdir: Option<String>,
+    /// `secrets` 字段（可选）：`{NAME: "value"}`，写入用户级 vault 后丢弃明文。
+    secrets: BTreeMap<String, String>,
     bytes: Vec<u8>,
 }
 
 async fn read_package(mut multipart: Multipart) -> Result<UploadedPackage, PluginError> {
     let mut filename = None;
     let mut subdir = None;
+    let mut secrets = BTreeMap::new();
     let mut bytes = None;
     loop {
         let field = multipart.next_field().await.map_err(|err| {
@@ -244,8 +252,41 @@ async fn read_package(mut multipart: Multipart) -> Result<UploadedPackage, Plugi
                 })?;
                 subdir = Some(text).filter(|value| !value.trim().is_empty());
             }
+            "secrets" => {
+                let text = field.text().await.map_err(|err| {
+                    PluginError::BadRequest(json!({
+                        "code": "invalid_upload",
+                        "field": "secrets",
+                        "reason": format!("secrets 读不了: {err}"),
+                    }))
+                })?;
+                let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+                    PluginError::BadRequest(json!({
+                        "code": "invalid_upload",
+                        "field": "secrets",
+                        "reason": format!("secrets 必须是 JSON 对象: {err}"),
+                    }))
+                })?;
+                let object = value.as_object().ok_or_else(|| {
+                    PluginError::BadRequest(json!({
+                        "code": "invalid_upload",
+                        "field": "secrets",
+                        "reason": "secrets 必须是 JSON 对象",
+                    }))
+                })?;
+                for (name, value) in object {
+                    let Some(value) = value.as_str() else {
+                        return Err(PluginError::BadRequest(json!({
+                            "code": "invalid_upload",
+                            "field": "secrets",
+                            "reason": format!("secret {name} 的值必须是字符串"),
+                        })));
+                    };
+                    secrets.insert(name.clone(), value.to_owned());
+                }
+            }
             _ => {
-                // 未知字段忽略：前端可能带 `secrets` 之类的新字段。
+                // 未知字段忽略：前端可能带新字段，不因未知字段拒绝整个上传。
             }
         }
     }
@@ -259,6 +300,7 @@ async fn read_package(mut multipart: Multipart) -> Result<UploadedPackage, Plugi
     Ok(UploadedPackage {
         filename,
         subdir,
+        secrets,
         bytes,
     })
 }
@@ -266,10 +308,18 @@ async fn read_package(mut multipart: Multipart) -> Result<UploadedPackage, Plugi
 /// 解包 + 校验放到阻塞线程：8 MiB 的 zip 解包不该占着 reactor。
 async fn parse_package(
     upload: UploadedPackage,
-) -> Result<(crate::plugins_package::ValidatedPackage, Option<String>), PluginError> {
+) -> Result<
+    (
+        crate::plugins_package::ValidatedPackage,
+        Option<String>,
+        BTreeMap<String, String>,
+    ),
+    PluginError,
+> {
     let UploadedPackage {
         filename,
         subdir,
+        secrets,
         bytes,
     } = upload;
     let source_ref = filename.clone();
@@ -284,7 +334,7 @@ async fn parse_package(
         }))
     })?
     .map_err(PluginError::from)?;
-    Ok((package, source_ref))
+    Ok((package, source_ref, secrets))
 }
 
 /// 供 `POST /plugins` / `POST /plugins/{name}/update` 用的诚实 501。
@@ -355,8 +405,9 @@ pub async fn upload_plugin(
     principal: Principal,
     multipart: Multipart,
 ) -> Result<Response, PluginError> {
-    let (package, source_ref) = parse_package(read_package(multipart).await?).await?;
-    let installed = plugin_fanout::install(&state, &principal, &package, source_ref).await?;
+    let (package, source_ref, secrets) = parse_package(read_package(multipart).await?).await?;
+    let installed =
+        plugin_fanout::install(&state, &principal, &package, source_ref, &secrets).await?;
     let name = installed.plugin.name.clone();
     let body = install_response(&state, &principal, installed).await?;
     let location = format!("/api/v1/plugins/{name}");
@@ -383,8 +434,9 @@ pub async fn update_plugin_upload(
     multipart: Multipart,
 ) -> Result<Json<InstallResponse>, PluginError> {
     let _ = owned_plugin(&state, &principal.user_id, &name).await?;
-    let (package, source_ref) = parse_package(read_package(multipart).await?).await?;
-    let installed = plugin_fanout::replace(&state, &principal, &name, &package, source_ref).await?;
+    let (package, source_ref, secrets) = parse_package(read_package(multipart).await?).await?;
+    let installed =
+        plugin_fanout::replace(&state, &principal, &name, &package, source_ref, &secrets).await?;
     install_response(&state, &principal, installed).await
 }
 

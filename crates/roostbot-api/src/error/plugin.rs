@@ -42,6 +42,10 @@ pub enum PluginError {
     InvalidEnabled,
     /// 409：路径名与包里 `plugin.json` 的 `name` 不一致。
     NameMismatch { name: String, path_name: String },
+    /// 422：包里声明了凭据，但 vault 与本次上传都没有。
+    SecretsRequired { secrets: Vec<Value> },
+    /// 422：MCP server 握手 / 探活失败（整包不装）。
+    ProbeFailed { component: String, reason: String },
     /// 413：上传的包超过 8 MiB。
     UploadTooLarge { limit: usize },
     /// 400 + 自定义 detail（页面插件的字段校验等）。
@@ -66,7 +70,9 @@ impl PluginError {
             }
             Self::InvalidManifest { .. }
             | Self::InvalidArchive { .. }
-            | Self::MultiplePlugins { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            | Self::MultiplePlugins { .. }
+            | Self::SecretsRequired { .. }
+            | Self::ProbeFailed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::InvalidName { .. } | Self::InvalidEnabled | Self::BadRequest(_) => {
                 StatusCode::BAD_REQUEST
             }
@@ -114,6 +120,15 @@ impl PluginError {
                 "code": "name_mismatch",
                 "name": name,
                 "path_name": path_name,
+            }),
+            Self::SecretsRequired { secrets } => json!({
+                "code": "plugin_secrets_required",
+                "secrets": secrets,
+            }),
+            Self::ProbeFailed { component, reason } => json!({
+                "code": "mcp_handshake_failed",
+                "component": component,
+                "reason": reason,
             }),
             Self::UploadTooLarge { limit } => json!({
                 "code": "upload_too_large",
@@ -203,6 +218,15 @@ impl From<PluginError> for ApiError {
                 "code": "name_mismatch",
                 "name": name,
                 "path_name": path_name,
+            })),
+            PluginError::SecretsRequired { secrets } => Self::unprocessable_with(json!({
+                "code": "plugin_secrets_required",
+                "secrets": secrets,
+            })),
+            PluginError::ProbeFailed { component, reason } => Self::unprocessable_with(json!({
+                "code": "mcp_handshake_failed",
+                "component": component,
+                "reason": reason,
             })),
             PluginError::UploadTooLarge { limit } => Self::payload_too_large_with(json!({
                 "code": "upload_too_large",

@@ -514,6 +514,7 @@ mod tests {
                 readme: None,
                 components: Vec::new(),
                 source_ref: None,
+                content_hash: String::new(),
                 enabled: true,
             })
             .await

@@ -21,12 +21,15 @@
 //! 组件报告；fan-out 中途失败时回滚已写行并删插件行。更新是"先删旧 fan-out
 //! 再装新的"，因此旧组件不会残留成孤儿。
 
+use std::collections::BTreeMap;
 use std::io::Write;
+use std::time::Duration;
 
 use roostbot_core::WorkspaceId;
 use roostbot_store::{
-    ComponentKind, MAX_SKILL_BYTES, MAX_SKILL_NAME_CHARS, McpServer, McpServerDraft, McpStoreError,
-    McpTransport, NewPlugin, NewSkill, Plugin, PluginComponent, SkillRecord, SkillStoreError,
+    ComponentKind, MAX_PLUGINS_PER_USER, MAX_SKILL_BYTES, MAX_SKILL_NAME_CHARS, McpServer,
+    McpServerDraft, McpStoreError, McpTransport, NewPlugin, NewPluginSubagent, NewSkill, Plugin,
+    PluginComponent, SkillRecord, SkillStoreError,
 };
 use serde_json::{Map, Value, json};
 
@@ -44,27 +47,37 @@ pub struct InstallReport {
     pub diagnostics: Vec<Diagnostic>,
     pub servers_created: usize,
     pub skills_created: usize,
+    pub subagents_created: usize,
+    /// 本次安装写进 vault 的凭据名（用户 multipart 里提供的值）。
+    pub secrets_created: Vec<String>,
+    /// 包里声明、但 vault 里仍缺的凭据（安装前已由 422 拒绝；成功时为空的防御字段）。
+    pub secrets_required: Vec<crate::plugins_package::SecretPlan>,
+    /// 没有被建模的包内顶层条目（README 之外的 LICENSE / 扩展目录）。
+    pub dropped_files: Vec<String>,
 }
 
 impl InstallReport {
-    fn new(components: Vec<PluginComponent>, diagnostics: Vec<Diagnostic>) -> Self {
-        let servers_created = components
-            .iter()
-            .filter(|component| {
-                component.kind == ComponentKind::Mcp && component.status == "created"
-            })
-            .count();
-        let skills_created = components
-            .iter()
-            .filter(|component| {
-                component.kind == ComponentKind::Skill && component.status == "created"
-            })
-            .count();
+    fn new(
+        components: Vec<PluginComponent>,
+        diagnostics: Vec<Diagnostic>,
+        secrets_created: Vec<String>,
+        package: &ValidatedPackage,
+    ) -> Self {
+        let count = |kind: ComponentKind| {
+            components
+                .iter()
+                .filter(|component| component.kind == kind && component.status == "created")
+                .count()
+        };
         Self {
+            servers_created: count(ComponentKind::Mcp),
+            skills_created: count(ComponentKind::Skill),
+            subagents_created: count(ComponentKind::Subagent),
             components,
             diagnostics,
-            servers_created,
-            skills_created,
+            secrets_created,
+            secrets_required: Vec::new(),
+            dropped_files: package.dropped_files.clone(),
         }
     }
 }
@@ -84,8 +97,14 @@ pub async fn install(
     principal: &Principal,
     package: &ValidatedPackage,
     source_ref: Option<String>,
+    provided_secrets: &BTreeMap<String, String>,
 ) -> Result<Installed, PluginError> {
     let user_id = principal.user_id.clone();
+
+    // 先校验后写库：数量上限、凭据可解析、server 握手都在任何行落库之前。
+    let mut preflight_diagnostics =
+        preflight(state, principal, package, provided_secrets, false).await?;
+    let secrets_created = write_provided_secrets(state, principal, provided_secrets).await?;
     let home = ensure_home_workspace(state, principal).await?;
 
     // 先占插件名：同名 → 409，且一个组件都还没写。
@@ -100,12 +119,14 @@ pub async fn install(
             readme: package.readme.clone(),
             components: Vec::new(),
             source_ref,
+            content_hash: package.content_hash.clone(),
             enabled: true,
         })
         .await?;
 
     match fan_out(state, &user_id, home.id, package).await {
-        Ok((components, diagnostics)) => {
+        Ok((components, mut diagnostics)) => {
+            diagnostics.append(&mut preflight_diagnostics);
             let plugin = state
                 .stores
                 .plugins
@@ -113,7 +134,7 @@ pub async fn install(
                 .await?;
             Ok(Installed {
                 plugin,
-                report: InstallReport::new(components, diagnostics),
+                report: InstallReport::new(components, diagnostics, secrets_created, package),
             })
         }
         Err(err) => {
@@ -130,6 +151,7 @@ pub async fn replace(
     name: &str,
     package: &ValidatedPackage,
     source_ref: Option<String>,
+    provided_secrets: &BTreeMap<String, String>,
 ) -> Result<Installed, PluginError> {
     let user_id = principal.user_id.clone();
     let existing = state
@@ -144,13 +166,19 @@ pub async fn replace(
             path_name: name.to_owned(),
         });
     }
+
+    // 更新也必须先校验：失败时旧安装原样保留（不先删旧 fan-out）。
+    let mut preflight_diagnostics =
+        preflight(state, principal, package, provided_secrets, true).await?;
+    let secrets_created = write_provided_secrets(state, principal, provided_secrets).await?;
     let home = ensure_home_workspace(state, principal).await?;
 
     // 旧组件先清掉：不删的话 mcp 同名会报 exists、改名会留孤儿行。
     delete_fan_out(state, &user_id, home.id, name).await?;
 
     match fan_out(state, &user_id, home.id, package).await {
-        Ok((components, diagnostics)) => {
+        Ok((components, mut diagnostics)) => {
+            diagnostics.append(&mut preflight_diagnostics);
             let plugin = state
                 .stores
                 .plugins
@@ -165,6 +193,7 @@ pub async fn replace(
                         readme: package.readme.clone(),
                         components: Vec::new(),
                         source_ref,
+                        content_hash: package.content_hash.clone(),
                         enabled: existing.enabled,
                     },
                 )
@@ -176,7 +205,7 @@ pub async fn replace(
                 .await?;
             Ok(Installed {
                 plugin,
-                report: InstallReport::new(components, diagnostics),
+                report: InstallReport::new(components, diagnostics, secrets_created, package),
             })
         }
         Err(err) => {
@@ -239,6 +268,11 @@ pub async fn set_enabled(
         .set_enabled_by_source_plugin(home.id, name, enabled)
         .await
         .map_err(mcp_error)?;
+    state
+        .stores
+        .plugins
+        .set_plugin_subagents_enabled(&user_id, name, enabled)
+        .await?;
     Ok(plugin)
 }
 
@@ -290,6 +324,301 @@ async fn existing_home_workspace(
         .into_iter()
         .find(|workspace| workspace.name == "home")
         .map(|workspace| workspace.id))
+}
+
+// ---------------------------------------------------------------- 安装前检查
+
+/// 安装 / 更新前的**纯检查**：数量上限、凭据可解析、MCP server 握手。
+///
+/// 这里在任何写库动作之前返回；失败时调用方一个组件都没写。除了 `SecretsRequired`
+/// 与 `ProbeFailed`，其余发现（缺少未声明的 secret、远端 server 跳过探活）走
+/// diagnostics，不阻断安装。
+async fn preflight(
+    state: &AppState,
+    principal: &Principal,
+    package: &ValidatedPackage,
+    provided: &BTreeMap<String, String>,
+    updating: bool,
+) -> Result<Vec<Diagnostic>, PluginError> {
+    let user_id = &principal.user_id;
+    if !updating {
+        let installed = state
+            .stores
+            .plugins
+            .list_plugins(user_id, MAX_PLUGINS_PER_USER)
+            .await?;
+        if installed.len() >= MAX_PLUGINS_PER_USER {
+            return Err(PluginError::TooManyPlugins {
+                limit: MAX_PLUGINS_PER_USER,
+            });
+        }
+    }
+
+    let vault = state
+        .stores
+        .mcp
+        .user_vault_snapshot(user_id)
+        .await
+        .map_err(mcp_error)?;
+    let resolvable =
+        |name: &str| vault.ciphertexts.contains_key(name) || provided.contains_key(name);
+
+    let missing: Vec<Value> = package
+        .secrets
+        .iter()
+        .filter(|secret| !resolvable(&secret.name))
+        .map(|secret| serde_json::to_value(secret).unwrap_or(Value::Null))
+        .collect();
+    if !missing.is_empty() {
+        return Err(PluginError::SecretsRequired { secrets: missing });
+    }
+
+    let declared: std::collections::BTreeSet<&str> = package
+        .secrets
+        .iter()
+        .map(|secret| secret.name.as_str())
+        .collect();
+    let mut diagnostics = Vec::new();
+    for entry in &package.mcp {
+        // 坏条目只影响自己：fan-out 会报 invalid，这里不探活。
+        let Ok(plan) = parse_mcp_entry(entry) else {
+            continue;
+        };
+        let mut unreachable = Vec::new();
+        for reference in plan.env_refs.iter().chain(plan.header_refs.iter()) {
+            if !resolvable(reference) && !declared.contains(reference.as_str()) {
+                unreachable.push(reference.clone());
+            }
+        }
+        if !unreachable.is_empty() {
+            diagnostics.push(Diagnostic {
+                level: "warning",
+                scope: "entry",
+                target: entry.key.clone(),
+                code: "secrets_not_bound".to_owned(),
+                message: format!(
+                    "{} 引用的凭据不在 vault 里（{}）；已跳过握手，安装后需在 vault 配置",
+                    entry.key,
+                    unreachable.join(", ")
+                ),
+            });
+            continue;
+        }
+        probe_entry(&entry.key, &plan).await?;
+    }
+    Ok(diagnostics)
+}
+
+/// 把用户本次上传提供的凭据写进用户级 vault（明文只在请求里存在）。
+async fn write_provided_secrets(
+    state: &AppState,
+    principal: &Principal,
+    provided: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    let mut created = Vec::with_capacity(provided.len());
+    for (name, value) in provided {
+        if !valid_secret_name(name) {
+            return Err(PluginError::BadRequest(json!({
+                "code": "invalid_secret_name",
+                "name": name,
+            })));
+        }
+        let ciphertext = state.secrets.seal(value).map_err(|err| {
+            PluginError::Internal(json!({
+                "code": "secret_seal_failed",
+                "reason": err.to_string(),
+            }))
+        })?;
+        let fingerprint = state.secrets.fingerprint(value);
+        if state
+            .stores
+            .mcp
+            .user_secret_exists(&principal.user_id, name)
+            .await
+            .map_err(mcp_error)?
+        {
+            state
+                .stores
+                .mcp
+                .update_user_secret(&principal.user_id, name, ciphertext, fingerprint)
+                .await
+                .map_err(mcp_error)?;
+        } else {
+            state
+                .stores
+                .mcp
+                .create_user_secret(
+                    &principal.user_id,
+                    name,
+                    ciphertext,
+                    fingerprint,
+                    "插件安装",
+                )
+                .await
+                .map_err(mcp_error)?;
+        }
+        created.push(name.clone());
+    }
+    Ok(created)
+}
+
+fn valid_secret_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    name.len() <= 64
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 一次握手 / 探活。失败 = 整包拒绝（422 `mcp_handshake_failed`）。
+async fn probe_entry(component: &str, plan: &McpPlan) -> Result<(), PluginError> {
+    match plan.transport {
+        McpTransport::Stdio => probe_stdio(component, plan).await,
+        McpTransport::Sse | McpTransport::Http => probe_http(component, plan).await,
+    }
+}
+
+async fn probe_stdio(component: &str, plan: &McpPlan) -> Result<(), PluginError> {
+    let Some(command) = plan.command.as_deref() else {
+        return Ok(());
+    };
+    // 裸命令（npx / uvx / node…）不在这里执行：安装时拉依赖既慢又会跑包里的
+    // 任意代码。真正的握手推迟到第一次运行（CI / 生产都不保证 PATH 里有它们，
+    // 因此这里不做存在性判定，避免把"没装 node"误判成"插件坏了"）。
+    if !command.contains('/') {
+        return Ok(());
+    }
+    if !std::path::Path::new(command).is_file() {
+        return Err(PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: format!("stdio 命令不存在: {command}"),
+        });
+    }
+    stdio_handshake(component, command, &plan.args).await
+}
+
+async fn stdio_handshake(
+    component: &str,
+    command: &str,
+    args: &[String],
+) -> Result<(), PluginError> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut child = tokio::process::Command::new(command)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: format!("stdio 启动失败: {err}"),
+        })?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: "stdio 进程没有 stdin".to_owned(),
+        });
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return Err(PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: "stdio 进程没有 stdout".to_owned(),
+        });
+    };
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "roostbot-plugin-probe", "version": "0.1.0"},
+        }
+    });
+    stdin
+        .write_all(initialize.to_string().as_bytes())
+        .await
+        .map_err(|err| PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: format!("stdio 写 initialize 失败: {err}"),
+        })?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|err| PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: format!("stdio 写换行失败: {err}"),
+        })?;
+    let mut lines = BufReader::new(stdout).lines();
+    let reply = tokio::time::timeout(PROBE_TIMEOUT, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                && value.get("id").and_then(Value::as_u64) == Some(1)
+            {
+                return Some(value);
+            }
+        }
+        None
+    })
+    .await;
+    let _ = child.kill().await;
+    match reply {
+        Ok(Some(value)) if value.get("error").is_none() => Ok(()),
+        Ok(Some(value)) => Err(PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: format!("initialize 返回错误: {value}"),
+        }),
+        Ok(None) => Err(PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: "stdio 进程在握手前退出".to_owned(),
+        }),
+        Err(_) => Err(PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: format!("initialize 超时（{}s）", PROBE_TIMEOUT.as_secs()),
+        }),
+    }
+}
+
+async fn probe_http(component: &str, plan: &McpPlan) -> Result<(), PluginError> {
+    let Some(raw) = plan.url.as_deref() else {
+        return Ok(());
+    };
+    let url = url::Url::parse(raw).map_err(|err| PluginError::ProbeFailed {
+        component: component.to_owned(),
+        reason: format!("url 非法: {err}"),
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: "url 必须是 http / https".to_owned(),
+        });
+    }
+    // 只探活回环地址：公网 URL 的可用性不该由安装请求来决定（也会变成 SSRF 跳板）。
+    // 远端 server 的连接错误在第一次运行时由 MCP 层报，安装不做假承诺。
+    if !url.host_str().is_some_and(is_loopback_host) {
+        return Ok(());
+    }
+    crate::mcp_direct::probe_http_endpoint(raw, PROBE_TIMEOUT)
+        .await
+        .map_err(|err| PluginError::ProbeFailed {
+            component: component.to_owned(),
+            reason: format!("HTTP 探活失败: {err}"),
+        })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 // ---------------------------------------------------------------- 组件 fan-out
@@ -360,6 +689,54 @@ async fn fan_out(
                 components.push(PluginComponent::new(kind, plan.dir.clone(), "exists"));
             }
             Err(err) => return Err(skill_error(err)),
+        }
+    }
+
+    for plan in &package.subagents {
+        let kind = ComponentKind::Subagent;
+        if !valid_subagent_name(&plan.name) {
+            components.push(
+                PluginComponent::new(kind, plan.key.clone(), "invalid")
+                    .with_name("")
+                    .with_reason(format!(
+                        "subagent 名必须匹配 {MCP_SERVER_NAME_PATTERN}，收到 {:?}",
+                        plan.name
+                    )),
+            );
+            continue;
+        }
+        if plan.instructions.is_empty() {
+            components.push(
+                PluginComponent::new(kind, plan.key.clone(), "invalid")
+                    .with_name(&plan.name)
+                    .with_reason("subagent 没有正文（instructions 为空）"),
+            );
+            continue;
+        }
+        let mut component = PluginComponent::new(kind, plan.key.clone(), "created")
+            .with_name(&plan.name)
+            .with_renamed(plan.renamed)
+            .with_warnings(plan.warnings.clone());
+        match state
+            .stores
+            .plugins
+            .create_plugin_subagent(NewPluginSubagent {
+                user_id: user_id.to_owned(),
+                name: plan.name.clone(),
+                display_name: plan.display_name.clone(),
+                description: plan.description.clone(),
+                instructions: plan.instructions.clone(),
+                source_plugin: plugin_name.to_owned(),
+            })
+            .await
+        {
+            Ok(_) => components.push(component),
+            Err(roostbot_store::PluginStoreError::Exists(_)) => {
+                "exists".clone_into(&mut component.status);
+                component.reason = "同名 subagent 已存在，保持原样".to_owned();
+                components.push(component);
+            }
+            Err(err) => return Err(err.into()),
         }
     }
 
@@ -459,6 +836,11 @@ async fn delete_fan_out(
         .delete_servers_by_source_plugin(workspace_id, name)
         .await
         .map_err(mcp_error)?;
+    state
+        .stores
+        .plugins
+        .delete_plugin_subagents(user_id, name)
+        .await?;
     Ok(())
 }
 
@@ -495,6 +877,18 @@ fn valid_skill_name(name: &str) -> Result<(), String> {
         return Err("技能名只允许字母、数字与 . - _".to_owned());
     }
     Ok(())
+}
+
+fn valid_subagent_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit() || first == '_')
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
 }
 
 fn valid_mcp_name(name: &str) -> bool {
@@ -619,8 +1013,9 @@ fn string_map_keys(
             let mut coerced = false;
             for value in map.values() {
                 if !value.is_null() && !value.as_str().is_some_and(str::is_empty) {
-                    // 非空值（字符串或其它）都不会被保存。
-                    coerced |= !value.is_string();
+                    // 显式 `{"secret": "NAME"}` 绑定是合法形状，不算"值被忽略"。
+                    coerced |=
+                        !value.is_string() && !crate::plugins_package::is_secret_binding(value);
                 }
             }
             Ok((keys, coerced))
@@ -643,7 +1038,12 @@ pub async fn export_zip(
 ) -> Result<Vec<u8>, PluginError> {
     let skills = plugin_skills(state, &principal.user_id, &plugin.name).await?;
     let servers = plugin_servers(state, principal, &plugin.name).await?;
-    build_export_zip(plugin, &skills, &servers).map_err(|err| {
+    let subagents = state
+        .stores
+        .plugins
+        .list_plugin_subagents(&principal.user_id, &plugin.name)
+        .await?;
+    build_export_zip(plugin, &skills, &servers, &subagents).map_err(|err| {
         PluginError::Internal(json!({
             "code": "export_failed",
             "reason": err.to_string(),
@@ -655,6 +1055,7 @@ fn build_export_zip(
     plugin: &Plugin,
     skills: &[SkillRecord],
     servers: &[McpServer],
+    subagents: &[roostbot_store::PluginSubagent],
 ) -> std::io::Result<Vec<u8>> {
     let mut buffer = std::io::Cursor::new(Vec::new());
     {
@@ -676,6 +1077,16 @@ fn build_export_zip(
             add(
                 &format!("skills/{}/SKILL.md", skill.name),
                 skill.content.as_bytes(),
+            )?;
+        }
+        for subagent in subagents {
+            let front = format!(
+                "---\nname: {}\ndescription: {}\n---\n\n",
+                subagent.name, subagent.description
+            );
+            add(
+                &format!("agents/{}.md", subagent.name),
+                format!("{front}{}", subagent.instructions).as_bytes(),
             )?;
         }
         zip.finish()?;
@@ -767,7 +1178,11 @@ fn mcp_error(err: McpStoreError) -> PluginError {
 
 /// 组件的展示顺序：技能在前、MCP 在后，同类按 key。
 #[must_use]
-pub fn sorted_components(skills: &[SkillRecord], servers: &[McpServer]) -> Vec<ComponentStatus> {
+pub fn sorted_components(
+    skills: &[SkillRecord],
+    servers: &[McpServer],
+    subagents: &[roostbot_store::PluginSubagent],
+) -> Vec<ComponentStatus> {
     let mut components: Vec<ComponentStatus> = skills
         .iter()
         .map(|skill| ComponentStatus {
@@ -789,6 +1204,18 @@ pub fn sorted_components(skills: &[SkillRecord], servers: &[McpServer]) -> Vec<C
             },
             enabled: server.enabled,
             source_plugin: server.source_plugin.clone(),
+        }))
+        .chain(subagents.iter().map(|subagent| ComponentStatus {
+            kind: "subagent",
+            key: subagent.name.clone(),
+            name: subagent.name.clone(),
+            status: if subagent.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            enabled: subagent.enabled,
+            source_plugin: Some(subagent.source_plugin.clone()),
         }))
         .collect();
     components.sort_by(|left, right| {
@@ -820,7 +1247,12 @@ pub async fn live_components(
 ) -> Result<Vec<ComponentStatus>, PluginError> {
     let skills = plugin_skills(state, &principal.user_id, name).await?;
     let servers = plugin_servers(state, principal, name).await?;
-    Ok(sorted_components(&skills, &servers))
+    let subagents = state
+        .stores
+        .plugins
+        .list_plugin_subagents(&principal.user_id, name)
+        .await?;
+    Ok(sorted_components(&skills, &servers, &subagents))
 }
 
 #[cfg(test)]

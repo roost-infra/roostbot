@@ -70,6 +70,39 @@ impl Diagnostic {
     }
 }
 
+/// 一个 `agents/<name>.md` 的安装计划。
+///
+/// Claude / Codex / Cursor 的 subagent 都是"一个 markdown 文件 + frontmatter"。
+/// 名字合法性由 fan-out 判定（可容忍错误）：坏文件只让这一条 `invalid`，不拖垮整包。
+#[derive(Debug, Clone)]
+pub struct SubagentPlan {
+    /// 包里的文件 stem（`agents/reviewer.md` → `reviewer`）。
+    pub key: String,
+    /// 归一化后的行名（小写、合法字符）。
+    pub name: String,
+    /// 名字与 key 不同 → `renamed`。
+    pub renamed: bool,
+    pub display_name: String,
+    pub description: String,
+    /// frontmatter 之后的正文。
+    pub instructions: String,
+    pub warnings: Vec<String>,
+}
+
+/// 包在 `plugin.json.secrets` 里声明的一个凭据。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SecretPlan {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub docs_url: Option<String>,
+    #[serde(default)]
+    pub regex: Option<String>,
+}
+
 /// 一个 `skills/<dir>/` 的安装计划。名字合法性由 fan-out 判定（可容忍错误）。
 #[derive(Debug, Clone)]
 pub struct SkillPlan {
@@ -97,9 +130,21 @@ pub struct ValidatedPackage {
     pub manifest: PluginManifest,
     /// `mcp.json` 原文（`None` = 包里没有这个文件）。export 原样回写。
     pub mcp_document: Option<Value>,
+    /// 实际读到的 mcp 文件相对包根的路径（canonical `mcp.json` / Claude `.mcp.json`）。
+    pub mcp_path: Option<String>,
     pub readme: Option<String>,
     pub skills: Vec<SkillPlan>,
     pub mcp: Vec<McpEntryPlan>,
+    /// `agents/*.md`（Claude/Codex/Cursor 方言）。
+    pub subagents: Vec<SubagentPlan>,
+    /// `plugin.json.secrets` 声明的凭据（安装前必须可解析）。
+    pub secrets: Vec<SecretPlan>,
+    /// 没有被建模的包根顶层条目（README 之外的 LICENSE / 扩展目录）。
+    pub dropped_files: Vec<String>,
+    /// 找到清单的方言：`canonical` / `claude` / `codex` / `cursor` / `bare`。
+    pub dialect: &'static str,
+    /// 整包规范化内容指纹（sha256，`sha256:<hex>`）。更新时写回 `plugins.content_hash`。
+    pub content_hash: String,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -108,6 +153,53 @@ impl ValidatedPackage {
     pub fn name(&self) -> &str {
         &self.manifest.name
     }
+}
+
+/// 规范化内容指纹：manifest 原文 + mcp 原文 + README + 技能正文 + subagent 正文。
+///
+/// 数组都按稳定顺序（skills/subagents 在采集时已排序），JSON 走 serde_json 的
+/// 确定性键序。目的不是可读性，而是"同内容同 hash、改一个字节就不同"。
+fn content_hash(
+    manifest: &PluginManifest,
+    mcp_document: Option<&Value>,
+    readme: Option<&str>,
+    skills: &[SkillPlan],
+    subagents: &[SubagentPlan],
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"roostbot-plugin-v1\0");
+    hasher.update(serde_json::to_vec(&manifest.to_value()).unwrap_or_default());
+    hasher.update(b"\0");
+    if let Some(document) = mcp_document {
+        hasher.update(serde_json::to_vec(document).unwrap_or_default());
+    }
+    hasher.update(b"\0");
+    if let Some(readme) = readme {
+        hasher.update(readme.as_bytes());
+    }
+    hasher.update(b"\0");
+    for skill in skills {
+        hasher.update(skill.dir.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(skill.content.as_bytes());
+        hasher.update(b"\0");
+    }
+    for subagent in subagents {
+        hasher.update(subagent.name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(subagent.instructions.as_bytes());
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity("sha256:".len() + digest.len() * 2);
+    out.push_str("sha256:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(out, "{byte:02x}").expect("写 String 不会失败");
+    }
+    out
 }
 
 /// 解包 / 发现 / 清单校验的失败。全部映射成 **422**（可重试的是客户端的问题）。
@@ -158,25 +250,55 @@ pub fn validate_package(
         files = select_subdir(files, subdir)?;
     }
 
-    let root = discover_root(&files)?;
-    let manifest_path = join(&root, "plugin.json");
-    let manifest_bytes = files
-        .get(&manifest_path)
-        .ok_or_else(|| PackageError::InvalidArchive("解包后找不到 plugin.json".to_owned()))?;
-    let manifest = PluginManifest::parse_bytes(manifest_bytes)?;
+    let root = discover_root(&files, filename, subdir)?;
+    let manifest = match &root.manifest_path {
+        Some(path) => {
+            let manifest_bytes = files.get(path).ok_or_else(|| {
+                PackageError::InvalidArchive("解包后找不到 plugin.json".to_owned())
+            })?;
+            let manifest = PluginManifest::parse_bytes(manifest_bytes)?;
+            validate_manifest_extensions(&manifest)?;
+            manifest
+        }
+        // 没有清单但有 SKILL.md：绑定成 bare skills 插件，名字从文件名/subdir 派生。
+        None => bare_manifest(&root.root, filename, subdir),
+    };
 
-    let mcp_path = join(&root, "mcp.json");
+    let mcp_path = find_mcp_document(&files, &root.root);
     let McpDocument {
         document: mcp_document,
         entries: mcp_entries,
         diagnostics: mcp_diagnostics,
-    } = parse_mcp_document(files.get(&mcp_path))?;
+    } = parse_mcp_document(mcp_path.as_ref().and_then(|path| files.get(path)))?;
+
+    let secrets = parse_declared_secrets(&manifest)?;
+    validate_declared_files(&files, &root.root, &manifest)?;
 
     let mut diagnostics = mcp_diagnostics;
-    let readme = read_readme(&files, &root, &mut diagnostics);
-    let (skills, mut skill_diagnostics) = collect_skills(&files, &root);
+    let readme = read_readme(&files, &root.root, &mut diagnostics);
+    let (mut skills, mut skill_diagnostics) = collect_skills(&files, &root.root);
     diagnostics.append(&mut skill_diagnostics);
-    diagnostics.extend(unmodeled_files(&files, &root));
+    if root.manifest_path.is_none() {
+        add_bare_root_skill(
+            &files,
+            &root.root,
+            &manifest.name,
+            &mut diagnostics,
+            &mut skills,
+        );
+    }
+    let (subagents, mut subagent_diagnostics) = collect_subagents(&files, &root.root);
+    diagnostics.append(&mut subagent_diagnostics);
+    let dropped_files = unmodeled_files(&files, &root.root);
+    diagnostics.extend(dropped_files.iter().map(|target| {
+        Diagnostic::new(
+            "info",
+            "plugin",
+            target.clone(),
+            "unmodeled_file",
+            "这个顶层条目不在插件模型里（不影响安装）",
+        )
+    }));
 
     diagnostics.sort_by(|left, right| {
         left.scope
@@ -185,12 +307,26 @@ pub fn validate_package(
             .then_with(|| left.code.cmp(&right.code))
     });
 
+    let content_hash = content_hash(
+        &manifest,
+        mcp_document.as_ref(),
+        readme.as_deref(),
+        &skills,
+        &subagents,
+    );
+
     Ok(ValidatedPackage {
         manifest,
         mcp_document,
+        mcp_path,
         readme,
         skills,
         mcp: mcp_entries,
+        subagents,
+        secrets,
+        dropped_files,
+        dialect: root.dialect,
+        content_hash,
         diagnostics,
     })
 }
@@ -244,8 +380,11 @@ fn unpack_zip(bytes: &[u8]) -> Result<PackageFiles, PackageError> {
                     .unwrap_or_default()
             )));
         };
-        let Some(path) = safe_path(&path.to_string_lossy()) else {
-            continue;
+        let raw_path = path.to_string_lossy().into_owned();
+        let Some(path) = safe_path(&raw_path) else {
+            return Err(PackageError::InvalidArchive(format!(
+                "zip 条目路径逃出了包根: {raw_path}"
+            )));
         };
         if is_ignored(&path) {
             continue;
@@ -290,7 +429,9 @@ fn unpack_tgz(bytes: &[u8]) -> Result<PackageFiles, PackageError> {
             .to_string_lossy()
             .into_owned();
         let Some(path) = safe_path(&path) else {
-            continue;
+            return Err(PackageError::InvalidArchive(format!(
+                "tar 条目路径逃出了包根: {path}"
+            )));
         };
         if is_ignored(&path) {
             continue;
@@ -361,33 +502,73 @@ fn select_subdir(files: PackageFiles, subdir: &str) -> Result<PackageFiles, Pack
 
 // ---------------------------------------------------------------- 发现
 
-/// 找出 `plugin.json` 所在的包根。一个归档里多个 → 422 `multiple_plugins`。
-fn discover_root(files: &PackageFiles) -> Result<String, PackageError> {
-    let mut roots: Vec<String> = files
-        .keys()
-        .filter_map(|path| {
-            let name = path.rsplit('/').next()?;
-            if name != "plugin.json" {
-                return None;
+/// 清单方言：canonical 在前；Claude / Codex / Cursor 的 dot-dir 变体都认。
+///
+/// 一个归档里同时出现多个清单仍是 `multiple_plugins`：调用方用 `subdir`
+/// 选中其中一个，而不是让服务端猜"谁才是主插件"。
+const MANIFEST_CANDIDATES: &[(&str, &str)] = &[
+    ("plugin.json", "canonical"),
+    (".claude-plugin/plugin.json", "claude"),
+    (".codex-plugin/plugin.json", "codex"),
+    (".cursor-plugin/plugin.json", "cursor"),
+];
+
+struct DiscoveredRoot {
+    root: String,
+    dialect: &'static str,
+    /// `None` = 没有 manifest，但找到了 SKILL.md（bare skills）。
+    manifest_path: Option<String>,
+}
+
+/// 找出包根：先找方言清单；没有清单但有 `SKILL.md` → bare skills。
+fn discover_root(
+    files: &PackageFiles,
+    filename: Option<&str>,
+    subdir: Option<&str>,
+) -> Result<DiscoveredRoot, PackageError> {
+    let mut found: Vec<(String, &'static str, String)> = Vec::new();
+    for (candidate, dialect) in MANIFEST_CANDIDATES {
+        for path in files.keys() {
+            if !matches_manifest_candidate(path, candidate) {
+                continue;
             }
-            Some(match path.strip_suffix("plugin.json") {
-                Some("") | None => String::new(),
-                Some(prefix) => prefix.trim_end_matches('/').to_owned(),
+            let root = path
+                .strip_suffix(candidate)
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned();
+            found.push((root, dialect, path.clone()));
+        }
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+    found.dedup_by(|left, right| left.0 == right.0);
+    match found.len() {
+        0 => {
+            let Some(root) = bare_skill_root(files) else {
+                return Err(PackageError::InvalidManifest {
+                    field: "plugin.json".to_owned(),
+                    reason: "归档里既没有 plugin.json（或方言清单），也没有 SKILL.md".to_owned(),
+                });
+            };
+            let _ = (filename, subdir);
+            Ok(DiscoveredRoot {
+                root,
+                dialect: "bare",
+                manifest_path: None,
             })
-        })
-        .collect();
-    roots.sort();
-    roots.dedup();
-    match roots.len() {
-        0 => Err(PackageError::InvalidManifest {
-            field: "plugin.json".to_owned(),
-            reason: "归档里没有 plugin.json".to_owned(),
-        }),
-        1 => Ok(roots.remove(0)),
+        }
+        1 => {
+            let (root, dialect, manifest_path) = found.remove(0);
+            Ok(DiscoveredRoot {
+                root,
+                dialect,
+                manifest_path: Some(manifest_path),
+            })
+        }
         _ => Err(PackageError::MultiplePlugins {
-            candidates: roots
+            candidates: found
                 .into_iter()
-                .map(|root| {
+                .map(|(root, _, _)| {
                     if root.is_empty() {
                         ".".to_owned()
                     } else {
@@ -397,6 +578,148 @@ fn discover_root(files: &PackageFiles) -> Result<String, PackageError> {
                 .collect(),
         }),
     }
+}
+
+/// 一个文件是否就是某个方言清单（canonical 不能把 dot-dir 清单当成根清单）。
+fn matches_manifest_candidate(path: &str, candidate: &str) -> bool {
+    if candidate == "plugin.json" {
+        let Some(parent) = path.strip_suffix("/plugin.json") else {
+            return path == "plugin.json";
+        };
+        let last = parent.rsplit('/').next().unwrap_or(parent);
+        return !matches!(last, ".claude-plugin" | ".codex-plugin" | ".cursor-plugin");
+    }
+    path == candidate || path.ends_with(&format!("/{candidate}"))
+}
+
+/// bare skills 的包根：优先根目录 / `skills/`；否则取最浅的 `SKILL.md` 父目录。
+fn bare_skill_root(files: &PackageFiles) -> Option<String> {
+    if files.contains_key("SKILL.md") {
+        return Some(String::new());
+    }
+    if files
+        .keys()
+        .any(|path| path.starts_with("skills/") && path.ends_with("/SKILL.md"))
+    {
+        return Some(String::new());
+    }
+    let mut parents: Vec<String> = files
+        .keys()
+        .filter_map(|path| {
+            path.strip_suffix("/SKILL.md")
+                .filter(|parent| !parent.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    parents.sort_by_key(|parent| parent.split('/').count());
+    parents.into_iter().next()
+}
+
+/// 没有清单时的合成清单：名字来自文件名 / subdir，版本 `0.0.0`。
+fn bare_manifest(root: &str, filename: Option<&str>, subdir: Option<&str>) -> PluginManifest {
+    let hint = subdir
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.rsplit('/').next().unwrap_or(value).to_owned())
+        .or_else(|| {
+            filename.map(|name| {
+                name.trim()
+                    .trim_end_matches(".tar.gz")
+                    .trim_end_matches(".tgz")
+                    .trim_end_matches(".zip")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(name)
+                    .to_owned()
+            })
+        })
+        .or_else(|| {
+            root.rsplit('/')
+                .next()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut name = normalize_plugin_name(&hint);
+    if name.is_empty() {
+        name = "bare-skills".to_owned();
+    }
+    let value = serde_json::json!({
+        "name": name,
+        "version": "0.0.0",
+        "description": "bare skills package（没有 plugin.json，按 SKILL.md 安装）",
+    });
+    PluginManifest::parse(&value).expect("合成清单一定合法")
+}
+
+/// 文件名 → 插件名：小写、非法字符换成 `-`、折叠连续的 `-`。
+fn normalize_plugin_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+/// bare 包里的根 `SKILL.md` 不是 `skills/<dir>/`，单独补一条技能计划。
+fn add_bare_root_skill(
+    files: &PackageFiles,
+    root: &str,
+    package_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    skills: &mut Vec<SkillPlan>,
+) {
+    if skills.iter().any(|skill| skill.dir == package_name) {
+        return;
+    }
+    let path = join(root, "SKILL.md");
+    let Some(bytes) = files.get(&path) else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        diagnostics.push(Diagnostic::new(
+            "warning",
+            "skill",
+            package_name.to_owned(),
+            "binary_file_skipped",
+            "SKILL.md 不是 UTF-8 文本，已跳过",
+        ));
+        return;
+    };
+    skills.push(SkillPlan {
+        dir: package_name.to_owned(),
+        content: text.to_owned(),
+        description: skill_description(text),
+        files: vec!["SKILL.md".to_owned()],
+        warnings: Vec::new(),
+    });
+    skills.sort_by(|left, right| left.dir.cmp(&right.dir));
+}
+
+/// 找到 mcp 文件：canonical `mcp.json`，其次 Claude / Cursor / Codex 变体。
+fn find_mcp_document(files: &PackageFiles, root: &str) -> Option<String> {
+    const CANDIDATES: &[&str] = &[
+        "mcp.json",
+        ".mcp.json",
+        ".claude-plugin/mcp.json",
+        ".cursor/mcp.json",
+        ".codex/mcp.json",
+    ];
+    CANDIDATES
+        .iter()
+        .map(|candidate| join(root, candidate))
+        .find(|path| files.contains_key(path))
 }
 
 fn join(root: &str, name: &str) -> String {
@@ -448,22 +771,29 @@ fn parse_mcp_document(bytes: Option<&Vec<u8>>) -> Result<McpDocument, PackageErr
             field: "mcp.json".to_owned(),
             reason: "mcp.json 必须是 JSON 对象".to_owned(),
         })?;
+    // closed schema：顶层只认识 mcpServers 与 $schema。拼错/未来的字段
+    // 不能悄悄被忽略——安装器要么理解它，要么拒绝整包。
+    for key in object.keys() {
+        if !matches!(key.as_str(), "mcpServers" | "$schema") {
+            return Err(PackageError::InvalidManifest {
+                field: format!("mcp.json.{key}"),
+                reason: "closed schema：未知顶层字段（只允许 mcpServers / $schema）".to_owned(),
+            });
+        }
+    }
     let mut entries = Vec::new();
-    let mut diagnostics = Vec::new();
+    let diagnostics = Vec::new();
     match object.get("mcpServers") {
         None | Some(Value::Null) => {}
         Some(Value::Object(servers)) => {
             for (key, value) in servers {
-                if !value.is_object() {
-                    diagnostics.push(Diagnostic::new(
-                        "error",
-                        "entry",
-                        key.clone(),
-                        "invalid_entry",
-                        "mcpServers 条目必须是对象",
-                    ));
-                    continue;
-                }
+                let entry = value
+                    .as_object()
+                    .ok_or_else(|| PackageError::InvalidManifest {
+                        field: format!("mcpServers.{key}"),
+                        reason: "条目必须是 JSON 对象".to_owned(),
+                    })?;
+                validate_mcp_entry_schema(key, entry)?;
                 entries.push(McpEntryPlan {
                     key: key.clone(),
                     value: value.clone(),
@@ -483,6 +813,235 @@ fn parse_mcp_document(bytes: Option<&Vec<u8>>) -> Result<McpDocument, PackageErr
         entries,
         diagnostics,
     })
+}
+
+/// 单条 MCP 配置的 closed schema。
+///
+/// **结构错误是 fatal（整包拒绝）**：未知字段、错误的类型、env/header 的值既不是
+/// 字符串也不是 secret 绑定。名字 / command / url 的语义错误留给 fan-out 做
+/// 组件级 `invalid`（一条坏条目不拖垮整包）。
+fn validate_mcp_entry_schema(
+    key: &str,
+    entry: &serde_json::Map<String, Value>,
+) -> Result<(), PackageError> {
+    const ALLOWED: &[&str] = &[
+        "type",
+        "transport",
+        "command",
+        "args",
+        "env",
+        "url",
+        "headers",
+        "description",
+    ];
+    for field in entry.keys() {
+        if !ALLOWED.contains(&field.as_str()) {
+            return Err(PackageError::InvalidManifest {
+                field: format!("mcpServers.{key}.{field}"),
+                reason: "closed schema：未知字段".to_owned(),
+            });
+        }
+    }
+    for field in ["type", "transport", "command", "url", "description"] {
+        if let Some(value) = entry.get(field)
+            && !value.is_null()
+            && !value.is_string()
+        {
+            return Err(PackageError::InvalidManifest {
+                field: format!("mcpServers.{key}.{field}"),
+                reason: "必须是字符串".to_owned(),
+            });
+        }
+    }
+    if let Some(value) = entry.get("args")
+        && !value.is_null()
+        && !value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    {
+        return Err(PackageError::InvalidManifest {
+            field: format!("mcpServers.{key}.args"),
+            reason: "必须是字符串数组".to_owned(),
+        });
+    }
+    for field in ["env", "headers"] {
+        let Some(value) = entry.get(field) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let Some(map) = value.as_object() else {
+            return Err(PackageError::InvalidManifest {
+                field: format!("mcpServers.{key}.{field}"),
+                reason: "必须是对象（键名 → 值）".to_owned(),
+            });
+        };
+        for (name, value) in map {
+            let ok = value.is_null() || value.is_string() || is_secret_binding(value);
+            if !ok {
+                return Err(PackageError::InvalidManifest {
+                    field: format!("mcpServers.{key}.{field}.{name}"),
+                    reason: "值必须是字符串或 {\"secret\": \"NAME\"} 绑定".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `{"secret": "NAME"}` / `{"$secret": "NAME"}`：显式凭据绑定（不存明文）。
+pub(crate) fn is_secret_binding(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.len() != 1 {
+        return false;
+    }
+    object
+        .get("secret")
+        .or_else(|| object.get("$secret"))
+        .is_some_and(Value::is_string)
+}
+
+/// 声明式凭据：`plugin.json.secrets[]`。
+fn parse_declared_secrets(manifest: &PluginManifest) -> Result<Vec<SecretPlan>, PackageError> {
+    let Some(value) = manifest.to_value().get("secrets").cloned() else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value
+        .as_array()
+        .ok_or_else(|| PackageError::InvalidManifest {
+            field: "secrets".to_owned(),
+            reason: "必须是数组".to_owned(),
+        })?;
+    let mut plans = Vec::with_capacity(items.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let object = item
+            .as_object()
+            .ok_or_else(|| PackageError::InvalidManifest {
+                field: format!("secrets[{index}]"),
+                reason: "必须是对象".to_owned(),
+            })?;
+        for field in object.keys() {
+            if !matches!(
+                field.as_str(),
+                "name" | "label" | "description" | "docs_url" | "regex"
+            ) {
+                return Err(PackageError::InvalidManifest {
+                    field: format!("secrets[{index}].{field}"),
+                    reason: "closed schema：未知字段".to_owned(),
+                });
+            }
+        }
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| PackageError::InvalidManifest {
+                field: format!("secrets[{index}].name"),
+                reason: "必填".to_owned(),
+            })?;
+        if !valid_secret_name(name) {
+            return Err(PackageError::InvalidManifest {
+                field: format!("secrets[{index}].name"),
+                reason: "secret 名必须匹配 ^[A-Za-z_][A-Za-z0-9_.-]{0,63}$".to_owned(),
+            });
+        }
+        if !seen.insert(name.to_owned()) {
+            return Err(PackageError::InvalidManifest {
+                field: "secrets".to_owned(),
+                reason: format!("secret 名重复: {name}"),
+            });
+        }
+        let optional = |field: &str| {
+            object
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        plans.push(SecretPlan {
+            name: name.to_owned(),
+            label: optional("label").unwrap_or_else(|| name.to_owned()),
+            description: optional("description").unwrap_or_default(),
+            docs_url: optional("docs_url"),
+            regex: optional("regex"),
+        });
+    }
+    Ok(plans)
+}
+
+fn valid_secret_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    name.len() <= 64
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
+/// `plugin.json.extensions`：必须是对象；未知扩展只记 info（方言会继续演进）。
+fn validate_manifest_extensions(manifest: &PluginManifest) -> Result<(), PackageError> {
+    let Some(value) = manifest.to_value().get("extensions").cloned() else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    if !value.is_object() {
+        return Err(PackageError::InvalidManifest {
+            field: "extensions".to_owned(),
+            reason: "必须是对象".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// `plugin.json.files`：声明包内必须存在的文件（相对包根，白名单）。
+fn validate_declared_files(
+    files: &PackageFiles,
+    root: &str,
+    manifest: &PluginManifest,
+) -> Result<(), PackageError> {
+    let Some(value) = manifest.to_value().get("files").cloned() else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let items = value
+        .as_array()
+        .ok_or_else(|| PackageError::InvalidManifest {
+            field: "files".to_owned(),
+            reason: "必须是字符串数组".to_owned(),
+        })?;
+    for (index, item) in items.iter().enumerate() {
+        let raw = item.as_str().ok_or_else(|| PackageError::InvalidManifest {
+            field: format!("files[{index}]"),
+            reason: "必须是字符串".to_owned(),
+        })?;
+        let Some(path) = safe_path(raw) else {
+            return Err(PackageError::InvalidManifest {
+                field: format!("files[{index}]"),
+                reason: "路径非法（不能含 ..）".to_owned(),
+            });
+        };
+        if !files.contains_key(&join(root, &path)) {
+            return Err(PackageError::InvalidManifest {
+                field: format!("files[{index}]"),
+                reason: format!("包内不存在: {raw}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- README
@@ -510,13 +1069,23 @@ fn read_readme(
 // ---------------------------------------------------------------- skills/
 
 fn collect_skills(files: &PackageFiles, root: &str) -> (Vec<SkillPlan>, Vec<Diagnostic>) {
+    // 方言目录：canonical `skills/`，以及 Claude / Codex / Cursor 的变体。
+    const SKILL_DIRS: &[&str] = &[
+        "skills/",
+        ".claude/skills/",
+        ".codex/skills/",
+        ".cursor/skills/",
+    ];
     // dir → [(相对技能目录的路径, 字节)]
     let mut grouped: BTreeMap<String, Vec<(String, &Vec<u8>)>> = BTreeMap::new();
     for (path, data) in files {
         let Some(rel) = under(path, root) else {
             continue;
         };
-        let Some(rest) = rel.strip_prefix("skills/") else {
+        let Some(rest) = SKILL_DIRS
+            .iter()
+            .find_map(|prefix| rel.strip_prefix(*prefix))
+        else {
             continue;
         };
         let mut parts = rest.splitn(2, '/');
@@ -589,6 +1158,157 @@ fn collect_skills(files: &PackageFiles, root: &str) -> (Vec<SkillPlan>, Vec<Diag
     (plans, diagnostics)
 }
 
+/// 收集 `agents/<name>.md`（Claude / Codex / Cursor 方言）。
+///
+/// 一个文件 = 一个 subagent。frontmatter 只认 `name` / `description` /
+/// `display_name` 三个键（不引入 YAML 依赖）；其余键（tools/model/color…）
+/// 属于运行配置，v1 不落库，留一条 warning。
+fn collect_subagents(files: &PackageFiles, root: &str) -> (Vec<SubagentPlan>, Vec<Diagnostic>) {
+    const AGENT_DIRS: &[&str] = &[
+        "agents/",
+        ".claude/agents/",
+        ".codex/agents/",
+        ".cursor/agents/",
+    ];
+    let mut plans = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (path, bytes) in files {
+        let Some(rel) = under(path, root) else {
+            continue;
+        };
+        let Some(rest) = AGENT_DIRS
+            .iter()
+            .find_map(|prefix| rel.strip_prefix(*prefix))
+        else {
+            continue;
+        };
+        if rest.contains('/') || !rest.ends_with(".md") {
+            continue;
+        }
+        let key = rest.trim_end_matches(".md").to_owned();
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            diagnostics.push(Diagnostic::new(
+                "warning",
+                "subagent",
+                key,
+                "binary_file_skipped",
+                "subagent 文件不是 UTF-8 文本，已跳过",
+            ));
+            continue;
+        };
+        let (front, body) = split_front_matter(text);
+        let front_name = front
+            .as_deref()
+            .and_then(|front| front_value(front, "name"));
+        let display_name = front
+            .as_deref()
+            .and_then(|front| front_value(front, "display_name"))
+            .or_else(|| front_name.clone())
+            .unwrap_or_else(|| key.clone());
+        let description = front
+            .as_deref()
+            .and_then(|front| front_value(front, "description"))
+            .unwrap_or_default();
+        let raw_name = front_name.unwrap_or_else(|| key.clone());
+        let name = normalize_subagent_name(&raw_name);
+        let renamed = name != raw_name;
+        let mut warnings = Vec::new();
+        if description.trim().is_empty() {
+            warnings.push("subagent 没有 description".to_owned());
+        }
+        if body.trim().is_empty() {
+            warnings.push("subagent 没有正文（instructions 为空）".to_owned());
+        }
+        if let Some(front) = &front {
+            let ignored: Vec<&str> = front
+                .lines()
+                .filter_map(|line| line.split_once(':').map(|(key, _)| key.trim()))
+                .filter(|key| {
+                    !matches!(*key, "name" | "description" | "display_name")
+                        && !key.is_empty()
+                        && !key.starts_with('#')
+                })
+                .collect();
+            if !ignored.is_empty() {
+                warnings.push(format!(
+                    "frontmatter 的 {} 不在 v1 模型里（忽略）",
+                    ignored.join(", ")
+                ));
+            }
+        }
+        for warning in &warnings {
+            diagnostics.push(Diagnostic::new(
+                "warning",
+                "subagent",
+                key.clone(),
+                "subagent_field_ignored",
+                warning.clone(),
+            ));
+        }
+        plans.push(SubagentPlan {
+            key,
+            name,
+            renamed,
+            display_name,
+            description,
+            instructions: body.trim_start_matches('\n').to_owned(),
+            warnings,
+        });
+    }
+    plans.sort_by(|left, right| left.key.cmp(&right.key));
+    (plans, diagnostics)
+}
+
+/// 拆 YAML front matter：只认文件开头 `---` 包裹的一段。
+fn split_front_matter(text: &str) -> (Option<String>, &str) {
+    let Some(rest) = text.strip_prefix("---") else {
+        return (None, text);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return (None, text);
+    };
+    let front = rest[..end].trim_start_matches(['\r', '\n']).to_owned();
+    let body = &rest[end + 4..];
+    (Some(front), body)
+}
+
+/// frontmatter 的 `key: value`（值去掉引号；只取第一行）。
+fn front_value(front: &str, field: &str) -> Option<String> {
+    front.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() != field {
+            return None;
+        }
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// subagent 名字归一化：小写，非法字符换成 `-`，折叠连续 `-`，最多 64。
+fn normalize_subagent_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' {
+            out.push(lower);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_owned();
+    if out.is_empty() {
+        "subagent".to_owned()
+    } else {
+        out
+    }
+}
+
 /// 从 SKILL.md 里取一句描述：YAML front matter 的 `description:`，否则第一个标题。
 fn skill_description(text: &str) -> Option<String> {
     let mut lines = text.lines();
@@ -615,7 +1335,7 @@ fn skill_description(text: &str) -> Option<String> {
 // ---------------------------------------------------------------- 其它文件
 
 /// 没有被建模的包根顶层条目（README / LICENSE / 扩展目录），报 info 不报错。
-fn unmodeled_files(files: &PackageFiles, root: &str) -> Vec<Diagnostic> {
+fn unmodeled_files(files: &PackageFiles, root: &str) -> Vec<String> {
     let mut targets = Vec::new();
     for path in files.keys() {
         let Some(rel) = under(path, root) else {
@@ -624,25 +1344,28 @@ fn unmodeled_files(files: &PackageFiles, root: &str) -> Vec<Diagnostic> {
         let top = rel.split('/').next().unwrap_or(rel);
         let modeled = rel == "plugin.json"
             || rel == "mcp.json"
+            || rel == ".mcp.json"
             || rel == "README.md"
-            || rel.starts_with("skills/");
+            || rel == "SKILL.md"
+            || rel.starts_with("skills/")
+            || rel.starts_with("agents/")
+            || rel.starts_with(".claude-plugin/")
+            || rel.starts_with(".codex-plugin/")
+            || rel.starts_with(".cursor-plugin/")
+            || rel.starts_with(".claude/skills/")
+            || rel.starts_with(".claude/agents/")
+            || rel.starts_with(".codex/skills/")
+            || rel.starts_with(".codex/agents/")
+            || rel.starts_with(".cursor/skills/")
+            || rel.starts_with(".cursor/agents/")
+            || rel == ".cursor/mcp.json"
+            || rel == ".codex/mcp.json";
         if !modeled && !targets.iter().any(|seen: &String| seen == top) {
             targets.push(top.to_owned());
         }
     }
     targets.sort();
     targets
-        .into_iter()
-        .map(|target| {
-            Diagnostic::new(
-                "info",
-                "plugin",
-                target,
-                "unmodeled_file",
-                "这个顶层条目不在插件模型里（不影响安装）",
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -658,6 +1381,105 @@ mod tests {
         assert!(is_ignored("__MACOSX/._x"));
         assert!(is_ignored(".DS_Store"));
         assert!(!is_ignored("skills/x/SKILL.md"));
+    }
+
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buffer);
+            for (path, data) in entries {
+                zip.start_file(*path, zip::write::SimpleFileOptions::default())
+                    .expect("写 zip 条目");
+                zip.write_all(data).expect("写 zip 内容");
+            }
+            zip.finish().expect("收口 zip");
+        }
+        buffer.into_inner()
+    }
+
+    #[test]
+    fn bare_skills_package_gets_a_synthetic_manifest() {
+        let bytes = zip_of(&[("SKILL.md", b"# Review\n\nreview diffs\n")]);
+        let package = validate_package(&bytes, Some("review.zip"), None).expect("bare skills");
+        assert_eq!(package.dialect, "bare");
+        assert_eq!(package.name(), "review");
+        assert_eq!(package.manifest.version, "0.0.0");
+        assert_eq!(package.skills.len(), 1);
+        assert_eq!(package.skills[0].dir, "review");
+        assert!(package.content_hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn claude_dialect_layout_is_discovered() {
+        let bytes = zip_of(&[
+            (
+                ".claude-plugin/plugin.json",
+                br#"{"name":"claude-pack","version":"1.0.0"}"#,
+            ),
+            (
+                ".mcp.json",
+                br#"{"mcpServers":{"x":{"type":"stdio","command":"npx"}}}"#,
+            ),
+            ("skills/review/SKILL.md", b"# Review\n"),
+            (
+                "agents/reviewer.md",
+                b"---\nname: Reviewer\ndescription: reviews\n---\n\nDo it.\n",
+            ),
+        ]);
+        let package = validate_package(&bytes, Some("pack.zip"), None).expect("claude dialect");
+        assert_eq!(package.dialect, "claude");
+        assert_eq!(package.name(), "claude-pack");
+        assert_eq!(package.skills.len(), 1);
+        assert_eq!(package.mcp.len(), 1);
+        assert_eq!(package.subagents.len(), 1);
+        assert_eq!(package.subagents[0].name, "reviewer");
+        assert!(package.subagents[0].renamed, "Reviewer → reviewer");
+    }
+
+    #[test]
+    fn closed_mcp_schema_rejects_unknown_fields() {
+        let bytes = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            (
+                "mcp.json",
+                br#"{"mcpServers":{"x":{"type":"stdio","command":"npx","bogus":1}}}"#,
+            ),
+        ]);
+        let err = validate_package(&bytes, Some("pack.zip"), None).expect_err("unknown field");
+        assert!(matches!(err, PackageError::InvalidManifest { .. }));
+    }
+
+    #[test]
+    fn declared_files_must_exist() {
+        let bytes = zip_of(&[(
+            "plugin.json",
+            br#"{"name":"pack","version":"1.0.0","files":["missing.md"]}"#,
+        )]);
+        let err = validate_package(&bytes, Some("pack.zip"), None).expect_err("missing file");
+        assert!(matches!(err, PackageError::InvalidManifest { .. }));
+    }
+
+    #[test]
+    fn content_hash_changes_with_content() {
+        let one = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            ("skills/a/SKILL.md", b"# A\n"),
+        ]);
+        let two = zip_of(&[
+            ("plugin.json", br#"{"name":"pack","version":"1.0.0"}"#),
+            ("skills/a/SKILL.md", b"# A changed\n"),
+        ]);
+        let one = validate_package(&one, Some("pack.zip"), None).expect("one");
+        let two = validate_package(&two, Some("pack.zip"), None).expect("two");
+        assert_ne!(one.content_hash, two.content_hash);
+    }
+
+    #[test]
+    fn path_traversal_in_zip_is_fatal() {
+        let bytes = zip_of(&[("../evil.txt", b"x")]);
+        let err = validate_package(&bytes, Some("evil.zip"), None).expect_err("traversal");
+        assert!(matches!(err, PackageError::InvalidArchive(_)));
     }
 
     #[test]
