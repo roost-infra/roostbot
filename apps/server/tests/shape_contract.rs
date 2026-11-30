@@ -1500,8 +1500,9 @@ async fn workspace_files_response_matches_fixture() {
         "列 docs 时 files 要带 docs/ 前缀: {body}"
     );
 
-    // 空数据路径：新工作区没有文件，键都在且是空数组（`.agents` 挂载目录是
-    // dir，不会进 files）。
+    // 空数据路径：新工作区**自己的**文件为空，但 `.agents/**` 是虚拟挂载点
+    // （平台技能、用户 profile 等）。#249 起 `GET /files` 默认递归列举，挂载点
+    // 里的文件也会按路径出现在 `files` 里——断言只要求没有非 `.agents` 的项。
     let empty = Harness::new();
     let empty_workspace = empty.home_workspace().await;
     let (status, body) = empty
@@ -1512,7 +1513,16 @@ async fn workspace_files_response_matches_fixture() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["files"], json!([]), "{body}");
+    assert!(
+        body["files"]
+            .as_array()
+            .expect("files 必须是数组")
+            .iter()
+            .all(|file| file
+                .as_str()
+                .is_some_and(|path| path.starts_with(".agents/"))),
+        "新工作区只应有 `.agents/**` 挂载点文件: {body}"
+    );
     assert_fixture("workspace-files", &body);
 }
 
