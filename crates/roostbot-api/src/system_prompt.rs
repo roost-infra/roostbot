@@ -631,9 +631,15 @@ mod tests {
         assert!(text.contains("空数据不编造"), "{text}");
         assert!(text.contains("未提供"), "缺失数据要明说: {text}");
         assert!(text.contains("工具不可用不是"), "{text}");
+        // 不能只认“私人信息”这个名词：提示词一旦改成许可语，断言也不能通过。
+        // 同时锁住「公开信息」限定与「不要把 + 受保护内容」的禁令。
         assert!(
-            text.contains("私人信息写进 query"),
-            "私有持仓 / 画像不能进外部搜索词: {text}"
+            text.contains("只用公开信息"),
+            "外部搜索必须限定公开信息: {text}"
+        );
+        assert!(
+            text.contains("不要把持仓数量、成本、画像"),
+            "必须明确禁止把持仓 / 成本 / 画像写进 query: {text}"
         );
     }
 
