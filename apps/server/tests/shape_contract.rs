@@ -29,6 +29,10 @@ use roostbot_agent::tool::ToolCtx;
 use roostbot_api::{AppState, ModelCatalog, router};
 use roostbot_core::{ComputerId, Env, RunId, Settings, ThreadId, TurnId, WorkspaceId};
 use roostbot_exec::SandboxHandle;
+use roostbot_finance_tools::{
+    GET_DAILY_PRICES_TOOL, GET_MARKET_OVERVIEW_TOOL, GET_QUOTE_TOOL, MarketGateway,
+    MarketGatewayError, MarketReply, MarketRequest, MarketToolsDeps, with_market_tools,
+};
 use roostbot_protocol::Thread;
 use roostbot_protocol::item::ThreadSettings;
 use roostbot_sandbox::{DesktopError, DesktopInput, DesktopRuntime, DesktopStatus};
@@ -36,10 +40,6 @@ use roostbot_store::{
     ChartAnnotation, CommentSide, ComputerKind, ComputerStatus, DesktopRole, NewCodeReview,
     NewCodeReviewComment, NewComputer, NewDesktopSession, NewPlugin, NewSubAgent, PluginManifest,
     ResourceTier, SubAgentStatus,
-};
-use roostbot_tools::{
-    GET_DAILY_PRICES_TOOL, GET_MARKET_OVERVIEW_TOOL, GET_QUOTE_TOOL, MarketGateway,
-    MarketGatewayError, MarketReply, MarketRequest, MarketToolsDeps, with_market_tools,
 };
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;

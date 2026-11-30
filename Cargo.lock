@@ -2961,17 +2961,21 @@ dependencies = [
  "reqwest",
  "ring",
  "roostbot-agent",
+ "roostbot-billing",
  "roostbot-compaction",
  "roostbot-core",
  "roostbot-db",
  "roostbot-exec",
+ "roostbot-finance-tools",
  "roostbot-frame",
  "roostbot-frame-nats",
  "roostbot-frame-redis",
  "roostbot-grant",
+ "roostbot-identity",
  "roostbot-market",
  "roostbot-market-stream",
  "roostbot-mcp-overlay",
+ "roostbot-models",
  "roostbot-policy",
  "roostbot-protocol",
  "roostbot-providers",
@@ -2999,6 +3003,20 @@ dependencies = [
  "url",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "roostbot-billing"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "hmac 0.13.0",
+ "http",
+ "reqwest",
+ "sha2 0.11.2",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -3079,6 +3097,23 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "roostbot-policy",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "roostbot-finance-tools"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "roostbot-agent",
+ "roostbot-core",
+ "roostbot-tools",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",
@@ -3168,6 +3203,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "roostbot-identity"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "roostbot-store",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "roostbot-market"
 version = "0.1.0"
 dependencies = [
@@ -3212,6 +3257,21 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "roostbot-models"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "roostbot-agent",
+ "roostbot-providers",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
@@ -3309,6 +3369,7 @@ dependencies = [
  "roostbot-core",
  "roostbot-db",
  "roostbot-exec",
+ "roostbot-finance-tools",
  "roostbot-grant",
  "roostbot-market",
  "roostbot-market-stream",

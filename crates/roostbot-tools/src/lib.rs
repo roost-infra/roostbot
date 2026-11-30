@@ -16,7 +16,6 @@ pub mod chart;
 pub mod code_exec;
 pub mod exec;
 pub mod fs;
-pub mod market;
 pub mod plan;
 pub mod skills;
 pub mod subagent;
@@ -66,12 +65,6 @@ pub use fs::{
     MAX_GREP_MATCHES, Mount, PLATFORM_SKILLS_MANIFEST, ReadFile, ReadFileResult, RemoveOutcome,
     SKILLS_PREFIX, SandboxFs, USER_MEMORY_PREFIX, Usage, WORKSPACE_MEMORY_PREFIX, WriteFile,
     fs_tools, is_platform_skill_locked, is_within_workspace,
-};
-pub use market::{
-    DEFAULT_DAILY_DAYS, GET_DAILY_PRICES_TOOL, GET_MARKET_OVERVIEW_TOOL, GET_QUOTE_TOOL,
-    GetDailyPrices, GetMarketOverview, GetQuote, MARKET_TOOL_NAMES, MAX_DAILY_DAYS,
-    MAX_QUOTE_SYMBOLS, MarketGateway, MarketGatewayError, MarketKind, MarketReply, MarketRequest,
-    MarketToolsDeps, market_tools, with_market_tools,
 };
 pub use plan::{PlanState, UpdatePlan};
 pub use skills::{

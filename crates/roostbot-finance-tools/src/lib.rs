@@ -396,7 +396,8 @@ impl Tool for GetQuote {
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> Result<ToolOutput, ToolError> {
         // 先按 schema 校验，再 serde 收窄：`maxItems` 这类约束 serde 不看。
         let spec = <Self as Tool>::spec(self);
-        crate::tool_args::validate_args(&spec.parameters, &args).map_err(ToolError::from)?;
+        roostbot_tools::tool_args::validate_args(&spec.parameters, &args)
+            .map_err(ToolError::from)?;
         let parsed: GetQuoteArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
         let symbols = normalize_symbols(&parsed.symbols)?;
@@ -443,7 +444,8 @@ impl Tool for GetDailyPrices {
         // 先按 schema 校验：`symbol` 的 `pattern` / `length`、`days` 的 `range`、
         // 日期字段的 `pattern` 都在这里生效（serde 只做类型收窄，不看这些）。
         let spec = <Self as Tool>::spec(self);
-        crate::tool_args::validate_args(&spec.parameters, &args).map_err(ToolError::from)?;
+        roostbot_tools::tool_args::validate_args(&spec.parameters, &args)
+            .map_err(ToolError::from)?;
         let parsed: GetDailyPricesArgs =
             serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
         let symbol = normalize_symbol(&parsed.symbol)?;

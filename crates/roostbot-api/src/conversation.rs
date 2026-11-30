@@ -1327,7 +1327,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         );
         // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
         let registry =
-            roostbot_tools::with_market_tools(registry, crate::market_tools::deps(&state));
+            roostbot_finance_tools::with_market_tools(registry, crate::market_tools::deps(&state));
         // 图表标注：工具自己从 thread 解析工作区；存储恒在（PG / 内存），不做能力门禁。
         let registry =
             roostbot_tools::with_chart_annotation_tools(registry, crate::chart_tools::deps(&state));

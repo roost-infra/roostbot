@@ -1,0 +1,21 @@
+[package]
+name = "roostbot-billing"
+description = "Roost Console 计费客户端：转发、HMAC 签名、错误映射。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+bytes = "1"
+hmac = { workspace = true }
+http = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

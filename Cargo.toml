@@ -2,6 +2,10 @@
 resolver = "3"
 members = [
     "crates/roostbot-core",
+    "crates/roostbot-identity",
+    "crates/roostbot-billing",
+    "crates/roostbot-models",
+    "crates/roostbot-finance-tools",
     "crates/roostbot-protocol",
     "crates/roostbot-db",
     "crates/roostbot-agent",
@@ -42,6 +46,10 @@ repository = "https://github.com/roost-infra/roostbot"
 
 [workspace.dependencies]
 roostbot-core = { path = "crates/roostbot-core" }
+roostbot-identity = { path = "crates/roostbot-identity" }
+roostbot-billing = { path = "crates/roostbot-billing" }
+roostbot-models = { path = "crates/roostbot-models" }
+roostbot-finance-tools = { path = "crates/roostbot-finance-tools" }
 roostbot-protocol = { path = "crates/roostbot-protocol" }
 roostbot-db = { path = "crates/roostbot-db" }
 roostbot-agent = { path = "crates/roostbot-agent" }

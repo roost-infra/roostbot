@@ -5,7 +5,7 @@
 //! 1. **能力门禁**：[`deps`] 决定数据源：配了 `ROOSTBOT_MARKET_BASE_URL` 用
 //!    [`ProxyGateway`]；没配且原生 provider 可用（未设
 //!    `ROOSTBOT_MARKET_DISABLED=1`）用 [`NativeGateway`]（东方财富）；两者都
-//!    没有才回 [`MarketToolsDeps::unavailable`]，`roostbot_tools::with_market_tools`
+//!    没有才回 [`MarketToolsDeps::unavailable`]，`roostbot_finance_tools::with_market_tools`
 //!    原样返回 registry —— 模型看不到注定 503 的工具（与 `routes/features.rs`
 //!    的 `market` 能力位同一判定）。
 //! 2. **薄包装**：[`ProxyGateway`] 把 [`MarketRequest`] 翻成上游路径 + query +
@@ -13,7 +13,7 @@
 //!    `roostbot_market::MarketProvider`。缓存 / 429 退避 / stale 降级全部复用
 //!    下层，这里**不建 reqwest 客户端**、不算任何指标。
 //! 3. **错误翻译**：代理层的 [`MarketError`] → [`MarketGatewayError`]（工具层再把
-//!    它翻成模型能读懂的 `market_*` 工具错误，见 `roostbot_tools::market`）。
+//!    它翻成模型能读懂的 `market_*` 工具错误，见 `roostbot_finance_tools`）。
 //!
 //! ## 上游路径
 //!
@@ -32,10 +32,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::Method;
-use roostbot_market::{InstrumentKind, SnapshotKind};
-use roostbot_tools::{
+use roostbot_finance_tools::{
     MarketGateway, MarketGatewayError, MarketKind, MarketReply, MarketRequest, MarketToolsDeps,
 };
+use roostbot_market::{InstrumentKind, SnapshotKind};
 use serde_json::Value;
 
 use crate::error::market::MarketError;
@@ -431,7 +431,7 @@ mod tests {
     }
 
     fn registry_for(state: &AppState) -> ToolRegistry {
-        roostbot_tools::with_market_tools(ToolRegistry::new(), deps(state))
+        roostbot_finance_tools::with_market_tools(ToolRegistry::new(), deps(state))
     }
 
     fn content(output: &ToolOutput) -> Value {
@@ -481,7 +481,7 @@ mod tests {
         assert!(!deps(&state).is_available());
         let registry = registry_for(&state);
         assert!(registry.is_empty(), "{:?}", registry.specs());
-        for name in roostbot_tools::MARKET_TOOL_NAMES {
+        for name in roostbot_finance_tools::MARKET_TOOL_NAMES {
             assert!(registry.get(name).is_none(), "{name} 不该出现");
         }
     }
@@ -492,8 +492,11 @@ mod tests {
         let state = test_state(None);
         assert!(deps(&state).is_available(), "原生数据源默认启用");
         let registry = registry_for(&state);
-        assert_eq!(registry.len(), roostbot_tools::MARKET_TOOL_NAMES.len());
-        for name in roostbot_tools::MARKET_TOOL_NAMES {
+        assert_eq!(
+            registry.len(),
+            roostbot_finance_tools::MARKET_TOOL_NAMES.len()
+        );
+        for name in roostbot_finance_tools::MARKET_TOOL_NAMES {
             assert!(registry.get(name).is_some(), "{name} 应在原生模式下注册");
         }
     }
@@ -508,7 +511,7 @@ mod tests {
         let registry = registry_for(&state);
         assert_eq!(registry.len(), 3, "三个行情工具都该注册");
         let tool = registry
-            .get(roostbot_tools::GET_QUOTE_TOOL)
+            .get(roostbot_finance_tools::GET_QUOTE_TOOL)
             .expect("已注册");
 
         for _ in 0..2 {
@@ -552,7 +555,7 @@ mod tests {
         .await;
         let state = test_state(Some(&upstream.base_url));
         let tool = registry_for(&state)
-            .get(roostbot_tools::GET_QUOTE_TOOL)
+            .get(roostbot_finance_tools::GET_QUOTE_TOOL)
             .expect("已注册");
 
         let err = tool
@@ -579,7 +582,7 @@ mod tests {
         .await;
         let state = test_state(Some(&upstream.base_url));
         let tool = registry_for(&state)
-            .get(roostbot_tools::GET_DAILY_PRICES_TOOL)
+            .get(roostbot_finance_tools::GET_DAILY_PRICES_TOOL)
             .expect("已注册");
 
         let output = tool
@@ -643,7 +646,7 @@ mod tests {
         .await;
         let state = test_state(Some(&upstream.base_url));
         let tool = registry_for(&state)
-            .get(roostbot_tools::GET_MARKET_OVERVIEW_TOOL)
+            .get(roostbot_finance_tools::GET_MARKET_OVERVIEW_TOOL)
             .expect("已注册");
 
         let output = tool.call(&ctx(), json!({})).await.expect("概览成功");
