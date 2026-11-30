@@ -1531,7 +1531,9 @@ impl<'a> ComputerService<'a> {
     /// #231：把一次沙箱关闭写成 `sandbox_runs` 一行，交给 worker 上报。
     ///
     /// provider 从现有 handle 取（`SandboxHandle::provider`），资源从机器档位取。
-    /// 同一 `(provider, sandbox_id)` 重复关闭只会留一行；写失败不改变机器状态机。
+    /// 一段区间由 `(provider, sandbox_id, started_at)` 标识：同一区间重复关闭只留
+    /// 一行；resume 后 [`mark_sandbox_started`] 会写下新的 `started_at`，那是新的
+    /// 一行。写失败不改变机器状态机。
     async fn record_sandbox_closed(&self, computer: &ComputerRecord, ended_at: DateTime<Utc>) {
         if computer.kind == ComputerKind::Ssh {
             return;
@@ -1569,7 +1571,7 @@ impl<'a> ComputerService<'a> {
             Ok(false) => tracing::debug!(
                 computer = %computer.id,
                 sandbox = run.sandbox_id,
-                "同一沙箱已记录过关闭事实，跳过"
+                "同一段沙箱区间已记录过关闭事实，跳过"
             ),
             Err(error) => tracing::warn!(
                 computer = %computer.id,

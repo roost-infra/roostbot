@@ -735,7 +735,14 @@ async fn run_sandbox_usage_report(state: &AppState, pool: &sqlx::PgPool) -> Resu
         let request = sandbox_usage_request(&row);
         let outcome = match billing.report_sandbox_usage(&request).await {
             Ok(()) => {
-                match SandboxRunRepo::mark_reported(pool, &row.provider, &row.sandbox_id).await {
+                match SandboxRunRepo::mark_reported(
+                    pool,
+                    &row.provider,
+                    &row.sandbox_id,
+                    row.started_at,
+                )
+                .await
+                {
                     Ok(_) => "ok",
                     Err(err) => {
                         tracing::error!(
@@ -749,8 +756,13 @@ async fn run_sandbox_usage_report(state: &AppState, pool: &sqlx::PgPool) -> Resu
             }
             Err(error) => match error.class() {
                 RetryClass::AlreadySettled => {
-                    let _ =
-                        SandboxRunRepo::mark_reported(pool, &row.provider, &row.sandbox_id).await;
+                    let _ = SandboxRunRepo::mark_reported(
+                        pool,
+                        &row.provider,
+                        &row.sandbox_id,
+                        row.started_at,
+                    )
+                    .await;
                     "already_settled"
                 }
                 RetryClass::Retryable => {
@@ -759,6 +771,7 @@ async fn run_sandbox_usage_report(state: &AppState, pool: &sqlx::PgPool) -> Resu
                         pool,
                         &row.provider,
                         &row.sandbox_id,
+                        row.started_at,
                         &error.to_string(),
                         next_at,
                     )
@@ -776,6 +789,7 @@ async fn run_sandbox_usage_report(state: &AppState, pool: &sqlx::PgPool) -> Resu
                         pool,
                         &row.provider,
                         &row.sandbox_id,
+                        row.started_at,
                         &error.to_string(),
                     )
                     .await;
@@ -911,10 +925,17 @@ fn millis_to_seconds(millis: i64) -> f64 {
 }
 
 /// 沙箱行 → Console 请求。纯函数，单测覆盖秒数夹取与幂等键。
+///
+/// 幂等键按**区间**（`started_at`）区分：同一个 provider 沙箱 resume 后是新的
+/// 一段用量，不能被上一段的键吞掉。
 fn sandbox_usage_request(row: &SandboxRunRow) -> SandboxUsageRequest {
     let seconds = millis_to_seconds((row.ended_at - row.started_at).num_milliseconds());
     SandboxUsageRequest {
-        idempotency_key: roostbot_billing::sandbox_usage_key(&row.provider, &row.sandbox_id),
+        idempotency_key: roostbot_billing::sandbox_usage_key(
+            &row.provider,
+            &row.sandbox_id,
+            row.started_at.timestamp_millis(),
+        ),
         user_id: row.user_id.clone(),
         provider: row.provider.clone(),
         sandbox_id: row.sandbox_id.clone(),
@@ -1105,7 +1126,8 @@ mod tests {
         );
     }
 
-    /// #231：沙箱行 → Console 请求必须使用稳定幂等键；负时长夹到 0。
+    /// #231：沙箱行 → Console 请求必须使用按区间（`started_at`）区分的幂等键；
+    /// 负时长夹到 0。
     #[test]
     fn sandbox_usage_request_uses_the_stable_idempotency_key() {
         let ended = chrono::DateTime::from_timestamp(1_700_000_060, 0).expect("合法时间");
@@ -1126,7 +1148,11 @@ mod tests {
             report_lease_until: None,
         };
         let request = super::sandbox_usage_request(&row);
-        assert_eq!(request.idempotency_key, "roostbot:daytona:sb-1");
+        // started_at = 1_700_000_090（Unix 秒）→ 1_700_000_090_000 毫秒。
+        assert_eq!(
+            request.idempotency_key,
+            "roostbot:daytona:sb-1:1700000090000"
+        );
         assert!(
             request.seconds.abs() < f64::EPSILON,
             "结束早于开始（时钟回拨）必须夹到 0，实际 {}",

@@ -106,6 +106,22 @@ trait UsageSink { async fn record(&self, event: UsageEvent); }
 Platform `billing` 模块实现 sink：汇总成 Console release / sandbox usage / settle_pending（#229–#231）。
 未启用 billing 时 sink 为空操作。
 
+#### 3.3.1 沙箱用量的区间身份（契约）
+
+沙箱用量的落库/上报身份是**一段已关闭区间**，不是"一个沙箱"：Daytona 的 `create`
+会唤醒同名沙箱、Docker 用固定容器名，`stop → start`（resume）复用同一个
+`sandbox_id`。因此：
+
+- `sandbox_runs` 主键是 `(provider, sandbox_id, started_at)`——一段区间一行；
+  `started_at` 是控制面每次起沙箱时写下的起跑时刻，同一区间重试写入不变。
+- Console `POST /internal/v1/usage/sandbox` 用同一身份做幂等：
+  `Idempotency-Key: roostbot:<provider>:<sandbox_id>:<started_at_millis>`
+  （body 的 `idempotency_key` 同值）。一段区间最多扣一次；resume 后的新区间
+  会拿到新键，不会被上一段的"已结算"吞掉。
+
+原契约只用 `roostbot:<provider>:<sandbox_id>`，无法区分同一沙箱的多段运行，
+resume 后的用量会在本地或 Console 侧被静默丢弃。
+
 ### 3.4 Artifact / Job 契约
 
 沿用 ADR 0029 的 envelope，并补：

@@ -3,8 +3,8 @@
 //! 两张表都只在**数据库**里做并发控制：
 //! - [`SandboxRunRepo::claim_due`] / [`RunSettlementRepo::claim_due`] 用
 //!   `for update skip locked` + 租约列，多个 worker 并发扫也只会各拿各的；
-//! - `sandbox_runs` 的主键 `(provider, sandbox_id)` 与
-//!   `run_settlements.run_id` 是幂等的最后一道闸。
+//! - `sandbox_runs` 的主键 `(provider, sandbox_id, started_at)`（一段已关闭区间
+//!   一行）与 `run_settlements.run_id` 是幂等的最后一道闸。
 //!
 //! 这里不调用 Console、不算钱；worker 只按 console 的回答更新
 //! `reported_at` / `status` / `charged_credits`。
@@ -81,15 +81,16 @@ impl SettlementStatus {
 pub struct SandboxRunRepo;
 
 impl SandboxRunRepo {
-    /// 记一段沙箱关闭事实。同一 `(provider, sandbox_id)` 只留一行（幂等）。
+    /// 记一段沙箱关闭事实。同一段区间（`provider` + `sandbox_id` + `started_at`）
+    /// 只留一行（幂等）；resume 之后 `started_at` 变了就是新的一行，不会被上一段吞掉。
     ///
-    /// 返回 `true` = 本次新插入；`false` = 已存在（重复关闭 / 重试写入）。
+    /// 返回 `true` = 本次新插入；`false` = 该区间已存在（重复关闭 / 重试写入）。
     pub async fn insert_closed(pool: &PgPool, run: &NewSandboxRun) -> Result<bool, sqlx::Error> {
         let affected = sqlx::query(
             "insert into sandbox_runs \
                  (sandbox_id, user_id, provider, cpu, memory_gb, disk_gb, started_at, ended_at, tier) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-             on conflict (provider, sandbox_id) do nothing",
+             on conflict (provider, sandbox_id, started_at) do nothing",
         )
         .bind(&run.sandbox_id)
         .bind(&run.user_id)
@@ -119,8 +120,8 @@ impl SandboxRunRepo {
             "update sandbox_runs r \
              set report_lease_until = now() + make_interval(secs => $2), \
                  report_attempts = report_attempts + 1 \
-             where (r.provider, r.sandbox_id) in ( \
-                 select provider, sandbox_id from sandbox_runs \
+             where (r.provider, r.sandbox_id, r.started_at) in ( \
+                 select provider, sandbox_id, started_at from sandbox_runs \
                  where ended_at is not null and reported_at is null \
                    and next_report_at <= now() \
                    and (report_lease_until is null or report_lease_until < now()) \
@@ -143,15 +144,17 @@ impl SandboxRunRepo {
         pool: &PgPool,
         provider: &str,
         sandbox_id: &str,
+        started_at: DateTime<Utc>,
     ) -> Result<bool, sqlx::Error> {
         let affected = sqlx::query(
             "update sandbox_runs \
              set reported_at = now(), report_error = null, \
                  report_lease_until = null, next_report_at = now() \
-             where provider = $1 and sandbox_id = $2 and reported_at is null",
+             where provider = $1 and sandbox_id = $2 and started_at = $3 and reported_at is null",
         )
         .bind(provider)
         .bind(sandbox_id)
+        .bind(started_at)
         .execute(pool)
         .await?
         .rows_affected();
@@ -163,16 +166,18 @@ impl SandboxRunRepo {
         pool: &PgPool,
         provider: &str,
         sandbox_id: &str,
+        started_at: DateTime<Utc>,
         error: &str,
         next_at: DateTime<Utc>,
     ) -> Result<bool, sqlx::Error> {
         let affected = sqlx::query(
             "update sandbox_runs \
-             set report_error = $3, report_lease_until = null, next_report_at = $4 \
-             where provider = $1 and sandbox_id = $2 and reported_at is null",
+             set report_error = $4, report_lease_until = null, next_report_at = $5 \
+             where provider = $1 and sandbox_id = $2 and started_at = $3 and reported_at is null",
         )
         .bind(provider)
         .bind(sandbox_id)
+        .bind(started_at)
         .bind(error)
         .bind(next_at)
         .execute(pool)
@@ -186,15 +191,17 @@ impl SandboxRunRepo {
         pool: &PgPool,
         provider: &str,
         sandbox_id: &str,
+        started_at: DateTime<Utc>,
         error: &str,
     ) -> Result<bool, sqlx::Error> {
         let affected = sqlx::query(
             "update sandbox_runs \
-             set reported_at = now(), report_error = $3, report_lease_until = null \
-             where provider = $1 and sandbox_id = $2 and reported_at is null",
+             set reported_at = now(), report_error = $4, report_lease_until = null \
+             where provider = $1 and sandbox_id = $2 and started_at = $3 and reported_at is null",
         )
         .bind(provider)
         .bind(sandbox_id)
+        .bind(started_at)
         .bind(error)
         .execute(pool)
         .await?
@@ -355,8 +362,7 @@ mod tests {
         Some(pool)
     }
 
-    fn sample(provider: &str, sandbox_id: &str) -> NewSandboxRun {
-        let now = Utc::now();
+    fn sample(provider: &str, sandbox_id: &str, started_at: DateTime<Utc>) -> NewSandboxRun {
         NewSandboxRun {
             sandbox_id: sandbox_id.to_owned(),
             user_id: "user-billing-test".to_owned(),
@@ -364,30 +370,89 @@ mod tests {
             cpu: 2.0,
             memory_gb: 4.0,
             disk_gb: 10,
-            started_at: now - TimeDelta::minutes(5),
-            ended_at: now,
+            started_at,
+            ended_at: started_at + TimeDelta::minutes(5),
             tier: "standard".to_owned(),
         }
     }
 
-    /// 同一个 `(provider, sandbox_id)` 重复写只留一行（关闭事实的幂等）。
+    /// 同一段区间（provider + sandbox_id + started_at）重复写只留一行。
     #[tokio::test]
     async fn closed_sandbox_insert_is_idempotent() {
         let Some(pool) = pool_or_skip("closed_sandbox_insert_is_idempotent").await else {
             return;
         };
         let id = format!("sb-idem-{}", uuid::Uuid::now_v7());
+        let started_at = Utc::now() - TimeDelta::minutes(5);
         assert!(
-            SandboxRunRepo::insert_closed(&pool, &sample("docker", &id))
+            SandboxRunRepo::insert_closed(&pool, &sample("docker", &id, started_at))
                 .await
                 .expect("首次写入")
         );
         assert!(
-            !SandboxRunRepo::insert_closed(&pool, &sample("docker", &id))
+            !SandboxRunRepo::insert_closed(&pool, &sample("docker", &id, started_at))
                 .await
                 .expect("重复写入"),
             "重复关闭不能生成第二行（否则幂等键失去意义）"
         );
+    }
+
+    /// resume：同一个 `(provider, sandbox_id)` 的**下一段**区间必须也能落库。
+    ///
+    /// Daytona 唤醒 / Docker 固定容器名都会复用同一个 sandbox_id，若仍按
+    /// `(provider, sandbox_id)` 去重，这一段用量会被上一段吞掉。
+    #[tokio::test]
+    async fn resumed_interval_is_a_new_row() {
+        let Some(pool) = pool_or_skip("resumed_interval_is_a_new_row").await else {
+            return;
+        };
+        let id = format!("sb-resume-{}", uuid::Uuid::now_v7());
+        let first = Utc::now() - TimeDelta::hours(1);
+        let resumed = first + TimeDelta::minutes(30);
+        assert!(
+            SandboxRunRepo::insert_closed(&pool, &sample("daytona", &id, first))
+                .await
+                .expect("第一段")
+        );
+        assert!(
+            SandboxRunRepo::insert_closed(&pool, &sample("daytona", &id, resumed))
+                .await
+                .expect("resume 后的第二段"),
+            "同一沙箱的新区间必须是新行"
+        );
+        let rows: i64 = sqlx::query_scalar(
+            "select count(*) from sandbox_runs where provider = 'daytona' and sandbox_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .expect("读行数");
+        assert_eq!(rows, 2, "两段区间都必须持久化");
+
+        // 每段区间单独标记上报：标记第一段不能顺带把第二段标成已上报，
+        // 同一段重复标记也只生效一次（最多上报一次）。
+        assert!(
+            SandboxRunRepo::mark_reported(&pool, "daytona", &id, first)
+                .await
+                .expect("标记第一段")
+        );
+        assert!(
+            !SandboxRunRepo::mark_reported(&pool, "daytona", &id, first)
+                .await
+                .expect("重复标记第一段"),
+            "同一区间只能被标记一次"
+        );
+        let reported: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "select started_at, reported_at from sandbox_runs \
+             where provider = 'daytona' and sandbox_id = $1 order by started_at",
+        )
+        .bind(&id)
+        .fetch_all(&pool)
+        .await
+        .expect("读上报状态");
+        assert_eq!(reported.len(), 2);
+        assert!(reported[0].1.is_some(), "第一段已上报");
+        assert!(reported[1].1.is_none(), "第二段必须仍是待上报");
     }
 
     /// CAS：两个并发 claim 拿到的行互不相交，所有行合计只被认领一次。
@@ -399,9 +464,12 @@ mod tests {
         let tag = uuid::Uuid::now_v7().to_string();
         for index in 0..2 {
             let id = format!("sb-cas-{tag}-{index}");
-            SandboxRunRepo::insert_closed(&pool, &sample("daytona", &id))
-                .await
-                .expect("写入");
+            SandboxRunRepo::insert_closed(
+                &pool,
+                &sample("daytona", &id, Utc::now() - TimeDelta::minutes(5)),
+            )
+            .await
+            .expect("写入");
         }
         let (first, second) = tokio::join!(
             SandboxRunRepo::claim_due(&pool, 10, 60),
@@ -431,9 +499,12 @@ mod tests {
         let retry_id = format!("sb-retry-{}", uuid::Uuid::now_v7());
         let reject_id = format!("sb-reject-{}", uuid::Uuid::now_v7());
         for id in [&retry_id, &reject_id] {
-            SandboxRunRepo::insert_closed(&pool, &sample("docker", id))
-                .await
-                .expect("写入");
+            SandboxRunRepo::insert_closed(
+                &pool,
+                &sample("docker", id, Utc::now() - TimeDelta::minutes(5)),
+            )
+            .await
+            .expect("写入");
         }
         let claimed = SandboxRunRepo::claim_due(&pool, 10_000, 60)
             .await
@@ -451,6 +522,7 @@ mod tests {
             &pool,
             &retry_row.provider,
             &retry_row.sandbox_id,
+            retry_row.started_at,
             "console 502",
             Utc::now() + TimeDelta::seconds(1),
         )
@@ -460,6 +532,7 @@ mod tests {
             &pool,
             &reject_row.provider,
             &reject_row.sandbox_id,
+            reject_row.started_at,
             "console 400",
         )
         .await

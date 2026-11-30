@@ -72,7 +72,7 @@ pub struct SandboxResources {
 
 /// `POST /internal/v1/usage/sandbox` 的请求体。
 ///
-/// `idempotency_key` 是**账单幂等键**：同一个沙箱生命周期只能扣一次。
+/// `idempotency_key` 是**账单幂等键**：同一段沙箱运行区间只能扣一次。
 /// 键同时放在 body 与 `Idempotency-Key` 头里（Console 侧任取其一都能去重）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxUsageRequest {
@@ -184,12 +184,17 @@ pub fn classify_status(status: u16) -> RetryClass {
     }
 }
 
-/// 沙箱用量的稳定幂等键：`roostbot:<provider>:<sandbox_id>`。
+/// 一段沙箱运行区间的稳定幂等键：
+/// `roostbot:<provider>:<sandbox_id>:<started_at_millis>`。
 ///
-/// 不掺时间 / 用户 id：同一个沙箱重复上报必须命中同一个键，Console 才能去重。
+/// 同一个 provider 沙箱会被复用（Daytona 唤醒同名沙箱、Docker 固定容器名），
+/// 单靠 `(provider, sandbox_id)` 无法区分"同一沙箱的第几段运行"。`started_at`
+/// 是控制面每次起沙箱时写下的起跑时刻：同一区间重试上报不变，resume 后的新区间
+/// 会得到新键。这与 `sandbox_runs` 的主键 `(provider, sandbox_id, started_at)`
+/// （一段已关闭区间一行）一一对应，两处不要各自换口径。
 #[must_use]
-pub fn sandbox_usage_key(provider: &str, sandbox_id: &str) -> String {
-    format!("roostbot:{provider}:{sandbox_id}")
+pub fn sandbox_usage_key(provider: &str, sandbox_id: &str, started_at_millis: i64) -> String {
+    format!("roostbot:{provider}:{sandbox_id}:{started_at_millis}")
 }
 
 /// 回合 release 的稳定幂等键：`roostbot:run:<run_id>`。
@@ -564,8 +569,8 @@ mod tests {
     #[test]
     fn idempotency_keys_are_stable_and_namespaced() {
         assert_eq!(
-            sandbox_usage_key("daytona", "sb-123"),
-            "roostbot:daytona:sb-123"
+            sandbox_usage_key("daytona", "sb-123", 1_700_000_000_000),
+            "roostbot:daytona:sb-123:1700000000000"
         );
         assert_eq!(
             run_release_key("0190a000-0000-7000-8000-000000000001"),
@@ -576,10 +581,20 @@ mod tests {
             "roostbot:subagent:0190a000-0000-7000-8000-000000000001"
         );
         assert_ne!(
-            sandbox_usage_key("docker", "sb-1"),
-            sandbox_usage_key("daytona", "sb-1"),
+            sandbox_usage_key("docker", "sb-1", 1_700_000_000_000),
+            sandbox_usage_key("daytona", "sb-1", 1_700_000_000_000),
             "同一 id 在不同 provider 下不是同一个沙箱"
         );
+        // 复用同一个 provider 沙箱（Daytona 唤醒 / Docker 固定容器名）时，
+        // 只有 started_at 能区分两段运行区间——否则 resume 的用量会被上一段吞掉。
+        assert_ne!(
+            sandbox_usage_key("docker", "sb-1", 1_700_000_000_000),
+            sandbox_usage_key("docker", "sb-1", 1_700_000_600_000),
+            "resume 后的新区间必须是新幂等键"
+        );
+        // 同一区间重试上报：键是纯函数派生，重算必须一致。
+        let retry_key = sandbox_usage_key("docker", "sb-1", 1_700_000_000_000);
+        assert_eq!(retry_key, "roostbot:docker:sb-1:1700000000000");
     }
 
     /// 空 base URL = 没配置：usage 调用直接判可重试，不发请求。
@@ -587,7 +602,7 @@ mod tests {
     async fn empty_base_url_is_retryable_without_network() {
         let client = ConsoleBillingClient::new("");
         let request = SandboxUsageRequest {
-            idempotency_key: sandbox_usage_key("docker", "sb-1"),
+            idempotency_key: sandbox_usage_key("docker", "sb-1", 1_700_000_000_000),
             user_id: "user-1".to_owned(),
             provider: "docker".to_owned(),
             sandbox_id: "sb-1".to_owned(),
