@@ -36,9 +36,20 @@
 User 对象（与批次 2 的 `GET /users/me` 一致）：
 
 ```jsonc
-{ "id": "...", "display_name": null, "avatar_url": null, "plan_tier": 0,
-  "created_at": "...", "updated_at": "..." }
+{
+  "id": "...", "user_id": "...",       // user_id 是 id 的别名
+  "display_name": null, "name": null,  // name 是 display_name 的别名
+  "avatar_url": null, "plan_tier": 0, "access_tier": 0,
+  "email": null, "timezone": null, "locale": "en",
+  "has_api_key": false, "has_oauth_token": false,
+  "onboarding_completed": false, "personalization_completed": false,
+  "deployment_serves": false,
+  "created_at": "...", "updated_at": "..."
+}
 ```
+
+形状真相是 `contract/fixtures/users-me.json`；各资料字段的存储、校验与
+`auth/sync` 只补缺语义见 `docs/design/user-profile.md`。
 
 ## 2. 头像
 
