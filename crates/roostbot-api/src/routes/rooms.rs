@@ -1022,6 +1022,15 @@ pub async fn stream_room(
             })?,
     };
 
+    // 归属校验：能访问房间只证明"你能看这个房间"，不证明 `?run_id=` 选中的
+    // run 属于房间线程。run id 是稳定标识（日志 / 分享链接里会出现），不比对
+    // 就能订阅别的线程的帧——PR #307 之后这些帧里还带着子代理的推理、工具参数、
+    // 结果预览与产物。与 `GET /threads/{id}/events`、`GET /runs/{id}` 同一口径：
+    // run → thread 以持久化的 `runs` 行为准，不属于本房间一律按未知 run 404。
+    if state.stores.thread.run_thread(run_id).await? != Some(room.thread_id) {
+        return Err(BotError::NotFound(json!({ "code": "run_not_found" })));
+    }
+
     let permit = state.admission.try_acquire_stream()?;
     let after = query.after.or(query.last_seq);
     let FrameSubscription { replay, live } = state

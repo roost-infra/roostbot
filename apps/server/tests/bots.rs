@@ -595,6 +595,59 @@ async fn room_round_trip_members_see_the_item_stream() {
     assert!(json["latest_seq"].as_u64().unwrap() >= 2);
 }
 
+/// PR #307 review（房间流越权）：房间流按 `?run_id=` 选择时，run 必须属于该
+/// 房间的线程。只校验「能访问房间」不够——run id 是稳定标识（日志 / 分享链接
+/// 里会出现），拿到别的线程的 run id 就能订阅它的帧；PR #307 之后这些帧还带
+/// 子代理的推理 / 工具参数 / 结果预览 / 产物。
+#[tokio::test]
+async fn room_stream_rejects_a_run_from_another_thread() {
+    let harness = Harness::new();
+    let bot_id = create_bot(&harness, OWNER, "host").await;
+    let (room_id, _) = create_room(&harness, OWNER, "目标房间", &[bot_id]).await;
+    // 同一 owner 能访问两个房间：归属校验是唯一的闸门。
+    let (other_room_id, _) = create_room(&harness, OWNER, "别的房间", &[bot_id]).await;
+
+    let response = harness
+        .send(
+            Method::POST,
+            &format!("/api/v1/rooms/{other_room_id}/messages"),
+            OWNER,
+            Some(json!({ "content": "别人的问题" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let foreign = body_json(response).await["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+
+    // 这个 run 在它自己的房间能订阅：404 不是因为 run 不存在。
+    let response = harness
+        .send(
+            Method::GET,
+            &format!("/api/v1/rooms/{other_room_id}/stream?run_id={foreign}"),
+            OWNER,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("event: turn_completed"), "{text}");
+
+    // 换到另一个房间：按未知 run 404，不能回放 / 订阅。
+    let response = harness
+        .send(
+            Method::GET,
+            &format!("/api/v1/rooms/{room_id}/stream?run_id={foreign}"),
+            OWNER,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(response).await["detail"]["code"], "run_not_found");
+}
+
 #[tokio::test]
 async fn room_access_is_membership_based() {
     let harness = Harness::new();
