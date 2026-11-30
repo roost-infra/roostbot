@@ -318,9 +318,7 @@ pub async fn start_turn_with_source(
         state.catalog.default_key(),
     );
     let selected = choice.selected.clone();
-    let principal = Principal {
-        user_id: user_id.clone(),
-    };
+    let principal = Principal::new(user_id.clone());
     let plan = plan_tier(state.stores.user.as_ref(), &principal).await;
     // 身份带 provider（批次 6d）：它是**硬约束**而不是提示——bot 指定了 provider
     // 时，这一轮必须跑在那个 provider 的模型上；目录里该模型属于别的 provider
@@ -1008,9 +1006,7 @@ mod tests {
 
         let response = crate::routes::thread_lifecycle::delete_thread(
             State(state.clone()),
-            crate::auth::Principal {
-                user_id: user.to_owned(),
-            },
+            crate::auth::Principal::new(user),
             Path(thread_id.to_string()),
         )
         .await

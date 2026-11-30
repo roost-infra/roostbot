@@ -583,9 +583,7 @@ mod tests {
     }
 
     fn principal(user: &str) -> crate::auth::Principal {
-        crate::auth::Principal {
-            user_id: user.to_owned(),
-        }
+        crate::auth::Principal::new(user)
     }
 
     /// 建一条属于 `user` 的线程（收件箱测试不关心工作区是否真实存在）。

@@ -1145,9 +1145,7 @@ mod tests {
     }
 
     fn principal(user: &str) -> Principal {
-        Principal {
-            user_id: user.to_owned(),
-        }
+        Principal::new(user)
     }
 
     async fn json_body(response: Response) -> Value {

@@ -1,6 +1,7 @@
 //! bot：持久身份 + 收件箱（批次 6，契约 7 条）。
 //!
 //! - `GET/POST /api/v1/bots`、`GET/PATCH/DELETE /api/v1/bots/{bot_id}`；
+//! - `GET /api/v1/bots/{bot_id}/versions`（issue #240：身份字段的编辑审计）；
 //! - `GET /api/v1/bots/messages`（bot-to-bot 投递账本，收 + 发）；
 //! - `GET /api/v1/bots/messages/stream`（SSE 增量尾巴）。
 //!
@@ -14,6 +15,8 @@
 //! status。它决定这一轮"以谁的身份跑"（见 `crate::bot_resolver`）。
 //!
 //! 归属：bot 只属于一个用户，非 owner 一律 404（不区分"不存在"与"无权查看"）。
+//! **`created_by = system` 的 bot（Home 的 CoS）只读**：读接口照常，PATCH/DELETE
+//! 与别人的 bot 同口径 404——前端把只读画出来，后端必须自己拒绝（issue #240）。
 //! **响应里没有内部列**：没有 `deleted_at`（软删由读接口过滤），`provider` 只是
 //! provider 的名字（密钥永远不在 bot 行里，见 `docs/contracts/model-catalog.md`）。
 
@@ -28,12 +31,13 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use chrono::{SecondsFormat, Utc};
-use roostbot_store::{Bot, DmMessage};
+use roostbot_store::{Bot, BotVersion, DmMessage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::Principal;
+use crate::bot_resolver::SYSTEM_CREATOR;
 use crate::bots_service::{
     self, BotDraft, default_memory_scopes, normalize_approval, normalize_avatar, normalize_list,
     normalize_model, normalize_name, normalize_role, normalize_runtime, normalize_status,
@@ -55,6 +59,10 @@ pub const ROUTES: &[Route] = &[
     route(Method::PATCH, "/api/v1/bots/{bot_id}", || patch(update_bot)),
     route(Method::DELETE, "/api/v1/bots/{bot_id}", || {
         delete(delete_bot)
+    }),
+    // 比 `{bot_id}` 多一段，二者不冲突；放在它后面只为保持 CRUD 分组。
+    route(Method::GET, "/api/v1/bots/{bot_id}/versions", || {
+        get(list_versions)
     }),
 ];
 
@@ -135,6 +143,34 @@ impl BotView {
             created_by: bot.created_by.clone(),
             created_at: bot.created_at.clone(),
             updated_at: bot.updated_at.clone(),
+        }
+    }
+}
+
+/// 一条 bot 编辑审计的线上面（`GET /bots/{bot_id}/versions`）。
+///
+/// 与迁移 `0057_bot_versions.sql` 一一对应；`value` 是该字段的新值。
+#[derive(Debug, Clone, Serialize)]
+pub struct BotVersionView {
+    pub version_id: Uuid,
+    pub bot_id: Uuid,
+    /// 变化的字段名（`persona` / `model` / `approval` …）。
+    pub field: String,
+    pub value: Value,
+    /// 谁改的：`user_id` / `system`。
+    pub actor: String,
+    pub created_at: String,
+}
+
+impl BotVersionView {
+    fn of(version: &BotVersion) -> Self {
+        Self {
+            version_id: version.id,
+            bot_id: version.bot_id,
+            field: version.field.clone(),
+            value: version.value.clone(),
+            actor: version.actor.clone(),
+            created_at: version.created_at.clone(),
         }
     }
 }
@@ -333,6 +369,17 @@ async fn owned_bot(state: &AppState, principal: &Principal, raw_id: &str) -> Res
     Ok(bot)
 }
 
+/// 可写入口：`created_by = system` 的 bot（Home 的 CoS）只读。
+///
+/// 与"别人的 bot"同一口径返回 404：不泄露存在性，也不给直接 PATCH/DELETE 留后门
+/// （前端只是把只读画出来，后端必须自己拒绝，issue #240）。
+fn ensure_mutable(bot: &Bot) -> Result<(), BotError> {
+    if bot.created_by == SYSTEM_CREATOR {
+        return Err(BotError::bot_not_found());
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ 端点
 
 /// `GET /api/v1/bots` —— 当前用户的活 bot，新的在前。
@@ -399,6 +446,8 @@ pub async fn get_bot(
 /// 但线程与历史仍然可读。
 ///
 /// `workspace_id` **不可改**：bot 属于一个地方；搬地方等于换身份（不在 v1 的范围）。
+///
+/// 每个真实变化都会写成一行 `bot_versions`（actor = 当前用户）；同值 PATCH 不写。
 pub async fn update_bot(
     State(state): State<AppState>,
     principal: Principal,
@@ -406,6 +455,7 @@ pub async fn update_bot(
     Json(body): Json<UpdateBotBody>,
 ) -> Result<Json<BotView>, BotError> {
     let mut bot = owned_bot(&state, &principal, &raw).await?;
+    ensure_mutable(&bot)?;
     if let Some(name) = body.name.as_deref() {
         bot.name = normalize_name(name)?;
     }
@@ -465,17 +515,24 @@ pub async fn update_bot(
             None => roostbot_store::BotStatus::default(),
         };
     }
-    let updated = state.stores.bots.update_bot(bot).await?;
+    let updated = state
+        .stores
+        .bots
+        .update_bot(bot, &principal.user_id)
+        .await?;
     Ok(Json(BotView::of(&updated)))
 }
 
 /// `DELETE /api/v1/bots/{bot_id}` —— 软删（行保留可审计）。
+///
+/// 软删不写 `bot_versions`：删除本身不是身份字段的修改；版本行随 bot 行保留在库里。
 pub async fn delete_bot(
     State(state): State<AppState>,
     principal: Principal,
     Path(raw): Path<String>,
 ) -> Result<Json<Value>, BotError> {
     let bot = owned_bot(&state, &principal, &raw).await?;
+    ensure_mutable(&bot)?;
     if !state
         .stores
         .bots
@@ -485,6 +542,34 @@ pub async fn delete_bot(
         return Err(BotError::bot_not_found());
     }
     Ok(Json(json!({ "ok": true, "bot_id": bot.id })))
+}
+
+/// `GET /api/v1/bots/{bot_id}/versions?limit=` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct VersionsQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/bots/{bot_id}/versions` —— 身份字段的编辑审计，新的在前。
+///
+/// 只有值真的变了的字段各有一行（写入时在同一事务里 diff），`actor` 是改的人。
+/// bot 软删后版本行仍在库里保留，但 bot 本身不可读即 404，接口也随之不可读。
+pub async fn list_versions(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(raw): Path<String>,
+    Query(query): Query<VersionsQuery>,
+) -> Result<Json<Value>, BotError> {
+    let bot = owned_bot(&state, &principal, &raw).await?;
+    let limit = query
+        .limit
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_LIMIT)
+        .min(MAX_LIMIT);
+    let versions = state.stores.bots.list_bot_versions(bot.id, limit).await?;
+    let views: Vec<BotVersionView> = versions.iter().map(BotVersionView::of).collect();
+    Ok(Json(json!({ "versions": views })))
 }
 
 /// `GET /api/v1/bots/messages?limit=` —— 与当前用户相关的私信（收 + 发）。

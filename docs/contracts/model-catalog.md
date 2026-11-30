@@ -74,7 +74,10 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
   ],
   "providers": {
     "deepseek": {
+      // 服务端连接地址：只用于发请求，**永不**出现在 `/models` 响应里。
       "base_url": "https://api.deepseek.com/v1",
+      // 可选：显式声明给客户端看的地址，才会进 provider_catalog。
+      "client_base_url": "https://api.deepseek.com/v1",
       "api_key_env": "ROOSTBOT_DEEPSEEK_API_KEY"   // 密钥只从环境变量读，不进清单
     },
     "anthropic": {
@@ -88,6 +91,29 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
   }
 }
 ```
+
+### provider 目录元数据（issue #241）
+
+`providers` 段同时是模型接入页 `provider_catalog` 的来源。除连接字段外，可选的
+展示元数据**全部可省略**（旧清单不用改）：
+
+| 字段 | 缺省 | 作用 |
+|---|---|---|
+| `display_name` | provider 名 | 接入页展示名 |
+| `access_type` | `local` → `local`，其余 → `api_key` | 三组渲染：`api_key` / `coding_plan` / `local`（`oauth` 另走登录） |
+| `byok_eligible` | 按 `access_type`（能存 key 的才 true） | 是否允许用户加自己的 key |
+| `brand_key` | provider 名 | 同品牌 plan / region 的分组 |
+| `region` | 省略 | 区内变体标记 |
+| `sdk` | 按 `kind`（`openai` / `anthropic`） | 前端目录的协议名 |
+| `models_from` | 省略（前端回退 `brand_key`） | 这个连接提供哪个 provider 的模型 |
+| `dynamic_models` | 省略（前端当 false） | 服务器自己列模型；只在清单显式配置时出现 |
+| `client_base_url` | 省略 | 显式声明给客户端看的连接地址；服务端 `base_url` 不进 `/models` |
+| `group` / `group_display_name` / `category` | 省略 | 一个 brand 下多个 plan 时的选择器分组 |
+
+`key_candidates` 由同一份配置生成：可 BYOK 的 provider（`api_key` / `coding_plan`
+且 `byok_eligible`）各给 `{"slugs":[provider],"shared":[provider]}`；本部署的
+`user_api_keys` 以 provider slug 为主键，没有跨 slug 共享的历史。`local` / `oauth`
+不列。没有配置的接入方式（本部署没有 `coding_plan`）不返回假条目。
 
 ### 部署前必须核对的三件事
 
@@ -142,7 +168,7 @@ BYOK 例外：用户自带 key 的模型**不受 plan 限制**（`availability.p
 ## 3. `GET /api/v1/models`（P0.4：前端形状 + 诚实子集）
 
 dsalpha 的 `ModelsResponse`（`apps/web/src/api/model.ts`）很大；这里只实现
-**模型选择器真正读的字段**，其余诚实返回空值：
+**选择器与模型接入页真正读的字段**，其余诚实返回空值或由部署清单生成：
 
 ```jsonc
 {
@@ -163,11 +189,34 @@ dsalpha 的 `ModelsResponse`（`apps/web/src/api/model.ts`）很大；这里只�
     }
   },
   "system_defaults": { "default_model": "deepseek-v4.1-flash" }, // 空目录时 {}
-  // 本部署没有这些概念：空对象/空数组，不编造
+  // 本部署没有这两个概念：空对象，不编造
   "compaction_profiles": {},
   "search_providers": {},
-  "provider_catalog": [],
-  "key_candidates": {},
+  // provider 目录：由清单的 providers 段生成，与用户/套餐无关
+  "provider_catalog": [
+    {
+      "provider": "deepseek",
+      "display_name": "DeepSeek",
+      "access_type": "api_key",       // api_key | coding_plan | oauth | local
+      "brand_key": "deepseek",
+      "byok_eligible": true,
+      "region": "intl",               // 有就填
+      "sdk": "openai",                // 缺省按 kind
+      "base_url": "https://api.deepseek.com/v1"   // = 清单的 client_base_url；服务端 base_url 不外发
+    },
+    {
+      "provider": "local",
+      "display_name": "Local",
+      "access_type": "local",
+      "brand_key": "local",
+      "byok_eligible": false,
+      "sdk": "openai"
+    }
+  ],
+  // 可 BYOK 的 provider 去哪里找用户保存的 key：精确 slug，无跨 slug 共享
+  "key_candidates": {
+    "deepseek": { "slugs": ["deepseek"], "shared": ["deepseek"] }
+  },
 
   // 旧形状（加字段保留，向后兼容）：扁平数组 + plan_tier + default
   "catalog": [
@@ -194,7 +243,9 @@ dsalpha 的 `ModelsResponse`（`apps/web/src/api/model.ts`）很大；这里只�
 | `visible: false` | 不返回 |
 | `tier > plan_tier` | 返回，`locked: true`（灰显，可点击升级；**不隐藏**） |
 | 平台 key 未配置（`api_key_env` 未设） | 返回，`available: false` |
-| 用户的 BYOK 模型 | v1 不做；将来 `locked: false` 且 `available: true` |
+| `provider_catalog` | 清单里每个 provider 一条；没配置的接入方式（如本部署的 `coding_plan`）不出现 |
+| `key_candidates` | 可 BYOK 的 provider 精确 slug；`local` / `oauth` / `byok_eligible: false` 不列 |
+| 用户的 BYOK key | 运行时消费尚未接（见 §6 未决 1），所以 `available` **不因用户 key 变化**；接入页的连接状态由 `/users/me/api-keys` 表达 |
 
 **未实现（P2/P3 再补，现在返回空值）**：
 
@@ -202,8 +253,6 @@ dsalpha 的 `ModelsResponse`（`apps/web/src/api/model.ts`）很大；这里只�
 |---|---|
 | `compaction_profiles` | 没有前端那套 compaction preset 目录 |
 | `search_providers` | 没有 web-search provider 目录 |
-| `provider_catalog` | 没有 `brand_key` / `access_type` / 分组元数据，不编造 |
-| `key_candidates` | 没有"同一把 key 挂在别的 slug 下"的历史；精确 slug 匹配 |
 | `gateway_index` | 没有网关目录 |
 
 形状契约在 `contract/fixtures/models.json`（手写自前端 TS，`apps/server/tests/shape_contract.rs` 校验）。
@@ -246,8 +295,11 @@ ModelCatalog (启动时加载 models.json；坏清单 = 启动失败)
 
 ## 6. 未决
 
-1. **BYOK**（用户自带 key）：批次 2 已落 `user_api_keys` 表与 `/users/me/api-keys` 接口，
-   但 v1 的 `SecretBox` 是 `v0:` base64 占位（**不是加密**）；接 KMS 并让模型解析真正读取用户 key 之后才算完成。
+1. **BYOK**（用户自带 key）：批次 2 已落 `user_api_keys` 表与 `/users/me/api-keys` 接口；
+   issue #241 起 `provider_catalog` / `key_candidates` 已能表达"这个 provider 可加 key、
+   key 存在哪个 slug 下"。但让**模型解析真正读取用户 key** 仍未完成（还依赖 KMS 与
+   `/users/me/api-keys` 的形状对齐）；在那之前 `available` 只按部署 env key 计算，
+   不伪造用户 key 的可用性。
 2. **套餐来源**：批次 2 起从 `users.plan_tier` 读（0 = 免费，>0 需订阅）；
    订阅写入（webhook / 计费）还没有，先由运维 / 测试直接改表。
 3. **热重载清单**：改 JSON 要重启；若运维需要 SIGHUP 热加载，另开任务。

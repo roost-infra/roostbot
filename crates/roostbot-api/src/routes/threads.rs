@@ -1451,9 +1451,7 @@ mod image_tests {
     }
 
     fn principal() -> Principal {
-        Principal {
-            user_id: "user-a".to_owned(),
-        }
+        Principal::new("user-a")
     }
 
     /// 最小 PNG 头（签名 + IHDR + 宽高）。
@@ -1679,9 +1677,7 @@ mod message_skill_tests {
     }
 
     fn principal() -> Principal {
-        Principal {
-            user_id: "user-a".to_owned(),
-        }
+        Principal::new("user-a")
     }
 
     fn body(skills: Option<Vec<&str>>) -> Json<SendBody> {
@@ -2107,9 +2103,7 @@ mod usage_route_tests {
     ) -> Result<crate::thread_usage::ThreadUsageView, ApiError> {
         get_thread_usage(
             State(state.clone()),
-            Principal {
-                user_id: user_id.to_owned(),
-            },
+            Principal::new(user_id),
             Path(thread_id.to_string()),
         )
         .await

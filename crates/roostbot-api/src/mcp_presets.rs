@@ -47,7 +47,7 @@ use serde_json::Value;
 use crate::mcp_direct::{RESULT_MAX_BYTES, direct_tool_name, parameters_of, remote_tool_call};
 use crate::mcp_oauth::{HttpMcpDiscovery, McpToolDiscovery};
 use crate::mcp_stdio_bridge::{
-    SandboxMcpTool, SidecarSandbox, StdioBridgeManager, global_bridge_manager,
+    SandboxMcpTool, SandboxStdioBridge, SidecarSandbox, StdioBridgeManager, global_bridge_manager,
 };
 use crate::mcp_surface::valid_server_name;
 
@@ -95,7 +95,7 @@ impl ToolExposureMode {
     ///
     /// `detailed` 是**插件清单与前端表单里的拼写**（`assets/plugins/*/plugin.json`
     /// 一直在写它），接受它是为了不让同一份配置在两个层面得到相反的结果。
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "summary" | "compact" => Some(Self::Summary),
             "full" | "detailed" => Some(Self::Full),
@@ -572,10 +572,12 @@ pub fn filter_tools(preset: &McpPreset, tools: &[String]) -> Vec<String> {
 /// 一个迁移包的 MCP 清单：一个文件描述多个 stdio server。
 ///
 /// 与单 server 的 [`McpPreset`] 分开：
-/// - 控制面只注册 http/sse 的**单 server** 预设，包里的 stdio server 注册不了；
+/// - 包里的 stdio server 由**沙箱 sidecar** 启动（`ROOSTBOT_MCP_SIDECAR=1` +
+///   `ROOSTBOT_MCP_SIDECAR_PACKS=<pack>`）；控制面自己不 spawn；
 /// - 包清单是**只读目录**（`GET /api/v1/mcp/presets`），默认 `enabled: false`；
-/// - 保留 `transport` / `command` / `args` / `env` 原样，启动命令与依赖见
-///   `assets/mcp/servers/<pack>/README.md`。
+/// - `yfinance`（P0）用 pinned `uvx --from yfinance-mcp==…` 拉起打包好的 server；
+///   其它迁移包保留 `transport` / `command` / `args` / `env` 原样，启动命令与
+///   依赖见 `assets/mcp/servers/<pack>/README.md`。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpPackPreset {
@@ -588,7 +590,34 @@ pub struct McpPackPreset {
     pub requires: Vec<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// 工具描述压缩策略（`summary` 默认 / `full`）。条目与单 server 预设同一套词表。
+    #[serde(default)]
+    pub tool_exposure_mode: Option<String>,
+    /// 首次拉起 stdio server 的等待上限（秒）。uvx/npx 首次下载依赖比本机进程慢，
+    /// 缺省沿用发现超时；只影响 `initialize`，后续回合的 `tools/list` 仍用短超时。
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
     pub servers: BTreeMap<String, PackServer>,
+}
+
+impl McpPackPreset {
+    /// 解析后的暴露策略（坏值在 [`validate_pack`] 就报错了，这里只会回默认）。
+    #[must_use]
+    pub fn exposure_mode(&self) -> ToolExposureMode {
+        self.tool_exposure_mode
+            .as_deref()
+            .and_then(ToolExposureMode::parse)
+            .unwrap_or_default()
+    }
+
+    /// 首次 `initialize` 的等待上限。
+    #[must_use]
+    pub fn startup_timeout(&self, discovery_timeout: Duration) -> Duration {
+        self.startup_timeout_secs
+            .map(Duration::from_secs)
+            .filter(|timeout| !timeout.is_zero())
+            .unwrap_or(discovery_timeout)
+    }
 }
 
 /// 包清单里的一个 stdio / http server。
@@ -609,6 +638,15 @@ pub struct PackServer {
     pub url_env: Option<String>,
     #[serde(default)]
     pub default_url: Option<String>,
+    /// 多条逻辑 server 共享同一个 stdio 进程时的进程名（缺省 = 各自起一个进程）。
+    ///
+    /// 同一个进程名下的条目必须 `command` / `args` / `env` 完全一致；它们各自用
+    /// [`Self::expose`] 认领工具，避免同一份工具被注册多遍。
+    #[serde(default)]
+    pub process: Option<String>,
+    /// 只把这些工具注册进工具面；空 = 服务端 `tools/list` 全量（迁移包兼容）。
+    #[serde(default)]
+    pub expose: Vec<String>,
 }
 
 macro_rules! pack_manifest {
@@ -692,6 +730,45 @@ fn validate_pack(raw: McpPackPreset) -> Result<McpPackPreset, PresetError> {
         .filter(|need| !need.is_empty())
         .map(str::to_owned)
         .collect();
+    if let Some(mode) = raw.tool_exposure_mode.as_deref()
+        && ToolExposureMode::parse(mode).is_none()
+    {
+        return Err(PresetError::UnknownExposureMode {
+            name,
+            mode: mode.to_owned(),
+        });
+    }
+    // 共享进程的条目必须真的能用同一个进程：command/args/env 不一致时静默让
+    // 第一条赢，会把"配置写错了"表现成"少了一半工具"。
+    let mut processes: BTreeMap<&str, (&str, &PackServer)> = BTreeMap::new();
+    for (server, spec) in &raw.servers {
+        let Some(process) = spec.process.as_deref() else {
+            continue;
+        };
+        let process = process.trim();
+        if process.is_empty() {
+            return Err(PresetError::InvalidPackServer {
+                pack: name.clone(),
+                server: server.clone(),
+                message: "process 为空".to_owned(),
+            });
+        }
+        if let Some((first_server, first)) = processes.get(process) {
+            if first.command != spec.command || first.args != spec.args || first.env != spec.env {
+                return Err(PresetError::InvalidPackServer {
+                    pack: name.clone(),
+                    server: server.clone(),
+                    message: format!(
+                        "与 {first_server} 共享 process {process:?}，但 command/args/env 不一致"
+                    ),
+                });
+            }
+        } else {
+            processes.insert(process, (server.as_str(), spec));
+        }
+    }
+    // 结束对 `raw.servers` 的借用，下面才能把它 move 进返回值。
+    drop(processes);
     for (server, spec) in &raw.servers {
         let invalid = |message: &str| PresetError::InvalidPackServer {
             pack: name.clone(),
@@ -724,6 +801,8 @@ fn validate_pack(raw: McpPackPreset) -> Result<McpPackPreset, PresetError> {
         enabled: raw.enabled,
         requires,
         reason,
+        tool_exposure_mode: raw.tool_exposure_mode,
+        startup_timeout_secs: raw.startup_timeout_secs,
         servers: raw.servers,
     })
 }
@@ -1130,6 +1209,9 @@ pub async fn attach_sidecar_packs(
     .await
 }
 
+/// 一个沙箱 stdio 进程：桥 + 首次 `tools/list` 的草稿。
+type SidecarProcessBridge = (Arc<SandboxStdioBridge>, Vec<SnapshotToolDraft>);
+
 /// 测试/嵌入用：指定沙箱执行面、manager 与命令覆盖（E2E 用假 server，不拉 uvx）。
 #[must_use]
 pub async fn attach_sidecar_packs_with(
@@ -1145,6 +1227,13 @@ pub async fn attach_sidecar_packs_with(
         if command_override.is_none() && !sidecar_pack_selected(pack) {
             continue;
         }
+        let exposure = pack.exposure_mode();
+        // 首次 `initialize` 允许更久（uvx/npx 首次要下载依赖）；后续回合的
+        // `tools/list` 仍用 `discovery_timeout`。
+        let startup_timeout = pack.startup_timeout(discovery_timeout);
+        // 同一 `process` 下的条目共享一次启动与一次 `tools/list`。键带包名，
+        // 避免两个包用同名 process 时误共享。
+        let mut processes: BTreeMap<String, Result<SidecarProcessBridge, String>> = BTreeMap::new();
         for (server_name, spec) in &pack.servers {
             if spec.transport != "stdio" {
                 continue;
@@ -1156,36 +1245,64 @@ pub async fn attach_sidecar_packs_with(
                     None => continue,
                 },
             };
-            let key = format!("{}/{}", pack.name, server_name);
-            let bridge = match manager
-                .get_or_start(sandbox, &key, &command, &args, &spec.env)
-                .await
+            let key = match spec
+                .process
+                .as_deref()
+                .map(str::trim)
+                .filter(|process| !process.is_empty())
             {
-                Ok(bridge) => bridge,
-                Err(error) => {
+                Some(process) => format!("{}/process:{process}", pack.name),
+                None => format!("{}/{}", pack.name, server_name),
+            };
+            if !processes.contains_key(&key) {
+                let started = async {
+                    let bridge = manager
+                        .get_or_start(sandbox, &key, &command, &args, &spec.env)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let drafts = bridge
+                        .tools_list_with_startup(discovery_timeout, startup_timeout)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok((bridge, drafts))
+                }
+                .await;
+                if let Err(error) = &started {
                     tracing::error!(
                         pack = %pack.name,
                         server = %server_name,
-                        error = %error,
-                        "沙箱 stdio sidecar 启动失败；跳过"
+                        %error,
+                        "沙箱 stdio sidecar 启动/发现失败；跳过这个 server（不影响其他工具）"
                     );
-                    continue;
                 }
+                processes.insert(key.clone(), started);
+            }
+            let Some(Ok((bridge, drafts))) = processes.get(&key) else {
+                continue;
             };
-            let drafts = match bridge.tools_list(discovery_timeout).await {
-                Ok(drafts) => drafts,
-                Err(error) => {
-                    tracing::error!(
-                        pack = %pack.name,
-                        server = %server_name,
-                        error = %error,
-                        "沙箱 sidecar tools/list 失败；跳过（首次 uvx 下载可能还没完成）"
-                    );
-                    continue;
-                }
+            let exposed: Vec<&SnapshotToolDraft> = if spec.expose.is_empty() {
+                drafts.iter().collect()
+            } else {
+                drafts
+                    .iter()
+                    .filter(|draft| spec.expose.contains(&draft.name))
+                    .collect()
             };
+            for missing in spec.expose.iter().filter(|tool| {
+                !drafts
+                    .iter()
+                    .any(|draft| draft.name.as_str() == tool.as_str())
+            }) {
+                tracing::warn!(
+                    pack = %pack.name,
+                    server = %server_name,
+                    tool = %missing,
+                    "manifest expose 的工具不在服务端 tools/list 里；跳过（上游改名？）"
+                );
+            }
+            let filtered_out = drafts.len() - exposed.len();
             let mut registered = 0_usize;
-            for draft in drafts {
+            for draft in exposed {
                 let name = direct_tool_name(&pack.name, &draft.name);
                 if registry.get(&name).is_some() {
                     continue;
@@ -1194,22 +1311,32 @@ pub async fn attach_sidecar_packs_with(
                     &pack.name,
                     ToolSpec {
                         name,
-                        description: draft.description.clone(),
+                        description: exposure.describe(&draft.description),
                         parameters: parameters_of(&draft.schema),
                     },
-                    Arc::clone(&bridge),
-                    draft.name,
+                    Arc::clone(bridge),
+                    draft.name.clone(),
                     requires_approval,
                 );
                 registry.register(Arc::new(tool));
                 registered += 1;
             }
-            tracing::info!(
-                pack = %pack.name,
-                server = %server_name,
-                registered,
-                "沙箱 stdio sidecar 已接入工具面"
-            );
+            if registered == 0 {
+                tracing::warn!(
+                    pack = %pack.name,
+                    server = %server_name,
+                    filtered_out,
+                    "沙箱 stdio sidecar 没有注册任何工具；检查 expose 与 tools/list"
+                );
+            } else {
+                tracing::info!(
+                    pack = %pack.name,
+                    server = %server_name,
+                    registered,
+                    filtered_out,
+                    "沙箱 stdio sidecar 已接入工具面"
+                );
+            }
         }
     }
     registry
@@ -2182,7 +2309,120 @@ mod tests {
         }
     }
 
-    /// 19) 包清单不是单 server 预设：加载 `assets/mcp` 时只得到 astock-data。
+    /// 20) yfinance P0：4 个 connector 共用**一个** pinned uvx 进程，各自 expose
+    ///     一组工具；合起来覆盖 server 的 18 个工具。
+    #[test]
+    fn yfinance_pack_is_one_pinned_process_split_into_four_connectors() {
+        let pack = bundled_pack("yfinance").expect("yfinance 必须在 5 个包里");
+        assert!(!pack.enabled, "默认仍由 sidecar env 开关启用");
+        assert_eq!(pack.exposure_mode(), ToolExposureMode::Summary);
+        assert_eq!(pack.startup_timeout_secs, Some(60));
+        assert_eq!(
+            pack.startup_timeout(Duration::from_secs(5)),
+            Duration::from_secs(60),
+            "首次 initialize 用包级上限"
+        );
+        assert_eq!(pack.servers.len(), 4, "plugin.json 声明了 4 个 connector");
+
+        let mut exposed = std::collections::BTreeSet::new();
+        for (server, spec) in &pack.servers {
+            assert_eq!(spec.process.as_deref(), Some("yfmcp"), "{server}");
+            assert_eq!(spec.command.as_deref(), Some("uvx"), "{server}");
+            assert!(
+                spec.args.iter().any(|arg| arg == "yfinance-mcp==0.1.2"),
+                "{server} 必须钉 server 包版本"
+            );
+            assert!(
+                spec.args.iter().any(|arg| arg == "mcp<2"),
+                "{server} 必须钉 mcp<2（mcp 2.x 没有 FastMCP）"
+            );
+            assert!(!spec.expose.is_empty(), "{server} 必须声明 expose");
+            for tool in &spec.expose {
+                assert!(
+                    exposed.insert(tool.as_str()),
+                    "工具 {tool} 被 expose 了两遍"
+                );
+            }
+        }
+        assert_eq!(exposed.len(), 18, "unpacked server 有 18 个工具");
+    }
+
+    fn pack_server(command: &str, process: Option<&str>) -> PackServer {
+        PackServer {
+            transport: "stdio".to_owned(),
+            command: Some(command.to_owned()),
+            args: vec!["server".to_owned()],
+            env: BTreeMap::new(),
+            url: None,
+            url_env: None,
+            default_url: None,
+            process: process.map(str::to_owned),
+            expose: Vec::new(),
+        }
+    }
+
+    fn pack_with(servers: BTreeMap<String, PackServer>) -> McpPackPreset {
+        McpPackPreset {
+            name: "p".to_owned(),
+            description: None,
+            enabled: false,
+            requires: Vec::new(),
+            reason: Some("test".to_owned()),
+            tool_exposure_mode: None,
+            startup_timeout_secs: None,
+            servers,
+        }
+    }
+
+    /// 21) 未知 exposure 拼写是配置错，不静默回退。
+    #[test]
+    fn pack_validation_rejects_unknown_exposure_mode() {
+        let mut pack = pack_with(BTreeMap::from([(
+            "a".to_owned(),
+            pack_server("python3", None),
+        )]));
+        pack.tool_exposure_mode = Some("compact".to_owned());
+        assert!(validate_pack(pack).is_ok(), "compact 是 summary 的别名");
+
+        let mut pack = pack_with(BTreeMap::from([(
+            "a".to_owned(),
+            pack_server("python3", None),
+        )]));
+        pack.tool_exposure_mode = Some("summary".to_owned());
+        assert!(validate_pack(pack).is_ok());
+
+        let mut pack = pack_with(BTreeMap::from([(
+            "a".to_owned(),
+            pack_server("python3", None),
+        )]));
+        pack.tool_exposure_mode = Some("nope".to_owned());
+        assert!(matches!(
+            validate_pack(pack),
+            Err(PresetError::UnknownExposureMode { .. })
+        ));
+    }
+
+    /// 22) 同一个 process 下的条目必须真的能共用同一个进程。
+    #[test]
+    fn pack_validation_rejects_shared_process_with_different_command() {
+        let servers = BTreeMap::from([
+            ("a".to_owned(), pack_server("python3", Some("shared"))),
+            ("b".to_owned(), pack_server("uvx", Some("shared"))),
+        ]);
+        let err = validate_pack(pack_with(servers)).expect_err("command 不一致必须报错");
+        assert!(
+            matches!(err, PresetError::InvalidPackServer { .. }),
+            "{err}"
+        );
+
+        let servers = BTreeMap::from([
+            ("a".to_owned(), pack_server("python3", Some("shared"))),
+            ("b".to_owned(), pack_server("python3", Some("shared"))),
+        ]);
+        assert!(validate_pack(pack_with(servers)).is_ok());
+    }
+
+    /// 23) 包清单不是单 server 预设：加载 `assets/mcp` 时只得到 astock-data。
     #[test]
     fn pack_manifests_are_not_single_server_presets() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/mcp");

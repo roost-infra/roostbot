@@ -22,6 +22,7 @@
 
 use roostbot_store::BotStoreError;
 
+use crate::bot_resolver::SYSTEM_CREATOR;
 use crate::state::AppState;
 
 /// 当前部署可能注册的全部工具名（34 个）。
@@ -228,7 +229,8 @@ pub async fn repair_installed_bots(state: &AppState) -> Result<BotToolsRepair, B
             "修复 Bot 的旧工具名"
         );
         bot.tools_allow = mapped.tools;
-        state.stores.bots.update_bot(bot).await?;
+        // 修复是系统维护：审计行记为 `system`，不是任何用户手改。
+        state.stores.bots.update_bot(bot, SYSTEM_CREATOR).await?;
         report.updated += 1;
         report.dropped += mapped.dropped.len();
     }

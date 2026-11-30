@@ -62,9 +62,7 @@ impl ApiChartAnnotations {
             .await
             .map_err(|err| ChartAnnotationError::Unavailable(err.to_string()))?
             .ok_or(ChartAnnotationError::NotOwned)?;
-        let principal = Principal {
-            user_id: owner.clone(),
-        };
+        let principal = Principal::new(owner.clone());
         let workspace = workspace_for(&self.state, &principal, &thread.workspace_id.to_string())
             .await
             .map_err(|_| ChartAnnotationError::NotOwned)?;

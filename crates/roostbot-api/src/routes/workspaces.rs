@@ -1145,9 +1145,7 @@ mod tests {
     /// 内存存储 + 独立 data_dir：记忆层是真实磁盘目录，测试之间互不干扰。
     async fn fixture() -> (AppState, Principal, Workspace) {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: USER.to_owned(),
-        };
+        let principal = Principal::new(USER);
         let workspace = ensure_home_workspace(&state, &principal)
             .await
             .expect("home 工作区应可创建");

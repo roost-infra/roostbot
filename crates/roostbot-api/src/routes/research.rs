@@ -126,9 +126,7 @@ mod tests {
     }
 
     fn principal() -> Principal {
-        Principal {
-            user_id: "alice".to_owned(),
-        }
+        Principal::new("alice")
     }
 
     /// 假上游：固定状态码 + JSON，记录命中次数与最后一次请求的 path?query。

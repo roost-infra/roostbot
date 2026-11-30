@@ -1658,9 +1658,7 @@ mod tests {
 
     async fn fixture() -> (AppState, Principal, ThreadId) {
         let state = AppState::builder(settings(), None).build();
-        let principal = Principal {
-            user_id: USER.to_owned(),
-        };
+        let principal = Principal::new(USER);
         let workspace = ensure_home_workspace(&state, &principal)
             .await
             .expect("home 工作区");
@@ -1691,9 +1689,7 @@ mod tests {
         let state = AppState::builder(settings(), None)
             .with_command_jobs(Arc::clone(&jobs) as Arc<dyn CommandJobStore>)
             .build();
-        let principal = Principal {
-            user_id: USER.to_owned(),
-        };
+        let principal = Principal::new(USER);
         let workspace = ensure_home_workspace(&state, &principal)
             .await
             .expect("home 工作区");
@@ -2088,9 +2084,7 @@ mod tests {
     #[tokio::test]
     async fn commands_of_someone_elses_thread_are_404() {
         let (state, principal, thread_id) = fixture().await;
-        let other = Principal {
-            user_id: "user-bob".to_owned(),
-        };
+        let other = Principal::new("user-bob");
         let error = list_commands(
             State(state.clone()),
             other,
@@ -2294,9 +2288,7 @@ mod tests {
 
     async fn fixture_with_catalog() -> (AppState, Principal, ThreadId) {
         let state = state_with_catalog();
-        let principal = Principal {
-            user_id: USER.to_owned(),
-        };
+        let principal = Principal::new(USER);
         let workspace = ensure_home_workspace(&state, &principal)
             .await
             .expect("home 工作区");

@@ -429,8 +429,64 @@ async fn models_are_grouped_for_the_model_selector() {
     // 没有对应概念的目录：诚实空值，不编造。
     assert_eq!(body["compaction_profiles"], json!({}));
     assert_eq!(body["search_providers"], json!({}));
-    assert_eq!(body["provider_catalog"], json!([]));
-    assert_eq!(body["key_candidates"], json!({}));
+    // provider_catalog 由 models.json 生成：非空，且每条都带接入页需要的字段。
+    let provider_catalog = body["provider_catalog"]
+        .as_array()
+        .unwrap_or_else(|| panic!("provider_catalog 必须是数组: {body}"));
+    assert!(
+        !provider_catalog.is_empty(),
+        "provider_catalog 不应为空: {body}"
+    );
+    for entry in provider_catalog {
+        for field in ["provider", "display_name", "brand_key"] {
+            assert!(entry[field].is_string(), "{field} 必须是字符串: {entry}");
+        }
+        assert!(
+            matches!(
+                entry["access_type"].as_str(),
+                Some("api_key" | "coding_plan" | "oauth" | "local")
+            ),
+            "access_type 必须是前端认识的枚举: {entry}"
+        );
+        assert!(entry["byok_eligible"].is_boolean(), "{entry}");
+    }
+    // 本部署没有订阅接入：不返回编造的 coding_plan 条目（前端据此隐藏订阅组）。
+    assert!(
+        provider_catalog
+            .iter()
+            .all(|entry| entry["access_type"] != json!("coding_plan")),
+        "没有 coding_plan provider 时不该编造: {body}"
+    );
+    let local = provider_catalog
+        .iter()
+        .find(|entry| entry["provider"] == json!("local"))
+        .expect("目录里必须有进程内 local");
+    assert_eq!(local["access_type"], json!("local"));
+    assert_eq!(local["byok_eligible"], json!(false));
+    // key_candidates 只列可 BYOK 的 provider，且是精确 slug。
+    let candidates = body["key_candidates"]
+        .as_object()
+        .unwrap_or_else(|| panic!("key_candidates 必须是对象: {body}"));
+    for (provider, entry) in candidates {
+        assert_eq!(entry["slugs"], json!([provider]), "精确 slug: {body}");
+        assert_eq!(
+            entry["shared"],
+            json!([provider]),
+            "本部署没有跨 slug 共享: {body}"
+        );
+        let catalog_entry = provider_catalog
+            .iter()
+            .find(|row| row["provider"] == json!(provider))
+            .unwrap_or_else(|| panic!("{provider} 不在 provider_catalog 里: {body}"));
+        assert_eq!(catalog_entry["byok_eligible"], json!(true), "{body}");
+        assert!(
+            matches!(
+                catalog_entry["access_type"].as_str(),
+                Some("api_key" | "coding_plan")
+            ),
+            "只有接受 key 的接入方式才进 key_candidates: {body}"
+        );
+    }
 }
 
 #[tokio::test]
