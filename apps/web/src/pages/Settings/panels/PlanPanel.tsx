@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { apiErrorCoded, apiErrorStatus } from '@/api/errors';
 import { useUser } from '@/hooks/useUser';
 import { getRoostBilling, type RoostBilling } from '@/lib/roostBilling';
 import { authHeaders } from '@/lib/authToken';
@@ -7,6 +8,23 @@ import { PLAN_URL } from '@/config/supportLinks';
 import { ConsoleLink } from '../components/ConsoleLink';
 
 type BillingCycle = 'monthly' | 'annual';
+
+/** How long an unpaid order is polled before the dialog tells the user it is
+ *  still open in Console. Console keeps the order; this page only stops asking. */
+const ORDER_POLLS_BEFORE_HINT = 200; // 200 × 3 s ≈ 10 min
+
+/** Why checkout is unavailable. `ready` is the only state that may show a
+ *  purchasable button; every other state renders the CTA disabled. */
+type ConsoleState = 'loading' | 'ready' | 'unconfigured' | 'unauthorized' | 'forbidden' | 'error';
+
+function consoleStateFor(err: unknown): ConsoleState {
+  if (apiErrorCoded(err, 'console_unconfigured')) return 'unconfigured';
+  switch (apiErrorStatus(err)) {
+    case 401: return 'unauthorized';
+    case 403: return 'forbidden';
+    default: return 'error';
+  }
+}
 
 /** The subset of Console's order shape this page draws. */
 interface CheckoutOrder {
@@ -36,7 +54,8 @@ interface PlanCard {
 
 /** DSAlpha's four public tiers. Kept in the client (like the console's cards)
  *  so the page can render before the wallet read finishes; the wallet and the
- *  current plan still come from Console. */
+ *  current plan still come from Console. The `dsalpha_*` SKU namespace must
+ *  match the products Console prices — confirm it before launch (#235). */
 const PLANS: PlanCard[] = [
   {
     code: 'dsalpha_free',
@@ -105,29 +124,54 @@ export function PlanPanel() {
   const { user } = useUser();
   const zh = i18n.language.startsWith('zh');
   const [billing, setBilling] = useState<RoostBilling | null>(null);
+  const [consoleState, setConsoleState] = useState<ConsoleState>('loading');
   const [cycle, setCycle] = useState<BillingCycle>('monthly');
   const [checkout, setCheckout] = useState<CheckoutState | null>(null);
   const [paying, setPaying] = useState<string | null>(null);
 
   const refreshBilling = async () => {
-    try { setBilling(await getRoostBilling()); } catch { /* keep the old view */ }
+    try {
+      setBilling(await getRoostBilling());
+      setConsoleState('ready');
+    } catch (err) { /* keep the old view */ setConsoleState(consoleStateFor(err)); }
   };
 
   useEffect(() => {
     let alive = true;
     getRoostBilling()
-      .then((next) => { if (alive) setBilling(next); })
-      .catch(() => { if (alive) setBilling(null); });
+      .then((next) => {
+        if (!alive) return;
+        setBilling(next);
+        setConsoleState('ready');
+      })
+      .catch((err: unknown) => {
+        if (!alive) return;
+        setBilling(null);
+        setConsoleState(consoleStateFor(err));
+      });
     return () => { alive = false; };
   }, []);
 
   // Poll the order Console created. A trial is already fulfilled when the
   // POST returns; a paid order flips to fulfilled on the payment callback.
+  const order = checkout?.order;
   useEffect(() => {
-    if (!checkout?.order || checkout.order.status === 'fulfilled') return;
-    const id = checkout.order.id;
+    if (!order || order.status === 'fulfilled') return;
+    const id = order.id;
     let alive = true;
+    let polls = 0;
+    let gaveUp = false;
     const tick = async () => {
+      if (gaveUp) return;
+      if (++polls > ORDER_POLLS_BEFORE_HINT) {
+        gaveUp = true;
+        // The order still exists in Console; stop polling and point the user
+        // at it instead of spinning forever.
+        setCheckout((cur) => cur
+          ? { ...cur, error: zh ? '订单仍在等待支付，请到账单页查看。' : 'The order is still awaiting payment. Check it in billing.' }
+          : cur);
+        return;
+      }
       try {
         const headers = await authHeaders();
         if (!headers.Authorization) return;
@@ -136,6 +180,7 @@ export function PlanPanel() {
         const body = await res.json() as { order?: CheckoutOrder };
         if (!alive || !body.order) return;
         if (body.order.status === 'fulfilled') {
+          gaveUp = true;
           setCheckout((cur) => cur ? { ...cur, order: body.order } : cur);
           await refreshBilling();
           window.setTimeout(() => window.location.reload(), 900);
@@ -145,10 +190,10 @@ export function PlanPanel() {
     void tick();
     const timer = window.setInterval(tick, 3000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [checkout?.order?.id, checkout?.order?.status]);
+  }, [order, zh]);
 
   const startCheckout = async (sku: string) => {
-    if (paying) return;
+    if (paying || consoleState !== 'ready') return;
     setPaying(sku);
     setCheckout({ sku });
     try {
@@ -188,6 +233,25 @@ export function PlanPanel() {
   const used = billing?.used_credits;
   const plansUrl = PLAN_URL ?? 'https://www.roostbots.com/console/#plans';
 
+  // Purchase stays disabled until the Console validate call proves the
+  // deployment, the session and the org are all usable. In particular an
+  // unconfigured Console must never look purchasable.
+  const canPurchase = consoleState === 'ready';
+  const unavailableLabel = zh ? '暂不可购买' : 'Unavailable';
+  const consoleNotice: Record<Exclude<ConsoleState, 'ready'>, string> = {
+    loading: zh ? '正在读取 Console 配置…' : 'Checking Console configuration…',
+    unconfigured: zh
+      ? '当前部署未配置 Console，暂时无法购买套餐。'
+      : 'Billing is not configured on this deployment yet.',
+    unauthorized: zh ? '请先登录后再订阅。' : 'Sign in before subscribing.',
+    forbidden: zh
+      ? '当前账号没有可用的 Console 组织，请联系管理员。'
+      : 'This account has no Console organization. Contact an administrator.',
+    error: zh
+      ? '暂时无法连接 Console，请稍后重试。'
+      : 'Console is temporarily unavailable. Try again later.',
+  };
+
   return (
     <div className="plan-page">
       <div className="plan-page__head">
@@ -218,6 +282,12 @@ export function PlanPanel() {
         </div>
       </div>
 
+      {consoleState !== 'ready' && (
+        <p className="plan-page__notice" role="status">
+          {consoleNotice[consoleState]}
+        </p>
+      )}
+
       <div className="plan-page__grid">
         {PLANS.map((plan, index) => {
           const isCurrent = current === plan.code;
@@ -228,6 +298,7 @@ export function PlanPanel() {
           const monthlySku = `plan_${plan.code}_30d`;
           const annualSku = `plan_${plan.code}_365d`;
           const trialSku = `trial_${plan.code}_7d`;
+          const selectedSku = cycle === 'annual' ? annualSku : monthlySku;
           return (
             <article
               key={plan.code}
@@ -268,23 +339,27 @@ export function PlanPanel() {
                   <button
                     type="button"
                     className={`plan-card-ui__cta ${plan.popular ? 'is-primary' : ''}`}
-                    disabled={paying === (cycle === 'annual' ? annualSku : monthlySku)}
-                    onClick={() => void startCheckout(cycle === 'annual' ? annualSku : monthlySku)}
+                    disabled={!canPurchase || paying === selectedSku}
+                    onClick={() => void startCheckout(selectedSku)}
                   >
-                    {paying === (cycle === 'annual' ? annualSku : monthlySku)
-                      ? (zh ? '创建订单…' : 'Creating order…')
-                      : `${zh ? '立即订阅' : 'Subscribe'} · ${cycle === 'annual' ? money(amount) : money(amount)}`}
+                    {!canPurchase
+                      ? unavailableLabel
+                      : paying === selectedSku
+                        ? (zh ? '创建订单…' : 'Creating order…')
+                        : `${zh ? '立即订阅' : 'Subscribe'} · ${money(amount)}`}
                   </button>
                   {plan.monthly > 0 && (
                     <button
                       type="button"
                       className="plan-card-ui__trial"
-                      disabled={paying === trialSku}
+                      disabled={!canPurchase || paying === trialSku}
                       onClick={() => void startCheckout(trialSku)}
                     >
-                      {paying === trialSku
-                        ? (zh ? '开通中…' : 'Starting…')
-                        : (zh ? '先试 7 天' : 'Try 7 days')}
+                      {!canPurchase
+                        ? unavailableLabel
+                        : paying === trialSku
+                          ? (zh ? '开通中…' : 'Starting…')
+                          : (zh ? '先试 7 天' : 'Try 7 days')}
                     </button>
                   )}
                 </>

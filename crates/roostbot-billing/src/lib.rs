@@ -2,7 +2,8 @@
 //!
 //! **只做客户端**：不建账本、不算钱；Console 是钱包/订单/价格的唯一真相。
 //! 当前提供两件事：
-//! 1. `GET /api/v1/billing/roost` 的代理（状态码/响应体原样透传）；
+//! 1. `GET /api/v1/billing/roost` 的代理：调用 Console 的 **validate** 接口
+//!    （状态码/响应体原样透传）；
 //! 2. 服务间 HMAC 签名（`X-Roost-Service/Timestamp/Nonce/Signature`），
 //!    供 #230 的 validate / lease / usage 调用复用。
 //!
@@ -16,8 +17,11 @@ use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use sha2::{Digest, Sha256};
 
-/// 上游路径：Console 需要提供与本服务同名的路径。
-pub const UPSTREAM_PATH: &str = "/api/v1/billing/roost";
+/// Console 的 validate 接口（#234）：凭用户 Bearer 返回该用户/组织的套餐权益。
+///
+/// #234 落地前先按 issue 形状固定此路径；不要转发本服务同名的
+/// `/api/v1/billing/roost`——Console 并不提供这个路径。
+pub const VALIDATE_PATH: &str = "/api/auth/validate";
 /// 交互式读，宁可快速失败让前端重试。
 pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -62,10 +66,11 @@ impl ConsoleBillingClient {
         }
     }
 
-    /// `GET {base}/api/v1/billing/roost`。
+    /// `GET {base}/api/auth/validate`（Console validate，#234）。
     ///
-    /// `authorization` 是调用方的 Bearer 原值，原样带给 Console（同一信任域）。
-    pub async fn fetch_roost(
+    /// `authorization` 是调用方的 Bearer 原值，原样带给 Console（同一信任域）；
+    /// Console 据此 resolve 用户所属组织，未登录/无组织时回 401/403，本服务原样透传。
+    pub async fn fetch_validate(
         &self,
         authorization: Option<&str>,
     ) -> Result<UpstreamResponse, BillingClientError> {
@@ -73,7 +78,7 @@ impl ConsoleBillingClient {
         if base.is_empty() {
             return Err(BillingClientError::Unconfigured);
         }
-        let url = format!("{base}{UPSTREAM_PATH}");
+        let url = format!("{base}{VALIDATE_PATH}");
         let mut request = self
             .http
             .get(url)

@@ -418,6 +418,16 @@ label.settings-row-label { cursor: pointer; }
   line-height: 1.55;
   color: var(--color-text-tertiary);
 }
+.plan-page__notice {
+  margin: -8px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-muted);
+  border-radius: 8px;
+  background: var(--color-bg-subtle);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-text-tertiary);
+}
 .plan-toggle {
   display: inline-flex;
   padding: 3px;
@@ -538,6 +548,10 @@ label.settings-row-label { cursor: pointer; }
   text-decoration: none;
 }
 .plan-card-ui__cta:hover { background: var(--color-bg-hover); }
+.plan-card-ui__cta:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .plan-card-ui__cta.is-primary {
   background: var(--color-text-primary);
   border-color: var(--color-text-primary);
