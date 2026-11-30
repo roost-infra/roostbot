@@ -1,264 +1,276 @@
 # Workflow 模块设计（#180）
 
-> 状态：设计稿
+> 状态：设计稿 v2（native-first）
 > 关联：#175（分析流程 prompt）、#177（角色/技能）、#180（RunWorkflow）、
 > #256（MCP 发现/执行）、#229–#235（计费）
-> 前置：reuse `runs` / `RunHub` / subagent hub / ToolRegistry，不新造 agent 循环。
+>
+> **结论：第一版不引入 JS/QuickJS，用原生 Rust 定义 + 现有 worker 编排。**
+> JS 只作为未来“用户/agent 自己写脚本”的可选层。
 
 ---
 
 ## 1. 目标
 
-Workflow 是**可执行的、确定性的多子 agent 编排**，不是提示词里的步骤建议。
+Workflow 是**可执行、确定性的多子 agent 编排**，不是提示词里的步骤建议。
 
 ```
 用户 / 前端 / automation
         │
         ▼
-  workflow run（一个后台 run）
+  workflow_run（后台 job）
         │
         ▼
-  QuickJS 脚本（受资源限制）
-        │  agent()/parallel()/pipeline()/phase()/log()
-        ▼
-  现有 subagent hub
+  原生 workflow 引擎（Rust）
+   sequence / parallel / map / agent step
         │
         ▼
-  现有 agent loop / tools / sandbox
+  现有 subagent hub → agent loop → tools / sandbox
 ```
 
-它要解决：
+解决：
 
 - 多子 agent fan-out（20 只股票、批量 filing）
 - 固定阶段（collect → analyze → report）
 - 并发/超时/重试有上限
 - phase 进度、取消、审计
-- 定时触发、可重复执行
+- 定时触发、可重复
 - 可测试的确定性
 
 **不解决**：单轮问答、简单工具调用、开放式聊天。
 
 ---
 
-## 2. 非目标
+## 2. 为什么第一版不用 JS
+
+dsalpha 用 QuickJS，是因为它的 workflow 允许 **agent 现场写 JS 脚本**。我们当前需求不同：
 
 ```
-✗ 运行时动态安装 workflow 市场
-✗ 脚本直接访问 FS / 网络 / 进程
-✗ 用 workflow 替代 agent 循环
-✗ 第一版做 DAG 可视化编辑器
-✗ 每个 workflow 一个独立服务
+· 产品 workflow 是预置/有限的
+· 没有“用户在 UI 里写任意 JS”的需求
+· 脚本会带来 QuickJS 依赖、沙箱边界、资源限制、调试成本
+· 我们的 worker 已经有 job 队列/automation，不需要再引入脚本运行时
 ```
+
+第一版用原生定义：
+
+```
+· 类型安全，编译期检查
+· 无 eval/脚本注入面
+· 测试就是普通 Rust 测试
+· 直接复用 subagent hub / 工具面 / 审批 / 计费
+```
+
+什么时候再加 JS：
+
+```
+· 用户需要在线编辑任意编排逻辑
+· agent 需要运行时生成新 workflow
+· 需要复杂循环/数据变换，声明式表达不了
+```
+
+那时再加 `roostbot-workflow-js` 作为可选 crate，不改变原生步骤协议。
 
 ---
 
 ## 3. 分层
 
 ```
-crates/roostbot-workflow/     新 crate：脚本契约 + QuickJS + host trait
-crates/roostbot-protocol/     WorkflowFrame / 状态枚举
-crates/roostbot-store/        WorkflowStore / WorkflowRunStore trait
-crates/roostbot-db/           workflows / workflow_runs 表
-crates/roostbot-api/          routes/workflows.rs + RunWorkflow tool 装配
-apps/worker/                  workflow run 执行器
-apps/web/                     Workflows 面板 + 聊天 task card
-assets/workflows/<name>/      prebuilt JS
+crates/roostbot-workflow/      新 crate：定义、解析、校验、执行引擎
+crates/roostbot-protocol/      WorkflowFrame / 状态
+crates/roostbot-store/         WorkflowStore / WorkflowRunStore trait
+crates/roostbot-db/            workflows / workflow_runs / workflow_run_steps
+crates/roostbot-api/           routes/workflows.rs + RunWorkflow tool
+apps/worker/                   workflow_run job kind
+assets/workflows/*.json        prebuilt 定义
+apps/web/                      Workflows 面板 + 聊天卡片
 ```
 
-依赖方向：
+依赖：
 
 ```
-workflow ──▶ agent / protocol / store（trait）
+workflow ──▶ agent / protocol / store
 api ──────▶ workflow + store
-worker ───▶ workflow + api runtime
+worker ───▶ workflow + runtime
 ```
 
-`roostbot-workflow` 不依赖 `roostbot-api`，避免循环。
+不依赖 `roostbot-api`，避免循环。
 
 ---
 
-## 4. 脚本契约
+## 4. Workflow 定义
 
-### 4.1 文件
+### 4.1 格式
 
-```
-meta：name / description / params_schema? / max_dispatches?
-default async function(args)
-```
-
-```js
-export const meta = {
-  name: "daily-market-brief",
-  description: "持仓 + 自选 → 新闻/行情 → 摘要",
-  params_schema: {
-    type: "object",
-    properties: { symbols: { type: "array", items: { type: "string" } } }
-  }
-}
-
-export default async function (args) {
-  phase("collect")
-  const holdings = await agent("读取当前持仓", { label: "holdings" })
-  const news = await parallel((args.symbols ?? []).map((s) => () =>
-    agent(`查 ${s} 最近新闻`, { label: s, subagent_type: "research" })
-  ))
-  phase("report")
-  return await agent(
-    `结合持仓 ${holdings} 和新闻 ${JSON.stringify(news)} 写风险简报`,
-    { label: "report", subagent_type: "equity-analyst" }
-  )
-}
-```
-
-### 4.2 脚本 ABI
-
-| API | 语义 |
-|---|---|
-| `args` | run 入参，JSON |
-| `agent(prompt, opts)` | 派一个子 agent，返回字符串/对象/null |
-| `parallel(thunks)` | 并发执行，失败吸收为 null |
-| `pipeline(items, ...stages)` | 对每个 item 串行跑 stages |
-| `phase(title)` | 进度阶段 |
-| `log(message)` | 运行日志 |
-
-`opts`：
-
-```ts
+```json
 {
-  label?: string
-  subagent_type?: string       // 默认 general-purpose
-  schema?: JSONSchema          // 要求子 agent 返回 JSON，并校验
-  phase?: string
+  "name": "daily-market-brief",
+  "version": 1,
+  "description": "持仓 + 自选 → 新闻/行情 → 摘要",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "symbols": { "type": "array", "items": { "type": "string" } }
+    }
+  },
+  "steps": [
+    {
+      "id": "holdings",
+      "type": "agent",
+      "subagent": "general-purpose",
+      "prompt": "读取当前用户持仓，输出 JSON",
+      "output": "json"
+    },
+    {
+      "id": "news",
+      "type": "map",
+      "over": "params.symbols",
+      "max_concurrency": 4,
+      "step": {
+        "type": "agent",
+        "subagent": "research",
+        "prompt": "查 {{item}} 最近新闻，返回 3 条带来源"
+      }
+    },
+    {
+      "id": "report",
+      "type": "agent",
+      "subagent": "equity-analyst",
+      "prompt": "结合 {{steps.holdings}} 和 {{steps.news}} 写风险简报",
+      "depends_on": ["holdings", "news"]
+    }
+  ]
 }
 ```
 
-规则：
+### 4.2 步骤类型
+
+第一版只支持四种：
+
+| type | 语义 |
+|---|---|
+| `agent` | 派一个子 agent，返回文本/JSON |
+| `map` | 对数组每项跑一个子步骤，有并发上限 |
+| `parallel` | 多个子步骤并发，显式声明 |
+| `pass` | 占位/常量，主要用于参数映射 |
+
+后续可加：
 
 ```
-· agent() 返回 null = 子 agent 失败/超时（可吸收）
-· TypeError / ReferenceError = 脚本 bug，终止 run
-· 结果必须 JSON 可序列化
-· 不提供直接 tool()/fs()/http()；脚本只能通过 agent 间接用工具
+branch / wait / approval / tool / artifact
 ```
 
-> 第一版不开放 `tool()`：避免脚本绕过审批/工具面；等子 agent 路径稳定后再评估。
-
-### 4.3 编译校验
+### 4.3 变量
 
 ```
-· 解析 meta（QuickJS 自己解析，不靠正则）
-· name 规则 ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$
-· description ≤ 512
-· 脚本 ≤ 256KB
-· 编译缓存按 content hash
-· params_schema 校验
+params.*         run 入参
+steps.<id>       前序步骤输出
+item/index       map 当前项
+env.*            非敏感部署配置（可选）
 ```
 
-PUT 保存时编译；run 时再校验一次（防止旧行绕过）。
+模板只做简单插值；不支持任意表达式/eval。
+
+### 4.4 校验
+
+```
+· name ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$
+· step id 唯一
+· depends_on 必须存在且无环
+· map 的 over 必须是数组
+· prompt 非空/长度上限
+· params_schema 合法
+· 定义大小上限（如 256KB）
+```
+
+保存时校验；run 前再校验一次。
 
 ---
 
-## 5. 运行时
+## 5. 执行引擎
 
 ### 5.1 位置
 
 ```
-API：CRUD / 校验 / 提交 run / SSE
-worker：真正跑 QuickJS
+API：CRUD / 校验 / 创建 workflow_run
+worker：执行步骤
 ```
 
-不放在 API 进程：脚本 CPU/内存不可控，不能拖垮 HTTP。
+不放 API：长任务会占 HTTP；worker 已有 job/租约/重试。
 
-### 5.2 引擎
+### 5.2 job
 
-```
-crates/roostbot-workflow/src/engine.rs
-  rquickjs（或 quickjs-rs Rust binding）
-  每 run 一个 Runtime + Context
-  独立阻塞线程 / tokio blocking pool
-  interrupt handler 处理 cancel/deadline
-```
-
-资源限制：
+新增 worker job kind：
 
 ```
-memory_limit_mb   默认 128
-cpu_budget_s      默认 30
-run_timeout_s     默认 600
-max_dispatches    默认 20
-max_concurrency   默认 4
-max_result_bytes  默认 256KB
+workflow_run
+  payload: { workflow_run_id }
 ```
 
-脚本不能访问：
+流程：
 
 ```
-fs / net / process / env / timers / dynamic import
+automation_sweep / API
+  → insert workflow_runs
+  → enqueue workflow_run job
+  → worker claim
+  → execute steps
+  → frames + final result
 ```
 
-### 5.3 host bridge
-
-```rust
-#[async_trait]
-pub trait WorkflowHost: Send + Sync {
-    async fn agent(&self, prompt: &str, opts: AgentOpts) -> Result<AgentValue, HostError>;
-    fn phase(&self, title: &str);
-    fn log(&self, message: &str);
-}
-```
-
-QuickJS 同步调用桥到 tokio：
+复用现有：
 
 ```
-JS agent() -> host_agent(prompt, opts)
-  -> run_coroutine_threadsafe? / channel + oneshot
-  -> WorkflowHost::agent
-  -> 子 agent 完成
-  -> 回到 JS promise
+job queue / lease / retry
+run cancel
+RunHub / SSE
+subagent hub
+tool registry / approval / sandbox
+billing usage
 ```
 
-取消：
+### 5.3 调度语义
 
 ```
-run cancel token -> QuickJS interrupt handler
-child 取消 -> 现有 subagent cancel
-terminal frame 仍要能写
+· 按 depends_on 拓扑执行
+· 同层可并行，受 max_concurrency
+· map 受 max_concurrency
+· 单 step 超时 / 整 run 超时
+· 失败策略：fail_fast | continue（定义里声明）
+· 取消：run cancel → 取消 running child
 ```
 
-### 5.4 子 agent 派发
+### 5.4 step 执行
 
-`WorkflowHost::agent` 不直接调模型，走现有 subagent hub：
-
-```
-1. 校验 prompt / opts / subagent_type / schema
-2. 检查 max_dispatches / max_concurrency
-3. 创建 child run
-   parent_run_id = workflow run
-   label/phase
-4. 复用现有: 工具面 / 审批 / 沙箱 / 计费 / 租户
-5. 等 child 结束
-6. schema 校验（失败最多重试一次）
-7. 返回字符串/对象/null
-8. 写 child frame + child record
-```
-
-并发用 semaphore；child timeout 取：
+`agent`：
 
 ```
-min(child_timeout, run_timeout - elapsed)
+1. 解析 prompt 模板
+2. 校验 subagent / schema
+3. 创建 child run（parent_run_id = workflow run）
+4. 走现有 subagent hub
+5. 保存 step output
+6. 发 step frame
 ```
 
-### 5.5 失败语义
+`map`：
 
-| 情况 | 结果 |
-|---|---|
-| child 失败 | `agent()` 返回 null，run 可继续 |
-| child timeout | null + child status timeout |
-| schema 不合法 | 重试一次，仍失败 → null |
-| 脚本 TypeError/ReferenceError | run failed |
-| CPU/memory 超限 | run failed（code） |
-| 用户取消 | run cancelled |
-| 结果不可 JSON 序列化 | run failed |
+```
+over = 解析数组
+并发执行子步骤
+结果聚合成数组
+单项失败 → null（默认），可配置 fail_fast
+```
+
+### 5.5 资源上限
+
+```
+max_steps_per_run       默认 50
+max_dispatches_per_run  默认 20
+max_concurrency         默认 4
+step_timeout_s          默认 300
+run_timeout_s           默认 1800
+max_output_bytes        默认 256KB
+```
 
 ---
 
@@ -273,73 +285,84 @@ org_id UUID NULL,
 name TEXT NOT NULL,
 description TEXT,
 source TEXT NOT NULL,          -- builtin | user
-content TEXT NOT NULL,
-content_hash TEXT NOT NULL,
+definition JSONB NOT NULL,
+definition_hash TEXT NOT NULL,
 version BIGINT NOT NULL,
 enabled BOOLEAN NOT NULL DEFAULT true,
 created_at, updated_at
 UNIQUE (owner_id, name)
 ```
 
-prebuilt 不落库：从 `assets/workflows/` 加载；用户同名覆盖 shadow。
+prebuilt 不落库：从 `assets/workflows/*.json` 加载；用户同名覆盖 shadow。
 
 ### 6.2 `workflow_runs`
 
 ```sql
 id UUID PRIMARY KEY,
-workflow_id UUID NULL,          -- builtin 可空
+workflow_id UUID NULL,
 name TEXT NOT NULL,
 owner_id TEXT NOT NULL,
 org_id UUID NULL,
 thread_id UUID NOT NULL,
-parent_run_id UUID NULL,        -- 从哪个回合启动
-status TEXT NOT NULL,           -- queued|running|completed|failed|cancelled
+parent_run_id UUID NULL,
+status TEXT NOT NULL,          -- queued|running|completed|failed|cancelled
 params JSONB,
-result_ref TEXT,                -- workspace file
+result_ref TEXT,
 error TEXT,
-tokens JSONB,                   -- input/output/cache
+tokens JSONB,
+current_step TEXT,
 started_at, ended_at
 ```
 
-run 复用现有 `runs` 语义/租约/取消；`workflow_runs` 存 workflow 特有元数据。
+### 6.3 `workflow_run_steps`
 
-### 6.3 产物
+```sql
+run_id UUID,
+step_id TEXT,
+status TEXT,
+attempt INT,
+output_ref TEXT,
+error TEXT,
+started_at, ended_at,
+PRIMARY KEY (run_id, step_id, attempt)
+```
+
+### 6.4 产物
 
 ```
 <data_dir>/workspaces/<...>/workflows/<run_id>/
   result.json
   error.json
-  children/001.json
+  steps/<step_id>/<attempt>/output.json
   log.jsonl
 ```
 
-不把大结果塞进 context/DB；summary 进 run result。
+不把大结果塞 context/DB；summary 进 run result。
 
 ---
 
 ## 7. 帧协议
 
-`roostbot-protocol` 新增封闭枚举/字段：
+`roostbot-protocol` 新增：
 
 ```
-workflow.started   { run_id, name, description, source }
-workflow.phase     { run_id, title }
-workflow.log       { run_id, message }
-workflow.child.started { run_id, seq, label, subagent_type, phase }
-workflow.child.done    { run_id, seq, status, duration_s, tokens, error? }
-workflow.completed { run_id, result_preview, result_ref? }
-workflow.failed    { run_id, code, message }
-workflow.cancelled { run_id }
+workflow.started     { run_id, name }
+workflow.step.started{ run_id, step_id, kind, label }
+workflow.step.done   { run_id, step_id, status, duration_ms, tokens }
+workflow.log         { run_id, message }
+workflow.completed   { run_id, result_preview, result_ref? }
+workflow.failed      { run_id, code, message }
+workflow.cancelled   { run_id }
 ```
 
 要求：
 
 ```
-· 字段白名单（live/replay 同源）
-· error 先 sanitize 再截断
+· 字段白名单，live/replay 同源
+· error sanitize 后截断
 · phase/log 有 emit 上限
-· terminal frame 在取消后仍能落
-· 复用 RunHub/SSE/items，不新造流
+· terminal frame 取消后仍落
+· 复用 RunHub/SSE/items
 ```
 
 ---
@@ -349,44 +372,29 @@ workflow.cancelled { run_id }
 ```
 GET    /api/v1/workflows
 GET    /api/v1/workflows/{name}
-PUT    /api/v1/workflows/{name}       body: {content}
+PUT    /api/v1/workflows/{name}       body: {definition}
 DELETE /api/v1/workflows/{name}
 POST   /api/v1/workflows/{name}/run   body: {params, thread_id?}
 GET    /api/v1/workflows/runs/{id}
 POST   /api/v1/workflows/runs/{id}/cancel
-GET    /api/v1/workflows/runs/{id}/events  (SSE)
+GET    /api/v1/workflows/runs/{id}/events
 ```
 
 鉴权：
 
 ```
-· 用户只能读自己的 user workflow
-· builtin 所有人可读/运行
-· org 级共享后续再加
-· run 必须属于当前用户/org
-```
-
-错误码：
-
-```
-400 invalid_workflow   编译/name/schema
-404 not_found
-409 conflict           同名并发保存
-429 workflow_quota     并发/频率
-503 unconfigured       未启用 workflow
+用户只能读自己的 user workflow；builtin 所有人可读/运行
+run 必须属于当前 user/org
 ```
 
 ---
 
 ## 9. `RunWorkflow` 工具
 
-注册到 ToolRegistry：
-
 ```
 name: RunWorkflow
 args:
-  workflow?: string
-  script?: string          # 第一版可先不做 inline
+  workflow: string
   params?: object
   description?: string
 ```
@@ -394,9 +402,9 @@ args:
 行为：
 
 ```
-1. 解析 workflow（user shadow → builtin）
+1. 解析 user shadow → builtin
 2. 校验 params
-3. 提交 workflow_run（异步）
+3. 创建 workflow_run + job
 4. 返回 run_id + task card artifact
 5. 父回合不阻塞；完成通过帧/通知
 ```
@@ -404,9 +412,9 @@ args:
 权限：
 
 ```
-· skill `run-workflow` 解锁工具（对齐 dsalpa）
-· tool surface / bot allowlist 仍生效
-· inline script 默认关闭
+skill `run-workflow` 解锁工具
+tool surface / bot allowlist 仍生效
+第一版不支持 inline definition
 ```
 
 ---
@@ -416,19 +424,19 @@ args:
 ```
 Workflows 面板：
   列表 builtin/user
-  查看/编辑脚本
-  保存前编译校验
+  查看定义
+  保存前校验
   Run（params 表单）
   运行历史
 
 运行卡片：
-  phase 时间线
-  child 列表（状态/耗时/token）
+  step 时间线
+  每个 step 状态/耗时/token
   result preview
   cancel
 ```
 
-第一版可以只做列表 + Run + 进度，不做在线编辑。
+第一版不做在线编辑器，只做查看 + Run + 进度。
 
 ---
 
@@ -436,31 +444,24 @@ Workflows 面板：
 
 ```
 automation / cron
-  -> POST /workflows/{name}/run
+  → POST /workflows/{name}/run
+  → workflow_run job
 ```
 
 不把 scheduler 塞进 workflow engine；workflow 只暴露可运行 API。
-
-事件触发后续：
-
-```
-price_alert / news / ci_complete
-  -> 同一 run API + params
-```
+后续事件触发（价格/新闻/CI）复用同一入口。
 
 ---
 
 ## 12. 安全
 
 ```
-· QuickJS 无 FS/网络/进程
-· 只暴露 host 函数
-· 脚本大小/内存/CPU/结果大小上限
+· 定义是数据，不是代码；无 eval
+· 模板只做简单插值，不支持任意表达式
+· step prompt/definition 大小上限
 · 子 agent 工具面/审批/沙箱沿用现有
-· 脚本不能跨用户/workspace
-· error sanitize；不把 token/路径带进帧
-· inline script 默认关闭
-· workflow run 计入租户并发/计费
+· 不能跨 user/workspace
+· run 计入租户并发/计费
 ```
 
 ---
@@ -471,17 +472,16 @@ price_alert / news / ci_complete
 metrics:
   workflow_runs_total{status}
   workflow_run_duration_s
-  workflow_child_total{status}
+  workflow_step_total{status,kind}
   workflow_dispatch_total
-  workflow_script_errors_total
   workflow_tokens_total
 
 logs:
-  run_id/workflow/phase/child/seq
+  run_id/workflow/step/child
   sanitized error
 
 debug:
-  log.jsonl + children/*.json
+  log.jsonl + steps/*/output.json
   replay frames
 ```
 
@@ -493,37 +493,37 @@ debug:
 
 ```
 roostbot-workflow crate
-WorkflowSpec / compile / meta / name / limits
+WorkflowDefinition / StepSpec / validation
 workflows 表 + store trait
-API CRUD + 编译校验
+API CRUD
 prebuilt 加载
 单测
 ```
 
-### P1 引擎
+### P1 引擎（无子 agent）
 
 ```
-QuickJS runtime
-phase/log
-资源限制/取消
-WorkflowHost trait
-fake host 测试
+DAG 拓扑执行
+agent step 用 fake host 测试
+map/parallel
+超时/取消
 ```
 
 ### P2 子 agent
 
 ```
 host.agent -> subagent hub
-child frames/records
+child run / frames
 schema 校验
-并发/超时/预算
+并发/预算
 ```
 
 ### P3 产品接入
 
 ```
+workflow_run job
 RunWorkflow tool
-workflow_runs / SSE
+workflow_runs/SSE
 聊天 task card
 前端列表/Run/进度
 ```
@@ -538,10 +538,9 @@ automation 触发
 ### P5 进阶
 
 ```
+branch/wait/approval step
 resume/checkpoint
-inline script
-workflow 市场
-DAG UI
+可选 JS 层（仅当需要用户脚本）
 ```
 
 ---
@@ -549,14 +548,14 @@ DAG UI
 ## 15. 验收
 
 ```
-· 保存非法脚本 400，不落库
-· run 能跑通 prebuilt 示例
-· parallel 20 个 child 有并发上限
-· child 失败不拖垮 run，脚本可处理 null
-· cancel 能中断 JS 和 child
-· phase/child/token 帧可 replay
-· 未授权用户不能读/跑别人的 workflow
-· inline 未启用时拒绝
+· 非法定义 400，不落库
+· prebuilt 示例可跑
+· map 20 项有并发上限
+· 单 step 失败不拖垮 run（默认）
+· cancel 中断 running child
+· step/token 帧可 replay
+· 非授权用户不能读/跑
+· automation 能定时触发
 · 全链路本地 e2e
 ```
 
@@ -567,7 +566,20 @@ DAG UI
 ```
 #175 prompt 流程：告诉模型怎么分析
 #177 角色/技能：定义谁来做、入口
-#180 engine：保证流程真的按脚本跑
+#180 engine：保证流程按定义执行
 ```
 
 skill 不替代 engine；skill 只负责发现、门控和说明。
+
+---
+
+## 17. 什么情况下再加 JS
+
+```
+1. UI 需要用户在线编辑任意编排逻辑
+2. agent 需要运行时生成新 workflow
+3. 声明式 DAG 表达不了（复杂循环/数据变换）
+4. 需要 dsalpa workflow 脚本兼容
+```
+
+满足任意两条再引入 `roostbot-workflow-js`；否则保持原生。
