@@ -20,7 +20,8 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true }
+# `process`：verify 中间件跑 `cargo check`（带超时 + kill_on_drop）。
+tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
 
 sha2 = { workspace = true }

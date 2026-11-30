@@ -1079,7 +1079,14 @@ impl Engine {
                 };
 
                 match result {
-                    Ok(output) => {
+                    Ok(mut output) => {
+                        // 工具成功之后、结果进历史之前跑 `after_tool`：中间件可以
+                        // 往 `output` 里追加一段回给模型的内容（例如 verify 的编译
+                        // 检查结果），事件与 `tool_result` 用的都是追加后的版本。
+                        let after_flow = self
+                            .middlewares
+                            .after_tool(ctx, &call.id, &mut output)
+                            .await;
                         // 工具捎带的事件（计划更新等）先发，再发结果。
                         for event in output.events.clone() {
                             ctx.emit(event);
@@ -1094,7 +1101,7 @@ impl Engine {
                             call.id.clone(),
                             output.content.clone(),
                         ));
-                        match self.middlewares.after_tool(ctx, &call.id, &output).await {
+                        match after_flow {
                             // 结果已经产生，没有"这一次调用"可拒绝（见 `Flow::Refuse`）。
                             Flow::Continue | Flow::Refuse { .. } => {}
                             Flow::Stop { reason } => {
@@ -4287,6 +4294,68 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// `after_tool(&mut ToolOutput)` 的追加段必须同时进：
+    /// 下一次模型请求里的 `tool_result`，以及 `ToolCallFinished` 的 preview。
+    #[derive(Debug)]
+    struct AppendAfterTool;
+
+    #[async_trait]
+    impl Middleware for AppendAfterTool {
+        fn name(&self) -> &'static str {
+            "append_after_tool"
+        }
+
+        async fn after_tool(
+            &self,
+            _ctx: &mut TurnCtx<'_>,
+            _call_id: &str,
+            output: &mut ToolOutput,
+        ) -> Flow {
+            output.content.push_str("\nVERIFY: ok");
+            output.preview.push_str("\nVERIFY: ok");
+            Flow::Continue
+        }
+    }
+
+    #[tokio::test]
+    async fn after_tool_append_reaches_model_and_finished_event() {
+        let model = Arc::new(CapturingModel::new(vec![
+            tool_call_response("write_file"),
+            text_response("done"),
+        ]));
+        let registry = Arc::new(registry_with(vec![Arc::new(FixedTool::new(
+            "write_file",
+            true,
+        ))]));
+        let mut chain = MiddlewareChain::new();
+        chain.push(Arc::new(AppendAfterTool));
+        let engine = Engine::new(model.clone(), registry, chain, 4);
+        let sink = MemorySink::default();
+        let mut ctx = ctx(&sink);
+
+        let outcome = engine.run(&mut ctx).await.expect("回合应成功");
+        assert!(matches!(outcome, EngineOutcome::Completed { .. }));
+
+        let requests = model.captured();
+        assert_eq!(requests.len(), 2, "工具调用 + 收尾");
+        let tool_message = requests[1]
+            .messages
+            .iter()
+            .find(|message| message.role == crate::message::Role::Tool)
+            .expect("下一步请求里应有 tool_result");
+        assert_eq!(tool_message.content, "ok\nVERIFY: ok");
+
+        let finished = sink
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolCallFinished(outcome) => Some(outcome),
+                _ => None,
+            })
+            .expect("应有 ToolCallFinished");
+        assert!(finished.preview.contains("VERIFY: ok"));
     }
 }
 

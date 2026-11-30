@@ -1204,6 +1204,20 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 )),
             )));
         }
+        // issue #214：编辑后自动跑受影响 crate 的 `cargo check`，把证据作为
+        // tool result 的附加段回给模型。只在**宿主就是工作区**时装配：远端
+        // provider（Daytona）的文件在沙箱里、宿主目录只是种子，跑宿主 cargo
+        // 检查的是一棵模型看不到的树。`ROOSTBOT_MODEL_MODE=replay` /
+        // `ROOSTBOT_VERIFY=0` 时 `from_env_middleware` 返回 `None`。
+        if crate::sandbox::remote_workspace_authority(&state).is_none()
+            && let Some(root) = workspace_root.clone()
+            // 普通工作区（笔记/文档）没有 Cargo.toml：装了也只会把"找不到
+            // Cargo.toml"当失败灌给模型，所以只在 Rust 仓库根上装配。
+            && root.join("Cargo.toml").is_file()
+            && let Some(verify) = roostbot_agent::from_env_middleware(root)
+        {
+            middlewares.push(verify);
+        }
         // T8b：技能清单不再由中间件每回合 `insert(0, …)`。会话级 system 是线程里
         // 的一条 item（`ItemKind::SystemMessage`），由 `sync_session_system` 在
         // **user item 之前**写一次；这里只负责读投影出来的历史（见 `load_history`）。

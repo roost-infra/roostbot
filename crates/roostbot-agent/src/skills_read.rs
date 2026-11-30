@@ -117,7 +117,12 @@ impl Middleware for SkillsReadMiddleware {
         "skills_read"
     }
 
-    async fn after_tool(&self, ctx: &mut TurnCtx<'_>, call_id: &str, _output: &ToolOutput) -> Flow {
+    async fn after_tool(
+        &self,
+        ctx: &mut TurnCtx<'_>,
+        call_id: &str,
+        _output: &mut ToolOutput,
+    ) -> Flow {
         // 引擎只在成功路径调用 `after_tool`；这里再确认一次"是哪次调用、读了哪个 path"。
         let Some(call) = ctx.step_tool_calls().iter().find(|call| call.id == call_id) else {
             return Flow::Continue;
@@ -187,7 +192,7 @@ mod tests {
     async fn run_after_tool(
         middleware: &SkillsReadMiddleware,
         calls: Vec<ToolCall>,
-        output: &ToolOutput,
+        output: ToolOutput,
     ) {
         let call_id = calls
             .last()
@@ -196,7 +201,8 @@ mod tests {
         let sink = NullSink;
         let mut ctx = TurnCtx::new(scope, Vec::new(), &sink);
         ctx.set_step_tool_calls(calls);
-        let flow = middleware.after_tool(&mut ctx, &call_id, output).await;
+        let mut output = output;
+        let flow = middleware.after_tool(&mut ctx, &call_id, &mut output).await;
         assert!(flow.is_continue());
     }
 
@@ -256,7 +262,7 @@ mod tests {
             READ_FILE_TOOL,
             json!({ "path": ".agents/skills/Demo/SKILL.md" }),
         )];
-        run_after_tool(&middleware, calls, &ToolOutput::text("正文")).await;
+        run_after_tool(&middleware, calls, ToolOutput::text("正文")).await;
         assert_eq!(recorder.names(), vec!["demo"]);
 
         // 同一回合再读一次（大小写不同）：去重。
@@ -265,7 +271,7 @@ mod tests {
             READ_FILE_TOOL,
             json!({ "path": "./.agents/skills/demo/SKILL.md" }),
         )];
-        run_after_tool(&middleware, again, &ToolOutput::text("正文")).await;
+        run_after_tool(&middleware, again, ToolOutput::text("正文")).await;
         assert_eq!(recorder.names(), vec!["demo"]);
     }
 
@@ -278,7 +284,7 @@ mod tests {
         run_after_tool(
             &middleware,
             vec![call("c1", READ_FILE_TOOL, json!({ "path": "README.md" }))],
-            &ToolOutput::text("hi"),
+            ToolOutput::text("hi"),
         )
         .await;
         // 未知技能名：文件存在也不记录（清单里没有它）。
@@ -289,7 +295,7 @@ mod tests {
                 READ_FILE_TOOL,
                 json!({ "path": ".agents/skills/other/SKILL.md" }),
             )],
-            &ToolOutput::text("正文"),
+            ToolOutput::text("正文"),
         )
         .await;
         // 不是 read_file 工具。
@@ -300,14 +306,14 @@ mod tests {
                 "grep",
                 json!({ "path": ".agents/skills/demo/SKILL.md" }),
             )],
-            &ToolOutput::text("正文"),
+            ToolOutput::text("正文"),
         )
         .await;
         // 参数里没有 path。
         run_after_tool(
             &middleware,
             vec![call("c4", READ_FILE_TOOL, json!({}))],
-            &ToolOutput::text("正文"),
+            ToolOutput::text("正文"),
         )
         .await;
         // 已知技能名也不能让工作区里的嵌套副本触发加载。
@@ -318,7 +324,7 @@ mod tests {
                 READ_FILE_TOOL,
                 json!({ "path": "examples/.agents/skills/demo/SKILL.md" }),
             )],
-            &ToolOutput::text("正文"),
+            ToolOutput::text("正文"),
         )
         .await;
 
