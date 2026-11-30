@@ -44,6 +44,13 @@ pub struct UserMcpServer {
     pub enabled: bool,
     /// 之后新建的工作区是否自动带上它。只影响新工作区，不回溯已有工作区。
     pub new_workspaces: bool,
+    /// 进 prompt 的说明 / 指令（issue #254 的 `description` / `instruction`）。
+    pub description: String,
+    pub instruction: String,
+    /// server 级工具暴露形态（summary|detailed）。
+    pub tool_exposure_mode: super::McpToolExposureMode,
+    /// 行级配置版本（配置列变化 +1）。
+    pub version: u64,
     pub tools: Vec<McpTool>,
     pub tools_synced_at: Option<String>,
     /// 第三方 OAuth 的**加密**配置（`provider_config.oauth`）。
@@ -68,6 +75,9 @@ pub struct UserMcpServerDraft {
     pub header_refs: Vec<String>,
     pub enabled: bool,
     pub new_workspaces: bool,
+    pub description: String,
+    pub instruction: String,
+    pub tool_exposure_mode: super::McpToolExposureMode,
 }
 
 /// `PATCH .../binding` 的写入：`None` = 该组引用不动。

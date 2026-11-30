@@ -1600,6 +1600,9 @@ mod tests {
             url: url.map(str::to_owned),
             header_refs: Vec::new(),
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
             source_plugin: None,
         }
     }
@@ -2527,6 +2530,9 @@ mod tests {
                     header_refs: Vec::new(),
                     enabled: true,
                     new_workspaces: true,
+                    description: String::new(),
+                    instruction: String::new(),
+                    tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
                 },
             )
             .await

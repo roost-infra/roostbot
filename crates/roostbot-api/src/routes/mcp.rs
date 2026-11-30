@@ -25,8 +25,8 @@ use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_store::{
     BindingSettings, BindingSource, MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer,
-    McpServerDraft, McpServerKey, McpStoreError, McpTransport, ToolBinding, ToolSnapshot,
-    UserMcpBinding, UserMcpServer, UserMcpServerDraft, classify_tool, resolve_tool,
+    McpServerDraft, McpServerKey, McpStoreError, McpToolExposureMode, McpTransport, ToolBinding,
+    ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft, classify_tool, resolve_tool,
     revokes_approval_rules,
 };
 use serde::{Deserialize, Serialize};
@@ -184,9 +184,25 @@ pub struct ServerView {
     pub tools_synced_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-    /// `"workspace"` = 该工作区自有；`"user"` = 用户级继承（`new_workspaces=true`）。
+    /// 进 prompt 的说明 / 指令（issue #254；builtin 行取部署清单的 description）。
+    pub description: String,
+    pub instruction: String,
+    /// 工具暴露形态：`summary` / `detailed`。
+    pub tool_exposure_mode: String,
+    /// 行级配置版本（`mcp_servers.version`；builtin tombstone 没有行版本 → 0）。
+    pub config_version: u64,
+    /// `env_refs` / `header_refs` 里在该用户 vault 中不存在的名字（空 = 引用齐全）。
+    ///
+    /// 缺失时这个 server 不应被启动（契约 #254）；`enabled=false` 的行也会带出来，
+    /// 让前端在开启前就知道缺哪几个 secret。
+    pub missing_secrets: Vec<String>,
+    /// `"workspace"` = 该工作区自有；`"user"` = 用户级继承（`new_workspaces=true`）；
+    /// `"builtin"` = 部署清单里的内置 server（workspace 级状态由 tombstone 表达）。
     /// 工作区级路由自己产出的行永远是 `workspace`，这个字段是纯增量。
     pub source: &'static str,
+    /// 只有被显式禁用的行才有：`"workspace"` = 本工作区关掉，
+    /// `"user"` = 账号级关掉（workspace 不能撤销）。
+    pub disabled_scope: Option<&'static str>,
 }
 
 impl ServerView {
@@ -205,7 +221,13 @@ impl ServerView {
             tools_synced_at: server.tools_synced_at.clone(),
             created_at: server.created_at.clone(),
             updated_at: server.updated_at.clone(),
+            description: server.description.clone(),
+            instruction: server.instruction.clone(),
+            tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
+            config_version: server.version,
+            missing_secrets: Vec::new(),
             source: "workspace",
+            disabled_scope: None,
         }
     }
 
@@ -226,7 +248,48 @@ impl ServerView {
             tools_synced_at: server.tools_synced_at.clone(),
             created_at: server.created_at.clone(),
             updated_at: server.updated_at.clone(),
+            description: server.description.clone(),
+            instruction: server.instruction.clone(),
+            tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
+            config_version: server.version,
+            missing_secrets: Vec::new(),
             source: "user",
+            // 账号级关闭的用户级 server：工作区里只能看，不能打开。
+            disabled_scope: (!server.enabled).then_some("user"),
+        }
+    }
+
+    /// 部署清单里的内置 server 在工作区列表里的投影。
+    ///
+    /// 定义（command/args/url/description）来自清单，DB 里只有 tombstone；
+    /// `enabled` 是**有效值**：账号开关 × 本工作区 tombstone。
+    fn builtin(
+        server: &crate::mcp_surface::BuiltinMcpServer,
+        workspace_id: WorkspaceId,
+        enabled: bool,
+        disabled_scope: Option<&'static str>,
+    ) -> Self {
+        Self {
+            workspace_id,
+            name: server.name.clone(),
+            transport: server.transport,
+            command: server.command.clone(),
+            args: server.args.clone(),
+            env_refs: Vec::new(),
+            url: server.url.clone(),
+            header_refs: Vec::new(),
+            enabled,
+            tools_count: 0,
+            tools_synced_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            description: server.description.clone(),
+            instruction: String::new(),
+            tool_exposure_mode: McpToolExposureMode::Summary.as_str().to_owned(),
+            config_version: 0,
+            missing_secrets: Vec::new(),
+            source: "builtin",
+            disabled_scope,
         }
     }
 }
@@ -268,9 +331,9 @@ impl ServerSummaryView {
             url: server.url.clone(),
             env_refs: server.env_refs.clone(),
             header_refs: server.header_refs.clone(),
-            description: String::new(),
-            instruction: String::new(),
-            tool_exposure_mode: String::new(),
+            description: server.description.clone(),
+            instruction: server.instruction.clone(),
+            tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
             enabled: server.enabled,
             tools_count: server.tools.len(),
             created_at: server.created_at.clone(),
@@ -359,6 +422,14 @@ pub struct ServerBody {
     /// 工作区级创建会忽略这个字段（库里有 check 拒绝它出现在 scope='workspace'）。
     #[serde(default)]
     pub new_workspaces: bool,
+    /// 进 prompt 的说明 / 指令（issue #254）。
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instruction: String,
+    /// `summary`（默认）/ `detailed`；兼容 `compact` / `full` 两种历史拼写。
+    #[serde(default)]
+    pub tool_exposure_mode: Option<String>,
 }
 
 const fn default_enabled() -> bool {
@@ -400,6 +471,7 @@ enum ConfigError {
     InvalidTransport(String),
     CommandRequired,
     UrlRequired(McpTransport),
+    InvalidToolExposureMode(String),
 }
 
 impl ConfigError {
@@ -408,6 +480,7 @@ impl ConfigError {
             Self::InvalidTransport(_) => "invalid_transport",
             Self::CommandRequired => "command_required",
             Self::UrlRequired(_) => "url_required",
+            Self::InvalidToolExposureMode(_) => "invalid_tool_exposure_mode",
         }
     }
 
@@ -419,6 +492,9 @@ impl ConfigError {
             Self::CommandRequired => "transport=stdio 时 command 必填".to_owned(),
             Self::UrlRequired(transport) => {
                 format!("transport={transport} 时 url 必填")
+            }
+            Self::InvalidToolExposureMode(raw) => {
+                format!("tool_exposure_mode 必须是 summary/detailed（或 compact/full），收到 {raw}")
             }
         }
     }
@@ -432,6 +508,9 @@ impl ConfigError {
             }
             Self::UrlRequired(transport) => {
                 json!({ "code": code, "transport": transport.as_str() })
+            }
+            Self::InvalidToolExposureMode(raw) => {
+                json!({ "code": code, "tool_exposure_mode": raw })
             }
         };
         McpError::bad_request(detail)
@@ -454,6 +533,11 @@ impl ServerBody {
             }
             _ => {}
         }
+        let tool_exposure_mode = match self.tool_exposure_mode.as_deref() {
+            None | Some("") => McpToolExposureMode::Summary,
+            Some(raw) => McpToolExposureMode::parse(raw)
+                .ok_or_else(|| ConfigError::InvalidToolExposureMode(raw.to_owned()))?,
+        };
         Ok(McpServerDraft {
             name,
             transport,
@@ -463,6 +547,9 @@ impl ServerBody {
             url,
             header_refs: self.header_refs,
             enabled: self.enabled,
+            description: self.description,
+            instruction: self.instruction,
+            tool_exposure_mode,
             // 路由只写用户自己配的 server；插件 fan-out 的 provenance 只在安装路径写。
             source_plugin: None,
         })
@@ -482,6 +569,9 @@ impl ServerBody {
             header_refs: draft.header_refs,
             enabled: draft.enabled,
             new_workspaces,
+            description: draft.description,
+            instruction: draft.instruction,
+            tool_exposure_mode: draft.tool_exposure_mode,
         })
     }
 }
@@ -606,17 +696,58 @@ pub async fn list_workspace_servers(
         .mcp_user
         .list_inherited_servers(&principal.user_id)
         .await?;
+    // 内置 server：定义来自部署清单，workspace 级状态是 tombstone；账号级开关
+    // 用每用户表（缺行 = 开）。
+    let tombstones: HashSet<String> = state
+        .stores
+        .mcp
+        .list_builtin_tombstones(workspace_id)
+        .await?
+        .into_iter()
+        .collect();
+    let account_switches = state
+        .stores
+        .mcp_user
+        .builtin_enabled(&principal.user_id)
+        .await?;
+    // vault 引用只查一次，逐行算 `missing_secrets`（不在循环里打 N 条 SQL）。
+    let existing_secrets = user_secret_names(&state, &principal.user_id).await?;
+    let config_version = state.stores.mcp.mcp_config_version(workspace_id).await?;
+
     let owned: HashSet<&str> = servers.iter().map(|server| server.name.as_str()).collect();
-    let mut views: Vec<ServerView> = servers.iter().map(ServerView::of).collect();
+    let mut views: Vec<ServerView> = Vec::with_capacity(servers.len() + inherited.len());
+    for server in &servers {
+        let mut view = ServerView::of(server);
+        view.missing_secrets =
+            missing_secret_refs(&server.env_refs, &server.header_refs, &existing_secrets);
+        views.push(view);
+    }
     for server in &inherited {
         if owned.contains(server.name.as_str()) {
             continue;
         }
-        views.push(ServerView::inherited(server, workspace_id));
+        let mut view = ServerView::inherited(server, workspace_id);
+        view.missing_secrets =
+            missing_secret_refs(&server.env_refs, &server.header_refs, &existing_secrets);
+        views.push(view);
+    }
+    for builtin in state.builtin_mcp.servers() {
+        if owned.contains(builtin.name.as_str()) {
+            continue;
+        }
+        let (enabled, disabled_scope) =
+            effective_builtin_enabled(builtin, &account_switches, &tombstones);
+        views.push(ServerView::builtin(
+            builtin,
+            workspace_id,
+            enabled,
+            disabled_scope,
+        ));
     }
     Ok(Json(json!({
         "servers": views,
         "max_servers": MAX_SERVERS_PER_WORKSPACE,
+        "config_version": config_version,
     })))
 }
 
@@ -688,7 +819,7 @@ pub async fn delete_server(
 /// `PATCH /api/v1/workspaces/{workspace_id}/mcp/servers/{name}/enabled`
 pub async fn set_server_enabled(
     State(state): State<AppState>,
-    _principal: Principal,
+    principal: Principal,
     AxumPath((workspace_id, name)): AxumPath<(String, String)>,
     Json(body): Json<EnabledBody>,
 ) -> Result<Json<ServerView>, McpError> {
@@ -699,13 +830,66 @@ pub async fn set_server_enabled(
             "message": "enabled 必须是布尔值",
         })));
     };
-    let server = state
-        .stores
-        .mcp
-        .set_enabled(workspace_id, &name, enabled)
-        .await?;
-    crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
-    Ok(Json(ServerView::of(&server)))
+    match state.stores.mcp.get_server(workspace_id, &name).await {
+        Ok(server) => {
+            // 契约 #254：vault 引用缺失 → 明确报错，且**不写入 enabled**。
+            // 开启一个缺 secret 的 server 只会在沙箱里启动失败，不如在这里拒绝。
+            if enabled {
+                ensure_user_secret_refs(
+                    &state,
+                    &principal.user_id,
+                    &server.env_refs,
+                    &server.header_refs,
+                )
+                .await?;
+            }
+            let server = state
+                .stores
+                .mcp
+                .set_enabled(workspace_id, &name, enabled)
+                .await?;
+            crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
+            Ok(Json(ServerView::of(&server)))
+        }
+        // 没有 workspace 行：可能是内置 server。内置定义在部署清单里，DB 只落
+        // 一条 tombstone（`source='builtin'`）；启用 = 删 tombstone。
+        Err(McpStoreError::ServerNotFound(_)) => {
+            let Some(builtin) = state.builtin_mcp.get(&name) else {
+                return Err(McpError::ServerNotFound(name));
+            };
+            if !builtin.enabled {
+                // 部署清单静态关闭的条目：存在但不可用，与"不存在"同语义（404）。
+                return Err(McpError::BuiltinNotFound(name));
+            }
+            state
+                .stores
+                .mcp
+                .set_builtin_disabled(workspace_id, &name, builtin.transport, !enabled)
+                .await?;
+            crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
+            let account_switches = state
+                .stores
+                .mcp_user
+                .builtin_enabled(&principal.user_id)
+                .await?;
+            let tombstones: HashSet<String> = state
+                .stores
+                .mcp
+                .list_builtin_tombstones(workspace_id)
+                .await?
+                .into_iter()
+                .collect();
+            let (effective, disabled_scope) =
+                effective_builtin_enabled(builtin, &account_switches, &tombstones);
+            Ok(Json(ServerView::builtin(
+                builtin,
+                workspace_id,
+                effective,
+                disabled_scope,
+            )))
+        }
+        Err(other) => Err(other.into()),
+    }
 }
 
 /// `POST /api/v1/workspaces/{workspace_id}/mcp/servers/import`
@@ -722,9 +906,10 @@ pub async fn import_servers(
     let entries = body.into_entries();
     if entries.is_empty() {
         let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers");
+        let config_version = state.stores.mcp.mcp_config_version(workspace_id).await?;
         return Ok(created_response(
             &location,
-            Json(import_result::<ServerView>(&[])),
+            Json(import_result::<ServerView>(&[], config_version)),
         ));
     }
 
@@ -778,18 +963,23 @@ pub async fn import_servers(
         .create_servers(workspace_id, drafts)
         .await?;
     crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
+    let config_version = state.stores.mcp.mcp_config_version(workspace_id).await?;
     let views: Vec<ServerView> = created.iter().map(ServerView::of).collect();
     let location = format!("/api/v1/workspaces/{workspace_id}/mcp/servers");
-    Ok(created_response(&location, Json(import_result(&views))))
+    Ok(created_response(
+        &location,
+        Json(import_result(&views, config_version)),
+    ))
 }
 
 /// 导入响应（前端 `McpImportResult`）：`{results, created, secrets_created,
 /// config_version}`，不是裸数组。
 ///
 /// 本端点只收结构化 `ServerBody`，不做内联密钥抽取（`secrets_created` 恒空）；
-/// 每条成功写入的行映射成一行 `status: "created"` 的 `results`。v1 没有对外
-/// 暴露 MCP 配置版本（`config_version` 只有 overlay 内部使用）→ 0。
-fn import_result<T: Serialize>(rows: &[T]) -> Value {
+/// 每条成功写入的行映射成一行 `status: "created"` 的 `results`。
+/// `config_version` 是写入后的 workspace 配置版本（issue #254）：前端据此
+/// 失效 MCP 列表缓存；用户级导入没有单个 workspace 上下文，保持 0。
+fn import_result<T: Serialize>(rows: &[T], config_version: u64) -> Value {
     let results: Vec<Value> = rows
         .iter()
         .map(|row| {
@@ -807,7 +997,7 @@ fn import_result<T: Serialize>(rows: &[T]) -> Value {
         "results": results,
         "created": rows.len(),
         "secrets_created": Vec::<String>::new(),
-        "config_version": 0,
+        "config_version": config_version,
     })
 }
 
@@ -912,6 +1102,10 @@ pub struct UserServerView {
     pub tools_synced_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub description: String,
+    pub instruction: String,
+    pub tool_exposure_mode: String,
+    pub config_version: u64,
     pub source: &'static str,
 }
 
@@ -931,6 +1125,10 @@ impl UserServerView {
             tools_synced_at: server.tools_synced_at.clone(),
             created_at: server.created_at.clone(),
             updated_at: server.updated_at.clone(),
+            description: server.description.clone(),
+            instruction: server.instruction.clone(),
+            tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
+            config_version: server.version,
             source: "user",
         }
     }
@@ -999,6 +1197,45 @@ async fn ensure_user_secret_refs(
         }
     }
     Ok(())
+}
+
+/// 引用里在该用户 vault 中**不存在**的 secret 名（去重、保持引用顺序）。
+///
+/// 与 [`ensure_user_secret_refs`] 的区别：这个不报错，用来在列表行上把"缺什么"
+/// 明确告诉前端（`missing_secrets`）。开启路径仍然用 ensure 那条——缺引用时
+/// **不写入 enabled**（契约 #254：明确报错，不启动该 server）。
+fn missing_secret_refs(
+    env_refs: &[String],
+    header_refs: &[String],
+    existing: &HashSet<String>,
+) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for name in env_refs.iter().chain(header_refs) {
+        if !existing.contains(name) && !missing.contains(name) {
+            missing.push(name.clone());
+        }
+    }
+    missing
+}
+
+/// 内置 server 在某个 workspace 的有效开关。
+///
+/// 解析顺序（契约 #254）：账号级开关（`mcp_builtin_enabled`，缺省 = 开）→
+/// workspace tombstone（只减不增）。返回 `(enabled, disabled_scope)`。
+/// 部署清单的静态开关由调用方先过滤（[`crate::mcp_surface::BuiltinMcpCatalog::servers`]）。
+fn effective_builtin_enabled(
+    builtin: &crate::mcp_surface::BuiltinMcpServer,
+    account_switches: &std::collections::BTreeMap<String, bool>,
+    tombstones: &HashSet<String>,
+) -> (bool, Option<&'static str>) {
+    let account_enabled = account_switches.get(&builtin.name).copied().unwrap_or(true);
+    if !account_enabled {
+        return (false, Some("user"));
+    }
+    if tombstones.contains(&builtin.name) {
+        return (false, Some("workspace"));
+    }
+    (true, None)
 }
 
 /// `POST /api/v1/mcp/servers`：建用户级 server（跨工作区）。
@@ -1106,6 +1343,21 @@ pub async fn set_user_server_enabled(
             "message": "enabled 必须是布尔值",
         })));
     };
+    if enabled {
+        // 与工作区级同一条规则（契约 #254）：缺 vault 引用 → 明确报错，不启用。
+        let current = state
+            .stores
+            .mcp_user
+            .get_server(&principal.user_id, &name)
+            .await?;
+        ensure_user_secret_refs(
+            &state,
+            &principal.user_id,
+            &current.env_refs,
+            &current.header_refs,
+        )
+        .await?;
+    }
     let server = state
         .stores
         .mcp_user
@@ -1263,9 +1515,11 @@ pub async fn import_user_servers(
         .create_servers(&principal.user_id, drafts)
         .await?;
     let views: Vec<UserServerView> = created.iter().map(UserServerView::of).collect();
+    // 用户级导入没有单个 workspace 的版本号（它跨工作区）；配置版本按
+    // workspace 读，这里是账号面，保持 0（与旧响应同形）。
     Ok(created_response(
         "/api/v1/mcp/servers",
-        Json(import_result(&views)),
+        Json(import_result(&views, 0)),
     ))
 }
 
@@ -1493,6 +1747,9 @@ pub async fn set_brokerage_enabled(
                 header_refs: Vec::new(),
                 enabled,
                 new_workspaces: false,
+                description: String::new(),
+                instruction: String::new(),
+                tool_exposure_mode: McpToolExposureMode::Summary,
             };
             match state
                 .stores
@@ -1600,6 +1857,9 @@ mod tests {
             url: Some("https://example.com/mcp".to_owned()),
             header_refs: Vec::new(),
             enabled: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: McpToolExposureMode::Summary,
             source_plugin: None,
         }
     }
@@ -1615,6 +1875,9 @@ mod tests {
             header_refs: Vec::new(),
             enabled: true,
             new_workspaces: true,
+            description: String::new(),
+            instruction: String::new(),
+            tool_exposure_mode: McpToolExposureMode::Summary,
         }
     }
 
