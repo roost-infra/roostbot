@@ -16,11 +16,13 @@ use super::{
     MAX_USER_SERVERS, PendingOAuthState, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
     UserMcpStore, user_config_changed,
 };
-use crate::mcp::{McpStoreError, McpTool, now_rfc3339};
+use crate::mcp::{McpServerKey, McpStoreError, McpTool, MemoryMcpSnapshotHandle, now_rfc3339};
 
 #[derive(Debug, Default)]
 pub struct MemoryUserMcpStore {
     inner: Mutex<Inner>,
+    /// 配置变更时用来失效工具快照 + 发现缓存（issue #256）；`None` = 独立存储。
+    snapshots: Option<MemoryMcpSnapshotHandle>,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +37,14 @@ impl MemoryUserMcpStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 与快照存储共享失效（issue #256）：配置变更时清掉该 server 的工具快照与
+    /// 发现缓存。用法：`MemoryUserMcpStore::new().with_snapshots(snapshots.handle())`。
+    #[must_use]
+    pub fn with_snapshots(mut self, snapshots: MemoryMcpSnapshotHandle) -> Self {
+        self.snapshots = Some(snapshots);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -102,6 +112,8 @@ impl UserMcpStore for MemoryUserMcpStore {
                 header_refs: draft.header_refs,
                 enabled: draft.enabled,
                 new_workspaces: draft.new_workspaces,
+                placement: draft.placement,
+                discovery_uses_secrets: draft.discovery_uses_secrets,
                 description: draft.description,
                 instruction: draft.instruction,
                 tool_exposure_mode: draft.tool_exposure_mode,
@@ -169,11 +181,12 @@ impl UserMcpStore for MemoryUserMcpStore {
             .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
 
         let invalidate = user_config_changed(&server, &draft);
-        // 行版本口径与 0060 触发器一致：配置列（含 description/instruction/
-        // 暴露形态/enabled/new_workspaces）变化都 +1。
+        // 行版本口径与 0073 触发器一致：配置列（含 description/instruction/
+        // 暴露形态/enabled/new_workspaces/placement/discovery_uses_secrets）变化都 +1。
         let config_changed = invalidate
             || server.enabled != draft.enabled
             || server.new_workspaces != draft.new_workspaces
+            || server.discovery_uses_secrets != draft.discovery_uses_secrets
             || server.description != draft.description
             || server.instruction != draft.instruction
             || server.tool_exposure_mode != draft.tool_exposure_mode;
@@ -189,6 +202,8 @@ impl UserMcpStore for MemoryUserMcpStore {
             header_refs: draft.header_refs,
             enabled: draft.enabled,
             new_workspaces: draft.new_workspaces,
+            placement: draft.placement,
+            discovery_uses_secrets: draft.discovery_uses_secrets,
             description: draft.description,
             instruction: draft.instruction,
             tool_exposure_mode: draft.tool_exposure_mode,
@@ -208,6 +223,10 @@ impl UserMcpStore for MemoryUserMcpStore {
         inner
             .servers
             .insert((user_id.to_owned(), name.to_owned()), updated.clone());
+        // 配置变更后旧工具面立即失效（issue #256）；与工区级同一语义。
+        if config_changed && let Some(snapshots) = &self.snapshots {
+            snapshots.clear(&McpServerKey::user(user_id, name.to_owned()));
+        }
         Ok(updated)
     }
 
@@ -374,7 +393,10 @@ impl UserMcpStore for MemoryUserMcpStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::{McpToolExposureMode, McpTransport};
+    use crate::mcp::{
+        DiscoveryRecord, McpPlacement, McpServerKey, McpSnapshotStore as _, McpToolExposureMode,
+        McpTransport, MemoryMcpSnapshotStore, SnapshotToolDraft,
+    };
 
     fn draft(name: &str) -> UserMcpServerDraft {
         UserMcpServerDraft {
@@ -387,6 +409,8 @@ mod tests {
             header_refs: Vec::new(),
             enabled: true,
             new_workspaces: false,
+            placement: McpPlacement::Sandbox,
+            discovery_uses_secrets: false,
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: McpToolExposureMode::Summary,
@@ -482,6 +506,107 @@ mod tests {
             .unwrap();
         assert!(server.tools.is_empty());
         assert!(server.tools_synced_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn placement_bumps_version_and_clears_tools_but_discovery_flag_does_not() {
+        let store = MemoryUserMcpStore::new();
+        let tool = McpTool {
+            name: "read_csv".to_owned(),
+            description: None,
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let mut http = draft("github");
+        http.transport = McpTransport::Http;
+        http.command = None;
+        http.url = Some("https://example.com/mcp".to_owned());
+        http.placement = McpPlacement::Host;
+        let created = store.create_servers("alice", vec![http]).await.unwrap();
+        assert_eq!(created[0].placement, McpPlacement::Host);
+        assert_eq!(created[0].version, 1);
+
+        store
+            .set_tools(
+                "alice",
+                "github",
+                vec![tool.clone()],
+                "2026-11-30T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+
+        // 换执行位置 = 换能力：版本 +1，工具缓存失效。
+        let mut moved = draft("github");
+        moved.transport = McpTransport::Http;
+        moved.command = None;
+        moved.url = Some("https://example.com/mcp".to_owned());
+        moved.placement = McpPlacement::Sandbox;
+        let updated = store.update_server("alice", "github", moved).await.unwrap();
+        assert_eq!(updated.version, 2);
+        assert!(updated.tools.is_empty(), "换执行位置要清工具缓存");
+
+        store
+            .set_tools(
+                "alice",
+                "github",
+                vec![tool.clone()],
+                "2026-11-30T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+
+        // 只改探测是否带密钥：版本 +1，工具缓存保留。
+        let mut probe = draft("github");
+        probe.transport = McpTransport::Http;
+        probe.command = None;
+        probe.url = Some("https://example.com/mcp".to_owned());
+        probe.placement = McpPlacement::Sandbox;
+        probe.discovery_uses_secrets = true;
+        let updated = store.update_server("alice", "github", probe).await.unwrap();
+        assert_eq!(updated.version, 3);
+        assert_eq!(updated.tools.len(), 1, "只改探测行为不清工具缓存");
+    }
+
+    /// Lead addendum（issue #256）：用户级行的配置变更同样要清工具快照 + 发现缓存。
+    #[tokio::test]
+    async fn config_change_clears_user_snapshot_and_discovery_cache() {
+        let snapshots = MemoryMcpSnapshotStore::new();
+        let store = MemoryUserMcpStore::new().with_snapshots(snapshots.handle());
+        let mut http = draft("github");
+        http.transport = McpTransport::Http;
+        http.command = None;
+        http.url = Some("https://example.com/mcp".to_owned());
+        http.placement = McpPlacement::Host;
+        store.create_servers("alice", vec![http]).await.unwrap();
+        let key = McpServerKey::user("alice", "github");
+        snapshots
+            .record_discovery(
+                &key,
+                DiscoveryRecord::Ok {
+                    fingerprint: "sha256:old".to_owned(),
+                    server_name: "github-mcp".to_owned(),
+                    server_version: "1.0.0".to_owned(),
+                    tools: vec![SnapshotToolDraft::new(
+                        "read_file",
+                        "读文件",
+                        serde_json::json!({"type": "object"}),
+                    )],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(snapshots.snapshot(&key).await.unwrap().is_synced());
+        assert!(snapshots.discovery(&key).await.unwrap().is_some());
+
+        let mut moved = draft("github");
+        moved.transport = McpTransport::Http;
+        moved.command = None;
+        moved.url = Some("https://example.com/mcp".to_owned());
+        moved.placement = McpPlacement::Sandbox;
+        let updated = store.update_server("alice", "github", moved).await.unwrap();
+        assert_eq!(updated.version, 2);
+        assert!(!snapshots.snapshot(&key).await.unwrap().is_synced());
+        assert_eq!(snapshots.discovery(&key).await.unwrap(), None);
     }
 
     #[tokio::test]

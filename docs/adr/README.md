@@ -41,6 +41,7 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0038 | bot 编辑审计（`bot_versions`）与 system bot 只读（#240） | `agent/bots-edit-audit-4811b07303e7` | 待合入 |
 | 0039 | artifact 评论目标（destinations）与立即发送（#239） | `agent/artifact-destinations-b4f3b3c4ba27` | 待合入 |
 | 0040 | 启动模型角色 background / compaction / fetch / fallback（#244） | `agent/remote-244-mx33jv4f` | 待合入 |
+| 0041 | MCP 放置（host / sandbox）与工具发现缓存、exposure（#256） | `agent/mcp-p3-discovery-c8a2c5af2ead` | 待合入 |
 
 
 

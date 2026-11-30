@@ -1,7 +1,7 @@
 //! MCP 批次 5a 的 HTTP 契约测试：不需要数据库，纯内存跑路由。
 //!
 //! 覆盖 14 条里的关键形状：CRUD、启停、import 原子性、上限、缓存读、vault 密钥
-//! 不回显明文，以及 discover / probe 的 503 `sandbox_not_ready`。
+//! 不回显明文，以及 discover 在没有执行面时的 `pending`、probe 的 503。
 
 use axum::Router;
 use axum::body::Body;
@@ -216,10 +216,10 @@ async fn invalid_name_is_400() {
     assert_eq!(status, StatusCode::CREATED, "合法 name 应通过");
 }
 
-// ------------------------------------------------------------ 4. discover 503
+// ---------------------------------------------- 4. discover：无执行面 → pending
 
 #[tokio::test]
-async fn discover_returns_503_sandbox_not_ready() {
+async fn discover_returns_pending_when_the_sandbox_is_not_ready() {
     let app = roostbot_api::router(test_state());
     assert_eq!(
         call(
@@ -243,16 +243,20 @@ async fn discover_returns_503_sandbox_not_ready() {
         .await,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        body,
-        json!({
-            "detail": {
-                "code": "sandbox_not_ready",
-                "workspace_id": WORKSPACE,
-                "hint": "先启动工作区",
-            }
-        })
+    // 前端 `McpDiscoveryResult` 的 `pending` 分支：工作区没起时如实说"还没发现"，
+    // 不是错误、也不伪造空成功（issue #256）。
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let server = &body["server"];
+    assert_eq!(server["server_name"], "github");
+    assert_eq!(server["status"], "pending");
+    assert_eq!(server["tools"], json!([]));
+    assert_eq!(server["error"], "");
+    assert_eq!(server["discovered_at"], Value::Null);
+    assert!(
+        server["config_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64),
+        "pending 也带当前配置指纹: {body}"
     );
 
     // 读缓存不是 discover：返回空数组 + synced_at=null，不伪造工具。

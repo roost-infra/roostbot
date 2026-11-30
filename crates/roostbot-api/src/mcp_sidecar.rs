@@ -20,6 +20,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::mcp_presets::{McpPackPreset, PackServer};
+use crate::mcp_stdio_bridge::{BridgeDiscovery, SandboxStdioBridge, SidecarSandbox};
+use crate::mcp_surface::DiscoveryFailure;
 
 /// sidecar 启动计划。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -149,6 +151,76 @@ pub fn plans_for_pack(pack: &McpPackPreset) -> Result<Vec<SidecarPlan>, SidecarE
         .collect()
 }
 
+/// 校验一条**用户 server 行**（不是包清单）的 stdio 启动形状。
+///
+/// 与 [`validate`] 同一套 NUL/空 command 规则，只是输入来自 `mcp_servers` 行。
+fn validate_row(
+    server: &str,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<(), DiscoveryFailure> {
+    let command = command.trim();
+    if command.is_empty() || command.contains('\0') {
+        return Err(DiscoveryFailure {
+            kind: roostbot_store::DiscoveryErrorKind::MissingDependency,
+            message: format!("stdio server {server:?} 缺少可用 command"),
+        });
+    }
+    if args.iter().any(|arg| arg.contains('\0'))
+        || env
+            .iter()
+            .any(|(key, value)| key.is_empty() || key.contains('\0') || value.contains('\0'))
+    {
+        return Err(DiscoveryFailure {
+            kind: roostbot_store::DiscoveryErrorKind::Other,
+            message: format!("stdio server {server:?} 的 command/args/env 含 NUL"),
+        });
+    }
+    Ok(())
+}
+
+/// 在**沙箱里**跑一次 `initialize` + `tools/list`，返回工具与 server 身份。
+///
+/// 这是 issue #256「stdio server 在沙箱里发现/执行」的唯一入口：控制面不
+/// `Command::new` 用户的 MCP 进程，只通过 [`SandboxStdioBridge`]（由
+/// `ExecServer` 在沙箱里拉起 daemon）转发 JSON-RPC。local / docker / daytona
+/// 走同一条代码路径，所以工具清单不会因 provider 不同而分叉。
+///
+/// 一次性发现用完就 `stop` daemon（它不会进入回合的桥缓存）。
+///
+/// # Errors
+///
+/// command 形状不合法、沙箱执行失败、握手/`tools/list` 失败。
+pub async fn discover_in_sandbox(
+    sandbox: &SidecarSandbox,
+    key: &str,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<BridgeDiscovery, DiscoveryFailure> {
+    validate_row(key, command, args, env)?;
+    let bridge = SandboxStdioBridge::start(sandbox, key, command, args, env)
+        .await
+        .map_err(|err| DiscoveryFailure::from_bridge(&err))?;
+    if !bridge.wait_ready(std::time::Duration::from_secs(3)).await {
+        bridge.stop().await;
+        return Err(DiscoveryFailure {
+            kind: roostbot_store::DiscoveryErrorKind::Timeout,
+            message: format!("stdio server {key:?} 的 daemon 在 3s 内未就绪"),
+        });
+    }
+    let result = bridge
+        .discover_with_startup(
+            crate::mcp_surface::STDIO_DISCOVERY_TIMEOUT,
+            crate::mcp_surface::STDIO_STARTUP_TIMEOUT,
+        )
+        .await
+        .map_err(|err| DiscoveryFailure::from_bridge(&err));
+    bridge.stop().await;
+    result
+}
+
 /// 编进二进制的 5 个包 → 全部 sidecar 计划。坏资产回错误，不静默跳过。
 pub fn bundled_sidecar_plans() -> Result<Vec<SidecarPlan>, String> {
     let packs = crate::mcp_presets::bundled_packs()?;
@@ -242,6 +314,72 @@ mod tests {
                 .iter()
                 .any(|plan| plan.pack == "a-share" && plan.command == "uvx"),
             "a-share 必须出现在 sidecar 计划里: {plans:?}"
+        );
+    }
+    // ---------------------------------------------------------- P3（issue #256）
+
+    /// 沙箱内 stdio 发现：真起一个 Python MCP server，`tools/list` 带
+    /// readOnlyHint，serverInfo 进发现结果。local provider 与 docker/daytona
+    /// 走同一个 `ExecServer` 抽象，所以这条测试覆盖的是同一条代码路径。
+    #[tokio::test]
+    async fn discover_in_sandbox_lists_tools_with_server_identity_and_read_only() {
+        use std::sync::Arc;
+
+        use roostbot_policy::ExecPolicy;
+        use roostbot_sandbox::local::LocalExecServer;
+
+        let dir = tempfile::TempDir::new().expect("临时目录");
+        let script = dir.path().join("fake_server.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+TOOLS = [
+    {"name": "search", "description": "只读搜索",
+     "inputSchema": {"type": "object", "properties": {}},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "create_issue", "description": "建 issue",
+     "inputSchema": {"type": "object", "properties": {}}},
+]
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": message.get("id"), "result": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "serverInfo": {"name": "demo-server", "version": "3.1.4"}}}), flush=True)
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": message.get("id"),
+                          "result": {"tools": TOOLS}}), flush=True)
+"#,
+        )
+        .expect("写假 server");
+        let sandbox = SidecarSandbox {
+            exec: Arc::new(LocalExecServer::new(
+                ExecPolicy::default(),
+                dir.path().to_path_buf(),
+            )),
+            cwd: dir.path().to_string_lossy().into_owned(),
+        };
+        let discovery = discover_in_sandbox(
+            &sandbox,
+            "demo",
+            "python3",
+            &[script.to_string_lossy().into_owned()],
+            &BTreeMap::new(),
+        )
+        .await
+        .expect("沙箱内发现成功");
+        assert_eq!(discovery.server_name, "demo-server");
+        assert_eq!(discovery.server_version, "3.1.4");
+        assert_eq!(
+            discovery
+                .tools
+                .iter()
+                .map(|tool| (tool.name.as_str(), tool.read_only))
+                .collect::<Vec<_>>(),
+            vec![("search", true), ("create_issue", false)]
         );
     }
 }

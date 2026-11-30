@@ -94,14 +94,15 @@ pub use market::{
     UpstreamState,
 };
 pub use mcp::{
-    BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, MAX_SECRETS_PER_USER,
-    MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer, McpServerDraft, McpServerKey,
-    McpSnapshotStore, McpStore, McpStoreError, McpTool, McpToolExposureMode, McpTransport,
-    McpVaultSecret, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryUserMcpStore, PendingOAuthState,
-    PgMcpSnapshotStore, PgMcpStore, PgUserMcpStore, ResolvedTool, SnapshotTool, SnapshotToolDraft,
-    ToolBinding, ToolGroup, ToolKind, ToolSnapshot, UserMcpBinding, UserMcpServer,
-    UserMcpServerDraft, UserMcpStore, UserVaultSecret, VaultSnapshot, classify_tool, resolve_tool,
-    revokes_approval_rules, split_tools,
+    BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, DiscoveryErrorKind,
+    DiscoveryRecord, DiscoverySnapshot, DiscoveryStatus, MAX_SECRETS_PER_USER,
+    MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpPlacement, McpServer, McpServerDraft,
+    McpServerKey, McpSnapshotStore, McpStore, McpStoreError, McpTool, McpToolExposureMode,
+    McpTransport, McpVaultSecret, MemoryMcpSnapshotHandle, MemoryMcpSnapshotStore, MemoryMcpStore,
+    MemoryUserMcpStore, PendingOAuthState, PgMcpSnapshotStore, PgMcpStore, PgUserMcpStore,
+    ResolvedTool, SnapshotTool, SnapshotToolDraft, ToolBinding, ToolGroup, ToolKind, ToolSnapshot,
+    UserMcpBinding, UserMcpServer, UserMcpServerDraft, UserMcpStore, UserVaultSecret,
+    VaultSnapshot, classify_tool, resolve_tool, revokes_approval_rules, split_tools,
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
 pub use order::{MemoryOrderStore, OrderAttempt, OrderPage, OrderQuery, OrderStore, PgOrderStore};

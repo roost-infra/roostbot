@@ -80,6 +80,8 @@ async fn fixture() -> Fixture {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            placement: roostbot_store::McpPlacement::Sandbox,
+            discovery_uses_secrets: false,
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,

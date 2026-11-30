@@ -69,6 +69,16 @@ pub enum BridgeError {
     Rpc(String),
 }
 
+/// 一次沙箱内发现的结果：工具 + server 自报身份（P3 的缓存/观测用）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BridgeDiscovery {
+    pub tools: Vec<SnapshotToolDraft>,
+    /// `initialize.result.serverInfo.name`（server 自报，可空）。
+    pub server_name: String,
+    /// `initialize.result.serverInfo.version`（server 自报，可空）。
+    pub server_version: String,
+}
+
 /// 控制面拿到的沙箱执行面（进程只能从这里起）。
 #[derive(Clone)]
 pub struct SidecarSandbox {
@@ -267,6 +277,8 @@ pub struct SandboxStdioBridge {
     base: String,
     seq: AtomicU64,
     initialized: OnceCell<()>,
+    /// `initialize` 回包里的 `serverInfo`（一次进程生命周期内固定）。
+    server_info: OnceCell<(String, String)>,
 }
 
 impl std::fmt::Debug for SandboxStdioBridge {
@@ -351,6 +363,7 @@ impl SandboxStdioBridge {
             base,
             seq: AtomicU64::new(0),
             initialized: OnceCell::new(),
+            server_info: OnceCell::new(),
         })
     }
 
@@ -367,6 +380,11 @@ impl SandboxStdioBridge {
     ///
     /// 用于替换失效缓存、以及启动就绪超时后的清理：避免留下一个没人用的
     /// daemon 和它的 MCP 子进程。
+    /// 让 daemon 主动退出（一次性发现用完就停，不留下没人用的子进程）。
+    pub async fn stop(&self) {
+        self.request_stop().await;
+    }
+
     async fn request_stop(&self) {
         let _ = self
             .exec
@@ -389,7 +407,10 @@ impl SandboxStdioBridge {
     }
 
     /// 启动后等待 daemon 就绪；返回 false = 超时。
-    async fn wait_ready(&self, timeout: Duration) -> bool {
+    ///
+    /// `start` 只保证 exec 成功返回；spool 目录由 daemon 自己建，所以**第一次
+    /// 写请求之前**必须等它开始消费（缓存复用与一次性发现都要）。
+    pub async fn wait_ready(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             if self.ping(Duration::from_millis(300)).await {
@@ -494,6 +515,19 @@ impl SandboxStdioBridge {
         timeout: Duration,
         startup: Duration,
     ) -> Result<Vec<SnapshotToolDraft>, BridgeError> {
+        Ok(self.discover_with_startup(timeout, startup).await?.tools)
+    }
+
+    /// 完整发现：`initialize` + `tools/list`（按 `nextCursor` 翻页），带上
+    /// `annotations.readOnlyHint` 与 server 自报身份（issue #256）。
+    ///
+    /// 工具数 / schema 字符上限与 HTTP 发现共用同一组常量：一个异常 server
+    /// 不能把缓存和 prompt 撑爆。
+    pub async fn discover_with_startup(
+        &self,
+        timeout: Duration,
+        startup: Duration,
+    ) -> Result<BridgeDiscovery, BridgeError> {
         // 并发发现共享一次成功的握手；失败时 OnceCell 保持为空，可以重试。
         self.initialized
             .get_or_try_init(|| async {
@@ -510,47 +544,118 @@ impl SandboxStdioBridge {
                         startup,
                     )
                     .await?;
-                if init.get("error").is_some() {
-                    return Err(BridgeError::Rpc(init.to_string()));
+                if let Some(error) = init.get("error") {
+                    return Err(BridgeError::Rpc(format!("initialize 失败: {error}")));
                 }
+                let result = init.get("result");
+                let name = result
+                    .and_then(|result| result.get("serverInfo"))
+                    .and_then(|info| info.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let version = result
+                    .and_then(|result| result.get("serverInfo"))
+                    .and_then(|info| info.get("version"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let _ = self.server_info.set((name, version));
                 self.notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
                     .await
             })
             .await?;
-        let reply = self
-            .request(
-                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-                timeout,
-            )
-            .await?;
-        if let Some(error) = reply.get("error") {
-            return Err(BridgeError::Rpc(error.to_string()));
-        }
-        let tools = reply
-            .get("result")
-            .and_then(|result| result.get("tools"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut drafts = Vec::new();
-        for tool in tools {
-            let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            drafts.push(SnapshotToolDraft {
-                name: name.to_owned(),
-                description: tool
+
+        let (server_name, server_version) = self.server_info.get().cloned().unwrap_or_default();
+        let mut cursor: Option<String> = None;
+        let mut drafts: Vec<SnapshotToolDraft> = Vec::new();
+        let mut schema_chars = 0_usize;
+        for page in 0..8_u64 {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| json!({ "cursor": cursor }))
+                .unwrap_or_else(|| json!({}));
+            let reply = self
+                .request(
+                    json!({"jsonrpc": "2.0", "id": 2 + page, "method": "tools/list", "params": params}),
+                    timeout,
+                )
+                .await?;
+            if let Some(error) = reply.get("error") {
+                return Err(BridgeError::Rpc(error.to_string()));
+            }
+            let result = reply
+                .get("result")
+                .ok_or_else(|| BridgeError::Rpc("tools/list 回复缺 result".to_owned()))?;
+            let tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(|| BridgeError::Rpc("tools/list 回复缺 result.tools".to_owned()))?;
+            for tool in tools {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name.trim().is_empty() {
+                    continue;
+                }
+                if drafts.len() >= crate::mcp_oauth::MAX_DISCOVERY_TOOLS {
+                    tracing::warn!(
+                        cap = crate::mcp_oauth::MAX_DISCOVERY_TOOLS,
+                        "沙箱 stdio tools/list 超过工具数上限；其余条目不再缓存"
+                    );
+                    return Ok(BridgeDiscovery {
+                        tools: drafts,
+                        server_name,
+                        server_version,
+                    });
+                }
+                let entry_chars = serde_json::to_string(tool).map_or(0, |raw| raw.len());
+                if schema_chars.saturating_add(entry_chars)
+                    > crate::mcp_oauth::MAX_DISCOVERY_SCHEMA_CHARS
+                {
+                    tracing::warn!(
+                        cap = crate::mcp_oauth::MAX_DISCOVERY_SCHEMA_CHARS,
+                        "沙箱 stdio tools/list 超过 schema 字符上限；其余条目不再缓存"
+                    );
+                    return Ok(BridgeDiscovery {
+                        tools: drafts,
+                        server_name,
+                        server_version,
+                    });
+                }
+                let description = tool
                     .get("description")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                schema: tool
+                    .unwrap_or_default();
+                let schema = tool
                     .get("inputSchema")
                     .cloned()
-                    .unwrap_or_else(|| json!({"type": "object"})),
-            });
+                    .unwrap_or_else(|| json!({"type": "object"}));
+                let read_only = tool
+                    .get("annotations")
+                    .and_then(|annotations| annotations.get("readOnlyHint"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                schema_chars = schema_chars.saturating_add(entry_chars);
+                drafts.push(
+                    SnapshotToolDraft::new(name, description, schema).with_read_only(read_only),
+                );
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
         }
-        Ok(drafts)
+        Ok(BridgeDiscovery {
+            tools: drafts,
+            server_name,
+            server_version,
+        })
     }
 
     /// 调一个远端工具，返回文本（与 `PresetMcpTool` 同一解包口径）。

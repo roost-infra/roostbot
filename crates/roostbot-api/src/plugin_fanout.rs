@@ -412,6 +412,14 @@ async fn fan_out(
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
+            // 插件 fan-out 的 server 默认按 transport 放置（stdio 只能沙箱）：
+            // app connector 的默认 sandbox 由 #286 显式写 placement。
+            placement: if plan.transport == roostbot_store::McpTransport::Stdio {
+                roostbot_store::McpPlacement::Sandbox
+            } else {
+                roostbot_store::McpPlacement::Host
+            },
+            discovery_uses_secrets: false,
             source_plugin: Some(plugin_name.to_owned()),
         };
         match state.stores.mcp.create_server(workspace_id, draft).await {
@@ -885,6 +893,8 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            placement: roostbot_store::McpPlacement::Sandbox,
+            discovery_uses_secrets: false,
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,

@@ -292,6 +292,20 @@ pub(crate) async fn sync_session_system(
             return Some(known);
         }
     };
+    // MCP 能力段（issue #256）：启用的 server 的 description/instruction 是用户提供
+    // 的数据，拼进运行时上下文而不是改写 prompt 段注册表。发现结果（summary vs
+    // detailed 的工具清单）变化会改变这一段，由下面的整条 system hash 收口。
+    let runtime = {
+        let capabilities =
+            crate::mcp_surface::workspace_capability_section(state, thread.workspace_id).await;
+        match capabilities {
+            Some(section) => Some(match runtime {
+                Some(runtime) => format!("{runtime}{section}"),
+                None => section,
+            }),
+            None => runtime,
+        }
+    };
     // 会话 system = **基础提示 + 运行时上下文 + Bot 身份 + 子代理角色 + 画像 + 技能清单**
     // （一条，段顺序见 `system_prompt::SEGMENTS`）。
     // 身份段让模型知道"这一轮以谁的名义说话"（issue #57）；没有 bot 的 legacy
