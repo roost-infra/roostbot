@@ -25,7 +25,7 @@ use roostbot_store::BotStoreError;
 use crate::bot_resolver::SYSTEM_CREATOR;
 use crate::state::AppState;
 
-/// 当前部署可能注册的全部工具名（39 个）。
+/// 当前部署可能注册的全部工具名（41 个）。
 ///
 /// 这是**安装 / 修复时的准入集合**，不是某个部署的实际 registry：执行面
 /// （`run_command` / `execute_code`）或行情上游（`get_*`）关掉时，这些名字
@@ -80,6 +80,9 @@ pub const KNOWN_TOOL_NAMES: &[&str] = &[
     "portfolio",
     "knowledge_search",
     "workspace_history",
+    // Coding / GitHub（issue #181）：工作区连了 GitHub 才注册。
+    "github_pr_read",
+    "github_pr_comment",
 ];
 
 /// 有当前等价物的旧名。表里的顺序就是文档里的顺序。
@@ -260,7 +263,7 @@ mod tests {
         for name in KNOWN_TOOL_NAMES {
             assert!(seen.insert(*name), "工具名重复: {name}");
         }
-        assert_eq!(KNOWN_TOOL_NAMES.len(), 39, "全量工具面是 39 个");
+        assert_eq!(KNOWN_TOOL_NAMES.len(), 41, "全量工具面是 41 个");
     }
 
     #[test]

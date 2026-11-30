@@ -60,6 +60,8 @@ pub mod browser_snapshot;
 pub mod cancels;
 pub mod catalog;
 pub mod chart_tools;
+// Coding 领域（issue #181）：GitHub 连接 + PR / diff / review 评论适配。
+pub mod coding;
 pub mod command_jobs;
 pub mod computers;
 pub mod contract;
