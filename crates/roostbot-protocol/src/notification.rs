@@ -168,6 +168,86 @@ pub enum Notification {
     },
     /// Workflow run 已取消。
     WorkflowCancelled { run_id: uuid::Uuid },
+    /// 父回合里的子代理启动卡片（issue #306）。
+    ///
+    /// 这些帧是**转发**：子代理跑在自己的 run 上，`watch` 把它的帧投影成
+    /// 父 run 的事件，所以 `run_id` / `thread_id` 仍是父回合的，子代理身份
+    /// 由 `agent` / `agent_id` / `child_thread_id` 给出。旧客户端按未知类型忽略。
+    SubagentStarted {
+        /// 前端路由键：`task:<agent_id>`。
+        agent: String,
+        /// 父回合的 run id（子 run 的 id 在 `SubagentDone` 的上下文里没有意义）。
+        parent_run_id: RunId,
+        /// 短名字，如 `sa-xxxxxxxx`。
+        agent_id: String,
+        /// 子代理线程 id。
+        child_thread_id: ThreadId,
+        /// 角色预设名（没有就是 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// 线程标题（取自任务描述首行）。
+        #[serde(default)]
+        title: String,
+    },
+    /// 子代理发起了一次工具调用。
+    SubagentToolCall {
+        agent: String,
+        parent_run_id: RunId,
+        agent_id: String,
+        call_id: String,
+        name: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    /// 子代理的工具结果。
+    SubagentToolResult {
+        agent: String,
+        parent_run_id: RunId,
+        agent_id: String,
+        call_id: String,
+        ok: bool,
+        #[serde(default)]
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<serde_json::Value>,
+    },
+    /// 子代理的增量消息（正文 / 思考）。
+    ///
+    /// `final = true` 表示这一条是收尾信号（没有正文），前端据此关掉流式态。
+    SubagentMessage {
+        agent: String,
+        parent_run_id: RunId,
+        agent_id: String,
+        /// `agent_message` / `reasoning`。
+        kind: String,
+        #[serde(default)]
+        delta: String,
+        /// 这一段是新思考/正文的开始（前端据此发 `reasoning_signal:start`）。
+        #[serde(default)]
+        begin: bool,
+        #[serde(default)]
+        final_message: bool,
+    },
+    /// 子代理状态变化（`running` / `completed` / `failed` / `cancelled`）。
+    SubagentStatus {
+        agent: String,
+        parent_run_id: RunId,
+        agent_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// 子代理结束：终态 + 摘要 + token 用量。
+    SubagentDone {
+        agent: String,
+        parent_run_id: RunId,
+        agent_id: String,
+        status: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<TokenTotals>,
+    },
     /// 回合结束。每个 turn 恰好一个。
     TurnCompleted {
         turn_id: TurnId,
@@ -250,6 +330,12 @@ impl Notification {
             Self::WorkflowCompleted { .. } => "workflow_completed",
             Self::WorkflowFailed { .. } => "workflow_failed",
             Self::WorkflowCancelled { .. } => "workflow_cancelled",
+            Self::SubagentStarted { .. } => "subagent_started",
+            Self::SubagentToolCall { .. } => "subagent_tool_call",
+            Self::SubagentToolResult { .. } => "subagent_tool_result",
+            Self::SubagentMessage { .. } => "subagent_message",
+            Self::SubagentStatus { .. } => "subagent_status",
+            Self::SubagentDone { .. } => "subagent_done",
             Self::TurnCompleted { .. } => "turn_completed",
         }
     }
@@ -539,6 +625,49 @@ mod tests {
         assert_eq!(json["ts"], 1_700_000_000_123_i64);
         let back: Notification = serde_json::from_value(json).expect("往返一致");
         assert_eq!(back, n);
+    }
+
+    /// issue #306：子代理转发事件带 `agent: "task:<id>"` 与 `parent_run_id`，
+    /// 前端靠这两个字段路由卡片；token 用量复用 `TokenTotals` 形状。
+    #[test]
+    fn subagent_events_name_their_agent_and_parent_run() {
+        let run_id = RunId::now();
+        let child = ThreadId::now();
+        let started = Notification::SubagentStarted {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: run_id,
+            agent_id: "sa-1a2b3c4d".to_owned(),
+            child_thread_id: child,
+            role: Some("research".to_owned()),
+            title: "查一下估值".to_owned(),
+        };
+        assert_eq!(started.type_name(), "subagent_started");
+        let json = serde_json::to_value(&started).unwrap();
+        assert_eq!(json["agent"], "task:sa-1a2b3c4d");
+        assert_eq!(json["parent_run_id"], run_id.to_string());
+        assert_eq!(json["child_thread_id"], child.to_string());
+        assert_eq!(json["role"], "research");
+        assert_eq!(
+            serde_json::from_value::<Notification>(json).unwrap(),
+            started
+        );
+
+        let done = Notification::SubagentDone {
+            agent: "task:sa-1a2b3c4d".to_owned(),
+            parent_run_id: run_id,
+            agent_id: "sa-1a2b3c4d".to_owned(),
+            status: "completed".to_owned(),
+            summary: "PE 24x".to_owned(),
+            tokens: Some(TokenTotals {
+                input_tokens: 100,
+                output_tokens: 20,
+            }),
+        };
+        assert_eq!(done.type_name(), "subagent_done");
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["tokens"]["input_tokens"], 100);
+        assert_eq!(json["tokens"]["output_tokens"], 20);
+        assert_eq!(serde_json::from_value::<Notification>(json).unwrap(), done);
     }
 
     /// issue #122：`retry` 是独立的线上类型，带恢复动作与重试预算。

@@ -43,6 +43,7 @@ import {
   type DeliveredInstruction,
 } from '../subagents/liveEventHandlers';
 import { getOrCreateTaskRefs, type UpdateSubagentCard } from '../streamRefs';
+import { isTerminalStatus, normalizeWireStatus } from '../subagents/subagentStatus';
 import { handleMarketWatchUpdate, type MarketWatchState } from '../marketWatchEvents';
 import { SCHEDULE_WAKEUP, wakeTurnOpener, withLiveWakeRow } from '../wakeupEvents';
 import type {
@@ -732,6 +733,19 @@ export const createStreamEventProcessor = (rt: StreamRuntime, deps: StreamRouter
             refs,
             updateSubagentCard: rt.updateSubagentCard,
           });
+        } else if (eventType === 'subagent_status') {
+          // 实时状态来自父回合转发（issue #306）。normalizeWireStatus 把
+          // failed/interrupted 折成 'error'，终态一次落定；running 明确把
+          // 卡片标成 active（spawn 后不必等第一条内容）。
+          const status = normalizeWireStatus(event.status as string | undefined);
+          if (status) {
+            const error = (event.error || event.message || '') as string;
+            rt.updateSubagentCard(taskId, {
+              status,
+              isActive: !isTerminalStatus(status),
+              ...(status === 'error' && error ? { error } : {}),
+            });
+          }
         } else if (eventType === 'steering_delivered') {
           if (event.content) {
             handleTaskSteeringAccepted({

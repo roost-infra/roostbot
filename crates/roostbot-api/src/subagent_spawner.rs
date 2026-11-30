@@ -46,7 +46,7 @@ use roostbot_agent::subagent::{
 };
 use roostbot_core::{CheckpointWrite, RunId, SubAgentCheckpoint, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
-use roostbot_protocol::{Notification, Thread, TurnStatus};
+use roostbot_protocol::{Notification, Thread, TokenTotals, TurnStatus};
 use roostbot_store::{
     InboxKind, NewInboxItem, NewSubAgent, SubAgentRecord, SubAgentStatus, SubAgentStoreError,
     ThreadEvent,
@@ -548,6 +548,18 @@ impl RealSubAgentSpawner {
                     turn_id: handle.parent_turn_id,
                 })
                 .await;
+            // issue #306：父回合里立刻出现任务卡片，之后每一步都实时转发。
+            // 转发只发生在父 run 还开着的时候；刷新恢复由历史接口负责。
+            if let Some(parent_run_id) = parent_run {
+                spawner.announce_started(parent_run_id, &handle).await;
+                let forwarder = spawner.clone();
+                let forwarded = handle.clone();
+                tokio::spawn(async move {
+                    forwarder
+                        .forward_child_frames(parent_run_id, &forwarded, run_id)
+                        .await;
+                });
+            }
             let outcome = spawner
                 .wait_for_turn(handle.thread_id, run_id, turn_id, Some(NOTIFY_TIMEOUT))
                 .await
@@ -640,6 +652,7 @@ impl RealSubAgentSpawner {
             },
             kind: ItemKind::SubAgentResult {
                 child_thread_id: handle.thread_id,
+                agent_id: handle.id.clone(),
                 status: status.as_str().to_owned(),
                 summary,
             },
@@ -664,6 +677,87 @@ impl RealSubAgentSpawner {
         self.state
             .runs
             .emit_live(run_id, Notification::ItemCompleted { item });
+    }
+
+    /// 父回合里的第一张卡片：子代理身份 + 角色 + 标题（issue #306）。
+    ///
+    /// 发得比子回合的第一条内容还早，所以前端不必等终态就有卡片可看。
+    async fn announce_started(&self, parent_run_id: RunId, handle: &SubAgentHandle) {
+        let title = self
+            .state
+            .stores
+            .thread
+            .load_thread(handle.thread_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|thread| thread.title)
+            .unwrap_or_default();
+        let _ = self.state.runs.emit_live(
+            parent_run_id,
+            Notification::SubagentStarted {
+                agent: agent_key(handle),
+                parent_run_id,
+                agent_id: handle.id.clone(),
+                child_thread_id: handle.thread_id,
+                role: handle.role.clone(),
+                title,
+            },
+        );
+    }
+
+    /// 订阅子 run 的帧，逐条投影成父 run 的 `subagent_*` 事件。
+    ///
+    /// 只做转发，不改子代理执行语义：终态判定仍由 [`Self::wait_for_turn`]
+    /// 负责。hub 已经退役（进程重启 / 超过保留期）时直接返回——历史接口
+    /// 负责刷新恢复。
+    async fn forward_child_frames(
+        &self,
+        parent_run_id: RunId,
+        handle: &SubAgentHandle,
+        child_run_id: RunId,
+    ) {
+        let Some(subscription) = self.state.runs.subscribe(child_run_id, None) else {
+            return;
+        };
+        let (replay, mut live) = (subscription.replay, subscription.live);
+        for frame in replay {
+            if self.forward_child_frame(parent_run_id, handle, &frame) {
+                return;
+            }
+        }
+        loop {
+            match live.recv().await {
+                Ok(frame) => {
+                    if self.forward_child_frame(parent_run_id, handle, &frame) {
+                        return;
+                    }
+                }
+                // 子 run 已退役：等待终态由 wait_for_turn 的存储轮询兜底。
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// 转发一帧。返回 `true` 表示已经到终态（或父 run 已关闭），可以收工。
+    fn forward_child_frame(
+        &self,
+        parent_run_id: RunId,
+        handle: &SubAgentHandle,
+        frame: &roostbot_protocol::Frame,
+    ) -> bool {
+        let (events, terminal) = translate_child_frame(
+            &agent_key(handle),
+            parent_run_id,
+            &handle.id,
+            &frame.notification,
+        );
+        for event in events {
+            if self.state.runs.emit_live(parent_run_id, event).is_none() {
+                return true;
+            }
+        }
+        terminal
     }
 
     fn map_api(err: &ApiError) -> SubAgentError {
@@ -747,6 +841,180 @@ fn resume_prompt(checkpoint: &SubAgentCheckpoint) -> String {
     }
     text.push_str("继续之前先想清楚还差什么；已经完成的部分不要重做。做完照样用 report_to 汇报。");
     text
+}
+
+/// 前端路由键：`task:<短名字>`（`isTaskAgentId` 认这个前缀）。
+fn agent_key(handle: &SubAgentHandle) -> String {
+    format!("task:{}", handle.id)
+}
+
+/// run 终态 → 前端子代理状态词汇。
+fn wire_status(status: TurnStatus) -> &'static str {
+    match status {
+        TurnStatus::Running => "running",
+        TurnStatus::Completed => "completed",
+        TurnStatus::Cancelled => "cancelled",
+        TurnStatus::Failed | TurnStatus::Interrupted => "failed",
+    }
+}
+
+/// 子 run 的一帧 → 父 run 的 0..n 条 `subagent_*` 事件。
+///
+/// 返回的 bool 表示这一帧是否终结了子回合（转发循环据此收工）。只映射前端
+/// 卡片需要的四类事实：消息、工具调用/结果、状态、终态用量；未知 item /
+/// 通知一律跳过（加变体是兼容变更）。
+fn translate_child_frame(
+    agent: &str,
+    parent_run_id: RunId,
+    agent_id: &str,
+    notification: &Notification,
+) -> (Vec<Notification>, bool) {
+    let mut out = Vec::new();
+    match notification {
+        Notification::ItemStarted { item } | Notification::ItemUpdated { item } => {
+            match &item.kind {
+                ItemKind::ToolCall {
+                    call_id,
+                    name,
+                    args,
+                } => out.push(Notification::SubagentToolCall {
+                    agent: agent.to_owned(),
+                    parent_run_id,
+                    agent_id: agent_id.to_owned(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    args: args.clone(),
+                }),
+                // Reasoning 在主链路是快照（started 带全文）；子代理同源。
+                ItemKind::Reasoning { text } if !text.is_empty() => {
+                    out.push(Notification::SubagentMessage {
+                        agent: agent.to_owned(),
+                        parent_run_id,
+                        agent_id: agent_id.to_owned(),
+                        kind: "reasoning".to_owned(),
+                        delta: text.clone(),
+                        begin: true,
+                        final_message: false,
+                    });
+                }
+                ItemKind::AgentMessage { text } if !text.is_empty() => {
+                    out.push(Notification::SubagentMessage {
+                        agent: agent.to_owned(),
+                        parent_run_id,
+                        agent_id: agent_id.to_owned(),
+                        kind: "agent_message".to_owned(),
+                        delta: text.clone(),
+                        begin: false,
+                        final_message: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Notification::ItemCompleted { item } => match &item.kind {
+            ItemKind::ToolCall {
+                call_id,
+                name,
+                args,
+            } => out.push(Notification::SubagentToolCall {
+                agent: agent.to_owned(),
+                parent_run_id,
+                agent_id: agent_id.to_owned(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+                args: args.clone(),
+            }),
+            ItemKind::ToolResult {
+                call_id,
+                ok,
+                preview,
+                artifact,
+            } => out.push(Notification::SubagentToolResult {
+                agent: agent.to_owned(),
+                parent_run_id,
+                agent_id: agent_id.to_owned(),
+                call_id: call_id.clone(),
+                ok: *ok,
+                content: preview.clone(),
+                artifact: artifact.clone(),
+            }),
+            // 正文已经由 delta 发过，这里只关流式态（不重复正文）。
+            ItemKind::AgentMessage { .. } => out.push(Notification::SubagentMessage {
+                agent: agent.to_owned(),
+                parent_run_id,
+                agent_id: agent_id.to_owned(),
+                kind: "agent_message".to_owned(),
+                delta: String::new(),
+                begin: false,
+                final_message: true,
+            }),
+            ItemKind::Reasoning { .. } => out.push(Notification::SubagentMessage {
+                agent: agent.to_owned(),
+                parent_run_id,
+                agent_id: agent_id.to_owned(),
+                kind: "reasoning".to_owned(),
+                delta: String::new(),
+                begin: false,
+                final_message: true,
+            }),
+            ItemKind::Error { message } => {
+                out.push(Notification::SubagentStatus {
+                    agent: agent.to_owned(),
+                    parent_run_id,
+                    agent_id: agent_id.to_owned(),
+                    status: "failed".to_owned(),
+                    error: Some(message.clone()),
+                });
+            }
+            _ => {}
+        },
+        Notification::ItemDelta { delta, kind, .. } => {
+            if !delta.is_empty() {
+                out.push(Notification::SubagentMessage {
+                    agent: agent.to_owned(),
+                    parent_run_id,
+                    agent_id: agent_id.to_owned(),
+                    kind: if kind.is_empty() {
+                        "agent_message".to_owned()
+                    } else {
+                        kind.clone()
+                    },
+                    delta: delta.clone(),
+                    begin: false,
+                    final_message: false,
+                });
+            }
+        }
+        Notification::TurnCompleted {
+            status,
+            error,
+            usage,
+            token_totals,
+            ..
+        } => {
+            let status = wire_status(*status);
+            out.push(Notification::SubagentStatus {
+                agent: agent.to_owned(),
+                parent_run_id,
+                agent_id: agent_id.to_owned(),
+                status: status.to_owned(),
+                error: error.clone(),
+            });
+            out.push(Notification::SubagentDone {
+                agent: agent.to_owned(),
+                parent_run_id,
+                agent_id: agent_id.to_owned(),
+                status: status.to_owned(),
+                summary: String::new(),
+                tokens: token_totals
+                    .clone()
+                    .or_else(|| usage.as_ref().map(TokenTotals::from_usage)),
+            });
+            return (out, true);
+        }
+        _ => {}
+    }
+    (out, false)
 }
 
 fn terminal_of_frame(frame: &roostbot_protocol::Frame, turn_id: TurnId) -> Option<TurnStatus> {
@@ -1506,10 +1774,12 @@ mod tests {
         match item.kind {
             ItemKind::SubAgentResult {
                 child_thread_id,
+                agent_id,
                 status,
                 summary,
             } => {
                 assert_eq!(child_thread_id, handle.thread_id);
+                assert_eq!(agent_id, handle.id);
                 assert_eq!(status, "completed");
                 assert!(
                     summary.contains("收到：找调用点"),

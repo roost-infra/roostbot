@@ -94,12 +94,16 @@ export function projectFrame(frame: RoostbotFrameWithEvent, hint?: FrameHint): F
   // `thread_id` 每个事件都带：`dispatch` 的 metadata 分支提前 return，所以
   // 「把视图切到服务端刚分配的线程」那条通用分支只会在 metadata 之后的事件上
   // 生效（新建线程的第一次发送靠它落 storage）。
+  // 子代理帧带 `agent: "task:<id>"`：前端靠它把事件路由到对应卡片，而不是
+  // 主对话气泡（`isSubagentEvent` / `getTaskIdFromEvent`）。
+  const agent = asString(frame.agent);
   const stamp = (event: FrontendEvent): FrontendEvent => {
     if (seq !== undefined) {
       event._eventId = seq;
       event._cursor = frameCursor(runId, seq);
     }
     if (threadId) event.thread_id = threadId;
+    if (agent) event.agent = agent;
     return event;
   };
   const stampAll = (events: FrontendEvent[]): FrontendEvent[] => events.map(stamp);
@@ -114,6 +118,107 @@ export function projectFrame(frame: RoostbotFrameWithEvent, hint?: FrameHint): F
         turn_id: asString(frame.turn_id),
         agent: 'main',
       }]);
+
+    // ---- 子代理实时卡片（issue #306） ----------------------------------
+    // 后端把子 run 的帧投影成这些事件；`agent` 让前端复用 task 车道的
+    // `updateSubagentCard` / `useSubagentTabs`，不必新增一套状态。
+    case 'subagent_started': {
+      const taskId = asString(frame.agent_id) ?? '';
+      if (!taskId) return [];
+      const title = asString(frame.title) ?? '';
+      const role = asString(frame.role);
+      const taskAgent = agent ?? `task:${taskId}`;
+      // 卡片由主车道的 `artifact{task}` 建出来（dsalpha 的 Task 卡形状）：
+      // 这个事件**不能**带 agent，否则会被 isSubagent 分支当作任务内部
+      // artifact 吞掉。随后一条状态事件把卡片标成 running。
+      return [
+        {
+          event: 'artifact',
+          artifact_type: 'task',
+          artifact_id: taskAgent,
+          payload: {
+            task_id: taskId,
+            action: 'spawned',
+            description: title,
+            prompt: title,
+            type: role || 'general-purpose',
+          },
+        } as unknown as FrontendEvent,
+        stamp({ event: 'subagent_status', status: 'running', agent: taskAgent }),
+      ];
+    }
+
+    case 'subagent_message': {
+      const delta = asString(frame.delta) ?? '';
+      const kind = asString(frame.kind) ?? 'agent_message';
+      const finalMessage = frame.final_message === true;
+      const begin = frame.begin === true;
+      const events: FrontendEvent[] = [];
+      // 思考正文需要先有 `start` 信号才会被 handler 收下。
+      if (begin && kind === 'reasoning') events.push(reasoningSignal('start'));
+      if (delta) events.push(kind === 'reasoning' ? reasoningChunk(delta) : textChunk(delta));
+      if (finalMessage) events.push(kind === 'reasoning' ? reasoningSignal('complete') : textFinish());
+      return stampAll(events);
+    }
+
+    case 'subagent_tool_call': {
+      const callId = asString(frame.call_id);
+      const name = asString(frame.name);
+      if (!callId || !name) return [];
+      return stampAll([{
+        event: 'tool_calls',
+        tool_calls: [{ id: callId, name, args: asRecord(frame.args) }],
+        role: 'assistant',
+      }]);
+    }
+
+    case 'subagent_tool_result': {
+      const callId = asString(frame.call_id);
+      if (!callId) return [];
+      const artifact = frame.artifact;
+      return stampAll([{
+        event: 'tool_call_result',
+        tool_call_id: callId,
+        content: asString(frame.content) ?? '',
+        content_type: 'text',
+        status: frame.ok === false ? 'error' : 'success',
+        role: 'tool',
+        ...(artifact !== undefined ? { artifact } : {}),
+      }]);
+    }
+
+    case 'subagent_status': {
+      const status = asString(frame.status) ?? '';
+      if (!status) return [];
+      const error = asString(frame.error);
+      return stampAll([{
+        event: 'subagent_status',
+        status,
+        ...(error ? { error } : {}),
+      }]);
+    }
+
+    case 'subagent_done': {
+      const status = asString(frame.status) ?? 'completed';
+      const error = asString(frame.error);
+      const events: FrontendEvent[] = [{
+        event: 'subagent_status',
+        status,
+        ...(error ? { error } : {}),
+      }];
+      // 用量走前端已有的 `context_window(token_usage)` 累加器，卡片上的
+      // token 计数因此与主 agent 同一条路径。
+      const tokens = asRecord(frame.tokens);
+      if (asNumber(tokens.input_tokens) !== undefined || asNumber(tokens.output_tokens) !== undefined) {
+        events.push({
+          event: 'context_window',
+          action: 'token_usage',
+          input_tokens: asNumber(tokens.input_tokens) ?? 0,
+          output_tokens: asNumber(tokens.output_tokens) ?? 0,
+        });
+      }
+      return stampAll(events);
+    }
 
     case 'item_started':
     case 'item_updated':
@@ -169,6 +274,34 @@ export function projectFrame(frame: RoostbotFrameWithEvent, hint?: FrameHint): F
   }
 }
 
+/**
+ * 工具结果里的子代理 artifact → 主车道的 `artifact{task}` 事件。
+ *
+ * `spawn_agent` 在 `ToolOutput.artifact` 里带 `{task_id, action:"spawned",
+ * description, prompt, type}`（issue #306）。这条事件与 dsalpa 的 Task 卡
+ * 同形，前端据此建卡并按 `tool_call_id` 把 spawn 调用关联到
+ * `task:<agent_id>`。
+ */
+function taskCardFromArtifact(item: RoostbotItem): FrontendEvent | null {
+  const artifact = asRecord(item.artifact);
+  const taskId = asString(artifact.task_id);
+  if (!taskId) return null;
+  const callId = asString(item.call_id);
+  return {
+    event: 'artifact',
+    artifact_type: 'task',
+    artifact_id: `task:${taskId}`,
+    payload: {
+      task_id: taskId,
+      action: asString(artifact.action) ?? 'spawned',
+      description: asString(artifact.description) ?? '',
+      prompt: asString(artifact.prompt) ?? '',
+      type: asString(artifact.type) ?? 'general-purpose',
+    },
+    ...(callId ? { tool_call_id: callId } : {}),
+  } as unknown as FrontendEvent;
+}
+
 /** `turn_completed.status` → dsalpha 的 `finish_reason` 词汇。 */
 function finishReasonFor(status: string): string {
   switch (status) {
@@ -207,8 +340,14 @@ function projectItem(frame: RoostbotFrameWithEvent, notification: string): Front
     case 'tool_call':
       // started 必发；completed 只在带参数时再发一次（handler 按 id upsert，幂等）。
       return open || item.args !== undefined ? toolCalls(item) : [];
-    case 'tool_result':
-      return open ? [] : toolResult(item);
+    case 'tool_result': {
+      if (open) return [];
+      // `spawn_agent` 的结果带 `{task_id, action:"spawned"}` artifact：除了
+      // 工具结果本身，再补一张主车道的任务卡，并把 toolCallId 关联到
+      // `task:<agent_id>`（issue #306）。
+      const taskCard = taskCardFromArtifact(item);
+      return taskCard ? [taskCard, ...toolResult(item)] : toolResult(item);
+    }
     case 'approval_request': {
       const decision = item.decision;
       // 已作答的不再发：答案由随后的 tool_call_result 落定，重复发会把卡片拨回
@@ -228,8 +367,25 @@ function projectItem(frame: RoostbotFrameWithEvent, notification: string): Front
       return [todoUpdate(item)];
     case 'command_output':
       return open ? [] : [commandOutput(item)];
-    case 'sub_agent_result':
-      return open ? [] : [workflowStatus(item)];
+    case 'sub_agent_result': {
+      if (open) return [];
+      // 终态确认：卡片已经由实时 `subagent_*` 或历史 artifact 建好，这里
+      // 只补一次状态（幂等），不重复画内容。旧 item 没有 `agent_id` 时用
+      // 子线程 id 兜底（任务接口两种 id 都认）。
+      const events = [workflowStatus(item)];
+      const status = asString(item.status);
+      const agentId = asString(item.agent_id) || asString(item.child_thread_id);
+      if (status && agentId) {
+        const summary = asString(item.summary);
+        events.push({
+          event: 'subagent_status',
+          status,
+          agent: `task:${agentId}`,
+          ...(status !== 'completed' && summary ? { error: summary } : {}),
+        });
+      }
+      return events;
+    }
     case 'artifact': {
       // 图表标注（`chart_annotation`）靠这条实时事件增删：列表接口只负责
       // 打开页面时的全量对齐。`todo_update` / `command_output` 已有自己的通道，

@@ -341,3 +341,84 @@ describe('user message images', () => {
     expect(event.metadata).toBeUndefined();
   });
 });
+
+describe('subagent live cards (issue #306)', () => {
+  const AGENT = 'task:sa-1a2b3c4d';
+
+  it('opens a task card and marks it running before any content', () => {
+    const events = projectFrame(frame(30, 'subagent_started', {
+      agent: AGENT,
+      agent_id: 'sa-1a2b3c4d',
+      child_thread_id: '33333333-3333-7333-8333-333333333333',
+      parent_run_id: RUN_ID,
+      role: 'research',
+      title: '查估值',
+    }));
+    // The card is built on the main lane; the status routes to the task lane.
+    expect(events[0]).toMatchObject({
+      event: 'artifact',
+      artifact_type: 'task',
+      payload: { task_id: 'sa-1a2b3c4d', action: 'spawned', type: 'research' },
+    });
+    expect(events[0].agent).toBeUndefined();
+    expect(events[1]).toMatchObject({ event: 'subagent_status', status: 'running', agent: AGENT });
+  });
+
+  it('routes messages and tools to the task lane', () => {
+    const text = projectFrame(frame(31, 'subagent_message', {
+      agent: AGENT, agent_id: 'sa-1a2b3c4d', parent_run_id: RUN_ID,
+      kind: 'agent_message', delta: 'PE 24x',
+    }))[0];
+    expect(text).toMatchObject({ event: 'message_chunk', content: 'PE 24x', agent: AGENT });
+
+    const call = projectFrame(frame(32, 'subagent_tool_call', {
+      agent: AGENT, agent_id: 'sa-1a2b3c4d', parent_run_id: RUN_ID,
+      call_id: 'c1', name: 'read_file', args: { path: 'a.md' },
+    }))[0];
+    expect(call).toMatchObject({
+      event: 'tool_calls',
+      agent: AGENT,
+      tool_calls: [{ id: 'c1', name: 'read_file', args: { path: 'a.md' } }],
+    });
+
+    const result = projectFrame(frame(33, 'subagent_tool_result', {
+      agent: AGENT, agent_id: 'sa-1a2b3c4d', parent_run_id: RUN_ID,
+      call_id: 'c1', ok: false, content: 'boom',
+    }))[0];
+    expect(result).toMatchObject({
+      event: 'tool_call_result', tool_call_id: 'c1', status: 'error', agent: AGENT,
+    });
+  });
+
+  it('settles the card and carries token totals', () => {
+    const events = projectFrame(frame(34, 'subagent_done', {
+      agent: AGENT, agent_id: 'sa-1a2b3c4d', parent_run_id: RUN_ID,
+      status: 'completed', tokens: { input_tokens: 10, output_tokens: 4 },
+    }));
+    expect(events.map((e) => e.event)).toEqual(['subagent_status', 'context_window']);
+    expect(events[0]).toMatchObject({ status: 'completed', agent: AGENT });
+    expect(events[1]).toMatchObject({
+      action: 'token_usage', input_tokens: 10, output_tokens: 4, agent: AGENT,
+    });
+  });
+
+  it('rebuilds the card from the spawn tool result artifact', () => {
+    const events = projectFrame(frame(35, 'item_completed', {
+      item: item('tool_result', {
+        call_id: 'spawn-1',
+        ok: true,
+        preview: '已派生 sa-1a2b3c4d',
+        artifact: {
+          task_id: 'sa-1a2b3c4d', action: 'spawned',
+          description: '查估值', prompt: '查估值', type: 'research',
+        },
+      }),
+    }));
+    expect(events[0]).toMatchObject({
+      event: 'artifact',
+      artifact_type: 'task',
+      tool_call_id: 'spawn-1',
+      payload: { task_id: 'sa-1a2b3c4d', action: 'spawned' },
+    });
+  });
+});

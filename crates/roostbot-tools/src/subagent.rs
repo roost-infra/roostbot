@@ -118,6 +118,10 @@ impl Tool for SpawnAgent {
             return Err(ToolError::InvalidArgs("message 不能为空".to_owned()));
         }
 
+        // issue #306：卡片需要标题 / 角色；artifact 走 `ToolOutput`，不进模型
+        // 看到的 content。
+        let task = parsed.message.clone();
+        let role = parsed.agent_type.clone();
         let mut spec = SubAgentSpec::new(parsed.message).with_fork_context(parsed.fork_context);
         if let Some(role) = parsed.agent_type {
             spec = spec.with_role(role);
@@ -139,7 +143,15 @@ impl Tool for SpawnAgent {
             .to_string(),
             preview: format!("已派生 {}", handle.id),
             events: Vec::new(),
-            artifact: None,
+            // 和 dsalpha 的 Task artifact 同形：前端据此把 `spawn_agent` 的
+            // toolCallId 关联到 `task:<agent_id>` 卡片（issue #306）。
+            artifact: Some(json!({
+                "task_id": handle.id,
+                "action": "spawned",
+                "description": task.clone(),
+                "prompt": task,
+                "type": role.unwrap_or_else(|| "general-purpose".to_owned()),
+            })),
         })
     }
 }

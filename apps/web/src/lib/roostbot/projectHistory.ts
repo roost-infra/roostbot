@@ -131,6 +131,27 @@ function groupByTurn(items: RoostbotItem[]): RoostbotItem[][] {
   return turns;
 }
 
+/** 工具结果里的子代理 artifact → 主车道的 `artifact{task}` 事件。 */
+function taskCardFromArtifact(item: RoostbotItem): FrontendEvent | null {
+  const artifact = asRecord(item.artifact);
+  const taskId = asString(artifact.task_id);
+  if (!taskId) return null;
+  const callId = asString(item.call_id);
+  return {
+    event: 'artifact',
+    artifact_type: 'task',
+    artifact_id: `task:${taskId}`,
+    payload: {
+      task_id: taskId,
+      action: asString(artifact.action) ?? 'spawned',
+      description: asString(artifact.description) ?? '',
+      prompt: asString(artifact.prompt) ?? '',
+      type: asString(artifact.type) ?? 'general-purpose',
+    },
+    ...(callId ? { tool_call_id: callId } : {}),
+  } as unknown as FrontendEvent;
+}
+
 /** 一条 item → 与实时投影同形状的事件。 */
 function projectItem(item: RoostbotItem): FrontendEvent[] {
   switch (itemType(item)) {
@@ -148,8 +169,11 @@ function projectItem(item: RoostbotItem): FrontendEvent[] {
     }
     case 'tool_call':
       return toolCalls(item);
-    case 'tool_result':
-      return toolResult(item);
+    case 'tool_result': {
+      // 刷新恢复：spawn_agent 的 artifact 重建任务卡（与实时投影同一形状）。
+      const task = taskCardFromArtifact(item);
+      return task ? [task, ...toolResult(item)] : toolResult(item);
+    }
     case 'user_message':
       // 与实时投影同一形状：`userMessage` 把 item 的 `images` 透传成
       // `metadata.attachments`，刷新后气泡下方的截图由历史处理器恢复。
@@ -166,8 +190,21 @@ function projectItem(item: RoostbotItem): FrontendEvent[] {
       return [todoUpdate(item)];
     case 'command_output':
       return [commandOutput(item)];
-    case 'sub_agent_result':
-      return [workflowStatus(item)];
+    case 'sub_agent_result': {
+      const events = [workflowStatus(item)];
+      const status = asString(item.status);
+      const agentId = asString(item.agent_id) || asString(item.child_thread_id);
+      if (status && agentId) {
+        const summary = asString(item.summary);
+        events.push({
+          event: 'subagent_status',
+          status,
+          agent: `task:${agentId}`,
+          ...(status !== 'completed' && summary ? { error: summary } : {}),
+        });
+      }
+      return events;
+    }
     case 'artifact': {
       // 制品（`chart_annotation` / `html_widget` / `preview_url` …）是后端落库的
       // `ItemKind::Artifact`。回放必须把它们还原成 `artifact` 事件，否则刷新后

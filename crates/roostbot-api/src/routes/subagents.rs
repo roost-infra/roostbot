@@ -46,6 +46,10 @@ pub const ROUTES: &[Route] = &[
     route(Method::GET, "/api/v1/subagents/{name}/turns", || {
         get(list_turns)
     }),
+    // issue #306：刷新恢复。按父线程列子代理（含登记表的最近状态）。
+    route(Method::GET, "/api/v1/threads/{thread_id}/subagents", || {
+        get(list_thread_subagents)
+    }),
     route(Method::PUT, "/api/v1/subagents/{name}", || {
         put(update_subagent)
     }),
@@ -248,6 +252,46 @@ pub async fn list_subagents(
     // 行里的 role/status/created_at 只有登记表有（线程没有这几列）：每行补一次
     // `by_thread`。列表上限 50，且没有"按线程 id 批量取登记行"的存储接口；
     // 老线程（批次 9a 没有登记行）会拿到 None，那几个字段就是 null。
+    let mut subagents = Vec::with_capacity(children.len());
+    for thread in &children {
+        let record = state.stores.subagent.by_thread(thread.id).await?;
+        subagents.push(subagent_view(thread, record.as_ref()));
+    }
+    let mut body = subagents_shell(&state);
+    body["subagents"] = Value::Array(subagents);
+    body["next_cursor"] = Value::Null;
+    Ok(Json(body))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ThreadSubagentsQuery {
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `GET /api/v1/threads/{thread_id}/subagents`（issue #306）
+///
+/// 刷新恢复用：父线程打开时一次拿到它派生过的全部子代理与登记表里的最近
+/// 状态，前端据此重建卡片，不必逐个子代理点开再查。归属过滤在存储层
+/// （`list_children` 带 `user_id`），别人的线程只会得到空列表。
+pub async fn list_thread_subagents(
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath(thread_id): AxumPath<String>,
+    Query(query): Query<ThreadSubagentsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let parent = thread_id
+        .parse::<ThreadId>()
+        .map_err(|_| ApiError::BadRequest("thread_id 不是合法 UUID".to_owned()))?;
+    let children = state
+        .stores
+        .thread
+        .list_children(
+            &principal.user_id,
+            Some(parent),
+            normalize_limit(query.limit),
+        )
+        .await?;
     let mut subagents = Vec::with_capacity(children.len());
     for thread in &children {
         let record = state.stores.subagent.by_thread(thread.id).await?;
@@ -724,6 +768,40 @@ mod tests {
             .expect("读线程")
             .expect("线程存在")
             .updated_at
+    }
+
+    /// issue #306：刷新恢复接口按父线程列出子代理与登记表最近状态。
+    #[tokio::test]
+    async fn list_thread_subagents_returns_children_with_status() {
+        let state = state();
+        let (child, _name) = seed_subagent(&state, USER, Some(SubAgentStatus::Completed)).await;
+        let parent = state
+            .stores
+            .thread
+            .load_thread(child)
+            .await
+            .expect("读子线程")
+            .expect("子线程存在")
+            .parent_thread_id
+            .expect("有父线程");
+        let app = crate::router::router(state.clone());
+
+        let (status, body) = caller(
+            app,
+            Method::GET,
+            &format!("/api/v1/threads/{parent}/subagents"),
+            Some("alice"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        let rows = body["subagents"].as_array().expect("subagents 数组");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["thread_id"], json!(child.to_string()));
+        assert_eq!(rows[0]["parent_thread_id"], json!(parent.to_string()));
+        assert_eq!(rows[0]["status"], json!("completed"));
+        assert_eq!(rows[0]["role"], json!("research"));
+        assert!(body.get("next_cursor").is_some());
     }
 
     /// 1) PUT 编辑 description / persona / model，并返回 dsalpha 的视图字段。

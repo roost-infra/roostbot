@@ -136,6 +136,11 @@ pub enum ItemKind {
     SubAgentResult {
         /// 子代理线程 id（父线程据此跳转 / 关联）。
         child_thread_id: ThreadId,
+        /// 短名字（`sa-xxxxxxxx`），前端卡片按 `task:<agent_id>` 建键。
+        ///
+        /// 旧 item 没有这个字段（`serde(default)`）：读路径回落到线程 id。
+        #[serde(default)]
+        agent_id: String,
         /// 终态：`completed` / `failed` / `cancelled`。
         status: String,
         /// 最后一次 agent_message 的文本（没有正文时为空串）。
@@ -776,6 +781,7 @@ mod tests {
         let child = ThreadId::now();
         let done = ItemKind::SubAgentResult {
             child_thread_id: child,
+            agent_id: "sa-1a2b3c4d".into(),
             status: "completed".into(),
             summary: "PE 24x".into(),
         };

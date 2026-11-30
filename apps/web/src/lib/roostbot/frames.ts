@@ -81,6 +81,12 @@ export type RoostbotNotificationType =
   | 'item_updated'
   | 'item_completed'
   | 'inbox_spliced'
+  | 'subagent_started'
+  | 'subagent_tool_call'
+  | 'subagent_tool_result'
+  | 'subagent_message'
+  | 'subagent_status'
+  | 'subagent_done'
   | 'turn_completed';
 
 /**

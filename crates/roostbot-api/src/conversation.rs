@@ -110,6 +110,14 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::WorkflowCompleted { .. }
         | Notification::WorkflowFailed { .. }
         | Notification::WorkflowCancelled { .. }
+        // issue #306：父回合里的子代理转发帧是传输层事实，由子线程自己的
+        // items 落库；父线程只落 `sub_agent_result` 终态。
+        | Notification::SubagentStarted { .. }
+        | Notification::SubagentToolCall { .. }
+        | Notification::SubagentToolResult { .. }
+        | Notification::SubagentMessage { .. }
+        | Notification::SubagentStatus { .. }
+        | Notification::SubagentDone { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
