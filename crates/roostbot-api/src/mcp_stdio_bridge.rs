@@ -85,13 +85,14 @@ impl std::fmt::Debug for SidecarSandbox {
 }
 
 /// 沙箱内 daemon：持有 MCP 子进程的 stdin/stdout，轮询 spool 目录。
-const DAEMON_PY: &str = r#"import json, os, subprocess, sys, time
+const DAEMON_PY: &str = r#"import json, os, queue, subprocess, sys, threading, time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 IN = os.path.join(BASE, "in")
 OUT = os.path.join(BASE, "out")
 SERVER = os.path.join(BASE, "server.json")
 LOG = os.path.join(BASE, "daemon.log")
+STOP = os.path.join(BASE, "stop")
 
 def write_json(path, value):
     tmp = path + ".tmp"
@@ -126,7 +127,53 @@ def run():
         text=True, bufsize=1, cwd=cfg.get("cwd") or BASE, env=env)
     os.makedirs(IN, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
+
+    replies = queue.Queue()
+
+    def read_stdout():
+        try:
+            for line in proc.stdout:
+                replies.put(line)
+        finally:
+            replies.put(None)
+
+    def watchdog():
+        # 控制面替换/放弃这个 daemon 时写 `stop`。主循环可能正卡在 MCP 回复上，
+        # 独立线程保证能退出（并带走子进程）。
+        while True:
+            if os.path.exists(STOP):
+                try: os.kill(proc.pid, 9)
+                except OSError: pass
+                os._exit(0)
+            time.sleep(0.5)
+
+    threading.Thread(target=read_stdout, daemon=True).start()
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    def service_pings():
+        # 等待 MCP 回复期间也要回存活探测：daemon 串行处理业务请求，如果只在
+        # 主循环顶部回 ping，长调用（最长 120s）会被误判成 daemon 已退出。
+        try:
+            names = sorted(n for n in os.listdir(IN) if n.endswith(".json"))
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(IN, name)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    message = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            if message.get("method") != "roostbot/ping":
+                continue
+            write_json(os.path.join(OUT, name),
+                       {"jsonrpc": "2.0", "id": message.get("id"),
+                        "result": {"alive": True, "pid": os.getpid()}})
+            try: os.unlink(path)
+            except OSError: pass
+
     while True:
+        service_pings()
         try:
             names = sorted(n for n in os.listdir(IN) if n.endswith(".json"))
         except OSError:
@@ -140,9 +187,6 @@ def run():
                 try: os.unlink(path)
                 except OSError: pass
                 continue
-            # 控制面的存活探测：只证明 daemon 还在消费 spool，不转发给 MCP 子进程。
-            # 用 ping 而不是标记文件，异常终止（SIGKILL）后不会留下"看起来还活"的
-            # 残留；也不依赖 /proc 或 kill 命令。
             if message.get("method") == "roostbot/ping":
                 write_json(os.path.join(OUT, name),
                            {"jsonrpc": "2.0", "id": message.get("id"),
@@ -167,8 +211,12 @@ def run():
             reply = None
             deadline = time.time() + 120
             while time.time() < deadline:
-                line = proc.stdout.readline()
-                if not line:
+                service_pings()
+                try:
+                    line = replies.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if line is None:
                     reply = error_reply(request_id, "stdio server exited")
                     break
                 try:
@@ -210,8 +258,7 @@ if __name__ == "__main__":
     elif len(sys.argv) > 1 and sys.argv[1] == "run":
         run()
     else:
-        raise SystemExit("usage: daemon.py start|run")
-"#;
+        raise SystemExit("usage: daemon.py start|run")"#;
 
 /// 一个跑在沙箱里的 stdio MCP 桥。
 pub struct SandboxStdioBridge {
@@ -309,9 +356,25 @@ impl SandboxStdioBridge {
     /// daemon 还活着吗（能消费 spool 请求）。
     ///
     /// 用 ping 而不是标记文件：daemon 被异常终止（SIGKILL）时不会留下"看起来
-    /// 还活"的残留，缓存命中时据此决定是否替换。
+    /// 还活"的残留，缓存命中时据此决定是否替换。daemon 在等 MCP 回复的长调用
+    /// 期间也会服务 ping（见 `service_pings`），不会把"忙"误判成"已退出"。
     pub async fn is_alive(&self) -> bool {
         self.ping(DAEMON_PING_TIMEOUT).await
+    }
+
+    /// 让 daemon 主动退出（`stop` 由独立 watchdog 线程处理，不依赖主循环）。
+    ///
+    /// 用于替换失效缓存、以及启动就绪超时后的清理：避免留下一个没人用的
+    /// daemon 和它的 MCP 子进程。
+    async fn request_stop(&self) {
+        let _ = self
+            .exec
+            .write_file(
+                &format!("{}/stop", self.base),
+                "1",
+                &SandboxPolicy::DangerFullAccess,
+            )
+            .await;
     }
 
     /// 发一次 `roostbot/ping`（daemon 直接回，不经过 MCP 子进程）。
@@ -663,6 +726,16 @@ impl StdioBridgeManager {
         if let Some(bridge) = self.reusable(&map_key).await {
             return Ok(bridge);
         }
+        // 缓存里可能躺着一条失效的桥：先让它的 daemon 退出（`stop` 由独立
+        // watchdog 线程处理，不依赖主循环），再从缓存里移除。
+        let stale = self
+            .bridges
+            .lock()
+            .ok()
+            .and_then(|bridges| bridges.get(&map_key).cloned());
+        if let Some(stale) = &stale {
+            stale.request_stop().await;
+        }
         if let Ok(mut bridges) = self.bridges.lock() {
             bridges.remove(&map_key);
         }
@@ -670,6 +743,7 @@ impl StdioBridgeManager {
         // 在释放启动锁之前确认 daemon 已经能消费请求：否则并发回合会看到"缓存
         // 里有桥但 is_alive=false"，再起一个 daemon（旧 daemon 不会被停掉）。
         if !bridge.wait_ready(DAEMON_READY_TIMEOUT).await {
+            bridge.request_stop().await;
             return Err(BridgeError::Exec(format!(
                 "sandbox stdio daemon 在 {DAEMON_READY_TIMEOUT:?} 内未就绪（ping 超时）"
             )));
@@ -892,7 +966,11 @@ for line in sys.stdin:
     elif method == "tools/list":
         send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}})
     elif method == "tools/call":
-        name = (message.get("params") or {}).get("name")
+        params = message.get("params") or {}
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        if name == "slow":
+            time.sleep(float(arguments.get("seconds", 1)))
         send({"jsonrpc": "2.0", "id": request_id,
               "result": {"content": [{"type": "text", "text": "ok"}]}})
         if name == "die":
@@ -1131,5 +1209,44 @@ for line in sys.stdin:
             1,
             "同一 key 的并发冷启动只能起一个 daemon"
         );
+    }
+
+    /// daemon 串行处理业务请求，但在等 MCP 长调用回复期间也必须回 ping；
+    /// 否则"忙"会被误判成"已退出"，健康的桥会被替换掉。
+    #[tokio::test]
+    async fn busy_daemon_answers_pings_during_a_long_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake_two.py");
+        std::fs::write(&script, fake_two_tools()).expect("write fake server");
+        let args = vec![script.to_string_lossy().into_owned()];
+        let sandbox = local_sandbox(dir.path());
+        let manager = StdioBridgeManager::new();
+        let bridge = manager
+            .get_or_start(
+                &sandbox,
+                "demo/process:shared",
+                "python3",
+                &args,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("启动");
+        bridge
+            .tools_list(Duration::from_secs(5))
+            .await
+            .expect("tools/list");
+
+        let caller = Arc::clone(&bridge);
+        let call = tokio::spawn(async move {
+            caller
+                .call_tool("slow", json!({"seconds": 2}), Duration::from_secs(10))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            bridge.is_alive().await,
+            "长调用进行中 daemon 仍必须回应 ping（不能把忙误判为死）"
+        );
+        assert!(call.await.expect("join").is_ok(), "慢调用最终要回包");
     }
 }
