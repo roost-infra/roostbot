@@ -31,7 +31,7 @@
 use roostbot_core::{BotId, RunId, ThreadId, TurnId};
 use roostbot_protocol::item::{Item, ItemId, ItemKind, ItemStatus, ThreadSettings};
 use roostbot_protocol::{Thread, Turn, TurnStatus};
-use roostbot_store::ThreadEventKind;
+use roostbot_store::{ThreadEvent, ThreadEventKind};
 use roostbot_telemetry::RunSource;
 use serde_json::Value;
 use uuid::Uuid;
@@ -534,13 +534,17 @@ pub async fn start_turn_with_source(
             Err(err) => return Err(err.into()),
         },
     }
-    // 赢下并发准入后才落设置：输掉 409 的请求不该改线程的设置。
+    // 赢下线程的并发准入（`begin_run`）后才落设置：输掉 409 的请求不该改线程。
     // 只有"线程自己的模型"才落库：bot 带的模型属于身份，见上面的 thread_model。
     // 线程缺省的 per-model profile 值与模型一起落库：PG 的 `create` 不写 settings，
     // 真正的写入在这一步；预创建线程的首条消息也靠这一步补齐。
     //
     // 整对象覆盖必须**保留已有字段**（T8b 的 `skills_hash`）：一次模型写入
     // 不能把技能清单簿记抹掉，否则下一回合会重复追加一条 system。
+    //
+    // `turn_id` 在这里先生成：下面的设置写入失败时要收尾**这一次** run，
+    // 而 `TurnStarted` 还没落库（items.turn_id 没有外键，先写系统 item 合法）。
+    let turn_id = TurnId::now();
     let model_changed = thread_model.is_some() && current.as_deref() != Some(selected.as_str());
     if model_changed || seed_effort.is_some() || seed_fast.is_some() {
         let mut settings = stored_thread
@@ -556,11 +560,33 @@ pub async fn start_turn_with_source(
         if settings.fast_mode.is_none() {
             settings.fast_mode = seed_fast;
         }
-        state
-            .stores
-            .thread
-            .set_settings(thread_id, settings)
-            .await?;
+        if let Err(err) = state.stores.thread.set_settings(thread_id, settings).await {
+            // `begin_run` 已经占住线程的 running 槽位：写入失败必须先把这一次
+            // run 收口，否则同一线程的后续发送会一直 409，直到租约清扫。
+            // 只结束这一个 run，不影响其它回合。
+            if let Err(cleanup) = state
+                .stores
+                .thread
+                .append(
+                    thread_id,
+                    ThreadEvent::TurnFinished {
+                        run_id,
+                        turn_id,
+                        status: TurnStatus::Failed,
+                        usage: None,
+                    },
+                )
+                .await
+            {
+                tracing::warn!(
+                    %thread_id,
+                    %run_id,
+                    error = %cleanup,
+                    "回合设置写入失败后收尾 run 也失败"
+                );
+            }
+            return Err(err.into());
+        }
     }
 
     state.admission.try_acquire_turn(run_id).map_err(|err| {
@@ -570,9 +596,7 @@ pub async fn start_turn_with_source(
 
     // T8b：会话级 system / 技能清单必须在**本轮 user item 之前**落库。
     // item 的写入顺序就是历史顺序：放后面会让下一轮投影把清单更新挪到 user
-    // 之后，"第 N 回合以上一回合为前缀"就断了。turn_id 提前生成（items.turn_id
-    // 没有外键，先写系统 item 合法）。
-    let turn_id = TurnId::now();
+    // 之后，"第 N 回合以上一回合为前缀"就断了。
     // 返回值 = 本回合可用技能名（issue #92）：读触发中间件据此过滤"未知技能名"。
     // `None`（清单没算出来）时不装中间件，不记录任何读触发。
     let known_skills =

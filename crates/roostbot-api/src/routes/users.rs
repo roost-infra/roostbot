@@ -769,10 +769,20 @@ fn validate_other_preference(value: &Value) -> Result<(), ApiError> {
     check_string_list(bag, "starred_models", "other_preference.")?;
     check_typed(
         bag,
-        &["dashboard", "onboarding", "feature_overrides"],
+        &["dashboard", "feature_overrides"],
         "other_preference.",
         "object",
         Value::is_object,
+    )?;
+    // `onboarding` 在读取侧（[`onboarding_completed`]）既认 dsalpha 的布尔
+    // 完成标记，也认带 `gettingStartedDoneAt` / `completedAt` 的对象。校验
+    // 必须与读取侧一致，否则存量的布尔形状在 PUT 时会 400。
+    check_typed(
+        bag,
+        &["onboarding"],
+        "other_preference.",
+        "boolean or object",
+        |value| value.is_boolean() || value.is_object(),
     )?;
     Ok(())
 }
@@ -1249,6 +1259,37 @@ mod preference_tests {
         assert_eq!(stored, json!({}), "被拒的 patch 不能写库");
     }
 
+    /// `other_preference.onboarding` 的布尔形式是读取侧支持的存量形状
+    /// （[`onboarding_completed`]），写入校验不能把它挡掉；对象形式同样保留。
+    #[tokio::test]
+    async fn onboarding_boolean_and_object_forms_round_trip() {
+        let (state, principal) = test_state();
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"other_preference": {"onboarding": true}})),
+        )
+        .await
+        .expect("布尔 onboarding 是读取侧支持的形状");
+        assert_eq!(saved["other_preference"]["onboarding"], true);
+
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({
+                "other_preference": {
+                    "onboarding": {"completedAt": "2026-01-01T00:00:00Z"}
+                }
+            })),
+        )
+        .await
+        .expect("对象 onboarding 仍然合法");
+        assert_eq!(
+            saved["other_preference"]["onboarding"]["completedAt"],
+            "2026-01-01T00:00:00Z"
+        );
+    }
+
     /// #238：`agent_preference` / `other_preference` 的已知键也要有类型。
     #[tokio::test]
     async fn chat_preference_known_keys_are_typed() {
@@ -1278,6 +1319,11 @@ mod preference_tests {
                 json!({"other_preference": {"dashboard": ["x"]}}),
                 "other_preference.dashboard",
                 "object",
+            ),
+            (
+                json!({"other_preference": {"onboarding": "done"}}),
+                "other_preference.onboarding",
+                "boolean or object",
             ),
             (
                 json!({"other_preference": ["x"]}),
