@@ -19,17 +19,17 @@
 //! 改渲染引擎。需要动态数据（身份 / 画像 / 技能）的段才增加一个
 //! [`SegmentRenderer`] 变体——那是新能力，不是"加一段"。
 //!
-//! 渲染顺序是契约（issue #57 / #188 / #190 / #194）：**基础提示 → 记忆规则 →
-//! 引用规则 → 输出规则 → 运行时上下文 → Bot 身份 → 子代理角色 → 投资画像 →
-//! 技能清单**。拼成一条 system
+//! 渲染顺序是契约（issue #57 / #175 / #188 / #190 / #194）：**基础提示 →
+//! 记忆规则 → 引用规则 → 输出规则 → 股票分析工作流 → 运行时上下文 →
+//! Bot 身份 → 子代理角色 → 投资画像 → 技能清单**。拼成一条 system
 //! 是前缀缓存的前提；order 本身也进 [`registry_hash`]，顺序变了就是一次显式的
 //! 版本变化。其中「运行时上下文」是 issue #188 的**动态段**（工作区、时区规则、
 //! 记忆索引、任务目录，见 [`crate::runtime_context`]），静态的「记忆规则」仍在
 //! `prompts/runtime_context.md` 里。
 //!
 //! 角色只影响**哪些段参与拼接**，不改变单个段的字节：`analyst` /
-//! `chief_of_staff` 保持与组件化之前完全相同的输出；`subagent` 用更短的组合；
-//! 未知 role 按 `analyst` 处理，避免新增 role 悄悄丢掉基础段。
+//! `chief_of_staff` 额外带「股票分析工作流」段（issue #175）；`subagent` 用更短
+//! 的组合；未知 role 按 `analyst` 处理，避免新增 role 悄悄丢掉基础段。
 //!
 //! ## 版本与 hash
 //!
@@ -54,7 +54,7 @@ pub const ROLE_SUBAGENT: &str = "subagent";
 ///
 /// 它不直接进模型上下文（否则每次发版都会破缓存），只进 [`registry_hash`]：
 /// 版本变化让"这一份 system 是哪个组合渲染的"可被观测与断言。
-pub const PROMPT_REGISTRY_VERSION: &str = "3";
+pub const PROMPT_REGISTRY_VERSION: &str = "4";
 
 /// 静态段正文：编译期嵌入，运行时不读磁盘。
 ///
@@ -65,11 +65,17 @@ const BASE_TEMPLATE: &str = include_str!("../prompts/base.md");
 const RUNTIME_CONTEXT_TEMPLATE: &str = include_str!("../prompts/runtime_context.md");
 const CITATION_TEMPLATE: &str = include_str!("../prompts/citation.md");
 const OUTPUT_TEMPLATE: &str = include_str!("../prompts/output.md");
+/// 股票分析工作流（issue #175）：持仓 → 历史/新闻 → 行情 → 报告的工具顺序与
+/// 「空数据不编造」纪律。只加这一段，不重写上面四段的基础提示。
+///
+/// 文件以空行开头：静态段原样拼接，`output.md` 以单个换行结尾，靠段首空行
+/// 与上一段隔开（`base.md` / `runtime_context.md` 用段尾空行达到同样效果）。
+const INVESTING_WORKFLOW_TEMPLATE: &str = include_str!("../prompts/investing_workflow.md");
 
 /// 渲染的基础提示（带记忆路径）。等价于"只渲染静态段"。
 ///
-/// 保留这个入口是为了既有调用方与测试：没有 bot / 画像 / 技能时，字节与
-/// 组件化之前完全一致。
+/// 保留这个入口是为了既有调用方与测试：没有 bot / 画像 / 技能时，
+/// 就是全部静态段的拼接（`base.md` 四段 + 股票分析工作流段）。
 #[must_use]
 pub fn base() -> String {
     render_for_role(ROLE_ANALYST, PromptContext::default())
@@ -300,7 +306,7 @@ impl PromptSegment {
 
 /// 段注册表。**顺序就是渲染顺序**，也是契约的一部分。
 ///
-/// 前四段是静态正文（`prompts/*.md`），后三段是动态数据。静态段排在前面：
+/// 前五段是静态正文（`prompts/*.md`），后面是动态数据。静态段排在前面：
 /// 它们逐字节稳定，是前缀缓存最先命中的部分。
 pub const SEGMENTS: &[PromptSegment] = &[
     PromptSegment::template("base", &[], BASE_TEMPLATE),
@@ -311,6 +317,11 @@ pub const SEGMENTS: &[PromptSegment] = &[
         CITATION_TEMPLATE,
     ),
     PromptSegment::template("output", &[], OUTPUT_TEMPLATE),
+    PromptSegment::template(
+        "investing_workflow",
+        &[ROLE_ANALYST, ROLE_CHIEF_OF_STAFF],
+        INVESTING_WORKFLOW_TEMPLATE,
+    ),
     PromptSegment::runtime_context(),
     PromptSegment::bot_identity(),
     PromptSegment::subagent_role(),
@@ -344,8 +355,8 @@ pub fn render_for_role(role: &str, context: PromptContext<'_>) -> String {
 /// `docs/design/prefix-cache.md`）。
 ///
 /// `identity` = 这一轮命中的 bot（`None` = legacy 线程，按 `analyst` 组合且不注入
-/// 身份段，字节与旧行为一致）；`profile` 是 [`crate::investing_profile::render`]
-/// 的输出。任一段缺席都不注入空小节。
+/// 身份段）；`profile` 是 [`crate::investing_profile::render`] 的输出。任一段缺席
+/// 都不注入空小节。
 #[must_use]
 pub fn render_with_profile(
     identity: Option<BotIdentity<'_>>,
@@ -528,9 +539,9 @@ mod tests {
 
     /// 组件化之前的 `base()` 逐字节快照（issue #194 的字节稳定性锚点）。
     ///
-    /// 这是**有意重复**的黄金文本：它不参与渲染，只用来证明拆段没有改变旧前缀。
-    /// 若将来确实要改基础提示，改模板的同时更新这里——那次改动本来就该伴随
-    /// 一次显式的版本/缓存预期变化。
+    /// 这是**有意重复**的黄金文本：它不参与渲染，只用来证明四个旧静态段没有被
+    /// 后来的段改动。issue #175 的「股票分析工作流」是**追加**的第五个静态段，
+    /// 所以这里仍保持旧四段的字节不变，追加关系另有一条测试。
     const LEGACY_BASE: &str = r#"你是 roostbot 的智能体，在一个工作区里替用户做事。
 
 ## 你能做什么
@@ -567,9 +578,59 @@ mod tests {
         }
     }
 
+    /// 旧四段（base / runtime_context / citation / output）仍逐字节等于组件化
+    /// 之前的 `base()`：issue #175 只追加段，不改旧正文。
     #[test]
-    fn base_is_byte_identical_to_the_pre_component_render() {
-        assert_eq!(base(), LEGACY_BASE);
+    fn legacy_static_prefix_is_byte_identical_to_the_pre_component_render() {
+        let legacy = format!(
+            "{}{}{}{}",
+            render_template(BASE_TEMPLATE),
+            render_template(RUNTIME_CONTEXT_TEMPLATE),
+            render_template(CITATION_TEMPLATE),
+            render_template(OUTPUT_TEMPLATE),
+        );
+        assert_eq!(legacy, LEGACY_BASE);
+    }
+
+    /// issue #175：工作流段是追加的第五个静态段，位置在 output 之后、动态段之前。
+    #[test]
+    fn base_appends_the_investing_workflow_after_the_legacy_static_prefix() {
+        assert_eq!(
+            base(),
+            format!("{LEGACY_BASE}{INVESTING_WORKFLOW_TEMPLATE}")
+        );
+    }
+
+    /// issue #175 验收：段里要有「持仓 → 历史/新闻 → 行情 → 报告」的明确工具顺序，
+    /// 以及「空数据不编造 / 工具不可用不是没有」的纪律。
+    #[test]
+    fn investing_workflow_sets_the_tool_order_and_the_no_fabrication_rule() {
+        let text = base();
+        let order = [
+            "portfolio",
+            "workspace_history",
+            "knowledge_search",
+            "news",
+            "web_search",
+            "get_quote",
+            "get_daily_prices",
+            "get_market_overview",
+            "publish_artifact",
+        ];
+        let mut previous = 0;
+        for tool in order {
+            let at = text
+                .find(tool)
+                .unwrap_or_else(|| panic!("工作流必须提到 {tool}: {text}"));
+            assert!(
+                at >= previous,
+                "工具顺序必须是 持仓 → 历史 → 新闻 → 行情 → 报告，{tool} 出现得太早"
+            );
+            previous = at;
+        }
+        assert!(text.contains("空数据不编造"), "{text}");
+        assert!(text.contains("未提供"), "缺失数据要明说: {text}");
+        assert!(text.contains("工具不可用不是"), "{text}");
     }
 
     #[test]
@@ -766,8 +827,16 @@ mod tests {
         );
         assert_ne!(analyst, subagent, "role 必须改变段组合");
         assert!(analyst.contains("## 工作方式"), "analyst 有引用规则");
+        assert!(
+            analyst.contains("## 股票分析工作流"),
+            "analyst 有投资工作流段（issue #175）"
+        );
         assert!(analyst.contains("## 用户投资画像"), "analyst 有投资画像");
         assert!(!subagent.contains("## 工作方式"), "subagent 不带引用规则");
+        assert!(
+            !subagent.contains("## 股票分析工作流"),
+            "subagent 不带投资工作流；角色方法论走 subagent_role 段"
+        );
         assert!(
             !subagent.contains("## 用户投资画像"),
             "subagent 不带投资画像"
@@ -779,9 +848,9 @@ mod tests {
         );
     }
 
-    /// 现有两个 bot role 的字节必须与组件化之前一致（回归 + 前缀缓存）。
+    /// 两个既有 bot role 的静态段组合仍一致（除身份字段），回归 + 前缀缓存。
     #[test]
-    fn existing_roles_keep_the_legacy_bytes() {
+    fn existing_roles_keep_the_same_composition() {
         let profile = "## 用户投资画像\n- 风险偏好：稳健\n";
         let analyst = render_with_profile(
             Some(identity("风控分析师", "analyst", "先问仓位")),
@@ -843,6 +912,7 @@ mod tests {
                 "runtime_context",
                 "citation",
                 "output",
+                "investing_workflow",
                 "runtime_context_data",
                 "bot_identity",
                 "subagent_role",
@@ -903,7 +973,7 @@ mod tests {
                 .iter()
                 .all(|segment| !segment.id.is_empty() && !segment.fingerprint().is_empty())
         );
-        assert_eq!(PROMPT_REGISTRY_VERSION, "3");
+        assert_eq!(PROMPT_REGISTRY_VERSION, "4");
     }
 
     /// 模板替换只认三个路径占位符；所有嵌入模板都必须被完整替换。
@@ -916,6 +986,7 @@ mod tests {
             RUNTIME_CONTEXT_TEMPLATE,
             CITATION_TEMPLATE,
             OUTPUT_TEMPLATE,
+            INVESTING_WORKFLOW_TEMPLATE,
         ] {
             assert!(
                 !render_template(template).contains("{{"),
