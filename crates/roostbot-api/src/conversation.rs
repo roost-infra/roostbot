@@ -102,6 +102,14 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::Heartbeat { .. }
         // issue #187：降级是回合内的事件，不是历史 item（与 `retry` 同口径）。
         | Notification::ModelFallback { .. }
+        // issue #180：workflow 进度帧只走 SSE，不是线程 item。
+        | Notification::WorkflowStarted { .. }
+        | Notification::WorkflowStepStarted { .. }
+        | Notification::WorkflowStepDone { .. }
+        | Notification::WorkflowLog { .. }
+        | Notification::WorkflowCompleted { .. }
+        | Notification::WorkflowFailed { .. }
+        | Notification::WorkflowCancelled { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -1346,6 +1354,15 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             registry,
             subagents,
             &crate::subagent_roles::describe_for_tool(),
+        );
+        // Workflow 工具（issue #180）：定义 CRUD + 运行。owner 在装配时绑定
+        // （`ToolCtx` 只有线程/回合）；运行只入队，不阻塞本回合。
+        let registry = roostbot_tools::with_workflow_tools(
+            registry,
+            Arc::new(crate::workflow_service::StoreWorkflowCatalog::new(
+                state.clone(),
+            )),
+            &research_user,
         );
         // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
         let registry =

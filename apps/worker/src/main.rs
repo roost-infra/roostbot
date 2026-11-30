@@ -71,6 +71,9 @@ const COMMAND_JOB_WATCH_INTERVAL: TimeDelta = TimeDelta::seconds(5);
 /// P2.2 阶段 2：工作区跨电脑迁移。端点只接单，搬运在这里。
 const WORKSPACE_MOVE_JOB: &str = roostbot_api::workspace_move::JOB_KIND;
 
+/// Workflow run（#180）：API 只落账本 + 入队，DAG 由 worker 执行。
+const WORKFLOW_RUN_JOB: &str = roostbot_api::workflow_service::WORKFLOW_RUN_JOB;
+
 /// 线程定时唤醒到期认领：每 5 秒扫一次（与自动化清扫同频）。
 const WAKEUP_SWEEP_JOB: &str = "wakeup_sweep";
 const WAKEUP_SWEEP_INTERVAL: TimeDelta = TimeDelta::seconds(5);
@@ -491,6 +494,7 @@ async fn process_job(
         COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
         WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
         WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
+        WORKFLOW_RUN_JOB => run_workflow_run(state, &job.payload).await,
         RUN_REAPER_JOB => run_run_reaper(state, pool).await,
         RUN_WAKER_JOB => run_run_waker(state, pool, worker_id).await,
         SANDBOX_USAGE_REPORT_JOB => run_sandbox_usage_report(state, pool).await,
@@ -520,6 +524,12 @@ async fn run_workspace_move(state: &AppState, payload: &serde_json::Value) -> Re
         .parse()
         .map_err(|_| format!("move_id 不是合法 UUID: {raw}"))?;
     roostbot_api::workspace_move::run(state, move_id).await
+}
+
+/// 消费一条 workflow run：真正的 DAG 执行在 [`roostbot_api::workflow_runner`]。
+async fn run_workflow_run(state: &AppState, payload: &serde_json::Value) -> Result<(), String> {
+    let run_id = roostbot_api::workflow_runner::run_id_from_payload(payload)?;
+    roostbot_api::workflow_runner::run(state, run_id).await
 }
 
 /// 清扫过期审批，并把下一次清扫排进 `jobs` 表（30 秒后）。

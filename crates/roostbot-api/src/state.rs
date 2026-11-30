@@ -19,15 +19,15 @@ use roostbot_store::{
     MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore,
     MemoryOrderStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
     MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore,
-    MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore,
-    OrderStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotMarketStore, PgBotStore,
-    PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore,
-    PgInboxStore, PgInsightStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore,
-    PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore, PgSkillStore, PgSubAgentStore,
-    PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore, PgUserStore,
-    PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
-    SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserMcpStore, UserStore,
-    WorkspaceFilesStore, WorkspaceStore,
+    MemoryUserMcpStore, MemoryUserStore, MemoryWorkflowStore, MemoryWorkspaceFilesStore,
+    MemoryWorkspaceStore, OrderStore, PgApprovalStore, PgArtifactStore, PgAutomationStore,
+    PgBotMarketStore, PgBotStore, PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore,
+    PgDesktopSessionStore, PgInboxStore, PgInsightStore, PgIntegrationStore, PgMarketStore,
+    PgMcpSnapshotStore, PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore,
+    PgUserStore, PgWorkflowStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
+    ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore,
+    UserMcpStore, UserStore, WorkflowStore, WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
@@ -137,6 +137,8 @@ pub struct Stores {
     pub inbox: Arc<dyn InboxStore>,
     /// 每日市场洞察（#202）：按用户缓存当日生成结果，幂等键在唯一索引上。
     pub insight: Arc<dyn InsightStore>,
+    /// Workflow 定义与运行账本（#180）。内置定义不在这里，见 `roostbot_workflow::builtin`。
+    pub workflow: Arc<dyn WorkflowStore>,
 }
 
 impl Stores {
@@ -178,6 +180,7 @@ impl Stores {
                 subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
                 insight: Arc::new(PgInsightStore::new(pool.clone())),
+                workflow: Arc::new(PgWorkflowStore::new(pool.clone())),
             },
             _ => Self {
                 thread: Arc::new(MemoryThreadStore::new()),
@@ -208,6 +211,7 @@ impl Stores {
                 subagent: Arc::new(MemorySubAgentStore::new()),
                 inbox: Arc::new(MemoryInboxStore::new()),
                 insight: Arc::new(MemoryInsightStore::new()),
+                workflow: Arc::new(MemoryWorkflowStore::new()),
             },
         }
     }

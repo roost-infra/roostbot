@@ -126,6 +126,8 @@ pub mod tool_results;
 pub mod tool_surface;
 pub mod turn;
 pub mod vault;
+pub mod workflow_runner;
+pub mod workflow_service;
 pub mod workspace_backup;
 pub mod workspace_copy;
 pub mod workspace_move;

@@ -56,6 +56,7 @@ pub mod threads;
 pub mod user_center;
 pub mod users;
 pub mod wechat;
+pub mod workflows;
 pub mod workspace_moves;
 pub mod workspace_ops;
 pub mod workspace_tool_surface;

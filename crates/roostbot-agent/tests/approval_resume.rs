@@ -142,6 +142,13 @@ fn persistable(notification: &Notification) -> Option<Item> {
         | Notification::Retry { .. }
         // issue #187：降级是回合内的事件，不进 items（与 `retry` 同口径）。
         | Notification::ModelFallback { .. }
+        | Notification::WorkflowStarted { .. }
+        | Notification::WorkflowStepStarted { .. }
+        | Notification::WorkflowStepDone { .. }
+        | Notification::WorkflowLog { .. }
+        | Notification::WorkflowCompleted { .. }
+        | Notification::WorkflowFailed { .. }
+        | Notification::WorkflowCancelled { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }

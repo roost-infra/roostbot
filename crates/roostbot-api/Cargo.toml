@@ -25,6 +25,8 @@ roostbot-frame = { workspace = true }
 roostbot-frame-redis = { workspace = true }
 roostbot-frame-nats = { workspace = true }
 roostbot-store = { workspace = true }
+# Workflow 定义 / 校验 / DAG 引擎（#180，native-first）。
+roostbot-workflow = { workspace = true }
 roostbot-wire = { workspace = true }
 roostbot-db = { workspace = true }
 roostbot-providers = { workspace = true }

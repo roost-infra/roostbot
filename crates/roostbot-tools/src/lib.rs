@@ -22,6 +22,7 @@ pub mod skills;
 pub mod subagent;
 pub mod tool_args;
 pub mod widget;
+pub mod workflow;
 
 pub use agent::{
     AgentToolDeps, AgentToolError, AgentToolFamily, AgentToolGates, ArtifactService, DISABLED_ENV,
@@ -98,6 +99,12 @@ pub use widget::{
     MAX_WIDGET_DATA_BYTES, MAX_WIDGET_HTML_BYTES, PREVIEW_URL_ARTIFACT, PreviewService, PreviewUrl,
     SHOW_WIDGET_TOOL, ShowWidget, ShowWidgetArgs, WIDGET_TOOL_NAMES, WidgetToolDeps,
     with_widget_tools,
+};
+pub use workflow::{
+    CREATE_WORKFLOW_TOOL, CreateWorkflow, CreateWorkflowArgs, DELETE_WORKFLOW_TOOL, DeleteWorkflow,
+    DeleteWorkflowArgs, LIST_WORKFLOWS_TOOL, ListWorkflows, ListWorkflowsArgs, RUN_WORKFLOW_TOOL,
+    RunWorkflow, RunWorkflowArgs, UPDATE_WORKFLOW_TOOL, UpdateWorkflow, UpdateWorkflowArgs,
+    with_workflow_tools,
 };
 
 use std::sync::Arc;

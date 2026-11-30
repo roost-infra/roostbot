@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 roostbot-agent = { workspace = true }
 roostbot-core = { workspace = true }
+# Workflow 工具只依赖定义/目录 trait（#180）。
+roostbot-workflow = { workspace = true }
 # `run_command` 只认 ExecServer（机器内怎么执行），不认 provider（机器从哪来）。
 roostbot-exec = { workspace = true }
 roostbot-policy = { workspace = true }
