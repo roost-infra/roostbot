@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { apiErrorCoded, apiErrorStatus } from '@/api/errors';
+import { useAuth } from '@/contexts/AuthContext';
 import { useUser } from '@/hooks/useUser';
 import { getRoostBilling, type RoostBilling } from '@/lib/roostBilling';
 import { authHeaders } from '@/lib/authToken';
@@ -122,35 +123,53 @@ function annualPrice(monthlyCents: number): number {
 export function PlanPanel() {
   const { i18n } = useTranslation();
   const { user } = useUser();
+  // The billing read is per signed-in identity: Console resolves the wallet and
+  // org from the caller's bearer, so a response from a previous session must
+  // never repaint the page (a cross-tab sign-out keeps /settings mounted).
+  const { userId } = useAuth();
   const zh = i18n.language.startsWith('zh');
   const [billing, setBilling] = useState<RoostBilling | null>(null);
   const [consoleState, setConsoleState] = useState<ConsoleState>('loading');
   const [cycle, setCycle] = useState<BillingCycle>('monthly');
   const [checkout, setCheckout] = useState<CheckoutState | null>(null);
   const [paying, setPaying] = useState<string | null>(null);
+  // Bumped whenever the identity changes; an answer that started under an older
+  // value is dropped instead of setting state for the departed identity.
+  const billingEpoch = useRef(0);
 
   const refreshBilling = async () => {
+    const epoch = billingEpoch.current;
     try {
-      setBilling(await getRoostBilling());
+      const next = await getRoostBilling();
+      if (epoch !== billingEpoch.current) return;
+      setBilling(next);
       setConsoleState('ready');
-    } catch (err) { /* keep the old view */ setConsoleState(consoleStateFor(err)); }
+    } catch (err) {
+      /* keep the old view */
+      if (epoch !== billingEpoch.current) return;
+      setConsoleState(consoleStateFor(err));
+    }
   };
 
   useEffect(() => {
+    const epoch = ++billingEpoch.current;
     let alive = true;
+    // The previous identity's purchasable state must not survive the switch:
+    // start from `loading`, so no CTA is purchasable until the new read answers.
+    setConsoleState('loading');
     getRoostBilling()
       .then((next) => {
-        if (!alive) return;
+        if (!alive || epoch !== billingEpoch.current) return;
         setBilling(next);
         setConsoleState('ready');
       })
       .catch((err: unknown) => {
-        if (!alive) return;
+        if (!alive || epoch !== billingEpoch.current) return;
         setBilling(null);
         setConsoleState(consoleStateFor(err));
       });
     return () => { alive = false; };
-  }, []);
+  }, [userId]);
 
   // Poll the order Console created. A trial is already fulfilled when the
   // POST returns; a paid order flips to fulfilled on the payment callback.

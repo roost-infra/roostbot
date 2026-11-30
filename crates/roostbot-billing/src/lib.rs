@@ -49,9 +49,7 @@ pub use client::{
 };
 pub use config::{ConfigError, ConsoleConfig, SERVICE_NAME_ENV, SERVICE_SECRET_ENV, URL_ENV};
 pub use error::{ConsoleError, ConsoleErrorBody};
-pub use proxy::{
-    BillingClientError, ConsoleBillingClient, UPSTREAM_TIMEOUT, UpstreamResponse,
-};
+pub use proxy::{BillingClientError, ConsoleBillingClient, UPSTREAM_TIMEOUT, UpstreamResponse};
 pub use sign::{
     ConsoleSigner, NONCE_HEADER, SERVICE_HEADER, SIGNATURE_HEADER, SignedHeaders, TIMESTAMP_HEADER,
     USER_ID_HEADER, sha256_hex,

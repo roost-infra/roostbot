@@ -5,11 +5,12 @@
  * disabled instead of looking purchasable.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 const h = vi.hoisted(() => ({
   billing: vi.fn(),
   authHeaders: vi.fn(),
+  auth: { userId: 'user-a' as string | null },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -18,6 +19,12 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@/hooks/useUser', () => ({
   useUser: () => ({ user: { plan_display_name: 'dsalpha_free' } }),
+}));
+
+// The signed-in identity is what the billing read depends on; a test flips it
+// to simulate a cross-tab sign-out and an account switch.
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ userId: h.auth.userId }),
 }));
 
 vi.mock('@/lib/roostBilling', () => ({
@@ -58,6 +65,13 @@ function codedError(status: number, code: string, message = code) {
   });
 }
 
+/** A billing read whose answer this test decides when to deliver. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
 function postCalls(fetchMock: ReturnType<typeof vi.fn>) {
   return fetchMock.mock.calls.filter(
     ([, init]) => (init as RequestInit | undefined)?.method === 'POST',
@@ -70,6 +84,7 @@ describe('PlanPanel', () => {
 
   beforeEach(() => {
     h.billing.mockReset().mockResolvedValue(READY_BILLING);
+    h.auth.userId = 'user-a';
     h.authHeaders.mockReset().mockResolvedValue({ Authorization: 'Bearer test-token' });
     fetchMock.mockReset();
     vi.stubGlobal('fetch', fetchMock);
@@ -84,6 +99,59 @@ describe('PlanPanel', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('re-reads billing when the signed-in identity changes and drops the old answer', async () => {
+    const oldRead = deferred<typeof READY_BILLING>();
+    const newRead = deferred<typeof READY_BILLING>();
+    h.billing.mockReset().mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(newRead.promise);
+
+    const { rerender } = render(<PlanPanel />);
+    await waitFor(() => expect(h.billing).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(/Checking Console configuration/)).toBeInTheDocument();
+    for (const button of screen.getAllByRole('button', { name: 'Unavailable' })) {
+      expect(button).toBeDisabled();
+    }
+
+    h.auth.userId = 'user-b';
+    rerender(<PlanPanel />);
+    await waitFor(() => expect(h.billing).toHaveBeenCalledTimes(2));
+    // Switching identity resets the purchasable state before the new answer.
+    expect(screen.getByText(/Checking Console configuration/)).toBeInTheDocument();
+    for (const button of screen.getAllByRole('button', { name: 'Unavailable' })) {
+      expect(button).toBeDisabled();
+    }
+
+    // The departed identity's answer arrives late and must be ignored.
+    oldRead.resolve(READY_BILLING);
+    await act(async () => {});
+    expect(screen.getByText(/Checking Console configuration/)).toBeInTheDocument();
+    for (const button of screen.getAllByRole('button', { name: 'Unavailable' })) {
+      expect(button).toBeDisabled();
+    }
+
+    newRead.resolve({ ...READY_BILLING, remaining_credits: 5000 });
+    expect(await screen.findByRole('button', { name: 'Subscribe · ¥149' })).toBeEnabled();
+    expect(screen.getByText('5,000')).toBeInTheDocument();
+  });
+
+  it('drops the purchasable state when a cross-tab sign-out clears the identity', async () => {
+    h.billing
+      .mockReset()
+      .mockResolvedValueOnce(READY_BILLING)
+      .mockRejectedValueOnce(codedError(401, 'unauthorized', 'missing bearer'));
+
+    const { rerender } = render(<PlanPanel />);
+    expect(await screen.findByRole('button', { name: 'Subscribe · ¥149' })).toBeEnabled();
+
+    h.auth.userId = null;
+    rerender(<PlanPanel />);
+
+    expect(await screen.findByText('Sign in before subscribing.')).toBeInTheDocument();
+    for (const button of screen.getAllByRole('button', { name: 'Unavailable' })) {
+      expect(button).toBeDisabled();
+    }
+    expect(h.billing).toHaveBeenCalledTimes(2);
   });
 
   it('keeps checkout disabled when the deployment has no Console', async () => {

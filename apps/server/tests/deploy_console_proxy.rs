@@ -36,6 +36,21 @@ fn console_api_is_proxied_same_origin_to_console() {
 }
 
 #[test]
+fn console_proxy_verifies_the_upstream_certificate() {
+    // 这个 location 会转发用户的 Bearer：只开 SNI 不校验证书时，中间人可以
+    // 冒充 Console 拿到凭据并篡改订单响应。
+    let block = console_location_block();
+    assert!(
+        block.contains("proxy_ssl_verify on;"),
+        "必须验证 Console 上游证书：{block}"
+    );
+    assert!(
+        block.contains("proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;"),
+        "验证需要信任锚；nginx:1.27-alpine 自带 ca-certificates：{block}"
+    );
+}
+
+#[test]
 fn roostbot_has_no_order_or_callback_route() {
     // 订单与支付回调归 Console；本服务只提供 /api/v1/billing/roost 查询，
     // nginx 不得把 /console-api/ 误配到 server。
