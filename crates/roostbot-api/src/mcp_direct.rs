@@ -49,7 +49,8 @@ use roostbot_agent::tool::{Tool, ToolCtx, ToolError, ToolOutput, ToolRegistry, T
 use roostbot_core::WorkspaceId;
 use roostbot_core::mcp::fold_tool_name;
 use roostbot_store::{
-    Bot, McpServerKey, McpSnapshotStore, McpTransport, SnapshotTool, split_tools,
+    Bot, McpPlacement, McpServerKey, McpSnapshotStore, McpToolExposureMode, McpTransport,
+    SnapshotTool, split_tools,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -100,6 +101,10 @@ pub enum McpDirectError {
     /// 绑成 direct 的 stdio server：控制面拨不到它（409）。
     #[error("server {server} 是 stdio 传输；direct 只对 remote（http/sse）成立")]
     DirectRequiresRemote { server: String },
+    /// remote server 的 placement=sandbox：调用必须发生在沙箱里，控制面不拨它
+    /// （issue #256；409 `placement_sandbox`）。
+    #[error("server {server} 的 placement=sandbox；direct 只在 host 放置下成立")]
+    NotHostPlacement { server: String },
     /// 网络/协议层失败（连不上、超时、非 2xx、回复不是 JSON）。
     #[error("transport: {0}")]
     Transport(String),
@@ -127,6 +132,7 @@ impl McpDirectError {
         match self {
             Self::ToolNotFound(_) => "tool_not_found",
             Self::DirectRequiresRemote { .. } => "direct_requires_remote",
+            Self::NotHostPlacement { .. } => "placement_sandbox",
             Self::Transport(_) => "transport",
             Self::ServerError(_) => "server_error",
             Self::Unconfigured { .. } => "mcp_direct_unconfigured",
@@ -141,7 +147,9 @@ impl McpDirectError {
     pub const fn status(&self) -> u16 {
         match self {
             Self::ToolNotFound(_) => 404,
-            Self::DirectRequiresRemote { .. } | Self::ToolNameConflict(_) => 409,
+            Self::DirectRequiresRemote { .. }
+            | Self::NotHostPlacement { .. }
+            | Self::ToolNameConflict(_) => 409,
             Self::Transport(_) | Self::ServerError(_) => 502,
             Self::Unconfigured { .. } | Self::Store(_) | Self::Vault(_) => 503,
         }
@@ -291,6 +299,10 @@ struct DirectServer {
     transport: McpTransport,
     url: Option<String>,
     header_refs: Vec<String>,
+    /// issue #256：只有 `host` 放置的 remote server 才走控制面 typed call。
+    placement: McpPlacement,
+    /// server 行上的工具暴露形态（决定工具描述压不压缩）。
+    exposure: McpToolExposureMode,
     /// 内置 server（当前只有 `browser`）：工具清单来自
     /// [`crate::browser_snapshot`] 的进程内快照，不是数据库的 `mcp_tool_snapshots`。
     builtin: bool,
@@ -348,6 +360,8 @@ async fn direct_catalog(
                     transport: row.transport,
                     url: row.url,
                     header_refs: row.header_refs,
+                    placement: row.placement,
+                    exposure: row.tool_exposure_mode,
                     builtin: false,
                 });
             }
@@ -368,6 +382,8 @@ async fn direct_catalog(
                         transport: row.transport,
                         url: row.url,
                         header_refs: row.header_refs,
+                        placement: row.placement,
+                        exposure: row.tool_exposure_mode,
                         builtin: false,
                     });
                 }
@@ -406,6 +422,10 @@ fn browser_direct_server(
         transport: McpTransport::Http,
         url: server.url.clone(),
         header_refs: Vec::new(),
+        // 浏览器端点只绑回环、由部署配置提供，没有"沙箱放置"这回事。
+        placement: McpPlacement::Host,
+        // 内置项保持原样透传（不是用户行的可配置暴露形态）。
+        exposure: McpToolExposureMode::Detailed,
         builtin: true,
     }
 }
@@ -430,6 +450,22 @@ pub async fn resolve_direct_tools(
 
     for server in &catalog.servers {
         let key = server.key.clone();
+        // issue #256：placement=sandbox 的 remote server 调用发生在沙箱里，
+        // 控制面不拨它。host 侧 probe 只用于发现/缓存，不代表可以在这里调用。
+        if server.placement != McpPlacement::Host {
+            tracing::debug!(
+                server = %server.name(),
+                "placement=sandbox：不给这个 server 装配 direct 工具（调用在沙箱）"
+            );
+            surface.skipped.push(DirectSkip {
+                server: server.name().to_owned(),
+                tool: None,
+                error: McpDirectError::NotHostPlacement {
+                    server: server.name().to_owned(),
+                },
+            });
+            continue;
+        }
         // 内置 server（浏览器）没有 `mcp_servers` 行，工具清单来自端点同步后的
         // 进程内快照；普通 server 仍然只认库里的 `mcp_tool_snapshots`。
         let snapshot = if server.builtin {
@@ -532,7 +568,7 @@ pub async fn resolve_direct_tools(
             seen.insert(folded, full_name.clone());
             let spec = ToolSpec {
                 name: full_name,
-                description: description_of(tool),
+                description: description_of(tool, server.exposure),
                 parameters: parameters_of(&tool.schema),
             };
             surface.tools.push(Arc::new(McpDirectTool {
@@ -657,6 +693,13 @@ async fn remote_endpoint(
     }
 }
 
+/// 是否是协议保留头（发现/调用都不许配置覆盖）。
+pub(crate) fn is_reserved_header(name: &str) -> bool {
+    RESERVED_HEADERS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
 /// 只解封**这个 server 引用的 header key**（T6 的 `vault_snapshot` 按名过滤）。
 ///
 /// 库里没有的引用跳过（与 T6 的发布路径一致：运行期缺 header 会得到一个明确的
@@ -715,13 +758,13 @@ async fn resolve_headers(
     Ok(headers)
 }
 
-fn description_of(tool: &SnapshotTool) -> String {
+fn description_of(tool: &SnapshotTool, exposure: McpToolExposureMode) -> String {
     let description = tool.description.trim();
     if description.is_empty() {
-        format!("MCP 工具 {}（由服务端提供）", tool.name)
-    } else {
-        description.to_owned()
+        let fallback = format!("MCP 工具 {}（由服务端提供）", tool.name);
+        return crate::mcp_surface::description_with_read_only(exposure, &fallback, tool.read_only);
     }
+    crate::mcp_surface::description_with_read_only(exposure, description, tool.read_only)
 }
 
 /// 参数 schema：只接受 JSON 对象；其它形状（null/字符串）包成空对象 schema，
@@ -1124,7 +1167,9 @@ fn http_client_no_redirect() -> &'static reqwest::Client {
 }
 
 /// 读回复体，超过 [`REPLY_MAX_BYTES`] 就拒绝（不把控制面 OOM 掉）。
-async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, McpDirectError> {
+pub(crate) async fn read_capped(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, McpDirectError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -1632,6 +1677,12 @@ mod tests {
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
+            placement: if transport == McpTransport::Stdio {
+                roostbot_store::McpPlacement::Sandbox
+            } else {
+                roostbot_store::McpPlacement::Host
+            },
+            discovery_uses_secrets: false,
             source_plugin: None,
         }
     }
@@ -2562,6 +2613,8 @@ mod tests {
                     description: String::new(),
                     instruction: String::new(),
                     tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
+                    placement: roostbot_store::McpPlacement::Host,
+                    discovery_uses_secrets: false,
                 },
             )
             .await

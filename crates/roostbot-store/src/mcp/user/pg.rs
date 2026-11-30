@@ -18,7 +18,7 @@ use super::{
     MAX_USER_SERVERS, PendingOAuthState, UserMcpBinding, UserMcpServer, UserMcpServerDraft,
     UserMcpStore, user_config_changed,
 };
-use crate::mcp::{McpStoreError, McpTool, McpToolExposureMode, McpTransport};
+use crate::mcp::{McpPlacement, McpStoreError, McpTool, McpToolExposureMode, McpTransport};
 
 /// 与 [`crate::mcp::pg`] 一致：UTC、毫秒精度、RFC 3339 `Z`。
 const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
@@ -26,7 +26,8 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 fn server_columns() -> String {
     format!(
         "user_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
-         new_workspaces, description, instruction, tool_exposure_mode, version, tools, \
+         new_workspaces, placement, discovery_uses_secrets, \
+         description, instruction, tool_exposure_mode, version, tools, \
          provider_config, \
          to_char(tools_synced_at at time zone 'UTC', {RFC3339_SQL}) as tools_synced_at, \
          to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
@@ -79,6 +80,8 @@ struct UserServerRow {
     header_refs: Value,
     enabled: bool,
     new_workspaces: bool,
+    placement: String,
+    discovery_uses_secrets: bool,
     description: String,
     instruction: String,
     tool_exposure_mode: String,
@@ -102,6 +105,9 @@ impl UserServerRow {
                     self.tool_exposure_mode
                 ))
             })?;
+        let placement = McpPlacement::parse(&self.placement).ok_or_else(|| {
+            McpStoreError::Unavailable(format!("数据库里的 placement 非法: {}", self.placement))
+        })?;
         Ok(UserMcpServer {
             user_id: self.user_id,
             name: self.name,
@@ -113,6 +119,8 @@ impl UserServerRow {
             header_refs: string_list(self.header_refs),
             enabled: self.enabled,
             new_workspaces: self.new_workspaces,
+            placement,
+            discovery_uses_secrets: self.discovery_uses_secrets,
             description: self.description,
             instruction: self.instruction,
             tool_exposure_mode,
@@ -143,6 +151,30 @@ async fn fetch_server(
         .map_err(|err| db_error(&err))?
         .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?
         .into_server()
+}
+
+/// 配置变更时清掉这个用户的 server 的工具快照 + 发现缓存（issue #256）。
+///
+/// 与配置写入在同一个事务里；`server_id` 用子查询解析，不额外查一次 id。
+async fn clear_server_snapshots(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    name: &str,
+) -> Result<(), McpStoreError> {
+    for sql in [
+        "delete from mcp_tool_snapshots where server_id = \
+         (select id from mcp_servers where scope = 'user' and user_id = $1 and name = $2)",
+        "delete from mcp_discovery_snapshots where server_id = \
+         (select id from mcp_servers where scope = 'user' and user_id = $1 and name = $2)",
+    ] {
+        sqlx::query(sql)
+            .bind(user_id)
+            .bind(name)
+            .execute(&mut **tx)
+            .await
+            .map_err(|err| db_error(&err))?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -182,8 +214,9 @@ impl UserMcpStore for PgUserMcpStore {
             "insert into mcp_servers \
              (workspace_id, scope, user_id, name, transport, command, args, env_refs, url, \
               header_refs, enabled, new_workspaces, description, instruction, \
-              tool_exposure_mode) \
-             values (null, 'user', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+              tool_exposure_mode, placement, discovery_uses_secrets) \
+             values (null, 'user', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, \
+                     $14, $15) \
              returning {}",
             server_columns()
         );
@@ -206,6 +239,8 @@ impl UserMcpStore for PgUserMcpStore {
                 .bind(&draft.description)
                 .bind(&draft.instruction)
                 .bind(draft.tool_exposure_mode.as_str())
+                .bind(draft.placement.as_str())
+                .bind(draft.discovery_uses_secrets)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|err| {
@@ -275,6 +310,15 @@ impl UserMcpStore for PgUserMcpStore {
         let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
         let old = fetch_server(&mut tx, user_id, name).await?;
         let invalidate = user_config_changed(&old, &draft);
+        // 快照失效的口径与 0073 触发器推进版本的列集合一致（issue #256）：配置变了，
+        // 旧工具面就不能继续被读到，等下一次 discover 重写。
+        let config_changed = invalidate
+            || old.enabled != draft.enabled
+            || old.new_workspaces != draft.new_workspaces
+            || old.discovery_uses_secrets != draft.discovery_uses_secrets
+            || old.description != draft.description
+            || old.instruction != draft.instruction
+            || old.tool_exposure_mode != draft.tool_exposure_mode;
         let tools = if invalidate {
             Value::Array(Vec::new())
         } else {
@@ -292,8 +336,9 @@ impl UserMcpStore for PgUserMcpStore {
         let sql = format!(
             "update mcp_servers set transport = $3, command = $4, args = $5, env_refs = $6, \
              url = $7, header_refs = $8, enabled = $9, new_workspaces = $10, \
-             description = $11, instruction = $12, tool_exposure_mode = $13, tools = $14, \
-             tools_synced_at = $15::timestamptz, updated_at = now() \
+             description = $11, instruction = $12, tool_exposure_mode = $13, \
+             placement = $14, discovery_uses_secrets = $15, tools = $16, \
+             tools_synced_at = $17::timestamptz, updated_at = now() \
              where scope = 'user' and user_id = $1 and name = $2 returning {}",
             server_columns()
         );
@@ -311,12 +356,17 @@ impl UserMcpStore for PgUserMcpStore {
             .bind(&draft.description)
             .bind(&draft.instruction)
             .bind(draft.tool_exposure_mode.as_str())
+            .bind(draft.placement.as_str())
+            .bind(draft.discovery_uses_secrets)
             .bind(tools)
             .bind(synced_at)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|err| db_error(&err))?
             .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+        if config_changed {
+            clear_server_snapshots(&mut tx, user_id, name).await?;
+        }
         tx.commit().await.map_err(|err| db_error(&err))?;
         row.into_server()
     }

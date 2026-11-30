@@ -2,8 +2,9 @@
 //! 契约 `docs/contracts/mcp.md`。
 //!
 //! MCP server 真正跑在用户沙箱里（ADR 0011），控制面不 spawn 进程，因此：
-//! - `discover` / `probe` / 内置 `tools` 一律 **503 `sandbox_not_ready`**——沙箱没就绪时
-//!   **不伪造**工具清单；
+//! - `discover`（issue #256）真连：remote 在控制面 probe，stdio 在沙箱里起；没有
+//!   执行面时回 `status: "pending"`（**不伪造**工具清单）。`probe` / 内置 `tools`
+//!   仍需沙箱，没有执行面回 **503 `sandbox_not_ready`**；
 //! - `GET .../tools` 只回缓存（可能是空数组）+ `synced_at`；
 //! - `oauth/start` 在部署没配 OAuth 时 **503 `mcp_oauth_unconfigured`**；
 //! - OAuth 的**完整** 5 条（start-pending / upload / callback / refresh-schemas /
@@ -24,10 +25,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use roostbot_core::WorkspaceId;
 use roostbot_store::{
-    BindingSettings, BindingSource, MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer,
-    McpServerDraft, McpServerKey, McpStoreError, McpToolExposureMode, McpTransport, ToolBinding,
-    ToolSnapshot, UserMcpBinding, UserMcpServer, UserMcpServerDraft, classify_tool, resolve_tool,
-    revokes_approval_rules,
+    BindingSettings, BindingSource, DiscoveryRecord, DiscoveryStatus, MAX_SERVERS_PER_WORKSPACE,
+    MAX_USER_SERVERS, McpPlacement, McpServer, McpServerDraft, McpServerKey, McpStoreError,
+    McpToolExposureMode, McpTransport, ToolBinding, ToolSnapshot, UserMcpBinding, UserMcpServer,
+    UserMcpServerDraft, classify_tool, resolve_tool, revokes_approval_rules,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -189,6 +190,10 @@ pub struct ServerView {
     pub instruction: String,
     /// 工具暴露形态：`summary` / `detailed`。
     pub tool_exposure_mode: String,
+    /// 执行放置：`host` | `sandbox`（issue #256）。
+    pub placement: String,
+    /// `tools/list` 发现时是否带 vault 凭据（issue #256）。
+    pub discovery_uses_secrets: bool,
     /// 行级配置版本（`mcp_servers.version`；builtin tombstone 没有行版本 → 0）。
     pub config_version: u64,
     /// `env_refs` / `header_refs` 里在该用户 vault 中不存在的名字（空 = 引用齐全）。
@@ -224,6 +229,8 @@ impl ServerView {
             description: server.description.clone(),
             instruction: server.instruction.clone(),
             tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
+            placement: server.placement.as_str().to_owned(),
+            discovery_uses_secrets: server.discovery_uses_secrets,
             config_version: server.version,
             missing_secrets: Vec::new(),
             source: "workspace",
@@ -251,6 +258,8 @@ impl ServerView {
             description: server.description.clone(),
             instruction: server.instruction.clone(),
             tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
+            placement: server.placement.as_str().to_owned(),
+            discovery_uses_secrets: server.discovery_uses_secrets,
             config_version: server.version,
             missing_secrets: Vec::new(),
             source: "user",
@@ -286,6 +295,11 @@ impl ServerView {
             description: server.description.clone(),
             instruction: String::new(),
             tool_exposure_mode: McpToolExposureMode::Summary.as_str().to_owned(),
+            // 内置 server 的进程/端点由部署清单决定；stdio 内置项只能在沙箱里起。
+            placement: crate::mcp_surface::default_placement(server.transport, false)
+                .as_str()
+                .to_owned(),
+            discovery_uses_secrets: false,
             config_version: 0,
             missing_secrets: Vec::new(),
             source: "builtin",
@@ -314,6 +328,8 @@ pub struct ServerSummaryView {
     pub description: String,
     pub instruction: String,
     pub tool_exposure_mode: String,
+    pub placement: String,
+    pub discovery_uses_secrets: bool,
     pub enabled: bool,
     pub tools_count: usize,
     pub created_at: String,
@@ -334,6 +350,8 @@ impl ServerSummaryView {
             description: server.description.clone(),
             instruction: server.instruction.clone(),
             tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
+            placement: server.placement.as_str().to_owned(),
+            discovery_uses_secrets: server.discovery_uses_secrets,
             enabled: server.enabled,
             tools_count: server.tools.len(),
             created_at: server.created_at.clone(),
@@ -430,6 +448,12 @@ pub struct ServerBody {
     /// `summary`（默认）/ `detailed`；兼容 `compact` / `full` 两种历史拼写。
     #[serde(default)]
     pub tool_exposure_mode: Option<String>,
+    /// 执行放置：`host` | `sandbox`；缺省按 transport（stdio→sandbox，remote→host）。
+    #[serde(default)]
+    pub placement: Option<String>,
+    /// 发现时是否带 vault 凭据；默认 false（不把密钥发给还没被信任的 server）。
+    #[serde(default)]
+    pub discovery_uses_secrets: bool,
 }
 
 const fn default_enabled() -> bool {
@@ -472,6 +496,7 @@ enum ConfigError {
     CommandRequired,
     UrlRequired(McpTransport),
     InvalidToolExposureMode(String),
+    InvalidPlacement(crate::mcp_surface::PlacementError),
 }
 
 impl ConfigError {
@@ -481,6 +506,7 @@ impl ConfigError {
             Self::CommandRequired => "command_required",
             Self::UrlRequired(_) => "url_required",
             Self::InvalidToolExposureMode(_) => "invalid_tool_exposure_mode",
+            Self::InvalidPlacement(err) => err.code(),
         }
     }
 
@@ -496,6 +522,7 @@ impl ConfigError {
             Self::InvalidToolExposureMode(raw) => {
                 format!("tool_exposure_mode 必须是 summary/detailed（或 compact/full），收到 {raw}")
             }
+            Self::InvalidPlacement(err) => err.reason(),
         }
     }
 
@@ -512,14 +539,24 @@ impl ConfigError {
             Self::InvalidToolExposureMode(raw) => {
                 json!({ "code": code, "tool_exposure_mode": raw })
             }
+            Self::InvalidPlacement(err) => {
+                json!({ "code": code, "message": err.reason() })
+            }
         };
         McpError::bad_request(detail)
     }
 }
 
 impl ServerBody {
-    /// 校验 transport / command / url 并转成写入用的 draft。
-    fn into_draft(self, name: String) -> Result<McpServerDraft, ConfigError> {
+    /// 校验 transport / command / url / placement 并转成写入用的 draft。
+    ///
+    /// `fallback_placement`：PUT 时传旧值（缺省 = 保持不变），创建时传 `None`
+    /// （按 transport 取默认；stdio 只能是 sandbox）。
+    fn into_draft(
+        self,
+        name: String,
+        fallback_placement: Option<McpPlacement>,
+    ) -> Result<McpServerDraft, ConfigError> {
         let transport = McpTransport::parse(&self.transport)
             .ok_or_else(|| ConfigError::InvalidTransport(self.transport.clone()))?;
         let command = self.command.filter(|value| !value.trim().is_empty());
@@ -538,6 +575,11 @@ impl ServerBody {
             Some(raw) => McpToolExposureMode::parse(raw)
                 .ok_or_else(|| ConfigError::InvalidToolExposureMode(raw.to_owned()))?,
         };
+        let fallback = fallback_placement
+            .unwrap_or_else(|| crate::mcp_surface::default_placement(transport, false));
+        let placement =
+            crate::mcp_surface::resolve_placement(transport, self.placement.as_deref(), fallback)
+                .map_err(ConfigError::InvalidPlacement)?;
         Ok(McpServerDraft {
             name,
             transport,
@@ -550,15 +592,21 @@ impl ServerBody {
             description: self.description,
             instruction: self.instruction,
             tool_exposure_mode,
+            placement,
+            discovery_uses_secrets: self.discovery_uses_secrets,
             // 路由只写用户自己配的 server；插件 fan-out 的 provenance 只在安装路径写。
             source_plugin: None,
         })
     }
 
     /// 同一个 body 转成用户级 draft（多一个 `new_workspaces`）。
-    fn into_user_draft(self, name: String) -> Result<UserMcpServerDraft, ConfigError> {
+    fn into_user_draft(
+        self,
+        name: String,
+        fallback_placement: Option<McpPlacement>,
+    ) -> Result<UserMcpServerDraft, ConfigError> {
         let new_workspaces = self.new_workspaces;
-        let draft = self.into_draft(name)?;
+        let draft = self.into_draft(name, fallback_placement)?;
         Ok(UserMcpServerDraft {
             name: draft.name,
             transport: draft.transport,
@@ -572,6 +620,8 @@ impl ServerBody {
             description: draft.description,
             instruction: draft.instruction,
             tool_exposure_mode: draft.tool_exposure_mode,
+            placement: draft.placement,
+            discovery_uses_secrets: draft.discovery_uses_secrets,
         })
     }
 }
@@ -660,7 +710,7 @@ pub async fn create_server(
         return Err(invalid_server_name(&name));
     }
     let draft = body
-        .into_draft(name.clone())
+        .into_draft(name.clone(), None)
         .map_err(ConfigError::into_mcp_error)?;
     ensure_secret_refs(
         &state,
@@ -774,7 +824,7 @@ pub async fn update_server(
     // 先确认资源存在（404 优先），再校验配置与引用。
     let before = state.stores.mcp.get_server(workspace_id, &name).await?;
     let draft = body
-        .into_draft(name.clone())
+        .into_draft(name.clone(), Some(before.placement))
         .map_err(ConfigError::into_mcp_error)?;
     ensure_secret_refs(
         &state,
@@ -923,7 +973,7 @@ pub async fn import_servers(
             ));
         }
         let draft = entry
-            .into_draft(name)
+            .into_draft(name, None)
             .map_err(|err| import_invalid(index, err.reason()))?;
         drafts.push(draft);
     }
@@ -1001,18 +1051,381 @@ fn import_result<T: Serialize>(rows: &[T], config_version: u64) -> Value {
     })
 }
 
+/// `POST .../discover` 响应里的一条工具（前端 `McpToolSummary` 的最小子集）。
+///
+/// 与 `GET .../tools` 的 `ToolView` 分开：那个端点是旧的 `schema/source` 形状，
+/// 而 discover 是前端「探测」面板直接消费的 `McpDiscoveryResult`
+/// （`input_schema` / `binding_source`；调用点见
+/// `apps/web/src/pages/ChatAgent/utils/api/mcp.ts` 的 `discoverWorkspaceMcpServer`）。
+#[derive(Debug, Serialize)]
+pub struct DiscoverToolView {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    pub binding: ToolBinding,
+    /// 前端词表：`override|preset|group|default|policy`（dsalpha 把第一档叫
+    /// `override`，存储层的 `BindingSource::User` 在 wire 上映射成它）。
+    pub binding_source: &'static str,
+}
+
+/// `POST .../discover` 的响应体：`{server: McpDiscoveryResult}`。
+///
+/// `status` 用前端的六值词表；backend 只产出 `connected|error|pending`：
+/// - `connected`：握手成功，`tools` 是当前快照；
+/// - `error`：握手失败（错误已缓存，`tools` 必为空）；
+/// - `pending`：stdio 需要沙箱但这次拿不到执行面（工作区没起/部署没有 provider）；
+///   不缓存成错误——下一次工作区就绪后应该重试。
+#[derive(Debug, Serialize)]
+pub struct DiscoverServerView {
+    pub server_name: String,
+    pub status: &'static str,
+    pub tools: Vec<DiscoverToolView>,
+    pub error: String,
+    /// 这次发现使用的配置指纹（缓存键；前端可据此判断快照是不是当前配置的）。
+    pub config_hash: String,
+    pub discovered_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiscoverEnvelope {
+    pub server: DiscoverServerView,
+}
+
+/// 绑定来源的 wire 词表（前端 `McpBindingSource`）。
+const fn binding_source_wire(source: BindingSource) -> &'static str {
+    match source {
+        BindingSource::User => "override",
+        BindingSource::Preset => "preset",
+        BindingSource::Group => "group",
+        BindingSource::Default => "default",
+        BindingSource::Policy => "policy",
+    }
+}
+
+/// 发现缓存是否还在 TTL 内。时间戳解析失败按"不新鲜"处理（宁可重连一次）。
+fn discovery_is_fresh(discovered_at: &str) -> bool {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(discovered_at) else {
+        return false;
+    };
+    let now = chrono::Utc::now();
+    let age = now.signed_duration_since(parsed.with_timezone(&chrono::Utc));
+    age >= chrono::Duration::zero() && age < crate::mcp_surface::DISCOVERY_CACHE_TTL
+}
+
+/// 快照 + 当前绑定设置 → discover 的工具视图。
+async fn discover_tools_view(
+    state: &AppState,
+    key: &McpServerKey,
+) -> Result<Vec<DiscoverToolView>, McpError> {
+    let snapshot = state.stores.mcp_snapshots.snapshot(key).await?;
+    let settings = state.stores.mcp_snapshots.binding_settings(key).await?;
+    Ok(snapshot
+        .tools
+        .iter()
+        .map(|tool| {
+            let resolved = resolve_tool(&tool.name, &settings, None, classify_tool(&tool.name));
+            DiscoverToolView {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                input_schema: tool.schema.clone(),
+                binding: resolved.binding,
+                binding_source: binding_source_wire(resolved.source),
+            }
+        })
+        .collect())
+}
+
+/// 发现缓存行 → HTTP 响应。
+async fn discover_view(
+    state: &AppState,
+    key: &McpServerKey,
+    cached: roostbot_store::DiscoverySnapshot,
+) -> Result<DiscoverServerView, McpError> {
+    Ok(DiscoverServerView {
+        server_name: key.name().to_owned(),
+        status: match cached.status {
+            DiscoveryStatus::Ok => "connected",
+            DiscoveryStatus::Error => "error",
+        },
+        tools: discover_tools_view(state, key).await?,
+        error: cached.error_message,
+        config_hash: cached.fingerprint,
+        discovered_at: Some(cached.discovered_at),
+    })
+}
+
+/// 拿这次发现要用的沙箱执行面；`None` = 这个部署/工作区现在没有执行面。
+///
+/// stdio 的进程只能在沙箱里起（issue #256）。与 `mcp_overlay::target_for` 同口径：
+/// 只拿执行器、不在这里 `create` 机器（那是工作区 start 的事）。拿不到时返回
+/// `pending` 而不是 503：显式点「测试连接」时工作区可能只是还没启动。
+async fn discovery_sandbox(
+    state: &AppState,
+    workspace_id: WorkspaceId,
+) -> Option<crate::mcp_stdio_bridge::SidecarSandbox> {
+    let host_root = state.workspace_root_for_id(workspace_id).await;
+    if let Some(exec) = state.exec.clone() {
+        crate::routes::workspaces::ensure_dir(&host_root).ok()?;
+        return Some(crate::mcp_stdio_bridge::SidecarSandbox {
+            exec,
+            cwd: host_root.to_string_lossy().into_owned(),
+        });
+    }
+    let provider = state.sandbox.clone()?;
+    let kind = provider.kind();
+    if matches!(
+        kind,
+        roostbot_exec::SandboxProviderKind::E2b | roostbot_exec::SandboxProviderKind::Ssh
+    ) {
+        return None;
+    }
+    if kind == roostbot_exec::SandboxProviderKind::Local {
+        crate::routes::workspaces::ensure_dir(&host_root).ok()?;
+    }
+    let handle = provider.handle_for(&workspace_id.to_string());
+    let exec = provider.exec_server(&handle).await.ok()?;
+    Some(crate::mcp_stdio_bridge::SidecarSandbox {
+        exec,
+        cwd: crate::sandbox::default_cwd(kind, &host_root),
+    })
+}
+
+/// 控制面 probe 一个 remote（http/sse）server 的 `tools/list`。
+///
+/// `discovery_uses_secrets = true` 才带 vault header：发现阶段的默认姿态是
+/// "不带凭据"，避免把密钥发给一个还没被信任的 server（与 dsalpa 的
+/// `discovery_uses_secrets` 同一语义）。
+async fn discover_remote(
+    state: &AppState,
+    server: &McpServer,
+    credential_user: Option<&str>,
+) -> Result<crate::mcp_oauth::DiscoveryListing, crate::mcp_surface::DiscoveryFailure> {
+    use crate::mcp_surface::DiscoveryFailure;
+    let Some(url) = server
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    else {
+        return Err(DiscoveryFailure {
+            kind: roostbot_store::DiscoveryErrorKind::Other,
+            message: format!("server {} 没有可拨的 url", server.name),
+        });
+    };
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if server.discovery_uses_secrets && !server.header_refs.is_empty() {
+        let Some(user) = credential_user else {
+            return Err(DiscoveryFailure::credentials(
+                "工作区没有凭据身份，不能解析 header_refs",
+            ));
+        };
+        let values = crate::vault::resolve_secret_values(state, user, &server.header_refs)
+            .await
+            .map_err(|err| DiscoveryFailure::credentials(err.to_string()))?;
+        for name in &server.header_refs {
+            let Some(value) = values.get(name) else {
+                return Err(DiscoveryFailure::credentials(format!(
+                    "vault 里没有 {name}"
+                )));
+            };
+            if crate::mcp_direct::is_reserved_header(name) {
+                tracing::warn!(server = %server.name, header = %name, "发现用 header 是协议保留头；跳过");
+                continue;
+            }
+            headers.push((name.clone(), value.clone()));
+        }
+    }
+    crate::mcp_oauth::HttpMcpDiscovery::with_timeout(crate::mcp_surface::REMOTE_DISCOVERY_TIMEOUT)
+        .discover_with_headers(url, &headers)
+        .await
+        .map_err(|err| DiscoveryFailure::from_http(&err))
+}
+
+/// 沙箱里拉起 stdio server 的 `tools/list`（一次性，用完即停）。
+async fn discover_stdio(
+    state: &AppState,
+    server: &McpServer,
+    sandbox: &crate::mcp_stdio_bridge::SidecarSandbox,
+    credential_user: Option<&str>,
+) -> Result<crate::mcp_stdio_bridge::BridgeDiscovery, crate::mcp_surface::DiscoveryFailure> {
+    use crate::mcp_surface::DiscoveryFailure;
+    let Some(command) = server
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+    else {
+        return Err(DiscoveryFailure {
+            kind: roostbot_store::DiscoveryErrorKind::MissingDependency,
+            message: format!("stdio server {} 缺少 command", server.name),
+        });
+    };
+    let mut env: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    if !server.env_refs.is_empty() {
+        let Some(user) = credential_user else {
+            return Err(DiscoveryFailure::credentials(
+                "工作区没有凭据身份，不能解析 env_refs",
+            ));
+        };
+        let values = crate::vault::resolve_secret_values(state, user, &server.env_refs)
+            .await
+            .map_err(|err| DiscoveryFailure::credentials(err.to_string()))?;
+        for name in &server.env_refs {
+            let Some(value) = values.get(name) else {
+                return Err(DiscoveryFailure::credentials(format!(
+                    "vault 里没有 {name}"
+                )));
+            };
+            env.insert(name.clone(), value.clone());
+        }
+    }
+    crate::mcp_sidecar::discover_in_sandbox(
+        sandbox,
+        &format!("discover-{}", server.name),
+        command,
+        &server.args,
+        &env,
+    )
+    .await
+}
+
 /// `POST /api/v1/workspaces/{workspace_id}/mcp/servers/{name}/discover`
 ///
-/// 沙箱未就绪 → 503 `sandbox_not_ready`。**绝不返回伪造的工具清单**：
-/// 上层据此判断 "MCP 还没能用"，而不是拿到一个看起来成功的空发现。
+/// 真连一次 `initialize` + `tools/list`（remote 在控制面 probe；stdio 在沙箱里
+/// 起），把结果写进工具快照 + 发现缓存（issue #256）。响应形状对齐前端
+/// `McpDiscoveryResult`（`{server: {...}}`，status ∈ connected|error|pending）。
+///
+/// 语义：
+/// - 缓存命中（同一配置指纹 + 未过 TTL）直接返回，**不重复握手**；
+/// - 发现失败写 `status=error + error_kind`，同一个事务里清掉旧快照，所以
+///   `GET .../tools` 不会返回半套工具；
+/// - stdio 需要沙箱执行面；拿不到时返回 `pending`（不缓存、不伪造成功）。
 pub async fn discover_server(
-    State(_state): State<AppState>,
-    _principal: Principal,
-    AxumPath((workspace_id, _name)): AxumPath<(String, String)>,
-) -> Result<Response, McpError> {
+    State(state): State<AppState>,
+    principal: Principal,
+    AxumPath((workspace_id, name)): AxumPath<(String, String)>,
+) -> Result<Json<DiscoverEnvelope>, McpError> {
     let workspace_id = parse_workspace(&workspace_id)?;
-    let raw = workspace_id.to_string();
-    Err(sandbox_not_ready(Some(&raw)))
+    // 404 优先（继承来的用户级行不在这条路由的作用域里；它们跟随 #286）。
+    let server = state.stores.mcp.get_server(workspace_id, &name).await?;
+    let key = McpServerKey::workspace(workspace_id, name.clone());
+    let fingerprint = crate::mcp_surface::workspace_fingerprint(&server);
+
+    // 发现可能把工作区 owner 的 vault 值发往用户配置的 URL（discovery_uses_secrets），
+    // 所以只有 owner 能触发；工作区行不存在时退回调用者自己的 vault（不会碰到别人）。
+    // MCP 配置路由本身的历史缺口不在本批次处理，但这条新的解封路径不能扩大它。
+    let workspace = state
+        .stores
+        .workspace
+        .get(workspace_id)
+        .await
+        .ok()
+        .flatten();
+    if let Some(workspace) = &workspace
+        && workspace.owner_id != principal.user_id
+    {
+        // 与 404 同形：不泄露"这个工作区有/没有这个 server"。
+        return Err(McpError::ServerNotFound(name));
+    }
+    let owner = workspace
+        .map(|workspace| workspace.owner_id)
+        .or_else(|| Some(principal.user_id.clone()));
+
+    // 缓存命中：同一配置指纹 + TTL 内。失败也缓存（status=error），避免对同一个
+    // 坏 server 连续重试握手。
+    if let Some(cached) = state.stores.mcp_snapshots.discovery(&key).await?
+        && cached.fingerprint == fingerprint
+        && discovery_is_fresh(&cached.discovered_at)
+    {
+        tracing::debug!(server = %name, status = ?cached.status, "MCP 发现缓存命中");
+        return Ok(Json(DiscoverEnvelope {
+            server: discover_view(&state, &key, cached).await?,
+        }));
+    }
+
+    let sandbox = if server.transport == McpTransport::Stdio {
+        discovery_sandbox(&state, workspace_id).await
+    } else {
+        None
+    };
+    if server.transport == McpTransport::Stdio && sandbox.is_none() {
+        // 工作区没起 / 部署没有执行面：诚实地说"还没法发现"，不缓存成错误。
+        return Ok(Json(DiscoverEnvelope {
+            server: DiscoverServerView {
+                server_name: name,
+                status: "pending",
+                tools: Vec::new(),
+                error: String::new(),
+                config_hash: fingerprint,
+                discovered_at: None,
+            },
+        }));
+    }
+
+    // 两条路径的结果形状不同（HTTP 用 `DiscoveryListing`、沙箱桥用
+    // `BridgeDiscovery`）；在这里收敛成同一组字段，缓存/响应只有一种形态。
+    let outcome: Result<
+        (Vec<roostbot_store::SnapshotToolDraft>, String, String),
+        crate::mcp_surface::DiscoveryFailure,
+    > = match (&server.transport, &sandbox) {
+        (McpTransport::Stdio, Some(sandbox)) => {
+            discover_stdio(&state, &server, sandbox, owner.as_deref())
+                .await
+                .map(|listing| (listing.tools, listing.server_name, listing.server_version))
+        }
+        (McpTransport::Sse | McpTransport::Http, _) => {
+            discover_remote(&state, &server, owner.as_deref())
+                .await
+                .map(|listing| (listing.tools, listing.server_name, listing.server_version))
+        }
+        _ => Err(crate::mcp_surface::DiscoveryFailure {
+            kind: roostbot_store::DiscoveryErrorKind::Other,
+            message: "stdio 发现需要沙箱执行面".to_owned(),
+        }),
+    };
+
+    let record = match outcome {
+        Ok((tools, server_name, server_version)) => {
+            let (tools, skipped) = crate::mcp_surface::sanitize_discovered_tools(tools);
+            if !skipped.is_empty() {
+                tracing::warn!(
+                    server = %name,
+                    skipped = skipped.len(),
+                    "发现结果里有形状不合法的工具；已丢弃（不暴露半套）"
+                );
+            }
+            DiscoveryRecord::Ok {
+                fingerprint: fingerprint.clone(),
+                server_name,
+                server_version,
+                tools,
+            }
+        }
+        Err(failure) => {
+            state.telemetry.mcp_discovery_failure(&name);
+            tracing::warn!(
+                server = %name,
+                kind = failure.kind.as_str(),
+                error = %failure.message,
+                "MCP 工具发现失败；已缓存错误并清空旧快照"
+            );
+            DiscoveryRecord::Error {
+                fingerprint: fingerprint.clone(),
+                kind: failure.kind,
+                message: failure.message,
+            }
+        }
+    };
+    let cached = state
+        .stores
+        .mcp_snapshots
+        .record_discovery(&key, record)
+        .await?;
+    // 工具清单变了 → 沙箱里的 wrapper/文档也要收口（best-effort，不阻塞发现结果）。
+    crate::mcp_overlay::refresh_best_effort(&state, workspace_id).await;
+    Ok(Json(DiscoverEnvelope {
+        server: discover_view(&state, &key, cached).await?,
+    }))
 }
 
 /// `GET /api/v1/workspaces/{workspace_id}/mcp/servers/{name}/tools`
@@ -1065,7 +1478,8 @@ pub async fn list_all_servers(
 
 /// `POST /api/v1/mcp/servers/probe`
 ///
-/// 试连同样需要沙箱（要真的把进程拉起来），所以与 discover 一样回 503。
+/// 试连同样需要沙箱（要真的把进程拉起来）；它是旧端点，没有执行面就回 503。
+/// 新代码的探测走 `discover`（有缓存与 pending 语义）。
 /// `?workspace_id=` 只用于把 id 带进错误体；不传时为 `null`。
 pub async fn probe_server(
     State(_state): State<AppState>,
@@ -1105,6 +1519,8 @@ pub struct UserServerView {
     pub description: String,
     pub instruction: String,
     pub tool_exposure_mode: String,
+    pub placement: String,
+    pub discovery_uses_secrets: bool,
     pub config_version: u64,
     pub source: &'static str,
 }
@@ -1128,6 +1544,8 @@ impl UserServerView {
             description: server.description.clone(),
             instruction: server.instruction.clone(),
             tool_exposure_mode: server.tool_exposure_mode.as_str().to_owned(),
+            placement: server.placement.as_str().to_owned(),
+            discovery_uses_secrets: server.discovery_uses_secrets,
             config_version: server.version,
             source: "user",
         }
@@ -1251,7 +1669,7 @@ pub async fn create_user_server(
         return Err(invalid_server_name(&name));
     }
     let draft = body
-        .into_user_draft(name.clone())
+        .into_user_draft(name.clone(), None)
         .map_err(ConfigError::into_mcp_error)?;
     ensure_user_secret_refs(
         &state,
@@ -1293,13 +1711,13 @@ pub async fn update_user_server(
         })));
     }
     // 404 优先：先确认这一行存在，再校验配置与引用（与工作区级一致）。
-    state
+    let before = state
         .stores
         .mcp_user
         .get_server(&principal.user_id, &name)
         .await?;
     let draft = body
-        .into_user_draft(name.clone())
+        .into_user_draft(name.clone(), Some(before.placement))
         .map_err(ConfigError::into_mcp_error)?;
     ensure_user_secret_refs(
         &state,
@@ -1481,7 +1899,7 @@ pub async fn import_user_servers(
             ));
         }
         let draft = entry
-            .into_user_draft(name)
+            .into_user_draft(name, None)
             .map_err(|err| import_invalid(index, err.reason()))?;
         drafts.push(draft);
     }
@@ -1750,6 +2168,8 @@ pub async fn set_brokerage_enabled(
                 description: String::new(),
                 instruction: String::new(),
                 tool_exposure_mode: McpToolExposureMode::Summary,
+                placement: McpPlacement::Host,
+                discovery_uses_secrets: false,
             };
             match state
                 .stores
@@ -1860,6 +2280,8 @@ mod tests {
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: McpToolExposureMode::Summary,
+            placement: McpPlacement::Host,
+            discovery_uses_secrets: false,
             source_plugin: None,
         }
     }
@@ -1878,6 +2300,8 @@ mod tests {
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: McpToolExposureMode::Summary,
+            placement: McpPlacement::Host,
+            discovery_uses_secrets: false,
         }
     }
 
@@ -2042,6 +2466,7 @@ mod tests {
                     description: String::new(),
                     schema: json!({}),
                     binding: ToolBinding::Ptc,
+                    read_only: false,
                 },
                 roostbot_store::SnapshotTool {
                     name: "get-stock-data".to_owned(),
@@ -2049,6 +2474,7 @@ mod tests {
                     description: String::new(),
                     schema: json!({}),
                     binding: ToolBinding::Ptc,
+                    read_only: false,
                 },
             ],
             synced_at: Some("2026-11-27T00:00:00.000Z".to_owned()),

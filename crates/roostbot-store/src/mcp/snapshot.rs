@@ -19,7 +19,7 @@
 pub mod memory;
 pub mod pg;
 
-pub use memory::MemoryMcpSnapshotStore;
+pub use memory::{MemoryMcpSnapshotHandle, MemoryMcpSnapshotStore};
 pub use pg::PgMcpSnapshotStore;
 
 use std::fmt;
@@ -90,16 +90,30 @@ pub struct SnapshotToolDraft {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    /// 工具自报的只读提示（MCP 的 `readOnlyHint`；issue #256）。
+    ///
+    /// summary 暴露模式据此标出只读，所以是快照的一部分：重写快照时不在库里的
+    /// 旧值会随行删除，不靠应用层记忆。
+    pub read_only: bool,
 }
 
 impl SnapshotToolDraft {
+    /// 默认 `read_only = false`（没有 readOnlyHint = 不声明只读）。
     #[must_use]
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
             schema,
+            read_only: false,
         }
+    }
+
+    /// 带上只读标记（builder；`new(..).with_read_only(true)`）。
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 }
 
@@ -114,6 +128,8 @@ pub struct SnapshotTool {
     pub description: String,
     pub schema: Value,
     pub binding: ToolBinding,
+    /// 工具自报的只读提示（MCP `readOnlyHint`；issue #256）。
+    pub read_only: bool,
 }
 
 /// 一个 server 的完整快照。
@@ -130,6 +146,134 @@ impl ToolSnapshot {
     pub fn is_synced(&self) -> bool {
         self.synced_at.is_some()
     }
+}
+
+/// 一次发现的状态（`mcp_discovery_snapshots.status`，issue #256）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiscoveryStatus {
+    /// 握手成功，工具行已重写。
+    Ok,
+    /// 握手失败；工具行已清空，只留错误分类与消息。
+    Error,
+}
+
+impl DiscoveryStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+        }
+    }
+
+    /// 只接受库里的两个值；其它一律 `None`（读路径按 Unavailable 处理）。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ok" => Some(Self::Ok),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for DiscoveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 发现失败的分类（`error_kind`，issue #256 的"启动/发现/调用失败分类"）。
+///
+/// 词表刻意保持小而稳定：观测与重试策略按它分流，自由文本只进 `error_message`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiscoveryErrorKind {
+    /// 依赖缺失（例如 sandbox 里没装 npx/uv）。
+    MissingDependency,
+    /// 凭据缺失/失效。
+    Credentials,
+    /// 网络不可达/超时之外的连接错误。
+    Network,
+    /// 协议错误（JSON-RPC 形状不对、`tools/list` 缺 result）。
+    Protocol,
+    /// 超时。
+    Timeout,
+    /// 其余（分类器不认识的上游错误）。
+    Other,
+}
+
+impl DiscoveryErrorKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingDependency => "missing_dependency",
+            Self::Credentials => "credentials",
+            Self::Network => "network",
+            Self::Protocol => "protocol",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+
+    /// 只接受契约里的拼写；其它一律 `None`。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "missing_dependency" => Some(Self::MissingDependency),
+            "credentials" => Some(Self::Credentials),
+            "network" => Some(Self::Network),
+            "protocol" => Some(Self::Protocol),
+            "timeout" => Some(Self::Timeout),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for DiscoveryErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一个 server 的发现缓存（`mcp_discovery_snapshots` 一行）。
+///
+/// 成功与失败**共用一行**：同一时刻只有一个结论，读者不需要判断"工具行和错误行
+/// 哪个更新"。`server_name`/`server_version` 来自 server 的 `initialize` 应答，
+/// 失败时为空（没有握手就没有这两个值）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoverySnapshot {
+    /// 发现输入的指纹（命中就不重复握手）。
+    pub fingerprint: String,
+    pub status: DiscoveryStatus,
+    /// 仅 `status = Error` 时有值。
+    pub error_kind: Option<DiscoveryErrorKind>,
+    /// 给日志/详情页的错误消息（不参与判断）。
+    pub error_message: String,
+    pub server_name: String,
+    pub server_version: String,
+    /// 本次发现写下的工具行数；失败为 0。
+    pub tool_count: u32,
+    /// RFC 3339（UTC、毫秒）；成功时同时是工具行的 `synced_at`。
+    pub discovered_at: String,
+}
+
+/// 写入一次发现的结果：`Ok` 会整批替换工具行，`Error` 只清工具行并记错误。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiscoveryRecord {
+    /// 握手成功。`tools` 的 `binding` 由实现按当前绑定设置物化，`read_only` 原样落库。
+    Ok {
+        fingerprint: String,
+        server_name: String,
+        server_version: String,
+        tools: Vec<SnapshotToolDraft>,
+    },
+    /// 握手失败。**工具行会被清空**——宁可不暴露工具，也不暴露上一轮的半套缓存。
+    Error {
+        fingerprint: String,
+        kind: DiscoveryErrorKind,
+        message: String,
+    },
 }
 
 /// 工具快照 + server 行上的绑定设置的存储接口。
@@ -154,6 +298,27 @@ pub trait McpSnapshotStore: Send + Sync + fmt::Debug {
     ///
     /// server 是否存在由调用方先查（`get_server`），这里不重复 404。
     async fn snapshot(&self, key: &McpServerKey) -> Result<ToolSnapshot, McpStoreError>;
+
+    /// 当前发现缓存；从未发现过返回 `None`（与"发现成功但零工具"区分开）。
+    async fn discovery(
+        &self,
+        key: &McpServerKey,
+    ) -> Result<Option<DiscoverySnapshot>, McpStoreError>;
+
+    /// 写一次发现结果（issue #256）。语义：
+    ///
+    /// - `DiscoveryRecord::Ok`：在**同一事务**里整批替换工具行（`read_only` 原样
+    ///   落库，`binding` 按当前绑定设置物化），并 upsert 缓存行（`tool_count` =
+    ///   去重后的行数，`discovered_at = now()`）；
+    /// - `DiscoveryRecord::Error`：同一事务里清空工具行，upsert 错误行
+    ///   （`tool_count = 0`，`error_kind` 必填）。
+    ///
+    /// 返回**读回**的缓存行：`discovered_at` 由存储分配，调用方不该自己猜。
+    async fn record_discovery(
+        &self,
+        key: &McpServerKey,
+        record: DiscoveryRecord,
+    ) -> Result<DiscoverySnapshot, McpStoreError>;
 
     /// server 行上的绑定设置；未设置/不存在都返回默认值（全 `ptc`）。
     async fn binding_settings(&self, key: &McpServerKey) -> Result<BindingSettings, McpStoreError>;

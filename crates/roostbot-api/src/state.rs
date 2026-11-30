@@ -148,8 +148,8 @@ impl Stores {
     pub fn from_settings(settings: &Settings, db: Option<&PgPool>) -> Self {
         // 记忆的真相是磁盘（`docs/design/memory.md` §4），两种模式同一个实现。
         let memory: Arc<dyn MemoryStore> = Arc::new(DiskMemoryStore::new(&settings.data_dir));
-        match (settings.database_url.is_some(), db) {
-            (true, Some(pool)) => Self {
+        if let (true, Some(pool)) = (settings.database_url.is_some(), db) {
+            Self {
                 thread: Arc::new(PgThreadStore::new(pool.clone())),
                 workspace: Arc::new(PgWorkspaceStore::new(pool.clone())),
                 artifact: Arc::new(PgArtifactStore::new(pool.clone())),
@@ -178,15 +178,22 @@ impl Stores {
                 subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
                 insight: Arc::new(PgInsightStore::new(pool.clone())),
-            },
-            _ => Self {
+            }
+        } else {
+            let memory_snapshots = Arc::new(MemoryMcpSnapshotStore::new());
+            Self {
                 thread: Arc::new(MemoryThreadStore::new()),
                 workspace: Arc::new(MemoryWorkspaceStore::new()),
                 artifact: Arc::new(MemoryArtifactStore::new()),
                 review: Arc::new(MemoryCodeReviewStore::new()),
-                mcp: Arc::new(MemoryMcpStore::new()),
-                mcp_user: Arc::new(MemoryUserMcpStore::new()),
-                mcp_snapshots: Arc::new(MemoryMcpSnapshotStore::new()),
+                // 内存模式下三者在不同 Arc 里：配置变更要能清掉同一份快照/发现
+                // 缓存，所以 mcp / mcp_user 拿 snapshot store 的共享句柄（issue #256）。
+                // Postgres 模式在 update 的同一事务里清，不需要这层接线。
+                mcp: Arc::new(MemoryMcpStore::new().with_snapshots(memory_snapshots.handle())),
+                mcp_user: Arc::new(
+                    MemoryUserMcpStore::new().with_snapshots(memory_snapshots.handle()),
+                ),
+                mcp_snapshots: memory_snapshots.clone(),
                 user: Arc::new(MemoryUserStore::new()),
                 user_center: Arc::new(MemoryUserCenterStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
@@ -208,7 +215,7 @@ impl Stores {
                 subagent: Arc::new(MemorySubAgentStore::new()),
                 inbox: Arc::new(MemoryInboxStore::new()),
                 insight: Arc::new(MemoryInsightStore::new()),
-            },
+            }
         }
     }
 }
