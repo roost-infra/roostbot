@@ -94,6 +94,7 @@ pub mod plugins_package;
 pub mod price_monitor;
 pub mod ptc_runs;
 pub mod ratelimit;
+mod research_tools;
 pub mod router;
 pub mod routes;
 pub mod run_lease;

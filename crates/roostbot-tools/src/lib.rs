@@ -17,6 +17,7 @@ pub mod code_exec;
 pub mod exec;
 pub mod fs;
 pub mod plan;
+pub mod research;
 pub mod skills;
 pub mod subagent;
 pub mod tool_args;
@@ -67,6 +68,19 @@ pub use fs::{
     fs_tools, is_platform_skill_locked, is_within_workspace,
 };
 pub use plan::{PlanState, UpdatePlan};
+pub use research::{
+    DEFAULT_HISTORY_LIMIT, DEFAULT_KNOWLEDGE_LIMIT, DEFAULT_NEWS_LIMIT, DEFAULT_PROVIDER_TIMEOUT,
+    DEFAULT_RESEARCH_TIMEOUT, DEFAULT_WEB_RESULTS, HistoryEntry, HistoryKind, HistoryQuery,
+    KNOWLEDGE_SEARCH_TOOL, KnowledgeHit, KnowledgeSearch, KnowledgeSearchArgs,
+    KnowledgeSearchService, MAX_HISTORY_LIMIT, MAX_KNOWLEDGE_LIMIT, MAX_KNOWLEDGE_SNIPPET_CHARS,
+    MAX_NEWS_LIMIT, MAX_NEWS_SUMMARY_CHARS, MAX_PROVIDER_NAME_CHARS, MAX_SNIPPET_CHARS,
+    MAX_TITLE_CHARS, MAX_WEB_RESULTS, NEWS_TOOL, News, NewsFeed, NewsItem, NewsQuery, NewsService,
+    NewsToolArgs, PORTFOLIO_TOOL, Portfolio, PortfolioArgs, PortfolioHolding, PortfolioService,
+    ResearchActor, ResearchError, ResearchToolsDeps, WEB_SEARCH_TOOL, WORKSPACE_HISTORY_TOOL,
+    WebSearch, WebSearchArgs, WebSearchHit, WebSearchProvider, WebSearchReply, WebSearchResult,
+    WebSearchService, WorkspaceHistory, WorkspaceHistoryArgs, WorkspaceHistoryService,
+    with_research_tools,
+};
 pub use skills::{
     LOAD_SKILL_TOOL, LoadSkill, LoadSkillArgs, SkillCatalog, SkillDocument, SkillSource,
     SkillToolsDeps, with_skill_tools,

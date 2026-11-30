@@ -1232,7 +1232,18 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         if let Some(fs) = turn_fs {
             widget = widget.with_fs(fs);
         }
+        // 研究工具（issue #176）：web_search / news / portfolio / knowledge_search /
+        // workspace_history。`agent_deps.user_id` 是这一轮的归属主体，先留一份
+        // 再把它交给 `with_agent_tools`；能力缺失时各工具单独不注册。
+        let research_user = agent_deps.user_id.clone();
         let registry = roostbot_tools::with_agent_tools(registry, agent_deps.with_widget(widget));
+        let registry = crate::research_tools::attach(
+            registry,
+            &state,
+            &research_user,
+            thread_id,
+            workspace_id,
+        );
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
         // 桌面 gate：用户正握着这台电脑的 control 时，agent 的写工具要拒绝。
         // 工作区没绑电脑（本地 / 测试）时 gate 是透传，不改变既有行为。
