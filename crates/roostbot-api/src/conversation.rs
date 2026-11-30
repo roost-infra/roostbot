@@ -2369,6 +2369,7 @@ mod tests {
                 skills: Vec::new(),
                 known_skills: None,
                 comments: Vec::new(),
+                comment_reading: None,
                 model,
                 context_window: 128_000,
                 bot: None,

@@ -457,9 +457,9 @@ impl KnowledgeSearchService for ApiKnowledgeSearch {
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<KnowledgeHit>, ResearchError> {
         let Json(value) = search_knowledge(
             State(self.state.clone()),
-            Principal {
-                user_id: self.user_id.clone(),
-            },
+            // 内部调用：只有用户 id（`org_id = None`、无角色），用身份边界的
+            // 标准构造器（`Principal::new` 的文档就是"内部调用/测试构造用"）。
+            Principal::new(self.user_id.clone()),
             Query(SearchQuery {
                 q: query.to_owned(),
                 limit: Some(limit),
