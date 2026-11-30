@@ -34,6 +34,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures_util::Stream;
 use roostbot_core::ComputerId;
+use roostbot_db::{NewSandboxRun, SandboxRunRepo};
 use roostbot_exec::{
     ExecError, ExecRequest, ExecServer, SandboxFailureKind, SandboxHandle, SandboxProvider,
     SandboxProviderKind, SandboxSpec, SandboxState,
@@ -625,6 +626,9 @@ impl<'a> ComputerService<'a> {
         if !deleted {
             return Err(ComputerError::NotFound);
         }
+        // #231：软删 = 这段沙箱生命周期结束。先落用量事实（provider 从 handle 取），
+        // 再异步销毁供应商侧；上报本身由 worker 做，不阻塞接口。
+        self.record_sandbox_closed(&computer, Utc::now()).await;
         // 异步销毁供应商侧：先回应客户端，销毁失败只记日志（软删已经落库）。
         if let Some(handle) = Self::handle_of(&computer)
             && let Some(provider) = self.provider_for(computer.kind)
@@ -761,6 +765,7 @@ impl<'a> ComputerService<'a> {
                 computer.provider_ref = Some(handle.id);
                 computer.last_error = None;
                 computer.last_activity_at = Some(now_rfc3339());
+                mark_sandbox_started(&mut computer);
                 let saved = self.store().update(&computer).await?;
                 if from != saved.status {
                     publish_event(saved.id, from, saved.status);
@@ -859,6 +864,7 @@ impl<'a> ComputerService<'a> {
                 computer.provider_ref = Some(handle.id);
                 computer.last_error = None;
                 computer.last_activity_at = Some(now_rfc3339());
+                mark_sandbox_started(&mut computer);
                 self.transition(&mut computer, ComputerStatus::Running)
                     .await?;
                 Ok(ComputerView::of(&computer))
@@ -895,6 +901,13 @@ impl<'a> ComputerService<'a> {
             self.transition(&mut computer, ComputerStatus::Error)
                 .await?;
             return Err(self.provider_error(computer.id, computer.resource_tier, &error));
+        }
+        // #231：停机 = 这段沙箱用量结束。写失败只告警，不拦停机（停机是用户动作）。
+        if matches!(
+            computer.status,
+            ComputerStatus::Stopping | ComputerStatus::Running
+        ) {
+            self.record_sandbox_closed(&computer, Utc::now()).await;
         }
         computer.stopped_at = Some(now_rfc3339());
         self.transition(&mut computer, ComputerStatus::Stopped)
@@ -979,6 +992,8 @@ impl<'a> ComputerService<'a> {
             // 已经没了也算删好（Gone 是状态不是错误）；其余失败保留线索继续重建。
             tracing::warn!(error = %error, computer_id = %computer.id, "reinstall 前 remove 失败");
         }
+        // #231：旧沙箱在这台机器上结束（重建后的新沙箱会拿新的 provider_ref）。
+        self.record_sandbox_closed(&computer, Utc::now()).await;
         if let Some(old_ref) = old_ref {
             push_provider_history(&mut computer.provider_config, &old_ref);
         }
@@ -991,6 +1006,7 @@ impl<'a> ComputerService<'a> {
                 computer.provider_ref = Some(handle.id);
                 computer.last_error = None;
                 computer.last_activity_at = Some(now_rfc3339());
+                mark_sandbox_started(&mut computer);
                 self.transition(&mut computer, ComputerStatus::Running)
                     .await?;
                 Ok(ComputerView::of(&computer))
@@ -1512,6 +1528,58 @@ impl<'a> ComputerService<'a> {
         Ok(saved)
     }
 
+    /// #231：把一次沙箱关闭写成 `sandbox_runs` 一行，交给 worker 上报。
+    ///
+    /// provider 从现有 handle 取（`SandboxHandle::provider`），资源从机器档位取。
+    /// 同一 `(provider, sandbox_id)` 重复关闭只会留一行；写失败不改变机器状态机。
+    async fn record_sandbox_closed(&self, computer: &ComputerRecord, ended_at: DateTime<Utc>) {
+        if computer.kind == ComputerKind::Ssh {
+            return;
+        }
+        let Some(handle) = Self::handle_of(computer) else {
+            return;
+        };
+        let Some(pool) = self.state.db.as_ref() else {
+            tracing::debug!(
+                computer = %computer.id,
+                "没有数据库，沙箱用量不落库（worker 无从上报）"
+            );
+            return;
+        };
+        let (cpu, memory_gb, disk_gb) = usage_resources(computer.resource_tier);
+        let started_at = sandbox_started_at(computer).unwrap_or(ended_at);
+        let run = NewSandboxRun {
+            sandbox_id: handle.id.clone(),
+            user_id: computer.user_id.clone(),
+            provider: handle.provider.as_str().to_owned(),
+            cpu,
+            memory_gb,
+            disk_gb,
+            started_at,
+            ended_at,
+            tier: computer.resource_tier.as_str().to_owned(),
+        };
+        match SandboxRunRepo::insert_closed(pool, &run).await {
+            Ok(true) => tracing::info!(
+                computer = %computer.id,
+                provider = run.provider,
+                sandbox = run.sandbox_id,
+                "沙箱已关闭，用量已落库等待上报"
+            ),
+            Ok(false) => tracing::debug!(
+                computer = %computer.id,
+                sandbox = run.sandbox_id,
+                "同一沙箱已记录过关闭事实，跳过"
+            ),
+            Err(error) => tracing::warn!(
+                computer = %computer.id,
+                sandbox = run.sandbox_id,
+                error = %error,
+                "沙箱用量落库失败（不拦停机）"
+            ),
+        }
+    }
+
     fn handle_of(computer: &ComputerRecord) -> Option<SandboxHandle> {
         computer.provider_ref.as_ref().map(|provider_ref| {
             SandboxHandle::new(provider_ref.clone(), sandbox_kind(computer.kind))
@@ -1829,6 +1897,62 @@ impl<'a> ComputerService<'a> {
                 computer_id: Some(computer_id.to_string()),
             }
         }
+    }
+}
+
+/// 在 `provider_config` 里记下这次沙箱起跑时刻（#231 的 `started_at` 来源）。
+///
+/// `provider_config` 是内部列，不会出现在任何响应里；旧行缺这个键时
+/// [`sandbox_started_at`] 回退到 `last_activity_at` / `created_at`。
+fn mark_sandbox_started(computer: &mut ComputerRecord) {
+    if let Some(config) = computer.provider_config.as_object_mut() {
+        config.insert(
+            "sandbox_started_at".to_owned(),
+            Value::String(now_rfc3339()),
+        );
+    }
+    if let Some(started_at) = computer
+        .provider_config
+        .get("sandbox_started_at")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        tracing::debug!(computer = %computer.id, started_at, "记录沙箱起跑时刻");
+    }
+}
+
+/// 沙箱起跑时刻：优先 `provider_config.sandbox_started_at`，旧行回退到
+/// `last_activity_at`，最后才用 `created_at`。解析失败返回 `None`（调用方用
+/// `ended_at` 兜底，秒数按 0 计，不伪造一段长用量）。
+fn sandbox_started_at(computer: &ComputerRecord) -> Option<DateTime<Utc>> {
+    computer
+        .provider_config
+        .get("sandbox_started_at")
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .or_else(|| {
+            computer
+                .last_activity_at
+                .as_deref()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|at| at.with_timezone(&Utc))
+        })
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(&computer.created_at)
+                .ok()
+                .map(|at| at.with_timezone(&Utc))
+        })
+}
+
+/// 档位 → 上报资源。与 `roostbot-sandbox` 的 `SandboxTier::resources()` 对齐；
+/// `xlarge` 是 E2B 的额外档位（standard 的 8 倍），这里给一组单调递增的值。
+const fn usage_resources(tier: ResourceTier) -> (f64, f64, i32) {
+    match tier {
+        ResourceTier::Standard => (2.0, 4.0, 10),
+        ResourceTier::Performance => (4.0, 8.0, 20),
+        ResourceTier::Max => (8.0, 16.0, 40),
+        ResourceTier::Xlarge => (16.0, 32.0, 80),
     }
 }
 

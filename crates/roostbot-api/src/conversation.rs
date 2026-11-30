@@ -1625,6 +1625,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     }),
                 )
                 .await;
+                // issue #231：release 失败会落 `run_settlements`，worker 用同一幂等键
+                // 重试；没有配置 Console 时这里是 no-op。
+                if let Some(usage) = &usage {
+                    crate::billing::release_run_usage(&state, &user_id, run_id, usage).await;
+                }
             }
             Ok(None) => tracing::warn!(%thread_id, "回合结束但线程没有 owner，跳过变更流"),
             Err(err) => tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流"),

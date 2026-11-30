@@ -328,6 +328,11 @@ pub struct AppState {
     ///
     /// 与 [`Stores::integrations`] 不同：那个是账号存储，这个是部署配置。
     pub integrations: Arc<Integrations>,
+    /// Console 服务间计费客户端（#231）。`None` = 这个部署没配置 Console，
+    /// 不做 release / 沙箱上报（不是错误：OSS / 未接账单的部署就该惰性）。
+    ///
+    /// trait 而非常量：worker / 契约测试注入假实现，离网断言幂等与重试分类。
+    pub billing: Option<Arc<dyn roostbot_billing::BillingBackend>>,
     /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
     pub sec_fetcher: Arc<dyn SecFetcher>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
@@ -378,6 +383,8 @@ pub struct AppStateBuilder {
     integrations: Option<Arc<dyn IntegrationStore>>,
     /// 部署配置（与上面同名字段的区别见 [`AppState::integrations`]）。
     config_integrations: Option<Arc<Integrations>>,
+    /// Console 服务间计费客户端；默认 `None`（未配置 Console = 惰性）。
+    billing: Option<Arc<dyn roostbot_billing::BillingBackend>>,
     /// SEC 抓取实现；默认是真实 HTTP。
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
     memory: Option<Arc<dyn MemoryStore>>,
@@ -544,6 +551,19 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_config_integrations(mut self, integrations: Arc<Integrations>) -> Self {
         self.config_integrations = Some(integrations);
+        self
+    }
+
+    /// 显式注入 Console 计费客户端（#231）。
+    ///
+    /// 生产入口在配置了 `ROOSTBOT_CONSOLE_BASE_URL` 时注入；不注入 = 不做
+    /// release / 沙箱上报。契约测试注入假实现，离网断言分类与幂等。
+    #[must_use]
+    pub fn with_billing_backend(
+        mut self,
+        billing: Arc<dyn roostbot_billing::BillingBackend>,
+    ) -> Self {
+        self.billing = Some(billing);
         self
     }
 
@@ -958,6 +978,7 @@ impl AppStateBuilder {
             integrations: self
                 .config_integrations
                 .unwrap_or_else(|| Arc::new(Integrations::default())),
+            billing: self.billing,
             sec_fetcher: self
                 .sec_fetcher
                 .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),
@@ -1116,6 +1137,7 @@ impl AppState {
             grants: None,
             integrations: None,
             config_integrations: None,
+            billing: None,
             sec_fetcher: None,
             memory: None,
             skills: None,

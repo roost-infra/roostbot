@@ -27,7 +27,11 @@ use chrono::{TimeDelta, Utc};
 use roostbot_api::V2SecretBox;
 use roostbot_api::gateway::{GATEWAY_URL_ENV, HttpGrantIssuer, SERVICE_TOKEN_ENV};
 use roostbot_api::{AppState, AppStateBuilder};
+use roostbot_billing::{
+    ConsoleBillingClient, ReleaseRequest, RetryClass, SandboxResources, SandboxUsageRequest,
+};
 use roostbot_core::{Env, Settings};
+use roostbot_db::{RunSettlementRepo, RunSettlementRow, SandboxRunRepo, SandboxRunRow};
 use roostbot_store::ApprovalStore;
 use roostbot_telemetry::TelemetryConfig;
 use tracing::Instrument;
@@ -89,6 +93,22 @@ const RUN_REAPER_INTERVAL: TimeDelta = TimeDelta::seconds(60);
 const RUN_WAKER_JOB: &str = "run_waker";
 const RUN_WAKER_INTERVAL: TimeDelta = TimeDelta::seconds(5);
 
+/// issue #231：沙箱关闭后的用量上报。每轮只由拿到这条 job 的 worker 执行；
+/// 行级再用 `for update skip locked` + 租约做 CAS，多副本也不会重复上报。
+const SANDBOX_USAGE_REPORT_JOB: &str = "sandbox_usage_report";
+const SANDBOX_USAGE_REPORT_INTERVAL: TimeDelta = TimeDelta::seconds(30);
+const SANDBOX_USAGE_REPORT_BATCH: i64 = 50;
+
+/// issue #231：release 失败（Console 不可达）后的 settle_pending 重试。
+const RUN_SETTLEMENT_JOB: &str = "run_settlement_retry";
+const RUN_SETTLEMENT_INTERVAL: TimeDelta = TimeDelta::seconds(30);
+const RUN_SETTLEMENT_BATCH: i64 = 50;
+
+/// 账单行的认领租约：处理一批最多几十秒，60 秒足够；超时后别的 worker 可重认领。
+const BILLING_CLAIM_LEASE_SECONDS: i32 = 60;
+/// 可重试失败的最大退避（秒）。5s 起步翻倍，封顶 5 分钟。
+const BILLING_MAX_BACKOFF_SECONDS: i64 = 300;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
@@ -113,6 +133,8 @@ async fn main() -> anyhow::Result<()> {
     seed_wakeup_sweep(&pool).await?;
     seed_run_reaper(&pool).await?;
     seed_run_waker(&pool).await?;
+    seed_sandbox_usage_report(&pool).await?;
+    seed_run_settlement(&pool).await?;
 
     // 网关（ADR 0023）：worker 起回合（`automation_fire` / 唤醒的 `start_turn`）
     // 与 API 走**同一条** grant 申请路径，所以接线与失败语义也必须一致——
@@ -125,6 +147,10 @@ async fn main() -> anyhow::Result<()> {
         .with_telemetry(telemetry.telemetry())
         .with_secret_box(Arc::new(secrets));
     builder = with_gateway(builder, gateway);
+    // #231：Console 配置了才启用上报 / 结算；未配置时保持惰性（不建表、不发请求）。
+    if let Some(billing) = ConsoleBillingClient::from_env() {
+        builder = builder.with_billing_backend(Arc::new(billing));
+    }
     let state = builder.build();
     // jobs / approvals / inbox / 连接池的 15s 采样（worker 也开：两个进程各报一份，
     // 进程级 gauge 本来就该按实例区分）。
@@ -342,6 +368,38 @@ async fn seed_run_waker(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 启动时播种一次沙箱用量上报任务（幂等）。
+async fn seed_sandbox_usage_report(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted = roostbot_db::JobRepo::ensure_scheduled(
+        pool,
+        SANDBOX_USAGE_REPORT_JOB,
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .context("播种沙箱用量上报任务失败")?;
+    if inserted {
+        tracing::info!(kind = SANDBOX_USAGE_REPORT_JOB, "已播种沙箱用量上报任务");
+    }
+    Ok(())
+}
+
+/// 启动时播种一次 settle_pending 重试任务（幂等）。
+async fn seed_run_settlement(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let inserted = roostbot_db::JobRepo::ensure_scheduled(
+        pool,
+        RUN_SETTLEMENT_JOB,
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .context("播种回合结算重试任务失败")?;
+    if inserted {
+        tracing::info!(kind = RUN_SETTLEMENT_JOB, "已播种回合结算重试任务");
+    }
+    Ok(())
+}
+
 /// 启动时播种一次清扫任务（幂等）：没有 queued/running 的同类任务才插。
 ///
 /// 链条中断（比如清扫任务连续失败进了 dead）后，下一次 worker 重启会重新播种。
@@ -433,6 +491,8 @@ async fn process_job(
         WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
         RUN_REAPER_JOB => run_run_reaper(state, pool).await,
         RUN_WAKER_JOB => run_run_waker(state, pool, worker_id).await,
+        SANDBOX_USAGE_REPORT_JOB => run_sandbox_usage_report(state, pool).await,
+        RUN_SETTLEMENT_JOB => run_run_settlement(state, pool).await,
         other => Err(format!("未注册的任务类型: {other}")),
     }
 }
@@ -643,6 +703,266 @@ async fn run_run_waker(
     .map_err(|err| format!("自排下一次 run_waker 失败: {err}"))
 }
 
+/// #231：上报一轮已关闭沙箱的用量，并把下一轮排进 `jobs` 表（30 秒后）。
+///
+/// 单条失败按 [`RetryClass`] 落库：
+/// - `Retryable`（网络 / 5xx / 401/402/403/404）：保留 `reported_at = null`，退避重试；
+/// - `Permanent`（其余 4xx）：`reported_at = now()` + `report_error`（settled + error）；
+/// - `AlreadySettled`（409）：按已上报处理。
+///
+/// 上报成功但落库失败时只记日志：租约过期后会再上报，Console 用同一幂等键去重。
+async fn run_sandbox_usage_report(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    let Some(billing) = state.billing.clone() else {
+        // 未配置 Console：链条照常自排，配置后无需重启 worker。
+        return reschedule_billing(
+            pool,
+            SANDBOX_USAGE_REPORT_JOB,
+            SANDBOX_USAGE_REPORT_INTERVAL,
+        )
+        .await;
+    };
+    let claimed = SandboxRunRepo::claim_due(
+        pool,
+        SANDBOX_USAGE_REPORT_BATCH,
+        BILLING_CLAIM_LEASE_SECONDS,
+    )
+    .await
+    .map_err(|err| format!("认领沙箱用量失败: {err}"))?;
+    if !claimed.is_empty() {
+        tracing::info!(count = claimed.len(), "沙箱用量上报：本轮认领");
+    }
+    for row in claimed {
+        let request = sandbox_usage_request(&row);
+        let outcome = match billing.report_sandbox_usage(&request).await {
+            Ok(()) => {
+                match SandboxRunRepo::mark_reported(pool, &row.provider, &row.sandbox_id).await {
+                    Ok(_) => "ok",
+                    Err(err) => {
+                        tracing::error!(
+                            sandbox = %row.sandbox_id,
+                            error = %err,
+                            "沙箱用量已上报但落库失败（租约过期后会再报，幂等键防重复扣）"
+                        );
+                        "error"
+                    }
+                }
+            }
+            Err(error) => match error.class() {
+                RetryClass::AlreadySettled => {
+                    let _ =
+                        SandboxRunRepo::mark_reported(pool, &row.provider, &row.sandbox_id).await;
+                    "already_settled"
+                }
+                RetryClass::Retryable => {
+                    let next_at = billing_retry_at(row.report_attempts);
+                    let _ = SandboxRunRepo::mark_retryable(
+                        pool,
+                        &row.provider,
+                        &row.sandbox_id,
+                        &error.to_string(),
+                        next_at,
+                    )
+                    .await;
+                    tracing::warn!(
+                        sandbox = %row.sandbox_id,
+                        attempts = row.report_attempts,
+                        error = %error,
+                        "沙箱用量上报失败，已按退避重试"
+                    );
+                    "retry"
+                }
+                RetryClass::Permanent => {
+                    let _ = SandboxRunRepo::mark_rejected(
+                        pool,
+                        &row.provider,
+                        &row.sandbox_id,
+                        &error.to_string(),
+                    )
+                    .await;
+                    tracing::error!(
+                        sandbox = %row.sandbox_id,
+                        error = %error,
+                        "沙箱用量上报被 Console 拒绝（不可重试），已 settled + error"
+                    );
+                    "rejected"
+                }
+            },
+        };
+        state.telemetry.billing_sandbox_report(outcome);
+    }
+    reschedule_billing(
+        pool,
+        SANDBOX_USAGE_REPORT_JOB,
+        SANDBOX_USAGE_REPORT_INTERVAL,
+    )
+    .await
+}
+
+/// #231：重试一轮 settle_pending（release 失败落下的队列）。
+///
+/// `payload` 是首次 release 的完整 JSON，重试**不重新构造**请求；幂等键不变，
+/// Console 侧不会重复扣。409 视为已结算，成功时把 `charged_credits` 记回队列。
+async fn run_run_settlement(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    let Some(billing) = state.billing.clone() else {
+        return reschedule_billing(pool, RUN_SETTLEMENT_JOB, RUN_SETTLEMENT_INTERVAL).await;
+    };
+    let claimed =
+        RunSettlementRepo::claim_due(pool, RUN_SETTLEMENT_BATCH, BILLING_CLAIM_LEASE_SECONDS)
+            .await
+            .map_err(|err| format!("认领待结算回合失败: {err}"))?;
+    if !claimed.is_empty() {
+        tracing::info!(count = claimed.len(), "回合结算重试：本轮认领");
+    }
+    for row in claimed {
+        let outcome = settle_one(state, pool, billing.as_ref(), &row).await;
+        state.telemetry.billing_settlement(outcome);
+    }
+    reschedule_billing(pool, RUN_SETTLEMENT_JOB, RUN_SETTLEMENT_INTERVAL).await
+}
+
+async fn settle_one(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    billing: &dyn roostbot_billing::BillingBackend,
+    row: &RunSettlementRow,
+) -> &'static str {
+    let request: ReleaseRequest = match serde_json::from_value(row.payload.clone()) {
+        Ok(request) => request,
+        Err(error) => {
+            // payload 坏掉（迁移 / 手工改库）：留痕，不再无限重试。
+            let _ = RunSettlementRepo::mark_rejected(pool, row.run_id, &error.to_string()).await;
+            tracing::error!(
+                run_id = %row.run_id,
+                error = %error,
+                "run_settlements.payload 非法，标记 settled + error"
+            );
+            return "rejected";
+        }
+    };
+    match billing.release_run(&request).await {
+        Ok(receipt) => {
+            if let Err(error) =
+                RunSettlementRepo::mark_settled(pool, row.run_id, receipt.charged_credits).await
+            {
+                tracing::error!(
+                    run_id = %row.run_id,
+                    error = %error,
+                    "结算成功但回写 run_settlements 失败（租约过期后会再结算，幂等键防重复扣）"
+                );
+                return "error";
+            }
+            record_pending_age(state, row);
+            tracing::info!(
+                run_id = %row.run_id,
+                charged_credits = receipt.charged_credits.unwrap_or_default(),
+                attempts = row.attempts,
+                "settle_pending 重试成功"
+            );
+            "ok"
+        }
+        Err(error) => match error.class() {
+            RetryClass::AlreadySettled => {
+                let _ = RunSettlementRepo::mark_settled(pool, row.run_id, None).await;
+                record_pending_age(state, row);
+                "already_settled"
+            }
+            RetryClass::Retryable => {
+                let next_at = billing_retry_at(row.attempts);
+                let _ = RunSettlementRepo::mark_retryable(
+                    pool,
+                    row.run_id,
+                    &error.to_string(),
+                    next_at,
+                )
+                .await;
+                tracing::warn!(
+                    run_id = %row.run_id,
+                    attempts = row.attempts,
+                    error = %error,
+                    "settle_pending 重试失败，继续退避"
+                );
+                "retry"
+            }
+            RetryClass::Permanent => {
+                let _ =
+                    RunSettlementRepo::mark_rejected(pool, row.run_id, &error.to_string()).await;
+                tracing::error!(
+                    run_id = %row.run_id,
+                    error = %error,
+                    "settle_pending 被 Console 拒绝（不可重试），已 settled + error"
+                );
+                "rejected"
+            }
+        },
+    }
+}
+
+fn record_pending_age(state: &AppState, row: &RunSettlementRow) {
+    let pending_seconds = millis_to_seconds((Utc::now() - row.created_at).num_milliseconds());
+    state
+        .telemetry
+        .billing_settlement_pending_age(pending_seconds);
+}
+
+/// 毫秒 → 秒；负值夹到 0（时钟回拨不记负用量）。
+#[allow(clippy::cast_precision_loss)] // 毫秒数在 f64 精确范围内（与 claim_latency 同口径）
+fn millis_to_seconds(millis: i64) -> f64 {
+    millis.max(0) as f64 / 1_000.0
+}
+
+/// 沙箱行 → Console 请求。纯函数，单测覆盖秒数夹取与幂等键。
+fn sandbox_usage_request(row: &SandboxRunRow) -> SandboxUsageRequest {
+    let seconds = millis_to_seconds((row.ended_at - row.started_at).num_milliseconds());
+    SandboxUsageRequest {
+        idempotency_key: roostbot_billing::sandbox_usage_key(&row.provider, &row.sandbox_id),
+        user_id: row.user_id.clone(),
+        provider: row.provider.clone(),
+        sandbox_id: row.sandbox_id.clone(),
+        resources: SandboxResources {
+            cpu: row.cpu,
+            memory_gb: row.memory_gb,
+            disk_gb: u32::try_from(row.disk_gb).unwrap_or(0),
+        },
+        seconds,
+        tier: Some(row.tier.clone()),
+        started_at: row
+            .started_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ended_at: row
+            .ended_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    }
+}
+
+/// 可重试失败的下次时刻：5s 起步翻倍，封顶 5 分钟。
+///
+/// `attempts` 是 claim 时的计数（已 +1）；夹到 1..=6，避免移位溢出。
+fn billing_retry_at(attempts: i32) -> chrono::DateTime<Utc> {
+    let exponent = u32::try_from(attempts.clamp(1, 6)).unwrap_or(1);
+    let delay = 5_i64
+        .checked_shl(exponent)
+        .unwrap_or(BILLING_MAX_BACKOFF_SECONDS)
+        .min(BILLING_MAX_BACKOFF_SECONDS);
+    Utc::now() + TimeDelta::seconds(delay)
+}
+
+/// 自排下一轮账单任务。失败才返回 `Err`（交给 `JobRepo::fail` 退避重试）。
+async fn reschedule_billing(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    interval: TimeDelta,
+) -> Result<(), String> {
+    roostbot_db::JobRepo::enqueue(
+        pool,
+        kind,
+        &serde_json::json!({}),
+        Some(Utc::now() + interval),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| format!("自排下一次 {kind} 失败: {err}"))
+}
+
 /// 记一轮清扫的结果，然后**一定**等 `enqueue` 完成。
 ///
 /// 清扫失败只 `error!`，不变成这个函数的 `Err`（见 [`run_run_reaper`]）。
@@ -782,6 +1102,51 @@ mod tests {
         assert!(
             immediate.abs() < f64::EPSILON,
             "立刻认领必须是 0，实际 {immediate}"
+        );
+    }
+
+    /// #231：沙箱行 → Console 请求必须使用稳定幂等键；负时长夹到 0。
+    #[test]
+    fn sandbox_usage_request_uses_the_stable_idempotency_key() {
+        let ended = chrono::DateTime::from_timestamp(1_700_000_060, 0).expect("合法时间");
+        let row = roostbot_db::SandboxRunRow {
+            sandbox_id: "sb-1".to_owned(),
+            user_id: "user-1".to_owned(),
+            provider: "daytona".to_owned(),
+            cpu: 2.0,
+            memory_gb: 4.0,
+            disk_gb: 10,
+            started_at: ended + chrono::TimeDelta::seconds(30),
+            ended_at: ended,
+            tier: "standard".to_owned(),
+            reported_at: None,
+            report_error: None,
+            report_attempts: 1,
+            next_report_at: ended,
+            report_lease_until: None,
+        };
+        let request = super::sandbox_usage_request(&row);
+        assert_eq!(request.idempotency_key, "roostbot:daytona:sb-1");
+        assert!(
+            request.seconds.abs() < f64::EPSILON,
+            "结束早于开始（时钟回拨）必须夹到 0，实际 {}",
+            request.seconds
+        );
+        assert_eq!(request.resources.disk_gb, 10);
+    }
+
+    /// #231：可重试退避单调且封顶（避免无限增长 / 移位溢出）。
+    #[test]
+    fn billing_retry_backoff_is_bounded() {
+        let now = chrono::Utc::now();
+        let first = (super::billing_retry_at(1) - now).num_seconds();
+        let later = (super::billing_retry_at(3) - now).num_seconds();
+        assert!(first >= 5, "第一次重试不能立刻打爆 Console");
+        assert!(later > first, "退避必须随 attempts 增长");
+        let capped = (super::billing_retry_at(100) - now).num_seconds();
+        assert!(
+            capped <= super::BILLING_MAX_BACKOFF_SECONDS + 1,
+            "退避必须封顶，实际 {capped}s"
         );
     }
 
