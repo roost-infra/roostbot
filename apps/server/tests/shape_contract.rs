@@ -1692,7 +1692,7 @@ async fn artifacts_responses_match_fixtures() {
     assert_eq!(body["default"]["rule"], "new", "{body}");
     assert_eq!(
         body["default"]["workspace_id"],
-        workspace_id.to_string(),
+        workspace_id.as_str(),
         "没有目标时新建位置 = 制品工作区: {body}"
     );
     assert_fixture("artifact-destinations", &body);

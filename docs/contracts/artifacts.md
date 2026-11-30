@@ -177,7 +177,7 @@ GET    /v1/artifacts/threads/{thread_id}/queued-comments           线程待处�
     "configured": false,
     "destinations": [],
     // 前端 ArtifactDestinations
-    "default": { "rule": "bound", "thread": null, "workspace_id": "…" },
+    "default": { "rule": "new", "thread": null, "workspace_id": "…" },
     "bound":   null,   // 制品绑定的线程（可用时）
     "beside":  null,   // ?beside= 那条对话（可用时）
     "creator": null    // 生成该制品的 agent 线程（origin_thread_id，可用时）
