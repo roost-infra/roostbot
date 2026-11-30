@@ -609,10 +609,10 @@ impl HttpMcpDiscovery {
         let mut drafts: Vec<SnapshotToolDraft> = Vec::new();
         let mut schema_chars = 0_usize;
         for page in 0..MAX_DISCOVERY_PAGES {
-            let params = cursor
-                .as_ref()
-                .map(|cursor| serde_json::json!({ "cursor": cursor }))
-                .unwrap_or_else(|| serde_json::json!({}));
+            let params = cursor.as_ref().map_or_else(
+                || serde_json::json!({}),
+                |cursor| serde_json::json!({ "cursor": cursor }),
+            );
             let list = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 2 + page,

@@ -1054,9 +1054,9 @@ fn import_result<T: Serialize>(rows: &[T], config_version: u64) -> Value {
 /// `POST .../discover` 响应里的一条工具（前端 `McpToolSummary` 的最小子集）。
 ///
 /// 与 `GET .../tools` 的 `ToolView` 分开：那个端点是旧的 `schema/source` 形状，
-/// 而 discover 是前端「探测」面板直接消费的 `McpDiscoveryResult`（`input_schema`
-/// + `binding_source`；调用点
-/// `apps/web/src/pages/ChatAgent/utils/api/mcp.ts:discoverWorkspaceMcpServer`）。
+/// 而 discover 是前端「探测」面板直接消费的 `McpDiscoveryResult`
+/// （`input_schema` / `binding_source`；调用点见
+/// `apps/web/src/pages/ChatAgent/utils/api/mcp.ts` 的 `discoverWorkspaceMcpServer`）。
 #[derive(Debug, Serialize)]
 pub struct DiscoverToolView {
     pub name: String,

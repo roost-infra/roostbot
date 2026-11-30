@@ -573,8 +573,7 @@ impl SandboxStdioBridge {
         for page in 0..8_u64 {
             let params = cursor
                 .as_ref()
-                .map(|cursor| json!({ "cursor": cursor }))
-                .unwrap_or_else(|| json!({}));
+                .map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
             let reply = self
                 .request(
                     json!({"jsonrpc": "2.0", "id": 2 + page, "method": "tools/list", "params": params}),
