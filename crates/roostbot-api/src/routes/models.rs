@@ -92,10 +92,19 @@ pub async fn list_models(
         .collect();
 
     let default = state.catalog.default_key();
+    let roles = state.catalog.role_defaults();
     let system_defaults = if default.is_empty() {
         json!({})
     } else {
-        json!({ "default_model": default })
+        // issue #244：角色也暴露给前端（`SystemDefaults` 已读这些键）。
+        // 空角色已按回退规则展开，前端拿到的是可直接展示/写回的 key。
+        json!({
+            "default_model": roles.default_model,
+            "background_model": roles.background_model,
+            "compaction_model": roles.compaction_model,
+            "fetch_model": roles.fetch_model,
+            "fallback_models": roles.fallback_models,
+        })
     };
 
     Json(json!({

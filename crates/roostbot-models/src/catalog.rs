@@ -80,6 +80,39 @@ const fn default_visible() -> bool {
     true
 }
 
+/// 启动清单里的模型角色（issue #244）。
+///
+/// 角色只决定"哪类任务用哪个 key"，不改变模型条目的套餐 / 可见性规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelRole {
+    /// 对话主模型（`default`）。
+    Default,
+    /// 后台任务（标题 / 摘要 / 记忆）；空 = 跟随主模型。
+    Background,
+    /// 上下文压缩；空 = 跟随主模型（会话自己的模型）。
+    Compaction,
+    /// 抓取 / 检索类后台任务；空 = 跟随 background。
+    Fetch,
+}
+
+/// 角色解析后的默认 key（`GET /api/v1/models` 的 `system_defaults` 直接用它）。
+///
+/// 空角色已经按回退规则展开，所以这里每个字段都是**可直接解析**的 key。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RoleDefaults {
+    pub default_model: String,
+    pub background_model: String,
+    pub compaction_model: String,
+    pub fetch_model: String,
+    pub fallback_models: Vec<String>,
+}
+
+/// 非空（去首尾空白）的配置值；空 = 该角色没有显式配置。
+fn non_empty(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 /// provider 家族（issue #187）。
 ///
 /// 两家协议形状**结构性地不同**（`reasoning`/`thinking` 的字段与语义、工具调用、
@@ -121,6 +154,22 @@ pub struct ModelCatalog {
     /// 省略模型时用它。空字符串 = 没有默认（例如空目录）。
     #[serde(default)]
     default: String,
+    /// 后台任务（标题 / 摘要 / 记忆）的角色模型 key；空 = 跟随 `default`。
+    #[serde(default)]
+    background: String,
+    /// 上下文压缩的角色模型 key；空 = 跟随 `default`（会话自己的模型）。
+    #[serde(default)]
+    compaction: String,
+    /// 抓取 / 检索类后台任务的角色模型 key；空 = 跟随 `background`。
+    #[serde(default)]
+    fetch: String,
+    /// 部署级降级候选（issue #244）：追加在每个模型自己的 `fallbacks` 之后。
+    ///
+    /// 与条目级 `fallbacks` 一样，链**不传递**；候选必须是存在且可见的 key
+    /// （启动时校验）。它可以包含 `default`：对 background / compaction 等角色
+    /// 模型来说，"退回主模型"是一个合法候选，运行时按"与主模型相同则跳过"处理。
+    #[serde(default)]
+    fallback: Vec<String>,
 }
 
 /// `GET /v1/models` 返回的一条：`available` 与 `locked` 是**现算**的。
@@ -291,6 +340,10 @@ impl ModelCatalog {
                 },
             )]),
             default: "echo".to_owned(),
+            background: String::new(),
+            compaction: String::new(),
+            fetch: String::new(),
+            fallback: Vec::new(),
         }
     }
 
@@ -298,6 +351,58 @@ impl ModelCatalog {
     #[must_use]
     pub fn default_key(&self) -> &str {
         &self.default
+    }
+
+    /// 某个角色的**有效** key：显式配置优先，否则按回退规则展开。
+    ///
+    /// 回退规则与前端设置页的占位文案一致：
+    /// - `background` 空 → `default`（跟随主模型）；
+    /// - `compaction` 空 → `default`（follows the conversation's own model）；
+    /// - `fetch` 空 → `background`（follows the second model）。
+    #[must_use]
+    pub fn role_key(&self, role: ModelRole) -> &str {
+        match role {
+            ModelRole::Default => &self.default,
+            ModelRole::Background => self.background_key(),
+            ModelRole::Compaction => self.compaction_key(),
+            ModelRole::Fetch => self.fetch_key(),
+        }
+    }
+
+    /// 后台任务（标题 / 摘要 / 记忆）的有效模型 key。
+    #[must_use]
+    pub fn background_key(&self) -> &str {
+        non_empty(&self.background).unwrap_or(&self.default)
+    }
+
+    /// 上下文压缩的有效模型 key。
+    #[must_use]
+    pub fn compaction_key(&self) -> &str {
+        non_empty(&self.compaction).unwrap_or(&self.default)
+    }
+
+    /// 抓取 / 检索类后台任务的有效模型 key。
+    #[must_use]
+    pub fn fetch_key(&self) -> &str {
+        non_empty(&self.fetch).unwrap_or_else(|| self.background_key())
+    }
+
+    /// 部署级降级候选（追加在每个模型自己的 `fallbacks` 之后）。
+    #[must_use]
+    pub fn fallback_keys(&self) -> &[String] {
+        &self.fallback
+    }
+
+    /// 各角色的有效 key，给 `system_defaults` / 启动日志用。
+    #[must_use]
+    pub fn role_defaults(&self) -> RoleDefaults {
+        RoleDefaults {
+            default_model: self.default.clone(),
+            background_model: self.background_key().to_owned(),
+            compaction_model: self.compaction_key().to_owned(),
+            fetch_model: self.fetch_key().to_owned(),
+            fallback_models: self.fallback.clone(),
+        }
     }
 
     #[must_use]
@@ -402,7 +507,25 @@ impl ModelCatalog {
         })
     }
 
+    /// 解析某个角色的**完整降级链**（issue #244）。
+    ///
+    /// 角色 key 先按 [`Self::role_key`] 的回退规则展开，再走
+    /// [`Self::resolve_chain`]：角色模型自己的 `fallbacks` 在前，部署级
+    /// `fallback` 在后。
+    pub fn resolve_role_chain(
+        &self,
+        role: ModelRole,
+        plan_tier: u32,
+        provider: Option<&str>,
+    ) -> Result<ResolvedChain, CatalogError> {
+        self.resolve_chain(self.role_key(role), plan_tier, provider)
+    }
+
     /// 解析出一条**完整降级链**（issue #187）：主模型在前，候选按清单顺序跟上。
+    ///
+    /// 候选顺序 = 模型自己的 `fallbacks`，然后是部署级 `fallback`（issue #244）。
+    /// 两者都是"这个 key 跑不动时还能跑什么"，部署级列表给所有模型一个共同兜底；
+    /// 重复的候选只保留第一次出现。
     ///
     /// 主模型照旧走 [`Self::resolve_for_provider`]（它失败就是原来的 400），
     /// 候选则**逐条尽力而为**：因为套餐不够 / 密钥没配 / bot 的 provider 约束而被
@@ -427,8 +550,10 @@ impl ModelCatalog {
                 fallbacks: Vec::new(),
             });
         };
-        let mut fallbacks: Vec<ResolvedModel> = Vec::with_capacity(entry.fallbacks.len());
-        for candidate in &entry.fallbacks {
+        let candidates = entry.fallbacks.iter().chain(self.fallback.iter());
+        let mut fallbacks: Vec<ResolvedModel> =
+            Vec::with_capacity(entry.fallbacks.len() + self.fallback.len());
+        for candidate in candidates {
             match self.resolve_for_provider(candidate, plan_tier, provider) {
                 Ok(resolved) => {
                     // 去重：清单里两条边指向同一个候选没有意义，只跑一次。
@@ -590,21 +715,99 @@ impl ModelCatalog {
             }
         }
         if !self.default.is_empty() {
-            let found = self.models.iter().find(|entry| entry.key == self.default);
-            match found {
-                Some(entry) if entry.visible => {}
-                Some(_) => {
-                    return Err(CatalogError::Invalid(format!(
-                        "default 指向不可见的模型: {}",
-                        self.default
-                    )));
-                }
-                None => {
-                    return Err(CatalogError::Invalid(format!(
-                        "default 指向不存在的模型: {}",
-                        self.default
-                    )));
-                }
+            self.validate_model_ref("default", &self.default)?;
+        }
+        // issue #244：角色与部署级降级链和 `default` 同罪——指向不存在 / 不可见的
+        // key 只在功能真正被用到时才暴露（标题生成、压缩、抓取、429 切换），
+        // 那时运维早已不在现场。空白 = 没配置，走回退规则（见 `role_key`）。
+        for (field, value) in [
+            ("background", &self.background),
+            ("compaction", &self.compaction),
+            ("fetch", &self.fetch),
+        ] {
+            if let Some(key) = non_empty(value) {
+                self.validate_model_ref(field, key)?;
+            }
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.fallback.len());
+        for fallback in &self.fallback {
+            if non_empty(fallback).is_none() {
+                return Err(CatalogError::Invalid(
+                    "部署级 fallback 列表包含空 key".to_owned(),
+                ));
+            }
+            if !seen.insert(fallback.as_str()) {
+                return Err(CatalogError::Invalid(format!(
+                    "部署级 fallback 重复: {fallback}"
+                )));
+            }
+            self.validate_model_ref("fallback", fallback)?;
+        }
+        self.validate_providers()
+    }
+
+    /// 某个引用字段（`default` / 角色 / `fallbacks`）必须指向**存在且可见**的模型。
+    fn validate_model_ref(&self, field: &str, key: &str) -> Result<(), CatalogError> {
+        match self.models.iter().find(|entry| entry.key == key) {
+            Some(entry) if entry.visible => Ok(()),
+            Some(_) => Err(CatalogError::Invalid(format!(
+                "{field} 指向不可见的模型: {key}"
+            ))),
+            None => Err(CatalogError::Invalid(format!(
+                "{field} 指向不存在的模型: {key}"
+            ))),
+        }
+    }
+
+    /// provider 段校验（issue #244）。
+    ///
+    /// - 模型引用的 provider 必须存在；
+    /// - `base_url` 非空时必须是 `http(s)://host…`（空 = provider 未配置：
+    ///   只有 WARN，保留 `/keys/test` 的 `provider_unconfigured` 运行期语义）；
+    /// - 非 local / 非 replay 的 provider 必须有非空 `api_key_env`；
+    ///   这里只校验**变量名**，不要求密钥已设置——密钥缺失仍是运行期的
+    ///   `available: false` / `key_missing`（契约 §5）。
+    fn validate_providers(&self) -> Result<(), CatalogError> {
+        for entry in &self.models {
+            if !self.providers.contains_key(&entry.provider) {
+                return Err(CatalogError::Invalid(format!(
+                    "模型 {} 指向不存在的 provider: {}",
+                    entry.key, entry.provider
+                )));
+            }
+        }
+        for (name, provider) in &self.providers {
+            if name == LOCAL_PROVIDER {
+                continue;
+            }
+            if !replay_mode() && provider.api_key_env.trim().is_empty() {
+                return Err(CatalogError::Invalid(format!(
+                    "provider {name} 的 api_key_env 为空"
+                )));
+            }
+            let base_url = provider.base_url.trim();
+            if base_url.is_empty() {
+                tracing::warn!(
+                    provider = %name,
+                    "provider 未配置 base_url；该 provider 运行期不可用（/keys/test 返回 provider_unconfigured）"
+                );
+                continue;
+            }
+            let rest = base_url
+                .strip_prefix("https://")
+                .or_else(|| base_url.strip_prefix("http://"));
+            let Some(rest) = rest else {
+                return Err(CatalogError::Invalid(format!(
+                    "provider {name} 的 base_url 必须是 http(s) URL: {}",
+                    provider.base_url
+                )));
+            };
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if host.is_empty() {
+                return Err(CatalogError::Invalid(format!(
+                    "provider {name} 的 base_url 缺少主机名: {}",
+                    provider.base_url
+                )));
             }
         }
         Ok(())
@@ -1009,6 +1212,215 @@ mod tests {
         assert!(matches!(
             catalog().resolve_for("premium", 0),
             Err(CatalogError::Locked { tier: 3, plan: 0 })
+        ));
+    }
+
+    /// issue #244：角色清单。`primary` 是主模型；`slow` 只用于角色；
+    /// `hidden` 不可见，用来验证角色引用也遵守可见性。
+    fn role_catalog(roles: &str) -> ModelCatalog {
+        ModelCatalog::from_json(&format!(
+            r#"{{
+              "default": "primary",
+              {roles}
+              "models": [
+                {{"key":"primary","display_name":"Primary","provider":"local",
+                 "model_id":"primary","tier":0,"visible":true,
+                 "context_window":128000,"reasoning_efforts":[]}},
+                {{"key":"slow","display_name":"Slow","provider":"local",
+                 "model_id":"slow","tier":0,"visible":true,
+                 "context_window":128000,"reasoning_efforts":[]}},
+                {{"key":"hidden","display_name":"Hidden","provider":"local",
+                 "model_id":"hidden","tier":0,"visible":false,
+                 "context_window":128000,"reasoning_efforts":[]}}
+              ],
+              "providers": {{"local": {{"base_url":"","api_key_env":"UNUSED"}}}}
+            }}"#
+        ))
+        .expect("角色测试清单合法")
+    }
+
+    /// 角色为空时按前端占位文案的规则回退：
+    /// background / compaction 跟随主模型，fetch 跟随 background。
+    #[test]
+    fn roles_fall_back_to_default_and_background() {
+        let catalog = role_catalog("");
+        assert_eq!(catalog.background_key(), "primary");
+        assert_eq!(catalog.compaction_key(), "primary");
+        assert_eq!(catalog.fetch_key(), "primary");
+        assert_eq!(catalog.role_key(ModelRole::Default), "primary");
+
+        // background 显式配置后：compaction 仍跟随主模型，fetch 跟随 background。
+        let catalog = role_catalog(r#""background": "slow","#);
+        assert_eq!(catalog.background_key(), "slow");
+        assert_eq!(catalog.compaction_key(), "primary");
+        assert_eq!(catalog.fetch_key(), "slow");
+
+        // 三个角色都显式配置：各取各的。
+        let catalog =
+            role_catalog(r#""background": "slow","compaction": "primary","fetch": "slow","#);
+        assert_eq!(catalog.background_key(), "slow");
+        assert_eq!(catalog.compaction_key(), "primary");
+        assert_eq!(catalog.fetch_key(), "slow");
+
+        let defaults = catalog.role_defaults();
+        assert_eq!(defaults.background_model, "slow");
+        assert_eq!(defaults.compaction_model, "primary");
+        assert_eq!(defaults.fetch_model, "slow");
+    }
+
+    /// 空白角色 = 没配置（与省略等价），不会被当成一个空 key 去解析。
+    #[test]
+    fn blank_roles_use_the_fallback_rules() {
+        let catalog = role_catalog(r#""background": "  ","compaction": "","fetch": "\t","#);
+        assert_eq!(catalog.background_key(), "primary");
+        assert_eq!(catalog.compaction_key(), "primary");
+        assert_eq!(catalog.fetch_key(), "primary");
+    }
+
+    /// 角色 / 部署级 fallback 指向不存在或不可见的 key = 加载失败（启动失败）。
+    #[test]
+    fn invalid_role_and_deployment_fallback_refs_are_rejected() {
+        for roles in [
+            r#""background": "missing","#,
+            r#""compaction": "missing","#,
+            r#""fetch": "missing","#,
+            r#""background": "hidden","#,
+            r#""fallback": ["missing"],"#,
+            r#""fallback": ["hidden"],"#,
+        ] {
+            let err = ModelCatalog::from_json(&format!(
+                r#"{{
+                  "default": "primary",
+                  {roles}
+                  "models": [
+                    {{"key":"primary","display_name":"Primary","provider":"local",
+                     "model_id":"primary","tier":0,"visible":true,
+                     "context_window":128000,"reasoning_efforts":[]}},
+                    {{"key":"hidden","display_name":"Hidden","provider":"local",
+                     "model_id":"hidden","tier":0,"visible":false,
+                     "context_window":128000,"reasoning_efforts":[]}}
+                  ],
+                  "providers": {{"local": {{"base_url":"","api_key_env":"UNUSED"}}}}
+                }}"#
+            ))
+            .expect_err("非法引用必须加载失败");
+            assert!(matches!(err, CatalogError::Invalid(_)), "实际: {err:?}");
+        }
+    }
+
+    /// 部署级 fallback 去重；运行时追加在模型自己的 fallbacks 之后。
+    #[test]
+    fn deployment_fallback_is_deduped_and_appended_after_model_fallbacks() {
+        let raw = r#"
+        {
+          "default": "primary",
+          "fallback": ["backup", "mid", "primary", "backup"],
+          "models": [
+            {"key":"primary","display_name":"Primary","provider":"local",
+             "model_id":"primary","tier":0,"visible":true,
+             "context_window":128000,"reasoning_efforts":[],
+             "fallbacks":["mid"]},
+            {"key":"mid","display_name":"Mid","provider":"local",
+             "model_id":"mid","tier":0,"visible":true,
+             "context_window":128000,"reasoning_efforts":[]},
+            {"key":"backup","display_name":"Backup","provider":"local",
+             "model_id":"backup","tier":0,"visible":true,
+             "context_window":128000,"reasoning_efforts":[]}
+          ],
+          "providers": {"local": {"base_url":"","api_key_env":"UNUSED"}}
+        }"#;
+        assert!(
+            ModelCatalog::from_json(raw).is_err(),
+            "部署级 fallback 重复也必须加载失败"
+        );
+
+        let deduped = raw.replace(
+            r#""backup", "mid", "primary", "backup""#,
+            r#""backup", "mid", "primary""#,
+        );
+        let catalog = ModelCatalog::from_json(&deduped).expect("清单合法");
+        let chain = catalog
+            .resolve_chain("primary", 0, None)
+            .expect("主模型可解析");
+        let keys: Vec<&str> = chain.fallbacks.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["mid", "backup"],
+            "模型自己的候选在前，部署级候选去重后追加，主模型自己跳过"
+        );
+
+        // 角色解析走同一条链：background 跟随主模型时也带部署级候选。
+        let chain = catalog
+            .resolve_role_chain(ModelRole::Background, 0, None)
+            .expect("角色可解析");
+        assert_eq!(chain.primary.key, "primary");
+        assert_eq!(chain.fallbacks.len(), 2);
+    }
+
+    /// provider 校验：模型必须引用已配置的 provider；base_url 非空时只接受
+    /// http(s)；非 local 的 api_key_env 不能为空。
+    #[test]
+    fn invalid_provider_config_is_rejected_at_load_time() {
+        let missing_provider = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"nope","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"local": {"base_url":"","api_key_env":"UNUSED"}}
+        }"#;
+        assert!(
+            ModelCatalog::from_json(missing_provider).is_err(),
+            "模型引用不存在的 provider 必须加载失败"
+        );
+
+        let bad_url = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"cloud","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"cloud": {"base_url":"file:///etc/passwd","api_key_env":"X"}}
+        }"#;
+        assert!(
+            ModelCatalog::from_json(bad_url).is_err(),
+            "base_url 只接受 http(s)"
+        );
+
+        let empty_key_env = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"cloud","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"cloud": {"base_url":"https://example.invalid/v1","api_key_env":" "}}
+        }"#;
+        assert!(
+            ModelCatalog::from_json(empty_key_env).is_err(),
+            "非 local provider 必须有 api_key_env 变量名"
+        );
+    }
+
+    /// 空 base_url 仍是"provider 未配置"（运行期 503 / key_missing），不是启动失败；
+    /// 这是原有 `/keys/test` 语义，不能因为 #244 的校验把它变成启动错误。
+    #[test]
+    fn empty_provider_base_url_stays_a_runtime_error() {
+        let raw = r#"
+        {
+          "default": "a",
+          "models": [
+            {"key":"a","display_name":"A","provider":"cloud","model_id":"a","tier":0,
+             "visible":true,"context_window":1000,"reasoning_efforts":[]}
+          ],
+          "providers": {"cloud": {"base_url":"","api_key_env":"ROOSTBOT_TEST_MISSING"}}
+        }"#;
+        let catalog = ModelCatalog::from_json(raw).expect("空 base_url 允许加载");
+        assert!(matches!(
+            catalog.resolve("a"),
+            Err(CatalogError::KeyMissing(env)) if env == "ROOSTBOT_TEST_MISSING"
         ));
     }
 }

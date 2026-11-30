@@ -1,5 +1,9 @@
 {
   "default": "deepseek-chat",
+  "background": "deepseek-chat",
+  "compaction": "deepseek-chat",
+  "fetch": "deepseek-chat",
+  "fallback": ["deepseek-reasoner"],
   "models": [
     {
       "key": "echo",
