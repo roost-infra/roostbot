@@ -707,6 +707,8 @@ pub(crate) struct RunStart {
     /// 只用于 `model_*` 指标 label；模型句柄本身仍是 `model`。
     pub provider: String,
     pub model_key: String,
+    /// 模型用量来源（issue #229）：普通线程 `None`，子代理线程 `"subagent"`。
+    pub usage_source: Option<String>,
     /// 降级链（issue #187）：主模型失败且可降级时按顺序尝试。空 = 不降级。
     pub fallbacks: Vec<TurnModelFallback>,
     /// 子代理的角色预设（issue #190 第 4 条）。`None` = 普通线程 / 未知角色。
@@ -907,6 +909,7 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         source,
         provider,
         model_key,
+        usage_source,
         fallbacks,
         role,
     } = start;
@@ -919,6 +922,9 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
     let metrics = std::sync::Arc::new(MetricsRecorder::new());
     // 模型在这里换一层装饰器：`complete` / `stream` 逐次记墙钟，不需要改 `roostbot-agent`。
     // 压缩摘要复用同一个句柄，所以摘要的模型时间也计入本回合的 `model_ms`（它确实花了）。
+    //
+    // issue #229：`provider` 还等着进 `model_usage[].provider`，所以给 Engine 留一份。
+    let usage_provider = provider.clone();
     let model: Arc<dyn Model> = std::sync::Arc::new(TimedModel::new(
         model,
         metrics.clone(),
@@ -1433,6 +1439,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 降级链（issue #187）：主模型的目录 key 给 `Usage.model` /
         // `model_fallback.from_model` 用；候选按清单顺序尝试。
         engine = engine.with_model_key(model_key.clone());
+        // issue #229：逐模型用量要带上 provider / 来源，Console 才能按模型计价。
+        engine = engine.with_model_provider(usage_provider);
+        if let Some(source) = usage_source {
+            engine = engine.with_usage_source(source);
+        }
         engine = engine.with_fallbacks(fallbacks);
         // 引擎侧 span / 指标（`model.call`、`tool.call`、`model_retries_total`…）：
         // 句柄从这里交给引擎，默认 disabled 时全部 no-op。
@@ -2116,6 +2127,7 @@ mod tests {
                 source: roostbot_telemetry::RunSource::Thread,
                 provider: "test".to_owned(),
                 model_key: "test-model".to_owned(),
+                usage_source: None,
                 fallbacks: Vec::new(),
                 // 这条测试路径是普通线程（不是子代理）：没有角色预设。
                 role: None,
