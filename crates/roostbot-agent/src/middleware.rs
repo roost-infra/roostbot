@@ -197,11 +197,17 @@ pub trait Middleware: Send + Sync + std::fmt::Debug {
         Flow::Continue
     }
 
+    /// 每个**成功**的工具调用**之后**。
+    ///
+    /// `output` 是 `&mut ToolOutput`：中间件可以往回给模型的正文里追加一段
+    /// （例如 verify 中间件的编译检查结果），引擎会在发 `ToolCallFinished` /
+    /// 写 `tool_result` 之前用改过的内容。工具已经执行完，这里**不能**把它
+    /// 变成失败——要阻止后续动作请返回 `Flow`。
     async fn after_tool(
         &self,
         _ctx: &mut TurnCtx<'_>,
         _call_id: &str,
-        _output: &ToolOutput,
+        _output: &mut ToolOutput,
     ) -> Flow {
         Flow::Continue
     }
@@ -293,7 +299,7 @@ impl MiddlewareChain {
         &self,
         ctx: &mut TurnCtx<'_>,
         call_id: &str,
-        output: &ToolOutput,
+        output: &mut ToolOutput,
     ) -> Flow {
         for middleware in &self.items {
             let flow = middleware.after_tool(ctx, call_id, output).await;
