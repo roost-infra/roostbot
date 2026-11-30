@@ -2474,6 +2474,21 @@ mod tests {
             .collect()
     }
 
+    /// 技能清单小节里的条目数：只数 `## Available Skills` 之后的 `- **…**` 行。
+    ///
+    /// 不能数整条 system 的 `- **` 行：base / 股票分析工作流等静态段也可能用
+    /// 同样的 markdown 列表形状（issue #175），那样会把非技能条目算进来，反而
+    /// 掩盖真正的技能缺项。
+    fn skill_bullets(text: &str) -> usize {
+        text.split_once("## Available Skills")
+            .map_or(0, |(_, skills)| {
+                skills
+                    .lines()
+                    .filter(|line| line.starts_with("- **"))
+                    .count()
+            })
+    }
+
     /// issue #193 / ADR 0032：工作区工具面配置**在下一回合**生效。
     ///
     /// 断言的是模型真正收到的 `tools`（不是 registry 的内部状态）——验收口径就是
@@ -2946,7 +2961,7 @@ mod tests {
             !text.contains("### Your skills"),
             "没有用户技能时不写空的 Your skills 节: {text}"
         );
-        let bullets = text.lines().filter(|line| line.starts_with("- **")).count();
+        let bullets = skill_bullets(text);
         assert_eq!(
             bullets,
             crate::platform_skills::PLATFORM_SKILLS.len(),
@@ -3026,7 +3041,7 @@ mod tests {
             text.contains("- **morning-note**:"),
             "其它内置项不受影响: {text}"
         );
-        let bullets = text.lines().filter(|line| line.starts_with("- **")).count();
+        let bullets = skill_bullets(text);
         assert_eq!(
             bullets,
             crate::platform_skills::PLATFORM_SKILLS.len(),
