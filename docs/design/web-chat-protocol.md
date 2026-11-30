@@ -9,8 +9,16 @@
 ```rust
 // crates/roostbot-protocol/src/notification.rs
 TurnStarted · Heartbeat · ItemStarted · ItemDelta · ItemUpdated · ItemCompleted
-InboxSpliced · Retry · TurnCompleted
+InboxSpliced · Retry · ModelFallback · Workflow* · TurnCompleted
+SubAgentStarted · SubAgentToolCall · SubAgentToolResult · SubAgentMessage ·
+SubAgentStatus · SubAgentDone
 ```
+
+`subagent_*` 是 issue #306 的**传输层**帧（ADR 0047）：`spawn_agent` 后由
+`subagent_spawner::watch` 订阅子 run 的 `RunHub`，包装成这些通知用**父 run** 的
+`emit_live` 发在父回合 SSE 上（`agent: "task:sa-xxx"` + `parent_run_id`），
+不落 items——子代理的真相在子线程历史里，刷新恢复走
+`GET /api/v1/subagents?parent_thread_id=` 与 `/tasks/{task_id}/history`。
 
 `ItemKind`：`UserMessage` / `AgentMessage` / `Reasoning` / `ToolCall` / `ToolResult` /
 `ApprovalRequest` / `Plan` / `Error` / `CommandOutput` / `SubAgentResult` /
@@ -39,6 +47,7 @@ InboxSpliced · Retry · TurnCompleted
 | `model_retry` | 无（我们发的是 `retry`，回合已结束）| 语义不同，见 ADR 0023 / 0031 |
 | `task_steering_accepted` | 子代理没有 steering | 恒不发 |
 | `provenance` | 我们没有 provenance 记录 | 恒不发 |
+| `subagent_started` / `subagent_status` / `subagent_done` | `SubAgent*`（#306）| 任务卡片建卡/收口；tool/message 复用上面三行并盖 `agent` |
 
 **13 直接映射 · 1 瞬时帧 · 3 合成 · 2 不发（UI 自动降级）。**
 
