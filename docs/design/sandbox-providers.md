@@ -482,6 +482,12 @@ daytona 覆盖它。
   空的"才补种。路径带 sandbox id 是为了与用户工作区隔离（宿主种子不可能预置同名
   文件）。这样控制面重启、上传失败且销毁失败、create 后崩溃都不会把空/半成品
   沙箱当权威。
+- **签名 + 30s TTL 同步缓存**（issue #215，ADR 0041）：缓存写在沙箱
+  `.roostbot/.asset-sync-<sandbox-id>.json`（`workspace_id / signature /
+  synced_at_ms / files`）。签名 = SHA-256(工作区 id + 排序后的 env + 上传清单的
+  路径/大小/mtime)。已初始化沙箱再次 `create` 时，签名一致且 TTL 内直接跳过
+  （日志 `cached`）；否则只补宿主侧新增、缓存里没有的文件，**不覆盖**沙箱已有文件。
+  并发 `create` 靠按 sandbox id 的锁 + `done` 标记去重。
 - 种子上传失败会**销毁刚建的沙箱**（best effort）并把错误上报；销毁失败也不要紧，
   `pending` 标记会让下次 `create` 继续补种。
 - 超过种子上限（单文件 8 MiB / 2000 个文件 / 64 MiB）的文件**不会被静默丢弃**：
@@ -516,8 +522,9 @@ daytona 回合里，`read_file` / `write_file` / `edit_file` / `grep` / `list_di
 2. **`execute_code`（PTC）** 的 `code.py` / SDK / `sitecustomize.py` / `MPLCONFIGDIR`
    已经经执行面（`ExecServer::write_file`）写成沙箱路径，与 argv 用同一份映射
    （issue #158）；远端 v1 不返回产物清单（见 `docs/contracts/ptc.md` §6.1）。
-3. 同步是"尽力而为的快照"，不是双向同步：宿主在回合中改文件不会实时进沙箱
-   （下一次 `create` 且进程内未同步过时才会重传）。
+3. 同步是"尽力而为的快照"，不是双向同步：宿主在回合中改文件不会实时进沙箱。
+   已初始化沙箱只补新增文件（签名 / TTL 失效时），不覆盖已有文件；宿主对已有
+   文件的修改要等显式导出 / 双向同步方案。
 4. 工作区目录名会做安全字符替换（`a b` → `a_b`）；同一沙箱只装一个工作区，
    不会撞名。
 
@@ -595,7 +602,7 @@ v1（#96）当初没有记录体积，所以**增量只能从构建日志反推*
 | 运行时 env/secrets 更新 | `update_env` / `update_secrets` | env 只在 create 传；密钥走控制面 vault（ADR 0011） | ❌ 501（env 更新未实现） |
 | 指标 | `metrics_since`（cpu/mem/disk） | 无 provider 指标；计费在控制面按回合记账（ADR 0010） | ❌ 501（未实现） |
 | 错误恢复编排 | `recover_from_error` / host rebuild | 只做失败分类（Gone/Transient/HostUnavailable/HostLost） | 部分：分类 ✅，自动重建 ❌（备份见 #43） |
-| 工作区同步 | 增量/按需 | create 时全量 `upload_tree`，进程内只传一次 | 部分：全量 ✅，增量 ❌ |
+| 工作区同步 | 增量/按需 | 新沙箱全量 `upload_tree`；已初始化沙箱用签名 + 30s TTL 缓存，失效后只补缺失（ADR 0041，issue #215） | 部分：增量补缺失 ✅，覆盖更新 ❌ |
 | proxy_domain / image_prebuilt / fetch_working_dir | runtime 元信息 | metadata 只保留原始 JSON | ❌ 未暴露 |
 | reqwest 连接复用 | SDK 连接池 | 共享 `reqwest::Client` + 300s 超时 | ✅ |
 
