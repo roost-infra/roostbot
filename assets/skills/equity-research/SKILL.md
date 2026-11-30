@@ -108,8 +108,10 @@ plausible-looking number standing in for a filing is not.
 
 - Keep fact, model-derived, and judgement visibly separate (`research-conventions`
   labels). Cite files, tools, URLs, and dates so a reader can retrace every number.
-- A saved report goes through the `html-report` skill and `publish_artifact`; a
-  short answer can stay in the thread. Follow the user's requested format.
+- A saved report goes through the `html-report` skill. If `publish_artifact` is
+  available in this turn, publish it; otherwise write the file and report its path
+  so the parent agent can publish it. A short answer can stay in the thread.
+  Follow the user's requested format.
 - If the bot's mandate is research-only, do not convert the note into a buy/sell
   call, a target price, or a return promise; frame it as evidence and scenarios.
 

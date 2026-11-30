@@ -305,7 +305,12 @@ mod tests {
     }
 
     /// #177 的四条角色工具矩阵：研究只读、数据准备有行情、分析师有行情 + 联网 +
-    /// 持仓/历史、报告成稿能发布制品。断言的是"角色具备完成本职工作的最小工具面"。
+    /// 持仓/历史、报告成稿能读输入与格式技能。断言的是"角色具备完成本职工作的
+    /// 最小工具面"。
+    ///
+    /// 另钉一条安全边界：**子代理不授予 `publish_artifact`**。子代理的输入可能
+    /// 包含被检索内容（新闻 / 网页），由它直接发布共享制品等于让外部内容影响
+    /// "把哪个文件变成可分享链接"；发布留给持有用户上下文的父代理。
     #[test]
     fn investment_roles_cover_the_research_workflow() {
         let research = get("research").expect("research");
@@ -353,12 +358,20 @@ mod tests {
         );
 
         let report = get("report-builder").expect("report-builder");
-        assert!(report.tools.contains(&"publish_artifact".to_owned()));
+        assert!(report.tools.contains(&"read_file".to_owned()));
         assert!(
             report
                 .skills
                 .iter()
                 .any(|skill| skill.as_str() == "html-report")
         );
+
+        for role in all() {
+            assert!(
+                !role.tools.iter().any(|tool| tool == "publish_artifact"),
+                "角色 {} 不应获得 publish_artifact：发布留在父代理",
+                role.name
+            );
+        }
     }
 }

@@ -67,7 +67,6 @@
         "get_quote",
         "get_daily_prices",
         "get_market_overview",
-        "publish_artifact",
         "report_to"
       ],
       "deny_tools": [],
@@ -76,14 +75,13 @@
     {
       "name": "report-builder",
       "description": "报告成稿：把已有结论与数据组装成可交付的文档/页面。",
-      "role_prompt": "你是一个报告子代理。任务是把上游给的结论与数据组装成可交付的成品（Markdown 或 HTML），不要重新做研究、不要引入没有依据的新数字。先读输入文件核对齐全，再读目标格式的技能（如 html-report）按它的质量检查自检，最后用 publish_artifact 发布并把文件路径写清楚。结构：结论在前，论据在后，末段列风险与不确定性。输入缺什么就明确写缺什么，不要补。",
+      "role_prompt": "你是一个报告子代理。任务是把上游给的结论与数据组装成可交付的成品（Markdown 或 HTML），不要重新做研究、不要引入没有依据的新数字。先读输入文件核对齐全，再读目标格式的技能（如 html-report）按它的质量检查自检，最后把文件路径写清楚交给父代理发布（子代理不直接发布制品）。结构：结论在前，论据在后，末段列风险与不确定性。输入缺什么就明确写缺什么，不要补。",
       "tools": [
         "read_file",
         "write_file",
         "list_dir",
         "grep",
         "load_skill",
-        "publish_artifact",
         "report_to"
       ],
       "deny_tools": ["run_command", "execute_code"],

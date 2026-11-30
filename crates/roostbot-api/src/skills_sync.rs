@@ -1745,7 +1745,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.platform_written, vec!["market-watch".to_owned()]);
-        assert_eq!(report.platform_unchanged.len(), 43);
+        assert_eq!(
+            report.platform_unchanged.len(),
+            crate::platform_skills::PLATFORM_SKILLS.len() - 1,
+            "只有被改写的那一项不进 unchanged"
+        );
         let canonical = crate::platform_skills::get("market-watch").unwrap().content;
         assert_eq!(
             read(&root(&temp), "market-watch/SKILL.md").as_deref(),
@@ -1873,7 +1877,11 @@ mod tests {
                 .iter()
                 .any(|name| name == "market-watch")
         );
-        assert_eq!(report.platform_unchanged.len(), 43);
+        assert_eq!(
+            report.platform_unchanged.len(),
+            crate::platform_skills::PLATFORM_SKILLS.len() - 1,
+            "被用户技能遮住的那一项不进 unchanged"
+        );
         let morning = crate::platform_skills::get("morning-note").unwrap();
         assert_eq!(
             read(&root(&temp), "morning-note/SKILL.md").as_deref(),
