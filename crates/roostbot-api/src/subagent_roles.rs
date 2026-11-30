@@ -311,6 +311,10 @@ mod tests {
     /// 另钉一条安全边界：**子代理不授予 `publish_artifact`**。子代理的输入可能
     /// 包含被检索内容（新闻 / 网页），由它直接发布共享制品等于让外部内容影响
     /// "把哪个文件变成可分享链接"；发布留给持有用户上下文的父代理。
+    ///
+    /// 必须落在 `deny_tools` 而不是"白名单里没有"：`tools` 为空的角色（包括默认的
+    /// `general-purpose`）会继承父代理的全部工具，只有 deny 能挡住。`deny_tools`
+    /// 永远压过白名单（`bot_resolver::TurnTools::with_role`）。
     #[test]
     fn investment_roles_cover_the_research_workflow() {
         let research = get("research").expect("research");
@@ -368,10 +372,21 @@ mod tests {
 
         for role in all() {
             assert!(
-                !role.tools.iter().any(|tool| tool == "publish_artifact"),
-                "角色 {} 不应获得 publish_artifact：发布留在父代理",
+                role.deny_tools
+                    .iter()
+                    .any(|tool| tool.as_str() == "publish_artifact"),
+                "角色 {} 必须 deny publish_artifact：tools 为空的角色会继承父代理全部工具",
                 role.name
             );
         }
+        // 省略 `agent_type` 时落到默认角色；它只有 deny 这一道防线。
+        let default = resolve(None).expect("默认角色");
+        assert!(
+            default
+                .deny_tools
+                .iter()
+                .any(|tool| tool.as_str() == "publish_artifact"),
+            "默认角色也必须在 deny 里挡住 publish_artifact"
+        );
     }
 }

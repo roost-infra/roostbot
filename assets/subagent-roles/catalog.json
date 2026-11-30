@@ -5,7 +5,7 @@
       "description": "通用子代理：什么都能干，工具面不额外收窄。",
       "role_prompt": "你是一个通用子代理。独立完成派给你的任务，交付结论与产物路径；不要臆测数据，查不到就说查不到。",
       "tools": [],
-      "deny_tools": [],
+      "deny_tools": ["publish_artifact"],
       "skills": []
     },
     {
@@ -23,7 +23,7 @@
         "knowledge_search",
         "report_to"
       ],
-      "deny_tools": ["write_file", "edit_file", "run_command", "execute_code"],
+      "deny_tools": ["write_file", "edit_file", "run_command", "execute_code", "publish_artifact"],
       "skills": []
     },
     {
@@ -43,7 +43,7 @@
         "get_market_overview",
         "report_to"
       ],
-      "deny_tools": [],
+      "deny_tools": ["publish_artifact"],
       "skills": []
     },
     {
@@ -69,7 +69,7 @@
         "get_market_overview",
         "report_to"
       ],
-      "deny_tools": [],
+      "deny_tools": ["publish_artifact"],
       "skills": ["equity-research", "research-conventions"]
     },
     {
@@ -84,7 +84,7 @@
         "load_skill",
         "report_to"
       ],
-      "deny_tools": ["run_command", "execute_code"],
+      "deny_tools": ["run_command", "execute_code", "publish_artifact"],
       "skills": ["html-report"]
     }
   ]
