@@ -70,7 +70,7 @@ struct Harness {
     app: Router,
     state: AppState,
     /// 只为兜住 TempDir 的生命周期（字段名带下划线：不读它也不告警）。
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     /// 市场静态清单路径（默认不存在 → 空目录）。
     marketplace: PathBuf,
     user: String,
@@ -106,7 +106,7 @@ impl Harness {
         Self {
             app: router(state.clone()),
             state,
-            _dir: dir,
+            dir,
             marketplace,
             user: user_id(ALICE),
         }
@@ -2032,9 +2032,9 @@ fn fake_stdio_server(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn stdio_servers_are_not_executed_at_install_time() {
     let h = Harness::new();
-    let marker = h._dir.path().join("stdio-executed.marker");
+    let marker = h.dir.path().join("stdio-executed.marker");
     let script = fake_stdio_server(
-        h._dir.path(),
+        h.dir.path(),
         &format!("touch {}\nexit 1\n", marker.display()),
     );
     let mcp = mcp_json(&json!({
