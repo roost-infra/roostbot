@@ -602,7 +602,7 @@ mod tests {
     }
 
     /// issue #175 验收：段里要有「持仓 → 历史/新闻 → 行情 → 报告」的明确工具顺序，
-    /// 以及「空数据不编造 / 工具不可用不是没有」的纪律。
+    /// 以及「空数据不编造 / 工具不可用不是没有 / 搜索不外泄私人信息」的纪律。
     #[test]
     fn investing_workflow_sets_the_tool_order_and_the_no_fabrication_rule() {
         let text = base();
@@ -631,6 +631,10 @@ mod tests {
         assert!(text.contains("空数据不编造"), "{text}");
         assert!(text.contains("未提供"), "缺失数据要明说: {text}");
         assert!(text.contains("工具不可用不是"), "{text}");
+        assert!(
+            text.contains("私人信息写进 query"),
+            "私有持仓 / 画像不能进外部搜索词: {text}"
+        );
     }
 
     #[test]
