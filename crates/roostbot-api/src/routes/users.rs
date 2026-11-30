@@ -1394,6 +1394,17 @@ mod preference_tests {
             .expect("读回偏好");
         assert_eq!(stored["model_preference"], payload["model_preference"]);
         assert_eq!(stored["agent_preference"], payload["agent_preference"]);
-        assert_eq!(stored["other_preference"], payload["other_preference"]);
+        // issue #236：写偏好会顺手刷新服务端派生计数（`other_preference.user_data_counts`）。
+        // 它只进 prompt 与物化文件，**不进**偏好契约回显；这里先确认它确实被带版本
+        // 写回，再剥掉这一层比较用户自己写的键——不是放宽 round-trip 断言。
+        let mut visible = stored.clone();
+        let counts = visible["other_preference"]
+            .as_object_mut()
+            .expect("other_preference 是对象")
+            .remove("user_data_counts")
+            .expect("派生计数应已写回");
+        assert_eq!(counts["version"], json!(1));
+        assert_eq!(counts["portfolio_count"], json!(0));
+        assert_eq!(visible["other_preference"], payload["other_preference"]);
     }
 }
