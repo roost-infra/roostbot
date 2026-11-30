@@ -1283,6 +1283,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             thread_id,
             workspace_id,
         );
+        // Coding（issue #181）：工作区连了 GitHub 才注册 github_pr_read /
+        // github_pr_comment；没连就少两个工具，不拦回合。
+        let registry = if let Some(workspace_id) = workspace_id {
+            crate::coding::attach(registry, &state, &research_user, workspace_id).await
+        } else {
+            registry
+        };
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
         // 桌面 gate：用户正握着这台电脑的 control 时，agent 的写工具要拒绝。
         // 工作区没绑电脑（本地 / 测试）时 gate 是透传，不改变既有行为。

@@ -17,6 +17,8 @@ pub mod browser;
 pub mod browser_stream;
 pub mod calendar;
 pub mod chart_annotations;
+/// Coding（GitHub 连接器 / PR diff / review 评论，issue #181）。
+pub mod coding;
 pub mod computers;
 pub mod connected_apps;
 pub mod content_desk;

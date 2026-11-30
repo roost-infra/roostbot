@@ -92,5 +92,7 @@ pub fn modules_after_finance() -> Vec<Module> {
         crate::routes::workspace_ops::module(),
         // 图表标注列表（agent 画的标注，前端 MarketView 同步）。
         crate::routes::chart_annotations::module(),
+        // Coding（issue #181）：GitHub 连接 + PR 列表 / diff / review 评论 / task。
+        crate::routes::coding::module(),
     ]
 }

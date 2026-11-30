@@ -347,6 +347,9 @@ pub struct AppState {
     pub tiers: Arc<TierCache>,
     /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
     pub sec_fetcher: Arc<dyn SecFetcher>,
+    /// GitHub 连接器（issue #181）。默认按 `ROOSTBOT_GITHUB_API_BASE_URL` 构造；
+    /// 契约测试注入假传输，离网断言 PR / diff / 评论路径。
+    pub github_api: Arc<dyn roostbot_coding::GitHubApi>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
@@ -401,6 +404,8 @@ pub struct AppStateBuilder {
     tiers: Option<Arc<TierCache>>,
     /// SEC 抓取实现；默认是真实 HTTP。
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
+    /// GitHub 连接器；默认真实 REST，测试可注入假传输。
+    github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -579,6 +584,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_sec_fetcher(mut self, fetcher: Arc<dyn SecFetcher>) -> Self {
         self.sec_fetcher = Some(fetcher);
+        self
+    }
+
+    /// 显式注入 GitHub 连接器（契约测试离网跑成功路径）。
+    #[must_use]
+    pub fn with_github_api(mut self, api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
+        self.github_api = Some(api);
         self
     }
 
@@ -1001,6 +1013,9 @@ impl AppStateBuilder {
             sec_fetcher: self
                 .sec_fetcher
                 .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),
+            github_api: self
+                .github_api
+                .unwrap_or_else(|| Arc::new(roostbot_coding::HttpGitHubApi::from_env())),
             market_provider,
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
@@ -1158,6 +1173,7 @@ impl AppState {
             config_integrations: None,
             tiers: None,
             sec_fetcher: None,
+            github_api: None,
             memory: None,
             skills: None,
             catalog: None,

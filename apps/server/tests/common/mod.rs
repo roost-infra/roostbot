@@ -35,6 +35,18 @@ impl Harness {
 
     /// 小容量夹具：避免测试真的写 8 MiB。
     pub fn with_limits(limits: MemoryLimits) -> Self {
+        Self::build(limits, None)
+    }
+
+    /// 注入假 GitHub 连接器（coding 契约测试离网跑成功路径）。
+    pub fn with_github_api(api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
+        Self::build(MemoryLimits::default(), Some(api))
+    }
+
+    fn build(
+        limits: MemoryLimits,
+        github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
+    ) -> Self {
         let data_dir = tempfile::tempdir().expect("建临时 data_dir");
         let settings = Settings {
             env: Env::Dev,
@@ -51,12 +63,15 @@ impl Harness {
             service_token: None,
         };
         let memory = Arc::new(DiskMemoryStore::new(data_dir.path()).with_limits(limits));
-        let state = AppState::builder(settings, None)
+        let mut builder = AppState::builder(settings, None)
             .with_memory_store(memory)
             // 制品快照走内存实现：契约测试不该往仓库里写 `data/artifacts`
             // （批次 1b 的"从工作区路径发布"会真的 append 一个版本）。
-            .with_artifact_blobs(Arc::new(roostbot_api::artifacts::FakeBlobs::new()))
-            .build();
+            .with_artifact_blobs(Arc::new(roostbot_api::artifacts::FakeBlobs::new()));
+        if let Some(api) = github_api {
+            builder = builder.with_github_api(api);
+        }
+        let state = builder.build();
         Self {
             app: router(state),
             data_dir,
