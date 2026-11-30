@@ -284,6 +284,11 @@ impl BotStore for PgBotStore {
             .await
             .map_err(|err| db_error(&err))?
             .ok_or(BotStoreError::NotFound(id))?;
+        // 审计时间在**拿到行锁之后**取一次（同批共用）：事务开始时间不保证与提交
+        // 顺序一致，用它排序会把后提交的值排到前面。
+        let changed_at = BotRepo::clock_after_lock(&mut tx)
+            .await
+            .map_err(|err| db_error(&err))?;
         let versions: Vec<NewBotVersionRow> = changes
             .into_iter()
             .map(|(field, value)| NewBotVersionRow {
@@ -292,6 +297,7 @@ impl BotStore for PgBotStore {
                 field: field.to_owned(),
                 value,
                 actor: actor.to_owned(),
+                created_at: changed_at,
             })
             .collect();
         BotRepo::insert_versions_tx(&mut tx, &versions)

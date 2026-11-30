@@ -302,6 +302,14 @@ async fn bot_versions(harness: &Harness, bot_id: Uuid, token: &str) -> Value {
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK, "读版本应 200");
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json"),
+        "版本接口的关键响应头：JSON Content-Type"
+    );
     body_json(response).await
 }
 

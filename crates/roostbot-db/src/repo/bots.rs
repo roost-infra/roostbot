@@ -68,7 +68,8 @@ pub struct BotVersionRow {
     pub created_at: String,
 }
 
-/// 待写入的一条审计行；`id` 由调用方生成，`created_at` 由数据库 `now()` 产出。
+/// 待写入的一条审计行；`id` 由调用方生成，`created_at` 是取得行锁后读到的时间
+/// （同一次修改的多行共用这一个值，见 [`BotRepo::clock_after_lock`]）。
 #[derive(Debug, Clone)]
 pub struct NewBotVersionRow {
     pub id: Uuid,
@@ -76,6 +77,7 @@ pub struct NewBotVersionRow {
     pub field: String,
     pub value: serde_json::Value,
     pub actor: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 const BOT_VERSION_COLUMNS: &str = "id, bot_id, field, value, actor, \
@@ -269,31 +271,48 @@ impl BotRepo {
 
     /// 在调用方的事务里写审计行；空切片是 no-op（同值 PATCH 不写）。
     ///
-    /// 逐行 insert 而不是多值拼 SQL：一次更新最多 14 行，可读性优先；
-    /// 同一事务里 `created_at` 的 `now()` 相同，一次修改的多行时间戳一致。
+    /// 逐行 insert 而不是多值拼 SQL：一次更新最多 14 行，可读性优先。
+    /// `created_at` 由调用方显式传入（取得行锁之后的 `clock_timestamp()`，见
+    /// [`Self::clock_after_lock`]），不用事务时间 `now()`：并发 PATCH 的事务开始
+    /// 顺序与提交顺序可能相反，事务时间会把审计排成错误的历史顺序。
     pub async fn insert_versions_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         versions: &[NewBotVersionRow],
     ) -> Result<(), sqlx::Error> {
         for version in versions {
             sqlx::query(
-                "insert into bot_versions (id, bot_id, field, value, actor) \
-                 values ($1, $2, $3, $4, $5)",
+                "insert into bot_versions (id, bot_id, field, value, actor, created_at) \
+                 values ($1, $2, $3, $4, $5, $6)",
             )
             .bind(version.id)
             .bind(version.bot_id)
             .bind(&version.field)
             .bind(&version.value)
             .bind(&version.actor)
+            .bind(version.created_at)
             .execute(&mut **tx)
             .await?;
         }
         Ok(())
     }
 
+    /// 事务内读**当前**时钟（`clock_timestamp()`，不是事务开始时的 `now()`）。
+    ///
+    /// 审计时间必须在 [`Self::lock_for_update`] **之后**取：行锁决定提交顺序，
+    /// 事务开始时间不保证这个顺序。
+    pub async fn clock_after_lock(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<chrono::DateTime<chrono::Utc>, sqlx::Error> {
+        sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await
+    }
+
     /// 某 bot 的编辑审计，新的在前（`created_at, id` 都进排序，结果确定）。
     ///
     /// bot 软删后行仍在（审计保留）；调用方自己决定 bot 不可读时要不要追问版本。
+    /// `order by` 里的 `created_at` 必须用**表限定名**：`BOT_VERSION_COLUMNS` 把
+    /// `to_char(...)` 也起名为 `created_at`，不带限定会排到格式化文本（用不上索引）。
     pub async fn list_versions(
         pool: &PgPool,
         bot_id: Uuid,
@@ -301,7 +320,7 @@ impl BotRepo {
     ) -> Result<Vec<BotVersionRow>, sqlx::Error> {
         sqlx::query_as::<_, BotVersionRow>(&format!(
             "select {BOT_VERSION_COLUMNS} from bot_versions where bot_id = $1 \
-             order by created_at desc, id desc limit $2"
+             order by bot_versions.created_at desc, bot_versions.id desc limit $2"
         ))
         .bind(bot_id)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))

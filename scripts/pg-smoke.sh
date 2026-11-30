@@ -504,15 +504,15 @@ fi
 
 # #240 编辑审计：真实变化的 PATCH 只写一行 bot_versions（actor = 当前用户），
 # 同值再 PATCH 不写。内存 store 的契约测试覆盖同一语义，这里验真库的写入路径。
-curl -s -o /dev/null -X PATCH "$API/bots/${BOT_ID}" \
-    -H "$AUTH" -H 'Content-Type: application/json' -d '{"persona":"smoke-persona"}'
-curl -s -o /dev/null -X PATCH "$API/bots/${BOT_ID}" \
-    -H "$AUTH" -H 'Content-Type: application/json' -d '{"persona":"smoke-persona"}'
-VERSIONS=$(sql "select count(*) from bot_versions where bot_id='${BOT_ID}' and field='persona' and value=to_jsonb('smoke-persona'::text) and actor='user-smoke'")
-if [[ "$VERSIONS" == "1" ]]; then
-    pass "PATCH /bots 变化写一行 bot_versions（同值不重复写）"
+PATCH_1=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH "$API/bots/${BOT_ID}" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"persona":"smoke-persona"}')
+PATCH_2=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH "$API/bots/${BOT_ID}" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"persona":"smoke-persona"}')
+VERSIONS=$(sql "select count(*) from bot_versions where bot_id='${BOT_ID}' and field='persona' and value=to_jsonb('smoke-persona'::text) and actor='user-${TOKEN}'")
+if [[ "$PATCH_1" == "200" && "$PATCH_2" == "200" && "$VERSIONS" == "1" ]]; then
+    pass "PATCH /bots 变化写一行 bot_versions（同值不重复写；两次均 200）"
 else
-    fail "bot_versions 行数不符（期望 1，实际 ${VERSIONS}）"
+    fail "PATCH /bots 审计口径不符（PATCH_1=${PATCH_1} PATCH_2=${PATCH_2} 期望 200/200；行数=${VERSIONS} 期望 1）"
 fi
 
 # automations：建一条 cron，next_run_at 必须被算出来
