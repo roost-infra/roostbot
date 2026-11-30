@@ -410,30 +410,39 @@ pub async fn auth_sync(
 // ---------------------------------------------------------------- 偏好
 
 /// `GET /api/v1/users/me/preferences` —— 新用户返回 `{}`（不是 404）。
+///
+/// 派生计数（`other_preference.user_data_counts`）是服务端内部状态，由
+/// [`crate::investing_profile::refresh_profile`] 维护，不进偏好契约的回显。
 pub async fn get_preferences(
     State(state): State<AppState>,
     principal: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        state
-            .stores
-            .user
-            .get_preferences(&principal.user_id)
-            .await?,
-    ))
+    let preferences = state
+        .stores
+        .user
+        .get_preferences(&principal.user_id)
+        .await?;
+    Ok(Json(crate::investing_profile::without_managed_counts(
+        preferences,
+    )))
 }
 
-/// `PUT /api/v1/users/me/preferences` —— **整对象替换**，返回落库后的对象。
+/// `PUT /api/v1/users/me/preferences` —— **合并写入**，返回落库后的对象。
 ///
 /// 两个**严格布尔**键（P2 用户级永久允许）在这里校验：
 /// `auto_approve_delegate` / `auto_approve_workspace_create`。值不是 JSON bool
 /// 时回 400，不猜用户意图（字符串 `"yes"`、数字 `1` 都不当 true）。
 /// 其它键原样透传（偏好是开放对象，未知键不属于本层）。
+///
+/// 写完刷新 `.agents/user/profile/*` 与 prompt 计数（issue #236）：失败只
+/// `WARN`，不回滚也不拦请求——DB 是真相，文件是派生物。
 pub async fn put_preferences(
     State(state): State<AppState>,
     principal: Principal,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    // 派生计数只由服务端写：客户端带了这个键也不认。
+    let payload = crate::investing_profile::without_managed_counts(payload);
     if !payload.is_object() {
         return Err(ApiError::BadRequest(
             "preferences 必须是 JSON 对象".to_owned(),
@@ -478,7 +487,11 @@ pub async fn put_preferences(
         .user
         .merge_preferences(&principal.user_id, &payload)
         .await?;
-    Ok(Json(merged))
+    // 文件与计数都是派生物：刷新失败只 WARN，请求照常成功。
+    crate::investing_profile::refresh_profile(&state, &principal.user_id).await;
+    Ok(Json(crate::investing_profile::without_managed_counts(
+        merged,
+    )))
 }
 
 // ---------------------------------------------------------------- API keys
@@ -682,6 +695,69 @@ mod preference_tests {
             .await
             .expect("读回");
         assert_eq!(stored["theme"], "dark");
+    }
+
+    /// issue #236：派生计数落库供会话 system 渲染，但不进 HTTP 偏好契约。
+    #[tokio::test]
+    async fn managed_user_data_counts_are_stored_but_not_echoed() {
+        let state = AppState::builder(settings(), None).build();
+        let principal = Principal {
+            user_id: "user-alice".to_owned(),
+        };
+
+        // 空数据也写一份 0:0 计数（覆盖"以前有、现在删空"的旧值）。
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({"theme": "dark"})),
+        )
+        .await
+        .expect("写偏好");
+        assert_eq!(saved, json!({"theme": "dark"}), "派生计数不回显");
+
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回");
+        assert_eq!(
+            stored["other_preference"]["user_data_counts"]["portfolio_count"],
+            0
+        );
+        assert_eq!(
+            stored["other_preference"]["user_data_counts"]["watchlist_summary"],
+            "0:0"
+        );
+
+        // 客户端不能写这个内部键（带了也被服务端覆盖 / 剥掉）。
+        let Json(saved) = put_preferences(
+            State(state.clone()),
+            principal.clone(),
+            Json(json!({
+                "other_preference": {
+                    "user_data_counts": { "portfolio_count": 99 }
+                }
+            })),
+        )
+        .await
+        .expect("写偏好");
+        assert_eq!(saved, json!({"theme": "dark"}), "客户端不能注入内部计数");
+        let stored = state
+            .stores
+            .user
+            .get_preferences(&principal.user_id)
+            .await
+            .expect("读回");
+        assert_eq!(
+            stored["other_preference"]["user_data_counts"]["portfolio_count"], 0,
+            "内部计数以服务端计算值为准"
+        );
+
+        let Json(fetched) = get_preferences(State(state), principal)
+            .await
+            .expect("GET 偏好");
+        assert_eq!(fetched, json!({"theme": "dark"}), "GET 同样不暴露内部键");
     }
 
     /// P2：两个永久允许键必须是**严格布尔**；字符串 "yes" → 400，不猜。
