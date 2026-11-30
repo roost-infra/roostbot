@@ -14,9 +14,10 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, KeyInit, Mac};
 use roostbot_billing::{
-    ConsoleClient, ConsoleConfig, ConsoleError, LeaseRequest, ModelUsage, NONCE_HEADER,
-    ReleaseRequest, SERVICE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, USER_ID_HEADER,
-    ValidateRequest,
+    ConsoleClient, ConsoleConfig, ConsoleError, IDEMPOTENCY_HEADER, LeaseRequest, ModelUsage,
+    NONCE_HEADER, ReleaseRequest, RunReleaseRequest, SERVICE_HEADER, SIGNATURE_HEADER,
+    SandboxResources, SandboxUsageRequest, TIMESTAMP_HEADER, USER_ID_HEADER, ValidateRequest,
+    run_release_key, sandbox_usage_key,
 };
 use sha2::{Digest, Sha256};
 
@@ -509,6 +510,63 @@ async fn empty_run_ref_is_rejected_before_any_request() {
 
     assert!(matches!(error, ConsoleError::InvalidRequest(_)));
     assert!(console.recorded().is_empty(), "非法请求不应发出去");
+}
+
+#[tokio::test]
+async fn sandbox_usage_is_signed_and_carries_the_idempotency_key() {
+    let console = FakeConsole::start(StatusCode::OK, "{}", None).await;
+    let request = SandboxUsageRequest {
+        idempotency_key: sandbox_usage_key("docker", "sb-1", 1_700_000_000_000),
+        user_id: "user-1".to_owned(),
+        provider: "docker".to_owned(),
+        sandbox_id: "sb-1".to_owned(),
+        resources: SandboxResources {
+            cpu: 2.0,
+            memory_gb: 4.0,
+            disk_gb: 10,
+        },
+        seconds: 60.0,
+        tier: Some("standard".to_owned()),
+        started_at: "2026-01-01T00:00:00.000Z".to_owned(),
+        ended_at: "2026-01-01T00:01:00.000Z".to_owned(),
+    };
+    console
+        .client()
+        .report_sandbox_usage(&request)
+        .await
+        .expect("上报成功");
+
+    let recorded = console.single();
+    assert_signed(&recorded, "POST", "/console-api/internal/v1/usage/sandbox");
+    assert_eq!(
+        header(&recorded, IDEMPOTENCY_HEADER),
+        "roostbot:docker:sb-1:1700000000000"
+    );
+    let body = body_json(&recorded);
+    assert_eq!(body["provider"], "docker");
+    assert_eq!(body["resources"]["memory_gb"], 4.0);
+    assert_eq!(body["seconds"], 60.0);
+}
+
+#[tokio::test]
+async fn release_run_parses_charged_credits() {
+    let console = FakeConsole::start(StatusCode::OK, r#"{"charged_credits":42.5}"#, None).await;
+    let request = RunReleaseRequest {
+        idempotency_key: run_release_key("run-1"),
+        user_id: "user-1".to_owned(),
+        run_id: "run-1".to_owned(),
+        usage: serde_json::json!({"input_tokens": 10}),
+    };
+    let receipt = console
+        .client()
+        .release_run(&request)
+        .await
+        .expect("release 成功");
+
+    assert_close(receipt.charged_credits.expect("回执"), 42.5);
+    let recorded = console.single();
+    assert_signed(&recorded, "POST", "/console-api/internal/v1/usage/release");
+    assert_eq!(header(&recorded, IDEMPOTENCY_HEADER), "roostbot:run:run-1");
 }
 
 #[tokio::test]

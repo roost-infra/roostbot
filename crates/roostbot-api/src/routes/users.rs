@@ -1386,12 +1386,16 @@ mod preference_tests {
         assert_eq!(saved["agent_preference"]["my_instruction"], "回答短一点");
         assert_eq!(saved["other_preference"]["my_unknown_key"]["anything"], 1);
 
-        let stored = state
-            .stores
-            .user
-            .get_preferences(&principal.user_id)
-            .await
-            .expect("读回偏好");
+        // 服务端管理的派生计数（`other_preference.user_data_counts`）会落在
+        // 存储里，但偏好契约不回显；round-trip 断言只看用户提供的那部分。
+        let stored = crate::investing_profile::without_managed_counts(
+            state
+                .stores
+                .user
+                .get_preferences(&principal.user_id)
+                .await
+                .expect("读回偏好"),
+        );
         assert_eq!(stored["model_preference"], payload["model_preference"]);
         assert_eq!(stored["agent_preference"], payload["agent_preference"]);
         assert_eq!(stored["other_preference"], payload["other_preference"]);

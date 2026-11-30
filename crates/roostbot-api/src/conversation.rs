@@ -1573,10 +1573,15 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // issue #229：父 run 收口前把本回合派生的、已结束子代理的逐模型用量归集
         // 进来。只在**终态**（completed / failed / cancelled）做：`interrupted`
         // 的 park / 审批中断后面还会续跑，提前归集会让同一批调用出现在多个 run 上。
-        if matches!(
-            status,
-            TurnStatus::Completed | TurnStatus::Cancelled | TurnStatus::Failed
-        ) && let Some(usage) = usage.as_mut()
+        //
+        // #231：配置了 Console 时子代理走**独立 charge**（每个子 run 自己的幂等键），
+        // 父 release 不再携带这批用量，否则同一笔调用会被扣两次。
+        if state.billing.is_none()
+            && matches!(
+                status,
+                TurnStatus::Completed | TurnStatus::Cancelled | TurnStatus::Failed
+            )
+            && let Some(usage) = usage.as_mut()
         {
             crate::subagent_usage::merge_subagent_usage(&state, thread_id, turn_id, usage).await;
         }
@@ -1665,6 +1670,28 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     }),
                 )
                 .await;
+                // issue #231：配置了 Console 才做 release / charge；未配置时保持惰性。
+                if state.billing.is_some()
+                    && let Some(usage) = &usage
+                {
+                    // 子代理是独立 run：走 charge（自己的幂等键），父回合走 release。
+                    let is_subagent = state
+                        .stores
+                        .subagent
+                        .by_thread(thread_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if is_subagent {
+                        crate::billing::charge_subagent_usage(
+                            &state, &user_id, run_id, None, usage,
+                        )
+                        .await;
+                    } else {
+                        crate::billing::release_run_usage(&state, &user_id, run_id, usage).await;
+                    }
+                }
             }
             Ok(None) => tracing::warn!(%thread_id, "回合结束但线程没有 owner，跳过变更流"),
             Err(err) => tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流"),

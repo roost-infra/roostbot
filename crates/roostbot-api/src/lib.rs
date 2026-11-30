@@ -29,6 +29,7 @@ pub mod approval_broker;
 pub mod artifacts;
 pub mod auth;
 pub mod automations;
+pub mod billing;
 pub mod bot_market;
 pub mod bot_resolver;
 pub mod bot_tool_names;
