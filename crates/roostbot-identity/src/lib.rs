@@ -32,7 +32,7 @@ impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "detail": self.detail() })),
+            Json(json!({ "detail": { "message": self.detail() } })),
         )
             .into_response()
     }
