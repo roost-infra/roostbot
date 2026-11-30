@@ -375,6 +375,19 @@ pub trait ComputerStore: Send + Sync + fmt::Debug {
         computer_id: ComputerId,
     ) -> Result<bool, ComputerStoreError>;
 
+    /// #231：软删与关闭意图原子提交（见 `ComputerRepo::soft_delete_with_close_intent`）。
+    ///
+    /// 没有数据库的存储实现（内存单测）只软删；关闭意图在 Pg 实现里与软删同事务。
+    async fn soft_delete_with_close_intent(
+        &self,
+        user_id: &str,
+        computer_id: ComputerId,
+        run: &roostbot_db::NewSandboxRun,
+    ) -> Result<bool, ComputerStoreError> {
+        let _ = run;
+        self.soft_delete(user_id, computer_id).await
+    }
+
     /// CAS 切换主机器（事务内清旧主 + 认领，输家见 [`PrimaryOutcome`]）。
     async fn make_primary(
         &self,

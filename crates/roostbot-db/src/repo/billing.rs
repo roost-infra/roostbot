@@ -463,7 +463,10 @@ impl RunSettlementRepo {
 mod tests {
     use super::*;
     use chrono::TimeDelta;
+    use roostbot_core::ComputerId;
     use sqlx::postgres::PgPoolOptions;
+
+    use crate::repo::computers::ComputerRepo;
 
     /// 真库测试隔离：每个用例独占一个 schema。
     ///
@@ -849,6 +852,107 @@ mod tests {
         assert!(
             left.iter().all(|row| row.sandbox_id != id),
             "事实落地后意图不能残留"
+        );
+        db.cleanup().await;
+    }
+
+    /// #231 review：delete 的软删与关闭意图同事务提交——软删成功才产生意图，
+    /// 软删失败（行不存在）不留下任何 worker 可见的关闭事实。
+    #[tokio::test]
+    async fn soft_delete_and_close_intent_commit_together() {
+        let Some(db) = TestDb::open("soft_delete_and_close_intent_commit_together").await else {
+            return;
+        };
+        let pool = &db.pool;
+        sqlx::query("insert into users (id) values ('user-close-atomic')")
+            .execute(pool)
+            .await
+            .expect("建用户");
+        let computer_id = ComputerId::now();
+        sqlx::query(
+            "insert into computers (computer_id, user_id, kind, name) \
+             values ($1, 'user-close-atomic', 'docker', 'close-atomic')",
+        )
+        .bind(computer_id.as_uuid())
+        .execute(pool)
+        .await
+        .expect("建机器");
+
+        let run = sample(
+            "docker",
+            &format!("sb-delete-{}", uuid::Uuid::now_v7()),
+            Utc::now() - TimeDelta::minutes(5),
+        );
+        assert!(
+            ComputerRepo::soft_delete_with_close_intent(
+                pool,
+                "user-close-atomic",
+                computer_id,
+                &run
+            )
+            .await
+            .expect("原子软删"),
+            "首次软删应成功"
+        );
+        let status: String =
+            sqlx::query_scalar("select status from computers where computer_id = $1")
+                .bind(computer_id.as_uuid())
+                .fetch_one(pool)
+                .await
+                .expect("读机器状态");
+        assert_eq!(status, "deleted");
+        let intents = SandboxRunRepo::list_close_intents(pool, 10_000)
+            .await
+            .expect("列意图");
+        assert!(
+            intents.iter().any(|row| row.sandbox_id == run.sandbox_id),
+            "软删成功后意图必须存在（worker 可在提交后补写事实行）"
+        );
+
+        // 已经 deleted：再次软删返回 false，且不会多写意图。
+        assert!(
+            !ComputerRepo::soft_delete_with_close_intent(
+                pool,
+                "user-close-atomic",
+                computer_id,
+                &run
+            )
+            .await
+            .expect("重复软删"),
+            "已删除的机器不能再软删一次"
+        );
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from sandbox_close_intents where sandbox_id = $1")
+                .bind(&run.sandbox_id)
+                .fetch_one(pool)
+                .await
+                .expect("数意图");
+        assert_eq!(count, 1, "重复软删不能产生第二条意图");
+
+        // 不存在的机器：软删 false，且没有留下意图（事务没有提交任何行）。
+        let ghost_run = sample(
+            "docker",
+            &format!("sb-ghost-{}", uuid::Uuid::now_v7()),
+            Utc::now() - TimeDelta::minutes(5),
+        );
+        assert!(
+            !ComputerRepo::soft_delete_with_close_intent(
+                pool,
+                "user-close-atomic",
+                ComputerId::now(),
+                &ghost_run
+            )
+            .await
+            .expect("软删不存在的机器")
+        );
+        let intents = SandboxRunRepo::list_close_intents(pool, 10_000)
+            .await
+            .expect("列意图");
+        assert!(
+            intents
+                .iter()
+                .all(|row| row.sandbox_id != ghost_run.sandbox_id),
+            "软删失败不能留下关闭意图"
         );
         db.cleanup().await;
     }

@@ -19,9 +19,10 @@
 - reconnect：只有此前确实 stop 过（`stopped_at` 非空）才开新区间、重写起跑时刻；
   探活到仍在运行的实例（Docker 对运行中的容器也回 `Ready`）保留原起点，避免截掉
   已产生的用量。
-- 关闭：stop / delete / reinstall 在 provider 动作成功后，先写
-  `sandbox_close_intents`，再写 `sandbox_runs`；事实行写入成功后删除意图。事实行
-  写失败（或进程在两步之间退出）时 worker 每轮补写，日志不是重试机制。
+- 关闭：stop / reinstall 在 provider 动作成功后先写 `sandbox_close_intents`，再写
+  `sandbox_runs`；delete 的软删与关闭意图在同一事务提交，提交后再写事实行。事实行
+  写失败（或进程在两步之间退出）时 worker 每轮补写，日志不是重试机制；软删回滚时
+  意图不存在，worker 不会把仍在运行的区间当成关闭事实。
 
 ## 上报与结算
 

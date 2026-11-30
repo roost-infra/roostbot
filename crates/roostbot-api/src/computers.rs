@@ -644,32 +644,22 @@ impl<'a> ComputerService<'a> {
             ));
         }
 
-        // #231 review：先落关闭意图，软删成功后才把事实行落库（对 worker 可见）。
-        // 软删失败时撤销意图，避免把仍在运行 / 仍然存在的区间报给 Console。
-        let intent = match self.persist_close_intent(&computer, Utc::now()).await {
-            Ok(intent) => intent,
-            Err(()) => {
-                return Err(ComputerError::StoreUnavailable(
-                    "沙箱关闭用量无法落库，暂不删除".to_owned(),
-                ));
+        // #231 review：软删与关闭意图**同一事务**提交（worker 只在提交后看到
+        // 意图）。软删失败会回滚，不会把仍在运行 / 仍然存在的区间报给 Console；
+        // 提交后若进程在补写事实行前退出，意图仍会被 worker 补写。
+        let close_run = Self::close_run(&computer, Utc::now());
+        let deleted = match &close_run {
+            Some(run) => {
+                self.store()
+                    .soft_delete_with_close_intent(user_id, computer.id, run)
+                    .await?
             }
-        };
-        let deleted = match self.store().soft_delete(user_id, computer.id).await {
-            Ok(deleted) => deleted,
-            Err(error) => {
-                if let Some(run) = &intent {
-                    self.discard_close_intent(run).await;
-                }
-                return Err(error.into());
-            }
+            None => self.store().soft_delete(user_id, computer.id).await?,
         };
         if !deleted {
-            if let Some(run) = &intent {
-                self.discard_close_intent(run).await;
-            }
             return Err(ComputerError::NotFound);
         }
-        if let Some(run) = &intent {
+        if let Some(run) = &close_run {
             self.finish_close(&computer, run).await;
         }
         // 异步销毁供应商侧：先回应客户端，销毁失败只记日志（软删已经落库）。
@@ -1606,6 +1596,15 @@ impl<'a> ComputerService<'a> {
         }
     }
 
+    /// 组装这段关闭事实；ssh / 没有 provider handle 时无需记录。
+    fn close_run(computer: &ComputerRecord, ended_at: DateTime<Utc>) -> Option<NewSandboxRun> {
+        if computer.kind == ComputerKind::Ssh {
+            return None;
+        }
+        let handle = Self::handle_of(computer)?;
+        Some(Self::closed_run(computer, &handle, ended_at))
+    }
+
     /// 先把关闭事实写成 durable 意图（worker 从这张表补写 `sandbox_runs`）。
     ///
     /// `Ok(None)` = 无需记录（ssh / 没有 handle / 没有数据库）；`Err(())` = 数据库
@@ -1615,10 +1614,7 @@ impl<'a> ComputerService<'a> {
         computer: &ComputerRecord,
         ended_at: DateTime<Utc>,
     ) -> Result<Option<NewSandboxRun>, ()> {
-        if computer.kind == ComputerKind::Ssh {
-            return Ok(None);
-        }
-        let Some(handle) = Self::handle_of(computer) else {
+        let Some(run) = Self::close_run(computer, ended_at) else {
             return Ok(None);
         };
         let Some(pool) = self.state.db.as_ref() else {
@@ -1628,7 +1624,6 @@ impl<'a> ComputerService<'a> {
             );
             return Ok(None);
         };
-        let run = Self::closed_run(computer, &handle, ended_at);
         match SandboxRunRepo::insert_close_intent(pool, &run).await {
             Ok(_) => Ok(Some(run)),
             Err(error) => {
@@ -1671,23 +1666,6 @@ impl<'a> ComputerService<'a> {
                 error = %error,
                 "沙箱关闭事实落库失败（不拦停机）；关闭意图已保留，worker 会补写"
             ),
-        }
-    }
-
-    /// 撤销还没变成事实行的关闭意图。
-    ///
-    /// delete 软删失败时用：电脑仍然存在 / 在运行，这段区间不能对 worker 可见，
-    /// 否则会被当成已关闭事实上报。
-    async fn discard_close_intent(&self, run: &NewSandboxRun) {
-        let Some(pool) = self.state.db.as_ref() else {
-            return;
-        };
-        if let Err(error) = SandboxRunRepo::delete_close_intent(pool, run).await {
-            tracing::warn!(
-                sandbox = run.sandbox_id,
-                error = %error,
-                "回滚关闭意图失败（worker 可能把未删除的区间补写成事实）"
-            );
         }
     }
 
