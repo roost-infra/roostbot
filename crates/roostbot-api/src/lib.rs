@@ -60,6 +60,8 @@ pub mod browser_snapshot;
 pub mod cancels;
 pub mod catalog;
 pub mod chart_tools;
+// Coding 领域（issue #181）：GitHub 连接 + PR / diff / review 评论适配。
+pub mod coding;
 pub mod command_jobs;
 pub mod computers;
 pub mod contract;
@@ -91,6 +93,8 @@ pub mod packs;
 pub mod platform_skills;
 pub mod plugin_catalog;
 pub mod plugin_fanout;
+// URL 安装的来源下载（issue #255）：SSRF 闸门 + 可注入下载器（契约测试离网）。
+pub mod plugin_source;
 pub mod plugins_package;
 pub mod price_monitor;
 pub mod ptc_runs;
@@ -126,6 +130,8 @@ pub mod tool_results;
 pub mod tool_surface;
 pub mod turn;
 pub mod vault;
+pub mod workflow_runner;
+pub mod workflow_service;
 pub mod workspace_backup;
 pub mod workspace_copy;
 pub mod workspace_move;

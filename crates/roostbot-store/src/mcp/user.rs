@@ -44,6 +44,10 @@ pub struct UserMcpServer {
     pub enabled: bool,
     /// 之后新建的工作区是否自动带上它。只影响新工作区，不回溯已有工作区。
     pub new_workspaces: bool,
+    /// 执行位置（issue #256 的 `placement`）：stdio 用户行必须是 `sandbox`。
+    pub placement: super::McpPlacement,
+    /// 探测 `tools/list` 时是否带密钥（issue #256 的 `discovery_uses_secrets`）。
+    pub discovery_uses_secrets: bool,
     /// 进 prompt 的说明 / 指令（issue #254 的 `description` / `instruction`）。
     pub description: String,
     pub instruction: String,
@@ -75,6 +79,10 @@ pub struct UserMcpServerDraft {
     pub header_refs: Vec<String>,
     pub enabled: bool,
     pub new_workspaces: bool,
+    /// 执行位置（issue #256）：stdio 必须 `sandbox`，http/sse 默认 `host`。
+    pub placement: super::McpPlacement,
+    /// 探测 `tools/list` 时是否带密钥（只影响发现，不清工具缓存）。
+    pub discovery_uses_secrets: bool,
     pub description: String,
     pub instruction: String,
     pub tool_exposure_mode: super::McpToolExposureMode,
@@ -229,9 +237,10 @@ pub trait UserMcpStore: Send + Sync + std::fmt::Debug {
     async fn delete_pending_oauth(&self, state: &str) -> Result<(), McpStoreError>;
 }
 
-/// 配置变更是否要清工具缓存（换 transport/command/args/url/引用 = 换能力）。
+/// 配置变更是否要清工具缓存（换 transport/command/args/url/引用/执行位置 = 换能力）。
 ///
-/// `enabled` / `new_workspaces` 不算能力变更。
+/// `enabled` / `new_workspaces` / `discovery_uses_secrets` 不算能力变更：前者只是
+/// 开关，后者只改探测是否带密钥（版本仍会 +1，见各实现的 update_server）。
 pub(crate) fn user_config_changed(old: &UserMcpServer, draft: &UserMcpServerDraft) -> bool {
     old.transport != draft.transport
         || old.command != draft.command
@@ -239,4 +248,5 @@ pub(crate) fn user_config_changed(old: &UserMcpServer, draft: &UserMcpServerDraf
         || old.env_refs != draft.env_refs
         || old.url != draft.url
         || old.header_refs != draft.header_refs
+        || old.placement != draft.placement
 }

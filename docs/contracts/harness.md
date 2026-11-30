@@ -42,6 +42,12 @@ Turn 进来
 
 这六个钩子就是"harness"的全部对外形状（内部实现见 `roostbot-agent`）。
 
+**thinking 绑定**：开启扩展思考时，Anthropic 要求把上一轮 assistant 的
+`thinking` 块连同签名原样带回（工具循环 / 审批续跑）。引擎把它放在
+`Message::opaque`（不混进正文），适配器负责按协议回放；跨回合由
+`ItemKind::ProviderOpaque` 持久化、`HistoryProjection` 挂回 assistant。
+细则见 ADR 0041。
+
 ### 已经能跑的部分（loop 已落地）
 
 | 能力 | 状态 | 落点 |

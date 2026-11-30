@@ -20,8 +20,8 @@ pub use repo::automations::{
     NewAutomationRow, NewExecutionRow,
 };
 pub use repo::billing::{
-    NewRunSettlement, NewSandboxRun, RunSettlementRepo, RunSettlementRow, SandboxRunRepo,
-    SandboxRunRow, SettlementStatus,
+    NewRunSettlement, NewSandboxRun, RunSettlementRepo, RunSettlementRow, SandboxCloseIntentRow,
+    SandboxRunRepo, SandboxRunRow, SettlementStatus,
 };
 pub use repo::bot_market::{BotMarketInstallRow, BotMarketRepo, NewBotMarketInstallRow};
 pub use repo::bots::{BotRepo, BotRow, BotVersionRow, NewBotVersionRow};
@@ -40,8 +40,8 @@ pub use repo::jobs::{Job, JobRepo};
 pub use repo::market::{LimitPoolDbRow, MarketCacheRow, MarketRepo, SentimentDbRow};
 pub use repo::orders::{NewOrderAttemptRow, OrderAttemptRow, OrderListFilter, OrderRepo};
 pub use repo::plugins::{
-    ContentDeskRepo, ContentDeskRow, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo,
-    PluginRow, PluginUpdateRow,
+    ContentDeskRepo, ContentDeskRow, NewPluginRow, NewPluginSubagentRow, PagePluginRepo,
+    PagePluginRow, PluginRepo, PluginRow, PluginSubagentRepo, PluginSubagentRow, PluginUpdateRow,
 };
 pub use repo::ptc_runs::{NewPtcRunRow, PtcRunOutcomeRow, PtcRunRepo, PtcRunRow};
 pub use repo::reviews::{

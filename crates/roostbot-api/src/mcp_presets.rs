@@ -83,7 +83,10 @@ pub enum ToolExposureMode {
 }
 
 /// `summary` 模式下工具描述的长度上限（字符，不是字节）。
-pub const SUMMARY_DESCRIPTION_CHARS: usize = 160;
+///
+/// 与 [`crate::mcp_surface::SUMMARY_DESCRIPTION_CHARS`] 同值：两套词表（预设清单
+/// 与 server 行）共用同一个压缩实现，避免同一份描述在两个层面算出不同字节。
+pub const SUMMARY_DESCRIPTION_CHARS: usize = crate::mcp_surface::SUMMARY_DESCRIPTION_CHARS;
 
 impl ToolExposureMode {
     /// 两个层面共用一套词表（ADR 0032 §2.5）：
@@ -104,31 +107,17 @@ impl ToolExposureMode {
     }
 
     /// 这个模式下这条描述该长什么样。
+    ///
+    /// 委托 [`crate::mcp_surface::exposure_description`]（唯一实现）：预设清单的
+    /// `summary/full` 与 server 行的 `summary/detailed` 是同一套语义。
     #[must_use]
     pub fn describe(self, description: &str) -> String {
-        match self {
-            Self::Full => description.to_owned(),
-            Self::Summary => summarize_description(description),
-        }
+        let mode = match self {
+            Self::Summary => roostbot_store::McpToolExposureMode::Summary,
+            Self::Full => roostbot_store::McpToolExposureMode::Detailed,
+        };
+        crate::mcp_surface::exposure_description(mode, description)
     }
-}
-
-/// 首个句子（句号/换行处截断）+ 字符上限。
-fn summarize_description(description: &str) -> String {
-    let text = description.trim();
-    if text.is_empty() {
-        return String::new();
-    }
-    let first = text
-        .split(['。', '\n'])
-        .map(str::trim)
-        .find(|part| !part.is_empty())
-        .unwrap_or(text);
-    let mut out: String = first.chars().take(SUMMARY_DESCRIPTION_CHARS).collect();
-    if out.chars().count() < first.chars().count() {
-        out.push('…');
-    }
-    out
 }
 
 // ------------------------------------------------------------------ 错误
@@ -1909,7 +1898,7 @@ mod tests {
         // summary：只留第一句（`。` 之后不进工具面）。
         assert_eq!(
             registration.tools[0].spec.description,
-            "get_a_realtime 的说明"
+            "get_a_realtime 的说明…"
         );
         // schema 原样保留（模型要它才能传参）。
         assert_eq!(

@@ -765,6 +765,8 @@ fn item_content(item: &Item) -> String {
         }
         // 制品事件（图表标注等）：房间日志只回显类型，不展开 payload。
         ItemKind::Artifact { artifact_type, .. } => format!("制品（{artifact_type}）"),
+        // provider 不透明内容（thinking 签名）是模型上下文事实，不是用户可见正文。
+        ItemKind::ProviderOpaque { .. } => String::new(),
         // 交棒命令的回写：房间消息是"状态"类，只回显一行摘要。
         ItemKind::CommandOutput {
             status,

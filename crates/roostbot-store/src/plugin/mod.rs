@@ -35,12 +35,13 @@ use uuid::Uuid;
 /// 与 MCP 的 20 条上限相比这里只防"无限灌"，不承担并发正确性）。
 pub const MAX_PLUGINS_PER_USER: usize = 64;
 
-/// 组件种类。插件只 fan-out 这两类（v1 不做 subagent / command）。
+/// 组件种类。插件 fan-out 这三类；slash command 仍不在模型里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ComponentKind {
     Skill,
     Mcp,
+    Subagent,
 }
 
 impl ComponentKind {
@@ -49,6 +50,7 @@ impl ComponentKind {
         match self {
             Self::Skill => "skill",
             Self::Mcp => "mcp",
+            Self::Subagent => "subagent",
         }
     }
 }
@@ -67,6 +69,9 @@ pub struct PluginComponent {
     #[serde(default)]
     pub name: String,
     pub status: String,
+    /// 落库时名字被归一化过（subagent 的 `Reviewer.md` → `reviewer`）。
+    #[serde(default)]
+    pub renamed: bool,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
@@ -82,9 +87,16 @@ impl PluginComponent {
             name: key.clone(),
             key,
             status: status.into(),
+            renamed: false,
             reason: String::new(),
             warnings: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_renamed(mut self, renamed: bool) -> Self {
+        self.renamed = renamed;
+        self
     }
 
     #[must_use]
@@ -124,8 +136,11 @@ pub struct Plugin {
     pub readme: Option<String>,
     /// 安装报告里的每组件结果（含没有落行的 invalid / skipped）。
     pub components: Vec<PluginComponent>,
-    /// 上传文件名（v1 只有 upload 一种安装来源）。
+    /// 安装来源描述：multipart 上传为文件名，URL 安装为去掉 query/fragment 的
+    /// 来源 URL（预签名凭据不落库）。
     pub source_ref: Option<String>,
+    /// 整包规范化内容指纹（issue #255）。
+    pub content_hash: String,
     pub enabled: bool,
     pub installed_at: String,
     pub updated_at: String,
@@ -141,8 +156,35 @@ pub struct NewPlugin {
     pub readme: Option<String>,
     pub components: Vec<PluginComponent>,
     pub source_ref: Option<String>,
+    /// 整包规范化内容指纹（issue #255）。
+    pub content_hash: String,
     /// 新装时是否启用（API 默认 `true`；更新路径保留原值，不读这个字段）。
     pub enabled: bool,
+}
+
+/// 插件 fan-out 出来的一个 subagent（`agents/<name>.md`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSubagent {
+    pub id: Uuid,
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub instructions: String,
+    pub enabled: bool,
+    pub source_plugin: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 写入用的 subagent 行（时间戳由存储分配）。
+#[derive(Debug, Clone)]
+pub struct NewPluginSubagent {
+    pub user_id: String,
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub instructions: String,
+    pub source_plugin: String,
 }
 
 /// 页面级插件的开关与配置。`plugin_id` 是前端静态目录里的标识，不是 uuid。
@@ -230,6 +272,37 @@ pub trait PluginStore: Send + Sync + std::fmt::Debug {
 
     /// 卸载；返回是否真的删掉了（`false` → 404）。
     async fn delete_plugin(&self, user_id: &str, name: &str) -> Result<bool, PluginStoreError>;
+
+    // ---------------------------------------------------------------- 插件 subagent
+
+    /// 建一行 subagent。同名（大小写不敏感）→
+    /// [`PluginStoreError::Exists`]；由数据库唯一索引收敛并发。
+    async fn create_plugin_subagent(
+        &self,
+        subagent: NewPluginSubagent,
+    ) -> Result<PluginSubagent, PluginStoreError>;
+
+    /// 某个插件 fan-out 出来的 subagent（含停用行）。
+    async fn list_plugin_subagents(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<PluginSubagent>, PluginStoreError>;
+
+    /// 卸载 / 更新：删掉某插件名下的 subagent，返回行名。
+    async fn delete_plugin_subagents(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<String>, PluginStoreError>;
+
+    /// 插件级启停：不删行，只翻 `enabled`。
+    async fn set_plugin_subagents_enabled(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, PluginStoreError>;
 
     // ---------------------------------------------------------------- 页面插件
 

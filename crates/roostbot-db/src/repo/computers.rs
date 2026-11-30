@@ -210,6 +210,51 @@ impl ComputerRepo {
         Ok(result.rows_affected() > 0)
     }
 
+    /// #231 review：软删与这段沙箱的关闭意图**同一事务**提交。
+    ///
+    /// worker 只会在事务提交后看到意图：软删失败（回滚）不会把仍在运行的区间
+    /// 补写成关闭事实；软删成功而进程在补写事实前退出时，意图仍可被 worker
+    /// 补写。返回 `false` = 不存在 / 非本人 / 已删（与 [`Self::soft_delete`] 一致）。
+    pub async fn soft_delete_with_close_intent(
+        pool: &PgPool,
+        user_id: &str,
+        computer_id: ComputerId,
+        run: &crate::repo::billing::NewSandboxRun,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let deleted = sqlx::query(
+            "update computers set status = 'deleted', is_primary = false, updated_at = now() \
+             where computer_id = $1 and user_id = $2 and status <> 'deleted'",
+        )
+        .bind(computer_id.as_uuid())
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if deleted {
+            sqlx::query(
+                "insert into sandbox_close_intents \
+                     (sandbox_id, user_id, provider, cpu, memory_gb, disk_gb, started_at, ended_at, tier) \
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 on conflict (provider, sandbox_id, started_at) do nothing",
+            )
+            .bind(&run.sandbox_id)
+            .bind(&run.user_id)
+            .bind(&run.provider)
+            .bind(run.cpu)
+            .bind(run.memory_gb)
+            .bind(run.disk_gb)
+            .bind(run.started_at)
+            .bind(run.ended_at)
+            .bind(&run.tier)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     /// CAS 切换主机器。
     ///
     /// 顺序是"先清旧主（排除目标）、再认领目标"：

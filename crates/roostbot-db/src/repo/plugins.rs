@@ -20,7 +20,7 @@ const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 fn plugin_columns() -> String {
     format!(
         "id, user_id, workspace_id, name, version, description, manifest, mcp_document, readme, \
-         components, source_ref, enabled, \
+         components, source_ref, content_hash, enabled, \
          to_char(installed_at at time zone 'UTC', {RFC3339_SQL}) as installed_at, \
          to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
     )
@@ -61,6 +61,8 @@ pub struct PluginRow {
     pub components: Value,
     /// 上传文件名。
     pub source_ref: Option<String>,
+    /// 整包规范化内容指纹（issue #255）。
+    pub content_hash: String,
     pub enabled: bool,
     pub installed_at: String,
     pub updated_at: String,
@@ -80,6 +82,7 @@ pub struct NewPluginRow {
     pub readme: Option<String>,
     pub components: Value,
     pub source_ref: Option<String>,
+    pub content_hash: String,
     pub enabled: bool,
 }
 
@@ -95,6 +98,7 @@ pub struct PluginUpdateRow {
     pub mcp_document: Option<Value>,
     pub readme: Option<String>,
     pub source_ref: Option<String>,
+    pub content_hash: String,
 }
 
 /// `page_plugins` 行。
@@ -124,8 +128,8 @@ impl PluginRepo {
         let inserted = sqlx::query(
             "insert into plugins \
              (id, user_id, workspace_id, name, version, description, manifest, mcp_document, \
-              readme, components, source_ref, enabled) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+              readme, components, source_ref, content_hash, enabled) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
              on conflict (user_id, name) do nothing",
         )
         .bind(row.id)
@@ -139,6 +143,7 @@ impl PluginRepo {
         .bind(&row.readme)
         .bind(&row.components)
         .bind(&row.source_ref)
+        .bind(&row.content_hash)
         .bind(row.enabled)
         .execute(pool)
         .await?
@@ -192,7 +197,8 @@ impl PluginRepo {
     ) -> Result<Option<PluginRow>, sqlx::Error> {
         sqlx::query_as::<_, PluginRow>(&format!(
             "update plugins set version = $3, description = $4, manifest = $5, \
-             mcp_document = $6, readme = $7, source_ref = $8, updated_at = now() \
+             mcp_document = $6, readme = $7, source_ref = $8, content_hash = $9, \
+             updated_at = now() \
              where user_id = $1 and name = $2 returning {}",
             plugin_columns()
         ))
@@ -204,6 +210,7 @@ impl PluginRepo {
         .bind(&row.mcp_document)
         .bind(&row.readme)
         .bind(&row.source_ref)
+        .bind(&row.content_hash)
         .fetch_optional(pool)
         .await
     }
@@ -253,6 +260,120 @@ impl PluginRepo {
             .await?
             .rows_affected();
         Ok(removed > 0)
+    }
+}
+
+/// 插件 fan-out 出来的 subagent 行（迁移 0062）。
+#[derive(Debug, Clone, FromRow)]
+pub struct PluginSubagentRow {
+    pub id: Uuid,
+    pub user_id: String,
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub instructions: String,
+    pub enabled: bool,
+    pub source_plugin: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPluginSubagentRow {
+    pub id: Uuid,
+    pub user_id: String,
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub instructions: String,
+    pub source_plugin: String,
+}
+
+fn plugin_subagent_columns() -> String {
+    format!(
+        "id, user_id, name, display_name, description, instructions, enabled, source_plugin, \
+         to_char(created_at at time zone 'UTC', {RFC3339_SQL}) as created_at, \
+         to_char(updated_at at time zone 'UTC', {RFC3339_SQL}) as updated_at"
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginSubagentRepo;
+
+impl PluginSubagentRepo {
+    /// 新建。同名（同一用户，大小写不敏感）由唯一索引拒绝：返回 `None`。
+    pub async fn create(
+        pool: &PgPool,
+        row: &NewPluginSubagentRow,
+    ) -> Result<Option<PluginSubagentRow>, sqlx::Error> {
+        sqlx::query_as::<_, PluginSubagentRow>(&format!(
+            "insert into plugin_subagents \
+             (id, user_id, name, display_name, description, instructions, source_plugin) \
+             values ($1, $2, $3, $4, $5, $6, $7) \
+             on conflict do nothing returning {}",
+            plugin_subagent_columns()
+        ))
+        .bind(row.id)
+        .bind(&row.user_id)
+        .bind(&row.name)
+        .bind(&row.display_name)
+        .bind(&row.description)
+        .bind(&row.instructions)
+        .bind(&row.source_plugin)
+        .fetch_optional(pool)
+        .await
+    }
+
+    pub async fn list_by_source(
+        pool: &PgPool,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<PluginSubagentRow>, sqlx::Error> {
+        sqlx::query_as::<_, PluginSubagentRow>(&format!(
+            "select {} from plugin_subagents where user_id = $1 and source_plugin = $2 \
+             order by name asc",
+            plugin_subagent_columns()
+        ))
+        .bind(user_id)
+        .bind(source_plugin)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 卸载 / 更新：删掉某插件名下的全部 subagent 行，返回行名。
+    pub async fn delete_by_source(
+        pool: &PgPool,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "delete from plugin_subagents where user_id = $1 and source_plugin = $2 \
+             returning name",
+        )
+        .bind(user_id)
+        .bind(source_plugin)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// 插件级启停：不删行，只翻 enabled。
+    pub async fn set_enabled_by_source(
+        pool: &PgPool,
+        user_id: &str,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, sqlx::Error> {
+        let affected = sqlx::query(
+            "update plugin_subagents set enabled = $3, updated_at = now() \
+             where user_id = $1 and source_plugin = $2",
+        )
+        .bind(user_id)
+        .bind(source_plugin)
+        .bind(enabled)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        Ok(affected)
     }
 }
 

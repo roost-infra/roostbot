@@ -41,6 +41,12 @@ ADR 是「一行结论 + 代价 + 何时重估」的决策记录。放在 `docs/
 | 0038 | bot 编辑审计（`bot_versions`）与 system bot 只读（#240） | `agent/bots-edit-audit-4811b07303e7` | 待合入 |
 | 0039 | artifact 评论目标（destinations）与立即发送（#239） | `agent/artifact-destinations-b4f3b3c4ba27` | 待合入 |
 | 0040 | 启动模型角色 background / compaction / fetch / fallback（#244） | `agent/remote-244-mx33jv4f` | 待合入 |
+| 0041 | 计费的持久化意图（关闭事实 + 回合结算）（#294） | `agent/fix-billing-findings-5e6e62d907e3` | 待合入 |
+| 0042 | MCP 放置（host / sandbox）与工具发现缓存、exposure（#256） | `agent/mcp-p3-discovery-c8a2c5af2ead` | 待合入 |
+| 0043 | 沙箱资产/技能同步缓存（签名 + TTL）（#215） | `agent/remote-215-mx39rme7` | 待合入 |
+| 0044 | verify 中间件：编辑后跑 scoped check 并回灌 tool result（#214） | `agent/remote-214-mx39rk2r` | 待合入 |
+| 0045 | GitHub 连接器 + coding agent（#181） | `agent/remote-181-mx39rq6u` | 待合入 |
+| 0046 | provider 不透明内容（thinking 签名）随消息回放（#233） | `agent/remote-233-mx39rh8d` | 待合入 |
 
 
 

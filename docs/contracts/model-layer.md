@@ -78,6 +78,7 @@ SDK 响应/流           →  ModelResponse（文本、tool_calls、usage、fini
 | **prompt 缓存标记** | Anthropic 的 `cache_control` 断点、OpenAI 的自动缓存——前者必须透传原始 JSON，SDK 类型可能没暴露 |
 | **错误映射** | `429` / `5xx` / `context_length_exceeded` / `content_filter` → 我们的 `ModelError`（`Upstream` / `ContextOverflow` / `Refused`） |
 | **provider 专属字段** | 例如 `reasoning_effort`、`parallel_tool_calls`、`response_format`。留一个 `extra: serde_json::Value` 透传口，不要为每个字段加一个 Rust 字段 |
+| **provider 不透明内容** | Anthropic 扩展思考的 `thinking` + `signature` 必须在下一次请求里**原样回放**（工具循环尤其如此）。放在 `Message::opaque` / `ModelResponse::opaque`（`ProviderOpaqueBlock`），不要混进 `content` / `reasoning` 正文；跨回合由 `ItemKind::ProviderOpaque` + `HistoryProjection` 恢复。见 ADR 0041 |
 
 ## 5. 测试策略：录制回放
 

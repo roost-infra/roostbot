@@ -214,6 +214,10 @@ impl Transcript {
 /// 排除 `Message.id` / `created_at` / `reasoning`：前两个每次运行都变，
 /// `reasoning` 不会回传给模型（见 `openai::to_sdk_message`）。消息正文的形状
 /// 直接复用 `to_sdk_message`，与真实请求同源，避免两套映射漂移。
+///
+/// `opaque`（Anthropic thinking + signature）**参与**指纹：它是真的会发给上游的
+/// 字节，少了它回放就可能把"带签名 / 不带签名"的两条请求误判成同一条。
+/// 没有这个字段的旧 transcript 指纹不变（空数组不写键）。
 #[must_use]
 pub fn request_digest(request: &ModelRequest) -> String {
     let wire = serde_json::json!({
@@ -221,7 +225,14 @@ pub fn request_digest(request: &ModelRequest) -> String {
         "messages": request
             .messages
             .iter()
-            .map(crate::openai::to_sdk_message)
+            .map(|message| {
+                let mut wire = crate::openai::to_sdk_message(message);
+                if !message.opaque.is_empty() {
+                    wire["provider_opaque"] = serde_json::to_value(&message.opaque)
+                        .expect("ProviderOpaqueBlock 的 JSON 序列化不会失败");
+                }
+                wire
+            })
             .collect::<Vec<_>>(),
         "tools": request.tools,
         "temperature": request.temperature,
@@ -498,6 +509,31 @@ mod tests {
         b.messages = vec![Message::user("同一句话")];
         b.messages[0].reasoning = Some("每次生成的思考都不一样".to_owned());
         assert_eq!(request_digest(&a), request_digest(&b));
+    }
+
+    /// provider 不透明内容真的发给上游，因此必须进请求指纹；空数组不改变旧指纹。
+    #[test]
+    fn digest_covers_provider_opaque_content_only_when_present() {
+        let mut plain = request("问题");
+        plain.messages.push(Message::assistant("回答", Vec::new()));
+        let baseline = request_digest(&plain);
+
+        let mut with_opaque = plain.clone();
+        with_opaque.messages.last_mut().unwrap().opaque =
+            vec![roostbot_agent::message::ProviderOpaqueBlock::Thinking {
+                index: 0,
+                thinking: "想一下".into(),
+                signature: Some("sig".into()),
+            }];
+        assert_ne!(request_digest(&with_opaque), baseline);
+
+        let mut without = with_opaque.clone();
+        without.messages.last_mut().unwrap().opaque.clear();
+        assert_eq!(
+            request_digest(&without),
+            baseline,
+            "没有不透明内容的请求指纹与旧形状一致"
+        );
     }
 
     #[test]

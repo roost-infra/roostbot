@@ -32,7 +32,9 @@ use roostbot_billing::{
     SandboxUsageRequest, classify_error, sandbox_usage_key,
 };
 use roostbot_core::{Env, Settings};
-use roostbot_db::{RunSettlementRepo, RunSettlementRow, SandboxRunRepo, SandboxRunRow};
+use roostbot_db::{
+    NewSandboxRun, RunSettlementRepo, RunSettlementRow, SandboxRunRepo, SandboxRunRow,
+};
 use roostbot_store::ApprovalStore;
 use roostbot_telemetry::TelemetryConfig;
 use tracing::Instrument;
@@ -70,6 +72,9 @@ const COMMAND_JOB_WATCH_INTERVAL: TimeDelta = TimeDelta::seconds(5);
 
 /// P2.2 阶段 2：工作区跨电脑迁移。端点只接单，搬运在这里。
 const WORKSPACE_MOVE_JOB: &str = roostbot_api::workspace_move::JOB_KIND;
+
+/// Workflow run（#180）：API 只落账本 + 入队，DAG 由 worker 执行。
+const WORKFLOW_RUN_JOB: &str = roostbot_api::workflow_service::WORKFLOW_RUN_JOB;
 
 /// 线程定时唤醒到期认领：每 5 秒扫一次（与自动化清扫同频）。
 const WAKEUP_SWEEP_JOB: &str = "wakeup_sweep";
@@ -491,6 +496,7 @@ async fn process_job(
         COMMAND_JOB_WATCH_JOB => run_command_job_watch(state, pool).await,
         WAKEUP_SWEEP_JOB => run_wakeup_sweep(state, pool).await,
         WORKSPACE_MOVE_JOB => run_workspace_move(state, &job.payload).await,
+        WORKFLOW_RUN_JOB => run_workflow_run(state, &job.payload).await,
         RUN_REAPER_JOB => run_run_reaper(state, pool).await,
         RUN_WAKER_JOB => run_run_waker(state, pool, worker_id).await,
         SANDBOX_USAGE_REPORT_JOB => run_sandbox_usage_report(state, pool).await,
@@ -520,6 +526,12 @@ async fn run_workspace_move(state: &AppState, payload: &serde_json::Value) -> Re
         .parse()
         .map_err(|_| format!("move_id 不是合法 UUID: {raw}"))?;
     roostbot_api::workspace_move::run(state, move_id).await
+}
+
+/// 消费一条 workflow run：真正的 DAG 执行在 [`roostbot_api::workflow_runner`]。
+async fn run_workflow_run(state: &AppState, payload: &serde_json::Value) -> Result<(), String> {
+    let run_id = roostbot_api::workflow_runner::run_id_from_payload(payload)?;
+    roostbot_api::workflow_runner::run(state, run_id).await
 }
 
 /// 清扫过期审批，并把下一次清扫排进 `jobs` 表（30 秒后）。
@@ -812,6 +824,44 @@ async fn run_command_job_watch(state: &AppState, pool: &sqlx::PgPool) -> Result<
     Ok(())
 }
 
+/// #231 review：把 `sandbox_close_intents` 里的关闭事实补写成 `sandbox_runs`。
+///
+/// 补写与删除都幂等（事实行主键冲突忽略；删除返回 false 也无害），因此不需要
+/// 租约——多个 worker 同时处理同一批只是重复一次 `on conflict do nothing`。
+/// 补写失败（数据库暂时不可用）时不删除意图，下一轮继续；这条恢复路径不会因为
+/// 任务重试次数耗尽而丢账单。
+async fn drain_sandbox_close_intents(pool: &sqlx::PgPool) {
+    const CLOSE_INTENT_BATCH: i64 = 100;
+    let intents = match SandboxRunRepo::list_close_intents(pool, CLOSE_INTENT_BATCH).await {
+        Ok(intents) => intents,
+        Err(err) => {
+            tracing::error!(error = %err, "读取沙箱关闭意图失败（下一轮重试）");
+            return;
+        }
+    };
+    for intent in intents {
+        let run = NewSandboxRun::from(&intent);
+        match SandboxRunRepo::insert_closed(pool, &run).await {
+            Ok(_) => {
+                if let Err(err) = SandboxRunRepo::delete_close_intent(pool, &run).await {
+                    tracing::warn!(
+                        sandbox = %run.sandbox_id,
+                        error = %err,
+                        "关闭意图已补写但删除失败（下一轮幂等重试）"
+                    );
+                }
+            }
+            Err(err) => tracing::error!(
+                sandbox = %run.sandbox_id,
+                provider = %run.provider,
+                started_at = %run.started_at,
+                error = %err,
+                "关闭意图补写失败，保留意图等下一轮"
+            ),
+        }
+    }
+}
+
 /// #231：上报一轮已关闭沙箱的用量，并把下一轮排进 `jobs` 表（30 秒后）。
 ///
 /// 单条失败按 [`RetryClass`] 落库：
@@ -821,6 +871,10 @@ async fn run_command_job_watch(state: &AppState, pool: &sqlx::PgPool) -> Result<
 ///
 /// 上报成功但落库失败时只记日志：租约过期后会再上报，Console 用同一幂等键去重。
 async fn run_sandbox_usage_report(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String> {
+    // #231 review：先把“关闭意图”补写成事实行。事实行写入失败（或 API 进程在
+    // provider.stop 之后退出）时，意图是唯一的重试依据；它不依赖 Console 配置，
+    // 所以放在 billing 分支之前。
+    drain_sandbox_close_intents(pool).await;
     let Some(billing) = state.billing.clone() else {
         // 未配置 Console：链条照常自排，配置后无需重启 worker。
         return reschedule_billing(
@@ -830,13 +884,22 @@ async fn run_sandbox_usage_report(state: &AppState, pool: &sqlx::PgPool) -> Resu
         )
         .await;
     };
-    let claimed = SandboxRunRepo::claim_due(
+    // #231 review：认领失败不能让 `?` 跳过末尾的 `reschedule_billing`——那会让
+    // 本任务的链在 5 次失败后进入 dead，即使计费表恢复也不再上报。认领失败只
+    // 记错误、本轮按空批处理，下一轮照常排。
+    let claimed = match SandboxRunRepo::claim_due(
         pool,
         SANDBOX_USAGE_REPORT_BATCH,
         BILLING_CLAIM_LEASE_SECONDS,
     )
     .await
-    .map_err(|err| format!("认领沙箱用量失败: {err}"))?;
+    {
+        Ok(claimed) => claimed,
+        Err(err) => {
+            tracing::error!(error = %err, "认领沙箱用量失败，本轮跳过（仍自排下一轮）");
+            Vec::new()
+        }
+    };
     if !claimed.is_empty() {
         tracing::info!(count = claimed.len(), "沙箱用量上报：本轮认领");
     }
@@ -929,10 +992,18 @@ async fn run_run_settlement(state: &AppState, pool: &sqlx::PgPool) -> Result<(),
     let Some(billing) = state.billing.clone() else {
         return reschedule_billing(pool, RUN_SETTLEMENT_JOB, RUN_SETTLEMENT_INTERVAL).await;
     };
+    // #231 review：同 `run_sandbox_usage_report`——认领失败仍要排下一轮，
+    // 否则 jobs 重试耗尽后队列恢复也不再重试。
     let claimed =
-        RunSettlementRepo::claim_due(pool, RUN_SETTLEMENT_BATCH, BILLING_CLAIM_LEASE_SECONDS)
+        match RunSettlementRepo::claim_due(pool, RUN_SETTLEMENT_BATCH, BILLING_CLAIM_LEASE_SECONDS)
             .await
-            .map_err(|err| format!("认领待结算回合失败: {err}"))?;
+        {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                tracing::error!(error = %err, "认领待结算回合失败，本轮跳过（仍自排下一轮）");
+                Vec::new()
+            }
+        };
     if !claimed.is_empty() {
         tracing::info!(count = claimed.len(), "回合结算重试：本轮认领");
     }
@@ -983,15 +1054,26 @@ async fn settle_one(
     };
     match result {
         Ok(receipt) => {
-            if let Err(error) =
-                RunSettlementRepo::mark_settled(pool, row.run_id, receipt.charged_credits).await
-            {
-                tracing::error!(
-                    run_id = %row.run_id,
-                    error = %error,
-                    "结算成功但回写 run_settlements 失败（租约过期后会再结算，幂等键防重复扣）"
-                );
-                return "error";
+            match RunSettlementRepo::mark_settled(pool, row.run_id, receipt.charged_credits).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // 行已经不是 pending（或 409 结算但无可回写金额的状态）：本地
+                    // 没法再补写这笔回执，必须记错误，不能假装成功。
+                    tracing::error!(
+                        run_id = %row.run_id,
+                        charged_credits = receipt.charged_credits.unwrap_or_default(),
+                        "Console 已结算，但 run_settlements 行已不可回写（金额可能未落库）"
+                    );
+                    return "error";
+                }
+                Err(error) => {
+                    tracing::error!(
+                        run_id = %row.run_id,
+                        error = %error,
+                        "结算成功但回写 run_settlements 失败（租约过期后会再结算，幂等键防重复扣）"
+                    );
+                    return "error";
+                }
             }
             record_pending_age(state, row);
             tracing::info!(
@@ -1004,7 +1086,15 @@ async fn settle_one(
         }
         Err(error) => match classify_error(&error) {
             RetryClass::AlreadySettled => {
-                let _ = RunSettlementRepo::mark_settled(pool, row.run_id, None).await;
+                if let Err(mark_error) =
+                    RunSettlementRepo::mark_settled(pool, row.run_id, None).await
+                {
+                    tracing::error!(
+                        run_id = %row.run_id,
+                        error = %mark_error,
+                        "409 已结算但回写 run_settlements 失败"
+                    );
+                }
                 record_pending_age(state, row);
                 "already_settled"
             }

@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::compression::CompactionStrategy;
+use crate::message::ProviderOpaqueBlock;
 use crate::model::Usage;
 
 /// 回合的终态。与数据库 `runs.status` 的取值一一对应。
@@ -48,6 +49,14 @@ pub enum AgentEvent {
     },
     Reasoning {
         text: String,
+    },
+    /// 模型响应里**必须原样回传**给 provider 的不透明块（thinking + signature）。
+    ///
+    /// 这是内部事实：它不显示给用户，也不进 `content`；映射层把它落成
+    /// `ItemKind::ProviderOpaque`，下一回合投影时挂回 assistant 消息。
+    /// 没有这类内容的 provider（OpenAI 兼容）不会发这条事件。
+    ProviderOpaque {
+        blocks: Vec<ProviderOpaqueBlock>,
     },
     ToolCallStarted {
         call_id: String,

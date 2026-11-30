@@ -36,6 +36,7 @@ pub mod thread;
 pub mod thread_meta;
 pub mod user;
 pub mod user_center;
+pub mod workflow;
 pub mod workspace;
 pub mod workspace_files;
 
@@ -94,23 +95,24 @@ pub use market::{
     UpstreamState,
 };
 pub use mcp::{
-    BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, MAX_SECRETS_PER_USER,
-    MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpServer, McpServerDraft, McpServerKey,
-    McpSnapshotStore, McpStore, McpStoreError, McpTool, McpToolExposureMode, McpTransport,
-    McpVaultSecret, MemoryMcpSnapshotStore, MemoryMcpStore, MemoryUserMcpStore, PendingOAuthState,
-    PgMcpSnapshotStore, PgMcpStore, PgUserMcpStore, ResolvedTool, SnapshotTool, SnapshotToolDraft,
-    ToolBinding, ToolGroup, ToolKind, ToolSnapshot, UserMcpBinding, UserMcpServer,
-    UserMcpServerDraft, UserMcpStore, UserVaultSecret, VaultSnapshot, classify_tool, resolve_tool,
-    revokes_approval_rules, split_tools,
+    BindingPreset, BindingSet, BindingSettings, BindingSource, BindingSplit, DiscoveryErrorKind,
+    DiscoveryRecord, DiscoverySnapshot, DiscoveryStatus, MAX_SECRETS_PER_USER,
+    MAX_SERVERS_PER_WORKSPACE, MAX_USER_SERVERS, McpPlacement, McpServer, McpServerDraft,
+    McpServerKey, McpSnapshotStore, McpStore, McpStoreError, McpTool, McpToolExposureMode,
+    McpTransport, McpVaultSecret, MemoryMcpSnapshotHandle, MemoryMcpSnapshotStore, MemoryMcpStore,
+    MemoryUserMcpStore, PendingOAuthState, PgMcpSnapshotStore, PgMcpStore, PgUserMcpStore,
+    ResolvedTool, SnapshotTool, SnapshotToolDraft, ToolBinding, ToolGroup, ToolKind, ToolSnapshot,
+    UserMcpBinding, UserMcpServer, UserMcpServerDraft, UserMcpStore, UserVaultSecret,
+    VaultSnapshot, classify_tool, resolve_tool, revokes_approval_rules, split_tools,
 };
 pub use memory::{DiskMemoryStore, MemoryLimits, MemoryStore};
 pub use order::{MemoryOrderStore, OrderAttempt, OrderPage, OrderQuery, OrderStore, PgOrderStore};
 pub use plugin::{
     ComponentKind, ContentDeskState, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES,
     MAX_PLUGINS_PER_USER, MAX_README_BYTES, MAX_UNPACKED_BYTES, ManifestError, MemoryPluginStore,
-    NewPlugin, PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore, Plugin,
-    PluginComponent, PluginManifest, PluginStore, PluginStoreError, is_valid_plugin_name,
-    is_valid_version,
+    NewPlugin, NewPluginSubagent, PLUGIN_NAME_PATTERN, PagePlugin, PagePluginPatch, PgPluginStore,
+    Plugin, PluginComponent, PluginManifest, PluginStore, PluginStoreError, PluginSubagent,
+    is_valid_plugin_name, is_valid_version,
 };
 pub use review::{
     CodeReview, CodeReviewComment, CodeReviewCommentMessage, CodeReviewStore, CommentSide,
@@ -148,6 +150,10 @@ pub use user_center::{
     HoldingPatch, HoldingRecord, MemoryUserCenterStore, NewHolding, NewThreadEvent,
     PgUserCenterStore, ThreadEventKind, ThreadEventRecord, UserCenterError, UserCenterStore,
     WatchlistItemRecord, WatchlistRecord,
+};
+pub use workflow::{
+    MemoryWorkflowStore, NewWorkflowRun, PgWorkflowStore, WorkflowRecord, WorkflowRun,
+    WorkflowRunStatus, WorkflowRunStep, WorkflowSource, WorkflowStore, WorkflowStoreError,
 };
 pub use workspace::{
     MemoryWorkspaceStore, NewWorkspaceMove, PgWorkspaceStore, WorkspaceMove, WorkspaceMovePhase,

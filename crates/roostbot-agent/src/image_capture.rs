@@ -202,7 +202,12 @@ impl Middleware for ImageCapture {
         "image_capture"
     }
 
-    async fn after_tool(&self, _ctx: &mut TurnCtx<'_>, call_id: &str, output: &ToolOutput) -> Flow {
+    async fn after_tool(
+        &self,
+        _ctx: &mut TurnCtx<'_>,
+        call_id: &str,
+        output: &mut ToolOutput,
+    ) -> Flow {
         let captured = extract_images(output, call_id);
         if !captured.is_empty() {
             self.state().pending.extend(captured);
@@ -607,7 +612,7 @@ mod tests {
         let capture = ImageCapture::new(ImageBudget::new(4, 1024, 16, 2000));
         let sink = MemorySink::default();
         let mut ctx = ctx(&sink);
-        let output = ToolOutput {
+        let mut output = ToolOutput {
             content: "big".to_owned(),
             preview: String::new(),
             events: Vec::new(),
@@ -619,7 +624,7 @@ mod tests {
                 "path": "shot.png",
             })),
         };
-        capture.after_tool(&mut ctx, "call-1", &output).await;
+        capture.after_tool(&mut ctx, "call-1", &mut output).await;
 
         let mut request = request();
         capture.before_model(&mut ctx, &mut request).await;
@@ -636,7 +641,7 @@ mod tests {
         let capture = ImageCapture::new(ImageBudget::new(4, 1024, 16, 2000));
         let sink = MemorySink::default();
         let mut ctx = ctx(&sink);
-        let output = ToolOutput {
+        let mut output = ToolOutput {
             content: String::new(),
             preview: String::new(),
             events: Vec::new(),
@@ -648,7 +653,7 @@ mod tests {
                 "description": "大图",
             })),
         };
-        capture.after_tool(&mut ctx, "call-1", &output).await;
+        capture.after_tool(&mut ctx, "call-1", &mut output).await;
 
         let mut request = request();
         capture.before_model(&mut ctx, &mut request).await;
@@ -669,7 +674,7 @@ mod tests {
         let sink = MemorySink::default();
         let mut ctx = ctx(&sink);
         for (index, name) in ["a.png", "b.png"].iter().enumerate() {
-            let output = ToolOutput {
+            let mut output = ToolOutput {
                 content: String::new(),
                 preview: String::new(),
                 events: Vec::new(),
@@ -681,7 +686,7 @@ mod tests {
                 })),
             };
             capture
-                .after_tool(&mut ctx, &format!("call-{index}"), &output)
+                .after_tool(&mut ctx, &format!("call-{index}"), &mut output)
                 .await;
         }
 
@@ -706,7 +711,7 @@ mod tests {
         let sink = MemorySink::default();
         let mut ctx = ctx(&sink);
         for (index, name) in ["a.png", "b.png"].iter().enumerate() {
-            let output = ToolOutput {
+            let mut output = ToolOutput {
                 content: String::new(),
                 preview: String::new(),
                 events: Vec::new(),
@@ -718,7 +723,7 @@ mod tests {
                 })),
             };
             capture
-                .after_tool(&mut ctx, &format!("call-{index}"), &output)
+                .after_tool(&mut ctx, &format!("call-{index}"), &mut output)
                 .await;
         }
         let mut request = request();
@@ -735,13 +740,13 @@ mod tests {
         let capture = ImageCapture::new(ImageBudget::default()).with_supports_images(false);
         let sink = MemorySink::default();
         let mut ctx = ctx(&sink);
-        let output = ToolOutput {
+        let mut output = ToolOutput {
             content: String::new(),
             preview: String::new(),
             events: Vec::new(),
             artifact: Some(image_artifact("QUJD")),
         };
-        capture.after_tool(&mut ctx, "call-1", &output).await;
+        capture.after_tool(&mut ctx, "call-1", &mut output).await;
 
         let mut request = request();
         capture.before_model(&mut ctx, &mut request).await;
@@ -759,13 +764,13 @@ mod tests {
         let capture = ImageCapture::new(ImageBudget::default());
         let sink = MemorySink::default();
         let mut ctx = ctx(&sink);
-        let output = ToolOutput {
+        let mut output = ToolOutput {
             content: String::new(),
             preview: String::new(),
             events: Vec::new(),
             artifact: Some(image_artifact("QUJD")),
         };
-        capture.after_tool(&mut ctx, "call-1", &output).await;
+        capture.after_tool(&mut ctx, "call-1", &mut output).await;
 
         let mut request = request();
         capture.before_model(&mut ctx, &mut request).await;

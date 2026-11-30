@@ -181,7 +181,9 @@ fn anonymous_item(item: &Item) -> Option<Value> {
         | ItemKind::Summary { .. }
         | ItemKind::Compaction { .. }
         | ItemKind::SeriesMarker { .. }
-        | ItemKind::Artifact { .. } => return None,
+        | ItemKind::Artifact { .. }
+        // provider 不透明内容（thinking 签名）不能出现在匿名分享面。
+        | ItemKind::ProviderOpaque { .. } => return None,
     };
     let status = serde_json::to_value(item.status).unwrap_or(Value::Null);
     let mut value = value;

@@ -37,6 +37,8 @@ pub fn modules_before_finance() -> Vec<Module> {
         // refresh-schemas / disconnect）。
         crate::routes::mcp_oauth::module(),
         crate::routes::automations::module(),
+        // Workflow（#180）：定义 CRUD + run 账本 + SSE。
+        crate::routes::workflows::module(),
         crate::routes::mcp_vault::module(),
     ]
 }
@@ -92,5 +94,7 @@ pub fn modules_after_finance() -> Vec<Module> {
         crate::routes::workspace_ops::module(),
         // 图表标注列表（agent 画的标注，前端 MarketView 同步）。
         crate::routes::chart_annotations::module(),
+        // Coding（issue #181）：GitHub 连接 + PR 列表 / diff / review 评论 / task。
+        crate::routes::coding::module(),
     ]
 }

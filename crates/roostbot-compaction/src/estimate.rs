@@ -45,6 +45,10 @@ pub fn estimate_message_tokens(message: &Message) -> u32 {
         // reasoning 在需要回放给模型时会真的进请求，保守计入。
         total = total.saturating_add(estimate_tokens(reasoning));
     }
+    for block in &message.opaque {
+        // provider 不透明内容（thinking 正文 / 签名）也真的进请求体。
+        total = total.saturating_add(estimate_tokens(block.text()));
+    }
     for call in &message.tool_calls {
         total = total
             .saturating_add(estimate_tokens(&call.id))

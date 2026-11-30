@@ -10,16 +10,17 @@
 
 use async_trait::async_trait;
 use roostbot_db::{
-    ContentDeskRepo, NewPluginRow, PagePluginRepo, PagePluginRow, PluginRepo, PluginRow,
-    PluginUpdateRow,
+    ContentDeskRepo, NewPluginRow, NewPluginSubagentRow, PagePluginRepo, PagePluginRow, PluginRepo,
+    PluginRow, PluginSubagentRepo, PluginSubagentRow, PluginUpdateRow,
 };
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::plugin::{
-    ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, PagePlugin, PagePluginPatch, Plugin,
-    PluginComponent, PluginManifest, PluginStore, PluginStoreError,
+    ContentDeskState, MAX_PLUGINS_PER_USER, NewPlugin, NewPluginSubagent, PagePlugin,
+    PagePluginPatch, Plugin, PluginComponent, PluginManifest, PluginStore, PluginStoreError,
+    PluginSubagent,
 };
 
 #[derive(Debug, Clone)]
@@ -62,10 +63,25 @@ fn plugin_from_row(row: PluginRow) -> Result<Plugin, PluginStoreError> {
         readme: row.readme,
         components,
         source_ref: row.source_ref,
+        content_hash: row.content_hash,
         enabled: row.enabled,
         installed_at: row.installed_at,
         updated_at: row.updated_at,
     })
+}
+
+fn subagent_from_row(row: PluginSubagentRow) -> PluginSubagent {
+    PluginSubagent {
+        id: row.id,
+        name: row.name,
+        display_name: row.display_name,
+        description: row.description,
+        instructions: row.instructions,
+        enabled: row.enabled,
+        source_plugin: row.source_plugin,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
 }
 
 fn page_plugin_from_row(row: PagePluginRow) -> PagePlugin {
@@ -136,6 +152,7 @@ impl PluginStore for PgPluginStore {
             readme: plugin.readme,
             components: components_value(&plugin.components)?,
             source_ref: plugin.source_ref,
+            content_hash: plugin.content_hash,
             enabled: plugin.enabled,
         };
         let inserted = PluginRepo::create(&self.pool, &row)
@@ -171,6 +188,7 @@ impl PluginStore for PgPluginStore {
             mcp_document: plugin.mcp_document,
             readme: plugin.readme,
             source_ref: plugin.source_ref,
+            content_hash: plugin.content_hash,
         };
         PluginRepo::update(&self.pool, &row)
             .await
@@ -211,6 +229,58 @@ impl PluginStore for PgPluginStore {
 
     async fn delete_plugin(&self, user_id: &str, name: &str) -> Result<bool, PluginStoreError> {
         PluginRepo::delete(&self.pool, user_id, name)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn create_plugin_subagent(
+        &self,
+        subagent: NewPluginSubagent,
+    ) -> Result<PluginSubagent, PluginStoreError> {
+        let row = NewPluginSubagentRow {
+            id: Uuid::now_v7(),
+            user_id: subagent.user_id,
+            name: subagent.name.clone(),
+            display_name: subagent.display_name,
+            description: subagent.description,
+            instructions: subagent.instructions,
+            source_plugin: subagent.source_plugin,
+        };
+        PluginSubagentRepo::create(&self.pool, &row)
+            .await
+            .map_err(|err| db_error(&err))?
+            .map(subagent_from_row)
+            .ok_or(PluginStoreError::Exists(subagent.name))
+    }
+
+    async fn list_plugin_subagents(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<PluginSubagent>, PluginStoreError> {
+        let rows = PluginSubagentRepo::list_by_source(&self.pool, user_id, source_plugin)
+            .await
+            .map_err(|err| db_error(&err))?;
+        Ok(rows.into_iter().map(subagent_from_row).collect())
+    }
+
+    async fn delete_plugin_subagents(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+    ) -> Result<Vec<String>, PluginStoreError> {
+        PluginSubagentRepo::delete_by_source(&self.pool, user_id, source_plugin)
+            .await
+            .map_err(|err| db_error(&err))
+    }
+
+    async fn set_plugin_subagents_enabled(
+        &self,
+        user_id: &str,
+        source_plugin: &str,
+        enabled: bool,
+    ) -> Result<u64, PluginStoreError> {
+        PluginSubagentRepo::set_enabled_by_source(&self.pool, user_id, source_plugin, enabled)
             .await
             .map_err(|err| db_error(&err))
     }

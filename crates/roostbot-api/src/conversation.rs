@@ -102,6 +102,14 @@ fn persistable_item(notification: &Notification) -> Option<Item> {
         | Notification::Heartbeat { .. }
         // issue #187：降级是回合内的事件，不是历史 item（与 `retry` 同口径）。
         | Notification::ModelFallback { .. }
+        // issue #180：workflow 进度帧只走 SSE，不是线程 item。
+        | Notification::WorkflowStarted { .. }
+        | Notification::WorkflowStepStarted { .. }
+        | Notification::WorkflowStepDone { .. }
+        | Notification::WorkflowLog { .. }
+        | Notification::WorkflowCompleted { .. }
+        | Notification::WorkflowFailed { .. }
+        | Notification::WorkflowCancelled { .. }
         | Notification::TurnCompleted { .. } => None,
     }
 }
@@ -290,6 +298,20 @@ pub(crate) async fn sync_session_system(
         Err(err) => {
             tracing::warn!(%thread_id, error = %err, "读工作区失败，本回合跳过会话 system");
             return Some(known);
+        }
+    };
+    // MCP 能力段（issue #256）：启用的 server 的 description/instruction 是用户提供
+    // 的数据，拼进运行时上下文而不是改写 prompt 段注册表。发现结果（summary vs
+    // detailed 的工具清单）变化会改变这一段，由下面的整条 system hash 收口。
+    let runtime = {
+        let capabilities =
+            crate::mcp_surface::workspace_capability_section(state, thread.workspace_id).await;
+        match capabilities {
+            Some(section) => Some(match runtime {
+                Some(runtime) => format!("{runtime}{section}"),
+                None => section,
+            }),
+            None => runtime,
         }
     };
     // 会话 system = **基础提示 + 运行时上下文 + Bot 身份 + 子代理角色 + 画像 + 技能清单**
@@ -1190,6 +1212,20 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                 )),
             )));
         }
+        // issue #214：编辑后自动跑受影响 crate 的 `cargo check`，把证据作为
+        // tool result 的附加段回给模型。只在**宿主就是工作区**时装配：远端
+        // provider（Daytona）的文件在沙箱里、宿主目录只是种子，跑宿主 cargo
+        // 检查的是一棵模型看不到的树。`ROOSTBOT_MODEL_MODE=replay` /
+        // `ROOSTBOT_VERIFY=0` 时 `from_env_middleware` 返回 `None`。
+        if crate::sandbox::remote_workspace_authority(&state).is_none()
+            && let Some(root) = workspace_root.clone()
+            // 普通工作区（笔记/文档）没有 Cargo.toml：装了也只会把"找不到
+            // Cargo.toml"当失败灌给模型，所以只在 Rust 仓库根上装配。
+            && root.join("Cargo.toml").is_file()
+            && let Some(verify) = roostbot_agent::from_env_middleware(root)
+        {
+            middlewares.push(verify);
+        }
         // T8b：技能清单不再由中间件每回合 `insert(0, …)`。会话级 system 是线程里
         // 的一条 item（`ItemKind::SystemMessage`），由 `sync_session_system` 在
         // **user item 之前**写一次；这里只负责读投影出来的历史（见 `load_history`）。
@@ -1255,6 +1291,13 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             thread_id,
             workspace_id,
         );
+        // Coding（issue #181）：工作区连了 GitHub 才注册 github_pr_read /
+        // github_pr_comment；没连就少两个工具，不拦回合。
+        let registry = if let Some(workspace_id) = workspace_id {
+            crate::coding::attach(registry, &state, &research_user, workspace_id).await
+        } else {
+            registry
+        };
         // 工具面（批次 10）：只有配置了执行面才注册 `run_command`。
         // 桌面 gate：用户正握着这台电脑的 control 时，agent 的写工具要拒绝。
         // 工作区没绑电脑（本地 / 测试）时 gate 是透传，不改变既有行为。
@@ -1346,6 +1389,15 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
             registry,
             subagents,
             &crate::subagent_roles::describe_for_tool(),
+        );
+        // Workflow 工具（issue #180）：定义 CRUD + 运行。owner 在装配时绑定
+        // （`ToolCtx` 只有线程/回合）；运行只入队，不阻塞本回合。
+        let registry = roostbot_tools::with_workflow_tools(
+            registry,
+            Arc::new(crate::workflow_service::StoreWorkflowCatalog::new(
+                state.clone(),
+            )),
+            &research_user,
         );
         // 行情工具：`market` 能力（`ROOSTBOT_MARKET_BASE_URL`）不可用时不注册任何一条。
         let registry =
@@ -1656,11 +1708,11 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
         // 变更流："回合结束"（用户级 feed 的写入点之一）。
         // 归属从线程读：`spawn_run` 的调用方（回合 / 房间 / 私信）不一定带着 user_id，
         // 而 `threads.user_id` 才是权威。
-        match store.owner(thread_id).await {
-            Ok(Some(user_id)) => {
+        let terminal_owner = match store.owner(thread_id).await {
+            Ok(Some(owner_id)) => {
                 record_thread_event(
                     user_center.as_ref(),
-                    &user_id,
+                    &owner_id,
                     thread_id,
                     ThreadEventKind::TurnFinished,
                     serde_json::json!({
@@ -1670,31 +1722,41 @@ pub(crate) fn spawn_run(state: &AppState, start: RunStart) {
                     }),
                 )
                 .await;
-                // issue #231：配置了 Console 才做 release / charge；未配置时保持惰性。
-                if state.billing.is_some()
-                    && let Some(usage) = &usage
-                {
-                    // 子代理是独立 run：走 charge（自己的幂等键），父回合走 release。
-                    let is_subagent = state
-                        .stores
-                        .subagent
-                        .by_thread(thread_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    if is_subagent {
-                        crate::billing::charge_subagent_usage(
-                            &state, &user_id, run_id, None, usage,
-                        )
-                        .await;
-                    } else {
-                        crate::billing::release_run_usage(&state, &user_id, run_id, usage).await;
-                    }
-                }
+                Some(owner_id)
             }
-            Ok(None) => tracing::warn!(%thread_id, "回合结束但线程没有 owner，跳过变更流"),
-            Err(err) => tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流"),
+            Ok(None) => {
+                tracing::warn!(%thread_id, "回合结束但线程没有 owner，跳过变更流");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(%thread_id, error = %err, "读线程 owner 失败，跳过变更流");
+                None
+            }
+        };
+        // issue #231：计费提交与上面的变更流解耦。归属用本回合开始时读到的
+        // `user_id`（本段开头的权威线程归属），终态时再读一次 owner 只用于 feed；
+        // 那次查询失败只跳过事件，不能连带跳过已经保存的用量（#231 review）。
+        // 配置了 Console 才做 release / charge；未配置时保持惰性。
+        // 归属优先用回合开始时的快照；那次查询瞬时失败（`None`）时，回退到终态
+        // 成功取得的 owner，避免已有用量因为启动期一次读失败而漏结算。
+        if state.billing.is_some()
+            && let Some(usage) = &usage
+            && let Some(user_id) = user_id.as_deref().or(terminal_owner.as_deref())
+        {
+            // 子代理是独立 run：走 charge（自己的幂等键），父回合走 release。
+            let is_subagent = state
+                .stores
+                .subagent
+                .by_thread(thread_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if is_subagent {
+                crate::billing::charge_subagent_usage(&state, user_id, run_id, None, usage).await;
+            } else {
+                crate::billing::release_run_usage(&state, user_id, run_id, usage).await;
+            }
         }
 
         if let Some(usage) = &usage {
@@ -2885,7 +2947,7 @@ mod tests {
     }
 
     /// issue #56 / #91：会话 system 列出全部平台技能，并告诉模型去读 SKILL.md。
-    /// 回合开始后 44 个平台技能文件都在工作区里，且与内置资产逐字节相同。
+    /// 回合开始后 45 个平台技能文件都在工作区里，且与内置资产逐字节相同。
     #[tokio::test]
     async fn session_system_lists_platform_skills_as_files() {
         let store = Arc::new(MemoryThreadStore::new());

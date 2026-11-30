@@ -18,9 +18,10 @@
 //! 这里直接发 HTTP，因此**响应解析也归我们**（[`parse_exec_result`]、[`state_from_value`]）。
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use roostbot_exec::{
     ExecError, ExecRequest, ExecResult, ExecServer, FileInfo, SandboxFailureKind, SandboxHandle,
@@ -28,7 +29,9 @@ use roostbot_exec::{
     map_workspace_path, sandbox_join,
 };
 use roostbot_policy::SandboxPolicy;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::DEFAULT_DAYTONA_BASE_URL;
 use crate::snapshot::{SandboxTier, default_snapshot_name};
@@ -70,9 +73,16 @@ const SEED_MARKER_DIR: &str = ".roostbot";
 /// 跳过清单最多逐条列多少个文件（再多的只记一条汇总，避免清单本身过肥）。
 const UPLOAD_SKIP_REPORT_MAX: usize = 2_000;
 
-/// 沙箱内初始化标记 / 跳过清单的路径：`.roostbot/.seed-<sandbox-id>-<kind>`。
-fn seed_state_path(sandbox_root: &str, sandbox_id: &str, kind: &str) -> String {
-    let id: String = sandbox_id
+/// 资产 / 技能同步缓存的 TTL（issue #215，对齐 dsalpha a0d394a）。
+///
+/// 签名能覆盖"宿主侧清单 / 配置变了"，但 vault / connector secret 没有版本号，
+/// 只能靠短 TTL 保证最终重新下发。30s 是 dsalpha 验证过的折中：足够挡住同一批
+/// 回合里的重复 create，又不至于让新 secret 等太久。
+const ASSET_SYNC_TTL: Duration = Duration::from_secs(30);
+
+/// 沙箱内状态文件的安全 id（不允许拼出子路径）。
+fn safe_sandbox_id(sandbox_id: &str) -> String {
+    sandbox_id
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
@@ -81,11 +91,152 @@ fn seed_state_path(sandbox_root: &str, sandbox_id: &str, kind: &str) -> String {
                 '_'
             }
         })
-        .collect();
+        .collect()
+}
+
+/// 沙箱内初始化标记 / 跳过清单的路径：`.roostbot/.seed-<sandbox-id>-<kind>`。
+fn seed_state_path(sandbox_root: &str, sandbox_id: &str, kind: &str) -> String {
     sandbox_join(
         sandbox_root,
-        &format!("{SEED_MARKER_DIR}/.seed-{id}-{kind}"),
+        &format!(
+            "{SEED_MARKER_DIR}/.seed-{}-{kind}",
+            safe_sandbox_id(sandbox_id)
+        ),
     )
+}
+
+/// 资产 / 技能同步缓存：`.roostbot/.asset-sync-<sandbox-id>.json`。
+///
+/// 放在**沙箱里**而不是进程内：控制面重启 / 多副本共享同一台沙箱时，
+/// 签名与 TTL 仍然有效（issue #215 验收第 2 条）。
+fn asset_sync_cache_path(sandbox_root: &str, sandbox_id: &str) -> String {
+    sandbox_join(
+        sandbox_root,
+        &format!(
+            "{SEED_MARKER_DIR}/.asset-sync-{}.json",
+            safe_sandbox_id(sandbox_id)
+        ),
+    )
+}
+
+// ---------------------------------------------------------------- 资产同步缓存
+//
+// 与 dsalpha 的 `mcp_config_version` + `skills_signature` + 30s TTL 对齐
+// （issue #215）。roostbot 没有把 skills / MCP 配置作为独立文件同步进沙箱
+// （`.agents` 是控制面挂载点，见 ADR 0030），所以签名覆盖的是**宿主上传清单**
+// 加上 `SandboxSpec.env`（控制面可以把 MCP 配置版本 / 资产版本塞进 env）。
+// secret 没有版本号，靠 TTL 兜底。
+
+/// 参与签名的单个宿主文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssetManifestEntry {
+    relative: String,
+    size: u64,
+    mtime_ns: u128,
+}
+
+/// 持久化在沙箱里的同步缓存记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AssetSyncCache {
+    /// 租户隔离：缓存只能用于同一个工作区。
+    workspace_id: String,
+    /// 清单 + env 的 SHA-256。
+    signature: String,
+    /// 上次同步的 unix 毫秒时间戳（写进沙箱，跨进程有效）。
+    synced_at_ms: u64,
+    /// 上次同步过的相对路径：TTL 过期 / 签名变化后只补**缺失**文件，
+    /// 不覆盖沙箱里可能更新过的文件（ADR 0030）。
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+/// 清单 + 配置的稳定签名；同样的输入永远得到同样的 hex。
+fn asset_signature(
+    workspace_id: &str,
+    env: &[(String, String)],
+    manifest: &[AssetManifestEntry],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"roostbot-asset-sync-v1\0");
+    hasher.update(workspace_id.as_bytes());
+    hasher.update(b"\0");
+
+    // env 排序：签名只看内容，不看调用方拼装顺序。值可能是 secret，
+    // 这里只进 hash，绝不写日志。
+    let mut env: Vec<&(String, String)> = env.iter().collect();
+    env.sort_by(|left, right| left.0.cmp(&right.0));
+    for (key, value) in env {
+        hasher.update(key.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(value.as_bytes());
+        hasher.update(b"\0");
+    }
+
+    // 文件顺序与 read_dir 无关：按相对路径排序后再入 hash。
+    let mut manifest: Vec<&AssetManifestEntry> = manifest.iter().collect();
+    manifest.sort_by(|left, right| left.relative.cmp(&right.relative));
+    for entry in manifest {
+        hasher.update(entry.relative.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.size.to_le_bytes());
+        hasher.update(entry.mtime_ns.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// 缓存是否仍然有效：同一工作区、同一签名、且未超过 TTL。
+///
+/// 边界按 `elapsed < ttl` 判定：正好 30s 视为过期（与 dsalpha 的严格小于一致）。
+fn cache_is_fresh(
+    cache: &AssetSyncCache,
+    workspace_id: &str,
+    signature: &str,
+    now_ms: u64,
+    ttl: Duration,
+) -> bool {
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    cache.workspace_id == workspace_id
+        && cache.signature == signature
+        && now_ms.saturating_sub(cache.synced_at_ms) < ttl_ms
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// 读缓存。404（没有）和损坏的 JSON 都当作"没有缓存"——缓存是优化，
+/// 不能让它把 create 卡死；没有缓存时走保守路径（不覆盖沙箱）。
+async fn read_asset_sync_cache(
+    exec: &DaytonaExecServer,
+    path: &str,
+) -> Result<Option<AssetSyncCache>, ExecError> {
+    match exec.read_file(path, &SandboxPolicy::DangerFullAccess).await {
+        Ok(body) => Ok(serde_json::from_str(&body).ok()),
+        Err(ExecError::Sandbox {
+            kind: SandboxFailureKind::Gone,
+            ..
+        }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+async fn write_asset_sync_cache(
+    exec: &DaytonaExecServer,
+    path: &str,
+    cache: &AssetSyncCache,
+) -> Result<(), ExecError> {
+    let body =
+        serde_json::to_string(cache).map_err(|err| fatal(format!("序列化同步缓存失败: {err}")))?;
+    exec.write_file(path, &body, &SandboxPolicy::DangerFullAccess)
+        .await
 }
 
 /// 宿主工作区根在沙箱里的路径：`<root>/<目录名>`。
@@ -872,24 +1023,30 @@ impl DaytonaProvider {
             .with_workspace(host_root.clone(), sandbox_root.clone());
         if seed {
             return self
-                .seed_workspace(&exec, handle, &host_root, &sandbox_root)
+                .seed_workspace(&exec, handle, &host_root, &sandbox_root, spec)
                 .await;
         }
-        self.ensure_workspace_initialized(&exec, handle, &host_root, &sandbox_root)
+        self.ensure_workspace_initialized(&exec, handle, &host_root, &sandbox_root, spec)
             .await
     }
 
     /// 复用沙箱时确认初始化状态；只有明确"没种完/还是空的"才补种。
+    ///
+    /// 已初始化的沙箱走 [`Self::refresh_initialized_workspace`]：签名 + TTL 命中
+    /// 直接跳过；不命中时只补宿主侧新增的文件，绝不覆盖沙箱里的权威内容。
     async fn ensure_workspace_initialized(
         &self,
         exec: &DaytonaExecServer,
         handle: &SandboxHandle,
         host_root: &Path,
         sandbox_root: &str,
+        spec: &SandboxSpec,
     ) -> Result<(), ExecError> {
         let done = seed_state_path(sandbox_root, &handle.id, "done");
         if seed_marker_exists(exec, &done).await? {
-            return Ok(());
+            return self
+                .refresh_initialized_workspace(exec, handle, host_root, sandbox_root, spec)
+                .await;
         }
         let pending = seed_state_path(sandbox_root, &handle.id, "pending");
         if seed_marker_exists(exec, &pending).await? {
@@ -898,7 +1055,7 @@ impl DaytonaProvider {
                 "上次种子上传没有完成，复用沙箱时补种"
             );
             return self
-                .seed_workspace(exec, handle, host_root, sandbox_root)
+                .seed_workspace(exec, handle, host_root, sandbox_root, spec)
                 .await;
         }
         // 无任何标记：可能是旧版本创建的沙箱（里面有内容，按权威保留），
@@ -920,7 +1077,7 @@ impl DaytonaProvider {
                 "沙箱工作区为空且没有初始化标记，补种宿主种子"
             );
             return self
-                .seed_workspace(exec, handle, host_root, sandbox_root)
+                .seed_workspace(exec, handle, host_root, sandbox_root, spec)
                 .await;
         }
         // 旧沙箱：内容就是权威，只补一个"已完成初始化"标记，不上传。
@@ -935,6 +1092,7 @@ impl DaytonaProvider {
         handle: &SandboxHandle,
         host_root: &Path,
         sandbox_root: &str,
+        spec: &SandboxSpec,
     ) -> Result<(), ExecError> {
         // 同一沙箱的并发 create 串行化：后到的调用要么看到 `seeded` 直接返回，
         // 要么等前一次失败后重新补种——绝不在前一次还没结束时报告成功
@@ -943,6 +1101,10 @@ impl DaytonaProvider {
         let _guard = lock.lock().await;
         let done = seed_state_path(sandbox_root, &handle.id, "done");
         if seed_marker_exists(exec, &done).await? {
+            tracing::info!(
+                sandbox = %handle.id,
+                "并发 create 等待期间种子已完成，跳过上传（cached）"
+            );
             return Ok(());
         }
         let pending = seed_state_path(sandbox_root, &handle.id, "pending");
@@ -988,13 +1150,156 @@ impl DaytonaProvider {
             return Err(err);
         }
         remove_seed_marker(exec, &pending).await;
+        let cache = AssetSyncCache {
+            workspace_id: spec.workspace_id.clone(),
+            signature: asset_signature(&spec.workspace_id, &spec.env, &report.manifest),
+            synced_at_ms: now_unix_ms(),
+            files: report
+                .manifest
+                .iter()
+                .map(|entry| entry.relative.clone())
+                .collect(),
+        };
+        // 缓存写不进去不影响"种子已完成"这一事实（done 标记才是正确性依据），
+        // 只是下一次 create 会走保守路径（不覆盖沙箱）重新记基线。
+        if let Err(err) = write_asset_sync_cache(
+            exec,
+            &asset_sync_cache_path(sandbox_root, &handle.id),
+            &cache,
+        )
+        .await
+        {
+            tracing::warn!(sandbox = %handle.id, error = %err, "写资产同步缓存失败（下次会重建）");
+        }
         tracing::info!(
             sandbox = %handle.id,
             host = %host_root.display(),
             files = report.uploaded,
-            "daytona 沙箱已同步宿主工作区（冷启动种子）"
+            signature = %cache.signature,
+            "daytona 沙箱已同步宿主工作区（冷启动种子，synced）"
         );
         Ok(())
+    }
+
+    /// 已初始化沙箱的同步检查（issue #215）。
+    ///
+    /// 判定顺序：
+    /// 1. 缓存存在、工作区一致、签名一致且 `now - synced_at < 30s` → **cached**；
+    /// 2. 否则（签名变化 / TTL 过期 / 无缓存）只把宿主侧**新增**的文件补进沙箱，
+    ///    不覆盖沙箱里已有的文件（ADR 0030：沙箱是权威）；
+    /// 3. 无缓存 / 租户不匹配的旧沙箱按"已采纳"处理：只记基线，不上传。
+    async fn refresh_initialized_workspace(
+        &self,
+        exec: &DaytonaExecServer,
+        handle: &SandboxHandle,
+        host_root: &Path,
+        sandbox_root: &str,
+        spec: &SandboxSpec,
+    ) -> Result<(), ExecError> {
+        // 与种子共用一把锁：并发 create 只会有一次真正执行补缺失。
+        let lock = self.seed_lock(&handle.id);
+        let _guard = lock.lock().await;
+
+        let started = Instant::now();
+        let scan = scan_workspace(host_root);
+        let signature = asset_signature(&spec.workspace_id, &spec.env, &scan.manifest);
+        let cache_path = asset_sync_cache_path(sandbox_root, &handle.id);
+        let cache = read_asset_sync_cache(exec, &cache_path).await?;
+        let now = now_unix_ms();
+
+        let Some(cache) = cache else {
+            // 没有缓存：可能是 #215 之前创建的沙箱，也可能缓存被清掉。
+            // 沙箱内容仍是权威——只记录基线，绝不 upload_tree。
+            Self::record_asset_baseline(exec, &cache_path, spec, &signature, &scan, now).await;
+            tracing::info!(
+                sandbox = %handle.id,
+                workspace = %spec.workspace_id,
+                "资产同步基线已记录（无缓存，不覆盖沙箱，cached）"
+            );
+            return Ok(());
+        };
+
+        if cache.workspace_id != spec.workspace_id {
+            // 租户隔离：不信任别的 workspace 留下的缓存，也绝不拿当前宿主覆盖沙箱。
+            Self::record_asset_baseline(exec, &cache_path, spec, &signature, &scan, now).await;
+            tracing::warn!(
+                sandbox = %handle.id,
+                workspace = %spec.workspace_id,
+                cached_workspace = %cache.workspace_id,
+                "资产同步缓存的工作区不匹配，已重建基线（cached）"
+            );
+            return Ok(());
+        }
+
+        if cache_is_fresh(&cache, &spec.workspace_id, &signature, now, ASSET_SYNC_TTL) {
+            tracing::info!(
+                sandbox = %handle.id,
+                workspace = %spec.workspace_id,
+                ttl_ms = ASSET_SYNC_TTL.as_millis() as u64,
+                signature = %signature,
+                "资产/技能签名未变，同步缓存命中（cached）"
+            );
+            return Ok(());
+        }
+
+        // 过期或签名变化：只补缺失。已有的文件一律不重传——它们可能是
+        // 用户在沙箱里改过的新版本。
+        let known: HashSet<&str> = cache.files.iter().map(String::as_str).collect();
+        let missing: Vec<UploadFile> = scan
+            .files
+            .into_iter()
+            .filter(|file| !known.contains(file.relative.as_str()))
+            .collect();
+        if !missing.is_empty() {
+            exec.upload_files(&missing).await?;
+        }
+        let next = AssetSyncCache {
+            workspace_id: spec.workspace_id.clone(),
+            signature,
+            synced_at_ms: now_unix_ms(),
+            files: scan
+                .manifest
+                .iter()
+                .map(|entry| entry.relative.clone())
+                .collect(),
+        };
+        if let Err(err) = write_asset_sync_cache(exec, &cache_path, &next).await {
+            tracing::warn!(sandbox = %handle.id, error = %err, "写资产同步缓存失败（下次会重试）");
+        }
+        tracing::info!(
+            sandbox = %handle.id,
+            workspace = %spec.workspace_id,
+            uploaded = missing.len(),
+            files = next.files.len(),
+            duration_ms = started.elapsed().as_millis() as u64,
+            signature = %next.signature,
+            "资产/技能同步缓存失效，已执行同步（只补缺失，synced）"
+        );
+        Ok(())
+    }
+
+    /// 记录一份不上传任何内容的基线缓存（旧沙箱 / 租户不匹配）。
+    async fn record_asset_baseline(
+        exec: &DaytonaExecServer,
+        cache_path: &str,
+        spec: &SandboxSpec,
+        signature: &str,
+        scan: &WorkspaceScan,
+        now_ms: u64,
+    ) {
+        let cache = AssetSyncCache {
+            workspace_id: spec.workspace_id.clone(),
+            signature: signature.to_owned(),
+            synced_at_ms: now_ms,
+            files: scan
+                .manifest
+                .iter()
+                .map(|entry| entry.relative.clone())
+                .collect(),
+        };
+        if let Err(err) = write_asset_sync_cache(exec, cache_path, &cache).await {
+            tracing::warn!(error = %err, "写资产同步基线失败（下次会重试）");
+        }
     }
 
     /// 种子失败后的清理：优先销毁没种完的沙箱；销毁失败时 `pending` 标记会让
@@ -1399,20 +1704,17 @@ impl DaytonaExecServer {
     /// 超过单文件 / 总量 / 数量上限的文件**不会静默消失**——记进
     /// [`UploadReport::skipped`]，由调用方写进沙箱并记 error 日志。二进制按原字节上传。
     pub(crate) async fn upload_tree(&self, host_root: &Path) -> Result<UploadReport, ExecError> {
-        let mut files = Vec::new();
-        let mut skipped = Vec::new();
-        {
-            let mut scanner = UploadScanner {
-                files: &mut files,
-                total_bytes: 0,
-                skipped: &mut skipped,
-                total_limit_hit: false,
-                skip_truncated: false,
-            };
-            scanner.walk(host_root, "")?;
-        }
-        let files = files;
+        let scan = scan_workspace(host_root);
+        self.upload_files(&scan.files).await?;
+        Ok(UploadReport {
+            uploaded: scan.files.len(),
+            skipped: scan.skipped,
+            manifest: scan.manifest,
+        })
+    }
 
+    /// 只上传给定文件集合（冷启动种子 / TTL 后的"只补缺失"共用）。
+    async fn upload_files(&self, files: &[UploadFile]) -> Result<(), ExecError> {
         self.ensure_dir(&self.sandbox_root).await?;
         let base = self.toolbox_base().await?;
         let url = self.toolbox_url(&base, "/files/bulk-upload");
@@ -1439,10 +1741,7 @@ impl DaytonaExecServer {
                 )
                 .await?;
         }
-        Ok(UploadReport {
-            uploaded: files.len(),
-            skipped,
-        })
+        Ok(())
     }
 }
 
@@ -1452,12 +1751,53 @@ impl DaytonaExecServer {
 pub(crate) struct UploadReport {
     pub(crate) uploaded: usize,
     pub(crate) skipped: Vec<String>,
+    /// 参与签名的清单（相对路径 / size / mtime）。
+    pub(crate) manifest: Vec<AssetManifestEntry>,
+}
+
+/// 一次宿主工作区扫描的结果：要上传的文件、跳过的文件、签名清单。
+struct WorkspaceScan {
+    files: Vec<UploadFile>,
+    skipped: Vec<String>,
+    manifest: Vec<AssetManifestEntry>,
 }
 
 /// 收集要上传的文件（相对路径 + 宿主绝对路径）。
 struct UploadFile {
     relative: String,
     host_path: PathBuf,
+    size: u64,
+    mtime_ns: u128,
+}
+
+/// 扫描宿主工作区（跳过规则与上传一致）。读不到的目录记进 `skipped`，
+/// 不返回错误——与上传阶段的"尽力而为快照"语义一致。
+fn scan_workspace(host_root: &Path) -> WorkspaceScan {
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    {
+        let mut scanner = UploadScanner {
+            files: &mut files,
+            total_bytes: 0,
+            skipped: &mut skipped,
+            total_limit_hit: false,
+            skip_truncated: false,
+        };
+        let _ = scanner.walk(host_root, "");
+    }
+    let manifest = files
+        .iter()
+        .map(|file| AssetManifestEntry {
+            relative: file.relative.clone(),
+            size: file.size,
+            mtime_ns: file.mtime_ns,
+        })
+        .collect();
+    WorkspaceScan {
+        files,
+        skipped,
+        manifest,
+    }
 }
 
 struct UploadScanner<'a> {
@@ -1572,6 +1912,12 @@ impl UploadScanner<'_> {
             self.files.push(UploadFile {
                 relative: rel,
                 host_path: entry.path(),
+                size: meta.len(),
+                mtime_ns: meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |elapsed| elapsed.as_nanos()),
             });
         }
         Ok(())
@@ -1764,6 +2110,114 @@ mod tests {
     fn write_sparse(path: &Path, len: u64) {
         let file = std::fs::File::create(path).unwrap();
         file.set_len(len).unwrap();
+    }
+
+    fn manifest(entries: &[(&str, u64, u128)]) -> Vec<AssetManifestEntry> {
+        entries
+            .iter()
+            .map(|(relative, size, mtime_ns)| AssetManifestEntry {
+                relative: (*relative).to_owned(),
+                size: *size,
+                mtime_ns: *mtime_ns,
+            })
+            .collect()
+    }
+
+    /// 签名必须稳定（与 read_dir / env 拼装顺序无关），且对清单 / 配置 / 租户变化敏感。
+    #[test]
+    fn asset_signature_is_stable_and_sensitive_to_manifest_env_and_tenant() {
+        let env_a = vec![("A".to_owned(), "1".to_owned())];
+        let env_order = vec![
+            ("B".to_owned(), "2".to_owned()),
+            ("A".to_owned(), "1".to_owned()),
+        ];
+        let env_order_rev = vec![
+            ("A".to_owned(), "1".to_owned()),
+            ("B".to_owned(), "2".to_owned()),
+        ];
+        let entries = manifest(&[("src/main.rs", 10, 100), ("report.md", 5, 200)]);
+        let entries_rev = manifest(&[("report.md", 5, 200), ("src/main.rs", 10, 100)]);
+
+        let base = asset_signature("ws-1", &env_a, &entries);
+        assert_eq!(
+            base,
+            asset_signature("ws-1", &env_a, &entries_rev),
+            "与遍历顺序无关"
+        );
+        assert_eq!(
+            asset_signature("ws-1", &env_order, &entries),
+            asset_signature("ws-1", &env_order_rev, &entries),
+            "env 顺序不影响签名"
+        );
+
+        assert_ne!(base, asset_signature("ws-2", &env_a, &entries), "租户隔离");
+        assert_ne!(
+            base,
+            asset_signature("ws-1", &[("A".to_owned(), "2".to_owned())], &entries),
+            "配置版本变化要换签名"
+        );
+        assert_ne!(
+            base,
+            asset_signature("ws-1", &env_a, &manifest(&[("src/main.rs", 11, 100)])),
+            "文件大小变化"
+        );
+        assert_ne!(
+            base,
+            asset_signature("ws-1", &env_a, &manifest(&[("src/main.rs", 10, 101)])),
+            "mtime 变化"
+        );
+        assert_ne!(
+            base,
+            asset_signature("ws-1", &env_a, &manifest(&[("new.md", 1, 1)])),
+            "新增 manifest 条目"
+        );
+    }
+
+    #[test]
+    fn asset_cache_ttl_boundary_and_tenant_isolation() {
+        let signature = "sig";
+        let cache = AssetSyncCache {
+            workspace_id: "ws-1".to_owned(),
+            signature: signature.to_owned(),
+            synced_at_ms: 1_000,
+            files: vec!["a.txt".to_owned()],
+        };
+        let ttl = Duration::from_secs(30);
+
+        assert!(cache_is_fresh(&cache, "ws-1", signature, 1_000, ttl));
+        assert!(cache_is_fresh(
+            &cache,
+            "ws-1",
+            signature,
+            1_000 + 29_999,
+            ttl
+        ));
+        // 正好 30s 视为过期（严格小于）。
+        assert!(!cache_is_fresh(
+            &cache,
+            "ws-1",
+            signature,
+            1_000 + 30_000,
+            ttl
+        ));
+        // 时钟回拨按"刚刚同步"处理，不因为负 elapsed 误判过期。
+        assert!(cache_is_fresh(&cache, "ws-1", signature, 500, ttl));
+        // 租户 / 签名不匹配永远不命中。
+        assert!(!cache_is_fresh(&cache, "ws-2", signature, 1_000, ttl));
+        assert!(!cache_is_fresh(&cache, "ws-1", "other", 1_000, ttl));
+    }
+
+    #[test]
+    fn asset_sync_cache_path_is_per_sandbox_and_sanitized() {
+        assert_eq!(
+            asset_sync_cache_path("/home/workspace/test", "sb-1"),
+            "/home/workspace/test/.roostbot/.asset-sync-sb-1.json"
+        );
+        assert_eq!(
+            asset_sync_cache_path("/home/workspace/test", "../evil/id"),
+            "/home/workspace/test/.roostbot/.asset-sync-.._evil_id.json",
+            "sandbox id 不能拼出子路径"
+        );
     }
 
     /// toolbox 的 base URL 只能等端口定下来才知道，因此从请求的 Host 头派生。
@@ -2514,6 +2968,200 @@ mod tests {
             Some(format!("{dest}/src/main.rs"))
         );
         assert_eq!(provider.map_path(Path::new("/tmp/x")), None);
+    }
+
+    /// issue #215：签名 + 30s TTL 缓存跨进程有效。
+    ///
+    /// 1. 首次 create 全量种子；
+    /// 2. 新 provider（模拟控制面重启）在 TTL 内签名一致 → 不重传；
+    /// 3. TTL 过期 + 宿主新增文件 → 只补缺失，不覆盖沙箱里已有的 `a.txt`。
+    #[tokio::test]
+    async fn asset_sync_cache_survives_restart_and_expires_on_ttl() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "from host\n").unwrap();
+
+        let created = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let cache: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let bulks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let created_handler = Arc::clone(&created);
+        let done_handler = Arc::clone(&done);
+        let cache_handler = Arc::clone(&cache);
+        let bulks_handler = Arc::clone(&bulks);
+        let server = FakeHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path_only()) {
+                ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                    if created_handler.load(Ordering::SeqCst) {
+                        FakeResponse::json(200, r#"{"id":"sb-1","state":"started"}"#)
+                    } else {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                }
+                ("POST", "/sandbox") => {
+                    created_handler.store(true, Ordering::SeqCst);
+                    FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                }
+                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                }
+                ("GET", "/toolbox/sb-1/files/download") => {
+                    let query = request.query().unwrap_or_default();
+                    if query.contains(".asset-sync-sb-1.json") {
+                        match cache_handler.lock().unwrap().as_ref() {
+                            Some(body) => FakeResponse::text(200, body.clone()),
+                            None => FakeResponse::json(404, r#"{"message":"not found"}"#),
+                        }
+                    } else if query.contains(".seed-sb-1-done")
+                        && done_handler.load(Ordering::SeqCst)
+                    {
+                        FakeResponse::text(200, "seeded")
+                    } else {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                }
+                ("GET", "/toolbox/sb-1/files") => FakeResponse::json(200, "[]"),
+                ("POST", "/toolbox/sb-1/process/execute") => {
+                    FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                }
+                ("POST", "/toolbox/sb-1/files/upload-v2") => {
+                    let query = request.query().unwrap_or_default();
+                    if query.contains(".seed-sb-1-done") {
+                        done_handler.store(true, Ordering::SeqCst);
+                    } else if query.contains(".asset-sync-sb-1.json") {
+                        let body = request.body_text();
+                        if let Some(start) = body.find("{\"workspace_id\"")
+                            && let Some(end) = body.rfind('}')
+                        {
+                            *cache_handler.lock().unwrap() = Some(body[start..=end].to_owned());
+                        }
+                    }
+                    FakeResponse::empty(200)
+                }
+                ("POST", "/toolbox/sb-1/files/bulk-upload") => {
+                    bulks_handler.lock().unwrap().push(request.body_text());
+                    FakeResponse::json(200, "{}")
+                }
+                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+            }
+        })
+        .await
+        .unwrap();
+
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        provider(&server).create(spec.clone()).await.unwrap();
+        let first = cache.lock().unwrap().clone().expect("首次种子必须写缓存");
+        let first: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first["workspace_id"], "ws-0123456789abcdef");
+        assert_eq!(first["files"], json!(["a.txt"]));
+        assert_eq!(bulks.lock().unwrap().len(), 1, "首次 create 全量上传");
+
+        // 模拟控制面重启：新 provider，进程内 state 全空；缓存只在沙箱里。
+        provider(&server).create(spec.clone()).await.unwrap();
+        assert_eq!(bulks.lock().unwrap().len(), 1, "签名一致且 TTL 内不能重传");
+
+        // 把缓存时间戳改成很久以前（TTL 过期）；宿主新增 b.txt。
+        {
+            let mut stored = cache.lock().unwrap();
+            let mut value: Value = serde_json::from_str(stored.as_ref().unwrap()).unwrap();
+            value["synced_at_ms"] = json!(0);
+            *stored = Some(value.to_string());
+        }
+        std::fs::write(root.join("b.txt"), "new asset\n").unwrap();
+
+        provider(&server).create(spec).await.unwrap();
+        let uploads = bulks.lock().unwrap();
+        assert_eq!(uploads.len(), 2, "TTL 过期 + 签名变化要把缺失文件同步一次");
+        assert!(uploads[1].contains("/home/workspace/test/b.txt"));
+        assert!(
+            !uploads[1].contains("/home/workspace/test/a.txt"),
+            "只补缺失，不覆盖沙箱里已有的文件（ADR 0030）"
+        );
+
+        let refreshed: Value =
+            serde_json::from_str(cache.lock().unwrap().as_ref().unwrap()).unwrap();
+        assert_ne!(
+            refreshed["signature"], first["signature"],
+            "签名要随清单更新"
+        );
+        assert_eq!(
+            refreshed["files"],
+            json!(["a.txt", "b.txt"]),
+            "缓存要记录完整清单"
+        );
+    }
+
+    /// issue #215：同一沙箱并发 create 只能上传一次。
+    #[tokio::test]
+    async fn concurrent_creates_share_one_asset_upload() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path().join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.md"), "hello\n").unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let bulks = Arc::new(AtomicUsize::new(0));
+        let done_handler = Arc::clone(&done);
+        let bulks_handler = Arc::clone(&bulks);
+        let server = FakeHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path_only()) {
+                // 两台并发 create 都看到"不存在"，各自 POST 拿到同一个 id。
+                ("GET", "/sandbox/roostbot-ws-ws-012345678") => {
+                    FakeResponse::json(404, r#"{"message":"not found"}"#)
+                }
+                ("POST", "/sandbox") => {
+                    FakeResponse::json(201, r#"{"id":"sb-1","state":"started"}"#)
+                }
+                ("GET", "/sandbox/sb-1/toolbox-proxy-url") => {
+                    FakeResponse::json(200, json!({"url": toolbox_url(request)}).to_string())
+                }
+                ("GET", "/toolbox/sb-1/files/download") => {
+                    let is_done = request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"));
+                    if is_done && done_handler.load(Ordering::SeqCst) {
+                        FakeResponse::text(200, "seeded")
+                    } else {
+                        FakeResponse::json(404, r#"{"message":"not found"}"#)
+                    }
+                }
+                ("POST", "/toolbox/sb-1/process/execute") => {
+                    FakeResponse::json(200, r#"{"exitCode":0,"result":""}"#)
+                }
+                ("POST", "/toolbox/sb-1/files/upload-v2") => {
+                    if request
+                        .query()
+                        .is_some_and(|query| query.contains(".seed-sb-1-done"))
+                    {
+                        done_handler.store(true, Ordering::SeqCst);
+                    }
+                    FakeResponse::empty(200)
+                }
+                ("POST", "/toolbox/sb-1/files/bulk-upload") => {
+                    bulks_handler.fetch_add(1, Ordering::SeqCst);
+                    FakeResponse::json(200, "{}")
+                }
+                _ => FakeResponse::json(404, r#"{"message":"unexpected"}"#),
+            }
+        })
+        .await
+        .unwrap();
+
+        let provider = provider(&server);
+        let spec = spec_with_workspace("ws-0123456789abcdef", &root);
+        let (first, second) = tokio::join!(provider.create(spec.clone()), provider.create(spec));
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(
+            bulks.load(Ordering::SeqCst),
+            1,
+            "每 sandbox 只能有一次 upload（并发 create 由 seed 锁 + done 标记去重）"
+        );
     }
 
     /// issue #174：复用**已有**沙箱（控制面重启后的第一次 `create`）时，不能用

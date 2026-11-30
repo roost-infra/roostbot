@@ -19,15 +19,15 @@ use roostbot_store::{
     MemoryIntegrationStore, MemoryMarketStore, MemoryMcpSnapshotStore, MemoryMcpStore,
     MemoryOrderStore, MemoryPluginStore, MemoryShareLinkStore, MemorySkillStore, MemoryStore,
     MemorySubAgentStore, MemoryThreadMetaStore, MemoryThreadStore, MemoryUserCenterStore,
-    MemoryUserMcpStore, MemoryUserStore, MemoryWorkspaceFilesStore, MemoryWorkspaceStore,
-    OrderStore, PgApprovalStore, PgArtifactStore, PgAutomationStore, PgBotMarketStore, PgBotStore,
-    PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore, PgDesktopSessionStore,
-    PgInboxStore, PgInsightStore, PgIntegrationStore, PgMarketStore, PgMcpSnapshotStore,
-    PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore, PgSkillStore, PgSubAgentStore,
-    PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore, PgUserStore,
-    PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore, ShareLinkStore, SkillStore,
-    SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore, UserMcpStore, UserStore,
-    WorkspaceFilesStore, WorkspaceStore,
+    MemoryUserMcpStore, MemoryUserStore, MemoryWorkflowStore, MemoryWorkspaceFilesStore,
+    MemoryWorkspaceStore, OrderStore, PgApprovalStore, PgArtifactStore, PgAutomationStore,
+    PgBotMarketStore, PgBotStore, PgChartAnnotationStore, PgCodeReviewStore, PgComputerStore,
+    PgDesktopSessionStore, PgInboxStore, PgInsightStore, PgIntegrationStore, PgMarketStore,
+    PgMcpSnapshotStore, PgMcpStore, PgOrderStore, PgPluginStore, PgShareLinkStore, PgSkillStore,
+    PgSubAgentStore, PgThreadMetaStore, PgThreadStore, PgUserCenterStore, PgUserMcpStore,
+    PgUserStore, PgWorkflowStore, PgWorkspaceFilesStore, PgWorkspaceStore, PluginStore,
+    ShareLinkStore, SkillStore, SubAgentStore, ThreadMetaStore, ThreadStore, UserCenterStore,
+    UserMcpStore, UserStore, WorkflowStore, WorkspaceFilesStore, WorkspaceStore,
 };
 use roostbot_tools::{CommandJobStore, PtcRunStore};
 use sqlx::PgPool;
@@ -137,6 +137,8 @@ pub struct Stores {
     pub inbox: Arc<dyn InboxStore>,
     /// 每日市场洞察（#202）：按用户缓存当日生成结果，幂等键在唯一索引上。
     pub insight: Arc<dyn InsightStore>,
+    /// Workflow 定义与运行账本（#180）。内置定义不在这里，见 `roostbot_workflow::builtin`。
+    pub workflow: Arc<dyn WorkflowStore>,
 }
 
 impl Stores {
@@ -148,8 +150,8 @@ impl Stores {
     pub fn from_settings(settings: &Settings, db: Option<&PgPool>) -> Self {
         // 记忆的真相是磁盘（`docs/design/memory.md` §4），两种模式同一个实现。
         let memory: Arc<dyn MemoryStore> = Arc::new(DiskMemoryStore::new(&settings.data_dir));
-        match (settings.database_url.is_some(), db) {
-            (true, Some(pool)) => Self {
+        if let (true, Some(pool)) = (settings.database_url.is_some(), db) {
+            Self {
                 thread: Arc::new(PgThreadStore::new(pool.clone())),
                 workspace: Arc::new(PgWorkspaceStore::new(pool.clone())),
                 artifact: Arc::new(PgArtifactStore::new(pool.clone())),
@@ -178,15 +180,23 @@ impl Stores {
                 subagent: Arc::new(PgSubAgentStore::new(pool.clone())),
                 inbox: Arc::new(PgInboxStore::new(pool.clone())),
                 insight: Arc::new(PgInsightStore::new(pool.clone())),
-            },
-            _ => Self {
+                workflow: Arc::new(PgWorkflowStore::new(pool.clone())),
+            }
+        } else {
+            let memory_snapshots = Arc::new(MemoryMcpSnapshotStore::new());
+            Self {
                 thread: Arc::new(MemoryThreadStore::new()),
                 workspace: Arc::new(MemoryWorkspaceStore::new()),
                 artifact: Arc::new(MemoryArtifactStore::new()),
                 review: Arc::new(MemoryCodeReviewStore::new()),
-                mcp: Arc::new(MemoryMcpStore::new()),
-                mcp_user: Arc::new(MemoryUserMcpStore::new()),
-                mcp_snapshots: Arc::new(MemoryMcpSnapshotStore::new()),
+                // 内存模式下三者在不同 Arc 里：配置变更要能清掉同一份快照/发现
+                // 缓存，所以 mcp / mcp_user 拿 snapshot store 的共享句柄（issue #256）。
+                // Postgres 模式在 update 的同一事务里清，不需要这层接线。
+                mcp: Arc::new(MemoryMcpStore::new().with_snapshots(memory_snapshots.handle())),
+                mcp_user: Arc::new(
+                    MemoryUserMcpStore::new().with_snapshots(memory_snapshots.handle()),
+                ),
+                mcp_snapshots: memory_snapshots.clone(),
                 user: Arc::new(MemoryUserStore::new()),
                 user_center: Arc::new(MemoryUserCenterStore::new()),
                 approval: Arc::new(MemoryApprovalStore::new()),
@@ -208,7 +218,8 @@ impl Stores {
                 subagent: Arc::new(MemorySubAgentStore::new()),
                 inbox: Arc::new(MemoryInboxStore::new()),
                 insight: Arc::new(MemoryInsightStore::new()),
-            },
+                workflow: Arc::new(MemoryWorkflowStore::new()),
+            }
         }
     }
 }
@@ -340,6 +351,9 @@ pub struct AppState {
     pub tiers: Arc<TierCache>,
     /// SEC 文档抓取（issue #201）。生产是 reqwest，契约测试注入假实现。
     pub sec_fetcher: Arc<dyn SecFetcher>,
+    /// GitHub 连接器（issue #181）。默认按 `ROOSTBOT_GITHUB_API_BASE_URL` 构造；
+    /// 契约测试注入假传输，离网断言 PR / diff / 评论路径。
+    pub github_api: Arc<dyn roostbot_coding::GitHubApi>,
     /// 原生行情数据源（东财 + 腾讯 / 新浪备源的源链）。
     ///
     /// `None` = 显式禁用（`ROOSTBOT_MARKET_DISABLED=1`）。未配置
@@ -394,6 +408,8 @@ pub struct AppStateBuilder {
     tiers: Option<Arc<TierCache>>,
     /// SEC 抓取实现；默认是真实 HTTP。
     sec_fetcher: Option<Arc<dyn SecFetcher>>,
+    /// GitHub 连接器；默认真实 REST，测试可注入假传输。
+    github_api: Option<Arc<dyn roostbot_coding::GitHubApi>>,
     memory: Option<Arc<dyn MemoryStore>>,
     skills: Option<Arc<dyn SkillStore>>,
     catalog: Option<Arc<ModelCatalog>>,
@@ -572,6 +588,13 @@ impl AppStateBuilder {
     #[must_use]
     pub fn with_sec_fetcher(mut self, fetcher: Arc<dyn SecFetcher>) -> Self {
         self.sec_fetcher = Some(fetcher);
+        self
+    }
+
+    /// 显式注入 GitHub 连接器（契约测试离网跑成功路径）。
+    #[must_use]
+    pub fn with_github_api(mut self, api: Arc<dyn roostbot_coding::GitHubApi>) -> Self {
+        self.github_api = Some(api);
         self
     }
 
@@ -994,6 +1017,9 @@ impl AppStateBuilder {
             sec_fetcher: self
                 .sec_fetcher
                 .unwrap_or_else(|| Arc::new(HttpSecFetcher::new())),
+            github_api: self
+                .github_api
+                .unwrap_or_else(|| Arc::new(roostbot_coding::HttpGitHubApi::from_env())),
             market_provider,
             // 推送层由入口 / 测试在 `build()` 之后注入（连 Redis 是异步的）。
             market_stream: None,
@@ -1151,6 +1177,7 @@ impl AppState {
             config_integrations: None,
             tiers: None,
             sec_fetcher: None,
+            github_api: None,
             memory: None,
             skills: None,
             catalog: None,

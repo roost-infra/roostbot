@@ -100,6 +100,8 @@ async fn create_server(state: &AppState, user: &str, name: &str) {
                 description: String::new(),
                 instruction: String::new(),
                 tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
+                placement: roostbot_store::McpPlacement::Host,
+                discovery_uses_secrets: false,
             },
         )
         .await

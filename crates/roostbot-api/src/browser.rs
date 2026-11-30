@@ -262,7 +262,7 @@ impl SandboxBrowserRuntime {
 
     /// 端点是否在应答（`initialize` 成功 = MCP 进程活着）。
     async fn endpoint_up(&self) -> bool {
-        crate::mcp_direct::probe_http_endpoint(self.endpoint(), PROBE_TIMEOUT)
+        crate::mcp_direct::probe_http_endpoint(self.endpoint(), Vec::new(), PROBE_TIMEOUT)
             .await
             .is_ok()
     }

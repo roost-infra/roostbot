@@ -101,6 +101,7 @@ async fn install_workspace_tools_inner(
             &server.env_refs,
             server.url.as_deref(),
             &server.header_refs,
+            server.tool_exposure_mode,
             &snapshot,
             &mut excluded,
         ));
@@ -129,6 +130,7 @@ async fn install_workspace_tools_inner(
                 &server.env_refs,
                 server.url.as_deref(),
                 &server.header_refs,
+                server.tool_exposure_mode,
                 &snapshot,
                 &mut excluded,
             ));
@@ -260,6 +262,7 @@ fn spec_of_server(
     env_refs: &[String],
     url: Option<&str>,
     header_refs: &[String],
+    exposure: roostbot_store::McpToolExposureMode,
     snapshot: &ToolSnapshot,
     excluded: &mut ExcludedTools,
 ) -> McpServerSpec {
@@ -314,17 +317,21 @@ fn spec_of_server(
             .tools
             .iter()
             .filter(|tool| sandboxed.contains(tool.folded_name.as_str()))
-            .map(tool_spec)
+            .map(|tool| tool_spec(tool, exposure))
             .collect(),
     }
 }
 
-fn tool_spec(tool: &SnapshotTool) -> McpToolSpec {
+fn tool_spec(tool: &SnapshotTool, exposure: roostbot_store::McpToolExposureMode) -> McpToolSpec {
+    // 工具描述是 server 给的不可信文本：进 wrapper/docstring 之前先按 server 级
+    // exposure 压缩，并带只读标注（issue #256）。
+    let description =
+        crate::mcp_surface::description_with_read_only(exposure, &tool.description, tool.read_only);
     McpToolSpec {
         name: tool.name.clone(),
         // 折叠名照抄库里的列（唯一键），读路径不重算。
         folded_name: Some(tool.folded_name.clone()),
-        description: Some(tool.description.clone()).filter(|text| !text.is_empty()),
+        description: Some(description).filter(|text| !text.is_empty()),
         input_schema: tool.schema.clone(),
     }
 }
@@ -377,6 +384,7 @@ mod tests {
                     description: "echo".to_owned(),
                     schema: json!({"type": "object"}),
                     binding: ToolBinding::Direct,
+                    read_only: false,
                 },
                 roostbot_store::SnapshotTool {
                     name: "both_tool".to_owned(),
@@ -384,6 +392,7 @@ mod tests {
                     description: "both".to_owned(),
                     schema: json!({"type": "object"}),
                     binding: ToolBinding::Both,
+                    read_only: false,
                 },
             ],
         };
@@ -396,6 +405,7 @@ mod tests {
             &[],
             None,
             &[],
+            roostbot_store::McpToolExposureMode::Summary,
             &snapshot,
             &mut excluded,
         );
@@ -410,6 +420,7 @@ mod tests {
             &[],
             Some("https://example.com/mcp"),
             &[],
+            roostbot_store::McpToolExposureMode::Summary,
             &snapshot,
             &mut excluded,
         );
@@ -436,6 +447,8 @@ mod tests {
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: roostbot_store::McpToolExposureMode::Summary,
+            placement: roostbot_store::McpPlacement::Sandbox,
+            discovery_uses_secrets: false,
             source_plugin: None,
         }
     }

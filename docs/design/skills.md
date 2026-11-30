@@ -71,9 +71,9 @@ workspace  >  user  >  platform
 `GET /skills/{name}/content` 对内置技能同样可用（整份 SKILL.md，`scope: "platform"`），
 详情面板不会空。
 
-## 2. 迁移全景：dsalpha 44 个 → 本仓 44 个
+## 2. 迁移全景：dsalpha 44 个迁入 + 1 个新写
 
-### 计数口径（44 = 原有 8 + 本批 36）
+### 计数口径（44 迁入 = 原有 8 + 本批 36，另加 #177 的 `equity-research`）
 
 issue #21 的盘点：dsalpha 共 44 个 SKILL.md，已迁 8 个，剩余 36 个。按仓库复核
 （2026-11-28）：
@@ -85,7 +85,8 @@ find /Users/hjx/dsalpha/plugins -name SKILL.md | wc -l    # 44
 44 个，分布在 9 个插件包中的 7 个（`a-share` 4、`alternative_data` 3、
 `langalpha_deliverables` 9、`langalpha_research` 21、`langalpha_service` 3、
 `sec-filings` 2、`trading-desk` 2；`langalpha_market_data` / `yfinance` 只有 MCP
-server、没有技能）。**本仓现在 44 个平台技能 = 原有 8 个 + 本批 36 个。**
+server、没有技能）。**本仓现有 45 个平台技能：迁移自 dsalpa 的 44 个（原有 8 +
+本批 36），外加 #177 为投资工作流新写的 `equity-research`（见本节末尾）。**
 
 ### 去重与冲突
 
@@ -146,11 +147,25 @@ server、没有技能）。**本仓现在 44 个平台技能 = 原有 8 个 + �
 跳过的 8 个是本仓既有资产：它们不引用任何不存在的工具，因此没有 Availability 段；
 用到的工具直接看资产正文（口径见 `docs/design/skills.md` 的历史版本）。
 
+### #177 新写：`equity-research`
+
+`equity-research` 不是从 dsalpa 的 `SKILL.md` 逐字迁来的（dsalpha 里没有同名资产，
+只有 `equity_analyst` 子代理角色模板），而是按它的方法论、用本部署真实工具名写的
+**单票研究流程**：持仓/历史 → 新闻/公告 → 行情与计算 → 估值/风险 → 报告。
+
+- 真实工具：`portfolio`、`workspace_history`、`knowledge_search`、`read_file`、
+  `list_dir`、`grep`、`news`、`web_search`、`get_quote`、`get_daily_prices`、
+  `get_market_overview`、`execute_code`、`publish_artifact`；
+- Availability 段点名没有的基本面/财报/期权/日历数据与正文抽取；
+- `equity-analyst` 子代理角色把它与 `research-conventions` 一起预载，因此
+  `load_skill` 能按名字命中（角色目录单测在 `subagent_roles::tests`
+  `every_preloaded_skill_resolves_to_a_platform_skill`）。
+
 ### 不可用能力清单（Availability 段逐个点名）
 
 | 能力 | 本部署状态 | 影响的资产 |
 |---|---|---|
-| `WebSearch` / `WebFetch` | 没有联网工具 | 几乎全部研究类、`catalyst-calendar`、`market-regime`、`onboarding` |
+| `WebSearch` / `WebFetch` | `web_search` 已有（#176）；`WebFetch` 的整页正文抽取没有，搜索只返回摘要与链接 | 仍受影响的研究类、`catalyst-calendar`、`market-regime`、`onboarding` |
 | `get_company_overview` / `screen_stocks` | 没有基本面 / 筛选工具 | `comps-analysis`、`dcf-model`、`idea-generation`、`impact-analysis`、`sepa-trend-template`、`market-regime` |
 | yfinance 系 MCP（`yf_price` / `yf_fundamentals` / `yf_analysis` / `yf_market` / `search_tickers`） | 未随仓库发布 | `portfolio-diagnosis`、`interactive-dashboard`、`dcf-model`、`onboarding` |
 | `get_sec_filing` / `secedgar` MCP | 没有 filings 工具 | `sec-filing-review`、`sec-ownership`、`comps-analysis`、`impact-analysis` |
@@ -200,15 +215,15 @@ server、没有技能）。**本仓现在 44 个平台技能 = 原有 8 个 + �
 ### 测试口径
 
 - `platform_skills::tests::all_assets_are_embedded_and_named_consistently`：
-  44 个资产、名字唯一、frontmatter `name` == 目录名、`description` 非空、
+  45 个资产、名字唯一、frontmatter `name` == 目录名、`description` 非空、
   排序固定。
 - `platform_skills::tests::assets_do_not_claim_missing_tools_outside_availability`：
   **先切掉 Availability 段**再查不存在的工具名——缺口写进 Availability 是要求，
   切掉之后还出现就是"假装能调用"。
 - `platform_skills::tests::every_skill_names_its_gaps_or_claims_nothing`：
   正文引用了未随二进制发布的附件，就必须有 Availability 段。
-- `routes::skills::platform_tests`：列表默认返回 44 行、遮住一层后仍是 44 行
-  （用户行补位）、停用后 43 行。
+- `routes::skills::platform_tests`：列表默认返回 45 行、遮住一层后仍是 45 行
+  （用户行补位）、停用后 44 行。
 - `conversation::tests::newly_migrated_skills_inject_their_real_bodies` 与
   `routes::threads::message_skill_tests::newly_migrated_skills_are_accepted_by_send`：
   `SendBody.skills: ["dcf-model", "sec-filing-review"]` 能过路由，且尾部那条
@@ -305,7 +320,7 @@ POST 最后一条 user 消息"），所以"retry 也接受 skills"是可选项�
 ```
 用户 DB（user 级） → 工作区 DB（workspace 级） → agent 自装（物化目录）
         ↓ 同名遮住
-平台内置（PLATFORM_SKILLS，44 个）→ `.agents/skills/<name>/SKILL.md`
+平台内置（PLATFORM_SKILLS，45 个）→ `.agents/skills/<name>/SKILL.md`
 ```
 
 - 平台内置写进工作区，内容按**整棵文件树**的 sha256 比对，变才写；目录清单在
@@ -363,7 +378,7 @@ assets/skills/<name>/SKILL.md                ← 平台内置（编译进二进�
 - `skills_prompt::tests::platform_entries_tell_the_model_to_read_skill_md`：
   清单头是 Available Skills，激活方式是读 SKILL.md；
 - `conversation::tests::session_system_lists_platform_skills_as_files`：
-  空工作区的新线程，system 里 44 个内置项一个不少，磁盘上的文件也可读；
+  空工作区的新线程，system 里 45 个内置项一个不少，磁盘上的文件也可读；
 - `conversation::tests::user_skill_shadows_the_platform_entry`：同名用户技能遮住
   内置项，其它内置项不受影响；
 - `skill_catalog::tests`：工作区文件 / DB / 平台三层各命中一次，未知名字返回
@@ -382,13 +397,13 @@ assets/skills/<name>/SKILL.md                ← 平台内置（编译进二进�
 2. 在 `crates/roostbot-api/src/platform_skills.rs` 的 `PLATFORM_SKILLS` 里加一行
    `platform_skill!("<name>")`。**顺序 = 列表顺序**，出口仍会按名字排。
 3. `cargo test -p roostbot-api --lib platform`：现有测试会检查
-   "44 个资产齐全"（数字与名字清单要一起改）、名字唯一、frontmatter 与常量表
+   "45 个资产齐全"（数字与名字清单要一起改）、名字唯一、frontmatter 与常量表
    一致、Availability 之外不含不存在的工具名。
 4. 只改正文不改名字时，不需要动代码（`include_str!` 会重编）。
 
 新增**用户级**技能不需要改代码：`POST /api/v1/skills`（JSON 或 zip），
 物化后落在 `.agents/skills/<name>/`，同名时自动遮住内置技能。
 
-dsalpha 的 44 个技能现在都在本仓（见 §2）。后续 dsalpha 再加技能时，按同一条路径
-迁：改名 → 把不存在的工具写进 Availability → 加进 `PLATFORM_SKILLS` → 数字与清单
-一起改 → 跑门禁。
+dsalpha 的 44 个技能现在都在本仓（见 §2），另有 #177 的 `equity-research`。后续
+dsalpha 再加技能时，按同一条路径迁：改名 → 把不存在的工具写进 Availability →
+加进 `PLATFORM_SKILLS` → 数字与清单一起改 → 跑门禁。

@@ -550,7 +550,7 @@ async fn workspace_skill_overrides_user_skill_in_the_materialized_tree() {
     );
 }
 
-/// issue #91：同步后 44 个平台技能文件可读；同名用户技能遮住清单与文件；写/删被拒绝。
+/// issue #91：同步后 45 个平台技能文件可读；同名用户技能遮住清单与文件；写/删被拒绝。
 #[tokio::test]
 async fn platform_skills_materialize_and_user_version_wins() {
     let harness = Harness::new();
@@ -772,7 +772,7 @@ async fn multi_file_platform_skill_reaches_disk_and_the_mount() {
         "随包文件必须写回内置版本"
     );
 
-    // 4) 二次同步是 no-op（44 个都 unchanged）。
+    // 4) 二次同步是 no-op（45 个都 unchanged）。
     let (status, third) = sync(&harness, ALICE, &ws).await;
     assert_eq!(status, StatusCode::OK, "{third}");
     assert!(

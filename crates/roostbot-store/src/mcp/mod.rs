@@ -27,8 +27,9 @@ pub use binding::{
 pub use memory::MemoryMcpStore;
 pub use pg::PgMcpStore;
 pub use snapshot::{
-    McpServerKey, McpSnapshotStore, MemoryMcpSnapshotStore, PgMcpSnapshotStore, SnapshotTool,
-    SnapshotToolDraft, ToolSnapshot,
+    DiscoveryErrorKind, DiscoveryRecord, DiscoverySnapshot, DiscoveryStatus, McpServerKey,
+    McpSnapshotStore, MemoryMcpSnapshotHandle, MemoryMcpSnapshotStore, PgMcpSnapshotStore,
+    SnapshotTool, SnapshotToolDraft, ToolSnapshot,
 };
 pub use user::{
     MAX_USER_SERVERS, MemoryUserMcpStore, PendingOAuthState, PgUserMcpStore, UserMcpBinding,
@@ -81,6 +82,47 @@ impl McpTransport {
 }
 
 impl fmt::Display for McpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// server 在哪儿执行（issue #256 的 `placement` 列）。
+///
+/// `host`：控制面进程（http/sse 的 probe 与 egress 调用）；`sandbox`：工作区沙箱。
+/// **stdio 的用户行只能是 `sandbox`**：宿主进程会读到 vendor token，远端沙箱也看不到
+/// 宿主里的进程。由数据库的 `mcp_servers_stdio_sandbox` 约束兜底（见迁移 0073）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPlacement {
+    /// 控制面执行（默认；只允许非 stdio）。
+    #[default]
+    Host,
+    /// 工作区沙箱执行（stdio 用户行必须选它）。
+    Sandbox,
+}
+
+impl McpPlacement {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Sandbox => "sandbox",
+        }
+    }
+
+    /// 只接受契约里的两个值；其它一律 `None`（由 API 翻译成 400）。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "host" => Some(Self::Host),
+            "sandbox" => Some(Self::Sandbox),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for McpPlacement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -152,6 +194,10 @@ pub struct McpServer {
     pub url: Option<String>,
     pub header_refs: Vec<String>,
     pub enabled: bool,
+    /// 执行位置（issue #256 的 `placement`）：stdio 用户行必须是 `sandbox`。
+    pub placement: McpPlacement,
+    /// 探测 `tools/list` 时是否带密钥（issue #256 的 `discovery_uses_secrets`）。
+    pub discovery_uses_secrets: bool,
     /// 进 prompt 的说明（issue #254 的 `description`）。给人看的注释不是它。
     pub description: String,
     /// 进 prompt 的指令（issue #254 的 `instruction`）。
@@ -181,6 +227,10 @@ pub struct McpServerDraft {
     pub url: Option<String>,
     pub header_refs: Vec<String>,
     pub enabled: bool,
+    /// 执行位置（issue #256）：stdio 必须 `sandbox`，http/sse 默认 `host`。
+    pub placement: McpPlacement,
+    /// 探测 `tools/list` 时是否带密钥（只影响发现，不影响工具缓存失效）。
+    pub discovery_uses_secrets: bool,
     pub description: String,
     pub instruction: String,
     pub tool_exposure_mode: McpToolExposureMode,
@@ -239,7 +289,9 @@ impl fmt::Debug for VaultSnapshot {
 ///
 /// "允许 `foo` 跑某个命令，不等于允许它换一个命令跑"。`approval_rules` 表属于
 /// 批次 3，尚未合并；判定逻辑先收敛在这里，批次 3 落地后由调用点接上删除。
-/// `enabled` 不算能力变更（开关不换进程），不触发撤销。
+/// `enabled` 不算能力变更（开关不换进程），不触发撤销；`discovery_uses_secrets`
+/// 只改变探测行为，也不触发；`placement`（host↔sandbox）换了执行位置 = 换了能力，
+/// 触发撤销（issue #256）。
 #[must_use]
 pub fn revokes_approval_rules(old: &McpServer, draft: &McpServerDraft) -> bool {
     old.transport != draft.transport
@@ -248,6 +300,7 @@ pub fn revokes_approval_rules(old: &McpServer, draft: &McpServerDraft) -> bool {
         || old.env_refs != draft.env_refs
         || old.url != draft.url
         || old.header_refs != draft.header_refs
+        || old.placement != draft.placement
 }
 
 #[derive(Debug, Error)]
@@ -488,6 +541,8 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            placement: McpPlacement::Host,
+            discovery_uses_secrets: false,
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: McpToolExposureMode::Summary,
@@ -510,6 +565,8 @@ mod tests {
             url: None,
             header_refs: Vec::new(),
             enabled: true,
+            placement: McpPlacement::Host,
+            discovery_uses_secrets: false,
             description: String::new(),
             instruction: String::new(),
             tool_exposure_mode: McpToolExposureMode::Summary,
@@ -541,6 +598,20 @@ mod tests {
         assert!(
             revokes_approval_rules(&old, &renamed_env),
             "换注入的密钥也是换能力"
+        );
+
+        let mut moved = draft(McpTransport::Stdio);
+        moved.placement = McpPlacement::Sandbox;
+        assert!(
+            revokes_approval_rules(&old, &moved),
+            "换执行位置（host↔sandbox）是换能力"
+        );
+
+        let mut probe = draft(McpTransport::Stdio);
+        probe.discovery_uses_secrets = true;
+        assert!(
+            !revokes_approval_rules(&old, &probe),
+            "只改探测是否带密钥不撤销审批"
         );
     }
 
@@ -593,6 +664,43 @@ mod tests {
         ] {
             assert!(MIGRATION.contains(needle), "0060 迁移缺少 {needle:?}");
         }
+    }
+
+    /// 0073 迁移是规格的一部分：不连库也要锁住"位置/发现缓存列 + 不变量 + 触发器口径"。
+    #[test]
+    fn p3_migration_adds_placement_discovery_cache_and_version_trigger() {
+        const MIGRATION: &str =
+            include_str!("../../../roostbot-db/migrations/0073_mcp_p3_discovery.sql");
+        for needle in [
+            "add column placement text not null default 'host'",
+            "add column discovery_uses_secrets boolean not null default false",
+            "check (placement in ('host', 'sandbox'))",
+            "mcp_servers_stdio_sandbox",
+            "source = 'builtin'",
+            "placement = 'sandbox'",
+            // 既有 stdio 用户行必须先回填，否则 check 会在已有数据的库上加不上。
+            "set placement = 'sandbox'",
+            "add column read_only boolean not null default false",
+            "create table mcp_discovery_snapshots",
+            "check (status in ('ok', 'error'))",
+            "'missing_dependency', 'credentials', 'network', 'protocol', 'timeout', 'other'",
+            "check (tool_count >= 0)",
+            "create or replace function mcp_servers_touch_version",
+            "old.placement, old.discovery_uses_secrets",
+            "new.placement, new.discovery_uses_secrets",
+            "delete from _sqlx_migrations where version = 73",
+        ] {
+            assert!(MIGRATION.contains(needle), "0073 迁移缺少 {needle:?}");
+        }
+    }
+
+    #[test]
+    fn placement_round_trips_through_db_strings() {
+        for placement in [McpPlacement::Host, McpPlacement::Sandbox] {
+            assert_eq!(McpPlacement::parse(placement.as_str()), Some(placement));
+        }
+        assert_eq!(McpPlacement::parse("local"), None);
+        assert_eq!(McpPlacement::default().as_str(), "host");
     }
 
     #[test]

@@ -53,6 +53,9 @@ create table mcp_servers (
     -- 发现结果缓存（tools_synced_at 超过 10 分钟或配置变更即失效，见 §4）
     tools        jsonb not null default '[]'::jsonb,
     tools_synced_at timestamptz,
+    -- 0073（#256）：执行放置与发现是否带凭据
+    placement text not null default 'host' check (placement in ('host','sandbox')),
+    discovery_uses_secrets boolean not null default false,
     created_at   timestamptz not null default now(),
     updated_at   timestamptz not null default now(),
     constraint mcp_servers_scope_owner check (
@@ -87,8 +90,24 @@ create table mcp_tool_snapshots (
     schema      jsonb not null default '{}'::jsonb,
     binding     text not null default 'ptc'
                 check (binding in ('ptc','direct','both')),
+    -- 0073（#256）：`tools/list` 的 annotations.readOnlyHint
+    read_only   boolean not null default false,
     synced_at   timestamptz not null default now(),
     primary key (server_id, folded_name)
+);
+
+-- 0073（#256）：发现缓存键 = 影响 tools/list 的配置指纹；失败也留一行。
+create table mcp_discovery_snapshots (
+    server_id      uuid not null primary key references mcp_servers (id) on delete cascade,
+    fingerprint    text not null,
+    status         text not null check (status in ('ok','error')),
+    error_kind     text check (error_kind is null or error_kind in
+                     ('missing_dependency','credentials','network','protocol','timeout','other')),
+    error_message  text not null default '',
+    server_name    text not null default '',     -- initialize 的 serverInfo.name（observed）
+    server_version text not null default '',     -- initialize 的 serverInfo.version（observed）
+    tool_count     integer not null default 0 check (tool_count >= 0),
+    discovered_at  timestamptz not null default now()
 );
 
 -- 内置服务：清单是部署配置（builtin_mcp.json），数据库只存"这个用户关了没有"。
@@ -292,26 +311,49 @@ POST   /v1/mcp/servers/{name}/oauth/refresh-schemas 重新 tools/list + 重写�
 
 ## 4. 发现（discover）的语义
 
-`POST .../discover` 需要工作区沙箱就绪，否则 **503**：
+`POST .../discover` 真连一次 `initialize` → `tools/list`（issue #256）。
 
-```json
-{"detail":{"code":"sandbox_not_ready","workspace_id":"…","hint":"先启动工作区"}}
-```
+- **remote（http/sse）**：控制面 probe。只有 `discovery_uses_secrets=true` 时
+  才把 `header_refs` 解析后的 vault 值带进发现请求。
+- **stdio**：在沙箱里起一次性 sidecar（`ExecServer` 抽象，local/docker/daytona
+  同一条代码路径）。没有执行面（工作区没起 / 部署没有 provider）→ **200 +
+  `status: "pending"`**：如实说"这次还发现不了"，不缓存成错误，下一次工作区就绪后
+  会重试。
 
-成功时返回并缓存：
+响应形状对齐前端 `McpDiscoveryResult`（`{server: {...}}`，status ∈
+`connected|error|pending`）：
 
 ```jsonc
 {
-  "tools": [
-    {"name":"read_csv","description":"读 CSV 并返回前 N 行",
-     "input_schema":{"type":"object","properties":{...}}}
-  ],
-  "synced_at": "2026-11-26T23:40:00.000+08:00"
+  "server": {
+    "server_name": "github",
+    "status": "connected",        // connected | error | pending
+    "error": "",                  // 失败时的可读原因（分类只进缓存/日志）
+    "config_hash": "<sha256>",    // 本次发现的配置指纹（缓存键）
+    "discovered_at": "2026-11-26T23:40:00.000Z",
+    "tools": [
+      {"name":"read_csv","description":"读 CSV 并返回前 N 行",
+       "input_schema":{"type":"object","properties":{...}},
+       "binding":"ptc","binding_source":"default"}
+    ]
+  }
 }
 ```
 
-**缓存是必须的**：每回合都去问一次 MCP server 会让回合启动多几百毫秒；
-缓存过期策略：`tools_synced_at` 超过 **10 分钟** 或 server 配置变更即失效。
+**缓存是必须的**：每回合都去问一次 MCP server 会让回合启动多几百毫秒。
+
+- 缓存键是 `mcp_discovery_snapshots.fingerprint`：
+  sha256(transport, command, args, env_refs, url, header_refs,
+  `discovery_uses_secrets`)——即所有会影响 `tools/list` 的配置，**不含**
+  `enabled`、`placement` 与 prompt-only 列。
+- 指纹相同且 `discovered_at` 在 **10 分钟**内 → 直接返回缓存，不重复握手；
+  配置变更后指纹不同，下一次 discover 会重新握手。
+- 发现失败也会缓存（`status=error` + 错误分类 `error_kind` 落库/进日志），并在**同一个事务**里清掉
+  旧工具行。`GET .../tools` 于是只剩空清单 + `synced_at=null`：
+  **不暴露半套工具**。
+
+工具数 > 200 或 schema 总和 > 400k 字符、以及 schema/名字形状不合法的条目在写库
+前被丢弃（按列表位置截断），只记 WARN。
 
 ### 4.1 工具快照与绑定（T1，已实现）
 
@@ -349,6 +391,8 @@ POST   /v1/mcp/servers/{name}/oauth/refresh-schemas 重新 tools/list + 重写�
 
 - 回合开始时，控制面把该工作区**已启用且有缓存**的 MCP 工具，和平台工具一起放进
   `ToolSurface`（见 `harness.md` 的工具面冻结）；
+- **放置为 `sandbox` 的 remote server 不进 direct 工具面**（控制面不拨它，调用在
+  沙箱/relay）；stdio 只能是 `sandbox`（issue #256）；
 - MCP 工具的 `Tool::call` 是一次 **runner RPC**：`POST /internal/v1/mcp/{server}/call`，
   带 `{tool, arguments}`，超时与失败按普通工具错误处理；
 - `supports_parallel`：MCP 工具默认 **false**（同一个 server 的进程可能是单线程的，
@@ -376,7 +420,8 @@ MCP 工具是**外部能力**，比平台工具更不可控。规则：
 |---|---|---|
 | **5a（已完成）** | 工作区级：配置 CRUD、启停、import、vault 密钥、工具清单缓存读 | 无 |
 | **5b（已完成）** | 用户级 CRUD / import / binding / new-workspaces、内置目录、OAuth 6 条（含回调 / token / 刷新） | 无 |
-| **5c（等容器）** | `discover` 真连、MCP 工具注入 ToolSurface、runner 的 `/mcp/call`、内置 tools | ADR 0011 阶段 1 |
+| **5c（已完成发现/直连侧）** | `discover` 真连（P3：缓存 + 失败分类 + 沙箱 stdio）、MCP 工具注入 ToolSurface、runner 的 `/mcp/call` | ADR 0011 阶段 1 |
+| **P3（#256）** | placement、发现缓存、exposure/readOnly、沙箱内 stdio 发现 | T5 的 egress relay / #286 connector |
 
 沙箱未就绪时 `discover` / `probe` / 内置 `tools` 一律 503，**不要伪造工具清单**。
 

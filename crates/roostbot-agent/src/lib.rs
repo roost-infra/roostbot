@@ -23,6 +23,7 @@ pub mod sink;
 pub mod skills_read;
 pub mod subagent;
 pub mod tool;
+pub mod verify;
 
 pub use approval::{
     ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalId, ApprovalRequest, DenyAllBroker,
@@ -51,3 +52,7 @@ pub use subagent::{
     SubAgentSpec, WaitOutcome,
 };
 pub use tool::{Tool, ToolError, ToolOutput, ToolRegistry, ToolSpec, ToolSurface};
+pub use verify::{
+    CargoCheckRunner, CheckReport, EDIT_TOOL_NAMES, ScopedCheckRunner, VerifyConfig,
+    VerifyMiddleware, crate_for_path, edited_paths, from_env_middleware,
+};

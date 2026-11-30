@@ -18,9 +18,9 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
-    MAX_SECRETS_PER_USER, MAX_SERVERS_PER_WORKSPACE, McpServer, McpServerDraft, McpStore,
-    McpStoreError, McpTool, McpToolExposureMode, McpTransport, McpVaultSecret, UserVaultSecret,
-    VaultSnapshot, revokes_approval_rules,
+    MAX_SECRETS_PER_USER, MAX_SERVERS_PER_WORKSPACE, McpPlacement, McpServer, McpServerDraft,
+    McpStore, McpStoreError, McpTool, McpToolExposureMode, McpTransport, McpVaultSecret,
+    UserVaultSecret, VaultSnapshot, revokes_approval_rules,
 };
 
 /// `timestamptz` 统一按 UTC、毫秒精度、RFC 3339 输出（与契约 §1 的时间形状一致）。
@@ -30,6 +30,7 @@ pub(crate) const RFC3339_SQL: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'";
 fn server_columns() -> String {
     format!(
         "workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
+         placement, discovery_uses_secrets, \
          description, instruction, tool_exposure_mode, version, tools, \
          source_plugin, \
          to_char(tools_synced_at at time zone 'UTC', {RFC3339_SQL}) as tools_synced_at, \
@@ -104,6 +105,8 @@ struct ServerRow {
     url: Option<String>,
     header_refs: Value,
     enabled: bool,
+    placement: String,
+    discovery_uses_secrets: bool,
     description: String,
     instruction: String,
     tool_exposure_mode: String,
@@ -127,6 +130,9 @@ impl ServerRow {
                     self.tool_exposure_mode
                 ))
             })?;
+        let placement = McpPlacement::parse(&self.placement).ok_or_else(|| {
+            McpStoreError::Unavailable(format!("数据库里的 placement 非法: {}", self.placement))
+        })?;
         Ok(McpServer {
             workspace_id: WorkspaceId::from_uuid(self.workspace_id),
             name: self.name,
@@ -137,6 +143,8 @@ impl ServerRow {
             url: self.url,
             header_refs: string_list(self.header_refs),
             enabled: self.enabled,
+            placement,
+            discovery_uses_secrets: self.discovery_uses_secrets,
             description: self.description,
             instruction: self.instruction,
             tool_exposure_mode,
@@ -216,6 +224,31 @@ async fn fetch_server(
         .into_server()
 }
 
+/// 配置变更时清掉这个 server 的工具快照 + 发现缓存（issue #256）。
+///
+/// 与配置写入在**同一个事务**里：读者不会看到"新配置已生效、旧工具面还没清"的
+/// 窗口。`server_id` 用子查询解析，不额外查一次 id。
+async fn clear_server_snapshots(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: WorkspaceId,
+    name: &str,
+) -> Result<(), McpStoreError> {
+    for sql in [
+        "delete from mcp_tool_snapshots where server_id = \
+         (select id from mcp_servers where workspace_id = $1 and name = $2 and source = 'user')",
+        "delete from mcp_discovery_snapshots where server_id = \
+         (select id from mcp_servers where workspace_id = $1 and name = $2 and source = 'user')",
+    ] {
+        sqlx::query(sql)
+            .bind(workspace_id.as_uuid())
+            .bind(name)
+            .execute(&mut **tx)
+            .await
+            .map_err(|err| db_error(&err))?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl McpStore for PgMcpStore {
     async fn create_server(
@@ -263,8 +296,10 @@ impl McpStore for PgMcpStore {
         let sql = format!(
             "insert into mcp_servers \
              (workspace_id, name, transport, command, args, env_refs, url, header_refs, enabled, \
-              description, instruction, tool_exposure_mode, source_plugin) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) returning {}",
+              placement, discovery_uses_secrets, description, instruction, tool_exposure_mode, \
+              source_plugin) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+             returning {}",
             server_columns()
         );
         let mut created = Vec::with_capacity(drafts.len());
@@ -282,6 +317,8 @@ impl McpStore for PgMcpStore {
                 .bind(&draft.url)
                 .bind(header_refs)
                 .bind(draft.enabled)
+                .bind(draft.placement.as_str())
+                .bind(draft.discovery_uses_secrets)
                 .bind(&draft.description)
                 .bind(&draft.instruction)
                 .bind(draft.tool_exposure_mode.as_str())
@@ -347,6 +384,14 @@ impl McpStore for PgMcpStore {
 
         // 配置变更清缓存（契约 §4）；审批规则撤销见 revokes_approval_rules 的文档。
         let invalidate = revokes_approval_rules(&old, &draft);
+        // 快照失效的口径与 0073 触发器推进版本的列集合一致（issue #256）：配置变了，
+        // 旧工具面就不能继续被读到，等下一次 discover 重写。
+        let config_changed = invalidate
+            || old.enabled != draft.enabled
+            || old.discovery_uses_secrets != draft.discovery_uses_secrets
+            || old.description != draft.description
+            || old.instruction != draft.instruction
+            || old.tool_exposure_mode != draft.tool_exposure_mode;
         let tools = if invalidate {
             Value::Array(Vec::new())
         } else {
@@ -363,9 +408,10 @@ impl McpStore for PgMcpStore {
         let header_refs = to_json(&draft.header_refs)?;
         let sql = format!(
             "update mcp_servers set transport = $3, command = $4, args = $5, env_refs = $6, \
-             url = $7, header_refs = $8, enabled = $9, description = $10, instruction = $11, \
-             tool_exposure_mode = $12, tools = $13, \
-             tools_synced_at = $14::timestamptz, updated_at = now() \
+             url = $7, header_refs = $8, enabled = $9, placement = $10, \
+             discovery_uses_secrets = $11, description = $12, instruction = $13, \
+             tool_exposure_mode = $14, tools = $15, \
+             tools_synced_at = $16::timestamptz, updated_at = now() \
              where workspace_id = $1 and name = $2 and source = 'user' returning {}",
             server_columns()
         );
@@ -379,6 +425,8 @@ impl McpStore for PgMcpStore {
             .bind(&draft.url)
             .bind(header_refs)
             .bind(draft.enabled)
+            .bind(draft.placement.as_str())
+            .bind(draft.discovery_uses_secrets)
             .bind(&draft.description)
             .bind(&draft.instruction)
             .bind(draft.tool_exposure_mode.as_str())
@@ -388,6 +436,9 @@ impl McpStore for PgMcpStore {
             .await
             .map_err(|err| db_error(&err))?
             .ok_or_else(|| McpStoreError::ServerNotFound(name.to_owned()))?;
+        if config_changed {
+            clear_server_snapshots(&mut tx, workspace_id, name).await?;
+        }
         tx.commit().await.map_err(|err| db_error(&err))?;
         row.into_server()
     }

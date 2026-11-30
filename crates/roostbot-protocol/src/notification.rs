@@ -128,6 +128,46 @@ pub enum Notification {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_provider: Option<String>,
     },
+    /// Workflow run 开始（issue #180）。
+    ///
+    /// 这些帧与回合帧共用同一条 SSE 传输与游标，但**不是** item：workflow
+    /// 进度不进模型上下文，前端按类型渲染进度卡片。`run_id` 是 workflow run 的
+    /// UUID（与 `Frame.run_id` 的包装不同，后者是传输通道 id）。
+    WorkflowStarted { run_id: uuid::Uuid, name: String },
+    /// Workflow 的一个顶层步骤开始。
+    WorkflowStepStarted {
+        run_id: uuid::Uuid,
+        step_id: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Workflow 的一个顶层步骤结束。
+    WorkflowStepDone {
+        run_id: uuid::Uuid,
+        step_id: String,
+        status: String,
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Workflow 日志（失败降级、上限提示等）。
+    WorkflowLog { run_id: uuid::Uuid, message: String },
+    /// Workflow run 成功结束。
+    WorkflowCompleted {
+        run_id: uuid::Uuid,
+        result_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_ref: Option<String>,
+    },
+    /// Workflow run 失败结束。
+    WorkflowFailed {
+        run_id: uuid::Uuid,
+        code: String,
+        message: String,
+    },
+    /// Workflow run 已取消。
+    WorkflowCancelled { run_id: uuid::Uuid },
     /// 回合结束。每个 turn 恰好一个。
     TurnCompleted {
         turn_id: TurnId,
@@ -203,6 +243,13 @@ impl Notification {
             Self::InboxSpliced { .. } => "inbox_spliced",
             Self::Retry { .. } => "retry",
             Self::ModelFallback { .. } => "model_fallback",
+            Self::WorkflowStarted { .. } => "workflow_started",
+            Self::WorkflowStepStarted { .. } => "workflow_step_started",
+            Self::WorkflowStepDone { .. } => "workflow_step_done",
+            Self::WorkflowLog { .. } => "workflow_log",
+            Self::WorkflowCompleted { .. } => "workflow_completed",
+            Self::WorkflowFailed { .. } => "workflow_failed",
+            Self::WorkflowCancelled { .. } => "workflow_cancelled",
             Self::TurnCompleted { .. } => "turn_completed",
         }
     }

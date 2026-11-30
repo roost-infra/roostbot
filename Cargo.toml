@@ -7,6 +7,7 @@ members = [
     "crates/roostbot-billing",
     "crates/roostbot-models",
     "crates/roostbot-finance-tools",
+    "crates/roostbot-coding",
     "crates/roostbot-protocol",
     "crates/roostbot-db",
     "crates/roostbot-agent",
@@ -20,6 +21,7 @@ members = [
     "crates/roostbot-config",
     "crates/roostbot-policy",
     "crates/roostbot-store",
+    "crates/roostbot-workflow",
     "crates/roostbot-exec",
     "crates/roostbot-sandbox",
     "crates/roostbot-patch",
@@ -52,6 +54,7 @@ roostbot-identity = { path = "crates/roostbot-identity" }
 roostbot-billing = { path = "crates/roostbot-billing" }
 roostbot-models = { path = "crates/roostbot-models" }
 roostbot-finance-tools = { path = "crates/roostbot-finance-tools" }
+roostbot-coding = { path = "crates/roostbot-coding" }
 roostbot-protocol = { path = "crates/roostbot-protocol" }
 roostbot-db = { path = "crates/roostbot-db" }
 roostbot-agent = { path = "crates/roostbot-agent" }
@@ -65,6 +68,7 @@ roostbot-client = { path = "crates/roostbot-client" }
 roostbot-config = { path = "crates/roostbot-config" }
 roostbot-policy = { path = "crates/roostbot-policy" }
 roostbot-store = { path = "crates/roostbot-store" }
+roostbot-workflow = { path = "crates/roostbot-workflow" }
 roostbot-exec = { path = "crates/roostbot-exec" }
 roostbot-sandbox = { path = "crates/roostbot-sandbox" }
 roostbot-patch = { path = "crates/roostbot-patch" }

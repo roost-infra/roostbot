@@ -1,0 +1,39 @@
+{
+  "name": "ticker-briefs",
+  "version": 1,
+  "description": "对 args.tickers 中的每个标的并行研究，再汇总成一份简报",
+  "params_schema": {
+    "type": "object",
+    "required": ["tickers"],
+    "properties": {
+      "tickers": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "string" }
+      }
+    }
+  },
+  "fail_fast": false,
+  "max_concurrency": 4,
+  "steps": [
+    {
+      "id": "research",
+      "type": "map",
+      "over": "params.tickers",
+      "max_concurrency": 4,
+      "step": {
+        "type": "agent",
+        "subagent": "research",
+        "prompt": "研究 {{item}} 的最新行情与新闻，输出 JSON：{\"ticker\":\"{{item}}\",\"summary\":\"...\",\"sources\":[...]}",
+        "output": "json"
+      }
+    },
+    {
+      "id": "synthesize",
+      "type": "agent",
+      "subagent": "general-purpose",
+      "prompt": "根据以下研究结果写一份中文简报：{{steps.research}}",
+      "depends_on": ["research"]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+[package]
+name = "roostbot-coding"
+description = "Coding 领域最小闭环：GitHub 连接器（PR / diff / review 评论）与 agent 工具。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# 工具协议（Tool / ToolCtx / ToolSpec）。本 crate 只做领域实现，不碰 agent 循环。
+roostbot-agent = { workspace = true }
+async-trait = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { workspace = true }
+
+[dev-dependencies]
+roostbot-core = { workspace = true }
+tokio = { workspace = true }

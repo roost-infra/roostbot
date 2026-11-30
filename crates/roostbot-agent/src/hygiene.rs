@@ -20,9 +20,11 @@
 //!   卡片靠 payload 的 `type = ask_user_question` 被前端认成问题卡；
 //!   答案由 `roostbot-api` 的 `hitl` 模块结算并续跑。
 //!
-//! 为什么逐出不在 `after_tool`：那个钩子拿到的是 `&ToolOutput`（不可改），
-//! 而且 `Message::tool_result` 与 `ToolCallFinished` 在调它**之前**就已经
-//! 进了历史。要改模型看到的内容，只能在工具出口改。
+//! 为什么逐出不在 `after_tool`：逐出是**工具出口**的卫生规则——不管有没有
+//! 装配中间件链都要生效，而且需要执行方注入的 [`LargeResultEvictor`]。
+//! 需要"往 tool result 里追加内容"的中间件（如 verify）走
+//! `after_tool(&mut ToolOutput)`：引擎在调用它**之后**才发 `ToolCallFinished`
+//! 并写 `Message::tool_result`，所以追加段模型看得到。
 
 use std::sync::{Arc, Mutex};
 
