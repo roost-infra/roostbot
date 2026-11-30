@@ -2895,7 +2895,7 @@ mod tests {
     }
 
     /// issue #56 / #91：会话 system 列出全部平台技能，并告诉模型去读 SKILL.md。
-    /// 回合开始后 44 个平台技能文件都在工作区里，且与内置资产逐字节相同。
+    /// 回合开始后 45 个平台技能文件都在工作区里，且与内置资产逐字节相同。
     #[tokio::test]
     async fn session_system_lists_platform_skills_as_files() {
         let store = Arc::new(MemoryThreadStore::new());

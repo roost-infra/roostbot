@@ -267,4 +267,126 @@ mod tests {
             assert!(text.contains(&role.name), "工具描述缺少 {}", role.name);
         }
     }
+
+    /// 角色只能收窄工具面，但收窄到的名字必须**真的存在**：一个拼错的名字在
+    /// `narrow_tools` 里只是被静默忽略，模型却会以为这个角色有那个工具。
+    ///
+    /// `KNOWN_TOOL_NAMES` 是 bot-market 的 allow 准入集合（旧名映射 / 存量修复用），
+    /// 不含按回合装配的 `load_skill`；后者用工具层常量单独证明。
+    #[test]
+    fn every_role_tool_is_a_known_tool_name() {
+        let capability_tools = [roostbot_tools::LOAD_SKILL_TOOL];
+        for role in all() {
+            for name in role.tools.iter().chain(role.deny_tools.iter()) {
+                assert!(
+                    crate::bot_tool_names::KNOWN_TOOL_NAMES.contains(&name.as_str())
+                        || capability_tools.contains(&name.as_str()),
+                    "角色 {} 引用了不存在的工具 {name}",
+                    role.name
+                );
+            }
+        }
+    }
+
+    /// 预载技能必须解析得到（`load_skill` 的实际解析层）。这条断言就是
+    /// #177 的「分析技能可被 load_skill 命中」：角色把技能名并进白名单，若
+    /// `assets/skills/` 里没有对应资产，模型看到的是一个永远读不到的名字。
+    #[test]
+    fn every_preloaded_skill_resolves_to_a_platform_skill() {
+        for role in all() {
+            for name in &role.skills {
+                assert!(
+                    crate::platform_skills::get(name).is_some(),
+                    "角色 {} 预载了不存在的技能 {name}",
+                    role.name
+                );
+            }
+        }
+    }
+
+    /// #177 的四条角色工具矩阵：研究只读、数据准备有行情、分析师有行情 + 联网 +
+    /// 持仓/历史、报告成稿能读输入与格式技能。断言的是"角色具备完成本职工作的
+    /// 最小工具面"。
+    ///
+    /// 另钉一条安全边界：**子代理不授予 `publish_artifact`**。子代理的输入可能
+    /// 包含被检索内容（新闻 / 网页），由它直接发布共享制品等于让外部内容影响
+    /// "把哪个文件变成可分享链接"；发布留给持有用户上下文的父代理。
+    ///
+    /// 必须落在 `deny_tools` 而不是"白名单里没有"：`tools` 为空的角色（包括默认的
+    /// `general-purpose`）会继承父代理的全部工具，只有 deny 能挡住。`deny_tools`
+    /// 永远压过白名单（`bot_resolver::TurnTools::with_role`）。
+    #[test]
+    fn investment_roles_cover_the_research_workflow() {
+        let research = get("research").expect("research");
+        assert!(research.tools.contains(&"web_search".to_owned()));
+        assert!(research.tools.contains(&"news".to_owned()));
+        assert!(research.tools.contains(&"workspace_history".to_owned()));
+        assert!(research.deny_tools.contains(&"write_file".to_owned()));
+        assert!(
+            !research
+                .tools
+                .iter()
+                .any(|tool| tool.as_str() == "web_fetch")
+        );
+
+        let data_prep = get("data-prep").expect("data-prep");
+        assert!(data_prep.tools.contains(&"execute_code".to_owned()));
+        for market in ["get_quote", "get_daily_prices", "get_market_overview"] {
+            assert!(
+                data_prep.tools.contains(&market.to_owned()),
+                "data-prep 缺少行情工具 {market}"
+            );
+        }
+
+        let analyst = get("equity-analyst").expect("equity-analyst");
+        for tool in [
+            "execute_code",
+            "web_search",
+            "news",
+            "portfolio",
+            "workspace_history",
+            "get_quote",
+            "get_daily_prices",
+            "get_market_overview",
+        ] {
+            assert!(
+                analyst.tools.contains(&tool.to_owned()),
+                "equity-analyst 缺少工具 {tool}"
+            );
+        }
+        assert!(
+            analyst
+                .skills
+                .iter()
+                .any(|skill| skill.as_str() == "equity-research")
+        );
+
+        let report = get("report-builder").expect("report-builder");
+        assert!(report.tools.contains(&"read_file".to_owned()));
+        assert!(
+            report
+                .skills
+                .iter()
+                .any(|skill| skill.as_str() == "html-report")
+        );
+
+        for role in all() {
+            assert!(
+                role.deny_tools
+                    .iter()
+                    .any(|tool| tool.as_str() == "publish_artifact"),
+                "角色 {} 必须 deny publish_artifact：tools 为空的角色会继承父代理全部工具",
+                role.name
+            );
+        }
+        // 省略 `agent_type` 时落到默认角色；它只有 deny 这一道防线。
+        let default = resolve(None).expect("默认角色");
+        assert!(
+            default
+                .deny_tools
+                .iter()
+                .any(|tool| tool.as_str() == "publish_artifact"),
+            "默认角色也必须在 deny 里挡住 publish_artifact"
+        );
+    }
 }

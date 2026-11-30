@@ -90,3 +90,12 @@ reportlab（BSD）、IronCalc（Apache-2.0 与 MIT 双许可）、Pillow（MIT-C
 pptxgenjs（MIT）、docx（MIT）、LibreOffice（MPL-2.0）、Pandoc（GPL-2.0-or-later）、
 qpdf（Apache-2.0）、poppler（GPL-2.0）、Playwright（Apache-2.0）、
 yfinance（Apache-2.0）。
+
+本仓库新写的技能（#177）
+------------------------
+
+`assets/skills/equity-research/` 不是从上游技能包逐字复制：方法论骨架来自
+LangAlpha 的 `equity_analyst` 子代理角色模板（Apache-2.0，路径
+`src/ptc_agent/agent/prompts/templates/subagents/roles/equity_analyst.md.j2`），
+正文按本仓库的真实工具名与工作流重写。其余迁移技能的出处与改写口径见
+`docs/design/skills.md` §2。

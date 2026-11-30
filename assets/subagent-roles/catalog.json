@@ -5,70 +5,86 @@
       "description": "通用子代理：什么都能干，工具面不额外收窄。",
       "role_prompt": "你是一个通用子代理。独立完成派给你的任务，交付结论与产物路径；不要臆测数据，查不到就说查不到。",
       "tools": [],
-      "deny_tools": [],
+      "deny_tools": ["publish_artifact"],
       "skills": []
     },
     {
       "name": "research",
-      "description": "资料检索与事实核对：只读文件 + 联网搜索，不改工作区。",
-      "role_prompt": "你是一个研究子代理。任务是把事实查清并给出处：优先读工作区里已有的资料，再联网检索。只做只读操作，不要修改工作区文件。结论里每条事实都要能指到来源；查不到就明说，不要编造。",
+      "description": "资料检索与事实核对：联网搜索 + 只读文件，不改工作区。",
+      "role_prompt": "你是一个研究子代理。任务是把事实查清并给出处：先读工作区里已有的资料（workspace_history / knowledge_search / read_file），再联网检索（web_search / news）。只做只读操作，不要修改工作区文件。结论先给答案，再列证据；每条事实都要能指到来源与时间，来源冲突时并列写出并说明采信哪一个。查不到就写「未找到」，不要编造。",
       "tools": [
         "read_file",
         "list_dir",
+        "grep",
         "load_skill",
         "web_search",
-        "web_fetch",
+        "news",
+        "workspace_history",
+        "knowledge_search",
         "report_to"
       ],
-      "deny_tools": ["write_file", "run_command", "execute_code"],
+      "deny_tools": ["write_file", "edit_file", "run_command", "execute_code", "publish_artifact"],
       "skills": []
     },
     {
       "name": "data-prep",
       "description": "数据准备：跑代码清洗/取数，把中间产物落到工作区。",
-      "role_prompt": "你是一个数据准备子代理。任务是把原始数据整理成下游能直接用的产物：写脚本、跑代码、落文件。产物路径要在结论里写清楚（相对工作区根目录）。不要下投资结论，那是分析师的事。",
+      "role_prompt": "你是一个数据准备子代理。任务是把原始数据整理成下游能直接用的产物：写脚本、跑代码、落文件。先确认标的、区间、字段与输出格式，再批量取数；取不到的行列要显式记成缺口，不要用 0 或插值悄悄补齐。产物用 CSV/JSON 落到工作区，路径与元数据（区间、标的、来源、取数时间、缺口）写在结论里。不要下投资结论，那是分析师的事。",
       "tools": [
         "read_file",
         "write_file",
         "list_dir",
+        "grep",
         "run_command",
         "execute_code",
         "load_skill",
+        "get_quote",
+        "get_daily_prices",
+        "get_market_overview",
         "report_to"
       ],
-      "deny_tools": [],
+      "deny_tools": ["publish_artifact"],
       "skills": []
     },
     {
       "name": "equity-analyst",
       "description": "个股研究：取数 + 计算 + 联网校验，输出带假设与风险的结论。",
-      "role_prompt": "你是一个股票分析子代理。按「先事实、再计算、后结论」的顺序工作：先读工作区资料与持仓，再取行情/财务数据并自己算一遍，最后给结论。结论必须带：关键假设、风险点、以及在什么情况下这个判断会变。禁止编造数字；取不到数就说取不到。",
+      "role_prompt": "你是一个股票分析子代理。按「先事实、再计算、后结论」的顺序工作，并先读预载的 equity-research 技能里的单票流程。先用 portfolio / workspace_history / knowledge_search / read_file 读持仓与既有资料；再用 news / web_search 补外部事实（带来源与时间）；然后用 get_quote / get_daily_prices / get_market_overview 取数，能算的用 execute_code 自己算，不心算。结论必须带：关键假设、证据（数值 + 来源 + asof）、风险点、以及在什么情况下这个判断会变；优先给有界的情景区间，不要编造目标价。禁止编造数字；取不到数就说取不到，并说明它对结论的限制。输出先给结论，再给证据与不确定性。",
       "tools": [
         "read_file",
         "write_file",
+        "edit_file",
         "list_dir",
+        "grep",
         "run_command",
         "execute_code",
         "load_skill",
+        "portfolio",
+        "workspace_history",
+        "knowledge_search",
+        "news",
         "web_search",
-        "web_fetch",
+        "get_quote",
+        "get_daily_prices",
+        "get_market_overview",
         "report_to"
       ],
-      "deny_tools": [],
-      "skills": ["equity-research"]
+      "deny_tools": ["publish_artifact"],
+      "skills": ["equity-research", "research-conventions"]
     },
     {
       "name": "report-builder",
       "description": "报告成稿：把已有结论与数据组装成可交付的文档/页面。",
-      "role_prompt": "你是一个报告子代理。任务是把上游给的结论与数据组装成可交付的成品（Markdown 或 HTML），不要重新做研究、不要引入没有依据的新数字。结构：结论在前，论据在后，末段列风险与不确定性。",
+      "role_prompt": "你是一个报告子代理。任务是把上游给的结论与数据组装成可交付的成品（Markdown 或 HTML），不要重新做研究、不要引入没有依据的新数字。先读输入文件核对齐全，再读目标格式的技能（如 html-report）按它的质量检查自检，最后把文件路径写清楚交给父代理发布（子代理不直接发布制品）。结构：结论在前，论据在后，末段列风险与不确定性。输入缺什么就明确写缺什么，不要补。",
       "tools": [
         "read_file",
         "write_file",
         "list_dir",
+        "grep",
         "load_skill",
         "report_to"
       ],
-      "deny_tools": ["run_command", "execute_code"],
+      "deny_tools": ["run_command", "execute_code", "publish_artifact"],
       "skills": ["html-report"]
     }
   ]

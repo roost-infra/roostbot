@@ -1639,7 +1639,7 @@ mod platform_tests {
         items.iter().find(|item| item["name"] == name)
     }
 
-    /// 空列表也返回全部内置技能（44 个），形状是只读 platform，计数是整包实数。
+    /// 空列表也返回全部内置技能（45 个），形状是只读 platform，计数是整包实数。
     #[tokio::test]
     async fn platform_skills_are_listed_by_default() {
         let (state, principal, _workspace) = fixture().await;
@@ -1651,7 +1651,7 @@ mod platform_tests {
             .collect();
         expected.sort();
         assert_eq!(names(&items), expected, "内置技能都要出现，并按名字排序");
-        assert_eq!(items.len(), 44, "清单数量 = assets/skills 下的资产数");
+        assert_eq!(items.len(), 45, "清单数量 = assets/skills 下的资产数");
         // 抽样钉住"新迁进来的也在"：只靠 PLATFORM_SKILLS 自比会漏掉整段漏注册。
         for name in ["a-share-limit-up", "dcf-model", "run-workflow", "xlsx"] {
             assert!(names(&items).iter().any(|item| item == name), "{name} 缺席");
@@ -1745,7 +1745,7 @@ mod platform_tests {
         let morning = find(&items, "morning-note").expect("用户行仍在");
         assert_eq!(morning["origin"], "user");
         assert_eq!(morning["shadows_inherited"], true);
-        assert_eq!(items.len(), 44, "一个内置被遮住，用户行补位");
+        assert_eq!(items.len(), 45, "一个内置被遮住，用户行补位");
         assert_eq!(
             items
                 .iter()
@@ -1795,21 +1795,21 @@ mod platform_tests {
             !names(&enabled_only).contains(&"chart-annotation".to_owned()),
             "停用的用户行不出现，但它仍遮住内置项：{enabled_only:?}"
         );
-        assert_eq!(enabled_only.len(), 43, "44 - 被遮住的那个");
+        assert_eq!(enabled_only.len(), 44, "45 - 被遮住的那个");
 
         let with_disabled = user_listing(&state, &principal, true, false).await;
         let row = find(&with_disabled, "chart-annotation").expect("停用行回来了");
         assert_eq!(row["origin"], "user");
         assert_eq!(row["enabled"], false);
         assert_eq!(row["shadows_inherited"], true);
-        assert_eq!(with_disabled.len(), 44);
-        // 其余 43 个内置仍然按 platform 出现。
+        assert_eq!(with_disabled.len(), 45);
+        // 其余 44 个内置仍然按 platform 出现。
         assert_eq!(
             with_disabled
                 .iter()
                 .filter(|item| item["origin"] == "platform")
                 .count(),
-            43
+            44
         );
     }
 
@@ -1830,8 +1830,8 @@ mod platform_tests {
         assert_eq!(body["used"]["skills"], 1, "只有 DB 行计数");
         assert_eq!(
             user_listing(&state, &principal, false, false).await.len(),
-            45,
-            "44 内置 + 1 用户行"
+            46,
+            "45 内置 + 1 用户行"
         );
     }
 
@@ -1928,8 +1928,8 @@ mod platform_tests {
                 .iter()
                 .filter(|item| item["origin"] == "platform")
                 .count(),
-            43,
-            "被工作区行遮住的那一个内置项不再出现（44 - 1）"
+            44,
+            "被工作区行遮住的那一个内置项不再出现（45 - 1）"
         );
     }
 }
