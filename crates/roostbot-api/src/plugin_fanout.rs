@@ -257,6 +257,8 @@ pub async fn replace(
     // 旧组件先清掉：不删的话 mcp 同名会报 exists、改名会留孤儿行。
     if let Err(err) = delete_fan_out(state, &user_id, home.id, name).await {
         restore_fan_out(state, &user_id, home.id, name, &old_fan_out).await;
+        restore_plugin_facts(state, &user_id, &existing).await;
+        restore_components_enabled(state, principal, name, existing.enabled).await;
         restore_provided_secrets(state, principal, &vault_backup).await;
         return Err(err);
     }
@@ -287,6 +289,7 @@ pub async fn replace(
                 Err(err) => {
                     restore_fan_out(state, &user_id, home.id, name, &old_fan_out).await;
                     restore_plugin_facts(state, &user_id, &existing).await;
+                    restore_components_enabled(state, principal, name, existing.enabled).await;
                     restore_provided_secrets(state, principal, &vault_backup).await;
                     Err(err)
                 }
@@ -295,6 +298,7 @@ pub async fn replace(
         Err(err) => {
             restore_fan_out(state, &user_id, home.id, name, &old_fan_out).await;
             restore_plugin_facts(state, &user_id, &existing).await;
+            restore_components_enabled(state, principal, name, existing.enabled).await;
             restore_provided_secrets(state, principal, &vault_backup).await;
             Err(err)
         }
@@ -1147,6 +1151,22 @@ async fn restore_plugin_facts(state: &AppState, user_id: &str, existing: &Plugin
         .await
     {
         tracing::warn!(plugin = %existing.name, error = ?err, "插件更新回滚：恢复组件报告失败");
+    }
+}
+
+/// 恢复旧 fan-out 后把组件启停同步回父插件状态。
+///
+/// `restore_fan_out` 重建的 subagent 由存储默认成启用（`NewPluginSubagent` 没有
+/// enabled 字段），所以「已停用插件更新失败」时必须再按父插件状态同步一次，
+/// 否则回滚会把 subagent 变成启用。尽力而为（失败只记日志）。
+async fn restore_components_enabled(
+    state: &AppState,
+    principal: &Principal,
+    name: &str,
+    enabled: bool,
+) {
+    if let Err(err) = sync_components_enabled(state, principal, name, enabled).await {
+        tracing::warn!(plugin = %name, error = ?err, "插件更新回滚：同步组件启停失败");
     }
 }
 
