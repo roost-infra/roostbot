@@ -1154,11 +1154,14 @@ fn read_readme(
 // ---------------------------------------------------------------- skills/
 
 fn collect_skills(files: &PackageFiles, root: &str) -> (Vec<SkillPlan>, Vec<Diagnostic>) {
-    // (技能目录名, 方言布局序号) → [(相对技能目录的路径, 字节)]。
-    //
+    /// 一个技能目录内的文件：`(相对技能目录的路径, 字节)`。
+    type SkillEntries<'a> = Vec<(String, &'a Vec<u8>)>;
+    /// `(技能目录名, 方言布局序号) → 该目录的文件`。
+    type GroupedSkillEntries<'a> = BTreeMap<(String, usize), SkillEntries<'a>>;
+
     // 不能直接按目录名合并：`skills/review/` 与 `.claude/skills/review/` 是两个
     // 完整目录，拼在一起会得到一个主文件被另一个覆盖、补充文件串味的混合体。
-    let mut grouped: BTreeMap<(String, usize), Vec<(String, &Vec<u8>)>> = BTreeMap::new();
+    let mut grouped: GroupedSkillEntries = BTreeMap::new();
     for (path, data) in files {
         let Some(rel) = under(path, root) else {
             continue;
