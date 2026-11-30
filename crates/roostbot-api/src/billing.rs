@@ -145,10 +145,10 @@ async fn settle_durably<F, Fut>(
             );
             match RunSettlementRepo::mark_settled(pool, run_id, receipt.charged_credits).await {
                 Ok(true) => {}
-                Ok(false) => tracing::warn!(
+                Ok(false) => tracing::error!(
                     %run_id,
                     charged_credits = receipt.charged_credits.unwrap_or_default(),
-                    "Console 已结算，但本地没有可回写的待结算行（可能已由 409 先结算；金额未落库）"
+                    "Console 已结算，但本地没有可回写的待结算行（金额可能未落库）"
                 ),
                 Err(db_error) => tracing::error!(
                     %run_id,

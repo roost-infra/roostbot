@@ -51,15 +51,13 @@ pub fn classify_status(status: u16) -> RetryClass {
 #[must_use]
 pub fn classify_error(error: &ConsoleError) -> RetryClass {
     match error {
-        // 传输层失败：重试可能成功。
-        ConsoleError::Unavailable(_) => RetryClass::Retryable,
+        // 传输层失败 + 2xx 但不是认识的 JSON：重试可能成功。后者常见于
+        // Console 前面的代理返回 HTML 维护页 / 网关错误页；`ConsoleError::is_retryable()`
+        // 也把这一变体当作可重试。若归为 Permanent，一次代理抖动就会把可计费用量
+        // 永久标成 settled，违反 issue #231 的“失败不丢账单”。
+        ConsoleError::Unavailable(_) | ConsoleError::InvalidResponse(_) => RetryClass::Retryable,
         // 未配置 / 非法请求：配置或请求形状没修好之前，重试同一请求不会变好。
         ConsoleError::Unconfigured | ConsoleError::InvalidRequest(_) => RetryClass::Permanent,
-        // 2xx 但不是认识的 JSON：常见于 Console 前面的代理返回 HTML 维护页 /
-        // 网关错误页，是**瞬时**故障；`ConsoleError::is_retryable()` 也把这一变体
-        // 当作可重试。若在这里归为 Permanent，一次代理抖动就会把可计费用量永久
-        // 标成 settled，违反 issue #231 的“失败不丢账单”。
-        ConsoleError::InvalidResponse(_) => RetryClass::Retryable,
         ConsoleError::Http { status, .. } => classify_status(status.as_u16()),
     }
 }

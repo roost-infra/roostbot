@@ -1382,3 +1382,106 @@ async fn daytona_without_a_desktop_hides_transport_and_takeover_says_why() {
     assert_eq!(body["detail"]["message"], reason);
     assert_eq!(body["detail"]["reason"], reason);
 }
+
+/// #231 review：reconnect 探活到仍在运行的实例时保留原区间起点与资源快照；
+/// `stop` → `start` 之后才开新一段区间（start 必须清掉上一段的 `stopped_at`）。
+#[tokio::test]
+async fn reconnect_preserves_the_open_interval_start() {
+    let harness = Harness::new();
+    let computer = harness
+        .create_ok(ALICE, json!({ "name": "计费区间", "kind": "docker" }))
+        .await;
+    let id = computer["id"].as_str().unwrap().to_owned();
+    let computer_id = id.parse().unwrap();
+
+    // 钉一个确定的起跑时刻：同一毫秒内 reconnect 不会因为时间戳巧合而“看起来没变”。
+    let mut record = harness
+        .store
+        .get(ALICE_ID, computer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    record.provider_config["sandbox_started_at"] = json!("2026-01-01T00:00:00.000Z");
+    let before = harness.store.update(&record).await.unwrap();
+    assert!(before.provider_config["sandbox_resources"].is_object());
+
+    // provider 侧还在运行：reconnect 只能恢复状态，不能重写这段区间的起点/快照。
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{id}/reconnect"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after = harness
+        .store
+        .get(ALICE_ID, computer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.provider_config["sandbox_started_at"], before.provider_config["sandbox_started_at"],
+        "探活仍在运行的实例不能重置计费区间起点"
+    );
+    assert_eq!(
+        after.provider_config["sandbox_resources"], before.provider_config["sandbox_resources"],
+        "探活不能改写资源快照"
+    );
+
+    // stop 关闭这段区间；start 开新一段：必须清掉 stopped_at，并写新的起点/快照。
+    let (status, body) = harness
+        .send("POST", &format!("/api/v1/computers/{id}/stop"), ALICE, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stopped = harness
+        .store
+        .get(ALICE_ID, computer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stopped.stopped_at.is_some(), "stop 必须记下关闭时刻");
+
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{id}/start"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fresh_run = harness
+        .store
+        .get(ALICE_ID, computer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        fresh_run.stopped_at.is_none(),
+        "start 后必须清掉上一段的 stopped_at，否则 reconnect 会重写起点"
+    );
+    let fresh_start = fresh_run.provider_config["sandbox_started_at"].clone();
+
+    // 刚 start 的区间再 reconnect：起点必须保持不变。
+    let (status, body) = harness
+        .send(
+            "POST",
+            &format!("/api/v1/computers/{id}/reconnect"),
+            ALICE,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reconnected = harness
+        .store
+        .get(ALICE_ID, computer_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reconnected.provider_config["sandbox_started_at"], fresh_start,
+        "start 后的运行区间被 reconnect 重写了起点"
+    );
+}

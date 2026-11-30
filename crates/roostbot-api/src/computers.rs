@@ -1018,14 +1018,20 @@ impl<'a> ComputerService<'a> {
 
         // 旧 provider_ref 记进 provider_config.history（契约 §5.1：旧值不覆盖，便于仲裁）。
         let old_ref = computer.provider_ref.clone();
+        // #231 review：先落关闭意图，再调 provider.remove。这样 remove 成功后进程
+        // 退出 / 事实行写入失败仍有待补写的用量；意图都写不进去（数据库不可用）
+        // 就中止重建，避免旧区间账单静默消失。
+        if !self.record_sandbox_closed(&computer, Utc::now()).await {
+            return Err(ComputerError::StoreUnavailable(
+                "沙箱关闭用量无法落库，暂不重建".to_owned(),
+            ));
+        }
         if let Some(handle) = Self::handle_of(&computer)
             && let Err(error) = provider.remove(&handle).await
         {
             // 已经没了也算删好（Gone 是状态不是错误）；其余失败保留线索继续重建。
             tracing::warn!(error = %error, computer_id = %computer.id, "reinstall 前 remove 失败");
         }
-        // #231：旧沙箱在这台机器上结束（重建后的新沙箱会拿新的 provider_ref）。
-        self.record_sandbox_closed(&computer, Utc::now()).await;
         if let Some(old_ref) = old_ref {
             push_provider_history(&mut computer.provider_config, &old_ref);
         }
@@ -2036,6 +2042,9 @@ fn validate_ssh_spec(
 fn mark_sandbox_started(computer: &mut ComputerRecord) {
     let tier = computer.resource_tier;
     let (cpu, memory_mb, disk_gb) = tier_resources(tier);
+    // 已经开始新一段运行：`stopped_at` 只表示“上一段已关闭”。如果不清掉，
+    // 之后的 reconnect 会把仍在运行的实例误判成新一段并重写起跑时刻。
+    computer.stopped_at = None;
     if let Some(config) = computer.provider_config.as_object_mut() {
         config.insert(
             "sandbox_started_at".to_owned(),
@@ -2719,12 +2728,17 @@ mod tests {
         assert_eq!(still.3, snapshot.3);
 
         // 下一次开始（新建 / start / 真正的 resume）才刷新。
+        computer.stopped_at = Some("2026-01-01T00:00:00.000Z".to_owned());
         mark_sandbox_started(&mut computer);
         let refreshed = sandbox_resources_snapshot(&computer).expect("新快照");
         assert_eq!(refreshed.0, "max");
         assert_close(refreshed.1, 8.0);
         assert_close(refreshed.2, 16.0);
         assert_eq!(refreshed.3, 40);
+        assert!(
+            computer.stopped_at.is_none(),
+            "新一段运行开始后必须清掉上一段的 stopped_at，否则 reconnect 会重写起跑时刻"
+        );
     }
 
     /// 旧行没有快照时回退到当前档位，数值与创建规格一致。
