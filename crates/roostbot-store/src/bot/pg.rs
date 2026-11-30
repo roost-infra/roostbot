@@ -6,15 +6,16 @@
 use async_trait::async_trait;
 use roostbot_core::ThreadId;
 use roostbot_db::{
-    BotRepo, BotRow, DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow, RoomRepo,
-    RoomRoundRow, RoomRow,
+    BotRepo, BotRow, BotVersionRow, DmContactRow, DmInviteRow, DmMessageRow, DmRepo, DmThreadRow,
+    NewBotVersionRow, RoomRepo, RoomRoundRow, RoomRow,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite,
-    DmInviteStatus, DmMessage, DmThread, NewBot, Room, RoomRound, json_list, string_list,
+    ApprovalMode, Bot, BotStatus, BotStore, BotStoreError, BotVersion, DmContact, DmContactStatus,
+    DmInvite, DmInviteStatus, DmMessage, DmThread, NewBot, Room, RoomRound, bot_version_changes,
+    json_list, string_list,
 };
 
 #[derive(Debug, Clone)]
@@ -68,6 +69,18 @@ fn bot_from_row(row: BotRow) -> Bot {
         created_by: row.created_by,
         created_at: row.created_at,
         updated_at: row.updated_at,
+    }
+}
+
+/// 编辑审计行 → 领域类型（`GET /bots/{id}/versions` 的数据源）。
+fn version_from_row(row: BotVersionRow) -> BotVersion {
+    BotVersion {
+        id: row.id,
+        bot_id: row.bot_id,
+        field: row.field,
+        value: row.value,
+        actor: row.actor,
+        created_at: row.created_at,
     }
 }
 
@@ -252,17 +265,51 @@ impl BotStore for PgBotStore {
             .map(|rows| rows.into_iter().map(bot_from_row).collect())
     }
 
-    async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError> {
+    async fn update_bot(&self, bot: Bot, actor: &str) -> Result<Bot, BotStoreError> {
         let id = bot.id;
+        let mut tx = self.pool.begin().await.map_err(|err| db_error(&err))?;
+        // 行锁 + 同一事务：diff 相对当前行算，bot 行的改与审计行一起成立。
+        // 两个并发 PATCH 因此串行：后到的那个看到的是先到者的结果，不会各写一份
+        // "变了"的版本，也不会把审计写成与行内容不符的历史。
+        let current = BotRepo::lock_for_update(&mut tx, id)
+            .await
+            .map_err(|err| db_error(&err))?
+            .ok_or(BotStoreError::NotFound(id))?;
+        let changes = bot_version_changes(&bot_from_row(current), &bot);
         let mut row = bot_to_row(bot);
         // 时间戳由数据库产出，不参与 update 的写入列。
         row.created_at = String::new();
         row.updated_at = String::new();
-        let row = BotRepo::update(&self.pool, &row)
+        let row = BotRepo::update_tx(&mut tx, &row)
             .await
             .map_err(|err| db_error(&err))?
             .ok_or(BotStoreError::NotFound(id))?;
+        let versions: Vec<NewBotVersionRow> = changes
+            .into_iter()
+            .map(|(field, value)| NewBotVersionRow {
+                id: Uuid::now_v7(),
+                bot_id: id,
+                field: field.to_owned(),
+                value,
+                actor: actor.to_owned(),
+            })
+            .collect();
+        BotRepo::insert_versions_tx(&mut tx, &versions)
+            .await
+            .map_err(|err| db_error(&err))?;
+        tx.commit().await.map_err(|err| db_error(&err))?;
         Ok(bot_from_row(row))
+    }
+
+    async fn list_bot_versions(
+        &self,
+        bot_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<BotVersion>, BotStoreError> {
+        BotRepo::list_versions(&self.pool, bot_id, limit)
+            .await
+            .map_err(|err| db_error(&err))
+            .map(|rows| rows.into_iter().map(version_from_row).collect())
     }
 
     async fn delete_bot(&self, bot_id: Uuid, user_id: &str) -> Result<bool, BotStoreError> {
@@ -660,8 +707,26 @@ mod tests {
         assert_eq!(store.list_bots("user-host", 10).await.unwrap().len(), 1);
         let mut renamed = host.clone();
         renamed.name = "host-2".to_owned();
-        let renamed = store.update_bot(renamed).await.expect("改 bot");
+        let renamed = store
+            .update_bot(renamed, "user-host")
+            .await
+            .expect("改 bot");
         assert_eq!(renamed.name, "host-2");
+        // 审计：只有真的变了的 name 一行；同值再写不产生新行。
+        let versions = store.list_bot_versions(host.id, 10).await.expect("读审计");
+        assert_eq!(versions.len(), 1, "一次改名只写一行");
+        assert_eq!(versions[0].field, "name");
+        assert_eq!(versions[0].value, serde_json::json!("host-2"));
+        assert_eq!(versions[0].actor, "user-host");
+        store
+            .update_bot(renamed.clone(), "user-host")
+            .await
+            .expect("同值更新");
+        assert_eq!(
+            store.list_bot_versions(host.id, 10).await.unwrap().len(),
+            1,
+            "同值 PATCH 不写版本行"
+        );
 
         // --- rooms：一条线程 + 成员；访问判定 = owner 或成员 bot owner。
         let room_thread = ThreadId::now();

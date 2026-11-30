@@ -20,7 +20,7 @@ pub use repo::automations::{
     NewAutomationRow, NewExecutionRow,
 };
 pub use repo::bot_market::{BotMarketInstallRow, BotMarketRepo, NewBotMarketInstallRow};
-pub use repo::bots::{BotRepo, BotRow};
+pub use repo::bots::{BotRepo, BotRow, BotVersionRow, NewBotVersionRow};
 pub use repo::chart_annotations::{ChartAnnotationRepo, ChartAnnotationRow, NewChartAnnotationRow};
 pub use repo::command_jobs::{CommandJobRepo, CommandJobRow, NewCommandJobRow};
 pub use repo::computers::{

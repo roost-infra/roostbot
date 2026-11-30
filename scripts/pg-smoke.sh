@@ -502,6 +502,19 @@ else
     fail "bots 表没有 smoke-bot 行"
 fi
 
+# #240 编辑审计：真实变化的 PATCH 只写一行 bot_versions（actor = 当前用户），
+# 同值再 PATCH 不写。内存 store 的契约测试覆盖同一语义，这里验真库的写入路径。
+curl -s -o /dev/null -X PATCH "$API/bots/${BOT_ID}" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"persona":"smoke-persona"}'
+curl -s -o /dev/null -X PATCH "$API/bots/${BOT_ID}" \
+    -H "$AUTH" -H 'Content-Type: application/json' -d '{"persona":"smoke-persona"}'
+VERSIONS=$(sql "select count(*) from bot_versions where bot_id='${BOT_ID}' and field='persona' and value=to_jsonb('smoke-persona'::text) and actor='user-smoke'")
+if [[ "$VERSIONS" == "1" ]]; then
+    pass "PATCH /bots 变化写一行 bot_versions（同值不重复写）"
+else
+    fail "bot_versions 行数不符（期望 1，实际 ${VERSIONS}）"
+fi
+
 # automations：建一条 cron，next_run_at 必须被算出来
 AUTO_CODE=$(curl -s -o "$TMP_DIR/auto.json" -w '%{http_code}' -X POST "$API/automations" \
     -H "$AUTH" -H 'Content-Type: application/json' \

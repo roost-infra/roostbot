@@ -72,6 +72,23 @@ pub struct Bot {
     pub updated_at: String,
 }
 
+/// 一次 bot 身份字段变更的审计行（迁移 `0057_bot_versions.sql`，issue #240）。
+///
+/// 只有**值真的变了**的字段才有一行：`GET /bots/{id}/versions` 直接回放这张表，
+/// 前端"只发送改动字段"的优化因此不是版本行的必要条件（同值 PATCH 也不写）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotVersion {
+    pub id: Uuid,
+    pub bot_id: Uuid,
+    /// 变化的字段名（`persona` / `model` / `approval` …）。
+    pub field: String,
+    /// 该字段的新值（jsonb 形状，见 [`bot_field_values`]）。
+    pub value: serde_json::Value,
+    /// 谁改的：用户 `user_id` / `system`。
+    pub actor: String,
+    pub created_at: String,
+}
+
 /// 审批档位（`bots.approval`，数据库 check 保证取值）。
 ///
 /// 语义见 `roostbot-api/src/bot_resolver.rs` 的 `guarded_tools` 与
@@ -203,6 +220,56 @@ pub fn json_list(values: &[String]) -> serde_json::Value {
             .map(|value| serde_json::Value::String(value.clone()))
             .collect(),
     )
+}
+
+fn text_value(value: &str) -> serde_json::Value {
+    serde_json::Value::String(value.to_owned())
+}
+
+fn optional_text_value(value: Option<&str>) -> serde_json::Value {
+    value.map_or(serde_json::Value::Null, text_value)
+}
+
+/// 可审计身份字段的当前值（`bot_versions.value` 的形状）。
+///
+/// 顺序固定：一次多字段修改按它写行，读接口与测试的断言因此可复现。
+/// 只列**可通过 PATCH 改**的列（`workspace_id` / `user_id` / `created_by` 不可改，
+/// `deleted_at` 是软删）；`primary_thread_id` 由服务端主会话逻辑写，也在这里反映。
+#[must_use]
+pub fn bot_field_values(bot: &Bot) -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        ("name", text_value(&bot.name)),
+        ("role", text_value(&bot.role)),
+        ("runtime", text_value(&bot.runtime)),
+        ("persona", text_value(&bot.persona)),
+        ("avatar", bot.avatar.clone()),
+        ("provider", optional_text_value(bot.provider.as_deref())),
+        ("model", optional_text_value(bot.model.as_deref())),
+        ("skills", json_list(&bot.skills)),
+        ("tools_allow", json_list(&bot.tools_allow)),
+        ("tools_deny", json_list(&bot.tools_deny)),
+        ("approval", text_value(bot.approval.as_str())),
+        ("memory_scopes", json_list(&bot.memory_scopes)),
+        ("status", text_value(bot.status.as_str())),
+        (
+            "primary_thread_id",
+            bot.primary_thread_id
+                .map_or(serde_json::Value::Null, |id| text_value(&id.to_string())),
+        ),
+    ]
+}
+
+/// 逐字段 diff：只返回**值真的变了**的字段（顺序同 [`bot_field_values`]）。
+///
+/// 存储实现必须在"读到当前行"之后、同一个事务里调用它，再用返回值写审计行：
+/// 同值 PATCH 不产生版本行，一次多字段修改每个变化字段各一行。
+#[must_use]
+pub fn bot_version_changes(current: &Bot, next: &Bot) -> Vec<(&'static str, serde_json::Value)> {
+    bot_field_values(current)
+        .into_iter()
+        .zip(bot_field_values(next))
+        .filter_map(|((field, old), (_, new))| (old != new).then_some((field, new)))
+        .collect()
 }
 
 /// 一条 bot 的初始写入（时间戳由存储填）。
@@ -433,8 +500,19 @@ pub trait BotStore: Send + Sync + std::fmt::Debug {
     /// （`bot_tool_names::repair_installed_bots`）用。`limit` 是扫描上限。
     async fn list_all_bots(&self, limit: usize) -> Result<Vec<Bot>, BotStoreError>;
     /// 整体覆写可编辑字段（身份层的全部列，`id` / `user_id` / `created_by` 除外），
-    /// 刷新 `updated_at`。
-    async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError>;
+    /// 刷新 `updated_at`；**同事务**里为值真的变了的字段各写一行 [`BotVersion`]。
+    ///
+    /// `actor`：用户手改传该用户的 `user_id`；系统维护传 `"system"`。
+    /// 版本行只记真实变化（存储层对当前行做字段级 diff），同值调用不写行。
+    async fn update_bot(&self, bot: Bot, actor: &str) -> Result<Bot, BotStoreError>;
+    /// 某 bot 的编辑审计，新的在前（`GET /bots/{id}/versions`）。
+    ///
+    /// bot 软删后版本行仍然保留（软删不触发外键 cascade）。
+    async fn list_bot_versions(
+        &self,
+        bot_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<BotVersion>, BotStoreError>;
     /// 软删；只有 owner 能删。`false` = 不存在、不属于该用户或已删。
     async fn delete_bot(&self, bot_id: Uuid, user_id: &str) -> Result<bool, BotStoreError>;
     /// 一个工作区的默认 bot（`role` 通常是 `analyst`）：**最老的**那个。

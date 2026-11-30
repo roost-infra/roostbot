@@ -16,8 +16,10 @@ use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use roostbot_api::AppState;
+use roostbot_api::bot_resolver::SYSTEM_CREATOR;
 use roostbot_core::{Env, Settings, ThreadId};
 use roostbot_protocol::TurnStatus;
+use roostbot_store::{ApprovalMode, BotStatus, DEFAULT_MEMORY_SCOPES, NewBot, ROLE_CHIEF_OF_STAFF};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -253,6 +255,252 @@ async fn bot_belongs_to_its_owner_only() {
         .send(Method::GET, "/api/v1/bots/not-a-uuid", OWNER, None)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// 直接落一行 system bot：Home 的 CoS 由 resolver 懒创建，HTTP 不能建。
+async fn seed_system_bot(harness: &Harness) -> Uuid {
+    harness
+        .state
+        .stores
+        .bots
+        .create_bot(NewBot {
+            id: Uuid::now_v7(),
+            user_id: format!("user-{OWNER}"),
+            workspace_id: None,
+            name: "Chief of Staff".to_owned(),
+            role: ROLE_CHIEF_OF_STAFF.to_owned(),
+            runtime: "harness".to_owned(),
+            persona: String::new(),
+            avatar: json!({}),
+            provider: None,
+            model: None,
+            skills: Vec::new(),
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
+            approval: ApprovalMode::Ask,
+            memory_scopes: DEFAULT_MEMORY_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            status: BotStatus::Active,
+            primary_thread_id: None,
+            created_by: SYSTEM_CREATOR.to_owned(),
+        })
+        .await
+        .expect("落 system bot")
+        .id
+}
+
+/// 读版本接口，断言 200 并回响应体。
+async fn bot_versions(harness: &Harness, bot_id: Uuid, token: &str) -> Value {
+    let response = harness
+        .send(
+            Method::GET,
+            &format!("/api/v1/bots/{bot_id}/versions"),
+            token,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "读版本应 200");
+    body_json(response).await
+}
+
+/// 版本行压成 `(field, value)` 并排序：一次修改的多行时间戳相同，
+/// 断言不应该依赖行间顺序。
+fn version_pairs(json: &Value) -> Vec<(String, Value)> {
+    let mut pairs: Vec<(String, Value)> = json["versions"]
+        .as_array()
+        .expect("versions 是数组")
+        .iter()
+        .map(|version| {
+            (
+                version["field"].as_str().expect("field").to_owned(),
+                version["value"].clone(),
+            )
+        })
+        .collect();
+    pairs.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.to_string().cmp(&right.1.to_string()))
+    });
+    pairs
+}
+
+/// `created_by = system` 的 Home CoS：读得到、改不了、删不了（issue #240 验收 1）。
+#[tokio::test]
+async fn system_bot_is_read_only_over_http() {
+    let harness = Harness::new();
+    let bot_id = seed_system_bot(&harness).await;
+
+    // 列表 / 详情照常：前端靠 created_by 把它画成只读。
+    let response = harness.send(Method::GET, "/api/v1/bots", OWNER, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+    assert_eq!(json["bots"].as_array().unwrap().len(), 1);
+    assert_eq!(json["bots"][0]["created_by"], SYSTEM_CREATOR);
+    let response = harness
+        .send(Method::GET, &format!("/api/v1/bots/{bot_id}"), OWNER, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // PATCH → 404（与「别人的 bot」同口径，不泄露可写性），且字段没被改。
+    let response = harness
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/bots/{bot_id}"),
+            OWNER,
+            Some(json!({ "persona": "被改了" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(response).await["detail"]["code"], "bot_not_found");
+    let response = harness
+        .send(Method::GET, &format!("/api/v1/bots/{bot_id}"), OWNER, None)
+        .await;
+    assert_eq!(
+        body_json(response).await["persona"],
+        "",
+        "system bot 的字段不能被改"
+    );
+
+    // DELETE → 404，行还在。
+    let response = harness
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/bots/{bot_id}"),
+            OWNER,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = harness
+        .send(Method::GET, &format!("/api/v1/bots/{bot_id}"), OWNER, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "system bot 不能被删");
+}
+
+/// 版本审计：只写真变化的字段、actor 正确、同值不写、软删后保留（验收 2/3）。
+#[tokio::test]
+async fn bot_edits_write_one_version_row_per_changed_field() {
+    let harness = Harness::new();
+    let bot_id = create_bot(&harness, OWNER, "版本研究员").await;
+
+    // 新 bot 还没有任何编辑。
+    let json = bot_versions(&harness, bot_id, OWNER).await;
+    assert_eq!(json["versions"].as_array().unwrap().len(), 0);
+
+    // 改 persona → 一行：actor = 当前用户，value = 新值，带 bot_id/version_id/时间。
+    let response = harness
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/bots/{bot_id}"),
+            OWNER,
+            Some(json!({ "persona": "看盘" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = bot_versions(&harness, bot_id, OWNER).await;
+    assert_eq!(json["versions"].as_array().unwrap().len(), 1);
+    let row = &json["versions"][0];
+    assert_eq!(row["field"], "persona");
+    assert_eq!(row["value"], "看盘");
+    assert_eq!(row["actor"], format!("user-{OWNER}"));
+    assert_eq!(row["bot_id"], bot_id.to_string());
+    assert!(row["version_id"].as_str().is_some());
+    assert!(row["created_at"].as_str().is_some());
+
+    // 同一个值再 PATCH → 不写（同值不是编辑）。
+    let response = harness
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/bots/{bot_id}"),
+            OWNER,
+            Some(json!({ "persona": "看盘" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        bot_versions(&harness, bot_id, OWNER).await["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "同值 PATCH 不产生版本行"
+    );
+
+    // 一次改两个字段 → 每个字段各一行（不是整行快照）。
+    let response = harness
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/bots/{bot_id}"),
+            OWNER,
+            Some(json!({ "approval": "edits", "status": "paused" })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 设置再清空可空列：两次都是真实变化，清空记 JSON null。
+    for patch in [json!({ "model": "echo" }), json!({ "model": null })] {
+        let response = harness
+            .send(
+                Method::PATCH,
+                &format!("/api/v1/bots/{bot_id}"),
+                OWNER,
+                Some(patch),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        version_pairs(&bot_versions(&harness, bot_id, OWNER).await),
+        vec![
+            ("approval".to_owned(), json!("edits")),
+            ("model".to_owned(), json!("echo")),
+            ("model".to_owned(), Value::Null),
+            ("persona".to_owned(), json!("看盘")),
+            ("status".to_owned(), json!("paused")),
+        ]
+    );
+
+    // 非 owner 读版本 → 404（与 bot 详情同口径）。
+    let response = harness
+        .send(
+            Method::GET,
+            &format!("/api/v1/bots/{bot_id}/versions"),
+            INTRUDER,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // 软删后：API 读不到（bot 404），库里的审计行保留。
+    let response = harness
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/bots/{bot_id}"),
+            OWNER,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = harness
+        .send(
+            Method::GET,
+            &format!("/api/v1/bots/{bot_id}/versions"),
+            OWNER,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let retained = harness
+        .state
+        .stores
+        .bots
+        .list_bot_versions(bot_id, 50)
+        .await
+        .expect("读保留的审计行");
+    assert_eq!(retained.len(), 5, "软删不删审计行");
 }
 
 // ------------------------------------------------------------------ rooms

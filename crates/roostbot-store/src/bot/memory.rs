@@ -14,8 +14,9 @@ use roostbot_core::ThreadId;
 use uuid::Uuid;
 
 use super::{
-    Bot, BotStatus, BotStore, BotStoreError, DmContact, DmContactStatus, DmInvite, DmInviteStatus,
-    DmMessage, DmThread, NewBot, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room, RoomRound, now_rfc3339,
+    Bot, BotStatus, BotStore, BotStoreError, BotVersion, DmContact, DmContactStatus, DmInvite,
+    DmInviteStatus, DmMessage, DmThread, NewBot, ROLE_ANALYST, ROLE_CHIEF_OF_STAFF, Room,
+    RoomRound, bot_version_changes, now_rfc3339,
 };
 
 #[derive(Debug, Default)]
@@ -27,6 +28,8 @@ pub struct MemoryBotStore {
 struct Inner {
     bots: HashMap<Uuid, Bot>,
     deleted: HashSet<Uuid>,
+    /// 编辑审计（只追加；软删的 bot 的版本行仍在这里，与 PG 的保留策略一致）。
+    versions: Vec<BotVersion>,
     rooms: HashMap<Uuid, Room>,
     /// 成员按加入顺序保存（第一个是默认回答者）。
     members: HashMap<Uuid, Vec<Uuid>>,
@@ -174,7 +177,7 @@ impl BotStore for MemoryBotStore {
         Ok(bots)
     }
 
-    async fn update_bot(&self, bot: Bot) -> Result<Bot, BotStoreError> {
+    async fn update_bot(&self, bot: Bot, actor: &str) -> Result<Bot, BotStoreError> {
         let mut inner = self.lock();
         if inner.deleted.contains(&bot.id) || !inner.bots.contains_key(&bot.id) {
             return Err(BotStoreError::NotFound(bot.id));
@@ -189,6 +192,24 @@ impl BotStore for MemoryBotStore {
                 "用户 {} 已有名为 {} 的 bot（{}）",
                 bot.user_id, bot.name, existing
             )));
+        }
+        // 与 PG 的 `for update` 等价：锁内 diff，别的写者不能插在"读当前行"和"写版本"之间。
+        let current = inner
+            .bots
+            .get(&bot.id)
+            .cloned()
+            .ok_or(BotStoreError::NotFound(bot.id))?;
+        let changes = bot_version_changes(&current, &bot);
+        let now = now_rfc3339();
+        for (field, value) in changes {
+            inner.versions.push(BotVersion {
+                id: Uuid::now_v7(),
+                bot_id: bot.id,
+                field: field.to_owned(),
+                value,
+                actor: actor.to_owned(),
+                created_at: now.clone(),
+            });
         }
         let existing = inner
             .bots
@@ -210,8 +231,32 @@ impl BotStore for MemoryBotStore {
         existing.memory_scopes = bot.memory_scopes;
         existing.status = bot.status;
         existing.primary_thread_id = bot.primary_thread_id;
-        existing.updated_at = now_rfc3339();
+        existing.updated_at = now;
         Ok(existing.clone())
+    }
+
+    async fn list_bot_versions(
+        &self,
+        bot_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<BotVersion>, BotStoreError> {
+        let mut versions: Vec<BotVersion> = self
+            .lock()
+            .versions
+            .iter()
+            .filter(|version| version.bot_id == bot_id)
+            .cloned()
+            .collect();
+        // 与 PG 的 `order by created_at desc, id desc` 一致：一次修改的多行同时间戳，
+        // 靠 id 保持确定性。
+        versions.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then(right.id.cmp(&left.id))
+        });
+        versions.truncate(limit);
+        Ok(versions)
     }
 
     async fn default_bot_for_workspace(
