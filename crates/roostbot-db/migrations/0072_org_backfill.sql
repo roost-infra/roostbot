@@ -13,6 +13,11 @@
 -- 快照，被更新的每一行的 org 都由这条语句创建或已存在，外键必然满足。
 -- 快照之后新提交的行本语句看不到、保持 NULL（等后续批次/首访补），不会失败。
 -- 成员关系从 `orgs` 反查，同样不会引用不存在的 org。
+--
+-- 本迁移**不建索引**：`CREATE INDEX` 会拿阻止写入的 SHARE 锁，而本批
+-- 还没有按 org 查询的读者（routes 仍按 user_id）。等路由接线时再用
+-- `CREATE INDEX CONCURRENTLY`（`-- no-transaction` 单语句迁移）补，避免
+-- 部署期阻塞四张资源表的写入。
 
 -- threads：同一快照内建 org + 回填。
 with needed as (
@@ -80,10 +85,3 @@ update runs r
  where r.thread_id = t.id
    and r.org_id is null
    and t.org_id is not null;
-
--- 按 org 列列表的索引。partial 只索引已盖章的行：可空阶段未接线的新写入不占
--- 索引，接线后把列收紧为 NOT NULL 时这些索引仍然可用（条件恒真）。
-create index threads_by_org on threads (org_id, updated_at desc) where org_id is not null;
-create index workspaces_by_org on workspaces (org_id, updated_at desc) where org_id is not null;
-create index artifacts_by_org on artifacts (org_id, updated_at desc) where org_id is not null;
-create index runs_by_org on runs (org_id, started_at desc) where org_id is not null;
