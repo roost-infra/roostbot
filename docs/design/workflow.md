@@ -389,10 +389,61 @@ run 必须属于当前 user/org
 
 ---
 
-## 9. `RunWorkflow` 工具
+## 9. Agent tools
+
+Workflow 不只是面板/API，也要让 agent 能把一套流程保存成可复用模板。
+
+### 9.1 `ListWorkflows`
 
 ```
-name: RunWorkflow
+args: {}
+返回: [{ name, description, source, valid }]
+```
+
+内置 + 当前用户的 workflow；不返回别人的。
+
+### 9.2 `CreateWorkflow`
+
+```
+args:
+  name: string
+  description?: string
+  definition: WorkflowDefinition
+```
+
+行为：
+
+```
+1. 校验 definition（schema / DAG / step id / depends_on / 无环）
+2. 校验 name 规则与冲突（同名 user workflow → 409 或要求 update）
+3. 落库 user tier，记录 created_by（agent / user）
+4. 返回 { name, version, valid }
+```
+
+不执行、不启动 run。执行是 `RunWorkflow`。
+
+### 9.3 `UpdateWorkflow`
+
+```
+args:
+  name: string
+  definition: WorkflowDefinition
+  expected_version?: number
+```
+
+用于修改已有 user workflow；`expected_version` 防并发覆盖。builtin 只能 shadow，不能原地改。
+
+### 9.4 `DeleteWorkflow`
+
+```
+args: { name: string }
+```
+
+只删除 user tier；删除后同名 builtin 重新可见。
+
+### 9.5 `RunWorkflow`
+
+```
 args:
   workflow: string
   params?: object
@@ -409,15 +460,26 @@ args:
 5. 父回合不阻塞；完成通过帧/通知
 ```
 
-权限：
+### 9.6 工具权限与边界
 
 ```
-skill `run-workflow` 解锁工具
-tool surface / bot allowlist 仍生效
-第一版不支持 inline definition
+· List/Get/Run 默认可用；Create/Update/Delete 由 skill `workflow-authoring` 解锁
+· 只允许主 agent 创建/修改；subagent 默认只读/运行
+· bot 的 toolsAllow/toolsDeny 仍生效
+· agent 不应静默创建：用户明确要求“保存这套流程”时才写
+· 创建 workflow 不执行、不消耗模型；Run 才计入配额
+· 名称/定义大小上限；每个用户 workflow 数量上限
+· 定义仍是 JSON DAG，不允许 inline JS/表达式注入
 ```
 
----
+### 9.7 为什么需要 CreateWorkflow
+
+```
+用户：把刚才这套持仓分析流程保存下来，每天跑
+agent：ListWorkflows → CreateWorkflow → RunWorkflow(schedule 由 automation 做)
+```
+
+没有创建工具，agent 只能每次重新编排；有了它，分析流程才能沉淀成模板。
 
 ## 10. 前端
 
